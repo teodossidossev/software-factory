@@ -98,8 +98,9 @@ test('dashboard: token, static files with the security headers, 404 and 405 with
     // SF-226: the home and the two main views, home.js, right after routing.js; SF-285: the job page's
     // composer, composer.js, right after job-page.js; the ticket page's planner session, planner.js,
     // right after ticket-page.js; SF-267: the pins' selector, pin-selector.js, right after core.js;
-    // SF-309-4: the job page's last review panel, last-review.js, right after composer.js).
-    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'pin-selector.js', 'job-screens.js', 'job-page.js', 'composer.js', 'last-review.js', 'header.js', 'board.js', 'coordinator.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'skills.js', 'health.js', 'pins.js', 'main.js']);
+    // SF-309-4: the job page's last review panel, last-review.js, right after composer.js; SF-326-3:
+    // the words of the stops, stop-words.js, right before header.js).
+    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'pin-selector.js', 'job-screens.js', 'job-page.js', 'composer.js', 'last-review.js', 'stop-words.js', 'header.js', 'board.js', 'coordinator.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'skills.js', 'health.js', 'pins.js', 'main.js']);
     // SF-136: every script of DASHBOARD_SCRIPTS is served as JavaScript, each with its own text (its
     // header names it); SF-137: none is longer than 2,500 lines.
     for (const file of DASHBOARD_SCRIPTS) {
@@ -170,8 +171,10 @@ test('dashboard: every script is served from the build output dist/web/, static/
     assert.match(jobPage, /^async function run\(action, key, body\) \{$/m);
     const header = (await fetchRaw(new URL('header.js', dashboard.url))).body;
     assert.match(header, /^function renderHeader\(\) \{$/m);
+    const stopWords = (await fetchRaw(new URL('stop-words.js', dashboard.url))).body;
+    assert.match(stopWords, /^const STOPS = \{$/m);
     const boardScript = (await fetchRaw(new URL('board.js', dashboard.url))).body;
-    assert.match(boardScript, /^const STOPS = \{$/m);
+    assert.match(boardScript, /^const COLUMN_OF = \{$/m);
     const routing = (await fetchRaw(new URL('routing.js', dashboard.url))).body;
     assert.match(routing, /^function go\(key, screen = 'stream', focus = undefined, confirm = undefined\) \{$/m);
     const setupScript = (await fetchRaw(new URL('setup.js', dashboard.url))).body;

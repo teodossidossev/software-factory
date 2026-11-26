@@ -4932,7 +4932,7 @@ button; the job's page (SF-078) says the sentence in its header, its stop block 
 One table on the server decides each stop (SF-129, `STOPS` in `src/stops.ts`, section Jobs): its
 kind, the codes that share it, its group, its settlement and its actions; the page renders what
 the payloads send (`stop_code`, `stop_kind`, `stop_group`, `actions`, `availability`, the
-detail's `settle_ids`) and decides no rule of its own. `STOPS` in `web/board.ts` keeps only the
+detail's `settle_ids`) and decides no rule of its own. `STOPS` in `web/stop-words.ts` keeps only the
 words of each row, keyed by `stop_code`:
 
 | Code | Kind | Reason on the card | Button |
@@ -5425,6 +5425,7 @@ naming the type, when a type of `web/types.d.ts` has neither.
 - `last-review.js`: the job page's last review panel at the top of the Stream (its note, its
   comments by kind, Send, Send chosen, Dismiss and Dismiss all), drawn again only when what it shows
   changed.
+- `stop-words.js`: the words of each stop for the cards and the job page (`STOPS`), and their helpers.
 - `header.js`: the top bar of the home and the board: what waits for you, the pages, the workspace
   filter, the pill's running count, the run limit and the reset rule.
 - `board.js`: board, cards, workspaces and dependencies, queue, toast.

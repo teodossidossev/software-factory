@@ -1,0 +1,180 @@
+// stop-words.js, a dashboard script (DASHBOARD_SCRIPTS in src/dashboard.ts) right before header.js,
+// built from web/stop-words.ts into dist/web/: the words of each stop for the cards and the job
+// page, keyed by the server's stop_code, and their helpers. A classic script, loaded in order with
+// defer, sharing the page's globals with the others. This file has no import or export on purpose:
+// the compiler keeps it a script, so its top-level names stay the page's globals.
+'use strict';
+
+// The number of things a stopped job waits on (the jobs payload's stop.items); null when not known.
+const stopCount = (job: JobRow): number | null => (Array.isArray(job.stop?.items) ? job.stop.items.length : null);
+// The first line of the job's error message, after ": ", or nothing.
+const said = (job: JobRow): string => (firstLine(job.error?.message) === '' ? '' : `: ${firstLine(job.error?.message).replace(/\.$/, '')}`);
+// When the Claude usage limit of a usage_limit stop resets ("You've hit your … limit · resets 3am (Europe/Sofia)").
+const resetTime = (job: JobRow): string | null => /resets\s+(.+)$/i.exec(firstLine(job.error?.message))?.[1] ?? null;
+// How the last run of a tests_failed stop ended: "exit 1" or "timed out after 30 min" of its message.
+const testsEnding = (job: JobRow): string | null => /\((exit -?\d+|timed out after [^)]+)\) on iteration/.exec(firstLine(job.error?.message))?.[1] ?? null;
+// The buttons of a ledger entry to settle: the words of src/stops.ts's SETTLE_LABELS, which the
+// explanation's answers name too ("Must fix (R5)").
+const SETTLE_LABELS = { accept: 'Accept risk', fix: 'Must fix' } as const;
+const SETTLE_CHOICE = `${SETTLE_LABELS.accept} or ${SETTLE_LABELS.fix}`;
+
+// The words of each stop for the cards and the job page (its header, its stop block and
+// its composer), keyed by the server's stop_code (the rows of factory/src/stops.ts;
+// a stop's kind is the payload's stop_kind, so a decision never shows as an error). Each entry:
+// the card's reason, the sentence (with the job's numbers, or the words without one that is not
+// known) and the card's button. N, M, X and T come from the job.
+const STOPS = {
+  simplify_offered: {
+    reason: 'Simplification offered', button: () => 'Simplify or skip',
+    sentence: (job: JobRow) => (stopCount(job) !== null && typeof job.stop?.saves_lines === 'number'
+      ? `The simplification pass suggests ${counted(stopCount(job) ?? 0, 'change')} (saves about ${counted(job.stop.saves_lines, 'line')}). Simplify or skip.`
+      : 'The simplification pass suggests changes. Simplify or skip.'),
+  },
+  escalated: {
+    reason: 'Question for you',
+    button: (job: JobRow) => (stopCount(job) ? `Answer ${counted(stopCount(job) ?? 0, 'question')}` : 'Answer the questions'),
+    sentence: (job: JobRow) => `The Implementer asks you about ${stopCount(job) ? counted(stopCount(job) ?? 0, 'finding') : 'findings'}. Answer each: ${SETTLE_CHOICE}.`,
+  },
+  review_disputed: {
+    reason: 'A reviewer disputes a contest',
+    button: (job: JobRow) => (stopCount(job) ? `Settle ${counted(stopCount(job) ?? 0, 'finding')}` : 'Settle the findings'),
+    sentence: (job: JobRow) => `A reviewer reopened ${stopCount(job) ? counted(stopCount(job) ?? 0, 'finding') : 'findings'} the Implementer contested. Settle each: ${SETTLE_CHOICE}.`,
+  },
+  review_churn: {
+    reason: 'Fixes keep making findings',
+    button: (job: JobRow) => (stopCount(job) ? `Decide ${counted(stopCount(job) ?? 0, 'finding')}` : 'Decide the findings'),
+    sentence: (job: JobRow) => `The fixes keep making new findings${stopCount(job) !== null ? ` (${stopCount(job)} open)` : ''}. Accept the change as it is, or tell the Implementer what to fix.`,
+  },
+  gate_rounds: {
+    reason: 'Codex round limit reached',
+    button: (job: JobRow) => (stopCount(job) ? `Decide ${counted(stopCount(job) ?? 0, 'finding')}` : 'Decide the findings'),
+    sentence: (job: JobRow) => `Codex kept asking for fixes that did not bring the open findings down. Tell it to go on (a new count), accept the change without its ${stopCount(job) !== null ? counted(stopCount(job) ?? 0, 'open finding') : 'open findings'}, or tell the Implementer what to fix.`,
+  },
+  gate_budget: {
+    reason: 'Codex token budget used up', button: () => 'Decide',
+    sentence: (job: JobRow) => `The Codex gate used the token budget of this change. Tell it to go on (a new budget), ${claudeOn(job) ? "accept the change with Claude's clean review" : 'accept the change, which no reviewer passed'}, or tell the Implementer what to do.`,
+  },
+  iteration_limit: {
+    reason: 'Fix round limit reached', button: () => 'Give a direction',
+    sentence: () => 'The last Fix rounds did not bring the open findings down. Tell it to go on (it gets the held-back findings and a new count), accept the change with its open findings listed on the Merge request screen, or give a direction.',
+  },
+  tests_failed: {
+    reason: 'Tests keep failing', button: () => 'Decide',
+    sentence: (job: JobRow) => `The workspace's tests still fail after the Tests Fix rounds${testsEnding(job) !== null ? ` (${testsEnding(job)})` : ''}. Accept the change without passing tests, or tell the Implementer what to do.`,
+  },
+  tests_unavailable: {
+    reason: 'Tests could not run', button: (job: JobRow) => (retryOn(job) ? 'Retry' : 'Decide'),
+    sentence: (job: JobRow) => `The workspace's tests could not run${said(job)}. Fix it on this machine and Retry, or accept without tests.`,
+  },
+  builds_on_not_ready: {
+    reason: 'The part it builds on is being changed', button: (job: JobRow) => (retryOn(job) ? 'Retry' : 'Tell it to go on'),
+    sentence: (job: JobRow) => `The MR preparation waits for the part this one builds on${said(job)}.`,
+  },
+  max_turns: {
+    reason: 'Turn limit reached', button: () => 'Tell it to go on',
+    sentence: (job: JobRow) => `The Implementer used all its turns on iteration ${shownIteration(job)}. Tell it to go on.`,
+  },
+  gate_failed: {
+    reason: 'Codex gate gave no verdict', button: () => 'Decide',
+    sentence: (job: JobRow) => `The Codex gate stopped without a verdict. ${claudeOn(job) ? "Accept with Claude's clean review" : 'Accept the change, which no reviewer passed'}, or tell the Implementer to go on.`,
+  },
+  review_failed: {
+    reason: 'Claude review could not run', button: () => 'Retry review',
+    sentence: (job: JobRow) => `The Claude review of iteration ${shownIteration(job)} could not run. Retry it.`,
+  },
+  serve_restarted: {
+    reason: 'Interrupted by a restart', button: () => 'Tell it to go on',
+    sentence: (job: JobRow) => `sf serve restarted while iteration ${shownIteration(job)} ran. Tell the Implementer to go on.`,
+  },
+  mr_serve_restarted: {
+    reason: 'MR preparation interrupted', button: (job: JobRow) => (retryOn(job) ? 'Retry' : 'Tell it to go on'),
+    sentence: (job: JobRow) => (retryOn(job)
+      ? 'The MR preparation was interrupted. Retry prepares the MR again without a new review; Tell it to go on reviews the iteration again.'
+      : 'The MR preparation was interrupted. Tell the Implementer to go on: the iteration is reviewed again and the MR is prepared again.'),
+  },
+  // session_failed with the usage-limit message.
+  usage_limit: {
+    reason: 'Usage limit reached', button: () => 'Tell it to go on',
+    sentence: (job: JobRow) => `The Claude usage limit was reached${resetTime(job) !== null ? `; it resets at ${resetTime(job)}` : ''}. Tell the Implementer to go on after that.`,
+  },
+  session_failed: {
+    reason: 'Implementer session failed', button: () => 'Tell it to go on',
+    sentence: (job: JobRow) => `The Implementer's session failed${said(job)}. Tell it to go on, or restart.`,
+  },
+  sandbox_unavailable: {
+    reason: 'Sandbox unavailable', button: () => 'Tell it to go on',
+    sentence: (job: JobRow) => `The Implementer's sandbox could not start${said(job)}. Fix it on this machine, then tell it to go on.`,
+  },
+  publish_failed: {
+    reason: 'Iteration not published', button: () => 'Tell it to go on',
+    sentence: (job: JobRow) => `The factory could not publish the Report and Patch of iteration ${shownIteration(job)}. Tell it to go on to try again.`,
+  },
+  mr_conflict: {
+    reason: 'Rebase conflict', button: () => 'Tell it how',
+    sentence: (job: JobRow) => `The rebase onto ${job.base} conflicts and the Implementer could not resolve it. Tell it how, or abort.`,
+  },
+  tool_stalled: {
+    reason: 'Command hung', button: () => 'Tell it how',
+    sentence: (job: JobRow) => `A command of the Implementer hung twice in iteration ${shownIteration(job)}. Tell it how to go on, or abort.`,
+  },
+  implementer_question: {
+    reason: 'Question for you before any change', button: () => 'Answer',
+    sentence: () => 'The Implementer changed nothing and asks you something. Read the question and answer with Send.',
+  },
+  mr_text_missing: {
+    reason: 'MR text missing or invalid', button: () => 'Tell it to fix it',
+    sentence: (job: JobRow) => `The Implementer's MR text is missing or breaks a rule${said(job)}. Tell it to write it again.`,
+  },
+  mr_empty: {
+    reason: 'Nothing to commit', button: () => 'Tell it what is missing',
+    sentence: (job: JobRow) => `The reviewed change has nothing to commit against ${job.base}. Tell the Implementer what is missing, or abort.`,
+  },
+  unreviewed_change: {
+    reason: 'Changed after review', button: () => 'Tell it how',
+    sentence: () => 'The worktree changes at every MR preparation, after the review. Tell the Implementer how to leave it as reviewed, or abort.',
+  },
+  mr_failed: {
+    reason: 'MR preparation failed', button: (job: JobRow) => (retryOn(job) ? 'Retry' : 'Tell it to go on'),
+    sentence: (job: JobRow) => (retryOn(job)
+      ? `The MR preparation failed${said(job)}. Retry prepares the MR again without a new review; Tell it to go on reviews the iteration again.`
+      : `The MR preparation failed${said(job)}. Tell the Implementer to go on (the iteration is reviewed again), or abort.`),
+  },
+  fetch_failed: {
+    reason: 'Fetch failed', button: (job: JobRow) => (retryOn(job) ? 'Retry' : 'Tell it to go on'),
+    sentence: (job: JobRow) => `Git could not fetch ${job.base} from origin after the clean review. ${retryOn(job) ? 'Retry when the network is back.' : 'Tell the Implementer to go on when the network is back (the iteration is reviewed again).'}`,
+  },
+  // The guard's stops of MR preparation: guard_hit, guard_terms_invalid, guard_failed.
+  guard_hit: {
+    reason: 'Guard stopped the MR', button: (job: JobRow) => (retryOn(job) ? 'Retry' : 'Tell it how'),
+    sentence: (job: JobRow) => `The guard stopped MR preparation${said(job)}. ${retryOn(job) ? 'Retry runs it again' : 'Tell the Implementer how to go on'}, or abort.`,
+  },
+  worktree_remove_failed: {
+    reason: 'Worktree not removed', button: () => 'Tell it to go on',
+    sentence: (job: JobRow) => `The branch is prepared, but its worktree could not be removed${said(job)}. Remove it by hand, then tell the Implementer to go on.`,
+  },
+  mr_push_failed: {
+    reason: 'Push failed', button: () => 'Push again',
+    sentence: (job: JobRow) => `The push of ${job.branch} failed${said(job)}. Fix the cause, then push again.`,
+  },
+  mr_push_protected: {
+    reason: 'Push refused', button: () => 'Open the job',
+    sentence: (job: JobRow) => `The factory never pushes to ${job.branch}. Rename the branch on the Merge request screen, or abort.`,
+  },
+  // Any other code.
+  other: {
+    reason: 'Stopped', button: () => 'Open the job',
+    sentence: (job: JobRow) => `The job stopped${said(job)}. Tell the Implementer what to do, or abort.`,
+  },
+};
+// The words of a stop: an entry of STOPS.
+interface StopWords {
+  reason: string;
+  button: (job: JobRow) => string;
+  sentence: (job: JobRow) => string;
+}
+// A code with an entry of STOPS.
+const isStopCode = (code: unknown): code is keyof typeof STOPS => typeof code === 'string' && Object.hasOwn(STOPS, code);
+// The entry of STOPS for a stop's canonical code (the server's stop_code).
+function stopEntry(code: unknown): StopWords {
+  return isStopCode(code) ? STOPS[code] : STOPS.other;
+}

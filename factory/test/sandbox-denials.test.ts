@@ -1050,7 +1050,8 @@ test('gateWrapper (SF-125, SF-161): the socket filter on fd 3, the system read-o
   });
   assert.deepEqual(mounts(args), [
     ['--die-with-parent'], ['--unshare-pid'], ['--seccomp', '3'], ['--ro-bind', '/', '/'], ['--dev', '/dev'], ['--proc', '/proc'], ['--tmpfs', '/tmp'], ['--tmpfs', '/sf-tmp'],
-    ['--tmpfs', '/etc'], ['--ro-bind', '/dev/null', '/usr/bin/env'], ['--tmpfs', '/var/lib'],
+    // /usr/bin/env is a link on some systems (Ubuntu 25.10's Rust coreutils): the mount is on its real path.
+    ['--tmpfs', '/etc'], ['--ro-bind', '/dev/null', realpathSync('/usr/bin/env')], ['--tmpfs', '/var/lib'],
     ['--ro-bind', worktree, worktree], ['--ro-bind', '/var/lib/sf/jobs/app/T/attachments/1.png', '/var/lib/sf/jobs/app/T/attachments/1.png'],
     ['--ro-bind', codex.modules, codex.modules], ['--ro-bind', NODE_PREFIX, NODE_PREFIX],
     ['--bind', '/h/.codex', '/h/.codex'], ['--bind', '/var/lib/sf/jobs/app/T/iterations/001', '/var/lib/sf/jobs/app/T/iterations/001'],

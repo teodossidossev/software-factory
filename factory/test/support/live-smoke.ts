@@ -14,6 +14,11 @@ import { trackChild } from './children.js';
 import { CLI, codexScript, type Env, fakeCodex, newEnv, processEnv, reviewScript, script, temp } from './harness.js';
 
 const MR_PATH = '.software-factory/SMOKE-1.mr.md';
+// The time budget of the tests that halt a step on it (test/live-smoke-halt.test.ts,
+// test/live-smoke-budget.test.ts): the steps before that step (Setup alone in two of them) must fit
+// in it under the whole suite's load, where Setup has taken over 6 s; the halted step's fake answers
+// only after a minute.
+export const HALT_BUDGET_MIN = '0.5';
 export const BRANCH = 'SMOKE-1-add-a-second-greeting-line';
 export const CHECK_READY = { paraphrase: 'Add a second greeting line to greeting.txt.', findings: [], files: [{ path: 'greeting.txt', action: 'modify' }], verdict: 'ready' };
 export const CLAUDE_CLEAN = { verdict: 'clean', summary: 'Claude found it right.', items: [], accepted_sensitive: [] };

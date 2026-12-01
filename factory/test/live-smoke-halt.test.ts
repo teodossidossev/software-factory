@@ -1,7 +1,8 @@
 // End-to-end tests of `sf smoke` (SF-090), split from test/live-smoke.test.ts (SF-152: one file ran
-// near run-tests' per-file limit): the time budget, the signals and the halts that end whole process
-// groups, ProcessGroups and trackRunnerLock, the usage errors, the child environment and the
-// redaction of its settings. The shared helpers are test/support/live-smoke.ts's.
+// near run-tests' per-file limit): a halt that waits for a stubborn process group, the signals,
+// ProcessGroups and trackRunnerLock, the usage errors, the child environment and the redaction of its
+// settings; the halts on the time budget are test/live-smoke-budget.test.ts's. The shared helpers
+// are test/support/live-smoke.ts's.
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
 import { chmod, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
@@ -9,51 +10,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { childEnv, PASSED_SETTINGS, positiveDecimal, probeCommand, ProcessGroups, runSmoke, smokePaths, smokeProbe, STEPS, terminate, trackRunnerLock } from '../src/live-smoke.js';
 import { Redactor } from '../src/redact.js';
-import { codexScript, FAKE, fakeCodex, git, newEnv, processEnv, reviewScript, script, temp } from './support/harness.js';
-import { BRANCH, CHECK_READY, CLAUDE_CLEAN, CLEAN_TURNS, onlyChecksDir, processesOf, smoke, smokeTmp, statuses, untouched } from './support/live-smoke.js';
-
-// The time budget of the tests that halt a step on it: the steps before that step (Setup alone in
-// two of them) must fit in it under the whole suite's load, where Setup has taken over 6 s; the
-// halted step's fake answers only after a minute.
-const HALT_BUDGET_MIN = '0.5';
-
-test('a time budget of a fraction of a minute with a slow turn: the step running FAILs with "time budget", the rest SKIP, the job aborted, cleanup done', async () => {
-  const ran = await smoke('smoke-time', ['--timeout-min', HALT_BUDGET_MIN, '--keep'], async (env) => {
-    await script(env, [{ ...CLEAN_TURNS[0], delayMs: 60_000 }]);
-    await reviewScript(env, [{ output: CHECK_READY }]);
-  });
-  try {
-    assert.equal(ran.code, 1, ran.stdout + ran.stderr);
-    assert.deepEqual(statuses(ran), ['PASS', 'PASS', 'PASS', 'FAIL', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'PASS'], ran.stdout);
-    assert.equal(ran.rows.get('Implementer turn')!.detail, 'time budget');
-    assert.match(ran.stdout, /\njob aborted \(sf abort smoke SMOKE-1\)\n/);
-    assert.match(ran.rows.get('Cleanup')!.detail, /^job reset, sf serve stopped, kept /);
-    // What the factory wrote: the job aborted (then archived by the reset), never pushed.
-    const archived = (await readdir(join(ran.dir, 'state', 'jobs', 'smoke'))).filter((name) => name.startsWith('SMOKE-1.'));
-    assert.equal(archived.length, 1);
-    const job = JSON.parse(await readFile(join(ran.dir, 'state', 'jobs', 'smoke', archived[0]!, 'job.json'), 'utf8')) as { state: string };
-    assert.equal(job.state, 'aborted');
-    assert.equal(git(join(ran.dir, 'origin.git'), 'branch', '--list', BRANCH).trim(), '');
-    assert.deepEqual(await processesOf(ran.env.home), []);
-    await untouched(ran);
-  } finally {
-    await rm(ran.dir, { recursive: true, force: true });
-  }
-});
-
-test('a halt during sf check-task ends its whole process group: the Task check\'s Claude Code does not outlive the stopped sf, nothing of the run is left', async () => {
-  const ran = await smoke('smoke-group', ['--timeout-min', HALT_BUDGET_MIN], async (env) => {
-    // The check's session would answer only after a minute, and lingers that long once its sf is gone.
-    await reviewScript(env, [{ output: CHECK_READY, delayMs: 60_000 }]);
-  });
-  assert.equal(ran.code, 1, ran.stdout + ran.stderr);
-  assert.deepEqual(statuses(ran), ['PASS', 'FAIL', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'PASS'], ran.stdout);
-  assert.equal(ran.rows.get('Task check')!.detail, 'time budget');
-  // The fake review started (it counts its run first) and was ended with the group.
-  assert.equal(await readFile(join(ran.env.home, 'fake-review.count'), 'utf8'), '1');
-  assert.deepEqual(await processesOf(ran.env.home), []);
-  await onlyChecksDir(ran.tmp);
-});
+import { codexScript, FAKE, fakeCodex, newEnv, processEnv, reviewScript, script, temp } from './support/harness.js';
+import { CHECK_READY, CLAUDE_CLEAN, CLEAN_TURNS, HALT_BUDGET_MIN, onlyChecksDir, processesOf, smoke, smokeTmp, statuses, untouched } from './support/live-smoke.js';
 
 test('a halt waits for the running child sf command\'s whole group, SIGKILL included, before the step ends and the job would be aborted', async () => {
   const ran = await smoke('smoke-stubborn', ['--timeout-min', HALT_BUDGET_MIN], async (env) => {

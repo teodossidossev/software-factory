@@ -264,7 +264,8 @@ test('Ask for changes: not held by the run limit while another job runs, refused
   await waitFor(s.served, 'A-2', 'awaiting_review');
   await runCli(s.env, ['abort', 'app', 'A-2']);
   await waitFor(s.served, 'A-1', 'awaiting_review', 2);
-  const log = await fakeLog(s.env);
+  // A-1's turn: A-2's delayed busy turn logs when its delay ends, which may be after A-1's.
+  const log = (await fakeLog(s.env)).filter((entry) => entry.cwd !== worktreeOf(s.env, 'A-2'));
   assert.match(log.at(-1)!.prompt, /Keep my edit/);
   assert.equal(log.at(-1)!.cwd, worktree);
 

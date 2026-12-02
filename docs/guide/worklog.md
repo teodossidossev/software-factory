@@ -1,0 +1,253 @@
+# The worklog
+
+The factory can propose your Jira worklog for each working day: which tickets you worked on, for
+how long, with a short comment, and how your meetings map to tickets. You look at the proposal,
+change it if you like, and approve it; only then is anything written to Jira.
+
+The feature is **off by default**. Nothing runs and nothing is read until you turn it on in the
+Worklog section of the dashboard's settings.
+
+## How it works
+
+For each working day the factory runs a **proposal command** with the day as its only argument,
+`YYYY-MM-DD`. The command prints one JSON proposal (the [contract](#the-proposal-json) below), and
+the factory stores it and shows it on the Worklog page. The default command is
+`<factory root>/scripts/worklog/propose.sh`, which:
+
+1. reads your **rules file** (your daily hours, which meetings go to which ticket, what is never
+   logged);
+2. measures your **activity** of the day on this machine with `scripts/worklog/activity.mjs`: the
+   factory's jobs, your own commits and the reflog in the checkouts of your registered workspaces,
+   and what you typed in interactive Claude Code sessions;
+3. runs `claude -p` with `scripts/worklog/prompts/propose.md`, the day, the rules, the activity
+   and, for the comments, what each ticket's signals say (commit messages, what you typed, job
+   state changes and reflog entries, each on one line and cut past 300 characters with a mark);
+   that session reads your worklogs already in Jira for the day and your calendar;
+4. checks the model's answer against the contract and prints it.
+
+`propose.sh` only reads. Its `claude` session loads none of your Claude Code settings (no allow
+rules, no hooks of yours apply), runs in `dontAsk` mode, and may use only five kinds of tool: your
+calendar's list tool, the Atlassian server's `searchJiraIssuesUsingJql` and `executeRead`, and
+`Read`, `Grep` and `Glob`. Everything else is refused, and `Bash`, `Write`, `Edit`,
+`NotebookEdit`, `WebFetch`, `WebSearch`, `Task` and the Atlassian server's `executeWrite` and
+`executeDestructive` are denied by name as well.
+
+When it fails (no rules file, `claude` missing, an answer that is not valid JSON), it exits
+non-zero with one line saying what is missing and how to fix it; the Worklog page shows that line.
+
+## What to connect first
+
+On the machine where the factory runs:
+
+1. **Node.js 20 or later** and **Claude Code** (`claude`), signed in. The factory already needs
+   both.
+2. **The Atlassian MCP server** in Claude Code, authenticated. Add it for your user, not for one
+   folder, because the proposal runs `claude` in the factory's config directory:
+   `claude mcp add --scope user --transport sse atlassian https://mcp.atlassian.com/v1/sse` (or
+   use claude.ai's Atlassian connector). Then run `/mcp` in an interactive `claude` session and
+   sign in to your Atlassian site. Its server name (here `atlassian`) is what the rules' front
+   matter calls `atlassian_server`.
+3. **A calendar connector** in Claude Code, for example Google Calendar from claude.ai's
+   connectors. Its list tool (for Google Calendar from claude.ai,
+   `mcp__claude_ai_Google_Calendar__list_events`) is what the front matter calls `calendar_tool`.
+
+Check both in an interactive session: ask Claude to list your meetings of yesterday and to search
+Jira for `worklogAuthor = currentUser() AND worklogDate = startOfDay(-1d)`. If either asks you to
+sign in, do it there; the proposal's headless session cannot.
+
+## The guard hook for worklog writes
+
+`scripts/worklog/jira-worklog-hook.py` is a Claude Code `PreToolUse` hook (Python 3.10 or later,
+standard library only). It **only ever denies**: it looks at the Atlassian server's
+`executeWrite` and `executeDestructive` calls whose operation is about worklogs, and refuses a
+malformed one with the reason. It lets through only a well-formed new worklog
+(`addOrEditJiraIssueWorklog` without a `worklogId`, with only `cloudId`, `issueIdOrKey`,
+`timeSpent`, `started` and `comment`, and a `timeSpent` such as `1h`, `45m` or `1h 30m` of at
+most 12 hours). It refuses changing or deleting a worklog and any other worklog operation. Every
+other call passes untouched: it never grants a permission, so your other Jira and Confluence
+tools work exactly as before, in every session.
+
+Install it once:
+
+```sh
+mkdir -p ~/.claude/hooks
+cp scripts/worklog/jira-worklog-hook.py ~/.claude/hooks/
+chmod 755 ~/.claude/hooks/jira-worklog-hook.py
+```
+
+Then add it to `PreToolUse` in `~/.claude/settings.json` (merge it into the `hooks` you may
+already have):
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "mcp__.*atlassian.*__execute(Write|Destructive)",
+        "hooks": [
+          { "type": "command", "command": "python3 ~/.claude/hooks/jira-worklog-hook.py" }
+        ]
+      }
+    ]
+  }
+}
+```
+
+The matcher is case-sensitive. If your Atlassian server's name is spelled with a capital A (as
+claude.ai's connector, `claude_ai_Atlassian`), use `mcp__.*[Aa]tlassian.*__execute(Write|Destructive)`.
+
+## The rules file
+
+Your rules live in `worklog-rules.md` in the factory's config directory: `$SF_CONFIG_DIR`, else
+`$XDG_CONFIG_HOME/software-factory`, else `~/.config/software-factory`. It is plain Markdown that
+you own and edit; the scripts only read it, and it is never part of the repository.
+
+Start from the template. From the factory's checkout, this resolves the config directory the same
+way the scripts do, creates it if needed, and copies the template there unless you already have
+a rules file:
+
+```sh
+dir="${SF_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/software-factory}"
+mkdir -p "$dir"
+cp -n scripts/worklog/worklog-rules.example.md "$dir/worklog-rules.md"
+```
+
+Run it in the shell that starts the factory, so that it sees the same `SF_CONFIG_DIR` and
+`XDG_CONFIG_HOME`.
+
+Then open the copy and replace its examples (`ABC-1` for meetings, "Team daily" to `ABC-2`, 8h days) with your own.
+Write rules the way you would explain them to a colleague: the daily target, how a half day off
+counts, which meeting goes to which ticket, what is never logged, how test runs count.
+
+### The front matter
+
+The file may start with a short front matter, `key: value` lines between two `---` lines. It is
+optional; it names your connectors, because their tool names depend on how you connected them.
+
+| Key | Meaning | Default | Allowed values | Example |
+| --- | --- | --- | --- | --- |
+| `atlassian_server` | The name of your Atlassian MCP server in Claude Code: the tools are `mcp__<atlassian_server>__…` | `atlassian` | letters, digits, `_` and `-` | `atlassian_server: atlassian` |
+| `calendar_tool` | The full name of your calendar's list tool | `mcp__claude_ai_Google_Calendar__list_events` | `mcp__<server>__<tool>`: any server (letters, digits, `_` and `-`), and a `<tool>` from this fixed list of calendar tools that only read, because it is allowed in a session that writes nothing: `list_events`, `search_events`, `get_event`, `list_calendars`, `listEvents`, `searchEvents`, `getEvent`, `listCalendars`, `list_gcal_events`, `fetch_gcal_event`, `list_gcal_calendars`, `gcal_list_events`, `gcal_get_event`, `gcal_list_calendars`. Any other tool name is refused. | `calendar_tool: mcp__claude_ai_Google_Calendar__list_events` |
+| `projects` | The Jira project prefixes that count as tickets in your activity | every key such as `ABC-12`, except `UTF`, `SHA`, `ISO`, `RFC`, `CVE`, `GHSA`, `TLS`, `HTTP`, `ES` and `ECMA` | a list of prefixes, each an upper-case letter and up to 19 of `A-Z`, `0-9`, `_` | `projects: [ABC, XYZ]` |
+
+An unknown key or an invalid value stops the scripts with one line naming the key and the form
+it expects.
+
+### Learn my rules
+
+Instead of writing the file by hand, use **Learn my rules** in the Worklog settings. It runs
+`scripts/worklog/learn.sh [--weeks N]` (8 weeks by default, any whole number of weeks from 1 up), which reads your own Jira
+worklogs of those weeks (`worklogAuthor = currentUser()`), your calendar and your activity, and
+drafts a rules file in the template's structure, with the evidence for each rule (for example
+"Team daily → ABC-2, 15m: in 18 of 20 weeks"). It runs `claude` with the same tool settings as
+`propose.sh` and writes nothing: the factory shows the draft as a difference to your current file
+and saves it only when you say yes.
+
+`learn.sh` prints one JSON document:
+
+```json
+{
+  "rules_markdown": "---\nprojects: [ABC]\n---\n# Worklog rules\n…",
+  "evidence": [{ "rule": "Team daily → ABC-2, 15m", "support": "in 18 of 20 weeks" }]
+}
+```
+
+## The activity
+
+`scripts/worklog/activity.mjs <from> [<to>] [--json]` shows what the proposal is based on, for
+the days from `<from>` to `<to>` (both `YYYY-MM-DD`, both included; `<to>` defaults to `<from>`),
+in your local time zone. It reads only, and resolves the factory's directories as the factory
+does (`SF_STATE_DIR`, `SF_CONFIG_DIR`, the XDG defaults).
+
+- **The factory's jobs**: each state change of a job, from the state directory's job records.
+- **Git**: your own commits (author e-mail equal to the checkout's `user.email`) and the `HEAD`
+  reflog, in the checkout of each workspace in `workspaces.json`.
+- **Claude Code chats**: only what you typed in interactive sessions, from
+  `${CLAUDE_CONFIG_DIR:-~/.claude}/projects/**/*.jsonl`. Subagents, tool results, the factory's
+  jobs and every `claude -p` run (the worklog scripts' own included) do not count.
+
+A signal counts for each ticket key in its branch name, commit message, job or message. A commit
+keeps the key of the branch it was made on after that branch is merged, whatever other branches
+reach it; the commits a branch started from are not its own. This holds for remote branches too:
+when a branch was merged by a fast-forward, so that it and the branch it was merged into point at
+the same commit, the reflogs show which of the two was there first. A ticket's
+weight is 3 × your commits + 1 × your typed messages + 1 × job state changes + 0.5 × reflog
+entries; the proposal splits the task time of the day by these weights.
+
+```sh
+$ scripts/worklog/activity.mjs 2026-03-02 2026-03-03
+2026-03-02  09:12-18:05  ABC-12 14, XYZ-3 2.5
+2026-03-03  no activity
+```
+
+With `--json` it prints `{from, to, tz, days: [{date, first, last, tickets: [{key, weight,
+signals: {commits, messages, jobs, reflog}}]}]}`; `first` and `last` are the local `HH:MM` of the
+day's first and last signal, or `null` on a day without one.
+
+## The proposal JSON
+
+A proposal command prints exactly one JSON document on stdout and nothing else, and exits 0. The
+factory refuses a document with any key not listed here, at any level.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `version` | the number `1` | The contract's version. |
+| `date` | `YYYY-MM-DD` | The day; equal to the command's argument. |
+| `rows` | list | The worklogs to have in Jira for the day. |
+| `rows[].issue` | issue key, `^[A-Z][A-Z0-9_]+-\d+$` | The ticket, such as `ABC-12`. |
+| `rows[].minutes` | integer, 1 to 720 | The time. |
+| `rows[].comment` | string, up to 500 characters | What was done, in a few English words. |
+| `rows[].kind` | `task` or `meeting` | Work on the ticket, or a meeting logged to it. |
+| `rows[].started` | optional, local `HH:MM` | When it started. |
+| `rows[].worklog_id` | optional, string | Set on a worklog already in Jira; absent on a new one. |
+| `left_out` | list | What was found but not proposed, and why. |
+| `left_out[].label` | string, up to 200 characters | What it is, such as "Lunch". |
+| `left_out[].reason` | string, up to 200 characters | Why it is left out, such as "never logged". |
+| `left_out[].issue`, `.minutes`, `.comment`, `.kind` | optional, as in `rows` | The row it would have been. |
+| `meetings` | list | The day's calendar events. |
+| `meetings[].start`, `.end` | local `HH:MM` | When it ran. |
+| `meetings[].title` | string, up to 200 characters | Its title. |
+| `meetings[].issue` | optional, issue key | The ticket it maps to. |
+| `meetings[].status` | optional, `logged`, `declined` or `not_logged` | Whether a row holds it. |
+| `note` | optional, string, up to 2,000 characters | Anything you should know about the day. |
+
+`rows`, `left_out` and `meetings` are always present (an empty list is `[]`).
+
+```json
+{
+  "version": 1,
+  "date": "2026-03-03",
+  "rows": [
+    { "issue": "ABC-12", "minutes": 405, "comment": "Fixed the login form validation", "kind": "task", "started": "09:00" },
+    { "issue": "ABC-2", "minutes": 15, "comment": "Team daily", "kind": "meeting", "started": "10:00", "worklog_id": "10001" },
+    { "issue": "ABC-1", "minutes": 60, "comment": "Sprint planning", "kind": "meeting", "started": "14:00" }
+  ],
+  "left_out": [
+    { "label": "Lunch", "reason": "never logged by the rules", "minutes": 30, "kind": "meeting" },
+    { "label": "XYZ-3", "reason": "under 15 minutes of activity", "issue": "XYZ-3", "minutes": 10, "kind": "task" }
+  ],
+  "meetings": [
+    { "start": "10:00", "end": "10:15", "title": "Team daily", "issue": "ABC-2", "status": "logged" },
+    { "start": "12:00", "end": "12:30", "title": "Lunch", "status": "not_logged" },
+    { "start": "14:00", "end": "15:00", "title": "Sprint planning", "issue": "ABC-1", "status": "logged" }
+  ],
+  "note": "The team daily was already logged."
+}
+```
+
+## Your own proposal command
+
+You can replace `propose.sh` with any program of your own: set the proposal command in the
+Worklog settings to its absolute path. The factory runs it directly (not through a shell) with the
+day `YYYY-MM-DD` as its only argument and `SF_CONFIG_DIR` and `SF_STATE_DIR` in its environment.
+It must be executable, print one proposal as above on stdout, and exit 0; anything else is a failed
+proposal. On a failure, print one line on stderr that says what went wrong. Your command may reuse
+`activity.mjs` for the signals and your rules file for the rules, or ignore both.
+
+## Approve
+
+A proposal waits on the Worklog page until you act on it. **Approve**
+writes the rows without a `worklog_id` to Jira as new worklogs on their tickets, through Claude Code
+and your Atlassian MCP server, so the guard hook checks every write. Rows with a `worklog_id` are
+already in Jira and stay as they are: the guard refuses changing or deleting a worklog. Nothing is
+written to Jira without your Approve.

@@ -293,7 +293,7 @@ strict: an unknown key, at the top or in an entry, makes the whole file invalid,
 refuses to start (`registry_invalid`).
 
 The top level is `{"workspaces": {<name>: <entry>}}` and, optionally, the morning digest's
-`"digest"` settings (below). A **name** is 1 to 64 characters of
+`"digest"` settings and the daily worklog's `"worklog"` settings (below). A **name** is 1 to 64 characters of
 `a-z`, `0-9` and `-`, starting and ending with a letter or digit.
 
 | Field | Required | Allowed | Meaning |
@@ -325,6 +325,76 @@ The top-level `digest` sets the morning digest; every key is optional:
 | `language` | `"English"` | The language of the digest's text (1 to 40 characters). |
 
 `sf serve` rereads the file at every check (once a minute), so a change applies without a restart.
+
+### The daily worklog (`worklog`)
+
+The top-level `worklog` makes the factory propose your work time of each working day, for you to
+edit and approve on the dashboard or with `sf worklog`. It is off unless `"on": true`: absent or
+off, nothing runs and nothing is written. Everything personal (your rules, meetings, ticket
+mappings, calendars) lives in the proposal command and your own files, never in the factory.
+Approving a day marks it approved; it writes nothing to Jira.
+
+| Field | Default | Allowed | Meaning |
+| --- | --- | --- | --- |
+| `on` | `false` | `true` or `false` | Whether the worklog runs. Turning it on from the dashboard is refused (`worklog_command_missing`) while the command is not an executable file. |
+| `command` | the factory repository's `scripts/worklog/propose.sh` | an absolute path | The proposal command (below). Set only on this machine's dashboard or in the file, never from another device (`command_local_only`). |
+| `day_minutes` | `480` | a whole number from 60 to 720 | Your daily target in minutes. |
+
+Example: `"worklog": { "on": true, "command": "/home/you/bin/propose-worklog", "day_minutes": 480 }`.
+An unknown key makes the whole file invalid, as everywhere in this file.
+
+**When it runs.** The first check that finds it on records that day as the switch-on date (in
+`<state dir>/worklog/meta.json`; turning it off and on again starts anew). On Monday to Friday
+(whatever the digest's `weekdays_only` says), at or after the earliest of the digest's `times`, and
+whether or not a workspace follows the digest, it proposes the previous working day (Monday's run
+proposes Friday). A day missed (the machine was off) is caught up: each check proposes the oldest
+working day without a record, from the working day before the switch-on date or 10 working days
+back, whichever is later, up to the previous working day. One run at a time. **Generate now**
+(`sf worklog run [YYYY-MM-DD]`, a Monday to Friday before today and at most 60 days ago) proposes a
+pending or failed day again: the rows you edited or added and the rows already in Jira stay, the
+untouched proposed rows, the left out items and the meetings are replaced.
+
+**The command.** The factory runs `<command> <YYYY-MM-DD>` without a shell, in
+`<state dir>/worklog/`, with the agents' session environment plus `HOME`, `PATH` and the factory's
+`SF_CONFIG_DIR` and `SF_STATE_DIR` as absolute paths (no other `SF_*` variable). It is stopped (its whole process
+group) after 15 minutes; when the command ends, what it left running in its group is stopped too. It
+prints one JSON document on stdout, of any size (kept in a file in `worklog/` until it ends); stderr and the exit code
+are kept as the run's log (its last 64 KB), after a successful run too. A non-zero exit, output that is not a valid
+proposal for the date asked, or the timeout leaves the day `failed` with the reason and the log; run
+it again once fixed.
+
+**The proposal** (version 1), strict at every level, so an unknown key is refused:
+
+| Key | Required | Allowed |
+| --- | --- | --- |
+| `version` | yes | the number `1` |
+| `date` | yes | `YYYY-MM-DD`, the date given as the argument |
+| `rows` | yes | the rows: `issue` (a Jira key such as `ABC-1`), `minutes` (a whole number, 1 to 720), `comment` (up to 500 characters), `kind` (`task` or `meeting`), optional `started` (local `HH:MM`) and optional `worklog_id` (a string, set when the row is already in Jira) |
+| `left_out` | yes | the items the command did not make rows of: `label` and `reason` (each up to 200 characters), optional `issue`, `minutes`, `comment` and `kind` as in `rows` |
+| `meetings` | yes | the day's meetings: `start` and `end` (local `HH:MM`), `title` (up to 200 characters), optional `issue`, optional `status` (`logged`, `declined` or `not_logged`) |
+| `note` | no | up to 2,000 characters |
+
+```json
+{
+  "version": 1,
+  "date": "2026-11-09",
+  "rows": [
+    { "issue": "ABC-1", "minutes": 240, "comment": "Report export", "kind": "task" },
+    { "issue": "ABC-2", "minutes": 30, "comment": "Planning", "kind": "meeting", "started": "10:00" },
+    { "issue": "ABC-3", "minutes": 60, "comment": "Review", "kind": "task", "worklog_id": "10001" }
+  ],
+  "left_out": [{ "label": "Lunch walk", "reason": "not work" }],
+  "meetings": [{ "start": "10:00", "end": "10:30", "title": "Planning", "issue": "ABC-2", "status": "not_logged" }],
+  "note": "No commits after 16:00."
+}
+```
+
+Each day is kept in `<state dir>/worklog/<YYYY-MM-DD>.json`: `pending` (to edit, approve or
+dismiss), `failed` (to run again or dismiss), `approved` or `dismissed` (on vacation, logged by hand,
+or another reason). Rows with a `started` keep it; meeting rows with one block their time; the other
+rows follow from 09:00 in list order. Approved and dismissed days are removed after 60 days; open
+ones stay. `sf worklog list`, `show <date>`, `run [<date>]`, `approve <date>` and
+`dismiss <date> vacation|by_hand|other` go through `sf serve`.
 
 A full example for two workspaces that the parser accepts (write your real home directory instead
 of `/home/you`):

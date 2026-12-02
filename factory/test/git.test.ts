@@ -42,6 +42,9 @@ const COMPUTED: readonly string[] = [
   // The user's Atlassian allowlist hook of the issue read (SF-311: issue_import.hook, an absolute
   // path the user sets), never git.
   'issue-import.ts: hook',
+  // The daily worklog's proposal command (worklog.command, an absolute path the user sets, or the
+  // repository's scripts/worklog/propose.sh), run without a shell, never git.
+  'worklog-run.ts: command',
 ];
 
 const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();

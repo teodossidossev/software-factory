@@ -1,5 +1,5 @@
 // The commands that go to sf serve over its socket, in one table (sf coordinator's, sf norms's, sf pins's and sf vision's
-// entries are written in src/coordinator.ts, src/norms.ts, src/pins.ts and src/vision.ts and spread into it): for each, its name, its
+// entries are written in src/coordinator.ts, src/norms.ts, src/pins.ts, src/vision.ts and src/worklog.ts and spread into it): for each, its name, its
 // arguments and flags as the help shows them, its help description, whether it answers while sf
 // update drains or builds, and the call it makes in sf serve. The CLI (src/cli.ts) builds its help
 // lines, its argument check and its socket call from it; sf serve's socket handler
@@ -24,6 +24,7 @@ import { stateDir } from './config.js';
 import type { TaskChecks } from './task-check.js';
 import { TICKET_DESCRIPTION, TICKET_PATTERN } from './task-file.js';
 import { VISION_ANSWERS, VISION_COMMANDS } from './vision.js';
+import { type Worklog, WORKLOG_ANSWERS, WORKLOG_COMMANDS } from './worklog.js';
 
 // A wrong command line: exit 2 from the CLI (with the help), bad_request from the socket.
 export class UsageError extends FactoryError {
@@ -39,6 +40,7 @@ export interface Serve {
   queue: RunQueue;
   checks: TaskChecks;
   digests: Digests;
+  worklog: Worklog;
   // The port the MCP endpoint bound; undefined until it listens.
   mcpPort(): number | undefined;
 }
@@ -243,6 +245,7 @@ export const COMMANDS = {
   ...NORMS_COMMANDS, ...VISION_COMMANDS, // sf norms: the norms in force, norms.json read at each call (src/norms.ts); sf vision (src/vision.ts).
   ...PINS_COMMANDS, // sf pins: the dashboard's pins, pins.json (src/pins.ts).
   ...FINDINGS_COMMANDS, // sf findings: a workspace's findings checklist (src/findings-checklist.ts).
+  ...WORKLOG_COMMANDS, // sf worklog: the daily worklog (src/worklog.ts).
 
   // The requests of sf's own steps, no command of their own.
   // sf info: whether sf serve answers; sf service install: which process does.
@@ -597,7 +600,7 @@ const ANSWERS = new Map<Command, (result: Result, flags: Flags) => Answer>([
   [COMMANDS.skillsSet, (result) => ({ lines: skillsLines(result as unknown as SkillsView), failed: false })],
   ...COORDINATOR_ANSWERS,
   ...NORMS_ANSWERS, ...VISION_ANSWERS, ...FINDINGS_ANSWERS,
-  ...PINS_ANSWERS,
+  ...PINS_ANSWERS, ...WORKLOG_ANSWERS,
   [COMMANDS.abort, (result, flags) => ({
     lines: [
       ...resultLines(result),

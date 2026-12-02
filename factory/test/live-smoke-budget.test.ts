@@ -1,4 +1,4 @@
-// End-to-end tests of `sf smoke` (SF-090) that halt a step on its time budget, split from
+// End-to-end tests of `sf smoke` that halt a step on its time budget, split from
 // test/live-smoke-halt.test.ts: each waits out the budget, so in one file they held the whole
 // suite's run. The shared helpers are test/support/live-smoke.ts's.
 import assert from 'node:assert/strict';

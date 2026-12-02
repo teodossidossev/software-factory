@@ -100,7 +100,7 @@ test('the gate runs without the user\'s Codex memories: the feature off and no m
   assert.ok(pairs.includes('-c memories.use_memories=false'), args.join(' '));
 });
 
-test('clean: Claude, then the gate in a read-only Codex in the worktree, then Clean; the argv, the prompt, the environment, gate.json, check, sf watch, sf info and the dashboard', async () => {
+test('clean: Claude and the gate in a read-only Codex in the worktree, then Clean; the argv, the prompt, the environment, gate.json, check, sf watch, sf info and the dashboard', async () => {
   const env = await newEnv('gate-clean', gateEnv());
   const repo = await newRepo(env, 'gate-clean-repo', false);
   await putTask(env, repo, 'G-1', 'Greet the reader');

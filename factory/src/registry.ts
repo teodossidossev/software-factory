@@ -19,9 +19,12 @@
 // `last_review_skill` (src/last-review.ts: the absolute path of the folder of the last review's
 // skill; absent: no last review) and an optional `issue_import` (src/issue-import.ts: on, the issue
 // key prefixes, the Jira site and the allowlist hook of the issue read; absent or off: no import).
+// The registry's optional top-level `worklog` sets the daily worklog (worklogSettings; absent or
+// off: no runs).
 import { mkdir, readFile, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import * as z from 'zod/v4';
 import { writeFileAtomic } from './atomic.js';
 import { FactoryError } from './errors.js';
@@ -137,6 +140,15 @@ const explainSettingsSchema = z.strictObject({
   model: z.string().min(1).optional(),
 });
 
+// The daily worklog (src/worklog.ts): on (absent: off), the proposal command's absolute path
+// (absent: the repository's scripts/worklog/propose.sh) and the daily target in minutes.
+export const WORKLOG_DAY_MINUTES = { min: 60, max: 720, default: 480 } as const;
+const worklogSettingsSchema = z.strictObject({
+  on: z.boolean().optional(),
+  command: absolutePath.optional(),
+  day_minutes: z.number().int().min(WORKLOG_DAY_MINUTES.min).max(WORKLOG_DAY_MINUTES.max).optional(),
+});
+
 // A workspace's label: what the dashboard's cards call it instead of its name; one line, trimmed.
 // The control characters are checked before the trim, so a line break or tab at either end is
 // refused, not trimmed away.
@@ -167,6 +179,7 @@ const registrySchema = z.strictObject({
   ),
   digest: digestSettingsSchema.optional(),
   explain: explainSettingsSchema.optional(),
+  worklog: worklogSettingsSchema.optional(),
 });
 
 export type Registry = z.infer<typeof registrySchema>;
@@ -203,6 +216,25 @@ export const EXPLAIN_DEFAULTS: ExplainSettings = { on: true, language: 'English'
 
 export function explainSettings(registry: Registry): ExplainSettings {
   return { ...EXPLAIN_DEFAULTS, ...registry.explain };
+}
+
+// The daily worklog's settings with their defaults: command_default says the command is the
+// repository's scripts/worklog/propose.sh (dist/src/registry.js is three levels below the
+// repository root), not one the file names.
+export interface WorklogSettings {
+  on: boolean;
+  command: string;
+  command_default: boolean;
+  day_minutes: number;
+}
+
+export function defaultWorklogCommand(): string {
+  return fileURLToPath(new URL('../../../scripts/worklog/propose.sh', import.meta.url));
+}
+
+export function worklogSettings(registry: Registry): WorklogSettings {
+  const { on, command, day_minutes } = registry.worklog ?? {};
+  return { on: on === true, command: command ?? defaultWorklogCommand(), command_default: command === undefined, day_minutes: day_minutes ?? WORKLOG_DAY_MINUTES.default };
 }
 
 // A workspace's digest switches, absent ones false.

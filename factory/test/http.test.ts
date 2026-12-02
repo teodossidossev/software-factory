@@ -102,6 +102,9 @@ test('statusOf maps each code as the dashboard did before SF-139; any other code
     planner_starting: 409, planning_copy_missing: 409, planning_copy_unsafe: 409, planning_copy_untrusted: 409,
     // New ticket's issue read: its refusals.
     issue_import_off: 409, issue_key_invalid: 400, issue_key_not_allowed: 403, issue_import_refused: 403, issue_import_unavailable: 503, issue_not_found: 404, issue_import_failed: 502,
+    // The daily worklog's refusals.
+    day_not_found: 404, invalid_row: 400, invalid_date: 400, command_local_only: 403,
+    worklog_off: 409, day_not_open: 409, run_busy: 409, worklog_command_missing: 409, invalid_worklog_settings: 400, worklog_unreadable: 409,
   };
   assert.deepEqual({ ...ERROR_STATUS }, before);
   for (const [code, status] of Object.entries(before)) {

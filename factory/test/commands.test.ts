@@ -3,7 +3,9 @@
 // serve's socket (bad_request) alike, both checked by checkArgs; the update gate follows the
 // table's openWhileUpdating; the CLI's lookup of a command and the argument check as units.
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { checkArgs, cliCommand, type Command, COMMAND_LIST, COMMANDS, socketName, UsageError, usageLine, usageMessage } from '../src/commands.js';
 import { FactoryError } from '../src/errors.js';
@@ -117,7 +119,7 @@ test('a wrong argument count gives the command\'s one message, from the CLI (exi
     return args === undefined ? [] : [runCli(env, [...words(command), ...args]).then((result) => ({ command, result }))];
   }));
   // Every count is right only for those whose arguments may all be left out (their --clear instead).
-  assert.deepEqual(CLI_COMMANDS.filter((command) => wrongCount(command) === undefined).map((command) => command.name), ['queue hold', 'coordinator status', 'coordinator link', 'norms']);
+  assert.deepEqual(CLI_COMMANDS.filter((command) => wrongCount(command) === undefined).map((command) => command.name), ['queue hold', 'coordinator status', 'coordinator link', 'norms', 'worklog run']);
   for (const { command, result } of fromCli) {
     assert.equal(result.code, 2, `${command.name}: ${result.stderr}`);
     assert.ok(result.stderr.startsWith(`sf: ${usageMessage(command)}\n\nUsage:\n`), `${command.name}: ${result.stderr.slice(0, 200)}`);
@@ -157,7 +159,7 @@ test('while sf update drains or builds, a command not open while updating is ref
       }
     }
     assert.deepEqual(COMMAND_LIST.filter((command) => command.openWhileUpdating === true).map(socketName).sort(),
-      ['check', 'coordinator', 'digest-latest', 'mcp-port', 'mr-comments', 'mr-list', 'mr-status', 'norms', 'pause', 'ping', 'pins', 'pins-clear', 'pins-resolve', 'queue-list', 'serve-busy', 'skills', 'vision']);
+      ['check', 'coordinator', 'digest-latest', 'mcp-port', 'mr-comments', 'mr-list', 'mr-status', 'norms', 'pause', 'ping', 'pins', 'pins-clear', 'pins-resolve', 'queue-list', 'serve-busy', 'skills', 'vision', 'worklog-list', 'worklog-show']);
     // From the CLI: refused with exit 1; the open pause reaches the job (there is none).
     const accept = await runCli(env, ['accept', 'app', 'T-1']);
     assert.equal(accept.code, 1);
@@ -247,6 +249,26 @@ test('sf coordinator wait-request: exit 3 on its timeout, 0 with the time of a r
     assert.match(wrong.stderr, /--timeout must be a whole number/);
   } finally {
     stream.close();
+    await stop(served);
+  }
+});
+
+test('sf worklog goes through sf serve; without the worklog block the reads answer, the actions are worklog_off, and no file is written', E2E, async () => {
+  const env = await newEnv('commands-worklog');
+  const served = await serve(env);
+  try {
+    const list = await runCli(env, ['worklog', 'list']);
+    assert.equal(list.code, 0, list.stderr);
+    assert.match(list.stdout, /^worklog: off, 8h 00m a day.*\nopen: none\nhistory: none\n$/);
+    const run = await runCli(env, ['worklog', 'run']);
+    assert.equal(run.code, 1);
+    assert.match(run.stderr, /The daily worklog is off/);
+    const show = await runCli(env, ['worklog', 'show', '2026-11-10']);
+    assert.equal(show.code, 1);
+    assert.match(show.stderr, /There is no worklog for 2026-11-10/);
+    assert.equal((await runCli(env, ['worklog', 'dismiss', '2026-11-10', 'sick'])).code, 2);
+    assert.equal(existsSync(join(env.state, 'worklog')), false);
+  } finally {
     await stop(served);
   }
 });

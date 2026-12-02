@@ -7,7 +7,7 @@
 // context.
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Changes } from './changes.js';
-import type { DashboardActions, DashboardChecks, DashboardDigests, DashboardHealth, DashboardIssues, DashboardPlanner, DashboardQueue, DashboardSetup } from './dashboard.js';
+import type { DashboardActions, DashboardChecks, DashboardDigests, DashboardHealth, DashboardIssues, DashboardPlanner, DashboardQueue, DashboardSetup, DashboardWorklog } from './dashboard.js';
 import type { jobsPayload, ToolCallCounter } from './dashboard-payloads.js';
 import { type JobKey, type JobRoute, postRoute, type QueueRoute } from './dashboard-routes.js';
 import { sameSecret } from './http.js';
@@ -27,8 +27,8 @@ export interface DashboardCookie {
 
 // Everything the dashboard's modules share for as long as it runs, built once by startDashboard.
 // The options: stateDir, gateOn (SF_GATE), remoteOrigins and onWorkspacesChanged; jobs, actions,
-// setup, checks, queue, digests, health, planner, issues and prototypes as startDashboard got them
-// (the last seven undefined without). tokenText and cookies: the token and the cookie of a token
+// setup, checks, queue, digests, health, planner, issues, worklog and prototypes as startDashboard
+// got them (the last eight undefined without). tokenText and cookies: the token and the cookie of a token
 // visit on each side (the local name set once the listener has its port). files: the page's static files and
 // scripts by path. streams: the open event streams. toolCalls, changes, history and stats: the
 // readers with their caches. send, empty, body and refuseRead: the answers every module writes. jobsOf: the
@@ -48,6 +48,7 @@ export interface DashboardContext {
   readonly health: DashboardHealth | undefined;
   readonly planner: DashboardPlanner | undefined;
   readonly issues: DashboardIssues | undefined;
+  readonly worklog: DashboardWorklog | undefined;
   readonly prototypes: string | undefined;
   readonly tokenText: string;
   readonly cookies: { local: DashboardCookie; remote: DashboardCookie };
@@ -152,7 +153,12 @@ export type Target =
   // A request for the coordinator's status (a click on Zen's screen): POST
   // api/coordinator/request, POST only.
   | { kind: 'coordinator-request' }
+  // The daily worklog's actions, POST only: api/worklog/settings and api/worklog/run, and
+  // api/worklog/<date>/rows, approve and dismiss (date as the path has it, checked by the service).
+  | { kind: 'worklog'; action: WorklogAction; date: string }
   | { kind: 'read' };
+
+export type WorklogAction = 'settings' | 'run' | 'rows' | 'approve' | 'dismiss';
 
 export function targetOf(path: string[]): Target {
   const [api, kind, a, b, c] = path;
@@ -216,6 +222,12 @@ export function targetOf(path: string[]): Target {
   }
   if (kind === 'skills' && path.length === 4 && a === 'roles' && b !== undefined) {
     return { kind: 'skill-roles', role: b };
+  }
+  if (kind === 'worklog' && path.length === 3 && (a === 'settings' || a === 'run')) {
+    return { kind: 'worklog', action: a, date: '' };
+  }
+  if (kind === 'worklog' && path.length === 4 && a !== undefined && (b === 'rows' || b === 'approve' || b === 'dismiss')) {
+    return { kind: 'worklog', action: b, date: a };
   }
   if (kind === 'coordinator' && path.length === 3 && a === 'request') {
     return { kind: 'coordinator-request' };
@@ -357,10 +369,13 @@ export interface Post {
   openWhileUpdating?: boolean;
   // A check before the body is read; false answers an empty 404.
   exists?: () => Promise<boolean>;
-  // The job's ticket, which "confirm" must equal on the remote port (the confirm routes of
-  // POST_ROUTES).
+  // What "confirm" must equal on the remote port: the job's ticket (the confirm routes of
+  // POST_ROUTES) or the worklog day's date; confirmWhat names it in the refusal (default: the
+  // job's ticket).
   confirm?: string;
-  call: (data: unknown) => (() => Promise<unknown>) | undefined;
+  confirmWhat?: string;
+  // remote: the request came on the remote port.
+  call: (data: unknown, remote: boolean) => (() => Promise<unknown>) | undefined;
   // The raw body's bound in bytes; MAX_ACTION_BODY_BYTES by default.
   bodyLimit?: number;
   // The body is the raw bytes of an image, not JSON: Content-Type

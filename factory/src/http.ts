@@ -105,6 +105,11 @@ export const ERROR_STATUS: Readonly<Record<string, number>> = {
   // that is not one or not the workspace's, a refusal of the user's allowlist hook, the Atlassian
   // server not connected or no hook to run, no such issue, a read that failed.
   issue_import_off: 409, issue_key_invalid: 400, issue_key_not_allowed: 403, issue_import_refused: 403, issue_import_unavailable: 503, issue_not_found: 404, issue_import_failed: 502,
+  // The daily worklog (src/worklog.ts): no such day; a row or a date refused; the command set from
+  // another device; the worklog off, a day not open for the action, a run going, a command that
+  // cannot run; settings out of bounds; a day file the factory cannot read.
+  day_not_found: 404, invalid_row: 400, invalid_date: 400, command_local_only: 403,
+  worklog_off: 409, day_not_open: 409, run_busy: 409, worklog_command_missing: 409, invalid_worklog_settings: 400, worklog_unreadable: 409,
 };
 
 // The HTTP status of a FactoryError's code: ERROR_STATUS's, else fallback.

@@ -41,6 +41,7 @@ import { postHandlers } from './dashboard-posts.js';
 import { readHandlers } from './dashboard-reads.js';
 import { FactoryError } from './errors.js';
 import type { Digests } from './digest-run.js';
+import type { Worklog } from './worklog.js';
 import type { Execution } from './execution.js';
 import type { HealthMonitor } from './health.js';
 import type { ImportedIssue } from './issue-import.js';
@@ -153,6 +154,8 @@ export type DashboardSetup = Pick<Setup, 'workspaces' | 'addWorkspace' | 'editWo
 
 // The morning digest: the list, one record, a manual run.
 export type DashboardDigests = Pick<Digests, 'list' | 'read' | 'start'>;
+// The daily worklog (src/worklog.ts): the list, one day, a run, the rows, approve, dismiss, the settings.
+export type DashboardWorklog = Pick<Worklog, 'list' | 'show' | 'start' | 'rows' | 'approve' | 'dismiss' | 'saveSettings'>;
 // The health checks' last result (sf serve's HealthMonitor).
 export type DashboardHealth = Pick<HealthMonitor, 'list'>;
 // The planned ticket page's planner session (src/planner-session.ts) for startDashboard: start
@@ -339,12 +342,13 @@ function printableLogin(login: string): string {
 // answer an empty 404 and the page payload's planner_session is null); prototypes: the planners'
 // prototypes folder (src/prototypes.ts prototypesRoot), none without (the prototype routes answer
 // an empty 404 and a ticket's lists are empty); issues: the issue read of New ticket, none without
-// (POST api/tickets/<ws>/<ticket>/import answers an empty 404).
+// (POST api/tickets/<ws>/<ticket>/import answers an empty 404); worklog: the daily worklog, none
+// without (the api/worklog routes answer an empty 404).
 export async function startDashboard(
   port: number, stateDir: string, jobs: JobStore, actions: DashboardActions, setup: DashboardSetup = NO_SETUP,
-  { gate: gateOn = true, checks, queue, onWorkspacesChanged, digests, health, planner, prototypes, issues, remoteOrigins = [], remoteLogins = [], remotePort = DEFAULT_DASHBOARD_REMOTE_PORT }: {
+  { gate: gateOn = true, checks, queue, onWorkspacesChanged, digests, health, planner, prototypes, issues, worklog, remoteOrigins = [], remoteLogins = [], remotePort = DEFAULT_DASHBOARD_REMOTE_PORT }: {
     gate?: boolean; checks?: DashboardChecks; queue?: DashboardQueue; onWorkspacesChanged?: () => void; digests?: DashboardDigests; health?: DashboardHealth; planner?: DashboardPlanner;
-    prototypes?: string; issues?: DashboardIssues;
+    prototypes?: string; issues?: DashboardIssues; worklog?: DashboardWorklog;
     remoteOrigins?: readonly string[]; remoteLogins?: readonly string[]; remotePort?: number;
   } = {},
 ): Promise<RunningDashboard> {
@@ -439,7 +443,7 @@ export async function startDashboard(
 
   // origin, the exact origin of the page, is known once the listener has its port.
   const ctx: DashboardContext = {
-    stateDir, gateOn, remoteOrigins, onWorkspacesChanged, jobs, actions, setup, checks, queue, digests, health, planner, issues, prototypes, tokenText, cookies, files, streams,
+    stateDir, gateOn, remoteOrigins, onWorkspacesChanged, jobs, actions, setup, checks, queue, digests, health, planner, issues, worklog, prototypes, tokenText, cookies, files, streams,
     toolCalls, changes, history, stats, send, empty, body, refuseRead, jobsOf, origin: '',
   };
   const feed = changeFeed(ctx);
@@ -499,7 +503,7 @@ export async function startDashboard(
       }
     };
     const what = targetOf(path);
-    if (what.kind === 'action' || what.kind === 'workspace-remove' || what.kind === 'ticket-action' || what.kind === 'ticket-owner' || what.kind === 'ticket-chat' || what.kind === 'workspace-edit' || what.kind === 'digest-settings' || what.kind === 'digest-run' || what.kind === 'mr-job' || what.kind === 'pin' || what.kind === 'coordinator-request' || what.kind === 'ticket-import') {
+    if (what.kind === 'action' || what.kind === 'workspace-remove' || what.kind === 'ticket-action' || what.kind === 'ticket-owner' || what.kind === 'ticket-chat' || what.kind === 'workspace-edit' || what.kind === 'digest-settings' || what.kind === 'digest-run' || what.kind === 'mr-job' || what.kind === 'pin' || what.kind === 'coordinator-request' || what.kind === 'ticket-import' || what.kind === 'worklog') {
       if (req.method !== 'POST') {
         empty(res, 405, { allow: 'POST' });
         return;

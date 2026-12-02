@@ -1,6 +1,6 @@
 // The dashboard's reads: the GET route table (the page's files, the JSON payloads, a job's
 // detail, Stream, MR text, Merge request screen, Changes and iteration files, the Stats page, the
-// digests, the health checks, the coordinator's state, a workspace's vision page, a ticket's
+// digests, the daily worklog, the health checks, the coordinator's state, a workspace's vision page, a ticket's
 // prototypes, the pins, the planned ticket page, a ticket's planner session, a Task file, a
 // ticket's images, a workspace's merge requests) and the Task check's GET. Nothing here changes
 // anything but the record of a planner session that ended, which its read removes
@@ -80,7 +80,7 @@ export async function coordinatorView(stateDir: string, jobs: JobStore): Promise
 // route: a GET through the route table, an empty 404 when no route matches; checkView: GET
 // api/tickets/<ws>/<ticket>/check.
 export function readHandlers(ctx: DashboardContext) {
-  const { jobs, actions, setup, checks, queue, digests, health, planner, prototypes, gateOn, files, changes, history, stats, empty, body, refuseRead, jobsOf } = ctx;
+  const { jobs, actions, setup, checks, queue, digests, worklog, health, planner, prototypes, gateOn, files, changes, history, stats, empty, body, refuseRead, jobsOf } = ctx;
 
   // The GET routes, matched in order against the path: a pattern's segments must equal the path's,
   // "*" stands for any one segment and hands it to the handler; when, if given, must hold too. A
@@ -116,6 +116,10 @@ export function readHandlers(ctx: DashboardContext) {
     // The morning digest: the list, newest first, and one stored record.
     { pattern: 'api/digests', when: (query) => digests !== undefined && noQuery(query), handler: async ({ res }) => sendJson(res, 200, await digests!.list()) },
     { pattern: 'api/digests/*', when: (query) => digests !== undefined && noQuery(query), handler: ({ res, params: [id] }) => digestRecord(res, id!) },
+    // The daily worklog (src/worklog.ts): the settings, the open days, the history and the run
+    // going; one day with each row's action and start (a missing day is 404 day_not_found with its message).
+    { pattern: 'api/worklog', when: (query) => worklog !== undefined && noQuery(query), handler: ({ res }) => hostRead(res, worklog!.list()) },
+    { pattern: 'api/worklog/*', when: (query) => worklog !== undefined && noQuery(query), handler: ({ res, params: [date] }) => worklogDay(res, date!) },
     { pattern: 'api/tickets/*/*/page', handler: ({ res, params, query }) => ticketPage(res, params, query) },
     { pattern: 'api/tickets/*/*/task', handler: ({ res, params, query }) => taskText(res, params, query) },
     { pattern: 'api/tickets/*/*/planner', when: (query) => planner !== undefined && noQuery(query), handler: ({ res, params }) => plannerRead(res, params) },
@@ -206,6 +210,18 @@ export function readHandlers(ctx: DashboardContext) {
   // GET api/digests/<id>: one stored digest, or an empty 404.
   async function digestRecord(res: ServerResponse, id: string): Promise<void> {
     await sendFound(res, digests!.read(id));
+  }
+
+  // GET api/worklog/<date>: the day, or the refusal with its code and message, day_not_found's 404 too.
+  async function worklogDay(res: ServerResponse, date: string): Promise<void> {
+    try {
+      sendJson(res, 200, await worklog!.show(date));
+    } catch (error) {
+      if (!(error instanceof FactoryError)) {
+        throw error;
+      }
+      sendJson(res, statusOf(error.code), { ok: false, error: { code: error.code, message: error.message } });
+    }
   }
 
   // GET api/jobs/<ws>/<ticket>: the job's detail. A handed-over job: origin is asked for

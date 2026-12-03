@@ -30,6 +30,7 @@ logged, how time off counts. Where the rules and these instructions differ, foll
   Never propose more than the target, unless worklogs already in Jira exceed it.
 - Every worklog already in Jira for the day comes back as a row with its `worklog_id`, its issue,
   its minutes, its `started` time and its comment, and counts toward the target. Do not change it.
+  A worklog of 0 seconds is a deleted one: leave it out.
 - Meetings from the calendar are mapped to tickets by the rules. A meeting the user declined, and
   one the rules never log, go to `left_out` with the reason. A meeting with no rule goes to
   `left_out` with the reason "no rule for this meeting" unless the rules say what to do.

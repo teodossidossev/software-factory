@@ -10,16 +10,21 @@ whose name contains "atlassian", in any case) whose operation name (tool_input.n
 the user's other Jira and Confluence tools work as before.
 
 A worklog call may have only the top-level keys name, inputs and cloudId. The one worklog
-operation it lets through is addOrEditJiraIssueWorklog, in two forms. An add has no worklogId, and
+operation it lets through is addOrEditJiraIssueWorklog, in three forms. An add has no worklogId, and
 its inputs are only cloudId, issueIdOrKey, timeSpent, started and comment. An update has a
 worklogId that is a string of 1 to 20 digits, and its inputs are only cloudId, issueIdOrKey,
 worklogId, timeSpent and comment: it never changes a worklog's start. In both, each input is
 valid: timeSpent is "<H>h", "<M>m" or "<H>h <M>m" (H 1 to 12, M 1 to 59, no leading zero), 1 to
 720 minutes in all, so never "0h"; started is a real date and time, with an offset from -14:00 to
 +14:00 if it has one; a cloudId, wherever it is given, is a non-empty id or host name (null is
-not). Every other worklog call (an update with started or another worklogId, a delete, any other
-operation) and every invalid add or update is denied with the reason. Input it cannot read is
-denied too (exit 2). Python 3.10+, standard library only.
+not). A delete edits a worklog to 0h (no worklog delete operation is documented): its inputs are
+only issueIdOrKey, a worklogId of 1 to 20 digits and timeSpent "0h", with cloudId as for an add.
+"0h" passes in no other form: without a worklogId, or with comment, started or any other input,
+it is denied with the reason an add or an update would get, and so are "0m" and "0h 0m". The
+forms are checked the same under either execute tool. Every other worklog call (an update with
+started or another worklogId, any operation other than addOrEditJiraIssueWorklog, such as
+deleteJiraIssueWorklog) and every invalid add, update or delete is denied with the reason. Input
+it cannot read is denied too (exit 2). Python 3.10+, standard library only.
 """
 
 import datetime
@@ -32,6 +37,8 @@ ADD = "addOrEditJiraIssueWorklog"
 TOP_KEYS = {"name", "inputs", "cloudId"}
 ADD_KEYS = {"cloudId", "issueIdOrKey", "timeSpent", "started", "comment"}
 UPDATE_KEYS = {"cloudId", "issueIdOrKey", "worklogId", "timeSpent", "comment"}
+DELETE_KEYS = {"cloudId", "issueIdOrKey", "worklogId", "timeSpent"}
+DELETE_TIME_SPENT = "0h"
 WORKLOG_ID = re.compile(r"[0-9]{1,20}", re.ASCII)
 HOURS = r"([1-9]|1[0-2])h"
 MINUTES = r"([1-9]|[1-5][0-9])m"
@@ -90,6 +97,19 @@ def problem_of_update(tool_input, inputs):
     return problem_of_values(tool_input, inputs)
 
 
+def is_delete_form(inputs):
+    """Whether the call has the delete's form: a worklogId, timeSpent "0h" and no input beyond DELETE_KEYS."""
+    return "worklogId" in inputs and inputs.get("timeSpent") == DELETE_TIME_SPENT and set(inputs) <= DELETE_KEYS
+
+
+def problem_of_delete(tool_input, inputs):
+    """The reason a delete (an edit to 0h) is refused, or None when it is valid."""
+    worklog_id = inputs["worklogId"]
+    if not (isinstance(worklog_id, str) and WORKLOG_ID.fullmatch(worklog_id)):
+        return "worklogId must be a string of 1 to 20 digits"
+    return problem_of_target(tool_input, inputs)
+
+
 def problem_of_add(tool_input, inputs):
     """The reason an add is refused, or None when it is valid."""
     unknown = sorted(set(inputs) - ADD_KEYS)
@@ -98,8 +118,8 @@ def problem_of_add(tool_input, inputs):
     return problem_of_values(tool_input, inputs)
 
 
-def problem_of_values(tool_input, inputs):
-    """The reason an add's or an update's values are refused, or None when they are valid."""
+def problem_of_target(tool_input, inputs):
+    """The reason a call's cloudId or issueIdOrKey is refused, or None when they are valid."""
     # A cloudId given (at the top level or in inputs) must be valid, null included.
     for holder in (tool_input, inputs):
         if "cloudId" in holder and not (isinstance(holder["cloudId"], str) and CLOUD_ID.fullmatch(holder["cloudId"])):
@@ -107,6 +127,14 @@ def problem_of_values(tool_input, inputs):
     issue = inputs.get("issueIdOrKey")
     if not (isinstance(issue, str) and ISSUE.fullmatch(issue)):
         return "issueIdOrKey must be an issue key such as ABC-12 or a numeric id"
+    return None
+
+
+def problem_of_values(tool_input, inputs):
+    """The reason an add's or an update's values are refused, or None when they are valid."""
+    target = problem_of_target(tool_input, inputs)
+    if target is not None:
+        return target
     if "timeSpent" not in inputs:
         return "timeSpent is missing"
     if time_spent_minutes(inputs["timeSpent"]) is None:
@@ -139,7 +167,9 @@ def problem_of(call):
     if not isinstance(inputs, dict):
         return "inputs must be an object"
     if name != ADD:
-        return f"{name} is not allowed: only {ADD} adding a new worklog or updating one's time and comment is"
+        return f"{name} is not allowed: only {ADD} adding a new worklog, updating one's time and comment, or setting one to 0h is"
+    if is_delete_form(inputs):
+        return problem_of_delete(tool_input, inputs)
     if "worklogId" in inputs:
         return problem_of_update(tool_input, inputs)
     return problem_of_add(tool_input, inputs)

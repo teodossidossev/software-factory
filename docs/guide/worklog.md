@@ -65,8 +65,13 @@ malformed one with the reason. It lets through only a well-formed new worklog
 `timeSpent`, `started` and `comment`, and a `timeSpent` such as `1h`, `45m` or `1h 30m` of at
 most 12 hours) and a well-formed update of a worklog's time and comment
 (`addOrEditJiraIssueWorklog` with a `worklogId` of digits, with only `cloudId`, `issueIdOrKey`,
-`worklogId`, `timeSpent` and `comment`). It refuses deleting a worklog, changing its start
-(`started` with a `worklogId`) and any other worklog operation. Every other call passes
+`worklogId`, `timeSpent` and `comment`). It also lets through a delete, the edit of a worklog to
+0h (`addOrEditJiraIssueWorklog` with only `issueIdOrKey`, a `worklogId` of digits, `timeSpent`
+`"0h"` and `cloudId`): no worklog delete operation is documented, so Approve deletes this way. It
+refuses `0h` anywhere else (without a `worklogId`, or beside a `comment`, a `started` or any
+other input), as it refuses `0m` and `0h 0m`, changing a worklog's start (`started` with a
+`worklogId`) and every worklog operation other than `addOrEditJiraIssueWorklog` (such as
+`deleteJiraIssueWorklog`), whichever of the two execute tools calls it. Every other call passes
 untouched: it never grants a permission, so your other Jira and Confluence tools work exactly as
 before, in every session.
 
@@ -248,7 +253,9 @@ Worklog settings to its absolute path. The factory runs it directly (not through
 day `YYYY-MM-DD` as its only argument and `SF_CONFIG_DIR` and `SF_STATE_DIR` in its environment.
 It must be executable, print one proposal as above on stdout, and exit 0; anything else is a failed
 proposal. On a failure, print one line on stderr that says what went wrong. Your command may reuse
-`activity.mjs` for the signals and your rules file for the rules, or ignore both.
+`activity.mjs` for the signals and your rules file for the rules, or ignore both. Leave out a
+worklog of 0 seconds that Jira shows for the day: Approve deletes a worklog by setting it to 0h,
+and a row of 0 minutes is refused.
 
 ## Approve
 
@@ -257,18 +264,27 @@ A proposal waits on the Worklog page until you act on it. Nothing is written to 
 
 Approve writes every row that is not in Jira yet (its action is `add`) as a new worklog on its
 ticket, updates every row already in Jira whose time or comment changed (its action is
-`update`), and answers once the writes end. The factory holds no Jira token: it runs one short
-Claude Code session with your Atlassian MCP server alone (the server named `atlassian`, signed in
-with `/mcp`), no other tool and none of your settings, and that session may only:
+`update`), deletes the worklog of every row already in Jira that you deleted (`delete`), moves
+the worklog of every row already in Jira that you moved to another ticket (`move`), and answers
+once the writes end. The factory holds no Jira token: it runs one short Claude Code session with
+your Atlassian MCP server alone (the server named `atlassian`, signed in with `/mcp`), no other
+tool and none of your settings, and that session may only:
 
 1. read each ticket's worklogs of that day (`listJiraIssueWorklogs`, at most 100),
 2. add each row once (`addOrEditJiraIssueWorklog` without a `worklogId`), with exactly the row's
    ticket, its time as `timeSpent` (such as `15m`, `1h` or `1h 30m`), its computed start as
    `started` (such as `2026-03-03T09:00:00.000+0100`, in the time zone of the machine that runs
-   the factory) and its comment, and
+   the factory) and its comment,
 3. update each changed row once (`addOrEditJiraIssueWorklog` with a `worklogId`), with exactly
    the worklog's ticket and id, the row's time and its comment. An update never changes the
-   start: the worklog keeps the start Jira has.
+   start: the worklog keeps the start Jira has,
+4. delete each deleted row's worklog once, by the edit to 0h (`addOrEditJiraIssueWorklog` with
+   only the worklog's ticket and id and `timeSpent` `"0h"`: no worklog delete is documented), and
+   read its ticket again when Jira's answer does not show the worklog at 0 seconds, and
+5. move each moved row: first delete its worklog on the old ticket as above, then, once the
+   delete is confirmed, add the row on its new ticket as in step 2, with the start the day shows
+   for it. The delete is sent only once the worklogs of both tickets were read, so the add can
+   be checked.
 
 Every call goes through two checks first: the factory's own, which refuses any call that is not
 one of these exactly, and then your guard hook (the `hook` setting below), which refuses on any
@@ -279,6 +295,16 @@ Jira's answers:
 - **updated**: the worklog in Jira now has the row's time and comment. An update whose worklog
   is no longer in Jira that day fails and sends nothing; one that Jira already matches sends
   nothing and counts as updated.
+- **deleted**: the deleted row's worklog is gone, and the row leaves the day. Jira may keep a
+  deleted worklog at 0h or remove it; the factory counts a worklog of 0 seconds as deleted (it is
+  never a duplicate, and never updated), so either way one approve removes the row. A delete whose
+  worklog is already gone sends nothing. If Jira refuses the 0h edit, the row ends failed
+  `unconfirmed` with Jira's message: approve again, and if Jira refuses again, delete the worklog
+  in Jira by hand and approve once more; the retry reads Jira first and removes the row.
+- A moved row ends **written** (or already in Jira) on its new ticket once its old worklog is
+  deleted and its add is done. When the old worklog is gone but the add failed, the row stays as
+  a row to add on its new ticket, with the add's reason. When the old worklog could not be
+  deleted, nothing is added, and the row stays to move with the delete's reason.
 - **already in Jira**: the ticket already has a worklog that starts at the same minute with the
   same time; it is not written again, and the row takes that worklog's id and the comment Jira has
   for it, with any secret in it (a key or a token) replaced by `[redacted]`. When that comment
@@ -302,15 +328,17 @@ the writes, the day becomes `partly_logged` at the next start, its unwritten row
 factory, may already be in Jira: until an approve reads Jira for it, its ticket, time and start
 stay as they are, so the row cannot be
 removed or deleted, and a change to the rows before it that would move its start is refused too.
-Its comment can still change. A changed row already in Jira whose update was not confirmed, or
-was interrupted, stays to update until an approve reads Jira for it, even if you change it back.
-Until the Worklog page shows them, `sf worklog show <date>` lists each row's result and reason.
+Its comment can still change. A moved row whose delete was not confirmed, or was interrupted,
+keeps its new ticket, time and start the same way, until an approve reads both tickets for it:
+while the old worklog is there, the retry deletes it again, then adds the row; once it is gone,
+the retry adds the row only when the new ticket does not have it already. A changed, deleted or
+moved row already in Jira whose write was not confirmed, or was interrupted, keeps its action
+until an approve reads Jira for it, even if you change it back. Until the Worklog page shows
+them, `sf worklog show <date>` lists each row's result and reason.
 
-Rows already in Jira that you moved to another ticket or deleted are not written by this
-version: they keep the day `partly_logged`, with a reason that names the factory ticket that adds them. A day with no row to
-add or update closes without a session.
+A day with no row to write closes without a session.
 
-Approve needs two settings when the day has a row to add or update; without them it is refused with
+Approve needs two settings when the day has a row to write; without them it is refused with
 `worklog_jira_unset`. Set them in the `worklog` block of `workspaces.json`, or through
 `POST api/worklog/settings`:
 

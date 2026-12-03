@@ -1,8 +1,11 @@
-// The pure rules of the worklog's writes to Jira (src/worklog-jira.ts): the values a write passes
+// The pure rules of the worklog's writes to Jira (src/worklog-jira.ts): the rows to write and the
+// checks that fail an update, delete or move before the session, the values a write passes
 // (Jira's timeSpent and started of a row, the day's bounds for the read), the reading of the
-// tools' answers (the worklog a write created, Jira's messages, a read's worklog list, a comment
-// as plain text), an answer's confirmation of an update, and the read's verdict on the worklog an
-// update changes.
+// tools' answers (the worklog a write created, Jira's messages, a read's worklog list without the
+// worklogs of 0 seconds, a comment as plain text), an answer's confirmation of an update or a
+// delete, the read's verdict on the worklog an update or a delete changes, the calls' shapes (a
+// delete's 0h edit among them), a delete's outcome (a delete row's, or a move's first call), and
+// the results of a delete row and of a move (its delete's outcome, then its add's result).
 import { dateOf, MAX_ROW_MINUTES } from './worklog-store.js';
 
 export const LIST_MAX_RESULTS = 100;
@@ -13,8 +16,99 @@ export const WORKLOG_ID = /^[0-9]{1,20}$/;
 
 export const TOO_MANY = 'too many worklogs that day to check for duplicates';
 
+// The characters of a worklog id a reason shows.
+const MAX_SHOWN_ID_CHARS = 20;
+
 const pad = (value: number, width = 2): string => String(value).padStart(width, '0');
 export const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+
+// ---------- The rows to write ----------
+
+interface RowFields {
+  id: string;
+  issue: string;
+  minutes: number;
+  comment: string;
+  // An earlier approval left its write unconfirmed: Jira may hold it already (an add's or a move's
+  // sent issue, time and start; an update's or a delete's unsure snapshot).
+  unconfirmed?: boolean | undefined;
+}
+
+// A row in Jira: its snapshot's worklog id and issue (the worklog an update, delete or move changes).
+interface InJira {
+  worklogId: string;
+  jiraIssue: string;
+}
+
+// One added row of the day to write: its id, issue, minutes, comment and computed start (HH:MM).
+export interface AddRow extends RowFields {
+  action: 'add';
+  start: string;
+}
+
+// One row in Jira whose time or comment changed: the row's minutes and comment (its start is never sent).
+export interface UpdateRow extends RowFields, InJira {
+  action: 'update';
+}
+
+// One deleted row in Jira: its worklog is edited to 0h.
+export interface DeleteRow extends RowFields, InJira {
+  action: 'delete';
+}
+
+// One row in Jira moved to another issue: its worklog deleted, then the row added on its issue as an
+// add (its issue, minutes, comment and start as the day shows them).
+export interface MoveRow extends RowFields, InJira {
+  action: 'move';
+  start: string;
+}
+
+export type WriteRow = AddRow | UpdateRow | DeleteRow | MoveRow;
+
+// One row's result. A skipped duplicate carries the comment Jira has for the matched worklog
+// (redacted): its snapshot. An updated or deleted row carries its worklog's id. A failed row says
+// whether Jira may hold its write all the same (unconfirmed): sent without a confirmation in this
+// session, or unconfirmed before and not checked by this session's read; a failed move whose old
+// worklog is gone says deleted.
+export type RowResult =
+  | { row: string; result: 'written'; worklog_id: string }
+  | { row: string; result: 'updated'; worklog_id: string }
+  | { row: string; result: 'deleted'; worklog_id: string }
+  | { row: string; result: 'skipped_duplicate'; worklog_id: string; comment: string }
+  | { row: string; result: 'failed'; reason: string; unconfirmed: boolean; deleted?: true };
+
+// The refusal of an update, delete or move that is never sent: its snapshot's worklog id is not a
+// Jira id (digits only), or another row of the day holds that worklog too (two rows cannot both be
+// what one worklog holds). Undefined for any other row.
+export function refusedBeforeSession(row: WriteRow, holders: ReadonlyMap<string, number>): string | undefined {
+  if (row.action === 'add') {
+    return undefined;
+  }
+  if (!WORKLOG_ID.test(row.worklogId)) {
+    const shown = Array.from(row.worklogId).slice(0, MAX_SHOWN_ID_CHARS).join('');
+    return `worklog id "${shown}" is not a Jira worklog id (digits only), so Approve does not change it: make the change in Jira by hand`;
+  }
+  if ((holders.get(row.worklogId) ?? 0) > 1) {
+    return `worklog ${row.worklogId} is held by more than one row of this day, so Approve does not change it: make the change in Jira by hand`;
+  }
+  return undefined;
+}
+
+// How many rows hold each worklog id: the day's rows (held) or the updates, deletes and moves
+// sent, whichever counts more, so a caller's held list that leaves them out still shows two of
+// them on one worklog.
+export function holdersOf(rows: readonly WriteRow[], held: readonly string[]): Map<string, number> {
+  const count = (ids: readonly string[]): Map<string, number> => {
+    const counts = new Map<string, number>();
+    for (const id of ids) {
+      counts.set(id, (counts.get(id) ?? 0) + 1);
+    }
+    return counts;
+  };
+  const byHeld = count(held);
+  const byRows = count(rows.flatMap((row) => (row.action !== 'add' ? [row.worklogId] : [])));
+  return new Map([...byHeld, ...byRows].map(([id]) => [id, Math.max(byHeld.get(id) ?? 0, byRows.get(id) ?? 0)]));
+}
 
 // ---------- The values a write passes ----------
 
@@ -207,8 +301,8 @@ export interface JiraWorklog {
 export type WorklogList = { ok: true; worklogs: JiraWorklog[] } | { ok: false; problem: string };
 
 // The worklog list of a read's answer: every worklog with its id, started minute, seconds and
-// comment; a list that shows more worklogs than it holds, or one the factory cannot read whole, is a
-// problem.
+// comment, but for a worklog of 0 seconds (deleted), left out once the list is known whole; a list
+// that shows more worklogs than it holds, or one the factory cannot read whole, is a problem.
 export function worklogListOf(answer: unknown): WorklogList {
   const objects = objectsOf(answer);
   const list = objects?.find((object) => Array.isArray(object.worklogs));
@@ -232,7 +326,8 @@ export function worklogListOf(answer: unknown): WorklogList {
     }
     worklogs.push({ id, minute, seconds, comment: commentText((entry as Record<string, unknown>).comment) });
   }
-  return { ok: true, worklogs };
+  // A worklog of 0 seconds is a deleted one (Approve deletes by an edit to 0h, which Jira may keep).
+  return { ok: true, worklogs: worklogs.filter((worklog) => worklog.seconds !== 0) };
 }
 
 // ---------- Updates ----------
@@ -258,4 +353,127 @@ export function updateVerdict(list: WorklogList, update: { worklogId: string; mi
     return { kind: 'missing', reason: `worklog ${update.worklogId} is not in Jira on this day: delete this row, or put the worklog back in Jira and approve again` };
   }
   return worklog.seconds === update.minutes * 60 && worklog.comment === update.comment ? { kind: 'done' } : { kind: 'needed' };
+}
+
+// ---------- The calls' shapes ----------
+
+const TOP_KEYS = new Set(['name', 'cloudId', 'inputs']);
+
+// The cloudId of a call: given exactly once (top level or inputs) and a string; else undefined.
+export function cloudIdOf(call: Record<string, unknown>, inputs: Record<string, unknown>): unknown {
+  const given = [call, inputs].filter((fields) => Object.hasOwn(fields, 'cloudId'));
+  return given.length === 1 ? given[0]!.cloudId : undefined;
+}
+
+// The call and its inputs when the call is the operation with only the top-level keys and (when
+// keys are given) only those inputs; else why not.
+export function shapeProblem(call: unknown, name: string, keys: ReadonlySet<string> | undefined): string | { call: Record<string, unknown>; inputs: Record<string, unknown> } {
+  if (!isObject(call) || call.name !== name) {
+    return `this session calls ${name} only through this tool`;
+  }
+  const extra = Object.keys(call).filter((key) => !TOP_KEYS.has(key));
+  if (extra.length > 0) {
+    return `the call takes only name, cloudId and inputs, not ${extra.join(', ')}`;
+  }
+  if (!isObject(call.inputs)) {
+    return 'inputs must be an object';
+  }
+  const unknown = keys === undefined ? [] : Object.keys(call.inputs).filter((key) => !keys.has(key));
+  if (unknown.length > 0) {
+    return `inputs take only ${[...keys!].join(', ')}, not ${unknown.join(', ')}`;
+  }
+  return { call, inputs: call.inputs };
+}
+
+// ---------- Deletes (an edit of the worklog to 0h) and moves (a delete, then an add) ----------
+
+// The timeSpent of a delete: no delete operation is documented, so a delete edits the worklog to 0h.
+export const DELETE_TIME_SPENT = '0h';
+const DELETE_KEYS = new Set(['cloudId', 'issueIdOrKey', 'worklogId', 'timeSpent']);
+export const NOT_A_DELETE = 'the arguments do not equal a delete of a row, exactly';
+
+// Whether the inputs of a call (its cloudId checked by the caller) are exactly the delete of that
+// worklog of that issue: issueIdOrKey, worklogId and timeSpent "0h", nothing else but cloudId.
+export const isDeleteOf = (inputs: Record<string, unknown>, worklogId: string, issue: string): boolean =>
+  Object.keys(inputs).every((key) => DELETE_KEYS.has(key)) && inputs.worklogId === worklogId && inputs.issueIdOrKey === issue && inputs.timeSpent === DELETE_TIME_SPENT;
+
+// Whether a 0h edit's answer confirms the delete: it holds the worklog with that id at 0 seconds.
+export function confirmsDelete(answer: unknown, worklogId: string): boolean {
+  return (objectsOf(answer) ?? []).some((object) => idOf(object.id) === worklogId && object.timeSpentSeconds === 0);
+}
+
+// What the issue's read of the day shows for the worklog a delete edits to 0h: a problem of the
+// read (no call), the worklog gone (not shown, or at 0 seconds, which the list leaves out: done, no
+// call), or the delete needed.
+export type DeleteVerdict = { kind: 'problem'; reason: string } | { kind: 'gone' } | { kind: 'needed' };
+
+export function deleteVerdict(list: WorklogList, worklogId: string): DeleteVerdict {
+  if (!list.ok) {
+    return { kind: 'problem', reason: list.problem };
+  }
+  return list.worklogs.some((worklog) => worklog.id === worklogId) ? { kind: 'needed' } : { kind: 'gone' };
+}
+
+// What one session did and saw for a row's delete (a delete row's call, or a move's first call).
+export interface DeleteFacts {
+  worklogId: string;
+  // The snapshot's issue, the one the worklog is on.
+  issue: string;
+  // The 0h edit passed both guards.
+  sent: boolean;
+  // Its recorded answer: whether it, or a read of the issue made after it, confirms the delete,
+  // and Jira's message when it holds one.
+  answer: { confirmed: boolean; message: string } | undefined;
+  // The issue's latest read in this session.
+  list: WorklogList | undefined;
+  // Why the edit was not sent: the hook's refusal, a read's problem, the session's failure or the
+  // factory's refusal, the first of them; undefined without one.
+  blocker: string | undefined;
+  // An earlier approval left the delete (or the move) unconfirmed.
+  unconfirmedBefore: boolean;
+}
+
+export type DeleteOutcome = { done: true } | { done: false; reason: string; unconfirmed: boolean };
+
+// A delete's outcome from the recorded answer and the read alone: a sent edit is done when its
+// answer or a read after it confirms it, else unconfirmed (Jira may hold it); an edit not sent is
+// done when the read shows the worklog gone, else failed with the read's problem or the blocker.
+// A failed delete not sent is unconfirmed only when it was so before and the read does not show
+// the worklog still there with more than 0 seconds.
+export function deleteOutcome(facts: DeleteFacts): DeleteOutcome {
+  const { worklogId, issue, answer } = facts;
+  if (facts.sent) {
+    if (answer?.confirmed === true) {
+      return { done: true };
+    }
+    const detail = answer === undefined ? 'no answer was recorded' : answer.message !== '' ? `Jira answered: ${answer.message}` : `its answer does not show worklog ${worklogId} at 0 seconds`;
+    return {
+      done: false, unconfirmed: true,
+      reason: `unconfirmed: the delete was sent, but ${detail}. Approve again: the retry reads Jira first. If Jira refuses the 0h edit again, delete worklog ${worklogId} of ${issue} in Jira by hand, then approve again.`,
+    };
+  }
+  const verdict = facts.list !== undefined ? deleteVerdict(facts.list, worklogId) : undefined;
+  if (verdict?.kind === 'gone') {
+    return { done: true };
+  }
+  const reason = verdict?.kind === 'problem' ? verdict.reason : facts.blocker ?? 'not deleted: the session ended without a delete of it that passed the checks';
+  return { done: false, reason, unconfirmed: facts.unconfirmedBefore && verdict?.kind !== 'needed' };
+}
+
+// A delete row's result: deleted with its worklog's id once its delete is done, else failed with
+// the delete's reason and unconfirmed.
+export function deleteResult(row: DeleteRow, outcome: DeleteOutcome): RowResult {
+  return outcome.done ? { row: row.id, result: 'deleted', worklog_id: row.worklogId } : { row: row.id, result: 'failed', reason: outcome.reason, unconfirmed: outcome.unconfirmed };
+}
+
+// A move's result: a delete, then an add. While its delete is not done, the add is not decided
+// and the move fails with the delete's reason and unconfirmed (it keeps its snapshot); once the
+// delete is done, the move takes its add's result (added, asked only then), a failed one with
+// deleted, so the row becomes an add.
+export function moveResult(row: MoveRow, outcome: DeleteOutcome, added: () => RowResult): RowResult {
+  if (!outcome.done) {
+    return { row: row.id, result: 'failed', reason: outcome.reason, unconfirmed: outcome.unconfirmed };
+  }
+  const result = added();
+  return result.result === 'failed' ? { ...result, deleted: true } : result;
 }

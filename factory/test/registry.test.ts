@@ -132,6 +132,24 @@ test('parseRegistry, resolveWorkspace and editedEntry (SF-301): auto_planner is 
   assert.deepEqual(editedEntry({ read_checkout: '/srv/a', auto_planner: true }, edit), { read_checkout: '/srv/b', auto_planner: true });
 });
 
+test('parseRegistry and resolveWorkspace: product true or false; any other value is refused; the Edit keeps it', async () => {
+  for (const product of [true, false]) {
+    assert.deepEqual(parseRegistry(JSON.stringify({ workspaces: { app: { read_checkout: '/srv/app', product } } })).workspaces.app, { read_checkout: '/srv/app', product });
+  }
+  for (const product of ['yes', 'true', 1, null, {}]) {
+    invalid(JSON.stringify({ workspaces: { app: { read_checkout: '/srv/app', product } } }));
+  }
+  assert.throws(() => parseRegistry(JSON.stringify({ workspaces: { app: { read_checkout: '/srv/app', product: 'yes' } } })), /workspaces\.app\.product/);
+  const dir = join(temp, 'resolve-product');
+  await saveRegistry({ workspaces: { on: { read_checkout: repo, product: true }, off: { read_checkout: repo, product: false }, unset: { read_checkout: repo } } }, dir);
+  assert.deepEqual(await resolveWorkspace('on', dir), { name: 'on', readCheckout: repo, workCheckout: repo, product: true });
+  assert.deepEqual(await resolveWorkspace('off', dir), { name: 'off', readCheckout: repo, workCheckout: repo });
+  assert.deepEqual(await resolveWorkspace('unset', dir), { name: 'unset', readCheckout: repo, workCheckout: repo });
+  const edit = { read_checkout: '/srv/b', description: '', app: '', handoff: 'default', color: 'auto', digest: { track: false, my_work: false } } as const;
+  assert.deepEqual(editedEntry({ read_checkout: '/srv/a', product: true }, edit), { read_checkout: '/srv/b', product: true });
+  assert.deepEqual(editedEntry({ read_checkout: '/srv/a', product: false, guard: true }, edit), { read_checkout: '/srv/b', product: false, guard: true });
+});
+
 test('parseRegistry, workspaceIssueImport and editedEntry (SF-311): issue_import needs every field, each checked; the settings only when on; the Edit keeps it', () => {
   const issueImport = { on: true, prefixes: ['ABC', 'X_1'], site: 'example.atlassian.net', hook: '/home/you/.claude/hooks/atlassian-allowlist.py' };
   const withImport = (value: unknown): string => JSON.stringify({ workspaces: { app: { read_checkout: '/srv/app', issue_import: value } } });

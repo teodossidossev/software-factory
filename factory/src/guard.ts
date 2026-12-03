@@ -478,21 +478,22 @@ export function maskTerms(text: string, terms: readonly GuardTerm[]): string {
 
 // The MR text's problem (mrTextProblem) quoted from the text with every term masked first: the
 // problem cuts its quotes at 100 characters, which would cut a secret out of its match.
-// Valid or not is the original text's; undefined when it is valid.
-export function maskedMrTextProblem(ticket: string, text: string, terms: readonly GuardTerm[]): string | undefined {
-  if (mrTextProblem(ticket, text) === undefined) {
+// Valid or not is the original text's; undefined when it is valid. product as mrTextProblem's.
+export function maskedMrTextProblem(ticket: string, text: string, terms: readonly GuardTerm[], product = false): string | undefined {
+  if (mrTextProblem(ticket, text, product) === undefined) {
     return undefined;
   }
-  return mrTextProblem(ticket, maskTerms(text, terms)) ?? 'it does not pass the rules of the MR text';
+  return mrTextProblem(ticket, maskTerms(text, terms), product) ?? 'it does not pass the rules of the MR text';
 }
 
 // readMrText's failure for a message: an invalid text's problem rebuilt from the masked
 // text in the worktree, or without any quote when it cannot be rebuilt; any other failure masked.
-export async function maskedMrTextFailure(cwd: string, ticket: string, failure: { code: string; message: string }, terms: readonly GuardTerm[]): Promise<string> {
+// product as the readMrText that failed was given.
+export async function maskedMrTextFailure(cwd: string, ticket: string, failure: { code: string; message: string }, terms: readonly GuardTerm[], product = false): Promise<string> {
   const path = mrTextPath(ticket);
   if (failure.code === 'mr_text_invalid' && failure.message.startsWith(`${path} is invalid: `)) {
     const text = await readFile(join(cwd, path), 'utf8').catch(() => undefined);
-    const problem = text === undefined ? undefined : maskedMrTextProblem(ticket, text, terms);
+    const problem = text === undefined ? undefined : maskedMrTextProblem(ticket, text, terms, product);
     return problem === undefined ? `${path} is invalid.` : maskTerms(`${path} is invalid: ${problem}.`, terms);
   }
   return maskTerms(failure.message, terms);

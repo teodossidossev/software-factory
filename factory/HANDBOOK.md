@@ -528,7 +528,10 @@ The MR text speaks to the colleagues who review the merge request and to no one 
 changed, why, how, how it was tested and what a reviewer should watch. It never says how the change
 was made or who decided what: no ids of decisions or findings (`D-1`, `T-13`, `R7`), no "the user
 accepted" or "the user asked", no "the Task", "the coordinator", "iteration" or "hand-over", no
-count of files or lines against a budget. The factory's own notes are never part of it. A text
+count of files or lines against a budget. In a workspace with `"product": true` the text is
+refused as well when it says "the user decided", "chose", "asked" or "wants", "the coordinator",
+"hand-over", "iteration" or "the Task", carries an id of two capital letters (`RC-2`), or has a
+heading about findings. The factory's own notes are never part of it. A text
 holding one of their headings, or such an id outside code, is refused (`mr_text_invalid`), naming
 the lines.
 

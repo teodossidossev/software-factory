@@ -118,8 +118,9 @@ export async function gitBusy(cwd: string): Promise<boolean> {
   return (await rebaseInProgress(cwd)) || (await exists(join(await gitDir(cwd), 'index.lock')));
 }
 
-// Problems of the MR text, or undefined when it is valid.
-export function mrTextProblem(ticket: string, text: string): string | undefined {
+// Problems of the MR text, or undefined when it is valid; product: the workspace is a product
+// workspace, whose text may not tell how the change was made either (processProblem).
+export function mrTextProblem(ticket: string, text: string, product = false): string | undefined {
   const bytes = Buffer.byteLength(text, 'utf8');
   if (text.trim() === '') {
     return 'it is empty';
@@ -136,12 +137,12 @@ export function mrTextProblem(ticket: string, text: string): string | undefined 
   if (missing.length > 0) {
     return `it lacks the heading(s) ${missing.join(', ')}`;
   }
-  return testingProblem(lines) ?? processProblem(ticket, mrMessage(text).body.split('\n'));
+  return testingProblem(lines) ?? processProblem(ticket, mrMessage(text).body.split('\n'), product);
 }
 
-// The MR text the Implementer wrote into the worktree, validated: missing or empty is
-// mr_text_missing, any other problem mr_text_invalid.
-export async function readMrText(cwd: string, ticket: string): Promise<{ ok: true; text: string } | ({ ok: false } & MrFailure)> {
+// The MR text the Implementer wrote into the worktree, validated (mrTextProblem with product):
+// missing or empty is mr_text_missing, any other problem mr_text_invalid.
+export async function readMrText(cwd: string, ticket: string, product = false): Promise<{ ok: true; text: string } | ({ ok: false } & MrFailure)> {
   const fail = (code: string, message: string) => ({ ok: false as const, code, message });
   const path = mrTextPath(ticket);
   let text: string;
@@ -157,7 +158,7 @@ export async function readMrText(cwd: string, ticket: string): Promise<{ ok: tru
   } catch { // missing or unreadable: reported as mr_text_missing
     return fail('mr_text_missing', `${path} does not exist.`);
   }
-  const invalid = mrTextProblem(ticket, text);
+  const invalid = mrTextProblem(ticket, text, product);
   if (invalid !== undefined) {
     return fail(text.trim() === '' ? 'mr_text_missing' : 'mr_text_invalid', `${path} is invalid: ${invalid}.`);
   }

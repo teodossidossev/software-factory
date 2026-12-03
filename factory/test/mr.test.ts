@@ -85,6 +85,78 @@ test('mrTextProblem refuses the factory\'s notes, naming the lines to delete, an
   assert.match(mrTextProblem('T-1', notes.replace('## Testing\nx\n', '## Testing\n- By hand: open the page\n'))!, /^its ## Testing line "- By hand: open the page"/);
 });
 
+test('on a product workspace mrTextProblem refuses process talk, two-letter ids and a findings heading, naming the line; in code, and on other workspaces, they pass', () => {
+  // A two-letter ticket, so that the job's own ticket is checked against the two-letter ids.
+  const ticket = 'AB-9';
+  const withHow = (...lines: string[]) => VALID_MR_TEXT.replace('feat(T-1)', `feat(${ticket})`).replace('## How\nx\n', `## How\n${lines.join('\n')}\n`);
+  const carried = (text: string, words: string) => `line 6 of the description, "${text}", carries "${words}", words about how the change was made: ${MR_READER_RULE}`;
+  const refused: [string, string][] = [
+    ['As the user decided, the list is sorted.', carried('As the user decided, the list is sorted.', 'the user decided')],
+    ['The user chose the shorter name.', carried('The user chose the shorter name.', 'The user chose')],
+    ['Done because the user asked for it.', carried('Done because the user asked for it.', 'the user asked')],
+    ['the User Wants a toggle', carried('the User Wants a toggle', 'the User Wants')],
+    ['The coordinator runs them.', carried('The coordinator runs them.', 'The coordinator')],
+    ['Kept for the hand-over.', carried('Kept for the hand-over.', 'hand-over')],
+    ['Two Hand-overs later.', carried('Two Hand-overs later.', 'Hand-overs')],
+    ['Fixed in the second iteration.', carried('Fixed in the second iteration.', 'iteration')],
+    ['After three ITERATIONS.', carried('After three ITERATIONS.', 'ITERATIONS')],
+    ['As the Task says.', carried('As the Task says.', 'the Task')],
+    ['The Task file asks for it.', carried('The Task file asks for it.', 'The Task')],
+    ['Answers RC-2.', `line 6 of the description, "Answers RC-2.", carries "RC-2", an id of a decision or a finding: ${MR_READER_RULE}`],
+    ['### Open review findings', `line 6 of the description, "### Open review findings", is a heading about review findings: ${MR_READER_RULE}`],
+    ['#### Findings', `line 6 of the description, "#### Findings", is a heading about review findings: ${MR_READER_RULE}`],
+    // A line with both an id and words gives the id's.
+    ['The coordinator closed RB-1.', `line 6 of the description, "The coordinator closed RB-1.", carries "RB-1", an id of a decision or a finding: ${MR_READER_RULE}`],
+    // On one line the words come before a findings heading.
+    ['## Findings of the iteration', carried('## Findings of the iteration', 'iteration')],
+  ];
+  for (const [line, problem] of refused) {
+    assert.equal(mrTextProblem(ticket, withHow(line), true), problem, line);
+    assert.equal(processProblem(ticket, mrMessage(withHow(line)).body.split('\n'), true), problem, line);
+  }
+  // The first refused line wins, numbered in the description.
+  assert.equal(mrTextProblem(ticket, withHow('fine', 'The coordinator runs them.', 'RC-2'), true), `line 7 of the description, "The coordinator runs them.", carries "The coordinator", words about how the change was made: ${MR_READER_RULE}`);
+  // The factory's notes still come first, and one-letter ids are still refused.
+  assert.match(mrTextProblem(ticket, withHow('the coordinator', '### Nits not applied', '- a'), true)!, /^it holds the factory's notes/);
+  assert.match(mrTextProblem(ticket, withHow('Keeps D-1.'), true)!, /carries "D-1", an id of a decision or a finding/);
+  // Only the listed phrases: the task, the user, words that hold them, code, the ticket and fences pass.
+  for (const line of ['Speeds up the task runner.', 'The task list keeps its order.', 'The user sees the list.', 'The user can sort it.', 'A reiteration of the rule.', 'The iterator yields twice.', 'A handover-free path.', 'The coordinators module.',
+    '`the coordinator` and `RC-2` in code.', 'Part of AB-9.', 'Tasks of the team.', '### Finished work', 'Not a heading: findings.']) {
+    assert.equal(mrTextProblem(ticket, withHow(line), true), undefined, line);
+  }
+  assert.equal(mrTextProblem(ticket, withHow('```', 'the user decided in iteration 2: RC-2', '### Open review findings', '```'), true), undefined);
+  // Off a product workspace every one of them passes, as before.
+  for (const [line] of refused) {
+    assert.equal(mrTextProblem(ticket, withHow(line)), undefined, line);
+    assert.equal(mrTextProblem(ticket, withHow(line), false), undefined, line);
+  }
+
+  // Every Markdown heading about findings: an ATX heading indented up to three spaces, and a setext
+  // heading of one line or more, whichever of its lines holds the word.
+  const heading = (line: number, text: string) => `line ${line} of the description, "${text}", is a heading about review findings: ${MR_READER_RULE}`;
+  const headings: [string[], string][] = [
+    [['   ### Open findings'], heading(6, '### Open findings')],
+    [['Open findings', '---'], heading(6, 'Open findings')],
+    [['Open findings', '==='], heading(6, 'Open findings')],
+    [['Open findings', 'of the review', '  ----  '], heading(6, 'Open findings')],
+    [['Notes of the review', 'and the findings', '='], heading(7, 'and the findings')],
+  ];
+  for (const [lines, problem] of headings) {
+    assert.equal(mrTextProblem(ticket, withHow(...lines), true), problem, lines.join(' / '));
+    assert.equal(mrTextProblem(ticket, withHow(...lines)), undefined, lines.join(' / '));
+  }
+  // Not headings: indented code, no space after the #s, a list item or a quote over a rule, a blank
+  // line before the rule, an underline in a fence.
+  for (const lines of [['    ### Open findings'], ['#findings'], ['- Open findings', '---'], ['> Open findings', '---'], ['Open findings', '', '---'], ['Open findings', '```', '---', '```']]) {
+    assert.equal(mrTextProblem(ticket, withHow(...lines), true), undefined, lines.join(' / '));
+  }
+  // Inline code is a boundary: the prose on its two sides never forms a phrase.
+  for (const line of ['the `queue` coordinator', 'The `x` Task', 'hand-`x`over', 'the user `name` decided', 'the `user` wants']) {
+    assert.equal(mrTextProblem(ticket, withHow(line), true), undefined, line);
+  }
+  assert.equal(mrTextProblem(ticket, withHow('the `queue` and the coordinator'), true), carried('the `queue` and the coordinator', 'the coordinator'));
+});
+
 test('commitHeader accepts every type with the ticket as scope and refuses the rest', () => {
   for (const type of COMMIT_TYPES) {
     assert.ok(commitHeader('PROJ-12').test(`${type}(PROJ-12): Add the export`), type);

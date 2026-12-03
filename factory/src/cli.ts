@@ -216,7 +216,8 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
     stateDir: config.stateDir, configDir: configDir(), claudePath: config.claudePath,
     notify: (notification) => sendNotification(notification, notifyConfig()),
   });
-  const timers = serveTimers({ stateDir: config.stateDir, configDir: configDir(), digests, exclusive: (work) => execution.exclusive(work), onChange: () => dashboard?.refreshSetup() });
+  const timers = serveTimers({ stateDir: config.stateDir, configDir: configDir(), digests, exclusive: (work) => execution.exclusive(work), onChange: () => dashboard?.refreshSetup(),
+    claudePath: config.claudePath, model: config.reviewModel });
   // The plain explanation of each stop: the job follower starts one when a job reaches a
   // new needs_human stop, the start one for each stopped job without; the open pages get it.
   const explainer = new Explainer({ jobs, configDir: configDir(), claudePath: config.claudePath, onWritten: (workspace, ticket) => dashboard?.refreshJob(workspace, ticket) });

@@ -181,13 +181,13 @@ test('the store: one file per day, mode 0600, strictly read; an unreadable day i
   const now = new Date(2026, 11, 2, 9, 0);
   const old = localDate(new Date(2026, 11, 2 - KEEP_CLOSED_DAYS - 1));
   const recent = localDate(new Date(2026, 11, 2 - KEEP_CLOSED_DAYS));
-  const days: Array<[string, Day['state']]> = [[old, 'approved'], [localDate(workdayBefore(new Date(2026, 9, 1))), 'dismissed'], [recent, 'logged'], ['2026-09-01', 'pending'], ['2026-09-02', 'failed'], ['2026-09-03', 'partly_logged']];
+  const days: Array<[string, Day['state']]> = [[old, 'approved'], [localDate(workdayBefore(new Date(2026, 9, 1))), 'dismissed'], [recent, 'logged'], ['2026-09-01', 'pending'], ['2026-09-02', 'failed'], ['2026-09-03', 'partly_logged'], ['2026-09-07', 'logging']];
   for (const [date, state] of days) {
     await store.serial(() => store.writeDay({ ...newDay(date, now), state, run_started_at: null }));
   }
   assert.equal((await stat(store.path(old))).mode & 0o777, 0o600);
   assert.deepEqual(await store.serial(() => store.prune(now)), [old, days[1]![0]].sort());
-  assert.deepEqual((await store.list()).map((day) => day.state), ['pending', 'failed', 'partly_logged', 'logged']);
+  assert.deepEqual((await store.list()).map((day) => day.state), ['pending', 'failed', 'partly_logged', 'logging', 'logged']);
   await writeFile(store.path('2026-09-04'), '{"version": 1, "date": "2026-09-04", "extra": true}');
   await assert.rejects(store.read('2026-09-04'), refused('worklog_unreadable', /2026-09-04\.json/));
   await assert.rejects(store.list(), refused('worklog_unreadable'));

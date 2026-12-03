@@ -8,7 +8,7 @@ import { after, before, test } from 'node:test';
 import { FactoryError } from '../src/errors.js';
 import { JobStore } from '../src/jobs.js';
 import type { Workspace } from '../src/registry.js';
-import { appendFix, checkNeed, checkTaskContent, landsAfter, MAX_TASK_BYTES, mayTouch, parseFrontMatter, taskFixSession, taskImportant, taskReview, taskScope, taskSha256, taskSize, taskSlice, writeTask } from '../src/task-file.js';
+import { appendFix, checkNeed, checkTaskContent, landsAfter, MAX_TASK_BYTES, mayTouch, parseFrontMatter, taskAgreedFiles, taskFixSession, taskImportant, taskReview, taskScope, taskSha256, taskSize, taskSlice, writeTask } from '../src/task-file.js';
 
 const VALID = '---\nticket: PROJ-1\ntitle: Export as CSV\nbase: master\n---\n\n# PROJ-1: Export as CSV\n';
 
@@ -186,6 +186,17 @@ test('taskSize (SF-219) reads size: small, medium or complex, quoted or with a c
   assert.equal(taskSize(fields('size: "complex"  # the planner\'s estimate')), 'complex');
   for (const other of ['size: Complex', 'size: large', 'size:', 'scope: [a]']) {
     assert.equal(taskSize(fields(other)), 'medium', other);
+  }
+});
+
+test('taskAgreedFiles: an integer from 1 to 100000, else none', () => {
+  const fields = (text: string) => parseFrontMatter(`---\nticket: T-1\ntitle: t\nbase: main\n${text}\n---\n`)!;
+  assert.equal(taskAgreedFiles(fields('agreed_files: 40')), 40);
+  assert.equal(taskAgreedFiles(fields('agreed_files: "40"  # the user agreed')), 40);
+  assert.equal(taskAgreedFiles(fields('agreed_files: 1')), 1);
+  assert.equal(taskAgreedFiles(fields('agreed_files: 100000')), 100_000);
+  for (const other of ['agreed_files: 0', 'agreed_files: -1', 'agreed_files: 1.5', 'agreed_files: x', 'agreed_files: 100001', 'agreed_files: 4e1', 'agreed_files: 0x28', 'agreed_files: 040', 'agreed_files:', 'size: small']) {
+    assert.equal(taskAgreedFiles(fields(other)), undefined, other);
   }
 });
 

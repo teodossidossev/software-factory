@@ -93,6 +93,15 @@ export function taskSize(fields: Map<string, string>): TaskSize {
   return value === 'small' || value === 'complex' ? value : 'medium';
 }
 
+// The user's agreement to a bigger change: `agreed_files: <n>`, a change of up to n files (the
+// workspace's rule checks compare a change's file count with it instead of the norm). An integer
+// from 1 to 100000 written in decimal digits; undefined without the key or with any other value.
+export function taskAgreedFiles(fields: Map<string, string>): number | undefined {
+  const value = fields.get('agreed_files') ?? '';
+  const count = /^[1-9][0-9]{0,5}$/.test(value) ? Number(value) : undefined;
+  return count !== undefined && count <= 100_000 ? count : undefined;
+}
+
 // Whether the Task is important: `important: true` (quoted or with a comment too). Any other value,
 // or none, is not; an important job is never stopped by SF_MAX_ITERATIONS, SF_GATE_MAX_ROUNDS or
 // the gate budget.

@@ -1,5 +1,5 @@
-// The commands that go to sf serve over its socket, in one table (sf coordinator's, sf norms's, sf pins's and sf vision's
-// entries are written in src/coordinator.ts, src/norms.ts, src/pins.ts, src/vision.ts and src/worklog.ts and spread into it): for each, its name, its
+// The commands that go to sf serve over its socket, in one table (sf coordinator's, sf norms's, sf checks's, sf pins's and sf vision's
+// entries are written in src/coordinator.ts, src/norms.ts, src/rule-checks.ts, src/pins.ts, src/vision.ts and src/worklog.ts and spread into it): for each, its name, its
 // arguments and flags as the help shows them, its help description, whether it answers while sf
 // update drains or builds, and the call it makes in sf serve. The CLI (src/cli.ts) builds its help
 // lines, its argument check and its socket call from it; sf serve's socket handler
@@ -18,6 +18,7 @@ import { NORMS_ANSWERS, NORMS_COMMANDS } from './norms.js';
 import { PINS_ANSWERS, PINS_COMMANDS } from './pins.js';
 import { MAX_RUNNING, MIN_RUNNING, ON_LIMIT_RULES, type QueueView, type RunQueue } from './queue.js';
 import { WORKSPACE_NAME_DESCRIPTION, WORKSPACE_NAME_PATTERN } from './registry.js';
+import { CHECKS_ANSWERS, CHECKS_COMMANDS } from './rule-checks.js';
 import { ROLES } from './skill-roles.js';
 import { type SkillsView, skillsLines, skillsView, switchSkill } from './skills.js';
 import { stateDir } from './config.js';
@@ -242,7 +243,9 @@ export const COMMANDS = {
   },
   // sf coordinator: the dashboard's Coordinator card (src/coordinator.ts); each write tells the pages.
   ...COORDINATOR_COMMANDS,
-  ...NORMS_COMMANDS, ...VISION_COMMANDS, // sf norms: the norms in force, norms.json read at each call (src/norms.ts); sf vision (src/vision.ts).
+  // sf norms: the norms in force, norms.json read at each call (src/norms.ts); sf checks: the
+  // workspaces' rule checks, checks.json read at each call (src/rule-checks.ts); sf vision (src/vision.ts).
+  ...NORMS_COMMANDS, ...CHECKS_COMMANDS, ...VISION_COMMANDS,
   ...PINS_COMMANDS, // sf pins: the dashboard's pins, pins.json (src/pins.ts).
   ...FINDINGS_COMMANDS, // sf findings: a workspace's findings checklist (src/findings-checklist.ts).
   ...WORKLOG_COMMANDS, // sf worklog: the daily worklog (src/worklog.ts).
@@ -599,7 +602,7 @@ const ANSWERS = new Map<Command, (result: Result, flags: Flags) => Answer>([
   [COMMANDS.skills, (result) => ({ lines: skillsLines(result as unknown as SkillsView), failed: false })],
   [COMMANDS.skillsSet, (result) => ({ lines: skillsLines(result as unknown as SkillsView), failed: false })],
   ...COORDINATOR_ANSWERS,
-  ...NORMS_ANSWERS, ...VISION_ANSWERS, ...FINDINGS_ANSWERS,
+  ...NORMS_ANSWERS, ...CHECKS_ANSWERS, ...VISION_ANSWERS, ...FINDINGS_ANSWERS,
   ...PINS_ANSWERS, ...WORKLOG_ANSWERS,
   [COMMANDS.abort, (result, flags) => ({
     lines: [

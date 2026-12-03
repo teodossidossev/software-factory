@@ -57,6 +57,7 @@ test('every command of the CLI is in sf help once, with its usage line; the line
   // As they were written by hand before SF-138.
   assert.ok(lines.includes('  sf accept <workspace> <ticket>                        Accept a clean Claude review over a stopped gate (needs_human with gate_rounds, gate_budget or gate_failed) or a ledger stop (review_churn, review_disputed) or the Fix round limit (iteration_limit) or the workspace\'s tests (tests_failed, tests_unavailable: without passing tests) and prepare the MR; on simplify_offered: skip the suggestions (listed on the Merge request screen)'));
   assert.ok(lines.includes('  sf queue add <workspace> <ticket> [--at N]            Queue a planned ticket at position N (1-based; default: the end); sf serve starts it by itself when a slot is free, its lands_after tickets are merged and the Task check of its current Task file is ready'));
+  assert.ok(lines.some((line) => /^ {2}sf checks \[workspace\] +The rule checks of each workspace \(checks\.json in the configuration directory, read at each use; you edit it\): each rule with its kind, pattern or limit, paths and message, then the file's problems$/.test(line)));
   assert.ok(lines.includes('  sf queue on-limit resume-then-queue|resume-only|wait  What happens when a usage limit resets: resume the parked jobs, then start queued tickets again (default); resume them and hold the queue; or hold the queue and let you resume them'));
   assert.ok(lines.includes('  sf settle <workspace> <ticket> <id> accept|fix [note...]  Settle an escalated or contested finding of the ledger (needs_human): accept the risk, or the Implementer must fix it; the job goes on once nothing is left to settle'));
   // The socket's own requests are no commands of the CLI.
@@ -119,7 +120,7 @@ test('a wrong argument count gives the command\'s one message, from the CLI (exi
     return args === undefined ? [] : [runCli(env, [...words(command), ...args]).then((result) => ({ command, result }))];
   }));
   // Every count is right only for those whose arguments may all be left out (their --clear instead).
-  assert.deepEqual(CLI_COMMANDS.filter((command) => wrongCount(command) === undefined).map((command) => command.name), ['queue hold', 'coordinator status', 'coordinator link', 'norms', 'worklog run']);
+  assert.deepEqual(CLI_COMMANDS.filter((command) => wrongCount(command) === undefined).map((command) => command.name), ['queue hold', 'coordinator status', 'coordinator link', 'norms', 'checks', 'worklog run']);
   for (const { command, result } of fromCli) {
     assert.equal(result.code, 2, `${command.name}: ${result.stderr}`);
     assert.ok(result.stderr.startsWith(`sf: ${usageMessage(command)}\n\nUsage:\n`), `${command.name}: ${result.stderr.slice(0, 200)}`);
@@ -159,7 +160,7 @@ test('while sf update drains or builds, a command not open while updating is ref
       }
     }
     assert.deepEqual(COMMAND_LIST.filter((command) => command.openWhileUpdating === true).map(socketName).sort(),
-      ['check', 'coordinator', 'digest-latest', 'mcp-port', 'mr-comments', 'mr-list', 'mr-status', 'norms', 'pause', 'ping', 'pins', 'pins-clear', 'pins-resolve', 'queue-list', 'serve-busy', 'skills', 'vision', 'worklog-list', 'worklog-show']);
+      ['check', 'checks', 'coordinator', 'digest-latest', 'mcp-port', 'mr-comments', 'mr-list', 'mr-status', 'norms', 'pause', 'ping', 'pins', 'pins-clear', 'pins-resolve', 'queue-list', 'serve-busy', 'skills', 'vision', 'worklog-list', 'worklog-show']);
     // From the CLI: refused with exit 1; the open pause reaches the job (there is none).
     const accept = await runCli(env, ['accept', 'app', 'T-1']);
     assert.equal(accept.code, 1);

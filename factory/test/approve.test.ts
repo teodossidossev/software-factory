@@ -10,6 +10,7 @@ import { JobStore } from '../src/jobs.js';
 import { loadHandbook } from '../src/server.js';
 import { mrMessage, pushBranch } from '../src/mr.js';
 import { conflictPrompt, mrPrompt } from '../src/prompts.js';
+import { saveRegistry } from '../src/registry.js';
 import { DENIED_TOOLS } from '../src/rules.js';
 import { prepareClaudeState } from '../src/session-wrapper.js';
 import { writeTask } from '../src/task-file.js';
@@ -227,6 +228,43 @@ test('mark_clean: a missing, then an invalid MR text is needs_human with its cod
   assert.match(log[2]!.prompt, /^This is attempt 2\. The previous attempt failed: \.software-factory\/T-2\.mr\.md does not exist\.$/m);
   assert.match(log[3]!.prompt, /^This is attempt 3\. The previous attempt failed: .*it ends with a period\.$/m);
   await stop(served);
+});
+
+test('a product workspace\'s MR text that says \'the coordinator\' stops on mr_text_invalid naming the line, though the key was set after Start; the same text elsewhere is committed', async () => {
+  const told = mrText('feat(T-3): Add a').replace('## How\nOne line.\n', '## How\nThe coordinator runs them.\n');
+  for (const product of [true, false]) {
+    const env = await newEnv(`product-${product}`);
+    const repo = await newRepo(env, `product-${product}-repo`, true);
+    await putTask(env, repo, 'T-3', 'Add a');
+    await script(env, [
+      { write: { 'a.txt': 'a\n' }, text: 'iteration 1' },
+      { write: { '.software-factory/T-3.mr.md': told }, text: 'MR text' },
+    ]);
+    const served = await serve(env);
+    // Started from a registry without the key; on the product side it is set before Clean.
+    await call(served, 'start', { workspace: 'app', ticket: 'T-3' });
+    await waitFor(served, 'T-3', 'awaiting_review', 1);
+    if (product) {
+      await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, product: true } } }, env.config);
+    }
+    const jobs = new JobStore(env.state);
+    const base = (await jobs.read('app', 'T-3'))!.base_commit!;
+    const branch = 'T-3-add-a';
+    assert.equal((await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-3' })).state, 'preparing_mr');
+    if (product) {
+      const checked = await waitFor(served, 'T-3', 'needs_human');
+      assert.equal(checked.error.code, 'mr_text_invalid');
+      assert.match(checked.error.message, /^\.software-factory\/T-3\.mr\.md is invalid: line 8 of the description, "The coordinator runs them\.", carries "The coordinator", words about how the change was made: The MR text speaks/);
+      assert.equal((await jobs.read('app', 'T-3'))!.prepared_commit, null);
+      assert.equal(git(repo, 'rev-parse', branch).trim(), base);
+      assert.equal(git(worktreeOf(env, 'T-3'), 'status', '--porcelain', '--', 'a.txt'), '?? a.txt\n');
+    } else {
+      await waitFor(served, 'T-3', 'ready_for_human_review', 1);
+      assert.equal(git(repo, 'rev-list', '--count', `${base}..${branch}`).trim(), '1');
+      assert.match(git(repo, 'log', '-1', '--format=%B', branch), /^The coordinator runs them\.$/m);
+    }
+    await stop(served);
+  }
 });
 
 test('mark_clean after a fix asked in ready_for_human_review: still one commit, with the new file, without a file reverted by the fix', async () => {

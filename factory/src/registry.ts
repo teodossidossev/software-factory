@@ -10,7 +10,9 @@
 // the registry an optional top-level `digest` (the morning digest's times, weekdays only, model and
 // language) and `explain` (the plain explanation of each stop: on, model and language). A workspace
 // has an optional `guard` (src/guard.ts: its pushes and MR texts are checked for the names of the
-// user's other workspaces; absent: false) and an optional `test_command` (src/test-command.ts: the
+// user's other workspaces; absent: false) and an optional `product` (src/rules.ts processProblem:
+// the Implementer's MR text is refused as well when it tells how the change was made; set by
+// editing the file; absent: false) and an optional `test_command` (src/test-command.ts: the
 // factory runs it in a sandbox before a job is ready; absent: no run) and an optional `notify`
 // (full, brief or off: how much its notifications tell; absent: full) and an optional `auto_queue`
 // (src/queue.ts addByItself: a Task whose plan is ready joins the run queue by itself; absent: false)
@@ -176,6 +178,7 @@ const registrySchema = z.strictObject({
       app: z.string().trim().min(1).max(MAX_APP_CHARS).optional(),
       digest: workspaceDigestSchema.optional(),
       guard: z.boolean().optional(),
+      product: z.boolean().optional(),
       test_command: testCommand.optional(),
       auto_queue: z.boolean().optional(),
       auto_planner: z.boolean().optional(),
@@ -312,7 +315,7 @@ export async function setWorkspaceAutoPlanner(name: string, on: boolean, dir = c
 
 // What the Setup's Edit replaces; "" removes description, app and label, 'default' the handoff
 // key, 'auto' the color key, and digest with both false the digest key; an absent label keeps the
-// label. work_checkout, rules_skip, guard, test_command, notify, auto_queue, auto_planner,
+// label. work_checkout, rules_skip, guard, product, test_command, notify, auto_queue, auto_planner,
 // last_review_skill and issue_import stay as they are.
 export interface WorkspaceEdit {
   read_checkout: string;
@@ -379,6 +382,9 @@ export interface Workspace {
   rulesSkip?: string[];
   // "guard": true in workspaces.json; absent otherwise.
   guard?: boolean;
+  // "product": true in workspaces.json (the Implementer's MR text may not tell how the change was
+  // made); absent otherwise.
+  product?: boolean;
   // The workspace's test_command; absent: no test run before a job is ready.
   testCommand?: string;
   // "auto_queue": true in workspaces.json; absent otherwise.
@@ -462,6 +468,7 @@ export async function resolveWorkspace(name: string, dir = configDir()): Promise
       name, readCheckout: checkout, workCheckout: checkout, ...(entry.handoff !== undefined ? { handoff: entry.handoff } : {}),
       ...(entry.rules_skip !== undefined ? { rulesSkip: entry.rules_skip } : {}),
       ...(entry.guard === true ? { guard: true } : {}),
+      ...(entry.product === true ? { product: true } : {}),
       ...(entry.test_command !== undefined ? { testCommand: entry.test_command } : {}),
       ...(entry.auto_queue === true ? { autoQueue: true } : {}),
       ...(entry.auto_planner === true ? { autoPlanner: true } : {}),

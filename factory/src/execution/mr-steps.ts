@@ -210,9 +210,10 @@ export class MrPart {
         }
         throw error;
       }
-      const written = await readMrText(cwd, job.ticket);
+      const product = (await this.#settings.resolve(job.workspace).catch(() => live.workspace)).product === true; // as the registry holds it now
+      const written = await readMrText(cwd, job.ticket, product);
       if (!written.ok) {
-        await needsHuman(written.code, await maskedMrTextFailure(cwd, job.ticket, written, terms));
+        await needsHuman(written.code, await maskedMrTextFailure(cwd, job.ticket, written, terms, product));
         return;
       }
       // The run of the workspace's test command on this iteration, as ### Checks of ## Testing.

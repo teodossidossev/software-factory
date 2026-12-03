@@ -51,11 +51,13 @@ const absolutePath = z
 // Jira site's host (the cloudId of every call) and the user's allowlist hook every call goes through.
 export const ISSUE_PREFIX_PATTERN = /^[A-Z][A-Z0-9_]{0,19}$/;
 export const ISSUE_SITE_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+// The refusal of a site that is not ISSUE_SITE_PATTERN (the issue import's and the worklog's).
+export const JIRA_SITE_MESSAGE = 'must be the Jira site\'s host name in lower case, such as example.atlassian.net';
 export const MAX_ISSUE_PREFIXES = 20;
 const issueImportSchema = z.strictObject({
   on: z.boolean(),
   prefixes: z.array(z.string().regex(ISSUE_PREFIX_PATTERN, 'must be an issue key prefix: A-Z, then up to 19 of A-Z, 0-9 and _')).min(1).max(MAX_ISSUE_PREFIXES),
-  site: z.string().regex(ISSUE_SITE_PATTERN, 'must be the Jira site\'s host name in lower case, such as example.atlassian.net'),
+  site: z.string().regex(ISSUE_SITE_PATTERN, JIRA_SITE_MESSAGE),
   hook: absolutePath,
 });
 export type IssueImportSettings = Omit<z.infer<typeof issueImportSchema>, 'on'>;
@@ -141,12 +143,16 @@ const explainSettingsSchema = z.strictObject({
 });
 
 // The daily worklog (src/worklog.ts): on (absent: off), the proposal command's absolute path
-// (absent: the repository's scripts/worklog/propose.sh) and the daily target in minutes.
+// (absent: the repository's scripts/worklog/propose.sh), the daily target in minutes, and for
+// Approve's writes to Jira (src/worklog-jira.ts) the Jira site's host (the cloudId of every call)
+// and the absolute path of the user's allowlist hook every call goes through (both absent: no write).
 export const WORKLOG_DAY_MINUTES = { min: 60, max: 720, default: 480 } as const;
 const worklogSettingsSchema = z.strictObject({
   on: z.boolean().optional(),
   command: absolutePath.optional(),
   day_minutes: z.number().int().min(WORKLOG_DAY_MINUTES.min).max(WORKLOG_DAY_MINUTES.max).optional(),
+  site: z.string().regex(ISSUE_SITE_PATTERN, JIRA_SITE_MESSAGE).optional(),
+  hook: absolutePath.optional(),
 });
 
 // A workspace's label: what the dashboard's cards call it instead of its name; one line, trimmed.
@@ -226,6 +232,9 @@ export interface WorklogSettings {
   command: string;
   command_default: boolean;
   day_minutes: number;
+  // Approve's Jira site and allowlist hook; null when not set.
+  site: string | null;
+  hook: string | null;
 }
 
 export function defaultWorklogCommand(): string {
@@ -233,8 +242,11 @@ export function defaultWorklogCommand(): string {
 }
 
 export function worklogSettings(registry: Registry): WorklogSettings {
-  const { on, command, day_minutes } = registry.worklog ?? {};
-  return { on: on === true, command: command ?? defaultWorklogCommand(), command_default: command === undefined, day_minutes: day_minutes ?? WORKLOG_DAY_MINUTES.default };
+  const { on, command, day_minutes, site, hook } = registry.worklog ?? {};
+  return {
+    on: on === true, command: command ?? defaultWorklogCommand(), command_default: command === undefined, day_minutes: day_minutes ?? WORKLOG_DAY_MINUTES.default,
+    site: site ?? null, hook: hook ?? null,
+  };
 }
 
 // A workspace's digest switches, absent ones false.

@@ -4,7 +4,9 @@
 // api/worklog routes and the sf worklog commands share. The feature is off unless workspaces.json's
 // `worklog` says "on": true; then every action is refused with worklog_off and only the reads answer.
 // One run at a time (run_busy); a run answers at once and goes on in the background, and its end
-// tells the pages (onChange). Approve only marks the day approved: nothing is written to Jira.
+// tells the pages (onChange). Approve writes the day's added rows to Jira (src/worklog-jira.ts):
+// the day is logging while the writes run (one at a time per day: day_busy), then logged, or
+// partly_logged with each row's reason, and approve answers once they end.
 // Below the service, the sf worklog commands of src/commands.ts's table (spread into its COMMANDS)
 // and how the CLI prints their answers.
 import { constants } from 'node:fs';
@@ -12,11 +14,14 @@ import { access, stat } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import type { Answer, Command, Result } from './commands.js';
 import { FactoryError } from './errors.js';
-import { configDir as defaultConfigDir, loadRegistry, type Registry, saveRegistry, WORKLOG_DAY_MINUTES, type WorklogSettings, worklogSettings } from './registry.js';
+import {
+  configDir as defaultConfigDir, ISSUE_SITE_PATTERN, JIRA_SITE_MESSAGE, loadRegistry, type Registry, saveRegistry, WORKLOG_DAY_MINUTES, type WorklogSettings, worklogSettings,
+} from './registry.js';
+import { type RowResult, type WorklogSession, type WriteResult, writeWorklogs } from './worklog-jira.js';
 import { type RunOutcome, runProposal } from './worklog-run.js';
 import {
-  applyRowEdits, type Day, type DayState, dateOf, dayView, daysBetween, DISMISS_REASONS, type DismissReason, isWorkday, localDate, newDay, OPEN_STATES,
-  type DayView, type RowEdit, totalMinutes, withProposal, workdayBefore, WorklogStore,
+  APPROVE_STATES, applyRowEdits, type Day, type DayState, dateOf, dayView, daysBetween, DISMISS_REASONS, type DismissReason, interruptedWrites, isWorkday, localDate, newDay, OPEN_STATES,
+  type DayView, type RowEdit, RUN_STATES, totalMinutes, withProposal, withWriteResults, workdayBefore, WorklogStore, type WrittenRow,
 } from './worklog-store.js';
 
 // The oldest day a run takes, in days before today; the history the list shows.
@@ -35,6 +40,11 @@ export interface WorklogOptions {
   onChange?: () => void;
   // The command's run; runProposal by default.
   run?: RunCommand;
+  // Approve's write session (src/worklog-jira.ts): the Claude Code executable and the model
+  // (sf serve's review model), and the session itself (runStructuredSession by default; tests give a fake).
+  claudePath?: string | undefined;
+  model?: string | undefined;
+  writeSession?: WorklogSession | undefined;
 }
 
 export interface WorklogSettingsView extends WorklogSettings {
@@ -63,6 +73,8 @@ export interface SettingsInput {
   on?: boolean | undefined;
   command?: string | undefined;
   day_minutes?: number | undefined;
+  site?: string | undefined;
+  hook?: string | undefined;
 }
 
 const summary = (day: Day): DaySummary => ({
@@ -119,7 +131,10 @@ export class Worklog {
   readonly #exclusive: <T>(work: () => Promise<T>) => Promise<T>;
   readonly #onChange: (() => void) | undefined;
   readonly #run: RunCommand;
+  readonly #write: Pick<WorklogOptions, 'claudePath' | 'model' | 'writeSession'>;
   #running: { date: string; started_at: string; abort: AbortController; done: Promise<void> } | null = null;
+  // The days whose writes to Jira run, each with its stop; set and cleared within the store's queue.
+  readonly #writing = new Map<string, AbortController>();
 
   constructor(options: WorklogOptions) {
     this.#stateDir = options.stateDir;
@@ -129,6 +144,7 @@ export class Worklog {
     this.#exclusive = options.exclusive ?? ((work) => work());
     this.#onChange = options.onChange;
     this.#run = options.run ?? ((command, date, runOptions) => runProposal(command, date, runOptions));
+    this.#write = { claudePath: options.claudePath, model: options.model, writeSession: options.writeSession };
   }
 
   get running(): boolean {
@@ -193,10 +209,15 @@ export class Worklog {
     return day;
   }
 
-  // Within the store's queue: the day, refused with day_not_open unless its state is one of states.
+  // Within the store's queue: the day, refused with day_busy while its writes to Jira run, and with
+  // day_not_open unless its state is one of states.
   // claimed: the caller holds the run's claim for the date, so a proposing day there is an interrupted run.
   async #openDay(date: string, states: readonly DayState[], what: string, claimed = false): Promise<Day> {
     const day = await this.#day(date);
+    if (day.state === 'logging') {
+      const wait = this.#writing.has(date) ? 'Wait for them to end.' : 'They were interrupted: once sf serve restarts, the day is partly_logged and can be approved again.';
+      throw new FactoryError('day_busy', `The worklogs of ${date} are being written to Jira; one write at a time. ${wait}`);
+    }
     if (!states.includes(day.state)) {
       const wait = day.state === 'proposing' && (claimed || this.#running?.date !== date) ? ' Its run was interrupted: within a minute the timer marks it failed, then it can run again.' : '';
       throw new FactoryError('day_not_open', `The worklog of ${date} is ${day.state}; ${what} only a day that is ${states.join(' or ')}.${wait}`);
@@ -205,7 +226,9 @@ export class Worklog {
   }
 
   // With the worklog on, every `proposing` day without its run going becomes failed
-  // ("interrupted"); off, nothing is read or written. The dates.
+  // ("interrupted"), and every `logging` day without its writes going becomes partly_logged, each
+  // add still to write failed as interrupted (a retry checks Jira for them first); off, nothing is
+  // read or written. The dates.
   async recoverInterrupted(): Promise<string[]> {
     if (!(await this.#settings()).on) {
       return [];
@@ -213,6 +236,10 @@ export class Worklog {
     return this.store.serial(async () => {
       const recovered: string[] = [];
       for (const day of await this.store.list()) {
+        if (day.state === 'logging' && !this.#writing.has(day.date)) {
+          await this.store.writeDay(interruptedWrites(day, this.#now()));
+          recovered.push(day.date);
+        }
         if (day.state === 'proposing' && this.#running?.date !== day.date) {
           await this.store.writeDay({
             ...day, state: 'failed', run_started_at: null, updated_at: this.#now().toISOString(),
@@ -259,7 +286,7 @@ export class Worklog {
         }
         // A day still proposing (its run interrupted, not recovered yet) is day_not_open too.
         if (day !== undefined) {
-          await this.#openDay(target, OPEN_STATES, 'a run takes', true);
+          await this.#openDay(target, RUN_STATES, 'a run takes', true);
         }
         await this.store.writeDay(day === undefined ? newDay(target, now) : { ...day, state: 'proposing', run_started_at: now.toISOString(), updated_at: now.toISOString() });
         return true;
@@ -299,12 +326,12 @@ export class Worklog {
     });
   }
 
-  // POST api/worklog/<date>/rows: the user's full edited row list on a pending day.
+  // POST api/worklog/<date>/rows: the user's full edited row list on a pending or partly_logged day.
   async rows(date: string, edits: readonly RowEdit[]): Promise<DayView> {
     checkDate(date);
     await this.#requireOn();
     const day = await this.store.serial(async () => {
-      const changed = applyRowEdits(await this.#openDay(date, ['pending'], 'the rows change on'), edits, this.#now());
+      const changed = applyRowEdits(await this.#openDay(date, APPROVE_STATES, 'the rows change on'), edits, this.#now());
       await this.store.writeDay(changed);
       return changed;
     });
@@ -312,12 +339,73 @@ export class Worklog {
     return dayView(day);
   }
 
-  // POST api/worklog/<date>/approve and sf worklog approve: a pending day becomes approved.
+  // POST api/worklog/<date>/approve and sf worklog approve, on a pending or partly_logged day (a
+  // retry writes the adds still to write). With an add to write, the settings' site and hook are
+  // needed (worklog_jira_unset); the day becomes logging in the same step of the store's queue that
+  // checks it, the adds are written (src/worklog-jira.ts), and the day ends logged or partly_logged
+  // with each row's result. A day without an add closes at once: logged, or partly_logged while a
+  // row has an action Approve does not write. Answers with the day, whatever the writes' outcome.
   async approve(date: string): Promise<DayView> {
-    return this.#close(date, ['pending'], 'approve takes', { state: 'approved' });
+    checkDate(date);
+    const settings = await this.#requireOn();
+    const stop = new AbortController();
+    const claimed = await this.store.serial(async () => {
+      const day = await this.#openDay(date, APPROVE_STATES, 'approve takes');
+      const view = dayView(day);
+      const adds = view.rows.filter((row) => row.action === 'add');
+      if (adds.length === 0) {
+        const closed = withWriteResults(day, [], this.#now());
+        await this.store.writeDay(closed);
+        return { day: closed, adds, write: undefined };
+      }
+      if (settings.site === null || settings.hook === null) {
+        throw new FactoryError('worklog_jira_unset', `Approve writes ${adds.length} worklog${adds.length === 1 ? '' : 's'} to Jira and needs the worklog settings "site" (the Jira site's host) and "hook" (the absolute path of your allowlist hook); set both first.`);
+      }
+      const logging: Day = { ...day, state: 'logging', updated_at: this.#now().toISOString() };
+      await this.store.writeDay(logging);
+      this.#writing.set(date, stop);
+      const held = day.rows.flatMap((row) => (row.jira !== null ? [row.jira.worklog_id] : []));
+      return { day: logging, adds, write: { held, site: settings.site, hook: settings.hook } };
+    });
+    this.#changed();
+    if (claimed.write === undefined) {
+      return dayView(claimed.day);
+    }
+    let result: WriteResult;
+    try {
+      result = await writeWorklogs({
+        date, ...claimed.write, signal: stop.signal,
+        // An add is never deleted, so it has a start; an empty one would fail every row, not write it.
+        // An unconfirmed row goes with the issue, time and start its write was sent with (the rows
+        // keep them equal; these are what the retry's read must find).
+        rows: claimed.adds.map((row) => ({
+          id: row.id, comment: row.comment, unconfirmed: row.unconfirmed !== undefined,
+          ...(row.unconfirmed ?? { issue: row.issue, minutes: row.minutes, start: row.start ?? '' }),
+        })),
+        claudePath: this.#write.claudePath, model: this.#write.model, session: this.#write.writeSession,
+      });
+    } catch (error) { // writeWorklogs answers every failure itself; anything else is logged, not stored
+      console.error(error);
+      const failure = 'The writes failed inside the factory; see sf serve\'s log, then approve again.';
+      // Whether a write was sent is unknown: every add may be in Jira.
+      result = { rows: claimed.adds.map((row): RowResult => ({ row: row.id, result: 'failed', reason: failure, unconfirmed: true })), failure };
+    }
+    const day = await this.store.serial(async () => {
+      try {
+        const ended = withWriteResults(await this.#day(date), result.rows.map((row): WrittenRow => (row.result === 'failed'
+          ? { row: row.row, reason: row.reason, unconfirmed: row.unconfirmed }
+          : row.result === 'skipped_duplicate' ? { row: row.row, worklog_id: row.worklog_id, comment: row.comment } : { row: row.row, worklog_id: row.worklog_id })), this.#now());
+        await this.store.writeDay(ended);
+        return ended;
+      } finally {
+        this.#writing.delete(date);
+      }
+    });
+    this.#changed();
+    return dayView(day);
   }
 
-  // POST api/worklog/<date>/dismiss and sf worklog dismiss: a pending or failed day is dismissed.
+  // POST api/worklog/<date>/dismiss and sf worklog dismiss: a pending, failed or partly_logged day is dismissed.
   async dismiss(date: string, reason: string): Promise<DayView> {
     if (!(DISMISS_REASONS as readonly string[]).includes(reason)) {
       throw new FactoryError('invalid_request', `The reason must be ${DISMISS_REASONS.join(', ')}.`);
@@ -325,7 +413,7 @@ export class Worklog {
     return this.#close(date, OPEN_STATES, 'dismiss takes', { state: 'dismissed', dismiss_reason: reason as DismissReason });
   }
 
-  async #close(date: string, states: readonly DayState[], what: string, change: Pick<Day, 'state'> & Partial<Day>): Promise<DayView> {
+  async #close(date: string, states: readonly DayState[], what: string, change: Pick<Day, 'state' | 'dismiss_reason'>): Promise<DayView> {
     checkDate(date);
     await this.#requireOn();
     const day = await this.store.serial(async () => {
@@ -338,14 +426,20 @@ export class Worklog {
   }
 
   // POST api/worklog/settings: the keys given change workspaces.json's worklog block, under the
-  // Execution's lock. command only from this machine (command_local_only on the remote port);
-  // turning it on needs the command to be an executable file (worklog_command_missing).
+  // Execution's lock. command and hook only from this machine (command_local_only on the remote
+  // port); site from anywhere; turning it on needs the command to be an executable file
+  // (worklog_command_missing).
   async saveSettings(input: SettingsInput, remote = false): Promise<WorklogSettingsView> {
-    if (remote && input.command !== undefined) {
-      throw new FactoryError('command_local_only', 'The command can only be set on this machine\'s dashboard, not from another device.');
+    if (remote && (input.command !== undefined || input.hook !== undefined)) {
+      throw new FactoryError('command_local_only', `The ${input.command !== undefined ? 'command' : 'hook'} can only be set on this machine's dashboard, not from another device.`);
     }
-    if (input.command !== undefined && (!isAbsolute(input.command) || input.command.includes('\0'))) {
-      throw new FactoryError('invalid_worklog_settings', 'The command must be an absolute path.');
+    for (const [key, path] of [['command', input.command], ['hook', input.hook]] as const) {
+      if (path !== undefined && (!isAbsolute(path) || path.includes('\0'))) {
+        throw new FactoryError('invalid_worklog_settings', `The ${key} must be an absolute path.`);
+      }
+    }
+    if (input.site !== undefined && !ISSUE_SITE_PATTERN.test(input.site)) {
+      throw new FactoryError('invalid_worklog_settings', `The site ${JIRA_SITE_MESSAGE}.`);
     }
     const minutes = input.day_minutes;
     if (minutes !== undefined && (!Number.isInteger(minutes) || minutes < WORKLOG_DAY_MINUTES.min || minutes > WORKLOG_DAY_MINUTES.max)) {
@@ -358,6 +452,8 @@ export class Worklog {
         ...(input.on !== undefined ? { on: input.on } : {}),
         ...(input.command !== undefined ? { command: input.command } : {}),
         ...(minutes !== undefined ? { day_minutes: minutes } : {}),
+        ...(input.site !== undefined ? { site: input.site } : {}),
+        ...(input.hook !== undefined ? { hook: input.hook } : {}),
       };
       const settings = worklogSettings(registry);
       const problem = await commandProblem(settings.command);
@@ -372,9 +468,13 @@ export class Worklog {
     });
   }
 
-  // sf serve's stop: a running command is stopped (its day turns failed).
+  // sf serve's stop: a running command is stopped (its day turns failed), and so is every running
+  // write session (its day ends partly_logged, or is recovered so at the next start).
   close(): void {
     this.#running?.abort.abort();
+    for (const stop of this.#writing.values()) {
+      stop.abort();
+    }
   }
 }
 
@@ -398,7 +498,10 @@ export function worklogDayLines(day: DayView): string[] {
   return [
     `${day.date}  ${day.state}  ${hours(day.total_minutes)}${day.dismiss_reason !== null ? `  (${day.dismiss_reason})` : ''}`,
     ...(day.failure !== null ? [`failed: ${day.failure.reason}`, ...day.failure.log.trimEnd().split('\n').map((line) => `  ${line}`)] : []),
-    ...day.rows.map((row) => `  ${row.start ?? '--:--'}  ${row.issue}  ${hours(row.minutes)}  ${row.kind}${row.deleted ? '  deleted' : ''}  ${row.action ?? '-'}  ${flat(row.comment)}`),
+    ...day.rows.flatMap((row) => [
+      `  ${row.start ?? '--:--'}  ${row.issue}  ${hours(row.minutes)}  ${row.kind}${row.deleted ? '  deleted' : ''}  ${row.action ?? '-'}${row.result !== null ? `  ${row.result}` : ''}  ${flat(row.comment)}`,
+      ...(row.reason !== null ? [`    not in Jira: ${flat(row.reason)}`] : []),
+    ]),
     ...day.left_out.map((item) => `  left out: ${flat(item.label)} (${flat(item.reason)})`),
   ];
 }
@@ -407,12 +510,12 @@ export function worklogDayLines(day: DayView): string[] {
 export const WORKLOG_COMMANDS = {
   worklogList: {
     name: 'worklog list', args: [], openWhileUpdating: true,
-    description: `The daily worklog: on or off, the open days (pending or failed) oldest first with their totals, then the other days of the last ${HISTORY_DAYS} days`,
+    description: `The daily worklog: on or off, the open days (pending, failed or partly_logged) oldest first with their totals, then the other days of the last ${HISTORY_DAYS} days`,
     run: (s) => s.worklog.list(),
   },
   worklogShow: {
     name: 'worklog show', args: ['<date>'], openWhileUpdating: true,
-    description: 'One day of the worklog (YYYY-MM-DD): its state, each row with its start, time, kind and action at approval, and the items left out',
+    description: 'One day of the worklog (YYYY-MM-DD): its state, each row with its start, time, kind, action at approval, result in Jira and why it is not in Jira, and the items left out',
     run: (s, [date = '']) => s.worklog.show(date),
   },
   worklogRun: {
@@ -422,12 +525,12 @@ export const WORKLOG_COMMANDS = {
   },
   worklogApprove: {
     name: 'worklog approve', args: ['<date>'],
-    description: 'Approve a pending day of the worklog',
+    description: 'Approve a pending or partly_logged day of the worklog: its added rows are written to Jira as new worklogs (again, those still to write)',
     run: (s, [date = '']) => s.worklog.approve(date),
   },
   worklogDismiss: {
     name: 'worklog dismiss', args: ['<date>', DISMISS_REASONS.join('|')],
-    description: 'Dismiss a pending or failed day of the worklog: on vacation, logged by hand, or another reason',
+    description: 'Dismiss a pending, failed or partly_logged day of the worklog: on vacation, logged by hand, or another reason',
     run: (s, [date = '', reason = '']) => s.worklog.dismiss(date, reason),
   },
 } satisfies Record<string, Command>;
@@ -437,6 +540,8 @@ export const WORKLOG_ANSWERS: ReadonlyArray<[Command, (result: Result) => Answer
   [WORKLOG_COMMANDS.worklogList, (result) => ({ lines: worklogListLines(result as unknown as WorklogList), failed: false })],
   [WORKLOG_COMMANDS.worklogShow, (result) => ({ lines: worklogDayLines(result as unknown as DayView), failed: false })],
   [WORKLOG_COMMANDS.worklogRun, (result) => ({ lines: [`Started the proposal for ${String(result.date)}.`], failed: false })],
-  [WORKLOG_COMMANDS.worklogApprove, (result) => ({ lines: [`Approved ${String(result.date)}.`], failed: false })],
+  [WORKLOG_COMMANDS.worklogApprove, (result) => (result.state === 'logged'
+    ? { lines: [`Approved ${String(result.date)}: logged in Jira.`], failed: false }
+    : { lines: [`Approved ${String(result.date)}, but it is ${String(result.state)}: some rows are not in Jira (sf worklog show ${String(result.date)}).`], failed: true })],
   [WORKLOG_COMMANDS.worklogDismiss, (result) => ({ lines: [`Dismissed ${String(result.date)} (${String(result.dismiss_reason)}).`], failed: false })],
 ];

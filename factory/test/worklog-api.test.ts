@@ -2,8 +2,10 @@
 // Worklog over a fake proposal command and the remote port: the reads, the settings (command only
 // from this machine, turning on needs an executable command), worklog_off, a run that answers at
 // once, run_busy, invalid_date, the row request's rules, Generate now without a duplicated
-// worklog_id, start times around meeting rows, approve's confirmation on the remote port, dismiss,
-// day_not_open, and the routes' 404 without the worklog.
+// worklog_id, start times around meeting rows, approve's confirmation on the remote port, approve
+// without the site and the hook (worklog_jira_unset) and its partly_logged answer over a fake write
+// session, the hook only from this machine, dismiss, day_not_open, and the routes' 404 without the
+// worklog.
 import assert from 'node:assert/strict';
 import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -49,6 +51,8 @@ async function setUp() {
   const fake = { hold: false, waiting: [] as Array<() => void>, dates: [] as string[] };
   const worklog = new Worklog({
     stateDir: state, configDir, now: () => NOW,
+    // Approve's write session: it makes no call (src/worklog-jira.ts is tested in worklog-jira.test.ts).
+    writeSession: async () => ({ ok: true, output: { rows: [] }, costUsd: null, model: null, startedAt: '', endedAt: '' }),
     run: async (_command, date) => {
       fake.dates.push(date);
       if (fake.hold) {
@@ -89,7 +93,9 @@ test('reads, settings and runs: worklog_off, the command only from this machine,
     assert.deepEqual(error(await t.post('api/worklog/2026-11-10/approve', {})), { status: 409, code: 'worklog_off' });
     // The settings: a body with a key, a command that is an executable file before it is on.
     assert.deepEqual(error(await t.post('api/worklog/settings', {})), { status: 400, code: 'invalid_body' });
-    assert.deepEqual(error(await t.post('api/worklog/settings', { on: true, site: 'x' })), { status: 400, code: 'invalid_body' });
+    assert.deepEqual(error(await t.post('api/worklog/settings', { on: true, user: 'x' })), { status: 400, code: 'invalid_body' });
+    assert.deepEqual(error(await t.post('api/worklog/settings', { site: 'https://example.atlassian.net' })), { status: 400, code: 'invalid_worklog_settings' });
+    assert.deepEqual(error(await t.post('api/worklog/settings', { hook: 'hook.sh' })), { status: 400, code: 'invalid_worklog_settings' });
     const missing = await t.post('api/worklog/settings', { on: true, command: join(t.state, 'missing.sh') });
     assert.deepEqual(error(missing), { status: 409, code: 'worklog_command_missing' });
     assert.match(parsed(missing).error.message, /does not exist\. Set "command" to an executable file/);
@@ -98,12 +104,17 @@ test('reads, settings and runs: worklog_off, the command only from this machine,
     assert.deepEqual(error(await t.post('api/worklog/settings', { day_minutes: 30 })), { status: 400, code: 'invalid_worklog_settings' });
     const on = await t.post('api/worklog/settings', { on: true, command: t.command });
     assert.equal(on.status, 200, on.body);
-    assert.deepEqual(parsed(on).result, { on: true, command: t.command, command_default: false, day_minutes: 480, command_ok: true, command_problem: null });
-    // From another device: the command is refused, the switch and the target are not.
+    assert.deepEqual(parsed(on).result, { on: true, command: t.command, command_default: false, day_minutes: 480, site: null, hook: null, command_ok: true, command_problem: null });
+    // From another device: the command and the hook are refused, the switch, the target and the site are not.
     assert.deepEqual(error(await t.remotePost('api/worklog/settings', { command: t.command })), { status: 403, code: 'command_local_only' });
     assert.deepEqual(error(await t.remotePost('api/worklog/settings', { on: true, command: t.command })), { status: 403, code: 'command_local_only' });
+    const remoteHook = await t.remotePost('api/worklog/settings', { hook: t.command });
+    assert.deepEqual([error(remoteHook), parsed(remoteHook).error.message], [{ status: 403, code: 'command_local_only' }, 'The hook can only be set on this machine\'s dashboard, not from another device.']);
     assert.equal((await t.remotePost('api/worklog/settings', { day_minutes: 420 })).status, 200);
-    assert.deepEqual((await loadRegistry(t.configDir)).worklog, { on: true, command: t.command, day_minutes: 420 });
+    assert.equal((await t.remotePost('api/worklog/settings', { site: 'example.atlassian.net' })).status, 200);
+    assert.deepEqual((await loadRegistry(t.configDir)).worklog, { on: true, command: t.command, day_minutes: 420, site: 'example.atlassian.net' });
+    const hook = await t.post('api/worklog/settings', { hook: t.command });
+    assert.deepEqual([parsed(hook).result.site, parsed(hook).result.hook], ['example.atlassian.net', t.command]);
     // invalid_date: a weekend, today, a future date, over 60 days ago, not a date.
     for (const date of ['2026-11-08', '2026-11-11', '2026-11-12', '2026-09-01', '2026-11-31', 'yesterday']) {
       assert.deepEqual(error(await t.post('api/worklog/run', { date })), { status: 400, code: 'invalid_date' }, date);
@@ -182,12 +193,26 @@ test('rows, Generate now, approve and dismiss: the row rules, the actions, start
     assert.deepEqual([error(unconfirmed), parsed(unconfirmed).error.message], [{ status: 409, code: 'confirm_required' }, `From another device, worklog-approve needs "confirm": the day's date (${DAY}).`]);
     assert.deepEqual(error(await t.remotePost(`api/worklog/${DAY}/approve`, { confirm: '2026-11-09' })), { status: 409, code: 'confirm_required' });
     assert.equal(parsed(await t.get(`api/worklog/${DAY}`)).state, 'pending');
+    // Adds to write without the site and the hook: worklog_jira_unset, the day stays pending.
+    assert.deepEqual(error(await t.remotePost(`api/worklog/${DAY}/approve`, { confirm: DAY })), { status: 409, code: 'worklog_jira_unset' });
+    assert.equal(parsed(await t.get(`api/worklog/${DAY}`)).state, 'pending');
+    assert.equal((await t.post('api/worklog/settings', { site: 'example.atlassian.net', hook: t.command })).status, 200);
+    // The fake session writes nothing: the adds fail, the deleted Jira row needs the next version; the answer is the day.
     const approved = await t.remotePost(`api/worklog/${DAY}/approve`, { confirm: DAY });
-    assert.deepEqual([approved.status, parsed(approved).result.state], [200, 'approved']);
+    assert.deepEqual([approved.status, parsed(approved).result.state], [200, 'partly_logged']);
+    const unwritten = 'not written: the session ended without a write of it that passed the checks';
+    assert.deepEqual(parsed(approved).result.rows.map((row: any) => [row.id, row.action, row.result, row.reason]), [
+      ['r1', 'add', 'failed', unwritten], ['r3', 'delete', null, 'needs SF-335'],
+      ['r4', 'add', 'failed', unwritten], ['r5', 'add', 'failed', unwritten],
+      ['r6', 'add', 'failed', unwritten],
+    ]);
     const list = parsed(await t.get('api/worklog'));
-    assert.deepEqual([list.open, list.history.map((day: any) => [day.date, day.state])], [[], [[DAY, 'approved']]]);
+    assert.deepEqual([list.open.map((day: any) => [day.date, day.state]), list.history], [[[DAY, 'partly_logged']], []]);
+    // A partly_logged day takes the rows, approve and dismiss, not a run.
+    assert.deepEqual(error(await t.post('api/worklog/run', { date: DAY })), { status: 409, code: 'day_not_open' });
     // A closed day refuses every action.
-    for (const [path, body] of [[`api/worklog/${DAY}/rows`, { rows: [] }], [`api/worklog/${DAY}/approve`, {}], [`api/worklog/${DAY}/dismiss`, { reason: 'other' }], ['api/worklog/run', { date: DAY }]] as const) {
+    await t.worklog.store.writeDay({ ...newDay('2026-11-04', NOW), state: 'approved', run_started_at: null });
+    for (const [path, body] of [['api/worklog/2026-11-04/rows', { rows: [] }], ['api/worklog/2026-11-04/approve', {}], ['api/worklog/2026-11-04/dismiss', { reason: 'other' }], ['api/worklog/run', { date: '2026-11-04' }]] as const) {
       assert.deepEqual(error(await t.post(path, body)), { status: 409, code: 'day_not_open' }, path);
     }
     // Dismiss: a failed day, and a pending one approved locally without confirm.
@@ -204,8 +229,11 @@ test('rows, Generate now, approve and dismiss: the row rules, the actions, start
     for (const date of ['2026-11-09', '2026-11-05']) {
       assert.deepEqual(error(await t.post('api/worklog/run', { date })), { status: 409, code: 'day_not_open' }, date);
     }
-    await t.run('2026-11-06');
-    assert.equal((await t.post('api/worklog/2026-11-06/approve', {})).status, 200);
+    // A day without a row to write closes as logged at once; dismiss takes a partly_logged day.
+    await t.run('2026-11-06', proposal('2026-11-06', []));
+    const logged = await t.post('api/worklog/2026-11-06/approve', {});
+    assert.deepEqual([logged.status, parsed(logged).result.state], [200, 'logged']);
+    assert.equal(parsed(await t.post(`api/worklog/${DAY}/dismiss`, { reason: 'by_hand' })).result.state, 'dismissed');
     assert.deepEqual(parsed(await t.get('api/worklog')).open, []);
   } finally {
     await t.close();

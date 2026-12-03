@@ -246,8 +246,63 @@ proposal. On a failure, print one line on stderr that says what went wrong. Your
 
 ## Approve
 
-A proposal waits on the Worklog page until you act on it. **Approve**
-writes the rows without a `worklog_id` to Jira as new worklogs on their tickets, through Claude Code
-and your Atlassian MCP server, so the guard hook checks every write. Rows with a `worklog_id` are
-already in Jira and stay as they are: the guard refuses changing or deleting a worklog. Nothing is
-written to Jira without your Approve.
+A proposal waits on the Worklog page until you act on it. Nothing is written to Jira without your
+**Approve** (`POST api/worklog/<date>/approve`, or `sf worklog approve <date>`).
+
+Approve writes every row that is not in Jira yet (its action is `add`) as a new worklog on its
+ticket, and answers once the writes end. The factory holds no Jira token: it runs one short Claude
+Code session with your Atlassian MCP server alone (the server named `atlassian`, signed in with
+`/mcp`), no other tool and none of your settings, and that session may only:
+
+1. read each ticket's worklogs of that day (`listJiraIssueWorklogs`, at most 100), and
+2. add each row once (`addOrEditJiraIssueWorklog` without a `worklogId`), with exactly the row's
+   ticket, its time as `timeSpent` (such as `15m`, `1h` or `1h 30m`), its computed start as
+   `started` (such as `2026-03-03T09:00:00.000+0100`, in the time zone of the machine that runs
+   the factory) and its comment.
+
+Every call goes through two checks first: the factory's own, which refuses any call that is not
+one of these exactly, and then your guard hook (the `hook` setting below), which refuses on any
+denial, failure or unclear answer. The factory, not the model, decides each row's result from
+Jira's answers:
+
+- **written**: the row is now in Jira, with the new worklog's id.
+- **already in Jira**: the ticket already has a worklog that starts at the same minute with the
+  same time; it is not written again, and the row takes that worklog's id and the comment Jira has
+  for it, with any secret in it (a key or a token) replaced by `[redacted]`. When that comment
+  differs from the row's, the row stays to update, as a changed row (below). When the factory
+  cannot read that comment, or it differs from the row's only by the secret, the row ends failed.
+  When another row of the day already holds that worklog, or two rows of the day are the same
+  worklog (the same ticket, start and time), only one of them is written; the other ends failed
+  with `held by another row`, until you delete it or change its start or time.
+- **failed**: the row keeps the reason (Jira's message, the hook's refusal, the factory's refusal,
+  or why the session failed). `unconfirmed` means the write was sent but no answer with a worklog
+  id came back; `too many worklogs that day to check for duplicates` means the ticket has more
+  than 100 worklogs that day, and nothing is written for it.
+
+While the writes run, the day is `logging`, and every other action on it is refused (`day_busy`).
+The day then ends `logged` when every row is in Jira, else `partly_logged`. A `partly_logged` day
+stays open: change its rows, approve it again (the retry writes only the rows still to write, and
+checks Jira for each first, so nothing is logged twice), or dismiss it. If `sf serve` stops during
+the writes, the day becomes `partly_logged` at the next start, its unwritten rows marked
+`interrupted`. A row marked `unconfirmed` or `interrupted`, or whose write failed inside the
+factory, may already be in Jira: until an approve reads Jira for it, its ticket, time and start
+stay as they are, so the row cannot be
+removed or deleted, and a change to the rows before it that would move its start is refused too.
+Its comment can still change. Until the Worklog page shows them, `sf worklog show <date>` lists
+each row's result and reason.
+
+Rows already in Jira that you changed, moved to another ticket or deleted are not written by this
+version: they keep the day `partly_logged`, with a reason that names the factory ticket that adds them. A day with no row to
+add closes without a session.
+
+Approve needs two settings when the day has a row to add; without them it is refused with
+`worklog_jira_unset`. Set them in the `worklog` block of `workspaces.json`, or through
+`POST api/worklog/settings`:
+
+| Key | Meaning | Default | Allowed values | Example |
+| --- | --- | --- | --- | --- |
+| `site` | Your Jira site's host, passed as the `cloudId` of every call | none: Approve cannot write | a lower-case host name | `"site": "example.atlassian.net"` |
+| `hook` | Your guard hook, run before every call of the session as Claude Code runs a `PreToolUse` command hook | none: Approve cannot write | the absolute path of an executable file; settable only from this machine's dashboard, not from another device (`command_local_only`) | `"hook": "/home/user/.claude/hooks/jira-worklog-hook.py"` |
+
+The [guard hook](#the-guard-hook-for-worklog-writes) above is made for `hook`: it accepts exactly
+the writes Approve makes and lets the reads pass.

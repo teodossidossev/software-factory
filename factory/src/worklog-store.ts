@@ -3,8 +3,8 @@
 // feature was switched on. A day keeps the proposal the configured command made (src/worklog-run.ts
 // PROPOSAL, the contract), the current rows the user edits, its state, the dismiss reason, the last
 // run's failure and the user's corrections. Below the store: the pure rules of a day, each row's
-// action at approval, the start times computed on every read, the user's row edits and Generate now's
-// merge of a new proposal into a day. Every write of the store goes through one queue, so a check
+// action at approval, the start times computed on every read, the user's row edits, Generate now's
+// merge of a new proposal into a day, and Approve's results of the writes to Jira. Every write of the store goes through one queue, so a check
 // of a day's state and the write that follows it are one step.
 import { mkdir, readdir, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -25,14 +25,20 @@ export const ISSUE_KEY_PATTERN = /^[A-Z][A-Z0-9_]+-\d+$/;
 export const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 export const ROW_KINDS = ['task', 'meeting'] as const;
 export const ORIGINS = ['proposed', 'jira', 'added', 'left_out'] as const;
-export const DAY_STATES = ['proposing', 'failed', 'pending', 'approved', 'partly_logged', 'logged', 'dismissed'] as const;
+// approved: a closed day that Approve no longer writes; such a day stays as it is. logging:
+// Approve's writes to Jira are running.
+export const DAY_STATES = ['proposing', 'failed', 'pending', 'approved', 'logging', 'partly_logged', 'logged', 'dismissed'] as const;
 export const DISMISS_REASONS = ['vacation', 'by_hand', 'other'] as const;
 export const MEETING_STATUSES = ['logged', 'declined', 'not_logged'] as const;
 export type DayState = (typeof DAY_STATES)[number];
 export type DismissReason = (typeof DISMISS_REASONS)[number];
 export type RowAction = 'add' | 'update' | 'move' | 'delete' | null;
-// Open: the user still has to approve or dismiss the day. Closed: pruned after KEEP_CLOSED_DAYS.
-export const OPEN_STATES: readonly DayState[] = ['pending', 'failed'];
+// Open: the user still has to approve (or approve again) or dismiss the day. Closed: pruned after
+// KEEP_CLOSED_DAYS. A run (Generate now) takes RUN_STATES only; approve and the rows take
+// APPROVE_STATES.
+export const OPEN_STATES: readonly DayState[] = ['pending', 'failed', 'partly_logged'];
+export const RUN_STATES: readonly DayState[] = ['pending', 'failed'];
+export const APPROVE_STATES: readonly DayState[] = ['pending', 'partly_logged'];
 export const CLOSED_STATES: readonly DayState[] = ['approved', 'logged', 'dismissed'];
 
 const DAY_MS = 86_400_000;
@@ -100,6 +106,8 @@ export type LeftOut = z.infer<typeof LEFT_OUT>;
 
 // A row as Jira has it: set when the row is in Jira.
 const JIRA = z.strictObject({ issue: issueKey, minutes: rowMinutes, comment, worklog_id: worklogId });
+// The issue, time and start an unconfirmed write was sent with (the row's unconfirmed).
+const SENT = z.strictObject({ issue: issueKey, minutes: rowMinutes, start: clock });
 const ROW = z.strictObject({
   id: z.string().regex(/^r[1-9]\d*$/),
   origin: z.enum(ORIGINS),
@@ -108,9 +116,14 @@ const ROW = z.strictObject({
   edited: z.boolean(),
   jira: JIRA.nullable(),
   deleted: z.boolean(),
-  // The last write to Jira and its reason, or null (null until a write to Jira sets it).
+  // The last write to Jira (null until Approve writes the row) and why the row is not in Jira: the
+  // write's failure, or NOT_WRITTEN_YET for an action Approve does not write (null when none).
   result: z.enum(['logged', 'failed']).nullable(),
   reason: z.string().nullable(),
+  // An add whose write Jira may hold without the factory knowing it (sent without a confirmation,
+  // or sf serve stopped while it was written): the issue, time and start it was written with.
+  // Until a retry checks Jira for it, these stay as they are (applyRowEdits); absent otherwise.
+  unconfirmed: SENT.optional(),
 });
 export type Row = z.infer<typeof ROW>;
 
@@ -246,6 +259,10 @@ interface CheckedRow {
 const invalidRow = (index: number, field: string, message: string): FactoryError =>
   new FactoryError('invalid_row', `Row ${index + 1} (${field}): ${message}`);
 
+// The refusal of an edit of a row whose write Jira may hold (unconfirmed): what the row keeps.
+const unconfirmedRow = (row: Row, keeps: string): FactoryError =>
+  new FactoryError('invalid_row', `Row ${row.id} (${row.unconfirmed?.issue ?? row.issue}) may already be in Jira: its write was not confirmed. Until approve runs again and checks Jira for it, the row ${keeps}.`);
+
 // The row's fields checked, each refusal naming the row (1-based) and the field.
 function checkRow(edit: RowEdit, index: number): CheckedRow {
   const { id, issue, minutes, comment: text, kind: rowKind, deleted, from_left_out: from } = edit;
@@ -279,7 +296,8 @@ const sameRow = (a: Row, b: Row): boolean => a.issue === b.issue && a.minutes ==
 // from_left_out, one made of that left out item, which leaves left_out); a Jira row is never
 // removed, only marked deleted; a row not in Jira that is missing or deleted is removed; an unknown
 // id, an id given twice, a left out item used twice or out of range, and a Jira row missing are
-// invalid_row. Every changed row is edited and recorded as a correction.
+// invalid_row; so is a list that removes an unconfirmed row or changes its issue, time or start
+// (also through the rows before it). Every changed row is edited and recorded as a correction.
 export function applyRowEdits(day: Day, edits: readonly RowEdit[], now: Date): Day {
   const at = now.toISOString();
   const byId = new Map(day.rows.map((row) => [row.id, row]));
@@ -318,6 +336,9 @@ export function applyRowEdits(day: Day, edits: readonly RowEdit[], now: Date): D
     }
     seen.add(edit.id);
     if (before.jira === null && edit.deleted) {
+      if (before.unconfirmed !== undefined) {
+        throw unconfirmedRow(before, 'is not deleted');
+      }
       corrections.push({ before, after: null, at });
       return;
     }
@@ -337,8 +358,21 @@ export function applyRowEdits(day: Day, edits: readonly RowEdit[], now: Date): D
     if (row.jira !== null) {
       throw new FactoryError('invalid_row', `Row ${row.id} (${row.issue}) is in Jira: send it with "deleted": true instead of leaving it out.`);
     }
+    if (row.unconfirmed !== undefined) {
+      throw unconfirmedRow(row, 'is not left out');
+    }
     corrections.push({ before: row, after: null, at });
   }
+  // A row whose write Jira may hold keeps the issue, time and start it was written with, so the
+  // retry's read still finds that write: a change of an earlier row that moves its start is refused too.
+  const starts = startTimes(rows);
+  rows.forEach((row, index) => {
+    const sent = row.unconfirmed;
+    if (sent !== undefined && (row.issue !== sent.issue || row.minutes !== sent.minutes || starts[index] !== sent.start)) {
+      const moved = starts[index] !== sent.start ? `, which this list moves to ${starts[index] ?? 'none'}` : '';
+      throw unconfirmedRow(row, `keeps its issue ${sent.issue}, its time of ${sent.minutes} minutes and its start ${sent.start}${moved}`);
+    }
+  });
   return {
     ...day, rows, next_id: nextId, left_out: day.left_out.filter((_item, index) => !usedLeftOut.has(index)),
     corrections: [...day.corrections, ...corrections], updated_at: at,
@@ -381,6 +415,52 @@ export function withProposal(day: Day, proposal: Proposal, now: Date): Day {
     proposal: { rows: proposal.rows, left_out: proposal.left_out, meetings: proposal.meetings, note: proposal.note ?? null, proposed_at: now.toISOString() },
     rows: [...kept, ...fresh], left_out: proposal.left_out, next_id: nextId, failure: null, run_started_at: null, updated_at: now.toISOString(),
   };
+}
+
+// ---------- Approve's results ----------
+
+// The reason of a row whose action (update, move, delete) Approve does not write yet.
+export const NOT_WRITTEN_YET = 'needs SF-335';
+export const INTERRUPTED = 'interrupted: sf serve stopped while the worklogs were written. Approve again: the retry checks Jira for them first.';
+
+// One row's result of Approve's writes (src/worklog-jira.ts): in Jira with this worklog id, or
+// failed. A worklog Jira already had gives its comment too; a failed row says whether Jira may
+// hold its write all the same (unconfirmed).
+export type WrittenRow = { row: string; worklog_id: string; comment?: string } | { row: string; reason: string; unconfirmed: boolean };
+
+// The day after Approve: a row written or found in Jira becomes a Jira row (its snapshot its own
+// fields, with the comment Jira has for a worklog found there, its result logged; a comment that
+// differs from the row's leaves an update, NOT_WRITTEN_YET); a failed row keeps its reason, and
+// its issue, time and start as unconfirmed when Jira may hold its write, else none; a row whose
+// action Approve does not write gets NOT_WRITTEN_YET. The day is logged when no row has an action
+// left, else partly_logged.
+export function withWriteResults(day: Day, results: readonly WrittenRow[], now: Date): Day {
+  const byRow = new Map(results.map((result) => [result.row, result]));
+  const starts = startTimes(day.rows);
+  const rows = day.rows.map((given, index): Row => {
+    const result = byRow.get(given.id);
+    if (result !== undefined && rowAction(given) === 'add') {
+      const { unconfirmed: _before, ...row } = given;
+      const start = starts[index];
+      if (!('worklog_id' in result)) {
+        // An add is never deleted, so it has a start.
+        return { ...row, result: 'failed', reason: result.reason, ...(result.unconfirmed && typeof start === 'string' ? { unconfirmed: { issue: row.issue, minutes: row.minutes, start } } : {}) };
+      }
+      const inJira: Row = { ...row, jira: { issue: row.issue, minutes: row.minutes, comment: result.comment ?? row.comment, worklog_id: result.worklog_id }, result: 'logged', reason: null };
+      return rowAction(inJira) === null ? inJira : { ...inJira, reason: NOT_WRITTEN_YET };
+    }
+    const row = given;
+    const action = rowAction(row);
+    return action !== null && action !== 'add' ? { ...row, reason: NOT_WRITTEN_YET } : row;
+  });
+  return { ...day, rows, state: rows.some((row) => rowAction(row) !== null) ? 'partly_logged' : 'logged', updated_at: now.toISOString() };
+}
+
+// A day left logging by an earlier sf serve: partly_logged, each add still to write failed as
+// INTERRUPTED and unconfirmed (its write may have been sent; the rows did not change while the day
+// was logging, so their issue, time and start are those it was written with).
+export function interruptedWrites(day: Day, now: Date): Day {
+  return withWriteResults(day, day.rows.filter((row) => rowAction(row) === 'add').map((row) => ({ row: row.id, reason: INTERRUPTED, unconfirmed: true })), now);
 }
 
 // ---------- The store ----------

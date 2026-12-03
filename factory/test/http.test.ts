@@ -105,6 +105,8 @@ test('statusOf maps each code as the dashboard did before SF-139; any other code
     // The daily worklog's refusals.
     day_not_found: 404, invalid_row: 400, invalid_date: 400, command_local_only: 403,
     worklog_off: 409, day_not_open: 409, run_busy: 409, worklog_command_missing: 409, invalid_worklog_settings: 400, worklog_unreadable: 409,
+    // Approve's writes to Jira: the site or the hook not set, and a day whose writes run.
+    worklog_jira_unset: 409, day_busy: 409,
   };
   assert.deepEqual({ ...ERROR_STATUS }, before);
   for (const [code, status] of Object.entries(before)) {

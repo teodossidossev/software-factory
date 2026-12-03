@@ -105,8 +105,9 @@ const BODIES = {
   // The daily worklog (src/worklog.ts checks the values; a row's, of any type, as invalid_row naming the row and the
   // field): settings, a run, a day's rows (only their keys here), approve and dismiss.
   'worklog-settings': {
-    shape: '{"on"?: boolean, "command"?: string, "day_minutes"?: number} with at least one key',
-    schema: z.strictObject({ on: z.boolean().optional(), command: z.string().optional(), day_minutes: z.number().optional() }).refine((body) => Object.keys(body).length > 0) },
+    shape: '{"on"?: boolean, "command"?: string, "day_minutes"?: number, "site"?: string, "hook"?: string} with at least one key',
+    schema: z.strictObject({ on: z.boolean().optional(), command: z.string().optional(), day_minutes: z.number().optional(), site: z.string().optional(), hook: z.string().optional() })
+      .refine((body) => Object.keys(body).length > 0) },
   'worklog-run': { shape: '{"date"?: "YYYY-MM-DD"}', schema: z.strictObject({ date: z.string().optional() }) },
   'worklog-rows': {
     shape: '{"rows": [{"id"?: string, "issue": string, "minutes": number, "comment": string, "kind": "task" | "meeting", "deleted"?: boolean, "from_left_out"?: number}, ...]}',
@@ -338,7 +339,7 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
   }
 
   // POST api/worklog/...: a call of the Worklog service each (none without it), telling the pages; rows takes up to
-  // MAX_WORKLOG_ROWS_BODY_BYTES (a day's whole list); on the remote port settings refuses "command" (command_local_only), approve needs "confirm".
+  // MAX_WORKLOG_ROWS_BODY_BYTES (a day's whole list); on the remote port settings refuses "command" and "hook" (command_local_only), approve needs "confirm".
   function worklogPost({ action, date }: Extract<Target, { kind: 'worklog' }>): Post | undefined {
     const log = worklog;
     if (log === undefined) {

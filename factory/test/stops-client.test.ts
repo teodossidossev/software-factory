@@ -28,7 +28,7 @@ test('stops client: the keys of the page\'s STOPS are the table\'s, usage_limit 
   const start = source.indexOf('\nconst STOPS = {\n');
   assert.ok(start >= 0, 'a script has const STOPS');
   const block = source.slice(start, source.indexOf('\n};\n', start));
-  const keys = [...block.matchAll(/^ {2}([a-z_]+): \{$/gm)].map((match) => match[1]);
+  const keys = [...block.matchAll(/^ {2}([a-z0-9_]+): \{$/gm)].map((match) => match[1]);
   assert.deepEqual([...keys].sort(), [...STOP_CODES].sort());
   assert.ok(keys.includes('usage_limit') && keys.includes('other'));
   // Only the words: a stop's kind is the payload's stop_kind.

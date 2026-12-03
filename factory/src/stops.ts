@@ -15,7 +15,8 @@ import { usageLimit } from './usage-limit.js';
 
 export type StopKind = 'decision' | 'error';
 // gate: the Codex gate stopped (sf accept overrides it); ledger: the ledger did; limit: the Fix
-// round limit; simplify: the simplification pass's offer; tests: the workspace's tests.
+// round limit; simplify: the simplification pass's offer; tests: the workspace's tests, of its test
+// command and its e2e command.
 export type StopGroup = 'gate' | 'ledger' | 'limit' | 'simplify' | 'tests';
 // The dashboard's actions (POST api/jobs/<ws>/<ticket>/<action>), plus goon (Tell it to go on:
 // say "Go on.") and review-mr (opens the Merge request screen; no command, never in a stop row).
@@ -48,7 +49,7 @@ const RESTART = action('restart', 'Restart…');
 const ACCEPT = action('accept', 'Accept and prepare MR', 'clean_review');
 const RETRY = action('retry', 'Retry', 'retryable');
 // The buttons of a ledger entry to settle (sf settle <id> accept|fix): the page's SETTLE_LABELS
-// (web/board.ts) has the same words, and the explanation's answers name them.
+// (web/stop-words.ts) has the same words, and the explanation's answers name them.
 export const SETTLE_LABELS: Readonly<Record<Decision, string>> = { accept: 'Accept risk', fix: 'Must fix' };
 
 const row = (kind: StopKind, actions: StopAction[], extra: Partial<Omit<StopRow, 'kind' | 'actions'>> = {}): StopRow => ({
@@ -57,7 +58,7 @@ const row = (kind: StopKind, actions: StopAction[], extra: Partial<Omit<StopRow,
 
 // The rows, in the order the derived lists keep (the accept codes as sf accept names them, the
 // Retry rows as sf retry does). The
-// dashboard's STOPS (static/board.js) has the words of each row, under the same keys.
+// dashboard's STOPS (web/stop-words.ts) has the words of each row, under the same keys.
 export const STOPS = {
   escalated: row('decision', [SEND, ABORT], { settle: { resumes: true } }),
   gate_rounds: row('decision', [ACCEPT, GO_ON, SEND, ABORT], { group: 'gate' }),
@@ -68,15 +69,17 @@ export const STOPS = {
   iteration_limit: row('decision', [ACCEPT, GO_ON, SEND, RESTART, ABORT], { group: 'limit' }),
   simplify_offered: row('decision', [action('simplify', 'Simplify'), action('accept', 'Skip'), SEND, ABORT], { group: 'simplify' }),
   tests_failed: row('decision', [ACCEPT, SEND, ABORT], { group: 'tests' }),
+  e2e_failed: row('decision', [ACCEPT, SEND, ABORT], { group: 'tests' }),
   fetch_failed: row('error', [RETRY, action('goon', 'Tell it to go on', 'not_retryable'), ABORT]),
   mr_serve_restarted: row('error', [RETRY, GO_ON, ABORT], { aliases: ['mr_interrupted'] }),
   // last_review_failed: the last review failed twice before the commit; its Retry runs it again. An
-  // alias, not a row: a row needs its words in the page's STOPS (web/board.ts), which is at its size.
+  // alias, not a row: it shows mr_failed's words of the page's STOPS (web/stop-words.ts).
   mr_failed: row('error', [RETRY, GO_ON, ABORT], { aliases: ['mr_commit_failed', 'mr_rebase_failed', 'last_review_failed'] }),
   // The guard's stops of MR preparation: sf retry runs new MR text turns, or the check
   // again after a fix of guard-terms.txt or auth.env.
   guard_hit: row('error', [RETRY, SEND, ABORT], { aliases: ['guard_terms_invalid', 'guard_failed'] }),
   tests_unavailable: row('error', [RETRY, ACCEPT, SEND, ABORT], { group: 'tests' }),
+  e2e_unavailable: row('error', [RETRY, ACCEPT, SEND, ABORT], { group: 'tests' }),
   // MR preparation of a part whose ticket it builds on has no prepared commit (src/builds-on.ts):
   // sf retry once that ticket is ready again.
   builds_on_not_ready: row('error', [RETRY, GO_ON, ABORT]),

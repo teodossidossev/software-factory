@@ -155,3 +155,31 @@ test('the job\'s images (SF-065): one attachments line with each name, type and 
   });
   assert.deepEqual(formatEvent(JSON.stringify({ ts: TS, iteration: 3, type: 'attachments', images: [] })), ['10:11:12 [3] attachments: none']);
 });
+
+test('the e2e step\'s events (SF-326): the wait with its holder, the start with and without ports, and each outcome', () => {
+  const run = '2026-11-04T10:00:00.000Z';
+  const event = (type: string, extra: Record<string, unknown>): string => JSON.stringify({ ts: TS, iteration: 2, type, run, ...extra });
+  const ended = (extra: Record<string, unknown>): string => event('e2e', {
+    command: 'npm run e2e', outcome: 'failed', exit_code: 1, timed_out: false, duration_ms: 252_000, failed_tests: 0, tail: 'not ok 2', ...extra,
+  });
+  assert.deepEqual(describeEvent(event('e2e_waiting', { holder: 'web/T-7 iteration 3 (pid 4242) since 2026-11-04T09:58:00.000Z' })), {
+    ts: TS, iteration: 2, type: 'e2e_waiting', lines: ['10:11:12 [2] e2e: waits for the e2e lock, held by web/T-7 iteration 3 (pid 4242) since 2026-11-04T09:58:00.000Z'],
+  });
+  assert.deepEqual(formatEvent(event('e2e_waiting', { holder: 'cy-on-checkout.sh (pid 4242) since 2026-11-25T10:00:00+01:00' })), ['10:11:12 [2] e2e: waits for the e2e lock, held by cy-on-checkout.sh (pid 4242) since 2026-11-25T10:00:00+01:00']);
+  assert.deepEqual(formatEvent(event('e2e_waiting', { holder: 'another process' })), ['10:11:12 [2] e2e: waits for the e2e lock, held by another process']);
+  assert.deepEqual(formatEvent(event('e2e_started', { command: 'npm run e2e', ports: [8080, 9090] })), ['10:11:12 [2] e2e: started npm run e2e (ports 8080, 9090)']);
+  assert.deepEqual(formatEvent(event('e2e_started', { command: 'npm run e2e', ports: [] })), ['10:11:12 [2] e2e: started npm run e2e']);
+  assert.deepEqual(formatEvent(ended({ outcome: 'passed', exit_code: 0 })), ['10:11:12 [2] e2e: passed in 4 min 12 s']);
+  assert.deepEqual(formatEvent(ended({})), ['10:11:12 [2] e2e: failed (exit 1)']);
+  assert.deepEqual(formatEvent(ended({ failed_tests: 1 })), ['10:11:12 [2] e2e: failed (exit 1), 1 failing test listed']);
+  assert.deepEqual(formatEvent(ended({ failed_tests: 3, tail_truncated: true })), ['10:11:12 [2] e2e: failed (exit 1), 3 failing tests listed']);
+  assert.deepEqual(formatEvent(ended({ exit_code: null, timed_out: true, duration_ms: 1_800_000 })), ['10:11:12 [2] e2e: failed (timed out after 30 min)']);
+  // A run killed from outside: no exit code, no timeout.
+  assert.deepEqual(formatEvent(ended({ exit_code: null, duration_ms: 25_200_000 })), ['10:11:12 [2] e2e: failed (killed after 7 h)']);
+  // M-3: an aborted run that changed a watched path fails with its reason, whatever its exit.
+  assert.deepEqual(formatEvent(ended({ exit_code: null, reason: 'an aborted e2e run changed cypress.config.ts' })), ['10:11:12 [2] e2e: failed (an aborted e2e run changed cypress.config.ts)']);
+  assert.deepEqual(formatEvent(ended({ outcome: 'unavailable', exit_code: null, reason: 'the backend did not answer on port 8080' })), ['10:11:12 [2] e2e: could not run (the backend did not answer on port 8080)']);
+  assert.deepEqual(formatEvent(ended({ outcome: 'unavailable', exit_code: 127 })), ['10:11:12 [2] e2e: could not run (the command could not run)']);
+  assert.deepEqual(formatEvent(ended({ outcome: 'accepted_failing', failed_tests: 2 })), ['10:11:12 [2] e2e: accepted by the user without passing (exit 1)']);
+  assert.deepEqual(formatEvent(ended({ outcome: 'accepted_failing', exit_code: null, duration_ms: 25_200_000 })), ['10:11:12 [2] e2e: accepted by the user without passing (killed after 7 h)']);
+});

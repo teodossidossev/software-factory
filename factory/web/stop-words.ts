@@ -11,7 +11,8 @@ const stopCount = (job: JobRow): number | null => (Array.isArray(job.stop?.items
 const said = (job: JobRow): string => (firstLine(job.error?.message) === '' ? '' : `: ${firstLine(job.error?.message).replace(/\.$/, '')}`);
 // When the Claude usage limit of a usage_limit stop resets ("You've hit your … limit · resets 3am (Europe/Sofia)").
 const resetTime = (job: JobRow): string | null => /resets\s+(.+)$/i.exec(firstLine(job.error?.message))?.[1] ?? null;
-// How the last run of a tests_failed stop ended: "exit 1" or "timed out after 30 min" of its message.
+// How the last run of a tests_failed or e2e_failed stop ended: "exit 1" or "timed out after 30 min"
+// of its message.
 const testsEnding = (job: JobRow): string | null => /\((exit -?\d+|timed out after [^)]+)\) on iteration/.exec(firstLine(job.error?.message))?.[1] ?? null;
 // The buttons of a ledger entry to settle: the words of src/stops.ts's SETTLE_LABELS, which the
 // explanation's answers name too ("Must fix (R5)").
@@ -62,9 +63,17 @@ const STOPS = {
     reason: 'Tests keep failing', button: () => 'Decide',
     sentence: (job: JobRow) => `The workspace's tests still fail after the Tests Fix rounds${testsEnding(job) !== null ? ` (${testsEnding(job)})` : ''}. Accept the change without passing tests, or tell the Implementer what to do.`,
   },
+  e2e_failed: {
+    reason: 'E2E specs keep failing', button: () => 'Decide',
+    sentence: (job: JobRow) => `The workspace's e2e specs still fail after the E2E Fix rounds${testsEnding(job) !== null ? ` (${testsEnding(job)})` : ''}. Accept the change without passing e2e specs, or tell the Implementer what to do.`,
+  },
   tests_unavailable: {
     reason: 'Tests could not run', button: (job: JobRow) => (retryOn(job) ? 'Retry' : 'Decide'),
     sentence: (job: JobRow) => `The workspace's tests could not run${said(job)}. Fix it on this machine and Retry, or accept without tests.`,
+  },
+  e2e_unavailable: {
+    reason: 'E2E specs could not run', button: (job: JobRow) => (retryOn(job) ? 'Retry' : 'Decide'),
+    sentence: (job: JobRow) => `The workspace's e2e specs could not run${said(job)}. Fix it on this machine and Retry, or accept without e2e specs.`,
   },
   builds_on_not_ready: {
     reason: 'The part it builds on is being changed', button: (job: JobRow) => (retryOn(job) ? 'Retry' : 'Tell it to go on'),

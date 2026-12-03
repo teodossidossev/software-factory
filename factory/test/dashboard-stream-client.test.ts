@@ -392,6 +392,9 @@ test("stream client: the implement prompt's Task toggle shows the Task text and 
 // The messages of the test step's stops (SF-128), as src/execution/test-step.ts writes them.
 const TESTS_FAILED_MESSAGE = "The workspace's tests still fail after 2 Tests Fix rounds: `npm test` (exit 1) on iteration 1. Accept the iteration without passing tests (sf accept), or tell the Implementer what to do (sf say).";
 const TESTS_UNAVAILABLE_MESSAGE = "bwrap is not installed.\nThe workspace's test command `npm test` could not run on iteration 1. Fix it on this machine and run sf retry, or accept the iteration without tests (sf accept).";
+// The messages of the e2e step's stops (SF-326), in the form of the test step's.
+const E2E_FAILED_MESSAGE = "The workspace's e2e specs still fail after 2 E2E Fix rounds: `npm run e2e` (exit 1) on iteration 1. Accept the iteration without passing e2e specs (sf accept), or tell the Implementer what to do (sf say).";
+const E2E_UNAVAILABLE_MESSAGE = "the backend did not answer on port 8080.\nThe workspace's e2e command `npm run e2e` could not run on iteration 1. Fix it on this machine (for example start the backend), then run sf retry, or accept the iteration without e2e specs (sf accept).";
 
 const STOPS: Array<[string, Record<string, unknown>, Record<string, unknown>, 'Your decision' | 'Stopped', string, RegExp, string[]]> = [
   ['simplify_offered', { iteration: 1, stop: { items: [SUGGESTION], saves_lines: 3 } }, { iterations: [iteration(1, { review: CLEAN, simplify: SIMPLIFY })] }, 'Your decision',
@@ -459,6 +462,14 @@ const STOPS: Array<[string, Record<string, unknown>, Record<string, unknown>, 'Y
     "The workspace's tests could not run: bwrap is not installed. Fix it on this machine and Retry, or accept without tests.", /^bwrap is not installed\.\nThe workspace's test command/, ['Retry', 'Accept and prepare MR', 'Send', 'Abort…']],
   ['tests_unavailable', { message: TESTS_UNAVAILABLE_MESSAGE, mr_conflict_turn: true }, {}, 'Stopped',
     "The workspace's tests could not run: bwrap is not installed. Fix it on this machine and Retry, or accept without tests.", /^bwrap is not installed\./, ['Send', 'Abort…']],
+  ['e2e_failed', { message: E2E_FAILED_MESSAGE }, { iterations: [iteration(1, { review: CLEAN })] }, 'Your decision',
+    "The workspace's e2e specs still fail after the E2E Fix rounds (exit 1). Accept the change without passing e2e specs, or tell the Implementer what to do.", /^The workspace's e2e specs still fail/, ['Accept and prepare MR', 'Send', 'Abort…']],
+  ['e2e_failed', { message: E2E_FAILED_MESSAGE.replace('(exit 1)', '(timed out after 30 min)') }, { iterations: [iteration(1, { review: CLAUDE_FIX })] }, 'Your decision',
+    "The workspace's e2e specs still fail after the E2E Fix rounds (timed out after 30 min). Accept the change without passing e2e specs, or tell the Implementer what to do.", /^The workspace's e2e specs still fail/, ['Send', 'Abort…']],
+  ['e2e_unavailable', { message: E2E_UNAVAILABLE_MESSAGE }, { iterations: [iteration(1, { review: CLEAN })] }, 'Stopped',
+    "The workspace's e2e specs could not run: the backend did not answer on port 8080. Fix it on this machine and Retry, or accept without e2e specs.", /^the backend did not answer on port 8080\.\nThe workspace's e2e command/, ['Retry', 'Accept and prepare MR', 'Send', 'Abort…']],
+  ['e2e_unavailable', { message: E2E_UNAVAILABLE_MESSAGE, mr_conflict_turn: true }, {}, 'Stopped',
+    "The workspace's e2e specs could not run: the backend did not answer on port 8080. Fix it on this machine and Retry, or accept without e2e specs.", /^the backend did not answer on port 8080\./, ['Send', 'Abort…']],
   ['odd_code', {}, {}, 'Stopped', 'The job stopped: The first line. Tell the Implementer what to do, or abort.', /^The first line\.\nThe second line\.$/, ['Send', 'Abort…']],
 ];
 
@@ -600,6 +611,16 @@ test('stream client (SF-128): a test run is one entry, running and then its resu
   act(page, 'Accept and prepare MR').click();
   assert.equal(page.$('confirm-text').textContent, 'Accepts iteration 1 without passing tests (`npm test`); the MR text records it under ### Checks.');
   assert.equal(page.$('confirm-ok').textContent, 'Accept and prepare the MR');
+});
+
+test('stream client (SF-326): an e2e stop\'s Accept confirmation says without passing e2e specs', async () => {
+  for (const [code, message] of [['e2e_failed', E2E_FAILED_MESSAGE], ['e2e_unavailable', E2E_UNAVAILABLE_MESSAGE]] as const) {
+    const row = stopped(code, { message });
+    const page = await withEntries(row, detail(row, { iterations: [iteration(1, { review: CLEAN })] }), []);
+    act(page, 'Accept and prepare MR').click();
+    assert.equal(page.$('confirm-text').textContent, 'Accepts iteration 1 without passing e2e specs; the MR text records it under ### Checks.', code);
+    assert.equal(page.$('confirm-ok').textContent, 'Accept and prepare the MR', code);
+  }
 });
 
 test('stream client: the stop moves with the job: it is live only while the job waits and on its last needs_human entry; settled entries show their decision', async () => {

@@ -44,7 +44,7 @@ test('canonicalStop: every row is its own code, aliases resolve to their row, th
     assert.equal(canonicalStop(code, 'Some message.', NOW), code);
   }
   for (const [alias, row] of [['mr_interrupted', 'mr_serve_restarted'], ['turn_failed', 'session_failed'], ['permission_mode_mismatch', 'session_failed'],
-    ['mr_text_invalid', 'mr_text_missing'], ['mr_commit_failed', 'mr_failed'], ['mr_rebase_failed', 'mr_failed'], ['guard_terms_invalid', 'guard_hit'], ['guard_failed', 'guard_hit']] as const) {
+    ['mr_text_invalid', 'mr_text_missing'], ['mr_commit_failed', 'mr_failed'], ['mr_rebase_failed', 'mr_failed'], ['last_review_failed', 'mr_failed'], ['guard_terms_invalid', 'guard_hit'], ['guard_failed', 'guard_hit']] as const) {
     assert.equal(canonicalStop(alias, '', NOW), row, alias);
   }
   assert.equal(canonicalStop('session_failed', "You've hit your 5-hour limit · resets 3am (Europe/Sofia)", NOW), 'usage_limit');
@@ -123,7 +123,7 @@ test('jobActions per row: each stop shows its row\'s actions in order, each prec
   assert.deepEqual(shown(stopped('tests_unavailable', { mr_conflict_turn: true })), [`*${send}`, abort]);
   assert.deepEqual(shown(stopped('fetch_failed')), ['*retry:Retry', abort]);
   assert.deepEqual(shown(stopped('fetch_failed', { mr_conflict_turn: true })), [`*${goOn}`, abort]);
-  for (const code of ['mr_failed', 'mr_commit_failed', 'mr_rebase_failed', 'mr_serve_restarted', 'mr_interrupted', 'builds_on_not_ready']) {
+  for (const code of ['mr_failed', 'mr_commit_failed', 'mr_rebase_failed', 'last_review_failed', 'mr_serve_restarted', 'mr_interrupted', 'builds_on_not_ready']) {
     assert.deepEqual(shown(stopped(code)), ['*retry:Retry', goOn, abort], code);
     assert.deepEqual(shown(stopped(code, { mr_conflict_turn: true })), [`*${goOn}`, abort], code);
   }
@@ -235,7 +235,7 @@ test('the derived lists: settleCodes, codesWith and the Execution\'s constants a
   assert.deepEqual(codesWithAction('accept'), ['gate_rounds', 'gate_budget', 'gate_failed', 'review_churn', 'review_disputed', 'iteration_limit', 'simplify_offered', 'tests_failed', 'tests_unavailable']);
   // sf retry takes every code of a row with Retry, aliases included, and only those, in the order
   // it has always named them.
-  assert.deepEqual(MR_RETRY_CODES, ['fetch_failed', 'mr_serve_restarted', 'mr_interrupted', 'mr_commit_failed', 'mr_rebase_failed', 'mr_failed', 'guard_hit', 'guard_terms_invalid', 'guard_failed', 'tests_unavailable', 'builds_on_not_ready']);
+  assert.deepEqual(MR_RETRY_CODES, ['fetch_failed', 'mr_serve_restarted', 'mr_interrupted', 'mr_commit_failed', 'mr_rebase_failed', 'mr_failed', 'guard_hit', 'guard_terms_invalid', 'guard_failed', 'tests_unavailable', 'builds_on_not_ready', 'last_review_failed']);
   assert.deepEqual([...MR_RETRY_CODES].sort(), STOP_CODES.filter((code) => STOPS[code].actions.some((candidate) => candidate.id === 'retry')).flatMap((code) => [code, ...STOPS[code].aliases]).sort());
   for (const code of MR_RETRY_CODES) {
     assert.equal(reason(stopped(code), 'retry'), '', code);

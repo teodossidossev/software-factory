@@ -782,9 +782,9 @@ export class ReviewsPart {
   }
 
   // Whether the MR preparation of the job waits for its iteration's last review, which then calls
-  // resume at its end (LastReviewStep.holds).
-  holdsMr(job: Job, resume: (job: Job) => Promise<void>): boolean {
-    return this.#lastReview.holds(job, resume);
+  // resume at its end; with startRun, one its preparation did not start starts (LastReviewStep.holds).
+  holdsMr(job: Job, resume: (job: Job) => Promise<void>, startRun: boolean): Promise<boolean> {
+    return this.#lastReview.holds(job, resume, startRun);
   }
 
   // Whether a last review is under way.

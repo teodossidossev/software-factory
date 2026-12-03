@@ -37,6 +37,7 @@ import type { JobStorePort, LivePort, LockPort, NoticePort, RunnerPort, Settings
 import type { MrContent, MrInput, MrOutcome, MrSaved, MrStatusOutcome, MrView } from './dto.js';
 import { MrHostReads } from './mr-host.js';
 import { cutOffError, MR_RETRY_CODES, mrFailure } from './errors.js';
+import { lastReviewStop, removeLastReview } from './last-review-step.js';
 import { markedGroups } from './prompts.js';
 import { exists, type FixOptions, type Live } from './shared.js';
 import { TestStep } from './test-step.js';
@@ -190,6 +191,12 @@ export class MrPart {
       const question = await implementerQuestion(this.#store.jobs, job, cwd);
       if (question !== undefined) {
         await needsHuman(question.code, question.message);
+        return;
+      }
+      // No commit without a successful last review where the workspace (as #ready reads it) has one, but after a move's conflict turn.
+      const unreviewed = await lastReviewStop(this.#store.jobs, job, (await this.#settings.resolve(job.workspace).catch(() => live.workspace)).lastReviewSkill);
+      if (unreviewed !== undefined) {
+        await needsHuman('last_review_failed', unreviewed);
         return;
       }
       // The guard's terms, before anything quotes the MR text: an invalid title is masked.
@@ -439,7 +446,7 @@ export class MrPart {
   // last iteration's Claude review, and of its gate when the gate's verdict was clean (as #pickUp
   // builds them); after a gate override, the review's alone (as acceptGate passes them), whatever
   // its verdict. Without the Claude review the last gate.json's: a clean one, or any after
-  // an override.
+  // an override. On last_review_failed the iteration's last-review.json goes first: it runs again.
   retryMrInRunner(workspaceName: string, ticket: string): Promise<{ state: JobState; iteration: number; branch: string }> {
     return this.#locks.locked(async () => {
       const job = await this.#store.job(workspaceName, ticket);
@@ -462,6 +469,9 @@ export class MrPart {
           throw new FactoryError('invalid_state', `sf retry needs a clean gate verdict of the last iteration (${job.iteration}); tell the Implementer to go on.`);
         }
         accepted = gate !== undefined && 'verdict' in gate ? gate.accepted_sensitive : [];
+      }
+      if (job.error!.code === 'last_review_failed') {
+        await removeLastReview(this.#store.jobs, job);
       }
       try {
         return await this.prepareMr(job, accepted, { retry: true });
@@ -625,8 +635,8 @@ export class MrPart {
     const onPart = job.builds_on !== null ? { builds_on_commit: target.onPart ? target.commit : null } : {};
     // from: awaiting_review, or needs_human: the retry and Accept or Skip (checkPrepareMr, checkAcceptGate), the Retry (checkRetryMr)
     const next = await this.#peers.start.syncTask(workspace, await this.#store.transition({ ...job, target_commit: target.commit, mr_attempts: attempt, mr_conflict_turn: false, ...onPart }, 'preparing_mr', 'prepare_mr'));
-    // A stop of the test step ran no MR text turn: the next turn is not told its error.
-    const previousError = afterTextTurn && !TEST_CODES.includes(job.error?.code ?? '') ? job.error?.message : undefined;
+    // A stop of the test step ran no MR text turn, and the last review's did not fault the text: the next turn is not told its error.
+    const previousError = afterTextTurn && ![...TEST_CODES, 'last_review_failed'].includes(job.error?.code ?? '') ? job.error?.message : undefined;
     const turn: MrTurn = { targetRef: target.ref, targetCommit: target.commit, attempt, previousError };
     // The workspace's test command as the registry holds it now (when it cannot be read, as
     // in hand): its run comes first, outside the lock, unless this iteration passed or was accepted.

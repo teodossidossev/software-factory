@@ -70,7 +70,9 @@ export const STOPS = {
   tests_failed: row('decision', [ACCEPT, SEND, ABORT], { group: 'tests' }),
   fetch_failed: row('error', [RETRY, action('goon', 'Tell it to go on', 'not_retryable'), ABORT]),
   mr_serve_restarted: row('error', [RETRY, GO_ON, ABORT], { aliases: ['mr_interrupted'] }),
-  mr_failed: row('error', [RETRY, GO_ON, ABORT], { aliases: ['mr_commit_failed', 'mr_rebase_failed'] }),
+  // last_review_failed: the last review failed twice before the commit; its Retry runs it again. An
+  // alias, not a row: a row needs its words in the page's STOPS (web/board.ts), which is at its size.
+  mr_failed: row('error', [RETRY, GO_ON, ABORT], { aliases: ['mr_commit_failed', 'mr_rebase_failed', 'last_review_failed'] }),
   // The guard's stops of MR preparation: sf retry runs new MR text turns, or the check
   // again after a fix of guard-terms.txt or auth.env.
   guard_hit: row('error', [RETRY, SEND, ABORT], { aliases: ['guard_terms_invalid', 'guard_failed'] }),

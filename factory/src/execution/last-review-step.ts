@@ -1,13 +1,18 @@
-// The last review after a clean round (ReviewsPart's): one advisory, read-only session per clean
-// iteration (src/last-review.ts) that starts as MR preparation starts and runs beside the test step
-// and the MR text turn, in a slot of its own (the test step aborts the job's running review). Its
-// end, under the lock, writes iterations/NNN/last-review.json and the last_review event, and lets
-// an MR preparation that waited for it go on (holds). It never stops, parks or fixes the job: a
-// failure or a timeout is recorded as a failed run; a cancelled run (abort, reset, stop(), a newer
-// iteration's run) leaves no trace.
+// The last review after a clean round (ReviewsPart's): one read-only session per clean iteration
+// (src/last-review.ts) that starts as MR preparation starts and runs beside the test step and the
+// MR text turn, in a slot of its own (the test step aborts the job's running review). An MR
+// preparation that started none (an Accept over a stop, a Retry) starts it when its MR text turn
+// ends (holds). A failed session (an error, no output, the time limit) runs once more with the same
+// input; the end of the last one, under the lock, writes iterations/NNN/last-review.json and the
+// last_review event, and lets an MR preparation that waited for it go on (holds). A commit waits for
+// a successful run: where the workspace has a last_review_skill, an MR preparation whose iteration
+// has none stops the job (lastReviewStop, last_review_failed) and its Retry runs it again. A quick
+// fix and the move of a part (its conflict turn too) run none. A cancelled run (abort, reset,
+// stop(), a newer iteration's run) is not run again and leaves no trace.
 import { rm } from 'node:fs/promises';
+import { join } from 'node:path';
 import { FactoryError } from '../errors.js';
-import { type Job, now } from '../jobs.js';
+import { type Job, type JobStore, now } from '../jobs.js';
 import { copySkill, LAST_REVIEW_TIMEOUT_MS, LAST_REVIEWER, lastReviewComments, type LastReviewOutput, lastReviewPrompt, type LastReviewRecord, runLastReview, skillMethod, type SkillCopy } from '../last-review.js';
 import { Redactor } from '../redact.js';
 import type { StructuredOutcome } from '../review.js';
@@ -52,6 +57,31 @@ export function lastReviewRecord(outcome: LastReviewOutcome, skill: SkillCopy | 
 
 const keyOf = (job: Job): string => `${job.workspace}/${job.ticket}`;
 
+// The stop of an MR preparation before its commit (mrIdle): the message of last_review_failed when
+// the workspace has a last_review_skill (skill, as the registry holds it now), the job is no quick
+// fix, no conflict turn ended (mr_conflict_turn: the move of a part, which runs no last review, or a
+// preparation whose commit passed this check) and its iteration has no successful last review (a
+// failed record, none, or one that cannot be read); undefined when the commit may go on.
+export async function lastReviewStop(jobs: JobStore, job: Job, skill: string | undefined): Promise<string | undefined> {
+  if (skill === undefined || job.quick_fix !== undefined || job.mr_conflict_turn) {
+    return undefined;
+  }
+  const record = await jobs.readLastReview(job.workspace, job.ticket, job.iteration).catch((error: unknown) => (console.error(error), undefined));
+  if (record !== undefined && 'comments' in record) {
+    return undefined;
+  }
+  const message = record === undefined
+    ? `The last review of iteration ${job.iteration} did not run. The MR was not prepared. Retry runs it with the MR preparation.`
+    : `The last review of iteration ${job.iteration} failed after one retry: ${record.error} The MR was not prepared. Retry runs it again with the MR preparation; to go on without it, remove last_review_skill from the workspace in workspaces.json, then Retry.`;
+  return message.slice(0, 1000);
+}
+
+// Removes the iteration's last-review.json (the Retry of last_review_failed), so its MR preparation
+// runs the last review again.
+export function removeLastReview(jobs: JobStore, job: Job): Promise<void> {
+  return rm(join(jobs.iterationDir(job.workspace, job.ticket, job.iteration), 'last-review.json'), { force: true });
+}
+
 export class LastReviewStep {
   readonly #ports: LastReviewStepPorts;
   readonly #store: JobStorePort;
@@ -79,8 +109,8 @@ export class LastReviewStep {
     if (earlier?.iteration === job.iteration) {
       return;
     }
-    // A record that cannot be read counts as one: it is never overwritten.
-    const record = await this.#store.jobs.readLastReview(job.workspace, job.ticket, job.iteration).catch((error: unknown) => (console.error(error), null));
+    // A record that cannot be read is no run: the new run's record replaces it.
+    const record = await this.#store.jobs.readLastReview(job.workspace, job.ticket, job.iteration).catch((error: unknown) => (console.error(error), undefined));
     if (record !== undefined) {
       return;
     }
@@ -97,8 +127,15 @@ export class LastReviewStep {
   }
 
   // Whether an MR preparation of the job has to wait for its iteration's last review: true while a
-  // run of job.iteration is under way, which then calls resume, under the lock, at its end.
-  holds(job: Job, resume: (job: Job) => Promise<void>): boolean {
+  // run of job.iteration is under way, which then calls resume, under the lock, at its end. With
+  // startRun (its MR text turn ended ok, with no conflict turn and no rebase in progress), a job that
+  // is no quick fix first starts the run its preparation did not (an Accept over a stop, a Retry), as
+  // start does: only when the iteration has no record of one, or one that cannot be read. Only under
+  // the lock, in the runner.
+  async holds(job: Job, resume: (job: Job) => Promise<void>, startRun: boolean): Promise<boolean> {
+    if (startRun && job.quick_fix === undefined) {
+      await this.start(job);
+    }
     const run = this.#runs.get(keyOf(job));
     if (run === undefined || run.iteration !== job.iteration) {
       return false;
@@ -135,17 +172,29 @@ export class LastReviewStep {
     return made;
   }
 
-  // The run: the skill's copy, the input (the factory's copy of the Task file, the iteration's
-  // Patch, the copy's method), then the session (the review's settings, SF_REVIEW_MODEL, the job's
-  // path denials; no live messages, no images). Any error before the session ends is a failed run.
-  // The output and a failure message are redacted; then the sandbox's leftovers go and the end
-  // applies under the lock.
+  // The run: a session (#session); a failed one runs once more with the same input, once its
+  // sandbox's leftovers are gone, unless the run was cancelled. The first failure goes to the runner
+  // log only; the last session's outcome applies under the lock (#ended).
   async #run(job: Job, run: LastReviewRun, source: string, checkout: string): Promise<void> {
-    const { settings, sessions, locks } = this.#ports;
+    const redactor = new Redactor({ cwd: job.worktree!, secrets: await factoryTokens(this.#ports.settings.config) });
+    let ended = await this.#session(job, run, source, checkout, redactor);
+    if (!ended.outcome.ok && !run.controller.signal.aborted) {
+      console.error(`${job.workspace}/${job.ticket}: the last review of iteration ${job.iteration} failed; it runs once more: ${ended.outcome.message}`);
+      ended = await this.#session(job, run, source, checkout, redactor);
+    }
+    const last = ended;
+    await this.#ports.locks.locked(() => this.#ended(job, run, last.skill, last.outcome));
+  }
+
+  // One session: the skill's copy, the input (the factory's copy of the Task file, the iteration's
+  // Patch, the copy's method), then the session (the review's settings, SF_REVIEW_MODEL, the job's
+  // path denials; no live messages, no images). Any error before the session ends is a failed one.
+  // The output and a failure message are redacted; then the sandbox's leftovers go.
+  async #session(job: Job, run: LastReviewRun, source: string, checkout: string, redactor: Redactor): Promise<{ skill: SkillCopy | null; outcome: LastReviewOutcome }> {
+    const { settings, sessions } = this.#ports;
     const { config } = settings;
     const { workspace, ticket, iteration } = job;
     const worktree = job.worktree!;
-    const redactor = new Redactor({ cwd: worktree, secrets: await factoryTokens(config) });
     let skill: SkillCopy | null = null;
     let outcome: LastReviewOutcome;
     try {
@@ -167,9 +216,8 @@ export class LastReviewStep {
       outcome = { ok: false, message: message.slice(0, 1000), model: null, startedAt: at, endedAt: at, timedOut: false };
     }
     outcome = outcome.ok ? { ...outcome, output: redactor.output(outcome.output) } : { ...outcome, message: redactor.failure(outcome.message) };
-    const ended = outcome;
     await sessions.afterSession(job).catch((error: unknown) => console.error(error));
-    await locks.locked(() => this.#ended(job, run, skill, ended));
+    return { skill, outcome };
   }
 
   // The end of a run. A cancelled one, or one of a job that is gone or another, leaves no trace.

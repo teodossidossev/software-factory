@@ -191,10 +191,7 @@ function renderDigest(): void {
   const head = el('header', 'jhead');
   head.append(backButton, t1, tools, t2);
   const body = el('div', 'dg-body');
-  const schedule = dgSchedule();
-  if (schedule !== null) {
-    body.append(schedule);
-  }
+  body.append(...dgTopLines());
   if (running) {
     body.append(el('p', 'notline', 'Generating a digest… This page opens it when it is ready.'));
   }

@@ -100,7 +100,7 @@ test('the gate runs without the user\'s Codex memories: the feature off and no m
   assert.ok(pairs.includes('-c memories.use_memories=false'), args.join(' '));
 });
 
-test('clean: Claude, then the gate in a read-only Codex in the worktree, then Clean; the argv, the prompt, the environment, gate.json, check, sf watch, sf info and the dashboard', async () => {
+test('clean: Claude and the gate in a read-only Codex in the worktree, then Clean; the argv, the prompt, the environment, gate.json, check, sf watch, sf info and the dashboard', async () => {
   const env = await newEnv('gate-clean', gateEnv());
   const repo = await newRepo(env, 'gate-clean-repo', false);
   await putTask(env, repo, 'G-1', 'Greet the reader');
@@ -165,7 +165,8 @@ test('clean: Claude, then the gate in a read-only Codex in the worktree, then Cl
     const { started_at: startedAt, ended_at: endedAt, ...rest } = recorded;
     assert.deepEqual(rest, { reviewer: 'codex', ...GATE_CLEAN, tokens: { input: 1200, cached_input: 300, output: 34 }, review_method: await ownReviewMethod(env, 'G-1') });
     assert.ok(Date.parse(startedAt) <= Date.parse(endedAt));
-    assert.deepEqual((await eventsOf(env, 'G-1')).filter((record) => record.type === 'review').map((record) => [record.reviewer, record.verdict]), [['claude', 'clean'], ['codex', 'clean']]);
+    // The two reviewers of the joint round run at the same time: their events come in the order they end.
+    assert.deepEqual((await eventsOf(env, 'G-1')).filter((record) => record.type === 'review').map((record) => [record.reviewer, record.verdict]).sort(), [['claude', 'clean'], ['codex', 'clean']]);
     const watched = await runCli(env, ['watch', 'app', 'G-1', '--once']);
     assert.match(watched.stdout, /^\d\d:\d\d:\d\d \[1\] review by codex: clean$/m);
     // The gate live (SF-045): every Codex event that parses, in order, the big one cut; then the

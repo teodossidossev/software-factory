@@ -286,6 +286,12 @@ test('sf serve stopped during a gate run leaves the runner and Codex to finish, 
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'R-2' });
     await until('the gate of R-2 to run', async () => (await codexLog(env)).length === 2);
+    // The joint round's Claude review runs beside the gate: its verdict is stored before the kill,
+    // so the next sf serve runs the gate alone again (under load it can end after the gate starts).
+    await until('the Claude review of R-2 to end', async () => {
+      const review = await jobs.readReview('app', 'R-2', 1);
+      return review !== undefined && 'verdict' in review;
+    });
   } finally {
     await stop(served);
   }

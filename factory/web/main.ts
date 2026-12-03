@@ -57,6 +57,9 @@ function openStream(): void {
     renderSetup();
     // The Merge requests page's workspace select.
     renderMergeRequests();
+    // The worklog's list (the server sends this event after every worklog change too): the tab,
+    // the digest line, the Worklog page and its settings (worklog.js).
+    void refreshWorklog();
   });
   source.addEventListener('tickets', (message: MessageEvent<string>) => {
     const data = payload<TicketsPayload>(message.data);
@@ -323,6 +326,15 @@ function init(): void {
     byId(id).addEventListener('input', () => (state.digestDirty = true));
     byId(id).addEventListener('change', () => (state.digestDirty = true));
   }
+  // The Worklog section: the same, its values from the worklog's list (worklog.js).
+  byId('worklog-form').addEventListener('submit', (event) => {
+    event.preventDefault();
+    void submitWorklogSettings();
+  });
+  for (const id of ['worklog-on', 'worklog-command', 'worklog-hours']) {
+    byId(id).addEventListener('input', () => (wl.settingsDirty = true));
+    byId(id).addEventListener('change', () => (wl.settingsDirty = true));
+  }
   // A ticket's images: New ticket's paste, drop and ×; the planned ticket page's paste and
   // drop.
   byId('ticket-form').addEventListener('paste', onFormPaste);
@@ -354,6 +366,8 @@ function init(): void {
   // Point mode: the Point button, Shift+P, the pins' markers and panel (pins.js).
   initPins();
   renderSetup();
+  // The worklog's first read: the tab and the settings section show it once it answers.
+  void refreshWorklog();
   // "Since when" on the cards moves on by itself, unless the focus is on the board (a redraw
   // would take it away). The test stand-in has no interval.
   if (typeof setInterval === 'function') {
@@ -373,6 +387,8 @@ function init(): void {
 function load(): void {
   getText('api/jobs').then((text) => {
     state.jobs = jobsOf(text);
+    // The port is known now: the worklog's command field may be editable (worklog.js).
+    worklogPortKnown();
     renderBoard();
     route();
     if (ui.job === null) {

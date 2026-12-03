@@ -108,7 +108,8 @@ test('fetch_failed after the clean verdict: sf retry prepares the MR with only t
     assert.equal((await reviewLog(env)).length, 1);
     assert.equal((await codexLog(env)).length, 1);
     assert.doesNotMatch(await readFile(join(env.state, 'worktrees', 'app', 'F-1', '.software-factory', 'F-1.md'), 'utf8'), /^## Fix/m);
-    assert.deepEqual((await eventsOf(env, 'F-1')).filter((event) => event.type === 'review').map((event) => event.reviewer), ['claude', 'codex']);
+    // The joint round's reviewers run at the same time: their events come in the order they end.
+    assert.deepEqual((await eventsOf(env, 'F-1')).filter((event) => event.type === 'review').map((event) => event.reviewer).sort(), ['claude', 'codex']);
     const job = (await jobs.read('app', 'F-1'))!;
     assert.deepEqual([job.iteration, job.fixes, job.mr_attempts], [1, 0, 1]);
   } finally {

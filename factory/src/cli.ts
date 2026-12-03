@@ -22,7 +22,7 @@ import { addAttachment, checkSize, removeAttachment } from './attachments.js';
 import { openInBrowser } from './browser.js';
 import { type Config, DEFAULT_TEST_TIMEOUT_MS, envFilePath, gateConfig, gateLevelSetting, handoffSetting, healthSetting, keepAwakeSetting, loadConfig, loadEnvFile, planningDir, rulesMaxBytes, stateDir, tunnelSetting } from './config.js';
 import { DigestStore, Digests } from './digest-run.js';
-import { DigestSchedule } from './digest-schedule.js';
+import { serveTimers } from './serve-timers.js';
 import {
   checkDashboardPorts, DEFAULT_DASHBOARD_PORT, DEFAULT_DASHBOARD_REMOTE_PORT, dashboardRemoteLogins, dashboardRemoteOrigins, dashboardUrl, readToken, remoteDashboardUrls, removeToken,
   type RunningDashboard, startDashboard,
@@ -210,13 +210,14 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
   // The start screen of the dashboard: the registry and the Task files, under the Execution's lock. A finished
   // job leaves with its Task file through the lock's scope, in the ticket action's acquisition.
   const setup = new Setup({ configDir: configDir(), jobs, exclusive: (work) => execution.exclusive(work), history, handoffDefault: config.handoff });
-  // The morning digest: one a day by the timer, Generate now on the dashboard, sf digest
-  // --now through the socket; a scheduled one is notified with its counts.
+  // The morning digest (Generate now, sf digest --now; a scheduled one is notified with its counts), then
+  // its timer and the daily worklog's, with the Worklog service (src/serve-timers.ts).
   const digests = new Digests({
     stateDir: config.stateDir, configDir: configDir(), claudePath: config.claudePath,
     notify: (notification) => sendNotification(notification, notifyConfig()),
   });
-  const digestSchedule = new DigestSchedule({ digests, configDir: configDir() });
+  const timers = serveTimers({ stateDir: config.stateDir, configDir: configDir(), digests, exclusive: (work) => execution.exclusive(work), onChange: () => dashboard?.refreshSetup(),
+    claudePath: config.claudePath, model: config.reviewModel });
   // The plain explanation of each stop: the job follower starts one when a job reaches a
   // new needs_human stop, the start one for each stopped job without; the open pages get it.
   const explainer = new Explainer({ jobs, configDir: configDir(), claudePath: config.claudePath, onWritten: (workspace, ticket) => dashboard?.refreshJob(workspace, ticket) });
@@ -284,7 +285,7 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
   let boundMcpPort: number | undefined;
   // The socket first: it refuses a second sf serve on the same state before recovery touches it.
   const socket = await listenSocket(config.stateDir, socketHandler({
-    execution, queue: runQueue, checks, digests, mcpPort: () => boundMcpPort,
+    execution, queue: runQueue, checks, digests, worklog: timers.worklog, mcpPort: () => boundMcpPort,
     stateDir: config.stateDir, testHooks: tests, onQueueChange: () => dashboard?.refreshSetup(), onCoordinatorChange: () => dashboard?.coordinatorChanged(),
   }));
   let server;
@@ -342,7 +343,7 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
       // The dashboard's actions (DashboardActions: start, approve, abort, say, retryReview,
       // acceptGate and archiveFinished) run on the same Execution as the socket commands.
       dashboard = await startDashboard(dashboardPort, config.stateDir, jobs, execution, setup, {
-        gate: config.gate.on, checks, queue: runQueue, onWorkspacesChanged: () => void autoChecks?.rereadWorkspaces(), digests, remoteOrigins, remoteLogins, remotePort,
+        gate: config.gate.on, checks, queue: runQueue, onWorkspacesChanged: () => void autoChecks?.rereadWorkspaces(), digests, worklog: timers.worklog, remoteOrigins, remoteLogins, remotePort,
         planner: { start: (w, t, result) => startPlanner(w, t, sessionDeps, result), session: (w, t) => plannerSession(w, t, sessionDeps), stop: (w, t) => stopPlanner(w, t, sessionDeps) },
         issues: { import: (w, t) => importIssue(w, t, { configDir: configDir(), claudePath: config.claudePath, model: config.reviewModel }) },
         ...(healthMonitor !== undefined ? { health: healthMonitor } : {}),
@@ -385,7 +386,7 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
   scheduling = true;
   void runQueue.schedule();
   await autoChecks?.start();
-  digestSchedule.start();
+  timers.start();
   // The updating marker while sf serve runs: its poll; the catch-up once the marker is gone
   // (what the gates held back), the resume of the jobs of an update that finished or died.
   const catchUp = async (): Promise<void> => {
@@ -435,7 +436,7 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
     markerWatch.close();
     runQueue.close();
     autoChecks?.close();
-    digestSchedule.close();
+    timers.close();
     explainer.close();
     upkept.close();
     keepAwake?.stop();

@@ -445,10 +445,12 @@ test('board client (SF-160): "N waits for you" counts every workspace, hides at 
 test('board client (SF-160): the top bar\'s pages: the tabs with Board current and Archived\'s count, and the page select below 1100 px opening the same pages and drawers', async () => {
   const page = await openBoard([], [], [workspace('app')]);
   assert.deepEqual(page.document.querySelectorAll('.topbar .tabs button').map((tab) => [tab.id, tab.textContent, tab.getAttribute('aria-current')]), [
-    ['open-home', 'Home', null], ['open-board', 'Board', 'page'], ['open-digest', 'Digest', null], ['open-stats', 'Stats', null], ['open-merge-requests', 'Merge requests', null], ['open-archived', 'Archived (0)', null], ['open-workspaces', 'Workspaces', null], ['open-skills', 'Skills', null],
+    ['open-home', 'Home', null], ['open-board', 'Board', 'page'], ['open-digest', 'Digest', null], ['open-worklog', 'Worklog ', null], ['open-stats', 'Stats', null], ['open-merge-requests', 'Merge requests', null], ['open-archived', 'Archived (0)', null], ['open-workspaces', 'Workspaces', null], ['open-skills', 'Skills', null],
   ]);
+  // SF-333: the Worklog tab and its page select entry show only while the worklog is on (dashboard-worklog-client).
+  assert.deepEqual([page.$('open-worklog').hidden, page.$('page-worklog').hidden], [true, true]);
   const pages = page.$('page-select');
-  assert.deepEqual([pages.value, (pages.children as FakeElement[]).map((option) => option.textContent)], ['board', ['Home', 'Board', 'Digest', 'Stats', 'Merge requests', 'Archived (0)', 'Workspaces', 'Skills']]);
+  assert.deepEqual([pages.value, (pages.children as FakeElement[]).map((option) => option.textContent)], ['board', ['Home', 'Board', 'Digest', 'Worklog', 'Stats', 'Merge requests', 'Archived (0)', 'Workspaces', 'Skills']]);
   pages.value = 'workspaces';
   pages.dispatch('change');
   assert.deepEqual([page.$('drawer').hidden, pages.value], [false, 'board']);

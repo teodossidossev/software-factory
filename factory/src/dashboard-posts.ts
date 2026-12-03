@@ -2,8 +2,8 @@
 // the one call it stands for: the job and queue actions of POST_ROUTES (src/dashboard-routes.ts,
 // routePost), the setup actions (setupPost), the Task check's start (checkPost), the planned
 // ticket page's Save (taskPost), a ticket's images (attachmentAddPost, attachmentRemovePost), a
-// ticket's planner session (plannerPost), the pins, a request for the coordinator's status and New
-// ticket's issue read (through setupPost) and an agent role's skills (skillRolesPost, the one
+// ticket's planner session (plannerPost), the pins, a request for the coordinator's status, New
+// ticket's issue read and the daily worklog's actions (through setupPost) and an agent role's skills (skillRolesPost, the one
 // PUT); handlePost runs the transport checks, the call, and tells the open pages through the
 // change feed. Nothing here changes a job by itself.
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -26,9 +26,11 @@ import { REVIEW_JOB_SHAPE, reviewJobCall } from './review-job.js';
 import { setRoleSkills, skillsForClients } from './skills.js';
 import { MAX_TASK_BYTES } from './task-file.js';
 import { refuseWhileUpdating } from './update.js';
+import { DISMISS_REASONS } from './worklog-store.js';
 
 // The raw body of an action request, in bytes: a transport bound, not a lifecycle rule.
 export const MAX_ACTION_BODY_BYTES = 128 * 1024;
+export const MAX_WORKLOG_ROWS_BODY_BYTES = 256 * 1024; // A worklog day's row list: a few dozen rows, far below it.
 // The bounds of PUT api/skills/roles/<role>'s list: its names, and a name's length.
 const MAX_ROLE_SKILLS = 200;
 const MAX_SKILL_NAME = 200;
@@ -100,6 +102,19 @@ const BODIES = {
   'pin-remove': { shape: '{}', schema: PIN_REMOVE },
   // A click on Zen's screen on the Coordinator card: a request for the coordinator's status.
   'coordinator-request': { shape: '{}', schema: z.strictObject({}) },
+  // The daily worklog (src/worklog.ts checks the values; a row's, of any type, as invalid_row naming the row and the
+  // field): settings, a run, a day's rows (only their keys here), approve and dismiss.
+  'worklog-settings': {
+    shape: '{"on"?: boolean, "command"?: string, "day_minutes"?: number, "site"?: string, "hook"?: string} with at least one key',
+    schema: z.strictObject({ on: z.boolean().optional(), command: z.string().optional(), day_minutes: z.number().optional(), site: z.string().optional(), hook: z.string().optional() })
+      .refine((body) => Object.keys(body).length > 0) },
+  'worklog-run': { shape: '{"date"?: "YYYY-MM-DD"}', schema: z.strictObject({ date: z.string().optional() }) },
+  'worklog-rows': {
+    shape: '{"rows": [{"id"?: string, "issue": string, "minutes": number, "comment": string, "kind": "task" | "meeting", "deleted"?: boolean, "from_left_out"?: number}, ...]}',
+    schema: z.strictObject({ rows: z.array(z.strictObject(Object.fromEntries(['id', 'issue', 'minutes', 'comment', 'kind', 'deleted', 'from_left_out'].map((key) => [key, z.unknown().optional()])))) }),
+  },
+  'worklog-approve': { shape: '{"confirm"?: string}', schema: z.strictObject({ confirm: z.string().optional() }) },
+  'worklog-dismiss': { shape: `{"reason": ${DISMISS_REASONS.map((reason) => `"${reason}"`).join(' | ')}}`, schema: z.strictObject({ reason: z.enum(DISMISS_REASONS) }) },
 };
 type SetupRoute = keyof typeof BODIES;
 // A setup POST's route and the body as its refusal names it.
@@ -107,7 +122,7 @@ const setupBody = (route: SetupRoute): { route: SetupRoute; shape: string } => (
 
 // The posts' handlers, each a Post for handle in startDashboard or undefined (an empty 404).
 export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'changed' | 'jobChanged'>) {
-  const { stateDir, remoteOrigins, onWorkspacesChanged, jobs, actions, setup, checks, queue, digests, planner, issues, empty, tokenText } = ctx;
+  const { stateDir, remoteOrigins, onWorkspacesChanged, jobs, actions, setup, checks, queue, digests, planner, issues, worklog, empty, tokenText } = ctx;
   // The workspace change succeeded: the hook hears of it (a failing hook is logged).
   const workspacesChanged = <T>(result: T): T => {
     try {
@@ -323,7 +338,33 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
     return { ...setupBody('coordinator-request'), call: (data) => (BODIES['coordinator-request'].schema.safeParse(data).success ? run : undefined) };
   }
 
+  // POST api/worklog/...: a call of the Worklog service each (none without it), telling the pages; rows takes up to
+  // MAX_WORKLOG_ROWS_BODY_BYTES (a day's whole list); on the remote port settings refuses "command" and "hook" (command_local_only), approve needs "confirm".
+  function worklogPost({ action, date }: Extract<Target, { kind: 'worklog' }>): Post | undefined {
+    const log = worklog;
+    if (log === undefined) {
+      return undefined;
+    }
+    // The body checked by its schema, then the call with it.
+    const checked = <T>(schema: z.ZodType<T>, then: (body: T) => Promise<unknown>) => (data: unknown): (() => Promise<unknown>) | undefined =>
+      ((parsed) => (parsed.success ? () => then(parsed.data) : undefined))(schema.safeParse(data));
+    const calls = {
+      settings: (data: unknown, remote: boolean) => checked(BODIES['worklog-settings'].schema, (body) => log.saveSettings(body, remote))(data),
+      run: checked(BODIES['worklog-run'].schema, (body) => log.start(body.date)),
+      rows: checked(BODIES['worklog-rows'].schema, (body) => log.rows(date, body.rows)),
+      approve: checked(BODIES['worklog-approve'].schema, () => log.approve(date)),
+      dismiss: checked(BODIES['worklog-dismiss'].schema, (body) => log.dismiss(date, body.reason)),
+    };
+    return {
+      ...setupBody(`worklog-${action}`), refreshSetup: true, call: calls[action],
+      ...(action === 'approve' ? { confirm: date, confirmWhat: 'the day\'s date' } : action === 'rows' ? { bodyLimit: MAX_WORKLOG_ROWS_BODY_BYTES } : {}),
+    };
+  }
+
   function setupPost(target: Exclude<Target, { kind: 'read' | 'action' | 'ticket-check' | 'ticket-task' | 'queue' | 'ticket-attachment-add' | 'ticket-attachment-remove' | 'skill-roles' | 'ticket-planner' }>): Post | undefined {
+    if (target.kind === 'worklog') {
+      return worklogPost(target);
+    }
     if (target.kind === 'coordinator-request') {
       return coordinatorRequestPost();
     }
@@ -518,14 +559,14 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
         return;
       }
     }
-    const run = post.call(data);
+    const run = post.call(data, remote);
     if (run === undefined) {
       fail(400, 'invalid_body', `${post.route} expects ${post.shape}; no other keys, no null.`);
       return;
     }
-    // The second confirmation from another device: the job's ticket, typed by the user.
+    // The second confirmation from another device: the job's ticket (or the route's confirmWhat), typed by the user.
     if (remote && post.confirm !== undefined && (data as { confirm?: unknown }).confirm !== post.confirm) {
-      fail(409, 'confirm_required', `From another device, ${post.route} needs "confirm": the job's ticket (${post.confirm}).`);
+      fail(409, 'confirm_required', `From another device, ${post.route} needs "confirm": ${post.confirmWhat ?? 'the job\'s ticket'} (${post.confirm}).`);
       return;
     }
     let result: unknown;

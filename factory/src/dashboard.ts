@@ -41,6 +41,7 @@ import { postHandlers } from './dashboard-posts.js';
 import { readHandlers } from './dashboard-reads.js';
 import { FactoryError } from './errors.js';
 import type { Digests } from './digest-run.js';
+import type { Worklog } from './worklog.js';
 import type { Execution } from './execution.js';
 import type { HealthMonitor } from './health.js';
 import type { ImportedIssue } from './issue-import.js';
@@ -89,7 +90,7 @@ const SECURITY_HEADERS = {
 // The dashboard's script: classic scripts that share the page's globals, in load order.
 // dashboard.html has one deferred <script> per entry, in this order; nothing at the top level of a
 // file uses a name defined in a later one.
-export const DASHBOARD_SCRIPTS = ['core.js', 'pin-selector.js', 'job-screens.js', 'job-page.js', 'composer.js', 'last-review.js', 'stop-words.js', 'header.js', 'board.js', 'coordinator.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'skills.js', 'health.js', 'pins.js', 'main.js'] as const;
+export const DASHBOARD_SCRIPTS = ['core.js', 'pin-selector.js', 'job-screens.js', 'job-page.js', 'composer.js', 'last-review.js', 'stop-words.js', 'header.js', 'board.js', 'coordinator.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'skills.js', 'health.js', 'pins.js', 'main.js'] as const;
 export type DashboardScript = (typeof DASHBOARD_SCRIPTS)[number];
 // The files of each entry of DASHBOARD_SCRIPTS, in load order: url, the file
 // served, is the build output dist/web/<name>.js; source, the file written by hand, is
@@ -119,6 +120,9 @@ const STATIC_FILES: Record<string, { file: string; type: string }> = {
   'app.css': { file: 'app.css', type: 'text/css; charset=utf-8' },
   'favicon.svg': { file: 'favicon.svg', type: 'image/svg+xml; charset=utf-8' },
 };
+// The worklog's guide in the repository's docs, which the Worklog settings section links: served
+// as plain text at the same path.
+const WORKLOG_GUIDE = 'docs/guide/worklog.md';
 
 // The User's actions, bound by `sf serve` to its one Execution: the same methods, guards and
 // results as the socket commands of sf start, sf approve, sf abort, sf say, sf quickfix, sf review and
@@ -153,6 +157,8 @@ export type DashboardSetup = Pick<Setup, 'workspaces' | 'addWorkspace' | 'editWo
 
 // The morning digest: the list, one record, a manual run.
 export type DashboardDigests = Pick<Digests, 'list' | 'read' | 'start'>;
+// The daily worklog (src/worklog.ts): the list, one day, a run, the rows, approve, dismiss, the settings.
+export type DashboardWorklog = Pick<Worklog, 'list' | 'show' | 'start' | 'rows' | 'approve' | 'dismiss' | 'saveSettings'>;
 // The health checks' last result (sf serve's HealthMonitor).
 export type DashboardHealth = Pick<HealthMonitor, 'list'>;
 // The planned ticket page's planner session (src/planner-session.ts) for startDashboard: start
@@ -339,12 +345,13 @@ function printableLogin(login: string): string {
 // answer an empty 404 and the page payload's planner_session is null); prototypes: the planners'
 // prototypes folder (src/prototypes.ts prototypesRoot), none without (the prototype routes answer
 // an empty 404 and a ticket's lists are empty); issues: the issue read of New ticket, none without
-// (POST api/tickets/<ws>/<ticket>/import answers an empty 404).
+// (POST api/tickets/<ws>/<ticket>/import answers an empty 404); worklog: the daily worklog, none
+// without (the api/worklog routes answer an empty 404).
 export async function startDashboard(
   port: number, stateDir: string, jobs: JobStore, actions: DashboardActions, setup: DashboardSetup = NO_SETUP,
-  { gate: gateOn = true, checks, queue, onWorkspacesChanged, digests, health, planner, prototypes, issues, remoteOrigins = [], remoteLogins = [], remotePort = DEFAULT_DASHBOARD_REMOTE_PORT }: {
+  { gate: gateOn = true, checks, queue, onWorkspacesChanged, digests, health, planner, prototypes, issues, worklog, remoteOrigins = [], remoteLogins = [], remotePort = DEFAULT_DASHBOARD_REMOTE_PORT }: {
     gate?: boolean; checks?: DashboardChecks; queue?: DashboardQueue; onWorkspacesChanged?: () => void; digests?: DashboardDigests; health?: DashboardHealth; planner?: DashboardPlanner;
-    prototypes?: string; issues?: DashboardIssues;
+    prototypes?: string; issues?: DashboardIssues; worklog?: DashboardWorklog;
     remoteOrigins?: readonly string[]; remoteLogins?: readonly string[]; remotePort?: number;
   } = {},
 ): Promise<RunningDashboard> {
@@ -360,6 +367,11 @@ export async function startDashboard(
   for (const { file, url } of [...dashboardScriptFiles(), ...pointScriptFiles()]) {
     files.set(file, { body: await readFile(url), type: 'text/javascript; charset=utf-8' });
   }
+  // A copy of the factory without the repository's docs serves no guide (its link is a 404), and says so.
+  await readFile(new URL(`../${WORKLOG_GUIDE}`, PACKAGE_DIR)).then(
+    (guide) => files.set(WORKLOG_GUIDE, { body: guide, type: 'text/plain; charset=utf-8' }),
+    (error: NodeJS.ErrnoException) => console.error(`warning: the dashboard serves no ${WORKLOG_GUIDE} (${error.code ?? 'unreadable'}).`),
+  );
   // The factory window's page: outside files, so no path with the token or the cookie serves it.
   const pointPage = await readFile(new URL(POINT_PAGE, STATIC_DIR));
   // The token persists across starts, so a bookmark keeps working; a missing or unusable file
@@ -439,7 +451,7 @@ export async function startDashboard(
 
   // origin, the exact origin of the page, is known once the listener has its port.
   const ctx: DashboardContext = {
-    stateDir, gateOn, remoteOrigins, onWorkspacesChanged, jobs, actions, setup, checks, queue, digests, health, planner, issues, prototypes, tokenText, cookies, files, streams,
+    stateDir, gateOn, remoteOrigins, onWorkspacesChanged, jobs, actions, setup, checks, queue, digests, health, planner, issues, worklog, prototypes, tokenText, cookies, files, streams,
     toolCalls, changes, history, stats, send, empty, body, refuseRead, jobsOf, origin: '',
   };
   const feed = changeFeed(ctx);
@@ -499,7 +511,7 @@ export async function startDashboard(
       }
     };
     const what = targetOf(path);
-    if (what.kind === 'action' || what.kind === 'workspace-remove' || what.kind === 'ticket-action' || what.kind === 'ticket-owner' || what.kind === 'ticket-chat' || what.kind === 'workspace-edit' || what.kind === 'digest-settings' || what.kind === 'digest-run' || what.kind === 'mr-job' || what.kind === 'pin' || what.kind === 'coordinator-request' || what.kind === 'ticket-import') {
+    if (what.kind === 'action' || what.kind === 'workspace-remove' || what.kind === 'ticket-action' || what.kind === 'ticket-owner' || what.kind === 'ticket-chat' || what.kind === 'workspace-edit' || what.kind === 'digest-settings' || what.kind === 'digest-run' || what.kind === 'mr-job' || what.kind === 'pin' || what.kind === 'coordinator-request' || what.kind === 'ticket-import' || what.kind === 'worklog') {
       if (req.method !== 'POST') {
         empty(res, 405, { allow: 'POST' });
         return;

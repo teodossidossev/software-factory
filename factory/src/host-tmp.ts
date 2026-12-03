@@ -88,17 +88,16 @@ export async function claudeTmpRule(roots: readonly string[], keep: readonly Tmp
 }
 
 // The temporary roots of a Claude session and its read lists for them (claudeTmpRule): its worktree,
-// its temporary folder and a Task check's own folder (checkFolder) written; its checkout and the
-// state directory read. A job session (one with a worktree) also writes its checkout's Git directory
-// (gitDirOf), so that Claude Code can bind its config.lock there and the worktree's Git commands can
-// write its objects, refs and worktrees/<name>; the checkout, which then holds a written path, is
-// left out (claudeTmpRule), as is a state directory that holds the worktree.
+// its temporary folder and a Task check's own folder (checkFolder) written; its checkout read. A job
+// session (one with a worktree) also writes its checkout's Git directory (gitDirOf), so that Claude
+// Code can bind its config.lock there and the worktree's Git commands can write its objects, refs
+// and worktrees/<name>; the checkout, which then holds a written path, is left out (claudeTmpRule).
+// The state directory is not kept: a session reads nothing of it but its own worktree.
 export interface TmpScope {
   worktree?: string | undefined;
   sessionTmp?: string | undefined;
   checkFolder?: string | undefined;
   checkout: string;
-  stateDir: string;
   tmp: string;
   systemRoot: string;
 }
@@ -138,7 +137,7 @@ export async function claudeTmpOf(scope: TmpScope): Promise<ClaudeTmp> {
   return claudeTmpRule(await tmpRoots(scope.tmp, scope.systemRoot), [
     { path: scope.worktree, write: true }, { path: scope.sessionTmp, write: true }, { path: scope.checkFolder, write: true },
     { path: scope.worktree === undefined ? undefined : await gitDirOf(scope.checkout), write: true },
-    { path: scope.checkout, write: false }, { path: scope.stateDir, write: false },
+    { path: scope.checkout, write: false },
   ]);
 }
 

@@ -601,8 +601,10 @@ after(async () => {
 
 // The path denials (SF-100) a logged Claude session got, checked from its argv: the deny rules in
 // --disallowedTools after the session's own (given), and the sandbox's filesystem lists in --settings
-// (required unless sandboxed is false: SF_SANDBOX=off). Always present: the state's jobs/ folder and
-// the config directory, for reading and writing, absolute; never the session's own directory (own).
+// (required unless sandboxed is false: SF_SANDBOX=off). Always present: the config directory, for
+// reading and writing, and the state directory (SF-336), whole: in denyRead, with the own directory
+// (own) read back by allowRead when it lies inside; in denyWrite and the tool rules only when it does
+// not (a Task check's). All absolute; never a rule for the own directory or a folder that holds it.
 // Returns the extra rules.
 export function assertPathDenials(argv: string[], env: Env, own: string, given: readonly string[] = [], sandboxed = true): string[] {
   const inline = argv.find((arg) => arg.startsWith('--disallowedTools='))?.slice('--disallowedTools='.length) ?? '';
@@ -610,10 +612,12 @@ export function assertPathDenials(argv: string[], env: Env, own: string, given: 
   const rules = cliRuleList([inline]);
   assert.deepEqual(rules.slice(0, given.length), [...given]);
   const extra = rules.slice(given.length);
-  const jobs = join(env.state, 'jobs');
-  for (const rule of [`Read(/${jobs})`, `Read(/${jobs}/**)`, `Edit(/${jobs}/**)`, `Write(/${jobs}/**)`, `Read(/${env.config})`, `Read(/${env.config}/**)`]) {
+  const holds = own === env.state || own.startsWith(`${env.state}/`);
+  const stateRules = [`Read(/${env.state})`, `Read(/${env.state}/**)`, `Edit(/${env.state})`, `Edit(/${env.state}/**)`, `Write(/${env.state})`, `Write(/${env.state}/**)`];
+  for (const rule of [...(holds ? [] : stateRules), `Read(/${env.config})`, `Read(/${env.config}/**)`]) {
     assert.ok(extra.includes(rule), `${rule} not in ${extra.join(', ')}`);
   }
+  assert.ok(!holds || !stateRules.some((rule) => extra.includes(rule)), `the state directory, which holds the own ${own}, has a rule: ${extra.join(', ')}`);
   // The factory's own MCP server's tools (SF-099), then path rules only.
   assert.ok(extra.includes(`mcp__${FACTORY_MCP_SERVER}`), extra.join(', '));
   const pathRules = extra.filter((rule) => rule !== `mcp__${FACTORY_MCP_SERVER}`);
@@ -625,12 +629,15 @@ export function assertPathDenials(argv: string[], env: Env, own: string, given: 
   assert.equal(sandbox !== undefined, sandboxed, `a sandbox was ${sandboxed ? 'expected' : 'not expected'}: ${argv.join(' ')}`);
   if (sandbox !== undefined) {
     assert.ok(sandbox.filesystem?.denyRead !== undefined && sandbox.filesystem.denyWrite !== undefined, JSON.stringify(sandbox));
-    // A temporary root denied for reading holds the own directory only where an allowRead inside it
-    // reads the own directory back (src/host-tmp.ts).
+    // A folder denied for reading (a temporary root, the state directory) holds the own directory
+    // only where an allowRead inside it reads the own directory back (src/host-tmp.ts, SF-336); none
+    // denied for writing holds it.
     const allowRead = sandbox.filesystem.allowRead ?? [];
     const readBack = (denied: string): boolean => allowRead.some((allowed) => (own === allowed || own.startsWith(`${allowed}/`)) && allowed.startsWith(`${denied}/`));
+    assert.ok(sandbox.filesystem.denyRead.includes(env.state), sandbox.filesystem.denyRead.join(', '));
+    assert.equal(sandbox.filesystem.denyWrite.includes(env.state), !holds, sandbox.filesystem.denyWrite.join(', '));
     for (const list of [sandbox.filesystem.denyRead, sandbox.filesystem.denyWrite]) {
-      assert.ok(list.includes(jobs) && list.includes(env.config), list.join(', '));
+      assert.ok(list.includes(env.config), list.join(', '));
       assert.ok(list.every((path) => path.startsWith('/')), list.join(', '));
       const holding = list.filter((path) => path === own || own.startsWith(`${path}/`));
       assert.ok(holding.every((path) => list === sandbox.filesystem!.denyRead && readBack(path)), `the own ${own} is denied: ${list.join(', ')}`);

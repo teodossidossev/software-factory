@@ -42,14 +42,20 @@ review, the simplification pass, the last review, the Task check):
 | What | Why it matters |
 | --- | --- |
 | The factory's config directory and the env file it loads (`auth.env`) | every token: Git hosts, notifications |
-| The state directory, but `worktrees/`: `sf.sock`, `dashboard-token`, `mcp-token`, `jobs/`, `checks/`, `queue.json`, the logs | `sf.sock` and the tokens accept approve, accept and merge; the jobs hold every Report and review |
-| Other jobs' worktrees: every other workspace's folder, and every other ticket in the own workspace | another ticket's work in progress |
+| The state directory, whole: `sf.sock`, `dashboard-token`, `mcp-token`, `jobs/`, `checks/`, `queue.json`, the logs, the worktrees | `sf.sock` and the tokens accept approve, accept and merge; the jobs hold every Report and review |
+| The worktree root, whole, also when `SF_WORKTREE_ROOT` puts it outside the state directory: every other job's worktree, in every workspace | another ticket's work in progress |
 | Other workspaces' checkouts (from the registry) | other repositories |
 | The tunnel client's profile (`$TUNNEL_CLIENT_PROFILE_DIR` or `~/.config/tunnel-client`) | the MCP token |
 | Claude Code's global config (`~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json`) and its backups (`~/.claude/backups`) | the MCP URL with its token, once `claude mcp add` stored it; the global config is denied for writing too (below) |
 | `~/.ssh`, `~/.codex`, `~/.aws`, `~/.config/gh`, `~/.git-credentials`, `~/.config/git/credentials`, `~/.netrc`, `~/.npmrc`, `~/.claude/.credentials.json` | your keys and logins |
 | The Task checks' checkouts (`<temp>/sf-task-checks-<uid>/`) | the Task files being checked |
 | Where your Unix sockets live, when they exist: `/run/user/<uid>` and `$XDG_RUNTIME_DIR`, `/run/dbus`, `/var/run/dbus`, `/run/docker.sock`, `/var/run/docker.sock`, `/run/containerd`, `/run/podman`, `/run/tailscale`, `/var/run/tailscale`, `/run/screen`, `/tmp/.X11-unix`, every `/tmp/ssh-*` and `/tmp/tmux-<uid>` | the D-Bus session bus (the systemd user manager runs commands outside any sandbox), docker, tailscaled, your SSH agents and tmux |
+
+The state directory and the worktree root are denied whole, so a worktree or a state file made or
+replaced after the session started (a new job, a rotated token) is out of reach too. A folder that
+holds the session's own worktree is denied for reading only, and the own worktree is read back;
+writes there are held all the same (the sandbox writes only where it is allowed, and the file
+tools only in the own worktree).
 
 ## The host's temporary folder
 
@@ -65,12 +71,11 @@ there, when they lie there at all:
 | The session's worktree | yes | yes |
 | The session's own temporary folder | yes | yes |
 | The Task check's own folder (a Task check only; not the other checks') | yes | yes |
-| The session's checkout, the factory's state directory | yes | no |
+| The session's checkout | yes | no |
 
-A more specific denial inside a kept path still holds: a `.env` in the worktree, another job's
-worktree, the state directory's `jobs/`. A socket or folder made in `/tmp` after the session
-started is out of reach too. The file tools are refused there the same way ("the host's temporary
-folder is outside this job").
+A more specific denial inside a kept path still holds: a `.env` in the worktree. A socket or
+folder made in `/tmp` after the session started is out of reach too. The file tools are refused
+there the same way ("the host's temporary folder is outside this job").
 
 Each session gets a temporary folder of its own (`<temp>/sf-claude-<pid>-…`, 0700), which Claude Code
 uses instead of the shared `/tmp/claude-<uid>`; it is removed when the session ends, however it

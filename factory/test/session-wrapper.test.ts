@@ -6,9 +6,10 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
-import { chmod, mkdir, readFile, realpath, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { sandboxSettings } from '../src/config.js';
 import { findBwrap } from '../src/gate.js';
 import { within } from '../src/test-command.js';
@@ -90,6 +91,28 @@ test('the wrapper\'s arguments: the read-only root, the hidden entries but the C
     // Last, over the tmpfs that hid the user's skills: an empty one with the chosen skill of the snapshot, read-only.
     '--tmpfs', join(claudeDir, 'skills'), '--ro-bind', join(snapshot, 'implement'), join(claudeDir, 'skills', 'implement'), '--remount-ro', join(claudeDir, 'skills'),
   ]);
+});
+
+test('a denied folder that holds the worktree (SF-336, the state directory): hidden whole before the binds, the worktree bound back read-write over it, its .env hidden again after; the CLI\'s binds unchanged', async () => {
+  const { paths, denials } = await fixture('wrapper-holder');
+  // Outside /tmp, which the private /tmp hides already.
+  const state = await realpath(await mkdtemp(join(dirname(fileURLToPath(import.meta.url)), '.sf336-state-')));
+  try {
+    const worktree = join(state, 'worktrees', 'app', 'A-1');
+    await mkdir(worktree, { recursive: true });
+    await writeFile(join(worktree, '.env'), 'SECRET=1\n');
+    const held: SandboxDenials = { denyRead: [...denials.denyRead, join(worktree, '.env'), state], denyWrite: denials.denyWrite, allowRead: [worktree], allowWrite: [worktree] };
+    const args = implementerWrapper(held, { ...paths, worktree }).join(' ');
+    const bind = args.indexOf(`--bind ${worktree} ${worktree}`);
+    assert.ok(args.indexOf(`--tmpfs ${state} `) >= 0 && args.indexOf(`--tmpfs ${state} `) < bind, args);
+    assert.ok(args.lastIndexOf(`--ro-bind /dev/null ${join(worktree, '.env')}`) > bind, args);
+    // The CLI's own binds are those of a worktree outside a hidden folder.
+    const binds = (list: string[], own: string): string[] => list.flatMap((arg, index) => (arg === '--bind' || arg === '--ro-bind' ? [`${arg} ${list[index + 1]}`] : []))
+      .filter((each) => !each.includes(own) && !each.startsWith('--ro-bind /dev/null'));
+    assert.deepEqual(binds(implementerWrapper(held, { ...paths, worktree }), worktree), binds(implementerWrapper(denials, paths), paths.worktree));
+  } finally {
+    await rm(state, { recursive: true, force: true });
+  }
 });
 
 test('the skills binds: in <config dir>/skills when it is a folder, made by prepareClaudeState when missing, in the real path of a link; the snapshot\'s link resolved; only the chosen skills; none through a dangling link', async () => {

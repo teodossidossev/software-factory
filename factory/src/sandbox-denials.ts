@@ -1,7 +1,9 @@
-// The paths a session the factory starts may not reach: the factory's config and env file,
-// its state (but the worktrees), the other jobs' worktrees, the other workspaces' checkouts, the
-// tunnel client's profile, the user's credentials in the home directory and the Task checks'
-// checkouts, denied for reading and writing; the factory's own installation, denied for writing.
+// The paths a session the factory starts may not reach: the factory's config and env file, its
+// state directory and worktree root whole (every other job's worktree with them, one made later
+// too; a folder that holds the session's own worktree is denied for reading only, and the own
+// worktree read and written back), the other workspaces' checkouts, the tunnel client's profile, the
+// user's credentials in the home directory and the Task checks' checkouts, denied for reading and
+// writing; the factory's own installation, denied for writing.
 // Built per session from the config, the registry and the session's own working directory, as
 // permission deny rules for the tools (Read, Edit, Write) and as the sandbox's filesystem deny
 // lists for Bash. A path that does not exist when they are built is left out everywhere, so the
@@ -12,8 +14,9 @@
 // job's sandboxed commands read nothing in the home directory but the kept paths (by denyRead of the
 // rest), nor in the host's temporary roots (claudeTmp, host-tmp.ts: allowRead, inside which a nested
 // denyRead still wins); and the file-tool guard, a PreToolUse hook every job session gets, holds
-// Write and Edit to the own worktree outside that configuration and the read tools out of the home
-// directory's and the temporary roots' other paths, by real path.
+// Write and Edit to the own worktree outside that configuration and the read tools out of the state
+// directory's, the worktree root's, the home directory's and the temporary roots' other paths, by
+// real path.
 // The Codex gate (gateWrapper) and the Implementer (session-wrapper.ts) run in bwrap hiding denyRead.
 // This module knows the file system, the registry and Git; it knows nothing about jobs.
 import type { HookCallback, Options, SandboxSettings } from '@anthropic-ai/claude-agent-sdk';
@@ -29,8 +32,12 @@ import { type ClaudeTmp, claudeTmpOf, socketLocations, TMP_REFUSAL } from './hos
 import { configDir, loadRegistry } from './registry.js';
 import { AGENT_CONFIG, watchedPaths, within } from './test-command.js';
 
-// The sandbox's filesystem deny lists (the installed SDK's SandboxSettings.filesystem fields).
-export type SandboxDenials = Required<Pick<NonNullable<SandboxSettings['filesystem']>, 'denyRead' | 'denyWrite'>>;
+// The sandbox's filesystem deny lists (the installed SDK's SandboxSettings.filesystem fields), and
+// the carve-back: allowRead and allowWrite, the own worktree by each spelling, when a folder that
+// holds it (the state directory, the worktree root) is denied for reading; a deeper denyRead inside
+// it (a .env file) still wins.
+export type SandboxDenials = Required<Pick<NonNullable<SandboxSettings['filesystem']>, 'denyRead' | 'denyWrite'>>
+  & Pick<NonNullable<SandboxSettings['filesystem']>, 'allowRead' | 'allowWrite'>;
 
 // tools: permission deny rules for the session's disallowedTools; sandbox: merged into the
 // sandbox's filesystem settings (withSandboxDenials); claudeTmp: the host's temporary roots, merged
@@ -209,9 +216,10 @@ export async function installDir(moduleDir: string): Promise<string | undefined>
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 
-// The paths denied for reading and writing, and those denied for writing only, as given (not yet
-// checked for existence).
-async function candidates(scope: DenialScope): Promise<{ readWrite: string[]; writeOnly: string[]; readOnly: string[]; settings: string[] }> {
+// The paths denied for reading and writing, for writing only, for reading only (the .env files), the
+// folders that hold the own worktree (holding: for reading only, no tool rule), and the Claude
+// configuration, as given (not yet checked for existence).
+async function candidates(scope: DenialScope): Promise<{ readWrite: string[]; writeOnly: string[]; readOnly: string[]; holding: string[]; settings: string[] }> {
   const env = scope.env ?? process.env;
   const home = env.HOME || homedir();
   const config = scope.configDir ?? configDir(env);
@@ -221,29 +229,14 @@ async function candidates(scope: DenialScope): Promise<{ readWrite: string[]; wr
     readWrite.push(envFile);
   }
   readWrite.push(join(home, '.config', 'software-factory'));
-  // The state directory's entries but the worktrees (it stays listable): sf.sock, the tokens, jobs/,
-  // checks/, queue.json, the logs. An entry holding the worktree root is not one of them.
-  const worktreeRoot = resolve(scope.worktreeRoot);
-  const realRoot = (await realOrUndefined(worktreeRoot)) ?? worktreeRoot;
-  for (const entry of await entries(scope.stateDir)) {
-    const real = (await realOrUndefined(entry)) ?? entry;
-    if (basename(entry) !== 'worktrees' && !within(worktreeRoot, entry) && !within(realRoot, real)) {
-      readWrite.push(entry);
-    }
-  }
-  // The worktree root's folders (<root>/<workspace>/<ticket>): every other workspace's, and in the
-  // own workspace's every other ticket's. The own worktree stays.
-  const own = scope.worktree === undefined ? undefined : ((await realOrUndefined(scope.worktree)) ?? resolve(scope.worktree));
-  for (const folder of await entries(worktreeRoot)) {
-    if (folder !== join(worktreeRoot, scope.workspace)) {
-      readWrite.push(folder);
-      continue;
-    }
-    for (const ticket of await entries(folder)) {
-      if (own === undefined || ((await realOrUndefined(ticket)) ?? ticket) !== own) {
-        readWrite.push(ticket);
-      }
-    }
+  // The state directory and the worktree root, whole (wholeFolders): a worktree or a state file made
+  // or replaced after these denials were built is hidden too. One that holds the own worktree is
+  // denied for reading only (holding); the own worktree is read back (the carve-back, pathDenials).
+  const holding: string[] = [];
+  const own = scope.worktree === undefined ? [] : await spellingsOf(scope.worktree);
+  for (const folder of await wholeFolders(scope)) {
+    const spellings = await spellingsOf(folder);
+    (own.some((path) => spellings.some((dir) => within(path, dir))) ? holding : readWrite).push(folder);
   }
   readWrite.push(env.TUNNEL_CLIENT_PROFILE_DIR || join(env.XDG_CONFIG_HOME || join(home, '.config'), 'tunnel-client'));
   readWrite.push(...HOME_CREDENTIALS.map((path) => join(home, path)));
@@ -272,7 +265,39 @@ async function candidates(scope: DenialScope): Promise<{ readWrite: string[]; wr
   }
   // The .env files of the own worktree and checkout, for reading.
   const readOnly = [...(scope.worktree !== undefined ? await envFiles(scope.worktree) : []), ...(await envFiles(scope.checkout))];
-  return { readWrite, writeOnly, readOnly, settings: claudeUserSettings(env, home) };
+  return { readWrite, writeOnly, readOnly, holding, settings: claudeUserSettings(env, home) };
+}
+
+// A path as given (absolute) and by its real path when it has one.
+async function spellingsOf(path: string): Promise<string[]> {
+  return [...new Set([resolve(path), (await realOrUndefined(path)) ?? resolve(path)])];
+}
+
+// The folders denied whole: the state directory, and the worktree root unless its real path lies in
+// the state directory's (a root spelled inside it through a link to a folder elsewhere is denied
+// too, by both spellings); as given, absolute.
+async function wholeFolders(scope: Pick<DenialScope, 'stateDir' | 'worktreeRoot'>): Promise<string[]> {
+  const real = async (path: string): Promise<string> => (await realOrUndefined(path)) ?? resolve(path);
+  const inside = within(await real(scope.worktreeRoot), await real(scope.stateDir));
+  return inside ? [resolve(scope.stateDir)] : [resolve(scope.stateDir), resolve(scope.worktreeRoot)];
+}
+
+export const DENIED_FOLDER_MISSING = 'denied_folder_missing';
+
+// The state directory and the worktree root must exist before they are denied: a missing one gets no
+// denial (nothing to mount over, no sandbox entry), so a worktree made there later (an external
+// SF_WORKTREE_ROOT before its first job) would be readable. A missing one is created, mode 0700;
+// one that still has no real path (a dangling link, a parent it cannot be made in) stops the session.
+async function makeWholeFolders(scope: Pick<DenialScope, 'stateDir' | 'worktreeRoot'>): Promise<void> {
+  for (const folder of [resolve(scope.stateDir), resolve(scope.worktreeRoot)]) {
+    if ((await realOrUndefined(folder)) !== undefined) {
+      continue;
+    }
+    const reason = await mkdir(folder, { recursive: true, mode: 0o700 }).then(() => undefined, (error: unknown) => (error instanceof Error ? error.message : String(error)));
+    if ((await realOrUndefined(folder)) === undefined) {
+      throw new FactoryError(DENIED_FOLDER_MISSING, `The factory folder ${folder} (the state directory or SF_WORKTREE_ROOT) does not exist and could not be made${reason === undefined ? '' : `: ${reason}`}; the session does not start, as it could not be denied.`);
+    }
+  }
 }
 
 // The example files a repository shares, which hold no secret: never denied.
@@ -438,32 +463,41 @@ async function homeEntries(realHome: string, kept: readonly string[]): Promise<s
 }
 
 // The denials of one session (DenialScope). Paths are absolute, each also by its real path when that
-// differs; a missing path is left out.
+// differs; a missing path is left out, but for the state directory and the worktree root, which are
+// made first (makeWholeFolders).
 export async function pathDenials(scope: DenialScope): Promise<PathDenials> {
   const env = scope.env ?? process.env;
   const home = env.HOME || homedir();
-  const { readWrite, writeOnly, readOnly, settings } = await candidates(scope);
+  await makeWholeFolders(scope);
+  const { readWrite, writeOnly, readOnly, holding, settings } = await candidates(scope);
   const tools = new Set<string>();
   const denyRead = new Set<string>();
   const denyWrite = new Set<string>();
-  // Denied for reading and writing, for writing only, for reading only; and the own worktree's .git
+  // Denied for reading and writing, for writing only, for reading only; the folders that hold the own
+  // worktree for reading only, by no tool rule (Bash writes only where it is allowed, the wrappers
+  // mount the rest read-only, the file-tool guard holds the tools); and the own worktree's .git
   // and agent configuration, each when it exists, which no sandboxed command may change (the
   // file-tool guard holds the tools).
   const groups = [
     { paths: readWrite, ruleTools: ['Read', 'Edit', 'Write'], read: true, write: true },
     { paths: writeOnly, ruleTools: ['Edit', 'Write'], read: false, write: true },
     { paths: readOnly, ruleTools: ['Read'], read: true, write: false },
+    { paths: holding, ruleTools: [], read: true, write: false },
     { paths: scope.worktree === undefined ? [] : await watchedPaths(scope.worktree), ruleTools: [], read: false, write: true },
   ] as const;
+  let held = false;
   for (const { paths, ruleTools, read, write } of groups) {
     for (const path of paths) {
       const entry = await denied(path);
       if (entry !== undefined) {
+        held ||= paths === holding;
         rules(entry, ruleTools).forEach((rule) => tools.add(rule));
         entry.spellings.forEach((spelling) => (read && denyRead.add(spelling), write && denyWrite.add(spelling)));
       }
     }
   }
+  // The carve-back: the own worktree, by each spelling, read and written again inside a denied folder that holds it.
+  const carved = held && scope.worktree !== undefined ? (await denied(scope.worktree))?.spellings ?? [] : [];
   // The Claude configuration: an existing file as above; a missing one for the tools only (the
   // sandbox would leave a placeholder; Bash cannot write outside the worktree and the temporary
   // directory anyway), by its path and by its folder's real path. The user settings stay readable;
@@ -489,20 +523,29 @@ export async function pathDenials(scope: DenialScope): Promise<PathDenials> {
   // before it starts. Their sandboxed commands read nothing in the home directory but the kept
   // paths, by denyRead of the home's other entries.
   const roots = await guardedRoots(env, home);
+  // The state directory and the worktree root, real: a home entry inside one is hidden with it.
+  const stateRoots = [...new Set((await Promise.all((await wholeFolders(scope)).map(spellingsOf))).flat())];
   if (scope.session === 'job') {
     await checkUserSettings(claudeUserSettings(env, home)[0]!, { ...specific, denyRead: [...specific.denyRead, ...claudeTmp.denyRead] }, home);
     for (const root of roots) {
       for (const path of await homeEntries(root, kept)) {
-        (await denied(path))?.spellings.forEach((spelling) => denyRead.add(spelling));
+        const entry = await denied(path);
+        if (entry !== undefined && !entry.spellings.some((spelling) => stateRoots.some((dir) => within(spelling, dir)))) {
+          entry.spellings.forEach((spelling) => denyRead.add(spelling));
+        }
       }
     }
   }
-  const sandbox = { denyRead: [...denyRead], denyWrite: [...denyWrite] };
+  const sandbox: SandboxDenials = { denyRead: [...denyRead], denyWrite: [...denyWrite], ...(carved.length > 0 ? { allowRead: carved, allowWrite: carved } : {}) };
   const projects = join(claudeConfigDir(env, home), 'projects');
-  const ownProjects = scope.worktree === undefined ? [] : [...new Set([resolve(scope.worktree), (await realOrUndefined(scope.worktree)) ?? resolve(scope.worktree)])].map((path) => join(projects, claudeProjectName(path)));
+  const ownProjects = scope.worktree === undefined ? [] : (await spellingsOf(scope.worktree)).map((path) => join(projects, claudeProjectName(path)));
   const skills = scope.wrappedSkills === true ? [resolve(claudeConfigDir(env, home), 'skills')] : [];
-  // The guard keeps what the sandbox reads back in the temporary roots too (the state directory).
-  const guard = await fileGuard({ worktree: scope.worktree, roots, tmpRoots: claudeTmp.denyRead, kept: [...new Set([...kept, ...claudeTmp.allowRead])], projects: ownProjects, skills });
+  // The guard keeps what the sandbox reads back in the temporary roots too.
+  const guard = await fileGuard({
+    worktree: scope.worktree, roots, stateRoots: [...new Set(await Promise.all(stateRoots.map(async (path) => (await realOrUndefined(path)) ?? path)))],
+    own: await Promise.all([scope.worktree, scope.sessionTmp, scope.checkFolder].filter((path) => path !== undefined).map((path) => realTarget(resolve(path)))), tmpRoots: claudeTmp.denyRead,
+    kept: [...new Set([...kept, ...claudeTmp.allowRead])], projects: ownProjects, skills,
+  });
   return { tools: [...tools], sandbox, claudeTmp, kept, hooks: guardHooksOf(guard) };
 }
 
@@ -520,11 +563,15 @@ const MAX_ALTERNATIVES = 64;
 const GLOB_CHARS = /[*?[\]{}]/;
 
 // What the guard checks against, real paths: the own worktree (undefined: no write passes), the
-// guarded roots, the temporary roots, the kept paths, the session's own Claude project folders and
-// the wrapped Implementer's skills folder (as given, never resolved: <config dir>/skills).
+// guarded roots, the state directory and the worktree root (stateRoots), the session's own folders
+// read there (own: its worktree, temporary folder and check folder), the temporary roots, the
+// kept paths, the session's own Claude project folders and the wrapped Implementer's skills folder
+// (as given, never resolved: <config dir>/skills).
 interface FileGuard {
   worktree: string | undefined;
   roots: string[];
+  stateRoots: string[];
+  own: string[];
   tmpRoots: string[];
   kept: string[];
   projects: string[];
@@ -610,12 +657,27 @@ function targets(tool: string, input: Record<string, unknown>, cwd: string): { p
   return { paths, searches: SEARCH_TOOLS.has(tool) ? paths : [] };
 }
 
-// Where a real path the read tools may not reach lies ('tmp' a temporary root, 'home' a guarded
-// root), outside the kept paths and the session's own Claude Code project folders; else undefined.
-function readDenied(guard: FileGuard, real: string): 'tmp' | 'home' | undefined {
-  const outside = !guard.kept.some((kept) => within(real, kept)) && !guard.projects.some((project) => within(real, project));
-  return !outside ? undefined : guard.tmpRoots.some((root) => within(real, root)) ? 'tmp' : guard.roots.some((root) => within(real, root)) ? 'home' : undefined;
+// Where a real path the read tools may not reach lies, else undefined: 'state' the state directory or
+// the worktree root outside the session's own folders that lie inside every such root holding the
+// path (checked first, apart from the kept paths: a kept path that holds one, such as a toolchain
+// folder, does not open it, and neither does an own folder that holds one, such as a state
+// directory inside the own worktree); 'tmp' a temporary root and 'home' a guarded root, each
+// outside the kept paths and the session's own Claude Code project folders.
+function readDenied(guard: FileGuard, real: string): 'state' | 'tmp' | 'home' | undefined {
+  const lies = (roots: readonly string[]): boolean => roots.some((root) => within(real, root));
+  const holding = guard.stateRoots.filter((root) => within(real, root));
+  if (holding.length > 0) {
+    return guard.own.some((dir) => within(real, dir) && holding.every((root) => within(dir, root))) ? undefined : 'state';
+  }
+  const outside = !lies(guard.kept) && !lies(guard.projects);
+  return !outside ? undefined : lies(guard.tmpRoots) ? 'tmp' : lies(guard.roots) ? 'home' : undefined;
 }
+
+// The guard's reason for a read of a path where readDenied says it lies, after "<path> is".
+export const STATE_REFUSAL = "the factory's state or another job's worktree";
+const READ_REFUSALS = {
+  state: STATE_REFUSAL, tmp: `in a temporary root; ${TMP_REFUSAL}`, home: 'in the home directory, outside the worktree, the checkout and the toolchains',
+} as const;
 
 // The most folders the link check of one search walks; more refuse the search. SEARCH_BATCH: the
 // folders it reads at once.
@@ -635,13 +697,13 @@ const nowhere = <T>(fallback: T) => (error: NodeJS.ErrnoException): T => {
 };
 
 // Why a search reaching a folder (a real path) is refused: it is a refused path, or it holds one
-// of the guarded or temporary roots (a search of /home walks into the home directory).
+// of the guarded, state or temporary roots (a search of /home walks into the home directory).
 function searchDenied(guard: FileGuard, real: string): string | undefined {
   const denied = readDenied(guard, real);
   if (denied !== undefined) {
-    return denied === 'tmp' ? TMP_REFUSAL : 'in the home directory outside the worktree, the checkout and the toolchains';
+    return denied === 'state' ? STATE_REFUSAL : denied === 'tmp' ? TMP_REFUSAL : 'in the home directory outside the worktree, the checkout and the toolchains';
   }
-  const held = [...guard.roots, ...guard.tmpRoots].find((root) => within(root, real));
+  const held = [...guard.roots, ...guard.stateRoots, ...guard.tmpRoots].find((root) => within(root, real));
   return held === undefined ? undefined : `holding ${held}`;
 }
 
@@ -701,9 +763,10 @@ async function searchEscape(guard: FileGuard, dir: string): Promise<string | und
 }
 
 // Why the guard refuses a tool call, or undefined when it passes. A write tool passes only when every
-// target, links resolved, is in the own worktree outside its .git and its agent configuration (.claude,
-// .mcp.json, .codex); a read tool is refused when a target lies in the home directory outside the kept
-// paths and the session's own Claude Code project folders; a Bash call with run_in_background true is
+// target, links resolved, is in the own worktree outside its .git, its agent configuration (.claude,
+// .mcp.json, .codex) and a state directory inside it; a read tool is refused when a target lies in the state directory, the worktree
+// root, a temporary root or the home directory outside the kept paths and the session's own Claude
+// Code project folders (a search also when it holds one of them); a Bash call with run_in_background true is
 // refused (BACKGROUND_REFUSAL). Every other call passes. Never throws: a call it fails to check is
 // refused (Claude Code would take a hook that throws as no decision).
 export async function fileGuardReason(guard: FileGuard, tool: string, input: unknown, cwd: string | undefined): Promise<string | undefined> {
@@ -727,13 +790,20 @@ export async function fileGuardReason(guard: FileGuard, tool: string, input: unk
         if (guard.worktree === undefined || !within(real, guard.worktree) || within(real, join(guard.worktree, '.git'))) {
           return `${FILE_GUARD} refuses this ${tool}: ${path} ${readDenied(guard, real) === 'tmp' ? `is in a temporary root; ${TMP_REFUSAL}` : `is outside the job's worktree${guard.worktree === undefined ? '' : ` ${guard.worktree}`}, or in its .git`}.`;
         }
+        // A state directory inside the own worktree stays out of reach of the write tools too.
+        if (readDenied(guard, real) === 'state') {
+          return `${FILE_GUARD} refuses this ${tool}: ${path} is ${STATE_REFUSAL}.`;
+        }
         // The agent configuration (.claude, .mcp.json, .codex), by its path or the real path it links to.
         const config = AGENT_CONFIG.map((name) => join(guard.worktree!, name));
         if ([...config, ...(await Promise.all(config.map((root) => realTarget(root))))].some((root) => within(real, root))) {
           return `${FILE_GUARD} refuses this ${tool}: ${path} is agent configuration; the factory does not let a job change it.`;
         }
-      } else if (readDenied(guard, real) !== undefined) {
-        return `${FILE_GUARD} refuses this ${tool}: ${path} ${readDenied(guard, real) === 'tmp' ? `is in a temporary root; ${TMP_REFUSAL}` : 'is in the home directory, outside the worktree, the checkout and the toolchains'}.`;
+      } else {
+        const denied = readDenied(guard, real);
+        if (denied !== undefined) {
+          return `${FILE_GUARD} refuses this ${tool}: ${path} is ${READ_REFUSALS[denied]}.`;
+        }
       }
     }
     for (const path of found.searches.filter(checked)) {
@@ -968,23 +1038,26 @@ function present(path: string): boolean {
   }
 }
 
-// The sandbox settings with the denials, and a Claude session's claudeTmp, merged into their
-// filesystem lists; undefined (no sandbox, SF_SANDBOX=off) stays undefined. A path gone since the
-// denials were built (another job's worktree removed at its push) is left out, so the sandbox leaves
-// no placeholder in its place.
+// The sandbox settings with the denials (their carve-back included), and a Claude session's
+// claudeTmp, merged into their filesystem lists; undefined (no sandbox, SF_SANDBOX=off) stays
+// undefined. A path gone since the denials were built (a .env file removed) is left out, so the
+// sandbox leaves no placeholder in its place.
 export function withSandboxDenials(sandbox: SandboxSettings | undefined, denials: SandboxDenials | undefined, claudeTmp?: ClaudeTmp): SandboxSettings | undefined {
   if (sandbox === undefined || denials === undefined) {
     return sandbox;
   }
   const filesystem = sandbox.filesystem ?? {};
   const merged = (key: 'denyRead' | 'denyWrite' | 'allowRead' | 'allowWrite', paths: readonly string[]): string[] => [...new Set([...(filesystem[key] ?? []), ...paths.filter(present)])];
+  const allowRead = [...(denials.allowRead ?? []), ...(claudeTmp?.allowRead ?? [])];
+  const allowWrite = [...(denials.allowWrite ?? []), ...(claudeTmp?.allowWrite ?? [])];
+  const allows = claudeTmp !== undefined || denials.allowRead !== undefined || denials.allowWrite !== undefined;
   return {
     ...sandbox,
     filesystem: {
       ...filesystem,
       denyRead: merged('denyRead', [...denials.denyRead, ...(claudeTmp?.denyRead ?? [])]),
       denyWrite: merged('denyWrite', denials.denyWrite),
-      ...(claudeTmp === undefined ? {} : { allowRead: merged('allowRead', claudeTmp.allowRead), allowWrite: merged('allowWrite', claudeTmp.allowWrite) }),
+      ...(allows ? { allowRead: merged('allowRead', allowRead), allowWrite: merged('allowWrite', allowWrite) } : {}),
     },
   };
 }

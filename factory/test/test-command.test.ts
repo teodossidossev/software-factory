@@ -282,7 +282,8 @@ if (process.env[CHILD] !== undefined) {
       session: 'job', workspace: 'app', checkout: worktree, worktree: own, stateDir: state, worktreeRoot, configDir: config,
       env: { HOME: join(root, 'home'), SF_CONFIG_DIR: config },
     });
-    assert.ok(denials.sandbox.denyRead.includes(join(state, 'jobs')), denials.sandbox.denyRead.join(' '));
+    // The state directory is denied whole (SF-336), its jobs/ with it.
+    assert.ok(denials.sandbox.denyRead.includes(state), denials.sandbox.denyRead.join(' '));
     // A sleep of ten minutes only this test starts.
     const sleep = ['sleep', `600.${String(Math.floor(Math.random() * 1_000_000)).padStart(6, '0')}`];
     const started = Date.now();
@@ -367,9 +368,9 @@ if (process.env[CHILD] !== undefined) {
         session: 'job', workspace: 'app', checkout: worktree, worktree: own, stateDir: state, worktreeRoot, configDir: config,
         env: { HOME: join(root, 'home'), SF_CONFIG_DIR: config },
       });
-      for (const path of [join(config, 'auth.env'), join(state, 'mcp-token'), socket]) {
-        assert.ok(denials.sandbox.denyRead.includes(path), path);
-      }
+      assert.ok(denials.sandbox.denyRead.includes(join(config, 'auth.env')), denials.sandbox.denyRead.join(' '));
+      // The state directory is denied whole (SF-336), its mcp-token and sf.sock with it.
+      assert.ok(denials.sandbox.denyRead.includes(state), denials.sandbox.denyRead.join(' '));
       const outside = join(dirname(SELF), `.sf128-probe-${process.pid}`);
       const record = await recordOf([
         `if grep -q sf128 '${join(config, 'auth.env')}' 2>/dev/null; then echo READ-ENV; exit 1; fi`,
@@ -473,15 +474,61 @@ if (process.env[CHILD] !== undefined) {
     });
   });
 
-  test('the hidden mounts: real paths, once, none inside a hidden directory, none holding the worktree, gone ones left out', async () => {
+  test('the hidden mounts: real paths, once, none inside a hidden directory, gone ones left out, never the worktree itself', async () => {
     const dir = join(root, 'hidden');
     await mkdir(join(dir, 'inner'), { recursive: true });
     await writeFile(join(dir, 'inner', 'file'), 'x');
     await writeFile(join(root, 'lone'), 'x');
-    assert.deepEqual(await hiddenMounts([join(dir, 'inner', 'file'), dir, join(root, 'lone'), join(root, 'lone'), join(root, 'gone'), root], worktree), [
+    assert.deepEqual(await hiddenMounts([join(dir, 'inner', 'file'), dir, join(root, 'lone'), join(root, 'lone'), join(root, 'gone'), worktree], worktree), [
       { path: join(root, 'lone'), directory: false },
       { path: dir, directory: true },
     ]);
+  });
+
+  test('the hidden mounts (SF-336): a hidden folder that holds the worktree is kept, and inside it only the hidden paths in the worktree (its .env)', async () => {
+    const state = join(root, 'state-336');
+    const own = join(state, 'worktrees', 'app', 'A-1');
+    await mkdir(join(state, 'jobs'), { recursive: true });
+    await mkdir(own, { recursive: true });
+    await writeFile(join(own, '.env'), 'SECRET=1\n');
+    await writeFile(join(state, 'sf.sock'), '');
+    assert.deepEqual(await hiddenMounts([join(own, '.env'), join(state, 'jobs'), state, join(state, 'sf.sock'), join(state, 'worktrees')], own), [
+      { path: state, directory: true },
+      { path: join(own, '.env'), directory: false },
+    ]);
+  });
+
+  test('the sandbox (SF-336): a hidden folder that holds the worktree is an empty tmpfs before the worktree\'s binds and made read-only after them; the other hidden paths follow, shallowest first', () => {
+    const hidden = [{ path: '/state', directory: true }, { path: '/state/worktrees/app/A-1/.env', directory: false }, { path: '/cfg', directory: true }];
+    assert.deepEqual(bwrapArgs({ command: 'npm test', cwd: '/state/worktrees/app/A-1', hidden }), [
+      '--die-with-parent', '--unshare-pid', '--unshare-net', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp',
+      '--tmpfs', '/state', '--bind', '/state/worktrees/app/A-1', '/state/worktrees/app/A-1',
+      '--ro-bind-try', '/state/worktrees/app/A-1/.git', '/state/worktrees/app/A-1/.git', '--remount-ro', '/state',
+      '--tmpfs', '/cfg', '--remount-ro', '/cfg', '--ro-bind', '/dev/null', '/state/worktrees/app/A-1/.env', '--chdir', '/state/worktrees/app/A-1',
+      '--', '/bin/sh', '-c', 'printf started >&3; exec 3>&-; exec /bin/sh -c "$1"', 'sh', 'npm test',
+    ]);
+  });
+
+  sandboxTest('a run under a hidden folder that holds its worktree (SF-336): the worktree read and written, its .env and the folder\'s other entries (another worktree, listed nowhere) hidden, nothing written there', async () => {
+    const state = join(root, 'state-336-run');
+    const own = join(state, 'worktrees', 'app', 'A-1');
+    await mkdir(own, { recursive: true });
+    await writeFile(join(own, '.env'), 'SECRET=1\n');
+    await writeFile(join(own, 'a.txt'), 'own\n');
+    await writeFile(join(state, 'dashboard-token'), 'token\n');
+    const hidden = [state, join(own, '.env')];
+    // Not one of the hidden paths: the folder hides it.
+    await mkdir(join(state, 'worktrees', 'app', 'A-2'), { recursive: true });
+    await writeFile(join(state, 'worktrees', 'app', 'A-2', 'x'), 'later\n');
+    const checks = [
+      `grep -q own '${join(own, 'a.txt')}'`, `echo x > '${join(own, 'written.txt')}'`, `grep -q SECRET '${join(own, '.env')}'`,
+      `grep -q token '${join(state, 'dashboard-token')}'`, `grep -q later '${join(state, 'worktrees', 'app', 'A-2', 'x')}'`, `touch '${join(state, 'made')}'`,
+    ];
+    const record = await recordOf(checks.map((check) => `if ${check} 2>/dev/null; then echo ok; else echo refused; fi`).join('\n'), { cwd: own, hidden });
+    assert.equal(record.outcome, 'passed', record.output);
+    assert.deepEqual(record.output.trim().split('\n'), ['ok', 'ok', 'refused', 'refused', 'refused', 'refused']);
+    assert.equal(await readFile(join(own, 'written.txt'), 'utf8'), 'x\n');
+    assert.equal(existsSync(join(state, 'made')), false);
   });
 
   // A job's test step through sf serve (the fake Claude and the fake bwrap): the job directory of

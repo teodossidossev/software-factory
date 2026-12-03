@@ -67,9 +67,10 @@ function installation(paths: WrapperPaths): string[] {
 //      session's temporary folder) is the host folder, mounted on top of it;
 //   2. every denyRead entry not under /tmp hidden (hiding; the private /tmp hides the others), but
 //      those the CLI needs: its credentials, its global config, its installation and the folders it
-//      writes;
-//   3. bound back read-only: the installation; read-write: the worktree, the session's temporary
-//      folder, CLAUDE_WRITTEN, the credentials and the global config (prepareClaudeState makes them);
+//      writes; a folder that holds the worktree (the state directory, the worktree root) whole;
+//   3. bound back read-only: the installation; read-write: the worktree (over the folder that holds
+//      it: the denials' carve-back), the session's temporary folder, CLAUDE_WRITTEN, the credentials
+//      and the global config (prepareClaudeState makes them);
 //   4. gateWrapper's fix-up pass: a denial inside a bind hidden again (a .env of the worktree), a
 //      bind inside a denial bound again, the most specific path winning;
 //   5. bound read-only again: the worktree's .git and agent configuration (WATCHED_PATHS), each

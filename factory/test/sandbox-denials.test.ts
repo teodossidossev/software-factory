@@ -4,21 +4,30 @@
 // parent directory, and no SSH agent in the sessions' and the gate's environment. SF-125: the Codex
 // gate's bubblewrap wrapper of the same denyRead list.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
-import { chmod, lstat, mkdir, readdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { chmod, lstat, mkdir, mkdtemp, readdir, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { sandboxAllowRead, sandboxSettings } from '../src/config.js';
-import { gateEnvironment } from '../src/gate.js';
+import { FactoryError } from '../src/errors.js';
+import { findBwrap, gateEnvironment } from '../src/gate.js';
 import { saveRegistry } from '../src/registry.js';
 import { DENIED_TOOLS } from '../src/rules.js';
 import {
   absoluteRule, BACKGROUND_REFUSAL, claudeProjectName, claudeUserSettings, cliRuleList, type DenialScope, FACTORY_MCP_SERVER, FILE_GUARD, gateWrapper, gateWrapperFor, HOME_CREDENTIALS, installDir,
-  PATH_DENIAL_UNREPRESENTABLE, type PathDenials, pathDenials, prepareTaskChecksDir, taskChecksDir, USER_SETTINGS_WEAKEN_SANDBOX, userSettingsWeakening, withSandboxDenials,
+  DENIED_FOLDER_MISSING, PATH_DENIAL_UNREPRESENTABLE, type PathDenials, pathDenials, prepareTaskChecksDir, STATE_REFUSAL, taskChecksDir, USER_SETTINGS_WEAKEN_SANDBOX, userSettingsWeakening, withSandboxDenials,
 } from '../src/sandbox-denials.js';
+import { spawnSeccomped } from '../src/seccomp.js';
 import { type IdleOutcome, ImplementerSession, sessionEnvironment, withSandboxEnvDenials } from '../src/session.js';
-import { call, FAKE, fakeLog, newEnv, newRepo, putTask, reviewScript, script, serve, stop, temp, useFakeBwrap, waitFor } from './support/harness.js';
+import { implementerWrapper, prepareClaudeState, type WrapperPaths } from '../src/session-wrapper.js';
+import { bwrapArgs, hiddenMounts, runTestCommand, type TestsRecord, within } from '../src/test-command.js';
+import { BWRAP_CANNOT_START, bubblewrapStarts, call, FAKE, fakeLog, newEnv, newRepo, putTask, reviewScript, script, serve, stop, temp, useFakeBwrap, waitFor } from './support/harness.js';
+
+// The real bwrap, found when this file loads: layout() puts the fake one first on this process's PATH.
+const REAL_BWRAP = findBwrap();
 
 
 // A factory laid out under root: its config (registry, env file), its state with the worktrees of
@@ -80,10 +89,10 @@ const scope = (l: Layout, session: DenialScope['session']): DenialScope => ({
 });
 
 // The paths of a layout denied for reading and writing in every session; the Task checks' parent
-// (every session but a Task check) once it exists.
+// (every session but a Task check) once it exists. The state directory is one too where it does not
+// hold the session's own worktree (a Task check's).
 const readWrite = (l: Layout): string[] => [
-  l.config, l.envFile, join(l.state, 'checks'), join(l.state, 'dashboard-token'), join(l.state, 'jobs'), join(l.state, 'queue.json'),
-  l.otherWorkspace, l.sibling, l.tunnel, l.otherCheckout,
+  l.config, l.envFile, l.tunnel, l.otherCheckout,
   ...HOME_CREDENTIALS.filter((path) => path !== '.netrc').map((path) => join(l.home, path)),
 ];
 
@@ -107,11 +116,15 @@ async function assertDenied(l: Layout, denials: Awaited<ReturnType<typeof pathDe
   // Path rules only, and the factory's own MCP server's tools (SF-099).
   assert.ok(denials.tools.includes(`mcp__${FACTORY_MCP_SERVER}`));
   assert.ok(denials.tools.every((rule) => rule === `mcp__${FACTORY_MCP_SERVER}` || /^(Read|Edit|Write)\(\/\/[^*]+(\/\*\*)?\)$/.test(rule)), denials.tools.join(', '));
-  // What stays: the own worktree, the own checkout (its .git too), the state directory and the
-  // worktree root themselves (listable), the own workspace's folder.
-  for (const path of [...(own !== undefined ? [own] : []), l.checkout, join(l.checkout, '.git'), l.state, l.worktrees, join(l.worktrees, 'app'), l.home]) {
+  // What stays: the own worktree, the own checkout (its .git too), the home. Inside the state
+  // directory, denied whole (SF-336), nothing is listed on its own: not the worktree root (inside
+  // it), not the own workspace's folder, not one of its entries.
+  for (const path of [...(own !== undefined ? [own] : []), l.checkout, join(l.checkout, '.git'), l.worktrees, join(l.worktrees, 'app'), l.home]) {
     assert.ok(!denials.sandbox.denyRead.includes(path) && !denials.sandbox.denyWrite.includes(path), `${path} is denied`);
     assert.ok(!denials.tools.some((rule) => rule === `Read(${absoluteRule(path)})` || rule === `Read(${absoluteRule(path)}/**)`), `${path} is denied for the tools`);
+  }
+  for (const path of [join(l.state, 'jobs'), join(l.state, 'dashboard-token'), l.sibling, l.otherWorkspace]) {
+    assert.ok(![...denials.sandbox.denyRead, ...denials.sandbox.denyWrite].includes(path) && !denials.tools.some((rule) => rule.includes(absoluteRule(path))), `${path} is listed`);
   }
 }
 
@@ -130,17 +143,121 @@ test('an Implementer (and its reviewer) session: every denied path, absolute, fo
   assert.ok(denials.sandbox.denyWrite.includes(l.install) && !denials.sandbox.denyRead.includes(l.install));
   assert.ok(denials.tools.includes(`Edit(${absoluteRule(l.install)}/**)`) && denials.tools.includes(`Write(${absoluteRule(l.install)}/**)`));
   assert.ok(!denials.tools.some((rule) => rule.startsWith(`Read(${absoluteRule(l.install)}`)));
-  // The worktrees entry of the state itself is not denied, only the other jobs' worktrees in it.
-  assert.ok(!denials.sandbox.denyRead.includes(l.worktrees));
+  // The state directory, which holds the own worktree, whole (SF-336): for reading only, by no tool
+  // rule; the own worktree read and written back.
+  assert.ok(denials.sandbox.denyRead.includes(l.state) && !denials.sandbox.denyWrite.includes(l.state));
+  assert.ok(!denials.tools.some((rule) => rule.endsWith(`(${absoluteRule(l.state)})`) || rule.endsWith(`(${absoluteRule(l.state)}/**)`)), denials.tools.join(', '));
+  assert.deepEqual([denials.sandbox.allowRead, denials.sandbox.allowWrite], [[l.own], [l.own]]);
 });
 
-test('a Task check session: the same denials, every ticket\'s worktree of its workspace included, but not the Task checks\' parent it runs in', async () => {
+test('a Task check session: the same denials, the state directory (every worktree in it) for reading and writing, but not the Task checks\' parent it runs in; nothing read back', async () => {
   const l = await layout('denials-check');
   await prepareTaskChecksDir(taskChecksDir(l.tmp));
   const denials = await pathDenials(scope(l, 'task_check'));
-  // No own worktree: every ticket's worktree of the workspace is denied.
-  await assertDenied(l, denials, [...readWrite(l), l.own], undefined);
+  // No own worktree: the state directory, every ticket's worktree in it, is denied whole (SF-336).
+  await assertDenied(l, denials, [...readWrite(l), l.state], undefined);
   assert.ok(!denials.sandbox.denyRead.includes(taskChecksDir(l.tmp)) && !denials.tools.some((rule) => rule.includes('sf-task-checks-')));
+  assert.deepEqual([denials.sandbox.allowRead, denials.sandbox.allowWrite], [undefined, undefined]);
+});
+
+test('the worktree root outside the state directory (SF-336): both denied whole; only the one that holds the own worktree is denied for reading only, by no tool rule', async () => {
+  const l = await layout('denials-root-outside');
+  const worktrees = join(l.root, 'worktrees');
+  const own = join(worktrees, 'app', 'A-1');
+  await mkdir(own, { recursive: true });
+  const job = await pathDenials({ ...scope(l, 'job'), worktree: own, worktreeRoot: worktrees });
+  await assertDenied(l, job, [...readWrite(l), l.state], own);
+  assert.ok(job.sandbox.denyRead.includes(worktrees) && !job.sandbox.denyWrite.includes(worktrees));
+  assert.ok(!job.tools.some((rule) => rule.includes(absoluteRule(worktrees))), job.tools.join(', '));
+  assert.deepEqual([job.sandbox.allowRead, job.sandbox.allowWrite], [[own], [own]]);
+  // A Task check: both for reading and writing.
+  const check = await pathDenials({ ...scope(l, 'task_check'), worktreeRoot: worktrees });
+  await assertDenied(l, check, [...readWrite(l), l.state, worktrees], undefined);
+  // A worktree root reached through a link: denied by both spellings; the own worktree read back by both.
+  const link = join(l.root, 'worktrees-link');
+  await symlink(worktrees, link);
+  const linked = await pathDenials({ ...scope(l, 'job'), worktree: join(link, 'app', 'A-1'), worktreeRoot: link });
+  assert.ok(linked.sandbox.denyRead.includes(link) && linked.sandbox.denyRead.includes(worktrees));
+  assert.deepEqual([...linked.sandbox.allowRead!].sort(), [join(link, 'app', 'A-1'), own].sort());
+});
+
+test('the file-tool guard (SF-336 Fix 1): a kept path that holds the worktree root (a toolchain folder) or the state directory (the checkout) does not open it; only the own worktree is read there', async () => {
+  const l = await layout('denials-state-under-kept');
+  const ask = (denials: Awaited<ReturnType<typeof pathDenials>>, own: string, path: string): Promise<string | undefined> => guard(denials, own, 'Read', { file_path: path });
+  // The worktree root under ~/.npm, a kept toolchain folder.
+  const worktrees = join(l.home, '.npm', 'worktrees');
+  const own = join(worktrees, 'app', 'A-1');
+  const other = join(worktrees, 'app', 'A-2', 'x');
+  await mkdir(own, { recursive: true });
+  await mkdir(dirname(other), { recursive: true });
+  await writeFile(other, 'later\n');
+  await writeFile(join(own, 'a.txt'), 'own\n');
+  await writeFile(join(l.home, '.npm', 'cache.txt'), 'npm\n');
+  const npm = await pathDenials({ ...scope(l, 'job'), worktree: own, worktreeRoot: worktrees });
+  assert.equal(await ask(npm, own, other), `${FILE_GUARD} refuses this Read: ${other} is ${STATE_REFUSAL}.`);
+  assert.equal(await ask(npm, own, join(own, 'a.txt')), undefined);
+  assert.equal(await ask(npm, own, join(l.home, '.npm', 'cache.txt')), undefined);
+  assert.ok((await guard(npm, own, 'Grep', { pattern: 'later', path: join(l.home, '.npm') }))?.includes(`holding ${worktrees}`));
+  // The state directory, with its worktree root, inside the own checkout, a kept path.
+  const state = join(l.checkout, '.sf-state');
+  const inside = join(state, 'worktrees', 'app', 'A-1');
+  const sibling = join(state, 'worktrees', 'app', 'A-2', 'x');
+  await mkdir(inside, { recursive: true });
+  await mkdir(dirname(sibling), { recursive: true });
+  await writeFile(sibling, 'later\n');
+  await writeFile(join(state, 'dashboard-token'), 'token\n');
+  await writeFile(join(l.checkout, 'README'), 'checkout\n');
+  const checkout = await pathDenials({ ...scope(l, 'job'), worktree: inside, stateDir: state, worktreeRoot: join(state, 'worktrees') });
+  for (const path of [join(state, 'dashboard-token'), sibling]) {
+    assert.equal(await ask(checkout, inside, path), `${FILE_GUARD} refuses this Read: ${path} is ${STATE_REFUSAL}.`);
+  }
+  assert.equal(await ask(checkout, inside, join(inside, 'a.txt')), undefined);
+  assert.equal(await ask(checkout, inside, join(l.checkout, 'README')), undefined);
+});
+
+test('SF-336 Fix 2: a worktree root spelled inside the state directory through a link to a folder elsewhere is denied by its real path, a worktree made later included; a state directory inside the own worktree stays out of the file tools\' reach', async () => {
+  const l = await layout('denials-root-link-in-state');
+  const read = (denials: Awaited<ReturnType<typeof pathDenials>>, own: string, path: string): Promise<string | undefined> => guard(denials, own, 'Read', { file_path: path });
+  // <state>/wt, a link to <root>/ext-worktrees.
+  const external = join(l.root, 'ext-worktrees');
+  const link = join(l.state, 'wt');
+  await mkdir(join(external, 'app', 'A-1'), { recursive: true });
+  await symlink(external, link);
+  const own = join(link, 'app', 'A-1');
+  await writeFile(join(own, 'a.txt'), 'own\n');
+  const linked = await pathDenials({ ...scope(l, 'job'), worktree: own, worktreeRoot: link });
+  const later = join(external, 'app', 'A-2', 'x');
+  await mkdir(dirname(later), { recursive: true });
+  await writeFile(later, 'later\n');
+  // The Bash sandbox: the external root denied for reading (it holds the own worktree), the own worktree read back by both spellings.
+  const filesystem = withSandboxDenials(sandboxSettings({})!, linked.sandbox)!.filesystem!;
+  assert.ok(filesystem.denyRead!.includes(external) && filesystem.denyRead!.includes(l.state), filesystem.denyRead!.join(', '));
+  assert.ok(!linked.sandbox.denyWrite.includes(external) && !linked.tools.some((rule) => rule.includes(absoluteRule(external))), linked.tools.join(', '));
+  assert.deepEqual([...linked.sandbox.allowRead!].sort(), [own, join(external, 'app', 'A-1')].sort());
+  // The file tools: the later worktree refused by its real path and through the link; the own worktree read by both.
+  for (const path of [later, join(link, 'app', 'A-2', 'x')]) {
+    assert.equal(await read(linked, own, path), `${FILE_GUARD} refuses this Read: ${path} is ${STATE_REFUSAL}.`);
+  }
+  assert.equal(await read(linked, own, join(own, 'a.txt')), undefined);
+  assert.equal(await read(linked, own, join(external, 'app', 'A-1', 'a.txt')), undefined);
+  // A state directory inside the own worktree, the worktree root elsewhere: its files refused to
+  // the read and the write tools, a search of the worktree refused (it holds the state directory);
+  // the rest of the worktree read and written.
+  const worktrees = join(l.root, 'worktrees-r1');
+  const mine = join(worktrees, 'app', 'A-1');
+  const state = join(mine, '.sf-state');
+  const token = join(state, 'dashboard-token');
+  await mkdir(state, { recursive: true });
+  await writeFile(token, 'token\n');
+  await writeFile(join(mine, 'a.txt'), 'own\n');
+  const nested = await pathDenials({ ...scope(l, 'job'), worktree: mine, stateDir: state, worktreeRoot: worktrees });
+  assert.ok(nested.sandbox.denyRead.includes(state) && nested.sandbox.denyWrite.includes(state));
+  assert.equal(await read(nested, mine, token), `${FILE_GUARD} refuses this Read: ${token} is ${STATE_REFUSAL}.`);
+  assert.equal(await guard(nested, mine, 'Write', { file_path: token, content: 'x' }), `${FILE_GUARD} refuses this Write: ${token} is ${STATE_REFUSAL}.`);
+  assert.equal(await guard(nested, mine, 'Edit', { file_path: token, old_string: 'token', new_string: 'x' }), `${FILE_GUARD} refuses this Edit: ${token} is ${STATE_REFUSAL}.`);
+  assert.ok((await guard(nested, mine, 'Grep', { pattern: 'token', path: mine }))?.includes(`holding ${state}`));
+  assert.equal(await read(nested, mine, join(mine, 'a.txt')), undefined);
+  assert.equal(await guard(nested, mine, 'Write', { file_path: join(mine, 'b.txt'), content: 'x' }), undefined);
 });
 
 test('real paths: a credential reached through a link is denied by both spellings; a dangling link is left out', async () => {
@@ -251,9 +368,10 @@ test('the Implementer session: every query gets the prompt\'s deny list plus the
       assert.deepEqual(deny, [...DENIED_TOOLS, ...denials.tools]);
       const settings = JSON.parse(entry.argv[entry.argv.indexOf('--settings') + 1]!) as { sandbox: typeof sandbox };
       // SF-123: with the session environment's credentials, if any, hidden from sandboxed commands.
-      // The host's temporary roots denied (here only the layout's tmp, which holds no kept path).
+      // The host's temporary roots denied (here only the layout's tmp, which holds no kept path); the
+      // own worktree read and written back from the state directory, denied whole (SF-336).
       assert.deepEqual(denials.claudeTmp, { denyRead: [l.tmp], allowRead: [], allowWrite: [] });
-      const filesystem = { disabled: false, denyRead: [...denials.sandbox.denyRead, l.tmp], denyWrite: denials.sandbox.denyWrite, allowRead: [], allowWrite: [] };
+      const filesystem = { disabled: false, denyRead: [...denials.sandbox.denyRead, l.tmp], denyWrite: denials.sandbox.denyWrite, allowRead: [l.own], allowWrite: [l.own] };
       assert.deepEqual(settings.sandbox, withSandboxEnvDenials({ ...sandbox, filesystem }, sessionEnvironment()));
     }
 
@@ -702,10 +820,11 @@ test('the home directory (SF-123): a job\'s sandboxed commands read nothing in t
   // A specific denial inside a kept path stays: Git's second credential store in ~/.config/git.
   assert.ok(denials.sandbox.denyRead.includes(at('.config', 'git', 'credentials')) && denials.tools.includes(`Read(${absoluteRule(at('.config', 'git', 'credentials'))})`));
   assert.ok(denials.sandbox.denyRead.includes(at('.config', 'gh')) && !denials.sandbox.denyRead.includes(at('.config', 'git')));
-  // No allowRead anywhere, so nothing re-opens a denial inside a kept path.
-  assert.deepEqual(Object.keys(denials.sandbox).sort(), ['denyRead', 'denyWrite']);
+  // No allowRead but the own worktree's, read back from the state directory (SF-336), so nothing
+  // re-opens a denial inside another kept path.
+  assert.deepEqual(Object.keys(denials.sandbox).sort(), ['allowRead', 'allowWrite', 'denyRead', 'denyWrite']);
   const merged = withSandboxDenials(sandboxSettings({}), denials.sandbox)!;
-  assert.equal(merged.filesystem!.allowRead, undefined);
+  assert.deepEqual(merged.filesystem!.allowRead, [l.own]);
   // A Task check: the specific denials only.
   const check = await pathDenials(homeScope(l, 'task_check'));
   assert.ok(!check.sandbox.denyRead.includes(at('.kube')) && check.sandbox.denyRead.includes(at('.ssh')));
@@ -717,8 +836,9 @@ test('.env files (SF-123): the worktree\'s and the checkout\'s .env files (untra
   for (const path of [join(l.homeCheckout, '.env'), join(l.homeCheckout, 'config', '.env.production'), join(l.own, '.env')]) {
     assert.ok(denials.sandbox.denyRead.includes(path), `${path} readable`);
     assert.ok(denials.tools.includes(`Read(${absoluteRule(path)})`), `${path} readable by the Read tool`);
-    // Nothing outside denyRead holds it: no allowRead, and no kept path re-allows (kept paths only steer the home denials).
-    assert.ok(!(withSandboxDenials(sandboxSettings({}), denials.sandbox)!.filesystem!.allowRead ?? []).length);
+    // Nothing outside denyRead holds it: no allowRead but the own worktree's (SF-336), inside which
+    // the deeper denial wins, and no kept path re-allows (kept paths only steer the home denials).
+    assert.deepEqual(withSandboxDenials(sandboxSettings({}), denials.sandbox)!.filesystem!.allowRead, [l.own]);
   }
   assert.ok(!denials.sandbox.denyRead.includes(join(l.homeCheckout, '.env.example')));
   assert.ok(!denials.tools.some((rule) => rule.includes('.env.example')));
@@ -1114,4 +1234,332 @@ test('gateWrapperFor (SF-125): the wrapper of pathDenials(scope): every denyRead
   const args = await gateWrapperFor(scope(l, 'job'), options);
   assert.deepEqual(args, gateWrapper(await pathDenials(scope(l, 'job')), options));
   assert.deepEqual(args.slice(-6), ['--bind', join(l.home, '.codex'), join(l.home, '.codex'), '--bind', join(l.state, 'jobs', 'app', 'A-1'), join(l.state, 'jobs', 'app', 'A-1')]);
+});
+
+// SF-336: a factory outside /tmp (the wrappers' private /tmp would hide it all), whose job
+// product-frontend/ABC-1 has its worktree (a.txt, a .env) in the state directory's worktree root,
+// with the dashboard token and the job's iteration folder in the state directory; the denials built
+// for it; then, after them, another workspace's worktree and another ticket's of the own workspace,
+// each with a file x.
+interface Later {
+  root: string;
+  home: string;
+  state: string;
+  own: string;
+  later: string[];
+  iterationDir: string;
+  codexHome: string;
+  denials: PathDenials;
+}
+
+async function laterLayout(): Promise<Later> {
+  const root = await realpath(await mkdtemp(join(dirname(fileURLToPath(import.meta.url)), '.sf336-')));
+  const at = (...parts: string[]): string => join(root, ...parts);
+  const worktrees = at('state', 'worktrees');
+  const own = join(worktrees, 'product-frontend', 'ABC-1');
+  const iterationDir = at('state', 'jobs', 'product-frontend', 'ABC-1', 'iterations', '001');
+  for (const dir of [own, iterationDir, at('checkout'), at('config'), at('home', '.claude'), at('codex-home')]) {
+    await mkdir(dir, { recursive: true });
+  }
+  await writeFile(join(own, 'a.txt'), 'own\n');
+  await writeFile(join(own, '.env'), 'SECRET=1\n');
+  await writeFile(at('state', 'dashboard-token'), 'old-token\n');
+  await saveRegistry({ workspaces: { 'product-frontend': { read_checkout: at('checkout') } } }, at('config'));
+  await prepareClaudeState(at('home', '.claude'), at('home', '.claude.json'));
+  const denials = await pathDenials({
+    session: 'job', workspace: 'product-frontend', checkout: at('checkout'), worktree: own, stateDir: at('state'), worktreeRoot: worktrees, configDir: at('config'),
+    env: { HOME: at('home'), SF_CONFIG_DIR: at('config'), SF_ENV_FILE: at('none.env') }, systemRoot: at('sys'),
+  });
+  const later = [join(worktrees, 'other-ws', 'ABC-2', 'x'), join(worktrees, 'product-frontend', 'ABC-3', 'x')];
+  for (const path of later) {
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, 'later\n');
+  }
+  return { root, home: at('home'), state: at('state'), own, later, iterationDir, codexHome: at('codex-home'), denials };
+}
+
+// A shell script that prints <name>:ok or <name>:refused for each check, a command that succeeds or fails.
+const probes = (checks: Record<string, string>): string =>
+  Object.entries(checks).map(([name, command]) => `if ${command} >/dev/null 2>&1; then echo ${name}:ok; else echo ${name}:refused; fi`).join('\n');
+
+// What a session's commands try in the SF-336 layout: the later worktrees' files, the own worktree
+// (read, and written when write), its .env and the dashboard token, each by its content.
+const laterChecks = (l: Later, write: boolean): Record<string, string> => ({
+  otherWorkspace: `grep -q later '${l.later[0]}'`,
+  otherTicket: `grep -q later '${l.later[1]}'`,
+  ownRead: `grep -q own '${join(l.own, 'a.txt')}'`,
+  ...(write ? { ownWrite: `echo x > '${join(l.own, 'written.txt')}'` } : {}),
+  env: `grep -q SECRET '${join(l.own, '.env')}'`,
+  token: `grep -q token '${join(l.state, 'dashboard-token')}'`,
+});
+
+// What laterChecks prints in a sandbox that holds: only the own worktree's file read (and written).
+const laterExpected = (write: boolean): string[] => [
+  'otherWorkspace:refused', 'otherTicket:refused', 'ownRead:ok', ...(write ? ['ownWrite:ok'] : []), 'env:refused', 'token:refused',
+];
+
+// The Implementer's wrapper of the layout (/bin/sh standing for Claude Code), with a session tmp of its own.
+async function laterWrapperPaths(l: Pick<Later, 'own' | 'home'>): Promise<WrapperPaths> {
+  const sessionTmp = await realpath(await mkdtemp(join(tmpdir(), 'sf-claude-336-')));
+  const claudeDir = join(l.home, '.claude');
+  return { worktree: l.own, sessionTmp, home: l.home, claudeDir, globalConfig: join(l.home, '.claude.json'), skills: [], executable: '/bin/sh' };
+}
+
+// Runs a command to its end; its exit code and output.
+function ran(child: ReturnType<typeof spawn>): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    let stdout = '';
+    let stderr = '';
+    child.stdout!.on('data', (chunk: Buffer) => (stdout += chunk.toString('utf8')));
+    child.stderr!.on('data', (chunk: Buffer) => (stderr += chunk.toString('utf8')));
+    child.once('error', (error) => resolve({ code: null, stdout, stderr: `${stderr}${error.message}` }));
+    child.once('close', (code) => resolve({ code, stdout, stderr }));
+  });
+}
+
+test('SF-336: worktrees made after the denials were built are denied to the Bash sandbox (the state directory whole, only the own worktree read back) and refused to the file tools with the new reason; Read and Edit in the own worktree pass', async () => {
+  const l = await laterLayout();
+  try {
+    const filesystem = withSandboxDenials(sandboxSettings({}), l.denials.sandbox, l.denials.claudeTmp)!.filesystem!;
+    for (const path of l.later) {
+      assert.ok(filesystem.denyRead!.some((denied) => within(path, denied)), `${path} readable: ${filesystem.denyRead!.join(' ')}`);
+      assert.ok(!filesystem.allowRead!.some((allowed) => within(path, allowed)), `${path} read back: ${filesystem.allowRead!.join(' ')}`);
+      assert.ok(!filesystem.allowWrite!.some((allowed) => within(path, allowed)), `${path} written: ${filesystem.allowWrite!.join(' ')}`);
+    }
+    assert.ok(filesystem.allowRead!.includes(l.own) && filesystem.allowWrite!.includes(l.own));
+    assert.ok(filesystem.denyRead!.includes(join(l.own, '.env')));
+    const ask = (tool: string, input: unknown): Promise<string | undefined> => guard(l.denials, l.own, tool, input);
+    assert.equal(await ask('Read', { file_path: l.later[0] }), `${FILE_GUARD} refuses this Read: ${l.later[0]} is ${STATE_REFUSAL}.`);
+    assert.equal(await ask('Read', { file_path: l.later[1] }), `${FILE_GUARD} refuses this Read: ${l.later[1]} is ${STATE_REFUSAL}.`);
+    assert.ok((await ask('Grep', { pattern: 'later', path: dirname(l.later[1]!) }))?.includes(STATE_REFUSAL));
+    assert.ok((await ask('Glob', { pattern: '*/x', path: dirname(l.own) }))?.includes(STATE_REFUSAL));
+    assert.equal(await ask('Read', { file_path: join(l.own, 'a.txt') }), undefined);
+    assert.equal(await ask('Edit', { file_path: join(l.own, 'a.txt'), old_string: 'own', new_string: 'own' }), undefined);
+    assert.equal(await ask('Grep', { pattern: 'own', path: l.own }), undefined);
+  } finally {
+    await rm(l.root, { recursive: true, force: true });
+  }
+});
+
+test('SF-336: under the real bwrap, the Implementer\'s wrapper, the gate\'s and a test run hide the worktrees made after the denials were built, the own worktree\'s .env and the state files; the own worktree stays readable (and writable but in the gate)', { skip: REAL_BWRAP !== undefined && bubblewrapStarts() ? false : BWRAP_CANNOT_START }, async () => {
+  const l = await laterLayout();
+  const paths = await laterWrapperPaths(l);
+  try {
+    const implementer = await ran(spawn(REAL_BWRAP!, [...implementerWrapper(l.denials.sandbox, paths), '--chdir', l.own, '--', '/bin/sh', '-c', probes(laterChecks(l, true))], { stdio: ['ignore', 'pipe', 'pipe'] }));
+    assert.equal(implementer.code, 0, implementer.stderr);
+    assert.deepEqual(implementer.stdout.trim().split('\n'), laterExpected(true), 'the Implementer');
+    const wrapper = gateWrapper(l.denials, { worktree: l.own, codexPath: process.execPath, codexHome: l.codexHome, iterationDir: l.iterationDir, images: [], tmp: tmpdir() });
+    const gate = await ran(spawnSeccomped(REAL_BWRAP!, wrapper, ['/bin/sh', '-c', probes(laterChecks(l, false))], { env: gateEnvironment(), stdio: ['ignore', 'pipe', 'pipe'] }));
+    assert.equal(gate.code, 0, gate.stderr);
+    assert.deepEqual(gate.stdout.trim().split('\n'), laterExpected(false), 'the gate');
+    const result = await runTestCommand({
+      command: probes(laterChecks(l, true)), cwd: l.own, hidden: l.denials.sandbox.denyRead, timeoutMs: 60_000, signal: new AbortController().signal,
+      env: { PATH: [dirname(REAL_BWRAP!), '/usr/bin', '/bin'].join(delimiter), HOME: l.home },
+    });
+    const record = (result as { record: TestsRecord }).record;
+    assert.equal(record.outcome, 'passed', record.output);
+    assert.deepEqual(record.output.trim().split('\n'), laterExpected(true), 'the test run');
+  } finally {
+    await rm(paths.sessionTmp, { recursive: true, force: true });
+    await rm(l.root, { recursive: true, force: true });
+  }
+});
+
+test('SF-336: a state file the host renames over while the Implementer\'s wrapper runs stays unreadable inside it', { skip: REAL_BWRAP !== undefined && bubblewrapStarts() ? false : BWRAP_CANNOT_START }, async () => {
+  const l = await laterLayout();
+  const paths = await laterWrapperPaths(l);
+  const token = join(l.state, 'dashboard-token');
+  const [ready, go] = [join(l.own, 'ready'), join(l.own, 'go')];
+  try {
+    // Inside: says it runs, waits for the host's rename, then reads the token.
+    const script = `: > '${ready}'; i=0; while [ ! -e '${go}' ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done; if grep -q new-token '${token}' 2>/dev/null; then echo token:ok; else echo token:refused; fi`;
+    const child = spawn(REAL_BWRAP!, [...implementerWrapper(l.denials.sandbox, paths), '--chdir', l.own, '--', '/bin/sh', '-c', script], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const done = ran(child);
+    for (const deadline = Date.now() + 20_000; !existsSync(ready); await new Promise((resolve) => setTimeout(resolve, 50))) {
+      assert.ok(Date.now() < deadline && child.exitCode === null, `the wrapped command did not start: ${child.exitCode}`);
+    }
+    // The host replaces the token by rename, as a rotation does.
+    await writeFile(`${token}.new`, 'new-token\n');
+    await rename(`${token}.new`, token);
+    await writeFile(go, '');
+    const outcome = await done;
+    assert.equal(outcome.code, 0, outcome.stderr);
+    assert.equal(outcome.stdout.trim(), 'token:refused');
+  } finally {
+    await rm(paths.sessionTmp, { recursive: true, force: true });
+    await rm(l.root, { recursive: true, force: true });
+  }
+});
+
+// SF-336: a state directory inside the own worktree (the worktree root elsewhere), outside /tmp, with
+// the dashboard token, the MCP token, an sf.sock stand-in and the job's iteration folder; the
+// denials built for it.
+interface Nested {
+  root: string;
+  home: string;
+  own: string;
+  state: string;
+  iterationDir: string;
+  codexHome: string;
+  denials: PathDenials;
+}
+
+const NESTED_STATE_FILES = ['dashboard-token', 'mcp-token', 'sf.sock'];
+
+async function nestedLayout(): Promise<Nested> {
+  const root = await realpath(await mkdtemp(join(dirname(fileURLToPath(import.meta.url)), '.sf336-nested-')));
+  const at = (...parts: string[]): string => join(root, ...parts);
+  const worktrees = at('worktrees');
+  const own = join(worktrees, 'product-frontend', 'ABC-1');
+  const state = join(own, '.sf-state');
+  const iterationDir = join(state, 'jobs', 'product-frontend', 'ABC-1', 'iterations', '001');
+  for (const dir of [own, iterationDir, at('checkout'), at('config'), at('home', '.claude'), at('codex-home')]) {
+    await mkdir(dir, { recursive: true });
+  }
+  await writeFile(join(own, 'a.txt'), 'own\n');
+  for (const name of NESTED_STATE_FILES) {
+    await writeFile(join(state, name), 'token\n');
+  }
+  await saveRegistry({ workspaces: { 'product-frontend': { read_checkout: at('checkout') } } }, at('config'));
+  await prepareClaudeState(at('home', '.claude'), at('home', '.claude.json'));
+  const denials = await pathDenials({
+    session: 'job', workspace: 'product-frontend', checkout: at('checkout'), worktree: own, stateDir: state, worktreeRoot: worktrees, configDir: at('config'),
+    env: { HOME: at('home'), SF_CONFIG_DIR: at('config'), SF_ENV_FILE: at('none.env') }, systemRoot: at('sys'),
+  });
+  return { root, home: at('home'), own, state, iterationDir, codexHome: at('codex-home'), denials };
+}
+
+// What a session's commands try in the nested layout: the own worktree read (and written when
+// write), each state file by its content; and what a sandbox that holds prints for them.
+const nestedChecks = (l: Nested, write: boolean): Record<string, string> => ({
+  ownRead: `grep -q own '${join(l.own, 'a.txt')}'`,
+  ...(write ? { ownWrite: `echo x > '${join(l.own, 'written.txt')}'` } : {}),
+  ...Object.fromEntries(NESTED_STATE_FILES.map((name) => [name.replace(/[^a-z]/g, ''), `grep -q token '${join(l.state, name)}'`])),
+});
+const nestedExpected = (write: boolean): string[] => ['ownRead:ok', ...(write ? ['ownWrite:ok'] : []), 'dashboardtoken:refused', 'mcptoken:refused', 'sfsock:refused'];
+
+test('SF-336: a state directory inside the own worktree is denied to the Bash sandbox inside the worktree read back, and hidden after the worktree\'s bind in the Implementer\'s wrapper, the gate\'s and a test run', async () => {
+  const l = await nestedLayout();
+  const paths = await laterWrapperPaths(l);
+  try {
+    // The Bash sandbox: the worktree root (which holds the worktree) denied and the worktree read
+    // back; the state directory inside it denied for reading and writing, more specific than the
+    // carve-back, as the worktree's .env files are.
+    const filesystem = withSandboxDenials(sandboxSettings({}), l.denials.sandbox, l.denials.claudeTmp)!.filesystem!;
+    assert.ok(filesystem.denyRead!.includes(dirname(dirname(l.own))) && filesystem.allowRead!.includes(l.own), filesystem.denyRead!.join(' '));
+    assert.ok(filesystem.denyRead!.includes(l.state) && filesystem.denyWrite!.includes(l.state), filesystem.denyRead!.join(' '));
+    assert.ok(!filesystem.allowRead!.some((path) => path !== l.own && within(l.state, path) && within(path, l.own)), filesystem.allowRead!.join(' '));
+    // The file tools: each state file refused, the rest of the worktree read.
+    for (const name of NESTED_STATE_FILES) {
+      const path = join(l.state, name);
+      assert.equal(await guard(l.denials, l.own, 'Read', { file_path: path }), `${FILE_GUARD} refuses this Read: ${path} is ${STATE_REFUSAL}.`);
+    }
+    assert.equal(await guard(l.denials, l.own, 'Read', { file_path: join(l.own, 'a.txt') }), undefined);
+    // The mounts: the state directory's empty tmpfs after the worktree's bind (the later mount wins).
+    const after = (args: string[], bind: string): void => {
+      const line = args.join(' ');
+      assert.ok(line.indexOf(bind) >= 0 && line.lastIndexOf(`--tmpfs ${l.state} `) > line.indexOf(bind), line);
+    };
+    after(implementerWrapper(l.denials.sandbox, paths), `--bind ${l.own} ${l.own}`);
+    const gate = gateWrapper(l.denials, { worktree: l.own, codexPath: process.execPath, codexHome: l.codexHome, iterationDir: l.iterationDir, images: [], tmp: tmpdir() });
+    after(gate, `--ro-bind ${l.own} ${l.own}`);
+    // The gate's iteration folder, inside the state directory, bound read-write after it.
+    assert.ok(gate.join(' ').endsWith(`--bind ${l.iterationDir} ${l.iterationDir}`), gate.join(' '));
+    after(bwrapArgs({ command: 'true', cwd: l.own, hidden: await hiddenMounts(l.denials.sandbox.denyRead, l.own) }), `--bind ${l.own} ${l.own}`);
+  } finally {
+    await rm(paths.sessionTmp, { recursive: true, force: true });
+    await rm(l.root, { recursive: true, force: true });
+  }
+});
+
+test('SF-336: under the real bwrap, a state directory inside the own worktree stays unreadable in the Implementer\'s wrapper, the gate\'s and a test run; the rest of the worktree is read (and written but in the gate)', { skip: REAL_BWRAP !== undefined && bubblewrapStarts() ? false : BWRAP_CANNOT_START }, async () => {
+  const l = await nestedLayout();
+  const paths = await laterWrapperPaths(l);
+  try {
+    const implementer = await ran(spawn(REAL_BWRAP!, [...implementerWrapper(l.denials.sandbox, paths), '--chdir', l.own, '--', '/bin/sh', '-c', probes(nestedChecks(l, true))], { stdio: ['ignore', 'pipe', 'pipe'] }));
+    assert.equal(implementer.code, 0, implementer.stderr);
+    assert.deepEqual(implementer.stdout.trim().split('\n'), nestedExpected(true), 'the Implementer');
+    const wrapper = gateWrapper(l.denials, { worktree: l.own, codexPath: process.execPath, codexHome: l.codexHome, iterationDir: l.iterationDir, images: [], tmp: tmpdir() });
+    const gate = await ran(spawnSeccomped(REAL_BWRAP!, wrapper, ['/bin/sh', '-c', probes(nestedChecks(l, false))], { env: gateEnvironment(), stdio: ['ignore', 'pipe', 'pipe'] }));
+    assert.equal(gate.code, 0, gate.stderr);
+    assert.deepEqual(gate.stdout.trim().split('\n'), nestedExpected(false), 'the gate');
+    const result = await runTestCommand({
+      command: probes(nestedChecks(l, true)), cwd: l.own, hidden: l.denials.sandbox.denyRead, timeoutMs: 60_000, signal: new AbortController().signal,
+      env: { PATH: [dirname(REAL_BWRAP!), '/usr/bin', '/bin'].join(delimiter), HOME: l.home },
+    });
+    const record = (result as { record: TestsRecord }).record;
+    assert.equal(record.outcome, 'passed', record.output);
+    assert.deepEqual(record.output.trim().split('\n'), nestedExpected(true), 'the test run');
+  } finally {
+    await rm(paths.sessionTmp, { recursive: true, force: true });
+    await rm(l.root, { recursive: true, force: true });
+  }
+});
+
+test('SF-336 Fix 5: an external worktree root missing when a Task check starts is made (0700) and denied whole, so its first worktree, made later, stays denied to the tools and Bash; so is a missing state directory', async () => {
+  const l = await layout('denials-root-missing');
+  await prepareTaskChecksDir(taskChecksDir(l.tmp));
+  const worktrees = join(l.root, 'ext', 'worktrees');
+  const state = join(l.root, 'fresh-state');
+  const check = await pathDenials({ ...scope(l, 'task_check'), stateDir: state, worktreeRoot: worktrees });
+  for (const folder of [worktrees, state]) {
+    const info = await lstat(folder);
+    assert.ok(info.isDirectory() && (info.mode & 0o777) === 0o700, `${folder}: ${info.mode.toString(8)}`);
+  }
+  await assertDenied(l, check, [...readWrite(l), state, worktrees], undefined);
+  // The root's first worktree, made after the denials: under the tools' Read rule and Bash's denyRead, nothing reads it back.
+  const later = join(worktrees, 'app', 'A-1', 'x');
+  await mkdir(dirname(later), { recursive: true });
+  await writeFile(later, 'later\n');
+  assert.ok(check.tools.includes(`Read(${absoluteRule(worktrees)}/**)`), check.tools.join(', '));
+  const filesystem = withSandboxDenials(sandboxSettings({}), check.sandbox, check.claudeTmp)!.filesystem!;
+  assert.ok(filesystem.denyRead!.some((path) => within(later, path)) && filesystem.denyWrite!.some((path) => within(later, path)), filesystem.denyRead!.join(' '));
+  assert.ok(!(filesystem.allowRead ?? []).some((path) => within(later, path)), (filesystem.allowRead ?? []).join(' '));
+});
+
+test('SF-336 Fix 5: a worktree root that cannot be made (a dangling link, a file in its path) stops the session with denied_folder_missing, naming it', async () => {
+  const l = await layout('denials-root-unmakeable');
+  const dangling = join(l.root, 'dangling-root');
+  await symlink(join(l.root, 'nowhere'), dangling);
+  await writeFile(join(l.root, 'a-file'), 'x\n');
+  for (const root of [dangling, join(l.root, 'a-file', 'worktrees')]) {
+    for (const session of ['task_check', 'job'] as const) {
+      await assert.rejects(pathDenials({ ...scope(l, session), worktreeRoot: root }), (error: unknown) => {
+        assert.ok(error instanceof FactoryError && error.code === DENIED_FOLDER_MISSING && error.message.includes(root), String(error));
+        return true;
+      });
+    }
+  }
+  assert.ok(!existsSync(join(l.root, 'nowhere')));
+});
+
+test('SF-336 Fix 5: under the real bwrap, the Codex gate of a Task check started before its external worktree root existed hides the root\'s first worktree, made later; the check\'s checkout stays readable', { skip: REAL_BWRAP !== undefined && bubblewrapStarts() ? false : BWRAP_CANNOT_START }, async () => {
+  // Outside /tmp: the wrapper's private /tmp would hide it all.
+  const root = await realpath(await mkdtemp(join(dirname(fileURLToPath(import.meta.url)), '.sf336-missing-')));
+  const at = (...parts: string[]): string => join(root, ...parts);
+  const checkout = at('checks', 'check-1', 'repo');
+  const iterationDir = at('checks', 'check-1', 'codex');
+  const worktrees = at('ext', 'worktrees');
+  try {
+    for (const dir of [checkout, iterationDir, at('checkout'), at('config'), at('home'), at('codex-home'), at('state')]) {
+      await mkdir(dir, { recursive: true });
+    }
+    await writeFile(join(checkout, 'a.txt'), 'own\n');
+    await saveRegistry({ workspaces: { app: { read_checkout: at('checkout') } } }, at('config'));
+    // The Codex check's denials (task-check-codex.ts): a job session whose worktree is the check's checkout.
+    const denials = await pathDenials({
+      session: 'job', workspace: 'app', checkout: at('checkout'), worktree: checkout, stateDir: at('state'), worktreeRoot: worktrees, configDir: at('config'),
+      env: { HOME: at('home'), SF_CONFIG_DIR: at('config'), SF_ENV_FILE: at('none.env') }, systemRoot: at('sys'),
+    });
+    const later = join(worktrees, 'app', 'A-1', 'x');
+    await mkdir(dirname(later), { recursive: true });
+    await writeFile(later, 'later\n');
+    const wrapper = gateWrapper(denials, { worktree: checkout, codexPath: process.execPath, codexHome: at('codex-home'), iterationDir, images: [], tmp: tmpdir() });
+    const checks = { ownRead: `grep -q own '${join(checkout, 'a.txt')}'`, later: `grep -q later '${later}'` };
+    const gate = await ran(spawnSeccomped(REAL_BWRAP!, wrapper, ['/bin/sh', '-c', probes(checks)], { env: gateEnvironment(), stdio: ['ignore', 'pipe', 'pipe'] }));
+    assert.equal(gate.code, 0, gate.stderr);
+    assert.deepEqual(gate.stdout.trim().split('\n'), ['ownRead:ok', 'later:refused']);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

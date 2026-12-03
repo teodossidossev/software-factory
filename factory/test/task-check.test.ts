@@ -375,7 +375,9 @@ test('sf check-task: the read-only session in the work checkout, its prompt the 
   assert.equal(option(entry!.argv, 'tools'), 'Read,Grep,Glob');
   // The path denials (SF-100) on top of checkDeniedRules, but the Task checks' parent it runs in.
   const extra = assertPathDenials(entry!.argv, env, entry!.cwd, [...REVIEW_DENIED_TOOLS, ...checkDeniedRules(repo, env.state, env.config)]);
-  assert.ok(extra.includes(`Read(/${join(env.state, 'requests')}/**)`), extra.join(', '));
+  // The state directory whole (SF-336), not its entries.
+  assert.ok(extra.includes(`Read(/${env.state})`) && extra.includes(`Read(/${env.state}/**)`), extra.join(', '));
+  assert.ok(!extra.some((rule) => rule.includes(`${env.state}/`) && !rule.endsWith(`${env.state}/**)`)), extra.join(', '));
   assert.ok(!extra.some((rule) => rule.includes('sf-task-checks-')), extra.join(', '));
   assert.deepEqual(JSON.parse(option(entry!.argv, 'json-schema')!), CHECK_SCHEMA);
   assert.deepEqual([option(entry!.argv, 'max-turns'), option(entry!.argv, 'model'), option(entry!.argv, 'setting-sources')], ['9', 'fake-checker', 'project']);

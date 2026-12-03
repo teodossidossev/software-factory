@@ -131,22 +131,23 @@ export function within(path: string, dir: string): boolean {
   return inside === '' || (inside !== '..' && !inside.startsWith(`..${sep}`) && !isAbsolute(inside));
 }
 
-// The hidden paths as the sandbox mounts them: each by its real path, once, without the paths inside
-// a hidden directory (the empty directory over it already hides them), none that is or holds the
-// worktree; directories marked. A path that is gone is left out.
+// The hidden paths as the sandbox mounts them: each by its real path, once, none that is the
+// worktree, without the paths inside a hidden directory (the empty directory over it already hides
+// them) but those in the worktree when that directory holds it (the worktree is bound back over it,
+// so its .env files are hidden again); directories marked. A path that is gone is left out.
 export async function hiddenMounts(paths: readonly string[], cwd: string): Promise<HiddenMount[]> {
   const found: HiddenMount[] = [];
   for (const path of paths) {
     const real = await realpath(path).catch(() => undefined);
     const info = real === undefined ? undefined : await stat(real).catch(() => undefined);
-    if (real !== undefined && info !== undefined && !found.some((entry) => entry.path === real) && !within(cwd, real)) {
+    if (real !== undefined && info !== undefined && !found.some((entry) => entry.path === real) && real !== cwd) {
       found.push({ path: real, directory: info.isDirectory() });
     }
   }
   found.sort((a, b) => a.path.length - b.path.length);
   const kept: HiddenMount[] = [];
   for (const entry of found) {
-    if (!kept.some((outer) => outer.directory && within(entry.path, outer.path))) {
+    if (!kept.some((outer) => outer.directory && within(entry.path, outer.path) && !(within(cwd, outer.path) && within(entry.path, cwd)))) {
       kept.push(entry);
     }
   }
@@ -161,14 +162,20 @@ const RUNTIME_DIRS = ['/run'];
 
 // The bwrap arguments of a run: the root read-only, a fresh /dev and /proc, a fresh tmpfs at /tmp
 // (the run's private /tmp, in the sandbox's memory: it ends with the sandbox, however the runner
-// ends) and the worktree writable but its .git (a file in a worktree, a folder in a checkout; none
-// in a plain folder), then the runtime directories and the hidden paths over them all (a denied
-// path inside the worktree stays hidden), then the given mounts, then the wrapper, if any, with the
-// start script and the command.
+// ends); an empty tmpfs on each hidden folder that holds the worktree (the state directory, the
+// worktree root), shallowest first; the worktree writable but its .git (a file in a worktree, a
+// folder in a checkout; none in a plain folder); those folders made read-only (--remount-ro leaves
+// the worktree's mounts inside them as they are); then the runtime directories and the other hidden
+// paths over them all, shallowest first (a denied path inside the worktree stays hidden); then the
+// given mounts, then the wrapper, if any, with the start script and the command.
 export function bwrapArgs(options: { command: string; cwd: string; hidden: readonly HiddenMount[]; mounts?: readonly string[] | undefined; wrapper?: readonly string[] | undefined }): string[] {
   const args = ['--die-with-parent', '--unshare-pid', '--unshare-net', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc'];
-  args.push('--tmpfs', '/tmp', '--bind', options.cwd, options.cwd, '--ro-bind-try', join(options.cwd, '.git'), join(options.cwd, '.git'));
-  for (const entry of options.hidden) {
+  const byDepth = (a: HiddenMount, b: HiddenMount): number => a.path.split(sep).length - b.path.split(sep).length;
+  const holders = options.hidden.filter((entry) => entry.directory && entry.path !== options.cwd && within(options.cwd, entry.path)).sort(byDepth);
+  args.push('--tmpfs', '/tmp', ...holders.flatMap((entry) => ['--tmpfs', entry.path]));
+  args.push('--bind', options.cwd, options.cwd, '--ro-bind-try', join(options.cwd, '.git'), join(options.cwd, '.git'));
+  args.push(...holders.flatMap((entry) => ['--remount-ro', entry.path]));
+  for (const entry of options.hidden.filter((each) => !holders.includes(each)).sort(byDepth)) {
     args.push(...(entry.directory ? ['--tmpfs', entry.path, '--remount-ro', entry.path] : ['--ro-bind', '/dev/null', entry.path]));
   }
   args.push(...(options.mounts ?? []), '--chdir', options.cwd);

@@ -16,7 +16,7 @@ import { sandboxSettings } from '../src/config.js';
 import { claudeTmpOf, claudeTmpRule, inTmpRoot, makeSessionTmp, removeSessionTmp, SESSION_TMP_PREFIX, sweepSessionTmps, TMP_REFUSAL, type TmpScope, tmpRoots } from '../src/host-tmp.js';
 import { saveRegistry } from '../src/registry.js';
 import { runReview } from '../src/review.js';
-import { type DenialScope, FILE_GUARD, type PathDenials, pathDenials, prepareTaskChecksDir, taskChecksDir, withSandboxDenials } from '../src/sandbox-denials.js';
+import { absoluteRule, type DenialScope, FILE_GUARD, type PathDenials, pathDenials, prepareTaskChecksDir, STATE_REFUSAL, taskChecksDir, withSandboxDenials } from '../src/sandbox-denials.js';
 import { endSession, type IdleOutcome, ImplementerSession } from '../src/session.js';
 import { guardReason } from '../src/task-check.js';
 import { bwrapArgs, hiddenMounts } from '../src/test-command.js';
@@ -84,16 +84,19 @@ test('a job under the temporary root: the root denied, the worktree, the session
   assert.deepEqual(sorted(denials.claudeTmp.allowWrite), sorted([l.own, l.sessionTmp, join(l.checkout, '.git')]));
   // The more specific denials inside the kept paths stay; the root is not one of them (the gate and
   // the test runs, which use sandbox.denyRead, keep their own empty /tmp).
-  for (const path of [join(l.own, '.env'), l.sibling, join(l.state, 'jobs')]) {
+  // The state directory, which holds the other jobs' worktrees and jobs/, whole (SF-336).
+  for (const path of [join(l.own, '.env'), l.state]) {
     assert.ok(denials.sandbox.denyRead.includes(path), path);
   }
   assert.ok(!denials.sandbox.denyRead.includes(l.tmp));
-  // Merged into a Claude session's sandbox only when given.
+  // Merged into a Claude session's sandbox only when given; the own worktree read back from the
+  // state directory either way (the denials' carve-back).
   const merged = withSandboxDenials(sandboxSettings({}), denials.sandbox, denials.claudeTmp)!.filesystem!;
-  assert.ok(merged.denyRead!.includes(l.tmp) && merged.denyRead!.includes(join(l.own, '.env')) && merged.denyRead!.includes(l.sibling));
+  assert.ok(merged.denyRead!.includes(l.tmp) && merged.denyRead!.includes(join(l.own, '.env')) && merged.denyRead!.includes(l.state));
   assert.deepEqual([sorted(merged.allowRead!), sorted(merged.allowWrite!)], [sorted(denials.claudeTmp.allowRead), sorted(denials.claudeTmp.allowWrite)]);
   const plain = withSandboxDenials(sandboxSettings({}), denials.sandbox)!.filesystem!;
-  assert.ok(!plain.denyRead!.includes(l.tmp) && plain.allowRead === undefined && plain.allowWrite === undefined);
+  assert.ok(!plain.denyRead!.includes(l.tmp));
+  assert.deepEqual([plain.allowRead, plain.allowWrite], [[l.own], [l.own]]);
   // A kept path gone since the denials were built is left out.
   await rm(l.sessionTmp, { recursive: true });
   assert.ok(!withSandboxDenials(sandboxSettings({}), denials.sandbox, denials.claudeTmp)!.filesystem!.allowRead!.includes(l.sessionTmp));
@@ -108,7 +111,7 @@ test('a Task check: its own check folder read and written, not a sibling check\'
   await mkdir(join(sibling, 'repo'), { recursive: true });
   const denials = await pathDenials({ ...scope(l, 'task_check'), checkFolder: own });
   assert.deepEqual(denials.claudeTmp.denyRead, [l.tmp]);
-  assert.deepEqual(sorted(denials.claudeTmp.allowRead), sorted([l.sessionTmp, own, l.checkout, l.state]));
+  assert.deepEqual(sorted(denials.claudeTmp.allowRead), sorted([l.sessionTmp, own, l.checkout]));
   assert.deepEqual(sorted(denials.claudeTmp.allowWrite), sorted([l.sessionTmp, own]));
   for (const path of [sibling, checks]) {
     assert.ok(![...denials.claudeTmp.allowRead, ...denials.claudeTmp.allowWrite].some((allowed) => inTmpRoot(path, [allowed])), path);
@@ -131,7 +134,7 @@ test('nothing kept under the temporary root: the root denied, nothing read back;
 
 // The scope of claudeTmpOf for a layout: a job's (with its worktree) or a Task check's.
 const tmpScope = (l: Layout, session: 'job' | 'task_check'): TmpScope => ({
-  ...(session === 'job' ? { worktree: l.own } : {}), sessionTmp: l.sessionTmp, checkout: l.checkout, stateDir: l.state, tmp: l.tmp, systemRoot: join(l.root, 'sys'),
+  ...(session === 'job' ? { worktree: l.own } : {}), sessionTmp: l.sessionTmp, checkout: l.checkout, tmp: l.tmp, systemRoot: join(l.root, 'sys'),
 });
 
 test('a job whose checkout is under the temporary root: allowRead and allowWrite hold the checkout\'s .git, neither holds the checkout', async () => {
@@ -144,13 +147,31 @@ test('a job whose checkout is under the temporary root: allowRead and allowWrite
   assert.deepEqual(sorted(kept.allowWrite), sorted([l.own, l.sessionTmp, join(l.checkout, '.git')]));
 });
 
-test('a job whose state directory holds its worktree, both under the temporary root: the state directory not read back, the worktree read and written', async () => {
+test('a job whose state directory holds its worktree, both under the temporary root: the state directory not read back, the worktree read and written; a Task check does not read it back either (SF-336)', async () => {
   const l = await layout('host-tmp-state');
   const kept = await claudeTmpOf(tmpScope(l, 'job'));
   assert.ok(!kept.allowRead.includes(l.state), kept.allowRead.join(' '));
   assert.ok(kept.allowRead.includes(l.own) && kept.allowWrite.includes(l.own));
-  // A Task check writes nothing in the state directory: it keeps reading it.
-  assert.ok((await claudeTmpOf(tmpScope(l, 'task_check'))).allowRead.includes(l.state));
+  assert.ok(!(await claudeTmpOf(tmpScope(l, 'task_check'))).allowRead.includes(l.state));
+});
+
+test('the sf smoke layout (SF-336): the state directory and the worktree root both under the temporary root, the root outside the state directory: the state directory is not read back, and the guard refuses a Read of its dashboard-token', async () => {
+  const l = await layout('host-tmp-smoke');
+  const worktrees = join(l.tmp, 'worktrees');
+  const own = join(worktrees, 'app', 'A-1');
+  await mkdir(own, { recursive: true });
+  await writeFile(join(l.state, 'dashboard-token'), 'token\n');
+  await writeFile(join(own, 'a.ts'), 'a\n');
+  const denials = await pathDenials({ ...scope(l, 'job'), worktree: own, worktreeRoot: worktrees });
+  assert.ok(!denials.claudeTmp.allowRead.includes(l.state), denials.claudeTmp.allowRead.join(' '));
+  assert.ok(!denials.claudeTmp.allowRead.some((path) => inTmpRoot(join(l.state, 'dashboard-token'), [path])), denials.claudeTmp.allowRead.join(' '));
+  assert.ok(denials.claudeTmp.allowRead.includes(own));
+  const reason = await guard(denials, own, 'Read', { file_path: join(l.state, 'dashboard-token') });
+  assert.equal(reason, `${FILE_GUARD} refuses this Read: ${join(l.state, 'dashboard-token')} is the factory's state or another job's worktree.`);
+  assert.equal(await guard(denials, own, 'Read', { file_path: join(own, 'a.ts') }), undefined);
+  // The state directory, which does not hold the worktree, denied for reading and writing; the root, which does, for reading.
+  assert.ok(denials.sandbox.denyRead.includes(l.state) && denials.sandbox.denyWrite.includes(l.state));
+  assert.ok(denials.sandbox.denyRead.includes(worktrees) && !denials.sandbox.denyWrite.includes(worktrees));
 });
 
 test('a read-only kept path: left out when it holds a written one by any spelling (a link or its real path), kept beside one', async () => {
@@ -211,7 +232,7 @@ test('a Task check whose checkout is under the temporary root: no .git written, 
   const l = await layout('host-tmp-gitdir-check');
   await mkdir(join(l.checkout, '.git'));
   const kept = await claudeTmpOf(tmpScope(l, 'task_check'));
-  assert.deepEqual(sorted(kept.allowRead), sorted([l.sessionTmp, l.checkout, l.state]));
+  assert.deepEqual(sorted(kept.allowRead), sorted([l.sessionTmp, l.checkout]));
   assert.deepEqual(sorted(kept.allowWrite), [l.sessionTmp]);
   assert.ok(!kept.allowRead.includes(join(l.checkout, '.git')));
 });
@@ -254,10 +275,13 @@ test('the file-tool guard: a read in the temporary root outside the kept paths i
   assert.equal(await ask('Read', { file_path: join(l.sessionTmp, 'out.txt') }), undefined);
   assert.equal(await ask('Read', { file_path: join(l.checkout, 'README.md') }), undefined);
   // The state directory holds the worktree, so the sandbox does not read it back, nor does the guard
-  // keep it; its jobs/ stays denied (a tool rule, which the sandbox's denyRead matches).
-  assert.ok((await ask('Glob', { pattern: '*', path: l.state }))?.includes(TMP_REFUSAL));
-  assert.ok((await ask('Read', { file_path: join(l.state, 'serve.log') }))?.includes(TMP_REFUSAL));
-  assert.ok(denials.tools.includes(`Read(/${join(l.state, 'jobs')}/**)`) && denials.sandbox.denyRead.includes(join(l.state, 'jobs')));
+  // keep it: the guard names it before the temporary root (SF-336); the sandbox denies it whole, for
+  // reading only, with no tool rule.
+  assert.ok((await ask('Glob', { pattern: '*', path: l.state }))?.includes(STATE_REFUSAL));
+  assert.ok((await ask('Read', { file_path: join(l.state, 'serve.log') }))?.includes(STATE_REFUSAL));
+  assert.ok((await ask('Read', { file_path: join(l.sibling, 'x') }))?.includes(STATE_REFUSAL));
+  assert.ok(denials.sandbox.denyRead.includes(l.state) && !denials.sandbox.denyWrite.includes(l.state));
+  assert.ok(!denials.tools.some((rule) => rule.endsWith(`(${absoluteRule(l.state)})`) || rule.endsWith(`(${absoluteRule(l.state)}/**)`)), denials.tools.join(', '));
   assert.match((await ask('Read', { file_path: join(l.home, 'notes', 'n.md') }))!, /is in the home directory, outside the worktree, the checkout and the toolchains\.$/);
 });
 

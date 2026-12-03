@@ -476,7 +476,7 @@ test('sf mr merge after a passing check merges the commit it tested, with one me
     assert.equal((await w.execution.jobs.read('app', 'T-1'))!.mr?.state, 'merged');
     assert.deepEqual(await leftovers(w), []);
     // The run's sandbox is the job's: no network, the check's worktree its only writable folder, the
-    // state directory's jobs hidden, the command last.
+    // state directory hidden, the command last.
     const runs = await bwrapLog(w.env);
     assert.equal(runs.length, 1, JSON.stringify(runs));
     const argv = runs[0]!.argv;
@@ -484,7 +484,11 @@ test('sf mr merge after a passing check merges the commit it tested, with one me
     const chdir = argv[argv.indexOf('--chdir') + 1]!;
     assert.match(chdir, new RegExp(`^${w.worktreeRoot}/app/\\${MERGE_CHECK_PREFIX}T-1-[0-9a-f]{12}$`));
     assert.equal(argv[argv.indexOf('--bind') + 1], chdir);
-    assert.ok(argv.includes(join(w.env.state, 'jobs')), JSON.stringify(argv));
+    // The state directory, which holds the check's worktree, hidden whole (SF-336): an empty tmpfs
+    // before the worktree's bind, made read-only after it.
+    const state = (flag: string): number => argv.findIndex((arg, index) => arg === flag && argv[index + 1] === w.env.state);
+    assert.ok(state('--tmpfs') >= 0 && state('--tmpfs') < argv.indexOf('--bind') && state('--remount-ro') > argv.indexOf('--bind'), JSON.stringify(argv));
+    assert.ok(!argv.includes(join(w.env.state, 'jobs')), JSON.stringify(argv));
   } finally {
     await w.fake.close();
   }

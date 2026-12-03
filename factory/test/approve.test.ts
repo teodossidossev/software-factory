@@ -168,8 +168,10 @@ test('mark_clean: the MR turn writes the MR text only; the factory commits once 
   for (const entry of log) {
     assertPathDenials(entry.argv, env, worktree, DENIED_TOOLS);
   }
-  assert.ok(filesystem.denyRead.includes(join(env.state, 'sf.sock')) && filesystem.denyRead.includes(join(env.state, 'dashboard-token')), filesystem.denyRead.join(', '));
-  assert.ok(!filesystem.denyRead.includes(join(env.state, 'worktrees')), filesystem.denyRead.join(', '));
+  // The state directory whole (SF-336), for reading only since it holds the worktree, which is read back.
+  assert.ok(filesystem.denyRead.includes(env.state) && !filesystem.denyWrite.includes(env.state), filesystem.denyRead.join(', '));
+  assert.ok(filesystem.allowRead.includes(worktree), filesystem.allowRead.join(', '));
+  assert.ok(!filesystem.denyRead.some((path: string) => path.startsWith(`${env.state}/`) && !path.startsWith(`${worktree}/`)), filesystem.denyRead.join(', '));
   assert.ok(log.every((entry) => !entry.argv.some((arg) => arg === '--model' || arg.startsWith('--model='))));
   // pushed is terminal: approve again is refused; the checkout stayed on main throughout.
   assert.equal((await approve(env, 'T-1')).code, 1);

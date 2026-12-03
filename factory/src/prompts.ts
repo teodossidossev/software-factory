@@ -11,12 +11,17 @@ import { SKILL_BLOCKS_LINE } from './skills.js';
 import type { CheckFinding } from './task-check.js';
 import { TASK_DIR } from './task-file.js';
 
+// The tests line of FACTORY_PROMPT_RULES, and the one that replaces it when the workspace has a test
+// command: the factory then runs the whole suite itself at Clean, so the Implementer does not.
+const OWN_SUITE_TESTS_LINE = "- While working, run the tests of the files you change; run the repository's full test suite once, before the report.";
+const FACTORY_SUITE_TESTS_LINE = "- While working, run the tests of the files you change and of the code that calls them; do not run the repository's whole test suite: the factory runs it itself once the reviews are clean.";
+
 export const FACTORY_PROMPT_RULES = `Rules from the Software Factory:
 - Do not commit, stage, stash, push or switch branches; the factory handles Git after review.
 - Do not edit .software-factory/<ticket>.md; the Context owner owns it.
 - Write your own changes to files with Edit and Write only, never through an inline script, \`sed -i\` or a shell redirection: the factory checks every Edit and Write. Running the repository's own tools (formatter, code generator, package manager) is fine.
 - At the start of every turn, write the turn's steps as a checklist in .software-factory/<ticket>.steps.md: 3 to 12 lines \`- [ ] step\` (in a Fix turn, the fixes). Tick a step \`- [x]\` as soon as it is done, and keep the file current.
-- While working, run the tests of the files you change; run the repository's full test suite once, before the report.
+${OWN_SUITE_TESTS_LINE}
 - Run every command in the foreground and wait for it; give a long one a timeout (up to 60 minutes). Never run a command in the background or a loop that waits for a file.
 - End your turn with a report in this form, as your last message:
   # Report: <ticket>, iteration <N>
@@ -35,9 +40,12 @@ export function imagesLine(dir: string, names: readonly string[]): string {
 // first: the command or the user's message; iteration: the number of the iteration to be published.
 // images: the job's images, dir the absolute path of their folder in the worktree; with
 // any, one line names them before the rules. base: the job's base commit, null when it has none.
-export function factoryPrompt(first: string, ticket: string, iteration: number, images?: { dir: string; names: string[] }, base: string | null = null): string {
+// testCommand: the job's workspace has a test command; the tests line then leaves the whole suite to
+// the factory.
+export function factoryPrompt(first: string, ticket: string, iteration: number, images?: { dir: string; names: string[] }, base: string | null = null, testCommand = false): string {
   const line = images !== undefined && images.names.length > 0 ? `${imagesLine(images.dir, images.names)}\n\n` : '';
-  const rules = FACTORY_PROMPT_RULES.replaceAll('<ticket>', ticket).replace('<N>', String(iteration)).replace('<base>', base ?? 'the commit your branch started from');
+  const block = testCommand ? FACTORY_PROMPT_RULES.replace(OWN_SUITE_TESTS_LINE, FACTORY_SUITE_TESTS_LINE) : FACTORY_PROMPT_RULES;
+  const rules = block.replaceAll('<ticket>', ticket).replace('<N>', String(iteration)).replace('<base>', base ?? 'the commit your branch started from');
   return `${first}\n\n${line}${rules}`;
 }
 

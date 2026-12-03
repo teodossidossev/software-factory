@@ -5,14 +5,16 @@
 // job (tests_failed) and Accept prepares the MR; Retry after tests_unavailable runs the command
 // again; a check answers while a slow run is under way, and Abort during the run leaves no process; a
 // timeout is a failure, also in the real bubblewrap under the job's path denials (SF-152); a
-// workspace without the key prepares today's MR text. The rest of the real sandbox is
+// workspace without the key prepares today's MR text; with the key both reviewers are told that the
+// factory runs the whole suite (SF-346), without it neither is. The rest of the real sandbox is
 // test/test-command.test.ts's.
 import assert from 'node:assert/strict';
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { saveRegistry } from '../src/registry.js';
-import { BWRAP_CANNOT_START, bubblewrapStarts, bwrapLog, call, type Env, git, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, stop, waitFor } from './support/harness.js';
+import { CLAUDE_CLEAN, GATE_CLEAN, gateEnv } from './support/gate.js';
+import { BWRAP_CANNOT_START, bubblewrapStarts, bwrapLog, call, codexLog, codexScript, type Env, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, waitFor } from './support/harness.js';
 
 const TITLE = 'feat(T-1): Change the README';
 
@@ -48,7 +50,7 @@ async function events(env: Env): Promise<Array<Record<string, any>>> {
 
 // The tests line of the Implementer's rules without a test command, and with one (SF-345).
 const OWN_SUITE_LINE = "- While working, run the tests of the files you change; run the repository's full test suite once, before the report.";
-const FACTORY_SUITE_LINE = "- While working, run the tests of the files you change and of the code that calls them; do not run the repository's whole test suite: the factory runs it itself once the reviews are clean.";
+const FACTORY_SUITE_LINE = "- While working, run the tests of the files you change and of the code that calls them; do not run the repository's whole test suite, even where a recurring check or the Task's Acceptance names it: the factory runs it itself once the reviews are clean, and a failure comes back to you as a Tests Fix.";
 
 // The prompts the factory sent the Implementer, in order.
 async function prompts(env: Env): Promise<string[]> {
@@ -275,5 +277,39 @@ test('a workspace without test_command prepares the MR as before: no run, no rec
     assert.ok(!first!.includes(FACTORY_SUITE_LINE), first);
   } finally {
     await stop(served);
+  }
+});
+
+// The reviewers' claims line and, with a test command, the line after it (SF-346).
+const CLAIMS_LINE = '- Verify the claims of the Report against the files. Do not trust them.';
+const SUITE_REVIEW_LINE = "- The factory runs the workspace's test command itself once the reviews are clean, and a failure comes back to the Implementer as a Tests Fix: a Report without a run of the whole suite is expected, and is not a finding.";
+
+// The Claude review's and the Codex gate's prompts of a job that both reviewers find clean, in a workspace with command (or none).
+async function reviewerPrompts(name: string, command: string | undefined): Promise<string[]> {
+  const { env } = await testsEnv(name, command, gateEnv());
+  await script(env, [{ write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { '.software-factory/T-1.mr.md': mrText() }, text: 'prepared' }]);
+  await reviewScript(env, [{ output: CLAUDE_CLEAN }]);
+  await codexScript(env, [{ output: GATE_CLEAN }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'ready_for_human_review', 1);
+    const prompts = [...(await reviewLog(env)), ...(await codexLog(env))].map((entry) => entry.prompt);
+    assert.equal(prompts.length, 2);
+    return prompts;
+  } finally {
+    await stop(served);
+  }
+}
+
+test('with a test command the Claude review\'s and the Codex gate\'s prompts each hold the whole-suite line once, right after the claims line; without one neither holds it', async () => {
+  for (const prompt of await reviewerPrompts('tests-reviewers', 'exit 0')) {
+    const lines = prompt.split('\n');
+    assert.equal(lines.filter((line) => line === SUITE_REVIEW_LINE).length, 1, prompt);
+    assert.equal(lines[lines.indexOf(CLAIMS_LINE) + 1], SUITE_REVIEW_LINE);
+  }
+  for (const prompt of await reviewerPrompts('tests-reviewers-none', undefined)) {
+    assert.ok(prompt.split('\n').includes(CLAIMS_LINE), prompt);
+    assert.ok(!prompt.includes(SUITE_REVIEW_LINE), prompt);
   }
 });

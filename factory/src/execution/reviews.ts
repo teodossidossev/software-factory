@@ -459,14 +459,14 @@ export class ReviewsPart {
     return task;
   }
 
-  // The material of a review of the job's last iteration, the factory's copy of the Task file, and the skills of role by its list the job's start recorded.
+  // The material of a review of the job's last iteration, the factory's copy of the Task file, and the skills of role by its list the job's start recorded; testCommand: the workspace has a test command as the registry holds it now (one that cannot be resolved has none: no workspace is in hand).
   async #reviewInput(job: Job, worktree: string, role: 'claude_review' | 'codex_gate'): Promise<ReviewInput & { recorded: RecordedSkills }> {
     const { workspace: name, ticket, iteration } = job;
     const [{ report, patch }, meta] = await Promise.all([this.#store.jobs.readIteration(name, ticket, iteration), this.#store.jobs.readMeta(name, ticket, iteration)]);
     return {
       ticket, iteration, report, patch, patchTruncated: meta.patch_truncated, files: meta.files, handbook: this.#settings.handbook,
       task: await this.#reviewTask(job), ledger: await this.#store.jobs.readLedger(name, ticket),
-      rules: await readJobRules(this.#store.jobs.dir(name, ticket)),
+      rules: await readJobRules(this.#store.jobs.dir(name, ticket)), testCommand: (await this.#settings.resolve(name).catch(() => undefined))?.testCommand !== undefined,
       // The workspace's decision documents as they are in the job's worktree.
       decision_docs: await workspaceDecisionDocs(name, worktree),
       // Every message sent up to and including the reviewed iteration.

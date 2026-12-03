@@ -13,7 +13,7 @@ test('factoryPrompt puts the prompt first, then a blank line and the rules with 
   // Without a test command (the default) the tests line asks for one full suite run before the report.
   assert.match(prompt, /^- Do not edit \.software-factory\/PROJ-1\.md; the Context owner owns it\.\n- Write your own changes to files with Edit and Write only, never through an inline script, `sed -i` or a shell redirection: the factory checks every Edit and Write\. Running the repository's own tools \(formatter, code generator, package manager\) is fine\.\n- At the start of every turn, write the turn's steps as a checklist in \.software-factory\/PROJ-1\.steps\.md: [^\n]+\n- While working, run the tests of the files you change; run the repository's full test suite once, before the report\.\n- Run every command in the foreground and wait for it; give a long one a timeout \(up to 60 minutes\)\. Never run a command in the background or a loop that waits for a file\.\n- End your turn with a report/m);
   // With one, the same block holds the factory-suite line in its place.
-  assert.match(factoryPrompt('/implement .software-factory/PROJ-1.md Fix 2', 'PROJ-1', 3, undefined, null, true), /\.steps\.md: [^\n]+\n- While working, run the tests of the files you change and of the code that calls them; do not run the repository's whole test suite: the factory runs it itself once the reviews are clean\.\n- Run every command in the foreground/m);
+  assert.match(factoryPrompt('/implement .software-factory/PROJ-1.md Fix 2', 'PROJ-1', 3, undefined, null, true), /\.steps\.md: [^\n]+\n- While working, run the tests of the files you change and of the code that calls them; do not run the repository's whole test suite, even where a recurring check or the Task's Acceptance names it: the factory runs it itself once the reviews are clean, and a failure comes back to you as a Tests Fix\.\n- Run every command in the foreground/m);
   assert.match(prompt, /^ {2}# Report: PROJ-1, iteration 3$/m);
   assert.match(prompt, /^ {2}## Fix N items \(only when answering/m);
   assert.doesNotMatch(prompt, /<ticket>|<N>|<base>/);
@@ -21,7 +21,7 @@ test('factoryPrompt puts the prompt first, then a blank line and the rules with 
 
 test('factoryPrompt\'s tests line (SF-345): with a test command the Implementer runs the tests of its files and their callers and leaves the whole suite to the factory; without one the line stays word for word', () => {
   const oldLine = "- While working, run the tests of the files you change; run the repository's full test suite once, before the report.";
-  const newLine = "- While working, run the tests of the files you change and of the code that calls them; do not run the repository's whole test suite: the factory runs it itself once the reviews are clean.";
+  const newLine = "- While working, run the tests of the files you change and of the code that calls them; do not run the repository's whole test suite, even where a recurring check or the Task's Acceptance names it: the factory runs it itself once the reviews are clean, and a failure comes back to you as a Tests Fix.";
   const lines = (prompt: string): string[] => prompt.split('\n');
   for (const prompt of [factoryPrompt('/implement .software-factory/PROJ-1.md', 'PROJ-1', 1), factoryPrompt('/implement .software-factory/PROJ-1.md', 'PROJ-1', 1, undefined, 'abc', false)]) {
     assert.ok(lines(prompt).includes(oldLine), prompt);

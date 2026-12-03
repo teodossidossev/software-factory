@@ -7,7 +7,8 @@
 // directory whose registry holds the fixture's workspace (the user's registry is never read), and
 // one Chromium. Per test (browserTest): a new state directory with the six jobs, the planned tickets
 // and their history, new fake actions, setup, queue and planner that record each call and answer
-// as the real ones do for the cases tested, a new startDashboard and a new page, all closed after the test.
+// as the real ones do for the cases tested, the daily worklog's real service over the state
+// directory (its runs fail at once), a new startDashboard and a new page, all closed after the test.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -31,6 +32,7 @@ import type { WorkspaceRow, WorkspaceSettings } from '../../src/setup.js';
 import { COMMIT_TYPES, MANUAL_CLAIM, MAX_HEADER_CHARS, MR_REQUIRED_HEADINGS } from '../../src/rules.js';
 import { DRAFT_MARKER, isDraft, taskSha256 } from '../../src/task-file.js';
 import { TicketHistory } from '../../src/ticket-history.js';
+import { Worklog } from '../../src/worklog.js';
 
 // The fixture's one workspace and its tickets.
 export const WS = 'app';
@@ -753,6 +755,9 @@ export interface Fixture {
   queue: FakeQueue;
   digests: FakeDigests;
   planner: FakePlanner;
+  // The daily worklog over the test's state directory (off unless the registry turns it on); a run
+  // never runs a command: it fails at once.
+  worklog: Worklog;
   // Console errors, page errors, failed requests and responses of 400 and more, since the page opened.
   problems: string[];
   // Opens the page at the hash (the board without one) and waits until the stream has delivered
@@ -779,7 +784,8 @@ export function browserTest(name: string, fn: (fx: Fixture) => Promise<void>, op
     const actions = new FakeActions(jobs);
     const digests = new FakeDigests();
     const planner = new FakePlanner();
-    const dashboard = await startDashboard(0, state, jobs, actions.bind(), setup, { queue, digests, planner });
+    const worklog = new Worklog({ stateDir: state, run: async () => ({ ok: false, reason: 'No proposal command runs in the browser tests.', log: '' }) });
+    const dashboard = await startDashboard(0, state, jobs, actions.bind(), setup, { queue, digests, planner, worklog });
     const context = await once.browser.newContext({ viewport: { width: 1400, height: 900 } });
     const page = await context.newPage();
     const url = dashboard.url.href;
@@ -797,7 +803,7 @@ export function browserTest(name: string, fn: (fx: Fixture) => Promise<void>, op
       }
     });
     const fx: Fixture = {
-      page, dashboard, url, state, jobs, actions, setup, queue, digests, planner, problems,
+      page, dashboard, url, state, jobs, actions, setup, queue, digests, planner, worklog, problems,
       async open(hash = '') {
         await page.goto(`${url}${hash === '' ? '' : `#${hash}`}`);
         await page.waitForFunction(() => document.getElementById('health-light')?.dataset.stream === 'live');

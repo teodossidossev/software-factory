@@ -98,8 +98,9 @@ test('dashboard: token, static files with the security headers, 404 and 405 with
     // SF-226: the home and the two main views, home.js, right after routing.js; SF-285: the job page's
     // composer, composer.js, right after job-page.js; the ticket page's planner session, planner.js,
     // right after ticket-page.js; SF-267: the pins' selector, pin-selector.js, right after core.js;
-    // SF-309-4: the job page's last review panel, last-review.js, right after composer.js).
-    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'pin-selector.js', 'job-screens.js', 'job-page.js', 'composer.js', 'last-review.js', 'header.js', 'board.js', 'coordinator.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'skills.js', 'health.js', 'pins.js', 'main.js']);
+    // SF-309-4: the job page's last review panel, last-review.js, right after composer.js; SF-333:
+    // the Worklog page, worklog.js and its day editor worklog-day.js, right after reports.js).
+    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'pin-selector.js', 'job-screens.js', 'job-page.js', 'composer.js', 'last-review.js', 'header.js', 'board.js', 'coordinator.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'skills.js', 'health.js', 'pins.js', 'main.js']);
     // SF-136: every script of DASHBOARD_SCRIPTS is served as JavaScript, each with its own text (its
     // header names it); SF-137: none is longer than 2,500 lines.
     for (const file of DASHBOARD_SCRIPTS) {
@@ -107,7 +108,9 @@ test('dashboard: token, static files with the security headers, 404 and 405 with
       assert.ok(lines <= 2500, `${file}: ${lines} lines`);
     }
     const scripts = DASHBOARD_SCRIPTS.map((file) => [file, 'text/javascript', `// ${file}, `] as const);
-    for (const [path, type, marker] of [['', 'text/html', '<script src="core.js"'], ...scripts, ['app.css', 'text/css', 'prefers-color-scheme'], ['favicon.svg', 'image/svg+xml', '<svg']] as const) {
+    // The worklog's guide, which the Worklog settings section links, as plain text.
+    const guide = ['docs/guide/worklog.md', 'text/plain', '# The worklog\n'] as const;
+    for (const [path, type, marker] of [['', 'text/html', '<script src="core.js"'], ...scripts, ['app.css', 'text/css', 'prefers-color-scheme'], ['favicon.svg', 'image/svg+xml', '<svg'], guide] as const) {
       const reply = await fetchRaw(new URL(path, base));
       assert.equal(reply.status, 200, path);
       assert.equal(reply.headers['content-type'], `${type}; charset=utf-8`);

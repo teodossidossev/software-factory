@@ -422,6 +422,18 @@ test('sf check-task with coding rules (SF-059): the prompt gives the <rules> blo
   assert.ok(!entry!.prompt.includes('Uncommitted rules.'));
 });
 
+test('sf check-task is not refused by the rules budget: its prompt gives what fits and names the file left out', async () => {
+  const { env, repo } = await checkEnv('check-rules-budget', 'C-13', taskText('C-13'), { SF_RULES_MAX_BYTES: '100' });
+  // AGENTS.md 52 bytes, docs/style.md 30, rules/app.md 24: docs/style.md is left out at 100.
+  await putRules(env, repo);
+  await reviewScript(env, [{ output: OUTPUT }]);
+  const run = await runCli(env, ['check-task', 'app', 'C-13']);
+  assert.equal(run.code, 0, run.stderr);
+  const [entry] = await reviewLog(env);
+  assert.ok(entry!.prompt.includes('\n\nNot included, read them if relevant: docs/style.md\n</rules>'));
+  assert.ok(!entry!.prompt.includes('Name things plainly.'));
+});
+
 test('sf check-task (SF-220): the workspace\'s own slice.change_max_files of norms.json holds the expected files; the prompt does not change', async () => {
   const content = taskText('C-12');
   const { env } = await checkEnv('check-norms', 'C-12', content);

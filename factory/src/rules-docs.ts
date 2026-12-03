@@ -3,8 +3,10 @@
 // one hop, read at a commit; then the user's rules files of the workspace and of every workspace
 // in the config directory. The documents go to the agents as they are, in one <rules> block, up to
 // a byte budget (the user's files first, cut when they do not fit; then the repository's).
-// Nothing here knows about job states: the Execution collects them once per job and stores the
-// block and its list in the job's directory.
+// A Start takes the files only whole: one the budget would cut or leave out refuses it
+// (rules_over_budget, collectStartRules); the cut and the leaving out reach the Task check and
+// sf rules alone. Nothing here knows about job states: the Execution collects them once per job and
+// stores the block and its list in the job's directory.
 import { createHash } from 'node:crypto';
 import { copyFile, mkdir, readFile, stat } from 'node:fs/promises';
 import { join, posix } from 'node:path';
@@ -338,6 +340,42 @@ export async function collectRules(repo: string, commit: string, options: RulesO
   }
   const list: RulesList = { commit, max_bytes: options.maxBytes, files: given.map(({ text: _text, ...file }) => file), left_out: leftOut, skipped };
   return { list, block: found.length === 0 ? '' : rulesBlock(given, leftOut) };
+}
+
+// What a list lacks for a Start: its files the budget cut or left out, each with its full size (the
+// repository's left out, then the workspace's, then the global one), and the bytes every file found
+// needs whole. No file over the budget: the list fits.
+function overBudget(list: RulesList): { files: Array<{ path: string; bytes: number }>; needed: number } {
+  const files: Array<{ path: string; bytes: number }> = [];
+  for (const source of ['repository', 'workspace', 'global'] as const) {
+    files.push(...list.left_out.filter((file) => file.source === source).map((file) => ({ path: file.path, bytes: file.bytes })));
+    files.push(...list.files.filter((file) => file.source === source && file.cut_from !== undefined).map((file) => ({ path: file.path, bytes: file.cut_from! })));
+  }
+  const needed = list.files.reduce((sum, file) => sum + (file.cut_from ?? file.bytes), 0) + list.left_out.reduce((sum, file) => sum + file.bytes, 0);
+  return { files, needed };
+}
+
+// The rules for a Start: collectRules' result when every file fits the budget whole; else a
+// rules_over_budget error that names the files over the budget, the budget, the bytes needed and
+// the two ways on. rules_skip leaves a repository file out on purpose, without a refusal.
+export async function collectStartRules(repo: string, commit: string, options: RulesOptions): Promise<CollectedRules> {
+  const collected = await collectRules(repo, commit, options);
+  const { files, needed } = overBudget(collected.list);
+  if (files.length > 0) {
+    const named = files.map((file) => `${file.path} (${file.bytes} bytes)`).join(', ');
+    throw new FactoryError('rules_over_budget', `The rule files of ${options.workspace} need ${needed} bytes and the budget is ${collected.list.max_bytes} (SF_RULES_MAX_BYTES). Over the budget: ${named}. Raise SF_RULES_MAX_BYTES to at least ${needed}, or list a repository file in the workspace's rules_skip (workspaces.json) to leave it out on purpose.`);
+  }
+  return collected;
+}
+
+// sf rules' last line for a list a Start would refuse (rules_over_budget), with the bytes needed;
+// none when every file fits.
+export function overBudgetLines(list: RulesList): string[] {
+  const { files, needed } = overBudget(list);
+  if (files.length === 0) {
+    return [];
+  }
+  return [`A Start would be refused (rules_over_budget): the rule files need ${needed} bytes. Raise SF_RULES_MAX_BYTES to at least ${needed}, or list a repository file in the workspace's rules_skip (workspaces.json).`];
 }
 
 // The job's copies (rules.md, rules.json in its directory), written once at Start.

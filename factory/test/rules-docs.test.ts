@@ -10,7 +10,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { collectRules, copyRulesRecord, LEFT_OUT_LEAD, linkedPath, markdownLinks, readJobRules, RULES_SENTENCE, type RulesOptions, rulesBlock, rulesLines, writeJobRules } from '../src/rules-docs.js';
+import { FactoryError } from '../src/errors.js';
+import { collectRules, collectStartRules, copyRulesRecord, LEFT_OUT_LEAD, linkedPath, markdownLinks, overBudgetLines, readJobRules, RULES_SENTENCE, type RulesOptions, rulesBlock, rulesLines, writeJobRules } from '../src/rules-docs.js';
 
 // This repository's AGENTS.md (the test runs from factory/dist/test).
 const OWN_AGENTS = fileURLToPath(new URL('../../../AGENTS.md', import.meta.url));
@@ -272,6 +273,46 @@ test("a user's file over what is left is cut at the last full UTF-8 character, w
   const skipped = await collectRules(repo, commit, options(filled, { maxBytes: 10, skip: ['AGENTS.md'] }));
   assert.deepEqual(skipped.list.skipped, ['AGENTS.md']);
   assertWithinBudget(skipped.list);
+});
+
+// The message of a Start refused by the budget.
+const overBudgetMessage = (workspace: string, needed: number, maxBytes: number, files: string): string =>
+  `The rule files of ${workspace} need ${needed} bytes and the budget is ${maxBytes} (SF_RULES_MAX_BYTES). Over the budget: ${files}. Raise SF_RULES_MAX_BYTES to at least ${needed}, or list a repository file in the workspace's rules_skip (workspaces.json) to leave it out on purpose.`;
+
+test('collectStartRules: every file whole, or rules_over_budget with the files over the budget, the budget and the bytes needed; a rules_skip file does not count', async () => {
+  const { repo, commit } = await repoWith('start-budget', { 'AGENTS.md': 'Repo rule\n' });
+  const config = await configWith('start-budget', { 'rules/app.md': 'abcdefgh€xyz', 'rules/global.md': 'GGGG' });
+  // A budget of exactly the bytes needed gives every file whole.
+  assert.deepEqual(await collectStartRules(repo, commit, options(config, { maxBytes: 28 })), await collectRules(repo, commit, options(config, { maxBytes: 28 })));
+  await assert.rejects(collectStartRules(repo, commit, options(config, { maxBytes: 27 })), (error: unknown) => {
+    assert.ok(error instanceof FactoryError);
+    assert.equal(error.code, 'rules_over_budget');
+    assert.equal(error.message, overBudgetMessage('app', 28, 27, 'AGENTS.md (10 bytes)'));
+    return true;
+  });
+  // Cut files count with their full sizes, after the repository's left out.
+  await assert.rejects(collectStartRules(repo, commit, options(config, { maxBytes: 10 })), (error: unknown) => {
+    assert.ok(error instanceof FactoryError);
+    assert.equal(error.code, 'rules_over_budget');
+    assert.equal(error.message, overBudgetMessage('app', 28, 10, 'AGENTS.md (10 bytes), rules/app.md (14 bytes), rules/global.md (4 bytes)'));
+    return true;
+  });
+  const skipped = await collectStartRules(repo, commit, options(config, { maxBytes: 27, skip: ['AGENTS.md'] }));
+  assert.deepEqual(skipped.list.skipped, ['AGENTS.md']);
+  assert.deepEqual(skipped.list.left_out, []);
+  assert.ok(skipped.list.files.every((file) => file.cut_from === undefined));
+});
+
+test('overBudgetLines: one line when a Start would be refused, none when every file fits', async () => {
+  const { repo, commit } = await repoWith('budget-lines', { 'AGENTS.md': 'Repo rule\n' });
+  const config = await configWith('budget-lines', { 'rules/app.md': 'abcdefgh€xyz', 'rules/global.md': 'GGGG' });
+  const over = await collectRules(repo, commit, options(config, { maxBytes: 10 }));
+  assert.deepEqual(overBudgetLines(over.list), [
+    "A Start would be refused (rules_over_budget): the rule files need 28 bytes. Raise SF_RULES_MAX_BYTES to at least 28, or list a repository file in the workspace's rules_skip (workspaces.json).",
+  ]);
+  const fits = await collectRules(repo, commit, options(config, { maxBytes: 28 }));
+  assert.deepEqual(overBudgetLines(fits.list), []);
+  assert.deepEqual(overBudgetLines({ commit, max_bytes: 10, files: [], left_out: [], skipped: [] }), []);
 });
 
 test('no rule files: no block', async () => {

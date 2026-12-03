@@ -74,7 +74,7 @@ import { type TestHooks, testHooks } from './test-hooks.js';
 import { gitToplevel, runGit } from './git.js';
 import { originUrl, resolveTarget } from './mr.js';
 import { taskStartBranch } from './continues.js';
-import { collectRules, readJobRulesList, rulesLines } from './rules-docs.js';
+import { collectRules, overBudgetLines, readJobRulesList, rulesLines } from './rules-docs.js';
 import { turnLimitLine } from './turn-limit.js';
 import { watchEvents } from './watch.js';
 import { DEFAULT_BUDGET_USD, DEFAULT_TIMEOUT_MIN, positiveDecimal, runSmoke } from './live-smoke.js';
@@ -671,9 +671,9 @@ async function run(args: string[]): Promise<void> {
 }
 
 // sf rules <workspace> [ticket]: the coding rules that would be given, without their text. A
-// ticket whose job has its rules stored: the job's own list (rules.json), as its prompts carry them;
-// a job with a base commit and nothing stored: none (it started without them). Else read at the
-// Task file's base or continues (fetched as Start does), at the checkout's HEAD without a ticket.
+// ticket whose job has its rules stored: the job's own list (rules.json), as its prompts carry them; a job with a base commit
+// and nothing stored: its error when it failed at Start (rules_failed, rules_over_budget), else none (it started without them). Else read at
+// the Task file's base or continues (fetched as Start does), at the checkout's HEAD without a ticket, ending with a line when a Start would be refused.
 async function rules(args: string[]): Promise<void> {
   if (args.length < 1 || args.length > 2) {
     throw new UsageError('rules needs <workspace> [ticket].');
@@ -697,7 +697,7 @@ async function rules(args: string[]): Promise<void> {
       const stored = await readJobRulesList(jobs.dir(name, ticket));
       if (stored !== undefined) {
         console.log([...rulesLines(name, stored), "Stored at the job's Start: the rules its prompts carry."].join('\n'));
-      } else if (job.error?.code === 'rules_failed') {
+      } else if (job.error?.code === 'rules_failed' || job.error?.code === 'rules_over_budget') {
         console.log(`The job of ${name}/${ticket} failed at Start: ${job.error.message}`);
       } else {
         console.log(`The job of ${name}/${ticket} has no stored rules (it started before rules were stored): its prompts carry no <rules> block.`);
@@ -711,7 +711,7 @@ async function rules(args: string[]): Promise<void> {
     commit = (await resolveTarget(checkout, base)).commit;
   }
   const { list } = await collectRules(checkout, commit, { workspace: name, skip: workspace.rulesSkip ?? [], configDir: configDir(), maxBytes });
-  console.log(rulesLines(name, list).join('\n'));
+  console.log([...rulesLines(name, list), ...overBudgetLines(list)].join('\n'));
 }
 
 // sf check-task <workspace> <ticket>: one Task check in this process, without sf serve;

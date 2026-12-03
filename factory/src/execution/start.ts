@@ -19,7 +19,7 @@ import { changedPaths } from '../patch.js';
 import { removeSandboxPlaceholders } from '../placeholders.js';
 import { factoryPrompt } from '../prompts.js';
 import { configDir, type Workspace } from '../registry.js';
-import { collectRules, writeJobRules } from '../rules-docs.js';
+import { collectStartRules, writeJobRules } from '../rules-docs.js';
 import { Runners } from '../runner.js';
 import { jobSkills, recordSkills } from '../skills.js';
 import { isDraft, parseFrontMatter, readTask, TASK_DIR, taskBuildsOn, type TaskFixSession, taskFixSession, taskImportant, type TaskReview, taskReview, taskSha256, TICKET_DESCRIPTION, TICKET_PATTERN } from '../task-file.js';
@@ -449,9 +449,9 @@ export class StartPart {
 
   // The job's coding rules, collected once at its first base commit and stored in its
   // directory (rules.md, rules.json) for every later prompt; the block, '' when none were found.
-  // Throws when they cannot be collected or stored: the job does not start without them.
+  // Throws when they cannot be collected or stored, or when a file does not fit SF_RULES_MAX_BYTES whole (rules_over_budget): the job does not start without them.
   async #collectJobRules(workspace: Workspace, ticket: string, baseCommit: string): Promise<string> {
-    const collected = await collectRules(workspace.workCheckout, baseCommit, {
+    const collected = await collectStartRules(workspace.workCheckout, baseCommit, {
       workspace: workspace.name, skip: workspace.rulesSkip ?? [], configDir: configDir(), maxBytes: this.#settings.config.rulesMaxBytes,
     });
     await writeJobRules(this.#store.jobs.dir(workspace.name, ticket), collected);

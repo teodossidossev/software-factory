@@ -74,7 +74,7 @@ export interface TurnsMr {
 
 export interface TurnsReviews {
   startReview(job: Job): Promise<void>;
-  holdsMr(job: Job, resume: (job: Job) => Promise<void>): boolean;
+  holdsMr(job: Job, resume: (job: Job) => Promise<void>, startRun: boolean): Promise<boolean>;
   imageRefs(job: Job, task: string): ImageRef[];
 }
 
@@ -302,9 +302,9 @@ export class TurnsPart {
       // The turn's sandbox has ended, before the hand-over at the end of MR preparation.
       await this.#sessions.afterSession(job, job.iteration + 1);
       if (job.state === 'preparing_mr') {
-        // MR preparation waits here, before its commit, while the iteration's last review runs:
-        // its end goes on with this turn's outcome.
-        if (this.#peers.reviews.holdsMr(job, (held) => this.#peers.mr.mrIdle(held, live, outcome))) {
+        // MR preparation waits here, before its commit, while the iteration's last review runs (one
+        // its preparation did not start starts here): its end goes on with this turn's outcome.
+        if (await this.#peers.reviews.holdsMr(job, (held) => this.#peers.mr.mrIdle(held, live, outcome), outcome.ok && !job.mr_conflict_turn && !(await rebaseInProgress(live.cwd)))) {
           return;
         }
         await this.#peers.mr.mrIdle(job, live, outcome);

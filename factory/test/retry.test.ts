@@ -3,15 +3,17 @@
 // Claude reviews), the fake Codex and a real repository with a bare origin: a fetch that fails
 // after the clean verdict and its Retry with no new turn, review or gate; the refusals; the Retry
 // after a restart of sf serve during MR preparation, and a second failure with its new code; the
-// push again on mr_push_failed; and no Retry after a conflict turn.
+// Retry after a restart during the last review, which runs it again before the commit; the push
+// again on mr_push_failed; and no Retry after a conflict turn.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFile, rm } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { callSocket } from '../src/ipc.js';
 import { type Job, JobStore } from '../src/jobs.js';
 import { mrPrompt } from '../src/prompts.js';
+import { saveRegistry } from '../src/registry.js';
 import { loadHandbook } from '../src/server.js';
 import {
   call, codexLog, codexScript, type Env, fakeCodex, fakeLog, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, temp, turnsStarted, waitFor,
@@ -143,7 +145,7 @@ test('sf retry is refused with invalid_state on review_failed, on mr_conflict, o
     }
     const cli = await retry(env, 'R-1');
     assert.equal(cli.code, 1);
-    assert.match(cli.stderr, /^sf: sf retry needs needs_human after a transient MR preparation failure \(fetch_failed, mr_serve_restarted, mr_interrupted, mr_commit_failed, mr_rebase_failed, mr_failed, guard_hit, guard_terms_invalid, guard_failed, tests_unavailable, builds_on_not_ready\) or a failed push \(mr_push_failed\); the job is needs_human \(review_failed\)\.$/m);
+    assert.match(cli.stderr, /^sf: sf retry needs needs_human after a transient MR preparation failure \(fetch_failed, mr_serve_restarted, mr_interrupted, mr_commit_failed, mr_rebase_failed, mr_failed, guard_hit, guard_terms_invalid, guard_failed, tests_unavailable, builds_on_not_ready, last_review_failed\) or a failed push \(mr_push_failed\); the job is needs_human \(review_failed\)\.$/m);
   } finally {
     await stop(served);
   }
@@ -211,6 +213,62 @@ test('mr_serve_restarted after recover(): a retry whose fetch fails stops with f
     assert.match(pushed.stdout, /^state: pushed$/m);
     assert.equal(execFileSync('git', ['--git-dir', origin, 'rev-parse', 'refs/heads/S-1-serve-restarts'], { encoding: 'utf8' }).trim(), (await jobs.read('app', 'S-1'))!.prepared_commit);
     assert.equal((await reviewLog(env)).length, 1);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('sf serve ending while the last review runs: the Retry of mr_serve_restarted runs it before the commit', async () => {
+  const env = await newEnv('retry-last-review', { SF_REVIEW: 'on', SF_SIMPLIFY: 'off' });
+  const repo = await newRepo(env, 'retry-last-review-repo', true);
+  const skill = join(env.home, 'team-review');
+  await mkdir(skill, { recursive: true });
+  await writeFile(join(skill, 'SKILL.md'), '---\nname: team-review\ndescription: How the team reads a change.\n---\n# Team review\n\nRead every line.\n');
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, last_review_skill: skill } } }, env.config);
+  await putTask(env, repo, 'S-2', 'Last review restarts');
+  const prepared = { write: { '.software-factory/S-2.mr.md': mrText('feat(S-2): Last review restarts') }, text: 'prepared' };
+  await script(env, [{ write: { 'README.md': 'hello reader\n' }, text: 'iteration 1' }, prepared, prepared]);
+  const answer = { summary: 'One question.', comments: [{ path: 'README.md', line: 1, text: 'Which reader?', kind: 'question' }] };
+  await reviewScript(env, [
+    { output: { verdict: 'clean', summary: 'Right.', items: [], accepted_sensitive: [] } },
+    // The first run outlives its runner; the Retry's waits until the test has seen the commit held.
+    { output: answer, startFile: 'lr-1-started', waitFile: 'lr-never' },
+    { output: answer, startFile: 'lr-2-started', waitFile: 'lr-2' },
+  ]);
+  const jobs = new JobStore(env.state);
+  let served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'S-2' });
+    await until('the last review to start', async () => (await readFile(join(env.home, 'lr-1-started'), 'utf8').catch(() => '')) !== '');
+    await turnsStarted(env, 2);
+  } finally {
+    await stop(served);
+  }
+  const runner = Number((await readFile(lockOf(env, 'S-2'), 'utf8')).trim().split(' ')[0]);
+  process.kill(runner, 'SIGKILL');
+  await until('the runner to end', async () => !alive(runner));
+  // The first run's session, left without its runner.
+  process.kill(Number(await readFile(join(env.home, 'lr-1-started'), 'utf8')), 'SIGKILL');
+  served = await serve(env);
+  try {
+    assert.equal((await waitFor(served, 'S-2', 'needs_human', 1)).error.code, 'mr_serve_restarted');
+    assert.equal(await jobs.readLastReview('app', 'S-2', 1), undefined);
+    const retried = await retry(env, 'S-2');
+    assert.equal(retried.code, 0, retried.stdout + retried.stderr);
+    // The Retry's run starts as its MR text turn ends, and holds the commit.
+    await until("the Retry's last review to start", async () => (await readFile(join(env.home, 'lr-2-started'), 'utf8').catch(() => '')) !== '');
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    const held = (await jobs.read('app', 'S-2'))!;
+    assert.deepEqual([held.state, held.prepared_commit], ['preparing_mr', null]);
+    await writeFile(join(env.home, 'lr-2'), '');
+    await waitFor(served, 'S-2', 'ready_for_human_review', 1);
+    const record = await jobs.readLastReview('app', 'S-2', 1);
+    assert.ok(record !== undefined && 'comments' in record, JSON.stringify(record));
+    // The fake logs a session as it answers: the killed one is not logged.
+    const log = await reviewLog(env);
+    assert.equal(log.length, 2);
+    assert.match(log[1]!.prompt, /^Last review of ticket S-2, iteration 1: /);
+    assert.notEqual((await jobs.read('app', 'S-2'))!.prepared_commit, null);
   } finally {
     await stop(served);
   }

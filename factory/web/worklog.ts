@@ -12,7 +12,7 @@
 
 // The words of a day's state chip (src/worklog-store.ts DAY_STATES).
 const WL_STATE_WORDS: Readonly<Record<WorklogDayState, string>> = {
-  proposing: 'generating', failed: 'failed', pending: 'waiting', approved: 'approved', partly_logged: 'partly logged', logged: 'logged', dismissed: 'dismissed',
+  proposing: 'generating', failed: 'failed', pending: 'waiting', approved: 'approved', logging: 'logging…', partly_logged: 'partly logged', logged: 'logged', dismissed: 'dismissed',
 };
 // The dismiss reasons as the page names them (src/worklog-store.ts DISMISS_REASONS).
 const WL_REASONS: ReadonlyArray<readonly [WorklogDismissReason, string]> = [['vacation', 'Vacation or sick day'], ['by_hand', 'Logged by hand'], ['other', 'Other']];
@@ -243,8 +243,9 @@ function wlPlan(day: WorklogDay): string {
 // ---------- The list ----------
 
 const wlOn = (): boolean => wl.list?.settings.on === true;
-// A day the user still approves or dismisses (src/worklog-store.ts OPEN_STATES).
-const wlIsOpen = (dayState: WorklogDayState): boolean => dayState === 'pending' || dayState === 'failed';
+// A day the user still approves or dismisses (src/worklog-store.ts OPEN_STATES, and partly_logged,
+// whose writes are retried).
+const wlIsOpen = (dayState: WorklogDayState): boolean => dayState === 'pending' || dayState === 'failed' || dayState === 'partly_logged';
 // The page's control with that data-wl, if it shows one.
 const wlControl = (key: string): HTMLElement | undefined => [...byId('worklog').querySelectorAll<HTMLElement>('[data-wl]')].find((node) => node.dataset.wl === key);
 const wlTarget = (): number => wl.list?.settings.day_minutes ?? 480;

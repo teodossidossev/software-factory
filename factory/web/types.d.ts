@@ -1020,7 +1020,7 @@ interface PinsView {
 }
 
 // The daily worklog's values: src/worklog-store.ts DAY_STATES, DISMISS_REASONS, RowAction and ROW_KINDS.
-type WorklogDayState = 'proposing' | 'failed' | 'pending' | 'approved' | 'partly_logged' | 'logged' | 'dismissed';
+type WorklogDayState = 'proposing' | 'failed' | 'pending' | 'approved' | 'logging' | 'partly_logged' | 'logged' | 'dismissed';
 type WorklogDismissReason = 'vacation' | 'by_hand' | 'other';
 type WorklogRowAction = 'add' | 'update' | 'move' | 'delete' | null;
 type WorklogRowKind = 'task' | 'meeting';
@@ -1031,6 +1031,9 @@ interface WorklogSettingsView {
   command: string;
   command_default: boolean;
   day_minutes: number;
+  // Approve's Jira site and allowlist hook; null when not set.
+  site: string | null;
+  hook: string | null;
   command_ok: boolean;
   command_problem: string | null;
 }

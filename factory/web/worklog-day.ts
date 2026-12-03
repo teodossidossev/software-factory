@@ -79,7 +79,7 @@ function wdBody(): { rows: Array<Record<string, unknown>> } {
 const wdPending = (): boolean => wd.edits !== wd.saved || wd.changed || wd.timer !== null || wd.sending !== null;
 const wdRunning = (): boolean => wd.date !== null && wl.list?.running?.date === wd.date;
 // The day accepts edits and Approve: pending, no run on it, no action under way.
-const wdEditable = (): boolean => wd.day?.state === 'pending' && !wdRunning() && wd.acting === null;
+const wdEditable = (): boolean => (wd.day?.state === 'pending' || wd.day?.state === 'partly_logged') && !wdRunning() && wd.acting === null;
 
 // The day to show (worklog.js): another one sends the pending save first, keeps unsent rows for
 // later, and reads the new day.
@@ -452,11 +452,11 @@ function wdActs(): HTMLElement {
   }
   const busy = wdPending() || wd.acting !== null || wdRunning();
   const confirm = wd.confirm;
-  if (day.state === 'pending') {
+  if (day.state === 'pending' || day.state === 'partly_logged') {
     const why = !wdValid() ? 'Correct the rows marked: nothing is saved until every row is valid'
       : wd.sending !== null || wd.timer !== null ? 'Saving the rows…' : wd.saveError !== null ? 'Not saved: change a field to send the rows again' : 'Unsaved change: leave the field to save it';
     bar.append(el('span', 'wl-plan fs13', wdPending() ? why : wlPlan(day)));
-    const approve = button('btn primary', wd.acting === 'approve' ? 'Approving…' : 'Approve and log', { wl: 'approve' });
+    const approve = button('btn primary', wd.acting === 'approve' ? 'Approving…' : day.state === 'partly_logged' ? 'Retry' : 'Approve and log', { wl: 'approve' });
     const blocked = busy || !wl.portKnown || !wdValid() || wd.saveError !== null;
     approve.disabled = blocked || (state.remote && confirm?.kind === 'approve' && confirm.text !== day.date);
     approve.setAttribute('title', !wl.portKnown ? 'Waiting for the dashboard to learn which port it is on' : !wdValid() ? 'Correct the rows marked first' : wd.saveError !== null ? 'The rows were not saved; change a field to send them again' : 'Approve the day as shown');

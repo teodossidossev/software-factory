@@ -27,6 +27,8 @@ import { type Env, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, sc
 const LONG = 60_000;
 const COMMIT = 'b'.repeat(40);
 const E2E = { timeout: 120_000 };
+// The marker-phase test starts sf serve six times in a row: 75 to 155 s alone on a busy machine (SF-344).
+const PHASES = { timeout: 300_000 };
 
 async function until(what: string, condition: () => Promise<boolean>, timeoutMs = 20_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -234,7 +236,7 @@ async function startAndPause(env: Env, tickets: string[]): Promise<void> {
 
 const socket = (env: Env, command: string, args: string[] = []): ReturnType<typeof callSocket> => callSocket(env.state, { command, args });
 
-test('sf serve started under each marker phase: gated while the update lives or was interrupted, the recorded jobs resumed for restart_pending and a dead draining update, a user\'s paused job left alone', E2E, async () => {
+test('sf serve started under each marker phase: gated while the update lives or was interrupted, the recorded jobs resumed for restart_pending and a dead draining update, a user\'s paused job left alone', PHASES, async () => {
   const env = await newEnv('gates-phases', { SF_TEST_MARKER_POLL_MS: '200' });
   const repo = await newRepo(env, 'gates-phases-repo', false);
   const tickets = ['P-1', 'D-1', 'R-1', 'U-1'];

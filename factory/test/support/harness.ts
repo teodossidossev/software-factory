@@ -228,11 +228,15 @@ export async function script(env: Env, turns: unknown[]): Promise<void> {
   await rm(join(env.home, 'fake-claude.count'), { force: true });
 }
 
+// How long turnsStarted and waitFor wait before they fail (SF-344): long enough for a job on a
+// machine busy with several suites; a wait that succeeds returns as soon as its condition holds.
+const WAIT_MS = 60_000;
+
 // Waits until the fake Claude Code has started count Implementer runs (each takes its turn script
 // when it starts, before a delayed turn writes anything): since SF-042 sf start answers before the
 // job's runner has started the first turn.
 export async function turnsStarted(env: Env, count: number): Promise<void> {
-  const deadline = Date.now() + 20_000;
+  const deadline = Date.now() + WAIT_MS;
   for (;;) {
     const text = await readFile(join(env.home, 'fake-claude.count'), 'utf8').catch(() => '0');
     if (Number(text) >= count) {
@@ -495,7 +499,7 @@ export async function refused(served: Served, name: string, args: Record<string,
 }
 
 export async function waitFor(served: Served, ticket: string, state: string, iteration?: number): Promise<Record<string, any>> {
-  const deadline = Date.now() + 20_000;
+  const deadline = Date.now() + WAIT_MS;
   for (;;) {
     const checked = await call(served, 'check', { workspace: 'app', ticket });
     if (checked.state === state && (iteration === undefined || checked.iteration === iteration)) {

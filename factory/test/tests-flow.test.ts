@@ -46,6 +46,15 @@ async function events(env: Env): Promise<Array<Record<string, any>>> {
   return (await readFile(join(jobDir(env), 'events.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
 }
 
+// The tests line of the Implementer's rules without a test command, and with one (SF-345).
+const OWN_SUITE_LINE = "- While working, run the tests of the files you change; run the repository's full test suite once, before the report.";
+const FACTORY_SUITE_LINE = "- While working, run the tests of the files you change and of the code that calls them; do not run the repository's whole test suite: the factory runs it itself once the reviews are clean.";
+
+// The prompts the factory sent the Implementer, in order.
+async function prompts(env: Env): Promise<string[]> {
+  return (await events(env)).flatMap((event) => (typeof event.prompt === 'string' ? [event.prompt] : []));
+}
+
 // The pids of the processes whose argv is exactly argv.
 async function processesOf(argv: string[]): Promise<number[]> {
   const wanted = `${argv.join('\0')}\0`;
@@ -124,6 +133,14 @@ test('a failure writes a Tests Fix and the next iteration runs; the third failur
     const job = await jobJson(env);
     assert.deepEqual([job.fixes, job.mr_attempts], [0, 0]);
     assert.deepEqual(await Promise.all([1, 2, 3].map(async (n) => (await testsRecord(env, n)).outcome)), ['failed', 'failed', 'failed']);
+    // The first prompt and each Tests Fix prompt leave the whole suite to the factory (SF-345).
+    const sent = await prompts(env);
+    const fixPrompts = sent.filter((prompt) => / Fix \d+\n/.test(prompt));
+    assert.equal(fixPrompts.length, 2, sent.join('\n---\n'));
+    for (const prompt of [sent[0]!, ...fixPrompts]) {
+      assert.ok(prompt.split('\n').includes(FACTORY_SUITE_LINE), prompt);
+      assert.ok(!prompt.includes(OWN_SUITE_LINE), prompt);
+    }
 
     const accepted = await runCli(env, ['accept', 'app', 'T-1']);
     assert.equal(accepted.code, 0, accepted.stdout + accepted.stderr);
@@ -252,6 +269,10 @@ test('a workspace without test_command prepares the MR as before: no run, no rec
     assert.equal(await readFile(join(jobDir(env), 'mr.md'), 'utf8'), mrText());
     assert.deepEqual((await readdir(jobDir(env))).filter((name) => name.startsWith('tests-')), []);
     assert.equal((await events(env)).some((event) => event.type === 'tests' || event.type === 'tests_started'), false);
+    // Without a test command the Implementer keeps today's tests line (SF-345).
+    const [first] = await prompts(env);
+    assert.ok(first!.split('\n').includes(OWN_SUITE_LINE), first);
+    assert.ok(!first!.includes(FACTORY_SUITE_LINE), first);
   } finally {
     await stop(served);
   }

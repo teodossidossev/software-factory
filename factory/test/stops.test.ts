@@ -96,7 +96,7 @@ test('jobActions per row: each stop shows its row\'s actions in order, each prec
   const goOn = 'goon:Tell it to go on';
   // clean_review: Accept with a clean Claude review, the dropped items aside; without the Claude
   // review none is needed; at the Fix round limit whatever the last verdict.
-  for (const code of ['review_churn', 'review_disputed', 'tests_failed']) {
+  for (const code of ['review_churn', 'review_disputed', 'tests_failed', 'e2e_failed']) {
     assert.deepEqual(shown(stopped(code), clean), ['*accept:Accept and prepare MR', send, abort], code);
     assert.deepEqual(shown(stopped(code), { review: FIX }), [`*${send}`, abort], code);
     assert.deepEqual(shown(stopped(code)), [`*${send}`, abort], code);
@@ -119,8 +119,10 @@ test('jobActions per row: each stop shows its row\'s actions in order, each prec
   assert.deepEqual(shown(stopped('simplify_offered')), ['*simplify:Simplify', 'accept:Skip', send, abort]);
   assert.deepEqual(shown(stopped('escalated')), [`*${send}`, abort]);
   // retryable and not_retryable: Retry, never after a conflict turn.
-  assert.deepEqual(shown(stopped('tests_unavailable'), clean), ['*retry:Retry', 'accept:Accept and prepare MR', send, abort]);
-  assert.deepEqual(shown(stopped('tests_unavailable', { mr_conflict_turn: true })), [`*${send}`, abort]);
+  for (const code of ['tests_unavailable', 'e2e_unavailable']) {
+    assert.deepEqual(shown(stopped(code), clean), ['*retry:Retry', 'accept:Accept and prepare MR', send, abort], code);
+    assert.deepEqual(shown(stopped(code, { mr_conflict_turn: true })), [`*${send}`, abort], code);
+  }
   assert.deepEqual(shown(stopped('fetch_failed')), ['*retry:Retry', abort]);
   assert.deepEqual(shown(stopped('fetch_failed', { mr_conflict_turn: true })), [`*${goOn}`, abort]);
   for (const code of ['mr_failed', 'mr_commit_failed', 'mr_rebase_failed', 'last_review_failed', 'mr_serve_restarted', 'mr_interrupted', 'builds_on_not_ready']) {
@@ -230,12 +232,13 @@ test('the derived lists: settleCodes, codesWith and the Execution\'s constants a
   assert.deepEqual(GATE_OVERRIDE_CODES, ['gate_rounds', 'gate_budget', 'gate_failed']);
   assert.deepEqual(LEDGER_ACCEPT_CODES, ['review_churn', 'review_disputed']);
   assert.deepEqual(codesWith('ledger'), ['review_churn', 'review_disputed']);
-  assert.deepEqual(codesWith('tests'), ['tests_failed', 'tests_unavailable']);
+  assert.deepEqual(codesWith('tests'), ['tests_failed', 'e2e_failed', 'tests_unavailable', 'e2e_unavailable']);
   assert.deepEqual(codesWith('limit'), ['iteration_limit']);
-  assert.deepEqual(codesWithAction('accept'), ['gate_rounds', 'gate_budget', 'gate_failed', 'review_churn', 'review_disputed', 'iteration_limit', 'simplify_offered', 'tests_failed', 'tests_unavailable']);
+  assert.deepEqual(codesWithAction('accept'), ['gate_rounds', 'gate_budget', 'gate_failed', 'review_churn', 'review_disputed', 'iteration_limit', 'simplify_offered', 'tests_failed', 'e2e_failed', 'tests_unavailable', 'e2e_unavailable']);
   // sf retry takes every code of a row with Retry, aliases included, and only those, in the order
-  // it has always named them.
-  assert.deepEqual(MR_RETRY_CODES, ['fetch_failed', 'mr_serve_restarted', 'mr_interrupted', 'mr_commit_failed', 'mr_rebase_failed', 'mr_failed', 'guard_hit', 'guard_terms_invalid', 'guard_failed', 'tests_unavailable', 'builds_on_not_ready', 'last_review_failed']);
+  // it has always named them. e2e_unavailable is not in errors.ts's RETRY_ORDER, so it goes last,
+  // after last_review_failed, the alias that already came last.
+  assert.deepEqual(MR_RETRY_CODES, ['fetch_failed', 'mr_serve_restarted', 'mr_interrupted', 'mr_commit_failed', 'mr_rebase_failed', 'mr_failed', 'guard_hit', 'guard_terms_invalid', 'guard_failed', 'tests_unavailable', 'builds_on_not_ready', 'last_review_failed', 'e2e_unavailable']);
   assert.deepEqual([...MR_RETRY_CODES].sort(), STOP_CODES.filter((code) => STOPS[code].actions.some((candidate) => candidate.id === 'retry')).flatMap((code) => [code, ...STOPS[code].aliases]).sort());
   for (const code of MR_RETRY_CODES) {
     assert.equal(reason(stopped(code), 'retry'), '', code);

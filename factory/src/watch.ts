@@ -5,6 +5,7 @@ import { StringDecoder } from 'node:string_decoder';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { FactoryError } from './errors.js';
 import { localTime } from './local-time.js';
+import { durationText, failureText } from './test-command.js';
 
 const INPUT_CHARS = 120;
 const LINE_CHARS = 200;
@@ -87,6 +88,45 @@ export function limitStateText(from: unknown, to: unknown): string | undefined {
 function asImage(value: unknown): string {
   const image = (typeof value === 'object' && value !== null ? value : {}) as Record<string, unknown>;
   return `${String(image.name)} (${String(image.type)}, ${String(image.bytes)} bytes)`;
+}
+
+// The line of an e2e step's event after "e2e: ": e2e_waiting (the run waits for the host-wide
+// lock), e2e_started (it holds the lock and starts) and e2e (its end, or the user's Accept);
+// undefined for any other record.
+function e2eText(record: Record<string, unknown>): string | undefined {
+  if (record.type === 'e2e_waiting') {
+    return `waits for the e2e lock, held by ${oneLine(String(record.holder))}`;
+  }
+  if (record.type === 'e2e_started') {
+    const ports = Array.isArray(record.ports) && record.ports.length > 0 ? ` (ports ${record.ports.map(String).join(', ')})` : '';
+    return `started ${oneLine(String(record.command))}${ports}`;
+  }
+  if (record.type !== 'e2e') {
+    return undefined;
+  }
+  const reason = typeof record.reason === 'string' ? record.reason : undefined;
+  const ended = (): string => oneLine(failureText({
+    exit_code: typeof record.exit_code === 'number' ? record.exit_code : null,
+    timed_out: record.timed_out === true,
+    duration_ms: typeof record.duration_ms === 'number' ? record.duration_ms : 0,
+    reason,
+  }));
+  if (record.outcome === 'passed') {
+    return `passed in ${durationText(typeof record.duration_ms === 'number' ? record.duration_ms : 0)}`;
+  }
+  if (record.outcome === 'failed') {
+    const failing = typeof record.failed_tests === 'number' && record.failed_tests > 0
+      ? `, ${record.failed_tests} failing ${record.failed_tests === 1 ? 'test' : 'tests'} listed`
+      : '';
+    return `failed (${ended()})${failing}`;
+  }
+  if (record.outcome === 'unavailable') {
+    return `could not run (${oneLine(reason ?? 'the command could not run')})`;
+  }
+  if (record.outcome === 'accepted_failing') {
+    return `accepted by the user without passing (${ended()})`;
+  }
+  return `ended (${oneLine(String(record.outcome))})`;
 }
 
 function recordLines(record: Record<string, unknown>): string[] {
@@ -224,6 +264,10 @@ function recordLines(record: Record<string, unknown>): string[] {
   if (record.type === 'merge_request') {
     const verb = { created: 'opened', reused: 'already open, reused', merged: 'merged', updated: `found ${String(record.mr_state)} on the host`, found: 'found open for the branch' }[String(record.action)] ?? String(record.action);
     return [`${prefix} merge request #${String(record.number)} ${verb}: ${String(record.url)}`];
+  }
+  const e2e = e2eText(record);
+  if (e2e !== undefined) {
+    return [`${prefix} e2e: ${e2e}`];
   }
   if (record.type === 'gate_event' || record.type === 'review_message') {
     return reviewerLines(record).map((line) => `${prefix} ${line}`);

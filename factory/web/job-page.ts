@@ -661,7 +661,9 @@ function openConfirm(action: string): void {
     archive: 'Archive the job: its worktree is removed and it leaves the board. The branch and its commits stay.',
     restart: `Starts ${job.ticket} again from its current Task file, as a new job on a fresh worktree and branch from ${job.base}. Thrown away: the Implementer session${job.state === 'paused' || job.state === 'needs_human' ? ' and its queued messages' : ''}, the worktree${typeof job.worktree === 'string' ? ` ${job.worktree}` : ''} with its uncommitted changes (unless kept below) and the branch ${job.branch}, deleted only when it has no commit beyond the base and was never pushed: otherwise nothing is touched and the restart is refused. The job's history is archived as sf reset does.`,
     simplify: `Writes one Fix section “Simplify” with the suggestions below into the Task file; the Implementer applies them and the Claude review and the gate review the result as usual. The suggestions are recorded in the ledger as your choice, so a reviewer cannot ask for them back. It runs once per job.`,
-    accept: job.stop_group === 'tests'
+    accept: job.stop_code === 'e2e_failed' || job.stop_code === 'e2e_unavailable'
+      ? `Accepts iteration ${job.iteration} without passing e2e specs; the MR text records it under ### Checks.`
+      : job.stop_group === 'tests'
       ? `Accepts iteration ${job.iteration} without passing tests (${testsCommand(key)}); the MR text records it under ### Checks.`
       : job.stop_group === 'simplify'
       ? `Skips the simplification: iteration ${job.iteration}, which the reviewers found clean, goes on to MR preparation as it is. The suggestions are listed on the Merge request screen, under the MR text, for a follow-up ticket.`

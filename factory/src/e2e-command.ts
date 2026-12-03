@@ -1,0 +1,488 @@
+// The workspace's e2e command: run by the factory itself, once per call, on the reviewed worktree,
+// in the test command's bubblewrap sandbox (src/test-command.ts: the file system read-only but the
+// worktree and a private /tmp, the job's path denials and /run hidden, the network namespace of its
+// own, the same environment, timeout, abort and watched paths) with three additions. The sandbox
+// reaches only the host ports it is given: the factory, never job code, starts a forwarder inside
+// (src/e2e-forward.ts) that listens on 127.0.0.1:<port> and [::1]:<port> and pipes each connection to
+// a Unix socket of the run's own directory, behind which the runner's bridge connects only to the
+// host's 127.0.0.1:<port>; the sandbox sees no other socket of the host. Every port must answer
+// before the command runs, else the run is unavailable, and so is a failed run after which one no
+// longer answers. The command gets the job's changed paths (a file named by E2E_CHANGED_FILES) and
+// the base commit (E2E_BASE_COMMIT), and names its failing tests on lines that begin with
+// "E2E-FAILED: ", which the runner collects as the output comes. The run directory (0700, read-only
+// in the sandbox) goes when the run ends, however it ends but by the runner's own SIGKILL. Also the
+// run's record, the Fix section of a failure, the MR text's ### Checks line and the e2e events.
+// This module knows processes, sockets and text; it knows nothing about jobs or the host-wide lock.
+import { chmod, copyFile, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
+import { createConnection, createServer, type Server, type Socket } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
+import { fileURLToPath } from 'node:url';
+import {
+  durationText, failureText, fence, fixEnding, fixOutput, inlineCommand, runTestCommand, type TestsOutcome, type TestsRecord,
+} from './test-command.js';
+
+// The failing tests a record keeps at most, and the characters of each.
+export const MAX_FAILED_TESTS = 50;
+export const MAX_FAILED_TEST_CHARS = 500;
+// How long each port has to accept a connection on the host's 127.0.0.1 before the run.
+export const E2E_PORT_PROBE_MS = 2000;
+// The start of a line of the output that names a failing test.
+export const E2E_FAILED_PREFIX = 'E2E-FAILED: ';
+
+// The stop codes of the e2e step, and the E2E Fix sections a job gets at most.
+export const E2E_FAILED = 'e2e_failed';
+export const E2E_UNAVAILABLE = 'e2e_unavailable';
+export const E2E_CODES: readonly string[] = [E2E_FAILED, E2E_UNAVAILABLE];
+export const E2E_FIX_ROUNDS = 2;
+
+// The longest path a Unix socket may have on Linux, in bytes (sun_path without its NUL).
+const MAX_SOCKET_PATH_BYTES = 107;
+
+// One run of runE2eCommand: as a test run (TestRun), with the host ports the sandbox may reach, the
+// job's changed paths (relative to the worktree) and its base commit.
+export interface E2eRun {
+  command: string;
+  cwd: string;
+  hidden: readonly string[];
+  ports: readonly number[];
+  changed: readonly string[];
+  baseCommit: string;
+  timeoutMs: number;
+  signal: AbortSignal;
+  now?: () => number;
+  env?: NodeJS.ProcessEnv;
+  // Where the run directory is made (default: os.tmpdir()).
+  tmp?: string;
+}
+
+// One run of the e2e command: a test run's record with the ports it could reach and the failing
+// tests it named (at most MAX_FAILED_TESTS, in order).
+export type E2eRecord = TestsRecord & { ports: number[]; failed_tests: string[] };
+
+// What a run returns, as runTestCommand does.
+export type E2eResult = { aborted: false; record: E2eRecord } | { aborted: true; changed?: string };
+
+// The e2e events of a job: waiting for the host-wide lock (holder: its holder), the run started
+// (ports: [] without any), and how it ended (failed_tests: how many it named; tail: the output's
+// last lines for the Stream, as the tests event's).
+export type E2eEvent =
+  | { type: 'e2e_waiting'; run: string; holder: string }
+  | { type: 'e2e_started'; run: string; command: string; ports: number[] }
+  | {
+    type: 'e2e'; run: string; command: string; outcome: TestsOutcome; exit_code: number | null; timed_out: boolean; duration_ms: number; reason?: string;
+    failed_tests: number; tail: string; tail_truncated?: true;
+  };
+
+// The failing tests of an output, collected as it comes: each stream cut into lines on its own at
+// LF and at CR, as the record's output shows them (cleanOutput makes a lone CR a line end; a last
+// line without either counts at finish), each line cleaned as the record's output is (cleanOutput,
+// the line however long); a line that begins with E2E_FAILED_PREFIX gives the rest, trimmed, at
+// most MAX_FAILED_TEST_CHARS characters, an empty rest too. The cleaning runs as the bytes come
+// (LineCleaner), so a line of any length costs no more memory than one name.
+export class FailedTests {
+  readonly found: string[] = [];
+  readonly #lines = { stdout: new LineCleaner(), stderr: new LineCleaner() };
+
+  // Takes a chunk of one stream, ending each line it completes.
+  push(chunk: Buffer, stream: 'stdout' | 'stderr'): void {
+    const line = this.#lines[stream];
+    let start = 0;
+    for (let end = lineEnd(chunk, start); end !== -1; end = lineEnd(chunk, start)) {
+      line.write(chunk.subarray(start, end), this.#full());
+      this.#endLine(line);
+      start = end + 1;
+    }
+    line.write(chunk.subarray(start), this.#full());
+  }
+
+  // Ends the last line of each stream and returns the failing tests found.
+  finish(): string[] {
+    this.#endLine(this.#lines.stdout);
+    this.#endLine(this.#lines.stderr);
+    return this.found;
+  }
+
+  #full(): boolean {
+    return this.found.length >= MAX_FAILED_TESTS;
+  }
+
+  #endLine(line: LineCleaner): void {
+    const name = line.end();
+    if (name !== undefined && !this.#full()) {
+      this.found.push(name);
+    }
+  }
+}
+
+// What a cleaned line is so far: still possibly the marker (prefix: how many of its characters
+// matched), not the marker (skip), or the marker with its rest (rest: the first characters after
+// the leading white space, and whether a non-white character came after them).
+type LineState = { kind: 'prefix'; matched: number } | { kind: 'skip' } | { kind: 'rest'; leading: boolean; kept: string[]; later: boolean };
+
+// The escape sequences cleanOutput removes (ESC [ parameters intermediates final): where a sequence
+// being read is, and its characters so far, kept only as far as they can count in a name.
+type EscapeState = { at: 'none' } | { at: 'esc' | 'params' | 'inter'; held: string[]; beyond: boolean };
+
+const ESC = '\u001b';
+const isParam = (c: string): boolean => /[0-9;?]/u.test(c);
+const isIntermediate = (c: string): boolean => c >= ' ' && c <= '/';
+const isFinal = (c: string): boolean => c >= '@' && c <= '~';
+const isWhite = (c: string): boolean => /\s/u.test(c);
+
+// One line of one stream, cleaned as cleanOutput cleans it (an escape sequence removed, then NUL;
+// the line ends, LF and CR, are the caller's) and matched against E2E_FAILED_PREFIX as its bytes
+// come, holding at most MAX_FAILED_TEST_CHARS + 1 characters of it: once the line cannot be a
+// marker, its further bytes are not even decoded. end gives the name of a marker line.
+class LineCleaner {
+  #decoder = new StringDecoder('utf8');
+  #state: LineState = { kind: 'prefix', matched: 0 };
+  #escape: EscapeState = { at: 'none' };
+
+  // Takes bytes of the line; skip: the line counts no more (the list is full).
+  write(bytes: Buffer, skip: boolean): void {
+    if (skip) {
+      this.#state = { kind: 'skip' };
+    }
+    if (this.#done() || bytes.length === 0) {
+      return;
+    }
+    for (const c of this.#decoder.write(bytes)) {
+      this.#clean(c);
+      if (this.#done()) {
+        return;
+      }
+    }
+  }
+
+  // Ends the line: the trimmed rest of a marker line (at most MAX_FAILED_TEST_CHARS characters,
+  // maybe empty), else undefined; the next line starts clean.
+  end(): string | undefined {
+    if (!this.#done()) {
+      for (const c of this.#decoder.end()) {
+        this.#clean(c);
+      }
+      this.#flushEscape();
+    }
+    const state = this.#state;
+    this.#decoder = new StringDecoder('utf8');
+    this.#state = { kind: 'prefix', matched: 0 };
+    this.#escape = { at: 'none' };
+    if (state.kind !== 'rest') {
+      return undefined;
+    }
+    const name = state.kept.join('');
+    return state.later ? name : name.trimEnd();
+  }
+
+  // Whether nothing more of the line can change its result.
+  #done(): boolean {
+    return this.#state.kind === 'skip' || (this.#state.kind === 'rest' && this.#state.later);
+  }
+
+  // One decoded character through the removal of escape sequences, then of NUL.
+  #clean(c: string): void {
+    const escape = this.#escape;
+    if (escape.at === 'none') {
+      if (c === ESC) {
+        this.#escape = { at: 'esc', held: [c], beyond: false };
+      } else if (c !== '\0') {
+        this.#shown(c);
+      }
+      return;
+    }
+    const continues = escape.at === 'esc' ? c === '['
+      : (escape.at === 'params' && isParam(c)) || isIntermediate(c);
+    if (continues) {
+      escape.at = escape.at === 'esc' ? 'params' : isIntermediate(c) ? 'inter' : 'params';
+      if (escape.held.length <= MAX_FAILED_TEST_CHARS) {
+        escape.held.push(c);
+      } else if (!isWhite(c)) {
+        escape.beyond = true;
+      }
+    } else if (escape.at !== 'esc' && isFinal(c)) {
+      // A whole sequence: removed.
+      this.#escape = { at: 'none' };
+    } else {
+      // Not a sequence: its characters are shown, and c starts afresh.
+      this.#flushEscape();
+      this.#clean(c);
+    }
+  }
+
+  // The characters of a sequence that did not complete, as shown characters. Past the first
+  // MAX_FAILED_TEST_CHARS + 1 the name is full (the held ones begin with ESC, not white), so only
+  // whether a non-white one came counts.
+  #flushEscape(): void {
+    const escape = this.#escape;
+    this.#escape = { at: 'none' };
+    if (escape.at !== 'none') {
+      for (const c of escape.held) {
+        this.#shown(c);
+      }
+      if (escape.beyond) {
+        this.#shown(ESC);
+      }
+    }
+  }
+
+  // One character of the cleaned line.
+  #shown(c: string): void {
+    const state = this.#state;
+    if (state.kind === 'prefix') {
+      if (c !== E2E_FAILED_PREFIX[state.matched]) {
+        this.#state = { kind: 'skip' };
+      } else if (state.matched + 1 === E2E_FAILED_PREFIX.length) {
+        this.#state = { kind: 'rest', leading: true, kept: [], later: false };
+      } else {
+        state.matched += 1;
+      }
+    } else if (state.kind === 'rest') {
+      if (state.leading && isWhite(c)) {
+        return;
+      }
+      state.leading = false;
+      if (state.kept.length < MAX_FAILED_TEST_CHARS) {
+        state.kept.push(c);
+      } else if (!isWhite(c)) {
+        state.later = true;
+      }
+    }
+  }
+}
+
+// The index of the first LF or CR of chunk from start, or -1.
+function lineEnd(chunk: Buffer, start: number): number {
+  const lf = chunk.indexOf(0x0a, start);
+  const cr = chunk.indexOf(0x0d, start);
+  return lf === -1 ? cr : cr === -1 ? lf : Math.min(lf, cr);
+}
+
+// Whether something accepts a TCP connection on the host's 127.0.0.1:port within ms (false at once
+// on the signal's abort). An accepted connection is ended, not reset: what the backend sends is
+// read and dropped until it closes, or for at most ms more.
+export function portAnswers(port: number, ms: number, signal?: AbortSignal): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = createConnection({ host: '127.0.0.1', port });
+    const done = (answered: boolean): void => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', aborted);
+      if (answered) {
+        // Not kept open for the runner's process: the run is over for it.
+        socket.resume().end().unref();
+        socket.setTimeout(ms, () => socket.destroy());
+      } else {
+        socket.destroy();
+      }
+      resolve(answered);
+    };
+    const aborted = (): void => done(false);
+    const timer = setTimeout(aborted, ms);
+    signal?.addEventListener('abort', aborted, { once: true });
+    socket.once('connect', () => done(true)).on('error', () => done(false));
+  });
+}
+
+// Pipes two connections into each other, as the forwarder does (src/e2e-forward.ts).
+function joinSockets(a: Socket, b: Socket): void {
+  a.pipe(b);
+  b.pipe(a);
+  const both = (): void => {
+    a.destroy();
+    b.destroy();
+  };
+  a.on('error', both).on('close', both);
+  b.on('error', both).on('close', both);
+}
+
+// The runner's bridges: per port, a Unix socket server at <dir>/<port>.sock whose every connection
+// goes to a new TCP connection to the host's 127.0.0.1:<port>, never anywhere else; the bytes are
+// not read. close destroys every connection and closes every server.
+class Bridges {
+  readonly #servers: Server[] = [];
+  readonly #sockets = new Set<Socket>();
+
+  async open(dir: string, ports: readonly number[]): Promise<void> {
+    for (const port of ports) {
+      const server = createServer({ allowHalfOpen: true }, (inside) => {
+        const host = createConnection({ host: '127.0.0.1', port, allowHalfOpen: true });
+        for (const socket of [inside, host]) {
+          this.#sockets.add(socket);
+          socket.once('close', () => this.#sockets.delete(socket));
+        }
+        joinSockets(inside, host);
+      });
+      this.#servers.push(server);
+      await new Promise<void>((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(socketPath(dir, port), () => {
+          server.off('error', reject);
+          // A connection it could not accept (EMFILE) fails that connection only.
+          server.on('error', () => undefined);
+          resolve();
+        });
+      });
+    }
+  }
+
+  async close(): Promise<void> {
+    for (const socket of this.#sockets) {
+      socket.destroy();
+    }
+    await Promise.all(this.#servers.splice(0).map((server) => new Promise<void>((resolve) => (server.listening ? server.close(() => resolve()) : resolve()))));
+  }
+}
+
+// The first port (in order) on which nothing answers, or undefined when all do (or the signal
+// aborted: the caller checks it).
+async function silentPort(ports: readonly number[], signal: AbortSignal): Promise<number | undefined> {
+  for (const port of ports) {
+    if (!(await portAnswers(port, E2E_PORT_PROBE_MS, signal))) {
+      return port;
+    }
+  }
+  return undefined;
+}
+
+// The bridge's socket of a port in the run directory; the forwarder names it the same way.
+const socketPath = (dir: string, port: number): string => join(dir, `${port}.sock`);
+
+// The forwarder as the build leaves it beside this module.
+const FORWARDER = fileURLToPath(new URL('./e2e-forward.js', import.meta.url));
+
+// An error in a reason: its code when it has one (no path of the host), else its message.
+const errorText =(error: unknown): string => (error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.message : String(error)).slice(0, 300);
+
+// Runs the e2e command once. Never throws: a port that does not answer, a run directory that cannot
+// be made and everything runTestCommand calls unavailable is unavailable; exit 0 passed; any other
+// exit or the timeout failed, unless a port stopped answering during it. The controller's abort
+// returns aborted.
+export async function runE2eCommand(run: E2eRun): Promise<E2eResult> {
+  const clock = run.now ?? Date.now;
+  const startedAt = new Date(clock());
+  const ports = [...new Set(run.ports)];
+  const unavailable = (reason: string): E2eResult => {
+    const ended = new Date(clock());
+    return {
+      aborted: false,
+      record: {
+        command: run.command, started_at: startedAt.toISOString(), ended_at: ended.toISOString(), duration_ms: ended.getTime() - startedAt.getTime(),
+        exit_code: null, timed_out: false, outcome: 'unavailable', reason, output: '', output_truncated: false, ports, failed_tests: [],
+      },
+    };
+  };
+  if (run.signal.aborted) {
+    return { aborted: true };
+  }
+  const invalid = ports.find((port) => !Number.isInteger(port) || port < 1 || port > 65535);
+  if (invalid !== undefined) {
+    return unavailable(`${String(invalid)} is not a TCP port`);
+  }
+  if (run.changed.some((path) => /[\n\0]/u.test(path))) {
+    return unavailable('a changed path holds a line break or a NUL, which E2E_CHANGED_FILES cannot hold');
+  }
+  const silent = await silentPort(ports, run.signal);
+  if (run.signal.aborted) {
+    return { aborted: true };
+  }
+  if (silent !== undefined) {
+    return unavailable(`nothing answers on 127.0.0.1:${silent}`);
+  }
+  let made: string;
+  try {
+    made = await mkdtemp(join(run.tmp ?? tmpdir(), `sf-e2e-${process.pid}-`));
+  } catch (error) {
+    return unavailable(`the run directory could not be made (${errorText(error)})`);
+  }
+  const bridges = new Bridges();
+  try {
+    // By its real path: the sandbox mounts it there, and the sockets' paths are measured there.
+    return await inRunDirectory(run, await realpath(made), ports, bridges, unavailable);
+  } catch (error) {
+    return unavailable(`the e2e run could not be prepared (${errorText(error)})`);
+  } finally {
+    await bridges.close();
+    await rm(made, { recursive: true, force: true, maxRetries: 3 }).catch((error: unknown) => console.error(`The e2e run directory could not be removed (${errorText(error)}).`));
+  }
+}
+
+// The run with its directory made: the changed paths, the forwarder and the bridges, the command,
+// then the ports again after a failure.
+async function inRunDirectory(run: E2eRun, dir: string, ports: number[], bridges: Bridges, unavailable: (reason: string) => E2eResult): Promise<E2eResult> {
+  await chmod(dir, 0o700);
+  if (ports.some((port) => Buffer.byteLength(socketPath(dir, port)) > MAX_SOCKET_PATH_BYTES)) {
+    return unavailable(`the run directory's socket paths are longer than ${MAX_SOCKET_PATH_BYTES} bytes; set a shorter temporary directory`);
+  }
+  const changedFiles = join(dir, 'changed-files');
+  const changed = [...new Set(run.changed)].sort();
+  await writeFile(changedFiles, changed.map((path) => `${path}\n`).join(''), { flag: 'wx', mode: 0o600 });
+  let wrapper: string[] | undefined;
+  if (ports.length > 0) {
+    const forwarder = join(dir, 'forward.mjs');
+    await copyFile(FORWARDER, forwarder, fsConstants.COPYFILE_EXCL);
+    await bridges.open(dir, ports);
+    wrapper = [process.execPath, forwarder, dir, ...ports.map(String), '--'];
+  }
+  const failed = new FailedTests();
+  const result = await runTestCommand({
+    command: run.command, cwd: run.cwd, hidden: run.hidden, timeoutMs: run.timeoutMs, signal: run.signal, ...(run.now !== undefined ? { now: run.now } : {}),
+    ...(run.env !== undefined ? { env: run.env } : {}), mounts: ['--ro-bind', dir, dir], ...(wrapper !== undefined ? { wrapper } : {}),
+    extraEnv: { E2E_CHANGED_FILES: changedFiles, E2E_BASE_COMMIT: run.baseCommit }, onOutput: (chunk, stream) => failed.push(chunk, stream),
+  });
+  if (result.aborted) {
+    return result;
+  }
+  const record: E2eRecord = { ...result.record, ports, failed_tests: failed.finish() };
+  // A run that failed by its exit or its timeout (no reason) may have failed because the backend
+  // went away: then it is unavailable, with that reason. One that failed with a reason of its own,
+  // a changed watched path (configChangedReason, src/test-command.ts) or a watched path that is a
+  // link, stays failed with it, as a config change overrides every outcome of the test step.
+  if (record.outcome === 'failed' && record.reason === undefined) {
+    await bridges.close();
+    const silent = await silentPort(ports, run.signal);
+    if (run.signal.aborted) {
+      return { aborted: true };
+    }
+    if (silent !== undefined) {
+      return { aborted: false, record: { ...record, outcome: 'unavailable', reason: `127.0.0.1:${silent} stopped answering during the run` } };
+    }
+  }
+  return { aborted: false, record };
+}
+
+// Where the sandbox's network reaches: the ports of this machine, or nothing outside it.
+function reachText(ports: readonly number[]): string {
+  const each = ports.map((port) => `127.0.0.1:${port}`);
+  return each.length === 0 ? 'nothing outside it' : `${each.length === 1 ? each[0] : `${each.slice(0, -1).join(', ')} and ${each.at(-1)}`} of this machine`;
+}
+
+// The Fix section of a failed run (titled E2E): the command, where its network reached, how it
+// ended, the failing tests it listed and the output's last lines.
+export function e2eFixContent(record: E2eRecord): string {
+  const listed = record.failed_tests.join('\n');
+  const marks = fence(listed);
+  return [
+    `The factory ran the workspace's e2e command on your worktree, in a sandbox whose network reaches only ${reachText(record.ports)}, and it failed: ${inlineCommand(record.command)}. ${fixEnding(record)} Make the specs pass; do not weaken, skip or delete a spec to get there.`,
+    '',
+    ...(record.failed_tests.length === 0
+      ? [`It listed no failing test (no line that begins with "${E2E_FAILED_PREFIX}").`]
+      : ['The failing tests it listed:', '', `${marks}text`, listed, marks]),
+    '',
+    ...fixOutput(record),
+  ].join('\n');
+}
+
+// The ### Checks line of the e2e run: the command and its result only. An accepted run reads as the
+// run did (could not run, or failed).
+export function e2eChecksLine(record: E2eRecord): string {
+  const command = `${inlineCommand(record.command)} (e2e)`;
+  if (record.outcome === 'passed') {
+    return `- ${command}: passed in ${durationText(record.duration_ms)}.`;
+  }
+  if (record.outcome === 'unavailable' || (record.outcome === 'accepted_failing' && record.accepted_from === 'unavailable')) {
+    return `- ${command}: could not run (${record.reason ?? 'unknown reason'}).`;
+  }
+  return `- ${command}: failed (${failureText(record)}).`;
+}

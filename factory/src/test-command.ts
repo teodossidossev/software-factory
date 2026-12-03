@@ -11,6 +11,9 @@
 // mid-run leaves nothing to clean. The sandbox dies with its parent
 // (--die-with-parent, --unshare-pid), and a timeout or an abort kills its process group. Also the
 // run's record (tests-<N>.json), the Fix section of a failure and the MR text's ### Checks lines.
+// A run may add bwrap mounts after the hidden paths, a wrapper before the start script, variables to
+// the environment and a reader of the output as it comes (the e2e runner, src/e2e-command.ts);
+// without them every argument, the environment and the record are as above.
 // This module knows processes, text and the files of the worktree; it knows nothing about jobs.
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -108,6 +111,14 @@ export interface TestRun {
   now?: () => number;
   // The environment the PATH, LANG and HOME come from (default: process.env).
   env?: NodeJS.ProcessEnv;
+  // bwrap arguments after the hidden paths (bwrapArgs).
+  mounts?: readonly string[];
+  // The argv that runs the start script and the command as its last arguments (bwrapArgs).
+  wrapper?: readonly string[];
+  // Variables added to testEnvironment's.
+  extraEnv?: Readonly<Record<string, string>>;
+  // Each chunk of the output as it comes, by its stream.
+  onOutput?: (chunk: Buffer, stream: 'stdout' | 'stderr') => void;
 }
 
 // The sandbox's shell: tells the runner on fd 3 that the sandbox started, closes fd 3, then runs
@@ -152,15 +163,16 @@ const RUNTIME_DIRS = ['/run'];
 // (the run's private /tmp, in the sandbox's memory: it ends with the sandbox, however the runner
 // ends) and the worktree writable but its .git (a file in a worktree, a folder in a checkout; none
 // in a plain folder), then the runtime directories and the hidden paths over them all (a denied
-// path inside the worktree stays hidden), then the start script with the command.
-export function bwrapArgs(options: { command: string; cwd: string; hidden: readonly HiddenMount[] }): string[] {
+// path inside the worktree stays hidden), then the given mounts, then the wrapper, if any, with the
+// start script and the command.
+export function bwrapArgs(options: { command: string; cwd: string; hidden: readonly HiddenMount[]; mounts?: readonly string[] | undefined; wrapper?: readonly string[] | undefined }): string[] {
   const args = ['--die-with-parent', '--unshare-pid', '--unshare-net', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc'];
   args.push('--tmpfs', '/tmp', '--bind', options.cwd, options.cwd, '--ro-bind-try', join(options.cwd, '.git'), join(options.cwd, '.git'));
   for (const entry of options.hidden) {
     args.push(...(entry.directory ? ['--tmpfs', entry.path, '--remount-ro', entry.path] : ['--ro-bind', '/dev/null', entry.path]));
   }
-  args.push('--chdir', options.cwd);
-  return [...args, '--', '/bin/sh', '-c', START_SCRIPT, 'sh', options.command];
+  args.push(...(options.mounts ?? []), '--chdir', options.cwd);
+  return [...args, '--', ...(options.wrapper ?? []), '/bin/sh', '-c', START_SCRIPT, 'sh', options.command];
 }
 
 // The worktree's agent configuration, which the next Claude Code or Codex session in the worktree
@@ -327,7 +339,7 @@ export class KeptOutput {
 
 // Output as text the records, the Task file and the Stream can hold: no NUL, no ANSI escape
 // sequences, LF line ends.
-function cleanOutput(text: string): string {
+export function cleanOutput(text: string): string {
   // eslint-disable-next-line no-control-regex
   return text.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/gu, '').replace(/\r\n?/gu, '\n').replace(/\0/gu, '');
 }
@@ -392,8 +404,8 @@ async function sandboxed(run: TestRun, cwd: string, hidden: readonly HiddenMount
   const ended = await new Promise<{ code: number | null; signal: NodeJS.Signals | null } | { spawnError: Error }>((resolve) => {
     // Detached: the run's process group is the sandbox's, killed whole. The environment is the
     // sandbox's, so nothing else of the factory's reaches bwrap or the command.
-    const child = spawn('bwrap', bwrapArgs({ command: run.command, cwd, hidden }), {
-      cwd, env: testEnvironment(run.env), stdio: ['ignore', 'pipe', 'pipe', 'pipe'], detached: true,
+    const child = spawn('bwrap', bwrapArgs({ command: run.command, cwd, hidden, mounts: run.mounts, wrapper: run.wrapper }), {
+      cwd, env: { ...testEnvironment(run.env), ...run.extraEnv }, stdio: ['ignore', 'pipe', 'pipe', 'pipe'], detached: true,
     });
     const killGroup = (): void => {
       if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) {
@@ -429,9 +441,13 @@ async function sandboxed(run: TestRun, cwd: string, hidden: readonly HiddenMount
     }
     // The runner does not leave a run behind it (--die-with-parent covers a runner that is killed).
     process.once('exit', killGroup);
-    child.stdout!.on('data', (chunk: Buffer) => output.push(chunk));
+    child.stdout!.on('data', (chunk: Buffer) => {
+      output.push(chunk);
+      run.onOutput?.(chunk, 'stdout');
+    });
     child.stderr!.on('data', (chunk: Buffer) => {
       output.push(chunk);
+      run.onOutput?.(chunk, 'stderr');
       if (!started && stderr.length < 4096) {
         stderr += chunk.toString('utf8');
       }
@@ -526,7 +542,7 @@ export function lastLines(text: string, lines: number, bytes: number): string {
 const longestTicks = (text: string): number => Math.max(0, ...[...text.matchAll(/`+/gu)].map((match) => match[0].length));
 
 // A fence for text: one backtick more than its longest run of backticks, at least three.
-function fence(text: string): string {
+export function fence(text: string): string {
   return '`'.repeat(Math.max(3, longestTicks(text) + 1));
 }
 
@@ -541,24 +557,31 @@ export function inlineCommand(command: string): string {
 // The Fix section of a failed run (titled Tests): the command, how it ended and the output's last
 // lines in a fence.
 export function testsFixContent(record: TestsRecord): string {
-  const tail = lastLines(record.output, FIX_TAIL_LINES, FIX_TAIL_BYTES);
+  return [
+    `The factory ran the workspace's test command on your worktree, in a sandbox without network, and it failed: ${inlineCommand(record.command)}. ${fixEnding(record)} Make the tests pass; do not weaken or skip a test to get there.`,
+    '',
+    ...fixOutput(record),
+  ].join('\n');
+}
+
+// How a failed run ended, as its Fix section says it, and why it failed whatever its exit.
+export function fixEnding(record: TestsRecord): string {
   const ending = record.timed_out
     ? `It timed out after ${durationText(record.duration_ms)} and was stopped.`
     : record.exit_code === null
       ? `It was killed by a signal after ${durationText(record.duration_ms)}, before it exited.`
       : `It exited with ${record.exit_code}.`;
-  const why = record.reason === undefined ? '' : ` It failed because ${record.reason}.`;
-  const lines = [
-    `The factory ran the workspace's test command on your worktree, in a sandbox without network, and it failed: ${inlineCommand(record.command)}. ${ending}${why} Make the tests pass; do not weaken or skip a test to get there.`,
-    '',
-  ];
+  return record.reason === undefined ? ending : `${ending} It failed because ${record.reason}.`;
+}
+
+// The output part of a Fix section, its lines: the output's last lines in a fence, or that it had none.
+export function fixOutput(record: TestsRecord): string[] {
+  const tail = lastLines(record.output, FIX_TAIL_LINES, FIX_TAIL_BYTES);
   if (tail === '') {
-    lines.push('The command wrote no output.');
-  } else {
-    const marks = fence(tail);
-    lines.push(`The last lines of its output${record.output_truncated || tail !== record.output.replace(/\n+$/u, '') ? '' : ' (all of it)'}:`, '', `${marks}text`, tail, marks);
+    return ['The command wrote no output.'];
   }
-  return lines.join('\n');
+  const marks = fence(tail);
+  return [`The last lines of its output${record.output_truncated || tail !== record.output.replace(/\n+$/u, '') ? '' : ' (all of it)'}:`, '', `${marks}text`, tail, marks];
 }
 
 // The ### Checks line of the MR text for the record of the iteration the MR is prepared from: the

@@ -152,7 +152,14 @@ export interface ReviewInput {
   decision_docs?: DecisionDocs;
   // A delta round's material (src/review-delta.ts); absent: the round reviews the whole Patch.
   delta?: DeltaMaterial;
+  // The job's workspace has a test command: the factory runs the whole suite itself once the
+  // reviews are clean, so a Report without that run is not a finding (TEST_COMMAND_REVIEW_LINE).
+  // Absent or false: no such line.
+  testCommand?: boolean;
 }
+
+// The reviewers' line, right after the claims line, when the workspace has a test command.
+export const TEST_COMMAND_REVIEW_LINE = "- The factory runs the workspace's test command itself once the reviews are clean, and a failure comes back to the Implementer as a Tests Fix: a Report without a run of the whole suite is expected, and is not a finding.";
 
 // The buffer's first maxBytes bytes as text, never splitting a UTF-8 character.
 export function cutBuffer(buffer: Buffer, maxBytes: number): string {
@@ -213,7 +220,8 @@ export function reviewPrompt(input: ReviewInput): string {
 // the Handbook's review rules and the material of the iteration: the job's coding rules when it has them, the
 // Task file, the user's messages to the job, the Report, the marked paths (sensitive,
 // outside the Task's scope, deleted), the Patch, inline up to MAX_REVIEW_PATCH_BYTES, and last the
-// list of the workspace's decision documents when it has any. A delta round (input.delta) opens with
+// list of the workspace's decision documents when it has any. With a test command (input.testCommand),
+// the line after the claims line leaves the whole suite to the factory's own run. A delta round (input.delta) opens with
 // its baseline and the rules of items outside the delta (deltaLines), lists the marked paths among
 // the judged ones, and sends the delta as <delta_patch> in place of <patch>, the whole paths'
 // sections as <patch>, and the whole change's file list as <accepted_change>, each inline up to
@@ -234,6 +242,7 @@ export function reviewBody(input: ReviewInput): string[] {
     '',
     ...(delta !== undefined ? deltaLines(delta) : []),
     '- Verify the claims of the Report against the files. Do not trust them.',
+    ...(input.testCommand === true ? [TEST_COMMAND_REVIEW_LINE] : []),
     `- Review the change against the Task file (${TASK_DIR}/${ticket}.md, below), its \`## Review brief\` section when it has one, and the repository standards: AGENTS.md, CLAUDE.md and the docs you find.`,
     ...(rules !== '' ? ['- A review item that is a rule violation names the rule\'s file (and heading) in `problem`.'] : []),
     '- The user\'s messages to the job (<user_decisions>, below) are the user\'s decisions: where one and the Task file disagree, the message wins, and a later message wins over an earlier one. A change that does what a message asked is not an item, nor is a Task requirement the message replaced; a message the change does not follow is one, citing the message in problem.',

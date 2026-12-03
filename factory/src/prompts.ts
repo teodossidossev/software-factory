@@ -12,9 +12,10 @@ import type { CheckFinding } from './task-check.js';
 import { TASK_DIR } from './task-file.js';
 
 // The tests line of FACTORY_PROMPT_RULES, and the one that replaces it when the workspace has a test
-// command: the factory then runs the whole suite itself at Clean, so the Implementer does not.
+// command: the factory then runs the whole suite itself at Clean, so the Implementer does not, even
+// where a recurring check or the Task's Acceptance names it.
 const OWN_SUITE_TESTS_LINE = "- While working, run the tests of the files you change; run the repository's full test suite once, before the report.";
-const FACTORY_SUITE_TESTS_LINE = "- While working, run the tests of the files you change and of the code that calls them; do not run the repository's whole test suite: the factory runs it itself once the reviews are clean.";
+const FACTORY_SUITE_TESTS_LINE = "- While working, run the tests of the files you change and of the code that calls them; do not run the repository's whole test suite, even where a recurring check or the Task's Acceptance names it: the factory runs it itself once the reviews are clean, and a failure comes back to you as a Tests Fix.";
 
 export const FACTORY_PROMPT_RULES = `Rules from the Software Factory:
 - Do not commit, stage, stash, push or switch branches; the factory handles Git after review.

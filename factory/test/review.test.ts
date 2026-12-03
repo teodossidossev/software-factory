@@ -17,7 +17,7 @@ import { JobStore } from '../src/jobs.js';
 import { mrNotes } from '../src/mr-notes.js';
 import { handbookSection, MAX_USER_DECISIONS_CHARS, MAX_USER_MESSAGE_CHARS, userDecisionLines } from '../src/prompts.js';
 import type { FileChange } from '../src/jobs.js';
-import { actedVerdict, decide, fixContent, readOnlySessionOptions, REVIEW_DENIED_TOOLS, REVIEW_SCHEMA, REVIEW_TOOLS, type ReviewItem, reviewPrompt, reviewSessionOptions, runReview, scopeItem, sensitiveItem, unacceptedItems, uniqueNits } from '../src/review.js';
+import { actedVerdict, decide, fixContent, readOnlySessionOptions, REVIEW_DENIED_TOOLS, REVIEW_SCHEMA, REVIEW_TOOLS, type ReviewItem, reviewPrompt, reviewSessionOptions, runReview, scopeItem, sensitiveItem, TEST_COMMAND_REVIEW_LINE, unacceptedItems, uniqueNits } from '../src/review.js';
 import type { HookCallback } from '@anthropic-ai/claude-agent-sdk';
 import { FILE_GUARD } from '../src/sandbox-denials.js';
 import { loadHandbook } from '../src/server.js';
@@ -414,6 +414,29 @@ test('the decision documents: both reviewers\' prompts hold the Handbook\'s rule
     assert.equal(prompt({ decision_docs: { docs: [], left_out: 0 } }), before);
     assert.equal(prompt({ decision_docs: list }), `${before}\n\n${block}`);
     assert.ok(before.endsWith('\n</patch>'));
+  }
+});
+
+// The claims line of both reviewers and the line after it with a test command (SF-346).
+const CLAIMS_LINE = '- Verify the claims of the Report against the files. Do not trust them.';
+const SUITE_REVIEW_LINE = "- The factory runs the workspace's test command itself once the reviews are clean, and a failure comes back to the Implementer as a Tests Fix: a Report without a run of the whole suite is expected, and is not a finding.";
+
+test('with a test command both reviewers\' prompts hold the whole-suite line once, right after the claims line; without one (absent or false) neither holds it, the prompt as before', async () => {
+  const input = { ticket: 'R-1', iteration: 1, task: 't', report: 'r', patch: Buffer.from('p'), patchTruncated: false, files: [], handbook: (await loadHandbook()).text };
+  assert.equal(TEST_COMMAND_REVIEW_LINE, SUITE_REVIEW_LINE);
+  const prompts: Array<(extra: { testCommand?: boolean }) => string> = [
+    (extra) => reviewPrompt({ ...input, ...extra }),
+    (extra) => gatePrompt({ ...input, ...extra, baseCommit: 'abc123' }),
+  ];
+  for (const prompt of prompts) {
+    const before = prompt({});
+    assert.ok(!before.split('\n').includes(SUITE_REVIEW_LINE), before);
+    assert.equal(prompt({ testCommand: false }), before);
+    const lines = prompt({ testCommand: true }).split('\n');
+    assert.equal(lines.filter((line) => line === SUITE_REVIEW_LINE).length, 1);
+    assert.equal(lines[lines.indexOf(CLAIMS_LINE) + 1], SUITE_REVIEW_LINE);
+    // Only that one line is added.
+    assert.equal(lines.filter((line) => line !== SUITE_REVIEW_LINE).join('\n'), before);
   }
 });
 

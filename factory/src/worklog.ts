@@ -17,11 +17,11 @@ import { FactoryError } from './errors.js';
 import {
   configDir as defaultConfigDir, ISSUE_SITE_PATTERN, JIRA_SITE_MESSAGE, loadRegistry, type Registry, saveRegistry, WORKLOG_DAY_MINUTES, type WorklogSettings, worklogSettings,
 } from './registry.js';
-import { type RowResult, type WorklogSession, type WriteResult, writeWorklogs } from './worklog-jira.js';
+import { type RowResult, type WorklogSession, type WriteResult, type WriteRow, writeWorklogs } from './worklog-jira.js';
 import { type RunOutcome, runProposal } from './worklog-run.js';
 import {
   APPROVE_STATES, applyRowEdits, type Day, type DayState, dateOf, dayView, daysBetween, DISMISS_REASONS, type DismissReason, interruptedWrites, isWorkday, localDate, newDay, OPEN_STATES,
-  type DayView, type RowEdit, RUN_STATES, totalMinutes, withProposal, withWriteResults, workdayBefore, WorklogStore, type WrittenRow,
+  type DayView, type RowEdit, RUN_STATES, totalMinutes, withProposal, withWriteResults, workdayBefore, WorklogStore, WRITTEN_ACTIONS, type WrittenRow,
 } from './worklog-store.js';
 
 // The oldest day a run takes, in days before today; the history the list shows.
@@ -227,8 +227,8 @@ export class Worklog {
 
   // With the worklog on, every `proposing` day without its run going becomes failed
   // ("interrupted"), and every `logging` day without its writes going becomes partly_logged, each
-  // add still to write failed as interrupted (a retry checks Jira for them first); off, nothing is
-  // read or written. The dates.
+  // add and update still to write failed as interrupted (a retry checks Jira for them first); off,
+  // nothing is read or written. The dates.
   async recoverInterrupted(): Promise<string[]> {
     if (!(await this.#settings()).on) {
       return [];
@@ -340,11 +340,12 @@ export class Worklog {
   }
 
   // POST api/worklog/<date>/approve and sf worklog approve, on a pending or partly_logged day (a
-  // retry writes the adds still to write). With an add to write, the settings' site and hook are
-  // needed (worklog_jira_unset); the day becomes logging in the same step of the store's queue that
-  // checks it, the adds are written (src/worklog-jira.ts), and the day ends logged or partly_logged
-  // with each row's result. A day without an add closes at once: logged, or partly_logged while a
-  // row has an action Approve does not write. Answers with the day, whatever the writes' outcome.
+  // retry writes the adds and updates still to write). With an add or an update to write, the
+  // settings' site and hook are needed (worklog_jira_unset); the day becomes logging in the same
+  // step of the store's queue that checks it, the adds and updates are written
+  // (src/worklog-jira.ts), and the day ends logged or partly_logged with each row's result. A day
+  // without an add or an update closes at once: logged, or partly_logged while a row has an action
+  // Approve does not write (move, delete). Answers with the day, whatever the writes' outcome.
   async approve(date: string): Promise<DayView> {
     checkDate(date);
     const settings = await this.#requireOn();
@@ -352,20 +353,20 @@ export class Worklog {
     const claimed = await this.store.serial(async () => {
       const day = await this.#openDay(date, APPROVE_STATES, 'approve takes');
       const view = dayView(day);
-      const adds = view.rows.filter((row) => row.action === 'add');
-      if (adds.length === 0) {
+      const writes = view.rows.filter((row) => WRITTEN_ACTIONS.includes(row.action));
+      if (writes.length === 0) {
         const closed = withWriteResults(day, [], this.#now());
         await this.store.writeDay(closed);
-        return { day: closed, adds, write: undefined };
+        return { day: closed, writes, write: undefined };
       }
       if (settings.site === null || settings.hook === null) {
-        throw new FactoryError('worklog_jira_unset', `Approve writes ${adds.length} worklog${adds.length === 1 ? '' : 's'} to Jira and needs the worklog settings "site" (the Jira site's host) and "hook" (the absolute path of your allowlist hook); set both first.`);
+        throw new FactoryError('worklog_jira_unset', `Approve writes ${writes.length} worklog${writes.length === 1 ? '' : 's'} to Jira and needs the worklog settings "site" (the Jira site's host) and "hook" (the absolute path of your allowlist hook); set both first.`);
       }
       const logging: Day = { ...day, state: 'logging', updated_at: this.#now().toISOString() };
       await this.store.writeDay(logging);
       this.#writing.set(date, stop);
       const held = day.rows.flatMap((row) => (row.jira !== null ? [row.jira.worklog_id] : []));
-      return { day: logging, adds, write: { held, site: settings.site, hook: settings.hook } };
+      return { day: logging, writes, write: { held, site: settings.site, hook: settings.hook } };
     });
     this.#changed();
     if (claimed.write === undefined) {
@@ -376,19 +377,23 @@ export class Worklog {
       result = await writeWorklogs({
         date, ...claimed.write, signal: stop.signal,
         // An add is never deleted, so it has a start; an empty one would fail every row, not write it.
-        // An unconfirmed row goes with the issue, time and start its write was sent with (the rows
-        // keep them equal; these are what the retry's read must find).
-        rows: claimed.adds.map((row) => ({
-          id: row.id, comment: row.comment, unconfirmed: row.unconfirmed !== undefined,
-          ...(row.unconfirmed ?? { issue: row.issue, minutes: row.minutes, start: row.start ?? '' }),
-        })),
+        // An unconfirmed add goes with the issue, time and start its write was sent with (the rows
+        // keep them equal; these are what the retry's read must find). An update goes with its
+        // snapshot's worklog id and issue, unconfirmed when the snapshot is unsure.
+        rows: claimed.writes.map((row): WriteRow => (row.action === 'update' && row.jira !== null
+          ? { id: row.id, action: 'update', issue: row.issue, minutes: row.minutes, comment: row.comment, worklogId: row.jira.worklog_id, jiraIssue: row.jira.issue, unconfirmed: row.jira.unsure === true }
+          : {
+            id: row.id, action: 'add', comment: row.comment, unconfirmed: row.unconfirmed !== undefined,
+            ...(row.unconfirmed ?? { issue: row.issue, minutes: row.minutes, start: row.start ?? '' }),
+          })),
         claudePath: this.#write.claudePath, model: this.#write.model, session: this.#write.writeSession,
       });
     } catch (error) { // writeWorklogs answers every failure itself; anything else is logged, not stored
       console.error(error);
       const failure = 'The writes failed inside the factory; see sf serve\'s log, then approve again.';
-      // Whether a write was sent is unknown: every add may be in Jira.
-      result = { rows: claimed.adds.map((row): RowResult => ({ row: row.id, result: 'failed', reason: failure, unconfirmed: true })), failure };
+      // Whether a write was sent is unknown: every add and update may be in Jira (an update's
+      // snapshot becomes unsure).
+      result = { rows: claimed.writes.map((row): RowResult => ({ row: row.id, result: 'failed', reason: failure, unconfirmed: true })), failure };
     }
     const day = await this.store.serial(async () => {
       try {

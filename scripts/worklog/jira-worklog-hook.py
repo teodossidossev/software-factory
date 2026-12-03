@@ -10,13 +10,16 @@ whose name contains "atlassian", in any case) whose operation name (tool_input.n
 the user's other Jira and Confluence tools work as before.
 
 A worklog call may have only the top-level keys name, inputs and cloudId. The one worklog
-operation it lets through is an add: addOrEditJiraIssueWorklog without a worklogId, whose inputs
-are only cloudId, issueIdOrKey, timeSpent, started and comment, each valid; timeSpent is "<H>h",
-"<M>m" or "<H>h <M>m" (H 1 to 12, M 1 to 59, no leading zero), 1 to 720 minutes in all; started
-is a real date and time, with an offset from -14:00 to +14:00 if it has one; a cloudId, wherever
-it is given, is a non-empty id or host name (null is not). Every
-other worklog call (an update, a delete, any other operation) and every invalid add is denied
-with the reason. Input it cannot read is denied too (exit 2). Python 3.10+, standard library only.
+operation it lets through is addOrEditJiraIssueWorklog, in two forms. An add has no worklogId, and
+its inputs are only cloudId, issueIdOrKey, timeSpent, started and comment. An update has a
+worklogId that is a string of 1 to 20 digits, and its inputs are only cloudId, issueIdOrKey,
+worklogId, timeSpent and comment: it never changes a worklog's start. In both, each input is
+valid: timeSpent is "<H>h", "<M>m" or "<H>h <M>m" (H 1 to 12, M 1 to 59, no leading zero), 1 to
+720 minutes in all, so never "0h"; started is a real date and time, with an offset from -14:00 to
++14:00 if it has one; a cloudId, wherever it is given, is a non-empty id or host name (null is
+not). Every other worklog call (an update with started or another worklogId, a delete, any other
+operation) and every invalid add or update is denied with the reason. Input it cannot read is
+denied too (exit 2). Python 3.10+, standard library only.
 """
 
 import datetime
@@ -28,6 +31,8 @@ TOOL = re.compile(r"mcp__(.+)__(executeWrite|executeDestructive)")
 ADD = "addOrEditJiraIssueWorklog"
 TOP_KEYS = {"name", "inputs", "cloudId"}
 ADD_KEYS = {"cloudId", "issueIdOrKey", "timeSpent", "started", "comment"}
+UPDATE_KEYS = {"cloudId", "issueIdOrKey", "worklogId", "timeSpent", "comment"}
+WORKLOG_ID = re.compile(r"[0-9]{1,20}", re.ASCII)
 HOURS = r"([1-9]|1[0-2])h"
 MINUTES = r"([1-9]|[1-5][0-9])m"
 TIME_SPENT = re.compile(rf"(?:{HOURS}|{MINUTES}|{HOURS} {MINUTES})")
@@ -72,11 +77,29 @@ def time_spent_minutes(value):
     return total if 1 <= total <= 720 else None
 
 
+def problem_of_update(tool_input, inputs):
+    """The reason an update (a call with a worklogId) is refused, or None when it is valid."""
+    worklog_id = inputs["worklogId"]
+    if not (isinstance(worklog_id, str) and WORKLOG_ID.fullmatch(worklog_id)):
+        return "worklogId must be a string of 1 to 20 digits"
+    if "started" in inputs:
+        return "changing a worklog's start (started with a worklogId) is not allowed"
+    unknown = sorted(set(inputs) - UPDATE_KEYS)
+    if unknown:
+        return f"inputs {', '.join(unknown)} not allowed; an update takes only {', '.join(sorted(UPDATE_KEYS))}"
+    return problem_of_values(tool_input, inputs)
+
+
 def problem_of_add(tool_input, inputs):
     """The reason an add is refused, or None when it is valid."""
     unknown = sorted(set(inputs) - ADD_KEYS)
     if unknown:
         return f"inputs {', '.join(unknown)} not allowed; an add takes only {', '.join(sorted(ADD_KEYS))}"
+    return problem_of_values(tool_input, inputs)
+
+
+def problem_of_values(tool_input, inputs):
+    """The reason an add's or an update's values are refused, or None when they are valid."""
     # A cloudId given (at the top level or in inputs) must be valid, null included.
     for holder in (tool_input, inputs):
         if "cloudId" in holder and not (isinstance(holder["cloudId"], str) and CLOUD_ID.fullmatch(holder["cloudId"])):
@@ -116,9 +139,9 @@ def problem_of(call):
     if not isinstance(inputs, dict):
         return "inputs must be an object"
     if name != ADD:
-        return f"{name} is not allowed: only {ADD} adding a new worklog is"
+        return f"{name} is not allowed: only {ADD} adding a new worklog or updating one's time and comment is"
     if "worklogId" in inputs:
-        return "updating a worklog (worklogId) is not allowed: only adding a new one is"
+        return problem_of_update(tool_input, inputs)
     return problem_of_add(tool_input, inputs)
 
 

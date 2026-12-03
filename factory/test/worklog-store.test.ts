@@ -38,6 +38,11 @@ test('each row\'s action: add when not in Jira; with a Jira snapshot delete, mov
   assert.equal(rowAction({ ...inJira, issue: 'ABC-3' }), 'move');
   assert.equal(rowAction({ ...inJira, issue: 'ABC-3', minutes: 10 }), 'move');
   assert.equal(rowAction({ ...inJira, deleted: true }), 'delete');
+  // An unsure snapshot (Jira may differ from it): update even when the row equals it; delete and move stay.
+  const unsure: Row = { ...inJira, jira: { ...inJira.jira!, unsure: true } };
+  assert.equal(rowAction(unsure), 'update');
+  assert.equal(rowAction({ ...unsure, deleted: true }), 'delete');
+  assert.equal(rowAction({ ...unsure, issue: 'ABC-3' }), 'move');
   assert.deepEqual(dayView(dayWith([row('r1'), inJira, { ...inJira, id: 'r3', deleted: true }])).rows.map((each) => each.action), ['add', null, 'delete']);
 });
 
@@ -133,21 +138,21 @@ test('row edits are refused with invalid_row naming the row and the field; nothi
   }
 });
 
-test('Generate now: edited, added, left out and Jira rows stay; a re-proposed worklog_id refreshes its row, not added twice; untouched proposed rows, left out and meetings are replaced', () => {
+test('Generate now: edited, added, left out and Jira rows stay; a re-proposed worklog_id refreshes its row (Jira\'s start wins, edited or not), not added twice; untouched proposed rows, left out and meetings are replaced', () => {
   const day = dayWith([
     row('r1', { issue: 'ABC-1' }),
     row('r2', { issue: 'ABC-2', edited: true, minutes: 15 }),
     row('r3', { origin: 'added', issue: 'ABC-3' }),
     row('r4', { origin: 'left_out', issue: 'ABC-4' }),
     row('r5', { origin: 'jira', issue: 'ABC-5', minutes: 30, jira: jira('ABC-5', 30, '', 'wl-1') }),
-    row('r6', { origin: 'jira', issue: 'ABC-6', minutes: 20, edited: true, comment: 'mine', jira: jira('ABC-6', 30, '', 'wl-2') }),
+    row('r6', { origin: 'jira', issue: 'ABC-6', minutes: 20, edited: true, comment: 'mine', started: '08:00', jira: jira('ABC-6', 30, '', 'wl-2') }),
   ], { left_out: [{ label: 'old', reason: 'old' }] });
   const proposal: Proposal = {
     version: 1, date: '2026-11-09',
     rows: [
       { issue: 'ABC-7', minutes: 60, comment: 'new', kind: 'task' },
       { issue: 'ABC-5', minutes: 45, comment: 'synced', kind: 'task', worklog_id: 'wl-1' },
-      { issue: 'ABC-6', minutes: 40, comment: 'theirs', kind: 'task', worklog_id: 'wl-2' },
+      { issue: 'ABC-6', minutes: 40, comment: 'theirs', kind: 'task', started: '13:30', worklog_id: 'wl-2' },
       { issue: 'ABC-8', minutes: 25, comment: '', kind: 'meeting', started: '11:00', worklog_id: 'wl-3' },
     ],
     left_out: [{ label: 'lunch', reason: 'not work' }],
@@ -165,6 +170,8 @@ test('Generate now: edited, added, left out and Jira rows stay; a re-proposed wo
     ['r8', 'jira', 'ABC-8', 25, ''],
   ]);
   assert.deepEqual(next.rows.find((each) => each.id === 'r6')!.jira, jira('ABC-6', 40, 'theirs', 'wl-2'));
+  // The edited Jira row takes the start Jira has, and keeps its own time and comment.
+  assert.deepEqual(['started', 'minutes', 'comment'].map((key) => next.rows.find((each) => each.id === 'r6')![key as keyof Row]), ['13:30', 20, 'mine']);
   assert.deepEqual(next.rows.find((each) => each.id === 'r8')!.jira, jira('ABC-8', 25, '', 'wl-3'));
   assert.equal(next.rows.find((each) => each.id === 'r8')!.started, '11:00');
   assert.deepEqual(next.left_out, proposal.left_out);

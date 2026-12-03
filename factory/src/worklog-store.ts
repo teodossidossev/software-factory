@@ -104,8 +104,10 @@ export type Proposal = z.infer<typeof PROPOSAL>;
 export type ProposalRow = z.infer<typeof PROPOSAL_ROW>;
 export type LeftOut = z.infer<typeof LEFT_OUT>;
 
-// A row as Jira has it: set when the row is in Jira.
-const JIRA = z.strictObject({ issue: issueKey, minutes: rowMinutes, comment, worklog_id: worklogId });
+// A row as Jira has it: set when the row is in Jira. unsure: an update, delete or move of it was
+// sent without a confirmation, or interrupted, so Jira may differ from the snapshot; until a
+// confirmed answer or a read that shows Jira equal to the row, the row keeps an action (rowAction).
+const JIRA = z.strictObject({ issue: issueKey, minutes: rowMinutes, comment, worklog_id: worklogId, unsure: z.literal(true).optional() });
 // The issue, time and start an unconfirmed write was sent with (the row's unconfirmed).
 const SENT = z.strictObject({ issue: issueKey, minutes: rowMinutes, start: clock });
 const ROW = z.strictObject({
@@ -116,8 +118,8 @@ const ROW = z.strictObject({
   edited: z.boolean(),
   jira: JIRA.nullable(),
   deleted: z.boolean(),
-  // The last write to Jira (null until Approve writes the row) and why the row is not in Jira: the
-  // write's failure, or NOT_WRITTEN_YET for an action Approve does not write (null when none).
+  // The last write to Jira (null until Approve writes the row) and why the row is not in Jira as it
+  // is: the write's failure, or NOT_WRITTEN_YET for an action Approve does not write (null when none).
   result: z.enum(['logged', 'failed']).nullable(),
   reason: z.string().nullable(),
   // An add whose write Jira may hold without the factory knowing it (sent without a confirmation,
@@ -164,7 +166,8 @@ export function newDay(date: string, now: Date): Day {
 // ---------- The rules of a day ----------
 
 // The row's action at approval: add when it is not in Jira; with a Jira snapshot, delete when
-// deleted, move when the issue changed, update when the minutes or the comment changed, else none.
+// deleted, move when the issue changed, update when the minutes or the comment changed or the
+// snapshot is unsure (Jira may differ from it), else none.
 export function rowAction(row: Row): RowAction {
   if (row.jira === null) {
     return 'add';
@@ -175,7 +178,7 @@ export function rowAction(row: Row): RowAction {
   if (row.issue !== row.jira.issue) {
     return 'move';
   }
-  return row.minutes !== row.jira.minutes || row.comment !== row.jira.comment ? 'update' : null;
+  return row.minutes !== row.jira.minutes || row.comment !== row.jira.comment || row.jira.unsure === true ? 'update' : null;
 }
 
 const minuteOf = (time: string): number => Number(time.slice(0, 2)) * 60 + Number(time.slice(3, 5));
@@ -392,8 +395,10 @@ function proposedRow(row: ProposalRow, id: string): Row {
 
 // A run's valid proposal on the day (first run or Generate now): the rows the user edited or
 // added (or made of a left out item) and the rows in Jira stay; a proposal row whose worklog_id is
-// a kept row's only refreshes that row's snapshot (and its fields, when the user did not edit it);
-// every untouched proposed row is replaced; left out and meetings are replaced. The day is pending.
+// a kept row's only refreshes that row's snapshot (an unsure one stays unsure), its start when the
+// proposal row has one (Jira's start wins, edited or not), and its other fields when the user did
+// not edit it; every untouched proposed row is replaced; left out and meetings are replaced. The
+// day is pending.
 export function withProposal(day: Day, proposal: Proposal, now: Date): Day {
   let nextId = day.next_id;
   const kept = day.rows.filter((row) => row.edited || row.origin === 'added' || row.origin === 'left_out' || row.jira !== null).map((row) => ({ ...row }));
@@ -401,9 +406,12 @@ export function withProposal(day: Day, proposal: Proposal, now: Date): Day {
   for (const row of proposal.rows) {
     const match = row.worklog_id === undefined ? undefined : kept.find((each) => each.jira?.worklog_id === row.worklog_id);
     if (match !== undefined) {
-      match.jira = { issue: row.issue, minutes: row.minutes, comment: row.comment, worklog_id: row.worklog_id! };
+      match.jira = { issue: row.issue, minutes: row.minutes, comment: row.comment, worklog_id: row.worklog_id!, ...(match.jira?.unsure === true ? { unsure: true as const } : {}) };
+      if (row.started !== undefined) {
+        match.started = row.started;
+      }
       if (!match.edited) {
-        Object.assign(match, { issue: row.issue, minutes: row.minutes, comment: row.comment, kind: row.kind }, row.started !== undefined ? { started: row.started } : {});
+        Object.assign(match, { issue: row.issue, minutes: row.minutes, comment: row.comment, kind: row.kind });
       }
       continue;
     }
@@ -419,48 +427,60 @@ export function withProposal(day: Day, proposal: Proposal, now: Date): Day {
 
 // ---------- Approve's results ----------
 
-// The reason of a row whose action (update, move, delete) Approve does not write yet.
+// The reason of a row whose action (move, delete) Approve does not write yet.
 export const NOT_WRITTEN_YET = 'needs SF-335';
 export const INTERRUPTED = 'interrupted: sf serve stopped while the worklogs were written. Approve again: the retry checks Jira for them first.';
 
-// One row's result of Approve's writes (src/worklog-jira.ts): in Jira with this worklog id, or
-// failed. A worklog Jira already had gives its comment too; a failed row says whether Jira may
-// hold its write all the same (unconfirmed).
+// The actions Approve writes.
+export const WRITTEN_ACTIONS: readonly RowAction[] = ['add', 'update'];
+
+// One row's result of Approve's writes (src/worklog-jira.ts): in Jira with this worklog id (an
+// add written or found there, an update confirmed or shown done), or failed. A worklog Jira already
+// had gives its comment too; a failed row says whether Jira may hold its write all the same
+// (unconfirmed).
 export type WrittenRow = { row: string; worklog_id: string; comment?: string } | { row: string; reason: string; unconfirmed: boolean };
 
-// The day after Approve: a row written or found in Jira becomes a Jira row (its snapshot its own
-// fields, with the comment Jira has for a worklog found there, its result logged; a comment that
-// differs from the row's leaves an update, NOT_WRITTEN_YET); a failed row keeps its reason, and
-// its issue, time and start as unconfirmed when Jira may hold its write, else none; a row whose
-// action Approve does not write gets NOT_WRITTEN_YET. The day is logged when no row has an action
-// left, else partly_logged.
+// The day after Approve, each result read by its row's action. An add written or found in Jira
+// becomes a Jira row (its snapshot its own fields, with the comment Jira has for a worklog found
+// there, its result logged and its reason null; a comment that differs from the row's leaves the
+// action update, for the next approve); a failed add keeps its reason, and its issue, time and
+// start as unconfirmed when Jira may hold its write, else none. An update in Jira takes the row's
+// issue, time and comment as its snapshot, without unsure, its result logged; a failed update
+// keeps its snapshot, unsure when Jira may hold the update (else as it was), with its reason. A
+// row whose action Approve does not write (move, delete) gets NOT_WRITTEN_YET. The day is logged
+// when no row has an action left, else partly_logged.
 export function withWriteResults(day: Day, results: readonly WrittenRow[], now: Date): Day {
   const byRow = new Map(results.map((result) => [result.row, result]));
   const starts = startTimes(day.rows);
   const rows = day.rows.map((given, index): Row => {
     const result = byRow.get(given.id);
-    if (result !== undefined && rowAction(given) === 'add') {
+    const action = rowAction(given);
+    if (result !== undefined && action === 'add') {
       const { unconfirmed: _before, ...row } = given;
       const start = starts[index];
       if (!('worklog_id' in result)) {
         // An add is never deleted, so it has a start.
         return { ...row, result: 'failed', reason: result.reason, ...(result.unconfirmed && typeof start === 'string' ? { unconfirmed: { issue: row.issue, minutes: row.minutes, start } } : {}) };
       }
-      const inJira: Row = { ...row, jira: { issue: row.issue, minutes: row.minutes, comment: result.comment ?? row.comment, worklog_id: result.worklog_id }, result: 'logged', reason: null };
-      return rowAction(inJira) === null ? inJira : { ...inJira, reason: NOT_WRITTEN_YET };
+      return { ...row, jira: { issue: row.issue, minutes: row.minutes, comment: result.comment ?? row.comment, worklog_id: result.worklog_id }, result: 'logged', reason: null };
     }
-    const row = given;
-    const action = rowAction(row);
-    return action !== null && action !== 'add' ? { ...row, reason: NOT_WRITTEN_YET } : row;
+    if (result !== undefined && action === 'update' && given.jira !== null) {
+      if (!('worklog_id' in result)) {
+        return { ...given, jira: result.unconfirmed ? { ...given.jira, unsure: true } : given.jira, result: 'failed', reason: result.reason };
+      }
+      return { ...given, jira: { issue: given.issue, minutes: given.minutes, comment: given.comment, worklog_id: result.worklog_id }, result: 'logged', reason: null };
+    }
+    return action !== null && !WRITTEN_ACTIONS.includes(action) ? { ...given, reason: NOT_WRITTEN_YET } : given;
   });
   return { ...day, rows, state: rows.some((row) => rowAction(row) !== null) ? 'partly_logged' : 'logged', updated_at: now.toISOString() };
 }
 
-// A day left logging by an earlier sf serve: partly_logged, each add still to write failed as
-// INTERRUPTED and unconfirmed (its write may have been sent; the rows did not change while the day
-// was logging, so their issue, time and start are those it was written with).
+// A day left logging by an earlier sf serve: partly_logged, each add and update still to write
+// failed as INTERRUPTED and unconfirmed (its write may have been sent; the rows did not change
+// while the day was logging, so an add's issue, time and start are those it was written with; an
+// update's snapshot becomes unsure).
 export function interruptedWrites(day: Day, now: Date): Day {
-  return withWriteResults(day, day.rows.filter((row) => rowAction(row) === 'add').map((row) => ({ row: row.id, reason: INTERRUPTED, unconfirmed: true })), now);
+  return withWriteResults(day, day.rows.filter((row) => WRITTEN_ACTIONS.includes(rowAction(row))).map((row) => ({ row: row.id, reason: INTERRUPTED, unconfirmed: true })), now);
 }
 
 // ---------- The store ----------

@@ -3,7 +3,8 @@
 // allowlist hooks (sh scripts of the test, and the repository's hook template run with python3):
 // the writes once each, the factory's own check of every call, the user's hook on every call, the
 // duplicates the read shows, the unconfirmed writes, the read that shows too many, the session's
-// failures, the retry, the states and the recovery, the timeSpent and started forms.
+// failures, the retry, the states and the recovery, the timeSpent and started forms, and the
+// updates of rows in Jira (the read's verdict, the refused calls, the unsure snapshots, the ids).
 process.env.TZ = 'Europe/Sofia';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -62,6 +63,9 @@ const hookCalls = async (): Promise<Array<{ tool_name: string; tool_input: any }
 
 const row = (id: string, issue: string, minutes: number, comment = 'work', over: Partial<Row> = {}): Row =>
   ({ id, origin: 'proposed', issue, minutes, comment, kind: 'task', edited: false, jira: null, deleted: false, result: null, reason: null, ...over });
+// A row in Jira with the given worklog id: its snapshot the row's own values, changed by snapshot.
+const jiraRow = (id: string, issue: string, minutes: number, comment: string, worklogId: string, snapshot: Partial<NonNullable<Row['jira']>> = {}, over: Partial<Row> = {}): Row =>
+  row(id, issue, minutes, comment, { origin: 'jira', result: 'logged', jira: { issue, minutes, comment, worklog_id: worklogId, ...snapshot }, ...over });
 
 // ---------- A fake Jira and a model that makes the prompt's calls ----------
 
@@ -90,16 +94,41 @@ class FakeJira {
     if (override !== undefined) {
       return override;
     }
+    if (input.inputs.worklogId !== undefined) {
+      const updated = this.update(issue, input.inputs);
+      return updated === undefined ? { errorMessages: ['Worklog not found.'], errors: {} } : { content: [{ type: 'text', text: JSON.stringify({ ...updated, issueId: '10' }) }] };
+    }
     return { content: [{ type: 'text', text: JSON.stringify({ ...this.add(issue, input.inputs), issueId: '10' }) }] };
   }
 
   // A new worklog of the issue, as Jira stores it.
   add(issue: string, inputs: { timeSpent: string; started: string; comment: string }): JiraWorklog {
-    const [, hours = '0', minutes = '0'] = /^(?:(\d+)h)? ?(?:(\d+)m)?$/.exec(inputs.timeSpent) ?? [];
-    const worklog = { id: String(this.nextId++), started: inputs.started, timeSpentSeconds: (Number(hours) * 60 + Number(minutes)) * 60, ...(inputs.comment !== '' ? { comment: document(inputs.comment) } : {}) };
+    const worklog = { id: String(this.nextId++), started: inputs.started, timeSpentSeconds: secondsOf(inputs.timeSpent), ...(inputs.comment !== '' ? { comment: document(inputs.comment) } : {}) };
     this.worklogs.set(issue, [...(this.worklogs.get(issue) ?? []), worklog]);
     return worklog;
   }
+
+  // An edit of a worklog the issue holds: its seconds and comment set, its start kept; undefined
+  // when the issue holds no worklog with that id.
+  update(issue: string, inputs: { worklogId: string; timeSpent: string; comment: string }): JiraWorklog | undefined {
+    const worklog = (this.worklogs.get(issue) ?? []).find((each) => each.id === inputs.worklogId);
+    if (worklog === undefined) {
+      return undefined;
+    }
+    worklog.timeSpentSeconds = secondsOf(inputs.timeSpent);
+    if (inputs.comment !== '') {
+      worklog.comment = document(inputs.comment);
+    } else {
+      delete worklog.comment;
+    }
+    return worklog;
+  }
+}
+
+// The seconds of a timeSpent such as 1h 30m.
+function secondsOf(timeSpent: string): number {
+  const [, hours = '0', minutes = '0'] = /^(?:(\d+)h)? ?(?:(\d+)m)?$/.exec(timeSpent) ?? [];
+  return (Number(hours) * 60 + Number(minutes)) * 60;
 }
 
 interface Call { tool: string; input: unknown }
@@ -159,7 +188,8 @@ function fakeSession(jira: FakeJira, script: Script = {}): { session: WorklogSes
       await post({ hook_event_name: 'PostToolUse', ...base, tool_response: response }, id, { signal: options.signal });
       if (row !== undefined) {
         const text = JSON.stringify(response);
-        output.rows.push({ row, result: 'written', worklog_id: /\\"id\\":\\"(\d+)\\"/.exec(text)?.[1] ?? '', message: '' });
+        const update = (call.input as { inputs?: { worklogId?: string } }).inputs?.worklogId !== undefined;
+        output.rows.push({ row, result: update ? 'updated' : 'written', worklog_id: /\\"id\\":\\"(\d+)\\"/.exec(text)?.[1] ?? '', message: '' });
       }
     };
     if (script.concurrent === true) { // the reads one by one, then every write at once
@@ -258,13 +288,17 @@ test('approve writes each add once through the hook: two worklogs with the exact
   assert.deepEqual((await t.worklog.list()).history.map((each) => [each.date, each.state]), [[DAY, 'logged']]);
 });
 
-test('the hook template accepts the factory\'s writes', { skip: noPython }, async () => {
-  const t = await setUp([row('r1', 'ABC-1', 15), row('r2', 'ABC-2', 720, 'long day'), row('r3', 'ABC-3', 61)], { hook: TEMPLATE });
+test('the hook template accepts the factory\'s writes: adds and an update', { skip: noPython }, async () => {
+  const jira = new FakeJira();
+  jira.worklogs.set('ABC-4', [{ id: '20004', started: '2026-11-10T08:00:00.000+0200', timeSpentSeconds: 1800, comment: 'old' }]);
+  const update = jiraRow('r4', 'ABC-4', 45, 'changed', '20004', { minutes: 30, comment: 'old' }, { started: '08:00' });
+  const t = await setUp([row('r1', 'ABC-1', 15), row('r2', 'ABC-2', 720, 'long day'), row('r3', 'ABC-3', 61), update], { hook: TEMPLATE, jira });
   const day = await t.worklog.approve(DAY);
-  assert.deepEqual([day.state, t.jira.writes], ['logged', 3]);
+  assert.deepEqual([day.state, t.jira.writes, states(day)[3]], ['logged', 4, ['r4', null, 'logged', null, '20004']]);
+  assert.deepEqual(jira.worklogs.get('ABC-4'), [{ id: '20004', started: '2026-11-10T08:00:00.000+0200', timeSpentSeconds: 2700, comment: document('changed') }]);
 });
 
-test('the factory\'s check: a write that differs from its row in any field, a second write of a row, a worklogId, a visibility, another operation or tool is refused; the hook never sees them', async () => {
+test('the factory\'s check: a write that differs from its row in any field, a second write of a row, a worklogId that is no update of a row, a visibility, another operation or tool is refused; the hook never sees them', async () => {
   const mutations: Array<(input: any) => void> = [
     (input) => { input.inputs.issueIdOrKey = 'ABC-9'; },
     (input) => { input.inputs.timeSpent = '60m'; },
@@ -307,8 +341,8 @@ test('the factory\'s check: a write that differs from its row in any field, a se
     assert.match(refused(answer) ?? '', /refused/, String(index));
   }
   assert.match(refused(answers[1]), /do not equal a row to write/);
-  assert.match(refused(answers[8]), /no worklogId and no visibility/);
-  assert.match(refused(answers[9]), /no worklogId and no visibility/);
+  assert.match(refused(answers[8]), /the arguments do not equal an update of a row, exactly/);
+  assert.match(refused(answers[9]), /this session never sets a worklog's visibility/);
   assert.deepEqual(answers.at(-2), {});
   assert.match(refused(answers.at(-1)), /already written in this session/);
   // One write reached Jira and the hook (and the read); the row is written once.
@@ -383,7 +417,7 @@ test('a row that matches a worklog another row already holds is not written eith
   assert.deepEqual([retry.state, retry.rows[1]!.result, retry.rows[1]!.jira], ['partly_logged', 'failed', null]);
 });
 
-test('a duplicate takes the comment Jira has: a different one leaves an update ("needs SF-335"), one the factory cannot read fails the row', async () => {
+test('a duplicate takes the comment Jira has: a different one leaves an update, which the next approve writes with the row\'s comment; one the factory cannot read fails the row', async () => {
   const jira = new FakeJira();
   const unreadable = { type: 'doc', version: 1, content: [{ type: 'paragraph', content: [{ type: 'unknownNode' }] }] };
   jira.worklogs.set('ABC-1', [{ id: '20001', started: '2026-11-10T09:00:00.000+0200', timeSpentSeconds: 3600, comment: document('Code review\nof the login') }]);
@@ -392,11 +426,22 @@ test('a duplicate takes the comment Jira has: a different one leaves an update (
   const t = await setUp([row('r1', 'ABC-1', 60, 'Code review\nof the login'), row('r2', 'ABC-2', 30, 'review'), row('r3', 'ABC-3', 15, 'x')], { jira });
   const day = await t.worklog.approve(DAY);
   assert.equal(jira.writes, 0);
-  assert.deepEqual(states(day).slice(0, 2), [['r1', null, 'logged', null, '20001'], ['r2', 'update', 'logged', NOT_WRITTEN_YET, '20002']]);
+  assert.deepEqual(states(day).slice(0, 2), [['r1', null, 'logged', null, '20001'], ['r2', 'update', 'logged', null, '20002']]);
   assert.deepEqual(day.rows[1]!.jira, { issue: 'ABC-2', minutes: 30, comment: 'by hand', worklog_id: '20002' });
   assert.deepEqual([day.rows[2]!.result, day.rows[2]!.jira], ['failed', null]);
   assert.match(day.rows[2]!.reason!, /^Jira already has this worklog \(20003\), but its comment is not a text of at most 500 characters the factory can read/);
   assert.equal(day.state, 'partly_logged');
+  // The session that found it did not list the update; the next approve writes the row's comment over Jira's.
+  assert.ok(!/^ {3}Row r\d+: .*"worklogId"/m.test(t.seen.prompt!));
+  await writeFile(hookLog, '');
+  const retry = await t.worklog.approve(DAY);
+  assert.equal(jira.writes, 1);
+  assert.deepEqual((await hookCalls()).filter((call) => call.tool_name === WRITE_TOOL).map((call) => call.tool_input), [
+    { name: ADD_WORKLOG, cloudId: SITE, inputs: { issueIdOrKey: 'ABC-2', worklogId: '20002', timeSpent: '30m', comment: 'review' } },
+  ]);
+  assert.deepEqual(states(retry).slice(0, 2), [['r1', null, 'logged', null, '20001'], ['r2', null, 'logged', null, '20002']]);
+  assert.deepEqual(retry.rows[1]!.jira, { issue: 'ABC-2', minutes: 30, comment: 'review', worklog_id: '20002' });
+  assert.equal(jira.worklogs.get('ABC-2')![0]!.started, '2026-11-10T10:00:00.000+0200');
 });
 
 test('two rows that are the same worklog (issue, start and time) in one approval: one write only, the other ends held; also when the writes come at once; a retry writes nothing', async () => {
@@ -462,7 +507,7 @@ test('a passed write without a parseable id is failed as unconfirmed; the retry 
   assert.deepEqual([retry.state, states(retry)], ['logged', [['r1', null, 'logged', null, '30001'], ['r2', null, 'logged', null, '30002']]]);
 });
 
-test('an unconfirmed write keeps its row\'s issue, time and start until a retry checks Jira: a change of them, a move of its start by the rows before it, a removal or a delete is refused; its comment may change; the retry finds the write and writes nothing twice', async () => {
+test('an unconfirmed write keeps its row\'s issue, time and start until a retry checks Jira: a change of them, a move of its start by the rows before it, a removal or a delete is refused; its comment may change; the retry finds the write and writes nothing twice, and updates a written row whose time changed', async () => {
   const jira = new FakeJira();
   const t = await setUp([row('r1', 'ABC-1', 60), row('r2', 'ABC-2', 30)], { jira });
   // ABC-1's write reaches Jira, but its answer holds no id.
@@ -494,10 +539,13 @@ test('an unconfirmed write keeps its row\'s issue, time and start until a retry 
   const edited = await t.worklog.rows(DAY, [{ ...r1, comment: 'login review' }, { ...r2, minutes: 45 }]);
   assert.deepEqual(edited.rows[0]!.unconfirmed, sent);
   const writes = jira.writes;
+  await writeFile(hookLog, '');
   const retry = await t.worklog.approve(DAY);
-  assert.equal(jira.writes, writes);
-  // r1 takes the write the read found; Jira has the comment it was written with, so the new one is an update.
-  assert.deepEqual(states(retry), [['r1', 'update', 'logged', NOT_WRITTEN_YET, '30001'], ['r2', 'update', 'logged', NOT_WRITTEN_YET, '30002']]);
+  // One write more: r2's update; r1's add is not written twice.
+  assert.equal(jira.writes, writes + 1);
+  assert.deepEqual((await hookCalls()).filter((call) => call.tool_name === WRITE_TOOL).map((call) => call.tool_input.inputs), [{ issueIdOrKey: 'ABC-2', worklogId: '30002', timeSpent: '45m', comment: 'work' }]);
+  // r1 takes the write the read found; Jira has the comment it was written with, so the new one is an update for the next approve.
+  assert.deepEqual(states(retry), [['r1', 'update', 'logged', null, '30001'], ['r2', null, 'logged', null, '30002']]);
   assert.equal(retry.rows[0]!.unconfirmed, undefined);
   assert.equal((await t.worklog.rows(DAY, [{ ...r1, minutes: 45 }, { ...r2, minutes: 45 }])).rows[0]!.minutes, 45);
 });
@@ -550,7 +598,7 @@ test('Jira\'s comment is redacted before the day keeps it: a different one is ke
   const t = await setUp([row('r1', 'ABC-1', 60, 'deploy'), row('r2', 'ABC-2', 30, `key ${secret}`), row('r3', 'ABC-3', 15, 'token [redacted]')], { jira });
   const day = await t.worklog.approve(DAY);
   assert.equal(jira.writes, 0);
-  assert.deepEqual(states(day), [['r1', 'update', 'logged', NOT_WRITTEN_YET, '20001'], ['r2', null, 'logged', null, '20002'], ['r3', 'add', 'failed', day.rows[2]!.reason, null]]);
+  assert.deepEqual(states(day), [['r1', 'update', 'logged', null, '20001'], ['r2', null, 'logged', null, '20002'], ['r3', 'add', 'failed', day.rows[2]!.reason, null]]);
   assert.deepEqual(day.rows[0]!.jira, { issue: 'ABC-1', minutes: 60, comment: 'deploy with [redacted]', worklog_id: '20001' });
   assert.match(day.rows[2]!.reason!, /^Jira already has this worklog \(20003\), but its comment is not a text of at most 500 characters the factory can read and keep/);
   // The secret is only where the row's own comment already held it.
@@ -585,19 +633,247 @@ test('a failed write ends partly_logged with Jira\'s message; the retry writes o
   assert.deepEqual([retry.state, states(retry)], ['logged', [['r1', null, 'logged', null, '30001'], ['r2', null, 'logged', null, '30002']]]);
 });
 
-test('update, move and delete rows stay unwritten with "needs SF-335": with adds the day ends partly_logged; without adds it needs no site or hook', async () => {
-  const jiraRow = (id: string, issue: string, over: Partial<Row>) => row(id, issue, 30, 'old', { origin: 'jira', jira: { issue, minutes: 30, comment: 'old', worklog_id: `9${id.slice(1)}` }, ...over });
-  const others = [jiraRow('r2', 'ABC-2', { minutes: 45 }), jiraRow('r3', 'ABC-3', { issue: 'ABC-4' }), jiraRow('r4', 'ABC-5', { deleted: true })];
-  const t = await setUp([row('r1', 'ABC-1', 60), ...others]);
+test('adds and updates are written; move and delete rows stay unwritten with "needs SF-335" and keep the day partly_logged; a day with only updates needs the site and the hook, one with only moves and deletes neither', async () => {
+  const old = (id: string, issue: string, over: Partial<Row>) => row(id, issue, 30, 'old', { origin: 'jira', jira: { issue, minutes: 30, comment: 'old', worklog_id: `9${id.slice(1)}` }, ...over });
+  const update = old('r2', 'ABC-2', { minutes: 45 });
+  const others = [old('r3', 'ABC-3', { issue: 'ABC-4' }), old('r4', 'ABC-5', { deleted: true })];
+  const jira = new FakeJira();
+  jira.worklogs.set('ABC-2', [{ id: '92', started: '2026-11-10T10:00:00.000+0200', timeSpentSeconds: 1800, comment: document('old') }]);
+  const t = await setUp([row('r1', 'ABC-1', 60), update, ...others], { jira });
   const day = await t.worklog.approve(DAY);
   assert.deepEqual(states(day), [
-    ['r1', null, 'logged', null, '30001'], ['r2', 'update', null, NOT_WRITTEN_YET, '92'], ['r3', 'move', null, NOT_WRITTEN_YET, '93'], ['r4', 'delete', null, NOT_WRITTEN_YET, '94'],
+    ['r1', null, 'logged', null, '30001'], ['r2', null, 'logged', null, '92'], ['r3', 'move', null, NOT_WRITTEN_YET, '93'], ['r4', 'delete', null, NOT_WRITTEN_YET, '94'],
+  ]);
+  assert.deepEqual(jira.worklogs.get('ABC-2'), [{ id: '92', started: '2026-11-10T10:00:00.000+0200', timeSpentSeconds: 2700, comment: document('old') }]);
+  assert.equal(day.state, 'partly_logged');
+  // Only an update, without the site or the hook: refused, nothing sent, the day stays pending.
+  for (const unset of [{ site: null }, { hook: null }]) {
+    const u = await setUp([update], unset);
+    await assert.rejects(u.worklog.approve(DAY), factoryError('worklog_jira_unset', /^Approve writes 1 worklog to Jira and needs/));
+    assert.deepEqual([(await u.worklog.show(DAY)).state, u.seen.prompt, u.jira.writes], ['pending', undefined, 0]);
+  }
+  // Only move or delete rows, no site and no hook: no session, partly_logged.
+  const v = await setUp(others, { site: null, hook: null });
+  const only = await v.worklog.approve(DAY);
+  assert.deepEqual([only.state, v.seen.prompt, only.rows.map((each) => each.reason)], ['partly_logged', undefined, [NOT_WRITTEN_YET, NOT_WRITTEN_YET]]);
+});
+
+// ---------- Updates ----------
+
+const AT_9 = '2026-11-10T09:00:00.000+0200';
+const AT_11 = '2026-11-10T11:00:00.000+0200';
+
+test('approve updates each Jira row whose time or comment changed once, with exactly the update\'s inputs (no started): the rows end logged with their values as the snapshot, the day logged, the starts in Jira as they were', async () => {
+  const jira = new FakeJira();
+  jira.worklogs.set('ABC-1', [{ id: '20001', started: AT_9, timeSpentSeconds: 1800, comment: document('old') }]);
+  jira.worklogs.set('ABC-2', [{ id: '20002', started: AT_11, timeSpentSeconds: 3600, comment: 'call' }]);
+  const t = await setUp([
+    jiraRow('r1', 'ABC-1', 45, 'old', '20001', { minutes: 30 }, { started: '09:00' }),
+    jiraRow('r2', 'ABC-2', 60, 'planning call', '20002', { comment: 'call' }, { started: '11:00' }),
+  ], { jira });
+  const day = await t.worklog.approve(DAY);
+  assert.deepEqual([day.state, states(day)], ['logged', [['r1', null, 'logged', null, '20001'], ['r2', null, 'logged', null, '20002']]]);
+  assert.deepEqual(day.rows.map((each) => each.jira), [
+    { issue: 'ABC-1', minutes: 45, comment: 'old', worklog_id: '20001' }, { issue: 'ABC-2', minutes: 60, comment: 'planning call', worklog_id: '20002' },
+  ]);
+  assert.equal(jira.writes, 2);
+  const bounds = dayBounds(DAY);
+  assert.deepEqual((await hookCalls()).map((call) => [call.tool_name, call.tool_input]), [
+    [READ_TOOL, { name: LIST_WORKLOGS, cloudId: SITE, inputs: { issueIdOrKey: 'ABC-1', startedAfter: bounds.after, startedBefore: bounds.before, maxResults: 100 } }],
+    [READ_TOOL, { name: LIST_WORKLOGS, cloudId: SITE, inputs: { issueIdOrKey: 'ABC-2', startedAfter: bounds.after, startedBefore: bounds.before, maxResults: 100 } }],
+    [WRITE_TOOL, { name: ADD_WORKLOG, cloudId: SITE, inputs: { issueIdOrKey: 'ABC-1', worklogId: '20001', timeSpent: '45m', comment: 'old' } }],
+    [WRITE_TOOL, { name: ADD_WORKLOG, cloudId: SITE, inputs: { issueIdOrKey: 'ABC-2', worklogId: '20002', timeSpent: '1h', comment: 'planning call' } }],
+  ]);
+  assert.match(t.seen.prompt!, /^ {3}Row r1: \{"name":"addOrEditJiraIssueWorklog","cloudId":"example\.atlassian\.net","inputs":\{"issueIdOrKey":"ABC-1","worklogId":"20001","timeSpent":"45m","comment":"old"\}\}$/m);
+  assert.match(t.seen.prompt!, /; updated with the worklogId of its update when the answer shows that worklog/);
+  assert.deepEqual(t.seen.options!.maxTurns, WRITE_MAX_TURNS.base + 2 * WRITE_MAX_TURNS.perRow);
+  assert.deepEqual([jira.worklogs.get('ABC-1'), jira.worklogs.get('ABC-2')], [
+    [{ id: '20001', started: AT_9, timeSpentSeconds: 2700, comment: document('old') }], [{ id: '20002', started: AT_11, timeSpentSeconds: 3600, comment: document('planning call') }],
+  ]);
+  await assert.rejects(t.worklog.approve(DAY), factoryError('day_not_open'));
+  assert.equal(jira.writes, 2);
+});
+
+test('the read decides an update first: a worklog the read does not show fails it with its reason, one Jira already has with the row\'s time and comment is updated, a read with too many worklogs fails it; none of them is sent', async () => {
+  const jira = new FakeJira();
+  jira.worklogs.set('ABC-1', [{ id: '20009', started: AT_9, timeSpentSeconds: 1800 }]);
+  jira.worklogs.set('ABC-2', [{ id: '20002', started: AT_11, timeSpentSeconds: 2700, comment: document('done') }]);
+  jira.readTotal = (issue) => (issue === 'ABC-3' ? 150 : undefined);
+  const t = await setUp([
+    jiraRow('r1', 'ABC-1', 45, 'x', '20001', { minutes: 30 }),
+    jiraRow('r2', 'ABC-2', 45, 'done', '20002', { minutes: 30 }),
+    jiraRow('r3', 'ABC-3', 45, 'x', '20003', { minutes: 30 }),
+  ], { jira });
+  const day = await t.worklog.approve(DAY);
+  assert.equal(jira.writes, 0);
+  const missing = 'worklog 20001 is not in Jira on this day: delete this row, or put the worklog back in Jira and approve again';
+  assert.deepEqual(states(day), [['r1', 'update', 'failed', missing, '20001'], ['r2', null, 'logged', null, '20002'], ['r3', 'update', 'failed', TOO_MANY, '20003']]);
+  assert.deepEqual(day.rows.map((each) => each.jira?.minutes), [30, 45, 30]);
+  assert.equal(day.rows[1]!.jira!.unsure, undefined);
+  assert.equal(day.state, 'partly_logged');
+  // The factory refused each call, and the hook saw only the reads.
+  assert.deepEqual(t.seen.answers.slice(3).map(refused), [
+    `The factory refused this call: ${missing}.`,
+    'The factory refused this call: Jira already has worklog 20002 with this time and comment: it is not sent again.',
+    `The factory refused this call: the worklogs of the day of ABC-3 could not be checked: ${TOO_MANY}.`,
+  ]);
+  assert.deepEqual((await hookCalls()).map((call) => call.tool_name), [READ_TOOL, READ_TOOL, READ_TOOL]);
+});
+
+test('the factory refuses an update with another worklogId, issue, timeSpent or comment, with started or another input, before its issue\'s read, or a second time; the hook never sees them', async () => {
+  const jira = new FakeJira();
+  jira.worklogs.set('ABC-1', [{ id: '20001', started: AT_9, timeSpentSeconds: 1800, comment: 'old' }]);
+  jira.worklogs.set('ABC-2', [{ id: '20002', started: AT_11, timeSpentSeconds: 1800, comment: 'x' }]);
+  const mutations: Array<(input: any) => void> = [
+    (input) => { input.inputs.worklogId = '20002'; },
+    (input) => { input.inputs.worklogId = '20003'; },
+    (input) => { input.inputs.worklogId = 20001; },
+    (input) => { input.inputs.issueIdOrKey = 'ABC-2'; },
+    (input) => { input.inputs.timeSpent = '30m'; },
+    (input) => { input.inputs.comment = 'other'; },
+    (input) => { delete input.inputs.comment; },
+    (input) => { input.inputs.started = AT_9; },
+    (input) => { input.inputs.adjustEstimate = 'auto'; },
+    (input) => { input.inputs.cloudId = SITE; },
+    (input) => { input.notify = false; },
+    (input) => { input.name = 'editJiraIssueWorklog'; },
+  ];
+  const t = await setUp([jiraRow('r1', 'ABC-1', 45, 'new', '20001', { minutes: 30, comment: 'old' }), jiraRow('r2', 'ABC-2', 30, 'y', '20002', { comment: 'x' })], {
+    jira,
+    script: {
+      calls: ({ reads, writes }) => [
+        writes[0]!, ...reads,
+        ...mutations.map((mutate) => {
+          const input = structuredClone(writes[0]!.input);
+          mutate(input);
+          return { tool: WRITE_TOOL, input };
+        }),
+        writes[0]!, writes[0]!, writes[1]!,
+      ],
+    },
+  });
+  const day = await t.worklog.approve(DAY);
+  const answers = t.seen.answers.map(refused);
+  assert.equal(answers.length, 3 + mutations.length + 3);
+  assert.match(answers[0]!, /read the worklogs of the day of ABC-1 first/);
+  assert.deepEqual(answers.slice(1, 3), ['', '']);
+  for (const [index, answer] of answers.slice(3, 3 + mutations.length).entries()) {
+    assert.equal(answer, 'The factory refused this call: the arguments do not equal an update of a row, exactly.', String(index));
+  }
+  assert.deepEqual(answers.slice(-3), ['', 'The factory refused this call: this update was already sent in this session.', '']);
+  assert.equal(jira.writes, 2);
+  assert.deepEqual((await hookCalls()).map((call) => call.tool_name), [READ_TOOL, READ_TOOL, WRITE_TOOL, WRITE_TOOL]);
+  assert.deepEqual([day.state, states(day)], ['logged', [['r1', null, 'logged', null, '20001'], ['r2', null, 'logged', null, '20002']]]);
+});
+
+test('an update whose answer does not show its worklog fails unconfirmed, its snapshot unsure: changed back to its snapshot the row is still an update; the next approve sends the row\'s values when Jira holds the update, and nothing when it does not', async () => {
+  for (const reached of [true, false]) {
+    const jira = new FakeJira();
+    jira.worklogs.set('ABC-1', [{ id: '20001', started: AT_9, timeSpentSeconds: 1800, comment: document('old') }]);
+    const t = await setUp([jiraRow('r1', 'ABC-1', 45, 'old', '20001', { minutes: 30 })], { jira });
+    jira.writeAnswer = (issue, inputs) => {
+      if (reached) {
+        jira.update(issue, inputs);
+      }
+      return [{ type: 'text', text: 'Worklog updated.' }];
+    };
+    const first = await t.worklog.approve(DAY);
+    jira.writeAnswer = undefined;
+    assert.deepEqual([first.state, states(first)], ['partly_logged', [['r1', 'update', 'failed', first.rows[0]!.reason, '20001']]], String(reached));
+    assert.equal(first.rows[0]!.reason, 'unconfirmed: the update was sent, but Jira answered: Worklog updated.. Approve again: the retry reads Jira first.');
+    assert.deepEqual(first.rows[0]!.jira, { issue: 'ABC-1', minutes: 30, comment: 'old', worklog_id: '20001', unsure: true });
+    // Undone: the row equals its snapshot again, and still has an action.
+    const back = await t.worklog.rows(DAY, [{ id: 'r1', issue: 'ABC-1', minutes: 30, comment: 'old', kind: 'task' }]);
+    assert.equal(back.rows[0]!.action, 'update');
+    const writes = jira.writes;
+    await writeFile(hookLog, '');
+    const retry = await t.worklog.approve(DAY);
+    const sent = (await hookCalls()).filter((call) => call.tool_name === WRITE_TOOL).map((call) => call.tool_input.inputs);
+    assert.deepEqual([jira.writes - writes, sent], reached ? [1, [{ issueIdOrKey: 'ABC-1', worklogId: '20001', timeSpent: '30m', comment: 'old' }]] : [0, []]);
+    assert.deepEqual([retry.state, states(retry), retry.rows[0]!.jira], ['logged', [['r1', null, 'logged', null, '20001']], { issue: 'ABC-1', minutes: 30, comment: 'old', worklog_id: '20001' }]);
+    assert.equal(jira.worklogs.get('ABC-1')![0]!.timeSpentSeconds, 1800);
+  }
+});
+
+test('an update sent without any answer recorded, or refused by the hook after an unsure one, keeps the snapshot unsure; an update of a worklog Jira does not know fails unconfirmed with Jira\'s message', async () => {
+  const jira = new FakeJira();
+  jira.worklogs.set('ABC-1', [{ id: '20001', started: AT_9, timeSpentSeconds: 1800, comment: 'old' }]);
+  const unsure = jiraRow('r1', 'ABC-1', 45, 'old', '20001', { minutes: 30, unsure: true });
+  const t = await setUp([unsure], { jira, hook: hooks.deny });
+  const refusedDay = await t.worklog.approve(DAY);
+  assert.deepEqual([refusedDay.rows[0]!.result, refusedDay.rows[0]!.jira!.unsure], ['failed', true]);
+  assert.match(refusedDay.rows[0]!.reason!, /^Not allowed by your Atlassian allowlist/);
+  // Jira answers that it has no such worklog (it was removed after the read).
+  const gone = await setUp([jiraRow('r1', 'ABC-1', 45, 'old', '20001', { minutes: 30 })], { jira });
+  jira.writeAnswer = () => ({ errorMessages: ['Worklog not found.'], errors: {} });
+  const day = await gone.worklog.approve(DAY);
+  jira.writeAnswer = undefined;
+  assert.equal(day.rows[0]!.reason, 'unconfirmed: the update was sent, but Jira answered: Worklog not found.. Approve again: the retry reads Jira first.');
+  assert.equal(day.rows[0]!.jira!.unsure, true);
+  // An answer that holds another worklog does not confirm it.
+  const other = await setUp([jiraRow('r1', 'ABC-1', 45, 'old', '20001', { minutes: 30 })], { jira });
+  jira.writeAnswer = () => ({ content: [{ type: 'text', text: JSON.stringify({ id: '20002', timeSpentSeconds: 2700, issueId: '10' }) }] });
+  const mismatched = await other.worklog.approve(DAY);
+  jira.writeAnswer = undefined;
+  assert.equal(mismatched.rows[0]!.reason, 'unconfirmed: the update was sent, but its answer does not show worklog 20001. Approve again: the retry reads Jira first.');
+});
+
+test('a logging day found at start with an update: the update is interrupted and its snapshot unsure; the retry reads Jira and reconciles it without a call', async () => {
+  const jira = new FakeJira();
+  // The update reached Jira before sf serve stopped.
+  jira.worklogs.set('ABC-1', [{ id: '20001', started: AT_9, timeSpentSeconds: 2700, comment: 'old' }]);
+  const t = await setUp([jiraRow('r1', 'ABC-1', 45, 'old', '20001', { minutes: 30 })], { jira, state: 'logging' });
+  assert.deepEqual(await t.worklog.recoverInterrupted(), [DAY]);
+  const day = await t.worklog.show(DAY);
+  assert.deepEqual([day.state, day.rows[0]!.action, day.rows[0]!.result, day.rows[0]!.jira!.unsure], ['partly_logged', 'update', 'failed', true]);
+  assert.match(day.rows[0]!.reason!, /^interrupted/);
+  const retry = await t.worklog.approve(DAY);
+  assert.equal(jira.writes, 0);
+  assert.deepEqual([retry.state, states(retry), retry.rows[0]!.jira], ['logged', [['r1', null, 'logged', null, '20001']], { issue: 'ABC-1', minutes: 45, comment: 'old', worklog_id: '20001' }]);
+});
+
+test('an update whose snapshot worklog id is not a Jira id fails before the session with its reason, the id cut to 20 characters; the day\'s add is written; with no other row no session runs', async () => {
+  const t = await setUp([row('r1', 'ABC-1', 60), jiraRow('r2', 'ABC-2', 45, 'x', 'wl-1', { minutes: 30 })]);
+  const day = await t.worklog.approve(DAY);
+  const why = 'worklog id "wl-1" is not a Jira worklog id (digits only), so Approve does not change it: make the change in Jira by hand';
+  assert.deepEqual(states(day), [['r1', null, 'logged', null, '30001'], ['r2', 'update', 'failed', why, 'wl-1']]);
+  assert.equal(t.jira.writes, 1);
+  assert.ok(!t.seen.prompt!.includes('wl-1') && !t.seen.prompt!.includes('ABC-2'));
+  assert.equal(day.state, 'partly_logged');
+  const long = `wl-${'7'.repeat(30)}\nnext`;
+  const u = await setUp([jiraRow('r1', 'ABC-2', 45, 'x', long, { minutes: 30 })]);
+  const only = await u.worklog.approve(DAY);
+  assert.equal(u.seen.prompt, undefined);
+  assert.equal(only.rows[0]!.reason, `worklog id "wl-${'7'.repeat(17)}" is not a Jira worklog id (digits only), so Approve does not change it: make the change in Jira by hand`);
+  assert.deepEqual([only.state, only.rows[0]!.jira!.unsure], ['partly_logged', undefined]);
+  // Digits with a line end after them are no Jira id either.
+  const v = await setUp([jiraRow('r1', 'ABC-2', 45, 'x', '123\n', { minutes: 30 })]);
+  const newline = await v.worklog.approve(DAY);
+  assert.equal(v.seen.prompt, undefined);
+  assert.equal(newline.rows[0]!.reason, 'worklog id "123 " is not a Jira worklog id (digits only), so Approve does not change it: make the change in Jira by hand');
+});
+
+test('an update whose worklog another row of the day holds too fails before the session, as does every update of that worklog; the day\'s other rows are written', async () => {
+  const jira = new FakeJira();
+  jira.worklogs.set('ABC-2', [{ id: '20002', started: AT_11, timeSpentSeconds: 1800, comment: 'x' }, { id: '20003', started: AT_9, timeSpentSeconds: 1800, comment: 'y' }]);
+  const t = await setUp([
+    row('r1', 'ABC-1', 60),
+    jiraRow('r2', 'ABC-2', 45, 'x', '20002', { minutes: 30 }),
+    jiraRow('r3', 'ABC-2', 15, 'x', '20002', { minutes: 30 }),
+    jiraRow('r4', 'ABC-2', 45, 'y', '20003', { minutes: 30 }),
+    jiraRow('r5', 'ABC-2', 30, 'y', '20003'),
+  ], { jira });
+  const day = await t.worklog.approve(DAY);
+  const why = (id: string) => `worklog ${id} is held by more than one row of this day, so Approve does not change it: make the change in Jira by hand`;
+  assert.deepEqual(states(day), [
+    ['r1', null, 'logged', null, '30001'], ['r2', 'update', 'failed', why('20002'), '20002'], ['r3', 'update', 'failed', why('20002'), '20002'],
+    ['r4', 'update', 'failed', why('20003'), '20003'], ['r5', null, 'logged', null, '20003'],
   ]);
   assert.equal(day.state, 'partly_logged');
-  // Only update, move or delete rows, no site and no hook: no session, partly_logged.
-  const u = await setUp(others, { site: null, hook: null });
-  const only = await u.worklog.approve(DAY);
-  assert.deepEqual([only.state, u.seen.prompt, only.rows.map((each) => each.reason)], ['partly_logged', undefined, [NOT_WRITTEN_YET, NOT_WRITTEN_YET, NOT_WRITTEN_YET]]);
+  assert.equal(jira.writes, 1);
+  assert.ok(!t.seen.prompt!.includes('20002') && !t.seen.prompt!.includes('20003'));
+  assert.deepEqual(jira.worklogs.get('ABC-2')!.map((each) => each.timeSpentSeconds), [1800, 1800]);
+  assert.deepEqual(day.rows.slice(1, 4).map((each) => each.jira!.unsure), [undefined, undefined, undefined]);
 });
 
 test('without site or hook an approve with writes is refused (worklog_jira_unset) and writes nothing; one without writes closes the day', async () => {
@@ -674,7 +950,7 @@ test('a timeout stops the session: the writes confirmed before it count, the oth
   try {
     const result = await writeWorklogs({
       date: DAY, site: SITE, hook: hooks.pass, held: [], claudePath: undefined, model: undefined, session, timeoutMs: 1000,
-      rows: [{ id: 'r1', issue: 'ABC-1', minutes: 60, comment: '', start: '09:00' }, { id: 'r2', issue: 'ABC-2', minutes: 30, comment: '', start: '10:00' }],
+      rows: [{ id: 'r1', action: 'add', issue: 'ABC-1', minutes: 60, comment: '', start: '09:00' }, { id: 'r2', action: 'add', issue: 'ABC-2', minutes: 30, comment: '', start: '10:00' }],
     });
     assert.deepEqual(result, {
       failure: 'The worklog session took longer than 1 s and was stopped.',

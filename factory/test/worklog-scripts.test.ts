@@ -771,7 +771,7 @@ test('jira-worklog-hook.py: timeSpent is <H>h, <M>m or <H>h <M>m, 1 to 720 minut
   assertDenied(missing, /timeSpent is missing/);
 });
 
-test('jira-worklog-hook.py: adds with visibility, an unknown input or an invalid input are denied; updates, deletes and other worklog operations too', { skip: noPython }, () => {
+test('jira-worklog-hook.py: adds with visibility, an unknown input or an invalid input are denied; a valid update passes; deletes and other worklog operations are denied', { skip: noPython }, () => {
   assertDenied(add({ visibility: { type: 'role', value: 'Developers' } }), /inputs visibility not allowed/);
   assertDenied(add({ adjustEstimate: 'auto' }), /inputs adjustEstimate not allowed/);
   assertDenied(add({ issueIdOrKey: 'not a key' }), /issueIdOrKey must be/);
@@ -789,7 +789,7 @@ test('jira-worklog-hook.py: adds with visibility, an unknown input or an invalid
   assertDenied(add({ comment: { type: 'doc' } }), /comment must be/);
   assertDenied(add({ cloudId: 'a b' }), /cloudId must be/);
   assertDenied(worklogCall({ name: 'addOrEditJiraIssueWorklog' }), /inputs must be an object/);
-  assertDenied(add({ worklogId: '10001' }), /updating a worklog \(worklogId\) is not allowed/);
+  assertSilent(add({ worklogId: '10001' }));
   assertDenied(worklogCall({ name: 'deleteJiraIssueWorklog', inputs: { issueIdOrKey: 'ABC-12', worklogId: '10001' } }, 'mcp__atlassian__executeDestructive'), /deleteJiraIssueWorklog is not allowed/);
   assertDenied(worklogCall({ name: 'updateWorklogProperty', inputs: {} }), /updateWorklogProperty is not allowed/);
   assertDenied(worklogCall({ inputs: {} }), /tool_input\.name is missing/);
@@ -797,6 +797,26 @@ test('jira-worklog-hook.py: adds with visibility, an unknown input or an invalid
   assert.equal(unreadable.status, 2);
   assert.equal(unreadable.stdout, '');
   assert.match(unreadable.stderr, /^jira-worklog-hook: the hook input is not JSON/);
+});
+
+test('jira-worklog-hook.py: an update with a worklogId of digits and valid inputs passes; another worklogId, started, an invalid timeSpent (0h too) or an unknown input is denied', { skip: noPython }, () => {
+  const update = (inputs: Record<string, unknown>, top: Record<string, unknown> = {}) => add({ worklogId: '10001', comment: 'review', ...inputs }, top);
+  assertSilent(update({}, { cloudId: 'example.atlassian.net' }));
+  assertSilent(update({ cloudId: 'example.atlassian.net', worklogId: '1', comment: '' }));
+  assertSilent(update({ worklogId: '9'.repeat(20), timeSpent: '12h' }));
+  for (const invalid of ['', 'wl-1', '1'.repeat(21), ' 1', '1\n', '١٢', 10001, null]) {
+    assertDenied(update({ worklogId: invalid }), /worklogId must be a string of 1 to 20 digits/);
+  }
+  assertDenied(update({ started: '2026-03-03T09:00:00.000+0100' }), /changing a worklog's start \(started with a worklogId\) is not allowed/);
+  for (const invalid of ['0h', '0m', '13h', '90m', '']) {
+    assertDenied(update({ timeSpent: invalid }), /timeSpent must be/);
+  }
+  assertDenied(update({ adjustEstimate: 'auto' }), /inputs adjustEstimate not allowed; an update takes only/);
+  assertDenied(update({ visibility: { type: 'group' } }), /inputs visibility not allowed/);
+  assertDenied(update({ cloudId: null }), /cloudId must be/);
+  assertDenied(update({ issueIdOrKey: 'not a key' }), /issueIdOrKey must be/);
+  assertDenied(update({ comment: 'x'.repeat(501) }), /comment must be/);
+  assertDenied(update({}, { notify: false }), /keys notify not allowed in a worklog call/);
 });
 
 test('jira-worklog-hook.py: other calls pass through with no output', { skip: noPython }, () => {

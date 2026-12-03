@@ -1018,3 +1018,96 @@ interface Pin {
 interface PinsView {
   pins: Pin[];
 }
+
+// The daily worklog's values: src/worklog-store.ts DAY_STATES, DISMISS_REASONS, RowAction and ROW_KINDS.
+type WorklogDayState = 'proposing' | 'failed' | 'pending' | 'approved' | 'partly_logged' | 'logged' | 'dismissed';
+type WorklogDismissReason = 'vacation' | 'by_hand' | 'other';
+type WorklogRowAction = 'add' | 'update' | 'move' | 'delete' | null;
+type WorklogRowKind = 'task' | 'meeting';
+// GET api/worklog and the answer of POST api/worklog/settings: src/worklog.ts WorklogList and
+// WorklogSettingsView (day_minutes: the daily target; command_problem: why the command cannot run).
+interface WorklogSettingsView {
+  on: boolean;
+  command: string;
+  command_default: boolean;
+  day_minutes: number;
+  command_ok: boolean;
+  command_problem: string | null;
+}
+// A day of the list: src/worklog.ts DaySummary.
+interface WorklogDaySummary {
+  date: string;
+  state: WorklogDayState;
+  total_minutes: number;
+  rows: number;
+  dismiss_reason: WorklogDismissReason | null;
+  failure_reason: string | null;
+}
+// The run going: src/worklog.ts WorklogList's running.
+interface WorklogRunning {
+  date: string;
+  started_at: string;
+}
+interface WorklogList {
+  settings: WorklogSettingsView;
+  open: WorklogDaySummary[];
+  history: WorklogDaySummary[];
+  running: WorklogRunning | null;
+}
+// A row as Jira has it: src/worklog-store.ts Row's jira.
+interface WorklogJira {
+  issue: string;
+  minutes: number;
+  comment: string;
+  worklog_id: string;
+}
+// A row's fields as a correction keeps them: src/worklog-store.ts Row.
+interface WorklogRowFields {
+  id: string;
+  issue: string;
+  minutes: number;
+  comment: string;
+  kind: WorklogRowKind;
+}
+// A row of a day: src/worklog-store.ts DayView's rows, with its action at approval and its start
+// (HH:MM, computed by the server; null for a deleted row).
+interface WorklogRow extends WorklogRowFields {
+  jira: WorklogJira | null;
+  deleted: boolean;
+  action: WorklogRowAction;
+  start: string | null;
+}
+// A proposal's item left out: src/worklog-store.ts LeftOut.
+interface WorklogLeftOut {
+  label: string;
+  reason: string;
+  issue?: string;
+  minutes?: number;
+  comment?: string;
+  kind?: WorklogRowKind;
+}
+// A meeting of the calendar: src/worklog-store.ts PROPOSAL's meetings.
+interface WorklogMeeting {
+  start: string;
+  end: string;
+  title: string;
+  issue?: string;
+  status?: 'logged' | 'declined' | 'not_logged';
+}
+// A user's correction of a row: src/worklog-store.ts Day's corrections.
+interface WorklogCorrection {
+  before: WorklogRowFields | null;
+  after: WorklogRowFields | null;
+}
+// GET api/worklog/<date> and the answers of its POSTs: src/worklog-store.ts DayView.
+interface WorklogDay {
+  date: string;
+  state: WorklogDayState;
+  proposal: { meetings: WorklogMeeting[]; note: string | null } | null;
+  rows: WorklogRow[];
+  left_out: WorklogLeftOut[];
+  dismiss_reason: WorklogDismissReason | null;
+  failure: { reason: string; log: string } | null;
+  corrections: WorklogCorrection[];
+  total_minutes: number;
+}

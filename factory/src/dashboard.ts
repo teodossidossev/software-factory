@@ -90,7 +90,7 @@ const SECURITY_HEADERS = {
 // The dashboard's script: classic scripts that share the page's globals, in load order.
 // dashboard.html has one deferred <script> per entry, in this order; nothing at the top level of a
 // file uses a name defined in a later one.
-export const DASHBOARD_SCRIPTS = ['core.js', 'pin-selector.js', 'job-screens.js', 'job-page.js', 'composer.js', 'last-review.js', 'header.js', 'board.js', 'coordinator.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'skills.js', 'health.js', 'pins.js', 'main.js'] as const;
+export const DASHBOARD_SCRIPTS = ['core.js', 'pin-selector.js', 'job-screens.js', 'job-page.js', 'composer.js', 'last-review.js', 'header.js', 'board.js', 'coordinator.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'skills.js', 'health.js', 'pins.js', 'main.js'] as const;
 export type DashboardScript = (typeof DASHBOARD_SCRIPTS)[number];
 // The files of each entry of DASHBOARD_SCRIPTS, in load order: url, the file
 // served, is the build output dist/web/<name>.js; source, the file written by hand, is
@@ -120,6 +120,9 @@ const STATIC_FILES: Record<string, { file: string; type: string }> = {
   'app.css': { file: 'app.css', type: 'text/css; charset=utf-8' },
   'favicon.svg': { file: 'favicon.svg', type: 'image/svg+xml; charset=utf-8' },
 };
+// The worklog's guide in the repository's docs, which the Worklog settings section links: served
+// as plain text at the same path.
+const WORKLOG_GUIDE = 'docs/guide/worklog.md';
 
 // The User's actions, bound by `sf serve` to its one Execution: the same methods, guards and
 // results as the socket commands of sf start, sf approve, sf abort, sf say, sf quickfix, sf review and
@@ -364,6 +367,11 @@ export async function startDashboard(
   for (const { file, url } of [...dashboardScriptFiles(), ...pointScriptFiles()]) {
     files.set(file, { body: await readFile(url), type: 'text/javascript; charset=utf-8' });
   }
+  // A copy of the factory without the repository's docs serves no guide (its link is a 404), and says so.
+  await readFile(new URL(`../${WORKLOG_GUIDE}`, PACKAGE_DIR)).then(
+    (guide) => files.set(WORKLOG_GUIDE, { body: guide, type: 'text/plain; charset=utf-8' }),
+    (error: NodeJS.ErrnoException) => console.error(`warning: the dashboard serves no ${WORKLOG_GUIDE} (${error.code ?? 'unreadable'}).`),
+  );
   // The factory window's page: outside files, so no path with the token or the cookie serves it.
   const pointPage = await readFile(new URL(POINT_PAGE, STATIC_DIR));
   // The token persists across starts, so a bookmark keeps working; a missing or unusable file

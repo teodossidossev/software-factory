@@ -58,6 +58,8 @@ function leavePages(): void {
   byId('stats').hidden = true;
   byId('merge-requests').hidden = true;
   byId('skills').hidden = true;
+  byId('worklog').hidden = true;
+  leaveWorklog();
 }
 
 function openMergeRequests(): void {

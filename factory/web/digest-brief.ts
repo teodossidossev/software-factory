@@ -1,9 +1,10 @@
 // digest-brief.js, a dashboard script (DASHBOARD_SCRIPTS in src/dashboard.ts), built from
 // web/digest-brief.ts into dist/web/: the Digest page's two languages (the headings in English and
 // Bulgarian, the switch Local · English · Both, the model's {text, en} texts), its Brief tab with
-// Copy for the stand-up, and the schedule line with its Edit. reports.js holds the page itself and
-// the Repositories tab. A classic script, loaded in order with defer, sharing the page's globals
-// with the others: no import or export on purpose, so its top-level names stay the page's globals.
+// Copy for the stand-up, the worklog's line above the digest (worklog.js builds it) and the schedule
+// line with its Edit. reports.js holds the page itself and the Repositories tab. A classic script,
+// loaded in order with defer, sharing the page's globals with the others: no import or export on
+// purpose, so its top-level names stay the page's globals.
 'use strict';
 
 // ---------- The two languages ----------
@@ -382,7 +383,10 @@ async function copyDaily(app: string, text: string): Promise<void> {
   renderDigest();
 }
 
-// ---------- The schedule line ----------
+// ---------- The lines above the digest ----------
+
+// The worklog's line while it is on (worklog.js), then the schedule line.
+const dgTopLines = (): HTMLElement[] => [worklogDigestLine(), dgSchedule()].filter((line): line is HTMLElement => line !== null);
 
 // The times typed in a field: split at commas, trimmed, the empty parts dropped.
 const digestTimesOf = (text: string): string[] => text.split(',').map((part) => part.trim()).filter((part) => part !== '');

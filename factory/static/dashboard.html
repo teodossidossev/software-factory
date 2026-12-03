@@ -21,6 +21,8 @@
   <script src="ticket-page.js" defer></script>
   <script src="planner.js" defer></script>
   <script src="reports.js" defer></script>
+  <script src="worklog.js" defer></script>
+  <script src="worklog-day.js" defer></script>
   <script src="mr-row.js" defer></script>
   <script src="review-page.js" defer></script>
   <script src="digest-brief.js" defer></script>
@@ -44,6 +46,8 @@
         <button id="open-home" type="button" class="tab">Home</button>
         <button id="open-board" type="button" class="tab" aria-current="page">Board</button>
         <button id="open-digest" type="button" class="tab">Digest</button>
+        <!-- Shown only while the daily worklog is on (worklog.js), with its open days. -->
+        <button id="open-worklog" type="button" class="tab" hidden>Worklog <span id="worklog-count" class="count"></span></button>
         <button id="open-stats" type="button" class="tab">Stats</button>
         <button id="open-merge-requests" type="button" class="tab">Merge requests</button>
         <button id="open-archived" type="button" class="tab">Archived <span id="archived-count" class="count"></span></button>
@@ -56,6 +60,7 @@
         <option value="home">Home</option>
         <option value="board">Board</option>
         <option value="digest">Digest</option>
+        <option value="worklog" id="page-worklog" hidden disabled>Worklog</option>
         <option value="stats">Stats</option>
         <option value="merge-requests">Merge requests</option>
         <option value="archived" id="page-archived">Archived</option>
@@ -157,6 +162,9 @@
 
   <!-- The morning digest: the stored digests, Repositories and My daily. -->
   <section id="digest" hidden aria-label="Morning digest"></section>
+
+  <!-- The daily worklog: the open days, History and the selected day (worklog.js, worklog-day.js). -->
+  <section id="worklog" hidden aria-label="Worklog"></section>
 
   <!-- The Stats page: what the reviews found, the spend and load, and the warnings. -->
   <section id="stats" hidden aria-label="Stats"></section>
@@ -296,6 +304,30 @@
           <button id="digest-save" type="submit" class="btn">Save</button>
         </div>
         <div id="digest-status" class="status" role="status" aria-live="polite"></div>
+      </form>
+      <!-- The daily worklog's settings (worklog.js), shown on or off. -->
+      <form id="worklog-form" class="form">
+        <h3 class="section-title">Worklog</h3>
+        <p class="hint">The factory proposes each working day's Jira worklog from your day's work and calendar; you correct it and approve it on the Worklog page. How it works: <a id="worklog-guide" href="docs/guide/worklog.md" target="_blank" rel="noopener">the worklog guide</a> (docs/guide/worklog.md in the factory's repository).</p>
+        <div class="field">
+          <label class="choice"><input id="worklog-on" type="checkbox" disabled> On: propose a worklog for each working day</label>
+          <p id="worklog-problem" class="hint err-text" role="status" hidden></p>
+        </div>
+        <div class="field">
+          <label for="worklog-command">Proposal command</label>
+          <input id="worklog-command" type="text" autocomplete="off" spellcheck="false" disabled>
+          <p class="hint">The absolute path of the executable that prints a day's proposal; the default is scripts/worklog/propose.sh of the factory's repository.</p>
+          <p id="worklog-command-remote" class="hint" hidden>The command can only be changed on this machine's dashboard.</p>
+        </div>
+        <div class="field">
+          <label for="worklog-hours">Hours a day</label>
+          <input id="worklog-hours" type="text" autocomplete="off" spellcheck="false" placeholder="8h" disabled>
+          <p class="hint">The daily target each day's total is shown against, such as 8h or 7h 30m.</p>
+        </div>
+        <div class="row">
+          <button id="worklog-save" type="submit" class="btn" disabled>Save</button>
+        </div>
+        <div id="worklog-status" class="status" role="status" aria-live="polite"></div>
       </form>
     </section>
 

@@ -20,6 +20,7 @@ const PAGE_OPEN: Readonly<Record<string, () => void>> = {
   home: () => openHome(),
   board: () => showMain('board'),
   digest: () => openDigest(null),
+  worklog: () => openWorklog(),
   stats: () => openStats(),
   'merge-requests': () => openMergeRequests(),
   archived: () => openArchived(),
@@ -163,6 +164,8 @@ function initHeader(): void {
   byId('waits').addEventListener('click', showYourTurn);
   byId('open-merge-requests').addEventListener('click', openMergeRequests);
   byId('open-skills').addEventListener('click', openSkills);
+  // The Worklog tab, shown with its count of open days while the worklog is on (worklog.js).
+  byId('open-worklog').addEventListener('click', openWorklog);
   byId('open-home').addEventListener('click', openHome);
   byId('open-board').addEventListener('click', () => showMain('board'));
   // The page select opens what the tabs open, then shows the main view shown (the bar is the main

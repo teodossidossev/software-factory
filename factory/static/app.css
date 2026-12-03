@@ -978,6 +978,65 @@ a.mq-badge:hover { text-decoration: underline; }
 .sk-panel p { margin: 0; }
 .sk-text { flex: 1; min-height: 0; overflow: auto; margin: 0; padding: 10px 12px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-sm); font: 12.5px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 
+/* The Worklog page (worklog.js, worklog-day.js): a full page like #skills, the open days and History
+   in a left column, the selected day beside it; the board's tokens, chips, cards and notices. */
+#worklog { position: fixed; inset: 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6; padding-top: env(safe-area-inset-top, 0px); padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }
+#worklog .jhead .t1 .title { font-size: 16px; font-weight: 600; }
+.wl-body { max-width: 1280px; margin: 0 auto; display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 16px; align-items: start; min-width: 0; }
+.wl-body > .wl-wide { grid-column: 1 / -1; margin: 0; }
+.wl-side { display: grid; gap: 6px; min-width: 0; }
+.wl-side h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0; display: flex; gap: 6px; align-items: baseline; }
+.wl-days { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.wl-dayitem { width: 100%; display: flex; flex-wrap: wrap; gap: 2px 8px; align-items: baseline; text-align: left; padding: 8px 10px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer; font-size: 13px; }
+.wl-dayitem:hover { border-color: var(--accent); }
+.wl-dayitem.on { background: var(--selected); border-color: var(--accent); }
+.wl-dayitem .wl-date { font-weight: 600; }
+.wl-dayitem .wl-total { color: var(--muted); font-variant-numeric: tabular-nums; }
+.wl-dayitem .wl-reason { flex-basis: 100%; font-size: 12px; }
+.wl-fold { justify-self: start; margin-top: 6px; font-size: 13px; }
+.wl-chip { font: 600 11px var(--sans); border: 1px solid var(--border-strong); border-radius: 999px; padding: 0 7px; color: var(--muted); white-space: nowrap; }
+.wl-chip.wl-pending, .wl-chip.wl-partly_logged { color: var(--warn); border-color: var(--warn); }
+.wl-chip.wl-failed { color: var(--del); border-color: var(--del); }
+.wl-chip.wl-proposing { color: var(--s-working); border-color: var(--s-working); }
+.wl-chip.wl-approved, .wl-chip.wl-logged { color: var(--add); border-color: var(--add); }
+.wl-day { display: grid; gap: 10px; min-width: 0; }
+.wl-day > p { margin: 0; }
+.wl-dayhead { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: baseline; }
+.wl-dayhead h2 { margin: 0; font-size: 18px; }
+.wl-dayhead .wl-total { color: var(--muted); font-variant-numeric: tabular-nums; }
+.wl-failure { display: grid; gap: 4px; }
+.wl-log { margin: 0; max-height: 240px; overflow: auto; font: 12px/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.wl-table { border-collapse: collapse; width: 100%; font-size: 13px; }
+.wl-table th, .wl-table td { text-align: left; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+.wl-table tbody tr:last-child td { border-bottom: 0; }
+.wl-table th { font-size: 12px; color: var(--muted); font-weight: 600; white-space: nowrap; }
+.wl-table .wl-issue { width: 150px; }
+.wl-table .wl-time { width: 100px; }
+.wl-table .wl-kind { width: 110px; }
+.wl-table .wl-action { width: 170px; color: var(--muted); white-space: nowrap; }
+.wl-table .wl-act-add, .wl-table .wl-act-update, .wl-table .wl-act-move { color: var(--accent); }
+.wl-table .wl-act-delete { color: var(--del); }
+.wl-table tr.wl-deleted .wl-input { text-decoration: line-through; color: var(--muted); }
+.wl-input { width: 100%; min-width: 0; box-sizing: border-box; font: 13px var(--sans); padding: 4px 6px; border-radius: var(--radius-sm); border: 1px solid var(--border-strong); background: var(--panel); color: var(--fg); }
+.wl-input[aria-invalid="true"] { border-color: var(--del); }
+.wl-input[disabled] { background: var(--panel-2); color: var(--muted); }
+textarea.wl-input { resize: vertical; min-height: 28px; }
+.wl-issue .wl-input, .wl-time .wl-input { font-family: var(--mono); }
+.wl-under { font-size: 12px; margin-top: 2px; }
+.wl-issue .tag { display: inline-block; margin-top: 3px; }
+.wl-addrow { justify-self: start; }
+.wl-acts { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.wl-plan { color: var(--muted); margin-right: auto; }
+.wl-confirm { flex-basis: 100%; color: var(--fg); background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 8px 10px; }
+.wl-confirm .wl-input { width: 140px; }
+.wl-reasons { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.wl-boxes { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
+.wl-item { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; }
+.wl-digest { margin: 0; }
+@media (max-width: 900px) {
+  .wl-body, .wl-boxes { grid-template-columns: minmax(0, 1fr); }
+}
+
 /* Phone (below 768 px), touch (phone or no hover), tablet board. */
 /* Every width: the column headings fold their column (the list and Done's "show all"); the reasons
    of the disabled buttons, shown only by the touch block; the tree's fold, shown only on a phone. */
@@ -997,7 +1056,7 @@ a.mq-badge:hover { text-decoration: underline; }
 /* A phone: one list, the top bar scrolls away, the header's whole title and full-width switch, the
    Stream's time and actor above the text, the composer's full-width box, Changes stacked. */
 @media (max-width: 767px) {
-  #job, #ticket, #digest, #merge-requests, #skills { padding-bottom: env(safe-area-inset-bottom, 0px); }
+  #job, #ticket, #digest, #merge-requests, #skills, #worklog { padding-bottom: env(safe-area-inset-bottom, 0px); }
   .kbd { display: none; }
   .cols { grid-template-columns: minmax(0, 1fr); }
   .qhint { display: none; }

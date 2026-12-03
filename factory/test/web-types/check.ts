@@ -24,6 +24,8 @@ import type * as SkillRoles from '../../src/skill-roles.js';
 import type * as Skills from '../../src/skills.js';
 import type * as Stats from '../../src/stats.js';
 import type * as TicketHistory from '../../src/ticket-history.js';
+import type * as Worklog from '../../src/worklog.js';
+import type * as WorklogStore from '../../src/worklog-store.js';
 
 // The page types with no server value to check against, each with why.
 export const PAGE_ONLY = [
@@ -276,6 +278,21 @@ export interface Checks {
   CoordinatorState: Copy<CoordinatorState, Awaited<ReturnType<typeof DashboardReads.coordinatorView>>>;
   Pin: Copy<Pin, Pins.Pin>;
   PinsView: Copy<PinsView, Awaited<ReturnType<typeof Pins.readPins>>>;
+  WorklogDayState: Same<WorklogDayState, WorklogStore.DayState>;
+  WorklogDismissReason: Same<WorklogDismissReason, WorklogStore.DismissReason>;
+  WorklogRowAction: Same<WorklogRowAction, WorklogStore.RowAction>;
+  WorklogRowKind: Same<WorklogRowKind, WorklogStore.Row['kind']>;
+  WorklogSettingsView: Copy<WorklogSettingsView, Worklog.WorklogSettingsView>;
+  WorklogDaySummary: Copy<WorklogDaySummary, Worklog.DaySummary>;
+  WorklogRunning: Copy<WorklogRunning, NonNullable<Worklog.WorklogList['running']>>;
+  WorklogList: Copy<WorklogList, Awaited<ReturnType<Worklog.Worklog['list']>>>;
+  WorklogJira: Copy<WorklogJira, NonNullable<WorklogStore.Row['jira']>>;
+  WorklogRowFields: Copy<WorklogRowFields, WorklogStore.Row>;
+  WorklogRow: Copy<WorklogRow, WorklogStore.DayView['rows'][number]>;
+  WorklogLeftOut: Copy<WorklogLeftOut, WorklogStore.LeftOut>;
+  WorklogMeeting: Copy<WorklogMeeting, WorklogStore.Proposal['meetings'][number]>;
+  WorklogCorrection: Copy<WorklogCorrection, WorklogStore.Day['corrections'][number]>;
+  WorklogDay: Copy<WorklogDay, Awaited<ReturnType<Worklog.Worklog['show']>>>;
 }
 
 // true when every check passes, else each failure as "<page type>: <what differs>".

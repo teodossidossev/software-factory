@@ -1,0 +1,736 @@
+// The daily worklog's page in worklog.js and worklog-day.js, run under node:vm against the fake page
+// of test/support/fake-dom.ts over a fake api/worklog: the tab, the page select and the Digest
+// page's line only while the worklog is on; the open days in order with their count, History
+// folded; the row editor's checks as the user types, the "was" lines, Delete and Undo of a row in
+// Jira, Add of an item left out and + Add row; a field left sends the full row list after the
+// debounce, only when every row is valid, and the page shows the answer; any refused save keeps
+// the edits; a save whose answer was lost is checked against the server's day before the rows go
+// again; a field typed in and drawn anew still sends when left, on a day switch and on leaving
+// the page; the plan line; Approve
+// disabled with an invalid row or an unsaved edit; Approve on the remote port with the date typed,
+// Dismiss with its reason, Generate now; a failed day read only; a workspaces event reads the
+// list and the day again unless a save is pending; the settings section. Script checks, not
+// browser acceptance.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { type FakeElement, type FetchRequest, loadPage, type Page, readScripts } from './support/fake-dom.js';
+
+const STATIC_DIR = new URL('../../static/', import.meta.url);
+
+const SETTINGS = { on: true, command: '/opt/worklog/propose.sh', command_default: false, day_minutes: 480, command_ok: true, command_problem: null };
+const summary = (date: string, state: string, total: number, extra: Record<string, unknown> = {}) =>
+  ({ date, state, total_minutes: total, rows: 2, dismiss_reason: null, failure_reason: null, ...extra });
+
+function list(extra: Record<string, unknown> = {}) {
+  return {
+    settings: SETTINGS,
+    open: [summary('2026-11-24', 'pending', 180), summary('2026-11-25', 'failed', 0, { failure_reason: 'exit 1' }), summary('2026-11-26', 'pending', 495)],
+    history: [summary('2026-11-20', 'approved', 480), summary('2026-11-19', 'dismissed', 0, { dismiss_reason: 'vacation' })],
+    running: null,
+    ...extra,
+  };
+}
+
+type Row = Record<string, unknown>;
+const row = (id: string, issue: string, minutes: number, comment: string, extra: Row = {}): Row =>
+  ({ id, origin: 'proposed', issue, minutes, comment, kind: 'task', edited: false, jira: null, deleted: false, result: null, reason: null, action: 'add', start: '09:00', ...extra });
+const JIRA_ROW = row('r2', 'ABC-2', 60, 'Review', { origin: 'jira', jira: { issue: 'ABC-2', minutes: 60, comment: 'Review', worklog_id: '1001' }, action: null, start: '10:30' });
+
+function day(date = '2026-11-24', extra: Record<string, unknown> = {}) {
+  const rows = [row('r1', 'ABC-1', 90, 'Fixed the form', { edited: true }), JIRA_ROW, row('r3', 'DEF-3', 30, 'Stand-up', { kind: 'meeting', start: '09:30' })];
+  return {
+    version: 1, date, state: 'pending',
+    proposal: {
+      rows: [], left_out: [], note: null, proposed_at: '2026-11-25T06:00:00.000Z',
+      meetings: [{ start: '09:30', end: '09:45', title: 'Stand-up', issue: 'DEF-3' }, { start: '14:00', end: '15:00', title: 'All hands', status: 'declined' }],
+    },
+    rows,
+    left_out: [{ label: 'Lunch talk', reason: 'not work' }, { label: 'Pairing on GHI-9', reason: 'no time measured', issue: 'GHI-9', minutes: 45, comment: 'Pairing', kind: 'task' }],
+    next_id: 4, dismiss_reason: null, failure: null, run_log: '', run_started_at: null,
+    // r1 was proposed with 1h before the user made it 1h 30m.
+    corrections: [{ before: { ...rows[0], minutes: 60, edited: false }, after: rows[0], at: '2026-11-25T07:00:00.000Z' }],
+    updated_at: '2026-11-25T07:00:00.000Z', total_minutes: 180,
+    ...extra,
+  };
+}
+
+function job(ticket: string) {
+  return {
+    workspace: 'app', ticket, branch: `${ticket}-x`, base: 'main', state: 'working', iteration: 1, mr_attempts: 0, updated_at: '2026-11-05T10:00:00.000Z', created_at: '2026-11-05T10:00:00.000Z',
+    error: null, prepared_commit: null, worktree: `/wt/${ticket}`, fixes: 0, gate_fixes: 0, gate_tokens: 0, files: 0, undeclared: 0, deleted: 0, title: `Ticket ${ticket}`,
+    cost_usd: null, review: null, review_ended_at: null, gate: null, now: null, tool_calls: 0, stop: null,
+  };
+}
+
+// What the fake api/worklog answers to its reads (a test changes it as the server would).
+interface Server {
+  list: ReturnType<typeof list> | Record<string, unknown>;
+  days: Map<string, unknown>;
+}
+
+const WORKSPACES = { workspaces: [{ name: 'app', path: '/srv/app', liveJobs: 0, problem: null, handoff: null, color: 'teal' }], handoff_default: 'off', digest: { times: ['08:00'], weekdays_only: true, language: 'English' } };
+
+// The page at the hash, its reads of the worklog answered from server; remote: the page came
+// through the remote port.
+async function openPage(hash: string, server: Server = { list: list(), days: new Map([['2026-11-24', day()]]) }, remote = false): Promise<Page & { server: Server }> {
+  const jobs = [job('T-1')];
+  const page = await loadPage(STATIC_DIR, (path) => {
+    if (path === 'api/jobs') {
+      return { jobs, remote };
+    }
+    if (path === 'api/worklog') {
+      return server.list;
+    }
+    const date = /^api\/worklog\/([\d-]+)$/.exec(path)?.[1];
+    return date === undefined ? undefined : server.days.get(date);
+  });
+  page.location.hash = hash;
+  page.document.dispatch('DOMContentLoaded');
+  await page.flush();
+  const stream = page.streams.at(-1)!;
+  stream.emit('open');
+  stream.emit('jobs', { jobs });
+  stream.emit('workspaces', WORKSPACES);
+  await page.flush();
+  return Object.assign(page, { server });
+}
+
+const root = (page: Page): FakeElement => page.$('worklog');
+const wl = (page: Page, key: string): FakeElement | undefined => root(page).querySelectorAll('[data-wl]').find((node) => node.dataset.wl === key);
+const posts = (page: Page, path?: string): FetchRequest[] => page.requests.filter((request) => request.method === 'POST' && (path === undefined || request.path === path));
+const gets = (page: Page, path: string): number => page.requests.filter((request) => request.method === 'GET' && request.path === path).length;
+const under = (page: Page, key: string): string => wl(page, key)!.parentNode!.querySelector('.wl-under')!.textContent;
+const rowKeys = (page: Page): string[] => root(page).querySelectorAll('.wl-table tbody tr').map((tr) => tr.dataset.wlRow!);
+// A field typed into, then left (its change event).
+function type(page: Page, key: string, text: string, leave = true): void {
+  const field = wl(page, key)!;
+  field.value = text;
+  field.dispatch('input');
+  if (leave) {
+    field.dispatch('change');
+  }
+}
+const disabled = (page: Page, ...keys: string[]): boolean[] => keys.map((key) => wl(page, key)!.disabled);
+const ok = (result: unknown) => ({ ok: true, result });
+
+test('worklog client: the tab, the page select and the digest line show only while the worklog is on; the tab counts the open days', async () => {
+  const page = await openPage('#digest');
+  assert.deepEqual([page.$('open-worklog').hidden, page.$('worklog-count').textContent, page.$('page-worklog').hidden, page.$('page-worklog').textContent], [false, '(3)', false, 'Worklog (3)']);
+  const line = page.$('digest').querySelector('.wl-digest a')!;
+  assert.deepEqual([line.textContent, line.getAttribute('href')], ['Worklog: 3 days waiting for approval →', '#worklog']);
+  // Every day approved: the line says so.
+  page.server.list = list({ open: [] });
+  page.streams.at(-1)!.emit('workspaces', WORKSPACES);
+  await page.flush();
+  assert.deepEqual([page.$('digest').querySelector('.wl-digest')!.textContent, page.$('worklog-count').textContent], ['Worklog: all days approved', '(0)']);
+
+  // Off: no tab, no page select entry, no digest line; the settings section still shows.
+  const off = await openPage('#digest', { list: list({ settings: { ...SETTINGS, on: false } }), days: new Map() });
+  assert.deepEqual([off.$('open-worklog').hidden, off.$('page-worklog').hidden, off.$('digest').querySelector('.wl-digest'), off.$('worklog-form').hidden], [true, true, null, false]);
+  assert.deepEqual([off.$('worklog-on').checked, off.$('worklog-command').value, off.$('worklog-hours').value], [false, '/opt/worklog/propose.sh', '8h']);
+  // The page itself says it is off.
+  off.location.hash = '#worklog';
+  off.window.dispatch('hashchange');
+  await off.flush();
+  assert.match(root(off).textContent, /The worklog is off/);
+  assert.equal(root(off).querySelector('.wl-table'), null);
+});
+
+test('worklog client: the tab and the page select open the page; the open days in order with their totals and chips, History folded; the first open day is read', async () => {
+  const page = await openPage('');
+  page.$('open-worklog').click();
+  await page.flush();
+  assert.deepEqual([root(page).hidden, page.location.hash, page.$('board').hidden], [false, '#worklog', true]);
+  const open = root(page).querySelector('[data-wl="open"]')!;
+  assert.deepEqual(open.querySelectorAll('.wl-dayitem').map((item) => [item.dataset.wl, item.querySelector('.wl-total')!.textContent, item.querySelector('.wl-chip')!.textContent]), [
+    ['day:2026-11-24', '3h of 8h', 'waiting'], ['day:2026-11-25', '0m of 8h', 'failed'], ['day:2026-11-26', '8h 15m of 8h', 'waiting'],
+  ]);
+  assert.equal(root(page).querySelector('.wl-side h3')!.textContent, 'Open days 3');
+  assert.equal(wl(page, 'day:2026-11-24')!.getAttribute('aria-current'), 'true');
+  assert.equal(gets(page, 'api/worklog/2026-11-24'), 1);
+  assert.match(root(page).querySelector('.wl-dayhead')!.textContent, /Tuesday, 24 November 2026waiting3h of 8h · 5h under/);
+
+  // History: folded, then open with each day's state and the reason of a dismissed one.
+  const fold = wl(page, 'history')!;
+  assert.deepEqual([fold.getAttribute('aria-expanded'), root(page).querySelector('[data-wl="history-list"]')!.hidden, fold.textContent], ['false', true, '▸ History (2)']);
+  fold.click();
+  const history = root(page).querySelector('[data-wl="history-list"]')!;
+  assert.deepEqual([wl(page, 'history')!.getAttribute('aria-expanded'), history.hidden], ['true', false]);
+  assert.deepEqual(history.querySelectorAll('.wl-dayitem').map((item) => item.textContent), ['Fri 20 Nov8h of 8happroved', 'Thu 19 Nov0m of 8hdismissedVacation or sick day']);
+  wl(page, 'history')!.click();
+  assert.equal(root(page).querySelector('[data-wl="history-list"]')!.hidden, true);
+
+  // The page select opens it too.
+  const select = await openPage('');
+  const pages = select.$('page-select');
+  pages.value = 'worklog';
+  pages.dispatch('change');
+  await select.flush();
+  assert.deepEqual([root(select).hidden, select.location.hash], [false, '#worklog']);
+});
+
+test('worklog client: the row editor checks each field as it is typed, upper-cases the ticket and shows the "was" lines; Approve stays disabled with an invalid row', async () => {
+  const page = await openPage('#worklog');
+  // The proposed row edited before: its time was 1h (the correction); the row in Jira as Jira has it.
+  assert.deepEqual([under(page, 'r:r1:time'), under(page, 'r:r2:time'), wl(page, 'r:r2:issue')!.parentNode!.querySelector('.tag')!.textContent], ['was 1h', '', 'in Jira']);
+  assert.equal(wl(page, 'r:r1:time')!.getAttribute('title'), 'Starts at 09:00 (computed by the factory)');
+  assert.equal(wl(page, 'approve')!.disabled, false);
+
+  type(page, 'r:r1:issue', 'abc', false);
+  assert.deepEqual([wl(page, 'r:r1:issue')!.value, under(page, 'r:r1:issue'), wl(page, 'r:r1:issue')!.getAttribute('aria-invalid')], ['ABC', 'A ticket key like ABC-123.was ABC-1', 'true']);
+  assert.equal(wl(page, 'approve')!.disabled, true);
+  type(page, 'r:r1:issue', 'abc-7', false);
+  assert.deepEqual([wl(page, 'r:r1:issue')!.value, under(page, 'r:r1:issue')], ['ABC-7', 'was ABC-1']);
+  // The row in Jira: each problem, and "was" Jira's time while it differs.
+  for (const [text, problem] of [['0m', 'The time must be above 0.was 1h'], ['12h 1m', 'At most 12h.was 1h'], ['an hour', 'A time like 1h 30m, 45m or 2h.was 1h'], ['2h', 'was 1h'], ['60m', '']] as const) {
+    type(page, 'r:r2:time', text, false);
+    assert.equal(under(page, 'r:r2:time'), problem, text);
+  }
+  type(page, 'r:r2:comment', 'x'.repeat(501), false);
+  assert.equal(under(page, 'r:r2:comment'), 'At most 500 characters (501 now).was “Review”');
+  type(page, 'r:r2:comment', '', false);
+  assert.equal(under(page, 'r:r2:comment'), 'was “Review”');
+  // A proposed row never edited: "was" its own proposed values.
+  type(page, 'r:r3:time', '45m', false);
+  assert.equal(under(page, 'r:r3:time'), 'was 30m');
+  // A meeting row made a task: was meeting; the row in Jira made a meeting: was task, the
+  // proposal's kind (Jira keeps none).
+  for (const [key, value, was] of [['r:r3:kind', 'task', 'was meeting'], ['r:r2:kind', 'meeting', 'was task']] as const) {
+    const kind = wl(page, key)!;
+    kind.value = value;
+    kind.dispatch('change');
+    assert.equal(wl(page, key)!.parentNode!.querySelector('.wl-under')!.textContent, was, key);
+  }
+  // An invalid row: Approve stays disabled, and nothing is sent after the debounce.
+  type(page, 'r:r1:time', '');
+  page.tick(600);
+  await page.flush();
+  assert.deepEqual([posts(page).length, wl(page, 'approve')!.disabled], [0, true]);
+});
+
+test('worklog client: a field left sends the full row list after the debounce; Approve, Dismiss and Generate now wait for the answer, which the page shows; a refused save keeps the edits', async () => {
+  const page = await openPage('#worklog');
+  const plan = (): string => root(page).querySelector('.wl-plan')!.textContent;
+  type(page, 'r:r1:time', '2h', false);
+  assert.deepEqual([plan(), wl(page, 'approve')!.disabled], ['Unsaved change: leave the field to save it', true]);
+  wl(page, 'r:r1:time')!.dispatch('change');
+  assert.equal(plan(), 'Saving the rows…');
+  assert.deepEqual(disabled(page, 'approve', 'dismiss', 'generate'), [true, true, true]);
+  assert.equal(posts(page).length, 0);
+  page.tick(600);
+  await page.flush();
+  const [save] = posts(page, 'api/worklog/2026-11-24/rows');
+  assert.deepEqual(JSON.parse(save!.body!), { rows: [
+    { id: 'r1', issue: 'ABC-1', minutes: 120, comment: 'Fixed the form', kind: 'task' },
+    { id: 'r2', issue: 'ABC-2', minutes: 60, comment: 'Review', kind: 'task' },
+    { id: 'r3', issue: 'DEF-3', minutes: 30, comment: 'Stand-up', kind: 'meeting' },
+  ] });
+  assert.deepEqual(disabled(page, 'approve', 'dismiss', 'generate'), [true, true, true]);
+  const saved = day('2026-11-24', { total_minutes: 210 });
+  (saved.rows[0] as Row).minutes = 120;
+  save!.respond(200, ok(saved));
+  await page.flush();
+  assert.deepEqual(disabled(page, 'approve', 'dismiss', 'generate'), [false, false, false]);
+  assert.match(root(page).querySelector('.wl-dayhead')!.textContent, /3h 30m of 8h · 4h 30m under/);
+  assert.equal(wl(page, 'r:r1:time')!.value, '2h');
+
+  // A refused save: its message above the table, the edit kept, Approve disabled; the next change sends again.
+  type(page, 'r:r2:comment', 'Reviewed the form');
+  page.tick(600);
+  await page.flush();
+  posts(page).at(-1)!.respond(400, { ok: false, error: { code: 'invalid_row', message: 'Row 2 (issue): "ABC-2" is not a Jira issue key such as ABC-1.' } });
+  await page.flush();
+  assert.equal(root(page).querySelector('.wl-day [role="alert"]')!.textContent, 'invalid_row: Row 2 (issue): "ABC-2" is not a Jira issue key such as ABC-1.');
+  assert.deepEqual([wl(page, 'r:r2:comment')!.value, wl(page, 'approve')!.disabled, plan()], ['Reviewed the form', true, 'Not saved: change a field to send the rows again']);
+  type(page, 'r:r2:comment', 'Reviewed the form twice');
+  page.tick(600);
+  await page.flush();
+  assert.deepEqual(JSON.parse(posts(page).at(-1)!.body!).rows[1], { id: 'r2', issue: 'ABC-2', minutes: 60, comment: 'Reviewed the form twice', kind: 'task' });
+  // A network error: the same.
+  posts(page).at(-1)!.fail();
+  await page.flush();
+  assert.match(root(page).querySelector('.wl-day [role="alert"]')!.textContent, /could not be saved/);
+});
+
+test('worklog client: a save refused because the day closed or the worklog went off elsewhere keeps the edits and shows the message; Approve stays disabled until a save succeeds', async () => {
+  const refusals = [
+    ['day_not_open', 'The worklog of 2026-11-24 is approved; the rows change on only a day that is pending.'],
+    ['worklog_off', 'The daily worklog is off. Turn it on in the settings first.'],
+  ] as const;
+  for (const [code, message] of refusals) {
+    const page = await openPage('#worklog');
+    type(page, 'r:r1:comment', 'Mine');
+    page.tick(600);
+    await page.flush();
+    page.server.days.set('2026-11-24', day('2026-11-24', { state: 'approved' }));
+    posts(page).at(-1)!.respond(409, { ok: false, error: { code, message } });
+    await page.flush();
+    assert.equal(root(page).querySelector('.wl-day [role="alert"]')!.textContent, `${code}: ${message}`, code);
+    assert.deepEqual([wl(page, 'r:r1:comment')!.value, wl(page, 'r:r1:comment')!.disabled, wl(page, 'approve')!.disabled], ['Mine', false, true], code);
+    // Still pending: a workspaces event does not read the day over the edits.
+    const reads = gets(page, 'api/worklog/2026-11-24');
+    page.streams.at(-1)!.emit('workspaces', WORKSPACES);
+    await page.flush();
+    assert.deepEqual([gets(page, 'api/worklog/2026-11-24'), wl(page, 'r:r1:comment')!.value], [reads, 'Mine'], code);
+    // The next change sends the rows again; its success clears the message and enables Approve.
+    type(page, 'r:r1:comment', 'Mine again');
+    page.tick(600);
+    await page.flush();
+    assert.equal(JSON.parse(posts(page).at(-1)!.body!).rows[0].comment, 'Mine again', code);
+    const saved = day();
+    (saved.rows[0] as Row).comment = 'Mine again';
+    posts(page).at(-1)!.respond(200, ok(saved));
+    await page.flush();
+    assert.deepEqual([root(page).querySelector('.wl-day [role="alert"]'), wl(page, 'approve')!.disabled, wl(page, 'r:r1:comment')!.value], [null, false, 'Mine again'], code);
+  }
+});
+
+test('worklog client: a save whose answer was lost is checked against the server\'s day before the rows go again: a new row it stored is not sent as new twice; the edits made meanwhile stay and go; an unread check sends nothing until the next change', async () => {
+  // The day as the server has it once it stored the item left out (Add) as row r4.
+  const stored = (): ReturnType<typeof day> => {
+    const answer = day('2026-11-24', { left_out: [{ label: 'Lunch talk', reason: 'not work' }] });
+    answer.rows.push(row('r4', 'GHI-9', 45, 'Pairing', { origin: 'left_out', edited: true }));
+    return answer;
+  };
+  const alert = (page: Page): string | null => root(page).querySelector('.wl-day [role="alert"]')?.textContent ?? null;
+  const addLeftOut = async (page: Page): Promise<FetchRequest> => {
+    wl(page, 'leftout:1')!.click();
+    page.tick(600);
+    await page.flush();
+    const save = posts(page).at(-1)!;
+    assert.deepEqual(JSON.parse(save.body!).rows[3], { issue: 'GHI-9', minutes: 45, comment: 'Pairing', kind: 'task', from_left_out: 1 });
+    return save;
+  };
+
+  // Stored, with an edit made while the save was under way: the new row takes its id, the edit stays, and the next save carries both.
+  const page = await openPage('#worklog');
+  const first = await addLeftOut(page);
+  type(page, 'r:r1:comment', 'Later');
+  page.server.days.set('2026-11-24', stored());
+  first.fail();
+  await page.flush();
+  assert.deepEqual([posts(page).length, wl(page, 'r:r1:comment')!.value, wl(page, 'approve')!.disabled], [1, 'Later', true]);
+  assert.match(alert(page)!, /^The rows could not be saved \(Failed to fetch\)/);
+  page.tick(600);
+  await page.flush();
+  const rows = JSON.parse(posts(page).at(-1)!.body!).rows;
+  assert.deepEqual([rows.length, rows[0].comment, rows[3]], [4, 'Later', { id: 'r4', issue: 'GHI-9', minutes: 45, comment: 'Pairing', kind: 'task' }]);
+  const saved = stored();
+  (saved.rows[0] as Row).comment = 'Later';
+  posts(page).at(-1)!.respond(200, ok(saved));
+  await page.flush();
+  assert.deepEqual([alert(page), wl(page, 'approve')!.disabled, rowKeys(page)], [null, false, ['r:r1', 'r:r2', 'r:r3', 'n:1']]);
+
+  // Stored, with no edit since: the day is saved as the server has it; nothing goes again.
+  const quiet = await openPage('#worklog');
+  const lost = await addLeftOut(quiet);
+  quiet.server.days.set('2026-11-24', stored());
+  lost.fail();
+  await quiet.flush();
+  quiet.tick(600);
+  await quiet.flush();
+  assert.deepEqual([posts(quiet).length, alert(quiet), wl(quiet, 'approve')!.disabled, rowKeys(quiet)], [1, null, false, ['r:r1', 'r:r2', 'r:r3', 'n:1']]);
+
+  // The check's read fails too: nothing goes, not even on its own, until a field changes; then the
+  // day is read first, and a row it did not store goes again as new.
+  const down = await openPage('#worklog');
+  const unsent = await addLeftOut(down);
+  const today = down.server.days.get('2026-11-24');
+  down.server.days.delete('2026-11-24');
+  unsent.fail();
+  await down.flush();
+  down.requests.filter((request) => request.path === 'api/worklog/2026-11-24').at(-1)!.fail();
+  await down.flush();
+  down.tick(600);
+  await down.flush();
+  assert.deepEqual([posts(down).length, wl(down, 'approve')!.disabled], [1, true]);
+  assert.match(alert(down)!, /^The rows may not have been saved \(Failed to fetch\), and the day could not be read to check \(Failed to fetch\)/);
+  down.server.days.set('2026-11-24', today);
+  const reads = gets(down, 'api/worklog/2026-11-24');
+  type(down, 'r:r2:comment', 'Reviewed');
+  down.tick(600);
+  await down.flush();
+  assert.equal(gets(down, 'api/worklog/2026-11-24'), reads + 1);
+  const again = JSON.parse(posts(down).at(-1)!.body!).rows;
+  assert.deepEqual([posts(down).length, again[1].comment, again[3]], [2, 'Reviewed', { issue: 'GHI-9', minutes: 45, comment: 'Pairing', kind: 'task', from_left_out: 1 }]);
+});
+
+test('worklog client: a field typed in and drawn anew by a new list before it is left is still sent: when it is left, on a day switch and on leaving the page', async () => {
+  const days = (): Server => ({ list: list(), days: new Map([['2026-11-24', day()], ['2026-11-26', day('2026-11-26')]]) });
+  const typedAndRedrawn = async (page: Page, key: string, text: string): Promise<void> => {
+    const field = wl(page, key)!;
+    type(page, key, text, false);
+    page.streams.at(-1)!.emit('workspaces', WORKSPACES);
+    await page.flush();
+    assert.notEqual(wl(page, key), field, 'the field is drawn anew');
+    assert.equal(wl(page, key)!.value, text);
+  };
+  // Left: the new field sends no change event (its value is the one it was drawn with); its blur saves.
+  const page = await openPage('#worklog', days());
+  await typedAndRedrawn(page, 'r:r1:time', '2h');
+  wl(page, 'r:r1:time')!.dispatch('blur');
+  page.tick(600);
+  await page.flush();
+  assert.equal(JSON.parse(posts(page).at(-1)!.body!).rows[0].minutes, 120);
+  const saved = day();
+  (saved.rows[0] as Row).minutes = 120;
+  posts(page).at(-1)!.respond(200, ok(saved));
+  await page.flush();
+  // Another day picked without leaving the field: the switch sends the rows first.
+  await typedAndRedrawn(page, 'r:r2:comment', 'Later');
+  wl(page, 'day:2026-11-26')!.click();
+  await page.flush();
+  assert.deepEqual([posts(page).length, JSON.parse(posts(page).at(-1)!.body!).rows[1].comment], [2, 'Later']);
+  posts(page).at(-1)!.respond(200, ok(saved));
+  await page.flush();
+  assert.match(root(page).querySelector('.wl-dayhead h2')!.textContent, /26 November 2026/);
+
+  // The page left without leaving the field: the rows go.
+  const other = await openPage('#worklog', days());
+  await typedAndRedrawn(other, 'r:r3:comment', 'Planning');
+  other.location.hash = '#digest';
+  other.window.dispatch('hashchange');
+  await other.flush();
+  assert.equal(JSON.parse(posts(other).at(-1)!.body!).rows[2].comment, 'Planning');
+});
+
+test('worklog client: a day picked while a save is under way waits for its answer; the edits made meanwhile are sent first, then the day switches', async () => {
+  const page = await openPage('#worklog', { list: list(), days: new Map([['2026-11-24', day()], ['2026-11-26', day('2026-11-26')]]) });
+  type(page, 'r:r1:time', '2h');
+  page.tick(600);
+  await page.flush();
+  const [first] = posts(page);
+  type(page, 'r:r2:comment', 'Later');
+  wl(page, 'day:2026-11-26')!.click();
+  await page.flush();
+  assert.deepEqual([posts(page).length, gets(page, 'api/worklog/2026-11-26')], [1, 0]);
+  const saved = day();
+  (saved.rows[0] as Row).minutes = 120;
+  first!.respond(200, ok(saved));
+  await page.flush();
+  const second = posts(page).at(-1)!;
+  assert.deepEqual([posts(page).length, JSON.parse(second.body!).rows[1].comment, gets(page, 'api/worklog/2026-11-26')], [2, 'Later', 0]);
+  second.respond(200, ok(saved));
+  await page.flush();
+  assert.deepEqual([gets(page, 'api/worklog/2026-11-26'), wl(page, 'day:2026-11-26')!.getAttribute('aria-current')], [1, 'true']);
+  assert.match(root(page).querySelector('.wl-dayhead h2')!.textContent, /26 November 2026/);
+});
+
+test('worklog client: Delete of a row in Jira marks it "will delete" and Undo takes it back; Delete of another row removes it', async () => {
+  const page = await openPage('#worklog');
+  wl(page, 'r:r2:delete')!.click();
+  await page.flush();
+  assert.deepEqual([root(page).querySelector('tr[data-wl-row="r:r2"]')!.className, wl(page, 'r:r2:undo')!.textContent, wl(page, 'r:r2:time')!.disabled], ['wl-deleted', 'Undo', true]);
+  page.tick(600);
+  await page.flush();
+  assert.deepEqual(JSON.parse(posts(page).at(-1)!.body!).rows[1], { id: 'r2', issue: 'ABC-2', minutes: 60, comment: 'Review', kind: 'task', deleted: true });
+  const deleted = day();
+  deleted.rows[1] = { ...JIRA_ROW, deleted: true, action: 'delete', start: null };
+  posts(page).at(-1)!.respond(200, ok(deleted));
+  await page.flush();
+  assert.equal(root(page).querySelector('tr[data-wl-row="r:r2"] .wl-action')!.textContent, 'will delete');
+  assert.equal(root(page).querySelector('.wl-plan')!.textContent, 'Approval will add 2 · delete 1 in Jira');
+  wl(page, 'r:r2:undo')!.click();
+  page.tick(600);
+  await page.flush();
+  assert.equal(JSON.parse(posts(page).at(-1)!.body!).rows[1].deleted, undefined);
+  posts(page).at(-1)!.respond(200, ok(day()));
+  await page.flush();
+  assert.deepEqual([root(page).querySelector('tr[data-wl-row="r:r2"] .wl-action')!.textContent, wl(page, 'r:r2:delete')!.textContent], ['no change', 'Delete']);
+
+  wl(page, 'r:r3:delete')!.click();
+  assert.deepEqual(rowKeys(page), ['r:r1', 'r:r2']);
+  page.tick(600);
+  await page.flush();
+  assert.deepEqual(JSON.parse(posts(page).at(-1)!.body!).rows.map((each: Row) => each.id), ['r1', 'r2']);
+});
+
+test('worklog client: Add of an item left out makes a row with its proposed time and focuses that time; + Add row adds an empty row', async () => {
+  const page = await openPage('#worklog');
+  const left = root(page).querySelector('[data-wl="left-out"]')!;
+  assert.deepEqual(left.querySelectorAll('.wl-item').map((item) => [item.textContent, item.querySelector('button')?.textContent ?? null]), [
+    ['Lunch talk · not work', null], ['Pairing on GHI-9 · no time measuredAdd', 'Add'],
+  ]);
+  assert.deepEqual(root(page).querySelector('[data-wl="calendar"]')!.querySelectorAll('.wl-item').map((item) => item.textContent), ['09:30–09:45 Stand-up → DEF-3', '14:00–15:00 All hands declined']);
+  wl(page, 'leftout:1')!.click();
+  await page.flush();
+  assert.deepEqual(rowKeys(page), ['r:r1', 'r:r2', 'r:r3', 'n:1']);
+  assert.deepEqual([wl(page, 'n:1:issue')!.value, wl(page, 'n:1:time')!.value, wl(page, 'n:1:comment')!.value], ['GHI-9', '45m', 'Pairing']);
+  assert.equal(page.document.activeElement, wl(page, 'n:1:time'));
+  assert.equal(root(page).querySelector('[data-wl="left-out"]')!.querySelectorAll('.wl-item').length, 1);
+  page.tick(600);
+  await page.flush();
+  assert.deepEqual(JSON.parse(posts(page).at(-1)!.body!).rows[3], { issue: 'GHI-9', minutes: 45, comment: 'Pairing', kind: 'task', from_left_out: 1 });
+  // The answer gives the row its id; the row keeps its place and the focus stays on its time.
+  const added = day('2026-11-24', { left_out: [{ label: 'Lunch talk', reason: 'not work' }] });
+  added.rows.push(row('r4', 'GHI-9', 45, 'Pairing', { origin: 'left_out', edited: true }));
+  posts(page).at(-1)!.respond(200, ok(added));
+  await page.flush();
+  assert.deepEqual([rowKeys(page), page.document.activeElement === wl(page, 'n:1:time')], [['r:r1', 'r:r2', 'r:r3', 'n:1'], true]);
+
+  wl(page, 'add-row')!.click();
+  await page.flush();
+  assert.deepEqual([wl(page, 'n:2:issue')!.value, wl(page, 'n:2:time')!.value, page.document.activeElement === wl(page, 'n:2:issue'), wl(page, 'approve')!.disabled], ['', '', true, true]);
+  page.tick(600);
+  await page.flush();
+  assert.equal(posts(page).length, 1);
+});
+
+test('worklog client: two equal items left out are added apart: each Add hides only its own item, and each row is sent with its own place, also after a save shrank the list', async () => {
+  const item = { label: 'Pairing on GHI-9', reason: 'no time measured', issue: 'GHI-9', minutes: 45, comment: 'Pairing', kind: 'task' };
+  const page = await openPage('#worklog', { list: list(), days: new Map([['2026-11-24', day('2026-11-24', { left_out: [item, { label: 'Lunch talk', reason: 'not work' }, item] })]]) });
+  const items = (): string[] => root(page).querySelector('[data-wl="left-out"]')!.querySelectorAll('.wl-item button').map((add) => add.dataset.wl!);
+  assert.deepEqual(items(), ['leftout:0', 'leftout:2']);
+  wl(page, 'leftout:2')!.click();
+  await page.flush();
+  assert.deepEqual([rowKeys(page), items()], [['r:r1', 'r:r2', 'r:r3', 'n:1'], ['leftout:0']]);
+  page.tick(600);
+  await page.flush();
+  assert.deepEqual(JSON.parse(posts(page).at(-1)!.body!).rows.map((each: Row) => each.from_left_out ?? null), [null, null, null, 2]);
+
+  // The other one added while that save is under way; the answer used item 2, so the other is now at 0.
+  wl(page, 'leftout:0')!.click();
+  await page.flush();
+  assert.deepEqual([rowKeys(page), items()], [['r:r1', 'r:r2', 'r:r3', 'n:1', 'n:2'], []]);
+  const added = day('2026-11-24', { left_out: [item, { label: 'Lunch talk', reason: 'not work' }] });
+  added.rows.push(row('r4', 'GHI-9', 45, 'Pairing', { origin: 'left_out', edited: true }));
+  posts(page).at(-1)!.respond(200, ok(added));
+  await page.flush();
+  assert.deepEqual(items(), []);
+  page.tick(600);
+  await page.flush();
+  const again = JSON.parse(posts(page).at(-1)!.body!).rows;
+  assert.deepEqual([posts(page).length, again.map((each: Row) => [each.id ?? null, each.from_left_out ?? null])], [2, [['r1', null], ['r2', null], ['r3', null], ['r4', null], [null, 0]]]);
+});
+
+test('worklog client: a row in Jira whose kind was saved changed still shows the proposal\'s kind as "was"', async () => {
+  const jira = { ...JIRA_ROW, kind: 'meeting', edited: true };
+  const saved = day('2026-11-24', { corrections: [{ before: JIRA_ROW, after: jira, at: '2026-11-25T07:00:00.000Z' }] });
+  saved.rows[1] = jira;
+  const page = await openPage('#worklog', { list: list(), days: new Map([['2026-11-24', saved]]) });
+  assert.deepEqual([wl(page, 'r:r2:kind')!.value, wl(page, 'r:r2:kind')!.parentNode!.querySelector('.wl-under')!.textContent], ['meeting', 'was task']);
+});
+
+test('worklog client: the plan line counts the server\'s actions', async () => {
+  const page = await openPage('#worklog');
+  assert.equal(root(page).querySelector('.wl-plan')!.textContent, 'Approval will add 2 in Jira');
+  assert.deepEqual(root(page).querySelectorAll('.wl-table .wl-action').map((cell) => cell.textContent), ['will add', 'no change', 'will add']);
+  const mixed = day('2026-11-26', { rows: [row('r1', 'ABC-1', 60, '', { action: 'update' }), row('r2', 'ABC-2', 60, '', { action: 'move' }), row('r3', 'ABC-3', 60, '', { action: 'delete', deleted: true }), row('r4', 'ABC-4', 60, '', { action: null })] });
+  const none = day('2026-11-25', { rows: [{ ...JIRA_ROW }] });
+  page.server.days.set('2026-11-26', mixed);
+  page.server.days.set('2026-11-25', none);
+  page.server.list = list({ open: [summary('2026-11-24', 'pending', 180), summary('2026-11-25', 'pending', 60), summary('2026-11-26', 'pending', 240)] });
+  page.streams.at(-1)!.emit('workspaces', WORKSPACES);
+  await page.flush();
+  wl(page, 'day:2026-11-26')!.click();
+  await page.flush();
+  assert.equal(root(page).querySelector('.wl-plan')!.textContent, 'Approval will update 1 · move 1 · delete 1 in Jira');
+  assert.deepEqual(root(page).querySelectorAll('.wl-table .wl-action').map((cell) => cell.textContent), ['will update', 'will move (delete + new)', 'will delete', 'no change']);
+  wl(page, 'day:2026-11-25')!.click();
+  await page.flush();
+  assert.equal(root(page).querySelector('.wl-plan')!.textContent, 'Nothing to write; approval closes the day');
+});
+
+test('worklog client: Approve and log posts at once on this machine and moves on to the next open day; on the remote port it asks for the date inline first; no script calls confirm()', async () => {
+  const page = await openPage('#worklog');
+  page.server.days.set('2026-11-25', day('2026-11-25', { state: 'failed', rows: [], failure: { reason: 'exit 1', log: 'boom\n' } }));
+  wl(page, 'approve')!.click();
+  await page.flush();
+  const [approve] = posts(page, 'api/worklog/2026-11-24/approve');
+  assert.equal(approve!.body, '{}');
+  assert.equal(wl(page, 'approve')!.textContent, 'Approving…');
+  page.server.list = list({ open: list().open.slice(1), history: [summary('2026-11-24', 'approved', 180), ...list().history] });
+  approve!.respond(200, ok(day('2026-11-24', { state: 'approved' })));
+  await page.flush();
+  assert.deepEqual([wl(page, 'day:2026-11-25')!.getAttribute('aria-current'), root(page).querySelector('[data-wl="open"]')!.querySelectorAll('.wl-dayitem').length], ['true', 2]);
+  assert.equal(root(page).querySelector('[data-wl="history-list"]')!.querySelectorAll('.wl-dayitem')[0]!.dataset.wl, 'day:2026-11-24');
+
+  const remote = await openPage('#worklog', undefined, true);
+  wl(remote, 'approve')!.click();
+  await remote.flush();
+  assert.equal(posts(remote).length, 0);
+  assert.match(root(remote).querySelector('.wl-confirm')!.textContent, /Type 2026-11-24 to approve from another device/);
+  assert.equal(remote.document.activeElement, wl(remote, 'confirm-date'));
+  assert.equal(wl(remote, 'approve')!.disabled, true);
+  type(remote, 'confirm-date', '2026-11-23', false);
+  assert.equal(wl(remote, 'approve')!.disabled, true);
+  type(remote, 'confirm-date', '2026-11-24', false);
+  assert.equal(wl(remote, 'approve')!.disabled, false);
+  wl(remote, 'approve')!.click();
+  await remote.flush();
+  assert.equal(posts(remote, 'api/worklog/2026-11-24/approve')[0]!.body, '{"confirm":"2026-11-24"}');
+  // Escape closes an open confirmation before it leaves the page.
+  const again = await openPage('#worklog', undefined, true);
+  wl(again, 'approve')!.click();
+  again.key('Escape');
+  assert.deepEqual([root(again).querySelector('.wl-confirm'), root(again).hidden], [null, false]);
+
+  const sources = (await readScripts('source')).filter(({ file }) => file.startsWith('worklog'));
+  assert.equal(sources.length, 2);
+  for (const { file, source } of sources) {
+    assert.doesNotMatch(source, /(^|[^\w.])confirm\(|window\.confirm|\balert\(|\bprompt\(/, file);
+  }
+});
+
+test('worklog client: a day read before api/jobs says which port the page uses keeps Approve and log off; once it answers, the remote port asks for the date inline and this machine posts at once', async () => {
+  for (const remote of [true, false]) {
+    const page = await loadPage(STATIC_DIR, (path) => (path === 'api/worklog' ? list() : path === 'api/worklog/2026-11-24' ? day() : undefined));
+    page.document.dispatch('DOMContentLoaded');
+    await page.flush();
+    // The Worklog tab shows once the list answers: the page opens from it, api/jobs still out.
+    page.location.hash = '#worklog';
+    page.window.dispatch('hashchange');
+    await page.flush();
+    assert.equal(wl(page, 'approve')!.disabled, true, `remote: ${remote}`);
+    assert.match(wl(page, 'approve')!.getAttribute('title') ?? '', /which port/);
+    wl(page, 'approve')!.click();
+    await page.flush();
+    assert.deepEqual([posts(page).length, root(page).querySelector('.wl-confirm')], [0, null]);
+    page.requests.find((request) => request.path === 'api/jobs')!.respond(200, { jobs: [], remote });
+    await page.flush();
+    assert.equal(wl(page, 'approve')!.disabled, false, `remote: ${remote}`);
+    wl(page, 'approve')!.click();
+    await page.flush();
+    if (remote) {
+      assert.equal(posts(page).length, 0);
+      assert.match(root(page).querySelector('.wl-confirm')!.textContent, /Type 2026-11-24 to approve from another device/);
+    } else {
+      assert.equal(posts(page, 'api/worklog/2026-11-24/approve')[0]!.body, '{}');
+    }
+  }
+});
+
+test('worklog client: Dismiss day asks for the reason inline, says nothing is written to Jira, and posts the reason; Cancel closes it', async () => {
+  const page = await openPage('#worklog');
+  wl(page, 'dismiss')!.click();
+  await page.flush();
+  const box = root(page).querySelector('.wl-confirm')!;
+  assert.deepEqual(box.querySelectorAll('label').map((label) => label.textContent), [' Vacation or sick day', ' Logged by hand', ' Other']);
+  assert.match(box.textContent, /Nothing is written to Jira\./);
+  assert.equal(page.document.activeElement, wl(page, 'reason:vacation'));
+  wl(page, 'confirm-cancel')!.click();
+  assert.equal(root(page).querySelector('.wl-confirm'), null);
+  wl(page, 'dismiss')!.click();
+  const byHand = wl(page, 'reason:by_hand')!;
+  byHand.checked = true;
+  byHand.dispatch('change');
+  wl(page, 'dismiss-ok')!.click();
+  await page.flush();
+  assert.equal(posts(page, 'api/worklog/2026-11-24/dismiss')[0]!.body, '{"reason":"by_hand"}');
+});
+
+test('worklog client: a failed day shows its reason, the last lines of its log and its rows read only, with Generate now and Dismiss only; Generate now runs it and shows Generating…', async () => {
+  const log = Array.from({ length: 30 }, (_, index) => `line ${index + 1}`).join('\n');
+  const failed = day('2026-11-25', { state: 'failed', failure: { reason: 'The command exited with 1.', log: `${log}\n` } });
+  const page = await openPage('#worklog', { list: list(), days: new Map<string, unknown>([['2026-11-24', day()], ['2026-11-25', failed]]) });
+  wl(page, 'day:2026-11-25')!.click();
+  await page.flush();
+  const notice = root(page).querySelector('.wl-failure')!;
+  assert.match(notice.textContent, /The proposal failed: The command exited with 1\./);
+  assert.equal(notice.querySelector('pre')!.textContent, Array.from({ length: 20 }, (_, index) => `line ${index + 11}`).join('\n'));
+  assert.deepEqual([wl(page, 'r:r1:time')!.disabled, wl(page, 'r:r1:delete'), wl(page, 'add-row'), wl(page, 'approve'), wl(page, 'dismiss')!.disabled, wl(page, 'generate')!.disabled], [true, undefined, undefined, undefined, false, false]);
+  wl(page, 'generate')!.click();
+  await page.flush();
+  const [run] = posts(page, 'api/worklog/run');
+  assert.equal(run!.body, '{"date":"2026-11-25"}');
+  page.server.list = list({ running: { date: '2026-11-25', started_at: '2026-11-26T08:00:00.000Z' } });
+  run!.respond(200, ok({ date: '2026-11-25', state: 'proposing' }));
+  await page.flush();
+  assert.deepEqual([wl(page, 'generate')!.textContent, wl(page, 'generate')!.disabled, root(page).querySelector('.wl-dayhead .wl-chip')!.textContent], ['Generating…', true, 'generating']);
+  // The run ended: the day is read again.
+  const reads = gets(page, 'api/worklog/2026-11-25');
+  page.server.list = list();
+  page.server.days.set('2026-11-25', day('2026-11-25'));
+  page.streams.at(-1)!.emit('workspaces', WORKSPACES);
+  await page.flush();
+  assert.equal(gets(page, 'api/worklog/2026-11-25'), reads + 1);
+  assert.deepEqual([wl(page, 'generate')!.textContent, wl(page, 'r:r1:time')!.disabled, wl(page, 'approve')!.disabled], ['Generate now', false, false]);
+});
+
+test('worklog client: a workspaces event reads the list and the day again, unless a save is pending; with none pending the server\'s rows win', async () => {
+  const page = await openPage('#worklog');
+  const [lists, days] = [gets(page, 'api/worklog'), gets(page, 'api/worklog/2026-11-24')];
+  const changed = day();
+  (changed.rows[0] as Row).comment = 'Changed in the CLI';
+  page.server.days.set('2026-11-24', changed);
+  page.streams.at(-1)!.emit('workspaces', WORKSPACES);
+  await page.flush();
+  assert.deepEqual([gets(page, 'api/worklog') - lists, gets(page, 'api/worklog/2026-11-24') - days, wl(page, 'r:r1:comment')!.value], [1, 1, 'Changed in the CLI']);
+  type(page, 'r:r1:comment', 'Mine');
+  page.streams.at(-1)!.emit('workspaces', WORKSPACES);
+  await page.flush();
+  assert.deepEqual([gets(page, 'api/worklog') - lists, gets(page, 'api/worklog/2026-11-24') - days, wl(page, 'r:r1:comment')!.value], [2, 1, 'Mine']);
+  // Switching day sends the pending save first.
+  wl(page, 'day:2026-11-26')!.click();
+  await page.flush();
+  assert.equal(JSON.parse(posts(page, 'api/worklog/2026-11-24/rows')[0]!.body!).rows[0].comment, 'Mine');
+});
+
+test('worklog client: the settings section shows the list\'s values; Save posts on, the hours a day and a changed command; the command is read only on the remote port and until api/jobs says which port it is; the command\'s problem shows under the switch', async () => {
+  const page = await openPage('');
+  // The link to the guide the dashboard serves (src/dashboard.ts WORKLOG_GUIDE).
+  assert.deepEqual([page.$('worklog-guide').getAttribute('href'), page.$('worklog-guide').getAttribute('target')], ['docs/guide/worklog.md', '_blank']);
+  page.$('worklog-hours').value = '7h 30m';
+  page.$('worklog-hours').dispatch('input');
+  page.$('worklog-command').value = '/opt/worklog/other.sh';
+  page.$('worklog-form').dispatch('submit');
+  await page.flush();
+  const [save] = posts(page, 'api/worklog/settings');
+  // Only what changed: the switch, unchanged, is not sent (turning it on again would be refused while the command is missing).
+  assert.deepEqual(JSON.parse(save!.body!), { day_minutes: 450, command: '/opt/worklog/other.sh' });
+  const stored = { ...SETTINGS, day_minutes: 450, command: '/opt/worklog/other.sh' };
+  page.server.list = list({ settings: stored });
+  save!.respond(200, ok(stored));
+  await page.flush();
+  assert.equal(page.$('worklog-status').textContent, 'Saved: the worklog is on, 7h 30m a day.');
+  // Hours a day out of range: refused in the page, nothing sent.
+  page.$('worklog-hours').value = '30m';
+  page.$('worklog-form').dispatch('submit');
+  await page.flush();
+  assert.equal(posts(page, 'api/worklog/settings').length, 1);
+  assert.match(page.$('worklog-status').textContent, /from 1h to 12h/);
+  // Nothing changed: nothing sent.
+  page.$('worklog-hours').value = '7h 30m';
+  page.$('worklog-command').value = '/opt/worklog/other.sh';
+  page.$('worklog-form').dispatch('submit');
+  await page.flush();
+  assert.deepEqual([posts(page, 'api/worklog/settings').length, page.$('worklog-status').textContent], [1, 'Nothing changed.']);
+  // A refusal is shown as the API gives it.
+  page.$('worklog-hours').value = '8h';
+  page.$('worklog-form').dispatch('submit');
+  await page.flush();
+  posts(page, 'api/worklog/settings')[1]!.respond(409, { ok: false, error: { code: 'worklog_command_missing', message: 'The command does not exist.' } });
+  await page.flush();
+  assert.equal(page.$('worklog-status').textContent, 'worklog_command_missing: The command does not exist.');
+
+  const remote = await openPage('', { list: list({ settings: { ...SETTINGS, on: false, command_ok: false, command_problem: 'The command does not exist.' } }), days: new Map() }, true);
+  assert.deepEqual([remote.$('worklog-command').disabled, remote.$('worklog-command-remote').hidden, remote.$('worklog-on').disabled], [true, false, false]);
+  assert.match(remote.$('worklog-problem').textContent, /^The command does not exist\./);
+  remote.$('worklog-on').checked = true;
+  remote.$('worklog-command').value = '/elsewhere.sh';
+  remote.$('worklog-form').dispatch('submit');
+  await remote.flush();
+  assert.deepEqual(JSON.parse(posts(remote, 'api/worklog/settings')[0]!.body!), { on: true });
+
+  // The worklog read before api/jobs says which port the page uses: the command is not editable,
+  // nor sent, until then; the answer of api/jobs enables it only on this machine.
+  for (const port of [true, false]) {
+    const early = await loadPage(STATIC_DIR, (path) => (path === 'api/worklog' ? list() : undefined));
+    // As the page arrives, before any read: the section's controls are off.
+    assert.deepEqual(['worklog-on', 'worklog-command', 'worklog-hours', 'worklog-save'].map((id) => early.$(id).disabled), [true, true, true, true]);
+    early.document.dispatch('DOMContentLoaded');
+    await early.flush();
+    assert.deepEqual([early.$('worklog-command').value, early.$('worklog-command').disabled, early.$('worklog-on').disabled], ['/opt/worklog/propose.sh', true, false]);
+    early.$('worklog-command').value = '/opt/worklog/other.sh';
+    early.$('worklog-hours').value = '7h';
+    early.$('worklog-form').dispatch('submit');
+    await early.flush();
+    assert.deepEqual(JSON.parse(posts(early, 'api/worklog/settings')[0]!.body!), { day_minutes: 420 });
+    posts(early, 'api/worklog/settings')[0]!.respond(200, ok({ ...SETTINGS, day_minutes: 420 }));
+    await early.flush();
+    assert.equal(early.$('worklog-command').disabled, true);
+    early.requests.find((request) => request.path === 'api/jobs')!.respond(200, { jobs: [], remote: port });
+    await early.flush();
+    assert.deepEqual([early.$('worklog-command').disabled, early.$('worklog-command-remote').hidden], [port, !port], `remote: ${port}`);
+  }
+});

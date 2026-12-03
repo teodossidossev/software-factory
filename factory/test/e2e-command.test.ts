@@ -1,0 +1,496 @@
+// The workspace's e2e command (src/e2e-command.ts, src/e2e-forward.ts): the run in a real bubblewrap
+// sandbox whose network reaches only the listed host ports through the factory's forwarder and
+// bridge (a listed port answers, an unlisted one refuses, nothing outside answers, the run directory
+// is read-only), the ports probed before and after a failure, the changed paths and the base commit
+// in the environment, the failing tests the output names, nothing left after any ending, and the
+// texts and event of a run. The tests that need the real sandbox skip where it cannot start
+// (bubblewrapStarts, test/support/harness.ts); the runs without ports run in the harness's fake
+// bwrap there (an exec of the command, no sandbox), as do the forwarder's own tests, which run it
+// alone, outside any sandbox, on a free port.
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { createServer, type Server } from 'node:net';
+import { tmpdir } from 'node:os';
+import { delimiter, dirname, join } from 'node:path';
+import { after, before, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import {
+  E2E_FAILED_PREFIX, E2E_PORT_PROBE_MS, type E2eRecord, e2eChecksLine, e2eFixContent, FailedTests, MAX_FAILED_TESTS, runE2eCommand,
+} from '../src/e2e-command.js';
+import { E2E_RUNNER, e2eEvent } from '../src/execution/events.js';
+import { bwrapArgs, cleanOutput, configChangedReason, type TestsRecord } from '../src/test-command.js';
+import { BWRAP_CANNOT_START, bubblewrapStarts, fakeBwrapBin } from './support/harness.js';
+
+const SELF = fileURLToPath(import.meta.url);
+const FORWARDER = join(dirname(SELF), '..', 'src', 'e2e-forward.js');
+const START_SCRIPT = 'printf started >&3; exec 3>&-; exec /bin/sh -c "$1"';
+
+// The tests that need the real bubblewrap: skipped where it cannot start (inside another sandbox).
+const sandboxTest = (name: string, body: () => Promise<void>): void => {
+  test(name, { skip: bubblewrapStarts() ? false : BWRAP_CANNOT_START }, body);
+};
+
+// The pids of the processes whose argv holds text.
+async function processesWith(text: string): Promise<number[]> {
+  const pids: number[] = [];
+  for (const name of await readdir('/proc')) {
+    if (/^\d+$/.test(name) && Number(name) !== process.pid && (await readFile(`/proc/${name}/cmdline`, 'utf8').catch(() => '')).includes(text)) {
+      pids.push(Number(name));
+    }
+  }
+  return pids;
+}
+
+// Waits until check is true, polling; fails after ms.
+async function until(check: () => Promise<boolean>, what: string, ms = 10_000): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!(await check())) {
+    if (Date.now() > deadline) {
+      assert.fail(`timed out waiting for ${what}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
+// A marker only this test's command holds in its argv.
+const uniqueSleep = (): string => `sleep ${9_000_000 + Math.floor(Math.random() * 999_999)}`;
+
+// A host server on a free port of 127.0.0.1 that answers each connection with answer, counting them;
+// closeAfter: it stops listening for good once it accepted that many.
+async function hostServer(answer: string, closeAfter?: number): Promise<{ server: Server; port: number; accepted: () => number }> {
+  let accepted = 0;
+  const server = createServer((socket) => {
+    socket.on('error', () => undefined);
+    accepted += 1;
+    socket.end(answer);
+    if (closeAfter !== undefined && accepted >= closeAfter) {
+      server.close();
+    }
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return { server, port: (server.address() as { port: number }).port, accepted: () => accepted };
+}
+
+// A port of 127.0.0.1 nothing listens on.
+async function freePort(): Promise<number> {
+  const { server, port } = await hostServer('');
+  await new Promise((resolve) => server.close(resolve));
+  return port;
+}
+
+const closeServer = (server: Server): Promise<void> => new Promise((resolve) => (server.listening ? server.close(() => resolve()) : resolve()));
+
+let root: string;
+let worktree: string;
+let tmp: string;
+
+before(async () => {
+  // Outside /tmp, so the private /tmp of a run does not hide it.
+  root = await realpath(await mkdtemp(join(dirname(SELF), '.sf-e2e-')));
+  worktree = join(root, 'worktree');
+  await mkdir(worktree);
+  // Where the run directories are made: short, for the sockets' paths.
+  tmp = await realpath(await mkdtemp(join(tmpdir(), 'sf-e2e-test-')));
+});
+
+after(async () => {
+  await rm(root, { recursive: true, force: true });
+  await rm(tmp, { recursive: true, force: true });
+});
+
+// The environment of a run without ports: the real bubblewrap where it starts, else the fake one.
+const anyBwrap = (): NodeJS.ProcessEnv => (bubblewrapStarts() ? process.env : { PATH: `${fakeBwrapBin}${delimiter}${process.env.PATH ?? ''}`, HOME: root });
+
+type Run = Parameters<typeof runE2eCommand>[0];
+const run = (command: string, extra: Partial<Run> = {}) =>
+  runE2eCommand({ command, cwd: worktree, hidden: [], ports: [], changed: [], baseCommit: 'base', timeoutMs: 60_000, signal: new AbortController().signal, tmp, ...extra });
+
+const recordOf = async (command: string, extra: Partial<Run> = {}): Promise<E2eRecord> => {
+  const result = await run(command, extra);
+  assert.equal(result.aborted, false);
+  return (result as { record: E2eRecord }).record;
+};
+
+// The run directories left in the test's temporary directory.
+const leftDirs = async (): Promise<string[]> => (await readdir(tmp)).filter((name) => name.startsWith('sf-e2e-'));
+
+sandboxTest('EC-1 the network: a listed port reaches the host, an unlisted one refuses, nothing outside answers, and the run directory is read-only', async () => {
+  const a = await hostServer('host-A');
+  const b = await hostServer('host-B');
+  try {
+    await writeFile(join(worktree, 'net-probe.mjs'), [
+      "import { createConnection, createServer } from 'node:net';",
+      "import { writeFile } from 'node:fs/promises';",
+      "import { dirname, join } from 'node:path';",
+      'const [a, b] = process.argv.slice(2).map(Number);',
+      "const read = (host, port) => new Promise((resolve) => { const c = createConnection({ host, port }); let data = ''; c.on('data', (d) => (data += d)); c.on('end', () => resolve(data)); c.on('error', (e) => resolve(`error ${e.code}`)); });",
+      "const own6 = await new Promise((resolve) => { const s = createServer(); s.once('error', () => resolve(false)); s.listen(0, '::1', () => s.close(() => resolve(true))); });",
+      "const remote = await new Promise((resolve) => { const c = createConnection(80, '1.1.1.1'); c.setTimeout(3000, () => { c.destroy(); resolve('failed'); }); c.on('connect', () => { c.destroy(); resolve('connected'); }); c.on('error', () => resolve('failed')); });",
+      "let wrote; try { await writeFile(join(dirname(process.env.E2E_CHANGED_FILES), 'x'), 'x'); wrote = 'wrote'; } catch (e) { wrote = `refused ${e.code}`; }",
+      "console.log(`A ${await read('127.0.0.1', a)}`);",
+      "console.log(`A6 ${own6 ? await read('::1', a) : 'host-A'}`);",
+      "console.log(`B ${await read('127.0.0.1', b)}`);",
+      'console.log(`remote ${remote}`);',
+      'console.log(`run directory ${wrote}`);',
+    ].join('\n'));
+    const record = await recordOf(`'${process.execPath}' net-probe.mjs ${a.port} ${b.port}`, { ports: [a.port] });
+    assert.match(record.output, /^A host-A\nA6 host-A\nB error ECONNREFUSED\nremote failed\nrun directory refused (EROFS|EACCES)\n$/u, record.output);
+    assert.deepEqual([record.outcome, record.ports], ['passed', [a.port]]);
+    assert.equal(b.accepted(), 0);
+    assert.deepEqual(await leftDirs(), []);
+  } finally {
+    await closeServer(a.server);
+    await closeServer(b.server);
+  }
+});
+
+test('EC-2 a listed port that does not answer: unavailable, and the command does not run', async () => {
+  const port = await freePort();
+  const record = await recordOf('touch made.txt', { ports: [port], env: anyBwrap() });
+  assert.deepEqual([record.outcome, record.exit_code, record.reason, record.failed_tests, record.ports], ['unavailable', null, `nothing answers on 127.0.0.1:${port}`, [], [port]]);
+  assert.equal(existsSync(join(worktree, 'made.txt')), false);
+  assert.deepEqual(await leftDirs(), []);
+  assert.equal(E2E_PORT_PROBE_MS, 2000);
+});
+
+test("an abort while the ports are probed returns aborted before the command runs, and leaves nothing", async () => {
+  const host = await hostServer('host');
+  try {
+    const controller = new AbortController();
+    const result = run('touch aborted.txt', { ports: [host.port], signal: controller.signal, env: anyBwrap() });
+    controller.abort();
+    assert.deepEqual(await result, { aborted: true });
+    assert.equal(existsSync(join(worktree, 'aborted.txt')), false);
+    assert.deepEqual(await leftDirs(), []);
+  } finally {
+    await closeServer(host.server);
+  }
+});
+
+sandboxTest('EC-3 a failed run after which a listed port stops answering is unavailable', async () => {
+  // The first connection is the probe before the run, the second the command's.
+  const host = await hostServer('host-A', 2);
+  try {
+    await writeFile(join(worktree, 'once.mjs'), [
+      "import { createConnection } from 'node:net';",
+      "const c = createConnection({ host: '127.0.0.1', port: Number(process.argv[2]) });",
+      "let data = ''; c.on('data', (d) => (data += d)); c.on('end', () => console.log(data)); c.on('error', (e) => console.log(e.code));",
+    ].join('\n'));
+    const record = await recordOf(`'${process.execPath}' once.mjs ${host.port}; exit 1`, { ports: [host.port] });
+    assert.deepEqual([record.outcome, record.exit_code, record.reason, record.output], ['unavailable', 1, `127.0.0.1:${host.port} stopped answering during the run`, 'host-A\n']);
+    assert.equal(host.accepted(), 2);
+  } finally {
+    await closeServer(host.server);
+  }
+});
+
+test('EC-4 the command gets E2E_CHANGED_FILES and E2E_BASE_COMMIT and nothing of the factory', async () => {
+  process.env.SF_SECRET_E2E = 'sf-e2e-secret-value';
+  try {
+    const commit = '0123456789abcdef0123456789abcdef01234567';
+    const record = await recordOf(
+      'if env | grep -q -e \'^SF_\' -e sf-e2e-secret; then echo LEAKED; exit 1; fi; [ "$CI" = 1 ] && [ "$TMPDIR" = /tmp ] || exit 1; cat "$E2E_CHANGED_FILES"; echo "commit $E2E_BASE_COMMIT"',
+      { changed: ['src/b.ts', 'src/a.ts', 'src/a.ts'], baseCommit: commit, env: anyBwrap() },
+    );
+    assert.equal(record.output, `src/a.ts\nsrc/b.ts\ncommit ${commit}\n`, record.output);
+    assert.equal(record.outcome, 'passed');
+  } finally {
+    delete process.env.SF_SECRET_E2E;
+  }
+});
+
+test('EC-5 the failing tests: E2E-FAILED lines cleaned then matched, from stdout and stderr, at most 50 of at most 500 characters, also from the middle of an output past the kept bounds', async () => {
+  const long = 'x'.repeat(600);
+  const mixed = await recordOf([
+    "printf '\\033[31mE2E-FAILED: \\033[0mforms > coloured spec\\033[0m\\n'",
+    'sleep 0.2',
+    "echo 'E2E-FAILED: from stderr' >&2",
+    'sleep 0.2',
+    "echo 'not E2E-FAILED: inside a line'",
+    "echo 'E2E-FAILED:without the space'",
+    `echo 'E2E-FAILED:   ${long}   '`,
+    "printf 'E2E-FAILED: last without LF'",
+    'exit 1',
+  ].join('\n'), { env: anyBwrap() });
+  assert.equal(mixed.outcome, 'failed');
+  assert.deepEqual(mixed.failed_tests, ['forms > coloured spec', 'from stderr', 'x'.repeat(500), 'last without LF']);
+
+  const many = await recordOf('i=1; while [ $i -le 60 ]; do echo "E2E-FAILED: spec $i"; i=$((i+1)); done; exit 1', { env: anyBwrap() });
+  assert.deepEqual(many.failed_tests, Array.from({ length: MAX_FAILED_TESTS }, (_, index) => `spec ${index + 1}`));
+
+  const filler = "head -c 102400 /dev/zero | tr '\\0' x | fold -w 100";
+  const buried = await recordOf(`${filler}; echo; echo 'E2E-FAILED: the buried spec'; ${filler}; echo; exit 1`, { env: anyBwrap() });
+  assert.equal(buried.output_truncated, true);
+  assert.deepEqual(buried.failed_tests, ['the buried spec']);
+  assert.equal(buried.output.includes('the buried spec'), false);
+});
+
+test('FailedTests: lines cut across chunks per stream, a lone CR ends a shown line', () => {
+  const failed = new FailedTests();
+  failed.push(Buffer.from('E2E-FAI'), 'stdout');
+  failed.push(Buffer.from('E2E-FAILED: err'), 'stderr');
+  failed.push(Buffer.from('LED: split\nprogress 10%\rE2E-FAILED: after CR\r\n'), 'stdout');
+  assert.deepEqual(failed.finish(), ['split', 'after CR', 'err']);
+  assert.equal(E2E_FAILED_PREFIX, 'E2E-FAILED: ');
+});
+
+test('FailedTests: an empty rest is a name, and a marker counts behind any amount of escape sequences and NUL on its line', () => {
+  const failed = new FailedTests();
+  failed.push(Buffer.from('E2E-FAILED: \nE2E-FAILED:    \t \n'), 'stdout');
+  // 200 KiB of what cleaning removes, then the marker, on one line, in chunks of 4 KiB.
+  const line = Buffer.from(`${'\u001b[0m\0'.repeat(40_000)}E2E-FAILED: \u001b[1mburied\u001b[0m\0 spec\n`);
+  for (let start = 0; start < line.length; start += 4096) {
+    failed.push(line.subarray(start, start + 4096), 'stderr');
+  }
+  // An escape sequence that does not complete is shown, as cleanOutput shows it.
+  failed.push(Buffer.from('E2E-FAILED: a\u001b[12\u001b[1mb \u001b[ 9\n'), 'stdout');
+  assert.deepEqual(failed.finish(), ['', '', 'buried spec', 'a\u001b[12b \u001b[ 9']);
+});
+
+// The failing tests of whole lines as R-2 says: each line cleaned by cleanOutput, then matched.
+const reference = (lines: string[]): string[] => lines.map((line) => cleanOutput(line)).filter((shown) => shown.startsWith(E2E_FAILED_PREFIX))
+  .map((shown) => [...shown.slice(E2E_FAILED_PREFIX.length).trim()].slice(0, 500).join('')).slice(0, MAX_FAILED_TESTS);
+
+test('FailedTests: the same names as cleanOutput on whole lines, for lines of escape sequences, NUL, white space and long rests, in any chunks', () => {
+  // A fixed pseudo-random sequence, so a failure can be replayed.
+  let seed = 326;
+  const next = (below: number): number => {
+    seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648;
+    return seed % below;
+  };
+  const pieces = ['E2E-FAILED: ', 'E2E-', 'FAILED: ', '\u001b', '\u001b[', '\u001b[31m', '[', '1', ';', '?', ':', ' ', '!', '/', 'm', '@', '~', '\0', 'x', '\t', 'é', ' ', '😀', 'x'.repeat(300), ' '.repeat(300), '1'.repeat(600)];
+  const names: string[] = [];
+  for (let round = 0; round < 300; round += 1) {
+    const lines = Array.from({ length: 1 + next(4) }, () => {
+      const start = next(2) === 0 ? 'E2E-FAILED: ' : '';
+      return start + Array.from({ length: next(12) }, () => pieces[next(pieces.length)]).join('');
+    });
+    const bytes = Buffer.from(lines.join('\n'));
+    const failed = new FailedTests();
+    for (let start = 0; start < bytes.length;) {
+      const size = 1 + next(40);
+      failed.push(bytes.subarray(start, start + size), 'stdout');
+      start += size;
+    }
+    const expected = reference(lines);
+    assert.deepEqual(failed.finish(), expected, JSON.stringify(lines));
+    names.push(...expected);
+  }
+  // The rounds named tests, among them empty ones, ones of 500 characters and ones holding ESC.
+  assert.ok(names.length > 100 && names.includes('') && names.some((name) => [...name].length === 500) && names.some((name) => name.includes('\u001b')), String(names.length));
+});
+
+test('a run that failed by changing a watched path, after which a listed port stops answering, stays failed with the config-change reason', async () => {
+  // The probe before the run is the only connection; the command does not connect.
+  const host = await hostServer('host-A', 1);
+  const own = join(root, 'watched-and-gone');
+  await mkdir(own);
+  try {
+    const record = await recordOf('mkdir .claude; exit 1', { cwd: own, ports: [host.port], env: anyBwrap() });
+    assert.deepEqual([record.outcome, record.exit_code, record.reason], ['failed', 1, configChangedReason('.claude')], record.output);
+    assert.equal(existsSync(join(own, '.claude')), true);
+    assert.equal(host.accepted(), 1);
+    assert.deepEqual(await leftDirs(), []);
+  } finally {
+    await closeServer(host.server);
+  }
+});
+
+// Waits until nothing holds marker in its argv and the run directory is gone.
+async function nothingLeft(marker: string): Promise<void> {
+  await until(async () => (await processesWith(marker)).length === 0, `no process of ${marker}`);
+  assert.deepEqual(await leftDirs(), []);
+}
+
+for (const withPorts of [false, true]) {
+  const name = `EC-6 nothing is left after a pass, a failure, a timeout and an abort ${withPorts ? 'with a port' : 'without ports'}: no run directory, no forwarder, bridge or command process`;
+  (withPorts ? sandboxTest : test)(name, async () => {
+    const host = await hostServer('host');
+    const ports = withPorts ? [host.port] : [];
+    const env = withPorts ? process.env : anyBwrap();
+    try {
+      for (const [ending, exit, timeoutMs] of [['passed', 'exit 0', 60_000], ['failed', 'exit 4', 60_000], ['timed out', '', 1000]] as const) {
+        const sleep = uniqueSleep();
+        // The marker is in the argv of the forwarder and the shells, slept on only by the timeout.
+        const record = await recordOf(timeoutMs === 1000 ? sleep : `: ${sleep}; ${exit}`, { ports, env, timeoutMs });
+        assert.equal(record.outcome, ending === 'passed' ? 'passed' : 'failed', ending);
+        assert.equal(record.timed_out, ending === 'timed out');
+        await nothingLeft(sleep);
+      }
+      const sleep = uniqueSleep();
+      const controller = new AbortController();
+      const result = run(sleep, { ports, env, signal: controller.signal });
+      await until(async () => (await processesWith(sleep)).length > 0, 'the command to start');
+      const [dir] = await leftDirs();
+      controller.abort();
+      assert.deepEqual(await result, { aborted: true });
+      await nothingLeft(sleep);
+      // The bridge's socket went with its directory.
+      assert.equal(existsSync(join(tmp, dir!, `${host.port}.sock`)), false);
+    } finally {
+      await closeServer(host.server);
+    }
+  });
+}
+
+sandboxTest('EC-7 without ports no forwarder and no socket: the test sandbox with the run directory bound read-only, and loopback inside still works', async () => {
+  await writeFile(join(worktree, 'loop-probe.mjs'), [
+    "import { createConnection, createServer } from 'node:net';",
+    "import { readdir, writeFile } from 'node:fs/promises';",
+    "import { dirname, join } from 'node:path';",
+    "const server = createServer((socket) => socket.end('hi'));",
+    "await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));",
+    "const local = await new Promise((resolve) => { const c = createConnection(server.address().port, '127.0.0.1'); c.on('data', () => resolve(true)); c.on('error', () => resolve(false)); });",
+    'server.close();',
+    'const dir = dirname(process.env.E2E_CHANGED_FILES);',
+    "let wrote; try { await writeFile(join(dir, 'x'), 'x'); wrote = 'wrote'; } catch (e) { wrote = 'refused'; }",
+    "console.log(`loopback ${local} entries ${(await readdir(dir)).join(',')} write ${wrote}`);",
+  ].join('\n'));
+  const record = await recordOf(`'${process.execPath}' loop-probe.mjs`);
+  assert.equal(record.output, 'loopback true entries changed-files write refused\n', record.output);
+  assert.deepEqual([record.outcome, record.ports], ['passed', []]);
+});
+
+test('EC-8 exit 127 is unavailable, exit 1 failed, the timeout failed and timed out', async () => {
+  const missing = await recordOf('no-such-command-sf-e2e', { env: anyBwrap() });
+  assert.deepEqual([missing.outcome, missing.exit_code, missing.reason], ['unavailable', 127, 'the command was not found (exit 127)']);
+  const failed = await recordOf('exit 1', { env: anyBwrap() });
+  assert.deepEqual([failed.outcome, failed.exit_code, failed.reason], ['failed', 1, undefined]);
+  const slow = await recordOf(uniqueSleep(), { env: anyBwrap(), timeoutMs: 1000 });
+  assert.deepEqual([slow.outcome, slow.exit_code, slow.timed_out], ['failed', null, true]);
+});
+
+sandboxTest("EC-8 through the forwarder: the command's exit code, 128 plus a signal's number, exit 127 unavailable", async () => {
+  const host = await hostServer('host');
+  try {
+    const ports = [host.port];
+    assert.deepEqual([(await recordOf('exit 3', { ports })).exit_code, (await recordOf('exit 3', { ports })).outcome], [3, 'failed']);
+    assert.equal((await recordOf('kill -TERM $$', { ports })).exit_code, 143);
+    assert.deepEqual([(await recordOf('no-such-command-sf-e2e', { ports })).outcome, (await recordOf('true', { ports })).outcome], ['unavailable', 'passed']);
+  } finally {
+    await closeServer(host.server);
+  }
+});
+
+test('a run directory whose socket paths would be longer than 107 bytes makes the run unavailable before it starts', async () => {
+  const host = await hostServer('host');
+  const deep = join(tmp, 'd'.repeat(100));
+  await mkdir(deep);
+  try {
+    const record = await recordOf('touch long.txt', { ports: [host.port], tmp: deep, env: anyBwrap() });
+    assert.deepEqual([record.outcome, record.reason], ['unavailable', "the run directory's socket paths are longer than 107 bytes; set a shorter temporary directory"]);
+    assert.equal(existsSync(join(worktree, 'long.txt')), false);
+    assert.deepEqual(await readdir(deep), []);
+  } finally {
+    await closeServer(host.server);
+    await rm(deep, { recursive: true, force: true });
+  }
+});
+
+// Runs the forwarder alone, outside any sandbox: its fd 3 read as the runner reads it.
+async function forward(dir: string, port: number, command: string): Promise<{ code: number | null; started: string; stdout: string; stderr: string }> {
+  const child = spawn(process.execPath, [FORWARDER, dir, String(port), '--', '/bin/sh', '-c', START_SCRIPT, 'sh', command], { stdio: ['ignore', 'pipe', 'pipe', 'pipe'] });
+  const seen = { started: '', stdout: '', stderr: '' };
+  (child.stdio[3] as NodeJS.ReadableStream).on('data', (chunk: Buffer) => (seen.started += chunk.toString('utf8')));
+  child.stdout!.on('data', (chunk: Buffer) => (seen.stdout += chunk.toString('utf8')));
+  child.stderr!.on('data', (chunk: Buffer) => (seen.stderr += chunk.toString('utf8')));
+  const code = await new Promise<number | null>((resolve) => child.once('close', resolve));
+  return { code, ...seen };
+}
+
+test("the forwarder: a listened port piped to its socket, started only once bound, the command's exit code, a port it cannot bind ends it before the command", async () => {
+  const dir = await realpath(await mkdtemp(join(tmp, 'fwd-')));
+  const port = await freePort();
+  const behind = createServer((socket) => socket.end('via-socket'));
+  await new Promise<void>((resolve) => behind.listen(join(dir, `${port}.sock`), resolve));
+  try {
+    const read = `'${process.execPath}' -e "const c = require('node:net').createConnection(${port}, '127.0.0.1'); c.on('data', (d) => process.stdout.write(d)); c.on('error', (e) => console.log(e.code))"`;
+    assert.deepEqual(await forward(dir, port, `${read}; exit 3`), { code: 3, started: 'started', stdout: 'via-socket', stderr: '' });
+    assert.equal((await forward(dir, port, 'kill -TERM $$')).code, 143);
+    // Any program after "--" but /bin/sh is refused before anything listens or runs.
+    const other = spawn(process.execPath, [FORWARDER, dir, String(port), '--', '/usr/bin/touch', join(dir, 'other')], { stdio: ['ignore', 'ignore', 'pipe'] });
+    let said = '';
+    other.stderr!.on('data', (chunk: Buffer) => (said += chunk.toString('utf8')));
+    assert.equal(await new Promise((resolve) => other.once('close', resolve)), 1);
+    assert.equal(said, 'e2e-forward: usage: e2e-forward <run directory> <port>... -- /bin/sh <argument>...\n');
+    assert.equal(existsSync(join(dir, 'other')), false);
+    const taken = await hostServer('taken');
+    try {
+      const refused = await forward(dir, taken.port, `touch '${join(dir, 'ran')}'`);
+      assert.deepEqual([refused.code, refused.started, refused.stderr], [1, '', `e2e-forward: cannot listen on 127.0.0.1:${taken.port}: EADDRINUSE\n`]);
+      assert.equal(existsSync(join(dir, 'ran')), false);
+    } finally {
+      await closeServer(taken.server);
+    }
+  } finally {
+    await closeServer(behind);
+  }
+});
+
+test('EC-9 bwrapArgs: the mounts after the hidden paths, the wrapper before the start script', () => {
+  const hidden = [{ path: '/cfg', directory: true }];
+  const base = ['--die-with-parent', '--unshare-pid', '--unshare-net', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc',
+    '--tmpfs', '/tmp', '--bind', '/wt', '/wt', '--ro-bind-try', '/wt/.git', '/wt/.git', '--tmpfs', '/cfg', '--remount-ro', '/cfg'];
+  const start = ['/bin/sh', '-c', START_SCRIPT, 'sh', 'npm run e2e'];
+  assert.deepEqual(bwrapArgs({ command: 'npm run e2e', cwd: '/wt', hidden, mounts: ['--ro-bind', '/r', '/r'], wrapper: ['/node', '/r/forward.mjs', '/r', '4200', '--'] }), [
+    ...base, '--ro-bind', '/r', '/r', '--chdir', '/wt', '--', '/node', '/r/forward.mjs', '/r', '4200', '--', ...start,
+  ]);
+  assert.deepEqual(bwrapArgs({ command: 'npm run e2e', cwd: '/wt', hidden }), [...base, '--chdir', '/wt', '--', ...start]);
+});
+
+test("EC-10 the texts: e2eFixContent with and without ports and failing tests, e2eChecksLine for each outcome, e2eEvent's tail and count", () => {
+  const base: E2eRecord = {
+    command: 'npm run e2e', started_at: '2026-11-26T10:00:00.000Z', ended_at: '2026-11-26T10:04:12.000Z', duration_ms: 252_000,
+    exit_code: 1, timed_out: false, outcome: 'failed', output: 'ok 1\nnot ok 2\n', output_truncated: false,
+    ports: [4200, 8080], failed_tests: ['forms > saves a draft', 'a ```quoted``` spec'],
+  };
+  assert.equal(e2eFixContent(base), [
+    "The factory ran the workspace's e2e command on your worktree, in a sandbox whose network reaches only 127.0.0.1:4200 and 127.0.0.1:8080 of this machine, and it failed: `npm run e2e`. It exited with 1. Make the specs pass; do not weaken, skip or delete a spec to get there.",
+    '',
+    'The failing tests it listed:',
+    '',
+    '````text',
+    'forms > saves a draft',
+    'a ```quoted``` spec',
+    '````',
+    '',
+    'The last lines of its output (all of it):',
+    '',
+    '```text',
+    'ok 1\nnot ok 2',
+    '```',
+  ].join('\n'));
+  assert.equal(e2eFixContent({ ...base, ports: [], failed_tests: [], output: '', timed_out: true, exit_code: null, duration_ms: 1_800_000 }), [
+    "The factory ran the workspace's e2e command on your worktree, in a sandbox whose network reaches only nothing outside it, and it failed: `npm run e2e`. It timed out after 30 min and was stopped. Make the specs pass; do not weaken, skip or delete a spec to get there.",
+    '',
+    'It listed no failing test (no line that begins with "E2E-FAILED: ").',
+    '',
+    'The command wrote no output.',
+  ].join('\n'));
+  assert.ok(e2eFixContent({ ...base, ports: [1, 2, 3] }).includes('reaches only 127.0.0.1:1, 127.0.0.1:2 and 127.0.0.1:3 of this machine, and'));
+  assert.ok(e2eFixContent({ ...base, ports: [4200] }).includes('reaches only 127.0.0.1:4200 of this machine, and'));
+  assert.ok(e2eFixContent({ ...base, exit_code: 0, reason: 'the test run changed .claude: x' }).includes('It exited with 0. It failed because the test run changed .claude: x. Make the specs'));
+
+  assert.equal(e2eChecksLine({ ...base, outcome: 'passed', exit_code: 0 }), '- `npm run e2e` (e2e): passed in 4 min 12 s.');
+  assert.equal(e2eChecksLine(base), '- `npm run e2e` (e2e): failed (exit 1).');
+  assert.equal(e2eChecksLine({ ...base, timed_out: true, exit_code: null }), '- `npm run e2e` (e2e): failed (timed out after 4 min 12 s).');
+  assert.equal(e2eChecksLine({ ...base, outcome: 'unavailable', reason: 'nothing answers on 127.0.0.1:4200' }), '- `npm run e2e` (e2e): could not run (nothing answers on 127.0.0.1:4200).');
+  assert.equal(e2eChecksLine({ ...base, outcome: 'accepted_failing', accepted_from: 'failed' }), '- `npm run e2e` (e2e): failed (exit 1).');
+  assert.equal(e2eChecksLine({ ...base, outcome: 'accepted_failing', accepted_from: 'unavailable', reason: 'the command was not found (exit 127)' }),
+    '- `npm run e2e` (e2e): could not run (the command was not found (exit 127)).');
+
+  const output = Array.from({ length: 50 }, (_, index) => `line ${index}`).join('\n');
+  const event = e2eEvent(2, 'run-1', { ...base, output, reason: 'why' });
+  assert.ok(typeof event.ts === 'string');
+  assert.deepEqual({ ...event, ts: '' }, {
+    ts: '', iteration: 2, type: 'e2e', run: 'run-1', command: 'npm run e2e', outcome: 'failed', exit_code: 1, timed_out: false, duration_ms: 252_000, reason: 'why',
+    failed_tests: 2, tail: Array.from({ length: 40 }, (_, index) => `line ${index + 10}`).join('\n'), tail_truncated: true,
+  });
+  const plain: TestsRecord = { ...base };
+  delete (plain as Partial<E2eRecord>).failed_tests;
+  const short = e2eEvent(1, 'run-2', plain);
+  assert.deepEqual([short.failed_tests, short.tail, 'tail_truncated' in short, 'reason' in short], [0, 'ok 1\nnot ok 2', false, false]);
+  assert.equal(E2E_RUNNER, 'e2e');
+});

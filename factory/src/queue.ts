@@ -29,7 +29,7 @@ import { buildsOnCommit } from './builds-on.js';
 import { taskStartBranch } from './continues.js';
 import { FactoryError } from './errors.js';
 import type { Execution } from './execution.js';
-import { type Job, type JobStore, now, runningJobs, TERMINAL_STATES } from './jobs.js';
+import { type Job, type JobState, type JobStore, now, runningJobs, TERMINAL_STATES } from './jobs.js';
 import { limitResetNotification, type Notification, type NotifyModeOf } from './notify.js';
 import { type ByItself, lookByItself, RemovedStore, sameTicket } from './queue-by-itself.js';
 import { type PlanCheck, PLAN_NOT_CHECKED, planHold } from './queue-plan.js';
@@ -50,6 +50,14 @@ export type { PlanCheck } from './queue-plan.js';
 export const DEPENDENCY_RECHECK_MS = 5 * 60_000;
 // How soon a parked job whose reset passed and whose step failed inside the factory is tried again.
 export const LIMIT_RECHECK_MS = 60_000;
+
+// Whether an event of a job asks for a pass now: a state change, or an announce of a job whose
+// recorded merge request is merged (sf mr merge, the dashboard's Merge, a merge sf mr status found),
+// so a ticket that lands after it starts without waiting for the timer. Any other announce (an open
+// or closed merge request, none, a notification) asks for none.
+export function passWanted(job: Job, from: JobState | null): boolean {
+  return from !== job.state || job.mr?.state === 'merged';
+}
 
 // The hold by hand that resume-only and wait leave after a reset.
 export const LIMIT_RESET_HOLD_REASON = 'usage limit reset; release the queue to go on';

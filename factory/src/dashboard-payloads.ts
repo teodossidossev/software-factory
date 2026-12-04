@@ -117,8 +117,9 @@ async function taskChangedOf(setup: DashboardSetup, job: Job): Promise<boolean |
   }
 }
 
-// mr: the merge request on the Git host, null before one is opened; mr_host: whether the
-// merge request actions are on for the job's workspace; paused: what a pause interrupted,
+// continues: the branch of the open merge request the job continues (the one Approve pushes),
+// null without one; mr: the merge request on the Git host, null before one is opened; mr_host:
+// whether the merge request actions are on for the job's workspace; paused: what a pause interrupted,
 // null unless paused (or parked on a usage limit); limit: the usage limit of a parked job
 // (provider, resets_at, reset_seen), null otherwise; task_changed: taskChangedOf; turn_limit: the line of a chain that went on by
 // itself after a turn limit, null without one; handover: the job in the user's checkout,
@@ -131,7 +132,7 @@ async function taskChangedOf(setup: DashboardSetup, job: Job): Promise<boolean |
 function jobSummary(job: Job, counts: { files: number; undeclared: number; deleted: number }, mrHost: MrHost, taskChanged: boolean | null, facts: JobFacts, progress: Progress | null) {
   const now = new Date();
   return {
-    workspace: job.workspace, ticket: job.ticket, branch: job.branch, base: job.base, state: job.state,
+    workspace: job.workspace, ticket: job.ticket, branch: job.branch, base: job.base, continues: job.continues ?? null, state: job.state,
     iteration: job.iteration, mr_attempts: job.mr_attempts, mr_conflict_turn: job.mr_conflict_turn, updated_at: job.updated_at, created_at: job.created_at,
     error: job.error ?? null, worktree: job.worktree, prepared_commit: job.prepared_commit,
     fixes: job.fixes, gate_fixes: job.gate_fixes, gate_tokens: job.gate_tokens, ...counts,

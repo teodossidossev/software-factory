@@ -38,6 +38,8 @@ interface JobSummary {
   ticket: string;
   branch: string;
   base: string;
+  // The open merge request's branch the job continues: what Approve pushes; null without one.
+  continues: string | null;
   state: JobState;
   iteration: number;
   updated_at: string;

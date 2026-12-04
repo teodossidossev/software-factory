@@ -20,27 +20,37 @@ import { describeEvent, limitStateText, shortInput } from './watch.js';
 
 // The bound of a tool's input and a tool's result in an entry, in characters.
 export const DETAIL_CHARS = 16384;
+// A prompt's parts are found by string search over the frame the factory writes, never by a regex
+// over the text it embeds (the job's rule documents, a Report): such text can hold anything, and a
+// backtracking pattern over it would stall sf serve for every workspace. Each search below is
+// linear in the prompt's length.
+// The factory's rules, appended last (factoryPrompt, src/prompts.ts): the prompt is cut at the last
+// marker, so a marker inside embedded text never cuts it short.
 const RULES_MARK = '\n\nRules from the Software Factory:';
-// changeNote (src/execution/shared.ts), appended after the prompt with a blank line.
-const CHANGE_NOTE = /(?:^|\n\n)The Task file \S+ changed since you were last given it/u;
+// changeNote (src/execution/prompts.ts), appended after the prompt with a blank line: its lead, a
+// path without white space, then its rest.
+const NOTE_LEAD = 'The Task file ';
+const NOTE_REST = ' changed since you were last given it';
 const KEPT_FILES = '\n\nThis job restarts an earlier job of ';
 // The images line of factoryPrompt (src/prompts.ts) and the Resume's note of changed images
-// (src/execution/control.ts): each after a blank line, the images line last before the rules.
-const IMAGES_LINE = /\n\nThe Task's images are in .+: .+\. Read them when you need them\.$/u;
-const IMAGES_CHANGED = /\n\nThe Task's images changed while the job was paused: .+\.$/u;
+// (src/execution/control.ts): each the last paragraph, one line, the images line last before the rules.
+const IMAGES_LEAD = "The Task's images are in ";
+const IMAGES_END = '. Read them when you need them.';
+const IMAGES_CHANGED_LEAD = "The Task's images changed while the job was paused: ";
 const CONTINUE = 'Continue where you stopped.';
 // The job's <rules> block, then its <recurring_findings> block (each when it has one), in the first
 // prompt, after the /implement line and a blank line (firstPrompt, src/execution/prompts.ts), and
 // before a Resume's message in a new session (#resumePrompt, src/execution/control.ts): each up to
 // the first line that is exactly its closing tag followed by a blank line or by the end.
-const RULES_BLOCK = '<rules>\\n[\\s\\S]*?\\n<\\/rules>';
-const FINDINGS_BLOCK = '<recurring_findings>\\n[\\s\\S]*?\\n<\\/recurring_findings>';
-const FIRST_BLOCKS = new RegExp(`^(?:\\n\\n${RULES_BLOCK}(?=\\n\\n|$))?(?:\\n\\n${FINDINGS_BLOCK}(?=\\n\\n|$))?`, 'u');
-const LEADING_BLOCKS = new RegExp(`^(?:${RULES_BLOCK}(?:\\n\\n|$))?(?:${FINDINGS_BLOCK}(?:\\n\\n|$))?`, 'u');
+const BLOCK_TAGS = ['rules', 'recurring_findings'] as const;
 // The pack of a fix round in a new session (freshFixPrompt, src/execution/prompts.ts) after its
-// fix command line: the job's <rules> and <recurring_findings> blocks when it has them,
-// <previous_report> and <changed_files>, up to the end of the text before the factory's rules.
-const FIX_PACK = new RegExp(`^([^\\n]* Fix \\d+)\\n\\n(?:${RULES_BLOCK}\\n\\n)?(?:${FINDINGS_BLOCK}\\n\\n)?<previous_report iteration="\\d+">\\n[\\s\\S]*?\\n<\\/previous_report>\\n\\n<changed_files>\\n[\\s\\S]*\\n<\\/changed_files>$`, 'u');
+// fix command line and a blank line: the job's <rules> and <recurring_findings> blocks when it has
+// them, <previous_report iteration="N">, then <changed_files>, last, up to the end of the text
+// before the factory's rules.
+const REPORT_OPEN = '<previous_report iteration="';
+const REPORT_CLOSE = '\n</previous_report>';
+const FILES_OPEN = '\n\n<changed_files>\n';
+const FILES_CLOSE = '\n</changed_files>';
 
 export type Who = 'implementer' | 'claude' | 'codex' | 'you' | 'factory' | 'mr';
 export type PromptKind = 'implement' | 'fix' | 'mr' | 'conflict' | 'continue';
@@ -191,10 +201,131 @@ function withoutQuickFixNote(text: string): string {
   return start >= 0 && text.endsWith(`\n${QUICK_FIX_END}`) ? text.slice(0, start) : text;
 }
 
+// The text without its last paragraph when that paragraph is one line from lead to end, with more
+// than minMiddle characters between them; middle, when given, must also accept those characters.
+function withoutLastLine(text: string, lead: string, end: string, minMiddle: number, middle?: (between: string) => boolean): string {
+  const at = text.lastIndexOf('\n\n');
+  if (at < 0) {
+    return text;
+  }
+  const line = text.slice(at + 2);
+  const between = line.slice(lead.length, line.length - end.length);
+  // One line: none of the line terminators a regex's "." stops at.
+  const oneLine = !['\n', '\r', '\u{2028}', '\u{2029}'].some((terminator) => line.includes(terminator));
+  const matches = line.length >= lead.length + end.length + minMiddle && line.startsWith(lead) && line.endsWith(end) && oneLine && (middle?.(between) ?? true);
+  return matches ? text.slice(0, at) : text;
+}
+
+// The images line (imagesLine, src/prompts.ts): "<dir>: <names>" between its lead and its end,
+// each part not empty.
+function withoutImagesLine(text: string): string {
+  return withoutLastLine(text, IMAGES_LEAD, IMAGES_END, 3, (between) => {
+    const colon = between.indexOf(': ', 1);
+    return colon > 0 && colon + 2 < between.length;
+  });
+}
+
+const isSpace = (char: string): boolean => /^\s$/u.test(char);
+
+// The index past the ASCII digits that start at from.
+function digitsEnd(text: string, from: number): number {
+  let at = from;
+  while (at < text.length && text[at]! >= '0' && text[at]! <= '9') {
+    at += 1;
+  }
+  return at;
+}
+
+// Where the change note starts (at the text's start or after a blank line), the first one; -1
+// without one.
+function changeNoteAt(text: string): number {
+  for (let found = text.indexOf(NOTE_LEAD); found >= 0; found = text.indexOf(NOTE_LEAD, found + 1)) {
+    if (found !== 0 && !text.startsWith('\n\n', found - 2)) {
+      continue;
+    }
+    let end = found + NOTE_LEAD.length;
+    while (end < text.length && !isSpace(text[end]!)) {
+      end += 1;
+    }
+    if (end > found + NOTE_LEAD.length && text.startsWith(NOTE_REST, end)) {
+      return found === 0 ? 0 : found - 2;
+    }
+  }
+  return -1;
+}
+
+// The end of a <tag> block that starts at from: past the first line that is exactly its closing tag
+// followed by a blank line or by the end of the text; -1 when no block starts there.
+function blockEnd(text: string, tag: string, from: number): number {
+  const open = `<${tag}>\n`;
+  if (!text.startsWith(open, from)) {
+    return -1;
+  }
+  const close = `\n</${tag}>`;
+  for (let found = text.indexOf(close, from + open.length); found >= 0; found = text.indexOf(close, found + 1)) {
+    const end = found + close.length;
+    if (end === text.length || text.startsWith('\n\n', end)) {
+      return end;
+    }
+  }
+  return -1;
+}
+
+// The first prompt's blocks cut from the text after its command line: each after a blank line,
+// the blank line after it kept.
+function withoutFirstBlocks(rest: string): string {
+  let at = 0;
+  for (const tag of BLOCK_TAGS) {
+    const end = rest.startsWith('\n\n', at) ? blockEnd(rest, tag, at + 2) : -1;
+    at = end >= 0 ? end : at;
+  }
+  return rest.slice(at);
+}
+
+// The blocks at the start of the text cut, each with the blank line after it.
+function withoutLeadingBlocks(text: string): string {
+  let at = 0;
+  for (const tag of BLOCK_TAGS) {
+    const end = blockEnd(text, tag, at);
+    at = end < 0 ? at : end === text.length ? end : end + 2;
+  }
+  return text.slice(at);
+}
+
+// A fresh fix round's pack cut to its fix command line: a first line ending in " Fix <n>", a blank
+// line, a <previous_report iteration="..."> opening, and the last <changed_files> block, right after
+// a closing </previous_report> and at the end of the text. Any other text as it is.
+function withoutFixPack(text: string): string {
+  const newline = text.indexOf('\n');
+  if (newline < 0 || !text.startsWith('\n\n', newline) || !text.endsWith(FILES_CLOSE)) {
+    return text;
+  }
+  const command = text.slice(0, newline);
+  const fix = command.lastIndexOf(' Fix ');
+  if (fix < 0 || fix + ' Fix '.length === command.length || digitsEnd(command, fix + ' Fix '.length) !== command.length) {
+    return text;
+  }
+  // The last <changed_files> opening right after a closing </previous_report>: the factory writes it
+  // after the Report, so a copy inside the Report comes before it.
+  const closed = text.lastIndexOf(`${REPORT_CLOSE}${FILES_OPEN}`);
+  if (closed < 0 || closed + REPORT_CLOSE.length + FILES_OPEN.length > text.length - FILES_CLOSE.length) {
+    return text;
+  }
+  // A report's opening before its closing: its iteration's digits, then '">' and a line break.
+  for (let report = text.indexOf(REPORT_OPEN, newline + 2); report >= 0 && report < closed; report = text.indexOf(REPORT_OPEN, report + 1)) {
+    const digits = report + REPORT_OPEN.length;
+    const after = digitsEnd(text, digits);
+    if (after > digits && text.startsWith('">\n', after) && after + '">\n'.length <= closed) {
+      return command;
+    }
+  }
+  return text;
+}
+
 // A prompt event's entry. by: its sender as recorded when it was written (src/session.ts), the only
 // thing that makes it the user's: a 'user' prompt is always the user's message, with the factory's
 // parts cut as below; a 'factory' prompt is never one, and one the rules below would read as the
-// user's (a Report or rule document holding the rules marker cut it short) is the factory's prompt,
+// user's (a Report or rule document whose text the frame's search below misreads) is the factory's prompt,
 // its kind from its first line. An event without by (written before senders were recorded) shows
 // as these rules decide. said: the user's own words a 'user' prompt recorded (src/session.ts).
 async function promptEntry(prompt: string, ctx: StreamContext, sent: unknown, by: unknown, said: unknown): Promise<Draft> {
@@ -207,20 +338,20 @@ async function promptEntry(prompt: string, ctx: StreamContext, sent: unknown, by
     const note = prompt.slice(last + 2);
     return { t: 'prompt', who: 'factory', kind: 'continue', text: note, first: note.split('\n')[0]!, task_changed: false };
   }
-  const rules = prompt.indexOf(RULES_MARK);
-  let text = (rules < 0 ? prompt : prompt.slice(0, rules)).replace(IMAGES_LINE, '');
+  const rules = prompt.lastIndexOf(RULES_MARK);
+  let text = withoutImagesLine(rules < 0 ? prompt : prompt.slice(0, rules));
   // The note of changed images is cut too; task_changed stays the Task text's.
-  text = text.replace(IMAGES_CHANGED, '');
+  text = withoutLastLine(text, IMAGES_CHANGED_LEAD, '.', 1);
   // A fresh fix round's pack is cut as a first prompt's rules are, before a Report in it could
   // read as a change note: the command line stays.
-  text = text.replace(FIX_PACK, '$1');
-  const note = CHANGE_NOTE.exec(text);
-  const taskChanged = note !== null;
-  if (note !== null) {
-    text = text.slice(0, note.index);
+  text = withoutFixPack(text);
+  const note = changeNoteAt(text);
+  const taskChanged = note >= 0;
+  if (note >= 0) {
+    text = text.slice(0, note);
   }
   text = withoutQuickFixNote(text);
-  text = text.replace(LEADING_BLOCKS, '');
+  text = withoutLeadingBlocks(text);
   const names = Array.isArray(sent) ? sent.map((image) => asRecord(image).name).filter((name): name is string => typeof name === 'string') : [];
   const images = names.length > 0 ? { images: names } : {};
   // A 'user' prompt that records the user's own words (said): they are its text, whatever the
@@ -230,7 +361,7 @@ async function promptEntry(prompt: string, ctx: StreamContext, sent: unknown, by
     const at = prompt.lastIndexOf(said);
     const tail = at < 0 ? '' : prompt.slice(at + said.length);
     const mark = tail.lastIndexOf(RULES_MARK);
-    return { t: 'user', who: 'you', text: said, task_changed: CHANGE_NOTE.test(mark < 0 ? tail : tail.slice(0, mark)), ...images };
+    return { t: 'user', who: 'you', text: said, task_changed: changeNoteAt(mark < 0 ? tail : tail.slice(0, mark)) >= 0, ...images };
   }
   const yours: Draft = { t: 'user', who: 'you', text, task_changed: taskChanged, ...images };
   if (by === 'user') {
@@ -246,13 +377,13 @@ async function promptEntry(prompt: string, ctx: StreamContext, sent: unknown, by
   if (implement) {
     // The first prompt of a job with rules or a findings checklist: the blocks are cut, the rest
     // decides as without them.
-    const left = rest.replace(FIRST_BLOCKS, '');
+    const left = withoutFirstBlocks(rest);
     if (left === '' || left.startsWith(KEPT_FILES)) {
       return { ...base, text: `${first}${left}`, who: 'factory', kind: 'implement' };
     }
   }
-  // A factory prompt's fix command makes it a fix entry whatever follows (a Report holding the rules
-  // marker cut the pack short).
+  // A factory prompt's fix command makes it a fix entry whatever follows (a pack whose frame was
+  // not recognised).
   if (fix !== null && (rest === '' || by === 'factory')) {
     const number = Number(fix[1]);
     return { ...base, who: 'factory', kind: 'fix', fix_n: number, fix: fixSection(await ctx.taskCopy(), number) };

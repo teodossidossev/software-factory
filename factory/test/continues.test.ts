@@ -93,13 +93,19 @@ test('a continuing job starts from origin/<continues>, is rebased onto its moved
     assert.equal(remoteTip(origin, CONTINUES), job.prepared_commit);
     assert.equal(execFileSync('git', ['--git-dir', origin, 'rev-parse', `${job.prepared_commit}~1`], { encoding: 'utf8' }).trim(), moved);
     assert.equal(remoteTip(origin, BRANCH), undefined);
-    assert.equal(fake.requests.length, 0);
+    // Approve's one read: the open merge request of <continues> into main, in this project.
+    const openCheck = (path: string): [string | null, string | null] => {
+      const query = new URL(path, 'http://fake').searchParams;
+      return [query.get('head'), query.get('base')];
+    };
+    assert.deepEqual(fake.requests.map((request) => request.method), ['GET']);
+    assert.deepEqual(openCheck(fake.requests[0]!.path), [`acme:${CONTINUES}`, 'main']);
 
     const created = await runCli(env, ['mr', 'create', 'app', 'T-1']);
     assert.equal(created.code, 0, created.stdout + created.stderr);
     assert.match(created.stdout, /^merge request: #7 already open, reused$/m);
-    assert.deepEqual(fake.requests.map((request) => request.method), ['GET']);
-    assert.equal(new URL(fake.requests[0]!.path, 'http://fake').searchParams.get('head'), `acme:${CONTINUES}`);
+    assert.deepEqual(fake.requests.map((request) => request.method), ['GET', 'GET']);
+    assert.deepEqual(openCheck(fake.requests[1]!.path), [`acme:${CONTINUES}`, 'main']);
     assert.deepEqual([fake.mrs.length, fake.mrs[0]!.title, fake.mrs[0]!.body], [1, 'feat(T-0): The feature', 'The first part.']);
     assert.deepEqual((await jobs.read('app', 'T-1'))!.mr, { host: 'github', number: 7, url: 'https://github.com/acme/app/pull/7', state: 'open' });
   } finally {
@@ -108,9 +114,16 @@ test('a continuing job starts from origin/<continues>, is rebased onto its moved
   }
 });
 
-test('a <continues> that moved on origin after the preparation refuses the push (mr_push_failed) and stays as it is; continues: master, the base or an invalid name is refused at start', async () => {
+test('with merge requests off, Approve of a continuing job is refused with the forge\'s error and pushes nothing; a <continues> that moved on origin after the preparation refuses the push (mr_push_failed) and stays as it is; continues: master, the base or an invalid name is refused at start', async () => {
+  const fake = await startFakeForge('github', 'acme/app');
+  fake.mrs.push({
+    number: 7, branch: CONTINUES, base: 'main', title: 'feat(T-0): The feature', body: 'The first part.', state: 'open', draft: false,
+    mergeable: true, mergeableState: 'clean', detailed: 'mergeable', merge_commit: null,
+  });
   const env = await newEnv('continues-moved');
-  const { repo, origin, move } = await continuedRepo(env, 'continues-moved');
+  await mkdir(env.config, { recursive: true });
+  await writeFile(join(env.config, 'auth.env'), `SF_GITHUB_TOKEN=github_pat_TEST\nSF_GITHUB_API=${fake.url}\n`);
+  const { repo, origin, tip, move } = await continuedRepo(env, 'continues-moved');
   await putContinuingTask(env, repo);
   // Written straight to disk: write_task would refuse it already.
   const refusedAtStart: Array<[string, string, string]> = [
@@ -132,6 +145,16 @@ test('a <continues> that moved on origin after the preparation refuses the push 
     await waitFor(served, 'T-1', 'awaiting_review', 1);
     await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
     await waitFor(served, 'T-1', 'ready_for_human_review', 1);
+    // The origin is a local bare repository: merge requests are off, so no open one can be found.
+    const off = await runCli(env, ['approve', 'app', 'T-1']);
+    assert.equal(off.code, 1, off.stdout + off.stderr);
+    assert.match(off.stderr, /^sf: Merge requests are off for this workspace: the origin URL of the checkout names no GitHub or GitLab repository\.$/m);
+    assert.equal(remoteTip(origin, CONTINUES), tip);
+    assert.equal((await jobs.read('app', 'T-1'))!.state, 'ready_for_human_review');
+
+    // On GitHub with the merge request of <continues> open, the push itself fails.
+    git(repo, 'remote', 'set-url', 'origin', 'https://github.com/acme/app.git');
+    git(repo, 'remote', 'set-url', '--push', 'origin', origin);
     const moved = move('other.txt');
     const approved = await runCli(env, ['approve', 'app', 'T-1']);
     assert.equal(approved.code, 1, approved.stdout + approved.stderr);
@@ -143,6 +166,7 @@ test('a <continues> that moved on origin after the preparation refuses the push 
     assert.equal(remoteTip(origin, BRANCH), undefined);
   } finally {
     await stop(served);
+    await fake.close();
   }
 });
 

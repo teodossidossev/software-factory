@@ -31,11 +31,12 @@ test('openRequests on GitHub and GitLab: each host\'s fields mapped, newest upda
   const gitlab = await startFakeForge('gitlab', 'group/app');
   try {
     // 60 answered (more than a host gives), in no order: the 50 newest are kept, newest first.
+    const repo = { full_name: 'acme/app' };
     github.lists['/repos/acme/app/pulls'] = Array.from({ length: 28 }, (_, i): unknown => ({
-      number: i + 1, title: `PR ${i + 1}`, user: { login: `dev${i + 1}` }, head: { ref: `feature-${i + 1}` }, base: { ref: 'main' },
+      number: i + 1, title: `PR ${i + 1}`, user: { login: `dev${i + 1}` }, head: { ref: `feature-${i + 1}`, repo }, base: { ref: 'main', repo },
       html_url: `https://github.com/acme/app/pull/${i + 1}`, updated_at: at(i + 1), draft: i === 27, body: 'not read',
     })).concat(Array.from({ length: 32 }, (_, i): unknown => ({
-      number: 100 + i, title: `Old ${i}`, user: null, head: { ref: `old-${i}` }, base: { ref: 'main' },
+      number: 100 + i, title: `Old ${i}`, user: null, head: { ref: `old-${i}`, repo }, base: { ref: 'main', repo },
       html_url: `https://github.com/acme/app/pull/${100 + i}`, updated_at: `2026-10-${String(i % 28 + 1).padStart(2, '0')}T10:00:00Z`, draft: false, body: '',
     })).reverse());
     const forge = forgeFor('git@github.com:acme/app.git', forgeSettings({ SF_GITHUB_TOKEN: GH_TOKEN, SF_GITHUB_API: github.url }));
@@ -50,8 +51,8 @@ test('openRequests on GitHub and GitLab: each host\'s fields mapped, newest upda
     assert.deepEqual(github.requests.map((r) => `${r.method} ${r.path}`), ['GET /repos/acme/app/pulls?state=open&sort=updated&direction=desc&per_page=50']);
 
     gitlab.lists['/api/v4/projects/group%2Fapp/merge_requests'] = [
-      { iid: 3, title: 'Older', author: { username: 'bob' }, source_branch: 'b', target_branch: 'develop', web_url: `${gitlab.url}/group/app/-/merge_requests/3`, updated_at: at(1), draft: false },
-      { iid: 7, title: 'Newer', author: { username: 'alice' }, source_branch: 'a', target_branch: 'main', web_url: `${gitlab.url}/group/app/-/merge_requests/7`, updated_at: at(9), work_in_progress: true },
+      { iid: 3, title: 'Older', author: { username: 'bob' }, source_branch: 'b', target_branch: 'develop', web_url: `${gitlab.url}/group/app/-/merge_requests/3`, updated_at: at(1), draft: false, source_project_id: 5, target_project_id: 5 },
+      { iid: 7, title: 'Newer', author: { username: 'alice' }, source_branch: 'a', target_branch: 'main', web_url: `${gitlab.url}/group/app/-/merge_requests/7`, updated_at: at(9), work_in_progress: true, source_project_id: 5, target_project_id: 5 },
     ];
     const lab = forgeFor(`${gitlab.url}/group/app.git`, forgeSettings({ SF_GITLAB_TOKEN: GL_TOKEN, SF_GITLAB_URL: `${gitlab.url}/api/v4` }));
     assert.deepEqual(await lab.openRequests(), [
@@ -61,12 +62,55 @@ test('openRequests on GitHub and GitLab: each host\'s fields mapped, newest upda
     assert.deepEqual(gitlab.requests.map((r) => `${r.method} ${r.path}`), ['GET /api/v4/projects/group%2Fapp/merge_requests?state=opened&order_by=updated_at&per_page=50']);
 
     // An entry without its number is the host's error; an HTTP error keeps the forge's message.
-    gitlab.lists['/api/v4/projects/group%2Fapp/merge_requests'] = [{ title: 'No iid', web_url: 'x' }];
+    gitlab.lists['/api/v4/projects/group%2Fapp/merge_requests'] = [{ title: 'No iid', web_url: 'x', source_project_id: 5, target_project_id: 5 }];
     assert.deepEqual(await refusal(lab.openRequests()), { code: 'mr_host_error', message: 'GitLab 127.0.0.1 answered without the merge request\'s number or URL.' });
     github.fail.push({ match: /^GET /, status: 404, body: { message: 'Not Found' } });
     assert.deepEqual(await refusal(forge.openRequests()), {
       code: 'mr_host_error', message: 'GitHub refused to list the pull requests: HTTP 404: Not Found (does SF_GITHUB_TOKEN have access to the repository?).',
     });
+  } finally {
+    await github.close();
+    await gitlab.close();
+  }
+});
+
+test('openRequests lists only same-project requests: a GitHub fork pull request, a GitLab cross-project merge request and one without the repository or project fields are left out', async () => {
+  const github = await startFakeForge('github', 'acme/app');
+  const gitlab = await startFakeForge('gitlab', 'group/app');
+  try {
+    const pull = (number: number, head: Record<string, unknown>, base: Record<string, unknown>): unknown => ({
+      number, title: `PR ${number}`, user: { login: 'dev' }, head: { ref: 'release', ...head }, base: { ref: 'main', ...base },
+      html_url: `https://github.com/acme/app/pull/${number}`, updated_at: at(number), draft: false,
+    });
+    const own = { repo: { full_name: 'acme/app' } };
+    github.lists['/repos/acme/app/pulls'] = [
+      pull(1, own, own),
+      // A fork's pull request of a branch named like the project's.
+      pull(2, { repo: { full_name: 'mallory/app' } }, own),
+      // A fork that was deleted: head.repo is null.
+      pull(3, { repo: null }, own),
+      // Without the repository fields.
+      pull(4, {}, {}),
+      pull(5, own, {}),
+    ];
+    const hub = forgeFor('git@github.com:acme/app.git', forgeSettings({ SF_GITHUB_TOKEN: GH_TOKEN, SF_GITHUB_API: github.url }));
+    assert.deepEqual((await hub.openRequests()).map((request) => request.number), [1]);
+
+    const mr = (iid: number, ids: Record<string, unknown>): unknown => ({
+      iid, title: `MR ${iid}`, author: { username: 'dev' }, source_branch: 'release', target_branch: 'main',
+      web_url: `${gitlab.url}/group/app/-/merge_requests/${iid}`, updated_at: at(iid), draft: false, ...ids,
+    });
+    gitlab.lists['/api/v4/projects/group%2Fapp/merge_requests'] = [
+      mr(1, { source_project_id: 5, target_project_id: 5 }),
+      // A merge request from another project (a fork) into this one.
+      mr(2, { source_project_id: 9, target_project_id: 5 }),
+      // Without the project fields, or with one that is not a number.
+      mr(3, {}),
+      mr(4, { target_project_id: 5 }),
+      mr(5, { source_project_id: '5', target_project_id: 5 }),
+    ];
+    const lab = forgeFor(`${gitlab.url}/group/app.git`, forgeSettings({ SF_GITLAB_TOKEN: GL_TOKEN, SF_GITLAB_URL: `${gitlab.url}/api/v4` }));
+    assert.deepEqual((await lab.openRequests()).map((request) => request.number), [1]);
   } finally {
     await github.close();
     await gitlab.close();

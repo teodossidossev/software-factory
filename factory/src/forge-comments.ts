@@ -1,5 +1,5 @@
 // The reads of a project's merge requests on its Git host: the open merge requests of the origin's
-// project and the review threads of one of them, for GitHub (REST v3) and GitLab (REST v4). Every
+// project (from its own branches, never a fork's) and the review threads of one of them, for GitHub (REST v3) and GitLab (REST v4). Every
 // request is a GET through the host's client of src/forge.ts (its token only to its own host, no
 // redirect followed, failures as its FactoryErrors); nothing is written to the host. Comment bodies
 // are returned as the host gives them: they are data, never logged here. Each comment says whether
@@ -55,6 +55,20 @@ const idOf = (value: unknown): string | undefined => (typeof value === 'number' 
 const text = (value: unknown): string => (typeof value === 'string' ? value : '');
 const userOf = (value: unknown, key: 'login' | 'username'): string => str(asRecord(value)[key]) ?? 'unknown';
 
+// A same-project request, the only kind a review job may come from: a fork's request of a branch
+// named like one of the project's would otherwise make that job push onto the project's branch.
+// GitHub: head.repo is present and its full_name is the base repository's; GitLab: both project ids
+// are numbers and equal. A request without these fields is dropped.
+function githubSameRepo(entry: Json): boolean {
+  const head = asRecord(asRecord(entry.head).repo);
+  const base = asRecord(asRecord(entry.base).repo);
+  return typeof head.full_name === 'string' && head.full_name !== '' && head.full_name === base.full_name;
+}
+
+function gitlabSameProject(entry: Json): boolean {
+  return typeof entry.source_project_id === 'number' && typeof entry.target_project_id === 'number' && entry.source_project_id === entry.target_project_id;
+}
+
 // The open merge requests, newest update first, at most OPEN_REQUESTS_LIMIT; an entry without its
 // number or URL is mr_host_error, as in src/forge.ts.
 function openRequestsOf(client: HostClient, entries: Json[], map: (entry: Json) => Omit<OpenRequest, 'number'> & { number: unknown }): OpenRequest[] {
@@ -96,7 +110,7 @@ export function githubReads(client: HostClient, base: string): ForgeReads {
   return {
     async openRequests() {
       const query = new URLSearchParams({ state: 'open', sort: 'updated', direction: 'desc', per_page: String(OPEN_REQUESTS_LIMIT) });
-      const entries = asArray(client.expect(await client.request('GET', `${base}/pulls?${query}`), 'list the pull requests', 200));
+      const entries = asArray(client.expect(await client.request('GET', `${base}/pulls?${query}`), 'list the pull requests', 200)).filter(githubSameRepo);
       return openRequestsOf(client, entries, (entry) => ({
         number: entry.number, title: text(entry.title), author: userOf(entry.user, 'login'), source: text(asRecord(entry.head).ref),
         target: text(asRecord(entry.base).ref), url: text(entry.html_url), updated_at: text(entry.updated_at), draft: entry.draft === true,
@@ -149,7 +163,7 @@ export function gitlabReads(client: HostClient, project: string): ForgeReads {
   return {
     async openRequests() {
       const query = new URLSearchParams({ state: 'opened', order_by: 'updated_at', per_page: String(OPEN_REQUESTS_LIMIT) });
-      const entries = asArray(client.expect(await client.request('GET', `${project}/merge_requests?${query}`), 'list the merge requests', 200));
+      const entries = asArray(client.expect(await client.request('GET', `${project}/merge_requests?${query}`), 'list the merge requests', 200)).filter(gitlabSameProject);
       return openRequestsOf(client, entries, (entry) => ({
         number: entry.iid, title: text(entry.title), author: userOf(entry.author, 'username'), source: text(entry.source_branch),
         target: text(entry.target_branch), url: text(entry.web_url), updated_at: text(entry.updated_at), draft: entry.draft === true || entry.work_in_progress === true,

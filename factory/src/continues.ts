@@ -1,9 +1,11 @@
 // A job that continues an open merge request: `continues: <branch>` in the Task's front matter names
 // the source branch of a merge request already open on origin; `base` stays that merge request's
 // target. The job starts from origin/<continues>, MR preparation rebases onto it, and Approve pushes
-// the prepared commit onto refs/heads/<continues> (never forced), so the open merge request shows
-// the change. The job's own local branch keeps its name and is never pushed.
+// the prepared commit onto refs/heads/<continues> (never forced) only while that merge request is
+// open in the same project, so it shows the change. The job's own local branch keeps its name and
+// is never pushed.
 import { FactoryError } from './errors.js';
+import type { Forge } from './forge.js';
 import type { Job } from './jobs.js';
 import { PROTECTED_BRANCHES, validBranchName } from './mr.js';
 
@@ -59,4 +61,18 @@ export function targetBranch(job: Pick<Job, 'base' | 'continues'>): string {
 // continued branch, else its own branch.
 export function pushedBranch(job: Pick<Job, 'branch' | 'continues'>): string {
   return job.continues ?? job.branch;
+}
+
+// Before any push of a continuing job (Approve and MR create alike): a merge request from its
+// continued branch into its base must be open in the same project (findOpen binds the project), so
+// the push lands in a request the host reviews, never on a bare branch. continues_no_open_mr
+// without one; forge() throws the forge's own error when merge requests are off. A job without
+// continues is not checked and forge() is not called.
+export async function checkContinuesOpen(job: Pick<Job, 'ticket' | 'base' | 'continues'>, forge: () => Promise<Pick<Forge, 'findOpen'>>): Promise<void> {
+  if (job.continues === null) {
+    return;
+  }
+  if ((await (await forge()).findOpen(job.continues, job.base)).length === 0) {
+    throw new FactoryError('continues_no_open_mr', `${job.ticket} continues ${job.continues}, but no merge request from ${job.continues} into ${job.base} is open in this project: nothing was pushed.`);
+  }
 }

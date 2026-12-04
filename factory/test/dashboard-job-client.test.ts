@@ -708,6 +708,49 @@ test('job client (SF-286): a ready panel\'s item that is off says why under its 
   assert.deepEqual([page.$('review-mr-button').disabled, page.$('review-mr-button').getAttribute('title')], [true, 'no MR text yet: written at Clean.']);
 });
 
+test('job client (SF-340): a continues job\'s Approve and Create merge request confirmations name the continued branch it pushes; the merge request\'s target stays the base', async () => {
+  const page = await openJob(detail(readyJob({ continues: 'release' }), { mr: true, mr_title: 'feat(T-1): Demo' } as Partial<Omit<Detail, 'job'>>));
+  page.$('approve-button').click();
+  assert.equal(page.$('confirm-text').textContent,
+    'Pushes branch release to origin: the one commit the factory prepared at Clean, rebased onto release. Nothing is committed or rebased now; a tip edited by hand is refused unless pushed as it is.');
+  page.$('confirm-cancel').click();
+  page.$('mr-create-button').click();
+  assert.equal(page.$('confirm-text').textContent, 'Pushes branch release to origin as Approve does, then reuses the open merge request on GitHub from release into main.');
+  page.$('confirm-cancel').click();
+
+  // Handed over: pushed from the user's checkout, still onto release.
+  const handed = handedOver({ continues: 'release' });
+  page.streams.at(-1)!.emit('jobs', { jobs: [handed] });
+  await show(page, detail(handed, { mr: true, mr_title: 'feat(T-1): Demo' } as Partial<Omit<Detail, 'job'>>));
+  inPanel(page, 'Push and open the MR…').click();
+  assert.equal(page.$('confirm-text').textContent, 'Pushes branch release to origin as Approve does, then reuses the open merge request on GitHub from release into main.');
+  page.$('confirm-cancel').click();
+  const off = handedOver({ continues: 'release', mr_host: { host: 'github', reason: 'SF_GITHUB_TOKEN is not set' } });
+  page.streams.at(-1)!.emit('jobs', { jobs: [off] });
+  await show(page, detail(off));
+  inPanel(page, 'Push…').click();
+  assert.match(page.$('confirm-text').textContent, /^Pushes branch release to origin from your checkout: /);
+  page.$('confirm-cancel').click();
+
+  // Pushed: the merge request comes from release into main.
+  const pushed = job('pushed', { continues: 'release', prepared_commit: 'a'.repeat(40), worktree: null, mr_host: { host: 'github', reason: null } });
+  page.streams.at(-1)!.emit('jobs', { jobs: [pushed] });
+  await show(page, detail(pushed, { mr: true, mr_title: 'feat(T-1): Demo' } as Partial<Omit<Detail, 'job'>>));
+  page.$('mr-create-button').click();
+  assert.equal(page.$('confirm-text').textContent,
+    'Opens a merge request on GitHub from release into main, titled “feat(T-1): Demo”, with the rest of the MR text as its description. One already open for the branch is reused.');
+  page.$('confirm-cancel').click();
+  // Its open merge request is merged into main from release.
+  const opened = { ...pushed, mr: { host: 'github', number: 7, url: 'https://github.com/acme/app/pull/7', state: 'open' } };
+  const merging = served(opened);
+  page.streams.at(-1)!.emit('jobs', { jobs: [merging] });
+  await show(page, detail(merging, { mr: true, mr_title: 'feat(T-1): Demo' } as Partial<Omit<Detail, 'job'>>));
+  page.$('mr-merge-button').click();
+  assert.match(page.$('confirm-text').textContent, /^Merges merge request #7 \(release\) into main on GitHub /);
+  page.$('confirm-cancel').click();
+  assert.deepEqual([posts(page, 'approve').length, posts(page, 'mr-create').length, posts(page, 'mr-merge').length], [0, 0, 0]);
+});
+
 test('job client (SF-072): a job waiting for limits offers Resume now and Abort…; from a turn Resume now carries the message box\'s text, from a review round none; after a reset under wait it says so', async () => {
   const limit = { provider: 'claude', resets_at: '2026-11-05T01:00:00.000Z' };
   const turn = job('waiting_limit', { iteration: 1, paused: { from: 'working', step: 'turn', at: '2026-11-01T10:04:00.000Z' }, limit });

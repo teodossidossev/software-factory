@@ -211,3 +211,30 @@ test('the test lane\'s events (SF-348): a test step\'s and a merge check\'s wait
   assert.match(waits!, /^10:11:12 \[2\] tests: waits for the test lane, held by a script.+with two lines$/u);
   assert.match(skips!, /^10:11:12 \[3\] merge check: runs without the test lane: flock failed:.+no such file$/u);
 });
+
+test('a reused pass (SF-349-2): the tests_reused line with the earlier run\'s iteration and duration', () => {
+  const reused = { iteration: 1, started_at: '2026-12-04T08:00:00.000Z', duration_ms: 898_000 };
+  assert.deepEqual(describeEvent(JSON.stringify({ ts: TS, iteration: 2, type: 'tests_reused', run: '2026-12-04T09:00:00.000Z', command: 'npm test', tree: 'a'.repeat(40), reused })), {
+    ts: TS, iteration: 2, type: 'tests_reused', lines: ['10:11:12 [2] tests: passed without a run: the same tree and command passed on iteration 1 (14 min 58 s)'],
+  });
+});
+
+test('the merge_checked event (SF-349-2): one line for each outcome and for a reused run, the base commit cut to 12 characters', () => {
+  const base = '0123456789abcdef0123456789abcdef01234567';
+  const checked = (fields: Record<string, unknown>): string[] => formatEvent(JSON.stringify({ ts: TS, iteration: 3, type: 'merge_checked', base_commit: base, duration_ms: 125_000, command: 'npm test', tree: 'b'.repeat(40), ...fields }));
+  assert.deepEqual(checked({ outcome: 'passed', reused: { iteration: 2, started_at: '2026-12-04T08:00:00.000Z', duration_ms: 898_000 } }), ['10:11:12 [3] merge check: passed without a run: the same tree and command passed on iteration 2 (14 min 58 s)']);
+  assert.deepEqual(checked({ outcome: 'passed' }), ['10:11:12 [3] merge check: passed on 0123456789ab in 2 min 5 s']);
+  assert.deepEqual(checked({ outcome: 'failed' }), ['10:11:12 [3] merge check: failed on 0123456789ab after 2 min 5 s']);
+  assert.deepEqual(checked({ outcome: 'failed', base_commit: null, duration_ms: 3_000 }), ['10:11:12 [3] merge check: failed before a run, after 3 s']);
+  assert.deepEqual(checked({ outcome: 'conflict' }), ['10:11:12 [3] merge check: the change conflicts with 0123456789ab']);
+  assert.deepEqual(checked({ outcome: 'timed_out' }), ['10:11:12 [3] merge check: timed out on 0123456789ab after 2 min 5 s']);
+  assert.deepEqual(checked({ outcome: 'aborted' }), ['10:11:12 [3] merge check: cancelled after 2 min 5 s']);
+  // Without a base commit no line prints "undefined".
+  for (const outcome of ['passed', 'conflict', 'timed_out']) {
+    const [line] = checked({ outcome, base_commit: null });
+    assert.ok(!line!.includes('undefined'), line);
+  }
+  assert.deepEqual(checked({ outcome: 'conflict', base_commit: null }), ['10:11:12 [3] merge check: the change conflicts with its base']);
+  // An event written before SF-349-2, without tree and command, reads the same.
+  assert.deepEqual(formatEvent(JSON.stringify({ ts: TS, iteration: 3, type: 'merge_checked', base_commit: base, outcome: 'passed', duration_ms: 125_000 })), ['10:11:12 [3] merge check: passed on 0123456789ab in 2 min 5 s']);
+});

@@ -306,6 +306,11 @@ test('once the part it builds on is merged, Merged — archive moves a part wait
     assert.deepEqual([job.base_commit, job.target_commit, job.builds_on_commit, job.prepared_commit], [merged, merged, null, rev(p.repo, PART_TWO)]);
     const events = (await readFile(p.jobs.eventsPath('app', 'T-2'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as { type?: string });
     assert.equal(events.filter((event) => event.type === 'tests_started').length, 2);
+    // The moved worktree is not the iteration's commit_tree (against the old base): its tree is
+    // not known, so the pass before the move is not taken over and the record names no tree.
+    assert.deepEqual(events.filter((event) => event.type === 'tests_reused'), []);
+    const record = JSON.parse(await readFile(join(p.jobs.dir('app', 'T-2'), 'tests-1.json'), 'utf8')) as Record<string, unknown>;
+    assert.deepEqual([record.outcome, Object.hasOwn(record, 'tree'), Object.hasOwn(record, 'reused')], ['passed', false, false]);
     assert.deepEqual((await stateChanges(p, 'T-2')).slice(-2), ['ready_for_human_review → preparing_mr', 'preparing_mr → ready_for_human_review']);
     assert.equal(remoteTip(p.origin, PART_TWO), undefined);
 

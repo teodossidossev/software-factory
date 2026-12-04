@@ -86,6 +86,20 @@ export interface TestsRecord {
   // and commit it merged into, and the job's base commit the change was on. Absent: a run on the
   // job's worktree.
   merged_into?: MergedInto;
+  // The Git tree the run saw: the iteration's commit_tree on the worktree, the merge's tree on the
+  // merge. Absent when it was not known; such a record is never reused.
+  tree?: string;
+  // A pass taken over from an earlier run of the job on the same tree with the same command
+  // (reusableRun): that run's iteration, start and duration. The record's own times are the
+  // lookup's, its duration 0 and its output empty.
+  reused?: ReusedRun;
+}
+
+// The run a reused record stands for: the iteration it ran on, when it started and how long it took.
+export interface ReusedRun {
+  iteration: number;
+  started_at: string;
+  duration_ms: number;
 }
 
 // Where a run on the merge ran: the change on base, merged into ref at commit.
@@ -108,9 +122,11 @@ export type TestsResult = { aborted: false; record: TestsRecord } | { aborted: t
 // first line of a failure's reason; the run then goes on the worktree unless merged), waiting for
 // the test lane (holder: its holder), running without it (reason: why it could not be
 // taken), the run started (at the lane's grant), and how it ended or the user's Accept of it
-// (accepted_failing), with the last lines of its output (tail).
+// (accepted_failing), with the last lines of its output (tail); or a pass reused without a run
+// (tests_reused: the tree and the run it took over, reusableRun).
 export type TestsEvent =
   | { type: 'tests_merge'; run: string; ref: string; commit: string; outcome: TestsMergeOutcome; reason?: string }
+  | { type: 'tests_reused'; run: string; command: string; tree: string; reused: ReusedRun }
   | { type: 'tests_waiting'; run: string; holder: string }
   | { type: 'tests_lane_skipped'; run: string; reason: string }
   | { type: 'tests_started'; run: string; command: string }
@@ -637,6 +653,9 @@ export function fixOutput(record: TestsRecord): string[] {
 // command and its result only. An accepted run reads as the run did (could not run, or failed).
 export function checksLine(record: TestsRecord): string {
   const command = inlineCommand(record.command);
+  if (record.outcome === 'passed' && record.reused !== undefined) {
+    return `- ${command}: passed in ${durationText(record.reused.duration_ms)} in an earlier run on the same tree; not run again.`;
+  }
   if (record.outcome === 'passed') {
     return `- ${command}: passed in ${durationText(record.duration_ms)}.`;
   }
@@ -644,4 +663,35 @@ export function checksLine(record: TestsRecord): string {
     return `- ${command}: could not run (${record.reason ?? 'unknown reason'}).`;
   }
   return `- ${command}: failed (${failureText(record)}).`;
+}
+
+// Whether value is a run a record may stand for: an iteration, a start and a duration.
+const isReusedRun = (value: unknown): value is ReusedRun => {
+  const run = value as Partial<ReusedRun> | null;
+  return typeof run === 'object' && run !== null && Number.isInteger(run.iteration) && typeof run.started_at === 'string' && typeof run.duration_ms === 'number' && Number.isFinite(run.duration_ms);
+};
+
+// The earlier run of one job a new run on tree with command may take over instead of running: the
+// newest record of iterations upTo, upTo - 1, ... 1 (read(n): that iteration's tests-<n>.json,
+// undefined when there is none) that passed, on the same tree, with exactly the same command; the
+// run it stands for (its reused when it was itself reused). failed, unavailable and accepted_failing
+// never count, nor does a record without a tree. A read that throws counts as no record, logged.
+export async function reusableRun(read: (iteration: number) => Promise<TestsRecord | undefined>, upTo: number, tree: string, command: string): Promise<ReusedRun | undefined> {
+  for (let iteration = upTo; iteration >= 1; iteration -= 1) {
+    let record: TestsRecord | undefined;
+    try {
+      record = await read(iteration);
+    } catch (error) {
+      console.error(`tests-${iteration}.json could not be read for a reuse; it does not count: ${error instanceof Error ? error.message : String(error)}`);
+      continue;
+    }
+    if (record?.outcome !== 'passed' || record.tree !== tree || record.command !== command) {
+      continue;
+    }
+    const ran = record.reused ?? { iteration, started_at: record.started_at, duration_ms: record.duration_ms };
+    if (isReusedRun(ran)) {
+      return { iteration: ran.iteration, started_at: ran.started_at, duration_ms: ran.duration_ms };
+    }
+  }
+  return undefined;
 }

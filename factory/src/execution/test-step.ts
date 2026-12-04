@@ -8,16 +8,18 @@
 // merges (src/merge-check.ts) in a temporary detached worktree at the target's commit
 // (<worktreeRoot>/<workspace>/.tests-merge-<ticket>-<random>), removed however the run ends and
 // before its end applies. A conflict or any other failure to build the merge runs on the worktree.
+// A run whose tree (the commit_tree, or the merge's) an earlier run of the job passed on with exactly
+// the same command runs nothing: its record and its tests_reused event say which run it took over.
 import { DEFAULT_TEST_TIMEOUT_MS } from '../config.js';
 import { targetBranch } from '../continues.js';
 import { FactoryError } from '../errors.js';
 import { runGit } from '../git.js';
 import { type Job, now } from '../jobs.js';
-import { addCheckWorktree, type CheckWorktreeOptions, checkWorktreePath, GIT_TIMEOUT_MS, MERGE_IDENTITY, mergeHead, removeCheckWorktree, removeLeftovers } from '../merge-check.js';
+import { addCheckWorktree, type CheckWorktreeOptions, checkWorktreePath, GIT_TIMEOUT_MS, headTree, MERGE_IDENTITY, mergeHead, removeCheckWorktree, removeLeftovers } from '../merge-check.js';
 import { gitFailure } from '../mr.js';
 import type { Workspace } from '../registry.js';
 import { pathDenials } from '../sandbox-denials.js';
-import { durationText, failureText, inlineCommand, type MergedInto, runTestCommand, TEST_FIX_ROUNDS, testsFixContent, TESTS_FAILED, type TestsMergeOutcome, type TestsRecord, type TestsResult, TESTS_UNAVAILABLE } from '../test-command.js';
+import { durationText, failureText, inlineCommand, type MergedInto, reusableRun, type ReusedRun, runTestCommand, TEST_FIX_ROUNDS, testsFixContent, TESTS_FAILED, type TestsMergeOutcome, type TestsRecord, type TestsResult, TESTS_UNAVAILABLE } from '../test-command.js';
 import { type TestLane, takeTestLane } from '../test-lane.js';
 import type { JobStorePort, LivePort, LockPort, RunnerPort, SettingsPort, StopPort } from './ports.js';
 import { TESTS_RUNNER, testsEvent } from './events.js';
@@ -77,6 +79,13 @@ function unavailableResult(command: string, run: string, reason: string): TestsR
   return { aborted: false, record: { command, started_at: run, ended_at: at, duration_ms: Date.parse(at) - Date.parse(run), exit_code: null, timed_out: false, outcome: 'unavailable', reason, output: '', output_truncated: false } };
 }
 
+// The result of a run that took over an earlier pass (reused): passed now, no time, no exit but 0,
+// no output, and the run it stands for.
+function reusedResult(command: string, reused: ReusedRun): TestsResult {
+  const at = now();
+  return { aborted: false, record: { command, started_at: at, ended_at: at, duration_ms: 0, exit_code: 0, timed_out: false, outcome: 'passed', output: '', output_truncated: false, reused } };
+}
+
 // The reviewed change as a commit in the checkout, under the workspace's Git lock: tree on parent,
 // the tree and the parent of the commit the factory will make (src/mr.ts); only its message and
 // identity (the merge check's) differ. Unsigned, without automatic gc or maintenance, bounded by the
@@ -134,8 +143,10 @@ export class TestStep {
     this.#run(job, workspace, command, running, context).catch((error: unknown) => console.error(error));
   }
 
-  // The run itself: where it runs (#place: the merge with the target, or the job's worktree), the
-  // sandbox built from the job's path denials for that folder (session job, as the Implementer's),
+  // The run itself: where it runs (#place: the merge with the target, or the job's worktree), its
+  // tree (#tree) and an earlier pass of the job on it with the same command to take over (then
+  // nothing below runs), the sandbox built from the job's path denials for that folder (session
+  // job, as the Implementer's),
   // the test lane when it is on, the tests_started event at its grant, the command, the merge's
   // worktree removed, then its end under the lock, whatever fails.
   async #run(job: Job, workspace: Workspace, command: string, running: RunningReview, context: TestsContext): Promise<void> {
@@ -149,7 +160,10 @@ export class TestStep {
     let queued: Promise<void> | undefined;
     signal.addEventListener('abort', () => (queued = locks.locked(async () => this.#tested(job, running, run, await end, context))), { once: true });
     let place: RunPlace | undefined;
-    // Whether the run got as far as the command (its record is runTestCommand's).
+    // The tree the run sees, when known (#tree).
+    let tree: string | undefined;
+    // Whether the run got as far as the command (its record is runTestCommand's) or took over an
+    // earlier pass.
     let reached = false;
     try {
       place = await this.#place(job, workspace, run, signal);
@@ -159,9 +173,20 @@ export class TestStep {
         // A worktree of the merge that may still be there: no command runs, the job stops.
         result = unavailableResult(command, run, `${place.reason}; the test command did not run`);
       } else {
-        const denials = await pathDenials({ session: 'job', workspace: job.workspace, checkout: workspace.workCheckout, worktree: place.cwd, stateDir: settings.config.stateDir, worktreeRoot: settings.config.worktreeRoot });
-        result = await this.#inLane(job, command, run, denials.sandbox.denyRead, place.cwd, signal);
-        reached = true;
+        tree = await this.#tree(job, place, signal);
+        // Only a run whose own tree is known looks for an earlier pass to take over.
+        const reused = tree === undefined || signal.aborted ? undefined : await reusableRun((n) => this.#store.jobs.readTests(job.workspace, job.ticket, n), job.iteration, tree, command);
+        if (signal.aborted) {
+          result = { aborted: true };
+        } else if (reused !== undefined) {
+          // No sandbox, no lane, no run: a pass as the earlier run's, said so.
+          result = reusedResult(command, reused);
+          reached = true;
+        } else {
+          const denials = await pathDenials({ session: 'job', workspace: job.workspace, checkout: workspace.workCheckout, worktree: place.cwd, stateDir: settings.config.stateDir, worktreeRoot: settings.config.worktreeRoot });
+          result = await this.#inLane(job, command, run, denials.sandbox.denyRead, place.cwd, signal);
+          reached = true;
+        }
       }
     } catch (error) {
       // The path denials could not be built (or an event written, tests_merge included): no run
@@ -177,12 +202,19 @@ export class TestStep {
     if (place?.kind === 'run' && place.merge !== undefined) {
       const left = await removeCheckWorktree(place.merge.options, place.merge.path);
       if (!result.aborted && left !== undefined) {
-        const { record } = result;
-        const ran = `${record.outcome}${record.reason !== undefined ? `: ${record.reason}` : ''}`;
+        // A reuse is not applied either: the record is no longer one.
+        const { reused, ...record } = result.record;
+        const ran = `${record.outcome}${reused !== undefined ? ' without a run' : ''}${record.reason !== undefined ? `: ${record.reason}` : ''}`;
         result = { aborted: false, record: { ...record, outcome: 'unavailable', reason: `${left}; the run (${ran}) is not applied` } };
       } else if (reached && !result.aborted) {
         result = { aborted: false, record: { ...result.record, merged_into: place.merge.into } };
       }
+    }
+    // The record of a run on a known tree names it: one that ran or took over a pass, and one that
+    // stopped after the tree was known (its sandbox could not be built, an event not written, its
+    // merge's worktree not removed).
+    if (!result.aborted && tree !== undefined) {
+      result = { aborted: false, record: { ...result.record, tree } };
     }
     ended(result);
     await (queued ?? locks.locked(() => this.#tested(job, running, run, result, context)));
@@ -253,6 +285,21 @@ export class TestStep {
       return left === undefined ? onWorktree : { kind: 'left', reason: left };
     }
     return { kind: 'run', cwd: path!, merge: { options, path: path!, into: { ref, commit: target, base } } };
+  }
+
+  // The tree a run in place sees: on the merge, its worktree's HEAD tree after the merge (bounded and
+  // cancelled as the merge's Git calls are); on the job's worktree, the iteration's commit_tree, the
+  // tree the factory's commit gets, while the job's base_commit is still the one it was built against
+  // (the meta's base_commit): once the base moved (a part moved onto origin/<base> by Merged —
+  // archive, its worktree rebased), the worktree is no longer that tree. Undefined, never thrown,
+  // when it is not known: a base that moved, a meta without commit_tree or base_commit, a meta that
+  // could not be read, or a Git call that failed (both logged).
+  async #tree(job: Job, place: Extract<RunPlace, { kind: 'run' }>, signal: AbortSignal): Promise<string | undefined> {
+    if (place.merge !== undefined) {
+      return headTree(place.cwd, signal, GIT_TIMEOUT_MS);
+    }
+    const meta = await this.#store.jobs.readMeta(job.workspace, job.ticket, job.iteration).catch((error: unknown) => (console.error(error), undefined));
+    return meta?.base_commit !== undefined && meta.base_commit === job.base_commit ? meta.commit_tree : undefined;
   }
 
   // The command in the machine-wide test lane (src/test-lane.ts) when SF_TEST_LANE is on: a wait
@@ -328,7 +375,11 @@ export class TestStep {
     const back: Job = { ...current, mr_attempts: context.attempts };
     try {
       await this.#store.jobs.writeTests(name, ticket, iteration, record);
-      await this.#store.jobs.appendEvent(name, ticket, testsEvent(iteration, run, record));
+      const { reused, tree } = record;
+      // A reuse is said as one: no run started, none ended.
+      await this.#store.jobs.appendEvent(name, ticket, record.outcome === 'passed' && reused !== undefined && tree !== undefined
+        ? { ts: now(), iteration, type: 'tests_reused', run, command: record.command, tree, reused }
+        : testsEvent(iteration, run, record));
       if (record.outcome === 'passed') {
         await context.passed(current, sessions.live.get(key)?.workspace ?? (await settings.resolve(name)));
         return;

@@ -8,7 +8,9 @@
 // sf reset cancel a check (runner_stopping); without a test command the merge is as before. With the
 // test lane (SF-348): a check waits for it held outside and holds it across both rounds, never waits
 // when it ends before its run, a cancel during the wait takes nothing, a lane that cannot be taken is
-// skipped; sf mr merge with testLane writes its waiting and skipped events to the job.
+// skipped; sf mr merge with testLane writes its waiting and skipped events to the job. A pass of the
+// job on the merged tree with the same command is reused (SF-349-2): no run; a moved main or another
+// command runs it.
 import assert from 'node:assert/strict';
 import { type ChildProcess, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { chmod, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
@@ -20,7 +22,7 @@ import { Execution } from '../src/execution.js';
 import { GIT_KILL_AFTER_MS } from '../src/git.js';
 import { statusOf } from '../src/http.js';
 import type { Job } from '../src/jobs.js';
-import { checkMerge, type MergeCheck, type MergeCheckLane, MERGE_CHECK_PREFIX, type MergeCheckOptions } from '../src/merge-check.js';
+import { checkMerge, type MergeCheck, type MergeCheckLane, MERGE_CHECK_PREFIX, mergeCheckedEvent, type MergeCheckOptions } from '../src/merge-check.js';
 import { resolveWorkspace, saveRegistry } from '../src/registry.js';
 import { runnerLauncher } from '../src/runner.js';
 import { type TestLane, takeTestLane } from '../src/test-lane.js';
@@ -228,6 +230,30 @@ test('a cancelled check kills its run, is runner_stopping and leaves no worktree
   assert.equal(check.runs[0]!.outcome, 'aborted');
   assert.deepEqual(refusalOf(check), { code: 'runner_stopping', message: 'The merge check was cancelled; nothing was merged.' });
   assert.deepEqual(await processesOf(sleep), []);
+  assert.deepEqual(await leftovers(w), []);
+});
+
+test('REUSE: a check cancelled during the lookup of a reusable run is aborted with the merge\'s tree in its run and in merge_checked; no run, no worktree left', async () => {
+  const w = await world('mc-reuse-abort');
+  const controller = new AbortController();
+  const marker = join(temp, 'mc-reuse-abort-ran');
+  const looked: string[] = [];
+  const check = await checkMerge(options(w, `touch '${marker}'`, {
+    signal: controller.signal,
+    reusable: async (tree) => {
+      looked.push(tree);
+      controller.abort();
+      return { iteration: 1, started_at: '2026-12-04T08:00:00.000Z', duration_ms: 1000 };
+    },
+  }));
+  // The branch sits on main: the merge has the branch's tree.
+  const tree = execFileSync('git', ['--git-dir', w.bare, 'rev-parse', `${BRANCH}^{tree}`], { encoding: 'utf8' }).trim();
+  assert.deepEqual(looked, [tree]);
+  assert.deepEqual([check.outcome, check.runs.map((run) => [run.outcome, run.tree, Object.hasOwn(run, 'reused')])], ['aborted', [['aborted', tree, false]]]);
+  assert.equal(refusalOf(check)!.code, 'runner_stopping');
+  const { ts: _ts, ...event } = mergeCheckedEvent(2, check, `touch '${marker}'`, 'aborted');
+  assert.deepEqual(event, { iteration: 2, type: 'merge_checked', base_commit: originMain(w), outcome: 'aborted', duration_ms: check.duration_ms, tree, command: `touch '${marker}'` });
+  assert.equal(await readFile(marker, 'utf8').catch(() => 'none'), 'none');
   assert.deepEqual(await leftovers(w), []);
 });
 
@@ -783,6 +809,70 @@ test('without a test command sf mr merge merges as before: no check, no event, n
     assert.deepEqual(puts(w), [{ merge_method: 'merge' }]);
     assert.deepEqual(await checkedEvents(w), []);
     assert.equal(await readFile(join(w.env.home, 'fake-bwrap.log'), 'utf8').catch(() => 'none'), 'none');
+  } finally {
+    await w.fake.close();
+  }
+});
+
+// SF-349-2: tests-2.json of the job, passed with command on the tree of the MR branch merged into
+// main as origin has it now (the branch sits on main: its own tree).
+async function passedOnBranch(w: MergeWorld, command: string): Promise<{ tree: string; reused: { iteration: number; started_at: string; duration_ms: number } }> {
+  const tree = execFileSync('git', ['--git-dir', w.bare, 'rev-parse', `${BRANCH}^{tree}`], { encoding: 'utf8' }).trim();
+  const started = '2026-12-04T08:00:00.000Z';
+  await w.execution.jobs.writeTests('app', 'T-1', 2, {
+    command, started_at: started, ended_at: '2026-12-04T08:14:58.000Z', duration_ms: 898_000, exit_code: 0, timed_out: false, outcome: 'passed', output: 'ok\n', output_truncated: false, tree,
+  });
+  return { tree, reused: { iteration: 2, started_at: started, duration_ms: 898_000 } };
+}
+
+const bwrapRuns = async (w: MergeWorld): Promise<number> => (await bwrapLog(w.env)).length;
+
+test('REUSE: a pass of the job on the merged tree with the same command merges with no run; one merge_checked event with its tree, command and reused run', async () => {
+  // A run of the command would refuse the merge.
+  const w = await mergeWorld('mc-merge-reuse', 'exit 1');
+  try {
+    const { tree, reused } = await passedOnBranch(w, 'exit 1');
+    const merged = await w.execution.mergeMergeRequest('app', 'T-1');
+    assert.deepEqual([merged.state, merged.mr.state], ['pushed', 'merged']);
+    assert.deepEqual(puts(w), [{ merge_method: 'merge', sha: originHead(w) }]);
+    assert.equal(await bwrapRuns(w), 0);
+    const events = await checkedEvents(w);
+    assert.equal(events.length, 1, JSON.stringify(events));
+    const { ts: _ts, duration_ms: duration, ...event } = events[0]!;
+    assert.equal(typeof duration, 'number');
+    assert.deepEqual(event, { iteration: 2, type: 'merge_checked', base_commit: originMain(w), outcome: 'passed', tree, command: 'exit 1', reused });
+    assert.deepEqual(await leftovers(w), []);
+  } finally {
+    await w.fake.close();
+  }
+});
+
+test('REUSE: the same record with main moved on origin is not reused: the check runs and refuses (mr_check_failed)', async () => {
+  const w = await mergeWorld('mc-merge-reuse-moved', 'exit 1');
+  try {
+    const { tree } = await passedOnBranch(w, 'exit 1');
+    w.moveBase('MOVED.md', 'moved\n');
+    assert.equal((await refusal(w.execution.mergeMergeRequest('app', 'T-1'))).code, 'mr_check_failed');
+    assert.deepEqual(puts(w), []);
+    assert.equal(await bwrapRuns(w), 1);
+    const events = await checkedEvents(w);
+    assert.deepEqual(events.map((event) => [event.outcome, event.command, Object.hasOwn(event, 'reused')]), [['failed', 'exit 1', false]]);
+    // The merge's tree is another one now.
+    assert.match(String(events[0]!.tree), /^[0-9a-f]{40}$/u);
+    assert.notEqual(events[0]!.tree, tree);
+  } finally {
+    await w.fake.close();
+  }
+});
+
+test('REUSE: a pass on the same tree with another command is not reused: the check runs and refuses (mr_check_failed)', async () => {
+  const w = await mergeWorld('mc-merge-reuse-command', 'exit 1');
+  try {
+    const { tree } = await passedOnBranch(w, 'exit  1');
+    assert.equal((await refusal(w.execution.mergeMergeRequest('app', 'T-1'))).code, 'mr_check_failed');
+    assert.deepEqual(puts(w), []);
+    assert.equal(await bwrapRuns(w), 1);
+    assert.deepEqual((await checkedEvents(w)).map((event) => [event.outcome, event.tree, event.command, Object.hasOwn(event, 'reused')]), [['failed', tree, 'exit 1', false]]);
   } finally {
     await w.fake.close();
   }

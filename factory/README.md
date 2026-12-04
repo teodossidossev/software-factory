@@ -75,7 +75,7 @@ bin/sf queue force <workspace> <ticket>        # Start anyway: the queued ticket
 bin/sf say <workspace> <ticket> <message...>   # a user message into the session; on a handed-over job it is Ask for changes (section Hand-over to your checkout); needs sf serve
 bin/sf quickfix <workspace> <ticket> <message...>  # a quick fix of a job ready for review or handed over: one turn, then MR preparation without a review round while the change stays small and away from sensitive paths, else the full loop (Quick fix, below); needs sf serve
 bin/sf review <workspace> <ticket>             # retry a failed Claude review (needs_human with review_failed); needs sf serve
-bin/sf retry <workspace> <ticket>              # retry a transient MR preparation failure (fetch_failed, mr_serve_restarted, mr_interrupted, mr_commit_failed, mr_rebase_failed, mr_failed) or a stop of the guard (guard_hit, guard_terms_invalid, guard_failed), a test command that could not run (tests_unavailable) or a part whose `builds_on` ticket has no prepared commit (builds_on_not_ready) without a new review; on mr_push_failed: push again; needs sf serve
+bin/sf retry <workspace> <ticket>              # retry a transient MR preparation failure (fetch_failed, mr_serve_restarted, mr_interrupted, mr_commit_failed, mr_rebase_failed, mr_failed, last_review_failed) or a stop of the guard (guard_hit, guard_terms_invalid, guard_failed), a test command that could not run (tests_unavailable) or a part whose `builds_on` ticket has no prepared commit (builds_on_not_ready) without a new review; on mr_push_failed: push again; needs sf serve
 bin/sf accept <workspace> <ticket>             # accept the last iteration over a stopped gate (gate_rounds, gate_budget, gate_failed) or a ledger stop (review_churn, review_disputed), with a clean Claude review or none on the job, or at the Fix round limit (iteration_limit) whatever the last verdict, and prepare the MR; or skip the simplification pass's suggestions (simplify_offered); needs sf serve
 bin/sf simplify <workspace> <ticket>           # apply the simplification pass's suggestions (needs_human with simplify_offered): one Fix section "Simplify", reviewed as usual; needs sf serve
 bin/sf settle <workspace> <ticket> <id> accept|fix [note...]  # settle an escalated or contested finding of the ledger (needs_human); needs sf serve
@@ -2443,18 +2443,25 @@ ended. A restart of `sf serve` therefore leaves a working job working.
     that run ended, failed, was cancelled, or the job moved on (`sf say`) while it ran. A runner that
     ended before the outcome applied is resumed: the stored `simplify.json` applies; one that ended
     while the pass ran records it as failed ("interrupted") and goes on to MR preparation.
-- **The last review** (SF-309, `src/last-review.ts`, `src/execution/last-review-step.ts`): in a
-  workspace whose entry names a `last_review_skill` (section Workspace registry), every clean round
-  gets one last, advisory review as MR preparation starts. A clean round is the deciding clean
+- **The last review** (SF-309, `src/last-review.ts`, `src/execution/last-review-step.ts`): Where
+  the workspace has a last-review skill (`last_review_skill`), every iteration of the review loop
+  passes the last review before its commit: none is committed, and so none is handed over or
+  pushed, unless that review ran and succeeded; a run that fails runs once more, and a second
+  failure stops the job before the commit (`last_review_failed`). A quick fix after it is bounded
+  (`SF_QUICK_FIX_MAX_LINES`, `SF_QUICK_FIX_MAX_FILES`, no sensitive path) and not reviewed again.
+  It is advisory in its comments. After a clean round it starts as MR preparation starts; after an
+  Accept over a stop or a Retry, when the MR text turn ends, if the iteration has no record of a
+  last review run. A clean round is the deciding clean
   verdict (both of a joint round, the gate alone without the Claude review, the Claude review alone
   with `SF_GATE=off` or a gate level that skipped the gate); an Accept over a stop (the gate's, the
   ledger's, the Fix round limit's, the tests') is not one, and with `SF_REVIEW=off` no round runs.
   It starts once MR preparation answers `preparing_mr` after that round (after the simplification
   pass, or its Skip, when the pass runs), so never on an iteration the pass may still change, and
-  not on a Guard fix. One run per clean iteration: none when the iteration has a `last-review.json`
-  or a run of it is under way; a Retry of MR preparation, the move of a part and a Tests Fix start
-  none, and a run of an earlier iteration is cancelled when the new iteration's clean round starts
-  its own. The workspace's entry is read at each start.
+  not on a Guard fix. One run per iteration: none while the iteration has a record of a last review
+  run or a run of it is under way; the Retry of `last_review_failed` removes the failed record, so
+  its MR preparation runs it again; the move of a part runs none (its iteration had its own), nor
+  does a quick fix; and a run of an earlier iteration is cancelled when a newer iteration's run
+  starts. The workspace's entry is read at each start.
   - The session: a fresh read-only Agent SDK `query()` in the job's worktree, as the Claude
     review's (its tools, path denials and sandbox, no user settings, memory or MCP server), on
     `SF_REVIEW_MODEL` with `SF_REVIEW_MAX_TURNS`, aborted after 10 minutes. Its prompt holds the
@@ -2469,20 +2476,25 @@ ended. A restart of `sf serve` therefore leaves a working job working.
     `last-review-skill/`, with `last-review-skill.json` (`path`, `sha256` of the copy, `files`);
     every later run reads that copy. A folder without a regular `SKILL.md` at its top, with more
     than 50 files or 512 KiB, or that cannot be read is a failed run with its message.
-  - MR preparation runs beside it: the test step, then the MR text turn. When that turn ends while
-    the run is under way, the commit, rebase and hand-over wait for its end (section MR
-    preparation, step 3); when it ends first, nothing waits. The runner stays while a run is under
-    way.
+  - After a clean round MR preparation runs beside it: the test step, then the MR text turn; when
+    that turn ends while the run is under way, the commit, rebase and hand-over wait for its end
+    (section MR preparation, step 3); when it ends first, nothing waits. After an Accept over a
+    stop or a Retry, if the iteration has no record of a last review run, the run starts when the
+    MR text turn ends and the commit, rebase and hand-over wait for its end. The runner stays while
+    a run is under way.
   - `iterations/NNN/last-review.json`: `{reviewer: "last_review", summary, comments, dropped,
     skill, cost_usd, model, started_at, ended_at}`, or for a failed run `{reviewer, error,
     timed_out, skill, started_at, ended_at}` (`skill` `null` when no copy was made; a timeout's
     error is "The last review timed out after 10 minutes."). One `last_review` event at its end
     (`comments`, and `error`, `timed_out` or `ignored` when the job had moved past its iteration).
-  - It never stops, parks or fixes the job: a failure (the skill folder, the session, a usage
-    limit, user settings that weaken the sandbox) or a timeout is recorded and MR preparation goes
-    on. A cancelled run (abort, reset, the runner's stop, a newer iteration's run) leaves no record.
-    A runner that ends while it runs leaves the job to recovery (`mr_serve_restarted`) and the run
-    to nothing: its comments are lost, and a Retry starts none.
+  - A run that fails (the skill folder, the session, a usage limit, user settings that weaken the
+    sandbox, the time limit) runs once more at once; when that run fails too, the job stops with
+    `last_review_failed` before the commit, its error in the message. Retry runs it again with the
+    MR preparation; removing `last_review_skill` from the workspace, then Retry, goes on without
+    it. It never parks or fixes the job. A cancelled run (abort, reset, the runner's stop, a newer
+    iteration's run) leaves no record. A runner that ends while it runs leaves the job to recovery
+    (`mr_serve_restarted`) and the run to nothing: its comments are lost, and the Retry of that
+    stop runs it, if the iteration has no record of a last review run.
   - Its comments are stored with the iteration only; no MR text reads them.
   - Shown, sent and dismissed (SF-309-3, `src/last-review-choices.ts`), as the planner's
     suggestion: while the job waits for the user (`needs_human`, `ready_for_human_review`,
@@ -3605,9 +3617,11 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
      review), and the iteration's record becomes `accepted_failing` with a `tests` event, so the
      step is skipped.
      `sf retry` runs the command again after `tests_unavailable`. `sf say` gives a direction.
-3. When that turn ends while the iteration's last review (section Jobs) still runs, the job stays
-   `preparing_mr` and everything below waits for it to end (at most its 10 minutes), then goes on
-   with that turn's outcome. When that turn ends, the factory checks the MR text, then works in the
+3. When that turn ends while the iteration's last review (section Jobs) still runs, or after an
+   Accept over a stop or a Retry, if the iteration has no record of a last review run, the job
+   stays `preparing_mr` and everything below waits for that run to end (at most its 10 minutes,
+   twice that when its first run fails), then goes on with that turn's outcome; a failed run stops
+   it with `last_review_failed`. When that turn ends, the factory checks the MR text, then works in the
    worktree under the workspace's Git lock. Every Git call runs with a 60 s timeout and, like every Git call of the
    factory (SF-124: `runGit` and its siblings in `src/git.ts`, the only module that starts `git`),
    with `-c core.hooksPath=/dev/null -c core.fsmonitor=false`, so no repository hook and no
@@ -3742,6 +3756,7 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    | `mr_rebase_failed` | `git rebase` failed without conflicts; it was aborted |
    | `mr_conflict` | the conflict turn failed or left markers, or the rebase did not continue; it was aborted. When the continue failed, the resolution is kept in `iterations/NNN/conflict-resolution.diff` (named in the message) |
    | `mr_failed`, `mr_serve_restarted` | the factory failed, or `sf serve` restarted, during preparation |
+   | `last_review_failed` | the iteration's last review failed, ran once more and failed again, or did not run; nothing is committed; Retry runs it again |
    | `guard_hit` | the guard found text that must not be published: in the change after two Guard fixes (step 0), or in the MR text after three MR text turns (step 3); the message names the places only (section Guard) |
    | `guard_terms_invalid` | `guard-terms.txt` could not be read or has an invalid line (its number in the message) |
    | `guard_failed` | a scan of the guard failed: a Git command, a diff over 16 MiB, or an environment or token file that could not be read for the secret check; at the push of a workspace with `"guard": true`, also LFS files in the pushed range (the guard cannot read their content; section Approve) |
@@ -3758,13 +3773,15 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    turn, the commit and the rebase), with no fix turn, no Claude review, no gate and no
    simplification pass. It takes `needs_human` with `fetch_failed` (the fetch of step 1),
    `mr_serve_restarted`, `mr_interrupted` (paused as MR preparation began), `mr_commit_failed`,
-   `mr_rebase_failed`, `mr_failed`, or a stop of the guard (`guard_hit`, `guard_terms_invalid`,
+   `mr_rebase_failed`, `mr_failed`, `last_review_failed`, or a stop of the guard (`guard_hit`, `guard_terms_invalid`,
    `guard_failed`, SF-122: after a `!` line in `guard-terms.txt`, for example; the change check runs
    first), or `tests_unavailable` (SF-128: the test step runs again), or `builds_on_not_ready`
    (step 1: the ticket the job builds on has a prepared commit again) (`MR_RETRY_CODES` in
    `src/execution/shared.ts`, derived from the stop table of `src/stops.ts`), with the worktree,
    no `prepared_commit` and a clean Claude review of the last iteration; anything else is
-   `invalid_state` naming the state and code. The accepted sensitive paths are the clean path's:
+   `invalid_state` naming the state and code. Retry runs the iteration's last review before the
+   commit, if the iteration has no record of a last review run; after `last_review_failed` it
+   removes the failed record first. The accepted sensitive paths are the clean path's:
    those of the last iteration's `review.json`, plus its `gate.json`'s when the gate's verdict is
    clean, or the review's alone after a gate override. The MR text turn names the previous error
    only when an MR text turn ran before (`mr_attempts > 0`) and the stop was not one of the test
@@ -4964,7 +4981,7 @@ words of each row, keyed by `stop_code`:
 | `mr_text_missing`, `mr_text_invalid` | error | MR text missing or invalid | Tell it to fix it |
 | `mr_empty` | error | Nothing to commit | Tell it what is missing |
 | `unreviewed_change` | decision | Changed after review | Tell it how |
-| `mr_commit_failed`, `mr_rebase_failed`, `mr_failed` | error | MR preparation failed | Retry (Tell it to go on after a conflict turn) |
+| `mr_commit_failed`, `mr_rebase_failed`, `mr_failed`, `last_review_failed` | error | MR preparation failed | Retry (Tell it to go on after a conflict turn) |
 | `fetch_failed` | error | Fetch failed | Retry (Tell it to go on after a conflict turn) |
 | `guard_hit`, `guard_terms_invalid`, `guard_failed` | error | Guard stopped the MR | Retry (Tell it how after a conflict turn) |
 | `worktree_remove_failed` | error | Worktree not removed | Tell it to go on |
@@ -5004,7 +5021,7 @@ confirmation where it has one; *Tell it to go on* is a message, "Go on." when th
 | `mr_text_missing`, `mr_text_invalid` | the rule it breaks | Send, Abort… |
 | `mr_empty` | nothing | Send, Abort… |
 | `unreviewed_change` | the whole message | Send, Abort… |
-| `mr_commit_failed`, `mr_rebase_failed`, `mr_failed` | the whole message | Retry, Tell it to go on, Abort…; after a conflict turn no Retry |
+| `mr_commit_failed`, `mr_rebase_failed`, `mr_failed`, `last_review_failed` | the whole message | Retry, Tell it to go on, Abort…; after a conflict turn no Retry |
 | `fetch_failed` | the whole message | Retry, Abort…; after a conflict turn Tell it to go on, Abort… |
 | `guard_hit`, `guard_terms_invalid`, `guard_failed` | the whole message | Retry (as `sf retry`, SF-122), Send, Abort…; after a conflict turn no Retry |
 | `worktree_remove_failed` | the worktree's path | Tell it to go on, Abort… |
@@ -5342,8 +5359,8 @@ unchecked every time a confirmation opens: `sf abort --discard`), say (`sf say`:
 message; Enter adds a line, Send or Ctrl+Enter sends; *Tell it to go on* sends the box's text, or
 "Go on." when it is empty), Retry review (`sf review`, SF-044, sent at once without a
 confirmation), Retry (`sf retry`, SF-087, sent at once: MR preparation again without a new review,
-on `fetch_failed`, `mr_serve_restarted`, `mr_interrupted`, `mr_commit_failed`, `mr_rebase_failed`
-and `mr_failed` without a conflict turn), Simplify and settle (SF-055, SF-052), Pause, Resume and Restart (SF-067) and Accept
+on `fetch_failed`, `mr_serve_restarted`, `mr_interrupted`, `mr_commit_failed`, `mr_rebase_failed`,
+`mr_failed` and `last_review_failed` without a conflict turn), Simplify and settle (SF-055, SF-052), Pause, Resume and Restart (SF-067) and Accept
 and prepare MR (`sf accept`, SF-047: its confirmation
 names the job and lists the Codex items that will not be applied, path and problem, or the gate's
 error, so the user accepts them knowingly). The merge request (SF-048) has Create merge request
@@ -7032,9 +7049,10 @@ it); it is read at each preparation. The optional `auto_queue` (SF-234: `true` o
 queue by itself (section Run queue, Queued by itself); edit the file to set it (the Edit keeps it);
 it is read each time a check ends. The optional `last_review_skill` (SF-309: an absolute path; a
 value that is not one makes the file invalid, and the registry checks only that) names the folder
-of the review skill the last review follows after every clean round (section Jobs, The last
-review); without it no last review runs. A folder without a regular `SKILL.md`, or one too large
-or unreadable, gives a failed last review at the job's first run, never an invalid file. Edit the
+of the review skill the last review follows before every commit of an MR preparation of the review
+loop (section Jobs, The last review); without it no last review runs. A folder without a regular
+`SKILL.md`, or one too large or unreadable, gives a failed last review, which runs once more and
+then stops the job with `last_review_failed`, never an invalid file. Edit the
 file to set it (`sf workspace add` and the dashboard's form do not show it; the Edit keeps it);
 `sf workspace list` shows it; it is read at each run. The
 optional `issue_import` (`{on, prefixes, site, hook}`, section Issue import) lets the factory

@@ -95,6 +95,7 @@ the sentence, the full finding texts and the factory's raw message.
 | `mr_commit_failed` | MR preparation failed · Retry | `git commit` failed, for example without a Git identity (`user.name`, `user.email`) or with a signing problem. | Fix your Git configuration, then Retry (`sf retry`). |
 | `mr_rebase_failed` | MR preparation failed · Retry | `git rebase` failed without conflicts; it was aborted. | Retry. |
 | `mr_failed` | MR preparation failed · Retry | The factory failed during MR preparation. | Retry, or *Tell it to go on* (the iteration is reviewed again). |
+| `last_review_failed` | MR preparation failed · Retry | The last review failed, ran once more and failed again, or did not run; nothing was committed. | Retry (it runs the last review again with the MR preparation), or remove `last_review_skill` from the workspace and Retry. |
 | `mr_serve_restarted` | MR preparation interrupted · Retry | `sf serve` started while the job was `preparing_mr` and its runner was gone. | Retry. |
 | `mr_interrupted` | MR preparation interrupted · Retry | You paused the job just as MR preparation began. | Retry. |
 | `fetch_failed` | Fetch failed · Retry | `git fetch origin <base>` failed or took over 60 s (at Clean). | Check the network and your Git credentials, then Retry. |

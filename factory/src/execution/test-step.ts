@@ -1,13 +1,14 @@
 // MR preparation's test step: the run of the workspace's test command on the job's worktree, in the
-// sandbox built from the job's path denials, registered as the job's running review, and its end
-// under the lock (a pass goes on through the caller's passed; a failure is a Tests Fix; the bound or
-// a run that could not happen stops the job).
+// sandbox built from the job's path denials, in the machine-wide test lane when SF_TEST_LANE is on,
+// registered as the job's running review, and its end under the lock (a pass goes on through the
+// caller's passed; a failure is a Tests Fix; the bound or a run that could not happen stops the job).
 import { DEFAULT_TEST_TIMEOUT_MS } from '../config.js';
 import { FactoryError } from '../errors.js';
 import { type Job, now } from '../jobs.js';
 import type { Workspace } from '../registry.js';
 import { pathDenials } from '../sandbox-denials.js';
 import { failureText, inlineCommand, runTestCommand, TEST_FIX_ROUNDS, testsFixContent, TESTS_FAILED, type TestsRecord, type TestsResult, TESTS_UNAVAILABLE } from '../test-command.js';
+import { type TestLane, takeTestLane } from '../test-lane.js';
 import type { JobStorePort, LivePort, LockPort, RunnerPort, SettingsPort, StopPort } from './ports.js';
 import { TESTS_RUNNER, testsEvent } from './events.js';
 import type { FixOptions, RunningReview } from './shared.js';
@@ -83,8 +84,9 @@ export class TestStep {
     this.#run(job, workspace, command, running, context).catch((error: unknown) => console.error(error));
   }
 
-  // The run itself: the tests_started event, the sandbox built from the job's path denials (session
-  // job, as the Implementer's), the command, then its end under the lock, whatever fails.
+  // The run itself: the sandbox built from the job's path denials (session job, as the
+  // Implementer's), the test lane when it is on, the tests_started event at its grant, the command,
+  // then its end under the lock, whatever fails.
   async #run(job: Job, workspace: Workspace, command: string, running: RunningReview, context: TestsContext): Promise<void> {
     const { locks, settings } = this.#ports;
     const run = now();
@@ -95,19 +97,62 @@ export class TestStep {
     let queued: Promise<void> | undefined;
     running.controller.signal.addEventListener('abort', () => (queued = locks.locked(async () => this.#tested(job, running, run, await end, context))), { once: true });
     try {
-      await this.#store.jobs.appendEvent(job.workspace, job.ticket, { ts: run, iteration: job.iteration, type: 'tests_started', run, command });
       const denials = await pathDenials({ session: 'job', workspace: job.workspace, checkout: workspace.workCheckout, worktree: job.worktree!, stateDir: settings.config.stateDir, worktreeRoot: settings.config.worktreeRoot });
-      result = await runTestCommand({
-        command, cwd: job.worktree!, hidden: denials.sandbox.denyRead, timeoutMs: settings.config.testTimeoutMs ?? DEFAULT_TEST_TIMEOUT_MS, signal: running.controller.signal,
-      });
+      result = await this.#inLane(job, command, run, denials.sandbox.denyRead, running.controller.signal);
     } catch (error) {
-      // The path denials could not be built (or the event written): no run without them.
+      // The path denials could not be built (or an event written): no run without them.
       const at = now();
       const reason = `the sandbox could not be built: ${error instanceof FactoryError ? error.message : (error as Error).message}`.slice(0, 300);
       result = { aborted: false, record: { command, started_at: run, ended_at: at, duration_ms: Date.parse(at) - Date.parse(run), exit_code: null, timed_out: false, outcome: 'unavailable', reason, output: '', output_truncated: false } };
     }
     ended(result);
     await (queued ?? locks.locked(() => this.#tested(job, running, run, result, context)));
+  }
+
+  // The command in the machine-wide test lane (src/test-lane.ts) when SF_TEST_LANE is on: a wait
+  // says so (tests_waiting), an abort during it ends the run as aborted, and a lane that cannot be
+  // taken lets the run go on without it (tests_lane_skipped); a failed tests_waiting append rejects.
+  // From the grant on (at once without the lane): the tests_started event, then the command, whose
+  // record and SF_TEST_TIMEOUT_MS start at the grant, and the lane let go however the run ends.
+  async #inLane(job: Job, command: string, run: string, hidden: readonly string[], signal: AbortSignal): Promise<TestsResult> {
+    const { config } = this.#ports.settings;
+    const { workspace: name, ticket, iteration } = job;
+    let lane: TestLane | undefined;
+    if (config.testLane === true) {
+      let waitFailed = false;
+      try {
+        lane = await takeTestLane({
+          kind: 'tests', stateDir: config.stateDir, holder: `${name}/${ticket} tests of iteration ${iteration}`, signal,
+          onWait: async (holder) => {
+            try {
+              await this.#store.jobs.appendEvent(name, ticket, { ts: now(), iteration, type: 'tests_waiting', run, holder });
+            } catch (error) {
+              waitFailed = true;
+              throw error;
+            }
+          },
+        });
+        if (lane === undefined) {
+          return { aborted: true };
+        }
+      } catch (error) {
+        if (signal.aborted) {
+          return { aborted: true };
+        }
+        if (waitFailed) {
+          throw error;
+        }
+        // The lane is a speed measure: without a usable flock the run goes on as before it.
+        await this.#store.jobs.appendEvent(name, ticket, { ts: now(), iteration, type: 'tests_lane_skipped', run, reason: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    const granted = Date.now();
+    try {
+      await this.#store.jobs.appendEvent(name, ticket, { ts: new Date(granted).toISOString(), iteration, type: 'tests_started', run, command });
+      return await runTestCommand({ command, cwd: job.worktree!, hidden, timeoutMs: config.testTimeoutMs ?? DEFAULT_TEST_TIMEOUT_MS, since: granted, signal });
+    } finally {
+      await lane?.release();
+    }
   }
 
   // The end of a test run. A cancelled one (abort, stop(); its result is aborted only then) leaves no

@@ -5,10 +5,13 @@
 // that keeps moving, a cancelled run, no Git hook, and the worktree gone every time. Then the merge
 // through Execution with the fake Git host: a pass merges the commit it tested; a failure is
 // mr_check_failed and nothing is merged; a second merge during a check is refused; stop() and
-// sf reset cancel a check (runner_stopping); without a test command the merge is as before.
+// sf reset cancel a check (runner_stopping); without a test command the merge is as before. With the
+// test lane (SF-348): a check waits for it held outside and holds it across both rounds, never waits
+// when it ends before its run, a cancel during the wait takes nothing, a lane that cannot be taken is
+// skipped; sf mr merge with testLane writes its waiting and skipped events to the job.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { chmod, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { type ChildProcess, execFileSync, spawn, spawnSync } from 'node:child_process';
+import { chmod, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
 import type { Config } from '../src/config.js';
@@ -17,9 +20,10 @@ import { Execution } from '../src/execution.js';
 import { GIT_KILL_AFTER_MS } from '../src/git.js';
 import { statusOf } from '../src/http.js';
 import type { Job } from '../src/jobs.js';
-import { checkMerge, type MergeCheck, MERGE_CHECK_PREFIX, type MergeCheckOptions } from '../src/merge-check.js';
+import { checkMerge, type MergeCheck, type MergeCheckLane, MERGE_CHECK_PREFIX, type MergeCheckOptions } from '../src/merge-check.js';
 import { resolveWorkspace, saveRegistry } from '../src/registry.js';
 import { runnerLauncher } from '../src/runner.js';
+import { type TestLane, takeTestLane } from '../src/test-lane.js';
 import { startFakeForge, type FakeForge } from './support/fake-forge.js';
 import { bwrapLog, type Env, FAKE, fakeBwrapBin, git, newEnv, newRepo, processEnv, temp } from './support/harness.js';
 
@@ -408,6 +412,176 @@ test('a fetch that fails is refused with its reason, the check failed without a 
   assert.deepEqual(refusalOf(check), { code: 'branch_missing', message: 'The branch no-such-branch is not on origin; nothing was merged.' });
 });
 
+// SF-348: the machine-wide test lane (src/test-lane.ts) in the world's state directory; each case
+// skips where flock --no-fork is not supported (util-linux before 2.38).
+const LANE_SKIP = spawnSync('flock', ['--no-fork', '--nonblock', '/dev/null', 'true']).status === 0 ? false : 'flock --no-fork is not supported (util-linux before 2.38)';
+const laneFile = (w: World): string => join(w.env.state, 'test-lane.lock');
+
+// Holds the test lane as the coordinator's scripts do (`flock <file> <cmd>`), with "coordinator
+// script" as its holder line, until release ends it.
+async function holdLane(file: string): Promise<{ child: ChildProcess; release: () => Promise<void> }> {
+  const child = spawn('flock', [file, '/bin/sh', '-c', `printf 'coordinator script\\n' > "$0"; echo held; exec cat >/dev/null`, file], { stdio: ['pipe', 'pipe', 'inherit'] });
+  await new Promise<void>((resolve, reject) => {
+    child.stdout!.once('data', () => resolve());
+    child.once('error', reject);
+  });
+  const exited = new Promise<void>((resolve) => child.once('close', () => resolve()));
+  return { child, release: async () => {
+    child.stdin!.end();
+    await exited;
+  } };
+}
+
+// Whether something holds the file's flock lock now.
+function laneHeld(file: string): boolean {
+  try {
+    execFileSync('flock', ['--nonblock', file, 'true']);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+// A check's lane in the world's state directory, whose waits and skips land in told and skipped.
+function laneOf(w: World, told: string[], skipped: string[], env?: NodeJS.ProcessEnv): MergeCheckLane {
+  return {
+    stateDir: w.env.state, holder: 'app/T-1 merge check', onWait: (holder) => void told.push(holder), onSkip: (reason) => void skipped.push(reason), ...(env !== undefined ? { env } : {}),
+  };
+}
+
+// A world whose state directory exists, for the lane's files.
+async function laneWorld(name: string, branchReadme?: string): Promise<World> {
+  const w = await world(name, branchReadme);
+  await mkdir(w.env.state, { recursive: true });
+  return w;
+}
+
+test('a check with the lane waits for it, held outside, tells the holder once, and runs once it is let go; the wait does not count toward the time limit', { skip: LANE_SKIP }, async () => {
+  const w = await laneWorld('mc-lane-wait');
+  const held = await holdLane(laneFile(w));
+  const marker = join(temp, 'mc-lane-wait-ran');
+  const told: string[] = [];
+  const skipped: string[] = [];
+  try {
+    const checking = checkMerge(options(w, `touch '${marker}'`, { timeoutMs: 2000, lane: laneOf(w, told, skipped) }));
+    await until(async () => told.length > 0, 'the wait');
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+    assert.equal(await readFile(marker, 'utf8').catch(() => 'none'), 'none');
+    await held.release();
+    const check = await checking;
+    assert.equal(refusalOf(check), undefined);
+    assert.deepEqual(check.runs.map((run) => run.outcome), ['passed']);
+    assert.equal(await readFile(marker, 'utf8'), '');
+    assert.deepEqual([told, skipped], [['coordinator script'], []]);
+    assert.equal(laneHeld(laneFile(w)), false);
+    assert.deepEqual(await leftovers(w), []);
+  } finally {
+    await held.release();
+  }
+});
+
+test('a check with the lane holds it across its two rounds: a tests taker started during the first run gets it only after the check ended', { skip: LANE_SKIP }, async () => {
+  const w = await laneWorld('mc-lane-rounds');
+  const log = join(temp, 'mc-lane-rounds-runs');
+  const told: string[] = [];
+  const skipped: string[] = [];
+  let calls = 0;
+  let heldInRoundTwo: boolean | undefined;
+  const checking = checkMerge(options(w, `echo run >> '${log}'; sleep 1`, {
+    lane: laneOf(w, told, skipped),
+    hidden: async () => {
+      calls += 1;
+      if (calls === 1) {
+        w.moveBase('moved.txt', 'once\n');
+      } else {
+        heldInRoundTwo = laneHeld(laneFile(w));
+      }
+      return [];
+    },
+  }));
+  await until(async () => (await readFile(log, 'utf8').catch(() => '')) !== '', 'the first run');
+  let checkEnded = false;
+  let grantedAfterEnd: boolean | undefined;
+  const takerTold: string[] = [];
+  const taking = takeTestLane({ kind: 'tests', stateDir: w.env.state, holder: 'tests taker', signal: new AbortController().signal, onWait: (holder) => void takerTold.push(holder), pollMs: 100 })
+    .then((lane): TestLane | undefined => {
+      grantedAfterEnd = checkEnded;
+      return lane;
+    });
+  const check = await checking;
+  checkEnded = true;
+  const lane = await taking;
+  try {
+    assert.equal(refusalOf(check), undefined);
+    assert.deepEqual(check.runs.map((run) => run.outcome), ['passed', 'passed']);
+    assert.equal(heldInRoundTwo, true);
+    assert.equal(grantedAfterEnd, true);
+    assert.equal(takerTold.length, 1);
+    assert.match(takerTold[0]!, /^app\/T-1 merge check \(pid \d+\) since /u);
+    assert.deepEqual([told, skipped], [[], []]);
+  } finally {
+    await lane?.release();
+  }
+});
+
+test('a check with the lane held outside that ends before its run never waits: a sandbox that cannot be built, then a conflict', { skip: LANE_SKIP }, async () => {
+  const w = await laneWorld('mc-lane-before', 'branch\n');
+  const held = await holdLane(laneFile(w));
+  const told: string[] = [];
+  const skipped: string[] = [];
+  try {
+    const denied = await checkMerge(options(w, 'exit 0', { lane: laneOf(w, told, skipped), hidden: async () => Promise.reject(new Error('the registry cannot be read')) }));
+    assert.deepEqual([denied.outcome, denied.runs.map((run) => run.outcome)], ['failed', ['failed']]);
+    w.moveBase('README.md', 'base\n');
+    const conflict = await checkMerge(options(w, 'exit 0', { lane: laneOf(w, told, skipped) }));
+    assert.deepEqual([conflict.outcome, conflict.runs.map((run) => run.outcome)], ['conflict', ['conflict']]);
+    assert.deepEqual([told, skipped], [[], []]);
+    assert.equal(await readFile(laneFile(w), 'utf8'), 'coordinator script\n');
+    assert.deepEqual(await leftovers(w), []);
+  } finally {
+    await held.release();
+  }
+});
+
+test('a check cancelled while it waits for the lane: aborted, runner_stopping, no run of the command, no worktree left, the lane still with its holder', { skip: LANE_SKIP }, async () => {
+  const w = await laneWorld('mc-lane-abort');
+  const held = await holdLane(laneFile(w));
+  const marker = join(temp, 'mc-lane-abort-ran');
+  const controller = new AbortController();
+  const told: string[] = [];
+  const skipped: string[] = [];
+  try {
+    const checking = checkMerge(options(w, `touch '${marker}'`, { signal: controller.signal, lane: laneOf(w, told, skipped) }));
+    await until(async () => told.length > 0, 'the wait');
+    controller.abort();
+    const check = await checking;
+    assert.deepEqual([check.outcome, check.runs.map((run) => run.outcome)], ['aborted', ['aborted']]);
+    assert.deepEqual(refusalOf(check), { code: 'runner_stopping', message: 'The merge check was cancelled; nothing was merged.' });
+    assert.equal(await readFile(marker, 'utf8').catch(() => 'none'), 'none');
+    assert.deepEqual(await leftovers(w), []);
+    assert.equal(laneHeld(laneFile(w)), true);
+    assert.equal(await readFile(laneFile(w), 'utf8'), 'coordinator script\n');
+    assert.equal(held.child.exitCode, null);
+  } finally {
+    await held.release();
+  }
+});
+
+test('a check whose lane cannot be taken (a flock that exits 1) runs without it and passes; onSkip is told once why', { skip: LANE_SKIP }, async () => {
+  const w = await laneWorld('mc-lane-skip');
+  const flockBin = join(temp, 'mc-lane-skip-bin');
+  await mkdir(flockBin, { recursive: true });
+  await writeFile(join(flockBin, 'flock'), '#!/bin/sh\nexit 1\n');
+  await chmod(join(flockBin, 'flock'), 0o755);
+  const told: string[] = [];
+  const skipped: string[] = [];
+  const env = { ...process.env, PATH: `${flockBin}${delimiter}${process.env.PATH ?? ''}` };
+  const check = await checkMerge(options(w, 'exit 0', { lane: laneOf(w, told, skipped, env) }));
+  assert.equal(refusalOf(check), undefined);
+  assert.deepEqual(check.runs.map((run) => run.outcome), ['passed']);
+  assert.deepEqual([told, skipped], [[], ['the test lane could not be taken: flock exited with 1 on <state dir>/test-lane-merge-check.lock']]);
+});
+
 // The merge through Execution: a pushed job with an open pull request on the fake GitHub, its
 // checkout's origin git@github.com:acme/app.git reached through a core.sshCommand that serves the
 // bare repository.
@@ -417,7 +591,7 @@ interface MergeWorld extends World {
   job: Job;
 }
 
-async function mergeWorld(name: string, command: string | undefined): Promise<MergeWorld> {
+async function mergeWorld(name: string, command: string | undefined, settings: Partial<Config> = {}): Promise<MergeWorld> {
   const w = await world(name);
   await sshOrigin(w, name);
   await saveRegistry({ workspaces: { app: { read_checkout: w.repo, work_checkout: w.repo, ...(command !== undefined ? { test_command: command } : {}) } } }, w.env.config);
@@ -433,7 +607,7 @@ async function mergeWorld(name: string, command: string | undefined): Promise<Me
     review: false, reviewModel: undefined, reviewMaxTurns: 60, simplify: false, taskCheckMaxTurns: 30, taskCheckAuto: false, taskCheckParallel: 1, rulesMaxBytes: 49152,
     gate: { on: false, reason: 'SF_GATE=off' }, codexModel: undefined, gateMaxRounds: 3, gateMaxTokens: 5_000_000, gateTimeoutMs: 900_000, gateLevel: 'auto', gateFullPaths: [],
     forge: { githubToken: 'github_pat_TEST', githubApi: fake.url, gitlabToken: undefined, gitlabUrl: undefined }, handoff: 'off', smokeProbeAllow: undefined,
-    testTimeoutMs: 60_000,
+    testTimeoutMs: 60_000, ...settings,
   };
   const execution = new Execution(config, (workspace) => resolveWorkspace(workspace, w.env.config), () => {}, '', { launch: runnerLauncher(processEnv(w.env)) });
   const job: Job = {
@@ -489,6 +663,8 @@ test('sf mr merge after a passing check merges the commit it tested, with one me
     const state = (flag: string): number => argv.findIndex((arg, index) => arg === flag && argv[index + 1] === w.env.state);
     assert.ok(state('--tmpfs') >= 0 && state('--tmpfs') < argv.indexOf('--bind') && state('--remount-ro') > argv.indexOf('--bind'), JSON.stringify(argv));
     assert.ok(!argv.includes(join(w.env.state, 'jobs')), JSON.stringify(argv));
+    // A Config without testLane runs without the lane (SF-348): no lane file is made.
+    await assert.rejects(stat(join(w.env.state, 'test-lane.lock')), { code: 'ENOENT' });
   } finally {
     await w.fake.close();
   }
@@ -608,6 +784,55 @@ test('without a test command sf mr merge merges as before: no check, no event, n
     assert.deepEqual(await checkedEvents(w), []);
     assert.equal(await readFile(join(w.env.home, 'fake-bwrap.log'), 'utf8').catch(() => 'none'), 'none');
   } finally {
+    await w.fake.close();
+  }
+});
+
+// The job's events of a type.
+async function eventsOf(w: MergeWorld, type: string): Promise<Array<Record<string, unknown>>> {
+  const text = await readFile(w.execution.jobs.eventsPath('app', 'T-1'), 'utf8').catch(() => '');
+  return text.trim().split('\n').filter((line) => line !== '').map((line) => JSON.parse(line)).filter((event) => event.type === type);
+}
+
+test('sf mr merge with testLane and the lane held outside writes one merge_check_waiting event, then merges after the release with one merge_checked event', { skip: LANE_SKIP }, async () => {
+  const w = await mergeWorld('mc-merge-lane', 'test -f feature.txt', { testLane: true });
+  const held = await holdLane(laneFile(w));
+  try {
+    const merging = w.execution.mergeMergeRequest('app', 'T-1');
+    await until(async () => (await eventsOf(w, 'merge_check_waiting')).length > 0, 'the merge_check_waiting event');
+    assert.deepEqual(puts(w), []);
+    await held.release();
+    const merged = await merging;
+    assert.equal(merged.mr.state, 'merged');
+    assert.deepEqual((await eventsOf(w, 'merge_check_waiting')).map((event) => [event.iteration, event.holder]), [[2, 'coordinator script']]);
+    assert.deepEqual((await checkedEvents(w)).map((event) => event.outcome), ['passed']);
+    assert.deepEqual(await eventsOf(w, 'merge_check_lane_skipped'), []);
+    assert.equal(laneHeld(laneFile(w)), false);
+  } finally {
+    await held.release();
+    await w.fake.close();
+  }
+});
+
+test('sf mr merge with testLane whose lane cannot be taken (a flock that exits 1) merges without it, with one merge_check_lane_skipped event', { skip: LANE_SKIP }, async () => {
+  const w = await mergeWorld('mc-merge-lane-skip', 'test -f feature.txt', { testLane: true });
+  const flockBin = join(temp, 'mc-merge-lane-skip-bin');
+  await mkdir(flockBin, { recursive: true });
+  await writeFile(join(flockBin, 'flock'), '#!/bin/sh\nexit 1\n');
+  await chmod(join(flockBin, 'flock'), 0o755);
+  // MergeChecks gives the lane no env: takeTestLane reads this process's PATH.
+  const path = process.env.PATH;
+  process.env.PATH = `${flockBin}${delimiter}${path ?? ''}`;
+  try {
+    const merged = await w.execution.mergeMergeRequest('app', 'T-1');
+    assert.equal(merged.mr.state, 'merged');
+    assert.deepEqual((await eventsOf(w, 'merge_check_lane_skipped')).map((event) => [event.iteration, event.reason]), [
+      [2, 'the test lane could not be taken: flock exited with 1 on <state dir>/test-lane-merge-check.lock'],
+    ]);
+    assert.deepEqual(await eventsOf(w, 'merge_check_waiting'), []);
+    assert.deepEqual((await checkedEvents(w)).map((event) => event.outcome), ['passed']);
+  } finally {
+    process.env.PATH = path;
     await w.fake.close();
   }
 });

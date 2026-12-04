@@ -105,9 +105,14 @@ export interface Config {
   gateMaxTokens: number;
   // How long one gate run may take (SF_GATE_TIMEOUT_MS).
   gateTimeoutMs: number;
-  // How long one run of a workspace's test command may take (SF_TEST_TIMEOUT_MS); loadConfig
-  // always sets it, a Config made by hand may leave it to DEFAULT_TEST_TIMEOUT_MS.
+  // How long one run of a workspace's test command may take from the test lane's grant on (the
+  // wait for it does not count) (SF_TEST_TIMEOUT_MS); loadConfig always sets it, a Config made by
+  // hand may leave it to DEFAULT_TEST_TIMEOUT_MS.
   testTimeoutMs?: number;
+  // The machine-wide test lane (SF_TEST_LANE, src/test-lane.ts): MR preparation's test runs and the
+  // merge checks take turns, a waiting merge check first. loadConfig always sets it; a Config
+  // without it (the tests' literals) runs without the lane.
+  testLane?: boolean;
   // How long one run of a workspace's e2e command may take from the e2e lock's grant on
   // (SF_E2E_TIMEOUT_MS); loadConfig always sets it, a Config made by hand may leave it to
   // DEFAULT_E2E_TIMEOUT_MS.
@@ -534,6 +539,15 @@ export function taskCheckFollowUpSetting(env: NodeJS.ProcessEnv = process.env): 
   return mode === 'on';
 }
 
+// SF_TEST_LANE: on (the default, also empty) or off.
+export function testLaneSetting(env: NodeJS.ProcessEnv = process.env): boolean {
+  const mode = env.SF_TEST_LANE || 'on';
+  if (mode !== 'on' && mode !== 'off') {
+    throw new FactoryError('invalid_config', `SF_TEST_LANE must be on or off, got "${mode}".`);
+  }
+  return mode === 'on';
+}
+
 // SF_TEST_TIMEOUT_MS: 30 minutes by default, at most 4 hours.
 export const DEFAULT_TEST_TIMEOUT_MS = 30 * 60_000;
 export const MAX_TEST_TIMEOUT_MS = 4 * 60 * 60_000;
@@ -611,6 +625,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     gateMaxTokens: positiveInteger(env, 'SF_GATE_MAX_TOKENS', 5_000_000, 1_000_000_000),
     gateTimeoutMs: positiveInteger(env, 'SF_GATE_TIMEOUT_MS', 900_000, 86_400_000),
     testTimeoutMs: positiveInteger(env, 'SF_TEST_TIMEOUT_MS', DEFAULT_TEST_TIMEOUT_MS, MAX_TEST_TIMEOUT_MS),
+    testLane: testLaneSetting(env),
     e2eTimeoutMs: positiveInteger(env, 'SF_E2E_TIMEOUT_MS', DEFAULT_E2E_TIMEOUT_MS, MAX_E2E_TIMEOUT_MS),
     gateLevel: gateLevelSetting(env),
     gateFullPaths: gateFullPaths(env),

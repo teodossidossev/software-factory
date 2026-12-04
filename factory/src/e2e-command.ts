@@ -1,7 +1,9 @@
 // The workspace's e2e command: run by the factory itself, once per call, on the reviewed worktree,
 // in the test command's bubblewrap sandbox (src/test-command.ts: the file system read-only but the
 // worktree and a private /tmp, the job's path denials and /run hidden, the network namespace of its
-// own, the same environment, timeout, abort and watched paths) with three additions. The sandbox
+// own, the same environment, timeout, abort and watched paths; the timeout counts from the call or
+// a start the caller gives, the port probes, the run directory's setup and the sandbox's
+// preparation included) with three additions. The sandbox
 // reaches only the host ports it is given: the factory, never job code, starts a forwarder inside
 // (src/e2e-forward.ts) that listens on 127.0.0.1:<port> and [::1]:<port> and pipes each connection to
 // a Unix socket of the run's own directory, behind which the runner's bridge connects only to the
@@ -50,9 +52,16 @@ export interface E2eRun {
   ports: readonly number[];
   changed: readonly string[];
   baseCommit: string;
+  // How long the run may take from since on, by the clock (sleep of the machine included): the
+  // port probes, the run directory's setup and the sandbox's preparation count, and a run whose
+  // time is up before its sandbox starts is timed out without starting it.
   timeoutMs: number;
   signal: AbortSignal;
+  // The clock of the record's times and of the limit, in ms (default: Date.now).
   now?: () => number;
+  // When the record and the limit start, in ms of the clock (default: this call); the e2e step
+  // gives the e2e lock's grant.
+  since?: number;
   env?: NodeJS.ProcessEnv;
   // Where the run directory is made (default: os.tmpdir()).
   tmp?: string;
@@ -336,10 +345,15 @@ class Bridges {
 }
 
 // The first port (in order) on which nothing answers, or undefined when all do (or the signal
-// aborted: the caller checks it).
-async function silentPort(ports: readonly number[], signal: AbortSignal): Promise<number | undefined> {
+// aborted, or the run's time, left in ms, ran out: the caller checks both). Each probe waits at most
+// E2E_PORT_PROBE_MS, and no longer than the time left.
+async function silentPort(ports: readonly number[], signal: AbortSignal, left: () => number = () => E2E_PORT_PROBE_MS): Promise<number | undefined> {
   for (const port of ports) {
-    if (!(await portAnswers(port, E2E_PORT_PROBE_MS, signal))) {
+    const ms = Math.min(E2E_PORT_PROBE_MS, left());
+    if (ms <= 0) {
+      return undefined;
+    }
+    if (!(await portAnswers(port, ms, signal))) {
       return port;
     }
   }
@@ -357,24 +371,37 @@ const errorText =(error: unknown): string => (error as NodeJS.ErrnoException).co
 
 // Runs the e2e command once. Never throws: a port that does not answer, a run directory that cannot
 // be made and everything runTestCommand calls unavailable is unavailable; exit 0 passed; any other
-// exit or the timeout failed, unless a port stopped answering during it. The controller's abort
-// returns aborted.
+// exit or the timeout failed, unless a port stopped answering during it; the timeout counts from
+// since (default: this call) on, and a run out of time before its sandbox starts failed and timed
+// out without it. The controller's abort returns aborted.
 export async function runE2eCommand(run: E2eRun): Promise<E2eResult> {
   const clock = run.now ?? Date.now;
-  const startedAt = new Date(clock());
+  const startedAt = new Date(run.since ?? clock());
+  const deadline = startedAt.getTime() + run.timeoutMs;
   const ports = [...new Set(run.ports)];
-  const unavailable = (reason: string): E2eResult => {
-    const ended = new Date(clock());
+  // A record without a command's exit, from since to now.
+  const ended = (fields: Pick<E2eRecord, 'timed_out' | 'outcome'> & { reason?: string }): E2eResult => {
+    const at = new Date(clock());
     return {
       aborted: false,
       record: {
-        command: run.command, started_at: startedAt.toISOString(), ended_at: ended.toISOString(), duration_ms: ended.getTime() - startedAt.getTime(),
-        exit_code: null, timed_out: false, outcome: 'unavailable', reason, output: '', output_truncated: false, ports, failed_tests: [],
+        command: run.command, started_at: startedAt.toISOString(), ended_at: at.toISOString(), duration_ms: at.getTime() - startedAt.getTime(),
+        exit_code: null, ...fields, output: '', output_truncated: false, ports, failed_tests: [],
       },
     };
   };
+  const ends: RunEnds = {
+    startedAt,
+    left: () => deadline - clock(),
+    unavailable: (reason) => ended({ timed_out: false, outcome: 'unavailable', reason }),
+    timedOut: () => ended({ timed_out: true, outcome: 'failed' }),
+  };
+  const { unavailable } = ends;
   if (run.signal.aborted) {
     return { aborted: true };
+  }
+  if (ends.left() <= 0) {
+    return ends.timedOut();
   }
   const invalid = ports.find((port) => !Number.isInteger(port) || port < 1 || port > 65535);
   if (invalid !== undefined) {
@@ -383,9 +410,13 @@ export async function runE2eCommand(run: E2eRun): Promise<E2eResult> {
   if (run.changed.some((path) => /[\n\0]/u.test(path))) {
     return unavailable('a changed path holds a line break or a NUL, which E2E_CHANGED_FILES cannot hold');
   }
-  const silent = await silentPort(ports, run.signal);
+  const silent = await silentPort(ports, run.signal, ends.left);
   if (run.signal.aborted) {
     return { aborted: true };
+  }
+  // Before the silent port: a probe the limit cut short says nothing about its port.
+  if (ends.left() <= 0) {
+    return ends.timedOut();
   }
   if (silent !== undefined) {
     return unavailable(`nothing answers on 127.0.0.1:${silent}`);
@@ -399,7 +430,7 @@ export async function runE2eCommand(run: E2eRun): Promise<E2eResult> {
   const bridges = new Bridges();
   try {
     // By its real path: the sandbox mounts it there, and the sockets' paths are measured there.
-    return await inRunDirectory(run, await realpath(made), ports, bridges, unavailable);
+    return await inRunDirectory(run, await realpath(made), ports, bridges, ends);
   } catch (error) {
     return unavailable(`the e2e run could not be prepared (${errorText(error)})`);
   } finally {
@@ -408,9 +439,22 @@ export async function runE2eCommand(run: E2eRun): Promise<E2eResult> {
   }
 }
 
-// The run with its directory made: the changed paths, the forwarder and the bridges, the command,
-// then the ports again after a failure.
-async function inRunDirectory(run: E2eRun, dir: string, ports: number[], bridges: Bridges, unavailable: (reason: string) => E2eResult): Promise<E2eResult> {
+// How runE2eCommand's run ends short of its command's exit, and its limit: its start (since), the
+// ms left before the deadline (startedAt plus timeoutMs, by the run's clock), a run that could not
+// happen (unavailable, with its reason) and one out of time before its sandbox started (timed out).
+interface RunEnds {
+  startedAt: Date;
+  left: () => number;
+  unavailable: (reason: string) => E2eResult;
+  timedOut: () => E2eResult;
+}
+
+// The run with its directory made: the changed paths, the forwarder and the bridges, the command
+// under the same limit from the same start (runTestCommand: none left once its sandbox is
+// prepared, timed out without starting it), then the ports again after a failure. The record
+// starts at since, so a timeout names the whole limit.
+async function inRunDirectory(run: E2eRun, dir: string, ports: number[], bridges: Bridges, ends: RunEnds): Promise<E2eResult> {
+  const { unavailable } = ends;
   await chmod(dir, 0o700);
   if (ports.some((port) => Buffer.byteLength(socketPath(dir, port)) > MAX_SOCKET_PATH_BYTES)) {
     return unavailable(`the run directory's socket paths are longer than ${MAX_SOCKET_PATH_BYTES} bytes; set a shorter temporary directory`);
@@ -426,9 +470,11 @@ async function inRunDirectory(run: E2eRun, dir: string, ports: number[], bridges
     wrapper = [process.execPath, forwarder, dir, ...ports.map(String), '--'];
   }
   const failed = new FailedTests();
+  // The same limit from the same start: runTestCommand checks it once its sandbox is prepared.
   const result = await runTestCommand({
-    command: run.command, cwd: run.cwd, hidden: run.hidden, timeoutMs: run.timeoutMs, signal: run.signal, ...(run.now !== undefined ? { now: run.now } : {}),
-    ...(run.env !== undefined ? { env: run.env } : {}), mounts: ['--ro-bind', dir, dir], ...(wrapper !== undefined ? { wrapper } : {}),
+    command: run.command, cwd: run.cwd, hidden: run.hidden, timeoutMs: run.timeoutMs, since: ends.startedAt.getTime(), signal: run.signal,
+    ...(run.now !== undefined ? { now: run.now } : {}), ...(run.env !== undefined ? { env: run.env } : {}), mounts: ['--ro-bind', dir, dir],
+    ...(wrapper !== undefined ? { wrapper } : {}),
     extraEnv: { E2E_CHANGED_FILES: changedFiles, E2E_BASE_COMMIT: run.baseCommit }, onOutput: (chunk, stream) => failed.push(chunk, stream),
   });
   if (result.aborted) {

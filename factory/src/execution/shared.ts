@@ -12,7 +12,7 @@ import type { REVIEWER } from '../review.js';
 import type { Launch } from '../runner.js';
 import type { ImplementerSession } from '../session.js';
 import type { Retired } from './dto.js';
-import type { TESTS_RUNNER } from './events.js';
+import type { E2E_RUNNER, TESTS_RUNNER } from './events.js';
 
 export const MAX_REPORT_BYTES = 64 * 1024;
 
@@ -62,10 +62,11 @@ export interface Live {
 
 // A review in progress, one at a time per job: a review round (src/round.ts: the Claude review and
 // the gate of a joint round together, reviewer then Claude's, or the one of them that runs), the
-// simplification pass, or the run of the workspace's test command (tests); the iteration it
-// reviews and what cancels it (one controller for both sessions of a round).
+// simplification pass, the run of the workspace's test command (tests), or the e2e step's wait for
+// the e2e lock and run of its e2e command (e2e); the iteration it reviews and what cancels it (one
+// controller for both sessions of a round).
 export interface RunningReview {
-  reviewer: typeof REVIEWER | typeof GATE_REVIEWER | typeof SIMPLIFIER | typeof TESTS_RUNNER;
+  reviewer: typeof REVIEWER | typeof GATE_REVIEWER | typeof SIMPLIFIER | typeof TESTS_RUNNER | typeof E2E_RUNNER;
   iteration: number;
   controller: AbortController;
 }
@@ -99,7 +100,8 @@ export interface FixOptions {
   // The Fix of the user's Must fix on a resuming settle: written even at SF_MAX_ITERATIONS (the
   // limit stops the factory's own rounds), counted in fixes, recorded in the history as the user's.
   byUser?: boolean;
-  // The Tests Fix, from preparing_mr: no checkFix, the transition's action is tests, written
-  // even at SF_MAX_ITERATIONS, and fixes is not counted (TEST_FIX_ROUNDS bounds it).
+  // The Tests Fix or the E2E Fix, from preparing_mr: no checkFix, the transition's action is tests,
+  // written even at SF_MAX_ITERATIONS, and fixes is not counted (TEST_FIX_ROUNDS bounds the Tests
+  // Fix, E2E_FIX_ROUNDS the E2E Fix).
   fromTests?: boolean;
 }

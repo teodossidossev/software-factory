@@ -13,7 +13,10 @@
 // user's other workspaces; absent: false) and an optional `product` (src/rules.ts processProblem:
 // the Implementer's MR text is refused as well when it tells how the change was made; set by
 // editing the file; absent: false) and an optional `test_command` (src/test-command.ts: the
-// factory runs it in a sandbox before a job is ready; absent: no run) and an optional `notify`
+// factory runs it in a sandbox before a job is ready; absent: no run) and an optional `e2e_command`
+// (src/e2e-command.ts: run as the test command, after it, one run at a time on the machine; absent:
+// no e2e run) with an optional `e2e_ports` (1 to 8 distinct host ports from 1024 to 65535 the e2e
+// sandbox may reach; only with e2e_command; absent: none) and an optional `notify`
 // (full, brief or off: how much its notifications tell; absent: full) and an optional `auto_queue`
 // (src/queue.ts addByItself: a Task whose plan is ready joins the run queue by itself; absent: false)
 // and an optional `auto_planner` (New ticket on the dashboard with the owner Claude Code starts the
@@ -43,6 +46,15 @@ const testCommand = z
   .min(1)
   .max(MAX_TEST_COMMAND_CHARS)
   .refine((value) => !value.includes('\0'), 'must be a command without NUL');
+
+// The host ports the e2e command's sandbox reaches: 1 to MAX_E2E_PORTS distinct ports from 1024 to
+// 65535 (the listener inside the sandbox has no privileges).
+export const MAX_E2E_PORTS = 8;
+const e2ePorts = z
+  .array(z.number().int().min(1024).max(65535))
+  .min(1)
+  .max(MAX_E2E_PORTS)
+  .refine((ports) => new Set(ports).size === ports.length, 'must be distinct ports');
 
 const absolutePath = z
   .string()
@@ -180,11 +192,13 @@ const registrySchema = z.strictObject({
       guard: z.boolean().optional(),
       product: z.boolean().optional(),
       test_command: testCommand.optional(),
+      e2e_command: testCommand.optional(),
+      e2e_ports: e2ePorts.optional(),
       auto_queue: z.boolean().optional(),
       auto_planner: z.boolean().optional(),
       last_review_skill: absolutePath.optional(),
       issue_import: issueImportSchema.optional(),
-    }),
+    }).refine((entry) => entry.e2e_ports === undefined || entry.e2e_command !== undefined, { message: 'e2e_ports needs e2e_command', path: ['e2e_ports'] }),
   ),
   digest: digestSettingsSchema.optional(),
   explain: explainSettingsSchema.optional(),
@@ -315,8 +329,8 @@ export async function setWorkspaceAutoPlanner(name: string, on: boolean, dir = c
 
 // What the Setup's Edit replaces; "" removes description, app and label, 'default' the handoff
 // key, 'auto' the color key, and digest with both false the digest key; an absent label keeps the
-// label. work_checkout, rules_skip, guard, product, test_command, notify, auto_queue, auto_planner,
-// last_review_skill and issue_import stay as they are.
+// label. work_checkout, rules_skip, guard, product, test_command, e2e_command, e2e_ports, notify,
+// auto_queue, auto_planner, last_review_skill and issue_import stay as they are.
 export interface WorkspaceEdit {
   read_checkout: string;
   description: string;
@@ -387,6 +401,10 @@ export interface Workspace {
   product?: boolean;
   // The workspace's test_command; absent: no test run before a job is ready.
   testCommand?: string;
+  // The workspace's e2e_command; absent: no e2e run before a job is ready.
+  e2eCommand?: string;
+  // The workspace's e2e_ports: the host ports its e2e sandbox reaches; absent: none.
+  e2ePorts?: number[];
   // "auto_queue": true in workspaces.json; absent otherwise.
   autoQueue?: boolean;
   // "auto_planner": true in workspaces.json; absent otherwise.
@@ -470,6 +488,8 @@ export async function resolveWorkspace(name: string, dir = configDir()): Promise
       ...(entry.guard === true ? { guard: true } : {}),
       ...(entry.product === true ? { product: true } : {}),
       ...(entry.test_command !== undefined ? { testCommand: entry.test_command } : {}),
+      ...(entry.e2e_command !== undefined ? { e2eCommand: entry.e2e_command } : {}),
+      ...(entry.e2e_ports !== undefined ? { e2ePorts: [...entry.e2e_ports] } : {}),
       ...(entry.auto_queue === true ? { autoQueue: true } : {}),
       ...(entry.auto_planner === true ? { autoPlanner: true } : {}),
       ...(entry.last_review_skill !== undefined ? { lastReviewSkill: entry.last_review_skill } : {}),

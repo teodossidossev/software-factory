@@ -2,7 +2,7 @@
 // iterations/NNN/{report.md,patch.diff,meta.json,review.json,gate.json,gate-level.json,gate-override.json,simplify.json,last-review.json} (plus the
 // gate's schema and output files, and tree), ledger.json (the findings ledger) from the first Fix section on, task.md
 // (the Task file as the Implementer was last given it), from MR preparation on mr.md (and mr-factory.md once the user
-// edited it), tests-<N>.json (a run of the workspace's test command on iteration N), planner-suggestion.json (the
+// edited it), tests-<N>.json (a run of the workspace's test command on iteration N), e2e-<N>.json (a run of its e2e command), planner-suggestion.json (the
 // planner's pending note while the job waits for the user, src/planner.ts), planner-send.json (while
 // a Send of that note runs), last-review-skill/ and last-review-skill.json (the last review's copy of its skill,
 // src/last-review.ts), and objects/. Strictly parsed;
@@ -84,7 +84,7 @@ export const LIMIT_RETRY_MS = 30 * 60_000;
 // order of the README's table.
 export const JOB_ACTIONS = [
   'create', 'launch', 'recover', 'repair_handover', 'publish', 'mr_turn_end', 'review_retry', 'go_on', 'verdict', 'prepare_mr',
-  // tests: the end of the run of the workspace's test command, a Tests Fix or a stop. mr_retry: the Retry's own stop when MR
+  // tests: the end of the run of the workspace's test command or of the e2e step's run of its e2e command, a Tests or E2E Fix or a stop. mr_retry: the Retry's own stop when MR
   // preparation fails again before it began (retryMr). move: the move of a part onto its base, and its stop.
   'tests', 'mr_retry', 'ready', 'move', 'hand_over', 'take_back', 'push', 'pushed_by_user', 'marked_done', 'abort', 'pause', 'resume', 'park',
   'limit_reset', 'fix', 'say', 'ask_for_changes', 'quick_fix',
@@ -124,8 +124,8 @@ export const JOB_TRANSITIONS: readonly JobTransition[] = Object.freeze([
   ...rows('go_on', ['needs_human'], ['awaiting_review']),
   ...rows('verdict', ['awaiting_review'], ['needs_human']),
   ...rows('prepare_mr', ['awaiting_review', 'needs_human'], ['preparing_mr']),
-  // The test step of MR preparation: a failure is a Tests Fix (working), the bound or a
-  // run that could not happen a stop; a pass goes on in preparing_mr.
+  // The test step and the e2e step of MR preparation: a failure is a Tests or E2E Fix (working), the
+  // bound or a run that could not happen a stop; a pass goes on in preparing_mr.
   ...rows('tests', ['preparing_mr'], ['working', 'needs_human']),
   ...rows('mr_retry', ['needs_human'], ['needs_human']),
   ...rows('ready', ['preparing_mr'], ['needs_human', 'ready_for_human_review', 'handed_over']),
@@ -550,6 +550,7 @@ export type EventRecord = { ts: string; iteration: number } & (
   // the user's Accept of it (accepted_failing), with the last lines of its output (tail).
   | { type: 'tests_started'; run: string; command: string }
   | { type: 'tests'; run: string; command: string; outcome: TestsOutcome; exit_code: number | null; timed_out: boolean; duration_ms: number; reason?: string; tail: string; tail_truncated?: true }
+  | import('./e2e-command.js').E2eEvent // the e2e step's: waiting for the host-wide lock, the run started, how it ended or its Accept
   // skills: what a job uses, once at its start (src/skills.ts); skill_missing: the Implementer's session listed no such skill (its slash command reached the model as plain text).
   | import('./skills.js').SkillsEvent | { type: 'skill_missing'; skill: string }
   | import('./quick-fix.js').QuickFixEvent // a quick fix asked, then quick (no review) or full (the review round)
@@ -982,24 +983,24 @@ export class JobStore {
     await writeFileAtomic(join(this.iterationDir(workspace, ticket, number), 'gate-level.json'), Buffer.from(`${JSON.stringify(gateLevelSchema.parse(record), null, 2)}\n`));
   }
 
-  // The run of the workspace's test command on an iteration: tests-<N>.json of the job
+  // The run of the workspace's test command (kind tests) or e2e command (kind e2e) on an iteration: <kind>-<N>.json of the job
   // directory, replaced by a later run of the same iteration (Retry) and by the user's Accept.
-  async writeTests(workspace: string, ticket: string, number: number, record: TestsRecord): Promise<void> {
-    await writeFileAtomic(join(this.dir(workspace, ticket), `tests-${number}.json`), Buffer.from(`${JSON.stringify(record, null, 2)}\n`));
+  async writeTests(workspace: string, ticket: string, number: number, record: TestsRecord, kind: 'tests' | 'e2e' = 'tests'): Promise<void> {
+    await writeFileAtomic(join(this.dir(workspace, ticket), `${kind}-${number}.json`), Buffer.from(`${JSON.stringify(record, null, 2)}\n`));
   }
 
-  // undefined when no run ended on the iteration.
-  async readTests(workspace: string, ticket: string, number: number): Promise<TestsRecord | undefined> {
-    const text = await readOrMissing(join(this.dir(workspace, ticket), `tests-${number}.json`));
-    return text === undefined ? undefined : (JSON.parse(text) as TestsRecord);
+  // undefined when no run of the kind ended on the iteration.
+  async readTests<T extends TestsRecord = TestsRecord>(workspace: string, ticket: string, number: number, kind: 'tests' | 'e2e' = 'tests'): Promise<T | undefined> {
+    const text = await readOrMissing(join(this.dir(workspace, ticket), `${kind}-${number}.json`));
+    return text === undefined ? undefined : (JSON.parse(text) as T);
   }
 
-  // The job's tests-<N>.json records whose outcome is failed (the bound of the Tests Fix
+  // The job's <kind>-<N>.json records whose outcome is failed (the bound of the Tests Fix or E2E Fix
   // rounds). A record that cannot be read or parsed counts as failed.
-  async failedTests(workspace: string, ticket: string): Promise<number> {
+  async failedTests(workspace: string, ticket: string, kind: 'tests' | 'e2e' = 'tests'): Promise<number> {
     let names: string[];
     try {
-      names = (await readdir(this.dir(workspace, ticket))).filter((name) => /^tests-\d+\.json$/.test(name));
+      names = (await readdir(this.dir(workspace, ticket))).filter((name) => new RegExp(`^${kind}-\\d+\\.json$`).test(name));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
         return 0;

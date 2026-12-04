@@ -7,8 +7,9 @@
 // (src/execution/reviews.ts) runs the sessions, keeps their records and acts on the outcome.
 import { GATE_REVIEWER } from './gate.js';
 import type { GateRecord, ReviewRecord } from './jobs.js';
-import { applyVerdict, type Applied, factoryKey, FACTORY_PROBLEMS, type FixItem, type LedgerEntry, roundProgress, type RoundProgress, SEVERITY_RANK as RANK } from './ledger.js';
+import { applyVerdict, type Applied, factoryKey, type FixItem, isFactoryProblem, type LedgerEntry, roundProgress, type RoundProgress, ruleKept, SEVERITY_RANK as RANK } from './ledger.js';
 import { decide, fixContent, jointFixContent, oneLine, REVIEWER, type ReviewItem, type Severity } from './review.js';
+import type { RuleChecks } from './rule-checks.js';
 import type { UsageLimit } from './usage-limit.js';
 
 // Where the gate stands in a round: the only reviewer (a job without the Claude review), joint
@@ -108,6 +109,9 @@ export interface RoundInput {
   maxTokens: number;
   // The changed lines the budget was built from, for its messages.
   lines: number | undefined;
+  // The iteration's rule checks (meta.json's rule_checks); absent when it has none or it could not
+  // be read: then no open rule entry is closed (ruleKept).
+  ruleChecks?: RuleChecks;
 }
 
 // The outcome of a round, and the items each reviewer's verdict dropped (they reopened an accepted
@@ -175,7 +179,7 @@ export function roundOutcome(input: RoundInput): RoundOutcome {
 // The gate as the job's only reviewer: its verdict decides; a fix counts for gate_fixes, and after
 // the gate's first fix for gate_stalled when the round made no progress, but never stops the job.
 function gateAlone(input: RoundInput, gate: Verdicted<GateRecord>, extra: ReviewItem[]): RoundOutcome {
-  const applied = applyVerdict({ ledger: input.ledger, items: gate.items, extra, reviewer: GATE_REVIEWER, iteration: input.iteration, decides: true });
+  const applied = applyVerdict({ ledger: input.ledger, items: gate.items, extra, reviewer: GATE_REVIEWER, iteration: input.iteration, decides: true, keep: ruleKept(input.ruleChecks, input.ledger) });
   const dropped = { gate: applied.dropped };
   return applied.kind === 'stop'
     ? { kind: 'stop', code: applied.code, message: applied.message, ledger: applied.ledger, dropped }
@@ -188,7 +192,7 @@ function gateAlone(input: RoundInput, gate: Verdicted<GateRecord>, extra: Review
 // the gate budget (a clean verdict ends in gate_budget), or failed (gateStop: a clean verdict
 // stops the job with it, a fix is the next Fix section and the gate runs again in the next round).
 function claudeAlone(input: RoundInput, review: Verdicted<ReviewRecord>, extra: ReviewItem[], gateStop: Stop | undefined): RoundOutcome {
-  const applied = applyVerdict({ ledger: input.ledger, items: review.items, extra, reviewer: REVIEWER, iteration: input.iteration, decides: input.place === 'off' });
+  const applied = applyVerdict({ ledger: input.ledger, items: review.items, extra, reviewer: REVIEWER, iteration: input.iteration, decides: input.place === 'off', keep: ruleKept(input.ruleChecks, input.ledger) });
   const dropped = { claude: applied.dropped };
   // Beside a failed gate only Claude's own fix (decide) goes on; open entries alone do not.
   if (applied.kind === 'fix' && (gateStop === undefined || decide(review, extra).verdict === 'fix')) {
@@ -269,17 +273,21 @@ function joint(input: RoundInput, review: Verdicted<ReviewRecord>, claudeExtra: 
   const items = shareItems(review.items, gate.items, ledger);
   const claudeKeys = new Set(claudeExtra.map(factoryKey));
   const gateKeys = new Set(gateExtra.map(factoryKey));
-  const first = applyVerdict({ ledger, items: items.claude, extra: claudeExtra, reviewer: REVIEWER, iteration, decides, keep: gateKeys });
+  // Each side keeps the other's factory items and the rule entries the checks cannot tell are gone.
+  const ruleKeys = [...ruleKept(input.ruleChecks, ledger)];
+  const keepClaude = new Set([...claudeKeys, ...ruleKeys]);
+  const keepGate = new Set([...gateKeys, ...ruleKeys]);
+  const first = applyVerdict({ ledger, items: items.claude, extra: claudeExtra, reviewer: REVIEWER, iteration, decides, keep: keepGate });
   const dropped: RoundOutcome['dropped'] = { claude: first.dropped.map((item) => items.original.get(item) ?? item) };
   if (first.kind === 'stop') {
     return { kind: 'stop', code: first.code, message: first.message, ledger: first.ledger, dropped };
   }
-  const second = applyVerdict({ ledger: first.ledger, items: items.gate, extra: gateExtra, reviewer: GATE_REVIEWER, iteration, decides, keep: claudeKeys });
+  const second = applyVerdict({ ledger: first.ledger, items: items.gate, extra: gateExtra, reviewer: GATE_REVIEWER, iteration, decides, keep: keepClaude });
   dropped.gate = second.dropped;
   // When the gate's side would stop the job, Claude's own fix (decide, not one made by a shared
   // item or carried entries) wins, as Claude alone makes it: its own items, without the merge.
   const alone = (): RoundOutcome | undefined => {
-    const own = claudeFix ? applyVerdict({ ledger, items: review.items, extra: claudeExtra, reviewer: REVIEWER, iteration, decides: false, keep: gateKeys }) : undefined;
+    const own = claudeFix ? applyVerdict({ ledger, items: review.items, extra: claudeExtra, reviewer: REVIEWER, iteration, decides: false, keep: keepGate }) : undefined;
     return own?.kind === 'fix'
       ? { kind: 'fix', content: fixContent(review.summary, own.items), ledger: own.ledger, gateFix: false, progress: roundProgress(ledger, own.ledger, input.least), dropped: { claude: own.dropped, gate: second.dropped } }
       : undefined;
@@ -287,7 +295,7 @@ function joint(input: RoundInput, review: Verdicted<ReviewRecord>, claudeExtra: 
   if (second.kind === 'stop') {
     // A Claude pass that made no Fix section leaves no id and no ask: the gate's stop then reads
     // against the ledger as the round found it.
-    const stop = first.kind === 'fix' ? applyVerdict({ ledger, items: items.gate, extra: gateExtra, reviewer: GATE_REVIEWER, iteration, decides, keep: claudeKeys }) : second;
+    const stop = first.kind === 'fix' ? applyVerdict({ ledger, items: items.gate, extra: gateExtra, reviewer: GATE_REVIEWER, iteration, decides, keep: keepClaude }) : second;
     return alone() ?? (stop.kind === 'stop'
       ? { kind: 'stop', code: stop.code, message: stop.message, ledger: stop.ledger, dropped }
       : { kind: 'stop', code: second.code, message: second.message, dropped });
@@ -302,7 +310,7 @@ function joint(input: RoundInput, review: Verdicted<ReviewRecord>, claudeExtra: 
     if (items.shared.has(fixItem.item)) {
       return [CLAUDE, CODEX];
     }
-    if (FACTORY_PROBLEMS.includes(fixItem.item.problem)) {
+    if (isFactoryProblem(fixItem.item.problem)) {
       const key = factoryKey(fixItem.item);
       return [...(claudeKeys.has(key) ? [CLAUDE] : []), ...(gateKeys.has(key) ? [CODEX] : [])];
     }

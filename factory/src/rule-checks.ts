@@ -2,7 +2,9 @@
 // <config dir>/checks.json (beside workspaces.json and norms.json), read at each use (no cache, no
 // restart), written only by the user; the pure evaluation of a change against them (ruleFindings);
 // and sf checks, the command of src/commands.ts's table (spread into its COMMANDS) that lists them.
-// No job reads them yet.
+// The publish of each iteration (src/execution/turns.ts) runs the rules through checkIteration:
+// the record goes into meta.json (rule_checks), the section into the Report, and the review round
+// raises each finding as a factory fix item (ruleItems of src/ledger.ts).
 //
 // The file: {"version": 1, "workspaces": {"<workspace>": [<rule>, ...]}}. A rule has an id, a
 // message (the rule and where it is written), optional path globs and exceptions, and exactly one
@@ -14,10 +16,12 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Answer, Command, Result } from './commands.js';
-import type { FileChange } from './jobs.js';
+import type { FileChange, IterationMeta } from './jobs.js';
+import { norms } from './norms.js';
 import { fileSections } from './patch.js';
-import { configDir, WORKSPACE_NAME_PATTERN } from './registry.js';
+import { configDir, type Workspace, WORKSPACE_NAME_PATTERN } from './registry.js';
 import { globToRegExp } from './rules.js';
+import { parseFrontMatter, readTask, taskAgreedFiles } from './task-file.js';
 
 export const CHECKS_FILE = 'checks.json';
 export const checksFile = (dir: string): string => join(dir, CHECKS_FILE);
@@ -265,8 +269,10 @@ export async function readChecks(workspace: string | undefined, dir: string): Pr
 export interface RuleFinding { rule: string; message: string; path: string; lines: number[]; matches?: number; count?: number; limit?: number }
 // The findings, the first 100 in the order of the rules, then of the files; more: how many more
 // there were; unchecked: the files with added lines that an added_line rule would check and the
-// cut Patch left out.
+// cut Patch left out, or cut inside (fewer added lines in it than the file's additions).
 export interface RuleFindings { findings: RuleFinding[]; more: number; unchecked: number }
+// files: the change's files, whose additions count the whole change (checkIteration reads them
+// again when the Patch was cut: the file list's counts come from the cut Patch).
 export interface ChangeUnderCheck { files: FileChange[]; patch: string; truncated: boolean }
 // normFiles: the workspace's slice.change_max_files; agreedFiles: the Task's agreed_files, when it has one.
 export interface CheckLimits { normFiles: number; agreedFiles: number | undefined }
@@ -353,13 +359,12 @@ export function ruleFindings(rules: CheckRule[], change: ChangeUnderCheck, limit
       sections ??= sectionsByPath(change.patch);
       for (const file of files.filter((entry) => entry.status !== 'deleted')) {
         const section = sections.get(file.path);
-        if (section === undefined) {
-          if (change.truncated && file.additions > 0) {
-            unchecked.add(file.path);
-          }
-          continue;
+        const added = section === undefined ? [] : addedLines(section);
+        // Cut off, or cut inside: fewer added lines in the Patch than the file has.
+        if (change.truncated && added.length < file.additions) {
+          unchecked.add(file.path);
         }
-        const lines = addedLines(section).filter((added) => regexp.test(head(added.text))).map((added) => added.line);
+        const lines = added.filter((entry) => regexp.test(head(entry.text))).map((entry) => entry.line);
         if (lines.length > 0) {
           all.push({ rule: rule.id, message: rule.message, path: file.path, lines: lines.slice(0, MAX_FINDING_LINES), matches: lines.length });
         }
@@ -382,6 +387,124 @@ export function ruleFindings(rules: CheckRule[], change: ChangeUnderCheck, limit
     }
   }
   return { findings: all.slice(0, MAX_FINDINGS), more: Math.max(0, all.length - MAX_FINDINGS), unchecked: unchecked.size };
+}
+
+// ------------------------------------------------------------------ an iteration's check
+
+// The record of an iteration's check, meta.json's rule_checks: what ruleFindings gave, and all of
+// the job's problems of checks.json at the publish (jobProblems), named in the Report or not.
+export interface RuleChecks extends RuleFindings { problems: string[] }
+
+// What checkIteration checks: the iteration's file list and Patch against the job's base (as the
+// reviewers see them), and the meta.json of the iteration before (undefined for the first); earlier
+// reads an older one, so the problems compare with the latest record when the one before has none.
+export interface IterationUnderCheck {
+  workspace: Workspace;
+  ticket: string;
+  configDir: string;
+  files: FileChange[];
+  patch: Buffer;
+  truncated: boolean;
+  previous: IterationMeta | undefined;
+  earlier?: (iteration: number) => Promise<IterationMeta>;
+  // The added lines of paths in the whole change (treeChanges of src/patch.ts), read when the
+  // Patch was cut: files' counts come from the cut Patch, 0 for a file after the cut.
+  counts?: (paths: string[]) => Promise<Array<{ path: string; added: number }>>;
+}
+
+// The change's files with the whole change's added lines when the Patch was cut and counts can read
+// them; when they cannot (said in the log), a file not deleted without added lines in the cut Patch
+// counts as having one, and the file the Patch ends in (maybe cut inside) as having more than it
+// shows, so a file the cut left out or cut short is counted unchecked rather than missed.
+async function wholeCounts(input: IterationUnderCheck, rules: CheckRule[]): Promise<FileChange[]> {
+  if (!input.truncated || input.counts === undefined || !rules.some((rule) => rule.kind === 'added_line')) {
+    return input.files;
+  }
+  try {
+    const added = new Map((await input.counts(input.files.filter((file) => file.status !== 'deleted').map((file) => file.path))).map((entry) => [entry.path, entry.added]));
+    return input.files.map((file) => ({ ...file, additions: added.get(file.path) ?? file.additions }));
+  } catch (error) {
+    console.error(error);
+    const last = [...sectionsByPath(input.patch.toString('utf8')).keys()].at(-1);
+    return input.files.map((file) => (file.status === 'deleted' ? file : { ...file, additions: file.path === last ? Number.MAX_SAFE_INTEGER : Math.max(file.additions, 1) }));
+  }
+}
+
+// The problems of checks.json that are a job's of the workspace: its entry's and its rules' (the
+// place workspaces.<name>: or workspaces.<name>[), and the whole file's (not JSON, unreadable,
+// version, an unknown top-level key, workspaces: not an object). Other workspaces' are not its.
+export function jobProblems(problems: string[], workspace: string): string[] {
+  return problems.filter((problem) => !problem.startsWith('workspaces.') || problem.endsWith(': unknown key, ignored')
+    || problem.startsWith(`workspaces.${workspace}:`) || problem.startsWith(`workspaces.${workspace}[`));
+}
+
+// The problems the latest record of the job holds: the previous iteration's, or, when it has no
+// record, the one before it, and so on. One that cannot be read ends the search (said in the log):
+// its problems are named again rather than lost.
+async function namedBefore(input: IterationUnderCheck): Promise<string[]> {
+  let meta = input.previous;
+  while (meta !== undefined && meta.rule_checks === undefined && meta.iteration > 1 && input.earlier !== undefined) {
+    try {
+      meta = await input.earlier(meta.iteration - 1);
+    } catch (error) {
+      console.error(error);
+      return [];
+    }
+  }
+  const problems: unknown = meta?.rule_checks?.problems;
+  return Array.isArray(problems) ? problems.filter((problem): problem is string => typeof problem === 'string') : [];
+}
+
+// A finding's line numbers: the first 10, and how many more lines matched.
+function findingLines(finding: RuleFinding): string {
+  const more = (finding.matches ?? finding.lines.length) - finding.lines.length;
+  return `${finding.lines.join(', ')}${more > 0 ? ` and ${more} more` : ''}`;
+}
+
+// One line of the Report's section: path, lines or the count and limit, rule id, message.
+function findingLine(finding: RuleFinding): string {
+  const where = finding.path === '.' ? ` ${finding.count} changed files, more than ${finding.limit}` : finding.lines.length > 0 ? ` lines ${findingLines(finding)}` : '';
+  return `- \`${visible(finding.path)}\`${where}: ${finding.rule}: ${visibleLine(finding.message)}`;
+}
+
+// The workspace's rule checks on an iteration at its publish: checks.json, the norm
+// (slice.change_max_files) and the Task's agreed_files read at this call. The record (rule_checks)
+// when the workspace has rules in force or problems of its own; none otherwise, nor when the Task
+// file cannot be read (said in the log: the publish never fails on it). The Report's section lists
+// the findings ("No finding." when rules ran and found nothing), the files the cut Patch left
+// unchecked, and each problem the latest record did not hold: each is named once per job. The
+// configuration directory's path shows as <config dir>.
+export async function checkIteration(input: IterationUnderCheck): Promise<{ checks?: RuleChecks; section?: string }> {
+  const name = input.workspace.name;
+  const view = await readChecks(name, input.configDir);
+  const rules = view.workspaces.find((entry) => entry.name === name)?.rules ?? [];
+  const problems = jobProblems(view.problems, name).map((problem) => (input.configDir === '' ? problem : problem.split(input.configDir).join('<config dir>')));
+  if (rules.length === 0 && problems.length === 0) {
+    return {};
+  }
+  let fields: Map<string, string>;
+  try {
+    fields = parseFrontMatter(await readTask(input.workspace, input.ticket)) ?? new Map<string, string>();
+  } catch (error) {
+    console.error(error);
+    return {};
+  }
+  const limits: CheckLimits = { normFiles: (await norms(name, input.configDir)).norms.slice.change_max_files, agreedFiles: taskAgreedFiles(fields) };
+  const found = rules.length === 0 ? { findings: [], more: 0, unchecked: 0 } : ruleFindings(rules, { files: await wholeCounts(input, rules), patch: input.patch.toString('utf8'), truncated: input.truncated }, limits);
+  const before = await namedBefore(input);
+  const fresh = problems.filter((problem) => !before.includes(problem));
+  const lines = rules.length === 0 ? [] : found.findings.length === 0 ? ['No finding.'] : found.findings.map(findingLine);
+  if (found.more > 0) {
+    lines.push(`- … and ${found.more} more`);
+  }
+  if (found.unchecked > 0) {
+    lines.push(`${found.unchecked} files with added lines were not checked: the Patch was cut.`);
+  }
+  if (fresh.length > 0) {
+    lines.push(`Problems of ${CHECKS_FILE} (each is named once per job; a rule that cannot be parsed is skipped, the others apply):`, ...fresh.map((problem) => `- ${visible(problem)}`));
+  }
+  const checks: RuleChecks = { ...found, problems };
+  return lines.length === 0 ? { checks } : { checks, section: ['## Rule checks', '', ...lines].join('\n') };
 }
 
 // ------------------------------------------------------------------ sf checks

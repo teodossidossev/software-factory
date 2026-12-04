@@ -14,7 +14,7 @@ import { changedLines } from '../gate-level.js';
 import { findBwrap, GATE_REVIEWER, type GateOutcome, gatePrompt, noTokens, redactedGateOutcome, runGate } from '../gate.js';
 import { jobUserMessages } from '../job-stream.js';
 import { claudeReviews, type FileChange, type GateOverride, type GateRecord, type IterationMeta, type Job, type JobState, now, type PauseStep, type ReviewRecord, type SimplifyRecord } from '../jobs.js';
-import { entryItem, isSimplification, SIMPLIFIER, type Decision, DECISIONS, LEDGER_ID, type LedgerEntry, FACTORY_PROBLEMS, settle, unappliedEntries, unsettled } from '../ledger.js';
+import { entryItem, isSimplification, SIMPLIFIER, type Decision, DECISIONS, LEDGER_ID, type LedgerEntry, FACTORY_PROBLEMS, ruleItems, settle, unappliedEntries, unsettled } from '../ledger.js';
 import { fileSections, filesOfTree, treeDiff } from '../patch.js';
 import { Redactor } from '../redact.js';
 import { checkedMeta, type DeltaReads, deltaMaterial, dropOutside, judgedChange, roundGateDecision, withClean, withinDelta, withoutEmptyReasons } from '../review-delta.js';
@@ -194,7 +194,7 @@ export class ReviewsPart {
     const [gate, gateOutside] = await withinDelta(job, storedGate, this.#deltaReads(job));
     const extra = async (record: ReviewRecord | GateRecord | undefined): Promise<ReviewItem[]> => (record !== undefined && 'verdict' in record ? this.unaccepted(job, record.accepted_sensitive) : []);
     const outcome = roundOutcome({
-      place, ledger: await this.#store.jobs.readLedger(workspace, ticket), iteration,
+      place, ledger: await this.#store.jobs.readLedger(workspace, ticket), iteration, ruleChecks: await this.#deltaReads(job).meta(iteration).then((meta) => meta?.rule_checks, (error: unknown) => void console.error(error)),
       claude: place !== 'only' ? { record: review, extra: await extra(review), ...ends.claude } : undefined,
       gate: place === 'only' || place === 'joint' ? { record: gate, extra: await extra(gate), ...ends.gate } : undefined,
       gateFixes: job.gate_fixes, least: job.least_open, gateStalled: job.gate_stalled ?? 0, gateTokens: countedTokens(job), maxRounds: job.important === true ? Infinity : config.gateMaxRounds,
@@ -320,7 +320,7 @@ export class ReviewsPart {
             throw new FactoryError('invalid_state', `sf accept needs a clean Claude review of the last iteration (${job.iteration}); it ${what}.`);
           }
           const unaccepted = await this.unaccepted(job, review.accepted_sensitive);
-          if (unaccepted.length > 0) {
+          if (markedGroups(unaccepted).length > 0) { // the marked paths only: a standing rule finding never refuses the Accept
             throw new FactoryError('invalid_state', `sf accept needs a clean Claude review of the last iteration (${job.iteration}); it does not accept the ${markedGroups(unaccepted).map((group) => `${group.label} ${group.paths.join(', ')}`).join(' and the ')}.`);
           }
         }
@@ -554,11 +554,11 @@ export class ReviewsPart {
   // The undeclared sensitive paths and the paths outside the Task's scope of the job's last iteration not in accepted, nor accepted by the user as a risk, nor, while a quick fix
   // runs, accepted before it (quick_fix.accepted), as fix items; a path outside the scope that a verdict of an earlier iteration accepted (acceptedBefore of src/review.ts, Claude's and the gate's
   // records, each read on its own by eachRecord) raises no scope item, an undeclared sensitive one still needs this round's acceptance; of a delta round's iteration only
-  // those on its judged paths (src/review-delta.ts): the clean round accepted the others.
+  // those on its judged paths (src/review-delta.ts): the clean round accepted the others. After them the rule checks' findings (meta.json's rule_checks, ruleItems: no accepted_sensitive applies, an Accept risk of the user drops one; of a delta round only those on its judged paths and at '.').
   async unaccepted(job: Job, accepted: string[]): Promise<ReviewItem[]> {
     const byUser = await this.#markedAcceptedByUser(job);
     const files = job.iteration === 0 ? undefined : await judgedChange(job.iteration, this.#deltaReads(job).meta);
-    return unacceptedItems(files ?? [], [...accepted, ...byUser, ...(job.quick_fix?.accepted ?? [])], await acceptedBefore(job.iteration, (n) => eachRecord(() => this.#store.jobs.readReview(job.workspace, job.ticket, n), () => this.#store.jobs.readGate(job.workspace, job.ticket, n))));
+    return [...unacceptedItems(files ?? [], [...accepted, ...byUser, ...(job.quick_fix?.accepted ?? [])], await acceptedBefore(job.iteration, (n) => eachRecord(() => this.#store.jobs.readReview(job.workspace, job.ticket, n), () => this.#store.jobs.readGate(job.workspace, job.ticket, n)))), ...ruleItems(job.iteration === 0 ? undefined : await this.#deltaReads(job).meta(job.iteration).then((meta) => meta?.rule_checks, (error: unknown) => void console.error(error)), (files ?? []).map((file) => file.path), await this.#store.jobs.readLedger(job.workspace, job.ticket))];
   }
 
   // What a delta round reads of the job (src/review-delta.ts): meta.json, the user's messages, the trees in its worktree; its record of a skipped delta writes meta.json under the lock (held: the caller's) while the job is this one.

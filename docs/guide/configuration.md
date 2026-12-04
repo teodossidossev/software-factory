@@ -12,6 +12,7 @@ values and an example, as the code of this version reads them.
 | The MCP token | `~/.local/state/software-factory/mcp-token` | by `sf serve` on every MCP request; printed with `sf mcp-url` |
 | Workspaces | `~/.config/software-factory/workspaces.json` | at every use (an edit applies at once) |
 | The norms (slice size, lead-time targets, decision documents) | `~/.config/software-factory/norms.json` | at every use; shown with `sf norms` ([Norms](#norms-normsjson)) |
+| The rule checks (mechanical rules per workspace) | `~/.config/software-factory/checks.json` | at each iteration's publish; shown with `sf checks` ([Rule checks](#rule-checks-checksjson)) |
 | Your own coding rules | `~/.config/software-factory/rules/<workspace>.md`, `rules/global.md` | at each job's Start |
 | The guard's private list | `~/.config/software-factory/guard-terms.txt` | at every check of the guard ([The guard](#the-guard)) |
 | The queue (order, limit, hold, limit rule) | `~/.local/state/software-factory/queue.json` | by `sf serve`; changed with `sf queue` or the board |
@@ -482,6 +483,49 @@ How it differs from the environment file:
   bad environment setting stops `sf serve`.
 
 The reference: [Norms](../../factory/README.md#norms).
+
+## Rule checks (checks.json)
+
+`<config dir>/checks.json` holds the mechanical rules you write per workspace; you edit it, no
+command writes it. Default: no file, no rules. A workspace without an entry (or with `[]`) has no
+rules and its jobs run as before, except that a problem of the whole file (one that is not JSON,
+say) is named once in its jobs' Reports.
+
+```json
+{
+  "version": 1,
+  "workspaces": {
+    "web": [
+      { "id": "no-console", "message": "No console.log in app code (AGENTS.md, Logging).", "added_line": "console\\.log\\(", "paths": ["src/**"] },
+      { "id": "size", "builtin": "changed_files_over_norm" }
+    ]
+  }
+}
+```
+
+| Key of a rule | Required | Allowed | Meaning |
+| --- | --- | --- | --- |
+| `id` | yes | 1 to 64 of `a-z`, `0-9`, `-`, unique in the list | the rule's name in findings and fix items |
+| `message` | yes, except for a built-in | one line, 1 to 500 characters | the rule and where it is written: the fix item quotes it |
+| `paths` | no (every path) | at most 50 globs relative to the checkout, no `..` | the files the rule looks at |
+| `except` | no (none) | as `paths` | the files it skips |
+| `added_line` | one kind of the four | a regular expression, at most 500 characters | finds the added lines that match |
+| `added_file` | | a glob | finds the added files it names |
+| `max_files` | | an integer from 1 to 100000 | finds a change of more files than it |
+| `builtin` | | `markdown_outside_scope` or `changed_files_over_norm` | a Markdown file the Task's `scope` does not list; more files than `slice.change_max_files` of the norms, or than the Task's `agreed_files:` |
+
+The file is read at each iteration's publish, without restarting `sf serve`. A bad file stops
+nothing: a file that is not JSON gives no rules, and a rule that cannot be parsed is skipped while
+the others apply; each problem is named once per job in the Report. `sf checks [workspace]`
+(needs `sf serve`) prints the rules and the problems.
+
+Each iteration's change is checked before its review round. The Report gets a `## Rule checks`
+section (each finding with its path and lines, or `No finding.`), and each finding becomes a major
+fix item of the factory quoting the rule, one per rule and path. The Implementer fixes it or
+contests it; a contest the rule still finds is yours to settle (`sf settle`): *Accept risk* drops
+that rule on that path. A standing finding never blocks your Accept or the MR preparation.
+
+The reference: [Rule checks](../../factory/README.md#rule-checks).
 
 ## The guard
 

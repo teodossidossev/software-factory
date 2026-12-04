@@ -60,6 +60,7 @@ bin/sf pins                       # the open pins the user placed in point mode 
 bin/sf pins resolve <id>          # mark a pin resolved (also one resolved already; pin_not_found for an unknown id); it leaves the page at its next read; needs sf serve
 bin/sf pins clear                 # remove every pin, open and resolved, and start the ids at 1 again (also over an unreadable pins.json): "Removed N pins."; needs sf serve
 bin/sf norms [workspace]          # the norms in force (section Norms): each value of norms.json with its source (default, file or workspace), then the file's problems; exit 0 with problems too; needs sf serve
+bin/sf checks [workspace]         # the rule checks (section Rule checks): each workspace's rules of checks.json with kind, pattern or limit, paths and message, then the file's problems; exit 0 with problems too; needs sf serve
 bin/sf vision                     # the stored visions (section Vision): one row per workspace and language with its files and last put; needs sf serve
 bin/sf vision put <workspace> <lang> <dir>  # store one language (en first, then bg) of a workspace's vision from the absolute folder <dir> (VISION.md, CODEMAP.md, chapters/<name>.md), all or nothing, and build its page; needs sf serve
 bin/sf vision remove <workspace> [lang]     # remove one language (bg before en), or the whole vision without one; needs sf serve
@@ -7167,6 +7168,85 @@ A job's lead time (SF-219, `src/lead-time.ts`) is measured from its state change
 
 Only the job's detail (`api/jobs/<ws>/<ticket>`) carries it, as `lead`, computed from the history
 it already reads (one read of `events.jsonl`); the rows of `api/jobs` do not.
+
+## Rule checks
+
+`<config dir>/checks.json` (beside `workspaces.json` and `norms.json`) holds the mechanical rules
+you write per workspace (src/rule-checks.ts). It is read at each use (no cache, no restart); no
+command writes it. A workspace without an entry, or with an empty list, has no rules: its jobs run
+as before.
+
+```json
+{
+  "version": 1,
+  "workspaces": {
+    "web": [
+      { "id": "no-console", "message": "No console.log in app code (AGENTS.md, Logging).",
+        "added_line": "console\\.log\\(", "paths": ["src/**"], "except": ["src/dev/**"] },
+      { "id": "md-scope", "builtin": "markdown_outside_scope" },
+      { "id": "size", "builtin": "changed_files_over_norm" }
+    ]
+  }
+}
+```
+
+A rule has an `id` (1 to 64 of `a-z`, `0-9` and `-`, unique in its list), a `message` (one line, at
+most 500 characters: the rule and where it is written; a built-in has its own when none is given),
+optional `paths` and `except` (at most 50 globs relative to the checkout; without `paths` every
+path) and exactly one of:
+
+| Kind | Finds |
+| --- | --- |
+| `added_line` | a JavaScript regular expression (`u` flag, at most 500 characters) on the added lines of each changed file; the finding names the first 10 matching lines |
+| `added_file` | a glob: each added file it names |
+| `max_files` | a limit: the change's files the rule's paths name, when more than it (a finding at `.`) |
+| `builtin: markdown_outside_scope` | each changed Markdown file the Task's `scope` does not list |
+| `builtin: changed_files_over_norm` | the change's files, when more than `slice.change_max_files` of the norms, or than the Task's `agreed_files:` when it has one (a finding at `.`) |
+
+A bad file never stops anything: a missing one is no rules; one that cannot be read or is not JSON
+is no rules with one problem; a rule that cannot be parsed is one problem naming its place
+(`workspaces.web[2]: ...; skipped`) and is skipped while the others apply.
+
+`sf checks [workspace]` (a command of `sf serve`, open while `sf update` drains or builds) prints
+the file's path, each workspace's rules (id, kind with its pattern or limit, paths, except, the
+message under it) and the problems; it exits 0 with problems too.
+
+Each published iteration is checked against its workspace's rules (`checkIteration`, called by
+the publish): the iteration's file list and Patch against the job's base, as the reviewers see
+them, with the norm and the Task's `agreed_files:` read at that publish. The Report gets a section
+after `## Changed files`:
+
+```
+## Rule checks
+
+- `src/app.ts` lines 12, 40: no-console: No console.log in app code (AGENTS.md, Logging).
+- `.` 14 changed files, more than 10: size: The change has more files than ...
+```
+
+`No finding.` when the rules found nothing, `- … and N more` past 100 findings, and a line for
+the files with added lines the cut Patch left unchecked. The problems of `checks.json` that are
+the job's (its entry's, its rules', and the whole file's) are named there once per job: a problem
+the latest record already holds is not named again. `meta.json` records it all as `rule_checks`
+(`findings`, `more`, `unchecked`, `problems`); a job whose workspace has neither rules nor such a
+problem gets no section and no record. A Task file that cannot be read at the publish leaves that
+iteration without either (said in the log).
+
+In the review round each finding is a major fix item of the factory, one per rule and path:
+problem `Breaks the workspace's rule <id>.`, expected the rule's message with its lines (or the
+count and the limit), then `Change it so the rule holds, or contest a finding the rule should not
+cover (the user settles it).` A clean verdict with a finding becomes a Fix; in a delta round only
+the findings on its judged paths and those at `.` count. No reviewer accepts one
+(`accepted_sensitive` does not apply). The Implementer answers it like any Fix item: a `fixed`
+one the rule finds again reopens (a second time is `review_churn`), a contest the rule finds
+again is `review_disputed` for you, an open one the rule no longer finds is closed as fixed
+("The workspace's rule checks no longer find it."). It stays open, and is not asked again, while
+the iteration's check cannot show the finding gone: no `rule_checks` (the Task file could not be
+read), a problem of `checks.json`, findings past the first 100, or files the cut Patch left
+unchecked. Your *Accept risk* (`sf settle ... accept`)
+drops that rule on that path for good, never another rule nor a marked path. A standing finding
+never refuses `sf accept` nor the MR preparation: its open entry is listed as unapplied. A quick
+fix that goes to MR preparation without a round, or a job with `SF_REVIEW=off` (no round), has
+the findings in its Report only.
 
 ## Vision
 

@@ -57,6 +57,7 @@ import { Setup } from './setup.js';
 import { handoverLines, limitLine, type StatusRow, statusRows } from './status.js';
 import { fileSummaryLines } from './patch.js';
 import { prepareTaskChecksDir } from './sandbox-denials.js';
+import { prepareStateDir } from './secrets.js';
 import { planWarning, serveSkills } from './skills.js';
 import { factoryRoots, OrphanWatch, reapOrphanedSandboxes } from './sandbox-reaper.js';
 import { reapThenScan, upkeep } from './recovery.js';
@@ -166,7 +167,7 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
   const healthOn = healthSetting();
   const keepAwakeOn = keepAwakeSetting();
   const tunnelOn = tunnelSetting() === 'auto' && options.tunnel !== 'off';
-  const handbook = await serveSkills(config.stateDir).then(() => loadHandbook());
+  const handbook = await prepareStateDir(config.stateDir).then(() => serveSkills(config.stateDir)).then(() => loadHandbook());
   if (planWarning(handbook) !== undefined) {
     console.error(planWarning(handbook));
   }
@@ -176,8 +177,7 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
   if (ignored.length > 0) {
     console.error(`warning: the work_checkout of workspace(s) ${ignored.join(', ')} is ignored: every job works in a worktree of the checkout.`);
   }
-  // The Task checks' parent directory, which every other session denies: made here; an unsafe
-  // one (a link, another owner) is one warning, and every Task check then fails with task_check_dir_unsafe.
+  // The Task checks' parent directory, which every other session denies: made here; an unsafe one (a link, another owner) is one warning, and every Task check then fails with task_check_dir_unsafe.
   await prepareTaskChecksDir().catch((error: unknown) => console.error(`warning: ${error instanceof Error ? error.message : String(error)}`));
   // The run queue: an invalid queue.json fails here, as an invalid registry does.
   const queueStore = new QueueStore(config.stateDir, config.maxJobs);

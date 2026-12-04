@@ -2,16 +2,17 @@
 // finished job leaves the Jobs list through the lock's retireFinished; the HTTP routes with the
 // action checks; the page's buttons, the delete confirmation and the archived list.
 import assert from 'node:assert/strict';
-import { readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { FactoryError } from '../src/errors.js';
 import { type Job, JobStore } from '../src/jobs.js';
+import { saveRegistry } from '../src/registry.js';
 import { Setup } from '../src/setup.js';
 import { act, fakeActions, fakeSetup, fetchRaw, openStream, type Reply, served, ticketRow, workspaceRow } from './support/dashboard-client.js';
 import { withDashboard } from './support/dashboard-state.js';
 import { type FakeElement, loadPage } from './support/fake-dom.js';
-import { newEnv, newRepo, putTask } from './support/harness.js';
+import { newEnv, newRepo, putTask, temp } from './support/harness.js';
 
 const job = (ticket: string, state: Job['state']): Job => ({
   workspace: 'app', ticket, branch: `${ticket}-x`, base: 'main', continues: null, builds_on: null, builds_on_commit: null,base_commit: null, target_commit: null, worktree: null, prepared_commit: null,
@@ -86,6 +87,67 @@ test('setup: archive moves the Task file and the MR text, restore brings them ba
 });
 
 const error = (reply: Reply): { status: number; code: string } => ({ status: reply.status, code: JSON.parse(reply.body).error.code });
+
+test('setup: a .software-factory/archive, then a .software-factory, linked out of the checkout: Delete, Archive and Restore refuse with forbidden_path and leave the outside folder; the listings leave it out, another workspace\'s stay; no title, no archived text', async () => {
+  const env = await newEnv('ticket-actions-linked');
+  const repo = await newRepo(env, 'ticket-actions-linked-repo', false);
+  const other = await newRepo(env, 'ticket-actions-linked-other', false);
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo }, other: { read_checkout: other, work_checkout: other } } }, env.config);
+  const jobs = new JobStore(env.state);
+  const setup = new Setup({ configDir: env.config, jobs, exclusive: (work) => work({ retireFinished: () => Promise.reject(new Error('no job to retire')) }) });
+  const part = (ticket: string, n: number, partOf: string): string => `---\nticket: ${ticket}\ntitle: Part ${ticket}\nbase: main\npart_of: ${partOf}\nslice: ${n}/2\n---\n\n# ${ticket}\n\nChange it.\n`;
+  // app: an active part P-1 in its real .software-factory, the archived part P-2 (with its images'
+  // folder) in a folder outside the checkout that .software-factory/archive links to.
+  const outside = join(temp, 'ticket-actions-linked-outside');
+  await mkdir(join(outside, 'P-2'), { recursive: true });
+  await writeFile(join(outside, 'P-2.md'), part('P-2', 2, 'C-1'));
+  await writeFile(join(outside, 'P-2', 'shot.png'), 'png');
+  await mkdir(join(repo, '.software-factory'));
+  await writeFile(join(repo, '.software-factory', 'P-1.md'), part('P-1', 1, 'C-1'));
+  await symlink(outside, join(repo, '.software-factory', 'archive'));
+  // other: the same chain with both folders real.
+  await mkdir(join(other, '.software-factory', 'archive'), { recursive: true });
+  await writeFile(join(other, '.software-factory', 'Q-1.md'), part('Q-1', 1, 'C-2'));
+  await writeFile(join(other, '.software-factory', 'archive', 'Q-2.md'), part('Q-2', 2, 'C-2'));
+  const outsideFiles = async (): Promise<string[]> => (await readdir(outside, { recursive: true })).sort();
+  const before = await outsideFiles();
+
+  const forbidden = (error: unknown): boolean => error instanceof FactoryError && error.code === 'forbidden_path';
+  await assert.rejects(setup.archiveTicket('app', 'P-1'), forbidden);
+  await assert.rejects(setup.restoreTicket('app', 'P-2'), forbidden);
+  await assert.rejects(setup.deleteTicket('app', 'P-2'), forbidden);
+  assert.deepEqual(await outsideFiles(), before);
+  assert.ok(await exists(join(repo, '.software-factory', 'P-1.md')));
+  // The active folder is real: P-1 is listed; the linked archive's P-2 is left out, other's Q-2 is in.
+  assert.deepEqual((await setup.tickets()).map((row) => `${row.workspace}/${row.ticket}`), ['app/P-1', 'other/Q-1']);
+  assert.deepEqual((await setup.chains()).map((row) => [row.workspace, row.ticket, row.parts.map((each) => each.ticket)]), [['app', 'C-1', ['P-1']], ['other', 'C-2', ['Q-1', 'Q-2']]]);
+  assert.deepEqual(await setup.archivedTickets(), [{ workspace: 'other', ticket: 'Q-2', title: 'Part Q-2' }]);
+  assert.equal(await setup.taskTitle('app', 'P-2'), null);
+  assert.equal(await setup.taskTitle('app', 'P-1'), 'Part P-1');
+  assert.equal(await setup.taskTitle('other', 'Q-2'), 'Part Q-2');
+  await assert.rejects(setup.taskText('app', 'P-2', true), forbidden);
+
+  // .software-factory itself a link to a folder outside, with an active P-3 and an archived P-4.
+  const outsideDir = join(temp, 'ticket-actions-linked-dir');
+  await mkdir(join(outsideDir, 'archive'), { recursive: true });
+  await writeFile(join(outsideDir, 'P-3.md'), part('P-3', 1, 'C-3'));
+  await writeFile(join(outsideDir, 'archive', 'P-4.md'), part('P-4', 2, 'C-3'));
+  await rm(join(repo, '.software-factory'), { recursive: true });
+  await symlink(outsideDir, join(repo, '.software-factory'));
+  const dirBefore = (await readdir(outsideDir, { recursive: true })).sort();
+  await assert.rejects(setup.archiveTicket('app', 'P-3'), forbidden);
+  await assert.rejects(setup.restoreTicket('app', 'P-4'), forbidden);
+  await assert.rejects(setup.deleteTicket('app', 'P-3'), forbidden);
+  await assert.rejects(setup.deleteTicket('app', 'P-4'), forbidden);
+  assert.deepEqual((await readdir(outsideDir, { recursive: true })).sort(), dirBefore);
+  assert.deepEqual((await setup.tickets()).map((row) => `${row.workspace}/${row.ticket}`), ['other/Q-1']);
+  assert.deepEqual((await setup.chains()).map((row) => row.workspace), ['other']);
+  assert.deepEqual(await setup.archivedTickets(), [{ workspace: 'other', ticket: 'Q-2', title: 'Part Q-2' }]);
+  assert.equal(await setup.taskTitle('app', 'P-3'), null);
+  assert.equal(await setup.taskTitle('app', 'P-4'), null);
+  await assert.rejects(setup.taskText('app', 'P-3'), forbidden);
+  await assert.rejects(setup.taskText('app', 'P-4', true), forbidden);
+});
 
 test('dashboard: the ticket action routes are POST only with the action checks, dispatch exactly, map the errors and refresh the jobs and tickets of every page', async () => {
   const setup = fakeSetup([workspaceRow('app')], [ticketRow('app', 'T-5')], [{ workspace: 'app', ticket: 'T-4', title: 'Old' }]);

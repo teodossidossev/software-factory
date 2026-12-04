@@ -412,6 +412,29 @@ test("a contest with the user's message: the Implementer cites the message, the 
   }
 });
 
+test('a contest citing a FIFO in the worktree: the turn ends and the job goes on (no blocked read), with no evidence for that path', { timeout: 180_000 }, async () => {
+  const env = await newEnv('ledger-fifo', { SF_REVIEW: 'on' });
+  const repo = await newRepo(env, 'ledger-fifo-repo', false);
+  await putTask(env, repo, 'L-10', 'Greet the reader');
+  await script(env, [
+    { write: { 'README.md': 'hello world\n' }, text: 'Report of iteration 1' },
+    { run: [['mkfifo', 'pipe']], text: '## Fix 1 items\n| R1 | contested | The greeting is right: pipe:1 |' },
+    { write: { '.software-factory/L-10.mr.md': mrText('feat(L-10): Greet the reader') }, text: 'prepared' },
+  ]);
+  await reviewScript(env, [{ output: FIX }, { output: CLEAN }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'L-10' });
+    await waitFor(served, 'L-10', 'ready_for_human_review', 2);
+    const [entry] = await new JobStore(env.state).readLedger('app', 'L-10');
+    assert.equal(entry!.id, 'R1');
+    assert.notEqual(entry!.status, 'contested');
+    assert.equal(entry!.evidence, '');
+  } finally {
+    await stop(served);
+  }
+});
+
 test('a clean gate verdict settles the open majors of earlier rounds: at the Fix round limit the job goes on to MR preparation, no iteration_limit stop', async () => {
   // The gate alone: the ticket does not ask for the Claude review.
   const env = await newEnv('ledger-clean-settles', { SF_REVIEW: 'on', SF_CLAUDE_REVIEW: 'ticket', SF_GATE: 'codex', SF_CODEX: fakeCodex, SF_MAX_ITERATIONS: '2' });

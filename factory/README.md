@@ -724,7 +724,7 @@ relative one is one warning at start, and the dashboard then shows none.
 | `SF_KEEP_AWAKE` | `on` | Keeps the laptop from sleeping while a job runs (SF-158, section sf up): `on` holds a `systemd-inhibit --what=idle:handle-lid-switch` child of `sf serve` while any job runs; `off` holds none (the tests' own `sf serve`s). A closed lid keeps the jobs running; a manual suspend still suspends. Empty is the default; anything else refuses to start (`invalid_config`). |
 | `SF_TUNNEL` | `auto` | The ChatGPT tunnel in `sf serve` (SF-154, section sf up): `auto` starts `scripts/sf-tunnel.sh run` as its child when a tunnel profile exists and no tunnel answers on `SF_TUNNEL_HEALTH`; `off` starts none (run `npm run tunnel` in a terminal of its own). `sf up --no-tunnel` is `off`. Empty is the default; anything else refuses to start (`invalid_config`). |
 | `SF_TUNNEL_HEALTH` | `127.0.0.1:8790` | The tunnel client's admin endpoint (`host:port`) that `sf info`, the health check `tunnel` (`/readyz`, `/metrics`) and `sf serve`'s tunnel start (`/readyz`: anything answering means a tunnel already runs) ask. |
-| `SF_RULES_MAX_BYTES` | `49152` (48 KiB) | The bytes of rule file content the agents are given at most (SF-059, section Coding rules); the headings and the fixed sentence do not count. The user's rules files are taken first, and one over the budget is cut to it (SF-093). A positive integer up to 16 MiB. |
+| `SF_RULES_MAX_BYTES` | `49152` (48 KiB) | The budget of rule file content (SF-059, section Coding rules); the headings and the fixed sentence do not count. A job whose rule files need more does not start (`rules_over_budget`, SF-325). The Task check gets what fits: the user's rules files are taken first, and one over the budget is cut to it (SF-093). A positive integer up to 16 MiB. |
 | `SF_GATE` | `codex` | The gate (SF-039), in the same round as the Claude review (the joint round, SF-214) or alone on a job without it: `codex` runs the Codex CLI, `off` lets the Claude verdict decide. With `codex` and no executable found the gate is off, and `sf serve` prints one line saying so. |
 | `SF_CODEX` | `codex` on `PATH` | Absolute path of the Codex CLI executable. Pointing at nothing turns the gate off; it is not looked for on `PATH` then. |
 | `SF_CODEX_MODEL` | unset | Model of the gate, passed as `--model`; unset uses Codex's default (the user's `~/.codex/config.toml`). |
@@ -1503,17 +1503,24 @@ the Report, the Fix sections, the tools).
   repository files out (the instruction file or a linked one; never the user's rules files). The
   software-factory workspace skips `docs/runbooks/coordinator.md`, the coordinating session's
   runbook its `AGENTS.md` points to.
-- **Budget** (SF-093): at most `SF_RULES_MAX_BYTES` (default 48 KiB) of file content; the headings,
-  the sentence and the cut lines do not count. The user's rules files are taken first, so
-  repository files never push them out: the workspace's whole when it fits the budget, else cut to
-  it; then the global one whole when it fits what is left, else cut to what is left, else (nothing
-  left) left out. Then the repository's files in link order: each is taken whole when it fits what
-  is left, else left out, and the next one is still tried; a repository file is never cut. A cut
-  file ends at the last full UTF-8 character under the limit and is followed by the line
-  `[cut at the budget: N of M bytes given]`; `rules.json` gives its cut size and sha256 and its full
-  size as `cut_from`, and `sf rules` ends its line with `(cut from M bytes)`. The files left out
-  are named in a closing line `Not included, read them if relevant: …`. The block keeps the order
-  repository, workspace, global.
+- **Budget** (SF-093, SF-325): at most `SF_RULES_MAX_BYTES` (default 48 KiB) of file content; the
+  headings, the sentence and the cut lines do not count. **A job takes the files only whole.** When
+  the budget would cut or leave out one, Start, Restart and the run queue's own start fail the job
+  with `rules_over_budget` before any Implementer session, its worktree kept. The message names
+  each file over the budget with its size, the budget, the bytes all the files need, and the two
+  ways on: raise `SF_RULES_MAX_BYTES` to at least that number (and restart `sf serve`), or list a
+  repository file in the workspace's `rules_skip`, the one deliberate way to leave a document out;
+  then `sf restart` the ticket. A job that already runs keeps the rules stored at its Start. **The
+  Task check is never refused**: it gets what the budget gives. The user's rules files are taken
+  first, so repository files never push them out: the workspace's whole when it fits the budget,
+  else cut to it; then the global one whole when it fits what is left, else cut to what is left,
+  else (nothing left) left out. Then the repository's files in link order: each is taken whole when
+  it fits what is left, else left out, and the next one is still tried; a repository file is never
+  cut. A cut file ends at the last full UTF-8 character under the limit and is followed by the line
+  `[cut at the budget: N of M bytes given]`; `sf rules` ends its line with `(cut from M bytes)`,
+  and the `rules.json` of a job started before SF-325 gives its cut size and sha256 and its full
+  size as `cut_from`. The files left out are named in a closing line `Not included, read them if
+  relevant: …`. The block keeps the order repository, workspace, global.
 - **The block**: `<rules>`, the sentence "These are the repository's and the user's coding rules:
   …", each file under `### <source>: <path>` (`repository` with its repository path, `workspace`
   as `rules/<workspace>.md`, `global` as `rules/global.md`), the closing line when files were left
@@ -1526,7 +1533,8 @@ the Report, the Fix sections, the tools).
   `iterations/NNN/rules.json`. A job started before SF-059 has no `rules.md`: no block, no copy.
   When the rules cannot be collected or stored (an unreadable rules file, say), the job fails with
   `rules_failed` before any Implementer session, its worktree kept; fix the cause, then
-  `sf restart` the ticket.
+  `sf restart` the ticket. A budget that cannot hold every file whole fails the job the same way,
+  with `rules_over_budget` (Budget, above).
 - **Where it goes**:
   - the prompt that opens an Implementer session: Start and Restart send `/implement <Task file>`,
     a blank line, the block (then the kept-files note of `--keep-files`); a Resume without a
@@ -1536,11 +1544,14 @@ the Report, the Fix sections, the tools).
     "A review item that is a rule violation names the rule's file (and heading) in `problem`";
   - the Task check's prompt (section Task check), collected at the commit of its checkout.
 - **`sf rules <workspace> [ticket]`** lists the files that would be given (paths, sources, sizes,
-  the files left out by the budget and by `rules_skip`), never their text. For a ticket whose job
-  has started it prints the job's stored `rules.json`, the rules its prompts carry whatever the
-  rules files and `SF_RULES_MAX_BYTES` say today (or says the job has none: started before SF-059,
-  or failed with `rules_failed`); otherwise it reads them at the Task file's `base` (fetched from
-  `origin` as Start does), and, without a ticket, at the checkout's `HEAD`.
+  the files left out by the budget and by `rules_skip`), never their text. When a Start would be
+  refused, a last line says so: `A Start would be refused (rules_over_budget): the rule files need
+  N bytes. Raise SF_RULES_MAX_BYTES to at least N, or list a repository file in the workspace's
+  rules_skip (workspaces.json).` For a ticket whose job has started it prints the job's stored
+  `rules.json`, the rules its prompts carry whatever the rules files and `SF_RULES_MAX_BYTES` say
+  today, without that line (or says the job has none: started before SF-059, or failed at Start
+  with `rules_failed` or `rules_over_budget`); otherwise it reads them at the Task file's `base`
+  (fetched from `origin` as Start does), and, without a ticket, at the checkout's `HEAD`.
 
 ## Ticket images
 
@@ -4682,9 +4693,9 @@ last started a queued ticket, written with the entry's removal before each start
   restarts alike; `sf serve` stopping between the two leaves the ticket out of the queue without a
   job. A start refused with `job_limit` (a start by hand took the slot) puts the entry back where it
   was and ends the pass's starts; `fetch_failed` is tried again (below); any other refusal
-  (`task_draft`, `invalid_content`, `base_not_found`, `branch_exists`, …) leaves the ticket out of
-  the queue with `{code, message, at}` in `errors`, shown on its card as "Start failed: <message>";
-  adding it again clears it. Last, unless an update is in progress, every entry held by nothing but "plan
+  (`task_draft`, `invalid_content`, `base_not_found`, `branch_exists`, `rules_over_budget`, …)
+  leaves the ticket out of the queue with `{code, message, at}` in `errors`, shown on its card as
+  "Start failed: <message>"; adding it again clears it. Last, unless an update is in progress, every entry held by nothing but "plan
   not checked" gets its check asked for (The plan must be ready, below).
 - **A start that cannot fetch** (SF-236): when the queue's own start fails with `fetch_failed`
   (`git fetch origin <base>` failed or timed out: the network is gone), the start removes the job

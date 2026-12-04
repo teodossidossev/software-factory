@@ -625,13 +625,20 @@ test('propose.sh and learn.sh: claude runs with no settings source, dontAsk, the
   writeRules(home, RULES);
   home.answer(envelope(JSON.stringify({ rules_markdown: '# Worklog rules\n', evidence: [] })));
   assert.equal(run(LEARN, [], home.env).status, 0);
+  // A calendar tool off the old closed list, accepted by its name: passed as it is, deny list unchanged.
+  writeRules(home, '---\ncalendar_tool: mcp__m365__outlook_calendar_search\n---\n# Rules\n');
+  home.answer(stream([{ name: 'atlassian', status: 'connected' }, { name: 'm365', status: 'connected' }], JSON.stringify(PROPOSAL)));
+  const m365 = run(PROPOSE, [DAY], home.env);
+  assert.equal(m365.status, 0, m365.stderr);
+  assert.notEqual(m365.stdout, '');
+  const outlook = claudeArgv(DEFAULT_ALLOW.replace('mcp__claude_ai_Google_Calendar__list_events', 'mcp__m365__outlook_calendar_search'), DEFAULT_DENY);
   const custom = claudeArgv(
     'mcp__work_cal__list_events,mcp__corp-jira_2__searchJiraIssuesUsingJql,mcp__corp-jira_2__executeRead,Read,Grep,Glob',
     'Bash,Write,Edit,NotebookEdit,WebFetch,WebSearch,Task,mcp__corp-jira_2__executeWrite,mcp__corp-jira_2__executeDestructive',
     false,
   );
   const defaults = claudeArgv(DEFAULT_ALLOW, DEFAULT_DENY);
-  assert.deepEqual(home.calls().map((call) => call.argv), [defaults, custom, custom, defaults]);
+  assert.deepEqual(home.calls().map((call) => call.argv), [defaults, custom, custom, defaults, outlook]);
 });
 
 test('propose.sh, learn.sh and activity.mjs: an unknown front matter key or an invalid value exits non-zero naming the key', () => {
@@ -641,7 +648,8 @@ test('propose.sh, learn.sh and activity.mjs: an unknown front matter key or an i
     ['colour: blue', /^worklog-rules\.md: unknown front matter key "colour"; the keys are atlassian_server, calendar_tool and projects\.$/],
     ['atlassian_server: my server', /^worklog-rules\.md: front matter atlassian_server must be/],
     ['calendar_tool: list_events', /^worklog-rules\.md: front matter calendar_tool must be .*mcp__<server>__<tool>/],
-    ['calendar_tool: mcp__other__executeWrite', /^worklog-rules\.md: front matter calendar_tool must be a calendar tool that only reads: after mcp__<server>__ one of list_events, .*; got mcp__other__executeWrite\.$/],
+    ['calendar_tool: mcp__other__executeWrite', /^worklog-rules\.md: front matter calendar_tool must be a tool that only reads: after mcp__<server>__ a word such as list, search, get or read, and no write word such as create, update, delete or respond; got mcp__other__executeWrite\.$/],
+    ['calendar_tool: mcp__atlassian__getJiraIssue', /^worklog-rules\.md: front matter calendar_tool must be a tool of the calendar's server, not of atlassian_server \(atlassian\); got mcp__atlassian__getJiraIssue\.$/],
     ['projects: ABC', /^worklog-rules\.md: front matter projects must be a list of Jira project prefixes such as \[ABC, XYZ\]/],
     ['projects: [ABC, xyz]', /front matter projects must be/],
     ['projects: []', /front matter projects must be/],
@@ -663,23 +671,44 @@ test('propose.sh, learn.sh and activity.mjs: an unknown front matter key or an i
   assert.deepEqual(home.calls(), []);
 });
 
-test('parseRules: calendar_tool is allowed only from the closed list of calendar tools that read, on any server', async () => {
-  const { parseRules, CALENDAR_READ_TOOLS } = await import(pathToFileURL(ACTIVITY).href);
-  assert.ok(CALENDAR_READ_TOOLS.includes('list_events'), 'the default tool is on the list');
-  for (const name of CALENDAR_READ_TOOLS) {
+test('parseRules: calendar_tool is allowed when its name has a read word and no write word, on any server', async () => {
+  const { parseRules } = await import(pathToFileURL(ACTIVITY).href);
+  const rules = (front: string): string => `---\n${front}\n---\n`;
+  // The tools of the former closed list, on two servers, then other read tools.
+  const before = [
+    'list_events', 'search_events', 'get_event', 'list_calendars',
+    'listEvents', 'searchEvents', 'getEvent', 'listCalendars',
+    'list_gcal_events', 'fetch_gcal_event', 'list_gcal_calendars',
+    'gcal_list_events', 'gcal_get_event', 'gcal_list_calendars',
+  ];
+  for (const name of before) {
     for (const tool of [`mcp__claude_ai_Google_Calendar__${name}`, `mcp__my-cal__${name}`]) {
-      assert.equal(parseRules(`---\ncalendar_tool: ${tool}\n---\n`).calendar_tool, tool);
+      assert.equal(parseRules(rules(`calendar_tool: ${tool}`)).calendar_tool, tool);
     }
   }
-  // A name that only sounds like a read, a write word the list never thought of, or a case
-  // variant is not on the list: refused.
+  for (const tool of ['mcp__m365__outlook_calendar_search', 'mcp__cal__List_Events', 'mcp__cal__searchCalendarEvents', 'mcp__cal__list_events2']) {
+    assert.equal(parseRules(rules(`calendar_tool: ${tool}`)).calendar_tool, tool);
+  }
+  // A write word, no read word, a tool that does two things, or a write word hidden by case or digits: refused.
   for (const tool of [
     'mcp__other__executeWrite', 'mcp__atlassian__executeRead', 'mcp__atlassian__executeDestructive', 'mcp__cal__create_event',
     'mcp__cal__events', 'mcp__cal__search_and_delete_events', 'mcp__cal__list_and_purge_events', 'mcp__cal__listAndUpdate',
-    'mcp__cal__quickAdd', 'mcp__cal__get_or_respond', 'mcp__cal__List_Events', 'mcp__cal__list_events2', 'mcp__m365__outlook_calendar_search',
+    'mcp__cal__quickAdd', 'mcp__cal__get_or_respond', 'mcp__cal__getEventAndSendInvite',
+    'mcp__cal__getEvents_delete2', 'mcp__cal__getDELETEEvent', 'mcp__cal__listEventsAndUpdate', 'mcp__cal__get2delete',
   ]) {
-    assert.throws(() => parseRules(`---\ncalendar_tool: ${tool}\n---\n`), new RegExp(`calendar_tool must be a calendar tool that only reads: after mcp__<server>__ one of ${CALENDAR_READ_TOOLS.join(', ')}; got ${tool}\\.$`), tool);
+    assert.throws(
+      () => parseRules(rules(`calendar_tool: ${tool}`)),
+      (error: Error) => error.message === `worklog-rules.md: front matter calendar_tool must be a tool that only reads: after mcp__<server>__ a word such as list, search, get or read, and no write word such as create, update, delete or respond; got ${tool}.`,
+      tool,
+    );
   }
+  // A tool of the Atlassian server, by the default atlassian_server or by the rules' own.
+  const atlassian = (server: string, tool: string): string =>
+    `worklog-rules.md: front matter calendar_tool must be a tool of the calendar's server, not of atlassian_server (${server}); got ${tool}.`;
+  assert.throws(() => parseRules(rules('calendar_tool: mcp__atlassian__getJiraIssue')), (error: Error) => error.message === atlassian('atlassian', 'mcp__atlassian__getJiraIssue'));
+  assert.throws(() => parseRules(rules('atlassian_server: jira2\ncalendar_tool: mcp__jira2__getEvents')), (error: Error) => error.message === atlassian('jira2', 'mcp__jira2__getEvents'));
+  assert.throws(() => parseRules(rules('calendar_tool: mcp__jira2__getEvents\natlassian_server: jira2')), (error: Error) => error.message === atlassian('jira2', 'mcp__jira2__getEvents'));
+  assert.throws(() => parseRules(rules('atlassian_server: claude_ai_Google_Calendar')), (error: Error) => error.message === atlassian('claude_ai_Google_Calendar', 'mcp__claude_ai_Google_Calendar__list_events'));
 });
 
 // ---------------------------------------------------------------------------------------------

@@ -50,7 +50,8 @@ On the machine where the factory runs:
    Then run `/mcp` in an interactive `claude` session and sign in to your Atlassian site.
 3. **A calendar connector** in Claude Code, for example Google Calendar from claude.ai's
    connectors. Its list tool (for Google Calendar from claude.ai,
-   `mcp__claude_ai_Google_Calendar__list_events`) is what the front matter calls `calendar_tool`.
+   `mcp__claude_ai_Google_Calendar__list_events`) or its search tool (for example
+   `mcp__m365__outlook_calendar_search`) is what the front matter calls `calendar_tool`.
 
 Check both in an interactive session: ask Claude to list your meetings of yesterday and to search
 Jira for `worklogAuthor = currentUser() AND worklogDate = startOfDay(-1d)`. If either asks you to
@@ -139,7 +140,7 @@ optional; it names your connectors, because their tool names depend on how you c
 | Key | Meaning | Default | Allowed values | Example |
 | --- | --- | --- | --- | --- |
 | `atlassian_server` | The name of the Atlassian MCP server the proposal uses: the tools are `mcp__<atlassian_server>__…`. The default, `atlassian`, is passed to the session by the script; another name must be a claude.ai connector's, such as `claude_ai_Atlassian`, because the session loads none of your own MCP servers. | `atlassian` | letters, digits, `_` and `-` | `atlassian_server: atlassian` |
-| `calendar_tool` | The full name of your calendar's list tool | `mcp__claude_ai_Google_Calendar__list_events` | `mcp__<server>__<tool>`: any server (letters, digits, `_` and `-`), and a `<tool>` from this fixed list of calendar tools that only read, because it is allowed in a session that writes nothing: `list_events`, `search_events`, `get_event`, `list_calendars`, `listEvents`, `searchEvents`, `getEvent`, `listCalendars`, `list_gcal_events`, `fetch_gcal_event`, `list_gcal_calendars`, `gcal_list_events`, `gcal_get_event`, `gcal_list_calendars`. Any other tool name is refused. | `calendar_tool: mcp__claude_ai_Google_Calendar__list_events` |
+| `calendar_tool` | The full name of your calendar's tool that lists or searches events | `mcp__claude_ai_Google_Calendar__list_events` | `mcp__<server>__<tool>`: any server (letters, digits, `_` and `-`) other than `atlassian_server`, and a `<tool>` whose name says it reads and does not say it writes. The `<tool>` is split into words at `_`, at letter/digit boundaries and at camelCase boundaries, case ignored. At least one word must be `list`, `search`, `get`, `find`, `fetch`, `read`, `query`, `lookup`, `view` or `show`. No word may be `create`, `add`, `insert`, `new`, `update`, `edit`, `patch`, `modify`, `change`, `set`, `put`, `post`, `upsert`, `save`, `write`, `delete`, `remove`, `purge`, `clear`, `cancel`, `respond`, `reply`, `accept`, `decline`, `rsvp`, `send`, `invite`, `forward`, `share`, `move`, `copy`, `import`, `book`, `schedule`, `subscribe`, `unsubscribe`, `mark`, `execute`, `run` or `quick`, nor `and`, `or` or `then`. The scripts judge only the name, so name a tool that only reads. The name check is enough because the proposal's session allows this one tool and no other tool of its server. | `calendar_tool: mcp__claude_ai_Google_Calendar__list_events` or `calendar_tool: mcp__m365__outlook_calendar_search` |
 | `projects` | The Jira project prefixes that count as tickets in your activity | every key such as `ABC-12`, except `UTF`, `SHA`, `ISO`, `RFC`, `CVE`, `GHSA`, `TLS`, `HTTP`, `ES` and `ECMA` | a list of prefixes, each an upper-case letter and up to 19 of `A-Z`, `0-9`, `_` | `projects: [ABC, XYZ]` |
 
 An unknown key or an invalid value stops the scripts with one line naming the key and the form

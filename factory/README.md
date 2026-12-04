@@ -75,8 +75,8 @@ bin/sf queue force <workspace> <ticket>        # Start anyway: the queued ticket
 bin/sf say <workspace> <ticket> <message...>   # a user message into the session; on a handed-over job it is Ask for changes (section Hand-over to your checkout); needs sf serve
 bin/sf quickfix <workspace> <ticket> <message...>  # a quick fix of a job ready for review or handed over: one turn, then MR preparation without a review round while the change stays small and away from sensitive paths, else the full loop (Quick fix, below); needs sf serve
 bin/sf review <workspace> <ticket>             # retry a failed Claude review (needs_human with review_failed); needs sf serve
-bin/sf retry <workspace> <ticket>              # retry a transient MR preparation failure (fetch_failed, mr_serve_restarted, mr_interrupted, mr_commit_failed, mr_rebase_failed, mr_failed, last_review_failed) or a stop of the guard (guard_hit, guard_terms_invalid, guard_failed), a test command that could not run (tests_unavailable) or a part whose `builds_on` ticket has no prepared commit (builds_on_not_ready) without a new review; on mr_push_failed: push again; needs sf serve
-bin/sf accept <workspace> <ticket>             # accept the last iteration over a stopped gate (gate_rounds, gate_budget, gate_failed) or a ledger stop (review_churn, review_disputed), with a clean Claude review or none on the job, or at the Fix round limit (iteration_limit) whatever the last verdict, and prepare the MR; or skip the simplification pass's suggestions (simplify_offered); needs sf serve
+bin/sf retry <workspace> <ticket>              # retry a transient MR preparation failure (fetch_failed, mr_serve_restarted, mr_interrupted, mr_commit_failed, mr_rebase_failed, mr_failed, last_review_failed) or a stop of the guard (guard_hit, guard_terms_invalid, guard_failed), a test or e2e command that could not run (tests_unavailable, e2e_unavailable) or a part whose `builds_on` ticket has no prepared commit (builds_on_not_ready) without a new review; on mr_push_failed: push again; needs sf serve
+bin/sf accept <workspace> <ticket>             # accept the last iteration over a stopped gate (gate_rounds, gate_budget, gate_failed) or a ledger stop (review_churn, review_disputed), with a clean Claude review or none on the job, or at the Fix round limit (iteration_limit) whatever the last verdict, or over the workspace's tests or e2e specs (tests_failed, tests_unavailable, e2e_failed, e2e_unavailable: without passing them), and prepare the MR; or skip the simplification pass's suggestions (simplify_offered); needs sf serve
 bin/sf simplify <workspace> <ticket>           # apply the simplification pass's suggestions (needs_human with simplify_offered): one Fix section "Simplify", reviewed as usual; needs sf serve
 bin/sf settle <workspace> <ticket> <id> accept|fix [note...]  # settle an escalated or contested finding of the ledger (needs_human); needs sf serve
 bin/sf status [<workspace> <ticket>]           # one job (with its worktree, sensitive, out-of-scope and deleted paths) or all jobs, with estimated cost and elapsed time, and the dashboard's full URL; works without sf serve
@@ -700,7 +700,7 @@ relative one is one warning at start, and the dashboard then shows none.
 | `SF_MAX_TURNS` | `150` | `maxTurns` of every Implementer turn. |
 | `SF_TURN_LIMIT_CONTINUES` | `1` | Continuations the factory sends by itself, per chain of Implementer turns, after a turn that reached `SF_MAX_TURNS` while making progress (SF-069, below); `0` to `10`, `0` stops at the first limit. |
 | `SF_TOOL_STALL_MIN` | `10` | Minutes a Bash call of the Implementer may stay open with no process of its command running before the runner ends the turn and sends the turn's instruction again, once per chain (SF-315, **The stalled command** in section Jobs); `0` to `60`, `0` turns the watch off. |
-| `SF_MAX_ITERATIONS` | `3` | Review rounds without progress a job may have (the job's `stalled_fixes`): a round that asks for a Fix while no fewer blocker and major ledger entries are open than after any earlier such round (the job's `least_open`), or that reopens a fixed or left entry. The round that reaches the limit has its Fix refused (`iteration_limit`, job `needs_human`): its items become open ledger entries, and the stop can be accepted whatever the last verdict (SF-131), with the open findings listed on the Merge request screen. A round that lowers the open findings does not count; the first round that asks for a Fix sets the low. An `sf say` turn does not count, nor a Tests Fix (SF-128, section MR preparation: `TEST_FIX_ROUNDS` bounds those). The job's `fixes` still counts every Fix section. A job whose Task says `important: true` is never stopped by it. |
+| `SF_MAX_ITERATIONS` | `3` | Review rounds without progress a job may have (the job's `stalled_fixes`): a round that asks for a Fix while no fewer blocker and major ledger entries are open than after any earlier such round (the job's `least_open`), or that reopens a fixed or left entry. The round that reaches the limit has its Fix refused (`iteration_limit`, job `needs_human`): its items become open ledger entries, and the stop can be accepted whatever the last verdict (SF-131), with the open findings listed on the Merge request screen. A round that lowers the open findings does not count; the first round that asks for a Fix sets the low. An `sf say` turn does not count, nor a Tests or E2E Fix (SF-128, SF-326, section MR preparation: `TEST_FIX_ROUNDS` and `E2E_FIX_ROUNDS` bound those). The job's `fixes` still counts every Fix section. A job whose Task says `important: true` is never stopped by it. |
 | `SF_QUICK_FIX_MAX_LINES` | `30` | The added plus deleted lines a quick fix's change since the hand-over may have and still skip the review round (`sf quickfix`, Quick fix below); over it, the full loop. |
 | `SF_QUICK_FIX_MAX_FILES` | `2` | The files a quick fix's change since the hand-over may touch and still skip the review round; over it, the full loop. |
 | `SF_CLAUDE` | bundled binary | Absolute path of the Claude Code executable (`pathToClaudeCodeExecutable`). |
@@ -732,6 +732,7 @@ relative one is one warning at start, and the dashboard then shows none.
 | `SF_GATE_MAX_TOKENS` | `5000000` | The gate's token budget for every started 2,000 changed lines of the job's change at the reviewed iteration (its `meta.json` files; at least once; once when they cannot be read): input plus output tokens of all its gate runs (the job's `gate_tokens`). A change of up to 2,000 lines gets this, one of 2,001 to 4,000 twice this. A gate does not start at the budget, and a run that goes over it is not applied (`gate_budget`, job `needs_human`). A message at the stop starts the count again from the tokens used so far. A job whose Task says `important: true` is never stopped by it. |
 | `SF_GATE_TIMEOUT_MS` | `900000` | How long one gate run may take; then SIGTERM, and SIGKILL 5 s later (`gate_failed`). |
 | `SF_TEST_TIMEOUT_MS` | `1800000` (30 min) | How long one run of a workspace's `test_command` may take (SF-128, section MR preparation), 1 to 14400000 (4 h), by the clock, the time the machine sleeps included (SF-152); then its process group is killed with SIGKILL and the run failed (a Tests Fix that names the timeout). |
+| `SF_E2E_TIMEOUT_MS` | `1800000` (30 min) | How long one run of a workspace's `e2e_command` may take (SF-326, section MR preparation), 1 to 14400000 (4 h), by the clock, the time the machine sleeps included, counted from the grant of the e2e lock (the port checks and the sandbox's preparation count, the wait for the lock does not); then its process group is killed with SIGKILL and the run failed (an E2E Fix that names the timeout). For example `SF_E2E_TIMEOUT_MS=3600000` gives each run an hour. |
 | `SF_GATE_LEVEL` | `auto` | The gate level of each iteration (SF-092, section Jobs): `auto` by the risk of the job's change (`full`, `light` or `none`); `full` runs the gate in every round, as before SF-092. Empty is the default; anything else refuses to start (`invalid_config`). |
 | `SF_GATE_FULL_PATHS` | empty | Comma-separated globs (as `SF_SENSITIVE_PATHS`) whose changed paths make an iteration's gate level `full`. |
 | `SF_SMOKE_MODEL` | `haiku` | The model of `sf smoke`'s job (section Live smoke test): its `SF_MODEL` and `SF_REVIEW_MODEL` (Implementer, Claude review, Task check). |
@@ -1142,7 +1143,9 @@ A new file or event that no older factory reads, and that changes the meaning of
 read, is not a change of the format. So SF-128 kept `STATE_VERSION` at 1: its `tests-<N>.json`
 records are read only by the factory that writes them, `job.json` gained no field (the Tests Fix
 rounds are counted from those records), and an older Stream shows the new `tests_started` and
-`tests` events as factory notes (`src/job-stream.ts`, its last fallback).
+`tests` events as factory notes (`src/job-stream.ts`, its last fallback). SF-326 kept it too: its
+`e2e-<N>.json` records and its `e2e_waiting`, `e2e_started` and `e2e` events are new files and
+events that no older factory reads.
 
 ## Task check
 
@@ -3523,7 +3526,8 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    `target_commit`. For a job with `builds_on`, `builds_on_commit` becomes the target commit when
    the target is that ticket's prepared commit, and `null` when it is the base. A rebase left in progress by a restart of `sf serve` is aborted first.
 2. State `preparing_mr`, `mr_attempts + 1`; with a `test_command` in the workspace's entry of
-   `workspaces.json`, the **test step** comes first (SF-128, below), and then the **MR text turn**:
+   `workspaces.json`, the **test step** comes first (SF-128, below), with an `e2e_command` the
+   **e2e step** after it (SF-326, below), and then the **MR text turn**:
    one turn in the same session
    with the deny list of every turn (all mutating Git commands stay denied) and `mrPrompt`
    (`src/prompts.ts`). The prompt names the target and, on a retry, the previous error. It asks
@@ -3621,6 +3625,56 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
      review), and the iteration's record becomes `accepted_failing` with a `tests` event, so the
      step is skipped.
      `sf retry` runs the command again after `tests_unavailable`. `sf say` gives a direction.
+
+   **The e2e step** (SF-326, `src/e2e-command.ts`). With an `e2e_command` in the workspace's entry,
+   the factory runs it before the MR text turn: after the test step has passed (or was accepted)
+   when the entry has a `test_command`, and without a test step when it has none. It runs on every
+   way into MR preparation, as the test step; it is skipped when the iteration's `e2e-<N>.json`
+   already says `passed` or `accepted_failing`, and a part's move to the next part runs none.
+   Without the key nothing of this happens. It is registered among the job's running
+   reviews (`RunningReview.reviewer` `e2e`), its end takes the job lock, and Abort and `stop()`
+   cancel it, a wait for the lock included.
+   - **One run at a time on the machine.** Two runs on one backend break each other, so the run
+     holds the host-wide e2e lock, `flock(2)` on `<state dir>/e2e.lock` (by default
+     `~/.local/state/software-factory/e2e.lock`, `src/e2e-lock.ts`), and only around the run. Its
+     holder writes a line naming itself into the file and empties it before it lets go; a job that
+     has to wait writes an `e2e_waiting` event, and its Stream says `e2e: waits for the e2e lock,
+     held by <holder>`. A script of the user takes the same lock with
+     `flock ~/.local/state/software-factory/e2e.lock <command>`, and each side waits for the other.
+     `SF_E2E_TIMEOUT_MS` counts from the lock's grant.
+   - **The sandbox and its network.** The command runs in the test step's sandbox (the same mounts,
+     path denials, environment, timeout kill and watched paths), which keeps its own network
+     namespace. The run reaches only the workspace's `e2e_ports` of the host's `127.0.0.1`: the
+     factory makes a run directory (0700, bound read-only in the sandbox) with one Unix socket per
+     listed port, behind which the factory's bridge connects only to `127.0.0.1:<port>`, and inside
+     the sandbox the factory's forwarder (`src/e2e-forward.ts`), never job code, listens on
+     `127.0.0.1` and `::1` of each port before the command starts and pipes each connection to its
+     socket. No other port and no other host is reachable, because the specs are job-written code
+     and the backend's data is the only thing they need. A port that does not answer before the
+     run, or that stops answering in a failed run, makes the run `unavailable`. The run directory
+     goes when the run ends.
+   - **The command's contract.** `E2E_CHANGED_FILES` names a file of the job's changed paths, one
+     per line, relative to the worktree, and `E2E_BASE_COMMIT` holds the iteration's base commit,
+     so the command can pick the specs to run. A line of its output that begins with
+     `E2E-FAILED: ` names a failing test (at most 50 are kept). Exit 0 passes; exit 126 or 127
+     says the command cannot run (`unavailable`, never a Fix); any other exit, or the timeout,
+     fails.
+   - **The record and the Stream.** Each run writes `e2e-<N>.json` (the test record's fields,
+     `ports` and `failed_tests`) and the event `e2e`, and a run that got the e2e lock writes the
+     event `e2e_started` at the grant first (one that could not run before it, as when the lock or
+     the sandbox failed, writes only `e2e`); the Stream shows each e2e event as one line, without
+     the output.
+   - **A failure is a bounded Fix.** Up to `E2E_FIX_ROUNDS` (2) failed records, the factory writes
+     `## Fix N: E2E` (the command, where its network reached, how it ended, the failing tests it
+     listed and the output's last lines) and the job goes to `working`, as for a Tests Fix; one
+     more failure stops it: `needs_human` with `e2e_failed`. A run that cannot happen (a port that
+     does not answer, the lock or the sandbox that fails, exit 126 or 127) stops it with
+     `e2e_unavailable`. As with the test run, a file the run leaves in the worktree that Git does
+     not ignore sends the change back to review (step 3), and a run that changes `.git`,
+     `.claude/**`, `.mcp.json` or `.codex/**` fails.
+   - **The choices.** `sf accept` takes both stops as the test step's and goes on without passing
+     e2e specs (the record becomes `accepted_failing`); `sf retry` runs the e2e step again after
+     `e2e_unavailable`; `sf say` gives a direction.
 3. When that turn ends while the iteration's last review (section Jobs) still runs, or after an
    Accept over a stop or a Retry, if the iteration has no record of a last review run, the job
    stays `preparing_mr` and everything below waits for that run to end (at most its 10 minutes,
@@ -3650,13 +3704,14 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    user's simplifications are not findings and stay out. `### Accepted over a stop`: the user's
    Accept over a stop (the override of `sf accept`, above). A job whose `mr.md` was written with these
    subsections keeps them in its text until the user deletes them.
-   With a record of the test step for the iteration (SF-128), the factory writes `### Checks` at
-   the end of `## Testing` (`withChecks`), replacing any `### Checks` there, at every preparation:
-   one line, the command and its result, ``- `<command>`: passed in 4 min 12 s.``, ``- `<command>`:
-   failed (exit 1).`` or ``- `<command>`: could not run (<reason>).``, for a run the user accepted
-   too. A text the user saved (SF-080) gets it too, cleaned by the
-   guard as the factory's lines are, and is written back to `mr.md` with it, so the commit message
-   always carries it.
+   With a record of the test step or the e2e step for the iteration (SF-128, SF-326), the factory
+   writes `### Checks` at the end of `## Testing` (`withChecks`), replacing any `### Checks` there,
+   at every preparation: one line per step, the command and its result, ``- `<command>`: passed in
+   4 min 12 s.``, ``- `<command>`: failed (exit 1).`` or ``- `<command>`: could not run
+   (<reason>).``, for a run the user accepted too; the e2e step's line comes after the test step's,
+   as ``- `<command>` (e2e): passed in 4 min 12 s.``. A text the user saved (SF-080) gets it too,
+   cleaned by the guard as the factory's lines are, and is written back to `mr.md` with it, so the
+   commit message always carries it.
    The guard (SF-122) then cleans the lines the factory added (every line that is not a line of
    the Implementer's text): each match of a term on them becomes `[removed by the guard]`
    (`redactAdded`), and the cleaned text is the factory text from here on. When the commit is made
@@ -3766,6 +3821,8 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    | `guard_failed` | a scan of the guard failed: a Git command, a diff over 16 MiB, or an environment or token file that could not be read for the secret check; at the push of a workspace with `"guard": true`, also LFS files in the pushed range (the guard cannot read their content; section Approve) |
    | `tests_failed` | the workspace's tests still failed after `TEST_FIX_ROUNDS` (2) Tests Fixes (SF-128): the command and the exit code (or the timeout) in the message; Accept, or `sf say` |
    | `tests_unavailable` | the workspace's tests could not run (SF-128): bwrap missing, the sandbox did not start, a spawn error, or exit 126 or 127; the reason is the message's first line; Retry, Accept, or `sf say` |
+   | `e2e_failed` | the workspace's e2e specs still failed after `E2E_FIX_ROUNDS` (2) E2E Fixes (SF-326): the command and the exit code (or the timeout) in the message; Accept, or `sf say` |
+   | `e2e_unavailable` | the workspace's e2e specs could not run (SF-326): a listed port that did not answer before the run or stopped answering in a failed run, the e2e lock or the sandbox that failed, a spawn error, or exit 126 or 127; the reason is the message's first line; Retry, Accept, or `sf say` |
 
    A failed MR text turn keeps its own code (for example `turn_failed` or `sandbox_unavailable`).
    Fix with `sf say` (its iteration is reviewed again, and a clean verdict prepares again) or by
@@ -3779,8 +3836,9 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    `mr_serve_restarted`, `mr_interrupted` (paused as MR preparation began), `mr_commit_failed`,
    `mr_rebase_failed`, `mr_failed`, `last_review_failed`, or a stop of the guard (`guard_hit`, `guard_terms_invalid`,
    `guard_failed`, SF-122: after a `!` line in `guard-terms.txt`, for example; the change check runs
-   first), or `tests_unavailable` (SF-128: the test step runs again), or `builds_on_not_ready`
-   (step 1: the ticket the job builds on has a prepared commit again) (`MR_RETRY_CODES` in
+   first), or `tests_unavailable` (SF-128: the test step runs again), or `e2e_unavailable`
+   (SF-326: the e2e step runs again), or `builds_on_not_ready` (step 1: the ticket the job builds
+   on has a prepared commit again) (`MR_RETRY_CODES` in
    `src/execution/shared.ts`, derived from the stop table of `src/stops.ts`), with the worktree,
    no `prepared_commit` and a clean Claude review of the last iteration; anything else is
    `invalid_state` naming the state and code. Retry runs the iteration's last review before the
@@ -4971,6 +5029,8 @@ words of each row, keyed by `stop_code`:
 | `iteration_limit` | decision | Fix round limit reached | Give a direction |
 | `tests_failed` | decision | Tests keep failing | Decide |
 | `tests_unavailable` | error | Tests could not run | Retry (Decide after a conflict turn) |
+| `e2e_failed` | decision | E2E specs keep failing | Decide |
+| `e2e_unavailable` | error | E2E specs could not run | Retry (Decide after a conflict turn) |
 | `max_turns` | decision | Turn limit reached | Tell it to go on |
 | `gate_failed` | error | Codex gate gave no verdict | Decide |
 | `review_failed` | error | Claude review could not run | Retry review |
@@ -5012,6 +5072,8 @@ confirmation where it has one; *Tell it to go on* is a message, "Go on." when th
 | `iteration_limit` | the open blocker and major ledger entries | Accept and prepare MR (whatever the last verdict), Tell it to go on (the held-back findings and a new count), Send, Restart…, Abort… |
 | `tests_failed` | the whole message | Accept and prepare MR (with a clean Claude review; without passing tests), Send, Abort… |
 | `tests_unavailable` | the whole message | Retry (the test step again; no Retry after a conflict turn), Accept and prepare MR (with a clean Claude review), Send, Abort… |
+| `e2e_failed` | the whole message | Accept and prepare MR (with a clean Claude review; without passing e2e specs), Send, Abort… |
+| `e2e_unavailable` | the whole message | Retry (the e2e step again; no Retry after a conflict turn), Accept and prepare MR (with a clean Claude review), Send, Abort… |
 | `max_turns` | nothing | Tell it to go on, Abort… |
 | `gate_failed` | the gate's error | Accept and prepare MR (with a clean Claude review), Tell it to go on, Abort… |
 | `review_failed` | the review's error | Retry review, Abort… |
@@ -7049,7 +7111,17 @@ list` shows it when it is on, the dashboard's Edit keeps it; each create reads i
 anything else makes the file invalid) is the command the factory runs in a sandbox on the reviewed
 worktree before the job is ready (section MR preparation, the test step); without it nothing runs.
 Edit the file to set it (`sf workspace add` and the dashboard's form do not show it; the Edit keeps
-it); it is read at each preparation. The optional `auto_queue` (SF-234: `true` or `false`, absent is
+it); it is read at each preparation. The optional `e2e_command` (SF-326: as `test_command`) is the
+command the factory runs after the test command (without one, on its own), one run at a time on
+the machine, in the same sandbox (section MR preparation, the e2e step); without it nothing runs. The optional `e2e_ports`
+(1 to 8 distinct ports from 1024 to 65535, only with `e2e_command`; anything else makes the file
+invalid) are the ports of the host's `127.0.0.1` that run may reach, for example
+`"e2e_ports": [8080, 4200]`; without it the run reaches no port. The command gets
+`E2E_CHANGED_FILES` (a file of the changed paths, one per line) and `E2E_BASE_COMMIT`, names its
+failing tests on lines that begin with `E2E-FAILED: ` (at most 50 are kept), and says with exit 126
+or 127 that it cannot run (`e2e_unavailable`, never a Fix). Edit the file to set both
+(`sf workspace add` and the dashboard's form do not show them; the Edit keeps them); they are read
+at each preparation. The optional `auto_queue` (SF-234: `true` or `false`, absent is
 `false`, any other value makes the file invalid) puts a ticket whose plan is ready into the run
 queue by itself (section Run queue, Queued by itself); edit the file to set it (the Edit keeps it);
 it is read each time a check ends. The optional `last_review_skill` (SF-309: an absolute path; a
@@ -7068,7 +7140,7 @@ The optional `description`, `app` and `digest: {track, my_work}`, and the top-le
 settings, are the morning digest's (SF-103, section Morning digest); the optional top-level
 `explain: {on, language, model}` is the stop explanations' (SF-106, section Stop explanations). The Workspaces drawer's Edit
 changes an existing workspace's path, description, app, hand-over, colour, label and digest switches (the
-name stays; `work_checkout`, `rules_skip`, `guard`, `test_command`, `last_review_skill`, `notify`, `auto_queue`, `auto_planner` and `issue_import` are kept): its body has every field, `""` removes the
+name stays; `work_checkout`, `rules_skip`, `guard`, `test_command`, `e2e_command`, `e2e_ports`, `last_review_skill`, `notify`, `auto_queue`, `auto_planner` and `issue_import` are kept): its body has every field, `""` removes the
 description, the app and the label, `"default"` the handoff, `"auto"` the color, and a body without
 `label` keeps the label; the path is checked as Add checks it, and a path change while the workspace has a live job is `workspace_busy`.
 

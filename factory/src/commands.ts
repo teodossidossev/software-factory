@@ -139,12 +139,12 @@ export const COMMANDS = {
   },
   retry: {
     name: 'retry', args: ['<workspace>', '<ticket>'],
-    description: 'Retry a transient MR preparation failure (fetch_failed, mr_serve_restarted, mr_interrupted, mr_commit_failed, mr_rebase_failed, mr_failed) or a stop of the guard (guard_hit, guard_terms_invalid, guard_failed) or a test command that could not run (tests_unavailable) or a part whose earlier part has no prepared commit (builds_on_not_ready) without a new review; on mr_push_failed: push again',
+    description: 'Retry a transient MR preparation failure (fetch_failed, mr_serve_restarted, mr_interrupted, mr_commit_failed, mr_rebase_failed, mr_failed) or a stop of the guard (guard_hit, guard_terms_invalid, guard_failed) or a test or e2e command that could not run (tests_unavailable, e2e_unavailable) or a part whose earlier part has no prepared commit (builds_on_not_ready) without a new review; on mr_push_failed: push again',
     run: (s, [w = '', t = '']) => s.execution.retryMr(w, t),
   },
   accept: {
     name: 'accept', args: ['<workspace>', '<ticket>'],
-    description: 'Accept a clean Claude review over a stopped gate (needs_human with gate_rounds, gate_budget or gate_failed) or a ledger stop (review_churn, review_disputed) or the Fix round limit (iteration_limit) or the workspace\'s tests (tests_failed, tests_unavailable: without passing tests) and prepare the MR; on simplify_offered: skip the suggestions (listed on the Merge request screen)',
+    description: 'Accept a clean Claude review over a stopped gate (needs_human with gate_rounds, gate_budget or gate_failed) or a ledger stop (review_churn, review_disputed) or the Fix round limit (iteration_limit) or the workspace\'s tests or e2e specs (tests_failed, tests_unavailable, e2e_failed, e2e_unavailable: without passing them) and prepare the MR; on simplify_offered: skip the suggestions (listed on the Merge request screen)',
     run: (s, [w = '', t = '']) => s.execution.acceptGate(w, t),
   },
   simplify: {

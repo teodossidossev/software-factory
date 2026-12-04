@@ -96,6 +96,12 @@ refused), and the factory's test command passed in a sandbox without network on 
   `.claude`, `.mcp.json` or `.codex` fails; so does one where any of them is a link, before it
   starts. The merge runs them again, in the same sandbox, on the change merged into the base as
   it is now; a conflict or a failure refuses the merge, and nothing is merged.
+- **E2e specs reach only the listed ports.** A workspace's e2e command runs after its tests (when
+  it has any) in the same sandbox, with the same limits. Its network stays its own: it reaches
+  only the ports the workspace lists in `e2e_ports`, on `127.0.0.1` of this machine, through the
+  factory's own forwarder and bridge, and no other service, socket or host. One e2e
+  run at a time runs on the machine (a host-wide lock, which a script takes too with `flock`), so
+  two of the factory's runs never use a backend at the same time.
 - **What is committed is what the reviewers saw.** Every published iteration records the tree the
   factory's commit would have: the worktree's change built in a temporary index, without
   `.software-factory/` (the MR text, the steps checklist). MR preparation stages the worktree's
@@ -307,6 +313,9 @@ refused), and the factory's test command passed in a sandbox without network on 
   never pushed without your go.
 - **The test command runs only where it is set.** The company workspaces have none yet, so their
   jobs reach the merge request without a test run.
+- **An e2e run reaches the backend's data.** Through the listed ports it can read and change
+  whatever the backend behind them holds, so list the backend's ports only, of a backend whose
+  data a test may change.
 - **Outside the home directory** a sandboxed command still reads what the system lets any user
   read (`/etc`, `/opt`).
 - **A planner's shell can open Unix sockets** on Linux unless Claude Code's seccomp filter is

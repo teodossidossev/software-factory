@@ -365,6 +365,8 @@ export interface IterationMeta {
   // src/guard.ts against base_commit, in a temporary index); absent in a meta.json written without it.
   commit_tree?: string;
   delta?: IterationDelta;
+  // The workspace's rule checks at the publish (src/rule-checks.ts, checkIteration); absent when it has neither rules nor problems of checks.json, or the Task file could not be read.
+  rule_checks?: import('./rule-checks.js').RuleChecks;
 }
 
 // iterations/NNN/review.json: the Claude review of the iteration, or why it failed. review_method

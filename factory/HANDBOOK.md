@@ -234,6 +234,7 @@ lands_after: [PROJ-120, web/WEB-7]   # optional: the tickets this one waits for;
 check: required       # optional: required (always a Task check) or skip (never); without it only a Task that is not small is checked
 review: claude        # optional: claude (the Claude review and the Codex gate in one round) or codex (the gate alone); without it the user's SF_CLAUDE_REVIEW decides
 important: true       # optional: only when the user calls the ticket important: the three loop limits (SF_MAX_ITERATIONS, SF_GATE_MAX_ROUNDS, the gate budget) do not stop its job
+agreed_files: 14      # optional: only when the user agrees to a change of more files than the workspace's norm: the most files the change may have before the rule checks' changed_files_over_norm finds it
 size: medium          # optional: small, medium or complex, your estimate; picks the job's lead-time target (any other value or none: medium)
 part_of: PROJ-100     # optional: the task this slice belongs to (a ticket name)
 slice: 2/5            # optional: this slice's number and the count, 1 <= N <= M <= 20
@@ -476,6 +477,10 @@ with every iteration. The Context owner does not review.
 - A path outside the Task's scope (one neither its `scope` nor its `may_touch` names) needs a
   reason tied to the Task: the verdict names it in `accepted_sensitive` and says why in its
   summary; otherwise it is a major fix item, whatever severity the reviewer gives it.
+- The Report's `## Rule checks` lists what the workspace's rule checks found: facts the factory
+  has already raised as its own fix items. Do not raise them again as your findings; naming one
+  in `accepted_sensitive` changes nothing. When a rule fired on something it should not have, say
+  so in one line of the summary, and why.
 - Do not request stylistic changes the repository standards do not require.
 - The decision documents (`<decision_documents>` in the prompt: the glossary, the decision
   records, the architecture pages) say what was decided about the product. Read those that bear

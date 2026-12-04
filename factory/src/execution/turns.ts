@@ -18,11 +18,12 @@ import { checkLastReviewSend, dismissShownComments, sendShownComments } from '..
 import { answerFix, escalationMessage, headings, heldBackNote, type LedgerEntry, roundProgress, type RoundProgress, userFixItems } from '../ledger.js';
 import { rebaseInProgress } from '../mr.js';
 import { checkSuggestionSend, removeSuggestion, sendShownSuggestion } from '../planner.js';
-import { buildPatch, changedFilesSection, fileChanges, iterationDelta, notificationLine, type Patch } from '../patch.js';
+import { buildPatch, changedFilesSection, fileChanges, iterationDelta, notificationLine, type Patch, treeChanges } from '../patch.js';
 import { factoryPrompt, iterationCost, quickFixNote, roundUsd } from '../prompts.js';
 import { quickFixBaseline, quickFixRecord, withoutQuickFix } from '../quick-fix.js';
 import { DENIED_TOOLS, type Marks, marksOf } from '../rules.js';
-import type { Workspace } from '../registry.js';
+import { configDir, type Workspace } from '../registry.js';
+import { checkIteration } from '../rule-checks.js';
 import { copyRulesRecord, readJobRules } from '../rules-docs.js';
 import { fixContent } from '../review.js';
 import { reviewBase } from '../review-base.js';
@@ -411,6 +412,8 @@ export class TurnsPart {
     const previous = number > 1 ? await this.#store.jobs.readMeta(workspaceName, ticket, number - 1) : undefined;
     const changes = await fileChanges(live.cwd, job.base_commit!, built.files, await this.#marks(live.workspace, ticket));
     const commitTree = await worktreeTree(live.cwd, job.base_commit!);
+    // The workspace's rule checks on the iteration's change (src/rule-checks.ts; a cut Patch's added lines counted on the whole change): a section of the Report after the file list, and meta.json's rule_checks.
+    const checked = await checkIteration({ workspace: live.workspace, ticket, configDir: configDir(), files: changes, patch: built.patch, truncated: built.truncated, previous, earlier: (n) => this.#store.jobs.readMeta(workspaceName, ticket, n), counts: (paths) => treeChanges(live.cwd, job.base_commit!, commitTree, paths) });
     const clean = job.clean?.iteration;
     // A baseline meta.json that cannot be read skips the delta (iterationDelta says why).
     const baseline = clean === undefined ? undefined : await this.#store.jobs.readMeta(workspaceName, ticket, clean).catch((error: unknown): undefined => {
@@ -418,7 +421,7 @@ export class TurnsPart {
       return undefined;
     });
     const delta = clean === undefined ? {} : { delta: await iterationDelta(live.cwd, clean, baseline, { tree: commitTree, truncated: built.truncated, files: changes }) };
-    const sections = [outcome.text.trim() || '(The Implementer wrote no report text.)', ...extraSections, changedFilesSection(built.files, built.truncated, changes)];
+    const sections = [outcome.text.trim() || '(The Implementer wrote no report text.)', ...extraSections, changedFilesSection(built.files, built.truncated, changes), ...(checked.section === undefined ? [] : [checked.section])];
     if (outcome.denials.length > 0) {
       sections.push(['## Denied actions', '', ...outcome.denials.map((tool) => `- ${tool}`)].join('\n'));
     }
@@ -443,6 +446,7 @@ export class TurnsPart {
         base_commit: job.base_commit!,
         commit_tree: commitTree,
         ...delta,
+        ...(checked.checks === undefined ? {} : { rule_checks: checked.checks }),
       },
     });
     // The carried spend is in this iteration's cost now.

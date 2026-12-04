@@ -6,6 +6,7 @@
 // job lock and applies the outcomes to the job.
 import * as z from 'zod/v4';
 import type { ReviewItem, Severity } from './review.js';
+import type { RuleChecks, RuleFinding } from './rule-checks.js';
 
 export const LEDGER_STATUSES = ['open', 'fixed', 'contested', 'escalated', 'left', 'accepted_risk', 'user_fix'] as const;
 export type LedgerStatus = (typeof LEDGER_STATUSES)[number];
@@ -71,9 +72,64 @@ export interface FixItem {
 export const SENSITIVE_PROBLEM = 'Undeclared sensitive path.';
 export const SCOPE_PROBLEM = "Outside the Task's scope.";
 export const FACTORY_PROBLEMS: readonly string[] = [SENSITIVE_PROBLEM, SCOPE_PROBLEM];
-const isFactory = (entry: { problem: string }): boolean => FACTORY_PROBLEMS.includes(entry.problem);
+// The problem's prefix of the factory's item for a finding of the workspace's rule checks
+// (ruleItems): "Breaks the workspace's rule <id>.". Settled like a marked path's entry (the factory
+// raises it again each round while the rule finds it), but no reviewer's acceptance covers it.
+export const RULE_PROBLEM_PREFIX = "Breaks the workspace's rule ";
+// Whether a problem is the factory's own: a marked path's, or a rule finding's.
+export const isFactoryProblem = (problem: string): boolean => FACTORY_PROBLEMS.includes(problem) || problem.startsWith(RULE_PROBLEM_PREFIX);
+const isFactory = (entry: { problem: string }): boolean => isFactoryProblem(entry.problem);
 // The key of a factory item or entry: its path and problem.
 export const factoryKey = (entry: { path: string; problem: string }): string => `${entry.problem}\n${entry.path}`;
+
+// The response of an open rule entry the rule checks no longer find (applyVerdict, step 5).
+export const RULE_GONE = "The workspace's rule checks no longer find it.";
+const RULE_ASK = ' Change it so the rule holds, or contest a finding the rule should not cover (the user settles it).';
+const isFinding = (value: unknown): value is RuleFinding => typeof value === 'object' && value !== null
+  && typeof (value as RuleFinding).rule === 'string' && typeof (value as RuleFinding).path === 'string' && typeof (value as RuleFinding).message === 'string';
+
+// Where a finding is, after the rule's message: its lines (the first 10, then how many more), or
+// on the whole change the count of changed files and the limit; '' for an added or Markdown file.
+function ruleWhere(finding: RuleFinding): string {
+  if (finding.path === '.' && finding.count !== undefined && finding.limit !== undefined) {
+    return ` ${finding.count} changed files, more than ${finding.limit}.`;
+  }
+  const lines = Array.isArray(finding.lines) ? finding.lines : [];
+  const more = (finding.matches ?? lines.length) - lines.length;
+  return lines.length === 0 ? '' : ` Lines ${lines.join(', ')}${more > 0 ? ` and ${more} more` : ''}.`;
+}
+
+// The problem of a finding's item and entry: "Breaks the workspace's rule <id>.".
+const ruleProblem = (finding: RuleFinding): string => `${RULE_PROBLEM_PREFIX}${finding.rule}.`;
+
+// The factory's fix items for an iteration's rule checks (meta.json's rule_checks,
+// src/rule-checks.ts): one per rule and path, major, quoting the rule; of a delta round only those
+// on its judged paths and those on the whole change ('.'); none whose ledger entry the user
+// accepted as a risk. A finding not of its shape in meta.json is skipped.
+export function ruleItems(checks: RuleChecks | undefined, judged: readonly string[], ledger: readonly LedgerEntry[]): ReviewItem[] {
+  const accepted = new Set(ledger.filter((entry) => entry.status === 'accepted_risk').map(factoryKey));
+  const findings: unknown = checks?.findings;
+  return (Array.isArray(findings) ? findings : []).filter(isFinding)
+    .filter((finding) => finding.path === '.' || judged.includes(finding.path))
+    .map((finding): ReviewItem => ({ severity: 'major', path: finding.path, problem: ruleProblem(finding), expected: `${finding.message}${ruleWhere(finding)}${RULE_ASK}` }))
+    .filter((item) => !accepted.has(factoryKey(item)));
+}
+
+// The open rule entries (factoryKey) a round keeps open though it raises no item for them
+// (applyVerdict's keep, step 5): all of them when the iteration's check cannot tell a finding is
+// gone (no record: the Task file or meta.json could not be read, or the workspace has no rule now;
+// a problem of checks.json, so a rule may not have run; findings past the limit; files the cut
+// Patch left unchecked); otherwise those whose finding the record still holds (a delta round
+// raises only its judged paths' and '.').
+export function ruleKept(checks: RuleChecks | undefined, ledger: readonly LedgerEntry[]): Set<string> {
+  const open = ledger.filter((entry) => entry.status === 'open' && entry.problem.startsWith(RULE_PROBLEM_PREFIX)).map(factoryKey);
+  const complete = checks !== undefined && checks.more === 0 && checks.unchecked === 0 && Array.isArray(checks.findings) && Array.isArray(checks.problems) && checks.problems.length === 0;
+  if (!complete) {
+    return new Set(open);
+  }
+  const found = new Set(checks.findings.filter(isFinding).map((finding) => factoryKey({ path: finding.path, problem: ruleProblem(finding) })));
+  return new Set(open.filter((key) => found.has(key)));
+}
 
 const oneLine = (text: string): string => text.replace(/\s+/g, ' ').trim();
 const blocks = (entry: { severity: Severity }): boolean => entry.severity !== 'nit';
@@ -278,7 +334,7 @@ export interface VerdictInput {
   // The reviewer's items.
   items: ReviewItem[];
   // The factory's own blocking items (the undeclared sensitive paths and the paths outside the
-  // Task's scope not accepted).
+  // Task's scope not accepted, and the rule checks' findings, ruleItems).
   extra: ReviewItem[];
   reviewer: string;
   // The reviewed iteration; a fix is Fix <iteration>.
@@ -286,7 +342,8 @@ export interface VerdictInput {
   // Whether this verdict decides the round (a reviewer alone, or both of a joint round when both are
   // clean): only then does a clean one settle the open entries of earlier rounds. Absent: false.
   decides?: boolean;
-  // A joint round's (src/round.ts) factory items (factoryKey) the other reviewer raises: kept open, not carried.
+  // A joint round's (src/round.ts) factory items (factoryKey) the other reviewer raises, and the
+  // open rule entries the rule checks cannot tell are gone (ruleKept): kept open, not carried.
   keep?: ReadonlySet<string>;
 }
 
@@ -358,7 +415,7 @@ export function applyVerdict(input: VerdictInput): Applied {
   };
   const name = reviewerName(input.reviewer);
   // The factory's own items (undeclared sensitive paths and paths outside the Task's scope not
-  // accepted) go through the rules like the reviewer's: one whose path has an entry of the same
+  // accepted, the rule checks' findings) go through the rules like the reviewer's: one whose path has an entry of the same
   // problem reopens it. They stay out of rule 4 (no caused_by) and keep their own reason.
   const factoryItems = new Set<ReviewItem>();
   const extras = input.extra.map((raised) => {
@@ -367,9 +424,11 @@ export function applyVerdict(input: VerdictInput): Applied {
     factoryItems.add(reopening);
     return reopening;
   });
-  const reasonFor = (item: ReviewItem): string => (factoryItems.has(item)
-    ? `${name} does not accept the ${item.problem === SCOPE_PROBLEM ? "path outside the Task's scope" : 'undeclared sensitive path'} ${oneLine(item.path)} (it is not in its accepted_sensitive).`
-    : reasonOf(item));
+  const reasonFor = (item: ReviewItem): string => (!factoryItems.has(item)
+    ? reasonOf(item)
+    : item.problem.startsWith(RULE_PROBLEM_PREFIX)
+      ? `The workspace's rule checks still find it on ${oneLine(item.path)}.`
+      : `${name} does not accept the ${item.problem === SCOPE_PROBLEM ? "path outside the Task's scope" : 'undeclared sensitive path'} ${oneLine(item.path)} (it is not in its accepted_sensitive).`);
 
   // 1. The user decided: an accepted risk is never raised again, whatever its severity (the user's
   // simplifications too: an independent defect their removal causes comes without reopens).
@@ -444,12 +503,13 @@ export function applyVerdict(input: VerdictInput): Applied {
   }
 
   // 5. Otherwise the verdict applies, with the ledger's open blocking entries and the user's fixes. An
-  // open entry of the factory's whose path is no longer raised (with the same problem) is fixed.
+  // open entry of the factory's whose path is no longer raised (with the same problem) and not kept
+  // is fixed; a rule entry's response says the rule checks no longer find it.
   const raised = new Set(input.extra.map(factoryKey));
   const kept = (entry: LedgerEntry): boolean => isFactory(entry) && input.keep !== undefined && input.keep.has(factoryKey(entry));
   for (const entry of ledger) {
     if (isFactory(entry) && entry.status === 'open' && !raised.has(factoryKey(entry)) && !carried.has(entry.id) && !kept(entry)) {
-      Object.assign(entry, { status: 'fixed', response: 'The reviewer accepted the path, or the change no longer has it.' });
+      Object.assign(entry, { status: 'fixed', response: entry.problem.startsWith(RULE_PROBLEM_PREFIX) ? RULE_GONE : 'The reviewer accepted the path, or the change no longer has it.' });
     }
   }
   const extra = items.filter((item) => factoryItems.has(item));

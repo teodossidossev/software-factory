@@ -187,11 +187,15 @@ function sectionRange(lines: string[], heading: string, from: number, to: number
 export const CHECKS_HEADING = '### Checks';
 const TESTING_HEADING = '## Testing';
 
-// The MR text with the factory's ### Checks subsection at the end of `## Testing`: the
-// line of the workspace's test command on the iteration the MR is prepared from, replacing any
-// ### Checks already there (an earlier preparation's, the model's or the user's own).
-export function withChecks(text: string, line: string, iteration: number): string {
-  return withSubsection(text, CHECKS_HEADING, [line], () => `- See tests-${iteration}.json of the job.`, TESTING_HEADING);
+// The MR text with the factory's ### Checks subsection at the end of `## Testing`: one line or
+// several, in order (the workspace's test command's, then its e2e command's), of the iteration the
+// MR is prepared from, replacing any ### Checks already there (an earlier preparation's, the
+// model's or the user's own). kinds: the record each line comes from, in the same order (default:
+// the test command's); a list cut to fit ends with a line naming the records of the lines cut.
+export function withChecks(text: string, lines: string | readonly string[], iteration: number, kinds: ReadonlyArray<'tests' | 'e2e'> = ['tests']): string {
+  const entries = typeof lines === 'string' ? [lines] : [...lines];
+  const more = (rest: number): string => `- See ${kinds.slice(-rest).map((kind) => `${kind}-${iteration}.json`).join(' and ')} of the job.`;
+  return withSubsection(text, CHECKS_HEADING, entries, more, TESTING_HEADING);
 }
 
 // The MR text with a subsection the factory writes (heading) at the end of a section (parent), one

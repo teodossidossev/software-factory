@@ -104,11 +104,15 @@ export interface TestRun {
   // The paths hidden in the sandbox (the job's path denials, read and write): directories as an
   // empty read-only directory, files as /dev/null.
   hidden: readonly string[];
-  // How long the run may take, by the clock (sleep of the machine included).
+  // How long the run may take from since on, by the clock (sleep of the machine included): the
+  // sandbox's preparation counts, and a run out of time before its sandbox starts is timed out
+  // without starting it.
   timeoutMs: number;
   signal: AbortSignal;
   // The clock of the record's times and of the limit, in ms (default: Date.now).
   now?: () => number;
+  // When the record and the limit start, in ms of the clock (default: this call).
+  since?: number;
   // The environment the PATH, LANG and HOME come from (default: process.env).
   env?: NodeJS.ProcessEnv;
   // bwrap arguments after the hidden paths (bwrapArgs).
@@ -362,7 +366,8 @@ function sandboxError(stderr: string): string | undefined {
 // timeout failed. The controller's abort kills the run and returns aborted.
 export async function runTestCommand(run: TestRun): Promise<TestsResult> {
   const clock = run.now ?? Date.now;
-  const startedAt = new Date(clock());
+  const startedAt = new Date(run.since ?? clock());
+  const deadline = startedAt.getTime() + run.timeoutMs;
   const finish = (fields: Ending): TestsResult => {
     const ended = new Date(clock());
     return {
@@ -392,7 +397,11 @@ export async function runTestCommand(run: TestRun): Promise<TestsResult> {
     }
   }
   const before = await configFingerprint(cwd);
-  const result = await sandboxed(run, cwd, hidden, { clock, deadline: startedAt.getTime() + run.timeoutMs }, finish);
+  // The preparation took the whole limit: the sandbox does not start.
+  if (clock() >= deadline) {
+    return finish({ exit_code: null, timed_out: true, outcome: 'failed' });
+  }
+  const result = await sandboxed(run, cwd, hidden, { clock, deadline }, finish);
   const changed = firstChange(before, await configFingerprint(cwd));
   if (result.aborted) {
     return changed === undefined ? result : { aborted: true, changed };
@@ -429,9 +438,10 @@ async function sandboxed(run: TestRun, cwd: string, hidden: readonly HiddenMount
     };
     // The limit by the clock: Node's timers stand still while the machine is suspended, so a
     // run the machine slept through past its deadline ends within DEADLINE_CHECK_MS of the resume.
-    // The timer of the whole limit stays, for a clock that is set back; a clock set forward past the
-    // deadline ends the run early, as a sleep would (Node has no clock that counts a suspend).
-    const timer = setTimeout(expire, run.timeoutMs);
+    // A timer of the limit's time left at the spawn stays, for a clock that is set back; a clock set
+    // forward past the deadline ends the run early, as a sleep would (Node has no clock that counts
+    // a suspend).
+    const timer = setTimeout(expire, Math.max(0, limit.deadline - limit.clock()));
     const check = setInterval(() => {
       if (limit.clock() >= limit.deadline) {
         expire();

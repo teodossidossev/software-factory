@@ -1,7 +1,7 @@
 // MR preparation and the push: Clean (markClean, the commit and rebase, the conflict turn and the
 // MR text turn), the Retry of a transient failure, approve (the push), the merge request on the Git
 // host and the Merge request screen (the MR text, the branch and the base the user edits); its test
-// step is TestStep (src/execution/test-step.ts).
+// and e2e steps are TestStep (src/execution/test-step.ts) and E2eStep (src/execution/e2e-step.ts).
 import { createReadStream } from 'node:fs';
 import { type FileHandle, realpath } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
@@ -30,6 +30,7 @@ import { withoutDropped } from '../stops.js';
 import { implementerQuestion } from '../question-stop.js';
 import { readTask } from '../task-file.js';
 import { checksLine, TEST_CODES } from '../test-command.js';
+import { E2E_CODES, e2eChecksLine, type E2eRecord } from '../e2e-command.js';
 import { withoutQuickFix } from '../quick-fix.js';
 import { removeWorktree } from '../worktree.js';
 import type { RunnerRequest } from '../runner.js';
@@ -41,6 +42,7 @@ import { lastReviewStop, removeLastReview } from './last-review-step.js';
 import { markedGroups } from './prompts.js';
 import { exists, type FixOptions, type Live } from './shared.js';
 import { TestStep } from './test-step.js';
+import { E2eStep } from './e2e-step.js';
 
 // The Merge request screen: the needs_human codes of a push that failed or was refused,
 // in which the MR text stays editable (the prepared commit and its worktree are kept until the push).
@@ -149,8 +151,9 @@ export class MrPart {
   readonly #peers: MrPeers;
   readonly #mergeChecks: MergeChecks;
   readonly #hostReads: MrHostReads;
-  // MR preparation's test step (src/execution/test-step.ts).
+  // MR preparation's test step (src/execution/test-step.ts) and e2e step (src/execution/e2e-step.ts).
   readonly #tests: TestStep;
+  readonly #e2e: E2eStep;
 
   constructor(store: JobStorePort, locks: LockPort, sessions: LivePort, runner: RunnerPort, notice: NoticePort, settings: SettingsPort, stop: StopPort, peers: MrPeers) {
     this.#store = store;
@@ -163,6 +166,7 @@ export class MrPart {
     this.#mergeChecks = new MergeChecks({ store, locks, sessions, settings, stop });
     this.#hostReads = new MrHostReads({ store, locks, settings, forge: (job) => this.#forge(job), event: (job, action) => this.#mrEvent(job, action) });
     this.#tests = new TestStep({ store, locks, sessions, runner, settings, stop, fix: (current, content, options) => this.#peers.turns.fix(current, content, options) });
+    this.#e2e = new E2eStep({ store, locks, sessions, runner, settings, stop, fix: (current, content, options) => this.#peers.turns.fix(current, content, options) });
   }
 
   // The end of a turn of MR preparation (mark_clean). After the MR text turn: validate the text,
@@ -216,9 +220,12 @@ export class MrPart {
         await needsHuman(written.code, await maskedMrTextFailure(cwd, job.ticket, written, terms, product));
         return;
       }
-      // The run of the workspace's test command on this iteration, as ### Checks of ## Testing.
+      // The runs of the workspace's test command, then of its e2e command, on this iteration, each
+      // whose record exists, as ### Checks of ## Testing.
       const tests = await this.#store.jobs.readTests(job.workspace, job.ticket, job.iteration);
-      const checked = (text: string): string => (tests === undefined ? text : withChecks(text, checksLine(tests), job.iteration));
+      const e2e = await this.#store.jobs.readTests<E2eRecord>(job.workspace, job.ticket, job.iteration, 'e2e');
+      const checks = [...(tests === undefined ? [] : [{ line: checksLine(tests), kind: 'tests' as const }]), ...(e2e === undefined ? [] : [{ line: e2eChecksLine(e2e), kind: 'e2e' as const }])];
+      const checked = (text: string): string => (checks.length === 0 ? text : withChecks(text, checks.map((check) => check.line), job.iteration, checks.map((check) => check.kind)));
       const composed = checked(written.text);
       // The guard: the lines the factory added lose every term; the Implementer's own lines are its to reword.
       const factoryText = redactAdded(composed, written.text, terms);
@@ -636,17 +643,18 @@ export class MrPart {
     const onPart = job.builds_on !== null ? { builds_on_commit: target.onPart ? target.commit : null } : {};
     // from: awaiting_review, or needs_human: the retry and Accept or Skip (checkPrepareMr, checkAcceptGate), the Retry (checkRetryMr)
     const next = await this.#peers.start.syncTask(workspace, await this.#store.transition({ ...job, target_commit: target.commit, mr_attempts: attempt, mr_conflict_turn: false, ...onPart }, 'preparing_mr', 'prepare_mr'));
-    // A stop of the test step ran no MR text turn, and the last review's did not fault the text: the next turn is not told its error.
-    const previousError = afterTextTurn && ![...TEST_CODES, 'last_review_failed'].includes(job.error?.code ?? '') ? job.error?.message : undefined;
+    // A stop of the test or e2e step ran no MR text turn, and the last review's did not fault the text: the next turn is not told its error.
+    const previousError = afterTextTurn && ![...TEST_CODES, ...E2E_CODES, 'last_review_failed'].includes(job.error?.code ?? '') ? job.error?.message : undefined;
     const turn: MrTurn = { targetRef: target.ref, targetCommit: target.commit, attempt, previousError };
-    // The workspace's test command as the registry holds it now (when it cannot be read, as
-    // in hand): its run comes first, outside the lock, unless this iteration passed or was accepted.
-    const command = (await this.#settings.resolve(workspaceName).catch(() => workspace)).testCommand;
+    // The workspace's test and e2e commands as the registry holds them now (when it cannot be read, as in hand): their runs come
+    // first, outside the lock, the test command's then the e2e command's, each unless this iteration passed or was accepted.
+    const { testCommand: command, e2eCommand, e2ePorts = [] } = await this.#settings.resolve(workspaceName).catch(() => workspace);
+    const e2e = async (job: Job, at: Workspace): Promise<void> => (e2eCommand !== undefined && !(await this.#e2e.settled(job)) ? this.#e2e.start(job, at, { command: e2eCommand, ports: e2ePorts }, { attempts, passed: (job, at) => this.#mrTextTurn(job, at, turn) }) : this.#mrTextTurn(job, at, turn));
     if (command !== undefined && !(await this.#tests.settled(next))) {
-      this.#tests.start(next, workspace, command, { attempts, passed: (job, at) => this.#mrTextTurn(job, at, turn) });
+      this.#tests.start(next, workspace, command, { attempts, passed: e2e });
       return { state: next.state, iteration: next.iteration, branch: next.branch };
     }
-    await this.#mrTextTurn(next, workspace, turn);
+    await e2e(next, workspace);
     return { state: next.state, iteration: next.iteration, branch: next.branch };
   }
 

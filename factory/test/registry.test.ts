@@ -209,6 +209,38 @@ test('parseRegistry, resolveWorkspace and editedEntry (SF-128): test_command is 
   assert.deepEqual(editedEntry({ read_checkout: '/srv/a', test_command: 'npm test' }, edit), { read_checkout: '/srv/b', handoff: 'off', description: 'B', test_command: 'npm test' });
 });
 
+test('parseRegistry, resolveWorkspace and editedEntry: e2e_command as test_command; e2e_ports 1 to 8 distinct integers from 1024 to 65535, only with e2e_command; exposed as e2eCommand and e2ePorts; the Edit keeps both', async () => {
+  const entry = (extra: object): string => JSON.stringify({ workspaces: { app: { read_checkout: '/srv/app', ...extra } } });
+  for (const command of ['npm run e2e', 'x', 'c'.repeat(2000), 'cd app && npm run e2e\nnpm run cy']) {
+    assert.deepEqual(parseRegistry(entry({ e2e_command: command })).workspaces.app, { read_checkout: '/srv/app', e2e_command: command });
+  }
+  for (const command of ['', 'c'.repeat(2001), 'npm\0e2e', 1, true, null, ['npm', 'e2e']]) {
+    invalid(entry({ e2e_command: command }));
+  }
+  assert.throws(() => parseRegistry(entry({ e2e_command: '' })), /workspaces\.app\.e2e_command/);
+  for (const ports of [[1024], [65535], [8080, 4200], [1024, 1025, 1026, 1027, 1028, 1029, 1030, 1031]]) {
+    assert.deepEqual(parseRegistry(entry({ e2e_command: 'e2e', e2e_ports: ports })).workspaces.app, { read_checkout: '/srv/app', e2e_command: 'e2e', e2e_ports: ports });
+  }
+  for (const ports of [[], [1023], [65536], [0], [8080.5], [8080, 8080], ['8080'], [1024, 1025, 1026, 1027, 1028, 1029, 1030, 1031, 1032], 8080, null]) {
+    invalid(entry({ e2e_command: 'e2e', e2e_ports: ports }));
+    assert.throws(() => parseRegistry(entry({ e2e_command: 'e2e', e2e_ports: ports })), /workspaces\.app\.e2e_ports/, JSON.stringify(ports));
+  }
+  assert.throws(() => parseRegistry(entry({ e2e_ports: [8080] })), (error: unknown) =>
+    error instanceof FactoryError && error.code === 'registry_invalid' && error.message === 'workspaces.json is invalid: workspaces.app.e2e_ports: e2e_ports needs e2e_command.');
+  assert.throws(() => parseRegistry(entry({ test_command: 'npm test', e2e_ports: [8080] })), /e2e_ports needs e2e_command/);
+  const dir = join(temp, 'resolve-e2e');
+  await saveRegistry({ workspaces: {
+    ports: { read_checkout: repo, test_command: 'npm test', e2e_command: 'npm run e2e', e2e_ports: [8080, 4200] },
+    bare: { read_checkout: repo, e2e_command: 'npm run e2e' },
+    without: { read_checkout: repo },
+  } }, dir);
+  assert.deepEqual(await resolveWorkspace('ports', dir), { name: 'ports', readCheckout: repo, workCheckout: repo, testCommand: 'npm test', e2eCommand: 'npm run e2e', e2ePorts: [8080, 4200] });
+  assert.deepEqual(await resolveWorkspace('bare', dir), { name: 'bare', readCheckout: repo, workCheckout: repo, e2eCommand: 'npm run e2e' });
+  assert.deepEqual(await resolveWorkspace('without', dir), { name: 'without', readCheckout: repo, workCheckout: repo });
+  const edit = { read_checkout: '/srv/b', description: 'B', app: '', handoff: 'off', color: 'auto', digest: { track: false, my_work: false } } as const;
+  assert.deepEqual(editedEntry({ read_checkout: '/srv/a', e2e_command: 'npm run e2e', e2e_ports: [8080] }, edit), { read_checkout: '/srv/b', handoff: 'off', description: 'B', e2e_command: 'npm run e2e', e2e_ports: [8080] });
+});
+
 test('parseRegistry, workspaceNotify and editedEntry (SF-215): notify is full, brief or off, absent full; any other value is refused; the Edit keeps it', () => {
   for (const notify of ['full', 'brief', 'off'] as const) {
     const parsed = parseRegistry(JSON.stringify({ workspaces: { app: { read_checkout: '/srv/app', notify } } })).workspaces.app!;

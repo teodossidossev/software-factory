@@ -1,0 +1,249 @@
+// MR preparation's e2e step, after its test step: the run of the workspace's e2e command on the
+// job's worktree (src/e2e-command.ts: the test command's sandbox, built from the job's path
+// denials, reaching only the workspace's e2e ports), one at a time on the machine (the host-wide
+// e2e lock, src/e2e-lock.ts, held around the run only), registered as the job's running review, and
+// its end under the lock: a pass goes on through the caller's passed; a failure is an E2E Fix, past
+// E2E_FIX_ROUNDS a stop (e2e_failed); a run that could not happen stops the job (e2e_unavailable).
+import { join } from 'node:path';
+import { DEFAULT_E2E_TIMEOUT_MS } from '../config.js';
+import { E2E_FAILED, E2E_FIX_ROUNDS, E2E_UNAVAILABLE, e2eFixContent, type E2eRecord, type E2eResult, runE2eCommand } from '../e2e-command.js';
+import { E2E_LOCK_FILE, type E2eLock, takeE2eLock } from '../e2e-lock.js';
+import { FactoryError } from '../errors.js';
+import { type IterationMeta, type Job, now } from '../jobs.js';
+import type { Workspace } from '../registry.js';
+import { pathDenials } from '../sandbox-denials.js';
+import { failureText, inlineCommand } from '../test-command.js';
+import { E2E_RUNNER, e2eEvent } from './events.js';
+import type { JobStorePort } from './ports.js';
+import type { RunningReview } from './shared.js';
+import type { TestsContext, TestStepPorts } from './test-step.js';
+
+// What E2eStep uses: the test step's ports.
+export type E2eStepPorts = TestStepPorts;
+
+// What one e2e run is given: the workspace's e2e command and the host ports its sandbox reaches.
+export interface E2eRunSettings {
+  command: string;
+  ports: readonly number[];
+}
+
+// The title of the Fix section of a failed e2e run: ## Fix N: E2E.
+const E2E_TITLE = 'E2E';
+
+// A command in a stop's message: inline code, cut to 200 characters (as the test step's).
+function commandInMessage(command: string): string {
+  return inlineCommand(command.length > 200 ? `${command.slice(0, 199)}…` : command);
+}
+
+// The stop of an e2e run that could not happen (e2e_unavailable): its reason first, on a line of
+// its own (the dashboard's sentence quotes the first line).
+function unavailableMessage(record: E2eRecord, iteration: number): string {
+  return `${record.reason ?? 'the command could not run'}.\nThe workspace's e2e command ${commandInMessage(record.command)} could not run on iteration ${iteration}. Fix it on this machine (for example start the backend), then run sf retry, or accept the iteration without e2e specs (sf accept).`;
+}
+
+// The stop at the bound of the E2E Fix rounds (e2e_failed): the command and how it ended.
+function failedMessage(record: E2eRecord, iteration: number): string {
+  return `The workspace's e2e specs still fail after ${E2E_FIX_ROUNDS} E2E Fix rounds: ${commandInMessage(record.command)} (${failureText(record)}) on iteration ${iteration}. Accept the iteration without passing e2e specs (sf accept), or tell the Implementer what to do (sf say).`;
+}
+
+// The paths an iteration changed, relative to the worktree: each file of meta.json's files (a
+// rename's old path too), or its changed_files when it has no files.
+function changedPaths(meta: IterationMeta): string[] {
+  if (meta.files !== undefined) {
+    return meta.files.flatMap((change) => (change.from !== undefined ? [change.path, change.from] : [change.path]));
+  }
+  return meta.changed_files.map((change) => change.path);
+}
+
+// Why a run could not be prepared, from an error: a FactoryError's message, else only the error's
+// code (its message may name a path of the host, and the reason reaches the MR text's ### Checks
+// line); the whole error goes to the runner's log.
+function errorMessage(error: unknown): string {
+  if (error instanceof FactoryError) {
+    return error.message;
+  }
+  console.error(error);
+  return (error as NodeJS.ErrnoException | undefined)?.code ?? 'an error inside the factory';
+}
+
+export class E2eStep {
+  readonly #ports: E2eStepPorts;
+  // The job store, held apart so every state change of the step is written as
+  // this.#store.transition, the call form factory/test/transitions.test.ts finds.
+  readonly #store: JobStorePort;
+
+  constructor(ports: E2eStepPorts) {
+    this.#ports = ports;
+    this.#store = ports.store;
+  }
+
+  // Whether the e2e step of the job's iteration is done: its record passed, or the user accepted it
+  // without passing e2e specs. A record that cannot be read counts as none: the e2e command runs again.
+  async settled(job: Job): Promise<boolean> {
+    const record = await this.#store.jobs.readTests<E2eRecord>(job.workspace, job.ticket, job.iteration, 'e2e').catch((error: unknown) => (console.error(error), undefined));
+    return record?.outcome === 'passed' || record?.outcome === 'accepted_failing';
+  }
+
+  // Starts the e2e step on the job's worktree, registered as the job's running review, so abort and
+  // stop() cancel it, a wait for the e2e lock included, and the runner waits for it. It runs outside
+  // the lock; its end applies under it (#tested). Only under the lock, in the runner.
+  start(job: Job, workspace: Workspace, run: E2eRunSettings, context: TestsContext): void {
+    const { runner, stop, sessions } = this.#ports;
+    runner.runnerJob();
+    if (stop.isStopping()) {
+      throw new FactoryError('runner_stopping', 'The runner of the job is stopping; no e2e run starts.');
+    }
+    const key = `${job.workspace}/${job.ticket}`;
+    sessions.reviews.get(key)?.controller.abort();
+    const running: RunningReview = { reviewer: E2E_RUNNER, iteration: job.iteration, controller: new AbortController() };
+    sessions.reviews.set(key, running);
+    // Each port once, in order: as the record and the events list them.
+    this.#run(job, workspace, { command: run.command, ports: [...new Set(run.ports)] }, running, context).catch((error: unknown) => console.error(error));
+  }
+
+  // The step itself: the iteration's changed paths and base commit, the sandbox's path denials
+  // (session job, as the Implementer's), the e2e lock (an e2e_waiting event when another holds
+  // it), the e2e_started event and the command, the lock let go; then its end under the lock,
+  // whatever fails. run (the events' run) is when the step started.
+  async #run(job: Job, workspace: Workspace, settings: E2eRunSettings, running: RunningReview, context: TestsContext): Promise<void> {
+    const { locks } = this.#ports;
+    const run = now();
+    // An abort (stop() too) queues the step's end on the lock at once, so stop() waits for it.
+    let ended: (value: E2eResult) => void = () => undefined;
+    const end = new Promise<E2eResult>((resolve) => (ended = resolve));
+    let queued: Promise<void> | undefined;
+    running.controller.signal.addEventListener('abort', () => (queued = locks.locked(async () => this.#tested(job, running, run, await end, context))), { once: true });
+    let result: E2eResult;
+    try {
+      result = await this.#locked(job, workspace, settings, running.controller.signal, run);
+    } catch (error) {
+      // Not one of the reasons #locked gives (an event that could not be written): no run.
+      result = this.#unavailable(settings, run, `the e2e run could not be prepared: ${errorMessage(error)}`);
+    }
+    ended(result);
+    await (queued ?? locks.locked(() => this.#tested(job, running, run, result, context)));
+  }
+
+  // The run's inputs, then the run under the host-wide e2e lock, which is let go before this
+  // returns, however the run ends. A run that cannot happen is unavailable with its reason; the
+  // signal's abort, during the wait for the lock too, is aborted.
+  async #locked(job: Job, workspace: Workspace, settings: E2eRunSettings, signal: AbortSignal, run: string): Promise<E2eResult> {
+    const { config } = this.#ports.settings;
+    const { workspace: name, ticket, iteration } = job;
+    let meta: IterationMeta;
+    try {
+      meta = await this.#store.jobs.readMeta(name, ticket, iteration);
+    } catch (error) {
+      console.error(error);
+      return this.#unavailable(settings, run, `the changed paths of iteration ${iteration} could not be read`);
+    }
+    const baseCommit = meta.base_commit ?? job.base_commit;
+    if (baseCommit === null) {
+      return this.#unavailable(settings, run, `the base commit of iteration ${iteration} is not known`);
+    }
+    let hidden: string[];
+    try {
+      const denials = await pathDenials({ session: 'job', workspace: name, checkout: workspace.workCheckout, worktree: job.worktree!, stateDir: config.stateDir, worktreeRoot: config.worktreeRoot });
+      hidden = denials.sandbox.denyRead;
+    } catch (error) {
+      return this.#unavailable(settings, run, `the sandbox could not be built: ${errorMessage(error)}`.slice(0, 300));
+    }
+    let lock: E2eLock | undefined;
+    try {
+      lock = await takeE2eLock({
+        file: join(config.stateDir, E2E_LOCK_FILE), holder: `${name}/${ticket} iteration ${iteration}`, signal,
+        onWait: (holder) => this.#store.jobs.appendEvent(name, ticket, { ts: now(), iteration, type: 'e2e_waiting', run, holder }),
+      });
+    } catch (error) {
+      if (signal.aborted) {
+        return { aborted: true };
+      }
+      if (error instanceof FactoryError) {
+        return this.#unavailable(settings, run, error.message);
+      }
+      throw error;
+    }
+    if (lock === undefined) {
+      return { aborted: true };
+    }
+    // SF_E2E_TIMEOUT_MS and the run's record start at the lock's grant, by the clock: the
+    // e2e_started event, the port probes, the setup and the sandbox's preparation count.
+    const granted = Date.now();
+    try {
+      const ports = [...settings.ports];
+      await this.#store.jobs.appendEvent(name, ticket, { ts: now(), iteration, type: 'e2e_started', run, command: settings.command, ports });
+      return await runE2eCommand({
+        command: settings.command, cwd: job.worktree!, hidden, ports, changed: changedPaths(meta), baseCommit,
+        timeoutMs: config.e2eTimeoutMs ?? DEFAULT_E2E_TIMEOUT_MS, since: granted, signal,
+      });
+    } finally {
+      await lock.release();
+    }
+  }
+
+  // The record of a run that could not happen, from the step's start to now.
+  #unavailable(settings: E2eRunSettings, run: string, reason: string): E2eResult {
+    const at = now();
+    return {
+      aborted: false,
+      record: {
+        command: settings.command, started_at: run, ended_at: at, duration_ms: Date.parse(at) - Date.parse(run), exit_code: null, timed_out: false,
+        outcome: 'unavailable', reason, output: '', output_truncated: false, ports: [...settings.ports], failed_tests: [],
+      },
+    };
+  }
+
+  // The end of an e2e step. A cancelled one (abort, stop(); its result is aborted only then) leaves
+  // no trace, but one whose run changed a watched path stops its job still in this step
+  // (e2e_failed: no turn starts on that worktree). Otherwise, for the job's step, the record and
+  // the e2e event are written; a pass goes on through the caller's passed; one that could not run
+  // stops the job (e2e_unavailable); a failure is an E2E Fix, or past E2E_FIX_ROUNDS a stop
+  // (e2e_failed).
+  async #tested(job: Job, running: RunningReview, run: string, result: E2eResult, context: TestsContext): Promise<void> {
+    const { sessions, settings, fix } = this.#ports;
+    const { workspace: name, ticket, iteration } = job;
+    const key = `${name}/${ticket}`;
+    const latest = result.aborted && result.changed !== undefined ? await this.#store.jobs.read(name, ticket) : undefined;
+    if (latest?.created_at === job.created_at && latest.state === 'preparing_mr' && result.aborted) {
+      // from: preparing_mr (the e2e step)
+      await this.#store.transition({ ...latest, mr_attempts: context.attempts }, 'needs_human', 'tests', { code: E2E_FAILED, message: `an aborted e2e run changed ${result.changed}` });
+    }
+    if (sessions.reviews.get(key) !== running || running.controller.signal.aborted || result.aborted) {
+      return;
+    }
+    sessions.reviews.delete(key);
+    const current = await this.#store.jobs.read(name, ticket);
+    if (current === undefined || current.created_at !== job.created_at || current.state !== 'preparing_mr' || current.iteration !== iteration) {
+      return;
+    }
+    const { record } = result;
+    const back: Job = { ...current, mr_attempts: context.attempts };
+    try {
+      await this.#store.jobs.writeTests(name, ticket, iteration, record, 'e2e');
+      await this.#store.jobs.appendEvent(name, ticket, e2eEvent(iteration, run, record));
+      if (record.outcome === 'passed') {
+        await context.passed(current, sessions.live.get(key)?.workspace ?? (await settings.resolve(name)));
+        return;
+      }
+      if (record.outcome === 'unavailable') {
+        // from: preparing_mr (the e2e step)
+        await this.#store.transition(back, 'needs_human', 'tests', { code: E2E_UNAVAILABLE, message: unavailableMessage(record, iteration) });
+        return;
+      }
+      const failed = await this.#store.jobs.failedTests(name, ticket, 'e2e');
+      if (failed > E2E_FIX_ROUNDS) {
+        // from: preparing_mr (the e2e step)
+        await this.#store.transition(back, 'needs_human', 'tests', { code: E2E_FAILED, message: failedMessage(record, iteration) });
+        return;
+      }
+      await fix(back, e2eFixContent(record), { title: E2E_TITLE, fromTests: true });
+    } catch (error) {
+      console.error(error);
+      const latest = await this.#store.jobs.read(name, ticket);
+      if (latest?.state === 'preparing_mr') {
+        // from: preparing_mr (the e2e step)
+        await this.#store.transition({ ...latest, mr_attempts: context.attempts }, 'needs_human', 'tests', { code: 'mr_failed', message: `MR preparation failed inside the factory: ${(error as Error).message}`.slice(0, 1000) });
+      }
+    }
+  }
+}

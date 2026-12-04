@@ -362,6 +362,63 @@ test('EC-8 exit 127 is unavailable, exit 1 failed, the timeout failed and timed 
   assert.deepEqual([slow.outcome, slow.exit_code, slow.timed_out], ['failed', null, true]);
 });
 
+test('the limit counts from the call: run out before the command starts (the port probes, the setup, the sandbox\'s preparation), the run timed out without starting it', async () => {
+  const host = await hostServer('host');
+  try {
+    for (const ports of [[], [host.port]]) {
+      // The clock jumps the whole limit at its reading number jump: each run moves the jump one
+      // reading later, until it falls after the sandbox started (the command ran, or, with a port
+      // and the fake bubblewrap, the forwarder could not listen: unavailable).
+      let before = 0;
+      for (let jump = 1; ; jump += 1) {
+        const marker = join(tmp, `ran-${ports.length}-${jump}`);
+        let readings = 0;
+        const now = (): number => Date.now() + (readings++ >= jump ? 60_000 : 0);
+        const record = await recordOf(`touch ${marker}`, { env: anyBwrap(), ports, timeoutMs: 60_000, now });
+        if (existsSync(marker) || !record.timed_out) {
+          break;
+        }
+        assert.deepEqual([record.outcome, record.timed_out, record.exit_code, record.reason, record.ports], ['failed', true, null, undefined, ports], `jump ${jump}`);
+        assert.ok(record.duration_ms >= 60_000, `jump ${jump}: ${record.duration_ms}`);
+        before += 1;
+      }
+      // Before the probes, after them and after the sandbox's preparation (runTestCommand's check);
+      // with a port also the probe's own window.
+      assert.ok(before >= 3 + ports.length, `ports ${ports.length}: ${before}`);
+    }
+    assert.deepEqual(await leftDirs(), []);
+  } finally {
+    await closeServer(host.server);
+  }
+});
+
+test('a run within its limit: the record starts at the call, its duration the whole run with the time before the command', async () => {
+  // 5 s pass on the clock right after the call, before the command starts.
+  let readings = 0;
+  const now = (): number => Date.now() + (readings++ >= 1 ? 5000 : 0);
+  const at = Date.now();
+  const record = await recordOf('exit 0', { env: anyBwrap(), now });
+  assert.equal(record.outcome, 'passed');
+  assert.ok(Math.abs(Date.parse(record.started_at) - at) < 1000, record.started_at);
+  assert.ok(record.duration_ms >= 5000, String(record.duration_ms));
+  assert.equal(record.duration_ms, Date.parse(record.ended_at) - Date.parse(record.started_at));
+});
+
+test('since: the record and the limit start there; a limit already spent is timed out without the command, naming the whole limit', async () => {
+  const at = Date.now();
+  const early = await recordOf('exit 0', { env: anyBwrap(), since: at - 5000 });
+  assert.equal(early.outcome, 'passed');
+  assert.equal(early.started_at, new Date(at - 5000).toISOString());
+  assert.ok(early.duration_ms >= 5000, String(early.duration_ms));
+  const marker = join(tmp, 'ran-since');
+  const spent = await recordOf(`touch ${marker}`, { env: anyBwrap(), since: at - 60_000, timeoutMs: 60_000 });
+  assert.equal(existsSync(marker), false);
+  assert.deepEqual([spent.outcome, spent.timed_out, spent.exit_code, spent.started_at], ['failed', true, null, new Date(at - 60_000).toISOString()]);
+  assert.ok(spent.duration_ms >= 60_000, String(spent.duration_ms));
+  assert.ok(e2eFixContent(spent).includes('It timed out after 1 min'), e2eFixContent(spent));
+  assert.deepEqual(await leftDirs(), []);
+});
+
 sandboxTest("EC-8 through the forwarder: the command's exit code, 128 plus a signal's number, exit 127 unavailable", async () => {
   const host = await hostServer('host');
   try {

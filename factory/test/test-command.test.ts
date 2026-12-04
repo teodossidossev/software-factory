@@ -318,6 +318,28 @@ if (process.env[CHILD] !== undefined) {
     await until(async () => (await processesOf(sleep)).length === 0, 'the sleep to end', 5000);
   });
 
+  test('the limit counts from the call, or from since: a preparation that took it all, or a limit already spent, does not start the sandbox and is timed out', async () => {
+    const env = bubblewrapStarts() ? process.env : { PATH: `${harness.fakeBwrapBin}${delimiter}${process.env.PATH ?? ''}`, HOME: root };
+    // The clock jumps the whole limit after its first reading (the record's start): the check
+    // before the spawn finds the limit spent.
+    let readings = 0;
+    const now = (): number => Date.now() + (readings++ >= 1 ? 60_000 : 0);
+    const prepared = await recordOf('touch prepared-past-limit', { timeoutMs: 60_000, now, env });
+    assert.deepEqual([prepared.outcome, prepared.timed_out, prepared.exit_code, prepared.output], ['failed', true, null, '']);
+    assert.ok(prepared.duration_ms >= 60_000, String(prepared.duration_ms));
+    assert.equal(existsSync(join(worktree, 'prepared-past-limit')), false);
+    // since: the record starts there, the limit with it.
+    const since = Date.now() - 60_000;
+    const spent = await recordOf('touch since-past-limit', { timeoutMs: 60_000, since, env });
+    assert.deepEqual([spent.outcome, spent.timed_out, spent.started_at], ['failed', true, new Date(since).toISOString()]);
+    assert.ok(testsFixContent(spent).includes('It timed out after 1 min and was stopped.'), testsFixContent(spent));
+    assert.equal(existsSync(join(worktree, 'since-past-limit')), false);
+    const early = Date.now() - 5000;
+    const within = await recordOf('exit 0', { since: early, env });
+    assert.deepEqual([within.outcome, within.started_at], ['passed', new Date(early).toISOString()]);
+    assert.ok(within.duration_ms >= 5000, String(within.duration_ms));
+  });
+
   sandboxTest("the controller's abort returns aborted and leaves no process of the run", async () => {
     const sleep = uniqueSleep();
     const controller = new AbortController();

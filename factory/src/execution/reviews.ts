@@ -25,14 +25,14 @@ import { type DenialScope, gateWrapperFor, type PathDenials, pathDenials, USER_S
 import { factoryTokens } from '../secrets.js';
 import { jobSkills } from '../skills.js';
 import { changedBetween, type FixFiles, fixNumbers, guardSuggestions, offerMessage, runSimplify, SIMPLIFY_CODE, SIMPLIFY_TITLE, simplifyFix, type SimplifyInput, type SimplifyOutput, simplifyPrompt } from '../simplify.js';
-import { codesWithAction, settleCodes, withoutDropped } from '../stops.js';
+import { codesWith, codesWithAction, settleCodes, withoutDropped } from '../stops.js';
 import { mayTouch, parseFrontMatter, readTask, TASK_DIR } from '../task-file.js';
 import { TEST_CODES, type TestsRecord } from '../test-command.js';
 import { type UsageLimit, usageLimit } from '../usage-limit.js';
 import type { RunnerRequest } from '../runner.js';
 import type { JobStorePort, LivePort, LockPort, RunnerPort, SettingsPort, StopPort } from './ports.js';
 import { LEDGER_ACCEPT_CODES } from './errors.js';
-import { testsEvent } from './events.js';
+import { e2eEvent, testsEvent } from './events.js';
 import { LastReviewStep } from './last-review-step.js';
 import { markedGroups } from './prompts.js';
 import { QuickFixStep } from './quick-fix-step.js';
@@ -44,8 +44,8 @@ import { exists, type FixOptions, type RunningReview } from './shared.js';
 const SETTLE_CODES: readonly string[] = settleCodes({ resumes: true });
 
 // The stops sf accept takes on (src/stops.ts: every row with an Accept): the gate's and the
-// ledger's, the Fix round limit, the simplification pass's offer (its Skip) and the test
-// step's (without passing tests).
+// ledger's, the Fix round limit, the simplification pass's offer (its Skip), the test step's
+// (without passing tests) and the e2e step's (without passing e2e specs).
 const ACCEPT_CODES: readonly string[] = codesWithAction('accept');
 
 // The code of a session the factory refused to start because the user settings weaken the sandbox;
@@ -326,8 +326,8 @@ export class ReviewsPart {
         }
         accepted = review !== undefined && 'verdict' in review ? review.accepted_sensitive : [];
       }
-      if (TEST_CODES.includes(code)) {
-        return this.#acceptTests(job, accepted, gate);
+      if ((codesWith('tests') as string[]).includes(code)) {
+        return this.#acceptTests(job, accepted, gate, TEST_CODES.includes(code) ? 'tests' : 'e2e');
       }
       if (code === SIMPLIFY_CODE) {
         // Skip: MR preparation as after the clean gate, with the paths both reviewers accepted;
@@ -360,17 +360,17 @@ export class ReviewsPart {
     });
   }
 
-  // The Accept of a stop of the test step (tests_failed, tests_unavailable): MR preparation
-  // without passing tests. No gate override: the gate was clean, off or already overridden. The
-  // accepted paths are the Retry's: accepted (the Claude review's, or the gate's without the Claude
-  // review), plus with the Claude review the gate's when it was clean and not overridden.
-  // Once every check passed, the iteration's record says accepted_failing (with the run's details),
-  // so the test step is skipped, and a tests event records it. Only under the lock.
-  async #acceptTests(job: Job, accepted: string[], gate: GateRecord | undefined): Promise<{ state: JobState; iteration: number; branch: string }> {
+  // The Accept of a stop of the test step (kind tests: tests_failed, tests_unavailable) or of the e2e
+  // step (kind e2e: e2e_failed, e2e_unavailable): MR preparation without passing tests or e2e specs.
+  // No gate override: the gate was clean, off or already overridden. The accepted paths are the
+  // Retry's: accepted (the Claude review's, or the gate's without the Claude review), plus with the
+  // Claude review the gate's when it was clean and not overridden. Once every check passed, the kind's record says accepted_failing (with
+  // the run's details, an e2e run's ports and failing tests too), so its step is skipped, and a tests or e2e event records it. Only under the lock.
+  async #acceptTests(job: Job, accepted: string[], gate: GateRecord | undefined, kind: 'tests' | 'e2e'): Promise<{ state: JobState; iteration: number; branch: string }> {
     const { workspace: workspaceName, ticket, iteration } = job;
-    const record = await this.#store.jobs.readTests(workspaceName, ticket, iteration);
+    const record = await this.#store.jobs.readTests(workspaceName, ticket, iteration, kind);
     if (record === undefined || (record.outcome !== 'failed' && record.outcome !== 'unavailable')) {
-      throw new FactoryError('invalid_state', `sf accept needs a failed run of the test command on the last iteration (${iteration}); ${record === undefined ? 'it has none' : `its run says ${record.outcome}`}.`);
+      throw new FactoryError('invalid_state', `sf accept needs a failed run of the ${kind === 'e2e' ? 'e2e command' : 'test command'} on the last iteration (${iteration}); ${record === undefined ? 'it has none' : `its run says ${record.outcome}`}.`);
     }
     const overridden = (await this.#store.jobs.readGateOverride(workspaceName, ticket, iteration)) !== undefined;
     const gateAccepted = claudeReviews(job) && !overridden && gate !== undefined && 'verdict' in gate && actedVerdict(withoutDropped(gate)) === 'clean' ? gate.accepted_sensitive : [];
@@ -378,8 +378,8 @@ export class ReviewsPart {
     return this.#peers.mr.prepareMr(job, [...new Set([...accepted, ...gateAccepted])], { onAccepted: async () => {
       const at = now();
       const acceptedRecord: TestsRecord = { ...record, outcome: 'accepted_failing', accepted_at: at, accepted_from: from };
-      await this.#store.jobs.writeTests(workspaceName, ticket, iteration, acceptedRecord);
-      await this.#store.jobs.appendEvent(workspaceName, ticket, { ...testsEvent(iteration, at, acceptedRecord), ts: at });
+      await this.#store.jobs.writeTests(workspaceName, ticket, iteration, acceptedRecord, kind);
+      await this.#store.jobs.appendEvent(workspaceName, ticket, { ...(kind === 'e2e' ? e2eEvent : testsEvent)(iteration, at, acceptedRecord), ts: at });
     } });
   }
 

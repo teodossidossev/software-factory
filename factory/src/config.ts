@@ -108,6 +108,10 @@ export interface Config {
   // How long one run of a workspace's test command may take (SF_TEST_TIMEOUT_MS); loadConfig
   // always sets it, a Config made by hand may leave it to DEFAULT_TEST_TIMEOUT_MS.
   testTimeoutMs?: number;
+  // How long one run of a workspace's e2e command may take from the e2e lock's grant on
+  // (SF_E2E_TIMEOUT_MS); loadConfig always sets it, a Config made by hand may leave it to
+  // DEFAULT_E2E_TIMEOUT_MS.
+  e2eTimeoutMs?: number;
   // The gate level (SF_GATE_LEVEL): auto by the risk of each iteration's change
   // (src/gate-level.ts), or full for every iteration.
   gateLevel: 'auto' | 'full';
@@ -533,6 +537,10 @@ export function taskCheckFollowUpSetting(env: NodeJS.ProcessEnv = process.env): 
 // SF_TEST_TIMEOUT_MS: 30 minutes by default, at most 4 hours.
 export const DEFAULT_TEST_TIMEOUT_MS = 30 * 60_000;
 export const MAX_TEST_TIMEOUT_MS = 4 * 60 * 60_000;
+// SF_E2E_TIMEOUT_MS: 1 to 14400000 (4 hours), 1800000 (30 minutes) by default; for example
+// SF_E2E_TIMEOUT_MS=3600000 gives each e2e run an hour.
+export const DEFAULT_E2E_TIMEOUT_MS = 30 * 60_000;
+export const MAX_E2E_TIMEOUT_MS = 4 * 60 * 60_000;
 
 // The most automatic Task checks at once (SF_TASK_CHECK_PARALLEL).
 export const MAX_TASK_CHECK_PARALLEL = 4;
@@ -603,6 +611,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     gateMaxTokens: positiveInteger(env, 'SF_GATE_MAX_TOKENS', 5_000_000, 1_000_000_000),
     gateTimeoutMs: positiveInteger(env, 'SF_GATE_TIMEOUT_MS', 900_000, 86_400_000),
     testTimeoutMs: positiveInteger(env, 'SF_TEST_TIMEOUT_MS', DEFAULT_TEST_TIMEOUT_MS, MAX_TEST_TIMEOUT_MS),
+    e2eTimeoutMs: positiveInteger(env, 'SF_E2E_TIMEOUT_MS', DEFAULT_E2E_TIMEOUT_MS, MAX_E2E_TIMEOUT_MS),
     gateLevel: gateLevelSetting(env),
     gateFullPaths: gateFullPaths(env),
     forge: forgeSettings(env),

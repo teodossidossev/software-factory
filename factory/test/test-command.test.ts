@@ -622,4 +622,18 @@ if (process.env[CHILD] !== undefined) {
     assert.equal(checksLine({ ...base, outcome: 'accepted_failing', accepted_from: 'unavailable', exit_code: 127, reason: 'the command was not found (exit 127)' }),
       '- `npm test`: could not run (the command was not found (exit 127)).');
   });
+
+  test('the Fix section of a run on the merge (SF-349-1): it names the target, its commit and the worktree\'s base, with the git diff that shows what the target brought', () => {
+    const base: TestsRecord = {
+      command: 'npm test', started_at: '2026-11-07T10:00:00.000Z', ended_at: '2026-11-07T10:04:12.000Z', duration_ms: 252_000,
+      exit_code: 1, timed_out: false, outcome: 'failed', output: 'not ok 2\n', output_truncated: false,
+    };
+    const merged: TestsRecord = { ...base, merged_into: { ref: 'origin/release-2', commit: 'aaaaaaaaaaaabbbbbbbbbbbbccccccccccccdddd', base: '111111111111222222222222333333333333444f' } };
+    const [first, ...rest] = testsFixContent(merged).split('\n');
+    assert.equal(first, "The factory ran the workspace's test command on your change merged into origin/release-2 as it was at MR preparation (aaaaaaaaaaaa), in a sandbox without network, and it failed: `npm test`. It exited with 1. Your worktree is still on 111111111111: `git diff 111111111111 aaaaaaaaaaaa` shows what origin/release-2 brought since. Make the tests pass; do not weaken or skip a test to get there.");
+    // The output as today.
+    assert.deepEqual(rest, testsFixContent(base).split('\n').slice(1));
+    // A record without merged_into: today's text.
+    assert.ok(testsFixContent(base).startsWith("The factory ran the workspace's test command on your worktree, in a sandbox without network, and it failed: `npm test`. It exited with 1. Make the tests pass;"));
+  });
 }

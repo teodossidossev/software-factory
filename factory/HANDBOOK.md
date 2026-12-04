@@ -112,7 +112,9 @@ touches and their direct callers as context; the rest of the change counts as ac
 path that is security-relevant is reviewed whole and gated at level full, and a light delta after
 the hand-over is gated at least once.
 At Clean, when the workspace has a test command, the factory first runs it itself on the reviewed
-worktree, in a sandbox without network: a failure becomes the next `## Fix N: Tests` (with the
+worktree (in a workspace with `test_merged`, on the reviewed change merged into the target branch
+as it is then, so a failure may come from what the target brought; the Fix says so), in a sandbox
+without network: a failure becomes the next `## Fix N: Tests` (with the
 command and the end of its output) and a new iteration, at most twice per job, and then the job
 stops for the user; a Tests Fix does not count toward `SF_MAX_ITERATIONS`. When the workspace
 has an e2e command, the factory runs it after the test command (when there is one), in the same

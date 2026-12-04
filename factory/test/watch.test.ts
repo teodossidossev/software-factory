@@ -184,6 +184,14 @@ test('the e2e step\'s events (SF-326): the wait with its holder, the start with 
   assert.deepEqual(formatEvent(ended({ outcome: 'accepted_failing', exit_code: null, duration_ms: 25_200_000 })), ['10:11:12 [2] e2e: accepted by the user without passing (killed after 7 h)']);
 });
 
+test('the tests_merge event (SF-349-1): merged, conflict and failed, each on one line, the commit cut to 12 characters', () => {
+  const run = '2026-12-04T09:00:00.000Z';
+  const merge = (fields: Record<string, unknown>): string => JSON.stringify({ ts: TS, iteration: 2, type: 'tests_merge', run, ref: 'origin/release-2', commit: '0123456789abcdef0123456789abcdef01234567', ...fields });
+  assert.deepEqual(formatEvent(merge({ outcome: 'merged' })), ['10:11:12 [2] tests: on the change merged into origin/release-2 (0123456789ab)']);
+  assert.deepEqual(formatEvent(merge({ outcome: 'conflict' })), ['10:11:12 [2] tests: the change does not merge cleanly into origin/release-2 (0123456789ab); on the worktree']);
+  assert.deepEqual(formatEvent(merge({ outcome: 'failed', reason: 'the worktree could not be created: git worktree failed' })), ['10:11:12 [2] tests: the merge with origin/release-2 (0123456789ab) could not be built (the worktree could not be created: git worktree failed); on the worktree']);
+});
+
 test('the test lane\'s events (SF-348): a test step\'s and a merge check\'s wait with its holder, and their runs without the lane with the reason, each on one line', () => {
   const run = '2026-12-04T09:00:00.000Z';
   const holder = 'app/T-2 merge check (pid 4321) since 2026-12-04T09:12:00.000Z';

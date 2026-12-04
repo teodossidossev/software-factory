@@ -9,7 +9,10 @@
 // factory runs the whole suite (SF-346), without it neither is. With SF_TEST_LANE on (SF-348) a run
 // waits for the machine-wide test lane held outside, and its limit counts from the grant; Abort
 // during the wait takes nothing; a flock that fails lets the run go on without the lane; off, the
-// run starts at once. The rest of the real sandbox is test/test-command.test.ts's.
+// run starts at once. With test_merged (SF-349-1), once origin's main moved after the job started,
+// the run is on the change merged into it in a temporary worktree, removed however the run ends; a
+// conflict, a workspace without the key or a target that did not move runs on the worktree. The
+// rest of the real sandbox is test/test-command.test.ts's.
 import assert from 'node:assert/strict';
 import { type ChildProcess, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { chmod, mkdir, readdir, readFile, readlink, writeFile } from 'node:fs/promises';
@@ -461,6 +464,267 @@ test('LANE-3: a flock that fails lets the run go on without the test lane: one t
     assert.equal(skipped[0]!.run, started!.run);
     assert.deepEqual(await ofType(env, 'tests_waiting'), []);
   } finally {
+    await stop(served);
+  }
+});
+
+// SF-349-1: test_merged. The registry of workspace app with command and, when merged, the key.
+const setMerged = (env: Env, repo: string, command: string, merged: boolean): Promise<void> =>
+  saveRegistry({ workspaces: { app: { read_checkout: repo, test_command: command, ...(merged ? { test_merged: true } : {}) } } }, env.config);
+
+// Lands a commit on origin's main that writes file, from a clone of its own, as the merge check's
+// tests move the base (test/merge-check.test.ts); returns origin's main.
+async function moveMain(repo: string, file: string, content: string): Promise<string> {
+  const bare = git(repo, 'remote', 'get-url', 'origin').trim();
+  const pusher = `${bare}-pusher-${String(Math.floor(Math.random() * 1_000_000))}`;
+  execFileSync('git', ['clone', '-q', bare, pusher]);
+  await writeFile(join(pusher, file), content);
+  git(pusher, 'add', file);
+  git(pusher, 'commit', '-q', '-m', `chore: ${file}`);
+  git(pusher, 'push', '-q', 'origin', 'main');
+  return git(pusher, 'rev-parse', 'HEAD').trim();
+}
+
+// The worktrees of runs on the merge left on disk and registered in the checkout.
+async function mergeLeftovers(env: Env, repo: string): Promise<string[]> {
+  const onDisk = (await readdir(join(env.state, 'worktrees', 'app')).catch(() => [] as string[])).filter((name) => name.startsWith('.tests-merge-T-1-'));
+  const registered = git(repo, 'worktree', 'list', '--porcelain').split('\n').filter((line) => line.includes('.tests-merge-'));
+  return [...onDisk, ...registered];
+}
+
+// The folder the fake bubblewrap ran the test command in (--chdir), for each run.
+async function runFolders(env: Env): Promise<string[]> {
+  return (await bwrapLog(env)).map((run) => run.argv[run.argv.indexOf('--chdir') + 1]!);
+}
+
+// A workspace with command and (merged) test_merged, a job at awaiting_review with README.md
+// changed, and, unless still, origin's main moved after the job started by a commit that writes
+// move's file (MOVED.md by default). Returns the served factory, the job's base, its worktree and
+// origin's main.
+async function mergedJob(name: string, options: { command: string | ((worktree: string) => string); merged: boolean; move?: { file: string; content: string }; still?: true; extra?: Record<string, string>; steps?: Array<Record<string, unknown>> }): Promise<{ env: Env; repo: string; served: Awaited<ReturnType<typeof serve>>; base: string; worktree: string; target: string }> {
+  const { env, repo } = await testsEnv(name, 'exit 0', options.extra ?? {});
+  await script(env, options.steps ?? [{ write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { '.software-factory/T-1.mr.md': mrText() }, text: 'prepared' }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'awaiting_review', 1);
+    const job = await jobJson(env);
+    const worktree: string = job.worktree;
+    // The command as the registry holds it at MR preparation, which reads it then.
+    await setMerged(env, repo, typeof options.command === 'string' ? options.command : options.command(worktree), options.merged);
+    const { file, content } = options.move ?? { file: 'MOVED.md', content: 'moved\n' };
+    const target = options.still === true ? git(repo, 'ls-remote', 'origin', 'main').split('\t')[0]! : await moveMain(repo, file, content);
+    return { env, repo, served, base: job.base_commit, worktree, target };
+  } catch (error) {
+    await stop(served);
+    throw error;
+  }
+}
+
+test('MERGED-1: with test_merged and a moved target, the run is on the change merged into origin/main: it passes, merged_into in the record, one tests_merge event before tests_started, nothing left', async () => {
+  // It passes only in the merge's worktree: MOVED.md there, none in the job's worktree.
+  const { env, repo, served, base, target } = await mergedJob('tests-merged', { command: (worktree) => `test -f MOVED.md && test ! -e '${worktree}/MOVED.md'`, merged: true });
+  try {
+    assert.notEqual(target, base);
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
+    const ready = await waitFor(served, 'T-1', 'ready_for_human_review', 1);
+    const record = await testsRecord(env, 1);
+    assert.equal(record.outcome, 'passed', JSON.stringify(record));
+    assert.deepEqual(record.merged_into, { ref: 'origin/main', commit: target, base });
+    const all = await events(env);
+    const merges = all.filter((event) => event.type === 'tests_merge');
+    assert.equal(merges.length, 1, JSON.stringify(merges));
+    assert.deepEqual([merges[0]!.ref, merges[0]!.commit, merges[0]!.outcome, merges[0]!.reason], ['origin/main', target, 'merged', undefined]);
+    const started = all.findIndex((event) => event.type === 'tests_started');
+    assert.ok(all.indexOf(merges[0]!) < started, JSON.stringify(all.map((event) => event.type)));
+    assert.equal(merges[0]!.run, all[started]!.run);
+    // The command ran in the merge's worktree, gone now and no longer registered.
+    const [folder] = await runFolders(env);
+    assert.match(folder!, /\/worktrees\/app\/\.tests-merge-T-1-[0-9a-f]{12}$/u);
+    assert.deepEqual(await mergeLeftovers(env, repo), []);
+    // The commit the factory made sits on the target, as before.
+    assert.equal(git(repo, 'rev-parse', `${ready.branch}~1`).trim(), target);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('MERGED-2: without test_merged the run is on the worktree: no merged_into, no tests_merge event', async () => {
+  const { env, repo, served, target, base } = await mergedJob('tests-merged-off', { command: 'test ! -f MOVED.md', merged: false });
+  try {
+    assert.notEqual(target, base);
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'ready_for_human_review', 1);
+    const record = await testsRecord(env, 1);
+    assert.equal(record.outcome, 'passed');
+    assert.equal(Object.hasOwn(record, 'merged_into'), false);
+    assert.deepEqual(await ofType(env, 'tests_merge'), []);
+    assert.deepEqual(await runFolders(env), [(await jobJson(env)).worktree]);
+    assert.deepEqual(await mergeLeftovers(env, repo), []);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('MERGED-3: a run that fails on the merge only: the Tests Fix names origin/main, the target commit and the base, with the git diff line', async () => {
+  const { env, repo, served, base, target } = await mergedJob('tests-merged-fix', {
+    command: 'test ! -f MOVED.md', merged: true,
+    steps: [{ write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { 'README.md': 'hello again\n' }, text: 'iteration 2' }],
+  });
+  try {
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'awaiting_review', 2);
+    const [b, t] = [base.slice(0, 12), target.slice(0, 12)];
+    const task = await taskText(repo);
+    assert.ok(task.includes([
+      '## Fix 1: Tests', '',
+      `The factory ran the workspace's test command on your change merged into origin/main as it was at MR preparation (${t}), in a sandbox without network, and it failed: \`test ! -f MOVED.md\`. It exited with 1. Your worktree is still on ${b}: \`git diff ${b} ${t}\` shows what origin/main brought since. Make the tests pass; do not weaken or skip a test to get there.`,
+    ].join('\n')), task);
+    assert.deepEqual((await testsRecord(env, 1)).merged_into, { ref: 'origin/main', commit: target, base });
+    assert.deepEqual(await mergeLeftovers(env, repo), []);
+    const aborted = await runCli(env, ['abort', 'app', 'T-1']);
+    assert.equal(aborted.code, 0, aborted.stdout + aborted.stderr);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('MERGED-4: a target that changed the line the change changes: one tests_merge event, conflict; the run is on the worktree, without merged_into; the MR text turn follows; nothing left', async () => {
+  const { env, repo, served, target } = await mergedJob('tests-merged-conflict', { command: 'test ! -f MOVED.md', merged: true, move: { file: 'README.md', content: 'hello there\n' } });
+  try {
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
+    await until(async () => (await prompts(env)).some((prompt) => prompt.startsWith('MR preparation for T-1')), 'the MR text turn');
+    const merges = await ofType(env, 'tests_merge');
+    assert.equal(merges.length, 1, JSON.stringify(merges));
+    assert.deepEqual([merges[0]!.ref, merges[0]!.commit, merges[0]!.outcome, merges[0]!.reason], ['origin/main', target, 'conflict', undefined]);
+    const record = await testsRecord(env, 1);
+    assert.equal(record.outcome, 'passed');
+    assert.equal(Object.hasOwn(record, 'merged_into'), false);
+    assert.deepEqual(await runFolders(env), [(await jobJson(env)).worktree]);
+    assert.deepEqual(await mergeLeftovers(env, repo), []);
+    const aborted = await runCli(env, ['abort', 'app', 'T-1']);
+    assert.equal(aborted.code, 0, aborted.stdout + aborted.stderr);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('MERGED-5: with test_merged and a target that did not move, the run is on the worktree: no tests_merge event', async () => {
+  const { env, repo, served, target, base } = await mergedJob('tests-merged-still', { command: 'test ! -f MOVED.md', merged: true, still: true });
+  try {
+    assert.equal(target, base);
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'ready_for_human_review', 1);
+    const record = await testsRecord(env, 1);
+    assert.equal(record.outcome, 'passed');
+    assert.equal(Object.hasOwn(record, 'merged_into'), false);
+    assert.deepEqual(await ofType(env, 'tests_merge'), []);
+    assert.deepEqual(await runFolders(env), [(await jobJson(env)).worktree]);
+    assert.deepEqual(await mergeLeftovers(env, repo), []);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('MERGED-6: Abort while a run on the merge runs: aborted, no worktree of it left, no process of the run left', async () => {
+  const sleep = slowSleep();
+  const { env, repo, served } = await mergedJob('tests-merged-abort', { command: `test -f MOVED.md && ${sleep.join(' ')}`, merged: true });
+  try {
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
+    // Only the merge's worktree has MOVED.md: the sleep runs there.
+    await until(async () => (await processesOf(sleep)).length > 0, 'the run to start');
+    assert.equal((await mergeLeftovers(env, repo)).length, 2);
+    const aborted = await runCli(env, ['abort', 'app', 'T-1']);
+    assert.equal(aborted.code, 0, aborted.stdout + aborted.stderr);
+    assert.equal((await jobJson(env)).state, 'aborted');
+    assert.deepEqual(await processesOf(sleep), []);
+    assert.deepEqual(await mergeLeftovers(env, repo), []);
+    assert.deepEqual(await ofType(env, 'tests'), []);
+    await assert.rejects(readFile(join(jobDir(env), 'tests-1.json')), { code: 'ENOENT' });
+  } finally {
+    await stop(served);
+  }
+});
+
+test('MERGED-6: Abort while a run on the merge waits for the test lane held outside: aborted, no worktree of it left, no process of the run left', { skip: LANE_SKIP }, async () => {
+  const { env, repo, served } = await mergedJob('tests-merged-lane', { command: 'exit 0', merged: true, extra: { SF_TEST_LANE: 'on' } });
+  await mkdir(env.state, { recursive: true });
+  const held = await holdLane(laneFile(env));
+  try {
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
+    await until(async () => (await ofType(env, 'tests_waiting').catch(() => [])).length > 0, 'the tests_waiting event');
+    // The merge comes first: built, its worktree there while the run waits.
+    assert.deepEqual((await ofType(env, 'tests_merge')).map((event) => event.outcome), ['merged']);
+    assert.equal((await mergeLeftovers(env, repo)).length, 2);
+    const aborted = await runCli(env, ['abort', 'app', 'T-1']);
+    assert.equal(aborted.code, 0, aborted.stdout + aborted.stderr);
+    assert.equal((await jobJson(env)).state, 'aborted');
+    assert.deepEqual(await mergeLeftovers(env, repo), []);
+    assert.deepEqual(await ofType(env, 'tests_started'), []);
+    await until(async () => (await laneProcesses(env, held.child.pid!)).length === 0, 'no flock process of the job', 5000);
+  } finally {
+    await held.release();
+    await stop(served);
+  }
+});
+
+test('MERGED-7: exit 127 on the merge stops the job as tests_unavailable, and the message says it ran on the merge in a new worktree', async () => {
+  const { env, served, target } = await mergedJob('tests-merged-127', { command: 'exit 127', merged: true });
+  try {
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
+    const stopped = await waitFor(served, 'T-1', 'needs_human', 1);
+    assert.equal(stopped.error.code, 'tests_unavailable');
+    const sentences = stopped.error.message.split('\n')[1];
+    assert.equal(sentences, `The workspace's test command \`exit 127\` could not run on iteration 1. It ran on the change merged into origin/main (${target.slice(0, 12)}), in a new worktree: the command must install or link what it needs there. Fix it on this machine and run sf retry, or accept the iteration without tests (sf accept).`);
+    assert.deepEqual((await testsRecord(env, 1)).merged_into?.commit, target);
+  } finally {
+    await stop(served);
+  }
+});
+
+// A folder stuck/in with a file, made read-only: neither rm nor git worktree remove can delete the
+// file, so the worktree that holds it cannot be removed. Root ignores the permissions.
+const STUCK = 'mkdir -p stuck/in && touch stuck/in/file && chmod 555 stuck/in';
+const STUCK_SKIP = process.getuid?.() === 0 ? 'root ignores the folder permissions' : false;
+
+// Makes everything under the worktree root writable again, so the test run's directory can go.
+const unstick = (env: Env): void => {
+  spawnSync('chmod', ['-R', 'u+w', join(env.state, 'worktrees')]);
+};
+
+test('MERGED-9: a run on the merge that passed but whose worktree cannot be removed applies nothing: tests_unavailable with why, the record unavailable with its exit kept', { skip: STUCK_SKIP }, async () => {
+  const { env, served } = await mergedJob('tests-merged-stuck', { command: `test -f MOVED.md && ${STUCK}`, merged: true });
+  try {
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
+    const stopped = await waitFor(served, 'T-1', 'needs_human', 1);
+    assert.equal(stopped.error.code, 'tests_unavailable');
+    assert.match(stopped.error.message.split('\n')[0]!, /^the check's worktree \S+\/\.tests-merge-T-1-[0-9a-f]{12} could not be removed: .+; the run \(passed\) is not applied\.$/u);
+    const record = await testsRecord(env, 1);
+    assert.deepEqual([record.outcome, record.exit_code, Object.hasOwn(record, 'merged_into')], ['unavailable', 0, false]);
+    assert.equal((await ofType(env, 'tests_merge'))[0]!.outcome, 'merged');
+  } finally {
+    unstick(env);
+    await stop(served);
+  }
+});
+
+test('MERGED-10: a conflict whose merge worktree cannot be removed runs no command on the worktree: tests_unavailable with why, no tests_started', { skip: STUCK_SKIP }, async () => {
+  const { env, repo, served } = await mergedJob('tests-merged-stuck-conflict', { command: 'exit 0', merged: true, move: { file: 'README.md', content: 'hello there\n' } });
+  try {
+    // A smudge filter of the checkout's makes the folder stuck in every worktree Git checks out
+    // from now on: the merge's.
+    git(repo, 'config', 'filter.stuck.smudge', `sh -c '${STUCK}; cat'`);
+    await writeFile(join(repo, '.git', 'info', 'attributes'), '* filter=stuck\n');
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
+    const stopped = await waitFor(served, 'T-1', 'needs_human', 1);
+    assert.equal(stopped.error.code, 'tests_unavailable');
+    assert.match(stopped.error.message.split('\n')[0]!, /^the check's worktree \S+\/\.tests-merge-T-1-[0-9a-f]{12} could not be removed: .+; the test command did not run\.$/u);
+    assert.deepEqual((await ofType(env, 'tests_merge')).map((event) => event.outcome), ['conflict']);
+    assert.deepEqual(await ofType(env, 'tests_started'), []);
+    assert.deepEqual(await bwrapLog(env), []);
+    assert.equal((await testsRecord(env, 1)).outcome, 'unavailable');
+  } finally {
+    unstick(env);
     await stop(served);
   }
 });

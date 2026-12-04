@@ -315,13 +315,15 @@ LFS files is refused (`guard_failed`) before anything is pushed.
 
 A workspace's `test_command` (in `workspaces.json`) runs code the Implementer wrote, so the factory
 never runs it with its own reach. It runs it in a bubblewrap (`bwrap`) sandbox it builds itself,
-before the MR text, on the reviewed worktree:
+before the MR text, on the reviewed worktree, or, with `test_merged`, on the reviewed change merged
+into its target in a temporary worktree:
 
 - the whole file system read-only, and every path of the table above hidden: a directory shows as
   empty, a file as empty (`/dev/null`). So `auth.env`, `sf.sock` and the tokens are out of reach;
 - `/run` hidden too, with the Unix sockets in it (your D-Bus and systemd user manager, the SSH and
   keyring agents, Docker): through them a command could start a process outside the sandbox;
-- only the job's worktree and a private `/tmp` writable; that `/tmp` is the sandbox's own in-memory
+- only the job's worktree and a private `/tmp` writable (with `test_merged`, a run on the merge has
+  that temporary worktree writable instead of the job's); that `/tmp` is the sandbox's own in-memory
   file system, so it is gone with the sandbox, also when the runner was killed mid-run (it uses
   memory, not disk: a suite that writes much to `/tmp` needs the memory for it);
 - the worktree's `.git` read-only (`--ro-bind-try`): a run that rewrote it could point the

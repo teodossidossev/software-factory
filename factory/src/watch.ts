@@ -143,6 +143,23 @@ function laneText(record: Record<string, unknown>): string | undefined {
   }
 }
 
+// The line of a test step's tests_merge event (test_merged): where its run goes, given how the
+// merge with the target's ref (its commit cut to 12 characters) ended; undefined for any other record.
+function testsMergeText(record: Record<string, unknown>): string | undefined {
+  if (record.type !== 'tests_merge') {
+    return undefined;
+  }
+  const ref = oneLine(String(record.ref));
+  const commit = String(record.commit).slice(0, 12);
+  if (record.outcome === 'merged') {
+    return `tests: on the change merged into ${ref} (${commit})`;
+  }
+  if (record.outcome === 'conflict') {
+    return `tests: the change does not merge cleanly into ${ref} (${commit}); on the worktree`;
+  }
+  return `tests: the merge with ${ref} (${commit}) could not be built (${oneLine(String(record.reason ?? 'unknown reason'))}); on the worktree`;
+}
+
 function recordLines(record: Record<string, unknown>): string[] {
   const time = localTime(record.ts)?.slice(11) ?? '--:--:--';
   const prefix = `${time} [${String(record.iteration)}]`;
@@ -283,9 +300,9 @@ function recordLines(record: Record<string, unknown>): string[] {
   if (e2e !== undefined) {
     return [`${prefix} e2e: ${e2e}`];
   }
-  const lane = laneText(record);
-  if (lane !== undefined) {
-    return [`${prefix} ${lane}`];
+  const testRun = laneText(record) ?? testsMergeText(record);
+  if (testRun !== undefined) {
+    return [`${prefix} ${testRun}`];
   }
   if (record.type === 'gate_event' || record.type === 'review_message') {
     return reviewerLines(record).map((line) => `${prefix} ${line}`);

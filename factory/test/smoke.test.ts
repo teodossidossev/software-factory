@@ -649,7 +649,8 @@ test('sf rules (SF-059): the rule files that would be given, without their text:
   assert.equal(atBase.stdout, [
     `Rules for rules-demo at ${second} (budget 100 bytes):`, '  repository  AGENTS.md  79 bytes', '  repository  docs/new.md  4 bytes', '  global  rules/global.md  7 bytes',
     'Left out (over the budget):', '  repository  docs/style.md  18 bytes',
-    'Skipped by rules_skip:', '  repository  docs/runbook.md', '',
+    'Skipped by rules_skip:', '  repository  docs/runbook.md',
+    "A Start would be refused (rules_over_budget): the rule files need 108 bytes. Raise SF_RULES_MAX_BYTES to at least 108, or list a repository file in the workspace's rules_skip (workspaces.json).", '',
   ].join('\n'));
   assert.ok(!atBase.stdout.includes('SECRET-STYLE-TEXT'));
 

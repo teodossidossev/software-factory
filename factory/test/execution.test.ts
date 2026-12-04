@@ -14,7 +14,7 @@ import { loadConfig } from '../src/config.js';
 import { Execution } from '../src/execution.js';
 import { type Job, type JobState, JobStore } from '../src/jobs.js';
 import { QueueStore } from '../src/queue.js';
-import { resolveWorkspace } from '../src/registry.js';
+import { resolveWorkspace, saveRegistry } from '../src/registry.js';
 import { FACTORY_PROMPT_RULES } from '../src/prompts.js';
 import { taskSha256 } from '../src/task-file.js';
 import {
@@ -283,6 +283,65 @@ test('coding rules (SF-059): a Start whose rules cannot be collected fails witho
     assert.equal((await fakeLog(env))[0]!.prompt, await jobPrompt(env, `/implement .software-factory/K-2.md\n\n${block}`, 'K-2', 1));
   } finally {
     await chmod(ownRules, 0o600);
+    await stop(served);
+  }
+});
+
+test('coding rules: a Start, a Restart and the queue\'s own start are refused with rules_over_budget; a file in rules_skip does not count, and then sf restart starts the job', async () => {
+  const env = await newEnv('exec-rules-budget', { SF_RULES_MAX_BYTES: '100' });
+  const repo = await newRepo(env, 'exec-rules-budget-repo', false);
+  // AGENTS.md 52 bytes, docs/style.md 30, rules/app.md 24: docs/style.md is left out at 100.
+  await putRules(env, repo);
+  for (const ticket of ['K-3', 'K-4', 'K-5']) {
+    await putTask(env, repo, ticket, `Rules budget ${ticket}`);
+  }
+  await script(env, [{ write: { 'README.md': 'hello budget\n' }, text: 'Report of iteration 1' }]);
+  const message = "The rule files of app need 106 bytes and the budget is 100 (SF_RULES_MAX_BYTES). Over the budget: docs/style.md (30 bytes). Raise SF_RULES_MAX_BYTES to at least 106, or list a repository file in the workspace's rules_skip (workspaces.json) to leave it out on purpose. Fix it, then sf restart the ticket.";
+  const jobs = new JobStore(env.state);
+  const assertRefused = async (ticket: string): Promise<void> => {
+    const job = (await jobs.read('app', ticket))!;
+    assert.deepEqual([job.state, job.error], ['failed', { code: 'rules_over_budget', message }], ticket);
+    await assert.rejects(stat(join(env.state, 'jobs', 'app', ticket, 'rules.md')), { code: 'ENOENT' });
+    await assert.rejects(stat(join(env.home, 'fake-claude.log')), { code: 'ENOENT' });
+  };
+  const served = await serve(env);
+  try {
+    // Start.
+    assert.deepEqual(await refused(served, 'start', { workspace: 'app', ticket: 'K-3' }), { code: 'rules_over_budget', message });
+    await assertRefused('K-3');
+    assert.equal((await runCli(env, ['rules', 'app', 'K-3'])).stdout, `The job of app/K-3 failed at Start: ${message}\n`);
+    // Restart.
+    const restarted = await runCli(env, ['restart', 'app', 'K-3']);
+    assert.deepEqual([restarted.code, restarted.stderr], [1, `sf: ${message}\n`]);
+    await assertRefused('K-3');
+
+    // The queue's own start: each refused start is recorded, and the queue goes on with the next ticket.
+    await readyCheck(env, repo, 'K-4');
+    await readyCheck(env, repo, 'K-5');
+    assert.equal((await runCli(env, ['queue', 'hold'])).code, 0);
+    assert.equal((await runCli(env, ['queue', 'add', 'app', 'K-4'])).code, 0);
+    assert.equal((await runCli(env, ['queue', 'add', 'app', 'K-5'])).code, 0);
+    assert.equal((await runCli(env, ['queue', 'release'])).code, 0);
+    const queue = new QueueStore(env.state, 3);
+    for (const deadline = Date.now() + 20_000; (await queue.read()).errors.length < 2;) {
+      assert.ok(Date.now() < deadline, 'the queue did not record both refused starts');
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.ok((await runCli(env, ['queue', 'list'])).stdout.endsWith(['queue: empty', 'start failed:', `  app/K-4  rules_over_budget: ${message}`, `  app/K-5  rules_over_budget: ${message}`, ''].join('\n')));
+    await assertRefused('K-4');
+    await assertRefused('K-5');
+
+    // rules_skip leaves docs/style.md out on purpose: sf restart starts the job.
+    await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, rules_skip: ['docs/style.md'] } } }, env.config);
+    const again = await runCli(env, ['restart', 'app', 'K-3']);
+    assert.equal(again.code, 0, again.stderr);
+    await waitFor(served, 'K-3', 'awaiting_review', 1);
+    const list = JSON.parse(await readFile(join(env.state, 'jobs', 'app', 'K-3', 'rules.json'), 'utf8'));
+    assert.deepEqual([list.files.map((file: { path: string }) => file.path), list.left_out, list.skipped], [['AGENTS.md', 'rules/app.md'], [], ['docs/style.md']]);
+    const prompt = (await fakeLog(env))[0]!.prompt;
+    assert.ok(!prompt.includes('### repository: docs/style.md'));
+    assert.ok(!prompt.includes('Not included'));
+  } finally {
     await stop(served);
   }
 });

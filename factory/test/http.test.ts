@@ -94,6 +94,8 @@ test('statusOf maps each code as the dashboard did before SF-139; any other code
     builds_on_not_ready: 409, builds_on_not_merged: 409, builds_on_not_moved: 409,
     already_queued: 409, not_queued: 409, invalid_limit: 400, invalid_position: 400, invalid_rule: 400,
     attachment_type: 400, attachment_too_large: 413, attachment_limit: 409, attachment_missing: 400, attachment_invalid: 409,
+    // A Start or Restart whose rule files do not fit SF_RULES_MAX_BYTES.
+    rules_over_budget: 409,
     // SF-208: the planner's suggestion and the planning chat link.
     no_suggestion: 409, suggestion_changed: 409, invalid_chat_link: 400,
     // SF-211: the dashboard's pins.
@@ -117,6 +119,8 @@ test('statusOf maps each code as the dashboard did before SF-139; any other code
   assert.equal(statusOf(UPDATE_IN_PROGRESS), 409);
   // A quick fix without a commit to measure against is a conflict, not the fallback's 500.
   assert.equal(statusOf('quick_fix_unavailable'), 409);
+  // A Start refused by the rules budget is a conflict the user lifts.
+  assert.equal(statusOf('rules_over_budget'), 409);
   for (const code of ['fetch_failed', 'base_not_found', 'runner_failed', 'internal_error', 'toString', 'constructor', '__proto__']) {
     assert.equal(statusOf(code), 500, code);
     assert.equal(statusOf(code, 409), 409, code);

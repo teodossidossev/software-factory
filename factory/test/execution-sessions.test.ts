@@ -79,8 +79,8 @@ test('SF_FIX_SESSION=resume (SF-316, the default arm): a fix round resumes the j
   await script(env, [
     { write: { 'a.txt': 'a\n' }, costTotal: 0.25 },
     { write: { 'a.txt': 'b\n' }, costTotal: 0.4 },
-    CLAUDE_LIMIT,
-    { write: { 'a.txt': 'c\n' }, costTotal: 0.7 },
+    { ...CLAUDE_LIMIT, durationMs: 400 },
+    { write: { 'a.txt': 'c\n' }, costTotal: 0.7, durationMs: 50 },
   ]);
   const served = await serve(env);
   try {
@@ -117,6 +117,16 @@ test('SF_FIX_SESSION=resume (SF-316, the default arm): a fix round resumes the j
   assert.deepEqual(log.slice(1).map((entry) => entry.argv.includes(`--resume=${log[0]!.sessionId}`)), [true, true, true]);
   const metas = await Promise.all([1, 2, 3].map((n) => jobs.readMeta('app', 'F-1', n)));
   assert.deepEqual(metas.map((meta) => [meta.session_id, meta.cost_usd, meta.cost_usd_total]), [[log[0]!.sessionId, 0.25, 0.25], [log[0]!.sessionId, 0.15, 0.4], [log[0]!.sessionId, 0.3, 0.7]]);
+  // SF-342: the parked iteration's duration_ms sums the turn before the park and the resumed one; its
+  // started_at is its first prompt's ts, before the park. An iteration of one turn keeps that turn's.
+  const records = (await readFile(jobs.eventsPath('app', 'F-1'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as { ts: string; iteration: number; prompt?: string; state?: { to: string } });
+  const prompts3 = records.filter((record) => record.iteration === 3 && record.prompt !== undefined);
+  assert.equal(prompts3.length, 2);
+  const parkedAt = records.find((record) => record.state?.to === 'waiting_limit')!.ts;
+  assert.ok(prompts3[0]!.ts < parkedAt && parkedAt < prompts3[1]!.ts, 'one prompt before the park, one after');
+  assert.deepEqual(metas.map((meta) => meta.duration_ms), [1234, 1234, 450]);
+  assert.equal(metas[2]!.started_at, prompts3[0]!.ts);
+  assert.ok(metas[2]!.started_at < parkedAt && parkedAt < metas[2]!.ended_at);
 });
 
 test('SF_FIX_SESSION=fresh (SF-316): a fix round starts a new session with the pack (rules, the images the Task refers to now, previous Report, changed files) and no change note; an image that cannot be used refuses it; sf say continues that session; a Resume after a usage-limit park keeps it; the costs are per session, an ended session\'s unpublished spend carried', async () => {

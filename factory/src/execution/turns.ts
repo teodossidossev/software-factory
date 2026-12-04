@@ -12,6 +12,7 @@ import { FactoryError } from '../errors.js';
 import { runGit } from '../git.js';
 import { worktreeTree } from '../guard.js';
 import { attachWorktree, checkBranchFree, isAncestor } from '../handoff.js';
+import { iterationTime } from '../iteration-time.js';
 import { jobUserMessages } from '../job-stream.js';
 import { claudeReviews, type FileChange, type Handover, type Job, type JobState, now, type PauseStep, statesWith } from '../jobs.js';
 import { checkLastReviewSend, dismissShownComments, sendShownComments } from '../last-review-choices.js';
@@ -184,7 +185,9 @@ export class TurnsPart {
             name: image.name, type: image.type,
             bytes: current?.attachments?.find((record) => record.name === image.name)?.bytes ?? (await stat(image.path).then((info) => info.size, () => 0)),
           })));
-          await this.#store.jobs.appendEvent(name, ticket, { ts: now(), iteration, prompt, ...(sent !== undefined ? { images: sent } : {}) });
+          // mr_conflict: MR preparation's conflict turn, which counts toward the iteration's time (src/iteration-time.ts).
+          const conflict = current?.state === 'preparing_mr' && current.mr_conflict_turn;
+          await this.#store.jobs.appendEvent(name, ticket, { ts: now(), iteration, prompt, ...(sent !== undefined ? { images: sent } : {}), ...(conflict ? { mr_conflict: true as const } : {}) });
           start = await this.#worktreeState(cwd, current);
           // A prompt sent starts a new chain: the continuations of the last one no longer show.
           if (continued === 0 && current?.turn_limit !== undefined) {
@@ -427,12 +430,14 @@ export class TurnsPart {
     }
     // The rules the iteration was given, before the Report that marks it complete.
     await copyRulesRecord(this.#store.jobs.dir(workspaceName, ticket), this.#store.jobs.iterationDir(workspaceName, ticket, number));
+    // The time of every turn of the iteration (its last result is already in events.jsonl); else the last drain's values.
+    const counted = await iterationTime(this.#store.jobs.eventsPath(workspaceName, ticket), number);
     await this.#store.jobs.writeIteration(workspaceName, ticket, {
       report: `${sections.join('\n\n')}\n`,
       patch: built.patch,
       meta: {
         iteration: number,
-        started_at: outcome.startedAt,
+        started_at: counted?.startedAt ?? outcome.startedAt,
         ended_at: now(),
         denials: outcome.denials,
         changed_files: built.files,
@@ -442,7 +447,7 @@ export class TurnsPart {
         cost_usd: iterationCost(total, previous, outcome.sessionId, job.unpublished_cost_usd ?? 0),
         cost_usd_total: total,
         session_id: outcome.sessionId,
-        duration_ms: outcome.result.duration_ms ?? null,
+        duration_ms: counted?.durationMs ?? outcome.result.duration_ms ?? null,
         base_commit: job.base_commit!,
         commit_tree: commitTree,
         ...delta,

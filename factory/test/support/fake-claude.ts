@@ -102,6 +102,8 @@ interface Turn {
   // tool_progress heartbeat every 100 ms, as the real CLI sends while a command hangs; its tool_result
   // and the turn's end come after endAfterMs, never without it.
   hangTool?: { endAfterMs?: number; command?: string };
+  // Implementer runs only (SF-342): the duration_ms of the turn's result, at the turn limit too; default 1234.
+  durationMs?: number;
 }
 
 const CLEAN = { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] };
@@ -330,7 +332,7 @@ async function run(prompt: string, blocks?: LoggedBlock[]): Promise<void> {
   if (turn.maxTurns === true) {
     const limit = option('max-turns') ?? '?';
     out({
-      type: 'result', subtype: 'error_max_turns', is_error: true, num_turns: Number(limit), duration_ms: 1234, duration_api_ms: 1000,
+      type: 'result', subtype: 'error_max_turns', is_error: true, num_turns: Number(limit), duration_ms: turn.durationMs ?? 1234, duration_api_ms: 1000,
       total_cost_usd: turn.costTotal ?? 0.0123, usage: {}, modelUsage: {}, stop_reason: null, permission_denials: [],
       errors: [`Reached maximum number of turns (${limit})`],
     });
@@ -341,7 +343,7 @@ async function run(prompt: string, blocks?: LoggedBlock[]): Promise<void> {
   out({ type: 'assistant', parent_tool_use_id: null, message: { role: 'assistant', content: [{ type: 'text', text }] } });
   const subtype = turn.subtype ?? 'success';
   out({
-    type: 'result', subtype, is_error: subtype !== 'success', result: text, num_turns: 2, duration_ms: 1234,
+    type: 'result', subtype, is_error: subtype !== 'success', result: text, num_turns: 2, duration_ms: turn.durationMs ?? 1234,
     duration_api_ms: 1000, total_cost_usd: turn.costTotal ?? 0.0123, usage: {}, modelUsage: {}, stop_reason: null,
     errors: subtype === 'success' ? undefined : (turn.errors ?? ['fake failure']),
     permission_denials: (turn.denials ?? []).map((name, index) => ({ tool_name: name, tool_use_id: `d${index}`, tool_input: { command: 'git commit -m secret-input' } })),

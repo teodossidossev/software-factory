@@ -7,6 +7,7 @@ import { readFile, stat } from 'node:fs/promises';
 import { join, resolve as resolvePath, sep } from 'node:path';
 import { type ImageRef, jobAttachment, type ResolvedImage, resolveTaskImages, sameImages, withoutImageData } from '../attachments.js';
 import { DEFAULT_TOOL_STALL_MIN } from '../config.js';
+import { targetBranch } from '../continues.js';
 import { FactoryError } from '../errors.js';
 import { runGit } from '../git.js';
 import { worktreeTree } from '../guard.js';
@@ -24,6 +25,7 @@ import { DENIED_TOOLS, type Marks, marksOf } from '../rules.js';
 import type { Workspace } from '../registry.js';
 import { copyRulesRecord, readJobRules } from '../rules-docs.js';
 import { fixContent } from '../review.js';
+import { reviewBase } from '../review-base.js';
 import { pathDenials } from '../sandbox-denials.js';
 import { endSession, type IdleOutcome, ImplementerSession, type LimitAnswer, type LimitedTurn } from '../session.js';
 import { CONTINUE_PROMPT, limitDecision, worktreeChanged, type WorktreeState, worktreeState } from '../turn-limit.js';
@@ -329,7 +331,9 @@ export class TurnsPart {
       try {
         // Already rebased onto the target: measured against it, and back to review (as conflictIdle).
         const onTarget = job.target_commit !== null && job.target_commit !== job.base_commit && (await isAncestor(live.cwd, job.target_commit, 'HEAD'));
-        const based = onTarget ? { ...job, base_commit: job.target_commit, mr_conflict_turn: false } : job;
+        const rebased = onTarget ? { ...job, base_commit: job.target_commit, mr_conflict_turn: false } : job;
+        // After a rebase made outside the job: the newer merge-base with the target on origin (src/review-base.ts).
+        const based = { ...rebased, base_commit: await reviewBase(live.cwd, { recorded: rebased.base_commit!, tip: 'HEAD', target: targetBranch(job) }) };
         const { job: published, changes } = await this.publish(based, live, outcome, await buildPatch(live.cwd, based.base_commit!), []);
         // The Report's answers to the last Fix go into the ledger; an escalation stops the job.
         const escalated = await this.#answerFix(published, live.cwd, outcome.text);

@@ -17,7 +17,7 @@ import { JobStore } from '../src/jobs.js';
 import { mrNotes } from '../src/mr-notes.js';
 import { handbookSection, MAX_USER_DECISIONS_CHARS, MAX_USER_MESSAGE_CHARS, userDecisionLines } from '../src/prompts.js';
 import type { FileChange } from '../src/jobs.js';
-import { actedVerdict, decide, fixContent, readOnlySessionOptions, REVIEW_DENIED_TOOLS, REVIEW_SCHEMA, REVIEW_TOOLS, type ReviewItem, reviewPrompt, reviewSessionOptions, runReview, scopeItem, sensitiveItem, TEST_COMMAND_REVIEW_LINE, unacceptedItems, uniqueNits } from '../src/review.js';
+import { acceptedBefore, actedVerdict, decide, eachRecord, fixContent, readOnlySessionOptions, REVIEW_DENIED_TOOLS, REVIEW_SCHEMA, REVIEW_TOOLS, type ReviewItem, reviewPrompt, reviewSessionOptions, runReview, scopeItem, sensitiveItem, TEST_COMMAND_REVIEW_LINE, unacceptedItems, uniqueNits } from '../src/review.js';
 import type { HookCallback } from '@anthropic-ai/claude-agent-sdk';
 import { FILE_GUARD } from '../src/sandbox-denials.js';
 import { loadHandbook } from '../src/server.js';
@@ -613,6 +613,50 @@ test("the scope rule: a path outside the Task's scope not accepted is a major fi
   const nits = [nit('a.txt', 'Wording.')];
   assert.deepEqual(decide({ items: nits }, [outside]), { verdict: 'fix', items: [outside, ...nits] });
   assert.equal(fixContent('Clean.', [{ id: 'R1', item: outside }]), "Review by Claude: Clean.\n\n1. [R1, major] `docs/x.md`: Outside the Task's scope. Expected: Remove the change, or justify it in the Report.");
+});
+
+test('unacceptedItems with paths accepted before: no scope item for them, the sensitive item stays; acceptedBefore unions earlier verdicts and skips records that cannot be read', async () => {
+  const files = [change('docs/x.md', { scope: 'out' }), change('package.json', { sensitive: 'undeclared', scope: 'out' }), change('notes.txt', { scope: 'out' }), change('src/a.ts')];
+  // Accepted before: docs/x.md and package.json raise no scope item; package.json, undeclared
+  // sensitive, still needs this round's acceptance; notes.txt was never accepted.
+  assert.deepEqual(unacceptedItems(files, [], ['docs/x.md', 'package.json']), [sensitiveItem('package.json'), scopeItem('notes.txt')]);
+  assert.deepEqual(unacceptedItems(files, ['package.json'], ['docs/x.md']), [scopeItem('notes.txt')]);
+  // Without paths accepted before, as today.
+  assert.deepEqual(unacceptedItems(files, []), unacceptedItems(files, [], []));
+  const verdict = (accepted: string[]): { reviewer: string; verdict: 'clean' | 'fix'; summary: string; items: ReviewItem[]; accepted_sensitive: string[] } => ({ reviewer: 'x', verdict: 'fix', summary: 's', items: [], accepted_sensitive: accepted });
+  const review = (accepted: string[]) => ({ ...verdict(accepted), cost_usd: null, started_at: '', ended_at: '' });
+  const gate = (accepted: string[]) => ({ ...verdict(accepted), tokens: { input: 0, cached_input: 0, output: 0 }, started_at: '', ended_at: '' });
+  const asked: number[] = [];
+  const records = new Map<number, Awaited<ReturnType<Parameters<typeof acceptedBefore>[1]>>>([
+    [1, { review: review(['docs/x.md']), gate: gate(['notes.txt']) }],
+    // A failed review accepted nothing; the gate's verdict of the same round counts.
+    [2, { review: { reviewer: 'claude', error: 'failed' }, gate: gate(['docs/x.md', 'lib/b.ts']) }],
+    [4, {}],
+    [5, { review: review(['late.txt']) }],
+  ]);
+  const read = async (n: number): Promise<Awaited<ReturnType<Parameters<typeof acceptedBefore>[1]>>> => {
+    asked.push(n);
+    if (n === 3) {
+      throw new SyntaxError('Unexpected end of JSON input');
+    }
+    return records.get(n) ?? {};
+  };
+  // Iterations 1 to 4 for iteration 5: 3 cannot be read and is skipped, 5 is the round itself.
+  assert.deepEqual((await acceptedBefore(5, read)).sort(), ['docs/x.md', 'lib/b.ts', 'notes.txt']);
+  assert.deepEqual(asked, [1, 2, 3, 4]);
+  assert.deepEqual(await acceptedBefore(1, read), []);
+  // Each record read on its own (eachRecord, as the review round reads them): an unreadable review
+  // keeps the gate's acceptance, an unreadable gate keeps the review's, also on a synchronous throw.
+  const unreadable = async (): Promise<never> => {
+    throw new SyntaxError('Unexpected end of JSON input');
+  };
+  const own = new Map<number, () => ReturnType<Parameters<typeof acceptedBefore>[1]>>([
+    [1, () => eachRecord(unreadable, async () => gate(['from-gate.txt']))],
+    [2, () => eachRecord(async () => review(['from-review.txt']), unreadable)],
+    [3, () => eachRecord(() => { throw new Error('sync'); }, async () => undefined)],
+  ]);
+  assert.deepEqual((await acceptedBefore(4, (n) => own.get(n)!())).sort(), ['from-gate.txt', 'from-review.txt']);
+  assert.deepEqual(await eachRecord(unreadable, async () => gate(['x'])), { review: undefined, gate: gate(['x']) });
 });
 
 test("the review prompt marks the paths outside the Task's scope in <marked_paths>, the rule asks for a reason tied to the Task, and the schema names them in accepted_sensitive", async () => {

@@ -11,8 +11,8 @@ import { test } from 'node:test';
 import { handoffOffNotice } from '../src/config.js';
 import { mrMessage } from '../src/mr.js';
 import { saveRegistry } from '../src/registry.js';
-import { call, fakeLog, git, putTask, readyCheck, refused, runCli, script, stop, turnsStarted, waitFor } from './support/harness.js';
-import { config, exists, gitCode, head, job, mrText, mrTurn, refusedSocket, remoteTip, rev, setup, status, toClean, worktreeOf } from './support/handoff.js';
+import { call, fakeLog, git, putTask, readyCheck, refused, runCli, script, serve, stop, temp, turnsStarted, waitFor } from './support/harness.js';
+import { config, exists, gitCode, head, job, mrText, mrTurn, refusedSocket, remoteTip, rev, type Setup, setup, status, toClean, worktreeOf } from './support/handoff.js';
 
 test('automatic hand-over at ready: the checkout on the branch at B with the job\'s changes as Local Changes, added files intent-to-add, the message prefilled, the worktree gone, no slot held; Approve without a user commit pushes the saved commit', async () => {
   const s = await setup('handauto', { SF_MAX_JOBS: '1' });
@@ -279,6 +279,87 @@ test('Ask for changes: not held by the run limit while another job runs, refused
   assert.notEqual(gitCode(s.repo, 'cat-file', '-e', `${again.prepared_commit}:mine.txt`), 0);
   assert.equal(await readFile(join(s.repo, 'mine.txt'), 'utf8'), 'mine\n');
   await stop(s.served);
+});
+
+// The checkout of a handed-over job: origin's main gains a commit (upstream.txt, named) from
+// another clone, the user commits the job's change, rebases the branch onto origin's main and
+// edits README.md and a new user.txt. Returns origin's new main.
+async function rebaseInCheckout(s: Setup, upstream: string): Promise<string> {
+  const other = join(temp, `${upstream}-clone`);
+  git(temp, 'clone', '-q', s.origin, other);
+  await writeFile(join(other, `${upstream}.txt`), 'up\n');
+  git(other, 'add', '.');
+  git(other, 'commit', '-q', '-m', 'upstream');
+  git(other, 'push', '-q', 'origin', 'main');
+  // The job's change: tracked, its new files intent-to-add.
+  git(s.repo, 'add', '-u');
+  git(s.repo, 'commit', '-q', '-m', 'the job');
+  git(s.repo, 'fetch', '-q', 'origin');
+  git(s.repo, 'rebase', '-q', 'origin/main');
+  await writeFile(join(s.repo, 'README.md'), 'edited by the user\n');
+  await writeFile(join(s.repo, 'user.txt'), 'from the user\n');
+  return rev(s.repo, 'origin/main');
+}
+
+// Every file of the snapshot (refs/factory/<ticket>-ask) has its content in the worktree, and the
+// worktree's uncommitted changes are paths, none of them upstream.
+async function assertAtSnapshot(s: Setup, ticket: string, paths: string[]): Promise<void> {
+  const worktree = worktreeOf(s.env, ticket);
+  const snapshot = rev(s.repo, `refs/factory/${ticket}-ask`);
+  for (const path of git(s.repo, 'ls-tree', '-r', '--name-only', snapshot).split('\n').filter((line) => line !== '' && !line.startsWith('.software-factory/'))) {
+    assert.equal(await readFile(join(worktree, path), 'utf8'), git(s.repo, 'show', `${snapshot}:${path}`), path);
+  }
+  assert.deepEqual(status(worktree).split('\n').filter((line) => line !== '').map((line) => line.slice(3)).sort(), paths);
+}
+
+test('Ask for changes after a rebase in the checkout: the worktree\'s HEAD and the job\'s base_commit are the newer base, and only the job\'s change and the user\'s edit are uncommitted', async () => {
+  const s = await setup('handrebase');
+  await script(s.env, [
+    { write: { 'README.md': 'job readme\n', 'job.txt': 'job\n' }, text: 'iteration 1' },
+    mrTurn('RB-1'),
+    { write: { 'second.txt': 'second\n' }, text: 'iteration 2 after the user asked' },
+    { write: { 'two.txt': 'two\n' }, text: 'iteration 1' },
+    mrTurn('RB-3', 'Second'),
+  ]);
+  await toClean(s, 'RB-1');
+  await waitFor(s.served, 'RB-1', 'handed_over');
+  const { base_commit: old } = await job(s, 'RB-1');
+  const newer = await rebaseInCheckout(s, 'upstream');
+  assert.notEqual(newer, old);
+  const asked = await runCli(s.env, ['say', 'app', 'RB-1', 'Keep', 'my', 'edit']);
+  assert.equal(asked.code, 0, asked.stdout + asked.stderr);
+  const worktree = worktreeOf(s.env, 'RB-1');
+  assert.equal(rev(worktree, 'HEAD'), newer);
+  assert.equal((await job(s, 'RB-1')).base_commit, newer);
+  assert.equal(await readFile(join(worktree, 'upstream.txt'), 'utf8'), 'up\n');
+  await assertAtSnapshot(s, 'RB-1', ['README.md', 'job.txt', 'user.txt']);
+  // The next iteration is measured against it: no upstream file in its Patch.
+  await waitFor(s.served, 'RB-1', 'awaiting_review', 2);
+  const meta = await s.jobs.readMeta('app', 'RB-1', 2);
+  assert.equal(meta.base_commit, newer);
+  assert.deepEqual(meta.changed_files.map((file) => file.path).sort(), ['README.md', 'job.txt', 'second.txt', 'user.txt']);
+  await runCli(s.env, ['abort', 'app', 'RB-1']);
+  git(s.repo, 'switch', '-q', 'main');
+
+  // The same through the repair after a restart cut Ask for changes off: the checkout still on the
+  // branch, changed since the recorded snapshot (the rebased tip).
+  await toClean(s, 'RB-3', 'Second');
+  await waitFor(s.served, 'RB-3', 'handed_over');
+  const third = await rebaseInCheckout(s, 'upstream-two');
+  await stop(s.served);
+  const asking = await job(s, 'RB-3');
+  await s.jobs.write({ ...asking, handover: { ...asking.handover!, step: 'asking', snapshot: rev(s.repo, 'HEAD') } });
+  const served = await serve(s.env);
+  try {
+    const interrupted = await waitFor(served, 'RB-3', 'needs_human');
+    assert.equal(interrupted.error.code, 'ask_interrupted');
+    assert.equal(head(s.repo), 'refs/heads/main');
+    assert.equal(rev(worktreeOf(s.env, 'RB-3'), 'HEAD'), third);
+    assert.equal((await job(s, 'RB-3')).base_commit, third);
+    await assertAtSnapshot(s, 'RB-3', ['README.md', 'two.txt', 'user.txt']);
+  } finally {
+    await stop(served);
+  }
 });
 
 test('Take it back: refused after an edit (takeback_changed, the files named) and with a previous branch that cannot be checked out (takeback_switch_failed, nothing changed); allowed without an edit, with the user\'s own untracked file', async () => {

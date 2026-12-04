@@ -4279,8 +4279,11 @@ user's own files from before and without new files under `.software-factory/`) b
 on (everything it discards is in the snapshot), and the untracked files the switch left are
 deleted, each only while its content is its blob in the snapshot (a changed one stays and is named
 in the event log), so the checkout is clean and the next hand-over finds nothing in the way. The
-branch moves to the snapshot, the worktree is added on it and reset to B, so the user's edits and
-commits are uncommitted changes there; the config is restored, `prepared_commit` dropped, and the
+branch moves to the snapshot, the worktree is added on it and reset to B, or, when the user rebased
+the branch onto a newer target, to the merge-base of the branch's tip with the target on origin (as
+the checkout has it, nothing fetched) when B is its ancestor; that base becomes the job's
+`base_commit`. So the job's change and the user's edits and commits are uncommitted changes there,
+the upstream commits of a rebase not; the config is restored, `prepared_commit` dropped, and the
 Implementer gets the message. The next ready hands over again with the same rules.
 
 **Take it back** (`sf takeback`, to `ready_for_human_review`, which does not count as running): refused with

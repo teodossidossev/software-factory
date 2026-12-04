@@ -25,7 +25,7 @@ test('recover(): a hand-over cut off after the checkout switch goes back to read
   await toClean(s, 'R-1');
   await waitFor(served, 'R-1', 'handed_over');
   await stop(served);
-  // As if sf serve stopped between the reset to B and the intent-to-add (step 7 done, step 8 not):
+  // As if sf serve stopped between the reset to B and the staging of the added files (step 7 done, step 8 not):
   // the added file untracked, the record with its step, the state the hand-over started in, the
   // worktree path it had.
   git(repo, 'reset', '-q', '--', 'new.txt');

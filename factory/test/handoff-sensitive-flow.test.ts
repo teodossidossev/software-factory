@@ -53,6 +53,6 @@ test('a change to src/ only is handed over at ready, as without the check', asyn
   const handed = await job(s, 'P-1');
   assert.deepEqual([handed.handoff_skipped, handed.worktree], [undefined, null]);
   assert.equal(head(s.repo), 'refs/heads/P-1-hand-it-over');
-  assert.equal(status(s.repo), ' A src/a.ts\n');
+  assert.equal(status(s.repo), 'A  src/a.ts\n');
   await stop(s.served);
 });

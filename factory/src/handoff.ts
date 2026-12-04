@@ -316,8 +316,9 @@ export async function handOver(input: HandOverInput): Promise<HandedOver> {
   try {
     // 7. The branch at the base; the job's files stay and show as Local Changes.
     await gitOut(checkout, ['reset', '-q', '--mixed', base]);
-    // 8. The files the job added are intent-to-add, so the IDE lists them.
-    await forPaths(checkout, ['add', '-N'], await addedPaths(checkout, base, saved));
+    // 8. The files the job added are staged in full, so the IDE lists them as added and git stash
+    // works (an intent-to-add entry makes git stash fail); changed and deleted files stay unstaged.
+    await forPaths(checkout, ['add'], await addedPaths(checkout, base, saved));
     // 9. The working tree is the job's commit.
     const same = await git(checkout, ['diff', '--quiet', saved]);
     if (same.code !== 0) {
@@ -382,9 +383,10 @@ export async function undoHandover(checkout: string, worktree: string, ticket: s
 }
 
 // A snapshot of the checkout as a tree, with a temporary index: HEAD, every change and every
-// untracked file that is not ignored, and every file of the checkout's index (intent-to-add ones
-// too) even when ignored; without exclude and without untracked files under the Task directory
-// (another ticket's Task file written meanwhile never goes into the job).
+// untracked file that is not ignored, and every file of the checkout's index (staged new files and
+// intent-to-add ones of an older hand-over too) even when ignored, each as the working tree holds
+// it; without exclude and without untracked files under the Task directory (another ticket's Task
+// file written meanwhile never goes into the job).
 async function snapshotTree(checkout: string, ticket: string, exclude: string[]): Promise<string> {
   const index = await gitPath(checkout, `factory/${ticket}.snapshot-index`);
   await mkdir(dirname(index), { recursive: true });
@@ -623,7 +625,7 @@ export async function takeBack(checkout: string, worktree: string, ticket: strin
   const switched = await git(checkout, switchArgs(handover.previous));
   if (switched.code !== 0) {
     await gitOut(checkout, ['reset', '-q', '--mixed', base]);
-    await forPaths(checkout, ['add', '-N'], await addedPaths(checkout, base, saved));
+    await forPaths(checkout, ['add'], await addedPaths(checkout, base, saved));
     throw new FactoryError('takeback_switch_failed', `Your checkout could not switch back (${switched.stderr.trim().slice(0, 500)}); it is on ${branch} as before.`);
   }
   await restoreConfig(checkout, ticket, handover);

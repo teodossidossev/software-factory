@@ -296,6 +296,19 @@ async function lstatOrMissing(path: string) {
   }
 }
 
+// The folders of a checkout's ticket files must be plain directories: .software-factory and, for
+// an archived ticket (archived), its archive too. A link (a checkout may track one to a folder
+// outside it) or anything else is forbidden_path; a missing folder passes (it holds nothing, and
+// its writer makes it).
+export async function checkTaskFolders(checkout: string, archived: boolean): Promise<void> {
+  for (const path of archived ? [TASK_DIR, `${TASK_DIR}/${ARCHIVE_DIR}`] : [TASK_DIR]) {
+    const stats = await lstatOrMissing(join(checkout, path));
+    if (stats !== undefined && !stats.isDirectory()) {
+      throw new FactoryError('forbidden_path', `${path} in the checkout is not a plain directory.`);
+    }
+  }
+}
+
 // Appends ".software-factory/" to the repository's info/exclude once.
 export async function ensureExcluded(workCheckout: string): Promise<void> {
   const result = await runGit(workCheckout, ['rev-parse', '--git-path', 'info/exclude']);
@@ -377,8 +390,10 @@ export function writeTask(workspace: Workspace, ticket: string, content: string,
 }
 
 // The Task file's text (or its archived copy's) as it is on disk, unvalidated; a missing file is
-// task_not_found, anything but a regular file forbidden_path.
+// task_not_found, anything but a regular file, or a file under a folder that is not plain
+// (checkTaskFolders), forbidden_path.
 async function readTaskRaw(workspace: Workspace, ticket: string, archived = false): Promise<string> {
+  await checkTaskFolders(workspace.workCheckout, archived);
   const path = archived ? `${TASK_DIR}/${ARCHIVE_DIR}/${ticket}.md` : `${TASK_DIR}/${ticket}.md`;
   const stats = await lstatOrMissing(join(workspace.workCheckout, path));
   if (stats === undefined) {

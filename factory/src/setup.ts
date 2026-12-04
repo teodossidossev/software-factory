@@ -20,7 +20,7 @@ import {
   checkWorkspaceText, type DigestSettings, digestSettings, digestTimesSchema, editedEntry, type HandoffMode, loadRegistry, MAX_DIGEST_TIMES, MAX_LANGUAGE_CHARS, type Registry, resolveWorkspace, saveRegistry, verifyCheckout,
   type Workspace, workspaceApp, type WorkspaceColor, workspaceColor, workspaceDigest, type WorkspaceEdit, type WorkspaceEntry, WORKSPACE_NAME_DESCRIPTION, WORKSPACE_NAME_PATTERN,
 } from './registry.js';
-import { ARCHIVE_DIR, DRAFT_MARKER, isDraft, landsAfter, MAX_TASK_BYTES, parseFrontMatter, readTask, TASK_DIR, taskSha256, TICKET_DESCRIPTION, TICKET_PATTERN, type TicketRef, writeTask, type WriteTaskResult } from './task-file.js';
+import { ARCHIVE_DIR, checkTaskFolders, DRAFT_MARKER, isDraft, landsAfter, MAX_TASK_BYTES, parseFrontMatter, readTask, TASK_DIR, taskSha256, TICKET_DESCRIPTION, TICKET_PATTERN, type TicketRef, writeTask, type WriteTaskResult } from './task-file.js';
 import type { TicketHistory } from './ticket-history.js';
 
 export const MAX_TITLE_CHARS = 200;
@@ -498,7 +498,8 @@ export class Setup {
   // The Task files of every usable workspace, sorted by workspace and ticket, each with its fields,
   // its text and its job. A file that is not a Task file (no front matter, another ticket, no
   // title) is skipped, as `start` would refuse it anyway. With withArchived, the archived ones too
-  // (.software-factory/archive/, archived: true), after the active ones of each workspace.
+  // (.software-factory/archive/, archived: true), after the active ones of each workspace. A folder
+  // that is not plain (checkTaskFolders: a link out of the checkout) is skipped.
   async #taskFiles(withArchived = false): Promise<Array<{ name: string; workspace: Workspace; ticket: string; fields: Map<string, string>; content: string; job: Job | undefined; archived: boolean }>> {
     const { workspaces } = await loadRegistry(this.#configDir);
     const files = [];
@@ -513,9 +514,9 @@ export class Setup {
         const archived = dir !== TASK_DIR;
         let names: string[];
         try {
-          names = (await readdir(join(workspace.workCheckout, dir), { withFileTypes: true })).filter((entry) => entry.isFile()).map((entry) => entry.name).sort();
+          names = (await checkTaskFolders(workspace.workCheckout, archived).then(() => readdir(join(workspace.workCheckout, dir), { withFileTypes: true }))).filter((entry) => entry.isFile()).map((entry) => entry.name).sort();
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+          if (['ENOENT', 'forbidden_path'].includes((error as NodeJS.ErrnoException).code ?? '')) {
             continue;
           }
           throw error;
@@ -744,11 +745,13 @@ export class Setup {
     return { owner: ownerOf(await this.#readRequest(name, ticket, 'owner')), planning_chat: storedChatUrl(await this.#readRequest(name, ticket, 'chat')) };
   }
 
-  // The workspace of a ticket action, with both names checked; a live job refuses it. jobEnded:
+  // The workspace of a ticket action, with both names checked; a live job refuses it, and so does
+  // a .software-factory or archive folder that is not plain (checkTaskFolders). jobEnded:
   // the ticket has a finished job, read under the lock of the action that retires it.
   async #ticketTarget(name: string, ticket: string): Promise<{ workspace: Workspace; dir: string; jobEnded: boolean }> {
     checkNames(name, ticket);
     const workspace = await resolveWorkspace(name, this.#configDir);
+    await checkTaskFolders(workspace.workCheckout, true);
     const job = await this.#jobs.read(name, ticket);
     if (job !== undefined && !TERMINAL_STATES.includes(job.state)) {
       throw new FactoryError('job_active', `The job for ${name}/${ticket} is ${job.state}; abort it first.`);
@@ -889,7 +892,7 @@ export class Setup {
 
   // The title of a ticket's Task file, read from the active file or, when it is not there, from
   // its archived copy; null when there is none to read (a deleted Task file, an
-  // unregistered workspace): the board's card falls back to the branch. Read for every job on
+  // unregistered workspace, a folder that is not plain): the card falls back to the branch. Read for every job on
   // every refresh, so only the registry and the file are read (no Git check of the checkout); the
   // title is display text, never a decision.
   async taskTitle(name: string, ticket: string): Promise<string | null> {
@@ -900,8 +903,8 @@ export class Setup {
         return null;
       }
       const dir = join(entry.read_checkout, TASK_DIR);
-      for (const path of [join(dir, `${ticket}.md`), join(dir, ARCHIVE_DIR, `${ticket}.md`)]) {
-        if (await isFile(path)) {
+      for (const [path, archived] of [[join(dir, `${ticket}.md`), false], [join(dir, ARCHIVE_DIR, `${ticket}.md`), true]] as const) {
+        if (await checkTaskFolders(entry.read_checkout, archived).then(() => isFile(path))) {
           return (await lstat(path)).size > MAX_TASK_BYTES ? null : parseFrontMatter(await readFile(path, 'utf8'))?.get('title') || null;
         }
       }
@@ -925,8 +928,8 @@ export class Setup {
       const dir = join(workspace.workCheckout, TASK_DIR, ARCHIVE_DIR);
       let names: string[];
       try {
-        names = (await readdir(dir, { withFileTypes: true })).filter((entry) => entry.isFile()).map((entry) => entry.name).sort();
-      } catch { // no archive directory: nothing archived in it
+        names = (await checkTaskFolders(workspace.workCheckout, true).then(() => readdir(dir, { withFileTypes: true }))).filter((entry) => entry.isFile()).map((entry) => entry.name).sort();
+      } catch { // no archive directory, or one that is not plain (a link out of the checkout): nothing archived in it
         continue;
       }
       for (const file of names) {

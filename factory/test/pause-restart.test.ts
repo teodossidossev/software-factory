@@ -4,11 +4,12 @@
 // a Restart (SF-059). Pause and Resume themselves are test/pause.test.ts's; the shared helpers are
 // test/support/pause.ts's.
 import assert from 'node:assert/strict';
-import { readdir, readFile, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, open, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { mock, test } from 'node:test';
 import { JobStore } from '../src/jobs.js';
 import { firstPrompt } from '../src/execution.js';
+import { copyEntry, copyKept, saveKept } from '../src/execution/kept-files.js';
 import { taskSha256 } from '../src/task-file.js';
 import { call, fakeLog, git, newEnv, newRepo, putRules, putTask, runCli, script, serve, stop, task, turnsStarted, waitFor, jobPrompt } from './support/harness.js';
 import { exists, LONG, worktreeOf } from './support/pause.js';
@@ -70,6 +71,228 @@ test('Restart: a new job from the current Task file on a fresh branch; the old j
   } finally {
     await stop(served);
   }
+});
+
+test('Restart --keep-files: a kept file under a folder the new start commit tracks as a link out of the worktree is not copied, nor named; the kept directory stays; under a real folder it is copied', async () => {
+  const env = await newEnv('restart-linked');
+  const repo = await newRepo(env, 'restart-linked-repo', false);
+  await mkdir(join(repo, 'conf'));
+  await writeFile(join(repo, 'conf', 'readme.txt'), 'conf\n');
+  git(repo, 'add', 'conf');
+  git(repo, 'commit', '-q', '-m', 'conf');
+  await putTask(env, repo, 'K-1', 'Keep');
+  await script(env, [
+    { write: { 'conf/sub/x.txt': 'x\n', 'keep.txt': 'k\n' } },
+    { write: { 'other.txt': 'o\n' } },
+    { write: { 'last.txt': 'l\n' } },
+  ]);
+  const outside = join(env.home, 'outside');
+  await mkdir(outside);
+  const served = await serve(env);
+  // sf serve's log after its start.
+  let log = '';
+  served.child.stderr!.on('data', (chunk: Buffer) => (log += chunk.toString('utf8')));
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'K-1' });
+    await waitFor(served, 'K-1', 'awaiting_review', 1);
+    assert.equal((await runCli(env, ['abort', 'app', 'K-1'])).code, 0);
+    // Control: conf is a real folder of the start commit, so conf/sub/x.txt is copied in.
+    const control = await runCli(env, ['restart', 'app', 'K-1', '--keep-files']);
+    assert.equal(control.code, 0, control.stderr);
+    assert.match(control.stdout, /^kept: \["conf\/sub\/x\.txt","keep\.txt"\]$/m);
+    await waitFor(served, 'K-1', 'awaiting_review', 1);
+    assert.equal(await readFile(join(worktreeOf(env, 'K-1'), 'conf', 'sub', 'x.txt'), 'utf8'), 'x\n');
+    assert.equal((await readdir(join(env.state, 'tmp'))).length, 0);
+    assert.equal((await runCli(env, ['abort', 'app', 'K-1'])).code, 0);
+
+    // The next start commit tracks conf as a link to a folder outside the worktree.
+    git(repo, 'rm', '-q', '-r', 'conf');
+    await symlink(outside, join(repo, 'conf'));
+    git(repo, 'add', 'conf');
+    git(repo, 'commit', '-q', '-m', 'conf as a link');
+    const linked = await runCli(env, ['restart', 'app', 'K-1', '--keep-files']);
+    assert.equal(linked.code, 0, linked.stderr);
+    const kept = JSON.parse(/^kept: (.*)$/m.exec(linked.stdout)![1]!) as string[];
+    assert.ok(kept.includes('keep.txt') && kept.includes('other.txt') && !kept.some((path) => path.startsWith('conf/')), linked.stdout);
+    await waitFor(served, 'K-1', 'awaiting_review', 1);
+    assert.deepEqual(await readdir(outside, { recursive: true }), []);
+    const first = (await fakeLog(env)).at(-1)!;
+    assert.match(first.prompt, /This job restarts an earlier job of K-1\./);
+    assert.ok(!first.prompt.includes('conf/sub/x.txt'), first.prompt);
+    assert.equal(await readFile(join(worktreeOf(env, 'K-1'), 'keep.txt'), 'utf8'), 'k\n');
+    // The kept directory stays under <state>/tmp, with the file that was not copied, and the log names both.
+    const left = await readdir(join(env.state, 'tmp'));
+    assert.equal(left.length, 1);
+    assert.equal(await readFile(join(env.state, 'tmp', left[0]!, 'conf', 'sub', 'x.txt'), 'utf8'), 'x\n');
+    assert.match(log, /the kept file conf\/sub\/x\.txt was not copied into the worktree: conf is a link or not a folder/);
+    assert.ok(log.includes(`the files kept from the previous job stay in ${join(env.state, 'tmp', left[0]!)}`), log);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('Restart --keep-files: a file the save skips (its folder made a link in the old worktree) is not saved and keeps the kept directory after the copy, named in the log', async () => {
+  const env = await newEnv('restart-save-skip');
+  const repo = await newRepo(env, 'restart-save-skip-repo', false);
+  await mkdir(join(repo, 'conf'));
+  await writeFile(join(repo, 'conf', 'x.txt'), 'x\n');
+  git(repo, 'add', 'conf');
+  git(repo, 'commit', '-q', '-m', 'conf');
+  const base = git(repo, 'rev-parse', 'HEAD').trim();
+  // The old worktree: conf replaced by a link to a folder outside it, and a new keep.txt.
+  const outside = join(env.home, 'save-outside');
+  await mkdir(outside);
+  await writeFile(join(outside, 'x.txt'), 'outside\n');
+  await rm(join(repo, 'conf'), { recursive: true });
+  await symlink(outside, join(repo, 'conf'));
+  await writeFile(join(repo, 'keep.txt'), 'k\n');
+  const dir = join(env.home, 'kept');
+  await mkdir(dir);
+  const lines: string[] = [];
+  const logError = console.error;
+  console.error = (line: unknown): void => void lines.push(String(line));
+  try {
+    const kept = await saveKept(repo, base, dir, 'app/S-1');
+    assert.deepEqual({ ...kept, paths: [...kept.paths].sort() }, { dir, paths: ['conf', 'keep.txt'], skipped: true });
+    assert.ok(lines.some((line) => line.includes('the kept file conf/x.txt was not saved: conf is a link or not a folder')), lines.join('\n'));
+    // Every saved file is copied, yet the save's skip keeps the directory, and the last line names it.
+    const worktree = join(env.home, 'new-worktree');
+    await mkdir(worktree);
+    const copied = await copyKept(kept, worktree, 'app/S-1');
+    assert.deepEqual({ ...copied, copied: [...copied.copied].sort() }, { copied: ['conf', 'keep.txt'], skipped: true });
+    assert.equal(lines.at(-1), `warning: app/S-1: the files kept from the previous job stay in ${dir}.`);
+    assert.deepEqual(await readdir(outside), ['x.txt']);
+    // Control: a save that skipped nothing, copied whole, does not keep it.
+    const again = join(env.home, 'new-worktree-2');
+    await mkdir(again);
+    assert.equal((await copyKept({ ...kept, skipped: false }, again, 'app/S-1')).skipped, false);
+  } finally {
+    console.error = logError;
+  }
+});
+
+test('Restart --keep-files: when the save skipped every file and the start then fails, the error and the log name the kept directory, which stays', async () => {
+  const env = await newEnv('restart-skip-fail', { SF_RULES_MAX_BYTES: '100' });
+  const repo = await newRepo(env, 'restart-skip-fail-repo', false);
+  // conf/x.txt is tracked, conf itself ignored: a link put in its place is no changed path of its own.
+  await mkdir(join(repo, 'conf'));
+  await writeFile(join(repo, 'conf', 'x.txt'), 'x\n');
+  await writeFile(join(repo, '.gitignore'), '/conf\n');
+  git(repo, 'add', '-f', '.gitignore', 'conf');
+  git(repo, 'commit', '-q', '-m', 'conf');
+  await putTask(env, repo, 'K-2', 'Keep none');
+  await script(env, [{ write: { 'scratch.txt': 's\n' } }]);
+  const outside = join(env.home, 'skip-fail-outside');
+  await mkdir(outside);
+  await writeFile(join(outside, 'x.txt'), 'outside\n');
+  const served = await serve(env);
+  let log = '';
+  served.child.stderr!.on('data', (chunk: Buffer) => (log += chunk.toString('utf8')));
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'K-2' });
+    await waitFor(served, 'K-2', 'awaiting_review', 1);
+    assert.equal((await runCli(env, ['abort', 'app', 'K-2'])).code, 0);
+    // The old worktree: conf made a link out of it, so the save skips conf/x.txt; nothing else changed.
+    const old = worktreeOf(env, 'K-2');
+    await rm(join(old, 'scratch.txt'));
+    await rm(join(old, 'conf'), { recursive: true });
+    await symlink(outside, join(old, 'conf'));
+    // The new start commit's rule files do not fit SF_RULES_MAX_BYTES: the start fails once the old worktree is gone.
+    await putRules(env, repo);
+    const restarted = await runCli(env, ['restart', 'app', 'K-2', '--keep-files']);
+    assert.equal(restarted.code, 1, restarted.stdout);
+    const left = await readdir(join(env.state, 'tmp'));
+    assert.equal(left.length, 1);
+    const dir = join(env.state, 'tmp', left[0]!);
+    assert.deepEqual(await readdir(dir), []);
+    assert.ok(restarted.stderr.includes('SF_RULES_MAX_BYTES') && restarted.stderr.includes(`The files kept from the previous job are in ${dir}.`), restarted.stderr);
+    const named = `app/K-2: the files kept from the previous job stay in ${dir}.`;
+    for (const deadline = Date.now() + 5_000; !log.includes(named) && Date.now() < deadline;) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.match(log, /the kept file conf\/x\.txt was not saved: conf is a link or not a folder/);
+    assert.ok(log.includes(named), log);
+    assert.deepEqual(await readdir(outside), ['x.txt']);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('Restart --keep-files: a changed file the save cannot look up (its folder not searchable) is skipped, not taken for a deletion: logged, not kept, and the Kept is skipped', async () => {
+  const env = await newEnv('restart-save-eacces');
+  const repo = await newRepo(env, 'restart-save-eacces-repo', false);
+  await mkdir(join(repo, 'locked', 'sub'), { recursive: true });
+  await writeFile(join(repo, 'locked', 'x.txt'), 'x\n');
+  await writeFile(join(repo, 'locked', 'sub', 'y.txt'), 'y\n');
+  git(repo, 'add', 'locked');
+  git(repo, 'commit', '-q', '-m', 'locked');
+  const base = git(repo, 'rev-parse', 'HEAD').trim();
+  await writeFile(join(repo, 'locked', 'x.txt'), 'x2\n');
+  await writeFile(join(repo, 'locked', 'sub', 'y.txt'), 'y2\n');
+  await writeFile(join(repo, 'keep.txt'), 'k\n');
+  const dir = join(env.home, 'kept-eacces');
+  await mkdir(dir);
+  const lines: string[] = [];
+  const logError = console.error;
+  console.error = (line: unknown): void => void lines.push(String(line));
+  // Readable but not searchable: git still lists both changed files, neither can be looked up.
+  await chmod(join(repo, 'locked'), 0o600);
+  try {
+    const kept = await saveKept(repo, base, dir, 'app/S-2');
+    assert.deepEqual(kept, { dir, paths: ['keep.txt'], skipped: true });
+    assert.ok(lines.some((line) => line.includes('the kept file locked/x.txt was not saved: it could not be looked up: EACCES')), lines.join('\n'));
+    assert.ok(lines.some((line) => line.includes('the kept file locked/sub/y.txt was not saved:') && line.includes('EACCES')), lines.join('\n'));
+    // copyEntry itself: a leaf it cannot look up is skipped, a missing one is gone.
+    assert.equal((await copyEntry(repo, dir, 'locked/x.txt')).kind, 'skipped');
+    assert.deepEqual(await copyEntry(repo, dir, 'missing.txt'), { kind: 'gone' });
+  } finally {
+    await chmod(join(repo, 'locked'), 0o700);
+    console.error = logError;
+  }
+});
+
+test('Restart --keep-files: a write that takes part of a chunk is repeated until the whole file is copied; a write that fails skips the file, leaves no part of it and keeps the kept directory', async () => {
+  const env = await newEnv('kept-short-write');
+  const from = join(env.home, 'short-from');
+  await mkdir(from, { recursive: true });
+  const body = Buffer.alloc(200 * 1024);
+  for (let index = 0; index < body.length; index += 1) {
+    body[index] = index % 251;
+  }
+  await writeFile(join(from, 'big.bin'), body);
+  const probe = await open(join(from, 'big.bin'));
+  const handles = Object.getPrototypeOf(probe) as { write: (...args: unknown[]) => Promise<{ bytesWritten: number }> };
+  await probe.close();
+  const write = handles.write;
+  // Every write takes at most 1000 bytes of what it is given.
+  const short = mock.method(handles, 'write', function (this: unknown, buffer: Buffer, offset: number, length: number, position: number | null) {
+    return write.call(this, buffer, offset, Math.min(length, 1000), position);
+  });
+  const into = join(env.home, 'short-to');
+  await mkdir(into);
+  try {
+    assert.deepEqual(await copyEntry(from, into, 'big.bin'), { kind: 'copied' });
+  } finally {
+    short.mock.restore();
+  }
+  assert.ok((await readFile(join(into, 'big.bin'))).equals(body));
+
+  // A full disk: the write fails; nothing of the file stays in the worktree, and the kept directory stays, named.
+  const worktree = join(env.home, 'full-to');
+  await mkdir(worktree);
+  const lines: string[] = [];
+  const logError = console.error;
+  console.error = (line: unknown): void => void lines.push(String(line));
+  const full = mock.method(handles, 'write', () => Promise.reject(Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' })));
+  try {
+    assert.deepEqual(await copyKept({ dir: from, paths: ['big.bin'], skipped: false }, worktree, 'app/W-1'), { copied: [], skipped: true });
+  } finally {
+    full.mock.restore();
+    console.error = logError;
+  }
+  assert.deepEqual(await readdir(worktree), []);
+  assert.ok(lines.some((line) => line.includes('the kept file big.bin was not copied into the worktree: it could not be copied: ENOSPC')), lines.join('\n'));
+  assert.equal(lines.at(-1), `warning: app/W-1: the files kept from the previous job stay in ${from}.`);
 });
 
 test('coding rules (SF-059): a Resume that opens a new session gives the <rules> block first (the first prompt without a message), a Restart gives it in its first prompt', async () => {

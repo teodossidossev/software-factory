@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHmac } from 'node:crypto';
-import { appendFile, mkdir, readdir, readFile, readlink, stat, writeFile } from 'node:fs/promises';
+import { appendFile, chmod, mkdir, readdir, readFile, readlink, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { mock, test } from 'node:test';
 import {
@@ -848,7 +848,7 @@ test('dashboard end to end: a fake cycle, the stream across mark_clean (the bran
     assert.match(rotated.stdout, /Dashboard token removed; the next sf serve start/);
     await assert.rejects(stat(join(env.state, TOKEN_FILE)), { code: 'ENOENT' });
     assert.equal((await fetchRaw(new URL('api/jobs', base))).status, 200);
-    await writeFile(join(env.state, TOKEN_FILE), `${token}\n`);
+    await writeFile(join(env.state, TOKEN_FILE), `${token}\n`, { mode: 0o600 });
 
     await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
     await waitFor(served, 'T-1', 'awaiting_review', 1);
@@ -894,15 +894,36 @@ test('dashboard end to end: a fake cycle, the stream across mark_clean (the bran
     await stop(served);
   }
 
+  // A token file of the user's own with wider bits (0644) keeps its token across the start, narrowed to 0600.
+  const kept = (await readFile(join(env.state, TOKEN_FILE), 'utf8')).trim();
+  await chmod(join(env.state, TOKEN_FILE), 0o644);
   // A relative SF_PLANNING_DIR: sf serve still starts, with one warning line, and lists no prototypes.
   const relative = await serve({ ...env, extra: { SF_PLANNING_DIR: 'planning' } });
   try {
+    assert.equal(relative.dashboard!.pathname, `/d/${kept}/`);
+    assert.equal((await stat(join(env.state, TOKEN_FILE))).mode & 0o777, 0o600);
     const warning = 'warning: SF_PLANNING_DIR must be an absolute path. The dashboard shows no prototypes.\n';
     assert.equal(relative.output.split(warning).length, 2, relative.output);
     const read = await fetchRaw(new URL('api/tickets/app/T-9/planner', relative.dashboard!));
     assert.deepEqual([read.status, JSON.parse(read.body)], [200, { session: null, prototypes: [] }]);
   } finally {
     await stop(relative);
+  }
+
+  // A folder in the token file's place: sf serve removes it and the dashboard makes a new token.
+  await rm(join(env.state, TOKEN_FILE));
+  await mkdir(join(env.state, TOKEN_FILE, 'sub'), { recursive: true });
+  await writeFile(join(env.state, TOKEN_FILE, 'sub', 'file'), 'x');
+  const fresh = await serve(env);
+  try {
+    const made = (await readFile(join(env.state, TOKEN_FILE), 'utf8')).trim();
+    assert.match(made, /^[0-9a-f]{64}$/);
+    assert.notEqual(made, kept);
+    assert.equal(fresh.dashboard!.pathname, `/d/${made}/`);
+    assert.equal((await stat(join(env.state, TOKEN_FILE))).mode & 0o777, 0o600);
+    assert.equal((await fetchRaw(new URL('api/jobs', fresh.dashboard!))).status, 200);
+  } finally {
+    await stop(fresh);
   }
 
   // SF_DASHBOARD=off: no dashboard line, no listener, and the old token is removed.

@@ -17,7 +17,7 @@ test('sf dashboard --open: prints the URL and runs xdg-open once with that URL a
   const launcher = await fakeLauncher('open-ok', 0);
   const env = await newEnv('open-ok', { PATH: launcher.bin, SF_DASHBOARD_PORT: '8799' });
   await mkdir(env.state, { recursive: true });
-  await writeFile(join(env.state, TOKEN_FILE), `${TOKEN}\n`);
+  await writeFile(join(env.state, TOKEN_FILE), `${TOKEN}\n`, { mode: 0o600 });
   const url = `http://127.0.0.1:8799/d/${TOKEN}/`;
 
   // Plain sf dashboard launches nothing.
@@ -37,7 +37,7 @@ test('sf dashboard --open: launcher failures exit 1 with the URL printed; config
   const failing = await fakeLauncher('open-fail', 3);
   const env = await newEnv('open-fail', { PATH: failing.bin, SF_DASHBOARD_PORT: '8799' });
   await mkdir(env.state, { recursive: true });
-  await writeFile(join(env.state, TOKEN_FILE), `${TOKEN}\n`);
+  await writeFile(join(env.state, TOKEN_FILE), `${TOKEN}\n`, { mode: 0o600 });
   const url = `http://127.0.0.1:8799/d/${TOKEN}/`;
 
   const failed = await runCli(env, ['dashboard', '--open']);

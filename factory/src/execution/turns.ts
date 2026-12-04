@@ -38,6 +38,7 @@ import type { RunnerRequest } from '../runner.js';
 import { implementerSkills, jobSkills } from '../skills.js';
 import type { JobStorePort, LivePort, LockPort, RunnerPort, SettingsPort, StopPort } from './ports.js';
 import { checkNotInCheckout, cutOffError } from './errors.js';
+import { evidenceLines } from './evidence-lines.js';
 import { changeNote, type FixPack, freshFixPrompt, implementCommand, readJobFindings } from './prompts.js';
 import { exists, type FixOptions, type Live } from './shared.js';
 
@@ -373,12 +374,7 @@ export class TurnsPart {
       if (!file.startsWith(`${root}${sep}`)) {
         return undefined;
       }
-      try {
-        const text = await readFile(file, 'utf8');
-        return text.split('\n').length - (text.endsWith('\n') ? 1 : 0);
-      } catch { // missing or unreadable: no line count
-        return undefined;
-      }
+      return evidenceLines(file);
     };
     // A test's name counts when a test file of the worktree (tracked or new) holds it.
     const testNamed = async (name: string): Promise<boolean> =>

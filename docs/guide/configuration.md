@@ -23,6 +23,12 @@ values and an example, as the code of this version reads them.
 `$XDG_CONFIG_HOME/software-factory`, else `~/.config/software-factory`.
 `~/.local/state/software-factory` is the **state directory**: `SF_STATE_DIR`, else
 `$XDG_STATE_HOME/software-factory`, else `~/.local/state/software-factory`.
+The state directory and every folder above it must be your own (or root's): `sf serve` makes a
+missing one with mode 0700 and narrows a wider mode to 0700, but refuses to start
+(`state_dir_unsafe`) when the state directory is a link, belongs to another account, or lies under
+a folder or link of another account, as a path under `/tmp` that someone else made first may. Below
+your home folder it also refuses a folder above the state directory that others, or a group other
+than your own private one, may write without the sticky bit (`chmod go-w` or `chmod +t` fixes it).
 
 ## The environment file (auth.env)
 

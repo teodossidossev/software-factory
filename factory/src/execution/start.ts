@@ -3,8 +3,8 @@
 // sf serve (recover).
 import { createHash } from 'node:crypto';
 import type { Stats } from 'node:fs';
-import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, readlink, rm, symlink, unlink } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { lstat, mkdir, mkdtemp, readFile, rm, unlink } from 'node:fs/promises';
+import { join } from 'node:path';
 import { writeFileAtomic } from '../atomic.js';
 import { type ImageRef, jobAttachment, type ResolvedImage, resolveTaskImages, writeImages } from '../attachments.js';
 import { FactoryError } from '../errors.js';
@@ -15,7 +15,7 @@ import { buildsOnPoint, buildsOnTarget, notReadyAtStart } from '../builds-on.js'
 import { startBranch, taskContinues } from '../continues.js';
 import { checkTransition, claudeReviews, type Handover, type Job, type JobState, now, RESTARTABLE_STATES, runningJobs, TERMINAL_STATES } from '../jobs.js';
 import { resolveTarget } from '../mr.js';
-import { changedPaths } from '../patch.js';
+import { copyKept, type Kept, logKeptStays, saveKept } from './kept-files.js';
 import { removeSandboxPlaceholders } from '../placeholders.js';
 import { factoryPrompt } from '../prompts.js';
 import { configDir, type Workspace } from '../registry.js';
@@ -63,65 +63,11 @@ interface Plan {
   important: boolean;
 }
 
-// The files sf restart --keep-files keeps: their paths relative to the worktree, saved
-// under dir until the new worktree exists.
-interface Kept {
-  dir: string;
-  paths: string[];
-}
-
 // How long sf restart waits for origin to say whether the old branch was pushed.
 const LS_REMOTE_TIMEOUT_MS = 30_000;
 
 // The run queue's fetch of a base (fetchBase), as the fetch of a start.
 const FETCH_TIMEOUT_MS = 60_000;
-
-// Copies one regular file (with its mode) or symbolic link from to to, creating its directory;
-// anything else, or a path that is gone (a deleted file), is skipped. Returns whether it copied.
-async function copyEntry(from: string, to: string): Promise<boolean> {
-  let info;
-  try {
-    info = await lstat(from);
-  } catch { // a path that is gone (a deleted file): skipped
-    return false;
-  }
-  if (!info.isFile() && !info.isSymbolicLink()) {
-    return false;
-  }
-  await mkdir(dirname(to), { recursive: true, mode: 0o700 });
-  if (info.isSymbolicLink()) {
-    await rm(to, { force: true });
-    await symlink(await readlink(from), to);
-  } else {
-    await copyFile(from, to);
-    await chmod(to, info.mode & 0o777);
-  }
-  return true;
-}
-
-// Saves the worktree's changed and new files against baseCommit (the Patch's paths: ignored and
-// credential-like files left out) under dir; returns their paths.
-async function saveKept(worktree: string, baseCommit: string, dir: string): Promise<string[]> {
-  const { tracked, untracked } = await changedPaths(worktree, baseCommit);
-  const paths: string[] = [];
-  for (const path of [...tracked, ...untracked]) {
-    if (await copyEntry(join(worktree, path), join(dir, path))) {
-      paths.push(path);
-    }
-  }
-  return paths;
-}
-
-// Copies the kept files into the new worktree; one that cannot be copied is logged and skipped.
-async function copyKept(kept: Kept, worktree: string): Promise<void> {
-  for (const path of kept.paths) {
-    try {
-      await copyEntry(join(kept.dir, path), join(worktree, path));
-    } catch (error) {
-      console.error(error);
-    }
-  }
-}
 
 // lstat of path; undefined when nothing is there, any other error thrown.
 async function lstatOrMissing(path: string): Promise<Stats | undefined> {
@@ -378,13 +324,18 @@ export class StartPart {
 
   // The claimed job's worktree, then its first turn. kept (sf restart --keep-files): the
   // files of the previous job, saved in a directory of their own, are copied into the worktree
-  // before the first turn, whose prompt names them; the directory goes once they are copied, and
-  // stays (named in the error) when the job could not start. queued (the run queue's own start): a
-  // fetch of the start branch that fails (fetch_failed, before any branch or worktree exists)
+  // before the first turn, whose prompt names only those copied (kept in the result); the
+  // directory goes once they are copied, and stays when the job could not start (named in the
+  // error) or a file was not saved or copied (named in the log, src/execution/kept-files.ts, also
+  // when the start then fails and no file was saved). queued (the
+  // run queue's own start): a fetch of the start branch that fails (fetch_failed, before any branch or worktree exists)
   // removes the record claimed, so no job is left and the queue tries again (src/queue.ts).
-  async #launch(claimed: Claimed, { kept, queued = false }: { kept?: Kept; queued?: boolean } = {}): Promise<{ branch: string; state: JobState; check_after_minutes: number; worktree: string }> {
+  async #launch(claimed: Claimed, { kept, queued = false }: { kept?: Kept; queued?: boolean } = {}): Promise<{ branch: string; state: JobState; check_after_minutes: number; worktree: string; kept?: string[] }> {
     const { workspace, ticket, base, continues, buildsOn, branch, worktree } = claimed;
-    const keptNote = kept !== undefined && kept.paths.length > 0 ? ` The files kept from the previous job are in ${kept.dir}.` : '';
+    const keptNote = kept !== undefined && (kept.paths.length > 0 || kept.skipped) ? ` The files kept from the previous job are in ${kept.dir}.` : '';
+    let copied: Awaited<ReturnType<typeof copyKept>> | undefined;
+    // A start that fails before copyKept (which logs it itself) still names a kept directory that a skip keeps.
+    const keptStays = (): void => (kept?.skipped === true && copied === undefined ? logKeptStays(kept.dir, `${workspace.name}/${ticket}`) : undefined);
     let baseCommit: string;
     try {
       baseCommit = await this.#locks.gitLocked(workspace.name, () => this.#createWorktree(workspace.workCheckout, base, continues, buildsOn.commit, branch, worktree));
@@ -402,6 +353,7 @@ export class StartPart {
           await this.#store.transition({ ...job, worktree: null }, 'failed', 'launch', { code: failure.code, message: `${failure.message}${keptNote}` });
         }
       });
+      keptStays();
       throw new FactoryError(failure.code, `${failure.message}${keptNote}`);
     }
     const result = await this.#locks.locked(async () => {
@@ -429,22 +381,23 @@ export class StartPart {
       }
       const findings = await this.#storeFindings(workspace.name, ticket);
       job = { ...job, findings_checklist: findings === '' ? null : createHash('sha256').update(findings, 'utf8').digest('hex') };
-      if (kept !== undefined) {
-        await copyKept(kept, worktree);
-      }
+      copied = kept === undefined ? undefined : await copyKept(kept, worktree, `${workspace.name}/${ticket}`);
       job = await this.storeImages(job, claimed.images);
       // from: starting (checked when the job was read above)
       job = await this.#store.transition(await this.syncTask(workspace, job), 'working', 'launch');
       // The first turn runs in the job's runner, with the images' blocks.
-      const prompt = factoryPrompt(firstPrompt(ticket, kept?.paths ?? [], rules, (await jobSkills(this.#settings.config.stateDir, this.#store.jobs.eventsPath(workspace.name, ticket))).roles.implementer, findings), ticket, job.iteration + 1, this.#peers.turns.imagesLine(job), job.base_commit, workspace.testCommand !== undefined);
+      const prompt = factoryPrompt(firstPrompt(ticket, copied?.copied ?? [], rules, (await jobSkills(this.#settings.config.stateDir, this.#store.jobs.eventsPath(workspace.name, ticket))).roles.implementer, findings), ticket, job.iteration + 1, this.#peers.turns.imagesLine(job), job.base_commit, workspace.testCommand !== undefined);
       const images = this.#peers.reviews.imageRefs(job, (await this.#store.jobs.readTaskCopy(workspace.name, ticket)) ?? '');
       await this.#runner.serveRunners().queue(workspace.name, ticket, { kind: 'turn', prompt, ...(images.length > 0 ? { images } : {}) });
       return { branch, state: job.state, check_after_minutes: this.#settings.config.checkAfterStartMin, worktree };
+    }).catch((error: unknown) => {
+      keptStays();
+      throw error;
     });
-    if (kept !== undefined) {
+    if (kept !== undefined && copied?.skipped !== true) {
       await rm(kept.dir, { recursive: true, force: true });
     }
-    return result;
+    return copied === undefined ? result : { ...result, kept: copied.copied };
   }
 
   // The job's coding rules, collected once at its first base commit and stored in its
@@ -626,11 +579,11 @@ export class StartPart {
       if (keepFiles && old.base_commit !== null && (await exists(worktree))) {
         await mkdir(join(this.#settings.config.stateDir, 'tmp'), { recursive: true, mode: 0o700 });
         const dir = await mkdtemp(join(this.#settings.config.stateDir, 'tmp', `restart-${ticket}-`));
-        saved = { dir, paths: await saveKept(worktree, old.base_commit, dir) };
+        saved = await saveKept(worktree, old.base_commit, dir, `${workspaceName}/${ticket}`);
       }
       // Once the old worktree is gone, the saved files are the only copy: they stay on a failure.
       let removed = false;
-      const keptNote = (): string => (removed && saved !== undefined && saved.paths.length > 0 ? ` The files kept from the old worktree are in ${saved.dir}.` : '');
+      const keptNote = (): string => (removed && saved !== undefined && (saved.paths.length > 0 || saved.skipped) ? ` The files kept from the old worktree are in ${saved.dir}.` : '');
       try {
         const { deleteOld, failure } = await this.#locks.gitLocked(workspaceName, async () => {
           const deleting = await branchCheck();
@@ -650,6 +603,8 @@ export class StartPart {
       } catch (error) {
         if (saved !== undefined && !removed) {
           await rm(saved.dir, { recursive: true, force: true });
+        } else if (saved?.skipped === true) {
+          logKeptStays(saved.dir, `${workspaceName}/${ticket}`);
         }
         if (error instanceof FactoryError && keptNote() !== '') {
           throw new FactoryError(error.code, `${error.message}${keptNote()}`);
@@ -657,8 +612,8 @@ export class StartPart {
         throw error;
       }
     });
-    const started = await this.#launch(claimed, { kept });
-    return { ...started, archived, branch_deleted: deleted, kept: kept?.paths ?? [] };
+    const { kept: copied = [], ...started } = await this.#launch(claimed, { kept });
+    return { ...started, archived, branch_deleted: deleted, kept: copied };
   }
 
   // Whether the old job's branch is to be deleted at restart: false when the checkout has no such

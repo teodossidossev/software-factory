@@ -215,8 +215,8 @@ export function reportSections(report: string | undefined): { done: string; open
   return { done: body('Done'), open_questions: body('Open questions') };
 }
 
-// The user's own messages to the job in its last two iterations: the prompts the job's Stream shows
-// as the user's (jobUserMessages), the factory's rules block already cut, oldest first.
+// The user's own messages to the job in its last two iterations: the prompts recorded as sent by the
+// user (jobUserMessages), the factory's rules block already cut, oldest first.
 export async function userMessages(jobs: JobStore, job: Job): Promise<ExplainInput['your_messages']> {
   const from = Math.max(1, job.iteration - 1);
   return (await jobUserMessages(jobs, job.workspace, job.ticket)).filter((m) => m.iteration >= from);

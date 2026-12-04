@@ -12,7 +12,7 @@ import { loadConfig } from '../src/config.js';
 import { jobUserMessages, lineEntries, type StreamContext } from '../src/job-stream.js';
 import { type Job, JobStore } from '../src/jobs.js';
 import { factoryPrompt } from '../src/prompts.js';
-import { type IdleOutcome, ImplementerSession, type SessionHooks } from '../src/session.js';
+import { type IdleOutcome, ImplementerSession, type PromptSender, type SessionHooks } from '../src/session.js';
 import { jobActions, NO_FACTS, STOPS } from '../src/stops.js';
 import { commandProbe, oneLineCommand, type ProbeAnswer, type Stall, STALL_HARD_MS, STALL_LEAD, stallNote, type StallAction, type ToolStallOptions } from '../src/tool-stall.js';
 import { formatEvent } from '../src/watch.js';
@@ -36,7 +36,7 @@ async function withFake<T>(name: string, turns: unknown[], fn: (home: string) =>
 interface Run {
   session: ImplementerSession;
   idle: Promise<IdleOutcome>;
-  prompts: Array<{ prompt: string; continued: number; images: number }>;
+  prompts: Array<{ prompt: string; continued: number; images: number; by: PromptSender }>;
   stalls: Array<{ stall: Stall; action: StallAction }>;
 }
 
@@ -48,7 +48,7 @@ function session(home: string, toolStall: ToolStallOptions, extra: { turnLimitCo
   const stalls: Run['stalls'] = [];
   const created = new ImplementerSession({ cwd: home, maxTurns: 5, claudePath: FAKE, toolStall, turnLimitContinues: extra.turnLimitContinues ?? 0 }, {
     message: async () => undefined,
-    prompt: async (prompt, continued, images) => void prompts.push({ prompt, continued, images: images?.length ?? 0 }),
+    prompt: async (prompt, continued, images, by) => void prompts.push({ prompt, continued, images: images?.length ?? 0, by }),
     toolStalled: async (stall, action) => void stalls.push({ stall, action }),
     idle: async (result) => idle(result),
     ...extra.hooks,
@@ -65,7 +65,8 @@ test('a hang with no command process: the hook is told resent, the first prompt 
   await withFake('stall-resent', [{ hangTool: { command: HEREDOC } }, { text: 'done after the resend' }], async (home) => {
     const run = session(home, { afterMs: 200, checkMs: 50, probe: answer('none') });
     const first = factoryPrompt('/implement .software-factory/T-1.md', 'T-1', 1);
-    run.session.send(first, ['WebFetch']);
+    // Sent as the user's: its resend is the factory's all the same.
+    run.session.send(first, ['WebFetch'], undefined, 'user');
     const outcome = await run.idle;
     assert.equal(outcome.ok, true, JSON.stringify(outcome));
     assert.equal(outcome.ok && outcome.text, 'done after the resend');
@@ -81,19 +82,21 @@ test('a hang with no command process: the hook is told resent, the first prompt 
     assert.ok(!note.includes('\n'), 'the note is one paragraph, whatever the command held');
     assert.equal(lastParagraph(resent.prompt), note);
     assert.deepEqual([resent.continued, resent.images], [0, 0]);
+    assert.deepEqual([run.prompts[0]!.by, resent.by], ['user', 'factory']);
     assert.match(note, /Do not run that command again as it was/);
     assert.match(note, /give a long command a timeout/);
     assert.match(note, /Do not redo work you already finished/);
 
-    // The resent prompt is not one of the user's messages; a message the user sends is.
+    // The resent prompt, recorded as the factory's, is not one of the user's messages; the prompt it
+    // resends and a message the user sends, recorded as the user's, are.
     const state = await mkdtemp(join(tmpdir(), 'sf-stall-state-'));
     try {
       const jobs = new JobStore(state);
       const events = jobs.eventsPath('app', 'T-1');
       await mkdir(dirname(events), { recursive: true });
-      const line = (prompt: string): string => JSON.stringify({ ts: '2026-11-24T10:00:00.000Z', iteration: 1, prompt });
-      await writeFile(events, [line(run.prompts[0]!.prompt), line(resent.prompt), line('Please also check the docs.')].map((l) => `${l}\n`).join(''));
-      assert.deepEqual((await jobUserMessages(jobs, 'app', 'T-1')).map((m) => m.text), ['Please also check the docs.']);
+      const line = (prompt: string, by: PromptSender): string => JSON.stringify({ ts: '2026-11-24T10:00:00.000Z', iteration: 1, prompt, by });
+      await writeFile(events, [line(run.prompts[0]!.prompt, run.prompts[0]!.by), line(resent.prompt, resent.by), line('Please also check the docs.', 'user')].map((l) => `${l}\n`).join(''));
+      assert.deepEqual((await jobUserMessages(jobs, 'app', 'T-1')).map((m) => m.text), ['/implement .software-factory/T-1.md', 'Please also check the docs.']);
     } finally {
       await rm(state, { recursive: true, force: true });
     }

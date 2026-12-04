@@ -60,3 +60,21 @@ export async function handoffSensitive(cwd: string, base: string, prepared: stri
   const more = paths.length > NAMED ? ` and ${paths.length - NAMED} more` : '';
   return { code: HANDOFF_SENSITIVE_CODE, message: `it changes files your IDE or tools may run: ${paths.slice(0, NAMED).join(', ')}${more}; read them, then hand it over` };
 }
+
+// handoffSensitive of a part on a part (sitsOnPart, src/builds-on.ts), counted from the protected
+// base, not from the part below: from the merge-base of prepared and the ref resolveTarget
+// (src/mr.ts) would use for branch, its target branch (refs/remotes/origin/<branch> when cwd has
+// an origin remote, else refs/heads/<branch>), read as it is, never fetched: a stale ref only
+// widens the check. So the parts below, which the user may not have read, count too. A failing
+// git remote or merge-base (a missing ref, no common commit) fails closed, saying why.
+export async function partHandoffSensitive(cwd: string, branch: string, prepared: string, extra: readonly string[]): Promise<NonNullable<Job['handoff_skipped']> | undefined> {
+  const remotes = await runGit(cwd, ['remote']);
+  const ref = `refs/${remotes.stdout.toString('utf8').split('\n').includes('origin') ? 'remotes/origin' : 'heads'}/${branch}`;
+  const base = remotes.code === 0 ? await runGit(cwd, ['merge-base', ref, prepared]) : remotes;
+  const commit = base.code === 0 ? base.stdout.toString('utf8').trim() : '';
+  if (commit === '') {
+    const reason = base.stderr.trim() || (base.code === 1 ? 'no common commit' : `git exited with ${base.code}`);
+    return { code: HANDOFF_SENSITIVE_CODE, message: `could not find where the change leaves ${ref}, so the parts below it cannot be checked: ${reason.slice(0, 300)}; read the change, then hand it over` };
+  }
+  return handoffSensitive(cwd, commit, prepared, extra);
+}

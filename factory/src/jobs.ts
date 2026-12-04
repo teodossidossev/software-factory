@@ -477,8 +477,8 @@ export interface Iteration {
 // removed placeholders, or a review's outcome, Codex event or Claude message.
 export type EventRecord = { ts: string; iteration: number } & (
   | { message: unknown }
-  // A prompt sent to the Implementer, with the names, types and sizes of its image blocks, never their bytes; mr_conflict: sent in MR preparation's conflict turn (preparing_mr with mr_conflict_turn).
-  | { prompt: string; images?: Array<{ name: string; type: string; bytes: number }>; mr_conflict?: true }
+  // A prompt sent to the Implementer, with the names, types and sizes of its image blocks, never their bytes; mr_conflict: sent in MR preparation's conflict turn (preparing_mr with mr_conflict_turn); by: who sent it, recorded as it is written (ImplementerSession.send): only a 'user' prompt is the user's message, never one without it; said: a 'user' prompt's own words when the factory put its text before them (a Resume's message after the rule blocks), the message itself.
+  | { prompt: string; images?: Array<{ name: string; type: string; bytes: number }>; mr_conflict?: true; by?: 'user' | 'factory'; said?: string }
   | { state: { from: JobState | null; to: JobState; error?: { code: string; message: string } } }
   | { type: 'notify_failed'; channel: string; message: string }
   // Sandbox placeholders the factory removed from the work checkout (src/placeholders.ts).

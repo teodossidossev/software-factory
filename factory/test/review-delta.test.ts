@@ -66,7 +66,7 @@ test('the delta from two trees: each path\'s status and counts, limited to the g
   // iterationDelta: the baseline's file list names gone.ts (scope out), the new one a.css (sensitive) and new.ts.
   const baseFiles = [change('a.css'), change('gone.ts', { scope: 'out' })];
   const files = [change('a.css', { sensitive: 'undeclared' }), change('new.ts', { status: 'added', additions: 2 })];
-  const built = await iterationDelta(repo, 1, meta(1, { commit_tree: from, files: baseFiles }), { tree: to, truncated: false, files });
+  const built = await iterationDelta(repo, 1, meta(1, { commit_tree: from, files: baseFiles, base_commit: 'c'.repeat(40) }), { tree: to, truncated: false, files, base_commit: 'c'.repeat(40) });
   assert.deepEqual(built, {
     from: 1, from_tree: from, files: [
       { path: 'a.css', status: 'modified', sensitive: 'undeclared', scope: 'in', additions: 1, deletions: 1 },
@@ -88,10 +88,10 @@ test('treeDiff of a delta past the Patch size limit: cut after a whole line, and
   assert.equal(patch.at(-1), 0x0a);
 });
 
-test('iterationDelta is skipped, with why: a baseline without meta.json, commit_tree or file list, a Patch cut at either end, a tree object gone', async () => {
+test('iterationDelta is skipped, with why: a baseline without meta.json, commit_tree or file list, a Patch cut at either end, a base moved or not recorded, a tree object gone', async () => {
   const { repo, from, to } = await trees();
-  const to1 = { tree: to, truncated: false, files: [change('a.css')] };
-  const base = meta(1, { commit_tree: from, files: [change('a.css')] });
+  const to1 = { tree: to, truncated: false, files: [change('a.css')], base_commit: 'c'.repeat(40) };
+  const base = meta(1, { commit_tree: from, files: [change('a.css')], base_commit: 'c'.repeat(40) });
   const skipped = async (baseline: IterationMeta | undefined, target = to1): Promise<string> => {
     const delta = await iterationDelta(repo, 1, baseline, target);
     assert.ok('skipped' in delta, JSON.stringify(delta));
@@ -102,6 +102,9 @@ test('iterationDelta is skipped, with why: a baseline without meta.json, commit_
   assert.equal(await skipped(meta(1, { commit_tree: from })), 'iteration 1 has no file list');
   assert.equal(await skipped({ ...base, patch_truncated: true }), 'the Patch of iteration 1 was cut at its size limit');
   assert.equal(await skipped(base, { ...to1, truncated: true }), 'the Patch of this iteration was cut at its size limit');
+  assert.equal(await skipped(base, { ...to1, base_commit: 'd'.repeat(40) }), 'the base changed since iteration 1');
+  const { base_commit: _unrecorded, ...unrecorded } = base;
+  assert.equal(await skipped(unrecorded), 'the base changed since iteration 1');
   assert.equal(await skipped({ ...base, commit_tree: 'b'.repeat(40) }), 'git could not compare the trees of iteration 1 and this iteration');
 });
 

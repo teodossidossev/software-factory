@@ -4173,7 +4173,8 @@ and B the target commit it used (`base_commit`), never the local branch named by
 6. `git switch <branch>` in the checkout; Git's refusal is `handover_refused` with its text, and
    step 5 is undone.
 7. `git reset -q --mixed B`: the branch at the base, the job's files as Local Changes.
-8. `git add -N` of the files S adds, so the IDE lists them.
+8. `git add` of the files S adds: staged in full, so the IDE lists them as added and `git stash`
+   works (an intent-to-add entry makes it fail); changed and deleted files stay unstaged.
 9. `git diff --quiet S` must hold; otherwise everything is put back (`handover_mismatch`).
 10. The MR text's title and body go to `.git/factory/<ticket>.commit-msg`; `commit.template` points
     at it and `commit.cleanup` is `scissors`, so a commit from the command line keeps the `#`

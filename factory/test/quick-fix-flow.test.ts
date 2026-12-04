@@ -216,7 +216,7 @@ test('a quick fix on a job handed over by sf handover with hand-over off: the ch
       { iteration: 2, action: 'quick', files: 2, lines: 2 },
     ]);
     // Both changes are Local Changes in the checkout.
-    assert.equal(status(repo), ' M README.md\n A notes.txt\n');
+    assert.equal(status(repo), ' M README.md\nA  notes.txt\n');
     assert.equal(await readFile(join(repo, 'README.md'), 'utf8'), 'one\nmine\n');
     assert.equal(await readFile(join(repo, 'notes.txt'), 'utf8'), 'a\nb\nc\nd\n');
     assert.equal((await jobJson(env)).quick_fix, undefined);

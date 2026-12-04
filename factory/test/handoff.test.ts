@@ -14,7 +14,7 @@ import { saveRegistry } from '../src/registry.js';
 import { call, fakeLog, git, putTask, readyCheck, refused, runCli, script, serve, stop, temp, turnsStarted, waitFor } from './support/harness.js';
 import { config, exists, gitCode, head, job, mrText, mrTurn, refusedSocket, remoteTip, rev, type Setup, setup, status, toClean, worktreeOf } from './support/handoff.js';
 
-test('automatic hand-over at ready: the checkout on the branch at B with the job\'s changes as Local Changes, added files intent-to-add, the message prefilled, the worktree gone, no slot held; Approve without a user commit pushes the saved commit', async () => {
+test('automatic hand-over at ready: the checkout on the branch at B with the job\'s changes as Local Changes, added files staged so git stash works, the message prefilled, the worktree gone, no slot held; Approve without a user commit pushes the saved commit', async () => {
   const s = await setup('handauto', { SF_MAX_JOBS: '1' });
   await script(s.env, [
     { write: { 'README.md': 'hello handed\n', 'src/new.txt': 'new\n' }, text: 'iteration 1' },
@@ -31,12 +31,22 @@ test('automatic hand-over at ready: the checkout on the branch at B with the job
   // The job's commit is one commit on B, saved as refs/factory/H-1.
   assert.equal(rev(s.repo, `${saved}~1`), base);
   assert.equal(rev(s.repo, 'refs/factory/H-1'), saved);
-  // The checkout: the branch at B, the changes uncommitted, the new file intent-to-add.
+  // The checkout: the branch at B, the changes uncommitted, the new file staged in full (its blob in
+  // the index, not intent-to-add), the changed one unstaged.
   assert.equal(head(s.repo), `refs/heads/${branch}`);
   assert.equal(rev(s.repo, 'HEAD'), base);
-  assert.equal(status(s.repo), ' M README.md\n A src/new.txt\n');
+  assert.equal(status(s.repo), ' M README.md\nA  src/new.txt\n');
+  assert.equal(git(s.repo, 'diff', '--cached', '--name-only'), 'src/new.txt\n');
+  assert.equal(git(s.repo, 'ls-files', '--stage', '--', 'src/new.txt'), `100644 ${rev(s.repo, `${saved}:src/new.txt`)} 0\tsrc/new.txt\n`);
   assert.equal(gitCode(s.repo, 'diff', '--quiet', 'refs/factory/H-1'), 0);
   assert.equal(await readFile(join(s.repo, 'src', 'new.txt'), 'utf8'), 'new\n');
+  // git stash works in the checkout, and git stash pop brings the job's change back as it was.
+  assert.match(git(s.repo, 'stash', 'create'), /^[0-9a-f]{40}\n$/);
+  git(s.repo, 'stash', 'push', '-q');
+  assert.equal(status(s.repo), '');
+  git(s.repo, 'stash', 'pop', '-q');
+  assert.equal(status(s.repo), ' M README.md\nA  src/new.txt\n');
+  assert.equal(gitCode(s.repo, 'diff', '--quiet', 'refs/factory/H-1'), 0);
   // The commit message, # headings kept.
   const template = config(s.repo, 'commit.template')!;
   const message = mrMessage(mrText('feat(H-1): Hand it over'));
@@ -381,6 +391,11 @@ test('Take it back: refused after an edit (takeback_changed, the files named) an
   const changed = await refusedSocket(s, 'takeback', ['app', 'B-1']);
   assert.deepEqual(changed, { code: 'takeback_changed', message: 'Your checkout changed since the hand-over: README.md. Use Ask for changes to send your edits to the job, or undo them.' });
   await writeFile(join(s.repo, 'README.md'), 'job\n');
+  // An edit of the staged new file counts by its working-tree version, not the staged blob.
+  await writeFile(join(s.repo, 'added.txt'), 'added, edited\n');
+  const changedNew = await refusedSocket(s, 'takeback', ['app', 'B-1']);
+  assert.deepEqual(changedNew, { code: 'takeback_changed', message: 'Your checkout changed since the hand-over: added.txt. Use Ask for changes to send your edits to the job, or undo them.' });
+  await writeFile(join(s.repo, 'added.txt'), 'added\n');
   // An ignored file of the user where scratch has app.log: the switch back would overwrite it.
   assert.equal(await exists(join(s.repo, 'app.log')), false);
   await writeFile(join(s.repo, 'app.log'), 'my log\n');
@@ -394,6 +409,7 @@ test('Take it back: refused after an edit (takeback_changed, the files named) an
   // The previous branch is gone: the switch back fails and is undone.
   git(s.repo, 'branch', '-q', '-D', 'scratch');
   const before = status(s.repo);
+  assert.equal(before, ' M README.md\nA  added.txt\n?? mine.txt\n');
   const failed = await refusedSocket(s, 'takeback', ['app', 'B-1']);
   assert.equal(failed.code, 'takeback_switch_failed');
   assert.equal(head(s.repo), `refs/heads/${branch}`);

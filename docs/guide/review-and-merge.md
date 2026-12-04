@@ -39,7 +39,8 @@ your IDE, so you read, run, debug and change it there.
 - your checkout is switched to the job's branch, `APP-12-<slug>` (the slug is the title in lower
   case, other characters as `-`, at most 40 characters);
 - the branch is at the base commit and **the job's changes are uncommitted Local Changes**; new
-  files are added with `git add -N`, so the IDE lists them;
+  files are staged (`git add`), so the IDE lists them as added and `git stash` works; changed and
+  deleted files stay unstaged;
 - the **commit message is prefilled**: the MR title and description are in
   `.git/factory/APP-12.commit-msg`, and your checkout's local `commit.template` points at it (with
   `commit.cleanup=scissors`, so the `#` headings survive). `git commit` opens your editor with it; an

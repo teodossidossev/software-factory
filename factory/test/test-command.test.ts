@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { saveRegistry } from '../src/registry.js';
 import { pathDenials } from '../src/sandbox-denials.js';
 import {
-  bwrapArgs, checksLine, configChangedReason, configFingerprint, durationText, firstChange, hiddenMounts, inlineCommand, KeptOutput, lastLines, MAX_TESTS_OUTPUT_BYTES, MAX_TESTS_OUTPUT_HEAD_BYTES, runTestCommand, testEnvironment,
+  bwrapArgs, checksLine, configChangedReason, configFingerprint, durationText, firstChange, hiddenMounts, inlineCommand, KeptOutput, lastLines, MAX_TESTS_OUTPUT_BYTES, MAX_TESTS_OUTPUT_HEAD_BYTES, reusableRun, runTestCommand, testEnvironment,
   type TestsRecord, testsFixContent, WATCHED_PATH_UNSAFE, watchedPaths,
 } from '../src/test-command.js';
 
@@ -635,5 +635,72 @@ if (process.env[CHILD] !== undefined) {
     assert.deepEqual(rest, testsFixContent(base).split('\n').slice(1));
     // A record without merged_into: today's text.
     assert.ok(testsFixContent(base).startsWith("The factory ran the workspace's test command on your worktree, in a sandbox without network, and it failed: `npm test`. It exited with 1. Make the tests pass;"));
+  });
+
+  // SF-349-2: the records of one job a run on tree with command may take over.
+  const TREE = 'a'.repeat(40);
+  const passed = (iteration: number, extra: Partial<TestsRecord> = {}): TestsRecord => ({
+    command: 'npm test', started_at: `2026-12-0${iteration}T10:00:00.000Z`, ended_at: `2026-12-0${iteration}T10:15:00.000Z`, duration_ms: iteration * 60_000,
+    exit_code: 0, timed_out: false, outcome: 'passed', output: 'ok\n', output_truncated: false, tree: TREE, ...extra,
+  });
+  const reader = (records: Record<number, TestsRecord | Error>, asked: number[] = []) => async (iteration: number): Promise<TestsRecord | undefined> => {
+    asked.push(iteration);
+    const record = records[iteration];
+    if (record instanceof Error) {
+      throw record;
+    }
+    return record;
+  };
+
+  test('reusableRun: the newest record of the job that passed on the same tree with exactly the same command, newest first, from upTo down', async () => {
+    const asked: number[] = [];
+    assert.deepEqual(await reusableRun(reader({ 1: passed(1), 2: passed(2), 4: passed(4) }, asked), 3, TREE, 'npm test'), { iteration: 2, started_at: '2026-12-02T10:00:00.000Z', duration_ms: 120_000 });
+    // Iterations past upTo are not read; the newest that matches wins and nothing older is read.
+    assert.deepEqual(asked, [3, 2]);
+    assert.equal(await reusableRun(reader({}), 3, TREE, 'npm test'), undefined);
+    assert.equal(await reusableRun(reader({ 1: passed(1) }), 0, TREE, 'npm test'), undefined);
+  });
+
+  test('reusableRun: only passed counts; failed, unavailable and accepted_failing never do, and an older pass still does', async () => {
+    const records = {
+      1: passed(1),
+      2: passed(2, { outcome: 'failed', exit_code: 1 }),
+      3: passed(3, { outcome: 'unavailable', exit_code: 127, reason: 'the command was not found (exit 127)' }),
+      4: passed(4, { outcome: 'accepted_failing', exit_code: 1, accepted_from: 'failed', accepted_at: '2026-12-04T11:00:00.000Z' }),
+    };
+    assert.equal((await reusableRun(reader(records), 4, TREE, 'npm test'))?.iteration, 1);
+    assert.equal(await reusableRun(reader({ 2: records[2], 3: records[3], 4: records[4] }), 4, TREE, 'npm test'), undefined);
+  });
+
+  test('reusableRun: exactly the same command (a space more does not count) and the same tree; a record without a tree never counts', async () => {
+    const records = { 1: passed(1) };
+    assert.equal(await reusableRun(reader(records), 1, TREE, 'npm  test'), undefined);
+    assert.equal(await reusableRun(reader(records), 1, TREE, 'npm test '), undefined);
+    assert.equal(await reusableRun(reader(records), 1, 'b'.repeat(40), 'npm test'), undefined);
+    const { tree: _tree, ...old } = passed(1);
+    assert.equal(await reusableRun(reader({ 1: old }), 1, TREE, 'npm test'), undefined);
+  });
+
+  test('reusableRun: a reused record stands for the run it reused; a record that cannot be read is skipped, logged', async () => {
+    const original = { iteration: 1, started_at: '2026-12-01T10:00:00.000Z', duration_ms: 898_000 };
+    const reused = passed(2, { duration_ms: 0, output: '', reused: original });
+    assert.deepEqual(await reusableRun(reader({ 2: reused }), 2, TREE, 'npm test'), original);
+    const logged: unknown[] = [];
+    const error = console.error;
+    console.error = (...args: unknown[]) => void logged.push(args);
+    try {
+      assert.deepEqual(await reusableRun(reader({ 3: new Error('Unexpected token } in JSON'), 1: passed(1) }), 3, TREE, 'npm test'), { iteration: 1, started_at: '2026-12-01T10:00:00.000Z', duration_ms: 60_000 });
+    } finally {
+      console.error = error;
+    }
+    assert.equal(logged.length, 1);
+    assert.match(String((logged[0] as unknown[])[0]), /tests-3\.json could not be read for a reuse; it does not count: Unexpected token/u);
+  });
+
+  test('checksLine of a reused record: the earlier run\'s duration, and that it did not run again', () => {
+    const reused = passed(2, { duration_ms: 0, output: '', reused: { iteration: 1, started_at: '2026-12-01T10:00:00.000Z', duration_ms: 898_000 } });
+    assert.equal(checksLine(reused), '- `npm test`: passed in 14 min 58 s in an earlier run on the same tree; not run again.');
+    // A record that was not reused: as before.
+    assert.equal(checksLine(passed(1)), '- `npm test`: passed in 1 min.');
   });
 }

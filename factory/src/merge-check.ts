@@ -4,8 +4,10 @@
 // base's commit with `git merge --no-ff --no-edit` in a temporary detached worktree
 // (<worktreeRoot>/<workspace>/.merge-check-<ticket>-<random>), and runs the test command there in
 // the sandbox of the job's own test runs (src/test-command.ts, with the path denials of a job
-// session for that worktree). With SF_TEST_LANE on, the first run to get to the test command takes
-// the machine-wide test lane (src/test-lane.ts) as a merge check, ahead of waiting test steps, and
+// session for that worktree). A run whose merge has the tree of an earlier pass of the job with the
+// same command (its tests-<N>.json, up to the job's iteration) passes without the sandbox, the lane
+// or the command; the fetch after it stays. With SF_TEST_LANE on, the first run to get to the test
+// command takes the machine-wide test lane (src/test-lane.ts) as a merge check, ahead of waiting test steps, and
 // the check holds it until it ends; the wait does not count toward the run's time limit. A
 // conflict, a run that fails, times out or cannot run, or a sandbox that cannot be built refuses
 // the merge (mr_check_failed); a base or a branch that moved on origin
@@ -31,7 +33,7 @@ import { runGit } from './git.js';
 import { type EventRecord, type Job, type JobMr, now } from './jobs.js';
 import { gitFailure } from './mr.js';
 import { pathDenials } from './sandbox-denials.js';
-import { durationText, failureText, inlineCommand, lastLines, runTestCommand, type TestsRecord } from './test-command.js';
+import { durationText, failureText, inlineCommand, lastLines, type ReusedRun, reusableRun, runTestCommand, type TestsRecord } from './test-command.js';
 import { type TestLane, takeTestLane } from './test-lane.js';
 import { TESTS_RUNNER } from './execution/events.js';
 import type { JobStorePort, LivePort, LockPort, SettingsPort, StopPort } from './execution/ports.js';
@@ -95,14 +97,20 @@ export function checkWorktreePath(options: CheckWorktreeOptions): string {
 const userOf = (options: CheckWorktreeOptions): string => options.prefix.replace(/^\.+|-+$/gu, '').replaceAll('-', ' ');
 
 // One run of the check: the base's commit it merged into, the MR branch's head it merged, how it
-// ended, how long it took, and why it did not pass (failed, conflict, timed_out).
+// ended, how long it took, and why it did not pass (failed, conflict, timed_out); the merge's tree
+// when it is known, and the earlier run of the job it took over instead of running (reused).
 export interface MergeCheckRun {
   base_commit: string;
   head_commit: string;
   outcome: MergeCheckOutcome;
   duration_ms: number;
   failure?: string;
+  tree?: string;
+  reused?: ReusedRun;
 }
+
+// How a run's steps ended: what runIn decides of a run.
+type RunEnding = Pick<MergeCheckRun, 'outcome' | 'failure' | 'tree' | 'reused'>;
 
 // The commits of the base and of the MR branch on origin.
 interface Tips {
@@ -132,6 +140,10 @@ export interface MergeCheckOptions {
   // The machine-wide test lane (src/test-lane.ts), taken as a merge check the first time a run gets
   // to its test command and held until the check ends; none: the check runs without it.
   lane?: MergeCheckLane;
+  // The earlier run of the job that passed on a tree with the check's command (reusableRun of
+  // src/test-command.ts): a run whose merge has that tree passes without the sandbox, the lane or the
+  // command. None: every run runs the command.
+  reusable?: (tree: string) => Promise<ReusedRun | undefined>;
 }
 
 // The test lane of a check: where it is, who takes it, what a wait is told (its holder), and what a
@@ -222,6 +234,28 @@ export async function mergeHead(path: string, branch: string, head: string, sign
     return { outcome: 'conflict', failure: `${branch} conflicts with it in ${named}${paths.length > CONFLICT_PATHS ? ` and ${paths.length - CONFLICT_PATHS} more` : ''}` };
   }
   return { outcome: 'failed', failure: merged.code === null ? `the merge did not finish within ${durationText(timeoutMs)}` : `the merge failed: ${gitFailure(args, merged)}` };
+}
+
+// The tree of the worktree's HEAD after a merge (`git rev-parse HEAD^{tree}`), bounded by timeoutMs
+// and stopped by signal as the merge is; undefined, logged with why, when Git does not name one.
+export async function headTree(path: string, signal: AbortSignal, timeoutMs: number): Promise<string | undefined> {
+  const args = ['rev-parse', '--verify', 'HEAD^{tree}'];
+  try {
+    const result = await runGit(path, args, 1024 * 1024, timeoutMs, {}, undefined, signal);
+    const tree = result.stdout.toString('utf8').trim();
+    if (result.code === 0 && /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/u.test(tree)) {
+      return tree;
+    }
+    if (!signal.aborted) {
+      console.error(`the tree of ${path} is not known, so no earlier run is reused: ${result.code === null ? `git rev-parse did not finish within ${durationText(timeoutMs)}` : gitFailure(args, result)}`);
+    }
+  } catch (error) {
+    // A cancelled run says nothing of its tree.
+    if (!signal.aborted) {
+      console.error(`the tree of ${path} is not known, so no earlier run is reused: ${messageOf(error)}`);
+    }
+  }
+  return undefined;
 }
 
 // How a run of the test command ended, as a run of the check.
@@ -354,7 +388,7 @@ async function checkOnce(options: MergeCheckOptions & CheckWorktreeOptions, tips
   const clock = options.now ?? Date.now;
   const started = clock();
   const path = checkWorktreePath(options);
-  let ending: Pick<MergeCheckRun, 'outcome' | 'failure'>;
+  let ending: RunEnding;
   try {
     ending = await runIn(options, tips, path, hold);
   } finally {
@@ -362,12 +396,15 @@ async function checkOnce(options: MergeCheckOptions & CheckWorktreeOptions, tips
     if (left !== undefined) {
       ending ??= { outcome: 'failed', failure: left };
       if (ending.outcome === 'passed') {
-        ending = { outcome: 'failed', failure: left };
+        // Nothing of the pass stands, a reuse neither; the merge's tree stays known.
+        ending = { outcome: 'failed', failure: left, ...(ending.tree !== undefined ? { tree: ending.tree } : {}) };
       }
     }
   }
+  const { outcome, failure, tree, reused } = ending;
   return {
-    base_commit: tips.base, head_commit: tips.head, outcome: ending.outcome, duration_ms: clock() - started, ...(ending.failure !== undefined ? { failure: ending.failure } : {}),
+    base_commit: tips.base, head_commit: tips.head, outcome, duration_ms: clock() - started,
+    ...(failure !== undefined ? { failure } : {}), ...(tree !== undefined ? { tree } : {}), ...(reused !== undefined ? { reused } : {}),
   };
 }
 
@@ -396,8 +433,21 @@ async function enterLane(options: MergeCheckOptions, hold: LaneHold): Promise<bo
   }
 }
 
-// The steps of a run in its worktree at path, until one does not pass or the check is cancelled.
-async function runIn(options: MergeCheckOptions & CheckWorktreeOptions, tips: Tips, path: string, hold: LaneHold): Promise<Pick<MergeCheckRun, 'outcome' | 'failure'>> {
+// The earlier run a run whose merge has tree takes over (options.reusable), or undefined: none
+// given, none found, or a lookup that failed (logged; the command runs).
+async function reusedFor(options: MergeCheckOptions, tree: string): Promise<ReusedRun | undefined> {
+  try {
+    return await options.reusable?.(tree);
+  } catch (error) {
+    console.error(`merge check of ${options.workspace}/${options.ticket}: no earlier run could be looked up for a reuse; the command runs: ${messageOf(error)}`);
+    return undefined;
+  }
+}
+
+// The steps of a run in its worktree at path, until one does not pass or the check is cancelled:
+// the worktree, the merge, its tree, then a reuse (an earlier pass of the job on that tree with the
+// check's command) or the sandbox, the lane and the command.
+async function runIn(options: MergeCheckOptions & CheckWorktreeOptions, tips: Tips, path: string, hold: LaneHold): Promise<RunEnding> {
   const { signal } = options;
   if (signal.aborted) {
     return { outcome: 'aborted' };
@@ -417,17 +467,31 @@ async function runIn(options: MergeCheckOptions & CheckWorktreeOptions, tips: Ti
   if (merged !== undefined) {
     return merged;
   }
+  const tree = await headTree(path, signal, options.gitTimeoutMs ?? GIT_TIMEOUT_MS);
+  // Every ending from here on, a cancelled one too, names the merge's tree, when it is known.
+  const treeField = tree === undefined ? {} : { tree };
+  if (signal.aborted) {
+    return { outcome: 'aborted', ...treeField };
+  }
+  // Only a run whose own tree is known looks one up.
+  const reused = tree === undefined ? undefined : await reusedFor(options, tree);
+  if (signal.aborted) {
+    return { outcome: 'aborted', ...treeField };
+  }
+  if (reused !== undefined) {
+    return { outcome: 'passed', ...treeField, reused };
+  }
   let hidden: readonly string[];
   try {
     hidden = await options.hidden(path);
   } catch (error) {
-    return { outcome: 'failed', failure: `the sandbox could not be built: ${messageOf(error)}`.slice(0, 500) };
+    return { outcome: 'failed', failure: `the sandbox could not be built: ${messageOf(error)}`.slice(0, 500), ...treeField };
   }
   if (!(await enterLane(options, hold)) || signal.aborted) {
-    return { outcome: 'aborted' };
+    return { outcome: 'aborted', ...treeField };
   }
   const result = await runTestCommand({ command: options.command, cwd: path, hidden, timeoutMs: options.timeoutMs, signal });
-  return result.aborted ? { outcome: 'aborted' } : runEnding(result.record);
+  return result.aborted ? { outcome: 'aborted', ...treeField } : { ...runEnding(result.record), ...treeField };
 }
 
 // The refusal of a run that did not pass.
@@ -484,10 +548,15 @@ export async function checkMerge(options: MergeCheckOptions): Promise<MergeCheck
   }
 }
 
-// The merge_checked event of a check, with how it ended for the merge (aborted when it was cancelled
-// after its last step).
-export function mergeCheckedEvent(iteration: number, check: MergeCheck, outcome: MergeCheckOutcome = check.outcome): EventRecord {
-  return { ts: now(), iteration, type: 'merge_checked', base_commit: check.base_commit, outcome, duration_ms: check.duration_ms };
+// The merge_checked event of a check with command, with how it ended for the merge (aborted when it
+// was cancelled after its last step), and of its last run the merge's tree, when known, and the
+// earlier run it took over, when it was reused.
+export function mergeCheckedEvent(iteration: number, check: MergeCheck, command: string, outcome: MergeCheckOutcome = check.outcome): EventRecord {
+  const last = check.runs.at(-1);
+  return {
+    ts: now(), iteration, type: 'merge_checked', base_commit: check.base_commit, outcome, duration_ms: check.duration_ms,
+    ...(last?.tree !== undefined ? { tree: last.tree } : {}), command, ...(last?.reused !== undefined ? { reused: last.reused } : {}),
+  };
 }
 
 // Refuses a merge unless the job is pushed with an open merge request and no check of it runs.
@@ -560,6 +629,8 @@ export class MergeChecks {
           session: 'job', workspace: workspaceName, checkout: workspace.workCheckout, worktree, stateDir: config.stateDir, worktreeRoot: config.worktreeRoot,
         })).sandbox.denyRead,
         ...(lane !== undefined ? { lane } : {}),
+        // A pass of this job on the merge's tree with the same command, up to its iteration.
+        reusable: (tree) => reusableRun((n) => store.jobs.readTests(workspaceName, ticket, n), job.iteration, tree, command),
       });
       outcome = { check };
     } catch (error) {
@@ -578,7 +649,7 @@ export class MergeChecks {
       // The event goes to the job the check started on; one that reset archived gets none.
       const current = await store.jobs.read(workspaceName, ticket);
       if (current !== undefined && current.created_at === job.created_at) {
-        await store.jobs.appendEvent(workspaceName, ticket, mergeCheckedEvent(current.iteration, outcome.check, aborted ? 'aborted' : outcome.check.outcome));
+        await store.jobs.appendEvent(workspaceName, ticket, mergeCheckedEvent(current.iteration, outcome.check, command, aborted ? 'aborted' : outcome.check.outcome));
       }
       if (aborted) {
         throw cancelled();

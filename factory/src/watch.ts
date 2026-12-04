@@ -160,6 +160,39 @@ function testsMergeText(record: Record<string, unknown>): string | undefined {
   return `tests: the merge with ${ref} (${commit}) could not be built (${oneLine(String(record.reason ?? 'unknown reason'))}); on the worktree`;
 }
 
+// What a reuse says: the earlier run it took over, its iteration and duration.
+function reusedText(reused: unknown): string {
+  const run = (typeof reused === 'object' && reused !== null ? reused : {}) as Record<string, unknown>;
+  return `passed without a run: the same tree and command passed on iteration ${String(run.iteration)} (${durationText(typeof run.duration_ms === 'number' ? run.duration_ms : 0)})`;
+}
+
+// The line of a test step's tests_reused event; undefined for any other record.
+function testsReusedText(record: Record<string, unknown>): string | undefined {
+  return record.type === 'tests_reused' ? `tests: ${reusedText(record.reused)}` : undefined;
+}
+
+// The line of a merge check's merge_checked event: its last run reused, or how it ended, with its
+// last base commit cut to 12 characters (left out when it has none); undefined for any other record.
+function mergeCheckedText(record: Record<string, unknown>): string | undefined {
+  if (record.type !== 'merge_checked') {
+    return undefined;
+  }
+  const duration = durationText(typeof record.duration_ms === 'number' ? record.duration_ms : 0);
+  const base = typeof record.base_commit === 'string' ? record.base_commit.slice(0, 12) : undefined;
+  const on = base === undefined ? '' : ` on ${base}`;
+  if (record.reused !== undefined && record.outcome === 'passed') {
+    return `merge check: ${reusedText(record.reused)}`;
+  }
+  switch (record.outcome) {
+    case 'passed': return `merge check: passed${on} in ${duration}`;
+    case 'failed': return base === undefined ? `merge check: failed before a run, after ${duration}` : `merge check: failed on ${base} after ${duration}`;
+    case 'conflict': return `merge check: the change conflicts with ${base ?? 'its base'}`;
+    case 'timed_out': return `merge check: timed out${on} after ${duration}`;
+    case 'aborted': return `merge check: cancelled after ${duration}`;
+    default: return `merge check: ended (${oneLine(String(record.outcome))})`;
+  }
+}
+
 function recordLines(record: Record<string, unknown>): string[] {
   const time = localTime(record.ts)?.slice(11) ?? '--:--:--';
   const prefix = `${time} [${String(record.iteration)}]`;
@@ -300,7 +333,7 @@ function recordLines(record: Record<string, unknown>): string[] {
   if (e2e !== undefined) {
     return [`${prefix} e2e: ${e2e}`];
   }
-  const testRun = laneText(record) ?? testsMergeText(record);
+  const testRun = laneText(record) ?? testsMergeText(record) ?? testsReusedText(record) ?? mergeCheckedText(record);
   if (testRun !== undefined) {
     return [`${prefix} ${testRun}`];
   }

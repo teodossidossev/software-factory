@@ -19,6 +19,7 @@ import { chmod, mkdir, readdir, readFile, readlink, writeFile } from 'node:fs/pr
 import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
 import { saveRegistry } from '../src/registry.js';
+import { durationText } from '../src/test-command.js';
 import { CLAUDE_CLEAN, GATE_CLEAN, gateEnv } from './support/gate.js';
 import { BWRAP_CANNOT_START, bubblewrapStarts, bwrapLog, call, codexLog, codexScript, type Env, fakeBwrapBin, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, waitFor } from './support/harness.js';
 
@@ -485,6 +486,16 @@ async function moveMain(repo: string, file: string, content: string): Promise<st
   return git(pusher, 'rev-parse', 'HEAD').trim();
 }
 
+// Lands an empty commit on origin's main: the target moves, its tree does not; returns origin's main.
+function moveMainEmpty(repo: string): string {
+  const bare = git(repo, 'remote', 'get-url', 'origin').trim();
+  const pusher = `${bare}-pusher-${String(Math.floor(Math.random() * 1_000_000))}`;
+  execFileSync('git', ['clone', '-q', bare, pusher]);
+  git(pusher, 'commit', '-q', '--allow-empty', '-m', 'chore: nothing');
+  git(pusher, 'push', '-q', 'origin', 'main');
+  return git(pusher, 'rev-parse', 'HEAD').trim();
+}
+
 // The worktrees of runs on the merge left on disk and registered in the checkout.
 async function mergeLeftovers(env: Env, repo: string): Promise<string[]> {
   const onDisk = (await readdir(join(env.state, 'worktrees', 'app')).catch(() => [] as string[])).filter((name) => name.startsWith('.tests-merge-T-1-'));
@@ -742,6 +753,116 @@ test('LANE-4: with SF_TEST_LANE=off a run starts at once while the lane is held 
     assert.equal(laneHeld(laneFile(env)), true);
   } finally {
     await held.release();
+    await stop(served);
+  }
+});
+
+// SF-349-2: the turns of two MR preparations of the same tree: iteration 1 and its MR text, then a
+// message's iteration 2 that writes the same README.md again and its MR text.
+const SAME_TREE_TWICE = [
+  { write: { 'README.md': 'hello world\n' }, text: 'iteration 1' },
+  { write: { '.software-factory/T-1.mr.md': mrText() }, text: 'prepared' },
+  { write: { 'README.md': 'hello world\n' }, text: 'iteration 2: the same README' },
+  { write: { '.software-factory/T-1.mr.md': mrText() }, text: 'prepared again' },
+];
+
+// From awaiting_review on iteration 1: Clean, ready; a message to the ready job; Clean, ready on
+// iteration 2. between runs after the first preparation.
+async function prepareTwice(env: Env, served: Awaited<ReturnType<typeof serve>>, between: () => Promise<void> = async () => undefined): Promise<void> {
+  await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
+  await waitFor(served, 'T-1', 'ready_for_human_review', 1);
+  await between();
+  const said = await runCli(env, ['say', 'app', 'T-1', 'Write the README again.']);
+  assert.equal(said.code, 0, said.stdout + said.stderr);
+  await waitFor(served, 'T-1', 'awaiting_review', 2);
+  await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
+  await waitFor(served, 'T-1', 'ready_for_human_review', 2);
+}
+
+test('REUSE-1: a second MR preparation of the same tree with the same command runs nothing: tests-2.json reuses iteration 1\'s run, one tests_reused event, no second tests_started, the reused Checks line', async () => {
+  const { env } = await testsEnv('tests-reuse', 'exit 0');
+  await script(env, SAME_TREE_TWICE);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'awaiting_review', 1);
+    await prepareTwice(env, served);
+    assert.equal((await bwrapLog(env)).length, 1);
+    const [first, second] = [await testsRecord(env, 1), await testsRecord(env, 2)];
+    assert.match(first.tree, /^[0-9a-f]{40}$/u);
+    assert.deepEqual([second.outcome, second.command, second.tree, second.duration_ms, second.exit_code, second.output], ['passed', 'exit 0', first.tree, 0, 0, '']);
+    assert.deepEqual(second.reused, { iteration: 1, started_at: first.started_at, duration_ms: first.duration_ms });
+    const reused = await ofType(env, 'tests_reused');
+    assert.equal(reused.length, 1, JSON.stringify(reused));
+    assert.deepEqual([reused[0]!.iteration, reused[0]!.command, reused[0]!.tree, reused[0]!.reused], [2, 'exit 0', first.tree, second.reused]);
+    assert.equal((await ofType(env, 'tests_started')).length, 1);
+    assert.deepEqual((await ofType(env, 'tests')).map((event) => event.iteration), [1]);
+    const text = await readFile(join(jobDir(env), 'mr.md'), 'utf8');
+    assert.ok(text.includes(`### Checks\n- \`exit 0\`: passed in ${durationText(first.duration_ms)} in an earlier run on the same tree; not run again.\n`), text);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('REUSE-2: with the workspace\'s test_command changed between the two preparations, the command runs again', async () => {
+  const { env, repo } = await testsEnv('tests-reuse-command', 'exit 0');
+  await script(env, SAME_TREE_TWICE);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'awaiting_review', 1);
+    await prepareTwice(env, served, () => setCommand(env, repo, 'exit  0'));
+    assert.deepEqual((await bwrapLog(env)).map((run) => run.argv.at(-1)), ['exit 0', 'exit  0']);
+    const [first, second] = [await testsRecord(env, 1), await testsRecord(env, 2)];
+    assert.deepEqual([second.outcome, second.command, second.tree, Object.hasOwn(second, 'reused')], ['passed', 'exit  0', first.tree, false]);
+    assert.deepEqual(await ofType(env, 'tests_reused'), []);
+    assert.equal((await ofType(env, 'tests_started')).length, 2);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('REUSE-3: with test_merged and a target that moved before the first preparation and not since, the second preparation reuses the run on the merge; nothing of a merge is left', async () => {
+  const { env, repo, served, base, target } = await mergedJob('tests-reuse-merged', { command: 'test -f MOVED.md', merged: true, steps: SAME_TREE_TWICE });
+  try {
+    await prepareTwice(env, served);
+    assert.equal((await bwrapLog(env)).length, 1);
+    const [first, second] = [await testsRecord(env, 1), await testsRecord(env, 2)];
+    assert.deepEqual(first.merged_into, { ref: 'origin/main', commit: target, base });
+    assert.match(first.tree, /^[0-9a-f]{40}$/u);
+    assert.deepEqual([second.outcome, second.tree], ['passed', first.tree]);
+    assert.deepEqual(second.reused, { iteration: 1, started_at: first.started_at, duration_ms: first.duration_ms });
+    assert.equal((await ofType(env, 'tests_reused')).length, 1);
+    // The first preparation moved the job's base to the target, so the second is on the worktree,
+    // whose commit_tree is the merge's tree: one tests_merge event, no merged_into in tests-2.json.
+    assert.equal((await jobJson(env)).base_commit, target);
+    assert.deepEqual((await ofType(env, 'tests_merge')).map((event) => event.iteration), [1]);
+    assert.equal(Object.hasOwn(second, 'merged_into'), false);
+    assert.deepEqual(await mergeLeftovers(env, repo), []);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('REUSE-3: a second preparation on the merge (main moved again by an empty commit: the same merged tree) reuses the first run: merged_into of the new target, its merge worktree removed, no second run', async () => {
+  const { env, repo, served } = await mergedJob('tests-reuse-merged-again', { command: 'test -f MOVED.md', merged: true, steps: SAME_TREE_TWICE });
+  try {
+    let again = '';
+    await prepareTwice(env, served, async () => {
+      again = moveMainEmpty(repo);
+    });
+    assert.equal((await bwrapLog(env)).length, 1);
+    const [first, second] = [await testsRecord(env, 1), await testsRecord(env, 2)];
+    assert.deepEqual([second.outcome, second.tree], ['passed', first.tree]);
+    assert.deepEqual(second.reused, { iteration: 1, started_at: first.started_at, duration_ms: first.duration_ms });
+    assert.deepEqual(second.merged_into, { ref: 'origin/main', commit: again, base: first.merged_into.commit });
+    const merges = await ofType(env, 'tests_merge');
+    assert.deepEqual(merges.map((event) => [event.iteration, event.outcome]), [[1, 'merged'], [2, 'merged']]);
+    const reused = await ofType(env, 'tests_reused');
+    assert.deepEqual(reused.map((event) => [event.iteration, event.run]), [[2, merges[1]!.run]]);
+    assert.equal((await ofType(env, 'tests_started')).length, 1);
+    assert.deepEqual(await mergeLeftovers(env, repo), []);
+  } finally {
     await stop(served);
   }
 });

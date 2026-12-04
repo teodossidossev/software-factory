@@ -3653,12 +3653,40 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
      `reason` when it changed the agent configuration, `unavailable` with its `reason`, `accepted_failing` with `accepted_at` and `accepted_from`),
      `merged_into` for a run on the merge (`test_merged`: `ref`, `commit` and `base`, the target's
      ref and commit and the job's `base_commit`; absent for a run on the worktree),
+     `tree` (the Git tree the run saw: the iteration's `commit_tree` on the worktree while the
+     job's `base_commit` is still the meta's, the merge's `HEAD^{tree}` on the merge; absent when
+     it was not known), `reused` for a pass taken over from
+     an earlier run (below: `iteration`, `started_at` and `duration_ms` of the run that ran),
      and stdout and stderr together (`output`, `output_truncated`): all of it, or past the bounds
      its first 8 KiB and its last 64 KiB in whole lines, with a line `[<n> bytes of the output
      left out]` between them, so what the command prints first (`check-code`'s warnings and
      summary) stays in the record. The events
      `tests_started` and `tests` (with the last 40 lines of the output) are one Stream entry per
      run ("Tests failed (exit 1) after 2 min", the output behind its toggle).
+   - **A pass is reused** (SF-349-2). A run that passed counts again for the same job, the same
+     tree and exactly the same command. Once the run's tree is known (at the step's start on the
+     worktree, right after the merge on the merge), and before the path denials, the test lane and
+     `tests_started`, the factory looks at the job's own `tests-<N>.json`, from the job's iteration
+     down to 1, newest first: the first that `passed` with the same `tree` and the same `command`
+     (character for character: a space more is another command) wins; `failed`, `unavailable`,
+     `accepted_failing`, a record without `tree` (written before SF-349-2) and the records of
+     another job of the ticket never do, and a record that cannot be read counts as none (logged).
+     The key is the tree and the command: what the command reads outside the tree (an installed
+     dependency, the machine) is not part of it. A run whose tree is not known (a `meta.json`
+     without `commit_tree` or `base_commit`, a job whose `base_commit` moved since the iteration,
+     as after a part's move onto origin/<base> by Merged — archive, a failed `git rev-parse`) looks
+     nothing up and runs. On a match nothing
+     runs: no sandbox, no lane, no `tests_started` (so health sees no open run), and the merge's
+     worktree, if any, is removed as after a run. Its end goes on as a pass does: the record
+     `tests-<N>.json` (`command`, `started_at` and `ended_at` of the lookup, `duration_ms` 0,
+     `exit_code` 0, `timed_out` false, `outcome` `passed`, empty `output`, `tree`, `merged_into` on
+     the merge, and `reused`: the run that ran, also when the record it matched was itself
+     reused), then the e2e step and the MR text turn. In place of the `tests` event it writes
+     `tests_reused` (`run`, `command`, `tree`, `reused`), whose Stream line is "tests: passed
+     without a run: the same tree and command passed on iteration <i> (<duration>)", and the MR
+     text's `### Checks` line says "- `<command>`: passed in <the earlier run's duration> in an
+     earlier run on the same tree; not run again." A reuse is never a failed round. A Retry of an
+     iteration whose record passed still runs nothing, as before.
    - **A failure is a bounded Fix.** A non-zero exit other than 126 and 127, or the timeout, is a
      failure. After the record is written the factory counts the job's records that say `failed`;
      up to `TEST_FIX_ROUNDS` (2) it writes `## Fix N: Tests` (the command, the exit code or the
@@ -4020,7 +4048,13 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    `base_not_found`, `branch_missing`). Each fetch, the worktree's creation (with its submodules) and
    the merge have 120 s; past it, Git and all it started (the ssh of a fetch, a checkout filter, a
    merge driver) are killed as one process group, and the check fails; a cancellation stops them
-   the same way. After a passing run the factory fetches again: a base (or
+   the same way. After the merge each run reads the merge's tree (`git rev-parse HEAD^{tree}`,
+   bounded and cancelled as the merge is) and, before the sandbox and the test lane, looks for a
+   pass of the job on it with the check's command (SF-349-2: the job's own `tests-<N>.json` up to
+   its iteration, as the test step's "A pass is reused"); on a match the run passes without the
+   sandbox, the lane or the command. A run whose tree is not known runs. When nothing landed
+   between MR preparation and the merge, the merge check's tree is the tree MR preparation tested,
+   so `sf mr merge` takes no suite run. After a passing run, reused or not, the factory fetches again: a base (or
    branch) that moved meanwhile is checked once more, and a second move refuses ("… keeps moving
    on origin; merge again."). A pass merges, and the factory sends the branch head it tested, so
    the host refuses (`mr_not_mergeable`) a branch pushed to after the check. The check runs
@@ -4031,8 +4065,15 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    `invalid_state` ("A merge check is running …"). Each check is one `merge_checked` event of the
    job, however many runs it took: `base_commit` (its last run's; `null` when no run started), `outcome` (`passed`,
    `failed`, `conflict`, `timed_out` or `aborted`; `failed` too for a fetch that failed or a base
-   that keeps moving) and `duration_ms` (the whole check). A workspace without a `test_command`
-   merges as before.
+   that keeps moving), `duration_ms` (the whole check), `tree` (its last run's merge tree, when
+   known), `command` (the test command it checked with) and, when its last run was reused,
+   `reused` (`iteration`, `started_at` and `duration_ms` of the run that ran). Its Stream line:
+   "merge check: passed without a run: the same tree and command passed on iteration <i>
+   (<duration>)" for a reuse, else "merge check: passed on <base commit> in <duration>", "…
+   failed on <base commit> after <duration>" ("… failed before a run, after <duration>" without
+   a base commit), "… the change conflicts with <base commit>", "… timed out on <base commit>
+   after <duration>" or "… cancelled after <duration>", the commit cut to 12 characters. A
+   workspace without a `test_command` merges as before.
 10. `sf mr status` (the dashboard's Refresh MR status): what the host says now: open, merged or
     closed, draft, mergeable or why not, and the checks (GitHub's check runs of the head commit,
     GitLab's head pipeline) when the host reports them. The status read (`Forge.status`) also

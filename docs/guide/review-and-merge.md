@@ -185,7 +185,9 @@ The Implementer writes the MR text by the [MR template](../../factory/HANDBOOK.m
 title `<type>(<ticket>): <summary>` (at most 72 characters, also the commit header), then `## What`,
 `## Why`, `## How`, `## Why the change`, `## Special things to note`, `## Change outline`,
 `## Testing`, `## Screenshots` and `## Checklist`. The factory adds only the results of the
-workspace's test command and e2e command, as `### Checks` under `## Testing`. Its own notes (the
+workspace's test command and e2e command, as `### Checks` under `## Testing`. A result taken over
+from an earlier run of the job on the same files says so: "passed in 14 min 58 s in an earlier run
+on the same tree; not run again". Its own notes (the
 nits not applied, the review findings not fixed, an Accept over a stop and the simplifications you
 skipped) are shown under the text on the Merge request screen, and are never committed or pushed.
 

@@ -553,8 +553,8 @@ export type EventRecord = { ts: string; iteration: number } & (
   // skills: what a job uses, once at its start (src/skills.ts); skill_missing: the Implementer's session listed no such skill (its slash command reached the model as plain text).
   | import('./skills.js').SkillsEvent | { type: 'skill_missing'; skill: string }
   | import('./quick-fix.js').QuickFixEvent // a quick fix asked, then quick (no review) or full (the review round)
-  // The merge check before sf mr merge (src/merge-check.ts): its last base commit (null: none), how it ended; waiting for the test lane (its holder), running without it (why).
-  | { type: 'merge_checked'; base_commit: string | null; outcome: 'passed' | 'failed' | 'conflict' | 'timed_out' | 'aborted'; duration_ms: number }
+  // The merge check before sf mr merge (src/merge-check.ts): its last base commit (null: none), how it ended, its last run's tree, its command and the run its last run reused; waiting for the test lane (its holder), running without it (why).
+  | { type: 'merge_checked'; base_commit: string | null; outcome: 'passed' | 'failed' | 'conflict' | 'timed_out' | 'aborted'; duration_ms: number; tree?: string; command?: string; reused?: import('./test-command.js').ReusedRun }
   | { type: 'merge_check_waiting'; holder: string }
   | { type: 'merge_check_lane_skipped'; reason: string }
   // Landed on the target, then archived; how (absent: base): the pass found commit on the target, the host said merge request mr merged, or the user's Merged — archive.

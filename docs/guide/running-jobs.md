@@ -89,9 +89,10 @@ when the branch exists already (`branch_exists`), a worktree of the ticket is le
 7. **Clean**: no blocker or major left. For a job that had fix rounds, the simplification pass may
    offer to remove what the fixes added that the Task does not need (`needs_human`,
    `simplify_offered`: Simplify or Skip).
-   **The last review**: in a workspace with a `last_review_skill`, as MR preparation starts, a
+   **The last review**: in a workspace with a `last_review_skill`, before MR preparation commits, a
    read-only Claude session reviews the clean change the way your skill says and leaves comments,
-   each on a file and line. It blocks nothing; MR preparation commits once it ended. Its comments
+   each on a file and line. MR preparation commits only after it succeeded, and a second failed run
+   stops the job (`last_review_failed`); MR preparation commits once it ended. Its comments
    wait in the panel at the top of the job's Stream ([Review and merge](review-and-merge.md#the-last-reviews-comments)).
 8. **MR preparation** (`preparing_mr`): the Implementer writes the MR text; the factory checks it,
    commits the whole change as one commit with it as the message, and rebases onto the base (a

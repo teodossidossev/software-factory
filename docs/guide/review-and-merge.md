@@ -26,8 +26,9 @@ a file and line, and one note.
   follow: a turn, then the reviews.
 - **Dismiss** (one, or **Dismiss all**) drops them; nothing is sent.
 - Nothing of the last review goes into the MR text.
-- A last review that failed or ran out of time shows as such in the panel, without buttons, and
-  changes nothing: the job goes on as without it.
+- A last review that failed or ran out of time shows as such in the panel, without buttons. It ran
+  twice: the second failure stopped the job with `last_review_failed` before the commit; Retry runs
+  it again.
 
 ## 1. The hand-over to your checkout
 

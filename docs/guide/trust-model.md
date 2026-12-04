@@ -112,7 +112,7 @@ on in its own settings, which outrank yours. And the factory's own installation,
 change the factory that runs it (unless the session's own repository is the factory's clone: the factory developing
 itself).
 
-Before each Implementer, review and simplification session starts, the factory reads your user settings (`~/.claude/settings.json`, or `$CLAUDE_CONFIG_DIR/settings.json`): if it sets `sandbox.enabled` false, `sandbox.filesystem.disabled` true, or an `allowRead`/`allowWrite` entry covering a denied path, or cannot be read as JSON, the session does not start and the job stops with `user_settings_weaken_sandbox`, naming the key and the path (a missing file is fine). The last review's session does not start either, but it never stops the job: its failure is recorded with that message and MR preparation goes on.
+Before each Implementer, review and simplification session starts, the factory reads your user settings (`~/.claude/settings.json`, or `$CLAUDE_CONFIG_DIR/settings.json`): if it sets `sandbox.enabled` false, `sandbox.filesystem.disabled` true, or an `allowRead`/`allowWrite` entry covering a denied path, or cannot be read as JSON, the session does not start and the job stops with `user_settings_weaken_sandbox`, naming the key and the path (a missing file is fine). The last review's session does not start either: its failure is recorded with that message, it runs once more, and a second failure stops the job before the commit (`last_review_failed`).
 
 No session gets your SSH agent (`SSH_AUTH_SOCK` is not passed on), and neither does the Codex gate.
 

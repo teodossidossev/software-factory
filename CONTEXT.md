@@ -294,10 +294,11 @@ at most once per Job.
 _Avoid_: cleanup review, zoom-out, third reviewer
 
 **Last review**:
-One read-only Claude session per Iteration whose Round is Clean, as MR preparation starts, in a
-Workspace whose `last_review_skill` names a review skill: it reads the change the way that skill
-says and leaves comments, each on a file and line, and one note. It is advisory: it blocks nothing
-and starts no Fix section; MR preparation commits once it ended. While the Job waits for the User at
+One read-only Claude session per Iteration of the review loop that MR preparation commits, before
+the commit, in a Workspace whose `last_review_skill` names a review skill: it reads the change the
+way that skill says and leaves comments, each on a file and line, and one note. It is advisory: it
+starts no Fix section. MR preparation commits only after it succeeded; a second failed run stops
+the Job (`last_review_failed`). While the Job waits for the User at
 that Iteration, the User sends the comments they choose to the Implementer as their own message, or
 dismisses them. Its comments never go into the MR text.
 _Avoid_: human review (that is the User's)

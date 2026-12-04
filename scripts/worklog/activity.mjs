@@ -61,15 +61,37 @@ export const DEFAULT_SETTINGS = Object.freeze({
 
 const PROJECT_PREFIX = /^[A-Z][A-Z0-9_]{0,19}$/;
 
-// The calendar tools the scripts may allow, by their name after mcp__<server>__: a closed list of
-// the calendar connectors' tools that list or read events and calendars, so that no other tool,
-// whatever its name, is ever allowed in a session that may write nothing.
-export const CALENDAR_READ_TOOLS = Object.freeze([
-  'list_events', 'search_events', 'get_event', 'list_calendars',
-  'listEvents', 'searchEvents', 'getEvent', 'listCalendars',
-  'list_gcal_events', 'fetch_gcal_event', 'list_gcal_calendars',
-  'gcal_list_events', 'gcal_get_event', 'gcal_list_calendars',
+// The calendar tool is allowed in a session that may write nothing, so its name after
+// mcp__<server>__ must say it reads (one read word) and must not say it writes (no write word, and
+// no and, or or then, which name a tool that does two things). The check reads the name only: the
+// session's exact allow list, with no other tool of the calendar's server, is the real boundary.
+const READ_WORDS = new Set(['list', 'search', 'get', 'find', 'fetch', 'read', 'query', 'lookup', 'view', 'show']);
+const WRITE_WORDS = new Set([
+  'create', 'add', 'insert', 'new', 'update', 'edit', 'patch', 'modify', 'change', 'set', 'put', 'post', 'upsert', 'save',
+  'write', 'delete', 'remove', 'purge', 'clear', 'cancel', 'respond', 'reply', 'accept', 'decline', 'rsvp', 'send',
+  'invite', 'forward', 'share', 'move', 'copy', 'import', 'book', 'schedule', 'subscribe', 'unsubscribe', 'mark',
+  'execute', 'run', 'quick',
+  'and', 'or', 'then',
 ]);
+
+// The lower-case words of a tool name: split at _, at every letter-digit boundary, at lower→Upper
+// and at Upper→Upper-lower (getDELETEEvent is get, delete, event); digit-only words are dropped.
+function toolWords(tool) {
+  return tool
+    .split('_')
+    .flatMap((part) => part.split(/(?<=[A-Za-z])(?=[0-9])|(?<=[0-9])(?=[A-Za-z])|(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/))
+    .filter((word) => word !== '' && !/^[0-9]+$/.test(word))
+    .map((word) => word.toLowerCase());
+}
+
+// Whether a tool name (after mcp__<server>__) says it reads and does not say it writes.
+function isReadToolName(tool) {
+  const words = toolWords(tool);
+  return words.some((word) => READ_WORDS.has(word)) && !words.some((word) => WRITE_WORDS.has(word));
+}
+
+// The server part of an mcp__<server>__<tool> name: between mcp__ and the last __.
+const toolServer = (tool) => tool.slice('mcp__'.length, tool.lastIndexOf('__'));
 
 // Each key's check: the value it stands for, or a WorklogError naming the key and the form.
 const FRONT_MATTER = {
@@ -84,9 +106,9 @@ const FRONT_MATTER = {
     if (match === null) {
       throw new WorklogError('calendar_tool must be the full name of the calendar\'s list tool, mcp__<server>__<tool>, such as mcp__claude_ai_Google_Calendar__list_events.');
     }
-    // The tool is allowed in a session that may write nothing: only a tool known to read.
-    if (!CALENDAR_READ_TOOLS.includes(match[1])) {
-      throw new WorklogError(`calendar_tool must be a calendar tool that only reads: after mcp__<server>__ one of ${CALENDAR_READ_TOOLS.join(', ')}; got ${value}.`);
+    // The tool is allowed in a session that may write nothing: only a name that says it reads.
+    if (!isReadToolName(match[1])) {
+      throw new WorklogError(`calendar_tool must be a tool that only reads: after mcp__<server>__ a word such as list, search, get or read, and no write word such as create, update, delete or respond; got ${value}.`);
     }
     return value;
   },
@@ -103,7 +125,8 @@ const KEYS_TEXT = 'atlassian_server, calendar_tool and projects';
 
 // The settings of a rules file's text: DEFAULT_SETTINGS overridden by its front matter. A
 // WorklogError, naming the file (name) and the key, for an unknown key, a repeated key, a line
-// that is not `key: value`, an invalid value or a front matter without its closing `---`.
+// that is not `key: value`, an invalid value, a front matter without its closing `---`, or a
+// calendar_tool of the atlassian_server.
 export function parseRules(text, name = RULES_FILE) {
   const lines = text.replace(/^﻿/, '').split(/\r?\n/);
   const settings = { ...DEFAULT_SETTINGS };
@@ -137,6 +160,11 @@ export function parseRules(text, name = RULES_FILE) {
     } catch (error) {
       throw new WorklogError(`${name}: front matter ${error.message}`);
     }
+  }
+  // The Atlassian server's tools are allowed separately: the calendar tool is not one of them.
+  // Checked on the merged settings, so a default on either side counts.
+  if (toolServer(settings.calendar_tool) === settings.atlassian_server) {
+    throw new WorklogError(`${name}: front matter calendar_tool must be a tool of the calendar's server, not of atlassian_server (${settings.atlassian_server}); got ${settings.calendar_tool}.`);
   }
   return settings;
 }
@@ -857,8 +885,7 @@ function serverStatus(init, name) {
 // Fails on the first of the session's two servers that is not connected: the rules' Atlassian
 // server, then the calendar's server (calendar_tool between mcp__ and the last __).
 function checkServers(init, settings) {
-  const calendar = settings.calendar_tool.slice('mcp__'.length, settings.calendar_tool.lastIndexOf('__'));
-  for (const name of [settings.atlassian_server, calendar]) {
+  for (const name of [settings.atlassian_server, toolServer(settings.calendar_tool)]) {
     const status = serverStatus(init, name);
     if (status !== 'connected') {
       throw new WorklogError(`The MCP server "${name}" is not connected (${status}): sign in to it in Claude Code (/mcp in an interactive session), then run again.`);

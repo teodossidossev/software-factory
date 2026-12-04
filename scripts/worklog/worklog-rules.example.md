@@ -12,10 +12,11 @@ The proposal script reads it every day; it never writes it.
 The front matter above is optional. Its keys:
 
 - `atlassian_server`: the name of your Atlassian MCP server in Claude Code (default `atlassian`).
-- `calendar_tool`: the full name of your calendar's list tool (default
-  `mcp__claude_ai_Google_Calendar__list_events`). The part after `mcp__<server>__` must be one
-  of the calendar tools that only read, such as `list_events` or `get_event`; the guide lists
-  them all.
+- `calendar_tool`: the full name of your calendar's tool that lists or searches events (default
+  `mcp__claude_ai_Google_Calendar__list_events`). The part after `mcp__<server>__` must say it
+  reads and not say it writes: a word such as `list`, `search`, `get` or `read`, and no write word
+  such as `create`, `update`, `delete` or `respond`; the guide lists them all. The scripts judge
+  only the name, so name a tool that only reads.
 - `projects`: the Jira project prefixes that count as tickets. Without it, every key such as
   `ABC-12` counts, except a few that are not tickets (`UTF-8`, `SHA-256` and the like).
 

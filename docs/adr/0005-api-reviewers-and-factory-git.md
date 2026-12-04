@@ -205,14 +205,17 @@ The rest of this ADR stands.
 ## Amendment 2026-11-16 (SF-295): the user's message at a limit stop starts the counts again
 
 What changes: when a job has stopped at `SF_MAX_ITERATIONS`, at `SF_GATE_MAX_ROUNDS` or at the
-gate's token ceiling, a message of the user to it starts all three counts again: the rounds
+gate's token ceiling, a message of the user to it starts all three counts again, and so does a
+new request of the user (a message or a quick fix, SF-328-4) to a job ready for review or handed
+over: the rounds
 without progress of the two amendments above count from zero, and the token ceiling counts from
 the tokens used so far. The ceiling, since SF-294 `SF_GATE_MAX_TOKENS` for every started 2,000
 changed lines of the job's change, is so a ceiling between two such messages, not one per
 ticket: this supersedes "a per-ticket token ceiling" in the Decision's Gate item and "the
 per-ticket token ceiling" among what the SF-293 amendment says stays. After the stop at
 `SF_MAX_ITERATIONS` the message also carries the findings the refused Fix held back. What stays:
-without a message of the user at such a stop no count starts again; the fewest open findings a
+without a message of the user at such a stop, or a new request of the user to a job ready for
+review or handed over, no count starts again; the fewest open findings a
 round must beat are kept; between the user's decisions the ceiling still protects the
 subscription's limits.
 

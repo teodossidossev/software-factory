@@ -502,9 +502,9 @@ export class TurnsPart {
 
   // The work of request_fix, also run for a fix verdict of the review: appends ## Fix N and starts
   // the next iteration. SF_MAX_ITERATIONS limits the review rounds without progress
-  // (roundProgress): the one that reaches it is refused; an sf say turn does not count, and a
-  // message at a limit stop starts the limits' counts again. An important job's Fix is never refused
-  // at SF_MAX_ITERATIONS.
+  // (roundProgress): the one that reaches it is refused; an sf say turn does not count, and the
+  // user's turns of sayInRunner start the limits' counts again. An important job's Fix is never
+  // refused at SF_MAX_ITERATIONS.
   // counts: what else the Fix counts for (the gate's gate_fixes and gate_stalled). Only under the lock.
   // ledger: the findings ledger with the section's items, written once the section is.
   // fromStop: the Fix of the user's settlement or Simplify, from needs_human.
@@ -709,9 +709,10 @@ export class TurnsPart {
     return this.#userTurn(workspaceName, ticket, message, true);
   }
 
-  // The message in the runner. A message at a limit stop starts the limits' counts again
-  // (stalled_fixes and gate_stalled to 0, the gate budget from the tokens used so far; least_open
-  // stays), written with the turn's transition; after iteration_limit it carries the findings the
+  // The message in the runner. A message at a limit stop, and a new request (a message or a quick
+  // fix) to a job ready for review or handed over, starts the limits' counts again (stalled_fixes
+  // and gate_stalled to 0, the gate budget from the tokens used so far; least_open stays), written
+  // with the turn's transition; after iteration_limit it carries the findings the
   // refused Fix held back (heldBackNote), which the turn's Report answers as a Fix section's. A
   // message ends a quick fix: its record goes, and the next iteration gets a review round.
   sayInRunner(workspaceName: string, ticket: string, message: string): Promise<{ state: JobState; queued: boolean }> {
@@ -736,9 +737,10 @@ export class TurnsPart {
       }
       // Read on the job as it stopped, before anything below changes it; an unreadable ledger
       // refuses the message with nothing written.
-      const atLimit = job.state === 'needs_human' && LIMIT_STOPS.includes(job.error?.code ?? '');
+      // A message at a limit stop, or a new request to a job ready for review or handed over.
+      const restarts = (job.state === 'needs_human' && LIMIT_STOPS.includes(job.error?.code ?? '')) || job.state === 'ready_for_human_review' || job.state === 'handed_over';
       const note = job.state === 'needs_human' && job.error?.code === 'iteration_limit' ? heldBackNote(await this.#store.jobs.readLedger(workspaceName, ticket), job.iteration) : '';
-      const restart: Pick<Job, 'stalled_fixes' | 'gate_stalled' | 'gate_budget_from'> = atLimit ? { stalled_fixes: 0, gate_stalled: 0, gate_budget_from: job.gate_tokens } : {};
+      const restart: Pick<Job, 'stalled_fixes' | 'gate_stalled' | 'gate_budget_from'> = restarts ? { stalled_fixes: 0, gate_stalled: 0, gate_budget_from: job.gate_tokens } : {};
       const workspace = this.#sessions.live.get(`${workspaceName}/${ticket}`)?.workspace ?? (await this.#settings.resolve(workspaceName));
       const record = quick ? await quickFixRecord(job, workspace.workCheckout, await this.#store.jobs.readMeta(workspaceName, ticket, job.iteration)) : undefined;
       if (job.state === 'handed_over') {
@@ -769,7 +771,7 @@ export class TurnsPart {
       if (record !== undefined) {
         await this.#store.jobs.appendEvent(workspaceName, ticket, { ts: now(), iteration: job.iteration, type: 'quick_fix', action: 'asked', from: record.from });
         // from: ready_for_human_review, handed_over (checkQuickFix)
-        job = await this.#store.transition({ ...job, quick_fix: record }, 'working', 'quick_fix');
+        job = await this.#store.transition({ ...job, ...restart, quick_fix: record }, 'working', 'quick_fix');
         text = `${message}\n\n${quickFixNote(this.#settings.config.quickFixMaxLines, this.#settings.config.quickFixMaxFiles)}`;
       } else if (job.state !== 'working') {
         // from: awaiting_review, needs_human, ready_for_human_review, handed_over (checkSay; working changes no state)

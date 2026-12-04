@@ -228,7 +228,8 @@ A Round that asks for a Fix section while the Ledger holds no fewer open blocker
 entries than after any earlier Round of the Job that asked for one, or that reopens a fixed or
 left entry. The first Round with a Fix sets the low and does not count. The Job's round limits
 count only these, so a Job whose Rounds keep lowering its findings goes on; the User's message at
-a limit stop starts the count again.
+a limit stop, and the User's new request to a Job ready for review or handed over, starts the count
+again; the low stays.
 _Avoid_: stalled round, wasted round
 
 **Gate**:

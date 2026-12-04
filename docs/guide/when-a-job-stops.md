@@ -154,6 +154,7 @@ column with "last job failed"; its page has Restart… and Archive (which asks f
 | `invalid_ticket` | The branch name made from the ticket is not valid. | Change the ticket key. |
 | `start_failed` | `git worktree add` or `git submodule update` failed. | Read Git's message; often a stale `.git/config.lock` or a submodule that cannot be fetched ([Troubleshooting](operations.md#troubleshooting)). |
 | `rules_failed` | The coding rules could not be collected or stored (an unreadable rules file). | Fix the file (`sf rules my-app` shows the problem), then Restart…. |
+| `rules_over_budget` | The workspace's rule files need more bytes than `SF_RULES_MAX_BYTES` allows; the message names the files over the budget and the bytes needed. | Raise `SF_RULES_MAX_BYTES` to at least that number and restart `sf serve`, or list a repository file in the workspace's `rules_skip` ([Coding rules](configuration.md#coding-rules)); then Restart…. |
 | `serve_restarted` | `sf serve` restarted while the job was starting. | Restart…. |
 
 An aborted job may carry `discard_failed`: `sf abort --discard` could not remove the worktree or

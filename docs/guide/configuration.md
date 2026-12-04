@@ -142,7 +142,7 @@ effect and says only whether each token is set.
 
 | Key | Default | Allowed | Meaning |
 | --- | --- | --- | --- |
-| `SF_RULES_MAX_BYTES` | `49152` (48 KiB) | positive integer up to 16 MiB | The most bytes of rules-file content the agents are given ([Coding rules](#coding-rules)). |
+| `SF_RULES_MAX_BYTES` | `49152` (48 KiB) | positive integer up to 16 MiB | The budget of rules-file content: a job whose rule files need more does not start ([Coding rules](#coding-rules)). |
 
 ### Dashboard, ports and paths
 
@@ -683,12 +683,20 @@ no rule format of its own. They are collected in this order:
 disagree. Neither changes the factory's own rules (Git, the Task file, the Report, the Fix
 sections, the tools).
 
-**Budget** (`SF_RULES_MAX_BYTES`, default 48 KiB of file content): your files come first, so the
-repository's never push them out. The workspace file is given whole if it fits, else cut to the
-budget; then the global file whole if it fits what is left, else cut, else left out. Then the
-repository's files in link order, each whole if it fits what is left, else left out (never cut). A
-cut file ends with `[cut at the budget: N of M bytes given]`; the files left out are named in a
-closing line, `Not included, read them if relevant: …`, so the agents can read them.
+**Budget** (`SF_RULES_MAX_BYTES`, default 48 KiB of file content): a job starts only when every
+rule file fits whole. When the files need more, Start, Restart and the queue's own start fail the
+job with `rules_over_budget`; the message names the files over the budget with their sizes, and
+the bytes all the files need. Raise `SF_RULES_MAX_BYTES` to at least that number and restart
+`sf serve`, or list a repository file in `rules_skip` (below), the one deliberate way to leave a
+document out; then `sf restart` the ticket. A job that already runs keeps the rules it started
+with.
+
+The Task check is never refused: it gets what fits. Your files come first, so the repository's
+never push them out. The workspace file is given whole if it fits, else cut to the budget; then the
+global file whole if it fits what is left, else cut, else left out. Then the repository's files in
+link order, each whole if it fits what is left, else left out (never cut). A cut file ends with
+`[cut at the budget: N of M bytes given]`; the files left out are named in a closing line,
+`Not included, read them if relevant: …`, so the checker can read them.
 
 **`rules_skip`** (in `workspaces.json`) leaves repository files out: exact paths or globs (`*` and
 `?` within one path segment, `**` across, `{a,b}`). It never affects your own rules files.
@@ -712,7 +720,8 @@ repository  docs/coding-standards.md  6120 bytes
 With a ticket whose job has started it prints the job's stored list; with a ticket not started, it
 reads the rules at the Task file's `base` (fetched from `origin` first); without a ticket, at the
 checkout's `HEAD`. Sections `Left out (over the budget):` and `Skipped by rules_skip:` follow when
-they apply. The details: [Coding rules](../../factory/README.md#coding-rules).
+they apply, and a last line, `A Start would be refused (rules_over_budget): …`, when the files do
+not fit the budget. The details: [Coding rules](../../factory/README.md#coding-rules).
 
 ## Queue settings
 

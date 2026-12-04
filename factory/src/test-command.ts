@@ -1,5 +1,6 @@
 // The workspace's test command: run by the factory itself before a job is ready, as the
-// first step of MR preparation, on the reviewed worktree. The command is Implementer-written code
+// first step of MR preparation, on the reviewed worktree (with test_merged, on the reviewed change
+// merged into its target in a temporary worktree: src/execution/test-step.ts). The command is Implementer-written code
 // to the factory, so it never runs outside a bubblewrap (bwrap) sandbox the factory builds: the
 // whole file system read-only, the paths of the job's path denials (src/sandbox-denials.ts)
 // hidden, only the worktree (but its .git) and a private /tmp writable, no network but loopback, an
@@ -81,17 +82,35 @@ export interface TestsRecord {
   // accepted_failing: when the user accepted, and what the run's outcome was.
   accepted_at?: string;
   accepted_from?: 'failed' | 'unavailable';
+  // A run on the change merged into its target (test_merged): the target's ref (origin/<branch>)
+  // and commit it merged into, and the job's base commit the change was on. Absent: a run on the
+  // job's worktree.
+  merged_into?: MergedInto;
 }
+
+// Where a run on the merge ran: the change on base, merged into ref at commit.
+export interface MergedInto {
+  ref: string;
+  commit: string;
+  base: string;
+}
+
+// How the merge of a run on the merge ended: built, a conflict, or a failure of another kind.
+export const TESTS_MERGE_OUTCOMES = ['merged', 'conflict', 'failed'] as const;
+export type TestsMergeOutcome = (typeof TESTS_MERGE_OUTCOMES)[number];
 
 // What a run returns: its record, or aborted (the controller's abort; nothing of it applies but
 // changed, the first watched path it changed, if any).
 export type TestsResult = { aborted: false; record: TestsRecord } | { aborted: true; changed?: string };
 
-// The test step's events of a job (run: the step's start, which all the run's events share):
-// waiting for the test lane (holder: its holder), running without it (reason: why it could not be
+// The test step's events of a job (run: the step's start, which all the run's events share): the
+// merge a run on the merge tried (test_merged: ref and commit of the target, how it ended, and the
+// first line of a failure's reason; the run then goes on the worktree unless merged), waiting for
+// the test lane (holder: its holder), running without it (reason: why it could not be
 // taken), the run started (at the lane's grant), and how it ended or the user's Accept of it
 // (accepted_failing), with the last lines of its output (tail).
 export type TestsEvent =
+  | { type: 'tests_merge'; run: string; ref: string; commit: string; outcome: TestsMergeOutcome; reason?: string }
   | { type: 'tests_waiting'; run: string; holder: string }
   | { type: 'tests_lane_skipped'; run: string; reason: string }
   | { type: 'tests_started'; run: string; command: string }
@@ -582,10 +601,13 @@ export function inlineCommand(command: string): string {
 }
 
 // The Fix section of a failed run (titled Tests): the command, how it ended and the output's last
-// lines in a fence.
+// lines in a fence. A run on the merge names the target it merged into and the worktree's base.
 export function testsFixContent(record: TestsRecord): string {
+  const merged = record.merged_into;
+  const where = merged === undefined ? 'on your worktree' : `on your change merged into ${merged.ref} as it was at MR preparation (${merged.commit.slice(0, 12)})`;
+  const since = merged === undefined ? '' : ` Your worktree is still on ${merged.base.slice(0, 12)}: \`git diff ${merged.base.slice(0, 12)} ${merged.commit.slice(0, 12)}\` shows what ${merged.ref} brought since.`;
   return [
-    `The factory ran the workspace's test command on your worktree, in a sandbox without network, and it failed: ${inlineCommand(record.command)}. ${fixEnding(record)} Make the tests pass; do not weaken or skip a test to get there.`,
+    `The factory ran the workspace's test command ${where}, in a sandbox without network, and it failed: ${inlineCommand(record.command)}. ${fixEnding(record)}${since} Make the tests pass; do not weaken or skip a test to get there.`,
     '',
     ...fixOutput(record),
   ].join('\n');

@@ -86,6 +86,23 @@ test('resolveWorkspace and editedEntry (SF-122): guard: true only when the entry
   assert.deepEqual(editedEntry({ read_checkout: '/srv/a', guard: true }, edit), { read_checkout: '/srv/b', guard: true });
 });
 
+test('parseRegistry, resolveWorkspace and editedEntry (SF-349-1): test_merged true or false is kept, testMerged only when true; any other value is refused; the Edit keeps it', async () => {
+  for (const merged of [true, false]) {
+    assert.deepEqual(parseRegistry(JSON.stringify({ workspaces: { app: { read_checkout: '/srv/app', test_merged: merged } } })).workspaces.app, { read_checkout: '/srv/app', test_merged: merged });
+  }
+  for (const merged of ['yes', 'true', 1, null]) {
+    invalid(JSON.stringify({ workspaces: { app: { read_checkout: '/srv/app', test_merged: merged } } }));
+  }
+  assert.throws(() => parseRegistry(JSON.stringify({ workspaces: { app: { read_checkout: '/srv/app', test_merged: 'yes' } } })), /workspaces\.app\.test_merged/);
+  const dir = join(temp, 'resolve-test-merged');
+  await saveRegistry({ workspaces: { on: { read_checkout: repo, test_merged: true }, off: { read_checkout: repo, test_merged: false }, unset: { read_checkout: repo } } }, dir);
+  assert.deepEqual(await resolveWorkspace('on', dir), { name: 'on', readCheckout: repo, workCheckout: repo, testMerged: true });
+  assert.deepEqual(await resolveWorkspace('off', dir), { name: 'off', readCheckout: repo, workCheckout: repo });
+  assert.deepEqual(await resolveWorkspace('unset', dir), { name: 'unset', readCheckout: repo, workCheckout: repo });
+  const edit = { read_checkout: '/srv/b', description: '', app: '', handoff: 'default', color: 'auto', digest: { track: false, my_work: false } } as const;
+  assert.deepEqual(editedEntry({ read_checkout: '/srv/a', test_merged: true }, edit), { read_checkout: '/srv/b', test_merged: true });
+});
+
 test('parseRegistry, resolveWorkspace and editedEntry (LR1-10): last_review_skill is an absolute path, a relative one or a non-string refused; lastReviewSkill when set; the Edit keeps it', async () => {
   assert.deepEqual(parseRegistry(JSON.stringify({ workspaces: { app: { read_checkout: '/srv/app', last_review_skill: '/srv/skills/review' } } })).workspaces.app, { read_checkout: '/srv/app', last_review_skill: '/srv/skills/review' });
   for (const skill of ['skills/review', './review', '', true, 1, null]) {

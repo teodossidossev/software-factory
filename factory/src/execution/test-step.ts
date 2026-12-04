@@ -2,12 +2,22 @@
 // sandbox built from the job's path denials, in the machine-wide test lane when SF_TEST_LANE is on,
 // registered as the job's running review, and its end under the lock (a pass goes on through the
 // caller's passed; a failure is a Tests Fix; the bound or a run that could not happen stops the job).
+// In a workspace with test_merged, once the target moved since the job's base, the run is on the
+// reviewed change merged into the target instead: the iteration's commit_tree as a commit on the
+// job's base (the tree and parent of the commit the factory will make), merged as the merge check
+// merges (src/merge-check.ts) in a temporary detached worktree at the target's commit
+// (<worktreeRoot>/<workspace>/.tests-merge-<ticket>-<random>), removed however the run ends and
+// before its end applies. A conflict or any other failure to build the merge runs on the worktree.
 import { DEFAULT_TEST_TIMEOUT_MS } from '../config.js';
+import { targetBranch } from '../continues.js';
 import { FactoryError } from '../errors.js';
+import { runGit } from '../git.js';
 import { type Job, now } from '../jobs.js';
+import { addCheckWorktree, type CheckWorktreeOptions, checkWorktreePath, GIT_TIMEOUT_MS, MERGE_IDENTITY, mergeHead, removeCheckWorktree, removeLeftovers } from '../merge-check.js';
+import { gitFailure } from '../mr.js';
 import type { Workspace } from '../registry.js';
 import { pathDenials } from '../sandbox-denials.js';
-import { failureText, inlineCommand, runTestCommand, TEST_FIX_ROUNDS, testsFixContent, TESTS_FAILED, type TestsRecord, type TestsResult, TESTS_UNAVAILABLE } from '../test-command.js';
+import { durationText, failureText, inlineCommand, type MergedInto, runTestCommand, TEST_FIX_ROUNDS, testsFixContent, TESTS_FAILED, type TestsMergeOutcome, type TestsRecord, type TestsResult, TESTS_UNAVAILABLE } from '../test-command.js';
 import { type TestLane, takeTestLane } from '../test-lane.js';
 import type { JobStorePort, LivePort, LockPort, RunnerPort, SettingsPort, StopPort } from './ports.js';
 import { TESTS_RUNNER, testsEvent } from './events.js';
@@ -40,9 +50,49 @@ function commandInMessage(command: string): string {
 }
 
 // The stop of a test run that could not happen (tests_unavailable): its reason first, on a line of
-// its own (the dashboard's sentence quotes the first line).
+// its own (the dashboard's sentence quotes the first line); a run on the merge says where it ran.
 function unavailableMessage(record: TestsRecord, iteration: number): string {
-  return `${record.reason ?? 'the command could not run'}.\nThe workspace's test command ${commandInMessage(record.command)} could not run on iteration ${iteration}. Fix it on this machine and run sf retry, or accept the iteration without tests (sf accept).`;
+  const merged = record.merged_into;
+  const where = merged === undefined ? '' : ` It ran on the change merged into ${merged.ref} (${merged.commit.slice(0, 12)}), in a new worktree: the command must install or link what it needs there.`;
+  return `${record.reason ?? 'the command could not run'}.\nThe workspace's test command ${commandInMessage(record.command)} could not run on iteration ${iteration}.${where} Fix it on this machine and run sf retry, or accept the iteration without tests (sf accept).`;
+}
+
+// The folder name of a run on the merge's worktree starts with this, then the ticket, "-" and 12 hex
+// digits (checkWorktreePath).
+const TESTS_MERGE_PREFIX = '.tests-merge-';
+
+// Where a run goes: on the merge (its worktree, removed at the run's end, and what the record says
+// of it), or on the job's worktree (cwd only); aborted when the run was cancelled during the merge;
+// left when the merge's worktree of a fallback could not be removed (why): no command runs then.
+type RunPlace =
+  | { kind: 'aborted' }
+  | { kind: 'left'; reason: string }
+  | { kind: 'run'; cwd: string; merge?: { options: CheckWorktreeOptions; path: string; into: MergedInto } };
+
+const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+// The result of a run that could not happen (unavailable): no exit, no output, the reason.
+function unavailableResult(command: string, run: string, reason: string): TestsResult {
+  const at = now();
+  return { aborted: false, record: { command, started_at: run, ended_at: at, duration_ms: Date.parse(at) - Date.parse(run), exit_code: null, timed_out: false, outcome: 'unavailable', reason, output: '', output_truncated: false } };
+}
+
+// The reviewed change as a commit in the checkout, under the workspace's Git lock: tree on parent,
+// the tree and the parent of the commit the factory will make (src/mr.ts); only its message and
+// identity (the merge check's) differ. Unsigned, without automatic gc or maintenance, bounded by the
+// merge check's Git bound and stopped by the run's cancellation; no ref points to it. Throws why it
+// could not.
+async function changeCommit(options: CheckWorktreeOptions, tree: string, parent: string, message: string): Promise<string> {
+  const args = ['-c', 'gc.auto=0', '-c', 'maintenance.auto=false', 'commit-tree', '--no-gpg-sign', tree, '-p', parent, '-m', message];
+  const made = await options.gitLocked(() => runGit(options.checkout, args, 1024 * 1024, GIT_TIMEOUT_MS, MERGE_IDENTITY, undefined, options.signal));
+  if (options.signal.aborted) {
+    throw new Error('the run was cancelled');
+  }
+  const commit = made.stdout.toString('utf8').trim();
+  if (made.code !== 0 || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/u.test(commit)) {
+    throw new Error(`the change could not be made a commit: ${made.code === null ? `git commit-tree did not finish within ${durationText(GIT_TIMEOUT_MS)}` : made.code !== 0 ? gitFailure(args, made) : 'git commit-tree named no commit'}`);
+  }
+  return commit;
 }
 
 // The stop at the bound of the Tests Fix rounds (tests_failed): the command and how it ended.
@@ -84,37 +134,134 @@ export class TestStep {
     this.#run(job, workspace, command, running, context).catch((error: unknown) => console.error(error));
   }
 
-  // The run itself: the sandbox built from the job's path denials (session job, as the
-  // Implementer's), the test lane when it is on, the tests_started event at its grant, the command,
-  // then its end under the lock, whatever fails.
+  // The run itself: where it runs (#place: the merge with the target, or the job's worktree), the
+  // sandbox built from the job's path denials for that folder (session job, as the Implementer's),
+  // the test lane when it is on, the tests_started event at its grant, the command, the merge's
+  // worktree removed, then its end under the lock, whatever fails.
   async #run(job: Job, workspace: Workspace, command: string, running: RunningReview, context: TestsContext): Promise<void> {
     const { locks, settings } = this.#ports;
+    const { signal } = running.controller;
     const run = now();
     let result: TestsResult;
     // An abort (stop() too) queues the run's end on the lock at once, so stop() waits for it.
     let ended: (value: TestsResult) => void = () => undefined;
     const end = new Promise<TestsResult>((resolve) => (ended = resolve));
     let queued: Promise<void> | undefined;
-    running.controller.signal.addEventListener('abort', () => (queued = locks.locked(async () => this.#tested(job, running, run, await end, context))), { once: true });
+    signal.addEventListener('abort', () => (queued = locks.locked(async () => this.#tested(job, running, run, await end, context))), { once: true });
+    let place: RunPlace | undefined;
+    // Whether the run got as far as the command (its record is runTestCommand's).
+    let reached = false;
     try {
-      const denials = await pathDenials({ session: 'job', workspace: job.workspace, checkout: workspace.workCheckout, worktree: job.worktree!, stateDir: settings.config.stateDir, worktreeRoot: settings.config.worktreeRoot });
-      result = await this.#inLane(job, command, run, denials.sandbox.denyRead, running.controller.signal);
+      place = await this.#place(job, workspace, run, signal);
+      if (place.kind === 'aborted') {
+        result = { aborted: true };
+      } else if (place.kind === 'left') {
+        // A worktree of the merge that may still be there: no command runs, the job stops.
+        result = unavailableResult(command, run, `${place.reason}; the test command did not run`);
+      } else {
+        const denials = await pathDenials({ session: 'job', workspace: job.workspace, checkout: workspace.workCheckout, worktree: place.cwd, stateDir: settings.config.stateDir, worktreeRoot: settings.config.worktreeRoot });
+        result = await this.#inLane(job, command, run, denials.sandbox.denyRead, place.cwd, signal);
+        reached = true;
+      }
     } catch (error) {
-      // The path denials could not be built (or an event written): no run without them.
-      const at = now();
-      const reason = `the sandbox could not be built: ${error instanceof FactoryError ? error.message : (error as Error).message}`.slice(0, 300);
-      result = { aborted: false, record: { command, started_at: run, ended_at: at, duration_ms: Date.parse(at) - Date.parse(run), exit_code: null, timed_out: false, outcome: 'unavailable', reason, output: '', output_truncated: false } };
+      // The path denials could not be built (or an event written, tests_merge included): no run
+      // without them.
+      result = unavailableResult(command, run, `the sandbox could not be built: ${error instanceof FactoryError ? error.message : (error as Error).message}`.slice(0, 300));
+    }
+    // The merge's worktree goes however the run ended, before its end applies (stop() and Abort
+    // wait for it); the record of a run whose command ran there says where it ran (one whose sandbox
+    // could not be built does not: its stop is not about the new worktree's dependencies). A
+    // worktree that cannot be removed, or whose removal cannot be verified, applies nothing of the
+    // run: it is unavailable with why (the job stops), its exit and output kept; an aborted run
+    // stays aborted (the removal logged it).
+    if (place?.kind === 'run' && place.merge !== undefined) {
+      const left = await removeCheckWorktree(place.merge.options, place.merge.path);
+      if (!result.aborted && left !== undefined) {
+        const { record } = result;
+        const ran = `${record.outcome}${record.reason !== undefined ? `: ${record.reason}` : ''}`;
+        result = { aborted: false, record: { ...record, outcome: 'unavailable', reason: `${left}; the run (${ran}) is not applied` } };
+      } else if (reached && !result.aborted) {
+        result = { aborted: false, record: { ...result.record, merged_into: place.merge.into } };
+      }
     }
     ended(result);
     await (queued ?? locks.locked(() => this.#tested(job, running, run, result, context)));
   }
 
+  // Where the run goes. On the merge when the workspace has test_merged (as the registry holds it
+  // now; one that cannot be read counts as without), the job builds on no other ticket, its target
+  // moved since its base and the iteration has a commit_tree: the leftovers of earlier runs on the
+  // merge removed, the change as a commit (#changeCommit), a detached worktree at the target's commit
+  // and the merge of that commit in it, as the merge check builds its own; then one tests_merge
+  // event. A conflict or any other failure to build it: the job's worktree, once the merge's is
+  // removed (left, with why, when that removal fails or cannot be verified). An abort during it:
+  // aborted, no event, its worktree removed. Otherwise: the job's worktree. Removes its worktree
+  // before it throws (only a failed tests_merge append throws; a failed removal joins its message).
+  async #place(job: Job, workspace: Workspace, run: string, signal: AbortSignal): Promise<RunPlace> {
+    const { settings, locks } = this.#ports;
+    const { workspace: name, ticket, iteration, base_commit: base, target_commit: target } = job;
+    const onWorktree: RunPlace = { kind: 'run', cwd: job.worktree! };
+    if (base === null || target === null || target === base || job.builds_on !== null) {
+      return onWorktree;
+    }
+    if ((await settings.resolve(name).catch(() => undefined))?.testMerged !== true) {
+      return onWorktree;
+    }
+    const tree = (await this.#store.jobs.readMeta(name, ticket, iteration).catch((error: unknown) => (console.error(error), undefined)))?.commit_tree;
+    if (tree === undefined) {
+      return onWorktree;
+    }
+    const ref = `origin/${targetBranch(job)}`;
+    const options: CheckWorktreeOptions = {
+      checkout: workspace.workCheckout, worktreeRoot: settings.config.worktreeRoot, workspace: name, ticket, signal, gitLocked: (work) => locks.gitLocked(name, work), prefix: TESTS_MERGE_PREFIX,
+    };
+    let path: string | undefined;
+    // Why the merge's worktree may still be there, or undefined once it is known to be gone.
+    const remove = async (): Promise<string | undefined> => (path === undefined ? undefined : removeCheckWorktree(options, path));
+    let outcome: TestsMergeOutcome;
+    let reason: string | undefined;
+    try {
+      const leftover = await removeLeftovers(options);
+      if (leftover !== undefined) {
+        throw new Error(`an earlier run on the merge left a worktree that could not be removed (${leftover})`);
+      }
+      const commit = await changeCommit(options, tree, base, `tests of ${ticket}, iteration ${iteration}`);
+      path = checkWorktreePath(options);
+      await addCheckWorktree(options, path, target).catch((error: unknown) => {
+        throw new Error(`the worktree could not be created: ${messageOf(error)}`);
+      });
+      const merged = await mergeHead(path, job.branch, commit, signal, GIT_TIMEOUT_MS);
+      outcome = merged === undefined ? 'merged' : merged.outcome === 'conflict' ? 'conflict' : 'failed';
+      reason = outcome === 'failed' ? merged?.failure : undefined;
+    } catch (error) {
+      outcome = 'failed';
+      reason = messageOf(error);
+    }
+    if (signal.aborted) {
+      // Nothing of an aborted run applies; a failed removal is logged by removeCheckWorktree.
+      await remove();
+      return { kind: 'aborted' };
+    }
+    try {
+      await this.#store.jobs.appendEvent(name, ticket, { ts: now(), iteration, type: 'tests_merge', run, ref, commit: target, outcome, ...(reason !== undefined ? { reason: reason.split('\n')[0]! } : {}) });
+    } catch (error) {
+      const left = await remove();
+      throw left === undefined ? error : new Error(`${messageOf(error)}; ${left}`);
+    }
+    if (outcome !== 'merged') {
+      const left = await remove();
+      return left === undefined ? onWorktree : { kind: 'left', reason: left };
+    }
+    return { kind: 'run', cwd: path!, merge: { options, path: path!, into: { ref, commit: target, base } } };
+  }
+
   // The command in the machine-wide test lane (src/test-lane.ts) when SF_TEST_LANE is on: a wait
   // says so (tests_waiting), an abort during it ends the run as aborted, and a lane that cannot be
   // taken lets the run go on without it (tests_lane_skipped); a failed tests_waiting append rejects.
-  // From the grant on (at once without the lane): the tests_started event, then the command, whose
-  // record and SF_TEST_TIMEOUT_MS start at the grant, and the lane let go however the run ends.
-  async #inLane(job: Job, command: string, run: string, hidden: readonly string[], signal: AbortSignal): Promise<TestsResult> {
+  // From the grant on (at once without the lane): the tests_started event, then the command in cwd
+  // (the merge's worktree or the job's), whose record and SF_TEST_TIMEOUT_MS start at the grant,
+  // and the lane let go however the run ends.
+  async #inLane(job: Job, command: string, run: string, hidden: readonly string[], cwd: string, signal: AbortSignal): Promise<TestsResult> {
     const { config } = this.#ports.settings;
     const { workspace: name, ticket, iteration } = job;
     let lane: TestLane | undefined;
@@ -149,7 +296,7 @@ export class TestStep {
     const granted = Date.now();
     try {
       await this.#store.jobs.appendEvent(name, ticket, { ts: new Date(granted).toISOString(), iteration, type: 'tests_started', run, command });
-      return await runTestCommand({ command, cwd: job.worktree!, hidden, timeoutMs: config.testTimeoutMs ?? DEFAULT_TEST_TIMEOUT_MS, since: granted, signal });
+      return await runTestCommand({ command, cwd, hidden, timeoutMs: config.testTimeoutMs ?? DEFAULT_TEST_TIMEOUT_MS, since: granted, signal });
     } finally {
       await lane?.release();
     }

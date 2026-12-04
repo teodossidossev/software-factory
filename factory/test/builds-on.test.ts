@@ -318,6 +318,36 @@ test('once the part it builds on is merged, Merged — archive moves a part wait
   }
 });
 
+test('MERGED-8: with test_merged, a part whose part one was merged before its MR preparation runs its tests on its worktree: no tests_merge event, a record without merged_into', TIMEOUT, async () => {
+  const p = await parts('builds-on-merged');
+  await saveRegistry({ workspaces: { app: { read_checkout: p.repo, work_checkout: p.repo, test_command: 'test -f part1.txt', test_merged: true } } }, p.env.config);
+  await script(p.env, [{ write: { 'README.md': 'hello part two\n' } }, { write: { '.software-factory/T-2.mr.md': mrText('feat(T-2): Part two') } }]);
+  const served = await serve(p.env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-2' });
+    await waitFor(served, 'T-2', 'awaiting_review', 1);
+    assert.equal((await p.jobs.read('app', 'T-2'))!.base_commit, p.first);
+    // T-1 is squash-merged on origin, pushed by its job with its merge request merged.
+    const merged = await squashOnOrigin(p, { 'part1.txt': 'part one\n' });
+    await setPartOne(p, 'pushed', p.first, { mr: { host: 'github', number: 1, url: 'https://github.com/acme/app/pull/1', state: 'merged' } });
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-2' });
+    await waitFor(served, 'T-2', 'ready_for_human_review', 1);
+    const job = (await p.jobs.read('app', 'T-2'))!;
+    assert.equal(job.builds_on_commit, null);
+    assert.equal(job.target_commit, merged);
+    // The base it had at the run (the rebase then moves base_commit to the target).
+    assert.notEqual(job.target_commit, p.first);
+    const events = (await readFile(p.jobs.eventsPath('app', 'T-2'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as { type?: string });
+    assert.deepEqual(events.filter((event) => event.type === 'tests_merge'), []);
+    assert.equal(events.filter((event) => event.type === 'tests_started').length, 1);
+    const record = JSON.parse(await readFile(join(p.jobs.dir('app', 'T-2'), 'tests-1.json'), 'utf8')) as Record<string, unknown>;
+    assert.equal(record.outcome, 'passed');
+    assert.equal(Object.hasOwn(record, 'merged_into'), false);
+  } finally {
+    await stop(served);
+  }
+});
+
 test('a conflict while moving takes the conflict turn', TIMEOUT, async () => {
   const p = await parts('builds-on-move-conflict');
   await script(p.env, [

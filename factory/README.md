@@ -3565,6 +3565,42 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
    and applies the outcome. Abort and the runner's `stop()` cancel it (its process group killed),
    and nothing of it is applied; a runner that ended mid-run is `mr_serve_restarted` as before
    (Retry runs the tests again). Pause stays refused in `preparing_mr`.
+   - **On the merge (`test_merged`)** (SF-349, `src/execution/test-step.ts`). In a workspace
+     whose registry entry has `test_merged: true` (read at the run; a registry that cannot be read
+     counts as without it), the run is on the reviewed change merged into its target when the
+     job's `target_commit` is set and differs from its `base_commit`, the job builds on no other
+     ticket (`builds_on` null: a part runs on its worktree, also once the ticket it builds on is
+     merged) and the iteration's meta has `commit_tree`. After a move the base is the target, so
+     the run stays on the worktree. The merge comes before the path denials and the test lane,
+     built as the merge check builds its own (`src/merge-check.ts`, each Git call bounded by its
+     Git bound and stopped by the run's cancellation): the leftovers of earlier runs on the merge
+     removed; the change as a commit in the checkout, under the workspace's Git lock (`git -c
+     gc.auto=0 -c maintenance.auto=false commit-tree --no-gpg-sign <commit_tree> -p <base_commit>`,
+     under the merge check's identity: the tree and the parent of the commit the factory will make,
+     no ref pointing to it); a detached worktree at `target_commit` with its submodules,
+     `<worktree root>/<workspace>/.tests-merge-<ticket>-<12 hex digits>`; the merge of that commit
+     in it (`git merge --no-ff --no-edit`, unsigned). The command then runs in that worktree, with
+     the path denials of a job session for it, the lane and the time limit of any run. The worktree
+     is removed however the run ends, an abort (during the lane's wait too) included, before the
+     run's end applies, so `stop()` and Abort wait for it. When it cannot be removed, or its removal
+     cannot be verified, nothing of the run applies: the record is `unavailable` with why (its exit
+     and output kept) and the job stops with `tests_unavailable`. A conflict, or any other failure
+     (the commit, the worktree, the merge, a leftover that cannot be removed), runs the command on
+     the job's worktree as without the key, once the merge's worktree is removed (when it cannot be,
+     no command runs and the job stops with `tests_unavailable`, saying why); the conflict turn after the MR text turn takes a conflict as
+     before. An abort during the merge is an aborted run. Each run that tries the merge writes one
+     `tests_merge` event before its `tests_waiting`, `tests_lane_skipped` and `tests_started`, with
+     the same `run`: `ref` (`origin/<target branch>`), `commit` (`target_commit`), `outcome`
+     (`merged`, `conflict` or `failed`) and, for `failed`, `reason` (the failure's first line); an
+     abort during the merge writes none. Its Stream line: "tests: on the change merged into <ref>
+     (<commit>)", "tests: the change does not merge cleanly into <ref> (<commit>); on the
+     worktree" or "tests: the merge with <ref> (<commit>) could not be built (<reason>); on the
+     worktree". The record of a run on the merge has `merged_into`; its Tests Fix says the run was
+     on the change merged into `<ref>` as it was at MR preparation and that the worktree is still on
+     the base, with the `git diff <base> <commit>` that shows what the target brought; its
+     `tests_unavailable` stop adds that it ran in a new worktree, so the command must install or
+     link what it needs there. The e2e step, the commit, the rebase and the conflict turn are as
+     without the key.
    - **Never outside a sandbox.** The command is Implementer-written code, so it runs as `sh -c
      <test_command>` in the worktree inside a bubblewrap sandbox the factory builds: `bwrap
      --die-with-parent --unshare-pid --unshare-net --ro-bind / / --dev /dev --proc /proc`, a fresh
@@ -3615,6 +3651,8 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
      iteration; a Retry overwrites it, an Accept rewrites it): `command`, `started_at`,
      `ended_at`, `duration_ms`, `exit_code`, `timed_out`, `outcome` (`passed`, `failed`, with a
      `reason` when it changed the agent configuration, `unavailable` with its `reason`, `accepted_failing` with `accepted_at` and `accepted_from`),
+     `merged_into` for a run on the merge (`test_merged`: `ref`, `commit` and `base`, the target's
+     ref and commit and the job's `base_commit`; absent for a run on the worktree),
      and stdout and stderr together (`output`, `output_truncated`): all of it, or past the bounds
      its first 8 KiB and its last 64 KiB in whole lines, with a line `[<n> bytes of the output
      left out]` between them, so what the command prints first (`check-code`'s warnings and
@@ -7124,7 +7162,11 @@ list` shows it when it is on, the dashboard's Edit keeps it; each create reads i
 anything else makes the file invalid) is the command the factory runs in a sandbox on the reviewed
 worktree before the job is ready (section MR preparation, the test step); without it nothing runs.
 Edit the file to set it (`sf workspace add` and the dashboard's form do not show it; the Edit keeps
-it); it is read at each preparation. The optional `e2e_command` (SF-326: as `test_command`) is the
+it); it is read at each preparation. The optional `test_merged` (SF-349: `true` or `false`, absent
+is `false`, any other value makes the file invalid): once the target has moved since the job's
+base, the test command runs on the reviewed change merged into the target, in a new worktree, so
+it must install or link its dependencies itself (section MR preparation, the test step, On the
+merge); edit the file to set it (the Edit keeps it); it is read at each run. The optional `e2e_command` (SF-326: as `test_command`) is the
 command the factory runs after the test command (without one, on its own), one run at a time on
 the machine, in the same sandbox (section MR preparation, the e2e step); without it nothing runs. The optional `e2e_ports`
 (1 to 8 distinct ports from 1024 to 65535, only with `e2e_command`; anything else makes the file
@@ -7153,7 +7195,7 @@ The optional `description`, `app` and `digest: {track, my_work}`, and the top-le
 settings, are the morning digest's (SF-103, section Morning digest); the optional top-level
 `explain: {on, language, model}` is the stop explanations' (SF-106, section Stop explanations). The Workspaces drawer's Edit
 changes an existing workspace's path, description, app, hand-over, colour, label and digest switches (the
-name stays; `work_checkout`, `rules_skip`, `guard`, `test_command`, `e2e_command`, `e2e_ports`, `last_review_skill`, `notify`, `auto_queue`, `auto_planner` and `issue_import` are kept): its body has every field, `""` removes the
+name stays; `work_checkout`, `rules_skip`, `guard`, `test_command`, `test_merged`, `e2e_command`, `e2e_ports`, `last_review_skill`, `notify`, `auto_queue`, `auto_planner` and `issue_import` are kept): its body has every field, `""` removes the
 description, the app and the label, `"default"` the handoff, `"auto"` the color, and a body without
 `label` keeps the label; the path is checked as Add checks it, and a path change while the workspace has a live job is `workspace_busy`.
 

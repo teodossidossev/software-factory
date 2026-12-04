@@ -13,7 +13,9 @@
 // user's other workspaces; absent: false) and an optional `product` (src/rules.ts processProblem:
 // the Implementer's MR text is refused as well when it tells how the change was made; set by
 // editing the file; absent: false) and an optional `test_command` (src/test-command.ts: the
-// factory runs it in a sandbox before a job is ready; absent: no run) and an optional `e2e_command`
+// factory runs it in a sandbox before a job is ready; absent: no run) with an optional `test_merged`
+// (src/execution/test-step.ts: true runs it on the change merged into the target once the target
+// moved since the job's base; set by editing the file; absent: false) and an optional `e2e_command`
 // (src/e2e-command.ts: run as the test command, after it, one run at a time on the machine; absent:
 // no e2e run) with an optional `e2e_ports` (1 to 8 distinct host ports from 1024 to 65535 the e2e
 // sandbox may reach; only with e2e_command; absent: none) and an optional `notify`
@@ -192,6 +194,7 @@ const registrySchema = z.strictObject({
       guard: z.boolean().optional(),
       product: z.boolean().optional(),
       test_command: testCommand.optional(),
+      test_merged: z.boolean().optional(),
       e2e_command: testCommand.optional(),
       e2e_ports: e2ePorts.optional(),
       auto_queue: z.boolean().optional(),
@@ -329,8 +332,8 @@ export async function setWorkspaceAutoPlanner(name: string, on: boolean, dir = c
 
 // What the Setup's Edit replaces; "" removes description, app and label, 'default' the handoff
 // key, 'auto' the color key, and digest with both false the digest key; an absent label keeps the
-// label. work_checkout, rules_skip, guard, product, test_command, e2e_command, e2e_ports, notify,
-// auto_queue, auto_planner, last_review_skill and issue_import stay as they are.
+// label. work_checkout, rules_skip, guard, product, test_command, test_merged, e2e_command,
+// e2e_ports, notify, auto_queue, auto_planner, last_review_skill and issue_import stay as they are.
 export interface WorkspaceEdit {
   read_checkout: string;
   description: string;
@@ -401,6 +404,9 @@ export interface Workspace {
   product?: boolean;
   // The workspace's test_command; absent: no test run before a job is ready.
   testCommand?: string;
+  // "test_merged": true in workspaces.json (MR preparation runs testCommand on the change merged
+  // into the target once the target moved since the job's base); absent otherwise.
+  testMerged?: boolean;
   // The workspace's e2e_command; absent: no e2e run before a job is ready.
   e2eCommand?: string;
   // The workspace's e2e_ports: the host ports its e2e sandbox reaches; absent: none.
@@ -488,6 +494,7 @@ export async function resolveWorkspace(name: string, dir = configDir()): Promise
       ...(entry.guard === true ? { guard: true } : {}),
       ...(entry.product === true ? { product: true } : {}),
       ...(entry.test_command !== undefined ? { testCommand: entry.test_command } : {}),
+      ...(entry.test_merged === true ? { testMerged: true } : {}),
       ...(entry.e2e_command !== undefined ? { e2eCommand: entry.e2e_command } : {}),
       ...(entry.e2e_ports !== undefined ? { e2ePorts: [...entry.e2e_ports] } : {}),
       ...(entry.auto_queue === true ? { autoQueue: true } : {}),

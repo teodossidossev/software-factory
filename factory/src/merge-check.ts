@@ -60,17 +60,18 @@ const OUTPUT_BYTES = 2048;
 // The conflicting paths a refusal names at most.
 const CONFLICT_PATHS = 10;
 
-// The bound of each Git call of the check (the fetches, the worktree and its submodules, the merge).
-const GIT_TIMEOUT_MS = 120_000;
+// The bound of each Git call of the check (the fetches, the worktree and its submodules, the merge),
+// and of the test step's run on the merge (src/execution/test-step.ts: its commit too).
+export const GIT_TIMEOUT_MS = 120_000;
 // The bound of each Git call of a worktree's clean-up (remove, prune, list).
 const CLEANUP_TIMEOUT_MS = 60_000;
 // The signal of the clean-up's Git calls: never aborted (a cancelled check still cleans up), given
 // so that runGit kills each one's whole process group at its timeout.
 const CLEANUP_SIGNAL = new AbortController().signal;
 
-// The merge commit's author and committer: it never leaves the check's worktree, and a checkout
-// without a Git identity still merges.
-const MERGE_IDENTITY: Record<string, string> = {
+// The merge commit's author and committer (and those of the test step's commit of the change, which
+// no ref points to): neither leaves the factory, and a checkout without a Git identity still merges.
+export const MERGE_IDENTITY: Record<string, string> = {
   GIT_AUTHOR_NAME: 'Software Factory', GIT_AUTHOR_EMAIL: 'merge-check@software-factory.invalid',
   GIT_COMMITTER_NAME: 'Software Factory', GIT_COMMITTER_EMAIL: 'merge-check@software-factory.invalid',
 };
@@ -78,6 +79,20 @@ const MERGE_IDENTITY: Record<string, string> = {
 // The merge itself: no automatic gc or maintenance, which would start Git processes that outlive the
 // check; unsigned, without a signature check, whatever the user's config says.
 const MERGE_ARGS: readonly string[] = ['-c', 'gc.auto=0', '-c', 'maintenance.auto=false', 'merge', '--no-ff', '--no-edit', '--no-gpg-sign', '--no-verify-signatures'];
+
+// What the helpers of a temporary worktree use (the merge check's, and the test step's run on the
+// merge, src/execution/test-step.ts): the check's options they read, and prefix, the start of the
+// folder's name (MERGE_CHECK_PREFIX for the merge check), followed by the ticket, "-" and RANDOM_HEX.
+export type CheckWorktreeOptions = Pick<MergeCheckOptions, 'checkout' | 'worktreeRoot' | 'workspace' | 'ticket' | 'signal' | 'gitLocked' | 'gitTimeoutMs'> & { prefix: string };
+
+// The folder of a new temporary worktree: <worktreeRoot>/<workspace>/<prefix><ticket>-<RANDOM_HEX>.
+export function checkWorktreePath(options: CheckWorktreeOptions): string {
+  return join(options.worktreeRoot, options.workspace, `${options.prefix}${options.ticket}-${randomBytes(RANDOM_BYTES).toString('hex')}`);
+}
+
+// What a log line calls the user of a temporary worktree: its prefix without the dots and dashes at
+// its ends, in words ("merge check").
+const userOf = (options: CheckWorktreeOptions): string => options.prefix.replace(/^\.+|-+$/gu, '').replaceAll('-', ' ');
 
 // One run of the check: the base's commit it merged into, the MR branch's head it merged, how it
 // ended, how long it took, and why it did not pass (failed, conflict, timed_out).
@@ -188,14 +203,19 @@ async function fetchTips(options: MergeCheckOptions): Promise<Tips> {
 }
 
 // Merges head into the worktree's detached base: undefined when it merged, else a conflict with the
-// paths, or a failure of Git itself.
-async function mergeHead(path: string, branch: string, head: string, signal: AbortSignal, timeoutMs: number): Promise<Pick<MergeCheckRun, 'outcome' | 'failure'> | undefined> {
+// paths, a failure of Git itself, or aborted when the signal cancelled the listing of the paths.
+// Each Git call is bounded by timeoutMs and stopped by signal.
+export async function mergeHead(path: string, branch: string, head: string, signal: AbortSignal, timeoutMs: number): Promise<Pick<MergeCheckRun, 'outcome' | 'failure'> | undefined> {
   const args = [...MERGE_ARGS, head];
   const merged = await runGit(path, args, 1024 * 1024, timeoutMs, MERGE_IDENTITY, undefined, signal);
   if (merged.code === 0) {
     return undefined;
   }
-  const unmerged = merged.code === null ? undefined : await runGit(path, ['diff', '--name-only', '--diff-filter=U', '-z']);
+  // The conflicting paths, under the same bound and cancellation as the merge.
+  const unmerged = merged.code === null ? undefined : await runGit(path, ['diff', '--name-only', '--diff-filter=U', '-z'], 1024 * 1024, timeoutMs, {}, undefined, signal);
+  if (signal.aborted) {
+    return { outcome: 'aborted' };
+  }
   const paths = unmerged?.code === 0 ? unmerged.stdout.toString('utf8').split('\0').filter((entry) => entry !== '') : [];
   if (paths.length > 0) {
     const named = paths.slice(0, CONFLICT_PATHS).join(', ');
@@ -219,7 +239,7 @@ function runEnding(record: TestsRecord): Pick<MergeCheckRun, 'outcome' | 'failur
 const present = (path: string): Promise<boolean> => lstat(path).then(() => true, (error: NodeJS.ErrnoException) => error.code !== 'ENOENT');
 
 // A clean-up Git call on the checkout, under the workspace's Git lock: its failure, or undefined.
-async function cleanupGit(options: MergeCheckOptions, args: string[]): Promise<{ failure?: string; stdout: string }> {
+async function cleanupGit(options: CheckWorktreeOptions, args: string[]): Promise<{ failure?: string; stdout: string }> {
   try {
     const result = await options.gitLocked(() => runGit(options.checkout, args, 4 * 1024 * 1024, CLEANUP_TIMEOUT_MS, {}, undefined, CLEANUP_SIGNAL));
     if (result.code !== 0 || result.truncated) {
@@ -232,7 +252,7 @@ async function cleanupGit(options: MergeCheckOptions, args: string[]): Promise<{
 }
 
 // The worktrees the checkout has registered, by path; the failure when Git cannot list them.
-async function listedWorktrees(options: MergeCheckOptions): Promise<{ failure?: string; paths: string[] }> {
+async function listedWorktrees(options: CheckWorktreeOptions): Promise<{ failure?: string; paths: string[] }> {
   const listed = await cleanupGit(options, ['worktree', 'list', '--porcelain', '-z']);
   if (listed.failure !== undefined) {
     return { failure: `the checkout's worktrees could not be listed: ${listed.failure}`, paths: [] };
@@ -245,7 +265,7 @@ async function listedWorktrees(options: MergeCheckOptions): Promise<{ failure?: 
 // folder is gone and the checkout lists no such worktree. Returns why it may still be there (on
 // disk, registered, or not known because a step or the check itself failed), or undefined once it is
 // known to be gone. Never throws.
-async function removeCheckWorktree(options: MergeCheckOptions, path: string): Promise<string | undefined> {
+export async function removeCheckWorktree(options: CheckWorktreeOptions, path: string): Promise<string | undefined> {
   const problems: string[] = [];
   await rm(path, { recursive: true, force: true }).catch((error: unknown) => problems.push(messageOf(error)));
   if (await present(path)) {
@@ -269,17 +289,18 @@ async function removeCheckWorktree(options: MergeCheckOptions, path: string): Pr
     return undefined;
   }
   const failure = `the check's worktree ${path} could not be removed${problems.length > 0 ? `: ${problems.join('; ')}` : ''}`.slice(0, 500);
-  console.error(`merge check of ${options.workspace}/${options.ticket}: ${failure}`);
+  console.error(`${userOf(options)} of ${options.workspace}/${options.ticket}: ${failure}`);
   return failure;
 }
 
-// Removes the worktrees of the ticket's checks that an sf serve stopped mid-check left behind, on
-// disk or only registered. Only one check of a job runs at a time, so any found is a leftover.
+// Removes the worktrees of the ticket's checks (their folders start with options.prefix) that an
+// sf serve stopped mid-check left behind, on disk or only registered. Only one check of a job runs
+// at a time, so any found is a leftover.
 // Returns why one may still be there (or the folder or the checkout's worktrees could not be read),
 // or undefined.
-async function removeLeftovers(options: MergeCheckOptions): Promise<string | undefined> {
+export async function removeLeftovers(options: CheckWorktreeOptions): Promise<string | undefined> {
   const folder = join(options.worktreeRoot, options.workspace);
-  const start = `${MERGE_CHECK_PREFIX}${options.ticket}-`;
+  const start = `${options.prefix}${options.ticket}-`;
   const ours = (name: string): boolean => name.startsWith(start) && RANDOM_HEX.test(name.slice(start.length));
   let names: string[];
   try {
@@ -307,7 +328,7 @@ async function removeLeftovers(options: MergeCheckOptions): Promise<string | und
 // Creates the check's detached worktree at commit, with its submodules, under the workspace's Git
 // lock; the check's cancellation and the Git timeout stop each call with all it started (the
 // checkout's filters, the submodules' fetch). Throws why it could not.
-async function addCheckWorktree(options: MergeCheckOptions, path: string, commit: string): Promise<void> {
+export async function addCheckWorktree(options: CheckWorktreeOptions, path: string, commit: string): Promise<void> {
   const limit = options.gitTimeoutMs ?? GIT_TIMEOUT_MS;
   const step = async (cwd: string, args: string[]): Promise<void> => {
     const result = await runGit(cwd, args, 1024 * 1024, limit, {}, undefined, options.signal);
@@ -329,10 +350,10 @@ async function addCheckWorktree(options: MergeCheckOptions, path: string, commit
 // One run: a detached worktree at the base's commit, the merge of the head, the test command in the
 // sandbox; the worktree removed however it ends. A worktree that cannot be removed fails a run that
 // passed; a cancelled one stays aborted.
-async function checkOnce(options: MergeCheckOptions, tips: Tips, hold: LaneHold): Promise<MergeCheckRun> {
+async function checkOnce(options: MergeCheckOptions & CheckWorktreeOptions, tips: Tips, hold: LaneHold): Promise<MergeCheckRun> {
   const clock = options.now ?? Date.now;
   const started = clock();
-  const path = join(options.worktreeRoot, options.workspace, `${MERGE_CHECK_PREFIX}${options.ticket}-${randomBytes(RANDOM_BYTES).toString('hex')}`);
+  const path = checkWorktreePath(options);
   let ending: Pick<MergeCheckRun, 'outcome' | 'failure'>;
   try {
     ending = await runIn(options, tips, path, hold);
@@ -376,7 +397,7 @@ async function enterLane(options: MergeCheckOptions, hold: LaneHold): Promise<bo
 }
 
 // The steps of a run in its worktree at path, until one does not pass or the check is cancelled.
-async function runIn(options: MergeCheckOptions, tips: Tips, path: string, hold: LaneHold): Promise<Pick<MergeCheckRun, 'outcome' | 'failure'>> {
+async function runIn(options: MergeCheckOptions & CheckWorktreeOptions, tips: Tips, path: string, hold: LaneHold): Promise<Pick<MergeCheckRun, 'outcome' | 'failure'>> {
   const { signal } = options;
   if (signal.aborted) {
     return { outcome: 'aborted' };
@@ -428,14 +449,16 @@ export async function checkMerge(options: MergeCheckOptions): Promise<MergeCheck
     outcome, base_commit: runs.at(-1)?.base_commit ?? null, duration_ms: clock() - started, runs, ...(refusal !== undefined ? { refusal } : {}),
   });
   const hold: LaneHold = {};
+  // The check's own temporary worktrees: .merge-check-<ticket>-<random>.
+  const own = { ...options, prefix: MERGE_CHECK_PREFIX };
   try {
-    const leftover = await removeLeftovers(options);
+    const leftover = await removeLeftovers(own);
     if (leftover !== undefined) {
       return done('failed', new FactoryError(MERGE_CHECK_FAILED, `An earlier merge check of ${options.ticket} left a worktree that could not be removed (${leftover}); nothing was merged.`));
     }
     let tips = await fetchTips(options);
     for (let round = 1; ; round += 1) {
-      const run = await checkOnce(options, tips, hold);
+      const run = await checkOnce(own, tips, hold);
       runs.push(run);
       if (run.outcome !== 'passed') {
         return done(run.outcome, refusalOf(run, options.base));

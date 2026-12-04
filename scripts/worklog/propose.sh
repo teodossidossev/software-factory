@@ -4,10 +4,12 @@
 #
 # It reads the rules file worklog-rules.md of the factory's config dir (SF_CONFIG_DIR, else
 # ${XDG_CONFIG_HOME:-~/.config}/software-factory), runs activity.mjs for the day, then
-# `claude -p --output-format json` with prompts/propose.md, the day, the rules and the activity,
-# and validates the model's answer before printing it. claude loads no settings source and runs
-# in dontAsk mode with only the calendar's list tool, the Jira search and read tools, Read, Grep
-# and Glob allowed. It writes nothing. On any failure it exits non-zero with one line on stderr
+# `claude -p --output-format stream-json` with prompts/propose.md, the day, the rules and the
+# activity, checks that the Atlassian server and the calendar's server are connected, and
+# validates the model's answer before printing it. claude loads no settings source (the Atlassian
+# server `atlassian` is passed with --mcp-config) and runs in dontAsk mode with only the
+# calendar's list tool, the Jira search and read tools, Read, Grep and Glob allowed. It writes
+# nothing. On any failure it exits non-zero with one line on stderr
 # saying what is missing and how to fix it. The work is done by runScript of activity.mjs.
 set -euo pipefail
 

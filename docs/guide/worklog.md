@@ -34,6 +34,8 @@ calendar's list tool, the Atlassian server's `searchJiraIssuesUsingJql` and `exe
 
 When it fails (no rules file, `claude` missing, an answer that is not valid JSON), it exits
 non-zero with one line saying what is missing and how to fix it; the Worklog page shows that line.
+It also fails before using any answer when its session has the Atlassian server or the calendar's
+server not connected; the line names the server.
 
 ## What to connect first
 
@@ -41,12 +43,11 @@ On the machine where the factory runs:
 
 1. **Node.js 20 or later** and **Claude Code** (`claude`), signed in. The factory already needs
    both.
-2. **The Atlassian MCP server** in Claude Code, authenticated. Add it for your user, not for one
-   folder, because the proposal runs `claude` in the factory's config directory:
-   `claude mcp add --scope user --transport sse atlassian https://mcp.atlassian.com/v1/sse` (or
-   use claude.ai's Atlassian connector). Then run `/mcp` in an interactive `claude` session and
-   sign in to your Atlassian site. Its server name (here `atlassian`) is what the rules' front
-   matter calls `atlassian_server`.
+2. **The Atlassian MCP server** in Claude Code, signed in. The proposal and Approve pass it to
+   their sessions themselves, as the server `atlassian` at `https://mcp.atlassian.com/v2/mcp`,
+   and use your sign-in to it. Add it under that name and URL,
+   `claude mcp add --scope user --transport http atlassian https://mcp.atlassian.com/v2/mcp`.
+   Then run `/mcp` in an interactive `claude` session and sign in to your Atlassian site.
 3. **A calendar connector** in Claude Code, for example Google Calendar from claude.ai's
    connectors. Its list tool (for Google Calendar from claude.ai,
    `mcp__claude_ai_Google_Calendar__list_events`) is what the front matter calls `calendar_tool`.
@@ -137,7 +138,7 @@ optional; it names your connectors, because their tool names depend on how you c
 
 | Key | Meaning | Default | Allowed values | Example |
 | --- | --- | --- | --- | --- |
-| `atlassian_server` | The name of your Atlassian MCP server in Claude Code: the tools are `mcp__<atlassian_server>__…` | `atlassian` | letters, digits, `_` and `-` | `atlassian_server: atlassian` |
+| `atlassian_server` | The name of the Atlassian MCP server the proposal uses: the tools are `mcp__<atlassian_server>__…`. The default, `atlassian`, is passed to the session by the script; another name must be a claude.ai connector's, such as `claude_ai_Atlassian`, because the session loads none of your own MCP servers. | `atlassian` | letters, digits, `_` and `-` | `atlassian_server: atlassian` |
 | `calendar_tool` | The full name of your calendar's list tool | `mcp__claude_ai_Google_Calendar__list_events` | `mcp__<server>__<tool>`: any server (letters, digits, `_` and `-`), and a `<tool>` from this fixed list of calendar tools that only read, because it is allowed in a session that writes nothing: `list_events`, `search_events`, `get_event`, `list_calendars`, `listEvents`, `searchEvents`, `getEvent`, `listCalendars`, `list_gcal_events`, `fetch_gcal_event`, `list_gcal_calendars`, `gcal_list_events`, `gcal_get_event`, `gcal_list_calendars`. Any other tool name is refused. | `calendar_tool: mcp__claude_ai_Google_Calendar__list_events` |
 | `projects` | The Jira project prefixes that count as tickets in your activity | every key such as `ABC-12`, except `UTF`, `SHA`, `ISO`, `RFC`, `CVE`, `GHSA`, `TLS`, `HTTP`, `ES` and `ECMA` | a list of prefixes, each an upper-case letter and up to 19 of `A-Z`, `0-9`, `_` | `projects: [ABC, XYZ]` |
 

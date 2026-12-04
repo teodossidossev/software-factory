@@ -137,6 +137,15 @@ test('jobs: ok when every running job has its runner; down naming a job whose te
   const hung = await checkJobs(options());
   assert.equal(hung.status, 'down');
   assert.equal(hung.detail, 'app/T-1: its test run has run 7 h (limit 30 min)');
+  // SF-348: a run counts from its tests_started's ts, the test lane's grant (T-1's has none: its
+  // run). T-8 started 7 hours ago and got the lane 20 minutes ago; T-9 got it 7 hours ago.
+  await writeFile(events('T-8'), line({ ts: iso(NOW - 20 * MIN), type: 'tests_started', run: iso(NOW - 7 * 60 * MIN) }));
+  await writeFile(events('T-9'), line({ ts: iso(NOW - 7 * 60 * MIN), type: 'tests_started', run: iso(NOW - 7 * 60 * MIN) }));
+  alive.add('T-8').add('T-9');
+  const before = jobs;
+  jobs = [job('T-8', 'preparing_mr', NOW - 7 * 60 * MIN), job('T-9', 'preparing_mr', NOW - 7 * 60 * MIN)];
+  assert.deepEqual(await checkJobs(options()), { status: 'down', detail: 'app/T-9: its test run has run 7 h (limit 30 min)' });
+  jobs = before;
   jobs = jobs.filter((one) => one.ticket !== 'T-1');
   assert.deepEqual(await checkJobs(options()), { status: 'ok', detail: '3 running, each with its runner' });
   alive.delete('T-4');

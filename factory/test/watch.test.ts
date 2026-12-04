@@ -183,3 +183,23 @@ test('the e2e step\'s events (SF-326): the wait with its holder, the start with 
   assert.deepEqual(formatEvent(ended({ outcome: 'accepted_failing', failed_tests: 2 })), ['10:11:12 [2] e2e: accepted by the user without passing (exit 1)']);
   assert.deepEqual(formatEvent(ended({ outcome: 'accepted_failing', exit_code: null, duration_ms: 25_200_000 })), ['10:11:12 [2] e2e: accepted by the user without passing (killed after 7 h)']);
 });
+
+test('the test lane\'s events (SF-348): a test step\'s and a merge check\'s wait with its holder, and their runs without the lane with the reason, each on one line', () => {
+  const run = '2026-12-04T09:00:00.000Z';
+  const holder = 'app/T-2 merge check (pid 4321) since 2026-12-04T09:12:00.000Z';
+  const reason = 'the test lane could not be taken: flock exited with 1 on <state dir>/test-lane-merge-check.lock';
+  assert.deepEqual(describeEvent(JSON.stringify({ ts: TS, iteration: 2, type: 'tests_waiting', run, holder })), {
+    ts: TS, iteration: 2, type: 'tests_waiting', lines: [`10:11:12 [2] tests: waits for the test lane, held by ${holder}`],
+  });
+  assert.deepEqual(formatEvent(JSON.stringify({ ts: TS, iteration: 3, type: 'merge_check_waiting', holder: 'coordinator script' })), ['10:11:12 [3] merge check: waits for the test lane, held by coordinator script']);
+  assert.deepEqual(formatEvent(JSON.stringify({ ts: TS, iteration: 2, type: 'tests_lane_skipped', run, reason })), [`10:11:12 [2] tests: runs without the test lane: ${reason}`]);
+  assert.deepEqual(formatEvent(JSON.stringify({ ts: TS, iteration: 3, type: 'merge_check_lane_skipped', reason })), [`10:11:12 [3] merge check: runs without the test lane: ${reason}`]);
+  // A holder or a reason with a line break prints on one line.
+  const [waits] = formatEvent(JSON.stringify({ ts: TS, iteration: 2, type: 'tests_waiting', run, holder: 'a script\nwith two lines' }));
+  const [skips] = formatEvent(JSON.stringify({ ts: TS, iteration: 3, type: 'merge_check_lane_skipped', reason: 'flock failed:\nno such file' }));
+  for (const line of [waits!, skips!]) {
+    assert.ok(!line.includes('\n'), line);
+  }
+  assert.match(waits!, /^10:11:12 \[2\] tests: waits for the test lane, held by a script.+with two lines$/u);
+  assert.match(skips!, /^10:11:12 \[3\] merge check: runs without the test lane: flock failed:.+no such file$/u);
+});

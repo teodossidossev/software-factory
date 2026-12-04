@@ -6,15 +6,18 @@
 // again; a check answers while a slow run is under way, and Abort during the run leaves no process; a
 // timeout is a failure, also in the real bubblewrap under the job's path denials (SF-152); a
 // workspace without the key prepares today's MR text; with the key both reviewers are told that the
-// factory runs the whole suite (SF-346), without it neither is. The rest of the real sandbox is
-// test/test-command.test.ts's.
+// factory runs the whole suite (SF-346), without it neither is. With SF_TEST_LANE on (SF-348) a run
+// waits for the machine-wide test lane held outside, and its limit counts from the grant; Abort
+// during the wait takes nothing; a flock that fails lets the run go on without the lane; off, the
+// run starts at once. The rest of the real sandbox is test/test-command.test.ts's.
 import assert from 'node:assert/strict';
-import { readdir, readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { type ChildProcess, execFileSync, spawn, spawnSync } from 'node:child_process';
+import { chmod, mkdir, readdir, readFile, readlink, writeFile } from 'node:fs/promises';
+import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
 import { saveRegistry } from '../src/registry.js';
 import { CLAUDE_CLEAN, GATE_CLEAN, gateEnv } from './support/gate.js';
-import { BWRAP_CANNOT_START, bubblewrapStarts, bwrapLog, call, codexLog, codexScript, type Env, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, waitFor } from './support/harness.js';
+import { BWRAP_CANNOT_START, bubblewrapStarts, bwrapLog, call, codexLog, codexScript, type Env, fakeBwrapBin, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, waitFor } from './support/harness.js';
 
 const TITLE = 'feat(T-1): Change the README';
 
@@ -311,5 +314,170 @@ test('with a test command the Claude review\'s and the Codex gate\'s prompts eac
   for (const prompt of await reviewerPrompts('tests-reviewers-none', undefined)) {
     assert.ok(prompt.split('\n').includes(CLAIMS_LINE), prompt);
     assert.ok(!prompt.includes(SUITE_REVIEW_LINE), prompt);
+  }
+});
+
+// SF-348: the machine-wide test lane (src/test-lane.ts), on in these cases only; each skips where
+// flock --no-fork is not supported (util-linux before 2.38).
+const LANE_SKIP = spawnSync('flock', ['--no-fork', '--nonblock', '/dev/null', 'true']).status === 0 ? false : 'flock --no-fork is not supported (util-linux before 2.38)';
+const laneFile = (env: Env): string => join(env.state, 'test-lane.lock');
+const markFile = (env: Env): string => join(env.state, 'test-lane-merge-check.lock');
+const ofType = async (env: Env, type: string): Promise<Array<Record<string, any>>> => (await events(env)).filter((event) => event.type === type);
+
+// Holds the test lane as the coordinator's scripts do (`flock <file> <cmd>`), with "coordinator
+// script" as its holder line, until release ends it.
+async function holdLane(file: string): Promise<{ child: ChildProcess; release: () => Promise<void> }> {
+  const child = spawn('flock', [file, '/bin/sh', '-c', `printf 'coordinator script\\n' > "$0"; echo held; exec cat >/dev/null`, file], { stdio: ['pipe', 'pipe', 'inherit'] });
+  await new Promise<void>((resolve, reject) => {
+    child.stdout!.once('data', () => resolve());
+    child.once('error', reject);
+  });
+  const exited = new Promise<void>((resolve) => child.once('close', () => resolve()));
+  return { child, release: async () => {
+    child.stdin!.end();
+    await exited;
+  } };
+}
+
+// Whether something holds the file's flock lock now.
+function laneHeld(file: string): boolean {
+  try {
+    execFileSync('flock', ['--nonblock', file, 'true']);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+// The pids, but the holder's own (its flock and that one's child), that have the lane or the mark
+// open or name one in their argv.
+async function laneProcesses(env: Env, holder: number): Promise<number[]> {
+  const files = [laneFile(env), markFile(env)];
+  const pids: number[] = [];
+  for (const name of await readdir('/proc')) {
+    if (!/^\d+$/.test(name) || Number(name) === holder) {
+      continue;
+    }
+    const stat = await readFile(`/proc/${name}/stat`, 'utf8').catch(() => '');
+    if (Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]) === holder) {
+      continue;
+    }
+    const argv = (await readFile(`/proc/${name}/cmdline`, 'utf8').catch(() => '')).split('\0');
+    const fds = await readdir(`/proc/${name}/fd`).catch(() => [] as string[]);
+    const open = await Promise.all(fds.map((fd) => readlink(`/proc/${name}/fd/${fd}`).catch(() => '')));
+    if ([...argv, ...open].some((entry) => files.includes(entry))) {
+      pids.push(Number(name));
+    }
+  }
+  return pids;
+}
+
+// A workspace whose test command passes, a job that reaches Clean once, and the lane held outside.
+async function laneEnv(name: string, extra: Record<string, string>): Promise<{ env: Env; held: Awaited<ReturnType<typeof holdLane>> }> {
+  const { env } = await testsEnv(name, 'exit 0', extra);
+  await script(env, [{ write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { '.software-factory/T-1.mr.md': mrText() }, text: 'prepared' }]);
+  await mkdir(env.state, { recursive: true });
+  return { env, held: await holdLane(laneFile(env)) };
+}
+
+test('LANE-1: a run waits for the test lane held outside, says so once, and runs when it is let go; the wait does not count toward SF_TEST_TIMEOUT_MS', { skip: LANE_SKIP }, async () => {
+  const { env, held } = await laneEnv('tests-lane-wait', { SF_TEST_LANE: 'on', SF_TEST_TIMEOUT_MS: '2000' });
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'awaiting_review', 1);
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
+    await until(async () => (await ofType(env, 'tests_waiting').catch(() => [])).length > 0, 'the tests_waiting event');
+    const [waiting] = await ofType(env, 'tests_waiting');
+    assert.deepEqual([waiting!.holder, waiting!.iteration, typeof waiting!.run], ['coordinator script', 1, 'string']);
+    // While held, past the limit: no run, the job still preparing.
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+    assert.deepEqual(await ofType(env, 'tests_started'), []);
+    assert.equal((await jobJson(env)).state, 'preparing_mr');
+    await held.release();
+    await waitFor(served, 'T-1', 'ready_for_human_review', 1);
+    const [started] = await ofType(env, 'tests_started');
+    const [ended] = await ofType(env, 'tests');
+    assert.deepEqual([started!.run, ended!.run], [waiting!.run, waiting!.run]);
+    const record = await testsRecord(env, 1);
+    assert.deepEqual([record.outcome, record.timed_out], ['passed', false]);
+    assert.equal(record.started_at, started!.ts);
+    assert.equal((await ofType(env, 'tests_waiting')).length, 1);
+    assert.equal(laneHeld(laneFile(env)), false);
+  } finally {
+    await held.release();
+    await stop(served);
+  }
+});
+
+test('LANE-2: Abort while the job waits for the test lane: aborted, no tests_started, no tests event, no record, and the lane still with its holder', { skip: LANE_SKIP }, async () => {
+  const { env, held } = await laneEnv('tests-lane-abort', { SF_TEST_LANE: 'on' });
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'awaiting_review', 1);
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
+    await until(async () => (await ofType(env, 'tests_waiting').catch(() => [])).length > 0, 'the tests_waiting event');
+    const aborted = await runCli(env, ['abort', 'app', 'T-1']);
+    assert.equal(aborted.code, 0, aborted.stdout + aborted.stderr);
+    await until(async () => (await jobJson(env)).state === 'aborted', 'the abort');
+    // Past a poll of the lane: the aborted wait takes nothing.
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    assert.deepEqual(await ofType(env, 'tests_started'), []);
+    assert.deepEqual(await ofType(env, 'tests'), []);
+    await assert.rejects(readFile(join(jobDir(env), 'tests-1.json')), { code: 'ENOENT' });
+    assert.equal(laneHeld(laneFile(env)), true);
+    assert.equal(await readFile(laneFile(env), 'utf8'), 'coordinator script\n');
+    assert.equal(held.child.exitCode, null);
+    await until(async () => (await laneProcesses(env, held.child.pid!)).length === 0, 'no flock process of the job', 5000);
+  } finally {
+    await held.release();
+    await stop(served);
+  }
+});
+
+test('LANE-3: a flock that fails lets the run go on without the test lane: one tests_lane_skipped event with the reason, no tests_waiting, and the run passes', { skip: LANE_SKIP }, async () => {
+  const extra: Record<string, string> = { SF_TEST_LANE: 'on' };
+  const { env } = await testsEnv('tests-lane-skip', 'exit 0', extra);
+  await script(env, [{ write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { '.software-factory/T-1.mr.md': mrText() }, text: 'prepared' }]);
+  const flockBin = join(env.home, '..', 'flock-bin');
+  await mkdir(flockBin, { recursive: true });
+  await writeFile(join(flockBin, 'flock'), '#!/bin/sh\nexit 1\n');
+  await chmod(join(flockBin, 'flock'), 0o755);
+  // extra comes last in processEnv and replaces its whole PATH: the fake flock first, then the
+  // fake bubblewrap and the system's.
+  extra.PATH = [flockBin, fakeBwrapBin, process.env.PATH ?? ''].join(delimiter);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'awaiting_review', 1);
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'ready_for_human_review', 1);
+    assert.equal((await testsRecord(env, 1)).outcome, 'passed');
+    const skipped = await ofType(env, 'tests_lane_skipped');
+    assert.equal(skipped.length, 1, JSON.stringify(skipped));
+    assert.equal(skipped[0]!.reason, 'the test lane could not be taken: flock exited with 1 on <state dir>/test-lane-merge-check.lock');
+    const [started] = await ofType(env, 'tests_started');
+    assert.equal(skipped[0]!.run, started!.run);
+    assert.deepEqual(await ofType(env, 'tests_waiting'), []);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('LANE-4: with SF_TEST_LANE=off a run starts at once while the lane is held outside, and passes', { skip: LANE_SKIP }, async () => {
+  const { env, held } = await laneEnv('tests-lane-off', { SF_TEST_LANE: 'off' });
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'awaiting_review', 1);
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'ready_for_human_review', 1);
+    assert.equal((await testsRecord(env, 1)).outcome, 'passed');
+    assert.deepEqual(await ofType(env, 'tests_waiting'), []);
+    assert.equal(laneHeld(laneFile(env)), true);
+  } finally {
+    await held.release();
+    await stop(served);
   }
 });

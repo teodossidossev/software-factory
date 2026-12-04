@@ -87,6 +87,16 @@ export interface TestsRecord {
 // changed, the first watched path it changed, if any).
 export type TestsResult = { aborted: false; record: TestsRecord } | { aborted: true; changed?: string };
 
+// The test step's events of a job (run: the step's start, which all the run's events share):
+// waiting for the test lane (holder: its holder), running without it (reason: why it could not be
+// taken), the run started (at the lane's grant), and how it ended or the user's Accept of it
+// (accepted_failing), with the last lines of its output (tail).
+export type TestsEvent =
+  | { type: 'tests_waiting'; run: string; holder: string }
+  | { type: 'tests_lane_skipped'; run: string; reason: string }
+  | { type: 'tests_started'; run: string; command: string }
+  | { type: 'tests'; run: string; command: string; outcome: TestsOutcome; exit_code: number | null; timed_out: boolean; duration_ms: number; reason?: string; tail: string; tail_truncated?: true };
+
 // A hidden path as the sandbox mounts it: an empty read-only directory, or /dev/null for a file.
 export interface HiddenMount {
   path: string;

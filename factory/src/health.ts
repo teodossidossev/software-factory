@@ -230,24 +230,25 @@ async function tailLines(path: string, bytes: number): Promise<string[]> {
   }
 }
 
-// The start of the job's test run that has not ended, from the end of its events.jsonl: the last
-// tests_started without a tests event of the same run after it.
+// The start of the job's test run that has not ended, from the end of its events.jsonl: the ts of
+// the last tests_started (the test lane's grant; its run when it has no ts) without a tests event of
+// the same run after it. A wait for the test lane does not count.
 export async function openTestRun(eventsPath: string): Promise<string | undefined> {
-  let started: string | undefined;
+  let started: { run: string; at: string } | undefined;
   for (const line of await tailLines(eventsPath, EVENTS_TAIL_BYTES)) {
-    let record: { type?: unknown; run?: unknown };
+    let record: { type?: unknown; run?: unknown; ts?: unknown };
     try {
       record = JSON.parse(line) as typeof record;
     } catch { // not a JSON line (a cut first line or a partial write): skipped
       continue;
     }
     if (record.type === 'tests_started' && typeof record.run === 'string') {
-      started = record.run;
-    } else if (record.type === 'tests' && record.run === started) {
+      started = { run: record.run, at: typeof record.ts === 'string' ? record.ts : record.run };
+    } else if (record.type === 'tests' && record.run === started?.run) {
       started = undefined;
     }
   }
-  return started;
+  return started?.at;
 }
 
 // What a job in a running state (RUNNING_STATES of src/jobs.ts) lacks when no runner runs it by

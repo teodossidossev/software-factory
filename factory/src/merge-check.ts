@@ -4,8 +4,11 @@
 // base's commit with `git merge --no-ff --no-edit` in a temporary detached worktree
 // (<worktreeRoot>/<workspace>/.merge-check-<ticket>-<random>), and runs the test command there in
 // the sandbox of the job's own test runs (src/test-command.ts, with the path denials of a job
-// session for that worktree). A conflict, a run that fails, times out or cannot run, or a sandbox
-// that cannot be built refuses the merge (mr_check_failed); a base or a branch that moved on origin
+// session for that worktree). With SF_TEST_LANE on, the first run to get to the test command takes
+// the machine-wide test lane (src/test-lane.ts) as a merge check, ahead of waiting test steps, and
+// the check holds it until it ends; the wait does not count toward the run's time limit. A
+// conflict, a run that fails, times out or cannot run, or a sandbox that cannot be built refuses
+// the merge (mr_check_failed); a base or a branch that moved on origin
 // during a passing run is checked once more, and a second move refuses. The worktree is removed
 // however a run ends; one that cannot be removed, or whose removal cannot be verified, refuses the
 // merge, and so does a leftover of an earlier check that cannot be. Git runs through runGit
@@ -29,6 +32,7 @@ import { type EventRecord, type Job, type JobMr, now } from './jobs.js';
 import { gitFailure } from './mr.js';
 import { pathDenials } from './sandbox-denials.js';
 import { durationText, failureText, inlineCommand, lastLines, runTestCommand, type TestsRecord } from './test-command.js';
+import { type TestLane, takeTestLane } from './test-lane.js';
 import { TESTS_RUNNER } from './execution/events.js';
 import type { JobStorePort, LivePort, LockPort, SettingsPort, StopPort } from './execution/ports.js';
 import type { RunningReview } from './execution/shared.js';
@@ -110,6 +114,27 @@ export interface MergeCheckOptions {
   now?: () => number;
   // The bound of each fetch and of the merge (default: GIT_TIMEOUT_MS).
   gitTimeoutMs?: number;
+  // The machine-wide test lane (src/test-lane.ts), taken as a merge check the first time a run gets
+  // to its test command and held until the check ends; none: the check runs without it.
+  lane?: MergeCheckLane;
+}
+
+// The test lane of a check: where it is, who takes it, what a wait is told (its holder), and what a
+// lane that cannot be taken is told (why; the check then runs without it); each awaited.
+export interface MergeCheckLane {
+  stateDir: string;
+  holder: string;
+  onWait: (holder: string) => void | Promise<void>;
+  onSkip: (reason: string) => void | Promise<void>;
+  // Where flock's PATH comes from (default: process.env).
+  env?: NodeJS.ProcessEnv;
+}
+
+// The lane of one check, across its runs: held from its grant until the check ends, or skipped once
+// a take failed.
+interface LaneHold {
+  held?: TestLane;
+  skipped?: true;
 }
 
 // A check as a whole (its merge_checked event): how it ended (failed too when the fetch failed or
@@ -304,13 +329,13 @@ async function addCheckWorktree(options: MergeCheckOptions, path: string, commit
 // One run: a detached worktree at the base's commit, the merge of the head, the test command in the
 // sandbox; the worktree removed however it ends. A worktree that cannot be removed fails a run that
 // passed; a cancelled one stays aborted.
-async function checkOnce(options: MergeCheckOptions, tips: Tips): Promise<MergeCheckRun> {
+async function checkOnce(options: MergeCheckOptions, tips: Tips, hold: LaneHold): Promise<MergeCheckRun> {
   const clock = options.now ?? Date.now;
   const started = clock();
   const path = join(options.worktreeRoot, options.workspace, `${MERGE_CHECK_PREFIX}${options.ticket}-${randomBytes(RANDOM_BYTES).toString('hex')}`);
   let ending: Pick<MergeCheckRun, 'outcome' | 'failure'>;
   try {
-    ending = await runIn(options, tips, path);
+    ending = await runIn(options, tips, path, hold);
   } finally {
     const left = await removeCheckWorktree(options, path);
     if (left !== undefined) {
@@ -325,8 +350,33 @@ async function checkOnce(options: MergeCheckOptions, tips: Tips): Promise<MergeC
   };
 }
 
+// Takes the check's test lane the first time a run gets to its test command: false when the check
+// was cancelled during the wait. A take that rejects lets the check go on without the lane, onSkip
+// told once (its own failure logged); SF_TEST_TIMEOUT_MS starts after the wait, at runTestCommand.
+async function enterLane(options: MergeCheckOptions, hold: LaneHold): Promise<boolean> {
+  const { lane, signal } = options;
+  if (lane === undefined || hold.held !== undefined || hold.skipped === true) {
+    return true;
+  }
+  try {
+    hold.held = await takeTestLane({ kind: 'merge_check', stateDir: lane.stateDir, holder: lane.holder, signal, onWait: lane.onWait, ...(lane.env !== undefined ? { env: lane.env } : {}) });
+    return hold.held !== undefined;
+  } catch (error) {
+    if (signal.aborted) {
+      return false;
+    }
+    hold.skipped = true;
+    try {
+      await lane.onSkip(messageOf(error));
+    } catch (failure) {
+      console.error(`merge check of ${options.workspace}/${options.ticket}: the test lane's skip could not be told: ${messageOf(failure)}`);
+    }
+    return true;
+  }
+}
+
 // The steps of a run in its worktree at path, until one does not pass or the check is cancelled.
-async function runIn(options: MergeCheckOptions, tips: Tips, path: string): Promise<Pick<MergeCheckRun, 'outcome' | 'failure'>> {
+async function runIn(options: MergeCheckOptions, tips: Tips, path: string, hold: LaneHold): Promise<Pick<MergeCheckRun, 'outcome' | 'failure'>> {
   const { signal } = options;
   if (signal.aborted) {
     return { outcome: 'aborted' };
@@ -352,6 +402,9 @@ async function runIn(options: MergeCheckOptions, tips: Tips, path: string): Prom
   } catch (error) {
     return { outcome: 'failed', failure: `the sandbox could not be built: ${messageOf(error)}`.slice(0, 500) };
   }
+  if (!(await enterLane(options, hold)) || signal.aborted) {
+    return { outcome: 'aborted' };
+  }
   const result = await runTestCommand({ command: options.command, cwd: path, hidden, timeoutMs: options.timeoutMs, signal });
   return result.aborted ? { outcome: 'aborted' } : runEnding(result.record);
 }
@@ -374,6 +427,7 @@ export async function checkMerge(options: MergeCheckOptions): Promise<MergeCheck
   const done = (outcome: MergeCheckOutcome, refusal?: FactoryError): MergeCheck => ({
     outcome, base_commit: runs.at(-1)?.base_commit ?? null, duration_ms: clock() - started, runs, ...(refusal !== undefined ? { refusal } : {}),
   });
+  const hold: LaneHold = {};
   try {
     const leftover = await removeLeftovers(options);
     if (leftover !== undefined) {
@@ -381,7 +435,7 @@ export async function checkMerge(options: MergeCheckOptions): Promise<MergeCheck
     }
     let tips = await fetchTips(options);
     for (let round = 1; ; round += 1) {
-      const run = await checkOnce(options, tips);
+      const run = await checkOnce(options, tips, hold);
       runs.push(run);
       if (run.outcome !== 'passed') {
         return done(run.outcome, refusalOf(run, options.base));
@@ -401,6 +455,9 @@ export async function checkMerge(options: MergeCheckOptions): Promise<MergeCheck
       return done('aborted', cancelled());
     }
     return done('failed', error instanceof FactoryError ? error : new FactoryError('fetch_failed', messageOf(error)));
+  } finally {
+    // The lane, held across both rounds, is let go however the check ends.
+    await hold.held?.release();
   }
 }
 
@@ -466,6 +523,11 @@ export class MergeChecks {
     }
     const { job, workspace, command, prepared, running } = started;
     const { config } = settings;
+    const lane: MergeCheckLane | undefined = config.testLane === true ? {
+      stateDir: config.stateDir, holder: `${workspaceName}/${ticket} merge check`,
+      onWait: (holder) => this.#note(job, { type: 'merge_check_waiting', holder }),
+      onSkip: (reason) => this.#note(job, { type: 'merge_check_lane_skipped', reason }),
+    } : undefined;
     let outcome: { check: MergeCheck } | { error: unknown };
     try {
       const check = await checkMerge({
@@ -474,6 +536,7 @@ export class MergeChecks {
         hidden: async (worktree) => (await pathDenials({
           session: 'job', workspace: workspaceName, checkout: workspace.workCheckout, worktree, stateDir: config.stateDir, worktreeRoot: config.worktreeRoot,
         })).sandbox.denyRead,
+        ...(lane !== undefined ? { lane } : {}),
       });
       outcome = { check };
     } catch (error) {
@@ -506,5 +569,22 @@ export class MergeChecks {
       checkMergeable(current, undefined);
       return merge(current, prepared, outcome.check.runs.at(-1)!.head_commit);
     });
+  }
+
+  // A note of a running check about the test lane (it waits, or runs without it), written as its
+  // merge_checked event is: under the lock, only to the job the check started on, with that job's
+  // iteration. A note that cannot be written is logged; the check goes on.
+  async #note(job: Job, note: { type: 'merge_check_waiting'; holder: string } | { type: 'merge_check_lane_skipped'; reason: string }): Promise<void> {
+    const { store, locks } = this.#ports;
+    try {
+      await locks.locked(async () => {
+        const current = await store.jobs.read(job.workspace, job.ticket);
+        if (current !== undefined && current.created_at === job.created_at) {
+          await store.jobs.appendEvent(job.workspace, job.ticket, { ts: now(), iteration: current.iteration, ...note });
+        }
+      });
+    } catch (error) {
+      console.error(`merge check of ${job.workspace}/${job.ticket}: the ${note.type} event could not be written: ${messageOf(error)}`);
+    }
   }
 }

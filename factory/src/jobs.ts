@@ -20,7 +20,7 @@ import type { ReviewItem, ReviewMethod } from './review.js';
 import { quickFixSchema } from './quick-fix.js';
 import { cleanSchema, type IterationDelta } from './review-delta.js';
 import type { Suggestion } from './simplify.js';
-import type { TestsOutcome, TestsRecord } from './test-command.js';
+import type { TestsRecord } from './test-command.js';
 
 export const JOB_STATES = ['starting', 'working', 'awaiting_review', 'needs_human', 'paused', 'waiting_limit', 'ready_for_human_review',
   'handed_over', 'preparing_mr', 'pushed', 'aborted', 'failed'] as const;
@@ -548,16 +548,15 @@ export type EventRecord = { ts: string; iteration: number } & (
   // and base the save set, when it changed them), or a new Clean wrote a new factory text and kept
   // the user's.
   | { type: 'mr_edited'; action: 'saved' | 'reset' | 'factory_new'; branch?: string; base?: string }
-  // The workspace's test command: a run started (run: its started_at), and how it ended or
-  // the user's Accept of it (accepted_failing), with the last lines of its output (tail).
-  | { type: 'tests_started'; run: string; command: string }
-  | { type: 'tests'; run: string; command: string; outcome: TestsOutcome; exit_code: number | null; timed_out: boolean; duration_ms: number; reason?: string; tail: string; tail_truncated?: true }
+  | import('./test-command.js').TestsEvent // the test step's: waiting for the test lane or running without it, the run started, how it ended or its Accept
   | import('./e2e-command.js').E2eEvent // the e2e step's: waiting for the host-wide lock, the run started, how it ended or its Accept
   // skills: what a job uses, once at its start (src/skills.ts); skill_missing: the Implementer's session listed no such skill (its slash command reached the model as plain text).
   | import('./skills.js').SkillsEvent | { type: 'skill_missing'; skill: string }
   | import('./quick-fix.js').QuickFixEvent // a quick fix asked, then quick (no review) or full (the review round)
-  // The merge check before sf mr merge (src/merge-check.ts): its last base commit (null: none), how it ended.
+  // The merge check before sf mr merge (src/merge-check.ts): its last base commit (null: none), how it ended; waiting for the test lane (its holder), running without it (why).
   | { type: 'merge_checked'; base_commit: string | null; outcome: 'passed' | 'failed' | 'conflict' | 'timed_out' | 'aborted'; duration_ms: number }
+  | { type: 'merge_check_waiting'; holder: string }
+  | { type: 'merge_check_lane_skipped'; reason: string }
   // Landed on the target, then archived; how (absent: base): the pass found commit on the target, the host said merge request mr merged, or the user's Merged — archive.
   | { type: 'merged_on_target'; commit: string | null; target: string; how?: 'base' | 'host' | 'user'; mr?: number }
 );

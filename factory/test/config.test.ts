@@ -116,6 +116,20 @@ test('SF_CLAUDE_REVIEW and SF_MAX_ITERATIONS (SF-131): defaults ticket and 3; al
   }
 });
 
+test('SF_TEST_LANE (SF-348): unset or empty is on; off is off; any other value is invalid_config at start', () => {
+  const base = { HOME: '/home/u', SF_STATE_DIR: '/tmp/sf-config-test-state' };
+  assert.equal(loadConfig(base).testLane, true);
+  assert.equal(loadConfig({ ...base, SF_TEST_LANE: '' }).testLane, true);
+  assert.equal(loadConfig({ ...base, SF_TEST_LANE: 'on' }).testLane, true);
+  assert.equal(loadConfig({ ...base, SF_TEST_LANE: 'off' }).testLane, false);
+  assert.throws(() => loadConfig({ ...base, SF_TEST_LANE: 'yes' }), (error: unknown) => {
+    assert.ok(error instanceof FactoryError);
+    assert.equal(error.code, 'invalid_config');
+    assert.equal(error.message, 'SF_TEST_LANE must be on or off, got "yes".');
+    return true;
+  });
+});
+
 test('the Claude review of a job (SF-131, claudeReviewDecision): the gate off means Claude; then the Task file\'s review; then the setting, absent counting as always', () => {
   const on = { on: true as const, codexPath: '/bin/codex' };
   const off = { on: false as const, reason: 'SF_GATE=off' };

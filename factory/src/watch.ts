@@ -129,6 +129,20 @@ function e2eText(record: Record<string, unknown>): string | undefined {
   return `ended (${oneLine(String(record.outcome))})`;
 }
 
+// The line of a test step's or a merge check's event about the test lane (src/test-lane.ts): it
+// waits for the lane (its holder), or runs without it (why); undefined for any other record.
+function laneText(record: Record<string, unknown>): string | undefined {
+  const waits = (who: string): string => `${who}: waits for the test lane, held by ${oneLine(String(record.holder))}`;
+  const skips = (who: string): string => `${who}: runs without the test lane: ${oneLine(String(record.reason))}`;
+  switch (record.type) {
+    case 'tests_waiting': return waits('tests');
+    case 'merge_check_waiting': return waits('merge check');
+    case 'tests_lane_skipped': return skips('tests');
+    case 'merge_check_lane_skipped': return skips('merge check');
+    default: return undefined;
+  }
+}
+
 function recordLines(record: Record<string, unknown>): string[] {
   const time = localTime(record.ts)?.slice(11) ?? '--:--:--';
   const prefix = `${time} [${String(record.iteration)}]`;
@@ -268,6 +282,10 @@ function recordLines(record: Record<string, unknown>): string[] {
   const e2e = e2eText(record);
   if (e2e !== undefined) {
     return [`${prefix} e2e: ${e2e}`];
+  }
+  const lane = laneText(record);
+  if (lane !== undefined) {
+    return [`${prefix} ${lane}`];
   }
   if (record.type === 'gate_event' || record.type === 'review_message') {
     return reviewerLines(record).map((line) => `${prefix} ${line}`);

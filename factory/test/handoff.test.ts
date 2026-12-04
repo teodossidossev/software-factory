@@ -11,7 +11,8 @@ import { test } from 'node:test';
 import { handoffOffNotice } from '../src/config.js';
 import { mrMessage } from '../src/mr.js';
 import { saveRegistry } from '../src/registry.js';
-import { call, fakeLog, git, putTask, readyCheck, refused, runCli, script, serve, stop, temp, turnsStarted, waitFor } from './support/harness.js';
+import { call, codexScript, fakeLog, git, putTask, readyCheck, refused, reviewScript, runCli, script, serve, stop, temp, turnsStarted, waitFor } from './support/harness.js';
+import { CLAUDE_CLEAN, GATE_CLEAN, GATE_FIX, gateEnv, until } from './support/gate.js';
 import { config, exists, gitCode, head, job, mrText, mrTurn, refusedSocket, remoteTip, rev, type Setup, setup, status, toClean, worktreeOf } from './support/handoff.js';
 
 test('automatic hand-over at ready: the checkout on the branch at B with the job\'s changes as Local Changes, added files staged so git stash works, the message prefilled, the worktree gone, no slot held; Approve without a user commit pushes the saved commit', async () => {
@@ -370,6 +371,36 @@ test('Ask for changes after a rebase in the checkout: the worktree\'s HEAD and t
   } finally {
     await stop(served);
   }
+});
+
+test('Ask for changes starts the round counts again', async () => {
+  const s = await setup('handask-counts', gateEnv({ SF_GATE_MAX_ROUNDS: '2' }));
+  // SF_GATE_MAX_ROUNDS=2: a gate fix of two items, a new low of one, a gate fix without progress
+  // (gate_stalled 1), then clean to the hand-over at iteration 4; the user's turn waits for release.
+  await script(s.env, [
+    { write: { 'a.txt': '1\n' } }, { write: { 'a.txt': '2\n' }, text: '| R1 | fixed | Done. |\n| R2 | fixed | Done. |' },
+    { write: { 'c.txt': '1\n' }, text: '| R3 | fixed | Done. |' }, { write: { 'c.txt': '2\n' }, text: '| R4 | fixed | Done. |' },
+    mrTurn('A-3'), { write: { 'c.txt': '3\n' }, text: 'Answered.', startFile: 'started', waitFile: 'release' }, mrTurn('A-3'),
+  ]);
+  const usage = { input_tokens: 90, cached_input_tokens: 0, output_tokens: 10 };
+  const missing = { output: { ...GATE_FIX, summary: 'Still wrong.', items: [{ path: 'c.txt', problem: 'Missing.', expected: 'A file.', severity: 'major' }] }, usage };
+  const two = [{ path: 'a.txt', problem: 'Wrong.', expected: 'Right.', severity: 'major' }, { path: 'b.txt', problem: 'Wrong.', expected: 'Right.', severity: 'major' }];
+  await codexScript(s.env, [{ ...missing, output: { ...GATE_FIX, items: two } }, missing, missing, { output: GATE_CLEAN, usage }, { output: GATE_CLEAN }]);
+  await reviewScript(s.env, Array.from({ length: 5 }, () => ({ output: CLAUDE_CLEAN })));
+  await putTask(s.env, s.repo, 'A-3', 'Hand it over');
+  await call(s.served, 'start', { workspace: 'app', ticket: 'A-3' });
+  await waitFor(s.served, 'A-3', 'handed_over', 4);
+  const handed = await job(s, 'A-3');
+  assert.deepEqual([handed.gate_stalled, handed.least_open, handed.gate_tokens], [1, 1, 400]);
+
+  const asked = await runCli(s.env, ['say', 'app', 'A-3', 'One', 'more', 'file.']);
+  assert.equal(asked.code, 0, asked.stdout + asked.stderr);
+  await until('the user\'s turn to start', () => exists(join(s.env.home, 'started')));
+  const turn = await job(s, 'A-3');
+  assert.deepEqual([turn.state, turn.stalled_fixes, turn.gate_stalled, turn.gate_budget_from, turn.least_open, turn.gate_fixes], ['working', 0, 0, 400, 1, handed.gate_fixes]);
+  await writeFile(join(s.env.home, 'release'), '');
+  await waitFor(s.served, 'A-3', 'handed_over', 5);
+  await stop(s.served);
 });
 
 test('Take it back: refused after an edit (takeback_changed, the files named) and with a previous branch that cannot be checked out (takeback_switch_failed, nothing changed); allowed without an edit, with the user\'s own untracked file', async () => {

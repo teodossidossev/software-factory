@@ -23,7 +23,7 @@ import {
   call, codexLog, codexScript, FAKE, fakeCodex, fakeLog, git, newEnv, newRepo, putTask, refused, reviewLog, reviewScript, runCli, script, serve, stop, task, useFakeBwrap,
   jobPrompt, waitFor,
 } from './support/harness.js';
-import { CLAUDE_CLEAN, GATE_CLEAN, GATE_FIX, gateEnv, iterationDir } from './support/gate.js';
+import { CLAUDE_CLEAN, exists, GATE_CLEAN, GATE_FIX, gateEnv, iterationDir, until } from './support/gate.js';
 
 const ID = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid'];
 
@@ -393,6 +393,75 @@ test("the user's message at the gate budget starts the budget's count from the t
     assert.equal(gate.verdict, 'clean');
     const job = await new JobStore(env.state).read('app', 'LIM-4');
     assert.deepEqual([job?.gate_budget_from, job?.gate_tokens], [1000, 2000]);
+  } finally {
+    await stop(served);
+  }
+});
+
+// SF-328-4's rounds under SF_GATE_MAX_ROUNDS=2: a gate fix of two items, a new low of one, a gate fix
+// without progress (gate_stalled 1), then clean rounds to ready at iteration 4. The user's turn
+// writes `started` under HOME as it begins and waits for `release`; then the turns of after.
+const MISSING_FIX = { output: { ...GATE_FIX, summary: 'Still wrong.', items: [{ path: 'c.txt', problem: 'Missing.', expected: 'A file.', severity: 'major' }] }, usage: { input_tokens: 90, cached_input_tokens: 0, output_tokens: 10 } };
+async function stalledRounds(env: Awaited<ReturnType<typeof newEnv>>, ticket: string, user: Record<string, unknown>, after: Record<string, unknown>[], codexAfter: Record<string, unknown>[]): Promise<void> {
+  const two = [{ path: 'a.txt', problem: 'Wrong.', expected: 'Right.', severity: 'major' }, { path: 'b.txt', problem: 'Wrong.', expected: 'Right.', severity: 'major' }];
+  await script(env, [
+    { write: { 'a.txt': '1\n' } }, { write: { 'a.txt': '2\n' }, text: '| R1 | fixed | Done. |\n| R2 | fixed | Done. |' },
+    { write: { 'c.txt': '1\n' }, text: '| R3 | fixed | Done. |' }, { write: { 'c.txt': '2\n' }, text: '| R4 | fixed | Done. |' },
+    { write: { [`.software-factory/${ticket}.mr.md`]: mrText(`feat(${ticket}): Go on`) }, text: 'prepared' },
+    { ...user, startFile: 'started', waitFile: 'release' }, ...after,
+  ]);
+  await codexScript(env, [{ ...MISSING_FIX, output: { ...GATE_FIX, items: two } }, MISSING_FIX, MISSING_FIX, { output: GATE_CLEAN, usage: MISSING_FIX.usage }, ...codexAfter]);
+  await reviewScript(env, Array.from({ length: 8 }, () => ({ output: CLAUDE_CLEAN })));
+}
+
+// The job at ready after stalledRounds, and the counts the user's turn wrote with its transition.
+async function countsAfterRequest(env: Awaited<ReturnType<typeof newEnv>>, served: Awaited<ReturnType<typeof serve>>, ticket: string, command: string[]): Promise<void> {
+  await waitFor(served, ticket, 'ready_for_human_review', 4);
+  const jobs = new JobStore(env.state);
+  const ready = (await jobs.read('app', ticket))!;
+  assert.deepEqual([ready.gate_stalled, ready.least_open, ready.gate_tokens], [1, 1, 400]);
+  const asked = await runCli(env, [command[0]!, 'app', ticket, ...command.slice(1)]);
+  assert.equal(asked.code, 0, asked.stdout + asked.stderr);
+  await until('the user\'s turn to start', () => exists(join(env.home, 'started')));
+  const turn = (await jobs.read('app', ticket))!;
+  assert.deepEqual([turn.state, turn.stalled_fixes, turn.gate_stalled, turn.gate_budget_from, turn.least_open, turn.gate_fixes], ['working', 0, 0, 400, 1, ready.gate_fixes]);
+  await writeFile(join(env.home, 'release'), '');
+}
+
+test('a message to a job ready for review starts the round counts again: the next gate fix without progress does not stop on gate_rounds', async () => {
+  const env = await newEnv('ready-go-on', gateEnv({ SF_GATE_MAX_ROUNDS: '2', SF_HANDOFF: 'off' }));
+  const repo = await newRepo(env, 'ready-go-on-repo', false);
+  await putTask(env, repo, 'LIM-5', 'Go on');
+  // The user's turn changes c.txt, so the gate's c.txt item is the round's; its Fix, then clean.
+  await stalledRounds(env, 'LIM-5', { write: { 'c.txt': '3\n' }, text: 'Answered.' }, [
+    { write: { 'c.txt': '4\n' }, text: '| R5 | fixed | Done. |' },
+    { write: { '.software-factory/LIM-5.mr.md': mrText('feat(LIM-5): Go on') }, text: 'prepared' },
+  ], [MISSING_FIX, { output: GATE_CLEAN }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'LIM-5' });
+    await countsAfterRequest(env, served, 'LIM-5', ['say', 'One', 'more', 'file.']);
+    await waitFor(served, 'LIM-5', 'ready_for_human_review', 6);
+    // Round 5's gate fix without progress counts one round and is applied (Fix 5, the iteration's).
+    assert.deepEqual((await readFile(join(repo, '.software-factory', 'LIM-5.md'), 'utf8')).match(/^## Fix \d+$/gm), ['## Fix 1', '## Fix 2', '## Fix 3', '## Fix 5']);
+    assert.equal((await new JobStore(env.state).read('app', 'LIM-5'))?.gate_stalled, 1);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('a quick fix from ready_for_human_review starts the round counts again', async () => {
+  const env = await newEnv('ready-quick', gateEnv({ SF_GATE_MAX_ROUNDS: '2', SF_HANDOFF: 'off' }));
+  const repo = await newRepo(env, 'ready-quick-repo', false);
+  await putTask(env, repo, 'LIM-6', 'Go on');
+  await stalledRounds(env, 'LIM-6', { write: { 'c.txt': '3\n' }, text: 'Quick.' }, [
+    { write: { '.software-factory/LIM-6.mr.md': mrText('feat(LIM-6): Go on') }, text: 'prepared' },
+  ], [{ output: GATE_CLEAN }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'LIM-6' });
+    await countsAfterRequest(env, served, 'LIM-6', ['quickfix', 'Three', 'lines.']);
+    await waitFor(served, 'LIM-6', 'ready_for_human_review', 5);
   } finally {
     await stop(served);
   }

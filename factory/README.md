@@ -2240,7 +2240,8 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   `SF_GATE_MAX_ROUNDS` is not applied (`needs_human`, `gate_rounds`; the message names the rounds,
   the open findings raised and carried, and both reviewers' summaries). Every run adds its input
   plus output tokens to the job's `gate_tokens`: a gate does not start once the tokens counted
-  since the user's last message at a limit stop (`gate_tokens` − `gate_budget_from`) reach the
+  since the user's last message at a limit stop, or last new request to a job ready for review or
+  handed over (`gate_tokens` − `gate_budget_from`), reach the
   job's gate budget, `SF_GATE_MAX_TOKENS` for every started 2,000 changed lines of the change
   at the reviewed iteration (`gateBudget` in `src/round.ts`, SF-294; the lines are a lower bound
   when the Patch was truncated) (the Claude review then runs alone: its fix is the next Fix section, its
@@ -2354,7 +2355,10 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   the stop panel lists them (`ledgerStopEntries`). The stop can be accepted whatever the last verdict
   (`sf accept`, SF-115, SF-131). An `sf say` turn publishes an iteration but writes no Fix section,
   so it does not count. A message at a limit stop (`iteration_limit`, `gate_rounds`, `gate_budget`;
-  Send, Tell it to go on, a planner suggestion's Send) starts the counts again: `stalled_fixes` and
+  Send, Tell it to go on, a planner suggestion's Send), and a new request to a job in
+  `ready_for_human_review` or `handed_over` (`sf say`, Ask for changes, the dashboard's Send, a
+  planner suggestion's Send, the last review's comments sent, `sf quickfix`; SF-328-4; not `sf fix`),
+  starts the counts again: `stalled_fixes` and
   `gate_stalled` to 0, and the gate budget counts from the tokens used so far (`gate_budget_from`);
   `least_open` stays. After `iteration_limit` the message carries the findings the refused Fix held
   back (`heldBackNote` in `src/ledger.ts`): the open entries it asked, with their ids, which the
@@ -2517,8 +2521,8 @@ ended. A restart of `sf serve` therefore leaves a working job working.
     written atomically) beside `last-review.json`, which stays as the session wrote it.
 - `sf say` queues a message as the next turn (in `working`, `awaiting_review`, `needs_human` or
   `ready_for_human_review`, where it reopens the worktree like the fix path); outside `working`
-  the job goes back to `working` and publishes a new iteration at the end. At a limit stop it also
-  starts the limits' counts again (above).
+  the job goes back to `working` and publishes a new iteration at the end. At a limit stop, and
+  from `ready_for_human_review` or `handed_over`, it also starts the limits' counts again (above).
 - **Quick fix** (SF-313, `sf quickfix <workspace> <ticket> <message...>`, `src/quick-fix.ts`,
   `src/execution/quick-fix-step.ts`). A small fix to a change waiting for the user is one
   Implementer turn, then MR preparation as after a clean round, without a review round.

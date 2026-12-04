@@ -111,6 +111,18 @@ rule changes, change it here, through a pull request like any other change.
      the user.
 - Add a new key to `workspaces.json` or `auth.env` only when no job that started before the install
   update is still running: a runner keeps the code it started with, and an unknown key stops it.
+  Check it before the edit: every `cli.js run` process in `ps -eo pid,lstart,args` started after
+  the update. `sf update` drains by pausing and resuming the jobs, but a job in MR preparation
+  cannot be paused, so its runner keeps the old code until that step ends (SF-338 stopped with
+  `mr_failed` on 2026-12-04).
+- A merge check that fails on main (a conflict, or the test command on the merge) leaves the job
+  `pushed`, where `sf say` does not reach it. Fix it on the merge request's branch: one
+  fast-forward commit by a fresh subagent (typecheck, check-code and the tests of the files it
+  touches, then check-code on a scratch merge with `origin/main`), read by you before the next
+  `sf mr merge` (SF-337 on 2026-12-04: `turns.ts` over the 800-line limit once merged).
+- Landings no longer pause the running jobs (since the machine-wide test lane, SF-348): a job's
+  test run waits for a merge check by itself, and a pause would throw away the turn or round in
+  progress.
 - A restart of `sf serve` leaves running jobs alone: each job runs in its own runner process
   (SF-042, checked live on 2026-11-05). `sf serve` runs as the systemd user service
   (`sf service status`; logs: `journalctl --user -u software-factory`).

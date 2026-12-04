@@ -23,8 +23,12 @@ const TZ = 'Asia/Tokyo';
 
 const DEFAULT_ALLOW = 'mcp__claude_ai_Google_Calendar__list_events,mcp__atlassian__searchJiraIssuesUsingJql,mcp__atlassian__executeRead,Read,Grep,Glob';
 const DEFAULT_DENY = 'Bash,Write,Edit,NotebookEdit,WebFetch,WebSearch,Task,mcp__atlassian__executeWrite,mcp__atlassian__executeDestructive';
-const claudeArgv = (allow: string, deny: string): string[] => [
-  '-p', '--output-format', 'json', '--setting-sources', '', '--permission-mode', 'dontAsk', '--allowedTools', allow, '--disallowedTools', deny,
+const ATLASSIAN_CONFIG = JSON.stringify({ mcpServers: { atlassian: { type: 'http', url: 'https://mcp.atlassian.com/v2/mcp', alwaysLoad: true } } });
+// claude's argv; mcpConfig: whether the script passes the Atlassian server itself (--mcp-config).
+const claudeArgv = (allow: string, deny: string, mcpConfig = true): string[] => [
+  '-p', '--output-format', 'stream-json', '--verbose', '--setting-sources', '', '--permission-mode', 'dontAsk',
+  ...(mcpConfig ? ['--mcp-config', ATLASSIAN_CONFIG] : []),
+  '--allowedTools', allow, '--disallowedTools', deny,
 ];
 
 // A bin directory with only what the scripts need (no claude), so no real claude ever runs.
@@ -116,8 +120,18 @@ function run(command: string, args: string[], env: NodeJS.ProcessEnv, input = ''
   return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
 
-const envelope = (result: string, extra: Record<string, unknown> = {}): string =>
+// claude's stream-json output: the init event with servers as its mcp_servers, then a result event.
+type McpServer = { name: string; status: string };
+const resultLine = (result: string, extra: Record<string, unknown> = {}): string =>
   JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result, session_id: 's', ...extra });
+const initLine = (servers: McpServer[]): string => JSON.stringify({ type: 'system', subtype: 'init', mcp_servers: servers });
+const stream = (servers: McpServer[], result: string, extra: Record<string, unknown> = {}): string =>
+  `${initLine(servers)}\n${resultLine(result, extra)}\n`;
+// The default servers, the calendar under the name claude.ai gives it (matched as claude_ai_Google_Calendar).
+const DEFAULT_SERVERS: McpServer[] = [{ name: 'atlassian', status: 'connected' }, { name: 'claude.ai Google Calendar', status: 'connected' }];
+const envelope = (result: string, extra: Record<string, unknown> = {}): string => stream(DEFAULT_SERVERS, result, extra);
+const notConnected = (name: string, status: string): string =>
+  `The MCP server "${name}" is not connected (${status}): sign in to it in Claude Code (/mcp in an interactive session), then run again.\n`;
 
 const writeRules = (home: Home, text: string): void => writeFileSync(join(home.config, 'worklog-rules.md'), text);
 const RULES = '# Worklog rules\n\n- A working day is 8h.\n';
@@ -493,6 +507,55 @@ test('propose.sh: worklog_id is any string, the empty one included, as the contr
   assert.equal(out.stdout, `${JSON.stringify(proposal)}\n`);
 });
 
+test('propose.sh: the Atlassian server and the calendar\'s server must be connected, checked in that order, before any answer is used', () => {
+  const home = newHome();
+  writeRules(home, RULES);
+  const answer = JSON.stringify(PROPOSAL);
+  const calendar = { name: 'claude.ai Google Calendar', status: 'connected' };
+  const cases: Array<[string, string]> = [
+    [stream([{ name: 'atlassian', status: 'needs-auth' }, calendar], answer), notConnected('atlassian', 'needs-auth')],
+    [stream([{ name: 'atlassian', status: 'connected' }], answer), notConnected('claude_ai_Google_Calendar', 'missing')],
+    [stream([{ name: 'atlassian', status: 'failed' }, { name: 'claude.ai Google Calendar', status: 'needs-auth' }], answer), notConnected('atlassian', 'failed')],
+    [`${resultLine(answer)}\n`, notConnected('atlassian', 'missing')],
+    // The server check comes before the result's own checks.
+    [stream([{ name: 'atlassian', status: 'pending' }, calendar], 'Credit balance is too low', { is_error: true }), notConnected('atlassian', 'pending')],
+  ];
+  for (const [stdout, line] of cases) {
+    home.answer(stdout);
+    const out = run(PROPOSE, [DAY], home.env);
+    assert.equal(out.status, 1, stdout);
+    assert.equal(out.stdout, '', stdout);
+    assert.equal(out.stderr, line, stdout);
+  }
+});
+
+test('propose.sh: lines of the stream that are not JSON are skipped; the answer is the last result event', () => {
+  const home = newHome();
+  writeRules(home, RULES);
+  home.answer([
+    initLine(DEFAULT_SERVERS),
+    'not json {',
+    JSON.stringify({ type: 'assistant', message: { content: [] } }),
+    '',
+    resultLine('{}', { is_error: true }),
+    resultLine(JSON.stringify(PROPOSAL)),
+  ].join('\n'));
+  const out = run(PROPOSE, [DAY], home.env);
+  assert.equal(out.stderr, '');
+  assert.equal(out.status, 0);
+  assert.equal(out.stdout, `${JSON.stringify(PROPOSAL)}\n`);
+});
+
+test('learn.sh: an Atlassian server that is not connected ends the run with its line', () => {
+  const home = newHome();
+  writeRules(home, RULES);
+  home.answer(stream([{ name: 'atlassian', status: 'needs-auth' }, ...DEFAULT_SERVERS.slice(1)], JSON.stringify({ rules_markdown: '# Worklog rules\n', evidence: [] })));
+  const out = run(LEARN, [], home.env);
+  assert.equal(out.status, 1);
+  assert.equal(out.stdout, '');
+  assert.equal(out.stderr, notConnected('atlassian', 'needs-auth'));
+});
+
 test('propose.sh: a missing rules file and a missing claude each have their own message', () => {
   const home = newHome();
   home.answer(envelope(JSON.stringify(PROPOSAL)));
@@ -552,15 +615,20 @@ test('propose.sh and learn.sh: claude runs with no settings source, dontAsk, the
   home.answer(envelope(JSON.stringify(PROPOSAL)));
   writeRules(home, RULES);
   assert.equal(run(PROPOSE, [DAY], home.env).status, 0);
+  // Other server names: the session reaches them only as claude.ai connectors, so no --mcp-config.
+  const customServers = [{ name: 'corp-jira_2', status: 'connected' }, { name: 'work_cal', status: 'connected' }];
   writeRules(home, '---\natlassian_server: corp-jira_2\ncalendar_tool: mcp__work_cal__list_events\n---\n# Rules\n');
+  home.answer(stream(customServers, JSON.stringify(PROPOSAL)));
   assert.equal(run(PROPOSE, [DAY], home.env).status, 0);
-  home.answer(envelope(JSON.stringify({ rules_markdown: '# Worklog rules\n', evidence: [] })));
+  home.answer(stream(customServers, JSON.stringify({ rules_markdown: '# Worklog rules\n', evidence: [] })));
   assert.equal(run(LEARN, [], home.env).status, 0);
   writeRules(home, RULES);
+  home.answer(envelope(JSON.stringify({ rules_markdown: '# Worklog rules\n', evidence: [] })));
   assert.equal(run(LEARN, [], home.env).status, 0);
   const custom = claudeArgv(
     'mcp__work_cal__list_events,mcp__corp-jira_2__searchJiraIssuesUsingJql,mcp__corp-jira_2__executeRead,Read,Grep,Glob',
     'Bash,Write,Edit,NotebookEdit,WebFetch,WebSearch,Task,mcp__corp-jira_2__executeWrite,mcp__corp-jira_2__executeDestructive',
+    false,
   );
   const defaults = claudeArgv(DEFAULT_ALLOW, DEFAULT_DENY);
   assert.deepEqual(home.calls().map((call) => call.argv), [defaults, custom, custom, defaults]);

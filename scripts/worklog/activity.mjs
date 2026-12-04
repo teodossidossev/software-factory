@@ -706,16 +706,30 @@ export function activityText(activity) {
 // ---------------------------------------------------------------------------------------------
 // The claude -p call of propose.sh and learn.sh.
 
-// claude's arguments: no settings source (none of the user's allow rules or hooks apply), dontAsk
-// (whatever is not allowed is refused), only the calendar's list tool, the Jira search and read
-// tools, Read, Grep and Glob allowed, and every write tool denied as a second line of defence.
+// The Atlassian MCP server the session gets from the script itself, as Approve's write session
+// does: a copy of ATLASSIAN_SERVER and ATLASSIAN_MCP_URL in factory/src/issue-import.ts:25-26,
+// which this script cannot import.
+const ATLASSIAN_SERVER = 'atlassian';
+const ATLASSIAN_MCP_URL = 'https://mcp.atlassian.com/v2/mcp';
+
+// claude's arguments: stream-json, so that the init event says which MCP servers are connected;
+// no settings source (none of the user's allow rules, hooks or own MCP servers apply), dontAsk
+// (whatever is not allowed is refused); the Atlassian server passed with --mcp-config when the
+// rules name the default one (another name is reachable only as a claude.ai connector); only the
+// calendar's list tool, the Jira search and read tools, Read, Grep and Glob allowed, and every
+// write tool denied as a second line of defence.
 export function claudeArgs(settings) {
   const server = `mcp__${settings.atlassian_server}__`;
+  const mcpConfig = settings.atlassian_server === ATLASSIAN_SERVER
+    ? ['--mcp-config', JSON.stringify({ mcpServers: { [ATLASSIAN_SERVER]: { type: 'http', url: ATLASSIAN_MCP_URL, alwaysLoad: true } } })]
+    : [];
   return [
     '-p',
-    '--output-format', 'json',
+    '--output-format', 'stream-json',
+    '--verbose',
     '--setting-sources', '',
     '--permission-mode', 'dontAsk',
+    ...mcpConfig,
     '--allowedTools', [settings.calendar_tool, `${server}searchJiraIssuesUsingJql`, `${server}executeRead`, 'Read', 'Grep', 'Glob'].join(','),
     '--disallowedTools', ['Bash', 'Write', 'Edit', 'NotebookEdit', 'WebFetch', 'WebSearch', 'Task', `${server}executeWrite`, `${server}executeDestructive`].join(','),
   ];
@@ -803,18 +817,68 @@ export function runClaude(args, input, cwd) {
   });
 }
 
-// The JSON value of the model's answer in claude's --output-format json envelope: its result,
-// without a code fence around it. promptPath: the prompt file the error message points to.
-export function unwrapAnswer(stdout, promptPath) {
-  let envelope;
-  try {
-    envelope = JSON.parse(stdout);
-  } catch { // reported as a missing JSON result
+// The events of claude's --output-format stream-json output: one JSON object per line; an empty
+// line, a line that is not JSON and a JSON value that is not an object are skipped.
+function streamEvents(stdout) {
+  const events = [];
+  for (const line of stdout.split('\n')) {
+    if (line.trim() === '') {
+      continue;
+    }
+    let event;
+    try {
+      event = JSON.parse(line);
+    } catch { // not an event: skipped
+      continue;
+    }
+    if (event !== null && typeof event === 'object' && !Array.isArray(event)) {
+      events.push(event);
+    }
+  }
+  return events;
+}
 
+// An MCP server's name as Claude Code puts it in tool names: every character outside
+// [A-Za-z0-9_-] becomes _, so the connector "claude.ai Google Calendar" is claude_ai_Google_Calendar.
+const toolName = (name) => String(name).replace(/[^A-Za-z0-9_-]/g, '_');
+
+// The status of the server name in the init event's mcp_servers: connected when one entry that
+// matches name is, else the first matching entry's status, else missing (no entry, or no init event).
+function serverStatus(init, name) {
+  const servers = Array.isArray(init?.mcp_servers) ? init.mcp_servers : [];
+  const matching = servers.filter((entry) => entry !== null && typeof entry === 'object' && typeof entry.name === 'string' && toolName(entry.name) === name);
+  if (matching.some((entry) => entry.status === 'connected')) {
+    return 'connected';
+  }
+  const status = matching[0]?.status;
+  return typeof status === 'string' && status !== '' ? status : 'missing';
+}
+
+// Fails on the first of the session's two servers that is not connected: the rules' Atlassian
+// server, then the calendar's server (calendar_tool between mcp__ and the last __).
+function checkServers(init, settings) {
+  const calendar = settings.calendar_tool.slice('mcp__'.length, settings.calendar_tool.lastIndexOf('__'));
+  for (const name of [settings.atlassian_server, calendar]) {
+    const status = serverStatus(init, name);
+    if (status !== 'connected') {
+      throw new WorklogError(`The MCP server "${name}" is not connected (${status}): sign in to it in Claude Code (/mcp in an interactive session), then run again.`);
+    }
+  }
+}
+
+// The JSON value of the model's answer in claude's --output-format stream-json output: the last
+// result event's result, without a code fence around it, once the first init event shows the
+// rules' Atlassian server and the calendar's server connected. promptPath: the prompt file the
+// error message points to; settings: the rules' front matter.
+export function unwrapAnswer(stdout, promptPath, settings) {
+  const events = streamEvents(stdout);
+  const envelope = events.findLast((event) => event.type === 'result');
+  if (envelope === undefined) {
     throw new WorklogError('claude -p did not print a JSON result; update Claude Code (claude update) and run again.');
   }
-  if (envelope === null || typeof envelope !== 'object' || typeof envelope.result !== 'string' || envelope.is_error === true || envelope.subtype !== 'success') {
-    throw new WorklogError(`claude -p ended without an answer (${envelope?.subtype ?? 'no result'}): ${firstLine(envelope?.result)}; run again, or check that claude runs and is signed in.`);
+  checkServers(events.find((event) => event.type === 'system' && event.subtype === 'init'), settings);
+  if (typeof envelope.result !== 'string' || envelope.is_error === true || envelope.subtype !== 'success') {
+    throw new WorklogError(`claude -p ended without an answer (${envelope.subtype ?? 'no result'}): ${firstLine(envelope.result)}; run again, or check that claude runs and is signed in.`);
   }
   const trimmed = envelope.result.trim();
   const fenced = /^```[A-Za-z]*[ \t]*\r?\n([\s\S]*?)\r?\n?```$/.exec(trimmed);
@@ -940,7 +1004,7 @@ async function propose(args, env) {
     section('The activity (activity.mjs --json)', JSON.stringify(activity, null, 2)),
     section('What each ticket\'s signals say', JSON.stringify(details.days[0].tickets, null, 2)),
   ].join('\n\n');
-  const value = unwrapAnswer(await runClaude(claudeArgs(rules.settings), input, claudeCwd(env)), 'scripts/worklog/prompts/propose.md');
+  const value = unwrapAnswer(await runClaude(claudeArgs(rules.settings), input, claudeCwd(env)), 'scripts/worklog/prompts/propose.md', rules.settings);
   const problem = checkProposal(value, date);
   if (problem !== undefined) {
     throw new WorklogError(`The model's answer is not a valid proposal: ${problem}; run again, and if it repeats, check scripts/worklog/prompts/propose.md.`);
@@ -975,7 +1039,7 @@ async function learn(args, env) {
     section('The template (worklog-rules.example.md)', readFileSync(EXAMPLE, 'utf8')),
     section('The activity (activity.mjs --json)', JSON.stringify(activity)),
   ].join('\n\n');
-  const value = unwrapAnswer(await runClaude(claudeArgs(settings), input, claudeCwd(env)), 'scripts/worklog/prompts/learn.md');
+  const value = unwrapAnswer(await runClaude(claudeArgs(settings), input, claudeCwd(env)), 'scripts/worklog/prompts/learn.md', settings);
   const problem = checkLearn(value);
   if (problem !== undefined) {
     throw new WorklogError(`The model's answer is not a valid draft: ${problem}; run again, and if it repeats, check scripts/worklog/prompts/learn.md.`);

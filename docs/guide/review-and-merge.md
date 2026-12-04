@@ -184,10 +184,10 @@ write, and your action.
 The Implementer writes the MR text by the [MR template](../../factory/HANDBOOK.md#mr-template): the
 title `<type>(<ticket>): <summary>` (at most 72 characters, also the commit header), then `## What`,
 `## Why`, `## How`, `## Why the change`, `## Special things to note`, `## Change outline`,
-`## Testing`, `## Screenshots` and `## Checklist`. The factory adds only the result of the workspace's
-test command, as `### Checks` under `## Testing`. Its own notes (the nits not applied, the review
-findings not fixed, an Accept over a stop and the simplifications you skipped) are shown under the
-text on the Merge request screen, and are never committed or pushed.
+`## Testing`, `## Screenshots` and `## Checklist`. The factory adds only the results of the
+workspace's test command and e2e command, as `### Checks` under `## Testing`. Its own notes (the
+nits not applied, the review findings not fixed, an Accept over a stop and the simplifications you
+skipped) are shown under the text on the Merge request screen, and are never committed or pushed.
 
 The text speaks to your colleagues: it never names the factory's decisions or findings by id, nor
 who decided what. The factory refuses a text that holds its notes' headings or such an id, and

@@ -350,6 +350,32 @@ refuses that here, but a file of the change a run wrote never reaches the commit
 preparation finds that the worktree no longer matches the reviewed iteration (What runs outside
 the sandbox), and the change goes back to review.
 
+## The workspace's e2e command
+
+A workspace's `e2e_command` runs specs the Implementer may have written too, so it runs in the same
+sandbox as the test command, with everything above, and three differences:
+
+- its network: the sandbox keeps its own network namespace, so it still reaches no host and no
+  port of this machine by itself. For each port of the workspace's `e2e_ports`, the factory puts
+  one Unix socket in a run directory of its own (only you can open it, and the sandbox sees it
+  read-only); behind that socket the factory's bridge connects only to `127.0.0.1:<port>` of this
+  machine. Inside the sandbox the factory's own forwarder, never job code, listens on `127.0.0.1`
+  and `::1` of each port before the command starts and passes each connection to its socket. So
+  the specs reach the listed ports and nothing else: no other local service, no Unix socket of
+  yours, no internet. A port that does not answer before the run makes it `e2e_unavailable`;
+- one run at a time on the machine: two runs on one backend break each other, so a run holds an
+  exclusive `flock(2)` lock on `e2e.lock` in the factory's state directory (by default
+  `~/.local/state/software-factory/e2e.lock`) while it runs. A job that has to wait says by whom
+  in its Stream (`e2e: waits for the e2e lock, held by <holder>`). Your own scripts take the same
+  lock with `flock ~/.local/state/software-factory/e2e.lock <command>`. The lock ends with the
+  process that holds it, so a crashed run never leaves it taken;
+- its inputs: `E2E_CHANGED_FILES` (a file in the run directory with the changed paths) and
+  `E2E_BASE_COMMIT`; and its own timeout, `SF_E2E_TIMEOUT_MS`, counted from the lock's grant.
+
+What the listed ports lead to is yours to choose: the run reaches the backend's data on those
+ports and can read and change it. List only the ports of a backend whose data a test may change,
+never one of a service that holds your real data.
+
 ## Point mode on other pages
 
 Point mode on a page that is not the dashboard (an app on `localhost:3000`, a public site) saves

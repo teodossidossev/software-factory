@@ -76,7 +76,7 @@ when the branch exists already (`branch_exists`), a worktree of the ticket is le
    (`SF_GATE=off`, or no Codex found) the Claude review reviews alone. Each reviewer reads the
    Task file, the Review brief, the rules and the ledger and returns `fix` or `clean` with items,
    each `blocker`, `major` or `nit`; in a joint round the iteration is clean only when both are.
-   Once a round was clean, a later round (after your message, a Tests Fix, a fix round) is a
+   Once a round was clean, a later round (after your message, a Tests or E2E Fix, a fix round) is a
    delta round: the reviewers judge the delta since that clean round, the rest of the change counts
    as accepted, and an item on a file the delta leaves alone is dropped unless the delta breaks that
    code or a message of yours after the clean round asks for it.

@@ -118,6 +118,11 @@ const span = (record: { started_at?: unknown; ended_at?: unknown } | undefined):
   return Number.isFinite(ms) && ms >= 0 ? ms : null;
 };
 
+// An iteration's working time in ms: meta.json's duration_ms when it is a number (the sum of its
+// turns, parked time left out), else ended_at − started_at (a meta.json without it).
+const workingMs = (meta: { started_at?: unknown; ended_at?: unknown; duration_ms?: unknown } | undefined): number | null =>
+  typeof meta?.duration_ms === 'number' && Number.isFinite(meta.duration_ms) && meta.duration_ms >= 0 ? meta.duration_ms : span(meta);
+
 // The durations of one finished job: per iteration its working turn (meta.json), its Claude review
 // (review.json with a verdict) and its gate (gate.json); each span of preparing_mr up to the next
 // state change in events.jsonl. A file that is missing or cannot be read is skipped.
@@ -130,7 +135,7 @@ async function jobSamples(jobs: JobStore, dir: JobDir & { job: Job }): Promise<S
   };
   const quiet = <T>(read: () => Promise<T>): Promise<T | undefined> => read().catch(() => undefined);
   for (let number = 1; number <= dir.job.iteration; number += 1) {
-    add(samples.working, span(await quiet(() => jobs.readMeta(dir.workspace, dir.name, number))));
+    add(samples.working, workingMs(await quiet(() => jobs.readMeta(dir.workspace, dir.name, number))));
     const review = await quiet(() => jobs.readReview(dir.workspace, dir.name, number));
     add(samples.claude, review !== undefined && 'verdict' in review ? span(review) : null);
     add(samples.codex, span(await quiet(() => jobs.readGate(dir.workspace, dir.name, number))));

@@ -344,7 +344,7 @@ export interface FileChange {
 
 export interface IterationMeta {
   iteration: number;
-  started_at: string;
+  started_at: string; // The ts of the iteration's first prompt in events.jsonl (src/iteration-time.ts): ended_at − started_at is its elapsed time, parked time and waits for the user included.
   ended_at: string;
   // Tool names of denied tool calls, in order; never their inputs.
   denials: string[];
@@ -358,7 +358,7 @@ export interface IterationMeta {
   cost_usd_total: number | null;
   // The Implementer session cost_usd_total is of; absent in a meta.json written without it.
   session_id?: string;
-  duration_ms: number | null;
+  duration_ms: number | null; // The working time: the sum of the duration_ms of the SDK results of the iteration's Implementer turns (no MR text turn), parked time and waits left out. Both fields the last drain's when events.jsonl cannot be read or holds no result of it, and in older meta.json files.
   // The commit the iteration's Patch is against; absent in a meta.json written without it.
   base_commit?: string;
   // The tree the factory's commit would have when the iteration was published (worktreeTree of
@@ -477,8 +477,8 @@ export interface Iteration {
 // removed placeholders, or a review's outcome, Codex event or Claude message.
 export type EventRecord = { ts: string; iteration: number } & (
   | { message: unknown }
-  // A prompt sent to the Implementer, with the names, types and sizes of its image blocks, never their bytes.
-  | { prompt: string; images?: Array<{ name: string; type: string; bytes: number }> }
+  // A prompt sent to the Implementer, with the names, types and sizes of its image blocks, never their bytes; mr_conflict: sent in MR preparation's conflict turn (preparing_mr with mr_conflict_turn).
+  | { prompt: string; images?: Array<{ name: string; type: string; bytes: number }>; mr_conflict?: true }
   | { state: { from: JobState | null; to: JobState; error?: { code: string; message: string } } }
   | { type: 'notify_failed'; channel: string; message: string }
   // Sandbox placeholders the factory removed from the work checkout (src/placeholders.ts).

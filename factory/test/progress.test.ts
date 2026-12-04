@@ -26,11 +26,12 @@ function job(workspace: string, ticket: string, state: JobState, extra: Partial<
 
 // A finished job with one iteration: a working turn of work minutes, a Claude review and a gate of
 // review and gate minutes (none when null), and preparing_mr for mr minutes.
-async function finished(jobs: JobStore, workspace: string, ticket: string, minutes: { work: number; review: number | null; gate: number | null; mr: number }): Promise<void> {
+// durationMs: meta.json's duration_ms (default null).
+async function finished(jobs: JobStore, workspace: string, ticket: string, minutes: { work: number; review: number | null; gate: number | null; mr: number }, durationMs: number | null = null): Promise<void> {
   await jobs.write(job(workspace, ticket, 'pushed'));
   await jobs.writeIteration(workspace, ticket, {
     report: '# Report', patch: Buffer.alloc(0),
-    meta: { iteration: 1, started_at: at(0), ended_at: at(minutes.work), denials: [], changed_files: [], patch_truncated: false, submodule_changed: [], cost_usd: null, cost_usd_total: null, duration_ms: null },
+    meta: { iteration: 1, started_at: at(0), ended_at: at(minutes.work), denials: [], changed_files: [], patch_truncated: false, submodule_changed: [], cost_usd: null, cost_usd_total: null, duration_ms: durationMs },
   });
   if (minutes.review !== null) {
     await jobs.writeReview(workspace, ticket, 1, { reviewer: 'claude', verdict: 'clean', summary: '', items: [], accepted_sensitive: [], cost_usd: null, started_at: at(minutes.work), ended_at: at(minutes.work + minutes.review) });
@@ -192,4 +193,16 @@ test('History: the durations of the workspace\'s finished jobs, every workspace\
   const later = await history.of('small');
   assert.equal(later.working!.median, 21 * MIN);
   assert.equal(later.mr_text, 3 * MIN);
+});
+
+test('History (SF-342): an iteration\'s working sample is its duration_ms when that is a number, parked time left out; with duration_ms null its ended_at − started_at', async () => {
+  const jobs = new JobStore(join(temp, 'progress-working'));
+  // Parked for most of an hour: 5 working minutes of a 60-minute span.
+  await finished(jobs, 'w', 'P-1', { work: 60, review: null, gate: null, mr: 1 }, 5 * MIN);
+  // An older meta.json without duration_ms: its span.
+  await finished(jobs, 'w', 'P-2', { work: 9, review: null, gate: null, mr: 1 });
+  // duration_ms 0 is a number too.
+  await finished(jobs, 'w', 'P-3', { work: 30, review: null, gate: null, mr: 1 }, 0);
+  const durations = await new History(jobs, () => NOW).of('w');
+  assert.deepEqual(durations.working, { p25: 2.5 * MIN, median: 5 * MIN, p75: 7 * MIN });
 });

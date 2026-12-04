@@ -119,12 +119,13 @@ const ROW = z.strictObject({
   jira: JIRA.nullable(),
   deleted: z.boolean(),
   // The last write to Jira (null until Approve writes the row) and why the row is not in Jira as it
-  // is: the write's failure, or NOT_WRITTEN_YET for an action Approve does not write (null when none).
+  // is: the write's failure (null when none).
   result: z.enum(['logged', 'failed']).nullable(),
   reason: z.string().nullable(),
-  // An add whose write Jira may hold without the factory knowing it (sent without a confirmation,
-  // or sf serve stopped while it was written): the issue, time and start it was written with.
-  // Until a retry checks Jira for it, these stay as they are (applyRowEdits); absent otherwise.
+  // An add, or a move, whose write Jira may hold without the factory knowing it (sent without a
+  // confirmation, or sf serve stopped while it was written): the issue, time and start it was
+  // written with (a move's: those its add takes). Until a retry checks Jira for it, these stay as
+  // they are (applyRowEdits); absent otherwise.
   unconfirmed: SENT.optional(),
 });
 export type Row = z.infer<typeof ROW>;
@@ -427,18 +428,27 @@ export function withProposal(day: Day, proposal: Proposal, now: Date): Day {
 
 // ---------- Approve's results ----------
 
-// The reason of a row whose action (move, delete) Approve does not write yet.
-export const NOT_WRITTEN_YET = 'needs SF-335';
 export const INTERRUPTED = 'interrupted: sf serve stopped while the worklogs were written. Approve again: the retry checks Jira for them first.';
 
-// The actions Approve writes.
-export const WRITTEN_ACTIONS: readonly RowAction[] = ['add', 'update'];
+// The actions Approve writes: every action.
+export const WRITTEN_ACTIONS: readonly RowAction[] = ['add', 'update', 'delete', 'move'];
 
 // One row's result of Approve's writes (src/worklog-jira.ts): in Jira with this worklog id (an
-// add written or found there, an update confirmed or shown done), or failed. A worklog Jira already
-// had gives its comment too; a failed row says whether Jira may hold its write all the same
-// (unconfirmed).
-export type WrittenRow = { row: string; worklog_id: string; comment?: string } | { row: string; reason: string; unconfirmed: boolean };
+// add or a move's add written or found there, an update confirmed or shown done), deleted from
+// Jira (a delete confirmed or shown done), or failed. A worklog Jira already had gives its comment
+// too; a failed row says whether Jira may hold its write all the same (unconfirmed), and a failed
+// move whose old worklog is gone says deleted.
+export type WrittenRow =
+  | { row: string; worklog_id: string; comment?: string }
+  | { row: string; deleted: true }
+  | { row: string; reason: string; unconfirmed: boolean; deleted?: true };
+
+// A failed add (or a move whose old worklog is gone): the row without its snapshot, its reason, and
+// its issue, time and start as unconfirmed when Jira may hold its write, else none.
+function failedAdd(given: Row, start: string | null | undefined, why: string, unconfirmed: boolean): Row {
+  const { unconfirmed: _before, ...row } = given;
+  return { ...row, jira: null, result: 'failed', reason: why, ...(unconfirmed && typeof start === 'string' ? { unconfirmed: { issue: row.issue, minutes: row.minutes, start } } : {}) };
+}
 
 // The day after Approve, each result read by its row's action. An add written or found in Jira
 // becomes a Jira row (its snapshot its own fields, with the comment Jira has for a worklog found
@@ -447,40 +457,51 @@ export type WrittenRow = { row: string; worklog_id: string; comment?: string } |
 // start as unconfirmed when Jira may hold its write, else none. An update in Jira takes the row's
 // issue, time and comment as its snapshot, without unsure, its result logged; a failed update
 // keeps its snapshot, unsure when Jira may hold the update (else as it was), with its reason. A
-// row whose action Approve does not write (move, delete) gets NOT_WRITTEN_YET. The day is logged
-// when no row has an action left, else partly_logged.
+// deleted row leaves the day. A failed delete keeps its snapshot as a failed update does. A move
+// in Jira on its new issue becomes a Jira row as a written add does; a failed move whose old
+// worklog is gone drops its snapshot and is a failed add; any other failed move keeps its snapshot,
+// and, when Jira may hold its delete, sets unsure and keeps (or sets) its issue, time and start as
+// unconfirmed, else drops unconfirmed and leaves unsure as it was. The day is logged when no row
+// has an action left, else partly_logged.
 export function withWriteResults(day: Day, results: readonly WrittenRow[], now: Date): Day {
   const byRow = new Map(results.map((result) => [result.row, result]));
   const starts = startTimes(day.rows);
-  const rows = day.rows.map((given, index): Row => {
+  const rows = day.rows.flatMap((given, index): Row[] => {
     const result = byRow.get(given.id);
     const action = rowAction(given);
-    if (result !== undefined && action === 'add') {
+    if (result === undefined || action === null) {
+      return [given];
+    }
+    if (!('reason' in result) && !('worklog_id' in result)) {
+      // Only a delete is deleted: the row leaves the day (the user's delete is already among the corrections).
+      return action === 'delete' ? [] : [given];
+    }
+    const start = starts[index];
+    if ('worklog_id' in result) {
+      // An add or a move written or found in Jira, an update confirmed or shown done: the row's own fields are its snapshot.
       const { unconfirmed: _before, ...row } = given;
-      const start = starts[index];
-      if (!('worklog_id' in result)) {
-        // An add is never deleted, so it has a start.
-        return { ...row, result: 'failed', reason: result.reason, ...(result.unconfirmed && typeof start === 'string' ? { unconfirmed: { issue: row.issue, minutes: row.minutes, start } } : {}) };
-      }
-      return { ...row, jira: { issue: row.issue, minutes: row.minutes, comment: result.comment ?? row.comment, worklog_id: result.worklog_id }, result: 'logged', reason: null };
+      return action === 'delete' ? [given] : [{ ...row, jira: { issue: row.issue, minutes: row.minutes, comment: result.comment ?? row.comment, worklog_id: result.worklog_id }, result: 'logged', reason: null }];
     }
-    if (result !== undefined && action === 'update' && given.jira !== null) {
-      if (!('worklog_id' in result)) {
-        return { ...given, jira: result.unconfirmed ? { ...given.jira, unsure: true } : given.jira, result: 'failed', reason: result.reason };
-      }
-      return { ...given, jira: { issue: given.issue, minutes: given.minutes, comment: given.comment, worklog_id: result.worklog_id }, result: 'logged', reason: null };
+    if (given.jira === null || (action === 'move' && result.deleted === true)) {
+      return [failedAdd(given, start, result.reason, result.unconfirmed)];
     }
-    return action !== null && !WRITTEN_ACTIONS.includes(action) ? { ...given, reason: NOT_WRITTEN_YET } : given;
+    const jira = result.unconfirmed ? { ...given.jira, unsure: true as const } : given.jira;
+    if (action !== 'move') {
+      return [{ ...given, jira, result: 'failed', reason: result.reason }];
+    }
+    const { unconfirmed: before, ...row } = given;
+    const sent = before ?? (typeof start === 'string' ? { issue: row.issue, minutes: row.minutes, start } : undefined);
+    return [{ ...row, jira, result: 'failed', reason: result.reason, ...(result.unconfirmed && sent !== undefined ? { unconfirmed: sent } : {}) }];
   });
   return { ...day, rows, state: rows.some((row) => rowAction(row) !== null) ? 'partly_logged' : 'logged', updated_at: now.toISOString() };
 }
 
-// A day left logging by an earlier sf serve: partly_logged, each add and update still to write
-// failed as INTERRUPTED and unconfirmed (its write may have been sent; the rows did not change
-// while the day was logging, so an add's issue, time and start are those it was written with; an
-// update's snapshot becomes unsure).
+// A day left logging by an earlier sf serve: partly_logged, each row with an action failed as
+// INTERRUPTED and unconfirmed (its write may have been sent; the rows did not change while the day
+// was logging, so an add's or a move's issue, time and start are those it was written with; an
+// update's, a delete's or a move's snapshot becomes unsure).
 export function interruptedWrites(day: Day, now: Date): Day {
-  return withWriteResults(day, day.rows.filter((row) => WRITTEN_ACTIONS.includes(rowAction(row))).map((row) => ({ row: row.id, reason: INTERRUPTED, unconfirmed: true })), now);
+  return withWriteResults(day, day.rows.filter((row) => rowAction(row) !== null).map((row) => ({ row: row.id, reason: INTERRUPTED, unconfirmed: true })), now);
 }
 
 // ---------- The store ----------

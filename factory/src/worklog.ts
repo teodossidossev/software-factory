@@ -340,12 +340,11 @@ export class Worklog {
   }
 
   // POST api/worklog/<date>/approve and sf worklog approve, on a pending or partly_logged day (a
-  // retry writes the adds and updates still to write). With an add or an update to write, the
-  // settings' site and hook are needed (worklog_jira_unset); the day becomes logging in the same
-  // step of the store's queue that checks it, the adds and updates are written
-  // (src/worklog-jira.ts), and the day ends logged or partly_logged with each row's result. A day
-  // without an add or an update closes at once: logged, or partly_logged while a row has an action
-  // Approve does not write (move, delete). Answers with the day, whatever the writes' outcome.
+  // retry writes the rows still to write). With a row to write (an add, update, delete or move),
+  // the settings' site and hook are needed (worklog_jira_unset); the day becomes logging in the
+  // same step of the store's queue that checks it, the rows are written (src/worklog-jira.ts), and
+  // the day ends logged or partly_logged with each row's result. A day with no row to write closes
+  // at once, logged. Answers with the day, whatever the writes' outcome.
   async approve(date: string): Promise<DayView> {
     checkDate(date);
     const settings = await this.#requireOn();
@@ -376,30 +375,42 @@ export class Worklog {
     try {
       result = await writeWorklogs({
         date, ...claimed.write, signal: stop.signal,
-        // An add is never deleted, so it has a start; an empty one would fail every row, not write it.
-        // An unconfirmed add goes with the issue, time and start its write was sent with (the rows
-        // keep them equal; these are what the retry's read must find). An update goes with its
-        // snapshot's worklog id and issue, unconfirmed when the snapshot is unsure.
-        rows: claimed.writes.map((row): WriteRow => (row.action === 'update' && row.jira !== null
-          ? { id: row.id, action: 'update', issue: row.issue, minutes: row.minutes, comment: row.comment, worklogId: row.jira.worklog_id, jiraIssue: row.jira.issue, unconfirmed: row.jira.unsure === true }
-          : {
-            id: row.id, action: 'add', comment: row.comment, unconfirmed: row.unconfirmed !== undefined,
-            ...(row.unconfirmed ?? { issue: row.issue, minutes: row.minutes, start: row.start ?? '' }),
-          })),
+        // An add (or a move) is never deleted, so it has a start; an empty one would fail every row,
+        // not write it. An unconfirmed add or move goes with the issue, time and start its write was
+        // sent with (the rows keep them equal; these are what the retry's read must find). An
+        // update, a delete and a move go with their snapshot's worklog id and issue; an update or a
+        // delete is unconfirmed when the snapshot is unsure, a move when the row is unconfirmed.
+        rows: claimed.writes.map((row): WriteRow => {
+          const added = { comment: row.comment, ...(row.unconfirmed ?? { issue: row.issue, minutes: row.minutes, start: row.start ?? '' }) };
+          if (row.jira === null || row.action === 'add') {
+            return { id: row.id, action: 'add', ...added, unconfirmed: row.unconfirmed !== undefined };
+          }
+          const inJira = { id: row.id, issue: row.issue, minutes: row.minutes, comment: row.comment, worklogId: row.jira.worklog_id, jiraIssue: row.jira.issue, unconfirmed: row.jira.unsure === true };
+          return row.action === 'move'
+            ? { ...inJira, action: 'move', ...added, unconfirmed: row.unconfirmed !== undefined }
+            : { ...inJira, action: row.action === 'delete' ? 'delete' : 'update' };
+        }),
         claudePath: this.#write.claudePath, model: this.#write.model, session: this.#write.writeSession,
       });
     } catch (error) { // writeWorklogs answers every failure itself; anything else is logged, not stored
       console.error(error);
       const failure = 'The writes failed inside the factory; see sf serve\'s log, then approve again.';
-      // Whether a write was sent is unknown: every add and update may be in Jira (an update's
-      // snapshot becomes unsure).
+      // Whether a write was sent is unknown: every row sent may be in Jira (an add keeps its issue,
+      // time and start; an update's, delete's or move's snapshot becomes unsure, and a move keeps
+      // its issue, time and start too).
       result = { rows: claimed.writes.map((row): RowResult => ({ row: row.id, result: 'failed', reason: failure, unconfirmed: true })), failure };
     }
+    const written = (row: RowResult): WrittenRow => {
+      switch (row.result) {
+        case 'failed': return { row: row.row, reason: row.reason, unconfirmed: row.unconfirmed, ...(row.deleted === true ? { deleted: true as const } : {}) };
+        case 'deleted': return { row: row.row, deleted: true };
+        case 'skipped_duplicate': return { row: row.row, worklog_id: row.worklog_id, comment: row.comment };
+        default: return { row: row.row, worklog_id: row.worklog_id };
+      }
+    };
     const day = await this.store.serial(async () => {
       try {
-        const ended = withWriteResults(await this.#day(date), result.rows.map((row): WrittenRow => (row.result === 'failed'
-          ? { row: row.row, reason: row.reason, unconfirmed: row.unconfirmed }
-          : row.result === 'skipped_duplicate' ? { row: row.row, worklog_id: row.worklog_id, comment: row.comment } : { row: row.row, worklog_id: row.worklog_id })), this.#now());
+        const ended = withWriteResults(await this.#day(date), result.rows.map(written), this.#now());
         await this.store.writeDay(ended);
         return ended;
       } finally {

@@ -197,12 +197,14 @@ test('rows, Generate now, approve and dismiss: the row rules, the actions, start
     assert.deepEqual(error(await t.remotePost(`api/worklog/${DAY}/approve`, { confirm: DAY })), { status: 409, code: 'worklog_jira_unset' });
     assert.equal(parsed(await t.get(`api/worklog/${DAY}`)).state, 'pending');
     assert.equal((await t.post('api/worklog/settings', { site: 'example.atlassian.net', hook: t.command })).status, 200);
-    // The fake session writes nothing: the adds fail, the deleted Jira row needs the next version; the answer is the day.
+    // The fake session writes nothing: the adds fail, the deleted Jira row's worklog id (wl-1) is no
+    // Jira id, so its delete fails before the session; the answer is the day.
     const approved = await t.remotePost(`api/worklog/${DAY}/approve`, { confirm: DAY });
     assert.deepEqual([approved.status, parsed(approved).result.state], [200, 'partly_logged']);
     const unwritten = 'not written: the session ended without a write of it that passed the checks';
+    const notJiraId = 'worklog id "wl-1" is not a Jira worklog id (digits only), so Approve does not change it: make the change in Jira by hand';
     assert.deepEqual(parsed(approved).result.rows.map((row: any) => [row.id, row.action, row.result, row.reason]), [
-      ['r1', 'add', 'failed', unwritten], ['r3', 'delete', null, 'needs SF-335'],
+      ['r1', 'add', 'failed', unwritten], ['r3', 'delete', 'failed', notJiraId],
       ['r4', 'add', 'failed', unwritten], ['r5', 'add', 'failed', unwritten],
       ['r6', 'add', 'failed', unwritten],
     ]);

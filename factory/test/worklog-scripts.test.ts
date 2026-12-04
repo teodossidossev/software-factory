@@ -819,6 +819,40 @@ test('jira-worklog-hook.py: an update with a worklogId of digits and valid input
   assertDenied(update({}, { notify: false }), /keys notify not allowed in a worklog call/);
 });
 
+test('jira-worklog-hook.py: a delete (an edit to 0h with issueIdOrKey and a worklogId of digits, cloudId at the top level or in inputs) passes; 0h without a worklogId, with comment, started or another input, and 0m or 0h 0m with a worklogId are denied', { skip: noPython }, () => {
+  const remove = (inputs: Record<string, unknown>, top: Record<string, unknown> = {}) =>
+    worklogCall({ name: 'addOrEditJiraIssueWorklog', inputs: { issueIdOrKey: 'ABC-12', worklogId: '10001', timeSpent: '0h', ...inputs }, ...top });
+  assertSilent(remove({}, { cloudId: 'example.atlassian.net' }));
+  assertSilent(remove({ cloudId: 'example.atlassian.net' }));
+  assertSilent(remove({ issueIdOrKey: '10042', worklogId: '9'.repeat(20) }));
+  // Without a worklogId, 0h is an add's invalid timeSpent.
+  assertDenied(add({ timeSpent: '0h' }, { cloudId: 'example.atlassian.net' }), /timeSpent must be/);
+  // With any other input, the update's reasons.
+  assertDenied(remove({ comment: '' }), /timeSpent must be/);
+  assertDenied(remove({ comment: 'gone' }), /timeSpent must be/);
+  assertDenied(remove({ started: '2026-03-03T09:00:00.000+0100' }), /changing a worklog's start \(started with a worklogId\) is not allowed/);
+  assertDenied(remove({ adjustEstimate: 'auto' }), /inputs adjustEstimate not allowed; an update takes only/);
+  for (const invalid of ['0m', '0h 0m', '0', 0]) {
+    assertDenied(remove({ timeSpent: invalid }), /timeSpent must be/);
+  }
+  // The delete's own values: today's reasons.
+  for (const invalid of ['', 'wl-1', '1'.repeat(21), '1\n', 10001, null]) {
+    assertDenied(remove({ worklogId: invalid }), /worklogId must be a string of 1 to 20 digits/);
+  }
+  assertDenied(remove({ issueIdOrKey: 'not a key' }), /issueIdOrKey must be/);
+  const noIssue = remove({});
+  delete (noIssue.tool_input.inputs as Record<string, unknown>).issueIdOrKey;
+  assertDenied(noIssue, /issueIdOrKey must be/);
+  assertDenied(remove({ cloudId: null }), /cloudId must be/);
+  assertDenied(remove({}, { cloudId: '' }), /cloudId must be/);
+  assertDenied(remove({}, { notify: false }), /keys notify not allowed in a worklog call/);
+  assertDenied(worklogCall({ name: 'deleteJiraIssueWorklog', inputs: { issueIdOrKey: 'ABC-12', worklogId: '10001', timeSpent: '0h' } }, 'mcp__atlassian__executeDestructive'), /deleteJiraIssueWorklog is not allowed/);
+  // The forms are checked the same under either execute tool (the guide says so): the tool alone decides nothing.
+  const destructive = (call: ReturnType<typeof remove>) => ({ ...call, tool_name: 'mcp__atlassian__executeDestructive' });
+  assertSilent(destructive(remove({}, { cloudId: 'example.atlassian.net' })));
+  assertDenied(destructive(remove({ comment: 'gone' })), /timeSpent must be/);
+});
+
 test('jira-worklog-hook.py: other calls pass through with no output', { skip: noPython }, () => {
   assertSilent(worklogCall({ name: 'createJiraIssue', inputs: { projectKey: 'ABC', summary: 'x', visibility: 'any' }, extra: 1 }));
   assertSilent(worklogCall({ name: 'deleteJiraIssue', inputs: { issueIdOrKey: 'ABC-12' } }, 'mcp__atlassian__executeDestructive'));

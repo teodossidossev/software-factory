@@ -5,16 +5,17 @@
 // Fix (DL-3, DL-4); a security path of the delta is gated full and reviewed whole (DL-5); a light delta
 // after a gate fix runs the gate, from the baseline, its delta built or skipped (DL-6, DL-8, DL-10);
 // a delta that can no longer be rebuilt for its review is recorded as skipped and reviewed whole (DL-10);
+// a delta exists only on the baseline's base: a rebase that moved it makes the round whole;
 // a path accepted at the baseline and left alone needs no new acceptance (DL-7); an Accept over a
 // stop sets no baseline (DL-9).
 import assert from 'node:assert/strict';
-import { readFile, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { LIGHT_SKIPPED } from '../src/gate-level.js';
 import { JobStore } from '../src/jobs.js';
 import { writeTask } from '../src/task-file.js';
-import { call, codexLog, codexScript, type Env, fakeCodex, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, waitFor } from './support/harness.js';
+import { call, codexLog, codexScript, type Env, fakeCodex, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, waitFor } from './support/harness.js';
 
 const T = 'DL-1';
 const GATE_CLEAN = { verdict: 'clean', summary: 'Codex found it right.', items: [], accepted_sensitive: [] };
@@ -224,6 +225,54 @@ test('DL-10: a delta built at publish whose baseline tree is gone when its revie
     assert.deepEqual((await store(env).readMeta('app', T, 2)).delta, { from: 1, skipped: why });
     const whole = (await reviewLog(env)).at(-1)!.prompt;
     assert.ok(whole.includes('\n<patch>\ndiff --git a/src/app.css') && !whole.includes('\n<delta_patch from='), whole);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('a delta exists only on the baseline\'s base: a delta round on the same base keeps it; after a conflicting rebase resolved to the job\'s side the round is whole, gated whole, and the gate\'s item on the reverted file is kept', async () => {
+  const env = await deltaEnv('delta-rebased');
+  await script(env, [
+    FIRST, mrTurn, CSS_FIX, mrTurn,
+    // The conflict turn takes the job's side of src/app.ts, undoing the target's change to it.
+    turn({ 'src/app.ts': 'export const a = 1;\n' }, 'Kept our src/app.ts.'),
+    turn({ 'src/app.ts': 'export const a = 0; // checked\n' }, '| R1 | fixed | Kept the check. |'), mrTurn,
+  ]);
+  await codexScript(env, [{ output: GATE_CLEAN }, { output: GATE_CLEAN }, { output: untouched('') }, { output: GATE_CLEAN }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: T });
+    await waitFor(served, T, 'ready_for_human_review', 1);
+    // The target moves: a security fix of its own src/app.ts, which the job also adds (the checkout,
+    // on main, is the one the worktree belongs to).
+    const worktree = (await store(env).read('app', T))!.worktree!;
+    const checkout = dirname(git(worktree, 'rev-parse', '--path-format=absolute', '--git-common-dir').trim());
+    await mkdir(join(checkout, 'src'), { recursive: true });
+    await writeFile(join(checkout, 'src', 'app.ts'), 'export const a = 0; // checked\n');
+    git(checkout, 'add', 'src/app.ts');
+    git(checkout, 'commit', '-q', '-m', 'security fix');
+    const moved = git(checkout, 'rev-parse', 'main').trim();
+
+    // The same base: iteration 2's delta is built from iteration 1 (the control); its MR preparation
+    // then rebases onto the moved target, and the conflict turn resolves it to the job's side.
+    await say(env, 'Make', 'the', 'colour', 'blue');
+    await waitFor(served, T, 'ready_for_human_review', 4);
+    const [first, second, third] = [await store(env).readMeta('app', T, 1), await store(env).readMeta('app', T, 2), await store(env).readMeta('app', T, 3)];
+    assert.equal(second.base_commit, first.base_commit);
+    assert.deepEqual(second.delta, { from: 1, from_tree: first.commit_tree, files: [{ path: 'src/app.css', status: 'modified', sensitive: 'no', scope: 'none', additions: 1, deletions: 1 }] });
+    assert.equal(third.base_commit, moved);
+    // Its tree is iteration 2's: compared by trees alone, the revert of the target's change is no change.
+    assert.equal(third.commit_tree, second.commit_tree);
+    assert.deepEqual(third.delta, { from: 2, skipped: 'the base changed since iteration 2' });
+    const decided = await level(env, 3);
+    assert.equal(decided.ran, true);
+    assert.equal(decided.reasons.at(-1), 'whole change: the base changed since iteration 2');
+    const whole = (await reviewLog(env))[2]!.prompt;
+    assert.ok(whole.includes('\n<patch>\n') && !whole.includes('\n<delta_patch from='), whole);
+    // The gate's major on src/app.ts, the reverted file, is kept and becomes the Fix.
+    const gate = await store(env).readGate('app', T, 3);
+    assert.ok(gate !== undefined && 'verdict' in gate && gate.dropped === undefined, JSON.stringify(gate));
+    assert.deepEqual((await store(env).readLedger('app', T)).map((entry) => [entry.id, entry.path]), [['R1', 'src/app.ts:1']]);
   } finally {
     await stop(served);
   }

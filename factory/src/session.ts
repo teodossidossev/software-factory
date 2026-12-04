@@ -177,9 +177,18 @@ export function sessionAllowedTools(options: Pick<SessionOptions, 'allowCommands
   return commands.map((command) => `Bash(${command})`);
 }
 
+// Who a prompt is from: the user (their own words, or a note or comments they chose to send) or
+// the factory (every prompt it builds on its own, and every continuation and stall resend).
+export type PromptSender = 'user' | 'factory';
+
 interface Queued {
   prompt: string;
   disallowedTools: string[];
+  // Who sent it: the sender given to send(); 'factory' for a continuation or a resend, whoever sent the turn.
+  by: PromptSender;
+  // The user's own words in a 'user' prompt the factory wrapped in text of its own before them (a
+  // Resume's message after the job's rule blocks); absent otherwise, and on a continuation or resend.
+  said?: string | undefined;
   // The image blocks sent after the prompt text; a continuation has none.
   images?: ImageRef[] | undefined;
   // Continuations sent before this prompt in its chain: 0 for a prompt sent, n for the nth continuation.
@@ -223,8 +232,8 @@ export interface SessionHooks {
   // Every SDK message, in order; awaited before the next one is handled.
   message(message: SDKMessage): Promise<void>;
   // A prompt is about to be sent as a turn; continued: as in Queued (0 starts a chain); images: the
-  // image blocks that go with it, if any.
-  prompt(prompt: string, continued: number, images?: ImageRef[]): Promise<void>;
+  // image blocks that go with it, if any; by and said: who it is from and the user's own words, as in Queued.
+  prompt(prompt: string, continued: number, images: ImageRef[] | undefined, by: PromptSender, said?: string): Promise<void>;
   // A turn ended at maxTurns; without this hook it fails with max_turns as any failed turn.
   turnLimit?(turn: LimitedTurn): Promise<LimitAnswer>;
   // A turn's stream stayed open the grace time after its result (waitedS: that time in seconds); the
@@ -343,12 +352,14 @@ export class ImplementerSession {
   }
 
   // images: sent after the prompt text in the same user message; without any, the prompt
-  // goes to query() as the string.
-  send(prompt: string, disallowedTools: string[], images?: ImageRef[]): void {
+  // goes to query() as the string. by: who the prompt is from; 'user' only for the user's own words
+  // or a note or comments they chose to send, so anything else is never read as theirs. said: with
+  // 'user', the user's own words when the prompt puts text of the factory's before them.
+  send(prompt: string, disallowedTools: string[], images?: ImageRef[], by: PromptSender = 'factory', said?: string): void {
     if (this.#closed) {
       throw new Error('The session is closed.');
     }
-    this.#queue.push({ prompt, disallowedTools, continued: 0, stalls: 0, ...(images !== undefined && images.length > 0 ? { images } : {}) });
+    this.#queue.push({ prompt, disallowedTools, by, ...(by === 'user' && said !== undefined ? { said } : {}), continued: 0, stalls: 0, ...(images !== undefined && images.length > 0 ? { images } : {}) });
     if (!this.#running) {
       this.#running = true;
       this.#drained = this.#drain();
@@ -424,7 +435,7 @@ export class ImplementerSession {
     if ('stop' in answer) {
       return answer.stop;
     }
-    return turn.continued < allowed ? { prompt: answer.prompt, disallowedTools: turn.disallowedTools, continued: turn.continued + 1, stalls: turn.stalls } : undefined;
+    return turn.continued < allowed ? { prompt: answer.prompt, disallowedTools: turn.disallowedTools, by: 'factory', continued: turn.continued + 1, stalls: turn.stalls } : undefined;
   }
 
   // The turn that runs next after a failed one: its continuation after the turn limit, or its
@@ -459,7 +470,7 @@ export class ImplementerSession {
     if (action === 'stopped' || this.#closed) {
       throw error;
     }
-    return { prompt: `${turn.prompt}\n\n${stallNote(error.stall)}`, disallowedTools: turn.disallowedTools, continued: turn.continued, stalls: turn.stalls + 1 };
+    return { prompt: `${turn.prompt}\n\n${stallNote(error.stall)}`, disallowedTools: turn.disallowedTools, by: 'factory', continued: turn.continued, stalls: turn.stalls + 1 };
   }
 
   // The Bash sandboxes the query's Claude Code left behind end once it has exited: looked
@@ -512,7 +523,7 @@ export class ImplementerSession {
   async #turn(next: Queued): Promise<TurnResult> {
     const { prompt, disallowedTools, images } = next;
     this.#calls = [];
-    await this.#hooks.prompt(prompt, next.continued, images);
+    await this.#hooks.prompt(prompt, next.continued, images, next.by, next.said);
     // Closed while the hook ran (it reads the worktree): no turn starts.
     if (this.#closed) {
       throw new TurnError('closed', 'The session was closed before the turn started.');

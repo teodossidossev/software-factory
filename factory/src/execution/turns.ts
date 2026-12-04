@@ -177,7 +177,7 @@ export class TurnsPart {
         }),
       },
       {
-        prompt: async (prompt, continued, images) => {
+        prompt: async (prompt, continued, images, by, said) => {
           const current = await this.#store.jobs.read(name, ticket);
           iteration = (current?.iteration ?? 0) + 1;
           // The images by name, type and size only, never their bytes.
@@ -187,7 +187,7 @@ export class TurnsPart {
           })));
           // mr_conflict: MR preparation's conflict turn, which counts toward the iteration's time (src/iteration-time.ts).
           const conflict = current?.state === 'preparing_mr' && current.mr_conflict_turn;
-          await this.#store.jobs.appendEvent(name, ticket, { ts: now(), iteration, prompt, ...(sent !== undefined ? { images: sent } : {}), ...(conflict ? { mr_conflict: true as const } : {}) });
+          await this.#store.jobs.appendEvent(name, ticket, { ts: now(), iteration, prompt, by, ...(said !== undefined ? { said } : {}), ...(sent !== undefined ? { images: sent } : {}), ...(conflict ? { mr_conflict: true as const } : {}) });
           start = await this.#worktreeState(cwd, current);
           // A prompt sent starts a new chain: the continuations of the last one no longer show.
           if (continued === 0 && current?.turn_limit !== undefined) {
@@ -423,7 +423,7 @@ export class TurnsPart {
       console.error(error);
       return undefined;
     });
-    const delta = clean === undefined ? {} : { delta: await iterationDelta(live.cwd, clean, baseline, { tree: commitTree, truncated: built.truncated, files: changes }) };
+    const delta = clean === undefined ? {} : { delta: await iterationDelta(live.cwd, clean, baseline, { tree: commitTree, truncated: built.truncated, files: changes, base_commit: job.base_commit! }) };
     const sections = [outcome.text.trim() || '(The Implementer wrote no report text.)', ...extraSections, changedFilesSection(built.files, built.truncated, changes), ...(checked.section === undefined ? [] : [checked.section])];
     if (outcome.denials.length > 0) {
       sections.push(['## Denied actions', '', ...outcome.denials.map((tool) => `- ${tool}`)].join('\n'));
@@ -789,7 +789,8 @@ export class TurnsPart {
         job = withoutQuickFix(job);
         await this.#store.jobs.write(job);
       }
-      session.send(factoryPrompt(this.withChange(text, ticket, change), ticket, job.iteration + 1, this.imagesLine(job), job.base_commit, workspace.testCommand !== undefined), DENIED_TOOLS);
+      // The user's own message (a planner note or last review comments they sent too); the held-back note goes in it on their behalf.
+      session.send(factoryPrompt(this.withChange(text, ticket, change), ticket, job.iteration + 1, this.imagesLine(job), job.base_commit, workspace.testCommand !== undefined), DENIED_TOOLS, undefined, 'user');
       return { state: job.state, queued };
     });
   }

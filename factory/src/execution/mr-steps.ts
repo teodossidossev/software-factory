@@ -13,7 +13,7 @@ import { type Forge, type ForgeKind, forgeFor } from '../forge.js';
 import { runGit } from '../git.js';
 import { checkTerms, commitsToCheck, GUARD_MAX_FIXES, GUARD_MAX_MR_TURNS, guardFixContent, guardFixCount, guardMessage, type GuardHit, type GuardTerm, maskedMrTextFailure, maskedMrTextProblem, maskTerms, MAX_GUARD_MESSAGE, redactAdded, scanBranch, scanChange, scanCommits, scanMrText, worktreeTree } from '../guard.js';
 import { checkBranchFree, isAncestor, savedRef, settleAfterPush, subjectOf } from '../handoff.js';
-import { handoffSensitive } from '../handoff-sensitive.js';
+import { handoffSensitive, partHandoffSensitive } from '../handoff-sensitive.js';
 import { claudeReviews, type FileChange, type Handover, type Job, type JobMr, type JobState, now } from '../jobs.js';
 import { pushedBranch, targetBranch } from '../continues.js';
 import { abortRebase, branchesOnOrigin, commitAndRebase, commitMessage, continueRebase, gitFailure, isUnreviewedReport, MAX_UNREVIEWED_PATHS, mergeRequestLink, messageText, mrMessage, mrProblems, mrTextProblem, originUrl, parseOrigin, PROTECTED_BRANCHES, pushBranch, readMrText, rebaseOnto, refuseGuardedLfs, rebaseInProgress, resolveTarget, rewriteMessage, sameMessage, unmergedPaths, unreviewedAgainMessage, unreviewedNote, validBranchName, withChecks, worktreesOn } from '../mr.js';
@@ -363,7 +363,8 @@ export class MrPart {
   // handoff in workspaces.json, else SF_HANDOFF) the factory hands it over to the workspace's
   // checkout at once (handed_over); a refusal leaves it in ready_for_human_review with the reason
   // (handoff_skipped), and so do hand-over off, naming the setting, and a change to a file the
-  // user's IDE or tools run (handoff_sensitive), which a person hands over. The worktree stays.
+  // user's IDE or tools run (handoff_sensitive), which a person hands over; for a part on a part,
+  // counted from the protected base, so the parts below count too. The worktree stays.
   // A quick fix's record goes here, either way; one from handed_over hands over again whatever
   // those settings say: the user had this change in the checkout, and the fix added no sensitive path.
   async #ready(job: Job, cwd: string, workspace: Workspace, mrText: string): Promise<void> {
@@ -376,7 +377,8 @@ export class MrPart {
     // read, the setting from the job's start (the hand-over then answers the checkout's problem).
     const own = (await this.#settings.resolve(job.workspace).catch(() => workspace)).handoff;
     const skip = job.quick_fix?.from === 'handed_over' ? undefined
-      : handoffOffNotice(own, this.#settings.config.handoff, job.ticket) ?? (await handoffSensitive(cwd, job.target_commit!, tip, this.#settings.config.sensitivePaths));
+      : handoffOffNotice(own, this.#settings.config.handoff, job.ticket) ?? (sitsOnPart(job) ? await partHandoffSensitive(cwd, targetBranch(job), tip, this.#settings.config.sensitivePaths)
+        : await handoffSensitive(cwd, job.target_commit!, tip, this.#settings.config.sensitivePaths));
     if (skip !== undefined) {
       ready = { ...ready, handoff_skipped: skip };
     } else {

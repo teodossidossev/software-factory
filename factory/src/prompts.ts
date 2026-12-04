@@ -306,12 +306,13 @@ function cutText(text: string, limit: number): string {
 // The lines inside a reviewer's <user_decisions> (src/review.ts): one <user_message> per message,
 // oldest first, each text cut to MAX_USER_MESSAGE_CHARS; the newest messages whose texts fit in
 // MAX_USER_DECISIONS_CHARS (the newest always), after a line counting the older ones left out;
-// "None." without messages.
+// "None." without messages. Every "</user_" in a text, in any case, is written "<\/user_", so a
+// message can close neither its <user_message> nor the <user_decisions> block early.
 export function userDecisionLines(messages: UserMessage[]): string[] {
   if (messages.length === 0) {
     return ['None.'];
   }
-  const texts = messages.map((message) => cutText(message.text.trimEnd(), MAX_USER_MESSAGE_CHARS));
+  const texts = messages.map((message) => cutText(message.text.trimEnd().replace(/<\/(user_)/giu, '<\\/$1'), MAX_USER_MESSAGE_CHARS));
   // The newest is always kept; then older ones while they fit, up to the first that does not.
   let first = texts.length - 1;
   let size = texts[first]!.length;

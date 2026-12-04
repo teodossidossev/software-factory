@@ -368,8 +368,10 @@ export async function filesOfTree(cwd: string, tree: string, paths: readonly str
 // src/review-delta.ts): the change from base's commit_tree (base: that iteration's meta.json,
 // undefined when it cannot be read) to tree, the new iteration's, limited to the paths of either
 // file list. Skipped, with why, when the baseline has no commit_tree or file list, a Patch was cut
-// at either end, or Git cannot compare the trees (a tree object gone).
-export async function iterationDelta(cwd: string, from: number, base: IterationMeta | undefined, to: { tree: string; truncated: boolean; files: FileChange[] }): Promise<IterationDelta> {
+// at either end, the new iteration's base (to.base_commit) is not the baseline's base_commit (a
+// rebase moved it: a file resolved back to the job's side would look unchanged between the trees),
+// or Git cannot compare the trees (a tree object gone).
+export async function iterationDelta(cwd: string, from: number, base: IterationMeta | undefined, to: { tree: string; truncated: boolean; files: FileChange[]; base_commit: string }): Promise<IterationDelta> {
   const skipped = (why: string): IterationDelta => ({ from, skipped: why });
   if (base === undefined) {
     return skipped(`the meta.json of iteration ${from} cannot be read`);
@@ -379,6 +381,9 @@ export async function iterationDelta(cwd: string, from: number, base: IterationM
   }
   if (base.patch_truncated || to.truncated) {
     return skipped(`the Patch of ${base.patch_truncated ? `iteration ${from}` : 'this iteration'} was cut at its size limit`);
+  }
+  if (base.base_commit !== to.base_commit) {
+    return skipped(`the base changed since iteration ${from}`);
   }
   const paths = [...new Set([...base.files, ...to.files].map((file) => file.path))];
   try {

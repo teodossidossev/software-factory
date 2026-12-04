@@ -125,7 +125,9 @@ refused), and the factory's test command passed in a sandbox without network on 
   follows the rule of a first round. A delta path that is sensitive, named by `may_touch`,
   security-relevant, in `SF_GATE_FULL_PATHS` or an agents' instructions file is reviewed whole and
   gates the round at level full; a marked path whose mark changed since the clean round is judged
-  again, by the reviewers, `sf accept` and MR preparation alike.
+  again, by the reviewers, `sf accept` and MR preparation alike. A delta exists only on the clean
+  round's base: once the base moved (a rebase of MR preparation, whose conflict turn could undo a
+  change of the target, or one made outside the job), the round is reviewed and gated whole.
 - **The Codex gate runs in a read-denying wrapper.** It sees no secrets and no other jobs. Secrets
   in its findings are masked. The wrapper refuses new Unix sockets, so the gate cannot reach your
   X server, session bus or other local services through one.
@@ -166,6 +168,13 @@ refused), and the factory's test command passed in a sandbox without network on 
   before or after (no other scheme, case, host, subdomain, port, credentials, path, query or
   fragment; no other claude.ai page, so the field is no open redirect). It is checked when it is
   saved and again before the page links it, and is opened only by your click.
+- **Only the messages you sent count as yours.** Each prompt records who sent it when it is
+  written: your own words (`sf say`, a quick fix, a Resume with a message) and a planner note or
+  last review comments you chose to Send are yours; everything the factory sends by itself is its
+  own, whatever its text. Only yours reach the reviewers as your decisions, count as evidence for
+  a contest and go to the Explainer, so a Report or a repository rule file that imitates the
+  factory's prompt is never read as you. Inside the reviewers' `<user_decisions>`, a closing
+  `</user_` in a message is escaped, so a message cannot end its block early.
 - **The Claude Code planner can only read, and write its prototypes.** `sf planner setup` gives
   the planning copy's sessions the factory's planning tools, reading tools, and Write and Edit in one
   folder outside the copy, the workspace's prototypes folder (`<planning folder>/prototypes/<workspace>/`);
@@ -215,7 +224,9 @@ refused), and the factory's test command passed in a sandbox without network on 
 - **A change to files your IDE or tools run is handed over only by you.** An automatic hand-over
   skips a change to a build file, a build wrapper, IDE or agent settings or Git hooks
   (`handoff_sensitive`), and one whose files cannot be listed; it waits until you have read it
-  and press *Hand over to my checkout*.
+  and press *Hand over to my checkout*. A part built on another part counts the parts below it
+  too, from where the change leaves its target branch, so a part below that waits for you holds
+  back every part on it; when that point cannot be found, it waits for you as well.
 - **A part built on another part is never pushed before it.** A Task can name `builds_on:` a
   ticket of the same workspace whose change is not merged yet. Its job then starts from the commit
   that ticket's job prepared, taken from the workspace's checkout: nothing is fetched or pushed for

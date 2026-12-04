@@ -435,7 +435,10 @@ export class ControlPart {
         const text = names.length > 0 ? `${this.#peers.turns.withChange(first, ticket, change)}\n\n${imagesChangedNote(names)}` : this.#peers.turns.withChange(first, ticket, change);
         // A new Implementer session has not seen the images: its first prompt carries their blocks.
         const blocks = next.session_id === null ? this.#peers.reviews.imageRefs(next, (await this.#store.jobs.readTaskCopy(workspaceName, ticket)) ?? '') : [];
-        this.#peers.turns.session(next, workspace).send(factoryPrompt(text, ticket, next.iteration + 1, this.#peers.turns.imagesLine(next), next.base_commit, workspace.testCommand !== undefined), DENIED_TOOLS, blocks);
+        // With the user's message it is theirs, recorded as said (a new session's rule blocks come before it); without one, the
+        // factory's "Continue where you stopped." (or first prompt).
+        const by = message.trim() !== '' ? 'user' : 'factory';
+        this.#peers.turns.session(next, workspace).send(factoryPrompt(text, ticket, next.iteration + 1, this.#peers.turns.imagesLine(next), next.base_commit, workspace.testCommand !== undefined), DENIED_TOOLS, blocks, by, by === 'user' ? message : undefined);
       } else {
         // The reviewers read the new Task file (copyTask writes it into the worktree and as their copy,
         // review-task.md) and its sha256 is recorded; task.md keeps what the Implementer was last given,

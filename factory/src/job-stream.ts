@@ -191,13 +191,19 @@ function withoutQuickFixNote(text: string): string {
   return start >= 0 && text.endsWith(`\n${QUICK_FIX_END}`) ? text.slice(0, start) : text;
 }
 
-async function promptEntry(prompt: string, ctx: StreamContext, sent: unknown): Promise<Draft> {
+// A prompt event's entry. by: its sender as recorded when it was written (src/session.ts), the only
+// thing that makes it the user's: a 'user' prompt is always the user's message, with the factory's
+// parts cut as below; a 'factory' prompt is never one, and one the rules below would read as the
+// user's (a Report or rule document holding the rules marker cut it short) is the factory's prompt,
+// its kind from its first line. An event without by (written before senders were recorded) shows
+// as these rules decide. said: the user's own words a 'user' prompt recorded (src/session.ts).
+async function promptEntry(prompt: string, ctx: StreamContext, sent: unknown, by: unknown, said: unknown): Promise<Draft> {
   // A turn's instruction sent again after a hung command (src/session.ts): the stalled prompt, then
   // the stall note as its last paragraph. It shows as the factory's continuation with the note as
   // its text, and is never one of the user's messages; checked on the whole prompt, before the rules
-  // block is cut, since the note comes after it.
+  // block is cut, since the note comes after it. A prompt the user sent is never read as one.
   const last = prompt.lastIndexOf('\n\n');
-  if (last >= 0 && prompt.startsWith(STALL_LEAD, last + 2)) {
+  if (by !== 'user' && last >= 0 && prompt.startsWith(STALL_LEAD, last + 2)) {
     const note = prompt.slice(last + 2);
     return { t: 'prompt', who: 'factory', kind: 'continue', text: note, first: note.split('\n')[0]!, task_changed: false };
   }
@@ -217,6 +223,19 @@ async function promptEntry(prompt: string, ctx: StreamContext, sent: unknown): P
   text = text.replace(LEADING_BLOCKS, '');
   const names = Array.isArray(sent) ? sent.map((image) => asRecord(image).name).filter((name): name is string => typeof name === 'string') : [];
   const images = names.length > 0 ? { images: names } : {};
+  // A 'user' prompt that records the user's own words (said): they are its text, whatever the
+  // factory put before them (a new session's rule blocks, which may hold the rules marker or an
+  // early </rules>); the Task change note, if any, comes after them.
+  if (by === 'user' && typeof said === 'string') {
+    const at = prompt.lastIndexOf(said);
+    const tail = at < 0 ? '' : prompt.slice(at + said.length);
+    const mark = tail.lastIndexOf(RULES_MARK);
+    return { t: 'user', who: 'you', text: said, task_changed: CHANGE_NOTE.test(mark < 0 ? tail : tail.slice(0, mark)), ...images };
+  }
+  const yours: Draft = { t: 'user', who: 'you', text, task_changed: taskChanged, ...images };
+  if (by === 'user') {
+    return yours;
+  }
   const first = text.split('\n')[0]!;
   const implement = /^\/implement \S+$/u.test(first);
   // A fix command in either form of implementCommand (src/execution/prompts.ts): with /implement, or
@@ -232,7 +251,9 @@ async function promptEntry(prompt: string, ctx: StreamContext, sent: unknown): P
       return { ...base, text: `${first}${left}`, who: 'factory', kind: 'implement' };
     }
   }
-  if (fix !== null && rest === '') {
+  // A factory prompt's fix command makes it a fix entry whatever follows (a Report holding the rules
+  // marker cut the pack short).
+  if (fix !== null && (rest === '' || by === 'factory')) {
     const number = Number(fix[1]);
     return { ...base, who: 'factory', kind: 'fix', fix_n: number, fix: fixSection(await ctx.taskCopy(), number) };
   }
@@ -245,7 +266,7 @@ async function promptEntry(prompt: string, ctx: StreamContext, sent: unknown): P
   if (text === CONTINUE || text === CONTINUE_PROMPT) {
     return { ...base, who: 'factory', kind: 'continue' };
   }
-  return { t: 'user', who: 'you', text, task_changed: taskChanged, ...images };
+  return by === 'factory' ? { ...base, who: 'factory', kind: implement ? 'implement' : 'continue' } : yours;
 }
 
 // The entries of one SDK message: of the Implementer, or of a Claude session in a review_message.
@@ -393,7 +414,7 @@ async function gateAgainEntry(record: Record<string, unknown>, it: number, ctx: 
 
 async function drafts(raw: string, record: Record<string, unknown>, it: number, ctx: StreamContext): Promise<Draft[]> {
   if (typeof record.prompt === 'string') {
-    return [await promptEntry(record.prompt, ctx, record.images)];
+    return [await promptEntry(record.prompt, ctx, record.images, record.by, record.said)];
   }
   if (record.state !== undefined) {
     const state = asRecord(record.state);
@@ -467,23 +488,30 @@ async function drafts(raw: string, record: Record<string, unknown>, it: number, 
 // The entries of one events.jsonl line (0-based number line); none for a line that is not a JSON
 // object or shows nothing.
 export async function lineEntries(raw: string, line: number, ctx: StreamContext): Promise<StreamEntry[]> {
+  const record = lineRecord(raw);
+  return record === undefined ? [] : recordEntries(raw, record, line, ctx);
+}
+
+// The JSON object of an events.jsonl line; undefined for a line that is not one.
+function lineRecord(raw: string): Record<string, unknown> | undefined {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch { // not JSON: the line shows nothing
-    return [];
+    return undefined;
   }
-  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return [];
-  }
-  const record = parsed as Record<string, unknown>;
+  return parsed === null || typeof parsed !== 'object' || Array.isArray(parsed) ? undefined : parsed as Record<string, unknown>;
+}
+
+async function recordEntries(raw: string, record: Record<string, unknown>, line: number, ctx: StreamContext): Promise<StreamEntry[]> {
   const it = Math.max(1, typeof record.iteration === 'number' ? record.iteration : 1);
   const ts = typeof record.ts === 'string' ? record.ts : null;
   const entries = await drafts(raw, record, it, ctx);
   return entries.map((entry, index) => ({ ...entry, k: entries.length === 1 ? String(line) : `${line}.${index}`, ts, it }));
 }
 
-// One of the user's own messages to the job: a prompt the Stream shows as the user's.
+// One of the user's own messages to the job: a prompt recorded as sent by the user (by: 'user'),
+// as the Stream shows it.
 // iteration: the iteration the turn publishes; at: the record's ts.
 export interface UserMessage {
   iteration: number;
@@ -491,9 +519,11 @@ export interface UserMessage {
   text: string;
 }
 
-// The user's own messages to the job, oldest first: the prompts of events.jsonl that lineEntries
-// gives as who: 'you', the factory's rules block, images lines and Task-change note already cut.
-// None when the job has no events.jsonl.
+// The user's own messages to the job, oldest first: the prompts of events.jsonl recorded as sent by
+// the user (by: 'user'; never an event without by, nor a prompt the factory built, whatever its
+// text), as lineEntries gives them: the words the prompt recorded (said) when it has them, else its
+// text with the factory's rules block, images lines and Task-change note cut. None when the job has
+// no events.jsonl.
 export async function jobUserMessages(jobs: JobStore, workspace: string, ticket: string): Promise<UserMessage[]> {
   const ctx = streamContext(jobs, workspace, ticket);
   const messages: UserMessage[] = [];
@@ -502,10 +532,11 @@ export async function jobUserMessages(jobs: JobStore, workspace: string, ticket:
     const lines = createInterface({ input: createReadStream(jobs.eventsPath(workspace, ticket), 'utf8'), crlfDelay: Infinity });
     for await (const raw of lines) {
       line += 1;
-      if (!raw.includes('"prompt"')) {
+      const record = raw.includes('"prompt"') ? lineRecord(raw) : undefined;
+      if (record === undefined || record.by !== 'user' || typeof record.prompt !== 'string') {
         continue;
       }
-      for (const entry of await lineEntries(raw, line, ctx)) {
+      for (const entry of await recordEntries(raw, record, line, ctx)) {
         if (entry.t === 'user' && entry.who === 'you') {
           messages.push({ iteration: entry.it, at: entry.ts, text: entry.text });
         }

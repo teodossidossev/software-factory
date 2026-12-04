@@ -78,10 +78,10 @@ async function fixture(name: string, explain?: Record<string, unknown>, job: Job
     report: REPORT, patch: Buffer.from(''),
     meta: { iteration: 3, started_at: T0, ended_at: T0, denials: [], changed_files: [], patch_truncated: false, submodule_changed: [], cost_usd: 0.5, cost_usd_total: 1.5, duration_ms: 10 },
   });
-  await jobs.appendEvent('app', 'T-1', { ts: '2026-11-06T08:00:00.000Z', iteration: 0, prompt: `/implement .software-factory/T-1.md${RULES}` });
-  await jobs.appendEvent('app', 'T-1', { ts: '2026-11-06T08:10:00.000Z', iteration: 1, prompt: `An old message of iteration one.${RULES}` });
-  await jobs.appendEvent('app', 'T-1', { ts: '2026-11-06T09:30:00.000Z', iteration: 2, prompt: `Let the undescribed expressions share one row.${RULES}` });
-  await jobs.appendEvent('app', 'T-1', { ts: '2026-11-06T09:40:00.000Z', iteration: 3, prompt: `/implement .software-factory/T-1.md Fix 2${RULES}` });
+  await jobs.appendEvent('app', 'T-1', { ts: '2026-11-06T08:00:00.000Z', iteration: 0, prompt: `/implement .software-factory/T-1.md${RULES}`, by: 'factory' });
+  await jobs.appendEvent('app', 'T-1', { ts: '2026-11-06T08:10:00.000Z', iteration: 1, prompt: `An old message of iteration one.${RULES}`, by: 'user' });
+  await jobs.appendEvent('app', 'T-1', { ts: '2026-11-06T09:30:00.000Z', iteration: 2, prompt: `Let the undescribed expressions share one row.${RULES}`, by: 'user' });
+  await jobs.appendEvent('app', 'T-1', { ts: '2026-11-06T09:40:00.000Z', iteration: 3, prompt: `/implement .software-factory/T-1.md Fix 2${RULES}`, by: 'factory' });
   return { jobs, config, job };
 }
 

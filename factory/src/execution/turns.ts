@@ -3,8 +3,7 @@
 // message; the Send of the planner's suggestion takes it too), requestFix and the Fix section the
 // factory appends, and goOn (the path after a verdict).
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
-import { constants } from 'node:fs';
-import { open, readFile, stat } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { join, resolve as resolvePath, sep } from 'node:path';
 import { type ImageRef, jobAttachment, type ResolvedImage, resolveTaskImages, sameImages, withoutImageData } from '../attachments.js';
 import { DEFAULT_TOOL_STALL_MIN } from '../config.js';
@@ -39,6 +38,7 @@ import type { RunnerRequest } from '../runner.js';
 import { implementerSkills, jobSkills } from '../skills.js';
 import type { JobStorePort, LivePort, LockPort, RunnerPort, SettingsPort, StopPort } from './ports.js';
 import { checkNotInCheckout, cutOffError } from './errors.js';
+import { evidenceLines } from './evidence-lines.js';
 import { changeNote, type FixPack, freshFixPrompt, implementCommand, readJobFindings } from './prompts.js';
 import { exists, type FixOptions, type Live } from './shared.js';
 
@@ -47,7 +47,6 @@ type Success = Extract<IdleOutcome, { ok: true }>;
 // The skill the Implementer's first prompt runs (/implement, firstPrompt) when chosen, and the event of its absence.
 const IMPLEMENT_SKILL = 'implement';
 const SKILL_MISSING = 'skill_missing';
-const MAX_EVIDENCE_BYTES = 1024 * 1024; // the largest file a Fix contest may cite by line; a larger one counts as none
 
 // The stops of the limits: the user's message at one starts their counts again.
 const LIMIT_STOPS: readonly string[] = ['iteration_limit', 'gate_rounds', 'gate_budget'];
@@ -375,18 +374,7 @@ export class TurnsPart {
       if (!file.startsWith(`${root}${sep}`)) {
         return undefined;
       }
-      // As readSteps reads: no-follow, non-blocking (a FIFO must not hold the runner), checked on the handle.
-      const handle = await open(file, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW).catch(() => undefined);
-      try {
-        const buffer = Buffer.alloc(MAX_EVIDENCE_BYTES + 1);
-        const read = handle !== undefined && (await handle.stat()).isFile() ? (await handle.read(buffer, 0, buffer.length, 0)).bytesRead : buffer.length;
-        const text = buffer.subarray(0, read).toString('utf8');
-        return read > MAX_EVIDENCE_BYTES ? undefined : text.split('\n').length - (text.endsWith('\n') ? 1 : 0);
-      } catch { // missing, a link, unreadable: no line count
-        return undefined;
-      } finally {
-        await handle?.close();
-      }
+      return evidenceLines(file);
     };
     // A test's name counts when a test file of the worktree (tracked or new) holds it.
     const testNamed = async (name: string): Promise<boolean> =>

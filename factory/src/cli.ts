@@ -41,7 +41,7 @@ import { callSocket, listenSocket, socketPath } from './ipc.js';
 import { type Job, type JobState, JobStore } from './jobs.js';
 import { localTime } from './local-time.js';
 import { collectMetrics, metricsLines } from './metrics.js';
-import { QueueStore, RunQueue } from './queue.js';
+import { passWanted, QueueStore, RunQueue } from './queue.js';
 import { followJobs, lockPath, runJob } from './runner.js';
 import { applyNetDefaults } from './net-defaults.js';
 import { notifyConfig, notifyTaskCheck, sendNotification, stateNotifier, testNotification } from './notify.js';
@@ -189,7 +189,7 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
   let dashboard: RunningDashboard | undefined;
   let scheduling = false;
   const reschedule = (job: Job, from: JobState | null): void => {
-    if (scheduling && from !== job.state) {
+    if (scheduling && passWanted(job, from)) {
       void runQueue.schedule();
     }
   };

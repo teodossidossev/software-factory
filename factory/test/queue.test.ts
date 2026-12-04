@@ -15,7 +15,7 @@ import { type ExclusiveScope, Execution } from '../src/execution.js';
 import { type Job, type JobState, JobStore, LIMIT_RETRY_MS, now } from '../src/jobs.js';
 import { localTime } from '../src/local-time.js';
 import type { Notification } from '../src/notify.js';
-import { LIMIT_RESET_HOLD_REASON, type PlanCheck, QueueStore, RunQueue, type RunQueueOptions } from '../src/queue.js';
+import { LIMIT_RESET_HOLD_REASON, passWanted, type PlanCheck, QueueStore, RunQueue, type RunQueueOptions } from '../src/queue.js';
 import { QUEUE_REMOVED_FILE, RemovedStore } from '../src/queue-by-itself.js';
 import { loadRegistry, resolveWorkspace, saveRegistry, setWorkspaceNotify, workspaceNotifyMode } from '../src/registry.js';
 import { followJobs } from '../src/runner.js';
@@ -484,6 +484,40 @@ test('lands_after: an entry waits until every ticket it lands after is merged in
   assert.equal(git(w.repo, 'rev-parse', 'origin/main').trim(), tip);
   view = await w.queue.view();
   assert.deepEqual(view.entries, []);
+});
+
+test('passWanted: a state change and an announce of a merged merge request ask for a pass; any other announce does not', () => {
+  const mr = (state: 'open' | 'merged' | 'closed') => ({ host: 'github' as const, number: 7, url: 'https://example.test/pr/7', state });
+  assert.equal(passWanted(jobRecord('app', 'P-1', 'ready_for_human_review'), 'working'), true);
+  assert.equal(passWanted(jobRecord('app', 'P-1', 'working'), null), true);
+  assert.equal(passWanted(jobRecord('app', 'P-1', 'pushed', { mr: mr('merged') }), 'pushed'), true);
+  assert.equal(passWanted(jobRecord('app', 'P-1', 'pushed', { mr: mr('open') }), 'pushed'), false);
+  assert.equal(passWanted(jobRecord('app', 'P-1', 'pushed', { mr: mr('closed') }), 'pushed'), false);
+  assert.equal(passWanted(jobRecord('app', 'P-1', 'pushed'), 'pushed'), false);
+});
+
+test('lands_after: once the recorded merge request of the ticket it lands after is merged, the next pass starts the entry, without the timer and without a fetch', TIMEOUT, async () => {
+  // An hour: no timer's pass can run during the test.
+  const w = await world('queue-merged-mr', { recheckMs: 3_600_000 });
+  const mr = { host: 'github' as const, number: 7, url: 'https://example.test/pr/7', state: 'open' as const };
+  await plan(w, 'D-1');
+  await w.jobs.write(jobRecord('app', 'D-1', 'pushed', { mr }));
+  await plan(w, 'Q-1', { landsAfter: 'D-1' });
+  await w.queue.add('app', 'Q-1');
+  await w.queue.idle();
+  // Q-1 waits for D-1 (its merge request is open); the pass fetched D-1's base once.
+  assert.deepEqual(w.execution.starts, []);
+  assert.deepEqual(w.execution.fetches, ['app main']);
+  assert.deepEqual((await w.queue.view()).entries.map((entry) => [entry.ticket, entry.waits_for]), [['Q-1', [{ workspace: 'app', ticket: 'D-1', state: 'pushed' }]]]);
+  // sf mr merge records the merge; the announce asks for one pass, which starts Q-1 and fetches nothing.
+  const merged = { ...(await w.jobs.read('app', 'D-1'))!, mr: { ...mr, state: 'merged' as const } };
+  await w.jobs.write(merged);
+  assert.equal(passWanted(merged, merged.state), true);
+  await settle(w.queue);
+  w.queue.close();
+  assert.deepEqual(w.execution.starts, ['app/Q-1']);
+  assert.deepEqual(w.execution.fetches, ['app main']);
+  assert.deepEqual((await w.queue.view()).entries, []);
 });
 
 test('a failed start leaves the ticket out of the queue with its error and the pass goes on; adding it again clears the error; job_limit keeps the entry in place; job_exists drops it without an error', TIMEOUT, async () => {

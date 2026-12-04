@@ -4,7 +4,7 @@
 // afterTaskCheck, afterJobChange).
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { pushedBranch } from '../continues.js';
+import { pushedBranch, targetBranch } from '../continues.js';
 import { FactoryError } from '../errors.js';
 import { runGit } from '../git.js';
 import { askForChanges, commitMessagePath, finishAsk, handOver, remoteBranch, type RemoteBranch, restoreConfig, takeBack, undoHandover } from '../handoff.js';
@@ -118,8 +118,11 @@ export class HandoverPart {
     const { ticket, branch } = job;
     if (handover.step === 'asking') {
       let message = 'sf serve restarted during Ask for changes; your edits are in the job\'s worktree; use sf say to go on.';
+      // The base the worktree was reset to, once finished: the job's base_commit from then on.
+      let based: { base_commit?: string } = {};
       try {
-        const { kept } = await this.#locks.gitLocked(job.workspace, () => finishAsk(checkout, worktree, ticket, handover));
+        const { kept, base } = await this.#locks.gitLocked(job.workspace, () => finishAsk(checkout, worktree, ticket, handover, targetBranch(job)));
+        based = { base_commit: base };
         if (kept.length > 0) {
           await this.handoverNote(job, `Ask for changes left these files in your checkout, changed after the snapshot: ${kept.join(', ')}.`);
         }
@@ -127,7 +130,7 @@ export class HandoverPart {
         message = `sf serve restarted during Ask for changes and it could not be finished (${(error as Error).message.slice(0, 300)}); your checkout is saved as refs/factory/${ticket}-ask.`;
       }
       // from: handed_over (asking cut off), or any later state still carrying the step but starting, failed and pushed (JOB_TRANSITIONS)
-      await this.#store.transition({ ...(await this.#endHandover(job)), worktree, prepared_commit: null }, 'needs_human', 'repair_handover', { code: 'ask_interrupted', message });
+      await this.#store.transition({ ...(await this.#endHandover(job)), worktree, prepared_commit: null, ...based }, 'needs_human', 'repair_handover', { code: 'ask_interrupted', message });
       return;
     }
     const undone = await this.#locks.gitLocked(job.workspace, () => undoHandover(checkout, worktree, ticket, handover)).catch((error: unknown) => {
@@ -570,7 +573,8 @@ export class HandoverPart {
   // worktree, and the checkout gives the branch back. A refusal before the switch (checkout_moved,
   // checkout_busy, checkout_changing, handover_refused) leaves everything as it was; a failure after
   // it is finished from the snapshot once more, else the job needs the user (ask_interrupted) and
-  // recover() finishes it. Returns the job without the record, with its worktree. Only under the lock.
+  // recover() finishes it. Returns the job without the record, with its worktree and, as its
+  // base_commit, the base the worktree was reset to (src/handoff.ts). Only under the lock.
   async askForChanges(job: Job, workspace: Workspace): Promise<Job> {
     const handover = this.checkHandedOverJob(job, 'sf say');
     const checkout = workspace.workCheckout;
@@ -580,9 +584,11 @@ export class HandoverPart {
       current = { ...current, handover: next };
       await this.#store.jobs.write(current);
     };
+    const target = targetBranch(job);
     let kept: string[];
+    let base: string;
     try {
-      ({ kept } = await this.#locks.gitLocked(job.workspace, () => askForChanges({ checkout, worktree, ticket: job.ticket, handover, record })));
+      ({ kept, base } = await this.#locks.gitLocked(job.workspace, () => askForChanges({ checkout, worktree, ticket: job.ticket, handover, target, record })));
     } catch (error) {
       const recorded = current.handover;
       if (recorded?.step !== 'asking' || (error instanceof FactoryError && error.code === 'checkout_changing')) {
@@ -592,7 +598,7 @@ export class HandoverPart {
         throw error;
       }
       try {
-        ({ kept } = await this.#locks.gitLocked(job.workspace, () => finishAsk(checkout, worktree, job.ticket, recorded)));
+        ({ kept, base } = await this.#locks.gitLocked(job.workspace, () => finishAsk(checkout, worktree, job.ticket, recorded, target)));
       } catch (again) {
         console.error(again);
         const message = `Ask for changes failed after your checkout was saved as refs/factory/${job.ticket}-ask (${(error as Error).message.slice(0, 300)}); sf serve finishes it when it starts again.`;
@@ -604,6 +610,6 @@ export class HandoverPart {
     if (kept.length > 0) {
       await this.handoverNote(current, `Ask for changes left these files in your checkout, changed after the snapshot: ${kept.join(', ')}.`);
     }
-    return { ...(await this.#endHandover(current)), worktree, prepared_commit: null };
+    return { ...(await this.#endHandover(current)), worktree, prepared_commit: null, base_commit: base };
   }
 }

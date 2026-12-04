@@ -12,7 +12,7 @@ import type { ReviewEffort } from './config.js';
 import { type DecisionDocs, reviewDecisionLines } from './decisions.js';
 import { type ClaudeTmp, makeSessionTmp, removeSessionTmp } from './host-tmp.js';
 import type { UserMessage } from './job-stream.js';
-import type { FileChange } from './jobs.js';
+import type { FileChange, GateRecord, ReviewRecord } from './jobs.js';
 import { type FixItem, fixItemLine, LEDGER_REF, type LedgerEntry, SCOPE_PROBLEM, SENSITIVE_PROBLEM, settledLines } from './ledger.js';
 import { handbookSection, userDecisionLines } from './prompts.js';
 import { acceptedLines, type DeltaMaterial, deltaLines, OUTSIDE_DELTA, OUTSIDE_DELTA_DESCRIPTION } from './review-delta.js';
@@ -579,13 +579,49 @@ export function scopeItem(path: string): ReviewItem {
 // The factory's fix items for the marked paths of an iteration a verdict did not accept: an
 // undeclared sensitive path not in accepted, then a path outside the Task's scope not in accepted.
 // A path that is both raises both items, each with its own ledger entry; accepted is by path, so
-// one acceptance settles both.
-export function unacceptedItems(files: FileChange[], accepted: readonly string[]): ReviewItem[] {
+// one acceptance settles both. acceptedBefore: the paths a verdict of an earlier iteration accepted
+// (acceptedBefore below); they raise no scope item while they stay out of scope, but an undeclared
+// sensitive path needs an acceptance in each round.
+export function unacceptedItems(files: FileChange[], accepted: readonly string[], acceptedBefore: readonly string[] = []): ReviewItem[] {
   const open = files.filter((change) => !accepted.includes(change.path));
   return [
     ...open.filter((change) => change.sensitive === 'undeclared').map((change) => sensitiveItem(change.path)),
-    ...open.filter((change) => change.scope === 'out').map((change) => scopeItem(change.path)),
+    ...open.filter((change) => change.scope === 'out' && !acceptedBefore.includes(change.path)).map((change) => scopeItem(change.path)),
   ];
+}
+
+// The paths a verdict of iterations 1 to iteration − 1 accepted: the union of accepted_sensitive
+// of every record with a verdict, Claude's review and the gate's, also of a round that no longer
+// applied. An iteration whose read throws is skipped, said in the log (eachRecord below reads each
+// record on its own, so one that cannot be read leaves the other); a record without a verdict (a
+// failed review) accepted nothing.
+export async function acceptedBefore(iteration: number, read: (n: number) => Promise<{ review?: ReviewRecord; gate?: GateRecord }>): Promise<string[]> {
+  const paths = new Set<string>();
+  for (let n = 1; n < iteration; n += 1) {
+    let records: { review?: ReviewRecord; gate?: GateRecord };
+    try {
+      records = await read(n);
+    } catch (error) {
+      console.error(error);
+      continue;
+    }
+    for (const record of [records.review, records.gate]) {
+      if (record !== undefined && 'verdict' in record) {
+        record.accepted_sensitive.forEach((path) => paths.add(path));
+      }
+    }
+  }
+  return [...paths];
+}
+
+// The records of one iteration as acceptedBefore reads them, each read on its own: one that cannot
+// be read (its read throws) is left out, said in the log, and the other reviewer's still counts.
+export async function eachRecord(review: () => Promise<ReviewRecord | undefined>, gate: () => Promise<GateRecord | undefined>): Promise<{ review?: ReviewRecord; gate?: GateRecord }> {
+  const skipped = (error: unknown): undefined => {
+    console.error(error);
+    return undefined;
+  };
+  return { review: await Promise.resolve().then(review).catch(skipped), gate: await Promise.resolve().then(gate).catch(skipped) };
 }
 
 // The items that block: blocker and major.

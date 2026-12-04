@@ -12,6 +12,7 @@ import { FactoryError } from './errors.js';
 import { type GitResult, runGit } from './git.js';
 import type { Handover } from './jobs.js';
 import { rebaseInProgress } from './mr.js';
+import { reviewBase } from './review-base.js';
 import { TASK_DIR } from './task-file.js';
 import { addWorktree, registeredWorktrees, removeWorktree } from './worktree.js';
 
@@ -456,6 +457,8 @@ export interface AskInput {
   worktree: string;
   ticket: string;
   handover: Handover;
+  // The branch the job's change goes onto (targetBranch of src/continues.ts).
+  target: string;
   // Writes the record on the job before the checkout changes (step asking, with the snapshot).
   record: (handover: Handover) => Promise<void>;
 }
@@ -464,14 +467,18 @@ export interface Asked {
   snapshot: string;
   // Files left in the checkout because they changed after the snapshot.
   kept: string[];
+  // The commit the job's worktree was reset to: the job's base_commit from now on.
+  base: string;
 }
 
 // Ask for changes, the Git steps (1 to 4): the checkout must be on the branch
 // (checkout_moved) and quiet (checkout_busy); its state goes into refs/factory/<ticket>-ask, the
 // checkout gives the branch back (checkout_changing when a file changed meanwhile, nothing
-// changed then), and the job's worktree holds the snapshot as uncommitted changes on B.
+// changed then), and the job's worktree holds the snapshot as uncommitted changes on the review
+// base of the user's tip (src/review-base.ts): B, or the newer merge-base with the target on origin
+// after the user rebased the branch.
 export async function askForChanges(input: AskInput): Promise<Asked> {
-  const { checkout, ticket, handover } = input;
+  const { checkout, ticket, handover, target } = input;
   await checkOnBranch(checkout, handover.branch);
   await checkNotBusy(checkout, ticket);
   const blocked = await blockedSwitchBack(checkout, 'HEAD', handover);
@@ -487,9 +494,9 @@ export async function askForChanges(input: AskInput): Promise<Asked> {
     throw new FactoryError('checkout_changing', 'A file in your checkout changed during Ask for changes; try again.');
   }
   const kept = await giveBack(checkout, ticket, handover, snapshot);
-  await worktreeAtSnapshot(checkout, input.worktree, handover, snapshot, tip);
+  const base = await worktreeAtSnapshot(checkout, input.worktree, handover, snapshot, tip, target);
   await restoreConfig(checkout, ticket, handover);
-  return { snapshot, kept };
+  return { snapshot, kept, base };
 }
 
 // Step 3 of Ask for changes once the snapshot is saved: the checkout back on previous, discarding
@@ -544,8 +551,12 @@ async function sameAsSnapshot(checkout: string, snapshot: string, path: string):
 }
 
 // Step 4: the branch moved to the snapshot (from the tip it had), the job's worktree on it, and the
-// worktree reset to B, so the user's edits and commits are uncommitted changes there.
-async function worktreeAtSnapshot(checkout: string, worktree: string, handover: Handover, snapshot: string, tip: string): Promise<void> {
+// worktree reset to the review base of tip (src/review-base.ts: B, or the newer merge-base of tip
+// with the target on origin after the user rebased the branch), so the job's change and the user's
+// edits and commits are uncommitted changes there, the upstream commits of a rebase not. Returns
+// that base.
+async function worktreeAtSnapshot(checkout: string, worktree: string, handover: Handover, snapshot: string, tip: string, target: string): Promise<string> {
+  const base = await reviewBase(checkout, { recorded: handover.base, tip, target });
   const ref = `refs/heads/${handover.branch}`;
   if ((await revParse(checkout, ref)) !== snapshot) {
     await removeWorktree(checkout, worktree);
@@ -556,13 +567,14 @@ async function worktreeAtSnapshot(checkout: string, worktree: string, handover: 
     await mkdir(dirname(worktree), { recursive: true, mode: 0o700 });
     await addWorktree(checkout, worktree, handover.branch, { create: false });
   }
-  await gitOut(worktree, ['reset', '-q', '--mixed', handover.base]);
+  await gitOut(worktree, ['reset', '-q', '--mixed', base]);
+  return base;
 }
 
 // The rest of an Ask for changes that sf serve's restart cut off (recover(), step asking): from the
 // saved snapshot, or, when the checkout is still on the branch and changed since, from a new one
-// that holds the change too.
-export async function finishAsk(checkout: string, worktree: string, ticket: string, handover: Handover): Promise<Asked> {
+// that holds the change too. target: the branch the job's change goes onto (AskInput).
+export async function finishAsk(checkout: string, worktree: string, ticket: string, handover: Handover, target: string): Promise<Asked> {
   let snapshot = handover.snapshot ?? (await revParse(checkout, askRef(ticket)));
   if (snapshot === undefined) {
     throw new FactoryError('handover_failed', `${ticket}: the snapshot of Ask for changes is missing.`);
@@ -578,9 +590,9 @@ export async function finishAsk(checkout: string, worktree: string, ticket: stri
     }
   }
   const kept = await giveBack(checkout, ticket, handover, snapshot);
-  await worktreeAtSnapshot(checkout, worktree, handover, snapshot, tip);
+  const base = await worktreeAtSnapshot(checkout, worktree, handover, snapshot, tip, target);
   await restoreConfig(checkout, ticket, handover);
-  return { snapshot, kept };
+  return { snapshot, kept, base };
 }
 
 // Take it back: only while HEAD is the branch at B and the checkout's snapshot is the

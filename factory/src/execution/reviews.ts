@@ -20,7 +20,7 @@ import { Redactor } from '../redact.js';
 import { checkedMeta, type DeltaReads, deltaMaterial, dropOutside, judgedChange, roundGateDecision, withClean, withinDelta, withoutEmptyReasons } from '../review-delta.js';
 import { budgetMessage, type GateBudget, gateBudget, type GatePlace, gatePlace, roundOutcome, roundRuns, type SessionEnd } from '../round.js';
 import { readJobRules } from '../rules-docs.js';
-import { actedVerdict, decide, type Verdict, REVIEWER, type ReviewInput, type ReviewItem, type RecordedSkills, reviewerSkills, type ReviewOutcome, type ReviewOutput, reviewPrompt, runReview, type StructuredOutcome, unacceptedItems } from '../review.js';
+import { acceptedBefore, actedVerdict, decide, eachRecord, type Verdict, REVIEWER, type ReviewInput, type ReviewItem, type RecordedSkills, reviewerSkills, type ReviewOutcome, type ReviewOutput, reviewPrompt, runReview, type StructuredOutcome, unacceptedItems } from '../review.js';
 import { type DenialScope, gateWrapperFor, type PathDenials, pathDenials, USER_SETTINGS_WEAKEN_SANDBOX } from '../sandbox-denials.js';
 import { factoryTokens } from '../secrets.js';
 import { jobSkills } from '../skills.js';
@@ -551,14 +551,14 @@ export class ReviewsPart {
     return job !== undefined && job.created_at === started.created_at ? job : undefined;
   }
 
-  // The undeclared sensitive paths and the paths outside the Task's scope of the job's
-  // last iteration not in accepted, nor accepted by the user as a risk, nor, while a quick fix
-  // runs, accepted before it (quick_fix.accepted), as fix items; of a delta round's iteration only
+  // The undeclared sensitive paths and the paths outside the Task's scope of the job's last iteration not in accepted, nor accepted by the user as a risk, nor, while a quick fix
+  // runs, accepted before it (quick_fix.accepted), as fix items; a path outside the scope that a verdict of an earlier iteration accepted (acceptedBefore of src/review.ts, Claude's and the gate's
+  // records, each read on its own by eachRecord) raises no scope item, an undeclared sensitive one still needs this round's acceptance; of a delta round's iteration only
   // those on its judged paths (src/review-delta.ts): the clean round accepted the others.
   async unaccepted(job: Job, accepted: string[]): Promise<ReviewItem[]> {
     const byUser = await this.#markedAcceptedByUser(job);
     const files = job.iteration === 0 ? undefined : await judgedChange(job.iteration, this.#deltaReads(job).meta);
-    return unacceptedItems(files ?? [], [...accepted, ...byUser, ...(job.quick_fix?.accepted ?? [])]);
+    return unacceptedItems(files ?? [], [...accepted, ...byUser, ...(job.quick_fix?.accepted ?? [])], await acceptedBefore(job.iteration, (n) => eachRecord(() => this.#store.jobs.readReview(job.workspace, job.ticket, n), () => this.#store.jobs.readGate(job.workspace, job.ticket, n))));
   }
 
   // What a delta round reads of the job (src/review-delta.ts): meta.json, the user's messages, the trees in its worktree; its record of a skipped delta writes meta.json under the lock (held: the caller's) while the job is this one.

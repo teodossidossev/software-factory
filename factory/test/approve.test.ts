@@ -3,9 +3,10 @@
 // in the job's worktree. Abort, reset, SF_SANDBOX=off and the notifications are in abort-notify.test.ts.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
+import { callSocket } from '../src/ipc.js';
 import { JobStore } from '../src/jobs.js';
 import { loadHandbook } from '../src/server.js';
 import { mrMessage, pushBranch } from '../src/mr.js';
@@ -14,6 +15,8 @@ import { saveRegistry } from '../src/registry.js';
 import { DENIED_TOOLS } from '../src/rules.js';
 import { prepareClaudeState } from '../src/session-wrapper.js';
 import { writeTask } from '../src/task-file.js';
+import { startFakeForge } from './support/fake-forge.js';
+import { remoteTip } from './support/handoff.js';
 import { assertPathDenials, call, fakeLog, git, newEnv, newRepo, putTask, refused, runCli, script, serve, stop, task, temp, waitFor } from './support/harness.js';
 
 const ID = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid'];
@@ -600,6 +603,69 @@ test('mark_clean is refused in needs_human before any MR preparation; approve is
   assert.equal(result.code, 'invalid_state');
   assert.match(result.message, /^mark_clean needs awaiting_review \(or needs_human after an MR preparation\); the job is needs_human\.$/);
   await stop(served);
+});
+
+test('a continues job is pushed only while a merge request from <continues> into its base is open: Approve and MR create are refused with continues_no_open_mr and push nothing; with one open, Approve pushes', async () => {
+  const fake = await startFakeForge('github', 'acme/app');
+  const env = await newEnv('continues-open');
+  await mkdir(env.config, { recursive: true });
+  await writeFile(join(env.config, 'auth.env'), `SF_GITHUB_TOKEN=github_pat_TEST\nSF_GITHUB_API=${fake.url}\n`);
+  const repo = await newRepo(env, 'continues-open-repo', true);
+  const origin = join(temp, 'continues-open-repo-origin.git');
+  git(repo, 'checkout', '-q', '-b', 'release');
+  await writeFile(join(repo, 'feature.txt'), 'feature\n');
+  git(repo, 'add', 'feature.txt');
+  git(repo, ...ID, 'commit', '-q', '-m', 'feat(T-0): The feature');
+  git(repo, 'push', '-q', 'origin', 'release');
+  const tip = git(repo, 'rev-parse', 'HEAD').trim();
+  await writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, 'T-1',
+    '---\nticket: T-1\ntitle: Change README\nbase: main\ncontinues: release\n---\n\n# T-1: Change README\n\nChange the README.\n', new JobStore(env.state));
+  await script(env, [{ write: { 'README.md': 'hello world\n' } }, { write: { '.software-factory/T-1.mr.md': mrText('feat(T-1): Change the README') } }]);
+  const served = await serve(env);
+  const jobs = new JobStore(env.state);
+  const socketRefusal = async (command: string): Promise<{ code: string; message: string }> => {
+    const response = await callSocket(env.state, { command, args: ['app', 'T-1'] });
+    assert.equal(response.ok, false, JSON.stringify(response));
+    return (response as { error: { code: string; message: string } }).error;
+  };
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'awaiting_review', 1);
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'ready_for_human_review', 1);
+    git(repo, 'remote', 'set-url', 'origin', 'https://github.com/acme/app.git');
+    git(repo, 'remote', 'set-url', '--push', 'origin', origin);
+    // Open merge requests of release into another base, and of another branch into main, do not count.
+    const mr = (number: number, branch: string, base: string) => ({
+      number, branch, base, title: 'x', body: 'x', state: 'open' as const, draft: false, mergeable: true, mergeableState: 'clean', detailed: 'mergeable', merge_commit: null,
+    });
+    fake.mrs.push(mr(1, 'release', 'develop'), mr(2, 'other', 'main'));
+    const refusal = {
+      code: 'continues_no_open_mr',
+      message: 'T-1 continues release, but no merge request from release into main is open in this project: nothing was pushed.',
+    };
+    assert.deepEqual(await socketRefusal('approve'), refusal);
+    assert.deepEqual(await socketRefusal('mr-create'), refusal);
+    const cli = await runCli(env, ['approve', 'app', 'T-1']);
+    assert.equal(cli.code, 1);
+    assert.match(cli.stderr, /^sf: T-1 continues release, but no merge request from release into main is open in this project: nothing was pushed\.$/m);
+    // Only reads reached the host; origin and the job are as they were.
+    assert.ok(fake.requests.every((request) => request.method === 'GET'));
+    assert.equal(remoteTip(origin, 'release'), tip);
+    let job = (await jobs.read('app', 'T-1'))!;
+    assert.deepEqual([job.state, job.error], ['ready_for_human_review', undefined]);
+
+    // With one open in the project, Approve pushes onto release.
+    fake.mrs.push(mr(3, 'release', 'main'));
+    const approved = await runCli(env, ['approve', 'app', 'T-1']);
+    assert.equal(approved.code, 0, approved.stdout + approved.stderr);
+    job = (await jobs.read('app', 'T-1'))!;
+    assert.equal(job.state, 'pushed');
+    assert.equal(remoteTip(origin, 'release'), job.prepared_commit);
+  } finally {
+    await stop(served);
+    await fake.close();
+  }
 });
 
 test('the push refuses main, master and the base branch with mr_push_protected and leaves origin as it was', async () => {

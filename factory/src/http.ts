@@ -73,7 +73,9 @@ export const ERROR_STATUS: Readonly<Record<string, number>> = {
   // that failed or refused the token is a bad gateway.
   // mr_check_failed: the merge check refused the change on the base as it is now;
   // runner_stopping: the check was cancelled (stop, sf reset), or nothing new starts while stopping.
+  // continues_no_open_mr: a continues job is pushed only onto an open merge request's branch.
   mr_not_mergeable: 409, mr_check_failed: 409, runner_stopping: 409, mr_not_open: 409, mr_token_missing: 409, mr_host_unsupported: 409, mr_host_changed: 409, mr_text_missing: 409,
+  continues_no_open_mr: 409,
   mr_auth_failed: 502, mr_host_error: 502, mr_host_unreachable: 502,
   // The Merge request screen: a text that breaks the rules (also approve's, while the MR
   // text is invalid or not the prepared commit's message), a rename or a base change refused.

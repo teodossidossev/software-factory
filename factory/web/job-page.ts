@@ -647,16 +647,24 @@ function openConfirm(action: string): void {
   byId('confirm-title').textContent = `${ACTION_LABELS[action]} ${key}?`;
   const host = job.mr_host?.host === 'gitlab' ? 'GitLab' : 'GitHub';
   const mrTitle = typeof detail.mr_title === 'string' ? detail.mr_title : '(the MR text\'s first line)';
+  // The branch on origin that Approve pushes and the merge request comes from: a job that continues
+  // an open merge request pushes onto that request's branch, rebased onto it; any other its own,
+  // rebased onto its base. The merge request's target is the base either way.
+  const continues = typeof job.continues === 'string' ? job.continues : null;
+  const pushed = continues ?? job.branch;
+  const onto = continues ?? job.base;
   const texts: Readonly<Record<string, string>> = {
     'mr-create': canApprove(job)
-      ? `Pushes branch ${job.branch} to origin as Approve does, then opens a merge request on ${host} from ${job.branch} into ${job.base}, titled “${mrTitle}”, with the rest of the MR text as its description.`
-      : `Opens a merge request on ${host} from ${job.branch} into ${job.base}, titled “${mrTitle}”, with the rest of the MR text as its description. One already open for the branch is reused.`,
+      ? continues !== null
+        ? `Pushes branch ${pushed} to origin as Approve does, then reuses the open merge request on ${host} from ${pushed} into ${job.base}.`
+        : `Pushes branch ${pushed} to origin as Approve does, then opens a merge request on ${host} from ${pushed} into ${job.base}, titled “${mrTitle}”, with the rest of the MR text as its description.`
+      : `Opens a merge request on ${host} from ${pushed} into ${job.base}, titled “${mrTitle}”, with the rest of the MR text as its description. One already open for the branch is reused.`,
     'mr-merge': hasMr(job)
-      ? `Merges merge request #${job.mr.number} (${job.branch}) into ${job.base} on ${host} through its API, as a merge commit. Nothing is pushed or forced; the host refuses a merge request it cannot merge (conflicts, failing required checks, a draft) and says why.`
+      ? `Merges merge request #${job.mr.number} (${pushed}) into ${job.base} on ${host} through its API, as a merge commit. Nothing is pushed or forced; the host refuses a merge request it cannot merge (conflicts, failing required checks, a draft) and says why.`
       : '',
     approve: job.state === 'handed_over'
-      ? `Pushes branch ${job.branch} to origin from your checkout: the factory's commit when you did not commit on the branch, else your commits on the job's base. Your uncommitted changes stay in your checkout and are not pushed.`
-      : `Pushes branch ${job.branch} to origin: the one commit the factory prepared at Clean, rebased onto ${job.base}. Nothing is committed or rebased now; a tip edited by hand is refused unless pushed as it is.`,
+      ? `Pushes branch ${pushed} to origin from your checkout: the factory's commit when you did not commit on the branch, else your commits on the job's base. Your uncommitted changes stay in your checkout and are not pushed.`
+      : `Pushes branch ${pushed} to origin: the one commit the factory prepared at Clean, rebased onto ${onto}. Nothing is committed or rebased now; a tip edited by hand is refused unless pushed as it is.`,
     abort: `Ends the job on branch ${job.branch}: the Implementer session stops and queued messages are dropped. The branch and its worktree stay as they are.`,
     archive: 'Archive the job: its worktree is removed and it leaves the board. The branch and its commits stay.',
     restart: `Starts ${job.ticket} again from its current Task file, as a new job on a fresh worktree and branch from ${job.base}. Thrown away: the Implementer session${job.state === 'paused' || job.state === 'needs_human' ? ' and its queued messages' : ''}, the worktree${typeof job.worktree === 'string' ? ` ${job.worktree}` : ''} with its uncommitted changes (unless kept below) and the branch ${job.branch}, deleted only when it has no commit beyond the base and was never pushed: otherwise nothing is touched and the restart is refused. The job's history is archived as sf reset does.`,

@@ -287,8 +287,11 @@ counts: the run queue then waits for it to be `ready`.
 (review comments, a small extension) that belongs in that same merge request: the job starts from
 `origin/<continues>`, is rebased onto it at Clean, and Approve pushes its commit onto that branch
 (never forced; the job's own branch is not pushed), so the open merge request shows the change and
-keeps its title and description. `base:` stays the merge request's target. Refused when it equals
-`base`, is `main` or `master`, or is not a valid branch name.
+keeps its title and description. Approve (and Create merge request, which pushes the same way)
+pushes only while an open merge request from that branch into `base` exists in the same project;
+without one, or with merge requests off for the workspace, it is refused and nothing is pushed.
+`base:` stays the merge request's target. Refused when it equals `base`, is `main` or `master`, or
+is not a valid branch name.
 
 `builds_on:` names one ticket of the same workspace, not merged yet, whose change this part
 builds on (`## Slicing a solution`). While that ticket is not merged, the job starts from the

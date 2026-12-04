@@ -15,7 +15,7 @@ import { checkTerms, commitsToCheck, GUARD_MAX_FIXES, GUARD_MAX_MR_TURNS, guardF
 import { checkBranchFree, isAncestor, savedRef, settleAfterPush, subjectOf } from '../handoff.js';
 import { handoffSensitive, partHandoffSensitive } from '../handoff-sensitive.js';
 import { claudeReviews, type FileChange, type Handover, type Job, type JobMr, type JobState, now } from '../jobs.js';
-import { pushedBranch, targetBranch } from '../continues.js';
+import { checkContinuesOpen, pushedBranch, targetBranch } from '../continues.js';
 import { abortRebase, branchesOnOrigin, commitAndRebase, commitMessage, continueRebase, gitFailure, isUnreviewedReport, MAX_UNREVIEWED_PATHS, mergeRequestLink, messageText, mrMessage, mrProblems, mrTextProblem, originUrl, parseOrigin, PROTECTED_BRANCHES, pushBranch, readMrText, rebaseOnto, refuseGuardedLfs, rebaseInProgress, resolveTarget, rewriteMessage, sameMessage, unmergedPaths, unreviewedAgainMessage, unreviewedNote, validBranchName, withChecks, worktreesOn } from '../mr.js';
 import { MergeChecks } from '../merge-check.js';
 import { mrNotes } from '../mr-notes.js';
@@ -819,7 +819,8 @@ export class MrPart {
   // is opened after the push and before the job moves to pushed, so the one notification carries
   // its link; a merge request that fails to open leaves the job pushed, with the failure in the
   // outcome. A job that builds on a ticket not merged yet is refused (builds_on_not_merged): nothing
-  // of it is pushed before that ticket is merged, nor before the job is moved onto the base (builds_on_not_moved). Only under the lock.
+  // of it is pushed before that ticket is merged, nor before the job is moved onto the base (builds_on_not_moved);
+  // a continuing job, only while its merge request is open (continues_no_open_mr). Only under the lock.
   async #approve(job: Job, workspace: Workspace, asIs: boolean, open?: { forge: Forge; content: MrContent }): Promise<MrOutcome> {
     const { workspace: workspaceName, ticket } = job;
     const checkout = workspace.workCheckout;
@@ -840,6 +841,7 @@ export class MrPart {
     }
     // The guard on every push the factory makes, --as-is included.
     await this.#checkGuard(job, workspace, plan.commit);
+    await checkContinuesOpen(job, async () => open?.forge ?? this.#forge(job, workspace));
     // The commit the guard checked is what is pushed, so a branch that moved on since is not
     // published unchecked; a handed-over job's saved commit is pushed through its saved ref.
     const pushFailure = await this.#locks.gitLocked(workspaceName, () => pushBranch(checkout, pushedBranch(job), job.base, plan.source ?? plan.commit));

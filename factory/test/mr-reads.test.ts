@@ -23,8 +23,8 @@ test('sf mr list and sf mr comments print the host\'s merge requests and threads
   const repo = await newRepo(env, 'mr-reads-repo', false);
   git(repo, 'remote', 'add', 'origin', `${fake.url}/group/app.git`);
   fake.lists['/api/v4/projects/group%2Fapp/merge_requests'] = [
-    { iid: 4, title: 'Add the export', author: { username: 'alice' }, source_branch: 'feature/export', target_branch: 'main', web_url: `${fake.url}/group/app/-/merge_requests/4`, updated_at: '2026-11-09T10:00:00Z', draft: false },
-    { iid: 2, title: 'Fix the login', author: { username: 'bob' }, source_branch: 'fix-login', target_branch: 'develop', web_url: `${fake.url}/group/app/-/merge_requests/2`, updated_at: '2026-11-08T10:00:00Z', draft: true },
+    { iid: 4, title: 'Add the export', author: { username: 'alice' }, source_branch: 'feature/export', target_branch: 'main', web_url: `${fake.url}/group/app/-/merge_requests/4`, updated_at: '2026-11-09T10:00:00Z', draft: false, source_project_id: 3, target_project_id: 3 },
+    { iid: 2, title: 'Fix the login', author: { username: 'bob' }, source_branch: 'fix-login', target_branch: 'develop', web_url: `${fake.url}/group/app/-/merge_requests/2`, updated_at: '2026-11-08T10:00:00Z', draft: true, source_project_id: 3, target_project_id: 3 },
   ];
   fake.lists['/api/v4/projects/group%2Fapp/merge_requests/4/discussions'] = [
     { id: 'd1', individual_note: true, notes: [{ id: 1, body: 'Looks good.', author: { username: 'carol' }, created_at: '2026-11-09T09:00:00Z', system: false }] },

@@ -4,14 +4,14 @@
 // that starts with the MR preparation after it (execution/last-review-step.ts).
 // The gate runs inside the wrapper of the sessions' read denials, and every reviewer's
 // output is redacted (Redactor.output) right after its session ends, before it is stored or used.
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { writeFileAtomic } from '../atomic.js';
 import { type ImageRef, imageRefs } from '../attachments.js';
 import { workspaceDecisionDocs } from '../decisions.js';
 import { FactoryError } from '../errors.js';
 import { changedLines } from '../gate-level.js';
-import { findBwrap, GATE_REVIEWER, type GateOutcome, gatePrompt, noTokens, redactedGateOutcome, runGate } from '../gate.js';
+import { codexHome, type CodexRunSettings, codexRunSettings, findBwrap, GATE_REVIEWER, type GateOutcome, gatePrompt, noTokens, redactedGateOutcome, runGate } from '../gate.js';
 import { jobUserMessages } from '../job-stream.js';
 import { claudeReviews, type FileChange, type GateOverride, type GateRecord, type IterationMeta, type Job, type JobState, now, type PauseStep, type ReviewRecord, type SimplifyRecord } from '../jobs.js';
 import { entryItem, isSimplification, SIMPLIFIER, type Decision, DECISIONS, LEDGER_ID, type LedgerEntry, FACTORY_PROBLEMS, ruleItems, settle, unappliedEntries, unsettled } from '../ledger.js';
@@ -674,7 +674,8 @@ export class ReviewsPart {
   // prompt: the only reviewer without the Claude review, else one of the joint round's two.
   async #gate(job: Job, running: RunningReview): Promise<SessionEnd> {
     const { workspace: name, ticket, iteration } = job;
-    const gate = this.#settings.config.gate;
+    const { gate, codexModel, codexEffort } = this.#settings.config;
+    const settings = await codexRunSettings({ model: codexModel, effort: codexEffort });
     let outcome: GateOutcome;
     let method: RecordedSkills = { review_method: 'none' };
     const redactor = await this.#redactor(job);
@@ -691,10 +692,10 @@ export class ReviewsPart {
       const images = this.imageRefs(job, input.task).map((image) => image.path);
       // Codex inside bubblewrap under the sessions' read denials; unwrapped with SF_SANDBOX=off.
       const wrapper = this.#settings.config.sandbox === undefined ? undefined : await gateWrapperFor(await this.#denialScope(job, job.worktree), {
-        worktree: job.worktree, codexPath: gate.codexPath, codexHome: process.env.CODEX_HOME || join(homedir(), '.codex'), iterationDir: dir, images, tmp: tmpdir(),
+        worktree: job.worktree, codexPath: gate.codexPath, codexHome: codexHome(), iterationDir: dir, images, tmp: tmpdir(),
       });
       outcome = await runGate(gatePrompt({ ...input, baseCommit: job.base_commit, onlyReviewer: !claudeReviews(job) }), {
-        codexPath: gate.codexPath, cwd: job.worktree, dir, model: this.#settings.config.codexModel, effort: this.#settings.config.codexEffort, images, wrapper, bwrapPath: findBwrap(),
+        codexPath: gate.codexPath, cwd: job.worktree, dir, model: codexModel, effort: codexEffort, images, wrapper, bwrapPath: findBwrap(),
         timeoutMs: this.#settings.config.gateTimeoutMs, signal: running.controller.signal,
         // The run live in events.jsonl.
         onEvent: (event) => this.#sessions.appendLive(job, 'gate_event', redactor.codexEvent(event)),
@@ -707,16 +708,16 @@ export class ReviewsPart {
     const limit = outcome.ok ? undefined : usageLimit(outcome.message, new Date(), 'codex');
     const ended = redactedGateOutcome(outcome, redactor);
     await this.#sessions.afterSession(job);
-    await this.#locks.locked(() => this.#gated(job, running, ended, method, limit));
+    await this.#locks.locked(() => this.#gated(job, running, ended, method, settings, limit));
     return { limit, code: ended.ok ? undefined : ended.code };
   }
 
-  // The end of a gate run. A cancelled one leaves no trace. Otherwise its tokens count for the job,
-  // and gate.json (with method: the review method's record, the skills' names) and the event (naming
-  // a skill left out) are written; the round applies them. A run that hit a usage limit (limit) while
-  // the job still awaits review of the same iteration is discarded whole: no gate.json, no event, no
-  // tokens charged, so a parked and rerun round never counts toward the gate budget.
-  async #gated(gated: Job, running: RunningReview, outcome: GateOutcome, method: RecordedSkills, limit?: UsageLimit): Promise<void> {
+  // The end of a gate run. A cancelled one leaves no trace. Otherwise its tokens count for the job, and
+  // gate.json (with method: the review method's record and skills' names; settings: the model and effort
+  // the attempt started with) and the event (naming a skill left out) are written; the round applies
+  // them. A run that hit a usage limit (limit) while the job still awaits review of the same iteration is
+  // discarded whole: no gate.json, no event, no tokens charged, so a parked rerun never counts to the gate budget.
+  async #gated(gated: Job, running: RunningReview, outcome: GateOutcome, method: RecordedSkills, settings: CodexRunSettings, limit?: UsageLimit): Promise<void> {
     const { workspace: name, ticket, iteration } = gated;
     const read = await this.#ended(gated, running);
     const current = read !== undefined && read.state === 'awaiting_review' && read.iteration === iteration;
@@ -730,11 +731,10 @@ export class ReviewsPart {
       await this.#store.jobs.write(job);
     }
     const ignored = current ? {} : { ignored: true as const };
-    const model = this.#settings.config.codexModel !== undefined ? { model: this.#settings.config.codexModel } : {};
     const times = { started_at: outcome.startedAt, ended_at: outcome.endedAt };
     const record: GateRecord = outcome.ok
-      ? { reviewer: GATE_REVIEWER, ...withoutEmptyReasons(outcome.output), ...model, tokens: outcome.tokens, ...times, ...method }
-      : { reviewer: GATE_REVIEWER, error: outcome.message, ...model, tokens: outcome.tokens, ...times, ...method };
+      ? { reviewer: GATE_REVIEWER, ...withoutEmptyReasons(outcome.output), ...settings, tokens: outcome.tokens, ...times, ...method }
+      : { reviewer: GATE_REVIEWER, error: outcome.message, ...settings, tokens: outcome.tokens, ...times, ...method };
     await this.#store.jobs.writeGate(name, ticket, iteration, record);
     const omitted = method.skills_omitted !== undefined && method.skills_omitted.length > 0 ? { skills_omitted: method.skills_omitted } : {};
     await this.#store.jobs.appendEvent(name, ticket, outcome.ok

@@ -97,7 +97,7 @@ bin/sf handed-done <workspace> <ticket> [--merged] # I opened the MR myself: pus
 bin/sf abort <workspace> <ticket> [--discard]  # end the job; the worktree stays (its path printed); --discard removes the worktree and the branch; needs sf serve
 bin/sf reset <workspace> <ticket>              # end the session, remove the worktree and archive the job; the branch stays; needs sf serve
 bin/sf notify-test                             # one test notification on every channel; works without sf serve
-bin/sf info                                    # version, directories, settings (gate: codex <version or path> | off (<reason>); gate level: auto | full | invalid: <message>), sf serve and tunnel state, workspaces, jobs; works without sf serve
+bin/sf info                                    # version, directories, settings (gate: codex <version> (<path>), model <model> (<source>) | codex <path>, model <model> (<source>) | off (<reason>); gate level: auto | full | invalid: <message>), sf serve and tunnel state, workspaces, jobs; works without sf serve
 bin/sf health [--json]                         # the health checks, computed here once (section Health checks): one row each, --json the list; exit 0 all ok or off, 3 any recovering, 1 any down; works without sf serve
 bin/sf health --notify [--force]               # the watchdog the service's timer runs (section Service): notifies once when sf serve stops answering and once when it answers again
 bin/sf metrics [<workspace>] [--since YYYY-MM-DD] [--json]  # the Codex gate per job, current and archived: levels, runs, tokens, items by outcome, yield; then the totals (section sf metrics); works without sf serve
@@ -727,7 +727,7 @@ relative one is one warning at start, and the dashboard then shows none.
 | `SF_RULES_MAX_BYTES` | `49152` (48 KiB) | The budget of rule file content (SF-059, section Coding rules); the headings and the fixed sentence do not count. A job whose rule files need more does not start (`rules_over_budget`, SF-325). The Task check gets what fits: the user's rules files are taken first, and one over the budget is cut to it (SF-093). A positive integer up to 16 MiB. |
 | `SF_GATE` | `codex` | The gate (SF-039), in the same round as the Claude review (the joint round, SF-214) or alone on a job without it: `codex` runs the Codex CLI, `off` lets the Claude verdict decide. With `codex` and no executable found the gate is off, and `sf serve` prints one line saying so. |
 | `SF_CODEX` | `codex` on `PATH` | Absolute path of the Codex CLI executable. Pointing at nothing turns the gate off; it is not looked for on `PATH` then. |
-| `SF_CODEX_MODEL` | unset | Model of the gate, passed as `--model`; unset uses Codex's default (the user's `~/.codex/config.toml`). |
+| `SF_CODEX_MODEL` | unset | Model of the gate and the Codex Task check, passed as `--model`, e.g. `gpt-6.1-terra`; unset follows Codex's own default: `model` of `config.toml` in `CODEX_HOME` (else `~/.codex`), from the `[profiles.<name>]` table its top-level `profile` selects when that table sets it. Codex migrates that default by itself (`gpt-5.3-codex`, `gpt-5.4`, `gpt-5.6-terra`, `gpt-6.1-terra` so far), so the model can change without a factory setting changing: `sf info` shows the current one and where it comes from, each `gate.json` and Codex check part keeps the one its run started with, and `sf health` warns on stderr when Codex's `models_cache.json` offers an upgrade for it. |
 | `SF_CODEX_EFFORT` | unset | Reasoning effort of the Codex gate and the Codex Task check, passed as `-c model_reasoning_effort=<value>`. One of `low`, `medium`, `high`, `xhigh`; unset or empty: Codex's own config (the user's `~/.codex/config.toml`); any other value stops the factory at start. |
 | `SF_GATE_MAX_ROUNDS` | `5` | Review rounds without progress (as for `SF_MAX_ITERATIONS`) whose Fix the gate asked for, per job with the Claude review, the gate's first fix never counted (the job's `gate_stalled`; a joint round's Fix counts only when the gate's verdict is a fix); the gate fix of the round that reaches the limit is not applied (`gate_rounds`, job `needs_human`), unless the Claude review of the same round gives a fix, whose Fix section then applies alone. A job that makes no progress so stops after as many gate fixes as before. The job's `gate_fixes` still counts every gate fix (the light gate level reads it). A job whose Task says `important: true` is never stopped by it. |
 | `SF_GATE_MAX_TOKENS` | `5000000` | The gate's token budget for every started 2,000 changed lines of the job's change at the reviewed iteration (its `meta.json` files; at least once; once when they cannot be read): input plus output tokens of all its gate runs (the job's `gate_tokens`). A change of up to 2,000 lines gets this, one of 2,001 to 4,000 twice this. A gate does not start at the budget, and a run that goes over it is not applied (`gate_budget`, job `needs_human`). A message at the stop starts the count again from the tokens used so far. A job whose Task says `important: true` is never stopped by it. |
@@ -1391,11 +1391,13 @@ runs it by itself after each change of a Task file (below); the user can always 
   available (SF_GATE=off); the Claude check decides alone."), a timeout, an error, an invalid answer
   or one over the token cap is a failed part with its error, and the Claude check decides alone;
   it is not retried by itself (Check runs both again). `sf check-task` prints the Codex lines
-  (`Codex check (<reason>), model <model or default>, <tokens> tokens`, its findings by severity
+  (`Codex check (<reason>), model <model or unknown>, <tokens> tokens`, its findings by severity
   and `Codex verdict:`) before the `Verdict:` line, and exits 1 only when the Claude check failed.
 - **Storage**: `<state>/checks/<ws>/<ticket>/<first 16 hex of the Task file's sha256>.json`: the
   output, the model, the estimated cost and the times, and the Codex check's part (`codex`: its
-  reason, status, output or error, model, tokens and times) when Codex checked that version; never
+  reason, status, output or error, `model`, `model_source`, `reasoning_effort`,
+  `reasoning_effort_source`, tokens and times; the settings as in `gate.json`, section Jobs) when
+  Codex checked that version; never
   in the work checkout. A later check
   of the same Task file replaces it. A check of another version of the Task file than the current
   one, or made before a Task file it builds on changed, is **stale**. So is one whose reading of
@@ -2357,9 +2359,17 @@ ended. A restart of `sf serve` therefore leaves a working job working.
     them: the baseline's clean round accepted the others. A baseline whose `meta.json` cannot be
     read, or holds no file list, leaves every path judged.
 - Every gate run that ends is kept in `iterations/NNN/gate.json`: `{reviewer: "codex", verdict,
-  summary, items, accepted_sensitive, dropped?, model?, tokens: {input, cached_input, output},
-  started_at, ended_at}` (`dropped` as in `review.json`), or `{reviewer, error, model?, tokens, started_at, ended_at}` when it failed (`model`
-  only with `SF_CODEX_MODEL`); both with `review_method` as in `review.json`. Its event lines are the review's, with `reviewer: "codex"`: `review
+  summary, items, accepted_sensitive, dropped?, model, model_source, reasoning_effort,
+  reasoning_effort_source, tokens: {input, cached_input, output}, started_at, ended_at}`
+  (`dropped` as in `review.json`), or `{reviewer, error, model, model_source, reasoning_effort,
+  reasoning_effort_source, tokens, started_at, ended_at}` when it failed; both with
+  `review_method` as in `review.json`. The model and the reasoning effort are those the run
+  started with, read once as it starts: `SF_CODEX_MODEL` and `SF_CODEX_EFFORT` (source `env`), else
+  `config.toml` in `CODEX_HOME` (else `~/.codex`): the `[profiles.<name>]` table its top-level
+  `profile` selects (source `config:<name>`), else its top level (source `config`); `null` with
+  source `unknown` when neither gives a nonblank string, the file cannot be read, or the selected
+  table is missing. A record from before has no such fields, or only `model` when
+  `SF_CODEX_MODEL` was set. Its event lines are the review's, with `reviewer: "codex"`: `review
   by codex: clean`, `review by codex: fix (2 items)`, `review by codex: fix (2 items), acted on as
   clean`, `review by codex failed: <error>`.
 - The job counts its Fix sections in `fixes`, and judges each Fix it writes but the user's Must
@@ -4589,7 +4599,11 @@ runs; `queue` reads `queue.json` and the stored plan checks; it recovers nothing
 leftovers between its two orphan scans) and prints one row per check:
 `STATUS LABEL DETAIL`; `--json` prints the list. Exit 0 when every check is `ok` or `off`, 3 when
 any is `recovering` and none `down`, 1 when any is `down`; 2 on a usage error. It takes about 10 s
-(the second orphan scan).
+(the second orphan scan). With the gate on, when Codex's `models_cache.json` (in `CODEX_HOME`,
+else `~/.codex`) lists an upgrade for the gate's model as `sf info` resolves it, both forms also
+print once on stderr `sf health: Codex offers <replacement> in place of <current>. Set
+SF_CODEX_MODEL=<replacement>`; a missing or malformed cache, an unknown model or no upgrade print
+nothing. The advice changes neither the report nor the exit code, and `--notify` never gives it.
 
 **The factory pill.** The board's top bar has one pill for the factory (`web/health.ts`): a dot,
 red when any check is `down`, else yellow when any is `recovering`, else green (`off` is green); grey
@@ -5868,7 +5882,9 @@ The job page's Merge request screen (SF-080, the prototype's `renderMr`, `render
 - **Side panel.** *Commit message* (read-only: the title, a blank line and the whole body; the
   prepared commit's own message with "differs from the MR text: save or reset" while it is not the
   MR text), *Carries* (files with *Open Changes*, the last Claude and Codex verdicts with their
-  iteration, the Codex tokens, the fix rounds, the target host and repository and `base ← branch`),
+  iteration, the Codex row as `<clean | asked for fixes> at iteration <N> · model <model> · <tokens> tokens` with the
+  model of the gate run that gave that verdict (`model unknown` when it was not known, no model
+  part for a `gate.json` from before the model was kept), the fix rounds, the target host and repository and `base ← branch`),
   *Not checked* (the `## Testing` lines starting with "Not checked:" and each line SF-058 flags),
   *Checks* (✓/✕: the title rule, branch and base set, the required headings, no manual check
   claimed as run) and, after an override of the gate, *Codex items not applied*.

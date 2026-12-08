@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import * as z from 'zod/v4';
 import { writeFileAtomic, writeFileAtomicWith } from './atomic.js';
 import { FactoryError } from './errors.js';
+import type { CodexRunSettings } from './gate.js';
 import { GATE_LEVELS, type GateLevel } from './gate-level.js';
 import type { LastReviewRecord, SkillCopy } from './last-review.js';
 import { type LedgerEntry, ledgerSchema } from './ledger.js';
@@ -394,8 +395,9 @@ export interface GateTokens {
   output: number;
 }
 
-// iterations/NNN/gate.json: the gate's review of the iteration, or why it failed.
-export type GateRecord =
+// iterations/NNN/gate.json: the gate's review of the iteration, or why it failed, with the run's start-time
+// model and effort and their sources (codexRunSettings); older records have none, or only an override model.
+export type GateRecord = (
   | {
       reviewer: string;
       verdict: 'clean' | 'fix';
@@ -404,13 +406,12 @@ export type GateRecord =
       accepted_sensitive: string[];
       // The items that reopened an accepted risk: dropped, the user decided.
       dropped?: ReviewItem[];
-      model?: string;
       tokens: GateTokens;
       started_at: string;
       ended_at: string;
       review_method?: ReviewMethod;
     }
-  | { reviewer: string; error: string; model?: string; tokens: GateTokens; started_at: string; ended_at: string; review_method?: ReviewMethod };
+  | { reviewer: string; error: string; tokens: GateTokens; started_at: string; ended_at: string; review_method?: ReviewMethod }) & Partial<CodexRunSettings>;
 
 // iterations/NNN/gate-override.json: the user accepted the iteration over a stopped gate
 // (needs_human with code gate_rounds, gate_budget or gate_failed) with Claude's clean review; at

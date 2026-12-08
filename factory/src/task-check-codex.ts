@@ -10,12 +10,12 @@
 // invalidly or goes over the token cap is a failed part, which holds nothing: the Claude check then
 // decides alone. Nothing here throws.
 import { mkdir, readFile } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type * as z from 'zod/v4';
 import type { CodexEffort, Gate } from './config.js';
 import { ownerOf } from './conversation.js';
-import { type CodexTask, findBwrap, noTokens, redactedGateOutcome, runCodex, strictSchema } from './gate.js';
+import { codexHome, type CodexRunSettings, codexRunSettings, type CodexTask, findBwrap, noTokens, redactedGateOutcome, runCodex, strictSchema } from './gate.js';
 import type { GateTokens } from './jobs.js';
 import { Redactor } from './redact.js';
 import type { Workspace } from './registry.js';
@@ -27,14 +27,15 @@ import { TASK_DIR, taskSha256 } from './task-file.js';
 import type { CheckOutput } from './task-check.js';
 import { type RecordedKind, TicketHistory } from './ticket-history.js';
 
-// The Codex part of a check record.
-export interface CodexCheck {
+// The Codex part of a check record, with the model and reasoning effort the run started with and
+// their sources (codexRunSettings, src/gate.ts); model null: unknown. A part written before the
+// sources has model only: SF_CODEX_MODEL, or null for Codex's default.
+export interface CodexCheck extends Partial<Omit<CodexRunSettings, 'model'>> {
   // Who wrote the Task file's text (codexCheckDue's reason).
   reason: string;
   status: 'checked' | 'failed';
   output: CheckOutput | null;
   error: string | null;
-  // SF_CODEX_MODEL; null: Codex's default.
   model: string | null;
   tokens: GateTokens;
   started_at: string;
@@ -149,10 +150,11 @@ export function withTaskFolderHidden(denials: PathDenials, workCheckout: string)
 }
 
 // Runs the Codex check of one Task check. Never throws: every way it cannot check is a failed part
-// with its error. The output is redacted and not yet settled (the caller settles it).
+// with its error, and every part has the model and effort the run started with. The output is
+// redacted and not yet settled (the caller settles it).
 export async function runCodexCheck(prompt: string, settings: CodexCheckSettings, run: CodexCheckRun): Promise<CodexCheck> {
-  const model = settings.model ?? null;
-  const part = (fields: Pick<CodexCheck, 'status' | 'output' | 'error' | 'tokens' | 'started_at' | 'ended_at'>): CodexCheck => ({ reason: run.reason, ...fields, model });
+  const resolved: CodexRunSettings = await codexRunSettings({ model: settings.model, effort: settings.effort });
+  const part = (fields: Pick<CodexCheck, 'status' | 'output' | 'error' | 'tokens' | 'started_at' | 'ended_at'>): CodexCheck => ({ reason: run.reason, ...fields, ...resolved });
   const failedNow = (error: string): CodexCheck => {
     const at = new Date().toISOString();
     return part({ status: 'failed', output: null, error, tokens: noTokens(), started_at: at, ended_at: at });
@@ -171,7 +173,7 @@ export async function runCodexCheck(prompt: string, settings: CodexCheckSettings
         stateDir: run.stateDir, worktreeRoot: run.worktreeRoot, configDir: run.configDir,
       });
       wrapper = gateWrapper(withTaskFolderHidden(denials, run.workspace.workCheckout), {
-        worktree: run.root, codexPath: gate.codexPath, codexHome: process.env.CODEX_HOME || join(homedir(), '.codex'), iterationDir: dir, images: run.images, tmp: tmpdir(),
+        worktree: run.root, codexPath: gate.codexPath, codexHome: codexHome(), iterationDir: dir, images: run.images, tmp: tmpdir(),
       });
     }
   } catch (error) {
@@ -212,7 +214,7 @@ export function codexCheckLines(codex: CodexCheck | undefined): string[] {
   if (codex === undefined) {
     return [];
   }
-  const lines = ['', `Codex check (${codex.reason}), model ${codex.model ?? 'default'}, ${codex.tokens.input + codex.tokens.output} tokens`];
+  const lines = ['', `Codex check (${codex.reason}), model ${codex.model ?? 'unknown'}, ${codex.tokens.input + codex.tokens.output} tokens`];
   if (codex.status === 'failed' || codex.output === null) {
     return [...lines, `Codex check failed: ${codex.error ?? 'unknown error'} (it does not hold the plan)`];
   }

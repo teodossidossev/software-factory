@@ -33,7 +33,7 @@ import { importIssue } from './issue-import.js';
 import { Execution, type ExecutionOptions, MERGED_EVERY_MS, MERGED_FIRST_MS, type Retired, type StateListener } from './execution.js';
 import { startFindingsRefresh } from './findings-checklist.js';
 import { checkForgeToken, chooseForge, forgeSettings } from './forge.js';
-import { codexVersion } from './gate.js';
+import { gateInfoRow, warnCodexUpgrade } from './gate.js';
 import { checkTerms, commitsToCheck, type CommitSpec, type GuardHit, hitReport, installHook, scanBranch, scanChange, scanCommits, scanMrText, worktreeTree } from './guard.js';
 import { existsSync } from 'node:fs';
 import { writeFileAtomic } from './atomic.js';
@@ -854,8 +854,7 @@ async function info(args: string[]): Promise<void> {
     row('gate', `invalid: ${(error as Error).message}`);
   }
   if (gate?.on === true) {
-    const version = await codexVersion(gate.codexPath);
-    row('gate', `codex ${version === undefined ? gate.codexPath : `${version} (${gate.codexPath})`}`);
+    row('gate', await gateInfoRow(gate.codexPath));
   } else if (gate !== undefined) {
     row('gate', `off (${gate.reason})`);
   }
@@ -1006,6 +1005,7 @@ async function health(args: string[]): Promise<number> {
   }
   const checks = await runChecks(deps);
   console.log(values.json === true ? JSON.stringify(checks, null, 2) : healthLines(checks).join('\n'));
+  await warnCodexUpgrade(config.gate.on, { model: config.codexModel, effort: config.codexEffort }, (line) => console.error(line));
   return healthExitCode(checks);
 }
 

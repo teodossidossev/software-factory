@@ -318,6 +318,21 @@ test('mr screen (SF-080): the fields with their hints, the side panel (commit me
   assert.equal(page.location.hash, '#app/T-1/changes');
 });
 
+test('mr screen (SF-350): the Carries card\'s Codex row names the model of the iteration whose verdict it shows; a null model is unknown', async () => {
+  const codexRow = async (iterations: unknown[]): Promise<string> => {
+    const { page } = await openMr(job('T-1', 'ready_for_human_review', { files: 3, fixes: 1, gate_tokens: 12345 }), mrView(), '#app/T-1/mr', iterations);
+    const texts = (cardOf(page, 'Carries').querySelector('dl.kv')!.children as FakeElement[]).map((node) => node.textContent);
+    return texts[texts.indexOf('Codex') + 1]!;
+  };
+  const settings = (model: string | null, source: string) => ({ model, model_source: source, reasoning_effort: null, reasoning_effort_source: 'unknown' });
+  const clean = (model: string | null) => ({ ...ITERATIONS[1], gate: { reviewer: 'codex', verdict: 'clean', items: [], ...settings(model, model === null ? 'unknown' : 'config:terra') } });
+  // A later iteration with another model and no verdict: its gate failed.
+  const later = { number: 3, review: null, gate: { reviewer: 'codex', error: 'Codex broke.', ...settings('gpt-7', 'env') }, gate_override: null };
+  assert.equal(await codexRow([ITERATIONS[0], clean('gpt-6.1-terra')]), 'clean at iteration 2 · model gpt-6.1-terra · 12,345 tokens');
+  assert.equal(await codexRow([ITERATIONS[0], clean('gpt-6.1-terra'), later]), 'clean at iteration 2 · model gpt-6.1-terra · 12,345 tokens');
+  assert.equal(await codexRow([ITERATIONS[0], clean(null)]), 'clean at iteration 2 · model unknown · 12,345 tokens');
+});
+
 test('mr screen: the factory\'s notes show under the text, in a card of their own, never in the description', async () => {
   const notes = '### Review findings not fixed\n- R1 [major, accepted risk] `a.ts`: Problem of R1. — Known risk.';
   const { page } = await openMr(job('T-1', 'ready_for_human_review'), mrView({ notes }));

@@ -8,6 +8,7 @@ import { readFile, stat } from 'node:fs/promises';
 import type { Span } from './digest-run.js';
 import type { LiveBranch, MyCommit } from './digest.js';
 import { type Job, type JobState, type JobStore, TERMINAL_STATES } from './jobs.js';
+import { FileCache } from './setup-display.js';
 import { parseFrontMatter } from './task-file.js';
 
 // One of my factory jobs running or waiting when the digest ran.
@@ -99,6 +100,11 @@ async function events(path: string): Promise<EventLine[]> {
   } catch { // missing or unreadable: no events
     return [];
   }
+  return eventLines(text);
+}
+
+// The lines events keeps of an events.jsonl's text.
+function eventLines(text: string): EventLine[] {
   const lines: EventLine[] = [];
   for (const line of text.split('\n')) {
     if (!line.includes('"state"') && !line.includes('"merge_request"') && !line.includes('"merged_on_target"')) {
@@ -115,13 +121,19 @@ async function events(path: string): Promise<EventLine[]> {
   return lines;
 }
 
-// Whether a job directory's events.jsonl (path) records that sf serve's pass of merged jobs found
-// its pushed commit on its target (merged_on_target): the job counts as merged.
-export async function mergedOnTarget(path: string): Promise<boolean> {
-  return (await events(path)).some(onTarget);
-}
-
 const onTarget = (line: EventLine): boolean => line.type === 'merged_on_target';
+
+// mergedOnTarget's answer per events.jsonl path, read again whenever the log's identity changed
+// (src/setup-display.ts FileCache); its reads count the full reads of a log (tests).
+export const targetMarks = new FileCache((text) => eventLines(text).some(onTarget));
+
+// Whether a job directory's events.jsonl (path) records that sf serve's pass of merged jobs found
+// its pushed commit on its target (merged_on_target): the job counts as merged. The answer depends
+// only on the log's content: kept while the log's identity stays (targetMarks); false when the log
+// is missing or cannot be read. The digest's own reads (jobsOf, landedToday) read the log each time.
+export async function mergedOnTarget(path: string): Promise<boolean> {
+  return targetMarks.get(path).catch(() => false);
+}
 
 // The ts of the last event that matches, or undefined.
 function lastTs(lines: EventLine[], matches: (line: EventLine) => boolean): string | undefined {

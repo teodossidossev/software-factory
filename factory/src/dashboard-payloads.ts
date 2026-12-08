@@ -15,6 +15,7 @@ import { shownSuggestion, waits } from './planner.js';
 import { historyOf, phaseOf, type Progress, progressOf, readSteps } from './progress.js';
 import { configDir } from './registry.js';
 import type { TicketRow, WorkspaceRow } from './setup.js';
+import type { WorkspaceLookup } from './setup-display.js';
 import type { CheckSummary } from './task-check.js';
 import { turnLimitLine } from './turn-limit.js';
 import { mayTouch, parseFrontMatter, taskScope, taskSha256 } from './task-file.js';
@@ -426,8 +427,10 @@ async function checkOf(checks: DashboardChecks, workspace: string, ticket: strin
 export async function ticketsPayload(setup: DashboardSetup, checks: DashboardChecks | undefined, queue: DashboardQueue | undefined) {
   const view = queue === undefined ? undefined : await queue.view();
   const same = (row: TicketRow) => (other: { workspace: string; ticket: string }): boolean => other.workspace === row.workspace && other.ticket === row.ticket;
+  // One lookup of the workspaces for this build's lists: each checkout verified once, then dropped.
+  const lookup: WorkspaceLookup = new Map();
   const tickets = [];
-  for (const row of await setup.tickets()) {
+  for (const row of await setup.tickets(lookup)) {
     const failed = view?.errors.find(same(row));
     const entry = view?.entries.find(same(row));
     tickets.push({
@@ -440,7 +443,7 @@ export async function ticketsPayload(setup: DashboardSetup, checks: DashboardChe
     });
   }
   return {
-    tickets, archived: await setup.archivedTickets(), job_lands_after: await setup.jobDependencies(), chains: await setup.chains(),
+    tickets, archived: await setup.archivedTickets(lookup), job_lands_after: await setup.jobDependencies(lookup), chains: await setup.chains(lookup),
     queue: view === undefined ? null : {
       max_running: view.max_running, running: view.running, held: view.held, hold_reason: view.hold_reason, next: view.next, on_limit: view.on_limit, limit_hold: view.limit_hold,
     },

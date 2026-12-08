@@ -309,6 +309,28 @@ test('a session\'s temporary folder: made 0700 under the given folder, removed w
   }
 });
 
+test('a forgotten session folder (SF-352): nothing removed at its path, neither then nor at exit, while one not forgotten is removed at exit', async () => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'sf-host-tmp-')));
+  try {
+    const module = new URL('../src/host-tmp.js', import.meta.url).href;
+    const code = `
+      const { forgetSessionTmp, makeSessionTmp } = await import(${JSON.stringify(module)});
+      const { writeFileSync } = await import('node:fs');
+      const forgotten = await makeSessionTmp(${JSON.stringify(base)});
+      const kept = await makeSessionTmp(${JSON.stringify(base)});
+      writeFileSync(forgotten + '/f', 'x');
+      forgetSessionTmp(forgotten);
+      process.stdout.write(JSON.stringify({ forgotten, kept }));
+    `;
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8' });
+    assert.equal(child.status, 0, child.stderr);
+    const { forgotten, kept } = JSON.parse(child.stdout) as { forgotten: string; kept: string };
+    assert.deepEqual([existsSync(join(forgotten, 'f')), existsSync(kept)], [true, false]);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
 test('the folders of a killed process: swept once its pid no longer runs (at the next session too); a running one\'s, a link and other names stay', async () => {
   const base = await realpath(await mkdtemp(join(tmpdir(), 'sf-host-tmp-')));
   try {

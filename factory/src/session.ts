@@ -15,9 +15,10 @@
 // tool_stalled.
 import { query, type SandboxSettings, type SDKMessage, type SDKResultMessage, type SpawnedProcess, type SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
 import type { ChildProcess } from 'node:child_process';
+import { lstat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { type ImageRef, promptInput } from './attachments.js';
-import { makeSessionTmp, removeSessionTmp } from './host-tmp.js';
+import { forgetSessionTmp, makeSessionTmp, removeSessionTmp } from './host-tmp.js';
 import { stateDir } from './config.js';
 import { IMPLEMENTER_TOOLS } from './rules.js';
 import { claudeConfigDir, claudeUserSettings, type PathDenials, withSandboxDenials } from './sandbox-denials.js';
@@ -313,6 +314,20 @@ export async function endSession(live: Map<string, { session: ImplementerSession
 // end theirs with endSession), removed once the session is collected; close() unregisters its own.
 const droppedSessions = new FinalizationRegistry<string>((dir) => void removeSessionTmp(dir));
 
+// Whether nothing is at path (ENOENT); any other failure to look throws: a folder that cannot be
+// looked at is not taken for a missing one.
+async function missing(path: string): Promise<boolean> {
+  try {
+    await lstat(path);
+    return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return true;
+    }
+    throw error;
+  }
+}
+
 export class ImplementerSession {
   readonly #options: SessionOptions;
   readonly #hooks: SessionHooks;
@@ -324,11 +339,12 @@ export class ImplementerSession {
   // The tool calls of the turn running (or last run).
   #calls: ToolCall[] = [];
   #drained: Promise<void> = Promise.resolve();
-  // The path denials, once the first turn has built them.
+  // The path denials, once the first turn has built them (again for a new folder).
   #denials: PathDenials | undefined;
   // The session's own temporary folder (CLAUDE_CODE_TMPDIR of every query), made by its first turn
-  // and kept for the session's life: removed when the session is closed, when it is dropped without
-  // being closed (once collected, droppedSessions) or when its process exits.
+  // and kept for the session's life, replaced by a new one at the start of a turn when it was
+  // removed meanwhile: removed when the session is closed, when it is dropped without being closed
+  // (once collected, droppedSessions) or when its process exits.
   #tmp: string | undefined;
 
   constructor(options: SessionOptions, hooks: SessionHooks) {
@@ -528,6 +544,20 @@ export class ImplementerSession {
     if (this.#closed) {
       throw new TurnError('closed', 'The session was closed before the turn started.');
     }
+    // A folder removed since the last turn (the sweep of a factory in another pid namespace that
+    // shares /tmp, a /tmp cleaner): forgotten, with the denials that keep it, so that a new one is
+    // made below and the denials built again for it. Its path is never made again by name: another
+    // account may have taken it.
+    if (this.#tmp !== undefined && (await missing(this.#tmp))) {
+      const gone = this.#tmp;
+      this.#tmp = undefined;
+      this.#denials = undefined;
+      droppedSessions.unregister(this);
+      // Out of the folders removed at exit, nothing removed at its path: whatever is there now is
+      // not the session's.
+      forgetSessionTmp(gone);
+      console.error("The Implementer session's temporary folder was removed between two turns; the next turn runs in a new one.");
+    }
     // The session's temporary folder, before its path denials, which keep it.
     if (this.#tmp === undefined) {
       this.#tmp = await makeSessionTmp(this.#options.tmp);
@@ -541,13 +571,14 @@ export class ImplementerSession {
         const code = (error as { code?: unknown }).code;
         throw new TurnError(typeof code === 'string' && /^[a-z][a-z_]*$/.test(code) ? code : 'session_failed', error instanceof Error ? error.message : String(error));
       }
-      // Closed while they were built (an abort): no turn starts.
-      if (this.#closed) {
-        throw new TurnError('closed', 'The session was closed before the turn started.');
-      }
     }
     const denials = this.#denials;
     const wrapper = await this.#wrapper(denials, this.#tmp);
+    // Closed while the folder, the denials or the wrapper were made (an abort): no turn starts.
+    // close() waits for this drain, then removes the folder made here.
+    if (this.#closed) {
+      throw new TurnError('closed', 'The session was closed before the turn started.');
+    }
     const environment = sessionEnvironment();
     const sandbox = withSandboxEnvDenials(withSandboxDenials(this.#options.sandbox, denials?.sandbox, denials?.claudeTmp), environment);
     const abortController = new AbortController();

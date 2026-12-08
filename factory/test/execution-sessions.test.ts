@@ -6,8 +6,9 @@
 // test/execution.test.ts (split so that no file runs near run-tests' per-file limit).
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, readlink, stat, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { existsSync } from 'node:fs';
+import { mkdir, readdir, readFile, readlink, rm, stat, writeFile } from 'node:fs/promises';
+import { basename, join } from 'node:path';
 import { test } from 'node:test';
 import { addAttachment } from '../src/attachments.js';
 import { changedFileLine, freshFixPrompt } from '../src/execution/prompts.js';
@@ -17,8 +18,10 @@ import { prepareClaudeState } from '../src/session-wrapper.js';
 import { rolesOf } from '../src/skill-roles.js';
 import { initToolsProblem } from '../src/live-smoke.js';
 import { DENIED_TOOLS, IMPLEMENTER_TOOLS } from '../src/rules.js';
-import { IMPLEMENTER_SESSION_TOOLS, SESSION_SHELL_ENV, SMOKE_PROBE_RULE, SMOKE_TOOLS, sessionAllowedTools } from '../src/session.js';
-import { bwrapLog, call, type Env, FAKE_SKILLS, fakeLog, implementerRun, newEnv, newRepo, putRules, putTask, refused, runCli, script, serve, skillsSourceDir, stop, temp, waitFor, jobPrompt } from './support/harness.js';
+import { SESSION_TMP_PREFIX } from '../src/host-tmp.js';
+import { type IdleOutcome, IMPLEMENTER_SESSION_TOOLS, ImplementerSession, SESSION_SHELL_ENV, SMOKE_PROBE_RULE, SMOKE_TOOLS, sessionAllowedTools } from '../src/session.js';
+import { bwrapLog, call, type Env, FAKE, FAKE_SKILLS, fakeLog, implementerRun, newEnv, newRepo, putRules, putTask, refused, runCli, script, serve, skillsSourceDir, stop, temp, waitFor, jobPrompt } from './support/harness.js';
+import { until } from './support/pause.js';
 
 // Each role's list a job's skills event records without a choice.
 const DEFAULT_ROLES = rolesOf(undefined);
@@ -450,4 +453,97 @@ test('the skills event: one per job, at its start before its first prompt, with 
   assert.deepEqual(await binds('V-1'), [join(env.state, String(first!.folder), 'implement'), join(env.state, String(first!.folder), 'implement')]);
   assert.deepEqual(await binds('V-2'), [join(env.state, String(second!.folder), 'implement')]);
   assert.equal(await readFile(join(env.state, 'skills', 'tdd', 'SKILL.md'), 'utf8'), 'tdd v2\n');
+});
+
+// SF-352: the session driver alone, on the fake Claude Code, with its temporary folders under base.
+// Returns the session, the folders its path denials were built for, and a function that sends a
+// prompt and waits for its idle outcome. onDenials runs after each build of the denials.
+function tmpSession(env: Env, base: string, onDenials: (session: ImplementerSession, built: number) => void = () => undefined) {
+  const built: string[] = [];
+  let idle: (outcome: IdleOutcome) => void = () => undefined;
+  const session: ImplementerSession = new ImplementerSession({
+    cwd: env.home, maxTurns: 3, claudePath: FAKE, tmp: base, pathDenials: async (sessionTmp) => {
+      built.push(sessionTmp);
+      onDenials(session, built.length);
+      return { tools: [], sandbox: { denyRead: [], denyWrite: [] }, claudeTmp: { denyRead: [], allowRead: [sessionTmp], allowWrite: [sessionTmp] }, kept: [], hooks: undefined };
+    },
+  }, { message: async () => undefined, prompt: async () => undefined, idle: async (outcome) => idle(outcome) });
+  const turn = (prompt: string): Promise<IdleOutcome> => {
+    const done = new Promise<IdleOutcome>((resolve) => (idle = resolve));
+    session.send(prompt, []);
+    return done;
+  };
+  return { session, built, turn };
+}
+
+test('SF-352: a session whose temporary folder was removed between two turns runs the second in a new folder with its path denials built again for it, and close() leaves none of its folders; a folder that stays is kept with its denials', async () => {
+  const env = await newEnv('session-tmp-gone');
+  const base = join(temp, 'session-tmp-gone-base');
+  await mkdir(base, { recursive: true });
+  const home = process.env.HOME;
+  process.env.HOME = env.home;
+  try {
+    // C-1: removed between the turns, as a sweep of another pid namespace or a /tmp cleaner does.
+    await script(env, [{}, {}]);
+    const gone = tmpSession(env, base);
+    assert.equal((await gone.turn('first')).ok, true);
+    const first = gone.session.tmp!;
+    await rm(first, { recursive: true, force: true });
+    const second = await gone.turn('second');
+    assert.equal(second.ok, true, second.ok ? '' : second.message);
+    const renewed = gone.session.tmp!;
+    assert.notEqual(renewed, first);
+    assert.ok(renewed.startsWith(join(base, SESSION_TMP_PREFIX)));
+    assert.equal((await stat(renewed)).mode & 0o777, 0o700);
+    assert.deepEqual(gone.built, [first, renewed]);
+    const log = await fakeLog(env);
+    assert.deepEqual(log.map((entry) => entry.tmpdir), [{ path: first, mode: 0o700 }, { path: renewed, mode: 0o700 }]);
+    // Nothing of the second turn names the old folder.
+    assert.ok(!log[1]!.argv.join('\n').includes(first));
+    // The old path is not made again by name.
+    assert.equal(existsSync(first), false);
+    // C-3: close() leaves no folder of the session behind, and leaves alone what another process
+    // made at the old path since.
+    await mkdir(first);
+    await writeFile(join(first, 'theirs'), 'x');
+    await gone.session.close();
+    assert.equal(gone.session.tmp, undefined);
+    assert.deepEqual(await readdir(base), [basename(first)]);
+    assert.equal(existsSync(join(first, 'theirs')), true);
+    await rm(first, { recursive: true, force: true });
+
+    // C-2: the folder stays between the turns: the same one, the denials built once.
+    await script(env, [{}, {}]);
+    const kept = tmpSession(env, base);
+    assert.equal((await kept.turn('first')).ok, true);
+    const folder = kept.session.tmp!;
+    assert.equal((await kept.turn('second')).ok, true);
+    assert.equal(kept.session.tmp, folder);
+    assert.deepEqual(kept.built, [folder]);
+    assert.deepEqual((await fakeLog(env)).slice(2).map((entry) => entry.tmpdir), [{ path: folder, mode: 0o700 }, { path: folder, mode: 0o700 }]);
+    await kept.session.close();
+    assert.deepEqual(await readdir(base), []);
+
+    // A close while the denials are built again for the new folder: no turn starts, no idle outcome
+    // is reported, and close() removes the new folder.
+    await script(env, [{}, {}]);
+    let closing: Promise<void> | undefined;
+    const closed = tmpSession(env, base, (session, count) => {
+      if (count === 2) {
+        closing = session.close();
+      }
+    });
+    assert.equal((await closed.turn('first')).ok, true);
+    await rm(closed.session.tmp!, { recursive: true, force: true });
+    let reported = false;
+    void closed.turn('second').then(() => (reported = true));
+    await until('the close during the denials', async () => closing !== undefined);
+    await closing;
+    assert.equal(closed.built.length, 2);
+    assert.equal(reported, false);
+    assert.equal((await fakeLog(env)).length, 5);
+    assert.deepEqual(await readdir(base), []);
+  } finally {
+    process.env.HOME = home;
+  }
 });

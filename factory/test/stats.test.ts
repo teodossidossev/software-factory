@@ -3,16 +3,19 @@
 // tokens by role on their record's local day, the review stages with failures from the events,
 // the plan check's revisions, the second opinion, the warnings with their texts and targets, now,
 // time to ready, the workspace filter, the limits and the caches, the Claude review arms and the
-// simplification counts (SF-132), and no review text in the payload.
+// simplification counts (SF-132), no review text in the payload, and the saved event sums of
+// archived jobs (SF-354).
 import assert from 'node:assert/strict';
-import { appendFile, mkdir, writeFile } from 'node:fs/promises';
+import { appendFileSync } from 'node:fs';
+import { appendFile, mkdir, open, readdir, readFile, rename, rm, stat, truncate, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { mock, test } from 'node:test';
 import { DigestStore } from '../src/digest-run.js';
 import { type EventRecord, type GateRecord, type Job, JobStore, type ReviewRecord } from '../src/jobs.js';
 import type { LedgerEntry } from '../src/ledger.js';
 import type { ReviewItem } from '../src/review.js';
-import { STATS_CACHE_MS, Stats, type StatsPayload } from '../src/stats.js';
+import { EVENT_SUMS_FILE, type EventSums, writeEventSums } from '../src/stats-event-cache.js';
+import { STATS_CACHE_MS, STATS_MAX_EVENTS_BYTES, Stats, type StatsPayload } from '../src/stats.js';
 import { type CheckMode, CheckStore } from '../src/task-check.js';
 import { newEnv } from './support/harness.js';
 
@@ -792,4 +795,302 @@ test('LR7-2 last review (SF-309-7): three failed last reviews in a row give the 
   await jobs.writeLastReview('app', 'L-2', 1, lastReview(on('2026-11-06', '15:00'), 0.05));
   const after = await stats(env.state, jobs).compute({ days: 7, workspace: null });
   assert.deepEqual(after.warnings.filter((warning) => warning.kind === 'stage_failing'), []);
+});
+
+// ---------- The saved event sums of archived jobs (SF-354) ----------
+
+const WEEK = { days: 7, workspace: null } as const;
+
+// The position of every FileHandle.read, counted on the handles' prototype as
+// test/pause-restart.test.ts mocks their write; before is called ahead of each read.
+async function readSpy(probePath: string, before: () => void = () => undefined): Promise<{ positions: number[]; restore: () => void }> {
+  const probe = await open(probePath);
+  const handles = Object.getPrototypeOf(probe) as { read: (...args: unknown[]) => Promise<unknown> };
+  await probe.close();
+  const read = handles.read;
+  const positions: number[] = [];
+  const spy = mock.method(handles, 'read', function (this: unknown, ...args: unknown[]) {
+    positions.push(args[3] as number);
+    before();
+    return read.apply(this, args);
+  });
+  return { positions, restore: () => spy.mock.restore() };
+}
+
+// A finished job, archived, whose log holds all five sums: tokens, reviewer runs, the first ready
+// line, a ledger stop and a simplification choice; with partial, a last line without a newline
+// (never counted). Its archived directory's name.
+async function archivedJob(jobs: JobStore, ticket: string, partial: boolean, extra: Partial<Job> = {}): Promise<string> {
+  await makeJob(jobs, 'app', ticket, [{ ended: on('2026-11-05'), cost: 1 }], { state: 'pushed', updated_at: on('2026-11-06'), ...extra });
+  await event(jobs, 'app', ticket, { ts: on('2026-11-05', '10:00'), message: result(100, 10) });
+  await event(jobs, 'app', ticket, { ts: on('2026-11-05', '10:00'), type: 'review_message', reviewer: 'claude', message: result(50, 5) });
+  await event(jobs, 'app', ticket, { ts: on('2026-11-05', '10:30'), type: 'review', reviewer: 'claude' });
+  await event(jobs, 'app', ticket, { ts: on('2026-11-05', '10:40'), type: 'review_failed', reviewer: 'codex' });
+  await event(jobs, 'app', ticket, { ts: on('2026-11-05', '11:00'), state: { from: 'awaiting_review', to: 'ready_for_human_review' } });
+  await event(jobs, 'app', ticket, { ts: on('2026-11-05', '12:00'), state: { from: 'awaiting_review', to: 'needs_human', error: { code: 'review_churn', message: 'Churn.' } } });
+  await event(jobs, 'app', ticket, { ts: on('2026-11-06'), type: 'simplify_chosen', choice: 'skip' });
+  if (partial) {
+    await appendFile(jobs.eventsPath('app', ticket), JSON.stringify({ ts: on('2026-11-06'), iteration: 1, message: result(9000, 9000) }));
+  }
+  return jobs.archive('app', ticket);
+}
+
+// The saved record's log fields of a log as it is now.
+async function logFields(path: string): Promise<{ ino: number; size: number; mtime_ms: number }> {
+  const info = await stat(path);
+  return { ino: info.ino, size: info.size, mtime_ms: info.mtimeMs };
+}
+
+test('archived event sums (SF-354): the first computation reads the log and saves its five sums (mode 0600, no partial last line); a fresh Stats reads no log byte and gives the same payload from the record', async () => {
+  const env = await newEnv('stats-archived-hit');
+  const jobs = new JobStore(env.state);
+  const name = await archivedJob(jobs, 'C-1', true);
+  const log = jobs.eventsPath('app', name);
+  const saved = join(jobs.dir('app', name), EVENT_SUMS_FILE);
+  const spy = await readSpy(log);
+  try {
+    const first = await stats(env.state, jobs).compute(WEEK);
+    assert.deepEqual(spy.positions, [0]);
+    assert.deepEqual(role(first, 'implementer').tokens, { input: 100, output: 10 });
+    assert.equal(first.jobs.find((row) => row.ticket === 'C-1')!.time_to_ready_s, 7200);
+    assert.equal((await stat(saved)).mode & 0o777, 0o600);
+    assert.deepEqual(JSON.parse(await readFile(saved, 'utf8')), {
+      version: 1, zone: 'Europe/Sofia', log: await logFields(log),
+      sums: {
+        tokens: [['implementer\n2026-11-05', { input: 100, output: 10 }], ['claude_review\n2026-11-05', { input: 50, output: 5 }]],
+        runs: [{ ts: on('2026-11-05', '10:30'), reviewer: 'claude', failed: false }, { ts: on('2026-11-05', '10:40'), reviewer: 'codex', failed: true }],
+        ready: on('2026-11-05', '11:00'),
+        stops: [{ ts: on('2026-11-05', '12:00'), code: 'review_churn' }],
+        chosen: [{ ts: on('2026-11-06'), choice: 'skip' }],
+      },
+    });
+
+    // A restart: a fresh Stats on the same state.
+    spy.positions.length = 0;
+    const again = await stats(env.state, jobs).compute(WEEK);
+    assert.deepEqual(spy.positions, []);
+    assert.deepEqual(again, first);
+
+    // The numbers come from the record: a record of other sums for the same log gives those.
+    const other: EventSums = { tokens: new Map([['implementer\n2026-11-05', { input: 7, output: 1 }]]), runs: [], ready: null, stops: [], chosen: [] };
+    await writeEventSums(log, await stat(log), other);
+    const forged = await stats(env.state, jobs).compute(WEEK);
+    assert.deepEqual(spy.positions, []);
+    assert.deepEqual(role(forged, 'implementer').tokens, { input: 7, output: 1 });
+    assert.equal(forged.jobs.find((row) => row.ticket === 'C-1')!.time_to_ready_s, null);
+  } finally {
+    spy.restore();
+  }
+});
+
+test('archived event sums (SF-354): an append, a same-size rewrite with another mtime and a replacement with the same size and mtime are each read from byte zero, in one Stats too, and saved again', async () => {
+  const env = await newEnv('stats-archived-changes');
+  const jobs = new JobStore(env.state);
+  const name = await archivedJob(jobs, 'C-2', false);
+  const log = jobs.eventsPath('app', name);
+  const saved = join(jobs.dir('app', name), EVENT_SUMS_FILE);
+  let clock = NOW.getTime();
+  const counter = stats(env.state, jobs, { now: () => new Date(clock) });
+  const next = async (): Promise<StatsPayload> => {
+    clock += STATS_CACHE_MS + 1;
+    return counter.compute(WEEK);
+  };
+  const savedLog = async (): Promise<unknown> => (JSON.parse(await readFile(saved, 'utf8')) as { log: unknown }).log;
+  const spy = await readSpy(log);
+  try {
+    assert.deepEqual(role(await counter.compute(WEEK), 'implementer').tokens, { input: 100, output: 10 });
+    assert.deepEqual(spy.positions, [0]);
+
+    // Appended: another size.
+    await event(jobs, 'app', name, { ts: on('2026-11-06'), message: result(1, 1) });
+    spy.positions.length = 0;
+    assert.deepEqual(role(await next(), 'implementer').tokens, { input: 101, output: 11 });
+    assert.deepEqual(spy.positions, [0]);
+    assert.deepEqual(await savedLog(), await logFields(log));
+
+    // Rewritten in place with the same size: the same inode, another mtime.
+    const before = await stat(log);
+    const fixed = new Date('2026-11-06T08:00:00.000Z');
+    await writeFile(log, (await readFile(log, 'utf8')).replace('"input_tokens":100', '"input_tokens":200'));
+    await utimes(log, fixed, fixed);
+    const rewritten = await stat(log);
+    assert.deepEqual([rewritten.ino, rewritten.size], [before.ino, before.size]);
+    assert.notEqual(rewritten.mtimeMs, before.mtimeMs);
+    spy.positions.length = 0;
+    assert.deepEqual(role(await next(), 'implementer').tokens, { input: 201, output: 11 });
+    assert.deepEqual(spy.positions, [0]);
+    assert.deepEqual(await savedLog(), await logFields(log));
+
+    // Replaced by another file of the same size and mtime: only the inode differs.
+    const replacement = `${log}.new`;
+    await writeFile(replacement, (await readFile(log, 'utf8')).replace('"input_tokens":200', '"input_tokens":300'));
+    await utimes(replacement, fixed, fixed);
+    await rename(replacement, log);
+    const replaced = await stat(log);
+    assert.deepEqual([replaced.size, replaced.mtimeMs], [rewritten.size, rewritten.mtimeMs]);
+    assert.notEqual(replaced.ino, rewritten.ino);
+    spy.positions.length = 0;
+    assert.deepEqual(role(await next(), 'implementer').tokens, { input: 301, output: 11 });
+    assert.deepEqual(spy.positions, [0]);
+    assert.deepEqual(await savedLog(), await logFields(log));
+
+    // And a restart now uses the record.
+    spy.positions.length = 0;
+    assert.deepEqual(role(await stats(env.state, jobs).compute(WEEK), 'implementer').tokens, { input: 301, output: 11 });
+    assert.deepEqual(spy.positions, []);
+  } finally {
+    spy.restore();
+  }
+});
+
+test('archived event sums (SF-354): a record of another version or zone, bad JSON or bad nested data is a miss, read from the log and replaced; an unwritable record leaves the computed numbers and the notes as they are', async () => {
+  const env = await newEnv('stats-archived-bad');
+  const jobs = new JobStore(env.state);
+  const name = await archivedJob(jobs, 'C-3', true);
+  const log = jobs.eventsPath('app', name);
+  const saved = join(jobs.dir('app', name), EVENT_SUMS_FILE);
+  const first = await stats(env.state, jobs).compute(WEEK);
+  const good = await readFile(saved, 'utf8');
+  type Stored = { version: number; zone: string; log: Record<string, number>; sums: Record<string, unknown> };
+  // The good record with tokens that a record taken would show.
+  const record = (): Stored => {
+    const parsed = JSON.parse(good) as Stored;
+    parsed.sums.tokens = [['implementer\n2026-11-05', { input: 999, output: 999 }]];
+    return parsed;
+  };
+  const withSums = (change: (sums: Record<string, unknown>) => void): string => {
+    const parsed = record();
+    change(parsed.sums);
+    return JSON.stringify(parsed);
+  };
+  const addTokens = (pair: unknown[]): string => withSums((sums) => void (sums.tokens as unknown[]).push(pair));
+  const bad: Record<string, string> = {
+    'another version': JSON.stringify({ ...record(), version: 2 }),
+    'another zone': JSON.stringify({ ...record(), zone: 'UTC' }),
+    'another inode': JSON.stringify({ ...record(), log: { ...record().log, ino: record().log.ino! + 1 } }),
+    'bad JSON': '{ broken',
+    'not an object': '[]',
+    'no sums': JSON.stringify({ ...record(), sums: undefined }),
+    'a fourth token role': addTokens(['last_review\n2026-11-05', { input: 1, output: 1 }]),
+    'a bad day key': addTokens(['claude_review\n5 Nov', { input: 1, output: 1 }]),
+    'a day key of month 99': addTokens(['implementer\n2026-99-99', { input: 1, output: 1 }]),
+    'a day key of month 00': addTokens(['implementer\n2026-00-10', { input: 1, output: 1 }]),
+    'a day key of 30 February': addTokens(['implementer\n2026-02-30', { input: 1, output: 1 }]),
+    'a day key of day 00': addTokens(['implementer\n2026-11-00', { input: 1, output: 1 }]),
+    'a key twice': addTokens(['implementer\n2026-11-05', { input: 1, output: 1 }]),
+    'a count not a number': addTokens(['simplify\n2026-11-05', { input: '1', output: 1 }]),
+    'a count null': addTokens(['simplify\n2026-11-05', { input: 1, output: null }]),
+    'a token pair of three': addTokens(['simplify\n2026-11-05', { input: 1, output: 1 }, 1]),
+    'a run time that does not parse': withSums((sums) => void (sums.runs = [{ ts: 'later', reviewer: 'claude', failed: false }])),
+    'a run without failed': withSums((sums) => void (sums.runs = [{ ts: on('2026-11-05'), reviewer: 'claude' }])),
+    'runs not a list': withSums((sums) => void (sums.runs = {})),
+    'a ready time that does not parse': withSums((sums) => void (sums.ready = 'soon')),
+    'a stop of another code': withSums((sums) => void (sums.stops = [{ ts: on('2026-11-05'), code: 'escalated' }])),
+    'a choice not known': withSums((sums) => void (sums.chosen = [{ ts: on('2026-11-05'), choice: 'maybe' }])),
+  };
+  const spy = await readSpy(log);
+  try {
+    for (const [what, text] of Object.entries(bad)) {
+      await writeFile(saved, text);
+      spy.positions.length = 0;
+      const payload = await stats(env.state, jobs).compute(WEEK);
+      assert.deepEqual(spy.positions, [0], what);
+      assert.deepEqual(payload, first, what);
+      assert.equal(await readFile(saved, 'utf8'), good, what);
+    }
+
+    // A directory where the record goes: never read, never written; the numbers and notes stand, and each computation reads the log.
+    await rm(saved);
+    await mkdir(saved);
+    for (let round = 0; round < 2; round += 1) {
+      spy.positions.length = 0;
+      assert.deepEqual(await stats(env.state, jobs).compute(WEEK), first);
+      assert.deepEqual(spy.positions, [0]);
+    }
+    assert.ok((await stat(saved)).isDirectory());
+    assert.deepEqual((await readdir(jobs.dir('app', name))).filter((file) => file.endsWith('.tmp')), []);
+  } finally {
+    spy.restore();
+  }
+});
+
+test('archived event sums (SF-354): no saved record for an old finished job outside the window, a missing log or one above the cap; a log that changes while it is read is not saved', async () => {
+  const env = await newEnv('stats-archived-limits');
+  const jobs = new JobStore(env.state);
+  const forged: EventSums = { tokens: new Map([['implementer\n2026-11-05', { input: 777, output: 7 }]]), runs: [], ready: null, stops: [], chosen: [] };
+  const forge = async (log: string): Promise<void> => {
+    await writeEventSums(log, await stat(log), forged);
+  };
+  // Last updated before the period and its 30 days.
+  const old = await archivedJob(jobs, 'O-1', false, { updated_at: on('2026-09-01'), created_at: on('2026-09-01') });
+  await forge(jobs.eventsPath('app', old));
+  // No events.jsonl: a record for the file it had.
+  const missing = await archivedJob(jobs, 'O-2', false);
+  await forge(jobs.eventsPath('app', missing));
+  await rm(jobs.eventsPath('app', missing));
+  // Above the cap (sparse).
+  const large = await archivedJob(jobs, 'O-3', false);
+  await truncate(jobs.eventsPath('app', large), STATS_MAX_EVENTS_BYTES + 1);
+  await forge(jobs.eventsPath('app', large));
+  const spy = await readSpy(jobs.eventsPath('app', large));
+  try {
+    const payload = await stats(env.state, jobs).compute(WEEK);
+    assert.deepEqual(spy.positions, []);
+    assert.deepEqual(role(payload, 'implementer').tokens, { input: 0, output: 0 });
+    assert.deepEqual(payload.notes, { truncated: 0, unreadable: 0, events_skipped: 1, digest_excluded: false });
+  } finally {
+    spy.restore();
+  }
+
+  // A line appended while the log is read: the sums of what was read count, no record is saved; the next computation saves one.
+  const env2 = await newEnv('stats-archived-moving');
+  const jobs2 = new JobStore(env2.state);
+  const moving = await archivedJob(jobs2, 'M-1', false);
+  const log = jobs2.eventsPath('app', moving);
+  const saved = join(jobs2.dir('app', moving), EVENT_SUMS_FILE);
+  let appended = false;
+  const appending = await readSpy(log, () => {
+    if (!appended) {
+      appended = true;
+      appendFileSync(log, `${JSON.stringify({ ts: on('2026-11-06'), iteration: 1, message: result(1, 1) })}\n`);
+    }
+  });
+  try {
+    assert.deepEqual(role(await stats(env2.state, jobs2).compute(WEEK), 'implementer').tokens, { input: 100, output: 10 });
+  } finally {
+    appending.restore();
+  }
+  await assert.rejects(stat(saved), { code: 'ENOENT' });
+  assert.deepEqual(role(await stats(env2.state, jobs2).compute(WEEK), 'implementer').tokens, { input: 101, output: 11 });
+  assert.deepEqual((JSON.parse(await readFile(saved, 'utf8')) as { log: unknown }).log, await logFields(log));
+});
+
+test('archived event sums (SF-354): a current job, finished or not, keeps the incremental reads and gets no saved record', async () => {
+  const env = await newEnv('stats-current-events');
+  const jobs = new JobStore(env.state);
+  await makeJob(jobs, 'app', 'F-1', [], { state: 'pushed' });
+  await makeJob(jobs, 'app', 'W-1', [], { state: 'working' });
+  for (const ticket of ['F-1', 'W-1']) {
+    await event(jobs, 'app', ticket, { ts: on('2026-11-05'), message: result(10, 1) });
+  }
+  let clock = NOW.getTime();
+  const counter = stats(env.state, jobs, { now: () => new Date(clock) });
+  const spy = await readSpy(jobs.eventsPath('app', 'F-1'));
+  try {
+    assert.deepEqual(role(await counter.compute(WEEK), 'implementer').tokens, { input: 20, output: 2 });
+    assert.deepEqual(spy.positions, [0, 0]);
+    const sizes = await Promise.all(['F-1', 'W-1'].map(async (ticket) => (await stat(jobs.eventsPath('app', ticket))).size));
+    for (const ticket of ['F-1', 'W-1']) {
+      await event(jobs, 'app', ticket, { ts: on('2026-11-06'), message: result(1, 1) });
+    }
+    spy.positions.length = 0;
+    clock += STATS_CACHE_MS + 1;
+    assert.deepEqual(role(await counter.compute(WEEK), 'implementer').tokens, { input: 22, output: 4 });
+    assert.deepEqual(spy.positions, sizes);
+  } finally {
+    spy.restore();
+  }
+  for (const ticket of ['F-1', 'W-1']) {
+    await assert.rejects(stat(join(jobs.dir('app', ticket), EVENT_SUMS_FILE)), { code: 'ENOENT' });
+  }
 });

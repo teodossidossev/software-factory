@@ -17,7 +17,7 @@ const SRC = fileURLToPath(new URL('../../src/', import.meta.url));
 // The modules src/execution/ must not import, relative to src/: the dashboard's (SF-188), the MCP
 // server, the run queue and the CLI.
 const DASHBOARD_MODULES: readonly string[] = ['dashboard.ts', 'dashboard-context.ts', 'dashboard-payloads.ts', 'dashboard-changes.ts', 'dashboard-reads.ts', 'dashboard-posts.ts'];
-const ABOVE_EXECUTION: readonly string[] = [...DASHBOARD_MODULES, 'server.ts', 'queue.ts', 'cli.ts'];
+const ABOVE_EXECUTION: readonly string[] = [...DASHBOARD_MODULES, 'server.ts', 'queue.ts', 'cli.ts', 'cli-main.ts'];
 // The dashboard's parts, which only dashboard.ts imports (SF-188).
 const DASHBOARD_PARTS: readonly string[] = ['dashboard-changes.ts', 'dashboard-reads.ts', 'dashboard-posts.ts'];
 const isDashboardModule = (file: string): boolean => /^dashboard(-[a-z]+)?\.ts$/.test(file);

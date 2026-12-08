@@ -15,8 +15,7 @@ import { lstat, mkdir, open, readFile, stat } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { join, resolve as resolvePath } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { localhostHostValidation, localhostOriginValidation, toNodeHandler } from '@modelcontextprotocol/node';
-import { createMcpHandler, McpServer } from '@modelcontextprotocol/server';
+import type { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
 import { ATTACHMENT_NAME_PATTERN, MAX_ATTACHMENT_BYTES, readAttachment } from './attachments.js';
 import { writeFileAtomic } from './atomic.js';
@@ -454,13 +453,13 @@ function jobWorktreeRoot(): string | undefined {
 // onSuggested: called after suggest_changes stored a note, so the open pages get the job again.
 // history: the tickets' history, where write_task records "written"; none records nothing.
 // queue: the run queue; without it queue_list and queue_add answer queue_unavailable.
-// auto: the automatic Task checks; without it write_task triggers none (check: off), task_check's pending is false.
+// auto: the automatic Task checks; without it write_task triggers none (check: off), task_check's pending is false. Server: the SDK's McpServer, loaded by startServer.
 function createMcpServer(
-  handbook: Handbook, version: string, execution: Pick<Execution, 'jobs'>, checks: ServerChecks | undefined, history?: TicketHistory, queue?: ServerQueue, auto?: ServerAutoChecks,
+  Server: typeof McpServer, handbook: Handbook, version: string, execution: Pick<Execution, 'jobs'>, checks: ServerChecks | undefined, history?: TicketHistory, queue?: ServerQueue, auto?: ServerAutoChecks,
   onSuggested?: (workspace: string, ticket: string) => void,
 ): McpServer {
   const served = servedHandbook(handbook);
-  const server = new McpServer({ name: SERVER_NAME, version }, { instructions: served.instructions });
+  const server = new Server({ name: SERVER_NAME, version }, { instructions: served.instructions });
 
   server.registerTool(
     'guide',
@@ -863,9 +862,10 @@ export async function startServer(
   port: number, stateDir: string, handbook: Handbook, version: string, execution: Pick<Execution, 'jobs'>, checks?: ServerChecks, history?: TicketHistory, queue?: ServerQueue, auto?: ServerAutoChecks,
   onSuggested?: (workspace: string, ticket: string) => void,
 ): Promise<RunningServer> {
+  const [{ localhostHostValidation, localhostOriginValidation, toNodeHandler }, { createMcpHandler, McpServer }] = await Promise.all([import('@modelcontextprotocol/node'), import('@modelcontextprotocol/server')]);
   const rolesTime = async (): Promise<number | undefined> => (await stat(rolesFile(stateDir)).catch(() => undefined))?.mtimeMs;
   let [served, readAt] = [handbook, await rolesTime()];
-  const mcpHandler = createMcpHandler(() => createMcpServer(served, version, execution, checks, history, queue, auto, onSuggested));
+  const mcpHandler = createMcpHandler(() => createMcpServer(McpServer, served, version, execution, checks, history, queue, auto, onSuggested));
   const nodeHandler = toNodeHandler(mcpHandler);
   const validateHost = localhostHostValidation();
   const validateOrigin = localhostOriginValidation();

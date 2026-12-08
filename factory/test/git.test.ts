@@ -24,7 +24,7 @@ const COMPUTED: readonly string[] = [
   'runner.ts: process.execPath',
   // The tunnel script (scripts/sf-tunnel.sh or SF_TUNNEL_SCRIPT), sf serve's child.
   'tunnel.ts: script',
-  'cli.ts: sf',
+  'cli-main.ts: sf',
   // The gate's Codex unwrapped (SF_CODEX or codex on PATH; the wrapped one goes through spawnSeccomped).
   'gate.ts: options.codexPath',
   'gate.ts: codexPath',

@@ -31,7 +31,6 @@ import { readFile, rm } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
-import { hostHeaderValidation, localhostOriginValidation } from '@modelcontextprotocol/node';
 import { writeFileAtomic } from './atomic.js';
 import { Changes } from './changes.js';
 import { changeFeed } from './dashboard-changes.js';
@@ -398,7 +397,8 @@ export async function startDashboard(
   // The Stats page's numbers, with their caches.
   const stats = new Stats(stateDir, jobs);
   // The local port accepts loopback Hosts and Origins only, and ignores any
-  // Tailscale-User-* header.
+  // Tailscale-User-* header. The validators' package loads here (in sf serve, after the MCP server loaded it).
+  const { hostHeaderValidation, localhostOriginValidation } = await import('@modelcontextprotocol/node');
   const validateHost = hostHeaderValidation([...LOOPBACK_NAMES]);
   const validateOrigin = localhostOriginValidation();
   // The remote port: remote is a fact of the socket. Tailscale's identity header names a

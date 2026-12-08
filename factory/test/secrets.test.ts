@@ -56,9 +56,15 @@ test('prepareStateDir: a linked state directory, another owner\'s, and one under
   await symlink(join(root, 'nowhere'), dangling);
   await assert.rejects(prepareStateDir(dangling, UID), { code: 'state_dir_unsafe' });
   await assert.rejects(stat(join(root, 'nowhere')), { code: 'ENOENT' });
-  // Another owner's (the injected uid is not the directory's owner); its mode is left as it is.
+  // Another owner's (the injected uid is not the directory's owner); its mode is left as it is. The
+  // owners are injected so every folder above real passes in a plain shell and in the sandbox alike:
+  // this user's folders count as root's, and the factory's user is the owner of / (root in a plain
+  // shell), or UID + 1 where / reads as this user's (the sandbox). The home folder and the private
+  // group stay this process's, whose write bits the folders above real are checked against.
   await chmod(real, 0o755);
-  await assert.rejects(prepareStateDir(real, UID + 1), (error: FactoryError) => error.code === 'state_dir_unsafe' && error.message.includes(real) && /another user/.test(error.message));
+  const top = (await stat('/')).uid;
+  const another = top === UID ? UID + 1 : top;
+  await assert.rejects(prepareStateDir(real, another, { ...(await folderOwners()), root: UID, unmapped: undefined }), (error: FactoryError) => error.code === 'state_dir_unsafe' && error.message.includes(real) && /another user/.test(error.message));
   assert.equal(await mode(real), 0o755);
   // A trailing slash, which would follow the link, does not get it past: refused, its target left as it is.
   await assert.rejects(prepareStateDir(`${linked}/`, UID), (error: FactoryError) => error.code === 'state_dir_unsafe' && error.message.includes(linked) && /a link/.test(error.message));

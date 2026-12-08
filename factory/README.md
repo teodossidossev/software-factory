@@ -1978,8 +1978,13 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   - every value of the factory's environment, as a whole value and whatever its length, becomes
     `[redacted:<NAME>]`, except the variables named public in `src/redact.ts`: the shell's and
     the desktop session's (`HOME`, `PATH`, `USER`, `LANG`, `LC_*`, `XDG_*`, `npm_package_*`,
-    `npm_lifecycle_*` and the like; not `npm_config_*`) and the factory's own settings that hold
-    no secret, listed one by one (not `SF_NTFY_TOKEN` or `SF_NTFY_URL`). A short
+    `npm_lifecycle_*` and the like; not `npm_config_*`), the factory's own settings that hold
+    no secret, listed one by one (not `SF_NTFY_TOKEN` or `SF_NTFY_URL`), and Claude Code's session
+    markers that hold no secret (`CLAUDE_EFFORT`, `CLAUDE_PID`, `CLAUDE_CODE_ENTRYPOINT`,
+    `CLAUDE_CODE_EXECPATH`, `CLAUDE_CODE_SESSION_ATTENDED`, `CLAUDE_CODE_CHILD_SESSION`,
+    `CLAUDE_CODE_SESSION_ID`, `CLAUDE_CODE_BRIDGE_SESSION_ID`; not its tokens, its messaging socket
+    or any other `CLAUDE_*` or `ANTHROPIC_*` variable), so `sf serve` started from a Claude Code
+    terminal keeps a word such as `error_max_turns` whole. A short
     value of another variable (`1`, `on`) shows as `[redacted:<NAME>]` wherever it stands alone,
     except in the fields the protocol sets (`type`, `subtype`, `role`, the ids, `status`);
   - keys by their form become `[redacted]`: `sk-…`, `ghp_…`, `github_pat_…`, `AKIA…`, `xox?-…`,

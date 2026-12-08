@@ -189,6 +189,12 @@ export async function makeSessionTmp(tmp = tmpdir()): Promise<string> {
   return dir;
 }
 
+// Takes a session's temporary folder off the folders removed at exit, without removing anything at
+// its path: for a folder already gone, whose path another process or account may have taken since.
+export function forgetSessionTmp(dir: string): void {
+  liveFolders.delete(dir);
+}
+
 // Removes a session's temporary folder and all in it; undefined does nothing. Never throws.
 export async function removeSessionTmp(dir: string | undefined): Promise<void> {
   if (dir === undefined) {

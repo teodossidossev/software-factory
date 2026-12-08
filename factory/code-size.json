@@ -1,5 +1,5 @@
 {
-  "src/cli.ts": 1573,
+  "src/cli-main.ts": 1573,
   "src/digest.ts": 819,
   "src/execution/control.ts": 690,
   "src/execution/mr-steps.ts": 1265,

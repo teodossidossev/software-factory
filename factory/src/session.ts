@@ -13,7 +13,7 @@
 // With toolStall, a Bash call the watch finds hung (tool-stall.ts) ends the turn; the turn's
 // instruction is sent once more with the stall note, and a second stall in the chain fails it with
 // tool_stalled.
-import { query, type SandboxSettings, type SDKMessage, type SDKResultMessage, type SpawnedProcess, type SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
+import type { SandboxSettings, SDKMessage, SDKResultMessage, SpawnedProcess, SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
 import type { ChildProcess } from 'node:child_process';
 import { lstat } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -540,7 +540,9 @@ export class ImplementerSession {
     const { prompt, disallowedTools, images } = next;
     this.#calls = [];
     await this.#hooks.prompt(prompt, next.continued, images, next.by, next.said);
-    // Closed while the hook ran (it reads the worktree): no turn starts.
+    // Claude's query(), loaded once by the first turn (later ones reuse it); a failed load fails the turn.
+    const { query } = await import('@anthropic-ai/claude-agent-sdk');
+    // Closed while the hook ran (it reads the worktree) or the SDK loaded: no turn starts.
     if (this.#closed) {
       throw new TurnError('closed', 'The session was closed before the turn started.');
     }

@@ -5,7 +5,7 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
-import { type McpServerConfig, type Options, query, type SandboxSettings, type SDKMessage, type SDKResultMessage, type SettingSource } from '@anthropic-ai/claude-agent-sdk';
+import type { McpServerConfig, Options, SandboxSettings, SDKMessage, SDKResultMessage, SettingSource } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod/v4';
 import { type ImageRef, promptInput } from './attachments.js';
 import type { ReviewEffort } from './config.js';
@@ -480,6 +480,8 @@ async function runSession<T>(prompt: string, options: ReviewOptions, session: St
   let result: SDKResultMessage | undefined;
   let input: Awaited<ReturnType<typeof promptInput>> | undefined;
   try {
+    // Claude's query(), loaded by the first session (later ones reuse it); a failed load fails this one.
+    const { query } = await import('@anthropic-ai/claude-agent-sdk');
     input = await promptInput(prompt, options.images);
     const messages = query({ prompt: input.prompt, options: readOnlySessionOptions(options, abortController, session.schema, session.deny, session.hooks) });
     for await (const message of messages) {

@@ -1,17 +1,23 @@
 // The start screen's server side (src/setup.ts) against throwaway repositories: the workspace
 // list with live jobs and problems, add with the CLI's rules, remove and its guard, the ticket
 // list (drafts, finished jobs, skipped files) and the ticket draft (exact content, the base from
-// origin/HEAD, refusals).
+// origin/HEAD, refusals); the lists' caches (Task files and merged_on_target read again only when
+// they changed, each workspace verified once per tickets payload) and JobStore.list's archive skip.
 import assert from 'node:assert/strict';
-import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { appendFile, mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { conversationUrl, ticketConversation } from '../src/conversation.js';
+import { ticketsPayload } from '../src/dashboard-payloads.js';
+import { targetMarks } from '../src/digest-jobs.js';
 import { FactoryError } from '../src/errors.js';
 import type { ExclusiveScope } from '../src/execution.js';
 import { type Job, JobStore } from '../src/jobs.js';
 import { loadRegistry, saveRegistry } from '../src/registry.js';
 import { defaultBranch, draftContent, DRAFT_MARKER, DRAFT_NOTE, isDraft, MAX_REQUEST_BYTES, MERGE_CHECK_TTL_MS, Setup } from '../src/setup.js';
-import { taskSha256 } from '../src/task-file.js';
+import { taskDisplay } from '../src/setup-display.js';
+import { MAX_TASK_BYTES, parseFrontMatter, taskSha256 } from '../src/task-file.js';
 import { TicketHistory } from '../src/ticket-history.js';
 import { git, newEnv, newRepo, putTask, temp } from './support/harness.js';
 
@@ -278,6 +284,110 @@ test('setup: tickets lists the Task files without a live job; createTicket write
   assert.deepEqual((await setup.tickets()).map((row) => `${row.workspace}/${row.ticket}`), ['app/T-1', 'app/T-3', 'app/T-7']);
 });
 
+test('setup: JobStore.list skips an archived job directory unread, its job.json broken; listAll reports it', async () => {
+  const env = await newEnv('setup-list-archive');
+  const jobs = new JobStore(env.state);
+  await jobs.write(jobOf('app', 'T-1', 'working'));
+  // Not JSON, and a folder where the file should be: both would make list() fail if it read them.
+  for (const [name, broken] of [['T-1.20261101T100000Z', 'file'], ['T-1.20261102T100000Z', 'folder']] as const) {
+    const dir = join(env.state, 'jobs', 'app', name);
+    await mkdir(broken === 'folder' ? join(dir, 'job.json') : dir, { recursive: true });
+    if (broken === 'file') {
+      await writeFile(join(dir, 'job.json'), '{');
+    }
+  }
+  assert.deepEqual((await jobs.list()).map((job) => `${job.workspace}/${job.ticket}/${job.state}`), ['app/T-1/working']);
+  const dirs = await jobs.listAll();
+  assert.deepEqual(dirs.map(({ name, archived, job }) => ({ name, archived, ticket: job?.ticket })), [
+    { name: 'T-1', archived: false, ticket: 'T-1' },
+    { name: 'T-1.20261101T100000Z', archived: true, ticket: undefined },
+    { name: 'T-1.20261102T100000Z', archived: true, ticket: undefined },
+  ]);
+  assert.equal(dirs[0]!.error, undefined);
+  assert.equal(dirs[1]!.error, 'job.json is not valid JSON');
+  assert.match(dirs[2]!.error ?? '', /EISDIR/);
+});
+
+test('setup: the lists read a Task file again only when it changed (an edit, a same-size replacement, a move), and taskTitle falls back to the moved archive copy', async () => {
+  const env = await newEnv('setup-display');
+  const repo = await newRepo(env, 'setup-display-repo', true);
+  const jobs = new JobStore(env.state);
+  const setup = setupOf(env.config, jobs);
+  const dir = join(repo, '.software-factory');
+  await putPart(repo, 'T-1', '');
+  await putPart(repo, 'T-2', '');
+  await mkdir(join(dir, 'archive'), { recursive: true });
+  await writeFile(join(dir, 'archive', 'T-1.md'), '---\nticket: T-1\ntitle: Old one\nbase: main\n---\n');
+  const row = (ticket: string) => async () => (await setup.tickets()).find((each) => each.ticket === ticket);
+
+  // Read once each, then from the cache: the tickets, the job page's list, the card's title.
+  assert.deepEqual((await setup.tickets()).map((each) => [each.ticket, each.title, each.draft]), [['T-1', 'Title T-1', false], ['T-2', 'Title T-2', false]]);
+  assert.equal(setup.display.reads, 2);
+  await setup.tickets();
+  await setup.jobDependencies();
+  assert.equal(await setup.taskTitle('app', 'T-1'), 'Title T-1');
+  assert.equal(setup.display.reads, 2);
+  // The archive copy: read once by chains, then archivedTickets takes it from the cache.
+  await setup.chains();
+  assert.deepEqual(await setup.archivedTickets(), [{ workspace: 'app', ticket: 'T-1', title: 'Old one' }]);
+  assert.equal(setup.display.reads, 3);
+
+  // An edit in place: the draft marker and lands_after reach the next read.
+  await writeFile(join(dir, 'T-1.md'), `---\nticket: T-1\ntitle: Title T-1\nbase: main\nlands_after: [T-2]\n---\n\n${DRAFT_MARKER}\n`);
+  const edited = (await row('T-1')())!;
+  assert.deepEqual([edited.draft, edited.lands_after], [true, [{ workspace: 'app', ticket: 'T-2', state: 'planned' }]]);
+  assert.equal(setup.display.reads, 4);
+
+  // A replacement of the same size (another file renamed over it).
+  const before = await readFile(join(dir, 'T-2.md'), 'utf8');
+  const after = before.replace('title: Title T-2', 'title: Title X-2');
+  assert.equal(after.length, before.length);
+  await writeFile(join(dir, 'T-2.tmp'), after);
+  await rename(join(dir, 'T-2.tmp'), join(dir, 'T-2.md'));
+  assert.equal((await row('T-2')())!.title, 'Title X-2');
+  assert.equal(setup.display.reads, 5);
+
+  // The active file moved over the archive copy: the title falls back to the archive, read anew.
+  await rename(join(dir, 'T-1.md'), join(dir, 'archive', 'T-1.md'));
+  assert.equal(await setup.taskTitle('app', 'T-1'), 'Title T-1');
+  assert.equal(setup.display.reads, 6);
+  assert.deepEqual(await setup.archivedTickets(), [{ workspace: 'app', ticket: 'T-1', title: 'Title T-1' }]);
+  assert.deepEqual((await setup.tickets()).map((each) => each.ticket), ['T-2']);
+  assert.equal(setup.display.reads, 6);
+});
+
+test('setup: a Task file over MAX_TASK_BYTES is measured before anything is parsed: the lists skip it active (a large body or a large front matter block) and title it archived', async () => {
+  // A large body after a small front matter block, and a front matter block that fills the file.
+  const bigBody = (ticket: string, title: string) => `---\nticket: ${ticket}\ntitle: ${title}\nbase: main\n---\n${DRAFT_MARKER}\n${'x\n'.repeat(MAX_TASK_BYTES / 2)}`;
+  const bigFront = (ticket: string, title: string) => `---\nticket: ${ticket}\ntitle: ${title}\nbase: main\n${'k: v\n'.repeat(MAX_TASK_BYTES / 4)}---\n${DRAFT_MARKER}\n`;
+  for (const text of [bigBody('T-1', 'Big one'), bigFront('T-1', 'Big one'), bigBody('T-1', 'Big one').replace(/\n/g, '\r\n')]) {
+    assert.ok(Buffer.byteLength(text) > MAX_TASK_BYTES);
+    assert.deepEqual(taskDisplay(text), { fields: undefined, draft: false, bytes: Buffer.byteLength(text) });
+  }
+  // Under the limit: the whole text, as before.
+  const small = draftContent('T-2', 'Small', 'main');
+  assert.deepEqual(taskDisplay(small), { fields: parseFrontMatter(small), draft: true, bytes: Buffer.byteLength(small) });
+
+  const env = await newEnv('setup-display-big');
+  const repo = await newRepo(env, 'setup-display-big-repo', true);
+  const setup = setupOf(env.config, new JobStore(env.state));
+  const dir = join(repo, '.software-factory');
+  await mkdir(join(dir, 'archive'), { recursive: true });
+  await writeFile(join(dir, 'T-1.md'), bigBody('T-1', 'Big one'));
+  await writeFile(join(dir, 'T-4.md'), bigFront('T-4', 'Big front'));
+  await writeFile(join(dir, 'archive', 'T-2.md'), bigBody('T-2', 'Big archived'));
+  await writeFile(join(dir, 'archive', 'T-3.md'), `no front matter\n${'x\n'.repeat(MAX_TASK_BYTES / 2)}`);
+  await writeFile(join(dir, 'archive', 'T-5.md'), bigFront('T-5', 'Big archived front'));
+  assert.deepEqual(await setup.tickets(), []);
+  assert.deepEqual(await setup.jobDependencies(), []);
+  assert.deepEqual(await setup.chains(), []);
+  assert.equal(await setup.taskTitle('app', 'T-1'), null);
+  assert.equal(await setup.taskTitle('app', 'T-4'), null);
+  assert.deepEqual(await setup.archivedTickets(), [
+    { workspace: 'app', ticket: 'T-2', title: 'Big archived' }, { workspace: 'app', ticket: 'T-3', title: 'T-3' }, { workspace: 'app', ticket: 'T-5', title: 'Big archived front' },
+  ]);
+});
+
 test('setup: a ticket\'s Context owner: saved by createTicket in <state>/requests/<ws>/<ticket>.owner, read safely (missing or unknown is chatgpt), switched by setTicketOwner with the ticket actions\' checks, deleted with the ticket', async () => {
   const env = await newEnv('setup-owner');
   const repo = await newRepo(env, 'setup-owner-repo', true);
@@ -521,6 +631,93 @@ test('setup (SF-084): lands_after with each dependency state from the jobs, the 
   git(repo, 'branch', '-q', '-D', 'RUNNING-x');
   assert.equal(await stateOf('RUNNING'), 'pushed');
   assert.deepEqual(await setup.jobDependencies(), []);
+
+  // merged_on_target in OPEN's events.jsonl wins over its open merge request. The log is read once
+  // while it stays; appended, replaced by a log of the same size, or removed, it is read anew.
+  const log = jobs.eventsPath('app', 'OPEN');
+  const marker = '{"ts":"2026-11-02T10:00:00.000Z","type":"merged_on_target"}\n';
+  await writeFile(log, '{"ts":"2026-11-01T10:00:00.000Z","type":"state","state":{"from":"preparing_mr","to":"pushed"}}\n');
+  const reads = targetMarks.reads;
+  assert.equal(await stateOf('OPEN'), 'pushed');
+  assert.equal(await stateOf('OPEN'), 'pushed');
+  assert.equal(targetMarks.reads, reads + 1);
+  await appendFile(log, marker);
+  assert.equal(await stateOf('OPEN'), 'merged');
+  assert.equal(await stateOf('OPEN'), 'merged');
+  assert.equal(targetMarks.reads, reads + 2);
+  const same = (await readFile(log, 'utf8')).replace('"merged_on_target"', '"merged_on_targex"');
+  await writeFile(`${log}.new`, same);
+  await rename(`${log}.new`, log);
+  assert.equal(await stateOf('OPEN'), 'pushed');
+  assert.equal(targetMarks.reads, reads + 3);
+  await appendFile(log, marker);
+  assert.equal(await stateOf('OPEN'), 'merged');
+  await rm(log);
+  assert.equal(await stateOf('OPEN'), 'pushed');
+  assert.equal(targetMarks.reads, reads + 4);
+});
+
+test('setup: the tickets payload without a queue and Task checks verifies each workspace once per build and reads each Task file and events log once while they stay', async () => {
+  const env = await newEnv('setup-payload');
+  const repo = await newRepo(env, 'setup-payload-app', true);
+  const plain = join(temp, 'setup-payload-plain');
+  await mkdir(plain, { recursive: true });
+  await saveRegistry({ workspaces: { app: { read_checkout: repo }, broken: { read_checkout: plain }, gone: { read_checkout: join(temp, 'setup-payload-gone') } } }, env.config);
+  const jobs = new JobStore(env.state);
+  const setup = setupOf(env.config, jobs);
+  // P-1 and P-2: the parts of APP-1, P-2 after P-1; P-1 after M-1, pushed and found on its target.
+  await putPart(repo, 'P-1', 'part_of: APP-1\nslice: 1/2\nlands_after: [M-1]\n');
+  await putPart(repo, 'P-2', 'part_of: APP-1\nslice: 2/2\nlands_after: [P-1]\n');
+  await writeFile(join(repo, '.software-factory', 'P-3.md'), draftContent('P-3', 'Draft', 'main'));
+  await putLanding(repo, 'R-1', 'P-2');
+  await jobs.write(jobOf('app', 'R-1', 'working'));
+  await putPart(repo, 'A-1', '', true);
+  await jobs.write(jobOf('app', 'M-1', 'pushed'));
+  await jobs.appendEvent('app', 'M-1', { ts: '2026-11-02T10:00:00.000Z', iteration: 0, type: 'merged_on_target', commit: 'c'.repeat(40), target: 'main' });
+
+  // A Git that logs where it was asked for the work tree root.
+  const bin = join(temp, 'setup-payload-bin');
+  const calls = join(temp, 'setup-payload-toplevel.log');
+  await mkdir(bin, { recursive: true });
+  const real = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  await writeFile(join(bin, 'git'), `#!/bin/sh\nfor arg in "$@"; do\n  if [ "$arg" = --show-toplevel ]; then pwd -P >> '${calls}'; fi\ndone\nexec '${real}' "$@"\n`, { mode: 0o755 });
+  const toplevels = async () => (await readFile(calls, 'utf8').catch(() => '')).split('\n').filter((line) => line !== '');
+
+  const ticket = (id: string, title: string, draft: boolean, landsAfter: Array<{ workspace: string; ticket: string; state: string }>) => {
+    const message = ticketConversation('app', id, undefined, [], 'chatgpt');
+    return {
+      workspace: 'app', ticket: id, title, base: 'main', draft, request: null, owner: 'chatgpt', planning_chat: null, job: null, lands_after: landsAfter, attachments: [],
+      conversation: { message, url: conversationUrl(message) }, queue_position: null, queue_error: null, queue_reason: null, queue_force: false, queue_retry: null,
+    };
+  };
+  const expected = {
+    tickets: [
+      ticket('P-1', 'Title P-1', false, [{ workspace: 'app', ticket: 'M-1', state: 'merged' }]),
+      ticket('P-2', 'Title P-2', false, [{ workspace: 'app', ticket: 'P-1', state: 'planned' }]),
+      ticket('P-3', 'Draft', true, []),
+    ],
+    archived: [{ workspace: 'app', ticket: 'A-1', title: 'Title A-1' }],
+    job_lands_after: [{ workspace: 'app', ticket: 'R-1', lands_after: [{ workspace: 'app', ticket: 'P-2', state: 'planned' }] }],
+    chains: [{ workspace: 'app', ticket: 'APP-1', count: 2, parts: [{ ticket: 'P-1', n: 1, base: 'main', state: 'planned' }, { ticket: 'P-2', n: 2, base: 'main', state: 'planned' }] }],
+    queue: null,
+  };
+  const path = process.env.PATH;
+  process.env.PATH = `${bin}:${path}`;
+  try {
+    const marks = targetMarks.reads;
+    assert.deepEqual(await ticketsPayload(setup, undefined, undefined), expected);
+    // app and broken are verified once each (gone has no path to verify); five Task files, one log.
+    assert.deepEqual(await toplevels(), [repo, plain]);
+    assert.equal(setup.display.reads, 5);
+    assert.equal(targetMarks.reads, marks + 1);
+    // The next build verifies again, and reads nothing that stayed.
+    assert.deepEqual(await ticketsPayload(setup, undefined, undefined), expected);
+    assert.deepEqual(await toplevels(), [repo, plain, repo, plain]);
+    assert.equal(setup.display.reads, 5);
+    assert.equal(targetMarks.reads, marks + 1);
+  } finally {
+    process.env.PATH = path;
+  }
 });
 
 // A Task file with the front matter lines front, written raw into .software-factory/ (or its archive/).

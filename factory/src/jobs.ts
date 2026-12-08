@@ -701,8 +701,8 @@ export class JobStore {
     const jobs: Job[] = [];
     for (const workspace of await this.#entries(this.root)) {
       for (const ticket of await this.#entries(join(this.root, workspace))) {
-        // Archived directories are named <ticket>.<timestamp>; their job.json names another ticket.
-        const text = await readOrMissing(join(this.root, workspace, ticket, 'job.json'));
+        // Archived directories (<ticket>.<timestamp>, ARCHIVED_NAME) are skipped unread, as a missing record is.
+        const text = ARCHIVED_NAME.test(ticket) ? undefined : await readOrMissing(join(this.root, workspace, ticket, 'job.json'));
         if (text === undefined) {
           continue;
         }

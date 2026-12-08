@@ -6036,7 +6036,8 @@ request's source branch.
 The Stats button in the header (or `#stats`) opens a full page of the factory's numbers over the
 last 7, 30 or 90 days (30 by default), for every workspace or one; Refresh reads them again (never
 on a timer). Everything is computed by `sf serve` from the state directory (`src/stats.ts`, `GET
-api/stats?days=7|30|90[&workspace=<name>]` under the dashboard token), which it only reads. The
+api/stats?days=7|30|90[&workspace=<name>]` under the dashboard token), which it only reads but
+for one file it keeps beside each archived job's event log (see Limits and caches below). The
 payload holds numbers, times, workspace names, tickets, job directory names, states, Task titles
 and the warnings' own sentences: never a review's text, a prompt, a message or a setting.
 
@@ -6123,8 +6124,18 @@ event log is read only for a job changed within the period and the 30 days befor
 finished. A file that cannot be read is left out and counted in a note (a digest record too: each stored
 digest the digest list could not read counts once). A payload is kept 10 s per
 period and workspace; each job directory's numbers are kept until one of its files changes
-(`job.json`, `ledger.json`, `explanation.json`, `task.md` or an iteration directory), each event log
-is read on from where the last read ended, and each check record is kept until it changes.
+(`job.json`, `ledger.json`, `explanation.json`, `task.md` or an iteration directory), a current
+job's event log is read on from where the last read ended, and each check record is kept until it
+changes. These caches live in `sf serve`'s memory and start empty after a restart. An archived
+job's event log is read whole once, and what Stats takes from it is saved beside it in
+`stats-event-sums.json` (`src/stats-event-cache.ts`, mode 0600), so the first Stats after a restart
+need not read it again. The saved sums are used only while the log is the same file (inode, size
+and modification time), saved by the same version of the reduction and in the same time zone as
+`sf serve`'s; otherwise, or when the file is missing, cannot be read or does not validate, the log
+is read from its start again and the file rewritten. When the file cannot be written, the numbers
+stand and the next computation reads the log again; this file never counts in a note. The age and
+size rules above apply first: an archived log outside them is not read and its saved sums are not
+used.
 
 ### Skills
 

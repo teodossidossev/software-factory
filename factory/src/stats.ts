@@ -1,5 +1,6 @@
 // The Stats page: the factory's numbers over 7, 30 or 90 local days, computed from the
-// state directory and only read from it. What each review stage found and what of it was fixed,
+// state directory and only read from it, but for the saved event sums of archived jobs
+// (src/stats-event-cache.ts). What each review stage found and what of it was fixed,
 // how often the Codex gate caught what the Claude review passed (and the other way round), the
 // cost and the tokens per day, workspace and role, the jobs running and waiting now, the Claude
 // review experiment's two arms, the fresh and the resumed fix session, the jobs with and without
@@ -10,7 +11,8 @@
 //
 // Every cost and token count is on the local day of its own record. Job directories are read once
 // and kept until a file of theirs changes (a signature of their stats); an event log is read on
-// from where the last read ended; a payload is kept for STATS_CACHE_MS. An unreadable file never
+// from where the last read ended (an archived job's from byte zero, and only when its saved sums
+// do not match it); a payload is kept for STATS_CACHE_MS. An unreadable file never
 // stops a computation: it counts once in notes.unreadable and adds nothing.
 import { type FileHandle, open, readdir, readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -24,6 +26,7 @@ import { entryOf, type Outcome, type Outcomes, outcomeOf } from './metrics.js';
 import { QueueStore } from './queue.js';
 import { REVIEWER, type ReviewItem, type Severity } from './review.js';
 import { type ArmRow, armRows, type FindingsChecklistArmRow, findingsChecklistArmRows, type FixSessionArmRow, fixSessionArmRows, median } from './stats-arms.js';
+import { archivedEventSums, type EventSums } from './stats-event-cache.js';
 import { codesWith } from './stops.js';
 import { type CheckMode, recordMode } from './task-check.js';
 import { parseFrontMatter } from './task-file.js';
@@ -358,16 +361,6 @@ interface JobSummary {
   unreadable: number;
 }
 
-// What the event log adds: tokens by role and day, the reviewers' runs, the first ready line, the
-// ledger stops and the user's simplification choices.
-interface EventSums {
-  tokens: Map<string, ClaudeTokens>;
-  runs: Array<{ ts: string; reviewer: string; failed: boolean }>;
-  ready: string | null;
-  stops: Array<{ ts: string; code: string }>;
-  chosen: Array<{ ts: string; choice: 'simplify' | 'skip' }>;
-}
-
 interface EventsCache {
   size: number;
   // The end of the last complete line read.
@@ -418,7 +411,34 @@ function resultTokens(message: unknown): ClaudeTokens | undefined {
   };
 }
 
-// One line of events.jsonl into the sums; a line of another kind or shape adds nothing.
+// Reads a log from offset (the end of a complete line) to size into a copy of sums, line by
+// complete line: the end of the last complete line and how far it read.
+async function readOn(handle: FileHandle, size: number, from: number, kept: EventSums): Promise<{ offset: number; sums: EventSums; read: number }> {
+  const sums = copySums(kept);
+  let offset = from;
+  let carry = Buffer.alloc(0);
+  let position = from;
+  while (position < size) {
+    const chunk = Buffer.alloc(Math.min(READ_CHUNK, size - position));
+    const { bytesRead } = await handle.read(chunk, 0, chunk.length, position);
+    if (bytesRead === 0) {
+      break;
+    }
+    position += bytesRead;
+    const data = carry.length === 0 ? chunk.subarray(0, bytesRead) : Buffer.concat([carry, chunk.subarray(0, bytesRead)]);
+    let start = 0;
+    for (let end = data.indexOf(10); end >= 0; end = data.indexOf(10, start)) {
+      addLine(sums, data.toString('utf8', start, end));
+      start = end + 1;
+    }
+    offset += start;
+    carry = data.subarray(start);
+  }
+  return { offset, sums, read: position };
+}
+
+// One line of events.jsonl into the sums; a line of another kind or shape adds nothing. A change
+// of what it adds raises EVENT_SUMS_VERSION (src/stats-event-cache.ts).
 function addLine(sums: EventSums, line: string): void {
   if (!EVENT_MARKS.some((mark) => line.includes(mark))) {
     return;
@@ -697,8 +717,9 @@ export class Stats {
     return summary;
   }
 
-  // The sums of a job's events.jsonl, read on from the last complete line; 'skipped' when it is
-  // too large, null when it cannot be read.
+  // The sums of a job's events.jsonl, read on from the last complete line (an archived job's from
+  // its saved sums or byte zero, never kept in #events); 'skipped' when it is too large, null when
+  // it cannot be read.
   async #eventSums(dir: ReadableDir, key: string): Promise<EventSums | 'skipped' | null> {
     const path = this.#jobs.eventsPath(dir.workspace, dir.name);
     let handle: FileHandle;
@@ -709,10 +730,15 @@ export class Stats {
       return (error as NodeJS.ErrnoException).code === 'ENOENT' ? emptySums() : null;
     }
     try {
-      const { size } = await handle.stat();
+      const info = await handle.stat();
+      const { size } = info;
       if (size > STATS_MAX_EVENTS_BYTES) {
         this.#events.delete(key);
         return 'skipped';
+      }
+      if (dir.archived) {
+        this.#events.delete(key);
+        return await archivedEventSums(path, info, () => readOn(handle, size, 0, emptySums()));
       }
       let kept = this.#events.get(key);
       if (kept === undefined || size < kept.size) {
@@ -721,26 +747,7 @@ export class Stats {
       if (size === kept.size) {
         return kept.sums;
       }
-      const sums = copySums(kept.sums);
-      let offset = kept.offset;
-      let carry = Buffer.alloc(0);
-      let position = kept.offset;
-      while (position < size) {
-        const chunk = Buffer.alloc(Math.min(READ_CHUNK, size - position));
-        const { bytesRead } = await handle.read(chunk, 0, chunk.length, position);
-        if (bytesRead === 0) {
-          break;
-        }
-        position += bytesRead;
-        const data = carry.length === 0 ? chunk.subarray(0, bytesRead) : Buffer.concat([carry, chunk.subarray(0, bytesRead)]);
-        let start = 0;
-        for (let end = data.indexOf(10); end >= 0; end = data.indexOf(10, start)) {
-          addLine(sums, data.toString('utf8', start, end));
-          start = end + 1;
-        }
-        offset += start;
-        carry = data.subarray(start);
-      }
+      const { offset, sums } = await readOn(handle, size, kept.offset, kept.sums);
       this.#events.set(key, { size, offset, sums });
       return sums;
     } catch { // a read error: null, as the file cannot be read

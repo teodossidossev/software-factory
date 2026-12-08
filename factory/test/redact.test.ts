@@ -51,6 +51,23 @@ test('the gate level settings (SF-092) are public: their values, full and globs,
   assert.equal(settings.text('The full gate reviewed lib/billing/** and tk1.'), 'The full gate reviewed lib/billing/** and [redacted:SF_NTFY_TOKEN].');
 });
 
+test('SF-329: Claude Code\'s session markers that hold no secret are public; its tokens, socket and ANTHROPIC_* values stay secret', () => {
+  const session = new Redactor({
+    cwd: WORKTREE,
+    home: '/home/alice',
+    env: {
+      CLAUDE_EFFORT: 'max', CLAUDE_PID: '4242', CLAUDE_CODE_ENTRYPOINT: 'cli', CLAUDE_CODE_EXECPATH: '/opt/claude/bin/claude',
+      CLAUDE_CODE_SESSION_ATTENDED: '1', CLAUDE_CODE_CHILD_SESSION: 'yes', CLAUDE_CODE_SESSION_ID: 'session-a1', CLAUDE_CODE_BRIDGE_SESSION_ID: 'bridge-b2',
+      CLAUDE_CODE_OAUTH_TOKEN: 'oauth-c3', CLAUDE_CODE_MESSAGING_TOKEN: 'msg-d4', CLAUDE_CODE_MESSAGING_SOCKET: '/run/claude.sock',
+      CLAUDE_OTHER: 'other-e5', ANTHROPIC_BASE_URL: 'https://proxy.example',
+    },
+  });
+  assert.equal(session.text('error_max_turns at max, pid 4242, cli /opt/claude/bin/claude, 1 yes session-a1 bridge-b2'),
+    'error_max_turns at max, pid 4242, cli /opt/claude/bin/claude, 1 yes session-a1 bridge-b2');
+  assert.equal(session.text('oauth-c3 msg-d4 /run/claude.sock other-e5 https://proxy.example'),
+    '[redacted:CLAUDE_CODE_OAUTH_TOKEN] [redacted:CLAUDE_CODE_MESSAGING_TOKEN] [redacted:CLAUDE_CODE_MESSAGING_SOCKET] [redacted:CLAUDE_OTHER] [redacted:ANTHROPIC_BASE_URL]');
+});
+
 test('keys by their form: provider keys, tokens, JWTs, HTTP credentials, URL credentials, assignments, JSON and TOML fields, private keys', () => {
   const cases: Array<[string, string]> = [
     ['sk-proj-AbCdEfGhIjKlMnOpQrStUv12', '[redacted]'],

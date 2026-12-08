@@ -52,6 +52,19 @@ rule changes, change it here, through a pull request like any other change.
   `lands_after` ticket of another workspace, at most 1,200 words) starts without a plan check;
   every other one is checked by itself after its write, and you fix what the check finds before
   Start. Check on the board or `sf check-task <ws> <ticket>` runs one in any case.
+- **Task drafts by Codex (since 2026-12-07).** For a ticket that needs a plan check, Codex does the
+  reading and the first draft, and the coordinator decides:
+  1. A read-only code map: `codex exec --sandbox read-only -C <checkout> --ephemeral
+     -m gpt-6.2-sol -c model_reasoning_effort=high -o <report> "<prompt>"`, in the background. Read
+     only the report. Ask for English.
+  2. Settle the open decisions with the user and write them into a brief, with "trace the code
+     before you write".
+  3. Codex drafts the Task in a `git archive` export of the base (`--sandbox workspace-write
+     --skip-git-repo-check -C <export>`), never in the checkout.
+  4. Read the draft, copy it to `.software-factory/`, run one `sf check-task`. Codex revises from a
+     file with the findings and your decisions on them.
+  In a trial of four writers on one brief, `gpt-6.2-sol` had 1 major at the first check in 5 minutes
+  of writing, a Claude subagent 3 in 29 minutes, and the Terra model 1 blocker and 5 majors.
 - **Reviewers (experiment from the merge of SF-131, two weeks).** The Codex gate is the main
   reviewer; the Claude review runs only on tickets with `review: claude` in the front matter
   (`SF_CLAUDE_REVIEW=ticket`), and review rounds without progress are capped at 3

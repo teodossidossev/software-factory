@@ -8,20 +8,201 @@
 // off, sf accept and runGate on its own are test/gate-limits.test.ts's (SF-152: one file ran near
 // run-tests' per-file limit).
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { gateFullPaths, loadConfig, sensitivePaths } from '../src/config.js';
 import type { FactoryError } from '../src/errors.js';
-import { GATE_OUTPUT_FILE, GATE_SCHEMA, gateArgs } from '../src/gate.js';
+import { codexModelUpgrade, codexRunSettings, GATE_OUTPUT_FILE, GATE_SCHEMA, gateArgs } from '../src/gate.js';
 import { WITHHELD } from '../src/redact.js';
 import { JobStore } from '../src/jobs.js';
 import { mrNotes } from '../src/mr-notes.js';
 import { writeTask } from '../src/task-file.js';
 import { fetchRaw } from './support/dashboard-client.js';
-import { bwrapLog, call, codexLog, codexScript, fakeCodex, fakeLog, git, newEnv, newRepo, ownReviewMethod, putRules, putTask, reviewLog, reviewScript, runCli, script, serve, stop, task, waitFor } from './support/harness.js';
-import { byRound, CLAUDE_CLEAN, eventsOf, exists, FIX_SECTION, GATE_CLEAN, GATE_FIX, gateEnv, iterationDir, mrText, option, taskFile, withoutTime, worktreeOf } from './support/gate.js';
+import { bwrapLog, call, codexLog, codexScript, fakeCodex, fakeLog, git, newEnv, newRepo, ownReviewMethod, putRules, putTask, reviewLog, reviewScript, runCli, script, serve, stop, task, temp, waitFor } from './support/harness.js';
+import { byRound, CLAUDE_CLEAN, eventsOf, exists, FIX_SECTION, GATE_CLEAN, GATE_FIX, gateEnv, iterationDir, mrText, option, taskFile, until, withoutTime, worktreeOf } from './support/gate.js';
+
+// The run settings of a gate with no override and no config.toml (SF-350).
+const UNKNOWN_SETTINGS = { model: null, model_source: 'unknown', reasoning_effort: null, reasoning_effort_source: 'unknown' } as const;
+
+test('codexRunSettings (SF-350): each setting from its override, else the selected profile of config.toml, else its top level, else unknown', async () => {
+  const home = join(temp, 'codex-run-settings');
+  await mkdir(home, { recursive: true });
+  const config = (text: string): Promise<void> => writeFile(join(home, 'config.toml'), text);
+  const of = (overrides: { model?: string; effort?: string } = {}): Promise<unknown> => codexRunSettings(overrides, { CODEX_HOME: home });
+  const settings = (model: string | null, modelSource: string, effort: string | null, effortSource: string): unknown =>
+    ({ model, model_source: modelSource, reasoning_effort: effort, reasoning_effort_source: effortSource });
+  // No config.toml: unknown; the overrides win on their own.
+  assert.deepEqual(await of(), UNKNOWN_SETTINGS);
+  assert.deepEqual(await of({ model: 'm', effort: 'high' }), settings('m', 'env', 'high', 'env'));
+  // The top level, with comments and both kinds of quotes; each override independently; any
+  // nonblank effort, minimal included.
+  await config('# Codex\nmodel = "gpt-5.4" # the default\nmodel_reasoning_effort = \'minimal\'\n');
+  assert.deepEqual(await of(), settings('gpt-5.4', 'config', 'minimal', 'config'));
+  assert.deepEqual(await of({ model: 'fake-gpt' }), settings('fake-gpt', 'env', 'minimal', 'config'));
+  assert.deepEqual(await of({ effort: 'xhigh' }), settings('gpt-5.4', 'config', 'xhigh', 'env'));
+  // Absent, blank or not a string: unknown.
+  for (const text of ['approval_policy = "never"\n', 'model = "  "\nmodel_reasoning_effort = 3\n', 'model = ["gpt-5.4"]\nmodel_reasoning_effort = { level = "high" }\n', '[model]\nname = "gpt-5.4"\n']) {
+    await config(text);
+    assert.deepEqual(await of(), UNKNOWN_SETTINGS, text);
+  }
+  // Nested keys, other tables, array tables and the text of strings are not the top level's.
+  await config([
+    'notify = ["model = \\"no\\"", "# not a comment"]',
+    'instructions = """',
+    '[profiles.x]',
+    'model = "inside a string"',
+    '"""',
+    'tools.model = "nested"',
+    'model = "gpt-6.1-terra#1" # a comment: model = "no"',
+    '[mcp_servers.docs]',
+    'model = "a server\'s"',
+    '[[skills]]',
+    'model_reasoning_effort = "an array table\'s"',
+  ].join('\n'));
+  assert.deepEqual(await of(), settings('gpt-6.1-terra#1', 'config', null, 'unknown'));
+  // Multi-line strings opened in an array, after another string or on a line of their own (an
+  // escaped quote does not close one): their lines are text, and the scan resumes after them.
+  await config([
+    'model = "real"',
+    'instructions = ["""',
+    'model = "example"',
+    '""", \'\'\'',
+    'model_reasoning_effort = "example"',
+    '\'\'\']',
+    'prompts = [',
+    '  """',
+    'model = "example"',
+    '  \\"""',
+    'model = "example"',
+    '  """, "one line", # """',
+    ']',
+    'model_reasoning_effort = "high"',
+  ].join('\n'));
+  assert.deepEqual(await of(), settings('real', 'config', 'high', 'config'));
+  // A selected profile: its keys win, a key it lacks falls back to the top level; its nested
+  // tables and the other profiles do not count.
+  await config([
+    'profile = "terra"', 'model = "gpt-5.4"', 'model_reasoning_effort = "medium"',
+    '[profiles.terra]', 'model = "gpt-6.1-terra"',
+    '[profiles.terra.extra]', 'model_reasoning_effort = "nested"',
+    '[profiles.other]', 'model_reasoning_effort = "high"',
+  ].join('\n'));
+  assert.deepEqual(await of(), settings('gpt-6.1-terra', 'config:terra', 'medium', 'config'));
+  assert.deepEqual(await of({ model: 'm' }), settings('m', 'env', 'medium', 'config'));
+  // A quoted profile name in its header, spaces and a comment around it.
+  await config('profile = \'team.a\'\nmodel = "gpt-5.4"\n[ profiles . "team.a" ] # the team\'s\nmodel_reasoning_effort = "low"\n');
+  assert.deepEqual(await of(), settings('gpt-5.4', 'config', 'low', 'config:team.a'));
+  // A blank value in the profile is unknown, not the top level's.
+  await config('profile = "p"\nmodel = "gpt-5.4"\n[profiles.p]\nmodel = ""\n');
+  assert.deepEqual(await of(), settings(null, 'unknown', null, 'unknown'));
+  // An invalid selector or a missing selected table (an [[array]] entry or a value is none): both
+  // unknown, the overrides still theirs.
+  for (const text of [
+    'profile = "gone"\nmodel = "gpt-5.4"\nmodel_reasoning_effort = "low"\n', 'profile = 7\nmodel = "gpt-5.4"\n', 'profile = " "\nmodel = "gpt-5.4"\n',
+    'profile = "p"\nmodel = "gpt-5.4"\nprofiles.p = "not a table"\n', 'profile = "p"\nmodel = "gpt-5.4"\n[[profiles.p]]\nmodel = "x"\n',
+  ]) {
+    await config(text);
+    assert.deepEqual(await of(), UNKNOWN_SETTINGS, text);
+    assert.deepEqual(await of({ effort: 'low' }), settings(null, 'unknown', 'low', 'env'), text);
+  }
+  // A file that is not TOML is Codex's to refuse: the reader gives a value or unknown, and never throws.
+  for (const text of ['model = "gpt-5.4\n', '[profiles\nmodel = "a\\e"\n', 'model = "\\uD800"\n', 'instructions = """\n[x]\n', '\0\r\n"""\'\'\'[[[', 'model = "a"\nmodel = "b"\n']) {
+    await config(text);
+    const { model, reasoning_effort: effort } = await of() as { model: unknown; reasoning_effort: unknown };
+    assert.ok((model === null || typeof model === 'string') && (effort === null || typeof effort === 'string'), text);
+  }
+  // A config.toml that cannot be read: both unknown.
+  await rm(join(home, 'config.toml'));
+  await mkdir(join(home, 'config.toml'));
+  assert.deepEqual(await of(), UNKNOWN_SETTINGS);
+  // An empty CODEX_HOME: $HOME/.codex, as the launched Codex finds it.
+  const user = join(temp, 'codex-run-settings-home');
+  await mkdir(join(user, '.codex'), { recursive: true });
+  await writeFile(join(user, '.codex', 'config.toml'), 'model = "home-model"\n');
+  assert.deepEqual(await codexRunSettings({}, { CODEX_HOME: '', HOME: user }), settings('home-model', 'config', null, 'unknown'));
+});
+
+test('codexModelUpgrade (SF-350): the upgrade models_cache.json lists for the model; silence for another slug\'s upgrade, an unknown model or a missing or malformed cache', async () => {
+  const home = join(temp, 'codex-upgrade');
+  await mkdir(home, { recursive: true });
+  const env = { CODEX_HOME: home };
+  const cache = (text: string): Promise<void> => writeFile(join(home, 'models_cache.json'), text);
+  assert.equal(await codexModelUpgrade('gpt-5.4', env), undefined);
+  await cache(JSON.stringify({
+    fetched_at: '2026-12-08T09:00:00Z',
+    models: [{ slug: 'gpt-5.3-codex', upgrade: { model: 'gpt-5.4' } }, { slug: 'gpt-5.4', upgrade: { model: 'gpt-6.1-terra', migration_markdown: 'Try it.' } }, { slug: 'gpt-6.1-terra', upgrade: null }],
+  }));
+  assert.equal(await codexModelUpgrade('gpt-5.4', env), 'gpt-6.1-terra');
+  // An upgrade listed for another slug only; no entry; an unknown model.
+  assert.equal(await codexModelUpgrade('gpt-6.1-terra', env), undefined);
+  assert.equal(await codexModelUpgrade('o3', env), undefined);
+  assert.equal(await codexModelUpgrade(null, env), undefined);
+  for (const text of [
+    '{not json', 'null', '[]', JSON.stringify({ models: {} }), JSON.stringify({ models: [null, 1, { slug: 'gpt-5.4', upgrade: 'gpt-6.1-terra' }] }),
+    JSON.stringify({ models: [{ slug: 'gpt-5.4', upgrade: { model: '' } }] }), JSON.stringify({ models: [{ slug: 'gpt-5.4', upgrade: { model: 'gpt-5.4' } }] }),
+    JSON.stringify({ models: [{ slug: 'gpt-5.4', upgrade: { model: 'two words' } }] }),
+  ]) {
+    await cache(text);
+    assert.equal(await codexModelUpgrade('gpt-5.4', env), undefined, text);
+  }
+  await rm(join(home, 'models_cache.json'));
+  await mkdir(join(home, 'models_cache.json'));
+  assert.equal(await codexModelUpgrade('gpt-5.4', env), undefined);
+});
+
+test('SF-350: without overrides the gate\'s argv is unchanged and gate.json keeps the model and effort config.toml gave as the attempt started; a later attempt, a failed run and sf info read the changed config', async () => {
+  const env = await newEnv('gate-settings', gateEnv());
+  const repo = await newRepo(env, 'gate-settings-repo', false);
+  const configFile = join(env.home, '.codex', 'config.toml');
+  await mkdir(join(env.home, '.codex'), { recursive: true });
+  await writeFile(configFile, 'model = "gpt-5.4"\nmodel_reasoning_effort = "medium"\n');
+  await putTask(env, repo, 'G-30', 'Greet the reader');
+  await putTask(env, repo, 'G-31', 'Greet the writer');
+  await script(env, [
+    { write: { 'README.md': 'hello world\n' }, text: 'Report of iteration 1' },
+    { write: { 'README.md': 'hello reader\n' }, text: 'Report of iteration 2\n\n| R1 | fixed | The reader is greeted. |' },
+    { write: { '.software-factory/G-30.mr.md': mrText('feat(G-30): Greet the reader') }, text: 'prepared' },
+    { write: { 'WRITER.md': 'hello writer\n' }, text: 'Report of iteration 1' },
+  ]);
+  await codexScript(env, [{ output: GATE_FIX, startFile: 'gate-1-started', waitFile: 'config-changed' }, { output: GATE_CLEAN }, { error: 'Codex broke.' }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'G-30' });
+    // The config changes while the first attempt runs: its record keeps what it started with.
+    await until('the first gate run', () => exists(join(env.home, 'gate-1-started')));
+    await writeFile(configFile, 'profile = "terra"\nmodel = "gpt-5.4"\nmodel_reasoning_effort = "medium"\n\n[profiles.terra]\nmodel = "gpt-6.1-terra"\n');
+    await writeFile(join(env.home, 'config-changed'), '');
+    await waitFor(served, 'G-30', 'ready_for_human_review', 2);
+    const runs = await codexLog(env);
+    assert.equal(runs.length, 2);
+    for (const run of runs) {
+      assert.equal(option(run.argv, 'model'), undefined);
+      assert.ok(!run.argv.some((arg) => arg.startsWith('model_reasoning_effort')), run.argv.join(' '));
+    }
+    const jobs = new JobStore(env.state);
+    const settingsOf = async (ticket: string, iteration: number): Promise<unknown> => {
+      const record = (await jobs.readGate('app', ticket, iteration))!;
+      return { model: record.model, model_source: record.model_source, reasoning_effort: record.reasoning_effort, reasoning_effort_source: record.reasoning_effort_source };
+    };
+    assert.deepEqual(await settingsOf('G-30', 1), { model: 'gpt-5.4', model_source: 'config', reasoning_effort: 'medium', reasoning_effort_source: 'config' });
+    assert.deepEqual(await settingsOf('G-30', 2), { model: 'gpt-6.1-terra', model_source: 'config:terra', reasoning_effort: 'medium', reasoning_effort_source: 'config' });
+    // A failed run keeps its settings beside its error.
+    await call(served, 'start', { workspace: 'app', ticket: 'G-31' });
+    const failed = await waitFor(served, 'G-31', 'needs_human', 1);
+    assert.equal(failed.error.code, 'gate_failed');
+    const record = await jobs.readGate('app', 'G-31', 1);
+    assert.ok(record !== undefined && 'error' in record, JSON.stringify(record));
+    assert.deepEqual(await settingsOf('G-31', 1), { model: 'gpt-6.1-terra', model_source: 'config:terra', reasoning_effort: 'medium', reasoning_effort_source: 'config' });
+    assert.match((await runCli(env, ['info'])).stdout, /^gate {10}codex codex-cli 0\.0\.0-fake \(.*\), model gpt-6\.1-terra \(Codex config profile terra\)$/m);
+    await writeFile(configFile, 'model = "gpt-5.4"\n');
+    assert.match((await runCli(env, ['info'])).stdout, /^gate {10}codex .*, model gpt-5\.4 \(Codex config\)$/m);
+    assert.match((await runCli({ ...env, extra: { ...env.extra, SF_CODEX_MODEL: 'fake-gpt' } }, ['info'])).stdout, /^gate {10}codex .*, model fake-gpt \(SF_CODEX_MODEL\)$/m);
+  } finally {
+    await stop(served);
+  }
+});
 
 test('the strict schema: no $schema, every object has additionalProperties false and every property required', () => {
   assert.equal('$schema' in GATE_SCHEMA, false);
@@ -163,7 +344,7 @@ test('clean: Claude and the gate in a read-only Codex in the worktree, then Clea
     const recorded = await new JobStore(env.state).readGate('app', 'G-1', 1);
     assert.ok(recorded !== undefined && 'verdict' in recorded);
     const { started_at: startedAt, ended_at: endedAt, ...rest } = recorded;
-    assert.deepEqual(rest, { reviewer: 'codex', ...GATE_CLEAN, tokens: { input: 1200, cached_input: 300, output: 34 }, review_method: await ownReviewMethod(env, 'G-1') });
+    assert.deepEqual(rest, { reviewer: 'codex', ...GATE_CLEAN, ...UNKNOWN_SETTINGS, tokens: { input: 1200, cached_input: 300, output: 34 }, review_method: await ownReviewMethod(env, 'G-1') });
     assert.ok(Date.parse(startedAt) <= Date.parse(endedAt));
     // The two reviewers of the joint round run at the same time: their events come in the order they end.
     assert.deepEqual((await eventsOf(env, 'G-1')).filter((record) => record.type === 'review').map((record) => [record.reviewer, record.verdict]).sort(), [['claude', 'clean'], ['codex', 'clean']]);
@@ -198,7 +379,7 @@ test('clean: Claude and the gate in a read-only Codex in the worktree, then Clea
       'codex | turn completed (1200 in, 34 out tokens)',
       'review by codex: clean',
     ]);
-    assert.match((await runCli(env, ['info'])).stdout, new RegExp(`^gate {10}codex codex-cli 0\\.0\\.0-fake \\(${fakeCodex.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\)$`, 'm'));
+    assert.match((await runCli(env, ['info'])).stdout, new RegExp(`^gate {10}codex codex-cli 0\\.0\\.0-fake \\(${fakeCodex.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\), model unknown \\(unknown\\)$`, 'm'));
     const detail = JSON.parse((await fetchRaw(new URL('api/jobs/app/G-1', served.dashboard!))).body);
     assert.deepEqual([detail.iterations[0].review.reviewer, detail.iterations[0].gate.reviewer, detail.iterations[0].gate.verdict], ['claude', 'codex', 'clean']);
   } finally {

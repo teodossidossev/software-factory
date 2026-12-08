@@ -7,10 +7,13 @@
 // src/sandbox-denials.ts) and its socket filter (src/seccomp.ts), and never without them while the
 // sandbox is on; it gets a short list of environment variables, and the raw output file is removed
 // once read. The same runner, runCodex, also runs the Task check's Codex part
-// (src/task-check-codex.ts) with its own schema, output file and reading of the answer.
+// (src/task-check-codex.ts) with its own schema, output file and reading of the answer. Both
+// record the model and reasoning effort a run starts with (codexRunSettings: the overrides, else
+// Codex's config.toml), and sf health reads Codex's model cache for an upgrade (codexModelUpgrade).
 import { spawn, type SpawnOptions } from 'node:child_process';
 import { accessSync, constants } from 'node:fs';
 import { readFile, rm, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { delimiter, isAbsolute, join } from 'node:path';
 import type { CodexEffort } from './config.js';
 import type { GateTokens } from './jobs.js';
@@ -193,6 +196,193 @@ const PROXY_NAMES = new Set(['http_proxy', 'https_proxy', 'all_proxy', 'no_proxy
 export function gateEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const kept = (name: string): boolean => GATE_NAMES.has(name) || GATE_PREFIX.test(name) || PROXY_NAMES.has(name.toLowerCase());
   return Object.fromEntries(Object.entries(env).filter(([name, value]) => value !== undefined && kept(name)));
+}
+
+// Codex's own directory, as the launched Codex finds it in its environment (gateEnvironment):
+// a nonempty CODEX_HOME, else $HOME/.codex.
+export function codexHome(env: NodeJS.ProcessEnv = process.env): string {
+  return env.CODEX_HOME || join(env.HOME || homedir(), '.codex');
+}
+
+// Where a Codex setting came from: env (SF_CODEX_MODEL, SF_CODEX_EFFORT), config (config.toml's top
+// level), config:<name> (its [profiles.<name>] table, selected by its top-level profile) or unknown.
+export type CodexSettingSource = 'env' | 'config' | `config:${string}` | 'unknown';
+
+// The model and reasoning effort one Codex run uses, each with its source; null when unknown.
+export interface CodexRunSettings {
+  model: string | null;
+  model_source: CodexSettingSource;
+  reasoning_effort: string | null;
+  reasoning_effort_source: CodexSettingSource;
+}
+
+// One key of a [table] header or a key line of config.toml: bare, "basic" or 'literal'; and a
+// one-line string value with what may follow it.
+const TOML_KEY = /\s*(?:([A-Za-z0-9_-]+)|("(?:[^"\\]|\\.)*")|'([^']*)')\s*/y;
+const TOML_STRING = /^\s*(?:("(?:[^"\\]|\\.)*")|'([^']*)')\s*(?:#.*)?$/;
+
+// A "basic" string's text, its escapes read as JSON's; undefined for one JSON cannot read (\e, \U).
+function basicString(quoted: string): string | undefined {
+  try {
+    return JSON.parse(quoted) as string;
+  } catch { // an escape JSON lacks: this display-only reader leaves the value unknown
+    return undefined;
+  }
+}
+
+// The dotted key at the start of text and the text after it; undefined when text starts with none.
+function tomlKey(text: string): { keys: string[]; rest: string } | undefined {
+  const keys: string[] = [];
+  for (let at = 0; ; at++) {
+    TOML_KEY.lastIndex = at;
+    const part = TOML_KEY.exec(text);
+    const key = part === null ? undefined : part[1] ?? part[3] ?? basicString(part[2]!);
+    if (part === null || key === undefined) {
+      return undefined;
+    }
+    keys.push(key);
+    at = TOML_KEY.lastIndex;
+    if (text[at] !== '.') {
+      return { keys, rest: text.slice(at) };
+    }
+  }
+}
+
+// The delimiter (""" or ''') of a multi-line string still open at the end of line, given the one
+// open at its start; wherever it opens: after `=`, in an array or after another string.
+function openString(line: string, open: string | undefined): string | undefined {
+  const token = /"""|'''|"(?:[^"\\]|\\.)*"?|'[^']*'?|#/g;
+  for (let at = 0; ;) {
+    if (open !== undefined) {
+      const closing = open === '"""' ? /(?<!\\)(?:\\\\)*"""/g : /'''/g;
+      closing.lastIndex = at;
+      if (closing.exec(line) === null) {
+        return open;
+      }
+      at = closing.lastIndex;
+    }
+    token.lastIndex = at;
+    const next = token.exec(line);
+    if (next === null || next[0] === '#') {
+      return undefined;
+    }
+    open = next[0] === '"""' || next[0] === "'''" ? next[0] : undefined;
+    at = token.lastIndex;
+  }
+}
+
+// config.toml's one-line string values by table (the JSON of its key path; [] is the top level),
+// null for a value that is no one-line string. A line scan for display, not a TOML parser: it reads
+// [table] headers and `key = value` lines, skips [[array]] entries and the lines of a multi-line
+// string, and validates nothing, since Codex itself refuses a config that is not TOML.
+function scanToml(text: string): Map<string, Map<string, string | null>> {
+  const tables = new Map<string, Map<string, string | null>>([['[]', new Map()]]);
+  let table = tables.get('[]');
+  let open: string | undefined;
+  for (const line of text.split(/\r?\n/)) {
+    const inside = open !== undefined;
+    open = openString(line, open);
+    if (inside) {
+      continue;
+    }
+    const array = /^\s*\[\[/.test(line);
+    const header = /^\s*\[/.test(line) ? tomlKey(line.replace(/^\s*\[\[?/, '')) : undefined;
+    if (header !== undefined && (array ? /^\]\]\s*(?:#.*)?$/ : /^\]\s*(?:#.*)?$/).test(header.rest)) {
+      const path = JSON.stringify(header.keys);
+      table = array ? undefined : tables.get(path) ?? tables.set(path, new Map()).get(path);
+      continue;
+    }
+    const key = tomlKey(line);
+    if (key === undefined || !key.rest.startsWith('=')) {
+      continue;
+    }
+    if (table !== undefined && key.keys.length === 1) {
+      const string = TOML_STRING.exec(key.rest.slice(1));
+      table.set(key.keys[0]!, string === null ? null : string[2] ?? basicString(string[1]!) ?? null);
+    }
+  }
+  return tables;
+}
+
+// The settings of config.toml in Codex's home: a lookup of one key's nonblank string value and its
+// source, from the profile its top-level profile selects, else from the top level. Undefined when
+// the file cannot be read, the selector is not a nonblank string, or the selected table is missing.
+async function configLookup(env: NodeJS.ProcessEnv): Promise<((key: string) => { value: string; source: CodexSettingSource } | undefined) | undefined> {
+  let tables: ReturnType<typeof scanToml>;
+  try {
+    tables = scanToml(await readFile(join(codexHome(env), 'config.toml'), 'utf8'));
+  } catch { // no config.toml or one that cannot be read: nothing to resolve from
+    return undefined;
+  }
+  const top = tables.get('[]')!;
+  const selector = top.get('profile');
+  const name = typeof selector === 'string' && selector.trim() !== '' ? selector : undefined;
+  const profile = name === undefined ? undefined : tables.get(JSON.stringify(['profiles', name]));
+  if (selector !== undefined && profile === undefined) {
+    return undefined;
+  }
+  const found = (value: string | null | undefined, source: CodexSettingSource): { value: string; source: CodexSettingSource } | undefined =>
+    (typeof value === 'string' && value.trim() !== '' ? { value, source } : undefined);
+  return (key) => (profile?.has(key) === true ? found(profile.get(key), `config:${name!}`) : found(top.get(key), 'config'));
+}
+
+// The model and reasoning effort of one Codex run, read once when it starts: each from its override
+// (SF_CODEX_MODEL, SF_CODEX_EFFORT) when set, else from config.toml in Codex's home (codexHome),
+// else unknown. Only the resolved values leave the reader.
+export async function codexRunSettings(overrides: { model?: string | undefined; effort?: string | undefined }, env: NodeJS.ProcessEnv = process.env): Promise<CodexRunSettings> {
+  const lookup = await configLookup(env);
+  const resolve = (override: string | undefined, key: string): [string | null, CodexSettingSource] => {
+    if (override !== undefined) {
+      return [override, 'env'];
+    }
+    const found = lookup?.(key);
+    return found === undefined ? [null, 'unknown'] : [found.value, found.source];
+  };
+  const [model, modelSource] = resolve(overrides.model, 'model');
+  const [effort, effortSource] = resolve(overrides.effort, 'model_reasoning_effort');
+  return { model, model_source: modelSource, reasoning_effort: effort, reasoning_effort_source: effortSource };
+}
+
+// The model Codex offers in place of model: upgrade.model of the entry of models_cache.json in
+// Codex's home whose slug is model, when it is a printable name other than model. Undefined when
+// model is unknown, or the cache is missing, unreadable or malformed, or offers nothing for it.
+export async function codexModelUpgrade(model: string | null, env: NodeJS.ProcessEnv = process.env): Promise<string | undefined> {
+  if (model === null) {
+    return undefined;
+  }
+  let cache: unknown;
+  try {
+    cache = JSON.parse(await readFile(join(codexHome(env), 'models_cache.json'), 'utf8'));
+  } catch { // no cache, or one that cannot be read or parsed: no advice to give
+    return undefined;
+  }
+  const object = (value: unknown): Record<string, unknown> | undefined => (value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined);
+  const models = object(cache)?.models;
+  const entry = Array.isArray(models) ? models.map(object).find((candidate) => candidate?.slug === model) : undefined;
+  const upgrade = object(entry?.upgrade)?.model;
+  return typeof upgrade === 'string' && /^[\x21-\x7e]+$/.test(upgrade) && upgrade !== model ? upgrade : undefined;
+}
+
+// sf health's advice, given to warn (stderr) once, when the gate is on and Codex offers an upgrade
+// (codexModelUpgrade) of the model a gate run would use now; nothing otherwise.
+export async function warnCodexUpgrade(gateOn: boolean, overrides: { model?: string | undefined; effort?: string | undefined }, warn: (line: string) => void, env: NodeJS.ProcessEnv = process.env): Promise<void> {
+  if (!gateOn) {
+    return;
+  }
+  const { model } = await codexRunSettings(overrides, env);
+  const upgrade = await codexModelUpgrade(model, env);
+  if (upgrade !== undefined) {
+    warn(`sf health: Codex offers ${upgrade} in place of ${model}. Set SF_CODEX_MODEL=${upgrade}`);
+  }
+}
+
+// sf info's row of an enabled gate: codex <version> (<path>), or codex <path> without a version,
+// then the model a gate run would use now and where it comes from.
+export async function gateInfoRow(codexPath: string, env: NodeJS.ProcessEnv = process.env): Promise<string> {
+  const version = await codexVersion(codexPath);
+  const { model, model_source: source } = await codexRunSettings({ model: env.SF_CODEX_MODEL || undefined }, env);
+  const from = source === 'env' ? 'SF_CODEX_MODEL' : source === 'config' ? 'Codex config' : source === 'unknown' ? 'unknown' : `Codex config profile ${source.slice('config:'.length)}`;
+  return `codex ${version === undefined ? codexPath : `${version} (${codexPath})`}, model ${model ?? 'unknown'} (${from})`;
 }
 
 // The bwrap executable on PATH, or undefined.

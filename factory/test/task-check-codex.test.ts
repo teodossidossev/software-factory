@@ -24,7 +24,7 @@ import {
 } from '../src/task-check.js';
 import { planCheck } from '../src/task-check-auto.js';
 import {
-  CHECK_TOOLS_SENTENCE, type CodexCheck, CODEX_CHECK_OUTPUT_FILE, CODEX_CHECK_SCHEMA_FILE, CODEX_TOOLS_SENTENCE, codexCheckDue, codexCheckPrompt, codexCheckSchema, withTaskFolderHidden,
+  CHECK_TOOLS_SENTENCE, type CodexCheck, codexCheckLines, CODEX_CHECK_OUTPUT_FILE, CODEX_CHECK_SCHEMA_FILE, CODEX_TOOLS_SENTENCE, codexCheckDue, codexCheckPrompt, codexCheckSchema, withTaskFolderHidden,
 } from '../src/task-check-codex.js';
 import { writeTask } from '../src/task-file.js';
 import { within } from '../src/test-command.js';
@@ -285,7 +285,7 @@ test('CC-5: sf check-task with the Codex check: Codex runs once beside the Claud
   const { started_at: startedAt, ended_at: endedAt, ...part } = record.codex!;
   assert.deepEqual(part, {
     reason: OUTSIDE, status: 'checked', output: { ...CODEX, findings: [{ ...CODEX.findings[0]!, severity: 'blocker' }], verdict: 'not_ready' }, error: null,
-    model: null, tokens: { input: 1000, cached_input: 200, output: 100 },
+    model: null, model_source: 'unknown', reasoning_effort: null, reasoning_effort_source: 'unknown', tokens: { input: 1000, cached_input: 200, output: 100 },
   });
   assert.ok(startedAt <= endedAt);
   assert.equal(recordVerdict(record), 'not_ready');
@@ -297,9 +297,42 @@ test('CC-5: sf check-task with the Codex check: Codex runs once beside the Claud
     assert.ok(index >= 0, `${text} not in:\n${out}`);
     return index;
   };
-  assert.ok(at('Files:\n  modify README.md') < at(`\n\nCodex check (${OUTSIDE}), model default, 1100 tokens\nCodex findings:\n  blocker (1):\n    - [contradiction] README.md:1: The Task says the README is empty; it says hello. Expected: Describe the README as it is.\n  major (0): none\n  nit (0): none\nCodex verdict: not ready\n\nVerdict: not ready (1 blocker, 0 major, 1 nit)`));
+  assert.ok(at('Files:\n  modify README.md') < at(`\n\nCodex check (${OUTSIDE}), model unknown, 1100 tokens\nCodex findings:\n  blocker (1):\n    - [contradiction] README.md:1: The Task says the README is empty; it says hello. Expected: Describe the README as it is.\n  major (0): none\n  nit (0): none\nCodex verdict: not ready\n\nVerdict: not ready (1 blocker, 0 major, 1 nit)`));
   // The check folder, with the codex folder, is gone; the checkout has no other worktree.
   assert.equal(existsSync(folder), false);
+});
+
+test('SF-350: a checked and a failed Codex part keep the model and effort the run started with and their sources; the output names the model', async () => {
+  const settingsOf = (part: CodexCheck | undefined): unknown =>
+    ({ model: part?.model, model_source: part?.model_source, reasoning_effort: part?.reasoning_effort, reasoning_effort_source: part?.reasoning_effort_source });
+  const codexConfig = async (env: Env, text: string): Promise<void> => {
+    await mkdir(join(env.home, '.codex'), { recursive: true });
+    await writeFile(join(env.home, '.codex', 'config.toml'), text);
+  };
+  // A checked part: the model from the selected profile, the effort from SF_CODEX_EFFORT.
+  const checked = await codexEnv('codex-settings', 'X-13', { SF_CODEX_EFFORT: 'high' });
+  await codexConfig(checked.env, 'profile = "work"\nmodel = "gpt-5.4"\nmodel_reasoning_effort = "low"\n\n[profiles.work]\nmodel = "gpt-6.1-terra"\n');
+  await reviewScript(checked.env, [{ output: CLAUDE }]);
+  await codexScript(checked.env, [{ output: CODEX }]);
+  const run = await runCli(checked.env, ['check-task', 'app', 'X-13']);
+  assert.equal(run.code, 0, run.stderr);
+  const record = await stored(checked.env, 'X-13', checked.content);
+  assert.equal(record.codex?.status, 'checked');
+  assert.deepEqual(settingsOf(record.codex), { model: 'gpt-6.1-terra', model_source: 'config:work', reasoning_effort: 'high', reasoning_effort_source: 'env' });
+  assert.ok(run.stdout.includes(`\n\nCodex check (${OUTSIDE}), model gpt-6.1-terra, 1100 tokens\n`), run.stdout);
+  // A failed part: the model from SF_CODEX_MODEL, the effort from the config's top level.
+  const failed = await codexEnv('codex-settings-failed', 'X-14', { SF_CODEX_MODEL: 'fake-gpt' });
+  await codexConfig(failed.env, 'model = "gpt-5.4"\nmodel_reasoning_effort = "minimal"\n');
+  await reviewScript(failed.env, [{ output: CLAUDE }]);
+  await codexScript(failed.env, [{ invalid: true }]);
+  const failedRun = await runCli(failed.env, ['check-task', 'app', 'X-14']);
+  assert.equal(failedRun.code, 0, failedRun.stderr);
+  const failedRecord = await stored(failed.env, 'X-14', failed.content);
+  assert.equal(failedRecord.codex?.status, 'failed');
+  assert.deepEqual(settingsOf(failedRecord.codex), { model: 'fake-gpt', model_source: 'env', reasoning_effort: 'minimal', reasoning_effort_source: 'config' });
+  assert.ok(failedRun.stdout.includes(`\n\nCodex check (${OUTSIDE}), model fake-gpt, `), failedRun.stdout);
+  // A part stored before the sources, its model null: the output says unknown.
+  assert.equal(codexCheckLines(codexPart(null))[1], `Codex check (${OUTSIDE}), model unknown, 1100 tokens`);
 });
 
 test('the Codex check and the Claude check run at once: each waits for the other to have started', { timeout: 120_000 }, async () => {

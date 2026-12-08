@@ -1228,12 +1228,13 @@ function renderMr(): void {
   renderMrChecks();
 }
 
-// The last verdict of a reviewer ('review': Claude, 'gate': Codex) over the job's iterations.
+// The last verdict of a reviewer ('review': Claude, 'gate': Codex) over the job's iterations, the gate's with its run's model (null: unknown; none in older records).
 function lastVerdict(detail: JobDetail, kind: 'review' | 'gate'): string {
   for (const iteration of [...detail.iterations].reverse()) {
     const verdict = verdictOf(iteration[kind]);
     if (verdict === 'clean' || verdict === 'fix') {
-      return `${verdict === 'clean' ? 'clean' : 'asked for fixes'} at iteration ${iteration.number}`;
+      const model = kind === 'gate' ? iteration.gate?.model : undefined;
+      return `${verdict === 'clean' ? 'clean' : 'asked for fixes'} at iteration ${iteration.number}${model === undefined ? '' : ` · model ${model ?? 'unknown'}`}`;
     }
   }
   return '—';

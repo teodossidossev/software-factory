@@ -24,7 +24,7 @@ import { STATE_VERSION } from '../src/state-version.js';
 import type { Registry } from '../src/registry.js';
 import { reapThenScan } from '../src/recovery.js';
 import { OrphanWatch } from '../src/sandbox-reaper.js';
-import { newEnv, runCli } from './support/harness.js';
+import { fakeCodex, newEnv, runCli } from './support/harness.js';
 import { deps, fakeServer } from './support/health.js';
 
 const NOW = Date.parse('2026-11-09T10:00:00.000Z');
@@ -562,10 +562,17 @@ test('HealthMonitor: a check down, ok, then down again within NOTIFY_AFTER_MS se
   assert.deepEqual(monitor.titles(), ['Factory health: MCP endpoint is down']);
 });
 
-test('sf health computes the checks without sf serve: one row per check, --json the list; exit 1 when one is down', { timeout: 60_000 }, async () => {
-  const env = await newEnv('health-cli');
+test('sf health computes the checks without sf serve: one row per check, --json the list; exit 1 when one is down; an upgrade Codex offers for the gate\'s model once on stderr', { timeout: 60_000 }, async () => {
+  // The fake Codex gate, its model from config.toml, and Codex's cache offering an upgrade for it (SF-350).
+  const env = await newEnv('health-cli', { SF_GATE: 'codex', SF_CODEX: fakeCodex });
+  await mkdir(join(env.home, '.codex'), { recursive: true });
+  await writeFile(join(env.home, '.codex', 'config.toml'), 'model = "gpt-5.4"\n');
+  await writeFile(join(env.home, '.codex', 'models_cache.json'), JSON.stringify({ models: [{ slug: 'gpt-5.4', upgrade: { model: 'gpt-6.1-terra' } }, { slug: 'gpt-6.1-terra' }] }));
+  const advice = 'sf health: Codex offers gpt-6.1-terra in place of gpt-5.4. Set SF_CODEX_MODEL=gpt-6.1-terra';
+  const once = (stderr: string): void => assert.equal(stderr.split('\n').filter((line) => line === advice).length, 1, stderr);
   const json = await runCli(env, ['health', '--json']);
   assert.equal(json.code, 1, json.stderr);
+  once(json.stderr);
   const list = JSON.parse(json.stdout) as HealthCheck[];
   assert.deepEqual(list.map((one) => one.id), HEALTH_CHECKS.map((one) => one.id));
   // No sf serve and no token: the MCP endpoint is down; nothing is configured for the tunnel or the digest.
@@ -579,6 +586,7 @@ test('sf health computes the checks without sf serve: one row per check, --json 
   assert.equal(rows.code, 1);
   assert.equal(rows.stdout.trim().split('\n').length, HEALTH_CHECKS.length);
   assert.match(rows.stdout, /^DOWN {7}MCP endpoint/m);
+  once(rows.stderr);
   const usage = await runCli(env, ['health', 'extra']);
   assert.equal(usage.code, 2);
 });

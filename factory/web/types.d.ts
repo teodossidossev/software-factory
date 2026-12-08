@@ -182,11 +182,17 @@ interface ReviewItem {
 }
 
 // review.json and gate.json of an iteration: src/jobs.ts ReviewRecord and GateRecord, a verdict or
-// why the review failed (the fields absent from one of them read as undefined).
+// why the review failed (the fields absent from one of them read as undefined). The gate's model:
+// null when it was unknown, absent in a record written before it was kept.
 type ReviewRecord =
   | { verdict: 'clean' | 'fix'; summary: string; items: ReviewItem[]; error?: undefined }
   | { error: string; verdict?: undefined; items?: undefined };
-type GateRecord = ReviewRecord;
+type GateRecord = ReviewRecord & {
+  model?: string | null;
+  model_source?: 'env' | 'config' | `config:${string}` | 'unknown';
+  reasoning_effort?: string | null;
+  reasoning_effort_source?: 'env' | 'config' | `config:${string}` | 'unknown';
+};
 
 // gate-override.json of an iteration: src/jobs.ts GateOverride.
 interface GateOverride {

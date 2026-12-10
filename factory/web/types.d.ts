@@ -1039,9 +1039,10 @@ interface WorklogSettingsView {
   command: string;
   command_default: boolean;
   day_minutes: number;
-  // Approve's Jira site and allowlist hook; null when not set.
+  // Approve's Jira site, allowlist hook and the user's Jira accountId; null when not set.
   site: string | null;
   hook: string | null;
+  jira_account_id: string | null;
   command_ok: boolean;
   command_problem: string | null;
 }

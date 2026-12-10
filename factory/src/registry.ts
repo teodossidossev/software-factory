@@ -160,15 +160,21 @@ const explainSettingsSchema = z.strictObject({
 
 // The daily worklog (src/worklog.ts): on (absent: off), the proposal command's absolute path
 // (absent: the repository's scripts/worklog/propose.sh), the daily target in minutes, and for
-// Approve's writes to Jira (src/worklog-jira.ts) the Jira site's host (the cloudId of every call)
-// and the absolute path of the user's allowlist hook every call goes through (both absent: no write).
+// Approve's writes to Jira (src/worklog-jira.ts) the Jira site's host (the cloudId of every call),
+// the absolute path of the user's allowlist hook every call goes through, and the user's Jira
+// accountId (jira_account_id: a non-empty string kept exactly as Jira gives it, a colon included,
+// such as "712020:0f1e2d3c-4b5a-6789-abcd-ef0123456789"; Approve matches, updates and deletes only
+// the worklogs whose author has it) (any of the three absent: no write).
 export const WORKLOG_DAY_MINUTES = { min: 60, max: 720, default: 480 } as const;
+// The refusal of an empty jira_account_id (the registry's and the settings').
+export const JIRA_ACCOUNT_ID_MESSAGE = 'must be a non-empty string';
 const worklogSettingsSchema = z.strictObject({
   on: z.boolean().optional(),
   command: absolutePath.optional(),
   day_minutes: z.number().int().min(WORKLOG_DAY_MINUTES.min).max(WORKLOG_DAY_MINUTES.max).optional(),
   site: z.string().regex(ISSUE_SITE_PATTERN, JIRA_SITE_MESSAGE).optional(),
   hook: absolutePath.optional(),
+  jira_account_id: z.string().min(1, JIRA_ACCOUNT_ID_MESSAGE).optional(),
 });
 
 // A workspace's label: what the dashboard's cards call it instead of its name; one line, trimmed.
@@ -252,9 +258,10 @@ export interface WorklogSettings {
   command: string;
   command_default: boolean;
   day_minutes: number;
-  // Approve's Jira site and allowlist hook; null when not set.
+  // Approve's Jira site, allowlist hook and the user's Jira accountId; null when not set.
   site: string | null;
   hook: string | null;
+  jira_account_id: string | null;
 }
 
 export function defaultWorklogCommand(): string {
@@ -262,10 +269,10 @@ export function defaultWorklogCommand(): string {
 }
 
 export function worklogSettings(registry: Registry): WorklogSettings {
-  const { on, command, day_minutes, site, hook } = registry.worklog ?? {};
+  const { on, command, day_minutes, site, hook, jira_account_id } = registry.worklog ?? {};
   return {
     on: on === true, command: command ?? defaultWorklogCommand(), command_default: command === undefined, day_minutes: day_minutes ?? WORKLOG_DAY_MINUTES.default,
-    site: site ?? null, hook: hook ?? null,
+    site: site ?? null, hook: hook ?? null, jira_account_id: jira_account_id ?? null,
   };
 }
 

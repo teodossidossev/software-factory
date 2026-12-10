@@ -1,9 +1,10 @@
 // The daily worklog's dashboard API (src/dashboard.ts with src/worklog.ts) in process, with a real
 // Worklog over a fake proposal command and the remote port: the reads, the settings (command only
-// from this machine, turning on needs an executable command), worklog_off, a run that answers at
-// once, run_busy, invalid_date, the row request's rules, Generate now without a duplicated
-// worklog_id, start times around meeting rows, approve's confirmation on the remote port, approve
-// without the site and the hook (worklog_jira_unset) and its partly_logged answer over a fake write
+// from this machine, turning on needs an executable command, the jira_account_id a non-empty
+// string), worklog_off, a run that answers at once, run_busy, invalid_date, the row request's
+// rules, Generate now without a duplicated worklog_id, start times around meeting rows, approve's
+// confirmation on the remote port, approve without the site and the hook, or without the
+// jira_account_id (worklog_jira_unset, no session), and its partly_logged answer over a fake write
 // session, the hook only from this machine, dismiss, day_not_open, and the routes' 404 without the
 // worklog.
 import assert from 'node:assert/strict';
@@ -29,6 +30,7 @@ after(async () => {
 });
 
 const REMOTE = 'https://pc.tail1234.ts.net';
+const ACCOUNT_ID = '712020:0f1e2d3c-4b5a-6789-abcd-ef0123456789';
 // Wednesday 2026-11-11, local time.
 const NOW = new Date(2026, 10, 11, 9, 0);
 const parsed = (reply: Reply): any => JSON.parse(reply.body);
@@ -48,11 +50,14 @@ async function setUp() {
   await writeFile(command, '#!/bin/sh\n');
   await chmod(command, 0o700);
   const outcomes: RunOutcome[] = [];
-  const fake = { hold: false, waiting: [] as Array<() => void>, dates: [] as string[] };
+  const fake = { hold: false, waiting: [] as Array<() => void>, dates: [] as string[], sessions: 0 };
   const worklog = new Worklog({
     stateDir: state, configDir, now: () => NOW,
-    // Approve's write session: it makes no call (src/worklog-jira.ts is tested in worklog-jira.test.ts).
-    writeSession: async () => ({ ok: true, output: { rows: [] }, costUsd: null, model: null, startedAt: '', endedAt: '' }),
+    // Approve's write session: it makes no call (src/worklog-jira.ts is tested in worklog-jira.test.ts), counted.
+    writeSession: async () => {
+      fake.sessions += 1;
+      return { ok: true, output: { rows: [] }, costUsd: null, model: null, startedAt: '', endedAt: '' };
+    },
     run: async (_command, date) => {
       fake.dates.push(date);
       if (fake.hold) {
@@ -96,6 +101,12 @@ test('reads, settings and runs: worklog_off, the command only from this machine,
     assert.deepEqual(error(await t.post('api/worklog/settings', { on: true, user: 'x' })), { status: 400, code: 'invalid_body' });
     assert.deepEqual(error(await t.post('api/worklog/settings', { site: 'https://example.atlassian.net' })), { status: 400, code: 'invalid_worklog_settings' });
     assert.deepEqual(error(await t.post('api/worklog/settings', { hook: 'hook.sh' })), { status: 400, code: 'invalid_worklog_settings' });
+    // The jira_account_id: an empty string is invalid_worklog_settings, any other type invalid_body.
+    const emptyId = await t.post('api/worklog/settings', { jira_account_id: '' });
+    assert.deepEqual([error(emptyId), parsed(emptyId).error.message], [{ status: 400, code: 'invalid_worklog_settings' }, 'The jira_account_id must be a non-empty string.']);
+    for (const value of [42, null, ['x']]) {
+      assert.deepEqual(error(await t.post('api/worklog/settings', { jira_account_id: value })), { status: 400, code: 'invalid_body' }, JSON.stringify(value));
+    }
     const missing = await t.post('api/worklog/settings', { on: true, command: join(t.state, 'missing.sh') });
     assert.deepEqual(error(missing), { status: 409, code: 'worklog_command_missing' });
     assert.match(parsed(missing).error.message, /does not exist\. Set "command" to an executable file/);
@@ -104,17 +115,21 @@ test('reads, settings and runs: worklog_off, the command only from this machine,
     assert.deepEqual(error(await t.post('api/worklog/settings', { day_minutes: 30 })), { status: 400, code: 'invalid_worklog_settings' });
     const on = await t.post('api/worklog/settings', { on: true, command: t.command });
     assert.equal(on.status, 200, on.body);
-    assert.deepEqual(parsed(on).result, { on: true, command: t.command, command_default: false, day_minutes: 480, site: null, hook: null, command_ok: true, command_problem: null });
-    // From another device: the command and the hook are refused, the switch, the target and the site are not.
+    assert.deepEqual(parsed(on).result, { on: true, command: t.command, command_default: false, day_minutes: 480, site: null, hook: null, jira_account_id: null, command_ok: true, command_problem: null });
+    // From another device: the command and the hook are refused, the switch, the target, the site and the jira_account_id are not.
     assert.deepEqual(error(await t.remotePost('api/worklog/settings', { command: t.command })), { status: 403, code: 'command_local_only' });
     assert.deepEqual(error(await t.remotePost('api/worklog/settings', { on: true, command: t.command })), { status: 403, code: 'command_local_only' });
     const remoteHook = await t.remotePost('api/worklog/settings', { hook: t.command });
     assert.deepEqual([error(remoteHook), parsed(remoteHook).error.message], [{ status: 403, code: 'command_local_only' }, 'The hook can only be set on this machine\'s dashboard, not from another device.']);
     assert.equal((await t.remotePost('api/worklog/settings', { day_minutes: 420 })).status, 200);
     assert.equal((await t.remotePost('api/worklog/settings', { site: 'example.atlassian.net' })).status, 200);
-    assert.deepEqual((await loadRegistry(t.configDir)).worklog, { on: true, command: t.command, day_minutes: 420, site: 'example.atlassian.net' });
+    // The accountId is kept exactly as given, its colon included.
+    const accountId = await t.remotePost('api/worklog/settings', { jira_account_id: ACCOUNT_ID });
+    assert.deepEqual([accountId.status, parsed(accountId).result.jira_account_id], [200, ACCOUNT_ID]);
+    assert.deepEqual((await loadRegistry(t.configDir)).worklog, { on: true, command: t.command, day_minutes: 420, site: 'example.atlassian.net', jira_account_id: ACCOUNT_ID });
     const hook = await t.post('api/worklog/settings', { hook: t.command });
-    assert.deepEqual([parsed(hook).result.site, parsed(hook).result.hook], ['example.atlassian.net', t.command]);
+    assert.deepEqual([parsed(hook).result.site, parsed(hook).result.hook, parsed(hook).result.jira_account_id], ['example.atlassian.net', t.command, ACCOUNT_ID]);
+    assert.equal(parsed(await t.get('api/worklog')).settings.jira_account_id, ACCOUNT_ID);
     // invalid_date: a weekend, today, a future date, over 60 days ago, not a date.
     for (const date of ['2026-11-08', '2026-11-11', '2026-11-12', '2026-09-01', '2026-11-31', 'yesterday']) {
       assert.deepEqual(error(await t.post('api/worklog/run', { date })), { status: 400, code: 'invalid_date' }, date);
@@ -197,10 +212,18 @@ test('rows, Generate now, approve and dismiss: the row rules, the actions, start
     assert.deepEqual(error(await t.remotePost(`api/worklog/${DAY}/approve`, { confirm: DAY })), { status: 409, code: 'worklog_jira_unset' });
     assert.equal(parsed(await t.get(`api/worklog/${DAY}`)).state, 'pending');
     assert.equal((await t.post('api/worklog/settings', { site: 'example.atlassian.net', hook: t.command })).status, 200);
+    // The site and the hook set, the jira_account_id not: still worklog_jira_unset, no session, the day pending.
+    const noId = await t.remotePost(`api/worklog/${DAY}/approve`, { confirm: DAY });
+    assert.deepEqual([error(noId), parsed(noId).error.message], [
+      { status: 409, code: 'worklog_jira_unset' },
+      'Approve writes 5 worklogs to Jira and needs the worklog settings "site" (the Jira site\'s host), "hook" (the absolute path of your allowlist hook) and "jira_account_id" (your Jira accountId). Set all three first.',
+    ]);
+    assert.deepEqual([parsed(await t.get(`api/worklog/${DAY}`)).state, t.fake.sessions], ['pending', 0]);
+    assert.equal((await t.post('api/worklog/settings', { jira_account_id: ACCOUNT_ID })).status, 200);
     // The fake session writes nothing: the adds fail, the deleted Jira row's worklog id (wl-1) is no
     // Jira id, so its delete fails before the session; the answer is the day.
     const approved = await t.remotePost(`api/worklog/${DAY}/approve`, { confirm: DAY });
-    assert.deepEqual([approved.status, parsed(approved).result.state], [200, 'partly_logged']);
+    assert.deepEqual([approved.status, parsed(approved).result.state, t.fake.sessions], [200, 'partly_logged', 1]);
     const unwritten = 'not written: the session ended without a write of it that passed the checks';
     const notJiraId = 'worklog id "wl-1" is not a Jira worklog id (digits only), so Approve does not change it: make the change in Jira by hand';
     assert.deepEqual(parsed(approved).result.rows.map((row: any) => [row.id, row.action, row.result, row.reason]), [

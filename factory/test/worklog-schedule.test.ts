@@ -79,17 +79,24 @@ async function setUp(worklog: Registry['worklog'], now: Date, options: { digest?
 
 const ON = { on: true, command: '/usr/bin/true' };
 
-test('settings: absent or off is off; the default command is the repository\'s scripts/worklog/propose.sh; day_minutes 60 to 720, 480 by default; site and hook absent are null; an unknown key is refused', () => {
+test('settings: absent or off is off; the default command is the repository\'s scripts/worklog/propose.sh; day_minutes 60 to 720, 480 by default; site, hook and jira_account_id absent are null; the jira_account_id kept exactly; an unknown key is refused', () => {
   const root = fileURLToPath(new URL('../../../', import.meta.url));
-  assert.deepEqual(worklogSettings({ workspaces: {} }), { on: false, command: join(root, 'scripts/worklog/propose.sh'), command_default: true, day_minutes: 480, site: null, hook: null });
+  assert.deepEqual(worklogSettings({ workspaces: {} }), { on: false, command: join(root, 'scripts/worklog/propose.sh'), command_default: true, day_minutes: 480, site: null, hook: null, jira_account_id: null });
   assert.equal(worklogSettings({ workspaces: {}, worklog: { on: false } }).on, false);
-  assert.deepEqual(worklogSettings({ workspaces: {}, worklog: { on: true, command: '/opt/propose', day_minutes: 420 } }), { on: true, command: '/opt/propose', command_default: false, day_minutes: 420, site: null, hook: null });
+  assert.deepEqual(worklogSettings({ workspaces: {}, worklog: { on: true, command: '/opt/propose', day_minutes: 420 } }), { on: true, command: '/opt/propose', command_default: false, day_minutes: 420, site: null, hook: null, jira_account_id: null });
   const parse = (worklog: unknown) => parseRegistry(JSON.stringify({ workspaces: {}, worklog }));
   assert.equal(worklogSettings(parse({ on: true, day_minutes: 60 })).day_minutes, 60);
   assert.equal(worklogSettings(parse({ on: true, day_minutes: 720 })).day_minutes, 720);
-  const jira = worklogSettings(parse({ on: true, site: 'example.atlassian.net', hook: '/opt/hook.py' }));
-  assert.deepEqual([jira.site, jira.hook], ['example.atlassian.net', '/opt/hook.py']);
-  for (const worklog of [{ day_minutes: 59 }, { day_minutes: 721 }, { day_minutes: 90.5 }, { on: true, site: 'https://example.atlassian.net' }, { hook: 'hook.py' }, { user: 'me' }, { command: 'propose.sh' }, { on: 'yes' }]) {
+  assert.equal(worklogSettings(parse({ on: true })).jira_account_id, null);
+  const accountId = '712020:0f1e2d3c-4b5a-6789-abcd-ef0123456789';
+  const jira = worklogSettings(parse({ on: true, site: 'example.atlassian.net', hook: '/opt/hook.py', jira_account_id: accountId }));
+  assert.deepEqual([jira.site, jira.hook, jira.jira_account_id], ['example.atlassian.net', '/opt/hook.py', accountId]);
+  // The accountId's round trip through the file: exactly as written, its colon included.
+  assert.equal(parseRegistry(JSON.stringify(parse({ jira_account_id: accountId }))).worklog?.jira_account_id, accountId);
+  for (const worklog of [
+    { day_minutes: 59 }, { day_minutes: 721 }, { day_minutes: 90.5 }, { on: true, site: 'https://example.atlassian.net' }, { hook: 'hook.py' }, { user: 'me' }, { command: 'propose.sh' }, { on: 'yes' },
+    { jira_account_id: '' }, { jira_account_id: 42 }, { jira_account_id: null }, { jira_account_id: { accountId } },
+  ]) {
     assert.throws(() => parse(worklog), (error: unknown) => error instanceof FactoryError && error.code === 'registry_invalid' && /worklog/.test(error.message), JSON.stringify(worklog));
   }
 });

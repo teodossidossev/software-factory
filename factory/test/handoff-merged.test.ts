@@ -23,6 +23,8 @@ test('the transition of Merged — archive\'s first step: handed_over to pushed,
 test('sf handed-done --merged: a handed-over job is marked merged and archived without asking origin, with handover_marked_done and the commit template gone; the checkout\'s branch, commits and edits stay; a job of another state is invalid_state', async () => {
   const s = await setup('handmerged');
   await script(s.env, [{ write: { 'README.md': 'merged elsewhere\n', 'added.txt': 'added\n' }, text: 'iteration 1' }, mrTurn('M-1'), { write: { 'two.txt': 'two\n' }, text: 'iteration 1' }]);
+  // The user's own local comment character, replaced during the hand-over.
+  git(s.repo, 'config', '--local', 'core.commentChar', '*');
   await toClean(s, 'M-1');
   await waitFor(s.served, 'M-1', 'handed_over');
   const handed = await job(s, 'M-1');
@@ -30,6 +32,8 @@ test('sf handed-done --merged: a handed-over job is marked merged and archived w
   const template = config(s.repo, 'commit.template')!;
   assert.equal(await exists(template), true);
   assert.equal(config(s.repo, 'commit.cleanup'), 'scissors');
+  assert.equal(config(s.repo, 'core.commentChar'), ';');
+  assert.deepEqual(handed.handover?.comment_char, { previous: '*', set: ';' });
   const before = { head: head(s.repo), tip: rev(s.repo, 'HEAD'), status: status(s.repo) };
   assert.equal(before.head, `refs/heads/${branch}`);
 
@@ -52,7 +56,7 @@ test('sf handed-done --merged: a handed-over job is marked merged and archived w
   // The Task file went to the archive.
   assert.deepEqual(await readdir(join(s.repo, '.software-factory', 'archive')), ['M-1.md']);
   // The commit settings and the prefilled message go back as on a push.
-  assert.deepEqual([config(s.repo, 'commit.template'), config(s.repo, 'commit.cleanup')], [null, null]);
+  assert.deepEqual([config(s.repo, 'commit.template'), config(s.repo, 'commit.cleanup'), config(s.repo, 'core.commentChar')], [null, null, '*']);
   assert.equal(await exists(template), false);
   // The user's branch, commits and uncommitted edits are as they were.
   assert.deepEqual({ head: head(s.repo), tip: rev(s.repo, 'HEAD'), status: status(s.repo) }, before);

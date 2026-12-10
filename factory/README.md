@@ -1113,7 +1113,7 @@ a new `sf serve` and an old runner.
 ## State format version
 
 The state directory holds `state-version` (SF-101, `src/state-version.ts`), a whole number: the
-format of the state files the factory last wrote. This release writes `11`. `sf serve` and every
+format of the state files the factory last wrote. This release writes `12`. `sf serve` and every
 runner (`sf run`) read it at start: a missing file gets the current version; an equal one goes on;
 a lower one runs the migrations from it to the current one in order (`MIGRATIONS`), then
 writes the new number; a higher one refuses to start with `state_too_new` ("the state
@@ -1139,7 +1139,9 @@ nothing. Version 6 (SF-291): `job.json` may hold `stalled_fixes`, `least_open`, 
 pin in `pins.json` may hold `url` (a pin of another page); its migration from 6 changes nothing.
 Version 10 (SF-313): `job.json` may hold `quick_fix` (a quick fix under way); its migration from 9
 changes nothing. Version 11 (SF-314): `job.json` may hold `clean`, `meta.json` `delta` and a stored
-review or gate item `outside_delta`; its migration from 10 changes nothing.
+review or gate item `outside_delta`; its migration from 10 changes nothing. Version 12 (SF-355):
+a `job.json` `handover` record may hold `comment_char`; its migration from 11 changes nothing,
+since a record without it set no comment character.
 
 A new file or event that no older factory reads, and that changes the meaning of nothing it does
 read, is not a change of the format. So SF-128 kept `STATE_VERSION` at 1: its `tests-<N>.json`
@@ -4354,7 +4356,11 @@ and B the target commit it used (`base_commit`), never the local branch named by
 3. `git update-ref refs/factory/<ticket> S`: the job's commit is saved.
 4. The checkout's branch (or detached commit), its untracked files that are not ignored (the
    user's own: never touched, never in the job) and its local `commit.template` and
-   `commit.cleanup` are recorded on the job as `handover`, with `step: "handing_over"`.
+   `commit.cleanup` are recorded on the job as `handover`, with `step: "handing_over"`. So is
+   `comment_char: {previous, set}`: `set` is the first of `;`, `%`, `|` and `@` that starts no line
+   of the message (the title too), `previous` the checkout's local `core.commentChar` (`null`:
+   unset). When all four start a line, `comment_char` is left out and `core.commentChar` is never
+   touched.
 5. The worktree lets go of the branch (`git switch --detach`, files untouched).
 6. `git switch <branch>` in the checkout; Git's refusal is `handover_refused` with its text, and
    step 5 is undone.
@@ -4364,10 +4370,12 @@ and B the target commit it used (`base_commit`), never the local branch named by
 9. `git diff --quiet S` must hold; otherwise everything is put back (`handover_mismatch`).
 10. The MR text's title and body go to `.git/factory/<ticket>.commit-msg`; `commit.template` points
     at it and `commit.cleanup` is `scissors`, so a commit from the command line keeps the `#`
-    headings.
+    headings; with `comment_char`, the local `core.commentChar` becomes its `set`, so an IDE that
+    drops the lines starting with the comment character (`#` by default) keeps them too.
 11. The worktree is removed (a failure is a note in the event log; the job keeps the path).
 12. The job is `handed_over` with `handover: {branch, saved, base, previous, untracked, template,
-    cleanup, at, checked_at, step: null}`.
+    cleanup, comment_char?, at, checked_at, step: null}` (`comment_char` optional: absent when no
+    character was free, and in a record of an older factory).
 
 Every step keeps the working tree, or refuses, or is a Git command that refuses to overwrite, after
 step 2 made sure nothing sits where the job adds a file. An undo that fails is
@@ -4403,8 +4411,8 @@ factory's own retry after `config_locked` takes only jobs waiting with that code
 **The sandbox's config lock** (SF-085). Claude Code's sandbox protects `.git/config` by binding an
 empty, read-only `.git/config.lock` into every sandboxed command; it creates that file in the
 checkout's Git directory (the one holding its config, shared by the job's worktrees) and never
-removes it, so Git refuses every config write there afterwards: the hand-over's `commit.template`
-and `commit.cleanup`, and the user's own `git config`. The factory takes the lock for the sandbox's
+removes it, so Git refuses every config write there afterwards: the hand-over's `commit.template`,
+`commit.cleanup` and `core.commentChar`, and the user's own `git config`. The factory takes the lock for the sandbox's
 leftover only when it is a regular file, empty, without any write permission bit, and open in no
 process (no `/proc/*/fd` link to it; on other platforms than Linux, never). That check fails
 closed: without a readable `/proc`, or when the descriptors of a process of the factory's user or
@@ -4451,9 +4459,14 @@ terminal: no new job of the ticket starts. It goes to `working` (Ask for changes
 `sf handed-done`, and Merged — archive, `sf handed-done --merged`, without asking origin, which then archives the job) and `aborted` (`sf abort` without `--discard`: the config is restored, the
 checkout and the branch stay as they are). `sf fix`, `sf abort --discard`, `sf reset` and `sf
 restart` are refused with `handed_over` ("<ticket> is in your checkout on <branch>; take it back
-first."); `mark_clean`, `sf pause` and `sf resume` with `invalid_state`. Every way out puts
-`commit.template` and `commit.cleanup` back to what they were (unset when they were unset), only
-while they still hold the factory's values. The prefilled message file goes when the job is pushed.
+first."); `mark_clean`, `sf pause` and `sf resume` with `invalid_state`. Every way out (Approve,
+the user's push found or confirmed, Merged — archive, `sf abort`, Ask for changes, Take it back)
+and every undo of a hand-over (a failed one, and `recover()`'s repair, its config-only fallback
+too) puts `commit.template`, `commit.cleanup` and, when the record has `comment_char`,
+`core.commentChar` back to what they were (unset when they were unset), each only while it still
+holds the factory's value (for `core.commentChar` the recorded `set`, so the prefilled message
+file need not exist). A record without `comment_char` leaves `core.commentChar` alone. The
+prefilled message file goes when the job is pushed.
 
 **Ask for changes** (`sf say` on a handed-over job; the board's Send button reads Ask for changes):
 the user's own, so never held by the run queue's limit (SF-071); refused with `checkout_moved` ("Your checkout is not on
@@ -4511,8 +4524,8 @@ the branch is missing, at B or not descending from B; a commit not known locally
 `Execution.markMerged`): the user merged the job's changes, any way (a merge request on the host,
 another branch name, straight into the main branch; the branch may be deleted), and the job leaves
 the board in one request. Neither origin nor the Git host is asked, and no branch needs to exist
-anywhere. On a `handed_over` job, first: the factory's `commit.template` and `commit.cleanup` and
-the prefilled message go back as on a push (a worktree left over goes too), the event
+anywhere. On a `handed_over` job, first: the factory's `commit.template`, `commit.cleanup` and
+`core.commentChar` and the prefilled message go back as on a push (a worktree left over goes too), the event
 `handover_marked_done` is logged, and the job moves to `pushed` (`marked_done`) with its
 `prepared_commit` as it was (refused as before with `runner_active` or a cut-off hand-over step).
 Then, for the `pushed` job (or a job that was `pushed`), under the lock and only while the ticket's

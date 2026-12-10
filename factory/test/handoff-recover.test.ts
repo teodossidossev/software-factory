@@ -22,8 +22,12 @@ test('recover(): a hand-over cut off after the checkout switch goes back to read
     { write: { 'README.md': 'cut\n', 'new.txt': 'new\n' }, text: 'iteration 1' }, mrTurn('R-1'),
     { write: { 'a.txt': 'a\n' }, text: 'iteration 1' }, mrTurn('R-2'),
   ]);
+  // The user's own local commit.cleanup and comment character, replaced during the hand-over.
+  git(repo, 'config', '--local', 'commit.cleanup', 'strip');
+  git(repo, 'config', '--local', 'core.commentChar', '*');
   await toClean(s, 'R-1');
   await waitFor(served, 'R-1', 'handed_over');
+  assert.deepEqual([config(repo, 'commit.cleanup'), config(repo, 'core.commentChar')], ['scissors', ';']);
   await stop(served);
   // As if sf serve stopped between the reset to B and the staging of the added files (step 7 done, step 8 not):
   // the added file untracked, the record with its step, the state the hand-over started in, the
@@ -42,7 +46,7 @@ test('recover(): a hand-over cut off after the checkout switch goes back to read
   assert.equal(status(repo), '');
   assert.equal(git(worktreeOf(env, 'R-1'), 'rev-parse', '--abbrev-ref', 'HEAD').trim(), 'R-1-hand-it-over');
   assert.equal(rev(repo, 'R-1-hand-it-over'), repaired!.prepared_commit);
-  assert.deepEqual([config(repo, 'commit.template'), config(repo, 'commit.cleanup')], [null, null]);
+  assert.deepEqual([config(repo, 'commit.template'), config(repo, 'commit.cleanup'), config(repo, 'core.commentChar')], [null, 'strip', '*']);
   await runCli(env, ['abort', 'app', 'R-1']);
 
   // Ask for changes cut off after its snapshot was saved.
@@ -58,7 +62,10 @@ test('recover(): a hand-over cut off after the checkout switch goes back to read
   const snapshot = git(repo, 'commit-tree', tree, '-p', 'HEAD', '-m', 'R-2: your checkout at Ask for changes').trim();
   git(repo, 'update-ref', 'refs/factory/R-2-ask', snapshot);
   const asking = await jobs.read('app', 'R-2');
-  await jobs.write({ ...asking!, handover: { ...asking!.handover!, step: 'asking', snapshot } });
+  // As an older factory's record: no comment_char, so its repair leaves core.commentChar alone.
+  assert.deepEqual(asking!.handover!.comment_char, { previous: '*', set: ';' });
+  const { comment_char: _commentChar, ...legacy } = asking!.handover!;
+  await jobs.write({ ...asking!, handover: { ...legacy, step: 'asking', snapshot } });
   // A saved ref of a ticket without a job goes when sf serve starts; R-1's (aborted just now) stays.
   git(repo, 'update-ref', 'refs/factory/GHOST-1', snapshot);
   git(repo, 'update-ref', 'refs/factory/GHOST-1-ask', snapshot);
@@ -74,6 +81,7 @@ test('recover(): a hand-over cut off after the checkout switch goes back to read
   assert.equal(rev(worktree, 'HEAD'), asking!.handover!.base);
   const after = await jobs.read('app', 'R-2');
   assert.deepEqual([after!.handover, after!.prepared_commit, after!.worktree], [undefined, null, worktree]);
+  assert.deepEqual([config(repo, 'commit.template'), config(repo, 'commit.cleanup'), config(repo, 'core.commentChar')], [null, 'strip', ';']);
   assert.equal(git(repo, 'for-each-ref', '--format=%(refname)', 'refs/factory/'), 'refs/factory/R-1\nrefs/factory/R-2\nrefs/factory/R-2-ask\n');
   await stop(served);
 });
@@ -126,6 +134,7 @@ test('recover() of a hand-over it cannot undo safely: needs_human handover_inter
   const branch = 'X-1-hand-it-over';
   const worktree = worktreeOf(env, 'X-1');
   const cut = (await jobs.read('app', 'X-1'))!;
+  assert.equal(config(repo, 'core.commentChar'), ';');
   // The user edited the checkout, so it no longer holds exactly the job's commit; the worktree is
   // still there, detached, as after a hand-over cut off before step 11.
   await writeFile(join(repo, 'README.md'), 'unsafe, and edited by the user\n');
@@ -138,7 +147,9 @@ test('recover() of a hand-over it cannot undo safely: needs_human handover_inter
   assert.equal(head(repo), `refs/heads/${branch}`);
   assert.equal(await readFile(join(repo, 'README.md'), 'utf8'), 'unsafe, and edited by the user\n');
   assert.equal(gitCode(worktree, 'symbolic-ref', '-q', 'HEAD'), 1);
-  assert.deepEqual([config(repo, 'commit.template'), config(repo, 'commit.cleanup')], [null, null]);
+  // The config-only fallback: all three settings back to unset, as before the hand-over.
+  assert.deepEqual(cut.handover!.comment_char, { previous: null, set: ';' });
+  assert.deepEqual([config(repo, 'commit.template'), config(repo, 'commit.cleanup'), config(repo, 'core.commentChar')], [null, null, null]);
 
   // sf say is refused while the checkout holds the branch; nothing changes, no turn starts.
   const refusedSay = await refusedSocket(s, 'say', ['app', 'X-1', 'go on']);

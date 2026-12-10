@@ -5,15 +5,39 @@
 // recover() of a hand-over and the sandbox's leftover config lock (SF-085) are
 // test/handoff-recover.test.ts's (SF-152: one file ran near run-tests' per-file limit).
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { handoffOffNotice } from '../src/config.js';
+import { commentCharFor } from '../src/handoff.js';
 import { mrMessage } from '../src/mr.js';
 import { saveRegistry } from '../src/registry.js';
 import { call, codexScript, fakeLog, git, putTask, readyCheck, refused, reviewScript, runCli, script, serve, stop, temp, turnsStarted, waitFor } from './support/harness.js';
 import { CLAUDE_CLEAN, GATE_CLEAN, GATE_FIX, gateEnv, until } from './support/gate.js';
 import { config, exists, gitCode, head, job, mrText, mrTurn, refusedSocket, remoteTip, rev, type Setup, setup, status, toClean, worktreeOf } from './support/handoff.js';
+
+// git stripspace --strip-comments on text in the checkout, as an IDE filters comment lines: the
+// checkout's own core.commentChar, no global or system config.
+function stripComments(repo: string, text: string): string {
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+  return execFileSync('git', ['-C', repo, 'stripspace', '--strip-comments'], { input: text, encoding: 'utf8', env });
+}
+
+// The MR text turn of mrTurn with lines added at the end of the body.
+const mrTurnWith = (ticket: string, title: string, lines: string[]): Record<string, unknown> => ({
+  write: { [`.software-factory/${ticket}.mr.md`]: `${mrText(`feat(${ticket}): ${title}`)}${lines.join('\n')}\n` }, text: 'MR text',
+});
+
+test('commentCharFor: the first of ; % | @ that starts no line of the message, the title too; none when each starts one', () => {
+  assert.equal(commentCharFor('feat: x\n\n## What\nbody'), ';');
+  assert.equal(commentCharFor('; title\n\nbody'), '%');
+  assert.equal(commentCharFor('t\n\n;a\n%b'), '|');
+  assert.equal(commentCharFor('t\n\n;a\n%b\n|c'), '@');
+  assert.equal(commentCharFor('t\n\n;a\n%b\n|c\n@d'), undefined);
+  // Only the first character of a line counts.
+  assert.equal(commentCharFor('t\n\n a;\n x %'), ';');
+});
 
 test('automatic hand-over at ready: the checkout on the branch at B with the job\'s changes as Local Changes, added files staged so git stash works, the message prefilled, the worktree gone, no slot held; Approve without a user commit pushes the saved commit', async () => {
   const s = await setup('handauto', { SF_MAX_JOBS: '1' });
@@ -54,6 +78,13 @@ test('automatic hand-over at ready: the checkout on the branch at B with the job
   assert.equal(await readFile(template, 'utf8'), `${message.title}\n\n${message.body}`);
   assert.equal(template, join(s.repo, '.git', 'factory', 'H-1.commit-msg'));
   assert.equal(config(s.repo, 'commit.cleanup'), 'scissors');
+  // The comment character starts no line of the message (; for the usual one), recorded with the
+  // unset value it replaced: Git's comment filter, as an IDE applies it, keeps every line.
+  assert.equal(config(s.repo, 'core.commentChar'), ';');
+  assert.deepEqual(handed.handover?.comment_char, { previous: null, set: ';' });
+  const templateText = await readFile(template, 'utf8');
+  assert.match(templateText, /^## What$/m);
+  assert.equal(stripComments(s.repo, templateText), `${templateText}\n`);
   // The worktree is gone; sf status says where the job is.
   assert.equal(await exists(worktreeOf(s.env, 'H-1')), false);
   assert.ok(!git(s.repo, 'worktree', 'list').includes(worktreeOf(s.env, 'H-1')));
@@ -79,8 +110,12 @@ test('automatic hand-over at ready: the checkout on the branch at B with the job
   const done = await job(s, 'H-1');
   assert.deepEqual([done.state, done.prepared_commit, done.handover, done.worktree], ['pushed', saved, undefined, null]);
   // The config the factory set is gone, and the prefilled message with it.
-  assert.deepEqual([config(s.repo, 'commit.template'), config(s.repo, 'commit.cleanup')], [null, null]);
+  assert.deepEqual([config(s.repo, 'commit.template'), config(s.repo, 'commit.cleanup'), config(s.repo, 'core.commentChar')], [null, null, null]);
   assert.equal(await exists(template), false);
+  // With the default comment character back, the same filter drops the # headings.
+  const stripped = stripComments(s.repo, templateText);
+  assert.doesNotMatch(stripped, /^#/m);
+  assert.match(stripped, /^feat\(H-1\): Hand it over\n/);
   await stop(s.served);
 });
 
@@ -218,18 +253,25 @@ test('Ask for changes: not held by the run limit while another job runs, refused
   const s = await setup('handask', { SF_MAX_JOBS: '1' });
   await script(s.env, [
     { write: { 'README.md': 'job readme\n', 'job.txt': 'job\n' }, text: 'iteration 1' },
-    mrTurn('A-1'),
+    mrTurnWith('A-1', 'Hand it over', ['; a line of the MR text that starts with a semicolon']),
     { delayMs: 1500, write: { 'busy.txt': 'b\n' }, text: 'the busy job' },
     { write: { 'second.txt': 'second\n' }, text: 'iteration 2 after the user asked' },
-    mrTurn('A-1', 'Hand it over again'),
+    mrTurnWith('A-1', 'Hand it over again', ['; a semicolon line', '% a percent line']),
   ]);
   // The user's own untracked file from before the hand-over: never touched, never in the job.
   await writeFile(join(s.repo, 'mine.txt'), 'mine\n');
+  // The user's own local comment character, which the hand-over replaces and gives back.
+  git(s.repo, 'config', '--local', 'core.commentChar', '*');
   await toClean(s, 'A-1');
   await waitFor(s.served, 'A-1', 'handed_over');
   const branch = 'A-1-hand-it-over';
   const { base_commit: base } = await job(s, 'A-1');
   assert.deepEqual((await job(s, 'A-1')).handover!.untracked, ['mine.txt']);
+  // A line starts with ;, so the comment character is %.
+  assert.deepEqual((await job(s, 'A-1')).handover!.comment_char, { previous: '*', set: '%' });
+  assert.equal(config(s.repo, 'core.commentChar'), '%');
+  const askTemplate = await readFile(config(s.repo, 'commit.template')!, 'utf8');
+  assert.equal(stripComments(s.repo, askTemplate), `${askTemplate}\n`);
 
   // A job runs and the run limit is 1 (SF_MAX_JOBS=1): Ask for changes is the user's own, so the
   // limit does not hold it (SF-071); it goes on below while A-2 runs.
@@ -256,7 +298,7 @@ test('Ask for changes: not held by the run limit while another job runs, refused
   assert.equal(head(s.repo), 'refs/heads/main');
   assert.equal(status(s.repo), '?? mine.txt\n');
   assert.equal(await readFile(join(s.repo, 'mine.txt'), 'utf8'), 'mine\n');
-  assert.deepEqual([config(s.repo, 'commit.template'), config(s.repo, 'commit.cleanup')], [null, null]);
+  assert.deepEqual([config(s.repo, 'commit.template'), config(s.repo, 'commit.cleanup'), config(s.repo, 'core.commentChar')], [null, null, '*']);
   // The snapshot holds the edits, not the user's own file.
   const ask = rev(s.repo, 'refs/factory/A-1-ask');
   assert.equal(git(s.repo, 'show', `${ask}:README.md`), 'job readme, edited by the user\n');
@@ -289,6 +331,8 @@ test('Ask for changes: not held by the run limit while another job runs, refused
   assert.equal(git(s.repo, 'show', `${again.prepared_commit}:second.txt`), 'second\n');
   assert.notEqual(gitCode(s.repo, 'cat-file', '-e', `${again.prepared_commit}:mine.txt`), 0);
   assert.equal(await readFile(join(s.repo, 'mine.txt'), 'utf8'), 'mine\n');
+  // Lines start with ; and %, so the comment character is |.
+  assert.deepEqual([again.handover?.comment_char, config(s.repo, 'core.commentChar')], [{ previous: '*', set: '|' }, '|']);
   await stop(s.served);
 });
 
@@ -405,7 +449,7 @@ test('Ask for changes starts the round counts again', async () => {
 
 test('Take it back: refused after an edit (takeback_changed, the files named) and with a previous branch that cannot be checked out (takeback_switch_failed, nothing changed); allowed without an edit, with the user\'s own untracked file', async () => {
   const s = await setup('handback');
-  await script(s.env, [{ write: { 'README.md': 'job\n', 'added.txt': 'added\n' }, text: 'iteration 1' }, mrTurn('B-1')]);
+  await script(s.env, [{ write: { 'README.md': 'job\n', 'added.txt': 'added\n' }, text: 'iteration 1' }, mrTurnWith('B-1', 'Hand it over', [';one', '%two', '|three'])]);
   // scratch tracks app.log, a path the job's branch ignores (*.log).
   git(s.repo, 'switch', '-q', '-c', 'scratch');
   await writeFile(join(s.repo, 'app.log'), 'tracked on scratch\n');
@@ -417,6 +461,10 @@ test('Take it back: refused after an edit (takeback_changed, the files named) an
   const branch = 'B-1-hand-it-over';
   const { prepared_commit: saved, base_commit: base } = await job(s, 'B-1');
   assert.deepEqual((await job(s, 'B-1')).handover!.previous, { branch: 'scratch' });
+  // Lines start with ;, % and |, so the comment character is @; the user sets one of their own
+  // meanwhile, which Take it back leaves.
+  assert.deepEqual([(await job(s, 'B-1')).handover!.comment_char, config(s.repo, 'core.commentChar')], [{ previous: null, set: '@' }, '@']);
+  git(s.repo, 'config', '--local', 'core.commentChar', '!');
 
   await writeFile(join(s.repo, 'README.md'), 'edited\n');
   const changed = await refusedSocket(s, 'takeback', ['app', 'B-1']);
@@ -457,7 +505,7 @@ test('Take it back: refused after an edit (takeback_changed, the files named) an
   assert.equal(status(s.repo), '?? mine.txt\n');
   assert.equal(await readFile(join(s.repo, 'mine.txt'), 'utf8'), 'mine\n');
   assert.equal(rev(s.repo, branch), saved);
-  assert.deepEqual([config(s.repo, 'commit.template'), config(s.repo, 'commit.cleanup')], [null, null]);
+  assert.deepEqual([config(s.repo, 'commit.template'), config(s.repo, 'commit.cleanup'), config(s.repo, 'core.commentChar')], [null, null, '!']);
   const ready = await job(s, 'B-1');
   assert.deepEqual([ready.state, ready.prepared_commit, ready.worktree, ready.handover], ['ready_for_human_review', saved, worktreeOf(s.env, 'B-1'), undefined]);
   assert.equal(git(ready.worktree!, 'rev-parse', '--abbrev-ref', 'HEAD').trim(), branch);
@@ -512,7 +560,8 @@ test('the user\'s own push: sf handed-done before it is not_pushed; the job deta
   const s = await setup('handuser');
   await script(s.env, [
     { write: { 'README.md': 'job one\n', 'added.txt': 'added\n' }, text: 'iteration 1' }, mrTurn('U-1'),
-    { write: { 'README.md': 'job two\n' }, text: 'iteration 1' }, mrTurn('U-2'),
+    { write: { 'README.md': 'job two\n' }, text: 'iteration 1' }, mrTurnWith('U-2', 'Second', [';a', '%b', '|c', '@d']),
+    { write: { 'README.md': 'job three\n' }, text: 'iteration 1' }, mrTurn('U-3', 'Third'),
   ]);
   await toClean(s, 'U-1');
   await waitFor(s.served, 'U-1', 'handed_over');
@@ -521,6 +570,8 @@ test('the user\'s own push: sf handed-done before it is not_pushed; the job deta
     assert.equal(result.code, code, args.join(' '));
     assert.match(result.stderr, /^sf: U-1 is in your checkout on U-1-hand-it-over; take it back first\.$/m, args.join(' '));
   }
+  // The refusals left the factory's comment character in place.
+  assert.equal(config(s.repo, 'core.commentChar'), ';');
   assert.deepEqual(await refused(s.served, 'request_fix', { workspace: 'app', ticket: 'U-1', content: 'x' }), { code: 'handed_over', message: 'U-1 is in your checkout on U-1-hand-it-over; take it back first.' });
   assert.equal((await refusedSocket(s, 'pause', ['app', 'U-1'])).code, 'invalid_state');
   assert.equal((await refused(s.served, 'mark_clean', { workspace: 'app', ticket: 'U-1' })).code, 'invalid_state');
@@ -538,13 +589,18 @@ test('the user\'s own push: sf handed-done before it is not_pushed; the job deta
   const one = await job(s, 'U-1');
   assert.deepEqual([one.prepared_commit, one.handover], [pushedOne, undefined]);
   assert.equal(await exists(template), false);
+  assert.equal(config(s.repo, 'core.commentChar'), null);
   const events = (await readFile(s.jobs.eventsPath('app', 'U-1'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
   assert.deepEqual(events.filter((event) => event.type === 'handover_pushed').map((event) => [event.commit, event.same_tree]), [[pushedOne, true]]);
 
-  // Another job, pushed by the user with an extra change.
+  // Another job, pushed by the user with an extra change. Every candidate starts a line of its MR
+  // text: no comment character is recorded or set, and the user's own stays throughout.
   git(s.repo, 'switch', '-q', 'main');
+  git(s.repo, 'config', '--local', 'core.commentChar', '*');
   await toClean(s, 'U-2', 'Second');
   await waitFor(s.served, 'U-2', 'handed_over');
+  assert.equal('comment_char' in (await job(s, 'U-2')).handover!, false);
+  assert.equal(config(s.repo, 'core.commentChar'), '*');
   await writeFile(join(s.repo, 'extra.txt'), 'extra\n');
   git(s.repo, 'add', 'extra.txt');
   git(s.repo, 'commit', '-q', '-am', 'feat(U-2): with more');
@@ -553,5 +609,20 @@ test('the user\'s own push: sf handed-done before it is not_pushed; the job deta
   assert.equal(done.code, 0, done.stdout + done.stderr);
   assert.match(done.stdout, /^state: pushed\n[^]*same_tree: false$/m);
   assert.equal((await job(s, 'U-2')).prepared_commit, rev(s.repo, 'HEAD'));
+  assert.equal(config(s.repo, 'core.commentChar'), '*');
+
+  // A third job over the user's own value: abort without --discard gives it back, and the reset
+  // after it keeps it.
+  git(s.repo, 'switch', '-q', 'main');
+  await toClean(s, 'U-3', 'Third');
+  await waitFor(s.served, 'U-3', 'handed_over');
+  assert.deepEqual([(await job(s, 'U-3')).handover!.comment_char, config(s.repo, 'core.commentChar')], [{ previous: '*', set: ';' }, ';']);
+  const aborted = await runCli(s.env, ['abort', 'app', 'U-3']);
+  assert.equal(aborted.code, 0, aborted.stdout + aborted.stderr);
+  assert.deepEqual([config(s.repo, 'commit.template'), config(s.repo, 'commit.cleanup'), config(s.repo, 'core.commentChar')], [null, null, '*']);
+  const reset = await runCli(s.env, ['reset', 'app', 'U-3']);
+  assert.equal(reset.code, 0, reset.stdout + reset.stderr);
+  assert.equal(await s.jobs.read('app', 'U-3'), undefined);
+  assert.equal(config(s.repo, 'core.commentChar'), '*');
   await stop(s.served);
 });

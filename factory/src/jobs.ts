@@ -189,12 +189,11 @@ const commit = z.string().regex(/^[0-9a-f]{40,64}$/);
 // The steps of a hand-over that change the checkout; recorded before the change, so
 // recover() can repair one that was cut off.
 export const HANDOVER_STEPS = ['handing_over', 'asking'] as const;
-// A job in the user's checkout: its branch, the job's commit S saved as
-// refs/factory/<ticket>, the base B the branch was reset to, what the checkout was on before
-// (a branch, or a detached commit), the user's untracked files from before (never touched), the
-// local commit.template and commit.cleanup the factory replaced (null: unset), when it was handed
-// over and when origin was last asked for the user's push; step while a change is in progress, and
-// during Ask for changes the snapshot of the checkout (refs/factory/<ticket>-ask).
+// A job in the user's checkout: its branch, the job's commit S saved as refs/factory/<ticket>, the
+// base B the branch was reset to, what the checkout was on before (a branch or a detached commit), the
+// user's untracked files from before (never touched), the local commit.template, commit.cleanup and
+// core.commentChar the factory replaced (null: unset; comment_char also the character set, absent
+// when none was), when handed over and origin last asked; step, and Ask for changes' snapshot.
 const handoverSchema = z.strictObject({
   branch: z.string().min(1),
   saved: commit,
@@ -203,6 +202,7 @@ const handoverSchema = z.strictObject({
   untracked: z.array(z.string()),
   template: z.string().nullable(),
   cleanup: z.string().nullable(),
+  comment_char: z.strictObject({ previous: z.string().nullable(), set: z.string().length(1) }).optional(),
   at: timestamp,
   checked_at: timestamp.nullable(),
   step: z.enum(HANDOVER_STEPS).nullable(),

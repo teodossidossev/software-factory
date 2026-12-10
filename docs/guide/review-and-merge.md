@@ -45,8 +45,12 @@ your IDE, so you read, run, debug and change it there.
 - the **commit message is prefilled**: the MR title and description are in
   `.git/factory/APP-12.commit-msg`, and your checkout's local `commit.template` points at it (with
   `commit.cleanup=scissors`, so the `#` headings survive). `git commit` opens your editor with it; an
-  IDE that reads `commit.template` shows it too. The factory puts both settings back when the job
-  leaves `handed_over`;
+  IDE that reads `commit.template` shows it too. A third local setting, `core.commentChar`, is set
+  to the first of `;`, `%`, `|` and `@` that starts no line of the message: an IDE such as IntelliJ
+  drops every line that starts with the comment character (`#` by default) before it commits, so
+  without it the `##` headings would go. When all four start a line, the comment character stays as
+  it was. The factory puts all three settings back (unset when they were unset, and only while
+  they still hold its values) when the job leaves `handed_over` or a hand-over is undone;
 - the job's own commit is kept as `refs/factory/APP-12`, so nothing is lost.
 
 The board says "In your checkout on `APP-12-export-the-report-as-csv`"; `sf status` and the

@@ -138,7 +138,8 @@ export class HandoverPart {
       return false;
     });
     if (!undone) {
-      // Not the checkout's files: the factory's commit.template and commit.cleanup go anyway.
+      // Not the checkout's files: the factory's commit.template, commit.cleanup and
+      // core.commentChar go anyway (restoreConfig, as for every undo and exit).
       await this.#locks.gitLocked(job.workspace, () => restoreConfig(checkout, ticket, handover)).catch((error: unknown) => console.error(error));
     }
     const ended = await this.#endHandover(job);
@@ -542,8 +543,9 @@ export class HandoverPart {
     throw new FactoryError('not_pushed', `${why} If you merged it another way, use Merged — archive (sf handed-done --merged).`);
   }
 
-  // A handed-over job leaves the checkout (the push, abort): the factory's commit.template and
-  // commit.cleanup go back, with pushed the prefilled message file and a worktree left over too.
+  // A handed-over job leaves the checkout (the push, abort): the factory's commit.template,
+  // commit.cleanup and core.commentChar go back (restoreConfig, the one cleanup of every undo and
+  // exit), with pushed the prefilled message file and a worktree left over too.
   // Returns the job without the hand-over record.
   async leaveCheckout(job: Job, workspace: Workspace, pushed: boolean): Promise<Job> {
     const checkout = workspace.workCheckout;

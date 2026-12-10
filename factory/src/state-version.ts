@@ -12,7 +12,7 @@ import { FactoryError } from './errors.js';
 
 export const STATE_VERSION_FILE = 'state-version';
 // The format this release reads and writes.
-export const STATE_VERSION = 11;
+export const STATE_VERSION = 12;
 
 // One step of the format: the state written at version from becomes the state of version from + 1.
 export interface Migration {
@@ -58,6 +58,10 @@ export const MIGRATIONS: readonly Migration[] = [
   // no clean round recorded, an iteration without delta was reviewed whole, and an item without
   // outside_delta gave no reason, so nothing is rewritten.
   { from: 10, run: async () => undefined },
+  // 11 → 12: a job's handover record may hold comment_char (the checkout's core.commentChar before
+  // the hand-over and the character the factory set), which an older factory's strict schema
+  // refuses. A record without it set no comment character, so nothing is rewritten.
+  { from: 11, run: async () => undefined },
 ];
 
 export interface StateVersionOptions {

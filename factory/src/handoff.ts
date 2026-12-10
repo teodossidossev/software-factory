@@ -23,6 +23,10 @@ export const askRef = (ticket: string): string => `refs/factory/${ticket}-ask`;
 // The factory's value of commit.cleanup while a job is handed over: a commit made from the command
 // line keeps the # headings of the MR text.
 const CLEANUP = 'scissors';
+// The characters the factory may make the checkout's core.commentChar while a job is handed over,
+// in order of preference: an IDE that drops the lines starting with the comment character (# by
+// default) keeps the # headings of the MR text then.
+const COMMENT_CHARS = [';', '%', '|', '@'] as const;
 // Paths per Git call, so a long list never exceeds the argument limit.
 const BATCH = 200;
 // How long origin may take to say where the branch is.
@@ -173,11 +177,24 @@ async function localConfig(checkout: string, key: string): Promise<string | null
   return result.code === 0 ? result.stdout.toString('utf8').replace(/\n$/, '') : null;
 }
 
-// Puts commit.template and commit.cleanup back to what they were before the hand-over (unset when
-// they were), but only while they still hold the factory's values: a value the user set since stays.
-export async function restoreConfig(checkout: string, ticket: string, handover: Pick<Handover, 'template' | 'cleanup'>): Promise<void> {
+// The comment character for a commit message: the first of COMMENT_CHARS that starts none of its
+// lines (the title too), or undefined when each of them starts one.
+export function commentCharFor(message: string): string | undefined {
+  const lines = message.split('\n');
+  return COMMENT_CHARS.find((char) => !lines.some((line) => line.startsWith(char)));
+}
+
+// Puts commit.template, commit.cleanup and, when the record has comment_char, core.commentChar back
+// to what they were before the hand-over (unset when they were), but only while they still hold the
+// factory's values: a value the user set since stays. A record without comment_char (no character
+// was free, or an older factory's hand-over) leaves core.commentChar alone.
+export async function restoreConfig(checkout: string, ticket: string, handover: Pick<Handover, 'template' | 'cleanup' | 'comment_char'>): Promise<void> {
   const template = await commitMessagePath(checkout, ticket);
-  for (const [key, factory, remembered] of [['commit.template', template, handover.template], ['commit.cleanup', CLEANUP, handover.cleanup]] as const) {
+  const settings: [string, string, string | null][] = [['commit.template', template, handover.template], ['commit.cleanup', CLEANUP, handover.cleanup]];
+  if (handover.comment_char !== undefined) {
+    settings.push(['core.commentChar', handover.comment_char.set, handover.comment_char.previous]);
+  }
+  for (const [key, factory, remembered] of settings) {
     if ((await localConfig(checkout, key)) !== factory) {
       continue;
     }
@@ -282,14 +299,17 @@ export async function handOver(input: HandOverInput): Promise<HandedOver> {
   }
   // 3. The job's commit is saved before anything else.
   await gitOut(checkout, ['update-ref', savedRef(ticket), saved]);
-  // 4. What the checkout was on and the user's own untracked files, recorded before any change.
+  // 4. What the checkout was on, the user's own untracked files and the local settings the factory
+  // replaces (with the comment character it sets, when one is free), recorded before any change.
   const ref = await currentRef(checkout);
   const previous: Handover['previous'] = ref !== undefined && ref.startsWith('refs/heads/')
     ? { branch: ref.slice('refs/heads/'.length) }
     : { commit: await gitOut(checkout, ['rev-parse', 'HEAD']) };
+  const commentChar = commentCharFor(input.message);
   const handover: Handover = {
     branch, saved, base, previous, untracked: await untrackedFiles(checkout),
     template: await localConfig(checkout, 'commit.template'), cleanup: await localConfig(checkout, 'commit.cleanup'),
+    ...(commentChar === undefined ? {} : { comment_char: { previous: await localConfig(checkout, 'core.commentChar'), set: commentChar } }),
     at: input.at, checked_at: null, step: 'handing_over',
   };
   await input.record(handover);
@@ -325,12 +345,16 @@ export async function handOver(input: HandOverInput): Promise<HandedOver> {
       const files = (await nulOut(checkout, ['diff', '--name-only', '-z', '--no-renames', saved])).slice(0, 20);
       throw new FactoryError('handover_mismatch', `${ticket}: after the hand-over your checkout did not hold the job's commit ${short(saved)} (${files.join(', ')}); it was put back.`);
     }
-    // 10. The commit message, prefilled for the IDE and the command line.
+    // 10. The commit message, prefilled for the IDE and the command line; the comment character one
+    // that starts none of its lines, so neither drops a # heading.
     const messagePath = await commitMessagePath(checkout, ticket);
     await mkdir(dirname(messagePath), { recursive: true });
     await writeFile(messagePath, input.message);
     await gitOut(checkout, ['config', '--local', 'commit.template', messagePath]);
     await gitOut(checkout, ['config', '--local', 'commit.cleanup', CLEANUP]);
+    if (handover.comment_char !== undefined) {
+      await gitOut(checkout, ['config', '--local', 'core.commentChar', handover.comment_char.set]);
+    }
   } catch (error) {
     await undo(ticket, branch, reattach, async () => {
       await back();

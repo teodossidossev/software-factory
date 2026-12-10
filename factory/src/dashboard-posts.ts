@@ -105,9 +105,11 @@ const BODIES = {
   // The daily worklog (src/worklog.ts checks the values; a row's, of any type, as invalid_row naming the row and the
   // field): settings, a run, a day's rows (only their keys here), approve and dismiss.
   'worklog-settings': {
-    shape: '{"on"?: boolean, "command"?: string, "day_minutes"?: number, "site"?: string, "hook"?: string} with at least one key',
-    schema: z.strictObject({ on: z.boolean().optional(), command: z.string().optional(), day_minutes: z.number().optional(), site: z.string().optional(), hook: z.string().optional() })
-      .refine((body) => Object.keys(body).length > 0) },
+    shape: '{"on"?: boolean, "command"?: string, "day_minutes"?: number, "site"?: string, "hook"?: string, "jira_account_id"?: string} with at least one key',
+    schema: z.strictObject({
+      on: z.boolean().optional(), command: z.string().optional(), day_minutes: z.number().optional(), site: z.string().optional(), hook: z.string().optional(),
+      jira_account_id: z.string().optional(),
+    }).refine((body) => Object.keys(body).length > 0) },
   'worklog-run': { shape: '{"date"?: "YYYY-MM-DD"}', schema: z.strictObject({ date: z.string().optional() }) },
   'worklog-rows': {
     shape: '{"rows": [{"id"?: string, "issue": string, "minutes": number, "comment": string, "kind": "task" | "meeting", "deleted"?: boolean, "from_left_out"?: number}, ...]}',

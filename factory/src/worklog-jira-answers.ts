@@ -1,11 +1,14 @@
 // The pure rules of the worklog's writes to Jira (src/worklog-jira.ts): the rows to write and the
 // checks that fail an update, delete or move before the session, the values a write passes
 // (Jira's timeSpent and started of a row, the day's bounds for the read), the reading of the
-// tools' answers (the worklog a write created, Jira's messages, a read's worklog list without the
-// worklogs of 0 seconds, a comment as plain text), an answer's confirmation of an update or a
-// delete, the read's verdict on the worklog an update or a delete changes, the calls' shapes (a
-// delete's 0h edit among them), a delete's outcome (a delete row's, or a move's first call), and
-// the results of a delete row and of a move (its delete's outcome, then its add's result).
+// tools' answers (the worklog a write created, Jira's messages, a read's worklog list with each
+// worklog's author, those of 0 seconds included, a comment as plain text), whether the user owns a
+// worklog of the list (its author's accountId is exactly the configured jira_account_id; one
+// without a readable accountId is unreadable, neither owned nor absent), an answer's confirmation
+// of an update or a delete, the read's verdict on the worklog an update or a delete changes (only
+// an owned one is changed, or counts as already updated or deleted), the calls' shapes (a delete's
+// 0h edit among them), a delete's outcome (a delete row's, or a move's first call), and the results
+// of a delete row and of a move (its delete's outcome, then its add's result).
 import { dateOf, MAX_ROW_MINUTES } from './worklog-store.js';
 
 export const LIST_MAX_RESULTS = 100;
@@ -293,16 +296,38 @@ export function commentText(comment: unknown): string | undefined {
 export interface JiraWorklog {
   id: string;
   minute: number;
+  // 0 for a deleted worklog (Approve deletes by an edit to 0h, which Jira may keep).
   seconds: number;
   // Its comment as plain text; undefined when its form cannot be read.
   comment: string | undefined;
+  // Its author's accountId exactly as Jira gives it; undefined when missing, empty or not a string.
+  author: string | undefined;
 }
 
 export type WorklogList = { ok: true; worklogs: JiraWorklog[] } | { ok: false; problem: string };
 
-// The worklog list of a read's answer: every worklog with its id, started minute, seconds and
-// comment, but for a worklog of 0 seconds (deleted), left out once the list is known whole; a list
-// that shows more worklogs than it holds, or one the factory cannot read whole, is a problem.
+export const NOT_OWNED = 'the worklog belongs to someone else';
+export const OWNER_UNREADABLE = 'could not verify worklog ownership because Jira returned no readable author accountId';
+
+// Whether the user owns the worklog: its author's accountId is exactly the configured one.
+export const isOwned = (worklog: JiraWorklog, accountId: string): boolean => worklog.author !== undefined && worklog.author === accountId;
+
+// Why the factory does not change a worklog of the list: its author is someone else, or cannot be
+// read; undefined when the user owns it.
+function ownershipProblem(worklog: JiraWorklog, accountId: string): string | undefined {
+  if (isOwned(worklog, accountId)) {
+    return undefined;
+  }
+  return `worklog ${worklog.id} is not changed: ${worklog.author === undefined ? OWNER_UNREADABLE : NOT_OWNED}`;
+}
+
+const accountIdOf = (author: unknown): string | undefined =>
+  (isObject(author) && typeof author.accountId === 'string' && author.accountId !== '' ? author.accountId : undefined);
+
+// The worklog list of a read's answer: every worklog with its id, started minute, seconds (0 for a
+// deleted one, kept so its owner can be checked), comment and author; a list that shows more
+// worklogs than it holds, or one the factory cannot read whole, is a problem. An unreadable author
+// is no problem of the list: the worklog stays, unreadable, so it is never taken for absent.
 export function worklogListOf(answer: unknown): WorklogList {
   const objects = objectsOf(answer);
   const list = objects?.find((object) => Array.isArray(object.worklogs));
@@ -324,10 +349,10 @@ export function worklogListOf(answer: unknown): WorklogList {
     if (id === undefined || minute === undefined || typeof seconds !== 'number') {
       return { ok: false, problem: 'Jira\'s worklog list holds a worklog without a readable id, started or timeSpentSeconds' };
     }
-    worklogs.push({ id, minute, seconds, comment: commentText((entry as Record<string, unknown>).comment) });
+    const fields = entry as Record<string, unknown>;
+    worklogs.push({ id, minute, seconds, comment: commentText(fields.comment), author: accountIdOf(fields.author) });
   }
-  // A worklog of 0 seconds is a deleted one (Approve deletes by an edit to 0h, which Jira may keep).
-  return { ok: true, worklogs: worklogs.filter((worklog) => worklog.seconds !== 0) };
+  return { ok: true, worklogs };
 }
 
 // ---------- Updates ----------
@@ -340,16 +365,21 @@ export function confirmsWorklog(answer: unknown, worklogId: string): boolean {
 }
 
 // What the issue's read of the day shows for the worklog an update changes: a problem of the read
-// (no call), the worklog missing (no call), the worklog already with the row's time and comment
-// (done, no call), or the update needed.
-export type UpdateVerdict = { kind: 'problem'; reason: string } | { kind: 'missing'; reason: string } | { kind: 'done' } | { kind: 'needed' };
+// (no call), the worklog missing (not shown, or the user's at 0 seconds: no call), the worklog not
+// the user's (someone else's, or its author unreadable, also at 0 seconds: no call, and never
+// done), the worklog already with the row's time and comment (done, no call), or the update needed.
+export type UpdateVerdict = { kind: 'problem'; reason: string } | { kind: 'missing'; reason: string } | { kind: 'not_owned'; reason: string } | { kind: 'done' } | { kind: 'needed' };
 
-export function updateVerdict(list: WorklogList, update: { worklogId: string; minutes: number; comment: string }): UpdateVerdict {
+export function updateVerdict(list: WorklogList, update: { worklogId: string; minutes: number; comment: string }, accountId: string): UpdateVerdict {
   if (!list.ok) {
     return { kind: 'problem', reason: list.problem };
   }
   const worklog = list.worklogs.find((each) => each.id === update.worklogId);
-  if (worklog === undefined) {
+  const notOwned = worklog !== undefined ? ownershipProblem(worklog, accountId) : undefined;
+  if (notOwned !== undefined) {
+    return { kind: 'not_owned', reason: notOwned };
+  }
+  if (worklog === undefined || worklog.seconds === 0) {
     return { kind: 'missing', reason: `worklog ${update.worklogId} is not in Jira on this day: delete this row, or put the worklog back in Jira and approve again` };
   }
   return worklog.seconds === update.minutes * 60 && worklog.comment === update.comment ? { kind: 'done' } : { kind: 'needed' };
@@ -403,15 +433,24 @@ export function confirmsDelete(answer: unknown, worklogId: string): boolean {
 }
 
 // What the issue's read of the day shows for the worklog a delete edits to 0h: a problem of the
-// read (no call), the worklog gone (not shown, or at 0 seconds, which the list leaves out: done, no
-// call), or the delete needed.
-export type DeleteVerdict = { kind: 'problem'; reason: string } | { kind: 'gone' } | { kind: 'needed' };
+// read (no call), the worklog gone (not shown, or the user's at 0 seconds: done, no call), the
+// worklog not the user's (someone else's, or its author unreadable, also at 0 seconds: no call,
+// and never done), or the delete needed.
+export type DeleteVerdict = { kind: 'problem'; reason: string } | { kind: 'gone' } | { kind: 'not_owned'; reason: string } | { kind: 'needed' };
 
-export function deleteVerdict(list: WorklogList, worklogId: string): DeleteVerdict {
+export function deleteVerdict(list: WorklogList, worklogId: string, accountId: string): DeleteVerdict {
   if (!list.ok) {
     return { kind: 'problem', reason: list.problem };
   }
-  return list.worklogs.some((worklog) => worklog.id === worklogId) ? { kind: 'needed' } : { kind: 'gone' };
+  const worklog = list.worklogs.find((each) => each.id === worklogId);
+  if (worklog === undefined) {
+    return { kind: 'gone' };
+  }
+  const notOwned = ownershipProblem(worklog, accountId);
+  if (notOwned !== undefined) {
+    return { kind: 'not_owned', reason: notOwned };
+  }
+  return worklog.seconds === 0 ? { kind: 'gone' } : { kind: 'needed' };
 }
 
 // What one session did and saw for a row's delete (a delete row's call, or a move's first call).
@@ -424,8 +463,9 @@ export interface DeleteFacts {
   // Its recorded answer: whether it, or a read of the issue made after it, confirms the delete,
   // and Jira's message when it holds one.
   answer: { confirmed: boolean; message: string } | undefined;
-  // The issue's latest read in this session.
+  // The issue's latest read in this session, and the user's accountId its worklog must have.
   list: WorklogList | undefined;
+  accountId: string;
   // Why the edit was not sent: the hook's refusal, a read's problem, the session's failure or the
   // factory's refusal, the first of them; undefined without one.
   blocker: string | undefined;
@@ -437,9 +477,10 @@ export type DeleteOutcome = { done: true } | { done: false; reason: string; unco
 
 // A delete's outcome from the recorded answer and the read alone: a sent edit is done when its
 // answer or a read after it confirms it, else unconfirmed (Jira may hold it); an edit not sent is
-// done when the read shows the worklog gone, else failed with the read's problem or the blocker.
-// A failed delete not sent is unconfirmed only when it was so before and the read does not show
-// the worklog still there with more than 0 seconds.
+// done when the read shows the worklog gone, else failed with the read's problem, the worklog not
+// being the user's (also when the session never tried the edit) or the blocker. A failed delete
+// not sent is unconfirmed only when it was so before and the read does not show the user's
+// worklog still there with more than 0 seconds.
 export function deleteOutcome(facts: DeleteFacts): DeleteOutcome {
   const { worklogId, issue, answer } = facts;
   if (facts.sent) {
@@ -452,11 +493,11 @@ export function deleteOutcome(facts: DeleteFacts): DeleteOutcome {
       reason: `unconfirmed: the delete was sent, but ${detail}. Approve again: the retry reads Jira first. If Jira refuses the 0h edit again, delete worklog ${worklogId} of ${issue} in Jira by hand, then approve again.`,
     };
   }
-  const verdict = facts.list !== undefined ? deleteVerdict(facts.list, worklogId) : undefined;
+  const verdict = facts.list !== undefined ? deleteVerdict(facts.list, worklogId, facts.accountId) : undefined;
   if (verdict?.kind === 'gone') {
     return { done: true };
   }
-  const reason = verdict?.kind === 'problem' ? verdict.reason : facts.blocker ?? 'not deleted: the session ended without a delete of it that passed the checks';
+  const reason = verdict?.kind === 'problem' || verdict?.kind === 'not_owned' ? verdict.reason : facts.blocker ?? 'not deleted: the session ended without a delete of it that passed the checks';
   return { done: false, reason, unconfirmed: facts.unconfirmedBefore && verdict?.kind !== 'needed' };
 }
 

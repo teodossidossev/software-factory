@@ -15,7 +15,7 @@ import { isAbsolute } from 'node:path';
 import type { Answer, Command, Result } from './commands.js';
 import { FactoryError } from './errors.js';
 import {
-  configDir as defaultConfigDir, ISSUE_SITE_PATTERN, JIRA_SITE_MESSAGE, loadRegistry, type Registry, saveRegistry, WORKLOG_DAY_MINUTES, type WorklogSettings, worklogSettings,
+  configDir as defaultConfigDir, ISSUE_SITE_PATTERN, JIRA_ACCOUNT_ID_MESSAGE, JIRA_SITE_MESSAGE, loadRegistry, type Registry, saveRegistry, WORKLOG_DAY_MINUTES, type WorklogSettings, worklogSettings,
 } from './registry.js';
 import { type RowResult, type WorklogSession, type WriteResult, type WriteRow, writeWorklogs } from './worklog-jira.js';
 import { type RunOutcome, runProposal } from './worklog-run.js';
@@ -75,6 +75,7 @@ export interface SettingsInput {
   day_minutes?: number | undefined;
   site?: string | undefined;
   hook?: string | undefined;
+  jira_account_id?: string | undefined;
 }
 
 const summary = (day: Day): DaySummary => ({
@@ -341,7 +342,8 @@ export class Worklog {
 
   // POST api/worklog/<date>/approve and sf worklog approve, on a pending or partly_logged day (a
   // retry writes the rows still to write). With a row to write (an add, update, delete or move),
-  // the settings' site and hook are needed (worklog_jira_unset); the day becomes logging in the
+  // the settings' site, hook and jira_account_id are needed (worklog_jira_unset, checked before
+  // the day changes or a session starts); the day becomes logging in the
   // same step of the store's queue that checks it, the rows are written (src/worklog-jira.ts), and
   // the day ends logged or partly_logged with each row's result. A day with no row to write closes
   // at once, logged. Answers with the day, whatever the writes' outcome.
@@ -358,14 +360,14 @@ export class Worklog {
         await this.store.writeDay(closed);
         return { day: closed, writes, write: undefined };
       }
-      if (settings.site === null || settings.hook === null) {
-        throw new FactoryError('worklog_jira_unset', `Approve writes ${writes.length} worklog${writes.length === 1 ? '' : 's'} to Jira and needs the worklog settings "site" (the Jira site's host) and "hook" (the absolute path of your allowlist hook); set both first.`);
+      if (settings.site === null || settings.hook === null || settings.jira_account_id === null) {
+        throw new FactoryError('worklog_jira_unset', `Approve writes ${writes.length} worklog${writes.length === 1 ? '' : 's'} to Jira and needs the worklog settings "site" (the Jira site's host), "hook" (the absolute path of your allowlist hook) and "jira_account_id" (your Jira accountId). Set all three first.`);
       }
       const logging: Day = { ...day, state: 'logging', updated_at: this.#now().toISOString() };
       await this.store.writeDay(logging);
       this.#writing.set(date, stop);
       const held = day.rows.flatMap((row) => (row.jira !== null ? [row.jira.worklog_id] : []));
-      return { day: logging, writes, write: { held, site: settings.site, hook: settings.hook } };
+      return { day: logging, writes, write: { held, site: settings.site, hook: settings.hook, accountId: settings.jira_account_id } };
     });
     this.#changed();
     if (claimed.write === undefined) {
@@ -443,8 +445,8 @@ export class Worklog {
 
   // POST api/worklog/settings: the keys given change workspaces.json's worklog block, under the
   // Execution's lock. command and hook only from this machine (command_local_only on the remote
-  // port); site from anywhere; turning it on needs the command to be an executable file
-  // (worklog_command_missing).
+  // port); site and jira_account_id (a non-empty string, kept exactly) from anywhere; turning it
+  // on needs the command to be an executable file (worklog_command_missing).
   async saveSettings(input: SettingsInput, remote = false): Promise<WorklogSettingsView> {
     if (remote && (input.command !== undefined || input.hook !== undefined)) {
       throw new FactoryError('command_local_only', `The ${input.command !== undefined ? 'command' : 'hook'} can only be set on this machine's dashboard, not from another device.`);
@@ -456,6 +458,9 @@ export class Worklog {
     }
     if (input.site !== undefined && !ISSUE_SITE_PATTERN.test(input.site)) {
       throw new FactoryError('invalid_worklog_settings', `The site ${JIRA_SITE_MESSAGE}.`);
+    }
+    if (input.jira_account_id === '') {
+      throw new FactoryError('invalid_worklog_settings', `The jira_account_id ${JIRA_ACCOUNT_ID_MESSAGE}.`);
     }
     const minutes = input.day_minutes;
     if (minutes !== undefined && (!Number.isInteger(minutes) || minutes < WORKLOG_DAY_MINUTES.min || minutes > WORKLOG_DAY_MINUTES.max)) {
@@ -470,6 +475,7 @@ export class Worklog {
         ...(minutes !== undefined ? { day_minutes: minutes } : {}),
         ...(input.site !== undefined ? { site: input.site } : {}),
         ...(input.hook !== undefined ? { hook: input.hook } : {}),
+        ...(input.jira_account_id !== undefined ? { jira_account_id: input.jira_account_id } : {}),
       };
       const settings = worklogSettings(registry);
       const problem = await commandProblem(settings.command);

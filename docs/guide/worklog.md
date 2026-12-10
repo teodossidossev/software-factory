@@ -268,9 +268,13 @@ Approve writes every row that is not in Jira yet (its action is `add`) as a new 
 ticket, updates every row already in Jira whose time or comment changed (its action is
 `update`), deletes the worklog of every row already in Jira that you deleted (`delete`), moves
 the worklog of every row already in Jira that you moved to another ticket (`move`), and answers
-once the writes end. The factory holds no Jira token: it runs one short Claude Code session with
-your Atlassian MCP server alone (the server named `atlassian`, signed in with `/mcp`), no other
-tool and none of your settings, and that session may only:
+once the writes end. It updates, deletes or moves only your own worklogs: a worklog whose author
+is not your `jira_account_id` (below), or whose author Jira does not show, is never changed, and
+its row ends failed with `the worklog belongs to someone else` or `could not verify worklog
+ownership because Jira returned no readable author accountId`. The factory holds no Jira token:
+it runs one short Claude Code session with your Atlassian MCP server alone (the server named
+`atlassian`, signed in with `/mcp`), no other tool and none of your settings, and that session
+may only:
 
 1. read each ticket's worklogs of that day (`listJiraIssueWorklogs`, at most 100),
 2. add each row once (`addOrEditJiraIssueWorklog` without a `worklogId`), with exactly the row's
@@ -295,21 +299,26 @@ Jira's answers:
 
 - **written**: the row is now in Jira, with the new worklog's id.
 - **updated**: the worklog in Jira now has the row's time and comment. An update whose worklog
-  is no longer in Jira that day fails and sends nothing; one that Jira already matches sends
-  nothing and counts as updated.
+  is no longer in Jira that day fails and sends nothing; one that is yours and that Jira already
+  matches sends nothing and counts as updated. One that is not yours fails and sends nothing, even
+  when Jira already matches it.
 - **deleted**: the deleted row's worklog is gone, and the row leaves the day. Jira may keep a
-  deleted worklog at 0h or remove it; the factory counts a worklog of 0 seconds as deleted (it is
-  never a duplicate, and never updated), so either way one approve removes the row. A delete whose
-  worklog is already gone sends nothing. If Jira refuses the 0h edit, the row ends failed
-  `unconfirmed` with Jira's message: approve again, and if Jira refuses again, delete the worklog
-  in Jira by hand and approve once more; the retry reads Jira first and removes the row.
+  deleted worklog at 0h or remove it; the factory counts a worklog of yours at 0 seconds as
+  deleted (it is never a duplicate, and never updated), so either way one approve removes the row.
+  A delete whose worklog is already gone sends nothing. A delete or a move whose worklog is not
+  yours (also at 0 seconds) fails and sends nothing, a move's add included. If Jira refuses the
+  0h edit, the row ends failed `unconfirmed` with Jira's message: approve again, and if Jira
+  refuses again, delete the worklog in Jira by hand and approve once more; the retry reads Jira
+  first and removes the row.
 - A moved row ends **written** (or already in Jira) on its new ticket once its old worklog is
   deleted and its add is done. When the old worklog is gone but the add failed, the row stays as
   a row to add on its new ticket, with the add's reason. When the old worklog could not be
   deleted, nothing is added, and the row stays to move with the delete's reason.
-- **already in Jira**: the ticket already has a worklog that starts at the same minute with the
-  same time; it is not written again, and the row takes that worklog's id and the comment Jira has
-  for it, with any secret in it (a key or a token) replaced by `[redacted]`. When that comment
+- **already in Jira**: the ticket already has a worklog of yours that starts at the same minute
+  with the same time; it is not written again (a colleague's worklog, or one whose author Jira
+  does not show, never counts, so on a shared meetings ticket your row is still written), and
+  the row takes that worklog's id and the comment Jira has for it, with any secret in it (a key
+  or a token) replaced by `[redacted]`. When that comment
   differs from the row's, the row stays to update, and the next approve writes the row's comment
   over Jira's. When the factory
   cannot read that comment, or it differs from the row's only by the secret, the row ends failed.
@@ -340,14 +349,19 @@ them, `sf worklog show <date>` lists each row's result and reason.
 
 A day with no row to write closes without a session.
 
-Approve needs two settings when the day has a row to write; without them it is refused with
-`worklog_jira_unset`. Set them in the `worklog` block of `workspaces.json`, or through
-`POST api/worklog/settings`:
+Approve needs three settings when the day has a row to write; without any of them it is refused
+with `worklog_jira_unset` before the day changes or a session starts. Set them in the `worklog`
+block of `workspaces.json`, or through `POST api/worklog/settings`:
 
 | Key | Meaning | Default | Allowed values | Example |
 | --- | --- | --- | --- | --- |
 | `site` | Your Jira site's host, passed as the `cloudId` of every call | none: Approve cannot write | a lower-case host name | `"site": "example.atlassian.net"` |
 | `hook` | Your guard hook, run before every call of the session as Claude Code runs a `PreToolUse` command hook | none: Approve cannot write | the absolute path of an executable file; settable only from this machine's dashboard, not from another device (`command_local_only`) | `"hook": "/home/user/.claude/hooks/jira-worklog-hook.py"` |
+| `jira_account_id` | Your Jira accountId: Approve takes as already in Jira, updates, deletes and moves only the worklogs whose author has exactly this id | none: Approve cannot write | a non-empty string, kept exactly as Jira gives it (a colon included) | `"jira_account_id": "712020:0f1e2d3c-4b5a-6789-abcd-ef0123456789"` |
+
+To find your `jira_account_id`, open your own profile in Jira and copy the full id after
+`/jira/people/` in its address. You can also read `accountId` from an authenticated
+`GET /rest/api/3/myself` on your site.
 
 The [guard hook](#the-guard-hook-for-worklog-writes) above is made for `hook`: it accepts exactly
 the writes Approve makes and lets the reads pass.

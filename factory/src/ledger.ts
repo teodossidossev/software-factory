@@ -391,7 +391,13 @@ export function stopMessage(lead: string, facts: string[], tail: string, noun = 
 }
 
 // The stop's one question with three answers.
-const QUESTION = 'Accept and prepare the MR (when Claude\'s review of the iteration is clean; the open findings go unapplied), continue (sf settle the entries or sf say), or back to planning (abort, keeping the branch)?';
+const QUESTION = 'Accept and prepare the MR (when Claude\'s review of the iteration is clean; the open findings are recorded as accepted risks for the rest of the job), continue (sf settle the entries or sf say), or back to planning (abort, keeping the branch)?';
+
+// Whether an entry and an item say the same: the same path and problem text, spacing and the
+// problem's case aside.
+export function sameText(entry: { path: string; problem: string }, item: { path: string; problem: string }): boolean {
+  return oneLine(entry.path) === oneLine(item.path) && oneLine(entry.problem).toLowerCase() === oneLine(item.problem).toLowerCase();
+}
 
 // Applies the ledger to a reviewer's verdict, in this order: an item that reopens an
 // accepted_risk entry is dropped (the user decided); one that reopens a contested entry is a
@@ -406,12 +412,12 @@ export function applyVerdict(input: VerdictInput): Applied {
   const known = new Map(input.ledger.map((entry) => [entry.id, entry]));
   const ledger = input.ledger.map((entry) => ({ ...entry }));
   const byId = new Map(ledger.map((entry) => [entry.id, entry]));
-  // The entry an item reopens: by its reopens id, or, for a risk the user accepted, by the same path
-  // and problem text (a reviewer that raises it again without naming it).
-  const sameText = (candidate: LedgerEntry, item: ReviewItem): boolean => oneLine(candidate.path) === oneLine(item.path) && oneLine(candidate.problem).toLowerCase() === oneLine(item.problem).toLowerCase();
+  // The entry an item reopens: by its reopens id when that names an accepted risk; else a risk the
+  // user accepted with the same path and problem text (a reviewer that raises it again without its
+  // id, or naming another entry such as its cause); else the entry its reopens id names.
   const target = (item: ReviewItem): LedgerEntry | undefined => {
     const named = item.reopens !== undefined && item.reopens.trim() !== '' ? byId.get(item.reopens.trim()) : undefined;
-    return named ?? ledger.find((candidate) => candidate.status === 'accepted_risk' && sameText(candidate, item));
+    return named?.status === 'accepted_risk' ? named : ledger.find((candidate) => candidate.status === 'accepted_risk' && sameText(candidate, item)) ?? named;
   };
   const name = reviewerName(input.reviewer);
   // The factory's own items (undeclared sensitive paths and paths outside the Task's scope not
@@ -688,10 +694,13 @@ export function notFixed(ledger: LedgerEntry[]): LedgerEntry[] {
 
 const STATUS_WORDS: Partial<Record<LedgerStatus, string>> = { accepted_risk: 'accepted risk', contested: 'contested', left: 'left' };
 
-// One line of the Merge request screen's notes' `### Review findings not fixed`.
+// One line of the Merge request screen's notes' `### Review findings not fixed`: after the finding,
+// an accepted risk's settlement note, then the entry's response and evidence when it has them (a
+// contest the user or an Accept settled keeps both).
 export function notFixedLine(entry: LedgerEntry): string {
-  const why = entry.status === 'accepted_risk' ? oneLine(entry.settled?.note ?? '') : oneLine(entry.response);
-  const evidence = entry.status === 'contested' && entry.evidence !== '' ? ` Evidence: ${entry.evidence}.` : '';
+  const note = entry.status === 'accepted_risk' ? oneLine(entry.settled?.note ?? '') : '';
+  const why = [note, oneLine(entry.response)].filter((text) => text !== '').join(' ');
+  const evidence = entry.evidence !== '' ? ` Evidence: ${entry.evidence}.` : '';
   return `- ${entry.id} [${entry.severity}, ${STATUS_WORDS[entry.status] ?? entry.status}] \`${oneLine(entry.path)}\`: ${oneLine(entry.problem)}${why !== '' ? ` — ${why}` : ''}${evidence}`;
 }
 

@@ -14,7 +14,8 @@ import { changedLines } from '../gate-level.js';
 import { codexHome, type CodexRunSettings, codexRunSettings, findBwrap, GATE_REVIEWER, type GateOutcome, gatePrompt, noTokens, redactedGateOutcome, runGate } from '../gate.js';
 import { jobUserMessages } from '../job-stream.js';
 import { claudeReviews, type FileChange, type GateOverride, type GateRecord, type IterationMeta, type Job, type JobState, now, type PauseStep, type ReviewRecord, type SimplifyRecord } from '../jobs.js';
-import { entryItem, isSimplification, SIMPLIFIER, type Decision, DECISIONS, LEDGER_ID, type LedgerEntry, FACTORY_PROBLEMS, ruleItems, settle, unappliedEntries, unsettled } from '../ledger.js';
+import { acceptFindings } from '../accepted-findings.js';
+import { entryItem, isSimplification, SIMPLIFIER, type Decision, DECISIONS, LEDGER_ID, type LedgerEntry, type LedgerStop, FACTORY_PROBLEMS, ruleItems, settle, unsettled } from '../ledger.js';
 import { fileSections, filesOfTree, treeDiff } from '../patch.js';
 import { Redactor } from '../redact.js';
 import { checkedMeta, type DeltaReads, deltaMaterial, dropOutside, judgedChange, roundGateDecision, withClean, withinDelta, withoutEmptyReasons } from '../review-delta.js';
@@ -61,7 +62,7 @@ export interface ReviewsControl {
 }
 
 export interface ReviewsMr {
-  prepareMr(job: Job, sensitive: string[], options?: { onAccepted?: () => Promise<void>; retry?: boolean; note?: import('../decision-records.js').DecisionNote }): Promise<{ state: JobState; iteration: number; branch: string }>;
+  prepareMr(job: Job, sensitive: string[], options?: { beforeGuard?: () => Promise<void>; onAccepted?: () => Promise<void>; retry?: boolean; note?: import('../decision-records.js').DecisionNote }): Promise<{ state: JobState; iteration: number; branch: string }>;
 }
 
 export interface ReviewsStatus {
@@ -262,8 +263,9 @@ export class ReviewsPart {
   // preparation with the accepted paths. With the Claude review on, its last iteration needs a
   // clean Claude review, except at the Fix round limit (whatever the last verdict), and the
   // paths are the review's accepted_sensitive; with it off no clean review is needed, and
-  // the paths are the last gate.json's. The override is recorded first: gate-override.json with what
-  // goes unapplied (the Codex items, the gate's error, or the ledger's open findings) and a
+  // the paths are the last gate.json's. Over a ledger stop the findings it covers become accepted risks for the rest of the job,
+  // written before the guard (#ledgerUnapplied). The override is recorded when MR preparation starts: gate-override.json with what
+  // goes unapplied (the Codex items, the gate's error, or the ledger's findings) and a
   // gate_overridden event; the Merge request screen lists it under the MR text (src/mr-notes.ts).
   acceptGate(workspaceName: string, ticket: string): Promise<{ state: JobState; iteration: number; branch: string }> {
     return this.#peers.control.request(workspaceName, ticket, { kind: 'accept' }) as Promise<{ state: JobState; iteration: number; branch: string }>;
@@ -280,22 +282,19 @@ export class ReviewsPart {
   }
 
   // What an Accept over a ledger stop (review_churn, review_disputed) or the Fix round limit
-  // (iteration_limit) goes without: the ledger's open findings with their ids, and, after a
-  // ledger stop, the items of the iteration's gate that neither reopen one of them nor were dropped.
-  // At the limit the ledger's open entries alone: the refused Fix wrote its items there as
-  // open; the fixes the user decided and the disputed contests are not taken.
-  async #ledgerUnapplied(job: Job, gate: GateRecord | undefined, code: string): Promise<Array<ReviewItem & { id?: string }>> {
+  // (iteration_limit) goes without. After a ledger stop, the ledger with the findings the Accept
+  // settles as accepted risks (src/accepted-findings.ts: the open entries, the disputed contests and
+  // the iteration's gate items not dropped) is written, and the override lists them with the fixes
+  // the user decided and the gate's nits. At the limit the ledger's open entries alone: the refused
+  // Fix wrote its items there as open; the fixes the user decided and the disputed contests are not taken.
+  async #ledgerUnapplied(job: Job, gate: GateRecord | undefined, code: string, at: string): Promise<Array<ReviewItem & { id?: string }>> {
     const ledger = await this.#store.jobs.readLedger(job.workspace, job.ticket);
     if (code === 'iteration_limit') {
       return ledger.filter((entry) => entry.status === 'open').map((entry) => ({ id: entry.id, ...entryItem(entry) }));
     }
-    const open = unappliedEntries(ledger);
-    const ids = new Set(open.map((entry) => entry.id));
-    const accepted = new Set(ledger.filter((entry) => entry.status === 'accepted_risk').map((entry) => entry.id));
-    const rest = gate !== undefined && 'verdict' in gate
-      ? gate.items.filter((item) => !ids.has(item.reopens ?? '') && !accepted.has(item.reopens ?? ''))
-      : [];
-    return [...open, ...rest];
+    const accepted = acceptFindings({ ledger, code: code as LedgerStop, iteration: job.iteration, gateItems: gate !== undefined && 'verdict' in gate ? withoutDropped(gate).items : [], at });
+    await this.#store.jobs.writeLedger(job.workspace, job.ticket, accepted.ledger);
+    return accepted.unapplied;
   }
 
   // The override in the runner.
@@ -344,11 +343,13 @@ export class ReviewsPart {
           });
         } });
       }
-      const unapplied = LEDGER_ACCEPT_CODES.includes(code) || code === 'iteration_limit'
-        ? await this.#ledgerUnapplied(job, gate, code)
-        : gate === undefined ? [] : 'verdict' in gate ? gate.items : gate.error;
-      const override: GateOverride = { at: now(), code, unapplied };
-      return this.#peers.mr.prepareMr(job, accepted, { onAccepted: async () => {
+      const at = now();
+      const override: GateOverride = { at, code, unapplied: code === 'iteration_limit' ? await this.#ledgerUnapplied(job, gate, code, at) : gate === undefined ? [] : 'verdict' in gate ? gate.items : gate.error };
+      // A ledger stop's Accept is final once the marked paths are checked, before the guard and the branch and target checks.
+      const beforeGuard = LEDGER_ACCEPT_CODES.includes(code) ? async (): Promise<void> => {
+        override.unapplied = await this.#ledgerUnapplied(job, gate, code, at);
+      } : undefined;
+      return this.#peers.mr.prepareMr(job, accepted, { beforeGuard, onAccepted: async () => {
         await this.#store.jobs.writeGateOverride(workspaceName, ticket, job.iteration, override);
         await this.#store.jobs.appendEvent(workspaceName, ticket, {
           ts: override.at, iteration: job.iteration, type: 'gate_overridden', code: override.code,

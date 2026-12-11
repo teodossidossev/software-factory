@@ -9,6 +9,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as z from 'zod/v4';
+import { acceptedBy } from './accepted-findings.js';
 import { writeFileAtomic } from './atomic.js';
 import { MAX_MODEL_INPUT_CHARS } from './digest.js';
 import { digestSessionOptions } from './digest-run.js';
@@ -122,15 +123,20 @@ export async function currentExplanation(jobs: JobStore, job: Job): Promise<Expl
 
 // The ledger entries a ledger stop is about (the stop panel's, dashboard.ts stopOf): the unsettled
 // ones (escalated, review_disputed), the open ones (review_churn), the open blocker and major ones
-// (iteration_limit: what an Accept leaves unapplied); null for any other stop.
-export function ledgerStopEntries(code: string, ledger: LedgerEntry[]): LedgerEntry[] | null {
+// (iteration_limit: what an Accept leaves unapplied); null for any other stop. With the job's
+// iteration, a review_disputed or review_churn stop also lists, in ledger order, the entries an
+// Accept over it in that iteration settled (acceptedBy): an Accept whose MR preparation then failed
+// before the job moved on leaves the stop in place.
+export function ledgerStopEntries(code: string, ledger: LedgerEntry[], iteration?: number): LedgerEntry[] | null {
+  const settledHere = (entry: LedgerEntry): boolean => iteration !== undefined && acceptedBy(entry, code, iteration);
   if (code === 'escalated' || code === 'review_disputed') {
-    return unsettled(ledger);
+    const waiting = new Set(unsettled(ledger));
+    return ledger.filter((entry) => waiting.has(entry) || settledHere(entry));
   }
   if (code === 'iteration_limit') {
     return ledger.filter((entry) => entry.status === 'open' && entry.severity !== 'nit');
   }
-  return code === 'review_churn' ? ledger.filter((entry) => entry.status === 'open') : null;
+  return code === 'review_churn' ? ledger.filter((entry) => entry.status === 'open' || settledHere(entry)) : null;
 }
 
 export interface StopAnswer {
@@ -168,7 +174,7 @@ export function stopAnswers(job: Job, facts: StopFacts, now = new Date()): StopA
 export interface ExplainInput {
   task: { title: string; goal: string };
   stop: { code: string; message: string };
-  entries: Array<{ id: string; severity: string; path: string; problem: string; expected: string; response: string; dispute: { reviewer: string; reason: string } | null }>;
+  entries: Array<{ id: string; severity: string; status: string; path: string; problem: string; expected: string; response: string; dispute: { reviewer: string; reason: string } | null }>;
   report: { done: string; open_questions: string };
   your_messages: Array<{ iteration: number; at: string | null; text: string }>;
   answers: StopAnswer[];
@@ -234,8 +240,8 @@ export async function explainInput(jobs: JobStore, job: Job, now = new Date()): 
   return {
     task: taskGoal(await jobs.readTaskCopy(job.workspace, job.ticket)),
     stop: { code, message: job.error?.message ?? '' },
-    entries: (ledgerStopEntries(code, ledger) ?? []).map((entry) => ({
-      id: entry.id, severity: entry.severity, path: entry.path, problem: entry.problem, expected: entry.expected, response: entry.response,
+    entries: (ledgerStopEntries(code, ledger, job.iteration) ?? []).map((entry) => ({
+      id: entry.id, severity: entry.severity, status: entry.status, path: entry.path, problem: entry.problem, expected: entry.expected, response: entry.response,
       dispute: entry.dispute === null ? null : { reviewer: entry.dispute.reviewer, reason: entry.dispute.reason },
     })),
     report: reportSections(report),

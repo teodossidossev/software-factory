@@ -286,3 +286,25 @@ fix sent with `sf say` to a handed-over job took a 20-minute turn, then a Claude
 Codex gate over the whole 29-file change: over an hour, like a new ticket.
 
 The rest of this ADR stands.
+
+## Amendment 2026-12-11 (SF-360): Accept settles ledger findings
+
+What changes: an Accept over a ledger stop (`review_churn`, `review_disputed`) settles the findings
+it covers as accepted risks for the rest of the job: the ledger's open entries, the disputed
+contests and the blocker and major items of the iteration's gate become `accepted_risk` entries,
+with the note `Accepted over <stop code> in iteration N.`; a gate item without an id gets one. The
+settlement is written once the marked paths are checked, before the guard and the branch and target
+checks, so a Guard fix, a busy branch or a failed target leaves it in place, and an Accept retried
+after such a failure reuses the same ids. The reviewers see the accepted entries among the settled
+findings and are told to give their id in `reopens` when they report the same defect again; a
+repeat by id or in the same words is dropped, as for a risk the user accepted with `sf settle`.
+The Merge request screen lists the accepted entries under `### Review findings not fixed`. For
+ledger stops this supersedes the clause "the open findings are recorded as not applied"; fixes the
+user decided stay pending, and the gate's nits stay unapplied.
+
+Why: the coordinator's decision under the user's standing delegation for factory tuning: one Accept
+per finding is enough. An Accept that recorded the findings only as not applied lost them at the
+next round: a Guard fix after the Accept ran the reviews again, a reviewer raised an accepted
+finding again in other words, and the job stopped over it a second time.
+
+The rest of this ADR stands.

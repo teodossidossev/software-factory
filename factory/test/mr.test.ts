@@ -5,13 +5,15 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmod, type FileHandle, mkdir, mkdtemp, open, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, type FileHandle, mkdir, mkdtemp, open, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { sandboxSettings } from '../src/config.js';
+import { worktreeTree } from '../src/guard.js';
 import { commitAndRebase, commitPaths, continueRebase, filesWithMarkers, gitFailure, mergeRequestLink, mrMessage, mrProblems, mrTextProblem, pushBranch, pushProtection, rebaseInProgress, refuseGuardedLfs, submodulePaths, withChecks } from '../src/mr.js';
+import { buildPatch } from '../src/patch.js';
 import { conflictPrompt, FACTORY_PROMPT_RULES, handbookSection, mrPrompt } from '../src/prompts.js';
 import { COMMIT_TYPES, commitHeader, DENIED_TOOLS, headerProblem, MR_READER_RULE, MR_TESTING_RULE, processProblem, testingProblem } from '../src/rules.js';
 
@@ -231,6 +233,46 @@ test('mrMessage splits the MR text into a title and the whole body, normalised',
   assert.deepEqual(mrMessage(text), { title: 'feat(T-1): Change', body: '## What\nTwo spaces\n\n# Not a comment' });
   assert.deepEqual(mrMessage('feat(T-1): Change'), { title: 'feat(T-1): Change', body: '' });
   assert.deepEqual(mrMessage('feat(T-1): Change\n\n \n'), { title: 'feat(T-1): Change', body: '' });
+});
+
+test('the dependency link: with the repository\'s /factory/node_modules rule an untracked symlink there stays out of the Patch, the reviewed tree and the commit; a new source file and an intentional symlink are committed', async () => {
+  const rule = (await readFile(fileURLToPath(new URL('../../../.gitignore', import.meta.url)), 'utf8')).split('\n').find((line) => line.includes('factory/node_modules'));
+  assert.equal(rule, '/factory/node_modules');
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'sf-deps-link-')));
+  try {
+    const repo = join(dir, 'repo');
+    const sh = (...args: string[]): string => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+    execFileSync('git', ['init', '-q', '-b', 'main', repo]);
+    for (const [key, value] of [['user.name', 't'], ['user.email', 't@example.invalid'], ['commit.gpgsign', 'false']]) {
+      sh('config', key!, value!);
+    }
+    await writeFile(join(repo, '.gitignore'), `${rule}\n`);
+    await writeFile(join(repo, 'README.md'), 'hello\n');
+    sh('add', '.');
+    sh('commit', '-q', '-m', 'base');
+    const base = sh('rev-parse', 'HEAD');
+    // The change: a new source file and an intentional symlink.
+    await mkdir(join(repo, 'factory', 'src'), { recursive: true });
+    await mkdir(join(repo, 'docs'));
+    await writeFile(join(repo, 'factory', 'src', 'new.ts'), 'export const one = 1;\n');
+    await symlink('../README.md', join(repo, 'docs', 'link'));
+    const reviewedTree = await worktreeTree(repo, base);
+    // Then the link to the dependencies, as MR preparation made it: untracked and ignored.
+    await mkdir(join(dir, 'deps'));
+    await symlink(join(dir, 'deps'), join(repo, 'factory', 'node_modules'));
+    assert.equal(sh('check-ignore', 'factory/node_modules'), 'factory/node_modules');
+    assert.equal(sh('status', '--porcelain', '--untracked-files=all'), '?? docs/link\n?? factory/src/new.ts');
+    const patch = await buildPatch(repo, base);
+    assert.deepEqual(patch.files.map((file) => file.path), ['docs/link', 'factory/src/new.ts']);
+    assert.ok(!patch.patch.toString('utf8').includes('node_modules'));
+    assert.equal(await worktreeTree(repo, base), reviewedTree);
+    assert.deepEqual(await commitAndRebase(repo, { baseCommit: base, targetCommit: base, mrText: VALID_MR_TEXT, reviewedTree }), { kind: 'ready' });
+    assert.equal(sh('show', '--name-only', '--format=', 'HEAD'), 'docs/link\nfactory/src/new.ts');
+    assert.match(sh('ls-tree', 'HEAD', 'docs/link'), /^120000 blob [0-9a-f]+\tdocs\/link$/);
+    assert.equal(sh('ls-tree', '-r', '--name-only', 'HEAD').split('\n').some((path) => path.startsWith('factory/node_modules')), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test('commitAndRebase makes one commit of the Patch paths without the submodule pointer; filesWithMarkers finds conflict markers', async () => {

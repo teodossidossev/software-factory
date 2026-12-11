@@ -1,77 +1,90 @@
 # Software Factory
 
-A local tool that takes a planned ticket through Claude Code without you having to watch it. You
-plan the ticket into a Task file (with ChatGPT, with Claude Code, on the dashboard or by hand);
-the factory runs Claude Code headless in a Git worktree of its own, has every iteration reviewed (by
-default by the Codex CLI alone; on a ticket that says `review: claude`, by a fresh Claude session
-and, when the gate level runs it, the Codex CLI, in the same round; with the gate off, by the
-Claude session alone), turns the findings into fix rounds by itself, and when the reviews are
-clean writes the merge request text and makes one commit. You get the result in your own
-checkout, or push it and open the merge request from the dashboard.
+Software Factory is a local tool for one developer working in their own Git repositories.
+You put the plan for a ticket in a Markdown Task file. The factory runs a coding agent, reviews
+its changes, and sends review findings back for fixes. It prepares the merge request text
+and hands the reviewed change over to your own checkout so you can inspect it before pushing.
 
-It runs on your machine, for one person: `sf serve` serves the planning tools (MCP, port 8787, behind a token: `sf mcp-url`),
-the dashboard (port 8788) and the run queue, and each job runs in a process of its own.
+## Why it works this way
+
+- **You make the decisions.** You plan the work and review the result. If the job needs a
+  decision, it stops for you. You can ask for more changes or approve the push.
+- **Review happens in separate sessions.** The Claude review and the Codex gate are independent,
+  read-only reviewers from different vendors. The Codex gate reviews alone by default. You can
+  request the Claude review with `review: claude`. When both run, the factory combines their
+  findings into one fix round. If the gate is off, the Claude review runs on its own.
+- **The factory runs the checks itself.** After a clean review, it runs the workspace's test
+  command and then its end-to-end command, when configured. Failures can send the job back for
+  fixes. The check results go into the merge request text.
+- **Each job gets its own Git worktree.** The coding agent works in a sandbox there. The factory
+  handles Git operations such as committing and pushing outside the sandbox.
+
+## How a job flows
+
+1. **Task file.** Describe the goal, the scope, and what the reviewers should check.
+2. **Task check.** When a check is needed, a read-only session flags gaps, contradictions, and
+   decisions left open in the plan.
+3. **Implement.** Start the job. The agent makes the change in the job's worktree.
+4. **Review.** The reviewers check the change against the Task file and the repository's rules.
+5. **Fix rounds.** The factory adds blocker and major findings to the Task file. The agent
+   works through them and the change goes back to review.
+6. **Tests and end-to-end checks.** The factory runs the configured commands before marking
+   the job ready.
+7. **Merge request text.** The agent writes the title and description. The factory prepares
+   one commit and rebases it onto the target branch.
+8. **Hand-over.** By default, the factory checks out the job's branch in your checkout with
+   uncommitted changes and a prefilled commit message. You review the result there.
 
 ## Quick start
 
-Requires Linux, Node.js 24 or later, Git, Claude Code logged in (with an `implement` skill), and,
-for the Codex gate (by default the only reviewer; on a ticket that says `review: claude`, beside
-the Claude review in the same round when the gate level runs it), the Codex CLI logged in with your
-ChatGPT account. The full list:
-[Install](docs/guide/install.md#prerequisites).
-
-1. **Get it and build it**:
+1. **Clone and build.** Replace `REPOSITORY_URL` with this repository's clone URL.
 
    ```sh
-   git clone <repository URL> ~/work/software-factory && cd ~/work/software-factory
+   git clone 'REPOSITORY_URL' ~/work/software-factory
+   cd ~/work/software-factory
    npm run setup
    ```
 
-2. **Start it**: `npm start` (`sf up`). It prints the dashboard URL,
-   `http://127.0.0.1:8788/d/<token>/`, and opens it; `npm run dashboard` opens it again.
-3. **Add your repository**: on the dashboard, **Workspaces** → a name (`my-app`) and the path of
-   your checkout; or `npm run sf -- workspace add my-app --read ~/work/my-app`.
-4. **Plan a ticket**: **New ticket**, then write the Task file on the ticket's page or plan it with
-   ChatGPT through *Open the ChatGPT conversation ↗* ([Planning](docs/guide/planning.md)). Wait for
-   the Task check to say `ready`.
-5. **Run it**: press **Start**. When the reviews are clean the job's branch is in your checkout
-   with its changes uncommitted and the commit message prefilled: review, commit and push from your
-   IDE, or press Approve.
+2. **Start the factory.** Run `npm start` in the clone and leave it running. It prints the
+   dashboard URL and opens it in your browser if `xdg-open` can launch it. Run
+   `npm run dashboard` in another terminal to open it again.
+3. **Add a workspace.** Open **Workspaces** on the dashboard and enter a name and the path to
+   a clean Git checkout with a fetchable `origin`. Select **Add workspace**, or run
+   `npm run sf -- workspace add my-app --read ~/work/my-app` from the factory clone.
+4. **Plan a ticket.** Choose **New ticket** and write the Task file on its page. To use a
+   connected planner, follow the planning guide. If the Task needs a check, wait for
+   it to say `ready`. [Planning a ticket](docs/guide/planning.md)
+5. **Run it.** Press **Start** on the board. Review the handed-over changes in your checkout.
+   Commit and push them yourself, or choose **Approve** to let the factory push.
 
-Then check the install end to end with `npm run sf -- smoke` ([what it does](docs/guide/install.md#check-that-it-works)).
+Run `npm run sf -- smoke` to try the full flow on a temporary repository.
+[What the smoke test does](docs/guide/install.md#check-that-it-works)
 
-## Everyday commands
+## Requirements
 
-```sh
-npm start              # sf up: sf serve, the ChatGPT tunnel (when set up) and the dashboard
-npm run serve          # sf serve alone; stopping it leaves running jobs running
-npm run sf -- service install   # or run sf serve as a systemd user service (logs: journalctl --user -u software-factory)
-npm run sf -- update   # update the install to origin/main: drains the running jobs, builds, restarts, resumes them
-npm run tunnel         # the ChatGPT tunnel alone
-npm run dashboard      # open the dashboard
-npm run info           # version, settings, sf serve and tunnel state, workspaces, jobs
-npm run status         # the jobs
-npm run sf -- <cmd>    # any sf command, e.g. npm run sf -- queue list
-npm test               # the test suite; npm run typecheck, npm run build
-```
+Use Linux with Node.js 24 or later, npm, Git, bubblewrap, and socat. Set your Git identity
+and sign in to the coding agent's CLI. The gate and live smoke test also need a signed-in
+review CLI. Pushing from the dashboard uses your Git credentials for `origin`.
+The install guide lists the sign-in steps and agent skills, including `implement`.
+[Full prerequisites](docs/guide/install.md#prerequisites)
 
-## Documentation
+## Where to read next
 
-- [The user guide](docs/guide/README.md): concepts, install, configuration, planning, running
-  jobs, review and merge, when a job stops, operations, ways of working. Start here.
-- [factory/README.md](factory/README.md): the reference: every command, setting, state and code.
-- [factory/HANDBOOK.md](factory/HANDBOOK.md): what the planning model is told: the cycle, the
-  tools, the Task file format, the review and Git rules, the templates.
-- [CONTEXT.md](CONTEXT.md): the vocabulary.
-- [docs/adr/](docs/adr/): the architecture decisions.
-- [docs/README.md](docs/README.md): the index of everything under `docs/`.
+- [User guide](docs/guide/README.md)
+- [Concepts](docs/guide/concepts.md)
+- [Install](docs/guide/install.md)
+- [Configuration](docs/guide/configuration.md)
+- [Running jobs](docs/guide/running-jobs.md)
+- [Review and merge](docs/guide/review-and-merge.md)
+- [Trust model](docs/guide/trust-model.md)
+- [When a job stops](docs/guide/when-a-job-stops.md)
+- [Operations](docs/guide/operations.md)
 
-## Repository layout
+## Status
 
-| Path | Contents |
-| --- | --- |
-| `factory/` | The factory: `src/` (TypeScript), `test/`, `static/` (the dashboard), `bin/sf`, `HANDBOOK.md`, `README.md` |
-| `scripts/sf-tunnel.sh` | The ChatGPT tunnel wrapper ([connection runbook](docs/runbooks/chatgpt-connection.md)) |
-| `config/tunnel-client/` | An example tunnel profile |
-| `docs/` | The guide, ADRs, designs, runbooks |
-| `package.json` | The everyday commands above; the code's own is `factory/package.json` |
+This is a personal project in active development, used daily on real work. Issues and pull
+requests are welcome, and replies may take time.
+
+## Licence
+
+Apache License 2.0. See [LICENSE](LICENSE).

@@ -1,6 +1,7 @@
 {
   "name": "software-factory-root",
   "version": "0.1.0",
+  "license": "Apache-2.0",
   "private": true,
   "description": "Software Factory: the commands to set up, run, test and inspect the factory from the repository root. The code lives in factory/.",
   "scripts": {

@@ -20,6 +20,7 @@ import { pathDenials } from '../sandbox-denials.js';
 import { factoryTokens } from '../secrets.js';
 import { TASK_DIR } from '../task-file.js';
 import type { JobStorePort, LivePort, LockPort, RunnerPort, SettingsPort, StopPort } from './ports.js';
+import { recordLastReview } from './review-result-hooks.js';
 import { exists } from './shared.js';
 
 // What LastReviewStep uses: ReviewsPart's ports.
@@ -174,11 +175,14 @@ export class LastReviewStep {
 
   // The run: a session (#session); a failed one runs once more with the same input, once its
   // sandbox's leftovers are gone, unless the run was cancelled. The first failure goes to the runner
-  // log only; the last session's outcome applies under the lock (#ended).
+  // log and its session's unified result (#firstFailed) only; the last session's outcome applies
+  // under the lock (#ended).
   async #run(job: Job, run: LastReviewRun, source: string, checkout: string): Promise<void> {
     const redactor = new Redactor({ cwd: job.worktree!, secrets: await factoryTokens(this.#ports.settings.config) });
     let ended = await this.#session(job, run, source, checkout, redactor);
     if (!ended.outcome.ok && !run.controller.signal.aborted) {
+      const first = ended;
+      await this.#ports.locks.locked(() => this.#firstFailed(job, run, first.outcome));
       console.error(`${job.workspace}/${job.ticket}: the last review of iteration ${job.iteration} failed; it runs once more: ${ended.outcome.message}`);
       ended = await this.#session(job, run, source, checkout, redactor);
     }
@@ -220,10 +224,24 @@ export class LastReviewStep {
     return { skill, outcome };
   }
 
+  // The unified result of a run's first session that failed and runs once more, while the run still
+  // counts (not cancelled, nor replaced) for the same job; nothing else of it is written. Only under
+  // the lock, as #ended.
+  async #firstFailed(started: Job, run: LastReviewRun, outcome: LastReviewOutcome): Promise<void> {
+    if (this.#runs.get(keyOf(started)) !== run || run.controller.signal.aborted) {
+      return;
+    }
+    const job = await this.#store.jobs.read(started.workspace, started.ticket).catch((error: unknown) => void console.error(error));
+    if (job !== undefined && job.created_at === started.created_at) {
+      await recordLastReview(this.#store.jobs, job, run.iteration, outcome, this.#ports.settings.config);
+    }
+  }
+
   // The end of a run. A cancelled one, or one of a job that is gone or another, leaves no trace.
-  // Otherwise the iteration's last-review.json and the last_review event are written (ignored:
-  // the job is past the run's iteration); then an MR preparation it held goes on, when the job is
-  // still preparing_mr at the run's iteration, with the job as it is now.
+  // Otherwise the last session's unified result, the iteration's last-review.json and the
+  // last_review event are written (ignored: the job is past the run's iteration); then an MR
+  // preparation it held goes on, when the job is still preparing_mr at the run's iteration, with
+  // the job as it is now.
   async #ended(started: Job, run: LastReviewRun, skill: SkillCopy | null, outcome: LastReviewOutcome): Promise<void> {
     const { workspace, ticket } = started;
     const key = keyOf(started);
@@ -235,6 +253,7 @@ export class LastReviewStep {
     if (job === undefined || job.created_at !== started.created_at) {
       return;
     }
+    await recordLastReview(this.#store.jobs, job, run.iteration, outcome, this.#ports.settings.config);
     try {
       const record = lastReviewRecord(outcome, skill);
       await this.#store.jobs.writeLastReview(workspace, ticket, run.iteration, record);

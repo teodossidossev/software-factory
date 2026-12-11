@@ -37,6 +37,7 @@ import { runStructuredSession, SEVERITIES, SEVERITY_DEFINITIONS, type Severity }
 import { collectRules } from './rules-docs.js';
 import { matchesGlob, scopeOf } from './rules.js';
 import { pathDenials, prepareTaskChecksDir, TASK_CHECK_DIR_UNSAFE } from './sandbox-denials.js';
+import { type CheckRunSettings, recordCheckResult } from './review-result-store.js';
 import { roleSkillBlocks, type SkillNames } from './skills.js';
 import { sliceFindings } from './slices.js';
 import { checkDeniedRules, cutOutsideLinks, guardHooks } from './task-check-guard.js';
@@ -390,6 +391,16 @@ async function readRecord(path: string): Promise<CheckRecord | undefined> {
 // part holds nothing.
 export const recordVerdict = (record: CheckRecord): CheckVerdict | 'failed' =>
   record.status === 'failed' || record.output === null ? 'failed' : record.codex?.output?.verdict === 'not_ready' ? 'not_ready' : record.output.verdict;
+
+// The commit of a check that ended (sf check-task, sf serve's manual and automatic checks): its record and Task text (write, the path returned; with signal, writeUnless:
+// nothing, undefined, when a cancel came first), then its unified result (src/review-result-store.ts; never throws) with settings, the review's model and effort.
+export async function commitCheck(store: CheckStore, run: CheckRun, settings: CheckRunSettings, signal?: AbortSignal): Promise<string | undefined> {
+  const path = signal === undefined ? await store.write(run.record, run.task) : await store.writeUnless(run.record, signal, run.task);
+  if (path !== undefined) {
+    await recordCheckResult(dirname(store.root), path, run.record, recordVerdict(run.record), settings);
+  }
+  return path;
+}
 
 // How a stored check ran, from its mode as read: follow_up, or full for none or any other value.
 export const recordMode = (mode: unknown): CheckMode => (mode === 'follow_up' ? 'follow_up' : 'full');
@@ -890,14 +901,8 @@ export class TaskChecks {
     }
     // A manual check is always full; an automatic one may be a follow-up when the setting allows it.
     const ended = runTaskCheck(workspace, ticket, task, { ...this.#options, followUp: this.#options.followUp === true && signal !== undefined, ...(signal !== undefined ? { signal } : {}) })
-      .then(async (run) => {
-        if (signal === undefined) {
-          await this.store.write(run.record, run.task);
-          return run.record;
-        }
-        // An automatic check: stored only when no cancel came before the commit.
-        return (await this.store.writeUnless(run.record, signal, run.task)) === undefined ? undefined : run.record;
-      })
+      // An automatic check is stored only when no cancel came before the commit (commitCheck).
+      .then(async (run) => ((await commitCheck(this.store, run, this.#options, signal)) === undefined ? undefined : run.record))
       .catch((error: unknown) => {
         console.error(error);
         return undefined;

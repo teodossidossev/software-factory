@@ -13,6 +13,7 @@
   <script src="job-page.js" defer></script>
   <script src="composer.js" defer></script>
   <script src="last-review.js" defer></script>
+  <script src="review-results.js" defer></script>
   <script src="stop-words.js" defer></script>
   <script src="header.js" defer></script>
   <script src="board.js" defer></script>
@@ -113,6 +114,11 @@
     <textarea id="checkout-text" class="copy-fallback" rows="1" readonly aria-label="The checkout command" hidden></textarea>
     <div class="scr" id="scrStream">
       <div class="lastreview" id="last-review" aria-label="Last review" hidden></div>
+      <!-- The unified results of the review steps' attempts (review-results.js), folded by default. -->
+      <details class="lastreview" id="review-results" aria-label="Review results" hidden>
+        <summary class="lr-kind" id="review-results-title">Review results</summary>
+        <div id="review-results-body"></div>
+      </details>
       <div class="streamwrap" id="streamwrap" tabindex="-1"><ol id="stream" aria-label="Stream"></ol></div>
       <div class="composer" id="composer">
         <div class="cs" id="composer-sentence"></div>

@@ -14,6 +14,7 @@ import { jobLead } from './lead-time.js';
 import { shownSuggestion, waits } from './planner.js';
 import { historyOf, phaseOf, type Progress, progressOf, readSteps } from './progress.js';
 import { configDir } from './registry.js';
+import { jobReviewResults } from './review-result-store.js';
 import type { TicketRow, WorkspaceRow } from './setup.js';
 import type { WorkspaceLookup } from './setup-display.js';
 import type { CheckSummary } from './task-check.js';
@@ -549,6 +550,7 @@ export async function jobDetail(jobs: JobStore, job: Job, gate: boolean, actions
   const facts = await ruleFacts(jobs, job, mrHost, await handsOverOf(setup, job.workspace));
   const ledger = job.state === 'needs_human' ? facts.ledger : await jobs.readLedger(job.workspace, job.ticket);
   const history = await stateHistory(jobs, job.workspace, job.ticket);
+  const results = await jobReviewResults(jobs, job);
   return {
     job: { ...jobSummary(job, await fileCounts(jobs, job), mrHost, await taskChangedOf(setup, job), facts, await progressFor(jobs, job)), planner: await plannerOf(jobs, setup, job) },
     iterations,
@@ -574,5 +576,8 @@ export async function jobDetail(jobs: JobStore, job: Job, gate: boolean, actions
     // The last review's comments while the job waits at its iteration (src/last-review-choices.ts);
     // null otherwise.
     last_review: await shownLastReview(jobs, job),
+    // The unified results of the review steps' attempts, the ticket's Task checks too
+    // (src/review-result-store.ts), in the order they started; absent for a job without any.
+    ...(results.length > 0 ? { review_results: results } : {}),
   };
 }

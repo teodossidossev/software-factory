@@ -89,7 +89,7 @@ const SECURITY_HEADERS = {
 // The dashboard's script: classic scripts that share the page's globals, in load order.
 // dashboard.html has one deferred <script> per entry, in this order; nothing at the top level of a
 // file uses a name defined in a later one.
-export const DASHBOARD_SCRIPTS = ['core.js', 'pin-selector.js', 'job-screens.js', 'job-page.js', 'composer.js', 'last-review.js', 'stop-words.js', 'header.js', 'board.js', 'coordinator.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'skills.js', 'health.js', 'pins.js', 'main.js'] as const;
+export const DASHBOARD_SCRIPTS = ['core.js', 'pin-selector.js', 'job-screens.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'board.js', 'coordinator.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'skills.js', 'health.js', 'pins.js', 'main.js'] as const;
 export type DashboardScript = (typeof DASHBOARD_SCRIPTS)[number];
 // The files of each entry of DASHBOARD_SCRIPTS, in load order: url, the file
 // served, is the build output dist/web/<name>.js; source, the file written by hand, is
@@ -229,8 +229,9 @@ export interface RunningDashboard {
   // within one tick are sent together, once.
   onStateChange(job: Job, from: JobState | null): void;
   // A ticket's data changed without a job (a Task check ended, the run queue changed): every page
-  // gets the workspaces and all the tickets again.
-  refreshSetup(): void;
+  // gets the workspaces and all the tickets again; with ticket (a Task check of it ended), the pages
+  // that show the ticket's job its detail too (its review results).
+  refreshSetup(ticket?: TicketKey): void;
   // The job's files changed without a state change (its stop's explanation): every page
   // gets the jobs again, and the pages that show the job its detail, as the POST mr-status route
   // does; never throws.
@@ -663,8 +664,8 @@ export async function startDashboard(
       const key: TicketKey = [job.workspace, job.ticket];
       feed.changed({ jobs: true, job: key, workspaces: true, tickets: [key] });
     },
-    refreshSetup() {
-      feed.changed({ workspaces: true, tickets: 'all' });
+    refreshSetup(ticket) {
+      feed.changed({ workspaces: true, tickets: 'all', ...(ticket === undefined ? {} : { job: ticket }) });
     },
     refreshJob(workspace, ticket) {
       feed.jobChanged([workspace, ticket]).catch((error: unknown) => console.error(error));

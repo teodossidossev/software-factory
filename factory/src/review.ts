@@ -420,8 +420,8 @@ export function mergeHooks(first: Options['hooks'], second: Options['hooks']): O
 }
 
 export type ReviewOutcome =
-  | { ok: true; output: ReviewOutput; costUsd: number | null; startedAt: string; endedAt: string }
-  | { ok: false; message: string; startedAt: string; endedAt: string };
+  | { ok: true; output: ReviewOutput; costUsd: number | null; startedAt: string; endedAt: string; model?: string | null }
+  | { ok: false; message: string; startedAt: string; endedAt: string; model?: string | null };
 
 export function issues(error: z.ZodError): string {
   return error.issues.map((issue) => `${issue.path.map(String).join('.') || '(root)'}: ${issue.message}`).join('; ');
@@ -523,14 +523,14 @@ async function runSession<T>(prompt: string, options: ReviewOptions, session: St
 // without items fails too.
 export async function runReview(prompt: string, options: ReviewOptions): Promise<ReviewOutcome> {
   const outcome = await runStructuredSession(prompt, options, { schema: REVIEW_SCHEMA, output: reviewOutput, noun: 'review', outputNoun: 'verdict' });
-  const { startedAt, endedAt } = outcome;
+  const { startedAt, endedAt, model } = outcome;
   if (!outcome.ok) {
-    return { ok: false, message: outcome.message, startedAt, endedAt };
+    return { ok: false, message: outcome.message, startedAt, endedAt, model };
   }
   if (outcome.output.verdict === 'fix' && outcome.output.items.length === 0) {
-    return { ok: false, message: 'The review returned fix without items.', startedAt, endedAt };
+    return { ok: false, message: 'The review returned fix without items.', startedAt, endedAt, model };
   }
-  return { ok: true, output: outcome.output, costUsd: outcome.costUsd, startedAt, endedAt };
+  return { ok: true, output: outcome.output, costUsd: outcome.costUsd, startedAt, endedAt, model };
 }
 
 // Text on one line: every run of whitespace a single space.

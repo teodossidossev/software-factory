@@ -290,6 +290,36 @@ interface JobDetail {
   explanation: ExplanationRecord | null;
   // Optional: older fixtures and pages hold details without it.
   last_review?: LastReviewView | null;
+  // The unified results of the review steps' attempts (src/review-results.ts ReviewResult), the
+  // ticket's Task checks too, in the order they started; their evidence ([] for now) is not read.
+  // Absent for a job without any (and in older fixtures).
+  review_results?: Array<{
+    schema_version: 1;
+    step: 'claude_review' | 'codex_gate' | 'last_review' | 'simplify' | 'task_check';
+    attempt: string;
+    iteration: number | null;
+    status: 'pass' | 'findings' | 'fail' | 'needs_human';
+    findings: Array<{ severity: 'blocker' | 'major' | 'nit' | 'advice'; path: string | null; line: number | null; text: string; source: string }>;
+    // The measurements; codex: the Task check's supplemental Codex part's, when it ran.
+    metrics: {
+      seconds: number | null;
+      cost_usd: number | null;
+      tokens: { input: number; cached_input: number; output: number } | null;
+      model: string | null;
+      model_version: string | null;
+      effort: string | null;
+      role: 'only' | 'joint' | 'primary' | 'supplemental' | 'advisory';
+      codex?: {
+        seconds: number | null;
+        cost_usd: number | null;
+        tokens: { input: number; cached_input: number; output: number } | null;
+        model: string | null;
+        model_version: string | null;
+        effort: string | null;
+        role: 'only' | 'joint' | 'primary' | 'supplemental' | 'advisory';
+      };
+    };
+  }>;
 }
 
 // What the host said of a merge request: src/forge.ts MergeRequestStatus.

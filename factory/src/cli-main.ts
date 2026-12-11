@@ -67,7 +67,7 @@ import {
   fetchText, forgeTargets, freeSpace, type HealthDeps, healthExitCode, healthLines, httpAnswers, type QueueFacts, runChecks, runCheckCommand,
 } from './health.js';
 import { liveOwner } from './pid-lock.js';
-import { type CheckRecord, CheckStore, checkLines, checkSettings, recordVerdict, refuseDraft, runTaskCheck, TaskChecks } from './task-check.js';
+import { type CheckRecord, CheckStore, checkLines, checkSettings, commitCheck, recordVerdict, refuseDraft, runTaskCheck, TaskChecks } from './task-check.js';
 import { AutoChecks, planCheck } from './task-check-auto.js';
 import { TicketHistory } from './ticket-history.js';
 import { parseFrontMatter, readTask, TASK_DIR, TICKET_DESCRIPTION, TICKET_PATTERN } from './task-file.js';
@@ -244,13 +244,13 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
     void runQueue.addByItself(workspace, ticket, record.sha256).catch((error: unknown) => console.error(error));
   };
   // The Task checks: started from the dashboard, read by the Context owner's task_check; an ended
-  // check reaches every page.
+  // check reaches every page, and the page of the ticket's job gets its detail (its results).
   // A check's worktree shares the checkout's Git directory: when the last check of the workspace
   // ended, the config lock its sandbox left goes unless a job runs there.
   const checks: TaskChecks = new TaskChecks({
     ...checkSettings(config, configDir()), resolve: (name) => resolveWorkspace(name),
     onSettled: (workspace, ticket, settled) => {
-      dashboard?.refreshSetup();
+      dashboard?.refreshSetup([workspace, ticket]);
       if (!checks.runningIn(workspace)) {
         void execution.afterTaskCheck(workspace, ticket);
       }
@@ -732,7 +732,7 @@ async function checkTask(args: string[]): Promise<void> {
   console.error(`Checking ${TASK_DIR}/${ticket}.md of ${name}: a read-only Claude session reads it and the repository; this takes a few minutes.`);
   // A manual check: always full, never a follow-up.
   const { record, task: checked } = await runTaskCheck(workspace, ticket, task, { ...checkSettings(config, configDir()), followUp: false, signal: abort.signal });
-  const path = await new CheckStore(config.stateDir).write(record, checked);
+  const path = await commitCheck(new CheckStore(config.stateDir), { record, task: checked }, { model: config.reviewModel, effort: config.reviewEffort });
   console.log([...checkLines(record), '', `stored: ${path}`].join('\n'));
   // The check's worktree shared the checkout's Git directory: the config lock its sandbox left
   // goes as after a check of sf serve's, unless a job of the workspace runs.

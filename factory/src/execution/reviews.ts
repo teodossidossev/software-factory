@@ -37,19 +37,17 @@ import { LastReviewStep } from './last-review-step.js';
 import { markedGroups } from './prompts.js';
 import { QuickFixStep } from './quick-fix-step.js';
 import { exists, type FixOptions, type RunningReview } from './shared.js';
+import { recordClaudeReview, recordGate, recordSimplify, recordSimplifyInterrupted } from './review-result-hooks.js';
 
-// The stops whose settlement moves the job on by itself once nothing is left to settle
-// (src/stops.ts: escalated, review_disputed). A churn stop's settlement is only recorded: the job
-// stays needs_human, and sf say moves it on.
+// The stops whose settlement moves the job on by itself once nothing is left to settle (src/stops.ts:
+// escalated, review_disputed). A churn stop's settlement is only recorded: the job stays needs_human, and sf say moves it on.
 const SETTLE_CODES: readonly string[] = settleCodes({ resumes: true });
 
-// The stops sf accept takes on (src/stops.ts: every row with an Accept): the gate's and the
-// ledger's, the Fix round limit, the simplification pass's offer (its Skip), the test step's
-// (without passing tests) and the e2e step's (without passing e2e specs).
+// The stops sf accept takes on (src/stops.ts: every row with an Accept): the gate's and the ledger's, the Fix round limit,
+// the simplification pass's offer (its Skip), the test step's (without passing tests) and the e2e step's (without passing e2e specs).
 const ACCEPT_CODES: readonly string[] = codesWithAction('accept');
 
-// The code of a session the factory refused to start because the user settings weaken the sandbox;
-// undefined for any other failure.
+// The code of a session the factory refused to start because the user settings weaken the sandbox; undefined for any other failure.
 const refusalCode = (error: unknown): string | undefined =>
   error instanceof FactoryError && error.code === USER_SETTINGS_WEAKEN_SANDBOX ? error.code : undefined;
 
@@ -165,7 +163,7 @@ export class ReviewsPart {
   // Runs the reviewers of a round at the same time; each end keeps its record; once both ended, the
   // round's outcome applies under the lock while the job still awaits review of the same iteration.
   async #round(job: Job, running: RunningReview, runs: { claude: boolean; gate: boolean }, place: GatePlace, limit: GateBudget): Promise<void> {
-    const [claude, gate] = await Promise.all([runs.claude ? this.#review(job, running) : undefined, runs.gate ? this.#gate(job, running) : undefined]);
+    const [claude, gate] = await Promise.all([runs.claude ? this.#review(job, running, place) : undefined, runs.gate ? this.#gate(job, running) : undefined]);
     await this.#locks.locked(async () => {
       const key = `${job.workspace}/${job.ticket}`;
       if (this.#sessions.reviews.get(key) !== running || running.controller.signal.aborted) {
@@ -477,8 +475,8 @@ export class ReviewsPart {
     };
   }
 
-  // Runs the review session, then keeps its end under the lock; how it ended, for the round.
-  async #review(job: Job, running: RunningReview): Promise<SessionEnd> {
+  // Runs the review session, then keeps its end under the lock; how it ended, for the round (place: the gate's in it).
+  async #review(job: Job, running: RunningReview, place: GatePlace): Promise<SessionEnd> {
     let outcome: ReviewOutcome;
     let method: RecordedSkills = { review_method: 'none' };
     // The code a session refused before it started stops the job with (user_settings_weaken_sandbox).
@@ -517,17 +515,16 @@ export class ReviewsPart {
     }
     const ended = outcome;
     await this.#sessions.afterSession(job);
-    await this.#locks.locked(() => this.#reviewed(job, running, ended, method, limit));
+    await this.#locks.locked(() => this.#reviewed(job, running, ended, method, place, limit));
     return { limit, code: stop };
   }
 
-  // The end of a review. A cancelled one leaves no trace. One that hit a usage limit (limit) while
-  // the job still awaits review of the same iteration writes nothing (the round parks the job).
-  // Otherwise review.json (with method, the review method's record) and the event are written;
-  // the round applies them.
-  async #reviewed(reviewed: Job, running: RunningReview, outcome: ReviewOutcome, method: RecordedSkills, limit?: UsageLimit): Promise<void> {
+  // The end of a review. A cancelled one leaves no trace. Any other records its attempt's unified result (src/review-results.ts) first. One that hit a usage limit (limit) while
+  // the job still awaits review of the same iteration writes nothing more (the round parks the job). Otherwise review.json (with method, the review method's record) and the event are written; the round applies them.
+  async #reviewed(reviewed: Job, running: RunningReview, outcome: ReviewOutcome, method: RecordedSkills, place: GatePlace, limit?: UsageLimit): Promise<void> {
     const { workspace: name, ticket, iteration } = reviewed;
     const job = await this.#ended(reviewed, running);
+    await recordClaudeReview(this.#store.jobs, job, iteration, outcome, place === 'joint' ? 'joint' : 'only', this.#settings.config);
     if (job === undefined || (limit !== undefined && job.state === 'awaiting_review' && job.iteration === iteration)) {
       return;
     }
@@ -712,14 +709,14 @@ export class ReviewsPart {
     return { limit, code: ended.ok ? undefined : ended.code };
   }
 
-  // The end of a gate run. A cancelled one leaves no trace. Otherwise its tokens count for the job, and
-  // gate.json (with method: the review method's record and skills' names; settings: the model and effort
-  // the attempt started with) and the event (naming a skill left out) are written; the round applies
-  // them. A run that hit a usage limit (limit) while the job still awaits review of the same iteration is
-  // discarded whole: no gate.json, no event, no tokens charged, so a parked rerun never counts to the gate budget.
+  // The end of a gate run. A cancelled one leaves no trace; any other records its attempt's unified result first. Then its tokens count for the job, and
+  // gate.json (with method: the review method's record and skills' names; settings: the model and effort the attempt started with) and the event (naming a skill
+  // left out) are written; the round applies them. A run that hit a usage limit (limit) while the job still awaits review of the same iteration is
+  // discarded but for its result: no gate.json, no event, no tokens charged, so a parked rerun never counts to the gate budget.
   async #gated(gated: Job, running: RunningReview, outcome: GateOutcome, method: RecordedSkills, settings: CodexRunSettings, limit?: UsageLimit): Promise<void> {
     const { workspace: name, ticket, iteration } = gated;
     const read = await this.#ended(gated, running);
+    await recordGate(this.#store.jobs, read, iteration, outcome, claudeReviews(gated) ? 'joint' : 'only', settings);
     const current = read !== undefined && read.state === 'awaiting_review' && read.iteration === iteration;
     if (read === undefined || (current && limit !== undefined)) {
       return;
@@ -763,6 +760,7 @@ export class ReviewsPart {
       const error = 'The simplification pass was interrupted (its runner ended while it ran); it runs once per job.';
       await this.#store.jobs.writeSimplify(workspace, ticket, iteration, { reviewer: SIMPLIFIER, error, started_at: at, ended_at: at });
       await this.#store.jobs.appendEvent(workspace, ticket, { ts: at, iteration, type: 'simplify', reviewer: SIMPLIFIER, suggestions: 0, dropped: 0, error });
+      await recordSimplifyInterrupted(this.#store.jobs, job, iteration, at, this.#settings.config);
       await this.#prepare(job, sensitive, { note });
     } else if (this.#simplifyDue(job)) {
       await this.#startSimplify(job, sensitive);
@@ -884,12 +882,10 @@ export class ReviewsPart {
     await this.#locks.locked(() => this.#simplifyEnded(job, running, sensitive, ended, limit, stop));
   }
 
-  // The end of the pass. A cancelled one leaves no trace; one the job moved on from leaves only its
+  // The end of the pass. A cancelled one leaves no trace; any other records its attempt's unified result first. One the job moved on from leaves only that and its
   // event (ignored); either way the job's simplify_iteration keeps any later pass from running. Otherwise simplify.json (the suggestions the
-  // ledger guard kept, and those it dropped) and the event are written and the outcome applies. A
-  // pass that hit a usage limit (limit) while the job is still current parks the job instead:
-  // no simplify.json, no event, and the pass runs again on Resume.
-  // stop: the code of a pass refused before it started: the job stops with it instead of going on.
+  // ledger guard kept, and those it dropped) and the event are written and the outcome applies. A pass that hit a usage limit (limit) while the job is still current
+  // parks the job instead: no simplify.json, no event, and the pass runs again on Resume. stop: the code of a pass refused before it started: the job stops with it.
   async #simplifyEnded(started: Job, running: RunningReview, sensitive: string[], outcome: StructuredOutcome<SimplifyOutput>, limit?: UsageLimit, stop?: string): Promise<void> {
     const { workspace, ticket, iteration } = started;
     const key = `${workspace}/${ticket}`;
@@ -902,11 +898,12 @@ export class ReviewsPart {
       return;
     }
     const current = job.state === 'awaiting_review' && job.iteration === iteration;
+    const guarded = outcome.ok ? guardSuggestions(outcome.output.suggestions, await this.#store.jobs.readLedger(workspace, ticket)) : undefined;
+    await recordSimplify(this.#store.jobs, job, iteration, outcome, guarded?.kept, this.#settings.config);
     if (current && limit !== undefined) {
       await this.#peers.control.park(job, 'simplify', limit);
       return;
     }
-    const guarded = outcome.ok ? guardSuggestions(outcome.output.suggestions, await this.#store.jobs.readLedger(workspace, ticket)) : undefined;
     await this.#store.jobs.appendEvent(workspace, ticket, {
       ts: now(), iteration, type: 'simplify', reviewer: SIMPLIFIER, suggestions: guarded?.kept.length ?? 0, dropped: guarded?.dropped.length ?? 0,
       ...(outcome.ok ? {} : { error: outcome.message }), ...(current ? {} : { ignored: true as const }),

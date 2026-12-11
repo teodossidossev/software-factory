@@ -39,6 +39,8 @@ function keepFocus(container: HTMLElement, work: () => void): void {
 // and Merge request (m); the sentence with the state's dot, the iteration, the cost, the time and
 // the branch, which copies its checkout command.
 function renderHead(): void {
+  // The Review results section follows the shown job too: hidden at once for another job.
+  renderReviewResults();
   const job = shownJob();
   if (job === null) {
     return;

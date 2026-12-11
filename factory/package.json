@@ -1,6 +1,7 @@
 {
   "name": "software-factory",
   "version": "0.1.0",
+  "license": "Apache-2.0",
   "private": true,
   "description": "Local Software Factory: MCP tools for the Context owner and the sf CLI",
   "type": "module",

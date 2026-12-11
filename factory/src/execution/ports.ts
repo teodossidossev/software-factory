@@ -10,6 +10,7 @@
 // - mr: JobStorePort, LockPort, LivePort, RunnerPort, NoticePort, SettingsPort, StopPort.
 // - handover: JobStorePort, LockPort, SettingsPort.
 import type { Config } from '../config.js';
+import type { DecisionNote, DecisionRecorder } from '../decision-records.js';
 import type { Job, JobAction, JobState, JobStore } from '../jobs.js';
 import type { Workspace } from '../registry.js';
 import type { Runners } from '../runner.js';
@@ -19,11 +20,14 @@ import type { Live, RunningReview } from './shared.js';
 // The jobs on disk, and every state change after the first.
 export interface JobStorePort {
   readonly jobs: JobStore;
+  // The decision records beside the state changes (src/decision-records.ts): the new record's, and
+  // sf serve's start; absent in a port made by hand (a test's), which records none.
+  readonly decisions?: Pick<DecisionRecorder, 'record' | 'reconcile'>;
   // The job; refused for an invalid ticket (invalid_ticket) and for no job (job_not_found).
   job(workspace: string, ticket: string): Promise<Job>;
   // Every state change after the first: refused (illegal_transition) before anything is written
-  // unless JOB_TRANSITIONS allows it.
-  transition(job: Job, to: JobState, action: JobAction, error?: { code: string; message: string }, lines?: string[]): Promise<Job>;
+  // unless JOB_TRANSITIONS allows it. note: what the site adds to the change's decision row.
+  transition(job: Job, to: JobState, action: JobAction, error?: { code: string; message: string }, lines?: string[], note?: DecisionNote): Promise<Job>;
 }
 
 // The operation lock, the per-workspace Git lock, and the /proc the sandbox's config lock check scans.

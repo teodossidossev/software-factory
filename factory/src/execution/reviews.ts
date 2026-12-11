@@ -63,7 +63,7 @@ export interface ReviewsControl {
 }
 
 export interface ReviewsMr {
-  prepareMr(job: Job, sensitive: string[], options?: { onAccepted?: () => Promise<void>; retry?: boolean }): Promise<{ state: JobState; iteration: number; branch: string }>;
+  prepareMr(job: Job, sensitive: string[], options?: { onAccepted?: () => Promise<void>; retry?: boolean; note?: import('../decision-records.js').DecisionNote }): Promise<{ state: JobState; iteration: number; branch: string }>;
 }
 
 export interface ReviewsStatus {
@@ -71,7 +71,7 @@ export interface ReviewsStatus {
 }
 
 export interface ReviewsTurns {
-  fix(current: Job, content: string, options?: FixOptions): Promise<{ iteration: number; check_after_minutes: number }>;
+  fix(current: Job, content: string, options?: FixOptions, note?: import('../decision-records.js').DecisionNote): Promise<{ iteration: number; check_after_minutes: number }>;
   goOn(job: Job, ledger: LedgerEntry[]): Promise<JobState>;
 }
 
@@ -213,13 +213,13 @@ export class ReviewsPart {
       // A gate fix counts in gate_fixes and, after the gate's first, in gate_stalled when its round
       // made no progress; a gate_rounds stop writes no count.
       const stalled = !outcome.progress.progress && job.gate_fixes > 0 ? { gate_stalled: (job.gate_stalled ?? 0) + 1 } : {};
-      await this.#peers.turns.fix(job, outcome.content, { ledger: outcome.ledger, ...(outcome.gateFix ? { counts: { gate_fixes: job.gate_fixes + 1, ...stalled } } : {}) });
+      await this.#peers.turns.fix(job, outcome.content, { ledger: outcome.ledger, ...(outcome.gateFix ? { counts: { gate_fixes: job.gate_fixes + 1, ...stalled } } : {}) }, { by: 'rule', iterationResults: [stored && 'review.json', storedGate && 'gate.json'] });
     } else {
       if (outcome.ledger !== undefined) {
         await this.#store.jobs.writeLedger(workspace, ticket, outcome.ledger);
       }
       // from: awaiting_review (#round, startReview)
-      await (outcome.kind === 'stop' ? this.#store.transition(job, 'needs_human', 'verdict', { code: outcome.code, message: outcome.message }) : this.afterClean(job, outcome.accepted));
+      await (outcome.kind === 'stop' ? this.#store.transition(job, 'needs_human', 'verdict', { code: outcome.code, message: outcome.message }, undefined, { iterationResults: [stored && 'review.json', storedGate && 'gate.json'] }) : this.afterClean(job, outcome.accepted, { iterationResults: [stored && 'review.json', storedGate && 'gate.json'] }));
     }
   }
 
@@ -749,7 +749,7 @@ export class ReviewsPart {
   // it ran) is recorded as failed and goes on, as a failed run does. First the iteration becomes
   // the baseline of later delta rounds (job.json's clean, src/review-delta.ts), written at once; a
   // clean that names it already (the job picked up again) is kept as it is. Only under the lock.
-  async afterClean(given: Job, sensitive: string[]): Promise<void> {
+  async afterClean(given: Job, sensitive: string[], note?: import('../decision-records.js').DecisionNote): Promise<void> { // note: the round's result files, for MR preparation's row when it starts here
     const { workspace, ticket, iteration } = given;
     const job = withClean(given, now());
     if (job !== given) {
@@ -763,17 +763,17 @@ export class ReviewsPart {
       const error = 'The simplification pass was interrupted (its runner ended while it ran); it runs once per job.';
       await this.#store.jobs.writeSimplify(workspace, ticket, iteration, { reviewer: SIMPLIFIER, error, started_at: at, ended_at: at });
       await this.#store.jobs.appendEvent(workspace, ticket, { ts: at, iteration, type: 'simplify', reviewer: SIMPLIFIER, suggestions: 0, dropped: 0, error });
-      await this.#prepare(job, sensitive);
+      await this.#prepare(job, sensitive, { note });
     } else if (this.#simplifyDue(job)) {
       await this.#startSimplify(job, sensitive);
     } else {
-      await this.#prepare(job, sensitive);
+      await this.#prepare(job, sensitive, { note });
     }
   }
 
   // MR preparation after a clean round (afterClean, the pass's outcome and its Skip): once it is
   // under way, the iteration's last review starts beside it (LastReviewStep). Only under the lock.
-  async #prepare(job: Job, sensitive: string[], options?: { onAccepted?: () => Promise<void> }): Promise<{ state: JobState; iteration: number; branch: string }> {
+  async #prepare(job: Job, sensitive: string[], options?: { onAccepted?: () => Promise<void>; note?: import('../decision-records.js').DecisionNote }): Promise<{ state: JobState; iteration: number; branch: string }> {
     const answer = await this.#peers.mr.prepareMr(job, sensitive, options);
     if (answer.state === 'preparing_mr') {
       await this.#lastReview.start(await this.#store.job(job.workspace, job.ticket));
@@ -968,7 +968,7 @@ export class ReviewsPart {
         throw new FactoryError('worktree_missing', `The worktree of ${workspaceName}/${ticket} is missing; sf reset the ticket and start again.`);
       }
       const fix = simplifyFix(ledger, record.summary, record.suggestions, job.iteration, now());
-      const result = await this.#peers.turns.fix(job, fix.content, { ledger: fix.ledger, fromStop: true, title: SIMPLIFY_TITLE, overLimit: true });
+      const result = await this.#peers.turns.fix(job, fix.content, { ledger: fix.ledger, fromStop: true, title: SIMPLIFY_TITLE, overLimit: true }, { by: { command: 'simplify', actor: 'unknown' } });
       await this.#store.jobs.appendEvent(workspaceName, ticket, { ts: now(), iteration: job.iteration, type: 'simplify_chosen', choice: 'simplify', suggestions: record.suggestions.length });
       return { state: 'working', ...result };
     });

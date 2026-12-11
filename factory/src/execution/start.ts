@@ -7,6 +7,7 @@ import { lstat, mkdir, mkdtemp, readFile, rm, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { writeFileAtomic } from '../atomic.js';
 import { type ImageRef, jobAttachment, type ResolvedImage, resolveTaskImages, writeImages } from '../attachments.js';
+import type { Decider } from '../decision-records.js';
 import { FactoryError } from '../errors.js';
 import { checklistPath } from '../findings-checklist.js';
 import { runGit } from '../git.js';
@@ -151,6 +152,8 @@ export class StartPart {
     return this.#locks.locked(async () => {
       const runners = this.#runner.serveRunners();
       for (const job of await this.#store.jobs.list()) {
+        // The decision records an ended process left pending, before the job's own recovery adds rows.
+        await this.#store.decisions?.reconcile(job.workspace, job.ticket);
         // One job's error is logged and the others are recovered all the same (an illegal
         // state change of one job cannot stop sf serve's start).
         await this.#recoverJob(runners, job, startRunners).catch((error: unknown) => console.error(error));
@@ -240,7 +243,7 @@ export class StartPart {
       if (existing !== undefined) {
         await this.#store.jobs.archive(workspace.name, ticket);
       }
-      return this.#claim(workspace, ticket, plan, images);
+      return this.#claim(workspace, ticket, plan, images, queued ? 'rule' : { command: 'start', actor: 'unknown' });
     });
     return this.#launch(claimed, { queued });
   }
@@ -301,7 +304,8 @@ export class StartPart {
   }
 
   // Writes the record of a new job in starting (the ticket's directory must be free); under the lock. Decided here, once: the job's Claude review (claude_review, its review_setup event), the session of its fix rounds (fix_session, its fix_session_setup event), its skills (synced, its skills event) and whether it is important (important).
-  async #claim(workspace: Workspace, ticket: string, plan: Plan, images: ResolvedImage[]): Promise<Claimed> {
+  // by: who started it (the run queue, sf start, sf restart).
+  async #claim(workspace: Workspace, ticket: string, plan: Plan, images: ResolvedImage[], by: Decider): Promise<Claimed> {
     const { base, continues, buildsOn, branch } = plan;
     const created = now();
     const worktree = this.#peers.handover.worktreePath(workspace.name, ticket);
@@ -314,8 +318,13 @@ export class StartPart {
       ...(plan.important ? { important: true as const } : {}),
     };
     checkTransition(null, 'starting', 'create');
-    await this.#store.jobs.write(job);
-    await this.#store.jobs.appendEvent(workspace.name, ticket, { ts: created, iteration: 0, state: { from: null, to: 'starting' } });
+    const write = async (): Promise<void> => {
+      await this.#store.jobs.write(job);
+      await this.#store.jobs.appendEvent(workspace.name, ticket, { ts: created, iteration: 0, state: { from: null, to: 'starting' } });
+    };
+    // The decision row of the new record, with its first settings snapshot (the Task's overrides as read here).
+    const overrides = { review: plan.review ?? null, fix_session: plan.fixSession ?? null, important: plan.important };
+    await (this.#store.decisions === undefined ? write() : this.#store.decisions.record(job, null, 0, 'create', { by, ticket: overrides }, write));
     await this.#store.jobs.appendEvent(workspace.name, ticket, { ts: created, iteration: 0, type: 'review_setup', ...setup });
     await this.#store.jobs.appendEvent(workspace.name, ticket, { ts: created, iteration: 0, type: 'fix_session_setup', ...fixSession });
     await recordSkills(this.#settings.config.stateDir, (record) => this.#store.jobs.appendEvent(workspace.name, ticket, { ts: created, iteration: 0, ...record }), { job: `${workspace.name}/${ticket}`, log: join(this.#store.jobs.dir(workspace.name, ticket), 'runner.log') });
@@ -599,7 +608,7 @@ export class StartPart {
           throw new FactoryError('restart_failed', failure);
         }
         const name = await this.#store.jobs.archive(workspaceName, ticket);
-        return { claimed: await this.#claim(workspace, ticket, plan, images), kept: saved, archived: `jobs/${workspaceName}/${name}`, deleted: deleteOld ? old.branch : null };
+        return { claimed: await this.#claim(workspace, ticket, plan, images, { command: 'restart', actor: 'unknown' }), kept: saved, archived: `jobs/${workspaceName}/${name}`, deleted: deleteOld ? old.branch : null };
       } catch (error) {
         if (saved !== undefined && !removed) {
           await rm(saved.dir, { recursive: true, force: true });

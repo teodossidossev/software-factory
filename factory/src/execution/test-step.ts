@@ -12,6 +12,7 @@
 // the same command runs nothing: its record and its tests_reused event say which run it took over.
 import { DEFAULT_TEST_TIMEOUT_MS } from '../config.js';
 import { targetBranch } from '../continues.js';
+import type { DecisionNote } from '../decision-records.js';
 import { FactoryError } from '../errors.js';
 import { runGit } from '../git.js';
 import { type Job, now } from '../jobs.js';
@@ -40,7 +41,8 @@ export interface TestStepPorts {
   runner: RunnerPort;
   settings: SettingsPort;
   stop: StopPort;
-  fix: (current: Job, content: string, options: FixOptions) => Promise<unknown>;
+  // note: the Fix's decision row (the run's result file).
+  fix: (current: Job, content: string, options: FixOptions, note?: DecisionNote) => Promise<unknown>;
 }
 
 // The title of the Fix section of a failed test run: ## Fix N: Tests.
@@ -386,16 +388,16 @@ export class TestStep {
       }
       if (record.outcome === 'unavailable') {
         // from: preparing_mr (the test step)
-        await this.#store.transition(back, 'needs_human', 'tests', { code: TESTS_UNAVAILABLE, message: unavailableMessage(record, iteration) });
+        await this.#store.transition(back, 'needs_human', 'tests', { code: TESTS_UNAVAILABLE, message: unavailableMessage(record, iteration) }, undefined, { results: [`tests-${iteration}.json`] });
         return;
       }
       const failed = await this.#store.jobs.failedTests(name, ticket);
       if (failed > TEST_FIX_ROUNDS) {
         // from: preparing_mr (the test step)
-        await this.#store.transition(back, 'needs_human', 'tests', { code: TESTS_FAILED, message: failedMessage(record, iteration) });
+        await this.#store.transition(back, 'needs_human', 'tests', { code: TESTS_FAILED, message: failedMessage(record, iteration) }, undefined, { results: [`tests-${iteration}.json`] });
         return;
       }
-      await fix(back, testsFixContent(record), { title: TESTS_TITLE, fromTests: true });
+      await fix(back, testsFixContent(record), { title: TESTS_TITLE, fromTests: true }, { results: [`tests-${iteration}.json`] });
     } catch (error) {
       console.error(error);
       const latest = await this.#store.jobs.read(name, ticket);

@@ -5,6 +5,7 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { changedImages, type ImageRef, jobAttachment, type JobAttachment, type ResolvedImage, resolveTaskImages, sameImages } from '../attachments.js';
+import type { DecisionNote } from '../decision-records.js';
 import { FactoryError } from '../errors.js';
 import { GATE_REVIEWER } from '../gate.js';
 import { claudeReviews, type Job, type JobState, LIMIT_RETRY_MS, now, PAUSABLE_STATES, type PauseStep, RESUMABLE_STATES, TERMINAL_STATES } from '../jobs.js';
@@ -41,7 +42,7 @@ export interface ControlMr {
   checkRetryMr(job: Job): void;
   checkMove(job: Job): void;
   moveInRunner(workspaceName: string, ticket: string): Promise<{ state: JobState; iteration: number; branch: string }>;
-  prepareMr(job: Job, sensitive: string[], options?: { onAccepted?: () => Promise<void>; retry?: boolean }): Promise<{ state: JobState; iteration: number; branch: string }>;
+  prepareMr(job: Job, sensitive: string[], options?: { onAccepted?: () => Promise<void>; retry?: boolean; note?: DecisionNote }): Promise<{ state: JobState; iteration: number; branch: string }>;
   retryMrInRunner(workspaceName: string, ticket: string): Promise<{ state: JobState; iteration: number; branch: string }>;
   settled(workspaceName: string, ticket: string): Promise<void>;
 }
@@ -74,7 +75,7 @@ export interface ControlTurns {
   checkSay(job: Job, message: string): void;
   checkQuickFix(job: Job, message: string): void;
   quickFixInRunner(workspaceName: string, ticket: string, message: string): Promise<{ state: JobState; queued: boolean }>;
-  fix(current: Job, content: string, options?: FixOptions): Promise<{ iteration: number; check_after_minutes: number }>;
+  fix(current: Job, content: string, options?: FixOptions, note?: DecisionNote): Promise<{ iteration: number; check_after_minutes: number }>;
   imagesLine(job: Job): { dir: string; names: string[] } | undefined;
   sayInRunner(workspaceName: string, ticket: string, message: string): Promise<{ state: JobState; queued: boolean }>;
   session(job: Job, workspace: Workspace): ImplementerSession;
@@ -647,9 +648,9 @@ export class ControlPart {
       case 'quick_fix':
         return this.#peers.turns.quickFixInRunner(workspace, ticket, request.message);
       case 'fix':
-        return this.#locks.locked(async () => this.#peers.turns.fix(await this.#store.job(workspace, ticket), request.content));
+        return this.#locks.locked(async () => this.#peers.turns.fix(await this.#store.job(workspace, ticket), request.content, {}, { by: { command: 'fix', actor: 'unknown' } }));
       case 'clean':
-        return this.#locks.locked(async () => this.#peers.mr.prepareMr(await this.#store.job(workspace, ticket), request.sensitive));
+        return this.#locks.locked(async () => this.#peers.mr.prepareMr(await this.#store.job(workspace, ticket), request.sensitive, { note: { by: { command: 'mark_clean', actor: 'unknown' } } }));
       case 'review':
         return this.#peers.reviews.retryReviewInRunner(workspace, ticket);
       case 'retry':

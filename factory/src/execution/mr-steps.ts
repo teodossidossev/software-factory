@@ -123,7 +123,7 @@ export interface MrStatus {
 }
 
 export interface MrTurns {
-  fix(current: Job, content: string, options?: FixOptions): Promise<{ iteration: number; check_after_minutes: number }>;
+  fix(current: Job, content: string, options?: FixOptions, note?: import('../decision-records.js').DecisionNote): Promise<{ iteration: number; check_after_minutes: number }>;
   publish(job: Job, live: Live, outcome: Extract<IdleOutcome, { ok: true }>, built: Patch, extraSections: string[]): Promise<{ job: Job; changes: FileChange[] }>;
   session(job: Job, workspace: Workspace): ImplementerSession;
 }
@@ -165,8 +165,8 @@ export class MrPart {
     this.#peers = peers;
     this.#mergeChecks = new MergeChecks({ store, locks, sessions, settings, stop });
     this.#hostReads = new MrHostReads({ store, locks, settings, forge: (job) => this.#forge(job), event: (job, action) => this.#mrEvent(job, action) });
-    this.#tests = new TestStep({ store, locks, sessions, runner, settings, stop, fix: (current, content, options) => this.#peers.turns.fix(current, content, options) });
-    this.#e2e = new E2eStep({ store, locks, sessions, runner, settings, stop, fix: (current, content, options) => this.#peers.turns.fix(current, content, options) });
+    this.#tests = new TestStep({ store, locks, sessions, runner, settings, stop, fix: (current, content, options, note) => this.#peers.turns.fix(current, content, options, note) });
+    this.#e2e = new E2eStep({ store, locks, sessions, runner, settings, stop, fix: (current, content, options, note) => this.#peers.turns.fix(current, content, options, note) });
   }
 
   // The end of a turn of MR preparation (mark_clean). After the MR text turn: validate the text,
@@ -177,11 +177,11 @@ export class MrPart {
   // the second time in a row, stops the job for the user.
   async mrIdle(job: Job, live: Live, outcome: IdleOutcome): Promise<void> {
     const cwd = live.cwd;
-    // The job as last written: with mr_conflict_turn once the conflict turn is under way.
-    let current = job;
+    // The job as last written: with mr_conflict_turn once the conflict turn is under way; used: the session's workspace with what the checks below read from the registry now, for a stop's decision row.
+    let current = job, used: Workspace = { ...live.workspace };
     const needsHuman = async (code: string, message: string): Promise<void> => {
       // from: preparing_mr (#idle calls mrIdle only then)
-      await this.#store.transition(current, 'needs_human', 'mr_turn_end', { code, message });
+      await this.#store.transition(current, 'needs_human', 'mr_turn_end', { code, message }, undefined, { workspace: used });
     };
     try {
       if (await rebaseInProgress(cwd)) {
@@ -198,7 +198,7 @@ export class MrPart {
         return;
       }
       // No commit without a successful last review where the workspace (as #ready reads it) has one, but after a move's conflict turn.
-      const unreviewed = await lastReviewStop(this.#store.jobs, job, (await this.#settings.resolve(job.workspace).catch(() => live.workspace)).lastReviewSkill);
+      const unreviewed = await lastReviewStop(this.#store.jobs, job, (used.lastReviewSkill = (await this.#settings.resolve(job.workspace).catch(() => live.workspace)).lastReviewSkill));
       if (unreviewed !== undefined) {
         await needsHuman('last_review_failed', unreviewed);
         return;
@@ -206,7 +206,7 @@ export class MrPart {
       // The guard's terms, before anything quotes the MR text: an invalid title is masked.
       let terms: GuardTerm[];
       try {
-        terms = await this.#guardTerms(live.workspace);
+        ({ terms, guarded: used.guard } = await this.#guardTerms(live.workspace));
       } catch (error) {
         if (isGuardError(error)) {
           await needsHuman(error.code, error.message);
@@ -214,7 +214,7 @@ export class MrPart {
         }
         throw error;
       }
-      const product = (await this.#settings.resolve(job.workspace).catch(() => live.workspace)).product === true; // as the registry holds it now
+      const product = (used.product = (await this.#settings.resolve(job.workspace).catch(() => live.workspace)).product) === true; // as the registry holds it now
       const written = await readMrText(cwd, job.ticket, product);
       if (!written.ok) {
         await needsHuman(written.code, await maskedMrTextFailure(cwd, job.ticket, written, terms, product));
@@ -598,7 +598,7 @@ export class MrPart {
   // every check has passed, before the job moves on: the gate override, or the Skip.
   // With retry (sf retry, which passes the clean path's accepted paths), the state is
   // checkRetryMr's; the Implementer is told the previous error only when an MR text turn ran.
-  async prepareMr(job: Job, sensitive: string[], options: { onAccepted?: () => Promise<void>; retry?: boolean } = {}): Promise<{ state: JobState; iteration: number; branch: string }> {
+  async prepareMr(job: Job, sensitive: string[], options: { onAccepted?: () => Promise<void>; retry?: boolean; note?: import('../decision-records.js').DecisionNote } = {}): Promise<{ state: JobState; iteration: number; branch: string }> {
     const { workspace: workspaceName, ticket } = job;
     const { onAccepted } = options;
     // Whether the MR text turn is told the previous error: an earlier MR text turn ran.
@@ -644,7 +644,7 @@ export class MrPart {
     // A part records the prepared commit its change now sits on, null once it is on its base.
     const onPart = job.builds_on !== null ? { builds_on_commit: target.onPart ? target.commit : null } : {};
     // from: awaiting_review, or needs_human: the retry and Accept or Skip (checkPrepareMr, checkAcceptGate), the Retry (checkRetryMr)
-    const next = await this.#peers.start.syncTask(workspace, await this.#store.transition({ ...job, target_commit: target.commit, mr_attempts: attempt, mr_conflict_turn: false, ...onPart }, 'preparing_mr', 'prepare_mr'));
+    const next = await this.#peers.start.syncTask(workspace, await this.#store.transition({ ...job, target_commit: target.commit, mr_attempts: attempt, mr_conflict_turn: false, ...onPart }, 'preparing_mr', 'prepare_mr', undefined, undefined, { ...options.note, by: options.retry === true ? { command: 'retry', actor: 'unknown' } : onAccepted !== undefined ? { command: 'accept', actor: 'user' } : options.note?.by ?? 'rule' }));
     // A stop of the test or e2e step ran no MR text turn, and the last review's did not fault the text: the next turn is not told its error.
     const previousError = afterTextTurn && ![...TEST_CODES, ...E2E_CODES, 'last_review_failed'].includes(job.error?.code ?? '') ? job.error?.message : undefined;
     const turn: MrTurn = { targetRef: target.ref, targetCommit: target.commit, attempt, previousError };
@@ -697,10 +697,10 @@ export class MrPart {
 
   // The terms of a check of the guard: the secrets, and the names of the user's other
   // workspaces when the workspace is guarded as the registry holds it now (when it cannot be read,
-  // as in hand).
-  async #guardTerms(workspace: Workspace): Promise<GuardTerm[]> {
+  // as in hand), and that guarded.
+  async #guardTerms(workspace: Workspace): Promise<{ terms: GuardTerm[]; guarded: boolean }> {
     const guarded = (await this.#settings.resolve(workspace.name).catch(() => workspace)).guard === true;
-    return (await checkTerms({ workspace, guarded, configDir: configDir(), stateDir: this.#settings.config.stateDir, envFile: envFilePath() })).terms;
+    return { terms: (await checkTerms({ workspace, guarded, configDir: configDir(), stateDir: this.#settings.config.stateDir, envFile: envFilePath() })).terms, guarded };
   }
 
   // The guard's check of the change at Clean: the worktree's change as the factory would
@@ -709,13 +709,13 @@ export class MrPart {
   async #guardChange(job: Job, workspace: Workspace, cwd: string): Promise<{ state: JobState; iteration: number; branch: string } | undefined> {
     const stop = async (code: string, message: string): Promise<{ state: JobState; iteration: number; branch: string }> => {
       // from: awaiting_review, needs_human (checkPrepareMr, checkRetryMr)
-      const next = await this.#store.transition(job, 'needs_human', 'fix', { code, message });
+      const next = await this.#store.transition(job, 'needs_human', 'fix', { code, message }, undefined, { by: 'rule', ...(guarded === undefined ? {} : { workspace: { ...workspace, guard: guarded } }) });
       return { state: next.state, iteration: next.iteration, branch: next.branch };
     };
-    let terms: GuardTerm[];
+    let terms: GuardTerm[], guarded: boolean | undefined;
     let hits: GuardHit[];
     try {
-      terms = await this.#guardTerms(workspace);
+      ({ terms, guarded } = await this.#guardTerms(workspace));
       const baseCommit = job.base_commit!;
       hits = await scanChange(cwd, baseCommit, await worktreeTree(cwd, baseCommit), terms);
     } catch (error) {
@@ -729,7 +729,7 @@ export class MrPart {
     }
     const fixes = guardFixCount(await readTask(workspace, job.ticket));
     if (fixes < GUARD_MAX_FIXES) {
-      const { iteration } = await this.#peers.turns.fix(job, guardFixContent(hits, terms), { title: 'Guard', fromStop: job.state === 'needs_human' });
+      const { iteration } = await this.#peers.turns.fix(job, guardFixContent(hits, terms), { title: 'Guard', fromStop: job.state === 'needs_human' }, { by: 'rule', workspace: { ...workspace, guard: guarded === true } });
       return { state: 'working', iteration, branch: job.branch };
     }
     const message = `The guard found text that must not be published in this repository, after ${fixes} Guard fixes: ${guardMessage(hits, terms)}. Remove it (sf say, or by hand and sf say), or drop a false positive with a "!" line in guard-terms.txt and sf retry. See the matches with: sf guard ${job.workspace} --worktree ${job.ticket}`;

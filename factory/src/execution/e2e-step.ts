@@ -227,16 +227,16 @@ export class E2eStep {
       }
       if (record.outcome === 'unavailable') {
         // from: preparing_mr (the e2e step)
-        await this.#store.transition(back, 'needs_human', 'tests', { code: E2E_UNAVAILABLE, message: unavailableMessage(record, iteration) });
+        await this.#store.transition(back, 'needs_human', 'tests', { code: E2E_UNAVAILABLE, message: unavailableMessage(record, iteration) }, undefined, { results: [`e2e-${iteration}.json`] });
         return;
       }
       const failed = await this.#store.jobs.failedTests(name, ticket, 'e2e');
       if (failed > E2E_FIX_ROUNDS) {
         // from: preparing_mr (the e2e step)
-        await this.#store.transition(back, 'needs_human', 'tests', { code: E2E_FAILED, message: failedMessage(record, iteration) });
+        await this.#store.transition(back, 'needs_human', 'tests', { code: E2E_FAILED, message: failedMessage(record, iteration) }, undefined, { results: [`e2e-${iteration}.json`] });
         return;
       }
-      await fix(back, e2eFixContent(record), { title: E2E_TITLE, fromTests: true });
+      await fix(back, e2eFixContent(record), { title: E2E_TITLE, fromTests: true }, { results: [`e2e-${iteration}.json`] });
     } catch (error) {
       console.error(error);
       const latest = await this.#store.jobs.read(name, ticket);

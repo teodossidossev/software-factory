@@ -8,6 +8,7 @@ import { join, resolve as resolvePath, sep } from 'node:path';
 import { type ImageRef, jobAttachment, type ResolvedImage, resolveTaskImages, sameImages, withoutImageData } from '../attachments.js';
 import { DEFAULT_TOOL_STALL_MIN } from '../config.js';
 import { targetBranch } from '../continues.js';
+import type { DecisionNote } from '../decision-records.js';
 import { FactoryError } from '../errors.js';
 import { runGit } from '../git.js';
 import { worktreeTree } from '../guard.js';
@@ -465,7 +466,7 @@ export class TurnsPart {
       // The lead line names the user's decisions only; open entries carried along keep their ids.
       const decided = fix.items.filter((item) => item.userNote !== undefined).map((item) => item.id).join(', ');
       // The user decided this Fix: SF_MAX_ITERATIONS does not stop it, only the next review's.
-      await this.fix(job, fixContent(`The user settled the stop (${job.error?.code}): ${decided} to fix.`, fix.items, 'the user'), { ledger: fix.ledger, fromStop: true, byUser: true });
+      await this.fix(job, fixContent(`The user settled the stop (${job.error?.code}): ${decided} to fix.`, fix.items, 'the user'), { ledger: fix.ledger, fromStop: true, byUser: true }, { by: { command: 'settle', actor: 'user' } });
       return 'working';
     }
     if (job.worktree === null || !(await exists(job.worktree))) {
@@ -517,7 +518,8 @@ export class TurnsPart {
   // overLimit: never judged, so never refused (Simplify, once per job).
   // fromTests: the Tests Fix of a failed test run, from preparing_mr.
   // byUser: the Fix of the user's Must fix on a resuming settle, never judged, so never refused.
-  async fix(current: Job, content: string, options: FixOptions = {}): Promise<{ iteration: number; check_after_minutes: number }> {
+  // note: the Fix's decision row: who decided (undefined: unknown) and the result files it came from; its refusal is the limit's rule.
+  async fix(current: Job, content: string, options: FixOptions = {}, note?: DecisionNote): Promise<{ iteration: number; check_after_minutes: number }> {
     const { counts = {}, ledger, fromStop = false, title, fromTests = false, byUser = false } = options;
     const overLimit = options.overLimit === true || fromTests || byUser;
     let job = current;
@@ -545,7 +547,7 @@ export class TurnsPart {
           await this.#store.jobs.writeLedger(workspaceName, ticket, ledger);
         }
         // from: awaiting_review, ready_for_human_review (checkFix), needs_human (fromStop)
-        await this.#store.transition({ ...job, ...judged }, 'needs_human', 'fix', { code: 'iteration_limit', message: iterationLimitMessage(stalled, maxIterations, round, job.iteration) });
+        await this.#store.transition({ ...job, ...judged }, 'needs_human', 'fix', { code: 'iteration_limit', message: iterationLimitMessage(stalled, maxIterations, round, job.iteration) }, undefined, { ...note, by: 'rule' });
         throw new FactoryError('iteration_limit', `${stalled} of the job's review rounds made no progress (SF_MAX_ITERATIONS is ${maxIterations}); the job needs the user.`);
       }
     }
@@ -571,9 +573,9 @@ export class TurnsPart {
     // A commit prepared before this turn is never pushed.
     job = fromTests
       // from: preparing_mr (fromTests)
-      ? await this.#store.transition({ ...job, ...counts, prepared_commit: null }, 'working', 'tests')
+      ? await this.#store.transition({ ...job, ...counts, prepared_commit: null }, 'working', 'tests', undefined, undefined, note)
       // from: awaiting_review, ready_for_human_review (checkFix), needs_human (fromStop)
-      : await this.#store.transition({ ...job, ...counts, ...judged, fixes: job.fixes + 1, prepared_commit: null }, 'working', 'fix');
+      : await this.#store.transition({ ...job, ...counts, ...judged, fixes: job.fixes + 1, prepared_commit: null }, 'working', 'fix', undefined, undefined, note);
     const command = implementCommand(ticket, (await jobSkills(this.#settings.config.stateDir, this.#store.jobs.eventsPath(workspaceName, ticket))).roles.implementer, fix);
     let first = this.withChange(command, ticket, change);
     let blocks: ImageRef[] | undefined;

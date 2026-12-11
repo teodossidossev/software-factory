@@ -5,6 +5,7 @@
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pushedBranch, targetBranch } from '../continues.js';
+import type { Decider } from '../decision-records.js';
 import { FactoryError } from '../errors.js';
 import { runGit } from '../git.js';
 import { askForChanges, commitMessagePath, finishAsk, handOver, remoteBranch, type RemoteBranch, restoreConfig, takeBack, undoHandover } from '../handoff.js';
@@ -28,6 +29,8 @@ const SANDBOXED_STATES = statesWith('sandboxed');
 // another job of the workspace ran, whose sandbox may be using it; a hand-over refused so
 // runs by itself once none runs.
 const CONFIG_LOCKED_CODE = 'config_locked';
+// Who decided a hand-over, for its decision row: the factory's own once the config lock is free (retry), else sf handover.
+const handoverBy = (retry: boolean): Decider => (retry ? 'rule' : { command: 'handover', actor: 'unknown' });
 
 const CONFIG_LOCKED = {
   handover: 'Another job of this workspace is running; the hand-over runs when it ends.',
@@ -377,7 +380,7 @@ export class HandoverPart {
       if (!outcome.ok) {
         if (outcome.error.code === 'handover_interrupted') {
           // from: ready_for_human_review (check above; handOver keeps the state)
-          await this.#store.transition(outcome.job, 'needs_human', 'hand_over', outcome.error);
+          await this.#store.transition(outcome.job, 'needs_human', 'hand_over', outcome.error, undefined, { by: handoverBy(retry) });
         } else if (retry || outcome.error.code === CONFIG_LOCKED_CODE) {
           await this.#store.jobs.write({ ...outcome.job, handoff_skipped: outcome.error });
         }
@@ -388,7 +391,7 @@ export class HandoverPart {
         throw new FactoryError(outcome.error.code, outcome.error.message);
       }
       // from: ready_for_human_review (check above; handOver keeps the state)
-      const next = await this.#store.transition(outcome.job, 'handed_over', 'hand_over', undefined, [content.title, notificationLine((await this.#peers.status.lastFiles(job)) ?? [])]);
+      const next = await this.#store.transition(outcome.job, 'handed_over', 'hand_over', undefined, [content.title, notificationLine((await this.#peers.status.lastFiles(job)) ?? [])], { by: handoverBy(retry) });
       return { state: next.state, branch: next.branch };
     });
   }
@@ -520,7 +523,7 @@ export class HandoverPart {
       // The config and the prefilled commit message go, a worktree left over goes.
       const ended = await this.leaveCheckout(job, workspace, true);
       // from: handed_over (checkHandedOverJob, checked again under the lock)
-      const next = await this.#store.transition({ ...ended, prepared_commit: pushed.commit }, 'pushed', 'pushed_by_user', undefined, [mrMessage((await this.#store.jobs.readMrText(job.workspace, job.ticket)) ?? '').title]);
+      const next = await this.#store.transition({ ...ended, prepared_commit: pushed.commit }, 'pushed', 'pushed_by_user', undefined, [mrMessage((await this.#store.jobs.readMrText(job.workspace, job.ticket)) ?? '').title], { by: done ? { command: 'handed-done', actor: 'unknown' } : 'rule' });
       return { state: next.state, branch: next.branch, commit: pushed.commit, same_tree: pushed.same_tree };
     });
   }

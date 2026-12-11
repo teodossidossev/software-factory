@@ -7,6 +7,8 @@
 import { join } from 'node:path';
 import { withoutImageData } from '../attachments.js';
 import type { Config } from '../config.js';
+import { type DecisionNote, DecisionRecorder } from '../decision-records.js';
+import { observeSettings } from '../decision-settings.js';
 import { FactoryError } from '../errors.js';
 import { GATE_REVIEWER } from '../gate.js';
 import { checkTransition, cutEvent, type Job, type JobAction, type JobState, JobStore, now, RESUMABLE_STATES } from '../jobs.js';
@@ -24,6 +26,7 @@ export type ClearAfter = (workspace: string, except: string | undefined, log: { 
 
 export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, NoticePort, SettingsPort, StopPort {
   readonly jobs: JobStore;
+  readonly decisions: DecisionRecorder;
   readonly config: Config;
   readonly resolve: (name: string) => Promise<Workspace>;
   readonly #onStateChange: StateListener;
@@ -55,6 +58,12 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
   constructor(config: Config, resolve: (name: string) => Promise<Workspace>, onStateChange: StateListener, handbook: string, options: ExecutionOptions) {
     this.config = config;
     this.jobs = new JobStore(config.stateDir);
+    this.decisions = new DecisionRecorder({
+      jobs: this.jobs, lockDir: join(config.stateDir, 'locks', 'decisions'),
+      // The workspace as the classic step used it: the one its site gives, else the live session's
+      // (frozen when it started) when the job has one, else the registry's entry now.
+      observe: (job, ticket, used) => observeSettings(config, async () => used ?? this.live.get(`${job.workspace}/${job.ticket}`)?.workspace ?? resolve(job.workspace), this.jobs, job, ticket),
+    });
     this.resolve = resolve;
     this.#onStateChange = onStateChange;
     this.handbook = handbook;
@@ -107,8 +116,9 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
 
   // Every state change after the first: refused (illegal_transition) before anything is written
   // unless JOB_TRANSITIONS allows it. action: the step that changes the state, a literal
-  // at every call site.
-  async transition(job: Job, to: JobState, action: JobAction, error?: { code: string; message: string }, lines?: string[]): Promise<Job> {
+  // at every call site. The state change's decision row (note: who decided, the result files) is
+  // recorded around its write; a refused change has none, and the record never changes its outcome.
+  async transition(job: Job, to: JobState, action: JobAction, error?: { code: string; message: string }, lines?: string[], note?: DecisionNote): Promise<Job> {
     checkTransition(job.state, to, action);
     const from = job.state;
     // What a pause interrupted is kept only while the job is paused or parked on a usage limit (with
@@ -122,11 +132,13 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
       ...(to === 'ready_for_human_review' && skipped !== undefined ? { handoff_skipped: skipped } : {}),
       ...(handover !== undefined && (to === 'handed_over' || handover.step !== null) ? { handover } : {}),
     };
-    await this.jobs.write(next);
-    await this.jobs.appendEvent(job.workspace, job.ticket, {
-      ts: next.updated_at,
-      iteration: job.iteration,
-      state: { from, to, ...(error !== undefined ? { error } : {}) },
+    await this.decisions.record(next, from, job.iteration, action, note, async () => {
+      await this.jobs.write(next);
+      await this.jobs.appendEvent(job.workspace, job.ticket, {
+        ts: next.updated_at,
+        iteration: job.iteration,
+        state: { from, to, ...(error !== undefined ? { error } : {}) },
+      });
     });
     try {
       this.#onStateChange(next, from, lines);

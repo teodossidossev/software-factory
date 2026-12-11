@@ -8,6 +8,7 @@ import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { acceptFindings } from '../src/accepted-findings.js';
 import {
   capExplainInput, currentExplanation, EXPLAIN_SCHEMA, type ExplainInput, type ExplainModel, type ExplainOutput, Explainer, explanationLines, explanationPath,
   actionCommand, type ExplanationRecord, ledgerStopEntries, MAX_EXPLANATION_WORDS, outputProblem, readExplanation, stopAnswers, taskGoal,
@@ -158,7 +159,7 @@ test('explain: a job entering needs_human gets one file with its stop; the input
   const data = dataOf(call!.prompt);
   assert.deepEqual(data.task, { title: 'Rows of the collection editor', goal: '## Goal and agreed basis\n\nThe undescribed expressions share one row.' });
   assert.deepEqual(data.stop, { code: 'escalated', message: 'The stop of escalated.' });
-  assert.deepEqual(data.entries, [{ id: 'R5', severity: 'major', path: 'src/editor.ts', problem: 'Problem of R5.', expected: 'Expected of R5.', response: 'Keep the user\'s shared row or the Task file\'s one row each?', dispute: null }]);
+  assert.deepEqual(data.entries, [{ id: 'R5', severity: 'major', status: 'escalated', path: 'src/editor.ts', problem: 'Problem of R5.', expected: 'Expected of R5.', response: 'Keep the user\'s shared row or the Task file\'s one row each?', dispute: null }]);
   assert.deepEqual(data.report, { done: 'Shared the row.', open_questions: 'Should the row be shared?' });
   // The user's messages of the last two iterations, the rules block cut; not the factory's prompts.
   assert.deepEqual(data.your_messages, [{ iteration: 2, at: '2026-11-06T09:30:00.000Z', text: 'Let the undescribed expressions share one row.' }]);
@@ -493,6 +494,30 @@ test('ledgerStopEntries (SF-131): at iteration_limit the open blocker and major 
   assert.equal(ledgerStopEntries('gate_rounds', ledger), null);
 });
 
+test('ledgerStopEntries after an Accept whose MR preflight failed: the stop lists its open or unsettled entries and those this Accept settled, accepted_risk; an older accepted risk and another iteration\'s Accept are not listed', () => {
+  const older = entry('R1', 'accepted_risk', { settled: { decision: 'accept', note: 'Accepted over review_churn in iteration 2.', at: T0 } });
+  const ledger = [
+    older, entry('R2', 'open'), entry('R3', 'contested', { evidence: 'a.ts:1', dispute: { reviewer: 'codex', iteration: 3, reason: 'No.' } }), entry('R4', 'fixed'),
+    entry('R5', 'escalated'), entry('R6', 'open', { severity: 'nit' }),
+  ];
+  for (const code of ['review_churn', 'review_disputed'] as const) {
+    // The Accept wrote its settlement before the target check failed: the stop stays in place.
+    const accepted = acceptFindings({ ledger, code, iteration: 3, gateItems: [{ path: 'b.ts', problem: 'New.', expected: 'Better.', severity: 'major', reopens: '', caused_by: 'R4' }], at: T0 }).ledger;
+    // An entry opened again after the Accept (another reviewer's round) is listed as open.
+    const after = [...accepted, entry('R8', 'open')];
+    const listed = ledgerStopEntries(code, after, 3)!;
+    const expected = code === 'review_churn'
+      ? [['R2', 'accepted_risk'], ['R3', 'accepted_risk'], ['R6', 'accepted_risk'], ['R7', 'accepted_risk'], ['R8', 'open']]
+      : [['R2', 'accepted_risk'], ['R3', 'accepted_risk'], ['R5', 'escalated'], ['R6', 'accepted_risk'], ['R7', 'accepted_risk']];
+    assert.deepEqual(listed.map((found) => [found.id, found.status]), expected, code);
+    // Without the iteration, or for another iteration or stop code, today's list alone.
+    const today = code === 'review_churn' ? ['R8'] : ['R5'];
+    assert.deepEqual(ledgerStopEntries(code, after)?.map((found) => found.id), today, code);
+    assert.deepEqual(ledgerStopEntries(code, after, 4)?.map((found) => found.id), today, code);
+    assert.deepEqual(ledgerStopEntries(code === 'review_churn' ? 'review_disputed' : 'review_churn', after, 3)?.map((found) => found.id), code === 'review_churn' ? ['R5'] : ['R8'], code);
+  }
+});
+
 test('stopAnswers (SF-128): tests_failed offers Accept with a clean review; tests_unavailable Retry first, then Accept; both Send a message and Abort', () => {
   const accept = ['Accept and prepare MR', 'sf accept app T-1'];
   const retry = ['Retry', 'sf retry app T-1'];
@@ -511,7 +536,7 @@ test('the cap: an input over the limit loses the user\'s messages first (oldest 
   const input: ExplainInput = {
     task: { title: 'Title', goal: 'Goal.' },
     stop: { code: 'escalated', message: 'M'.repeat(200) },
-    entries: [{ id: 'R1', severity: 'major', path: 'a.ts', problem: 'P'.repeat(50), expected: 'E'.repeat(300), response: 'Q'.repeat(50), dispute: null }],
+    entries: [{ id: 'R1', severity: 'major', status: 'escalated', path: 'a.ts', problem: 'P'.repeat(50), expected: 'E'.repeat(300), response: 'Q'.repeat(50), dispute: null }],
     report: { done: 'D'.repeat(300), open_questions: 'O'.repeat(300) },
     your_messages: [{ iteration: 2, at: null, text: 'old'.repeat(100) }, { iteration: 3, at: null, text: 'new'.repeat(100) }],
     answers: [{ label: 'Abort', command: 'sf abort app T-1' }],

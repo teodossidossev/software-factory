@@ -2,10 +2,13 @@
 // the user skipped, the review findings not fixed and an Accept over a stop. The Merge request screen
 // shows them under the text (mr-view); they never go into the MR text, the commit or the merge request.
 import { claudeReviews, type Job, type JobStore } from './jobs.js';
-import { type LedgerEntry, notFixed, notFixedLine } from './ledger.js';
+import { type LedgerEntry, type LedgerStop, notFixed, notFixedLine } from './ledger.js';
 import { itemLine, oneLine, type ReviewItem, uniqueNits } from './review.js';
 import { ACCEPTED_HEADING, FINDINGS_HEADING, NITS_HEADING, SIMPLIFY_HEADING } from './rules.js';
 import { type Suggestion, suggestionLine } from './simplify.js';
+
+// The stops of the ledger (LedgerStop) an Accept takes on.
+const LEDGER_STOPS: readonly string[] = ['review_churn', 'review_disputed'] satisfies LedgerStop[];
 
 export type NotesStore = Pick<JobStore, 'readReview' | 'readGate' | 'readLedger' | 'readGateOverride' | 'readSimplify'>;
 
@@ -46,7 +49,8 @@ async function skippedSuggestions(jobs: NotesStore, job: Job): Promise<Suggestio
 // The user's Accept over a stop of the job's iteration, for a job without the Claude review or at
 // the Fix round limit: its gate override's code, with the Claude review off after gate_failed or
 // gate_budget the note that no reviewer passed the iteration, then what went unapplied (the gate's
-// error, or one line per item, the ledger entries already listed as not fixed aside). None without
+// error, or one line per item, the ledger entries already listed as not fixed aside, and after a
+// ledger stop the gate's nits listed under the nits not applied aside). None without
 // such an override (an Accept over the gate of a job with the Claude review).
 async function acceptedLines(jobs: NotesStore, job: Job, ledger: LedgerEntry[]): Promise<string[]> {
   const override = await jobs.readGateOverride(job.workspace, job.ticket, job.iteration);
@@ -61,6 +65,8 @@ async function acceptedLines(jobs: NotesStore, job: Job, ledger: LedgerEntry[]):
     return [...lines, `- The gate failed: ${oneLine(override.unapplied)}`];
   }
   const listed = new Set(notFixed(ledger).map((entry) => entry.id));
-  const unapplied = override.unapplied.filter((item) => item.id === undefined || !listed.has(item.id));
+  // After a ledger stop the override's gate nits (no id) are the iteration's: listed under the nits not applied alone.
+  const nitsListed = LEDGER_STOPS.includes(override.code);
+  const unapplied = override.unapplied.filter((item) => (item.id === undefined ? !(nitsListed && item.severity === 'nit') : !listed.has(item.id)));
   return [...lines, ...unapplied.map((item) => `- ${item.id !== undefined ? `${item.id} ` : ''}${itemLine(item)}`)];
 }

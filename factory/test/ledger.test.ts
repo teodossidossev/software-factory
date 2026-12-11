@@ -250,7 +250,7 @@ test('the reviewers\' prompt carries the settled findings (every entry not open)
     '- R2 · contested · major · `a.ts`: Problem of R2. Response: Already there. Evidence: a.ts:7',
     '- R3 · accepted_risk · major · `a.ts`: Problem of R3. The user decided: accept the risk (Known.)',
   ]);
-  assert.match(prompt, /Do not raise a settled finding again, nor a narrower variant of it\./);
+  assert.match(prompt, /Do not raise a settled finding again, nor a narrower variant of it\. An accepted risk stays settled: if you report the same defect again, even in different words, set `reopens` to its id\./);
   assert.match(prompt, /set `reopens` to its id and say why/);
   assert.match(prompt, /`caused_by`/);
   assert.deepEqual(settledLines([entry('R1', 'open')]), ['None.']);
@@ -316,9 +316,28 @@ test('reopens and caused_by are a ledger id or "" in both reviewers\' schema: an
   }
 });
 
+test('after an Accept: an exact repeat of the accepted finding is dropped, a distinct major on the same path with the same caused_by is new and churns, the stop names only it', () => {
+  const accepted = entry('R2', 'accepted_risk', { reviewer: 'codex', iteration: 2, asked: 2, path: 'b.ts', problem: 'The fix broke b.', caused_by: 'R1', settled: { decision: 'accept', note: 'Accepted over review_churn in iteration 2.', at: '2026-12-11T00:00:00.000Z' } });
+  const ledger = [entry('R1', 'fixed', { response: 'Done.' }), accepted];
+  const repeat = item('b.ts', 'The fix broke b.', 'major', { caused_by: 'R1' });
+  const distinct = item('b.ts', 'The fix also drops the header of b.', 'major', { caused_by: 'R1' });
+  const applied = applyVerdict({ ledger, items: [repeat, distinct], extra: [], reviewer: 'codex', iteration: 3 });
+  assert.deepEqual([applied.kind, applied.kind === 'stop' ? applied.code : ''], ['stop', 'review_churn']);
+  assert.deepEqual(applied.dropped, [repeat]);
+  const message = applied.kind === 'stop' ? applied.message : '';
+  assert.match(message, /^Every blocker and major item of Codex's review was caused by an earlier fix: \[major\] `b\.ts` \(caused by R1, the fix of: Problem of R1\.\): The fix also drops the header of b\. The fixes are making the findings\./);
+  assert.ok(!message.includes('The fix broke b.'), message);
+  // The ledger is as it was: no entry for the stop's item, the accepted one untouched.
+  assert.deepEqual(applied.ledger, ledger);
+  // The same words with the cause's id in reopens: still the accepted risk's repeat, dropped; R1 is not reopened.
+  const namingCause = item('b.ts', 'the fix broke B.', 'major', { reopens: 'R1' });
+  const again = applyVerdict({ ledger, items: [namingCause], extra: [], reviewer: 'codex', iteration: 3, decides: true });
+  assert.deepEqual([again.kind, again.dropped, again.ledger.map((found) => [found.id, found.status, found.reopened])], ['clean', [namingCause], [['R1', 'fixed', 0], ['R2', 'accepted_risk', 0]]]);
+});
+
 test('a stop message with oversized facts stays within its bound and keeps its question whole: dispute, churn (both kinds), escalation', () => {
   const long = 'x'.repeat(5000);
-  const question = /Accept and prepare the MR \(when Claude's review of the iteration is clean; the open findings go unapplied\), continue \(sf settle the entries or sf say\), or back to planning \(abort, keeping the branch\)\?$/;
+  const question = /Accept and prepare the MR \(when Claude's review of the iteration is clean; the open findings are recorded as accepted risks for the rest of the job\), continue \(sf settle the entries or sf say\), or back to planning \(abort, keeping the branch\)\?$/;
   const contested = ['R1', 'R2', 'R3'].map((id) => entry(id, 'contested', { problem: long, response: long, evidence: 'a.ts:1' }));
   const disputed = applyVerdict({ ledger: contested, items: contested.map((e) => item('a.ts', long, 'major', { reopens: e.id, expected: long } as Partial<ReviewItem>)), extra: [], reviewer: 'codex', iteration: 2 });
   const fixed = ['R1', 'R2'].map((id) => entry(id, 'fixed', { reopened: 1, problem: long, response: long }));
@@ -344,7 +363,7 @@ test('a stop message with oversized facts stays within its bound and keeps its q
 });
 
 test('a stop over many findings keeps its question whole: the id list and the facts are capped, the rest counted', () => {
-  const question = /Accept and prepare the MR \(when Claude's review of the iteration is clean; the open findings go unapplied\), continue \(sf settle the entries or sf say\), or back to planning \(abort, keeping the branch\)\?$/;
+  const question = /Accept and prepare the MR \(when Claude's review of the iteration is clean; the open findings are recorded as accepted risks for the rest of the job\), continue \(sf settle the entries or sf say\), or back to planning \(abort, keeping the branch\)\?$/;
   const ids = Array.from({ length: 60 }, (_, index) => `R${index + 1}`);
   const contested = ids.map((id) => entry(id, 'contested', { response: 'Done.', evidence: 'a.ts:1' }));
   const disputed = applyVerdict({ ledger: contested, items: ids.map((id) => item('a.ts', 'Wrong.', 'major', { reopens: id })), extra: [], reviewer: 'codex', iteration: 2 });

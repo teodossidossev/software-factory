@@ -330,7 +330,8 @@ export class ToolCallCounter {
 
 // What a stopped job waits on, for its card: the suggestions of the last simplification
 // pass and the lines they save (simplify_offered), the ledger entries to settle (escalated,
-// review_disputed: the ledger's unsettled ones), the open ones (review_churn), the items of the last gate (gate_rounds,
+// review_disputed: the ledger's unsettled ones), the open ones (review_churn), with those an Accept over the stop
+// settled in the job's iteration (ledgerStopEntries), the items of the last gate (gate_rounds,
 // gate_budget); none for any other stop; null unless the job is needs_human.
 async function stopOf(jobs: JobStore, job: Job): Promise<{ items: unknown[]; saves_lines: number | null } | null> {
   if (job.state !== 'needs_human') {
@@ -342,7 +343,7 @@ async function stopOf(jobs: JobStore, job: Job): Promise<{ items: unknown[]; sav
     const items = record !== undefined && 'suggestions' in record ? record.suggestions : [];
     return { items, saves_lines: items.reduce((sum, item) => sum + item.saves_lines, 0) };
   }
-  const entries = ledgerStopEntries(code ?? '', await jobs.readLedger(job.workspace, job.ticket));
+  const entries = ledgerStopEntries(code ?? '', await jobs.readLedger(job.workspace, job.ticket), job.iteration);
   if (entries !== null) {
     return { items: entries, saves_lines: null };
   }

@@ -312,7 +312,7 @@ test('a runner killed while the gate of a job without the Claude review runs: th
   }
 });
 
-test('Accept without the Claude review: over review_churn the ledger\'s open findings and the churned item go unapplied and are listed on the Merge request screen; over gate_failed it says no reviewer passed the iteration', async () => {
+test('Accept without the Claude review: over review_churn the churned item goes unapplied as an accepted risk and is listed once on the Merge request screen; over gate_failed it says no reviewer passed the iteration', async () => {
   const env = await newEnv('setting-accept', settingEnv());
   const repo = await newRepo(env, 'setting-accept-repo', false);
   await putTask(env, repo, 'S-7', 'Churn');
@@ -324,7 +324,8 @@ test('Accept without the Claude review: over review_churn the ledger\'s open fin
     { write: { 'a.txt': '1\n' } },
     { write: { '.software-factory/S-8.mr.md': mrText('feat(S-8): Failed gate') }, text: 'prepared' },
   ]);
-  const caused = { ...FIX, items: [{ ...SECOND, caused_by: 'R1' }] };
+  const nit = { path: 'c.txt', problem: 'The name of c is vague.', expected: 'A clearer name.', severity: 'nit' };
+  const caused = { ...FIX, items: [{ ...SECOND, caused_by: 'R1' }, nit] };
   await codexScript(env, [{ output: FIX }, { output: caused }, { exitCode: 3, stderr: 'codex broke' }]);
   const jobs = new JobStore(env.state);
   const served = await serve(env);
@@ -338,11 +339,17 @@ test('Accept without the Claude review: over review_churn the ledger\'s open fin
     await waitFor(served, 'S-7', 'ready_for_human_review', 2);
     const override = await jobs.readGateOverride('app', 'S-7', 2);
     assert.equal(override?.code, 'review_churn');
-    assert.deepEqual(Array.isArray(override?.unapplied) && override.unapplied.map((item) => item.problem), [SECOND.problem]);
+    // The churned item under its ledger id; the gate's nit without an id, as no accepted risk.
+    assert.deepEqual(Array.isArray(override?.unapplied) && override.unapplied.map((item) => [item.id ?? null, item.problem]), [['R2', SECOND.problem], [null, nit.problem]]);
+    assert.deepEqual((await jobs.readLedger('app', 'S-7')).map((entry) => [entry.id, entry.status]), [['R1', 'fixed'], ['R2', 'accepted_risk']]);
     const mr = (await jobs.readMrText('app', 'S-7'))!;
     assert.ok(!mr.includes('### Accepted over a stop') && !mr.includes('The user accepted'), mr);
     const notes = await mrNotes(jobs, (await jobs.read('app', 'S-7'))!);
-    assert.match(notes, /### Accepted over a stop\n- The user accepted iteration 2 over review_churn\.\n- \[major\] `README\.md`: It greets no one\. Expected: It greets the reader\./);
+    // The churned item is an accepted risk under its id, listed once: not again under the Accept; the
+    // nit only under the nits not applied.
+    assert.ok(notes.startsWith('### Nits not applied\n- [nit] `c.txt`: The name of c is vague. Expected: A clearer name.\n\n'), notes);
+    assert.equal(notes.split(nit.problem).length, 2, notes);
+    assert.ok(notes.endsWith('### Review findings not fixed\n- R2 [major, accepted risk] `README.md`: It greets no one. — Accepted over review_churn in iteration 2.\n\n### Accepted over a stop\n- The user accepted iteration 2 over review_churn.'), notes);
     assert.doesNotMatch(notes, /No reviewer passed/);
     assert.deepEqual(await reviewFiles(env, 'S-7'), []);
 

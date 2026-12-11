@@ -593,12 +593,12 @@ export class MrPart {
     });
   }
 
-  // The work of mark_clean, also run for a clean verdict of the review. Only under the lock.
-  // With onAccepted (acceptGate, which checked the state), the user's Accept is recorded by it once
+  // The work of mark_clean, also run for a clean verdict of the review. Only under the lock. With beforeGuard (an Accept over a
+  // ledger stop), what the Accept settles is written once the marked paths, the worktree and the turn are checked, just before the
+  // guard, and stays whatever follows. With onAccepted (acceptGate, which checked the state), the user's Accept is recorded by it once
   // every check has passed, before the job moves on: the gate override, or the Skip.
-  // With retry (sf retry, which passes the clean path's accepted paths), the state is
-  // checkRetryMr's; the Implementer is told the previous error only when an MR text turn ran.
-  async prepareMr(job: Job, sensitive: string[], options: { onAccepted?: () => Promise<void>; retry?: boolean; note?: import('../decision-records.js').DecisionNote } = {}): Promise<{ state: JobState; iteration: number; branch: string }> {
+  // With retry (sf retry, which passes the clean path's accepted paths), the state is checkRetryMr's; the Implementer is told the previous error only when an MR text turn ran.
+  async prepareMr(job: Job, sensitive: string[], options: { beforeGuard?: () => Promise<void>; onAccepted?: () => Promise<void>; retry?: boolean; note?: import('../decision-records.js').DecisionNote } = {}): Promise<{ state: JobState; iteration: number; branch: string }> {
     const { workspace: workspaceName, ticket } = job;
     const { onAccepted } = options;
     // Whether the MR text turn is told the previous error: an earlier MR text turn ran.
@@ -624,9 +624,9 @@ export class MrPart {
     }
     const workspace = live?.workspace ?? (await this.#settings.resolve(workspaceName));
     const cwd = job.worktree;
-    // A rebase left in progress when sf serve restarted during a conflict turn: aborted before the
-    // guard reads the worktree, so it sees the change and not the target's files.
+    // A rebase left in progress when sf serve restarted during a conflict turn: aborted before the guard reads the worktree, so it sees the change and not the target's files.
     await this.#locks.gitLocked(workspaceName, () => abortRebase(cwd));
+    await options.beforeGuard?.();
     const guarded = await this.#guardChange(job, workspace, cwd);
     if (guarded !== undefined) {
       return guarded;

@@ -252,7 +252,7 @@ test('RD-4: a contested rule finding the rule finds again stops on review_disput
   }
 });
 
-test('RD-7: sf accept over review_disputed with a standing rule finding prepares the MR; the disputed rule entry is listed as unapplied', async () => {
+test('RD-7: sf accept over review_disputed with a standing rule finding prepares the MR; the disputed rule entry is listed as unapplied and settled as an accepted risk', async () => {
   const { env, jobs, served } = await disputed('rules-accept', 'RC-8', [mrTurn('RC-8')]);
   try {
     const accepted = await runCli(env, ['accept', 'app', 'RC-8']);
@@ -262,7 +262,7 @@ test('RD-7: sf accept over review_disputed with a standing rule finding prepares
     assert.equal(override?.code, 'review_disputed');
     assert.deepEqual(Array.isArray(override?.unapplied) && override.unapplied.map((item) => [item.id, item.path, item.problem]), [['R1', 'a.ts', "Breaks the workspace's rule no-todo."]]);
     const notes = await mrNotes(jobs, (await jobs.read('app', 'RC-8'))!);
-    assert.ok(notes.includes("R1 [major, contested] `a.ts`: Breaks the workspace's rule no-todo."), notes);
+    assert.ok(notes.includes("R1 [major, accepted risk] `a.ts`: Breaks the workspace's rule no-todo. — Accepted over review_disputed in iteration 2."), notes);
   } finally {
     await stop(served);
   }

@@ -8,13 +8,14 @@
 // decides the round settles the open entries, a clean Claude verdict beside the gate's fix in a joint
 // round does not.
 import assert from 'node:assert/strict';
-import { readFile, stat } from 'node:fs/promises';
+import { readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { JobStore } from '../src/jobs.js';
 import { mrNotes } from '../src/mr-notes.js';
-import { FINDINGS_HEADING } from '../src/rules.js';
-import { call, codexLog, codexScript, fakeCodex, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, waitFor } from './support/harness.js';
+import { saveRegistry } from '../src/registry.js';
+import { FINDINGS_HEADING, NITS_HEADING } from '../src/rules.js';
+import { call, codexLog, codexScript, fakeCodex, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, waitFor } from './support/harness.js';
 
 const ITEM = { path: 'README.md', problem: 'It greets the world.', expected: 'It greets the reader.', severity: 'major' };
 const FIX = { verdict: 'fix', summary: 'The greeting is wrong.', items: [ITEM], accepted_sensitive: [] };
@@ -83,7 +84,7 @@ test('escalation: the Fix section has ids, the Implementer escalates R1, the job
     const mr = (await jobs.readMrText('app', 'L-1'))!;
     assert.ok(!mr.includes(FINDINGS_HEADING) && !mr.includes('R1 [major'), mr);
     const notes = await mrNotes(jobs, (await jobs.read('app', 'L-1'))!);
-    assert.ok(notes.includes(`${FINDINGS_HEADING}\n- R1 [major, accepted risk] \`README.md\`: It greets the world. — English only.`), notes);
+    assert.ok(notes.includes(`${FINDINGS_HEADING}\n- R1 [major, accepted risk] \`README.md\`: It greets the world. — English only. Should it greet in English or German?`), notes);
   } finally {
     await stop(served);
   }
@@ -221,13 +222,13 @@ test('a contested undeclared sensitive path the review still does not accept is 
     const mr = (await jobs.readMrText('app', 'L-7'))!;
     assert.ok(!mr.includes(FINDINGS_HEADING) && !mr.includes('R1 [major'), mr);
     const notes = await mrNotes(jobs, (await jobs.read('app', 'L-7'))!);
-    assert.ok(notes.includes('- R1 [major, accepted risk] `package.json`: Undeclared sensitive path. — The tests need npm.'), notes);
+    assert.ok(notes.includes('- R1 [major, accepted risk] `package.json`: Undeclared sensitive path. — The tests need npm. The tests run with npm: a.txt:1 Evidence: a.txt:1.'), notes);
   } finally {
     await stop(served);
   }
 });
 
-test('dispute: the Implementer contests R1 with evidence, the gate reopens it (review_disputed with both positions); Accept prepares the MR with R1 unapplied and listed as contested', async () => {
+test('dispute: the Implementer contests R1 with evidence, the gate reopens it (review_disputed with both positions); Accept settles R1 as an accepted risk and prepares the MR, the notes keep the contest', async () => {
   const env = await newEnv('ledger-dispute', { SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'full', SF_CODEX: fakeCodex });
   const repo = await newRepo(env, 'ledger-dispute-repo', false);
   await putTask(env, repo, 'L-3', 'Greet the reader');
@@ -258,10 +259,15 @@ test('dispute: the Implementer contests R1 with evidence, the gate reopens it (r
     const override = await jobs.readGateOverride('app', 'L-3', 2);
     assert.equal(override?.code, 'review_disputed');
     assert.deepEqual(Array.isArray(override?.unapplied) && override.unapplied.map((item) => item.id ?? item.problem), ['R1']);
+    // The disputed contest is settled as an accepted risk for the rest of the job, the contest kept.
+    const [settled] = await jobs.readLedger('app', 'L-3');
+    assert.deepEqual([settled!.status, settled!.dispute, settled!.settled?.decision, settled!.settled?.note, settled!.response, settled!.evidence], [
+      'accepted_risk', null, 'accept', 'Accepted over review_disputed in iteration 2.', 'The reader is greeted already at README.md:1', 'README.md:1',
+    ]);
     const mr = (await jobs.readMrText('app', 'L-3'))!;
     assert.ok(!mr.includes(FINDINGS_HEADING) && !mr.includes('R1 [major'), mr);
     const notes = await mrNotes(jobs, (await jobs.read('app', 'L-3'))!);
-    assert.ok(notes.includes(`${FINDINGS_HEADING}\n- R1 [major, contested] \`README.md\`: It greets the world. — The reader is greeted already at README.md:1 Evidence: README.md:1.`), notes);
+    assert.ok(notes.includes(`${FINDINGS_HEADING}\n- R1 [major, accepted risk] \`README.md\`: It greets the world. — Accepted over review_disputed in iteration 2. The reader is greeted already at README.md:1 Evidence: README.md:1.`), notes);
   } finally {
     await stop(served);
   }
@@ -281,8 +287,9 @@ test('churn: every blocking item caused by a fix stops the job (review_churn) fo
   ]);
   const caused = { ...FIX, items: [{ path: 'b.txt', problem: 'The fix broke b.', expected: 'b works.', severity: 'major', caused_by: 'R1' }] };
   await reviewScript(env, [{ output: FIX }, { output: caused }, { output: CLEAN }, { output: CLEAN }]);
-  // Each round is joint: the gate is clean beside Claude's churn, and churns beside clean Claude verdicts.
-  await codexScript(env, [{ output: CLEAN }, { output: CLEAN }, { output: FIX }, { output: caused }]);
+  const nit = { path: 'c.txt', problem: 'The name of c is vague.', expected: 'A clearer name.', severity: 'nit' };
+  // Each round is joint: the gate is clean beside Claude's churn, and churns (with a nit) beside clean Claude verdicts.
+  await codexScript(env, [{ output: CLEAN }, { output: CLEAN }, { output: FIX }, { output: { ...caused, items: [...caused.items, nit] } }]);
   const served = await serve(env);
   try {
     // Claude: R1, then an item its fix caused.
@@ -292,7 +299,8 @@ test('churn: every blocking item caused by a fix stops the job (review_churn) fo
     assert.match(byClaude.error.message, /caused by R1/);
     assert.match((await runCli(env, ['accept', 'app', 'L-4'])).stderr, /needs a clean Claude review of the last iteration \(2\); it says fix/);
     const jobs = new JobStore(env.state);
-    assert.equal((await jobs.readLedger('app', 'L-4')).length, 1);
+    // The refused Accept settled nothing.
+    assert.deepEqual((await jobs.readLedger('app', 'L-4')).map((entry) => [entry.id, entry.status, entry.settled]), [['R1', 'fixed', null]]);
     // sf reset archives the job and its ledger with it.
     assert.equal((await runCli(env, ['reset', 'app', 'L-4'])).code, 0);
     assert.equal(await exists(join(env.state, 'jobs', 'app', 'L-4', 'ledger.json')), false);
@@ -303,13 +311,83 @@ test('churn: every blocking item caused by a fix stops the job (review_churn) fo
     const byCodex = await waitFor(served, 'L-5', 'needs_human', 2);
     assert.equal(byCodex.error.code, 'review_churn');
     assert.match(byCodex.error.message, /Codex's review was caused by an earlier fix/);
+    // The MR preflight fails after the Accept settled the finding (the base cannot be resolved): the
+    // stop stays, the gate's item is an accepted risk under a new id, its cause kept.
+    git(repo, 'branch', '-m', 'main', 'main-away');
+    const failed = await runCli(env, ['accept', 'app', 'L-5']);
+    assert.match(failed.stderr, /The base "main" was not found/);
+    assert.deepEqual([(await jobs.read('app', 'L-5'))!.state, (await jobs.read('app', 'L-5'))!.error?.code], ['needs_human', 'review_churn']);
+    const settledNote = 'Accepted over review_churn in iteration 2.';
+    const afterFailure = await jobs.readLedger('app', 'L-5');
+    assert.deepEqual(afterFailure.map((entry) => [entry.id, entry.status, entry.reviewer, entry.iteration, entry.asked, entry.caused_by, entry.settled?.note ?? null]), [
+      ['R1', 'fixed', 'codex', 1, 1, '', null], ['R2', 'accepted_risk', 'codex', 2, 2, 'R1', settledNote],
+    ]);
+    assert.equal(await jobs.readGateOverride('app', 'L-5', 2), undefined);
+    // The Accept again: the same ids, no entry twice.
+    git(repo, 'branch', '-m', 'main-away', 'main');
     const accepted = await runCli(env, ['accept', 'app', 'L-5']);
     assert.equal(accepted.code, 0, accepted.stderr);
     await waitFor(served, 'L-5', 'ready_for_human_review', 2);
+    assert.deepEqual(await jobs.readLedger('app', 'L-5'), afterFailure);
     const override = await jobs.readGateOverride('app', 'L-5', 2);
     assert.equal(override?.code, 'review_churn');
-    // The gate's item that churned goes unapplied.
-    assert.deepEqual(Array.isArray(override?.unapplied) && override.unapplied.map((item) => item.problem), ['The fix broke b.']);
+    // The gate's item that churned goes unapplied under its ledger id; the nit without an id.
+    assert.deepEqual(Array.isArray(override?.unapplied) && override.unapplied.map((item) => [item.id ?? null, item.problem]), [['R2', 'The fix broke b.'], [null, nit.problem]]);
+    // The notes: the accepted finding once, with its id; the nit only under the nits not applied.
+    const notes = await mrNotes(jobs, (await jobs.read('app', 'L-5'))!);
+    assert.ok(notes.includes(`${FINDINGS_HEADING}\n- R2 [major, accepted risk] \`b.txt\`: The fix broke b. — ${settledNote}`), notes);
+    assert.equal(notes.split('The fix broke b.').length, 2, notes);
+    assert.ok(notes.includes(`${NITS_HEADING}\n- [nit] \`c.txt\`: The name of c is vague. Expected: A clearer name.`), notes);
+    assert.equal(notes.split(nit.problem).length, 2, notes);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('an Accept survives a Guard fix: the churned gate item without an id becomes an accepted risk before the guard, the next gate sees its id, a reworded repeat naming it is dropped, the notes list it', async () => {
+  const env = await newEnv('ledger-accept-guard', { SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'full', SF_CODEX: fakeCodex });
+  const repo = await newRepo(env, 'ledger-accept-guard-repo', false);
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, guard: true } } }, env.config);
+  await writeFile(join(env.config, 'guard-terms.txt'), 'zebra\n');
+  await putTask(env, repo, 'L-11', 'Greet the reader');
+  await script(env, [
+    { write: { 'README.md': 'hello world\n' } },
+    { write: { 'README.md': 'hello reader\n', 'a.txt': 'a zebra crossing\n' }, text: '| R1 | fixed | Done. |' },
+    { write: { 'a.txt': 'a crossing\n' }, text: 'Removed the term.' },
+    { write: { '.software-factory/L-11.mr.md': mrText('feat(L-11): Greet the reader') }, text: 'prepared' },
+  ]);
+  const caused = { path: 'b.txt', problem: 'The fix broke b.', expected: 'b works.', severity: 'major', caused_by: 'R1' };
+  const reworded = { path: 'b.txt', problem: 'b still fails after the greeting change.', expected: 'b works.', severity: 'major', reopens: 'R2', caused_by: '' };
+  await reviewScript(env, [{ output: CLEAN }, { output: CLEAN }, { output: CLEAN }]);
+  await codexScript(env, [{ output: FIX }, { output: { ...FIX, items: [caused] } }, { output: { ...FIX, items: [reworded] } }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'L-11' });
+    const stopped = await waitFor(served, 'L-11', 'needs_human', 2);
+    assert.equal(stopped.error.code, 'review_churn');
+    const jobs = new JobStore(env.state);
+    // Accept beside a clean Claude review: the guard finds the term and writes a Guard fix; the Accept stays.
+    const accepted = await runCli(env, ['accept', 'app', 'L-11']);
+    assert.equal(accepted.code, 0, accepted.stderr);
+    assert.match(await taskFile(repo, 'L-11'), /^## Fix 2: Guard$/m);
+    assert.equal(await jobs.readGateOverride('app', 'L-11', 2), undefined);
+    await waitFor(served, 'L-11', 'ready_for_human_review', 3);
+    const ledger = await jobs.readLedger('app', 'L-11');
+    assert.deepEqual(ledger.map((entry) => [entry.id, entry.status, entry.path, entry.caused_by, entry.settled?.note ?? null]), [
+      ['R1', 'fixed', 'README.md', '', null], ['R2', 'accepted_risk', 'b.txt', 'R1', 'Accepted over review_churn in iteration 2.'],
+    ]);
+    // The gate of the Guard fix's iteration saw R2 settled and was told to name it when it repeats it.
+    const gates = await codexLog(env);
+    assert.equal(gates.length, 3);
+    assert.ok(gates[2]!.prompt.includes('- R2 · accepted_risk · major · `b.txt`: The fix broke b. The user decided: accept the risk (Accepted over review_churn in iteration 2.)'), gates[2]!.prompt);
+    assert.ok(gates[2]!.prompt.includes('An accepted risk stays settled: if you report the same defect again, even in different words, set `reopens` to its id.'));
+    // Its reworded repeat was dropped: no stop, no Fix.
+    const gate = await jobs.readGate('app', 'L-11', 3);
+    assert.ok(gate !== undefined && 'verdict' in gate);
+    assert.deepEqual(gate.dropped, [reworded]);
+    assert.deepEqual((await taskFile(repo, 'L-11')).match(/^## Fix \d+.*$/gm), ['## Fix 1', '## Fix 2: Guard']);
+    const notes = await mrNotes(jobs, (await jobs.read('app', 'L-11'))!);
+    assert.ok(notes.includes(`${FINDINGS_HEADING}\n- R2 [major, accepted risk] \`b.txt\`: The fix broke b. — Accepted over review_churn in iteration 2.`), notes);
   } finally {
     await stop(served);
   }

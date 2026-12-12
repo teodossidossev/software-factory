@@ -19,12 +19,15 @@ export type Path = readonly (string | number)[];
 // earlier occurrences, a field the problem also turns on), which the caller may cite instead.
 export type Problem = { path: Path; message: string; alternatives?: Path[] };
 
-type Placed = { node: Node; path: Path; ancestors: Node[]; entry: number; exit: number };
+export type Placed = { node: Node; path: Path; ancestors: Node[]; entry: number; exit: number };
 
+// Whether a transition from one placed node to another is backward, into the source's own subtree
+// or onto itself: the edges that need a cap, and the only ones the evaluator charges.
+export const isBackward = (from: Placed, to: Placed): boolean => to.entry <= from.exit;
 
 // Every node of the flow in depth-first child order, with its path, its ancestors (itself last)
 // and its entry and exit numbers.
-function place(flow: Group): Placed[] {
+export function place(flow: Group): Placed[] {
   const placed: Placed[] = [];
   let counter = 0;
   const visit = (node: Node, path: Path, ancestors: Node[]): void => {
@@ -274,7 +277,7 @@ class Checker {
       }
       if (siblingBranches(from, to)) {
         this.#problem(at('to'), 'A transition cannot join two branches of a parallel group.');
-      } else if (to.entry <= from.exit && transition.cap === undefined) {
+      } else if (isBackward(from, to) && transition.cap === undefined) {
         this.#problem(at('cap'), 'A backward or self transition requires a cap.');
       }
     });

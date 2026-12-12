@@ -55,9 +55,14 @@ export function formatDiagnostic(diagnostic: Diagnostic): string {
   return `${diagnostic.file}${at}: ${diagnostic.path}: ${diagnostic.message}`;
 }
 
+// The validated merged template: the template's limits and transitions in their order (an overlay
+// changes neither), its parallel groups' join filled in. The evaluator's input
+// (src/workflow-evaluator.ts).
+export type EffectiveWorkflow = Template;
+
 export type LoadedWorkflow = {
-  // The effective workflow, its parallel groups' join filled in.
-  workflow: Template;
+  // The effective workflow.
+  workflow: EffectiveWorkflow;
   // The template's file name, and the overlay's path in the settings folder when there is one.
   template: string;
   overlay?: string;

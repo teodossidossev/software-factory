@@ -37,16 +37,21 @@ const distinct = (values: readonly unknown[]): boolean => new Set(values).size =
 // definition ($defs, the recursive parts); uniqueItems marks a list that refuses repeats.
 const definitions = z.registry<{ id?: string; uniqueItems?: true }>();
 
+// A result's blocking severities, worst first: a findings result with neither counts as a pass.
+export const BLOCKING_SEVERITIES = ['blocker', 'major'] as const;
+export type BlockingSeverity = (typeof BLOCKING_SEVERITIES)[number];
+
+// A result predicate's blocking_severity matches the named result's highest blocking severity.
 export type Predicate =
   | { fact: string; equals: boolean }
-  | { result: string; status: Status }
+  | { result: string; status: Status; blocking_severity?: BlockingSeverity }
   | { all: Predicate[] }
   | { any: Predicate[] }
   | { not: Predicate };
 
 const predicateSchema:z.ZodType<Predicate> = z.xor([
   z.strictObject({ fact: id, equals: z.boolean() }),
-  z.strictObject({ result: id, status }),
+  z.strictObject({ result: id, status, blocking_severity: z.enum(BLOCKING_SEVERITIES).optional() }),
   z.strictObject({ get all() { return z.array(predicateSchema); } }),
   z.strictObject({ get any() { return z.array(predicateSchema); } }),
   z.strictObject({ get not() { return predicateSchema; } }),
@@ -96,7 +101,7 @@ const stepSchema =z.strictObject({
 });
 
 export type Step = z.output<typeof stepSchema>;
-type Status =(typeof STATUSES)[number];
+export type Status =(typeof STATUSES)[number];
 export type Group = { id: string; kind: 'sequential'; children: Node[] } | { id: string; kind: 'parallel'; join: 'all_pass'; children: Node[] };
 export type Node = Group | Step;
 
@@ -122,7 +127,12 @@ sequentialSchema.register(definitions, { id: 'sequential_group' });
 parallelSchema.register(definitions, { id: 'parallel_group' });
 nodeSchema.register(definitions, { id: 'node' });
 
-const cap = z.xor([positiveInt, z.strictObject({ setting: z.literal('SF_MAX_ITERATIONS'), counter: z.literal('stalled_review_rounds') })]);
+// The settings an edge's cap may name; the caller resolves each to a positive integer. A cap
+// counts the edge's own traversals; the stalled-round policies are limits, not caps.
+export const CAP_SETTINGS = ['SF_MAX_ITERATIONS', 'SF_GATE_MAX_ROUNDS'] as const;
+export type CapSetting = (typeof CAP_SETTINGS)[number];
+const cap = z.xor([positiveInt, z.strictObject({ setting: z.enum(CAP_SETTINGS) })]);
+export type Cap = z.output<typeof cap>;
 const transition = z.strictObject({
   id,
   from: z.strictObject({ node: id, status }),
@@ -144,11 +154,28 @@ const bindings = z.strictObject({
   commands: z.record(id, command).optional(),
 });
 
+// The job's limits. The three caps the evaluator applies (src/workflow-evaluator.ts), each null
+// when off: iterations, the accepted backward and self traversals across all edges; cost_usd, the
+// Claude USD; codex_tokens, the Codex input plus output tokens. The rest are the classic progress
+// and executor policies the adapters apply; an omitted one sets no policy. Each with the setting
+// whose config.ts default classic.yaml carries:
+// stalled_review_rounds (SF_MAX_ITERATIONS) and stalled_gate_rounds (SF_GATE_MAX_ROUNDS), the
+// review and gate rounds without progress; implementer_max_turns (SF_MAX_TURNS);
+// implementer_turn_limit_continues (SF_TURN_LIMIT_CONTINUES, 0 turns them off); review_max_turns
+// (SF_REVIEW_MAX_TURNS); gate_token_budget, round.ts's gateBudget (tokens_per_block for every
+// started changed_lines_per_block changed lines, at least one block).
 const limits = z.strictObject({
   iterations: positiveInt.nullable(),
   cost_usd: z.number().positive().nullable(),
   codex_tokens: positiveInt.nullable(),
+  stalled_review_rounds: positiveInt.optional(),
+  stalled_gate_rounds: positiveInt.optional(),
+  implementer_max_turns: positiveInt.optional(),
+  implementer_turn_limit_continues: z.int().min(0).optional(),
+  review_max_turns: positiveInt.optional(),
+  gate_token_budget: z.strictObject({ tokens_per_block: positiveInt, changed_lines_per_block: positiveInt }).optional(),
 });
+export type Limits = z.output<typeof limits>;
 
 export const templateSchema = z.strictObject({
   schema_version: z.literal(1),

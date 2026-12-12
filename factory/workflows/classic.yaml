@@ -118,10 +118,22 @@ bindings:
       setting: test_command
     e2e:
       setting: e2e_command
+# The caps the evaluator applies are off; the rest are config.ts's defaults of the classic
+# progress and executor policies (SF_MAX_ITERATIONS, SF_GATE_MAX_ROUNDS, SF_MAX_TURNS,
+# SF_TURN_LIMIT_CONTINUES, SF_REVIEW_MAX_TURNS, SF_GATE_MAX_TOKENS for every started 2000 changed
+# lines), which the adapters apply.
 limits:
   iterations: null
   cost_usd: null
   codex_tokens: null
+  stalled_review_rounds: 3
+  stalled_gate_rounds: 5
+  implementer_max_turns: 150
+  implementer_turn_limit_continues: 1
+  review_max_turns: 60
+  gate_token_budget:
+    tokens_per_block: 5000000
+    changed_lines_per_block: 2000
 flow:
   id: job
   kind: sequential
@@ -250,7 +262,8 @@ transitions:
     to: fix
     cap:
       setting: SF_MAX_ITERATIONS
-      counter: stalled_review_rounds
+  # An ordinary failure of the simplification pass goes on into the MR preparation (delivery's
+  # first step), as the classic flow does.
   - id: simplify_failed
     from:
       node: simplify

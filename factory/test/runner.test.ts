@@ -1,12 +1,17 @@
 // The job's runner (SF-042): each job's turns run in a detached `sf run`, which outlives sf serve,
 // is the only runner of its job, stops on abort, takes say while a turn runs as the next turn, and
 // whose job a restarted sf serve leaves alone. End to end with the real sf serve and CLI and the
-// fake Claude Code, plus the lock and the request queue on their own.
+// fake Claude Code, plus the lock and the request queue on their own. Each turn a runner starts
+// leaves one Implementer record (src/implementer-results.ts), the Report and the decision rows name
+// the last one, a park holds the record's reset, and a turn whose runner never settled it is
+// recorded interrupted once.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, readdir, readFile, rename, stat, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { ACTIVE_RECEIPT, type ImplementerResult, parseImplementerResult } from '../src/implementer-results.js';
 import { JobStore } from '../src/jobs.js';
 import { liveOwner, tryLock, withLock } from '../src/pid-lock.js';
 import { enqueue, hasRequests, runJob, type RunnerRequest, Runners, takeRequest } from '../src/runner.js';
@@ -41,6 +46,32 @@ async function until(what: string, condition: () => Promise<boolean>): Promise<v
 }
 
 const lockOf = (state: string, ticket: string): string => join(state, 'jobs', 'app', ticket, 'runner.pid');
+
+// The Implementer records of a job directory in attempt order, each parsed (a record that does not
+// parse fails the test) with its reference.
+type Made = ImplementerResult & { ref: { path: string; sha256: string } };
+async function records(dir: string): Promise<Made[]> {
+  const names = (await readdir(dir)).filter((name) => /^implementer\.result-.+\.json$/.test(name)).sort();
+  return Promise.all(names.map(async (name) => {
+    const bytes = await readFile(join(dir, name));
+    const parsed = parseImplementerResult(JSON.parse(bytes.toString('utf8')));
+    assert.ok(parsed !== undefined, name);
+    return { ...parsed, ref: { path: name, sha256: createHash('sha256').update(bytes).digest('hex') } };
+  }));
+}
+const brief = (made: Made): string => `${made.implementer.kind}/${made.implementer.outcome}/${made.implementer.disposition}/${made.iteration}`;
+
+// The decision rows of a job directory.
+async function rows(dir: string): Promise<Array<Record<string, any>>> {
+  const text = await readFile(join(dir, 'decisions.jsonl'), 'utf8').catch(() => '');
+  return text.split('\n').filter((line) => line !== '').map((line) => JSON.parse(line) as Record<string, any>);
+}
+
+// The row of the nth (0-based) state change by action, once appended.
+async function rowOf(dir: string, action: string, nth = 0): Promise<Record<string, any>> {
+  await until(`the ${action} row`, async () => (await rows(dir)).filter((row) => row.action === action).length > nth);
+  return (await rows(dir)).filter((row) => row.action === action)[nth]!;
+}
 
 // The pid of a process that has ended.
 async function deadPid(): Promise<number> {
@@ -107,6 +138,10 @@ test('abort stops the runner: the turn ends unpublished, the lock goes, and so d
     assert.equal(await exists(join(env.state, 'worktrees', 'app', 'B-1', 'late.txt')), false);
     const job = await call(served, 'check', { workspace: 'app', ticket: 'B-1' });
     assert.deepEqual([job.state, job.iteration], ['aborted', 0]);
+    // The aborted turn: one record, interrupted; no receipt left.
+    const dir = join(env.state, 'jobs', 'app', 'B-1');
+    assert.deepEqual((await records(dir)).map(brief), ['implementation/interrupted/interrupted/1']);
+    assert.equal(await exists(join(dir, ACTIVE_RECEIPT)), false);
   } finally {
     await stop(served);
   }
@@ -130,9 +165,189 @@ test('say while a turn runs is queued in the runner and runs as the next turn of
     const log = await fakeLog(env);
     assert.deepEqual(log.map((entry) => entry.prompt), [await jobPrompt(env, '/implement .software-factory/Q-1.md', 'Q-1', 1), await jobPrompt(env, 'also this', 'Q-1', 1)]);
     assert.ok(log[1]!.argv.includes(`--resume=${log[0]!.sessionId}`));
+    // One record per turn, both of iteration 1; the Report and its publish row name the said turn's.
+    const jobs = new JobStore(env.state);
+    const dir = jobs.dir('app', 'Q-1');
+    const made = await records(dir);
+    assert.deepEqual(made.map(brief), ['implementation/done/completed/1', 'implementation/done/completed/1']);
+    assert.deepEqual((await jobs.readMeta('app', 'Q-1', 1)).implementer_result, made[1]!.ref);
+    assert.deepEqual((await rowOf(dir, 'publish')).results, [made[1]!.ref]);
+    // The same session: the said turn's USD is the growth of its total (the fake reports 0.0123 for both).
+    assert.deepEqual(made.map((record) => record.metrics.cost_usd), [0.0123, 0]);
+    assert.deepEqual(made.map((record) => [record.metrics.model, record.metrics.model_version, record.metrics.effort, record.metrics.tokens]), [[null, 'fake-model', null, null], [null, 'fake-model', null, null]]);
+    assert.equal(await exists(join(dir, ACTIVE_RECEIPT)), false);
   } finally {
     await stop(served);
   }
+});
+
+test('a killed runner leaves its turn\'s receipt: sf serve\'s start records the turn interrupted, once; a later start adds nothing', async () => {
+  const env = await newEnv('runner-killed');
+  const repo = await newRepo(env, 'runner-killed-repo', false);
+  await putTask(env, repo, 'K-1', 'Killed');
+  await script(env, [{ delayMs: 15_000, write: { 'late.txt': 'never\n' } }]);
+  const dir = join(env.state, 'jobs', 'app', 'K-1');
+  let served = await serve(env);
+  await call(served, 'start', { workspace: 'app', ticket: 'K-1' });
+  await turnsStarted(env, 1);
+  const pid = Number((await readFile(lockOf(env.state, 'K-1'), 'utf8')).trim().split(' ')[0]);
+  const receipt = JSON.parse(await readFile(join(dir, ACTIVE_RECEIPT), 'utf8')) as Record<string, unknown>;
+  assert.deepEqual([receipt.iteration, receipt.kind], [1, 'implementation']);
+  await stop(served, 'SIGKILL');
+  process.kill(-pid, 'SIGKILL');
+  await until('the runner to die', async () => !alive(pid));
+  assert.deepEqual(await records(dir), []);
+  served = await serve(env);
+  try {
+    const checked = await call(served, 'check', { workspace: 'app', ticket: 'K-1' });
+    assert.deepEqual([checked.state, checked.error?.code], ['needs_human', 'serve_restarted']);
+    const made = await records(dir);
+    assert.deepEqual(made.map(brief), ['implementation/interrupted/interrupted/1']);
+    assert.equal(made[0]!.attempt, receipt.attempt);
+    assert.deepEqual(made[0]!.metrics, { seconds: null, cost_usd: null, tokens: null, model: null, model_version: null, effort: null, role: 'only' });
+    assert.equal(await exists(join(dir, ACTIVE_RECEIPT)), false);
+  } finally {
+    await stop(served);
+  }
+  served = await serve(env);
+  try {
+    assert.equal((await records(dir)).length, 1);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('usage limits, Pause and Resume: each park holds its record\'s reset (parsed, then the 30-minute fallback) and names the record; a paused turn is interrupted; the Report names the resumed turn', async () => {
+  const env = await newEnv('runner-parks');
+  const repo = await newRepo(env, 'runner-parks-repo', false);
+  await putTask(env, repo, 'P-1', 'Parks');
+  await script(env, [
+    { subtype: 'error_during_execution', errors: ["You've hit your limit · try again in 2 hours"] },
+    { subtype: 'error_during_execution', errors: ["You've hit your limit"] },
+    { delayMs: 15_000, write: { 'late.txt': 'never\n' } },
+    { write: { 'a.txt': 'a\n' }, text: 'done after the resume' },
+  ]);
+  const jobs = new JobStore(env.state);
+  const dir = jobs.dir('app', 'P-1');
+  const parkedAt = async (other?: string): Promise<import('../src/jobs.js').Job> => {
+    await until('the park', async () => {
+      const job = await jobs.read('app', 'P-1');
+      return job?.state === 'waiting_limit' && job.paused?.at !== other;
+    });
+    return (await jobs.read('app', 'P-1'))!;
+  };
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'P-1' });
+    const first = await parkedAt();
+    let made = await records(dir);
+    assert.deepEqual(made.map(brief), ['implementation/usage_limit/parked/1']);
+    assert.deepEqual(made[0]!.implementer.provider_limit, { provider: 'claude', resets_at: first.limit!.resets_at });
+    assert.equal(Date.parse(first.limit!.resets_at) - Date.parse(first.paused!.at), 2 * 3600_000);
+    assert.deepEqual((await rowOf(dir, 'park')).results, [made[0]!.ref]);
+    assert.equal((await runCli(env, ['resume', 'app', 'P-1'])).code, 0);
+    const second = await parkedAt(first.paused!.at);
+    made = await records(dir);
+    assert.deepEqual(made.map(brief), ['implementation/usage_limit/parked/1', 'implementation/usage_limit/parked/1']);
+    assert.deepEqual(made[1]!.implementer.provider_limit, { provider: 'claude', resets_at: second.limit!.resets_at });
+    assert.equal(Date.parse(second.limit!.resets_at) - Date.parse(second.paused!.at), 30 * 60_000);
+    assert.deepEqual((await rowOf(dir, 'park', 1)).results, [made[1]!.ref]);
+    assert.equal((await runCli(env, ['resume', 'app', 'P-1'])).code, 0);
+    await turnsStarted(env, 3);
+    const paused = await runCli(env, ['pause', 'app', 'P-1']);
+    assert.equal(paused.code, 0, paused.stderr);
+    made = await records(dir);
+    assert.deepEqual(made.map(brief).slice(2), ['implementation/interrupted/interrupted/1']);
+    assert.equal(await exists(join(dir, ACTIVE_RECEIPT)), false);
+    assert.equal((await runCli(env, ['resume', 'app', 'P-1'])).code, 0);
+    await waitFor(served, 'P-1', 'awaiting_review', 1);
+    made = await records(dir);
+    assert.deepEqual(made.map(brief), ['implementation/usage_limit/parked/1', 'implementation/usage_limit/parked/1', 'implementation/interrupted/interrupted/1', 'implementation/done/completed/1']);
+    assert.deepEqual((await jobs.readMeta('app', 'P-1', 1)).implementer_result, made[3]!.ref);
+    assert.deepEqual((await rowOf(dir, 'publish')).results, [made[3]!.ref]);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('fix rounds: a resumed session in a new runner has no USD baseline for its first turn; a fresh fix round\'s session starts from 0', async () => {
+  for (const fresh of [false, true]) {
+    const env = await newEnv(`runner-fix-${fresh ? 'fresh' : 'resume'}`, fresh ? { SF_FIX_SESSION: 'fresh' } : {});
+    const repo = await newRepo(env, `runner-fix-${fresh ? 'fresh' : 'resume'}-repo`, false);
+    await putTask(env, repo, 'F-1', 'Fix');
+    await script(env, [{ write: { 'a.txt': 'a\n' }, costTotal: 0.25 }, { write: { 'a.txt': 'b\n' }, costTotal: 0.5 }]);
+    const served = await serve(env);
+    try {
+      await call(served, 'start', { workspace: 'app', ticket: 'F-1' });
+      await waitFor(served, 'F-1', 'awaiting_review', 1);
+      // The first runner ends: the fix round runs in a new runner, which resumes or starts a session.
+      await until('the first runner to end', async () => !(await exists(lockOf(env.state, 'F-1'))));
+      await call(served, 'request_fix', { workspace: 'app', ticket: 'F-1', content: '1. a.txt: again.' });
+      await waitFor(served, 'F-1', 'awaiting_review', 2);
+    } finally {
+      await stop(served);
+    }
+    const jobs = new JobStore(env.state);
+    const made = await records(jobs.dir('app', 'F-1'));
+    assert.deepEqual(made.map(brief), ['implementation/done/completed/1', 'implementation/done/completed/2']);
+    assert.deepEqual(made.map((record) => record.metrics.cost_usd), [0.25, fresh ? 0.5 : null], fresh ? 'fresh' : 'resume');
+    assert.deepEqual(await Promise.all([1, 2].map(async (n) => (await jobs.readMeta('app', 'F-1', n)).implementer_result)), made.map((record) => record.ref));
+  }
+});
+
+test('reset while a turn runs: the archived directory holds the interrupted turn\'s record and no receipt; no job directory is made again', async () => {
+  const env = await newEnv('runner-reset');
+  const repo = await newRepo(env, 'runner-reset-repo', false);
+  await putTask(env, repo, 'R-1', 'Reset');
+  await script(env, [{ delayMs: 15_000, write: { 'late.txt': 'never\n' } }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'R-1' });
+    await turnsStarted(env, 1);
+    const reset = await runCli(env, ['reset', 'app', 'R-1']);
+    assert.equal(reset.code, 0, reset.stderr);
+    const archived = /^archived: (jobs\/app\/R-1\.\d{8}T\d{6}Z)$/m.exec(reset.stdout)![1]!;
+    assert.deepEqual((await records(join(env.state, archived))).map(brief), ['implementation/interrupted/interrupted/1']);
+    assert.equal(await exists(join(env.state, archived, ACTIVE_RECEIPT)), false);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    assert.equal(await exists(join(env.state, 'jobs', 'app', 'R-1')), false);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('a record that cannot be written (a job directory that is a link) leaves the classic routing as it is: the iteration is published, its Report and row name no record, and the gap is one line', async () => {
+  const env = await newEnv('runner-gap');
+  const repo = await newRepo(env, 'runner-gap-repo', false);
+  await putTask(env, repo, 'G-1', 'Gap');
+  await script(env, [{ write: { 'a.txt': 'a\n' }, text: 'first' }, { write: { 'b.txt': 'b\n' }, text: 'second' }]);
+  const jobs = new JobStore(env.state);
+  const dir = jobs.dir('app', 'G-1');
+  let served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'G-1' });
+    await waitFor(served, 'G-1', 'awaiting_review', 1);
+  } finally {
+    await stop(served);
+  }
+  const real = join(env.state, 'elsewhere-G-1');
+  await rename(dir, real);
+  await symlink(real, dir);
+  served = await serve(env);
+  try {
+    const said = await runCli(env, ['say', 'app', 'G-1', 'more']);
+    assert.equal(said.code, 0, said.stderr);
+    const published = await waitFor(served, 'G-1', 'awaiting_review', 2);
+    assert.match(published.report, /^second\n/);
+  } finally {
+    await stop(served);
+  }
+  assert.deepEqual((await records(real)).map(brief), ['implementation/done/completed/1']);
+  assert.equal((await jobs.readMeta('app', 'G-1', 2)).implementer_result, undefined);
+  const publish = (await rows(real)).filter((row) => row.action === 'publish');
+  assert.equal(publish.length, 2);
+  assert.equal(publish[1]!.results, undefined);
+  assert.match(await readFile(join(real, 'runner.log'), 'utf8'), /review results: app\/G-1: implementer: an attempt's result could not be recorded; the classic outcome stands\n/);
 });
 
 test('the lock: refused while its owner lives, taken over when the owner is gone, released by its owner only', async () => {

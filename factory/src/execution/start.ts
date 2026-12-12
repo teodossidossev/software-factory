@@ -11,6 +11,7 @@ import type { Decider } from '../decision-records.js';
 import { FactoryError } from '../errors.js';
 import { checklistPath } from '../findings-checklist.js';
 import { runGit } from '../git.js';
+import { recoverInterrupted } from '../implementer-results.js';
 import { claudeReviewDecision, fixSessionDecision } from '../config.js';
 import { buildsOnPoint, buildsOnTarget, notReadyAtStart } from '../builds-on.js';
 import { startBranch, taskContinues } from '../continues.js';
@@ -197,6 +198,10 @@ export class StartPart {
     }
     if (['working', 'preparing_mr', 'awaiting_review'].includes(job.state) && (await runners.owner(job.workspace, job.ticket)) !== undefined) {
       return;
+    }
+    // A turn whose runner ended without settling it: recorded as interrupted (no runner owns the job).
+    if ((await runners.owner(job.workspace, job.ticket)) === undefined) {
+      await recoverInterrupted(this.#store.jobs.dir(job.workspace, job.ticket), job, job.created_at);
     }
     if (job.state === 'awaiting_review') {
       if (startRunners && (await this.resumable(job))) {

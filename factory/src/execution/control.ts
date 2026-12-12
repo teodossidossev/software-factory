@@ -8,7 +8,8 @@ import { changedImages, type ImageRef, jobAttachment, type JobAttachment, type R
 import type { DecisionNote } from '../decision-records.js';
 import { FactoryError } from '../errors.js';
 import { GATE_REVIEWER } from '../gate.js';
-import { claudeReviews, type Job, type JobState, LIMIT_RETRY_MS, now, PAUSABLE_STATES, type PauseStep, RESUMABLE_STATES, TERMINAL_STATES } from '../jobs.js';
+import { recoverInterrupted } from '../implementer-results.js';
+import { claudeReviews, type Job, type JobState, now, PAUSABLE_STATES, type PauseStep, RESUMABLE_STATES, TERMINAL_STATES } from '../jobs.js';
 import { type Decision, SIMPLIFIER } from '../ledger.js';
 import { gitBusy } from '../mr.js';
 import { factoryPrompt } from '../prompts.js';
@@ -20,7 +21,7 @@ import { actedVerdict, REVIEWER } from '../review.js';
 import type { RunnerRequest } from '../runner.js';
 import { withoutDropped } from '../stops.js';
 import { readTask, TASK_DIR, taskDiff, taskSha256 } from '../task-file.js';
-import type { UsageLimit } from '../usage-limit.js';
+import { resolveParkLimit, type UsageLimit } from '../usage-limit.js';
 import { deleteBranch, removeWorktree } from '../worktree.js';
 import type { ImplementerSession } from '../session.js';
 import type { JobStorePort, LivePort, LockPort, RunnerPort, SettingsPort, StopPort } from './ports.js';
@@ -274,19 +275,21 @@ export class ControlPart {
   // pause would leave it (paused: from working for the turn, awaiting_review for a round; the
   // interrupted event, so the round is due again on Resume; a simplification pass not used up), with
   // the limit: its provider and when the run queue goes on (the parsed reset, else paused.at + 30
-  // minutes). Nothing of the round is recorded. Only under the lock, in the runner.
-  async park(job: Job, step: PauseStep, limit: UsageLimit): Promise<void> {
+  // minutes). Nothing of the round is recorded. Only under the lock, in the runner. prepared: the
+  // Implementer turn's settlement already resolved the limit (resolveParkLimit) at its time at, and
+  // recorded result (job-relative), named in the decision row.
+  async park(job: Job, step: PauseStep, limit: UsageLimit, prepared?: { at: string; result?: string }): Promise<void> {
     const from = job.state === 'working' ? 'working' as const : 'awaiting_review' as const;
     const iteration = from === 'working' ? job.iteration + 1 : job.iteration;
-    const at = now();
-    const resetsAt = limit.resets_at ?? new Date(Date.parse(at) + LIMIT_RETRY_MS).toISOString();
+    const at = prepared?.at ?? now();
+    const resetsAt = resolveParkLimit(limit, at).resets_at;
     // The pass runs again on Resume: its one run per job was not used up.
     const { simplify_iteration: _started, ...withoutPass } = job;
     const parked: Job = { ...(step === 'simplify' ? withoutPass : job), paused: { from, step, at }, limit: { provider: limit.provider, resets_at: resetsAt } };
     const reviewer = { review: REVIEWER, gate: GATE_REVIEWER, simplify: SIMPLIFIER, turn: undefined }[step];
     await this.#store.jobs.appendEvent(job.workspace, job.ticket, { ts: at, iteration, type: 'interrupted', step, ...(reviewer !== undefined ? { reviewer } : {}) });
     // from: working (#idle), awaiting_review (#reviewed, #gated, #simplifyEnded: current)
-    await this.#store.transition(parked, 'waiting_limit', 'park');
+    await this.#store.transition(parked, 'waiting_limit', 'park', undefined, undefined, prepared?.result === undefined ? undefined : { results: [prepared.result] });
   }
 
   // The run queue's step for a parked job whose limit reset, in sf serve. The job is read
@@ -500,6 +503,8 @@ export class ControlPart {
     // leftover config lock goes as after a turn's end, unless another job runs.
     const job = await this.#store.jobs.read(workspace, ticket).catch(() => undefined);
     if (job !== undefined) {
+      // A turn the ended runner never settled (killed): recorded as interrupted.
+      await recoverInterrupted(this.#store.jobs.dir(workspace, ticket), job, job.created_at);
       await this.#sessions.afterSession(job, job.state === 'working' || job.state === 'preparing_mr' ? job.iteration + 1 : job.iteration);
     }
   }

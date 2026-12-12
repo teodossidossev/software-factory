@@ -117,6 +117,24 @@ export interface MergeRequestStatus extends MergeRequest {
   pipeline?: PipelineSummary;
   // When merged: the host's merge time, verbatim, only when it is a valid time (src/merge-time.ts).
   merged_at?: string;
+  // The account id of its author (GitHub's user.id, GitLab's author.id) as a string, when the host gives one.
+  author_id?: string;
+}
+
+// A read's options: one signal that ends every request of the read (src/mr-findings.ts gives one
+// of 60 seconds), the bodies' reads included.
+export interface ReadOptions {
+  signal?: AbortSignal;
+}
+
+// One root comment of a merge request as the findings read counts it, text-free: its id (GitHub's
+// namespaced by kind: diff-, conversation- or review-; GitLab's the discussion's first note's), its
+// author's account id, its time and whether it is a bot's.
+export interface SnapshotRoot {
+  id: string;
+  author_id: string;
+  created_at: string;
+  bot: boolean;
 }
 
 export type MergedRequest = MergeRequest & { merged_at: string; merge_commit?: string };
@@ -134,7 +152,7 @@ export interface Forge {
   // read page by page to the last, latest merged_at first; an entry of another branch, base or (GitLab)
   // project, or without a valid merged_at (src/merge-time.ts), is dropped. merge_commit: the host's merge (GitLab: or squash) commit.
   findMerged(branch: string, base: string): Promise<MergedRequest[]>;
-  status(number: number): Promise<MergeRequestStatus>;
+  status(number: number, options?: ReadOptions): Promise<MergeRequestStatus>;
   // Merges an open, mergeable merge request; mr_not_open or mr_not_mergeable (the host's reason)
   // otherwise. GitHub: merge method merge with the host's commit title; GitLab: PUT .../merge.
   // With head (the commit the merge check tested), the host merges only while the branch is there.
@@ -144,9 +162,11 @@ export interface Forge {
   // the host has no such branch (already deleted). Any other answer throws, as merge does.
   deleteBranch(branch: string): Promise<'deleted' | 'gone'>;
   // Read only (src/forge-comments.ts): the open merge requests of the project, newest update
-  // first, at most 50; the review threads of one, oldest first.
+  // first, at most 50; the review threads of one, oldest first; with snapshot, its published root
+  // comments instead (SnapshotRoot), every page read, or a failure.
   openRequests(): Promise<OpenRequest[]>;
   threads(number: number): Promise<ReviewThread[]>;
+  threads(number: number, options: ReadOptions & { snapshot: true }): Promise<SnapshotRoot[]>;
 }
 
 // Which host a workspace's origin is on, and why the merge request actions are off when they are:
@@ -205,6 +225,12 @@ export function forgeFor(origin: string | undefined, settings: ForgeSettings): F
   if (!choice.ok) {
     throw new FactoryError(choice.code, `Merge requests are off for this workspace: ${choice.reason}.`);
   }
+  return forgeOfChoice(choice);
+}
+
+// The Forge of a host chooseForge chose, for the project choice.path names (each part encoded in
+// the requests, so the path is given decoded).
+export function forgeOfChoice(choice: Extract<ForgeChoice, { ok: true }>): Forge {
   if (choice.kind === 'github') {
     return githubForge(new HostClient(choice, 'GitHub'), choice.path);
   }
@@ -301,7 +327,18 @@ export class HostClient {
     return this.clean(parts.join('; '));
   }
 
-  async request(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body?: unknown): Promise<Reply> {
+  // signal: the read's own (ReadOptions), beside the request's REQUEST_TIMEOUT_MS; either ends the
+  // request and the read of its body.
+  async request(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body?: unknown, signal?: AbortSignal): Promise<Reply> {
+    const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+    const ended = signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
+    const unreachable = (error: unknown): FactoryError => {
+      const cause = (error as { cause?: { code?: string } }).cause?.code;
+      const why = timeout.aborted ? `no reply within ${REQUEST_TIMEOUT_MS / 1000} s`
+        : signal?.aborted === true ? 'the read ran past its time limit'
+          : `${this.clean((error as Error).message)}${cause !== undefined ? ` (${cause})` : ''}`;
+      return new FactoryError('mr_host_unreachable', `${this.name} did not answer: ${why}.`);
+    };
     const headers: Record<string, string> = {
       authorization: `Bearer ${this.#token}`,
       accept: this.#kind === 'github' ? 'application/vnd.github+json' : 'application/json',
@@ -315,14 +352,17 @@ export class HostClient {
         method, headers, ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
         // A redirect would carry the token elsewhere.
         redirect: 'manual',
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        signal: ended,
       });
     } catch (error) {
-      const cause = (error as { cause?: { code?: string } }).cause?.code;
-      const timedOut = (error as Error).name === 'TimeoutError';
-      throw new FactoryError('mr_host_unreachable', `${this.name} did not answer: ${timedOut ? `no reply within ${REQUEST_TIMEOUT_MS / 1000} s` : `${this.clean((error as Error).message)}${cause !== undefined ? ` (${cause})` : ''}`}.`);
+      throw unreachable(error);
     }
-    const text = await response.text();
+    let text: string;
+    try {
+      text = await response.text();
+    } catch (error) {
+      throw unreachable(error);
+    }
     let data: unknown = text;
     try {
       data = text === '' ? null : JSON.parse(text);
@@ -354,6 +394,14 @@ export const asRecord = (value: unknown): Json => (value !== null && typeof valu
 export const asArray = (value: unknown): Json[] => (Array.isArray(value) ? value.map(asRecord) : []);
 export const str = (value: unknown): string | undefined => (typeof value === 'string' && value !== '' ? value : undefined);
 const commitOf = (value: unknown): string | undefined => (typeof value === 'string' && /^[0-9a-f]{40,64}$/.test(value) ? value : undefined);
+// An account id as a string: a positive safe integer or a non-empty string; undefined otherwise.
+export const accountId = (value: unknown): string | undefined =>
+  (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) || (typeof value === 'string' && value !== '') ? String(value) : undefined;
+// The author_id of a status from the host's user (GitHub) or author (GitLab) object, when it has an id.
+const authorOf = (user: unknown): { author_id?: string } => {
+  const id = accountId(asRecord(user).id);
+  return id === undefined ? {} : { author_id: id };
+};
 
 function numbered(client: HostClient, data: Json, key: 'number' | 'iid', urlKey: 'html_url' | 'web_url', state: MergeRequestState): MergeRequest {
   const number = data[key];
@@ -414,8 +462,8 @@ function githubForge(client: HostClient, path: string): Forge {
       const created = asRecord(client.expect(reply, 'open the pull request', 201));
       return { ...numbered(client, created, 'number', 'html_url', 'open'), reused: false };
     },
-    async status(number) {
-      const data = asRecord(client.expect(await client.request('GET', `${base}/pulls/${number}`), `read pull request #${number}`, 200));
+    async status(number, { signal } = {}) {
+      const data = asRecord(client.expect(await client.request('GET', `${base}/pulls/${number}`, undefined, signal), `read pull request #${number}`, 200));
       const state: MergeRequestState = data.merged === true || str(data.merged_at) !== undefined ? 'merged' : data.state === 'open' ? 'open' : 'closed';
       const draft = data.draft === true;
       const mergeableState = str(data.mergeable_state);
@@ -446,13 +494,13 @@ function githubForge(client: HostClient, path: string): Forge {
       let behind: number | undefined;
       if (sha !== undefined && state === 'open') {
         // Best effort: a token without Checks read sees none.
-        const runs = await client.request('GET', `${base}/commits/${encodeURIComponent(sha)}/check-runs?per_page=100`).catch(() => undefined);
+        const runs = await client.request('GET', `${base}/commits/${encodeURIComponent(sha)}/check-runs?per_page=100`, undefined, signal).catch(() => undefined);
         summary = runs?.status === 200 ? checkSummary(asArray(asRecord(runs.data).check_runs), numberedPull.url) : undefined;
         // Best effort too: how many commits of the base the head lacks; any failure leaves it out.
         const targetRef = str(asRecord(data.base).ref);
         if (targetRef !== undefined) {
           const ref = targetRef.split('/').map(encodeURIComponent).join('/');
-          const compare = await client.request('GET', `${base}/compare/${ref}...${encodeURIComponent(sha)}`).catch(() => undefined);
+          const compare = await client.request('GET', `${base}/compare/${ref}...${encodeURIComponent(sha)}`, undefined, signal).catch(() => undefined);
           behind = compare?.status === 200 ? countOf(asRecord(compare.data).behind_by) : undefined;
         }
       }
@@ -460,7 +508,7 @@ function githubForge(client: HostClient, path: string): Forge {
       const mergeCommit = state === 'merged' ? commitOf(data.merge_commit_sha) : undefined;
       const mergedAt = state === 'merged' ? mergeTime(data.merged_at) : undefined;
       return {
-        ...numberedPull, draft, mergeable,
+        ...numberedPull, draft, mergeable, ...authorOf(data.user),
         ...(reason !== undefined ? { reason } : {}), ...(summary !== undefined ? { checks: summary.checks } : {}), ...(mergeCommit !== undefined ? { merge_commit: mergeCommit } : {}),
         ...(mergedAt !== undefined ? { merged_at: mergedAt } : {}),
         ...(conflicts ? { conflicts } : {}), ...(behind !== undefined ? { behind } : {}), ...(summary !== undefined ? { pipeline: summary.pipeline } : {}),
@@ -558,8 +606,8 @@ function gitlabForge(client: HostClient, path: string): Forge {
       const created = asRecord(client.expect(reply, 'open the merge request', 201));
       return { ...numbered(client, created, 'iid', 'web_url', 'open'), reused: false };
     },
-    async status(number) {
-      const data = asRecord(client.expect(await client.request('GET', `${project}/merge_requests/${number}?include_diverged_commits_count=true`), `read merge request !${number}`, 200));
+    async status(number, { signal } = {}) {
+      const data = asRecord(client.expect(await client.request('GET', `${project}/merge_requests/${number}?include_diverged_commits_count=true`, undefined, signal), `read merge request !${number}`, 200));
       const state = stateOf(data.state);
       const draft = data.draft === true || data.work_in_progress === true;
       const detailed = str(data.detailed_merge_status);
@@ -584,7 +632,7 @@ function gitlabForge(client: HostClient, path: string): Forge {
       const mergedAt = state === 'merged' ? mergeTime(data.merged_at) : undefined;
       const behind = countOf(data.diverged_commits_count);
       return {
-        ...numbered(client, data, 'iid', 'web_url', state), draft, mergeable,
+        ...numbered(client, data, 'iid', 'web_url', state), draft, mergeable, ...authorOf(data.author),
         ...(reason !== undefined ? { reason } : {}), ...(pipeline !== undefined ? { checks: `pipeline ${pipeline}` } : {}),
         ...(mergeCommit !== undefined ? { merge_commit: mergeCommit } : {}), ...(mergedAt !== undefined ? { merged_at: mergedAt } : {}),
         ...(data.has_conflicts === true ? { conflicts: true } : {}), ...(behind !== undefined ? { behind } : {}),

@@ -29,6 +29,7 @@ import { WorkflowError } from '../workflow.js';
 import { prepareWorkflowSnapshot, writeWorkflowSnapshot } from '../workflow-snapshot.js';
 import { addWorktree, deleteBranch, removeWorktree } from '../worktree.js';
 import type { JobStorePort, LockPort, RunnerPort, SettingsPort } from './ports.js';
+import { archiveWithFindings } from './archive.js';
 import { checkNotInCheckout } from './errors.js';
 import { findingsBlock, firstPrompt, writeJobFindings } from './prompts.js';
 import { branchName, exists } from './shared.js';
@@ -252,7 +253,7 @@ export class StartPart {
         await this.#checkSlot(workspace.name, ticket);
       }
       if (existing !== undefined) {
-        await this.#store.jobs.archive(workspace.name, ticket);
+        await archiveWithFindings(this.#store, existing);
       }
       return this.#claim(workspace, ticket, plan, images, queued ? 'rule' : { command: 'start', actor: 'unknown' });
     });
@@ -627,7 +628,7 @@ export class StartPart {
         if (failure !== undefined) {
           throw new FactoryError('restart_failed', failure);
         }
-        const name = await this.#store.jobs.archive(workspaceName, ticket);
+        const name = await archiveWithFindings(this.#store, old);
         return { claimed: await this.#claim(workspace, ticket, plan, images, { command: 'restart', actor: 'unknown' }), kept: saved, archived: `jobs/${workspaceName}/${name}`, deleted: deleteOld ? old.branch : null };
       } catch (error) {
         if (saved !== undefined && !removed) {

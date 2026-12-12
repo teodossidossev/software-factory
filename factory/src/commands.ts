@@ -60,8 +60,12 @@ export interface Command {
   // <x...> and [x...] take the rest.
   args: readonly string[];
   // '--as-is' (boolean), '--at N' (a whole number) or '--x <value>' (a string; <workspace> and
-  // <ticket> checked as names, <sha256> as a full lowercase hexadecimal sha256), each optional.
+  // <ticket> checked as names, <sha256> as a full lowercase hexadecimal sha256), each optional
+  // unless requiredFlags names it.
   flags?: readonly string[];
+  // The flags that must be given, by their bare names ('reported'): the help writes them without
+  // brackets, and a command line without one is a UsageError once the argument count fits.
+  requiredFlags?: readonly string[];
   // The help's description; none for the requests no CLI command sends (sf info's ping, the tests' hooks).
   description?: string;
   // Answers while sf update drains or builds: pause (the update's own tool), mr status
@@ -244,6 +248,12 @@ export const COMMANDS = {
     description: 'End the session, remove the worktree and archive the job; the branch is untouched',
     run: (s, [w = '', t = '']) => s.execution.reset(w, t),
   },
+  // sf bug link: a reported bug linked to the first landing of a Task (src/bug-links.ts).
+  bugLink: {
+    name: 'bug link', args: ['<workspace>', '<ticket-or-mr>', '<bug-id>'], flags: ['--reported <time>'], requiredFlags: ['reported'],
+    description: 'Link a reported bug to a Task\'s first landing',
+    run: (s, [w = '', origin = '', bug = ''], { reported }) => s.execution.linkBug(w, origin, bug, typeof reported === 'string' ? reported : ''),
+  },
   // sf skills: the installed skills and each agent role's choice (src/skills.ts, src/skill-roles.ts).
   skills: {
     name: 'skills', args: [], openWhileUpdating: true,
@@ -326,9 +336,13 @@ export const socketName = (command: Command): string => command.name.replaceAll(
 // The commands of the CLI: those with a description.
 const CLI_COMMANDS = COMMAND_LIST.filter((command) => command.description !== undefined);
 
-// The arguments and flags as the help writes them: '<workspace> <ticket> [--as-is]'.
+// The bare name of a flag's spec: 'reported' of '--reported <time>'.
+const flagName = (spec: string): string => (spec.split(' ')[0] ?? '').slice(2);
+
+// The arguments and flags as the help writes them: '<workspace> <ticket> [--as-is]', a required
+// flag without brackets.
 function argumentText(command: Command): string {
-  return [...command.args, ...(command.flags ?? []).map((flag) => `[${flag}]`)].join(' ');
+  return [...command.args, ...(command.flags ?? []).map((flag) => (command.requiredFlags?.includes(flagName(flag)) === true ? flag : `[${flag}]`))].join(' ');
 }
 
 // The command's help line: 'sf accept <workspace> <ticket>', its description from column 56.
@@ -391,14 +405,15 @@ function wholeNumber(value: string, what: string): void {
 }
 
 // The one argument check of the CLI and of sf serve's socket handler: the flags parsed, the count
-// (and the a|b words), the flags' values, then each argument from left to right. A wrong count or
-// flag is a UsageError; a wrong name is invalid_name or invalid_ticket.
+// (and the a|b words), the required flags' presence, the flags' values, then each argument from
+// left to right. A wrong count, a missing required flag or a wrong flag is a UsageError; a wrong
+// name is invalid_name or invalid_ticket.
 export function checkArgs(command: Command, argv: readonly string[]): { args: string[]; flags: Flags } {
   let args = [...argv];
   let flags: Flags = {};
   const flagSpecs = (command.flags ?? []).map((spec) => {
     const [flag = '', value] = spec.split(' ');
-    return { name: flag.slice(2), flag, value };
+    return { name: flagName(spec), flag, value };
   });
   if (flagSpecs.length > 0) {
     const options = Object.fromEntries(flagSpecs.map(({ name, value }) => [name, { type: value === undefined ? 'boolean' as const : 'string' as const }]));
@@ -411,6 +426,11 @@ export function checkArgs(command: Command, argv: readonly string[]): { args: st
   }
   if (!fits(command.args, args)) {
     throw new UsageError(usageMessage(command));
+  }
+  for (const name of command.requiredFlags ?? []) {
+    if (flags[name] === undefined) {
+      throw new UsageError(`--${name} is required.`);
+    }
   }
   for (const { name, flag, value } of flagSpecs) {
     const given = flags[name];

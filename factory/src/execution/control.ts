@@ -25,7 +25,8 @@ import { resolveParkLimit, type UsageLimit } from '../usage-limit.js';
 import { deleteBranch, removeWorktree } from '../worktree.js';
 import type { ImplementerSession } from '../session.js';
 import type { JobStorePort, LivePort, LockPort, RunnerPort, SettingsPort, StopPort } from './ports.js';
-import { archiveWithTask, MergedPass } from './archive.js';
+import { archiveWithFindings, archiveWithTask, MergedPass } from './archive.js';
+import { MrFindings } from '../mr-findings.js';
 import type { ExclusiveScope, Resumed, Retired } from './dto.js';
 import { checkNotInCheckout } from './errors.js';
 import { firstPrompt, imagesChangedNote, readJobFindings, sessionBlocks } from './prompts.js';
@@ -104,7 +105,9 @@ export class ControlPart {
   // The pass of merged jobs (its logged failures, its run under way) and Merged — archive, with this part's ports.
   readonly #mergedPass = new MergedPass(() => ({ store: this.#store, locks: this.#locks, settings: this.#settings,
     archive: (w, t) => this.archiveFinished(w, t), markHandedDone: (w, t) => this.#peers.handover.markHandedDone(w, t),
-    move: (w, t) => this.request(w, t, { kind: 'move' }) }));
+    move: (w, t) => this.request(w, t, { kind: 'move' }), drainFindings: () => void this.drainFindings() }));
+  // The drain of the MR findings records the pass starts (src/mr-findings.ts).
+  readonly #findings = new MrFindings(() => ({ jobs: this.#store.jobs, resolve: this.#settings.resolve, forge: this.#settings.config.forge }));
 
   constructor(store: JobStorePort, locks: LockPort, sessions: LivePort, runner: RunnerPort, settings: SettingsPort, stop: StopPort, peers: ControlPeers) {
     this.#store = store;
@@ -548,6 +551,10 @@ export class ControlPart {
   markMerged(workspaceName: string, ticket: string): Promise<Retired & { state: JobState }> {
     return this.#mergedPass.markMerged(workspaceName, ticket);
   }
+  // The drain of the MR findings records: the one under way, else a new one; never rejects.
+  drainFindings(): Promise<void> {
+    return this.#findings.drain();
+  }
 
   // The ticket's current job, refused unless it is terminal, with the code (and the message) of
   // the caller: invalid_state for the job card, job_active for a ticket action. Only under the lock.
@@ -581,7 +588,7 @@ export class ControlPart {
         console.error(`${key}: ${failure}`);
       }
     }
-    const archived = await this.#store.jobs.archive(workspaceName, ticket);
+    const archived = await archiveWithFindings(this.#store, job);
     return { archived: `jobs/${workspaceName}/${archived}`, branch: job.branch, ...(workspace === undefined ? { checkout: 'unavailable' as const } : {}) };
   }
 

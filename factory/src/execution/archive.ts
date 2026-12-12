@@ -6,7 +6,9 @@
 // deletes a branch or a commit, and the pass sends only GET requests to the Git host and only
 // `git fetch --no-tags origin <base>` to origin. Then the parts phase (moveParts): every part waiting
 // for review whose change sits on a ticket now merged is asked to move onto its base, in its runner;
-// the move fetches and rebases as MR preparation does.
+// the move fetches and rebases as MR preparation does. Every move of a job directory to its archive
+// name goes through archiveWithFindings, which stages the run's MR findings record first; each
+// scheduled pass then starts the drain of those records (src/mr-findings.ts) without awaiting it.
 import { join } from 'node:path';
 import { MOVE_STATES, sitsOnPart } from '../builds-on.js';
 import { pushedBranch } from '../continues.js';
@@ -15,7 +17,9 @@ import { chooseForge, type Forge, type ForgeKind, forgeFor } from '../forge.js';
 import { mergedOnTarget } from '../digest-jobs.js';
 import { runGit } from '../git.js';
 import { type Job, type JobMr, type JobState, now, sameMr } from '../jobs.js';
+import { firstLanding, landingIdentity, landingMergeTime, readLandings } from '../landings.js';
 import { originUrl } from '../mr.js';
+import { readFindings, recordOfLanding, writeFindings } from '../mr-findings.js';
 import type { Workspace } from '../registry.js';
 import { branchMerged, ticketMerged } from '../setup.js';
 import { TASK_DIR } from '../task-file.js';
@@ -44,8 +48,50 @@ export async function archiveWithTask(settings: SettingsPort, job: Job): Promise
   return archive(job.workspace, job.ticket);
 }
 
+// The move of a job directory to its archive name (JobStore.archive), its MR findings record staged
+// first (src/mr-findings.ts), under the caller's lock with the job read in it: for the run's first
+// dated landing only (none: nothing staged), pending with the canonical key of the merge request
+// the mark names and the cutoff (the host's merge time, landingMergeTime, else the mark's time); a
+// gap when the mark names none or its names disagree (landingIdentity). A record already there of
+// the same run and landing (recordOfLanding: created_at, the mark's time and the key; a retry)
+// stays as it is. A staging that fails is logged in fixed words
+// and the archive goes on: Goals counts the archived run without a record as a gap. Returns the
+// archive name.
+export async function archiveWithFindings(store: JobStorePort, job: Job): Promise<string> {
+  try {
+    await stageFindings(store, job);
+  } catch { // the record is optional: the archive goes on, Goals shows the gap
+    console.error(`${job.workspace}/${job.ticket}: the MR findings record could not be staged; the job is archived without it.`);
+  }
+  return store.jobs.archive(job.workspace, job.ticket);
+}
+
+async function stageFindings(store: JobStorePort, job: Job): Promise<void> {
+  const dir = store.jobs.dir(job.workspace, job.ticket);
+  const read = await readLandings(store.jobs.eventsPath(job.workspace, job.ticket));
+  if (read.status !== 'read') {
+    throw new Error('the event log could not be read');
+  }
+  const first = firstLanding([{ created_at: job.created_at, dir: job.ticket, landings: read.landings }]);
+  if (first === undefined) {
+    return;
+  }
+  const { landing } = first;
+  const kept = await readFindings(dir);
+  if (kept !== undefined && kept !== 'invalid' && recordOfLanding(kept, job.created_at, landing)) {
+    return;
+  }
+  const identity = landingIdentity(landing.mr);
+  const cutoff = landingMergeTime(landing, job.mr) ?? landing.ts;
+  await writeFindings(dir, {
+    version: 1, created_at: job.created_at, mr_key: identity?.key ?? null, observed_at: landing.ts, cutoff,
+    attempts: 0, attempted_at: null, status: identity === undefined ? 'gap' : 'pending', roots: [],
+  });
+}
+
 // What the pass and Merged — archive use of ControlPart: its stores, locks and settings, the Archive
-// (archiveFinished) and the hand-over's step to pushed (markHandedDone, with its refusals).
+// (archiveFinished), the hand-over's step to pushed (markHandedDone, with its refusals) and the
+// drain of the MR findings records (MrFindings.drain: started, never awaited).
 export interface MergedPorts {
   store: JobStorePort;
   locks: LockPort;
@@ -54,6 +100,7 @@ export interface MergedPorts {
   markHandedDone(workspace: string, ticket: string): Promise<unknown>;
   // The move of a part onto its base, asked of its runner (ControlPart.request, kind move).
   move(workspace: string, ticket: string): Promise<unknown>;
+  drainFindings(): void;
 }
 
 // How a merge was found (merged_on_target's how, mr, mr_host, mr_url, merged_at and commit);
@@ -88,7 +135,13 @@ export class MergedPass {
     this.#running = true;
     try {
       const ports = this.#ports();
-      const archived = await archiveMerged(ports, this.#failures);
+      let archived: Job[];
+      try {
+        archived = await archiveMerged(ports, this.#failures);
+      } finally {
+        // After every archive phase, an empty or failed one too: the drain runs on its own, outside the locks.
+        ports.drainFindings();
+      }
       await moveParts(ports, this.#failures);
       return archived;
     } finally {

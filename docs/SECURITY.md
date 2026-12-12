@@ -300,6 +300,24 @@ refused), and the factory's test command passed in a sandbox without network on 
   - Every file is scanned as text, whatever its attributes or bytes (a `-diff` or `binary`
     attribute, a NUL byte), and a workspace with `"guard": true` pushes no LFS files, whose content
     the guard cannot read.
+- **Skill sources are pinned and read offline.**
+  - `sf workflow skill-sources` reads each source only from its local bare mirror in the settings
+    folder (`skill-repositories/<id>`); it never fetches. Git runs without the system, global or
+    XDG configuration, replace objects, lazy fetches, transport protocols or an attributes file,
+    and the mirror's one origin and the exact commit objects are checked.
+  - A pin is a full commit and the digest of its skills' content. A link, a submodule, an unsafe
+    or non-UTF-8 name, a missing object and a blob, tree listing, patch or bundle over its byte
+    limit are refused. Registration also refuses a skill installed in `~/.agents/skills` whose
+    origin, path, commit or files differ from the pin.
+  - `skill-sources.json` is read only as your own regular file of mode 0600, never through a link,
+    and is written whole under a lock, one revision at a time.
+  - A materialized bundle is sealed read-only (directories and executables 0555, other files
+    0444) and verified, its digest included, each time it is used again; a tampered bundle is
+    refused and left as it is.
+  - A bump changes the registry only with your approval of the plan's hash, which covers both
+    exact commits and every byte of the patch between them. Applying it checks the package, the
+    registry's revision and the active pin again, recomputes the patch and the digest, and
+    publishes the new bundle before the registry changes; any failure keeps the active pin.
 - **Checked on every update.** `sf smoke` runs the sandbox and gate probes. A probe that gets
   through fails the smoke.
 

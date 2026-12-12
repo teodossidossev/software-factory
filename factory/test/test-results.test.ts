@@ -1,0 +1,576 @@
+// The unified results of the command steps (src/review-results.ts commandResult,
+// src/execution/test-result-hooks.ts) and their output evidence (src/result-evidence.ts): the
+// mapping of a test or e2e record (pass, failure, timeout before a later unavailable, unavailability,
+// reuse) and of a merge check's runs (each ending, a refusal after the last pass, a refusal before
+// any run); host paths withheld from reasons; the log's byte bound, its first whole line and its
+// redaction at the cut; the write protocol (one folder per attempt, the log before the result under
+// the same id, retries apart, a redaction that cannot be built, a log or a result that cannot be
+// written, a linked evidence folder); the evidence read and its refusals; and, through sf serve, a
+// run on the merge with test_merged and a reuse, their classic records and MR text unchanged.
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { chmod, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { FactoryError } from '../src/errors.js';
+import { commandOutcome, MergeCheckShadow, mergeRunOutcome } from '../src/execution/test-result-hooks.js';
+import { type Job, JobStore } from '../src/jobs.js';
+import type { MergeCheck, MergeCheckRun } from '../src/merge-check.js';
+import { Redactor } from '../src/redact.js';
+import { saveRegistry } from '../src/registry.js';
+import { evidenceBytes, lastBytes, logText, MAX_EVIDENCE_BYTES, OutputTail, recordCommandResult } from '../src/result-evidence.js';
+import { commandClassic, jobCommandResult, jobReviewResults, resultGapLine, resultPath, writeResultAt } from '../src/review-result-store.js';
+import { type CommandOutcome, commandResult, type ReviewResult, safeReason } from '../src/review-results.js';
+import type { TestsRecord } from '../src/test-command.js';
+import { call, type Env, git, newEnv, newRepo, putTask, runCli, script, serve, stop, waitFor } from './support/harness.js';
+
+const SECRET = 'fake-secret-value-0123456789';
+const HOME = '/home/someone';
+const scrub = new Redactor({ cwd: '/wt/T-1', env: { ANTHROPIC_FAKE_SECRET: SECRET }, home: HOME });
+const START = '2026-12-11T10:15:00.123Z';
+const END = '2026-12-11T10:16:30.623Z';
+
+const record = (extra: Partial<TestsRecord> = {}): TestsRecord => ({
+  command: 'npm test', started_at: START, ended_at: END, duration_ms: 90_500, exit_code: 0, timed_out: false, outcome: 'passed', output: '', output_truncated: false, ...extra,
+});
+const outcome = (status: CommandOutcome['status'], reason: string | null, classicReason: string | null = null, reusedFrom: number | null = null): CommandOutcome => ({ status, reason, classicReason, reusedFrom });
+
+test('a test or e2e record: passed is pass, a failure fail with how, a timeout fail with its own reason even once a later check said unavailable, unavailable needs_human, a reuse names its iteration', () => {
+  assert.deepEqual(commandOutcome(record()), outcome('pass', null));
+  assert.deepEqual(commandOutcome(record({ outcome: 'failed', exit_code: 1 })), outcome('fail', 'exit 1'));
+  assert.deepEqual(commandOutcome(record({ outcome: 'failed', exit_code: null, timed_out: true, duration_ms: 1000 })), outcome('fail', 'timed out after 1 s'));
+  // The e2e step's port check after a timeout: unavailable for the classic step, a timeout here; the classic reason stays as context.
+  const port = '127.0.0.1:9 stopped answering during the run';
+  assert.deepEqual(commandOutcome(record({ outcome: 'unavailable', exit_code: null, timed_out: true, duration_ms: 61_000, reason: port })), outcome('fail', 'timed out after 1 min 1 s', port));
+  const missing = 'the command was not found (exit 127)';
+  assert.deepEqual(commandOutcome(record({ outcome: 'unavailable', exit_code: 127, reason: missing })), outcome('needs_human', missing, missing));
+  assert.deepEqual(commandOutcome(record({ outcome: 'unavailable', exit_code: null })), outcome('needs_human', 'the command could not run'));
+  const changed = 'the test run changed .claude: the factory does not let a test run change .git, .claude, .mcp.json or .codex';
+  assert.deepEqual(commandOutcome(record({ outcome: 'failed', reason: changed })), outcome('fail', changed, changed));
+  assert.deepEqual(commandOutcome(record({ duration_ms: 0, reused: { iteration: 1, started_at: START, duration_ms: 5 } })), outcome('pass', null, null, 1));
+});
+
+const run = (extra: Partial<MergeCheckRun>): MergeCheckRun => ({ base_commit: 'b'.repeat(40), head_commit: 'h'.repeat(40), outcome: 'failed', duration_ms: 10, ...extra });
+
+test('a merge check run by its ending: pass unless the check was refused after its last pass; setup and unavailability need a human; every other ending fails with the failure\'s first line', () => {
+  const moving = new FactoryError('mr_check_failed', 'The change was checked, but the base main keeps moving on origin; merge again.');
+  const passed = run({ outcome: 'passed', ending: 'passed' });
+  assert.deepEqual(mergeRunOutcome(passed, false, moving), outcome('pass', null));
+  assert.deepEqual(mergeRunOutcome(passed, true, undefined), outcome('pass', null));
+  assert.deepEqual(mergeRunOutcome(passed, true, moving), outcome('fail', moving.message));
+  assert.deepEqual(mergeRunOutcome(run({ outcome: 'passed', ending: 'passed', reused: { iteration: 2, started_at: START, duration_ms: 3 } }), true, undefined), outcome('pass', null, null, 2));
+  const fetchFailed = new FactoryError('fetch_failed', 'git fetch failed: exit 128\nfatal: no origin');
+  assert.deepEqual(mergeRunOutcome(passed, true, fetchFailed), outcome('fail', 'git fetch failed: exit 128'));
+  assert.deepEqual(mergeRunOutcome(run({ outcome: 'conflict', ending: 'conflict', failure: 'T-1 conflicts with it in README.md' }), true, undefined), outcome('fail', 'T-1 conflicts with it in README.md'));
+  assert.deepEqual(mergeRunOutcome(run({ ending: 'merge_failed', failure: 'the merge failed: git merge exited 128\nfatal: x' }), true, undefined), outcome('fail', 'the merge failed: git merge exited 128'));
+  assert.deepEqual(mergeRunOutcome(run({ ending: 'merge_timeout', failure: 'the merge did not finish within 2 min' }), true, undefined), outcome('fail', 'the merge did not finish within 2 min'));
+  assert.deepEqual(mergeRunOutcome(run({ ending: 'setup_failed', failure: 'the sandbox could not be built: no registry' }), true, undefined), outcome('needs_human', 'the sandbox could not be built: no registry'));
+  const missing = 'the command was not found (exit 127)';
+  assert.deepEqual(mergeRunOutcome(run({ ending: 'unavailable', failure: `\`x\` could not run (${missing}):\nsh: x: not found`, command_reason: missing }), true, undefined),
+    outcome('needs_human', `\`x\` could not run (${missing})`, missing));
+  assert.deepEqual(mergeRunOutcome(run({ ending: 'command_failed', failure: '`npm test` failed (exit 1):\nnot ok 1\nnot ok 2' }), true, undefined), outcome('fail', '`npm test` failed (exit 1)'));
+  assert.deepEqual(mergeRunOutcome(run({ outcome: 'timed_out', ending: 'timeout', failure: '`npm test` failed (timed out after 3 s):\nwaiting', timeout_reason: 'timed out after 3 s' }), true, undefined), outcome('fail', 'timed out after 3 s'));
+  // A timeout first, even where the command's own reason leads the failure's text.
+  const changed = 'the test run changed .claude: the factory does not let a test run change .git, .claude, .mcp.json or .codex';
+  assert.deepEqual(mergeRunOutcome(run({ outcome: 'timed_out', ending: 'timeout', failure: `\`npm test\` failed (${changed})`, command_reason: changed, timeout_reason: 'timed out after 3 s' }), true, undefined),
+    outcome('fail', 'timed out after 3 s', changed));
+  const left = "the check's worktree /state/worktrees/app/.merge-check-T-1-0123456789ab could not be removed: busy";
+  const removal = mergeRunOutcome(run({ ending: 'removal_failed', failure: left }), true, undefined);
+  assert.deepEqual(removal, outcome('fail', left));
+  // Stored, the host path is withheld.
+  assert.equal(commandResult('merge_check', 1, removal, { evidence: [], omissions: [] }, { startedAt: START, endedAt: END }, scrub, 'a').reason, "the check's worktree [path withheld] could not be removed: busy");
+});
+
+test('a reason as kept: redacted, each token that leads out of the repository withheld whatever wraps it, relative paths and the spacing kept; no redaction keeps no reason', () => {
+  assert.equal(safeReason(`cannot open '/home/x/a.txt': denied, see ~/notes, ../up, src/a.ts, C:\\x\\y, (/abs/p) and \`--root=/srv/x\`; key ${SECRET}`, scrub),
+    'cannot open [path withheld] denied, see [path withheld] [path withheld] src/a.ts, [path withheld] [path withheld] and [path withheld] key [redacted]');
+  assert.equal(safeReason('a\n  /x\tb ./src/b.ts', scrub), 'a\n  [path withheld]\tb ./src/b.ts');
+  assert.equal(safeReason('exit 1', scrub), 'exit 1');
+  // Punctuation before a path, or a path after a token's first ":" or "=", still withholds it; a relative path and a port stay.
+  assert.equal(safeReason('a ,/home/user/private b :~/private c ;/etc/x c;/etc/x d path:/srv/y e !?../up f ./src/a.ts:12 g 127.0.0.1:9', scrub),
+    'a [path withheld] b [path withheld] c [path withheld] [path withheld] d [path withheld] e [path withheld] f ./src/a.ts:12 g 127.0.0.1:9');
+  const punctuated = commandResult('tests', 1, outcome('fail', 'failed at ,/home/user/private', 'read :~/private'), { evidence: [], omissions: [] }, { startedAt: START, endedAt: END }, scrub, 'a');
+  assert.deepEqual([punctuated.reason, punctuated.classic_reason], ['failed at [path withheld]', 'read [path withheld]']);
+  // Any punctuation before a path, or between a word and a path, ends the word: | # ( > & * $ ^ and the like.
+  const others = ['|/home/user/private', '#~/private', 'foo(/home/x)', '2>/home/x', '&/srv/a', '*/etc', '$~/x', '^../up', '"(C:\\Users\\x)"', '«/opt/y»'];
+  assert.equal(safeReason(`at ${others.join(' and ')} with src/a.ts`, scrub), `at ${others.map(() => '[path withheld]').join(' and ')} with src/a.ts`);
+  const anyPunctuation = commandResult('e2e', 1, outcome('fail', `failed: ${others[0]!}`, `seen in ${others[3]!}`), { evidence: [], omissions: [] }, { startedAt: START, endedAt: END }, scrub, 'a');
+  assert.deepEqual([anyPunctuation.reason, anyPunctuation.classic_reason], ['failed: [path withheld]', 'seen in [path withheld]']);
+  // A path that starts with a redacted value is still withheld whole.
+  const host = new Redactor({ cwd: '/wt', env: { FAKE_HOST_DIR: '/var/host-tmp' }, home: HOME });
+  assert.equal(host.freeText('/var/host-tmp/sf-x/state'), '[redacted]/sf-x/state');
+  assert.equal(safeReason("folder /var/host-tmp/sf-x/state missing: mkdir '/var/host-tmp/sf-x'", host), 'folder [path withheld] missing: mkdir [path withheld]');
+  const kept = commandResult('tests', 2, outcome('fail', 'failed in /tmp/run', 'failed in /tmp/run'), { evidence: [], omissions: [] }, { startedAt: START, endedAt: END }, scrub, '20261211T101500123Z-0a1b2c3d');
+  assert.deepEqual([kept.step, kept.iteration, kept.status, kept.reason, kept.classic_reason, kept.findings, kept.metrics.seconds, kept.metrics.role, kept.metrics.model], ['tests', 2, 'fail', 'failed in [path withheld]', 'failed in [path withheld]', [], 90.5, 'only', null]);
+  const none = commandResult('tests', 2, outcome('fail', 'exit 1', 'x'), { evidence: [], omissions: [{ kind: 'log', reason: 'redaction unavailable' }] }, { startedAt: START, endedAt: END }, undefined, 'a');
+  assert.deepEqual([none.reason, none.classic_reason, none.omissions], [null, null, [{ kind: 'log', reason: 'redaction unavailable' }]]);
+});
+
+// Pushes text into a tail in chunks of size bytes (a character may be split).
+function tailOf(text: string | Buffer, size = 1000): OutputTail {
+  const tail = new OutputTail();
+  const bytes = Buffer.isBuffer(text) ? text : Buffer.from(text, 'utf8');
+  for (let at = 0; at < bytes.length; at += size) {
+    tail.push(bytes.subarray(at, at + size));
+  }
+  return tail;
+}
+
+const validUtf8 = (bytes: Buffer): boolean => Buffer.from(bytes.toString('utf8'), 'utf8').equals(bytes);
+
+test('the log\'s bound: at most 256 KiB of the output\'s end, from its first whole line, in whole UTF-8 characters; a short output whole; an exact line boundary keeps that line', () => {
+  assert.deepEqual(tailOf('one\ntwo\n').bytes(), { bytes: Buffer.from('one\ntwo\n'), cut: false });
+  const line = `${'é'.repeat(100)}\n`;
+  const many = line.repeat(2000);
+  const kept = tailOf(many, 999).bytes();
+  assert.equal(kept.cut, true);
+  assert.ok(kept.bytes.length <= MAX_EVIDENCE_BYTES && kept.bytes.length > MAX_EVIDENCE_BYTES - Buffer.byteLength(line), String(kept.bytes.length));
+  assert.ok(validUtf8(kept.bytes));
+  assert.ok(many.endsWith(kept.bytes.toString('utf8')));
+  assert.ok(kept.bytes.toString('utf8').startsWith(line));
+  // One line longer than the bound, with no line break: all of it is the partial first line, so nothing is kept.
+  assert.deepEqual(tailOf('é'.repeat(200_000), 7).bytes(), { bytes: Buffer.alloc(0), cut: true });
+  assert.deepEqual(lastBytes(Buffer.from('x'.repeat(MAX_EVIDENCE_BYTES + 1))), { bytes: Buffer.alloc(0), cut: true });
+  // The bytes before the kept ones end with an LF: the first kept line is whole and stays.
+  const body = `${'a'.repeat(MAX_EVIDENCE_BYTES - 1)}\n`;
+  assert.deepEqual(lastBytes(Buffer.from(`xy\n${body}`)), { bytes: Buffer.from(body), cut: true });
+  const exact = tailOf(Buffer.concat([Buffer.from('xy\n'), Buffer.from(body)]), 3).bytes();
+  assert.equal(exact.cut, true);
+  assert.equal(exact.bytes.toString('utf8'), body);
+  // One byte more before it: that line is partial and goes.
+  assert.equal(lastBytes(Buffer.from(`xy\nz${body}`)).bytes.length, 0);
+});
+
+test('the log\'s redaction runs after the cut: a secret cut at the start goes with its partial line, a whole one is [redacted]; an output that shows a home dotfile is withheld', () => {
+  // The cut falls 15 bytes into the first line, inside the secret (bytes 5 to 33 of it).
+  const first = `head ${SECRET} tail\n`;
+  const last = `last ${SECRET}\n`;
+  const middle = `${'k'.repeat(MAX_EVIDENCE_BYTES + 15 - Buffer.byteLength(first) - Buffer.byteLength(last) - 1)}\n`;
+  const text = logText(tailOf(first + middle + last), scrub)!;
+  assert.equal(text.cut, true);
+  assert.ok(text.text.startsWith('kkk'), text.text.slice(0, 40));
+  assert.ok(text.text.endsWith('last [redacted]\n'));
+  assert.equal(text.text.includes('0123456789'), false);
+  assert.ok(Buffer.byteLength(text.text) <= MAX_EVIDENCE_BYTES);
+  assert.deepEqual(logText(tailOf(`ok\n\u001b[31mred\u001b[0m\r\n${SECRET}\n`), scrub), { text: 'ok\nred\n[redacted]\n', cut: false });
+  // A private key whose BEGIN marker falls before the cut: the tail is [redacted] up to the key's END
+  // marker; the output after it stays. A whole key in the tail is [redacted] by the redaction.
+  // The markers, made of their parts: five dashes, the word, the key's kind, five dashes.
+  const marker = (word: 'BEGIN' | 'END'): string => `${'-'.repeat(5)}${word} ${['PRIVATE', 'KEY'].join(' ')}${'-'.repeat(5)}\n`;
+  const begin = marker('BEGIN');
+  const body = Array.from({ length: 30 }, (_, n) => `${`KEYLINE${String(n).padStart(2, '0')}`.padEnd(64, 'Q')}\n`).join('');
+  const keyEnd = marker('END');
+  const key = `${begin}${body}${keyEnd}`;
+  const after = 'after the key\n';
+  // The output of a key that starts with beginLine, then after and a filler, cut 10 lines into the key's body, mid-line.
+  const cutInKey = (beginLine: string): string => {
+    const into = Buffer.byteLength(beginLine) + 65 * 10 + 7;
+    const head = `${beginLine}${body}${keyEnd}${after}`;
+    return `${head}${'f'.repeat(MAX_EVIDENCE_BYTES + into - Buffer.byteLength(head) - 1)}\n`;
+  };
+  const keyed = logText(tailOf(cutInKey(begin)), scrub)!;
+  assert.equal(keyed.cut, true);
+  assert.ok(keyed.text.startsWith(`[redacted]\n${after}fff`), keyed.text.slice(0, 80));
+  assert.equal(/KEYLINE|PRIVATE KEY|QQQQ/u.test(keyed.text), false);
+  assert.deepEqual(logText(tailOf(`before\n${key}${after}`), scrub), { text: `before\n[redacted]\n${after}`, cut: false });
+  // A key interrupted before its END marker, its BEGIN marker before the cut: the whole tail is the
+  // key's, [redacted], whether the BEGIN marker went with the bytes let go (small chunks, the marker
+  // itself split across them) or with the partial line the cut left out.
+  const longBody = `${'KEYLINE'.padEnd(64, 'Q')}\n`.repeat(Math.ceil((MAX_EVIDENCE_BYTES + 5000) / 65));
+  for (const size of [7, 1000, 1 << 20]) {
+    const interrupted = logText(tailOf(`start\n${begin}${longBody}`, size), scrub)!;
+    assert.deepEqual(interrupted, { text: '[redacted]', cut: true }, String(size));
+  }
+  // The same key interrupted, then a new run printing after it only: the key's lines are [redacted].
+  const resumed = logText(tailOf(`${begin}${longBody}${keyEnd}later output\n`, 7), scrub)!;
+  assert.deepEqual(resumed, { text: '[redacted]\nlater output\n', cut: true });
+  // A BEGIN marker as the output shows it, with a colour sequence inside it or a NUL in it, read as
+  // cleanOutput reads it: before the tail, with the key cut off (no END marker) and with its END
+  // marker in the tail. The END marker may carry a sequence too.
+  for (const marked of ['-----BEGIN \u001b[31mPRIVATE KEY\u001b[0m-----\n', '-----BEGIN PRIV\0ATE KEY-----\n']) {
+    for (const size of [7, 4096]) {
+      assert.deepEqual(logText(tailOf(`start\n${marked}${longBody}`, size), scrub), { text: '[redacted]', cut: true }, JSON.stringify([marked, size]));
+      const ended = logText(tailOf(cutInKey(marked), size), scrub)!;
+      assert.ok(ended.text.startsWith(`[redacted]\n${after}fff`), JSON.stringify([marked, size, ended.text.slice(0, 60)]));
+      assert.equal(/KEYLINE|QQQQ/u.test(ended.text), false);
+    }
+  }
+  const colouredEnd = logText(tailOf(`${begin}${longBody}-----END \u001b[1mPRIVATE\u001b[0m KEY-----\nlater output\n`, 4096), scrub)!;
+  assert.deepEqual(colouredEnd, { text: '[redacted]\nlater output\n', cut: true });
+  // A marker split across two chunks, and an escape sequence inside a marker split across two
+  // chunks: each found once, whether the second chunk is let go (three chunks) or held (two).
+  for (const [first, second] of [['start\n-----BEGIN PRIV', 'ATE KEY-----\n'], ['start\n-----BEGIN \u001b[3', '1mPRIVATE KEY-----\n'], ['start\n-----BEGIN PRIVATE KEY\0-', '----\n']] as const) {
+    const split = new OutputTail();
+    split.push(Buffer.from(first, 'latin1'));
+    split.push(Buffer.from(second + longBody, 'latin1'));
+    assert.deepEqual(split.bytes(), { bytes: Buffer.from('[redacted]'), cut: true }, JSON.stringify(first));
+    const three = new OutputTail();
+    three.push(Buffer.from(first, 'latin1'));
+    three.push(Buffer.from(second, 'latin1'));
+    three.push(Buffer.from(longBody, 'latin1'));
+    assert.deepEqual(three.bytes(), { bytes: Buffer.from('[redacted]'), cut: true }, JSON.stringify(first));
+  }
+  // A marker that was let go with its END is not read again from the carry: the tail after it stays.
+  const closedEarly = new OutputTail();
+  closedEarly.push(Buffer.from(`start\n${begin}`));
+  closedEarly.push(Buffer.from(`${body}${keyEnd}`));
+  closedEarly.push(Buffer.from('line of output\n'.repeat(Math.ceil(MAX_EVIDENCE_BYTES / 15) + 10)));
+  assert.ok(closedEarly.bytes().bytes.toString('utf8').startsWith('line of output\n'));
+  // A key closed before the cut leaves the output after it as it is.
+  const closed = logText(tailOf(`${key}${'line of output\n'.repeat(Math.ceil(MAX_EVIDENCE_BYTES / 15) + 10)}`, 7), scrub)!;
+  assert.equal(closed.cut, true);
+  assert.ok(closed.text.startsWith('line of output\n') && Buffer.byteLength(closed.text) > MAX_EVIDENCE_BYTES - 15, String(Buffer.byteLength(closed.text)));
+
+  // One overlong line with no line break, cut inside a secret: no suffix of the secret is kept.
+  // The cut falls 36 bytes in: 15 bytes into the secret, which starts at byte 21.
+  const single = `${'p'.repeat(20)} ${SECRET} ${'q'.repeat(MAX_EVIDENCE_BYTES - 14)}`;
+  assert.equal(Buffer.byteLength(single) - MAX_EVIDENCE_BYTES, 21 + 15);
+  const cutInside = logText(tailOf(single, 4096), scrub)!;
+  assert.deepEqual(cutInside, { text: '', cut: true });
+  assert.equal(cutInside.text.includes(SECRET.slice(15)), false);
+  assert.equal(logText(tailOf(`cat ${HOME}/.ssh/id_rsa\n-----BEGIN\n`), scrub), undefined);
+  assert.equal(scrub.withholds(`${HOME}/.codex/auth.json`), true);
+  assert.equal(scrub.withholds('/wt/T-1/src/a.ts'), false);
+});
+
+// A state directory with job app/T-1 on iteration iteration.
+async function stateWith(iteration = 1): Promise<{ dir: string; jobs: JobStore; jobDir: string; job: Job }> {
+  const dir = await mkdtemp(join(tmpdir(), 'sf-test-results-'));
+  const jobs = new JobStore(dir);
+  const jobDir = jobs.dir('app', 'T-1');
+  await mkdir(jobDir, { recursive: true });
+  const job = { workspace: 'app', ticket: 'T-1', iteration, worktree: '/wt/T-1' } as Job;
+  return { dir, jobs, jobDir, job };
+}
+
+const site = (dir: string) => ({ workspace: 'app', ticket: 'T-1', stateDir: dir, cwd: '/wt/T-1' });
+
+// Records one tests attempt of iteration 1 from classic with output; returns the gap lines logged.
+async function recordTests(dir: string, jobDir: string, classic: TestsRecord, output: string | undefined, redactor: () => Promise<Redactor> = async () => scrub): Promise<string[]> {
+  const gaps: string[] = [];
+  await recordCommandResult(site(dir), { step: 'tests', jobDir, iteration: 1, startedAt: classic.started_at, output: output === undefined ? undefined : tailOf(output) },
+    (s, id, files) => commandResult('tests', 1, commandOutcome(classic), files, { startedAt: classic.started_at, endedAt: classic.ended_at }, s, id), { log: (line) => gaps.push(line), redactor });
+  return gaps;
+}
+
+const testsResults = async (jobs: JobStore, job: Job): Promise<ReviewResult[]> => (await jobReviewResults(jobs, job)).filter((result) => result.step === 'tests');
+
+test('a recorded attempt: its log in evidence/tests/<attempt>/ first, mode 0600, its result under the same attempt; two runs of one iteration keep their own attempts and logs; no output keeps no log', async () => {
+  const { dir, jobs, jobDir, job } = await stateWith();
+  try {
+    assert.deepEqual(await recordTests(dir, jobDir, record({ outcome: 'failed', exit_code: 1 }), `first run\n${SECRET}\n`), []);
+    assert.deepEqual(await recordTests(dir, jobDir, record({ started_at: END, ended_at: END }), 'second run\n'), []);
+    assert.deepEqual(await recordTests(dir, jobDir, record({ started_at: '2026-12-11T10:17:00.000Z' }), undefined), []);
+    const results = await testsResults(jobs, job);
+    assert.deepEqual(results.map((result) => [result.status, result.reason, result.evidence.length, result.omissions]), [['fail', 'exit 1', 1, []], ['pass', null, 1, []], ['pass', null, 0, []]]);
+    const logs: string[] = [];
+    for (const result of results.slice(0, 2)) {
+      const [entry] = result.evidence;
+      assert.deepEqual([entry!.kind, entry!.path, entry!.producer, entry!.note], ['log', `evidence/tests/${result.attempt}/output.log`, 'tests', "the command's combined stdout and stderr, redacted"]);
+      assert.ok(Number.isFinite(Date.parse(entry!.created_at)));
+      const file = join(jobDir, entry!.path);
+      assert.equal((await stat(file)).mode & 0o777, 0o600);
+      assert.equal((await stat(resultPath(join(jobDir, 'tests-1.json'), result.attempt))).mode & 0o777, 0o600);
+      logs.push(await readFile(file, 'utf8'));
+      assert.deepEqual(await evidenceBytes(jobDir, result, entry!.path), await readFile(file));
+    }
+    assert.deepEqual(logs, ['first run\n[redacted]\n', 'second run\n']);
+    assert.notEqual(results[0]!.attempt, results[1]!.attempt);
+    // Every attempt claimed its own folder, the one without output too; that one holds no log.
+    assert.deepEqual((await readdir(join(jobDir, 'evidence', 'tests'))).sort(), results.map((result) => result.attempt).sort());
+    assert.deepEqual(await readdir(join(jobDir, 'evidence', 'tests', results[2]!.attempt)), []);
+    // A result's name is never replaced: the same attempt again is EEXIST, the file as it was.
+    const path = resultPath(join(jobDir, 'tests-1.json'), results[0]!.attempt);
+    const before = await readFile(path, 'utf8');
+    await assert.rejects(writeResultAt(join(jobDir, 'tests-1.json'), { ...results[0]!, status: 'pass' }), { code: 'EEXIST' });
+    assert.equal(await readFile(path, 'utf8'), before);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('two records of the same start at once: each claims its own attempt, and each result lists only its own log', async () => {
+  const { dir, jobs, jobDir, job } = await stateWith();
+  try {
+    const outputs = Array.from({ length: 6 }, (_, n) => `run ${n}\n`);
+    await Promise.all(outputs.map((output) => recordTests(dir, jobDir, record(), output)));
+    const results = await testsResults(jobs, job);
+    assert.equal(new Set(results.map((result) => result.attempt)).size, outputs.length);
+    const logs = await Promise.all(results.map(async (result) => {
+      assert.equal(result.evidence.length, 1);
+      assert.ok(result.evidence[0]!.path.startsWith(`evidence/tests/${result.attempt}/`));
+      return readFile(join(jobDir, result.evidence[0]!.path), 'utf8');
+    }));
+    assert.deepEqual(logs.sort(), outputs);
+    assert.equal((await readdir(join(jobDir, 'evidence', 'tests'))).length, outputs.length);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a redaction that cannot be built: the result still written, reasons null, no log, the omission says so; an output withheld is omitted with its reason', async () => {
+  const { dir, jobs, jobDir, job } = await stateWith();
+  try {
+    assert.deepEqual(await recordTests(dir, jobDir, record({ outcome: 'failed', exit_code: 2, reason: 'in /tmp/x' }), 'output\n', async () => {
+      throw new Error('Regular expression too large');
+    }), []);
+    assert.deepEqual(await recordTests(dir, jobDir, record({ started_at: END }), `${HOME}/.ssh/id_rsa\n`), []);
+    const [failed, withheld] = await testsResults(jobs, job);
+    assert.deepEqual([failed!.status, failed!.reason, failed!.classic_reason, failed!.evidence, failed!.omissions], ['fail', null, null, [], [{ kind: 'log', reason: 'redaction unavailable' }]]);
+    assert.deepEqual([withheld!.status, withheld!.evidence, withheld!.omissions], ['pass', [], [{ kind: 'log', reason: 'output withheld' }]]);
+    // Each under the id its folder claimed, which holds no file.
+    for (const result of [failed!, withheld!]) {
+      assert.deepEqual(await readdir(join(jobDir, 'evidence', 'tests', result.attempt)), []);
+    }
+    assert.equal((await readdir(join(jobDir, 'evidence', 'tests'))).length, 2);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('an attempt whose folder cannot be claimed (unwritable, or a linked evidence folder) records nothing and logs one gap line; a result that cannot be written takes its log with it and logs one gap line', { skip: process.getuid?.() === 0 ? 'root writes anywhere' : false }, async () => {
+  const { dir, jobs, jobDir, job } = await stateWith();
+  const gap = resultGapLine({ workspace: 'app', ticket: 'T-1' }, 'tests');
+  try {
+    // An evidence folder that takes no new attempt: no claim, so no result under an unclaimed id.
+    await mkdir(join(jobDir, 'evidence', 'tests'), { recursive: true });
+    await chmod(join(jobDir, 'evidence', 'tests'), 0o500);
+    let unclaimed: string[];
+    try {
+      unclaimed = await recordTests(dir, jobDir, record(), 'kept nowhere\n');
+    } finally {
+      await chmod(join(jobDir, 'evidence', 'tests'), 0o700);
+    }
+    assert.deepEqual(unclaimed, [gap]);
+    assert.deepEqual(await testsResults(jobs, job), []);
+    assert.deepEqual(await readdir(join(jobDir, 'evidence', 'tests')), []);
+    assert.deepEqual((await readdir(jobDir)).filter((name) => name.includes('.result-')), []);
+
+    // A job directory that takes no new file: the log is written in its own folder, the result
+    // is not, and the folder goes.
+    await chmod(jobDir, 0o500);
+    let gaps: string[];
+    try {
+      gaps = await recordTests(dir, jobDir, record({ started_at: END }), 'lost with its result\n');
+    } finally {
+      await chmod(jobDir, 0o700);
+    }
+    assert.deepEqual(gaps, [gap]);
+    assert.deepEqual(await readdir(join(jobDir, 'evidence', 'tests')), []);
+    assert.deepEqual(await testsResults(jobs, job), []);
+
+    // evidence/ a link out of the job: nothing is written through it, and no result.
+    const outside = await mkdtemp(join(tmpdir(), 'sf-test-results-outside-'));
+    await rm(join(jobDir, 'evidence'), { recursive: true });
+    await symlink(outside, join(jobDir, 'evidence'));
+    assert.deepEqual(await recordTests(dir, jobDir, record({ started_at: '2026-12-11T10:20:00.000Z' }), 'not through a link\n'), [gap]);
+    assert.deepEqual(await readdir(outside), []);
+    assert.deepEqual(await testsResults(jobs, job), []);
+    await rm(outside, { recursive: true, force: true });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('the evidence read: only the file its result lists, a regular file of at most 256 KiB in the attempt\'s own folder; unlisted, climbing, linked, oversized, stale and malformed are refused', async () => {
+  const { dir, jobs, jobDir, job } = await stateWith(2);
+  try {
+    await recordTests(dir, jobDir, record(), 'the log\n');
+    const [result] = await testsResults(jobs, job);
+    const path = result!.evidence[0]!.path;
+    const folder = join(jobDir, 'evidence', 'tests', result!.attempt);
+    assert.equal((await jobCommandResult(jobs, job, result!.attempt, path))?.attempt, result!.attempt);
+    assert.equal(await jobCommandResult(jobs, job, result!.attempt, `evidence/tests/${result!.attempt}/other.log`), undefined);
+    assert.equal((await evidenceBytes(jobDir, result!, path))?.toString('utf8'), 'the log\n');
+    await writeFile(join(folder, 'other.log'), 'not listed\n');
+    assert.equal(await evidenceBytes(jobDir, result!, `evidence/tests/${result!.attempt}/other.log`), undefined);
+    // A result that lists more than it may (written by hand) still serves nothing outside its folder.
+    for (const listed of [`evidence/tests/${result!.attempt}/../x/output.log`, 'evidence/tests/output.log', `evidence/tests/${result!.attempt}/.hidden`, `evidence/tests/${result!.attempt}/`]) {
+      assert.equal(await evidenceBytes(jobDir, { ...result!, evidence: [{ ...result!.evidence[0]!, path: listed }] }, listed), undefined, listed);
+    }
+    // Stale: a result of an iteration past the job's is not read back.
+    assert.equal(await jobCommandResult(jobs, { ...job, iteration: 0 }, result!.attempt, path), undefined);
+    assert.equal(await jobCommandResult(jobs, job, 'not-an-attempt', path), undefined);
+    // A link in place of the log, and in place of the attempt's folder.
+    const elsewhere = join(dir, 'elsewhere.log');
+    await writeFile(elsewhere, 'outside the job\n');
+    await rename(join(folder, 'output.log'), join(folder, 'kept.log'));
+    await symlink(elsewhere, join(folder, 'output.log'));
+    assert.equal(await evidenceBytes(jobDir, result!, path), undefined);
+    await rm(join(folder, 'output.log'));
+    await rename(join(folder, 'kept.log'), join(folder, 'output.log'));
+    await rename(folder, `${folder}-real`);
+    await symlink(`${folder}-real`, folder);
+    assert.equal(await evidenceBytes(jobDir, result!, path), undefined);
+    await rm(folder);
+    await rename(`${folder}-real`, folder);
+    assert.equal((await evidenceBytes(jobDir, result!, path))?.toString('utf8'), 'the log\n');
+    // A folder in place of the file, and a file past the bound.
+    await rm(join(folder, 'output.log'));
+    await mkdir(join(folder, 'output.log'));
+    assert.equal(await evidenceBytes(jobDir, result!, path), undefined);
+    await rm(join(folder, 'output.log'), { recursive: true });
+    await writeFile(join(folder, 'output.log'), Buffer.alloc(MAX_EVIDENCE_BYTES + 1, 0x61));
+    assert.equal(await evidenceBytes(jobDir, result!, path), undefined);
+    await writeFile(join(folder, 'output.log'), Buffer.alloc(MAX_EVIDENCE_BYTES, 0x61));
+    assert.equal((await evidenceBytes(jobDir, result!, path))?.length, MAX_EVIDENCE_BYTES);
+    // A malformed sidecar beside it is left out; the valid one still reads.
+    await writeFile(join(jobDir, 'tests-1.result-20261211T101500000Z-ffffffff.json'), '{"schema_version": 1');
+    await writeFile(join(jobDir, 'e2e-1.result-20261211T101500001Z-fffffffe.json'), JSON.stringify({ ...result!, step: 'e2e', attempt: '20261211T101500001Z-fffffffe', evidence: [{ ...result!.evidence[0]!, path: '../job.json' }] }));
+    assert.deepEqual((await jobReviewResults(jobs, job)).map((each) => each.attempt), [result!.attempt]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('two steps that claimed the same attempt id apart: each log is read through the result that lists it', async () => {
+  const { dir, jobs, jobDir, job } = await stateWith();
+  try {
+    const attempt = '20261211T101500123Z-0a1b2c3d';
+    for (const step of ['tests', 'e2e'] as const) {
+      const folder = join(jobDir, 'evidence', step, attempt);
+      await mkdir(folder, { recursive: true });
+      await writeFile(join(folder, 'output.log'), `${step} log\n`);
+      const files = { evidence: [{ kind: 'log' as const, path: `evidence/${step}/${attempt}/output.log`, note: 'n', producer: step, created_at: END }], omissions: [] };
+      await writeResultAt(commandClassic(jobDir, step, 1), commandResult(step, 1, outcome('pass', null), files, { startedAt: START, endedAt: END }, scrub, attempt));
+    }
+    for (const step of ['tests', 'e2e'] as const) {
+      const path = `evidence/${step}/${attempt}/output.log`;
+      const result = await jobCommandResult(jobs, job, attempt, path);
+      assert.equal(result?.step, step);
+      assert.equal((await evidenceBytes(jobDir, result!, path))?.toString('utf8'), `${step} log\n`);
+    }
+    assert.equal(await jobCommandResult(jobs, job, attempt, `evidence/merge_check/${attempt}/output.log`), undefined);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a merge check\'s shadow: one attempt per run with its own worktree\'s log, the last pass failed by the refusal after it; a refusal before any run is one failure without a log; a cancelled check none', async () => {
+  const { dir, jobs, jobDir, job } = await stateWith(2);
+  try {
+    // Each round is redacted against its own worktree, here under a dot folder of the home: a path
+    // of the other round's worktree is a home dotfile to it (withheld), its own is not.
+    const [one, two, three] = [1, 2, 3].map((n) => join(homedir(), '.sf-results-wt', `.merge-check-T-1-00000000000${n}`));
+    const shadow = new MergeCheckShadow();
+    // Rounds a few ms apart, as runs are: their attempts sort by start.
+    const later = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 5));
+    shadow.onRound(one!)(Buffer.from(`round one passed, then saw ${two!}\n`));
+    await later();
+    shadow.onRound(two!)(Buffer.from(`round two passed in ${two!}\n`));
+    await later();
+    shadow.onRound(three!)(Buffer.from('round three passed\n'));
+    const refusal = new FactoryError('mr_check_failed', 'The change was checked, but the base main keeps moving on origin; merge again.');
+    const passed = run({ outcome: 'passed', ending: 'passed' });
+    const check: MergeCheck = { outcome: 'failed', base_commit: 'b'.repeat(40), duration_ms: 20, runs: [passed, passed, passed], refusal };
+    await shadow.record(jobs, job, check);
+    const results = (await jobReviewResults(jobs, job)).filter((result) => result.step === 'merge_check');
+    assert.deepEqual(results.map((result) => [result.iteration, result.status, result.reason, result.evidence.length, result.omissions]), [
+      [2, 'pass', null, 0, [{ kind: 'log', reason: 'output withheld' }]], [2, 'pass', null, 1, []], [2, 'fail', refusal.message, 1, []],
+    ]);
+    const logs = await Promise.all(results.slice(1).map(async (result) => readFile(join(jobDir, result.evidence[0]!.path), 'utf8')));
+    assert.deepEqual(logs, [`round two passed in ${two!}\n`, 'round three passed\n']);
+    assert.ok(results.slice(1).every((result) => result.evidence[0]!.path === `evidence/merge_check/${result.attempt}/output.log`));
+    assert.equal((await readdir(jobDir)).filter((name) => name.startsWith('merge-check-2.result-')).length, 3);
+
+    const before = new MergeCheckShadow();
+    const fetchFailed = new FactoryError('fetch_failed', 'git fetch origin did not finish within 2 min; nothing was merged.');
+    await before.record(jobs, job, { outcome: 'failed', base_commit: null, duration_ms: 5, runs: [], refusal: fetchFailed });
+    const cancelled = new MergeCheckShadow();
+    cancelled.onRound('/wt/x')(Buffer.from('cut short\n'));
+    await cancelled.record(jobs, job, { outcome: 'aborted', base_commit: null, duration_ms: 5, runs: [run({ outcome: 'aborted' })], refusal: new FactoryError('runner_stopping', 'cancelled') });
+    const all = (await jobReviewResults(jobs, job)).filter((result) => result.step === 'merge_check');
+    assert.equal(all.length, 4);
+    const early = all.find((result) => !results.some((each) => each.attempt === result.attempt))!;
+    assert.deepEqual([early.status, early.reason, early.evidence, early.omissions], ['fail', fetchFailed.message, [], []]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// Through sf serve: workspace app with an origin and its registry entry.
+async function flowEnv(name: string, entry: Record<string, unknown>): Promise<{ env: Env; repo: string }> {
+  const env = await newEnv(name);
+  const repo = await newRepo(env, `${name}-repo`, true);
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, ...entry } } }, env.config);
+  await putTask(env, repo, 'T-1', 'Change README');
+  return { env, repo };
+}
+
+const MR_TEXT = [
+  'feat(T-1): Change the README', '',
+  '## What', 'Changes the README.', '## Why', 'The ticket asks for it.', '## How', 'One line.', '## Why the change', 'Readers need it.',
+  '## Special things to note', '- None.', '## Change outline', '- README.md', '## Testing', 'Not checked: nothing to run.', '## Screenshots', 'N/A',
+  '## Checklist', '- [x] Branch name', '- [x] Target branch', '',
+].join('\n');
+
+const flowResults = async (env: Env): Promise<ReviewResult[]> => {
+  const jobs = new JobStore(env.state);
+  const job = (await jobs.read('app', 'T-1'))!;
+  return jobReviewResults(jobs, job);
+};
+
+test('through sf serve with test_merged and a moved target: the run on the merge is one pass with its log, read in the merge\'s worktree; the record and the MR text as before, no evidence in them', async () => {
+  const { env, repo } = await flowEnv('results-merged', { test_command: 'echo merged run ok' });
+  await script(env, [{ write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { '.software-factory/T-1.mr.md': MR_TEXT }, text: 'prepared' }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'awaiting_review', 1);
+    await saveRegistry({ workspaces: { app: { read_checkout: repo, test_command: 'echo merged run ok; pwd', test_merged: true } } }, env.config);
+    const bare = git(repo, 'remote', 'get-url', 'origin').trim();
+    const pusher = `${bare}-pusher`;
+    execFileSync('git', ['clone', '-q', bare, pusher]);
+    await writeFile(join(pusher, 'MOVED.md'), 'moved\n');
+    git(pusher, 'add', 'MOVED.md');
+    git(pusher, 'commit', '-q', '-m', 'chore: move');
+    git(pusher, 'push', '-q', 'origin', 'main');
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'ready_for_human_review', 1);
+    const jobDir = join(env.state, 'jobs', 'app', 'T-1');
+    const classic = JSON.parse(await readFile(join(jobDir, 'tests-1.json'), 'utf8'));
+    assert.equal(classic.outcome, 'passed');
+    assert.equal(classic.merged_into.ref, 'origin/main');
+    const [tests] = (await flowResults(env)).filter((result) => result.step === 'tests');
+    assert.deepEqual([tests!.status, tests!.iteration, tests!.reason, tests!.reused_from, tests!.omissions, tests!.evidence.length], ['pass', 1, null, null, [], 1]);
+    const log = await readFile(join(jobDir, tests!.evidence[0]!.path), 'utf8');
+    // pwd printed the merge's worktree: the redaction's own, so not withheld.
+    assert.match(log, /^merged run ok\n.*\/worktrees\/app\/\.tests-merge-T-1-[0-9a-f]{12}\n$/u);
+    const text = await readFile(join(jobDir, 'mr.md'), 'utf8');
+    assert.match(text, /\n### Checks\n- `echo merged run ok; pwd`: passed in \d+ s\.\n/u);
+    assert.equal(/evidence|result-|output\.log/u.test(text), false, text);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('through sf serve, a second preparation of the same tree reuses the first run: a pass that names iteration 1, with no log of its own', async () => {
+  const { env } = await flowEnv('results-reuse', { test_command: 'echo first run' });
+  await script(env, [
+    { write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { '.software-factory/T-1.mr.md': MR_TEXT }, text: 'prepared' },
+    { write: { 'README.md': 'hello world\n' }, text: 'iteration 2: the same README' }, { write: { '.software-factory/T-1.mr.md': MR_TEXT }, text: 'prepared again' },
+  ]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'awaiting_review', 1);
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'ready_for_human_review', 1);
+    const said = await runCli(env, ['say', 'app', 'T-1', 'Write the README again.']);
+    assert.equal(said.code, 0, said.stdout + said.stderr);
+    await waitFor(served, 'T-1', 'awaiting_review', 2);
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'ready_for_human_review', 2);
+    const tests = (await flowResults(env)).filter((result) => result.step === 'tests');
+    assert.deepEqual(tests.map((result) => [result.iteration, result.status, result.reused_from, result.evidence.length, result.omissions]), [[1, 'pass', null, 1, []], [2, 'pass', 1, 0, []]]);
+    const jobDir = join(env.state, 'jobs', 'app', 'T-1');
+    assert.equal(await readFile(join(jobDir, tests[0]!.evidence[0]!.path), 'utf8'), 'first run\n');
+    // The reuse claimed a folder of its own and keeps nothing in it.
+    assert.deepEqual((await readdir(join(jobDir, 'evidence', 'tests'))).sort(), tests.map((result) => result.attempt).sort());
+    assert.deepEqual(await readdir(join(jobDir, 'evidence', 'tests', tests[1]!.attempt)), []);
+    assert.equal(JSON.parse(await readFile(join(jobDir, 'tests-2.json'), 'utf8')).reused.iteration, 1);
+  } finally {
+    await stop(served);
+  }
+});

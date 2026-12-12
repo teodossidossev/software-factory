@@ -16,6 +16,8 @@ import { failureText, inlineCommand } from '../test-command.js';
 import { E2E_RUNNER, e2eEvent } from './events.js';
 import type { JobStorePort } from './ports.js';
 import type { RunningReview } from './shared.js';
+import { OutputTail } from '../result-evidence.js';
+import { type CommandRun, recordCommandRun } from './test-result-hooks.js';
 import type { TestsContext, TestStepPorts } from './test-step.js';
 
 // What E2eStep uses: the test step's ports.
@@ -112,22 +114,25 @@ export class E2eStep {
     let ended: (value: E2eResult) => void = () => undefined;
     const end = new Promise<E2eResult>((resolve) => (ended = resolve));
     let queued: Promise<void> | undefined;
-    running.controller.signal.addEventListener('abort', () => (queued = locks.locked(async () => this.#tested(job, running, run, await end, context))), { once: true });
+    // Where the command runs and its output as it comes, for the run's shadow result (#tested).
+    const output = new OutputTail();
+    const shadow: CommandRun = { cwd: job.worktree ?? '', output };
+    running.controller.signal.addEventListener('abort', () => (queued = locks.locked(async () => this.#tested(job, running, run, await end, context, shadow))), { once: true });
     let result: E2eResult;
     try {
-      result = await this.#locked(job, workspace, settings, running.controller.signal, run);
+      result = await this.#locked(job, workspace, settings, running.controller.signal, run, output);
     } catch (error) {
       // Not one of the reasons #locked gives (an event that could not be written): no run.
       result = this.#unavailable(settings, run, `the e2e run could not be prepared: ${errorMessage(error)}`);
     }
     ended(result);
-    await (queued ?? locks.locked(() => this.#tested(job, running, run, result, context)));
+    await (queued ?? locks.locked(() => this.#tested(job, running, run, result, context, shadow)));
   }
 
   // The run's inputs, then the run under the host-wide e2e lock, which is let go before this
-  // returns, however the run ends. A run that cannot happen is unavailable with its reason; the
-  // signal's abort, during the wait for the lock too, is aborted.
-  async #locked(job: Job, workspace: Workspace, settings: E2eRunSettings, signal: AbortSignal, run: string): Promise<E2eResult> {
+  // returns, however the run ends (its command's output also to output). A run that cannot happen
+  // is unavailable with its reason; the signal's abort, during the wait for the lock too, is aborted.
+  async #locked(job: Job, workspace: Workspace, settings: E2eRunSettings, signal: AbortSignal, run: string, output: OutputTail): Promise<E2eResult> {
     const { config } = this.#ports.settings;
     const { workspace: name, ticket, iteration } = job;
     let meta: IterationMeta;
@@ -174,7 +179,7 @@ export class E2eStep {
       await this.#store.jobs.appendEvent(name, ticket, { ts: now(), iteration, type: 'e2e_started', run, command: settings.command, ports });
       return await runE2eCommand({
         command: settings.command, cwd: job.worktree!, hidden, ports, changed: changedPaths(meta), baseCommit,
-        timeoutMs: config.e2eTimeoutMs ?? DEFAULT_E2E_TIMEOUT_MS, since: granted, signal,
+        timeoutMs: config.e2eTimeoutMs ?? DEFAULT_E2E_TIMEOUT_MS, since: granted, signal, onOutput: (chunk) => output.push(chunk),
       });
     } finally {
       await lock.release();
@@ -198,8 +203,9 @@ export class E2eStep {
   // (e2e_failed: no turn starts on that worktree). Otherwise, for the job's step, the record and
   // the e2e event are written; a pass goes on through the caller's passed; one that could not run
   // stops the job (e2e_unavailable); a failure is an E2E Fix, or past E2E_FIX_ROUNDS a stop
-  // (e2e_failed).
-  async #tested(job: Job, running: RunningReview, run: string, result: E2eResult, context: TestsContext): Promise<void> {
+  // (e2e_failed). The run's shadow result (shadow: where it ran, its output) goes between the record
+  // and the event.
+  async #tested(job: Job, running: RunningReview, run: string, result: E2eResult, context: TestsContext, shadow: CommandRun): Promise<void> {
     const { sessions, settings, fix } = this.#ports;
     const { workspace: name, ticket, iteration } = job;
     const key = `${name}/${ticket}`;
@@ -220,6 +226,7 @@ export class E2eStep {
     const back: Job = { ...current, mr_attempts: context.attempts };
     try {
       await this.#store.jobs.writeTests(name, ticket, iteration, record, 'e2e');
+      await recordCommandRun(this.#store.jobs, current, 'e2e', shadow, record);
       await this.#store.jobs.appendEvent(name, ticket, e2eEvent(iteration, run, record));
       if (record.outcome === 'passed') {
         await context.passed(current, sessions.live.get(key)?.workspace ?? (await settings.resolve(name)));

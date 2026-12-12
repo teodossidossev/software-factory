@@ -4,7 +4,8 @@
 // under ### Checks; a failure is an E2E Fix, the third e2e_failed, and Accept prepares the MR; exit
 // 127 is e2e_unavailable and Retry runs only the e2e command again; a listed port that does not
 // answer is e2e_unavailable; a job waits for the host-wide e2e lock another holds, and Abort ends
-// the wait; SF_E2E_TIMEOUT_MS; a workspace without e2e_command prepares the MR as before.
+// the wait; SF_E2E_TIMEOUT_MS; a workspace without e2e_command prepares the MR as before; each run
+// of one iteration keeps its own unified result and output log.
 import assert from 'node:assert/strict';
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
 import { mkdir, readdir, readFile } from 'node:fs/promises';
@@ -14,7 +15,10 @@ import { test } from 'node:test';
 import { DEFAULT_E2E_TIMEOUT_MS, loadConfig, MAX_E2E_TIMEOUT_MS } from '../src/config.js';
 import { FactoryError } from '../src/errors.js';
 import { MAX_MR_TEXT_BYTES, withChecks } from '../src/mr.js';
+import { JobStore } from '../src/jobs.js';
 import { saveRegistry } from '../src/registry.js';
+import { jobReviewResults } from '../src/review-result-store.js';
+import type { ReviewResult } from '../src/review-results.js';
 import { bwrapLog, call, type Env, git, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, stop, waitFor } from './support/harness.js';
 
 const TITLE = 'feat(T-1): Change the README';
@@ -59,6 +63,12 @@ async function events(env: Env): Promise<Array<Record<string, any>>> {
 }
 
 const ofType = async (env: Env, type: string): Promise<Array<Record<string, any>>> => (await events(env)).filter((event) => event.type === type);
+
+// The e2e step's unified results of the job, in the order they started.
+async function e2eResults(env: Env): Promise<ReviewResult[]> {
+  const jobs = new JobStore(env.state);
+  return (await jobReviewResults(jobs, (await jobs.read('app', 'T-1'))!)).filter((result) => result.step === 'e2e');
+}
 
 // The pids of the processes whose argv is exactly argv.
 async function processesOf(argv: string[]): Promise<number[]> {
@@ -324,6 +334,8 @@ test('E2E-6: Abort while the job waits for the lock: aborted, no e2e_started, no
     assert.deepEqual(await ofType(env, 'e2e_started'), []);
     assert.deepEqual(await ofType(env, 'e2e'), []);
     await assert.rejects(readFile(join(jobDir(env), 'e2e-1.json')), { code: 'ENOENT' });
+    // A cancelled run leaves no unified result either.
+    assert.deepEqual(await e2eResults(env), []);
     assert.equal(lockHeld(lockFile(env)), true);
     assert.equal(await readFile(lockFile(env), 'utf8'), 'coordinator script\n');
     assert.equal(held.child.exitCode, null);
@@ -357,12 +369,55 @@ test('E2E-7: SF_E2E_TIMEOUT_MS: a run past it fails, and its E2E Fix names the t
     await waitFor(served, 'T-1', 'awaiting_review', 2);
     const e2e = await record(env, 'e2e', 1);
     assert.deepEqual([e2e.outcome, e2e.timed_out, e2e.exit_code], ['failed', true, null]);
+    // Its unified result: fail with the timeout as its reason; the command printed nothing, so no log.
+    assert.deepEqual((await e2eResults(env)).map((result) => [result.iteration, result.status, result.reason, result.evidence, result.omissions]), [[1, 'fail', 'timed out after 1 s', [], []]]);
     const task = await taskText(repo);
     assert.ok(task.includes('## Fix 1: E2E'), task);
     assert.ok(task.includes('It timed out after 1 s and was stopped.'), task);
     await until(async () => (await processesOf(sleep)).length === 0, 'the timed-out run to end', 5000);
     const aborted = await runCli(env, ['abort', 'app', 'T-1']);
     assert.equal(aborted.code, 0, aborted.stdout + aborted.stderr);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('E2E-9: each run of one iteration (unavailable, Retry, Retry) keeps its own unified result and log; the classic stops, records and MR text are as without them', async () => {
+  const command = 'echo "e2e run $(date +%s%N)"; exit 127';
+  const { env, repo } = await e2eEnv('e2e-results', { test: 'exit 0', e2e: command }, { SF_REVIEW: 'on' });
+  await script(env, [{ write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { '.software-factory/T-1.mr.md': mrText() }, text: 'prepared' }]);
+  await reviewScript(env, [{ output: { verdict: 'clean', summary: 'Right.', items: [], accepted_sensitive: [] } }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    const stopped = await waitFor(served, 'T-1', 'needs_human', 1);
+    assert.deepEqual([stopped.error.code, stopped.error.message.split('\n')[0]], ['e2e_unavailable', 'the command was not found (exit 127).']);
+    const again = await runCli(env, ['retry', 'app', 'T-1']);
+    assert.equal(again.code, 0, again.stdout + again.stderr);
+    assert.equal((await waitFor(served, 'T-1', 'needs_human', 1)).error.code, 'e2e_unavailable');
+    await setCommands(env, repo, { test: 'exit 0', e2e: 'echo e2e passed' });
+    const fixed = await runCli(env, ['retry', 'app', 'T-1']);
+    assert.equal(fixed.code, 0, fixed.stdout + fixed.stderr);
+    await waitFor(served, 'T-1', 'ready_for_human_review', 1);
+    const results = await e2eResults(env);
+    assert.deepEqual(results.map((result) => [result.iteration, result.status, result.reason, result.classic_reason, result.omissions]), [
+      [1, 'needs_human', 'the command was not found (exit 127)', 'the command was not found (exit 127)', []],
+      [1, 'needs_human', 'the command was not found (exit 127)', 'the command was not found (exit 127)', []],
+      [1, 'pass', null, null, []],
+    ]);
+    assert.equal(new Set(results.map((result) => result.attempt)).size, 3);
+    const logs = await Promise.all(results.map(async (result) => readFile(join(jobDir(env), result.evidence[0]!.path), 'utf8')));
+    assert.match(logs[0]!, /^e2e run \d+\n$/u);
+    assert.match(logs[1]!, /^e2e run \d+\n$/u);
+    assert.notEqual(logs[0], logs[1]);
+    assert.equal(logs[2], 'e2e passed\n');
+    // The classic record is the last run's, and the MR text names neither results nor evidence.
+    assert.deepEqual([(await record(env, 'e2e', 1)).outcome, (await record(env, 'e2e', 1)).output], ['passed', 'e2e passed\n']);
+    const text = await readFile(join(jobDir(env), 'mr.md'), 'utf8');
+    assert.ok(text.includes('\n- `echo e2e passed` (e2e): passed in '), text);
+    assert.equal(/evidence|result-|output\.log/u.test(text), false, text);
+    // One e2e event per run, as before.
+    assert.equal((await ofType(env, 'e2e')).length, 3);
   } finally {
     await stop(served);
   }

@@ -1,5 +1,6 @@
 // The dashboard's reads: the GET route table (the page's files, the JSON payloads, a job's
-// detail, Stream, MR text, Merge request screen, Changes and iteration files, the Stats page, the
+// detail, Stream, MR text, Merge request screen, Changes and iteration files, a command step's
+// evidence file, the Stats page, the
 // digests, the daily worklog, the health checks, the coordinator's state, a workspace's vision page, a ticket's
 // prototypes, the pins, the planned ticket page, a ticket's planner session, a Task file, a
 // ticket's images, a workspace's merge requests) and the Task check's GET. Nothing here changes
@@ -16,6 +17,8 @@ import { sendJson, statusOf } from './http.js';
 import { lineEntries, type StreamEntry, streamContext } from './job-stream.js';
 import type { Job, JobStore } from './jobs.js';
 import { readPins } from './pins.js';
+import { evidenceBytes } from './result-evidence.js';
+import { jobCommandResult } from './review-result-store.js';
 import { listPrototypes, PROTOTYPE_FRAME_CSP, PROTOTYPE_PAGE_CSP, type PrototypeEntry, prototypePage, readPrototype } from './prototypes.js';
 import { WORKSPACE_NAME_PATTERN } from './registry.js';
 import { skillsForClients, skillsView, skillText } from './skills.js';
@@ -133,6 +136,7 @@ export function readHandlers(ctx: DashboardContext) {
     { pattern: 'api/jobs/*/*/file', handler: jobRead(({ res, query }, job) => sendFound(res, fileOf(job, query))) },
     { pattern: 'api/jobs/*/*/iterations/*/report', handler: jobRead((get, job) => iterationFile(get, job, 'report')) },
     { pattern: 'api/jobs/*/*/iterations/*/patch', handler: jobRead((get, job) => iterationFile(get, job, 'patch')) },
+    { pattern: 'api/jobs/*/*/evidence', handler: jobRead(evidenceRead) },
     // A workspace's merge requests on its Git host, read when asked; a refusal as refuseRead says.
     { pattern: 'api/workspaces/*/merge-requests', when: noQuery, handler: ({ res, params }) => hostRead(res, openMergeRequestsRead(actions, params)) },
     { pattern: 'api/workspaces/*/merge-requests/*/threads', when: noQuery, handler: ({ res, params }) => hostRead(res, mergeRequestThreadsRead(actions, params)) },
@@ -284,6 +288,24 @@ export function readHandlers(ctx: DashboardContext) {
     } else {
       body(res, 'text/x-diff; charset=utf-8', iteration.patch);
     }
+  }
+
+  // GET api/jobs/<ws>/<ticket>/evidence?attempt=<id>&path=<path>: one evidence file of a command
+  // step's attempt as text/plain, read fresh: only a file that attempt's result (of an iteration up
+  // to the job's) lists, a regular file of at most MAX_EVIDENCE_BYTES in the attempt's own folder of
+  // the job's directory, no link on the way (evidenceBytes). Anything else, another key or a
+  // repeated one too, is an empty 404.
+  async function evidenceRead({ res, query }: GetRequest, job: Job): Promise<void> {
+    const keys = [...query.keys()];
+    const attempt = query.get('attempt');
+    const path = query.get('path');
+    const result = attempt === null || path === null || keys.length !== 2 ? undefined : await jobCommandResult(jobs, job, attempt, path);
+    const bytes = result === undefined ? undefined : await evidenceBytes(jobs.dir(job.workspace, job.ticket), result, path!);
+    if (bytes === undefined) {
+      empty(res, 404);
+      return;
+    }
+    body(res, 'text/plain; charset=utf-8', bytes);
   }
 
   // GET api/stats?days=7|30|90[&workspace=<name>]: the Stats page's payload. Any other

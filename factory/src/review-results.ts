@@ -6,7 +6,10 @@
 // for a job. Only the fields below are kept: no error message, no output body, no prompt, no Patch.
 // A finding keeps the reviewer's text as the classic file keeps it, with the reviewers' output
 // redaction (src/redact.ts); a location that is not safe to keep (a path on the host among them) is
-// null, and a Task check does not write it into the finding's text either.
+// null, and a Task check does not write it into the finding's text either. The command steps (the
+// workspace's tests, the merge check, the e2e command) have no findings but an outcome reason, with
+// host paths withheld (safeReason), and their output log as evidence (src/result-evidence.ts), a
+// file the result names but never holds.
 import { randomBytes } from 'node:crypto';
 import { lastReviewComments, type LastReviewOutput } from './last-review.js';
 import type { ReviewItem } from './review.js';
@@ -14,8 +17,17 @@ import type { Suggestion } from './simplify.js';
 import type { CheckFinding, CheckRecord, CheckVerdict } from './task-check.js';
 
 export const RESULT_SCHEMA_VERSION = 1;
-export const RESULT_STEPS = ['claude_review', 'codex_gate', 'last_review', 'simplify', 'task_check'] as const;
+export const RESULT_STEPS = ['claude_review', 'codex_gate', 'last_review', 'simplify', 'task_check', 'tests', 'merge_check', 'e2e'] as const;
 export type ResultStep = (typeof RESULT_STEPS)[number];
+// The steps that run a command (the workspace's test command, the merge check's, the e2e command):
+// their results carry no findings, but an outcome reason and the command's output as evidence.
+export const COMMAND_STEPS = ['tests', 'merge_check', 'e2e'] as const;
+export type CommandStep = (typeof COMMAND_STEPS)[number];
+// Why an attempt's output log is not attached, each a fixed text: the redaction could not be built,
+// the output shows a home dotfile or an environment dump (Redactor.withholds), or the file could
+// not be written.
+export const OMISSION_REASONS = ['redaction unavailable', 'output withheld', 'write failed'] as const;
+export type OmissionReason = (typeof OMISSION_REASONS)[number];
 export const RESULT_STATUSES = ['pass', 'findings', 'fail', 'needs_human'] as const;
 export type ResultStatus = (typeof RESULT_STATUSES)[number];
 // The fixed severity order: blocker first, advice last.
@@ -59,6 +71,22 @@ export interface ResultMetrics {
   codex?: ResultMetrics;
 }
 
+// A file of the running system an attempt kept: its output log, at a path relative to the job's
+// directory (evidence/<step>/<attempt>/output.log), what it holds, the step that made it and when.
+export interface ResultEvidence {
+  kind: 'log';
+  path: string;
+  note: string;
+  producer: string;
+  created_at: string;
+}
+
+// A file an attempt did not keep, and why (OMISSION_REASONS).
+export interface ResultOmission {
+  kind: 'log';
+  reason: OmissionReason;
+}
+
 export interface ReviewResult {
   schema_version: typeof RESULT_SCHEMA_VERSION;
   step: ResultStep;
@@ -68,8 +96,16 @@ export interface ReviewResult {
   // The job's iteration the attempt read; null for a Task check, which belongs to the ticket.
   iteration: number | null;
   status: ResultStatus;
+  // A command step's: why it did not pass (a timeout, a failure, why it could not run), and the
+  // classic record's own reason, kept as context; each scrubbed (safeReason). null for a pass and
+  // for the review steps.
+  reason: string | null;
+  classic_reason: string | null;
+  // A pass taken over from an earlier run on the same tree: that run's iteration; else null.
+  reused_from: number | null;
   findings: ResultFinding[];
-  evidence: [];
+  omissions: ResultOmission[];
+  evidence: ResultEvidence[];
   metrics: ResultMetrics;
 }
 
@@ -114,6 +150,25 @@ export function safePath(path: string, scrub: Scrub): string | null {
 function outside(path: string): boolean {
   const trimmed = path.trim();
   return trimmed.startsWith('/') || trimmed.startsWith('~') || /^[A-Za-z]:[\\/]/.test(trimmed) || trimmed.split(/[\\/]/).includes('..');
+}
+
+// The characters a path in a reason is made of: letters, digits and / ~ . \ _ + @ % -. Any other
+// character (quotes, brackets, punctuation, = : ; , | # > & and the like) ends one, so the parts of a
+// token between them are each checked as a path; and what leads a token before its first letter,
+// digit or path sign is not part of a drive path either.
+const PATH_BREAK = /[^\p{L}\p{N}/~.\\_+@%-]+/u;
+const LEAD = /^[^\p{L}\p{N}/~.\\]+/u;
+
+// A command step's reason as kept: each whitespace-separated token that leads out of the repository
+// (absolute, under ~, a drive or a .. part: as it stands, without what leads it, or any part of it
+// between the characters no path holds) as [path withheld], then the output redaction (keys,
+// secrets, environment values as [redacted]). The paths go first: a redacted value at a path's start
+// ([redacted]/rest) would hide the rest from it.
+export function safeReason(text: string, scrub: Scrub): string {
+  return scrub.freeText(text.split(/(\s+)/u).map((token) => {
+    const withheld = token.trim() !== '' && (outside(token) || outside(token.replace(LEAD, '')) || token.split(PATH_BREAK).some((part) => part !== '' && outside(part)));
+    return withheld ? '[path withheld]' : token;
+  }).join(''));
 }
 
 // A line as kept: a whole number from 1 up to the largest safe integer; null otherwise.
@@ -182,8 +237,36 @@ export function metricsOf(measured: Measured, scrub: Scrub): ResultMetrics {
   };
 }
 
-function result(step: ResultStep, iteration: number | null, status: ResultStatus, findings: ResultFinding[], metrics: ResultMetrics, attempt: string): ReviewResult {
-  return { schema_version: RESULT_SCHEMA_VERSION, step, attempt, iteration, status, findings, evidence: [], metrics };
+// What a result holds beyond its findings: a command step's outcome reasons, reuse, omissions and
+// evidence; none for a review step.
+type Beyond = Pick<ReviewResult, 'reason' | 'classic_reason' | 'reused_from' | 'omissions' | 'evidence'>;
+const NONE_BEYOND: Beyond = { reason: null, classic_reason: null, reused_from: null, omissions: [], evidence: [] };
+
+function result(step: ResultStep, iteration: number | null, status: ResultStatus, findings: ResultFinding[], metrics: ResultMetrics, attempt: string, beyond: Beyond = NONE_BEYOND): ReviewResult {
+  const { reason, classic_reason, reused_from, omissions, evidence } = beyond;
+  return { schema_version: RESULT_SCHEMA_VERSION, step, attempt, iteration, status, reason, classic_reason, reused_from, findings, omissions: [...omissions], evidence: [...evidence], metrics };
+}
+
+// How a command step's attempt ended, as its mapping decides: its status, the outcome's reason, the
+// classic record's own reason and the iteration of the run a reuse took over (each raw: commandResult
+// scrubs the reasons).
+export interface CommandOutcome {
+  status: ResultStatus;
+  reason: string | null;
+  classicReason: string | null;
+  reusedFrom: number | null;
+}
+
+// A command step's attempt: no findings; its reasons scrubbed (safeReason; both null without a
+// redaction), its output log as kept (evidence) or why not (omissions), and its seconds from its
+// own start and end, every other measurement null.
+export function commandResult(step: CommandStep, iteration: number, outcome: CommandOutcome, files: Pick<ReviewResult, 'evidence' | 'omissions'>, times: { startedAt: string; endedAt: string }, scrub: Scrub | undefined, attempt: string): ReviewResult {
+  const scrubbed = (text: string | null): string | null => (text === null || scrub === undefined ? null : safeReason(text, scrub));
+  // No name or setting is measured: the scrub is never asked.
+  const metrics = metricsOf({ ...times, role: 'only' }, { freeText: (text) => text });
+  return result(step, iteration, outcome.status, [], metrics, attempt, {
+    reason: scrubbed(outcome.reason), classic_reason: scrubbed(outcome.classicReason), reused_from: outcome.reusedFrom, omissions: files.omissions, evidence: files.evidence,
+  });
 }
 
 // One item of a Claude review or gate verdict: its severity (major when missing), its path (an
@@ -290,20 +373,61 @@ function readFinding(value: unknown): ResultFinding | undefined {
   return { severity: value.severity as ResultSeverity, path: value.path, line: value.line as number | null, text: value.text, source: value.source };
 }
 
-// A result as read back: the fields of schema version 1 only, each of its type; undefined for
-// anything else (another version, a missing or mistyped field), which the reader leaves out.
+// The folder of an attempt's evidence, relative to the job's directory: evidence/<step>/<attempt>/.
+export const evidenceFolder = (step: ResultStep, attempt: string): string => `evidence/${step}/${attempt}/`;
+// The name of an evidence file in its folder: one plain name, no dot first, no folder.
+const EVIDENCE_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*$/u;
+
+// An evidence entry as read back: a file directly in the attempt's own folder.
+function readEvidence(value: unknown, step: ResultStep, attempt: string): ResultEvidence | undefined {
+  const folder = evidenceFolder(step, attempt);
+  if (!isObject(value) || value.kind !== 'log' || typeof value.path !== 'string' || !value.path.startsWith(folder) || !EVIDENCE_NAME.test(value.path.slice(folder.length))
+    || typeof value.note !== 'string' || typeof value.producer !== 'string' || typeof value.created_at !== 'string' || !Number.isFinite(Date.parse(value.created_at))) {
+    return undefined;
+  }
+  return { kind: 'log', path: value.path, note: value.note, producer: value.producer, created_at: value.created_at };
+}
+
+// An omission as read back: a log, with one of the fixed reasons.
+function readOmission(value: unknown): ResultOmission | undefined {
+  return isObject(value) && value.kind === 'log' && (OMISSION_REASONS as readonly unknown[]).includes(value.reason) ? { kind: 'log', reason: value.reason as OmissionReason } : undefined;
+}
+
+// The fields a result written before the command steps lacks: absent reads as null or [].
+function readBeyond(value: Record<string, unknown>, step: ResultStep, attempt: string): Beyond | undefined {
+  const { reason = null, classic_reason: classic = null, reused_from: reused = null, omissions = [], evidence } = value;
+  if (!nullableString(reason) || !nullableString(classic) || !(reused === null || safeLine(reused) !== null) || !Array.isArray(omissions) || !Array.isArray(evidence)) {
+    return undefined;
+  }
+  // A review step keeps no evidence.
+  if (evidence.length > 0 && !(COMMAND_STEPS as readonly string[]).includes(step)) {
+    return undefined;
+  }
+  const kept = omissions.map(readOmission);
+  const files = evidence.map((entry) => readEvidence(entry, step, attempt));
+  if (kept.some((entry) => entry === undefined) || files.some((entry) => entry === undefined)) {
+    return undefined;
+  }
+  return { reason, classic_reason: classic, reused_from: reused as number | null, omissions: kept as ResultOmission[], evidence: files as ResultEvidence[] };
+}
+
+// A result as read back: the fields of schema version 1 only, each of its type (reason,
+// classic_reason, reused_from and omissions may be missing, from before the command steps);
+// undefined for anything else (another version, a missing or mistyped field, an evidence file
+// outside the attempt's own folder, evidence of a review step), which the reader leaves out.
 export function parseResult(value: unknown): ReviewResult | undefined {
   if (!isObject(value) || value.schema_version !== RESULT_SCHEMA_VERSION || !(RESULT_STEPS as readonly unknown[]).includes(value.step) || typeof value.attempt !== 'string' || !ATTEMPT_ID.test(value.attempt)) {
     return undefined;
   }
   const iteration = value.iteration;
-  if (!(RESULT_STATUSES as readonly unknown[]).includes(value.status) || !(iteration === null || safeLine(iteration) !== null) || !Array.isArray(value.findings) || !Array.isArray(value.evidence) || value.evidence.length > 0) {
+  if (!(RESULT_STATUSES as readonly unknown[]).includes(value.status) || !(iteration === null || safeLine(iteration) !== null) || !Array.isArray(value.findings)) {
     return undefined;
   }
   const findings = value.findings.map(readFinding);
   const metrics = readMetrics(value.metrics, false);
-  if (findings.some((finding) => finding === undefined) || metrics === undefined) {
+  const beyond = readBeyond(value, value.step as ResultStep, value.attempt);
+  if (findings.some((finding) => finding === undefined) || metrics === undefined || beyond === undefined) {
     return undefined;
   }
-  return result(value.step as ResultStep, iteration as number | null, value.status as ResultStatus, findings as ResultFinding[], metrics, value.attempt);
+  return result(value.step as ResultStep, iteration as number | null, value.status as ResultStatus, findings as ResultFinding[], metrics, value.attempt, beyond);
 }

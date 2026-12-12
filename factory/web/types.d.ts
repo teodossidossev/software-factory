@@ -290,15 +290,21 @@ interface JobDetail {
   explanation: ExplanationRecord | null;
   // Optional: older fixtures and pages hold details without it.
   last_review?: LastReviewView | null;
-  // The unified results of the review steps' attempts (src/review-results.ts ReviewResult), the
-  // ticket's Task checks too, in the order they started; their evidence ([] for now) is not read.
-  // Absent for a job without any (and in older fixtures).
+  // The unified results of the review steps' and the command steps' attempts
+  // (src/review-results.ts ReviewResult), the ticket's Task checks too, in the order they started.
+  // A command step's evidence opens through GET api/jobs/<ws>/<ticket>/evidence. Absent for a job
+  // without any (and in older fixtures).
   review_results?: Array<{
     schema_version: 1;
-    step: 'claude_review' | 'codex_gate' | 'last_review' | 'simplify' | 'task_check';
+    step: 'claude_review' | 'codex_gate' | 'last_review' | 'simplify' | 'task_check' | 'tests' | 'merge_check' | 'e2e';
     attempt: string;
     iteration: number | null;
     status: 'pass' | 'findings' | 'fail' | 'needs_human';
+    reason: string | null;
+    classic_reason: string | null;
+    reused_from: number | null;
+    omissions: Array<{ kind: 'log'; reason: 'redaction unavailable' | 'output withheld' | 'write failed' }>;
+    evidence: Array<{ kind: 'log'; path: string; note: string; producer: string; created_at: string }>;
     findings: Array<{ severity: 'blocker' | 'major' | 'nit' | 'advice'; path: string | null; line: number | null; text: string; source: string }>;
     // The measurements; codex: the Task check's supplemental Codex part's, when it ran.
     metrics: {

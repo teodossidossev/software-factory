@@ -34,7 +34,9 @@ test('Claude review and gate: a blocker or major item is findings, nits only or 
   const blocker = verdictResult('claude_review', 2, { items: [item('nit'), item('blocker')] }, 'claude', metrics(), scrub, ATTEMPT);
   assert.equal(blocker.status, 'findings');
   assert.deepEqual(blocker.findings.map((finding) => [finding.severity, finding.source]), [['nit', 'claude'], ['blocker', 'claude']]);
-  assert.deepEqual({ ...blocker, findings: [] }, { schema_version: 1, step: 'claude_review', attempt: ATTEMPT, iteration: 2, status: 'findings', findings: [], evidence: [], metrics: metrics() });
+  assert.deepEqual({ ...blocker, findings: [] }, {
+    schema_version: 1, step: 'claude_review', attempt: ATTEMPT, iteration: 2, status: 'findings', reason: null, classic_reason: null, reused_from: null, findings: [], omissions: [], evidence: [], metrics: metrics(),
+  });
   assert.equal(verdictResult('codex_gate', 1, { items: [item('major')] }, 'codex', metrics(), scrub, ATTEMPT).status, 'findings');
   const nits = verdictResult('codex_gate', 1, { items: [item('nit'), item('nit')] }, 'codex', metrics(), scrub, ATTEMPT);
   assert.equal(nits.status, 'pass');
@@ -228,8 +230,14 @@ test('a result read back keeps the fields of schema version 1 only; another vers
   const withCodex = { ...result, metrics: { ...result.metrics, codex: metrics({ role: 'supplemental', tokens: { input: 1, cached_input: 0, output: 1 } }) } };
   assert.deepEqual(parseResult(JSON.parse(JSON.stringify(withCodex))), withCodex);
   assert.deepEqual(parseResult({ ...result, extra: 'x', metrics: { ...result.metrics, raw: 'body' } }), result);
-  for (const bad of [{ ...result, schema_version: 2 }, { ...result, step: 'tests' }, { ...result, status: 'clean' }, { ...result, attempt: 'x' }, { ...result, iteration: 0 },
-    { ...result, evidence: [{ path: 'x' }] }, { ...result, findings: [{ severity: 'minor', path: null, line: null, text: 't', source: 's' }] }, { ...result, metrics: { ...result.metrics, role: 'boss' } }, null, 'text']) {
+  // A sidecar written before the command steps: no reason, classic_reason, reused_from or omissions; they read as null and [].
+  const { reason: _reason, classic_reason: _classic, reused_from: _reused, omissions: _omissions, ...legacy } = result;
+  assert.deepEqual(parseResult(JSON.parse(JSON.stringify(legacy))), result);
+  for (const bad of [{ ...result, schema_version: 2 }, { ...result, step: 'deploy' }, { ...result, status: 'clean' }, { ...result, attempt: 'x' }, { ...result, iteration: 0 },
+    { ...result, evidence: [{ path: 'x' }] }, { ...result, findings: [{ severity: 'minor', path: null, line: null, text: 't', source: 's' }] }, { ...result, metrics: { ...result.metrics, role: 'boss' } },
+    { ...result, reason: 3 }, { ...result, classic_reason: [] }, { ...result, reused_from: 0 }, { ...result, omissions: [{ kind: 'log', reason: 'lost' }] }, { ...result, omissions: 'none' },
+    { ...legacy, evidence: undefined },
+    { ...result, evidence: [{ kind: 'log', path: `evidence/task_check/${result.attempt}/output.log`, note: 'n', producer: 'task_check', created_at: '2026-12-11T10:15:00.000Z' }] }, null, 'text']) {
     assert.equal(parseResult(bad), undefined, JSON.stringify(bad));
   }
 });
@@ -309,7 +317,7 @@ test('a stored result keeps a quoted code line as written and redacts a secret o
     for (const path of stored.flat()) {
       const text = await readFile(path, 'utf8');
       assert.equal(text.includes(stateToken), false);
-      assert.deepEqual(Object.keys(JSON.parse(text) as object).sort(), ['attempt', 'evidence', 'findings', 'iteration', 'metrics', 'schema_version', 'status', 'step']);
+      assert.deepEqual(Object.keys(JSON.parse(text) as object).sort(), ['attempt', 'classic_reason', 'evidence', 'findings', 'iteration', 'metrics', 'omissions', 'reason', 'reused_from', 'schema_version', 'status', 'step']);
     }
   } finally {
     await rm(dir, { recursive: true, force: true });

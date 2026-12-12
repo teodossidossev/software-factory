@@ -1,6 +1,7 @@
 // The dashboard's change feed: one server-sent event stream per open page (openStream), which
 // gets the health checks, the jobs, the start screen's data and, for a page that follows a job,
-// its detail and the lines of its Stream; and what the open pages are told after a change
+// its detail (again after each command step's end) and the lines of its Stream; and what the open
+// pages are told after a change
 // (changed, jobChanged), merged within one tick and sent by one flush. Its queue state lives in
 // changeFeed's closure, one per dashboard; the open streams are the context's.
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -14,6 +15,9 @@ import { describeEvent, followLines } from './watch.js';
 // each open.
 export const MAX_STREAMS = 8;
 const KEEP_ALIVE_MS = 15_000;
+// The events of a followed job after which its page gets the job's detail again: the end of a
+// command step, whose result the detail shows (its sidecar is written before the event).
+const DETAIL_EVENTS: ReadonlySet<string> = new Set(['tests', 'tests_reused', 'e2e', 'merge_checked']);
 
 // A change with one more kind than Change's: coordinator, the coordinator's state changed (an sf
 // coordinator write, or a request for a status that POST api/coordinator/request opened;
@@ -83,11 +87,25 @@ export function changeFeed(ctx: DashboardContext): DashboardFeed {
     // The job's Stream: each line's entries, built asynchronously but sent strictly in
     // line order on one promise chain; the job's files are read fresh for each line.
     let entries: Promise<void> = Promise.resolve();
+    // Whether a fresh detail of the job is queued on that chain and not yet built.
+    let detailQueued = false;
     try {
       await followLines(jobs.eventsPath(...key), true, (raw, line) => {
         const event = line >= start ? describeEvent(raw) : undefined;
         if (event !== undefined && event.lines.length > 0) {
           send(stream, 'event', { line, ts: event.ts, iteration: event.iteration, type: event.type, text: event.lines.join('\n') });
+        }
+        // A command step's end (its result is written before its event): the job's detail again,
+        // once for the lines read together.
+        if (event !== undefined && DETAIL_EVENTS.has(event.type) && !detailQueued) {
+          detailQueued = true;
+          entries = entries.then(async () => {
+            detailQueued = false;
+            const current = stream.abort.signal.aborted ? undefined : await jobs.read(...key);
+            if (current !== undefined && !stream.abort.signal.aborted) {
+              send(stream, 'job', await jobDetail(jobs, current, gateOn, actions, setup));
+            }
+          }).catch((error: unknown) => console.error(error));
         }
         if (line >= start) {
           entries = entries.then(async () => {

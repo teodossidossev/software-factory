@@ -5,13 +5,15 @@
 // attempt with its iteration, status, findings by severity and measurements, folded by default and
 // hidden for a job without any. Script checks, not browser acceptance.
 import assert from 'node:assert/strict';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { jobDetail } from '../src/dashboard-payloads.js';
+import type { JobStore } from '../src/jobs.js';
 import { Redactor } from '../src/redact.js';
+import { OutputTail, recordCommandResult } from '../src/result-evidence.js';
 import { recordCheckResult, writeResult } from '../src/review-result-store.js';
-import { metricsOf, verdictResult } from '../src/review-results.js';
+import { type CommandOutcome, commandResult, metricsOf, type ReviewResult, verdictResult } from '../src/review-results.js';
 import { fakeActions, fakeSetup, fetchRaw, openStream, served, servedDetail } from './support/dashboard-client.js';
 import { fixture, withDashboard } from './support/dashboard-state.js';
 import { type FakeElement, loadPage, type Page } from './support/fake-dom.js';
@@ -70,6 +72,68 @@ test('the live updates: a Task check of the job\'s ticket that ended (refreshSet
   });
 });
 
+// A tests attempt of app/T-1 on iteration (its sidecar beside tests-<iteration>.json) whose command
+// printed output; the result as read back.
+async function testsAttempt(jobs: JobStore, iteration: number, output: string, startedAt = START): Promise<ReviewResult> {
+  const tail = new OutputTail();
+  tail.push(Buffer.from(output));
+  const stateDir = join(jobs.root, '..');
+  const passed: CommandOutcome = { status: 'pass', reason: null, classicReason: null, reusedFrom: null };
+  await recordCommandResult({ workspace: 'app', ticket: 'T-1', stateDir, cwd: '/wt' }, { step: 'tests', jobDir: jobs.dir('app', 'T-1'), iteration, startedAt, output: tail },
+    (s, id, files) => commandResult('tests', iteration, passed, files, { startedAt, endedAt: END }, s, id));
+  const found = (await readdir(jobs.dir('app', 'T-1'))).filter((name) => name.startsWith(`tests-${iteration}.result-`)).sort().at(-1)!;
+  return JSON.parse(await readFile(join(jobs.dir('app', 'T-1'), found), 'utf8')) as ReviewResult;
+}
+
+const evidenceUrl = (base: URL, result: ReviewResult, path = result.evidence[0]!.path, ticket = 'T-1'): URL =>
+  new URL(`api/jobs/app/${ticket}/evidence?attempt=${encodeURIComponent(result.attempt)}&path=${encodeURIComponent(path)}`, base);
+
+test('the evidence GET: a listed log of the job\'s attempt is one click away as text/plain; unauthenticated, unlisted, stale, linked, another job\'s and malformed requests are an empty 404', async () => {
+  await withDashboard('dash-evidence', fakeActions(), async (dashboard, { jobs }) => {
+    const result = await testsAttempt(jobs, 1, 'all 12 passed\n');
+    const ok = await fetchRaw(evidenceUrl(dashboard.url, result));
+    assert.deepEqual([ok.status, ok.headers['content-type'], ok.headers['x-content-type-options'], ok.body], [200, 'text/plain; charset=utf-8', 'nosniff', 'all 12 passed\n']);
+    const refusedWith = async (url: URL | string): Promise<void> => {
+      const reply = await fetchRaw(url);
+      assert.deepEqual([reply.status, reply.body], [404, ''], String(url));
+    };
+    // Without the token's path (and its cookie): not served.
+    await refusedWith(new URL(`/api/jobs/app/T-1/evidence?attempt=${result.attempt}&path=${encodeURIComponent(result.evidence[0]!.path)}`, dashboard.url));
+    const folder = join(jobs.dir('app', 'T-1'), 'evidence', 'tests', result.attempt);
+    await writeFile(join(folder, 'other.log'), 'not listed\n');
+    await refusedWith(evidenceUrl(dashboard.url, result, `evidence/tests/${result.attempt}/other.log`));
+    await refusedWith(evidenceUrl(dashboard.url, result, `evidence/tests/${result.attempt}/../${result.attempt}/output.log`));
+    await refusedWith(evidenceUrl(dashboard.url, result, '../../T-0/job.json'));
+    await refusedWith(new URL(`${evidenceUrl(dashboard.url, result).href}&path=x`));
+    await refusedWith(new URL(`${evidenceUrl(dashboard.url, result).href}&extra=1`));
+    await refusedWith(new URL('api/jobs/app/T-1/evidence', dashboard.url));
+    await refusedWith(evidenceUrl(dashboard.url, { ...result, attempt: '20261211T101500123Z-00000000' }));
+    // Another job's route does not reach this job's attempt.
+    await refusedWith(evidenceUrl(dashboard.url, result, result.evidence[0]!.path, 'T-0'));
+    // Stale: an attempt of an iteration past the job's (1).
+    const ahead = await testsAttempt(jobs, 2, 'from a later iteration\n', END);
+    await refusedWith(evidenceUrl(dashboard.url, ahead));
+    // A link in place of the listed log.
+    const outside = join(jobs.root, '..', 'outside.log');
+    await writeFile(outside, 'outside the job\n');
+    await rm(join(folder, 'output.log'));
+    await symlink(outside, join(folder, 'output.log'));
+    await refusedWith(evidenceUrl(dashboard.url, result));
+  });
+});
+
+test('the live updates: a tests event of the followed job (its result written before it) sends the open job page its detail with the new attempt', async () => {
+  await withDashboard('dash-results-tests-live', fakeActions(), async (dashboard, { jobs }) => {
+    const followed = await openStream(new URL('api/stream?job=app/T-1', dashboard.url));
+    assert.equal('review_results' in (await followed.next('job')), false);
+    const result = await testsAttempt(jobs, 1, 'ok\n');
+    await jobs.appendEvent('app', 'T-1', { ts: END, iteration: 1, type: 'tests', run: START, command: 'npm test', outcome: 'passed', exit_code: 0, timed_out: false, duration_ms: 90_500, tail: 'ok\n' });
+    const sent = await followed.next('job');
+    assert.deepEqual((sent.review_results as ReviewResult[]).map((each) => [each.step, each.attempt, each.status, each.evidence.length]), [['tests', result.attempt, 'pass', 1]]);
+    followed.close();
+  });
+});
+
 // A job waiting for the user, as the server sends it.
 function job() {
   return served({
@@ -82,7 +146,7 @@ function job() {
 const metrics = (extra: Record<string, unknown> = {}) => ({ seconds: 90.5, cost_usd: null, tokens: null, model: null, model_version: null, effort: null, role: 'only', ...extra });
 const finding = (severity: string, path: string | null, line: number | null, text: string, source = 'claude') => ({ severity, path, line, text, source });
 const result = (step: string, attempt: string, iteration: number | null, status: string, findings: unknown[], extra: Record<string, unknown> = {}) =>
-  ({ schema_version: 1, step, attempt, iteration, status, findings, evidence: [], metrics: metrics(extra) });
+  ({ schema_version: 1, step, attempt, iteration, status, reason: null, classic_reason: null, reused_from: null, findings, omissions: [], evidence: [], metrics: metrics(extra) });
 
 const RESULTS = [
   result('task_check', '20261210T090000000Z-00000001', null, 'findings', [finding('major', null, null, '[missing] Goal: A gap. Expected: Name it.'), finding('blocker', 'src/a.ts', 12, '[contradiction] It differs.', 'codex')],
@@ -179,4 +243,35 @@ test('the Review results section is hidden for a legacy detail without results a
   assert.equal(page.$('review-results-body').children[0], drawn);
   await emit(page, detail([]));
   assert.deepEqual([section(page).hidden, page.$('review-results-body').children.length], [true, 0]);
+});
+
+test('the command steps\' groups after the review steps: each attempt with its iteration, status, duration, reason, omitted log with why, and its kept log one click away', async () => {
+  const log = (attempt: string, step: string) => ({ kind: 'log', path: `evidence/${step}/${attempt}/output.log`, note: "the command's combined stdout and stderr, redacted", producer: step, created_at: END });
+  const tests = '20261211T110000000Z-00000011';
+  const e2e = '20261211T111000000Z-00000012';
+  const merge = '20261211T112000000Z-00000013';
+  const page = await openJob(detail([
+    RESULTS[1],
+    { ...result('tests', tests, 2, 'fail', []), reason: 'exit 1', classic_reason: null, evidence: [log(tests, 'tests')] },
+    { ...result('tests', '20261211T110500000Z-00000014', 2, 'pass', []), reused_from: 1 },
+    { ...result('e2e', e2e, 2, 'fail', []), reason: 'timed out after 30 min', classic_reason: '127.0.0.1:3000 stopped answering during the run', omissions: [{ kind: 'log', reason: 'output withheld' }] },
+    { ...result('merge_check', merge, 2, 'needs_human', [], { seconds: null }), reason: 'the sandbox could not be built: no registry', omissions: [{ kind: 'log', reason: 'redaction unavailable' }] },
+  ]));
+  const blocks = page.$('review-results-body').children as FakeElement[];
+  assert.deepEqual(blocks.map((block) => block.dataset.step), ['claude_review', 'tests', 'e2e', 'merge_check']);
+  const rows = (block: FakeElement) => (block.querySelector('ul.findings')!.children as FakeElement[]).map((item) => [
+    item.querySelector('.verdict')!.textContent, item.querySelector('.fid')!.textContent, (item.children as FakeElement[])[2]!.textContent,
+    item.querySelector('.problem')?.textContent ?? null, item.querySelectorAll('.expected').map((line) => line.textContent),
+  ]);
+  assert.deepEqual(rows(blocks[1]!), [
+    ['failed', 'iteration 2', '1 min 31 s', 'exit 1', ["output.log (the command's combined stdout and stderr, redacted)"]],
+    ['pass', 'iteration 2', '1 min 31 s · reused the pass of iteration 1', null, []],
+  ]);
+  assert.deepEqual(rows(blocks[2]!), [['failed', 'iteration 2', '1 min 31 s', 'timed out after 30 min', ['Classic reason: 127.0.0.1:3000 stopped answering during the run', 'No log: output withheld']]]);
+  assert.deepEqual(rows(blocks[3]!), [['needs you', 'iteration 2', 'duration unknown', 'the sandbox could not be built: no registry', ['No log: redaction unavailable']]]);
+  const link = blocks[1]!.querySelector('a')!;
+  assert.deepEqual([link.href, link.target, link.rel, link.textContent], [
+    `api/jobs/app/T-1/evidence?attempt=${tests}&path=${encodeURIComponent(`evidence/tests/${tests}/output.log`)}`, '_blank', 'noopener noreferrer', 'output.log',
+  ]);
+  assert.equal(page.$('review-results-title').textContent, 'Review results (5 attempts)');
 });

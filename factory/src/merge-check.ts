@@ -21,8 +21,9 @@
 // MergeChecks wraps the merge of the job's merge request: the check runs outside the operation lock
 // (it takes minutes), registered as the job's running review, so stop(), sf reset and abort cancel it
 // (runner_stopping) as they cancel a test run, its Git calls and its test run killed; each check is
-// one merge_checked event of the job; the merge itself happens under the lock, only after a check
-// that passed.
+// one merge_checked event of the job, after the shadow results of its runs (one per run, each with
+// its output log: src/execution/test-result-hooks.ts); the merge itself happens under the lock, only
+// after a check that passed.
 import { randomBytes } from 'node:crypto';
 import { lstat, readdir, realpath, rm } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
@@ -36,6 +37,7 @@ import { pathDenials } from './sandbox-denials.js';
 import { durationText, failureText, inlineCommand, lastLines, type ReusedRun, reusableRun, runTestCommand, type TestsRecord } from './test-command.js';
 import { type TestLane, takeTestLane } from './test-lane.js';
 import { TESTS_RUNNER } from './execution/events.js';
+import { MergeCheckShadow } from './execution/test-result-hooks.js';
 import type { JobStorePort, LivePort, LockPort, SettingsPort, StopPort } from './execution/ports.js';
 import type { RunningReview } from './execution/shared.js';
 import type { Workspace } from './registry.js';
@@ -96,9 +98,19 @@ export function checkWorktreePath(options: CheckWorktreeOptions): string {
 // its ends, in words ("merge check").
 const userOf = (options: CheckWorktreeOptions): string => options.prefix.replace(/^\.+|-+$/gu, '').replaceAll('-', ' ');
 
+// How a run ended, told apart where its outcome is not (the shadow record reads it, never failure's
+// text): passed (a reuse too), the test command failed, timed out or could not run (unavailable),
+// the merge conflicted, failed or ran past the Git timeout, the worktree or the sandbox could not be
+// set up, or the worktree could not be removed after the run.
+export const MERGE_CHECK_ENDINGS = ['passed', 'command_failed', 'timeout', 'conflict', 'merge_failed', 'merge_timeout', 'setup_failed', 'unavailable', 'removal_failed'] as const;
+export type MergeCheckEnding = (typeof MERGE_CHECK_ENDINGS)[number];
+
 // One run of the check: the base's commit it merged into, the MR branch's head it merged, how it
 // ended, how long it took, and why it did not pass (failed, conflict, timed_out); the merge's tree
-// when it is known, and the earlier run of the job it took over instead of running (reused).
+// when it is known, and the earlier run of the job it took over instead of running (reused). ending:
+// how it ended, absent for a cancelled run; command_reason: the test command's own reason, when it
+// ran and gave one (why it could not run, a watched path it changed); timeout_reason: how long the
+// command ran before its timeout, when it timed out (failure names the command's own reason first).
 export interface MergeCheckRun {
   base_commit: string;
   head_commit: string;
@@ -107,10 +119,13 @@ export interface MergeCheckRun {
   failure?: string;
   tree?: string;
   reused?: ReusedRun;
+  ending?: MergeCheckEnding;
+  command_reason?: string;
+  timeout_reason?: string;
 }
 
 // How a run's steps ended: what runIn decides of a run.
-type RunEnding = Pick<MergeCheckRun, 'outcome' | 'failure' | 'tree' | 'reused'>;
+type RunEnding = Pick<MergeCheckRun, 'outcome' | 'failure' | 'tree' | 'reused' | 'ending' | 'command_reason' | 'timeout_reason'>;
 
 // The commits of the base and of the MR branch on origin.
 interface Tips {
@@ -144,6 +159,9 @@ export interface MergeCheckOptions {
   // src/test-command.ts): a run whose merge has that tree passes without the sandbox, the lane or the
   // command. None: every run runs the command.
   reusable?: (tree: string) => Promise<ReusedRun | undefined>;
+  // Told as each run starts, with the worktree it runs in: what it returns reads the run's test
+  // command output as it comes (the shadow record's log of the run).
+  onRound?: (worktree: string) => (chunk: Buffer) => void;
 }
 
 // The test lane of a check: where it is, who takes it, what a wait is told (its holder), and what a
@@ -217,7 +235,7 @@ async function fetchTips(options: MergeCheckOptions): Promise<Tips> {
 // Merges head into the worktree's detached base: undefined when it merged, else a conflict with the
 // paths, a failure of Git itself, or aborted when the signal cancelled the listing of the paths.
 // Each Git call is bounded by timeoutMs and stopped by signal.
-export async function mergeHead(path: string, branch: string, head: string, signal: AbortSignal, timeoutMs: number): Promise<Pick<MergeCheckRun, 'outcome' | 'failure'> | undefined> {
+export async function mergeHead(path: string, branch: string, head: string, signal: AbortSignal, timeoutMs: number): Promise<Pick<MergeCheckRun, 'outcome' | 'failure' | 'ending'> | undefined> {
   const args = [...MERGE_ARGS, head];
   const merged = await runGit(path, args, 1024 * 1024, timeoutMs, MERGE_IDENTITY, undefined, signal);
   if (merged.code === 0) {
@@ -231,9 +249,11 @@ export async function mergeHead(path: string, branch: string, head: string, sign
   const paths = unmerged?.code === 0 ? unmerged.stdout.toString('utf8').split('\0').filter((entry) => entry !== '') : [];
   if (paths.length > 0) {
     const named = paths.slice(0, CONFLICT_PATHS).join(', ');
-    return { outcome: 'conflict', failure: `${branch} conflicts with it in ${named}${paths.length > CONFLICT_PATHS ? ` and ${paths.length - CONFLICT_PATHS} more` : ''}` };
+    return { outcome: 'conflict', ending: 'conflict', failure: `${branch} conflicts with it in ${named}${paths.length > CONFLICT_PATHS ? ` and ${paths.length - CONFLICT_PATHS} more` : ''}` };
   }
-  return { outcome: 'failed', failure: merged.code === null ? `the merge did not finish within ${durationText(timeoutMs)}` : `the merge failed: ${gitFailure(args, merged)}` };
+  return merged.code === null
+    ? { outcome: 'failed', ending: 'merge_timeout', failure: `the merge did not finish within ${durationText(timeoutMs)}` }
+    : { outcome: 'failed', ending: 'merge_failed', failure: `the merge failed: ${gitFailure(args, merged)}` };
 }
 
 // The tree of the worktree's HEAD after a merge (`git rev-parse HEAD^{tree}`), bounded by timeoutMs
@@ -258,15 +278,19 @@ export async function headTree(path: string, signal: AbortSignal, timeoutMs: num
   return undefined;
 }
 
-// How a run of the test command ended, as a run of the check.
-function runEnding(record: TestsRecord): Pick<MergeCheckRun, 'outcome' | 'failure'> {
+// How a run of the test command ended, as a run of the check; its ending (a timeout first) and the
+// command's own reason and a timeout's kept apart.
+function runEnding(record: TestsRecord): Pick<MergeCheckRun, 'outcome' | 'failure' | 'ending' | 'command_reason' | 'timeout_reason'> {
+  const reason = record.reason === undefined ? {} : { command_reason: record.reason };
   if (record.outcome === 'passed') {
-    return { outcome: 'passed' };
+    return { outcome: 'passed', ending: 'passed', ...reason };
   }
   const command = inlineCommand(record.command);
   const how = record.outcome === 'unavailable' ? `${command} could not run (${record.reason ?? 'unknown reason'})` : `${command} failed (${failureText(record)})`;
   const tail = lastLines(record.output, FAILURE_LINES, OUTPUT_BYTES);
-  return { outcome: record.timed_out ? 'timed_out' : 'failed', failure: tail === '' ? how : `${how}:\n${tail}` };
+  const ending: MergeCheckEnding = record.timed_out ? 'timeout' : record.outcome === 'unavailable' ? 'unavailable' : 'command_failed';
+  const timeout = record.timed_out ? { timeout_reason: `timed out after ${durationText(record.duration_ms)}` } : {};
+  return { outcome: record.timed_out ? 'timed_out' : 'failed', failure: tail === '' ? how : `${how}:\n${tail}`, ending, ...reason, ...timeout };
 }
 
 // Whether something is at path; anything but "not there" (ENOENT) counts as there.
@@ -388,23 +412,26 @@ async function checkOnce(options: MergeCheckOptions & CheckWorktreeOptions, tips
   const clock = options.now ?? Date.now;
   const started = clock();
   const path = checkWorktreePath(options);
+  const output = options.onRound?.(path);
   let ending: RunEnding;
   try {
-    ending = await runIn(options, tips, path, hold);
+    ending = await runIn(options, tips, path, hold, output);
   } finally {
     const left = await removeCheckWorktree(options, path);
     if (left !== undefined) {
-      ending ??= { outcome: 'failed', failure: left };
+      ending ??= { outcome: 'failed', ending: 'removal_failed', failure: left };
       if (ending.outcome === 'passed') {
-        // Nothing of the pass stands, a reuse neither; the merge's tree stays known.
-        ending = { outcome: 'failed', failure: left, ...(ending.tree !== undefined ? { tree: ending.tree } : {}) };
+        // Nothing of the pass stands, a reuse neither; the merge's tree and the command's reason stay known.
+        const { tree, command_reason: reason } = ending;
+        ending = { outcome: 'failed', ending: 'removal_failed', failure: left, ...(tree !== undefined ? { tree } : {}), ...(reason !== undefined ? { command_reason: reason } : {}) };
       }
     }
   }
-  const { outcome, failure, tree, reused } = ending;
+  const { outcome, failure, tree, reused, ending: how, command_reason: reason, timeout_reason: timeout } = ending;
   return {
     base_commit: tips.base, head_commit: tips.head, outcome, duration_ms: clock() - started,
     ...(failure !== undefined ? { failure } : {}), ...(tree !== undefined ? { tree } : {}), ...(reused !== undefined ? { reused } : {}),
+    ...(how !== undefined ? { ending: how } : {}), ...(reason !== undefined ? { command_reason: reason } : {}), ...(timeout !== undefined ? { timeout_reason: timeout } : {}),
   };
 }
 
@@ -446,8 +473,8 @@ async function reusedFor(options: MergeCheckOptions, tree: string): Promise<Reus
 
 // The steps of a run in its worktree at path, until one does not pass or the check is cancelled:
 // the worktree, the merge, its tree, then a reuse (an earlier pass of the job on that tree with the
-// check's command) or the sandbox, the lane and the command.
-async function runIn(options: MergeCheckOptions & CheckWorktreeOptions, tips: Tips, path: string, hold: LaneHold): Promise<RunEnding> {
+// check's command) or the sandbox, the lane and the command (its output to output, when given).
+async function runIn(options: MergeCheckOptions & CheckWorktreeOptions, tips: Tips, path: string, hold: LaneHold, output?: (chunk: Buffer) => void): Promise<RunEnding> {
   const { signal } = options;
   if (signal.aborted) {
     return { outcome: 'aborted' };
@@ -455,7 +482,7 @@ async function runIn(options: MergeCheckOptions & CheckWorktreeOptions, tips: Ti
   try {
     await addCheckWorktree(options, path, tips.base);
   } catch (error) {
-    return signal.aborted ? { outcome: 'aborted' } : { outcome: 'failed', failure: `the check's worktree could not be created: ${messageOf(error)}` };
+    return signal.aborted ? { outcome: 'aborted' } : { outcome: 'failed', ending: 'setup_failed', failure: `the check's worktree could not be created: ${messageOf(error)}` };
   }
   if (signal.aborted) {
     return { outcome: 'aborted' };
@@ -479,18 +506,18 @@ async function runIn(options: MergeCheckOptions & CheckWorktreeOptions, tips: Ti
     return { outcome: 'aborted', ...treeField };
   }
   if (reused !== undefined) {
-    return { outcome: 'passed', ...treeField, reused };
+    return { outcome: 'passed', ending: 'passed', ...treeField, reused };
   }
   let hidden: readonly string[];
   try {
     hidden = await options.hidden(path);
   } catch (error) {
-    return { outcome: 'failed', failure: `the sandbox could not be built: ${messageOf(error)}`.slice(0, 500), ...treeField };
+    return { outcome: 'failed', ending: 'setup_failed', failure: `the sandbox could not be built: ${messageOf(error)}`.slice(0, 500), ...treeField };
   }
   if (!(await enterLane(options, hold)) || signal.aborted) {
     return { outcome: 'aborted', ...treeField };
   }
-  const result = await runTestCommand({ command: options.command, cwd: path, hidden, timeoutMs: options.timeoutMs, signal });
+  const result = await runTestCommand({ command: options.command, cwd: path, hidden, timeoutMs: options.timeoutMs, signal, ...(output !== undefined ? { onOutput: output } : {}) });
   return result.aborted ? { outcome: 'aborted', ...treeField } : { ...runEnding(result.record), ...treeField };
 }
 
@@ -620,6 +647,7 @@ export class MergeChecks {
       onWait: (holder) => this.#note(job, { type: 'merge_check_waiting', holder }),
       onSkip: (reason) => this.#note(job, { type: 'merge_check_lane_skipped', reason }),
     } : undefined;
+    const shadow = new MergeCheckShadow();
     let outcome: { check: MergeCheck } | { error: unknown };
     try {
       const check = await checkMerge({
@@ -631,6 +659,7 @@ export class MergeChecks {
         ...(lane !== undefined ? { lane } : {}),
         // A pass of this job on the merge's tree with the same command, up to its iteration.
         reusable: (tree) => reusableRun((n) => store.jobs.readTests(workspaceName, ticket, n), job.iteration, tree, command),
+        onRound: shadow.onRound,
       });
       outcome = { check };
     } catch (error) {
@@ -646,9 +675,13 @@ export class MergeChecks {
       if ('error' in outcome) {
         throw aborted ? cancelled() : outcome.error;
       }
-      // The event goes to the job the check started on; one that reset archived gets none.
+      // The event goes to the job the check started on; one that reset archived gets none. The
+      // shadow results of a check that was not cancelled go first (never thrown).
       const current = await store.jobs.read(workspaceName, ticket);
       if (current !== undefined && current.created_at === job.created_at) {
+        if (!aborted) {
+          await shadow.record(store.jobs, current, outcome.check);
+        }
         await store.jobs.appendEvent(workspaceName, ticket, mergeCheckedEvent(current.iteration, outcome.check, command, aborted ? 'aborted' : outcome.check.outcome));
       }
       if (aborted) {

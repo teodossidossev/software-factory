@@ -56,6 +56,54 @@ function killPid(pid: number): void {
   }
 }
 
+// The process group of pid when it is a live process (not ended, not a zombie), read from
+// /proc/<pid>/stat: the state and the group follow the command name, which may hold spaces and
+// parentheses. undefined when it is not.
+async function liveGroup(pid: number): Promise<number | undefined> {
+  const stat = await readFile(`/proc/${pid}/stat`, 'utf8').catch(() => undefined);
+  if (stat === undefined) {
+    return undefined;
+  }
+  const [state, , group] = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+  return state === undefined || state === 'Z' ? undefined : Number(group);
+}
+
+// Whether pid or any live process of its group still runs.
+async function groupAlive(pid: number): Promise<boolean> {
+  if ((await liveGroup(pid)) !== undefined) {
+    return true;
+  }
+  for (const other of pidsOf(await readdir('/proc').catch(() => []))) {
+    if ((await liveGroup(other)) === pid) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// SIGKILL to a detached runner's process group (src/runner.ts spawns `sf run` detached, so its pid
+// leads the group its sessions run in), then up to ms until no live process is left in it: a kill
+// is delivered asynchronously, and a runner or session still running writes in the state directory
+// the caller is about to remove. True when the group is gone.
+export async function killGroup(pid: number, ms = STOP_MS): Promise<boolean> {
+  try {
+    process.kill(-pid, 'SIGKILL');
+  } catch {
+    // It leads no group (or the group ended meanwhile): the pid alone.
+    killPid(pid);
+  }
+  const deadline = Date.now() + ms;
+  for (;;) {
+    if (!(await groupAlive(pid))) {
+      return true;
+    }
+    if (Date.now() > deadline) {
+      return false;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
 // Resolves true once the child has ended, false when it still runs after ms.
 function exited(child: ChildProcess, ms: number): Promise<boolean> {
   if (ended(child)) {

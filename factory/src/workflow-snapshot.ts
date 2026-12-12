@@ -24,15 +24,21 @@
 // compact JSON with every object's keys sorted by code unit (arrays keep their order). The
 // workflow keeps setting names and credential mappings (destination name to {env} source), never
 // an environment value; a registry command is kept as its fingerprint only.
+//
+// Read back (readWorkflowSnapshot), the file is verified before anything trusts it: opened as a
+// regular file with one link, never through a symbolic link, its digest recomputed and its
+// payload checked field by field, the workflow by the loader's own checks.
 import { createHash } from 'node:crypto';
-import { mkdir } from 'node:fs/promises';
-import { join } from 'node:path';
+import { constants } from 'node:fs';
+import { type FileHandle, lstat, mkdir, open } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { writeFileAtomic } from './atomic.js';
 import { claudeReviewDecision, type Config } from './config.js';
+import { FactoryError } from './errors.js';
 import { configDir, type Workspace } from './registry.js';
 import { parseFrontMatter, TASK_DIR, type TaskReview } from './task-file.js';
 import { taskWorkflow } from './task-workflow.js';
-import { type CheckedLayer, type Diagnostic, type Layer, type LayerHook, loadWorkflow, WorkflowError } from './workflow.js';
+import { type CheckedLayer, type Diagnostic, type Layer, type LayerHook, loadWorkflow, validateEffectiveWorkflow, WorkflowError } from './workflow.js';
 import { type Floor, type FloorReport, validateQualityFloor } from './workflow-quality.js';
 import { type Group, isGroup, type Step, type Template } from './workflow-schema.js';
 
@@ -61,7 +67,7 @@ const byCodeUnit = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0
 const sha256 = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex');
 
 // Compact JSON with every object's keys sorted by code unit; undefined fields left out.
-function canonical(value: unknown): string {
+export function canonical(value: unknown): string {
   if (Array.isArray(value)) {
     return `[${value.map(canonical).join(',')}]`;
   }
@@ -72,9 +78,156 @@ function canonical(value: unknown): string {
   return JSON.stringify(value);
 }
 
+// The lowercase SHA-256 hex of a value's canonical JSON (UTF-8, no trailing newline).
+export function canonicalSha256(value: unknown): string {
+  return sha256(canonical(value));
+}
+
 // The payload's digest: lowercase SHA-256 hex of its canonical JSON.
 export function workflowSnapshotDigest(payload: WorkflowSnapshotV1): string {
-  return sha256(canonical(payload));
+  return canonicalSha256(payload);
+}
+
+// The job's workflow files read back (the snapshot, src/workflow-checkpoint.ts's checkpoint): each
+// refusal a FactoryError coded <kind>_<problem> with its fixed message, never a supplied value.
+export type StateKind = 'snapshot' | 'checkpoint';
+const STATE_MESSAGES = {
+  malformed: 'Workflow state is malformed.',
+  linked: 'Workflow state is linked.',
+  unsupported: 'Workflow state version is unsupported.',
+  mismatch: 'Workflow state does not match.',
+  unreadable: 'Workflow state could not be read.',
+} as const;
+export type StateProblem = keyof typeof STATE_MESSAGES;
+
+export const stateError = (kind: StateKind, problem: StateProblem): FactoryError => new FactoryError(`${kind}_${problem}`, STATE_MESSAGES[problem]);
+
+// A workflow file's bytes: its folder a directory that is not a symbolic link, the file opened
+// without following a link (nor blocking on a FIFO) and read only as an opened regular file with
+// one link. undefined when the folder or the file is absent; linked for a symbolic link (the
+// folder's or the file's) or a hard-linked file; unreadable for anything else that fails.
+export async function readStateBytes(path: string, kind: StateKind): Promise<Buffer | undefined> {
+  const code = (error: unknown): string | undefined => (error as NodeJS.ErrnoException).code;
+  let folder;
+  try {
+    folder = await lstat(dirname(path));
+  } catch (error) {
+    if (code(error) === 'ENOENT') {
+      return undefined;
+    }
+    throw stateError(kind, 'unreadable');
+  }
+  if (folder.isSymbolicLink()) {
+    throw stateError(kind, 'linked');
+  }
+  if (!folder.isDirectory()) {
+    throw stateError(kind, 'unreadable');
+  }
+  let handle: FileHandle;
+  try {
+    handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    if (code(error) === 'ENOENT') {
+      return undefined;
+    }
+    throw stateError(kind, code(error) === 'ELOOP' ? 'linked' : 'unreadable');
+  }
+  try {
+    const stats = await handle.stat();
+    if (!stats.isFile()) {
+      throw stateError(kind, 'unreadable');
+    }
+    if (stats.nlink > 1) {
+      throw stateError(kind, 'linked');
+    }
+    return await handle.readFile();
+  } catch (error) {
+    throw error instanceof FactoryError ? error : stateError(kind, 'unreadable');
+  } finally {
+    await handle.close();
+  }
+}
+
+// A workflow file's JSON: strict UTF-8, else malformed.
+export function parseStateJson(bytes: Buffer, kind: StateKind): unknown {
+  try {
+    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+  } catch { // invalid UTF-8 or JSON: the fixed refusal, without the bytes
+    throw stateError(kind, 'malformed');
+  }
+}
+
+export const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
+const hasKeys = (value: Record<string, unknown>, keys: readonly string[]): boolean => Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
+// A lowercase SHA-256 hex digest.
+export const SHA256 = /^[0-9a-f]{64}$/;
+const PAYLOAD_KEYS = ['schema_version', 'template_id', 'workflow', 'required_check_ids', 'floor_gaps', 'command_fingerprints'] as const;
+
+// A verified snapshot: its digest as written and its payload.
+export interface VerifiedSnapshot {
+  digest: string;
+  payload: WorkflowSnapshotV1;
+}
+
+// The snapshot's file checked: {digest, payload} and nothing else; a payload of schema version 1
+// (another version: unsupported) whose digest is the one written (else mismatch), the six fields
+// only, the workflow valid on its own (validateEffectiveWorkflow) with the template's ID, each
+// required check a step of it (or a group of its steps), floor_gaps at most ['review'], and each
+// fingerprint lowercase SHA-256 or null; the fingerprints' bindings exactly those the writer
+// fingerprints (fingerprintedCommands), one missing or extra being a mismatch.
+function parseSnapshot(bytes: Buffer): VerifiedSnapshot {
+  const malformed = (): FactoryError => stateError('snapshot', 'malformed');
+  const value = parseStateJson(bytes, 'snapshot');
+  if (!isRecord(value) || !hasKeys(value, ['digest', 'payload']) || typeof value.digest !== 'string' || !SHA256.test(value.digest) || !isRecord(value.payload)) {
+    throw malformed();
+  }
+  const payload = value.payload;
+  if (payload.schema_version !== 1) {
+    throw typeof payload.schema_version === 'number' ? stateError('snapshot', 'unsupported') : malformed();
+  }
+  if (canonicalSha256(payload) !== value.digest) {
+    throw stateError('snapshot', 'mismatch');
+  }
+  if (!hasKeys(payload, PAYLOAD_KEYS)) {
+    throw malformed();
+  }
+  let workflow: Template;
+  try {
+    workflow = validateEffectiveWorkflow(payload.workflow);
+  } catch { // the fixed refusal; the workflow's diagnostics stay out of the state's
+    throw malformed();
+  }
+  const steps = new Set(stepsOf(workflow.flow).map((step) => step.id));
+  const checks = payload.required_check_ids;
+  const checkValid = (check: unknown): boolean => (typeof check === 'string' ? steps.has(check)
+    : isRecord(check) && hasKeys(check, ['any_of']) && Array.isArray(check.any_of) && check.any_of.length > 0 && check.any_of.every((id) => typeof id === 'string' && steps.has(id)));
+  const gaps = payload.floor_gaps;
+  const prints = payload.command_fingerprints;
+  if (payload.template_id !== workflow.id || !Array.isArray(checks) || !checks.every(checkValid)
+    || !Array.isArray(gaps) || gaps.length > 1 || !gaps.every((gap) => gap === 'review')
+    || !isRecord(prints) || !Object.values(prints).every((print) => print === null || (typeof print === 'string' && SHA256.test(print)))) {
+    throw malformed();
+  }
+  const bound = fingerprintedCommands(workflow).map(([id]) => id);
+  if (!hasKeys(prints, bound)) {
+    throw stateError('snapshot', 'mismatch');
+  }
+  return {
+    digest: value.digest,
+    payload: { schema_version: 1, template_id: workflow.id, workflow, required_check_ids: checks as RequiredCheck[], floor_gaps: gaps as 'review'[], command_fingerprints: prints as Record<string, string | null> },
+  };
+}
+
+// The job's snapshot verified (parseSnapshot); undefined when there is none. A FactoryError coded
+// snapshot_<problem> otherwise.
+export async function readVerifiedSnapshot(jobDir: string): Promise<VerifiedSnapshot | undefined> {
+  const bytes = await readStateBytes(join(jobDir, SNAPSHOT_FILE), 'snapshot');
+  return bytes === undefined ? undefined : parseSnapshot(bytes);
+}
+
+// The job's frozen workflow, verified; undefined when the job has no snapshot.
+export async function readWorkflowSnapshot(jobDir: string): Promise<WorkflowSnapshotV1 | undefined> {
+  return (await readVerifiedSnapshot(jobDir))?.payload;
 }
 
 // Every step of the flow, depth first.
@@ -179,16 +332,24 @@ function requiredChecks(report: FloorReport): RequiredCheck[] {
   return checks.sort((a, b) => byCodeUnit(key(a), key(b)));
 }
 
+type CommandSetting = 'test_command' | 'e2e_command';
+
+// The command bindings a snapshot fingerprints: each one a step of the workflow names that is a
+// registry command (a setting), with its setting, by binding ID in code-unit order.
+function fingerprintedCommands(workflow: Template): Array<[string, CommandSetting]> {
+  const commands = workflow.bindings.commands ?? {};
+  return [...new Set(stepsOf(workflow.flow).flatMap((step) => (step.command === undefined ? [] : [step.command])))].sort(byCodeUnit).flatMap((id) => {
+    const binding = Object.hasOwn(commands, id) ? commands[id] : undefined;
+    return binding !== undefined && 'setting' in binding ? [[id, binding.setting] as [string, CommandSetting]] : [];
+  });
+}
+
 // The registry commands the workflow's steps name, fingerprinted, by binding ID in code-unit order.
 function fingerprints(workflow: Template, workspace: Workspace): Record<string, string | null> {
-  const commands = workflow.bindings.commands ?? {};
   const found: Record<string, string | null> = {};
-  for (const id of [...new Set(stepsOf(workflow.flow).flatMap((step) => (step.command === undefined ? [] : [step.command])))].sort(byCodeUnit)) {
-    const binding = Object.hasOwn(commands, id) ? commands[id] : undefined;
-    if (binding !== undefined && 'setting' in binding) {
-      const text = binding.setting === 'test_command' ? workspace.testCommand : workspace.e2eCommand;
-      found[id] = text === undefined ? null : sha256(text);
-    }
+  for (const [id, setting] of fingerprintedCommands(workflow)) {
+    const text = setting === 'test_command' ? workspace.testCommand : workspace.e2eCommand;
+    found[id] = text === undefined ? null : sha256(text);
   }
   return found;
 }

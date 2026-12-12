@@ -29,7 +29,7 @@ import { rulesBlock } from '../../src/rules-docs.js';
 import { CheckStore, taskSha256 } from '../../src/task-check.js';
 import { writeTask } from '../../src/task-file.js';
 import { bwrapArgs } from '../../src/test-command.js';
-import { checkChildren, isServe, REFUSAL_MS, removeOnExit, stopChild, trackChild } from './children.js';
+import { checkChildren, isServe, killGroup, REFUSAL_MS, removeOnExit, stopChild, trackChild } from './children.js';
 
 export const CLI = fileURLToPath(new URL('../../src/cli.js', import.meta.url));
 export const FAKE = fileURLToPath(new URL('./fake-claude.js', import.meta.url));
@@ -581,8 +581,10 @@ after(async () => {
     for (const pid of await runnerPids(temp).catch(() => [])) {
       // Only a live `sf run` of these tests, never a process that reused a stale lock's pid.
       const command = await readFile(`/proc/${pid}/cmdline`, 'utf8').catch(() => '');
-      if (command.includes(`${CLI}\0run\0`)) {
-        process.kill(pid, 'SIGKILL');
+      // Killed with its sessions, and waited for: a runner still writing its locks or logs would
+      // make the removal below fail with ENOTEMPTY.
+      if (command.includes(`${CLI}\0run\0`) && !(await killGroup(pid))) {
+        problems.push(`the runner pid ${pid} is still running after SIGKILL to its process group`);
       }
     }
     // Before the temp directory goes: the runners' logs are in it.

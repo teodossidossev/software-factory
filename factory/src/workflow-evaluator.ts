@@ -147,6 +147,21 @@ export function resolveNode(node: Node, conditions: Conditions): Node | undefine
   return undefined;
 }
 
+// The dispatch budget guard every dispatch shares (WorkflowRouter.dispatch, so the evaluator's and
+// the parallel join's, and src/workflow-recovery.ts's before a replacement attempt): a measured
+// total at or above an enabled cap stops (cost_cap), then an enabled cap whose usage is incomplete
+// (usage_incomplete); undefined when dispatch may go on.
+export function dispatchBudgetStop(workflow: EffectiveWorkflow, usage: WorkflowContext['usage']): StopReason | undefined {
+  const { cost_usd: costUsd, codex_tokens: codexTokens } = workflow.limits;
+  const enabled = ([['claude_usd', costUsd], ['codex_tokens', codexTokens]] as const).filter((entry): entry is readonly [UsageKey, number] => entry[1] !== null);
+  const over = enabled.find(([key, cap]) => usage[key].total >= cap);
+  if (over !== undefined) {
+    return { code: 'cost_cap', usage: over[0] };
+  }
+  const incomplete = enabled.find(([key]) => !usage[key].complete);
+  return incomplete === undefined ? undefined : { code: 'usage_incomplete', usage: incomplete[0] };
+}
+
 // The routing every decision shares, for one position: the flow's nodes by ID, the conditions,
 // the decision's copied fields (fresh containers, so no input is shared) and the branch, if any,
 // whose end ends the default traversal. Edge selection, the cap checks, arrival and the cost
@@ -258,7 +273,7 @@ export class WorkflowRouter {
 
   // The dispatching decision, or the cost stop that comes before it.
   dispatch(decision: WorkflowDecision): WorkflowDecision {
-    const cost = this.#costStop();
+    const cost = dispatchBudgetStop(this.#workflow, this.#context.usage);
     return cost === undefined ? decision : this.stop(cost);
   }
 
@@ -289,20 +304,6 @@ export class WorkflowRouter {
       node = parent;
     }
     return undefined;
-  }
-
-  // The first cost stop: a measured total at or above an enabled cap, then an enabled cap whose
-  // usage is incomplete; undefined when dispatch may go on.
-  #costStop(): StopReason | undefined {
-    const { cost_usd: costUsd, codex_tokens: codexTokens } = this.#workflow.limits;
-    const enabled = ([['claude_usd', costUsd], ['codex_tokens', codexTokens]] as const).filter((entry): entry is readonly [UsageKey, number] => entry[1] !== null);
-    const usage = this.#context.usage;
-    const over = enabled.find(([key, cap]) => usage[key].total >= cap);
-    if (over !== undefined) {
-      return { code: 'cost_cap', usage: over[0] };
-    }
-    const incomplete = enabled.find(([key]) => !usage[key].complete);
-    return incomplete === undefined ? undefined : { code: 'usage_incomplete', usage: incomplete[0] };
   }
 
   // Whether a node is a step of a human executor.

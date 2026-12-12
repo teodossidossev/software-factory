@@ -57,8 +57,9 @@ export type EventRecord = { ts: string; iteration: number } & (
   | { type: 'turn_stream_stuck'; waited_s: number } | { type: 'tool_stalled'; tool: 'Bash'; command: string; open_s: number; reason: 'no_process' | 'past_cap'; action: 'resent' | 'stopped' }
   // The merge request on the Git host: opened, reused (already open for the branch), merged by the
   // factory; by sf mr status, updated (merged or closed on the host) or found (open for the branch).
-  // mr_state, not state: a record with state is a state change.
-  | { type: 'merge_request'; action: 'created' | 'reused' | 'merged' | 'updated' | 'found'; host: JobMr['host']; number: number; url: string; mr_state: JobMr['state']; merge_commit?: string }
+  // mr_state, not state: a record with state is a state change. merged_at: the host's merge time
+  // (src/merge-time.ts) when known; the record's ts stays when the factory saw it.
+  | { type: 'merge_request'; action: 'created' | 'reused' | 'merged' | 'updated' | 'found'; host: JobMr['host']; number: number; url: string; mr_state: JobMr['state']; merge_commit?: string; merged_at?: string }
   // The hand-over to the user's checkout: done, ended (by Ask for changes, Take it back, the
   // push or abort, with the record as it was), or a note (a worktree that could not be removed, the
   // files Ask for changes left in the checkout because they changed).
@@ -89,7 +90,8 @@ export type EventRecord = { ts: string; iteration: number } & (
   | { type: 'merge_check_waiting'; holder: string }
   | { type: 'merge_check_lane_skipped'; reason: string }
   // Landed on the target, then archived; how (absent: base): the pass found commit on the target, the host said merge request mr merged, or the user's Merged — archive.
-  | { type: 'merged_on_target'; commit: string | null; target: string; how?: 'base' | 'host' | 'user'; mr?: number }
+  // With how host: mr_host and mr_url name the merge request, merged_at is the host's merge time when known.
+  | { type: 'merged_on_target'; commit: string | null; target: string; how?: 'base' | 'host' | 'user'; mr?: number; mr_host?: JobMr['host']; mr_url?: string; merged_at?: string }
   // The user's own action, never its text (src/user-actions.ts): a Say (sf say, a suggestion's or
   // the last review's Send, a Resume with a message), written after its prompt was sent; a Settle
   // of a ledger entry, written after the ledger, with the entry's id and the user's decision, at

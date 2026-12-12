@@ -680,9 +680,16 @@ async function checkedEvents(w: MergeWorld): Promise<Array<Record<string, unknow
 test('sf mr merge after a passing check merges the commit it tested, with one merge_checked event', async () => {
   const w = await mergeWorld('mc-merge-pass', 'test -f feature.txt');
   try {
+    // The host's merge time, answered by the status read after the tested head's merge.
+    w.fake.hold.push({ match: /^PUT /, run: async () => { w.fake.statusTime = { merged_at: '2026-11-09T11:00:00.5+02:00' }; } });
     const merged = await w.execution.mergeMergeRequest('app', 'T-1');
-    assert.deepEqual([merged.state, merged.mr.state], ['pushed', 'merged']);
+    assert.deepEqual([merged.state, merged.mr.state, merged.mr.merged_at], ['pushed', 'merged', '2026-11-09T11:00:00.5+02:00']);
     assert.deepEqual(puts(w), [{ merge_method: 'merge', sha: originHead(w) }]);
+    const put = w.fake.requests.findIndex((request) => request.method === 'PUT');
+    assert.deepEqual(w.fake.requests.slice(put + 1).map((request) => `${request.method} ${request.path}`), ['GET /repos/acme/app/pulls/1', `DELETE /repos/acme/app/git/refs/heads/${BRANCH}`]);
+    const landing = (await readFile(w.execution.jobs.eventsPath('app', 'T-1'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line)).filter((event) => event.type === 'merge_request');
+    assert.deepEqual(landing.map((event) => [event.action, event.mr_state, event.merged_at]), [['merged', 'merged', '2026-11-09T11:00:00.5+02:00']]);
+    assert.equal((await w.execution.jobs.read('app', 'T-1'))!.mr?.merged_at, '2026-11-09T11:00:00.5+02:00');
     const events = await checkedEvents(w);
     assert.deepEqual(events.map((event) => [event.iteration, event.base_commit, event.outcome]), [[2, originMain(w), 'passed']]);
     assert.equal(typeof events[0]!.duration_ms, 'number');
@@ -732,7 +739,9 @@ test('sf mr merge after a failing check is mr_check_failed: nothing is merged, t
     assert.deepEqual(refused, { code: 'mr_check_failed', message: `The change fails on main as it is now (${originMain(w).slice(0, 12)}): \`echo broken; exit 3\` failed (exit 3):\nbroken` });
     assert.deepEqual(puts(w), []);
     const job = (await w.execution.jobs.read('app', 'T-1'))!;
-    assert.deepEqual([job.state, job.mr?.state, w.fake.mrs[0]!.state], ['pushed', 'open', 'open']);
+    assert.deepEqual([job.state, job.mr?.state, job.mr?.merged_at, w.fake.mrs[0]!.state], ['pushed', 'open', undefined, 'open']);
+    // Nothing reaches the host: no merge, no read of a merge time.
+    assert.deepEqual(w.fake.requests.map((request) => `${request.method} ${request.path}`), []);
     assert.deepEqual((await checkedEvents(w)).map((event) => event.outcome), ['failed']);
     assert.deepEqual(await leftovers(w), []);
     // Its unified result: fail with the failure's first line, without the output's tail, which its log holds.

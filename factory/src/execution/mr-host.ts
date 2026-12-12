@@ -4,12 +4,13 @@
 // the open ones of its branch into its base; and whether the merge request actions are on
 // for a workspace. Nothing here writes to the host: a read-only token is enough.
 import { FactoryError } from '../errors.js';
-import { chooseForge, type Forge, type ForgeKind } from '../forge.js';
+import { chooseForge, type Forge, type ForgeKind, type MergeRequestStatus } from '../forge.js';
 import { pushedBranch } from '../continues.js';
-import type { Job, JobMr } from '../jobs.js';
+import { type Job, type JobMr, sameMr } from '../jobs.js';
 import { originUrl } from '../mr.js';
 import { MR_LOOKUP_STATES } from '../stops.js';
 import type { MrStatusOutcome } from './dto.js';
+import { sameRequest } from './mr-landing.js';
 import type { JobStorePort, LockPort, SettingsPort } from './ports.js';
 
 export interface MrHostPorts {
@@ -22,6 +23,24 @@ export interface MrHostPorts {
   event: (job: Job, action: 'updated' | 'found') => Promise<void>;
 }
 
+// The record after the host's status of it: a new state (open, merged or closed) with the merge
+// commit the host gives; a merged record stays merged. The host's merge time fills a record
+// without one, from a merged status; the first one recorded stays. A status of another host,
+// number or URL changes nothing. The record itself when nothing changes.
+export function updatedMr(mr: JobMr, host: ForgeKind, status: MergeRequestStatus): JobMr {
+  if (!sameRequest(mr, host, status)) {
+    return mr;
+  }
+  const mergedAt = mr.merged_at === undefined && status.state === 'merged' ? status.merged_at : undefined;
+  if (mr.state === 'merged' || mr.state === status.state) {
+    return mr.state === 'merged' && mergedAt !== undefined ? { ...mr, merged_at: mergedAt } : mr;
+  }
+  return {
+    ...mr, state: status.state, ...(status.merge_commit !== undefined ? { merge_commit: status.merge_commit } : {}),
+    ...(mergedAt !== undefined ? { merged_at: mergedAt } : {}),
+  };
+}
+
 export class MrHostReads {
   readonly #ports: MrHostPorts;
 
@@ -30,8 +49,9 @@ export class MrHostReads {
   }
 
   // sf mr status: what the host says of the job's merge request now. A merge request the
-  // host has merged or closed meanwhile (by hand) is recorded so; nobody is notified. Without a
-  // record, in MR_LOOKUP_STATES, the job's branch is looked up.
+  // host has merged or closed meanwhile (by hand) is recorded so, a merged one with the host's merge
+  // time (updatedMr); nobody is notified. Without a record, in MR_LOOKUP_STATES, the job's branch is
+  // looked up.
   async status(workspaceName: string, ticket: string): Promise<MrStatusOutcome> {
     const { store, locks, forge, event } = this.#ports;
     const job = await store.job(workspaceName, ticket);
@@ -41,17 +61,27 @@ export class MrHostReads {
     if (job.mr === null) {
       throw new FactoryError('invalid_state', `No merge request is recorded for ${workspaceName}/${ticket}; sf mr create opens one.`);
     }
-    const number = job.mr.number;
-    const status = await (await forge(job)).status(number);
+    const recorded = job.mr;
+    const host = await forge(job);
+    const status = await host.status(recorded.number);
     return locks.locked(async () => {
       const current = await store.job(workspaceName, ticket);
-      if (current.mr === null || current.mr.number !== number || current.mr.state === status.state) {
-        return { state: current.state, branch: current.branch, mr: current.mr ?? job.mr!, status };
+      // Another run, or another merge request recorded meanwhile, or a reply of another host,
+      // number or URL than the record's: the reply is stale or not of it, left out.
+      if (current.created_at !== job.created_at || current.mr === null || !sameMr(current.mr, recorded) || !sameRequest(current.mr, host.kind, status)) {
+        return { state: current.state, branch: current.branch, mr: current.mr };
       }
-      const next: Job = { ...current, mr: { ...current.mr, state: status.state, ...(status.merge_commit !== undefined ? { merge_commit: status.merge_commit } : {}) } };
+      const mr = updatedMr(current.mr, host.kind, status);
+      if (mr === current.mr) {
+        return { state: current.state, branch: current.branch, mr: current.mr, status };
+      }
+      const next: Job = { ...current, mr };
       await store.jobs.write(next);
-      await event(next, 'updated');
-      return { state: next.state, branch: next.branch, mr: next.mr!, status };
+      // A new state is an update; a merged record that only gains its merge time writes no event.
+      if (mr.state !== current.mr.state) {
+        await event(next, 'updated');
+      }
+      return { state: next.state, branch: next.branch, mr, status };
     });
   }
 
@@ -66,15 +96,25 @@ export class MrHostReads {
     if (open[0] === undefined) {
       return { state: job.state, branch, mr: null, found };
     }
-    const status = await forge.status(open[0].number);
+    const listed = open[0];
+    const status = await forge.status(listed.number);
     return locks.locked(async () => {
       const current = await store.job(job.workspace, job.ticket);
-      // Recorded meanwhile (sf mr create, another refresh): that record stays. A job that left the
-      // lookup states meanwhile (aborted, taken back) gets no record.
-      if (current.mr !== null || !MR_LOOKUP_STATES.includes(current.state)) {
-        return { state: current.state, branch, mr: current.mr, ...(current.mr?.number === status.number ? { status } : {}), found };
+      const sameRun = current.created_at === job.created_at;
+      // Recorded meanwhile (sf mr create, another refresh): that record stays, with the status only
+      // when it is of that record. A job that left the lookup states, or whose run, branch or base
+      // changed meanwhile, gets no record; a status of another merge request than the listed one
+      // records nothing either.
+      if (current.mr !== null || !sameRun || !MR_LOOKUP_STATES.includes(current.state) || pushedBranch(current) !== branch || current.base !== job.base
+        || status.number !== listed.number || status.url !== listed.url) {
+        const ofRecord = sameRun && current.mr !== null && sameRequest(current.mr, forge.kind, status);
+        return { state: current.state, branch: pushedBranch(current), mr: current.mr, ...(ofRecord ? { status } : {}), found };
       }
-      const mr: JobMr = { host: forge.kind, number: status.number, url: status.url, state: status.state, ...(status.merge_commit !== undefined ? { merge_commit: status.merge_commit } : {}) };
+      // A merge on the host between the list and the status is recorded merged, with its time.
+      const mr: JobMr = {
+        host: forge.kind, number: status.number, url: status.url, state: status.state, ...(status.merge_commit !== undefined ? { merge_commit: status.merge_commit } : {}),
+        ...(status.state === 'merged' && status.merged_at !== undefined ? { merged_at: status.merged_at } : {}),
+      };
       const next: Job = { ...current, mr };
       await store.jobs.write(next);
       await event(next, 'found');

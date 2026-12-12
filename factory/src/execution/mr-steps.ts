@@ -37,6 +37,7 @@ import type { RunnerRequest } from '../runner.js';
 import type { JobStorePort, LivePort, LockPort, NoticePort, RunnerPort, SettingsPort, StopPort } from './ports.js';
 import type { MrContent, MrInput, MrOutcome, MrSaved, MrStatusOutcome, MrView } from './dto.js';
 import { MrHostReads } from './mr-host.js';
+import { landMergeRequest, type MrAction, writeMrEvent } from './mr-landing.js';
 import { cutOffError, MR_RETRY_CODES, mrFailure } from './errors.js';
 import { lastReviewStop, removeLastReview } from './last-review-step.js';
 import { markedGroups } from './prompts.js';
@@ -943,12 +944,8 @@ export class MrPart {
     return { host: forge.kind, number: opened.number, url: opened.url, state: opened.state, reused: opened.reused };
   }
 
-  async #mrEvent(job: Job, action: 'created' | 'reused' | 'merged' | 'updated' | 'found'): Promise<void> {
-    const mr = job.mr!;
-    await this.#store.jobs.appendEvent(job.workspace, job.ticket, {
-      ts: now(), iteration: job.iteration, type: 'merge_request', action, host: mr.host, number: mr.number, url: mr.url, mr_state: mr.state,
-      ...(typeof mr.merge_commit === 'string' ? { merge_commit: mr.merge_commit } : {}),
-    });
+  #mrEvent(job: Job, action: MrAction): Promise<void> {
+    return writeMrEvent(this.#store, job, action);
   }
 
   // sf mr create: opens the merge request of a pushed job on the Git host, or reuses the
@@ -1338,20 +1335,9 @@ export class MrPart {
   // host's refusal (conflicts, failing required checks, a draft) comes back as mr_not_mergeable
   // with its reason, and nothing changes. After the merge, the pushed branch is deleted on the
   // host; a deletion that fails keeps the branch, with the reason, and leaves the merge as it is.
+  // The landing and the host's merge time: src/execution/mr-landing.ts.
   mergeMergeRequest(workspaceName: string, ticket: string): Promise<{ state: JobState; branch: string; mr: JobMr; remote_branch: RemoteBranch }> {
-    return this.#mergeChecks.merge(workspaceName, ticket, (job) => this.#forge(job), async (job, forge, head) => {
-      const merged = await forge.merge(job.mr.number, head);
-      const next: Job = { ...job, mr: { ...job.mr, state: 'merged', merge_commit: merged.merge_commit } };
-      await this.#store.jobs.write(next);
-      await this.#mrEvent(next, 'merged');
-      this.#notice.announce(next, [`Merge request #${job.mr.number} merged into ${job.base}`, job.mr.url]);
-      const name = pushedBranch(job);
-      const remote: RemoteBranch = await forge.deleteBranch(name).then(
-        (outcome) => ({ name, outcome }),
-        (error: unknown) => ({ name, outcome: 'kept' as const, reason: error instanceof Error ? error.message : String(error) }),
-      );
-      return { state: next.state, branch: next.branch, mr: next.mr!, remote_branch: remote };
-    });
+    return this.#mergeChecks.merge(workspaceName, ticket, (job) => this.#forge(job), (job, forge, head) => landMergeRequest({ store: this.#store, notice: this.#notice }, job, forge, head));
   }
 
   // sf mr status, and whether the merge request actions are on (src/execution/mr-host.ts).

@@ -108,6 +108,7 @@ interface JobMr {
   url: string;
   state: 'open' | 'merged' | 'closed';
   merge_commit?: string | null;
+  merged_at?: string;
 }
 
 // An action of the job page: src/stops.ts ShownAction.
@@ -342,6 +343,7 @@ interface MergeRequestStatus {
   mergeable: boolean | null;
   reason?: string;
   checks?: string;
+  merged_at?: string;
 }
 
 // A ticket's last Task check, api/tickets/<ws>/<ticket>/check: src/task-check.ts CheckView, its
@@ -974,6 +976,7 @@ interface GoalsTicket {
   first_ready: string | null;
   landed_at: string;
   landing: 'merge_request' | 'merged_on_target';
+  merged_at: string | null;
   to_merge_s: number | null;
   to_ready_s: number | null;
   claude_usd: GoalsMeasure;

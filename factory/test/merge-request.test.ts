@@ -8,6 +8,7 @@ import { execFileSync } from 'node:child_process';
 import { chmod, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import type { Config } from '../src/config.js';
 import { postRoute } from '../src/dashboard-routes.js';
 import { FactoryError } from '../src/errors.js';
@@ -137,11 +138,11 @@ test('sf mr create from ready_for_human_review pushes, then opens the pull reque
       'remote branch: T-1-change-readme deleted', '',
     ].join('\n'));
     assert.deepEqual(fake.requests.find((r) => r.method === 'PUT')?.body, { merge_method: 'merge' });
-    // Then the merged branch is deleted on the host, after the merge.
-    assert.deepEqual(fake.requests.slice(-2).map((r) => `${r.method} ${r.path}`), ['PUT /repos/acme/app/pulls/1/merge', 'DELETE /repos/acme/app/git/refs/heads/T-1-change-readme']);
+    // Then the merge time is read, and the merged branch is deleted on the host, after the merge.
+    assert.deepEqual(fake.requests.slice(-3).map((r) => `${r.method} ${r.path}`), ['PUT /repos/acme/app/pulls/1/merge', 'GET /repos/acme/app/pulls/1', 'DELETE /repos/acme/app/git/refs/heads/T-1-change-readme']);
     assert.deepEqual(fake.deleted, ['T-1-change-readme']);
     job = (await jobs.read('app', 'T-1'))!;
-    assert.deepEqual(job.mr, { host: 'github', number: 1, url: 'https://github.com/acme/app/pull/1', state: 'merged', merge_commit: FAKE_MERGE_SHA });
+    assert.deepEqual(job.mr, { host: 'github', number: 1, url: 'https://github.com/acme/app/pull/1', state: 'merged', merge_commit: FAKE_MERGE_SHA, merged_at: fake.mrs[0]!.merged_at });
     // Merged: a second merge is refused before any request.
     const before = fake.requests.length;
     const twice = await runCli(env, ['mr', 'merge', 'app', 'T-1']);
@@ -215,8 +216,9 @@ test('sf mr: a missing token and a wrong host turn the actions off and say why, 
     // Merged by hand on the host: sf mr status records it.
     fake.mrs[0]!.state = 'merged';
     fake.mrs[0]!.merge_commit = FAKE_MERGE_SHA;
+    fake.mrs[0]!.merged_at = '2026-11-04T11:00:00Z';
     assert.match((await runCli(env, ['mr', 'status', 'app', 'T-1'])).stdout, /^merge request: #1 merged$/m);
-    assert.deepEqual((await jobs.read('app', 'T-1'))!.mr, { host: 'github', number: 1, url: 'https://github.com/acme/app/pull/1', state: 'merged', merge_commit: FAKE_MERGE_SHA });
+    assert.deepEqual((await jobs.read('app', 'T-1'))!.mr, { host: 'github', number: 1, url: 'https://github.com/acme/app/pull/1', state: 'merged', merge_commit: FAKE_MERGE_SHA, merged_at: '2026-11-04T11:00:00Z' });
 
     // A wrong host: the origin moved to Bitbucket; nothing is sent.
     const requests = fake.requests.length;
@@ -285,7 +287,7 @@ test('sf mr merge: a branch the host already deleted is already gone; a deletion
       assert.equal(merged.stdout.split('\n').at(-2), line);
       assert.deepEqual(fake.requests.filter((r) => r.method === 'DELETE').map((r) => r.path), ['/repos/acme/app/git/refs/heads/T-1-change-readme']);
       assert.deepEqual(fake.deleted, []);
-      assert.deepEqual((await jobs.read('app', 'T-1'))!.mr, { host: 'github', number: 1, url: 'https://github.com/acme/app/pull/1', state: 'merged', merge_commit: FAKE_MERGE_SHA });
+      assert.deepEqual((await jobs.read('app', 'T-1'))!.mr, { host: 'github', number: 1, url: 'https://github.com/acme/app/pull/1', state: 'merged', merge_commit: FAKE_MERGE_SHA, merged_at: fake.mrs[0]!.merged_at });
     } finally {
       await stop(served);
       await fake.close();
@@ -870,3 +872,191 @@ test('SF-080 a new Clean after an edit keeps the user\'s text as mr.md and in th
 });
 
 const approveCli = (env: Env): Promise<{ code: number | null; stdout: string; stderr: string }> => runCli(env, ['approve', 'app', 'T-1']);
+
+// The merge_request events of the job's log.
+async function mrEventsOf(jobs: JobStore): Promise<Array<Record<string, unknown>>> {
+  return (await readFile(jobs.eventsPath('app', 'T-1'), 'utf8').catch(() => '')).split('\n').filter((line) => line !== '')
+    .map((line) => JSON.parse(line) as Record<string, unknown>).filter((event) => event.type === 'merge_request');
+}
+
+const keyOf = (r: { method: string; path: string }): string => `${r.method} ${r.path.split('?')[0]}`;
+
+test('sf mr merge (GitHub): the host merge time comes from the one status read after the PUT, kept verbatim in job.json and the merged event, whose ts is when the merge returned, before that read', async () => {
+  const fake = await startFakeForge('github', 'acme/app');
+  const env = await newEnv('mr-time-github');
+  await envFile(env, [`SF_GITHUB_TOKEN=${TOKEN}`, `SF_GITHUB_API=${fake.url}`]);
+  const { jobs } = await pushedJob(env, 'mr-time-github-repo', 'git@github.com:acme/app.git');
+  const { served } = await serveLogged(env);
+  try {
+    assert.equal((await runCli(env, ['mr', 'create', 'app', 'T-1'])).code, 0);
+    const time = '2026-11-04T12:00:00.25+01:00';
+    // The status read before the PUT sees the open pull request; the one after it answers the time, 300 ms late.
+    fake.hold.push(
+      { match: /^PUT /, run: async () => { fake.statusTime = { merged_at: time }; } },
+      { match: /^GET \/repos\/acme\/app\/pulls\/1$/, after: /^PUT /, run: () => sleep(300) },
+    );
+    const merged = await runCli(env, ['mr', 'merge', 'app', 'T-1']);
+    assert.equal(merged.code, 0, merged.stdout + merged.stderr);
+    const put = fake.requests.findIndex((r) => r.method === 'PUT');
+    assert.deepEqual(fake.requests.slice(put).map(keyOf), ['PUT /repos/acme/app/pulls/1/merge', 'GET /repos/acme/app/pulls/1', 'DELETE /repos/acme/app/git/refs/heads/T-1-change-readme']);
+    assert.equal((await jobs.read('app', 'T-1'))!.mr?.merged_at, time);
+    const event = (await mrEventsOf(jobs)).find((entry) => entry.action === 'merged')!;
+    assert.equal(event.merged_at, time);
+    assert.ok(Date.parse(event.ts as string) <= fake.requests[put + 1]!.at, `${String(event.ts)} after the fallback read`);
+  } finally {
+    await stop(served);
+    await fake.close();
+  }
+});
+
+test('sf mr merge (GitLab): a valid reply time wins over the status time with no read after the PUT; a missing or malformed one asks the status once; a failed read leaves the time unknown and the branch is still deleted', async () => {
+  const fake = await startFakeForge('gitlab', 'group/app');
+  const env = await newEnv('mr-time-gitlab');
+  await envFile(env, [`SF_GITLAB_TOKEN=${GL_TOKEN}`, `SF_GITLAB_URL=${fake.url}/api/v4`]);
+  const { jobs } = await pushedJob(env, 'mr-time-gitlab-repo', `${fake.url}/group/app.git`);
+  const { served } = await serveLogged(env);
+  const statusTime = '2026-11-04T06:00:00Z';
+  const cases: Array<{ reply: { merged_at?: unknown }; reads: number; fail?: boolean; expected: string | undefined }> = [
+    { reply: { merged_at: '2026-11-04T12:00:00+05:30' }, reads: 0, expected: '2026-11-04T12:00:00+05:30' },
+    { reply: {}, reads: 1, expected: statusTime },
+    { reply: { merged_at: null }, reads: 1, expected: statusTime },
+    { reply: { merged_at: '2026-11-04T25:00:00Z' }, reads: 1, expected: statusTime },
+    { reply: { merged_at: '2026-11-04T12:00:00' }, reads: 1, expected: statusTime },
+    { reply: {}, reads: 1, fail: true, expected: undefined },
+  ];
+  try {
+    for (const [index, { reply, reads, fail, expected }] of cases.entries()) {
+      const number = index + 1;
+      const branch = `T-1-branch-${number}`;
+      fake.mrs.push({ number, branch, base: 'main', title: 'MR', body: '', state: 'open', draft: false, mergeable: true, mergeableState: 'clean', detailed: 'mergeable', merge_commit: null });
+      const url = `${fake.url}/group/app/-/merge_requests/${number}`;
+      await jobs.write({ ...(await jobs.read('app', 'T-1'))!, branch, mr: { host: 'gitlab', number, url, state: 'open' } });
+      fake.mergeReplyTime = reply;
+      fake.statusTime = { merged_at: statusTime };
+      if (fail === true) {
+        // Armed by this merge's PUT: the read after it fails.
+        fake.hold.push({ match: /^PUT /, run: async () => { fake.fail.push({ match: /^GET .*\/merge_requests\/\d+$/, status: 500, body: { message: 'boom' } }); } });
+      }
+      const from = fake.requests.length;
+      const merged = await runCli(env, ['mr', 'merge', 'app', 'T-1']);
+      assert.equal(merged.code, 0, merged.stdout + merged.stderr);
+      assert.match(merged.stdout, new RegExp(`\\nremote branch: ${branch} deleted\\n$`), String(index));
+      const after = fake.requests.slice(from).map(keyOf);
+      const put = after.findIndex((key) => key.startsWith('PUT '));
+      assert.deepEqual(after.slice(put + 1), [
+        ...Array.from({ length: reads }, () => `GET /api/v4/projects/group%2Fapp/merge_requests/${number}`), `DELETE /api/v4/projects/group%2Fapp/repository/branches/${branch}`,
+      ], String(index));
+      const mr = (await jobs.read('app', 'T-1'))!.mr!;
+      assert.deepEqual([mr.state, mr.merged_at], ['merged', expected], String(index));
+      const event = (await mrEventsOf(jobs)).filter((entry) => entry.action === 'merged').at(-1)!;
+      assert.deepEqual([event.number, event.merged_at], [number, expected], String(index));
+    }
+  } finally {
+    await stop(served);
+    await fake.close();
+  }
+});
+
+test('sf mr status: a merge on the host is recorded with its time and one updated event; a merged record gains a missing time without an event; the first time stays; a stale reply for a replaced run or merge request writes nothing', async () => {
+  const fake = await startFakeForge('gitlab', 'group/app');
+  const env = await newEnv('mr-time-status');
+  await envFile(env, [`SF_GITLAB_TOKEN=${GL_TOKEN}`, `SF_GITLAB_URL=${fake.url}/api/v4`]);
+  const { jobs } = await pushedJob(env, 'mr-time-status-repo', `${fake.url}/group/app.git`);
+  const { served } = await serveLogged(env);
+  const read = async (): Promise<Job> => (await jobs.read('app', 'T-1'))!;
+  try {
+    assert.equal((await runCli(env, ['mr', 'create', 'app', 'T-1'])).code, 0);
+    const url = `${fake.url}/group/app/-/merge_requests/1`;
+    // Merged on the host by hand.
+    Object.assign(fake.mrs[0]!, { state: 'merged', merged_at: '2026-11-04T09:30:00-02:00', merge_commit: 'f'.repeat(40) });
+    const external = await runCli(env, ['mr', 'status', 'app', 'T-1']);
+    assert.equal(external.code, 0, external.stderr);
+    assert.deepEqual((await read()).mr, { host: 'gitlab', number: 1, url, state: 'merged', merge_commit: 'f'.repeat(40), merged_at: '2026-11-04T09:30:00-02:00' });
+    assert.deepEqual((await mrEventsOf(jobs)).map((event) => [event.action, event.mr_state, event.merged_at]), [['created', 'open', undefined], ['updated', 'merged', '2026-11-04T09:30:00-02:00']]);
+    // Again, with another time on the host: the first stays, no second landing.
+    fake.statusTime = { merged_at: '2026-11-05T09:30:00Z' };
+    assert.equal((await runCli(env, ['mr', 'status', 'app', 'T-1'])).code, 0);
+    assert.equal((await read()).mr?.merged_at, '2026-11-04T09:30:00-02:00');
+    assert.equal((await mrEventsOf(jobs)).length, 2);
+
+    // A merged record without a time (an older job.json): filled, no event; refreshed again, nothing new.
+    const { merged_at: _dropped, ...legacy } = (await read()).mr!;
+    await jobs.write({ ...(await read()), mr: legacy });
+    assert.equal((await runCli(env, ['mr', 'status', 'app', 'T-1'])).code, 0);
+    assert.equal((await read()).mr?.merged_at, '2026-11-05T09:30:00Z');
+    assert.equal((await runCli(env, ['mr', 'status', 'app', 'T-1'])).code, 0);
+    assert.equal((await mrEventsOf(jobs)).length, 2);
+    // A malformed host time fills nothing.
+    await jobs.write({ ...(await read()), mr: legacy });
+    fake.statusTime = { merged_at: '2026-11-05 09:30:00Z' };
+    assert.equal((await runCli(env, ['mr', 'status', 'app', 'T-1'])).code, 0);
+    assert.deepEqual((await read()).mr, legacy);
+
+    // A record of another repository's URL (the origin moved): the host's merged #1 is not it; nothing changes, the reply is left out.
+    const moved = { host: 'gitlab' as const, number: 1, url: `${fake.url}/group/other/-/merge_requests/1`, state: 'open' as const };
+    await jobs.write({ ...(await read()), mr: moved });
+    const before = (await mrEventsOf(jobs)).length;
+    const other = await runCli(env, ['mr', 'status', 'app', 'T-1']);
+    assert.equal(other.code, 0, other.stderr);
+    assert.doesNotMatch(other.stdout, /merge request: #1/);
+    assert.deepEqual((await read()).mr, moved);
+    assert.equal((await mrEventsOf(jobs)).length, before);
+
+    // Stale replies: the job's run, or its merge request, replaced while the host answered.
+    fake.statusTime = { merged_at: '2026-11-06T09:30:00Z' };
+    const open = { host: 'gitlab' as const, number: 1, url, state: 'open' as const };
+    for (const replace of [
+      (job: Job): Job => ({ ...job, created_at: '2026-11-05T10:00:00.000Z' }),
+      (job: Job): Job => ({ ...job, mr: { ...open, number: 2, url: `${fake.url}/group/app/-/merge_requests/2` } }),
+      (job: Job): Job => ({ ...job, mr: { ...open, url: `${fake.url}/group/app/-/merge_requests/1/other` } }),
+    ]) {
+      await jobs.write({ ...(await read()), created_at: '2026-11-04T10:00:00.000Z', mr: open });
+      const events = (await mrEventsOf(jobs)).length;
+      let replaced: Job | undefined;
+      fake.hold.push({ match: /^GET .*\/merge_requests\/1$/, run: async () => { replaced = replace(await read()); await jobs.write(replaced); } });
+      const stale = await runCli(env, ['mr', 'status', 'app', 'T-1']);
+      assert.equal(stale.code, 0, stale.stderr);
+      assert.doesNotMatch(stale.stdout, /merge request: #1/);
+      assert.deepEqual((await read()).mr, replaced!.mr);
+      assert.equal((await read()).created_at, replaced!.created_at);
+      assert.equal((await mrEventsOf(jobs)).length, events);
+    }
+  } finally {
+    await stop(served);
+    await fake.close();
+  }
+});
+
+test('sf mr status by branch: a merge between the list and the status is recorded merged with its time and one found event; a reply after the run was replaced records nothing', async () => {
+  const fake = await startFakeForge('gitlab', 'group/app');
+  const env = await newEnv('mr-time-found');
+  await envFile(env, [`SF_GITLAB_TOKEN=${GL_TOKEN}`, `SF_GITLAB_URL=${fake.url}/api/v4`]);
+  const { jobs } = await pushedJob(env, 'mr-time-found-repo', `${fake.url}/group/app.git`, { state: 'handed_over' });
+  const { served } = await serveLogged(env);
+  try {
+    fake.mrs.push({ number: 3, branch: 'T-1-change-readme', base: 'main', title: 'MR 3', body: '', state: 'open', draft: false, mergeable: true, mergeableState: 'clean', detailed: 'mergeable', merge_commit: null });
+    // A reply that comes after the run was replaced: nothing recorded, no status shown.
+    fake.hold.push({ match: /^GET .*\/merge_requests\/3$/, run: async () => { await jobs.write({ ...(await jobs.read('app', 'T-1'))!, created_at: '2026-11-05T10:00:00.000Z' }); } });
+    const stale = await runCli(env, ['mr', 'status', 'app', 'T-1']);
+    assert.equal(stale.code, 0, stale.stderr);
+    assert.doesNotMatch(stale.stdout, /merge request: #3/);
+    assert.equal((await jobs.read('app', 'T-1'))!.mr, null);
+    assert.deepEqual(await mrEventsOf(jobs), []);
+
+    // Merged on the host between the list and the status read.
+    fake.hold.push({ match: /^GET .*\/merge_requests\/3$/, run: async () => { Object.assign(fake.mrs[0]!, { state: 'merged', merged_at: '2026-11-05T11:00:00.000+00:00' }); } });
+    const raced = await runCli(env, ['mr', 'status', 'app', 'T-1']);
+    assert.equal(raced.code, 0, raced.stderr);
+    const url = `${fake.url}/group/app/-/merge_requests/3`;
+    assert.deepEqual((await jobs.read('app', 'T-1'))!.mr, { host: 'gitlab', number: 3, url, state: 'merged', merged_at: '2026-11-05T11:00:00.000+00:00' });
+    assert.deepEqual((await mrEventsOf(jobs)).map(({ ts: _ts, iteration: _iteration, ...event }) => event), [
+      { type: 'merge_request', action: 'found', host: 'gitlab', number: 3, url, mr_state: 'merged', merged_at: '2026-11-05T11:00:00.000+00:00' },
+    ]);
+    // Refreshed again: no second landing.
+    assert.equal((await runCli(env, ['mr', 'status', 'app', 'T-1'])).code, 0);
+    assert.equal((await mrEventsOf(jobs)).length, 1);
+  } finally {
+    await stop(served);
+    await fake.close();
+  }
+});

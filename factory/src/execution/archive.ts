@@ -11,16 +11,17 @@ import { join } from 'node:path';
 import { MOVE_STATES, sitsOnPart } from '../builds-on.js';
 import { pushedBranch } from '../continues.js';
 import { FactoryError } from '../errors.js';
-import { chooseForge, type Forge, forgeFor } from '../forge.js';
+import { chooseForge, type Forge, type ForgeKind, forgeFor } from '../forge.js';
 import { mergedOnTarget } from '../digest-jobs.js';
 import { runGit } from '../git.js';
-import { type Job, type JobState, now } from '../jobs.js';
+import { type Job, type JobMr, type JobState, now, sameMr } from '../jobs.js';
 import { originUrl } from '../mr.js';
 import type { Workspace } from '../registry.js';
 import { branchMerged, ticketMerged } from '../setup.js';
 import { TASK_DIR } from '../task-file.js';
 import { updateMarked } from '../update.js';
 import type { Retired } from './dto.js';
+import { sameRequest } from './mr-landing.js';
 import type { JobStorePort, LockPort, SettingsPort } from './ports.js';
 import { exists } from './shared.js';
 
@@ -55,8 +56,18 @@ export interface MergedPorts {
   move(workspace: string, ticket: string): Promise<unknown>;
 }
 
-// How a merge was found (merged_on_target's how, mr and commit).
-type Found = { how: 'base' | 'host' | 'user'; commit: string | null; mr?: number };
+// How a merge was found (merged_on_target's how, mr, mr_host, mr_url, merged_at and commit);
+// recorded: the job's merge request record the host's merge is of (absent for a merge request found
+// by the job's branch, and for base and user).
+type Found = {
+  how: 'base' | 'host' | 'user'; commit: string | null; mr?: number; mr_host?: ForgeKind; mr_url?: string; merged_at?: string;
+  recorded?: JobMr;
+};
+
+// The host mark of the recorded merge request, with the host's merge time and merge commit when known.
+const recordedMerge = (mr: JobMr, commit: string | null, mergedAt: string | undefined): Found => ({
+  how: 'host', mr: mr.number, mr_host: mr.host, mr_url: mr.url, commit, ...(mergedAt !== undefined ? { merged_at: mergedAt } : {}), recorded: mr,
+});
 
 // The state of sf serve's pass of merged jobs across its runs (ControlPart holds one), and Merged —
 // archive: the fetch targets and host reads whose failure was logged, and whether a run is under
@@ -195,7 +206,10 @@ async function archiveMerged(ports: MergedPorts, failures: Set<string>): Promise
 }
 
 // Whether the job is merged, and how:
-// 1. host, without a request: the merge request the factory recorded is merged.
+// 1. host, without a request: the merge request the factory recorded is merged, with its merge
+//    time. Without a valid time, when the workspace's forge is on and of the record's host, one
+//    status read (through askHost, its failures logged as signal 2's) asks for it; a read that fails
+//    or does not confirm leaves the time unknown, and the recorded merge still counts.
 // 2. host, when the workspace's forge is on: the recorded merge request (of the origin's host) the
 //    host reports merged; without a record, the latest merged merge request of the job's branch
 //    into its base merged at or after the job's created_at (an older job's branch of the same name
@@ -208,13 +222,23 @@ async function archiveMerged(ports: MergedPorts, failures: Set<string>): Promise
 //    read and nothing fetched: its commits are the user's, and no ref shows its change on the base.
 async function signal(ports: MergedPorts, failures: Set<string>, run: Run, job: Job, workspace: Workspace): Promise<Found | undefined> {
   if (job.continues === null) {
+    const forgeOfRun = (): Promise<Forge | undefined> => {
+      if (!run.forges.has(workspace.name)) {
+        run.forges.set(workspace.name, forgeOf(ports.settings, workspace));
+      }
+      return run.forges.get(workspace.name)!;
+    };
     if (job.mr?.state === 'merged') {
-      return { how: 'host', mr: job.mr.number, commit: job.mr.merge_commit ?? null };
+      const recorded = recordedMerge(job.mr, job.mr.merge_commit ?? null, job.mr.merged_at);
+      if (job.mr.merged_at !== undefined) {
+        return recorded;
+      }
+      const forge = await forgeOfRun();
+      // askHost reads only a forge of the record's host.
+      const enriched = forge === undefined ? undefined : await askHost(forge, job, workspace, failures);
+      return enriched ?? recorded;
     }
-    if (!run.forges.has(workspace.name)) {
-      run.forges.set(workspace.name, forgeOf(ports.settings, workspace));
-    }
-    const forge = await run.forges.get(workspace.name);
+    const forge = await forgeOfRun();
     const found = forge === undefined ? undefined : await askHost(forge, job, workspace, failures);
     if (found !== undefined) {
       return found;
@@ -262,15 +286,22 @@ async function askHost(forge: Forge, job: Job, workspace: Workspace, failures: S
 }
 
 // The host's word on the job (GET only): its recorded merge request's state, else the latest merged
-// merge request of its branch into its base merged at or after the job's created_at.
+// merge request of its branch into its base merged at or after the job's created_at. A status of
+// another host, number or URL than the record's says nothing: undefined, as not merged. A recorded
+// one keeps its own merge commit and merge time; the host's fill them when missing.
 async function hostMerge(forge: Forge, job: Job): Promise<Found | undefined> {
   if (job.mr !== null) {
     const status = await forge.status(job.mr.number);
-    return status.state === 'merged' ? { how: 'host', mr: status.number, commit: status.merge_commit ?? null } : undefined;
+    if (status.state !== 'merged' || !sameRequest(job.mr, forge.kind, status)) {
+      return undefined;
+    }
+    return recordedMerge(job.mr, job.mr.merge_commit ?? status.merge_commit ?? null, job.mr.merged_at ?? status.merged_at);
   }
   const created = Date.parse(job.created_at);
   const merged = (await forge.findMerged(pushedBranch(job), job.base)).find((mr) => Date.parse(mr.merged_at) >= created);
-  return merged === undefined ? undefined : { how: 'host', mr: merged.number, commit: merged.merge_commit ?? null };
+  return merged === undefined ? undefined : {
+    how: 'host', mr: merged.number, mr_host: forge.kind, mr_url: merged.url, merged_at: merged.merged_at, commit: merged.merge_commit ?? null,
+  };
 }
 
 // The fetch of a target before the pass reads it; whether it worked. A failure is logged once per
@@ -292,19 +323,55 @@ async function fetchTarget(locks: LockPort, workspace: Workspace, base: string, 
 
 // merged_on_target in the job's event log, under the lock and only while the ticket's job is still
 // this one and pushed (no new job since it was read); written once: a log that has one gets no
-// second. The current job when it is marked, else undefined.
+// second, and keeps its own. A host merge also needs the job still without continues and the merge
+// request it was found by unchanged: the same record (host, number, URL), or, found by the branch,
+// still no record on the same pushed branch and base. A recorded merge request is written merged
+// first, with the merge commit (a null one counts as missing) and the host's merge time it lacked;
+// the mark then carries the record's commit and time as written, so a time recorded meanwhile (the
+// first one) is the mark's too. The current job when it is marked, else undefined.
 function logMerged(ports: MergedPorts, job: Job, found: Found): Promise<Job | undefined> {
   const { store, locks } = ports;
   return locks.locked(async () => {
-    const current = await store.jobs.read(job.workspace, job.ticket).catch(() => undefined);
+    let current = await store.jobs.read(job.workspace, job.ticket).catch(() => undefined);
     if (current?.state !== 'pushed' || current.created_at !== job.created_at) {
       return undefined;
     }
+    let mark = found;
+    if (found.how === 'host') {
+      const recorded = found.recorded;
+      const same = recorded === undefined
+        ? current.mr === null && pushedBranch(current) === pushedBranch(job) && current.base === job.base
+        : current.mr !== null && sameMr(current.mr, recorded);
+      if (!same || current.continues !== null) {
+        return undefined;
+      }
+      if (current.mr !== null) {
+        const mr = mergedRecord(current.mr, found);
+        if (mr !== current.mr) {
+          current = { ...current, mr };
+          await store.jobs.write(current);
+        }
+        mark = recordedMerge(mr, mr.merge_commit ?? null, mr.merged_at);
+      }
+    }
     if (!(await mergedOnTarget(store.jobs.eventsPath(job.workspace, job.ticket)))) {
       await store.jobs.appendEvent(job.workspace, job.ticket, {
-        ts: now(), iteration: current.iteration, type: 'merged_on_target', commit: found.commit, target: current.base, how: found.how, ...(found.mr !== undefined ? { mr: found.mr } : {}),
+        ts: now(), iteration: current.iteration, type: 'merged_on_target', commit: mark.commit, target: current.base, how: mark.how, ...(mark.mr !== undefined ? { mr: mark.mr } : {}),
+        ...(mark.mr_host !== undefined ? { mr_host: mark.mr_host } : {}), ...(mark.mr_url !== undefined ? { mr_url: mark.mr_url } : {}),
+        ...(mark.merged_at !== undefined ? { merged_at: mark.merged_at } : {}),
       });
     }
     return current;
   });
+}
+
+// The recorded merge request as the host's merge leaves it: merged, its missing merge commit (null
+// or absent) and merge time filled from the host's; the record itself when nothing changes.
+function mergedRecord(mr: JobMr, found: Found): JobMr {
+  const commit = typeof mr.merge_commit === 'string' ? undefined : found.commit ?? undefined;
+  const mergedAt = mr.merged_at === undefined ? found.merged_at : undefined;
+  if (mr.state === 'merged' && commit === undefined && mergedAt === undefined) {
+    return mr;
+  }
+  return { ...mr, state: 'merged', ...(commit !== undefined ? { merge_commit: commit } : {}), ...(mergedAt !== undefined ? { merged_at: mergedAt } : {}) };
 }

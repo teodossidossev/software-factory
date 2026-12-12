@@ -18,6 +18,7 @@ import { GATE_LEVELS } from './gate-level.js';
 import type { EventRecord } from './job-events.js';
 import type { LastReviewRecord, SkillCopy } from './last-review.js';
 import { type LedgerEntry, ledgerSchema } from './ledger.js';
+import { mergeTime } from './merge-time.js';
 import type { ReviewItem, ReviewMethod } from './review.js';
 import { quickFixSchema } from './quick-fix.js';
 import { cleanSchema, type IterationDelta } from './review-delta.js';
@@ -327,10 +328,17 @@ const jobSchema = z.strictObject({
     state: z.enum(['open', 'merged', 'closed']),
     // The merge commit once merged, when the host reports it.
     merge_commit: commit.nullable().optional(),
+    // The host's merge time once merged, verbatim (src/merge-time.ts); absent while unknown, and an
+    // invalid value in a job.json reads as absent.
+    merged_at: z.unknown().transform((value) => mergeTime(value)).optional(),
   }).nullable().default(null),
 });
 export type Job = z.output<typeof jobSchema>;
 export type JobMr = NonNullable<Job['mr']>;
+
+// Whether two merge requests are the same one: the same host, number and URL.
+export const sameMr = (a: Pick<JobMr, 'host' | 'number' | 'url'>, b: Pick<JobMr, 'host' | 'number' | 'url'>): boolean =>
+  a.host === b.host && a.number === b.number && a.url === b.url;
 
 export interface ChangedFile {
   path: string;

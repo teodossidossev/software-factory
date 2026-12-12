@@ -2,7 +2,8 @@
 // /repos/<owner>/<repo>/ and GitLab's merge requests API under /api/v4/projects/<id>/, with the
 // merge requests in memory and their branches deleted through each host's DELETE. Every request
 // is recorded (method, path, headers, body); a test can set what the next merge answers or make
-// a route fail with a status, and give a GET path a list of the host's own entries (lists),
+// a route fail with a status, set the merge time a status GET and GitLab's merge PUT answer
+// (statusTime, mergeReplyTime), and give a GET path a list of the host's own entries (lists),
 // answered page by page (page, per_page). How far the branches are
 // behind (behind) answers GitHub's compare and GitLab's diverged_commits_count, as the hosts document them.
 import { createServer, type IncomingHttpHeaders, type Server } from 'node:http';
@@ -13,6 +14,8 @@ export interface Recorded {
   path: string;
   headers: IncomingHttpHeaders;
   body: unknown;
+  // When the request arrived (Date.now()).
+  at: number;
 }
 
 export interface FakeMr {
@@ -39,8 +42,12 @@ export interface FakeForge {
   url: string;
   requests: Recorded[];
   mrs: FakeMr[];
-  // A status and body that the next request whose "METHOD path" matches answers instead.
-  fail: Array<{ match: RegExp; status: number; body: unknown }>;
+  // A status and body that the next request whose "METHOD path" matches answers instead; with
+  // after, only once a request matching after ("METHOD path", without the query) came before it.
+  fail: Array<{ match: RegExp; after?: RegExp; status: number; body: unknown }>;
+  // Before the next request that matches (match and after as in fail) is answered, run is awaited:
+  // a test changes the host or the job between a request and its answer. Each entry is used once.
+  hold: Array<{ match: RegExp; after?: RegExp; run: () => Promise<void> }>;
   // GitHub's check runs of every head commit.
   checkRuns: Array<{ status: string; conclusion: string | null }>;
   // How many commits of the base every branch lacks: GitLab's diverged_commits_count (only when the
@@ -52,21 +59,35 @@ export interface FakeForge {
   // The branches deleted on the host, in order: a branch of a merge request in mrs is deleted once,
   // and a second deletion answers as the host does for a missing branch.
   deleted: string[];
+  // The merged_at a GET of one merge request answers (both hosts), and the one GitLab's PUT .../merge
+  // answers, independently: null answers the merge request's own time; an object without merged_at
+  // leaves the field out, one with it answers that value as given (malformed ones too).
+  statusTime: { merged_at?: unknown } | null;
+  mergeReplyTime: { merged_at?: unknown } | null;
   close(): Promise<void>;
+}
+
+// A host's reply with its merged_at as a test set it (FakeForge's statusTime and mergeReplyTime).
+function withTime(data: Record<string, unknown>, time: { merged_at?: unknown } | null): Record<string, unknown> {
+  if (time === null) {
+    return data;
+  }
+  const { merged_at: _own, ...rest } = data;
+  return Object.hasOwn(time, 'merged_at') ? { ...rest, merged_at: time.merged_at } : rest;
 }
 
 const MERGE_SHA = 'c'.repeat(40);
 const HEAD_SHA = 'd'.repeat(40);
 
 export async function startFakeForge(kind: 'github' | 'gitlab', repoPath: string): Promise<FakeForge> {
-  const fake: FakeForge = { url: '', requests: [], mrs: [], fail: [], checkRuns: [], behind: 0, lists: {}, deleted: [], close: async () => undefined };
+  const fake: FakeForge = { url: '', requests: [], mrs: [], fail: [], hold: [], checkRuns: [], behind: 0, lists: {}, deleted: [], statusTime: null, mergeReplyTime: null, close: async () => undefined };
   const github = `/repos/${repoPath}`;
   const gitlab = `/api/v4/projects/${encodeURIComponent(repoPath)}`;
   const server: Server = createServer((req, res) => {
     let raw = '';
     req.setEncoding('utf8');
     req.on('data', (chunk: string) => (raw += chunk));
-    req.on('end', () => {
+    req.on('end', async () => {
       const url = new URL(req.url ?? '/', 'http://fake');
       // GitLab's project id stays encoded, as the client sends it.
       const path = (req.url ?? '/').split('?')[0]!;
@@ -76,11 +97,19 @@ export async function startFakeForge(kind: 'github' | 'gitlab', repoPath: string
       } catch {
         // Kept as text.
       }
-      fake.requests.push({ method: req.method ?? '', path: req.url ?? '', headers: req.headers, body });
+      const earlier = fake.requests.map((r) => `${r.method} ${r.path.split('?')[0]}`);
+      fake.requests.push({ method: req.method ?? '', path: req.url ?? '', headers: req.headers, body, at: Date.now() });
       const send = (status: number, data: unknown): void => {
         res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(data));
       };
-      const failure = fake.fail.findIndex((entry) => entry.match.test(`${req.method} ${path}`));
+      // An entry with after applies once a request matching after came before this one.
+      const applies = (entry: { match: RegExp; after?: RegExp }): boolean => entry.match.test(`${req.method} ${path}`) && (entry.after === undefined || earlier.some((key) => entry.after!.test(key)));
+      const held = fake.hold.findIndex(applies);
+      if (held >= 0) {
+        const [entry] = fake.hold.splice(held, 1);
+        await entry!.run();
+      }
+      const failure = fake.fail.findIndex(applies);
       if (failure >= 0) {
         const [entry] = fake.fail.splice(failure, 1);
         send(entry!.status, entry!.body);
@@ -134,7 +163,7 @@ export async function startFakeForge(kind: 'github' | 'gitlab', repoPath: string
           return;
         }
         if (req.method === 'GET' && mr !== undefined && one![2] === undefined) {
-          send(200, pr(mr));
+          send(200, withTime(pr(mr), fake.statusTime));
           return;
         }
         if (req.method === 'PUT' && mr !== undefined && one![2] === '/merge') {
@@ -193,7 +222,7 @@ export async function startFakeForge(kind: 'github' | 'gitlab', repoPath: string
       const one = new RegExp(`^${gitlab}/merge_requests/(\\d+)(/merge)?$`).exec(path);
       const mr = one === null ? undefined : fake.mrs.find((entry) => entry.number === Number(one[1]));
       if (req.method === 'GET' && mr !== undefined && one![2] === undefined) {
-        send(200, mrJson(mr));
+        send(200, withTime(mrJson(mr), fake.statusTime));
         return;
       }
       if (req.method === 'PUT' && mr !== undefined && one![2] === '/merge') {
@@ -204,7 +233,7 @@ export async function startFakeForge(kind: 'github' | 'gitlab', repoPath: string
         mr.state = 'merged';
         mr.merge_commit = MERGE_SHA;
         mr.merged_at = new Date().toISOString();
-        send(200, mrJson(mr));
+        send(200, withTime(mrJson(mr), fake.mergeReplyTime));
         return;
       }
       // DELETE .../repository/branches/<branch>: the whole name encoded as one segment.

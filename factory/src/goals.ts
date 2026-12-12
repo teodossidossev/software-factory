@@ -17,8 +17,9 @@
 // Claude's USD (the SDK's API-equivalent cost: Implementer meta.json costs, the review,
 // simplification, last review and Task check attempts), Claude's tokens (the SDK result event of
 // each turn of the Implementer and each attempt of the review and the simplification, a turn or
-// attempt without one unknown) and Codex's tokens (input plus output of the gate's attempts and the
-// Task checks' Codex parts); the user's actions (Say and Settle from user_action events, with a
+// attempt without one unknown; and the tokens each last review and Task check attempt's sidecar
+// holds, one without them unknown, input plus output with the cache counted once) and Codex's
+// tokens (input plus output of the gate's attempts and the Task checks' Codex parts); the user's actions (Say and Settle from user_action events, with a
 // legacy job's Say decisions and explicit ledger settlements: a legacy job's counts are partial,
 // whatever survived, and so are those of a job with an action that could not be recorded or with
 // a malformed event-log line, which may have held one; each Accept once; each quick fix asked) and
@@ -29,9 +30,11 @@
 // have both, with the points, those Tasks' share of every completed Task of the week, the Tasks
 // whose sum is partial, the measurements unknown and the measured Tasks without points. A
 // measurement that is missing, or all zero (no tokens and no cost: a run that did its work always
-// used some), is unknown; an interval that is missing or runs backwards too. The payload holds
+// used some; a zero USD beside an attempt's own known tokens is measured), is unknown; an interval
+// that is missing or runs backwards too. A Task whose measurements of a kind are all unknown has no
+// value for it (null). The payload holds
 // identifiers, counts, times, measurements and coverage only.
-import { type AcceptMark, type Attempt, GoalsRecords, type JobFacts, type ReadableDir, sameTime, type TokenRole } from './goals-records.js';
+import { type AcceptMark, type Attempt, GoalsRecords, type JobFacts, type ReadableDir, sameTime, type TokenRole, usdOf } from './goals-records.js';
 import { type JobStore, type TaskPoints, TERMINAL_STATES } from './jobs.js';
 import { STATS_CACHE_MS, STATS_MAX_JOBS } from './stats.js';
 import { type HistoryEvent, TicketHistory } from './ticket-history.js';
@@ -186,24 +189,19 @@ function interval(a: string | null, b: string | null): number | null {
   return Math.round((timeMs(b) - timeMs(a)) / 1000);
 }
 
-// A measurement as known (its value) or unknown (null). A USD of 0 or less is unknown: no Claude
-// record (meta.json, a classic record, a sidecar) holds tokens beside its cost, so a zero cost is
-// always a zero cost with zero tokens, and a run that did its work cost something. Codex's tokens count input
-// plus output once (cached input is part of input), and are unknown when every count is zero.
-const usdOf = (usd: number | null | undefined): number | null => (typeof usd === 'number' && usd > 0 ? usd : null);
-function codexOf(tokens: Attempt['codex']): number | null {
-  if (tokens === null || tokens === undefined || tokens.input + tokens.cached_input + tokens.output <= 0) {
-    return null;
-  }
-  return tokens.input + tokens.output;
-}
+// A measurement as known (its value) or unknown (null). Codex's tokens, and the Claude tokens of a
+// Task check's or a last review's sidecar, count input plus output once (cached input is part of
+// input), and are unknown when every count is zero. A USD: usdOf of src/goals-records.ts (a zero
+// known only beside the attempt's own known tokens).
+const tokensOf = (tokens: Attempt['codex'] | Attempt['claude']): number | null =>
+  tokens === null || tokens === undefined || tokens.input + tokens.cached_input + tokens.output <= 0 ? null : tokens.input + tokens.output;
 
 // The attempts that started up to the landing; one without a start, which no time places before or
 // after it, stays with its usage unknown.
 function attemptsThrough(attempts: readonly Attempt[], landing: string): Attempt[] {
   return attempts.flatMap((attempt): Attempt[] => {
     if (attempt.started_at === null) {
-      return [{ ...attempt, ...('usd' in attempt ? { usd: null } : {}), ...('codex' in attempt ? { codex: null } : {}) }];
+      return [{ ...attempt, ...('usd' in attempt ? { usd: null } : {}), ...('codex' in attempt ? { codex: null } : {}), ...('claude' in attempt ? { claude: null } : {}) }];
     }
     return timeMs(attempt.started_at) <= timeMs(landing) ? [attempt] : [];
   });
@@ -460,9 +458,10 @@ export class Goals {
     return {
       workspace, ticket, points: landing.facts.points, runs: jobs.length, first_write: firstWrite, first_start: firstStart, first_ready: firstReady, landed_at: landing.ts, landing: landing.how,
       to_merge_s: interval(firstWrite, landing.ts), to_ready_s: interval(firstWrite, firstReady),
-      claude_usd: measure(attempts.filter((attempt) => 'usd' in attempt).map((attempt) => usdOf(attempt.usd))),
-      claude_tokens: measure(jobs.flatMap(claudeTokensOf)),
-      codex_tokens: measure(attempts.filter((attempt) => 'codex' in attempt).map((attempt) => codexOf(attempt.codex))),
+      claude_usd: measure(attempts.filter((attempt) => 'usd' in attempt).map(usdOf)),
+      // The SDK result events of the jobs' sessions, and each Task check's and last review's attempt.
+      claude_tokens: measure([...jobs.flatMap(claudeTokensOf), ...attempts.filter((attempt) => 'claude' in attempt).map((attempt) => tokensOf(attempt.claude))]),
+      codex_tokens: measure(attempts.filter((attempt) => 'codex' in attempt).map((attempt) => tokensOf(attempt.codex))),
       actions, actions_partial: partial, findings_at_accept: findings, findings_unknown: findingsUnknown,
     };
   }

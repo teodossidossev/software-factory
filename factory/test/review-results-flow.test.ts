@@ -6,7 +6,13 @@
 // Codex part too), its follow-up and a manual check one each, a cancelled one none; an aborted review leaves none;
 // joint rounds with the gate and the simplification pass's offer each give theirs, and its Skip,
 // which rewrites simplify.json, none; and a sidecar that cannot be written (its directory a symbolic link) leaves the classic files,
-// verdicts and outcomes as they are without it.
+// verdicts and outcomes as they are without it. A Task check's result keeps its Claude session's
+// tokens and USD (its Codex part tokens only): a manual check's ordinary failure (an invalid output, a
+// stream that fails after its result) beside its record and text; an automatic check cancelled after
+// its result, a classic write that throws and a checkout not removed, each a fail with its reason and
+// no findings; none for a cancel before the session launched, an early failure's too (sf check-task
+// still stores its record); a cancel while the checkout is removed, a cancelled one; and sf serve's
+// shutdown waits for the checks under way, one still in its setup too, logging a gap for one past its limit.
 import assert from 'node:assert/strict';
 import { mkdir, readdir, readFile, rename, stat, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -14,9 +20,10 @@ import { test } from 'node:test';
 import { loadConfig } from '../src/config.js';
 import { JobStore } from '../src/jobs.js';
 import { saveRegistry } from '../src/registry.js';
-import { jobReviewResults } from '../src/review-result-store.js';
+import { jobReviewResults, resultGapLine } from '../src/review-result-store.js';
 import { parseResult, type ReviewResult } from '../src/review-results.js';
-import { type CheckRecord, checkSettings, recordVerdict, TaskChecks } from '../src/task-check.js';
+import { type CheckRecord, CheckStore, checkSettings, commitCheck, drainCheckAttempts, recordVerdict, runTaskCheck, TaskChecks } from '../src/task-check.js';
+import { removedAfter } from '../src/task-check-attempt.js';
 import { writeTask } from '../src/task-file.js';
 import { call, codexScript, type Env, fakeCodex, newEnv, newRepo, processEnv, putTask, reviewScript, runCli, script, serve, stop, waitFor } from './support/harness.js';
 
@@ -25,6 +32,12 @@ const CLEAN = { verdict: 'clean', summary: 'Looks right.', items: [], accepted_s
 const ANSWER = { summary: 'One naming question.', comments: [{ path: './README.md', line: 1, text: 'Say which reader.', kind: 'question' }] };
 const READY = { paraphrase: 'The Task greets the reader in the README.', findings: [], files: [{ path: 'README.md', action: 'modify' }], verdict: 'ready' };
 const GAP = /review results: app\/[A-Z]-\d: [a-z_]+: an attempt's result could not be recorded; the classic outcome stands/;
+// The counters of a measured check session, as the SDK's usage and modelUsage give them, and the
+// tokens a result keeps of them (input with the cache reads and writes; the reads again as cached_input).
+const USAGE = { input_tokens: 200, output_tokens: 40, cache_read_input_tokens: 1000, cache_creation_input_tokens: 100 };
+const TOKENS = { input: 1300, cached_input: 1000, output: 40 };
+const MODEL_USAGE = { 'fake-checker': { inputTokens: 50, outputTokens: 20, cacheReadInputTokens: 500, cacheCreationInputTokens: 30, costUSD: 0.02 } };
+const MODEL_TOKENS = { input: 580, cached_input: 500, output: 20 };
 
 function mrText(ticket: string): string {
   return [
@@ -319,21 +332,25 @@ test('sf serve\'s checks: an automatic check with its Codex part, its follow-up 
   const gap = { kind: 'missing', severity: 'major', where: '## Tests', problem: 'No tests.', expected: 'Name them.' };
   const ready = { paraphrase: 'p', findings: [], files: [{ path: 'README.md', action: 'modify' }], verdict: 'ready' };
   await codexScript(env, [{ output: ready }, { output: { ...ready, findings: [{ ...gap, where: 'README.md:3' }], verdict: 'not_ready' } }, { output: ready }]);
-  // An automatic check, not ready by Claude; Codex ready.
-  await reviewScript(env, [{ output: { ...ready, findings: [gap], verdict: 'not_ready' } }]);
+  // An automatic check, not ready by Claude; Codex ready. Each Claude session measured its tokens.
+  await reviewScript(env, [{ output: { ...ready, findings: [gap], verdict: 'not_ready' }, usage: USAGE, costTotal: 0.11 }]);
   const first = (await auto())!;
   // Its follow-up on a revision: Claude resolves the gap (ready), Codex not ready, which blocks.
   await writeTask(workspace, 'C-5', hundredLines('C-5', [1]), jobs);
-  await reviewScript(env, [{ output: { paraphrase: 'p2', previous: [{ id: 'F1', status: 'resolved', note: 'Named.' }], findings: [], files: ready.files, verdict: 'ready' } }]);
+  await reviewScript(env, [{ output: { paraphrase: 'p2', previous: [{ id: 'F1', status: 'resolved', note: 'Named.' }], findings: [], files: ready.files, verdict: 'ready' }, modelUsage: MODEL_USAGE, costTotal: 0.12 }]);
   const second = (await auto())!;
   assert.deepEqual([first.mode, second.mode, recordVerdict(second)], ['full', 'follow_up', 'not_ready']);
-  // A cancelled automatic check: nothing stored, no result.
+  // A cancelled automatic check, before its session was launched: nothing stored, no result.
   await writeTask(workspace, 'C-5', hundredLines('C-5', [1, 2]), jobs);
   const cancelled = new AbortController();
   cancelled.abort();
   assert.equal(await auto(cancelled.signal), undefined);
+  const { sha256: version } = await checks.current('app', 'C-5');
+  assert.deepEqual((await readdir(join(env.state, 'checks', 'app', 'C-5'))).filter((name) => name.startsWith(version.slice(0, 16))), []);
+  // No session ran since the follow-up's (its script's first).
+  assert.equal((await readFile(join(env.home, 'fake-review.count'), 'utf8')).trim(), '1');
   // A manual check of the same version as the cancelled one: full, Claude ready, Codex ready.
-  await reviewScript(env, [{ output: ready }]);
+  await reviewScript(env, [{ output: ready, usage: USAGE, costTotal: 0 }]);
   await asEnv(env, async () => {
     await checks.start('app', 'C-5');
     const deadline = Date.now() + 60_000;
@@ -353,6 +370,214 @@ test('sf serve\'s checks: an automatic check with its Codex part, its follow-up 
   assert.deepEqual(results[1]!.findings.map((item) => [item.source, item.severity, item.path, item.line]), [['codex', 'major', 'README.md', 3]]);
   const codex = results[1]!.metrics.codex!;
   assert.deepEqual([results[1]!.metrics.role, results[1]!.metrics.model, codex.role, codex.cost_usd, codex.tokens !== null], ['primary', 'fake-checker', 'supplemental', null, true]);
+  // Claude's tokens and USD per attempt (a measured $0 beside its tokens); the Codex parts' tokens only.
+  assert.deepEqual(results.map((result) => [result.metrics.tokens, result.metrics.cost_usd, result.reason]), [[TOKENS, 0.11, null], [MODEL_TOKENS, 0.12, null], [TOKENS, 0, null]]);
+  assert.deepEqual(results.map((result) => [result.metrics.codex?.cost_usd, result.metrics.codex?.tokens !== null]), [[null, true], [null, true], [null, true]]);
+});
+
+// A manual check of the ticket from the dashboard (TaskChecks.start), run to its end.
+async function manualCheck(env: Env, checks: TaskChecks, ticket: string): Promise<void> {
+  await asEnv(env, async () => {
+    await checks.start('app', ticket);
+    const deadline = Date.now() + 60_000;
+    while (checks.isRunning('app', ticket)) {
+      assert.ok(Date.now() < deadline, 'the manual check did not end');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  });
+}
+
+// A workspace app with the Task ticket and sf serve's checks of it, without Codex.
+async function checksEnv(name: string, ticket: string): Promise<{ env: Env; checks: TaskChecks; settings: ReturnType<typeof checkSettings>; workspace: { name: string; readCheckout: string; workCheckout: string } }> {
+  const env = await newEnv(name, { SF_REVIEW_MODEL: 'fake-checker' });
+  const repo = await newRepo(env, `${name}-repo`, false);
+  const workspace = { name: 'app', readCheckout: repo, workCheckout: repo };
+  await writeTask(workspace, ticket, hundredLines(ticket), store(env));
+  const settings = checkSettings(loadConfig(processEnv(env)), env.config);
+  return { env, checks: new TaskChecks({ ...settings, resolve: async () => workspace }), settings, workspace };
+}
+
+// The files of a ticket's checks directory for the version stem.
+const checkFiles = async (env: Env, ticket: string, stem: string): Promise<string[]> => (await readdir(join(env.state, 'checks', 'app', ticket))).filter((name) => name.startsWith(stem)).sort();
+
+test('a manual check stores an ordinary failed outcome with its checked text and a fail result that keeps its measurements: an invalid output, a stream that fails after its result', async () => {
+  const { env, checks, workspace } = await checksEnv('results-check-failed', 'C-6');
+  await reviewScript(env, [{ output: { verdict: 'maybe' }, usage: USAGE, costTotal: 0.07 }, { output: READY, usage: USAGE, costTotal: 0.08, exitAfterResult: 1 }]);
+  for (const [index, cost] of [0.07, 0.08].entries()) {
+    if (index > 0) {
+      await writeTask(workspace, 'C-6', hundredLines('C-6', [index]), store(env));
+    }
+    const { sha256 } = await checks.current('app', 'C-6');
+    const stem = sha256.slice(0, 16);
+    await manualCheck(env, checks, 'C-6');
+    const record = (await checks.store.read('app', 'C-6', sha256))!;
+    assert.equal(record.status, 'failed');
+    assert.match(record.error!, index === 0 ? /invalid output/ : /The check session failed/);
+    assert.equal((await checkFiles(env, 'C-6', stem)).filter((name) => !name.includes('.result-')).join(' '), `${stem}.json ${stem}.task.md`);
+    const results = await resultsIn(join(env.state, 'checks', 'app', 'C-6'), stem);
+    assert.deepEqual(results.map((result) => [result.status, result.reason, result.findings, result.metrics.tokens, result.metrics.cost_usd]), [['fail', null, [], TOKENS, cost]]);
+  }
+});
+
+test('an automatic check cancelled after its result stores no record or text and one cancelled result with its measurements', async () => {
+  const { env, checks } = await checksEnv('results-check-cancelled', 'C-7');
+  await reviewScript(env, [{ output: READY, usage: USAGE, costTotal: 0.05, holdAfterResult: 'held' }]);
+  const { sha256 } = await checks.current('app', 'C-7');
+  const controller = new AbortController();
+  await asEnv(env, async () => {
+    const { ended } = await checks.startAuto('app', 'C-7', controller.signal);
+    await until(() => exists(join(env.home, 'held')), 'the check to give its result');
+    controller.abort();
+    assert.equal(await ended, undefined);
+  });
+  const stem = sha256.slice(0, 16);
+  assert.deepEqual((await checkFiles(env, 'C-7', stem)).filter((name) => !name.includes('.result-')), []);
+  const results = await resultsIn(join(env.state, 'checks', 'app', 'C-7'), stem);
+  assert.deepEqual(results.map((result) => [result.status, result.reason, result.findings, result.metrics.tokens, result.metrics.cost_usd]), [['fail', 'cancelled', [], TOKENS, 0.05]]);
+});
+
+test('sf check-task cancelled before its session was launched stores the failed record and its checked text, unsignalled, and no result', async () => {
+  const { env, settings, workspace } = await checksEnv('results-check-prelaunch', 'C-8');
+  const cancelled = new AbortController();
+  cancelled.abort();
+  const task = hundredLines('C-8');
+  const run = await asEnv(env, () => runTaskCheck(workspace, 'C-8', task, { ...settings, followUp: false, signal: cancelled.signal }));
+  assert.deepEqual([run.cancelled, 'usage' in run, run.record.status, run.record.error], [true, false, 'failed', 'The check was cancelled.']);
+  // As sf check-task commits it: no signal.
+  const path = await commitCheck(new CheckStore(env.state), run, { model: 'fake-checker' });
+  const stem = run.record.sha256.slice(0, 16);
+  assert.equal(path, join(env.state, 'checks', 'app', 'C-8', `${stem}.json`));
+  assert.deepEqual(await checkFiles(env, 'C-8', stem), [`${stem}.json`, `${stem}.task.md`]);
+  assert.equal(await exists(join(env.home, 'fake-review.count')), false);
+});
+
+test('sf check-task interrupted on a failure before its session (no checkout, an image not found) stores the record and text with no result; interrupted while its checkout is removed, a cancelled result with its measurements', async () => {
+  const { env, settings, workspace } = await checksEnv('results-check-late-cancel', 'C-12');
+  const cancelled = new AbortController();
+  cancelled.abort();
+  const early = [
+    { ticket: 'C-13', space: { ...workspace, workCheckout: join(env.home, 'no-checkout') }, task: hundredLines('C-13') },
+    { ticket: 'C-14', space: workspace, task: `${hundredLines('C-14')}\nAs in ![the mockup](C-14/missing.png).\n` },
+  ];
+  for (const { ticket, space, task } of early) {
+    const run = await asEnv(env, () => runTaskCheck(space, ticket, task, { ...settings, followUp: false, signal: cancelled.signal }));
+    assert.deepEqual([run.cancelled, 'usage' in run, run.record.status, run.record.error === 'The check was cancelled.'], [true, false, 'failed', false]);
+    const stem = run.record.sha256.slice(0, 16);
+    assert.equal(await commitCheck(new CheckStore(env.state), run, { model: 'fake-checker' }), join(env.state, 'checks', 'app', ticket, `${stem}.json`));
+    assert.deepEqual(await checkFiles(env, ticket, stem), [`${stem}.json`, `${stem}.task.md`]);
+  }
+  assert.equal(await exists(join(env.home, 'fake-review.count')), false);
+  // A git in front of the real one that holds the checkout's removal until told to go.
+  const bin = join(env.home, 'gated-bin');
+  await mkdir(bin);
+  const git = (await Promise.all(processEnv(env).PATH!.split(':').map(async (dir) => ((await exists(join(dir, 'git'))) ? join(dir, 'git') : '')))).find((path) => path !== '')!;
+  await writeFile(join(bin, 'git'), `#!/bin/sh\ncase " $* " in *" worktree remove "*) : > "$HOME/removing"; while [ ! -e "$HOME/remove-go" ]; do sleep 0.05; done;; esac\nexec '${git}' "$@"\n`, { mode: 0o755 });
+  await reviewScript(env, [{ output: READY, usage: USAGE, costTotal: 0.04 }]);
+  const controller = new AbortController();
+  const run = await asEnv(env, async () => {
+    process.env.PATH = `${bin}:${process.env.PATH}`;
+    const running = runTaskCheck(workspace, 'C-12', hundredLines('C-12'), { ...settings, followUp: false, signal: controller.signal });
+    await until(() => exists(join(env.home, 'removing')), 'the checkout\'s removal');
+    controller.abort();
+    await writeFile(join(env.home, 'remove-go'), '');
+    return running;
+  });
+  assert.deepEqual([run.record.status, run.usage, run.cancelled, run.cleanupFailure], ['checked', { tokens: TOKENS, costUsd: 0.04 }, true, undefined]);
+  // As sf check-task commits it: no signal, so its record is stored; its result says cancelled.
+  const stem = run.record.sha256.slice(0, 16);
+  assert.equal(await commitCheck(new CheckStore(env.state), run, { model: 'fake-checker' }), join(env.state, 'checks', 'app', 'C-12', `${stem}.json`));
+  assert.deepEqual((await checkFiles(env, 'C-12', stem)).filter((name) => !name.includes('.result-')), [`${stem}.json`, `${stem}.task.md`]);
+  const results = await resultsIn(join(env.state, 'checks', 'app', 'C-12'), stem);
+  assert.deepEqual(results.map((result) => [result.status, result.reason, result.findings, result.metrics.tokens, result.metrics.cost_usd]), [['fail', 'cancelled', [], TOKENS, 0.04]]);
+});
+
+test('a classic write that throws leaves a commit failed result and throws; a checkout that could not be removed commits nothing, leaves a cleanup failed result and throws its error; removedAfter keeps the check\'s own error first', async () => {
+  const { env, settings, workspace } = await checksEnv('results-check-commit', 'C-9');
+  await reviewScript(env, [{ output: READY, usage: USAGE, costTotal: 0.06 }]);
+  const run = await asEnv(env, () => runTaskCheck(workspace, 'C-9', hundredLines('C-9'), { ...settings, followUp: false }));
+  assert.deepEqual([run.record.status, run.usage, run.cancelled, run.cleanupFailure], ['checked', { tokens: TOKENS, costUsd: 0.06 }, undefined, undefined]);
+  const stem = run.record.sha256.slice(0, 16);
+  const dir = join(env.state, 'checks', 'app', 'C-9');
+  class FullDisk extends CheckStore {
+    override async write(): Promise<string> {
+      throw new Error('the disk is full');
+    }
+  }
+  await assert.rejects(commitCheck(new FullDisk(env.state), run, { model: 'fake-checker' }), /the disk is full/);
+  const cause = new Error('the checkout could not be removed');
+  await assert.rejects(commitCheck(new CheckStore(env.state), { ...run, cleanupFailure: { cause } }, { model: 'fake-checker' }), (error: unknown) => error === cause);
+  // No record was committed; one result for each, both with the session's measurements.
+  assert.deepEqual((await checkFiles(env, 'C-9', stem)).filter((name) => !name.includes('.result-')), []);
+  assert.deepEqual((await resultsIn(dir, stem)).map((result) => [result.status, result.reason, result.findings, result.metrics.tokens, result.metrics.cost_usd]).sort(), [
+    ['fail', 'cleanup failed', [], TOKENS, 0.06], ['fail', 'commit failed', [], TOKENS, 0.06],
+  ]);
+  // sf check-task interrupted once its session was launched: no signal, so its record is stored; its result says cancelled.
+  assert.equal(await commitCheck(new CheckStore(env.state), { ...run, cancelled: true }, { model: 'fake-checker' }), join(dir, `${stem}.json`));
+  assert.deepEqual((await checkFiles(env, 'C-9', stem)).filter((name) => !name.includes('.result-')), [`${stem}.json`, `${stem}.task.md`]);
+  assert.deepEqual((await resultsIn(dir, stem)).map((result) => [result.reason, result.findings.length, result.metrics.tokens]).sort(), [
+    ['cancelled', 0, TOKENS], ['cleanup failed', 0, TOKENS], ['commit failed', 0, TOKENS],
+  ]);
+  // The removal of the checkout: a failure after the check is returned with its run; the check's own error goes first.
+  const built = { record: run.record, usage: run.usage };
+  const removal = new Error('rm failed');
+  assert.deepEqual(await removedAfter(async () => built, async () => Promise.reject(removal)), { ...built, cleanupFailure: { cause: removal } });
+  assert.deepEqual(await removedAfter(async () => built, async () => undefined), built);
+  const own = new Error('the check broke');
+  await assert.rejects(removedAfter(async () => Promise.reject(own), async () => Promise.reject(removal)), (error: unknown) => error === own);
+});
+
+test('sf serve\'s shutdown waits for the check attempts under way: a cancelled automatic check\'s result is written before the wait ends; a manual check past the limit logs one gap line', async () => {
+  const { env, checks, settings, workspace } = await checksEnv('results-check-drain', 'C-10');
+  await writeTask(workspace, 'C-11', hundredLines('C-11'), store(env));
+  await reviewScript(env, [{ output: READY, usage: USAGE, costTotal: 0.05, holdAfterResult: 'held' }, { output: READY, startFile: 'manual-started', waitFile: 'manual-go' }]);
+  const { sha256 } = await checks.current('app', 'C-10');
+  const lines: string[] = [];
+  await asEnv(env, async () => {
+    const controller = new AbortController();
+    const { ended } = await checks.startAuto('app', 'C-10', controller.signal);
+    await until(() => exists(join(env.home, 'held')), 'the check to give its result');
+    // As AutoChecks.close() at shutdown, then the wait.
+    controller.abort();
+    await drainCheckAttempts(60_000, (line) => lines.push(line));
+    assert.deepEqual((await resultsIn(join(env.state, 'checks', 'app', 'C-10'), sha256.slice(0, 16))).map((result) => result.reason), ['cancelled']);
+    assert.equal(lines.length, 0);
+    assert.equal(await ended, undefined);
+    // A manual check has no cancel: still running when the wait ends, one gap line.
+    await checks.start('app', 'C-11');
+    await until(() => exists(join(env.home, 'manual-started')), 'the manual check to start');
+    await drainCheckAttempts(200, (line) => lines.push(line));
+    assert.deepEqual(lines, [resultGapLine({ workspace: 'app', ticket: 'C-11' }, 'task_check')]);
+    await writeFile(join(env.home, 'manual-go'), '');
+    await drainCheckAttempts(60_000, (line) => lines.push(line));
+    assert.equal(lines.length, 1);
+    await until(async () => !checks.isRunning('app', 'C-11'), 'the manual check to end');
+  });
+  assert.equal((await checks.store.records('app', 'C-11')).length, 1);
+  // A check still in its setup (its workspace being resolved) when the wait starts is waited for; a setup that fails leaves nothing to wait for.
+  await writeTask(workspace, 'C-12', hundredLines('C-12'), store(env));
+  await reviewScript(env, [{ output: READY, usage: USAGE, costTotal: 0.03 }]);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const gated = new TaskChecks({ ...settings, resolve: async () => gate.then(() => workspace) });
+  const failing = new TaskChecks({ ...settings, resolve: async () => Promise.reject(new Error('no such workspace')) });
+  await asEnv(env, async () => {
+    await assert.rejects(failing.start('app', 'C-12'), /no such workspace/);
+    await drainCheckAttempts(200, (line) => lines.push(line));
+    const started = gated.start('app', 'C-12');
+    let drained = false;
+    const drain = drainCheckAttempts(60_000, (line) => lines.push(line)).then(() => {
+      drained = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(drained, false);
+    release();
+    const { sha256: version } = await started;
+    await drain;
+    assert.deepEqual((await resultsIn(join(env.state, 'checks', 'app', 'C-12'), version.slice(0, 16))).map((result) => [result.status, result.metrics.cost_usd]), [['pass', 0.03]]);
+  });
+  assert.equal(lines.length, 1);
 });
 
 test('sf check-task twice on the same Task version: two results beside the one rewritten record; a checks directory that is a link stores the record without one', async () => {
@@ -360,7 +585,7 @@ test('sf check-task twice on the same Task version: two results beside the one r
   const repo = await newRepo(env, 'results-check-repo', false);
   await putTask(env, repo, 'C-1', 'Greet the reader');
   await putTask(env, repo, 'C-2', 'Greet the reader');
-  await reviewScript(env, [{ output: READY }, { output: READY }, { output: READY }]);
+  await reviewScript(env, [{ output: READY, usage: USAGE, costTotal: 0.09 }, { output: READY, modelUsage: MODEL_USAGE, costTotal: 0.1 }, { output: READY }]);
   for (let run = 0; run < 2; run += 1) {
     const checked = await runCli(env, ['check-task', 'app', 'C-1']);
     assert.equal(checked.code, 0, checked.stderr);
@@ -372,6 +597,9 @@ test('sf check-task twice on the same Task version: two results beside the one r
   const results = await resultsIn(dir, stem);
   assert.deepEqual(results.map((result) => [result.step, result.iteration, result.status, result.metrics.role]), [['task_check', null, 'pass', 'primary'], ['task_check', null, 'pass', 'primary']]);
   assert.notEqual(results[0]!.attempt, results[1]!.attempt);
+  // Each attempt's own measurements; the record keeps the SDK's cost, as before.
+  assert.deepEqual(results.map((result) => [result.metrics.tokens, result.metrics.cost_usd]), [[TOKENS, 0.09], [MODEL_TOKENS, 0.1]]);
+  assert.equal((JSON.parse(await readFile(join(dir, records[0]!), 'utf8')) as CheckRecord).cost_usd, 0.1);
   // A checks directory that is a link: the check is stored through it, its result is not, and sf check-task still succeeds.
   const real = join(env.state, 'checks-c2');
   await mkdir(real, { recursive: true });

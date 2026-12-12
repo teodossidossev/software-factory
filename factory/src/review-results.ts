@@ -42,6 +42,11 @@ export type ResultSeverity = (typeof RESULT_SEVERITIES)[number];
 // or advisory (the last review and the simplification pass, which decide nothing).
 export const RESULT_ROLES = ['only', 'joint', 'primary', 'supplemental', 'advisory'] as const;
 export type ResultRole = (typeof RESULT_ROLES)[number];
+// Why a Task check or a last review failed as an attempt, whatever its output: cancelled after its
+// session was launched, its classic record could not be committed (a Task check), or its checkout
+// could not be removed (a Task check).
+export const REVIEW_FAILURE_REASONS = ['cancelled', 'commit failed', 'cleanup failed'] as const;
+export type ReviewFailureReason = (typeof REVIEW_FAILURE_REASONS)[number];
 
 export interface ResultFinding {
   severity: ResultSeverity;
@@ -112,8 +117,10 @@ export interface ReviewResult {
   iteration: number | null;
   status: ResultStatus;
   // A command step's: why it did not pass (a timeout, a failure, why it could not run), and the
-  // classic record's own reason, kept as context; each scrubbed (safeReason). null for a pass and
-  // for the review steps.
+  // classic record's own reason, kept as context; each scrubbed (safeReason). A Task check's or a
+  // last review's failure of the attempt itself (REVIEW_FAILURE_REASONS: cancelled once launched,
+  // its record not committed, its checkout not cleaned up), a fixed text; classic_reason stays null.
+  // null for a pass and for every other review outcome.
   reason: string | null;
   classic_reason: string | null;
   // A pass taken over from an earlier run on the same tree: that run's iteration; else null.
@@ -312,10 +319,11 @@ export function verdictResult(step: 'claude_review' | 'codex_gate', iteration: n
 // A last review's session: pass with every comment as advice, whatever its kind; fail without an
 // output (an error, a timeout). The comments are those the classic last-review.json keeps
 // (lastReviewComments: the first MAX_COMMENTS, each text cut at MAX_COMMENT_CHARS). Each path is
-// the reviewer's as given ("./src/b.ts" stays so), or null when safePath withholds it.
-export function lastReviewResult(iteration: number, output: LastReviewOutput | undefined, source: string, metrics: ResultMetrics, scrub: Scrub, attempt: string): ReviewResult {
-  if (output === undefined) {
-    return result('last_review', iteration, 'fail', [], metrics, attempt);
+// the reviewer's as given ("./src/b.ts" stays so), or null when safePath withholds it. With reason
+// (a session cancelled once launched), fail with no findings and that reason, whatever its output.
+export function lastReviewResult(iteration: number, output: LastReviewOutput | undefined, source: string, metrics: ResultMetrics, scrub: Scrub, attempt: string, reason?: Extract<ReviewFailureReason, 'cancelled'>): ReviewResult {
+  if (output === undefined || reason !== undefined) {
+    return result('last_review', iteration, 'fail', [], metrics, attempt, { ...NONE_BEYOND, reason: reason ?? null });
   }
   const findings = lastReviewComments(output).comments.map((comment, index): ResultFinding => {
     const path = safePath(String(output.comments[index]!.path ?? ''), scrub);
@@ -354,8 +362,12 @@ function checkFinding(item: CheckFinding, source: string, scrub: Scrub): ResultF
 // A stored Task check by its effective verdict (recordVerdict of src/task-check.ts): ready is pass,
 // not_ready findings (a supplemental Codex not_ready included), failed fail (the primary check
 // failed; a failed Codex part leaves the primary verdict). The findings of both parts, each with its
-// checker; metrics.codex holds the Codex part's measurements when it ran.
-export function taskCheckResult(record: CheckRecord, verdict: CheckVerdict | 'failed', metrics: ResultMetrics, scrub: Scrub, attempt: string): ReviewResult {
+// checker; metrics.codex holds the Codex part's measurements when it ran. With reason (the attempt
+// itself failed: REVIEW_FAILURE_REASONS), fail with no findings and that reason, whatever the verdict.
+export function taskCheckResult(record: CheckRecord, verdict: CheckVerdict | 'failed', metrics: ResultMetrics, scrub: Scrub, attempt: string, reason?: ReviewFailureReason): ReviewResult {
+  if (reason !== undefined) {
+    return result('task_check', null, 'fail', [], metrics, attempt, { ...NONE_BEYOND, reason });
+  }
   const status: ResultStatus = verdict === 'ready' ? 'pass' : verdict === 'not_ready' ? 'findings' : 'fail';
   const findings = [
     ...(record.output?.findings ?? []).map((item) => checkFinding(item, 'claude', scrub)),

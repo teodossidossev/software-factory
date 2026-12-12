@@ -17,7 +17,7 @@ import type { GateTokens, Job, JobDir, JobStore, TaskPoints } from './jobs.js';
 import { SIMPLIFIER } from './ledger.js';
 import { REVIEWER } from './review.js';
 import { iterationResults, type StemmedResult, ticketCheckResults } from './review-result-store.js';
-import type { ReviewResult } from './review-results.js';
+import type { ResultTokens, ReviewResult } from './review-results.js';
 import { STATS_MAX_EVENTS_BYTES } from './stats.js';
 import { USER_ACTION_GAP_FILE } from './user-actions.js';
 
@@ -30,7 +30,9 @@ export type TokenRole = 'implementer' | 'claude_review' | 'simplify';
 // One attempt of a step and what it measured. usd: present for a Claude step, null when not
 // recorded (or its record could not be read); codex: present for the gate and a Task check that had
 // a Codex part, null when not recorded (or a Task check whose record could not be read, which may
-// have had one). started_at: null when the record has no start, could not be read, or stands for
+// have had one); claude: present for a Task check and a last review, the tokens its sidecar holds,
+// null when it holds none or the attempt has no sidecar that could be read (a classic record alone,
+// a scan gap). started_at: null when the record has no start, could not be read, or stands for
 // the sidecars of a directory that could not be listed. iteration:
 // the job's iteration it ran on; null for a Task check.
 export interface Attempt {
@@ -40,6 +42,7 @@ export interface Attempt {
   started_at: string | null;
   usd?: number | null;
   codex?: GateTokens | null;
+  claude?: ResultTokens | null;
 }
 
 // An Accept the records name: kind, the iteration, its time, and the findings it went without (a
@@ -124,47 +127,84 @@ export function attemptStart(attempt: string): string | null {
 // Whether two stored times name the same millisecond.
 export const sameTime = (a: string | null, b: string | null): boolean => a !== null && b !== null && Date.parse(a) === Date.parse(b);
 
+// The steps whose attempts carry Claude tokens from their sidecars (Attempt.claude).
+const CLAUDE_TOKEN_STEPS: readonly UsageStep[] = ['task_check', 'last_review'];
+const claudeKey = (step: UsageStep): Pick<Attempt, 'claude'> => (CLAUDE_TOKEN_STEPS.includes(step) ? { claude: null } : {});
+
 // The usage of an attempt whose record could not be read: unknown; a Task check's Codex part too,
 // since whether it had one cannot be known.
-const unknownUsage = (step: UsageStep): Pick<Attempt, 'usd' | 'codex'> => (step === 'codex_gate' ? { codex: null } : step === 'task_check' ? { usd: null, codex: null } : { usd: null });
+const unknownUsage = (step: UsageStep): Pick<Attempt, 'usd' | 'codex' | 'claude'> => ({
+  ...(step === 'codex_gate' ? { codex: null } : step === 'task_check' ? { usd: null, codex: null } : { usd: null }), ...claudeKey(step),
+});
 
-// The attempts of one step at one place (iteration; null for a Task check): each sidecar's, each
-// sidecar that could not be read (failed: its attempt id) as an attempt of unknown usage, then the
-// classic record's. The classic record is a copy of the attempt that started at its start: dropped
-// beside that attempt's sidecar, and the usage of that attempt when its sidecar could not be read. A
-// classic record without a start cannot be matched to any attempt, so it stays an attempt of its
-// own; so does a classic record that could not be read ('unreadable'), of unknown usage and start:
-// it may copy an attempt whose sidecar was never written. unscanned: the place's sidecars could not
-// be listed, so one more attempt of unknown usage and start stands for those not seen. usage maps a
-// sidecar's metrics.
-function mergeAttempts(step: UsageStep, iteration: number | null, classic: Pick<Attempt, 'started_at' | 'usd' | 'codex'> | 'unreadable' | undefined, sidecars: readonly ReviewResult[], failed: readonly string[], usage: (result: ReviewResult) => Pick<Attempt, 'usd' | 'codex'>, unscanned = false): Attempt[] {
+// What an attempt measured: its Claude USD, its Codex tokens and its Claude tokens (each key present
+// only for a step that carries it).
+type Usage = Pick<Attempt, 'usd' | 'codex' | 'claude'>;
+
+// An attempt's Claude USD as known, else null. A USD below zero is unknown, and so is a USD of 0
+// unless the attempt's own Claude tokens are known (not all zero): a sidecar's zero cost then is a
+// measured one; meta.json, the classic records and the sidecars of the other steps hold no tokens
+// beside their cost, so their zero may be a zero cost with zero tokens, and a run that did its work
+// cost something.
+export function usdOf(attempt: Pick<Attempt, 'usd' | 'claude'>): number | null {
+  const { usd, claude } = attempt;
+  const tokens = claude !== null && claude !== undefined && claude.input + claude.cached_input + claude.output > 0;
+  return typeof usd === 'number' && (usd > 0 || (usd === 0 && tokens)) ? usd : null;
+}
+
+// The attempts of one step at one place (a job directory's iteration; a Task check's stem, iteration
+// null): each attempt id once, its sidecar's usage, or unknown usage when its sidecar could not be
+// read (failed: its attempt id), then the classic record's. The classic record is a copy of the
+// attempt of the same step and place that started in the same millisecond: with exactly one such
+// attempt, it adds no attempt of its own, and its USD, when known (above zero), stands for that
+// attempt's when its sidecar's is unknown (usdOf); a sidecar that could not be read takes the classic usage
+// whole (its Claude tokens stay unknown). With more than one, which it copies is not known: it adds
+// neither an attempt nor a USD. A classic record that matches none (a start no sidecar shares, or
+// none) is an attempt of its own, its Claude tokens unknown; so is a classic record that could not
+// be read ('unreadable'), of unknown usage and start: it may copy an attempt whose sidecar was never
+// written. unscanned: the place's sidecars could not be listed, so one more attempt of unknown usage
+// and start stands for those not seen. usage maps a sidecar's metrics.
+function mergeAttempts(step: UsageStep, iteration: number | null, classic: Pick<Attempt, 'started_at' | 'usd' | 'codex'> | 'unreadable' | undefined, sidecars: readonly ReviewResult[], failed: readonly string[], usage: (result: ReviewResult) => Usage, unscanned = false): Attempt[] {
   const unknown = (source: Attempt['source'], started_at: string | null): Attempt => ({ step, source, iteration, started_at, ...unknownUsage(step) });
-  const attempts: Attempt[] = [
-    ...sidecars.map((result): Attempt => ({ step, source: 'sidecar', iteration, started_at: attemptStart(result.attempt), ...usage(result) })),
-    ...failed.map((attempt) => unknown('sidecar', attemptStart(attempt))),
-    ...(unscanned ? [unknown('sidecar', null)] : []),
-  ];
+  const seen = new Set<string>();
+  const once = (attempt: string): boolean => {
+    const fresh = !seen.has(attempt);
+    seen.add(attempt);
+    return fresh;
+  };
+  const read = new Set<Attempt>();
+  const attempts: Attempt[] = [];
+  for (const result of sidecars.filter((entry) => once(entry.attempt))) {
+    const own: Attempt = { step, source: 'sidecar', iteration, started_at: attemptStart(result.attempt), ...usage(result) };
+    read.add(own);
+    attempts.push(own);
+  }
+  attempts.push(...failed.filter(once).map((attempt) => unknown('sidecar', attemptStart(attempt))), ...(unscanned ? [unknown('sidecar', null)] : []));
   if (classic === 'unreadable') {
     return [...attempts, unknown('classic', null)];
   }
   if (classic === undefined) {
     return attempts;
   }
-  const own: Attempt = { step, source: 'classic', iteration, ...classic };
-  const index = classic.started_at === null ? -1 : attempts.findIndex((attempt) => sameTime(attempt.started_at, classic.started_at));
-  if (index < sidecars.length && index >= 0) {
-    return attempts;
-  }
-  if (index >= 0) {
-    attempts[index] = own;
-  } else {
+  const own: Attempt = { step, source: 'classic', iteration, ...classic, ...claudeKey(step) };
+  const matches = classic.started_at === null ? [] : attempts.flatMap((attempt, index) => (sameTime(attempt.started_at, classic.started_at) ? [index] : []));
+  if (matches.length === 0) {
     attempts.push(own);
+  } else if (matches.length === 1) {
+    const index = matches[0]!;
+    const match = attempts[index]!;
+    const usd = typeof classic.usd === 'number' && classic.usd > 0 ? classic.usd : undefined;
+    if (!read.has(match)) {
+      attempts[index] = own;
+    } else if ('usd' in match && usdOf(match) === null && usd !== undefined) {
+      attempts[index] = { ...match, usd };
+    }
   }
   return attempts;
 }
 
-// The Claude USD of a sidecar.
-const sidecarUsd = (result: ReviewResult): Pick<Attempt, 'usd'> => ({ usd: result.metrics.cost_usd });
+// The Claude usage of a Claude step's sidecar: its USD, and for a step that carries them its Claude tokens.
+const sidecarClaude = (step: UsageStep, result: ReviewResult): Usage => ({ usd: result.metrics.cost_usd, ...(CLAUDE_TOKEN_STEPS.includes(step) ? { claude: result.metrics.tokens } : {}) });
 
 // The tokens of an SDK result message (input with the cache reads and writes, and output), or
 // undefined when it is not one.
@@ -404,7 +444,7 @@ export class GoalsRecords {
         const record = classics[stem];
         const gate = step === 'codex_gate';
         const classic = isObject(record) ? { started_at: timeOf(record.started_at), ...(gate ? { codex: tokensOf(record.tokens) } : { usd: costOf(record.cost_usd) }) } : record;
-        attempts.push(...mergeAttempts(step, number, classic, of(stem), failedOf(stem), (result) => (gate ? { codex: result.metrics.tokens } : sidecarUsd(result)), sidecars.unlisted));
+        attempts.push(...mergeAttempts(step, number, classic, of(stem), failedOf(stem), (result) => (gate ? { codex: result.metrics.tokens } : sidecarClaude(step, result)), sidecars.unlisted));
       }
       const simplify = classics.simplify;
       const skipped = isObject(simplify) ? timeOf(simplify.skipped_at) : null;
@@ -445,9 +485,9 @@ export class GoalsRecords {
   }
 
   // The Task check attempts of a ticket: each stored check record and each sidecar of its
-  // stem, merged as an iteration's are (mergeAttempts); usd the Claude check's, codex present when
-  // the attempt had a Codex part (a record that could not be read: both unknown, since it may have
-  // had one). Records and sidecars that cannot be read count in unreadable; so does, once, a checks
+  // stem, merged as an iteration's are (mergeAttempts); usd and claude the Claude check's, codex
+  // present when the attempt had a Codex part (a record that could not be read: all three unknown,
+  // since it may have had one). Records and sidecars that cannot be read count in unreadable; so does, once, a checks
   // directory that cannot be listed or is not one of its own (a symbolic link), which adds one
   // attempt of unknown usage for the checks it hides.
   async checks(workspace: string, ticket: string): Promise<{ attempts: Attempt[]; unreadable: number }> {
@@ -492,7 +532,7 @@ export class GoalsRecords {
     for (const stem of [...stems].sort()) {
       const own = sidecars.results.filter((entry) => entry.stem === stem).map((entry) => entry.result);
       const failed = sidecars.failed.filter((entry) => entry.stem === stem).map((entry) => entry.attempt);
-      attempts.push(...mergeAttempts('task_check', null, classics.get(stem), own, failed, (result) => ({ usd: result.metrics.cost_usd, ...(result.metrics.codex !== undefined ? { codex: result.metrics.codex.tokens } : {}) })));
+      attempts.push(...mergeAttempts('task_check', null, classics.get(stem), own, failed, (result) => ({ ...sidecarClaude('task_check', result), ...(result.metrics.codex !== undefined ? { codex: result.metrics.codex.tokens } : {}) })));
     }
     return { attempts, unreadable };
   }

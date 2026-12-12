@@ -37,8 +37,9 @@ import { runStructuredSession, SEVERITIES, SEVERITY_DEFINITIONS, type Severity }
 import { collectRules } from './rules-docs.js';
 import { matchesGlob, scopeOf } from './rules.js';
 import { pathDenials, prepareTaskChecksDir, TASK_CHECK_DIR_UNSAFE } from './sandbox-denials.js';
-import { type CheckRunSettings, recordCheckResult } from './review-result-store.js';
+import type { ClaudeAttemptUsage } from './claude-usage.js';
 import { roleSkillBlocks, type SkillNames } from './skills.js';
+import { checkAttempt, commitCheck, removedAfter } from './task-check-attempt.js';
 import { sliceFindings } from './slices.js';
 import { checkDeniedRules, cutOutsideLinks, guardHooks } from './task-check-guard.js';
 import { type CodexCheck, codexCheckDue, codexCheckLines, type CodexCheckSettings, runCodexCheck } from './task-check-codex.js';
@@ -240,10 +241,15 @@ export interface CheckRecord extends SkillNames {
 
 export type CheckMode = 'full' | 'follow_up';
 
-// One check's record and the Task text it checked (runTaskCheck), stored together (CheckStore.write).
+// One check's record and the Task text it checked (runTaskCheck), stored together (CheckStore.write);
+// what its Claude session measured (absent: never launched); cancelled: its signal had aborted by its
+// end; cleanupFailure: its checkout could not be removed once the record was built (commitCheck).
 export interface CheckRun {
   record: CheckRecord;
   task: string;
+  usage?: ClaudeAttemptUsage | null;
+  cancelled?: true;
+  cleanupFailure?: { cause: unknown };
 }
 
 // <state>/checks/<ws>/<ticket>/<sha256, first 16 hex>.json, and the checked Task text beside it in
@@ -392,15 +398,8 @@ async function readRecord(path: string): Promise<CheckRecord | undefined> {
 export const recordVerdict = (record: CheckRecord): CheckVerdict | 'failed' =>
   record.status === 'failed' || record.output === null ? 'failed' : record.codex?.output?.verdict === 'not_ready' ? 'not_ready' : record.output.verdict;
 
-// The commit of a check that ended (sf check-task, sf serve's manual and automatic checks): its record and Task text (write, the path returned; with signal, writeUnless:
-// nothing, undefined, when a cancel came first), then its unified result (src/review-result-store.ts; never throws) with settings, the review's model and effort.
-export async function commitCheck(store: CheckStore, run: CheckRun, settings: CheckRunSettings, signal?: AbortSignal): Promise<string | undefined> {
-  const path = signal === undefined ? await store.write(run.record, run.task) : await store.writeUnless(run.record, signal, run.task);
-  if (path !== undefined) {
-    await recordCheckResult(dirname(store.root), path, run.record, recordVerdict(run.record), settings);
-  }
-  return path;
-}
+// The commit of a check that ended, with its unified result, and sf serve's attempts under way (src/task-check-attempt.ts).
+export { commitCheck, drainCheckAttempts } from './task-check-attempt.js';
 
 // How a stored check ran, from its mode as read: follow_up, or full for none or any other value.
 export const recordMode = (mode: unknown): CheckMode => (mode === 'follow_up' ? 'follow_up' : 'full');
@@ -623,9 +622,10 @@ export async function followUpPlan(store: CheckStore, workspace: Workspace, tick
 }
 
 // Runs one check of the given Task text in its own worktree of the work checkout at the Task's
-// base, and returns its record with the text it checked. Never throws: a checkout that cannot be
-// made or a failed session is a failed record, its error redacted like a failed review's. The
-// worktree is removed afterwards.
+// base, and returns its record with the text it checked, its session's usage (CheckRun) and whether
+// options.signal had aborted by its end (every way out, the checkout's removal included). A checkout that cannot be made or a failed
+// session is a failed record, its error redacted like a failed review's. The worktree is removed afterwards (removedAfter): a removal
+// that fails once the record is built is returned as cleanupFailure; an error of the check itself is thrown, a removal failing beside it only logged.
 //
 // With options.followUp, the check is a follow-up when followUpPlan says so: its prompt is the full
 // prompt with the previous findings and the Task file's diff (checkPrompt), its schema
@@ -633,10 +633,10 @@ export async function followUpPlan(store: CheckStore, workspace: Workspace, tick
 // tools, model, turns and hooks are a full check's. The Codex check always gets the full prompt and
 // CHECK_SCHEMA.
 export async function runTaskCheck(workspace: Workspace, ticket: string, task: string, options: CheckOptions): Promise<CheckRun> {
-  return { record: await checkRecordOf(workspace, ticket, task, options), task };
+  return { ...(await checkRecordOf(workspace, ticket, task, options)), ...(options.signal?.aborted === true ? { cancelled: true as const } : {}), task };
 }
 
-async function checkRecordOf(workspace: Workspace, ticket: string, task: string, options: CheckOptions): Promise<CheckRecord> {
+async function checkRecordOf(workspace: Workspace, ticket: string, task: string, options: CheckOptions): Promise<Omit<CheckRun, 'task'>> {
   const startedAt = new Date().toISOString();
   // The chain of Tasks it builds on, read once from the Task files (never throws).
   const chain = await buildsOnChain(workspace, ticket, task);
@@ -652,10 +652,10 @@ async function checkRecordOf(workspace: Workspace, ticket: string, task: string,
     images = references.length === 0 ? [] : await resolveImages(imagesDir(workspace, ticket), ticket, references);
   } catch (error) {
     const message = error instanceof FactoryError ? error.message : 'The Task file\'s images could not be read.';
-    return {
+    return { record: {
       workspace: workspace.name, ticket, sha256: taskCheckSha256(task, await imageHashes(imagesDir(workspace, ticket), references), chainLines(chain)), ...reading, commit: null, status: 'failed', output: null,
       error: message, model: options.model ?? null, cost_usd: null, started_at: startedAt, ended_at: new Date().toISOString(), mode: 'full',
-    };
+    } };
   }
   const lines = chainLines(chain);
   // A check that fails before its follow-up was decided is full.
@@ -666,12 +666,13 @@ async function checkRecordOf(workspace: Workspace, ticket: string, task: string,
   } catch (error) {
     const unsafe = error instanceof FactoryError && error.code === TASK_CHECK_DIR_UNSAFE ? `${TASK_CHECK_DIR_UNSAFE}: ` : '';
     const message = `${unsafe}The check could not prepare its checkout: ${error instanceof Error ? error.message : String(error)}`;
-    return {
+    return { record: {
       ...fullRecord, commit: null, status: 'failed', output: null, error: new Redactor({ cwd: workspace.workCheckout }).failure(message.slice(0, 1000)),
       model: options.model ?? null, cost_usd: null, started_at: startedAt, ended_at: new Date().toISOString(),
-    };
+    } };
   }
-  try {
+  // The check in its checkout, run below: its usage is taken before the checkout is removed.
+  const inCheckout = async (): Promise<Omit<CheckRun, 'task'>> => {
     const cwd = checkout.root;
     // A follow-up of the previous check (followUpPlan), when allowed and due; else full.
     const plan = options.followUp === true ? await followUpPlan(new CheckStore(options.stateDir), workspace, ticket, task, lines, checkout.commit) : undefined;
@@ -685,9 +686,9 @@ async function checkRecordOf(workspace: Workspace, ticket: string, task: string,
     const refs: ImageRef[] = images.map(({ name, alt, type }) => ({ ticket, name, alt, type, path: join(imageDir, name) }));
     const redactor = new Redactor({ cwd });
     // A failed record of the check, with its error, before its session ran.
-    const failed = (error: string): CheckRecord => ({
+    const failed = (error: string): Omit<CheckRun, 'task'> => ({ record: {
       ...record, commit: checkout.commit, status: 'failed', output: null, error, model: options.model ?? null, cost_usd: null, started_at: startedAt, ended_at: new Date().toISOString(),
-    });
+    } });
     // The Task files of the chain not merged yet, for the prompt; a chain that cannot be used fails
     // the check before any session (its message holds ticket keys only). None at a prepared commit.
     const sent = prepared === undefined ? await checkChain(options.stateDir, workspace, ticket, chain) : { chain: [], record: [] };
@@ -749,14 +750,14 @@ async function checkRecordOf(workspace: Workspace, ticket: string, task: string,
     const part = await codex;
     const codexKey = part === undefined ? {} : { codex: part.output === null ? part : { ...part, output: settleCheck(task, part.output, maxFiles) } };
     const base = { ...record, ...(sent.record.length > 0 ? { builds_on: sent.record } : {}), ...skills.names, commit: checkout.commit, model: outcome.model ?? options.model ?? null, started_at: startedAt, ended_at: outcome.endedAt, ...codexKey };
+    const measured = outcome.usage === undefined ? {} : { usage: outcome.usage };
     if (!outcome.ok) {
-      return { ...base, status: 'failed', output: null, error: redactor.failure(outcome.message), cost_usd: null };
+      return { ...measured, record: { ...base, status: 'failed', output: null, error: redactor.failure(outcome.message), cost_usd: null } };
     }
     const previous = plan !== undefined && 'previous' in outcome.output ? { previous: outcome.output.previous } : {};
-    return { ...base, ...previous, status: 'checked', output: settleCheck(task, outcome.output, maxFiles, plan?.findings), error: null, cost_usd: outcome.costUsd };
-  } finally {
-    await checkout.remove();
-  }
+    return { ...measured, record: { ...base, ...previous, status: 'checked', output: settleCheck(task, outcome.output, maxFiles, plan?.findings), error: null, cost_usd: outcome.costUsd } };
+  };
+  return removedAfter(inCheckout, () => checkout.remove());
 }
 
 // The current Task file of a ticket and its check sha256 (taskCheckSha256); the archived copy, with
@@ -881,9 +882,10 @@ export class TaskChecks {
     if (this.#running.has(key)) {
       throw new FactoryError('check_running', `A Task check of ${key} is already running.`);
     }
-    // Reserved before the first await, so a second start meanwhile is check_running; released when
-    // the setup fails or the check has ended.
+    // Reserved before the first await, so a second start meanwhile is check_running, and tracked for sf serve's shutdown (checkAttempt);
+    // released when the setup fails or the check has ended (tracked: once its result is written).
     this.#running.add(key);
+    const tracked = checkAttempt({ workspace: name, ticket });
     if (signal === undefined) {
       for (const observer of this.#observers) {
         observer.manualStart?.(name, ticket);
@@ -896,11 +898,12 @@ export class TaskChecks {
       task = await readTask(workspace, ticket);
       refuseDraft(ticket, task);
     } catch (error) {
+      void tracked();
       this.#end(key, name, ticket, undefined);
       throw error;
     }
     // A manual check is always full; an automatic one may be a follow-up when the setting allows it.
-    const ended = runTaskCheck(workspace, ticket, task, { ...this.#options, followUp: this.#options.followUp === true && signal !== undefined, ...(signal !== undefined ? { signal } : {}) })
+    const ended = tracked(runTaskCheck(workspace, ticket, task, { ...this.#options, followUp: this.#options.followUp === true && signal !== undefined, ...(signal !== undefined ? { signal } : {}) })
       // An automatic check is stored only when no cancel came before the commit (commitCheck).
       .then(async (run) => ((await commitCheck(this.store, run, this.#options, signal)) === undefined ? undefined : run.record))
       .catch((error: unknown) => {
@@ -910,7 +913,7 @@ export class TaskChecks {
       .then((record) => {
         this.#end(key, name, ticket, { record, auto: signal !== undefined });
         return record;
-      });
+      }));
     return { started: true, sha256: await currentCheckSha256(workspace, ticket, task), ended };
   }
 

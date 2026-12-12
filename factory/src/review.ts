@@ -8,6 +8,7 @@ import { dirname, join, resolve } from 'node:path';
 import type { McpServerConfig, Options, SandboxSettings, SDKMessage, SDKResultMessage, SettingSource } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod/v4';
 import { type ImageRef, promptInput } from './attachments.js';
+import { type ClaudeAttemptUsage, claudeUsage } from './claude-usage.js';
 import type { ReviewEffort } from './config.js';
 import { type DecisionDocs, reviewDecisionLines } from './decisions.js';
 import { type ClaudeTmp, makeSessionTmp, removeSessionTmp } from './host-tmp.js';
@@ -439,10 +440,13 @@ export interface StructuredSession<T> {
   hooks?: Options['hooks'];
 }
 
-// model: what the session's init message names, or null when it named none.
+// model: what the session's init message names, or null when it named none. costUsd: the result's
+// total_cost_usd as the SDK reported it. usage: what the session's last result message measured
+// (claudeUsage); absent when the SDK's query() was never called, null when it was but measured
+// nothing usable (no result, or one with neither tokens nor USD known).
 export type StructuredOutcome<T> =
-  | { ok: true; output: T; costUsd: number | null; model: string | null; startedAt: string; endedAt: string }
-  | { ok: false; message: string; model: string | null; startedAt: string; endedAt: string };
+  | { ok: true; output: T; costUsd: number | null; usage?: ClaudeAttemptUsage | null; model: string | null; startedAt: string; endedAt: string }
+  | { ok: false; message: string; usage?: ClaudeAttemptUsage | null; model: string | null; startedAt: string; endedAt: string };
 
 // Runs one read-only session in a temporary folder of its own (makeSessionTmp, its
 // CLAUDE_CODE_TMPDIR), made at its start and removed at its end, whatever the end; the path
@@ -470,10 +474,14 @@ export async function runStructuredSession<T>(prompt: string, options: ReviewOpt
 }
 
 // One read-only session with its options built (runStructuredSession): its outcome, never thrown.
+// A session whose signal aborted before query() is called fails without calling it. Each result
+// message's usage is taken before anything else reads it; the last one's stays when the stream then
+// throws or is aborted.
 async function runSession<T>(prompt: string, options: ReviewOptions, session: StructuredSession<T>, startedAt: string): Promise<StructuredOutcome<T>> {
   const { noun } = session;
   let model: string | null = null;
-  const failed = (message: string): StructuredOutcome<T> => ({ ok: false, message: message.slice(0, 1000), model, startedAt, endedAt: new Date().toISOString() });
+  let usage: ClaudeAttemptUsage | null | undefined;
+  const failed = (message: string): StructuredOutcome<T> => ({ ok: false, message: message.slice(0, 1000), ...(usage === undefined ? {} : { usage }), model, startedAt, endedAt: new Date().toISOString() });
   const abortController = new AbortController();
   const onAbort = (): void => abortController.abort();
   options.signal.addEventListener('abort', onAbort, { once: true });
@@ -483,8 +491,16 @@ async function runSession<T>(prompt: string, options: ReviewOptions, session: St
     // Claude's query(), loaded by the first session (later ones reuse it); a failed load fails this one.
     const { query } = await import('@anthropic-ai/claude-agent-sdk');
     input = await promptInput(prompt, options.images);
+    if (options.signal.aborted) {
+      return failed(`The ${noun} was cancelled before it started.`);
+    }
+    usage = null;
     const messages = query({ prompt: input.prompt, options: readOnlySessionOptions(options, abortController, session.schema, session.deny, session.hooks) });
     for await (const message of messages) {
+      if (message.type === 'result') {
+        const measured = claudeUsage(message);
+        usage = measured.tokens === null && measured.costUsd === null ? null : measured;
+      }
       await options.onMessage?.(message).catch((error: unknown) => console.error(error));
       if (message.type === 'system' && message.subtype === 'init' && typeof message.model === 'string' && message.model !== '') {
         model = message.model;
@@ -516,7 +532,7 @@ async function runSession<T>(prompt: string, options: ReviewOptions, session: St
   if (!parsed.success) {
     return failed(`The ${noun} returned an invalid ${session.outputNoun}: ${issues(parsed.error)}`);
   }
-  return { ok: true, output: parsed.data, costUsd: result.total_cost_usd ?? null, model, startedAt, endedAt: new Date().toISOString() };
+  return { ok: true, output: parsed.data, costUsd: result.total_cost_usd ?? null, usage: usage ?? null, model, startedAt, endedAt: new Date().toISOString() };
 }
 
 // Runs one review session; never throws but its path denials' error (runStructuredSession). A fix

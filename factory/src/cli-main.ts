@@ -67,7 +67,7 @@ import {
   fetchText, forgeTargets, freeSpace, type HealthDeps, healthExitCode, healthLines, httpAnswers, type QueueFacts, runChecks, runCheckCommand,
 } from './health.js';
 import { liveOwner } from './pid-lock.js';
-import { type CheckRecord, CheckStore, checkLines, checkSettings, commitCheck, recordVerdict, refuseDraft, runTaskCheck, TaskChecks } from './task-check.js';
+import { type CheckRecord, CheckStore, checkLines, checkSettings, commitCheck, drainCheckAttempts, recordVerdict, refuseDraft, runTaskCheck, TaskChecks } from './task-check.js';
 import { AutoChecks, planCheck } from './task-check-auto.js';
 import { TicketHistory } from './ticket-history.js';
 import { parseFrontMatter, readTask, TASK_DIR, TICKET_DESCRIPTION, TICKET_PATTERN } from './task-file.js';
@@ -444,7 +444,7 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
     findingsRefresh?.close();
     // The waits of sf coordinator wait-request end first: their open connections would hold the socket's close.
     endRequestWaits();
-    Promise.all([server.close(), socket.close(), dashboard?.close(), tunnel?.stop()]).then(
+    Promise.all([server.close(), socket.close(), dashboard?.close(), tunnel?.stop(), drainCheckAttempts()]).then(
       () => process.exit(0),
       (error: unknown) => {
         console.error(error);
@@ -731,13 +731,13 @@ async function checkTask(args: string[]): Promise<void> {
   process.once('SIGINT', () => abort.abort());
   console.error(`Checking ${TASK_DIR}/${ticket}.md of ${name}: a read-only Claude session reads it and the repository; this takes a few minutes.`);
   // A manual check: always full, never a follow-up.
-  const { record, task: checked } = await runTaskCheck(workspace, ticket, task, { ...checkSettings(config, configDir()), followUp: false, signal: abort.signal });
-  const path = await commitCheck(new CheckStore(config.stateDir), { record, task: checked }, { model: config.reviewModel, effort: config.reviewEffort });
-  console.log([...checkLines(record), '', `stored: ${path}`].join('\n'));
+  const run = await runTaskCheck(workspace, ticket, task, { ...checkSettings(config, configDir()), followUp: false, signal: abort.signal });
+  const path = await commitCheck(new CheckStore(config.stateDir), run, { model: config.reviewModel, effort: config.reviewEffort });
+  console.log([...checkLines(run.record), '', `stored: ${path}`].join('\n'));
   // The check's worktree shared the checkout's Git directory: the config lock its sandbox left
   // goes as after a check of sf serve's, unless a job of the workspace runs.
   await new Execution(config, (workspaceName) => resolveWorkspace(workspaceName), undefined, undefined, executionOptions(config, testHooks())).afterTaskCheck(name, ticket);
-  if (record.status === 'failed') {
+  if (run.record.status === 'failed') {
     process.exitCode = 1;
   }
 }

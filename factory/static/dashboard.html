@@ -23,6 +23,7 @@
   <script src="ticket-page.js" defer></script>
   <script src="planner.js" defer></script>
   <script src="reports.js" defer></script>
+  <script src="goals.js" defer></script>
   <script src="worklog.js" defer></script>
   <script src="worklog-day.js" defer></script>
   <script src="mr-row.js" defer></script>
@@ -51,6 +52,7 @@
         <!-- Shown only while the daily worklog is on (worklog.js), with its open days. -->
         <button id="open-worklog" type="button" class="tab" hidden>Worklog <span id="worklog-count" class="count"></span></button>
         <button id="open-stats" type="button" class="tab">Stats</button>
+        <button id="open-goals" type="button" class="tab">Goals</button>
         <button id="open-merge-requests" type="button" class="tab">Merge requests</button>
         <button id="open-archived" type="button" class="tab">Archived <span id="archived-count" class="count"></span></button>
         <button id="open-workspaces" type="button" class="tab">Workspaces</button>
@@ -64,6 +66,7 @@
         <option value="digest">Digest</option>
         <option value="worklog" id="page-worklog" hidden disabled>Worklog</option>
         <option value="stats">Stats</option>
+        <option value="goals">Goals</option>
         <option value="merge-requests">Merge requests</option>
         <option value="archived" id="page-archived">Archived</option>
         <option value="workspaces">Workspaces</option>
@@ -175,6 +178,9 @@
 
   <!-- The Stats page: what the reviews found, the spend and load, and the warnings. -->
   <section id="stats" hidden aria-label="Stats"></section>
+
+  <!-- The Goals page: the delivered Tasks by week, per point, with the user's actions (goals.js). -->
+  <section id="goals" hidden aria-label="Goals"></section>
 
   <!-- The Skills page: each agent role's skills, switched by a click (skills.js). -->
   <section id="skills" hidden aria-label="Skills"></section>

@@ -1,0 +1,583 @@
+// The Goals page's numbers (src/goals.ts, src/goals-records.ts) over temporary state directories in
+// Europe/Sofia with a fixed now (Thursday 2026-11-12, the week of Monday 2026-11-09): the Tasks by
+// the week of their first landing (a Sunday-night and a Monday-morning landing), the per-point
+// ratios with their points, coverage, partial sums, unknown measurements and unpointed Tasks, the
+// first write and first ready, archived runs of a Task through its landing with the landing job's
+// frozen points, duplicate landing marks, the facts of a job after the landing left out, the classic
+// records beside their attempt sidecars (an undated or unreadable classic record and an unreadable
+// sidecar kept as unknown), results and checks directories that cannot be listed, all-zero and missing usage, Claude tokens per turn and attempt, the Task checks of the
+// ticket through its landing, the user's actions (Say and Settle from user_action events, a legacy
+// job's decisions and ledger settlements, a legacy job's counts partial and so a job's with an
+// action not recorded or a malformed event-log line, Accepts once, quick fixes), confirmed merges without a landing time,
+// unreadable records and the workspace filter; and the user_action events themselves: their helper
+// (its gap file) and the runner's Say, Resume with a message and Settle.
+import assert from 'node:assert/strict';
+import { appendFile, mkdir, readFile, rename, symlink, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { mock, test } from 'node:test';
+import { acceptsOf, claudeTokensOf, Goals, type GoalsPayload, type GoalsTicket, mondayOf, userActionsOf } from '../src/goals.js';
+import { type EventRecord, type GateTokens, type Job, JobStore } from '../src/jobs.js';
+import type { LedgerEntry } from '../src/ledger.js';
+import type { ReviewResult, ResultStep } from '../src/review-results.js';
+import { writeResult } from '../src/review-result-store.js';
+import { TicketHistory } from '../src/ticket-history.js';
+import { recordSay, recordSettle, USER_ACTION_GAP_FILE, userActionGapLine, userActionUnmarkedLine } from '../src/user-actions.js';
+import { call, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, stop, turnsStarted, waitFor } from './support/harness.js';
+import { LONG } from './support/pause.js';
+
+process.env.TZ = 'Europe/Sofia';
+const NOW = new Date('2026-11-12T10:00:00.000Z');
+// A time of a local day (Sofia is UTC+2 in November).
+const on = (day: string, time = '12:00'): string => new Date(`${day}T${time}:00+02:00`).toISOString();
+const NO_TOKENS: GateTokens = { input: 0, cached_input: 0, output: 0 };
+
+function job(workspace: string, ticket: string, extra: Partial<Job> = {}): Job {
+  return {
+    workspace, ticket, branch: `${ticket}-x`, base: 'main', continues: null, builds_on: null, builds_on_commit: null, base_commit: null, target_commit: null, worktree: null, prepared_commit: null,
+    mr_attempts: 0, mr_conflict_turn: false, state: 'pushed', iteration: 0, fixes: 0, gate_fixes: 0, gate_tokens: 0, session_id: null,
+    created_at: on('2026-11-02', '09:00'), updated_at: on('2026-11-06'), mr: null, ...extra,
+  } as Job;
+}
+
+// A job directory of its own name (an archived one: <ticket>.<stamp>) with one iteration per cost.
+async function makeJob(jobs: JobStore, workspace: string, name: string, record: Job, costs: Array<number | null> = []): Promise<void> {
+  const dir = join(jobs.root, workspace, name);
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, 'job.json'), JSON.stringify({ ...record, iteration: costs.length }));
+  for (const [index, cost] of costs.entries()) {
+    await jobs.writeIteration(workspace, name, {
+      report: 'Report.', patch: Buffer.from(''),
+      meta: { iteration: index + 1, started_at: record.created_at, ended_at: record.created_at, denials: [], changed_files: [], patch_truncated: false, submodule_changed: [], cost_usd: cost, cost_usd_total: null, duration_ms: null },
+    });
+  }
+}
+
+const event = (jobs: JobStore, workspace: string, name: string, ts: string, record: Record<string, unknown>, iteration = 1): Promise<void> =>
+  jobs.appendEvent(workspace, name, { ts, iteration, ...record } as EventRecord);
+const state = (to: string): Record<string, unknown> => ({ state: { from: 'awaiting_review', to } });
+const merged = { type: 'merge_request', action: 'merged', host: 'github', number: 7, url: 'https://x/7', mr_state: 'merged' };
+const onTarget = { type: 'merged_on_target', commit: null, target: 'main', how: 'base' };
+const result = (input: number, output: number): Record<string, unknown> => ({ message: { type: 'result', usage: { input_tokens: input, cache_read_input_tokens: 10, cache_creation_input_tokens: 5, output_tokens: output } } });
+
+async function history(state: string, workspace: string, ticket: string, rows: Array<[string, string]>): Promise<void> {
+  const path = new TicketHistory(state).path(workspace, ticket);
+  await mkdir(join(path, '..'), { recursive: true });
+  await writeFile(path, rows.map(([kind, ts]) => JSON.stringify({ ts, kind, by: 'you', sha256: 'a'.repeat(64) })).join('\n') + '\n');
+}
+
+// An attempt sidecar beside classic, started at startedAt.
+function sidecar(classic: string, step: ResultStep, iteration: number | null, startedAt: string, metrics: { cost?: number | null; tokens?: GateTokens | null; codex?: GateTokens | null }): Promise<string> {
+  const base = { seconds: null, model: null, model_version: null, effort: null };
+  return writeResult(classic, startedAt, (attempt): ReviewResult => ({
+    schema_version: 1, step, attempt, iteration, status: 'pass', reason: null, classic_reason: null, reused_from: null, findings: [], omissions: [], evidence: [],
+    metrics: { ...base, cost_usd: metrics.cost ?? null, tokens: metrics.tokens ?? null, role: 'only', ...(metrics.codex === undefined ? {} : { codex: { ...base, cost_usd: null, tokens: metrics.codex, role: 'supplemental' } }) },
+  }));
+}
+
+function entry(id: string, reviewer: string, settled: LedgerEntry['settled']): LedgerEntry {
+  return { id, iteration: 1, reviewer, severity: 'major', path: 'a.ts', problem: 'P.', expected: 'E.', status: settled === null ? 'open' : 'accepted_risk', response: '', evidence: '', reopened: 0, asked: 1, caused_by: '', dispute: null, settled };
+}
+
+const ticketOf = (payload: GoalsPayload, key: string): GoalsTicket => payload.weeks.flatMap((week) => week.tickets).find((ticket) => `${ticket.workspace}/${ticket.ticket}` === key)!;
+
+test('mondayOf: a Sunday night belongs to its week, the next Monday just after midnight to the next; local time', () => {
+  assert.equal(mondayOf(on('2026-11-08', '23:30')), '2026-11-02');
+  assert.equal(mondayOf(on('2026-11-09', '00:10')), '2026-11-09');
+  // 22:30 UTC on Sunday is already Monday in Sofia.
+  assert.equal(mondayOf('2026-11-08T22:30:00.000Z'), '2026-11-09');
+});
+
+test('weeks: Tasks by the week of their first landing, per-point ratios over the Tasks with both, coverage, unpointed and unknown; undated merges; the workspace filter', async () => {
+  const env = await newEnv('goals-weeks');
+  const jobs = new JobStore(env.state);
+  // A-1: two points, written Monday 09:00, ready Tuesday 09:00, landed Sunday night.
+  await history(env.state, 'app', 'A-1', [['created', on('2026-11-01', '08:00')], ['written', on('2026-11-02', '09:00')], ['edited', on('2026-11-02', '10:00')]]);
+  await makeJob(jobs, 'app', 'A-1', job('app', 'A-1', { points: 2, created_at: on('2026-11-02', '11:00') }), [1.5, 0.5]);
+  await event(jobs, 'app', 'A-1', on('2026-11-02', '12:00'), result(1000, 100));
+  await event(jobs, 'app', 'A-1', on('2026-11-02', '18:00'), result(2000, 200), 2);
+  await event(jobs, 'app', 'A-1', on('2026-11-03', '09:00'), state('ready_for_human_review'));
+  await event(jobs, 'app', 'A-1', on('2026-11-04', '09:00'), state('handed_over'));
+  await event(jobs, 'app', 'A-1', on('2026-11-08', '23:30'), onTarget);
+  // A-2: three points, landed Monday just after midnight, never ready; no event log for its tokens.
+  await history(env.state, 'app', 'A-2', [['written', on('2026-11-08', '12:00')]]);
+  await makeJob(jobs, 'app', 'A-2', job('app', 'A-2', { points: 3, created_at: on('2026-11-08', '13:00') }), [3]);
+  await event(jobs, 'app', 'A-2', on('2026-11-09', '00:10'), merged);
+  // A-3: no points.
+  await history(env.state, 'app', 'A-3', [['written', on('2026-11-04', '09:00')]]);
+  await makeJob(jobs, 'app', 'A-3', job('app', 'A-3', { created_at: on('2026-11-04', '10:00') }), [4]);
+  await event(jobs, 'app', 'A-3', on('2026-11-05', '10:00'), onTarget);
+  // A-4: merged by job.json only; A-5: a landing mark without a time (a malformed line, one scan
+  // omission); A-6: aborted, never landed.
+  await makeJob(jobs, 'app', 'A-4', job('app', 'A-4', { mr: { host: 'github', number: 4, url: 'https://x/4', state: 'merged' } }), [1]);
+  await makeJob(jobs, 'app', 'A-5', job('app', 'A-5'), [1]);
+  await event(jobs, 'app', 'A-5', 'not a time', onTarget);
+  await makeJob(jobs, 'app', 'A-6', job('app', 'A-6', { state: 'aborted' }), [1]);
+  // A-7: a working job is not read, whatever its log says.
+  await makeJob(jobs, 'app', 'A-7', job('app', 'A-7', { state: 'working', points: 1 }), [1]);
+  await event(jobs, 'app', 'A-7', on('2026-11-10'), onTarget);
+  // W-1 of another workspace, one point, landed Tuesday.
+  await history(env.state, 'web', 'W-1', [['written', on('2026-11-09', '09:00')]]);
+  await makeJob(jobs, 'web', 'W-1', job('web', 'W-1', { points: 1, created_at: on('2026-11-09', '10:00') }), [2]);
+  await event(jobs, 'web', 'W-1', on('2026-11-10', '09:00'), merged);
+  // A job.json that cannot be read: counted, the page still computes.
+  await mkdir(join(jobs.root, 'app', 'BAD'), { recursive: true });
+  await writeFile(join(jobs.root, 'app', 'BAD', 'job.json'), '{ nope');
+  // A-3's Task checks directory is a symbolic link (to one with a record and its sidecar): nothing
+  // read through it, counted once, its usage unknown.
+  const elsewhere = join(env.state, 'elsewhere');
+  await mkdir(elsewhere, { recursive: true });
+  await writeFile(join(elsewhere, `${'e'.repeat(16)}.json`), JSON.stringify({ status: 'checked', started_at: on('2026-11-04'), cost_usd: 7 }));
+  await sidecar(join(elsewhere, `${'e'.repeat(16)}.json`), 'task_check', null, on('2026-11-04'), { cost: 7 });
+  await mkdir(join(env.state, 'checks', 'app'), { recursive: true });
+  await symlink(elsewhere, join(env.state, 'checks', 'app', 'A-3'));
+
+  const goals = new Goals(env.state, jobs, { now: () => NOW });
+  const all = await goals.compute({ workspace: null });
+  assert.deepEqual(all.workspaces, ['app', 'web']);
+  assert.deepEqual(all.weeks.map((week) => [week.week, week.tickets.map((ticket) => ticket.ticket)]), [['2026-11-09', ['A-2', 'W-1']], ['2026-11-02', ['A-3', 'A-1']]]);
+  assert.deepEqual(all.coverage, { completed: 4, pointed: 3, undated: [{ workspace: 'app', ticket: 'A-4' }, { workspace: 'app', ticket: 'A-5' }] });
+  // BAD's job.json, A-3's checks directory and A-5's undated landing mark.
+  assert.equal(all.notes.unreadable, 3);
+  // The checks it hides stand as one attempt of unknown cost and Codex tokens.
+  assert.deepEqual([ticketOf(all, 'app/A-3').claude_usd, ticketOf(all, 'app/A-3').codex_tokens], [{ value: 4, known: 1, unknown: 1 }, { value: null, known: 0, unknown: 1 }]);
+
+  const a1 = ticketOf(all, 'app/A-1');
+  assert.deepEqual([a1.points, a1.first_write, a1.first_start, a1.first_ready, a1.landed_at, a1.landing], [2, on('2026-11-02', '09:00'), on('2026-11-02', '11:00'), on('2026-11-03', '09:00'), on('2026-11-08', '23:30'), 'merged_on_target']);
+  assert.deepEqual([a1.to_merge_s, a1.to_ready_s], [6 * 86400 + 14.5 * 3600, 86400]);
+  assert.deepEqual(a1.claude_usd, { value: 2, known: 2, unknown: 0 });
+  // One result for each of its two Implementer iterations: complete.
+  assert.deepEqual(a1.claude_tokens, { value: 1000 + 10 + 5 + 100 + 2000 + 10 + 5 + 200, known: 2, unknown: 0 });
+  const a2 = ticketOf(all, 'app/A-2');
+  assert.deepEqual([a2.landing, a2.first_ready, a2.to_ready_s, a2.claude_tokens], ['merge_request', null, null, { value: null, known: 0, unknown: 1 }]);
+
+  const [late, early] = all.weeks;
+  // The week of 2026-11-02: A-1 (2 points) and A-3 (none).
+  assert.deepEqual([early!.completed, early!.pointed, early!.points], [2, 1, 2]);
+  assert.deepEqual(early!.claude_usd, { sum: 2, points: 2, tasks: 1, per_point: 1, covered: 0.5, partial: 0, unknown: 1, unpointed: 1 });
+  assert.deepEqual(early!.to_merge, { sum: a1.to_merge_s, points: 2, tasks: 1, per_point: a1.to_merge_s! / 2, covered: 0.5, partial: 0, unknown: 0, unpointed: 1 });
+  // The week of 2026-11-09: A-2 (3 points, $3) and W-1 (1 point, $2): $5 over 4 points; neither was ready.
+  assert.deepEqual(late!.claude_usd, { sum: 5, points: 4, tasks: 2, per_point: 1.25, covered: 1, partial: 0, unknown: 0, unpointed: 0 });
+  assert.deepEqual([late!.to_ready.tasks, late!.to_ready.unknown, late!.to_ready.per_point], [0, 2, null]);
+  assert.deepEqual([late!.codex_tokens.tasks, late!.codex_tokens.per_point], [0, null]);
+
+  // One workspace: every series and its coverage are of its Tasks only.
+  const app = await goals.compute({ workspace: 'app' });
+  assert.deepEqual([app.workspace, app.weeks.map((week) => week.week)], ['app', ['2026-11-09', '2026-11-02']]);
+  assert.deepEqual(app.weeks[0]!.tickets.map((ticket) => ticket.ticket), ['A-2']);
+  assert.deepEqual([app.weeks[0]!.claude_usd.per_point, app.weeks[0]!.claude_usd.points, app.weeks[0]!.claude_usd.covered], [1, 3, 1]);
+  assert.deepEqual(app.coverage.completed, 3);
+  const web = await goals.compute({ workspace: 'web' });
+  assert.deepEqual([web.weeks.map((week) => week.week), web.coverage, web.notes.unreadable], [['2026-11-09'], { completed: 1, pointed: 1, undated: [] }, 0]);
+  // No identifiers beyond workspace and ticket: no titles, branches or paths.
+  assert.ok(!JSON.stringify(all).includes('A-1-x') && !JSON.stringify(all).includes(env.state));
+});
+
+test('a Task: its archived runs through the landing, the landing job\'s frozen points, the first of duplicate landing marks; sidecars before their classic copies, all-zero and missing usage unknown; its Task checks through the landing', async () => {
+  const env = await newEnv('goals-runs');
+  const jobs = new JobStore(env.state);
+  await history(env.state, 'app', 'B-1', [['written', on('2026-11-01', '08:00')]]);
+  // The first run: 8 points then, aborted, ready once.
+  const first = 'B-1.20261101T080000Z';
+  await makeJob(jobs, 'app', first, job('app', 'B-1', { state: 'aborted', points: 8, created_at: on('2026-11-01', '09:00') }), [1]);
+  // An earlier review retry has its sidecar; the classic review record cannot be parsed and its
+  // attempt has no sidecar: it cannot be matched to the retry, so it stays, of unknown cost and tokens.
+  await sidecar(join(jobs.iterationDir('app', first, 1), 'review.json'), 'claude_review', 1, on('2026-11-01', '10:00'), { cost: 0.25 });
+  await writeFile(join(jobs.iterationDir('app', first, 1), 'review.json'), '{ nope');
+  await event(jobs, 'app', first, on('2026-11-01', '12:00'), state('ready_for_human_review'));
+  // The run that landed: 5 points; merged by the factory, then found on the target.
+  const landed = 'B-1.20261104T120000Z';
+  const L1 = on('2026-11-04', '10:00');
+  await makeJob(jobs, 'app', landed, job('app', 'B-1', { points: 5, created_at: on('2026-11-02', '09:00') }), [2]);
+  await event(jobs, 'app', landed, on('2026-11-02', '10:00'), result(100, 10));
+  await event(jobs, 'app', landed, on('2026-11-02', '10:05'), { type: 'review_message', reviewer: 'claude', ...result(50, 5) });
+  await event(jobs, 'app', landed, on('2026-11-03', '09:00'), state('ready_for_human_review'));
+  await event(jobs, 'app', landed, L1, merged);
+  await event(jobs, 'app', landed, on('2026-11-04', '11:00'), onTarget);
+  const dir = jobs.iterationDir('app', landed, 1);
+  // The gate: a failed retry with no tokens (unknown), then the attempt the classic gate.json copies.
+  const S0 = on('2026-11-02', '11:00');
+  const S1 = on('2026-11-02', '11:30');
+  const gateTokens = { input: 1000, cached_input: 400, output: 200 };
+  await jobs.writeGate('app', landed, 1, { reviewer: 'codex', verdict: 'clean', summary: 'S.', items: [], accepted_sensitive: [], tokens: gateTokens, started_at: S1, ended_at: S1 });
+  await sidecar(join(dir, 'gate.json'), 'codex_gate', 1, S0, { tokens: NO_TOKENS });
+  await sidecar(join(dir, 'gate.json'), 'codex_gate', 1, S1, { tokens: gateTokens });
+  // A gate sidecar that cannot be parsed: its attempt stays, of unknown tokens, and counts as unreadable.
+  await writeFile(join(dir, 'gate.result-20261102T093500000Z-deadbeef.json'), '{ nope');
+  // The review: a failed attempt (no cost, unknown; no result event: its tokens unknown), then the
+  // attempt the classic review.json copies (its sidecar wins). The simplification: a sidecar with $0
+  // (unknown). The last review: an attempt with its sidecar, then a failed one whose classic record
+  // has no start and whose sidecar is missing: it cannot be matched, so it stays, unknown.
+  const R1 = on('2026-11-02', '11:10');
+  await sidecar(join(dir, 'review.json'), 'claude_review', 1, on('2026-11-02', '10:30'), { cost: null });
+  await sidecar(join(dir, 'review.json'), 'claude_review', 1, R1, { cost: 0.5 });
+  await jobs.writeReview('app', landed, 1, { reviewer: 'claude', verdict: 'clean', summary: 'S.', items: [], accepted_sensitive: [], cost_usd: 0.5, started_at: R1, ended_at: on('2026-11-02', '11:20') });
+  await sidecar(join(dir, 'simplify.json'), 'simplify', 1, on('2026-11-02', '11:40'), { cost: 0 });
+  await sidecar(join(dir, 'last-review.json'), 'last_review', 1, on('2026-11-03', '07:00'), { cost: 0.2 });
+  await writeFile(join(dir, 'last-review.json'), JSON.stringify({ reviewer: 'claude', error: 'x', timed_out: false, skill: null }));
+  // After the landing, in the landing job: none of it is this delivery's (an attempt, a result, an
+  // Accept, a quick fix, a Settle).
+  const after = on('2026-11-04', '10:30');
+  await sidecar(join(dir, 'review.json'), 'claude_review', 1, after, { cost: 5 });
+  await event(jobs, 'app', landed, after, { type: 'review_message', reviewer: 'claude', ...result(9000, 900) });
+  await event(jobs, 'app', landed, after, result(9000, 900));
+  await event(jobs, 'app', landed, after, { type: 'gate_overridden', code: 'gate_rounds', unapplied: 4 });
+  await event(jobs, 'app', landed, after, { type: 'quick_fix', action: 'asked', from: 'handed_over' });
+  await event(jobs, 'app', landed, after, { type: 'user_action', action: 'settle', id: 'R9', decision: 'accept' });
+  // A run after the landing: not this Task's delivery.
+  await makeJob(jobs, 'app', 'B-1', job('app', 'B-1', { points: 8, created_at: on('2026-11-05', '09:00') }), [7]);
+  await event(jobs, 'app', 'B-1', on('2026-11-06', '09:00'), merged);
+  // The ticket's Task checks: one before the landing with its sidecar (which wins), one after it; another ticket's.
+  const checks = join(env.state, 'checks', 'app', 'B-1');
+  await mkdir(checks, { recursive: true });
+  const C1 = on('2026-10-31', '10:00');
+  await writeFile(join(checks, `${'a'.repeat(16)}.json`), JSON.stringify({ status: 'checked', started_at: C1, ended_at: C1, cost_usd: 0.3, codex: { tokens: { input: 500, cached_input: 0, output: 100 } } }));
+  const own = await sidecar(join(checks, `${'a'.repeat(16)}.json`), 'task_check', null, C1, { cost: 0.35, codex: { input: 600, cached_input: 0, output: 100 } });
+  // A check sidecar that is a symbolic link (to a valid one): not read; its attempt stays, of
+  // unknown cost and unknown Codex tokens (whether it had a Codex part cannot be known).
+  await symlink(own, join(checks, `${'d'.repeat(16)}.result-20261031T090000000Z-cafebabe.json`));
+  // A classic check record that cannot be parsed, with no sidecar: an attempt of unknown cost and
+  // Codex tokens. Another that cannot be parsed beside its sidecar: the sidecar stays, and so does
+  // the record, unknown, since nothing shows it copies that attempt.
+  await writeFile(join(checks, `${'f'.repeat(16)}.json`), '{ nope');
+  await writeFile(join(checks, `${'1'.repeat(16)}.json`), '[]');
+  await sidecar(join(checks, `${'1'.repeat(16)}.json`), 'task_check', null, on('2026-10-31', '11:00'), { cost: 0.1, codex: { input: 10, cached_input: 0, output: 5 } });
+  await writeFile(join(checks, `${'b'.repeat(16)}.json`), JSON.stringify({ status: 'checked', started_at: on('2026-11-05', '10:00'), cost_usd: 9 }));
+  await mkdir(join(env.state, 'checks', 'app', 'B-2'), { recursive: true });
+  await writeFile(join(env.state, 'checks', 'app', 'B-2', `${'c'.repeat(16)}.json`), JSON.stringify({ status: 'checked', started_at: C1, cost_usd: 4 }));
+
+  let clock = NOW.getTime();
+  const goals = new Goals(env.state, jobs, { now: () => new Date(clock) });
+  const payload = await goals.compute({ workspace: null });
+  const b1 = ticketOf(payload, 'app/B-1');
+  assert.deepEqual([b1.runs, b1.points, b1.landed_at, b1.landing], [2, 5, L1, 'merge_request']);
+  assert.deepEqual([b1.first_write, b1.first_start, b1.first_ready], [on('2026-11-01', '08:00'), on('2026-11-01', '09:00'), on('2026-11-01', '12:00')]);
+  // USD: the two meta.json costs, the review's sidecar, the two check sidecars, the last review's
+  // sidecar, the first run's review retry; unknown: the failed review, the simplification, the
+  // undated last review, the linked check sidecar, the two unparsable check records and the first
+  // run's unparsable review.
+  assert.equal(b1.claude_usd.value!.toFixed(2), '4.40');
+  assert.deepEqual([b1.claude_usd.known, b1.claude_usd.unknown], [7, 7]);
+  // Codex: the gate attempt once (input plus output), the two checks' Codex parts from their
+  // sidecars; unknown: the zero retry, the unparsable gate sidecar, the linked check sidecar and the
+  // two unparsable check records.
+  assert.deepEqual(b1.codex_tokens, { value: 1200 + 700 + 15, known: 3, unknown: 5 });
+  // Claude tokens: the landed run's Implementer and one review result; unknown: the second review
+  // attempt (no result of its own), the simplification, the first run's Implementer (no log) and
+  // its two review attempts.
+  assert.deepEqual(b1.claude_tokens, { value: 125 + 70, known: 2, unknown: 5 });
+  assert.deepEqual([b1.actions, b1.findings_at_accept], [{ say: 0, settle: 0, accept: 0, quick_fix: 0 }, 0]);
+  const week = payload.weeks.find((one) => one.week === '2026-11-02')!;
+  assert.deepEqual([week.claude_usd.partial, week.claude_tokens.partial, week.codex_tokens.partial], [1, 1, 1]);
+  assert.equal(payload.weeks.flatMap((one) => one.tickets).length, 1);
+  // The scan omissions: the unparsable gate sidecar, the linked check sidecar, the two unparsable
+  // check records and the first run's unparsable review.
+  assert.equal(payload.notes.unreadable, 5);
+
+  // Kept facts: a computation once the payload is old reads no unchanged job directory again; a
+  // changed one is read again.
+  const reads = goals.records.jobReads;
+  assert.equal(reads, 3);
+  clock += 60_000;
+  await goals.compute({ workspace: null });
+  await goals.compute({ workspace: 'app' });
+  assert.equal(goals.records.jobReads, reads);
+  // A Say after the landing is read again but not counted; one before it is.
+  await event(jobs, 'app', landed, on('2026-11-04', '12:00'), { type: 'user_action', action: 'say' });
+  clock += 60_000;
+  assert.equal(ticketOf(await goals.compute({ workspace: null }), 'app/B-1').actions.say, 0);
+  assert.equal(goals.records.jobReads, reads + 1);
+  await event(jobs, 'app', landed, on('2026-11-04', '09:00'), { type: 'user_action', action: 'say' });
+  clock += 60_000;
+  assert.equal(ticketOf(await goals.compute({ workspace: null }), 'app/B-1').actions.say, 1);
+  assert.equal(goals.records.jobReads, reads + 2);
+});
+
+test('scan gaps: an iteration results directory that is a symbolic link and a Task checks path that is not a directory leave their usage unknown, counted once each', async () => {
+  const env = await newEnv('goals-scan-gaps');
+  const jobs = new JobStore(env.state);
+  await makeJob(jobs, 'app', 'D-1', job('app', 'D-1', { points: 2, created_at: on('2026-11-02', '09:00') }), [1]);
+  await event(jobs, 'app', 'D-1', on('2026-11-04', '10:00'), onTarget);
+  // The iteration holds a review retry's sidecar, then the attempt the classic review.json copies;
+  // then it moves elsewhere and its place becomes a symbolic link to it. Its classic files still
+  // read through the link, its sidecars are not listed: those not seen are unknown.
+  const dir = jobs.iterationDir('app', 'D-1', 1);
+  const R1 = on('2026-11-02', '11:00');
+  await sidecar(join(dir, 'review.json'), 'claude_review', 1, on('2026-11-02', '10:00'), { cost: 0.3 });
+  await sidecar(join(dir, 'review.json'), 'claude_review', 1, R1, { cost: 0.5 });
+  await jobs.writeReview('app', 'D-1', 1, { reviewer: 'claude', verdict: 'clean', summary: 'S.', items: [], accepted_sensitive: [], cost_usd: 0.5, started_at: R1, ended_at: R1 });
+  const moved = join(env.state, 'moved-iteration');
+  await rename(dir, moved);
+  await symlink(moved, dir);
+  // Its Task checks path is a regular file.
+  await mkdir(join(env.state, 'checks', 'app'), { recursive: true });
+  await writeFile(join(env.state, 'checks', 'app', 'D-1'), 'not a directory');
+
+  const payload = await new Goals(env.state, jobs, { now: () => NOW }).compute({ workspace: null });
+  const d1 = ticketOf(payload, 'app/D-1');
+  // USD: meta.json and the classic review; unknown: the review, simplification and last review
+  // sidecars not listed, and the Task checks not listed.
+  assert.deepEqual(d1.claude_usd, { value: 1.5, known: 2, unknown: 4 });
+  // Codex: the gate sidecars not listed and the Task checks not listed.
+  assert.deepEqual(d1.codex_tokens, { value: null, known: 0, unknown: 2 });
+  assert.equal(payload.weeks.find((week) => week.week === '2026-11-02')!.claude_usd.partial, 1);
+  assert.equal(payload.notes.unreadable, 2);
+});
+
+test('actions: Says and Settles from user_action events, a legacy job\'s decisions and ledger settlements as partial counts, settlements by an Accept or the Simplify left out; each Accept once with its findings; quick fixes asked', async () => {
+  const env = await newEnv('goals-actions');
+  const jobs = new JobStore(env.state);
+  await makeJob(jobs, 'app', 'C-1', job('app', 'C-1', { points: 1 }), [1, 1]);
+  const T0 = on('2026-11-02', '10:00');
+  const T1 = on('2026-11-02', '11:00');
+  // A Say that moved the job to working (recorded at its state change's time, its decision row's
+  // T1), then one in the same state.
+  await event(jobs, 'app', 'C-1', T1, { state: { from: 'needs_human', to: 'working' } });
+  await event(jobs, 'app', 'C-1', T1, { type: 'user_action', action: 'say' });
+  await event(jobs, 'app', 'C-1', on('2026-11-02', '11:30'), { type: 'user_action', action: 'say' });
+  // A Settle the ledger holds at its time, and the rest of the Accepts.
+  const S1 = on('2026-11-02', '12:00');
+  await event(jobs, 'app', 'C-1', S1, { type: 'user_action', action: 'settle', id: 'R1', decision: 'accept' });
+  const G1 = on('2026-11-03', '10:00');
+  await event(jobs, 'app', 'C-1', G1, { type: 'gate_overridden', code: 'gate_rounds', unapplied: 2 });
+  await jobs.writeGateOverride('app', 'C-1', 1, { at: G1, code: 'gate_rounds', unapplied: [{ path: 'a', problem: 'p', expected: 'e', severity: 'major' }, { path: 'b', problem: 'p', expected: 'e', severity: 'nit' }] } as never);
+  // An override whose event is missing: its file counts, with its findings.
+  await jobs.writeGateOverride('app', 'C-1', 2, { at: on('2026-11-04', '10:00'), code: 'review_churn', unapplied: [{ path: 'a', problem: 'p', expected: 'e', severity: 'major' }, { path: 'b', problem: 'p', expected: 'e', severity: 'major' }, { path: 'c', problem: 'p', expected: 'e', severity: 'major' }] } as never);
+  const A1 = on('2026-11-04', '11:00');
+  await event(jobs, 'app', 'C-1', A1, { type: 'tests', run: 'r', command: 'npm test', outcome: 'accepted_failing', exit_code: 1, timed_out: false, duration_ms: 1, tail: '' }, 2);
+  await writeFile(join(jobs.dir('app', 'C-1'), 'tests-2.json'), JSON.stringify({ outcome: 'accepted_failing', accepted_at: A1 }));
+  await event(jobs, 'app', 'C-1', on('2026-11-04', '12:00'), { type: 'simplify_chosen', choice: 'skip', suggestions: 2 }, 2);
+  await event(jobs, 'app', 'C-1', on('2026-11-04', '13:00'), { type: 'quick_fix', action: 'asked', from: 'ready_for_human_review' }, 2);
+  await event(jobs, 'app', 'C-1', on('2026-11-04', '13:30'), { type: 'quick_fix', action: 'quick' }, 2);
+  await event(jobs, 'app', 'C-1', on('2026-11-05', '10:00'), onTarget, 2);
+  await writeFile(join(jobs.dir('app', 'C-1'), 'decisions.jsonl'), [
+    { v: 1, id: 'd0', ts: T0, iteration: 1, from: 'needs_human', to: 'working', action: 'say', decided_by: 'command', command: 'say', actor: 'user', settings: 's' },
+    { v: 1, id: 'd1', ts: T1, iteration: 1, from: 'needs_human', to: 'working', action: 'say', decided_by: 'command', command: 'say', actor: 'user', settings: 's' },
+    { v: 1, id: 'd2', ts: T1, iteration: 1, from: 'needs_human', to: 'working', action: 'resume', decided_by: 'unknown', settings: 's' },
+  ].map((row) => JSON.stringify(row)).join('\n') + '\n{ torn');
+  await jobs.writeLedger('app', 'C-1', [
+    entry('R1', 'claude', { decision: 'accept', note: 'Fine.', at: S1 }),
+    entry('R2', 'codex', { decision: 'fix', note: '', at: on('2026-11-01', '10:00') }),
+    entry('R3', 'codex', { decision: 'accept', note: 'Accepted over review_churn in iteration 2.', at: on('2026-11-04', '10:00') }),
+    entry('R4', 'simplify', { decision: 'accept', note: 'Simplified.', at: on('2026-11-04', '12:00') }),
+    entry('R5', 'claude', null),
+  ]);
+  // C-2: a job claimed with its actions recorded as user_action events: nothing partial.
+  await makeJob(jobs, 'app', 'C-2', job('app', 'C-2', { user_actions: true }), [1]);
+  await event(jobs, 'app', 'C-2', on('2026-11-03', '10:00'), { type: 'user_action', action: 'say' });
+  await event(jobs, 'app', 'C-2', on('2026-11-05', '10:00'), onTarget);
+  // C-4: a legacy Say's state change (no user_action of it), then, 30 seconds later, a recorded Say
+  // in the same state: it is not that change's Say, so the legacy Say still counts.
+  await makeJob(jobs, 'app', 'C-4', job('app', 'C-4'), [1]);
+  await event(jobs, 'app', 'C-4', on('2026-11-03', '09:00'), { state: { from: 'needs_human', to: 'working' } });
+  await event(jobs, 'app', 'C-4', new Date(Date.parse(on('2026-11-03', '09:00')) + 30_000).toISOString(), { type: 'user_action', action: 'say' });
+  await event(jobs, 'app', 'C-4', on('2026-11-05', '10:00'), onTarget);
+  await writeFile(join(jobs.dir('app', 'C-4'), 'decisions.jsonl'), `${JSON.stringify({ v: 1, id: 'd4', ts: on('2026-11-03', '09:00'), iteration: 1, from: 'needs_human', to: 'working', action: 'say', decided_by: 'command', command: 'say', actor: 'user', settings: 's' })}\n`);
+  // C-5: a legacy job with a readable log and no surviving Say decision or settlement: its zero
+  // counts are still partial (same-state actions were never recorded then).
+  await makeJob(jobs, 'app', 'C-5', job('app', 'C-5'), [1]);
+  await event(jobs, 'app', 'C-5', on('2026-11-05', '10:00'), onTarget);
+  // C-6: claimed with its actions recorded, but one could not be (its gap file): partial.
+  await makeJob(jobs, 'app', 'C-6', job('app', 'C-6', { user_actions: true }), [1]);
+  await event(jobs, 'app', 'C-6', on('2026-11-03', '10:00'), { type: 'user_action', action: 'say' });
+  await event(jobs, 'app', 'C-6', on('2026-11-05', '10:00'), onTarget);
+  await writeFile(join(jobs.dir('app', 'C-6'), USER_ACTION_GAP_FILE), `${JSON.stringify({ ts: on('2026-11-03', '11:00'), action: 'say' })}\n`);
+  // C-7: claimed with its actions recorded, in a log read whole with nine malformed lines: a torn
+  // user_action, a Settle without its entry, a Say without a ts, a torn line glued to the next
+  // record, a torn line, a line that looks like one record but is not JSON (its damaged mark may
+  // have been a user_action's), a record without a mark or a ts, and two gate overrides whose
+  // unapplied is no count. Its readable Say and both Accepts still count, its counts are partial and
+  // each line is one scan omission; a blank line and a record holding an object whose first key is
+  // ts are not malformed. The first override has no gate-override.json: its findings are unknown;
+  // the second one's file recovers its 3.
+  await makeJob(jobs, 'app', 'C-7', job('app', 'C-7', { user_actions: true }), [1, 1]);
+  await event(jobs, 'app', 'C-7', on('2026-11-03', '10:00'), { type: 'user_action', action: 'say' });
+  const C7 = on('2026-11-03', '11:00');
+  const G7 = on('2026-11-03', '12:00');
+  await appendFile(jobs.eventsPath('app', 'C-7'), [
+    `{"ts":"${C7}","iteration":1,"type":"user_action","action":"sett`,
+    JSON.stringify({ ts: C7, iteration: 1, type: 'user_action', action: 'settle' }),
+    JSON.stringify({ iteration: 1, type: 'user_action', action: 'say' }),
+    `{"ts":"${C7}","iteration":1,"type":"user_ac{"ts":"${C7}","iteration":1,"stdout":"x"}`,
+    `{"ts":"${C7}","iteration":1,"type":"user_`,
+    `{"ts":"${C7}","iteration":1,"type":}`,
+    JSON.stringify({ iteration: 1, stdout: 'x' }),
+    '',
+    JSON.stringify({ ts: C7, iteration: 1, other: { ts: 'x' } }),
+    JSON.stringify({ ts: C7, iteration: 1, type: 'gate_overridden', code: 'gate_rounds', unapplied: '2' }),
+    JSON.stringify({ ts: G7, iteration: 2, type: 'gate_overridden', code: 'gate_rounds', unapplied: -1 }),
+  ].join('\n') + '\n');
+  await jobs.writeGateOverride('app', 'C-7', 2, { at: G7, code: 'gate_rounds', unapplied: [{ path: 'a', problem: 'p', expected: 'e', severity: 'major' }, { path: 'b', problem: 'p', expected: 'e', severity: 'major' }, { path: 'c', problem: 'p', expected: 'e', severity: 'nit' }] } as never);
+  await event(jobs, 'app', 'C-7', on('2026-11-05', '10:00'), onTarget);
+  // C-3: merged, with an event log that is not a file.
+  await makeJob(jobs, 'app', 'C-3', job('app', 'C-3', { mr: { host: 'github', number: 3, url: 'https://x/3', state: 'merged' } }), [1]);
+  await mkdir(jobs.eventsPath('app', 'C-3'));
+
+  const payload = await new Goals(env.state, jobs, { now: () => NOW }).compute({ workspace: null });
+  const c1 = ticketOf(payload, 'app/C-1');
+  assert.deepEqual(c1.actions, { say: 3, settle: 2, accept: 4, quick_fix: 1 });
+  assert.deepEqual([c1.findings_at_accept, c1.actions_partial], [5, true]);
+  const c2 = ticketOf(payload, 'app/C-2');
+  assert.deepEqual([c2.actions, c2.actions_partial], [{ say: 1, settle: 0, accept: 0, quick_fix: 0 }, false]);
+  const c4 = ticketOf(payload, 'app/C-4');
+  assert.deepEqual([c4.actions.say, c4.actions_partial], [2, true]);
+  const c5 = ticketOf(payload, 'app/C-5');
+  assert.deepEqual([c5.actions, c5.actions_partial], [{ say: 0, settle: 0, accept: 0, quick_fix: 0 }, true]);
+  const c6 = ticketOf(payload, 'app/C-6');
+  assert.deepEqual([c6.actions, c6.actions_partial], [{ say: 1, settle: 0, accept: 0, quick_fix: 0 }, true]);
+  const c7 = ticketOf(payload, 'app/C-7');
+  assert.deepEqual([c7.actions, c7.actions_partial, c7.findings_at_accept, c7.findings_unknown], [{ say: 1, settle: 0, accept: 2, quick_fix: 0 }, true, 3, 1]);
+  assert.equal(c1.findings_unknown, 0);
+  const week = payload.weeks.find((one) => one.week === '2026-11-02')!;
+  assert.deepEqual([week.actions, week.actions_partial, week.findings_at_accept, week.findings_unknown], [{ say: 8, settle: 2, accept: 6, quick_fix: 1 }, 5, 8, 1]);
+  // C-3 merged with an unreadable log: undated, and the log counts once as unreadable (the torn
+  // decision row once more, C-7's nine malformed lines nine times).
+  assert.deepEqual(payload.coverage.undated, [{ workspace: 'app', ticket: 'C-3' }]);
+  assert.equal(payload.notes.unreadable, 11);
+});
+
+test('acceptsOf and userActionsOf: an Accept in the log and its file once; a Say matched by its state change, a Settle by its entry and time', () => {
+  const mark = (kind: 'gate_override' | 'tests' | 'e2e' | 'simplify_skip', iteration: number, ts: string, findings: number | null = 0) => ({ kind, iteration, ts, findings });
+  const accepts = acceptsOf({
+    accept_events: [mark('gate_override', 1, on('2026-11-02'), 2), mark('e2e', 1, on('2026-11-02', '13:00'))],
+    accept_files: [mark('gate_override', 1, on('2026-11-02'), 9), mark('gate_override', 2, on('2026-11-02'), 1), mark('tests', 1, on('2026-11-02', '13:00'))],
+  });
+  assert.deepEqual(accepts.map((one) => [one.kind, one.iteration, one.findings]), [['gate_override', 1, 2], ['e2e', 1, 0], ['gate_override', 2, 1], ['tests', 1, 0]]);
+  // An event without a count takes its file's; with neither a count, or no file, it stays unknown.
+  assert.deepEqual(acceptsOf({
+    accept_events: [mark('gate_override', 1, on('2026-11-02'), null), mark('gate_override', 2, on('2026-11-02'), null), mark('gate_override', 3, on('2026-11-02'), null)],
+    accept_files: [mark('gate_override', 1, on('2026-11-02'), 4), mark('gate_override', 2, on('2026-11-02'), null), mark('gate_override', 4, on('2026-11-02'), null)],
+  }).map((one) => [one.iteration, one.findings]), [[1, 4], [2, null], [3, null], [4, null]]);
+  const T = on('2026-11-02', '10:00');
+  assert.deepEqual(userActionsOf({
+    // A Say at its state change's time T (that change's decision row), and one a minute later in the same state.
+    says: [T, on('2026-11-02', '10:01')],
+    settles: [{ id: 'R1', ts: on('2026-11-02', '11:00') }],
+    say_decisions: [T, on('2026-11-01')],
+    ledger_settlements: [{ id: 'R1', at: on('2026-11-02', '11:00') }, { id: 'R1', at: on('2026-11-01') }, { id: 'R2', at: on('2026-11-02', '11:00') }],
+  }), { say: 3, settle: 3, legacy: 3 });
+});
+
+test('claudeTokensOf: one measurement per Implementer turn and per review or simplification attempt; a zero result and a turn or attempt without one unknown', () => {
+  const ts = on('2026-11-02');
+  const attempt = (step: 'implementer' | 'claude_review' | 'simplify', iteration: number) => ({ step, source: 'sidecar' as const, iteration, started_at: ts, usd: 1 });
+  assert.deepEqual(claudeTokensOf({
+    // Three prompts (the first one in iteration 0, before anything was published), two results, one of them all zero.
+    prompts: [ts, ts, ts],
+    results: [
+      { role: 'implementer', iteration: 0, ts, tokens: 100 }, { role: 'implementer', iteration: 1, ts, tokens: 0 },
+      // Two review attempts of iteration 1 with one result; iteration 2's attempt has its own: one more result in 2 does not cover 1.
+      { role: 'claude_review', iteration: 1, ts, tokens: 50 }, { role: 'claude_review', iteration: 2, ts, tokens: 60 }, { role: 'claude_review', iteration: 2, ts, tokens: 70 },
+    ],
+    attempts: [attempt('implementer', 1), attempt('claude_review', 1), attempt('claude_review', 1), attempt('claude_review', 2), attempt('simplify', 2)],
+  }), [100, null, 50, 60, 70, null, null, null]);
+});
+
+test('user_action: a Say now or at its state change\'s time and a Settle at its ledger time, without text; a failed append is one fixed line, marks the job\'s gap and never throws', async () => {
+  const env = await newEnv('goals-user-action');
+  const dirs = { ok: join(env.state, 'ok'), failing: join(env.state, 'failing'), linked: join(env.state, 'linked') };
+  for (const dir of Object.values(dirs)) {
+    await mkdir(dir, { recursive: true });
+  }
+  const appended: EventRecord[] = [];
+  const store = { dir: () => dirs.ok, appendEvent: async (_workspace: string, _ticket: string, record: EventRecord) => void appended.push(record) };
+  await recordSay(store, 'app', 'T-1', 2);
+  await recordSay(store, 'app', 'T-1', 2, on('2026-11-01'));
+  const ledger = [entry('R1', 'claude', { decision: 'fix', note: 'secret words', at: on('2026-11-02') }), entry('R2', 'claude', null)];
+  await recordSettle(store, 'app', 'T-1', 2, ledger, 'R1');
+  await recordSettle(store, 'app', 'T-1', 2, ledger, 'R2');
+  assert.equal(appended.length, 3);
+  assert.deepEqual({ ...appended[0], ts: 'x' }, { ts: 'x', iteration: 2, type: 'user_action', action: 'say' });
+  assert.deepEqual(appended[1], { ts: on('2026-11-01'), iteration: 2, type: 'user_action', action: 'say' });
+  assert.deepEqual(appended[2], { ts: on('2026-11-02'), iteration: 2, type: 'user_action', action: 'settle', id: 'R1', decision: 'fix' });
+  assert.ok(!JSON.stringify(appended).includes('secret'));
+  await assert.rejects(readFile(join(dirs.ok, USER_ACTION_GAP_FILE)), { code: 'ENOENT' });
+  // The gap file of a job whose appends fail: one text-free line per action. Another job's gap file
+  // is a symbolic link: not written through, and a second fixed line says so.
+  await symlink(join(dirs.ok, 'elsewhere'), join(dirs.linked, USER_ACTION_GAP_FILE));
+  const lines: string[] = [];
+  const logged = mock.method(console, 'error', (line: string) => void lines.push(line));
+  try {
+    const appendEvent = async (): Promise<void> => { throw new Error('disk full /srv/x'); };
+    await recordSay({ dir: () => dirs.failing, appendEvent }, 'app', 'T-1', 1, on('2026-11-03'));
+    await recordSettle({ dir: () => dirs.failing, appendEvent }, 'app', 'T-1', 1, ledger, 'R1');
+    await recordSay({ dir: () => dirs.linked, appendEvent }, 'app', 'T-2', 1);
+  } finally {
+    logged.mock.restore();
+  }
+  assert.deepEqual(lines, [userActionGapLine('app', 'T-1', 'say'), userActionGapLine('app', 'T-1', 'settle'), userActionGapLine('app', 'T-2', 'say'), userActionUnmarkedLine('app', 'T-2', 'say')]);
+  assert.equal(lines[0], 'user actions: app/T-1: say: the action could not be recorded; it went on all the same');
+  const gap = (await readFile(join(dirs.failing, USER_ACTION_GAP_FILE), 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
+  assert.deepEqual(gap, [{ ts: on('2026-11-03'), action: 'say' }, { ts: on('2026-11-02'), action: 'settle' }]);
+  await assert.rejects(readFile(join(dirs.ok, 'elsewhere')), { code: 'ENOENT' });
+});
+
+const userActions = async (env: { state: string }, ticket: string): Promise<Array<Record<string, unknown>>> =>
+  (await readFile(new JobStore(env.state).eventsPath('app', ticket), 'utf8')).split('\n').filter((line) => line.includes('"user_action"')).map((line) => JSON.parse(line));
+
+test('the runner records the user\'s Settle (at the ledger\'s time, with its id and decision) and a Say, never their text', async () => {
+  const env = await newEnv('goals-settle', { SF_REVIEW: 'on' });
+  const repo = await newRepo(env, 'goals-settle-repo', false);
+  await putTask(env, repo, 'U-1', 'Greet the reader');
+  const fix = { verdict: 'fix', summary: 'Wrong.', items: [{ path: 'README.md', problem: 'It greets the world.', expected: 'It greets the reader.', severity: 'major' }], accepted_sensitive: [] };
+  const clean = { verdict: 'clean', summary: 'Fine.', items: [], accepted_sensitive: [] };
+  const mr = ['feat(U-1): Greet the reader', '', '## What', 'x', '## Why', 'The ticket asks for it.', '## How', 'x', '## Why the change', 'x', '## Special things to note', '- None.',
+    '## Change outline', 'x', '## Testing', 'x', '## Screenshots', 'N/A', '## Checklist', '- [x] Branch name', ''].join('\n');
+  await script(env, [
+    { write: { 'README.md': 'hello world\n' }, text: 'Report 1' },
+    { write: { 'README.md': 'hello reader\n' }, text: '## Fix 1 items\n| R1 | escalated | English or German? |' },
+    { write: { '.software-factory/U-1.mr.md': mr }, text: 'prepared' },
+    { delayMs: LONG },
+  ]);
+  await reviewScript(env, [{ output: fix }, { output: clean }, { output: clean }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'U-1' });
+    await waitFor(served, 'U-1', 'needs_human', 2);
+    const settled = await runCli(env, ['settle', 'app', 'U-1', 'R1', 'accept', 'SECRET-NOTE']);
+    assert.equal(settled.code, 0, settled.stderr);
+    const ready = await waitFor(served, 'U-1', 'ready_for_human_review', 2);
+    const at = (await new JobStore(env.state).readLedger('app', 'U-1'))[0]!.settled!.at;
+    assert.deepEqual((await userActions(env, 'U-1')).map((record) => ({ ...record })), [{ ts: at, iteration: 2, type: 'user_action', action: 'settle', id: 'R1', decision: 'accept' }]);
+    assert.equal(ready.iteration, 2);
+    assert.equal((await runCli(env, ['say', 'app', 'U-1', 'SECRET-SAY', 'add', 'b'])).code, 0);
+    await turnsStarted(env, 4);
+    const actions = await userActions(env, 'U-1');
+    assert.deepEqual(actions.map((record) => [record.action, record.iteration]), [['settle', 2], ['say', 2]]);
+    assert.ok(!JSON.stringify(actions).includes('SECRET'));
+    // The Say moved the job out of ready_for_human_review: it is recorded at that change's time, its decision row's.
+    const rows = (await readFile(join(new JobStore(env.state).dir('app', 'U-1'), 'decisions.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as { action: string; ts: string });
+    assert.deepEqual(rows.filter((row) => row.action === 'say').map((row) => row.ts), [actions[1]!.ts]);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('the runner records a Resume with a message as a Say, and none for a Resume without one', async () => {
+  const env = await newEnv('goals-resume');
+  const repo = await newRepo(env, 'goals-resume-repo', false);
+  await putTask(env, repo, 'U-2', 'With a message');
+  await putTask(env, repo, 'U-3', 'Without a message');
+  await script(env, [{ delayMs: LONG }, { write: { 'a.txt': 'a\n' } }, { delayMs: LONG }, { write: { 'b.txt': 'b\n' } }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'U-2' });
+    await turnsStarted(env, 1);
+    // Claimed with its Say and Settle recorded as user_action events.
+    assert.equal((await new JobStore(env.state).read('app', 'U-2'))!.user_actions, true);
+    assert.equal((await runCli(env, ['pause', 'app', 'U-2'])).code, 0);
+    assert.equal((await runCli(env, ['resume', 'app', 'U-2', 'SECRET', 'go', 'on'])).code, 0);
+    await waitFor(served, 'U-2', 'awaiting_review', 1);
+    const said = await userActions(env, 'U-2');
+    assert.deepEqual(said.map((record) => [record.type, record.action, record.iteration]), [['user_action', 'say', 0]]);
+    assert.ok(!JSON.stringify(said).includes('SECRET'));
+
+    await call(served, 'start', { workspace: 'app', ticket: 'U-3' });
+    await turnsStarted(env, 3);
+    assert.equal((await runCli(env, ['pause', 'app', 'U-3'])).code, 0);
+    assert.equal((await runCli(env, ['resume', 'app', 'U-3'])).code, 0);
+    await waitFor(served, 'U-3', 'awaiting_review', 1);
+    assert.deepEqual(await userActions(env, 'U-3'), []);
+  } finally {
+    await stop(served);
+  }
+});

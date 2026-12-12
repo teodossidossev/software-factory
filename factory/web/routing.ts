@@ -68,7 +68,7 @@ const ui: UiState = {
 // #<ws>/<ticket> (the Stream), #<ws>/<ticket>/changes, /mr, /ticket; a new one is a new history
 // entry, so Back and Forward move between them.
 function setHash(): void {
-  const h = ui.screen === FIRST_VIEW ? '' : ['home', 'board', 'stats', 'merge-requests', 'skills', 'worklog'].includes(ui.screen) ? ui.screen : ui.screen === 'digest' ? (dg.id === null ? 'digest' : `digest/${dg.id}`) : ui.screen === 'ticket' ? `${ui.ticket}/ticket` : ui.screen === 'stream' ? ui.job : `${ui.job}/${ui.screen}`;
+  const h = ui.screen === FIRST_VIEW ? '' : ['home', 'board', 'stats', 'goals', 'merge-requests', 'skills', 'worklog'].includes(ui.screen) ? ui.screen : ui.screen === 'digest' ? (dg.id === null ? 'digest' : `digest/${dg.id}`) : ui.screen === 'ticket' ? `${ui.ticket}/ticket` : ui.screen === 'stream' ? ui.job : `${ui.job}/${ui.screen}`;
   if (decodeURIComponent(location.hash.slice(1)) !== h) {
     history.pushState(null, '', `#${h}`);
   }
@@ -192,10 +192,10 @@ function route(): void {
     }
     return;
   }
-  // The Stats, the Merge requests, the Skills and the Worklog pages.
-  if (hash === 'stats' || hash === 'merge-requests' || hash === 'skills' || hash === 'worklog') {
+  // The Stats, the Goals, the Merge requests, the Skills and the Worklog pages.
+  if (hash === 'stats' || hash === 'goals' || hash === 'merge-requests' || hash === 'skills' || hash === 'worklog') {
     if (ui.screen !== hash) {
-      ({ stats: openStats, 'merge-requests': openMergeRequests, skills: openSkills, worklog: openWorklog })[hash]();
+      ({ stats: openStats, goals: openGoals, 'merge-requests': openMergeRequests, skills: openSkills, worklog: openWorklog })[hash]();
     }
     return;
   }
@@ -276,7 +276,7 @@ function onClick(event: MouseEvent): void {
   }
   const clicked = targetOf(event.target);
   const target = clicked !== null
-    ? clicked.closest<HTMLElement>('[data-colfold],[data-cxtree],[data-tk],[data-tkimg],[data-tktab],[data-dep],[data-menu],[data-qact],[data-qtoggle],[data-qforce],#limUp,#limDown,[data-run],[data-open],[data-ticket],[data-back],[data-goto],[data-cfile],[data-changes],[data-fstep],[data-trow],[data-fold],[data-mode],[data-flat],[data-toggle],[data-act],[data-homenu],[data-dismiss],[data-settle],[data-lr],[data-lrpick],[data-copy-branch],[data-mr],[data-mrtab],[data-mrdiff],#stream li.e,#done-all,#toast-close,#open-workspaces,#open-new-ticket,#open-archived,#open-digest,#open-stats')
+    ? clicked.closest<HTMLElement>('[data-colfold],[data-cxtree],[data-tk],[data-tkimg],[data-tktab],[data-dep],[data-menu],[data-qact],[data-qtoggle],[data-qforce],#limUp,#limDown,[data-run],[data-open],[data-ticket],[data-back],[data-goto],[data-cfile],[data-changes],[data-fstep],[data-trow],[data-fold],[data-mode],[data-flat],[data-toggle],[data-act],[data-homenu],[data-dismiss],[data-settle],[data-lr],[data-lrpick],[data-copy-branch],[data-mr],[data-mrtab],[data-mrdiff],#stream li.e,#done-all,#toast-close,#open-workspaces,#open-new-ticket,#open-archived,#open-digest,#open-stats,#open-goals')
     : null;
   // An open ⋯ menu closes on any click but its own toggle (its items act, then it is closed).
   if (state.openMenu !== null && (target === null || target.dataset.menu === undefined)) {
@@ -361,10 +361,10 @@ function onClick(event: MouseEvent): void {
     openNewTicket();
   } else if (target.id === 'open-archived') {
     openArchived();
-  } else if (target.id === 'open-digest' || target.id === 'open-stats') {
+  } else if (target.id === 'open-digest' || target.id === 'open-stats' || target.id === 'open-goals') {
     // The tabs open their page without a hashchange: the Merge requests page hides here.
     byId('merge-requests').hidden = true;
-    (target.id === 'open-digest' ? () => openDigest(null) : openStats)();
+    (target.id === 'open-digest' ? () => openDigest(null) : target.id === 'open-stats' ? openStats : openGoals)();
   } else if (target.dataset.qact !== undefined) {
     // The Queue card's buttons carry data-key (board.js queueCard); no ticket has the key ''.
     queueAction(target.dataset.qact, target.dataset.key ?? '');

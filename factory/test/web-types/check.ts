@@ -16,6 +16,7 @@ import type * as Coordinator from '../../src/coordinator.js';
 import type * as CoordinatorSkills from '../../src/coordinator-skills.js';
 import type * as Dashboard from '../../src/dashboard.js';
 import type * as DashboardReads from '../../src/dashboard-reads.js';
+import type * as Goals from '../../src/goals.js';
 import type * as JobStream from '../../src/job-stream.js';
 import type * as Pins from '../../src/pins.js';
 import type * as Prototypes from '../../src/prototypes.js';
@@ -142,6 +143,8 @@ type ServerDigestWorkspace = ServerDigest['workspaces'][number];
 type ServerDigestGit = NonNullable<ServerDigestWorkspace['git']>;
 type ServerDigestOutput = NonNullable<ServerDigest['output']>;
 type ServerStats = Awaited<ReturnType<Stats.Stats['compute']>>;
+type ServerGoals = Awaited<ReturnType<Goals.Goals['compute']>>;
+type ServerGoalsTicket = ServerGoals['weeks'][number]['tickets'][number];
 
 // The payloads startDashboard builds in place, from the server types of their parts: api/jobs and
 // the stream's jobs events add remote to jobsPayload (jobsOf, sendChange); the stream's tickets
@@ -262,6 +265,13 @@ export interface Checks {
   StatsJobRow: Copy<StatsJobRow, ServerStats['jobs'][number]>;
   StatsTarget: Copy<StatsTarget, NonNullable<ServerStats['warnings'][number]['target']>>;
   StatsPayload: Copy<StatsPayload, ServerStats>;
+  GoalsMeasure: Copy<GoalsMeasure, ServerGoalsTicket['claude_usd']>;
+  GoalsActions: Copy<GoalsActions, ServerGoalsTicket['actions']>;
+  GoalsTicket: Copy<GoalsTicket, ServerGoalsTicket>;
+  GoalsSeries: Copy<GoalsSeries, ServerGoals['weeks'][number]['claude_usd']>;
+  GoalsWeek: Copy<GoalsWeek, ServerGoals['weeks'][number]>;
+  GoalsTicketRef: Copy<GoalsTicketRef, ServerGoals['coverage']['undated'][number]>;
+  GoalsPayload: Copy<GoalsPayload, ServerGoals>;
   HealthStatus: Same<HealthStatus, ReturnType<Dashboard.DashboardHealth['list']>[number]['status']>;
   HealthCheck: Copy<HealthCheck, ReturnType<Dashboard.DashboardHealth['list']>[number]>;
   OpenMergeRequest: Copy<OpenMergeRequest, Awaited<ReturnType<ServerActions['openMergeRequests']>>[number]>;

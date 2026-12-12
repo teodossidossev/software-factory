@@ -1,0 +1,499 @@
+// The records the Goals page reads (src/goals.ts), only read: of one job directory (current or
+// archived, by its actual name) its events.jsonl, its iterations' classic records and attempt
+// sidecars (src/review-result-store.ts), its ledger and its decision rows; of one ticket its Task
+// checks (the classic records and their sidecars, each by its stem). What is read is kept raw:
+// the Goals page decides what counts and once. A job file that is missing reads as none; one that
+// cannot be read or parsed (a Task check record listed and then gone too) counts once in
+// unreadable and adds nothing, but an attempt sidecar or a classic record that cannot be read still
+// adds its attempt, of unknown usage, and so does a results or checks directory that cannot be
+// listed, for the attempts it hides; an event log over the Stats page's STATS_MAX_EVENTS_BYTES is not read (skipped),
+// and each malformed line of a log that is read counts in unreadable too (its readable lines still
+// count). A job's facts are kept while a signature of its directory's files holds.
+import { constants } from 'node:fs';
+import { type FileHandle, lstat, open, readdir } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { readOwnFile } from './decision-settings.js';
+import type { GateTokens, Job, JobDir, JobStore, TaskPoints } from './jobs.js';
+import { SIMPLIFIER } from './ledger.js';
+import { REVIEWER } from './review.js';
+import { iterationResults, type StemmedResult, ticketCheckResults } from './review-result-store.js';
+import type { ReviewResult } from './review-results.js';
+import { STATS_MAX_EVENTS_BYTES } from './stats.js';
+import { USER_ACTION_GAP_FILE } from './user-actions.js';
+
+// The steps whose attempts carry usage: Claude's USD for all but the gate, Codex's tokens for the
+// gate and a Task check's Codex part.
+export type UsageStep = 'implementer' | 'claude_review' | 'simplify' | 'last_review' | 'codex_gate' | 'task_check';
+// The Claude sessions whose tokens the SDK's result events give.
+export type TokenRole = 'implementer' | 'claude_review' | 'simplify';
+
+// One attempt of a step and what it measured. usd: present for a Claude step, null when not
+// recorded (or its record could not be read); codex: present for the gate and a Task check that had
+// a Codex part, null when not recorded (or a Task check whose record could not be read, which may
+// have had one). started_at: null when the record has no start, could not be read, or stands for
+// the sidecars of a directory that could not be listed. iteration:
+// the job's iteration it ran on; null for a Task check.
+export interface Attempt {
+  step: UsageStep;
+  source: 'classic' | 'sidecar';
+  iteration: number | null;
+  started_at: string | null;
+  usd?: number | null;
+  codex?: GateTokens | null;
+}
+
+// An Accept the records name: kind, the iteration, its time, and the findings it went without (a
+// gate override's unapplied items, null when its record holds no count of them; 0 for the others).
+export interface AcceptMark {
+  kind: 'gate_override' | 'tests' | 'e2e' | 'simplify_skip';
+  iteration: number;
+  ts: string;
+  findings: number | null;
+}
+
+export interface JobFacts {
+  workspace: string;
+  dir: string;
+  archived: boolean;
+  ticket: string;
+  created_at: string;
+  // The points frozen in job.json; null for an unpointed or legacy job.
+  points: TaskPoints | null;
+  // job.json says its merge request was merged.
+  mr_merged: boolean;
+  events: 'read' | 'skipped' | 'unreadable';
+  // The landing marks with a time: each merge_request event with mr_state merged and each
+  // merged_on_target event, in the log's order; undated: such a mark whose time cannot be read.
+  landings: Array<{ ts: string; how: 'merge_request' | 'merged_on_target' }>;
+  landing_undated: boolean;
+  // The times of the changes to ready_for_human_review or handed_over, in the log's order.
+  ready: string[];
+  // Each SDK result event of a session: its tokens (input, cache reads and writes, output), with the
+  // iteration and time of its line.
+  results: Array<{ role: TokenRole; iteration: number; ts: string; tokens: number }>;
+  // The times of the prompts sent to the Implementer: each starts a turn that ends with one result.
+  prompts: string[];
+  // job.json says its Say and Settle are recorded as user_action events (absent in a legacy job).
+  user_actions: boolean;
+  // The job's USER_ACTION_GAP_FILE exists: an action of it could not be recorded.
+  actions_gap: boolean;
+  // user_action events: the times of the Says (a Say that changed the state: that change's, the
+  // time of its decision row) and the Settles.
+  says: string[];
+  settles: Array<{ id: string; ts: string }>;
+  // The times of the quick fixes asked.
+  quick_fixes: string[];
+  // The Accepts of the events, then of the files (gate-override.json, accepted_failing records,
+  // simplify.json's skipped_at), each as recorded; the same Accept may be in both.
+  accept_events: AcceptMark[];
+  accept_files: AcceptMark[];
+  attempts: Attempt[];
+  // The ledger's settlements made by the user's Settle (not an Accept's, not the Simplify's).
+  ledger_settlements: Array<{ id: string; at: string }>;
+  // The times of the decision rows of a Say the user sent (action say, actor user).
+  say_decisions: string[];
+  // The malformed lines of the event log (see addLine): whatever they held is unknown.
+  malformed: number;
+  unreadable: number;
+}
+
+export type ReadableDir = JobDir & { job: Job };
+
+// The marks of the event lines read for facts; any other line is only checked to be one record.
+// A prompt sent to the Implementer, as appendEvent writes it (ts, iteration, then the prompt).
+const PROMPT_LINE = /^\{"ts":"[^"]*","iteration":\d+,"prompt":/;
+const EVENT_MARKS = ['"type":"result"','"state":{', '"type":"merge_request"', '"type":"merged_on_target"', '"type":"user_action"', '"type":"gate_overridden"', '"type":"quick_fix"', '"type":"tests"', '"type":"e2e"', '"type":"simplify_chosen"'];
+const READY_STATES: readonly string[] = ['ready_for_human_review', 'handed_over'];
+// The note an Accept over a ledger stop gives the entries it settles (acceptNote of src/accepted-findings.ts).
+const ACCEPT_NOTE = /^Accepted over \S+ in iteration \d+\.$/;
+const CHECK_FILE = /^([0-9a-f]{16})\.json$/;
+const ITERATION_STEMS: ReadonlyArray<[string, UsageStep]> = [['review', 'claude_review'], ['gate', 'codex_gate'], ['simplify', 'simplify'], ['last-review', 'last_review']];
+
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+const count = (value: unknown): number => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0);
+const costOf = (value: unknown): number | null => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null);
+const timeOf = (value: unknown): string | null => (typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : null);
+const tokensOf = (value: unknown): GateTokens | null => (isObject(value) ? { input: count(value.input), cached_input: count(value.cached_input), output: count(value.output) } : null);
+
+// The ISO start time of an attempt id (yyyymmddThhmmssmmmZ-<hex>).
+export function attemptStart(attempt: string): string | null {
+  const match = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(\d{3})Z-/.exec(attempt);
+  return match === null ? null : `${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}:${match[6]}.${match[7]}Z`;
+}
+
+// Whether two stored times name the same millisecond.
+export const sameTime = (a: string | null, b: string | null): boolean => a !== null && b !== null && Date.parse(a) === Date.parse(b);
+
+// The usage of an attempt whose record could not be read: unknown; a Task check's Codex part too,
+// since whether it had one cannot be known.
+const unknownUsage = (step: UsageStep): Pick<Attempt, 'usd' | 'codex'> => (step === 'codex_gate' ? { codex: null } : step === 'task_check' ? { usd: null, codex: null } : { usd: null });
+
+// The attempts of one step at one place (iteration; null for a Task check): each sidecar's, each
+// sidecar that could not be read (failed: its attempt id) as an attempt of unknown usage, then the
+// classic record's. The classic record is a copy of the attempt that started at its start: dropped
+// beside that attempt's sidecar, and the usage of that attempt when its sidecar could not be read. A
+// classic record without a start cannot be matched to any attempt, so it stays an attempt of its
+// own; so does a classic record that could not be read ('unreadable'), of unknown usage and start:
+// it may copy an attempt whose sidecar was never written. unscanned: the place's sidecars could not
+// be listed, so one more attempt of unknown usage and start stands for those not seen. usage maps a
+// sidecar's metrics.
+function mergeAttempts(step: UsageStep, iteration: number | null, classic: Pick<Attempt, 'started_at' | 'usd' | 'codex'> | 'unreadable' | undefined, sidecars: readonly ReviewResult[], failed: readonly string[], usage: (result: ReviewResult) => Pick<Attempt, 'usd' | 'codex'>, unscanned = false): Attempt[] {
+  const unknown = (source: Attempt['source'], started_at: string | null): Attempt => ({ step, source, iteration, started_at, ...unknownUsage(step) });
+  const attempts: Attempt[] = [
+    ...sidecars.map((result): Attempt => ({ step, source: 'sidecar', iteration, started_at: attemptStart(result.attempt), ...usage(result) })),
+    ...failed.map((attempt) => unknown('sidecar', attemptStart(attempt))),
+    ...(unscanned ? [unknown('sidecar', null)] : []),
+  ];
+  if (classic === 'unreadable') {
+    return [...attempts, unknown('classic', null)];
+  }
+  if (classic === undefined) {
+    return attempts;
+  }
+  const own: Attempt = { step, source: 'classic', iteration, ...classic };
+  const index = classic.started_at === null ? -1 : attempts.findIndex((attempt) => sameTime(attempt.started_at, classic.started_at));
+  if (index < sidecars.length && index >= 0) {
+    return attempts;
+  }
+  if (index >= 0) {
+    attempts[index] = own;
+  } else {
+    attempts.push(own);
+  }
+  return attempts;
+}
+
+// The Claude USD of a sidecar.
+const sidecarUsd = (result: ReviewResult): Pick<Attempt, 'usd'> => ({ usd: result.metrics.cost_usd });
+
+// The tokens of an SDK result message (input with the cache reads and writes, and output), or
+// undefined when it is not one.
+function resultTokens(message: unknown): number | undefined {
+  if (!isObject(message) || message.type !== 'result') {
+    return undefined;
+  }
+  const usage = isObject(message.usage) ? message.usage : {};
+  return count(usage.input_tokens) + count(usage.cache_read_input_tokens) + count(usage.cache_creation_input_tokens) + count(usage.output_tokens);
+}
+
+type EventFacts = Pick<JobFacts, 'landings' | 'landing_undated' | 'ready' | 'results' | 'prompts' | 'says' | 'settles' | 'quick_fixes' | 'accept_events' | 'malformed'>;
+const noEventFacts = (): EventFacts => ({ landings: [], landing_undated: false, ready: [], results: [], prompts: [], says: [], settles: [], quick_fixes: [], accept_events: [], malformed: 0 });
+
+// Whether a line parses to one JSON object with a readable ts, as appendEvent writes each record.
+function oneRecord(line: string): boolean {
+  try {
+    const record: unknown = JSON.parse(line);
+    return isObject(record) && timeOf(record.ts) !== null;
+  } catch { // not JSON: the caller counts the line as malformed
+    return false;
+  }
+}
+
+// One line of events.jsonl into facts. appendEvent writes each record as one JSON object with a
+// ts, so a line that is not one (torn, or glued to the next record: every line is parsed, a line
+// without a mark too, since a damaged mark may have been any record), a record without a readable
+// ts and a user_action of no known action or a Settle without its entry are malformed: counted, and
+// adding nothing more (an undated landing mark still marks the landing undated); so is a gate
+// override whose unapplied is no count, whose Accept still counts with its findings unknown (null).
+// A blank line is skipped.
+function addLine(facts: EventFacts, line: string): void {
+  if (!PROMPT_LINE.test(line) && !EVENT_MARKS.some((mark) => line.includes(mark))) {
+    facts.malformed += line.trim() === '' || oneRecord(line) ? 0 : 1;
+    return;
+  }
+  let record: unknown;
+  try {
+    record = JSON.parse(line);
+  } catch { // not JSON: counted as malformed just below
+    record = undefined;
+  }
+  if (!isObject(record)) {
+    facts.malformed += 1;
+    return;
+  }
+  const ts = timeOf(record.ts);
+  facts.malformed += ts === null ? 1 : 0;
+  const iteration = typeof record.iteration === 'number' && Number.isSafeInteger(record.iteration) ? record.iteration : 0;
+  if (record.type === 'merge_request' || record.type === 'merged_on_target') {
+    if (record.type === 'merge_request' && record.mr_state !== 'merged') {
+      return;
+    }
+    if (ts === null) {
+      facts.landing_undated = true;
+    } else {
+      facts.landings.push({ ts, how: record.type });
+    }
+    return;
+  }
+  if (ts === null) {
+    return;
+  }
+  if (record.type === undefined && isObject(record.state) && typeof record.state.to === 'string') {
+    if (READY_STATES.includes(record.state.to)) {
+      facts.ready.push(ts);
+    }
+    return;
+  }
+  if (record.type === undefined && typeof record.prompt === 'string') {
+    facts.prompts.push(ts);
+    return;
+  }
+  const tokens = record.type === undefined && 'message' in record ? resultTokens(record.message) : record.type === 'review_message' ? resultTokens(record.message) : undefined;
+  if (tokens !== undefined) {
+    const role: TokenRole | undefined = record.type === undefined ? 'implementer' : record.reviewer === REVIEWER ? 'claude_review' : record.reviewer === SIMPLIFIER ? 'simplify' : undefined;
+    if (role !== undefined) {
+      facts.results.push({ role, iteration, ts, tokens });
+    }
+    return;
+  }
+  if (record.type === 'user_action' && record.action === 'say') {
+    facts.says.push(ts);
+  } else if (record.type === 'user_action' && record.action === 'settle' && typeof record.id === 'string') {
+    facts.settles.push({ id: record.id, ts });
+  } else if (record.type === 'user_action') {
+    facts.malformed += 1;
+  } else if (record.type === 'quick_fix' && record.action === 'asked') {
+    facts.quick_fixes.push(ts);
+  } else if (record.type === 'gate_overridden') {
+    // An unapplied that is not a count: the Accept still counts, its findings are unknown.
+    const findings = Number.isSafeInteger(record.unapplied) && count(record.unapplied) === record.unapplied ? count(record.unapplied) : null;
+    facts.malformed += findings === null ? 1 : 0;
+    facts.accept_events.push({ kind: 'gate_override', iteration, ts, findings });
+  } else if ((record.type === 'tests' || record.type === 'e2e') && record.outcome === 'accepted_failing') {
+    facts.accept_events.push({ kind: record.type, iteration, ts, findings: 0 });
+  } else if (record.type === 'simplify_chosen' && record.choice === 'skip') {
+    facts.accept_events.push({ kind: 'simplify_skip', iteration, ts, findings: 0 });
+  }
+}
+
+// The facts of an event log: read line by line up to the size it had when opened, without
+// following a symbolic link; skipped when too large, unreadable when it is not a regular file or a
+// read fails. A missing log has no facts. A log that is read keeps its malformed lines' count.
+async function readEvents(path: string): Promise<{ status: JobFacts['events']; facts: EventFacts }> {
+  const facts = noEventFacts();
+  let handle: FileHandle;
+  try {
+    handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch (error) {
+    return { status: (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'read' : 'unreadable', facts };
+  }
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) {
+      return { status: 'unreadable', facts: noEventFacts() };
+    }
+    if (info.size > STATS_MAX_EVENTS_BYTES) {
+      return { status: 'skipped', facts: noEventFacts() };
+    }
+    if (info.size > 0) {
+      for await (const line of handle.readLines({ start: 0, end: info.size - 1, autoClose: false })) {
+        addLine(facts, line);
+      }
+    }
+    return { status: 'read', facts };
+  } catch { // a read that failed part way: unreadable, its facts dropped
+    return { status: 'unreadable', facts: noEventFacts() };
+  } finally {
+    await handle.close();
+  }
+}
+
+// mtimeMs:size of a path, 0:0 when it cannot be read.
+async function signatureOf(path: string): Promise<string> {
+  try {
+    const info = await lstat(path);
+    return `${info.mtimeMs}:${info.size}`;
+  } catch { // missing or unreadable: signature 0:0
+    return '0:0';
+  }
+}
+
+export class GoalsRecords {
+  // The full reads of a job directory (tests).
+  jobReads = 0;
+  readonly #jobs: JobStore;
+  readonly #kept = new Map<string, { signature: string; facts: JobFacts }>();
+
+  constructor(jobs: JobStore) {
+    this.#jobs = jobs;
+  }
+
+  // Forgets the kept facts of the directories not in present (workspace/name keys).
+  prune(present: ReadonlySet<string>): void {
+    for (const key of this.#kept.keys()) {
+      if (!present.has(key)) {
+        this.#kept.delete(key);
+      }
+    }
+  }
+
+  // The facts of a job directory: kept while its signature (its own and its files' and
+  // iterations' times and sizes) holds, else read again.
+  async job(dir: ReadableDir): Promise<JobFacts> {
+    const base = this.#jobs.dir(dir.workspace, dir.name);
+    const parts = await Promise.all([
+      base, ...['job.json', 'events.jsonl', 'ledger.json', 'decisions.jsonl', USER_ACTION_GAP_FILE].map((name) => join(base, name)),
+      ...Array.from({ length: dir.job.iteration }, (_, index) => this.#jobs.iterationDir(dir.workspace, dir.name, index + 1)),
+    ].map(signatureOf));
+    const signature = parts.join('|');
+    const key = `${dir.workspace}/${dir.name}`;
+    const kept = this.#kept.get(key);
+    if (kept !== undefined && kept.signature === signature) {
+      return kept.facts;
+    }
+    const facts = await this.#read(dir);
+    this.jobReads += 1;
+    this.#kept.set(key, { signature, facts });
+    return facts;
+  }
+
+  async #read(dir: ReadableDir): Promise<JobFacts> {
+    const { workspace, name, job } = dir;
+    const jobs = this.#jobs;
+    let unreadable = 0;
+    const attempt = async <T>(read: () => Promise<T>): Promise<T | undefined> => {
+      try {
+        return await read();
+      } catch (error) { // counted in the job's unreadable, unless it is only missing
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+          unreadable += 1;
+        }
+        return undefined;
+      }
+    };
+    // A classic record of an iteration: undefined when missing, 'unreadable' (counted) when it cannot
+    // be read or is not an object.
+    const classicOf = async (read: () => Promise<unknown>): Promise<Record<string, unknown> | 'unreadable' | undefined> => {
+      try {
+        const record = await read();
+        if (record === undefined || isObject(record)) {
+          return record;
+        }
+      } catch (error) { // missing: none; any other failure: unreadable, below
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+          return undefined;
+        }
+      }
+      unreadable += 1;
+      return 'unreadable';
+    };
+    const events = await readEvents(jobs.eventsPath(workspace, name));
+    // A log that cannot be read counts once; each malformed line of one that is read once more.
+    unreadable += (events.status === 'unreadable' ? 1 : 0) + events.facts.malformed;
+    // The gap file of an action not recorded; one that cannot be looked at may be there too.
+    const gap = await lstat(join(jobs.dir(workspace, name), USER_ACTION_GAP_FILE)).then(() => true, (error: NodeJS.ErrnoException) => {
+      unreadable += error.code === 'ENOENT' ? 0 : 1;
+      return error.code !== 'ENOENT';
+    });
+    const attempts: Attempt[] = [];
+    const acceptFiles: AcceptMark[] = [];
+    for (let number = 1; number <= job.iteration; number += 1) {
+      const meta = await attempt(() => jobs.readMeta(workspace, name, number));
+      attempts.push({ step: 'implementer', source: 'classic', iteration: number, started_at: timeOf(meta?.started_at), usd: costOf(meta?.cost_usd) });
+      const sidecars = await iterationResults(jobs, workspace, name, number);
+      unreadable += sidecars.unreadable;
+      const of = (stem: string): ReviewResult[] => sidecars.results.filter((entry: StemmedResult) => entry.stem === stem).map((entry) => entry.result);
+      const failedOf = (stem: string): string[] => sidecars.failed.filter((entry) => entry.stem === stem).map((entry) => entry.attempt);
+      const classics: Record<string, Record<string, unknown> | 'unreadable' | undefined> = {
+        review: await classicOf(() => jobs.readReview(workspace, name, number)),
+        gate: await classicOf(() => jobs.readGate(workspace, name, number)),
+        simplify: await classicOf(() => jobs.readSimplify(workspace, name, number)),
+        'last-review': await classicOf(() => jobs.readLastReview(workspace, name, number)),
+      };
+      for (const [stem, step] of ITERATION_STEMS) {
+        const record = classics[stem];
+        const gate = step === 'codex_gate';
+        const classic = isObject(record) ? { started_at: timeOf(record.started_at), ...(gate ? { codex: tokensOf(record.tokens) } : { usd: costOf(record.cost_usd) }) } : record;
+        attempts.push(...mergeAttempts(step, number, classic, of(stem), failedOf(stem), (result) => (gate ? { codex: result.metrics.tokens } : sidecarUsd(result)), sidecars.unlisted));
+      }
+      const simplify = classics.simplify;
+      const skipped = isObject(simplify) ? timeOf(simplify.skipped_at) : null;
+      if (skipped !== null) {
+        acceptFiles.push({ kind: 'simplify_skip', iteration: number, ts: skipped, findings: 0 });
+      }
+      const override = await attempt(() => jobs.readGateOverride(workspace, name, number));
+      const at = isObject(override) ? timeOf(override.at) : null;
+      if (override !== undefined && at !== null) {
+        acceptFiles.push({ kind: 'gate_override', iteration: number, ts: at, findings: Array.isArray(override.unapplied) ? override.unapplied.length : null });
+      }
+      for (const kind of ['tests', 'e2e'] as const) {
+        const record: unknown = await attempt(() => jobs.readTests(workspace, name, number, kind));
+        const accepted = isObject(record) && record.outcome === 'accepted_failing' ? timeOf(record.accepted_at) : null;
+        if (accepted !== null) {
+          acceptFiles.push({ kind, iteration: number, ts: accepted, findings: 0 });
+        }
+      }
+    }
+    const ledger = await attempt(() => jobs.readLedger(workspace, name));
+    const settlements = (ledger ?? []).flatMap((entry) => (entry.settled === null || entry.reviewer === SIMPLIFIER || ACCEPT_NOTE.test(entry.settled.note) ? [] : [{ id: entry.id, at: entry.settled.at }]));
+    const decisions = await attempt(() => readOwnFile(join(jobs.dir(workspace, name), 'decisions.jsonl')));
+    const sayDecisions: string[] = [];
+    for (const line of (decisions ?? '').split('\n')) {
+      try {
+        const row: unknown = line.trim() === '' ? undefined : JSON.parse(line);
+        if (isObject(row) && row.action === 'say' && row.actor === 'user' && timeOf(row.ts) !== null) {
+          sayDecisions.push(row.ts as string);
+        }
+      } catch { // a torn or unreadable row: counted once, the others still count
+        unreadable += 1;
+      }
+    }
+    return {
+      workspace, dir: name, archived: dir.archived, ticket: job.ticket, created_at: job.created_at, points: job.points ?? null, mr_merged: job.mr?.state === 'merged', user_actions: job.user_actions === true, actions_gap: gap,
+      events: events.status, ...events.facts, accept_files: acceptFiles, attempts, ledger_settlements: settlements, say_decisions: sayDecisions, unreadable,
+    };
+  }
+
+  // The Task check attempts of a ticket: each stored check record and each sidecar of its
+  // stem, merged as an iteration's are (mergeAttempts); usd the Claude check's, codex present when
+  // the attempt had a Codex part (a record that could not be read: both unknown, since it may have
+  // had one). Records and sidecars that cannot be read count in unreadable; so does, once, a checks
+  // directory that cannot be listed or is not one of its own (a symbolic link), which adds one
+  // attempt of unknown usage for the checks it hides.
+  async checks(workspace: string, ticket: string): Promise<{ attempts: Attempt[]; unreadable: number }> {
+    const dir = join(dirname(this.#jobs.root), 'checks', workspace, ticket);
+    let unreadable = 0;
+    const classics = new Map<string, Pick<Attempt, 'started_at' | 'usd' | 'codex'> | 'unreadable'>();
+    let names: string[] = [];
+    try {
+      const info = await lstat(dir);
+      names = info.isDirectory() ? await readdir(dir) : [];
+      if (!info.isDirectory()) {
+        unreadable += 1;
+      }
+    } catch (error) { // no checks directory: no checks; any other failure counts once
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        unreadable += 1;
+      }
+    }
+    const listed = unreadable === 0;
+    for (const name of names.sort()) {
+      const stem = CHECK_FILE.exec(name)?.[1];
+      if (stem === undefined) {
+        continue;
+      }
+      try {
+        const record: unknown = JSON.parse((await readOwnFile(join(dir, name))) ?? 'null');
+        if (!isObject(record)) {
+          throw new Error('not a check record');
+        }
+        classics.set(stem, { started_at: timeOf(record.started_at), usd: costOf(record.cost_usd), ...(isObject(record.codex) ? { codex: tokensOf(record.codex.tokens) } : {}) });
+      } catch { // gone, linked or malformed: counted once, an attempt of unknown usage
+        unreadable += 1;
+        classics.set(stem, 'unreadable');
+      }
+    }
+    const sidecars = await ticketCheckResults(this.#jobs, workspace, ticket);
+    // A directory that could not be listed counts once, above, and stands for the checks not seen
+    // as one attempt of unknown usage.
+    unreadable += listed ? sidecars.unreadable : 0;
+    const stems = new Set([...classics.keys(), ...sidecars.results.map((entry) => entry.stem), ...sidecars.failed.map((entry) => entry.stem)]);
+    const attempts: Attempt[] = !listed || sidecars.unlisted ? mergeAttempts('task_check', null, undefined, [], [], () => ({}), true) : [];
+    for (const stem of [...stems].sort()) {
+      const own = sidecars.results.filter((entry) => entry.stem === stem).map((entry) => entry.result);
+      const failed = sidecars.failed.filter((entry) => entry.stem === stem).map((entry) => entry.attempt);
+      attempts.push(...mergeAttempts('task_check', null, classics.get(stem), own, failed, (result) => ({ usd: result.metrics.cost_usd, ...(result.metrics.codex !== undefined ? { codex: result.metrics.codex.tokens } : {}) })));
+    }
+    return { attempts, unreadable };
+  }
+}

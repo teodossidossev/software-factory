@@ -14,7 +14,7 @@ import { runGit } from '../git.js';
 import { claudeReviewDecision, fixSessionDecision } from '../config.js';
 import { buildsOnPoint, buildsOnTarget, notReadyAtStart } from '../builds-on.js';
 import { startBranch, taskContinues } from '../continues.js';
-import { checkTransition, claudeReviews, type Handover, type Job, type JobState, now, RESTARTABLE_STATES, runningJobs, TERMINAL_STATES } from '../jobs.js';
+import { checkTransition, claudeReviews, type Handover, type Job, type JobState, now, RESTARTABLE_STATES, runningJobs, type TaskPoints, TERMINAL_STATES } from '../jobs.js';
 import { resolveTarget } from '../mr.js';
 import { copyKept, type Kept, logKeptStays, saveKept } from './kept-files.js';
 import { removeSandboxPlaceholders } from '../placeholders.js';
@@ -23,7 +23,7 @@ import { configDir, type Workspace } from '../registry.js';
 import { collectStartRules, writeJobRules } from '../rules-docs.js';
 import { Runners } from '../runner.js';
 import { jobSkills, recordSkills } from '../skills.js';
-import { isDraft, parseFrontMatter, readTask, TASK_DIR, taskBuildsOn, type TaskFixSession, taskFixSession, taskImportant, type TaskReview, taskReview, taskSha256, TICKET_DESCRIPTION, TICKET_PATTERN } from '../task-file.js';
+import { isDraft, parseFrontMatter, readTask, TASK_DIR, taskBuildsOn, type TaskFixSession, taskFixSession, taskImportant, taskPoints, type TaskReview, taskReview, taskSha256, TICKET_DESCRIPTION, TICKET_PATTERN } from '../task-file.js';
 import { addWorktree, deleteBranch, removeWorktree } from '../worktree.js';
 import type { JobStorePort, LockPort, RunnerPort, SettingsPort } from './ports.js';
 import { checkNotInCheckout } from './errors.js';
@@ -52,7 +52,8 @@ interface BuildsOnStart {
 }
 
 // What a start reads from the Task file: the job's base, continues, builds_on and branch, its
-// review and fix_session keys, whether it is important, and the Task text they were read from.
+// review and fix_session keys, whether it is important, its points (taskPoints: invalid_content
+// refuses the start before anything changes), and the Task text they were read from.
 interface Plan {
   base: string;
   continues: string | null;
@@ -62,6 +63,7 @@ interface Plan {
   review: TaskReview | undefined;
   fixSession: TaskFixSession | undefined;
   important: boolean;
+  points: TaskPoints | undefined;
 }
 
 // How long sf restart waits for origin to say whether the old branch was pushed.
@@ -268,7 +270,7 @@ export class StartPart {
     }
     return {
       base: fields.get('base')!, continues: taskContinues(fields), buildsOn: { ticket: buildsOn, commit }, branch: branchName(ticket, fields.get('title')!), content, review: taskReview(fields),
-      fixSession: taskFixSession(fields), important: taskImportant(fields),
+      fixSession: taskFixSession(fields), important: taskImportant(fields), points: taskPoints(fields),
     };
   }
 
@@ -303,7 +305,7 @@ export class StartPart {
     });
   }
 
-  // Writes the record of a new job in starting (the ticket's directory must be free); under the lock. Decided here, once: the job's Claude review (claude_review, its review_setup event), the session of its fix rounds (fix_session, its fix_session_setup event), its skills (synced, its skills event) and whether it is important (important).
+  // Writes the record of a new job in starting (the ticket's directory must be free); under the lock. Decided here, once: the job's Claude review (claude_review, its review_setup event), the session of its fix rounds (fix_session, its fix_session_setup event), its skills (synced, its skills event), whether it is important (important) and its points (points, frozen); its Say and Settle are recorded as user_action events (user_actions).
   // by: who started it (the run queue, sf start, sf restart).
   async #claim(workspace: Workspace, ticket: string, plan: Plan, images: ResolvedImage[], by: Decider): Promise<Claimed> {
     const { base, continues, buildsOn, branch } = plan;
@@ -314,8 +316,8 @@ export class StartPart {
     const job: Job = {
       workspace: workspace.name, ticket, branch, base, continues, builds_on: buildsOn.ticket, builds_on_commit: buildsOn.commit, base_commit: null, state: 'starting', worktree, prepared_commit: null,
       iteration: 0, fixes: 0, gate_fixes: 0, gate_tokens: 0, session_id: null, mr: null, target_commit: null, mr_attempts: 0, mr_conflict_turn: false, created_at: created, updated_at: created, claude_review: setup.claude_review,
-      fix_session: fixSession.fix_session, findings_checklist: null,
-      ...(plan.important ? { important: true as const } : {}),
+      fix_session: fixSession.fix_session, findings_checklist: null, user_actions: true,
+      ...(plan.important ? { important: true as const } : {}), ...(plan.points !== undefined ? { points: plan.points } : {}),
     };
     checkTransition(null, 'starting', 'create');
     const write = async (): Promise<void> => {

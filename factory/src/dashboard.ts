@@ -53,6 +53,7 @@ import { DASHBOARD_TOKEN_FILE as TOKEN_FILE, readTokenFile } from './secrets.js'
 import type { Setup } from './setup.js';
 import type { TaskChecks } from './task-check.js';
 import { TicketHistory } from './ticket-history.js';
+import { Goals } from './goals.js';
 import { Stats } from './stats.js';
 
 // The dashboard token's file: src/secrets.ts's.
@@ -89,7 +90,7 @@ const SECURITY_HEADERS = {
 // The dashboard's script: classic scripts that share the page's globals, in load order.
 // dashboard.html has one deferred <script> per entry, in this order; nothing at the top level of a
 // file uses a name defined in a later one.
-export const DASHBOARD_SCRIPTS = ['core.js', 'pin-selector.js', 'job-screens.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'board.js', 'coordinator.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'skills.js', 'health.js', 'pins.js', 'main.js'] as const;
+export const DASHBOARD_SCRIPTS = ['core.js', 'pin-selector.js', 'job-screens.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'board.js', 'coordinator.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'goals.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'skills.js', 'health.js', 'pins.js', 'main.js'] as const;
 export type DashboardScript = (typeof DASHBOARD_SCRIPTS)[number];
 // The files of each entry of DASHBOARD_SCRIPTS, in load order: url, the file
 // served, is the build output dist/web/<name>.js; source, the file written by hand, is
@@ -397,6 +398,8 @@ export async function startDashboard(
   const history = new TicketHistory(stateDir);
   // The Stats page's numbers, with their caches.
   const stats = new Stats(stateDir, jobs);
+  // The Goals page's weeks, with their kept records.
+  const goals = new Goals(stateDir, jobs);
   // The local port accepts loopback Hosts and Origins only, and ignores any
   // Tailscale-User-* header. The validators' package loads here (in sf serve, after the MCP server loaded it).
   const { hostHeaderValidation, localhostOriginValidation } = await import('@modelcontextprotocol/node');
@@ -453,7 +456,7 @@ export async function startDashboard(
   // origin, the exact origin of the page, is known once the listener has its port.
   const ctx: DashboardContext = {
     stateDir, gateOn, remoteOrigins, onWorkspacesChanged, jobs, actions, setup, checks, queue, digests, health, planner, issues, worklog, prototypes, tokenText, cookies, files, streams,
-    toolCalls, changes, history, stats, send, empty, body, refuseRead, jobsOf, origin: '',
+    toolCalls, changes, history, stats, goals, send, empty, body, refuseRead, jobsOf, origin: '',
   };
   const feed = changeFeed(ctx);
   const reads = readHandlers(ctx);

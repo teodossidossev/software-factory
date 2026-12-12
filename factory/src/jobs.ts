@@ -14,7 +14,8 @@ import * as z from 'zod/v4';
 import { writeFileAtomic, writeFileAtomicWith } from './atomic.js';
 import { FactoryError } from './errors.js';
 import type { CodexRunSettings } from './gate.js';
-import { GATE_LEVELS, type GateLevel } from './gate-level.js';
+import { GATE_LEVELS } from './gate-level.js';
+import type { EventRecord } from './job-events.js';
 import type { LastReviewRecord, SkillCopy } from './last-review.js';
 import { type LedgerEntry, ledgerSchema } from './ledger.js';
 import type { ReviewItem, ReviewMethod } from './review.js';
@@ -185,6 +186,9 @@ export function renderTransitions(): string {
 
 const timestamp = z.iso.datetime();
 const commit = z.string().regex(/^[0-9a-f]{40,64}$/);
+// The points a Task file may give its ticket (`points:`, src/task-file.ts).
+export const TASK_POINTS = [1, 2, 3, 5, 8, 13] as const;
+export type TaskPoints = (typeof TASK_POINTS)[number];
 
 // The steps of a hand-over that change the checkout; recorded before the change, so
 // recover() can repair one that was cut off.
@@ -259,6 +263,10 @@ const jobSchema = z.strictObject({
   gate_budget_from: z.number().int().min(0).optional(),
   // The ticket is important: its Task file said important: true at Start. Absent: not important.
   important: z.literal(true).optional(),
+  // The Task file's points (src/task-file.ts, taskPoints) as read when the job was claimed, never changed after; absent: unpointed.
+  points: z.literal(TASK_POINTS).optional(),
+  // The job's Say and Settle are recorded as user_action events (src/user-actions.ts), set when it is claimed; absent: a job claimed before they were.
+  user_actions: z.literal(true).optional(),
   // The iteration the simplification pass started on, written before it runs; absent until then. Once set, the pass never runs again on the job, whatever became of that run.
   simplify_iteration: z.number().int().min(1).optional(),
   // Whether the Claude review runs on the job, decided at Start (SF_CLAUDE_REVIEW, the Task file's
@@ -474,93 +482,8 @@ export interface Iteration {
   meta: IterationMeta;
 }
 
-// One line of events.jsonl: an SDK message, a prompt sent, a state change, a failed notification,
-// removed placeholders, or a review's outcome, Codex event or Claude message.
-export type EventRecord = { ts: string; iteration: number } & (
-  | { message: unknown }
-  // A prompt sent to the Implementer, with the names, types and sizes of its image blocks, never their bytes; mr_conflict: sent in MR preparation's conflict turn (preparing_mr with mr_conflict_turn); by: who sent it, recorded as it is written (ImplementerSession.send): only a 'user' prompt is the user's message, never one without it; said: a 'user' prompt's own words when the factory put its text before them (a Resume's message after the rule blocks), the message itself.
-  | { prompt: string; images?: Array<{ name: string; type: string; bytes: number }>; mr_conflict?: true; by?: 'user' | 'factory'; said?: string }
-  | { state: { from: JobState | null; to: JobState; error?: { code: string; message: string } } }
-  | { type: 'notify_failed'; channel: string; message: string }
-  // Sandbox placeholders the factory removed from the work checkout (src/placeholders.ts).
-  | { type: 'placeholders_removed'; paths: string[] }
-  // The outcome of a review, Claude's or the gate's (reviewer codex); ignored when
-  // the job had moved on before it ended.
-  // effective: the verdict the factory acted on when it is not the reviewer's: clean for a
-  // fix with nits only, fix for a clean that leaves an undeclared sensitive path unaccepted.
-  | { type: 'review'; reviewer: string; verdict: 'clean' | 'fix'; items: number; effective?: 'clean' | 'fix'; ignored?: true }
-  | { type: 'review_failed'; reviewer: string; error: string; ignored?: true }
-  // The reviewers live: one JSONL event of the Codex gate's stdout, one SDK message of the
-  // Claude review session; truncated when cut to MAX_LIVE_EVENT_BYTES (cutEvent).
-  | { type: 'gate_event'; reviewer: string; event: unknown; truncated?: true }
-  | { type: 'review_message'; reviewer: string; message: unknown; truncated?: true }
-  // The user accepted the iteration over the stopped gate: the code it stopped with and
-  // the number of Codex items not applied (0 when the gate failed or did not run).
-  | { type: 'gate_overridden'; code: string; unapplied: number }
-  // Whether the Claude review runs on the job, decided at Start, and why.
-  | { type: 'review_setup'; claude_review: boolean; reason: string }
-  // The session of the job's fix rounds, decided at Start, and why (src/config.ts, fixSessionDecision).
-  | { type: 'fix_session_setup'; fix_session: 'fresh' | 'resume'; reason: 'setting' | 'task' | 'alternate' }
-  | { type: 'findings_checklist_unavailable'; message: string }
-  // The gate level of the iteration: the level, whether the gate runs, and why.
-  | { type: 'gate_level'; level: GateLevel; ran: boolean; reasons: string[] }
-  // The simplification pass: its outcome (the suggestions offered, those the factory
-  // dropped, or its error), and the user's choice on the offer (simplify or skip).
-  | { type: 'simplify'; reviewer: string; suggestions: number; dropped: number; error?: string; ignored?: true }
-  | { type: 'simplify_chosen'; choice: 'simplify' | 'skip'; suggestions: number }
-  // The last review of the iteration: its comments, or its error (timed_out: it reached its time
-  // limit); ignored when the job had moved on before it ended.
-  | { type: 'last_review'; comments: number; error?: string; timed_out?: true; ignored?: true }
-  // A step the user's Pause interrupted: the turn, or a round of a reviewer, thrown away
-  // and run again on Resume; never a verdict.
-  // A usage limit interrupts the same way: the job parks in waiting_limit.
-  | { type: 'interrupted'; step: PauseStep; reviewer?: string }
-  // The images of the job, resolved and copied at Start, Restart or a Resume that found them
-  // changed: name, type, size and sha256 of each, never their bytes.
-  | { type: 'attachments'; images: Array<{ name: string; type: string; bytes: number; sha256: string }> }
-  // The Task file changed while the job was paused: the sha256 the job had, and the new one.
-  | { type: 'task_changed'; from: string | null; to: string }
-  // An Implementer turn ended at the turn limit while making progress and the factory sent a continuation: its
-  // number in the chain, the chain's allowance, the turn's maxTurns, the worktree's changed paths and tool calls.
-  | { type: 'turn_limit_continued'; continued: number; allowed: number; max_turns: number; changed_paths: number; tool_calls: number }
-  // A turn's stream stayed open waited_s seconds after its result: Claude Code ended, the result kept. A Bash call hung (src/tool-stall.ts): its command on one line, how long it was open, why (no command process, or past the tool's cap), and whether the turn's instruction went again or the job stopped.
-  | { type: 'turn_stream_stuck'; waited_s: number } | { type: 'tool_stalled'; tool: 'Bash'; command: string; open_s: number; reason: 'no_process' | 'past_cap'; action: 'resent' | 'stopped' }
-  // The merge request on the Git host: opened, reused (already open for the branch), merged by the
-  // factory; by sf mr status, updated (merged or closed on the host) or found (open for the branch).
-  // mr_state, not state: a record with state is a state change.
-  | { type: 'merge_request'; action: 'created' | 'reused' | 'merged' | 'updated' | 'found'; host: JobMr['host']; number: number; url: string; mr_state: JobMr['state']; merge_commit?: string }
-  // The hand-over to the user's checkout: done, ended (by Ask for changes, Take it back, the
-  // push or abort, with the record as it was), or a note (a worktree that could not be removed, the
-  // files Ask for changes left in the checkout because they changed).
-  | { type: 'handover'; action: 'handed_over' | 'ended' | 'note'; handover?: Handover; note?: string }
-  // The user's own push of a handed-over branch, found on origin: the commit, and whether
-  // its tree is the job's commit's (null when the commit is not known locally).
-  | { type: 'handover_pushed'; commit: string; same_tree: boolean | null }
-  // The user marked a handed-over job done: they merged its changes another way (sf handed-done --merged).
-  | { type: 'handover_marked_done' }
-  // MR preparation committed nothing because the worktree no longer matched the reviewed
-  // iteration (the record's iteration): the first MAX_UNREVIEWED_PATHS paths that differ (null:
-  // not known) and how many more (0 with null).
-  | { type: 'unreviewed_change'; paths: string[] | null; more: number }
-  // The factory removed the config lock Claude Code's sandbox left in the workspace checkout's Git
-  // directory (src/sandbox-lock.ts): its path.
-  | { type: 'sandbox_lock_removed'; path: string }
-  // The MR text: the user saved their own or reset it to the factory's (with the branch
-  // and base the save set, when it changed them), or a new Clean wrote a new factory text and kept
-  // the user's.
-  | { type: 'mr_edited'; action: 'saved' | 'reset' | 'factory_new'; branch?: string; base?: string }
-  | import('./test-command.js').TestsEvent // the test step's: waiting for the test lane or running without it, the run started, how it ended or its Accept
-  | import('./e2e-command.js').E2eEvent // the e2e step's: waiting for the host-wide lock, the run started, how it ended or its Accept
-  // skills: what a job uses, once at its start (src/skills.ts); skill_missing: the Implementer's session listed no such skill (its slash command reached the model as plain text).
-  | import('./skills.js').SkillsEvent | { type: 'skill_missing'; skill: string }
-  | import('./quick-fix.js').QuickFixEvent // a quick fix asked, then quick (no review) or full (the review round)
-  // The merge check before sf mr merge (src/merge-check.ts): its last base commit (null: none), how it ended, its last run's tree, its command and the run its last run reused; waiting for the test lane (its holder), running without it (why).
-  | { type: 'merge_checked'; base_commit: string | null; outcome: 'passed' | 'failed' | 'conflict' | 'timed_out' | 'aborted'; duration_ms: number; tree?: string; command?: string; reused?: import('./test-command.js').ReusedRun }
-  | { type: 'merge_check_waiting'; holder: string }
-  | { type: 'merge_check_lane_skipped'; reason: string }
-  // Landed on the target, then archived; how (absent: base): the pass found commit on the target, the host said merge request mr merged, or the user's Merged — archive.
-  | { type: 'merged_on_target'; commit: string | null; target: string; how?: 'base' | 'host' | 'user'; mr?: number }
-);
+// One line of events.jsonl, by its shape: src/job-events.ts.
+export type { EventRecord } from './job-events.js';
 
 // The bound of one reviewer event or message in events.jsonl, in bytes of its JSON.
 export const MAX_LIVE_EVENT_BYTES = 16 * 1024;

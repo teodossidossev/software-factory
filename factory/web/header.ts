@@ -22,6 +22,7 @@ const PAGE_OPEN: Readonly<Record<string, () => void>> = {
   digest: () => openDigest(null),
   worklog: () => openWorklog(),
   stats: () => openStats(),
+  goals: () => openGoals(),
   'merge-requests': () => openMergeRequests(),
   archived: () => openArchived(),
   workspaces: () => openWorkspaces(),

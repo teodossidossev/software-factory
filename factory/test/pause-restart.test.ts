@@ -1,8 +1,8 @@
 // End to end, split from test/pause.test.ts so that no file runs near run-tests' per-file limit:
 // Restart (the archive, the branch deleted only when safe, the refusals for a branch with commits
 // and a pushed one, --keep-files) and the coding rules of a Resume that opens a new session and of
-// a Restart (SF-059). Pause and Resume themselves are test/pause.test.ts's; the shared helpers are
-// test/support/pause.ts's.
+// a Restart (SF-059), and the Task's points a Restart freezes anew. Pause and Resume themselves are
+// test/pause.test.ts's; the shared helpers are test/support/pause.ts's.
 import assert from 'node:assert/strict';
 import { chmod, mkdir, open, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -10,7 +10,7 @@ import { mock, test } from 'node:test';
 import { JobStore } from '../src/jobs.js';
 import { firstPrompt } from '../src/execution.js';
 import { copyEntry, copyKept, saveKept } from '../src/execution/kept-files.js';
-import { taskSha256 } from '../src/task-file.js';
+import { taskSha256, writeTask } from '../src/task-file.js';
 import { call, fakeLog, git, newEnv, newRepo, putRules, putTask, runCli, script, serve, stop, task, turnsStarted, waitFor, jobPrompt } from './support/harness.js';
 import { exists, LONG, worktreeOf } from './support/pause.js';
 
@@ -395,6 +395,48 @@ test('Restart never deletes a branch with commits or a pushed branch: refused wi
       assert.equal(await exists(worktreeOf(env, ticket!)), true);
       assert.equal((await readdir(join(env.state, 'jobs', 'app'))).filter((name) => name.startsWith(`${ticket}.`)).length, 0);
     }
+  } finally {
+    await stop(served);
+  }
+});
+
+test('Restart and points: a job without points (a legacy job) restarts with the Task\'s points now, a value not allowed refuses before anything is archived, a later Restart takes a fresh snapshot', async () => {
+  const env = await newEnv('restart-points');
+  const repo = await newRepo(env, 'restart-points-repo', false);
+  const jobs = new JobStore(env.state);
+  const put = (line: string): Promise<unknown> => writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, 'R-5', task('R-5', 'Points').replace('---\n', `---\n${line}`), jobs);
+  const archived = async (): Promise<string[]> => (await readdir(join(env.state, 'jobs', 'app'))).filter((name) => name.startsWith('R-5.'));
+  await put('');
+  await script(env, [{ write: { 'a.txt': 'a\n' } }, { write: { 'b.txt': 'b\n' } }, { write: { 'c.txt': 'c\n' } }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'R-5' });
+    await waitFor(served, 'R-5', 'awaiting_review', 1);
+    const legacy = (await jobs.read('app', 'R-5'))!;
+    assert.equal(legacy.points, undefined);
+    assert.equal((await runCli(env, ['abort', 'app', 'R-5'])).code, 0);
+
+    await put('points: 3\n');
+    assert.equal((await runCli(env, ['restart', 'app', 'R-5'])).code, 0);
+    await waitFor(served, 'R-5', 'awaiting_review', 1);
+    assert.equal((await jobs.read('app', 'R-5'))!.points, 3);
+    assert.equal((await archived()).length, 1);
+    // The archived job keeps what it had: no points.
+    assert.doesNotMatch(await readFile(join(env.state, 'jobs', 'app', (await archived())[0]!, 'job.json'), 'utf8'), /"points"/);
+    assert.equal((await runCli(env, ['abort', 'app', 'R-5'])).code, 0);
+
+    // Refused before anything changes: the job stays aborted with its 3 points, nothing more archived.
+    await put('points: 7\n');
+    const refusedRestart = await runCli(env, ['restart', 'app', 'R-5']);
+    assert.equal(refusedRestart.code, 1);
+    assert.match(refusedRestart.stderr, /points must be one of 1, 2, 3, 5, 8, 13, or the key left out\./);
+    const kept = (await jobs.read('app', 'R-5'))!;
+    assert.deepEqual([kept.state, kept.points, (await archived()).length], ['aborted', 3, 1]);
+
+    await put('points: 13\n');
+    assert.equal((await runCli(env, ['restart', 'app', 'R-5'])).code, 0);
+    await waitFor(served, 'R-5', 'awaiting_review', 1);
+    assert.deepEqual([(await jobs.read('app', 'R-5'))!.points, (await archived()).length], [13, 2]);
   } finally {
     await stop(served);
   }

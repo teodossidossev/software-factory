@@ -149,35 +149,67 @@ function stemOf(stem: string, place: number | null | 'job', last: number): { ste
   return step === undefined ? undefined : { step, iteration: place };
 }
 
+// A result read back with the classic stem its file name carries (review, gate, a Task check's
+// 16 hex, tests-<N>, ...): what matches it to its classic record.
+export interface StemmedResult {
+  stem: string;
+  result: ReviewResult;
+}
+
+// What readStemmed read: the results; failed: the stem and attempt id of each file named as a result
+// that could not be read (linked, not a regular file, a failed read), parsed, or agree with its name;
+// unreadable: those files, plus one when the directory is there but cannot be listed or is not one of
+// its own; unlisted: that directory is so, and its results are not known.
+export interface StemmedResults {
+  results: StemmedResult[];
+  failed: Array<{ stem: string; attempt: string }>;
+  unreadable: number;
+  unlisted: boolean;
+}
+
 // The results in dir whose stem names a step (stemOf), each one the name, the step and the
 // iteration it claims agree with; any other file, or one that cannot be read, is left out. last: the
 // job's iteration; only: the one attempt to read, when given.
 async function readResults(dir: string, place: number | null | 'job', last: number, only?: string): Promise<ReviewResult[]> {
+  return (await readStemmed(dir, place, last, only)).results.map((entry) => entry.result);
+}
+
+// readResults with each result's stem, and the files it left out (a file gone since the listing is
+// not one).
+async function readStemmed(dir: string, place: number | null | 'job', last: number, only?: string): Promise<StemmedResults> {
   let names: string[];
   try {
     await ownDirectory(dir);
     names = await readdir(dir);
-  } catch { // no directory (yet), or not one of its own: no results there
-    return [];
+  } catch (error) { // no directory (yet): no results there; one not of its own or not listed: one left out
+    const unlisted = (error as NodeJS.ErrnoException).code !== 'ENOENT';
+    return { results: [], failed: [], unreadable: unlisted ? 1 : 0, unlisted };
   }
-  const results: ReviewResult[] = [];
+  const read: StemmedResults = { results: [], failed: [], unreadable: 0, unlisted: false };
   for (const name of names) {
     const match = RESULT_NAME.exec(name);
     const named = match === null ? undefined : stemOf(match[1]!, place, last);
     if (match === null || named === undefined || (only !== undefined && match[2] !== only)) {
       continue;
     }
+    let result: ReviewResult | undefined;
     try {
       const text = await readOwnFile(join(dir, name));
-      const result = text === undefined ? undefined : parseResult(JSON.parse(text));
-      if (result !== undefined && result.step === named.step && result.attempt === match[2] && result.iteration === named.iteration) {
-        results.push(result);
+      if (text === undefined) { // gone since the listing
+        continue;
       }
+      result = parseResult(JSON.parse(text));
     } catch { // an unreadable, linked or malformed file: a gap, the other results still show
-      continue;
+      result = undefined;
+    }
+    if (result !== undefined && result.step === named.step && result.attempt === match[2] && result.iteration === named.iteration) {
+      read.results.push({ stem: match[1]!, result });
+    } else {
+      read.failed.push({ stem: match[1]!, attempt: match[2]! });
+      read.unreadable += 1;
     }
   }
-  return results;
+  return read;
 }
 
 // The results of a job, for its page: every iteration's, the command steps' of the job's directory
@@ -191,6 +223,20 @@ export async function jobReviewResults(jobs: JobStore, job: Pick<Job, 'workspace
   results.push(...(await readResults(jobs.dir(job.workspace, job.ticket), 'job', job.iteration)));
   results.push(...(await readResults(join(dirname(jobs.root), 'checks', job.workspace, job.ticket), null, job.iteration)));
   return results.sort((a, b) => (a.attempt < b.attempt ? -1 : a.attempt > b.attempt ? 1 : 0));
+}
+
+// The results of one iteration of a job directory, current or archived (name: its directory's name,
+// as JobStore.listAll gives it), each with its classic stem (review, gate, last-review, simplify),
+// as jobReviewResults reads them, and the files left out. Never throws.
+export function iterationResults(jobs: JobStore, workspace: string, name: string, iteration: number): Promise<StemmedResults> {
+  return readStemmed(jobs.iterationDir(workspace, name, iteration), iteration, iteration);
+}
+
+// The results of a ticket's Task checks, of every version of its Task file, each with its stem (the
+// first 16 hex of the checked text's sha256: its classic record's name), as jobReviewResults reads
+// them, and the files left out. Never throws.
+export function ticketCheckResults(jobs: JobStore, workspace: string, ticket: string): Promise<StemmedResults> {
+  return readStemmed(join(dirname(jobs.root), 'checks', workspace, ticket), null, 0);
 }
 
 // The result of the job's command step at attempt that lists the evidence file at path, read back

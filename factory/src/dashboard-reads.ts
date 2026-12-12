@@ -1,6 +1,6 @@
 // The dashboard's reads: the GET route table (the page's files, the JSON payloads, a job's
 // detail, Stream, MR text, Merge request screen, Changes and iteration files, a command step's
-// evidence file, the Stats page, the
+// evidence file, the Stats page, the Goals page, the
 // digests, the daily worklog, the health checks, the coordinator's state, a workspace's vision page, a ticket's
 // prototypes, the pins, the planned ticket page, a ticket's planner session, a Task file, a
 // ticket's images, a workspace's merge requests) and the Task check's GET. Nothing here changes
@@ -83,7 +83,7 @@ export async function coordinatorView(stateDir: string, jobs: JobStore): Promise
 // route: a GET through the route table, an empty 404 when no route matches; checkView: GET
 // api/tickets/<ws>/<ticket>/check.
 export function readHandlers(ctx: DashboardContext) {
-  const { jobs, actions, setup, checks, queue, digests, worklog, health, planner, prototypes, gateOn, files, changes, history, stats, empty, body, refuseRead, jobsOf } = ctx;
+  const { jobs, actions, setup, checks, queue, digests, worklog, health, planner, prototypes, gateOn, files, changes, history, stats, goals, empty, body, refuseRead, jobsOf } = ctx;
 
   // The GET routes, matched in order against the path: a pattern's segments must equal the path's,
   // "*" stands for any one segment and hands it to the handler; when, if given, must hold too. A
@@ -95,6 +95,7 @@ export function readHandlers(ctx: DashboardContext) {
     { pattern: 'api/tickets', handler: async ({ res }) => sendJson(res, 200, await ticketsPayload(setup, checks, queue)) },
     // api/stream is the change feed's (src/dashboard-changes.ts openStream); startDashboard's handle sends it there.
     { pattern: 'api/stats', handler: ({ res, query }) => statsView(res, query) },
+    { pattern: 'api/goals', handler: ({ res, query }) => goalsView(res, query) },
     // The health checks' last result.
     { pattern: 'api/health', when: (query) => health !== undefined && noQuery(query), handler: ({ res }) => sendJson(res, 200, health!.list()) },
     // The coordinator's state (src/coordinator.ts), which sf coordinator writes; POST api/coordinator/request writes its status_requested_at;
@@ -322,6 +323,18 @@ export function readHandlers(ctx: DashboardContext) {
       return;
     }
     sendJson(res, 200, await stats.compute({ days: days satisfies StatsDays, workspace }));
+  }
+
+  // GET api/goals[?workspace=<name>]: the Goals page's payload. Any other key or value or a
+  // repeated key is an empty 404.
+  async function goalsView(res: ServerResponse, query: URLSearchParams): Promise<void> {
+    const keys = [...query.keys()];
+    const workspace = query.get('workspace');
+    if (keys.some((key) => key !== 'workspace') || keys.length > 1 || (workspace !== null && !WORKSPACE_NAME_PATTERN.test(workspace))) {
+      empty(res, 404);
+      return;
+    }
+    sendJson(res, 200, await goals.compute({ workspace }));
   }
 
   // GET api/jobs/<ws>/<ticket>/changes: the base and the published iterations; with

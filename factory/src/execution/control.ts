@@ -29,6 +29,7 @@ import type { ExclusiveScope, Resumed, Retired } from './dto.js';
 import { checkNotInCheckout } from './errors.js';
 import { firstPrompt, imagesChangedNote, readJobFindings, sessionBlocks } from './prompts.js';
 import { exists, type FixOptions, gateSkipped } from './shared.js';
+import { recordSay } from '../user-actions.js';
 
 // What ControlPart calls of the other parts, by just those methods.
 export interface ControlHandover {
@@ -440,6 +441,9 @@ export class ControlPart {
         // factory's "Continue where you stopped." (or first prompt).
         const by = message.trim() !== '' ? 'user' : 'factory';
         this.#peers.turns.session(next, workspace).send(factoryPrompt(text, ticket, next.iteration + 1, this.#peers.turns.imagesLine(next), next.base_commit, workspace.testCommand !== undefined), DENIED_TOOLS, blocks, by, by === 'user' ? message : undefined);
+        if (by === 'user') {
+          await recordSay(this.#store.jobs, workspaceName, ticket, next.iteration);
+        }
       } else {
         // The reviewers read the new Task file (copyTask writes it into the worktree and as their copy,
         // review-task.md) and its sha256 is recorded; task.md keeps what the Implementer was last given,

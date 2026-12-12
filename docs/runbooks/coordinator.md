@@ -108,6 +108,15 @@ rule changes, change it here, through a pull request like any other change.
     it records their approval of that revision in the ticket's History once. `task_changed` means
     the file changed since they read it: show them the new version and ask again; never approve
     without the sha256 they saw.
+  - Proposed points (a workflow workspace, a Task without `points:`): wait until `task_check`
+    reports neither `running` nor `pending`. Show the user its `points_proposal`: the proposed
+    value (or the split advice) and the reason. For a numeric proposal, take both digests from it:
+    `points_proposal.sha256` (the Task file's own sha256, not the top-level `sha256`) and
+    `points_proposal.proposal_id`. Only on their explicit yes to the plan and those points, run
+    `sf plan approve <ws> <ticket> --sha256 <its sha256> --proposal <its proposal_id>`: it writes
+    `points: N` into the Task file and approves that revision. A yes to the plan alone is
+    `--sha256` without `--proposal`. On `task_changed`, the Task file or the estimate changed: read
+    `task_check` again, show the new proposal and ask for a fresh yes.
   - `sf coordinator` shows what the card shows. The answers to your questions come in the chat.
   - A click on Zen's screen on the card asks you for a status. Keep
     `sf coordinator wait-request` running in the background: start it once per session, after

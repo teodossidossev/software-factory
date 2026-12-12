@@ -882,10 +882,10 @@ export class Setup {
   }
 
   // Approve plan (sf plan approve, the ticket page): refused as a ticket action (a live job too), then src/plan-approval.ts.
-  approvePlan(name: string, ticket: string, expectedSha256?: string): Promise<PlanApproval> {
+  approvePlan(name: string, ticket: string, expectedSha256?: string, proposalId?: string): Promise<PlanApproval> {
     return this.#exclusive(async () => {
       if (this.#history === undefined) throw new FactoryError('setup_unavailable', 'The ticket history is not available.');
-      return approvePlan((await this.#ticketTarget(name, ticket)).workspace, ticket, this.#history, expectedSha256);
+      return approvePlan((await this.#ticketTarget(name, ticket)).workspace, ticket, this.#history, this.#jobs, expectedSha256, proposalId);
     });
   }
 

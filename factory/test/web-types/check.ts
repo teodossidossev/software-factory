@@ -203,6 +203,7 @@ export interface Checks {
   MergeRequestStatus: Copy<MergeRequestStatus, NonNullable<Awaited<ReturnType<ServerActions['mergeRequestStatus']>>['status']>>;
   CheckOutput: Copy<CheckOutput, NonNullable<NonNullable<ServerCheckView['check']>['output']>>;
   CheckView: Copy<CheckView, ServerCheckView>;
+  PointsProposal: Copy<PointsProposal, NonNullable<ServerCheckView['points_proposal']>>;
   ChangesIndex: Copy<ChangesIndex, Awaited<ReturnType<Changes.Changes['index']>>>;
   ListedFile: Copy<ListedFile, NonNullable<Awaited<ReturnType<Changes.Changes['files']>>>['files'][number]>;
   ChangesList: Copy<ChangesList, NonNullable<Awaited<ReturnType<Changes.Changes['files']>>>>;

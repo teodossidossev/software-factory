@@ -15,6 +15,7 @@ import type { Workspace } from '../src/registry.js';
 import { draftContent } from '../src/setup.js';
 import { type CheckOutput, type CheckRecord, CheckStore, checkLines, currentCheckSha256, TaskChecks, taskCheckSha256, taskSha256 } from '../src/task-check.js';
 import { AUTO_CHECK_DELAY_MS, AutoChecks, planCheck } from '../src/task-check-auto.js';
+import { POINTS_INSTRUCTION } from '../src/task-check-output.js';
 import { SWEEP_MS } from '../src/task-check-recheck.js';
 import { MAX_SLICES, writeTask } from '../src/task-file.js';
 import { FakeClock, FakeRunner } from './support/auto-checks.js';
@@ -353,6 +354,40 @@ test('PC-3: sf check-task on a part whose ticket has a prepared commit reads tha
   assert.equal(stored?.commit, prepared);
   assert.deepEqual(stored?.builds_on, [{ ticket: 'T-1', sha256: taskSha256(t1), how: 'prepared', commit: prepared }]);
   assert.equal(run.stdout.split('\n')[1], `Builds on: T-1 (prepared ${prepared.slice(0, 12)})`);
+});
+
+test('SF-379: in a workflow workspace the estimate instruction ends the prompt whether the chain is sent, merged or read at a prepared commit; each record keeps its proposal', async () => {
+  const t1 = taskText('T-1');
+  const t2 = taskText('T-2', 'T-1');
+  const t3 = taskText('T-3', 'T-2');
+  const { env, repo, workspace, jobs } = await checkEnv('chain-points', { 'T-1': t1, 'T-2': t2, 'T-3': t3 });
+  await mkdir(join(env.state, 'workspace-engines'), { recursive: true });
+  await writeFile(join(env.state, 'workspace-engines', 'app.json'), '{"mode":"workflow"}');
+  const estimate = { points: 8, split: false, reason: 'Three files and a migration.' };
+  await reviewScript(env, [{ output: { ...OUTPUT, points_estimate: estimate } }, { output: { ...OUTPUT, points_estimate: estimate } }, { output: { ...OUTPUT, points_estimate: estimate } }]);
+  const proposed = async (ticket: string, text: string): Promise<number | null | undefined> =>
+    (await new CheckStore(env.state).read('app', ticket, await currentCheckSha256(workspace, ticket, text)))?.points_proposal?.points;
+  // T-1 merged, T-2 sent.
+  await jobs.write(mergedJob('T-1'));
+  assert.equal((await runCli(env, ['check-task', 'app', 'T-3'])).code, 0);
+  assert.equal((await reviewLog(env)).at(-1)!.prompt, `${checkPrompt('T-3', t3, '', '', undefined, [{ ticket: 'T-2', path: '.software-factory/T-2.md', text: t2 }])}${POINTS_INSTRUCTION}`);
+  assert.equal(await proposed('T-3', t3), 8);
+  // The whole chain merged.
+  await jobs.write(mergedJob('T-2'));
+  await writeTask(workspace, 'T-3', taskText('T-3', 'T-2', 'Greet the reader again.'), jobs);
+  assert.equal((await runCli(env, ['check-task', 'app', 'T-3'])).code, 0);
+  assert.equal((await reviewLog(env)).at(-1)!.prompt, `${checkPrompt('T-3', taskText('T-3', 'T-2', 'Greet the reader again.'))}${POINTS_INSTRUCTION}`);
+  // A prepared commit of T-1 for T-2.
+  git(repo, 'checkout', '-q', '-b', 'sf/T-1');
+  await writeFile(join(repo, 'greeting.md'), 'Hello reader.\n');
+  git(repo, 'add', 'greeting.md');
+  git(repo, 'commit', '-q', '-m', 'T-1: greet the reader');
+  const prepared = git(repo, 'rev-parse', 'HEAD').trim();
+  git(repo, 'checkout', '-q', 'main');
+  await jobs.write(preparedJob('T-1', 'ready_for_human_review', prepared));
+  assert.equal((await runCli(env, ['check-task', 'app', 'T-2'])).code, 0);
+  assert.equal((await reviewLog(env)).at(-1)!.prompt, `${checkPrompt('T-2', t2, '', '', undefined, [], { ticket: 'T-1', commit: prepared })}${POINTS_INSTRUCTION}`);
+  assert.equal(await proposed('T-2', t2), 8);
 });
 
 test('PC-4: a prepared commit the checkout does not have fails the check; no session runs', async () => {

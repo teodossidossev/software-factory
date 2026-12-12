@@ -359,6 +359,16 @@ interface CheckView {
   stale: boolean;
   running: boolean;
   check_reason: string | null;
+  points_proposal?: PointsProposal;
+}
+
+// The points a Task check proposes for an unpointed Task: src/task-check-output.ts PointsProposal.
+interface PointsProposal {
+  points: 1 | 2 | 3 | 5 | 8 | 13 | null;
+  split: boolean;
+  reason: string;
+  sha256: string;
+  proposal_id: string | null;
 }
 
 // The Changes screen's index, api/jobs/<ws>/<ticket>/changes: src/changes.ts ChangesIndex.

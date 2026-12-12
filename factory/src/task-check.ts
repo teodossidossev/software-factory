@@ -18,7 +18,6 @@ import { renameSync, rmSync } from 'node:fs';
 import { mkdir, mkdtemp, open, readdir, readFile, realpath, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { SandboxSettings, SDKMessage } from '@anthropic-ai/claude-agent-sdk';
-import * as z from 'zod/v4';
 import { writeFileAtomic } from './atomic.js';
 import { type BuildsOnRecord, buildsOnChain, buildsOnHolds, buildsOnTarget, chainLines, checkChain, type PreparedPoint, preparedPoint } from './builds-on.js';
 import { attachmentReferences, imageHashes, type ImageRef, type ResolvedImage, resolveImages, writeImages } from './attachments.js';
@@ -33,7 +32,7 @@ import { resolveTarget } from './mr.js';
 import { norms } from './norms.js';
 import { checkPrompt } from './prompts.js';
 import type { Workspace } from './registry.js';
-import { runStructuredSession, SEVERITIES, SEVERITY_DEFINITIONS, type Severity } from './review.js';
+import { runStructuredSession, SEVERITIES, type Severity } from './review.js';
 import { collectRules } from './rules-docs.js';
 import { matchesGlob, scopeOf } from './rules.js';
 import { pathDenials, prepareTaskChecksDir, TASK_CHECK_DIR_UNSAFE } from './sandbox-denials.js';
@@ -44,68 +43,18 @@ import { sliceFindings } from './slices.js';
 import { checkDeniedRules, cutOutsideLinks, guardHooks } from './task-check-guard.js';
 import { type CodexCheck, codexCheckDue, codexCheckLines, type CodexCheckSettings, runCodexCheck } from './task-check-codex.js';
 import { movedIntoScope, scopeGlobs } from './task-check-recheck.js';
+import {
+  type CheckFinding, type CheckOutput, type CheckVerdict, checkOutput, CHECK_SCHEMA, checkSchemas, type Estimated, type FindingKind, type FollowUpOutput, type PointsProposal, type PreviousAnswer,
+  POINTS_INSTRUCTION, proposalFor, proposalLines, proposalOf, proposalSource, recordVerdict,
+} from './task-check-output.js';
 import { ARCHIVE_DIR, checkNeed, isDraft, mayTouch, parseFrontMatter, readTask, TASK_DIR, taskDiff, taskScope, TICKET_DESCRIPTION, TICKET_PATTERN } from './task-file.js';
 import { addDetachedWorktree, removeWorktree } from './worktree.js';
 
-export const FINDING_KINDS = ['decision', 'contradiction', 'missing', 'overreach', 'unclear'] as const;
-export type FindingKind = (typeof FINDING_KINDS)[number];
-export const FINDING_KIND_DEFINITIONS: Record<FindingKind, string> = {
-  decision: 'a choice the Implementer would have to make',
-  contradiction: 'a claim about the code that the code contradicts, with the path:line that contradicts it (always a blocker)',
-  missing: 'a file, test or acceptance criterion the goal needs and the Task does not name',
-  overreach: 'a part the stated goal does not need',
-  unclear: 'a passage the Implementer could read in more than one way',
-};
-export const FILE_ACTIONS = ['create', 'modify', 'delete'] as const;
-
-export const checkFinding = z.strictObject({
-  kind: z.enum(FINDING_KINDS).describe(FINDING_KINDS.map((kind) => `${kind}: ${FINDING_KIND_DEFINITIONS[kind]}`).join('; ')),
-  severity: z.enum(SEVERITIES).describe(SEVERITIES.map((severity) => `${severity}: ${SEVERITY_DEFINITIONS[severity]}`).join('; ')),
-  where: z.string().describe('The Task section, or the path:line in the repository (always for a contradiction).'),
-  problem: z.string().describe('What is wrong with the Task.'),
-  expected: z.string().describe('What the Task should say instead.'),
-});
-export const checkFile = z.strictObject({
-  path: z.string().describe('Repository-relative path.'),
-  action: z.enum(FILE_ACTIONS),
-});
-// paraphrase is the first property: the checker writes it before anything else.
-export const checkOutput = z.strictObject({
-  paraphrase: z.string().min(1).describe('What the Task proposes, in your own words, written before anything else: 3-8 sentences.'),
-  findings: z.array(checkFinding),
-  files: z.array(checkFile).describe('Every file you expect the change to create, modify or delete, tests and docs included.'),
-  verdict: z.enum(['ready', 'not_ready']).describe('ready when no finding is a blocker or major; not_ready otherwise.'),
-});
-export type CheckFinding = z.output<typeof checkFinding>;
-export type CheckOutput = z.output<typeof checkOutput>;
-export type CheckVerdict = CheckOutput['verdict'];
-// The schema sent as outputFormat, draft-07 without $schema (as the review's).
-const { $schema: _draft, ...checkSchema } = z.toJSONSchema(checkOutput, { target: 'draft-7' });
-export const CHECK_SCHEMA: Record<string, unknown> = checkSchema;
-
-// A follow-up check's output (see runTaskCheck): checkOutput plus, after the paraphrase, its answer
-// on each previous finding (previous), and on each finding the previous finding it restates.
-export const PREVIOUS_STATUSES = ['resolved', 'open'] as const;
-export const previousAnswer = z.strictObject({
-  id: z.string().describe('The previous finding\'s id: F1, F2, ...'),
-  status: z.enum(PREVIOUS_STATUSES).describe('resolved: the current Task file resolves it, verified against the repository; open: it does not, or you cannot verify that it does.'),
-  note: z.string().describe('Why: what in the current Task file resolves it, or what is still wrong.'),
-});
-export const followUpFinding = z.strictObject({
-  ...checkFinding.shape,
-  previous_id: z.string().nullable().describe('The F<n> of the previous finding this one restates, or null for a new finding.'),
-});
-export const followUpOutput = z.strictObject({
-  paraphrase: checkOutput.shape.paraphrase,
-  previous: z.array(previousAnswer).describe('One answer for each previous finding (F1, F2, ...).'),
-  findings: z.array(followUpFinding),
-  files: checkOutput.shape.files,
-  verdict: checkOutput.shape.verdict,
-});
-export type PreviousAnswer = z.output<typeof previousAnswer>;
-export type FollowUpOutput = z.output<typeof followUpOutput>;
-const { $schema: _followUpDraft, ...followUpSchema } = z.toJSONSchema(followUpOutput, { target: 'draft-7' });
-export const FOLLOW_UP_SCHEMA: Record<string, unknown> = followUpSchema;
+// The output schemas, the verdict of a record and the points proposal (src/task-check-output.ts).
+export {
+  CHECK_SCHEMA, checkFile, checkFinding, checkOutput, FILE_ACTIONS, FINDING_KIND_DEFINITIONS, FINDING_KINDS, FOLLOW_UP_SCHEMA, followUpFinding, followUpOutput, PREVIOUS_STATUSES, previousAnswer, recordVerdict,
+} from './task-check-output.js';
+export type { CheckFinding, CheckOutput, CheckVerdict, FindingKind, FollowUpOutput, PointsProposal, PreviousAnswer } from './task-check-output.js';
 
 // The verdict rule: ready when no finding is a blocker or major, whatever the checker wrote.
 export function checkVerdict(findings: readonly CheckFinding[]): CheckVerdict {
@@ -237,6 +186,8 @@ export interface CheckRecord extends SkillNames {
   mode?: CheckMode;
   follow_up_of?: string;
   previous?: PreviousAnswer[];
+  // The points a successful Claude check proposes for an unpointed Task (src/task-check-output.ts).
+  points_proposal?: PointsProposal;
 }
 
 export type CheckMode = 'full' | 'follow_up';
@@ -391,12 +342,6 @@ async function readRecord(path: string): Promise<CheckRecord | undefined> {
     throw error;
   }
 }
-
-// What a stored check counts as: failed when the Claude check failed (never ready); not_ready when
-// its Codex part gave an output that is not ready; else the Claude check's verdict. A failed Codex
-// part holds nothing.
-export const recordVerdict = (record: CheckRecord): CheckVerdict | 'failed' =>
-  record.status === 'failed' || record.output === null ? 'failed' : record.codex?.output?.verdict === 'not_ready' ? 'not_ready' : record.output.verdict;
 
 // The commit of a check that ended, with its unified result, and sf serve's attempts under way (src/task-check-attempt.ts).
 export { commitCheck, drainCheckAttempts } from './task-check-attempt.js';
@@ -630,10 +575,17 @@ export async function followUpPlan(store: CheckStore, workspace: Workspace, tick
 // With options.followUp, the check is a follow-up when followUpPlan says so: its prompt is the full
 // prompt with the previous findings and the Task file's diff (checkPrompt), its schema
 // FOLLOW_UP_SCHEMA, and every previous finding it keeps open stays in its findings (settleCheck). Its
-// tools, model, turns and hooks are a full check's. The Codex check always gets the full prompt and
-// CHECK_SCHEMA.
+// tools, model, turns and hooks are a full check's. A Claude session that estimates the Task's points
+// (proposalSource claude) gets POINTS_INSTRUCTION after its prompt and the estimating schema of its
+// kind (checkSchemas). The Codex check always gets the full prompt and CHECK_SCHEMA.
 export async function runTaskCheck(workspace: Workspace, ticket: string, task: string, options: CheckOptions): Promise<CheckRun> {
-  return { ...(await checkRecordOf(workspace, ticket, task, options)), ...(options.signal?.aborted === true ? { cancelled: true as const } : {}), task };
+  const run = await checkRecordOf(workspace, ticket, task, options);
+  if (options.signal?.aborted !== true) {
+    return { ...run, task };
+  }
+  // A cancelled check proposes no points.
+  const { points_proposal: _dropped, ...record } = run.record;
+  return { ...run, record, cancelled: true, task };
 }
 
 async function checkRecordOf(workspace: Workspace, ticket: string, task: string, options: CheckOptions): Promise<Omit<CheckRun, 'task'>> {
@@ -677,6 +629,8 @@ async function checkRecordOf(workspace: Workspace, ticket: string, task: string,
     // A follow-up of the previous check (followUpPlan), when allowed and due; else full.
     const plan = options.followUp === true ? await followUpPlan(new CheckStore(options.stateDir), workspace, ticket, task, lines, checkout.commit) : undefined;
     const record = plan === undefined ? fullRecord : { ...fullRecord, mode: 'follow_up' as CheckMode, follow_up_of: plan.of.sha256 };
+    // Who proposes the Task's points (never throws): the Claude session estimates for claude only.
+    const source = await proposalSource(workspace.name, options.stateDir, task, ticket);
     // The images as they were read and hashed, next to the check's checkout (removed with it), so
     // the session sees exactly the bytes its sha256 names.
     const imageDir = join(dirname(checkout.root), 'images');
@@ -707,7 +661,7 @@ async function checkRecordOf(workspace: Workspace, ticket: string, task: string,
     // The paths off limits to every session, but the Task checks' parent directory the check runs in: on top of checkDeniedRules for the tools, and for the sandbox, with the session's
     // temporary folder and the check's own folder (not its siblings) kept. The check's own guard (guardHooks) holds the tools, not the job's. Its skills: the choice and the link now;
     // the workspace's decision documents: listed in the check's checkout, at the Task's base.
-    let outcome: Awaited<ReturnType<typeof runStructuredSession<CheckOutput | FollowUpOutput>>>;
+    let outcome: Awaited<ReturnType<typeof runStructuredSession<Estimated<CheckOutput> | Estimated<FollowUpOutput>>>>;
     const skills = await roleSkillBlocks(options.stateDir, 'task_check');
     const signal = options.signal ?? new AbortController().signal;
     // norms never throws: a bad or missing norms.json is the defaults.
@@ -717,9 +671,11 @@ async function checkRecordOf(workspace: Workspace, ticket: string, task: string,
     let codex: Promise<CodexCheck> | undefined;
     try {
       const decisions = await workspaceDecisionDocs(workspace.name, cwd, options.configDir);
-      // The full prompt, Codex's always; the follow-up's adds the previous findings and the diff.
+      // The full prompt, Codex's always; the follow-up's adds the previous findings and the diff; an
+      // estimating session's ends with POINTS_INSTRUCTION.
       const fullPrompt = checkPrompt(ticket, task, rules, skills.text, decisions, sent.chain, prepared);
-      const prompt = plan === undefined ? fullPrompt : checkPrompt(ticket, task, rules, skills.text, decisions, sent.chain, prepared, { findings: plan.findings, diff: plan.diff });
+      const chosen = plan === undefined ? fullPrompt : checkPrompt(ticket, task, rules, skills.text, decisions, sent.chain, prepared, { findings: plan.findings, diff: plan.diff });
+      const prompt = source === 'claude' ? `${chosen}${POINTS_INSTRUCTION}` : chosen;
       const due = options.codex === undefined ? { due: false as const } : await codexCheckDue(options.stateDir, workspace.name, ticket, task);
       if (due.due) {
         codex = runCodexCheck(fullPrompt, options.codex!, {
@@ -738,7 +694,7 @@ async function checkRecordOf(workspace: Workspace, ticket: string, task: string,
           await options.onMessage?.(message);
         },
       }, {
-        ...(plan === undefined ? { schema: CHECK_SCHEMA, output: checkOutput } : { schema: FOLLOW_UP_SCHEMA, output: followUpOutput }), noun: 'check', outputNoun: 'output',
+        ...checkSchemas(plan !== undefined, source === 'claude'), noun: 'check', outputNoun: 'output',
         deny: checkDeniedRules(workspace.workCheckout, options.stateDir, options.configDir), hooks: guardHooks(cwd, await tmpRoots()),
       });
     } catch (error) {
@@ -755,7 +711,10 @@ async function checkRecordOf(workspace: Workspace, ticket: string, task: string,
       return { ...measured, record: { ...base, status: 'failed', output: null, error: redactor.failure(outcome.message), cost_usd: null } };
     }
     const previous = plan !== undefined && 'previous' in outcome.output ? { previous: outcome.output.previous } : {};
-    return { ...measured, record: { ...base, ...previous, status: 'checked', output: settleCheck(task, outcome.output, maxFiles, plan?.findings), error: null, cost_usd: outcome.costUsd } };
+    const proposal = proposalOf(source, outcome.output.points_estimate, task, { sha256: record.sha256, ended_at: outcome.endedAt }, redactor);
+    return { ...measured, record: {
+      ...base, ...previous, status: 'checked', output: settleCheck(task, outcome.output, maxFiles, plan?.findings), error: null, cost_usd: outcome.costUsd, ...(proposal === undefined ? {} : { points_proposal: proposal }),
+    } };
   };
   return removedAfter(inCheckout, () => checkout.remove());
 }
@@ -785,6 +744,8 @@ export interface CheckView {
   running: boolean;
   current_sha256: string | null;
   check_reason: string | null;
+  // The points proposal of the current Task file's check, when one counts (TaskChecks.view).
+  points_proposal?: PointsProposal;
 }
 
 // The check settings of a loaded Config: the review's executable, sandbox, model and effort, the check's
@@ -940,7 +901,14 @@ export class TaskChecks {
         reason = need.reason;
       }
     }
-    return { check, stale, running: this.isRunning(name, ticket), current_sha256: current?.sha256 ?? null, check_reason: reason };
+    const proposal = current === undefined ? undefined : await this.#proposal(name, ticket, current.text, await this.store.read(name, ticket, current.sha256));
+    return { check, stale, running: this.isRunning(name, ticket), current_sha256: current?.sha256 ?? null, check_reason: reason, ...(proposal === undefined ? {} : { points_proposal: proposal }) };
+  }
+
+  // The points proposal of the current Task text's committed check (record: CheckStore.read), while
+  // the Task is eligible (proposalFor); undefined otherwise.
+  async #proposal(name: string, ticket: string, task: string, record: CheckRecord | undefined): Promise<PointsProposal | undefined> {
+    return record?.points_proposal === undefined ? undefined : proposalFor(record, task, await proposalSource(name, this.#options.stateDir, task, ticket));
   }
 
   // The board's summary of a ticket's last check against its current Task file; not_needed
@@ -956,12 +924,14 @@ export class TaskChecks {
   }
 
   // The check sha256 of the current Task file (taskCheckSha256) and its check, for task_check;
-  // record undefined when this version has none.
-  async current(name: string, ticket: string): Promise<{ sha256: string; record: CheckRecord | undefined }> {
+  // record undefined when this version has none; points_proposal: its proposal that counts (#proposal).
+  async current(name: string, ticket: string): Promise<{ sha256: string; record: CheckRecord | undefined; points_proposal?: PointsProposal }> {
     const workspace = await this.#options.resolve(name);
     const task = await readTask(workspace, ticket);
     const sha256 = await currentCheckSha256(workspace, ticket, task);
-    return { sha256, record: await this.store.read(name, ticket, sha256) };
+    const record = await this.store.read(name, ticket, sha256);
+    const proposal = await this.#proposal(name, ticket, task, record);
+    return { sha256, record, ...(proposal === undefined ? {} : { points_proposal: proposal }) };
   }
 }
 
@@ -988,7 +958,7 @@ export function checkLines(record: CheckRecord): string[] {
     }
   }
   lines.push('', 'Files:', ...(output.files.length === 0 ? ['  none'] : output.files.map((file) => `  ${file.action} ${file.path}`)));
-  lines.push(...codexCheckLines(record.codex));
+  lines.push(...codexCheckLines(record.codex), ...proposalLines(record.points_proposal));
   lines.push('', `Verdict: ${recordVerdict(record) === 'ready' ? 'ready' : 'not ready'} (${counts.blocker} blocker, ${counts.major} major, ${counts.nit} nit)`);
   return lines;
 }

@@ -15,12 +15,13 @@ import type { ChainRow } from '../src/chains.js';
 import { type DashboardPlanner, MAX_ACTION_BODY_BYTES, MAX_TASK_BODY_BYTES, startDashboard } from '../src/dashboard.js';
 import { FactoryError } from '../src/errors.js';
 import { CHATGPT_PREFILL_URL, conversationUrl, ticketConversation } from '../src/conversation.js';
-import { JobStore } from '../src/jobs.js';
+import { JobStore, type TaskPoints } from '../src/jobs.js';
 import type { PlannerSession } from '../src/planner-session.js';
 import { loadRegistry, resolveWorkspace } from '../src/registry.js';
 import { draftContent, type JobDependencies, Setup } from '../src/setup.js';
-import { CheckStore, TaskChecks } from '../src/task-check.js';
-import { MAX_TASK_BYTES, taskSha256 } from '../src/task-file.js';
+import { CheckStore, currentCheckSha256, TaskChecks } from '../src/task-check.js';
+import { proposalId } from '../src/task-check-output.js';
+import { MAX_TASK_BYTES, parseFrontMatter, taskPoints, taskSha256 } from '../src/task-file.js';
 import { TicketHistory } from '../src/ticket-history.js';
 import { act, CSP, fakeActions, fakeSetup, fetchRaw, openStream, type Reply, ticketRow, workspaceRow } from './support/dashboard-client.js';
 import { fixture, withDashboard } from './support/dashboard-state.js';
@@ -761,10 +762,16 @@ test('dashboard Approve plan: POST .../plan-approve with a strict {sha256}, the 
       const reply = await fetchRaw(url, { method: 'POST', headers: { origin, 'content-type': 'application/json' }, body: JSON.stringify({ sha256 }) });
       assert.deepEqual([reply.status, reply.body], [404, ''], url);
     }
-    for (const text of ['{}', '{"sha256":null}', `{"sha256":"${sha256.toUpperCase()}"}`, `{"sha256":"${sha256.slice(1)}"}`, `{"sha256":"${sha256}0"}`, `{"sha256":"${sha256}","force":true}`, `["${sha256}"]`, 'null']) {
+    const proposal = 'b'.repeat(64);
+    for (const text of [
+      '{}', '{"sha256":null}', `{"sha256":"${sha256.toUpperCase()}"}`, `{"sha256":"${sha256.slice(1)}"}`, `{"sha256":"${sha256}0"}`, `{"sha256":"${sha256}","force":true}`, `["${sha256}"]`, 'null',
+      // SF-379: the proposal id is a full lowercase sha256 too, never null, and only with the sha256.
+      `{"sha256":"${sha256}","proposal_id":null}`, `{"sha256":"${sha256}","proposal_id":"${proposal.toUpperCase()}"}`, `{"sha256":"${sha256}","proposal_id":"${proposal.slice(1)}"}`,
+      `{"proposal_id":"${proposal}"}`, `{"sha256":"${sha256}","proposal_id":5}`,
+    ]) {
       const reply = await act(base, path, undefined, { body: text });
       assert.deepEqual(error(reply), { status: 400, code: 'invalid_body' }, text);
-      assert.match(JSON.parse(reply.body).error.message, /plan-approve expects \{"sha256": <64 lowercase hexadecimal digits>\}/);
+      assert.match(JSON.parse(reply.body).error.message, /plan-approve expects \{"sha256": <64 lowercase hexadecimal digits>, "proposal_id"\?: <64 lowercase hexadecimal digits>\}/);
     }
     assert.deepEqual((await act(base, 'api/tickets/App/T-2/plan-approve', { sha256 })).status, 404);
     assert.deepEqual(setup.calls, []);
@@ -776,7 +783,14 @@ test('dashboard Approve plan: POST .../plan-approve with a strict {sha256}, the 
     assert.deepEqual(setup.calls, [['approvePlan', 'app', 'T-2', sha256]]);
     // The History reaches every page.
     await stream.next('tickets');
+    // With points (SF-379): the proposal id forwarded; the pages refreshed alike.
+    result(await act(base, path, { sha256, proposal_id: proposal }));
+    assert.deepEqual(setup.calls.at(-1), ['approvePlan', 'app', 'T-2', sha256, proposal]);
+    await stream.next('tickets');
     stream.close();
+    setup.answer = new FactoryError('plan_approval_receipt_failed', 'Points were saved.');
+    assert.deepEqual(error(await act(base, path, { sha256, proposal_id: proposal })), { status: 500, code: 'plan_approval_receipt_failed' });
+    setup.answer = undefined;
     for (const [code, status] of [['task_changed', 409], ['job_active', 409], ['task_draft', 409], ['task_not_found', 404], ['invalid_content', 400]] as const) {
       setup.answer = new FactoryError(code, `The ${code} message.`);
       const reply = await act(base, path, { sha256 });
@@ -854,6 +868,158 @@ test('dashboard Approve plan through the real Setup: the revision shown once, it
     assert.deepEqual(error(await act(base, path, { sha256: taskSha256(edited) })), { status: 404, code: 'task_not_found' });
     assert.deepEqual(error(await act(base, 'api/tickets/app/T-404/plan-approve', { sha256 })), { status: 404, code: 'task_not_found' });
     assert.deepEqual(await approvals(), [sha256, taskSha256(edited)]);
+  } finally {
+    await dashboard.close();
+  }
+});
+
+// SF-379: a ready check of T-1's Task text as it is in repo now (its images and builds_on chain as
+// now), stored as a check stores one, proposing points (null: split advice) at the given end; its id.
+async function proposeAt(state: string, repo: string, points: TaskPoints | null, reason = 'Two modules and their tests.', at = new Date().toISOString()): Promise<string | null> {
+  const task = await readFile(join(repo, '.software-factory', 'T-1.md'), 'utf8');
+  const sha256 = await currentCheckSha256({ name: 'app', readCheckout: repo, workCheckout: repo }, 'T-1', task);
+  const id = points === null ? null : proposalId(sha256, at, points, reason);
+  await new CheckStore(state).write({
+    workspace: 'app', ticket: 'T-1', sha256, commit: null, status: 'checked', output: { paraphrase: 'Ready.', findings: [], files: [], verdict: 'ready' }, error: null, model: null, cost_usd: null,
+    started_at: at, ended_at: at, points_proposal: { points, split: points === null, reason, sha256: taskSha256(task), proposal_id: id },
+  });
+  return id;
+}
+
+test('dashboard Approve plan and N points (SF-379) through the real Setup: points written before the closing --- (CRLF, at EOF), edited then approved; stale text, images, chain and estimates, explicit points, paused jobs, a failed save and a lost receipt; Setup and page at once (the real CLI: commands.test.ts)', async () => {
+  const env = await newEnv('dash-plan-points');
+  const repo = await newRepo(env, 'dash-plan-points-repo', true);
+  await mkdir(join(env.state, 'workspace-engines'), { recursive: true });
+  await writeFile(join(env.state, 'workspace-engines', 'app.json'), '{"mode":"workflow"}');
+  const jobs = new JobStore(env.state);
+  // A history whose plan_approved append can be made to fail (the receipt).
+  let failReceipt = false;
+  class FlakyHistory extends TicketHistory {
+    override async appendLine(...args: Parameters<TicketHistory['appendLine']>): ReturnType<TicketHistory['appendLine']> {
+      if (failReceipt && args[2].kind === 'plan_approved') {
+        throw new Error('the disk is full');
+      }
+      return super.appendLine(...args);
+    }
+  }
+  const history = new FlakyHistory(env.state);
+  let lock: Promise<unknown> = Promise.resolve();
+  const setup = new Setup({
+    configDir: env.config, jobs, history,
+    exclusive: (work) => {
+      const next = lock.catch(() => undefined).then(() => work({ retireFinished: async () => assert.fail('nothing is retired here') }));
+      lock = next;
+      return next;
+    },
+  });
+  const dashboard = await startDashboard(0, env.state, jobs, fakeActions(), setup);
+  const file = join(repo, '.software-factory', 'T-1.md');
+  const plan = (front = '', body = 'Do it.'): string => `---\nticket: T-1\ntitle: One\nbase: main\n${front}---\n\n# T-1: One\n\n${body}\n`;
+  const events = async (): Promise<string[][]> => (await history.read('app', 'T-1')).map((event) => [event.kind, event.sha256]);
+  try {
+    const base = dashboard.url;
+    const path = 'api/tickets/app/T-1/plan-approve';
+    const approve = async (text: string, proposal: string | null): Promise<Reply> => act(base, path, proposal === null ? { sha256: taskSha256(text) } : { sha256: taskSha256(text), proposal_id: proposal });
+    await setup.createTicket({ workspace: 'app', ticket: 'T-1', title: 'One', request: 'r' });
+    // Refused with task_changed, the Task file as it was and nothing new in the History.
+    const refused = async (text: string, proposal: string | null, why: string, expected: { status: number; code: string } = { status: 409, code: 'task_changed' }): Promise<void> => {
+      const before = await events();
+      assert.deepEqual(error(await approve(text, proposal)), expected, why);
+      assert.equal(await readFile(file, 'utf8'), text, why);
+      assert.deepEqual(await events(), before, why);
+    };
+
+    // An explicit points key, an empty one too, suppresses the proposal; plan only still approves.
+    for (const front of ['points: 3\n', 'points:\n']) {
+      await writeFile(file, plan(front));
+      await refused(plan(front), await proposeAt(env.state, repo, 5), front);
+    }
+    assert.equal(result(await approve(plan('points:\n'), null)).recorded, true);
+
+    // A proposal of another text: the raw sha256 is stale.
+    await writeFile(file, plan());
+    const ofFirst = await proposeAt(env.state, repo, 5);
+    await writeFile(file, plan('', 'Do it twice.'));
+    await refused(plan('', 'Do it twice.'), ofFirst, 'stale text');
+    // A replaced estimate of the same text: the old id is stale, the new one counts.
+    const replaced = await proposeAt(env.state, repo, 8, 'Three modules.', '2026-12-01T10:00:00.000Z');
+    const replacing = await proposeAt(env.state, repo, 8, 'Three modules.', '2026-12-01T10:05:00.000Z');
+    assert.notEqual(replaced, replacing);
+    await refused(plan('', 'Do it twice.'), replaced, 'replaced estimate');
+    // Split advice has no id: nothing to approve with points.
+    assert.equal(await proposeAt(env.state, repo, null, 'Too big for one job.'), null);
+    await refused(plan('', 'Do it twice.'), 'd'.repeat(64), 'split advice');
+
+    // A paused job, as a live one: job_active before anything is read.
+    await writeFile(file, plan());
+    const paused = await proposeAt(env.state, repo, 5);
+    await jobs.write({
+      workspace: 'app', ticket: 'T-1', branch: 'T-1-x', base: 'main', continues: null, builds_on: null, builds_on_commit: null, base_commit: null, target_commit: null, worktree: null, prepared_commit: null, mr_attempts: 0, mr_conflict_turn: false, fixes: 0, gate_fixes: 0, gate_tokens: 0,
+      state: 'paused', iteration: 0, session_id: null, mr: null, created_at: '2026-11-05T10:00:00.000Z', updated_at: '2026-11-05T10:00:00.000Z', paused: { from: 'working', step: 'turn', at: '2026-11-05T10:00:00.000Z' },
+    });
+    await refused(plan(), paused, 'paused job', { status: 409, code: 'job_active' });
+    await rm(jobs.dir('app', 'T-1'), { recursive: true });
+
+    // A changed image the Task refers to: the check sha256 is another one now.
+    const png = (tail: string): Buffer => Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from(tail)]);
+    await setup.addAttachment('app', 'T-1', png('one'), '1.png');
+    await writeFile(file, plan('', 'See ![the page](T-1/1.png).'));
+    const ofImage = await proposeAt(env.state, repo, 5);
+    await writeFile(join(repo, '.software-factory', 'T-1', '1.png'), png('two'));
+    await refused(plan('', 'See ![the page](T-1/1.png).'), ofImage, 'stale image');
+    // A changed Task it builds on: the chain lines changed.
+    await writeFile(join(repo, '.software-factory', 'T-0.md'), '---\nticket: T-0\ntitle: Zero\nbase: main\n---\n\n# T-0: Zero\n\nFirst.\n');
+    await writeFile(file, plan('builds_on: T-0\n'));
+    const ofChain = await proposeAt(env.state, repo, 5);
+    await writeFile(join(repo, '.software-factory', 'T-0.md'), '---\nticket: T-0\ntitle: Zero\nbase: main\n---\n\n# T-0: Zero\n\nFirst, changed.\n');
+    await refused(plan('builds_on: T-0\n'), ofChain, 'stale chain');
+
+    // A save that fails (an image the Task refers to is missing): nothing approved, nothing written.
+    await writeFile(file, plan('', 'See ![gone](T-1/9.png).'));
+    await refused(plan('', 'See ![gone](T-1/9.png).'), await proposeAt(env.state, repo, 5), 'failed save', { status: 400, code: 'attachment_missing' });
+
+    // CRLF: a direct Setup call and the page's at once over the same proposal; one writes and approves.
+    const crlf = plan().replaceAll('\n', '\r\n');
+    await writeFile(file, crlf);
+    const five = (await proposeAt(env.state, repo, 5))!;
+    const [cli, page] = await Promise.all([setup.approvePlan('app', 'T-1', taskSha256(crlf), five).catch((refusal: FactoryError) => refusal), approve(crlf, five)]);
+    const outcomes = [cli instanceof FactoryError ? cli.code : 'approved', page.status === 200 ? 'approved' : error(page).code];
+    assert.deepEqual([...outcomes].sort(), ['approved', 'task_changed'], outcomes.join(', '));
+    const winner = cli instanceof FactoryError ? result(page) : cli;
+    const written = await readFile(file, 'utf8');
+    assert.equal(written, crlf.replace('base: main\r\n---\r\n', 'base: main\r\npoints: 5\r\n---\r\n'));
+    assert.equal(taskPoints(parseFrontMatter(written)!), 5);
+    assert.deepEqual([winner.sha256, winner.recorded], [taskSha256(written), true]);
+    assert.deepEqual((await events()).slice(-2), [['edited', taskSha256(written)], ['plan_approved', taskSha256(written)]]);
+    // The check of the old text no longer counts for the new one: no proposal, the old sha256 stale.
+    assert.equal(await new CheckStore(env.state).read('app', 'T-1', await currentCheckSha256({ name: 'app', readCheckout: repo, workCheckout: repo }, 'T-1', written)), undefined);
+    await refused(written, five, 'after approval');
+    assert.deepEqual(error(await approve(crlf, null)), { status: 409, code: 'task_changed' });
+    // A current plan-only repeat keeps the first time.
+    assert.deepEqual(result(await approve(written, null)), { sha256: taskSha256(written), approved_at: winner.approved_at, recorded: false });
+
+    // The closing --- at the end of the file: the points line before it, ending as the line before.
+    const eof = '---\nticket: T-1\ntitle: One\nbase: main\n---';
+    await writeFile(file, eof);
+    assert.equal(result(await approve(eof, await proposeAt(env.state, repo, 5))).recorded, true);
+    assert.equal(await readFile(file, 'utf8'), '---\nticket: T-1\ntitle: One\nbase: main\npoints: 5\n---');
+
+    // A lost receipt: the points are saved, plan_approval_receipt_failed (500) with its message; an
+    // old-revision retry is stale, a fresh plan-only approval of the saved revision records it.
+    await writeFile(file, plan('', 'Once more.'));
+    const lost = await proposeAt(env.state, repo, 5);
+    failReceipt = true;
+    const receipt = await approve(plan('', 'Once more.'), lost);
+    failReceipt = false;
+    assert.deepEqual([receipt.status, JSON.parse(receipt.body).error], [500, {
+      code: 'plan_approval_receipt_failed', message: 'Points were saved. The plan approval could not be recorded. Read the saved revision and approve the plan again.',
+    }]);
+    const saved = await readFile(file, 'utf8');
+    assert.equal(saved, plan('points: 5\n', 'Once more.'));
+    assert.deepEqual((await events()).at(-1), ['edited', taskSha256(saved)]);
+    assert.deepEqual(error(await approve(plan('', 'Once more.'), lost)), { status: 409, code: 'task_changed' });
+    assert.equal(result(await approve(saved, null)).recorded, true);
+    assert.deepEqual((await events()).at(-1), ['plan_approved', taskSha256(saved)]);
   } finally {
     await dashboard.close();
   }

@@ -69,8 +69,9 @@ export interface Command {
   openWhileUpdating?: true;
   // Answered only with SF_TEST_HOOKS=on.
   testOnly?: true;
-  // A check of the arguments beyond their words (sf pins resolve's id): the UsageError's message, or undefined.
-  refuse?(args: readonly string[]): string | undefined;
+  // A check of the arguments and flags beyond their words (sf pins resolve's id, a flag that needs
+  // another): the UsageError's message, or undefined.
+  refuse?(args: readonly string[], flags: Flags): string | undefined;
   // The call in sf serve, with the checked arguments.
   run(serve: Serve, args: readonly string[], flags: Flags): Promise<unknown>;
 }
@@ -167,11 +168,13 @@ export const COMMANDS = {
     description: 'Push the branch prepared at Clean; --as-is pushes it even if its tip was edited by hand',
     run: (s, [w = '', t = ''], flags) => s.execution.approve(w, t, flags['as-is'] === true),
   },
-  // sf plan approve: the user's approval of a planned ticket's saved Task file (src/plan-approval.ts).
+  // sf plan approve: the user's approval of a planned ticket's saved Task file (src/plan-approval.ts),
+  // under the run queue's lock of the ticket, as the page's.
   planApprove: {
-    name: 'plan approve', args: ['<workspace>', '<ticket>'], flags: ['--sha256 <sha256>'],
-    description: 'Approve the plan: your approval of the saved Task file (a written Task, no live job) goes into the ticket\'s History with its sha256, once per revision; --sha256 approves only the revision you reviewed (task_changed when the file is another one now)',
-    run: (s, [w = '', t = ''], { sha256 }) => s.setup.approvePlan(w, t, typeof sha256 === 'string' ? sha256 : undefined),
+    name: 'plan approve', args: ['<workspace>', '<ticket>'], flags: ['--sha256 <sha256>', '--proposal <sha256>'],
+    description: 'Approve the plan: your approval of the saved Task file (a written Task, no live job) goes into the ticket\'s History with its sha256, once per revision; --sha256 approves only the revision you reviewed (task_changed when the file is another one now); --proposal (with --sha256) also writes the Task check\'s proposed points of that revision, with that proposal id, into the Task file and approves the revision written',
+    refuse: (_args, { sha256, proposal }) => (proposal !== undefined && sha256 === undefined ? '--proposal needs --sha256.' : undefined),
+    run: (s, [w = '', t = ''], { sha256, proposal }) => s.queue.withTicket(w, t, () => s.setup.approvePlan(w, t, typeof sha256 === 'string' ? sha256 : undefined, typeof proposal === 'string' ? proposal : undefined)),
   },
   // sf mr create|merge|status, and the reads list and comments.
   mrCreate: {
@@ -437,7 +440,7 @@ export function checkArgs(command: Command, argv: readonly string[]): { args: st
       wholeNumber(arg, 'N');
     }
   });
-  const refusal = command.refuse?.(args);
+  const refusal = command.refuse?.(args, flags);
   if (refusal !== undefined) {
     throw new UsageError(refusal);
   }

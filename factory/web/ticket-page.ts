@@ -187,8 +187,8 @@ interface TicketEditor {
   showPara: boolean;
   edited: boolean;
   conflict: boolean;
-  // An Approve plan refused with task_changed: Reload first.
-  approveConflict: boolean;
+  // An Approve plan refused with task_changed: what the page says of it until a Reload; false without one.
+  approveConflict: false | string;
 }
 
 // What the page keeps per ticket while the dashboard is open: the editor's text, the text and the
@@ -505,9 +505,14 @@ function tkTabs(key: string, s: TicketEditor): HTMLElement {
   }
   const approving = state.setupPending.has(`approve:${key}`);
   const approve = button('btn small', approving ? 'Approving…' : 'Approve plan', { tk: 'approve' });
-  approve.disabled = tkData() === null || tkRow()?.draft !== false || approving || tkDirty(s) || s.conflict || s.approveConflict;
+  approve.disabled = tkData() === null || tkRow()?.draft !== false || approving || tkDirty(s) || s.conflict || s.approveConflict !== false;
   approve.setAttribute('title', tkDirty(s) ? 'Save or drop your changes first: only the saved Task file is approved' : 'Approve this revision of the Task file (recorded in the History)');
   bar.append(approve);
+  // Approve plan and N points: the numeric proposal of the current revision's own check (even under a stale last check), of the saved revision in the editor; its id in the action.
+  const proposal = tkCheckView()?.points_proposal;
+  if (typeof proposal?.points === 'number' && proposal.proposal_id !== null && proposal.sha256 === s.sha256) {
+    bar.append(Object.assign(button('btn small', approving ? 'Approving…' : `Approve plan and ${proposal.points} points`, { tk: `approve:${proposal.proposal_id}` }), { disabled: approve.disabled }));
+  }
   return bar;
 }
 
@@ -527,7 +532,7 @@ function tkFileCard(key: string, row: TicketEntry, s: TicketEditor): HTMLElement
     card.append(conflict);
   } else if (s.approveConflict) {
     const conflict = el('div', 'notline bad');
-    conflict.append(el('span', 'err-text fs13', `${TK_NOT_APPROVED} `), button('btn small', 'Reload', { tk: 'reload' }));
+    conflict.append(el('span', 'err-text fs13', `${s.approveConflict} `), button('btn small', 'Reload', { tk: 'reload' }));
     card.append(conflict);
   }
   card.append(s.tab === 'edit' ? tkTextarea(key, s) : md(fmParse(s.text).body));
@@ -697,6 +702,8 @@ function tkCheckCard(key: string, row: TicketEntry, view: CheckView, s: TicketEd
       content.push(details);
     }
   }
+  // The points the current revision's own check proposes, or its split advice, with the reason; said apart when the last check is of another revision.
+  content.push(...[view.points_proposal].filter((p) => p !== undefined).map((p) => el('p', 'fs13', `${view.stale ? 'The current revision\'s own check: ' : ''}${p.points === null ? `Split advised: ${p.reason}` : `Proposed points: ${p.points}. ${p.reason}`}`)));
   content.push(el('span', 'muted fs12', `${day(record.ended_at)} · ${record.model ?? 'default model'} · ${money(record.cost_usd)}`), tkRounds());
   return tkCard(h3, TK_HELP.check, ...content);
 }
@@ -823,8 +830,8 @@ function tkAction(action: string | undefined): void {
   }
   if (action === 'save') {
     void tkSave(key);
-  } else if (action === 'approve') {
-    void tkApprove(key);
+  } else if (action === 'approve' || action?.startsWith('approve:') === true) {
+    void tkApprove(key, action === 'approve' ? undefined : action.slice('approve:'.length));
   } else if (action === 'check') {
     if (!row.draft && !tkChecking(key, tkCheckView())) {
       void checkTicket(row);
@@ -920,13 +927,14 @@ async function tkSave(key: string): Promise<void> {
   }
 }
 
-// What the page says of an approval refused with task_changed, in the toast and the file card.
+// What the page says of an approval refused with task_changed, in the toast and the file card: plan only, and with points.
 const TK_NOT_APPROVED = 'Not approved: the Task file changed since this page read it. Reload it, read it, then approve it again.';
+const TK_NOT_APPROVED_POINTS = 'Not approved: the Task file or its points estimate changed since this page read them. Reload, read them, then approve again.';
 
-// Approve plan: the saved revision the page shows (its sha256), once at a time, never over unsaved
-// edits. A revision written meanwhile (task_changed) is not approved: the page offers Reload, and
-// only a fresh click approves the version read then. The page is read again for its History.
-async function tkApprove(key: string): Promise<void> {
+// Approve plan: the saved revision shown (its sha256), once at a time, never over unsaved edits; proposalId: the points its button showed, written
+// first. A revision or estimate changed meanwhile (task_changed) is not approved: Reload, then a fresh click. Points saved without the approval
+// (plan_approval_receipt_failed) say so. The approval time marks only the sha256 returned (with points, a new revision); the page is read again.
+async function tkApprove(key: string, proposalId?: string): Promise<void> {
   const s = tkState(key);
   const id = `approve:${key}`;
   if (tkData() === null || tkDirty(s) || s.conflict || s.approveConflict || state.setupPending.has(id)) {
@@ -937,19 +945,19 @@ async function tkApprove(key: string): Promise<void> {
   const sha256 = s.sha256;
   let outcome: Outcome;
   try {
-    const result = await post(`api/tickets/${jobPath(key)}/plan-approve`, { sha256 });
+    const result = await post(`api/tickets/${jobPath(key)}/plan-approve`, proposalId === undefined ? { sha256 } : { sha256, proposal_id: proposalId });
     const at = isRecord(result) && typeof result.approved_at === 'string' ? result.approved_at : null;
     const data = tkData();
-    if (data !== null && data.task.sha256 === sha256) {
+    if (data !== null && isRecord(result) && data.task.sha256 === result.sha256) {
       data.plan_approved_at = at;
     }
     outcome = { level: 'ok', text: isRecord(result) && result.recorded === false ? `This revision was approved already (${day(at)}).` : 'Plan approved.' };
   } catch (error) {
     if (error instanceof ActionError && error.code === 'task_changed') {
-      s.approveConflict = true;
-      outcome = { level: 'error', text: TK_NOT_APPROVED };
+      s.approveConflict = proposalId === undefined ? TK_NOT_APPROVED : TK_NOT_APPROVED_POINTS;
+      outcome = { level: 'error', text: s.approveConflict };
     } else {
-      outcome = { level: 'error', text: error instanceof ActionError ? `${error.code}: ${error.message}` : `The approval failed (${errorMessage(error)}); it may have been recorded.` };
+      outcome = { level: 'error', text: error instanceof ActionError ? (error.code === 'plan_approval_receipt_failed' ? error.message : `${error.code}: ${error.message}`) : `The approval failed (${errorMessage(error)}); it may have been recorded.` };
     }
   }
   state.setupPending.delete(id);

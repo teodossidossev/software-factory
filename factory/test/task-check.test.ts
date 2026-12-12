@@ -20,8 +20,12 @@ import { checkPrompt, FOLLOW_UP_LINES } from '../src/prompts.js';
 import { readOnlySessionOptions, REVIEW_DENIED_TOOLS } from '../src/review.js';
 import {
   CHECK_SCHEMA, type CheckFinding, type CheckOutput, type CheckRecord, CheckStore, TaskChecks, changedLineCount, checkDeniedRules, checkLines, checkOutput, checkSettings, checkSummary,
-  checkVerdict, cutOutsideLinks, FOLLOW_UP_SCHEMA, type FollowUpOutput, followUpPlan, guardReason, openPrevious, OUTSIDE_LINK_NOTE, scopeFindings, settleCheck, startNote, taskCheckSha256, taskSha256,
+  checkVerdict, cutOutsideLinks, FOLLOW_UP_SCHEMA, type FollowUpOutput, followUpPlan, guardReason, openPrevious, OUTSIDE_LINK_NOTE, runTaskCheck, scopeFindings, settleCheck, startNote, taskCheckSha256, taskSha256,
 } from '../src/task-check.js';
+import {
+  checkSchemas, ESTIMATE_CHECK_SCHEMA, ESTIMATE_FOLLOW_UP_SCHEMA, JIRA_SPLIT_REASON, MAX_POINTS_REASON, POINTS_INSTRUCTION, proposalFor, proposalId, proposalOf, proposalSource,
+} from '../src/task-check-output.js';
+import { Redactor } from '../src/redact.js';
 import { codexCheckPrompt } from '../src/task-check-codex.js';
 import { writeTask } from '../src/task-file.js';
 import { act, fetchRaw } from './support/dashboard-client.js';
@@ -1096,4 +1100,197 @@ test('sf check-task (SF-317): keeps the checked text beside the record, 0600; a 
   const entry = (await reviewLog(env)).at(-1);
   assert.equal(entry!.prompt, checkPrompt('C-51', v2));
   assert.equal((await store.last('app', 'C-51'))?.mode, 'full');
+});
+
+// --- Proposed points (SF-379).
+
+const workflowEngine = async (env: Env, mode = 'workflow'): Promise<void> => {
+  await mkdir(join(env.state, 'workspace-engines'), { recursive: true });
+  await writeFile(join(env.state, 'workspace-engines', 'app.json'), JSON.stringify({ mode }));
+};
+const REASON = 'Two modules and their tests.';
+
+test('the estimating schemas (SF-379): points_estimate required and nullable in both, a strict pair of each value of the scale with split false or null with split true, a one-line reason of 1-240; the parser takes it left out', () => {
+  for (const schema of [ESTIMATE_CHECK_SCHEMA, ESTIMATE_FOLLOW_UP_SCHEMA]) {
+    assert.equal(schema.$schema, undefined);
+    assert.ok((schema.required as string[]).includes('points_estimate'));
+    const variants = ((schema.properties as Record<string, { anyOf: Array<Record<string, any>> }>).points_estimate!.anyOf);
+    assert.ok(variants.some((variant) => variant.type === 'null'));
+    const numeric = variants.find((variant) => variant.properties?.split?.const === false)!;
+    assert.deepEqual([numeric.properties.points.enum, numeric.additionalProperties, [...numeric.required].sort()], [[1, 2, 3, 5, 8, 13], false, ['points', 'reason', 'split']]);
+    const split = variants.find((variant) => variant.properties?.split?.const === true)!;
+    assert.deepEqual([split.properties.points.type, split.additionalProperties], ['null', false]);
+  }
+  // The classic schemas stay as they were.
+  assert.equal((CHECK_SCHEMA.properties as Record<string, unknown>).points_estimate, undefined);
+  assert.equal((FOLLOW_UP_SCHEMA.properties as Record<string, unknown>).points_estimate, undefined);
+  assert.deepEqual(checkSchemas(false, false).schema, CHECK_SCHEMA);
+  assert.deepEqual(checkSchemas(true, false).schema, FOLLOW_UP_SCHEMA);
+  const parse = (estimate: unknown): boolean => checkSchemas(false, true).output.safeParse({ ...OUTPUT, points_estimate: estimate }).success;
+  for (const points of [1, 2, 3, 5, 8, 13]) {
+    assert.ok(parse({ points, split: false, reason: REASON }), String(points));
+  }
+  assert.ok(parse(null) && parse({ points: null, split: true, reason: 'Too big.' }) && parse({ points: 13, split: false, reason: 'x'.repeat(240) }));
+  assert.ok(checkSchemas(false, true).output.safeParse(OUTPUT).success, 'left out');
+  for (const bad of [
+    { points: 4, split: false, reason: REASON }, { points: 21, split: false, reason: REASON }, { points: 5, split: true, reason: REASON }, { points: null, split: false, reason: REASON },
+    { points: 5, split: false, reason: '' }, { points: 5, split: false, reason: '   ' }, { points: 5, split: false, reason: 'one\ntwo' }, { points: 5, split: false, reason: 'one\rtwo' },
+    { points: 5, split: false, reason: 'one two' }, { points: 5, split: false, reason: 'x'.repeat(241) }, { points: 5, split: false }, { points: 5, split: false, reason: REASON, extra: 1 }, '5',
+  ]) {
+    assert.ok(!parse(bad), JSON.stringify(bad));
+  }
+  assert.ok(checkSchemas(true, true).output.safeParse({ paraphrase: 'p', previous: [], findings: [], files: [], verdict: 'ready', points_estimate: { points: 3, split: false, reason: REASON } }).success);
+  assert.ok(POINTS_INSTRUCTION.includes('1, 2, 3, 5, 8, 13') && POINTS_INSTRUCTION.includes('larger than 13'));
+});
+
+test('proposalSource, proposalOf and proposalFor (SF-379): the engine, explicit points, Jira provenance; the redacted, cut reason and the id; only a successful record of the exact text that the source still gives', async () => {
+  const env = await newEnv('points-source');
+  const source = (task: string, ticket = 'C-1'): Promise<string> => proposalSource('app', env.state, task, ticket);
+  assert.equal(await source(taskText('C-1')), 'none', 'classic');
+  await workflowEngine(env);
+  assert.equal(await source(taskText('C-1')), 'claude');
+  assert.equal(await source(taskText('C-1', 'points: 5\n')), 'none');
+  assert.equal(await source(taskText('C-1', 'points:\n')), 'none');
+  assert.equal(await source(taskText('C-1', 'points: 4\n')), 'none');
+  assert.equal(await source(taskText('C-1', '# Jira estimate C-1: 3\n')), 'none');
+  assert.equal(await source(taskText('C-1', '# Jira estimate C-1: 13\n')), 'none');
+  assert.equal(await source(taskText('C-1', '# Jira estimate C-1: 13.5\n')), 'jira_split');
+  assert.equal(await source(taskText('C-1', '# Jira estimate C-1: 21\n')), 'jira_split');
+  assert.equal(await source(taskText('C-1', '# Jira estimate OTHER-1: 21\n')), 'claude', 'another issue\'s estimate');
+  assert.equal(await source(taskText('C-1', 'points: 5\n# Jira estimate C-1: 21\n')), 'none');
+
+  const task = taskText('C-1');
+  const at = '2026-12-12T10:00:00.000Z';
+  const redactor = new Redactor({ cwd: '/nowhere', env: { SECRET: 'abcdefgh' } });
+  const proposal = proposalOf('claude', { points: 5, split: false, reason: `Uses sk-${'a'.repeat(20)} twice.` }, task, { sha256: 'f'.repeat(64), ended_at: at }, redactor)!;
+  assert.deepEqual(proposal, {
+    points: 5, split: false, reason: 'Uses [redacted] twice.', sha256: taskSha256(task),
+    proposal_id: createHash('sha256').update(JSON.stringify(['f'.repeat(64), at, 5, 'Uses [redacted] twice.']), 'utf8').digest('hex'),
+  });
+  assert.match(proposal.proposal_id!, /^[0-9a-f]{64}$/);
+  // A redaction that makes it longer is cut to 240.
+  const long = proposalOf('claude', { points: 8, split: false, reason: 'abcdefgh '.repeat(26).trim() }, task, { sha256: 'f'.repeat(64), ended_at: at }, redactor)!;
+  assert.equal(long.reason.length, MAX_POINTS_REASON);
+  assert.equal(long.proposal_id, proposalId('f'.repeat(64), at, 8, long.reason));
+  assert.deepEqual(proposalOf('claude', { points: null, split: true, reason: 'Too big.' }, task, { sha256: 'f'.repeat(64), ended_at: at }, redactor), { points: null, split: true, reason: 'Too big.', sha256: taskSha256(task), proposal_id: null });
+  assert.equal(proposalOf('claude', null, task, { sha256: 'f'.repeat(64), ended_at: at }, redactor), undefined);
+  assert.equal(proposalOf('claude', undefined, task, { sha256: 'f'.repeat(64), ended_at: at }, redactor), undefined);
+  assert.equal(proposalOf('none', { points: 5, split: false, reason: REASON }, task, { sha256: 'f'.repeat(64), ended_at: at }, redactor), undefined);
+  assert.deepEqual(proposalOf('jira_split', { points: 5, split: false, reason: REASON }, task, { sha256: 'f'.repeat(64), ended_at: at }, redactor), { points: null, split: true, reason: JIRA_SPLIT_REASON, sha256: taskSha256(task), proposal_id: null });
+  assert.equal(JIRA_SPLIT_REASON, 'Jira estimate exceeds 13 points.');
+
+  const stored = { ...record(taskSha256(task), at), ticket: 'C-1', points_proposal: proposalOf('claude', { points: 5, split: false, reason: REASON }, task, { sha256: taskSha256(task), ended_at: at }, redactor)! };
+  assert.deepEqual(proposalFor(stored, task, 'claude'), stored.points_proposal);
+  assert.equal(proposalFor(stored, `${task}More.\n`, 'claude'), undefined, 'another text');
+  assert.equal(proposalFor(stored, task, 'none'), undefined, 'not eligible now');
+  assert.equal(proposalFor(stored, task, 'jira_split'), undefined, 'not the Jira advice');
+  assert.equal(proposalFor({ ...stored, status: 'failed', output: null }, task, 'claude'), undefined, 'failed');
+  assert.equal(proposalFor({ ...stored, ended_at: '2026-12-12T11:00:00.000Z' }, task, 'claude'), undefined, 'its id is of another end');
+  assert.equal(proposalFor({ ...stored, points_proposal: { ...stored.points_proposal, points: 8 } }, task, 'claude'), undefined, 'its id is of other points');
+  assert.equal(proposalFor({ ...stored, points_proposal: undefined }, task, 'claude'), undefined, 'legacy');
+  assert.equal(proposalFor(undefined, task, 'claude'), undefined);
+});
+
+test('sf check-task in a workflow workspace (SF-379): the estimate instruction and schema; the redacted proposal on a not_ready record with its verdict and cost; printed with both digests; task_check and the dashboard view show it while it counts', async () => {
+  const content = taskText('C-60');
+  const { env, repo } = await checkEnv('check-points', 'C-60', content);
+  await workflowEngine(env);
+  await reviewScript(env, [{ output: { ...OUTPUT, points_estimate: { points: 5, split: false, reason: `Two modules, sk-${'a'.repeat(20)} aside, and tests.` } } }]);
+  const run = await runCli(env, ['check-task', 'app', 'C-60']);
+  assert.equal(run.code, 0, run.stderr);
+  const [entry] = await reviewLog(env);
+  assert.equal(entry!.prompt, `${checkPrompt('C-60', content)}${POINTS_INSTRUCTION}`);
+  assert.deepEqual(JSON.parse(option(entry!.argv, 'json-schema')!), ESTIMATE_CHECK_SCHEMA);
+  const stored = (await new CheckStore(env.state).read('app', 'C-60', taskSha256(content)))!;
+  const reason = 'Two modules, [redacted] aside, and tests.';
+  const id = proposalId(stored.sha256, stored.ended_at, 5, reason);
+  assert.deepEqual(stored.points_proposal, { points: 5, split: false, reason, sha256: taskSha256(content), proposal_id: id });
+  assert.deepEqual([stored.status, stored.output?.verdict, stored.cost_usd, Object.keys(stored.output!)], ['checked', 'not_ready', 0.0456, ['paraphrase', 'findings', 'files', 'verdict']]);
+  assert.ok(run.stdout.includes(`\nPoints proposed: 5: ${reason}\n  sha256 ${taskSha256(content)}\n  proposal ${id}\n\nVerdict: not ready (1 blocker, 1 major, 1 nit)`), run.stdout);
+  const served = await serve(env);
+  try {
+    const taskCheck = async (): Promise<Record<string, any>> => (await served.client.callTool({ name: 'task_check', arguments: { workspace: 'app', ticket: 'C-60' } })).structuredContent as Record<string, any>;
+    const view = async (): Promise<Record<string, any>> => JSON.parse((await fetchRaw(new URL('api/tickets/app/C-60/check', served.dashboard!))).body);
+    const read = await taskCheck();
+    assert.deepEqual([read.verdict, read.sha256, read.points_proposal], ['not_ready', taskSha256(content), stored.points_proposal]);
+    assert.deepEqual((await view()).points_proposal, stored.points_proposal);
+    // The workspace back on the classic engine: the same record proposes nothing.
+    await workflowEngine(env, 'classic');
+    assert.equal((await taskCheck()).points_proposal, undefined);
+    assert.equal('points_proposal' in (await view()), false);
+    await workflowEngine(env);
+    // A new revision: its check has none, the old record's proposal is not shown for it.
+    await writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, 'C-60', taskText('C-60', '', 'Greet the reader twice.'), new JobStore(env.state));
+    assert.equal((await taskCheck()).points_proposal, undefined);
+    assert.equal((await view()).points_proposal, undefined);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('sf check-task (SF-379): a Jira estimate above 13 sends no instruction and stores the factory\'s split advice, shown by task_check and the view; within 13, explicit points, no estimate, a null one, Claude\'s split advice; a malformed estimate or a failed check stores none', async () => {
+  const jira = taskText('C-61', '# Jira estimate C-61: 21\n');
+  const { env, repo } = await checkEnv('check-points-jira', 'C-61', jira);
+  await workflowEngine(env);
+  const put = (ticket: string, text: string): Promise<unknown> => writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, ticket, text, new JobStore(env.state));
+  await reviewScript(env, [
+    { output: { ...OUTPUT, findings: [] } }, // C-61, Jira 21
+    { output: OUTPUT }, // C-62, Jira 3
+    { output: OUTPUT }, // C-63, points: 3
+    { output: OUTPUT }, // C-64, left out
+    { output: { ...OUTPUT, points_estimate: null } }, // C-64, null
+    { output: { ...OUTPUT, points_estimate: { points: null, split: true, reason: 'Four features at once.' } } }, // C-64, Claude's split advice
+    { output: { ...OUTPUT, points_estimate: { points: 4, split: false, reason: REASON } } }, // C-64, malformed
+    { subtype: 'error_max_turns', errors: ['turn limit reached'] }, // C-64, failed
+  ]);
+  const check = async (ticket: string): Promise<{ stdout: string; record: CheckRecord }> => {
+    const run = await runCli(env, ['check-task', 'app', ticket]);
+    const text = await readFile(join(repo, '.software-factory', `${ticket}.md`), 'utf8');
+    return { stdout: run.stdout, record: (await new CheckStore(env.state).read('app', ticket, taskSha256(text)))! };
+  };
+  const split = await check('C-61');
+  const [first] = await reviewLog(env);
+  assert.equal(first!.prompt, checkPrompt('C-61', jira));
+  assert.deepEqual(JSON.parse(option(first!.argv, 'json-schema')!), CHECK_SCHEMA);
+  assert.deepEqual(split.record.points_proposal, { points: null, split: true, reason: 'Jira estimate exceeds 13 points.', sha256: taskSha256(jira), proposal_id: null });
+  assert.equal(split.record.output?.verdict, 'ready');
+  assert.ok(split.stdout.includes('\nPoints: split advised (above 13): Jira estimate exceeds 13 points.\n'), split.stdout);
+  assert.ok(!split.stdout.includes('proposal '));
+
+  for (const [ticket, front] of [['C-62', '# Jira estimate C-62: 3\n'], ['C-63', 'points: 3\n'], ['C-64', '']] as const) {
+    await put(ticket, taskText(ticket, front));
+    const { record: none, stdout } = await check(ticket);
+    const entry = (await reviewLog(env)).at(-1)!;
+    assert.equal(entry.prompt, front === '' ? `${checkPrompt(ticket, taskText(ticket, front))}${POINTS_INSTRUCTION}` : checkPrompt(ticket, taskText(ticket, front)), ticket);
+    assert.deepEqual([none.status, none.points_proposal, stdout.includes('Points')], ['checked', undefined, false], ticket);
+  }
+  assert.equal((await check('C-64')).record.points_proposal, undefined, 'null');
+  assert.deepEqual((await check('C-64')).record.points_proposal, { points: null, split: true, reason: 'Four features at once.', sha256: taskSha256(taskText('C-64')), proposal_id: null });
+  const malformed = await check('C-64');
+  assert.deepEqual([malformed.record.status, malformed.record.points_proposal], ['failed', undefined]);
+  assert.match(malformed.record.error!, /^The check returned an invalid output: /);
+  const failed = await check('C-64');
+  assert.deepEqual([failed.record.status, failed.record.points_proposal], ['failed', undefined]);
+
+  // The split advice after the commit: task_check and the view show it for the current text.
+  const served = await serve(env);
+  try {
+    const read = (await served.client.callTool({ name: 'task_check', arguments: { workspace: 'app', ticket: 'C-61' } })).structuredContent as Record<string, any>;
+    assert.deepEqual(read.points_proposal, split.record.points_proposal);
+    assert.deepEqual(JSON.parse((await fetchRaw(new URL('api/tickets/app/C-61/check', served.dashboard!))).body).points_proposal, split.record.points_proposal);
+    assert.equal(((await served.client.callTool({ name: 'task_check', arguments: { workspace: 'app', ticket: 'C-64' } })).structuredContent as Record<string, any>).points_proposal, undefined);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('a cancelled check (SF-379) proposes no points: runTaskCheck with an aborted signal is failed, cancelled, without a proposal', async () => {
+  const { env, repo } = await checkEnv('check-points-cancel', 'C-65', taskText('C-65'));
+  await workflowEngine(env);
+  const controller = new AbortController();
+  controller.abort();
+  const run = await runTaskCheck({ name: 'app', readCheckout: repo, workCheckout: repo }, 'C-65', taskText('C-65'), {
+    claudePath: undefined, sandbox: undefined, model: undefined, maxTurns: 1, rulesMaxBytes: 49152, stateDir: env.state, configDir: env.config, worktreeRoot: join(env.home, 'worktrees'), signal: controller.signal,
+  });
+  assert.deepEqual([run.record.status, run.cancelled, 'points_proposal' in run.record], ['failed', true, false]);
 });

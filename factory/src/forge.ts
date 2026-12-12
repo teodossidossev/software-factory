@@ -9,6 +9,7 @@
 import { FactoryError } from './errors.js';
 import { allPages, githubReads, gitlabReads, type OpenRequest, type ReviewThread } from './forge-comments.js';
 import { checkSummary, countOf, gitlabPipeline, type PipelineSummary } from './mr-overview.js';
+import { mergeTime } from './merge-time.js';
 import { parseOrigin } from './mr.js';
 
 export type ForgeKind = 'github' | 'gitlab';
@@ -114,6 +115,8 @@ export interface MergeRequestStatus extends MergeRequest {
   conflicts?: boolean;
   behind?: number;
   pipeline?: PipelineSummary;
+  // When merged: the host's merge time, verbatim, only when it is a valid time (src/merge-time.ts).
+  merged_at?: string;
 }
 
 export type MergedRequest = MergeRequest & { merged_at: string; merge_commit?: string };
@@ -129,13 +132,14 @@ export interface Forge {
   findOpen(branch: string, base: string): Promise<MergeRequest[]>;
   // Read only (GET), for the pass of merged jobs: every merged merge request from branch into base,
   // read page by page to the last, latest merged_at first; an entry of another branch, base or (GitLab)
-  // project, or without merged_at, is dropped. merge_commit: the host's merge (GitLab: or squash) commit.
+  // project, or without a valid merged_at (src/merge-time.ts), is dropped. merge_commit: the host's merge (GitLab: or squash) commit.
   findMerged(branch: string, base: string): Promise<MergedRequest[]>;
   status(number: number): Promise<MergeRequestStatus>;
   // Merges an open, mergeable merge request; mr_not_open or mr_not_mergeable (the host's reason)
   // otherwise. GitHub: merge method merge with the host's commit title; GitLab: PUT .../merge.
   // With head (the commit the merge check tested), the host merges only while the branch is there.
-  merge(number: number, head?: string): Promise<{ merge_commit: string | null }>;
+  // merged_at: GitLab's reply's valid merge time; GitHub's merge reply never carries one.
+  merge(number: number, head?: string): Promise<{ merge_commit: string | null; merged_at?: string }>;
   // Deletes the branch on the host, after its merge request was merged: 'deleted', or 'gone' when
   // the host has no such branch (already deleted). Any other answer throws, as merge does.
   deleteBranch(branch: string): Promise<'deleted' | 'gone'>;
@@ -360,10 +364,11 @@ function numbered(client: HostClient, data: Json, key: 'number' | 'iid', urlKey:
   return { number, url, state };
 }
 
-// A merged entry of a list: its merged_at (a time) and merge commit; undefined without merged_at.
+// A merged entry of a list: its merged_at (a valid time) and merge commit; undefined without a
+// valid merged_at.
 function mergedEntry(client: HostClient, data: Json, key: 'number' | 'iid', urlKey: 'html_url' | 'web_url', commit: string | undefined): MergedRequest | undefined {
-  const mergedAt = str(data.merged_at);
-  if (mergedAt === undefined || !Number.isFinite(Date.parse(mergedAt))) {
+  const mergedAt = mergeTime(data.merged_at);
+  if (mergedAt === undefined) {
     return undefined;
   }
   return { ...numbered(client, data, key, urlKey, 'merged'), merged_at: mergedAt, ...(commit !== undefined ? { merge_commit: commit } : {}) };
@@ -453,9 +458,11 @@ function githubForge(client: HostClient, path: string): Forge {
       }
       const conflicts = data.mergeable === false || mergeableState === 'dirty';
       const mergeCommit = state === 'merged' ? commitOf(data.merge_commit_sha) : undefined;
+      const mergedAt = state === 'merged' ? mergeTime(data.merged_at) : undefined;
       return {
         ...numberedPull, draft, mergeable,
         ...(reason !== undefined ? { reason } : {}), ...(summary !== undefined ? { checks: summary.checks } : {}), ...(mergeCommit !== undefined ? { merge_commit: mergeCommit } : {}),
+        ...(mergedAt !== undefined ? { merged_at: mergedAt } : {}),
         ...(conflicts ? { conflicts } : {}), ...(behind !== undefined ? { behind } : {}), ...(summary !== undefined ? { pipeline: summary.pipeline } : {}),
       };
     },
@@ -574,11 +581,12 @@ function gitlabForge(client: HostClient, path: string): Forge {
       const pipelineData = asRecord(data.head_pipeline ?? data.pipeline);
       const pipeline = str(pipelineData.status);
       const mergeCommit = state === 'merged' ? commitOf(data.merge_commit_sha) ?? commitOf(data.squash_commit_sha) : undefined;
+      const mergedAt = state === 'merged' ? mergeTime(data.merged_at) : undefined;
       const behind = countOf(data.diverged_commits_count);
       return {
         ...numbered(client, data, 'iid', 'web_url', state), draft, mergeable,
         ...(reason !== undefined ? { reason } : {}), ...(pipeline !== undefined ? { checks: `pipeline ${pipeline}` } : {}),
-        ...(mergeCommit !== undefined ? { merge_commit: mergeCommit } : {}),
+        ...(mergeCommit !== undefined ? { merge_commit: mergeCommit } : {}), ...(mergedAt !== undefined ? { merged_at: mergedAt } : {}),
         ...(data.has_conflicts === true ? { conflicts: true } : {}), ...(behind !== undefined ? { behind } : {}),
         ...(pipeline !== undefined ? { pipeline: gitlabPipeline(pipeline, pipelineData.web_url) } : {}),
       };
@@ -597,7 +605,8 @@ function gitlabForge(client: HostClient, path: string): Forge {
         throw new FactoryError('mr_not_mergeable', `GitLab refused to merge merge request !${number}: ${said !== '' ? said : `HTTP ${reply.status}`}.`);
       }
       const data = asRecord(client.expect(reply, `merge merge request !${number}`, 200));
-      return { merge_commit: commitOf(data.merge_commit_sha) ?? commitOf(data.squash_commit_sha) ?? null };
+      const mergedAt = mergeTime(data.merged_at);
+      return { merge_commit: commitOf(data.merge_commit_sha) ?? commitOf(data.squash_commit_sha) ?? null, ...(mergedAt !== undefined ? { merged_at: mergedAt } : {}) };
     },
     async deleteBranch(branch) {
       // The whole name is one path segment: its slashes are encoded too.

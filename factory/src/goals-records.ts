@@ -15,8 +15,9 @@ import { type FileHandle, lstat, open, readdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { type AnsweredQuestion, coordinatorFile, stateOf } from './coordinator.js';
 import { readOwnFile } from './decision-settings.js';
-import type { GateTokens, Job, JobDir, JobStore, TaskPoints } from './jobs.js';
+import type { GateTokens, Job, JobDir, JobMr, JobStore, TaskPoints } from './jobs.js';
 import { SIMPLIFIER } from './ledger.js';
+import { mergeTime } from './merge-time.js';
 import { IMPLEMENTER_QUESTION } from './question-stop.js';
 import { REVIEWER } from './review.js';
 import { iterationResults, type StemmedResult, ticketCheckResults } from './review-result-store.js';
@@ -57,6 +58,19 @@ export interface AcceptMark {
   findings: number | null;
 }
 
+// A merge request a landing names: its host, number and URL.
+export interface LandingMr {
+  host: JobMr['host'];
+  number: number;
+  url: string;
+}
+
+// A record's host, number and URL fields as the merge request they name; null when any is malformed.
+function landingMr(host: unknown, number: unknown, url: unknown): LandingMr | null {
+  return (host === 'github' || host === 'gitlab') && typeof number === 'number' && Number.isSafeInteger(number) && number >= 1 && typeof url === 'string' && url !== ''
+    ? { host, number, url } : null;
+}
+
 export interface JobFacts {
   workspace: string;
   dir: string;
@@ -67,10 +81,16 @@ export interface JobFacts {
   points: TaskPoints | null;
   // job.json says its merge request was merged.
   mr_merged: boolean;
+  // That merged merge request (host, number, URL) with the host's merge time when job.json holds a
+  // valid one; null when job.json records no merged merge request.
+  mr: LandingMr & { merged_at: string | null } | null;
   events: 'read' | 'skipped' | 'unreadable';
   // The landing marks with a time: each merge_request event with mr_state merged and each
   // merged_on_target event, in the log's order; undated: such a mark whose time cannot be read.
-  landings: Array<{ ts: string; how: 'merge_request' | 'merged_on_target' }>;
+  // merged_at: the host's merge time the mark holds, when valid (src/merge-time.ts); mr: the merge
+  // request it names (merge_request's host, number and url, merged_on_target's mr_host, mr and
+  // mr_url), null when any of the three is missing or malformed.
+  landings: Array<{ ts: string; how: 'merge_request' | 'merged_on_target'; merged_at: string | null; mr: LandingMr | null }>;
   landing_undated: boolean;
   // The times of the changes to ready_for_human_review or handed_over, in the log's order.
   ready: string[];
@@ -275,7 +295,8 @@ function addLine(facts: EventFacts, line: string): void {
     if (ts === null) {
       facts.landing_undated = true;
     } else {
-      facts.landings.push({ ts, how: record.type });
+      const mr = record.type === 'merge_request' ? landingMr(record.host, record.number, record.url) : landingMr(record.mr_host, record.mr, record.mr_url);
+      facts.landings.push({ ts, how: record.type, merged_at: mergeTime(record.merged_at) ?? null, mr });
     }
     return;
   }
@@ -501,7 +522,8 @@ export class GoalsRecords {
       }
     }
     return {
-      workspace, dir: name, archived: dir.archived, ticket: job.ticket, created_at: job.created_at, points: job.points ?? null, mr_merged: job.mr?.state === 'merged', user_actions: job.user_actions === true, actions_gap: gap,
+      workspace, dir: name, archived: dir.archived, ticket: job.ticket, created_at: job.created_at, points: job.points ?? null, mr_merged: job.mr?.state === 'merged',
+      mr: job.mr?.state === 'merged' ? { host: job.mr.host, number: job.mr.number, url: job.mr.url, merged_at: mergeTime(job.mr.merged_at) ?? null } : null, user_actions: job.user_actions === true, actions_gap: gap,
       events: events.status, ...events.facts, accept_files: acceptFiles, attempts, ledger_settlements: settlements, say_decisions: sayDecisions, unreadable,
     };
   }

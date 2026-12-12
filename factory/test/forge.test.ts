@@ -147,7 +147,9 @@ test('GitHub: create opens a pull request with the title and body, then reuses i
     assert.equal(merge.path, '/repos/acme/app/pulls/1/merge');
     // Merge method merge; the commit title is left to GitHub.
     assert.deepEqual(merge.body, { merge_method: 'merge' });
-    assert.deepEqual(await forge.status(1), { number: 1, url: 'https://github.com/acme/app/pull/1', state: 'merged', draft: false, mergeable: false, reason: 'it is merged', merge_commit: FAKE_MERGE_SHA });
+    assert.deepEqual(await forge.status(1), {
+      number: 1, url: 'https://github.com/acme/app/pull/1', state: 'merged', draft: false, mergeable: false, reason: 'it is merged', merge_commit: FAKE_MERGE_SHA, merged_at: fake.mrs[0]!.merged_at,
+    });
     assert.deepEqual(await refusal(forge.merge(1)), { code: 'mr_not_open', message: 'Pull request #1 is merged on GitHub; nothing was merged.' });
 
     for (const request of fake.requests) {
@@ -266,7 +268,7 @@ test('GitLab: create (new and reused) with the description, status with the pipe
     // GitLab still checking: the merge is tried and the host's refusal shown.
     assert.deepEqual(await refusal(forge.merge(1)), { code: 'mr_not_mergeable', message: 'GitLab refused to merge merge request !1: Branch cannot be merged.' });
     fake.mrs[0]!.detailed = 'mergeable';
-    assert.deepEqual(await forge.merge(1), { merge_commit: FAKE_MERGE_SHA });
+    assert.deepEqual(await forge.merge(1), { merge_commit: FAKE_MERGE_SHA, merged_at: fake.mrs[0]!.merged_at });
     assert.ok(fake.requests.some((r) => r.method === 'PUT' && r.path === '/api/v4/projects/group%2Fsub%2Fapp/merge_requests/1/merge'));
     assert.deepEqual((await forge.status(1)).merge_commit, FAKE_MERGE_SHA);
 
@@ -392,6 +394,67 @@ test('findMerged (SF-207): the merged merge requests of the branch into the base
       assert.deepEqual((await forge.findMerged('T-1-demo', 'main')).map((mr) => [mr.number, mr.merge_commit]), [[8, 'f'.repeat(40)]], kind);
       assert.deepEqual([...new Set(fake.requests.map((r) => r.method))], ['GET'], kind);
       assert.ok(fake.requests.every((r) => r.path.startsWith(list)), kind);
+    } finally {
+      await fake.close();
+    }
+  }
+});
+
+test('merge time: a valid time is kept verbatim; a missing or malformed one is absent, in both hosts\' status and GitLab\'s merge reply; GitHub\'s merge result has none; findMerged drops entries without a valid time', async () => {
+  const MALFORMED: unknown[] = [
+    null, 42, '', '2026-11-03 10:00:00Z', '2026-11-03t10:00:00Z', '2026-11-03T10:00:00z', '2026-11-03T10:00:00', '2026-11-03T10:00:00.Z', '2026-11-03T10:00Z',
+    '2026-13-01T10:00:00Z', '2026-04-31T10:00:00Z', '2025-02-29T10:00:00Z', '1900-02-29T00:00:00Z', '2026-11-03T24:00:00Z', '2026-11-03T10:60:00Z', '2026-11-03T10:00:60Z',
+    '2026-11-03T10:00:00+24:00', '2026-11-03T10:00:00+05:60', '2026-11-03T10:00:00+0500', ' 2026-11-03T10:00:00Z', '2026-11-03T10:00:00Z\n',
+  ];
+  const VALID = ['2026-11-03T10:00:00Z', '2026-11-03T12:30:00.123456+02:30', '2024-02-29T23:59:59-23:59', '2000-02-29T00:00:00.5Z'];
+  for (const kind of ['github', 'gitlab'] as const) {
+    const fake = await startFakeForge(kind, 'acme/app');
+    try {
+      const forge = kind === 'github'
+        ? forgeFor('git@github.com:acme/app.git', forgeSettings({ SF_GITHUB_TOKEN: GH_TOKEN, SF_GITHUB_API: fake.url }))
+        : forgeFor(`${fake.url}/acme/app.git`, forgeSettings({ SF_GITLAB_TOKEN: GL_TOKEN, SF_GITLAB_URL: `${fake.url}/api/v4` }));
+      fake.mrs.push({ ...opened(1, 'T-1-demo', 'main', 'merged'), merged_at: '2026-11-01T10:00:00Z' }, opened(2, 'T-1-demo', 'main'));
+      for (const value of VALID) {
+        fake.statusTime = { merged_at: value };
+        assert.equal((await forge.status(1)).merged_at, value, `${kind} ${value}`);
+      }
+      for (const value of MALFORMED) {
+        fake.statusTime = { merged_at: value };
+        const status = await forge.status(1);
+        assert.equal(status.state, 'merged', `${kind} ${String(value)}`);
+        assert.equal(Object.hasOwn(status, 'merged_at'), false, `${kind} ${String(value)}`);
+      }
+      fake.statusTime = {};
+      assert.equal(Object.hasOwn(await forge.status(1), 'merged_at'), false, kind);
+      // GitLab's open one has no merge time, whatever the host says (GitHub reads any merged_at as merged).
+      if (kind === 'gitlab') {
+        fake.statusTime = { merged_at: '2026-11-03T10:00:00Z' };
+        assert.deepEqual([(await forge.status(2)).state, Object.hasOwn(await forge.status(2), 'merged_at')], ['open', false]);
+      }
+      fake.statusTime = null;
+
+      if (kind === 'github') {
+        // GitHub's PUT answers sha, merged and message only.
+        const merged = await forge.merge(2);
+        assert.deepEqual(merged, { merge_commit: FAKE_MERGE_SHA });
+        assert.equal(Object.hasOwn(merged, 'merged_at'), false);
+      } else {
+        fake.mergeReplyTime = { merged_at: '2026-11-03T12:30:00.5+02:00' };
+        assert.deepEqual(await forge.merge(2), { merge_commit: FAKE_MERGE_SHA, merged_at: '2026-11-03T12:30:00.5+02:00' });
+        for (const time of [{}, { merged_at: null }, { merged_at: '2026-02-30T10:00:00Z' }, { merged_at: '2026-11-03T10:00:00' }]) {
+          fake.mrs.push(opened(fake.mrs.length + 1, 'T-1-demo', 'main'));
+          fake.mergeReplyTime = time;
+          assert.deepEqual(await forge.merge(fake.mrs.length), { merge_commit: FAKE_MERGE_SHA }, JSON.stringify(time));
+        }
+      }
+
+      // findMerged: entries without a valid time are dropped, the others kept in their order.
+      const list = kind === 'github' ? '/repos/acme/app/pulls' : '/api/v4/projects/acme%2Fapp/merge_requests';
+      const entry = (number: number, mergedAt: string): Record<string, unknown> => (kind === 'github'
+        ? { number, html_url: `https://github.com/acme/app/pull/${number}`, head: { ref: 'T-1-demo' }, base: { ref: 'main' }, merged_at: mergedAt }
+        : { iid: number, web_url: `${fake.url}/acme/app/-/merge_requests/${number}`, source_branch: 'T-1-demo', target_branch: 'main', merged_at: mergedAt });
+      fake.lists[list] = [entry(1, '2024-02-29T00:00:00'), entry(2, '2024-02-30T00:00:00Z'), entry(3, '2024-02-29T00:00:00Z'), entry(4, '2024-03-01T01:00:00+02:00')];
+      assert.deepEqual((await forge.findMerged('T-1-demo', 'main')).map((mr) => [mr.number, mr.merged_at]), [[4, '2024-03-01T01:00:00+02:00'], [3, '2024-02-29T00:00:00Z']], kind);
     } finally {
       await fake.close();
     }

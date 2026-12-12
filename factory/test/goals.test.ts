@@ -412,6 +412,57 @@ test('a Task: its archived runs through the landing, the landing job\'s frozen p
   assert.equal(goals.records.jobReads, reads + 2);
 });
 
+test('host merge time: the first landing mark\'s valid time, else the landing job\'s merged merge request of the same host, number and URL; live and archived runs, both mark types; mismatched or insufficient identity, legacy and malformed fields unknown; the week still the observed landing\'s', async () => {
+  const env = await newEnv('goals-host-time');
+  const jobs = new JobStore(env.state);
+  const gh = (number: number, extra: Record<string, unknown> = {}): Record<string, unknown> => ({ host: 'github', number, url: `https://x/${number}`, state: 'merged', ...extra });
+  const requestMark = (number: number, extra: Record<string, unknown> = {}): Record<string, unknown> => ({ type: 'merge_request', action: 'merged', host: 'github', number, url: `https://x/${number}`, mr_state: 'merged', ...extra });
+  const targetMark = (number: number, extra: Record<string, unknown> = {}): Record<string, unknown> => ({ type: 'merged_on_target', commit: null, target: 'main', how: 'host', mr: number, mr_host: 'github', mr_url: `https://x/${number}`, ...extra });
+  const land = async (name: string, ticket: string, mr: Record<string, unknown> | null, marks: Array<[string, Record<string, unknown>]>): Promise<void> => {
+    await makeJob(jobs, 'app', name, job('app', ticket, { mr: mr as Job['mr'] }), [1]);
+    for (const [ts, mark] of marks) {
+      await event(jobs, 'app', name, ts, mark);
+    }
+  };
+  // H-1, live: the mark's own time, an offset kept verbatim. The host merged it Monday 01:30 in
+  // Sofia, the factory saw it on Sunday 22:00: the Task's week is the observed one.
+  await land('H-1', 'H-1', gh(7), [[on('2026-11-08', '22:00'), requestMark(7, { merged_at: '2026-11-08T23:30:00.000+00:00' })]]);
+  // H-2, live: the mark without a time, job.json's merged merge request of the same identity has it.
+  await land('H-2', 'H-2', gh(2, { merged_at: '2026-11-05T09:00:00-03:00' }), [[on('2026-11-05'), requestMark(2)]]);
+  // H-3, archived: merged_on_target with its time.
+  await land('H-3.20261106T120000Z', 'H-3', null, [[on('2026-11-06'), targetMark(3, { merged_at: '2026-11-06T09:59:59.123456789Z' })]]);
+  // H-4, archived: merged_on_target without a time, job.json's record of the same identity has it.
+  await land('H-4.20261106T120000Z', 'H-4', gh(4, { merged_at: '2026-11-06T08:00:00Z' }), [[on('2026-11-06'), targetMark(4)]]);
+  // H-5: another number, H-6: another URL, H-7: another host than the mark names: unknown.
+  await land('H-5', 'H-5', gh(8, { merged_at: '2026-11-06T08:00:00Z' }), [[on('2026-11-06'), requestMark(5)]]);
+  await land('H-6', 'H-6', gh(6, { url: 'https://y/6', merged_at: '2026-11-06T08:00:00Z' }), [[on('2026-11-06'), targetMark(6)]]);
+  await land('H-7', 'H-7', gh(7, { host: 'gitlab', merged_at: '2026-11-06T08:00:00Z' }), [[on('2026-11-06'), requestMark(7)]]);
+  // H-8: a mark of the base, naming no merge request; H-9: one whose mr is not a number.
+  await land('H-8', 'H-8', gh(8, { merged_at: '2026-11-06T08:00:00Z' }), [[on('2026-11-06'), onTarget]]);
+  await land('H-9', 'H-9', gh(9, { merged_at: '2026-11-06T08:00:00Z' }), [[on('2026-11-06'), targetMark(9, { mr: '9' })]]);
+  // H-10: legacy, no time anywhere; H-11: malformed times in the mark and in job.json (which still loads).
+  await land('H-10', 'H-10', gh(10), [[on('2026-11-06'), requestMark(10)]]);
+  await land('H-11', 'H-11', gh(11, { merged_at: '2026-11-06T08:00:00' }), [[on('2026-11-06'), requestMark(11, { merged_at: '2026-02-29T08:00:00Z' })]]);
+  // H-12: duplicate marks, the first without a time: it decides, unknown; H-13: the first time of two.
+  await land('H-12', 'H-12', gh(12), [[on('2026-11-06', '10:00'), requestMark(12)], [on('2026-11-06', '11:00'), targetMark(12, { merged_at: '2026-11-06T09:30:00Z' })]]);
+  await land('H-13', 'H-13', gh(13), [[on('2026-11-06', '10:00'), requestMark(13, { merged_at: '2026-11-06T07:59:00Z' })], [on('2026-11-06', '11:00'), targetMark(13, { merged_at: '2026-11-06T09:30:00Z' })]]);
+  // H-14: an archived run without a time, then the run that landed whose record has it.
+  await land('H-14.20261101T120000Z', 'H-14', gh(14, { merged_at: '2026-11-01T08:00:00Z' }), []);
+  await land('H-14', 'H-14', gh(15), [[on('2026-11-06'), requestMark(14)]]);
+
+  const payload = await new Goals(env.state, jobs, { now: () => NOW }).compute({ workspace: null });
+  const times = Object.fromEntries(payload.weeks.flatMap((week) => week.tickets).map((ticket) => [ticket.ticket, ticket.merged_at]));
+  assert.deepEqual(times, {
+    'H-1': '2026-11-08T23:30:00.000+00:00', 'H-2': '2026-11-05T09:00:00-03:00', 'H-3': '2026-11-06T09:59:59.123456789Z', 'H-4': '2026-11-06T08:00:00Z',
+    'H-5': null, 'H-6': null, 'H-7': null, 'H-8': null, 'H-9': null, 'H-10': null, 'H-11': null, 'H-12': null, 'H-13': '2026-11-06T07:59:00Z', 'H-14': null,
+  });
+  const h1 = ticketOf(payload, 'app/H-1');
+  assert.deepEqual([h1.landed_at, h1.landing, mondayOf(h1.landed_at), mondayOf(h1.merged_at!)], [on('2026-11-08', '22:00'), 'merge_request', '2026-11-02', '2026-11-09']);
+  assert.ok(payload.weeks.find((week) => week.week === '2026-11-02')!.tickets.some((ticket) => ticket.ticket === 'H-1'));
+  assert.equal(payload.weeks.find((week) => week.week === '2026-11-09')?.tickets.some((ticket) => ticket.ticket === 'H-1') ?? false, false);
+  assert.equal(payload.notes.unreadable, 0);
+});
+
 test('Task check and last review usage: archived runs, same-stem retries, a unique classic copy filling an unknown USD, an ambiguous one adding nothing, sidecar-only and classic-only attempts, the cache counted once, a measured zero USD, the landing cutoff; a Task with no known usage', async () => {
   const env = await newEnv('goals-attempt-usage');
   const jobs = new JobStore(env.state);

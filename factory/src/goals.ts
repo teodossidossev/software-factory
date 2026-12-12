@@ -41,7 +41,7 @@
 import type { AnsweredQuestion } from './coordinator.js';
 import { approvalTimes, coordinatorAnswers, implementerAnswers, interval, measure, responsesOf, seriesOf, weekResponses } from './goals-decisions.js';
 import { type AcceptMark, type Attempt, GoalsRecords, type JobFacts, type ReadableDir, sameTime, type TokenRole, usdOf } from './goals-records.js';
-import { type JobStore, type TaskPoints, TERMINAL_STATES } from './jobs.js';
+import { type JobStore, sameMr, type TaskPoints, TERMINAL_STATES } from './jobs.js';
 import { STATS_CACHE_MS, STATS_MAX_JOBS } from './stats.js';
 import { type HistoryEvent, TicketHistory } from './ticket-history.js';
 
@@ -76,6 +76,10 @@ export interface GoalsTicket {
   first_ready: string | null;
   landed_at: string;
   landing: 'merge_request' | 'merged_on_target';
+  // The Git host's merge time, verbatim: the landing mark's, else that of the landing job's merged
+  // merge request in job.json when it is the one the mark names (host, number and URL); null
+  // when neither holds a valid one. landed_at alone places the Task in its week and its intervals.
+  merged_at: string | null;
   // Seconds from first_write; null when either end is missing or the interval runs backwards.
   to_merge_s: number | null;
   to_ready_s: number | null;
@@ -238,6 +242,17 @@ function attemptsThrough(attempts: readonly Attempt[], landing: string): Attempt
     }
     return timeMs(attempt.started_at) <= timeMs(landing) ? [attempt] : [];
   });
+}
+
+// The host's merge time of a landing: the mark's own, else that of the landing job's merged merge
+// request when the mark names it (same host, number and URL); null when unknown.
+export function hostMergeTime(landing: JobFacts['landings'][number] & { facts: Pick<JobFacts, 'mr'> }): string | null {
+  if (landing.merged_at !== null) {
+    return landing.merged_at;
+  }
+  const { mr } = landing.facts;
+  const named = landing.mr;
+  return mr !== null && named !== null && sameMr(mr, named) ? mr.merged_at : null;
 }
 
 // A job's facts through the landing: each dated fact up to its time (attemptsThrough).
@@ -436,7 +451,7 @@ export class Goals {
 
   // One landed Task from its jobs up to the landing (the landing job among them) and the
   // coordinator's receipts.
-  async #ticket(jobs: JobFacts[], landing: { ts: string; how: GoalsTicket['landing']; facts: JobFacts }, receipts: readonly AnsweredQuestion[], notes: GoalsNotes): Promise<GoalsTicket> {
+  async #ticket(jobs: JobFacts[], landing: JobFacts['landings'][number] & { facts: JobFacts }, receipts: readonly AnsweredQuestion[], notes: GoalsNotes): Promise<GoalsTicket> {
     const { workspace, ticket } = landing.facts;
     const firstStart = earliest(jobs.map((facts) => facts.created_at))!;
     let history: HistoryEvent[] = [];
@@ -468,6 +483,7 @@ export class Goals {
     }
     return {
       workspace, ticket, points: landing.facts.points, runs: jobs.length, first_write: firstWrite, first_start: firstStart, first_ready: firstReady, landed_at: landing.ts, landing: landing.how,
+      merged_at: hostMergeTime(landing),
       to_merge_s: interval(firstWrite, landing.ts), to_ready_s: interval(firstWrite, firstReady),
       claude_usd: measure(attempts.filter((attempt) => 'usd' in attempt).map(usdOf)),
       // The SDK result events of the jobs' sessions, and each Task check's and last review's attempt.

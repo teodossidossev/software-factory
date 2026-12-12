@@ -23,7 +23,7 @@ const gl: {
 
 // The metrics the page names without data yet.
 const GL_DEFERRED: readonly string[] = [
-  'Exact merge time on the Git host', 'Findings of human MR reviews', 'Bugs after the merge',
+  'Findings of human MR reviews', 'Bugs after the merge',
 ];
 
 function openGoals(): void {
@@ -118,10 +118,12 @@ const glApprovals = (ticket: GoalsTicket): string => (ticket.plan_approval_count
 
 // A week's Tasks with their timestamps.
 function glTickets(week: GoalsWeek): HTMLElement {
-  const head = ['Task', 'Points', 'Runs', 'First Task write', 'First ready', 'Observed landing', 'Write → ready', 'Write → landing', 'Claude USD', 'Claude tokens', 'Codex tokens', 'Say / Settle / Accept / Quick fix', 'Findings at Accept', 'Implementer answers', 'Coordinator answers', 'Plan approvals'];
+  const head = ['Task', 'Points', 'Runs', 'First Task write', 'First ready', 'Observed landing', 'Exact host merge time', 'Write → ready', 'Write → landing', 'Claude USD', 'Claude tokens', 'Codex tokens', 'Say / Settle / Accept / Quick fix', 'Findings at Accept', 'Implementer answers', 'Coordinator answers', 'Plan approvals'];
   return stTable(head, week.tickets.map((ticket) => [
     `${ticket.workspace}/${ticket.ticket}`, ticket.points === null ? 'no points' : String(ticket.points), String(ticket.runs), glTime(ticket.first_write), glTime(ticket.first_ready),
     `${glTime(ticket.landed_at)} (${ticket.landing === 'merge_request' ? 'merge request' : 'on the target'})`,
+    // The host's own string, as it wrote it.
+    ticket.merged_at ?? 'Unknown',
     ticket.to_ready_s === null ? 'unknown' : stDuration(ticket.to_ready_s), ticket.to_merge_s === null ? 'unknown' : stDuration(ticket.to_merge_s),
     glMeasure(ticket.claude_usd, stMoney), glMeasure(ticket.claude_tokens, stTokens), glMeasure(ticket.codex_tokens, stTokens),
     `${glActions(ticket.actions)}${ticket.actions_partial ? ' (partial)' : ''}`, glFindings(ticket.findings_at_accept, ticket.findings_unknown),

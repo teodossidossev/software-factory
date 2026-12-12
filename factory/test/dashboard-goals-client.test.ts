@@ -3,7 +3,8 @@
 // filter reads again and an older answer after a newer request is ignored; the weekly table with
 // its per-point series, points, coverage, partial and unknown counts, the actions by kind and the
 // findings at Accept (and the Accepts whose count is unknown); the usage series' partial and unknown
-// counts and a Task's unknown subtotal; a week's Tasks with their timestamps on a click ("Observed landing"); the
+// counts and a Task's unknown subtotal; a week's Tasks with their timestamps on a click
+// ("Observed landing", then the exact host merge time verbatim or Unknown); the
 // coverage with the merges without a landing time, the scan's omissions and the metrics with no
 // data yet; the loading, error and empty states; Escape, and the other pages hiding #goals. Script
 // checks, not browser acceptance.
@@ -20,7 +21,7 @@ const measure = (value: number | null, known: number, unknown: number) => ({ val
 function ticket(name: string, extra: Record<string, unknown> = {}) {
   return {
     workspace: 'app', ticket: name, points: 3, runs: 2, first_write: '2026-11-02T07:00:00.000Z', first_start: '2026-11-02T08:00:00.000Z', first_ready: '2026-11-03T07:00:00.000Z',
-    landed_at: '2026-11-04T08:30:00.000Z', landing: 'merge_request', to_merge_s: 178200, to_ready_s: 86400,
+    landed_at: '2026-11-04T08:30:00.000Z', landing: 'merge_request', merged_at: '2026-11-04T09:29:59.5+01:00', to_merge_s: 178200, to_ready_s: 86400,
     claude_usd: measure(4.5, 3, 1), claude_tokens: measure(1_500_000, 2, 0), codex_tokens: measure(null, 0, 1),
     actions: { say: 2, settle: 1, accept: 1, quick_fix: 0 }, actions_partial: true, findings_at_accept: 2, findings_unknown: 0,
     question_responses: { implementer: { answered: 2, duration: measure(5400, 2, 0) }, coordinator: { answered: 1, duration: measure(null, 0, 1) } },
@@ -45,7 +46,7 @@ function payload(extra: Record<string, unknown> = {}) {
   return {
     generated_at: '2026-11-12T12:05:00.000Z', workspace: null, workspaces: ['app', 'web'],
     weeks: [week('2026-11-09', []), week('2026-11-02', [ticket('A-1'), ticket('A-2', {
-      points: null, landing: 'merged_on_target', first_write: null, to_merge_s: null, to_ready_s: null, actions_partial: false, findings_unknown: 1,
+      points: null, landing: 'merged_on_target', merged_at: null, first_write: null, to_merge_s: null, to_ready_s: null, actions_partial: false, findings_unknown: 1,
       question_responses: { implementer: { answered: 0, duration: measure(null, 0, 0) }, coordinator: { answered: 0, duration: measure(null, 0, 0) } }, plan_approval_count: 0, plan_approval_times: [],
     })], {
       findings_unknown: 1, plan_approval_count: 2,
@@ -186,13 +187,14 @@ test('goals client: the weekly table, newest first, with per-point series, point
   const detail = opened.querySelector('tr.gl-detail')!;
   assert.equal(detail.querySelector('td')!.getAttribute('colspan'), '14');
   assert.deepEqual(detail.querySelectorAll('thead th').map((th) => th.textContent), [
-    'Task', 'Points', 'Runs', 'First Task write', 'First ready', 'Observed landing', 'Write → ready', 'Write → landing', 'Claude USD', 'Claude tokens', 'Codex tokens', 'Say / Settle / Accept / Quick fix', 'Findings at Accept',
+    'Task', 'Points', 'Runs', 'First Task write', 'First ready', 'Observed landing', 'Exact host merge time', 'Write → ready', 'Write → landing', 'Claude USD', 'Claude tokens', 'Codex tokens', 'Say / Settle / Accept / Quick fix', 'Findings at Accept',
     'Implementer answers', 'Coordinator answers', 'Plan approvals',
   ]);
+  // The host's merge time as the host wrote it, not in local time; Unknown without one.
   assert.deepEqual(rowsOf(detail.querySelector('table')!), [
-    ['app/A-1', '3', '2', '2026-11-02 09:00', '2026-11-03 09:00', '2026-11-04 10:30 (merge request)', '1.0d', '2.1d', '$4.50 (partial, 1 unknown)', '1.5M', 'unknown', '2 / 1 / 1 / 0 (partial)', '2',
+    ['app/A-1', '3', '2', '2026-11-02 09:00', '2026-11-03 09:00', '2026-11-04 10:30 (merge request)', '2026-11-04T09:29:59.5+01:00', '1.0d', '2.1d', '$4.50 (partial, 1 unknown)', '1.5M', 'unknown', '2 / 1 / 1 / 0 (partial)', '2',
       '2 · 1.5h', '1 · time unavailable', '2 (2026-11-02 09:30, 2026-11-03 08:00)'],
-    ['app/A-2', 'no points', '2', 'unknown', '2026-11-03 09:00', '2026-11-04 10:30 (on the target)', 'unknown', 'unknown', '$4.50 (partial, 1 unknown)', '1.5M', 'unknown', '2 / 1 / 1 / 0', '2 (partial, 1 unknown)',
+    ['app/A-2', 'no points', '2', 'unknown', '2026-11-03 09:00', '2026-11-04 10:30 (on the target)', 'Unknown', 'unknown', 'unknown', '$4.50 (partial, 1 unknown)', '1.5M', 'unknown', '2 / 1 / 1 / 0', '2 (partial, 1 unknown)',
       '0 · time unavailable', '0 · time unavailable', '0'],
   ]);
   const hide = opened.querySelectorAll('button').find((node) => node.textContent === 'Hide Tasks')!;
@@ -217,7 +219,7 @@ test('goals client: the usage series with the Task checks\' and last reviews\' a
   table.querySelectorAll('button').find((node) => node.textContent === 'Show 2 Tasks')!.click();
   await page.flush();
   const detail = sectionOf(page, 'Weekly delivery').querySelector('tr.gl-detail')!;
-  assert.deepEqual(rowsOf(detail.querySelector('table')!).map((cells) => cells.slice(8, 10)), [['$0.00', '12k (partial, 2 unknown)'], ['unknown', 'unknown']]);
+  assert.deepEqual(rowsOf(detail.querySelector('table')!).map((cells) => cells.slice(9, 11)), [['$0.00', '12k (partial, 2 unknown)'], ['unknown', 'unknown']]);
 });
 
 test('goals client: the coverage with the merges without a landing time, the scan\'s omissions, the metrics with no data yet; nothing but identifiers, counts and times', async () => {
@@ -228,7 +230,7 @@ test('goals client: the coverage with the merges without a landing time, the sca
   assert.match(coverage.textContent, /Scan: 3 older jobs left out \(scan limit\); 1 file could not be read\./);
   // The Task checks' and last reviews' usage is measured: no row of its own.
   assert.deepEqual(rowsOf(sectionOf(page, 'Not measured yet').querySelector('table')!), [
-    ['Exact merge time on the Git host', 'No data yet'], ['Findings of human MR reviews', 'No data yet'], ['Bugs after the merge', 'No data yet'],
+    ['Findings of human MR reviews', 'No data yet'], ['Bugs after the merge', 'No data yet'],
   ]);
   assert.doesNotMatch(body(page).textContent, /Complete Task check and last review usage/);
   // Answers and approvals are measured now: never "No data yet", and no question text in the page.

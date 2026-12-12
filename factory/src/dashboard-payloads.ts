@@ -13,6 +13,7 @@ import { lastReviewCount, shownLastReview } from './last-review-choices.js';
 import { jobLead } from './lead-time.js';
 import { shownSuggestion, waits } from './planner.js';
 import { historyOf, phaseOf, type Progress, progressOf, readSteps } from './progress.js';
+import { readReadyToTest } from './ready-to-test.js';
 import { configDir } from './registry.js';
 import { jobReviewResults } from './review-result-store.js';
 import type { TicketRow, WorkspaceRow } from './setup.js';
@@ -552,6 +553,7 @@ export async function jobDetail(jobs: JobStore, job: Job, gate: boolean, actions
   const ledger = job.state === 'needs_human' ? facts.ledger : await jobs.readLedger(job.workspace, job.ticket);
   const history = await stateHistory(jobs, job.workspace, job.ticket);
   const results = await jobReviewResults(jobs, job);
+  const readyToTest = await readReadyToTest(jobs, job);
   return {
     job: { ...jobSummary(job, await fileCounts(jobs, job), mrHost, await taskChangedOf(setup, job), facts, await progressFor(jobs, job)), planner: await plannerOf(jobs, setup, job) },
     iterations,
@@ -580,5 +582,7 @@ export async function jobDetail(jobs: JobStore, job: Job, gate: boolean, actions
     // The unified results of the review steps' attempts, the ticket's Task checks too
     // (src/review-result-store.ts), in the order they started; absent for a job without any.
     ...(results.length > 0 ? { review_results: results } : {}),
+    // The ready-to-test hand-over for the Merge request screen (src/ready-to-test.ts); absent in other states.
+    ...(readyToTest !== undefined ? { ready_to_test: readyToTest } : {}),
   };
 }

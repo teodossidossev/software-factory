@@ -1317,7 +1317,7 @@ function renderMrChecks(): void {
     item.append(el('span', ok ? 'ok' : 'no', ok ? '✓' : '✕'), document.createTextNode(label));
     checks.append(item);
   }
-  const cards = [commit, mrCard('Carries', kv), notCard, mrCard('Checks', checks)];
+  const cards = [...readyToTestCards(j, detail.ready_to_test), commit, mrCard('Carries', kv), notCard, mrCard('Checks', checks)];
   // The Codex items the user accepted the change without, for a follow-up ticket.
   const override = standingOverride(detail);
   if (override !== null) {

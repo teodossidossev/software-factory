@@ -12,6 +12,7 @@ import { askForChanges, commitMessagePath, finishAsk, handOver, remoteBranch, ty
 import { type FileChange, type Handover, type Job, type JobState, now, statesWith } from '../jobs.js';
 import { mrMessage } from '../mr.js';
 import { notificationLine } from '../patch.js';
+import { recordDeliveryEvidence } from '../ready-to-test.js';
 import { checkoutGitDir, type LockScan, removeStaleSandboxLock, staleSandboxLock } from '../sandbox-lock.js';
 import type { Workspace } from '../registry.js';
 import { updateMarked } from '../update.js';
@@ -222,10 +223,13 @@ export class HandoverPart {
     try {
       const done = await this.#locks.gitLocked(job.workspace, async () => {
         await this.#freeConfig(job, workspace.workCheckout, 'handover');
-        return handOver({
+        const input = {
           checkout: workspace.workCheckout, worktree: job.worktree, ticket: job.ticket, branch: job.branch,
           saved: job.prepared_commit!, base: job.base_commit!, message: `${content.title}\n\n${content.body}`, at: now(), record,
-        });
+        };
+        // The delivery evidence of this transfer, for exactly its commit and time (src/ready-to-test.ts); never refuses it.
+        await recordDeliveryEvidence(this.#store.jobs, job, workspace.e2eCommand !== undefined, input);
+        return handOver(input);
       });
       const { handoff_skipped: _skipped, ...rest } = current;
       const next: Job = { ...rest, handover: done.handover, worktree: done.removeFailure === undefined ? null : job.worktree };

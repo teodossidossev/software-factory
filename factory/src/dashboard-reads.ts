@@ -305,12 +305,17 @@ export function readHandlers(ctx: DashboardContext) {
   // step's attempt, read fresh: a screenshot as image/png, every other file as text/plain; only a
   // file that attempt's result (of an iteration up to the job's) lists, a regular file within its
   // kind's bound (evidenceLimit) in the attempt's own folder of the job's directory, no link on the
-  // way (evidenceBytes). Anything else, another key or a repeated one too, is an empty 404.
+  // way (evidenceBytes). One run=<the job's created_at> may come too (the ready-to-test hand-over's
+  // links name the job they were drawn for). Anything else, another key, a repeated one or another
+  // run, is an empty 404.
   async function evidenceRead({ res, query }: GetRequest, job: Job): Promise<void> {
     const keys = [...query.keys()];
     const attempt = query.get('attempt');
     const path = query.get('path');
-    const result = attempt === null || path === null || keys.length !== 2 ? undefined : await jobCommandResult(jobs, job, attempt, path);
+    const runs = query.getAll('run');
+    const known = new Set(keys).size === keys.length && keys.every((key) => key === 'attempt' || key === 'path' || key === 'run');
+    const runOk = runs.length === 0 || (runs.length === 1 && runs[0] === job.created_at);
+    const result = attempt === null || path === null || !known || !runOk ? undefined : await jobCommandResult(jobs, job, attempt, path);
     const bytes = result === undefined ? undefined : await evidenceBytes(jobs.dir(job.workspace, job.ticket), result, path!);
     if (bytes === undefined) {
       empty(res, 404);

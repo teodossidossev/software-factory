@@ -21,6 +21,7 @@ import { answerQuestion, askQuestion, readCoordinator, setLink, setStatus } from
 import { coordinatorView } from '../src/dashboard-reads.js';
 import { NOT_SHOWN } from '../src/dashboard-workflow.js';
 import { markerPath } from '../src/update.js';
+import { ACCEPTANCE_FILE, READY_FILE } from '../src/ready-to-test.js';
 import { type EventRecord, type Job, JobStore } from '../src/jobs.js';
 import { buildPatch, fileChanges } from '../src/patch.js';
 import { readPins } from '../src/pins.js';
@@ -847,6 +848,44 @@ test('dashboard: jobs, job detail, report, patch and mr endpoints; bad names are
       const reply = await fetchRaw(new URL(path, base));
       assert.deepEqual([reply.status, reply.body], [404, ''], path);
     }
+  });
+});
+
+test('dashboard: the authenticated job detail carries ready_to_test: none while the job works; awaiting at ready; handed_over with package_unavailable for an absent, invalid or stale package (time, commit, run) and while Ask for changes runs; the package\'s gaps and evidence once it matches', async () => {
+  await withDashboard('dash-ready', fakeActions(), async (dashboard, { jobs, job }) => {
+    const base = dashboard.url;
+    const readyOf = async (): Promise<Record<string, unknown> | undefined> => JSON.parse((await fetchRaw(new URL('api/jobs/app/T-1', base))).body).ready_to_test;
+    assert.equal(await readyOf(), undefined);
+    const commit = 'b'.repeat(40);
+    const at = '2026-11-01T11:00:00.000Z';
+    const dir = jobs.dir('app', 'T-1');
+    await writeFile(join(dir, ACCEPTANCE_FILE), JSON.stringify({
+      schema_version: 1, workspace: 'app', ticket: 'T-1', run: job.created_at, created_at: job.created_at, sha256: 'c'.repeat(64), approved_at: at, receipt: { ts: at, by: 'you', sha256: 'c'.repeat(64) }, criteria: ['It works.'], gap: null,
+    }), { mode: 0o600 });
+    await jobs.write({ ...job, state: 'ready_for_human_review', prepared_commit: commit });
+    assert.deepEqual(await readyOf(), { status: 'awaiting', run: job.created_at, reason: null, tree: null, criteria: ['It works.'], gaps: [], evidence: [] });
+    // Not served without the token.
+    const bare = await fetchRaw(new URL('/api/jobs/app/T-1', base));
+    assert.deepEqual([bare.status, bare.body], [404, '']);
+
+    const handover = { branch: 'T-1-demo', saved: commit, base: 'd'.repeat(40), previous: { branch: 'main' }, untracked: [], template: null, cleanup: null, at, checked_at: null, step: null };
+    await jobs.write({ ...job, state: 'handed_over', prepared_commit: commit, handover });
+    const unavailable = { status: 'handed_over', run: job.created_at, reason: null, tree: null, criteria: ['It works.'], gaps: [{ code: 'package_unavailable', step: null }], evidence: [] };
+    assert.deepEqual(await readyOf(), unavailable);
+    const pkg = {
+      schema_version: 1, workspace: 'app', ticket: 'T-1', run: job.created_at, created_at: at, iteration: 1, handover_at: at, commit, tree: 'e'.repeat(40), e2e_required: false, evidence: [],
+      gaps: [{ code: 'command_unavailable', step: 'tests' }],
+    };
+    await writeFile(join(dir, READY_FILE), '{"schema_version": 1');
+    assert.deepEqual(await readyOf(), unavailable);
+    for (const stale of [{ handover_at: '2026-11-01T11:00:00.001Z' }, { commit: 'f'.repeat(40) }, { run: '2026-11-01T10:00:00.001Z' }]) {
+      await writeFile(join(dir, READY_FILE), JSON.stringify({ ...pkg, ...stale }));
+      assert.deepEqual(await readyOf(), unavailable, JSON.stringify(stale));
+    }
+    await writeFile(join(dir, READY_FILE), JSON.stringify(pkg));
+    assert.deepEqual(await readyOf(), { ...unavailable, tree: 'e'.repeat(40), gaps: [{ code: 'command_unavailable', step: 'tests' }] });
+    await jobs.write({ ...job, state: 'handed_over', prepared_commit: commit, handover: { ...handover, step: 'asking', snapshot: commit } });
+    assert.deepEqual(await readyOf(), unavailable);
   });
 });
 

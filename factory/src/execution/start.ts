@@ -20,6 +20,8 @@ import { resolveTarget } from '../mr.js';
 import { copyKept, type Kept, logKeptStays, saveKept } from './kept-files.js';
 import { removeSandboxPlaceholders } from '../placeholders.js';
 import { factoryPrompt } from '../prompts.js';
+import { freezeApprovedAcceptance } from '../ready-to-test.js';
+import { TicketHistory } from '../ticket-history.js';
 import { configDir, type Workspace } from '../registry.js';
 import { collectStartRules, writeJobRules } from '../rules-docs.js';
 import { Runners } from '../runner.js';
@@ -339,6 +341,8 @@ export class StartPart {
     await writeWorkflowSnapshot(this.#store.jobs.dir(workspace.name, ticket), plan.snapshot).catch((error: unknown) => {
       throw new FactoryError('start_failed', `The workflow snapshot could not be written (${(error as NodeJS.ErrnoException).code ?? String(error)}).`);
     });
+    // The approval snapshot of the exact Task text the plan read (src/ready-to-test.ts); never refuses the claim.
+    await freezeApprovedAcceptance(this.#store.jobs.dir(workspace.name, ticket), new TicketHistory(this.#settings.config.stateDir), job, plan.content);
     const write = async (): Promise<void> => {
       await this.#store.jobs.write(job);
       await this.#store.jobs.appendEvent(workspace.name, ticket, { ts: created, iteration: 0, state: { from: null, to: 'starting' } });

@@ -248,9 +248,9 @@ interface MrPage {
 }
 
 // The job's page on its Merge request screen, its detail from the stream, mr-view answered from set().
-async function openMr(row: Job, view: Record<string, unknown>, hash = '#app/T-1/mr', iterations: unknown[] = ITERATIONS): Promise<MrPage> {
+async function openMr(row: Job, view: Record<string, unknown>, hash = '#app/T-1/mr', iterations: unknown[] = ITERATIONS, extra: Record<string, unknown> = {}): Promise<MrPage> {
   let current = view;
-  const shown = { ...detail(row), iterations };
+  const shown = { ...detail(row), iterations, ...extra };
   const page = await loadPage(STATIC_DIR, (path) => {
     if (path === 'api/jobs') {
       return { jobs: [row] };
@@ -316,6 +316,72 @@ test('mr screen (SF-080): the fields with their hints, the side panel (commit me
   // Open Changes goes to the Changes screen.
   cardOf(page, 'Carries').querySelector('button')!.click();
   assert.equal(page.location.hash, '#app/T-1/changes');
+});
+
+// The ready-to-test hand-over of the detail (src/ready-to-test.ts ReadyToTestView).
+const ATTEMPT = '20261211T101500123Z-0a1b2c3d';
+function readyToTest(extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    status: 'ready', run: '2026-11-01T10:00:00.000Z', reason: null, tree: 'e'.repeat(40), criteria: ['**Bold** stays <b>literal</b>.', 'Second\n  continued'], gaps: [],
+    evidence: [
+      { step: 'tests', iteration: 1, attempt: ATTEMPT, path: `evidence/tests/${ATTEMPT}/output.log`, label: 'output.log', accepted_failure: false, available: true },
+      { step: 'e2e', iteration: 1, attempt: ATTEMPT, path: `evidence/e2e/${ATTEMPT}/summary.txt`, label: 'summary.txt', accepted_failure: true, available: true },
+    ],
+    ...extra,
+  };
+}
+
+test('mr screen: the ready-to-test card, first: each status\'s title, the criteria as written with unticked boxes kept on this page across redraws, each gap in words with its step, and links to available evidence of a delivered package only, with the run', async () => {
+  const handedRow = job('T-1', 'handed_over', { prepared_commit: 'a'.repeat(40) });
+  const readOnly = mrView({ editable: false, readonly_reason: 'The branch is in your checkout.' });
+  const { page } = await openMr(handedRow, readOnly, '#app/T-1/mr', ITERATIONS, { ready_to_test: readyToTest() });
+  const ready = cards(page)[0]!;
+  assert.equal(ready.dataset.readyToTest, 'ready');
+  assert.equal(ready.querySelector('h3')!.textContent, 'Ready to test');
+  assert.deepEqual(ready.querySelectorAll('.hint').map((node) => node.textContent), [`Snapshot delivered by the factory · tree ${'e'.repeat(12)}`]);
+  const boxes = ready.querySelectorAll('input');
+  assert.deepEqual(boxes.map((box) => [box.type, box.checked]), [['checkbox', false], ['checkbox', false]]);
+  assert.deepEqual(ready.querySelectorAll('.criterion').map((node) => node.textContent), ['**Bold** stays <b>literal</b>.', 'Second\n  continued']);
+  assert.equal(ready.querySelectorAll('b').length, 0);
+  const links = ready.querySelectorAll('a');
+  assert.deepEqual(links.map((link) => [link.textContent, link.href, link.target, link.rel]), [
+    ['output.log', `api/jobs/app/T-1/evidence?attempt=${ATTEMPT}&path=${encodeURIComponent(`evidence/tests/${ATTEMPT}/output.log`)}&run=${encodeURIComponent('2026-11-01T10:00:00.000Z')}`, '_blank', 'noopener noreferrer'],
+    ['summary.txt', `api/jobs/app/T-1/evidence?attempt=${ATTEMPT}&path=${encodeURIComponent(`evidence/e2e/${ATTEMPT}/summary.txt`)}&run=${encodeURIComponent('2026-11-01T10:00:00.000Z')}`, '_blank', 'noopener noreferrer'],
+  ]);
+  assert.deepEqual(ready.querySelectorAll('[data-evidence]').map((node) => node.textContent), ['Workspace tests: output.log', 'E2E specs: summary.txt Accepted failure']);
+  // A tick stays on this page across a redraw (typing redraws the side panel), and is never sent.
+  boxes[1]!.checked = true;
+  boxes[1]!.dispatch('change');
+  page.$('mrTitle').value = `${TITLE}!`;
+  page.$('mrTitle').dispatch('input');
+  assert.deepEqual(cards(page)[0]!.querySelectorAll('input').map((box) => box.checked), [false, true]);
+  assert.equal(page.requests.filter((request) => request.method !== 'GET').length, 0);
+
+  // Handed over with gaps: their words and steps; an unavailable file is text, no link.
+  const gaps = [{ code: 'no_approval', step: null }, { code: 'command_failed', step: 'tests' }, { code: 'tree_changed', step: 'e2e' }, { code: 'evidence_unavailable', step: 'tests' }];
+  const evidence = [{ ...(readyToTest().evidence as object[])[0]!, available: false }];
+  const handedPage = (await openMr(handedRow, readOnly, '#app/T-1/mr', ITERATIONS, { ready_to_test: readyToTest({ status: 'handed_over', criteria: [], gaps, evidence }) })).page;
+  const handed = cards(handedPage)[0]!;
+  assert.equal(handed.querySelector('h3')!.textContent, 'Handed over');
+  assert.deepEqual(handed.querySelector('[data-gaps]')!.querySelectorAll('li').map((item) => item.textContent), [
+    '✕No approval for this Task revision.', '✕Required command failed. (Workspace tests)', '✕The checked tree differs from the delivered snapshot. (E2E specs)', '✕Evidence file unavailable. (Workspace tests)',
+  ]);
+  assert.deepEqual([handed.querySelectorAll('a').length, handed.querySelectorAll('input').length], [0, 0]);
+  assert.deepEqual(handed.querySelectorAll('[data-evidence]').map((node) => node.textContent), ['Workspace tests: output.log (unavailable)']);
+
+  // Not finished (package_unavailable): no link even to an available file, no snapshot line.
+  const unfinished = cards((await openMr(handedRow, readOnly, '#app/T-1/mr', ITERATIONS, { ready_to_test: readyToTest({ status: 'handed_over', gaps: [{ code: 'package_unavailable', step: null }] }) })).page)[0]!;
+  assert.deepEqual([unfinished.querySelectorAll('a').length, unfinished.querySelectorAll('.hint').length], [0, 0]);
+  assert.match(unfinished.textContent, /The saved delivery package is unavailable\./);
+
+  // Awaiting the hand-over and a hand-over that needs attention: their titles and reasons.
+  const readyRow = job('T-1', 'ready_for_human_review');
+  const awaiting = cards((await openMr(readyRow, mrView(), '#app/T-1/mr', ITERATIONS, { ready_to_test: readyToTest({ status: 'awaiting', reason: 'Another job runs.', tree: null, evidence: [] }) })).page)[0]!;
+  assert.deepEqual([awaiting.querySelector('h3')!.textContent, awaiting.querySelectorAll('.hint').map((node) => node.textContent)], ['Awaiting IDE hand-over', ['Another job runs.']]);
+  const cut = cards((await openMr(readyRow, mrView(), '#app/T-1/mr', ITERATIONS, { ready_to_test: readyToTest({ status: 'interrupted', reason: 'sf serve restarted.', tree: null, evidence: [] }) })).page)[0]!;
+  assert.deepEqual([cut.querySelector('h3')!.textContent, cut.querySelectorAll('.hint').map((node) => node.textContent)], ['Hand-over needs attention', ['sf serve restarted.']]);
+  // Without ready_to_test the side panel is as before.
+  assert.deepEqual(cards((await openMr(readyRow, mrView())).page).map((node) => node.querySelector('h3')!.textContent), ['Commit message read-only', 'Carries', 'Not checked', 'Checks']);
 });
 
 test('mr screen (SF-350): the Carries card\'s Codex row names the model of the iteration whose verdict it shows; a null model is unknown', async () => {

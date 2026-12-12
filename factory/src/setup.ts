@@ -22,15 +22,14 @@ import {
 } from './registry.js';
 import { approvePlan, type PlanApproval } from './plan-approval.js';
 import { FileCache, taskDisplay, usableWorkspaces, type WorkspaceLookup } from './setup-display.js';
-import { ARCHIVE_DIR, checkTaskFolders, DRAFT_MARKER, landsAfter, MAX_TASK_BYTES, parseFrontMatter, readTask, TASK_DIR, taskSha256, TICKET_DESCRIPTION, TICKET_PATTERN, type TicketRef, writeTask, type WriteTaskResult } from './task-file.js';
+import { ARCHIVE_DIR, checkTaskFolders, draftContent, jiraDraftRaw, landsAfter, MAX_TASK_BYTES, parseFrontMatter, readTask, TASK_DIR, taskSha256, TICKET_DESCRIPTION, TICKET_PATTERN, type TicketRef, writeTask, type WriteTaskResult } from './task-file.js';
 import type { TicketHistory } from './ticket-history.js';
 
 export const MAX_TITLE_CHARS = 200;
 export const MAX_REQUEST_BYTES = 64 * 1024;
 // The line that marks a Task file written from the dashboard and not yet rewritten by the
 // Context owner.
-export { DRAFT_MARKER, isDraft } from './task-file.js';
-export const DRAFT_NOTE = 'Created from the dashboard. The Context owner writes the Task here with write_task after discussing the ticket with the User; the User starts the job on the dashboard.';
+export { DRAFT_MARKER, DRAFT_NOTE, draftContent, isDraft } from './task-file.js';
 
 export interface WorkspaceRow {
   name: string;
@@ -136,6 +135,8 @@ export interface TicketInput {
   title: string;
   request: string;
   owner?: TicketOwner;
+  // The Jira estimate that Fill from the issue read for this ticket (a workflow workspace only).
+  jira_points?: { issue: string; raw: number };
 }
 
 export interface SetupOptions {
@@ -292,12 +293,6 @@ async function exists(path: string): Promise<boolean> {
   } catch { // lstat fails: nothing exists there
     return false;
   }
-}
-
-// The skeleton of a new ticket: the Task front matter, the heading and the marker with
-// its note. The User's own words are not in it: they open the conversation instead.
-export function draftContent(ticket: string, title: string, base: string): string {
-  return `---\nticket: ${ticket}\ntitle: ${title}\nbase: ${base}\n---\n\n# ${ticket}: ${title}\n\n${DRAFT_MARKER}\n\n${DRAFT_NOTE}\n`;
 }
 
 
@@ -948,7 +943,7 @@ export class Setup {
   // keeps the User's words for the conversation and its owner (chatgpt by default) in the state
   // directory; an existing Task file for the ticket is never replaced from here. It answers with
   // the ticket's place and the workspace's auto_planner as this create read it, for the page's
-  // planner start.
+  // planner start. A Jira estimate (jira_points) goes into the skeleton as jiraDraftRaw allows it.
   createTicket(input: TicketInput): Promise<{ workspace: string; ticket: string; path: string; base: string; auto_planner?: true }> {
     return this.#exclusive(async () => {
       const { workspace: name, ticket } = input;
@@ -962,6 +957,7 @@ export class Setup {
         throw new FactoryError('invalid_content', `The request must be 1 to ${MAX_REQUEST_BYTES} bytes of text.`);
       }
       const workspace = await resolveWorkspace(name, this.#configDir);
+      const jiraRaw = await jiraDraftRaw(input.jira_points, ticket, name, dirname(this.#jobs.root));
       const path = `${TASK_DIR}/${ticket}.md`;
       // Only a missing file is no Task file; any other failure is thrown.
       const exists = await readFile(join(workspace.workCheckout, path)).then(() => true, (error: NodeJS.ErrnoException) => (error.code === 'ENOENT' ? false : Promise.reject(error)));
@@ -969,7 +965,7 @@ export class Setup {
         throw new FactoryError('ticket_exists', `${path} already exists in workspace "${name}"; the ticket is listed below.`);
       }
       const base = await defaultBranch(workspace.workCheckout);
-      await writeTask(workspace, ticket, draftContent(ticket, title, base), this.#jobs, { record: this.#record(name, ticket, 'created') });
+      await writeTask(workspace, ticket, draftContent(ticket, title, base, jiraRaw), this.#jobs, { record: this.#record(name, ticket, 'created') });
       // A new ticket starts without images: a folder left behind by a Task file removed by
       // hand goes, once the skeleton is written (the writer's guard has passed).
       if (canHaveAttachments(ticket)) {

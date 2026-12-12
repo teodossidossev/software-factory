@@ -793,9 +793,9 @@ export class ReviewsPart {
     return this.#lastReview.running();
   }
 
-  // Cancels every last review under way (stop()).
-  stopLastReviews(): void {
-    this.#lastReview.stopAll();
+  // Cancels every last review under way (stop()); resolves once their sessions' results are written.
+  stopLastReviews(): Promise<void> {
+    return this.#lastReview.stopAll();
   }
 
   // Whether the simplification pass runs on the job: SF_SIMPLIFY on, at least one Fix

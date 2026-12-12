@@ -23,7 +23,7 @@ const gl: {
 
 // The metrics the page names without data yet.
 const GL_DEFERRED: readonly string[] = [
-  'Complete Task check and last review usage', 'Findings of human MR reviews', 'Bugs after the merge',
+  'Findings of human MR reviews', 'Bugs after the merge',
 ];
 
 function openGoals(): void {

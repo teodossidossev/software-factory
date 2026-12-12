@@ -2,8 +2,9 @@
 // #goals, the Goals tab and the page select below 1100 px open it and read api/goals; the workspace
 // filter reads again and an older answer after a newer request is ignored; the weekly table with
 // its per-point series, points, coverage, partial and unknown counts, the actions by kind and the
-// findings at Accept (and the Accepts whose count is unknown); a week's Tasks with their timestamps on a click ("Observed landing", then
-// the exact host merge time verbatim or Unknown); the
+// findings at Accept (and the Accepts whose count is unknown); the usage series' partial and unknown
+// counts and a Task's unknown subtotal; a week's Tasks with their timestamps on a click
+// ("Observed landing", then the exact host merge time verbatim or Unknown); the
 // coverage with the merges without a landing time, the scan's omissions and the metrics with no
 // data yet; the loading, error and empty states; Escape, and the other pages hiding #goals. Script
 // checks, not browser acceptance.
@@ -203,16 +204,35 @@ test('goals client: the weekly table, newest first, with per-point series, point
   assert.equal(sectionOf(page, 'Weekly delivery').querySelector('tr.gl-detail'), null);
 });
 
+test('goals client: the usage series with the Task checks\' and last reviews\' attempts: coverage, partial and unknown counts per week; a Task\'s partial and entirely unknown subtotals', async () => {
+  const usage = week('2026-11-02', [
+    ticket('A-1', { claude_usd: measure(0, 2, 0), claude_tokens: measure(12_000, 3, 2) }),
+    ticket('A-2', { claude_usd: measure(null, 0, 3), claude_tokens: measure(null, 0, 2) }),
+  ], {
+    claude_usd: series({ sum: 0, points: 3, tasks: 1, per_point: 0, covered: 0.5, unknown: 3 }),
+    claude_tokens: series({ sum: 12_000, points: 3, tasks: 1, per_point: 4_000, covered: 0.5, partial: 1, unknown: 4 }),
+  });
+  const page = await openGoals(payload({ weeks: [usage] }));
+  const table = sectionOf(page, 'Weekly delivery').querySelector('table')!;
+  const [row] = rowsOf(table);
+  assert.deepEqual(row!.slice(5, 7), ['$0.00 / pt3 pt · 50% covered · 3 unknown', '4k / pt3 pt · 50% covered · 1 partial · 4 unknown']);
+  table.querySelectorAll('button').find((node) => node.textContent === 'Show 2 Tasks')!.click();
+  await page.flush();
+  const detail = sectionOf(page, 'Weekly delivery').querySelector('tr.gl-detail')!;
+  assert.deepEqual(rowsOf(detail.querySelector('table')!).map((cells) => cells.slice(9, 11)), [['$0.00', '12k (partial, 2 unknown)'], ['unknown', 'unknown']]);
+});
+
 test('goals client: the coverage with the merges without a landing time, the scan\'s omissions, the metrics with no data yet; nothing but identifiers, counts and times', async () => {
   const page = await openGoals();
   const coverage = sectionOf(page, 'Coverage');
   assert.deepEqual(coverage.querySelectorAll('.st-tile').map((tile) => tile.textContent), ['Tasks landed2', 'With points1', 'Merged, landing time unknown1outside the weeks']);
   assert.match(coverage.textContent, /Merged without an observed landing time: app\/A-4\./);
   assert.match(coverage.textContent, /Scan: 3 older jobs left out \(scan limit\); 1 file could not be read\./);
+  // The Task checks' and last reviews' usage is measured: no row of its own.
   assert.deepEqual(rowsOf(sectionOf(page, 'Not measured yet').querySelector('table')!), [
-    ['Complete Task check and last review usage', 'No data yet'],
     ['Findings of human MR reviews', 'No data yet'], ['Bugs after the merge', 'No data yet'],
   ]);
+  assert.doesNotMatch(body(page).textContent, /Complete Task check and last review usage/);
   // Answers and approvals are measured now: never "No data yet", and no question text in the page.
   assert.doesNotMatch(sectionOf(page, 'Not measured yet').textContent, /Question response time|Plan approvals/);
   const clean = await openGoals(payload({ notes: { truncated: 0, unreadable: 0, events_skipped: 2 }, coverage: { completed: 2, pointed: 1, undated: [] } }));

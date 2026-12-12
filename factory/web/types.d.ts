@@ -333,6 +333,22 @@ interface JobDetail {
       };
     };
   }>;
+  // The ready-to-test hand-over (src/ready-to-test.ts ReadyToTestView): its status, the job's run
+  // (its created_at), why it waits or needs attention, the delivered tree, the approved criteria
+  // verbatim, the gaps and the evidence files (available: readable now). Absent in other states.
+  ready_to_test?: {
+    status: 'ready' | 'handed_over' | 'awaiting' | 'interrupted';
+    run: string;
+    reason: string | null;
+    tree: string | null;
+    criteria: string[];
+    gaps: Array<{
+      code: 'command_unavailable' | 'command_failed' | 'proof_missing' | 'tree_changed' | 'proof_ambiguous' | 'tree_unavailable' | 'evidence_unavailable'
+        | 'no_approval' | 'history_unreadable' | 'no_criteria' | 'checklist_unavailable' | 'package_unavailable';
+      step: 'tests' | 'e2e' | null;
+    }>;
+    evidence: Array<{ step: 'tests' | 'e2e'; iteration: number; attempt: string; path: string; label: string; accepted_failure: boolean; available: boolean }>;
+  };
 }
 
 // What the host said of a merge request: src/forge.ts MergeRequestStatus.

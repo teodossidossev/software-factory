@@ -21,6 +21,7 @@ import type * as Goals from '../../src/goals.js';
 import type * as JobStream from '../../src/job-stream.js';
 import type * as Pins from '../../src/pins.js';
 import type * as Prototypes from '../../src/prototypes.js';
+import type * as ReadyToTest from '../../src/ready-to-test.js';
 import type * as ReviewJob from '../../src/review-job.js';
 import type * as SkillRoles from '../../src/skill-roles.js';
 import type * as Skills from '../../src/skills.js';
@@ -327,6 +328,11 @@ export interface Checks {
   WorklogCorrection: Copy<WorklogCorrection, WorklogStore.Day['corrections'][number]>;
   WorklogDay: Copy<WorklogDay, Awaited<ReturnType<Worklog.Worklog['show']>>>;
 }
+
+// Whether A and B are the same type exactly (neither wider nor narrower, undefined counted).
+type Exact<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
+// The ready-to-test hand-over the page reads is exactly what the reader returns, absent included.
+export const readyToTestExact: Exact<Awaited<ReturnType<typeof ReadyToTest.readReadyToTest>>, JobDetail['ready_to_test']> = true;
 
 // true when every check passes, else each failure as "<page type>: <what differs>".
 type Verdict<F> = [F] extends [never] ? true : F;

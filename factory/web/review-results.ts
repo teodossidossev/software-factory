@@ -7,7 +7,8 @@
 // measurements; a command step's with its duration, reason, omitted files and a link to each kept
 // file (output log; an e2e attempt's summary and failed-spec screenshots), and an e2e attempt's
 // excluded known failures. Hidden while the job has none; drawn again
-// only when what it shows changed. A classic script, loaded in order with defer, sharing the page's
+// only when what it shows changed. Also the Merge request screen's ready-to-test card, which
+// renderMrChecks puts first in its side panel (readyToTestCards). A classic script, loaded in order with defer, sharing the page's
 // globals with the others. This file has no import or export on purpose: the compiler keeps it a
 // script, so its top-level names stay the page's globals.
 'use strict';
@@ -229,4 +230,132 @@ function renderReviewResults(): void {
   byId('review-results-title').textContent = `Review results (${counted(results.length, 'attempt')})`;
   body.replaceChildren(...reviewResultBlocks(results));
   panel.hidden = false;
+}
+
+// ---------- The ready-to-test card of the Merge request screen ----------
+
+type ReadyToTestRow = NonNullable<JobDetail['ready_to_test']>;
+type ReadyGapRow = ReadyToTestRow['gaps'][number];
+type ReadyEvidenceRow = ReadyToTestRow['evidence'][number];
+
+// Each status's title.
+const RT_STATUS: Readonly<Record<ReadyToTestRow['status'], string>> = {
+  ready: 'Ready to test', handed_over: 'Handed over', awaiting: 'Awaiting IDE hand-over', interrupted: 'Hand-over needs attention',
+};
+// Each gap's words.
+const RT_GAPS: Readonly<Record<ReadyGapRow['code'], string>> = {
+  command_unavailable: 'Required command unavailable.',
+  command_failed: 'Required command failed.',
+  proof_missing: 'Command proof is missing.',
+  tree_changed: 'The checked tree differs from the delivered snapshot.',
+  proof_ambiguous: 'More than one command attempt matches.',
+  tree_unavailable: 'The delivered tree could not be resolved.',
+  evidence_unavailable: 'Evidence file unavailable.',
+  no_approval: 'No approval for this Task revision.',
+  history_unreadable: 'Approval history could not be read.',
+  no_criteria: 'The approved Task has no acceptance criteria.',
+  checklist_unavailable: 'The saved checklist is unavailable.',
+  package_unavailable: 'The saved delivery package is unavailable.',
+};
+// The command steps' names.
+const RT_STEPS: Readonly<Record<ReadyEvidenceRow['step'], string>> = { tests: 'Workspace tests', e2e: 'E2E specs' };
+
+// The criteria ticked on this page, per job and run ("<ws>/<ticket> <run>"): kept across redraws,
+// never sent or stored; a reload starts unticked.
+const rtMarks = new Map<string, Set<number>>();
+
+// Whether the card shows a delivered package: a finished hand-over with its package.
+const rtFinalized = (ready: ReadyToTestRow): boolean => (ready.status === 'ready' || ready.status === 'handed_over') && !ready.gaps.some((gap) => gap.code === 'package_unavailable');
+
+// One approved criterion: an unticked box (ticked only by the user, on this page) and the text as
+// approved, never read as Markdown.
+function rtCriterion(marks: Set<number>, text: string, index: number): HTMLElement {
+  const item = el('li');
+  const box = el('input');
+  box.type = 'checkbox';
+  box.checked = marks.has(index);
+  box.addEventListener('change', () => {
+    if (box.checked) {
+      marks.add(index);
+    } else {
+      marks.delete(index);
+    }
+  });
+  const words = el('span', 'criterion', text);
+  words.style.setProperty('white-space', 'pre-wrap');
+  const label = el('label');
+  label.append(box, words);
+  item.append(label);
+  return item;
+}
+
+// One evidence file: its step, then a link that opens it (only of a delivered package, and only
+// when it is readable now; run names the job it was drawn for), else its name as text; an Accept
+// over a proved failure marked.
+function rtEvidence(key: string, ready: ReadyToTestRow, ref: ReadyEvidenceRow): HTMLElement {
+  const line = el('div', 'expected');
+  line.dataset.evidence = ref.step;
+  line.append(el('span', 'muted', `${RT_STEPS[ref.step]}: `));
+  if (rtFinalized(ready) && ref.available) {
+    const link = el('a', 'mono', ref.label);
+    link.href = `api/jobs/${jobPath(key)}/evidence?attempt=${encodeURIComponent(ref.attempt)}&path=${encodeURIComponent(ref.path)}&run=${encodeURIComponent(ready.run)}`;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    line.append(link);
+  } else {
+    line.append(el('span', 'mono', ref.label), el('span', 'muted', ' (unavailable)'));
+  }
+  if (ref.accepted_failure) {
+    line.append(el('span', 'err-text', ' Accepted failure'));
+  }
+  return line;
+}
+
+// The card of the job's hand-over (key: "<ws>/<ticket>"): its status, why it waits or needs
+// attention, "Snapshot delivered by the factory" with the tree for a delivered package, the
+// approved criteria as unticked boxes, each gap in words with its step, and the evidence files.
+function readyToTestCard(key: string, ready: ReadyToTestRow): HTMLElement {
+  const card = el('div', 'card2');
+  card.dataset.readyToTest = ready.status;
+  card.append(el('h3', '', RT_STATUS[ready.status]));
+  if (ready.reason !== null) {
+    card.append(el('span', 'hint', ready.reason));
+  }
+  if (rtFinalized(ready)) {
+    const delivered = el('span', 'hint', 'Snapshot delivered by the factory');
+    if (ready.tree !== null) {
+      delivered.append(el('span', 'mono', ` · tree ${ready.tree.slice(0, 12)}`));
+    }
+    card.append(delivered);
+  }
+  const markKey = `${key} ${ready.run}`;
+  const marks = rtMarks.get(markKey) ?? new Set<number>();
+  rtMarks.set(markKey, marks);
+  if (ready.criteria.length > 0) {
+    const list = el('ul', 'checks');
+    list.dataset.criteria = '';
+    list.append(...ready.criteria.map((text, index) => rtCriterion(marks, text, index)));
+    card.append(list);
+  }
+  if (ready.gaps.length > 0) {
+    const list = el('ul', 'checks');
+    list.dataset.gaps = '';
+    list.append(...ready.gaps.map((gap) => {
+      const item = el('li', '', RT_GAPS[gap.code]);
+      item.prepend(el('span', 'no', '✕'));
+      if (gap.step !== null) {
+        item.append(el('span', 'muted', ` (${RT_STEPS[gap.step]})`));
+      }
+      return item;
+    }));
+    card.append(list);
+  }
+  card.append(...ready.evidence.map((ref) => rtEvidence(key, ready, ref)));
+  return card;
+}
+
+// The Merge request screen's side panel starts with the job's ready-to-test card while its detail
+// has one (renderMrChecks); none otherwise.
+function readyToTestCards(job: { workspace: string; ticket: string }, ready: ReadyToTestRow | undefined): HTMLElement[] {
+  return ready === undefined ? [] : [readyToTestCard(keyOf(job), ready)];
 }

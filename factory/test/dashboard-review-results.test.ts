@@ -124,6 +124,31 @@ test('the evidence GET: a listed log of the job\'s attempt is one click away as 
   });
 });
 
+test('the evidence GET with run (the ready-to-test links): the same bytes for the job\'s run; the legacy URL without it still served; another run, a repeated run or key, an extra key and an unsafe path are an empty 404', async () => {
+  await withDashboard('dash-evidence-run', fakeActions(), async (dashboard, { jobs, job }) => {
+    const result = await testsAttempt(jobs, 1, 'all 3 passed\n');
+    const withRun = (url: URL, run: string = job.created_at): URL => new URL(`${url.href}&run=${encodeURIComponent(run)}`);
+    const ok = await fetchRaw(withRun(evidenceUrl(dashboard.url, result)));
+    assert.deepEqual([ok.status, ok.headers['content-type'], ok.body], [200, 'text/plain; charset=utf-8', 'all 3 passed\n']);
+    // The run first, the key order does not matter.
+    const first = await fetchRaw(new URL(`api/jobs/app/T-1/evidence?run=${encodeURIComponent(job.created_at)}&attempt=${encodeURIComponent(result.attempt)}&path=${encodeURIComponent(result.evidence[0]!.path)}`, dashboard.url));
+    assert.deepEqual([first.status, first.body], [200, 'all 3 passed\n']);
+    assert.deepEqual(await fetchRaw(evidenceUrl(dashboard.url, result)).then((reply) => [reply.status, reply.body]), [200, 'all 3 passed\n']);
+    const refusedWith = async (url: URL): Promise<void> => {
+      const reply = await fetchRaw(url);
+      assert.deepEqual([reply.status, reply.body], [404, ''], String(url));
+    };
+    await refusedWith(withRun(evidenceUrl(dashboard.url, result), '2026-11-01T10:00:00.001Z'));
+    await refusedWith(withRun(evidenceUrl(dashboard.url, result), ''));
+    await refusedWith(withRun(withRun(evidenceUrl(dashboard.url, result))));
+    await refusedWith(new URL(`${withRun(evidenceUrl(dashboard.url, result)).href}&extra=1`));
+    await refusedWith(new URL(`${withRun(evidenceUrl(dashboard.url, result)).href}&attempt=${result.attempt}`));
+    await refusedWith(withRun(evidenceUrl(dashboard.url, result, `evidence/tests/${result.attempt}/../${result.attempt}/output.log`)));
+    await refusedWith(withRun(evidenceUrl(dashboard.url, result, '../../T-0/job.json')));
+    await refusedWith(new URL(`api/jobs/app/T-1/evidence?run=${encodeURIComponent(job.created_at)}`, dashboard.url));
+  });
+});
+
 // A PNG of size bytes: the signature, then pixels of fill.
 const png = (size: number, fill = 0x33): Buffer => Buffer.concat([PNG_SIGNATURE, Buffer.alloc(size - PNG_SIGNATURE.length, fill)]);
 

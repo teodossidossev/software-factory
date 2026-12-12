@@ -1,9 +1,14 @@
 // The Implementer's question before any change: the MR step stops with implementer_question when
 // the reviewed change is empty and the iteration's Report asks something; otherwise it goes on as
-// before. End to end with the fake Claude, and the decision's text rules alone.
+// before. End to end with the fake Claude, and the decision's text rules alone. A stop is recorded
+// as an Implementer question (src/implementer-results.ts) with the committed stop's time and the
+// record the asking Report saved, null for a Report saved without one.
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { readdir, readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { test } from 'node:test';
+import { type ImplementerResult, parseImplementerResult } from '../src/implementer-results.js';
 import { JobStore } from '../src/jobs.js';
 import { IMPLEMENTER_QUESTION, MAX_QUESTION_CHARS, openQuestions, questionMessage } from '../src/question-stop.js';
 import { canonicalStop, STOPS } from '../src/stops.js';
@@ -17,6 +22,18 @@ function mrText(header: string): string {
     '## Checklist', '- [x] Branch name', '- [x] Target branch', '',
   ].join('\n');
 }
+
+// The Implementer records of a job directory in attempt order, each with its reference.
+async function records(dir: string): Promise<Array<ImplementerResult & { ref: { path: string; sha256: string } }>> {
+  const names = (await readdir(dir)).filter((name) => /^implementer\.result-.+\.json$/.test(name)).sort();
+  return Promise.all(names.map(async (name) => {
+    const bytes = await readFile(join(dir, name));
+    const parsed = parseImplementerResult(JSON.parse(bytes.toString('utf8')));
+    assert.ok(parsed !== undefined, name);
+    return { ...parsed, ref: { path: name, sha256: createHash('sha256').update(bytes).digest('hex') } };
+  }));
+}
+const questionsOf = async (dir: string): Promise<ImplementerResult[]> => (await records(dir)).filter((made) => made.implementer.kind === 'question');
 
 const report = (ticket: string, done: string, questions: string): string =>
   `# Report: ${ticket}, iteration 1\n\n## Done\n\n${done}\n\n## Checks\n\nNot run.\n\n## Open questions\n\n${questions}\n`;
@@ -72,12 +89,21 @@ test('MR step: no change and an open question stop with implementer_question bef
   const served = await serve(env);
   await call(served, 'start', { workspace: 'app', ticket: 'Q-1' });
   await waitFor(served, 'Q-1', 'awaiting_review', 1);
+  // A Report saved without its record (an older meta.json): the question's source is null.
+  const jobs = new JobStore(env.state);
+  const metaPath = join(jobs.iterationDir('app', 'Q-1', 1), 'meta.json');
+  const { implementer_result: saved, ...legacy } = JSON.parse(await readFile(metaPath, 'utf8')) as Record<string, unknown>;
+  assert.ok(saved !== undefined);
+  await writeFile(metaPath, `${JSON.stringify(legacy, null, 2)}\n`);
   assert.equal((await call(served, 'mark_clean', { workspace: 'app', ticket: 'Q-1' })).state, 'preparing_mr');
   const stopped = await waitFor(served, 'Q-1', 'needs_human');
   assert.equal(stopped.error.code, 'implementer_question');
+  const [legacyQuestion] = await questionsOf(jobs.dir('app', 'Q-1'));
+  assert.deepEqual([legacyQuestion?.iteration, legacyQuestion?.implementer.source_result], [1, null]);
   const questions = long.replace(/\s+/g, ' ').trim();
   assert.equal(stopped.error.message, `The Implementer changed nothing and asks: ${questions.slice(0, 399)}…`);
-  const jobs = new JobStore(env.state);
+  // No question text in the record.
+  assert.equal(JSON.stringify(legacyQuestion).includes('branch X'), false);
   // The MR text was never read into the job, and nothing was committed.
   assert.equal(await jobs.readMrText('app', 'Q-1'), undefined);
   assert.equal((await jobs.read('app', 'Q-1'))!.prepared_commit, null);
@@ -125,6 +151,24 @@ test('a Say that answers the stop carries its state change\'s time and iteration
   assert.equal('question_stop' in says[1]!, false);
   // Text-free: neither Say holds the message.
   assert.equal(JSON.stringify(says).includes('Branch X'), false);
+  // The records: the asking turn (its runner ended at awaiting_review), the MR text turn (the next
+  // iteration at its dequeue, as its prompt event), the question from the stop the next runner
+  // committed, then the Says' turns; one question only.
+  const dir = jobs.dir('app', 'Q-4');
+  const made = await records(dir);
+  assert.deepEqual(made.map((record) => `${record.implementer.kind}/${record.implementer.outcome}/${record.iteration}`), [
+    'implementation/done/1', 'mr_text/done/2', 'question/question/1', 'implementation/done/2', 'implementation/done/3',
+  ]);
+  const question = made[2]!;
+  assert.deepEqual(question.implementer.source_result, made[0]!.ref);
+  assert.deepEqual((await jobs.readMeta('app', 'Q-4', 1)).implementer_result, made[0]!.ref);
+  // The committed stop's time: its decision row's (the job's updated_at) and its event's.
+  const row = (await readFile(join(dir, 'decisions.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as Record<string, any>).find((entry) => entry.to === 'needs_human')!;
+  assert.equal(question.implementer.stopped_at, row.ts);
+  assert.equal(question.implementer.stopped_at, stops[0]!.ts);
+  assert.ok(question.attempt.startsWith(row.ts.replace(/[-:.]/g, '')));
+  assert.deepEqual([question.status, question.implementer.disposition, question.metrics.seconds, question.metrics.cost_usd], ['needs_human', 'stopped', null, null]);
+  assert.deepEqual((await jobs.readMeta('app', 'Q-4', 3)).implementer_result, made[4]!.ref);
 });
 
 test('MR step: no change and "None." stops as before (mr_text_missing); a change with an open question goes on to the MR text', async () => {
@@ -153,4 +197,9 @@ test('MR step: no change and "None." stops as before (mr_text_missing); a change
   await waitFor(served, 'Q-3', 'ready_for_human_review');
   assert.notEqual((await new JobStore(env.state).read('app', 'Q-3'))!.prepared_commit, null);
   await stop(served);
+  // "None." and a changed tree are no question: no question record.
+  const jobs = new JobStore(env.state);
+  assert.deepEqual(await questionsOf(jobs.dir('app', 'Q-2')), []);
+  assert.deepEqual(await questionsOf(jobs.dir('app', 'Q-3')), []);
+  assert.deepEqual((await records(jobs.dir('app', 'Q-3'))).map((record) => record.implementer.kind), ['implementation', 'mr_text']);
 });

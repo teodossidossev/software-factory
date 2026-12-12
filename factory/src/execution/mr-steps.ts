@@ -27,7 +27,7 @@ import { ticketMerged } from '../setup.js';
 import { actedVerdict, type ReviewItem } from '../review.js';
 import { endSession, type IdleOutcome, type ImplementerSession } from '../session.js';
 import { withoutDropped } from '../stops.js';
-import { implementerQuestion } from '../question-stop.js';
+import { implementerQuestion, recordQuestion } from '../question-stop.js';
 import { readTask } from '../task-file.js';
 import { checksLine, TEST_CODES } from '../test-command.js';
 import { E2E_CODES, e2eChecksLine, type E2eRecord } from '../e2e-command.js';
@@ -180,9 +180,9 @@ export class MrPart {
     const cwd = live.cwd;
     // The job as last written: with mr_conflict_turn once the conflict turn is under way; used: the session's workspace with what the checks below read from the registry now, for a stop's decision row.
     let current = job, used: Workspace = { ...live.workspace };
-    const needsHuman = async (code: string, message: string): Promise<void> => {
+    const needsHuman = async (code: string, message: string): Promise<Job> => {
       // from: preparing_mr (#idle calls mrIdle only then)
-      await this.#store.transition(current, 'needs_human', 'mr_turn_end', { code, message }, undefined, { workspace: used });
+      return this.#store.transition(current, 'needs_human', 'mr_turn_end', { code, message }, undefined, { workspace: used });
     };
     try {
       if (await rebaseInProgress(cwd)) {
@@ -195,7 +195,7 @@ export class MrPart {
       }
       const question = await implementerQuestion(this.#store.jobs, job, cwd);
       if (question !== undefined) {
-        await needsHuman(question.code, question.message);
+        await recordQuestion(this.#store.jobs, await needsHuman(question.code, question.message));
         return;
       }
       // No commit without a successful last review where the workspace (as #ready reads it) has one, but after a move's conflict turn.

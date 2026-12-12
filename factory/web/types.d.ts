@@ -297,7 +297,7 @@ interface JobDetail {
   // without any (and in older fixtures).
   review_results?: Array<{
     schema_version: 1;
-    step: 'claude_review' | 'codex_gate' | 'last_review' | 'simplify' | 'task_check' | 'tests' | 'merge_check' | 'e2e';
+    step: 'claude_review' | 'codex_gate' | 'last_review' | 'simplify' | 'task_check' | 'tests' | 'merge_check' | 'e2e' | 'implementer';
     attempt: string;
     iteration: number | null;
     status: 'pass' | 'findings' | 'fail' | 'needs_human';

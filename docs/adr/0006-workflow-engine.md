@@ -66,7 +66,11 @@ with its schema version and digest in the job folder; later edits do not touch a
 decision records point to the snapshot. The job's place in the workflow (step, attempt, counters,
 pending decisions) lives in the job folder. After a restart, or a takeover by another machine that
 receives the job folder and the worktree, the job goes on; an interrupted step runs again as a new
-attempt without a recorded failure, and a session that cannot resume starts fresh.
+attempt without a recorded failure, and a session that cannot resume starts fresh. Delivery
+steps (commit, hand-over, push) are the exception for now (amended 2026-12-12, coordinator default):
+on both engines they use classic's delivery and its recovery, so an interrupted delivery step goes
+the classic way (a stop for the user or the hand-over repair) instead of a new attempt; exact resume
+for delivery waits for a later ticket if a canary shows the need.
 
 **Switch and rollback** (amended 2026-12-12). The user chose to be guided by the end result rather
 than by consistency between the two engines: there is no shadow comparison and no count of

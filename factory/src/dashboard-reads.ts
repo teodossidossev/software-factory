@@ -7,7 +7,7 @@
 // anything but the record of a planner session that ended, which its read removes
 // (src/planner-session.ts plannerSession); every answer is written through the context.
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { type CoordinatorState, readCoordinator } from './coordinator.js';
+import { type CoordinatorQuestion, type CoordinatorState, readCoordinator } from './coordinator.js';
 import { type DashboardContext, iterationParam, jobKey, matchPath, noQuery, plannerSessionView } from './dashboard-context.js';
 import { jobDetail, planOf, ticketEntry, ticketsPayload, workspacesPayload } from './dashboard-payloads.js';
 import { mergeRequestOverviewRead, mergeRequestThreadsRead, openMergeRequestsRead } from './dashboard-routes.js';
@@ -67,16 +67,23 @@ export function checkRoundList(records: readonly CheckRecord[]): CheckRound[] {
   })).sort((a, b) => b.ended_at.localeCompare(a.ended_at));
 }
 
-// GET api/coordinator: the coordinator's state and landed_today, the jobs landed today
-// (landedToday, counted at each read, never stored). When they cannot be counted, a warning line
-// and no landed_today: the state still answers.
-export async function coordinatorView(stateDir: string, jobs: JobStore): Promise<CoordinatorState & { landed_today?: number }> {
-  const state = await readCoordinator(stateDir);
+// The Coordinator card's state: the open questions as {id, text, at} only, without the ticket they
+// are about, and no receipts of answered ones.
+export type CoordinatorCard = Omit<CoordinatorState, 'questions' | 'answered_questions'> & { questions: Array<Pick<CoordinatorQuestion, 'id' | 'text' | 'at'>> };
+function coordinatorCard({ answered_questions: _receipts, questions, ...state }: CoordinatorState): CoordinatorCard {
+  return { ...state, questions: questions.map(({ id, text, at }) => ({ id, text, at })) };
+}
+
+// GET api/coordinator: the coordinator's card (coordinatorCard) and landed_today, the jobs landed
+// today (landedToday, counted at each read, never stored). When they cannot be counted, a warning
+// line and no landed_today: the card still answers.
+export async function coordinatorView(stateDir: string, jobs: JobStore): Promise<CoordinatorCard & { landed_today?: number }> {
+  const card = coordinatorCard(await readCoordinator(stateDir));
   try {
-    return { ...state, landed_today: await landedToday(jobs) };
+    return { ...card, landed_today: await landedToday(jobs) };
   } catch (error) {
     console.error(`warning: the jobs landed today could not be counted: ${error instanceof Error ? error.message : String(error)}`);
-    return state;
+    return card;
   }
 }
 
@@ -454,6 +461,8 @@ export function readHandlers(ctx: DashboardContext) {
       check_usd_complete: records.every((record) => record.cost_usd !== null),
       check_round_list: checkRoundList(records),
       history: await history.timeline(...key, { sha256: file.sha256, mtime: file.mtime }),
+      // The time the revision shown (task.sha256) was approved; null when it was not.
+      plan_approved_at: (await history.approvedAt(...key, file.sha256)) ?? null,
       queue: null,
       planner_session: plannerSession,
       prototypes: await prototypesOf(key),

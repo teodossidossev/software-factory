@@ -1,7 +1,8 @@
 // goals.js, the dashboard's script right after reports.js (DASHBOARD_SCRIPTS in src/dashboard.ts),
 // built from web/goals.ts into dist/web/: the Goals page (#goals), beside Stats. One weekly table
 // of the Tasks that landed (Monday weeks, local time), each week's series per point with its points
-// and coverage, the user's actions by kind and the findings at Accept, and below each week, on a
+// and coverage, the user's actions by kind, the findings at Accept, the answers to the Implementer's
+// and the coordinator's questions with their times and the plan approvals, and below each week, on a
 // click, its Tasks with their timestamps; then the coverage, the scan's omissions and the metrics
 // that have no data yet. It reuses the Stats page's table, section and format helpers (reports.js).
 // A classic script, loaded in order with defer, sharing the page's globals with the others. This
@@ -22,7 +23,7 @@ const gl: {
 
 // The metrics the page names without data yet.
 const GL_DEFERRED: readonly string[] = [
-  'Exact merge time on the Git host', 'Complete Task check and last review usage', 'Question response time', 'Plan approvals', 'Findings of human MR reviews', 'Bugs after the merge',
+  'Exact merge time on the Git host', 'Complete Task check and last review usage', 'Findings of human MR reviews', 'Bugs after the merge',
 ];
 
 function openGoals(): void {
@@ -102,23 +103,37 @@ const glActions = (actions: GoalsActions): string => `${actions.say} / ${actions
 // The findings at Accept: the known count, with the Accepts whose count is unknown said.
 const glFindings = (known: number, unknown: number): string => (unknown > 0 ? `${known} (partial, ${unknown} unknown)` : String(known));
 
+// A Task's answers of one source: how many, and their total time (unavailable without a measured one).
+const glAnswers = (source: GoalsResponseSource): string =>
+  `${source.answered} · ${source.duration.value === null ? 'time unavailable' : glMeasure(source.duration, stDuration)}`;
+// A week's answers of one source: how many with their mean (unavailable without a measured one),
+// then their time per point as every series.
+function glWeekAnswers(source: GoalsWeekResponseSource): HTMLElement {
+  const cell = el('div');
+  cell.append(el('div', '', `${source.answered} · mean ${source.mean_s === null ? 'unavailable' : stDuration(source.mean_s)}`), glSeries(source.duration, stDuration));
+  return cell;
+}
+// A Task's plan approvals: how many, and when.
+const glApprovals = (ticket: GoalsTicket): string => (ticket.plan_approval_count === 0 ? '0' : `${ticket.plan_approval_count} (${ticket.plan_approval_times.map(glTime).join(', ')})`);
+
 // A week's Tasks with their timestamps.
 function glTickets(week: GoalsWeek): HTMLElement {
-  const head = ['Task', 'Points', 'Runs', 'First Task write', 'First ready', 'Observed landing', 'Write → ready', 'Write → landing', 'Claude USD', 'Claude tokens', 'Codex tokens', 'Say / Settle / Accept / Quick fix', 'Findings at Accept'];
+  const head = ['Task', 'Points', 'Runs', 'First Task write', 'First ready', 'Observed landing', 'Write → ready', 'Write → landing', 'Claude USD', 'Claude tokens', 'Codex tokens', 'Say / Settle / Accept / Quick fix', 'Findings at Accept', 'Implementer answers', 'Coordinator answers', 'Plan approvals'];
   return stTable(head, week.tickets.map((ticket) => [
     `${ticket.workspace}/${ticket.ticket}`, ticket.points === null ? 'no points' : String(ticket.points), String(ticket.runs), glTime(ticket.first_write), glTime(ticket.first_ready),
     `${glTime(ticket.landed_at)} (${ticket.landing === 'merge_request' ? 'merge request' : 'on the target'})`,
     ticket.to_ready_s === null ? 'unknown' : stDuration(ticket.to_ready_s), ticket.to_merge_s === null ? 'unknown' : stDuration(ticket.to_merge_s),
     glMeasure(ticket.claude_usd, stMoney), glMeasure(ticket.claude_tokens, stTokens), glMeasure(ticket.codex_tokens, stTokens),
     `${glActions(ticket.actions)}${ticket.actions_partial ? ' (partial)' : ''}`, glFindings(ticket.findings_at_accept, ticket.findings_unknown),
+    glAnswers(ticket.question_responses.implementer), glAnswers(ticket.question_responses.coordinator), glApprovals(ticket),
   ]));
 }
 
 // The weekly table: one row per week, newest first, and below a week shown open its Tasks.
 function glWeeks(data: GoalsPayload): HTMLElement {
   const section = stSection('Weekly delivery');
-  section.append(el('p', 'muted fs13', 'Weeks start on Monday, local time; a Task counts in the week of its first observed landing. Per point: the sum of the measurements over the points of the Tasks that have both. Elapsed time runs from the first recorded Task write. Claude USD is the SDK\'s API-equivalent cost; Codex USD is not available.'));
-  const head = ['Week', 'Tasks', 'Points', 'Write → landing', 'Write → ready', 'Claude USD', 'Claude tokens', 'Codex tokens', 'Say / Settle / Accept / Quick fix', 'Findings at Accept', ''];
+  section.append(el('p', 'muted fs13', 'Weeks start on Monday, local time; a Task counts in the week of its first observed landing. Per point: the sum of the measurements over the points of the Tasks that have both. Elapsed time runs from the first recorded Task write. Claude USD is the SDK\'s API-equivalent cost; Codex USD is not available. Answers: the Implementer\'s questions timed from its stop to your message that answered it, the coordinator\'s questions about the Task from the ask to its answer (general questions left out); the mean counts Tasks without points too. Plan approvals: one per approved revision of the Task file.'));
+  const head = ['Week', 'Tasks', 'Points', 'Write → landing', 'Write → ready', 'Claude USD', 'Claude tokens', 'Codex tokens', 'Say / Settle / Accept / Quick fix', 'Findings at Accept', 'Implementer answers', 'Coordinator answers', 'Plan approvals', ''];
   const table = stTable(head, []);
   const tbody = table.querySelector('tbody')!;
   for (const week of data.weeks) {
@@ -144,7 +159,8 @@ function glWeeks(data: GoalsPayload): HTMLElement {
     const cells: Array<string | Node> = [
       week.week, String(week.completed), `${week.points} (${week.pointed} of ${week.completed} pointed)`,
       glSeries(week.to_merge, stDuration), glSeries(week.to_ready, stDuration), glSeries(week.claude_usd, stMoney), glSeries(week.claude_tokens, stTokens), glSeries(week.codex_tokens, stTokens),
-      actions, glFindings(week.findings_at_accept, week.findings_unknown), toggle,
+      actions, glFindings(week.findings_at_accept, week.findings_unknown),
+      glWeekAnswers(week.question_responses.implementer), glWeekAnswers(week.question_responses.coordinator), String(week.plan_approval_count), toggle,
     ];
     for (const cell of cells) {
       const td = el('td');

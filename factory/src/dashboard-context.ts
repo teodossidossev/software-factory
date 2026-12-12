@@ -121,7 +121,8 @@ export type Target =
   | { kind: 'digest-settings' }
   // Generate now: POST api/digests/run.
   | { kind: 'digest-run' }
-  | { kind: 'ticket-action'; action: 'archive' | 'restore' | 'delete' | 'start'; workspace: string | undefined; ticket: string | undefined }
+  // A planned ticket's archive, restore, delete, start and Approve plan (plan-approve), POST only.
+  | { kind: 'ticket-action'; action: 'archive' | 'restore' | 'delete' | 'start' | 'plan-approve'; workspace: string | undefined; ticket: string | undefined }
   // Who plans the ticket: POST api/tickets/<ws>/<ticket>/owner, POST only.
   | { kind: 'ticket-owner'; workspace: string | undefined; ticket: string | undefined }
   // The ticket's planning chat link: POST api/tickets/<ws>/<ticket>/chat, POST only.
@@ -192,7 +193,7 @@ export function targetOf(path: string[]): Target {
   if (kind === 'tickets' && path.length === 2) {
     return { kind: 'both', route: 'ticket-new' };
   }
-  if (kind === 'tickets' && path.length === 5 && (c === 'archive' || c === 'restore' || c === 'delete' || c === 'start')) {
+  if (kind === 'tickets' && path.length === 5 && (c === 'archive' || c === 'restore' || c === 'delete' || c === 'start' || c === 'plan-approve')) {
     return { kind: 'ticket-action', action: c, workspace: a, ticket: b };
   }
   if (kind === 'tickets' && path.length === 5 && c === 'owner') {

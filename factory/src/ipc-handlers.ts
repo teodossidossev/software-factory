@@ -13,7 +13,7 @@ export interface SocketHandlerOptions extends Serve {
   // The test hooks (src/test-hooks.ts): with socketCommands, the tests' commands (check, fix,
   // clean) answer.
   testHooks: TestHooks;
-  // After a queue command that changed the queue.
+  // After a queue command that changed the queue, and after sf plan approve (the ticket's History).
   onQueueChange(): void;
   // After an sf coordinator command that wrote the coordinator's state (all but the read and
   // wait-request, which write nothing).
@@ -35,7 +35,7 @@ export function socketHandler(options: SocketHandlerOptions): IpcHandler {
     }
     const checked = checkArgs(command, args);
     const result = await command.run(options, checked.args, checked.flags);
-    if (command.name.startsWith('queue ') && command !== COMMANDS.queueList) {
+    if ((command.name.startsWith('queue ') && command !== COMMANDS.queueList) || command === COMMANDS.planApprove) {
       options.onQueueChange();
     }
     if (command.name.startsWith('coordinator ') && command !== COMMANDS.coordinatorWaitRequest) {

@@ -164,6 +164,7 @@ type ServerTicketPage = {
   check_usd_complete: boolean;
   check_round_list: DashboardReads.CheckRound[];
   history: Awaited<ReturnType<TicketHistory.TicketHistory['timeline']>>;
+  plan_approved_at: NonNullable<Awaited<ReturnType<TicketHistory.TicketHistory['approvedAt']>>> | null;
   queue: null;
   planner_session: ReturnType<typeof Dashboard.plannerSessionView>;
   prototypes: Prototypes.PrototypeEntry[];
@@ -268,6 +269,10 @@ export interface Checks {
   GoalsMeasure: Copy<GoalsMeasure, ServerGoalsTicket['claude_usd']>;
   GoalsActions: Copy<GoalsActions, ServerGoalsTicket['actions']>;
   GoalsTicket: Copy<GoalsTicket, ServerGoalsTicket>;
+  GoalsResponseSource: Copy<GoalsResponseSource, ServerGoalsTicket['question_responses']['implementer']>;
+  GoalsResponses: Copy<GoalsResponses, ServerGoalsTicket['question_responses']>;
+  GoalsWeekResponseSource: Copy<GoalsWeekResponseSource, ServerGoals['weeks'][number]['question_responses']['coordinator']>;
+  GoalsWeekResponses: Copy<GoalsWeekResponses, ServerGoals['weeks'][number]['question_responses']>;
   GoalsSeries: Copy<GoalsSeries, ServerGoals['weeks'][number]['claude_usd']>;
   GoalsWeek: Copy<GoalsWeek, ServerGoals['weeks'][number]>;
   GoalsTicketRef: Copy<GoalsTicketRef, ServerGoals['coverage']['undated'][number]>;

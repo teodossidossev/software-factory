@@ -2,6 +2,7 @@
 // the reviewed change is empty and the iteration's Report asks something; otherwise it goes on as
 // before. End to end with the fake Claude, and the decision's text rules alone.
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { JobStore } from '../src/jobs.js';
 import { IMPLEMENTER_QUESTION, MAX_QUESTION_CHARS, openQuestions, questionMessage } from '../src/question-stop.js';
@@ -84,6 +85,46 @@ test('MR step: no change and an open question stop with implementer_question bef
   assert.equal((await runCli(env, ['say', 'app', 'Q-1', 'Branch X is fine, go on.'])).code, 0);
   await waitFor(served, 'Q-1', 'awaiting_review', 2);
   await stop(served);
+});
+
+test('a Say that answers the stop carries its state change\'s time and iteration (question_stop); a later Say in another state carries none', async () => {
+  const env = await newEnv('question-link');
+  const repo = await newRepo(env, 'question-link-repo', true);
+  await putTask(env, repo, 'Q-4', 'Ask, then go on');
+  await script(env, [
+    { text: report('Q-4', 'Nothing.', 'Which branch?') },
+    { write: { '.software-factory/Q-4.mr.md': mrText('feat(Q-4): Ask, then go on') }, text: 'prepared' },
+    { write: { 'a.txt': 'a\n' }, text: 'iteration 2' },
+    { write: { 'b.txt': 'b\n' }, text: 'iteration 3' },
+  ]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'Q-4' });
+    await waitFor(served, 'Q-4', 'awaiting_review', 1);
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'Q-4' });
+    const stopped = await waitFor(served, 'Q-4', 'needs_human');
+    assert.equal(stopped.error.code, 'implementer_question');
+    assert.equal((await runCli(env, ['say', 'app', 'Q-4', 'Branch X.'])).code, 0);
+    await waitFor(served, 'Q-4', 'awaiting_review', 2);
+    // In awaiting_review: an ordinary Say.
+    assert.equal((await runCli(env, ['say', 'app', 'Q-4', 'One more line.'])).code, 0);
+    await waitFor(served, 'Q-4', 'awaiting_review', 3);
+  } finally {
+    await stop(served);
+  }
+  const jobs = new JobStore(env.state);
+  const events = (await readFile(jobs.eventsPath('app', 'Q-4'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as Record<string, any>);
+  const stops = events.filter((event) => event.state?.to === 'needs_human' && event.state.error?.code === 'implementer_question');
+  assert.equal(stops.length, 1);
+  const says = events.filter((event) => event.type === 'user_action' && event.action === 'say');
+  assert.equal(says.length, 2);
+  // The stop's identity, as the job held it at the Say: the transition's own ts and iteration.
+  assert.deepEqual(says[0]!.question_stop, { ts: stops[0]!.ts, iteration: stops[0]!.iteration });
+  assert.equal(says[0]!.iteration, 1);
+  assert.ok(Date.parse(says[0]!.ts) >= Date.parse(stops[0]!.ts));
+  assert.equal('question_stop' in says[1]!, false);
+  // Text-free: neither Say holds the message.
+  assert.equal(JSON.stringify(says).includes('Branch X'), false);
 });
 
 test('MR step: no change and "None." stops as before (mr_text_missing); a change with an open question goes on to the MR text', async () => {

@@ -1,7 +1,8 @@
 // The records the Goals page reads (src/goals.ts), only read: of one job directory (current or
 // archived, by its actual name) its events.jsonl, its iterations' classic records and attempt
 // sidecars (src/review-result-store.ts), its ledger and its decision rows; of one ticket its Task
-// checks (the classic records and their sidecars, each by its stem). What is read is kept raw:
+// checks (the classic records and their sidecars, each by its stem); of the state directory the
+// coordinator's receipts of answered questions. What is read is kept raw:
 // the Goals page decides what counts and once. A job file that is missing reads as none; one that
 // cannot be read or parsed (a Task check record listed and then gone too) counts once in
 // unreadable and adds nothing, but an attempt sidecar or a classic record that cannot be read still
@@ -12,9 +13,11 @@
 import { constants } from 'node:fs';
 import { type FileHandle, lstat, open, readdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { type AnsweredQuestion, coordinatorFile, stateOf } from './coordinator.js';
 import { readOwnFile } from './decision-settings.js';
 import type { GateTokens, Job, JobDir, JobStore, TaskPoints } from './jobs.js';
 import { SIMPLIFIER } from './ledger.js';
+import { IMPLEMENTER_QUESTION } from './question-stop.js';
 import { REVIEWER } from './review.js';
 import { iterationResults, type StemmedResult, ticketCheckResults } from './review-result-store.js';
 import type { ReviewResult } from './review-results.js';
@@ -80,6 +83,11 @@ export interface JobFacts {
   // user_action events: the times of the Says (a Say that changed the state: that change's, the
   // time of its decision row) and the Settles.
   says: string[];
+  // The Implementer's question stops (state changes to needs_human with implementer_question), at
+  // their time and iteration, and the Says that name the stop they answered (question_stop: a time
+  // and an iteration), each with its own time, in the log's order.
+  question_stops: Array<{ ts: string; iteration: number }>;
+  linked_says: Array<{ ts: string; stop: { ts: string; iteration: number } }>;
   settles: Array<{ id: string; ts: string }>;
   // The times of the quick fixes asked.
   quick_fixes: string[];
@@ -176,8 +184,14 @@ function resultTokens(message: unknown): number | undefined {
   return count(usage.input_tokens) + count(usage.cache_read_input_tokens) + count(usage.cache_creation_input_tokens) + count(usage.output_tokens);
 }
 
-type EventFacts = Pick<JobFacts, 'landings' | 'landing_undated' | 'ready' | 'results' | 'prompts' | 'says' | 'settles' | 'quick_fixes' | 'accept_events' | 'malformed'>;
-const noEventFacts = (): EventFacts => ({ landings: [], landing_undated: false, ready: [], results: [], prompts: [], says: [], settles: [], quick_fixes: [], accept_events: [], malformed: 0 });
+type EventFacts = Pick<JobFacts, 'landings' | 'landing_undated' | 'ready' | 'results' | 'prompts' | 'says' | 'question_stops' | 'linked_says' | 'settles' | 'quick_fixes' | 'accept_events' | 'malformed'>;
+const noEventFacts = (): EventFacts => ({ landings: [], landing_undated: false, ready: [], results: [], prompts: [], says: [], question_stops: [], linked_says: [], settles: [], quick_fixes: [], accept_events: [], malformed: 0 });
+
+// The stop a Say names (its question_stop), when it is a time and a whole iteration; else none.
+function stopOf(value: unknown): { ts: string; iteration: number } | undefined {
+  const ts = isObject(value) ? timeOf(value.ts) : null;
+  return isObject(value) && ts !== null && Number.isSafeInteger(value.iteration) ? { ts, iteration: value.iteration as number } : undefined;
+}
 
 // Whether a line parses to one JSON object with a readable ts, as appendEvent writes each record.
 function oneRecord(line: string): boolean {
@@ -232,6 +246,9 @@ function addLine(facts: EventFacts, line: string): void {
     if (READY_STATES.includes(record.state.to)) {
       facts.ready.push(ts);
     }
+    if (record.state.to === 'needs_human' && isObject(record.state.error) && record.state.error.code === IMPLEMENTER_QUESTION && Number.isSafeInteger(record.iteration)) {
+      facts.question_stops.push({ ts, iteration });
+    }
     return;
   }
   if (record.type === undefined && typeof record.prompt === 'string') {
@@ -248,6 +265,11 @@ function addLine(facts: EventFacts, line: string): void {
   }
   if (record.type === 'user_action' && record.action === 'say') {
     facts.says.push(ts);
+    // A link that is not a time and an iteration links nothing: the Say still counts.
+    const stop = stopOf(record.question_stop);
+    if (stop !== undefined) {
+      facts.linked_says.push({ ts, stop });
+    }
   } else if (record.type === 'user_action' && record.action === 'settle' && typeof record.id === 'string') {
     facts.settles.push({ id: record.id, ts });
   } else if (record.type === 'user_action') {
@@ -442,6 +464,19 @@ export class GoalsRecords {
       workspace, dir: name, archived: dir.archived, ticket: job.ticket, created_at: job.created_at, points: job.points ?? null, mr_merged: job.mr?.state === 'merged', user_actions: job.user_actions === true, actions_gap: gap,
       events: events.status, ...events.facts, accept_files: acceptFiles, attempts, ledger_settlements: settlements, say_decisions: sayDecisions, unreadable,
     };
+  }
+
+  // The receipts of the coordinator's answered questions (src/coordinator.ts), read once per
+  // computation from coordinator.json without following a symbolic link: none without the file; a
+  // file that cannot be read or parsed counts once in unreadable and gives none. Text-free: the open
+  // questions, which hold text, are not kept.
+  async receipts(): Promise<{ receipts: AnsweredQuestion[]; unreadable: number }> {
+    try {
+      const text = await readOwnFile(coordinatorFile(dirname(this.#jobs.root)));
+      return { receipts: text === undefined ? [] : stateOf(JSON.parse(text)).answered_questions, unreadable: 0 };
+    } catch { // linked, not a regular file, unreadable or not JSON: counted once, no receipts
+      return { receipts: [], unreadable: 1 };
+    }
   }
 
   // The Task check attempts of a ticket: each stored check record and each sidecar of its

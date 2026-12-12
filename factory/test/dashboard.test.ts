@@ -17,7 +17,8 @@ import {
 import { POST_ROUTES, type RouteName } from '../src/dashboard-routes.js';
 import { FactoryError } from '../src/errors.js';
 import { explanationPath } from '../src/explain.js';
-import { askQuestion, readCoordinator, setLink, setStatus } from '../src/coordinator.js';
+import { answerQuestion, askQuestion, readCoordinator, setLink, setStatus } from '../src/coordinator.js';
+import { coordinatorView } from '../src/dashboard-reads.js';
 import { markerPath } from '../src/update.js';
 import { type EventRecord, type Job, JobStore } from '../src/jobs.js';
 import { buildPatch, fileChanges } from '../src/patch.js';
@@ -259,6 +260,23 @@ test('dashboard: GET api/coordinator answers the coordinator\'s file (empty with
       }
     }
     assert.equal((await readCoordinator(state)).questions.length, 1);
+    // A question about a ticket, and an answered one: the card holds the open questions as
+    // {id, text, at} only, never their ticket, and no receipt, with or without landed_today.
+    await saveRegistry({ workspaces: { app: { read_checkout: '/srv/app' } } }, join(state, 'config'));
+    await askQuestion(state, 'Split SF-9?', new Date('2026-11-13T09:02:00.000Z'), { workspace: 'app', ticket: 'SF-9', configDir: join(state, 'config') });
+    await askQuestion(state, 'Answered soon?', new Date('2026-11-13T09:03:00.000Z'), { workspace: 'app', ticket: 'SF-8', configDir: join(state, 'config') });
+    await answerQuestion(state, 'q3', new Date('2026-11-13T09:04:00.000Z'));
+    assert.equal((await readCoordinator(state)).answered_questions.length, 1);
+    const card = { ...filled, questions: [...filled.questions, { id: 'q2', text: 'Split SF-9?', at: '2026-11-13T09:02:00.000Z' }], next_question: 4 };
+    assert.deepEqual(await read(), { ...card, landed_today: 1 });
+    const failing = { listAll: async () => { throw new Error('unreadable'); } } as unknown as JobStore;
+    const errorMock = mock.method(console, 'error', () => undefined);
+    try {
+      assert.deepEqual(await coordinatorView(state, failing), card);
+    } finally {
+      errorMock.mock.restore();
+    }
+    await answerQuestion(state, 'q2');
     assert.deepEqual([(await fetchRaw(new URL('api/coordinator?x=1', base))).status, (await fetchRaw(new URL('api/coordinator/x', base))).status], [404, 404]);
     const stream = await openStream(new URL('api/stream', base));
     try {

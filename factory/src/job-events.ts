@@ -94,5 +94,7 @@ export type EventRecord = { ts: string; iteration: number } & (
   // the last review's Send, a Resume with a message), written after its prompt was sent; a Settle
   // of a ledger entry, written after the ledger, with the entry's id and the user's decision, at
   // the settlement's own time (the entry's settled.at); id and decision only for a Settle.
-  | { type: 'user_action'; action: 'say' | 'settle'; id?: string; decision?: Decision }
+  // question_stop, only on a Say: the Say answered the Implementer's question, the stop's state
+  // change (to needs_human with implementer_question) at its time and iteration, as the job held it.
+  | { type: 'user_action'; action: 'say' | 'settle'; id?: string; decision?: Decision; question_stop?: { ts: string; iteration: number } }
 );

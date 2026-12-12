@@ -285,7 +285,7 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
   let boundMcpPort: number | undefined;
   // The socket first: it refuses a second sf serve on the same state before recovery touches it.
   const socket = await listenSocket(config.stateDir, socketHandler({
-    execution, queue: runQueue, checks, digests, worklog: timers.worklog, mcpPort: () => boundMcpPort,
+    execution, queue: runQueue, checks, digests, worklog: timers.worklog, setup, mcpPort: () => boundMcpPort,
     stateDir: config.stateDir, testHooks: tests, onQueueChange: () => dashboard?.refreshSetup(), onCoordinatorChange: () => dashboard?.coordinatorChanged(),
   }));
   let server;

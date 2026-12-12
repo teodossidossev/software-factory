@@ -263,3 +263,23 @@ export async function jobCommandResult(jobs: JobStore, job: Pick<Job, 'workspace
   const results = await readResults(jobs.dir(job.workspace, job.ticket), 'job', job.iteration, attempt);
   return results.find((result) => result.evidence.some((entry) => entry.path === path));
 }
+
+// The one result of the job's command step at iteration (a safe integer from 1 up to the job's
+// iteration) and attempt (an attempt id): the file <stem>-<iteration>.result-<attempt>.json of the
+// job's directory, a directory of its own, the file a regular one (no link), read back by
+// parseResult, its step, iteration and attempt those asked for. Undefined otherwise, or when it
+// cannot be read. Never throws.
+export async function readCommandAttempt(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket' | 'iteration'>, step: CommandStep, iteration: number, attempt: string): Promise<ReviewResult | undefined> {
+  if (typeof attempt !== 'string' || !ATTEMPT_ID.test(attempt) || !Number.isSafeInteger(iteration) || iteration < 1 || iteration > job.iteration) {
+    return undefined;
+  }
+  try {
+    const classic = commandClassic(jobs.dir(job.workspace, job.ticket), step, iteration);
+    await ownDirectory(dirname(classic));
+    const text = await readOwnFile(resultPath(classic, attempt));
+    const result = text === undefined ? undefined : parseResult(JSON.parse(text));
+    return result !== undefined && result.step === step && result.iteration === iteration && result.attempt === attempt ? result : undefined;
+  } catch { // no directory of its own, a linked or unreadable file, malformed JSON: no such result
+    return undefined;
+  }
+}

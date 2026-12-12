@@ -279,8 +279,9 @@ const siteRedactor = async (site: ResultSite): Promise<Redactor> => new Redactor
 // anything: kept, or an omission with its reason), an e2e run's report (keepArtifacts), then its
 // result under the claimed id only.
 // Never throws: a failure anywhere (a claim that cannot be made too) is logged as resultGapLine only
-// (log), and a result that could not be written takes its claimed folder with it.
-export async function recordCommandResult(site: ResultSite, attempt: CommandAttempt, make: CommandMapping, options: { log?: (line: string) => void; redactor?: (site: ResultSite) => Promise<Redactor> } = {}): Promise<void> {
+// (log), and a result that could not be written takes its claimed folder with it. Returns the
+// attempt's id once its result is written; undefined after a logged gap.
+export async function recordCommandResult(site: ResultSite, attempt: CommandAttempt, make: CommandMapping, options: { log?: (line: string) => void; redactor?: (site: ResultSite) => Promise<Redactor> } = {}): Promise<string | undefined> {
   const { step, jobDir, iteration, startedAt, output } = attempt;
   const classic = commandClassic(jobDir, step, iteration);
   const log = options.log ?? ((line: string) => console.error(line));
@@ -314,11 +315,13 @@ export async function recordCommandResult(site: ResultSite, attempt: CommandAtte
       await keepArtifacts(attempt.artifacts, redactor, step, own, files);
     }
     await writeResultAt(classic, make(redactor, own.attempt, files));
+    return own.attempt;
   } catch { // the shadow record only: its folder goes, the gap is logged, the classic outcome is untouched
     if (claimed !== undefined) {
       await rm(claimed.folder, { recursive: true, force: true }).catch(() => undefined);
     }
     log(resultGapLine(site, step));
+    return undefined;
   }
 }
 

@@ -10,13 +10,16 @@
 // workspace's tests, the merge check, the e2e command) have no findings but an outcome reason, with
 // host paths withheld (safeReason), and their output log as evidence (src/result-evidence.ts), a
 // file the result names but never holds; an e2e attempt also its runner's summary and failed-spec
-// screenshots as evidence and its exclusions (src/e2e-artifacts.ts). An Implementer turn's or
-// question's result has the same shape with an extension of its own (src/implementer-results.ts).
-import { randomBytes } from 'node:crypto';
+// screenshots as evidence and its exclusions (src/e2e-artifacts.ts). A tests or e2e attempt may
+// also carry its command's proof (CommandProof): what ran, when, on which tree, how it ended.
+// An Implementer turn's or question's result has the same shape with an extension of its own
+// (src/implementer-results.ts).
+import { createHash, randomBytes } from 'node:crypto';
 import { lastReviewComments, type LastReviewOutput } from './last-review.js';
 import type { ReviewItem } from './review.js';
 import type { Suggestion } from './simplify.js';
 import type { CheckFinding, CheckRecord, CheckVerdict } from './task-check.js';
+import type { CommandSource } from './test-command.js';
 
 export const RESULT_SCHEMA_VERSION = 1;
 // implementer: an Implementer turn or its question stop (src/implementer-results.ts), in the job's directory.
@@ -133,11 +136,99 @@ export interface ReviewResult {
   // An e2e attempt's known failures its run skipped (the runner's exclusions.json), redacted; absent
   // when the run reported none (and on every other step).
   exclusions?: string[];
+  // A tests or e2e attempt's proof of its command; absent on older results and every other step.
+  command_proof?: CommandProof;
   metrics: ResultMetrics;
+}
+
+// How the classic record of a tests or e2e attempt ended when it was written (an Accept later
+// changes the classic record, never the proof).
+export const PROOF_OUTCOMES = ['passed', 'failed', 'unavailable'] as const;
+export type ProofOutcome = (typeof PROOF_OUTCOMES)[number];
+
+// What a tests or e2e attempt proves of its command: the lowercase SHA-256 of the command's exact
+// UTF-8 bytes (never the command itself), the classic record's start and end (ISO UTC, in order)
+// and outcome; the Git tree the command saw, when the factory captured it before the command ran
+// (a merge's tree for a run on the merge); and, for a reused pass, the original pass it stands
+// for (its iteration and attempt id).
+export interface CommandProof {
+  command_sha256: string;
+  started_at: string;
+  ended_at: string;
+  outcome: ProofOutcome;
+  tree?: string;
+  source?: CommandSource;
 }
 
 // The form of an attempt id: yyyymmddThhmmssmmmZ-<8 hex>.
 export const ATTEMPT_ID = /^\d{8}T\d{9}Z-[0-9a-f]{8}$/;
+// A lowercase SHA-256, and a lowercase Git object id (SHA-1 or SHA-256).
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+export const GIT_OBJECT = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+// An ISO time in UTC: a date, a time to the second, a fraction of a second of any number of digits
+// or none, and Z.
+const ISO_UTC = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?Z$/;
+
+// The lowercase SHA-256 of a command's exact UTF-8 bytes.
+export const commandSha256 = (command: string): string => createHash('sha256').update(command, 'utf8').digest('hex');
+
+// An ISO UTC time read as its whole seconds (ms since the epoch) and the digits of its fraction;
+// undefined when it is not one or names no real instant (its date and time read back as written:
+// no 30 February, no 24:00).
+function utcInstant(value: unknown): { seconds: number; fraction: string } | undefined {
+  const match = typeof value === 'string' ? ISO_UTC.exec(value) : null;
+  if (match === null) {
+    return undefined;
+  }
+  const seconds = Date.parse(`${match[1]!}Z`);
+  return Number.isFinite(seconds) && new Date(seconds).toISOString().slice(0, 19) === match[1] ? { seconds, fraction: match[2] ?? '' } : undefined;
+}
+
+// Whether value is an ISO UTC time that names a real instant (utcInstant).
+export const isIsoUtc = (value: unknown): value is string => utcInstant(value) !== undefined;
+
+// Whether ISO UTC time a is at or before b: by their whole seconds, then by their fractions read as
+// decimals (1.5 is 1.50); false when either is not one.
+export function utcInOrder(a: unknown, b: unknown): boolean {
+  const [first, second] = [utcInstant(a), utcInstant(b)];
+  if (first === undefined || second === undefined || first.seconds !== second.seconds) {
+    return first !== undefined && second !== undefined && first.seconds < second.seconds;
+  }
+  const width = Math.max(first.fraction.length, second.fraction.length);
+  return first.fraction.padEnd(width, '0') <= second.fraction.padEnd(width, '0');
+}
+
+// A source as read back: a positive safe iteration and an attempt id, nothing else kept.
+export function readSource(value: unknown): CommandSource | undefined {
+  if (!isObject(value) || typeof value.iteration !== 'number' || !Number.isSafeInteger(value.iteration) || value.iteration < 1 || typeof value.attempt !== 'string' || !ATTEMPT_ID.test(value.attempt)) {
+    return undefined;
+  }
+  return { iteration: value.iteration, attempt: value.attempt };
+}
+
+// A command proof as read back (and as checked before it is written): a lowercase SHA-256, an
+// ordered pair of ISO UTC times, one of the outcomes, a lowercase Git tree when present and a
+// source when present; undefined when any of them is not so.
+export function readProof(value: unknown): CommandProof | undefined {
+  if (!isObject(value) || typeof value.command_sha256 !== 'string' || !SHA256_HEX.test(value.command_sha256) || !isIsoUtc(value.started_at) || !isIsoUtc(value.ended_at)
+    || !utcInOrder(value.started_at, value.ended_at) || !(PROOF_OUTCOMES as readonly unknown[]).includes(value.outcome)) {
+    return undefined;
+  }
+  if (value.tree !== undefined && (typeof value.tree !== 'string' || !GIT_OBJECT.test(value.tree))) {
+    return undefined;
+  }
+  const source = value.source === undefined ? undefined : readSource(value.source);
+  if (value.source !== undefined && source === undefined) {
+    return undefined;
+  }
+  return {
+    command_sha256: value.command_sha256, started_at: value.started_at, ended_at: value.ended_at, outcome: value.outcome as ProofOutcome,
+    ...(value.tree !== undefined ? { tree: value.tree as string } : {}), ...(source !== undefined ? { source } : {}),
+  };
+}
+
+// Whether a step's results carry a command proof: the tests and the e2e step only.
+const provesCommand = (step: ResultStep): boolean => step === 'tests' || step === 'e2e';
 
 // The id of an attempt that started at startedAt (an ISO time; now when it cannot be read as one).
 export function attemptId(startedAt: string, suffix: string = randomBytes(4).toString('hex')): string {
@@ -265,16 +356,19 @@ export function metricsOf(measured: Measured, scrub: Scrub): ResultMetrics {
 }
 
 // What a result holds beyond its findings: a command step's outcome reasons, reuse, omissions and
-// evidence, and an e2e attempt's exclusions; none for a review step.
-type Beyond = Pick<ReviewResult, 'reason' | 'classic_reason' | 'reused_from' | 'omissions' | 'evidence' | 'exclusions'>;
+// evidence, an e2e attempt's exclusions and a tests or e2e attempt's command proof; none for a
+// review step.
+type Beyond = Pick<ReviewResult, 'reason' | 'classic_reason' | 'reused_from' | 'omissions' | 'evidence' | 'exclusions' | 'command_proof'>;
 const NONE_BEYOND: Beyond = { reason: null, classic_reason: null, reused_from: null, omissions: [], evidence: [] };
 
-// A result; exclusions only on an e2e attempt, and only when given.
+// A result; exclusions only on an e2e attempt, a command proof only on a tests or e2e attempt, each
+// only when given.
 function result(step: ResultStep, iteration: number | null, status: ResultStatus, findings: ResultFinding[], metrics: ResultMetrics, attempt: string, beyond: Beyond = NONE_BEYOND): ReviewResult {
-  const { reason, classic_reason, reused_from, omissions, evidence, exclusions } = beyond;
+  const { reason, classic_reason, reused_from, omissions, evidence, exclusions, command_proof: proof } = beyond;
   return {
     schema_version: RESULT_SCHEMA_VERSION, step, attempt, iteration, status, reason, classic_reason, reused_from, findings, omissions: [...omissions], evidence: [...evidence],
-    ...(step === 'e2e' && exclusions !== undefined ? { exclusions: [...exclusions] } : {}), metrics,
+    ...(step === 'e2e' && exclusions !== undefined ? { exclusions: [...exclusions] } : {}),
+    ...(provesCommand(step) && proof !== undefined ? { command_proof: { ...proof, ...(proof.source !== undefined ? { source: { ...proof.source } } : {}) } } : {}), metrics,
   };
 }
 
@@ -291,14 +385,17 @@ export interface CommandOutcome {
 // A command step's attempt: no findings; its reasons scrubbed (safeReason; both null without a
 // redaction), its files as kept (evidence) or why not (omissions), an e2e attempt's exclusions as
 // given (already redacted), and its seconds from its own start and end, every other measurement
-// null. The files never change its status.
-export function commandResult(step: CommandStep, iteration: number, outcome: CommandOutcome, files: Pick<ReviewResult, 'evidence' | 'omissions' | 'exclusions'>, times: { startedAt: string; endedAt: string }, scrub: Scrub | undefined, attempt: string): ReviewResult {
+// null. The files never change its status. A tests or e2e attempt keeps proof as its command proof
+// when it reads back as one (readProof); a proof that would not (times out of order among them) is
+// left out, so the result itself still reads back.
+export function commandResult(step: CommandStep, iteration: number, outcome: CommandOutcome, files: Pick<ReviewResult, 'evidence' | 'omissions' | 'exclusions'>, times: { startedAt: string; endedAt: string }, scrub: Scrub | undefined, attempt: string, proof?: CommandProof): ReviewResult {
   const scrubbed = (text: string | null): string | null => (text === null || scrub === undefined ? null : safeReason(text, scrub));
   // No name or setting is measured: the scrub is never asked.
   const metrics = metricsOf({ ...times, role: 'only' }, { freeText: (text) => text });
+  const proved = proof === undefined ? undefined : readProof(proof);
   return result(step, iteration, outcome.status, [], metrics, attempt, {
     reason: scrubbed(outcome.reason), classic_reason: scrubbed(outcome.classicReason), reused_from: outcome.reusedFrom, omissions: files.omissions, evidence: files.evidence,
-    ...(files.exclusions !== undefined ? { exclusions: files.exclusions } : {}),
+    ...(files.exclusions !== undefined ? { exclusions: files.exclusions } : {}), ...(proved !== undefined ? { command_proof: proved } : {}),
   });
 }
 
@@ -451,9 +548,15 @@ function readOmission(value: unknown): ResultOmission | undefined {
 
 // The fields a result written before the command steps lacks: absent reads as null or []. An e2e
 // attempt's exclusions are an array of strings when present; absent (older results, runs without
-// them) stays absent, and on any other step they are left out.
+// them) stays absent, and on any other step they are left out. A tests or e2e attempt's command
+// proof reads back whole (readProof) or the result does not; absent stays absent, and on any other
+// step it is left out.
 function readBeyond(value: Record<string, unknown>, step: ResultStep, attempt: string): Beyond | undefined {
-  const { reason = null, classic_reason: classic = null, reused_from: reused = null, omissions = [], evidence, exclusions } = value;
+  const { reason = null, classic_reason: classic = null, reused_from: reused = null, omissions = [], evidence, exclusions, command_proof: rawProof } = value;
+  const proof = rawProof === undefined || !provesCommand(step) ? undefined : readProof(rawProof);
+  if (proof === undefined && rawProof !== undefined && provesCommand(step)) {
+    return undefined;
+  }
   if (!nullableString(reason) || !nullableString(classic) || !(reused === null || safeLine(reused) !== null) || !Array.isArray(omissions) || !Array.isArray(evidence)) {
     return undefined;
   }
@@ -472,15 +575,16 @@ function readBeyond(value: Record<string, unknown>, step: ResultStep, attempt: s
   }
   return {
     reason, classic_reason: classic, reused_from: reused as number | null, omissions: kept as ResultOmission[], evidence: files as ResultEvidence[],
-    ...(own !== undefined ? { exclusions: own as string[] } : {}),
+    ...(own !== undefined ? { exclusions: own as string[] } : {}), ...(proof !== undefined ? { command_proof: proof } : {}),
   };
 }
 
 // A result as read back: the fields of schema version 1 only, each of its type (reason,
 // classic_reason, reused_from and omissions may be missing, from before the command steps; an e2e
-// attempt's exclusions are optional, and left out on any other step); undefined for anything else
-// (another version, a missing or mistyped field, an evidence file outside the attempt's own folder
-// or not named as its kind is, evidence of a review step), which the reader leaves out.
+// attempt's exclusions are optional, and left out on any other step; so is a tests or e2e attempt's
+// command proof); undefined for anything else (another version, a missing or mistyped field, an
+// evidence file outside the attempt's own folder or not named as its kind is, evidence of a review
+// step, a malformed command proof), which the reader leaves out.
 export function parseResult(value: unknown): ReviewResult | undefined {
   if (!isObject(value) || value.schema_version !== RESULT_SCHEMA_VERSION || !(RESULT_STEPS as readonly unknown[]).includes(value.step) || typeof value.attempt !== 'string' || !ATTEMPT_ID.test(value.attempt)) {
     return undefined;

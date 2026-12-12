@@ -44,6 +44,7 @@ import { markedGroups } from './prompts.js';
 import { exists, type FixOptions, type Live } from './shared.js';
 import { TestStep } from './test-step.js';
 import { E2eStep } from './e2e-step.js';
+import { continueCommandChecks } from './workflow-command-adapters.js';
 
 // The Merge request screen: the needs_human codes of a push that failed or was refused,
 // in which the MR text stays editable (the prepared commit and its worktree are kept until the push).
@@ -651,13 +652,8 @@ export class MrPart {
     const turn: MrTurn = { targetRef: target.ref, targetCommit: target.commit, attempt, previousError };
     // The workspace's test and e2e commands as the registry holds them now (when it cannot be read, as in hand): their runs come
     // first, outside the lock, the test command's then the e2e command's, each unless this iteration passed or was accepted.
-    const { testCommand: command, e2eCommand, e2ePorts = [] } = await this.#settings.resolve(workspaceName).catch(() => workspace);
-    const e2e = async (job: Job, at: Workspace): Promise<void> => (e2eCommand !== undefined && !(await this.#e2e.settled(job)) ? this.#e2e.start(job, at, { command: e2eCommand, ports: e2ePorts }, { attempts, passed: (job, at) => this.#mrTextTurn(job, at, turn) }) : this.#mrTextTurn(job, at, turn));
-    if (command !== undefined && !(await this.#tests.settled(next))) {
-      this.#tests.start(next, workspace, command, { attempts, passed: e2e });
-      return { state: next.state, iteration: next.iteration, branch: next.branch };
-    }
-    await e2e(next, workspace);
+    const commands = await this.#settings.resolve(workspaceName).catch(() => workspace);
+    await continueCommandChecks(this.#tests, this.#e2e, next, workspace, commands, { attempts, passed: (job, at) => this.#mrTextTurn(job, at, turn) });
     return { state: next.state, iteration: next.iteration, branch: next.branch };
   }
 

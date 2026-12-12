@@ -17,7 +17,7 @@ import { readOwnFile } from './decision-settings.js';
 import type { Job, JobStore } from './jobs.js';
 import { Redactor } from './redact.js';
 import type { ClaudeAttemptUsage } from './claude-usage.js';
-import { ATTEMPT_ID, attemptId, type CommandStep, metricsOf, parseResult, type ResultStep, type ReviewFailureReason, type ReviewResult, type Scrub, taskCheckResult } from './review-results.js';
+import { ATTEMPT_ID, attemptId, type CommandStep, type DeliveryResult, type DeliveryStep, metricsOf, parseResult, type ResultStep, type ReviewFailureReason, type ReviewResult, type Scrub, taskCheckResult } from './review-results.js';
 import { factoryTokens } from './secrets.js';
 import type { CheckRecord, CheckVerdict } from './task-check.js';
 
@@ -70,7 +70,7 @@ export async function publishOnce(target: string, value: unknown): Promise<void>
 }
 
 // The result written beside classic under its own attempt id (publishOnce). Returns the path written.
-async function publish(classic: string, result: ReviewResult): Promise<string> {
+async function publish(classic: string, result: ReviewResult | DeliveryResult): Promise<string> {
   const target = resultPath(classic, result.attempt);
   await publishOnce(target, result);
   return target;
@@ -105,8 +105,9 @@ export async function writeResult(classic: string, startedAt: string, make: (att
 }
 
 // Writes the result beside classic under the attempt it names, chosen and claimed by its caller
-// (src/result-evidence.ts): never under another id; a name that is taken throws EEXIST.
-export async function writeResultAt(classic: string, result: ReviewResult): Promise<string> {
+// (src/result-evidence.ts, a delivery attempt's own id): never under another id; a name that is
+// taken throws EEXIST.
+export async function writeResultAt(classic: string, result: ReviewResult | DeliveryResult): Promise<string> {
   await ownDirectory(dirname(classic));
   return publish(classic, result);
 }
@@ -122,7 +123,7 @@ export interface ResultSite {
 }
 
 // The one line a failed record logs: the job's identity, the step and a fixed sentence.
-export const resultGapLine = (site: Pick<ResultSite, 'workspace' | 'ticket'>, step: ResultStep): string =>
+export const resultGapLine = (site: Pick<ResultSite, 'workspace' | 'ticket'>, step: ResultStep | DeliveryStep): string =>
   `review results: ${site.workspace}/${site.ticket}: ${step}: an attempt's result could not be recorded; the classic outcome stands`;
 
 // The shared writer of recordResult and recordPublishedResult: the redaction of the site, then the
@@ -194,6 +195,52 @@ export async function readReviewerResult(jobs: JobStore, job: Pick<Job, 'workspa
     const result = text === undefined ? undefined : parseResult(JSON.parse(text));
     return result !== undefined && result.step === step && result.iteration === iteration && result.attempt === ref.id ? result : undefined;
   } catch { // a linked, missing or malformed attempt: none, the caller logs the gap
+    return undefined;
+  }
+}
+
+// The virtual classic files the delivery attempts' results go beside, in the job's directory: the
+// MR text's and the commit's beside mr.json, the hand-over's and the push's beside job.json. Neither
+// stem is a command step's, so no scan of the job's results (readStemmed) reads them.
+const DELIVERY_STEMS: Readonly<Record<DeliveryStep, 'mr' | 'job'>> = { mr_text: 'mr', commit: 'mr', handover: 'job', push: 'job' };
+
+// A delivery attempt as its caller names it: its id and its result's path relative to the job's
+// directory (<stem>.result-<attempt>.json).
+export interface DeliveryResultRef {
+  attempt: string;
+  path: string;
+}
+
+// The reference of a delivery step's attempt.
+export const deliveryResultRef = (step: DeliveryStep, attempt: string): DeliveryResultRef => ({ attempt, path: `${DELIVERY_STEMS[step]}.result-${attempt}.json` });
+
+// Writes a delivery attempt's result into the job's directory jobDir (a directory of its own), under
+// its own attempt id beside its step's virtual classic file (writeResultAt). Returns its reference;
+// undefined after a failure (the caller logs the gap). Never throws.
+export async function recordDeliveryResult(jobDir: string, result: DeliveryResult): Promise<DeliveryResultRef | undefined> {
+  try {
+    await writeResultAt(join(jobDir, `${DELIVERY_STEMS[result.step]}.json`), result);
+    return deliveryResultRef(result.step, result.attempt);
+  } catch { // the shadow record only: the caller logs the gap, the classic outcome is untouched
+    return undefined;
+  }
+}
+
+// A delivery attempt read back by its reference: undefined unless the attempt has the id form, the
+// path is the canonical one for the step and the attempt, the job's directory is one of its own, the
+// file is a regular one (readOwnFile) and its result parses as a delivery result of the step
+// (parseResult) naming the same step, iteration and attempt. Never throws.
+export async function readDeliveryResult(jobDir: string, ref: DeliveryResultRef, step: DeliveryStep, iteration: number): Promise<DeliveryResult | undefined> {
+  try {
+    if (typeof ref !== 'object' || ref === null || typeof ref.attempt !== 'string' || !ATTEMPT_ID.test(ref.attempt) || !Number.isSafeInteger(iteration) || iteration < 1
+      || ref.path !== deliveryResultRef(step, ref.attempt).path) {
+      return undefined;
+    }
+    await ownDirectory(jobDir);
+    const text = await readOwnFile(join(jobDir, ref.path));
+    const result = text === undefined ? undefined : parseResult(JSON.parse(text), [step]);
+    return result !== undefined && result.step === step && result.iteration === iteration && result.attempt === ref.attempt ? result : undefined;
+  } catch { // a linked, missing or malformed attempt: none
     return undefined;
   }
 }

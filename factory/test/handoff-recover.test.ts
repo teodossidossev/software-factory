@@ -4,13 +4,26 @@
 // here; the shared helpers are test/support/handoff.ts's.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { JobStore } from '../src/jobs.js';
 import { call, fakeLog, git, holdOpen, newEnv, newRepo, putTask, refused, runCli, script, serve, stop, turnsStarted, waitFor } from './support/harness.js';
 import { config, exists, gitCode, head, job, mrTurn, refusedSocket, remoteTip, rev, type Setup, setup, status, toClean, waitState, worktreeOf } from './support/handoff.js';
+import type { DeliveryResult } from '../src/review-results.js';
+import { CHECKPOINT_FILE } from '../src/workflow-checkpoint-schema.js';
+
+// The delivery results of a job (SF-378), oldest attempt first.
+async function delivery(jobs: JobStore, ticket: string): Promise<DeliveryResult[]> {
+  const dir = jobs.dir('app', ticket);
+  const names = (await readdir(dir)).filter((name) => /^(mr|job)\.result-.+\.json$/.test(name));
+  const results = await Promise.all(names.map(async (name) => JSON.parse(await readFile(join(dir, name), 'utf8')) as DeliveryResult));
+  return results.sort((a, b) => (a.attempt < b.attempt ? -1 : 1));
+}
+// The hand-over and push results of a job as [step, status, reason].
+const handed = async (jobs: JobStore, ticket: string): Promise<Array<[string, string, string | null]>> =>
+  (await delivery(jobs, ticket)).filter((result) => result.step === 'handover' || result.step === 'push').map((result) => [result.step, result.status, result.reason]);
 
 test('recover(): a hand-over cut off after the checkout switch goes back to ready_for_human_review with the checkout on main and the worktree on the branch; a cut-off Ask for changes leaves the edits in the worktree, needs_human ask_interrupted', async () => {
   const env = await newEnv('handrecover', { SF_HANDOFF: 'checkout' });
@@ -28,6 +41,8 @@ test('recover(): a hand-over cut off after the checkout switch goes back to read
   await toClean(s, 'R-1');
   await waitFor(served, 'R-1', 'handed_over');
   assert.deepEqual([config(repo, 'commit.cleanup'), config(repo, 'core.commentChar')], ['scissors', ';']);
+  // The automatic hand-over at ready: one passing result after the draft's and the commit's.
+  assert.deepEqual((await delivery(jobs, 'R-1')).map((result) => [result.step, result.status, result.reason]), [['mr_text', 'pass', null], ['commit', 'pass', null], ['handover', 'pass', null]]);
   await stop(served);
   // As if sf serve stopped between the reset to B and the staging of the added files (step 7 done, step 8 not):
   // the added file untracked, the record with its step, the state the hand-over started in, the
@@ -47,6 +62,14 @@ test('recover(): a hand-over cut off after the checkout switch goes back to read
   assert.equal(git(worktreeOf(env, 'R-1'), 'rev-parse', '--abbrev-ref', 'HEAD').trim(), 'R-1-hand-it-over');
   assert.equal(rev(repo, 'R-1-hand-it-over'), repaired!.prepared_commit);
   assert.deepEqual([config(repo, 'commit.template'), config(repo, 'commit.cleanup'), config(repo, 'core.commentChar')], [null, 'strip', '*']);
+  // The repair: an attempt of its own, a pass with its details and no reason, of the job's
+  // iteration; the cut-off attempt stays without a result; no workflow checkpoint.
+  const results = (await delivery(jobs, 'R-1')).filter((result) => result.step === 'handover');
+  assert.equal(results.length, 2);
+  assert.notEqual(results[0]!.attempt, results[1]!.attempt);
+  assert.deepEqual([results[1]!.status, results[1]!.reason, results[1]!.details, results[1]!.iteration], ['pass', null, 'handover undone', repaired!.iteration]);
+  assert.equal(results[0]!.details, undefined);
+  assert.equal((await readdir(jobs.dir('app', 'R-1'))).includes(CHECKPOINT_FILE), false);
   await runCli(env, ['abort', 'app', 'R-1']);
 
   // Ask for changes cut off after its snapshot was saved.
@@ -101,6 +124,8 @@ test('a needs_human after a failed push is approvable with the worktree kept and
   assert.equal(failed.code, 1);
   const stopped = await job(s, 'N-1');
   assert.deepEqual([stopped.state, stopped.error?.code, stopped.worktree], ['needs_human', 'mr_push_failed', worktreeOf(s.env, 'N-1')]);
+  // Hand-over off: no hand-over attempt; the push the origin rejected failed.
+  assert.deepEqual(await handed(s.jobs, 'N-1'), [['push', 'fail', 'push failed']]);
   assert.ok((await stat(stopped.worktree!)).isDirectory());
   // Not the retry of MR preparation.
   assert.equal((await refused(s.served, 'mark_clean', { workspace: 'app', ticket: 'N-1' })).code, 'invalid_state');
@@ -144,6 +169,9 @@ test('recover() of a hand-over it cannot undo safely: needs_human handover_inter
   s = { ...s, served };
   const stopped = await waitFor(served, 'X-1', 'needs_human');
   assert.equal(stopped.error.code, 'handover_interrupted');
+  // The automatic hand-over passed; the repair that could not undo it safely failed, an attempt of its own.
+  assert.deepEqual(await handed(jobs, 'X-1'), [['handover', 'pass', null], ['handover', 'fail', 'handover failed']]);
+  assert.equal((await readdir(jobs.dir('app', 'X-1'))).includes(CHECKPOINT_FILE), false);
   assert.equal(head(repo), `refs/heads/${branch}`);
   assert.equal(await readFile(join(repo, 'README.md'), 'utf8'), 'unsafe, and edited by the user\n');
   assert.equal(gitCode(worktree, 'symbolic-ref', '-q', 'HEAD'), 1);
@@ -247,12 +275,14 @@ test('sf handover and Take it back meet a stale sandbox lock (SF-085): it is rem
   assert.deepEqual(await lockEvents(s, 'M-1'), []);
   await release();
 
-  const handed = await runCli(s.env, ['handover', 'app', 'M-1']);
-  assert.equal(handed.code, 0, handed.stdout + handed.stderr);
+  const handedOver = await runCli(s.env, ['handover', 'app', 'M-1']);
+  assert.equal(handedOver.code, 0, handedOver.stdout + handedOver.stderr);
   assert.equal(await exists(lock), false);
   assert.equal(head(s.repo), 'refs/heads/M-1-hand-it-over');
   assert.equal(config(s.repo, 'commit.cleanup'), 'scissors');
   assert.equal((await lockEvents(s, 'M-1')).length, 1);
+  // sf handover by hand: each try one attempt, the two Git refused failed, the last one passed.
+  assert.deepEqual(await handed(s.jobs, 'M-1'), [['handover', 'fail', 'handover failed'], ['handover', 'fail', 'handover failed'], ['handover', 'pass', null]]);
 
   await sandboxLock(s.repo);
   const taken = await runCli(s.env, ['takeback', 'app', 'M-1']);
@@ -284,17 +314,21 @@ test('a hand-over that meets a stale sandbox lock while another job of the works
   assert.equal(await exists(lock), true);
   assert.deepEqual([head(s.repo), status(s.repo), config(s.repo, 'commit.template')], ['refs/heads/main', '', null]);
   assert.deepEqual(await lockEvents(s, 'N-1'), []);
+  // The automatic hand-over at ready met config_locked: refused for now, one attempt.
+  assert.deepEqual(await handed(s.jobs, 'N-1'), [['handover', 'needs_human', 'handover refused']]);
   assert.match((await runCli(s.env, ['status', 'app', 'N-1'])).stdout, /not handed over to your checkout: Another job of this workspace is running; the hand-over runs when it ends\. \(config_locked\)/);
 
   // N-2 leaves working: N-1 is handed over without anyone asking.
   const aborted = await runCli(s.env, ['abort', 'app', 'N-2']);
   assert.equal(aborted.code, 0, aborted.stdout + aborted.stderr);
-  const handed = await waitState(s, 'N-1', 'handed_over');
-  assert.equal(handed.state, 'handed_over');
+  const handedJob = await waitState(s, 'N-1', 'handed_over');
+  assert.equal(handedJob.state, 'handed_over');
   assert.equal(await exists(lock), false);
   assert.equal(head(s.repo), 'refs/heads/N-1-hand-it-over');
   assert.equal(config(s.repo, 'commit.cleanup'), 'scissors');
   assert.equal((await job(s, 'N-1')).handoff_skipped, undefined);
+  // The factory's own retry once the lock was free: a second attempt, passed.
+  assert.deepEqual(await handed(s.jobs, 'N-1'), [['handover', 'needs_human', 'handover refused'], ['handover', 'pass', null]]);
   // The abort of N-2 ended the last running session: the lock went then, logged in N-2's log.
   assert.deepEqual((await lockEvents(s, 'N-2')).map((event) => event.path), [lock]);
   assert.deepEqual(await lockEvents(s, 'N-1'), []);

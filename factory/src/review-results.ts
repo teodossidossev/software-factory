@@ -25,6 +25,12 @@ export const RESULT_SCHEMA_VERSION = 1;
 // implementer: an Implementer turn or its question stop (src/implementer-results.ts), in the job's directory.
 export const RESULT_STEPS = ['claude_review', 'codex_gate', 'last_review', 'simplify', 'task_check', 'tests', 'merge_check', 'e2e', 'implementer'] as const;
 export type ResultStep = (typeof RESULT_STEPS)[number];
+// The delivery steps (src/execution/delivery-effects.ts), apart from the review and command steps:
+// the MR text, the commit and rebase at Clean, the hand-over to the user's checkout and the push.
+// Their results live in the job's directory beside a virtual mr.json (mr_text, commit) or job.json
+// (handover, push), and no scan of the job's results reads them.
+export const DELIVERY_STEPS = ['mr_text', 'commit', 'handover', 'push'] as const;
+export type DeliveryStep = (typeof DELIVERY_STEPS)[number];
 // The steps that run a command (the workspace's test command, the merge check's, the e2e command):
 // their results carry no findings, but an outcome reason and the command's output as evidence.
 export const COMMAND_STEPS = ['tests', 'merge_check', 'e2e'] as const;
@@ -141,6 +147,43 @@ export interface ReviewResult {
   metrics: ResultMetrics;
 }
 
+// The fixed reasons of a delivery attempt that did not pass (null for a pass): the MR text's, the
+// commit's, the hand-over's and the push's (the MR text's set by src/execution/mr-text-step.ts and
+// MrPart.mrIdle, the others mapped in src/execution/delivery-effects.ts).
+export const DELIVERY_REASONS = [
+  'invalid draft', 'guard refused', 'provider failed', 'human stop',
+  'commit empty', 'rebase failed', 'commit failed', 'unreviewed change', 'rebase conflict',
+  'handover undone', 'handover failed', 'handover refused',
+  'push failed', 'push refused',
+] as const;
+export type DeliveryReason = (typeof DELIVERY_REASONS)[number];
+// The reasons each delivery step may give, by status (a pass gives none; no step gives findings).
+export const DELIVERY_OUTCOMES: Readonly<Record<DeliveryStep, Readonly<{ fail: readonly DeliveryReason[]; needs_human: readonly DeliveryReason[] }>>> = {
+  mr_text: { fail: ['invalid draft', 'guard refused', 'provider failed'], needs_human: ['guard refused', 'human stop'] },
+  commit: { fail: ['commit empty', 'rebase failed', 'commit failed', 'unreviewed change'], needs_human: ['unreviewed change', 'rebase conflict'] },
+  handover: { fail: ['handover undone', 'handover failed'], needs_human: ['handover refused'] },
+  push: { fail: ['push failed'], needs_human: ['push refused'] },
+};
+// What a successful repair of a hand-over cut off by a restart says it did.
+export const HANDOVER_UNDONE = 'handover undone';
+
+// The result of one delivery attempt: a review result's shape for a delivery step, with no
+// findings, omissions or evidence and no measurement but its seconds; details only on the
+// successful repair of a cut-off hand-over (a pass with no reason).
+export interface DeliveryResult extends Omit<ReviewResult, 'step' | 'iteration' | 'exclusions' | 'command_proof'> {
+  step: DeliveryStep;
+  // The job's iteration the attempt began on.
+  iteration: number;
+  details?: typeof HANDOVER_UNDONE;
+}
+
+// How a delivery attempt ended: its status, its reason (null for a pass) and the repair's details.
+export interface DeliveryOutcome {
+  status: ResultStatus;
+  reason: DeliveryReason | null;
+  details?: typeof HANDOVER_UNDONE;
+}
+
 // How the classic record of a tests or e2e attempt ended when it was written (an Accept later
 // changes the classic record, never the proof).
 export const PROOF_OUTCOMES = ['passed', 'failed', 'unavailable'] as const;
@@ -228,7 +271,7 @@ export function readProof(value: unknown): CommandProof | undefined {
 }
 
 // Whether a step's results carry a command proof: the tests and the e2e step only.
-const provesCommand = (step: ResultStep): boolean => step === 'tests' || step === 'e2e';
+const provesCommand = (step: ResultStep | DeliveryStep): boolean => step === 'tests' || step === 'e2e';
 
 // The id of an attempt that started at startedAt (an ISO time; now when it cannot be read as one).
 export function attemptId(startedAt: string, suffix: string = randomBytes(4).toString('hex')): string {
@@ -509,7 +552,7 @@ function readFinding(value: unknown): ResultFinding | undefined {
 }
 
 // The folder of an attempt's evidence, relative to the job's directory: evidence/<step>/<attempt>/.
-export const evidenceFolder = (step: ResultStep, attempt: string): string => `evidence/${step}/${attempt}/`;
+export const evidenceFolder = (step: ResultStep | DeliveryStep, attempt: string): string => `evidence/${step}/${attempt}/`;
 // The name of an evidence file in its folder: one plain name, no dot first, no folder.
 const EVIDENCE_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*$/u;
 
@@ -522,7 +565,7 @@ const SCREENSHOT_EVIDENCE = /^failed-[1-9][0-9]*\.png$/u;
 // Whether a file named name in an attempt's folder may be evidence of kind for step: a log of any
 // command step under any plain name; a summary or a screenshot of an e2e attempt only, under its
 // own name.
-function evidenceNamed(kind: unknown, name: string, step: ResultStep): kind is EvidenceKind {
+function evidenceNamed(kind: unknown, name: string, step: ResultStep | DeliveryStep): kind is EvidenceKind {
   if (kind === 'log') {
     return EVIDENCE_NAME.test(name);
   }
@@ -530,7 +573,7 @@ function evidenceNamed(kind: unknown, name: string, step: ResultStep): kind is E
 }
 
 // An evidence entry as read back: a file directly in the attempt's own folder, named as its kind is.
-function readEvidence(value: unknown, step: ResultStep, attempt: string): ResultEvidence | undefined {
+function readEvidence(value: unknown, step: ResultStep | DeliveryStep, attempt: string): ResultEvidence | undefined {
   const folder = evidenceFolder(step, attempt);
   if (!isObject(value) || typeof value.path !== 'string' || !value.path.startsWith(folder) || !evidenceNamed(value.kind, value.path.slice(folder.length), step)
     || typeof value.note !== 'string' || typeof value.producer !== 'string' || typeof value.created_at !== 'string' || !Number.isFinite(Date.parse(value.created_at))) {
@@ -551,7 +594,7 @@ function readOmission(value: unknown): ResultOmission | undefined {
 // them) stays absent, and on any other step they are left out. A tests or e2e attempt's command
 // proof reads back whole (readProof) or the result does not; absent stays absent, and on any other
 // step it is left out.
-function readBeyond(value: Record<string, unknown>, step: ResultStep, attempt: string): Beyond | undefined {
+function readBeyond(value: Record<string, unknown>, step: ResultStep | DeliveryStep, attempt: string): Beyond | undefined {
   const { reason = null, classic_reason: classic = null, reused_from: reused = null, omissions = [], evidence, exclusions, command_proof: rawProof } = value;
   const proof = rawProof === undefined || !provesCommand(step) ? undefined : readProof(rawProof);
   if (proof === undefined && rawProof !== undefined && provesCommand(step)) {
@@ -585,7 +628,15 @@ function readBeyond(value: Record<string, unknown>, step: ResultStep, attempt: s
 // command proof); undefined for anything else (another version, a missing or mistyped field, an
 // evidence file outside the attempt's own folder or not named as its kind is, evidence of a review
 // step, a malformed command proof), which the reader leaves out.
-export function parseResult(value: unknown): ReviewResult | undefined {
+// With delivery (the delivery steps allowed), a delivery attempt's result instead: one of those
+// steps, an iteration, no findings, omissions or evidence, and details only as a successful
+// repair's (a hand-over pass with no reason).
+export function parseResult(value: unknown): ReviewResult | undefined;
+export function parseResult(value: unknown, delivery: readonly DeliveryStep[]): DeliveryResult | undefined;
+export function parseResult(value: unknown, delivery?: readonly DeliveryStep[]): ReviewResult | DeliveryResult | undefined {
+  if (delivery !== undefined) {
+    return parseDelivery(value, delivery);
+  }
   if (!isObject(value) || value.schema_version !== RESULT_SCHEMA_VERSION || !(RESULT_STEPS as readonly unknown[]).includes(value.step) || typeof value.attempt !== 'string' || !ATTEMPT_ID.test(value.attempt)) {
     return undefined;
   }
@@ -600,4 +651,53 @@ export function parseResult(value: unknown): ReviewResult | undefined {
     return undefined;
   }
   return result(value.step as ResultStep, iteration as number | null, value.status as ResultStatus, findings as ResultFinding[], metrics, value.attempt, beyond);
+}
+
+// A delivery attempt's result, its fields in the order of a review result's.
+function delivered(step: DeliveryStep, iteration: number, outcome: DeliveryOutcome, metrics: ResultMetrics, attempt: string): DeliveryResult {
+  return {
+    schema_version: RESULT_SCHEMA_VERSION, step, attempt, iteration, status: outcome.status, reason: outcome.reason, classic_reason: null, reused_from: null,
+    findings: [], omissions: [], evidence: [], metrics, ...(outcome.details !== undefined ? { details: outcome.details } : {}),
+  };
+}
+
+// The result of a delivery attempt of the job's iteration: its seconds from its start through its
+// settlement (endedAt), role only, every other measurement null.
+export function deliveryResult(step: DeliveryStep, iteration: number, outcome: DeliveryOutcome, times: { startedAt: string; endedAt: string }, attempt: string): DeliveryResult {
+  // No name or setting is measured: the scrub is never asked.
+  return delivered(step, iteration, outcome, metricsOf({ ...times, role: 'only' }, { freeText: (text) => text }), attempt);
+}
+
+// parseResult of a delivery attempt, the step one of allowed.
+function parseDelivery(value: unknown, allowed: readonly DeliveryStep[]): DeliveryResult | undefined {
+  if (!isObject(value) || value.schema_version !== RESULT_SCHEMA_VERSION || !(DELIVERY_STEPS as readonly unknown[]).includes(value.step) || !allowed.includes(value.step as DeliveryStep)
+    || typeof value.attempt !== 'string' || !ATTEMPT_ID.test(value.attempt)) {
+    return undefined;
+  }
+  const step = value.step as DeliveryStep;
+  const { iteration, status, details } = value;
+  if (!(RESULT_STATUSES as readonly unknown[]).includes(status) || safeLine(iteration) === null || !Array.isArray(value.findings) || value.findings.length > 0) {
+    return undefined;
+  }
+  // Only the seconds are measured, by the one role: no cost, tokens, model, effort or Codex part;
+  // no classic reason and no reuse.
+  const metrics = readMetrics(value.metrics, false);
+  const beyond = readBeyond(value, step, value.attempt);
+  if (metrics === undefined || metrics.cost_usd !== null || metrics.tokens !== null || metrics.model !== null || metrics.model_version !== null || metrics.effort !== null
+    || metrics.role !== 'only' || metrics.codex !== undefined) {
+    return undefined;
+  }
+  if (beyond === undefined || beyond.omissions.length > 0 || beyond.evidence.length > 0 || beyond.classic_reason !== null || beyond.reused_from !== null) {
+    return undefined;
+  }
+  // A pass has no reason; a fail or a needs_human one of the reasons its step gives for it.
+  const reasons: readonly unknown[] | undefined = status === 'fail' || status === 'needs_human' ? DELIVERY_OUTCOMES[step][status] : undefined;
+  if (status === 'pass' ? beyond.reason !== null : reasons === undefined || !reasons.includes(beyond.reason)) {
+    return undefined;
+  }
+  if (details !== undefined && !(details === HANDOVER_UNDONE && step === 'handover' && status === 'pass')) {
+    return undefined;
+  }
+  const outcome = { status: status as ResultStatus, reason: beyond.reason as DeliveryReason | null, ...(details !== undefined ? { details: HANDOVER_UNDONE } : {}) } satisfies DeliveryOutcome;
+  return delivered(step, iteration as number, outcome, metrics, value.attempt);
 }

@@ -19,6 +19,8 @@ import { removeWorktree } from '../worktree.js';
 import type { JobStorePort, LockPort, SettingsPort } from './ports.js';
 import type { MrContent } from './dto.js';
 import { cutOffError, mrFailure } from './errors.js';
+import { type DeliveryAttempt, handoverOutcome, openAttempt, settleDelivery } from './delivery-effects.js';
+import { HANDOVER_UNDONE } from '../review-results.js';
 
 // The states in which a job's sessions may run under Claude Code's sandbox, which binds the
 // workspace checkout's .git/config.lock into each sandboxed command: the Implementer's
@@ -136,6 +138,8 @@ export class HandoverPart {
       await this.#store.transition({ ...(await this.#endHandover(job)), worktree, prepared_commit: null, ...based }, 'needs_human', 'repair_handover', { code: 'ask_interrupted', message });
       return;
     }
+    // The repair is an attempt of its own; the cut-off one stays as it was, with no result.
+    const repair = openAttempt();
     const undone = await this.#locks.gitLocked(job.workspace, () => undoHandover(checkout, worktree, ticket, handover)).catch((error: unknown) => {
       console.error(error);
       return false;
@@ -145,6 +149,7 @@ export class HandoverPart {
       // core.commentChar go anyway (restoreConfig, as for every undo and exit).
       await this.#locks.gitLocked(job.workspace, () => restoreConfig(checkout, ticket, handover)).catch((error: unknown) => console.error(error));
     }
+    await settleDelivery(this.#store.jobs, job, 'handover', repair, undone ? { status: 'pass', reason: null, details: HANDOVER_UNDONE } : { status: 'fail', reason: 'handover failed' });
     const ended = await this.#endHandover(job);
     if (undone) {
       const skipped = { code: 'handover_interrupted', message: `${ticket}: sf serve restarted during the hand-over, which was undone; hand it over again when you are ready.` };
@@ -190,8 +195,25 @@ export class HandoverPart {
   // The hand-over of a prepared job to the workspace's checkout (src/handoff.ts), under the
   // workspace's Git lock: the record with step handing_over is written before the checkout changes.
   // ok: the job to move to handed_over (its worktree gone, or kept when it could not be removed);
-  // else the refusal and the job as written (without the record). Only under the lock.
-  async handOver(job: Job, workspace: Workspace, content: MrContent): Promise<{ ok: true; job: Job } | { ok: false; job: Job; error: { code: string; message: string } }> {
+  // else the refusal and the job as written (without the record). One hand-over attempt
+  // (src/execution/delivery-effects.ts): attempt, or one opened at entry; its outcome is recorded
+  // before it returns, whoever called it (the automatic hand-over at ready, sf handover, the retry
+  // after config_locked). Only under the lock.
+  async handOver(job: Job, workspace: Workspace, content: MrContent, attempt?: DeliveryAttempt): Promise<{ ok: true; job: Job } | { ok: false; job: Job; error: { code: string; message: string } }> {
+    const own = attempt ?? openAttempt();
+    let outcome: Awaited<ReturnType<HandoverPart['handOver']>>;
+    try {
+      outcome = await this.#handOver(job, workspace, content);
+    } catch (error) { // a write of the job that failed: recorded as failed, thrown as it was
+      await settleDelivery(this.#store.jobs, job, 'handover', own, handoverOutcome('handover_failed'));
+      throw error;
+    }
+    await settleDelivery(this.#store.jobs, job, 'handover', own, handoverOutcome(outcome.ok ? undefined : outcome.error.code));
+    return outcome;
+  }
+
+  // handOver's work, without its attempt.
+  async #handOver(job: Job, workspace: Workspace, content: MrContent): Promise<{ ok: true; job: Job } | { ok: false; job: Job; error: { code: string; message: string } }> {
     let current = job;
     const record = async (handover: Handover): Promise<void> => {
       current = { ...current, handover };

@@ -20,6 +20,14 @@ import { commitMessagePath } from '../src/handoff.js';
 import { COMMIT_TYPES, MANUAL_CLAIM, MR_REQUIRED_HEADINGS } from '../src/rules.js';
 import { enqueue, runnerLauncher } from '../src/runner.js';
 import { jobNotification } from '../src/notify.js';
+import { GUARD_MAX_MR_TURNS, type GuardTerm } from '../src/guard.js';
+import { MrTextStep, type MrTextStepPorts } from '../src/execution/mr-text-step.js';
+import type { Live } from '../src/execution/shared.js';
+import type { Workspace } from '../src/registry.js';
+import type { ImplementerSession } from '../src/session.js';
+import type { DeliveryResult } from '../src/review-results.js';
+import { loadHandbook } from '../src/server.js';
+import { fileURLToPath } from 'node:url';
 import { describeEvent } from '../src/watch.js';
 import { act, fakeActions, fetchRaw, openStream } from './support/dashboard-client.js';
 import { withDashboard } from './support/dashboard-state.js';
@@ -54,6 +62,15 @@ async function allText(dir: string): Promise<string> {
     }
   }
   return text;
+}
+
+// The delivery results of the job's directory (SF-378), oldest attempt first, as [step, iteration,
+// status, reason].
+async function deliveryRows(jobs: JobStore, ticket = 'T-1'): Promise<Array<[string, number, string, string | null]>> {
+  const dir = jobs.dir('app', ticket);
+  const names = (await readdir(dir)).filter((name) => /^(mr|job)\.result-.+\.json$/.test(name));
+  const results = await Promise.all(names.map(async (name) => JSON.parse(await readFile(join(dir, name), 'utf8')) as DeliveryResult));
+  return results.sort((a, b) => (a.attempt < b.attempt ? -1 : 1)).map((result) => [result.step, result.iteration, result.status, result.reason]);
 }
 
 // A pushed job written straight into the state directory, with its MR text, over a checkout whose
@@ -98,6 +115,10 @@ test('sf mr create from ready_for_human_review pushes, then opens the pull reque
     await waitFor(served, 'T-1', 'awaiting_review', 1);
     await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
     await waitFor(served, 'T-1', 'ready_for_human_review', 1);
+    // The draft and the commit each one passing result; nothing sent before the user's approval.
+    const results = new JobStore(env.state);
+    assert.deepEqual(await deliveryRows(results), [['mr_text', 1, 'pass', null], ['commit', 1, 'pass', null]]);
+    assert.equal(execFileSync('git', ['--git-dir', origin, 'branch', '--list', 'T-1-change-readme'], { encoding: 'utf8' }), '');
     // The origin is on GitHub now; the push still goes to the bare repository.
     git(repo, 'remote', 'set-url', 'origin', 'https://github.com/acme/app.git');
     git(repo, 'remote', 'set-url', '--push', 'origin', origin);
@@ -123,6 +144,8 @@ test('sf mr create from ready_for_human_review pushes, then opens the pull reque
     assert.equal(again.code, 0, again.stderr);
     assert.match(again.stdout, /^merge request: #1 already open, reused$/m);
     assert.equal(fake.mrs.length, 1);
+    // The combined create sent once; the reuse on the host alone sent nothing.
+    assert.deepEqual(await deliveryRows(results), [['mr_text', 1, 'pass', null], ['commit', 1, 'pass', null], ['push', 1, 'pass', null]]);
 
     fake.checkRuns.push({ status: 'completed', conclusion: 'success' }, { status: 'completed', conclusion: 'failure' });
     const status = await runCli(env, ['mr', 'status', 'app', 'T-1']);
@@ -447,7 +470,7 @@ interface MrWorld {
 
 // A job ready for review as Clean leaves it, without a session: its worktree on the branch with
 // one commit on origin/main whose message is the MR text, mr.md, and the job record.
-async function mrWorld(name: string, extra: Partial<Job> = {}): Promise<MrWorld> {
+async function mrWorld(name: string, extra: Partial<Job> = {}, forge: Partial<Config['forge']> = {}): Promise<MrWorld> {
   const env = await newEnv(name);
   // Git as the factory runs it in-process: the user's identity of the test's HOME.
   process.env.HOME = env.home;
@@ -468,7 +491,7 @@ async function mrWorld(name: string, extra: Partial<Job> = {}): Promise<MrWorld>
     sandbox: undefined, model: undefined, worktreeRoot: join(env.state, 'worktrees'), maxJobs: 3, sensitivePaths: [],
     review: false, reviewModel: undefined, reviewMaxTurns: 60, simplify: false, taskCheckMaxTurns: 30, taskCheckAuto: false, taskCheckParallel: 1, rulesMaxBytes: 49152,
     gate: { on: false, reason: 'SF_GATE=off' }, codexModel: undefined, gateMaxRounds: 3, gateMaxTokens: 5_000_000, gateTimeoutMs: 900_000, gateLevel: 'auto', gateFullPaths: [],
-    forge: { githubToken: undefined, githubApi: 'https://api.github.com', gitlabToken: undefined, gitlabUrl: undefined }, handoff: 'off', smokeProbeAllow: undefined,
+    forge: { githubToken: undefined, githubApi: 'https://api.github.com', gitlabToken: undefined, gitlabUrl: undefined, ...forge }, handoff: 'off', smokeProbeAllow: undefined,
   };
   const execution = new Execution(config, (workspace) => resolveWorkspace(workspace, env.config), () => {}, '', { launch: runnerLauncher(processEnv(env)) });
   const jobs = execution.jobs;
@@ -1059,4 +1082,211 @@ test('sf mr status by branch: a merge between the list and the status is recorde
     await stop(served);
     await fake.close();
   }
+});
+
+// ---------- SF-378: the delivery results of MR preparation and the push ----------
+
+// The MR text step in-process: a session that records what it is sent, the job's worktree as the
+// draft's place, the job store as the results' place.
+async function mrTextWorld(name: string): Promise<{ env: Env; jobs: JobStore; step: MrTextStep; live: Live; sent: string[]; job: Job; draft: (text: string | undefined) => Promise<void> }> {
+  const env = await newEnv(name);
+  const jobs = new JobStore(env.state);
+  const cwd = join(env.state, 'worktree');
+  await mkdir(join(cwd, '.software-factory'), { recursive: true });
+  const job: Job = {
+    workspace: 'app', ticket: 'T-1', branch: BRANCH, base: 'main', continues: null, builds_on: null, builds_on_commit: null, base_commit: 'b'.repeat(40), target_commit: 'a'.repeat(40), worktree: cwd,
+    prepared_commit: null, mr_attempts: 1, mr_conflict_turn: false, fixes: 0, gate_fixes: 0, gate_tokens: 0, state: 'preparing_mr', iteration: 1, session_id: null, mr: null,
+    created_at: '2026-11-04T10:00:00.000Z', updated_at: '2026-11-04T10:05:00.000Z',
+  };
+  await jobs.write(job);
+  const sent: string[] = [];
+  const session = { send: (prompt: string) => void sent.push(prompt), busy: false } as unknown as ImplementerSession;
+  const workspace = { name: 'app' } as Workspace;
+  const live: Live = { workspace, session, cwd };
+  // The prompts quote the Handbook's Git rules and MR template: the real one.
+  const handbook = (await loadHandbook(fileURLToPath(new URL('../../HANDBOOK.md', import.meta.url)))).text;
+  const ports = { store: { jobs }, sessions: { live: new Map([['app/T-1', live]]) }, settings: { handbook }, session: () => session } as unknown as MrTextStepPorts;
+  const draft = async (text: string | undefined): Promise<void> => {
+    const path = join(cwd, '.software-factory', 'T-1.mr.md');
+    await (text === undefined ? rm(path, { force: true }) : writeFile(path, text));
+  };
+  return { env, jobs, step: new MrTextStep(ports), live, sent, job, draft };
+}
+
+test('SF-378 the MR text step: each send one mr_text result, settled once before the resend or the commit: a valid draft passes, an invalid one fails, a guard hit fails and resends until the last turn refuses for the user; the user\'s saved text is chosen; a cancellation is a human stop once; a recreated job gets nothing and nothing is logged', async () => {
+  const { jobs, step, live, sent, job, draft } = await mrTextWorld('mr-text-step');
+  const turn = { targetRef: 'origin/main', targetCommit: 'a'.repeat(40), attempt: 1, previousError: undefined };
+  await step.launch(job, live.workspace, turn);
+  assert.deepEqual([sent.length, step.pending(job), live.mr], [1, true, { targetRef: 'origin/main' }]);
+  await draft(mrText(TITLE));
+  const valid = await step.validate(job, live, [], false);
+  assert.deepEqual([valid.kind, valid.kind === 'valid' && valid.text, valid.kind === 'valid' && valid.usersOwn, step.pending(job)], ['valid', mrText(TITLE), false, false]);
+  // No draft at all: invalid.
+  await step.launch(job, live.workspace, turn);
+  await draft(undefined);
+  const missing = await step.validate(job, live, [], false);
+  assert.deepEqual([missing.kind, missing.kind === 'invalid' && missing.code], ['invalid', 'mr_text_missing']);
+  assert.deepEqual(await deliveryRows(jobs), [['mr_text', 1, 'pass', null], ['mr_text', 1, 'fail', 'invalid draft']]);
+
+  // A guard term in the Implementer's own line: each turn fails and resends, the last refuses.
+  const terms: GuardTerm[] = [{ kind: 'name', text: 'Secretco', label: 'a workspace name', pattern: /Secretco/g }];
+  await step.launch(job, live.workspace, turn);
+  await draft(mrText(TITLE).replace('Changes the README.', 'Changes the README for Secretco.'));
+  for (let turns = 0; turns < GUARD_MAX_MR_TURNS; turns += 1) {
+    const before = sent.length;
+    // Each idle reads the job as the resend wrote it.
+    assert.equal((await step.validate((await jobs.read('app', 'T-1'))!, live, terms, false)).kind, 'rewrite');
+    assert.deepEqual([sent.length - before, step.pending(job), live.mr?.guardTurns], [1, true, turns + 1]);
+    assert.match(sent.at(-1)!, /The guard found text that must not be published/);
+  }
+  const refused = await step.validate((await jobs.read('app', 'T-1'))!, live, terms, false);
+  assert.deepEqual([refused.kind, step.pending(job)], ['refused', false]);
+  assert.equal((await jobs.read('app', 'T-1'))!.mr_attempts, 1 + GUARD_MAX_MR_TURNS);
+  const guarded = (await deliveryRows(jobs)).slice(2);
+  assert.deepEqual(guarded, [...Array.from({ length: GUARD_MAX_MR_TURNS }, () => ['mr_text', 1, 'fail', 'guard refused']), ['mr_text', 1, 'needs_human', 'guard refused']]);
+
+  // The user's saved text (mr.md differs from mr-factory.md) is the text to commit.
+  live.mr = { targetRef: 'origin/main' };
+  const usersText = mrText('feat(T-1): Change the README for readers');
+  await jobs.writeMrFactoryText('app', 'T-1', mrText(TITLE));
+  await jobs.writeMrText('app', 'T-1', usersText);
+  await step.launch(job, live.workspace, turn);
+  await draft(mrText(TITLE));
+  const edited = await step.validate(job, live, [], false);
+  assert.deepEqual([edited.kind, edited.kind === 'valid' && edited.usersOwn, edited.kind === 'valid' && edited.text], ['valid', true, usersText]);
+
+  // A cancellation (the session retires): one human stop, a second cancel adds nothing.
+  await step.launch(job, live.workspace, turn);
+  await step.cancel('app', 'T-1');
+  await step.cancel('app', 'T-1');
+  assert.deepEqual((await deliveryRows(jobs)).slice(-2), [['mr_text', 1, 'pass', null], ['mr_text', 1, 'needs_human', 'human stop']]);
+
+  // A job recreated (or moved to another iteration) since the send: nothing written, nothing logged.
+  const count = (await deliveryRows(jobs)).length;
+  const logged: unknown[] = [];
+  const error = console.error;
+  console.error = (...args: unknown[]) => void logged.push(args);
+  try {
+    await step.launch(job, live.workspace, turn);
+    await jobs.write({ ...job, created_at: '2026-11-05T10:00:00.000Z' });
+    assert.equal((await step.validate(job, live, [], false)).kind, 'valid');
+    await jobs.write({ ...job, iteration: 2 });
+    await step.launch(job, live.workspace, turn);
+    await step.cancel('app', 'T-1');
+  } finally {
+    console.error = error;
+  }
+  assert.deepEqual([(await deliveryRows(jobs)).length, logged], [count, []]);
+});
+
+test('SF-378 MR preparation e2e: a conflict at the commit is one needs_human result at its detection, whether the conflict turn then aborts (markers left) or continues (back to review); a first unreviewed change fails its commit and goes back to review; the next Clean passes; no push before approval', async () => {
+  const env = await newEnv('mr-delivery-conflict');
+  const repo = await newRepo(env, 'mr-delivery-conflict-repo', true);
+  const origin = join(temp, 'mr-delivery-conflict-repo-origin.git');
+  await putTask(env, repo, 'T-1', 'Change README');
+  await script(env, [
+    { write: { 'README.md': 'hello world\n' }, text: 'iteration 1' },
+    { write: { '.software-factory/T-1.mr.md': mrText(TITLE) }, text: 'MR text' },
+    // Conflict turn 1 changes nothing: the markers stay, the rebase is aborted.
+    { text: 'Could not resolve.' },
+    // The retry: the MR text is still in the worktree; conflict turn 2 resolves the file.
+    { text: 'MR text kept' },
+    { write: { 'README.md': 'hello world and upstream\n' }, text: '# Report: T-1, conflict resolution\n\n## Done\nREADME.md: kept both changes.' },
+    // The next Clean's MR text turn writes a file no reviewer saw; the one after commits it.
+    { write: { 'extra.txt': 'extra\n' }, text: 'MR text kept, with an extra file' },
+    { text: 'MR text kept' },
+  ]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'awaiting_review', 1);
+    // The target moves in the same line.
+    const upstream = join(temp, 'mr-delivery-conflict-upstream');
+    execFileSync('git', ['clone', '-q', origin, upstream]);
+    await writeFile(join(upstream, 'README.md'), 'hello upstream\n');
+    git(upstream, 'commit', '-q', '-am', 'upstream');
+    git(upstream, 'push', '-q', 'origin', 'main');
+    const jobs = new JobStore(env.state);
+
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
+    assert.equal((await waitFor(served, 'T-1', 'needs_human')).error.code, 'mr_conflict');
+    assert.deepEqual(await deliveryRows(jobs), [['mr_text', 1, 'pass', null], ['commit', 1, 'needs_human', 'rebase conflict']]);
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'awaiting_review', 2);
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'awaiting_review', 3);
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'ready_for_human_review', 3);
+    assert.deepEqual(await deliveryRows(jobs), [
+      ['mr_text', 1, 'pass', null], ['commit', 1, 'needs_human', 'rebase conflict'],
+      ['mr_text', 1, 'pass', null], ['commit', 1, 'needs_human', 'rebase conflict'],
+      ['mr_text', 2, 'pass', null], ['commit', 2, 'fail', 'unreviewed change'],
+      ['mr_text', 3, 'pass', null], ['commit', 3, 'pass', null],
+    ]);
+    assert.equal(execFileSync('git', ['--git-dir', origin, 'branch', '--list', BRANCH], { encoding: 'utf8' }), '');
+  } finally {
+    await stop(served);
+  }
+});
+
+test('SF-378 MR preparation e2e: a change with nothing to commit fails its commit (commit empty); an unreviewed change again after one that went back to review needs the user (unreviewed change)', async () => {
+  const env = await newEnv('mr-delivery-empty');
+  const repo = await newRepo(env, 'mr-delivery-empty-repo', true);
+  await putTask(env, repo, 'T-1', 'Change nothing');
+  await putTask(env, repo, 'T-2', 'Change README');
+  await script(env, [
+    // T-1: an iteration that changes nothing, then its MR text.
+    { text: 'iteration 1, no change' },
+    { write: { '.software-factory/T-1.mr.md': mrText(TITLE) }, text: 'MR text' },
+    // T-2: each MR text turn writes a file no reviewer saw.
+    { write: { 'README.md': 'hello world\n' }, text: 'iteration 1' },
+    { write: { '.software-factory/T-2.mr.md': mrText('feat(T-2): Change the README'), 'one.txt': 'one\n' }, text: 'MR text, with a file' },
+    { write: { 'two.txt': 'two\n' }, text: 'MR text, with another file' },
+  ]);
+  const served = await serve(env);
+  try {
+    const jobs = new JobStore(env.state);
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'awaiting_review', 1);
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
+    assert.equal((await waitFor(served, 'T-1', 'needs_human')).error.code, 'mr_empty');
+    assert.deepEqual(await deliveryRows(jobs, 'T-1'), [['mr_text', 1, 'pass', null], ['commit', 1, 'fail', 'commit empty']]);
+
+    await call(served, 'start', { workspace: 'app', ticket: 'T-2' });
+    await waitFor(served, 'T-2', 'awaiting_review', 1);
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-2' });
+    await waitFor(served, 'T-2', 'awaiting_review', 2);
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-2' });
+    assert.equal((await waitFor(served, 'T-2', 'needs_human')).error.code, 'unreviewed_change');
+    assert.deepEqual(await deliveryRows(jobs, 'T-2'), [
+      ['mr_text', 1, 'pass', null], ['commit', 1, 'fail', 'unreviewed change'],
+      ['mr_text', 2, 'pass', null], ['commit', 2, 'needs_human', 'unreviewed change'],
+    ]);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('SF-378 the push: the host failing after the send leaves the job pushed with a passing push result; a send the origin rejects records a failure', async () => {
+  const fake = await startFakeForge('github', 'acme/app');
+  try {
+    const world = await mrWorld('mr-delivery-host', {}, { githubToken: TOKEN, githubApi: fake.url });
+    git(world.repo, 'remote', 'set-url', 'origin', 'https://github.com/acme/app.git');
+    git(world.repo, 'remote', 'set-url', '--push', 'origin', world.origin);
+    fake.fail.push({ match: /^POST /, status: 500, body: { message: 'host down' } });
+    const outcome = await world.execution.createMergeRequest('app', 'T-1');
+    assert.equal(outcome.state, 'pushed');
+    assert.ok(outcome.error !== undefined && outcome.mr === undefined, JSON.stringify(outcome));
+    assert.equal(git(world.origin, 'rev-parse', BRANCH).trim(), world.prepared);
+    assert.deepEqual(await deliveryRows(world.jobs), [['push', 1, 'pass', null]]);
+  } finally {
+    await fake.close();
+  }
+  const rejected = await mrWorld('mr-delivery-rejected');
+  const hook = join(rejected.origin, 'hooks', 'pre-receive');
+  await writeFile(hook, '#!/bin/sh\nexit 1\n');
+  await chmod(hook, 0o755);
+  const failed = await rejected.execution.approve('app', 'T-1');
+  assert.deepEqual([failed.state, failed.error?.code], ['needs_human', 'mr_push_failed']);
+  assert.deepEqual(await deliveryRows(rejected.jobs), [['push', 1, 'fail', 'push failed']]);
 });

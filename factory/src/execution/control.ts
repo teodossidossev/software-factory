@@ -46,6 +46,7 @@ export interface ControlHandover {
 }
 
 export interface ControlMr {
+  cancelMrText(workspaceName: string, ticket: string): Promise<void>;
   checkPrepareMr(job: Job, accepted?: boolean): boolean;
   checkRetryMr(job: Job): void;
   checkMove(job: Job): void;
@@ -502,8 +503,10 @@ export class ControlPart {
   }
 
   // Stops the job's runner, which ends its session and cancels its review, whose outcome is then never applied.
+  // An MR text send not settled yet ends first, as a human stop. Only under the lock.
   async endSession(workspace: string, ticket: string): Promise<void> {
     const key = `${workspace}/${ticket}`;
+    await this.#peers.mr.cancelMrText(workspace, ticket).catch((error: unknown) => console.error(error));
     this.#cancelReview(key);
     const live = this.#sessions.live.get(key);
     this.#sessions.live.delete(key);
@@ -725,6 +728,15 @@ export class ControlPart {
       this.#cancelReview(key);
     }
     const lastReviews = this.#peers.reviews.stopLastReviews();
+    // The MR text sends not settled yet end as human stops, under the lock, before their sessions
+    // retire (an idle already queued on the lock settles its own first; each settles once).
+    await this.#locks.locked(async () => {
+      // Each live session's key is "<workspace>/<ticket>"; a workspace name has no "/".
+      for (const key of [...this.#sessions.live.keys()]) {
+        const slash = key.indexOf('/');
+        await this.#peers.mr.cancelMrText(key.slice(0, slash), key.slice(slash + 1)).catch((error: unknown) => console.error(error));
+      }
+    });
     const sessions = [...this.#sessions.live.values()].map((live) => live.session);
     this.#sessions.live.clear();
     await Promise.all(sessions.map((session) => session.close()));

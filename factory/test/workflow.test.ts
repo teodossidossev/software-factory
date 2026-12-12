@@ -169,9 +169,9 @@ test('classic: executors, actions with their settings by source name, commands, 
     handover: { executor: 'builtin', handler: 'handover', settings: { mode: 'handoff', default_mode: 'SF_HANDOFF' } },
   });
   assert.deepEqual(workflow.bindings.commands, { tests: { setting: 'test_command' }, e2e: { setting: 'e2e_command' } });
-  assert.deepEqual(workflow.limits, { iterations: null, cost_usd: null, codex_tokens: null });
+  assert.deepEqual({ iterations: workflow.limits.iterations, cost_usd: workflow.limits.cost_usd, codex_tokens: workflow.limits.codex_tokens }, { iterations: null, cost_usd: null, codex_tokens: null });
   assert.deepEqual(workflow.transitions, [
-    { id: 'review_fix', from: { node: 'review_round', status: 'findings' }, to: 'fix', cap: { setting: 'SF_MAX_ITERATIONS', counter: 'stalled_review_rounds' } },
+    { id: 'review_fix', from: { node: 'review_round', status: 'findings' }, to: 'fix', cap: { setting: 'SF_MAX_ITERATIONS' } },
     { id: 'simplify_failed', from: { node: 'simplify', status: 'fail' }, to: 'delivery' },
     { id: 'tests_fix', from: { node: 'tests', status: 'fail' }, to: 'fix', cap: TEST_FIX_ROUNDS },
     { id: 'e2e_fix', from: { node: 'e2e', status: 'fail' }, to: 'fix', cap: E2E_FIX_ROUNDS },
@@ -446,7 +446,7 @@ test('transitions: a jump between two branches of a parallel group is refused; b
     '{id: self, from: {node: b, status: findings}, to: b}',
     '{id: inner, from: {node: p, status: fail}, to: x}',
     '{id: out, from: {node: x, status: fail}, to: a, cap: 1}',
-    '{id: capped, from: {node: p, status: needs_human}, to: root, cap: {setting: SF_MAX_ITERATIONS, counter: stalled_review_rounds}}',
+    '{id: capped, from: {node: p, status: needs_human}, to: root, cap: {setting: SF_MAX_ITERATIONS}}',
   ]);
   assert.deepEqual(failureSync(() => buildWorkflow('mini', cycles)), [
     `mini.yaml:${at(cycles, '{id: back')}: transitions.1.cap: A backward or self transition requires a cap.`,

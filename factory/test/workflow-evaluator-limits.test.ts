@@ -1,0 +1,238 @@
+// The evaluator's limits (src/workflow-evaluator.ts) and the limits of a workflow file
+// (src/workflow-schema.ts, src/workflow-graph.ts): backward and self edges refused without a cap,
+// the capped self retry, edges sharing an endpoint counted apart, the uses at and below a cap,
+// unresolved cap settings, capped forward edges checked but not charged, the job-wide iteration cap across edges, both provider cost caps (at
+// the cap, disabled, incomplete and zero usage), the provider limit's wait, its exact reset, the
+// manual stop and the cost stop on wake; the classic template's limits and its separate Fix caps,
+// kept through an overlay, and the limits' field types.
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, realpath, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { E2E_FIX_ROUNDS } from '../src/e2e-command.js';
+import type { ResultFinding } from '../src/review-results.js';
+import { TEST_FIX_ROUNDS } from '../src/test-command.js';
+import { buildWorkflow, type EffectiveWorkflow, loadWorkflow, WorkflowError } from '../src/workflow.js';
+import { evaluateSequential, type UsageTotal, type WorkflowContext, type WorkflowPosition, type WorkflowResult } from '../src/workflow-evaluator.js';
+
+const BINDINGS = {
+  executors: { claude: { kind: 'agent', handler: 'claude' }, human: { kind: 'human', handler: 'human' } },
+  actions: { think: { executor: 'claude', handler: 'think' }, ask: { executor: 'human', handler: 'ask' } },
+};
+const NO_CAPS = { iterations: null, cost_usd: null, codex_tokens: null };
+
+function template(children: unknown[], transitions: unknown[], limits: Record<string, unknown> = NO_CAPS): string {
+  return JSON.stringify({ schema_version: 1, id: 'mini', facts: ['go'], bindings: BINDINGS, limits, flow: { id: 'root', kind: 'sequential', children }, transitions });
+}
+
+const mini = (children: unknown[], transitions: unknown[], limits: Record<string, unknown> = NO_CAPS): EffectiveWorkflow => buildWorkflow('mini', template(children, transitions, limits)).workflow;
+
+// The diagnostics of a template that does not validate, as field path and message.
+function problems(text: string): string[] {
+  try {
+    buildWorkflow('mini', text);
+  } catch (error) {
+    assert.ok(error instanceof WorkflowError);
+    return error.diagnostics.map((diagnostic) => `${diagnostic.path}: ${diagnostic.message}`);
+  }
+  assert.fail('the template validated');
+}
+
+const step = (id: string, extra: Record<string, unknown> = {}): Record<string, unknown> => ({ id, executor: 'claude', action: 'think', ...extra });
+const edge = (id: string, node: string, status: string, to: string, extra: Record<string, unknown> = {}): Record<string, unknown> => ({ id, from: { node, status }, to, ...extra });
+const at = (stepId: string, extra: Partial<WorkflowPosition> = {}): WorkflowPosition => ({ stepId, attempt: 'a1', iterations: 0, edgeUses: {}, ...extra });
+const blocker: ResultFinding = { severity: 'blocker', path: 'src/x.ts', line: 3, text: 'broken', source: 'codex' };
+const result = (stepId: string, status: WorkflowResult['status'], findings: ResultFinding[] = []): WorkflowResult => ({ stepId, attempt: 'a1', status, findings });
+const used = (total: number, complete = true): UsageTotal => ({ total, complete });
+const context = (extra: Partial<WorkflowContext> = {}): WorkflowContext => ({
+  facts: {}, results: {}, now: 0, edgeCapSettings: {}, usage: { claude_usd: used(0), codex_tokens: used(0) }, ...extra,
+});
+
+test('a backward or self edge without its own cap is a graph error; a capped self edge validates', () => {
+  assert.deepEqual(problems(template([step('a'), step('b')], [edge('back', 'b', 'fail', 'a'), edge('self', 'b', 'findings', 'b')])), [
+    'transitions.0.cap: A backward or self transition requires a cap.',
+    'transitions.1.cap: A backward or self transition requires a cap.',
+  ]);
+  // A cap names one of the two settings only, and carries no stalled-round counter.
+  assert.deepEqual(problems(template([step('a')], [edge('self', 'a', 'fail', 'a', { cap: { setting: 'SF_MAX_TURNS' } })])), ['transitions.0.cap: Expected number.']);
+  assert.deepEqual(problems(template([step('a')], [edge('self', 'a', 'fail', 'a', { cap: { setting: 'SF_MAX_ITERATIONS', counter: 'stalled_review_rounds' } })])), ['transitions.0.cap: Expected number.']);
+  const workflow = mini([step('a')], [edge('self', 'a', 'fail', 'a', { cap: 1 }), edge('gate', 'a', 'findings', 'a', { cap: { setting: 'SF_GATE_MAX_ROUNDS' } })]);
+  assert.deepEqual(workflow.transitions?.map((transition) => transition.cap), [1, { setting: 'SF_GATE_MAX_ROUNDS' }]);
+});
+
+test('a capped self edge retries the step, charging the iteration and its own edge once', () => {
+  const workflow = mini([step('a'), step('b')], [edge('again', 'a', 'fail', 'a', { cap: 2 })]);
+  assert.deepEqual(evaluateSequential(workflow, at('a', { iterations: 4, edgeUses: { 0: 1 } }), result('a', 'fail'), context()), {
+    source: at('a', { iterations: 4, edgeUses: { 0: 1 } }), findings: [], kind: 'retry', to: 'a', rule: { kind: 'edge', edgeId: 'again', edgeIndex: 0 }, iterationDelta: 1, incrementEdgeIndex: 0,
+  });
+  // A pass never takes a backward or self edge, even one declared for it.
+  const passing = mini([step('a'), step('b')], [edge('again', 'a', 'pass', 'a', { cap: 2 }), edge('back', 'b', 'pass', 'a', { cap: 2 })]);
+  assert.partialDeepStrictEqual(evaluateSequential(passing, at('a'), result('a', 'pass'), context()), { kind: 'advance', to: 'b', iterationDelta: 0 });
+  assert.partialDeepStrictEqual(evaluateSequential(passing, at('b'), result('b', 'pass'), context()), { kind: 'advance', to: null, iterationDelta: 0 });
+});
+
+test('the uses below the cap pass and the use at it stops; edges sharing an endpoint count apart (classic tests_fix and e2e_fix)', async () => {
+  const workflow = mini([step('a'), step('b')], [edge('back', 'b', 'findings', 'a', { cap: 2 })]);
+  const back = (uses: Partial<Record<number, number>>): unknown => evaluateSequential(workflow, at('b', { edgeUses: uses }), result('b', 'findings', [blocker]), context());
+  const accepted = (uses: Partial<Record<number, number>>): unknown => ({ source: at('b', { edgeUses: uses }), findings: [blocker], kind: 'back', to: 'a', rule: { kind: 'edge', edgeId: 'back', edgeIndex: 0 }, iterationDelta: 1, incrementEdgeIndex: 0 });
+  assert.deepEqual(back({}), accepted({}));
+  assert.deepEqual(back({ 0: 0 }), accepted({ 0: 0 }));
+  assert.deepEqual(back({ 0: 1 }), accepted({ 0: 1 }));
+  assert.deepEqual(back({ 0: 2 }), { source: at('b', { edgeUses: { 0: 2 } }), findings: [blocker], kind: 'needs_human', at: 'b', reason: { code: 'edge_cap', edgeId: 'back', edgeIndex: 0, cap: 2 }, iterationDelta: 0 });
+  assert.partialDeepStrictEqual(back({ 0: 3 }), { kind: 'needs_human', reason: { code: 'edge_cap' } });
+  // Another edge's count does not touch this one's.
+  assert.deepEqual(back({ 1: 9 }), accepted({ 1: 9 }));
+
+  const classic = (await loadWorkflow('demo', await realpath(await mkdtemp(join(tmpdir(), 'sf-limits-'))))).workflow;
+  const facts = { fix_due: true };
+  const uses = { 2: 2 };
+  assert.deepEqual(evaluateSequential(classic, at('tests', { edgeUses: uses }), result('tests', 'fail'), context({ facts })), {
+    source: at('tests', { edgeUses: uses }), findings: [], kind: 'needs_human', at: 'tests', reason: { code: 'edge_cap', edgeId: 'tests_fix', edgeIndex: 2, cap: 2 }, iterationDelta: 0,
+  });
+  assert.deepEqual(evaluateSequential(classic, at('e2e', { edgeUses: uses }), result('e2e', 'fail'), context({ facts })), {
+    source: at('e2e', { edgeUses: uses }), findings: [], kind: 'back', to: 'fix', rule: { kind: 'edge', edgeId: 'e2e_fix', edgeIndex: 3 }, iterationDelta: 1, incrementEdgeIndex: 3,
+  });
+  // The fix step skipped: the edge has no eligible destination, and the failure is unhandled.
+  assert.partialDeepStrictEqual(evaluateSequential(classic, at('e2e'), result('e2e', 'fail'), context({ facts: { fix_due: false } })), { kind: 'needs_human', reason: { code: 'unhandled_result' } });
+});
+
+test('a cap naming a setting reads the caller\'s resolved value; unresolved, zero, negative or fractional values stop before traversal', async () => {
+  const workflow = mini([step('a'), step('b')], [edge('back', 'b', 'fail', 'a', { cap: { setting: 'SF_GATE_MAX_ROUNDS' } })]);
+  const decide = (settings: WorkflowContext['edgeCapSettings'], uses = 0): unknown => evaluateSequential(workflow, at('b', { edgeUses: { 0: uses } }), result('b', 'fail'), context({ edgeCapSettings: settings }));
+  const unresolved = { kind: 'needs_human', at: 'b', reason: { code: 'unresolved_edge_cap', edgeId: 'back', edgeIndex: 0 }, iterationDelta: 0 };
+  assert.partialDeepStrictEqual(decide({}), unresolved);
+  assert.partialDeepStrictEqual(decide({ SF_MAX_ITERATIONS: 5 }), unresolved);
+  assert.partialDeepStrictEqual(decide({ SF_GATE_MAX_ROUNDS: 0 }), unresolved);
+  assert.partialDeepStrictEqual(decide({ SF_GATE_MAX_ROUNDS: -1 }), unresolved);
+  assert.partialDeepStrictEqual(decide({ SF_GATE_MAX_ROUNDS: 1.5 }), unresolved);
+  assert.partialDeepStrictEqual(decide(Object.create({ SF_GATE_MAX_ROUNDS: 5 }) as WorkflowContext['edgeCapSettings']), unresolved);
+  assert.partialDeepStrictEqual(decide({ SF_GATE_MAX_ROUNDS: 2 }, 1), { kind: 'back', to: 'a', iterationDelta: 1, incrementEdgeIndex: 0 });
+  assert.partialDeepStrictEqual(decide({ SF_GATE_MAX_ROUNDS: 2 }, 2), { kind: 'needs_human', reason: { code: 'edge_cap', cap: 2 } });
+  assert.partialDeepStrictEqual(decide({ SF_GATE_MAX_ROUNDS: Number.MAX_SAFE_INTEGER }, Number.MAX_SAFE_INTEGER - 1), { kind: 'back' });
+  // Classic's review_fix reads SF_MAX_ITERATIONS.
+  const classic = (await loadWorkflow('demo', await realpath(await mkdtemp(join(tmpdir(), 'sf-limits-'))))).workflow;
+  const round = (settings: WorkflowContext['edgeCapSettings']): unknown => evaluateSequential(classic, at('review_round', { edgeUses: { 0: 3 } }), result('review_round', 'findings', [blocker]), context({ facts: { fix_due: true }, edgeCapSettings: settings }));
+  assert.partialDeepStrictEqual(round({ SF_MAX_ITERATIONS: 3 }), { kind: 'needs_human', reason: { code: 'edge_cap', edgeId: 'review_fix', edgeIndex: 0, cap: 3 } });
+  assert.partialDeepStrictEqual(round({ SF_MAX_ITERATIONS: 4 }), { kind: 'back', to: 'fix', incrementEdgeIndex: 0 });
+  assert.partialDeepStrictEqual(round({ SF_GATE_MAX_ROUNDS: 4 }), { kind: 'needs_human', reason: { code: 'unresolved_edge_cap', edgeId: 'review_fix' } });
+});
+
+test('a selected capped forward edge checks its cap too: below it the edge advances uncharged; at it, or with its setting unresolved, it stops', () => {
+  const workflow = mini([step('a'), step('b'), step('c')], [edge('skip', 'a', 'pass', 'c', { cap: 2 }), edge('gated', 'b', 'fail', 'c', { cap: { setting: 'SF_GATE_MAX_ROUNDS' } })]);
+  const skip = (uses: Partial<Record<number, number>>): unknown => evaluateSequential(workflow, at('a', { edgeUses: uses, iterations: 7 }), result('a', 'pass'), context());
+  assert.deepEqual(skip({}), { source: at('a', { iterations: 7 }), findings: [], kind: 'advance', to: 'c', rule: { kind: 'edge', edgeId: 'skip', edgeIndex: 0 }, iterationDelta: 0 });
+  assert.deepEqual(skip({ 0: 1 }), { source: at('a', { edgeUses: { 0: 1 }, iterations: 7 }), findings: [], kind: 'advance', to: 'c', rule: { kind: 'edge', edgeId: 'skip', edgeIndex: 0 }, iterationDelta: 0 });
+  assert.deepEqual(skip({ 0: 2 }), { source: at('a', { edgeUses: { 0: 2 }, iterations: 7 }), findings: [], kind: 'needs_human', at: 'a', reason: { code: 'edge_cap', edgeId: 'skip', edgeIndex: 0, cap: 2 }, iterationDelta: 0 });
+  const gated = (settings: WorkflowContext['edgeCapSettings'], uses = 0): unknown => evaluateSequential(workflow, at('b', { edgeUses: { 1: uses } }), result('b', 'fail'), context({ edgeCapSettings: settings }));
+  assert.deepEqual(gated({}), { source: at('b', { edgeUses: { 1: 0 } }), findings: [], kind: 'needs_human', at: 'b', reason: { code: 'unresolved_edge_cap', edgeId: 'gated', edgeIndex: 1 }, iterationDelta: 0 });
+  assert.partialDeepStrictEqual(gated({ SF_GATE_MAX_ROUNDS: 0 }), { kind: 'needs_human', reason: { code: 'unresolved_edge_cap', edgeId: 'gated' } });
+  assert.partialDeepStrictEqual(gated({ SF_GATE_MAX_ROUNDS: 1 }, 1), { kind: 'needs_human', reason: { code: 'edge_cap', edgeId: 'gated', cap: 1 } });
+  const passed = evaluateSequential(workflow, at('b', { edgeUses: { 1: 0 } }), result('b', 'fail'), context({ edgeCapSettings: { SF_GATE_MAX_ROUNDS: 1 } }));
+  assert.deepEqual(passed, { source: at('b', { edgeUses: { 1: 0 } }), findings: [], kind: 'advance', to: 'c', rule: { kind: 'edge', edgeId: 'gated', edgeIndex: 1 }, iterationDelta: 0 });
+  assert.equal('incrementEdgeIndex' in passed, false);
+});
+
+test('the iteration cap counts the backward and self traversals of every edge together, and stops at equality', () => {
+  const workflow = mini([step('a'), step('b')], [edge('self_a', 'a', 'fail', 'a', { cap: 5 }), edge('back', 'b', 'fail', 'a', { cap: 5 })], { ...NO_CAPS, iterations: 2 });
+  assert.partialDeepStrictEqual(evaluateSequential(workflow, at('b', { iterations: 1, edgeUses: { 0: 1 } }), result('b', 'fail'), context()), { kind: 'back', iterationDelta: 1, incrementEdgeIndex: 1 });
+  assert.deepEqual(evaluateSequential(workflow, at('b', { iterations: 2, edgeUses: { 0: 2 } }), result('b', 'fail'), context()), {
+    source: at('b', { iterations: 2, edgeUses: { 0: 2 } }), findings: [], kind: 'needs_human', at: 'b', reason: { code: 'iteration_cap', edgeId: 'back', edgeIndex: 1, cap: 2 }, iterationDelta: 0,
+  });
+  assert.partialDeepStrictEqual(evaluateSequential(workflow, at('a', { iterations: 2, edgeUses: { 1: 2 } }), result('a', 'fail'), context()), { kind: 'needs_human', reason: { code: 'iteration_cap', edgeId: 'self_a' } });
+  // The edge's own cap is checked first.
+  assert.partialDeepStrictEqual(evaluateSequential(workflow, at('a', { iterations: 2, edgeUses: { 0: 5 } }), result('a', 'fail'), context()), { kind: 'needs_human', reason: { code: 'edge_cap', edgeId: 'self_a' } });
+  // Forward moves are not counted against it.
+  assert.partialDeepStrictEqual(evaluateSequential(workflow, at('a', { iterations: 9 }), result('a', 'pass'), context()), { kind: 'advance', to: 'b', iterationDelta: 0 });
+});
+
+test('cost caps: Claude USD and Codex tokens each stop at their cap before a dispatch, measured totals before incomplete ones; disabled caps read nothing', () => {
+  const children = [step('a'), step('b')];
+  const transitions = [edge('back', 'b', 'fail', 'a', { cap: 9 })];
+  const capped = mini(children, transitions, { iterations: null, cost_usd: 1.5, codex_tokens: 1000 });
+  const decide = (claude: UsageTotal, codex: UsageTotal, position = at('a'), current = result('a', 'pass')): unknown =>
+    evaluateSequential(capped, position, current, context({ usage: { claude_usd: claude, codex_tokens: codex } }));
+  const stop = (code: string, usage: string): unknown => ({ kind: 'needs_human', at: 'a', reason: { code, usage }, iterationDelta: 0 });
+  assert.partialDeepStrictEqual(decide(used(1.49), used(999)), { kind: 'advance', to: 'b' });
+  assert.partialDeepStrictEqual(decide(used(1.5), used(0)), stop('cost_cap', 'claude_usd'));
+  assert.partialDeepStrictEqual(decide(used(0), used(1000)), stop('cost_cap', 'codex_tokens'));
+  assert.partialDeepStrictEqual(decide(used(2), used(2000)), stop('cost_cap', 'claude_usd'));
+  assert.partialDeepStrictEqual(decide(used(0.1, false), used(1000)), stop('cost_cap', 'codex_tokens'));
+  assert.partialDeepStrictEqual(decide(used(0.1, false), used(10)), stop('usage_incomplete', 'claude_usd'));
+  assert.partialDeepStrictEqual(decide(used(0.1), used(10, false)), stop('usage_incomplete', 'codex_tokens'));
+  assert.partialDeepStrictEqual(decide(used(0), used(0)), { kind: 'advance', to: 'b' });
+  // Before an entry dispatch and a backward one, which is then not charged.
+  assert.partialDeepStrictEqual(evaluateSequential(capped, at('a', { attempt: null }), undefined, context({ usage: { claude_usd: used(1.5), codex_tokens: used(0) } })), stop('cost_cap', 'claude_usd'));
+  assert.deepEqual(decide(used(1.5), used(0), at('b'), result('b', 'fail')), { source: at('b'), findings: [], kind: 'needs_human', at: 'b', reason: { code: 'cost_cap', usage: 'claude_usd' }, iterationDelta: 0 });
+  // Completion dispatches nothing.
+  assert.partialDeepStrictEqual(decide(used(9), used(9000), at('b'), result('b', 'pass')), { kind: 'advance', to: null, rule: { kind: 'complete' } });
+  // One cap disabled: its usage is not read, incomplete or over.
+  const claudeOnly = mini(children, transitions, { iterations: null, cost_usd: 1.5, codex_tokens: null });
+  assert.partialDeepStrictEqual(evaluateSequential(claudeOnly, at('a'), result('a', 'pass'), context({ usage: { claude_usd: used(1), codex_tokens: used(1e12, false) } })), { kind: 'advance', to: 'b' });
+  const none = mini(children, transitions);
+  assert.partialDeepStrictEqual(evaluateSequential(none, at('a'), result('a', 'pass'), context({ usage: { claude_usd: used(1e9, false), codex_tokens: used(1e12, false) } })), { kind: 'advance', to: 'b' });
+});
+
+test('a provider-limited failure waits before the reset, ahead of any edge; at the exact reset auto retries the step uncharged, manual stops, and a cost cap stops on wake', () => {
+  const workflow = mini([step('a'), step('b')], [edge('again', 'a', 'fail', 'a', { cap: 3 }), edge('on', 'a', 'fail', 'b')], { iterations: null, cost_usd: 2, codex_tokens: null });
+  const resets = '2026-12-12T10:00:00.000Z';
+  const reset = Date.parse(resets);
+  const limit = (policy: 'auto' | 'manual'): WorkflowContext['providerLimit'] => ({ provider: 'claude', resets_at: resets, policy });
+  const decide = (now: number, policy: 'auto' | 'manual', claude = used(0)): unknown =>
+    evaluateSequential(workflow, at('a', { iterations: 1, edgeUses: { 0: 1 } }), result('a', 'fail', [blocker]), context({ now, providerLimit: limit(policy), usage: { claude_usd: claude, codex_tokens: used(0) } }));
+  const source = at('a', { iterations: 1, edgeUses: { 0: 1 } });
+  assert.deepEqual(decide(reset - 1, 'auto'), { source, findings: [blocker], kind: 'wait', providerLimit: limit('auto'), iterationDelta: 0 });
+  assert.deepEqual(decide(reset - 1, 'manual'), { source, findings: [blocker], kind: 'wait', providerLimit: limit('manual'), iterationDelta: 0 });
+  assert.deepEqual(decide(reset, 'auto'), { source, findings: [blocker], kind: 'retry', to: 'a', rule: { kind: 'provider_reset' }, iterationDelta: 0 });
+  assert.deepEqual(decide(reset + 60_000, 'auto'), { source, findings: [blocker], kind: 'retry', to: 'a', rule: { kind: 'provider_reset' }, iterationDelta: 0 });
+  assert.deepEqual(decide(reset, 'manual'), { source, findings: [blocker], kind: 'needs_human', at: 'a', reason: { code: 'manual_reset' }, iterationDelta: 0 });
+  assert.deepEqual(decide(reset, 'auto', used(2)), { source, findings: [blocker], kind: 'needs_human', at: 'a', reason: { code: 'cost_cap', usage: 'claude_usd' }, iterationDelta: 0 });
+  assert.deepEqual(decide(reset, 'auto', used(1, false)), { source, findings: [blocker], kind: 'needs_human', at: 'a', reason: { code: 'usage_incomplete', usage: 'claude_usd' }, iterationDelta: 0 });
+  // Only a failure is provider-limited; a pass beside a reported limit advances as usual.
+  assert.partialDeepStrictEqual(evaluateSequential(workflow, at('a'), result('a', 'pass'), context({ now: reset - 1, providerLimit: limit('auto') })), { kind: 'advance', to: 'b' });
+  assert.throws(() => evaluateSequential(workflow, at('a'), result('a', 'fail'), context({ providerLimit: { provider: 'codex', resets_at: 'soon', policy: 'auto' } })), /resets_at is not a valid time/);
+});
+
+test('classic: its limits are the classic defaults with the evaluator\'s caps off, its Fix edges capped apart, all kept through an overlay', async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'sf-limits-')));
+  const { workflow } = await loadWorkflow('demo', root);
+  assert.deepEqual(workflow.limits, {
+    iterations: null, cost_usd: null, codex_tokens: null,
+    stalled_review_rounds: 3, stalled_gate_rounds: 5,
+    implementer_max_turns: 150, implementer_turn_limit_continues: 1, review_max_turns: 60,
+    gate_token_budget: { tokens_per_block: 5_000_000, changed_lines_per_block: 2000 },
+  });
+  const caps = Object.fromEntries((workflow.transitions ?? []).map((transition) => [transition.id, transition.cap]));
+  assert.deepEqual(caps, { review_fix: { setting: 'SF_MAX_ITERATIONS' }, simplify_failed: undefined, tests_fix: TEST_FIX_ROUNDS, e2e_fix: E2E_FIX_ROUNDS });
+  assert.deepEqual([TEST_FIX_ROUNDS, E2E_FIX_ROUNDS], [2, 2]);
+  await mkdir(join(root, 'workflows'));
+  await writeFile(join(root, 'workflows', 'demo.yaml'), 'schema_version: 1\nextends: classic\nsteps:\n  simplify:\n    enabled: false\n');
+  const overlaid = (await loadWorkflow('demo', root)).workflow;
+  assert.deepEqual(overlaid.limits, workflow.limits);
+  assert.deepEqual(overlaid.transitions, workflow.transitions);
+});
+
+test('limits: the three caps required and null or positive, cost_usd any positive finite number, the policies optional positive integers, turn continues zero too, the gate budget strict', () => {
+  const children = [step('a')];
+  const limits = (value: Record<string, unknown>): string[] => problems(template(children, [], value));
+  const valid = (value: Record<string, unknown>): unknown => mini(children, [], value).limits;
+  assert.deepEqual(limits({ iterations: null, cost_usd: null }), ['limits.codex_tokens: Required field is missing.']);
+  assert.deepEqual(limits({}), ['limits.iterations: Required field is missing.', 'limits.cost_usd: Required field is missing.', 'limits.codex_tokens: Required field is missing.']);
+  assert.deepEqual(valid({ iterations: 1, cost_usd: 0.0001, codex_tokens: 1 }), { iterations: 1, cost_usd: 0.0001, codex_tokens: 1 });
+  assert.deepEqual(valid({ ...NO_CAPS, implementer_turn_limit_continues: 0 }), { ...NO_CAPS, implementer_turn_limit_continues: 0 });
+  assert.deepEqual(limits({ ...NO_CAPS, cost_usd: 0 }), ['limits.cost_usd: Must be greater than 0.']);
+  assert.deepEqual(limits({ ...NO_CAPS, codex_tokens: 1.5 }), ['limits.codex_tokens: Expected int.']);
+  assert.deepEqual(limits({ ...NO_CAPS, iterations: 0 }), ['limits.iterations: Must be greater than 0.']);
+  for (const field of ['stalled_review_rounds', 'stalled_gate_rounds', 'implementer_max_turns', 'review_max_turns']) {
+    assert.deepEqual(limits({ ...NO_CAPS, [field]: 0 }), [`limits.${field}: Must be greater than 0.`]);
+    assert.deepEqual(limits({ ...NO_CAPS, [field]: null }), [`limits.${field}: Expected number.`]);
+  }
+  assert.deepEqual(limits({ ...NO_CAPS, implementer_turn_limit_continues: -1 }), ['limits.implementer_turn_limit_continues: Must be at least 0.']);
+  assert.deepEqual(limits({ ...NO_CAPS, gate_token_budget: { tokens_per_block: 5 } }), ['limits.gate_token_budget.changed_lines_per_block: Required field is missing.']);
+  assert.deepEqual(limits({ ...NO_CAPS, gate_token_budget: { tokens_per_block: 5, changed_lines_per_block: 0, extra: 1 } }), ['limits.gate_token_budget.changed_lines_per_block: Must be greater than 0.', 'limits.gate_token_budget.extra: Unknown field.']);
+  assert.deepEqual(limits({ ...NO_CAPS, budget: 1 }), ['limits.budget: Unknown field.']);
+  // A result predicate's blocking_severity is blocker or major.
+  const predicate = (severity: string): string[] => problems(template(children, [edge('e', 'a', 'findings', 'a', { cap: 1, when: { result: 'a', status: 'findings', blocking_severity: severity } })]));
+  assert.deepEqual(predicate('nit'), ['transitions.0.when.blocking_severity: Expected "blocker" or "major".']);
+  assert.equal(mini(children, [edge('e', 'a', 'findings', 'a', { cap: 1, when: { result: 'a', status: 'findings', blocking_severity: 'major' } })]).transitions?.[0]?.when !== undefined, true);
+});

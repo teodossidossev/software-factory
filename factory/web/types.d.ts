@@ -344,6 +344,7 @@ interface MergeRequestStatus {
   reason?: string;
   checks?: string;
   merged_at?: string;
+  author_id?: string;
 }
 
 // A ticket's last Task check, api/tickets/<ws>/<ticket>/check: src/task-check.ts CheckView, its
@@ -1056,7 +1057,23 @@ interface GoalsWeek {
   findings_unknown: number;
   question_responses: GoalsWeekResponses;
   plan_approval_count: number;
+  human_mr_findings: GoalsHumanFindings;
+  recorded_linked_bugs: GoalsLinkedBugs;
   tickets: GoalsTicket[];
+}
+
+// A week's findings of human reviews and its linked bugs: src/goals-delivery.ts.
+interface GoalsHumanFindings {
+  findings: number;
+  covered: number;
+  pending: number;
+  gaps: number;
+}
+interface GoalsLinkedBugs {
+  known: number;
+  merge_time_known: number;
+  link_gaps: number;
+  maturity: 'mature' | 'immature' | 'unknown';
 }
 
 // A confirmed merge without a landing time: src/goals.ts GoalsTicketRef.

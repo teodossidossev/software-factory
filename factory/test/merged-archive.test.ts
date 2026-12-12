@@ -6,12 +6,16 @@
 // only on the host's word, after Merged — archive's first step; no ref is read and nothing fetched
 // for it; a job with continues is never looked up on the host. The pass never pulls, checks out or
 // writes in the user's checkout (a git first on PATH records every command), and sends the host
-// only GET requests (a fake GitHub on loopback).
+// only GET requests (a fake GitHub on loopback). The MR findings record of each archived run: staged
+// by the pass's automatic discovery, Merged — archive, a Reset after sf mr merge, and Start and
+// Restart over a finished job; the drain the pass starts completes it, and the Archive and the
+// next passes complete while its reads stall.
 import assert from 'node:assert/strict';
-import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import type { Job } from '../src/jobs.js';
+import type { EventRecord, Job } from '../src/jobs.js';
+import { type FindingsRecord, readFindings } from '../src/mr-findings.js';
 import { startFakeForge } from './support/fake-forge.js';
 import { git, putTask } from './support/harness.js';
 import {
@@ -93,13 +97,20 @@ test('merged pass with the Git host: a recorded merged merge request archives wi
     const four = pushedBranch(w, 'T-4-four', 'four.txt');
     // None of them is on main: no ancestor of origin/main tells (T-3's squash merge left none).
     const squash = 'f'.repeat(40);
-    const opened = (number: number, branch: string) => ({ number, branch, base: 'main', title: `PR ${number}`, body: '', state: 'open' as const, draft: false, mergeable: true, mergeableState: 'clean', detailed: 'mergeable', merge_commit: null });
+    const opened = (number: number, branch: string) => ({ number, branch, base: 'main', title: `PR ${number}`, body: '', state: 'open' as const, draft: false, mergeable: true, mergeableState: 'clean', detailed: 'mergeable', merge_commit: null, author_id: 5 });
     fake.mrs.push(
       { ...opened(1, 'T-2-two'), state: 'merged', merge_commit: 'a'.repeat(40) },
       { ...opened(2, 'T-3-three'), state: 'merged', merge_commit: squash },
       // T-4-four's pull request of an older job of the same name, merged before T-4's job was created.
       { ...opened(3, 'T-4-four'), state: 'merged', merge_commit: 'b'.repeat(40), merged_at: '2026-11-01T10:00:00Z' },
+      // T-1's recorded one, read only by the findings drain after the Archive.
+      { ...opened(7, 'elsewhere'), state: 'merged', merge_commit: 'e'.repeat(40), merged_at: '2026-11-04T12:00:00Z' },
     );
+    for (const number of [1, 2, 7]) {
+      for (const path of [`/repos/acme/app/pulls/${number}/comments`, `/repos/acme/app/issues/${number}/comments`, `/repos/acme/app/pulls/${number}/reviews`]) {
+        fake.lists[path] = [];
+      }
+    }
     await w.jobs.write(pushedJob('T-1', 'T-1-one', one, mr(7, 'merged', 'e'.repeat(40), '2026-11-04T12:00:00Z')));
     await w.jobs.write(pushedJob('T-2', 'T-2-two', two, mr(1, 'open')));
     await w.jobs.write(pushedJob('T-3', 'T-3-three', three));
@@ -114,9 +125,11 @@ test('merged pass with the Git host: a recorded merged merge request archives wi
     assert.equal((await w.jobs.read('app', 'T-4'))?.state, 'pushed');
     // The auto-archived job counts as merged for the ticket that lands after it (its merged_on_target).
     assert.deepEqual(await states(), ['T-3 merged', 'T-4 pushed']);
-    // GET only; T-1's recorded merge was not asked again.
+    // GET only; T-1's recorded merge was not asked again: the one status read of #7 is the findings
+    // drain's, which completes every record once.
+    await w.execution.drainFindings();
     assert.deepEqual([...new Set(fake.requests.map((r) => r.method))], ['GET']);
-    assert.ok(fake.requests.every((r) => !r.path.startsWith('/repos/acme/app/pulls/7')), JSON.stringify(fake.requests.map((r) => r.path)));
+    assert.equal(fake.requests.filter((r) => r.path === '/repos/acme/app/pulls/7').length, 1, JSON.stringify(fake.requests.map((r) => r.path)));
     assert.ok(fake.requests.some((r) => r.path === '/repos/acme/app/pulls/1'));
     // The branches stay on origin.
     assert.equal(git(w.repo, 'rev-parse', 'refs/remotes/origin/T-3-three').trim(), three);
@@ -133,9 +146,16 @@ test('merged pass and the host merge time: a stored time needs no read, a missin
     const tips = Object.fromEntries(['T-1', 'T-2', 'T-3', 'T-4', 'T-5', 'T-6', 'T-7', 'T-8'].map((ticket, index) => [ticket, pushedBranch(w, `${ticket}-b`, `${index}.txt`)]));
     const pull = (number: number, branch: string, state: 'open' | 'merged', merged_at?: string) => ({
       number, branch, base: 'main', title: `PR ${number}`, body: '', state, draft: false, mergeable: true, mergeableState: 'clean', detailed: 'mergeable',
-      merge_commit: state === 'merged' ? 'a'.repeat(40) : null, ...(merged_at !== undefined ? { merged_at } : {}),
+      merge_commit: state === 'merged' ? 'a'.repeat(40) : null, ...(merged_at !== undefined ? { merged_at } : {}), author_id: 5,
     });
+    // The findings drain reads each archived merge request once, after the Archive (T-1's #7 too).
+    for (const number of [1, 2, 3, 4, 7]) {
+      for (const path of [`/repos/acme/app/pulls/${number}/comments`, `/repos/acme/app/issues/${number}/comments`, `/repos/acme/app/pulls/${number}/reviews`]) {
+        fake.lists[path] = [];
+      }
+    }
     fake.mrs.push(
+      pull(7, 'elsewhere', 'merged', '2026-11-04T10:00:00Z'),
       pull(1, 'T-2-b', 'merged', '2026-11-04T13:00:00.000+01:00'),
       pull(2, 'T-3-b', 'merged', '2026-11-04T14:00:00Z'),
       pull(3, 'T-4-b', 'merged', '2026-11-04T15:00:00-05:00'),
@@ -162,12 +182,15 @@ test('merged pass and the host merge time: a stored time needs no read, a missin
     let archived: Job[] = [];
     const lines = await logged(async () => {
       archived = await w.execution.archiveMergedJobs();
+      await w.execution.drainFindings();
     });
     assert.deepEqual(archived.map((job) => job.ticket), ['T-1', 'T-2', 'T-3', 'T-4', 'T-5', 'T-8']);
     assert.equal(lines.length, 1, lines.join('\n'));
     assert.match(lines[0]!, /^app: the pass of merged jobs could not read GitHub: .*500/);
+    // The pass's reads, then one status read each of the drain (T-8's mark names no merge request:
+    // its record is a gap, never read).
     const reads = (number: number): number => fake.requests.filter((r) => r.path === `/repos/acme/app/pulls/${number}`).length;
-    assert.deepEqual([7, 1, 2, 3, 6, 8].map(reads), [0, 1, 1, 1, 0, 0]);
+    assert.deepEqual([7, 1, 2, 3, 6, 8].map(reads), [1, 2, 2, 2, 0, 0]);
     assert.deepEqual([...new Set(fake.requests.map((r) => r.method))], ['GET']);
 
     const raw = async (ticket: string): Promise<{ job: Job; marks: Array<Record<string, unknown>> }> => {
@@ -452,4 +475,124 @@ test('Archive of a Done job: with an active Task file the Task file goes to the 
   assert.equal((await w.jobs.read('app', 'T-4'))?.state, 'needs_human');
   assert.deepEqual((await readdir(join(w.repo, '.software-factory', 'archive'))).sort(), ['T-1.md', 'T-3.md']);
   assert.equal(git(w.repo, 'for-each-ref', '--format=%(refname) %(objectname)'), before);
+});
+
+// The MR findings record of the ticket's archived job directories, oldest first.
+async function findingsOf(w: World, ticket: string): Promise<Array<FindingsRecord | 'invalid' | undefined>> {
+  const root = join(w.env.state, 'jobs', 'app');
+  const names = (await readdir(root)).filter((name) => name.startsWith(`${ticket}.`)).sort();
+  return Promise.all(names.map((name) => readFindings(join(root, name))));
+}
+
+// A merge_request event of a merge sf mr merge recorded, at ts.
+const mergedMark = (number: number, ts: string, mergedAt?: string): EventRecord => ({
+  ts, iteration: 1, type: 'merge_request', action: 'merged', host: 'github', number, url: `https://github.com/acme/app/pull/${number}`, mr_state: 'merged', ...(mergedAt !== undefined ? { merged_at: mergedAt } : {}),
+}) as EventRecord;
+
+const merging = (number: number, branch: string, mergedAt: string) => ({
+  number, branch, base: 'main', title: `PR ${number}`, body: '', state: 'merged' as const, draft: false, mergeable: false, mergeableState: 'clean', detailed: 'not_open', merge_commit: 'a'.repeat(40), merged_at: mergedAt, author_id: 5,
+});
+
+test('MR findings: the pass discovers a merge and stages its record, the drain completes it after the pass; Merged — archive and a Reset after sf mr merge stage the first landing; a mark without a merge request is a gap', TIMEOUT, async () => {
+  const fake = await startFakeForge('github', 'acme/app');
+  try {
+    const w = await world('findings-pass', fakeGithub(fake.url));
+    await githubOrigin(w);
+    const one = pushedBranch(w, 'T-1-one', 'one.txt');
+    fake.mrs.push(merging(1, 'T-1-one', '2026-11-04T12:00:00Z'));
+    const user = (id: number): Record<string, unknown> => ({ id, login: `u${id}`, type: 'User' });
+    fake.lists['/repos/acme/app/pulls/1/comments'] = [{ id: 1, pull_request_review_id: null, user: user(9), created_at: '2026-11-04T11:00:00Z', body: 'Rename it.' }, { id: 2, pull_request_review_id: null, user: user(9), created_at: '2026-11-04T12:00:00Z', body: 'Late.' }];
+    fake.lists['/repos/acme/app/issues/1/comments'] = [{ id: 3, user: user(5), created_at: '2026-11-04T11:30:00Z', body: 'My own.' }];
+    fake.lists['/repos/acme/app/pulls/1/reviews'] = [];
+    await w.jobs.write(pushedJob('T-1', 'T-1-one', one, mr(1, 'open')));
+    assert.deepEqual((await w.execution.archiveMergedJobs()).map((job) => job.ticket), ['T-1']);
+    await w.execution.drainFindings();
+    const [found] = await findingsOf(w, 'T-1');
+    assert.deepEqual(found, {
+      version: 1, created_at: '2026-11-04T10:00:00.000Z', mr_key: 'github:github.com/acme/app#1', observed_at: (found as FindingsRecord).observed_at, cutoff: '2026-11-04T12:00:00Z',
+      attempts: 1, attempted_at: (found as FindingsRecord).attempted_at, status: 'complete', roots: [{ id: 'diff-1', created_at: '2026-11-04T11:00:00Z' }],
+    });
+
+    // Merged — archive after sf mr merge: the merge request's mark is the first landing.
+    const two = pushedBranch(w, 'T-2-two', 'two.txt');
+    await w.jobs.write(pushedJob('T-2', 'T-2-two', two, mr(2, 'merged', 'a'.repeat(40), '2026-11-04T13:00:00Z')));
+    await w.jobs.appendEvent('app', 'T-2', mergedMark(2, '2026-11-04T13:00:05.000Z', '2026-11-04T13:00:00Z'));
+    await w.execution.markMerged('app', 'T-2');
+    assert.deepEqual(await findingsOf(w, 'T-2'), [{
+      version: 1, created_at: '2026-11-04T10:00:00.000Z', mr_key: 'github:github.com/acme/app#2', observed_at: '2026-11-04T13:00:05.000Z', cutoff: '2026-11-04T13:00:00Z',
+      attempts: 0, attempted_at: null, status: 'pending', roots: [],
+    }]);
+    // Merged — archive without a merge request: its mark names none, a gap.
+    const three = pushedBranch(w, 'T-3-three', 'three.txt');
+    await w.jobs.write(pushedJob('T-3', 'T-3-three', three));
+    await w.execution.markMerged('app', 'T-3');
+    const [gap] = await findingsOf(w, 'T-3');
+    assert.deepEqual([(gap as FindingsRecord).status, (gap as FindingsRecord).mr_key, (gap as FindingsRecord).attempts], ['gap', null, 0]);
+    // sf mr merge, then Reset: the merge's mark, without the host's time: the observed one.
+    const four = pushedBranch(w, 'T-4-four', 'four.txt');
+    await w.jobs.write(pushedJob('T-4', 'T-4-four', four, mr(4, 'merged', 'a'.repeat(40))));
+    await w.jobs.appendEvent('app', 'T-4', mergedMark(4, '2026-11-04T14:00:00.000Z'));
+    await w.execution.reset('app', 'T-4');
+    const [reset] = await findingsOf(w, 'T-4');
+    assert.deepEqual([(reset as FindingsRecord).status, (reset as FindingsRecord).mr_key, (reset as FindingsRecord).cutoff], ['pending', 'github:github.com/acme/app#4', '2026-11-04T14:00:00.000Z']);
+    // Only GET requests, none for T-2, T-3 and T-4 (Merged — archive and Reset start no drain).
+    assert.deepEqual([...new Set(fake.requests.map((r) => r.method))], ['GET']);
+    assert.ok(fake.requests.every((r) => !/\/pulls\/[24]\b/.test(r.path)), JSON.stringify(fake.requests.map((r) => r.path)));
+  } finally {
+    await fake.close();
+  }
+});
+
+test('MR findings: the Archive and the next passes complete while the drain\'s reads stall; the stalled drain is the only one; it completes once released', TIMEOUT, async () => {
+  const fake = await startFakeForge('github', 'acme/app');
+  try {
+    const w = await world('findings-stall', fakeGithub(fake.url));
+    await githubOrigin(w);
+    const one = pushedBranch(w, 'T-1-one', 'one.txt');
+    const two = pushedBranch(w, 'T-2-two', 'two.txt');
+    fake.mrs.push(merging(1, 'T-1-one', '2026-11-04T12:00:00Z'));
+    for (const path of ['/repos/acme/app/pulls/1/comments', '/repos/acme/app/issues/1/comments', '/repos/acme/app/pulls/1/reviews']) {
+      fake.lists[path] = [];
+    }
+    // A recorded merge with its time: the pass asks nothing; the drain's status read stalls.
+    await w.jobs.write(pushedJob('T-1', 'T-1-one', one, mr(1, 'merged', 'a'.repeat(40), '2026-11-04T12:00:00Z')));
+    const release = fake.stall(/^GET \/repos\/acme\/app\/pulls\/1$/);
+    assert.deepEqual((await w.execution.archiveMergedJobs()).map((job) => job.ticket), ['T-1']);
+    assert.equal(await w.jobs.read('app', 'T-1'), undefined);
+    // The next pass archives another job while the drain still waits; it starts no second drain.
+    await w.jobs.write(pushedJob('T-2', 'T-2-two', two, mr(2, 'merged', 'a'.repeat(40), '2026-11-04T13:00:00Z')));
+    assert.deepEqual((await w.execution.archiveMergedJobs()).map((job) => job.ticket), ['T-2']);
+    assert.equal(fake.requests.filter((r) => r.path === '/repos/acme/app/pulls/1').length, 1);
+    const [pending] = await findingsOf(w, 'T-1');
+    assert.deepEqual([(pending as FindingsRecord).status, (pending as FindingsRecord).attempts], ['pending', 1]);
+    release();
+    await w.execution.drainFindings();
+    assert.equal(((await findingsOf(w, 'T-1'))[0] as FindingsRecord).status, 'complete');
+  } finally {
+    await fake.close();
+  }
+});
+
+test('MR findings: Start over a finished job and Restart archive it with its record staged', TIMEOUT, async () => {
+  const w = await world('findings-start');
+  const origin = git(w.repo, 'remote', 'get-url', 'origin').trim();
+  const commit = pushedBranch(w, 'T-5-five', 'five.txt');
+  await putTask(w.env, w.repo, 'T-5', 'Five');
+  await putTask(w.env, w.repo, 'T-6', 'Six');
+  await w.jobs.write(pushedJob('T-5', 'T-5-five', commit, mr(5, 'merged', 'a'.repeat(40), '2026-11-04T15:00:00Z')));
+  await w.jobs.appendEvent('app', 'T-5', mergedMark(5, '2026-11-04T15:00:01.000Z', '2026-11-04T15:00:00Z'));
+  await w.jobs.write({ ...pushedJob('T-6', 'T-6-six', commit), state: 'failed', prepared_commit: null });
+  await w.jobs.appendEvent('app', 'T-6', mergedMark(6, '2026-11-04T16:00:00.000Z'));
+  // Origin is out of reach: each new job fails its fetch, after the old one was archived.
+  await rename(origin, `${origin}.away`);
+  try {
+    await assert.rejects(w.execution.start('app', 'T-5', { queued: true }), { code: 'fetch_failed' });
+    await w.execution.restart('app', 'T-6').catch(() => undefined);
+  } finally {
+    await rename(`${origin}.away`, origin);
+  }
+  const [started] = await findingsOf(w, 'T-5');
+  assert.deepEqual([(started as FindingsRecord).status, (started as FindingsRecord).mr_key, (started as FindingsRecord).cutoff], ['pending', 'github:github.com/acme/app#5', '2026-11-04T15:00:00Z']);
+  const [restarted] = await findingsOf(w, 'T-6');
+  assert.deepEqual([(restarted as FindingsRecord).status, (restarted as FindingsRecord).mr_key, (restarted as FindingsRecord).observed_at], ['pending', 'github:github.com/acme/app#6', '2026-11-04T16:00:00.000Z']);
 });

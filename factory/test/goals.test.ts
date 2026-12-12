@@ -10,14 +10,19 @@
 // and USD (a classic copy's USD for a unique match, none for an ambiguous one, a measured zero), the user's actions (Say and Settle from user_action events, a legacy
 // job's decisions and ledger settlements, a legacy job's counts partial and so a job's with an
 // action not recorded or a malformed event-log line, Accepts once, quick fixes), confirmed merges without a landing time,
-// unreadable records and the workspace filter; and the user_action events themselves: their helper
-// (its gap file) and the runner's Say, Resume with a message and Settle.
+// unreadable records and the workspace filter; the findings of human MR reviews and the linked bugs
+// per week (first-run attribution and ties, workspace isolation, roots once per merge request,
+// every missing or invalid record, malformed link files, the window's ends, late links, maturity,
+// the scan limit); and the user_action events themselves: their helper (its gap file) and the
+// runner's Say, Resume with a message and Settle.
 import assert from 'node:assert/strict';
 import { appendFile, mkdir, readFile, rename, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { mock, test } from 'node:test';
 import { acceptsOf, claudeTokensOf, Goals, type GoalsPayload, type GoalsTicket, mondayOf, userActionsOf } from '../src/goals.js';
 import { type EventRecord, type GateTokens, type Job, JobStore } from '../src/jobs.js';
+import { firstLanding, readLandings } from '../src/landings.js';
+import { FINDINGS_FILE, type FindingsRecord, writeFindings } from '../src/mr-findings.js';
 import type { LedgerEntry } from '../src/ledger.js';
 import type { ReviewResult, ResultStep } from '../src/review-results.js';
 import { writeResult } from '../src/review-result-store.js';
@@ -826,4 +831,165 @@ test('the runner records a Resume with a message as a Say, and none for a Resume
   } finally {
     await stop(served);
   }
+});
+
+// A landing mark of merge request number, with the host's merge time when given.
+const landed = (number: number, mergedAt?: string): Record<string, unknown> => ({ ...merged, number, url: `https://github.com/acme/app/pull/${number}`, ...(mergedAt !== undefined ? { merged_at: mergedAt } : {}) });
+const mrKey = (number: number): string => `github:github.com/acme/app#${number}`;
+// A findings record of a run (its created_at) and landing (its time).
+const snapshot = (createdAt: string, landedAt: string, number: number, status: FindingsRecord['status'], roots: string[] = []): FindingsRecord => ({
+  version: 1, created_at: createdAt, mr_key: mrKey(number), observed_at: landedAt, cutoff: landedAt, attempts: status === 'pending' ? 0 : 1, attempted_at: null, status,
+  roots: roots.map((id) => ({ id, created_at: landedAt })),
+});
+// The bug links of a ticket, as sf bug link writes them (or any text).
+async function bugLinks(state: string, workspace: string, ticket: string, content: unknown): Promise<void> {
+  await mkdir(join(state, 'tickets', workspace, ticket), { recursive: true });
+  await writeFile(join(state, 'tickets', workspace, ticket, 'bug-links.json'), typeof content === 'string' ? content : JSON.stringify(content));
+}
+const bug = (id: string, reportedAt: string, createdAt: string, landedAt: string): Record<string, unknown> => ({ bug_id: id, reported_at: reportedAt, selector: 'T', created_at: createdAt, landed_at: landedAt, mr_key: null });
+
+test('findings of human MR reviews and linked bugs per week: complete records covered with each merge request\'s root once, pending and every kind of gap; links in (merged_at, merged_at + 720 h], malformed files as gaps; mature, immature and unknown weeks; the first run\'s landing only; the workspace filter', async () => {
+  const env = await newEnv('goals-delivery');
+  const jobs = new JobStore(env.state);
+  // One run of a Task: its directory, created_at, landing mark (at ts) and optional record.
+  const land = async (workspace: string, name: string, createdAt: string, ts: string, mark: Record<string, unknown>, record?: FindingsRecord | string): Promise<void> => {
+    const ticket = name.split('.')[0]!;
+    await makeJob(jobs, workspace, name, job(workspace, ticket, { created_at: createdAt }));
+    await event(jobs, workspace, name, ts, mark);
+    if (typeof record === 'string') {
+      await writeFile(join(jobs.root, workspace, name, FINDINGS_FILE), record);
+    } else if (record !== undefined) {
+      await writeFindings(join(jobs.root, workspace, name), record);
+    }
+  };
+  const created = on('2026-10-05', '09:00');
+  const at = on('2026-10-06', '10:00');
+  const mergedAt = '2026-10-06T07:00:00Z';
+  // The week of 2026-10-05: M-1 to M-3 covered (M-1 and M-2 of the same merge request, one root
+  // shared), M-4 archived without a record, M-5 with a malformed one, M-6 with another run's, M-7
+  // a gap, M-8 with one of the same run and time but another merge request's; every merge time
+  // known and every window over: mature.
+  await land('app', 'M-1.20261006T100000Z', created, at, landed(1, mergedAt), snapshot(created, at, 1, 'complete', ['diff-1', 'review-2']));
+  await land('app', 'M-2.20261006T100000Z', created, at, landed(1, mergedAt), snapshot(created, at, 1, 'complete', ['review-2', 'conversation-3']));
+  await land('app', 'M-3.20261006T100000Z', created, at, landed(2, mergedAt), snapshot(created, at, 2, 'complete', ['diff-1']));
+  await land('app', 'M-4.20261006T100000Z', created, at, landed(3, mergedAt));
+  await land('app', 'M-5.20261006T100000Z', created, at, landed(4, mergedAt), '{"version":1');
+  await land('app', 'M-6.20261006T100000Z', created, at, landed(5, mergedAt), snapshot(on('2026-10-04'), at, 5, 'complete', ['diff-9']));
+  await land('app', 'M-7.20261006T100000Z', created, at, landed(6, mergedAt), snapshot(created, at, 6, 'gap'));
+  await land('app', 'M-8.20261006T100000Z', created, at, landed(8, mergedAt), snapshot(created, at, 9, 'complete', ['diff-88']));
+  const window = Date.parse(mergedAt) + 720 * 3600 * 1000;
+  await bugLinks(env.state, 'app', 'M-1', {
+    version: 1, links: [
+      bug('jira:1', mergedAt, created, at), bug('jira:2', '2026-10-06T07:00:00.001Z', created, at), bug('jira:3', new Date(window).toISOString(), created, at),
+      bug('jira:4', new Date(window + 1).toISOString(), created, at), bug('jira:5', '2026-10-07T00:00:00Z', on('2026-10-01'), at),
+    ],
+  });
+  // An entry linked late (written long after the report) counts by its report time.
+  await bugLinks(env.state, 'app', 'M-2', { version: 1, links: [bug('github:7', '2026-10-20T00:00:00+02:00', created, at)] });
+
+  // The week of 2026-10-12: F-1 first landed in its older run (its record counts, not the newer
+  // run's); F-2's two runs landed at the same time (the newer run's record counts); U-1's merge
+  // time is unknown: the week's maturity is unknown.
+  await land('app', 'F-1.20261013T060000Z', on('2026-10-12', '09:00'), on('2026-10-13', '08:00'), landed(10, '2026-10-13T05:00:00Z'), snapshot(on('2026-10-12', '09:00'), on('2026-10-13', '08:00'), 10, 'complete', ['diff-1']));
+  await land('app', 'F-1.20261015T060000Z', on('2026-10-14', '09:00'), on('2026-10-15', '08:00'), landed(11, '2026-10-15T05:00:00Z'), snapshot(on('2026-10-14', '09:00'), on('2026-10-15', '08:00'), 11, 'complete', ['diff-2', 'diff-3']));
+  await land('app', 'F-2.20261013T070000Z', on('2026-10-12', '08:00'), on('2026-10-13', '09:00'), landed(12, '2026-10-13T05:00:00Z'), snapshot(on('2026-10-12', '08:00'), on('2026-10-13', '09:00'), 12, 'complete', ['diff-1']));
+  await land('app', 'F-2.20261013T070001Z', on('2026-10-12', '09:30'), on('2026-10-13', '09:00'), landed(13, '2026-10-13T05:00:00Z'), snapshot(on('2026-10-12', '09:30'), on('2026-10-13', '09:00'), 13, 'complete', ['diff-4', 'diff-5']));
+  await land('app', 'U-1.20261014T100000Z', on('2026-10-13'), on('2026-10-14'), onTarget);
+
+  // The week of 2026-11-02: P-1 landed but not archived yet, no record: pending; P-2 pending; P-3
+  // covered with no root, its links file malformed; a window still open: immature.
+  await land('app', 'P-1', on('2026-11-02'), on('2026-11-03'), landed(20, '2026-11-03T08:00:00Z'));
+  await land('app', 'P-2', on('2026-11-02'), on('2026-11-03'), landed(21), snapshot(on('2026-11-02'), on('2026-11-03'), 21, 'pending'));
+  await land('app', 'P-3', on('2026-11-02'), on('2026-11-03'), landed(22, '2026-11-03T08:00:00Z'), snapshot(on('2026-11-02'), on('2026-11-03'), 22, 'complete'));
+  await bugLinks(env.state, 'app', 'P-3', '{"version":1,"links":[{"bug_id":"BAD"}]}');
+
+  // Another workspace's Task of the same name, its own record and links.
+  await land('web', 'M-1.20261006T100000Z', created, at, landed(1, mergedAt), snapshot(created, at, 1, 'complete', ['diff-1', 'diff-8']));
+  await bugLinks(env.state, 'web', 'M-1', { version: 1, links: [bug('jira:1', '2026-10-07T00:00:00Z', created, at)] });
+
+  const payload = await new Goals(env.state, jobs, { now: () => NOW }).compute({ workspace: 'app' });
+  const weekOf = (day: string): GoalsPayload['weeks'][number] => payload.weeks.find((entry) => entry.week === day)!;
+  assert.deepEqual([weekOf('2026-10-05').human_mr_findings, weekOf('2026-10-05').recorded_linked_bugs], [
+    { findings: 4, covered: 3, pending: 0, gaps: 5 }, { known: 3, merge_time_known: 8, link_gaps: 0, maturity: 'mature' },
+  ]);
+  assert.deepEqual([weekOf('2026-10-12').human_mr_findings, weekOf('2026-10-12').recorded_linked_bugs], [
+    { findings: 3, covered: 2, pending: 0, gaps: 1 }, { known: 0, merge_time_known: 2, link_gaps: 0, maturity: 'unknown' },
+  ]);
+  assert.deepEqual([weekOf('2026-11-02').human_mr_findings, weekOf('2026-11-02').recorded_linked_bugs], [
+    { findings: 0, covered: 1, pending: 2, gaps: 0 }, { known: 0, merge_time_known: 2, link_gaps: 1, maturity: 'immature' },
+  ]);
+  // A week without Tasks.
+  assert.deepEqual([weekOf('2026-10-19').human_mr_findings, weekOf('2026-10-19').recorded_linked_bugs], [
+    { findings: 0, covered: 0, pending: 0, gaps: 0 }, { known: 0, merge_time_known: 0, link_gaps: 0, maturity: 'unknown' },
+  ]);
+  const web = await new Goals(env.state, jobs, { now: () => NOW }).compute({ workspace: 'web' });
+  assert.deepEqual([web.weeks.at(-1)!.human_mr_findings, web.weeks.at(-1)!.recorded_linked_bugs], [
+    { findings: 2, covered: 1, pending: 0, gaps: 0 }, { known: 1, merge_time_known: 1, link_gaps: 0, maturity: 'mature' },
+  ]);
+  // Records and links add counts only: no root id, bug id or merge request in the payload.
+  assert.doesNotMatch(JSON.stringify(payload), /diff-1|jira:|github:github\.com/);
+});
+
+test('a links file with an entry whose selector or key is malformed is a link gap, its entries no bugs; the same entry well formed counts', async () => {
+  const env = await newEnv('goals-link-shapes');
+  const jobs = new JobStore(env.state);
+  await makeJob(jobs, 'app', 'L-1', job('app', 'L-1', { created_at: on('2026-10-05') }));
+  await event(jobs, 'app', 'L-1', on('2026-10-06'), landed(1, '2026-10-06T07:00:00Z'));
+  const good = bug('jira:1', '2026-10-07T00:00:00Z', on('2026-10-05'), on('2026-10-06'));
+  const linked = async (entry: Record<string, unknown>): Promise<GoalsPayload['weeks'][number]['recorded_linked_bugs']> => {
+    await bugLinks(env.state, 'app', 'L-1', { version: 1, links: [good, entry] });
+    const payload = await new Goals(env.state, jobs, { now: () => NOW }).compute({ workspace: 'app' });
+    return payload.weeks.find((week) => week.week === '2026-10-05')!.recorded_linked_bugs;
+  };
+  const second = { ...good, bug_id: 'jira:2' };
+  assert.deepEqual(await linked({ ...second, selector: 'not a valid selector!' }), { known: 0, merge_time_known: 1, link_gaps: 1, maturity: 'mature' });
+  assert.deepEqual(await linked({ ...second, mr_key: 'invalid' }), { known: 0, merge_time_known: 1, link_gaps: 1, maturity: 'mature' });
+  assert.deepEqual(await linked({ ...second, selector: 'https://github.com/acme/app/pull/1', mr_key: null }), { known: 0, merge_time_known: 1, link_gaps: 1, maturity: 'mature' });
+  assert.deepEqual(await linked({ ...second, mr_key: mrKey(1) }), { known: 2, merge_time_known: 1, link_gaps: 0, maturity: 'mature' });
+});
+
+test('a landing mark written with spaces in its JSON is a landing for Goals and for readLandings alike', async () => {
+  const env = await newEnv('goals-spaced-landing');
+  const jobs = new JobStore(env.state);
+  await makeJob(jobs, 'app', 'W-1', job('app', 'W-1', { created_at: on('2026-11-02') }));
+  const mark = { ts: on('2026-11-03'), iteration: 1, ...landed(30, '2026-11-03T08:00:00Z') };
+  await appendFile(jobs.eventsPath('app', 'W-1'), `${JSON.stringify(mark, null, 1).replace(/\n/g, '')}\n`);
+  const read = await readLandings(jobs.eventsPath('app', 'W-1'));
+  assert.deepEqual([read.status, read.landings.map((landing) => [landing.ts, landing.merged_at, landing.mr?.number])], ['read', [[on('2026-11-03'), '2026-11-03T08:00:00Z', 30]]]);
+  const payload = await new Goals(env.state, jobs, { now: () => NOW }).compute({ workspace: 'app' });
+  const week = payload.weeks.find((entry) => entry.week === '2026-11-02')!;
+  assert.deepEqual([week.completed, week.human_mr_findings.pending, week.recorded_linked_bugs.merge_time_known], [1, 1, 1]);
+});
+
+test('firstLanding: the earliest mark by time; on a tie the newer run, then the first directory name, then the first mark of the log', () => {
+  const mark = (ts: string, number: number) => ({ ts, how: 'merge_request' as const, merged_at: null, mr: { host: 'github' as const, number, url: `https://x/${number}` } });
+  const runs = [
+    { created_at: on('2026-11-01'), dir: 'T-1.b', landings: [mark(on('2026-11-03'), 1)] },
+    { created_at: on('2026-11-02'), dir: 'T-1.c', landings: [mark(on('2026-11-03'), 2), mark(on('2026-11-03'), 3)] },
+    { created_at: on('2026-11-02'), dir: 'T-1.a', landings: [mark(on('2026-11-04'), 4)] },
+  ];
+  assert.equal(firstLanding(runs)!.landing.mr!.number, 2);
+  assert.equal(firstLanding([{ ...runs[1]!, dir: 'T-1.d' }, { ...runs[1]!, dir: 'T-1.c', landings: [mark(on('2026-11-03'), 5)] }])!.landing.mr!.number, 5);
+  assert.equal(firstLanding([runs[2]!, { ...runs[0]!, landings: [mark(on('2026-11-02'), 6)] }])!.landing.mr!.number, 6);
+  assert.equal(firstLanding([{ ...runs[0]!, landings: [] }]), undefined);
+});
+
+test('linked bugs never move to a later run: with the first run beyond the scan, the later run\'s landing counts only its own links; a later window end makes the week immature at generated_at', async () => {
+  const env = await newEnv('goals-delivery-scan');
+  const jobs = new JobStore(env.state);
+  await makeJob(jobs, 'app', 'S-1.20261002T100000Z', job('app', 'S-1', { created_at: on('2026-10-01') }));
+  await event(jobs, 'app', 'S-1.20261002T100000Z', on('2026-10-02'), landed(1, '2026-10-02T08:00:00Z'));
+  await makeJob(jobs, 'app', 'S-1.20261104T100000Z', job('app', 'S-1', { created_at: on('2026-11-03') }));
+  await event(jobs, 'app', 'S-1.20261104T100000Z', on('2026-11-04'), landed(2, '2026-11-04T08:00:00Z'));
+  await bugLinks(env.state, 'app', 'S-1', {
+    version: 1, links: [bug('jira:1', '2026-11-05T00:00:00Z', on('2026-10-01'), on('2026-10-02')), bug('jira:2', '2026-11-06T00:00:00Z', on('2026-11-03'), on('2026-11-04'))],
+  });
+  // Only the newest run is scanned: its landing is the Task's first in the scan.
+  const scanned = await new Goals(env.state, jobs, { now: () => NOW, maxJobs: 1 }).compute({ workspace: null });
+  assert.equal(scanned.notes.truncated, 1);
+  const week = scanned.weeks.find((entry) => entry.week === '2026-11-02')!;
+  assert.deepEqual(week.recorded_linked_bugs, { known: 1, merge_time_known: 1, link_gaps: 0, maturity: 'immature' });
+  // Both scanned: the first run's landing, its own link; its window is over.
+  const full = await new Goals(env.state, jobs, { now: () => new Date('2026-12-10T00:00:00Z') }).compute({ workspace: null });
+  assert.deepEqual(full.weeks.find((entry) => entry.week === '2026-09-28')!.recorded_linked_bugs, { known: 0, merge_time_known: 1, link_gaps: 0, maturity: 'mature' });
 });

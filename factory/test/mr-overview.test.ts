@@ -5,7 +5,7 @@
 // bot rule; mergeRequestOverview's two reads of a fake forge.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { MergeRequestStatus } from '../src/forge.js';
+import type { Forge, MergeRequestStatus } from '../src/forge.js';
 import type { ReviewComment, ReviewThread } from '../src/forge-comments.js';
 import { isBotAuthor, isBotComment, mergeRequestOverview, overviewOf, parseSonar, sonarOf } from '../src/mr-overview.js';
 
@@ -124,10 +124,10 @@ test('mergeRequestOverview: the status and the threads of the number, read from 
       asked.push(`status ${number}`);
       return status({ number, behind: 0, pipeline: { state: 'passed' as const, text: 'success', url: 'https://git.example/p/1' } });
     },
-    threads: async (number: number) => {
+    threads: (async (number: number) => {
       asked.push(`threads ${number}`);
       return [thread('s', [comment(NEW_FORMAT, '2026-11-09T10:00:00Z')]), thread('h', [comment('Rename it.', '2026-11-09T10:05:00Z', false, 'alice')])];
-    },
+    }) as Forge['threads'],
   };
   assert.deepEqual(await mergeRequestOverview(forge, 7), {
     number: 7, ready: true, reasons: [], behind: 0, pipeline: { state: 'passed', text: 'success', url: 'https://git.example/p/1' },

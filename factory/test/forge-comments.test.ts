@@ -2,7 +2,10 @@
 // fake GitLab of test/support/fake-forge.ts: the open merge requests of both hosts, newest first and
 // at most 50; GitLab's discussions (system notes left out, diff and general notes, resolved, two
 // pages); GitHub's review comments grouped by in_reply_to_id, conversation comments and review
-// bodies as threads of their own; GET only; a missing token; the token only to its own host.
+// bodies as threads of their own; GET only; a missing token; the token only to its own host. The
+// snapshot read of both hosts' root comments: roots, replies, orphans and loops, pending reviews and
+// drafts, approval bodies, bots, pagination and malformed pages; the status's author id; one signal
+// ending a stalled request and a stalled body.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { FactoryError } from '../src/errors.js';
@@ -309,6 +312,239 @@ test('the reads: a missing token is the forge\'s refusal with nothing sent; the 
     github.fail.push({ match: /^GET /, status: 302, body: {} });
     assert.equal((await refusal(hub.threads(1))).code, 'mr_host_error');
   } finally {
+    await github.close();
+    await gitlab.close();
+  }
+});
+
+// A GitHub user and a GitLab author as the hosts send them.
+const ghUser = (id: number, login = `dev${id}`, type = 'User'): Record<string, unknown> => ({ id, login, type });
+const glAuthor = (id: number, username = `dev${id}`, extra: Record<string, unknown> = {}): Record<string, unknown> => ({ id, username, ...extra });
+
+test('snapshot on GitHub: diff roots (replies followed over pages), conversation comments and submitted review bodies, an approval\'s body too; pending reviews with their inline comments, approvals alone and replies left out; bots flagged; text-free; the default threads unchanged', async () => {
+  const github = await startFakeForge('github', 'acme/app');
+  try {
+    const diff = '/repos/acme/app/pulls/4/comments';
+    github.lists[diff] = [
+      { id: 1, pull_request_review_id: 902, user: ghUser(11, 'alice'), created_at: minute(1), body: 'Rename it.', path: 'a.ts', line: 3 },
+      { id: 2, in_reply_to_id: 1, user: ghUser(12), created_at: minute(2), body: 'Done.' },
+      { id: 3, in_reply_to_id: 2, user: ghUser(11, 'alice'), created_at: minute(3), body: 'Thanks.' },
+      { id: 4, pull_request_review_id: 900, user: ghUser(13), created_at: minute(4), body: 'Pending inline.' },
+      // A comment of no review (null): published.
+      { id: 5, pull_request_review_id: null, user: ghUser(14, 'sonar-ci[bot]', 'Bot'), created_at: minute(5), body: 'Quality gate.' },
+      { id: 6, pull_request_review_id: 901, user: ghUser(15), created_at: minute(6), body: 'Submitted inline.' },
+      // 100 more replies: the list goes on to a second page.
+      ...Array.from({ length: 100 }, (_, i): unknown => ({ id: 1000 + i, in_reply_to_id: 1, user: ghUser(16), created_at: minute(7), body: `Reply ${i}` })),
+      { id: 7, pull_request_review_id: '903', user: ghUser(17), created_at: minute(8), body: 'On page two.' },
+    ];
+    github.lists['/repos/acme/app/issues/4/comments'] = [
+      { id: 20, user: ghUser(21, 'carol'), created_at: minute(9), body: 'Why?' },
+      { id: 21, user: ghUser(22, 'renovate', 'Bot'), created_at: minute(10), body: 'Bump.' },
+    ];
+    github.lists['/repos/acme/app/pulls/4/reviews'] = [
+      { id: 30, state: 'APPROVED', user: ghUser(31), submitted_at: minute(11), body: 'LGTM, one nit.' },
+      { id: 31, state: 'APPROVED', user: ghUser(32), submitted_at: minute(12), body: '' },
+      { id: 900, state: 'PENDING', user: ghUser(13), body: 'A draft.' },
+      { id: 901, state: 'COMMENTED', user: ghUser(15), submitted_at: minute(13), body: null },
+      { id: 32, state: 'CHANGES_REQUESTED', user: ghUser(33), submitted_at: minute(14), body: 'Please split.' },
+      { id: 902, state: 'COMMENTED', user: ghUser(11, 'alice'), submitted_at: minute(1), body: '' },
+      { id: 903, state: 'COMMENTED', user: ghUser(17), submitted_at: minute(8), body: '' },
+    ];
+    const forge = forgeFor('git@github.com:acme/app.git', forgeSettings({ SF_GITHUB_TOKEN: GH_TOKEN, SF_GITHUB_API: github.url }));
+    const roots = await forge.threads(4, { snapshot: true });
+    assert.deepEqual(roots.sort((a, b) => a.id.localeCompare(b.id)), [
+      { id: 'conversation-20', author_id: '21', created_at: minute(9), bot: false },
+      { id: 'conversation-21', author_id: '22', created_at: minute(10), bot: true },
+      { id: 'diff-1', author_id: '11', created_at: minute(1), bot: false },
+      { id: 'diff-5', author_id: '14', created_at: minute(5), bot: true },
+      { id: 'diff-6', author_id: '15', created_at: minute(6), bot: false },
+      { id: 'diff-7', author_id: '17', created_at: minute(8), bot: false },
+      { id: 'review-30', author_id: '31', created_at: minute(11), bot: false },
+      { id: 'review-32', author_id: '33', created_at: minute(14), bot: false },
+    ]);
+    assert.doesNotMatch(JSON.stringify(roots), /Rename|alice|carol|LGTM|split/);
+    assert.ok(github.requests.some((request) => request.path === `${diff}?per_page=100&page=2`));
+    assert.ok(github.requests.every((request) => request.method === 'GET'));
+    // The default read still gives the review threads with their comments.
+    const threads = await forge.threads(4);
+    assert.equal(threads.find((thread) => thread.id === 'comment-1')!.comments.length, 103);
+    assert.equal(threads.find((thread) => thread.id === 'comment-1')!.comments[0]!.body, 'Rename it.');
+  } finally {
+    await github.close();
+  }
+});
+
+test('snapshot on GitHub refuses an orphan reply, a reply loop, a malformed page, a root without its author\'s id or a type GitHub names, and a review of a state GitHub does not name: mr_host_error', async () => {
+  const github = await startFakeForge('github', 'acme/app');
+  try {
+    const forge = forgeFor('git@github.com:acme/app.git', forgeSettings({ SF_GITHUB_TOKEN: GH_TOKEN, SF_GITHUB_API: github.url }));
+    const lists = (diff: unknown[], issues: unknown[] = [], reviews: unknown[] = []): void => {
+      github.lists['/repos/acme/app/pulls/4/comments'] = diff;
+      github.lists['/repos/acme/app/issues/4/comments'] = issues;
+      github.lists['/repos/acme/app/pulls/4/reviews'] = reviews;
+    };
+    const read = (): Promise<unknown> => forge.threads(4, { snapshot: true });
+    lists([{ id: 2, in_reply_to_id: 999, user: ghUser(1), created_at: minute(1), body: 'x' }]);
+    assert.deepEqual(await refusal(read()), { code: 'mr_host_error', message: 'GitHub answered the comments of pull request #4 with a reply to a comment it does not list.' });
+    lists([{ id: 2, in_reply_to_id: 3, user: ghUser(1), created_at: minute(1), body: 'x' }, { id: 3, in_reply_to_id: 2, user: ghUser(1), created_at: minute(1), body: 'y' }]);
+    assert.deepEqual(await refusal(read()), { code: 'mr_host_error', message: 'GitHub answered the comments of pull request #4 with replies that answer each other in a loop.' });
+    lists([]);
+    github.fail.push({ match: /^GET \/repos\/acme\/app\/issues\/4\/comments$/, status: 200, body: { message: 'not a list' } });
+    assert.deepEqual(await refusal(read()), { code: 'mr_host_error', message: 'GitHub answered a page that is not a list of entries when asked to read the comments of pull request #4.' });
+    github.fail.push({ match: /^GET \/repos\/acme\/app\/pulls\/4\/reviews$/, status: 200, body: [{ id: 1, state: 'COMMENTED', user: ghUser(1), submitted_at: minute(1), body: 'x' }, 'text'] });
+    assert.equal((await refusal(read())).code, 'mr_host_error');
+    for (const user of [{ login: 'a', type: 'User' }, { id: 1, type: 'User' }, null]) {
+      lists([], [{ id: 5, user, created_at: minute(1), body: 'x' }]);
+      assert.deepEqual(await refusal(read()), { code: 'mr_host_error', message: 'GitHub answered the comments of pull request #4 without the id, author, time or body of a comment.' }, JSON.stringify(user));
+    }
+    // An account type missing, malformed or not one GitHub names: whether a bot wrote it cannot be
+    // told, on a conversation comment, a diff root and a review body alike.
+    const untold = { code: 'mr_host_error', message: 'GitHub answered the comments of pull request #4 with a comment whose author it does not tell a bot or not.' };
+    for (const type of [undefined, null, '', 'bot', 'Robot', 'user', 1, true, {}, ['Bot']]) {
+      const user = { id: 1, login: 'a', ...(type === undefined ? {} : { type }) };
+      lists([], [{ id: 5, user, created_at: minute(1), body: 'x' }]);
+      assert.deepEqual(await refusal(read()), untold, `conversation ${JSON.stringify(type)}`);
+      lists([{ id: 2, pull_request_review_id: null, user, created_at: minute(1), body: 'x' }]);
+      assert.deepEqual(await refusal(read()), untold, `diff ${JSON.stringify(type)}`);
+      lists([], [], [{ id: 6, state: 'COMMENTED', user, submitted_at: minute(1), body: 'x' }]);
+      assert.deepEqual(await refusal(read()), untold, `review ${JSON.stringify(type)}`);
+    }
+    // Each account type GitHub names: Bot is a bot, User, Organization and Mannequin are not.
+    lists([], ['User', 'Organization', 'Mannequin', 'Bot'].map((type, i) => ({ id: 5 + i, user: ghUser(1 + i, `acct${i}`, type), created_at: minute(1), body: 'x' })));
+    assert.deepEqual((await read() as Array<{ bot: boolean }>).map((root) => root.bot), [false, false, false, true]);
+    lists([], [], [{ id: 5, user: ghUser(1), body: 'x' }]);
+    assert.deepEqual(await refusal(read()), { code: 'mr_host_error', message: 'GitHub answered the comments of pull request #4 with a review without its id or state.' });
+    lists([], [], [{ id: 5, state: null, user: ghUser(1), body: 'x' }]);
+    assert.deepEqual(await refusal(read()), { code: 'mr_host_error', message: 'GitHub answered the comments of pull request #4 with a review without its id or state.' });
+    // A review state that is neither PENDING nor a submitted one's: whether it was published cannot
+    // be told, so its body and its inline comments are not counted, and the read fails.
+    for (const state of ['', 'pending', 'SUBMITTED', 'DRAFT', 1, true, {}, ['APPROVED']]) {
+      lists([{ id: 2, pull_request_review_id: 7, user: ghUser(1), created_at: minute(1), body: 'x' }], [], [{ id: 7, state, user: ghUser(1), submitted_at: minute(1), body: '' }]);
+      assert.deepEqual(await refusal(read()), { code: 'mr_host_error', message: 'GitHub answered the comments of pull request #4 with a review of a state it does not name.' }, JSON.stringify(state));
+    }
+    // Each submitted state GitHub names counts its body; a dismissed review was submitted too.
+    lists([], [], ['APPROVED', 'CHANGES_REQUESTED', 'COMMENTED', 'DISMISSED'].map((state, i) => ({ id: 60 + i, state, user: ghUser(1), submitted_at: minute(1 + i), body: 'x' })));
+    assert.deepEqual((await read() as Array<{ id: string }>).map((root) => root.id), ['review-60', 'review-61', 'review-62', 'review-63']);
+    // A diff root whose review cannot be told published or pending: a missing or malformed review
+    // id, or one of a review the list does not hold (a pending review's comment would count).
+    const reviewed = [{ id: 40, state: 'COMMENTED', user: ghUser(1), submitted_at: minute(1), body: '' }];
+    for (const review of [undefined, '', true, {}, [40]]) {
+      lists([{ id: 2, ...(review === undefined ? {} : { pull_request_review_id: review }), user: ghUser(1), created_at: minute(1), body: 'x' }], [], reviewed);
+      assert.deepEqual(await refusal(read()), { code: 'mr_host_error', message: 'GitHub answered the comments of pull request #4 with a review comment without its review id.' }, JSON.stringify(review));
+    }
+    lists([{ id: 2, pull_request_review_id: 41, user: ghUser(1), created_at: minute(1), body: 'x' }], [], reviewed);
+    assert.deepEqual(await refusal(read()), { code: 'mr_host_error', message: 'GitHub answered the comments of pull request #4 with a review comment of a review it does not list.' });
+    // A reply is no root: its review is not looked at.
+    lists([{ id: 2, pull_request_review_id: 40, user: ghUser(1), created_at: minute(1), body: 'x' }, { id: 3, in_reply_to_id: 2, user: ghUser(2), created_at: minute(2), body: 'y' }], [], reviewed);
+    assert.deepEqual(await read(), [{ id: 'diff-2', author_id: '1', created_at: minute(1), bot: false }]);
+    lists([], [{ id: 5, user: ghUser(1), created_at: 'yesterday', body: 'x' }]);
+    assert.equal((await refusal(read())).code, 'mr_host_error');
+    // Empty lists read completely: no roots.
+    lists([]);
+    assert.deepEqual(await read(), []);
+  } finally {
+    await github.close();
+  }
+});
+
+test('snapshot on GitLab: each published discussion\'s first raw note over pages, system notes (approvals) and draft notes left out, bots flagged, replies not roots; malformed discussions, notes and pages refused', async () => {
+  const gitlab = await startFakeForge('gitlab', 'group/app');
+  try {
+    const path = '/api/v4/projects/group%2Fapp/merge_requests/9/discussions';
+    const note = (id: number, author: Record<string, unknown>, at: string, extra: Record<string, unknown> = {}): Record<string, unknown> => ({ id, author, created_at: at, body: `Note ${id}`, system: false, ...extra });
+    gitlab.lists[path] = [
+      { id: 'd1', notes: [note(101, glAuthor(21, 'bob'), minute(1)), note(102, glAuthor(22), minute(2))] },
+      { id: 'd2', notes: [note(103, glAuthor(23), minute(3), { system: true, body: 'approved this merge request' })] },
+      { id: 'd3', notes: [note(104, glAuthor(24, 'gitlab-bot', { bot: true }), minute(4))] },
+      { id: 'd4', notes: [note(105, glAuthor(25), minute(5), { draft: true })] },
+      // A system note first, a human reply after: the discussion's root is the system note.
+      { id: 'd5', notes: [note(106, glAuthor(26), minute(6), { system: true }), note(107, glAuthor(27), minute(7))] },
+      ...Array.from({ length: 100 }, (_, i): unknown => ({ id: `s${i}`, notes: [note(2000 + i, glAuthor(28), minute(8), { system: true })] })),
+      { id: 'd6', notes: [note(108, glAuthor(29), minute(9), { position: { new_path: 'a.ts', new_line: 1 } })] },
+    ];
+    const forge = forgeFor(`${gitlab.url}/group/app.git`, forgeSettings({ SF_GITLAB_TOKEN: GL_TOKEN, SF_GITLAB_URL: `${gitlab.url}/api/v4` }));
+    assert.deepEqual(await forge.threads(9, { snapshot: true }), [
+      { id: '101', author_id: '21', created_at: minute(1), bot: false },
+      { id: '104', author_id: '24', created_at: minute(4), bot: true },
+      { id: '108', author_id: '29', created_at: minute(9), bot: false },
+    ]);
+    assert.ok(gitlab.requests.some((request) => request.path.endsWith('discussions?per_page=100&page=2')));
+
+    const refused = async (discussions: unknown): Promise<{ code: string; message: string }> => {
+      gitlab.fail.push({ match: /discussions$/, status: 200, body: discussions });
+      return refusal(forge.threads(9, { snapshot: true }));
+    };
+    assert.deepEqual(await refused([{ id: 'x', notes: [] }]), { code: 'mr_host_error', message: 'GitLab 127.0.0.1 answered the discussions of merge request !9 with a discussion without its first note.' });
+    assert.equal((await refused([{ id: 'x' }])).code, 'mr_host_error');
+    assert.equal((await refused([{ id: 'x', notes: [{ id: 1, author: glAuthor(1), created_at: minute(1), body: 'x' }] }])).code, 'mr_host_error');
+    assert.deepEqual(await refused([{ id: 'x', notes: [{ id: 1, author: { username: 'a' }, created_at: minute(1), body: 'x', system: false }] }]), {
+      code: 'mr_host_error', message: 'GitLab 127.0.0.1 answered the discussions of merge request !9 without the id, author, time or body of a comment.',
+    });
+    // An author.bot that is there but no boolean: no classification, refused.
+    for (const bot of ['true', 1, null, {}]) {
+      assert.deepEqual(await refused([{ id: 'x', notes: [note(1, glAuthor(1, 'alice', { bot }), minute(1))] }]), {
+        code: 'mr_host_error', message: 'GitLab 127.0.0.1 answered the discussions of merge request !9 with a comment whose author it does not tell a bot or not.',
+      }, JSON.stringify(bot));
+    }
+    // Without author.bot (GitLab's UserBasic often omits it), the name rules decide.
+    gitlab.fail.push({ match: /discussions$/, status: 200, body: [{ id: 'x', notes: [note(1, { id: 1, username: 'alice' }, minute(1))] }, { id: 'y', notes: [note(2, { id: 2, username: 'project_7_bot_1a2b' }, minute(2))] }] });
+    assert.deepEqual(await forge.threads(9, { snapshot: true }), [{ id: '1', author_id: '1', created_at: minute(1), bot: false }, { id: '2', author_id: '2', created_at: minute(2), bot: true }]);
+    // A draft that is there but no boolean: not told published or not, refused, on a system note
+    // too; draft false, or no draft at all, is a published note.
+    for (const draft of ['true', 'false', '', 1, 0, null, {}, [true]]) {
+      for (const system of [false, true]) {
+        assert.deepEqual(await refused([{ id: 'x', notes: [note(1, glAuthor(1), minute(1), { draft, system })] }]), {
+          code: 'mr_host_error', message: 'GitLab 127.0.0.1 answered the discussions of merge request !9 with a note it does not tell a draft or not.',
+        }, JSON.stringify({ draft, system }));
+      }
+    }
+    gitlab.fail.push({ match: /discussions$/, status: 200, body: [{ id: 'x', notes: [note(1, glAuthor(1), minute(1), { draft: false })] }, { id: 'y', notes: [note(2, glAuthor(2), minute(2))] }] });
+    assert.deepEqual(await forge.threads(9, { snapshot: true }), [{ id: '1', author_id: '1', created_at: minute(1), bot: false }, { id: '2', author_id: '2', created_at: minute(2), bot: false }]);
+    assert.equal((await refused({ discussions: [] })).code, 'mr_host_error');
+    assert.equal((await refused([null])).code, 'mr_host_error');
+    gitlab.lists[path] = [];
+    assert.deepEqual(await forge.threads(9, { snapshot: true }), []);
+  } finally {
+    await gitlab.close();
+  }
+});
+
+test('the status gives its author\'s account id on both hosts (absent when the host sends none); one signal ends a stalled request and a stalled body read: mr_host_unreachable', async () => {
+  const github = await startFakeForge('github', 'acme/app');
+  const gitlab = await startFakeForge('gitlab', 'group/app');
+  const { createServer } = await import('node:http');
+  // A host that sends its headers and the start of a body, then nothing more.
+  const slow = createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.write('{"number": 1');
+  });
+  await new Promise<void>((resolve) => slow.listen(0, '127.0.0.1', resolve));
+  try {
+    const base = { number: 1, branch: 'b', base: 'main', title: 't', body: '', state: 'merged' as const, draft: false, mergeable: false, mergeableState: 'clean', detailed: 'not_open', merge_commit: null };
+    github.mrs.push({ ...base, author_id: 77 }, { ...base, number: 2 });
+    gitlab.mrs.push({ ...base, author_id: 88 });
+    const hub = forgeFor('git@github.com:acme/app.git', forgeSettings({ SF_GITHUB_TOKEN: GH_TOKEN, SF_GITHUB_API: github.url }));
+    const lab = forgeFor(`${gitlab.url}/group/app.git`, forgeSettings({ SF_GITLAB_TOKEN: GL_TOKEN, SF_GITLAB_URL: `${gitlab.url}/api/v4` }));
+    assert.equal((await hub.status(1)).author_id, '77');
+    assert.equal('author_id' in (await hub.status(2)), false);
+    assert.equal((await lab.status(1)).author_id, '88');
+
+    const controller = new AbortController();
+    const release = github.stall(/^GET \/repos\/acme\/app\/pulls\/4\/comments$/);
+    github.lists['/repos/acme/app/pulls/4/comments'] = [];
+    const read = hub.threads(4, { snapshot: true, signal: controller.signal });
+    setTimeout(() => controller.abort(new DOMException('limit', 'TimeoutError')), 50);
+    assert.deepEqual(await refusal(read), { code: 'mr_host_unreachable', message: 'GitHub did not answer: the read ran past its time limit.' });
+    release();
+
+    const stalled = forgeFor('git@github.com:acme/app.git', forgeSettings({ SF_GITHUB_TOKEN: GH_TOKEN, SF_GITHUB_API: `http://127.0.0.1:${(slow.address() as { port: number }).port}` }));
+    const body = new AbortController();
+    const status = stalled.status(1, { signal: body.signal });
+    setTimeout(() => body.abort(), 100);
+    assert.deepEqual(await refusal(status), { code: 'mr_host_unreachable', message: 'GitHub did not answer: the read ran past its time limit.' });
+  } finally {
+    slow.closeAllConnections();
+    slow.close();
     await github.close();
     await gitlab.close();
   }

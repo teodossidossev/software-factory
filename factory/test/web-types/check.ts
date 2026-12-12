@@ -276,6 +276,8 @@ export interface Checks {
   GoalsWeekResponses: Copy<GoalsWeekResponses, ServerGoals['weeks'][number]['question_responses']>;
   GoalsSeries: Copy<GoalsSeries, ServerGoals['weeks'][number]['claude_usd']>;
   GoalsWeek: Copy<GoalsWeek, ServerGoals['weeks'][number]>;
+  GoalsHumanFindings: Copy<GoalsHumanFindings, ServerGoals['weeks'][number]['human_mr_findings']>;
+  GoalsLinkedBugs: Copy<GoalsLinkedBugs, ServerGoals['weeks'][number]['recorded_linked_bugs']>;
   GoalsTicketRef: Copy<GoalsTicketRef, ServerGoals['coverage']['undated'][number]>;
   GoalsPayload: Copy<GoalsPayload, ServerGoals>;
   HealthStatus: Same<HealthStatus, ReturnType<Dashboard.DashboardHealth['list']>[number]['status']>;

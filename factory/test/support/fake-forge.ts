@@ -6,6 +6,8 @@
 // (statusTime, mergeReplyTime), and give a GET path a list of the host's own entries (lists),
 // answered page by page (page, per_page). How far the branches are
 // behind (behind) answers GitHub's compare and GitLab's diverged_commits_count, as the hosts document them.
+// A merge request's author_id answers GitHub's user.id and GitLab's author.id; stall holds a
+// request until the test releases it.
 import { createServer, type IncomingHttpHeaders, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
@@ -36,6 +38,8 @@ export interface FakeMr {
   // GitLab's has_conflicts, and its head pipeline's status and web_url (default: success, no URL).
   conflicts?: boolean;
   pipeline?: { status: string; web_url?: string };
+  // Its author's account id: GitHub's user.id, GitLab's author.id (left out when unset).
+  author_id?: number | string;
 }
 
 export interface FakeForge {
@@ -64,6 +68,9 @@ export interface FakeForge {
   // leaves the field out, one with it answers that value as given (malformed ones too).
   statusTime: { merged_at?: unknown } | null;
   mergeReplyTime: { merged_at?: unknown } | null;
+  // Stalls the next request that matches (as hold) until the returned release is called; the
+  // request is recorded when it arrives.
+  stall(match: RegExp): () => void;
   close(): Promise<void>;
 }
 
@@ -80,7 +87,17 @@ const MERGE_SHA = 'c'.repeat(40);
 const HEAD_SHA = 'd'.repeat(40);
 
 export async function startFakeForge(kind: 'github' | 'gitlab', repoPath: string): Promise<FakeForge> {
-  const fake: FakeForge = { url: '', requests: [], mrs: [], fail: [], hold: [], checkRuns: [], behind: 0, lists: {}, deleted: [], statusTime: null, mergeReplyTime: null, close: async () => undefined };
+  const fake: FakeForge = {
+    url: '', requests: [], mrs: [], fail: [], hold: [], checkRuns: [], behind: 0, lists: {}, deleted: [], statusTime: null, mergeReplyTime: null, close: async () => undefined,
+    stall: (match) => {
+      let release = (): void => undefined;
+      const released = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      fake.hold.push({ match, run: () => released });
+      return () => release();
+    },
+  };
   const github = `/repos/${repoPath}`;
   const gitlab = `/api/v4/projects/${encodeURIComponent(repoPath)}`;
   const server: Server = createServer((req, res) => {
@@ -138,6 +155,7 @@ export async function startFakeForge(kind: 'github' | 'gitlab', repoPath: string
           merged: mr.state === 'merged', merged_at: mergedAt(mr), draft: mr.draft,
           mergeable: mr.mergeable, mergeable_state: mr.mergeableState, merge_commit_sha: mr.merge_commit ?? 'e'.repeat(40),
           head: { ref: mr.branch, sha: HEAD_SHA }, base: { ref: mr.base }, title: mr.title, body: mr.body,
+          ...(mr.author_id !== undefined ? { user: { id: mr.author_id, login: `author-${mr.author_id}`, type: 'User' } } : {}),
         });
         if (req.method === 'GET' && path === `${github}/pulls`) {
           const head = url.searchParams.get('head');
@@ -202,6 +220,7 @@ export async function startFakeForge(kind: 'github' | 'gitlab', repoPath: string
         draft: mr.draft, detailed_merge_status: mr.detailed, merge_commit_sha: mr.merge_commit, head_pipeline: mr.pipeline ?? { status: 'success' },
         source_branch: mr.branch, target_branch: mr.base, title: mr.title, description: mr.body, merged_at: mergedAt(mr), has_conflicts: mr.conflicts === true,
         ...(url.searchParams.get('include_diverged_commits_count') === 'true' ? { diverged_commits_count: fake.behind } : {}),
+        ...(mr.author_id !== undefined ? { author: { id: mr.author_id, username: `author-${mr.author_id}` } } : {}),
       });
       if (req.method === 'GET' && path === `${gitlab}/merge_requests`) {
         // state=merged: the merged ones; without it or opened: the open ones.

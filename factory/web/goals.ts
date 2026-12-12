@@ -2,9 +2,10 @@
 // built from web/goals.ts into dist/web/: the Goals page (#goals), beside Stats. One weekly table
 // of the Tasks that landed (Monday weeks, local time), each week's series per point with its points
 // and coverage, the user's actions by kind, the findings at Accept, the answers to the Implementer's
-// and the coordinator's questions with their times and the plan approvals, and below each week, on a
-// click, its Tasks with their timestamps; then the coverage, the scan's omissions and the metrics
-// that have no data yet. It reuses the Stats page's table, section and format helpers (reports.js).
+// and the coordinator's questions with their times, the plan approvals, the findings of human MR
+// reviews and the recorded linked bugs, and below each week, on a click, its Tasks with their
+// timestamps; then the coverage and the scan's omissions. It reuses the Stats page's table, section
+// and format helpers (reports.js).
 // A classic script, loaded in order with defer, sharing the page's globals with the others. This
 // file has no import or export on purpose: the compiler keeps it a script, so its top-level names
 // stay the page's globals.
@@ -20,11 +21,6 @@ const gl: {
   load: number;
   open: Set<string>;
 } = { workspace: null, data: null, error: null, load: 0, open: new Set() };
-
-// The metrics the page names without data yet.
-const GL_DEFERRED: readonly string[] = [
-  'Findings of human MR reviews', 'Bugs after the merge',
-];
 
 function openGoals(): void {
   if (ui.job !== null) {
@@ -113,6 +109,18 @@ function glWeekAnswers(source: GoalsWeekResponseSource): HTMLElement {
   cell.append(el('div', '', `${source.answered} · mean ${source.mean_s === null ? 'unavailable' : stDuration(source.mean_s)}`), glSeries(source.duration, stDuration));
   return cell;
 }
+// A week's findings of human MR reviews: the findings known, then how many of its Tasks are covered,
+// pending and gaps.
+const glHumanFindings = (week: GoalsWeek): string => {
+  const { findings, covered, pending, gaps } = week.human_mr_findings;
+  return `${findings} known · ${covered}/${week.completed} covered · ${pending} pending · ${gaps} gaps`;
+};
+// A week's recorded linked bugs: the bugs known, the Tasks whose merge time is known, the link gaps
+// and the maturity.
+const glLinkedBugs = (week: GoalsWeek): string => {
+  const { known, merge_time_known: dated, link_gaps: gaps, maturity } = week.recorded_linked_bugs;
+  return `${known} known · ${dated}/${week.completed} merge times known · ${gaps} link gaps · ${maturity.toLowerCase()}`;
+};
 // A Task's plan approvals: how many, and when.
 const glApprovals = (ticket: GoalsTicket): string => (ticket.plan_approval_count === 0 ? '0' : `${ticket.plan_approval_count} (${ticket.plan_approval_times.map(glTime).join(', ')})`);
 
@@ -135,7 +143,7 @@ function glTickets(week: GoalsWeek): HTMLElement {
 function glWeeks(data: GoalsPayload): HTMLElement {
   const section = stSection('Weekly delivery');
   section.append(el('p', 'muted fs13', 'Weeks start on Monday, local time; a Task counts in the week of its first observed landing. Per point: the sum of the measurements over the points of the Tasks that have both. Elapsed time runs from the first recorded Task write. Claude USD is the SDK\'s API-equivalent cost; Codex USD is not available. Answers: the Implementer\'s questions timed from its stop to your message that answered it, the coordinator\'s questions about the Task from the ask to its answer (general questions left out); the mean counts Tasks without points too. Plan approvals: one per approved revision of the Task file.'));
-  const head = ['Week', 'Tasks', 'Points', 'Write → landing', 'Write → ready', 'Claude USD', 'Claude tokens', 'Codex tokens', 'Say / Settle / Accept / Quick fix', 'Findings at Accept', 'Implementer answers', 'Coordinator answers', 'Plan approvals', ''];
+  const head = ['Week', 'Tasks', 'Points', 'Write → landing', 'Write → ready', 'Claude USD', 'Claude tokens', 'Codex tokens', 'Say / Settle / Accept / Quick fix', 'Findings at Accept', 'Implementer answers', 'Coordinator answers', 'Plan approvals', 'Findings of human MR reviews', 'Recorded linked bugs', ''];
   const table = stTable(head, []);
   const tbody = table.querySelector('tbody')!;
   for (const week of data.weeks) {
@@ -162,7 +170,8 @@ function glWeeks(data: GoalsPayload): HTMLElement {
       week.week, String(week.completed), `${week.points} (${week.pointed} of ${week.completed} pointed)`,
       glSeries(week.to_merge, stDuration), glSeries(week.to_ready, stDuration), glSeries(week.claude_usd, stMoney), glSeries(week.claude_tokens, stTokens), glSeries(week.codex_tokens, stTokens),
       actions, glFindings(week.findings_at_accept, week.findings_unknown),
-      glWeekAnswers(week.question_responses.implementer), glWeekAnswers(week.question_responses.coordinator), String(week.plan_approval_count), toggle,
+      glWeekAnswers(week.question_responses.implementer), glWeekAnswers(week.question_responses.coordinator), String(week.plan_approval_count),
+      glHumanFindings(week), glLinkedBugs(week), toggle,
     ];
     for (const cell of cells) {
       const td = el('td');
@@ -183,7 +192,7 @@ function glWeeks(data: GoalsPayload): HTMLElement {
   return section;
 }
 
-// The coverage, the scan's omissions and the metrics without data.
+// The coverage and the scan's omissions.
 function glCoverage(data: GoalsPayload): HTMLElement[] {
   const coverage = stSection('Coverage');
   coverage.append(stTiles(
@@ -200,9 +209,7 @@ function glCoverage(data: GoalsPayload): HTMLElement[] {
     skipped > 0 ? `${skipped} event log${skipped === 1 ? '' : 's'} too large to read` : null,
   ].filter((line): line is string => line !== null);
   coverage.append(el('p', 'muted fs13', omissions.length === 0 ? 'Scan: nothing left out.' : `Scan: ${omissions.join('; ')}.`));
-  const deferred = stSection('Not measured yet');
-  deferred.append(stTable(['Metric', ''], GL_DEFERRED.map((name) => [name, 'No data yet'])));
-  return [coverage, deferred];
+  return [coverage];
 }
 
 function renderGoals(): void {

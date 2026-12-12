@@ -74,8 +74,12 @@ const BODIES = {
   'ticket-restore': { shape: '{}', schema: z.strictObject({}) },
   'ticket-delete': { shape: '{}', schema: z.strictObject({}) },
   'ticket-start': { shape: '{}', schema: z.strictObject({}) },
-  // Approve plan of the planned ticket page: the full lowercase sha256 of the saved revision shown.
-  'ticket-plan-approve': { shape: '{"sha256": <64 lowercase hexadecimal digits>}', schema: z.strictObject({ sha256: z.string().regex(SHA256) }) },
+  // Approve plan of the planned ticket page: the full lowercase sha256 of the saved revision shown;
+  // with Approve plan and N points, the id of the points proposal its button shows.
+  'ticket-plan-approve': {
+    shape: '{"sha256": <64 lowercase hexadecimal digits>, "proposal_id"?: <64 lowercase hexadecimal digits>}',
+    schema: z.strictObject({ sha256: z.string().regex(SHA256), proposal_id: z.string().regex(SHA256).optional() }),
+  },
   'ticket-check': { shape: '{}', schema: z.strictObject({}) },
   // Save of the planned ticket page: the whole Task file and the sha256 of the version read.
   'ticket-task': { shape: '{"content": string, "sha256": string}', schema: z.strictObject({ content: z.string(), sha256: z.string() }) },
@@ -432,13 +436,18 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
         return { ...setupBody('ticket-start'), call: (data) => (BODIES['ticket-start'].schema.safeParse(data).success ? run : undefined), refreshJobs: true };
       }
       if (target.action === 'plan-approve') {
-        // Setup.approvePlan over the revision the page shows ({sha256, approved_at, recorded});
-        // another one on disk is task_changed. The History reaches every page.
+        // Setup.approvePlan over the revision the page shows ({sha256, approved_at, recorded}), with
+        // the points proposal when given; another revision on disk is task_changed. With the run
+        // queue, under its lock of the ticket, as Save. The History reaches every page.
         return {
           ...setupBody('ticket-plan-approve'),
           call: (data) => {
             const parsed = BODIES['ticket-plan-approve'].schema.safeParse(data);
-            return parsed.success ? () => setup.approvePlan(workspace, ticket, parsed.data.sha256) : undefined;
+            if (!parsed.success) {
+              return undefined;
+            }
+            const approve = (): ReturnType<DashboardSetup['approvePlan']> => setup.approvePlan(workspace, ticket, parsed.data.sha256, parsed.data.proposal_id);
+            return () => (queue === undefined ? approve() : queue.withTicket(workspace, ticket, approve));
           },
           refreshSetup: true,
         };

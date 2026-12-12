@@ -266,8 +266,8 @@ export type SetupCall = ['saveTask', string, string, string, string] | ['addWork
   | ['setPlanningChat', string, string, string | null]
   // A ticket's images (SF-064): the upload's bytes as hex and its name (null without one).
   | ['addAttachment', string, string, string, string | null] | ['removeAttachment', string, string, string]
-  // Approve plan: the revision's sha256 as the page sent it.
-  | ['approvePlan', string, string, string | undefined];
+  // Approve plan: the revision's sha256 as the page sent it; with points (SF-379), the proposal id too.
+  | ['approvePlan', string, string, string | undefined] | ['approvePlan', string, string, string | undefined, string];
 
 export interface FakeSetup extends DashboardSetup {
   rows: { workspaces: WorkspaceRow[]; tickets: TicketRow[]; archived: ArchivedRow[]; jobDependencies: JobDependencies[]; chains: ChainRow[] };
@@ -342,8 +342,8 @@ export function fakeSetup(workspaces: WorkspaceRow[] = [], tickets: TicketRow[] 
       }
       return result;
     },
-    // Approve plan: recorded; by default the sha256 given (else the active text's), now, recorded.
-    approvePlan: async (workspace, ticket, sha256) => reply(['approvePlan', workspace, ticket, sha256], {
+    // Approve plan: recorded, the proposal id only when given; by default the sha256 given (else the active text's), now, recorded.
+    approvePlan: async (workspace, ticket, sha256, proposalId) => reply(proposalId === undefined ? ['approvePlan', workspace, ticket, sha256] : ['approvePlan', workspace, ticket, sha256, proposalId], {
       sha256: sha256 ?? taskSha256(fake.texts.get(`${workspace}/${ticket}`) ?? ''), approved_at: new Date().toISOString(), recorded: true,
     }),
     taskTitle: async (workspace, ticket) => /^title: (.*)$/m.exec(fake.texts.get(`${workspace}/${ticket}`) ?? '')?.[1] ?? null,

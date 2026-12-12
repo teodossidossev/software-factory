@@ -500,29 +500,45 @@ export async function writeTask(workspace: Workspace, ticket: string, content: s
 // write of this process comes between the read and the write. The content checks, the attachment
 // check and the sha256 apply to the text written.
 export function writeTaskWithText(workspace: Workspace, ticket: string, content: string, jobs: JobStore, options: WriteTaskOptions = {}): Promise<{ result: WriteTaskResult; text: string }> {
-  return serialized(async () => {
-    if (!TICKET_PATTERN.test(ticket)) {
-      throw new FactoryError('invalid_ticket', `ticket must be ${TICKET_DESCRIPTION}.`);
-    }
-    // The text written first (a missing file is created as given), so every check below is the
-    // written text's: an incoming text is never refused for comments the rewrite removes.
-    const workflow = (await readWorkspaceEngine(workspace.name, dirname(jobs.root))) === 'workflow';
-    const saved = workflow ? await readTaskOrMissing(workspace, ticket) : undefined;
-    const text = workflow && saved !== undefined && !isDraft(content) ? carriedEstimate(content, saved, ticket) : content;
-    const buffer = checkTaskContent(ticket, text);
-    await refuseWhileJobRunning(workspace, ticket, jobs);
-    if (options.expectedSha256 !== undefined && taskSha256(await readTaskRaw(workspace, ticket)) !== options.expectedSha256) {
-      throw new FactoryError('task_changed', `${TASK_DIR}/${ticket}.md changed since this version was read; reload it before saving.`);
-    }
-    // Every image the Task file refers to in the ticket's folder must be there.
-    const missing = await missingAttachments(workspace, ticket, text);
-    if (missing.length > 0) {
-      throw new FactoryError('attachment_missing', `The Task file refers to images ${ticket} does not have: ${missing.join(', ')}. Refer only to the attachments of ${TASK_DIR}/${ticket}/.`);
-    }
-    const result = await writeTaskFile(workspace, ticket, buffer);
-    await recordWrite(options.record, result.sha256);
-    return { result, text };
-  });
+  return serialized(() => writeTaskSerialized(workspace, ticket, content, jobs, options));
+}
+
+// The writer's core, for a caller already inside serialized (src/plan-approval.ts): every check of
+// writeTaskWithText, refuseWhileJobRunning with jobs included, then the write and options.record.
+export async function writeTaskSerialized(workspace: Workspace, ticket: string, content: string, jobs: JobStore, options: WriteTaskOptions = {}): Promise<{ result: WriteTaskResult; text: string }> {
+  if (!TICKET_PATTERN.test(ticket)) {
+    throw new FactoryError('invalid_ticket', `ticket must be ${TICKET_DESCRIPTION}.`);
+  }
+  // The text written first (a missing file is created as given), so every check below is the
+  // written text's: an incoming text is never refused for comments the rewrite removes.
+  const workflow = (await readWorkspaceEngine(workspace.name, dirname(jobs.root))) === 'workflow';
+  const saved = workflow ? await readTaskOrMissing(workspace, ticket) : undefined;
+  const text = workflow && saved !== undefined && !isDraft(content) ? carriedEstimate(content, saved, ticket) : content;
+  const buffer = checkTaskContent(ticket, text);
+  await refuseWhileJobRunning(workspace, ticket, jobs);
+  if (options.expectedSha256 !== undefined && taskSha256(await readTaskRaw(workspace, ticket)) !== options.expectedSha256) {
+    throw new FactoryError('task_changed', `${TASK_DIR}/${ticket}.md changed since this version was read; reload it before saving.`);
+  }
+  // Every image the Task file refers to in the ticket's folder must be there.
+  const missing = await missingAttachments(workspace, ticket, text);
+  if (missing.length > 0) {
+    throw new FactoryError('attachment_missing', `The Task file refers to images ${ticket} does not have: ${missing.join(', ')}. Refer only to the attachments of ${TASK_DIR}/${ticket}/.`);
+  }
+  const result = await writeTaskFile(workspace, ticket, buffer);
+  await recordWrite(options.record, result.sha256);
+  return { result, text };
+}
+
+// The Task text with one `points: <points>` line inserted right before the closing `---` of its
+// front matter, ending as the line before it does (carriedEstimate); every other byte stays. A text
+// without a front matter is invalid_content.
+export function withPointsLine(content: string, points: TaskPoints): string {
+  const front = frontMatterParts(content);
+  if (front === undefined) {
+    throw new FactoryError('invalid_content', 'The Task file has no front matter to record points in.');
+  }
+  const { parts, end } = front;
+  return [...parts.slice(0, end), `points: ${points}`, parts[end - 1]!, ...parts.slice(end)].join('');
 }
 
 // The Task file's text (or its archived copy's) as it is on disk, unvalidated; a missing file is

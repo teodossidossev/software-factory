@@ -443,6 +443,131 @@ test('ticket client: an Approve plan refused with task_changed offers Reload, st
   assert.equal(page.$('toast-text').textContent, 'job_active: The job for app/T-1 is working.');
 });
 
+// SF-379: a ready check of the revision shown that proposes points.
+const PROPOSAL_ID = 'e'.repeat(64);
+const proposedView = (proposal: Record<string, unknown> = {}) => ({
+  check: { status: 'checked', output: { paraphrase: 'It greets.', findings: [], files: [], verdict: 'ready' }, error: null, model: 'fake-model', cost_usd: 0.5, ended_at: '2026-11-05T10:00:00.000Z' },
+  stale: false, running: false, current_sha256: SHA, check_reason: null,
+  points_proposal: { points: 5, split: false, reason: 'Two modules and their tests.', sha256: SHA, proposal_id: PROPOSAL_ID, ...proposal },
+});
+const SAVED = TEXT.replace('may_touch: [package.json]\n', 'may_touch: [package.json]\npoints: 5\n');
+
+test('ticket client (SF-379): the plan check shows the proposal; Approve plan and 5 points beside Approve plan posts the id it shows, both off with unsaved edits and while one runs; the saved revision and History read again; split advice and another revision\'s proposal offer plan only', async () => {
+  const row = ticket('T-1');
+  const page = await openTicketPage([row], payload(row, { plan_approved_at: null, check: proposedView() }));
+  const both = (): FakeElement | undefined => action(page, `approve:${PROPOSAL_ID}`);
+  assert.match(cardOf(page, /^Plan check/).textContent, /Proposed points: 5\. Two modules and their tests\./);
+  assert.deepEqual([action(page, 'approve').textContent, action(page, 'approve').disabled, both()!.textContent, both()!.disabled], ['Approve plan', false, 'Approve plan and 5 points', false]);
+  // Unsaved edits: both off, and a click posts nothing.
+  root(page).querySelectorAll('.edtabs button').find((node) => node.textContent === 'Edit')!.click();
+  page.$('tkText').value = `${TEXT}Mine.\n`;
+  page.$('tkText').dispatch('input');
+  assert.deepEqual([action(page, 'approve').disabled, both()!.disabled], [true, true]);
+  both()!.click();
+  await page.flush();
+  assert.deepEqual(posts(page), []);
+  page.$('tkText').value = TEXT;
+  page.$('tkText').dispatch('input');
+  both()!.click();
+  await page.flush();
+  assert.deepEqual([posts(page)[0]!.path, JSON.parse(posts(page)[0]!.body!)], ['api/tickets/app/T-1/plan-approve', { sha256: SHA, proposal_id: PROPOSAL_ID }]);
+  // While it runs: both off; neither posts again.
+  assert.deepEqual([both()!.textContent, both()!.disabled, action(page, 'approve').disabled], ['Approving…', true, true]);
+  action(page, 'approve').click();
+  both()!.click();
+  await page.flush();
+  assert.equal(posts(page).length, 1);
+  posts(page)[0]!.respond(200, { ok: true, result: { sha256: 'f'.repeat(64), approved_at: '2026-11-05T12:03:00.000Z', recorded: true } });
+  await page.flush();
+  assert.equal(page.$('toast-text').textContent, 'Plan approved.');
+  // The server approved the new revision (ffff…), not the one the editor still holds: no approval time on it while the page reads again.
+  const bar = (): string => cardOf(page, /^Task file/).querySelector('.edtabs')!.textContent;
+  assert.equal(page.$('tkText').value, TEXT);
+  assert.doesNotMatch(bar(), /Approved/);
+  // The saved revision with its points and the History are read again; its check has no proposal: plan only.
+  const reads = page.requests.filter((request) => request.path === 'api/tickets/app/T-1/page');
+  assert.equal(reads.length, 2);
+  reads[1]!.respond(200, payload(row, {
+    task: { text: SAVED, sha256: 'f'.repeat(64) }, plan_approved_at: '2026-11-05T12:03:00.000Z', check: { ...proposedView(), stale: true, points_proposal: undefined, current_sha256: 'f'.repeat(64) },
+    history: [{ ts: '2026-11-05T12:03:00.000Z', kind: 'plan_approved', by: 'you', text: 'Plan approved by you (ffffffffffff)' }, ...payload(row).history],
+  }));
+  await page.flush();
+  assert.equal(page.$('tkText').value, SAVED);
+  assert.equal(both(), undefined);
+  assert.match(bar(), /Approved Nov 5, 14:03/);
+  assert.equal(cardOf(page, /^History$/).querySelector('li')!.textContent, 'Nov 5, 14:03Plan approved by you (ffffffffffff)');
+
+  // The read after a combined approval fails: the revision still shown is not marked approved.
+  const failed = await openTicketPage([row], payload(row, { plan_approved_at: null, check: proposedView() }));
+  action(failed, `approve:${PROPOSAL_ID}`).click();
+  await failed.flush();
+  posts(failed)[0]!.respond(200, { ok: true, result: { sha256: 'f'.repeat(64), approved_at: '2026-11-05T12:03:00.000Z', recorded: true } });
+  await failed.flush();
+  failed.requests.filter((request) => request.path === 'api/tickets/app/T-1/page').at(-1)!.respond(500, { ok: false, error: { code: 'internal', message: 'down' } });
+  await failed.flush();
+  assert.doesNotMatch(cardOf(failed, /^Task file/).querySelector('.edtabs')!.textContent, /Approved/);
+
+  // Split advice: said in the card, no points to approve.
+  const split = await openTicketPage([row], payload(row, { plan_approved_at: null, check: proposedView({ points: null, split: true, reason: 'Jira estimate exceeds 13 points.', proposal_id: null }) }));
+  assert.match(cardOf(split, /^Plan check/).textContent, /Split advised: Jira estimate exceeds 13 points\./);
+  assert.equal(root(split).querySelectorAll('button').filter((node) => node.dataset.tk?.startsWith('approve:') === true).length, 0);
+  assert.equal(action(split, 'approve').disabled, false);
+  // A proposal of another revision than the editor's saved one: plan only.
+  const other = await openTicketPage([row], payload(row, { plan_approved_at: null, check: proposedView({ sha256: 'b'.repeat(64) }) }));
+  assert.equal(root(other).querySelectorAll('button').filter((node) => node.dataset.tk?.startsWith('approve:') === true).length, 0);
+  // Revision A checked, B checked (and failed), A restored: the last check shown is B's and stale, the proposal is A's own and current.
+  // The card keeps B's result marked stale, says the proposal apart, and the bar offers it for A.
+  const restored = await openTicketPage([row], payload(row, { plan_approved_at: null, check: { ...proposedView(), stale: true, check: { ...proposedView().check, status: 'failed', output: null, error: 'boom' } } }));
+  const card = cardOf(restored, /^Plan check/).textContent;
+  assert.match(card, /stale/);
+  assert.match(card, /The check failed: boom/);
+  assert.match(card, /The current revision's own check: Proposed points: 5\. Two modules and their tests\./);
+  assert.deepEqual([action(restored, `approve:${PROPOSAL_ID}`).textContent, action(restored, `approve:${PROPOSAL_ID}`).disabled], ['Approve plan and 5 points', false]);
+  action(restored, `approve:${PROPOSAL_ID}`).click();
+  await restored.flush();
+  assert.deepEqual(JSON.parse(posts(restored)[0]!.body!), { sha256: SHA, proposal_id: PROPOSAL_ID });
+  // A stale last check and no current proposal: no proposal shown, plan only.
+  const stale = await openTicketPage([row], payload(row, { plan_approved_at: null, check: { ...proposedView(), stale: true, points_proposal: undefined } }));
+  assert.doesNotMatch(cardOf(stale, /^Plan check/).textContent, /Proposed points/);
+  assert.equal(root(stale).querySelectorAll('button').filter((node) => node.dataset.tk?.startsWith('approve:') === true).length, 0);
+});
+
+test('ticket client (SF-379): Approve plan and N points refused with task_changed names the Task and the estimate and offers Reload; a lost receipt shows the server\'s message and reads the saved revision for a plan-only click', async () => {
+  const row = ticket('T-1');
+  const page = await openTicketPage([row], payload(row, { plan_approved_at: null, check: proposedView() }));
+  action(page, `approve:${PROPOSAL_ID}`).click();
+  await page.flush();
+  posts(page)[0]!.respond(409, { ok: false, error: { code: 'task_changed', message: 'changed' } });
+  await page.flush();
+  assert.equal(page.$('toast-text').textContent, 'Not approved: the Task file or its points estimate changed since this page read them. Reload, read them, then approve again.');
+  assert.match(cardOf(page, /^Task file/).querySelector('.notline')!.textContent, /^Not approved: the Task file or its points estimate changed/);
+  assert.deepEqual([action(page, 'approve').disabled, action(page, `approve:${PROPOSAL_ID}`).disabled], [true, true]);
+  assert.equal(page.requests.filter((request) => request.path === 'api/tickets/app/T-1/page').length, 1);
+  action(page, 'reload').click();
+  await page.flush();
+  const replaced = 'd'.repeat(64);
+  page.requests.filter((request) => request.path === 'api/tickets/app/T-1/page').at(-1)!.respond(200, payload(row, { plan_approved_at: null, check: proposedView({ points: 8, proposal_id: replaced }) }));
+  await page.flush();
+  assert.equal(cardOf(page, /^Task file/).querySelector('.notline'), null);
+  // The fresh click sends the id its button shows now.
+  assert.equal(action(page, `approve:${replaced}`).textContent, 'Approve plan and 8 points');
+  action(page, `approve:${replaced}`).click();
+  await page.flush();
+  assert.deepEqual(JSON.parse(posts(page)[1]!.body!), { sha256: SHA, proposal_id: replaced });
+  const message = 'Points were saved. The plan approval could not be recorded. Read the saved revision and approve the plan again.';
+  posts(page)[1]!.respond(500, { ok: false, error: { code: 'plan_approval_receipt_failed', message } });
+  await page.flush();
+  assert.equal(page.$('toast-text').textContent, message);
+  const reads = page.requests.filter((request) => request.path === 'api/tickets/app/T-1/page');
+  assert.equal(reads.length, 3);
+  reads[2]!.respond(200, payload(row, { task: { text: SAVED, sha256: 'f'.repeat(64) }, plan_approved_at: null, check: { ...proposedView(), stale: true, points_proposal: undefined } }));
+  await page.flush();
+  assert.equal(root(page).querySelectorAll('button').filter((node) => node.dataset.tk?.startsWith('approve:') === true).length, 0);
+  action(page, 'approve').click();
+  await page.flush();
+  assert.deepEqual(JSON.parse(posts(page)[2]!.body!), { sha256: 'f'.repeat(64) });
+});
+
 test('ticket client: Start now asks with today\'s confirmation, the check\'s note and the dependencies not merged; on success the page goes to the new job\'s Stream', async () => {
   const confirmText = async (waits: unknown[]): Promise<string> => {
     const row = ticket('T-1', { check: summary({ state: 'not_ready', blockers: 2, majors: 1, start_note: 'not ready: 2 blocker, 1 major' }) });

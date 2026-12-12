@@ -23,6 +23,7 @@ import {
   CHECK_SCHEMA, type CheckFinding, type CheckOutput, type CheckRecord, checkSummary, recordCounts, recordVerdict, taskSha256,
 } from '../src/task-check.js';
 import { planCheck } from '../src/task-check-auto.js';
+import { POINTS_INSTRUCTION } from '../src/task-check-output.js';
 import {
   CHECK_TOOLS_SENTENCE, type CodexCheck, codexCheckLines, CODEX_CHECK_OUTPUT_FILE, CODEX_CHECK_SCHEMA_FILE, CODEX_TOOLS_SENTENCE, codexCheckDue, codexCheckPrompt, codexCheckSchema, withTaskFolderHidden,
 } from '../src/task-check-codex.js';
@@ -300,6 +301,29 @@ test('CC-5: sf check-task with the Codex check: Codex runs once beside the Claud
   assert.ok(at('Files:\n  modify README.md') < at(`\n\nCodex check (${OUTSIDE}), model unknown, 1100 tokens\nCodex findings:\n  blocker (1):\n    - [contradiction] README.md:1: The Task says the README is empty; it says hello. Expected: Describe the README as it is.\n  major (0): none\n  nit (0): none\nCodex verdict: not ready\n\nVerdict: not ready (1 blocker, 0 major, 1 nit)`));
   // The check folder, with the codex folder, is gone; the checkout has no other worktree.
   assert.equal(existsSync(folder), false);
+});
+
+test('SF-379: in a workflow workspace the Claude check estimates and Codex does not: Codex gets the full prompt without the instruction and the strict check output (an estimate of its own fails its part); the proposal is Claude\'s', async () => {
+  const { env, content } = await codexEnv('codex-points', 'X-9');
+  await mkdir(join(env.state, 'workspace-engines'), { recursive: true });
+  await writeFile(join(env.state, 'workspace-engines', 'app.json'), '{"mode":"workflow"}');
+  const estimate = { points: 3, split: false, reason: 'One module.' };
+  await reviewScript(env, [{ output: { ...CLAUDE, points_estimate: estimate } }, { output: { ...CLAUDE, points_estimate: estimate } }]);
+  await codexScript(env, [{ output: CODEX }, { output: { ...CODEX, points_estimate: estimate } }]);
+  const run = await runCli(env, ['check-task', 'app', 'X-9']);
+  assert.equal(run.code, 0, run.stderr);
+  const [claude] = await reviewLog(env);
+  const [codex] = await codexLog(env);
+  assert.equal(claude!.prompt, `${checkPrompt('X-9', content)}${POINTS_INSTRUCTION}`);
+  assert.equal(codex!.prompt, codexCheckPrompt(checkPrompt('X-9', content)));
+  assert.ok(!codex!.prompt.includes('points_estimate'));
+  const record = await stored(env, 'X-9', content);
+  assert.deepEqual([record.codex?.status, Object.keys(record.codex!.output!)], ['checked', ['paraphrase', 'findings', 'files', 'verdict']]);
+  assert.deepEqual([record.points_proposal?.points, record.points_proposal?.reason], [3, 'One module.']);
+  // A Codex answer with an estimate is not the check's output: its part fails, Claude's proposal stands.
+  assert.equal((await runCli(env, ['check-task', 'app', 'X-9'])).code, 0);
+  const again = await stored(env, 'X-9', content);
+  assert.deepEqual([again.codex?.status, again.points_proposal?.points], ['failed', 3]);
 });
 
 test('SF-350: a checked and a failed Codex part keep the model and effort the run started with and their sources; the output names the model', async () => {

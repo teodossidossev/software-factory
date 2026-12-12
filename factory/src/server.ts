@@ -38,7 +38,8 @@ import { PACKAGE_ROOT } from './package-root.js';
 import { rolesFile } from './skill-roles.js';
 import { planSkills, planWarning } from './skills.js';
 import { MCP_TOKEN_FILE, readTokenFile } from './secrets.js';
-import { checkFile, checkFinding, recordVerdict, type TaskChecks } from './task-check.js';
+import type { TaskChecks } from './task-check.js';
+import { TASK_CHECK_RESULT, taskCheckResult } from './task-check-output.js';
 import { AUTO_CHECK_DELAY_MS, type AutoChecks } from './task-check-auto.js';
 import { checkNeed, isDraft, MAX_TASK_BYTES, TICKET_DESCRIPTION, TICKET_PATTERN, writeTaskWithText } from './task-file.js';
 import type { TicketHistory } from './ticket-history.js';
@@ -597,20 +598,11 @@ function createMcpServer(
         `automatically after write_task, or the user presses Check). running: a check of the ticket runs now; pending: an automatic check of it is scheduled and has not started; call again until ` +
         `both are false. paraphrase is the checker's reading of the Task; findings are decision, contradiction, missing, overreach or unclear, each blocker, major or nit; files are the files it ` +
         `expects to change; verdict is ready (no blocker or major in either check), not_ready, failed (error says why; never ready), or none when the current Task file has no check (a check of an ` +
-        `earlier version does not count); codex is Codex's check of the same version (verdict, reason, findings, error, model), run for a Task not written by ChatGPT's write_task, or null: its findings count as the others; a failed one holds nothing. Rewrite the Task from the findings with write_task. Starts nothing.`,
+        `earlier version does not count); codex is Codex's check of the same version (verdict, reason, findings, error, model), run for a Task not written by ChatGPT's write_task, or null: its findings count as the others; a failed one holds nothing. points_proposal, in a workflow workspace for a Task ` +
+        `without points:, is the check's proposed points (null with split true: split advice) and reason, with sha256, the Task file's own sha256, and proposal_id (null for split advice); ` +
+        `absent when none counts. Rewrite the Task from the findings with write_task. Starts nothing.`,
       inputSchema: z.strictObject({ workspace: workspaceName, ticket: ticketKey }),
-      outputSchema: z.object({
-        verdict: z.enum(['none', 'ready', 'not_ready', 'failed']),
-        sha256: z.string(),
-        paraphrase: z.string().nullable(),
-        findings: z.array(checkFinding),
-        files: z.array(checkFile),
-        error: z.string().nullable(), codex: z.object({ verdict: z.enum(['ready', 'not_ready', 'failed']), reason: z.string(), findings: z.array(checkFinding), error: z.string().nullable(), model: z.string().nullable() }).nullable(),
-        model: z.string().nullable(),
-        checked_at: z.string().nullable(),
-        running: z.boolean(),
-        pending: z.boolean(),
-      }),
+      outputSchema: TASK_CHECK_RESULT,
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
     async ({ workspace, ticket }) => {
@@ -618,17 +610,7 @@ function createMcpServer(
         if (checks === undefined) {
           throw new FactoryError('check_unavailable', 'The Task check is not available.');
         }
-        const { sha256, record } = await checks.current(workspace, ticket);
-        const running = checks.isRunning(workspace, ticket);
-        const pending = auto?.isPending(workspace, ticket) ?? false;
-        if (record === undefined) {
-          return toolResult({ verdict: 'none' as const, sha256, paraphrase: null, findings: [], files: [], error: null, model: null, checked_at: null, running, pending, codex: null });
-        }
-        return toolResult({
-          verdict: recordVerdict(record),
-          sha256, paraphrase: record.output?.paraphrase ?? null, findings: record.output?.findings ?? [], files: record.output?.files ?? [],
-          error: record.error, model: record.model, checked_at: record.ended_at, running, pending, codex: record.codex === undefined ? null : { verdict: record.codex.output?.verdict ?? 'failed', reason: record.codex.reason, findings: record.codex.output?.findings ?? [], error: record.codex.error, model: record.codex.model },
-        });
+        return toolResult(taskCheckResult(await checks.current(workspace, ticket), checks.isRunning(workspace, ticket), auto?.isPending(workspace, ticket) ?? false));
       } catch (error) {
         return toolError(error);
       }

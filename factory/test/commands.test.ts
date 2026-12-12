@@ -4,20 +4,22 @@
 // table's openWhileUpdating; the CLI's lookup of a command and the argument check as units.
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { checkArgs, cliCommand, type Command, COMMAND_LIST, COMMANDS, socketName, UsageError, usageLine, usageMessage } from '../src/commands.js';
 import { readCoordinator } from '../src/coordinator.js';
 import { FactoryError } from '../src/errors.js';
 import { callSocket } from '../src/ipc.js';
-import { now } from '../src/jobs.js';
+import { JobStore, now } from '../src/jobs.js';
 import { startTime } from '../src/pid-lock.js';
+import { CheckStore } from '../src/task-check.js';
+import { proposalId } from '../src/task-check-output.js';
 import { taskSha256 } from '../src/task-file.js';
 import { TicketHistory } from '../src/ticket-history.js';
 import { markerPath, writeMarker } from '../src/update.js';
 import { act, openStream } from './support/dashboard-client.js';
-import { newEnv, newRepo, putTask, runCli, serve, stop } from './support/harness.js';
+import { call, newEnv, newRepo, putTask, runCli, script, serve, stop, waitFor } from './support/harness.js';
 
 const E2E = { timeout: 120_000 };
 
@@ -112,8 +114,13 @@ test('checkArgs: string flag values; <workspace> and <ticket> checked as names, 
   assert.equal(checkArgs(COMMANDS.planApprove, ['app', 'T-1', '--sha256', sha]).flags.sha256, sha);
   for (const bad of ['A'.repeat(64), 'a'.repeat(63), 'a'.repeat(65), 'g'.repeat(64), '', ` ${sha}`]) {
     assert.throws(() => checkArgs(COMMANDS.planApprove, ['app', 'T-1', '--sha256', bad]), usage('--sha256 must be a full sha256: 64 lowercase hexadecimal digits.'), JSON.stringify(bad));
+    // SF-379: the proposal id is checked the same way.
+    assert.throws(() => checkArgs(COMMANDS.planApprove, ['app', 'T-1', '--sha256', sha, '--proposal', bad]), usage('--proposal must be a full sha256: 64 lowercase hexadecimal digits.'), JSON.stringify(bad));
   }
-  assert.throws(() => checkArgs(COMMANDS.planApprove, ['app']), usage('plan approve needs <workspace> <ticket> [--sha256 <sha256>].'));
+  const proposal = 'b'.repeat(64);
+  assert.deepEqual({ ...checkArgs(COMMANDS.planApprove, ['app', 'T-1', '--sha256', sha, '--proposal', proposal]).flags }, { sha256: sha, proposal });
+  assert.throws(() => checkArgs(COMMANDS.planApprove, ['app', 'T-1', '--proposal', proposal]), usage('--proposal needs --sha256.'));
+  assert.throws(() => checkArgs(COMMANDS.planApprove, ['app']), usage('plan approve needs <workspace> <ticket> [--sha256 <sha256>] [--proposal <sha256>].'));
   assert.throws(() => checkArgs(COMMANDS.coordinatorWaitRequest, ['--timeout', 'soon']), usage('--timeout must be a whole number.'));
   // A one-word group says its one word.
   assert.throws(() => cliCommand(['plan']), usage('plan needs approve.'));
@@ -293,6 +300,108 @@ test('sf plan approve: the saved revision, once per sha256 (a repeat keeps the f
     assert.match(group.stderr, /^sf: plan needs approve\./);
   } finally {
     stream.close();
+    await stop(served);
+  }
+});
+
+// A ready check of the ticket's current Task file proposing points, as sf serve stores one (SF-379).
+async function proposedCheck(env: { state: string }, text: string, points: 5): Promise<string> {
+  const at = new Date().toISOString();
+  const reason = 'Two modules and their tests.';
+  const id = proposalId(taskSha256(text), at, points, reason);
+  await new CheckStore(env.state).write({
+    workspace: 'app', ticket: 'T-1', sha256: taskSha256(text), commit: null, status: 'checked', output: { paraphrase: 'Ready.', findings: [], files: [], verdict: 'ready' },
+    error: null, model: null, cost_usd: null, started_at: at, ended_at: at, points_proposal: { points, split: false, reason, sha256: taskSha256(text), proposal_id: id },
+  });
+  return id;
+}
+
+test('sf plan approve --proposal (SF-379): plan only with a current proposal keeps the bytes; --sha256 and --proposal write points: 5 and approve that revision; stale retries and refusals', E2E, async () => {
+  const env = await newEnv('commands-plan-points');
+  const repo = await newRepo(env, 'commands-plan-points-repo', false);
+  await mkdir(join(env.state, 'workspace-engines'), { recursive: true });
+  await writeFile(join(env.state, 'workspace-engines', 'app.json'), '{"mode":"workflow"}');
+  await putTask(env, repo, 'T-1', 'Point me');
+  const path = join(repo, '.software-factory', 'T-1.md');
+  const text = await readFile(path, 'utf8');
+  const sha = taskSha256(text);
+  const id = await proposedCheck(env, text, 5);
+  await script(env, [{ write: { 'a.txt': 'a\n' } }]);
+  const served = await serve(env);
+  try {
+    // Plan only, with a current proposal: approved, the Task file unchanged.
+    const plan = await runCli(env, ['plan', 'approve', 'app', 'T-1', '--sha256', sha]);
+    assert.equal(plan.code, 0, plan.stderr);
+    assert.match(plan.stdout, new RegExp(`^sha256: ${sha}\n`));
+    assert.equal(await readFile(path, 'utf8'), text);
+    // Malformed digests and a proposal without the sha256: exit 2, before sf serve; nothing written.
+    for (const args of [['--sha256', sha, '--proposal', id.toUpperCase()], ['--proposal', id], ['--sha256', sha.slice(1), '--proposal', id]]) {
+      assert.equal((await runCli(env, ['plan', 'approve', 'app', 'T-1', ...args])).code, 2, args.join(' '));
+    }
+    // A wrong proposal id: task_changed, nothing written.
+    const wrong = await runCli(env, ['plan', 'approve', 'app', 'T-1', '--sha256', sha, '--proposal', 'c'.repeat(64)]);
+    assert.equal(wrong.code, 1);
+    assert.match(wrong.stderr, /points estimate changed/);
+    assert.equal(await readFile(path, 'utf8'), text);
+    // Combined: points: 5 before the closing ---, every other byte kept; edited and plan_approved of the new revision.
+    const both = await runCli(env, ['plan', 'approve', 'app', 'T-1', '--sha256', sha, '--proposal', id]);
+    assert.equal(both.code, 0, both.stderr);
+    const written = await readFile(path, 'utf8');
+    assert.equal(written, text.replace('\n---\n', '\npoints: 5\n---\n'));
+    assert.match(both.stdout, new RegExp(`^sha256: ${taskSha256(written)}\napproved_at: \\S+\nrecorded: true\n$`));
+    const events = (await new TicketHistory(env.state).read('app', 'T-1')).map((event) => [event.kind, event.by, event.sha256]);
+    assert.deepEqual(events.slice(-2), [['edited', 'you', taskSha256(written)], ['plan_approved', 'you', taskSha256(written)]]);
+    // The old revision's retry is stale, combined or plan only.
+    for (const args of [['--sha256', sha, '--proposal', id], ['--sha256', sha]]) {
+      const stale = await runCli(env, ['plan', 'approve', 'app', 'T-1', ...args]);
+      assert.equal(stale.code, 1, args.join(' '));
+      assert.match(stale.stderr, /changed since/);
+    }
+    // Start freezes the saved points in the job (Goals reads them there).
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'awaiting_review', 1);
+    assert.equal((await new JobStore(env.state).read('app', 'T-1'))!.points, 5);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('sf plan approve --proposal and the page\'s Approve plan and N points at once (SF-379): through sf serve\'s run queue, one writes points: 5 and approves, the other is task_changed; either may go first', E2E, async () => {
+  const env = await newEnv('commands-plan-race');
+  const repo = await newRepo(env, 'commands-plan-race-repo', false);
+  await mkdir(join(env.state, 'workspace-engines'), { recursive: true });
+  await writeFile(join(env.state, 'workspace-engines', 'app.json'), '{"mode":"workflow"}');
+  await putTask(env, repo, 'T-1', 'Point me');
+  const path = join(repo, '.software-factory', 'T-1.md');
+  const history = new TicketHistory(env.state);
+  const served = await serve(env);
+  try {
+    const base = new URL(served.dashboard!);
+    // The CLI and the page over the same proposal of text; the page's POST after delay ms (0: the page
+    // first, the CLI still starting; 300: the CLI first). Exactly one approves the revision it wrote.
+    const race = async (text: string, delay: number): Promise<void> => {
+      await writeFile(path, text);
+      const sha = taskSha256(text);
+      const id = await proposedCheck(env, text, 5);
+      const before = (await history.read('app', 'T-1')).length;
+      const [cli, page] = await Promise.all([
+        runCli(env, ['plan', 'approve', 'app', 'T-1', '--sha256', sha, '--proposal', id]),
+        new Promise((done) => setTimeout(done, delay)).then(() => act(base, 'api/tickets/app/T-1/plan-approve', { sha256: sha, proposal_id: id })),
+      ]);
+      const written = await readFile(path, 'utf8');
+      const why = `delay ${delay}: cli ${cli.code} ${cli.stderr.trim()}; page ${page.status} ${page.body}`;
+      assert.equal(written, text.replace('\n---\n', '\npoints: 5\n---\n'), why);
+      assert.equal(written.match(/^points:/gm)?.length, 1, why);
+      const outcomes = [cli.code === 0 ? 'approved' : cli.code === 1 && /changed since/.test(cli.stderr) ? 'task_changed' : `cli exit ${cli.code}`,
+        page.status === 200 ? 'approved' : page.status === 409 ? JSON.parse(page.body).error.code : `page ${page.status}`];
+      assert.deepEqual([...outcomes].sort(), ['approved', 'task_changed'], why);      const approved = cli.code === 0 ? /approved_at: (\S+)/.exec(cli.stdout)![1] : JSON.parse(page.body).result.approved_at;
+      assert.deepEqual((await history.read('app', 'T-1')).slice(before).map((event) => [event.kind, event.by, event.sha256]), [['edited', 'you', taskSha256(written)], ['plan_approved', 'you', taskSha256(written)]], why);
+      assert.equal((await history.read('app', 'T-1')).at(-1)!.ts, approved, why);
+    };
+    const text = await readFile(path, 'utf8');
+    await race(text, 0);
+    await race(text.replace('Change the README.', 'Change the README twice.'), 300);
+  } finally {
     await stop(served);
   }
 });

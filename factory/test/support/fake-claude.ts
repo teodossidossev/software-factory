@@ -12,8 +12,9 @@
 // $HOME/fake-review.log, so the Implementer's script and log stay as they are. A review entry gives
 // the structured output, or a subtype or noOutput to fail, and an optional delay. Any run can also
 // wait for a file the test creates (waitFile, SF-105), to run only once what the test waits on has
-// happened. Like the real CLI,
-// it refuses a --json-schema whose $schema is not draft-07 (SF-044): exit 1 before anything else.
+// happened; a run whose test is gone while it waits (its HOME removed, its parent or the reader of
+// its output exited) exits with code 1 (SF-364).
+// Like the real CLI, it refuses a --json-schema whose $schema is not draft-07 (SF-044): exit 1 before anything else.
 // A run whose schema is a stop's explanation's (SF-106: a headline and choices) is an explanation:
 // its script comes from $HOME/fake-explain.json ({"explains": [...]}, through $HOME/fake-explain.count),
 // it logs to $HOME/fake-explain.log and it gives a valid explanation by default, so the reviews'
@@ -44,7 +45,7 @@
 // plain tool names of --disallowedTools.
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { matchesGlob } from '../../src/rules.js';
 import { createInterface } from 'node:readline';
@@ -113,6 +114,73 @@ const EXPLANATION = {
 };
 const ISSUE = { found: true, problem: '', title: 'Export the report as CSV', description: 'Users need the report as CSV.', comments: [], attachments: [] };
 
+// The process that started the fake: while it waits for a waitFile, another parent means that one
+// exited, so the test that ran the fake is gone (SF-364). Undefined when that parent had already
+// exited before the fake read its parent, which then reads as changed at once.
+const startedBy = starter();
+
+// The session id in /proc/<pid>/stat (the field after state, ppid and process group).
+function sessionOf(pid: number | 'self'): string {
+  const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+  return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[3] ?? '';
+}
+
+const missing = (error: unknown): boolean => (error as NodeJS.ErrnoException).code === 'ENOENT';
+
+// The fake's parent, or undefined when the parent is not the process that started it. A spawned
+// process starts in its parent's session (unless it leads a session of its own, from setsid), so a
+// parent in another session is the one that adopted the fake after its starter exited; a parent
+// gone before its session is read exited too. Without /proc (not Linux), or as a session leader,
+// the parent is taken as it is. A subreaper or a pid namespace's init in the fake's own session
+// that adopted it before this ran passes for its starter; outputClosed() tells that case.
+function starter(): number | undefined {
+  const parent = process.ppid;
+  let own: string;
+  try {
+    own = sessionOf('self');
+  } catch (error) {
+    if (missing(error)) {
+      return parent;
+    }
+    throw error;
+  }
+  if (own === String(process.pid)) {
+    return parent;
+  }
+  try {
+    return sessionOf(parent) === own ? parent : undefined;
+  } catch (error) {
+    if (missing(error)) {
+      return undefined;
+    }
+    throw error;
+  }
+}
+
+const NOTHING = Buffer.alloc(0);
+
+// Whether the process that read the fake's stdout or stderr is gone, whoever the fake's parent is
+// now. Node starts a child's 'pipe' stdio as a socket pair: a write of no bytes sends nothing while
+// the other end is open and fails with EPIPE once it is closed (Node ignores SIGPIPE). To a pipe, a
+// file, a terminal or /dev/null it writes nothing and tells nothing; a closed fd (EBADF) tells
+// nothing either.
+function outputClosed(): boolean {
+  return [1, 2].some((fd) => {
+    try {
+      writeSync(fd, NOTHING);
+      return false;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'EPIPE') {
+        return true;
+      }
+      if (code === 'EBADF') {
+        return false;
+      }
+      throw error;
+    }
+  });
+}
 const argv = process.argv.slice(2);
 // The health checks' login status (SF-153): logged in, like the real CLI's `claude auth status`;
 // nothing is logged and no turn is taken.
@@ -468,9 +536,15 @@ lines.on('line', (line) => {
   }
 });
 
-// Resolves once the turn's waitFile exists (at once without one).
+// Resolves once the turn's waitFile exists (at once without one). A fake whose test is gone has
+// nothing left to wait for (SF-364): it exits with code 1 once its HOME folder no longer exists, its
+// parent is no longer the process that started it, or the process that read its output is gone. A
+// holdOpen turn stays until its test kills it.
 async function released(): Promise<void> {
   while (turn.waitFile !== undefined && !existsSync(join(home, turn.waitFile))) {
+    if (turn.holdOpen !== true && (!existsSync(home) || process.ppid !== startedBy || outputClosed())) {
+      process.exit(1);
+    }
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
 }

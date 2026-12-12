@@ -3,7 +3,9 @@
 // packages, no child inherits a cache setting, and a cache that cannot be written changes nothing
 // the user sees. Each test runs a copy of the built CLI (dist/src, package.json and a link to
 // node_modules) in an environment of its own without cache settings (the test runner's
-// NODE_COMPILE_CACHE stays out). Timing is not asserted.
+// NODE_COMPILE_CACHE stays out). Timing is not asserted. And the Task file's points at a job's
+// start (sf serve, end to end): an omitted key or an allowed value starts, any other value is
+// refused before a job exists, and the value frozen in job.json stays across Task edits and Resume.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { chmod, cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
@@ -11,6 +13,10 @@ import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { JobStore } from '../src/jobs.js';
+import { writeTask } from '../src/task-file.js';
+import { call, newEnv, newRepo, refused, runCli, script, serve, stop, task, turnsStarted, waitFor } from './support/harness.js';
+import { LONG } from './support/pause.js';
 
 // The tests run from dist/test: the built sources are dist/src, the package two levels up.
 const BUILT_SRC = fileURLToPath(new URL('../src/', import.meta.url));
@@ -137,4 +143,54 @@ test('sf --help: the same output and status with a writable cache and with an em
   assert.deepEqual(withoutCache, withCache);
   assert.deepEqual(await readdir(cacheDir), []);
   assert.deepEqual(await readdir(readOnlyEnv.TMPDIR!), []);
+});
+
+test('points at Start: an omitted key starts unpointed, an allowed value is frozen in job.json and kept across a Task edit and Resume; any other value, blank included, is refused before a job exists', async () => {
+  const env = await newEnv('start-points');
+  const repo = await newRepo(env, 'start-points-repo', false);
+  const jobs = new JobStore(env.state);
+  const put = (ticket: string, line: string): Promise<unknown> =>
+    writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, ticket, task(ticket, 'Points').replace('---\n', `---\n${line}`), jobs);
+  await put('P-1', 'points: 5\n');
+  await put('P-2', '');
+  await put('P-3', 'points: "13" # a big one\n');
+  const bad = ['points:\n', 'points: 4\n', 'points: 0\n', 'points: 21\n', 'points: 05\n', 'points: five\n', 'points: 8.0\n'];
+  for (const [index, line] of bad.entries()) {
+    await put(`B-${index}`, line);
+  }
+  await script(env, [{ delayMs: LONG }, { write: { 'a.txt': 'a\n' } }, { write: { 'b.txt': 'b\n' } }, { write: { 'c.txt': 'c\n' } }]);
+  const served = await serve(env);
+  try {
+    for (const index of bad.keys()) {
+      const error = await refused(served, 'start', { workspace: 'app', ticket: `B-${index}` });
+      assert.equal(error.code, 'invalid_content', bad[index]);
+      assert.equal(error.message, 'points must be one of 1, 2, 3, 5, 8, 13, or the key left out.');
+      assert.equal(await jobs.read('app', `B-${index}`), undefined);
+    }
+
+    await call(served, 'start', { workspace: 'app', ticket: 'P-1' });
+    await turnsStarted(env, 1);
+    assert.equal((await jobs.read('app', 'P-1'))!.points, 5);
+    // Paused, the Task file says 8 now (and, once more, a value that is not allowed): Resume keeps 5.
+    assert.equal((await runCli(env, ['pause', 'app', 'P-1'])).code, 0);
+    await put('P-1', 'points: 8\n');
+    assert.equal((await runCli(env, ['resume', 'app', 'P-1'])).code, 0);
+    await waitFor(served, 'P-1', 'awaiting_review', 1);
+    const resumed = (await jobs.read('app', 'P-1'))!;
+    assert.match(await readFile(join(repo, '.software-factory', 'P-1.md'), 'utf8'), /^points: 8$/m);
+    assert.equal(resumed.points, 5);
+    assert.equal((await jobs.readTaskCopy('app', 'P-1'))!.includes('points: 8'), true);
+
+    await call(served, 'start', { workspace: 'app', ticket: 'P-2' });
+    await waitFor(served, 'P-2', 'awaiting_review', 1);
+    const unpointed = (await jobs.read('app', 'P-2'))!;
+    assert.equal('points' in unpointed, false);
+    assert.doesNotMatch(await readFile(join(jobs.dir('app', 'P-2'), 'job.json'), 'utf8'), /"points"/);
+
+    await call(served, 'start', { workspace: 'app', ticket: 'P-3' });
+    await waitFor(served, 'P-3', 'awaiting_review', 1);
+    assert.equal((await jobs.read('app', 'P-3'))!.points, 13);
+  } finally {
+    await stop(served);
+  }
 });

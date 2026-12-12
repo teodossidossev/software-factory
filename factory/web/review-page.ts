@@ -56,6 +56,7 @@ function leavePages(): void {
   byId('digest').hidden = true;
   leaveDigest();
   byId('stats').hidden = true;
+  byId('goals').hidden = true;
   byId('merge-requests').hidden = true;
   byId('skills').hidden = true;
   byId('worklog').hidden = true;

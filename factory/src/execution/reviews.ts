@@ -39,6 +39,7 @@ import { markedGroups } from './prompts.js';
 import { QuickFixStep } from './quick-fix-step.js';
 import { exists, type FixOptions, type RunningReview } from './shared.js';
 import { recordClaudeReview, recordGate, recordSimplify, recordSimplifyInterrupted } from './review-result-hooks.js';
+import { recordSettle } from '../user-actions.js';
 
 // The stops whose settlement moves the job on by itself once nothing is left to settle (src/stops.ts:
 // escalated, review_disputed). A churn stop's settlement is only recorded: the job stays needs_human, and sf say moves it on.
@@ -419,6 +420,7 @@ export class ReviewsPart {
         throw new FactoryError('invalid_state', ledger);
       }
       await this.#store.jobs.writeLedger(workspaceName, ticket, ledger);
+      await recordSettle(this.#store.jobs, workspaceName, ticket, job.iteration, ledger, id);
       const status = ledger.find((entry) => entry.id === id)!.status;
       const waiting = unsettled(ledger).map((entry) => entry.id);
       const code = job.error?.code;

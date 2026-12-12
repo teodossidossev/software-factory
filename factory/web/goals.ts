@@ -1,0 +1,256 @@
+// goals.js, the dashboard's script right after reports.js (DASHBOARD_SCRIPTS in src/dashboard.ts),
+// built from web/goals.ts into dist/web/: the Goals page (#goals), beside Stats. One weekly table
+// of the Tasks that landed (Monday weeks, local time), each week's series per point with its points
+// and coverage, the user's actions by kind and the findings at Accept, and below each week, on a
+// click, its Tasks with their timestamps; then the coverage, the scan's omissions and the metrics
+// that have no data yet. It reuses the Stats page's table, section and format helpers (reports.js).
+// A classic script, loaded in order with defer, sharing the page's globals with the others. This
+// file has no import or export on purpose: the compiler keeps it a script, so its top-level names
+// stay the page's globals.
+'use strict';
+
+// The Goals page: the workspace chosen (null: all), the payload as last read, a read's error, the
+// read under way, and the weeks whose Tasks are shown. In page memory only; read on open, on a
+// change and on Refresh, never on a timer.
+const gl: {
+  workspace: string | null;
+  data: GoalsPayload | null;
+  error: string | null;
+  load: number;
+  open: Set<string>;
+} = { workspace: null, data: null, error: null, load: 0, open: new Set() };
+
+// The metrics the page names without data yet.
+const GL_DEFERRED: readonly string[] = [
+  'Exact merge time on the Git host', 'Complete Task check and last review usage', 'Question response time', 'Plan approvals', 'Findings of human MR reviews', 'Bugs after the merge',
+];
+
+function openGoals(): void {
+  if (ui.job !== null) {
+    leaveJob();
+  }
+  if (state.drawer !== null) {
+    hideDrawer();
+  }
+  ui.screen = 'goals';
+  ui.job = null;
+  ui.ticket = null;
+  ui.pending = false;
+  byId('board').hidden = true;
+  byId('job').hidden = true;
+  byId('ticket').hidden = true;
+  leavePages();
+  const page = byId('goals');
+  page.hidden = false;
+  renderGoals();
+  setHash();
+  page.querySelector<HTMLElement>('[data-back]')?.focus();
+  void loadGoals();
+}
+
+// One read of the payload; its answer is applied only when it is the last read and the page is shown.
+async function loadGoals(): Promise<void> {
+  gl.load += 1;
+  const load = gl.load;
+  const path = `api/goals${gl.workspace === null ? '' : `?workspace=${encodeURIComponent(gl.workspace)}`}`;
+  try {
+    const data = payload<GoalsPayload>(await getText(path));
+    if (load !== gl.load || ui.screen !== 'goals') {
+      return;
+    }
+    gl.data = data;
+    gl.error = null;
+  } catch (error) {
+    if (load !== gl.load || ui.screen !== 'goals') {
+      return;
+    }
+    gl.error = errorMessage(error);
+  }
+  renderGoals();
+}
+
+const glTime = (ts: string | null): string => (ts === null ? 'unknown' : localTime(ts).slice(0, 16));
+const glShare = (part: number | null): string => (part === null ? '—' : `${Math.round(part * 100)}%`);
+
+// A series' cell: its value per point, then its points, coverage and what is missing.
+function glSeries(series: GoalsSeries, format: (value: number) => string): HTMLElement {
+  const cell = el('div');
+  cell.append(el('div', '', series.per_point === null ? '—' : `${format(series.per_point)} / pt`));
+  const notes = [`${stCount(series.points)} pt`, `${glShare(series.covered)} covered`];
+  if (series.partial > 0) {
+    notes.push(`${series.partial} partial`);
+  }
+  if (series.unknown > 0) {
+    notes.push(`${series.unknown} unknown`);
+  }
+  if (series.unpointed > 0) {
+    notes.push(`${series.unpointed} without points`);
+  }
+  cell.append(el('div', 'muted fs12', notes.join(' · ')));
+  return cell;
+}
+
+// A Task's measurement: the sum of the known ones, partial or unknown said.
+function glMeasure(measure: GoalsMeasure, format: (value: number) => string): string {
+  if (measure.value === null) {
+    return measure.unknown > 0 ? 'unknown' : '—';
+  }
+  return measure.unknown > 0 ? `${format(measure.value)} (partial, ${measure.unknown} unknown)` : format(measure.value);
+}
+
+const glActions = (actions: GoalsActions): string => `${actions.say} / ${actions.settle} / ${actions.accept} / ${actions.quick_fix}`;
+// The findings at Accept: the known count, with the Accepts whose count is unknown said.
+const glFindings = (known: number, unknown: number): string => (unknown > 0 ? `${known} (partial, ${unknown} unknown)` : String(known));
+
+// A week's Tasks with their timestamps.
+function glTickets(week: GoalsWeek): HTMLElement {
+  const head = ['Task', 'Points', 'Runs', 'First Task write', 'First ready', 'Observed landing', 'Write → ready', 'Write → landing', 'Claude USD', 'Claude tokens', 'Codex tokens', 'Say / Settle / Accept / Quick fix', 'Findings at Accept'];
+  return stTable(head, week.tickets.map((ticket) => [
+    `${ticket.workspace}/${ticket.ticket}`, ticket.points === null ? 'no points' : String(ticket.points), String(ticket.runs), glTime(ticket.first_write), glTime(ticket.first_ready),
+    `${glTime(ticket.landed_at)} (${ticket.landing === 'merge_request' ? 'merge request' : 'on the target'})`,
+    ticket.to_ready_s === null ? 'unknown' : stDuration(ticket.to_ready_s), ticket.to_merge_s === null ? 'unknown' : stDuration(ticket.to_merge_s),
+    glMeasure(ticket.claude_usd, stMoney), glMeasure(ticket.claude_tokens, stTokens), glMeasure(ticket.codex_tokens, stTokens),
+    `${glActions(ticket.actions)}${ticket.actions_partial ? ' (partial)' : ''}`, glFindings(ticket.findings_at_accept, ticket.findings_unknown),
+  ]));
+}
+
+// The weekly table: one row per week, newest first, and below a week shown open its Tasks.
+function glWeeks(data: GoalsPayload): HTMLElement {
+  const section = stSection('Weekly delivery');
+  section.append(el('p', 'muted fs13', 'Weeks start on Monday, local time; a Task counts in the week of its first observed landing. Per point: the sum of the measurements over the points of the Tasks that have both. Elapsed time runs from the first recorded Task write. Claude USD is the SDK\'s API-equivalent cost; Codex USD is not available.'));
+  const head = ['Week', 'Tasks', 'Points', 'Write → landing', 'Write → ready', 'Claude USD', 'Claude tokens', 'Codex tokens', 'Say / Settle / Accept / Quick fix', 'Findings at Accept', ''];
+  const table = stTable(head, []);
+  const tbody = table.querySelector('tbody')!;
+  for (const week of data.weeks) {
+    const row = el('tr');
+    const shown = gl.open.has(week.week);
+    let toggle: Node = document.createTextNode('');
+    if (week.tickets.length > 0) {
+      const node = button('btn small', shown ? 'Hide Tasks' : `Show ${week.tickets.length} Task${week.tickets.length === 1 ? '' : 's'}`, { gl: `week-${week.week}` });
+      node.setAttribute('aria-expanded', String(shown));
+      node.addEventListener('click', () => {
+        if (!gl.open.delete(week.week)) {
+          gl.open.add(week.week);
+        }
+        renderGoals();
+      });
+      toggle = node;
+    }
+    const actions = el('div');
+    actions.append(el('div', '', glActions(week.actions)));
+    if (week.actions_partial > 0) {
+      actions.append(el('div', 'muted fs12', `${week.actions_partial} with partial counts`));
+    }
+    const cells: Array<string | Node> = [
+      week.week, String(week.completed), `${week.points} (${week.pointed} of ${week.completed} pointed)`,
+      glSeries(week.to_merge, stDuration), glSeries(week.to_ready, stDuration), glSeries(week.claude_usd, stMoney), glSeries(week.claude_tokens, stTokens), glSeries(week.codex_tokens, stTokens),
+      actions, glFindings(week.findings_at_accept, week.findings_unknown), toggle,
+    ];
+    for (const cell of cells) {
+      const td = el('td');
+      td.append(cell);
+      row.append(td);
+    }
+    tbody.append(row);
+    if (shown) {
+      const detail = el('tr', 'gl-detail');
+      const td = el('td');
+      td.setAttribute('colspan', String(head.length));
+      td.append(glTickets(week));
+      detail.append(td);
+      tbody.append(detail);
+    }
+  }
+  section.append(table);
+  return section;
+}
+
+// The coverage, the scan's omissions and the metrics without data.
+function glCoverage(data: GoalsPayload): HTMLElement[] {
+  const coverage = stSection('Coverage');
+  coverage.append(stTiles(
+    stTile('Tasks landed', String(data.coverage.completed)), stTile('With points', String(data.coverage.pointed)),
+    stTile('Merged, landing time unknown', String(data.coverage.undated.length), 'outside the weeks'),
+  ));
+  if (data.coverage.undated.length > 0) {
+    coverage.append(el('p', 'muted fs13', `Merged without an observed landing time: ${data.coverage.undated.map((ref) => `${ref.workspace}/${ref.ticket}`).join(', ')}.`));
+  }
+  const { truncated, unreadable, events_skipped: skipped } = data.notes;
+  const omissions = [
+    truncated > 0 ? `${truncated} older job${truncated === 1 ? '' : 's'} left out (scan limit)` : null,
+    unreadable > 0 ? `${unreadable} file${unreadable === 1 ? '' : 's'} could not be read` : null,
+    skipped > 0 ? `${skipped} event log${skipped === 1 ? '' : 's'} too large to read` : null,
+  ].filter((line): line is string => line !== null);
+  coverage.append(el('p', 'muted fs13', omissions.length === 0 ? 'Scan: nothing left out.' : `Scan: ${omissions.join('; ')}.`));
+  const deferred = stSection('Not measured yet');
+  deferred.append(stTable(['Metric', ''], GL_DEFERRED.map((name) => [name, 'No data yet'])));
+  return [coverage, deferred];
+}
+
+function renderGoals(): void {
+  if (ui.screen !== 'goals') {
+    return;
+  }
+  const page = byId('goals');
+  const data = gl.data;
+  const backButton = button('btn back', '← Board ', { back: '', gl: 'back' });
+  backButton.append(el('span', 'kbd', 'Esc'));
+  backButton.setAttribute('title', 'Back to the board (Esc)');
+  const t1 = el('div', 't1');
+  t1.append(el('span', 'title', 'Goals'));
+  const pick = el('select', 'dg-pick');
+  pick.setAttribute('aria-label', 'Workspace');
+  pick.dataset.gl = 'workspace';
+  const names = [...new Set([...(data?.workspaces ?? []), ...(gl.workspace === null ? [] : [gl.workspace])])];
+  for (const [value, text] of [['', 'All workspaces'], ...names.map((name): [string, string] => [name, name])] as Array<[string, string]>) {
+    const option = el('option', '', text);
+    option.value = value;
+    pick.append(option);
+  }
+  pick.value = gl.workspace ?? '';
+  pick.addEventListener('change', () => {
+    gl.workspace = pick.value === '' ? null : pick.value;
+    renderGoals();
+    void loadGoals();
+  });
+  const refresh = button('btn', 'Refresh', { gl: 'refresh' });
+  refresh.addEventListener('click', () => void loadGoals());
+  const tools = el('div', 'tools');
+  tools.append(pick, refresh);
+  const t2 = el('div', 't2');
+  if (data !== null) {
+    t2.append(el('span', '', `${data.workspace ?? 'All workspaces'} · as of ${localTime(data.generated_at).slice(11, 16)}`));
+  }
+  const head = el('header', 'jhead');
+  head.append(backButton, t1, tools, t2);
+  const body = el('div', 'st-body');
+  if (gl.error !== null) {
+    const card = el('div', 'card2');
+    const retry = button('btn', 'Retry', { gl: 'retry' });
+    retry.addEventListener('click', () => void loadGoals());
+    card.append(el('p', 'err-text fs13', `The goals could not be read (${gl.error}).`), retry);
+    body.append(card);
+  } else if (data === null) {
+    body.append(el('p', 'muted fs13', 'Loading the goals…'));
+  } else {
+    if (data.weeks.length === 0) {
+      const card = el('div', 'card2');
+      card.append(el('p', 'fs13', 'No data yet: no Task has an observed landing.'));
+      body.append(card);
+    } else {
+      body.append(glWeeks(data));
+    }
+    body.append(...glCoverage(data));
+  }
+  // The focus stays on the control it was on; the scroll where it was.
+  const active = document.activeElement;
+  const focused = active !== null && page.contains(active) && hasDataset(active) ? active.dataset?.gl : undefined;
+  const scroll = page.querySelector('.form2')?.scrollTop ?? 0;
+  const wrap = el('div', 'form2');
+  wrap.append(body);
+  page.replaceChildren(head, wrap);
+  wrap.scrollTop = scroll;
+  if (focused !== undefined) {
+    [...page.querySelectorAll<HTMLElement>('[data-gl]')].find((node) => node.dataset.gl === focused)?.focus();
+  }
+}

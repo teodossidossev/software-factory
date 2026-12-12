@@ -10,7 +10,7 @@ import { writeFileAtomic } from './atomic.js';
 import { validContinues } from './continues.js';
 import { FactoryError } from './errors.js';
 import { runGit } from './git.js';
-import { TERMINAL_STATES, type JobStore } from './jobs.js';
+import { TASK_POINTS, type TaskPoints, TERMINAL_STATES, type JobStore } from './jobs.js';
 import { type Workspace, WORKSPACE_NAME_PATTERN } from './registry.js';
 
 export const TICKET_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -107,6 +107,20 @@ export function taskAgreedFiles(fields: Map<string, string>): number | undefined
 // the gate budget.
 export function taskImportant(fields: Map<string, string>): boolean {
   return fields.get('important') === 'true';
+}
+
+// The Task's points: `points:` with one of TASK_POINTS, undefined without the key. Any other value,
+// an empty one included, is refused with invalid_content and the values allowed.
+export function taskPoints(fields: Map<string, string>): TaskPoints | undefined {
+  const value = fields.get('points');
+  if (value === undefined) {
+    return undefined;
+  }
+  const points = TASK_POINTS.find((allowed) => String(allowed) === value);
+  if (points === undefined) {
+    throw new FactoryError('invalid_content', `points must be one of ${TASK_POINTS.join(', ')}, or the key left out.`);
+  }
+  return points;
 }
 
 // Which slice of a task a Task is (Handbook: Slicing a solution): `part_of: <ticket>`,

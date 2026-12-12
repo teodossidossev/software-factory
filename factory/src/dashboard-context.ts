@@ -14,6 +14,7 @@ import { sameSecret } from './http.js';
 import type { JobStore } from './jobs.js';
 import type { PlannerSession } from './planner-session.js';
 import { WORKSPACE_NAME_PATTERN } from './registry.js';
+import type { Goals } from './goals.js';
 import type { Stats } from './stats.js';
 import { TICKET_PATTERN } from './task-file.js';
 import type { TicketHistory } from './ticket-history.js';
@@ -30,7 +31,7 @@ export interface DashboardCookie {
 // setup, checks, queue, digests, health, planner, issues, worklog and prototypes as startDashboard
 // got them (the last eight undefined without). tokenText and cookies: the token and the cookie of a token
 // visit on each side (the local name set once the listener has its port). files: the page's static files and
-// scripts by path. streams: the open event streams. toolCalls, changes, history and stats: the
+// scripts by path. streams: the open event streams. toolCalls, changes, history, stats and goals: the
 // readers with their caches. send, empty, body and refuseRead: the answers every module writes. jobsOf: the
 // jobs as api/jobs and the jobs events send them. origin: the exact origin of the page, set once
 // the listener has its port and read at call time.
@@ -58,6 +59,7 @@ export interface DashboardContext {
   readonly changes: Changes;
   readonly history: TicketHistory;
   readonly stats: Stats;
+  readonly goals: Goals;
   readonly send: (stream: Stream, event: string, data: unknown) => void;
   readonly empty: (res: ServerResponse, status: number, headers?: Record<string, string>) => void;
   readonly body: (res: ServerResponse, type: string, data: string | Buffer) => void;

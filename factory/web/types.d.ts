@@ -945,6 +945,90 @@ interface StatsPayload {
   notes: { truncated: number; unreadable: number; events_skipped: number; digest_excluded: boolean };
 }
 
+// The Goals page's payload, api/goals: src/goals.ts GoalsPayload and its parts (named Goals* here).
+// A Task's measurements of one kind: src/goals.ts GoalsMeasure.
+interface GoalsMeasure {
+  value: number | null;
+  known: number;
+  unknown: number;
+}
+
+// The user's actions by kind: src/goals.ts GoalsActions.
+interface GoalsActions {
+  say: number;
+  settle: number;
+  accept: number;
+  quick_fix: number;
+}
+
+// One landed Task with its timestamps: src/goals.ts GoalsTicket.
+interface GoalsTicket {
+  workspace: string;
+  ticket: string;
+  points: number | null;
+  runs: number;
+  first_write: string | null;
+  first_start: string;
+  first_ready: string | null;
+  landed_at: string;
+  landing: 'merge_request' | 'merged_on_target';
+  to_merge_s: number | null;
+  to_ready_s: number | null;
+  claude_usd: GoalsMeasure;
+  claude_tokens: GoalsMeasure;
+  codex_tokens: GoalsMeasure;
+  actions: GoalsActions;
+  actions_partial: boolean;
+  findings_at_accept: number;
+  findings_unknown: number;
+}
+
+// One series of a week: src/goals.ts GoalsSeries.
+interface GoalsSeries {
+  sum: number;
+  points: number;
+  tasks: number;
+  per_point: number | null;
+  covered: number | null;
+  partial: number;
+  unknown: number;
+  unpointed: number;
+}
+
+// One week, Monday first: src/goals.ts GoalsWeek.
+interface GoalsWeek {
+  week: string;
+  completed: number;
+  pointed: number;
+  points: number;
+  to_merge: GoalsSeries;
+  to_ready: GoalsSeries;
+  claude_usd: GoalsSeries;
+  claude_tokens: GoalsSeries;
+  codex_tokens: GoalsSeries;
+  actions: GoalsActions;
+  actions_partial: number;
+  findings_at_accept: number;
+  findings_unknown: number;
+  tickets: GoalsTicket[];
+}
+
+// A confirmed merge without a landing time: src/goals.ts GoalsTicketRef.
+interface GoalsTicketRef {
+  workspace: string;
+  ticket: string;
+}
+
+// The payload: src/goals.ts GoalsPayload.
+interface GoalsPayload {
+  generated_at: string;
+  workspace: string | null;
+  workspaces: string[];
+  weeks: GoalsWeek[];
+  coverage: { completed: number; pointed: number; undated: GoalsTicketRef[] };
+  notes: { truncated: number; unreadable: number; events_skipped: number };
+}
+
 // A health check's status: src/health.ts HEALTH_STATUSES. off is "not configured" and counts as green.
 type HealthStatus = 'ok' | 'recovering' | 'down' | 'off';
 

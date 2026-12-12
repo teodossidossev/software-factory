@@ -851,9 +851,11 @@ pre.raw.doc .heading { font-weight: 700; }
 /* Stats: a full page like the digest's, up to 1440 px wide; tiles in a grid, the charts two
    per row from 900 px and one below, tables that scroll in their own box. The charts are inline SVG
    whose colours are classes over the theme tokens (no style attribute: the CSP has no unsafe-inline). */
-#stats, #skills { position: fixed; inset: 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6; padding-top: env(safe-area-inset-top, 0px); padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }
-#stats .jhead .t1 .title, #skills .jhead .t1 .title { font-size: 16px; font-weight: 600; }
-#stats .jhead .tools { flex-wrap: wrap; }
+#stats, #goals, #skills { position: fixed; inset: 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6; padding-top: env(safe-area-inset-top, 0px); padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }
+#stats .jhead .t1 .title, #goals .jhead .t1 .title, #skills .jhead .t1 .title { font-size: 16px; font-weight: 600; }
+#stats .jhead .tools, #goals .jhead .tools { flex-wrap: wrap; }
+/* Goals: the weekly table of .st-table; a week opened by its toggle shows its Tasks in a row of their own below it. */
+#goals .gl-detail > td { white-space: normal; padding: 4px 8px 12px 24px; background: var(--panel); }
 .st-body { max-width: 1440px; margin: 0 auto; display: grid; gap: 18px; min-width: 0; }
 .st-sec { display: grid; gap: 10px; min-width: 0; }
 .st-sec > h3 { margin: 0; font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }

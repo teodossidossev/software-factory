@@ -42,6 +42,7 @@ import { checkNotInCheckout, cutOffError } from './errors.js';
 import { evidenceLines } from './evidence-lines.js';
 import { changeNote, type FixPack, freshFixPrompt, implementCommand, readJobFindings } from './prompts.js';
 import { exists, type FixOptions, type Live } from './shared.js';
+import { recordSay } from '../user-actions.js';
 
 type Success = Extract<IdleOutcome, { ok: true }>;
 
@@ -775,6 +776,7 @@ export class TurnsPart {
       const change = job.task_sha256 === undefined ? undefined : await this.#peers.control.taskChange(workspace, job);
       job = await this.#peers.start.syncTask(workspace, job);
       let text = note === '' ? message : `${message}\n\n${note}`;
+      let said: string | undefined;
       if (record !== undefined) {
         await this.#store.jobs.appendEvent(workspaceName, ticket, { ts: now(), iteration: job.iteration, type: 'quick_fix', action: 'asked', from: record.from });
         // from: ready_for_human_review, handed_over (checkQuickFix)
@@ -783,12 +785,14 @@ export class TurnsPart {
       } else if (job.state !== 'working') {
         // from: awaiting_review, needs_human, ready_for_human_review, handed_over (checkSay; working changes no state)
         job = await this.#store.transition({ ...withoutQuickFix(job), ...restart }, 'working', 'say');
+        said = job.updated_at;
       } else if (job.quick_fix !== undefined) {
         job = withoutQuickFix(job);
         await this.#store.jobs.write(job);
       }
       // The user's own message (a planner note or last review comments they sent too); the held-back note goes in it on their behalf.
       session.send(factoryPrompt(this.withChange(text, ticket, change), ticket, job.iteration + 1, this.imagesLine(job), job.base_commit, workspace.testCommand !== undefined), DENIED_TOOLS, undefined, 'user');
+      if (!quick) await recordSay(this.#store.jobs, workspaceName, ticket, job.iteration, said);
       return { state: job.state, queued };
     });
   }

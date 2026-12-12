@@ -101,8 +101,9 @@ test('dashboard: token, static files with the security headers, 404 and 405 with
     // SF-309-4: the job page's last review panel, last-review.js, right after composer.js; SF-326-3:
     // the words of the stops, stop-words.js, right before header.js; SF-333: the Worklog page,
     // worklog.js and its day editor worklog-day.js, right after reports.js; SF-359: the job page's
-    // Review results section, review-results.js, right after last-review.js).
-    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'pin-selector.js', 'job-screens.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'board.js', 'coordinator.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'skills.js', 'health.js', 'pins.js', 'main.js']);
+    // Review results section, review-results.js, right after last-review.js; SF-363: the Goals
+    // page, goals.js, right after reports.js).
+    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'pin-selector.js', 'job-screens.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'board.js', 'coordinator.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'goals.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'skills.js', 'health.js', 'pins.js', 'main.js']);
     // SF-136: every script of DASHBOARD_SCRIPTS is served as JavaScript, each with its own text (its
     // header names it); SF-137: none is longer than 2,500 lines.
     for (const file of DASHBOARD_SCRIPTS) {
@@ -517,6 +518,30 @@ test('dashboard (SF-117): GET api/stats with days 7, 30 or 90 and a workspace; a
   });
 });
 
+test('dashboard (SF-363): GET api/goals with no query or one workspace, with the token only; any other key, a repeated key, a bad name or a longer path is an empty 404; POST is 405', async () => {
+  await withDashboard('dash-goals', fakeActions(), async (dashboard, { jobs, job }) => {
+    const base = dashboard.url;
+    await jobs.write({ ...job, workspace: 'web', ticket: 'W-1', branch: 'W-1-x', state: 'pushed' });
+    await jobs.appendEvent('web', 'W-1', { ts: new Date().toISOString(), iteration: 0, type: 'merged_on_target', commit: null, target: 'main' });
+    const all = await fetchRaw(new URL('api/goals', base));
+    assert.deepEqual([all.status, all.headers['content-type']], [200, 'application/json; charset=utf-8']);
+    const payload = JSON.parse(all.body);
+    assert.deepEqual([payload.workspace, payload.workspaces, payload.coverage.completed], [null, ['app', 'web'], 1]);
+    assert.deepEqual(payload.weeks[0].tickets.map((row: { workspace: string; ticket: string }) => `${row.workspace}/${row.ticket}`), ['web/W-1']);
+    const app = JSON.parse((await fetchRaw(new URL('api/goals?workspace=app', base))).body);
+    assert.deepEqual([app.workspace, app.weeks, app.coverage.completed], ['app', [], 0]);
+    for (const path of ['api/goals?days=7', 'api/goals?workspace=app&workspace=web', 'api/goals?workspace=app&x=1', 'api/goals?workspace=../x', 'api/goals?workspace=', 'api/goals/x', 'api/goals/x?workspace=app']) {
+      const reply = await fetchRaw(new URL(path, base));
+      assert.deepEqual([reply.status, reply.body], [404, ''], path);
+    }
+    // Without the token in the path nothing is answered.
+    const bare = await fetchRaw(new URL('/api/goals', base));
+    assert.deepEqual([bare.status, bare.body], [404, '']);
+    const post = await act(base, 'api/goals', {});
+    assert.deepEqual([post.status, post.headers.allow], [405, 'GET']);
+  });
+});
+
 test('dashboard (SF-129): api/jobs and the detail carry the stop\'s canonical row, the actions in order and every availability; the detail its settle_ids', async () => {
   await withDashboard('dash-stops', fakeActions(), async (dashboard, { jobs, job }) => {
     const base = dashboard.url;
@@ -628,6 +653,7 @@ test('dashboard (SF-140): every GET route of the table answers with its status, 
       ['api/workspaces', JSON_TYPE, (body) => assert.equal(JSON.parse(body).workspaces[0].name, 'app')],
       ['api/tickets', JSON_TYPE, (body) => assert.deepEqual(JSON.parse(body).tickets.map((row: { ticket: string }) => row.ticket), ['T-5'])],
       ['api/stats?days=7', JSON_TYPE, (body) => assert.equal(typeof JSON.parse(body), 'object')],
+      ['api/goals', JSON_TYPE, (body) => assert.deepEqual(JSON.parse(body).weeks, [])],
       ['api/digests', JSON_TYPE, (body) => assert.deepEqual(JSON.parse(body), { running: false, digests: [] })],
       ['api/digests/d1', JSON_TYPE, (body) => assert.deepEqual(JSON.parse(body), record)],
       ['api/tickets/app/T-5/page', JSON_TYPE, (body) => assert.equal(JSON.parse(body).ticket.ticket, 'T-5')],

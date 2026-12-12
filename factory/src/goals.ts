@@ -1,0 +1,469 @@
+// The Goals page: the Tasks the factory delivered, by the week of their first confirmed landing,
+// computed from the state directory and only read from it (the records: src/goals-records.ts).
+//
+// A Task is a workspace and a ticket, counted once: its jobs are the job directories of the ticket
+// that are archived or finished (a running job has not landed and is no earlier run of a landed
+// Task), within the Stats page's scan limit (the newest STATS_MAX_JOBS), created up to its first landing (the earliest merge_request event
+// with mr_state merged, or merged_on_target event, of any of them: the "observed landing"), and its
+// points the frozen points of the job that landed. Its week is the Monday-start week of that
+// landing in the factory's local time. A confirmed merge without a landing time (job.json's merge
+// request merged, or a landing event whose time cannot be read, and no dated one) is only counted
+// in the coverage, outside the weeks. Of those jobs only the facts up to the landing count (each
+// dated fact by its time; an attempt without a start, which no time places, as unknown usage).
+//
+// For each Task: its elapsed time from the first recorded Task write (the earliest written or
+// edited history entry before its first Start; created, the skeleton, is not one) to the landing
+// and to its first ready (the earliest change to ready_for_human_review or handed_over); its usage:
+// Claude's USD (the SDK's API-equivalent cost: Implementer meta.json costs, the review,
+// simplification, last review and Task check attempts), Claude's tokens (the SDK result event of
+// each turn of the Implementer and each attempt of the review and the simplification, a turn or
+// attempt without one unknown) and Codex's tokens (input plus output of the gate's attempts and the
+// Task checks' Codex parts); the user's actions (Say and Settle from user_action events, with a
+// legacy job's Say decisions and explicit ledger settlements: a legacy job's counts are partial,
+// whatever survived, and so are those of a job with an action that could not be recorded or with
+// a malformed event-log line, which may have held one; each Accept once; each quick fix asked) and
+// the findings its Accepts went without (a gate override's event count, else its file's; an
+// Accept whose count neither holds is counted as unknown).
+//
+// A week's series divide the sum of the measurements by the sum of the points of the Tasks that
+// have both, with the points, those Tasks' share of every completed Task of the week, the Tasks
+// whose sum is partial, the measurements unknown and the measured Tasks without points. A
+// measurement that is missing, or all zero (no tokens and no cost: a run that did its work always
+// used some), is unknown; an interval that is missing or runs backwards too. The payload holds
+// identifiers, counts, times, measurements and coverage only.
+import { type AcceptMark, type Attempt, GoalsRecords, type JobFacts, type ReadableDir, sameTime, type TokenRole } from './goals-records.js';
+import { type JobStore, type TaskPoints, TERMINAL_STATES } from './jobs.js';
+import { STATS_CACHE_MS, STATS_MAX_JOBS } from './stats.js';
+import { type HistoryEvent, TicketHistory } from './ticket-history.js';
+
+export interface GoalsQuery {
+  // One workspace, or null for every workspace.
+  workspace: string | null;
+}
+
+// A Task's measurements of one kind: the sum of the known ones (null with none), how many are
+// known and how many unknown.
+export interface GoalsMeasure {
+  value: number | null;
+  known: number;
+  unknown: number;
+}
+
+export interface GoalsActions {
+  say: number;
+  settle: number;
+  accept: number;
+  quick_fix: number;
+}
+
+export interface GoalsTicket {
+  workspace: string;
+  ticket: string;
+  points: TaskPoints | null;
+  // The job directories of the Task up to its landing.
+  runs: number;
+  first_write: string | null;
+  first_start: string;
+  first_ready: string | null;
+  landed_at: string;
+  landing: 'merge_request' | 'merged_on_target';
+  // Seconds from first_write; null when either end is missing or the interval runs backwards.
+  to_merge_s: number | null;
+  to_ready_s: number | null;
+  claude_usd: GoalsMeasure;
+  claude_tokens: GoalsMeasure;
+  codex_tokens: GoalsMeasure;
+  actions: GoalsActions;
+  // A count may miss actions: a job claimed before Say and Settle were recorded as user_action
+  // events (with or without legacy counts that survived), an action whose event could not be
+  // written (its job's gap file), or an event log not read.
+  actions_partial: boolean;
+  // The findings its Accepts went without, of those whose count is known; findings_unknown: its
+  // Accepts whose count no record holds (a gate override's event and file without a count).
+  findings_at_accept: number;
+  findings_unknown: number;
+}
+
+// One series of a week: sum over points for the Tasks with both (per_point; null without points),
+// tasks over the week's completed Tasks (covered), and what is missing.
+export interface GoalsSeries {
+  sum: number;
+  points: number;
+  tasks: number;
+  per_point: number | null;
+  covered: number | null;
+  // Of the Tasks counted, those whose sum leaves an unknown measurement out.
+  partial: number;
+  // The unknown measurements (or intervals) of every completed Task of the week.
+  unknown: number;
+  // The Tasks with a measurement but no points.
+  unpointed: number;
+}
+
+export interface GoalsWeek {
+  // The Monday the week starts on, YYYY-MM-DD in local time.
+  week: string;
+  completed: number;
+  pointed: number;
+  points: number;
+  to_merge: GoalsSeries;
+  to_ready: GoalsSeries;
+  claude_usd: GoalsSeries;
+  claude_tokens: GoalsSeries;
+  codex_tokens: GoalsSeries;
+  actions: GoalsActions;
+  // The Tasks whose action counts are partial.
+  actions_partial: number;
+  // The Tasks' known findings at Accept, and their Accepts whose count is unknown.
+  findings_at_accept: number;
+  findings_unknown: number;
+  // In the order they landed.
+  tickets: GoalsTicket[];
+}
+
+export interface GoalsTicketRef {
+  workspace: string;
+  ticket: string;
+}
+
+export interface GoalsNotes {
+  // The job directories left out beyond the Stats page's limit, the files that could not be read,
+  // and the event logs too large to read.
+  truncated: number;
+  unreadable: number;
+  events_skipped: number;
+}
+
+export interface GoalsPayload {
+  generated_at: string;
+  workspace: string | null;
+  workspaces: string[];
+  // Newest first: every week from the current one back to the week of the earliest landing.
+  weeks: GoalsWeek[];
+  // The completed Tasks of the weeks, those with points, and the confirmed merges without a
+  // landing time.
+  coverage: { completed: number; pointed: number; undated: GoalsTicketRef[] };
+  notes: GoalsNotes;
+}
+
+export interface GoalsOptions {
+  now?: () => Date;
+  maxJobs?: number;
+}
+
+const TOKEN_ROLES: readonly TokenRole[] = ['implementer', 'claude_review', 'simplify'];
+const pad = (value: number): string => String(value).padStart(2, '0');
+const dateOf = (date: Date): string => `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+const timeMs = (ts: string): number => Date.parse(ts);
+const earliest = (times: ReadonlyArray<string | null>): string | null =>
+  times.reduce<string | null>((found, ts) => (ts !== null && Number.isFinite(timeMs(ts)) && (found === null || timeMs(ts) < timeMs(found)) ? ts : found), null);
+
+// The Monday (local time) of the week of a time.
+export function mondayOf(ts: string | Date): string {
+  const date = new Date(ts);
+  return dateOf(new Date(date.getFullYear(), date.getMonth(), date.getDate() - ((date.getDay() + 6) % 7)));
+}
+
+// Every Monday from first to last, newest first.
+function weeksBetween(first: string, last: string): string[] {
+  const [year, month, day] = first.split('-').map(Number) as [number, number, number];
+  const weeks: string[] = [];
+  for (let step = 0; ; step += 1) {
+    const week = dateOf(new Date(year, month - 1, day + 7 * step));
+    if (week > last) {
+      break;
+    }
+    weeks.push(week);
+  }
+  return weeks.reverse();
+}
+
+// Seconds from a to b; null when either is missing or b is before a.
+function interval(a: string | null, b: string | null): number | null {
+  if (a === null || b === null || !Number.isFinite(timeMs(a)) || !Number.isFinite(timeMs(b)) || timeMs(b) < timeMs(a)) {
+    return null;
+  }
+  return Math.round((timeMs(b) - timeMs(a)) / 1000);
+}
+
+// A measurement as known (its value) or unknown (null). A USD of 0 or less is unknown: no Claude
+// record (meta.json, a classic record, a sidecar) holds tokens beside its cost, so a zero cost is
+// always a zero cost with zero tokens, and a run that did its work cost something. Codex's tokens count input
+// plus output once (cached input is part of input), and are unknown when every count is zero.
+const usdOf = (usd: number | null | undefined): number | null => (typeof usd === 'number' && usd > 0 ? usd : null);
+function codexOf(tokens: Attempt['codex']): number | null {
+  if (tokens === null || tokens === undefined || tokens.input + tokens.cached_input + tokens.output <= 0) {
+    return null;
+  }
+  return tokens.input + tokens.output;
+}
+
+// The attempts that started up to the landing; one without a start, which no time places before or
+// after it, stays with its usage unknown.
+function attemptsThrough(attempts: readonly Attempt[], landing: string): Attempt[] {
+  return attempts.flatMap((attempt): Attempt[] => {
+    if (attempt.started_at === null) {
+      return [{ ...attempt, ...('usd' in attempt ? { usd: null } : {}), ...('codex' in attempt ? { codex: null } : {}) }];
+    }
+    return timeMs(attempt.started_at) <= timeMs(landing) ? [attempt] : [];
+  });
+}
+
+// A job's facts through the landing: each dated fact up to its time (attemptsThrough).
+export function factsThrough(facts: JobFacts, landing: string): JobFacts {
+  const upTo = (ts: string): boolean => timeMs(ts) <= timeMs(landing);
+  return {
+    ...facts, ready: facts.ready.filter(upTo), results: facts.results.filter((result) => upTo(result.ts)), prompts: facts.prompts.filter(upTo),
+    says: facts.says.filter(upTo), settles: facts.settles.filter((settle) => upTo(settle.ts)), quick_fixes: facts.quick_fixes.filter(upTo),
+    accept_events: facts.accept_events.filter((mark) => upTo(mark.ts)), accept_files: facts.accept_files.filter((mark) => upTo(mark.ts)),
+    attempts: attemptsThrough(facts.attempts, landing), ledger_settlements: facts.ledger_settlements.filter((entry) => upTo(entry.at)), say_decisions: facts.say_decisions.filter(upTo),
+  };
+}
+
+// A job's Claude token measurements: each SDK result event of the Implementer, the review and the
+// simplification (all zero: unknown), and one unknown for each turn or attempt that has no result:
+// the Implementer's turns (its prompts, at least one per iteration it ran) beyond its results, and
+// each iteration's review or simplification attempts beyond that iteration's results.
+export function claudeTokensOf(facts: Pick<JobFacts, 'results' | 'prompts' | 'attempts'>): Array<number | null> {
+  const values: Array<number | null> = facts.results.map((result) => (result.tokens > 0 ? result.tokens : null));
+  const missing = (count: number): null[] => Array.from({ length: Math.max(0, count) }, () => null);
+  const ranOf = (role: TokenRole, iteration?: number | null): number => facts.attempts.filter((attempt) => attempt.step === role && (iteration === undefined || attempt.iteration === iteration)).length;
+  const resultsOf = (role: TokenRole, iteration?: number | null): number => facts.results.filter((result) => result.role === role && (iteration === undefined || result.iteration === iteration)).length;
+  values.push(...missing(Math.max(facts.prompts.length, ranOf('implementer')) - resultsOf('implementer')));
+  for (const role of TOKEN_ROLES.filter((name) => name !== 'implementer')) {
+    for (const iteration of new Set(facts.attempts.filter((attempt) => attempt.step === role).map((attempt) => attempt.iteration))) {
+      values.push(...missing(ranOf(role, iteration) - resultsOf(role, iteration)));
+    }
+  }
+  return values;
+}
+
+function measure(values: ReadonlyArray<number | null>): GoalsMeasure {
+  const known = values.filter((value): value is number => value !== null);
+  return { value: known.length === 0 ? null : known.reduce((total, value) => total + value, 0), known: known.length, unknown: values.length - known.length };
+}
+
+// The Accepts of a job, each once: an event's, then a file's only when no event of the same kind,
+// iteration and time recorded it. An event whose findings are unknown takes the count of the file
+// that records the same Accept; with neither, they stay unknown (null).
+export function acceptsOf(facts: Pick<JobFacts, 'accept_events' | 'accept_files'>): AcceptMark[] {
+  const marks = new Map<string, AcceptMark>();
+  const keyOf = (mark: AcceptMark): string => `${mark.kind}|${mark.iteration}|${timeMs(mark.ts)}`;
+  for (const mark of facts.accept_events) {
+    marks.set(keyOf(mark), mark);
+  }
+  for (const mark of facts.accept_files) {
+    const event = marks.get(keyOf(mark));
+    if (event === undefined) {
+      marks.set(keyOf(mark), mark);
+    } else if (event.findings === null) {
+      marks.set(keyOf(mark), { ...event, findings: mark.findings });
+    }
+  }
+  return [...marks.values()];
+}
+
+// The Says and Settles of a job: its user_action events, with the decision rows of a Say no
+// user_action Say records (a Say that changed the state is recorded at that change's time, the
+// row's: a Say in the same state never matches a row) and the ledger's explicit settlements no
+// user_action Settle of the same entry and time records (a legacy job's: partial).
+export function userActionsOf(facts: Pick<JobFacts, 'says' | 'settles' | 'say_decisions' | 'ledger_settlements'>): { say: number; settle: number; legacy: number } {
+  const legacySays = facts.say_decisions.filter((ts) => !facts.says.some((say) => sameTime(say, ts))).length;
+  const legacySettles = facts.ledger_settlements.filter((entry) => !facts.settles.some((settle) => settle.id === entry.id && sameTime(settle.ts, entry.at))).length;
+  return { say: facts.says.length + legacySays, settle: facts.settles.length + legacySettles, legacy: legacySays + legacySettles };
+}
+
+// A series of a week's Tasks, each read as its value (null: none known) and its unknown count.
+function seriesOf(tickets: readonly GoalsTicket[], read: (ticket: GoalsTicket) => { value: number | null; unknown: number }): GoalsSeries {
+  const series: GoalsSeries = { sum: 0, points: 0, tasks: 0, per_point: null, covered: null, partial: 0, unknown: 0, unpointed: 0 };
+  for (const ticket of tickets) {
+    const { value, unknown } = read(ticket);
+    series.unknown += unknown;
+    if (value === null) {
+      continue;
+    }
+    if (ticket.points === null) {
+      series.unpointed += 1;
+      continue;
+    }
+    series.sum += value;
+    series.points += ticket.points;
+    series.tasks += 1;
+    series.partial += unknown > 0 ? 1 : 0;
+  }
+  series.per_point = series.points > 0 ? series.sum / series.points : null;
+  series.covered = tickets.length > 0 ? series.tasks / tickets.length : null;
+  return series;
+}
+
+const elapsed = (value: number | null): { value: number | null; unknown: number } => ({ value, unknown: value === null ? 1 : 0 });
+const noActions = (): GoalsActions => ({ say: 0, settle: 0, accept: 0, quick_fix: 0 });
+
+function weekOf(week: string, tickets: GoalsTicket[]): GoalsWeek {
+  const actions = noActions();
+  for (const ticket of tickets) {
+    for (const kind of ['say', 'settle', 'accept', 'quick_fix'] as const) {
+      actions[kind] += ticket.actions[kind];
+    }
+  }
+  const pointed = tickets.filter((ticket) => ticket.points !== null);
+  return {
+    week, completed: tickets.length, pointed: pointed.length, points: pointed.reduce((total, ticket) => total + ticket.points!, 0),
+    to_merge: seriesOf(tickets, (ticket) => elapsed(ticket.to_merge_s)), to_ready: seriesOf(tickets, (ticket) => elapsed(ticket.to_ready_s)),
+    claude_usd: seriesOf(tickets, (ticket) => ticket.claude_usd), claude_tokens: seriesOf(tickets, (ticket) => ticket.claude_tokens),
+    codex_tokens: seriesOf(tickets, (ticket) => ticket.codex_tokens), actions, actions_partial: tickets.filter((ticket) => ticket.actions_partial).length,
+    findings_at_accept: tickets.reduce((total, ticket) => total + ticket.findings_at_accept, 0), findings_unknown: tickets.reduce((total, ticket) => total + ticket.findings_unknown, 0), tickets,
+  };
+}
+
+export class Goals {
+  readonly #jobs: JobStore;
+  readonly #now: () => Date;
+  readonly #maxJobs: number;
+  readonly #history: TicketHistory;
+  readonly records: GoalsRecords;
+  readonly #payloads = new Map<string, { at: number | null; payload: Promise<GoalsPayload> }>();
+  // One computation at a time: the kept records are never read and changed by two at once.
+  #chain: Promise<unknown> = Promise.resolve();
+
+  constructor(stateDir: string, jobs: JobStore, options: GoalsOptions = {}) {
+    this.#jobs = jobs;
+    this.#now = options.now ?? (() => new Date());
+    this.#maxJobs = options.maxJobs ?? STATS_MAX_JOBS;
+    this.#history = new TicketHistory(stateDir);
+    this.records = new GoalsRecords(jobs);
+  }
+
+  // The payload of the query: a finished one of the last STATS_CACHE_MS, the one being computed,
+  // or a new one.
+  compute(query: GoalsQuery): Promise<GoalsPayload> {
+    const key = query.workspace ?? '';
+    const kept = this.#payloads.get(key);
+    if (kept !== undefined && (kept.at === null || this.#now().getTime() - kept.at < STATS_CACHE_MS)) {
+      return kept.payload;
+    }
+    const entry: { at: number | null; payload: Promise<GoalsPayload> } = { at: null, payload: Promise.resolve(undefined as never) };
+    const run = this.#chain.then(() => this.#compute(query));
+    this.#chain = run.catch(() => undefined);
+    entry.payload = run.then(
+      (payload) => {
+        entry.at = this.#now().getTime();
+        return payload;
+      },
+      (error: unknown) => {
+        if (this.#payloads.get(key) === entry) {
+          this.#payloads.delete(key);
+        }
+        throw error;
+      },
+    );
+    this.#payloads.set(key, entry);
+    return entry.payload;
+  }
+
+  async #compute(query: GoalsQuery): Promise<GoalsPayload> {
+    const now = this.#now();
+    const { workspace } = query;
+    const notes: GoalsNotes = { truncated: 0, unreadable: 0, events_skipped: 0 };
+    const dirs = await this.#jobs.listAll();
+    this.records.prune(new Set(dirs.map((dir) => `${dir.workspace}/${dir.name}`)));
+    let readable: ReadableDir[] = [];
+    for (const dir of dirs) {
+      if (workspace !== null && dir.workspace !== workspace) {
+        continue;
+      }
+      if (dir.job === undefined) {
+        notes.unreadable += 1;
+      } else {
+        readable.push(dir as ReadableDir);
+      }
+    }
+    readable.sort((a, b) => b.job.created_at.localeCompare(a.job.created_at));
+    if (readable.length > this.#maxJobs) {
+      notes.truncated = readable.length - this.#maxJobs;
+      readable = readable.slice(0, this.#maxJobs);
+    }
+    // Only a finished or archived job can have landed, or be an earlier run of a Task that did.
+    const tasks = new Map<string, JobFacts[]>();
+    for (const dir of readable) {
+      if (!dir.archived && !TERMINAL_STATES.includes(dir.job.state)) {
+        continue;
+      }
+      const facts = await this.records.job(dir);
+      notes.unreadable += facts.unreadable;
+      notes.events_skipped += facts.events === 'skipped' ? 1 : 0;
+      const key = `${facts.workspace}/${facts.ticket}`;
+      tasks.set(key, [...(tasks.get(key) ?? []), facts]);
+    }
+
+    const tickets: GoalsTicket[] = [];
+    const undated: GoalsTicketRef[] = [];
+    for (const jobs of tasks.values()) {
+      const { workspace: name, ticket } = jobs[0]!;
+      const landings = jobs.flatMap((facts) => facts.landings.map((landing) => ({ ...landing, facts })));
+      const landing = landings.reduce<(typeof landings)[number] | undefined>((found, mark) => (found === undefined || timeMs(mark.ts) < timeMs(found.ts) ? mark : found), undefined);
+      if (landing === undefined) {
+        if (jobs.some((facts) => facts.mr_merged || facts.landing_undated)) {
+          undated.push({ workspace: name, ticket });
+        }
+        continue;
+      }
+      const through = jobs.filter((facts) => timeMs(facts.created_at) <= timeMs(landing.ts)).map((facts) => factsThrough(facts, landing.ts));
+      tickets.push(await this.#ticket(through, landing, notes));
+    }
+
+    const byWeek = new Map<string, GoalsTicket[]>();
+    for (const ticket of tickets.sort((a, b) => timeMs(a.landed_at) - timeMs(b.landed_at))) {
+      const week = mondayOf(ticket.landed_at);
+      byWeek.set(week, [...(byWeek.get(week) ?? []), ticket]);
+    }
+    const known = [...byWeek.keys()].sort();
+    const current = mondayOf(now);
+    const weeks = known.length === 0 ? [] : weeksBetween(known[0]!, known.at(-1)! > current ? known.at(-1)! : current).map((week) => weekOf(week, byWeek.get(week) ?? []));
+    return {
+      generated_at: now.toISOString(), workspace, workspaces: await this.#jobs.workspaceNames(), weeks,
+      coverage: { completed: tickets.length, pointed: tickets.filter((ticket) => ticket.points !== null).length, undated: undated.sort((a, b) => `${a.workspace}/${a.ticket}`.localeCompare(`${b.workspace}/${b.ticket}`)) },
+      notes,
+    };
+  }
+
+  // One landed Task from its jobs up to the landing (the landing job among them).
+  async #ticket(jobs: JobFacts[], landing: { ts: string; how: GoalsTicket['landing']; facts: JobFacts }, notes: GoalsNotes): Promise<GoalsTicket> {
+    const { workspace, ticket } = landing.facts;
+    const firstStart = earliest(jobs.map((facts) => facts.created_at))!;
+    let history: HistoryEvent[] = [];
+    try {
+      history = await this.#history.read(workspace, ticket);
+    } catch { // an unreadable history: no first write, counted once
+      notes.unreadable += 1;
+    }
+    const firstWrite = earliest(history.filter((event) => (event.kind === 'written' || event.kind === 'edited') && timeMs(event.ts) < timeMs(firstStart)).map((event) => event.ts));
+    const firstReady = earliest(jobs.flatMap((facts) => facts.ready));
+    const checks = await this.records.checks(workspace, ticket);
+    notes.unreadable += checks.unreadable;
+    const attempts = [...jobs.flatMap((facts) => facts.attempts), ...attemptsThrough(checks.attempts, landing.ts)];
+    const actions = noActions();
+    let partial = false;
+    let findings = 0;
+    let findingsUnknown = 0;
+    for (const facts of jobs) {
+      const users = userActionsOf(facts);
+      const accepts = acceptsOf(facts);
+      actions.say += users.say;
+      actions.settle += users.settle;
+      actions.accept += accepts.length;
+      actions.quick_fix += facts.quick_fixes.length;
+      findings += accepts.reduce((total, mark) => total + (mark.findings ?? 0), 0);
+      findingsUnknown += accepts.filter((mark) => mark.findings === null).length;
+      partial ||= !facts.user_actions || facts.actions_gap || users.legacy > 0 || facts.events !== 'read' || facts.malformed > 0;
+    }
+    return {
+      workspace, ticket, points: landing.facts.points, runs: jobs.length, first_write: firstWrite, first_start: firstStart, first_ready: firstReady, landed_at: landing.ts, landing: landing.how,
+      to_merge_s: interval(firstWrite, landing.ts), to_ready_s: interval(firstWrite, firstReady),
+      claude_usd: measure(attempts.filter((attempt) => 'usd' in attempt).map((attempt) => usdOf(attempt.usd))),
+      claude_tokens: measure(jobs.flatMap(claudeTokensOf)),
+      codex_tokens: measure(attempts.filter((attempt) => 'codex' in attempt).map((attempt) => codexOf(attempt.codex))),
+      actions, actions_partial: partial, findings_at_accept: findings, findings_unknown: findingsUnknown,
+    };
+  }
+}

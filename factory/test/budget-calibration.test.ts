@@ -34,7 +34,7 @@ function run(extra: Partial<JobFacts> = {}): JobFacts {
   return {
     workspace: 'app', dir: `R-${serial}`, archived: false, ticket: `R-${serial}`, created_at: ago(10 * DAY), points: 3, mr_merged: false, mr: null, events: 'read',
     landings: [{ ts: ago(DAY), how: 'merge_request', merged_at: null, mr: null }], landing_undated: false, ready: [], results: [], prompts: [], user_actions: true, actions_gap: false,
-    says: [], question_stops: [], linked_says: [], settles: [], quick_fixes: [], accept_events: [], accept_files: [], attempts: [], ledger_settlements: [], say_decisions: [], malformed: 0, unreadable: 0,
+    says: [], question_stops: [], linked_says: [], settles: [], quick_fixes: [], accept_events: [], accept_files: [], attempts: [], ledger_settlements: [], say_decisions: [], malformed: 0, unreadable: 0, findings: null,
     ...extra,
   };
 }

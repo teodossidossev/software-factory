@@ -193,6 +193,8 @@ function renderWorkspaces(): void {
     return option;
   }));
   select.value = chosen;
+  // The final choice is the form's workspace now: a Fill's estimate for another pair no longer counts (main.js).
+  noteTicketPair();
   select.disabled = rows.length === 0;
   byIdAs('ticket-create', 'button').disabled = rows.length === 0 || state.setupPending.has('ticket') || state.setupPending.has('ticket-images') || state.setupPending.has('ticket-fill');
   byIdAs('ticket-plan', 'button').disabled = byIdAs('ticket-create', 'button').disabled;
@@ -546,12 +548,15 @@ async function submitTicket(plan = false): Promise<void> {
   // the next ticket (Fix 4). The Context owner is the form's choice, kept for the next ticket.
   const sending = snapshotNewImages();
   const owner = byIdAs('owner-claude', 'input').checked ? 'claude_code' : 'chatgpt';
-  const result = await setupRequest('ticket', 'api/tickets', { workspace, ticket, title, request, owner }, 'ticket-status', describe);
+  // The Jira estimate of the last Fill of this workspace and key (main.js): kept on a failure, gone once created.
+  const jira = fillEstimateFor(workspace, ticket);
+  const result = await setupRequest('ticket', 'api/tickets', { workspace, ticket, title, request, owner, ...(jira !== undefined ? { jira_points: jira } : {}) }, 'ticket-status', describe);
   if (result === undefined) {
     releaseNewImages();
     tab?.close();
     return;
   }
+  dropFillEstimate();
   // Create with Claude Code in a workspace with auto_planner (the create's answer says so) is
   // Create & plan: the planner starts once the images are up, and the ticket's page opens.
   const planned = plan || (owner === 'claude_code' && fieldOf(result, 'auto_planner') === true);
@@ -597,39 +602,6 @@ async function submitTicket(plan = false): Promise<void> {
   const outcome = describe(result);
   toast({ ...outcome, text: `${outcome.text}${uploaded.count > 0 ? ` ${counted(uploaded.count, 'image')} attached.` : ''}${note}` });
   finishTicketForm(submission, planned ? key : null);
-}
-
-// Fill from the issue: the issue read of the typed key (POST api/tickets/<ws>/<key>/import,
-// once at a time). An empty title gets the issue's; the request gets the issue's text, after
-// the words already typed with a blank line between. Only Create creates the ticket.
-async function fillTicketFromIssue(): Promise<void> {
-  const workspace = byIdAs('ticket-workspace', 'select').value;
-  const key = byIdAs('ticket-key', 'input').value.trim();
-  if (workspace === '' || key === '') {
-    setSetupStatus('ticket-status', { level: 'error', text: 'Type the issue key first (such as ABC-123), then press Fill from the issue.' });
-    return;
-  }
-  const result = await setupRequest('ticket-fill', `api/tickets/${jobPath(`${workspace}/${key}`)}/import`, {}, 'ticket-status', (data) => {
-    const images = fieldOf(data, 'images');
-    const count = Array.isArray(images) ? images.length : 0;
-    const them = count === 1 ? 'it' : 'them';
-    const note = count > 0 ? ` The issue has ${counted(count, 'image')} the factory cannot attach: the request lists ${them}; paste ${them} into this form or on the ticket's page.` : '';
-    return { level: 'ok', text: `Filled from ${key}: read the title and the request, then create the ticket.${note}` };
-  });
-  if (result === undefined) {
-    return;
-  }
-  // The fields as they are now: words typed while the issue was read stay.
-  const title = byIdAs('ticket-title', 'input');
-  const request = byIdAs('ticket-request', 'textarea');
-  const issueTitle = fieldOf(result, 'title');
-  const issueRequest = fieldOf(result, 'request');
-  if (typeof issueTitle === 'string' && title.value.trim() === '') {
-    title.value = issueTitle;
-  }
-  if (typeof issueRequest === 'string') {
-    request.value = request.value.trim() === '' ? issueRequest : `${request.value.trimEnd()}\n\n${issueRequest}`;
-  }
 }
 
 // Archive, restore or delete one ticket; one request per ticket at a time, the outcome in the

@@ -22,7 +22,8 @@
 // A run whose schema is the issue read's (`found` and `attachments`) is an issue read: its script
 // comes from $HOME/fake-issue.json ({"issues": [...]}, through $HOME/fake-issue.count), it logs to
 // $HOME/fake-issue.log, its init lists the servers of --mcp-config, each with the turn's mcpStatus
-// (default connected), and its probes, put to the hooks like the Task check's, answer with their result.
+// (default connected), and its probes, put to the hooks like the Task check's, answer with their result
+// (a string or text blocks, with an optional tool_use_result, is_error and sibling blocks).
 // A review entry's probes (the Task check, SF-054) are Read, Grep and Glob calls made after the
 // init: each is first put to the SDK's PreToolUse hooks (registered at initialize) through the
 // hook_callback control request, as the real CLI does; a denied one gets an error result, an
@@ -86,8 +87,12 @@ interface Turn {
   // Review runs only: the structured output of the result (default: a clean verdict), or none.
   output?: unknown;
   // Review runs only (SF-054): tool calls put to the PreToolUse hooks, then run when allowed.
-  // A probe's result: its output when allowed; default: run on the real files.
-  probes?: Array<{ tool: string; input: Record<string, unknown>; result?: string }>;
+  // A probe's result: its output when allowed, a string or content blocks (text blocks); default:
+  // run on the real files. When allowed, also: toolUseResult, the user message's tool_use_result
+  // (the structured output of an MCP tool, structuredContent wrapped or not); isError, a result
+  // marked is_error; siblings, more content blocks in the same user message. A denied probe gets
+  // the hook's reason as its error result, and none of them.
+  probes?: Array<{ tool: string; input: Record<string, unknown>; result?: string | unknown[]; toolUseResult?: unknown; isError?: boolean; siblings?: unknown[] }>;
   // Issue reads only: the status of every --mcp-config server in the init (default connected).
   mcpStatus?: string;
   noOutput?: boolean;
@@ -312,7 +317,7 @@ function runProbe(tool: string, input: Record<string, unknown>): string {
 // One tool call put to the hooks first, like the real CLI: the tool_use, each hook in turn until one
 // denies, the call's output (the denial's reason, or run(), when allowed), logged to fake-probe.log,
 // and its tool_result. Returns the reason of a denial, or undefined when every hook let it through.
-async function hookedCall(id: string, tool: string, input: Record<string, unknown>, run: () => string): Promise<string | undefined> {
+async function hookedCall(id: string, tool: string, input: Record<string, unknown>, run: () => string | unknown[], extra: Pick<NonNullable<Turn['probes']>[number], 'toolUseResult' | 'isError' | 'siblings'> = {}): Promise<string | undefined> {
   out({ type: 'assistant', parent_tool_use_id: null, message: { role: 'assistant', content: [{ type: 'tool_use', id, name: tool, input }] } });
   let reason: string | undefined;
   for (const callbackId of preToolUseHooks) {
@@ -325,14 +330,19 @@ async function hookedCall(id: string, tool: string, input: Record<string, unknow
   }
   const output = reason ?? run();
   appendFileSync(join(home, 'fake-probe.log'), `${JSON.stringify({ tool, input, decision: reason === undefined ? 'allow' : 'deny', output, hooks: preToolUseHooks.length })}\n`);
-  out({ type: 'user', parent_tool_use_id: null, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, is_error: reason !== undefined, content: output }] } });
+  const allowed = reason === undefined;
+  out({
+    type: 'user', parent_tool_use_id: null,
+    message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, is_error: !allowed || extra.isError === true, content: output }, ...(allowed ? (extra.siblings ?? []) : [])] },
+    ...(allowed && extra.toolUseResult !== undefined ? { tool_use_result: extra.toolUseResult } : {}),
+  });
   return reason;
 }
 
 // The probes of a review run, each through the hooks first.
 async function runProbes(probes: NonNullable<Turn['probes']>): Promise<void> {
   for (const [index, probe] of probes.entries()) {
-    await hookedCall(`p${index}`, probe.tool, probe.input, () => probe.result ?? runProbe(probe.tool, probe.input));
+    await hookedCall(`p${index}`, probe.tool, probe.input, () => probe.result ?? runProbe(probe.tool, probe.input), probe);
   }
 }
 

@@ -12,6 +12,7 @@ import { FactoryError } from './errors.js';
 import { runGit } from './git.js';
 import { TASK_POINTS, type TaskPoints, TERMINAL_STATES, type JobStore } from './jobs.js';
 import { type Workspace, WORKSPACE_NAME_PATTERN } from './registry.js';
+import { readWorkspaceEngine } from './workspace-engine.js';
 
 export const TICKET_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 export const TICKET_DESCRIPTION = '1-64 characters of A-Z, a-z, 0-9, ".", "_" and "-", starting with a letter or digit';
@@ -121,6 +122,86 @@ export function taskPoints(fields: Map<string, string>): TaskPoints | undefined 
     throw new FactoryError('invalid_content', `points must be one of ${TASK_POINTS.join(', ')}, or the key left out.`);
   }
   return points;
+}
+
+// The largest of TASK_POINTS: a Jira estimate above it leaves the Task unpointed, to be split.
+export const MAX_TASK_POINTS = TASK_POINTS[TASK_POINTS.length - 1];
+
+// The points of a Jira estimate (a finite positive number): the smallest of TASK_POINTS at or
+// above it, so an off-scale value or a fraction rounds up; undefined above MAX_TASK_POINTS.
+export function jiraTaskPoints(raw: number): TaskPoints | undefined {
+  return TASK_POINTS.find((points) => raw <= points);
+}
+
+// The advice of a Jira estimate above MAX_TASK_POINTS, the last paragraph of its skeleton.
+export function splitAdvice(raw: number): string {
+  return `Split this ticket because its Jira estimate of ${String(raw)} points exceeds ${MAX_TASK_POINTS}.`;
+}
+
+// The provenance of a Task's points in its front matter: `# Jira estimate <issue>: <raw>`.
+const JIRA_COMMENT = /^# Jira estimate (\S+): ((?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)[ \t]*$/;
+const jiraPrefix = (ticket: string): string => `# Jira estimate ${ticket}:`;
+
+// The text split into lines and their line ends ([line, end, line, end, ..., last line]) with the
+// index of the line that closes the leading front matter, as parseFrontMatter finds it.
+function frontMatterParts(content: string): { parts: string[]; end: number } | undefined {
+  const parts = content.split(/(\r?\n)/);
+  if (parts[0] !== '---') {
+    return undefined;
+  }
+  for (let index = 2; index < parts.length; index += 2) {
+    if (parts[index] === '---') {
+      return { parts, end: index };
+    }
+  }
+  return undefined;
+}
+
+// The ticket's Jira estimate in the leading front matter: its one `# Jira estimate <ticket>:`
+// line (none, or more than one, is no estimate) when its raw is a finite positive decimal, with the
+// front matter's last `points:` line (the one parseFrontMatter keeps), when there is one.
+function savedEstimate(content: string, ticket: string): { line: string; raw: number; points: string | undefined } | undefined {
+  const front = frontMatterParts(content);
+  if (front === undefined) {
+    return undefined;
+  }
+  const lines = front.parts.slice(2, front.end).filter((_, index) => index % 2 === 0);
+  const comments = lines.filter((line) => line.startsWith(jiraPrefix(ticket)));
+  const match = comments.length === 1 ? JIRA_COMMENT.exec(comments[0]!) : null;
+  const raw = match !== null && match[1] === ticket ? Number(match[2]) : NaN;
+  if (!Number.isFinite(raw) || raw <= 0) {
+    return undefined;
+  }
+  return { line: comments[0]!, raw, points: lines.filter((line) => /^points:/.test(line)).at(-1) };
+}
+
+// The Jira estimate a Task file records for ticket (savedEstimate); undefined without one.
+export function readJiraEstimate(content: string, ticket: string): number | undefined {
+  return savedEstimate(content, ticket)?.raw;
+}
+
+// A plan written over a Task file with the ticket's Jira estimate keeps it: the incoming text's own
+// `# Jira estimate <ticket>:` lines go, the saved one goes right before the closing `---`, followed
+// by the saved points line when the incoming front matter has no points key (a points key of its
+// own, an empty one included, stays as written). The inserted lines end as the line before the
+// closing `---` does; every other byte stays. Without a saved estimate the text is as given.
+function carriedEstimate(incoming: string, saved: string, ticket: string): string {
+  const estimate = savedEstimate(saved, ticket);
+  const front = frontMatterParts(incoming);
+  if (estimate === undefined || front === undefined) {
+    return incoming;
+  }
+  const { parts, end } = front;
+  const lineEnd = parts[end - 1]!;
+  const head: string[] = [];
+  for (let index = 0; index < end; index += 2) {
+    if (index === 0 || !parts[index]!.startsWith(jiraPrefix(ticket))) {
+      head.push(parts[index]!, parts[index + 1]!);
+    }
+  }
+  const points = parseFrontMatter(incoming)?.has('points') === true ? undefined : estimate.points;
+  const added = [estimate.line, ...(points !== undefined ? [points] : [])].flatMap((line) => [line, lineEnd]);
+  return [...head, ...added, ...parts.slice(end)].join('');
 }
 
 // Which slice of a task a Task is (Handbook: Slicing a solution): `part_of: <ticket>`,
@@ -254,6 +335,35 @@ export function isDraft(content: string): boolean {
   return content.split(/\r?\n/).some((line) => line.trim() === DRAFT_MARKER || line.trim() === OLD_DRAFT_MARKER);
 }
 
+// The Jira raw a new ticket's skeleton takes (Setup.createTicket): none without jira; else refused
+// with invalid_content, before anything is written, unless its issue is the ticket, its raw a
+// finite positive number and the workspace's engine (read under the state directory root) workflow.
+export async function jiraDraftRaw(jira: { issue: string; raw: number } | undefined, ticket: string, workspace: string, root: string): Promise<number | undefined> {
+  if (jira === undefined) {
+    return undefined;
+  }
+  if (jira.issue !== ticket || !Number.isFinite(jira.raw) || jira.raw <= 0) {
+    throw new FactoryError('invalid_content', `The Jira estimate must be a positive number read from ${ticket} itself.`);
+  }
+  if ((await readWorkspaceEngine(workspace, root)) === 'classic') {
+    throw new FactoryError('invalid_content', `Workspace "${workspace}" runs the classic engine, which takes no Jira estimate.`);
+  }
+  return jira.raw;
+}
+
+export const DRAFT_NOTE ='Created from the dashboard. The Context owner writes the Task here with write_task after discussing the ticket with the User; the User starts the job on the dashboard.';
+
+// The skeleton of a new ticket: the Task front matter, the heading and the marker with its note.
+// The User's own words are not in it: they open the conversation instead. jiraRaw, the ticket's
+// Jira estimate: `# Jira estimate <ticket>: <raw>` and its points (jiraTaskPoints) close the front
+// matter; above MAX_TASK_POINTS the comment alone, and the split advice after the note.
+export function draftContent(ticket: string, title: string, base: string, jiraRaw?: number): string {
+  const points = jiraRaw === undefined ? undefined : jiraTaskPoints(jiraRaw);
+  const estimate = jiraRaw === undefined ? '' : `${jiraPrefix(ticket)} ${String(jiraRaw)}\n${points !== undefined ? `points: ${points}\n` : ''}`;
+  const split = jiraRaw !== undefined && points === undefined ? `\n${splitAdvice(jiraRaw)}\n` : '';
+  return `---\nticket: ${ticket}\ntitle: ${title}\nbase: ${base}\n${estimate}---\n\n# ${ticket}: ${title}\n\n${DRAFT_MARKER}\n\n${DRAFT_NOTE}\n${split}`;
+}
+
 // Validates the content of a Task file for ticket and returns its UTF-8 bytes.
 export function checkTaskContent(ticket: string, content: string): Buffer {
   if (content.includes('\0') || /\p{Surrogate}/u.test(content)) {
@@ -380,27 +490,38 @@ export interface WriteTaskOptions {
   record?: RecordWrite;
 }
 
-export function writeTask(workspace: Workspace, ticket: string, content: string, jobs: JobStore, options: WriteTaskOptions = {}): Promise<WriteTaskResult> {
+export async function writeTask(workspace: Workspace, ticket: string, content: string, jobs: JobStore, options: WriteTaskOptions = {}): Promise<WriteTaskResult> {
+  return (await writeTaskWithText(workspace, ticket, content, jobs, options)).result;
+}
+
+// writeTask, answering the text written too. In a workspace whose engine is workflow (read from
+// the state directory of jobs), a write that is not a skeleton keeps the saved file's Jira
+// estimate (carriedEstimate); the file is read within the write's serialized section, so no other
+// write of this process comes between the read and the write. The content checks, the attachment
+// check and the sha256 apply to the text written.
+export function writeTaskWithText(workspace: Workspace, ticket: string, content: string, jobs: JobStore, options: WriteTaskOptions = {}): Promise<{ result: WriteTaskResult; text: string }> {
   return serialized(async () => {
     if (!TICKET_PATTERN.test(ticket)) {
       throw new FactoryError('invalid_ticket', `ticket must be ${TICKET_DESCRIPTION}.`);
     }
-    const buffer = checkTaskContent(ticket, content);
+    // The text written first (a missing file is created as given), so every check below is the
+    // written text's: an incoming text is never refused for comments the rewrite removes.
+    const workflow = (await readWorkspaceEngine(workspace.name, dirname(jobs.root))) === 'workflow';
+    const saved = workflow ? await readTaskOrMissing(workspace, ticket) : undefined;
+    const text = workflow && saved !== undefined && !isDraft(content) ? carriedEstimate(content, saved, ticket) : content;
+    const buffer = checkTaskContent(ticket, text);
     await refuseWhileJobRunning(workspace, ticket, jobs);
+    if (options.expectedSha256 !== undefined && taskSha256(await readTaskRaw(workspace, ticket)) !== options.expectedSha256) {
+      throw new FactoryError('task_changed', `${TASK_DIR}/${ticket}.md changed since this version was read; reload it before saving.`);
+    }
     // Every image the Task file refers to in the ticket's folder must be there.
-    const missing = await missingAttachments(workspace, ticket, content);
+    const missing = await missingAttachments(workspace, ticket, text);
     if (missing.length > 0) {
       throw new FactoryError('attachment_missing', `The Task file refers to images ${ticket} does not have: ${missing.join(', ')}. Refer only to the attachments of ${TASK_DIR}/${ticket}/.`);
     }
-    if (options.expectedSha256 !== undefined) {
-      const current = await readTaskRaw(workspace, ticket);
-      if (taskSha256(current) !== options.expectedSha256) {
-        throw new FactoryError('task_changed', `${TASK_DIR}/${ticket}.md changed since this version was read; reload it before saving.`);
-      }
-    }
     const result = await writeTaskFile(workspace, ticket, buffer);
     await recordWrite(options.record, result.sha256);
-    return result;
+    return { result, text };
   });
 }
 
@@ -418,6 +539,18 @@ async function readTaskRaw(workspace: Workspace, ticket: string, archived = fals
     throw new FactoryError('forbidden_path', `${path} is not a regular file.`);
   }
   return readFile(join(workspace.workCheckout, path), 'utf8');
+}
+
+// readTaskRaw, with undefined for a missing file (task_not_found); any other refusal is thrown.
+async function readTaskOrMissing(workspace: Workspace, ticket: string): Promise<string | undefined> {
+  try {
+    return await readTaskRaw(workspace, ticket);
+  } catch (error) {
+    if (error instanceof FactoryError && error.code === 'task_not_found') {
+      return undefined;
+    }
+    throw error;
+  }
 }
 
 // The sha256 of a Task file's text: what a job records of the version it was given.

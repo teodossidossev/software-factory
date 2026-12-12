@@ -473,6 +473,147 @@ test('setup client (SF-311-3): Fill from the issue posts the key once, keeps Cre
   assert.deepEqual(page.requests.filter((request) => request.path.startsWith('http')), []);
 });
 
+test('setup client: a workflow Fill shows the Jira estimate and both Create actions send its issue and raw; a failed create keeps it, a create drops it; null replaces it', async () => {
+  const page = await openPage([], [workspace('app'), workspace('web')], []);
+  const status = (): string => page.$('ticket-status').textContent;
+  const body = (index: number): Record<string, unknown> => JSON.parse(posts(page)[index]!.body!);
+  const answer = (points: unknown) => ({ ok: true, result: { ticket: 'ABC-123', title: 'Export', request: 'Imported.\n', images: [], jira_points: points } });
+  const filled = 'Filled from ABC-123: read the title and the request, then create the ticket.';
+  page.$('open-new-ticket').click();
+  page.$('ticket-workspace').value = 'web';
+  page.$('ticket-workspace').dispatch('change');
+  page.$('ticket-key').value = ' ABC-123 ';
+  page.$('ticket-key').dispatch('input');
+  page.$('ticket-fill').click();
+  await page.flush();
+  posts(page)[0]!.respond(200, answer({ issue: 'ABC-123', raw: 4, points: 5 }));
+  await page.flush();
+  assert.equal(status(), `${filled} Jira estimate ABC-123: 4 → 5 points.`);
+  assert.deepEqual([page.$('ticket-title').value, page.$('ticket-request').value], ['Export', 'Imported.\n']);
+  // Create sends the issue and the raw value only; refused, the estimate stays for the retry.
+  page.$('ticket-form').dispatch('submit');
+  await page.flush();
+  assert.deepEqual(body(1), { workspace: 'web', ticket: 'ABC-123', title: 'Export', request: 'Imported.\n', owner: 'chatgpt', jira_points: { issue: 'ABC-123', raw: 4 } });
+  posts(page)[1]!.respond(400, { ok: false, error: { code: 'invalid_content', message: 'Workspace "web" runs the classic engine, which takes no Jira estimate.' } });
+  await page.flush();
+  // A Fill whose answer has no estimate (null) replaces it: Create sends none.
+  page.$('ticket-fill').click();
+  await page.flush();
+  posts(page)[2]!.respond(200, answer(null));
+  await page.flush();
+  assert.equal(status(), filled);
+  page.$('ticket-form').dispatch('submit');
+  await page.flush();
+  assert.equal('jira_points' in body(3), false);
+  posts(page)[3]!.respond(409, { ok: false, error: { code: 'ticket_exists', message: 'exists' } });
+  await page.flush();
+  // Above 13: the split advice; Create & plan sends it; refused, Create sends it again; created, it is gone.
+  page.$('ticket-fill').click();
+  await page.flush();
+  posts(page)[4]!.respond(200, answer({ issue: 'ABC-123', raw: 21 }));
+  await page.flush();
+  assert.equal(status(), `${filled} Jira estimate ABC-123: 21 points. Split this ticket.`);
+  page.$('ticket-plan').click();
+  await page.flush();
+  assert.deepEqual(body(5).jira_points, { issue: 'ABC-123', raw: 21 });
+  posts(page)[5]!.respond(409, { ok: false, error: { code: 'ticket_exists', message: 'exists' } });
+  await page.flush();
+  page.$('ticket-form').dispatch('submit');
+  await page.flush();
+  assert.deepEqual(body(6).jira_points, { issue: 'ABC-123', raw: 21 });
+  posts(page)[6]!.respond(200, created('web', 'ABC-123'));
+  await page.flush();
+  page.$('open-new-ticket').click();
+  fill(page, 'ABC-123');
+  page.$('ticket-form').dispatch('submit');
+  await page.flush();
+  assert.equal('jira_points' in body(7), false);
+});
+
+test('setup client: a workflow Fill answered after the workspace or key changed fills nothing, a change back included; a classic answer fills as before; nothing is sent while a Fill or a create runs', async () => {
+  const page = await openPage([], [workspace('app'), workspace('web')], []);
+  const status = (): string => page.$('ticket-status').textContent;
+  const fields = (): string[] => [page.$('ticket-title').value, page.$('ticket-request').value];
+  const busy = (): boolean[] => [page.$('ticket-fill').disabled, page.$('ticket-create').disabled, page.$('ticket-plan').disabled];
+  const workflow = { ok: true, result: { ticket: 'ABC-123', title: 'Export', request: 'Imported.\n', images: [], jira_points: { issue: 'ABC-123', raw: 3, points: 3 } } };
+  const stale = 'The workspace or issue key changed. Fill from the issue again.';
+  const type = (id: string, value: string, event: 'input' | 'change'): void => {
+    page.$(id).value = value;
+    page.$(id).dispatch(event);
+  };
+  page.$('open-new-ticket').click();
+  type('ticket-workspace', 'web', 'change');
+  type('ticket-key', 'ABC-123', 'input');
+  // Each change while the read runs: another key, a key and back, another workspace and back, a key set without an event.
+  const changes: Array<() => void> = [
+    () => type('ticket-key', 'ABC-124', 'input'),
+    () => {
+      type('ticket-key', 'ABC-124', 'input');
+      type('ticket-key', ' ABC-123', 'input');
+    },
+    () => type('ticket-workspace', 'app', 'change'),
+    () => {
+      type('ticket-workspace', 'app', 'change');
+      type('ticket-workspace', 'web', 'change');
+    },
+    () => {
+      page.$('ticket-key').value = 'ABC-125';
+    },
+  ];
+  for (const [index, change] of changes.entries()) {
+    type('ticket-workspace', 'web', 'change');
+    type('ticket-key', 'ABC-123', 'input');
+    page.$('ticket-fill').click();
+    await page.flush();
+    assert.equal(posts(page).length, index + 1);
+    // The locks: Sending…, every button off, a dispatched Fill, submit or Create & plan sends nothing.
+    assert.deepEqual([status(), ...busy()], ['Sending…', true, true, true]);
+    page.$('ticket-fill').dispatch('click');
+    page.$('ticket-form').dispatch('submit');
+    page.$('ticket-plan').dispatch('click');
+    await page.flush();
+    assert.equal(posts(page).length, index + 1);
+    change();
+    posts(page)[index]!.respond(200, workflow);
+    await page.flush();
+    assert.deepEqual([status(), page.$('ticket-status').className, ...fields(), ...busy()], [stale, 'status error', '', '', false, false, false], String(index));
+  }
+  // The retry with the form unchanged fills, and its estimate is Create's.
+  type('ticket-workspace', 'web', 'change');
+  type('ticket-key', 'ABC-123', 'input');
+  page.$('ticket-fill').click();
+  await page.flush();
+  posts(page)[5]!.respond(200, workflow);
+  await page.flush();
+  assert.equal(status(), 'Filled from ABC-123: read the title and the request, then create the ticket. Jira estimate ABC-123: 3 → 3 points.');
+  assert.deepEqual(fields(), ['Export', 'Imported.\n']);
+  // A reselection by the page (the workspace gone from the list, then back) drops the estimate.
+  page.streams.at(-1)!.emit('workspaces', { workspaces: [workspace('app')] });
+  await page.flush();
+  page.streams.at(-1)!.emit('workspaces', { workspaces: [workspace('app'), workspace('web')] });
+  await page.flush();
+  assert.equal(page.$('ticket-workspace').value, 'app');
+  page.$('ticket-workspace').value = 'web';
+  page.$('ticket-form').dispatch('submit');
+  await page.flush();
+  assert.deepEqual(JSON.parse(posts(page)[6]!.body!), { workspace: 'web', ticket: 'ABC-123', title: 'Export', request: 'Imported.\n', owner: 'chatgpt' });
+  // While a create runs, a dispatched Fill sends nothing.
+  page.$('ticket-fill').dispatch('click');
+  await page.flush();
+  assert.equal(posts(page).length, 7);
+  posts(page)[6]!.respond(409, { ok: false, error: { code: 'ticket_exists', message: 'exists' } });
+  await page.flush();
+  // A classic answer (no jira_points) is not compared: it fills after a change of the key, as before.
+  page.$('ticket-title').value = '';
+  page.$('ticket-request').value = '';
+  page.$('ticket-fill').click();
+  await page.flush();
+  type('ticket-key', 'ABC-124', 'input');
+  posts(page)[7]!.respond(200, { ok: true, result: { ticket: 'ABC-123', title: 'Export', request: 'Imported.\n', images: [] } });
+  await page.flush();
+  assert.deepEqual([status(), ...fields()], ['Filled from ABC-123: read the title and the request, then create the ticket.', 'Export', 'Imported.\n']);
+});
+
 // A ticket's planner session as the server shows it (planner_session, GET .../planner).
 interface SessionView { name: string; started_at: string; link: string | null }
 const SESSION: SessionView = { name: 'Planner app T-5', started_at: '2026-11-16T12:03:00.000Z', link: null };

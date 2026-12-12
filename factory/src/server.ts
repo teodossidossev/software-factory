@@ -40,7 +40,7 @@ import { planSkills, planWarning } from './skills.js';
 import { MCP_TOKEN_FILE, readTokenFile } from './secrets.js';
 import { checkFile, checkFinding, recordVerdict, type TaskChecks } from './task-check.js';
 import { AUTO_CHECK_DELAY_MS, type AutoChecks } from './task-check-auto.js';
-import { checkNeed, isDraft, MAX_TASK_BYTES, TICKET_DESCRIPTION, TICKET_PATTERN, writeTask } from './task-file.js';
+import { checkNeed, isDraft, MAX_TASK_BYTES, TICKET_DESCRIPTION, TICKET_PATTERN, writeTaskWithText } from './task-file.js';
 import type { TicketHistory } from './ticket-history.js';
 
 export const SERVER_NAME = 'software-factory';
@@ -578,10 +578,10 @@ function createMcpServer(
       try {
         const record = history === undefined ? undefined : (sha256: string) => history.append(workspace, ticket, { kind: 'written', by: 'context_owner', sha256 });
         const target = await resolveWorkspace(workspace);
-        const write = (): ReturnType<typeof writeTask> => writeTask(target, ticket, content, execution.jobs, { record });
-        // Never between the run queue's last look at the ticket's plan and its start.
-        const written = await (queue === undefined ? write() : queue.withTicket(workspace, ticket, write));
-        return toolResult({ ...written, ...(await writeCheck(workspace, ticket, content, written.sha256)) });
+        const write = (): ReturnType<typeof writeTaskWithText> => writeTaskWithText(target, ticket, content, execution.jobs, { record });
+        // Never between the run queue's last look at the ticket's plan and its start; the check reads the text written (a kept Jira estimate included).
+        const { result: written, text } = await (queue === undefined ? write() : queue.withTicket(workspace, ticket, write));
+        return toolResult({ ...written, ...(await writeCheck(workspace, ticket, text, written.sha256)) });
       } catch (error) {
         return toolError(error);
       }

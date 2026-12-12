@@ -224,6 +224,104 @@ function openAwaitedTicket(): void {
   }
 }
 
+// ---------- New ticket's Fill from the issue ----------
+
+// The Jira estimate of a Fill, with the form's pair and generation it was read for.
+interface FillEstimate {
+  workspace: string;
+  key: string;
+  generation: number;
+  issue: string;
+  raw: number;
+}
+
+// The New ticket form's pair as last seen (its workspace and its trimmed key), its generation (one
+// more on every change of the pair, a change back included) and the estimate of the last Fill.
+const ticketFill: { workspace: string; key: string; generation: number; estimate: FillEstimate | null } = { workspace: '', key: '', generation: 0, estimate: null };
+const FILL_STALE = 'The workspace or issue key changed. Fill from the issue again.';
+
+// Reads the form's pair; a change advances the generation and drops the estimate.
+function noteTicketPair(): void {
+  const workspace = byIdAs('ticket-workspace', 'select').value;
+  const key = byIdAs('ticket-key', 'input').value.trim();
+  if (workspace !== ticketFill.workspace || key !== ticketFill.key) {
+    ticketFill.workspace = workspace;
+    ticketFill.key = key;
+    ticketFill.generation += 1;
+    ticketFill.estimate = null;
+  }
+}
+
+// The estimate Create sends (setup.js submitTicket): only the issue and the raw value of the last
+// Fill's, when it was read for this workspace and key in the form's current generation.
+function fillEstimateFor(workspace: string, ticket: string): { issue: string; raw: number } | undefined {
+  noteTicketPair();
+  const estimate = ticketFill.estimate;
+  return estimate !== null && estimate.workspace === workspace && estimate.key === ticket && estimate.generation === ticketFill.generation ? { issue: estimate.issue, raw: estimate.raw } : undefined;
+}
+
+// A created ticket used the estimate: none is left for the next one.
+function dropFillEstimate(): void {
+  ticketFill.estimate = null;
+}
+
+// Fill from the issue: the issue read of the typed key (POST api/tickets/<ws>/<key>/import,
+// once at a time, never while a create runs). An empty title gets the issue's; the request gets
+// the issue's text, after the words already typed with a blank line between. Only Create creates
+// the ticket. A workflow workspace's answer has jira_points (null without an estimate): it fills
+// nothing when the form's pair changed while it was read (FILL_STALE), else its estimate is the
+// one Create sends, said after the status; a Fill drops the previous estimate when it starts.
+async function fillTicketFromIssue(): Promise<void> {
+  const workspace = byIdAs('ticket-workspace', 'select').value;
+  const key = byIdAs('ticket-key', 'input').value.trim();
+  if (workspace === '' || key === '') {
+    setSetupStatus('ticket-status', { level: 'error', text: 'Type the issue key first (such as ABC-123), then press Fill from the issue.' });
+    return;
+  }
+  if (['ticket-fill', 'ticket', 'ticket-images'].some((what) => state.setupPending.has(what))) {
+    return;
+  }
+  noteTicketPair();
+  ticketFill.estimate = null;
+  const generation = ticketFill.generation;
+  let estimate: FillEstimate | null = null;
+  const result = await setupRequest('ticket-fill', `api/tickets/${jobPath(`${workspace}/${key}`)}/import`, {}, 'ticket-status', (data): Outcome => {
+    const images = fieldOf(data, 'images');
+    const count = Array.isArray(images) ? images.length : 0;
+    const them = count === 1 ? 'it' : 'them';
+    const note = count > 0 ? ` The issue has ${counted(count, 'image')} the factory cannot attach: the request lists ${them}; paste ${them} into this form or on the ticket's page.` : '';
+    const text = `Filled from ${key}: read the title and the request, then create the ticket.${note}`;
+    if (!isRecord(data) || !Object.hasOwn(data, 'jira_points')) {
+      return { level: 'ok', text };
+    }
+    noteTicketPair();
+    if (ticketFill.workspace !== workspace || ticketFill.key !== key || ticketFill.generation !== generation) {
+      return { level: 'error', text: FILL_STALE };
+    }
+    const [issue, raw, points] = ['issue', 'raw', 'points'].map((name) => fieldOf(data.jira_points, name));
+    if (typeof issue !== 'string' || typeof raw !== 'number') {
+      return { level: 'ok', text };
+    }
+    estimate = { workspace, key, generation, issue, raw };
+    return { level: 'ok', text: `${text} ${typeof points === 'number' ? `Jira estimate ${issue}: ${raw} → ${points} points.` : `Jira estimate ${issue}: ${raw} points. Split this ticket.`}` };
+  });
+  if (result === undefined) {
+    return;
+  }
+  ticketFill.estimate = estimate;
+  // The fields as they are now: words typed while the issue was read stay.
+  const title = byIdAs('ticket-title', 'input');
+  const request = byIdAs('ticket-request', 'textarea');
+  const issueTitle = fieldOf(result, 'title');
+  const issueRequest = fieldOf(result, 'request');
+  if (typeof issueTitle === 'string' && title.value.trim() === '') {
+    title.value = issueTitle;
+  }
+  if (typeof issueRequest === 'string') {
+    request.value = request.value.trim() === '' ? issueRequest : `${request.value.trimEnd()}\n\n${issueRequest}`;
+  }
+}
+
 function init(): void {
   // Back and Forward of the browser, and a link to a job or ticket.
   window.addEventListener('hashchange', route);
@@ -315,8 +413,11 @@ function init(): void {
   });
   // Create & plan: the same create, then the planning conversation; Enter stays Create.
   byId('ticket-plan').addEventListener('click', () => void submitTicket(true));
-  // Fill from the issue: the typed key's issue fills the title and the request (setup.js).
+  // Fill from the issue: the typed key's issue fills the title and the request; a change of the
+  // form's workspace or key drops the estimate of an earlier Fill.
   byId('ticket-fill').addEventListener('click', () => void fillTicketFromIssue());
+  byId('ticket-workspace').addEventListener('change', noteTicketPair);
+  byId('ticket-key').addEventListener('input', noteTicketPair);
   // The Morning digest section: typed values stay until saved.
   byId('digest-form').addEventListener('submit', (event) => {
     event.preventDefault();

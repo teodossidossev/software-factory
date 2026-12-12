@@ -1,8 +1,9 @@
 // The records the Goals page reads (src/goals.ts), only read: of one job directory (current or
 // archived, by its actual name) its events.jsonl, its iterations' classic records and attempt
-// sidecars (src/review-result-store.ts), its ledger and its decision rows; of one ticket its Task
-// checks (the classic records and their sidecars, each by its stem); of the state directory the
-// coordinator's receipts of answered questions. What is read is kept raw:
+// sidecars (src/review-result-store.ts), its ledger, its decision rows and its MR findings record
+// (src/mr-findings.ts); of one ticket its Task checks (the classic records and their sidecars, each
+// by its stem) and its bug links (src/bug-links.ts, read at each computation); of the state
+// directory the coordinator's receipts of answered questions. What is read is kept raw:
 // the Goals page decides what counts and once. A job file that is missing reads as none; one that
 // cannot be read or parsed (a Task check record listed and then gone too) counts once in
 // unreadable and adds nothing, but an attempt sidecar or a classic record that cannot be read still
@@ -15,9 +16,12 @@ import { type FileHandle, lstat, open, readdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { type AnsweredQuestion, coordinatorFile, stateOf } from './coordinator.js';
 import { readOwnFile } from './decision-settings.js';
-import type { GateTokens, Job, JobDir, JobMr, JobStore, TaskPoints } from './jobs.js';
+import { type BugLinksFile, readBugLinks } from './bug-links.js';
+import type { GateTokens, Job, JobDir, JobStore, TaskPoints } from './jobs.js';
+import { type Landing, type LandingMr, readLanding } from './landings.js';
 import { SIMPLIFIER } from './ledger.js';
 import { mergeTime } from './merge-time.js';
+import { FINDINGS_FILE, type FindingsRecord, readFindings } from './mr-findings.js';
 import { IMPLEMENTER_QUESTION } from './question-stop.js';
 import { REVIEWER } from './review.js';
 import { iterationResults, type StemmedResult, ticketCheckResults } from './review-result-store.js';
@@ -58,19 +62,6 @@ export interface AcceptMark {
   findings: number | null;
 }
 
-// A merge request a landing names: its host, number and URL.
-export interface LandingMr {
-  host: JobMr['host'];
-  number: number;
-  url: string;
-}
-
-// A record's host, number and URL fields as the merge request they name; null when any is malformed.
-function landingMr(host: unknown, number: unknown, url: unknown): LandingMr | null {
-  return (host === 'github' || host === 'gitlab') && typeof number === 'number' && Number.isSafeInteger(number) && number >= 1 && typeof url === 'string' && url !== ''
-    ? { host, number, url } : null;
-}
-
 export interface JobFacts {
   workspace: string;
   dir: string;
@@ -85,13 +76,13 @@ export interface JobFacts {
   // valid one; null when job.json records no merged merge request.
   mr: LandingMr & { merged_at: string | null } | null;
   events: 'read' | 'skipped' | 'unreadable';
-  // The landing marks with a time: each merge_request event with mr_state merged and each
-  // merged_on_target event, in the log's order; undated: such a mark whose time cannot be read.
-  // merged_at: the host's merge time the mark holds, when valid (src/merge-time.ts); mr: the merge
-  // request it names (merge_request's host, number and url, merged_on_target's mr_host, mr and
-  // mr_url), null when any of the three is missing or malformed.
-  landings: Array<{ ts: string; how: 'merge_request' | 'merged_on_target'; merged_at: string | null; mr: LandingMr | null }>;
+  // The landing marks with a time, in the log's order (readLanding, src/landings.ts); undated: such
+  // a mark whose time cannot be read.
+  landings: Landing[];
   landing_undated: boolean;
+  // The directory's MR findings record (src/mr-findings.ts): null without one, 'invalid' when it
+  // cannot be read or is no record.
+  findings: FindingsRecord | 'invalid' | null;
   // The times of the changes to ready_for_human_review or handed_over, in the log's order.
   ready: string[];
   // Each SDK result event of a session: its tokens (input, cache reads and writes, output), with the
@@ -253,13 +244,12 @@ function stopOf(value: unknown): { ts: string; iteration: number } | undefined {
   return isObject(value) && ts !== null && Number.isSafeInteger(value.iteration) ? { ts, iteration: value.iteration as number } : undefined;
 }
 
-// Whether a line parses to one JSON object with a readable ts, as appendEvent writes each record.
-function oneRecord(line: string): boolean {
+// A line's JSON value, or undefined when it is not JSON.
+function parsed(line: string): unknown {
   try {
-    const record: unknown = JSON.parse(line);
-    return isObject(record) && timeOf(record.ts) !== null;
+    return JSON.parse(line);
   } catch { // not JSON: the caller counts the line as malformed
-    return false;
+    return undefined;
   }
 }
 
@@ -269,34 +259,31 @@ function oneRecord(line: string): boolean {
 // ts and a user_action of no known action or a Settle without its entry are malformed: counted, and
 // adding nothing more (an undated landing mark still marks the landing undated); so is a gate
 // override whose unapplied is no count, whose Accept still counts with its findings unknown (null).
-// A blank line is skipped.
+// A landing mark counts whatever the spaces in its JSON, as readLandings (src/landings.ts) reads
+// it. A blank line is skipped.
 function addLine(facts: EventFacts, line: string): void {
-  if (!PROMPT_LINE.test(line) && !EVENT_MARKS.some((mark) => line.includes(mark))) {
-    facts.malformed += line.trim() === '' || oneRecord(line) ? 0 : 1;
+  const marked = PROMPT_LINE.test(line) || EVENT_MARKS.some((mark) => line.includes(mark));
+  if (!marked && line.trim() === '') {
     return;
   }
-  let record: unknown;
-  try {
-    record = JSON.parse(line);
-  } catch { // not JSON: counted as malformed just below
-    record = undefined;
-  }
+  const record = parsed(line);
   if (!isObject(record)) {
     facts.malformed += 1;
+    return;
+  }
+  if (!marked && record.type !== 'merge_request' && record.type !== 'merged_on_target') {
+    facts.malformed += timeOf(record.ts) === null ? 1 : 0;
     return;
   }
   const ts = timeOf(record.ts);
   facts.malformed += ts === null ? 1 : 0;
   const iteration = typeof record.iteration === 'number' && Number.isSafeInteger(record.iteration) ? record.iteration : 0;
   if (record.type === 'merge_request' || record.type === 'merged_on_target') {
-    if (record.type === 'merge_request' && record.mr_state !== 'merged') {
-      return;
-    }
-    if (ts === null) {
+    const landing = readLanding(record);
+    if (landing === 'undated') {
       facts.landing_undated = true;
-    } else {
-      const mr = record.type === 'merge_request' ? landingMr(record.host, record.number, record.url) : landingMr(record.mr_host, record.mr, record.mr_url);
-      facts.landings.push({ ts, how: record.type, merged_at: mergeTime(record.merged_at) ?? null, mr });
+    } else if (landing !== undefined) {
+      facts.landings.push(landing);
     }
     return;
   }
@@ -415,7 +402,7 @@ export class GoalsRecords {
   async job(dir: ReadableDir): Promise<JobFacts> {
     const base = this.#jobs.dir(dir.workspace, dir.name);
     const parts = await Promise.all([
-      base, ...['job.json', 'events.jsonl', 'ledger.json', 'decisions.jsonl', USER_ACTION_GAP_FILE].map((name) => join(base, name)),
+      base, ...['job.json', 'events.jsonl', 'ledger.json', 'decisions.jsonl', USER_ACTION_GAP_FILE, FINDINGS_FILE].map((name) => join(base, name)),
       ...Array.from({ length: dir.job.iteration }, (_, index) => this.#jobs.iterationDir(dir.workspace, dir.name, index + 1)),
     ].map(signatureOf));
     const signature = parts.join('|');
@@ -521,7 +508,9 @@ export class GoalsRecords {
         unreadable += 1;
       }
     }
+    const findings = (await readFindings(jobs.dir(workspace, name))) ?? null;
     return {
+      findings,
       workspace, dir: name, archived: dir.archived, ticket: job.ticket, created_at: job.created_at, points: job.points ?? null, mr_merged: job.mr?.state === 'merged',
       mr: job.mr?.state === 'merged' ? { host: job.mr.host, number: job.mr.number, url: job.mr.url, merged_at: mergeTime(job.mr.merged_at) ?? null } : null, user_actions: job.user_actions === true, actions_gap: gap,
       events: events.status, ...events.facts, accept_files: acceptFiles, attempts, ledger_settlements: settlements, say_decisions: sayDecisions, unreadable,
@@ -539,6 +528,11 @@ export class GoalsRecords {
     } catch { // linked, not a regular file, unreadable or not JSON: counted once, no receipts
       return { receipts: [], unreadable: 1 };
     }
+  }
+
+  // The bug links of a ticket (src/bug-links.ts), read at each computation, never kept.
+  bugLinks(workspace: string, ticket: string): Promise<BugLinksFile | 'invalid' | undefined> {
+    return readBugLinks(dirname(this.#jobs.root), workspace, ticket);
   }
 
   // The Task check attempts of a ticket: each stored check record and each sidecar of its

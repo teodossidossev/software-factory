@@ -45,6 +45,7 @@
 // preparation, the Resume of a paused job) and waits for the runner's reply; abort, pause, restart
 // and reset stop the runner first. approve and the merge request stay in sf serve. The user starts
 // and approves (the dashboard, the CLI); no MCP tool reaches these methods.
+import { type BugLink, BugLinks } from './bug-links.js';
 import type { Config } from './config.js';
 import { FactoryError } from './errors.js';
 import type { Decision } from './ledger.js';
@@ -373,6 +374,16 @@ export class Execution implements RunnerWork {
 
   archiveMergedJobs(): Promise<Job[]> {
     return this.#parts.control.archiveMergedJobs();
+  }
+
+  // The drain of the MR findings records (src/mr-findings.ts): the one under way, else a new one.
+  drainFindings(): Promise<void> {
+    return this.#parts.control.drainFindings();
+  }
+
+  // sf bug link (src/bug-links.ts), under the operation lock.
+  linkBug(workspaceName: string, origin: string, bugId: string, reportedAt: string): Promise<{ written: boolean; link: BugLink }> {
+    return this.#core.locked(() => new BugLinks(this.#config.stateDir, this.jobs, this.#resolve).link(workspaceName, origin, bugId, reportedAt));
   }
 
   apply(request: RunnerRequest): Promise<unknown> {

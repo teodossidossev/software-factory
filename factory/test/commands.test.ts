@@ -26,8 +26,8 @@ const E2E = { timeout: 120_000 };
 const CLI_COMMANDS = COMMAND_LIST.filter((command) => command.description !== undefined);
 
 // Arguments the check accepts: a name for <workspace> and <ticket>, 1 for <N>, the first of a|b,
-// a word for any other required one, none for an optional one.
-function validArgs(command: Command): string[] {
+// a word for any other required one, none for an optional one; then each required flag with a word.
+function positionalArgs(command: Command): string[] {
   return command.args.flatMap((token) => {
     if (token.startsWith('[')) {
       return [];
@@ -35,13 +35,15 @@ function validArgs(command: Command): string[] {
     return token === '<workspace>' ? ['app'] : token === '<ticket>' ? ['T-1'] : token === '<N>' ? ['1'] : token.includes('|') ? [token.split('|')[0]!] : ['x'];
   });
 }
+const requiredFlags = (command: Command): string[] => (command.requiredFlags ?? []).flatMap((name) => [`--${name}`, 'x']);
+const validArgs = (command: Command): string[] => [...positionalArgs(command), ...requiredFlags(command)];
 
 // One argument too few, or one too many for a command that takes none; undefined for a command
 // whose every count is right (sf queue hold [reason...]).
 function wrongCount(command: Command): string[] | undefined {
-  const valid = validArgs(command);
+  const valid = positionalArgs(command);
   if (valid.length > 0) {
-    return valid.slice(0, -1);
+    return [...valid.slice(0, -1), ...requiredFlags(command)];
   }
   return command.args.length === 0 ? ['extra'] : undefined;
 }

@@ -1,6 +1,6 @@
 // The dashboard's reads: the GET route table (the page's files, the JSON payloads, a job's
 // detail, Stream, MR text, Merge request screen, Changes and iteration files, a command step's
-// evidence file, the Stats page, the Goals page, the
+// evidence file, the Stats page, the Goals page, the Workflow page, the
 // digests, the daily worklog, the health checks, the coordinator's state, a workspace's vision page, a ticket's
 // prototypes, the pins, the planned ticket page, a ticket's planner session, a Task file, a
 // ticket's images, a workspace's merge requests) and the Task check's GET. Nothing here changes
@@ -10,6 +10,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { type CoordinatorQuestion, type CoordinatorState, readCoordinator } from './coordinator.js';
 import { type DashboardContext, iterationParam, jobKey, matchPath, noQuery, plannerSessionView } from './dashboard-context.js';
 import { jobDetail, planOf, ticketEntry, ticketsPayload, workspacesPayload } from './dashboard-payloads.js';
+import { readWorkflowView } from './dashboard-workflow.js';
 import { mergeRequestOverviewRead, mergeRequestThreadsRead, openMergeRequestsRead } from './dashboard-routes.js';
 import { landedToday } from './digest-jobs.js';
 import { FactoryError } from './errors.js';
@@ -103,6 +104,8 @@ export function readHandlers(ctx: DashboardContext) {
     // api/stream is the change feed's (src/dashboard-changes.ts openStream); startDashboard's handle sends it there.
     { pattern: 'api/stats', handler: ({ res, query }) => statsView(res, query) },
     { pattern: 'api/goals', handler: ({ res, query }) => goalsView(res, query) },
+    // The Workflow page: the registered workspaces and one's effective workflow (src/dashboard-workflow.ts).
+    { pattern: 'api/workflows', handler: ({ res, query }) => workflowsView(res, query) },
     // The health checks' last result.
     { pattern: 'api/health', when: (query) => health !== undefined && noQuery(query), handler: ({ res }) => sendJson(res, 200, health!.list()) },
     // The coordinator's state (src/coordinator.ts), which sf coordinator writes; POST api/coordinator/request writes its status_requested_at;
@@ -342,6 +345,18 @@ export function readHandlers(ctx: DashboardContext) {
       return;
     }
     sendJson(res, 200, await goals.compute({ workspace }));
+  }
+
+  // GET api/workflows[?workspace=<name>]: the Workflow page's payload (readWorkflowView). Any other
+  // key, a repeated key, a bad name or a workspace not registered is an empty 404.
+  async function workflowsView(res: ServerResponse, query: URLSearchParams): Promise<void> {
+    const keys = [...query.keys()];
+    const workspace = query.get('workspace');
+    if (keys.some((key) => key !== 'workspace') || keys.length > 1 || (workspace !== null && !WORKSPACE_NAME_PATTERN.test(workspace))) {
+      empty(res, 404);
+      return;
+    }
+    await hostRead(res, readWorkflowView(workspace ?? undefined));
   }
 
   // GET api/jobs/<ws>/<ticket>/changes: the base and the published iterations; with

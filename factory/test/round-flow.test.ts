@@ -5,13 +5,16 @@
 // gate_fixes 0, then 1), then both clean (MR preparation); a failed Claude review beside a gate
 // verdict (review_failed, gate.json kept, sf review runs Claude alone, then both apply); both
 // reviewers started before either ended; a Claude fix beside a failed gate (Claude's Fix section,
-// no stop, the Stream says the gate runs again, and the next round runs both).
+// no stop, the Stream says the gate runs again, and the next round runs both). Each round's capture
+// (execution/review-round.ts) names its reviewers' attempts: fresh ones, and on a retry and after a
+// runner's recovery the stored verdict's exact attempt.
 import assert from 'node:assert/strict';
-import { readFile, stat, writeFile } from 'node:fs/promises';
+import { readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { JobStore } from '../src/jobs.js';
 import { lineEntries, streamContext } from '../src/job-stream.js';
+import type { ReviewRoundInputV1 } from '../src/workflow-review-input.js';
 import { call, codexLog, codexScript, type Env, fakeCodex, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, waitFor } from './support/harness.js';
 
 const ITEM = { path: 'README.md', problem: 'It greets the world.', expected: 'It greets the reader.', severity: 'major' };
@@ -52,6 +55,62 @@ async function until(what: string, condition: () => Promise<boolean>): Promise<v
 
 const codexRuns = async (env: Env): Promise<number> => ((await exists(join(env.home, 'fake-codex.log'))) ? (await codexLog(env)).length : 0);
 
+// The review round captures of the ticket's iteration, oldest first.
+async function roundsIn(jobs: JobStore, ticket: string, iteration: number): Promise<ReviewRoundInputV1[]> {
+  const dir = jobs.iterationDir('app', ticket, iteration);
+  const names = (await readdir(dir)).filter((name) => /^review-round-.+\.json$/.test(name)).sort();
+  return Promise.all(names.map(async (name) => JSON.parse(await readFile(join(dir, name), 'utf8')) as ReviewRoundInputV1));
+}
+
+const alive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+test('recovery: a runner killed during the gate leaves Claude\'s verdict stored; the next sf serve runs the gate alone and its round reuses the stored attempt exactly', async () => {
+  const env = await newEnv('round-recovery', roundEnv());
+  const repo = await newRepo(env, 'round-recovery-repo', false);
+  await putTask(env, repo, 'J-6', 'Greet the reader');
+  await script(env, [
+    { write: { 'README.md': 'hello reader\n' }, text: 'Report of iteration 1' },
+    { write: { '.software-factory/J-6.mr.md': mrText('feat(J-6): Greet the reader') }, text: 'prepared' },
+  ]);
+  await reviewScript(env, [{ output: CLAUDE_CLEAN }]);
+  await codexScript(env, [{ delayMs: 30_000 }, { output: GATE_CLEAN }]);
+  const jobs = new JobStore(env.state);
+  let served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'J-6' });
+    await until('the gate to run', async () => (await codexRuns(env)) === 1);
+    await until('the Claude verdict', async () => {
+      const review = await jobs.readReview('app', 'J-6', 1);
+      return review !== undefined && 'verdict' in review;
+    });
+  } finally {
+    await stop(served);
+  }
+  const runner = Number((await readFile(join(jobs.dir('app', 'J-6'), 'runner.pid'), 'utf8')).trim().split(' ')[0]);
+  process.kill(runner, 'SIGKILL');
+  await until('the runner to end', async () => !alive(runner));
+  const stored = (await jobs.readReview('app', 'J-6', 1))?.result_attempt;
+  assert.ok(stored !== undefined);
+  served = await serve(env);
+  try {
+    await waitFor(served, 'J-6', 'ready_for_human_review', 1);
+    assert.deepEqual([(await reviewLog(env)).length, await codexRuns(env)], [1, 2]);
+    const rounds = await roundsIn(jobs, 'J-6', 1);
+    assert.deepEqual(rounds.map((round) => [round.children.claude_review.origin, round.children.claude_review.result_attempt, round.children.codex_gate.origin, round.classic.kind]), [
+      ['stored', stored, 'fresh', 'clean'],
+    ]);
+  } finally {
+    await stop(served);
+  }
+});
+
 test('both say fix: one Fix 1 with both lead lines and the items of both, each named; an item both raise is one item and one ledger entry with the higher severity', async () => {
   const env = await newEnv('round-both-fix', roundEnv());
   const repo = await newRepo(env, 'round-both-fix-repo', false);
@@ -80,6 +139,13 @@ test('both say fix: one Fix 1 with both lead lines and the items of both, each n
     const job = (await jobs.read('app', 'J-1'))!;
     assert.deepEqual([job.fixes, job.gate_fixes], [1, 1]);
     assert.deepEqual([(await reviewLog(env)).length, await codexRuns(env)], [2, 2]);
+    // The capture of round 1: each reviewer's own items before the merge, the one Fix and its ledger.
+    const [round] = await roundsIn(jobs, 'J-1', 1);
+    assert.deepEqual([round!.place, round!.classic], ['joint', { kind: 'fix', code: null, step: null }]);
+    assert.deepEqual(round!.children.claude_review.findings.map((finding) => [finding.severity, finding.path, finding.source]), [['major', 'README.md', 'claude']]);
+    assert.deepEqual(round!.children.codex_gate.findings.map((finding) => [finding.severity, finding.path, finding.source]), [['blocker', 'README.md', 'codex'], ['major', 'a.txt', 'codex']]);
+    assert.deepEqual(round!.ledger.proposed!.map((entry) => [entry.id, entry.finding.severity, entry.status]), [['R1', 'blocker', 'open'], ['R2', 'major', 'open']]);
+    assert.deepEqual([round!.children.claude_review.result_attempt, round!.children.codex_gate.result_attempt], [(await jobs.readReview('app', 'J-1', 1))?.result_attempt, (await jobs.readGate('app', 'J-1', 1))?.result_attempt]);
   } finally {
     await stop(served);
   }
@@ -145,9 +211,16 @@ test('a failed Claude review beside a gate verdict: review_failed, gate.json kep
     const gate = await jobs.readGate('app', 'J-3', 1);
     assert.ok(gate !== undefined && 'verdict' in gate && gate.verdict === 'fix', JSON.stringify(gate));
     assert.equal(await codexRuns(env), 1);
+    const storedGate = gate.result_attempt;
     const retried = await runCli(env, ['review', 'app', 'J-3']);
     assert.equal(retried.code, 0, retried.stderr);
     await waitFor(served, 'J-3', 'ready_for_human_review', 2);
+    // The retry's round reuses the stored gate attempt exactly; Claude's is a fresh one.
+    const [failed, retry] = await roundsIn(jobs, 'J-3', 1);
+    assert.deepEqual([failed!.classic.code, failed!.children.claude_review.status, failed!.children.codex_gate.origin], ['review_failed', 'fail', 'fresh']);
+    assert.deepEqual([retry!.classic.kind, retry!.children.claude_review.origin, retry!.children.codex_gate.origin], ['fix', 'fresh', 'stored']);
+    assert.deepEqual([retry!.children.codex_gate.result_attempt, failed!.children.codex_gate.result_attempt], [storedGate, storedGate]);
+    assert.notDeepEqual(retry!.children.claude_review.result_attempt, failed!.children.claude_review.result_attempt);
     // The retry ran Claude alone; the kept gate verdict made the Fix with it.
     assert.deepEqual([(await reviewLog(env)).length, await codexRuns(env)], [3, 2]);
     assert.ok((await taskFile(repo, 'J-3')).endsWith([
@@ -182,6 +255,9 @@ test('both reviewers start before either ends: each records its start and is hel
     await writeFile(join(env.home, 'release'), '');
     await waitFor(served, 'J-4', 'ready_for_human_review', 1);
     assert.deepEqual([(await reviewLog(env)).length, await codexRuns(env)], [1, 1]);
+    // One capture, once both ended: both fresh, each with its own attempt.
+    const rounds = await roundsIn(jobs, 'J-4', 1);
+    assert.deepEqual(rounds.map((round) => [round.children.claude_review.origin, round.children.codex_gate.origin, round.classic.kind]), [['fresh', 'fresh', 'clean']]);
   } finally {
     await stop(served);
   }
@@ -210,6 +286,11 @@ test('a Claude fix beside a failed gate: Claude\'s Fix section alone, no stop; t
     const jobs = new JobStore(env.state);
     const failed = await jobs.readGate('app', 'J-5', 1);
     assert.ok(failed !== undefined && 'error' in failed, JSON.stringify(failed));
+    // The capture keeps the gate's failed attempt beside Claude's fix; the next round runs both afresh.
+    const [first] = await roundsIn(jobs, 'J-5', 1);
+    assert.deepEqual([first!.classic.kind, first!.children.codex_gate.status, first!.children.codex_gate.result_attempt, first!.children.claude_review.status], ['fix', 'fail', failed.result_attempt, 'findings']);
+    const [second] = await roundsIn(jobs, 'J-5', 2);
+    assert.deepEqual([second!.children.claude_review.origin, second!.children.codex_gate.origin, second!.classic.kind], ['fresh', 'fresh', 'clean']);
     assert.deepEqual([(await reviewLog(env)).length, await codexRuns(env)], [2, 2]);
     const job = (await jobs.read('app', 'J-5'))!;
     assert.deepEqual([job.fixes, job.gate_fixes], [1, 0]);

@@ -399,6 +399,18 @@ export function sameText(entry: { path: string; problem: string }, item: { path:
   return oneLine(entry.path) === oneLine(item.path) && oneLine(entry.problem).toLowerCase() === oneLine(item.problem).toLowerCase();
 }
 
+// The entry of the ledger an item of a verdict reopens: its named entry when that is an accepted
+// risk; else a risk the user accepted with the same path and problem text (sameText: a reviewer
+// that raises it again without its id, or naming another entry such as its cause); else its named
+// entry. The named entry is the one its reopens id names, or for a factory item (factory: the
+// undeclared sensitive paths, the paths outside the scope, the rule checks' findings) the one of
+// the same path and problem (factoryKey). Pure.
+export function verdictTarget(ledger: readonly LedgerEntry[], item: ReviewItem, factory = false): LedgerEntry | undefined {
+  const id = item.reopens?.trim() ?? '';
+  const named = factory ? ledger.find((entry) => factoryKey(entry) === factoryKey(item)) : id === '' ? undefined : ledger.find((entry) => entry.id === id);
+  return named?.status === 'accepted_risk' ? named : ledger.find((candidate) => candidate.status === 'accepted_risk' && sameText(candidate, item)) ?? named;
+}
+
 // Applies the ledger to a reviewer's verdict, in this order: an item that reopens an
 // accepted_risk entry is dropped (the user decided); one that reopens a contested entry is a
 // dispute (review_disputed, the user settles it); one that reopens a fixed or left entry opens it
@@ -411,14 +423,7 @@ export function sameText(entry: { path: string; problem: string }, item: { path:
 export function applyVerdict(input: VerdictInput): Applied {
   const known = new Map(input.ledger.map((entry) => [entry.id, entry]));
   const ledger = input.ledger.map((entry) => ({ ...entry }));
-  const byId = new Map(ledger.map((entry) => [entry.id, entry]));
-  // The entry an item reopens: by its reopens id when that names an accepted risk; else a risk the
-  // user accepted with the same path and problem text (a reviewer that raises it again without its
-  // id, or naming another entry such as its cause); else the entry its reopens id names.
-  const target = (item: ReviewItem): LedgerEntry | undefined => {
-    const named = item.reopens !== undefined && item.reopens.trim() !== '' ? byId.get(item.reopens.trim()) : undefined;
-    return named?.status === 'accepted_risk' ? named : ledger.find((candidate) => candidate.status === 'accepted_risk' && sameText(candidate, item)) ?? named;
-  };
+  const target = (item: ReviewItem): LedgerEntry | undefined => verdictTarget(ledger, item);
   const name = reviewerName(input.reviewer);
   // The factory's own items (undeclared sensitive paths and paths outside the Task's scope not
   // accepted, the rule checks' findings) go through the rules like the reviewer's: one whose path has an entry of the same

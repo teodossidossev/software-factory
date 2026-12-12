@@ -1,21 +1,31 @@
 // SF-067 end to end, split from test/pause.test.ts (SF-152: one file ran near run-tests' per-file
 // limit): the usage limit (SF-072) in a turn, the Claude review, the gate and the simplification
-// pass, a parked job across an sf serve restart, and the images a Resume finds (SF-065). The shared
+// pass, a parked job across an sf serve restart, and the images a Resume finds (SF-065). A review
+// round's park is captured with its resolved limit (parsed, or the fallback) and its fresh attempt,
+// with no classic record; the Resume's round reuses the sibling's stored attempt. The shared
 // helpers are test/support/pause.ts's.
 import assert from 'node:assert/strict';
-import { readFile, rm, writeFile } from 'node:fs/promises';
+import { readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createHash } from 'node:crypto';
 import { addAttachment, removeAttachment } from '../src/attachments.js';
 import { JobStore } from '../src/jobs.js';
 import { firstPrompt, imagesChangedNote } from '../src/execution.js';
+import type { ReviewRoundInputV1 } from '../src/workflow-review-input.js';
 import { call, codexLog, codexScript, type Env, fakeCodex, fakeLog, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, task, turnsStarted, waitFor, jobPrompt } from './support/harness.js';
 import { CLEAN, count, eventsOf, FIX, GATE_CLEAN, jobDir, LONG, mrText, nothingRuns, until, worktreeOf } from './support/pause.js';
 
 // SF-072: the usage limit. The known messages as the sessions end with them.
 const CLAUDE_LIMIT = "You've hit your 5-hour limit · resets 3am (Europe/Sofia)";
 const LIMIT_ERROR = { subtype: 'error_during_execution', errors: [CLAUDE_LIMIT] };
+
+// The review round captures of the ticket's iteration, oldest first.
+async function roundsIn(jobs: JobStore, ticket: string, iteration: number): Promise<ReviewRoundInputV1[]> {
+  const dir = jobs.iterationDir('app', ticket, iteration);
+  const names = (await readdir(dir)).filter((name) => /^review-round-.+\.json$/.test(name)).sort();
+  return Promise.all(names.map(async (name) => JSON.parse(await readFile(join(dir, name), 'utf8')) as ReviewRoundInputV1));
+}
 
 async function waitParked(env: Env, ticket: string, other?: string): Promise<import('../src/jobs.js').Job> {
   const jobs = new JobStore(env.state);
@@ -101,6 +111,10 @@ test('Usage limit in the Claude review (SF-072): parked with no review.json and 
     assert.deepEqual([job.iteration, job.paused?.from, job.paused?.step, job.limit?.provider], [1, 'awaiting_review', 'review', 'claude']);
     const jobs = new JobStore(env.state);
     assert.equal(await jobs.readReview('app', 'L-1', 1), undefined);
+    // Parked without a classic record: the capture names the fresh failed attempt and the parsed reset.
+    const [parked] = await roundsIn(jobs, 'L-1', 1);
+    assert.deepEqual([parked!.classic, parked!.policy.provider_limit], [{ kind: 'park', code: null, step: 'review' }, { provider: 'claude', resets_at: job.limit!.resets_at }]);
+    assert.deepEqual([parked!.children.claude_review.origin, parked!.children.claude_review.status, parked!.children.claude_review.gap], ['fresh', 'fail', null]);
     const events = await eventsOf(env, 'L-1');
     assert.deepEqual(events.filter((record) => record.type === 'interrupted').map((record) => [record.iteration, record.step, record.reviewer]), [[1, 'review', 'claude']]);
     assert.equal(events.filter((record) => record.type === 'review_failed').length, 0);
@@ -112,6 +126,9 @@ test('Usage limit in the Claude review (SF-072): parked with no review.json and 
     await waitFor(served, 'L-1', 'ready_for_human_review', 1);
     const review = await jobs.readReview('app', 'L-1', 1);
     assert.ok(review !== undefined && 'verdict' in review && review.verdict === 'clean');
+    const resumedRound = (await roundsIn(jobs, 'L-1', 1))[1]!;
+    assert.deepEqual([resumedRound.classic.kind, resumedRound.policy.provider_limit, resumedRound.children.claude_review.result_attempt], ['clean', null, review.result_attempt]);
+    assert.notDeepEqual(resumedRound.children.claude_review.result_attempt, parked!.children.claude_review.result_attempt);
 
     // L-2: its review hits the limit after a message moved the job on: recorded, ignored, not parked.
     await call(served, 'start', { workspace: 'app', ticket: 'L-2' });
@@ -159,12 +176,20 @@ test('Usage limit in the gate (SF-072): Codex\'s limit parks the job (provider c
     const events = await eventsOf(env, 'L-1');
     assert.deepEqual(events.filter((record) => record.type === 'interrupted').map((record) => [record.step, record.reviewer]), [['gate', 'codex']]);
     assert.equal(events.filter((record) => record.reviewer === 'codex' && record.type === 'review_failed').length, 0);
+    // The park's capture: Codex's failed attempt with the parsed reset; Claude's verdict beside it.
+    const [parked] = await roundsIn(jobs, 'L-1', 1);
+    assert.deepEqual([parked!.classic.step, parked!.policy.provider_limit, parked!.children.codex_gate.status, parked!.children.claude_review.status], ['gate', { provider: 'codex', resets_at: job.limit!.resets_at }, 'fail', 'pass']);
     // Nothing by hand: the queue's timer resumes it.
     await waitFor(served, 'L-1', 'ready_for_human_review', 1);
     assert.equal((await codexLog(env)).length, 2);
     assert.equal((await reviewLog(env)).length, 1);
     const gate = await jobs.readGate('app', 'L-1', 1);
     assert.ok(gate !== undefined && 'verdict' in gate && gate.verdict === 'clean');
+    // The sibling's verdict is reused with its exact attempt; the gate's is the new run's.
+    const resumed = (await roundsIn(jobs, 'L-1', 1))[1]!;
+    assert.deepEqual([resumed.children.claude_review.origin, resumed.children.claude_review.result_attempt, resumed.children.codex_gate.origin, resumed.children.codex_gate.result_attempt], [
+      'stored', parked!.children.claude_review.result_attempt, 'fresh', gate.result_attempt,
+    ]);
     // Only the run that gave the verdict counts.
     assert.equal((await jobs.read('app', 'L-1'))!.gate_tokens, 1100);
   } finally {
@@ -198,6 +223,33 @@ test('Usage limit in the joint round\'s Claude review: parked at review once the
     assert.match(resumed.stdout, /^step: review$/m);
     await waitFor(served, 'L-3', 'ready_for_human_review', 1);
     assert.deepEqual([(await codexLog(env)).length, await count(env, 'fake-review')], [1, 2]);
+    // The park's capture and the Resume's: the gate's stored attempt reused exactly by the sibling round.
+    const [parked, resumedRound] = await roundsIn(jobs, 'L-3', 1);
+    assert.deepEqual([parked!.classic.step, parked!.children.claude_review.status, parked!.children.codex_gate.origin, parked!.children.codex_gate.result_attempt], ['review', 'fail', 'fresh', gate.result_attempt]);
+    // The park's decision row names the capture, both attempts and the gate.json the round read.
+    const rows = (await readFile(join(jobDir(env, 'L-3'), 'decisions.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as { action: string; results?: Array<{ path: string }> });
+    assert.deepEqual(rows.find((row) => row.action === 'park')!.results!.map((ref) => ref.path), [
+      `iterations/001/review-round-${parked!.group_attempt}.json`, parked!.children.claude_review.result_attempt!.path, gate.result_attempt!.path, 'iterations/001/gate.json',
+    ]);
+    assert.deepEqual([resumedRound!.children.codex_gate.origin, resumedRound!.children.codex_gate.result_attempt, resumedRound!.children.claude_review.origin], ['stored', gate.result_attempt, 'fresh']);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('Usage limit with no reset in the Claude review: the park\'s capture holds the 30-minute fallback it resolved, as job.json does', async () => {
+  const env = await newEnv('limit-review-fallback', { SF_REVIEW: 'on' });
+  const repo = await newRepo(env, 'limit-review-fallback-repo', false);
+  await putTask(env, repo, 'L-4', 'Fallback');
+  await script(env, [{ write: { 'a.txt': 'a\n' } }]);
+  await reviewScript(env, [{ subtype: 'error_during_execution', errors: ["You've hit your limit"] }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'L-4' });
+    const job = await waitParked(env, 'L-4');
+    assert.equal(Date.parse(job.limit!.resets_at) - Date.parse(job.paused!.at), 30 * 60_000);
+    const [parked] = await roundsIn(new JobStore(env.state), 'L-4', 1);
+    assert.deepEqual([parked!.classic.kind, parked!.policy.provider_limit], ['park', { provider: 'claude', resets_at: job.limit!.resets_at }]);
   } finally {
     await stop(served);
   }

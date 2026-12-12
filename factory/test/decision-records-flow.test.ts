@@ -1,8 +1,10 @@
 // End-to-end tests of the decision records with the real sf serve, its runners, the CLI and the fake
 // Claude, as test/retry.test.ts and test/e2e-flow.test.ts drive them: a new job's rows follow its
 // state events in order, from the new record on, with the same-state stop of a failed Retry and the
-// user's sf say; an e2e stop names its result file with the sha256 it had; the dashboard reads the
-// job as before; and a job whose records cannot be written goes the same way, with the gap logged.
+// user's sf say; an e2e stop names its result file with the sha256 it had; a review round's Fix,
+// iteration-limit stop, verdict stop, park and direct MR preparation name its capture and the
+// attempts it read; the dashboard reads the job as before; and a job whose records cannot be
+// written goes the same way, with the gap logged.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
@@ -10,7 +12,9 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { DECISIONS_FILE, type DecisionRow, gapLine } from '../src/decision-records.js';
 import { SETTINGS_DIR, type Snapshot } from '../src/decision-settings.js';
+import { JobStore } from '../src/jobs.js';
 import { saveRegistry } from '../src/registry.js';
+import type { ReviewRoundInputV1 } from '../src/workflow-review-input.js';
 import { fetchRaw } from './support/dashboard-client.js';
 import { call, type Env, git, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, stop, temp, waitFor } from './support/harness.js';
 import { exists, until } from './support/pause.js';
@@ -24,6 +28,15 @@ async function lines(path: string): Promise<Array<Record<string, any>>> {
 }
 
 const rowsOf = async (env: Env, ticket: string): Promise<DecisionRow[]> => (await lines(join(jobDir(env, ticket), DECISIONS_FILE))) as DecisionRow[];
+// The review round captures of the ticket's iteration n, oldest first, each with its job-relative path.
+async function roundsOf(env: Env, ticket: string, n: number): Promise<Array<{ path: string; capture: ReviewRoundInputV1 }>> {
+  const dir = `iterations/${String(n).padStart(3, '0')}`;
+  const names = (await readdir(join(jobDir(env, ticket), dir))).filter((name) => /^review-round-.+\.json$/.test(name)).sort();
+  return Promise.all(names.map(async (name) => ({ path: `${dir}/${name}`, capture: JSON.parse(await readFile(join(jobDir(env, ticket), dir, name), 'utf8')) as ReviewRoundInputV1 })));
+}
+
+const reviewOf = async (env: Env, ticket: string, n: number): Promise<{ result_attempt?: { path: string } }> => (await new JobStore(env.state).readReview('app', ticket, n)) ?? {};
+
 const statePairs = async (env: Env, ticket: string): Promise<Array<[string | null, string]>> =>
   (await lines(join(jobDir(env, ticket), 'events.jsonl'))).filter((event) => event.state !== undefined).map((event) => [event.state.from, event.state.to]);
 
@@ -137,7 +150,7 @@ test('an e2e stop\'s row names e2e-1.json with the sha256 it had at the stop', a
   }
 });
 
-test('result files on the rows that acted on them: a clean round\'s MR preparation names review.json, each E2E Fix and the e2e stop its e2e-<n>.json', async () => {
+test('result files on the rows that acted on them: a clean round\'s MR preparation names the round\'s capture, the Claude attempt and review.json, each E2E Fix and the e2e stop its e2e-<n>.json', async () => {
   const env = await newEnv('decisions-e2e-fix', { SF_REVIEW: 'on' });
   const repo = await newRepo(env, 'decisions-e2e-fix-repo', true);
   await saveRegistry({ workspaces: { app: { read_checkout: repo, test_command: 'exit 0', e2e_command: 'echo "E2E-FAILED: a.cy.ts › fails"; exit 1' } } }, env.config);
@@ -153,12 +166,18 @@ test('result files on the rows that acted on them: a clean round\'s MR preparati
   }
   const dir = jobDir(env, 'T-1');
   const sha = async (path: string): Promise<string> => createHash('sha256').update(await readFile(join(dir, path))).digest('hex');
+  const ref = async (path: string): Promise<{ path: string; sha256: string }> => ({ path, sha256: await sha(path) });
   const rows = await rowsOf(env, 'T-1');
   assert.deepEqual(rows.map((row) => [row.from, row.to]), await statePairs(env, 'T-1'));
+  // MR preparation started directly from the clean round (no simplification pass): the round's
+  // capture and the Claude attempt it read, then review.json.
   const prepared = rows.filter((row) => row.action === 'prepare_mr');
   assert.deepEqual(prepared.map((row) => [row.decided_by, row.iteration, row.results]), await Promise.all([1, 2, 3].map(async (n) => {
-    const path = `iterations/00${n}/review.json`;
-    return ['rule', n, [{ path, sha256: await sha(path) }]];
+    const [round] = await roundsOf(env, 'T-1', n);
+    const attempt = round!.capture.children.claude_review.result_attempt!.path;
+    assert.equal(attempt, (await reviewOf(env, 'T-1', n)).result_attempt?.path);
+    assert.equal(round!.capture.classic.kind, 'clean');
+    return ['rule', n, [await ref(round!.path), await ref(attempt), await ref(`iterations/00${n}/review.json`)]];
   })));
   const tests = rows.filter((row) => row.action === 'tests');
   assert.deepEqual(tests.map((row) => [row.from, row.to, row.decided_by, row.results]), await Promise.all([1, 2, 3].map(async (n) => {
@@ -167,7 +186,7 @@ test('result files on the rows that acted on them: a clean round\'s MR preparati
   })));
 });
 
-test('a review Fix and the iteration-limit stop it ends in both name the review.json they came from, by rule', async () => {
+test('a review Fix and the iteration-limit stop it ends in both name the round, the attempt and the review.json they came from, by rule', async () => {
   const env = await newEnv('decisions-limit', { SF_REVIEW: 'on', SF_MAX_ITERATIONS: '1' });
   const repo = await newRepo(env, 'decisions-limit-repo', false);
   await putTask(env, repo, 'L-1', 'Limit');
@@ -187,12 +206,60 @@ test('a review Fix and the iteration-limit stop it ends in both name the review.
   }
   const dir = jobDir(env, 'L-1');
   const sha = async (path: string): Promise<string> => createHash('sha256').update(await readFile(join(dir, path))).digest('hex');
+  const ref = async (path: string): Promise<{ path: string; sha256: string }> => ({ path, sha256: await sha(path) });
+  const originOf = async (n: number): Promise<Array<{ path: string; sha256: string }>> => {
+    const rounds = await roundsOf(env, 'L-1', n);
+    assert.equal(rounds.length, 1);
+    assert.deepEqual(rounds[0]!.capture.classic, { kind: 'fix', code: null, step: null });
+    return [await ref(rounds[0]!.path), await ref(rounds[0]!.capture.children.claude_review.result_attempt!.path), await ref(`iterations/00${n}/review.json`)];
+  };
   const fixes = (await rowsOf(env, 'L-1')).filter((row) => row.action === 'fix');
   assert.deepEqual(fixes.map((row) => [row.from, row.to, row.decided_by, row.results]), [
-    ['awaiting_review', 'working', 'rule', [{ path: 'iterations/001/review.json', sha256: await sha('iterations/001/review.json') }]],
-    ['awaiting_review', 'needs_human', 'rule', [{ path: 'iterations/002/review.json', sha256: await sha('iterations/002/review.json') }]],
+    ['awaiting_review', 'working', 'rule', await originOf(1)],
+    ['awaiting_review', 'needs_human', 'rule', await originOf(2)],
   ]);
   assert.deepEqual((await rowsOf(env, 'L-1')).map((row) => [row.from, row.to]), await statePairs(env, 'L-1'));
+});
+
+test('a park and a verdict stop name the round and the attempt they came from: the park\'s capture holds its resolved limit, the stop\'s review.json too', async () => {
+  const env = await newEnv('decisions-park', { SF_REVIEW: 'on' });
+  const repo = await newRepo(env, 'decisions-park-repo', false);
+  await putTask(env, repo, 'P-1', 'Park');
+  await script(env, [{ write: { 'a.txt': '1\n' } }]);
+  // The first review hits the limit with no reset (the 30-minute fallback); the next one fails.
+  await reviewScript(env, [{ subtype: 'error_during_execution', errors: ["You've hit your limit"] }, { noOutput: true }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'P-1' });
+    await until('the job to park', async () => (await new JobStore(env.state).read('app', 'P-1'))?.state === 'waiting_limit');
+    const resumed = await runCli(env, ['resume', 'app', 'P-1']);
+    assert.equal(resumed.code, 0, resumed.stderr);
+    assert.equal((await waitFor(served, 'P-1', 'needs_human', 1)).error.code, 'review_failed');
+  } finally {
+    await stop(served);
+  }
+  const dir = jobDir(env, 'P-1');
+  const ref = async (path: string): Promise<{ path: string; sha256: string }> => ({ path, sha256: createHash('sha256').update(await readFile(join(dir, path))).digest('hex') });
+  const rows = await rowsOf(env, 'P-1');
+  assert.deepEqual(rows.map((row) => [row.from, row.to]), await statePairs(env, 'P-1'));
+  const [parked, stopped] = await roundsOf(env, 'P-1', 1);
+  // The park: no review.json, the attempt's failed result and the limit as the park resolved it.
+  const park = rows.find((row) => row.action === 'park')!;
+  const parkAttempt = parked!.capture.children.claude_review.result_attempt!.path;
+  assert.deepEqual(park.results, [await ref(parked!.path), await ref(parkAttempt)]);
+  assert.deepEqual([parked!.capture.classic, parked!.capture.children.claude_review.origin, parked!.capture.children.claude_review.status], [{ kind: 'park', code: null, step: 'review' }, 'fresh', 'fail']);
+  // The interrupted event carries the park's time (paused.at).
+  const events = (await lines(join(dir, 'events.jsonl'))).filter((event) => event.type === 'interrupted');
+  const limit = parked!.capture.policy.provider_limit!;
+  assert.equal(limit.provider, 'claude');
+  assert.equal(Date.parse(limit.resets_at) - Date.parse(events[0]!.ts), 30 * 60_000);
+  // The verdict stop: the second attempt, then review.json.
+  const verdict = rows.filter((row) => row.action === 'verdict').at(-1)!;
+  const stopAttempt = stopped!.capture.children.claude_review.result_attempt!.path;
+  assert.notEqual(stopAttempt, parkAttempt);
+  assert.deepEqual(verdict.results, [await ref(stopped!.path), await ref(stopAttempt), await ref('iterations/001/review.json')]);
+  assert.deepEqual([stopped!.capture.classic, stopped!.capture.policy.provider_limit], [{ kind: 'stop', code: 'review_failed', step: null }, null]);
+  assert.doesNotMatch(await readFile(join(dir, 'runner.log'), 'utf8').catch(() => ''), /coverage gap/);
 });
 
 test('the registry changed during a session: the turn\'s row names the workspace the session decided with, a later decision without a session the new entry', async () => {

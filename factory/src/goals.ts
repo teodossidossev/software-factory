@@ -4,7 +4,8 @@
 // A Task is a workspace and a ticket, counted once: its jobs are the job directories of the ticket
 // that are archived or finished (a running job has not landed and is no earlier run of a landed
 // Task), within the Stats page's scan limit (the newest STATS_MAX_JOBS), created up to its first landing (the earliest merge_request event
-// with mr_state merged, or merged_on_target event, of any of them: the "observed landing"), and its
+// with mr_state merged, or merged_on_target event, of any of them: the "observed landing"; on a tie
+// the newer run's, firstLanding of src/landings.ts), and its
 // points the frozen points of the job that landed. Its week is the Monday-start week of that
 // landing in the factory's local time. A confirmed merge without a landing time (job.json's merge
 // request merged, or a landing event whose time cannot be read, and no dated one) is only counted
@@ -28,7 +29,9 @@
 // questions (a stop and the linked Say of the same run) and to the coordinator's questions about the
 // Task (its receipts; general questions count for none), each counted once with its duration, and
 // the plan approvals, once per revision (src/goals-decisions.ts). A week's answers per source give
-// their mean too: the measured seconds over the measured answers, unpointed Tasks included.
+// their mean too: the measured seconds over the measured answers, unpointed Tasks included. Each week
+// also counts the findings of human reviews on its Tasks' merge requests and the bugs linked to
+// their landings, over every completed Task of the week (src/goals-delivery.ts).
 //
 // A week's series divide the sum of the measurements by the sum of the points of the Tasks that
 // have both, with the points, those Tasks' share of every completed Task of the week, the Tasks
@@ -43,9 +46,11 @@
 import type { AnsweredQuestion } from './coordinator.js';
 import { approvalTimes, coordinatorAnswers, implementerAnswers, interval, measure, responsesOf, seriesOf, weekResponses } from './goals-decisions.js';
 import { type BudgetCalibration, calibrateBudgets } from './budget-calibration.js';
+import { type GoalsHumanFindings, type GoalsLinkedBugs, type TicketBugs, ticketBugs, type TicketFindings, ticketFindings, weekBugs, weekFindings } from './goals-delivery.js';
 import { type AcceptMark, GoalsRecords, type JobFacts, type ReadableDir, sameTime, type TokenRole, usdOf } from './goals-records.js';
 import { attemptsThrough, tokensOf } from './goals-usage.js';
 import { type JobStore, sameMr, type TaskPoints, TERMINAL_STATES } from './jobs.js';
+import { firstLanding, landingMergeTime } from './landings.js';
 import { STATS_CACHE_MS, STATS_MAX_JOBS } from './stats.js';
 import { type HistoryEvent, TicketHistory } from './ticket-history.js';
 
@@ -169,6 +174,10 @@ export interface GoalsWeek {
   // The Tasks' answers to questions by source, and their plan approvals.
   question_responses: GoalsWeekResponses;
   plan_approval_count: number;
+  // The findings of human reviews on the Tasks' merge requests, and the bugs linked to their
+  // landings (src/goals-delivery.ts).
+  human_mr_findings: GoalsHumanFindings;
+  recorded_linked_bugs: GoalsLinkedBugs;
   // In the order they landed.
   tickets: GoalsTicket[];
 }
@@ -306,7 +315,14 @@ export function userActionsOf(facts: Pick<JobFacts, 'says' | 'settles' | 'say_de
 const elapsed = (value: number | null): { value: number | null; unknown: number } => ({ value, unknown: value === null ? 1 : 0 });
 const noActions = (): GoalsActions => ({ say: 0, settle: 0, accept: 0, quick_fix: 0 });
 
-function weekOf(week: string, tickets: GoalsTicket[]): GoalsWeek {
+// What a Task adds after its merge (src/goals-delivery.ts).
+interface Delivery {
+  findings: TicketFindings;
+  bugs: TicketBugs;
+}
+
+function weekOf(week: string, tickets: GoalsTicket[], delivery: ReadonlyMap<GoalsTicket, Delivery>, generatedAt: Date): GoalsWeek {
+  const rows = tickets.map((ticket) => delivery.get(ticket)!);
   const actions = noActions();
   for (const ticket of tickets) {
     for (const kind of ['say', 'settle', 'accept', 'quick_fix'] as const) {
@@ -320,7 +336,8 @@ function weekOf(week: string, tickets: GoalsTicket[]): GoalsWeek {
     claude_usd: seriesOf(tickets, (ticket) => ticket.claude_usd), claude_tokens: seriesOf(tickets, (ticket) => ticket.claude_tokens),
     codex_tokens: seriesOf(tickets, (ticket) => ticket.codex_tokens), actions, actions_partial: tickets.filter((ticket) => ticket.actions_partial).length,
     findings_at_accept: tickets.reduce((total, ticket) => total + ticket.findings_at_accept, 0), findings_unknown: tickets.reduce((total, ticket) => total + ticket.findings_unknown, 0),
-    question_responses: weekResponses(tickets), plan_approval_count: tickets.reduce((total, ticket) => total + ticket.plan_approval_count, 0), tickets,
+    question_responses: weekResponses(tickets), plan_approval_count: tickets.reduce((total, ticket) => total + ticket.plan_approval_count, 0),
+    human_mr_findings: weekFindings(rows.map((row) => row.findings)), recorded_linked_bugs: weekBugs(rows.map((row) => row.bugs), generatedAt), tickets,
   };
 }
 
@@ -414,18 +431,24 @@ export class Goals {
     // The coordinator's receipts, once for every Task of the computation.
     const coordinator = await this.records.receipts();
     notes.unreadable += coordinator.unreadable;
+    const delivery = new Map<GoalsTicket, Delivery>();
     for (const jobs of tasks.values()) {
       const { workspace: name, ticket } = jobs[0]!;
-      const landings = jobs.flatMap((facts) => facts.landings.map((landing) => ({ ...landing, facts })));
-      const landing = landings.reduce<(typeof landings)[number] | undefined>((found, mark) => (found === undefined || timeMs(mark.ts) < timeMs(found.ts) ? mark : found), undefined);
-      if (landing === undefined) {
+      const first = firstLanding(jobs);
+      if (first === undefined) {
         if (jobs.some((facts) => facts.mr_merged || facts.landing_undated)) {
           undated.push({ workspace: name, ticket });
         }
         continue;
       }
+      const landing = { ...first.landing, facts: first.run };
       const through = jobs.filter((facts) => timeMs(facts.created_at) <= timeMs(landing.ts)).map((facts) => factsThrough(facts, landing.ts));
-      tickets.push(await this.#ticket(through, landing, coordinator.receipts, notes));
+      const row = await this.#ticket(through, landing, coordinator.receipts, notes);
+      tickets.push(row);
+      delivery.set(row, {
+        findings: ticketFindings(first.run, first.landing),
+        bugs: ticketBugs(await this.records.bugLinks(name, ticket), first.run, first.landing, row.merged_at),
+      });
     }
 
     const byWeek = new Map<string, GoalsTicket[]>();
@@ -435,7 +458,7 @@ export class Goals {
     }
     const known = [...byWeek.keys()].sort();
     const current = mondayOf(now);
-    const weeks = known.length === 0 ? [] : weeksBetween(known[0]!, known.at(-1)! > current ? known.at(-1)! : current).map((week) => weekOf(week, byWeek.get(week) ?? []));
+    const weeks = known.length === 0 ? [] : weeksBetween(known[0]!, known.at(-1)! > current ? known.at(-1)! : current).map((week) => weekOf(week, byWeek.get(week) ?? [], delivery, now));
     return {
       generated_at: now.toISOString(), workspace, workspaces: await this.#jobs.workspaceNames(), weeks,
       coverage: { completed: tickets.length, pointed: tickets.filter((ticket) => ticket.points !== null).length, undated: undated.sort((a, b) => `${a.workspace}/${a.ticket}`.localeCompare(`${b.workspace}/${b.ticket}`)) },
@@ -477,7 +500,7 @@ export class Goals {
     }
     return {
       workspace, ticket, points: landing.facts.points, runs: jobs.length, first_write: firstWrite, first_start: firstStart, first_ready: firstReady, landed_at: landing.ts, landing: landing.how,
-      merged_at: hostMergeTime(landing),
+      merged_at: landingMergeTime(landing, landing.facts.mr),
       to_merge_s: interval(firstWrite, landing.ts), to_ready_s: interval(firstWrite, firstReady),
       claude_usd: measure(attempts.filter((attempt) => 'usd' in attempt).map(usdOf)),
       // The SDK result events of the jobs' sessions, and each Task check's and last review's attempt.

@@ -16,6 +16,7 @@ import type * as Coordinator from '../../src/coordinator.js';
 import type * as CoordinatorSkills from '../../src/coordinator-skills.js';
 import type * as Dashboard from '../../src/dashboard.js';
 import type * as DashboardReads from '../../src/dashboard-reads.js';
+import type * as DashboardWorkflow from '../../src/dashboard-workflow.js';
 import type * as Goals from '../../src/goals.js';
 import type * as JobStream from '../../src/job-stream.js';
 import type * as Pins from '../../src/pins.js';
@@ -145,6 +146,9 @@ type ServerDigestOutput = NonNullable<ServerDigest['output']>;
 type ServerStats = Awaited<ReturnType<Stats.Stats['compute']>>;
 type ServerGoals = Awaited<ReturnType<Goals.Goals['compute']>>;
 type ServerGoalsTicket = ServerGoals['weeks'][number]['tickets'][number];
+type ServerWorkflowView = NonNullable<Awaited<ReturnType<typeof DashboardWorkflow.readWorkflowView>>>;
+type ServerWorkflowSelection = NonNullable<ServerWorkflowView['selection']>;
+type ServerWorkflowOk = Extract<ServerWorkflowSelection, { state: 'ok' }>;
 
 // The payloads startDashboard builds in place, from the server types of their parts: api/jobs and
 // the stream's jobs events add remote to jobsPayload (jobsOf, sendChange); the stream's tickets
@@ -276,10 +280,21 @@ export interface Checks {
   GoalsWeekResponses: Copy<GoalsWeekResponses, ServerGoals['weeks'][number]['question_responses']>;
   GoalsSeries: Copy<GoalsSeries, ServerGoals['weeks'][number]['claude_usd']>;
   GoalsWeek: Copy<GoalsWeek, ServerGoals['weeks'][number]>;
+  GoalsHumanFindings: Copy<GoalsHumanFindings, ServerGoals['weeks'][number]['human_mr_findings']>;
+  GoalsLinkedBugs: Copy<GoalsLinkedBugs, ServerGoals['weeks'][number]['recorded_linked_bugs']>;
   GoalsTicketRef: Copy<GoalsTicketRef, ServerGoals['coverage']['undated'][number]>;
   GoalsPayload: Copy<GoalsPayload, ServerGoals>;
   BudgetCalibrationRow: Copy<BudgetCalibrationRow, NonNullable<ServerGoals['budget_calibration']>['rows'][number]>;
   BudgetCalibration: Copy<BudgetCalibration, NonNullable<ServerGoals['budget_calibration']>>;
+  WorkflowViewSource: Same<WorkflowViewSource, DashboardWorkflow.WorkflowViewSource>;
+  WorkflowViewStep: Copy<WorkflowViewStep, Extract<ServerWorkflowOk['nodes'][number], { type: 'step' }>>;
+  WorkflowViewGroup: Copy<WorkflowViewGroup, Extract<ServerWorkflowOk['nodes'][number], { type: 'group' }>>;
+  WorkflowViewNode: Copy<WorkflowViewNode, ServerWorkflowOk['nodes'][number]>;
+  WorkflowViewTransition: Copy<WorkflowViewTransition, ServerWorkflowOk['transitions'][number]>;
+  WorkflowViewLimits: Copy<WorkflowViewLimits, ServerWorkflowOk['limits']>;
+  WorkflowViewDiagnostic: Copy<WorkflowViewDiagnostic, Extract<ServerWorkflowSelection, { state: 'invalid' }>['diagnostic']>;
+  WorkflowViewSelection: Copy<WorkflowViewSelection, ServerWorkflowSelection>;
+  WorkflowViewPayload: Copy<WorkflowViewPayload, ServerWorkflowView>;
   HealthStatus: Same<HealthStatus, ReturnType<Dashboard.DashboardHealth['list']>[number]['status']>;
   HealthCheck: Copy<HealthCheck, ReturnType<Dashboard.DashboardHealth['list']>[number]>;
   OpenMergeRequest: Copy<OpenMergeRequest, Awaited<ReturnType<ServerActions['openMergeRequests']>>[number]>;

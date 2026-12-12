@@ -21,6 +21,7 @@ import { type LedgerEntry, ledgerSchema } from './ledger.js';
 import { mergeTime } from './merge-time.js';
 import type { ReviewItem, ReviewMethod } from './review.js';
 import { quickFixSchema } from './quick-fix.js';
+import type { ResultAttemptRef } from './review-result-store.js';
 import { cleanSchema, type IterationDelta } from './review-delta.js';
 import type { Suggestion } from './simplify.js';
 import type { TestsRecord } from './test-command.js';
@@ -404,8 +405,10 @@ export type ReviewRecord =
       started_at: string;
       ended_at: string;
       review_method?: ReviewMethod;
+      // The attempt's unified result (src/review-result-store.ts); absent when it was not recorded, and in older records.
+      result_attempt?: ResultAttemptRef;
     }
-  | { reviewer: string; error: string; review_method?: ReviewMethod };
+  | { reviewer: string; error: string; review_method?: ReviewMethod; result_attempt?: ResultAttemptRef };
 
 // The token usage of one gate run, from Codex's turn.completed events.
 export interface GateTokens {
@@ -429,8 +432,9 @@ export type GateRecord = (
       started_at: string;
       ended_at: string;
       review_method?: ReviewMethod;
+      result_attempt?: ResultAttemptRef;
     }
-  | { reviewer: string; error: string; tokens: GateTokens; started_at: string; ended_at: string; review_method?: ReviewMethod }) & Partial<CodexRunSettings>;
+  | { reviewer: string; error: string; tokens: GateTokens; started_at: string; ended_at: string; review_method?: ReviewMethod; result_attempt?: ResultAttemptRef }) & Partial<CodexRunSettings>;
 
 // iterations/NNN/gate-override.json: the user accepted the iteration over a stopped gate
 // (needs_human with code gate_rounds, gate_budget or gate_failed) with Claude's clean review; at

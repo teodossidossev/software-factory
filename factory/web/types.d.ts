@@ -344,6 +344,7 @@ interface MergeRequestStatus {
   reason?: string;
   checks?: string;
   merged_at?: string;
+  author_id?: string;
 }
 
 // A ticket's last Task check, api/tickets/<ws>/<ticket>/check: src/task-check.ts CheckView, its
@@ -1056,7 +1057,23 @@ interface GoalsWeek {
   findings_unknown: number;
   question_responses: GoalsWeekResponses;
   plan_approval_count: number;
+  human_mr_findings: GoalsHumanFindings;
+  recorded_linked_bugs: GoalsLinkedBugs;
   tickets: GoalsTicket[];
+}
+
+// A week's findings of human reviews and its linked bugs: src/goals-delivery.ts.
+interface GoalsHumanFindings {
+  findings: number;
+  covered: number;
+  pending: number;
+  gaps: number;
+}
+interface GoalsLinkedBugs {
+  known: number;
+  merge_time_known: number;
+  link_gaps: number;
+  maturity: 'mature' | 'immature' | 'unknown';
 }
 
 // A confirmed merge without a landing time: src/goals.ts GoalsTicketRef.
@@ -1107,6 +1124,98 @@ interface BudgetCalibration {
     events_skipped: number;
     scan_incomplete: boolean;
   };
+}
+
+// The Workflow page's payload, api/workflows: src/dashboard-workflow.ts WorkflowViewPayload and its
+// parts. Where a step's model or effort comes from: src/dashboard-workflow.ts WorkflowViewSource.
+type WorkflowViewSource = 'step' | 'setting' | 'default' | 'undeclared';
+
+// A step: src/dashboard-workflow.ts WorkflowViewStep (when: the condition in words).
+interface WorkflowViewStep {
+  type: 'step';
+  id: string;
+  parent: string;
+  executor: string;
+  executor_kind: 'agent' | 'command' | 'builtin' | 'human' | null;
+  action: string;
+  model: string | null;
+  model_from: WorkflowViewSource;
+  effort: string | null;
+  effort_from: WorkflowViewSource;
+  when: string | null;
+  session: 'fresh' | { resume: string } | null;
+  escalate: boolean | null;
+  skills: string[];
+  principles: string[];
+  timeout_ms: number | null;
+  budget: { cost_usd: number | null; codex_tokens: number | null } | null;
+  optional: boolean;
+  enabled: boolean;
+  floor: 'tests' | 'e2e' | 'review' | 'evidence' | null;
+  command: string | null;
+  lock: string | null;
+  ports: number[];
+}
+
+// A group: src/dashboard-workflow.ts WorkflowViewGroup (join: null for a sequential group; parent:
+// null for the flow's own).
+interface WorkflowViewGroup {
+  type: 'group';
+  id: string;
+  kind: 'sequential' | 'parallel';
+  join: 'all_pass' | null;
+  parent: string | null;
+}
+
+type WorkflowViewNode = WorkflowViewGroup | WorkflowViewStep;
+
+// An explicit transition: src/dashboard-workflow.ts WorkflowViewTransition.
+interface WorkflowViewTransition {
+  id: string;
+  from: string;
+  status: 'pass' | 'findings' | 'fail' | 'needs_human';
+  to: string;
+  when: string | null;
+  cap: number | { setting: 'SF_MAX_ITERATIONS' | 'SF_GATE_MAX_ROUNDS' } | null;
+  direction: 'forward' | 'backward' | 'self';
+}
+
+// The job's limits: src/dashboard-workflow.ts WorkflowViewLimits.
+interface WorkflowViewLimits {
+  iterations: number | null;
+  cost_usd: number | null;
+  codex_tokens: number | null;
+  stalled_review_rounds: number | null;
+  stalled_gate_rounds: number | null;
+  implementer_max_turns: number | null;
+  implementer_turn_limit_continues: number | null;
+  review_max_turns: number | null;
+  gate_token_budget: { tokens_per_block: number; changed_lines_per_block: number } | null;
+}
+
+// A workflow the loader refused: src/dashboard-workflow.ts WorkflowViewDiagnostic.
+interface WorkflowViewDiagnostic {
+  message: string;
+  file: string | null;
+  line: number | null;
+  column: number | null;
+  problems: number;
+}
+
+// The selected workspace's workflow: src/dashboard-workflow.ts WorkflowViewSelection (nodes: the
+// flow in depth-first child order, the flow's own group first).
+type WorkflowViewSelection =
+  | {
+    workspace: string; state: 'ok'; template_id: string; schema_version: 1; overlay: boolean;
+    nodes: WorkflowViewNode[]; transitions: WorkflowViewTransition[]; limits: WorkflowViewLimits;
+    yaml: string; lines: Record<string, { start: number; end: number }>;
+  }
+  | { workspace: string; state: 'invalid'; diagnostic: WorkflowViewDiagnostic };
+
+// The payload: src/dashboard-workflow.ts WorkflowViewPayload.
+interface WorkflowViewPayload {
+  workspaces: string[];
+  selection: WorkflowViewSelection | null;
 }
 
 // A health check's status: src/health.ts HEALTH_STATUSES. off is "not configured" and counts as green.

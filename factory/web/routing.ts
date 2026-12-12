@@ -68,7 +68,7 @@ const ui: UiState = {
 // #<ws>/<ticket> (the Stream), #<ws>/<ticket>/changes, /mr, /ticket; a new one is a new history
 // entry, so Back and Forward move between them.
 function setHash(): void {
-  const h = ui.screen === FIRST_VIEW ? '' : ['home', 'board', 'stats', 'goals', 'merge-requests', 'skills', 'worklog'].includes(ui.screen) ? ui.screen : ui.screen === 'digest' ? (dg.id === null ? 'digest' : `digest/${dg.id}`) : ui.screen === 'ticket' ? `${ui.ticket}/ticket` : ui.screen === 'stream' ? ui.job : `${ui.job}/${ui.screen}`;
+  const h = ui.screen === FIRST_VIEW ? '' : ['home', 'board', 'stats', 'goals', 'workflow', 'merge-requests', 'skills', 'worklog'].includes(ui.screen) ? ui.screen : ui.screen === 'digest' ? (dg.id === null ? 'digest' : `digest/${dg.id}`) : ui.screen === 'ticket' ? `${ui.ticket}/ticket` : ui.screen === 'stream' ? ui.job : `${ui.job}/${ui.screen}`;
   if (decodeURIComponent(location.hash.slice(1)) !== h) {
     history.pushState(null, '', `#${h}`);
   }
@@ -192,10 +192,10 @@ function route(): void {
     }
     return;
   }
-  // The Stats, the Goals, the Merge requests, the Skills and the Worklog pages.
-  if (hash === 'stats' || hash === 'goals' || hash === 'merge-requests' || hash === 'skills' || hash === 'worklog') {
+  // The Stats, the Goals, the Workflow, the Merge requests, the Skills and the Worklog pages.
+  if (hash === 'stats' || hash === 'goals' || hash === 'workflow' || hash === 'merge-requests' || hash === 'skills' || hash === 'worklog') {
     if (ui.screen !== hash) {
-      ({ stats: openStats, goals: openGoals, 'merge-requests': openMergeRequests, skills: openSkills, worklog: openWorklog })[hash]();
+      ({ stats: openStats, goals: openGoals, workflow: openWorkflow, 'merge-requests': openMergeRequests, skills: openSkills, worklog: openWorklog })[hash]();
     }
     return;
   }
@@ -651,6 +651,8 @@ function onKey(event: KeyboardEvent): void {
       closeSkillText();
     } else if (worklogConfirmShown()) {
       closeWorklogConfirm();
+    } else if (workflowInspectorShown()) {
+      closeWorkflowInspector();
     } else if (ui.screen === 'changes' || ui.screen === 'mr') {
       if (ui.job !== null) {
         go(ui.job, 'stream');

@@ -22,15 +22,21 @@ import type { RunnerRequest } from '../runner.js';
 import { withoutDropped } from '../stops.js';
 import { readTask, TASK_DIR, taskDiff, taskSha256 } from '../task-file.js';
 import { resolveParkLimit, type UsageLimit } from '../usage-limit.js';
+import type { ResolvedLimit } from './review-round.js';
 import { deleteBranch, removeWorktree } from '../worktree.js';
 import type { ImplementerSession } from '../session.js';
 import type { JobStorePort, LivePort, LockPort, RunnerPort, SettingsPort, StopPort } from './ports.js';
-import { archiveWithTask, MergedPass } from './archive.js';
+import { archiveWithFindings, archiveWithTask, MergedPass } from './archive.js';
+import { MrFindings } from '../mr-findings.js';
 import type { ExclusiveScope, Resumed, Retired } from './dto.js';
 import { checkNotInCheckout } from './errors.js';
 import { firstPrompt, imagesChangedNote, readJobFindings, sessionBlocks } from './prompts.js';
 import { exists, type FixOptions, gateSkipped } from './shared.js';
 import { recordSay } from '../user-actions.js';
+
+// What a park records beside its state change: given the usage limit as resolved (its reset, or
+// the fallback), the note of the park's decision row.
+export type ParkEvidence = (limit: ResolvedLimit) => Promise<DecisionNote | undefined>;
 
 // What ControlPart calls of the other parts, by just those methods.
 export interface ControlHandover {
@@ -104,7 +110,9 @@ export class ControlPart {
   // The pass of merged jobs (its logged failures, its run under way) and Merged — archive, with this part's ports.
   readonly #mergedPass = new MergedPass(() => ({ store: this.#store, locks: this.#locks, settings: this.#settings,
     archive: (w, t) => this.archiveFinished(w, t), markHandedDone: (w, t) => this.#peers.handover.markHandedDone(w, t),
-    move: (w, t) => this.request(w, t, { kind: 'move' }) }));
+    move: (w, t) => this.request(w, t, { kind: 'move' }), drainFindings: () => void this.drainFindings() }));
+  // The drain of the MR findings records the pass starts (src/mr-findings.ts).
+  readonly #findings = new MrFindings(() => ({ jobs: this.#store.jobs, resolve: this.#settings.resolve, forge: this.#settings.config.forge }));
 
   constructor(store: JobStorePort, locks: LockPort, sessions: LivePort, runner: RunnerPort, settings: SettingsPort, stop: StopPort, peers: ControlPeers) {
     this.#store = store;
@@ -275,21 +283,26 @@ export class ControlPart {
   // pause would leave it (paused: from working for the turn, awaiting_review for a round; the
   // interrupted event, so the round is due again on Resume; a simplification pass not used up), with
   // the limit: its provider and when the run queue goes on (the parsed reset, else paused.at + 30
-  // minutes). Nothing of the round is recorded. Only under the lock, in the runner. prepared: the
-  // Implementer turn's settlement already resolved the limit (resolveParkLimit) at its time at, and
-  // recorded result (job-relative), named in the decision row.
-  async park(job: Job, step: PauseStep, limit: UsageLimit, prepared?: { at: string; result?: string }): Promise<void> {
+  // minutes). Nothing of the round is recorded as a verdict. Only under the lock, in the runner.
+  // options.at and options.result: the Implementer turn's settlement already resolved the limit
+  // (resolveParkLimit) at its time at, and recorded result (job-relative), named in the decision row.
+  // options.evidence: a review round's capture (execution/review-round.ts), given the resolved limit
+  // before the interrupted event; the note it returns goes on the park's decision row.
+  async park(job: Job, step: PauseStep, limit: UsageLimit, options: { at?: string; result?: string; evidence?: ParkEvidence } = {}): Promise<void> {
     const from = job.state === 'working' ? 'working' as const : 'awaiting_review' as const;
     const iteration = from === 'working' ? job.iteration + 1 : job.iteration;
-    const at = prepared?.at ?? now();
-    const resetsAt = resolveParkLimit(limit, at).resets_at;
+    const at = options.at ?? now();
+    const resolved: ResolvedLimit = resolveParkLimit(limit, at);
     // The pass runs again on Resume: its one run per job was not used up.
     const { simplify_iteration: _started, ...withoutPass } = job;
-    const parked: Job = { ...(step === 'simplify' ? withoutPass : job), paused: { from, step, at }, limit: { provider: limit.provider, resets_at: resetsAt } };
+    const parked: Job = { ...(step === 'simplify' ? withoutPass : job), paused: { from, step, at }, limit: { ...resolved } };
     const reviewer = { review: REVIEWER, gate: GATE_REVIEWER, simplify: SIMPLIFIER, turn: undefined }[step];
+    const evidence = await options.evidence?.({ ...resolved });
+    const results = [...(options.result === undefined ? [] : [options.result]), ...(evidence?.results ?? [])];
+    const note = evidence === undefined && results.length === 0 ? undefined : { ...evidence, ...(results.length > 0 ? { results } : {}) };
     await this.#store.jobs.appendEvent(job.workspace, job.ticket, { ts: at, iteration, type: 'interrupted', step, ...(reviewer !== undefined ? { reviewer } : {}) });
     // from: working (#idle), awaiting_review (#reviewed, #gated, #simplifyEnded: current)
-    await this.#store.transition(parked, 'waiting_limit', 'park', undefined, undefined, prepared?.result === undefined ? undefined : { results: [prepared.result] });
+    await this.#store.transition(parked, 'waiting_limit', 'park', undefined, undefined, note);
   }
 
   // The run queue's step for a parked job whose limit reset, in sf serve. The job is read
@@ -548,6 +561,10 @@ export class ControlPart {
   markMerged(workspaceName: string, ticket: string): Promise<Retired & { state: JobState }> {
     return this.#mergedPass.markMerged(workspaceName, ticket);
   }
+  // The drain of the MR findings records: the one under way, else a new one; never rejects.
+  drainFindings(): Promise<void> {
+    return this.#findings.drain();
+  }
 
   // The ticket's current job, refused unless it is terminal, with the code (and the message) of
   // the caller: invalid_state for the job card, job_active for a ticket action. Only under the lock.
@@ -581,7 +598,7 @@ export class ControlPart {
         console.error(`${key}: ${failure}`);
       }
     }
-    const archived = await this.#store.jobs.archive(workspaceName, ticket);
+    const archived = await archiveWithFindings(this.#store, job);
     return { archived: `jobs/${workspaceName}/${archived}`, branch: job.branch, ...(workspace === undefined ? { checkout: 'unavailable' as const } : {}) };
   }
 

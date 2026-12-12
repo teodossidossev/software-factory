@@ -16,9 +16,11 @@ import { type Decision, DECISIONS } from './ledger.js';
 import { localTime } from './local-time.js';
 import { NORMS_ANSWERS, NORMS_COMMANDS } from './norms.js';
 import { PINS_ANSWERS, PINS_COMMANDS } from './pins.js';
+import { SHA256 } from './plan-approval.js';
 import { MAX_RUNNING, MIN_RUNNING, ON_LIMIT_RULES, type QueueView, type RunQueue } from './queue.js';
 import { WORKSPACE_NAME_DESCRIPTION, WORKSPACE_NAME_PATTERN } from './registry.js';
 import { CHECKS_ANSWERS, CHECKS_COMMANDS } from './rule-checks.js';
+import type { Setup } from './setup.js';
 import { ROLES } from './skill-roles.js';
 import { type SkillsView, skillsLines, skillsView, switchSkill } from './skills.js';
 import { stateDir } from './config.js';
@@ -42,6 +44,8 @@ export interface Serve {
   checks: TaskChecks;
   digests: Digests;
   worklog: Worklog;
+  // The start screen's Setup: sf plan approve.
+  setup: Setup;
   // The port the MCP endpoint bound; undefined until it listens.
   mcpPort(): number | undefined;
 }
@@ -55,7 +59,8 @@ export interface Command {
   // checked as names, <N> as a whole number, <x> is any word, a|b one of the words, [x] may be left out,
   // <x...> and [x...] take the rest.
   args: readonly string[];
-  // '--as-is' (boolean) or '--at N' (a whole number), each optional.
+  // '--as-is' (boolean), '--at N' (a whole number) or '--x <value>' (a string; <workspace> and
+  // <ticket> checked as names, <sha256> as a full lowercase hexadecimal sha256), each optional.
   flags?: readonly string[];
   // The help's description; none for the requests no CLI command sends (sf info's ping, the tests' hooks).
   description?: string;
@@ -161,6 +166,12 @@ export const COMMANDS = {
     name: 'approve', args: ['<workspace>', '<ticket>'], flags: ['--as-is'],
     description: 'Push the branch prepared at Clean; --as-is pushes it even if its tip was edited by hand',
     run: (s, [w = '', t = ''], flags) => s.execution.approve(w, t, flags['as-is'] === true),
+  },
+  // sf plan approve: the user's approval of a planned ticket's saved Task file (src/plan-approval.ts).
+  planApprove: {
+    name: 'plan approve', args: ['<workspace>', '<ticket>'], flags: ['--sha256 <sha256>'],
+    description: 'Approve the plan: your approval of the saved Task file (a written Task, no live job) goes into the ticket\'s History with its sha256, once per revision; --sha256 approves only the revision you reviewed (task_changed when the file is another one now)',
+    run: (s, [w = '', t = ''], { sha256 }) => s.setup.approvePlan(w, t, typeof sha256 === 'string' ? sha256 : undefined),
   },
   // sf mr create|merge|status, and the reads list and comments.
   mrCreate: {
@@ -400,8 +411,17 @@ export function checkArgs(command: Command, argv: readonly string[]): { args: st
   }
   for (const { name, flag, value } of flagSpecs) {
     const given = flags[name];
-    if (value !== undefined && typeof given === 'string') {
+    if (typeof given !== 'string') {
+      continue;
+    }
+    if (value === 'N') {
       wholeNumber(given, flag);
+    } else if (value === '<workspace>') {
+      checkName(given);
+    } else if (value === '<ticket>') {
+      checkTicket(given);
+    } else if (value === '<sha256>' && !SHA256.test(given)) {
+      throw new UsageError(`${flag} must be a full sha256: 64 lowercase hexadecimal digits.`);
     }
   }
   command.args.forEach((token, index) => {
@@ -440,7 +460,8 @@ export function cliCommand(argv: readonly string[]): { command: Command; args: s
   const sub = group.find((command) => command.name === `${first} ${second}`);
   if (sub === undefined) {
     const words = group.map((command) => command.name.slice(`${first} `.length));
-    throw new UsageError(second === undefined ? `${first} needs ${words.slice(0, -1).join(', ')} or ${words.at(-1)}.` : `unknown ${first} command "${second}".`);
+    const choice = words.length === 1 ? words[0] : `${words.slice(0, -1).join(', ')} or ${words.at(-1)}`;
+    throw new UsageError(second === undefined ? `${first} needs ${choice}.` : `unknown ${first} command "${second}".`);
   }
   return { command: sub, args: argv.slice(2) };
 }

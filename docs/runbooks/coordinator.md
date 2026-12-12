@@ -99,7 +99,15 @@ rule changes, change it here, through a pull request like any other change.
     The card folds a long status to its first lines behind *Show all*.
     `sf coordinator status --clear` when you are idle.
   - Each question you put to the user: `sf coordinator ask "<the question>"` (it prints the id,
-    `q1`, `q2`, ...). When the answer comes, `sf coordinator answered <id>`.
+    `q1`, `q2`, ...). When the answer comes, `sf coordinator answered <id>`. A question about one
+    ticket names it: `sf coordinator ask --workspace <ws> --ticket <ticket> "<the question>"` (the
+    Task file may come later); its answer time then counts on the Goals page.
+  - Asking the user to approve a plan in the chat: first take the sha256 of the saved Task file you
+    show them (`sha256sum .software-factory/<ticket>.md`), and put the question with
+    `--workspace` and `--ticket`. On their yes, `sf plan approve <ws> <ticket> --sha256 <that sha256>`:
+    it records their approval of that revision in the ticket's History once. `task_changed` means
+    the file changed since they read it: show them the new version and ask again; never approve
+    without the sha256 they saw.
   - `sf coordinator` shows what the card shows. The answers to your questions come in the chat.
   - A click on Zen's screen on the card asks you for a status. Keep
     `sf coordinator wait-request` running in the background: start it once per session, after

@@ -129,7 +129,7 @@ test('ticket client: without a scope "No list"; without a dependency "Nothing: i
   const row = ticket('T-1', { draft: true });
   const page = await openTicketPage([row], payload(row, { plan: { starts_from: 'main', files: [], scoped: false, waits_for: [] } }));
   assert.equal(head(page).querySelector('.t1 .tag')!.textContent, 'draft');
-  assert.deepEqual([action(page, 'start').disabled, action(page, 'check').disabled], [true, true]);
+  assert.deepEqual([action(page, 'start').disabled, action(page, 'check').disabled, action(page, 'approve').disabled], [true, true, true]);
   assert.match(action(page, 'start').getAttribute('title')!, /^Waiting for the plan/);
   assert.deepEqual(head(page).querySelector('.t2')!.children.map((child) => child.textContent), ['Starts from main', 'Plan not written yet']);
   const files = cardOf(page, /^Files it will change$/);
@@ -283,7 +283,7 @@ test('ticket client: Preview renders the body without the front matter as DOM no
   const page = await openTicketPage([row], payload(row, { task: { text, sha256: SHA } }));
   const file = cardOf(page, /^Task file/);
   assert.equal(file.querySelector('h3')!.textContent, 'Task file .software-factory/T-1.md');
-  assert.deepEqual(file.querySelectorAll('.edtabs button').map((node) => [node.textContent, node.className]), [['Edit', ''], ['Preview', 'on'], ['Save', 'btn small']]);
+  assert.deepEqual(file.querySelectorAll('.edtabs button').map((node) => [node.textContent, node.className]), [['Edit', ''], ['Preview', 'on'], ['Save', 'btn small'], ['Approve plan', 'btn small']]);
   assert.equal(action(page, 'save').disabled, true);
   const preview = file.querySelector('.md')!;
   assert.doesNotMatch(preview.textContent, /ticket: T-1/);
@@ -355,6 +355,92 @@ test('ticket client: a Save refused with task_changed keeps the text and offers 
   await page.flush();
   assert.equal(page.$('toast-text').textContent, 'job_active: The job for app/T-1 is working.');
   assert.equal(cardOf(page, /^Task file/).querySelector('.notline'), null);
+});
+
+test('ticket client: Approve plan posts the sha256 of the saved revision shown, is off with unsaved edits and while it runs, shows the approval time, and reads the page again for the History', async () => {
+  const row = ticket('T-1');
+  const page = await openTicketPage([row], payload(row, { plan_approved_at: null }));
+  const bar = (): string => cardOf(page, /^Task file/).querySelector('.edtabs')!.textContent;
+  assert.equal(action(page, 'approve').disabled, false);
+  assert.doesNotMatch(bar(), /Approved/);
+  // Unsaved edits: off, the title says why; back to the saved text: on again.
+  root(page).querySelectorAll('.edtabs button').find((node) => node.textContent === 'Edit')!.click();
+  page.$('tkText').value = `${TEXT}Mine.\n`;
+  page.$('tkText').dispatch('input');
+  assert.equal(action(page, 'approve').disabled, true);
+  assert.match(action(page, 'approve').getAttribute('title')!, /^Save or drop your changes first/);
+  action(page, 'approve').click();
+  await page.flush();
+  assert.deepEqual(posts(page), []);
+  page.$('tkText').value = TEXT;
+  page.$('tkText').dispatch('input');
+  assert.equal(action(page, 'approve').disabled, false);
+  action(page, 'approve').click();
+  await page.flush();
+  const approve = posts(page)[0]!;
+  assert.deepEqual([approve.path, JSON.parse(approve.body!)], ['api/tickets/app/T-1/plan-approve', { sha256: SHA }]);
+  // While it runs: off; a second click posts nothing.
+  assert.deepEqual([action(page, 'approve').textContent, action(page, 'approve').disabled], ['Approving…', true]);
+  action(page, 'approve').click();
+  await page.flush();
+  assert.equal(posts(page).length, 1);
+  approve.respond(200, { ok: true, result: { sha256: SHA, approved_at: '2026-11-05T12:03:00.000Z', recorded: true } });
+  await page.flush();
+  assert.equal(page.$('toast-text').textContent, 'Plan approved.');
+  assert.match(bar(), /Approved Nov 5, 14:03Approve plan$/);
+  // An edit hides it: it is the saved revision's.
+  page.$('tkText').value = `${TEXT}Mine.\n`;
+  page.$('tkText').dispatch('input');
+  assert.doesNotMatch(bar(), /Approved/);
+  page.$('tkText').value = TEXT;
+  page.$('tkText').dispatch('input');
+  // The page is read again: its History has the approval.
+  const reads = page.requests.filter((request) => request.path === 'api/tickets/app/T-1/page');
+  assert.equal(reads.length, 2);
+  reads[1]!.respond(200, payload(row, {
+    plan_approved_at: '2026-11-05T12:03:00.000Z',
+    history: [{ ts: '2026-11-05T12:03:00.000Z', kind: 'plan_approved', by: 'you', text: 'Plan approved by you (aaaaaaaaaaaa)' }, ...payload(row).history],
+  }));
+  await page.flush();
+  assert.equal(cardOf(page, /^History$/).querySelector('li')!.textContent, 'Nov 5, 14:03Plan approved by you (aaaaaaaaaaaa)');
+  // Approved before: the first time, said so.
+  action(page, 'approve').click();
+  await page.flush();
+  posts(page)[1]!.respond(200, { ok: true, result: { sha256: SHA, approved_at: '2026-11-05T12:03:00.000Z', recorded: false } });
+  await page.flush();
+  assert.equal(page.$('toast-text').textContent, 'This revision was approved already (Nov 5, 14:03).');
+});
+
+test('ticket client: an Approve plan refused with task_changed offers Reload, stays off until the page reads the file again, and approves the new revision only on a fresh click', async () => {
+  const row = ticket('T-1');
+  const page = await openTicketPage([row], payload(row, { plan_approved_at: '2026-11-05T09:00:00.000Z' }));
+  const bar = (): string => cardOf(page, /^Task file/).querySelector('.edtabs')!.textContent;
+  assert.match(bar(), /Approved Nov 5, 11:00/);
+  action(page, 'approve').click();
+  await page.flush();
+  posts(page)[0]!.respond(409, { ok: false, error: { code: 'task_changed', message: 'changed' } });
+  await page.flush();
+  assert.match(page.$('toast-text').textContent, /^Not approved: the Task file changed since this page read it\./);
+  assert.match(cardOf(page, /^Task file/).querySelector('.notline')!.textContent, /^Not approved: the Task file changed/);
+  assert.equal(action(page, 'approve').disabled, true);
+  // No read of its own after the refusal: Reload reads the file as it is.
+  assert.equal(page.requests.filter((request) => request.path === 'api/tickets/app/T-1/page').length, 1);
+  action(page, 'reload').click();
+  await page.flush();
+  page.requests.filter((request) => request.path === 'api/tickets/app/T-1/page').at(-1)!.respond(200, payload(row, { task: { text: `${TEXT}Theirs.\n`, sha256: 'c'.repeat(64) }, plan_approved_at: null }));
+  await page.flush();
+  assert.equal(cardOf(page, /^Task file/).querySelector('.notline'), null);
+  assert.doesNotMatch(bar(), /Approved/);
+  // Nothing was posted again by itself; a fresh click sends the new revision.
+  assert.equal(posts(page).length, 1);
+  assert.equal(action(page, 'approve').disabled, false);
+  action(page, 'approve').click();
+  await page.flush();
+  assert.deepEqual(JSON.parse(posts(page)[1]!.body!), { sha256: 'c'.repeat(64) });
+  // Another refusal says its code.
+  posts(page)[1]!.respond(409, { ok: false, error: { code: 'job_active', message: 'The job for app/T-1 is working.' } });
+  await page.flush();
+  assert.equal(page.$('toast-text').textContent, 'job_active: The job for app/T-1 is working.');
 });
 
 test('ticket client: Start now asks with today\'s confirmation, the check\'s note and the dependencies not merged; on success the page goes to the new job\'s Stream', async () => {

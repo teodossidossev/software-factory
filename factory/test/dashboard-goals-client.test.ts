@@ -22,23 +22,38 @@ function ticket(name: string, extra: Record<string, unknown> = {}) {
     workspace: 'app', ticket: name, points: 3, runs: 2, first_write: '2026-11-02T07:00:00.000Z', first_start: '2026-11-02T08:00:00.000Z', first_ready: '2026-11-03T07:00:00.000Z',
     landed_at: '2026-11-04T08:30:00.000Z', landing: 'merge_request', to_merge_s: 178200, to_ready_s: 86400,
     claude_usd: measure(4.5, 3, 1), claude_tokens: measure(1_500_000, 2, 0), codex_tokens: measure(null, 0, 1),
-    actions: { say: 2, settle: 1, accept: 1, quick_fix: 0 }, actions_partial: true, findings_at_accept: 2, findings_unknown: 0, ...extra,
+    actions: { say: 2, settle: 1, accept: 1, quick_fix: 0 }, actions_partial: true, findings_at_accept: 2, findings_unknown: 0,
+    question_responses: { implementer: { answered: 2, duration: measure(5400, 2, 0) }, coordinator: { answered: 1, duration: measure(null, 0, 1) } },
+    plan_approval_count: 2, plan_approval_times: ['2026-11-02T07:30:00.000Z', '2026-11-03T06:00:00.000Z'], ...extra,
   };
 }
+
+// A week's answers of one source.
+const answers = (answered: number, meanS: number | null, extra: Record<string, unknown> = {}) => ({ answered, duration: series(extra), mean_s: meanS });
 
 function week(day: string, tickets: unknown[], extra: Record<string, unknown> = {}) {
   return {
     week: day, completed: tickets.length, pointed: tickets.length, points: 3 * tickets.length,
     to_merge: series({ sum: 178200, points: 3, tasks: 1, per_point: 59400, covered: 1 }), to_ready: series({ unknown: 1, covered: 0 }),
     claude_usd: series({ sum: 4.5, points: 3, tasks: 1, per_point: 1.5, covered: 0.5, partial: 1, unknown: 1, unpointed: 1 }), claude_tokens: series({ sum: 1_500_000, points: 3, tasks: 1, per_point: 500_000, covered: 1 }),
-    codex_tokens: series({ unknown: 1, covered: 0 }), actions: { say: 2, settle: 1, accept: 1, quick_fix: 0 }, actions_partial: 1, findings_at_accept: 2, findings_unknown: 0, tickets, ...extra,
+    codex_tokens: series({ unknown: 1, covered: 0 }), actions: { say: 2, settle: 1, accept: 1, quick_fix: 0 }, actions_partial: 1, findings_at_accept: 2, findings_unknown: 0,
+    question_responses: { implementer: answers(0, null, { covered: 0 }), coordinator: answers(0, null, { covered: 0 }) }, plan_approval_count: 0, tickets, ...extra,
   };
 }
 
 function payload(extra: Record<string, unknown> = {}) {
   return {
     generated_at: '2026-11-12T12:05:00.000Z', workspace: null, workspaces: ['app', 'web'],
-    weeks: [week('2026-11-09', []), week('2026-11-02', [ticket('A-1'), ticket('A-2', { points: null, landing: 'merged_on_target', first_write: null, to_merge_s: null, to_ready_s: null, actions_partial: false, findings_unknown: 1 })], { findings_unknown: 1 })],
+    weeks: [week('2026-11-09', []), week('2026-11-02', [ticket('A-1'), ticket('A-2', {
+      points: null, landing: 'merged_on_target', first_write: null, to_merge_s: null, to_ready_s: null, actions_partial: false, findings_unknown: 1,
+      question_responses: { implementer: { answered: 0, duration: measure(null, 0, 0) }, coordinator: { answered: 0, duration: measure(null, 0, 0) } }, plan_approval_count: 0, plan_approval_times: [],
+    })], {
+      findings_unknown: 1, plan_approval_count: 2,
+      question_responses: {
+        implementer: answers(2, 2700, { sum: 5400, points: 3, tasks: 1, per_point: 1800, covered: 0.5 }),
+        coordinator: answers(1, null, { covered: 0, unknown: 1 }),
+      },
+    })],
     coverage: { completed: 2, pointed: 1, undated: [{ workspace: 'app', ticket: 'A-4' }] },
     notes: { truncated: 3, unreadable: 1, events_skipped: 0 },
     ...extra,
@@ -145,13 +160,20 @@ test('goals client: the weekly table, newest first, with per-point series, point
   assert.match(weekly.textContent, /Weeks start on Monday, local time/);
   assert.match(weekly.textContent, /Claude USD is the SDK's API-equivalent cost; Codex USD is not available\./);
   const table = weekly.querySelector('table')!;
-  assert.deepEqual(table.querySelectorAll('thead th').map((th) => th.textContent), ['Week', 'Tasks', 'Points', 'Write → landing', 'Write → ready', 'Claude USD', 'Claude tokens', 'Codex tokens', 'Say / Settle / Accept / Quick fix', 'Findings at Accept', '']);
+  assert.deepEqual(table.querySelectorAll('thead th').map((th) => th.textContent), [
+    'Week', 'Tasks', 'Points', 'Write → landing', 'Write → ready', 'Claude USD', 'Claude tokens', 'Codex tokens', 'Say / Settle / Accept / Quick fix', 'Findings at Accept',
+    'Implementer answers', 'Coordinator answers', 'Plan approvals', '',
+  ]);
+  assert.match(weekly.textContent, /Answers: the Implementer's questions timed from its stop to your message that answered it, the coordinator's questions about the Task from the ask to its answer \(general questions left out\)/);
   const [late, early] = rowsOf(table);
   assert.deepEqual(late!.slice(0, 2), ['2026-11-09', '0']);
+  // A week without answers: its means unavailable, no approvals.
+  assert.deepEqual(late!.slice(10, 13), ['0 · mean unavailable—0 pt · 0% covered', '0 · mean unavailable—0 pt · 0% covered', '0']);
   assert.deepEqual(early, [
     '2026-11-02', '2', '6 (2 of 2 pointed)', '16.5h / pt3 pt · 100% covered', '—0 pt · 0% covered · 1 unknown',
     '$1.50 / pt3 pt · 50% covered · 1 partial · 1 unknown · 1 without points', '500k / pt3 pt · 100% covered', '—0 pt · 0% covered · 1 unknown',
-    '2 / 1 / 1 / 01 with partial counts', '2 (partial, 1 unknown)', 'Show 2 Tasks',
+    '2 / 1 / 1 / 01 with partial counts', '2 (partial, 1 unknown)',
+    '2 · mean 45m30m / pt3 pt · 50% covered', '1 · mean unavailable—0 pt · 0% covered · 1 unknown', '2', 'Show 2 Tasks',
   ]);
   // A week without Tasks has no toggle.
   assert.equal(late!.at(-1), '');
@@ -162,11 +184,16 @@ test('goals client: the weekly table, newest first, with per-point series, point
   await page.flush();
   const opened = sectionOf(page, 'Weekly delivery').querySelector('table')!;
   const detail = opened.querySelector('tr.gl-detail')!;
-  assert.equal(detail.querySelector('td')!.getAttribute('colspan'), '11');
-  assert.deepEqual(detail.querySelectorAll('thead th').map((th) => th.textContent), ['Task', 'Points', 'Runs', 'First Task write', 'First ready', 'Observed landing', 'Write → ready', 'Write → landing', 'Claude USD', 'Claude tokens', 'Codex tokens', 'Say / Settle / Accept / Quick fix', 'Findings at Accept']);
+  assert.equal(detail.querySelector('td')!.getAttribute('colspan'), '14');
+  assert.deepEqual(detail.querySelectorAll('thead th').map((th) => th.textContent), [
+    'Task', 'Points', 'Runs', 'First Task write', 'First ready', 'Observed landing', 'Write → ready', 'Write → landing', 'Claude USD', 'Claude tokens', 'Codex tokens', 'Say / Settle / Accept / Quick fix', 'Findings at Accept',
+    'Implementer answers', 'Coordinator answers', 'Plan approvals',
+  ]);
   assert.deepEqual(rowsOf(detail.querySelector('table')!), [
-    ['app/A-1', '3', '2', '2026-11-02 09:00', '2026-11-03 09:00', '2026-11-04 10:30 (merge request)', '1.0d', '2.1d', '$4.50 (partial, 1 unknown)', '1.5M', 'unknown', '2 / 1 / 1 / 0 (partial)', '2'],
-    ['app/A-2', 'no points', '2', 'unknown', '2026-11-03 09:00', '2026-11-04 10:30 (on the target)', 'unknown', 'unknown', '$4.50 (partial, 1 unknown)', '1.5M', 'unknown', '2 / 1 / 1 / 0', '2 (partial, 1 unknown)'],
+    ['app/A-1', '3', '2', '2026-11-02 09:00', '2026-11-03 09:00', '2026-11-04 10:30 (merge request)', '1.0d', '2.1d', '$4.50 (partial, 1 unknown)', '1.5M', 'unknown', '2 / 1 / 1 / 0 (partial)', '2',
+      '2 · 1.5h', '1 · time unavailable', '2 (2026-11-02 09:30, 2026-11-03 08:00)'],
+    ['app/A-2', 'no points', '2', 'unknown', '2026-11-03 09:00', '2026-11-04 10:30 (on the target)', 'unknown', 'unknown', '$4.50 (partial, 1 unknown)', '1.5M', 'unknown', '2 / 1 / 1 / 0', '2 (partial, 1 unknown)',
+      '0 · time unavailable', '0 · time unavailable', '0'],
   ]);
   const hide = opened.querySelectorAll('button').find((node) => node.textContent === 'Hide Tasks')!;
   assert.equal(hide.getAttribute('aria-expanded'), 'true');
@@ -201,10 +228,11 @@ test('goals client: the coverage with the merges without a landing time, the sca
   assert.match(coverage.textContent, /Scan: 3 older jobs left out \(scan limit\); 1 file could not be read\./);
   // The Task checks' and last reviews' usage is measured: no row of its own.
   assert.deepEqual(rowsOf(sectionOf(page, 'Not measured yet').querySelector('table')!), [
-    ['Exact merge time on the Git host', 'No data yet'], ['Question response time', 'No data yet'],
-    ['Plan approvals', 'No data yet'], ['Findings of human MR reviews', 'No data yet'], ['Bugs after the merge', 'No data yet'],
+    ['Exact merge time on the Git host', 'No data yet'], ['Findings of human MR reviews', 'No data yet'], ['Bugs after the merge', 'No data yet'],
   ]);
   assert.doesNotMatch(body(page).textContent, /Complete Task check and last review usage/);
+  // Answers and approvals are measured now: never "No data yet", and no question text in the page.
+  assert.doesNotMatch(sectionOf(page, 'Not measured yet').textContent, /Question response time|Plan approvals/);
   const clean = await openGoals(payload({ notes: { truncated: 0, unreadable: 0, events_skipped: 2 }, coverage: { completed: 2, pointed: 1, undated: [] } }));
   assert.match(sectionOf(clean, 'Coverage').textContent, /Scan: 2 event logs too large to read\./);
   assert.doesNotMatch(sectionOf(clean, 'Coverage').textContent, /Merged without/);

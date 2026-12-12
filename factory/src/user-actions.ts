@@ -2,7 +2,8 @@
 // Goals page counts them, src/goals.ts): a Say once its prompt was sent (sf say, a suggestion's or
 // the last review's Send, a Resume with a message; a quick fix records quick_fix instead), at the
 // time of the state change it made (its decision row's, which matches it to a legacy count of that
-// change) or, in the same state, now; and a Settle once the ledger holds it, with the entry's id and
+// change) or, in the same state, now, linked to the Implementer's question it answered
+// (question_stop); and a Settle once the ledger holds it, with the entry's id and
 // decision at the settlement's own time (its settled.at, which matches it to the ledger). Never
 // throws: a failed append is logged as one fixed line with the job's identity, the action it records
 // goes on, and the job's USER_ACTION_GAP_FILE is created so the Goals page counts its actions as
@@ -10,8 +11,9 @@
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { join } from 'node:path';
-import { type JobStore, now } from './jobs.js';
+import { type Job, type JobStore, now } from './jobs.js';
 import type { LedgerEntry } from './ledger.js';
+import { IMPLEMENTER_QUESTION } from './question-stop.js';
 
 type Appender = Pick<JobStore, 'appendEvent' | 'dir'>;
 
@@ -50,9 +52,14 @@ async function append(jobs: Appender, workspace: string, ticket: string, action:
 }
 
 // A Say of the job at iteration; at: the time of the state change the Say made, if it made one.
-export function recordSay(jobs: Appender, workspace: string, ticket: string, iteration: number, at?: string): Promise<void> {
+// stopped: the job as the Say found it, under the job's lock, before the Say changed it: when it
+// waited in needs_human with implementer_question, the Say answers that question and carries the
+// stop's identity, its state change's time (the job's updated_at) and its iteration.
+export function recordSay(jobs: Appender, workspace: string, ticket: string, iteration: number, at?: string, stopped?: Pick<Job, 'state' | 'error' | 'updated_at' | 'iteration'>): Promise<void> {
   const ts = at ?? now();
-  return append(jobs, workspace, ticket, 'say', ts, () => jobs.appendEvent(workspace, ticket, { ts, iteration, type: 'user_action', action: 'say' }));
+  const answered = stopped !== undefined && stopped.state === 'needs_human' && stopped.error?.code === IMPLEMENTER_QUESTION;
+  const link = answered ? { question_stop: { ts: stopped.updated_at, iteration: stopped.iteration } } : {};
+  return append(jobs, workspace, ticket, 'say', ts, () => jobs.appendEvent(workspace, ticket, { ts, iteration, type: 'user_action', action: 'say', ...link }));
 }
 
 // The Settle of entry id as ledger (the ledger just written) holds it; nothing when it holds no

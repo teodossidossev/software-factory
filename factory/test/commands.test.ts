@@ -4,17 +4,20 @@
 // table's openWhileUpdating; the CLI's lookup of a command and the argument check as units.
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
+import { readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { checkArgs, cliCommand, type Command, COMMAND_LIST, COMMANDS, socketName, UsageError, usageLine, usageMessage } from '../src/commands.js';
+import { readCoordinator } from '../src/coordinator.js';
 import { FactoryError } from '../src/errors.js';
 import { callSocket } from '../src/ipc.js';
 import { now } from '../src/jobs.js';
 import { startTime } from '../src/pid-lock.js';
+import { taskSha256 } from '../src/task-file.js';
+import { TicketHistory } from '../src/ticket-history.js';
 import { markerPath, writeMarker } from '../src/update.js';
 import { act, openStream } from './support/dashboard-client.js';
-import { newEnv, runCli, serve, stop } from './support/harness.js';
+import { newEnv, newRepo, putTask, runCli, serve, stop } from './support/harness.js';
 
 const E2E = { timeout: 120_000 };
 
@@ -93,6 +96,29 @@ test('checkArgs: the count and the a|b words, then the flags\' values and the na
   assert.throws(() => checkArgs(COMMANDS.start, ['app', 'not a ticket']), code('invalid_ticket'));
   // A flagless command takes a word that looks like a flag as it is.
   assert.equal(checkArgs(COMMANDS.say, ['app', 'T-1', '--verbose']).args[2], '--verbose');
+});
+
+test('checkArgs: string flag values; <workspace> and <ticket> checked as names, <sha256> as a full lowercase sha256, N still a whole number', () => {
+  const usage = (message: string) => (error: unknown): boolean => error instanceof UsageError && error.message === message;
+  const code = (expected: string) => (error: unknown): boolean => error instanceof FactoryError && !(error instanceof UsageError) && error.code === expected;
+  const asked = checkArgs(COMMANDS.coordinatorAsk, ['--workspace', 'app', '--ticket', 'SF-9', 'Which base?']);
+  assert.deepEqual([asked.args, { ...asked.flags }], [['Which base?'], { workspace: 'app', ticket: 'SF-9' }]);
+  assert.deepEqual({ ...checkArgs(COMMANDS.coordinatorAsk, ['Which', 'base?']).flags }, {});
+  assert.throws(() => checkArgs(COMMANDS.coordinatorAsk, ['--workspace', 'Bad Name', '--ticket', 'SF-9', 'Q?']), code('invalid_name'));
+  assert.throws(() => checkArgs(COMMANDS.coordinatorAsk, ['--workspace', 'app', '--ticket', '../x', 'Q?']), code('invalid_ticket'));
+  assert.throws(() => checkArgs(COMMANDS.coordinatorAsk, ['--workspace']), UsageError);
+  const sha = 'a'.repeat(64);
+  assert.deepEqual(checkArgs(COMMANDS.planApprove, ['app', 'T-1']).args, ['app', 'T-1']);
+  assert.equal(checkArgs(COMMANDS.planApprove, ['app', 'T-1', '--sha256', sha]).flags.sha256, sha);
+  for (const bad of ['A'.repeat(64), 'a'.repeat(63), 'a'.repeat(65), 'g'.repeat(64), '', ` ${sha}`]) {
+    assert.throws(() => checkArgs(COMMANDS.planApprove, ['app', 'T-1', '--sha256', bad]), usage('--sha256 must be a full sha256: 64 lowercase hexadecimal digits.'), JSON.stringify(bad));
+  }
+  assert.throws(() => checkArgs(COMMANDS.planApprove, ['app']), usage('plan approve needs <workspace> <ticket> [--sha256 <sha256>].'));
+  assert.throws(() => checkArgs(COMMANDS.coordinatorWaitRequest, ['--timeout', 'soon']), usage('--timeout must be a whole number.'));
+  // A one-word group says its one word.
+  assert.throws(() => cliCommand(['plan']), usage('plan needs approve.'));
+  assert.throws(() => cliCommand(['plan', 'reject']), usage('unknown plan command "reject".'));
+  assert.equal(cliCommand(['plan', 'approve', 'app', 'T-1'])?.command, COMMANDS.planApprove);
 });
 
 test('the CLI\'s lookup: one word or a group\'s two; a group without one of its words is a usage error; the socket\'s own requests are none', () => {
@@ -214,6 +240,84 @@ test('sf coordinator: the writes go through sf serve, which tells the open pages
     assert.match(await write(['status', '--', '- SF-210 planned\n- SF-211 queued']), /^status: - SF-210 planned {2}\(.+\)\n {8}- SF-211 queued\nquestions:/);
   } finally {
     stream.close();
+    await stop(served);
+  }
+});
+
+test('sf plan approve: the saved revision, once per sha256 (a repeat keeps the first time), --sha256 binds the reviewed one; refusals; the pages get the tickets again', E2E, async () => {
+  const env = await newEnv('commands-plan');
+  const repo = await newRepo(env, 'commands-plan-repo', false);
+  await putTask(env, repo, 'T-1', 'Approve me');
+  const path = join(repo, '.software-factory', 'T-1.md');
+  const served = await serve(env);
+  const stream = await openStream(new URL('api/stream', served.dashboard!));
+  try {
+    await stream.next('tickets');
+    const ticketEvents = (): number => stream.events.filter((event) => event.event === 'tickets').length;
+    const sha = taskSha256(await readFile(path, 'utf8'));
+    const before = ticketEvents();
+    const first = await runCli(env, ['plan', 'approve', 'app', 'T-1']);
+    assert.equal(first.code, 0, first.stderr);
+    assert.match(first.stdout, new RegExp(`^sha256: ${sha}\napproved_at: (\\S+)\nrecorded: true\n$`));
+    const approvedAt = /approved_at: (\S+)/.exec(first.stdout)![1]!;
+    // The CLI's approval refreshes the pages, as the dashboard's does.
+    await stream.seen('tickets', () => ticketEvents() > before);
+    // The same revision again, bare or bound: the first time, nothing recorded.
+    for (const args of [[], ['--sha256', sha]]) {
+      const again = await runCli(env, ['plan', 'approve', 'app', 'T-1', ...args]);
+      assert.equal(again.code, 0, again.stderr);
+      assert.equal(again.stdout, `sha256: ${sha}\napproved_at: ${approvedAt}\nrecorded: false\n`);
+    }
+    const history = new TicketHistory(env.state);
+    assert.deepEqual((await history.read('app', 'T-1')).filter((event) => event.kind === 'plan_approved').map((event) => [event.by, event.sha256, event.ts]), [['you', sha, approvedAt]]);
+    // A new revision on disk: the reviewed sha256 is stale (task_changed, even though approved), bare approval records the new one.
+    await writeFile(path, (await readFile(path, 'utf8')).replace('Change the README.', 'Change the README twice.'));
+    const stale = await runCli(env, ['plan', 'approve', 'app', 'T-1', '--sha256', sha]);
+    assert.equal(stale.code, 1);
+    assert.match(stale.stderr, /changed since the revision you reviewed/);
+    const fresh = await runCli(env, ['plan', 'approve', 'app', 'T-1']);
+    assert.equal(fresh.code, 0, fresh.stderr);
+    assert.match(fresh.stdout, /recorded: true/);
+    assert.equal((await history.read('app', 'T-1')).filter((event) => event.kind === 'plan_approved').length, 2);
+    // Refused: a malformed sha256 (exit 2, before sf serve), a missing Task, an unregistered workspace.
+    const malformed = await runCli(env, ['plan', 'approve', 'app', 'T-1', '--sha256', sha.toUpperCase()]);
+    assert.equal(malformed.code, 2);
+    for (const [args, message] of [[['app', 'T-404'], /does not exist/], [['other', 'T-1'], /not registered/]] as const) {
+      const refused = await runCli(env, ['plan', 'approve', ...args]);
+      assert.equal(refused.code, 1, args.join(' '));
+      assert.match(refused.stderr, message, args.join(' '));
+    }
+    // sf plan alone: its one word.
+    const group = await runCli(env, ['plan']);
+    assert.equal(group.code, 2);
+    assert.match(group.stderr, /^sf: plan needs approve\./);
+  } finally {
+    stream.close();
+    await stop(served);
+  }
+});
+
+test('sf coordinator ask --workspace --ticket: the question is about that ticket; one of the two alone, an unknown workspace or a bad key is refused', E2E, async () => {
+  const env = await newEnv('commands-ask');
+  await newRepo(env, 'commands-ask-repo', false);
+  const served = await serve(env);
+  try {
+    const asked = await runCli(env, ['coordinator', 'ask', '--workspace', 'app', '--ticket', 'NEW-1', 'Split it?']);
+    assert.equal(asked.code, 0, asked.stderr);
+    assert.equal(asked.stdout, 'q1\n');
+    assert.deepEqual((await readCoordinator(env.state)).questions, [{ id: 'q1', text: 'Split it?', at: (await readCoordinator(env.state)).questions[0]!.at, workspace: 'app', ticket: 'NEW-1' }]);
+    for (const [args, code, message] of [
+      [['--workspace', 'app', 'Q?'], 1, /--workspace and --ticket together/], [['--ticket', 'T-1', 'Q?'], 1, /--workspace and --ticket together/],
+      [['--workspace', 'other', '--ticket', 'T-1', 'Q?'], 1, /not registered/], [['--workspace', 'app', '--ticket', '../x', 'Q?'], 1, /ticket must be/],
+    ] as const) {
+      const refused = await runCli(env, ['coordinator', 'ask', ...args]);
+      assert.equal(refused.code, code, args.join(' '));
+      assert.match(refused.stderr, message, args.join(' '));
+    }
+    const answered = await runCli(env, ['coordinator', 'answered', 'q1']);
+    assert.equal(answered.code, 0, answered.stderr);
+    assert.deepEqual((await readCoordinator(env.state)).answered_questions.map((receipt) => [receipt.id, receipt.workspace, receipt.ticket]), [['q1', 'app', 'NEW-1']]);
+  } finally {
     await stop(served);
   }
 });

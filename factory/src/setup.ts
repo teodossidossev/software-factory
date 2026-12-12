@@ -20,6 +20,7 @@ import {
   checkWorkspaceText, type DigestSettings, digestSettings, digestTimesSchema, editedEntry, type HandoffMode, loadRegistry, MAX_DIGEST_TIMES, MAX_LANGUAGE_CHARS, type Registry, resolveWorkspace, saveRegistry, verifyCheckout,
   type Workspace, workspaceApp, type WorkspaceColor, workspaceColor, workspaceDigest, type WorkspaceEdit, type WorkspaceEntry, WORKSPACE_NAME_DESCRIPTION, WORKSPACE_NAME_PATTERN,
 } from './registry.js';
+import { approvePlan, type PlanApproval } from './plan-approval.js';
 import { FileCache, taskDisplay, usableWorkspaces, type WorkspaceLookup } from './setup-display.js';
 import { ARCHIVE_DIR, checkTaskFolders, DRAFT_MARKER, landsAfter, MAX_TASK_BYTES, parseFrontMatter, readTask, TASK_DIR, taskSha256, TICKET_DESCRIPTION, TICKET_PATTERN, type TicketRef, writeTask, type WriteTaskResult } from './task-file.js';
 import type { TicketHistory } from './ticket-history.js';
@@ -882,6 +883,14 @@ export class Setup {
       checkNames(name, ticket);
       const workspace = await resolveWorkspace(name, this.#configDir);
       return writeTask(workspace, ticket, content, this.#jobs, { expectedSha256: sha256, record: this.#record(name, ticket, 'edited') });
+    });
+  }
+
+  // Approve plan (sf plan approve, the ticket page): refused as a ticket action (a live job too), then src/plan-approval.ts.
+  approvePlan(name: string, ticket: string, expectedSha256?: string): Promise<PlanApproval> {
+    return this.#exclusive(async () => {
+      if (this.#history === undefined) throw new FactoryError('setup_unavailable', 'The ticket history is not available.');
+      return approvePlan((await this.#ticketTarget(name, ticket)).workspace, ticket, this.#history, expectedSha256);
     });
   }
 

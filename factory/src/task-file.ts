@@ -349,10 +349,11 @@ export async function ensureExcluded(workCheckout: string): Promise<void> {
   }
 }
 
-// One write at a time in this process, so concurrent calls cannot append the exclude twice.
+// One write at a time in this process, so concurrent calls cannot append the exclude twice; an
+// approval of the plan (src/plan-approval.ts) reads the file and records under it too.
 let queue: Promise<unknown> = Promise.resolve();
 
-function serialized<T>(work: () => Promise<T>): Promise<T> {
+export function serialized<T>(work: () => Promise<T>): Promise<T> {
   const next = queue.catch(() => undefined).then(work);
   queue = next;
   return next;

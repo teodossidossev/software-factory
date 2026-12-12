@@ -173,6 +173,123 @@ test('weeks: Tasks by the week of their first landing, per-point ratios over the
   assert.ok(!JSON.stringify(all).includes('A-1-x') && !JSON.stringify(all).includes(env.state));
 });
 
+test('answers and approvals: a stop paired with the first linked Say of its own run, duplicates, malformed, missing and backwards pairs; tagged receipts through the landing, general ones left out; one approval per revision; unpointed counts and the denominators; the workspace filter', async () => {
+  const env = await newEnv('goals-answers');
+  const jobs = new JobStore(env.state);
+  const stopEvent = (code = 'implementer_question'): Record<string, unknown> => ({ state: { from: 'preparing_mr', to: 'needs_human', error: { code, message: 'The Implementer changed nothing and asks: Which secret branch?' } } });
+  const say = (stop?: unknown): Record<string, unknown> => ({ type: 'user_action', action: 'say', ...(stop === undefined ? {} : { question_stop: stop }) });
+  // Q-1, two points: an archived run, then the run that landed on Thursday at noon.
+  const archived = 'Q-1.20261102T090000Z';
+  await makeJob(jobs, 'app', archived, job('app', 'Q-1', { state: 'aborted', points: 2, created_at: on('2026-11-02', '09:00') }), [1]);
+  const S1 = on('2026-11-02', '10:00');
+  await event(jobs, 'app', archived, S1, stopEvent());
+  await event(jobs, 'app', archived, S1, stopEvent()); // the same stop recorded twice: one stop
+  await event(jobs, 'app', archived, on('2026-11-02', '10:30'), say({ ts: S1, iteration: 1 })); // 30 minutes
+  await event(jobs, 'app', archived, on('2026-11-02', '10:45'), say({ ts: S1, iteration: 1 })); // the same stop again: not counted
+  await event(jobs, 'app', archived, on('2026-11-02', '11:00'), say()); // an ordinary Say
+  await event(jobs, 'app', archived, on('2026-11-02', '11:05'), say({ ts: 'not a time', iteration: 1 })); // a link that links nothing
+  await event(jobs, 'app', archived, on('2026-11-02', '11:10'), stopEvent('review_failed')); // another stop: no question
+  await makeJob(jobs, 'app', 'Q-1', job('app', 'Q-1', { points: 2, created_at: on('2026-11-03', '09:00') }), [1, 1, 1]);
+  const S2 = on('2026-11-03', '10:00');
+  const S3 = on('2026-11-03', '12:00');
+  const S4 = on('2026-11-06', '09:00');
+  await event(jobs, 'app', 'Q-1', S2, stopEvent());
+  await event(jobs, 'app', 'Q-1', on('2026-11-03', '10:20'), say({ ts: S2, iteration: 1 })); // 20 minutes
+  await event(jobs, 'app', 'Q-1', on('2026-11-03', '10:25'), say({ ts: S2, iteration: 2 })); // another iteration: no stop of it here
+  await event(jobs, 'app', 'Q-1', on('2026-11-03', '10:30'), say({ ts: S1, iteration: 1 })); // the archived run's stop: not this run's
+  await event(jobs, 'app', 'Q-1', S3, stopEvent(), 2);
+  await event(jobs, 'app', 'Q-1', on('2026-11-03', '11:50'), say({ ts: S3, iteration: 2 }), 2); // before its stop: backwards
+  await event(jobs, 'app', 'Q-1', on('2026-11-05', '12:00'), merged);
+  await event(jobs, 'app', 'Q-1', S4, stopEvent(), 3);
+  await event(jobs, 'app', 'Q-1', on('2026-11-06', '09:30'), say({ ts: S4, iteration: 3 }), 3); // after the landing
+  // Q-2, unpointed: one 10-minute answer.
+  await makeJob(jobs, 'app', 'Q-2', job('app', 'Q-2', { created_at: on('2026-11-03', '09:00') }), [1]);
+  const S5 = on('2026-11-04', '09:00');
+  await event(jobs, 'app', 'Q-2', S5, stopEvent());
+  await event(jobs, 'app', 'Q-2', on('2026-11-04', '09:10'), say({ ts: S5, iteration: 1 }));
+  await event(jobs, 'app', 'Q-2', on('2026-11-04', '18:00'), onTarget);
+  // W-1 of another workspace, one point: a 100-second answer.
+  await makeJob(jobs, 'web', 'W-1', job('web', 'W-1', { points: 1, created_at: on('2026-11-03', '09:00') }), [1]);
+  const S6 = on('2026-11-04', '10:00');
+  await event(jobs, 'web', 'W-1', S6, stopEvent());
+  await event(jobs, 'web', 'W-1', new Date(Date.parse(S6) + 100_000).toISOString(), say({ ts: S6, iteration: 1 }));
+  await event(jobs, 'web', 'W-1', on('2026-11-04', '20:00'), merged);
+  // The coordinator's receipts, and one open question whose text never reaches the page.
+  const receipt = (id: string, workspace: string | null, ticket: string | null, asked: string | null, answered: string) => ({ id, workspace, ticket, asked_at: asked, answered_at: answered });
+  await writeFile(join(env.state, 'coordinator.json'), JSON.stringify({
+    version: 1, status: null, link: null, next_question: 9,
+    questions: [{ id: 'q8', text: 'An open secret question?', at: on('2026-11-04'), workspace: 'app', ticket: 'Q-1' }],
+    answered_questions: [
+      receipt('q1', 'app', 'Q-1', on('2026-11-02', '08:00'), on('2026-11-02', '08:30')), // 30 minutes
+      receipt('q1', 'app', 'Q-2', on('2026-11-02', '08:00'), on('2026-11-02', '09:00')), // a repeated id: dropped
+      receipt('q2', 'app', 'Q-1', on('2026-11-04', '09:00'), on('2026-11-04', '08:00')), // backwards
+      receipt('q3', 'app', 'Q-1', null, on('2026-11-04', '10:00')), // no ask time
+      receipt('q4', 'app', 'Q-1', on('2026-11-05', '11:00'), on('2026-11-05', '13:00')), // answered after the landing
+      receipt('q5', null, null, on('2026-11-02', '08:00'), on('2026-11-02', '08:10')), // general
+      receipt('q6', 'web', 'Q-1', on('2026-11-02', '08:00'), on('2026-11-02', '08:10')), // another workspace's Q-1
+      receipt('q7', 'app', 'Q-2', on('2026-11-04', '08:00'), on('2026-11-04', '08:20')), // 20 minutes, unpointed Task
+      { id: 'q9', workspace: 'app' }, // malformed
+    ],
+  }));
+  // Plan approvals: Q-1's revision a (twice), b, and c after the landing; Q-2's one.
+  const approval = (sha: string, ts: string) => JSON.stringify({ ts, kind: 'plan_approved', by: 'you', sha256: sha.repeat(64) });
+  const historyPath = new TicketHistory(env.state).path('app', 'Q-1');
+  await mkdir(join(historyPath, '..'), { recursive: true });
+  await writeFile(historyPath, [
+    JSON.stringify({ ts: on('2026-11-01', '08:00'), kind: 'written', by: 'context_owner', sha256: 'a'.repeat(64) }),
+    approval('a', on('2026-11-02', '07:00')), approval('a', on('2026-11-02', '08:00')), 'not a line', approval('b', on('2026-11-03', '08:00')), approval('c', on('2026-11-06', '08:00')), '',
+  ].join('\n'));
+  await history(env.state, 'app', 'Q-2', [['written', on('2026-11-01', '08:00')], ['plan_approved', on('2026-11-02', '09:00')]]);
+
+  const goals = new Goals(env.state, jobs, { now: () => NOW });
+  const all = await goals.compute({ workspace: null });
+  const q1 = ticketOf(all, 'app/Q-1');
+  assert.equal(q1.runs, 2);
+  // Implementer: the archived run's pair, and of the landed run its pair and a backwards pair; a link
+  // to a stop the run does not hold (the other iteration's, the archived run's) pairs with nothing:
+  // 3 answers, 2 timed.
+  assert.deepEqual(q1.question_responses, {
+    implementer: { answered: 3, duration: { value: 1800 + 1200, known: 2, unknown: 1 } },
+    coordinator: { answered: 3, duration: { value: 1800, known: 1, unknown: 2 } },
+  });
+  assert.deepEqual([q1.plan_approval_count, q1.plan_approval_times], [2, [on('2026-11-02', '07:00'), on('2026-11-03', '08:00')]]);
+  const q2 = ticketOf(all, 'app/Q-2');
+  assert.deepEqual([q2.points, q2.question_responses, q2.plan_approval_count], [null, {
+    implementer: { answered: 1, duration: { value: 600, known: 1, unknown: 0 } }, coordinator: { answered: 1, duration: { value: 1200, known: 1, unknown: 0 } },
+  }, 1]);
+  const w1 = ticketOf(all, 'web/W-1');
+  assert.deepEqual([w1.question_responses.implementer, w1.question_responses.coordinator, w1.plan_approval_count], [
+    { answered: 1, duration: { value: 100, known: 1, unknown: 0 } }, { answered: 0, duration: { value: null, known: 0, unknown: 0 } }, 0,
+  ]);
+  const [current, week] = all.weeks;
+  assert.deepEqual(week!.tickets.map((ticket) => ticket.ticket), ['Q-2', 'W-1', 'Q-1']);
+  // Per point: the measured Tasks with points (Q-1's 3000 s over 2, W-1's 100 s over 1); the mean:
+  // every measured answer, Q-2's too.
+  assert.deepEqual(week!.question_responses.implementer, {
+    answered: 5, mean_s: (3000 + 600 + 100) / 4,
+    duration: { sum: 3100, points: 3, tasks: 2, per_point: 3100 / 3, covered: 2 / 3, partial: 1, unknown: 1, unpointed: 1 },
+  });
+  assert.deepEqual(week!.question_responses.coordinator, {
+    answered: 4, mean_s: (1800 + 1200) / 2,
+    duration: { sum: 1800, points: 2, tasks: 1, per_point: 900, covered: 1 / 3, partial: 1, unknown: 2, unpointed: 1 },
+  });
+  assert.equal(week!.plan_approval_count, 3);
+  // A week without answers: unavailable means, no approvals.
+  assert.deepEqual([current!.week, current!.question_responses.implementer, current!.question_responses.coordinator.mean_s, current!.plan_approval_count], [
+    '2026-11-09', { answered: 0, mean_s: null, duration: { sum: 0, points: 0, tasks: 0, per_point: null, covered: null, partial: 0, unknown: 0, unpointed: 0 } }, null, 0,
+  ]);
+  // One workspace: its Tasks' answers only.
+  const app = await goals.compute({ workspace: 'app' });
+  assert.deepEqual([app.weeks[1]!.question_responses.implementer.answered, app.weeks[1]!.question_responses.implementer.mean_s, app.weeks[1]!.question_responses.coordinator.answered], [4,(3000 + 600) / 3, 4]);
+  // Text-free: no question, answer or Task text.
+  const text = JSON.stringify(all);
+  assert.ok(!text.includes('secret') && !text.includes('Which'), 'no question text');
+  // A coordinator file that cannot be parsed counts once and gives no receipts.
+  await writeFile(join(env.state, 'coordinator.json'), '{ nope');
+  const broken = await new Goals(env.state, jobs, { now: () => NOW }).compute({ workspace: 'app' });
+  assert.deepEqual([broken.notes.unreadable, ticketOf(broken, 'app/Q-1').question_responses.coordinator.answered], [1, 0]);
+});
+
 test('a Task: its archived runs through the landing, the landing job\'s frozen points, the first of duplicate landing marks; sidecars before their classic copies, all-zero and missing usage unknown; its Task checks through the landing', async () => {
   const env = await newEnv('goals-runs');
   const jobs = new JobStore(env.state);

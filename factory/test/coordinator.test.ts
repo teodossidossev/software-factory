@@ -15,7 +15,7 @@ import { FactoryError } from '../src/errors.js';
 import { localTime } from '../src/local-time.js';
 
 const state = (name: string): Promise<string> => mkdtemp(join(tmpdir(), `sf-coordinator-${name}-`));
-const EMPTY = { version: 1, status: null, questions: [], link: null, next_question: 1, status_requested_at: null };
+const EMPTY = { version: 1, status: null, questions: [], answered_questions: [], link: null, next_question: 1, status_requested_at: null };
 const refused = (code: string) => (error: unknown): boolean => error instanceof FactoryError && error.code === code;
 const AT = new Date('2026-11-13T09:30:00.000Z');
 
@@ -178,6 +178,93 @@ test('next_question: missing or invalid reads as 1 + the highest open id; never 
   assert.equal(stateOf({ questions: [question('q999999999999999')], next_question: 1e15 - 1 }).next_question, 1e15);
   // An entry not of the form, or an id given twice, is dropped.
   assert.deepEqual(stateOf({ questions: [question('q1'), question('q1'), question('x1'), { id: 'q2' }, 7] }).questions.map((entry) => entry.id), ['q1']);
+});
+
+// A config folder whose registry has the workspace app.
+async function registry(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), 'sf-coordinator-config-'));
+  await writeFile(join(dir, 'workspaces.json'), JSON.stringify({ workspaces: { app: { read_checkout: '/srv/app' } } }));
+  return dir;
+}
+
+test('a file written before the receipts reads with none; its open questions and ids stay', async () => {
+  const dir = await state('legacy');
+  await writeFile(coordinatorFile(dir), JSON.stringify({ version: 1, status: null, questions: [{ id: 'q4', text: 'Old?', at: AT.toISOString() }], link: null, next_question: 5 }));
+  const read = await readCoordinator(dir);
+  assert.deepEqual([read.questions, read.answered_questions, read.next_question], [[{ id: 'q4', text: 'Old?', at: AT.toISOString() }], [], 5]);
+  // Answered: a general receipt (no attribution) without the text.
+  const later = new Date('2026-11-13T10:00:00.000Z');
+  const after = await answerQuestion(dir, 'q4', later);
+  assert.deepEqual(after.answered_questions, [{ id: 'q4', workspace: null, ticket: null, asked_at: AT.toISOString(), answered_at: later.toISOString() }]);
+  assert.equal((await readFile(coordinatorFile(dir), 'utf8')).includes('Old?'), false);
+});
+
+test('ask with --workspace and --ticket: the attribution is saved and carried to the receipt; the text goes, the receipt stays', async () => {
+  const dir = await state('tagged');
+  const configDir = await registry();
+  const asked = await askQuestion(dir, 'Split SF-9 in two?', AT, { workspace: 'app', ticket: 'SF-9', configDir });
+  assert.deepEqual(asked.state.questions, [{ id: 'q1', text: 'Split SF-9 in two?', at: AT.toISOString(), workspace: 'app', ticket: 'SF-9' }]);
+  await askQuestion(dir, 'A general one?', AT);
+  const answeredAt = new Date('2026-11-13T09:45:30.000Z');
+  const state1 = await answerQuestion(dir, 'q1', answeredAt);
+  assert.deepEqual(state1.questions.map((question) => question.id), ['q2']);
+  assert.deepEqual(state1.answered_questions, [{ id: 'q1', workspace: 'app', ticket: 'SF-9', asked_at: AT.toISOString(), answered_at: answeredAt.toISOString() }]);
+  const file = await readFile(coordinatorFile(dir), 'utf8');
+  assert.equal(file.includes('Split SF-9'), false);
+  assert.ok(file.includes('A general one?'));
+  // The receipt reads back as written; a repeat answer is unknown_question and changes nothing.
+  await assert.rejects(answerQuestion(dir, 'q1'), refused('unknown_question'));
+  assert.deepEqual((await readCoordinator(dir)).answered_questions, state1.answered_questions);
+  // The general question's receipt: null workspace and ticket.
+  await answerQuestion(dir, 'q2', answeredAt);
+  assert.deepEqual((await readCoordinator(dir)).answered_questions.map((receipt) => [receipt.id, receipt.workspace, receipt.ticket]), [['q1', 'app', 'SF-9'], ['q2', null, null]]);
+});
+
+test('ask attribution: an unregistered workspace, a bad name or key are refused before anything is written; the Task file need not exist', async () => {
+  const dir = await state('attribution');
+  const configDir = await registry();
+  await assert.rejects(askQuestion(dir, 'Q?', AT, { workspace: 'other', ticket: 'SF-1', configDir }), refused('workspace_not_found'));
+  await assert.rejects(askQuestion(dir, 'Q?', AT, { workspace: 'app', ticket: '../x', configDir }), refused('invalid_ticket'));
+  await assert.rejects(askQuestion(dir, 'Q?', AT, { workspace: 'Bad Name', ticket: 'SF-1', configDir }), refused('invalid_name'));
+  assert.deepEqual(await readCoordinator(dir), EMPTY);
+  // A ticket with no Task file anywhere: the question may come first.
+  assert.equal((await askQuestion(dir, 'Q?', AT, { workspace: 'app', ticket: 'NEW-1', configDir })).id, 'q1');
+});
+
+test('closes at once: each question leaves the open list once and gets one receipt; a repeat close of the same id is unknown_question', async () => {
+  const dir = await state('closes');
+  for (const text of ['a', 'b', 'c']) {
+    await askQuestion(dir, text, AT);
+  }
+  const results = await Promise.allSettled([answerQuestion(dir, 'q1'), answerQuestion(dir, 'q2'), answerQuestion(dir, 'q1'), answerQuestion(dir, 'q3')]);
+  assert.deepEqual(results.map((result) => result.status), ['fulfilled', 'fulfilled', 'rejected', 'fulfilled']);
+  assert.ok(refused('unknown_question')((results[2] as PromiseRejectedResult).reason));
+  const read = await readCoordinator(dir);
+  assert.deepEqual([read.questions, read.answered_questions.map((receipt) => receipt.id)], [[], ['q1', 'q2', 'q3']]);
+});
+
+test('receipts on the read: ids recover from both lists; a malformed or repeated receipt is dropped; no bound on their number', () => {
+  const receipt = (id: string, extra: Record<string, unknown> = {}) => ({ id, workspace: 'app', ticket: 'SF-1', asked_at: AT.toISOString(), answered_at: AT.toISOString(), ...extra });
+  assert.equal(stateOf({ questions: [], answered_questions: [receipt('q9')] }).next_question, 10);
+  assert.equal(stateOf({ questions: [{ id: 'q3', text: 't', at: AT.toISOString() }], answered_questions: [receipt('q2')], next_question: 1 }).next_question, 4);
+  const read = stateOf({
+    answered_questions: [
+      receipt('q1'), receipt('q1', { ticket: 'SF-2' }), receipt('x2'), receipt('q3', { workspace: null }), receipt('q4', { ticket: null }),
+      receipt('q5', { workspace: null, ticket: null }), receipt('q6', { answered_at: 'never' }), receipt('q7', { asked_at: null }), receipt('q8', { ticket: '../x' }), 7,
+    ],
+  });
+  assert.deepEqual(read.answered_questions.map((entry) => [entry.id, entry.ticket, entry.asked_at]), [['q1', 'SF-1', AT.toISOString()], ['q5', null, AT.toISOString()], ['q7', 'SF-1', null]]);
+  const many = Array.from({ length: 500 }, (_, index) => receipt(`q${index + 1}`));
+  assert.equal(stateOf({ answered_questions: many }).answered_questions.length, 500);
+  // Past the engine's limit on arguments (spread into Math.max), with a repeat at the end: read in
+  // one pass, the highest id recovered, the repeat dropped.
+  const count = 300_000;
+  const history = Array.from({ length: count }, (_, index) => receipt(`q${index + 1}`));
+  history.push(receipt('q7', { ticket: 'SF-2' }));
+  const large = stateOf({ questions: [{ id: 'q2', text: 't', at: AT.toISOString() }], answered_questions: history });
+  assert.deepEqual([large.answered_questions.length, large.next_question, large.answered_questions[6]!.ticket], [count, count + 1, 'SF-1']);
+  // An open question's attribution must be both a name and a key; else it is general.
+  assert.deepEqual(stateOf({ questions: [{ id: 'q1', text: 't', at: 'x', workspace: 'app' }] }).questions, [{ id: 'q1', text: 't', at: 'x' }]);
 });
 
 test('the link: only https://claude.ai/ URLs, with no user or password; cleared', async () => {

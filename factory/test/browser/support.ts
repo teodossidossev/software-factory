@@ -316,6 +316,21 @@ export class FakeSetup implements DashboardSetup {
     return { path: `.software-factory/${ticket}.md`, status: 'replaced' as const, bytes: Buffer.byteLength(content), sha256: taskSha256(content) };
   }
 
+  // As Setup.approvePlan: recorded; only over the revision shown (task_changed otherwise), a revision
+  // approved before answers its first time with recorded false. Appends nothing to history.jsonl.
+  readonly approvals = new Map<string, string>();
+  async approvePlan(name: string, ticket: string, expected?: string) {
+    this.#record('approvePlan', name, ticket, expected);
+    const sha256 = taskSha256(this.#known(name, ticket).text);
+    if (expected !== undefined && expected !== sha256) {
+      refuse('task_changed', `.software-factory/${ticket}.md changed since the revision you reviewed.`);
+    }
+    const key = `${ticket}/${sha256}`;
+    const before = this.approvals.get(key);
+    this.approvals.set(key, before ?? new Date().toISOString());
+    return { sha256, approved_at: this.approvals.get(key)!, recorded: before === undefined };
+  }
+
   async addWorkspace(): Promise<never> {
     return refuse('setup_unavailable', 'Not in the browser fixture.');
   }

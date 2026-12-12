@@ -169,3 +169,37 @@ test('ticket history: a ticket older than the recording says so once, last: noth
   await decided.append('app', 'T-must', { kind: 'fix_added', by: 'you', sha256: sha('f'), fix: 4 });
   assert.deepEqual(texts(await decided.timeline('app', 'T-must', { sha256: sha('f'), mtime: '2026-11-05T09:00:00.000Z' })), ['Fix 4 added by the factory for your Must fix', OLDER_NOTE]);
 });
+
+test('ticket history: an approval of the plan is shown, by you, and is never the last write: after an outside edit approved, the edit is still outside', async () => {
+  const state = join(temp, 'history-approved');
+  const history = new TicketHistory(state, clock('2026-11-01T09:00:00.000Z', '2026-11-01T10:00:00.000Z', '2026-11-02T11:00:00.000Z'));
+  await history.append('app', 'T-1', { kind: 'created', by: 'you', sha256: sha('0') });
+  await history.append('app', 'T-1', { kind: 'written', by: 'context_owner', sha256: sha('a') });
+  // Edited outside (sha b), then approved: the approval records b, the last write still left a.
+  const line = await history.appendLine('app', 'T-1', { kind: 'plan_approved', by: 'you', sha256: sha('b') });
+  assert.deepEqual(line, { ts: '2026-11-02T11:00:00.000Z', kind: 'plan_approved', by: 'you', sha256: sha('b') });
+  assert.deepEqual((await history.read('app', 'T-1')).at(-1), line);
+  const timeline = await history.timeline('app', 'T-1', { sha256: sha('b'), mtime: '2026-11-02T08:00:00.000Z' });
+  assert.deepEqual(timeline.map((entry) => [entry.ts, entry.kind, entry.by, entry.text]), [
+    ['2026-11-02T11:00:00.000Z', 'plan_approved', 'you', `Plan approved by you (${'b'.repeat(12)})`],
+    ['2026-11-02T08:00:00.000Z', 'changed_outside', null, 'Changed outside the factory'],
+    ['2026-11-01T10:00:00.000Z', 'written', 'context_owner', 'Plan written by the Context owner'],
+    ['2026-11-01T09:00:00.000Z', 'created', 'you', 'Created by you'],
+  ]);
+  // approvedAt: the first approval of that sha256 only.
+  assert.equal(await history.approvedAt('app', 'T-1', sha('b')), '2026-11-02T11:00:00.000Z');
+  assert.equal(await history.approvedAt('app', 'T-1', sha('a')), undefined);
+});
+
+test('ticket history: a ticket whose only record is an approval is older than the recording (the note), and its file not outside', async () => {
+  const state = join(temp, 'history-approval-only');
+  const history = new TicketHistory(state, clock('2026-11-05T09:00:00.000Z'));
+  await history.append('app', 'T-1', { kind: 'plan_approved', by: 'you', sha256: sha('a') });
+  const timeline = await history.timeline('app', 'T-1', { sha256: sha('b'), mtime: '2026-11-05T08:00:00.000Z' });
+  assert.deepEqual(timeline.map((entry) => [entry.kind, entry.text]), [['plan_approved', `Plan approved by you (${'a'.repeat(12)})`], ['note', OLDER_NOTE]]);
+  // Created, then approved: the creation is the first write, no note.
+  const created = new TicketHistory(state, clock('2026-11-05T09:00:00.000Z', '2026-11-05T10:00:00.000Z'));
+  await created.append('app', 'T-2', { kind: 'plan_approved', by: 'you', sha256: sha('c') });
+  await created.append('app', 'T-2', { kind: 'created', by: 'you', sha256: sha('c') });
+  assert.deepEqual(texts(await created.timeline('app', 'T-2', { sha256: sha('c'), mtime: '2026-11-05T10:00:00.000Z' })), ['Created by you', `Plan approved by you (${'c'.repeat(12)})`]);
+});

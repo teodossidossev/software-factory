@@ -792,7 +792,7 @@ export class TurnsPart {
       }
       // The user's own message (a planner note or last review comments they sent too); the held-back note goes in it on their behalf.
       session.send(factoryPrompt(this.withChange(text, ticket, change), ticket, job.iteration + 1, this.imagesLine(job), job.base_commit, workspace.testCommand !== undefined), DENIED_TOOLS, undefined, 'user');
-      if (!quick) await recordSay(this.#store.jobs, workspaceName, ticket, job.iteration, said);
+      if (!quick) await recordSay(this.#store.jobs, workspaceName, ticket, job.iteration, said, free);
       return { state: job.state, queued };
     });
   }

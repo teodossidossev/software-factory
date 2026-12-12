@@ -629,6 +629,8 @@ interface TicketPage {
   // Each round, newest first.
   check_round_list: CheckRound[];
   history: Array<{ ts: string | null; text: string }>;
+  // When you approved the revision shown (task.sha256); null when you did not.
+  plan_approved_at: string | null;
   // The ticket's planner session while one runs, else null.
   planner_session: PlannerSessionView | null;
   // The ticket's prototypes, newest first ([] without any).
@@ -981,6 +983,35 @@ interface GoalsTicket {
   actions_partial: boolean;
   findings_at_accept: number;
   findings_unknown: number;
+  question_responses: GoalsResponses;
+  plan_approval_count: number;
+  // Oldest first.
+  plan_approval_times: string[];
+}
+
+// A Task's answers to questions of one source, their count and durations in seconds: src/goals.ts GoalsResponseSource.
+interface GoalsResponseSource {
+  answered: number;
+  duration: GoalsMeasure;
+}
+
+// A Task's answers by source: src/goals.ts GoalsResponses.
+interface GoalsResponses {
+  implementer: GoalsResponseSource;
+  coordinator: GoalsResponseSource;
+}
+
+// A week's answers of one source, with the mean of the measured ones (null without one): src/goals.ts GoalsWeekResponseSource.
+interface GoalsWeekResponseSource {
+  answered: number;
+  duration: GoalsSeries;
+  mean_s: number | null;
+}
+
+// A week's answers by source: src/goals.ts GoalsWeekResponses.
+interface GoalsWeekResponses {
+  implementer: GoalsWeekResponseSource;
+  coordinator: GoalsWeekResponseSource;
 }
 
 // One series of a week: src/goals.ts GoalsSeries.
@@ -1010,6 +1041,8 @@ interface GoalsWeek {
   actions_partial: number;
   findings_at_accept: number;
   findings_unknown: number;
+  question_responses: GoalsWeekResponses;
+  plan_approval_count: number;
   tickets: GoalsTicket[];
 }
 

@@ -7,7 +7,7 @@
 // type by the magic bytes, the limits, the names and the removal through the real Setup, the image
 // served with its type, the guard, the payload's attachments and the first message that names them.
 import assert from 'node:assert/strict';
-import { mkdir, readdir, readFile, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { MAX_ATTACHMENT_BYTES } from '../src/attachments.js';
@@ -321,7 +321,8 @@ test('dashboard ticket page (SF-081): the page payload of a skeleton and of a wr
   await withDashboard('dash-ticket-page', fake, async (dashboard) => {
     const base = dashboard.url;
     const skeleton = JSON.parse((await fetchRaw(new URL('api/tickets/app/T-1/page', base))).body);
-    assert.deepEqual(Object.keys(skeleton), ['ticket', 'task', 'plan', 'check', 'check_rounds', 'check_usd', 'check_usd_complete', 'check_round_list', 'history', 'queue', 'planner_session', 'prototypes']);
+    assert.deepEqual(Object.keys(skeleton), ['ticket', 'task', 'plan', 'check', 'check_rounds', 'check_usd', 'check_usd_complete', 'check_round_list', 'history', 'plan_approved_at', 'queue', 'planner_session', 'prototypes']);
+    assert.equal(skeleton.plan_approved_at, null);
     assert.deepEqual([skeleton.ticket.ticket, skeleton.ticket.draft, skeleton.ticket.conversation.message], ['T-1', true, ticketConversation('app', 'T-1')]);
     assert.deepEqual(skeleton.task, { text: draftContent('T-1', 'Skeleton', 'main'), sha256: taskSha256(draftContent('T-1', 'Skeleton', 'main')) });
     assert.deepEqual(skeleton.plan, { starts_from: 'main', files: [], scoped: false, waits_for: [] });
@@ -737,6 +738,122 @@ test('dashboard ticket page (SF-081) through the real Setup: the history and the
     assert.equal(await readFile(join(repo, '.software-factory', 'T-1.md'), 'utf8'), edited);
     // A ticket with a live job is not in the tickets list: no page.
     assert.equal((await fetchRaw(new URL('api/tickets/app/T-1/page', base))).status, 404);
+  } finally {
+    await dashboard.close();
+  }
+});
+
+test('dashboard Approve plan: POST .../plan-approve with a strict {sha256}, the token and the origin; the answer, the refusals mapped and the pages refreshed', async () => {
+  const fake = fakeActions();
+  const setup = fakeSetup([workspaceRow('app')], [ticketRow('app', 'T-2', 'Planned', false)]);
+  setup.texts.set('app/T-2', PLAN);
+  await withDashboard('dash-plan-approve', fake, async (dashboard) => {
+    const base = dashboard.url;
+    const path = 'api/tickets/app/T-2/plan-approve';
+    const sha256 = taskSha256(PLAN);
+    assert.deepEqual([(await fetchRaw(new URL(path, base))).status], [405]);
+    assert.deepEqual(error(await act(base, path, { sha256 }, { headers: { origin: 'http://localhost' } })), { status: 403, code: 'invalid_origin' });
+    assert.deepEqual(error(await act(base, path, { sha256 }, { headers: { 'content-type': 'text/plain' } })), { status: 415, code: 'unsupported_media_type' });
+    // Without the token, or with a wrong one: nothing.
+    const token = base.pathname.split('/')[2]!;
+    const origin = `http://${base.hostname}:${base.port}`;
+    for (const url of [`${origin}/${path}`, `${origin}/d/${token.slice(0, -1)}${token.endsWith('0') ? '1' : '0'}/${path}`]) {
+      const reply = await fetchRaw(url, { method: 'POST', headers: { origin, 'content-type': 'application/json' }, body: JSON.stringify({ sha256 }) });
+      assert.deepEqual([reply.status, reply.body], [404, ''], url);
+    }
+    for (const text of ['{}', '{"sha256":null}', `{"sha256":"${sha256.toUpperCase()}"}`, `{"sha256":"${sha256.slice(1)}"}`, `{"sha256":"${sha256}0"}`, `{"sha256":"${sha256}","force":true}`, `["${sha256}"]`, 'null']) {
+      const reply = await act(base, path, undefined, { body: text });
+      assert.deepEqual(error(reply), { status: 400, code: 'invalid_body' }, text);
+      assert.match(JSON.parse(reply.body).error.message, /plan-approve expects \{"sha256": <64 lowercase hexadecimal digits>\}/);
+    }
+    assert.deepEqual((await act(base, 'api/tickets/App/T-2/plan-approve', { sha256 })).status, 404);
+    assert.deepEqual(setup.calls, []);
+
+    const stream = await openStream(new URL('api/stream', base));
+    await stream.next('tickets');
+    const approved = result(await act(base, path, { sha256 }));
+    assert.deepEqual([approved.sha256, approved.recorded, typeof approved.approved_at], [sha256, true, 'string']);
+    assert.deepEqual(setup.calls, [['approvePlan', 'app', 'T-2', sha256]]);
+    // The History reaches every page.
+    await stream.next('tickets');
+    stream.close();
+    for (const [code, status] of [['task_changed', 409], ['job_active', 409], ['task_draft', 409], ['task_not_found', 404], ['invalid_content', 400]] as const) {
+      setup.answer = new FactoryError(code, `The ${code} message.`);
+      const reply = await act(base, path, { sha256 });
+      assert.deepEqual([reply.status, JSON.parse(reply.body)], [status, { ok: false, error: { code, message: `The ${code} message.` } }], code);
+    }
+    assert.deepEqual(fake.calls, []);
+  }, setup);
+});
+
+test('dashboard Approve plan through the real Setup: the revision shown once, its time on the page and in the History; stale, draft, missing, archived and live refused; CLI and page at once record one', async () => {
+  const env = await newEnv('dash-plan-real');
+  const repo = await newRepo(env, 'dash-plan-real-repo', true);
+  await mkdir(env.state, { recursive: true });
+  const jobs = new JobStore(env.state);
+  const history = new TicketHistory(env.state);
+  let lock: Promise<unknown> = Promise.resolve();
+  const setup = new Setup({
+    configDir: env.config, jobs, history,
+    exclusive: (work) => {
+      const next = lock.catch(() => undefined).then(() => work({ retireFinished: async () => assert.fail('nothing is retired here') }));
+      lock = next;
+      return next;
+    },
+  });
+  const dashboard = await startDashboard(0, env.state, jobs, fakeActions(), setup);
+  try {
+    const base = dashboard.url;
+    const path = 'api/tickets/app/T-1/plan-approve';
+    const pageOf = async (): Promise<Record<string, any>> => JSON.parse((await fetchRaw(new URL('api/tickets/app/T-1/page', base))).body);
+    const approvals = async (): Promise<string[]> => (await history.read('app', 'T-1')).filter((event) => event.kind === 'plan_approved').map((event) => event.sha256);
+    await setup.createTicket({ workspace: 'app', ticket: 'T-1', title: 'One', request: 'r' });
+    const skeletonText = await readFile(join(repo, '.software-factory', 'T-1.md'), 'utf8');
+    // The skeleton: no plan to approve.
+    const skeleton = await pageOf();
+    assert.equal(skeleton.plan_approved_at, null);
+    assert.deepEqual(error(await act(base, path, { sha256: skeleton.task.sha256 })), { status: 409, code: 'task_draft' });
+    const plan = PLAN.replaceAll('T-2', 'T-1');
+    result(await act(base, 'api/tickets/app/T-1/task', { content: plan, sha256: skeleton.task.sha256 }));
+    const sha256 = taskSha256(plan);
+    // The skeleton's sha256 is stale now: task_changed, nothing recorded.
+    assert.deepEqual(error(await act(base, path, { sha256: skeleton.task.sha256 })), { status: 409, code: 'task_changed' });
+    assert.deepEqual(await approvals(), []);
+    // The page and the CLI's call at once, and the page twice: one receipt, one time.
+    const [cli, page, again] = await Promise.all([setup.approvePlan('app', 'T-1'), act(base, path, { sha256 }).then(result), act(base, path, { sha256 }).then(result)]);
+    assert.deepEqual([cli, page, again].map((answer) => answer.recorded).sort(), [false, false, true]);
+    assert.equal(new Set([cli.approved_at, page.approved_at, again.approved_at]).size, 1);
+    assert.deepEqual(await approvals(), [sha256]);
+    const shown = await pageOf();
+    assert.equal(shown.plan_approved_at, cli.approved_at);
+    assert.deepEqual(shown.history.slice(0, 2).map((entry: { text: string }) => entry.text), [`Plan approved by you (${sha256.slice(0, 12)})`, 'Edited by you']);
+    // An approved revision that is stale now is still refused; the new revision is not approved yet.
+    const edited = `${plan}More.\n`;
+    await writeFile(join(repo, '.software-factory', 'T-1.md'), edited);
+    assert.deepEqual(error(await act(base, path, { sha256 })), { status: 409, code: 'task_changed' });
+    assert.equal((await pageOf()).plan_approved_at, null);
+    // A reviewed revision replaced by a skeleton: task_changed (the page's Reload), not task_draft.
+    await writeFile(join(repo, '.software-factory', 'T-1.md'), skeletonText);
+    assert.deepEqual(error(await act(base, path, { sha256: taskSha256(edited) })), { status: 409, code: 'task_changed' });
+    assert.deepEqual(error(await act(base, path, { sha256: taskSha256(skeletonText) })), { status: 409, code: 'task_draft' });
+    await writeFile(join(repo, '.software-factory', 'T-1.md'), edited);
+    assert.equal(result(await act(base, path, { sha256: taskSha256(edited) })).recorded, true);
+    assert.deepEqual(await approvals(), [sha256, taskSha256(edited)]);
+    // A live job, a paused one too: job_active, before the revision is read.
+    for (const state of ['working', 'paused'] as const) {
+      await jobs.write({
+        workspace: 'app', ticket: 'T-1', branch: 'T-1-x', base: 'main', continues: null, builds_on: null, builds_on_commit: null, base_commit: null, target_commit: null, worktree: null, prepared_commit: null, mr_attempts: 0, mr_conflict_turn: false, fixes: 0, gate_fixes: 0, gate_tokens: 0,
+        state, iteration: 0, session_id: null, mr: null, created_at: '2026-11-05T10:00:00.000Z', updated_at: '2026-11-05T10:00:00.000Z',
+        ...(state === 'paused' ? { paused: { from: 'working', step: 'turn', at: '2026-11-05T10:00:00.000Z' } } : {}),
+      });
+      assert.deepEqual(error(await act(base, path, { sha256: taskSha256(edited) })), { status: 409, code: 'job_active' }, state);
+    }
+    await rm(jobs.dir('app', 'T-1'), { recursive: true });
+    // Archived: the active file is gone; a missing ticket alike.
+    await setup.archiveTicket('app', 'T-1');
+    assert.deepEqual(error(await act(base, path, { sha256: taskSha256(edited) })), { status: 404, code: 'task_not_found' });
+    assert.deepEqual(error(await act(base, 'api/tickets/app/T-404/plan-approve', { sha256 })), { status: 404, code: 'task_not_found' });
+    assert.deepEqual(await approvals(), [sha256, taskSha256(edited)]);
   } finally {
     await dashboard.close();
   }

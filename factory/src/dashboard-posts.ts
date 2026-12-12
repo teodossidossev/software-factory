@@ -22,6 +22,7 @@ import { addPin, changePin, PIN_CHANGE, PIN_CHANGE_SHAPE, PIN_ID, PIN_INPUT, PIN
 import type { ResultStart } from './planner-session.js';
 import { WAITING_STATES, waits } from './planner.js';
 import { HANDOFF_MODES, WORKSPACE_COLORS, WORKSPACE_NAME_PATTERN } from './registry.js';
+import { SHA256 } from './plan-approval.js';
 import { REVIEW_JOB_SHAPE, reviewJobCall } from './review-job.js';
 import { setRoleSkills, skillsForClients } from './skills.js';
 import { MAX_TASK_BYTES } from './task-file.js';
@@ -73,6 +74,8 @@ const BODIES = {
   'ticket-restore': { shape: '{}', schema: z.strictObject({}) },
   'ticket-delete': { shape: '{}', schema: z.strictObject({}) },
   'ticket-start': { shape: '{}', schema: z.strictObject({}) },
+  // Approve plan of the planned ticket page: the full lowercase sha256 of the saved revision shown.
+  'ticket-plan-approve': { shape: '{"sha256": <64 lowercase hexadecimal digits>}', schema: z.strictObject({ sha256: z.string().regex(SHA256) }) },
   'ticket-check': { shape: '{}', schema: z.strictObject({}) },
   // Save of the planned ticket page: the whole Task file and the sha256 of the version read.
   'ticket-task': { shape: '{"content": string, "sha256": string}', schema: z.strictObject({ content: z.string(), sha256: z.string() }) },
@@ -423,6 +426,18 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
         // reason a job cannot start; the new job and the shorter ticket list reach every page.
         const run = (): Promise<unknown> => actions.start(workspace, ticket);
         return { ...setupBody('ticket-start'), call: (data) => (BODIES['ticket-start'].schema.safeParse(data).success ? run : undefined), refreshJobs: true };
+      }
+      if (target.action === 'plan-approve') {
+        // Setup.approvePlan over the revision the page shows ({sha256, approved_at, recorded});
+        // another one on disk is task_changed. The History reaches every page.
+        return {
+          ...setupBody('ticket-plan-approve'),
+          call: (data) => {
+            const parsed = BODIES['ticket-plan-approve'].schema.safeParse(data);
+            return parsed.success ? () => setup.approvePlan(workspace, ticket, parsed.data.sha256) : undefined;
+          },
+          refreshSetup: true,
+        };
       }
       const route = `ticket-${target.action}` as const;
       const methods = { archive: setup.archiveTicket, restore: setup.restoreTicket, delete: setup.deleteTicket };

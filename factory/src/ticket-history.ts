@@ -1,6 +1,6 @@
 // The history of a planned ticket: what the factory records of the Task file's writes,
 // <state>/tickets/<ws>/<ticket>/history.jsonl, append-only, one line {ts, kind, by, sha256} per
-// write (a Fix section adds its number), and the timeline the planned ticket page shows: those
+// write (a Fix section adds its number) and per approval of the plan, and the timeline the planned ticket page shows: those
 // writes, the Task checks (<state>/checks/<ws>/<ticket>/*.json) and the jobs of the ticket
 // (<state>/jobs/<ws>/<ticket>/job.json and its archived <ticket>.<stamp>/job.json), read here
 // from the files the CheckStore and the JobStore write. Nothing else is shown: a write the factory
@@ -16,8 +16,10 @@ import { TICKET_DESCRIPTION, TICKET_PATTERN } from './task-file.js';
 // created: New ticket on the dashboard (you); written: write_task of the Context owner;
 // edited: Save on the planned ticket page (you); fix_added: a "## Fix N" of the factory;
 // queued_by_itself: the run queue took the ticket after a ready check (auto_queue; the factory),
-// with the sha256 of the Task file's text, which it does not change.
-export const RECORDED_KINDS = ['created', 'written', 'edited', 'fix_added', 'queued_by_itself'] as const;
+// with the sha256 of the Task file's text, which it does not change; plan_approved: you approved
+// the plan, the saved Task file of that sha256 (sf plan approve, Approve plan on the page), which
+// it does not change either.
+export const RECORDED_KINDS = ['created', 'written', 'edited', 'fix_added', 'queued_by_itself', 'plan_approved'] as const;
 export type RecordedKind = (typeof RECORDED_KINDS)[number];
 export const ACTORS = ['you', 'context_owner', 'factory'] as const;
 export type Actor = (typeof ACTORS)[number];
@@ -82,6 +84,8 @@ function recordedText(event: HistoryEvent): string {
       return `${event.fix !== undefined ? `Fix ${event.fix}` : 'A Fix'} added by the factory${event.by === 'you' ? ' for your Must fix' : ''}`;
     case 'queued_by_itself':
       return 'Queued by itself after a ready check';
+    case 'plan_approved':
+      return `Plan approved by you (${event.sha256.slice(0, 12)})`;
   }
 }
 
@@ -137,10 +141,21 @@ export class TicketHistory {
 
   // One line, one appendFile call: lines of concurrent appends never interleave.
   async append(workspace: string, ticket: string, event: Omit<HistoryEvent, 'ts'>): Promise<void> {
+    await this.appendLine(workspace, ticket, event);
+  }
+
+  // append, answering the line written (its time: an approval's approved_at).
+  async appendLine(workspace: string, ticket: string, event: Omit<HistoryEvent, 'ts'>): Promise<HistoryEvent> {
     const path = this.path(workspace, ticket);
     const line: HistoryEvent = { ts: this.#now().toISOString(), kind: event.kind, by: event.by, sha256: event.sha256, ...(event.fix !== undefined ? { fix: event.fix } : {}) };
     await mkdir(join(path, '..'), { recursive: true, mode: 0o700 });
     await appendFile(path, `${JSON.stringify(line)}\n`, { encoding: 'utf8', mode: 0o600 });
+    return line;
+  }
+
+  // The time of the first recorded approval of the plan of this sha256; undefined when there is none.
+  async approvedAt(workspace: string, ticket: string, sha256: string): Promise<string | undefined> {
+    return (await this.read(workspace, ticket)).find((event) => event.kind === 'plan_approved' && event.sha256 === sha256)?.ts;
   }
 
   // The recorded events in the order they were written; a line that is not one is skipped, a
@@ -221,14 +236,15 @@ export class TicketHistory {
     return entries;
   }
 
-  // The page's History, newest first: the recorded writes, the checks and the jobs; "Changed
-  // outside the factory" when the current file is not the version the last recorded write left;
-  // the note on older tickets last, once.
+  // The page's History, newest first: the recorded writes and approvals, the checks and the jobs;
+  // "Changed outside the factory" when the current file is not the version the last recorded write
+  // left (an approval writes nothing, so it is never that write); the note on older tickets last, once.
   async timeline(workspace: string, ticket: string, current?: CurrentTask): Promise<TimelineEntry[]> {
     const recorded = await this.read(workspace, ticket);
+    const writes = recorded.filter((event) => event.kind !== 'plan_approved');
     const checksAndJobs = [...(await this.#checks(workspace, ticket)), ...(await this.#jobs(workspace, ticket))];
     const entries: TimelineEntry[] = [...recorded.map((event): TimelineEntry => ({ ts: event.ts, kind: event.kind, by: event.by, text: recordedText(event) })), ...checksAndJobs];
-    const last = recorded.at(-1);
+    const last = writes.at(-1);
     if (current !== undefined && last !== undefined && last.sha256 !== current.sha256) {
       entries.push({ ts: current.mtime, kind: 'changed_outside', by: null, text: 'Changed outside the factory' });
     }
@@ -237,8 +253,8 @@ export class TicketHistory {
     // Older than the recording, conservatively: nothing recorded, a first recorded write that is not
     // the ticket's creation by New ticket (a write_task, a Save or a Fix of a Task file made before
     // the recording; a ticket write_task creates afresh is marked too, as the line cannot tell
-    // them apart), or a check or job before the first recorded write.
-    const first = recorded[0];
+    // them apart), or a check or job before the first recorded write; an approval is no write.
+    const first = writes[0];
     const older = first === undefined || first.kind !== 'created' || checksAndJobs.some((entry) => time(entry) < Date.parse(first.ts));
     if (older) {
       entries.push({ ts: null, kind: 'note', by: null, text: OLDER_NOTE });

@@ -187,6 +187,8 @@ interface TicketEditor {
   showPara: boolean;
   edited: boolean;
   conflict: boolean;
+  // An Approve plan refused with task_changed: Reload first.
+  approveConflict: boolean;
 }
 
 // What the page keeps per ticket while the dashboard is open: the editor's text, the text and the
@@ -223,7 +225,7 @@ function tkState(key: string): TicketEditor {
   let s = TK[key];
   if (s === undefined) {
     const task = tkData()?.task ?? { text: '', sha256: '' };
-    s = { text: task.text, saved: task.text, sha256: task.sha256, tab: 'preview', showPara: false, edited: false, conflict: false };
+    s = { text: task.text, saved: task.text, sha256: task.sha256, tab: 'preview', showPara: false, edited: false, conflict: false, approveConflict: false };
     TK[key] = s;
   }
   return s;
@@ -318,7 +320,7 @@ async function loadTicket(key: string, reset: boolean): Promise<void> {
   tkProtosSeen(key, data.prototypes);
   const s = tkState(key);
   if (reset || !tkDirty(s)) {
-    Object.assign(s, { text: data.task.text, saved: data.task.text, sha256: data.task.sha256, conflict: false });
+    Object.assign(s, { text: data.task.text, saved: data.task.text, sha256: data.task.sha256, conflict: false, approveConflict: false });
   }
   renderTicket();
 }
@@ -495,6 +497,17 @@ function tkTabs(key: string, s: TicketEditor): HTMLElement {
   save.disabled = !tkDirty(s) || saving;
   save.setAttribute('title', 'Write the Task file (Ctrl+S while editing)');
   bar.append(save);
+  // Approve plan: the saved revision shown, with its approval time; off for a draft, during a
+  // request, with unsaved edits or after a refused approval until the page reads the file again.
+  const approvedAt = tkData()?.plan_approved_at;
+  if (typeof approvedAt === 'string' && !tkDirty(s) && s.sha256 === tkData()?.task.sha256) {
+    bar.append(el('span', 'muted fs12 self-center', `Approved ${day(approvedAt)}`));
+  }
+  const approving = state.setupPending.has(`approve:${key}`);
+  const approve = button('btn small', approving ? 'Approving…' : 'Approve plan', { tk: 'approve' });
+  approve.disabled = tkData() === null || tkRow()?.draft !== false || approving || tkDirty(s) || s.conflict || s.approveConflict;
+  approve.setAttribute('title', tkDirty(s) ? 'Save or drop your changes first: only the saved Task file is approved' : 'Approve this revision of the Task file (recorded in the History)');
+  bar.append(approve);
   return bar;
 }
 
@@ -511,6 +524,10 @@ function tkFileCard(key: string, row: TicketEntry, s: TicketEditor): HTMLElement
     const conflict = el('div', 'notline bad');
     conflict.append(el('span', 'err-text fs13', 'Not saved: the Task file changed since this page read it (the Context owner or the factory wrote it). Reload it to edit the current version; your changes here are replaced, so copy them first to keep them. '),
       button('btn small', 'Reload', { tk: 'reload' }));
+    card.append(conflict);
+  } else if (s.approveConflict) {
+    const conflict = el('div', 'notline bad');
+    conflict.append(el('span', 'err-text fs13', `${TK_NOT_APPROVED} `), button('btn small', 'Reload', { tk: 'reload' }));
     card.append(conflict);
   }
   card.append(s.tab === 'edit' ? tkTextarea(key, s) : md(fmParse(s.text).body));
@@ -806,6 +823,8 @@ function tkAction(action: string | undefined): void {
   }
   if (action === 'save') {
     void tkSave(key);
+  } else if (action === 'approve') {
+    void tkApprove(key);
   } else if (action === 'check') {
     if (!row.draft && !tkChecking(key, tkCheckView())) {
       void checkTicket(row);
@@ -897,6 +916,46 @@ async function tkSave(key: string): Promise<void> {
   toast(outcome);
   renderTicket();
   if (saved && ui.screen === 'ticket' && ui.ticket === key) {
+    void loadTicket(key, false);
+  }
+}
+
+// What the page says of an approval refused with task_changed, in the toast and the file card.
+const TK_NOT_APPROVED = 'Not approved: the Task file changed since this page read it. Reload it, read it, then approve it again.';
+
+// Approve plan: the saved revision the page shows (its sha256), once at a time, never over unsaved
+// edits. A revision written meanwhile (task_changed) is not approved: the page offers Reload, and
+// only a fresh click approves the version read then. The page is read again for its History.
+async function tkApprove(key: string): Promise<void> {
+  const s = tkState(key);
+  const id = `approve:${key}`;
+  if (tkData() === null || tkDirty(s) || s.conflict || s.approveConflict || state.setupPending.has(id)) {
+    return;
+  }
+  state.setupPending.add(id);
+  renderTicket();
+  const sha256 = s.sha256;
+  let outcome: Outcome;
+  try {
+    const result = await post(`api/tickets/${jobPath(key)}/plan-approve`, { sha256 });
+    const at = isRecord(result) && typeof result.approved_at === 'string' ? result.approved_at : null;
+    const data = tkData();
+    if (data !== null && data.task.sha256 === sha256) {
+      data.plan_approved_at = at;
+    }
+    outcome = { level: 'ok', text: isRecord(result) && result.recorded === false ? `This revision was approved already (${day(at)}).` : 'Plan approved.' };
+  } catch (error) {
+    if (error instanceof ActionError && error.code === 'task_changed') {
+      s.approveConflict = true;
+      outcome = { level: 'error', text: TK_NOT_APPROVED };
+    } else {
+      outcome = { level: 'error', text: error instanceof ActionError ? `${error.code}: ${error.message}` : `The approval failed (${errorMessage(error)}); it may have been recorded.` };
+    }
+  }
+  state.setupPending.delete(id);
+  toast(outcome);
+  renderTicket();
+  if (!s.approveConflict && ui.screen === 'ticket' && ui.ticket === key) {
     void loadTicket(key, false);
   }
 }

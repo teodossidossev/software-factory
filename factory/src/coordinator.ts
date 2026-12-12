@@ -1,13 +1,17 @@
 // The coordinator's state, the dashboard's Coordinator card: what the coordinator (the user's
 // Claude Code session in the factory's checkout) does now, the questions it put to the user that
 // wait for an answer, and the link to its chat on claude.ai. In <state dir>/coordinator.json
-// ({ version: 1, status: { text, at } | null, questions: [{ id, text, at }], link, next_question,
+// ({ version: 1, status: { text, at } | null, questions: [{ id, text, at, workspace?, ticket? }],
+// answered_questions: [{ id, workspace, ticket, asked_at, answered_at }], link, next_question,
 // status_requested_at }), written atomically with mode 0600 by sf serve only (one write at a time):
 // by its sf coordinator commands, and by the dashboard's POST api/coordinator/request, whose only
 // write is status_requested_at, the time of an open request for a status (requestStatus). A missing
-// file reads as empty; one that is not JSON too, with one warning line. Question ids are q1, q2,
-// ...: next_question is the next one's number, never lower than the highest open one's + 1, so an id
-// is not given twice while the file lives. The waits of sf coordinator wait-request live here too,
+// file reads as empty; one that is not JSON too, with one warning line; a file written before the
+// receipts has none. A question may be about a ticket (its workspace and ticket, given at the ask);
+// answered, it leaves the open questions and its text is gone: a receipt without text stays, with
+// its attribution (null for a general question) and both times, kept without bound for the Goals
+// page. Question ids are q1, q2, ...: next_question is the next one's number, never lower than the
+// highest open or answered one's + 1, so an id is not given twice while the file lives. The waits of sf coordinator wait-request live here too,
 // in sf serve, per state directory (waitRequest): requestStatus wakes them.
 // Below the state, the sf coordinator commands of src/commands.ts's table (spread into its
 // COMMANDS, which has no room for them under the size limit) and how the CLI prints their answers.
@@ -18,22 +22,46 @@ import type { Answer, Command, Flags, Result } from './commands.js';
 import { stateDir as serveStateDir } from './config.js';
 import { FactoryError } from './errors.js';
 import { localTime } from './local-time.js';
+import { loadRegistry, WORKSPACE_NAME_DESCRIPTION, WORKSPACE_NAME_PATTERN } from './registry.js';
+import { TICKET_DESCRIPTION, TICKET_PATTERN } from './task-file.js';
 
 // The bounds, in characters: a status, a question; and the open questions at most.
 export const MAX_STATUS_CHARS = 2000;
 export const MAX_QUESTION_CHARS = 1000;
 export const MAX_QUESTIONS = 10;
 
+// An open question; workspace and ticket, both or neither: the ticket it is about.
 export interface CoordinatorQuestion {
   id: string;
   text: string;
   at: string;
+  workspace?: string;
+  ticket?: string;
+}
+
+// The receipt of an answered question, without its text: workspace and ticket null for a general
+// question; asked_at its ask's time (null when the question's time was not one), answered_at the
+// time sf coordinator answered took it off.
+export interface AnsweredQuestion {
+  id: string;
+  workspace: string | null;
+  ticket: string | null;
+  asked_at: string | null;
+  answered_at: string;
+}
+
+// What a question is about: a registered workspace and a ticket key (configDir: the registry's folder).
+export interface QuestionAbout {
+  workspace: string;
+  ticket: string;
+  configDir?: string;
 }
 
 export interface CoordinatorState {
   version: 1;
   status: { text: string; at: string } | null;
   questions: CoordinatorQuestion[];
+  answered_questions: AnsweredQuestion[];
   link: string | null;
   next_question: number;
   // The time (ISO) the dashboard last asked for a status; null when none was asked or a status
@@ -68,25 +96,55 @@ export function chatLink(text: string): string | undefined {
   return ok ? url.href : undefined;
 }
 
+// The workspace and ticket of an entry when both are a workspace name and a ticket key, else none.
+function aboutOf(entry: Record<string, unknown>): { workspace: string; ticket: string } | undefined {
+  const { workspace, ticket } = entry;
+  return isString(workspace) && WORKSPACE_NAME_PATTERN.test(workspace) && isString(ticket) && TICKET_PATTERN.test(ticket) ? { workspace, ticket } : undefined;
+}
+const isTime = (value: unknown): value is string => isString(value) && Number.isFinite(Date.parse(value));
+
 // The state of a parsed file (anything): each part the file holds in its form, else empty; a
-// question with an id that is not q<N> or given twice is dropped; a link that is not a chat link
-// is none; a request's time that is not a string Date.parse reads is none.
+// question with an id that is not q<N> or given twice is dropped, and so is its attribution unless
+// it is a workspace name and a ticket key both; a receipt is dropped unless its id is q<N> not
+// given before, its answer's time is a time, its ask's a time or null, and its workspace and ticket both null or a name and a key; a
+// link that is not a chat link is none; a request's time that is not a string Date.parse reads is
+// none.
 export function stateOf(data: unknown): CoordinatorState {
   const file = isRecord(data) ? data : {};
   const status = isRecord(file.status) && isString(file.status.text) && isString(file.status.at) ? { text: file.status.text, at: file.status.at } : null;
+  // One pass per list, with a set of the ids seen and the highest id so far: the receipts have no
+  // bound, so nothing here spreads them into arguments or scans them per entry.
+  let highest = 0;
+  const seen = (ids: Set<string>, id: string): boolean => {
+    if (ids.has(id)) {
+      return true;
+    }
+    ids.add(id);
+    highest = Math.max(highest, Number(QUESTION_ID.exec(id)![1]));
+    return false;
+  };
   const questions: CoordinatorQuestion[] = [];
+  const openIds = new Set<string>();
   for (const entry of Array.isArray(file.questions) ? file.questions : []) {
-    if (isRecord(entry) && isString(entry.id) && QUESTION_ID.test(entry.id) && isString(entry.text) && isString(entry.at) && !questions.some((question) => question.id === entry.id)) {
-      questions.push({ id: entry.id, text: entry.text, at: entry.at });
+    if (isRecord(entry) && isString(entry.id) && QUESTION_ID.test(entry.id) && isString(entry.text) && isString(entry.at) && !seen(openIds, entry.id)) {
+      questions.push({ id: entry.id, text: entry.text, at: entry.at, ...aboutOf(entry) });
+    }
+  }
+  const answered: AnsweredQuestion[] = [];
+  const answeredIds = new Set<string>();
+  for (const entry of Array.isArray(file.answered_questions) ? file.answered_questions : []) {
+    const about = isRecord(entry) ? (entry.workspace === null && entry.ticket === null ? { workspace: null, ticket: null } : aboutOf(entry)) : undefined;
+    if (isRecord(entry) && about !== undefined && isString(entry.id) && QUESTION_ID.test(entry.id) && (entry.asked_at === null || isTime(entry.asked_at)) && isTime(entry.answered_at) && !seen(answeredIds, entry.id)) {
+      answered.push({ id: entry.id, ...about, asked_at: entry.asked_at, answered_at: entry.answered_at });
     }
   }
   const link = isString(file.link) ? chatLink(file.link) ?? null : null;
-  const after = Math.max(0, ...questions.map((question) => Number(QUESTION_ID.exec(question.id)![1]))) + 1;
+  const after = highest + 1;
   const given = file.next_question;
   const next = typeof given === 'number' && Number.isInteger(given) && given >= after && given <= MAX_QUESTION_NUMBER + 1 ? given : after;
   const requested = file.status_requested_at;
   const statusRequestedAt = isString(requested) && Number.isFinite(Date.parse(requested)) ? requested : null;
-  return { version: 1, status, questions, link, next_question: next, status_requested_at: statusRequestedAt };
+  return { version: 1, status, questions, answered_questions: answered, link, next_question: next, status_requested_at: statusRequestedAt };
 }
 
 // Whether a request for a status is open at now: asked, and less than STATUS_REQUEST_MS ago.
@@ -237,9 +295,26 @@ export function endRequestWaits(): void {
   }
 }
 
-// sf coordinator ask: one more open question, with the next id.
-export async function askQuestion(stateDir: string, text: string, now = new Date()): Promise<{ id: string; state: CoordinatorState }> {
+// The ticket a question is about: a workspace name that is registered and a ticket key; the Task
+// file need not exist yet.
+async function checkedAbout({ workspace, ticket, configDir: dir }: QuestionAbout): Promise<{ workspace: string; ticket: string }> {
+  if (!WORKSPACE_NAME_PATTERN.test(workspace)) {
+    throw new FactoryError('invalid_name', `workspace name must be ${WORKSPACE_NAME_DESCRIPTION}.`);
+  }
+  if (!TICKET_PATTERN.test(ticket)) {
+    throw new FactoryError('invalid_ticket', `ticket must be ${TICKET_DESCRIPTION}.`);
+  }
+  if (!Object.hasOwn((await loadRegistry(dir)).workspaces, workspace)) {
+    throw new FactoryError('workspace_not_found', `Workspace "${workspace}" is not registered.`);
+  }
+  return { workspace, ticket };
+}
+
+// sf coordinator ask: one more open question, with the next id; about: the ticket it is about,
+// saved with it for its receipt.
+export async function askQuestion(stateDir: string, text: string, now = new Date(), about?: QuestionAbout): Promise<{ id: string; state: CoordinatorState }> {
   const question = checkedText(text, MAX_QUESTION_CHARS, 'question');
+  const attribution = about === undefined ? {} : await checkedAbout(about);
   return update(stateDir, (state) => {
     if (state.questions.length >= MAX_QUESTIONS) {
       throw new FactoryError('too_many_questions', `${MAX_QUESTIONS} questions are open already; mark one answered first (sf coordinator answered <id>).`);
@@ -248,18 +323,25 @@ export async function askQuestion(stateDir: string, text: string, now = new Date
       throw new FactoryError('ids_exhausted', `The question ids are used up (q${MAX_QUESTION_NUMBER} was the last); remove ${coordinatorFile(stateDir)} to start again at q1.`);
     }
     const id = `q${state.next_question}`;
-    const next = { ...state, questions: [...state.questions, { id, text: question, at: now.toISOString() }], next_question: state.next_question + 1 };
+    const next = { ...state, questions: [...state.questions, { id, text: question, at: now.toISOString(), ...attribution }], next_question: state.next_question + 1 };
     return { state: next, result: { id, state: next } };
   });
 }
 
-// sf coordinator answered: the question is no longer open.
-export function answerQuestion(stateDir: string, id: string): Promise<CoordinatorState> {
+// sf coordinator answered: the question is no longer open, and its receipt (the attribution saved
+// at the ask, both times, no text) is kept, in the same write. An id that is not open (answered
+// already, or never asked) is unknown_question.
+export function answerQuestion(stateDir: string, id: string, now = new Date()): Promise<CoordinatorState> {
   return update(stateDir, (state) => {
-    if (!state.questions.some((question) => question.id === id)) {
-      throw new FactoryError('unknown_question', `There is no open question "${id}"${state.questions.length > 0 ? `; open: ${state.questions.map((question) => question.id).join(', ')}` : ''}.`);
+    const question = state.questions.find((entry) => entry.id === id);
+    if (question === undefined) {
+      throw new FactoryError('unknown_question', `There is no open question "${id}"${state.questions.length > 0 ? `; open: ${state.questions.map((entry) => entry.id).join(', ')}` : ''}.`);
     }
-    const next = { ...state, questions: state.questions.filter((question) => question.id !== id) };
+    const receipt: AnsweredQuestion = { id, workspace: question.workspace ?? null, ticket: question.ticket ?? null, asked_at: isTime(question.at) ? question.at : null, answered_at: now.toISOString() };
+    const next = {
+      ...state, questions: state.questions.filter((entry) => entry.id !== id),
+      answered_questions: [...state.answered_questions.filter((entry) => entry.id !== id), receipt],
+    };
     return { state: next, result: next };
   });
 }
@@ -300,13 +382,18 @@ export const COORDINATOR_COMMANDS = {
     run: (_s, words, flags) => setStatus(serveStateDir(), textOrClear(words, flags, 'status')),
   },
   coordinatorAsk: {
-    name: 'coordinator ask', args: ['<text...>'],
-    description: `Put a question that waits for the user's answer on the card (at most ${MAX_QUESTION_CHARS} characters, ${MAX_QUESTIONS} open); prints its id (q1, q2, ...)`,
-    run: (_s, words) => askQuestion(serveStateDir(), words.join(' ')),
+    name: 'coordinator ask', args: ['<text...>'], flags: ['--workspace <workspace>', '--ticket <ticket>'],
+    description: `Put a question that waits for the user's answer on the card (at most ${MAX_QUESTION_CHARS} characters, ${MAX_QUESTIONS} open; put -- before a text that starts with "-"); prints its id (q1, q2, ...); --workspace and --ticket, together: the ticket it is about (a registered workspace; the Task file may come later), counted on the Goals page once answered`,
+    run: (_s, words, { workspace, ticket }) => {
+      if ((typeof workspace === 'string') !== (typeof ticket === 'string')) {
+        throw new FactoryError('bad_request', 'coordinator ask takes --workspace and --ticket together, or neither.');
+      }
+      return askQuestion(serveStateDir(), words.join(' '), new Date(), typeof workspace === 'string' && typeof ticket === 'string' ? { workspace, ticket } : undefined);
+    },
   },
   coordinatorAnswered: {
     name: 'coordinator answered', args: ['<id>'],
-    description: 'Take an answered question off the card',
+    description: 'Take an answered question off the card; a receipt without its text stays (its ticket, when it was asked and answered) for the Goals page',
     run: (_s, [id = '']) => answerQuestion(serveStateDir(), id),
   },
   coordinatorLink: {

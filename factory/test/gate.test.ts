@@ -343,7 +343,10 @@ test('clean: Claude and the gate in a read-only Codex in the worktree, then Clea
     assert.equal(job.gate_fixes, 0);
     const recorded = await new JobStore(env.state).readGate('app', 'G-1', 1);
     assert.ok(recorded !== undefined && 'verdict' in recorded);
-    const { started_at: startedAt, ended_at: endedAt, ...rest } = recorded;
+    const { started_at: startedAt, ended_at: endedAt, result_attempt: attempt, ...rest } = recorded;
+    // The record names its attempt's unified result by its id.
+    assert.equal(attempt?.path, `iterations/001/gate.result-${attempt?.id}.json`);
+    assert.match(attempt!.id, /^\d{8}T\d{9}Z-[0-9a-f]{8}$/);
     assert.deepEqual(rest, { reviewer: 'codex', ...GATE_CLEAN, ...UNKNOWN_SETTINGS, tokens: { input: 1200, cached_input: 300, output: 34 }, review_method: await ownReviewMethod(env, 'G-1') });
     assert.ok(Date.parse(startedAt) <= Date.parse(endedAt));
     // The two reviewers of the joint round run at the same time: their events come in the order they end.

@@ -9,6 +9,7 @@ import { GATE_REVIEWER } from './gate.js';
 import type { GateRecord, ReviewRecord } from './jobs.js';
 import { applyVerdict, type Applied, factoryKey, type FixItem, isFactoryProblem, type LedgerEntry, roundProgress, type RoundProgress, ruleKept, SEVERITY_RANK as RANK } from './ledger.js';
 import { decide, fixContent, jointFixContent, oneLine, REVIEWER, type ReviewItem, type Severity } from './review.js';
+import type { ResultAttemptRef } from './review-result-store.js';
 import type { RuleChecks } from './rule-checks.js';
 import type { UsageLimit } from './usage-limit.js';
 
@@ -75,10 +76,12 @@ export function gateRoundsMessage(stalled: number, max: number, round: RoundProg
 }
 
 // How a reviewer's session of this round ended, besides its record: the usage limit it hit or the
-// code of its failure (a refusal, gate_sandbox_unavailable).
+// code of its failure (a refusal, gate_sandbox_unavailable), and its attempt's unified result when
+// one was recorded (a usage limit's too, which keeps no record).
 export interface SessionEnd {
   limit?: UsageLimit;
   code?: string;
+  result_attempt?: ResultAttemptRef;
 }
 
 // What a reviewer brings to the end of a round: its record of the iteration (undefined when it has

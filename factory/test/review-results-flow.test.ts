@@ -3,7 +3,9 @@
 // failed review and its retry on the same iteration are two results while review.json is rewritten;
 // the last review's first, failed session and its second are two; two checks of the same Task
 // version (sf check-task) are two beside the one rewritten record; sf serve's automatic check (its
-// Codex part too), its follow-up and a manual check one each, a cancelled one none; an aborted review leaves none;
+// Codex part too), its follow-up and a manual check one each, a cancelled one none; an aborted review leaves none,
+// and no round capture; a review completing after a Reset leaves nothing in the new job; each record names its
+// attempt and each round's capture its own, earlier attempts unchanged; a taken name is never replaced;
 // joint rounds with the gate and the simplification pass's offer each give theirs, and its Skip,
 // which rewrites simplify.json, none; and a sidecar that cannot be written (its directory a symbolic link) leaves the classic files,
 // verdicts and outcomes as they are without it. A Task check's result keeps its Claude session's
@@ -14,18 +16,21 @@
 // still stores its record); a cancel while the checkout is removed, a cancelled one; and sf serve's
 // shutdown waits for the checks under way, one still in its setup too, logging a gap for one past its limit.
 import assert from 'node:assert/strict';
-import { mkdir, readdir, readFile, rename, stat, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rename, stat, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { loadConfig } from '../src/config.js';
 import { JobStore } from '../src/jobs.js';
 import { saveRegistry } from '../src/registry.js';
-import { jobReviewResults, resultGapLine } from '../src/review-result-store.js';
+import { gapLine } from '../src/decision-records.js';
+import { jobReviewResults, publishFresh, publishOnce, resultGapLine } from '../src/review-result-store.js';
+import type { ReviewRoundInputV1 } from '../src/workflow-review-input.js';
 import { parseResult, type ReviewResult } from '../src/review-results.js';
 import { type CheckRecord, CheckStore, checkSettings, commitCheck, drainCheckAttempts, recordVerdict, runTaskCheck, TaskChecks } from '../src/task-check.js';
 import { removedAfter } from '../src/task-check-attempt.js';
 import { writeTask } from '../src/task-file.js';
-import { call, codexScript, type Env, fakeCodex, newEnv, newRepo, processEnv, putTask, reviewScript, runCli, script, serve, stop, waitFor } from './support/harness.js';
+import { call, codexScript, type Env, fakeCodex, git, newEnv, newRepo, processEnv, putTask, reviewScript, runCli, script, serve, stop, waitFor } from './support/harness.js';
 
 const ENV = { SF_REVIEW: 'on', SF_GATE: 'off', SF_SIMPLIFY: 'off' };
 const CLEAN = { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] };
@@ -74,6 +79,12 @@ async function until(check: () => Promise<boolean>, what: string, ms = 20_000): 
 
 const store = (env: Env): JobStore => new JobStore(env.state);
 
+// The review round captures of an iteration's directory, oldest first.
+async function roundsIn(dir: string): Promise<ReviewRoundInputV1[]> {
+  const names = (await readdir(dir)).filter((name) => /^review-round-.+\.json$/.test(name)).sort();
+  return Promise.all(names.map(async (name) => JSON.parse(await readFile(join(dir, name), 'utf8')) as ReviewRoundInputV1));
+}
+
 // The results of a directory with the given stem, parsed, in attempt order; every one must parse.
 async function resultsIn(dir: string, stem: string): Promise<ReviewResult[]> {
   const names = (await readdir(dir)).filter((name) => name.startsWith(`${stem}.result-`) && name.endsWith('.json')).sort();
@@ -99,12 +110,24 @@ test('a failed Claude review and its retry on the same iteration are two results
     assert.equal((await waitFor(served, 'R-1', 'needs_human', 1)).error.code, 'review_failed');
     const dir = store(env).iterationDir('app', 'R-1', 1);
     assert.deepEqual((await resultsIn(dir, 'review')).map((result) => result.status), ['fail']);
+    const failedRecord = await store(env).readReview('app', 'R-1', 1);
+    const failedPath = failedRecord?.result_attempt?.path;
+    const failedBytes = await readFile(join(store(env).dir('app', 'R-1'), failedPath!));
     const retried = await runCli(env, ['review', 'app', 'R-1']);
     assert.equal(retried.code, 0, retried.stderr);
     await waitFor(served, 'R-1', 'ready_for_human_review', 1);
     const results = await resultsIn(dir, 'review');
     assert.deepEqual(results.map((result) => [result.step, result.iteration, result.status]), [['claude_review', 1, 'fail'], ['claude_review', 1, 'pass']]);
     assert.notEqual(results[0]!.attempt, results[1]!.attempt);
+    // Immutable history: the failed record named the first attempt, the rewritten one names the
+    // second; each round's capture names its own; the first attempt's file is as it was.
+    assert.equal(failedPath, `iterations/001/review.result-${results[0]!.attempt}.json`);
+    assert.equal((await store(env).readReview('app', 'R-1', 1))?.result_attempt?.path, `iterations/001/review.result-${results[1]!.attempt}.json`);
+    const rounds = await roundsIn(dir);
+    assert.deepEqual(rounds.map((round) => [round.classic.kind, round.classic.code, round.children.claude_review.result_attempt?.id, round.children.claude_review.status]), [
+      ['stop', 'review_failed', results[0]!.attempt, 'fail'], ['clean', null, results[1]!.attempt, 'pass'],
+    ]);
+    assert.deepEqual(await readFile(join(store(env).dir('app', 'R-1'), failedPath!)), failedBytes);
     // The attempt's own measurements: its reported model, the clean session's cost, the round's role (no gate: only).
     assert.deepEqual([results[1]!.metrics.model_version, results[1]!.metrics.cost_usd, results[1]!.metrics.role, results[1]!.metrics.tokens], ['fake-model', 0.0456, 'only', null]);
     assert.equal(results[0]!.metrics.cost_usd, null);
@@ -206,9 +229,67 @@ test('an aborted Claude review leaves no result', async () => {
     await writeFile(join(env.home, 'rv'), '');
     await new Promise((resolve) => setTimeout(resolve, 1500));
     assert.deepEqual(await resultsIn(store(env).iterationDir('app', 'A-1', 1), 'review'), []);
+    // No round was captured: the cancelled round never applied.
+    assert.deepEqual(await roundsIn(store(env).iterationDir('app', 'A-1', 1)), []);
   } finally {
     await stop(served);
   }
+});
+
+test('a review that completes after a Reset of its job leaves nothing in the new job: the new round names only its own attempt', async () => {
+  const env = await newEnv('results-reset', ENV);
+  const repo = await newRepo(env, 'results-reset-repo', false);
+  await putTask(env, repo, 'Z-1', 'Greet the reader');
+  // The old job's first turn, then the new job's two.
+  await script(env, [cleanTurns('Z-1')[0], ...cleanTurns('Z-1')]);
+  await reviewScript(env, [{ output: CLEAN, startFile: 'old-started', waitFile: 'old' }, { output: CLEAN, startFile: 'new-started', waitFile: 'new' }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'Z-1' });
+    await until(() => exists(join(env.home, 'old-started')), 'the first review to start');
+    // Reset while the review runs: the job is archived, its branch kept (removed here for the new start).
+    const reset = await runCli(env, ['reset', 'app', 'Z-1']);
+    assert.equal(reset.code, 0, reset.stdout + reset.stderr);
+    git(repo, 'branch', '-q', '-D', 'Z-1-greet-the-reader');
+    await call(served, 'start', { workspace: 'app', ticket: 'Z-1' });
+    await until(() => exists(join(env.home, 'new-started')), 'the new job\'s review to start');
+    // The old review completes while the new job awaits its own.
+    await writeFile(join(env.home, 'old'), '');
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    const dir = store(env).iterationDir('app', 'Z-1', 1);
+    assert.deepEqual(await resultsIn(dir, 'review'), []);
+    assert.equal(await store(env).readReview('app', 'Z-1', 1), undefined);
+    await writeFile(join(env.home, 'new'), '');
+    await waitFor(served, 'Z-1', 'ready_for_human_review', 1);
+    const results = await resultsIn(dir, 'review');
+    assert.equal(results.length, 1);
+    const rounds = await roundsIn(dir);
+    assert.deepEqual(rounds.map((round) => [round.job_created_at, round.children.claude_review.result_attempt?.id]), [[(await store(env).read('app', 'Z-1'))!.created_at, results[0]!.attempt]]);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('a taken name is never replaced: a write tries a fresh id up to three times, then fails with EEXIST, leaving no temp file; of two writes racing for one name exactly one wins', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'sf-results-collision-'));
+  await writeFile(join(dir, 'taken.json'), 'first\n');
+  let tries = 0;
+  const won = await publishFresh(dir, '2026-12-01T10:00:00.000Z', (id) => (tries++ === 0 ? 'taken.json' : `round-${id}.json`), (id) => ({ id }));
+  assert.equal(tries, 2);
+  assert.equal(won.path, join(dir, `round-${won.id}.json`));
+  assert.match(won.id, /^20261201T100000000Z-[0-9a-f]{8}$/);
+  assert.deepEqual(JSON.parse(await readFile(won.path, 'utf8')), { id: won.id });
+  assert.equal((await stat(won.path)).mode & 0o777, 0o600);
+  assert.equal(await readFile(join(dir, 'taken.json'), 'utf8'), 'first\n');
+  let attempts = 0;
+  await assert.rejects(publishFresh(dir, '2026-12-01T10:00:00.000Z', () => { attempts += 1; return 'taken.json'; }, (id) => ({ id })), { code: 'EEXIST' });
+  assert.equal(attempts, 3);
+  const raced = await Promise.allSettled([publishOnce(join(dir, 'race.json'), { by: 'a' }), publishOnce(join(dir, 'race.json'), { by: 'b' })]);
+  const winner = raced.findIndex((settled) => settled.status === 'fulfilled');
+  assert.deepEqual(raced.map((settled) => settled.status).sort(), ['fulfilled', 'rejected']);
+  assert.equal((raced.find((settled) => settled.status === 'rejected') as PromiseRejectedResult).reason.code, 'EEXIST');
+  assert.deepEqual(JSON.parse(await readFile(join(dir, 'race.json'), 'utf8')), { by: winner === 0 ? 'a' : 'b' });
+  assert.deepEqual((await readdir(dir)).filter((name) => name.endsWith('.tmp')), []);
 });
 
 test('a sidecar that cannot be written changes no classic file, verdict or outcome: the same review.json, events and state as a job whose result was written', async () => {
@@ -236,8 +317,16 @@ test('a sidecar that cannot be written changes no classic file, verdict or outco
     assert.deepEqual(log.split('\n').filter((line) => GAP.test(line)), ['review results: app/S-2: claude_review: an attempt\'s result could not be recorded; the classic outcome stands']);
     assert.deepEqual((await readdir(`${dir}.real`)).filter((name) => name.includes('.result-')), []);
     assert.equal((await resultsIn(store(env).iterationDir('app', 'S-1', 1), 'review')).length, 1);
-    // The same classic outcome as S-1's: review.json (but its times), the event types and the states.
-    const strip = (record: unknown): unknown => ({ ...(record as Record<string, unknown>), started_at: undefined, ended_at: undefined });
+    // The round's capture refuses the linked directory too, and the review names no attempt: both
+    // gaps are logged as the decision records' result gap; S-1's capture names its attempt.
+    assert.deepEqual((await readdir(`${dir}.real`)).filter((name) => name.startsWith('review-round-')), []);
+    assert.ok(log.split('\n').includes(gapLine('app', 'S-2', 'result')), log);
+    assert.equal((await store(env).readReview('app', 'S-2', 1))?.result_attempt, undefined);
+    const [first] = await roundsIn(store(env).iterationDir('app', 'S-1', 1));
+    assert.deepEqual([first!.children.claude_review.gap, first!.children.claude_review.result_attempt], [null, (await store(env).readReview('app', 'S-1', 1))?.result_attempt]);
+    // The same classic outcome as S-1's: review.json (but its times and its attempt's reference),
+    // the event types and the states.
+    const strip = (record: unknown): unknown => ({ ...(record as Record<string, unknown>), started_at: undefined, ended_at: undefined, result_attempt: undefined });
     assert.deepEqual(strip(await store(env).readReview('app', 'S-2', 1)), strip(await store(env).readReview('app', 'S-1', 1)));
     const kinds = async (ticket: string): Promise<string[]> => (await readFile(store(env).eventsPath('app', ticket), 'utf8')).trim().split('\n')
       .map((line) => JSON.parse(line) as { type?: string; state?: { to: string } })

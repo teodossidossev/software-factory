@@ -1,9 +1,11 @@
 // End-to-end tests of the Codex gate (SF-039), split from test/gate.test.ts (SF-152: one file ran
 // near run-tests' per-file limit): the round limit, the token ceiling, failures, abort and serve
 // restart during a gate, the gate off, sf accept after the gate, the prompt's <user_decisions>,
-// and runGate on its own inside its wrapper (SF-125). The shared helpers are test/support/gate.ts's.
+// and runGate on its own inside its wrapper (SF-125). Each round's capture holds the gate's place
+// (disabled, held by its budget before launch, gate-only or joint), the stop and the limits it was
+// judged on, an important job's none. The shared helpers are test/support/gate.ts's.
 import assert from 'node:assert/strict';
-import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -16,9 +18,18 @@ import { handbookSection } from '../src/prompts.js';
 import { reviewPrompt } from '../src/review.js';
 import { budgetMessage, gateRoundsMessage } from '../src/round.js';
 import { loadHandbook } from '../src/server.js';
+import { writeTask } from '../src/task-file.js';
+import type { ReviewRoundInputV1 } from '../src/workflow-review-input.js';
 import { fetchRaw } from './support/dashboard-client.js';
-import { call, codexLog, codexScript, fakeLog, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, temp, waitFor } from './support/harness.js';
+import { call, codexLog, codexScript, type Env, fakeLog, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, task, temp, waitFor } from './support/harness.js';
 import { alive, CLAUDE_CLEAN, eventsOf, exists, GATE_CLEAN, GATE_FIX, gateEnv, iterationDir, mrText, taskFile, until } from './support/gate.js';
+
+// The review round captures of the ticket's iteration, oldest first.
+async function roundsIn(env: Env, ticket: string, iteration: number): Promise<ReviewRoundInputV1[]> {
+  const dir = iterationDir(env, ticket, iteration);
+  const names = (await readdir(dir)).filter((name) => /^review-round-.+\.json$/.test(name)).sort();
+  return Promise.all(names.map(async (name) => JSON.parse(await readFile(join(dir, name), 'utf8')) as ReviewRoundInputV1));
+}
 
 test('SF_GATE_MAX_ROUNDS=1: the second fix of the gate is not applied; needs_human gate_rounds with both summaries', async () => {
   const env = await newEnv('gate-rounds', gateEnv({ SF_GATE_MAX_ROUNDS: '1' }));
@@ -68,6 +79,9 @@ test('SF_GATE_MAX_ROUNDS=2 counts the gate\'s fix rounds without progress: a new
     assert.deepEqual((await taskFile(repo, 'G-21')).match(/^## Fix \d+$/gm), ['## Fix 1', '## Fix 2', '## Fix 3']);
     const job = (await new JobStore(env.state).read('app', 'G-21'))!;
     assert.deepEqual([job.gate_fixes, job.gate_stalled], [3, 1]);
+    // The stalled limit's round: its capture holds the counts it was judged on and the stop.
+    const [stalled] = await roundsIn(env, 'G-21', 4);
+    assert.deepEqual([stalled!.classic, stalled!.policy.gate_fixes, stalled!.policy.gate_stalled, stalled!.policy.gate_max_rounds], [{ kind: 'stop', code: 'gate_rounds', step: null }, 3, 1, 2]);
   } finally {
     await stop(served);
   }
@@ -115,6 +129,12 @@ test('SF_GATE_MAX_TOKENS in a joint round: at the limit no gate starts and the C
     assert.match(stopped.error.message, /counted for this job \(1000\) reached its budget of 1000/);
     assert.ok((await taskFile(repo, 'B-3')).includes('## Fix 2\n\nReview by Claude: b.txt is missing.\n\n1. [R2, major] `b.txt`: Missing. Expected: A file.\n'));
     assert.deepEqual([(await codexLog(env)).length, (await reviewLog(env)).length], [1, 3]);
+    // Post-run equality applies the gate's fix; at the budget the joint round holds the gate before launch.
+    const captures = await Promise.all([1, 2, 3].map(async (n) => (await roundsIn(env, 'B-3', n))[0]!));
+    assert.deepEqual(captures.map((round) => [round.place, round.children.codex_gate.eligibility, round.children.codex_gate.result_attempt === null, round.classic.kind, round.classic.code, round.policy.gate_tokens]), [
+      ['joint', 'eligible', false, 'fix', null, 1000], ['budget', 'budget_held', true, 'fix', null, 1000], ['budget', 'budget_held', true, 'stop', 'gate_budget', 1000],
+    ]);
+    assert.equal(captures[0]!.policy.gate_max_tokens, 1000);
   } finally {
     await stop(served);
   }
@@ -147,9 +167,55 @@ test('SF_GATE_MAX_TOKENS: a run that pushes the job over is not applied, and no 
     assert.match(over.error.message, /counted for this job \(1500\) went over its budget of 1000/);
     assert.deepEqual(over.review.gate, { status: 'done', verdict: 'clean', summary: GATE_CLEAN.summary });
     assert.equal((await new JobStore(env.state).read('app', 'B-2'))!.gate_tokens, 1500);
+    // Post-run overage: the capture names the gate's passing attempt and the stop it was not applied with.
+    const [overRound] = await roundsIn(env, 'B-2', 1);
+    assert.deepEqual([overRound!.children.codex_gate.status, overRound!.classic.code, overRound!.policy.gate_tokens, overRound!.policy.gate_max_tokens], ['pass', 'gate_budget', 1500, 1000]);
   } finally {
     await stop(served);
   }
+});
+
+test('the gate as the only reviewer at its budget: the first run at equality applies its fix; the next round holds the gate before launch, captured with no attempt and named by the stop\'s row', async () => {
+  const env = await newEnv('gate-budget-only', gateEnv({ SF_GATE_MAX_TOKENS: '1000' }));
+  const repo = await newRepo(env, 'gate-budget-only-repo', false);
+  await writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, 'B-4', task('B-4', 'Gate only').replace('base: main\n', 'base: main\nreview: codex\n'), new JobStore(env.state));
+  await script(env, [{ write: { 'a.txt': '1\n' } }, { write: { 'a.txt': '2\n' }, text: '| R1 | fixed | Done. |' }]);
+  await codexScript(env, [{ output: GATE_FIX, usage: { input_tokens: 900, cached_input_tokens: 0, output_tokens: 100 } }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'B-4' });
+    assert.equal((await waitFor(served, 'B-4', 'needs_human', 2)).error.code, 'gate_budget');
+  } finally {
+    await stop(served);
+  }
+  assert.deepEqual([(await codexLog(env)).length, await exists(join(env.home, 'fake-review.log'))], [1, false]);
+  const [first] = await roundsIn(env, 'B-4', 1);
+  assert.deepEqual([first!.place, first!.children.claude_review.eligibility, first!.children.codex_gate.status, first!.classic.kind, first!.policy.gate_tokens], ['only', 'disabled', 'findings', 'fix', 1000]);
+  const [held] = await roundsIn(env, 'B-4', 2);
+  assert.deepEqual([held!.place, held!.children.claude_review.eligibility, held!.children.codex_gate], ['only', 'disabled', {
+    eligibility: 'budget_held', origin: null, result_attempt: null, status: null, gap: null, findings: [], dropped: [],
+  }]);
+  assert.deepEqual([held!.classic, held!.ledger.proposed, held!.ledger.before.map((entry) => entry.id)], [{ kind: 'stop', code: 'gate_budget', step: null }, null, ['R1']]);
+  const rows = (await readFile(join(env.state, 'jobs', 'app', 'B-4', 'decisions.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as { action: string; results?: Array<{ path: string }> });
+  assert.deepEqual(rows.filter((row) => row.action === 'verdict').at(-1)!.results!.map((ref) => ref.path), [`iterations/002/review-round-${held!.group_attempt}.json`]);
+});
+
+test('an important job\'s capture keeps SF_GATE_MAX_TOKENS as configured and has no round limit and no Fix round limit: its tokens over the setting still applied clean', async () => {
+  const env = await newEnv('gate-important', gateEnv({ SF_GATE_MAX_TOKENS: '1' }));
+  const repo = await newRepo(env, 'gate-important-repo', false);
+  await writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, 'I-1', task('I-1', 'Important').replace('base: main\n', 'base: main\nimportant: true\n'), new JobStore(env.state));
+  await script(env, [{ write: { 'a.txt': '1\n' } }, { write: { '.software-factory/I-1.mr.md': mrText('feat(I-1): Important') }, text: 'prepared' }]);
+  await reviewScript(env, [{ output: CLAUDE_CLEAN }]);
+  await codexScript(env, [{ output: GATE_CLEAN }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'I-1' });
+    await waitFor(served, 'I-1', 'ready_for_human_review', 1);
+  } finally {
+    await stop(served);
+  }
+  const [round] = await roundsIn(env, 'I-1', 1);
+  assert.deepEqual([round!.classic.kind, round!.policy.gate_max_tokens, round!.policy.gate_max_rounds, round!.policy.max_iterations, round!.policy.gate_tokens], ['clean', 1, null, null, 1100]);
 });
 
 test('the gate budget grows with the change: SF_GATE_MAX_TOKENS for every started 2000 changed lines, so a change of 2001 lines gets two runs before gate_budget', async () => {
@@ -337,6 +403,9 @@ test('gate off: SF_GATE=off, and SF_CODEX pointing at nothing (one line at sf se
       assert.equal(await exists(join(iterationDir(env, 'O-1', 1), 'gate-level.json')), false);
       assert.equal((await eventsOf(env, 'O-1')).filter((record) => record.type === 'gate_level').length, 0);
       assert.match((await runCli(env, ['info'])).stdout, info);
+      // The capture tells a gate the configuration disabled from one its level skipped.
+      const [round] = await roundsIn(env, 'O-1', 1);
+      assert.deepEqual([round!.place, round!.children.codex_gate.eligibility, round!.children.codex_gate.origin, round!.children.claude_review.eligibility], ['off', 'disabled', null, 'eligible']);
     } finally {
       await stop(served);
     }

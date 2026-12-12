@@ -6,11 +6,13 @@
 // its own; their evidence: src/result-evidence.ts). A file is written once, complete (a temp file linked
 // into place, never over another attempt's) and mode 0600, into a directory of its own (not a
 // symbolic link). Writing never reaches the classic code: any failure is caught here and logged as
-// one fixed line with the job's identity. Only the dashboard reads the files back (jobReviewResults):
-// a missing, unreadable or unsupported file is left out, as a gap.
+// one fixed line with the job's identity. The dashboard reads the files back (jobReviewResults), and
+// a review round reads its reviewers' attempts by reference (readReviewerResult): a missing,
+// unreadable or unsupported file is left out, as a gap.
 import { randomUUID } from 'node:crypto';
 import { link, lstat, open, readdir, rm } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
+import { iterationPath } from './decision-records.js';
 import { readOwnFile } from './decision-settings.js';
 import type { Job, JobStore } from './jobs.js';
 import { Redactor } from './redact.js';
@@ -49,40 +51,57 @@ async function ownDirectory(dir: string): Promise<void> {
   }
 }
 
-// The result written beside classic under its own attempt id: a complete temp file, linked to its
-// name (EEXIST when the name is taken: nothing is replaced), then the temp file goes. Returns the
-// path written.
-async function publish(classic: string, result: ReviewResult): Promise<string> {
-  const target = resultPath(classic, result.attempt);
-  const temp = join(dirname(classic), `.${basename(target)}.${randomUUID()}.tmp`);
+// The value written as JSON at target, once: a complete mode-0600 temp file beside it, linked to
+// its name (EEXIST when the name is taken: nothing is replaced), then the temp file goes.
+export async function publishOnce(target: string, value: unknown): Promise<void> {
+  const temp = join(dirname(target), `.${basename(target)}.${randomUUID()}.tmp`);
   try {
     const handle = await open(temp, 'wx', 0o600);
     try {
-      await handle.writeFile(`${JSON.stringify(result, null, 2)}\n`);
+      await handle.writeFile(`${JSON.stringify(value, null, 2)}\n`);
       await handle.sync();
     } finally {
       await handle.close();
     }
     await link(temp, target);
-    return target;
   } finally {
     await rm(temp, { force: true });
   }
 }
 
-// Writes the result make builds for a fresh attempt id (from startedAt) beside classic (publish; a
-// name that is taken tries a new id). Returns the path written.
-export async function writeResult(classic: string, startedAt: string, make: (attempt: string) => ReviewResult): Promise<string> {
-  await ownDirectory(dirname(classic));
+// The result written beside classic under its own attempt id (publishOnce). Returns the path written.
+async function publish(classic: string, result: ReviewResult): Promise<string> {
+  const target = resultPath(classic, result.attempt);
+  await publishOnce(target, result);
+  return target;
+}
+
+// Publishes what make builds for a fresh id (attemptId of startedAt) into dir, a directory of its
+// own, with publishOnce at the path name gives for that id; a name that is taken tries a new id, up
+// to NAME_TRIES. Returns the id that won, and its path.
+export async function publishFresh<T>(dir: string, startedAt: string, name: (id: string) => string, make: (id: string) => T): Promise<{ id: string; path: string }> {
+  await ownDirectory(dir);
   for (let tries = 1; ; tries += 1) {
+    const id = attemptId(startedAt);
+    const path = join(dir, name(id));
     try {
-      return await publish(classic, make(attemptId(startedAt)));
+      await publishOnce(path, make(id));
+      return { id, path };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || tries >= NAME_TRIES) {
         throw error;
       }
     }
   }
+}
+
+// The file name of an attempt's result beside the classic file at classic.
+const resultName = (classic: string) => (attempt: string): string => basename(resultPath(classic, attempt));
+
+// Writes the result make builds for a fresh attempt id (from startedAt) beside classic (publish; a
+// name that is taken tries a new id). Returns the path written.
+export async function writeResult(classic: string, startedAt: string, make: (attempt: string) => ReviewResult): Promise<string> {
+  return (await publishFresh(dirname(classic), startedAt, resultName(classic), make)).path;
 }
 
 // Writes the result beside classic under the attempt it names, chosen and claimed by its caller
@@ -106,14 +125,76 @@ export interface ResultSite {
 export const resultGapLine = (site: Pick<ResultSite, 'workspace' | 'ticket'>, step: ResultStep): string =>
   `review results: ${site.workspace}/${site.ticket}: ${step}: an attempt's result could not be recorded; the classic outcome stands`;
 
+// The shared writer of recordResult and recordPublishedResult: the redaction of the site, then the
+// result make maps with it, then its file beside classic (publishFresh). The id that won; undefined
+// after a failure anywhere, logged as resultGapLine only.
+async function recordAttempt(site: ResultSite, step: ResultStep, classic: string, startedAt: string, make: (scrub: Scrub, attempt: string) => ReviewResult, log: (line: string) => void): Promise<string | undefined> {
+  try {
+    const redactor = new Redactor({ cwd: site.cwd, secrets: await factoryTokens({ stateDir: site.stateDir }) });
+    return (await publishFresh(dirname(classic), startedAt, resultName(classic), (attempt) => make(redactor, attempt))).id;
+  } catch { // the shadow record only: the gap is logged, the classic outcome is untouched
+    log(resultGapLine(site, step));
+    return undefined;
+  }
+}
+
 // Records one attempt's result: the redaction of its site, then the result make maps with it, then
 // its file beside classic. Never throws: a failure anywhere is logged as resultGapLine only.
 export async function recordResult(site: ResultSite, step: ResultStep, classic: string, startedAt: string, make: (scrub: Scrub, attempt: string) => ReviewResult, log: (line: string) => void = (line) => console.error(line)): Promise<void> {
+  await recordAttempt(site, step, classic, startedAt, make, log);
+}
+
+// The steps of a review round's reviewers.
+export type ReviewerStep = 'claude_review' | 'codex_gate';
+
+// A reviewer's attempt as a round names it: its id and its result's path relative to the job's
+// directory (iterations/NNN/review.result-<id>.json, or gate.result-<id>.json).
+export interface ResultAttemptRef {
+  id: string;
+  path: string;
+}
+
+const REVIEWER_CLASSIC: Readonly<Record<ReviewerStep, string>> = { claude_review: 'review.json', codex_gate: 'gate.json' };
+
+// The job-relative path of a reviewer's attempt id of the iteration.
+export const reviewerResultPath = (step: ReviewerStep, iteration: number, id: string): string =>
+  iterationPath(iteration, basename(resultPath(REVIEWER_CLASSIC[step], id)));
+
+// Records a reviewer's attempt of the iteration as recordResult does, at the job's site, beside the
+// step's classic file. Returns the id that won and its path; undefined after a failure, logged as
+// resultGapLine. Never throws.
+export async function recordPublishedResult(jobs: JobStore, job: Job, step: ReviewerStep, iteration: number, startedAt: string, make: (scrub: Scrub, attempt: string) => ReviewResult, log: (line: string) => void = (line) => console.error(line)): Promise<ResultAttemptRef | undefined> {
+  const site: ResultSite = { workspace: job.workspace, ticket: job.ticket, stateDir: dirname(jobs.root), cwd: job.worktree ?? '' };
+  const classic = join(jobs.iterationDir(job.workspace, job.ticket, iteration), REVIEWER_CLASSIC[step]);
+  const id = await recordAttempt(site, step, classic, startedAt, make, log);
+  return id === undefined ? undefined : { id, path: reviewerResultPath(step, iteration, id) };
+}
+
+// The directory of the job's iteration once every directory from the job's through it is one of its
+// own (not a symbolic link, a directory); throws otherwise.
+export async function ownIterationDir(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket'>, iteration: number): Promise<string> {
+  const dir = jobs.iterationDir(job.workspace, job.ticket, iteration);
+  for (const each of [jobs.dir(job.workspace, job.ticket), dirname(dir), dir]) {
+    await ownDirectory(each);
+  }
+  return dir;
+}
+
+// A reviewer's attempt of the iteration read back by its reference: undefined unless the id has the
+// attempt form, the path is the canonical one for the step, the iteration and the id, every
+// directory from the job's through the iteration's is one of its own, the file is a regular one
+// (readOwnFile) and its result parses (parseResult) and names the same step, iteration and attempt.
+// Never throws.
+export async function readReviewerResult(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket'>, step: ReviewerStep, iteration: number, ref: ResultAttemptRef): Promise<ReviewResult | undefined> {
   try {
-    const redactor = new Redactor({ cwd: site.cwd, secrets: await factoryTokens({ stateDir: site.stateDir }) });
-    await writeResult(classic, startedAt, (attempt) => make(redactor, attempt));
-  } catch { // the shadow record only: the gap is logged, the classic outcome is untouched
-    log(resultGapLine(site, step));
+    if (typeof ref.id !== 'string' || !ATTEMPT_ID.test(ref.id) || !Number.isSafeInteger(iteration) || iteration < 1 || ref.path !== reviewerResultPath(step, iteration, ref.id)) {
+      return undefined;
+    }
+    const text = await readOwnFile(join(await ownIterationDir(jobs, job, iteration), basename(ref.path)));
+    const result = text === undefined ? undefined : parseResult(JSON.parse(text));
+    return result !== undefined && result.step === step && result.iteration === iteration && result.attempt === ref.id ? result : undefined;
+  } catch { // a linked, missing or malformed attempt: none, the caller logs the gap
+    return undefined;
   }
 }
 

@@ -39,6 +39,9 @@ import { markedGroups } from './prompts.js';
 import { QuickFixStep } from './quick-fix-step.js';
 import { exists, type FixOptions, type RunningReview } from './shared.js';
 import { recordClaudeReview, recordGate, recordSimplify, recordSimplifyInterrupted } from './review-result-hooks.js';
+import { prepareRound, recordBudgetHold, recordReviewRound, type RoundDeps, writeDropped } from './review-round.js';
+import type { ParkEvidence } from './control.js';
+import type { ResultAttemptRef } from '../review-result-store.js';
 import { recordSettle } from '../user-actions.js';
 
 // The stops whose settlement moves the job on by itself once nothing is left to settle (src/stops.ts:
@@ -58,7 +61,7 @@ const countedTokens = (job: Job): number => job.gate_tokens - (job.gate_budget_f
 
 // What ReviewsPart calls of the other parts, by just those methods.
 export interface ReviewsControl {
-  park(job: Job, step: PauseStep, limit: UsageLimit): Promise<void>;
+  park(job: Job, step: PauseStep, limit: UsageLimit, options?: { evidence?: ParkEvidence }): Promise<void>;
   request(workspaceName: string, ticket: string, request: Exclude<RunnerRequest, { kind: 'turn' }>): Promise<unknown>;
 }
 
@@ -95,6 +98,8 @@ export class ReviewsPart {
   readonly #lastReview: LastReviewStep;
   // The decision of a quick fix, before any round.
   readonly #quickFix: QuickFixStep;
+  // What a round's preparation and capture read of the job (execution/review-round.ts).
+  readonly #roundDeps: RoundDeps;
 
   constructor(store: JobStorePort, locks: LockPort, sessions: LivePort, runner: RunnerPort, settings: SettingsPort, stop: StopPort, peers: ReviewsPeers) {
     this.#store = store;
@@ -105,6 +110,10 @@ export class ReviewsPart {
     this.#stop = stop;
     this.#peers = peers;
     this.#lastReview = new LastReviewStep({ store, locks, sessions, runner, settings, stop });
+    this.#roundDeps = {
+      jobs: store.jobs, config: settings.config, withinDelta: (job, record) => withinDelta(job, record, this.#deltaReads(job)),
+      deltaReads: (job) => this.#deltaReads(job), unaccepted: (job, accepted) => this.unaccepted(job, accepted),
+    };
     this.#quickFix = new QuickFixStep({
       store, settings, mayTouch: (job) => this.#mayTouch(job),
       prepare: (job, accepted) => this.applying(job, async () => void (await peers.mr.prepareMr(job, accepted))),
@@ -146,8 +155,8 @@ export class ReviewsPart {
     const { budget, lines } = limit;
     const place = gatePlace({ claudeReview: claudeReviews(job), levelRuns, stored: stored.gate, tokens: countedTokens(job), maxTokens: budget });
     if (place === 'only' && !stored.gate && countedTokens(job) >= budget) {
-      // from: awaiting_review (every caller)
-      await this.#store.transition(job, 'needs_human', 'verdict', { code: 'gate_budget', message: budgetMessage(countedTokens(job), budget, lines) });
+      // from: awaiting_review (every caller); the held round is captured first (no attempt).
+      await this.#store.transition(job, 'needs_human', 'verdict', { code: 'gate_budget', message: budgetMessage(countedTokens(job), budget, lines) }, undefined, await recordBudgetHold(this.#roundDeps, job, limit));
       return;
     }
     const runs = roundRuns(place, stored);
@@ -184,42 +193,30 @@ export class ReviewsPart {
   // ended in this round: a usage limit parks the job, a failure or a stop hands it to the user, a fix
   // is the next Fix section, clean goes on to Clean with the paths the verdicts accepted. The items
   // a verdict dropped (they reopened an accepted risk, or lie outside a delta round's delta without
-  // a reason, dropOutside) are marked in its record. Only under the lock.
+  // a reason, dropOutside) are marked in its record. The inputs are captured from the same RoundInput
+  // before the outcome is routed (a park's with its resolved limit: execution/review-round.ts), and
+  // each decision row names the capture and the attempts beside review.json and gate.json. Only under the lock.
   async #applyRound(job: Job, place: GatePlace, ends: { claude?: SessionEnd; gate?: SessionEnd }, limit: GateBudget): Promise<void> {
-    const { workspace, ticket, iteration } = job;
-    const { config } = this.#settings;
-    const stored = place !== 'only' ? await this.#store.jobs.readReview(workspace, ticket, iteration) : undefined;
-    const storedGate = place === 'only' || place === 'joint' ? await this.#store.jobs.readGate(workspace, ticket, iteration) : undefined;
-    const [review, outside] = await withinDelta(job, stored, this.#deltaReads(job));
-    const [gate, gateOutside] = await withinDelta(job, storedGate, this.#deltaReads(job));
-    const extra = async (record: ReviewRecord | GateRecord | undefined): Promise<ReviewItem[]> => (record !== undefined && 'verdict' in record ? this.unaccepted(job, record.accepted_sensitive) : []);
-    const outcome = roundOutcome({
-      place, ledger: await this.#store.jobs.readLedger(workspace, ticket), iteration, ruleChecks: await this.#deltaReads(job).meta(iteration).then((meta) => meta?.rule_checks, (error: unknown) => void console.error(error)),
-      claude: place !== 'only' ? { record: review, extra: await extra(review), ...ends.claude } : undefined,
-      gate: place === 'only' || place === 'joint' ? { record: gate, extra: await extra(gate), ...ends.gate } : undefined,
-      gateFixes: job.gate_fixes, least: job.least_open, gateStalled: job.gate_stalled ?? 0, gateTokens: countedTokens(job), maxRounds: job.important === true ? Infinity : config.gateMaxRounds,
-      maxTokens: limit.budget, lines: limit.lines,
-    });
-    const dropped = { claude: [...outside, ...(outcome.dropped.claude ?? [])], gate: [...gateOutside, ...(outcome.dropped.gate ?? [])] };
-    if (stored !== undefined && 'verdict' in stored && dropped.claude.length > 0) {
-      await this.#store.jobs.writeReview(workspace, ticket, iteration, { ...stored, dropped: dropped.claude });
-    }
-    if (storedGate !== undefined && 'verdict' in storedGate && dropped.gate.length > 0) {
-      await this.#store.jobs.writeGate(workspace, ticket, iteration, { ...storedGate, dropped: dropped.gate });
-    }
+    const round = await prepareRound(this.#roundDeps, job, place, ends, limit);
+    const outcome = roundOutcome(round.input);
+    await writeDropped(this.#store.jobs, job, round, outcome);
+    const iterationResults = [round.stored && 'review.json', round.storedGate && 'gate.json'];
     if (outcome.kind === 'park') {
-      await this.#peers.control.park(job, outcome.step, outcome.limit);
-    } else if (outcome.kind === 'fix') {
+      await this.#peers.control.park(job, outcome.step, outcome.limit, { evidence: async (resolved) => ({ results: await recordReviewRound(this.#roundDeps, job, round, outcome, resolved), iterationResults }) });
+      return;
+    }
+    const note = { results: await recordReviewRound(this.#roundDeps, job, round, outcome), iterationResults };
+    if (outcome.kind === 'fix') {
       // A gate fix counts in gate_fixes and, after the gate's first, in gate_stalled when its round
       // made no progress; a gate_rounds stop writes no count.
       const stalled = !outcome.progress.progress && job.gate_fixes > 0 ? { gate_stalled: (job.gate_stalled ?? 0) + 1 } : {};
-      await this.#peers.turns.fix(job, outcome.content, { ledger: outcome.ledger, ...(outcome.gateFix ? { counts: { gate_fixes: job.gate_fixes + 1, ...stalled } } : {}) }, { by: 'rule', iterationResults: [stored && 'review.json', storedGate && 'gate.json'] });
+      await this.#peers.turns.fix(job, outcome.content, { ledger: outcome.ledger, ...(outcome.gateFix ? { counts: { gate_fixes: job.gate_fixes + 1, ...stalled } } : {}) }, { by: 'rule', ...note });
     } else {
       if (outcome.ledger !== undefined) {
-        await this.#store.jobs.writeLedger(workspace, ticket, outcome.ledger);
+        await this.#store.jobs.writeLedger(job.workspace, job.ticket, outcome.ledger);
       }
       // from: awaiting_review (#round, startReview)
-      await (outcome.kind === 'stop' ? this.#store.transition(job, 'needs_human', 'verdict', { code: outcome.code, message: outcome.message }, undefined, { iterationResults: [stored && 'review.json', storedGate && 'gate.json'] }) : this.afterClean(job, outcome.accepted, { iterationResults: [stored && 'review.json', storedGate && 'gate.json'] }));
+      await (outcome.kind === 'stop' ? this.#store.transition(job, 'needs_human', 'verdict', { code: outcome.code, message: outcome.message }, undefined, note) : this.afterClean(job, outcome.accepted, note));
     }
   }
 
@@ -518,27 +515,29 @@ export class ReviewsPart {
     }
     const ended = outcome;
     await this.#sessions.afterSession(job);
-    await this.#locks.locked(() => this.#reviewed(job, running, ended, method, place, limit));
-    return { limit, code: stop };
+    const result_attempt = await this.#locks.locked(() => this.#reviewed(job, running, ended, method, place, limit));
+    return { limit, code: stop, result_attempt };
   }
 
   // The end of a review. A cancelled one leaves no trace. Any other records its attempt's unified result (src/review-results.ts) first. One that hit a usage limit (limit) while
-  // the job still awaits review of the same iteration writes nothing more (the round parks the job). Otherwise review.json (with method, the review method's record) and the event are written; the round applies them.
-  async #reviewed(reviewed: Job, running: RunningReview, outcome: ReviewOutcome, method: RecordedSkills, place: GatePlace, limit?: UsageLimit): Promise<void> {
+  // the job still awaits review of the same iteration writes nothing more (the round parks the job). Otherwise review.json (with method, the review method's record, and the attempt's reference) and the event are written; the round applies them. Returns the reference, undefined when none was recorded.
+  async #reviewed(reviewed: Job, running: RunningReview, outcome: ReviewOutcome, method: RecordedSkills, place: GatePlace, limit?: UsageLimit): Promise<ResultAttemptRef | undefined> {
     const { workspace: name, ticket, iteration } = reviewed;
     const job = await this.#ended(reviewed, running);
-    await recordClaudeReview(this.#store.jobs, job, iteration, outcome, place === 'joint' ? 'joint' : 'only', this.#settings.config);
+    const ref = await recordClaudeReview(this.#store.jobs, job, iteration, outcome, place === 'joint' ? 'joint' : 'only', this.#settings.config);
     if (job === undefined || (limit !== undefined && job.state === 'awaiting_review' && job.iteration === iteration)) {
-      return;
+      return ref;
     }
     const ignored = job.state === 'awaiting_review' && job.iteration === iteration ? {} : { ignored: true as const };
+    const attempt = ref === undefined ? {} : { result_attempt: ref };
     const record: ReviewRecord = outcome.ok
-      ? { reviewer: REVIEWER, ...withoutEmptyReasons(outcome.output), cost_usd: outcome.costUsd, started_at: outcome.startedAt, ended_at: outcome.endedAt, ...method }
-      : { reviewer: REVIEWER, error: outcome.message, ...method };
+      ? { reviewer: REVIEWER, ...withoutEmptyReasons(outcome.output), cost_usd: outcome.costUsd, started_at: outcome.startedAt, ended_at: outcome.endedAt, ...method, ...attempt }
+      : { reviewer: REVIEWER, error: outcome.message, ...method, ...attempt };
     await this.#store.jobs.writeReview(name, ticket, iteration, record);
     await this.#store.jobs.appendEvent(name, ticket, outcome.ok
       ? { ts: now(), iteration, type: 'review', reviewer: REVIEWER, ...(await this.#verdictOf(job, outcome.output)), items: outcome.output.items.length, ...ignored }
       : { ts: now(), iteration, type: 'review_failed', reviewer: REVIEWER, error: outcome.message, ...ignored });
+    return ref;
   }
 
   // The job a reviewer's end belongs to: undefined when its round was cancelled, or the ticket's
@@ -708,21 +707,21 @@ export class ReviewsPart {
     const limit = outcome.ok ? undefined : usageLimit(outcome.message, new Date(), 'codex');
     const ended = redactedGateOutcome(outcome, redactor);
     await this.#sessions.afterSession(job);
-    await this.#locks.locked(() => this.#gated(job, running, ended, method, settings, limit));
-    return { limit, code: ended.ok ? undefined : ended.code };
+    const result_attempt = await this.#locks.locked(() => this.#gated(job, running, ended, method, settings, limit));
+    return { limit, code: ended.ok ? undefined : ended.code, result_attempt };
   }
 
   // The end of a gate run. A cancelled one leaves no trace; any other records its attempt's unified result first. Then its tokens count for the job, and
   // gate.json (with method: the review method's record and skills' names; settings: the model and effort the attempt started with) and the event (naming a skill
   // left out) are written; the round applies them. A run that hit a usage limit (limit) while the job still awaits review of the same iteration is
-  // discarded but for its result: no gate.json, no event, no tokens charged, so a parked rerun never counts to the gate budget.
-  async #gated(gated: Job, running: RunningReview, outcome: GateOutcome, method: RecordedSkills, settings: CodexRunSettings, limit?: UsageLimit): Promise<void> {
+  // discarded but for its result: no gate.json, no event, no tokens charged, so a parked rerun never counts to the gate budget. Returns the attempt's reference (in gate.json too), undefined when none was recorded.
+  async #gated(gated: Job, running: RunningReview, outcome: GateOutcome, method: RecordedSkills, settings: CodexRunSettings, limit?: UsageLimit): Promise<ResultAttemptRef | undefined> {
     const { workspace: name, ticket, iteration } = gated;
     const read = await this.#ended(gated, running);
-    await recordGate(this.#store.jobs, read, iteration, outcome, claudeReviews(gated) ? 'joint' : 'only', settings);
+    const ref = await recordGate(this.#store.jobs, read, iteration, outcome, claudeReviews(gated) ? 'joint' : 'only', settings);
     const current = read !== undefined && read.state === 'awaiting_review' && read.iteration === iteration;
     if (read === undefined || (current && limit !== undefined)) {
-      return;
+      return ref;
     }
     let job = read;
     const used = outcome.tokens.input + outcome.tokens.output;
@@ -731,15 +730,16 @@ export class ReviewsPart {
       await this.#store.jobs.write(job);
     }
     const ignored = current ? {} : { ignored: true as const };
-    const times = { started_at: outcome.startedAt, ended_at: outcome.endedAt };
+    const run = { started_at: outcome.startedAt, ended_at: outcome.endedAt, ...(ref === undefined ? {} : { result_attempt: ref }) };
     const record: GateRecord = outcome.ok
-      ? { reviewer: GATE_REVIEWER, ...withoutEmptyReasons(outcome.output), ...settings, tokens: outcome.tokens, ...times, ...method }
-      : { reviewer: GATE_REVIEWER, error: outcome.message, ...settings, tokens: outcome.tokens, ...times, ...method };
+      ? { reviewer: GATE_REVIEWER, ...withoutEmptyReasons(outcome.output), ...settings, tokens: outcome.tokens, ...run, ...method }
+      : { reviewer: GATE_REVIEWER, error: outcome.message, ...settings, tokens: outcome.tokens, ...run, ...method };
     await this.#store.jobs.writeGate(name, ticket, iteration, record);
     const omitted = method.skills_omitted !== undefined && method.skills_omitted.length > 0 ? { skills_omitted: method.skills_omitted } : {};
     await this.#store.jobs.appendEvent(name, ticket, outcome.ok
       ? { ts: now(), iteration, type: 'review', reviewer: GATE_REVIEWER, ...(await this.#verdictOf(job, outcome.output)), items: outcome.output.items.length, ...ignored, ...omitted }
       : { ts: now(), iteration, type: 'review_failed', reviewer: GATE_REVIEWER, error: outcome.message, ...ignored });
+    return ref;
   }
 
   // After the deciding clean verdict: the simplification pass when it is due, else MR

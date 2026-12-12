@@ -11,7 +11,7 @@ import type { Job, JobStore } from '../jobs.js';
 import { LAST_REVIEWER, type LastReviewOutput } from '../last-review.js';
 import { SIMPLIFIER } from '../ledger.js';
 import { REVIEWER, type ReviewOutcome, type StructuredOutcome } from '../review.js';
-import { recordResult, type ResultSite } from '../review-result-store.js';
+import { recordPublishedResult, recordResult, type ResultAttemptRef, type ResultSite } from '../review-result-store.js';
 import { lastReviewResult, metricsOf, type ResultRole, simplifyResult, verdictResult } from '../review-results.js';
 import type { SimplifyOutput, Suggestion } from '../simplify.js';
 
@@ -23,23 +23,24 @@ const classicFile = (jobs: JobStore, job: Job, iteration: number, name: string):
 
 // A Claude review's attempt of the iteration; job: the job its end belongs to (#ended), undefined
 // when it was cancelled or the ticket's job is another one: then nothing is recorded. role: joint in
-// a joint round with the gate, else only.
-export async function recordClaudeReview(jobs: JobStore, job: Job | undefined, iteration: number, outcome: ReviewOutcome, role: ResultRole, settings: ClaudeSettings): Promise<void> {
+// a joint round with the gate, else only. Returns the attempt's reference (recordPublishedResult),
+// undefined when nothing was recorded.
+export async function recordClaudeReview(jobs: JobStore, job: Job | undefined, iteration: number, outcome: ReviewOutcome, role: ResultRole, settings: ClaudeSettings): Promise<ResultAttemptRef | undefined> {
   if (job === undefined) {
-    return;
+    return undefined;
   }
-  await recordResult(siteOf(jobs, job), 'claude_review', classicFile(jobs, job, iteration, 'review.json'), outcome.startedAt, (scrub, attempt) => verdictResult('claude_review', iteration, outcome.ok ? outcome.output : undefined, REVIEWER, metricsOf({
+  return recordPublishedResult(jobs, job, 'claude_review', iteration, outcome.startedAt, (scrub, attempt) => verdictResult('claude_review', iteration, outcome.ok ? outcome.output : undefined, REVIEWER, metricsOf({
     startedAt: outcome.startedAt, endedAt: outcome.endedAt, costUsd: outcome.ok ? outcome.costUsd : null, model: settings.reviewModel, reported: outcome.model, effort: settings.reviewEffort, role,
   }, scrub), scrub, attempt));
 }
 
 // A gate run of the iteration, as recordClaudeReview; its tokens, and the model and effort its
 // settings read as it started (codexRunSettings).
-export async function recordGate(jobs: JobStore, job: Job | undefined, iteration: number, outcome: GateOutcome, role: ResultRole, settings: CodexRunSettings): Promise<void> {
+export async function recordGate(jobs: JobStore, job: Job | undefined, iteration: number, outcome: GateOutcome, role: ResultRole, settings: CodexRunSettings): Promise<ResultAttemptRef | undefined> {
   if (job === undefined) {
-    return;
+    return undefined;
   }
-  await recordResult(siteOf(jobs, job), 'codex_gate', classicFile(jobs, job, iteration, 'gate.json'), outcome.startedAt, (scrub, attempt) => verdictResult('codex_gate', iteration, outcome.ok ? outcome.output : undefined, GATE_REVIEWER, metricsOf({
+  return recordPublishedResult(jobs, job, 'codex_gate', iteration, outcome.startedAt, (scrub, attempt) => verdictResult('codex_gate', iteration, outcome.ok ? outcome.output : undefined, GATE_REVIEWER, metricsOf({
     startedAt: outcome.startedAt, endedAt: outcome.endedAt, tokens: outcome.tokens, model: settings.model, effort: settings.reasoning_effort, role,
   }, scrub), scrub, attempt));
 }

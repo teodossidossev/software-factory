@@ -23,6 +23,7 @@ const PAGE_OPEN: Readonly<Record<string, () => void>> = {
   worklog: () => openWorklog(),
   stats: () => openStats(),
   goals: () => openGoals(),
+  workflow: () => openWorkflow(),
   'merge-requests': () => openMergeRequests(),
   archived: () => openArchived(),
   workspaces: () => openWorkspaces(),
@@ -165,6 +166,7 @@ function initHeader(): void {
   byId('waits').addEventListener('click', showYourTurn);
   byId('open-merge-requests').addEventListener('click', openMergeRequests);
   byId('open-skills').addEventListener('click', openSkills);
+  byId('open-workflow').addEventListener('click', openWorkflow);
   // The Worklog tab, shown with its count of open days while the worklog is on (worklog.js).
   byId('open-worklog').addEventListener('click', openWorklog);
   byId('open-home').addEventListener('click', openHome);

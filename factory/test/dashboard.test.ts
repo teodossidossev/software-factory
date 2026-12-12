@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHmac } from 'node:crypto';
-import { appendFile, chmod, mkdir, readdir, readFile, readlink, rm, stat, writeFile } from 'node:fs/promises';
+import { appendFile, chmod, mkdir, readdir, readFile, readlink, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { mock, test } from 'node:test';
 import {
@@ -19,6 +19,7 @@ import { FactoryError } from '../src/errors.js';
 import { explanationPath } from '../src/explain.js';
 import { answerQuestion, askQuestion, readCoordinator, setLink, setStatus } from '../src/coordinator.js';
 import { coordinatorView } from '../src/dashboard-reads.js';
+import { NOT_SHOWN } from '../src/dashboard-workflow.js';
 import { markerPath } from '../src/update.js';
 import { type EventRecord, type Job, JobStore } from '../src/jobs.js';
 import { buildPatch, fileChanges } from '../src/patch.js';
@@ -103,8 +104,9 @@ test('dashboard: token, static files with the security headers, 404 and 405 with
     // the words of the stops, stop-words.js, right before header.js; SF-333: the Worklog page,
     // worklog.js and its day editor worklog-day.js, right after reports.js; SF-359: the job page's
     // Review results section, review-results.js, right after last-review.js; SF-363: the Goals
-    // page, goals.js, right after reports.js).
-    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'pin-selector.js', 'job-screens.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'board.js', 'coordinator.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'goals.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'skills.js', 'health.js', 'pins.js', 'main.js']);
+    // page, goals.js, right after reports.js; SF-403: the Workflow page, workflow-graph.js and
+    // workflow-view.js, right after goals.js).
+    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'pin-selector.js', 'job-screens.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'board.js', 'coordinator.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'goals.js', 'workflow-graph.js', 'workflow-view.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'skills.js', 'health.js', 'pins.js', 'main.js']);
     // SF-136: every script of DASHBOARD_SCRIPTS is served as JavaScript, each with its own text (its
     // header names it); SF-137: none is longer than 2,500 lines.
     for (const file of DASHBOARD_SCRIPTS) {
@@ -557,6 +559,197 @@ test('dashboard (SF-363): GET api/goals with no query or one workspace, with the
     assert.deepEqual([bare.status, bare.body], [404, '']);
     const post = await act(base, 'api/goals', {});
     assert.deepEqual([post.status, post.headers.allow], [405, 'GET']);
+  });
+});
+
+// The Workflow page's read uses the registry and the overlays of process.env's SF_CONFIG_DIR: a
+// temp one for work, restored after.
+async function withConfigDir(config: string, work: (dir: string) => Promise<void>): Promise<void> {
+  const saved = process.env.SF_CONFIG_DIR;
+  const dir = join(temp, config);
+  await mkdir(dir, { recursive: true });
+  process.env.SF_CONFIG_DIR = dir;
+  try {
+    await work(dir);
+  } finally {
+    if (saved === undefined) {
+      delete process.env.SF_CONFIG_DIR;
+    } else {
+      process.env.SF_CONFIG_DIR = saved;
+    }
+  }
+}
+
+// The values a workflow holds that the page must never get: a shell body, a credential mapping, an
+// action's settings, a comment of the source, and a value and a key an invalid overlay supplies.
+const WORKFLOW_SECRETS = ['SENTINEL_LOCK', 'SENTINEL_MODEL', 'C:/','SENTINEL_SHELL', 'SENTINEL_CRED_VAR', 'SENTINEL_CRED_SOURCE', 'SENTINEL_SETTING', 'SENTINEL_COMMENT', 'SENTINEL_VALUE', 'sentinel_key', 'The classic flow as data', 'SF_MODEL', 'SF_REVIEW_EFFORT'];
+const WEB_OVERLAY = [
+  '# SENTINEL_COMMENT: a comment of the source',
+  'schema_version: 1',
+  'extends: classic',
+  'bindings:',
+  '  commands:',
+  '    lint:',
+  '      shell: echo SENTINEL_SHELL',
+  '      credentials:',
+  '        SENTINEL_CRED_VAR: {env: SENTINEL_CRED_SOURCE}',
+  '  actions:',
+  '    tidy: {executor: claude, handler: implement, settings: {model: SENTINEL_SETTING}}',
+  '    plain: {executor: claude, handler: implement}',
+  'steps:',
+  '  e2e:',
+  '    lock: /srv/SENTINEL_LOCK/e2e.lock',
+  '  mr_text:',
+  '    model: C:/private/SENTINEL_MODEL/model',
+  '  fix:',
+  '    model: anthropic/claude-opus-4.5',
+  '  simplify:',
+  '    enabled: false',
+  '  last_review:',
+  '    model: opus',
+  '    when: {not: {fact: fix_due, equals: true}}',
+  '  tests:',
+  '    lock: e2e',
+  '    ports: [9000]',
+  'insert_after:',
+  '  - after: commit',
+  '    step: {id: lint, executor: command, action: tests, command: lint, lock: null, ports: []}',
+  '  - after: lint',
+  '    step: {id: note, executor: claude, action: plain, model: null}',
+  '',
+].join('\n');
+
+test('dashboard (SF-403): GET api/workflows: the registered workspaces sorted and the first one\'s workflow, or the named one\'s; with the token or the cookie only; any other key, a repeated key, a bad or unregistered name or a longer path is an empty 404; POST is 405', async () => {
+  await withConfigDir('dash-workflows-config', async (config) => {
+    await saveRegistry({ workspaces: { web: { read_checkout: join(temp, 'web-repo') }, app: { read_checkout: join(temp, 'app-repo') }, bad: { read_checkout: join(temp, 'bad-repo') } } }, config);
+    await mkdir(join(config, 'workflows'));
+    await writeFile(join(config, 'workflows', 'web.yaml'), WEB_OVERLAY);
+    await writeFile(join(config, 'workflows', 'bad.yaml'), 'schema_version: 1\nextends: classic\nsteps:\n  implement:\n    escalate: SENTINEL_VALUE\n    sentinel_key: 1\n');
+    await withDashboard('dash-workflows', fakeActions(), async (dashboard) => {
+      const base = dashboard.url;
+      const first = await fetchRaw(new URL('api/workflows', base));
+      assert.deepEqual([first.status, first.headers['content-type']], [200, 'application/json; charset=utf-8']);
+      const classic = JSON.parse(first.body);
+      // The classic fallback: app has no overlay.
+      assert.deepEqual([classic.workspaces, classic.selection.workspace, classic.selection.state, classic.selection.template_id, classic.selection.schema_version, classic.selection.overlay], [['app', 'bad', 'web'], 'app', 'ok', 'classic', 1, false]);
+      assert.deepEqual(classic.selection.nodes.map((node: { id: string; parent: string | null }) => `${node.parent ?? '-'}>${node.id}`), [
+        '->job', 'job>implement', 'job>fix', 'job>review_round', 'review_round>claude_review', 'review_round>codex_gate', 'job>review_stop', 'job>clean', 'job>simplify', 'job>delivery',
+        'delivery>mr_prep', 'mr_prep>tests', 'mr_prep>e2e', 'mr_prep>mr_text', 'delivery>last_review', 'delivery>evidence', 'job>commit', 'job>handover',
+      ]);
+      assert.deepEqual(classic.selection.transitions.map((edge: { id: string; from: string; status: string; to: string; cap: unknown; direction: string }) => [edge.id, edge.from, edge.status, edge.to, edge.cap, edge.direction]), [
+        ['review_fix', 'review_round', 'findings', 'fix', { setting: 'SF_MAX_ITERATIONS' }, 'backward'], ['simplify_failed', 'simplify', 'fail', 'delivery', null, 'forward'],
+        ['tests_fix', 'tests', 'fail', 'fix', 2, 'backward'], ['e2e_fix', 'e2e', 'fail', 'fix', 2, 'backward'],
+      ]);
+      assert.deepEqual([classic.selection.limits.iterations, classic.selection.limits.stalled_gate_rounds, classic.selection.limits.gate_token_budget], [null, 5, { tokens_per_block: 5_000_000, changed_lines_per_block: 2000 }]);
+      const joinOf = (id: string) => classic.selection.nodes.find((node: { id: string }) => node.id === id).join;
+      assert.deepEqual([joinOf('job'), joinOf('review_round'), joinOf('delivery'), joinOf('mr_prep')], [null, 'all_pass', null, 'all_pass']);
+      const fix = classic.selection.nodes.find((node: { id: string }) => node.id === 'fix');
+      assert.deepEqual([fix.executor_kind, fix.model, fix.when, fix.session, fix.enabled], ['agent', null, 'fix_due = true', { resume: 'implement' }, true]);
+      // Where model and effort come from: implement's action binds a model setting and no effort;
+      // claude_review's binds both; a command step declares neither.
+      const sources = (id: string) => { const node = classic.selection.nodes.find((entry: { id: string }) => entry.id === id); return [node.model_from, node.effort_from]; };
+      assert.deepEqual([sources('implement'), sources('claude_review'), sources('tests')], [['setting', 'undeclared'], ['setting', 'setting'], ['undeclared', 'undeclared']]);
+      // Every step's lines in the YAML start at its id and hold its fields.
+      const yaml = classic.selection.yaml.split('\n');
+      for (const node of classic.selection.nodes.filter((entry: { type: string }) => entry.type === 'step')) {
+        const range = classic.selection.lines[node.id];
+        assert.match(yaml[range.start - 1], new RegExp(`id: ${node.id}$`), node.id);
+        assert.ok(range.end >= range.start + 2, node.id);
+        assert.ok(yaml.slice(range.start - 1, range.end).some((line: string) => line.includes(`action: ${node.action}`)), node.id);
+      }
+      assert.deepEqual(yaml.slice(classic.selection.lines.tests.start - 1, classic.selection.lines.tests.end).map((line: string) => line.trim()), [
+        '- id: tests', 'executor: command', 'action: tests', 'timeout_ms: null', 'floor: tests', 'command: tests', 'lock: null', 'ports: []',
+      ]);
+
+      // web: its overlay merged, the disabled optional step kept and marked, the inserted step and
+      // the patched fields; nothing of the shell body, the credentials, the settings or the source.
+      const webReply = await fetchRaw(new URL('api/workflows?workspace=web', base));
+      const web = JSON.parse(webReply.body);
+      assert.deepEqual([web.workspaces, web.selection.workspace, web.selection.overlay], [['app', 'bad', 'web'], 'web', true]);
+      const step = (id: string) => web.selection.nodes.find((node: { id: string }) => node.id === id);
+      assert.deepEqual([step('simplify').enabled, step('simplify').optional], [false, true]);
+      assert.deepEqual([step('last_review').model, step('last_review').when], ['opus', 'not (fix_due = true)']);
+      assert.deepEqual([step('tests').lock, step('tests').ports, step('tests').command], ['e2e', [9000], 'tests']);
+      assert.deepEqual([step('lint').parent, step('lint').command, step('lint').executor_kind], ['job', 'lint', 'command']);
+      assert.deepEqual(web.selection.nodes.map((node: { id: string }) => node.id).slice(-4), ['commit', 'lint', 'note', 'handover']);
+      // A literal model is the step's; a declared null without the action's setting is the executor's default.
+      assert.deepEqual([step('last_review').model_from, step('note').model, step('note').model_from, step('note').effort_from], ['step', null, 'default', 'undeclared']);
+      const webYaml: string[] = web.selection.yaml.split('\n');
+      // A lock that is a path reaches neither the JSON nor the YAML; a plain lock name does.
+      assert.equal(step('e2e').lock, NOT_SHOWN);
+      assert.ok(webYaml.slice(web.selection.lines.e2e.start - 1, web.selection.lines.e2e.end).some((line) => line.includes('lock:') && line.includes(NOT_SHOWN)));
+      assert.ok(webYaml.slice(web.selection.lines.tests.start - 1, web.selection.lines.tests.end).some((line) => line.trim() === 'lock: e2e'));
+      // A model that may be a path (a drive letter, more than one "/") neither; a model ID does.
+      assert.deepEqual([step('mr_text').model, step('mr_text').model_from, step('fix').model, step('last_review').model], [NOT_SHOWN, 'step', 'anthropic/claude-opus-4.5', 'opus']);
+      assert.ok(webYaml.slice(web.selection.lines.mr_text.start - 1, web.selection.lines.mr_text.end).some((line) => line.includes('model:') && line.includes(NOT_SHOWN)));
+      assert.ok(webYaml.slice(web.selection.lines.fix.start - 1, web.selection.lines.fix.end).some((line) => line.trim() === 'model: anthropic/claude-opus-4.5'));
+      assert.deepEqual(webYaml.slice(web.selection.lines.simplify.start - 1, web.selection.lines.simplify.end).map((line) => line.trim()).filter((line) => line.startsWith('enabled') || line.startsWith('optional')), ['optional: true', 'enabled: false']);
+      assert.ok(webYaml.includes('  commands:') && webYaml.includes('    - lint'), 'the command bindings by name');
+      for (const secret of [...WORKFLOW_SECRETS, temp, config]) {
+        assert.ok(!webReply.body.includes(secret), secret);
+        assert.ok(!first.body.includes(secret), secret);
+      }
+      // Isolation: web's overlay never reaches app's workflow.
+      assert.ok(!first.body.includes('"lint"') && !classic.selection.yaml.includes('lint'));
+
+      // An invalid overlay: a fixed diagnostic, the picker's names still there.
+      const badReply = await fetchRaw(new URL('api/workflows?workspace=bad', base));
+      const bad = JSON.parse(badReply.body);
+      assert.deepEqual(bad, {
+        workspaces: ['app', 'bad', 'web'],
+        selection: { workspace: 'bad', state: 'invalid', diagnostic: { message: 'The workflow does not pass its checks. Run sf workflow validate with the workspace for the details.', file: 'workflows/bad.yaml', line: 5, column: 5, problems: 2 } },
+      });
+      for (const secret of [...WORKFLOW_SECRETS, temp, 'Expected boolean', 'Unknown field', 'escalate']) {
+        assert.ok(!badReply.body.includes(secret), secret);
+      }
+
+      // A change to an overlay is read again: app now extends classic with one patch.
+      await writeFile(join(config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\nsteps:\n  handover:\n    enabled: false\n');
+      const changed = JSON.parse((await fetchRaw(new URL('api/workflows?workspace=app', base))).body);
+      assert.deepEqual([changed.selection.overlay, changed.selection.nodes.at(-1).id, changed.selection.nodes.at(-1).enabled], [true, 'handover', false]);
+
+      for (const path of ['api/workflows?x=1', 'api/workflows?workspace=app&workspace=web', 'api/workflows?workspace=app&x=1', 'api/workflows?workspace=../x', 'api/workflows?workspace=', 'api/workflows?workspace=App',
+        'api/workflows?workspace=nope', 'api/workflows/x', 'api/workflows/app', 'api/workflows/x?workspace=app']) {
+        const reply = await fetchRaw(new URL(path, base));
+        assert.deepEqual([reply.status, reply.body], [404, ''], path);
+      }
+      // Without the token in the path nothing is answered; with the cookie of a token visit it is.
+      const token = base.pathname.split('/')[2]!;
+      const bare = await fetchRaw(new URL('/api/workflows', base));
+      assert.deepEqual([bare.status, bare.body], [404, '']);
+      const cookie = await fetchRaw(new URL('/api/workflows?workspace=web', base), { headers: { cookie: `sf_dashboard_${base.port}=${cookieValue(token, 'local')}` } });
+      assert.deepEqual([cookie.status, JSON.parse(cookie.body).selection.workspace], [200, 'web']);
+      const wrongCookie = await fetchRaw(new URL('/api/workflows', base), { headers: { cookie: `sf_dashboard_${base.port}=${cookieValue(token, 'remote')}` } });
+      assert.deepEqual([wrongCookie.status, wrongCookie.body], [404, '']);
+      const post = await act(base, 'api/workflows', {});
+      assert.deepEqual([post.status, post.headers.allow], [405, 'GET']);
+    });
+  });
+});
+
+test('dashboard (SF-403): GET api/workflows with an empty registry has no selection; a workflow folder that is a symbolic link is a fixed diagnostic without the path', async () => {
+  await withConfigDir('dash-workflows-empty', async () => {
+    await withDashboard('dash-workflows-empty-state', fakeActions(), async (dashboard) => {
+      const reply = await fetchRaw(new URL('api/workflows', dashboard.url));
+      assert.deepEqual([reply.status, JSON.parse(reply.body)], [200, { workspaces: [], selection: null }]);
+      assert.deepEqual((await fetchRaw(new URL('api/workflows?workspace=app', dashboard.url))).status, 404);
+    });
+  });
+  await withConfigDir('dash-workflows-link', async (config) => {
+    await saveRegistry({ workspaces: { app: { read_checkout: join(temp, 'app-repo') } } }, config);
+    const real = join(temp, 'dash-workflows-real');
+    await mkdir(real, { recursive: true });
+    await writeFile(join(real, 'app.yaml'), WEB_OVERLAY);
+    await symlink(real, join(config, 'workflows'));
+    await withDashboard('dash-workflows-link-state', fakeActions(), async (dashboard) => {
+      const reply = await fetchRaw(new URL('api/workflows', dashboard.url));
+      assert.deepEqual(JSON.parse(reply.body).selection, {
+        workspace: 'app', state: 'invalid', diagnostic: { message: 'The workflow does not pass its checks. Run sf workflow validate with the workspace for the details.', file: 'workflows/app.yaml', line: null, column: null, problems: 1 },
+      });
+      for (const secret of [...WORKFLOW_SECRETS, temp, 'symbolic link']) {
+        assert.ok(!reply.body.includes(secret), secret);
+      }
+    });
   });
 });
 

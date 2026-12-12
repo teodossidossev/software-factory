@@ -11,16 +11,16 @@ import { envFilePath, handoffOffNotice } from '../config.js';
 import { FactoryError } from '../errors.js';
 import { type Forge, type ForgeKind, forgeFor } from '../forge.js';
 import { runGit } from '../git.js';
-import { checkTerms, commitsToCheck, GUARD_MAX_FIXES, GUARD_MAX_MR_TURNS, guardFixContent, guardFixCount, guardMessage, type GuardHit, type GuardTerm, maskedMrTextFailure, maskedMrTextProblem, maskTerms, MAX_GUARD_MESSAGE, redactAdded, scanBranch, scanChange, scanCommits, scanMrText, worktreeTree } from '../guard.js';
+import { checkTerms, commitsToCheck, GUARD_MAX_FIXES, guardFixContent, guardFixCount, guardMessage, type GuardHit, type GuardTerm, maskedMrTextProblem, maskTerms, MAX_GUARD_MESSAGE, scanBranch, scanChange, scanCommits, scanMrText, worktreeTree } from '../guard.js';
 import { checkBranchFree, isAncestor, savedRef, settleAfterPush, subjectOf } from '../handoff.js';
 import { handoffSensitive, partHandoffSensitive } from '../handoff-sensitive.js';
 import { claudeReviews, type FileChange, type Handover, type Job, type JobMr, type JobState, now } from '../jobs.js';
 import { checkContinuesOpen, pushedBranch, targetBranch } from '../continues.js';
-import { abortRebase, branchesOnOrigin, commitAndRebase, commitMessage, continueRebase, gitFailure, isUnreviewedReport, MAX_UNREVIEWED_PATHS, mergeRequestLink, messageText, mrMessage, mrProblems, mrTextProblem, originUrl, parseOrigin, PROTECTED_BRANCHES, pushBranch, readMrText, rebaseOnto, refuseGuardedLfs, rebaseInProgress, resolveTarget, rewriteMessage, sameMessage, unmergedPaths, unreviewedAgainMessage, unreviewedNote, validBranchName, withChecks, worktreesOn } from '../mr.js';
+import { abortRebase, branchesOnOrigin, commitMessage, continueRebase, gitFailure, MAX_UNREVIEWED_PATHS, mergeRequestLink, messageText, mrMessage, mrProblems, mrTextProblem, originUrl, parseOrigin, PROTECTED_BRANCHES, pushBranch, rebaseOnto, refuseGuardedLfs, rebaseInProgress, resolveTarget, rewriteMessage, sameMessage, unmergedPaths, unreviewedAgainMessage, unreviewedNote, validBranchName, worktreesOn } from '../mr.js';
 import { MergeChecks } from '../merge-check.js';
 import { mrNotes } from '../mr-notes.js';
 import { buildPatch, notificationLine, type Patch } from '../patch.js';
-import { conflictPrompt, mrPrompt } from '../prompts.js';
+import { conflictPrompt } from '../prompts.js';
 import { COMMIT_TYPES, DENIED_TOOLS, MANUAL_CLAIM, MAX_HEADER_CHARS, MR_REQUIRED_HEADINGS } from '../rules.js';
 import { configDir, type Workspace } from '../registry.js';
 import { ticketMerged } from '../setup.js';
@@ -29,8 +29,8 @@ import { endSession, type IdleOutcome, type ImplementerSession } from '../sessio
 import { withoutDropped } from '../stops.js';
 import { implementerQuestion, recordQuestion } from '../question-stop.js';
 import { readTask } from '../task-file.js';
-import { checksLine, TEST_CODES } from '../test-command.js';
-import { E2E_CODES, e2eChecksLine, type E2eRecord } from '../e2e-command.js';
+import { TEST_CODES } from '../test-command.js';
+import { E2E_CODES } from '../e2e-command.js';
 import { withoutQuickFix } from '../quick-fix.js';
 import { removeWorktree } from '../worktree.js';
 import type { RunnerRequest } from '../runner.js';
@@ -45,6 +45,8 @@ import { exists, type FixOptions, type Live } from './shared.js';
 import { TestStep } from './test-step.js';
 import { E2eStep } from './e2e-step.js';
 import { continueCommandChecks } from './workflow-command-adapters.js';
+import { commitEffect, type DeliveryAttempt, openAttempt, type PushDelivery, pushOutcome, settleDelivery } from './delivery-effects.js';
+import { editedText, HUMAN_STOP, MrTextStep, type MrTurn } from './mr-text-step.js';
 
 // The Merge request screen: the needs_human codes of a push that failed or was refused,
 // in which the MR text stays editable (the prepared commit and its worktree are kept until the push).
@@ -70,11 +72,6 @@ function isGuardError(error: unknown): error is FactoryError {
   return error instanceof FactoryError && GUARD_ERRORS.includes(error.code);
 }
 
-// Whether the MR text is the user's: mr-factory.md exists and its message is not mr.md's.
-function editedText(factory: string | undefined, text: string | undefined): boolean {
-  return factory !== undefined && text !== undefined && !sameMessage(mrMessage(factory), mrMessage(text));
-}
-
 // "10:05" of a timestamp, in the local time of sf serve.
 function hhmm(ts: string): string {
   const date = new Date(ts);
@@ -90,14 +87,6 @@ async function samePath(a: string, b: string | null): Promise<boolean> {
   return (await real(a)) === (await real(b));
 }
 
-// What the MR text turn of a preparation is given (prepareMr).
-interface MrTurn {
-  targetRef: string;
-  targetCommit: string;
-  attempt: number;
-  previousError: string | undefined;
-}
-
 // What MrPart calls of the other parts, by just those methods.
 export interface MrControl {
   request(workspaceName: string, ticket: string, request: Exclude<RunnerRequest, { kind: 'turn' }>): Promise<unknown>;
@@ -105,7 +94,7 @@ export interface MrControl {
 
 export interface MrHandover {
   checkHandedOverJob(job: Job, command: string): Handover;
-  handOver(job: Job, workspace: Workspace, content: MrContent): Promise<{ ok: true; job: Job } | { ok: false; job: Job; error: { code: string; message: string } }>;
+  handOver(job: Job, workspace: Workspace, content: MrContent, attempt?: DeliveryAttempt): Promise<{ ok: true; job: Job } | { ok: false; job: Job; error: { code: string; message: string } }>;
   handoverNote(job: Job, note: string): Promise<void>;
   leaveCheckout(job: Job, workspace: Workspace, pushed: boolean): Promise<Job>;
   takenBack(job: Job, workspace: Workspace, command: string): Promise<Job>;
@@ -156,6 +145,8 @@ export class MrPart {
   // MR preparation's test step (src/execution/test-step.ts) and e2e step (src/execution/e2e-step.ts).
   readonly #tests: TestStep;
   readonly #e2e: E2eStep;
+  // MR preparation's MR text step (src/execution/mr-text-step.ts): its turn, its draft, its attempts.
+  readonly #mrText: MrTextStep;
 
   constructor(store: JobStorePort, locks: LockPort, sessions: LivePort, runner: RunnerPort, notice: NoticePort, settings: SettingsPort, stop: StopPort, peers: MrPeers) {
     this.#store = store;
@@ -169,6 +160,7 @@ export class MrPart {
     this.#hostReads = new MrHostReads({ store, locks, settings, forge: (job) => this.#forge(job), event: (job, action) => this.#mrEvent(job, action) });
     this.#tests = new TestStep({ store, locks, sessions, runner, settings, stop, fix: (current, content, options, note) => this.#peers.turns.fix(current, content, options, note) });
     this.#e2e = new E2eStep({ store, locks, sessions, runner, settings, stop, fix: (current, content, options, note) => this.#peers.turns.fix(current, content, options, note) });
+    this.#mrText = new MrTextStep({ store, sessions, settings, session: (job, workspace) => this.#peers.turns.session(job, workspace) });
   }
 
   // The end of a turn of MR preparation (mark_clean). After the MR text turn: validate the text,
@@ -190,18 +182,22 @@ export class MrPart {
         await this.conflictIdle(job, live, outcome);
         return;
       }
+      // Each stop before the draft's validation settles its send first.
       if (!outcome.ok) {
+        await this.#mrText.settle(job, { status: 'fail', reason: 'provider failed' });
         await needsHuman(outcome.code, outcome.message);
         return;
       }
       const question = await implementerQuestion(this.#store.jobs, job, cwd);
       if (question !== undefined) {
+        await this.#mrText.settle(job, HUMAN_STOP);
         await recordQuestion(this.#store.jobs, await needsHuman(question.code, question.message));
         return;
       }
       // No commit without a successful last review where the workspace (as #ready reads it) has one, but after a move's conflict turn.
       const unreviewed = await lastReviewStop(this.#store.jobs, job, (used.lastReviewSkill = (await this.#settings.resolve(job.workspace).catch(() => live.workspace)).lastReviewSkill));
       if (unreviewed !== undefined) {
+        await this.#mrText.settle(job, HUMAN_STOP);
         await needsHuman('last_review_failed', unreviewed);
         return;
       }
@@ -211,63 +207,33 @@ export class MrPart {
         ({ terms, guarded: used.guard } = await this.#guardTerms(live.workspace));
       } catch (error) {
         if (isGuardError(error)) {
+          await this.#mrText.settle(job, { status: 'needs_human', reason: 'guard refused' });
           await needsHuman(error.code, error.message);
           return;
         }
         throw error;
       }
       const product = (used.product = (await this.#settings.resolve(job.workspace).catch(() => live.workspace)).product) === true; // as the registry holds it now
-      const written = await readMrText(cwd, job.ticket, product);
-      if (!written.ok) {
-        await needsHuman(written.code, await maskedMrTextFailure(cwd, job.ticket, written, terms, product));
+      // The draft, settled: invalid, sent back to the turn for new text, refused by the guard, or the text to commit.
+      const draft = await this.#mrText.validate(job, live, terms, product);
+      if (draft.kind === 'rewrite') {
         return;
       }
-      // The runs of the workspace's test command, then of its e2e command, on this iteration, each
-      // whose record exists, as ### Checks of ## Testing.
-      const tests = await this.#store.jobs.readTests(job.workspace, job.ticket, job.iteration);
-      const e2e = await this.#store.jobs.readTests<E2eRecord>(job.workspace, job.ticket, job.iteration, 'e2e');
-      const checks = [...(tests === undefined ? [] : [{ line: checksLine(tests), kind: 'tests' as const }]), ...(e2e === undefined ? [] : [{ line: e2eChecksLine(e2e), kind: 'e2e' as const }])];
-      const checked = (text: string): string => (checks.length === 0 ? text : withChecks(text, checks.map((check) => check.line), job.iteration, checks.map((check) => check.kind)));
-      const composed = checked(written.text);
-      // The guard: the lines the factory added lose every term; the Implementer's own lines are its to reword.
-      const factoryText = redactAdded(composed, written.text, terms);
-      // The user's own MR text, saved on the Merge request screen, stays the MR text: the commit is made with it,
-      // unless it fails the rules; then with the factory's new text, and the screen shows the problem (approve
-      // refuses until it is saved valid or reset). It gets the factory's ### Checks too, cleaned by the guard.
-      const saved = await this.#userMrText(job);
-      const userText = saved === undefined ? undefined : redactAdded(checked(saved), saved, terms);
-      const usersOwn = userText !== undefined && mrTextProblem(job.ticket, userText) === undefined;
-      const mrText = { text: usersOwn ? userText : factoryText };
-      // The factory's text is checked before it is committed; the user's own is checked at the push.
-      if (!usersOwn) {
-        const hits = scanMrText(factoryText, terms);
-        if (hits.length > 0) {
-          const turns = live.mr?.guardTurns ?? 0;
-          if (turns < GUARD_MAX_MR_TURNS) {
-            const targetRef = live.mr?.targetRef ?? job.base;
-            live.mr = { ...live.mr, targetRef, guardTurns: turns + 1 };
-            current = { ...job, mr_attempts: job.mr_attempts + 1 };
-            await this.#store.jobs.write(current);
-            live.session.send(mrPrompt({
-              ticket: job.ticket, branch: job.branch, targetRef, targetCommit: job.target_commit!, attempt: current.mr_attempts,
-              previousError: `The guard found text that must not be published in this repository in your MR text: ${guardMessage(hits, terms)}. Write the MR text again without it.`,
-              handbook: this.#settings.handbook,
-            }), DENIED_TOOLS);
-            return;
-          }
-          await needsHuman('guard_hit', `The guard found text that must not be published in this repository in the MR text, after ${turns + 1} MR text turns: ${guardMessage(hits, terms)}. Tell the Implementer how to word it (sf say; its iteration is reviewed again), or run sf retry for new MR text turns.`.slice(0, MAX_GUARD_MESSAGE));
-          return;
-        }
+      if (draft.kind !== 'valid') {
+        await needsHuman(draft.kind === 'invalid' ? draft.code : 'guard_hit', draft.message);
+        return;
       }
+      const { factoryText, userText, saved, usersOwn } = draft;
+      const mrText = { text: draft.text };
       const targetCommit = job.target_commit!;
       const reviewedTree = (await this.#store.jobs.readMeta(job.workspace, job.ticket, job.iteration)).commit_tree;
-      const prepared = await this.#locks.gitLocked(job.workspace, () => commitAndRebase(cwd, { baseCommit: job.base_commit!, targetCommit, mrText: mrText.text, onlyOwn: job.builds_on !== null, reviewedTree }));
+      const prepared = await commitEffect(this.#store.jobs, this.#locks, job, cwd, { baseCommit: job.base_commit!, targetCommit, mrText: mrText.text, onlyOwn: job.builds_on !== null, reviewedTree });
       if (prepared.kind === 'failed') {
         await needsHuman(prepared.failure.code, prepared.failure.message);
         return;
       }
       if (prepared.kind === 'unreviewed') {
-        await this.#unreviewed(job, live, outcome, prepared.paths);
+        await this.#unreviewed(job, live, outcome, prepared.paths, prepared.repeated);
         return;
       }
       if (userText !== undefined) {
@@ -294,16 +260,16 @@ export class MrPart {
       await this.#ready(job, live.cwd, live.workspace, mrText.text);
     } catch (error) {
       console.error(error);
+      // A send not settled yet stops for the user with the job.
+      await this.#mrText.settle(job, HUMAN_STOP).catch((settleError: unknown) => console.error(settleError));
       await needsHuman('mr_failed', `MR preparation failed inside the factory: ${(error as Error).message}`.slice(0, 1000));
     }
   }
 
-  // The MR text the user saved: mr.md when mr-factory.md exists and differs from it;
-  // undefined when the text was never edited or is the factory's again.
-  async #userMrText(job: Job): Promise<string | undefined> {
-    const factory = await this.#store.jobs.readMrFactoryText(job.workspace, job.ticket);
-    const text = await this.#store.jobs.readMrText(job.workspace, job.ticket);
-    return editedText(factory, text) ? text : undefined;
+  // The job's MR text send not settled yet ends as a human stop (the session retires: abort, pause,
+  // reset, the runner's stop). Only under the operation lock.
+  cancelMrText(workspaceName: string, ticket: string): Promise<void> {
+    return this.#mrText.cancel(workspaceName, ticket);
   }
 
   // The end of the conflict turn: a failed turn, a file still holding a conflict marker or a
@@ -345,10 +311,9 @@ export class MrPart {
   // worktree as it is goes back to review as the next iteration, against the same base, as after
   // a conflict turn; base_commit, target_commit and mr_attempts stay. When the reviewed iteration
   // was itself published here, the job stops for the user instead (unreviewed_change), with no
-  // event and no new iteration.
-  async #unreviewed(job: Job, live: Live, outcome: Extract<IdleOutcome, { ok: true }>, paths: string[] | null): Promise<void> {
-    const { report } = await this.#store.jobs.readIteration(job.workspace, job.ticket, job.iteration);
-    if (isUnreviewedReport(report)) {
+  // event and no new iteration (repeated, as commitEffect read the iteration's Report).
+  async #unreviewed(job: Job, live: Live, outcome: Extract<IdleOutcome, { ok: true }>, paths: string[] | null, repeated: boolean): Promise<void> {
+    if (repeated) {
       // from: preparing_mr (mrIdle)
       await this.#store.transition(job, 'needs_human', 'mr_turn_end', { code: 'unreviewed_change', message: unreviewedAgainMessage(job.iteration, paths).slice(0, 1000) });
       return;
@@ -653,7 +618,7 @@ export class MrPart {
     // The workspace's test and e2e commands as the registry holds them now (when it cannot be read, as in hand): their runs come
     // first, outside the lock, the test command's then the e2e command's, each unless this iteration passed or was accepted.
     const commands = await this.#settings.resolve(workspaceName).catch(() => workspace);
-    await continueCommandChecks(this.#tests, this.#e2e, next, workspace, commands, { attempts, passed: (job, at) => this.#mrTextTurn(job, at, turn) });
+    await continueCommandChecks(this.#tests, this.#e2e, next, workspace, commands, { attempts, passed: (job, at) => this.#mrText.launch(job, at, turn) });
     return { state: next.state, iteration: next.iteration, branch: next.branch };
   }
 
@@ -673,23 +638,6 @@ export class MrPart {
       }
     }
     return { ...(await resolveTarget(checkout, targetBranch(job))), onPart: false };
-  }
-
-  // The MR text turn of MR preparation, in the job's session; a quick fix's is given the job's MR
-  // text, to keep but where the fix makes it wrong (null: it could not be read, and the turn is told
-  // so). Only under the lock.
-  async #mrTextTurn(job: Job, workspace: Workspace, turn: MrTurn): Promise<void> {
-    const mrText = job.quick_fix === undefined ? undefined : await this.#store.jobs.readMrText(job.workspace, job.ticket).catch((error: unknown) => {
-      console.error(error);
-      return null;
-    });
-    const prompt = mrPrompt({
-      ticket: job.ticket, branch: job.branch, targetRef: turn.targetRef, targetCommit: turn.targetCommit, attempt: turn.attempt,
-      previousError: turn.previousError, handbook: this.#settings.handbook, mrText,
-    });
-    const session = this.#peers.turns.session(job, workspace);
-    this.#sessions.live.get(`${job.workspace}/${job.ticket}`)!.mr = { targetRef: turn.targetRef };
-    session.send(prompt, DENIED_TOOLS);
   }
 
   // The terms of a check of the guard: the secrets, and the names of the user's other
@@ -765,16 +713,25 @@ export class MrPart {
   }
 
   // The user's approve: the branch the factory prepared at Clean is pushed. Nothing is committed
-  // or rebased here; a tip that moved since is refused unless asIs.
-  approve(workspaceName: string, ticket: string, asIs = false): Promise<MrOutcome> {
+  // or rebased here; a tip that moved since is refused unless asIs. With delivery (pushEffect), the
+  // push is its attempt, and a job that is no longer the one it began on is refused (#checkOrigin).
+  approve(workspaceName: string, ticket: string, asIs = false, delivery?: PushDelivery): Promise<MrOutcome> {
     return this.#locks.locked(async () => {
       // Refused at once in a state approve does not take; checked again once the runner has ended.
       this.#checkApprovable(await this.#store.job(workspaceName, ticket), 'approve');
       await this.settled(workspaceName, ticket);
       const job = await this.#store.job(workspaceName, ticket);
+      this.#checkOrigin(job, delivery);
       this.#checkApprovable(job, 'approve');
-      return this.#approve(job, await this.#settings.resolve(workspaceName), asIs);
+      return this.#approve(job, await this.#settings.resolve(workspaceName), asIs, undefined, delivery?.attempt);
     });
+  }
+
+  // A push of a delivery's attempt only on the job and the iteration it began on (invalid_state).
+  #checkOrigin(job: Job, delivery: PushDelivery | undefined): void {
+    if (delivery !== undefined && (job.created_at !== delivery.job.created_at || job.iteration !== delivery.job.iteration)) {
+      throw new FactoryError('invalid_state', `The push of ${job.workspace}/${job.ticket} was asked for iteration ${delivery.job.iteration} of the job created at ${delivery.job.created_at}; the job is now iteration ${job.iteration} of ${job.created_at}.`);
+    }
   }
 
   // The push writes a job no runner may write at the same time: the job's runner has ended (it
@@ -817,8 +774,9 @@ export class MrPart {
   // its link; a merge request that fails to open leaves the job pushed, with the failure in the
   // outcome. A job that builds on a ticket not merged yet is refused (builds_on_not_merged): nothing
   // of it is pushed before that ticket is merged, nor before the job is moved onto the base (builds_on_not_moved);
-  // a continuing job, only while its merge request is open (continues_no_open_mr). Only under the lock.
-  async #approve(job: Job, workspace: Workspace, asIs: boolean, open?: { forge: Forge; content: MrContent }): Promise<MrOutcome> {
+  // a continuing job, only while its merge request is open (continues_no_open_mr). The send is one
+  // push attempt: supplied (pushEffect), else opened just before it. Only under the lock.
+  async #approve(job: Job, workspace: Workspace, asIs: boolean, open?: { forge: Forge; content: MrContent }, supplied?: DeliveryAttempt): Promise<MrOutcome> {
     const { workspace: workspaceName, ticket } = job;
     const checkout = workspace.workCheckout;
     await this.#checkBuildsOnMerged(job, checkout);
@@ -840,8 +798,26 @@ export class MrPart {
     await this.#checkGuard(job, workspace, plan.commit);
     await checkContinuesOpen(job, async () => open?.forge ?? this.#forge(job, workspace));
     // The commit the guard checked is what is pushed, so a branch that moved on since is not
-    // published unchecked; a handed-over job's saved commit is pushed through its saved ref.
-    const pushFailure = await this.#locks.gitLocked(workspaceName, () => pushBranch(checkout, pushedBranch(job), job.base, plan.source ?? plan.commit));
+    // published unchecked; a handed-over job's saved commit is pushed through its saved ref. Every
+    // refusal above records nothing: the push attempt (one opened just before the send, unless the
+    // caller supplied its own) is recorded only once the send began, its observed outcome before
+    // anything else (the merge request on the host included).
+    let attempt = supplied;
+    let sending = false;
+    let pushFailure: Awaited<ReturnType<typeof pushBranch>>;
+    try {
+      pushFailure = await this.#locks.gitLocked(workspaceName, () => {
+        attempt ??= openAttempt();
+        sending = true;
+        return pushBranch(checkout, pushedBranch(job), job.base, plan.source ?? plan.commit);
+      });
+    } catch (error) {
+      if (sending && attempt !== undefined) {
+        await settleDelivery(this.#store.jobs, job, 'push', attempt, { status: 'fail', reason: 'push failed' });
+      }
+      throw error;
+    }
+    await settleDelivery(this.#store.jobs, job, 'push', attempt!, pushOutcome(pushFailure));
     if (pushFailure !== undefined) {
       if (job.state === 'handed_over') {
         // The checkout, the record, the saved ref and the config stay; Approve can be retried.
@@ -947,13 +923,16 @@ export class MrPart {
   // sf mr create: opens the merge request of a pushed job on the Git host, or reuses the
   // one already open for the branch; from ready_for_human_review it is approve (the push) and then
   // the merge request, in one action. The host and its token are checked before anything is pushed.
-  createMergeRequest(workspaceName: string, ticket: string): Promise<MrOutcome> {
+  // With delivery (pushEffect), the combined push is its attempt (the host-only create pushes nothing
+  // and records nothing), and a job that is no longer the one it began on is refused.
+  createMergeRequest(workspaceName: string, ticket: string, delivery?: PushDelivery): Promise<MrOutcome> {
     return this.#locks.locked(async () => {
       // A job that approve would push: its runner has ended first.
       if (this.#approvable(await this.#store.job(workspaceName, ticket))) {
         await this.settled(workspaceName, ticket);
       }
       const job = await this.#store.job(workspaceName, ticket);
+      this.#checkOrigin(job, delivery);
       const combined = this.#approvable(job);
       if (combined) {
         this.#checkApprovable(job, 'sf mr create');
@@ -971,7 +950,7 @@ export class MrPart {
       const forge = await this.#forge(job, workspace);
       const content = await this.mrContent(job);
       if (combined) {
-        return this.#approve(job, workspace, false, { forge, content });
+        return this.#approve(job, workspace, false, { forge, content }, delivery?.attempt);
       }
       await this.#checkGuard(job, workspace, undefined);
       const opened = await this.#openMr(job, forge, content);

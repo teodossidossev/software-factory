@@ -19,7 +19,8 @@ import { type Job, JobStore } from '../src/jobs.js';
 import type { MergeCheck, MergeCheckRun } from '../src/merge-check.js';
 import { Redactor } from '../src/redact.js';
 import { saveRegistry } from '../src/registry.js';
-import { evidenceBytes, lastBytes, logText, MAX_EVIDENCE_BYTES, OutputTail, recordCommandResult } from '../src/result-evidence.js';
+import { type E2eArtifacts, MAX_SCREENSHOT_BYTES, PNG_SIGNATURE, SETUP_FAILED } from '../src/e2e-artifacts.js';
+import { evidenceBytes, evidenceLimit, lastBytes, logText, MAX_EVIDENCE_BYTES, OutputTail, recordCommandResult } from '../src/result-evidence.js';
 import { commandClassic, jobCommandResult, jobReviewResults, resultGapLine, resultPath, writeResultAt } from '../src/review-result-store.js';
 import { type CommandOutcome, commandResult, type ReviewResult, safeReason } from '../src/review-results.js';
 import type { TestsRecord } from '../src/test-command.js';
@@ -419,6 +420,116 @@ test('the evidence read: only the file its result lists, a regular file of at mo
     await writeFile(join(jobDir, 'tests-1.result-20261211T101500000Z-ffffffff.json'), '{"schema_version": 1');
     await writeFile(join(jobDir, 'e2e-1.result-20261211T101500001Z-fffffffe.json'), JSON.stringify({ ...result!, step: 'e2e', attempt: '20261211T101500001Z-fffffffe', evidence: [{ ...result!.evidence[0]!, path: '../job.json' }] }));
     assert.deepEqual((await jobReviewResults(jobs, job)).map((each) => each.attempt), [result!.attempt]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// A PNG of size bytes: the signature, then pixels of fill.
+const png = (size: number, fill = 0x5a): Buffer => Buffer.concat([PNG_SIGNATURE, Buffer.alloc(size - PNG_SIGNATURE.length, fill)]);
+
+// Records one e2e attempt of iteration 1 with output and the runner's report artifacts; returns the gap lines logged.
+async function recordE2e(dir: string, jobDir: string, classic: TestsRecord, output: string, artifacts: E2eArtifacts | undefined, redactor: () => Promise<Redactor> = async () => scrub): Promise<string[]> {
+  const gaps: string[] = [];
+  await recordCommandResult(site(dir), { step: 'e2e', jobDir, iteration: 1, startedAt: classic.started_at, output: tailOf(output), artifacts },
+    (s, id, files) => commandResult('e2e', 1, commandOutcome(classic), files, { startedAt: classic.started_at, endedAt: classic.ended_at }, s, id), { log: (line) => gaps.push(line), redactor });
+  return gaps;
+}
+
+const e2eResults = async (jobs: JobStore, job: Job): Promise<ReviewResult[]> => (await jobReviewResults(jobs, job)).filter((result) => result.step === 'e2e');
+
+test('an e2e attempt with its runner\'s report: the log, the redacted summary and each screenshot byte for byte under its position, 0600, in its own folder; its exclusions on the result; the omissions; the status as the classic record\'s', async () => {
+  const { dir, jobs, jobDir, job } = await stateWith();
+  try {
+    const first = png(4096, 0x01);
+    const third = png(MAX_SCREENSHOT_BYTES, 0xff);
+    const artifacts: E2eArtifacts = {
+      summary: `2 failing\n${SECRET}\n`,
+      screenshots: [{ index: 1, spec: `login.cy.ts › ${SECRET}`, png: first }, { index: 2, spec: `${HOME}/.ssh/id_rsa`, png: png(64) }, { index: 3, spec: 'form.cy.ts', png: third }],
+      exclusions: ['known.cy.ts'],
+      omissions: [{ kind: 'screenshot', reason: 'unsafe path' }],
+    };
+    assert.deepEqual(await recordE2e(dir, jobDir, record({ outcome: 'failed', exit_code: 1 }), 'e2e output\n', artifacts), []);
+    const [result] = await e2eResults(jobs, job);
+    const folder = `evidence/e2e/${result!.attempt}/`;
+    assert.deepEqual([result!.status, result!.reason, result!.exclusions], ['fail', 'exit 1', ['known.cy.ts']]);
+    assert.deepEqual(result!.evidence.map((entry) => [entry.kind, entry.path, entry.note, entry.producer]), [
+      ['log', `${folder}output.log`, "the command's combined stdout and stderr, redacted", 'e2e'],
+      ['summary', `${folder}summary.txt`, 'e2e run summary', 'e2e'],
+      ['screenshot', `${folder}failed-1.png`, 'login.cy.ts › [redacted]', 'e2e'],
+      ['screenshot', `${folder}failed-3.png`, 'form.cy.ts', 'e2e'],
+    ]);
+    assert.deepEqual(result!.omissions, [{ kind: 'screenshot', reason: 'unsafe path' }, { kind: 'screenshot', reason: 'output withheld' }]);
+    for (const entry of result!.evidence) {
+      assert.ok(Number.isFinite(Date.parse(entry.created_at)));
+      assert.equal((await stat(join(jobDir, entry.path))).mode & 0o777, 0o600);
+    }
+    assert.equal(await readFile(join(jobDir, folder, 'summary.txt'), 'utf8'), '2 failing\n[redacted]\n');
+    assert.deepEqual(await readFile(join(jobDir, folder, 'failed-1.png')), first);
+    assert.deepEqual(await readFile(join(jobDir, folder, 'failed-3.png')), third);
+    assert.deepEqual((await readdir(join(jobDir, folder))).sort(), ['failed-1.png', 'failed-3.png', 'output.log', 'summary.txt']);
+    // Nothing of the report is stored unredacted: not the spec, not the summary, not in the result.
+    const sidecar = (await readdir(jobDir)).find((name) => name.startsWith('e2e-1.result-'))!;
+    assert.equal((await readFile(join(jobDir, sidecar), 'utf8')).includes(SECRET), false);
+    // The evidence read: the screenshot at its 2 MiB bound, the summary as text.
+    assert.deepEqual(await evidenceBytes(jobDir, result!, `${folder}failed-3.png`), third);
+    assert.equal((await evidenceBytes(jobDir, result!, `${folder}summary.txt`))?.toString('utf8'), '2 failing\n[redacted]\n');
+
+    // A pass with exclusions stays pass; a run that reported nothing keeps its log only.
+    assert.deepEqual(await recordE2e(dir, jobDir, record({ started_at: END }), 'passed\n', { screenshots: [], exclusions: ['a', 'b'], omissions: [] }), []);
+    assert.deepEqual(await recordE2e(dir, jobDir, record({ started_at: '2026-12-11T10:17:00.000Z' }), 'legacy\n', { screenshots: [], omissions: [] }), []);
+    assert.deepEqual(await recordE2e(dir, jobDir, record({ started_at: '2026-12-11T10:18:00.000Z' }), 'no artifacts\n', undefined), []);
+    const [, passed, legacy, none] = await e2eResults(jobs, job);
+    assert.deepEqual([passed!.status, passed!.exclusions, passed!.evidence.map((entry) => entry.kind), passed!.omissions], ['pass', ['a', 'b'], ['log'], []]);
+    for (const each of [legacy!, none!]) {
+      assert.deepEqual([each.status, 'exclusions' in each, each.evidence.map((entry) => entry.kind), each.omissions], ['pass', false, ['log'], []]);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('an e2e attempt\'s report without a redaction keeps none of it, each with its omission; a folder that could not be set up is one artifacts omission', async () => {
+  const { dir, jobs, jobDir, job } = await stateWith();
+  try {
+    const artifacts: E2eArtifacts = { summary: 's\n', screenshots: [{ index: 1, spec: 'a', png: png(64) }], exclusions: ['x'], omissions: [] };
+    assert.deepEqual(await recordE2e(dir, jobDir, record(), 'output\n', artifacts, async () => {
+      throw new Error('Regular expression too large');
+    }), []);
+    assert.deepEqual(await recordE2e(dir, jobDir, record({ started_at: END }), 'output\n', SETUP_FAILED), []);
+    const [unredacted, setup] = await e2eResults(jobs, job);
+    assert.deepEqual([unredacted!.status, unredacted!.evidence, 'exclusions' in unredacted!, unredacted!.omissions], ['pass', [], false, [
+      { kind: 'log', reason: 'redaction unavailable' }, { kind: 'summary', reason: 'redaction unavailable' }, { kind: 'screenshot', reason: 'redaction unavailable' }, { kind: 'exclusions', reason: 'redaction unavailable' },
+    ]]);
+    assert.deepEqual(await readdir(join(jobDir, 'evidence', 'e2e', unredacted!.attempt)), []);
+    assert.deepEqual([setup!.status, setup!.evidence.map((entry) => entry.kind), setup!.omissions], ['pass', ['log'], [{ kind: 'artifacts', reason: 'write failed' }]]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('the evidence read of a screenshot: at most 2 MiB, one byte past refused; a log or summary still at most 256 KiB', async () => {
+  const { dir, jobs, jobDir, job } = await stateWith();
+  try {
+    await recordE2e(dir, jobDir, record(), 'log\n', { summary: 'sum\n', screenshots: [{ index: 1, spec: 's', png: png(64) }], omissions: [] });
+    const [result] = await e2eResults(jobs, job);
+    const folder = join(jobDir, 'evidence', 'e2e', result!.attempt);
+    const shot = `evidence/e2e/${result!.attempt}/failed-1.png`;
+    const summary = `evidence/e2e/${result!.attempt}/summary.txt`;
+    await writeFile(join(folder, 'failed-1.png'), png(MAX_SCREENSHOT_BYTES + 1));
+    assert.equal(await evidenceBytes(jobDir, result!, shot), undefined);
+    await writeFile(join(folder, 'failed-1.png'), png(MAX_SCREENSHOT_BYTES));
+    assert.equal((await evidenceBytes(jobDir, result!, shot))?.length, MAX_SCREENSHOT_BYTES);
+    await writeFile(join(folder, 'summary.txt'), Buffer.alloc(MAX_EVIDENCE_BYTES + 1, 0x61));
+    assert.equal(await evidenceBytes(jobDir, result!, summary), undefined);
+    await writeFile(join(folder, 'summary.txt'), Buffer.alloc(MAX_EVIDENCE_BYTES, 0x61));
+    assert.equal((await evidenceBytes(jobDir, result!, summary))?.length, MAX_EVIDENCE_BYTES);
+    // A link in place of the screenshot is refused.
+    await rm(join(folder, 'failed-1.png'));
+    await symlink(join(folder, 'summary.txt'), join(folder, 'failed-1.png'));
+    assert.equal(await evidenceBytes(jobDir, result!, shot), undefined);
+    assert.equal(evidenceLimit('screenshot'), MAX_SCREENSHOT_BYTES);
+    assert.equal(evidenceLimit('log'), MAX_EVIDENCE_BYTES);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

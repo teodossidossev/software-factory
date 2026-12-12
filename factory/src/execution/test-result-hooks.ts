@@ -6,6 +6,7 @@
 // (src/result-evidence.ts); it never throws: a failure is logged as a gap, and the classic records,
 // stops, Fix sections, events and MR text go on as they would.
 import { dirname } from 'node:path';
+import type { E2eArtifacts } from '../e2e-artifacts.js';
 import type { FactoryError } from '../errors.js';
 import { type Job, type JobStore, now } from '../jobs.js';
 import type { MergeCheck, MergeCheckRun } from '../merge-check.js';
@@ -83,17 +84,21 @@ async function record(jobs: JobStore, job: Job, step: CommandStep, cwd: string, 
 }
 
 // Where a run of the test or e2e command ran (the redaction's worktree: the merge's for a run on the
-// merge, else the job's) and its output as it came (undefined: no command ran).
+// merge, else the job's), its output as it came (undefined: no command ran) and an e2e run's report
+// (E2eRun.onArtifacts; undefined: none collected).
 export interface CommandRun {
   cwd: string;
   output?: OutputTail;
+  artifacts?: E2eArtifacts;
 }
 
 // A run of the test command (tests) or of the e2e command (e2e) that ended for the job's step on
-// its iteration, with its classic record. A reuse keeps no output.
+// its iteration, with its classic record. A reuse keeps no output and no report.
 export async function recordCommandRun(jobs: JobStore, job: Job, step: 'tests' | 'e2e', run: CommandRun, classic: TestsRecord): Promise<void> {
-  const output = classic.reused === undefined ? run.output : undefined;
-  await record(jobs, job, step, run.cwd, { iteration: job.iteration, startedAt: classic.started_at, output }, commandOutcome(classic), classic.ended_at);
+  const fresh = classic.reused === undefined;
+  await record(jobs, job, step, run.cwd, {
+    iteration: job.iteration, startedAt: classic.started_at, output: fresh ? run.output : undefined, artifacts: fresh ? run.artifacts : undefined,
+  }, commandOutcome(classic), classic.ended_at);
 }
 
 // The shadow record of one merge check: each run's start and worktree (onRound, the check's

@@ -3,7 +3,8 @@
 // file; and the page's Review results section (web/review-results.ts, under node:vm against the fake
 // page of test/support/fake-dom.ts) groups them by step, the Task check as ticket-level, each
 // attempt with its iteration, status, findings by severity and measurements, folded by default and
-// hidden for a job without any. Script checks, not browser acceptance.
+// hidden for a job without any; an e2e attempt's summary, screenshots (served as image/png),
+// exclusions and omissions, and their refusals. Script checks, not browser acceptance.
 import assert from 'node:assert/strict';
 import { mkdir, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -11,6 +12,7 @@ import { test } from 'node:test';
 import { jobDetail } from '../src/dashboard-payloads.js';
 import type { JobStore } from '../src/jobs.js';
 import { Redactor } from '../src/redact.js';
+import { type E2eArtifacts, MAX_SCREENSHOT_BYTES, PNG_SIGNATURE } from '../src/e2e-artifacts.js';
 import { OutputTail, recordCommandResult } from '../src/result-evidence.js';
 import { recordCheckResult, writeResult } from '../src/review-result-store.js';
 import { type CommandOutcome, commandResult, metricsOf, type ReviewResult, verdictResult } from '../src/review-results.js';
@@ -119,6 +121,70 @@ test('the evidence GET: a listed log of the job\'s attempt is one click away as 
     await rm(join(folder, 'output.log'));
     await symlink(outside, join(folder, 'output.log'));
     await refusedWith(evidenceUrl(dashboard.url, result));
+  });
+});
+
+// A PNG of size bytes: the signature, then pixels of fill.
+const png = (size: number, fill = 0x33): Buffer => Buffer.concat([PNG_SIGNATURE, Buffer.alloc(size - PNG_SIGNATURE.length, fill)]);
+
+// An e2e attempt of app/T-1 on iteration 1 whose runner left a summary, a screenshot and exclusions
+// (report); the result as read back.
+async function e2eAttempt(jobs: JobStore, report: E2eArtifacts, startedAt = START): Promise<ReviewResult> {
+  const tail = new OutputTail();
+  tail.push(Buffer.from('e2e output\n'));
+  const failed: CommandOutcome = { status: 'fail', reason: 'exit 1', classicReason: null, reusedFrom: null };
+  await recordCommandResult({ workspace: 'app', ticket: 'T-1', stateDir: join(jobs.root, '..'), cwd: '/wt' }, { step: 'e2e', jobDir: jobs.dir('app', 'T-1'), iteration: 1, startedAt, output: tail, artifacts: report },
+    (s, id, files) => commandResult('e2e', 1, failed, files, { startedAt, endedAt: END }, s, id));
+  const found = (await readdir(jobs.dir('app', 'T-1'))).filter((name) => name.startsWith('e2e-1.result-')).sort().at(-1)!;
+  return JSON.parse(await readFile(join(jobs.dir('app', 'T-1'), found), 'utf8')) as ReviewResult;
+}
+
+test('the evidence GET of an e2e attempt: its summary as text/plain and its screenshot as image/png, byte for byte; another job\'s route, a stale or linked file, a PNG past 2 MiB and a request without the token are an empty 404', async () => {
+  await withDashboard('dash-e2e-evidence', fakeActions(), async (dashboard, { jobs }) => {
+    const pixels = png(1024, 0x80);
+    const result = await e2eAttempt(jobs, { summary: '3 passing, 1 failing\n', screenshots: [{ index: 2, spec: 'login.cy.ts', png: pixels }], exclusions: ['known.cy.ts'], omissions: [] });
+    const [, summary, shot] = result.evidence;
+    assert.deepEqual([summary!.kind, shot!.kind, shot!.path.endsWith('/failed-2.png')], ['summary', 'screenshot', true]);
+    const text = await fetchRaw(evidenceUrl(dashboard.url, result, summary!.path));
+    assert.deepEqual([text.status, text.headers['content-type'], text.body], [200, 'text/plain; charset=utf-8', '3 passing, 1 failing\n']);
+    const image = await fetchRaw(evidenceUrl(dashboard.url, result, shot!.path));
+    assert.deepEqual([image.status, image.headers['content-type'], image.headers['x-content-type-options'], image.headers['content-disposition']], [200, 'image/png', 'nosniff', undefined]);
+    assert.deepEqual(image.raw, pixels);
+    const log = await fetchRaw(evidenceUrl(dashboard.url, result));
+    assert.deepEqual([log.status, log.headers['content-type'], log.body], [200, 'text/plain; charset=utf-8', 'e2e output\n']);
+    const refusedWith = async (url: URL | string): Promise<void> => {
+      const reply = await fetchRaw(url);
+      assert.deepEqual([reply.status, reply.body], [404, ''], String(url));
+    };
+    await refusedWith(new URL(`/api/jobs/app/T-1/evidence?attempt=${result.attempt}&path=${encodeURIComponent(shot!.path)}`, dashboard.url));
+    await refusedWith(evidenceUrl(dashboard.url, result, shot!.path, 'T-0'));
+    await refusedWith(evidenceUrl(dashboard.url, result, shot!.path.replace('failed-2.png', 'failed-1.png')));
+    // A file the runner left but the result does not list.
+    const folder = join(jobs.dir('app', 'T-1'), 'evidence', 'e2e', result.attempt);
+    await writeFile(join(folder, 'video.mp4'), 'v');
+    await refusedWith(evidenceUrl(dashboard.url, result, `evidence/e2e/${result.attempt}/video.mp4`));
+    // Past the PNG bound, then a link in its place.
+    await writeFile(join(folder, 'failed-2.png'), png(MAX_SCREENSHOT_BYTES + 1));
+    await refusedWith(evidenceUrl(dashboard.url, result, shot!.path));
+    await writeFile(join(folder, 'failed-2.png'), png(MAX_SCREENSHOT_BYTES));
+    assert.equal((await fetchRaw(evidenceUrl(dashboard.url, result, shot!.path))).raw.length, MAX_SCREENSHOT_BYTES);
+    await rm(join(folder, 'failed-2.png'));
+    await symlink(join(folder, 'summary.txt'), join(folder, 'failed-2.png'));
+    await refusedWith(evidenceUrl(dashboard.url, result, shot!.path));
+  });
+});
+
+test('the live updates: an e2e event of the followed job (its result written before it) sends the open job page its detail with the summary, screenshot and exclusions', async () => {
+  await withDashboard('dash-results-e2e-live', fakeActions(), async (dashboard, { jobs }) => {
+    const followed = await openStream(new URL('api/stream?job=app/T-1', dashboard.url));
+    assert.equal('review_results' in (await followed.next('job')), false);
+    const result = await e2eAttempt(jobs, { summary: 's\n', screenshots: [{ index: 1, spec: 'a.cy.ts', png: png(64) }], exclusions: ['k.cy.ts'], omissions: [{ kind: 'screenshot', reason: 'invalid' }] });
+    await jobs.appendEvent('app', 'T-1', { ts: END, iteration: 1, type: 'e2e', run: START, command: 'npm run e2e', outcome: 'failed', exit_code: 1, timed_out: false, duration_ms: 90_500, failed_tests: 1, tail: 'e2e output\n' });
+    const sent = await followed.next('job');
+    assert.deepEqual((sent.review_results as ReviewResult[]).map((each) => [each.step, each.attempt, each.status, each.evidence.map((entry) => entry.kind), each.exclusions, each.omissions]), [
+      ['e2e', result.attempt, 'fail', ['log', 'summary', 'screenshot'], ['k.cy.ts'], [{ kind: 'screenshot', reason: 'invalid' }]],
+    ]);
+    followed.close();
   });
 });
 
@@ -274,4 +340,49 @@ test('the command steps\' groups after the review steps: each attempt with its i
     `api/jobs/app/T-1/evidence?attempt=${tests}&path=${encodeURIComponent(`evidence/tests/${tests}/output.log`)}`, '_blank', 'noopener noreferrer', 'output.log',
   ]);
   assert.equal(page.$('review-results-title').textContent, 'Review results (5 attempts)');
+});
+
+test('an e2e attempt shows its Summary link, each failed spec\'s screenshot one click away under its label, its excluded known failures and each omission with why; a pass without exclusions shows none', async () => {
+  const failing = '20261211T111000000Z-00000021';
+  const passing = '20261211T112000000Z-00000022';
+  const file = (attempt: string, kind: string, name: string, note: string) => ({ kind, path: `evidence/e2e/${attempt}/${name}`, note, producer: 'e2e', created_at: END });
+  const page = await openJob(detail([
+    {
+      ...result('e2e', failing, 2, 'fail', []), reason: 'exit 1',
+      evidence: [file(failing, 'log', 'output.log', 'the output'), file(failing, 'summary', 'summary.txt', 'e2e run summary'), file(failing, 'screenshot', 'failed-1.png', 'login.cy.ts › shows an error')],
+      omissions: [{ kind: 'screenshot', reason: 'unsafe path' }, { kind: 'summary', reason: 'too large' }, { kind: 'artifacts', reason: 'write failed' }, { kind: 'exclusions', reason: 'output withheld' }],
+    },
+    { ...result('e2e', passing, 3, 'pass', []), evidence: [file(passing, 'summary', 'summary.txt', 'e2e run summary')], exclusions: ['flaky.cy.ts › waits', 'known.cy.ts'] },
+    { ...result('e2e', '20261211T113000000Z-00000023', 3, 'pass', []), exclusions: [] },
+  ]));
+  const [block] = page.$('review-results-body').children as FakeElement[];
+  assert.equal(block!.dataset.step, 'e2e');
+  const [failed, passed, empty] = block!.querySelector('ul.findings')!.children as FakeElement[];
+  assert.deepEqual(failed!.querySelectorAll('.expected').map((line) => line.textContent), [
+    'No screenshot: unsafe path', 'No summary: too large', 'No artifacts: write failed', 'No exclusions: output withheld',
+    'output.log (the output)', 'Summary', 'Failed: login.cy.ts › shows an error',
+  ]);
+  const links = failed!.querySelectorAll('a');
+  const href = (path: string): string => `api/jobs/app/T-1/evidence?attempt=${failing}&path=${encodeURIComponent(path)}`;
+  assert.deepEqual(links.map((link) => [link.textContent, link.href, link.target, link.rel]), [
+    ['output.log', href(`evidence/e2e/${failing}/output.log`), '_blank', 'noopener noreferrer'],
+    ['Summary', href(`evidence/e2e/${failing}/summary.txt`), '_blank', 'noopener noreferrer'],
+    ['login.cy.ts › shows an error', href(`evidence/e2e/${failing}/failed-1.png`), '_blank', 'noopener noreferrer'],
+  ]);
+  assert.equal(failed!.querySelector('ul.exclusions'), null);
+  const exclusions = passed!.querySelector('ul.exclusions')!;
+  assert.deepEqual((exclusions.children as FakeElement[]).map((item) => item.textContent), ['flaky.cy.ts › waits', 'known.cy.ts']);
+  assert.deepEqual(passed!.querySelectorAll('.expected').map((line) => line.textContent), ['Summary', 'Excluded known failures:flaky.cy.ts › waitsknown.cy.ts']);
+  assert.deepEqual(empty!.querySelectorAll('.expected').map((line) => line.textContent), ['Excluded known failures: none']);
+  // A screenshot whose label is empty or blank still has a visible link: its file's name.
+  const blank = '20261211T114000000Z-00000025';
+  const unlabelled = await openJob(detail([{ ...result('e2e', blank, 2, 'fail', []), evidence: [file(blank, 'screenshot', 'failed-1.png', ''), file(blank, 'screenshot', 'failed-2.png', ' \n ')] }]));
+  const shots = (unlabelled.$('review-results-body').children[0] as FakeElement).querySelectorAll('a');
+  assert.deepEqual(shots.map((link) => [link.textContent, link.href]), [
+    ['failed-1.png', `api/jobs/app/T-1/evidence?attempt=${blank}&path=${encodeURIComponent(`evidence/e2e/${blank}/failed-1.png`)}`],
+    ['failed-2.png', `api/jobs/app/T-1/evidence?attempt=${blank}&path=${encodeURIComponent(`evidence/e2e/${blank}/failed-2.png`)}`],
+  ]);
+  // The tests step's attempts show no exclusions line.
+  const tests = await openJob(detail([result('tests', '20261211T110000000Z-00000024', 2, 'pass', [])]));
+  assert.deepEqual((tests.$('review-results-body').children[0] as FakeElement).querySelectorAll('.expected').map((line) => line.textContent), []);
 });

@@ -4,7 +4,7 @@
 // metrics; errors and timeouts; exact, split and withheld locations at their boundaries; unknown
 // measurements; the redaction of secrets, host paths withheld from locations, quoted code kept; the
 // classic last review's comment limits; the schema check of
-// a result read back; and the files: one per attempt, refused in a linked directory, a failure only
+// a result read back (an e2e attempt's summary, screenshots, omissions and exclusions too); and the files: one per attempt, refused in a linked directory, a failure only
 // logged.
 import assert from 'node:assert/strict';
 import { lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
@@ -16,7 +16,7 @@ import { lastReviewComments, MAX_COMMENT_CHARS, MAX_COMMENTS } from '../src/last
 import { Redactor } from '../src/redact.js';
 import { jobReviewResults, recordCheckResult, recordResult, resultGapLine, resultPath, writeResult } from '../src/review-result-store.js';
 import {
-  ATTEMPT_ID, attemptId, lastReviewResult, location, metricsOf, parseResult, type ResultMetrics, type ReviewResult, safePath, safeText, simplifyResult, taskCheckResult, verdictResult,
+  ATTEMPT_ID, attemptId, commandResult, lastReviewResult, location, metricsOf, parseResult, type ResultMetrics, type ReviewResult, safePath, safeText, simplifyResult, taskCheckResult, verdictResult,
 } from '../src/review-results.js';
 import { type CheckFinding, type CheckRecord, recordVerdict } from '../src/task-check.js';
 
@@ -239,6 +239,50 @@ test('a result read back keeps the fields of schema version 1 only; another vers
     { ...legacy, evidence: undefined },
     { ...result, evidence: [{ kind: 'log', path: `evidence/task_check/${result.attempt}/output.log`, note: 'n', producer: 'task_check', created_at: '2026-12-11T10:15:00.000Z' }] }, null, 'text']) {
     assert.equal(parseResult(bad), undefined, JSON.stringify(bad));
+  }
+});
+
+test('an e2e result read back: its summary and screenshots, every omission kind and reason, and its exclusions; an older one without exclusions stays without; another step\'s exclusions are left out', () => {
+  const folder = `evidence/e2e/${ATTEMPT}/`;
+  const at = '2026-12-11T10:16:30.700Z';
+  const files = {
+    evidence: [
+      { kind: 'log' as const, path: `${folder}output.log`, note: "the command's combined stdout and stderr, redacted", producer: 'e2e', created_at: at },
+      { kind: 'summary' as const, path: `${folder}summary.txt`, note: 'e2e run summary', producer: 'e2e', created_at: at },
+      { kind: 'screenshot' as const, path: `${folder}failed-1.png`, note: 'login.cy.ts › shows an error', producer: 'e2e', created_at: at },
+      { kind: 'screenshot' as const, path: `${folder}failed-50.png`, note: '', producer: 'e2e', created_at: at },
+    ],
+    omissions: (['log', 'summary', 'screenshot', 'exclusions', 'artifacts'] as const).flatMap((kind) =>
+      (['redaction unavailable', 'output withheld', 'write failed', 'unsafe path', 'too large', 'invalid'] as const).map((reason) => ({ kind, reason }))),
+    exclusions: ['flaky.cy.ts', 'known › [redacted]'],
+  };
+  const passed = { status: 'pass' as const, reason: null, classicReason: null, reusedFrom: null };
+  const e2e = commandResult('e2e', 1, passed, files, { startedAt: START, endedAt: END }, scrub, ATTEMPT);
+  assert.deepEqual([e2e.status, e2e.exclusions, e2e.evidence.length, e2e.omissions.length], ['pass', files.exclusions, 4, 30]);
+  assert.deepEqual(parseResult(JSON.parse(JSON.stringify(e2e))), e2e);
+  // An empty list is a list; an older e2e result, or a run without the file, has none.
+  const none = commandResult('e2e', 1, passed, { evidence: [], omissions: [], exclusions: [] }, { startedAt: START, endedAt: END }, scrub, ATTEMPT);
+  assert.deepEqual(parseResult(JSON.parse(JSON.stringify(none)))?.exclusions, []);
+  const { exclusions: _exclusions, ...older } = e2e;
+  const read = parseResult(JSON.parse(JSON.stringify(older)));
+  assert.equal(read !== undefined && 'exclusions' in read, false);
+  assert.equal('exclusions' in commandResult('e2e', 1, passed, { evidence: [], omissions: [] }, { startedAt: START, endedAt: END }, scrub, ATTEMPT), false);
+  // Another step keeps none: neither its mapping nor its reading keeps them.
+  const tests = commandResult('tests', 1, passed, { evidence: [], omissions: [], exclusions: ['x'] }, { startedAt: START, endedAt: END }, scrub, ATTEMPT);
+  assert.equal('exclusions' in tests, false);
+  const readTests = parseResult({ ...JSON.parse(JSON.stringify(tests)), exclusions: ['x'] });
+  assert.equal(readTests !== undefined && 'exclusions' in readTests, false);
+  assert.deepEqual(readTests, tests);
+  // A summary or screenshot on another step, under another name, or mistyped exclusions: unsupported.
+  const summary = files.evidence[1]!;
+  for (const bad of [
+    { ...e2e, exclusions: 'flaky.cy.ts' }, { ...e2e, exclusions: [1] }, { ...e2e, exclusions: null },
+    { ...e2e, evidence: [{ ...summary, path: `${folder}notes.txt` }] }, { ...e2e, evidence: [{ ...summary, kind: 'screenshot', path: `${folder}failed-0.png` }] },
+    { ...e2e, evidence: [{ ...summary, kind: 'screenshot', path: `${folder}shot.png` }] }, { ...e2e, evidence: [{ ...summary, kind: 'video', path: `${folder}run.mp4` }] },
+    { ...tests, evidence: [{ ...summary, path: `evidence/tests/${ATTEMPT}/summary.txt` }] },
+    { ...e2e, omissions: [{ kind: 'video', reason: 'invalid' }] }, { ...e2e, omissions: [{ kind: 'screenshot', reason: 'huge' }] },
+  ]) {
+    assert.equal(parseResult(JSON.parse(JSON.stringify(bad))), undefined, JSON.stringify(bad).slice(0, 300));
   }
 });
 

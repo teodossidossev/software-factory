@@ -11,16 +11,24 @@
 // cannot be written takes its folder with it. An attempt whose folder cannot be claimed (a linked
 // or unwritable evidence folder, every try taken) records no result. Nothing here throws to the
 // classic code: any failure is logged as one fixed line.
+// An e2e attempt also keeps its runner's report (src/e2e-artifacts.ts), sanitized with the same
+// redaction (sanitizeArtifacts) after its log, in the same folder and the same way: summary.txt and
+// failed-<N>.png (N: the screenshot's position in the runner's manifest) as evidence, its exclusions
+// on the result, every file not kept as an omission; a file that cannot be written is one too.
 // The dashboard reads a file back only through evidenceBytes: one its result lists, a regular file
-// of at most MAX_EVIDENCE_BYTES in the attempt's own folder, no link on the way.
+// of at most MAX_EVIDENCE_BYTES (a screenshot: MAX_SCREENSHOT_BYTES) in the attempt's own folder,
+// no link on the way.
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, mkdir, open, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { ownDir } from './decision-settings.js';
+import { type E2eArtifacts, MAX_SCREENSHOT_BYTES, sanitizeArtifacts } from './e2e-artifacts.js';
 import { Redactor } from './redact.js';
 import { commandClassic, resultGapLine, type ResultSite, writeResultAt } from './review-result-store.js';
-import { attemptId, type CommandStep, evidenceFolder, type ResultEvidence, type ResultOmission, type ReviewResult, type Scrub } from './review-results.js';
+import {
+  attemptId, type CommandStep, evidenceFolder, type ResultEvidence, type ResultOmission, type ReviewResult, type Scrub, screenshotEvidence, SUMMARY_EVIDENCE,
+} from './review-results.js';
 import { factoryTokens } from './secrets.js';
 import { cleanOutput } from './test-command.js';
 
@@ -185,21 +193,50 @@ async function claim(jobDir: string, step: CommandStep, startedAt: string): Prom
   }
 }
 
-// Writes the log into its claimed folder: a complete temp file (0600, never an existing one), then
-// renamed to EVIDENCE_LOG; the temp file goes however it ends.
-async function writeLog(folder: string, text: string): Promise<void> {
-  const temp = join(folder, `.${EVIDENCE_LOG}.${randomUUID()}.tmp`);
+// Writes one evidence file into its claimed folder: a complete temp file (0600, never an existing
+// one), then renamed to name; the temp file goes however it ends.
+async function writeEvidence(folder: string, name: string, data: string | Buffer): Promise<void> {
+  const temp = join(folder, `.${name}.${randomUUID()}.tmp`);
   try {
     const handle = await open(temp, 'wx', 0o600);
     try {
-      await handle.writeFile(text);
+      await handle.writeFile(data);
       await handle.sync();
     } finally {
       await handle.close();
     }
-    await rename(temp, join(folder, EVIDENCE_LOG));
+    await rename(temp, join(folder, name));
   } finally {
     await rm(temp, { force: true });
+  }
+}
+
+// The note of an e2e attempt's summary.
+export const SUMMARY_NOTE = 'e2e run summary';
+
+// Keeps an e2e attempt's runner report in its claimed folder (folder, attempt): sanitized with the
+// redactor (undefined: none could be built), the summary as SUMMARY_EVIDENCE, each screenshot as
+// screenshotEvidence(its position), each listed in files.evidence; the exclusions on files; every
+// file not kept, or not written, in files.omissions.
+async function keepArtifacts(artifacts: E2eArtifacts, redactor: Redactor | undefined, step: CommandStep, own: { attempt: string; folder: string }, files: CommandFiles): Promise<void> {
+  const sanitized = sanitizeArtifacts(artifacts, redactor);
+  files.omissions.push(...sanitized.omissions);
+  const keep = async (kind: 'summary' | 'screenshot', name: string, data: string | Buffer, note: string): Promise<void> => {
+    try {
+      await writeEvidence(own.folder, name, data);
+      files.evidence.push({ kind, path: `${evidenceFolder(step, own.attempt)}${name}`, note, producer: step, created_at: new Date().toISOString() });
+    } catch { // not kept (its temp file is gone): the result says so
+      files.omissions.push({ kind, reason: 'write failed' });
+    }
+  };
+  if (sanitized.summary !== undefined) {
+    await keep('summary', SUMMARY_EVIDENCE, sanitized.summary, SUMMARY_NOTE);
+  }
+  for (const shot of sanitized.screenshots) {
+    await keep('screenshot', screenshotEvidence(shot.index), shot.png, shot.label);
+  }
+  if (sanitized.exclusions !== undefined) {
+    files.exclusions = sanitized.exclusions;
   }
 }
 
@@ -217,11 +254,21 @@ export interface CommandAttempt {
   startedAt: string;
   // The command's output as it came; undefined when no command ran (no log, and none is missing).
   output: OutputTail | undefined;
+  // An e2e run's report as collected after its sandbox exited (src/e2e-artifacts.ts); undefined when
+  // none was collected (another step, a run that never reached its sandbox).
+  artifacts?: E2eArtifacts | undefined;
+}
+
+// The files of an attempt as kept or why not, and an e2e attempt's exclusions.
+export interface CommandFiles {
+  evidence: ResultEvidence[];
+  omissions: ResultOmission[];
+  exclusions?: string[];
 }
 
 // What a command step's mapping is given: the redaction (undefined when it could not be built), the
-// attempt's id, and its log as kept or why not.
-export type CommandMapping = (scrub: Scrub | undefined, attempt: string, files: { evidence: ResultEvidence[]; omissions: ResultOmission[] }) => ReviewResult;
+// attempt's id, and its files as kept or why not.
+export type CommandMapping = (scrub: Scrub | undefined, attempt: string, files: CommandFiles) => ReviewResult;
 
 // The redaction of a site, as recordResult builds it: the worktree the command ran in, the factory's
 // tokens as literal secrets.
@@ -229,7 +276,8 @@ const siteRedactor = async (site: ResultSite): Promise<Redactor> => new Redactor
 
 // Records one attempt of a command step: the redaction of its site (site.cwd: where the command
 // ran; redactor builds it), the attempt's folder claimed, its log (when the command printed
-// anything: kept, or an omission with its reason), then its result under the claimed id only.
+// anything: kept, or an omission with its reason), an e2e run's report (keepArtifacts), then its
+// result under the claimed id only.
 // Never throws: a failure anywhere (a claim that cannot be made too) is logged as resultGapLine only
 // (log), and a result that could not be written takes its claimed folder with it.
 export async function recordCommandResult(site: ResultSite, attempt: CommandAttempt, make: CommandMapping, options: { log?: (line: string) => void; redactor?: (site: ResultSite) => Promise<Redactor> } = {}): Promise<void> {
@@ -248,7 +296,7 @@ export async function recordCommandResult(site: ResultSite, attempt: CommandAtte
     // cannot be made (a linked or unwritable evidence folder, every try taken) records nothing.
     const own = await claim(jobDir, step, startedAt);
     claimed = own;
-    const files: { evidence: ResultEvidence[]; omissions: ResultOmission[] } = { evidence: [], omissions: [] };
+    const files: CommandFiles = { evidence: [], omissions: [] };
     const kept = redactor === undefined || output === undefined || output.received === 0 ? undefined : logText(output, redactor);
     if (redactor === undefined) {
       files.omissions.push({ kind: 'log', reason: 'redaction unavailable' });
@@ -256,11 +304,14 @@ export async function recordCommandResult(site: ResultSite, attempt: CommandAtte
       files.omissions.push({ kind: 'log', reason: 'output withheld' });
     } else if (kept !== undefined) {
       try {
-        await writeLog(own.folder, kept.text);
+        await writeEvidence(own.folder, EVIDENCE_LOG, kept.text);
         files.evidence.push({ kind: 'log', path: `${evidenceFolder(step, own.attempt)}${EVIDENCE_LOG}`, note: noteOf(kept.cut), producer: step, created_at: new Date().toISOString() });
       } catch { // the log could not be kept (its temp file is gone): the result says so, under the claimed id
         files.omissions.push({ kind: 'log', reason: 'write failed' });
       }
+    }
+    if (attempt.artifacts !== undefined) {
+      await keepArtifacts(attempt.artifacts, redactor, step, own, files);
     }
     await writeResultAt(classic, make(redactor, own.attempt, files));
   } catch { // the shadow record only: its folder goes, the gap is logged, the classic outcome is untouched
@@ -277,17 +328,23 @@ async function isOwnDirectory(path: string): Promise<boolean> {
   return found !== undefined && !found.isSymbolicLink() && found.isDirectory();
 }
 
+// The largest evidence file of a kind the dashboard serves, in bytes: a screenshot's
+// MAX_SCREENSHOT_BYTES, every other's MAX_EVIDENCE_BYTES.
+export const evidenceLimit = (kind: ResultEvidence['kind']): number => (kind === 'screenshot' ? MAX_SCREENSHOT_BYTES : MAX_EVIDENCE_BYTES);
+
 // The bytes of an evidence file the result lists at path (relative to the job's directory jobDir):
 // the job's directory, evidence, the step's and the attempt's folders each a directory of its own,
-// the file itself a regular file of at most MAX_EVIDENCE_BYTES directly in the attempt's folder,
-// opened without following a link and measured again once open. Undefined otherwise, or when it
-// cannot be read.
+// the file itself a regular file directly in the attempt's folder, of at most the limit of the kind
+// of the result's first entry at path (evidenceLimit), opened without following a link and measured
+// again once open. Undefined otherwise, or when it cannot be read.
 export async function evidenceBytes(jobDir: string, result: ReviewResult, path: string): Promise<Buffer | undefined> {
   const folder = evidenceFolder(result.step, result.attempt);
   const name = path.slice(folder.length);
-  if (!result.evidence.some((entry) => entry.path === path) || !path.startsWith(folder) || name === '' || name.includes('/') || name.startsWith('.')) {
+  const entry = result.evidence.find((each) => each.path === path);
+  if (entry === undefined || !path.startsWith(folder) || name === '' || name.includes('/') || name.startsWith('.')) {
     return undefined;
   }
+  const limit = evidenceLimit(entry.kind);
   const dirs = [jobDir, join(jobDir, 'evidence'), join(jobDir, 'evidence', result.step), join(jobDir, 'evidence', result.step, result.attempt)];
   for (const dir of dirs) {
     if (!(await isOwnDirectory(dir))) {
@@ -296,7 +353,7 @@ export async function evidenceBytes(jobDir: string, result: ReviewResult, path: 
   }
   const file = join(dirs.at(-1)!, name);
   const found = await lstat(file).catch(() => undefined);
-  if (found === undefined || !found.isFile() || found.size > MAX_EVIDENCE_BYTES) {
+  if (found === undefined || !found.isFile() || found.size > limit) {
     return undefined;
   }
   let handle;
@@ -307,10 +364,10 @@ export async function evidenceBytes(jobDir: string, result: ReviewResult, path: 
   }
   try {
     const opened = await handle.stat();
-    if (!opened.isFile() || opened.ino !== found.ino || opened.dev !== found.dev || opened.size > MAX_EVIDENCE_BYTES) {
+    if (!opened.isFile() || opened.ino !== found.ino || opened.dev !== found.dev || opened.size > limit) {
       return undefined;
     }
-    const buffer = Buffer.alloc(MAX_EVIDENCE_BYTES + 1);
+    const buffer = Buffer.alloc(limit + 1);
     let read = 0;
     for (;;) {
       const { bytesRead } = await handle.read(buffer, read, buffer.length - read, read);
@@ -320,7 +377,7 @@ export async function evidenceBytes(jobDir: string, result: ReviewResult, path: 
       }
       read += bytesRead;
     }
-    return read > MAX_EVIDENCE_BYTES ? undefined : buffer.subarray(0, read);
+    return read > limit ? undefined : buffer.subarray(0, read);
   } catch { // a read that failed: nothing to serve
     return undefined;
   } finally {

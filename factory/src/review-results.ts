@@ -9,7 +9,8 @@
 // null, and a Task check does not write it into the finding's text either. The command steps (the
 // workspace's tests, the merge check, the e2e command) have no findings but an outcome reason, with
 // host paths withheld (safeReason), and their output log as evidence (src/result-evidence.ts), a
-// file the result names but never holds.
+// file the result names but never holds; an e2e attempt also its runner's summary and failed-spec
+// screenshots as evidence and its exclusions (src/e2e-artifacts.ts).
 import { randomBytes } from 'node:crypto';
 import { lastReviewComments, type LastReviewOutput } from './last-review.js';
 import type { ReviewItem } from './review.js';
@@ -23,10 +24,13 @@ export type ResultStep = (typeof RESULT_STEPS)[number];
 // their results carry no findings, but an outcome reason and the command's output as evidence.
 export const COMMAND_STEPS = ['tests', 'merge_check', 'e2e'] as const;
 export type CommandStep = (typeof COMMAND_STEPS)[number];
-// Why an attempt's output log is not attached, each a fixed text: the redaction could not be built,
-// the output shows a home dotfile or an environment dump (Redactor.withholds), or the file could
-// not be written.
-export const OMISSION_REASONS = ['redaction unavailable', 'output withheld', 'write failed'] as const;
+// Why a file of an attempt is not attached, each a fixed text: the redaction could not be built,
+// the text shows a home dotfile or an environment dump (Redactor.withholds), the file could not be
+// written (for artifacts: the e2e run's artifact folder could not be set up), and, for the e2e
+// runner's reports (src/e2e-artifacts.ts), a traversal, an absolute path, a link or a non-regular
+// file (unsafe path), a file over its bound before or after redaction or past the attempt's total
+// (too large), or a report that breaks its contract (invalid).
+export const OMISSION_REASONS = ['redaction unavailable', 'output withheld', 'write failed', 'unsafe path', 'too large', 'invalid'] as const;
 export type OmissionReason = (typeof OMISSION_REASONS)[number];
 export const RESULT_STATUSES = ['pass', 'findings', 'fail', 'needs_human'] as const;
 export type ResultStatus = (typeof RESULT_STATUSES)[number];
@@ -71,10 +75,21 @@ export interface ResultMetrics {
   codex?: ResultMetrics;
 }
 
-// A file of the running system an attempt kept: its output log, at a path relative to the job's
-// directory (evidence/<step>/<attempt>/output.log), what it holds, the step that made it and when.
+// The kinds of evidence: a command's output log; the e2e runner's summary and a failed spec's
+// screenshot (src/e2e-artifacts.ts).
+export const EVIDENCE_KINDS = ['log', 'summary', 'screenshot'] as const;
+export type EvidenceKind = (typeof EVIDENCE_KINDS)[number];
+// The kinds of an omission: the evidence kinds, the e2e runner's exclusions, and its artifact
+// folder as a whole.
+export const OMISSION_KINDS = [...EVIDENCE_KINDS, 'exclusions', 'artifacts'] as const;
+export type OmissionKind = (typeof OMISSION_KINDS)[number];
+
+// A file of the running system an attempt kept, at a path relative to the job's directory: its
+// output log (evidence/<step>/<attempt>/output.log), or an e2e attempt's summary (summary.txt) or
+// screenshot of a failed spec (failed-<N>.png); what it holds (a screenshot's: its spec's label),
+// the step that made it and when.
 export interface ResultEvidence {
-  kind: 'log';
+  kind: EvidenceKind;
   path: string;
   note: string;
   producer: string;
@@ -83,7 +98,7 @@ export interface ResultEvidence {
 
 // A file an attempt did not keep, and why (OMISSION_REASONS).
 export interface ResultOmission {
-  kind: 'log';
+  kind: OmissionKind;
   reason: OmissionReason;
 }
 
@@ -106,6 +121,9 @@ export interface ReviewResult {
   findings: ResultFinding[];
   omissions: ResultOmission[];
   evidence: ResultEvidence[];
+  // An e2e attempt's known failures its run skipped (the runner's exclusions.json), redacted; absent
+  // when the run reported none (and on every other step).
+  exclusions?: string[];
   metrics: ResultMetrics;
 }
 
@@ -238,13 +256,17 @@ export function metricsOf(measured: Measured, scrub: Scrub): ResultMetrics {
 }
 
 // What a result holds beyond its findings: a command step's outcome reasons, reuse, omissions and
-// evidence; none for a review step.
-type Beyond = Pick<ReviewResult, 'reason' | 'classic_reason' | 'reused_from' | 'omissions' | 'evidence'>;
+// evidence, and an e2e attempt's exclusions; none for a review step.
+type Beyond = Pick<ReviewResult, 'reason' | 'classic_reason' | 'reused_from' | 'omissions' | 'evidence' | 'exclusions'>;
 const NONE_BEYOND: Beyond = { reason: null, classic_reason: null, reused_from: null, omissions: [], evidence: [] };
 
+// A result; exclusions only on an e2e attempt, and only when given.
 function result(step: ResultStep, iteration: number | null, status: ResultStatus, findings: ResultFinding[], metrics: ResultMetrics, attempt: string, beyond: Beyond = NONE_BEYOND): ReviewResult {
-  const { reason, classic_reason, reused_from, omissions, evidence } = beyond;
-  return { schema_version: RESULT_SCHEMA_VERSION, step, attempt, iteration, status, reason, classic_reason, reused_from, findings, omissions: [...omissions], evidence: [...evidence], metrics };
+  const { reason, classic_reason, reused_from, omissions, evidence, exclusions } = beyond;
+  return {
+    schema_version: RESULT_SCHEMA_VERSION, step, attempt, iteration, status, reason, classic_reason, reused_from, findings, omissions: [...omissions], evidence: [...evidence],
+    ...(step === 'e2e' && exclusions !== undefined ? { exclusions: [...exclusions] } : {}), metrics,
+  };
 }
 
 // How a command step's attempt ended, as its mapping decides: its status, the outcome's reason, the
@@ -258,14 +280,16 @@ export interface CommandOutcome {
 }
 
 // A command step's attempt: no findings; its reasons scrubbed (safeReason; both null without a
-// redaction), its output log as kept (evidence) or why not (omissions), and its seconds from its
-// own start and end, every other measurement null.
-export function commandResult(step: CommandStep, iteration: number, outcome: CommandOutcome, files: Pick<ReviewResult, 'evidence' | 'omissions'>, times: { startedAt: string; endedAt: string }, scrub: Scrub | undefined, attempt: string): ReviewResult {
+// redaction), its files as kept (evidence) or why not (omissions), an e2e attempt's exclusions as
+// given (already redacted), and its seconds from its own start and end, every other measurement
+// null. The files never change its status.
+export function commandResult(step: CommandStep, iteration: number, outcome: CommandOutcome, files: Pick<ReviewResult, 'evidence' | 'omissions' | 'exclusions'>, times: { startedAt: string; endedAt: string }, scrub: Scrub | undefined, attempt: string): ReviewResult {
   const scrubbed = (text: string | null): string | null => (text === null || scrub === undefined ? null : safeReason(text, scrub));
   // No name or setting is measured: the scrub is never asked.
   const metrics = metricsOf({ ...times, role: 'only' }, { freeText: (text) => text });
   return result(step, iteration, outcome.status, [], metrics, attempt, {
     reason: scrubbed(outcome.reason), classic_reason: scrubbed(outcome.classicReason), reused_from: outcome.reusedFrom, omissions: files.omissions, evidence: files.evidence,
+    ...(files.exclusions !== undefined ? { exclusions: files.exclusions } : {}),
   });
 }
 
@@ -378,24 +402,44 @@ export const evidenceFolder = (step: ResultStep, attempt: string): string => `ev
 // The name of an evidence file in its folder: one plain name, no dot first, no folder.
 const EVIDENCE_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*$/u;
 
-// An evidence entry as read back: a file directly in the attempt's own folder.
+// The names an e2e attempt's own files have in its folder: the summary, and a screenshot by its
+// 1-based position in the runner's manifest.
+export const SUMMARY_EVIDENCE = 'summary.txt';
+export const screenshotEvidence = (position: number): string => `failed-${position}.png`;
+const SCREENSHOT_EVIDENCE = /^failed-[1-9][0-9]*\.png$/u;
+
+// Whether a file named name in an attempt's folder may be evidence of kind for step: a log of any
+// command step under any plain name; a summary or a screenshot of an e2e attempt only, under its
+// own name.
+function evidenceNamed(kind: unknown, name: string, step: ResultStep): kind is EvidenceKind {
+  if (kind === 'log') {
+    return EVIDENCE_NAME.test(name);
+  }
+  return step === 'e2e' && ((kind === 'summary' && name === SUMMARY_EVIDENCE) || (kind === 'screenshot' && SCREENSHOT_EVIDENCE.test(name)));
+}
+
+// An evidence entry as read back: a file directly in the attempt's own folder, named as its kind is.
 function readEvidence(value: unknown, step: ResultStep, attempt: string): ResultEvidence | undefined {
   const folder = evidenceFolder(step, attempt);
-  if (!isObject(value) || value.kind !== 'log' || typeof value.path !== 'string' || !value.path.startsWith(folder) || !EVIDENCE_NAME.test(value.path.slice(folder.length))
+  if (!isObject(value) || typeof value.path !== 'string' || !value.path.startsWith(folder) || !evidenceNamed(value.kind, value.path.slice(folder.length), step)
     || typeof value.note !== 'string' || typeof value.producer !== 'string' || typeof value.created_at !== 'string' || !Number.isFinite(Date.parse(value.created_at))) {
     return undefined;
   }
-  return { kind: 'log', path: value.path, note: value.note, producer: value.producer, created_at: value.created_at };
+  return { kind: value.kind as EvidenceKind, path: value.path, note: value.note, producer: value.producer, created_at: value.created_at };
 }
 
-// An omission as read back: a log, with one of the fixed reasons.
+// An omission as read back: one of the kinds, with one of the fixed reasons.
 function readOmission(value: unknown): ResultOmission | undefined {
-  return isObject(value) && value.kind === 'log' && (OMISSION_REASONS as readonly unknown[]).includes(value.reason) ? { kind: 'log', reason: value.reason as OmissionReason } : undefined;
+  return isObject(value) && (OMISSION_KINDS as readonly unknown[]).includes(value.kind) && (OMISSION_REASONS as readonly unknown[]).includes(value.reason)
+    ? { kind: value.kind as OmissionKind, reason: value.reason as OmissionReason }
+    : undefined;
 }
 
-// The fields a result written before the command steps lacks: absent reads as null or [].
+// The fields a result written before the command steps lacks: absent reads as null or []. An e2e
+// attempt's exclusions are an array of strings when present; absent (older results, runs without
+// them) stays absent, and on any other step they are left out.
 function readBeyond(value: Record<string, unknown>, step: ResultStep, attempt: string): Beyond | undefined {
-  const { reason = null, classic_reason: classic = null, reused_from: reused = null, omissions = [], evidence } = value;
+  const { reason = null, classic_reason: classic = null, reused_from: reused = null, omissions = [], evidence, exclusions } = value;
   if (!nullableString(reason) || !nullableString(classic) || !(reused === null || safeLine(reused) !== null) || !Array.isArray(omissions) || !Array.isArray(evidence)) {
     return undefined;
   }
@@ -403,18 +447,26 @@ function readBeyond(value: Record<string, unknown>, step: ResultStep, attempt: s
   if (evidence.length > 0 && !(COMMAND_STEPS as readonly string[]).includes(step)) {
     return undefined;
   }
+  const own = step === 'e2e' ? exclusions : undefined;
+  if (own !== undefined && !(Array.isArray(own) && own.every((entry) => typeof entry === 'string'))) {
+    return undefined;
+  }
   const kept = omissions.map(readOmission);
   const files = evidence.map((entry) => readEvidence(entry, step, attempt));
   if (kept.some((entry) => entry === undefined) || files.some((entry) => entry === undefined)) {
     return undefined;
   }
-  return { reason, classic_reason: classic, reused_from: reused as number | null, omissions: kept as ResultOmission[], evidence: files as ResultEvidence[] };
+  return {
+    reason, classic_reason: classic, reused_from: reused as number | null, omissions: kept as ResultOmission[], evidence: files as ResultEvidence[],
+    ...(own !== undefined ? { exclusions: own as string[] } : {}),
+  };
 }
 
 // A result as read back: the fields of schema version 1 only, each of its type (reason,
-// classic_reason, reused_from and omissions may be missing, from before the command steps);
-// undefined for anything else (another version, a missing or mistyped field, an evidence file
-// outside the attempt's own folder, evidence of a review step), which the reader leaves out.
+// classic_reason, reused_from and omissions may be missing, from before the command steps; an e2e
+// attempt's exclusions are optional, and left out on any other step); undefined for anything else
+// (another version, a missing or mistyped field, an evidence file outside the attempt's own folder
+// or not named as its kind is, evidence of a review step), which the reader leaves out.
 export function parseResult(value: unknown): ReviewResult | undefined {
   if (!isObject(value) || value.schema_version !== RESULT_SCHEMA_VERSION || !(RESULT_STEPS as readonly unknown[]).includes(value.step) || typeof value.attempt !== 'string' || !ATTEMPT_ID.test(value.attempt)) {
     return undefined;

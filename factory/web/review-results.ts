@@ -4,8 +4,9 @@
 // review steps' and the command steps' attempts (the detail's review_results,
 // src/review-results.ts), grouped by step in the pipeline's order, the Task check's as
 // ticket-level; each attempt with its iteration, its status, its findings by severity and its
-// measurements; a command step's with its duration, reason, omitted logs and a link to each kept
-// output log. Hidden while the job has none; drawn again
+// measurements; a command step's with its duration, reason, omitted files and a link to each kept
+// file (output log; an e2e attempt's summary and failed-spec screenshots), and an e2e attempt's
+// excluded known failures. Hidden while the job has none; drawn again
 // only when what it shows changed. A classic script, loaded in order with defer, sharing the page's
 // globals with the others. This file has no import or export on purpose: the compiler keeps it a
 // script, so its top-level names stay the page's globals.
@@ -99,9 +100,37 @@ function rrFinding(finding: ReviewResultFindingRow, iteration: number | null): H
   return node;
 }
 
+// The link that opens an attempt's evidence file (GET api/jobs/<ws>/<ticket>/evidence) in a tab
+// of its own, with text as its words and the file's note as its title.
+function rrEvidenceLink(result: ReviewResultRow, file: ReviewResultRow['evidence'][number], text: string): HTMLElement {
+  const link = el('a', 'mono', text);
+  link.href = `api/jobs/${jobPath(ui.job ?? '')}/evidence?attempt=${encodeURIComponent(result.attempt)}&path=${encodeURIComponent(file.path)}`;
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  link.title = file.note;
+  return link;
+}
+
+// One kept file of an attempt on a line of its own: an output log by its name with its note after
+// it, an e2e summary as "Summary", a failed spec's screenshot by its spec's label (its note), or by
+// its file's name when the label is empty or blank, so every screenshot has a link to click.
+function rrEvidenceLine(result: ReviewResultRow, file: ReviewResultRow['evidence'][number]): HTMLElement {
+  const line = el('div', 'expected');
+  const name = file.path.slice(file.path.lastIndexOf('/') + 1);
+  if (file.kind === 'summary') {
+    line.append(rrEvidenceLink(result, file, 'Summary'));
+  } else if (file.kind === 'screenshot') {
+    line.append(el('span', 'muted', 'Failed: '), rrEvidenceLink(result, file, file.note.trim() === '' ? name : file.note));
+  } else {
+    line.append(rrEvidenceLink(result, file, name), el('span', 'muted', ` (${file.note})`));
+  }
+  return line;
+}
+
 // A command step's attempt after its status and iteration: its duration and the run a reuse took
-// over, its reason and the classic one when it says more, each omitted log with why, and each kept
-// file as a link that opens it (GET api/jobs/<ws>/<ticket>/evidence) in a tab of its own.
+// over, its reason and the classic one when it says more, each omitted file with why, each kept
+// file as a link that opens it in a tab of its own (rrEvidenceLine), and an e2e attempt's
+// exclusions as a list.
 function rrCommandFacts(node: HTMLElement, result: ReviewResultRow): void {
   const facts = [result.metrics.seconds === null ? 'duration unknown' : rrSeconds(result.metrics.seconds)];
   if (result.reused_from !== null) {
@@ -118,14 +147,18 @@ function rrCommandFacts(node: HTMLElement, result: ReviewResultRow): void {
     node.append(el('div', 'expected', `No ${omission.kind}: ${omission.reason}`));
   }
   for (const file of result.evidence) {
-    const link = el('a', 'mono', file.path.slice(file.path.lastIndexOf('/') + 1));
-    link.href = `api/jobs/${jobPath(ui.job ?? '')}/evidence?attempt=${encodeURIComponent(result.attempt)}&path=${encodeURIComponent(file.path)}`;
-    link.target = '_blank';
-    link.rel = 'noopener noreferrer';
-    link.title = file.note;
-    const line = el('div', 'expected');
-    line.append(link, el('span', 'muted', ` (${file.note})`));
-    node.append(line);
+    node.append(rrEvidenceLine(result, file));
+  }
+  if (Array.isArray(result.exclusions)) {
+    const box = el('div', 'expected');
+    box.dataset.exclusions = '';
+    box.append(el('span', 'muted', result.exclusions.length === 0 ? 'Excluded known failures: none' : 'Excluded known failures:'));
+    if (result.exclusions.length > 0) {
+      const list = el('ul', 'exclusions');
+      list.append(...result.exclusions.map((spec) => el('li', 'mono', spec)));
+      box.append(list);
+    }
+    node.append(box);
   }
 }
 

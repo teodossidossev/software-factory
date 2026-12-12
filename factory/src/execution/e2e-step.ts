@@ -114,13 +114,14 @@ export class E2eStep {
     let ended: (value: E2eResult) => void = () => undefined;
     const end = new Promise<E2eResult>((resolve) => (ended = resolve));
     let queued: Promise<void> | undefined;
-    // Where the command runs and its output as it comes, for the run's shadow result (#tested).
+    // Where the command runs, its output as it comes and its runner's report, for the run's shadow
+    // result (#tested).
     const output = new OutputTail();
     const shadow: CommandRun = { cwd: job.worktree ?? '', output };
     running.controller.signal.addEventListener('abort', () => (queued = locks.locked(async () => this.#tested(job, running, run, await end, context, shadow))), { once: true });
     let result: E2eResult;
     try {
-      result = await this.#locked(job, workspace, settings, running.controller.signal, run, output);
+      result = await this.#locked(job, workspace, settings, running.controller.signal, run, shadow);
     } catch (error) {
       // Not one of the reasons #locked gives (an event that could not be written): no run.
       result = this.#unavailable(settings, run, `the e2e run could not be prepared: ${errorMessage(error)}`);
@@ -130,9 +131,10 @@ export class E2eStep {
   }
 
   // The run's inputs, then the run under the host-wide e2e lock, which is let go before this
-  // returns, however the run ends (its command's output also to output). A run that cannot happen
-  // is unavailable with its reason; the signal's abort, during the wait for the lock too, is aborted.
-  async #locked(job: Job, workspace: Workspace, settings: E2eRunSettings, signal: AbortSignal, run: string, output: OutputTail): Promise<E2eResult> {
+  // returns, however the run ends (its command's output also to shadow's output, its runner's
+  // report to shadow's artifacts). A run that cannot happen is unavailable with its reason; the
+  // signal's abort, during the wait for the lock too, is aborted.
+  async #locked(job: Job, workspace: Workspace, settings: E2eRunSettings, signal: AbortSignal, run: string, shadow: CommandRun): Promise<E2eResult> {
     const { config } = this.#ports.settings;
     const { workspace: name, ticket, iteration } = job;
     let meta: IterationMeta;
@@ -179,7 +181,8 @@ export class E2eStep {
       await this.#store.jobs.appendEvent(name, ticket, { ts: now(), iteration, type: 'e2e_started', run, command: settings.command, ports });
       return await runE2eCommand({
         command: settings.command, cwd: job.worktree!, hidden, ports, changed: changedPaths(meta), baseCommit,
-        timeoutMs: config.e2eTimeoutMs ?? DEFAULT_E2E_TIMEOUT_MS, since: granted, signal, onOutput: (chunk) => output.push(chunk),
+        timeoutMs: config.e2eTimeoutMs ?? DEFAULT_E2E_TIMEOUT_MS, since: granted, signal, onOutput: (chunk) => shadow.output?.push(chunk),
+        onArtifacts: (artifacts) => (shadow.artifacts = artifacts),
       });
     } finally {
       await lock.release();

@@ -291,10 +291,10 @@ export function readHandlers(ctx: DashboardContext) {
   }
 
   // GET api/jobs/<ws>/<ticket>/evidence?attempt=<id>&path=<path>: one evidence file of a command
-  // step's attempt as text/plain, read fresh: only a file that attempt's result (of an iteration up
-  // to the job's) lists, a regular file of at most MAX_EVIDENCE_BYTES in the attempt's own folder of
-  // the job's directory, no link on the way (evidenceBytes). Anything else, another key or a
-  // repeated one too, is an empty 404.
+  // step's attempt, read fresh: a screenshot as image/png, every other file as text/plain; only a
+  // file that attempt's result (of an iteration up to the job's) lists, a regular file within its
+  // kind's bound (evidenceLimit) in the attempt's own folder of the job's directory, no link on the
+  // way (evidenceBytes). Anything else, another key or a repeated one too, is an empty 404.
   async function evidenceRead({ res, query }: GetRequest, job: Job): Promise<void> {
     const keys = [...query.keys()];
     const attempt = query.get('attempt');
@@ -305,7 +305,9 @@ export function readHandlers(ctx: DashboardContext) {
       empty(res, 404);
       return;
     }
-    body(res, 'text/plain; charset=utf-8', bytes);
+    // The kind evidenceBytes bounded the file by: the result's first entry at path.
+    const kind = result!.evidence.find((entry) => entry.path === path)!.kind;
+    body(res, kind === 'screenshot' ? 'image/png' : 'text/plain; charset=utf-8', bytes);
   }
 
   // GET api/stats?days=7|30|90[&workspace=<name>]: the Stats page's payload. Any other

@@ -37,10 +37,14 @@
 // used some; a zero USD beside an attempt's own known tokens is measured), is unknown; an interval
 // that is missing or runs backwards too. A Task whose measurements of a kind are all unknown has no
 // value for it (null). The payload holds
-// identifiers, counts, times, measurements and coverage only.
+// identifiers, counts, times, measurements and coverage only. For one workspace it also holds the
+// budget calibration (src/budget-calibration.ts) of the same scan's runs, before the receipts, the
+// ticket histories and the Task checks are read.
 import type { AnsweredQuestion } from './coordinator.js';
 import { approvalTimes, coordinatorAnswers, implementerAnswers, interval, measure, responsesOf, seriesOf, weekResponses } from './goals-decisions.js';
-import { type AcceptMark, type Attempt, GoalsRecords, type JobFacts, type ReadableDir, sameTime, type TokenRole, usdOf } from './goals-records.js';
+import { type BudgetCalibration, calibrateBudgets } from './budget-calibration.js';
+import { type AcceptMark, GoalsRecords, type JobFacts, type ReadableDir, sameTime, type TokenRole, usdOf } from './goals-records.js';
+import { attemptsThrough, tokensOf } from './goals-usage.js';
 import { type JobStore, sameMr, type TaskPoints, TERMINAL_STATES } from './jobs.js';
 import { STATS_CACHE_MS, STATS_MAX_JOBS } from './stats.js';
 import { type HistoryEvent, TicketHistory } from './ticket-history.js';
@@ -192,6 +196,9 @@ export interface GoalsPayload {
   // landing time.
   coverage: { completed: number; pointed: number; undated: GoalsTicketRef[] };
   notes: GoalsNotes;
+  // The chosen workspace's budget calibration (src/budget-calibration.ts) from the same scan; null
+  // when no workspace is chosen (All workspaces).
+  budget_calibration: BudgetCalibration | null;
 }
 
 export interface GoalsOptions {
@@ -224,24 +231,6 @@ function weeksBetween(first: string, last: string): string[] {
     weeks.push(week);
   }
   return weeks.reverse();
-}
-
-// A measurement as known (its value) or unknown (null). Codex's tokens, and the Claude tokens of a
-// Task check's or a last review's sidecar, count input plus output once (cached input is part of
-// input), and are unknown when every count is zero. A USD: usdOf of src/goals-records.ts (a zero
-// known only beside the attempt's own known tokens).
-const tokensOf = (tokens: Attempt['codex'] | Attempt['claude']): number | null =>
-  tokens === null || tokens === undefined || tokens.input + tokens.cached_input + tokens.output <= 0 ? null : tokens.input + tokens.output;
-
-// The attempts that started up to the landing; one without a start, which no time places before or
-// after it, stays with its usage unknown.
-function attemptsThrough(attempts: readonly Attempt[], landing: string): Attempt[] {
-  return attempts.flatMap((attempt): Attempt[] => {
-    if (attempt.started_at === null) {
-      return [{ ...attempt, ...('usd' in attempt ? { usd: null } : {}), ...('codex' in attempt ? { codex: null } : {}), ...('claude' in attempt ? { claude: null } : {}) }];
-    }
-    return timeMs(attempt.started_at) <= timeMs(landing) ? [attempt] : [];
-  });
 }
 
 // The host's merge time of a landing: the mark's own, else that of the landing job's merged merge
@@ -404,6 +393,7 @@ export class Goals {
     }
     // Only a finished or archived job can have landed, or be an earlier run of a Task that did.
     const tasks = new Map<string, JobFacts[]>();
+    const runs: JobFacts[] = [];
     for (const dir of readable) {
       if (!dir.archived && !TERMINAL_STATES.includes(dir.job.state)) {
         continue;
@@ -411,9 +401,13 @@ export class Goals {
       const facts = await this.records.job(dir);
       notes.unreadable += facts.unreadable;
       notes.events_skipped += facts.events === 'skipped' ? 1 : 0;
+      runs.push(facts);
       const key = `${facts.workspace}/${facts.ticket}`;
       tasks.set(key, [...(tasks.get(key) ?? []), facts]);
     }
+    // The calibration counts the scan's omissions so far: the runs' own, not the receipts', the
+    // ticket histories' or the Task checks' read below.
+    const budget = workspace === null ? null : calibrateBudgets(workspace, runs, now, { ...notes });
 
     const tickets: GoalsTicket[] = [];
     const undated: GoalsTicketRef[] = [];
@@ -445,7 +439,7 @@ export class Goals {
     return {
       generated_at: now.toISOString(), workspace, workspaces: await this.#jobs.workspaceNames(), weeks,
       coverage: { completed: tickets.length, pointed: tickets.filter((ticket) => ticket.points !== null).length, undated: undated.sort((a, b) => `${a.workspace}/${a.ticket}`.localeCompare(`${b.workspace}/${b.ticket}`)) },
-      notes,
+      notes, budget_calibration: budget,
     };
   }
 

@@ -4,7 +4,8 @@
 // add|list|remove`, `sf status|watch|dashboard` (reading the state directory directly), `sf
 // check-task` (a Task check, run here and stored in the state directory), `sf rules`
 // (the coding rules, read here), `sf notify-test`, `sf info`, `sf metrics` (the gate's
-// cost and yield, reading the state directory directly), `sf smoke` (the live smoke test,
+// cost and yield) and `sf budget` (a workspace's budget calibration), both reading the state
+// directory directly (src/metrics-cli.ts), `sf smoke` (the live smoke test,
 // src/live-smoke.ts: its own sf processes on a throwaway repository and state) and `sf
 // run`, the job's runner that sf serve starts (src/runner.ts), and `sf digest [--now]`
 // (the morning digest, through the socket of sf serve), `sf service` (sf serve as a systemd user
@@ -42,7 +43,7 @@ import { writeFileAtomic } from './atomic.js';
 import { callSocket, listenSocket, socketPath } from './ipc.js';
 import { type Job, type JobState, JobStore } from './jobs.js';
 import { localTime } from './local-time.js';
-import { collectMetrics, metricsLines } from './metrics.js';
+import { budgetCommand, metrics } from './metrics-cli.js';
 import { passWanted, QueueStore, RunQueue } from './queue.js';
 import { followJobs, lockPath, runJob } from './runner.js';
 import { applyNetDefaults } from './net-defaults.js';
@@ -1384,20 +1385,6 @@ async function guard(args: string[]): Promise<void> {
   console.log(`No hits in ${commits.length} commits.`);
 }
 
-// `sf metrics`: the gate's runs, tokens, items and yield per job and in total.
-async function metrics(args: string[]): Promise<void> {
-  const { values, positionals } = parseArgs({ args, allowPositionals: true, strict: true, options: { since: { type: 'string' }, json: { type: 'boolean' } } });
-  if (positionals.length > 1) {
-    throw new UsageError(`unexpected argument "${positionals[1]}".`);
-  }
-  const since = values.since;
-  if (since !== undefined && (!/^\d{4}-\d{2}-\d{2}$/.test(since) || Number.isNaN(Date.parse(since)) || new Date(since).toISOString().slice(0, 10) !== since)) {
-    throw new UsageError(`--since must be a date YYYY-MM-DD, got "${since}".`);
-  }
-  const result = await collectMetrics(new JobStore(stateDir()), { workspace: positionals[0], since });
-  console.log(values.json === true ? JSON.stringify(result, null, 2) : metricsLines(result).join('\n'));
-}
-
 // Whether an sf serve answers on the state directory's socket.
 async function serveAnswers(): Promise<boolean> {
   try {
@@ -1571,6 +1558,10 @@ async function main(argv: string[]): Promise<void> {
   }
   if (command === 'metrics') {
     await metrics(rest);
+    return;
+  }
+  if (command === 'budget') {
+    await budgetCommand(rest);
     return;
   }
   if (command === 'guard') {

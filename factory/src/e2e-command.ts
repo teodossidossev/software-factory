@@ -13,7 +13,9 @@
 // the base commit (E2E_BASE_COMMIT), and names its failing tests on lines that begin with
 // "E2E-FAILED: ", which the runner collects as the output comes (and hands on to the caller's
 // reader, when given). The run directory (0700, read-only
-// in the sandbox) goes when the run ends, however it ends but by the runner's own SIGKILL. Also the
+// in the sandbox) goes when the run ends, however it ends but by the runner's own SIGKILL; its one
+// writable child, the run's own artifact folder (E2E_ARTIFACT_DIR, src/e2e-artifacts.ts), is
+// collected once the sandbox has exited and goes before it. Also the
 // run's record, the Fix section of a failure, the MR text's ### Checks line and the e2e events.
 // This module knows processes, sockets and text; it knows nothing about jobs or the host-wide lock.
 import { chmod, copyFile, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
@@ -23,6 +25,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
+import { collectArtifacts, E2E_ARTIFACT_ENV, type E2eArtifacts, makeArtifactFolder, removeArtifactFolder, SETUP_FAILED } from './e2e-artifacts.js';
 import {
   durationText, failureText, fence, fixEnding, fixOutput, inlineCommand, runTestCommand, type TestsOutcome, type TestsRecord,
 } from './test-command.js';
@@ -68,6 +71,11 @@ export interface E2eRun {
   tmp?: string;
   // Each chunk of the command's output as it comes, by its stream, after the failing tests' reader.
   onOutput?: (chunk: Buffer, stream: 'stdout' | 'stderr') => void;
+  // The runner's report (src/e2e-artifacts.ts), once per run that got as far as its command's
+  // sandbox and was not aborted, collected after the sandbox exited and before the run directory
+  // goes; SETUP_FAILED when the artifact folder could not be set up (the run went on without
+  // E2E_ARTIFACT_DIR).
+  onArtifacts?: (artifacts: E2eArtifacts) => void;
 }
 
 // One run of the e2e command: a test run's record with the ports it could reach and the failing
@@ -454,8 +462,9 @@ interface RunEnds {
 
 // The run with its directory made: the changed paths, the forwarder and the bridges, the command
 // under the same limit from the same start (runTestCommand: none left once its sandbox is
-// prepared, timed out without starting it), then the ports again after a failure. The record
-// starts at since, so a timeout names the whole limit.
+// prepared, timed out without starting it), then the ports again after a failure (classicEnd),
+// and only then the runner's report collected and its folder removed. The record starts at since,
+// so a timeout names the whole limit.
 async function inRunDirectory(run: E2eRun, dir: string, ports: number[], bridges: Bridges, ends: RunEnds): Promise<E2eResult> {
   const { unavailable } = ends;
   await chmod(dir, 0o700);
@@ -473,27 +482,56 @@ async function inRunDirectory(run: E2eRun, dir: string, ports: number[], bridges
     wrapper = [process.execPath, forwarder, dir, ...ports.map(String), '--'];
   }
   const failed = new FailedTests();
-  // The same limit from the same start: runTestCommand checks it once its sandbox is prepared.
-  const result = await runTestCommand({
-    command: run.command, cwd: run.cwd, hidden: run.hidden, timeoutMs: run.timeoutMs, since: ends.startedAt.getTime(), signal: run.signal,
-    ...(run.now !== undefined ? { now: run.now } : {}), ...(run.env !== undefined ? { env: run.env } : {}), mounts: ['--ro-bind', dir, dir],
-    ...(wrapper !== undefined ? { wrapper } : {}),
-    extraEnv: { E2E_CHANGED_FILES: changedFiles, E2E_BASE_COMMIT: run.baseCommit }, onOutput: (chunk, stream) => {
-      failed.push(chunk, stream);
-      run.onOutput?.(chunk, stream);
-    },
-  });
-  if (result.aborted) {
-    return result;
+  // The run's own artifact folder, the only writable place of the run directory; without it the
+  // run goes on without the variable.
+  const artifacts = await makeArtifactFolder(dir);
+  try {
+    // The same limit from the same start: runTestCommand checks it once its sandbox is prepared.
+    const result = await runTestCommand({
+      command: run.command, cwd: run.cwd, hidden: run.hidden, timeoutMs: run.timeoutMs, since: ends.startedAt.getTime(), signal: run.signal,
+      ...(run.now !== undefined ? { now: run.now } : {}), ...(run.env !== undefined ? { env: run.env } : {}),
+      mounts: ['--ro-bind', dir, dir, ...(artifacts !== undefined ? ['--bind', artifacts, artifacts] : [])],
+      ...(wrapper !== undefined ? { wrapper } : {}),
+      extraEnv: { E2E_CHANGED_FILES: changedFiles, E2E_BASE_COMMIT: run.baseCommit, ...(artifacts !== undefined ? { [E2E_ARTIFACT_ENV]: artifacts } : {}) },
+      onOutput: (chunk, stream) => {
+        failed.push(chunk, stream);
+        run.onOutput?.(chunk, stream);
+      },
+    });
+    if (result.aborted) {
+      return result;
+    }
+    // The classic outcome first, its port probe included, so nothing of the report delays it.
+    const ended = await classicEnd(run, { ...result.record, ports, failed_tests: failed.finish() }, bridges);
+    // After the sandbox exited, before the run directory goes: an aborted run (during the probe
+    // too) hands nothing on. The report is shadow evidence only: nothing of it changes the record.
+    if (!ended.aborted && run.onArtifacts !== undefined) {
+      const report = artifacts === undefined ? SETUP_FAILED : await collectArtifacts(artifacts);
+      try {
+        run.onArtifacts(report);
+      } catch (error) {
+        console.error(`The e2e run's report could not be handed on (${errorText(error)}).`);
+      }
+    }
+    return ended;
+  } finally {
+    // However the run ended: what the runner left there goes, unreadable folders too.
+    if (artifacts !== undefined) {
+      await removeArtifactFolder(artifacts).catch((error: unknown) => console.error(`The e2e artifact folder could not be removed (${errorText(error)}).`));
+    }
   }
-  const record: E2eRecord = { ...result.record, ports, failed_tests: failed.finish() };
-  // A run that failed by its exit or its timeout (no reason) may have failed because the backend
-  // went away: then it is unavailable, with that reason. One that failed with a reason of its own,
-  // a changed watched path (configChangedReason, src/test-command.ts) or a watched path that is a
-  // link, stays failed with it, as a config change overrides every outcome of the test step.
+}
+
+// How a run whose command ended ends. A run that failed by its exit or its timeout (no reason) may
+// have failed because the backend went away: then it is unavailable, with that reason (the ports
+// probed again at once, the bridges closed first). One that failed with a reason of its own, a
+// changed watched path (configChangedReason, src/test-command.ts) or a watched path that is a link,
+// stays failed with it, as a config change overrides every outcome of the test step. The signal's
+// abort during the probe is aborted.
+async function classicEnd(run: E2eRun, record: E2eRecord, bridges: Bridges): Promise<E2eResult> {
   if (record.outcome === 'failed' && record.reason === undefined) {
     await bridges.close();
-    const silent = await silentPort(ports, run.signal);
+    const silent = await silentPort(record.ports, run.signal);
     if (run.signal.aborted) {
       return { aborted: true };
     }

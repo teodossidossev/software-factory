@@ -303,8 +303,14 @@ interface JobDetail {
     reason: string | null;
     classic_reason: string | null;
     reused_from: number | null;
-    omissions: Array<{ kind: 'log'; reason: 'redaction unavailable' | 'output withheld' | 'write failed' }>;
-    evidence: Array<{ kind: 'log'; path: string; note: string; producer: string; created_at: string }>;
+    omissions: Array<{
+      kind: 'log' | 'summary' | 'screenshot' | 'exclusions' | 'artifacts';
+      reason: 'redaction unavailable' | 'output withheld' | 'write failed' | 'unsafe path' | 'too large' | 'invalid';
+    }>;
+    // A command's output log; an e2e attempt's summary and failed-spec screenshots (note: the spec).
+    evidence: Array<{ kind: 'log' | 'summary' | 'screenshot'; path: string; note: string; producer: string; created_at: string }>;
+    // An e2e attempt's known failures its run skipped; absent when it reported none.
+    exclusions?: string[];
     findings: Array<{ severity: 'blocker' | 'major' | 'nit' | 'advice'; path: string | null; line: number | null; text: string; source: string }>;
     // The measurements; codex: the Task check's supplemental Codex part's, when it ran.
     metrics: {

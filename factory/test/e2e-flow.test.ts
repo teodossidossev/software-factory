@@ -5,7 +5,8 @@
 // 127 is e2e_unavailable and Retry runs only the e2e command again; a listed port that does not
 // answer is e2e_unavailable; a job waits for the host-wide e2e lock another holds, and Abort ends
 // the wait; SF_E2E_TIMEOUT_MS; a workspace without e2e_command prepares the MR as before; each run
-// of one iteration keeps its own unified result and output log.
+// of one iteration keeps its own unified result and output log; the runner's report (summary,
+// failed-spec screenshots, exclusions) is kept as evidence of its attempt only.
 import assert from 'node:assert/strict';
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
 import { mkdir, readdir, readFile } from 'node:fs/promises';
@@ -418,6 +419,60 @@ test('E2E-9: each run of one iteration (unavailable, Retry, Retry) keeps its own
     assert.equal(/evidence|result-|output\.log/u.test(text), false, text);
     // One e2e event per run, as before.
     assert.equal((await ofType(env, 'e2e')).length, 3);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('E2E-10: the runner\'s report: a failure keeps its summary and failed-spec screenshot as evidence, a pass its exclusions; the classic Fix, records, stops and MR text are as without them', async () => {
+  const command = [
+    'd="$E2E_ARTIFACT_DIR"',
+    'if grep -q two README.md; then printf \'["known.cy.ts › skipped"]\' > "$d/exclusions.json"; printf \'all passing\\n\' > "$d/summary.txt"; exit 0; fi',
+    'printf \'2 failing\\n\' > "$d/summary.txt"', 'printf \'\\211PNG\\r\\n\\032\\nshot\' > "$d/login.png"',
+    'printf \'[{"spec":"login.cy.ts › shows an error","file":"login.png"},{"spec":"x","file":"../escape.png"}]\' > "$d/screenshots.json"',
+    'echo "E2E-FAILED: login.cy.ts › shows an error"', 'exit 1',
+  ].join('; ');
+  const { env, repo } = await e2eEnv('e2e-report', { test: 'exit 0', e2e: command }, { SF_REVIEW: 'on' });
+  await script(env, [
+    { write: { 'README.md': 'one\n' }, text: 'iteration 1' },
+    { write: { 'README.md': 'two\n' }, text: 'iteration 2' },
+    { write: { '.software-factory/T-1.mr.md': mrText() }, text: 'prepared' },
+  ]);
+  const clean = { output: { verdict: 'clean', summary: 'Right.', items: [], accepted_sensitive: [] } };
+  await reviewScript(env, [clean, clean]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'ready_for_human_review', 2);
+    const [failed, passed, ...more] = await e2eResults(env);
+    assert.deepEqual(more, []);
+    assert.deepEqual([failed!.iteration, failed!.status, failed!.reason, 'exclusions' in failed!], [1, 'fail', 'exit 1', false]);
+    const folder = `evidence/e2e/${failed!.attempt}/`;
+    assert.deepEqual(failed!.evidence.map((entry) => [entry.kind, entry.path, entry.note, entry.producer]), [
+      ['log', `${folder}output.log`, "the command's combined stdout and stderr, redacted", 'e2e'],
+      ['summary', `${folder}summary.txt`, 'e2e run summary', 'e2e'],
+      ['screenshot', `${folder}failed-1.png`, 'login.cy.ts › shows an error', 'e2e'],
+    ]);
+    assert.deepEqual(failed!.omissions, [{ kind: 'screenshot', reason: 'unsafe path' }]);
+    assert.equal(await readFile(join(jobDir(env), folder, 'summary.txt'), 'utf8'), '2 failing\n');
+    assert.deepEqual(await readFile(join(jobDir(env), folder, 'failed-1.png')), Buffer.concat([Buffer.from([0x89]), Buffer.from('PNG\r\n\x1a\nshot', 'latin1')]));
+    // A pass with exclusions stays a pass and lists them (its command printed nothing: no log).
+    assert.deepEqual([passed!.iteration, passed!.status, passed!.exclusions, passed!.evidence.map((entry) => entry.kind), passed!.omissions], [2, 'pass', ['known.cy.ts › skipped'], ['summary'], []]);
+    assert.equal(await readFile(join(jobDir(env), passed!.evidence[0]!.path), 'utf8'), 'all passing\n');
+    // The classic side: the records, one E2E Fix with the failing test, and an MR text without any of the report.
+    const [first, second] = [await record(env, 'e2e', 1), await record(env, 'e2e', 2)];
+    assert.deepEqual([first.outcome, first.failed_tests, second.outcome, second.failed_tests], ['failed', ['login.cy.ts › shows an error'], 'passed', []]);
+    const task = await taskText(repo);
+    assert.equal(task.match(/^## Fix \d+: E2E$/gmu)?.length, 1, task);
+    // (The command itself, quoted in both, names the runner's files; the report's contents and the
+    // evidence do not appear.)
+    const stored = (text: string): boolean => text.includes(failed!.attempt) || text.includes(passed!.attempt) || /evidence\/|failed-1\.png|e2e run summary|Excluded known failures/u.test(text);
+    assert.equal(stored(task), false, task);
+    const text = await readFile(join(jobDir(env), 'mr.md'), 'utf8');
+    assert.ok(text.includes(' (e2e): passed in '), text);
+    assert.equal(stored(text), false, text);
+    // The e2e event of each run came after its result, as before: one per run.
+    assert.deepEqual((await ofType(env, 'e2e')).map((event) => event.outcome), ['failed', 'passed']);
   } finally {
     await stop(served);
   }

@@ -2,8 +2,9 @@
 // sandbox whose network reaches only the listed host ports through the factory's forwarder and
 // bridge (a listed port answers, an unlisted one refuses, nothing outside answers, the run directory
 // is read-only), the ports probed before and after a failure, the changed paths and the base commit
-// in the environment, the failing tests the output names, nothing left after any ending, and the
-// texts and event of a run. The tests that need the real sandbox skip where it cannot start
+// in the environment, the failing tests the output names, the run's own writable artifact folder
+// (fresh per run, its report handed on after the sandbox exited, nothing handed on after an abort,
+// gone after every ending), nothing left after any ending, and the texts and event of a run. The tests that need the real sandbox skip where it cannot start
 // (bubblewrapStarts, test/support/harness.ts); the runs without ports run in the harness's fake
 // bwrap there (an exec of the command, no sandbox), as do the forwarder's own tests, which run it
 // alone, outside any sandbox, on a free port.
@@ -19,6 +20,7 @@ import { fileURLToPath } from 'node:url';
 import {
   E2E_FAILED_PREFIX, E2E_PORT_PROBE_MS, type E2eRecord, e2eChecksLine, e2eFixContent, FailedTests, MAX_FAILED_TESTS, runE2eCommand,
 } from '../src/e2e-command.js';
+import type { E2eArtifacts } from '../src/e2e-artifacts.js';
 import { E2E_RUNNER, e2eEvent } from '../src/execution/events.js';
 import { bwrapArgs, cleanOutput, configChangedReason, type TestsRecord } from '../src/test-command.js';
 import { BWRAP_CANNOT_START, bubblewrapStarts, fakeBwrapBin } from './support/harness.js';
@@ -346,11 +348,115 @@ sandboxTest('EC-7 without ports no forwarder and no socket: the test sandbox wit
     'server.close();',
     'const dir = dirname(process.env.E2E_CHANGED_FILES);',
     "let wrote; try { await writeFile(join(dir, 'x'), 'x'); wrote = 'wrote'; } catch (e) { wrote = 'refused'; }",
-    "console.log(`loopback ${local} entries ${(await readdir(dir)).join(',')} write ${wrote}`);",
+    "console.log(`loopback ${local} entries ${(await readdir(dir)).sort().join(',')} write ${wrote}`);",
   ].join('\n'));
   const record = await recordOf(`'${process.execPath}' loop-probe.mjs`);
-  assert.equal(record.output, 'loopback true entries changed-files write refused\n', record.output);
+  assert.equal(record.output, 'loopback true entries artifacts,changed-files write refused\n', record.output);
   assert.deepEqual([record.outcome, record.ports], ['passed', []]);
+});
+
+// A runner's report: the summary, the exclusions, a PNG and the manifest that declares it, written
+// into E2E_ARTIFACT_DIR; then the folder's mode and path printed.
+const REPORT = [
+  'd="$E2E_ARTIFACT_DIR"', 'printf \'3 passing\\n\' > "$d/summary.txt"', 'printf \'["known.cy.ts"]\' > "$d/exclusions.json"',
+  'printf \'\\211PNG\\r\\n\\032\\npixels\' > "$d/a.png"', 'printf \'[{"spec":"login.cy.ts","file":"a.png"}]\' > "$d/screenshots.json"',
+  'printf \'%s %s\\n\' "$(stat -c %a "$d")" "$d"',
+].join('; ');
+
+// A run's record with the reports onArtifacts was given.
+async function withArtifacts(command: string, extra: Partial<Run> = {}): Promise<{ record: E2eRecord; reports: E2eArtifacts[] }> {
+  const reports: E2eArtifacts[] = [];
+  const record = await recordOf(command, { env: anyBwrap(), onArtifacts: (artifacts) => reports.push(artifacts), ...extra });
+  return { record, reports };
+}
+
+test('E2E_ARTIFACT_DIR: a fresh private folder of the run directory, writable in the sandbox; the report collected once after the sandbox exited, and the folder gone with the run directory', async () => {
+  const { record, reports } = await withArtifacts(`${REPORT}; [ "$(dirname "$E2E_ARTIFACT_DIR")" = "$(dirname "$E2E_CHANGED_FILES")" ] || exit 9; exit 1`);
+  assert.deepEqual([record.outcome, record.exit_code], ['failed', 1], record.output);
+  const [mode, folder] = record.output.trim().split(' ');
+  assert.equal(mode, '700');
+  assert.match(folder!, /\/sf-e2e-\d+-[^/]+\/artifacts$/u);
+  assert.deepEqual(reports, [{
+    summary: '3 passing\n', exclusions: ['known.cy.ts'], omissions: [],
+    screenshots: [{ index: 1, spec: 'login.cy.ts', png: Buffer.concat([Buffer.from([0x89]), Buffer.from('PNG\r\n\x1a\npixels', 'latin1')]) }],
+  }]);
+  assert.equal(existsSync(folder!), false);
+  assert.deepEqual(await leftDirs(), []);
+  if (!bubblewrapStarts()) {
+    // The fake bubblewrap's log: the folder bound writable after the run directory's read-only bind.
+    const argv = JSON.parse((await readFile(join(root, 'fake-bwrap.log'), 'utf8')).trim().split('\n').at(-1)!).argv as string[];
+    const at = argv.findIndex((arg, index) => arg === '--bind' && argv[index + 1] === folder);
+    assert.deepEqual(argv.slice(at, at + 3), ['--bind', folder, folder]);
+    assert.deepEqual(argv.slice(at - 3, at), ['--ro-bind', dirname(folder!), dirname(folder!)]);
+  }
+
+  // A retry: a fresh folder, empty, at another path.
+  const again = await withArtifacts('ls -A "$E2E_ARTIFACT_DIR"; echo "$E2E_ARTIFACT_DIR"');
+  assert.equal(again.record.outcome, 'passed');
+  const second = again.record.output.trim();
+  // ls listed nothing before the path: the folder was empty.
+  assert.equal(again.record.output, `${second}\n`);
+  assert.match(second, /\/artifacts$/u);
+  assert.notEqual(second, folder);
+  assert.deepEqual(again.reports, [{ screenshots: [], omissions: [] }]);
+});
+
+test('the legacy runner writes no report: the usual record and output, and an empty report without omissions; a timeout collects, an abort hands nothing on, and nothing is left either way', async () => {
+  const legacy = await withArtifacts('echo "E2E-FAILED: a.cy.ts"; echo done; exit 1');
+  assert.deepEqual([legacy.record.outcome, legacy.record.output, legacy.record.failed_tests], ['failed', 'E2E-FAILED: a.cy.ts\ndone\n', ['a.cy.ts']]);
+  assert.deepEqual(legacy.reports, [{ screenshots: [], omissions: [] }]);
+
+  const slow = await withArtifacts(`printf 'partial\\n' > "$E2E_ARTIFACT_DIR/summary.txt"; ${uniqueSleep()}`, { timeoutMs: 1000 });
+  assert.deepEqual([slow.record.outcome, slow.record.timed_out], ['failed', true]);
+  assert.deepEqual(slow.reports, [{ summary: 'partial\n', screenshots: [], omissions: [] }]);
+  assert.deepEqual(await leftDirs(), []);
+
+  const sleep = uniqueSleep();
+  const controller = new AbortController();
+  const reports: E2eArtifacts[] = [];
+  const result = run(`printf 's\\n' > "$E2E_ARTIFACT_DIR/summary.txt"; ${sleep}`, { env: anyBwrap(), signal: controller.signal, onArtifacts: (artifacts) => reports.push(artifacts) });
+  await until(async () => (await processesWith(sleep)).length > 0, 'the command to start');
+  controller.abort();
+  assert.deepEqual(await result, { aborted: true });
+  await nothingLeft(sleep);
+  assert.deepEqual(reports, []);
+});
+
+test('a runner that leaves unreadable folders, a FIFO and a link out in its artifact folder: all of it goes, nothing outside it, and the FIFO is never opened', async () => {
+  const outside = join(root, 'outside-artifacts');
+  await mkdir(outside, { recursive: true });
+  await writeFile(join(outside, 'keep'), 'keep');
+  const { record, reports } = await withArtifacts([
+    'd="$E2E_ARTIFACT_DIR"', 'mkdir -p "$d/deep/er"', 'echo v > "$d/deep/er/video.mp4"', 'chmod 000 "$d/deep/er"', 'chmod 300 "$d/deep"',
+    'mkfifo "$d/summary.txt"', `ln -s '${outside}' "$d/out"`, 'chmod 500 "$d"',
+  ].join('; '));
+  assert.equal(record.outcome, 'passed', record.output);
+  assert.deepEqual(reports, [{ screenshots: [], omissions: [{ kind: 'summary', reason: 'unsafe path' }] }]);
+  assert.deepEqual(await leftDirs(), []);
+  assert.deepEqual(await readdir(outside), ['keep']);
+});
+
+sandboxTest('a failed run probes its ports again before its report is collected: the report waits for the classic outcome', async () => {
+  // The first connection is the probe before the run, the second the one after the failure.
+  const host = await hostServer('host-A');
+  try {
+    const seen: number[] = [];
+    const record = await recordOf(`${REPORT}; exit 1`, { ports: [host.port], onArtifacts: () => seen.push(host.accepted()) });
+    assert.deepEqual([record.outcome, record.exit_code], ['failed', 1], record.output);
+    assert.deepEqual(seen, [2]);
+    assert.deepEqual(await leftDirs(), []);
+  } finally {
+    await closeServer(host.server);
+  }
+});
+
+sandboxTest('the real sandbox: the artifact folder is writable while the rest of the run directory stays read-only', async () => {
+  const { record, reports } = await withArtifacts(
+    'touch "$(dirname "$E2E_CHANGED_FILES")/x" 2>/dev/null && echo run-dir-written; printf ok > "$E2E_ARTIFACT_DIR/summary.txt" && echo artifacts-written',
+    { env: process.env },
+  );
+  assert.equal(record.output, 'artifacts-written\n', record.output);
+  assert.deepEqual(reports, [{ summary: 'ok', screenshots: [], omissions: [] }]);
 });
 
 test('EC-8 exit 127 is unavailable, exit 1 failed, the timeout failed and timed out', async () => {

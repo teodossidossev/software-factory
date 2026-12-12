@@ -1,9 +1,11 @@
 // review-results.js, a dashboard script (DASHBOARD_SCRIPTS in src/dashboard.ts) right after
 // last-review.js, built from web/review-results.ts into dist/web/: the job page's Review results
 // section on the Stream screen (#review-results), folded by default: the unified results of the
-// review steps' attempts (the detail's review_results, src/review-results.ts), grouped by step in
-// the pipeline's order, the Task check's as ticket-level; each attempt with its iteration, its
-// status, its findings by severity and its measurements. Hidden while the job has none; drawn again
+// review steps' and the command steps' attempts (the detail's review_results,
+// src/review-results.ts), grouped by step in the pipeline's order, the Task check's as
+// ticket-level; each attempt with its iteration, its status, its findings by severity and its
+// measurements; a command step's with its duration, reason, omitted logs and a link to each kept
+// output log. Hidden while the job has none; drawn again
 // only when what it shows changed. A classic script, loaded in order with defer, sharing the page's
 // globals with the others. This file has no import or export on purpose: the compiler keeps it a
 // script, so its top-level names stay the page's globals.
@@ -16,7 +18,10 @@ type ReviewResultMetricsRow = NonNullable<ReviewResultRow['metrics']['codex']>;
 // The steps in the pipeline's order, with their headings.
 const RR_STEPS: ReadonlyArray<readonly [ReviewResultRow['step'], string]> = [
   ['task_check', 'Task check (ticket-level)'], ['claude_review', 'Claude review'], ['codex_gate', 'Codex gate'], ['simplify', 'Simplification pass'], ['last_review', 'Last review'],
+  ['tests', 'Workspace tests'], ['e2e', 'E2E specs'], ['merge_check', 'Merge check'],
 ];
+// The steps that run a command: their attempts show a reason and their output log, no findings.
+const RR_COMMAND_STEPS: ReadonlySet<ReviewResultRow['step']> = new Set(['tests', 'e2e', 'merge_check']);
 // The severities in their fixed order.
 const RR_SEVERITIES: ReadonlyArray<ReviewResultFindingRow['severity']> = ['blocker', 'major', 'nit', 'advice'];
 // Each status's words and its verdict chip's class.
@@ -94,13 +99,48 @@ function rrFinding(finding: ReviewResultFindingRow, iteration: number | null): H
   return node;
 }
 
+// A command step's attempt after its status and iteration: its duration and the run a reuse took
+// over, its reason and the classic one when it says more, each omitted log with why, and each kept
+// file as a link that opens it (GET api/jobs/<ws>/<ticket>/evidence) in a tab of its own.
+function rrCommandFacts(node: HTMLElement, result: ReviewResultRow): void {
+  const facts = [result.metrics.seconds === null ? 'duration unknown' : rrSeconds(result.metrics.seconds)];
+  if (result.reused_from !== null) {
+    facts.push(`reused the pass of iteration ${result.reused_from}`);
+  }
+  node.append(el('span', 'muted', facts.join(' · ')));
+  if (result.reason !== null) {
+    node.append(el('div', 'problem', result.reason));
+  }
+  if (result.classic_reason !== null && result.classic_reason !== result.reason) {
+    node.append(el('div', 'expected', `Classic reason: ${result.classic_reason}`));
+  }
+  for (const omission of result.omissions) {
+    node.append(el('div', 'expected', `No ${omission.kind}: ${omission.reason}`));
+  }
+  for (const file of result.evidence) {
+    const link = el('a', 'mono', file.path.slice(file.path.lastIndexOf('/') + 1));
+    link.href = `api/jobs/${jobPath(ui.job ?? '')}/evidence?attempt=${encodeURIComponent(result.attempt)}&path=${encodeURIComponent(file.path)}`;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.title = file.note;
+    const line = el('div', 'expected');
+    line.append(link, el('span', 'muted', ` (${file.note})`));
+    node.append(line);
+  }
+}
+
 // One attempt: its status, its iteration (ticket-level for a Task check), the counts by severity
-// and the measurements (the Codex part's on a line of its own), then its findings by severity.
+// and the measurements (the Codex part's on a line of its own), then its findings by severity; a
+// command step's: its facts instead (rrCommandFacts).
 function rrAttempt(result: ReviewResultRow): HTMLElement {
   const node = el('li', 'finding');
   node.dataset.attempt = result.attempt;
   const [words, chip] = RR_STATUS[result.status] ?? [String(result.status), 'stop'];
   node.append(el('span', `verdict ${chip}`, words), el('span', 'fid', result.iteration === null ? 'ticket-level' : `iteration ${result.iteration}`));
+  if (RR_COMMAND_STEPS.has(result.step)) {
+    rrCommandFacts(node, result);
+    return node;
+  }
   node.append(el('span', 'muted', rrCounts(result.findings)));
   const facts = el('div', 'expected', rrMetricsLine(result.metrics));
   node.append(facts);

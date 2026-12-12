@@ -1,7 +1,9 @@
 // The sidecar files of the unified review results (src/review-results.ts): one file per attempt,
 // <classic stem>.result-<attempt>.json beside the classic file of its step (review.json, gate.json,
 // last-review.json and simplify.json in the iteration's directory; a Task check's <sha256, first 16
-// hex>.json in the ticket's checks directory). A file is written once, complete (a temp file linked
+// hex>.json in the ticket's checks directory; a command step's tests-<N>.json, e2e-<N>.json and
+// merge-check-<N>.json in the job's directory, N the iteration, the last with no classic file of
+// its own; their evidence: src/result-evidence.ts). A file is written once, complete (a temp file linked
 // into place, never over another attempt's) and mode 0600, into a directory of its own (not a
 // symbolic link). Writing never reaches the classic code: any failure is caught here and logged as
 // one fixed line with the job's identity. Only the dashboard reads the files back (jobReviewResults):
@@ -12,7 +14,7 @@ import { basename, dirname, join } from 'node:path';
 import { readOwnFile } from './decision-settings.js';
 import type { Job, JobStore } from './jobs.js';
 import { Redactor } from './redact.js';
-import { attemptId, metricsOf, parseResult, type ResultStep, type ReviewResult, type Scrub, taskCheckResult } from './review-results.js';
+import { ATTEMPT_ID, attemptId, type CommandStep, metricsOf, parseResult, type ResultStep, type ReviewResult, type Scrub, taskCheckResult } from './review-results.js';
 import { factoryTokens } from './secrets.js';
 import type { CheckRecord, CheckVerdict } from './task-check.js';
 
@@ -20,7 +22,16 @@ import type { CheckRecord, CheckVerdict } from './task-check.js';
 const ITERATION_STEMS: Readonly<Record<string, ResultStep>> = { review: 'claude_review', gate: 'codex_gate', 'last-review': 'last_review', simplify: 'simplify' };
 // A Task check's stem: the first 16 hex of its sha256 (checkId of src/task-check.ts).
 const CHECK_STEM = /^[0-9a-f]{16}$/;
+// The stems of the command steps in the job's directory: <stem>-<N>, N the iteration (the classic
+// tests-<N>.json and e2e-<N>.json; the merge check has no classic file of its own).
+const COMMAND_STEMS: Readonly<Record<CommandStep, string>> = { tests: 'tests', e2e: 'e2e', merge_check: 'merge-check' };
+const JOB_STEMS: Readonly<Record<string, CommandStep>> = { tests: 'tests', e2e: 'e2e', 'merge-check': 'merge_check' };
+const JOB_STEM = /^(tests|e2e|merge-check)-([1-9][0-9]*)$/;
 const RESULT_NAME = /^(.+)\.result-(\d{8}T\d{9}Z-[0-9a-f]{8})\.json$/;
+
+// The classic path a command step's results go beside, in the job's directory jobDir:
+// <stem>-<iteration>.json.
+export const commandClassic = (jobDir: string, step: CommandStep, iteration: number): string => join(jobDir, `${COMMAND_STEMS[step]}-${iteration}.json`);
 // How many fresh ids a write tries when an attempt's file name is taken already.
 const NAME_TRIES = 3;
 
@@ -37,34 +48,47 @@ async function ownDirectory(dir: string): Promise<void> {
   }
 }
 
-// Writes the result make builds for a fresh attempt id (from startedAt) beside classic: a complete
-// temp file, linked to its name (which fails when the name is taken: a new id is tried then), then
-// the temp file goes. Returns the path written.
-export async function writeResult(classic: string, startedAt: string, make: (attempt: string) => ReviewResult): Promise<string> {
-  const dir = dirname(classic);
-  await ownDirectory(dir);
-  for (let tries = 1; ; tries += 1) {
-    const result = make(attemptId(startedAt));
-    const target = resultPath(classic, result.attempt);
-    const temp = join(dir, `.${basename(target)}.${randomUUID()}.tmp`);
+// The result written beside classic under its own attempt id: a complete temp file, linked to its
+// name (EEXIST when the name is taken: nothing is replaced), then the temp file goes. Returns the
+// path written.
+async function publish(classic: string, result: ReviewResult): Promise<string> {
+  const target = resultPath(classic, result.attempt);
+  const temp = join(dirname(classic), `.${basename(target)}.${randomUUID()}.tmp`);
+  try {
+    const handle = await open(temp, 'wx', 0o600);
     try {
-      const handle = await open(temp, 'wx', 0o600);
-      try {
-        await handle.writeFile(`${JSON.stringify(result, null, 2)}\n`);
-        await handle.sync();
-      } finally {
-        await handle.close();
-      }
-      await link(temp, target);
-      return target;
+      await handle.writeFile(`${JSON.stringify(result, null, 2)}\n`);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await link(temp, target);
+    return target;
+  } finally {
+    await rm(temp, { force: true });
+  }
+}
+
+// Writes the result make builds for a fresh attempt id (from startedAt) beside classic (publish; a
+// name that is taken tries a new id). Returns the path written.
+export async function writeResult(classic: string, startedAt: string, make: (attempt: string) => ReviewResult): Promise<string> {
+  await ownDirectory(dirname(classic));
+  for (let tries = 1; ; tries += 1) {
+    try {
+      return await publish(classic, make(attemptId(startedAt)));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || tries >= NAME_TRIES) {
         throw error;
       }
-    } finally {
-      await rm(temp, { force: true });
     }
   }
+}
+
+// Writes the result beside classic under the attempt it names, chosen and claimed by its caller
+// (src/result-evidence.ts): never under another id; a name that is taken throws EEXIST.
+export async function writeResultAt(classic: string, result: ReviewResult): Promise<string> {
+  await ownDirectory(dirname(classic));
+  return publish(classic, result);
 }
 
 // Whose attempt a result is, for the log, and where the redaction reads its secrets.
@@ -112,10 +136,23 @@ export function recordCheckResult(stateDir: string, classic: string, record: Che
   }, log);
 }
 
-// The results in dir whose stem names a step (iteration: the job's iteration of an iteration's
-// directory; null: a ticket's checks directory), each one the name, the step and the iteration it
-// claims agree with; any other file, or one that cannot be read, is left out.
-async function readResults(dir: string, iteration: number | null): Promise<ReviewResult[]> {
+// The step and iteration a result's stem names in its directory: in an iteration's (iteration), a
+// review step's classic stem; in a ticket's checks directory (null), a Task check's; in the job's
+// directory ('job'), a command step's <stem>-<N> with N up to the job's iteration (last).
+function stemOf(stem: string, place: number | null | 'job', last: number): { step: ResultStep; iteration: number | null } | undefined {
+  if (place === 'job') {
+    const match = JOB_STEM.exec(stem);
+    const n = match === null ? undefined : Number(match[2]);
+    return n === undefined || !Number.isSafeInteger(n) || n > last ? undefined : { step: JOB_STEMS[match![1]!]!, iteration: n };
+  }
+  const step = place === null ? (CHECK_STEM.test(stem) ? 'task_check' : undefined) : ITERATION_STEMS[stem];
+  return step === undefined ? undefined : { step, iteration: place };
+}
+
+// The results in dir whose stem names a step (stemOf), each one the name, the step and the
+// iteration it claims agree with; any other file, or one that cannot be read, is left out. last: the
+// job's iteration; only: the one attempt to read, when given.
+async function readResults(dir: string, place: number | null | 'job', last: number, only?: string): Promise<ReviewResult[]> {
   let names: string[];
   try {
     await ownDirectory(dir);
@@ -126,14 +163,14 @@ async function readResults(dir: string, iteration: number | null): Promise<Revie
   const results: ReviewResult[] = [];
   for (const name of names) {
     const match = RESULT_NAME.exec(name);
-    const step = match === null ? undefined : iteration === null ? (CHECK_STEM.test(match[1]!) ? 'task_check' : undefined) : ITERATION_STEMS[match[1]!];
-    if (match === null || step === undefined) {
+    const named = match === null ? undefined : stemOf(match[1]!, place, last);
+    if (match === null || named === undefined || (only !== undefined && match[2] !== only)) {
       continue;
     }
     try {
       const text = await readOwnFile(join(dir, name));
       const result = text === undefined ? undefined : parseResult(JSON.parse(text));
-      if (result !== undefined && result.step === step && result.attempt === match[2] && result.iteration === iteration) {
+      if (result !== undefined && result.step === named.step && result.attempt === match[2] && result.iteration === named.iteration) {
         results.push(result);
       }
     } catch { // an unreadable, linked or malformed file: a gap, the other results still show
@@ -143,13 +180,27 @@ async function readResults(dir: string, iteration: number | null): Promise<Revie
   return results;
 }
 
-// The results of a job, for its page: every iteration's, then the ticket's Task checks (of any
-// version of its Task file), in the order the attempts started. Never throws.
+// The results of a job, for its page: every iteration's, the command steps' of the job's directory
+// (of an iteration up to the job's), then the ticket's Task checks (of any version of its Task
+// file), in the order the attempts started. Never throws.
 export async function jobReviewResults(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket' | 'iteration'>): Promise<ReviewResult[]> {
   const results: ReviewResult[] = [];
   for (let number = 1; number <= job.iteration; number += 1) {
-    results.push(...(await readResults(jobs.iterationDir(job.workspace, job.ticket, number), number)));
+    results.push(...(await readResults(jobs.iterationDir(job.workspace, job.ticket, number), number, job.iteration)));
   }
-  results.push(...(await readResults(join(dirname(jobs.root), 'checks', job.workspace, job.ticket), null)));
+  results.push(...(await readResults(jobs.dir(job.workspace, job.ticket), 'job', job.iteration)));
+  results.push(...(await readResults(join(dirname(jobs.root), 'checks', job.workspace, job.ticket), null, job.iteration)));
   return results.sort((a, b) => (a.attempt < b.attempt ? -1 : a.attempt > b.attempt ? 1 : 0));
+}
+
+// The result of the job's command step at attempt that lists the evidence file at path, read back
+// as jobReviewResults reads it: a sidecar named for one of the job's iterations up to its own. Each
+// step claims its ids apart, so two steps may share one: the result is the one whose evidence holds
+// path. Undefined when there is none, or it cannot be read. The evidence GET serves only that file.
+export async function jobCommandResult(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket' | 'iteration'>, attempt: string, path: string): Promise<ReviewResult | undefined> {
+  if (!ATTEMPT_ID.test(attempt)) {
+    return undefined;
+  }
+  const results = await readResults(jobs.dir(job.workspace, job.ticket), 'job', job.iteration, attempt);
+  return results.find((result) => result.evidence.some((entry) => entry.path === path));
 }

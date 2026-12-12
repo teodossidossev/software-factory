@@ -209,6 +209,13 @@ export class Redactor {
     return this.#outputText(text);
   }
 
+  // Whether the text would be withheld as a reviewer's output is: it shows a file of ~/.codex or
+  // another dotfile of the home by its absolute path (the worktree's own paths aside), names one
+  // the short way (~/.codex/config.toml), or is an environment dump.
+  withholds(text: string): boolean {
+    return this.#showsHomeFile(text) || this.#revealingOutput(text);
+  }
+
   // One free-text string of a reviewer's output, redacted (output).
   #outputText(text: string): string {
     let result = this.#outputPattern !== undefined ? text.replace(this.#outputPattern, REDACTED) : text;

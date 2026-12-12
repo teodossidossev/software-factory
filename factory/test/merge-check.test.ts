@@ -24,6 +24,8 @@ import { statusOf } from '../src/http.js';
 import type { Job } from '../src/jobs.js';
 import { checkMerge, type MergeCheck, type MergeCheckLane, MERGE_CHECK_PREFIX, mergeCheckedEvent, type MergeCheckOptions } from '../src/merge-check.js';
 import { resolveWorkspace, saveRegistry } from '../src/registry.js';
+import { jobReviewResults } from '../src/review-result-store.js';
+import type { ReviewResult } from '../src/review-results.js';
 import { runnerLauncher } from '../src/runner.js';
 import { type TestLane, takeTestLane } from '../src/test-lane.js';
 import { startFakeForge, type FakeForge } from './support/fake-forge.js';
@@ -134,7 +136,7 @@ test('a passing merged result passes: the branch merged into the base as origin 
   const check = await checkMerge(options(w, 'test -f feature.txt && test -f base.txt && git log -1 --format=%P HEAD > parents.txt'));
   assert.equal(refusalOf(check), undefined);
   assert.equal(check.runs.length, 1);
-  assert.deepEqual([check.runs[0]!.outcome, check.runs[0]!.base_commit, check.runs[0]!.head_commit], ['passed', originMain(w), originHead(w)]);
+  assert.deepEqual([check.runs[0]!.outcome, check.runs[0]!.ending, check.runs[0]!.base_commit, check.runs[0]!.head_commit], ['passed', 'passed', originMain(w), originHead(w)]);
   assert.ok(check.runs[0]!.duration_ms >= 0);
   assert.equal(await readFile(marker, 'utf8').catch(() => 'none'), 'none');
   assert.deepEqual(await leftovers(w), []);
@@ -146,7 +148,7 @@ test('a passing merged result passes: the branch merged into the base as origin 
 test('a failing run is mr_check_failed with its first lines; the worktree is gone', async () => {
   const w = await world('mc-fail');
   const check = await checkMerge(options(w, 'echo "not ok 1 - the build broke"; exit 1'));
-  assert.equal(check.runs[0]!.outcome, 'failed');
+  assert.deepEqual([check.runs[0]!.outcome, check.runs[0]!.ending], ['failed', 'command_failed']);
   const refusal = refusalOf(check)!;
   assert.equal(refusal.code, 'mr_check_failed');
   assert.equal(refusal.message, `The change fails on main as it is now (${originMain(w).slice(0, 12)}): \`echo "not ok 1 - the build broke"; exit 1\` failed (exit 1):\nnot ok 1 - the build broke`);
@@ -159,12 +161,16 @@ test('a run past the timeout is timed_out and refused; a sandbox that cannot be 
   // A limit of seconds, not milliseconds: under the load of a full run the sandbox may take longer
   // than a few hundred ms to reach the echo, and a run killed before it has no output to quote.
   const timed = await checkMerge(options(w, 'echo waiting; sleep 60', { timeoutMs: 3000 }));
-  assert.equal(timed.runs[0]!.outcome, 'timed_out');
+  assert.deepEqual([timed.runs[0]!.outcome, timed.runs[0]!.ending], ['timed_out', 'timeout']);
+  assert.match(timed.runs[0]!.timeout_reason!, /^timed out after \d+ s$/u);
   assert.ok(timed.runs[0]!.duration_ms >= 3000 && timed.runs[0]!.duration_ms < 60_000, String(timed.runs[0]!.duration_ms));
   assert.match(refusalOf(timed)!.message, /^The change fails on main as it is now \([0-9a-f]{12}\): `echo waiting; sleep 60` failed \(timed out after \d+ s\):\nwaiting$/);
   assert.deepEqual(await leftovers(w), []);
   const denied = await checkMerge(options(w, 'exit 0', { hidden: async () => Promise.reject(new FactoryError('sandbox_failed', 'the registry cannot be read')) }));
-  assert.equal(denied.runs[0]!.outcome, 'failed');
+  assert.deepEqual([denied.runs[0]!.outcome, denied.runs[0]!.ending], ['failed', 'setup_failed']);
+  // A command that cannot run: unavailable, its own reason kept apart from the refusal's text.
+  const missing = await checkMerge(options(w, 'exit 127'));
+  assert.deepEqual([missing.runs[0]!.outcome, missing.runs[0]!.ending, missing.runs[0]!.command_reason], ['failed', 'unavailable', 'the command was not found (exit 127)']);
   assert.match(refusalOf(denied)!.message, /: the sandbox could not be built: the registry cannot be read$/);
   assert.deepEqual(await leftovers(w), []);
 });
@@ -174,7 +180,7 @@ test('a merge that conflicts is refused with the paths, and the tests do not run
   w.moveBase('README.md', 'base\n');
   const marker = join(temp, 'mc-conflict-ran');
   const check = await checkMerge(options(w, `touch '${marker}'`));
-  assert.equal(check.runs[0]!.outcome, 'conflict');
+  assert.deepEqual([check.runs[0]!.outcome, check.runs[0]!.ending], ['conflict', 'conflict']);
   assert.equal(refusalOf(check)!.message, `The change fails on main as it is now (${originMain(w).slice(0, 12)}): ${BRANCH} conflicts with it in README.md`);
   assert.equal(await readFile(marker, 'utf8').catch(() => 'none'), 'none');
   assert.deepEqual(await leftovers(w), []);
@@ -261,7 +267,7 @@ test('a worktree that cannot be removed fails a passing run and refuses the merg
   const w = await world('mc-stuck');
   // The run leaves a folder whose entries cannot be deleted: neither rm nor git worktree remove can.
   const check = await checkMerge(options(w, 'mkdir -p keep/sub && touch keep/sub/f && chmod 555 keep/sub'));
-  assert.equal(check.runs[0]!.outcome, 'failed');
+  assert.deepEqual([check.runs[0]!.outcome, check.runs[0]!.ending], ['failed', 'removal_failed']);
   assert.equal(check.outcome, 'failed');
   const refusal = refusalOf(check)!;
   assert.equal(refusal.code, 'mr_check_failed');
@@ -324,7 +330,7 @@ test('a merge past the Git timeout is refused, and the merge driver it started i
   w.moveBase('README.md', 'base\n');
   const marker = join(temp, 'mc-merge-timeout-ran');
   const check = await checkMerge(options(w, `touch '${marker}'`, { gitTimeoutMs: 1000 }));
-  assert.equal(check.runs[0]!.outcome, 'failed');
+  assert.deepEqual([check.runs[0]!.outcome, check.runs[0]!.ending], ['failed', 'merge_timeout']);
   assert.deepEqual(refusalOf(check), { code: 'mr_check_failed', message: `The change fails on main as it is now (${originMain(w).slice(0, 12)}): the merge did not finish within 1 s` });
   assert.equal(await readFile(marker, 'utf8').catch(() => 'none'), 'none');
   assert.deepEqual(await processesOf(sleep), []);
@@ -363,6 +369,7 @@ test('a worktree that cannot be created within the Git timeout fails the check, 
   hangingCheckout(w, sleep);
   const check = await checkMerge(options(w, 'exit 0', { gitTimeoutMs: 1000 }));
   assert.equal(check.outcome, 'failed');
+  assert.equal(check.runs[0]!.ending, 'setup_failed');
   assert.match(refusalOf(check)!.message, /: the check's worktree could not be created: git worktree add did not finish within 1 s$/);
   assert.deepEqual(await processesOf(sleep), []);
   assert.deepEqual(await leftovers(w), []);
@@ -659,6 +666,12 @@ const refusal = async (work: Promise<unknown>): Promise<{ code: string; message:
 
 const puts = (w: MergeWorld): unknown[] => w.fake.requests.filter((request) => request.method === 'PUT').map((request) => request.body);
 
+// The merge check's unified results of the job, in the order they started.
+async function mergeResults(w: MergeWorld): Promise<ReviewResult[]> {
+  const job = (await w.execution.jobs.read('app', 'T-1'))!;
+  return (await jobReviewResults(w.execution.jobs, job)).filter((result) => result.step === 'merge_check');
+}
+
 async function checkedEvents(w: MergeWorld): Promise<Array<Record<string, unknown>>> {
   const text = await readFile(w.execution.jobs.eventsPath('app', 'T-1'), 'utf8').catch(() => '');
   return text.trim().split('\n').filter((line) => line !== '').map((line) => JSON.parse(line)).filter((event) => event.type === 'merge_checked');
@@ -722,6 +735,10 @@ test('sf mr merge after a failing check is mr_check_failed: nothing is merged, t
     assert.deepEqual([job.state, job.mr?.state, w.fake.mrs[0]!.state], ['pushed', 'open', 'open']);
     assert.deepEqual((await checkedEvents(w)).map((event) => event.outcome), ['failed']);
     assert.deepEqual(await leftovers(w), []);
+    // Its unified result: fail with the failure's first line, without the output's tail, which its log holds.
+    const [result] = await mergeResults(w);
+    assert.deepEqual([result!.iteration, result!.status, result!.reason, result!.classic_reason], [2, 'fail', '`echo broken; exit 3` failed (exit 3)', null]);
+    assert.equal(await readFile(join(w.execution.jobs.dir('app', 'T-1'), result!.evidence[0]!.path), 'utf8'), 'broken\n');
   } finally {
     await w.fake.close();
   }
@@ -742,6 +759,8 @@ test('a second merge during a check is refused; stop() cancels the check: runner
     assert.deepEqual((await checkedEvents(w)).map((event) => event.outcome), ['aborted']);
     assert.deepEqual(await processesOf(sleep), []);
     assert.deepEqual(await leftovers(w), []);
+    // A cancelled check leaves no unified result.
+    assert.deepEqual(await mergeResults(w), []);
   } finally {
     await w.fake.close();
   }
@@ -779,6 +798,27 @@ test('a base that keeps moving during the check is one merge_checked event (fail
     // The last run's base: one move before origin's main now.
     assert.deepEqual([events[0]!.outcome, events[0]!.base_commit], ['failed', git(pusher, 'rev-parse', 'HEAD~1').trim()]);
     assert.deepEqual(await leftovers(w), []);
+  } finally {
+    await w.fake.close();
+  }
+});
+
+test('a check of two rounds refused after its last pass: one unified result per round, each with its own log, the last failed by the refusal; the job stays pushed, the refusal and the event as before', async () => {
+  const pusher = join(temp, 'mc-merge-results-pusher');
+  const w = await mergeWorld('mc-merge-results', `echo "round at $(date +%s%N)"; git -C '${pusher}' commit -q --allow-empty -m move && git -C '${pusher}' push -q origin main`);
+  try {
+    const refused = await refusal(w.execution.mergeMergeRequest('app', 'T-1'));
+    assert.deepEqual(refused, { code: 'mr_check_failed', message: 'The change was checked, but the base main keeps moving on origin; merge again.' });
+    assert.deepEqual(puts(w), []);
+    const job = (await w.execution.jobs.read('app', 'T-1'))!;
+    assert.deepEqual([job.state, job.mr?.state], ['pushed', 'open']);
+    assert.deepEqual((await checkedEvents(w)).map((event) => event.outcome), ['failed']);
+    const results = await mergeResults(w);
+    assert.deepEqual(results.map((result) => [result.iteration, result.status, result.reason, result.omissions]), [[2, 'pass', null, []], [2, 'fail', refused.message, []]]);
+    const logs = await Promise.all(results.map(async (result) => readFile(join(w.execution.jobs.dir('app', 'T-1'), result.evidence[0]!.path), 'utf8')));
+    assert.ok(logs.every((log) => /^round at \d+\n$/u.test(log)), JSON.stringify(logs));
+    assert.notEqual(logs[0], logs[1]);
+    assert.notEqual(results[0]!.attempt, results[1]!.attempt);
   } finally {
     await w.fake.close();
   }

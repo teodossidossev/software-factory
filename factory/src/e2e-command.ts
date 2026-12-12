@@ -11,7 +11,8 @@
 // before the command runs, else the run is unavailable, and so is a failed run after which one no
 // longer answers. The command gets the job's changed paths (a file named by E2E_CHANGED_FILES) and
 // the base commit (E2E_BASE_COMMIT), and names its failing tests on lines that begin with
-// "E2E-FAILED: ", which the runner collects as the output comes. The run directory (0700, read-only
+// "E2E-FAILED: ", which the runner collects as the output comes (and hands on to the caller's
+// reader, when given). The run directory (0700, read-only
 // in the sandbox) goes when the run ends, however it ends but by the runner's own SIGKILL. Also the
 // run's record, the Fix section of a failure, the MR text's ### Checks line and the e2e events.
 // This module knows processes, sockets and text; it knows nothing about jobs or the host-wide lock.
@@ -65,6 +66,8 @@ export interface E2eRun {
   env?: NodeJS.ProcessEnv;
   // Where the run directory is made (default: os.tmpdir()).
   tmp?: string;
+  // Each chunk of the command's output as it comes, by its stream, after the failing tests' reader.
+  onOutput?: (chunk: Buffer, stream: 'stdout' | 'stderr') => void;
 }
 
 // One run of the e2e command: a test run's record with the ports it could reach and the failing
@@ -475,7 +478,10 @@ async function inRunDirectory(run: E2eRun, dir: string, ports: number[], bridges
     command: run.command, cwd: run.cwd, hidden: run.hidden, timeoutMs: run.timeoutMs, since: ends.startedAt.getTime(), signal: run.signal,
     ...(run.now !== undefined ? { now: run.now } : {}), ...(run.env !== undefined ? { env: run.env } : {}), mounts: ['--ro-bind', dir, dir],
     ...(wrapper !== undefined ? { wrapper } : {}),
-    extraEnv: { E2E_CHANGED_FILES: changedFiles, E2E_BASE_COMMIT: run.baseCommit }, onOutput: (chunk, stream) => failed.push(chunk, stream),
+    extraEnv: { E2E_CHANGED_FILES: changedFiles, E2E_BASE_COMMIT: run.baseCommit }, onOutput: (chunk, stream) => {
+      failed.push(chunk, stream);
+      run.onOutput?.(chunk, stream);
+    },
   });
   if (result.aborted) {
     return result;

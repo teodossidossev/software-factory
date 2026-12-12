@@ -7,8 +7,11 @@
 // before the commit, whose Retry runs it again or, with last_review_skill removed, prepares the MR
 // without it; an Accept over a stop runs it before the commit, a quick fix none, and the end of a
 // move's conflict turn is not stopped for one; Abort leaves no record; a Tests Fix's new iteration replaces the earlier iteration's run with its own.
+// Each session leaves one unified result in its run's iteration with what it measured: a failed one
+// and its retry, one whose stream failed after its result, and one cancelled by Abort, by a newer
+// iteration's run or by a reset (in the archived job, not the ticket's next one) as cancelled.
 import assert from 'node:assert/strict';
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { lastReviewRecord, lastReviewStop } from '../src/execution/last-review-step.js';
@@ -16,6 +19,7 @@ import { type Job, JobStore } from '../src/jobs.js';
 import { skillSha256 } from '../src/last-review.js';
 import { saveRegistry } from '../src/registry.js';
 import { REVIEW_DENIED_TOOLS } from '../src/review.js';
+import { parseResult, type ReviewResult } from '../src/review-results.js';
 import { gateEnv } from './support/gate.js';
 import { assertPathDenials, call, codexScript, type Env, fakeLog, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, temp, waitFor } from './support/harness.js';
 
@@ -66,6 +70,24 @@ const lastReviewEvents = async (env: Env, ticket: string): Promise<Array<Record<
 // The Implementer turns that ended: their result messages (a review's messages are review_message events).
 const turnsEnded = async (env: Env, ticket: string): Promise<number> => (await events(env, ticket)).filter((event) => event.type === undefined && event.message?.type === 'result').length;
 const lastReviewPath = (env: Env, ticket: string, iteration: number): string => join(new JobStore(env.state).iterationDir('app', ticket, iteration), 'last-review.json');
+// The last review's unified results in a job directory's iteration (name: the job's directory, an
+// archived one's too), in attempt order; every one must parse.
+async function lastReviewResults(env: Env, name: string, iteration: number): Promise<ReviewResult[]> {
+  const dir = new JobStore(env.state).iterationDir('app', name, iteration);
+  const names = (await readdir(dir)).filter((file) => file.startsWith('last-review.result-')).sort();
+  return Promise.all(names.map(async (file) => {
+    const result = parseResult(JSON.parse(await readFile(join(dir, file), 'utf8')));
+    assert.ok(result !== undefined, file);
+    return result;
+  }));
+}
+// A result's status, reason, findings count and measurements.
+const shapeOf = (result: ReviewResult): unknown[] => [result.status, result.reason, result.findings.length, result.metrics.tokens, result.metrics.cost_usd];
+// The counters of a measured session, as usage and as modelUsage give them, and what a result keeps of them.
+const USAGE = { input_tokens: 120, output_tokens: 30, cache_read_input_tokens: 800, cache_creation_input_tokens: 50 };
+const USAGE_TOKENS = { input: 970, cached_input: 800, output: 30 };
+const MODEL_USAGE = { 'fake-model': { inputTokens: 10, outputTokens: 5, cacheReadInputTokens: 100, cacheCreationInputTokens: 0, costUSD: 0.03 } };
+const MODEL_TOKENS = { input: 110, cached_input: 100, output: 5 };
 const jobOf = async (env: Env, ticket: string): Promise<Record<string, any>> => (await new JobStore(env.state).read('app', ticket)) as unknown as Record<string, any>;
 
 // A skill folder under the test's home: SKILL.md (front matter, then its body) and CHECKLIST.md;
@@ -241,7 +263,7 @@ test('LF-2: a last review that fails once runs again; its comments are stored an
   const { env, repo } = await lastReviewEnv('last-review-again');
   await putTask(env, repo, 'L-8', 'Greet the reader');
   await script(env, cleanTurns('L-8'));
-  await reviewScript(env, [{ output: CLEAN }, BROKE, { output: ANSWER }]);
+  await reviewScript(env, [{ output: CLEAN }, { ...BROKE, usage: USAGE, costTotal: 0.02 }, { output: ANSWER, modelUsage: MODEL_USAGE, costTotal: 0.03 }]);
   const served = await serve(env);
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'L-8' });
@@ -256,6 +278,27 @@ test('LF-2: a last review that fails once runs again; its comments are stored an
     // The first failure is in the runner's log only.
     assert.deepEqual((await lastReviewEvents(env, 'L-8')).map((event) => ({ ...event, ts: undefined })), [{ ts: undefined, iteration: 1, type: 'last_review', comments: 1 }]);
     assert.notEqual((await jobOf(env, 'L-8')).prepared_commit, null);
+    // One result per session, each with what it measured: the failed one too.
+    assert.deepEqual((await lastReviewResults(env, 'L-8', 1)).map(shapeOf), [['fail', null, 0, USAGE_TOKENS, 0.02], ['pass', null, 1, MODEL_TOKENS, 0.03]]);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('a last review whose stream fails after its result runs again; the failed session keeps what its result measured', async () => {
+  const { env, repo } = await lastReviewEnv('last-review-stream');
+  await putTask(env, repo, 'L-10', 'Greet the reader');
+  await script(env, cleanTurns('L-10'));
+  await reviewScript(env, [{ output: CLEAN }, { output: ANSWER, usage: USAGE, costTotal: 0.02, exitAfterResult: 1 }, { output: ANSWER, usage: USAGE, costTotal: 0.04 }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'L-10' });
+    await waitFor(served, 'L-10', 'ready_for_human_review', 1);
+    assert.equal((await reviewLog(env)).length, 3);
+    assert.deepEqual((await lastReviewResults(env, 'L-10', 1)).map(shapeOf), [['fail', null, 0, USAGE_TOKENS, 0.02], ['pass', null, 1, USAGE_TOKENS, 0.04]]);
+    const record = await new JobStore(env.state).readLastReview('app', 'L-10', 1);
+    assert.ok(record !== undefined && 'comments' in record && record.cost_usd === 0.04, JSON.stringify(record));
+    assert.deepEqual((await lastReviewEvents(env, 'L-10')).map((event) => [event.iteration, event.comments]), [[1, 1]]);
   } finally {
     await stop(served);
   }
@@ -381,23 +424,56 @@ test('LF-5: an Accept over a stop runs the last review before the commit; a quic
   }
 });
 
-test('LR2-7: Abort while the last review runs ends the job aborted with no last-review.json', async () => {
+test('LR2-7: Abort while the last review runs ends the job aborted with no last-review.json; its session, cancelled after its result, leaves one result: cancelled, no findings, its measurements', async () => {
   const { env, repo } = await lastReviewEnv('last-review-abort');
   await putTask(env, repo, 'L-6', 'Greet the reader');
   await script(env, cleanTurns('L-6'));
-  await reviewScript(env, [{ output: CLEAN }, { output: ANSWER, startFile: 'lr-started', waitFile: 'lr-never' }]);
+  await reviewScript(env, [{ output: CLEAN }, { output: ANSWER, usage: USAGE, costTotal: 0.02, holdAfterResult: 'lr-held' }]);
   const served = await serve(env);
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'L-6' });
-    await until(() => exists(join(env.home, 'lr-started')), 'the last review to start');
+    await until(() => exists(join(env.home, 'lr-held')), 'the last review to give its result');
     const aborted = await runCli(env, ['abort', 'app', 'L-6']);
     assert.equal(aborted.code, 0, aborted.stdout + aborted.stderr);
     assert.equal((await jobOf(env, 'L-6')).state, 'aborted');
+    // The runner wrote the result before it ended, which the abort waited for.
+    assert.deepEqual((await lastReviewResults(env, 'L-6', 1)).map(shapeOf), [['fail', 'cancelled', 0, USAGE_TOKENS, 0.02]]);
     // The cancelled run is not run again: no third review session started.
     await new Promise((resolve) => setTimeout(resolve, 1000));
     assert.equal((await readFile(join(env.home, 'fake-review.count'), 'utf8')).trim(), '2');
     assert.equal(await exists(lastReviewPath(env, 'L-6', 1)), false);
     assert.deepEqual(await lastReviewEvents(env, 'L-6'), []);
+    assert.equal((await lastReviewResults(env, 'L-6', 1)).length, 1);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('reset while the last review runs: its cancelled session\'s result goes with the archived job; a new job of the ticket has its own last review and result only', async () => {
+  const { env, repo } = await lastReviewEnv('last-review-reset');
+  await putTask(env, repo, 'L-9', 'Greet the reader');
+  await script(env, [...cleanTurns('L-9'), ...cleanTurns('L-9')]);
+  await reviewScript(env, [{ output: CLEAN }, { output: ANSWER, startFile: 'lr-started', waitFile: 'lr-never' }, { output: CLEAN }, { output: ANSWER }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'L-9' });
+    await until(() => exists(join(env.home, 'lr-started')), 'the last review to start');
+    const reset = await runCli(env, ['reset', 'app', 'L-9']);
+    assert.equal(reset.code, 0, reset.stdout + reset.stderr);
+    const [archived, ...others] = (await readdir(join(env.state, 'jobs', 'app'))).filter((name) => name.startsWith('L-9.'));
+    assert.deepEqual(others, []);
+    // Launched, with no result yet: cancelled, nothing measured, in the archived job's iteration.
+    assert.deepEqual((await lastReviewResults(env, archived!, 1)).map(shapeOf), [['fail', 'cancelled', 0, null, null]]);
+    assert.equal(await exists(join(new JobStore(env.state).iterationDir('app', archived!, 1), 'last-review.json')), false);
+
+    // A reset leaves the branch: it goes before the ticket starts again.
+    git(repo, 'branch', '-D', (JSON.parse(await readFile(join(new JobStore(env.state).dir('app', archived!), 'job.json'), 'utf8')) as Job).branch);
+    await call(served, 'start', { workspace: 'app', ticket: 'L-9' });
+    await waitFor(served, 'L-9', 'ready_for_human_review', 1);
+    assert.notEqual((await jobOf(env, 'L-9')).prepared_commit, null);
+    assert.deepEqual((await lastReviewResults(env, 'L-9', 1)).map((result) => [result.status, result.reason]), [['pass', null]]);
+    assert.deepEqual((await lastReviewResults(env, archived!, 1)).map((result) => result.reason), ['cancelled']);
+    assert.deepEqual((await lastReviewEvents(env, 'L-9')).map((event) => event.comments), [1]);
   } finally {
     await stop(served);
   }
@@ -423,7 +499,7 @@ test("LR2-8: after a Tests Fix, iteration 2's clean round replaces iteration 1's
   try {
     await call(served, 'start', { workspace: 'app', ticket: 'L-7' });
     await until(() => exists(join(env.home, 'lr-2-started')), "iteration 2's last review to start");
-    // Iteration 1's run was cancelled when iteration 2's started: it leaves no trace.
+    // Iteration 1's run was cancelled when iteration 2's started: it leaves no classic trace.
     await writeFile(join(env.home, 'lr-1'), '');
     await until(async () => (await turnsEnded(env, 'L-7')) === 3, "iteration 2's MR text turn to end");
     await new Promise((resolve) => setTimeout(resolve, 1000));
@@ -437,6 +513,9 @@ test("LR2-8: after a Tests Fix, iteration 2's clean round replaces iteration 1's
     assert.ok(await exists(lastReviewPath(env, 'L-7', 2)));
     assert.deepEqual((await lastReviewEvents(env, 'L-7')).map((event) => event.iteration), [2]);
     assert.equal((await reviewLog(env)).length, 4);
+    // One result per session, each in its own iteration: the replaced one's cancelled, before any result.
+    assert.deepEqual((await lastReviewResults(env, 'L-7', 1)).map(shapeOf), [['fail', 'cancelled', 0, null, null]]);
+    assert.deepEqual((await lastReviewResults(env, 'L-7', 2)).map((result) => [result.iteration, result.status, result.reason]), [[2, 'pass', null]]);
   } finally {
     await stop(served);
   }

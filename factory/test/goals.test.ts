@@ -6,7 +6,8 @@
 // frozen points, duplicate landing marks, the facts of a job after the landing left out, the classic
 // records beside their attempt sidecars (an undated or unreadable classic record and an unreadable
 // sidecar kept as unknown), results and checks directories that cannot be listed, all-zero and missing usage, Claude tokens per turn and attempt, the Task checks of the
-// ticket through its landing, the user's actions (Say and Settle from user_action events, a legacy
+// ticket through its landing, the Task checks' and last reviews' attempts with their sidecars' tokens
+// and USD (a classic copy's USD for a unique match, none for an ambiguous one, a measured zero), the user's actions (Say and Settle from user_action events, a legacy
 // job's decisions and ledger settlements, a legacy job's counts partial and so a job's with an
 // action not recorded or a malformed event-log line, Accepts once, quick fixes), confirmed merges without a landing time,
 // unreadable records and the workspace filter; and the user_action events themselves: their helper
@@ -380,8 +381,10 @@ test('a Task: its archived runs through the landing, the landing job\'s frozen p
   assert.deepEqual(b1.codex_tokens, { value: 1200 + 700 + 15, known: 3, unknown: 5 });
   // Claude tokens: the landed run's Implementer and one review result; unknown: the second review
   // attempt (no result of its own), the simplification, the first run's Implementer (no log) and
-  // its two review attempts.
-  assert.deepEqual(b1.claude_tokens, { value: 125 + 70, known: 2, unknown: 5 });
+  // its two review attempts; the last review's sidecar without tokens and its undated classic
+  // record; the check sidecar without tokens, the linked one, and the three attempts of the two
+  // unparsable check records (one of them beside its sidecar).
+  assert.deepEqual(b1.claude_tokens, { value: 125 + 70, known: 2, unknown: 12 });
   assert.deepEqual([b1.actions, b1.findings_at_accept], [{ say: 0, settle: 0, accept: 0, quick_fix: 0 }, 0]);
   const week = payload.weeks.find((one) => one.week === '2026-11-02')!;
   assert.deepEqual([week.claude_usd.partial, week.claude_tokens.partial, week.codex_tokens.partial], [1, 1, 1]);
@@ -407,6 +410,81 @@ test('a Task: its archived runs through the landing, the landing job\'s frozen p
   clock += 60_000;
   assert.equal(ticketOf(await goals.compute({ workspace: null }), 'app/B-1').actions.say, 1);
   assert.equal(goals.records.jobReads, reads + 2);
+});
+
+test('Task check and last review usage: archived runs, same-stem retries, a unique classic copy filling an unknown USD, an ambiguous one adding nothing, sidecar-only and classic-only attempts, the cache counted once, a measured zero USD, the landing cutoff; a Task with no known usage', async () => {
+  const env = await newEnv('goals-attempt-usage');
+  const jobs = new JobStore(env.state);
+  const L = on('2026-11-05', '10:00');
+  const after = on('2026-11-05', '11:00');
+  const tokens = (input: number, cached: number, output: number): GateTokens => ({ input, cached_input: cached, output });
+  // An archived, aborted run of U-1: its last review's sidecar measured 1,000 cache reads inside its 1,500 input.
+  const archived = 'U-1.20261102T080000Z';
+  await makeJob(jobs, 'app', archived, job('app', 'U-1', { state: 'aborted', points: 3, created_at: on('2026-11-02', '08:00') }), [0.5]);
+  await sidecar(join(jobs.iterationDir('app', archived, 1), 'last-review.json'), 'last_review', 1, on('2026-11-02', '09:00'), { cost: 0.4, tokens: tokens(1500, 1000, 100) });
+  // The run that landed: one Implementer result; its last review failed once (measured), then the
+  // retry, whose sidecar knows neither tokens nor USD and whose classic copy holds $0.30; after the
+  // landing, one more attempt that is not this delivery's.
+  await makeJob(jobs, 'app', 'U-1', job('app', 'U-1', { points: 3, created_at: on('2026-11-03', '08:00') }), [1]);
+  await event(jobs, 'app', 'U-1', on('2026-11-03', '09:00'), result(1000, 100));
+  await event(jobs, 'app', 'U-1', L, onTarget);
+  const dir = jobs.iterationDir('app', 'U-1', 1);
+  const T2 = on('2026-11-03', '11:00');
+  await sidecar(join(dir, 'last-review.json'), 'last_review', 1, on('2026-11-03', '10:00'), { cost: 0.05, tokens: tokens(200, 50, 20) });
+  await sidecar(join(dir, 'last-review.json'), 'last_review', 1, T2, { cost: null, tokens: null });
+  await writeFile(join(dir, 'last-review.json'), JSON.stringify({ reviewer: 'claude', summary: 'S.', comments: [], skill: null, cost_usd: 0.3, started_at: T2, ended_at: T2 }));
+  await sidecar(join(dir, 'last-review.json'), 'last_review', 1, after, { cost: 9, tokens: tokens(9000, 0, 900) });
+  const checks = join(env.state, 'checks', 'app', 'U-1');
+  await mkdir(checks, { recursive: true });
+  const classicCheck = (stem: string, startedAt: string, cost: number | null): Promise<void> => writeFile(join(checks, `${stem.repeat(16)}.json`), JSON.stringify({ status: 'checked', started_at: startedAt, ended_at: startedAt, cost_usd: cost }));
+  const checkSidecar = (stem: string, startedAt: string, metrics: { cost?: number | null; tokens?: GateTokens | null }): Promise<string> => sidecar(join(checks, `${stem.repeat(16)}.json`), 'task_check', null, startedAt, metrics);
+  // a: the classic copy ($0.20) of a sidecar that measured $0 beside its tokens: the sidecar's zero stands.
+  const C1 = on('2026-11-03', '07:00');
+  await classicCheck('a', C1, 0.2);
+  await checkSidecar('a', C1, { cost: 0, tokens: tokens(3000, 2000, 300) });
+  // b: two attempts of the same stem in the same millisecond and a classic copy ($0.90) of one of
+  // them: which is not known, so it adds neither an attempt nor its USD.
+  const C2 = on('2026-11-03', '07:10');
+  await classicCheck('b', C2, 0.9);
+  await checkSidecar('b', C2, { cost: 0.1, tokens: tokens(100, 0, 10) });
+  await checkSidecar('b', C2, { cost: null, tokens: null });
+  // c: a sidecar alone; d: a classic record alone ($0.25, tokens unknown); e: a classic record alone
+  // with a legacy $0 (unknown); f: a sidecar with $0 and no tokens (unknown); 8: the same beside its
+  // classic copy ($0.12), whose USD stands for it; 9: after the landing.
+  await checkSidecar('c', on('2026-11-03', '07:20'), { cost: 0.15, tokens: tokens(400, 0, 40) });
+  await classicCheck('d', on('2026-11-03', '07:30'), 0.25);
+  await classicCheck('e', on('2026-11-03', '07:40'), 0);
+  await checkSidecar('f', on('2026-11-03', '07:50'), { cost: 0, tokens: null });
+  await classicCheck('8', on('2026-11-03', '07:55'), 0.12);
+  await checkSidecar('8', on('2026-11-03', '07:55'), { cost: 0, tokens: null });
+  await classicCheck('9', after, 5);
+  await checkSidecar('9', after, { cost: 5, tokens: tokens(5000, 0, 500) });
+  // U-2: three points, landed, nothing of its usage known: an Implementer without cost or result,
+  // and a Task check with a legacy $0.
+  await makeJob(jobs, 'app', 'U-2', job('app', 'U-2', { points: 3, created_at: on('2026-11-03', '08:00') }), [null]);
+  await event(jobs, 'app', 'U-2', L, onTarget);
+  await mkdir(join(env.state, 'checks', 'app', 'U-2'), { recursive: true });
+  await writeFile(join(env.state, 'checks', 'app', 'U-2', `${'a'.repeat(16)}.json`), JSON.stringify({ status: 'checked', started_at: C1, ended_at: C1, cost_usd: 0 }));
+
+  const payload = await new Goals(env.state, jobs, { now: () => NOW }).compute({ workspace: null });
+  const u1 = ticketOf(payload, 'app/U-1');
+  assert.equal(u1.runs, 2);
+  // USD: the two meta.json costs, the archived last review, the measured first last review, the
+  // retry's classic copy, check a's measured zero, b's measured attempt, c, d and 8's classic copy;
+  // unknown: b's other attempt, e's legacy zero and f's zero without tokens.
+  assert.deepEqual([u1.claude_usd.value!.toFixed(2), u1.claude_usd.known, u1.claude_usd.unknown], [(1 + 0.5 + 0.4 + 0.05 + 0.3 + 0 + 0.1 + 0.15 + 0.25 + 0.12).toFixed(2), 10, 3]);
+  // Tokens: input (the cache reads and writes in it) plus output once: the Implementer's result,
+  // the archived last review, the first last review, checks a, b's measured attempt and c; unknown:
+  // the archived run's Implementer (no result), the retry, b's other attempt, d, e, f and 8.
+  assert.deepEqual(u1.claude_tokens, { value: 1115 + 1600 + 220 + 3300 + 110 + 440, known: 6, unknown: 7 });
+  const u2 = ticketOf(payload, 'app/U-2');
+  assert.deepEqual([u2.claude_usd, u2.claude_tokens], [{ value: null, known: 0, unknown: 2 }, { value: null, known: 0, unknown: 2 }]);
+  // The week: U-1 counted, partial; U-2 only in the unknown counts and the coverage.
+  const week = payload.weeks.find((one) => one.week === '2026-11-02')!;
+  assert.deepEqual(week.claude_tokens, { sum: 6785, points: 3, tasks: 1, per_point: 6785 / 3, covered: 0.5, partial: 1, unknown: 9, unpointed: 0 });
+  assert.deepEqual([week.claude_usd.tasks, week.claude_usd.partial, week.claude_usd.unknown, week.claude_usd.covered], [1, 1, 5, 0.5]);
+  assert.deepEqual(payload.coverage, { completed: 2, pointed: 2, undated: [] });
+  assert.equal(payload.notes.unreadable, 0);
 });
 
 test('scan gaps: an iteration results directory that is a symbolic link and a Task checks path that is not a directory leave their usage unknown, counted once each', async () => {

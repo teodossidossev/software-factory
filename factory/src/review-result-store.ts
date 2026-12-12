@@ -14,7 +14,8 @@ import { basename, dirname, join } from 'node:path';
 import { readOwnFile } from './decision-settings.js';
 import type { Job, JobStore } from './jobs.js';
 import { Redactor } from './redact.js';
-import { ATTEMPT_ID, attemptId, type CommandStep, metricsOf, parseResult, type ResultStep, type ReviewResult, type Scrub, taskCheckResult } from './review-results.js';
+import type { ClaudeAttemptUsage } from './claude-usage.js';
+import { ATTEMPT_ID, attemptId, type CommandStep, metricsOf, parseResult, type ResultStep, type ReviewFailureReason, type ReviewResult, type Scrub, taskCheckResult } from './review-results.js';
 import { factoryTokens } from './secrets.js';
 import type { CheckRecord, CheckVerdict } from './task-check.js';
 
@@ -122,18 +123,30 @@ export interface CheckRunSettings {
   effort?: string | undefined;
 }
 
-// Records the result of a stored Task check (classic: its record's path) by its effective verdict
-// (verdict: recordVerdict of the record); its Codex part's measurements under metrics.codex.
-export function recordCheckResult(stateDir: string, classic: string, record: CheckRecord, verdict: CheckVerdict | 'failed', settings: CheckRunSettings = {}, log?: (line: string) => void): Promise<void> {
+// What a Task check's attempt adds to its record: the Claude session's usage (absent when its
+// session was never launched: the record's cost_usd stands), the reason the attempt itself failed
+// (taskCheckResult), and where a gap is logged.
+export interface CheckAttemptShadow {
+  usage?: ClaudeAttemptUsage | null | undefined;
+  reason?: ReviewFailureReason | undefined;
+  log?: (line: string) => void;
+}
+
+// Records the result of a Task check (classic: its record's path, or where it would be) by its
+// effective verdict (verdict: recordVerdict of the record); the Claude session's tokens and USD from
+// its usage; its Codex part's measurements, tokens only, under metrics.codex.
+export function recordCheckResult(stateDir: string, classic: string, record: CheckRecord, verdict: CheckVerdict | 'failed', settings: CheckRunSettings = {}, shadow: CheckAttemptShadow = {}): Promise<void> {
   const site = { workspace: record.workspace, ticket: record.ticket, stateDir, cwd: '' };
+  const { usage } = shadow;
+  const measured = usage === undefined ? { costUsd: record.cost_usd } : { costUsd: usage?.costUsd ?? null, tokens: usage?.tokens ?? null };
   return recordResult(site, 'task_check', classic, record.started_at, (scrub, attempt) => {
     const { codex } = record;
-    const metrics = metricsOf({ startedAt: record.started_at, endedAt: record.ended_at, costUsd: record.cost_usd, model: settings.model, reported: record.model, effort: settings.effort, role: 'primary' }, scrub);
+    const metrics = metricsOf({ startedAt: record.started_at, endedAt: record.ended_at, ...measured, model: settings.model, reported: record.model, effort: settings.effort, role: 'primary' }, scrub);
     const part = codex === undefined ? {} : {
       codex: metricsOf({ startedAt: codex.started_at, endedAt: codex.ended_at, tokens: codex.tokens, model: codex.model, effort: codex.reasoning_effort, role: 'supplemental' }, scrub),
     };
-    return taskCheckResult(record, verdict, { ...metrics, ...part }, scrub, attempt);
-  }, log);
+    return taskCheckResult(record, verdict, { ...metrics, ...part }, scrub, attempt, shadow.reason);
+  }, shadow.log);
 }
 
 // The step and iteration a result's stem names in its directory: in an iteration's (iteration), a

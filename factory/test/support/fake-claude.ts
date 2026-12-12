@@ -38,6 +38,8 @@
 // It can also keep its stream open after the result (holdOpen, SF-196), as the real CLI does while a
 // background task runs. The log keeps the values of the Bash tool's settings (shell, SF-196).
 // A turn can hang a Bash call (hangTool, SF-315): only tool_progress heartbeats until it ends, if ever.
+// A review entry can give its result measured counters (usage, modelUsage), and can follow its
+// result by exiting with an error code (exitAfterResult) or by staying until killed (holdAfterResult).
 // A user message with a block that is not text (the images of SF-065) is logged with its blocks too:
 // each text block's text, each image block's media type, size and sha256 (never its bytes).
 // An Implementer's init lists the tools it was given, as the real CLI does: the --tools list, else
@@ -105,6 +107,16 @@ interface Turn {
   hangTool?: { endAfterMs?: number; command?: string };
   // Implementer runs only (SF-342): the duration_ms of the turn's result, at the turn limit too; default 1234.
   durationMs?: number;
+  // Review runs only: the counters of the result, as the SDK reports them (usage's snake-case
+  // counters, modelUsage's per-model ones); default {} for each: a result that measured no tokens.
+  usage?: Record<string, unknown>;
+  modelUsage?: Record<string, unknown>;
+  // Review runs only: what follows the result. exitAfterResult: the run exits with this code at
+  // once, so the SDK's stream fails after the result. holdAfterResult: the run writes this file under
+  // HOME and stays (whatever its input does) until it is killed, as by an abort after the result, or
+  // its test is gone.
+  exitAfterResult?: number;
+  holdAfterResult?: string;
 }
 
 const CLEAN = { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] };
@@ -491,11 +503,27 @@ async function runReview(): Promise<void> {
   }
   out({
     type: 'result', subtype, is_error: subtype !== 'success', result: '', num_turns: 3, duration_ms: 2345, duration_api_ms: 2000,
-    total_cost_usd: turn.costTotal ?? 0.0456, usage: {}, modelUsage: {}, stop_reason: null, permission_denials: [],
+    total_cost_usd: turn.costTotal ?? 0.0456, usage: turn.usage ?? {}, modelUsage: turn.modelUsage ?? {}, stop_reason: null, permission_denials: [],
     errors: subtype === 'success' ? undefined : (turn.walk !== undefined ? [turn.walk] : (turn.errors ?? ['fake review failure'])),
     ...(turn.walk !== undefined ? { result: turn.walk } : {}),
     ...(turn.noOutput === true || subtype !== 'success' ? {} : { structured_output: turn.output ?? defaultOutput }),
   });
+  // Once every line before has been written.
+  if (turn.exitAfterResult !== undefined) {
+    process.stdout.write('', () => process.exit(turn.exitAfterResult));
+  } else if (turn.holdAfterResult !== undefined) {
+    process.stdout.write('', () => writeFileSync(join(home, turn.holdAfterResult!), String(process.pid)));
+  }
+}
+
+// A review run that holds after its result (holdAfterResult): it stays until killed, or exits with
+// code 1 once its test is gone (its HOME removed, its parent or the reader of its output exited).
+function holdAfterResult(): void {
+  setInterval(() => {
+    if (!existsSync(home) || process.ppid !== startedBy || outputClosed()) {
+      process.exit(1);
+    }
+  }, 100);
 }
 
 const lines = createInterface({ input: process.stdin });
@@ -549,6 +577,10 @@ async function released(): Promise<void> {
   }
 }
 lines.on('close', () => {
+  if (review && turn.holdAfterResult !== undefined) {
+    holdAfterResult();
+    return;
+  }
   if (turn.holdOpen === true) {
     writeFileSync(join(home, 'fake-claude.held'), String(process.pid));
     setInterval(() => undefined, 1_000);

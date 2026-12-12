@@ -1,0 +1,272 @@
+# The classic flow as data: the order of a job's steps, their executors and the settings each
+# reads, by their unresolved names. Its shape is workflow-v1.schema.json's (sf workflow validate
+# checks it, with its references and graph); a workspace's workflows/<workspace>.yaml in the
+# settings folder may extend it.
+schema_version: 1
+id: classic
+facts:
+  - fix_due
+  - claude_review_eligible
+  - gate_eligible
+  - review_enabled
+  - simplify_due
+  - tests_configured
+  - e2e_configured
+  - last_review_configured
+  - handover_due
+bindings:
+  executors:
+    claude:
+      kind: agent
+      handler: claude
+    codex:
+      kind: agent
+      handler: codex
+    command:
+      kind: command
+      handler: command
+    builtin:
+      kind: builtin
+      handler: builtin
+    human:
+      kind: human
+      handler: human
+  actions:
+    implement:
+      executor: claude
+      handler: implement
+      settings:
+        model: SF_MODEL
+        max_turns: SF_MAX_TURNS
+        turn_limit_continues: SF_TURN_LIMIT_CONTINUES
+    fix:
+      executor: claude
+      handler: fix
+      settings:
+        model: SF_MODEL
+        max_turns: SF_MAX_TURNS
+        turn_limit_continues: SF_TURN_LIMIT_CONTINUES
+        session: SF_FIX_SESSION
+    claude_review:
+      executor: claude
+      handler: claude_review
+      settings:
+        model: SF_REVIEW_MODEL
+        effort: SF_REVIEW_EFFORT
+        max_turns: SF_REVIEW_MAX_TURNS
+    codex_gate:
+      executor: codex
+      handler: codex_gate
+      settings:
+        model: SF_CODEX_MODEL
+        effort: SF_CODEX_EFFORT
+        timeout_ms: SF_GATE_TIMEOUT_MS
+        tokens_per_2000_changed_lines: SF_GATE_MAX_TOKENS
+        joint_stalled_rounds: SF_GATE_MAX_ROUNDS
+    review_stop:
+      executor: human
+      handler: review_stop
+    clean:
+      executor: builtin
+      handler: clean
+    simplify:
+      executor: claude
+      handler: simplify
+      settings:
+        model: SF_REVIEW_MODEL
+        effort: SF_REVIEW_EFFORT
+        max_turns: SF_REVIEW_MAX_TURNS
+    tests:
+      executor: command
+      handler: tests
+      settings:
+        timeout_ms: SF_TEST_TIMEOUT_MS
+        lane: SF_TEST_LANE
+        merged: test_merged
+    e2e:
+      executor: command
+      handler: e2e
+      settings:
+        timeout_ms: SF_E2E_TIMEOUT_MS
+        ports: e2e_ports
+    mr_text:
+      executor: claude
+      handler: mr_text
+      settings:
+        model: SF_MODEL
+        max_turns: SF_MAX_TURNS
+        turn_limit_continues: SF_TURN_LIMIT_CONTINUES
+    last_review:
+      executor: claude
+      handler: last_review
+      settings:
+        model: SF_REVIEW_MODEL
+        effort: SF_REVIEW_EFFORT
+        max_turns: SF_REVIEW_MAX_TURNS
+        skill: last_review_skill
+    commit:
+      executor: builtin
+      handler: commit
+    handover:
+      executor: builtin
+      handler: handover
+      settings:
+        mode: handoff
+        default_mode: SF_HANDOFF
+  commands:
+    tests:
+      setting: test_command
+    e2e:
+      setting: e2e_command
+limits:
+  iterations: null
+  cost_usd: null
+  codex_tokens: null
+flow:
+  id: job
+  kind: sequential
+  children:
+    - id: implement
+      executor: claude
+      action: implement
+      model: null
+      session: fresh
+    - id: fix
+      executor: claude
+      action: fix
+      model: null
+      when:
+        fact: fix_due
+        equals: true
+      session:
+        resume: implement
+    - id: review_round
+      kind: parallel
+      join: all_pass
+      children:
+        - id: claude_review
+          executor: claude
+          action: claude_review
+          model: null
+          effort: null
+          when:
+            fact: claude_review_eligible
+            equals: true
+          session: fresh
+          optional: true
+          floor: review
+        - id: codex_gate
+          executor: codex
+          action: codex_gate
+          model: null
+          effort: null
+          timeout_ms: null
+          when:
+            fact: gate_eligible
+            equals: true
+          optional: true
+          floor: review
+    - id: review_stop
+      executor: human
+      action: review_stop
+      when:
+        fact: review_enabled
+        equals: false
+    - id: clean
+      executor: builtin
+      action: clean
+    - id: simplify
+      executor: claude
+      action: simplify
+      model: null
+      effort: null
+      when:
+        fact: simplify_due
+        equals: true
+      session: fresh
+      optional: true
+    - id: delivery
+      kind: sequential
+      children:
+        - id: mr_prep
+          kind: parallel
+          join: all_pass
+          children:
+            - id: tests
+              executor: command
+              action: tests
+              timeout_ms: null
+              when:
+                fact: tests_configured
+                equals: true
+              floor: tests
+              command: tests
+              lock: null
+              ports: []
+            - id: e2e
+              executor: command
+              action: e2e
+              timeout_ms: null
+              when:
+                fact: e2e_configured
+                equals: true
+              floor: e2e
+              command: e2e
+              lock: null
+              ports: []
+            - id: mr_text
+              executor: claude
+              action: mr_text
+              model: null
+              session:
+                resume: implement
+        - id: last_review
+          executor: claude
+          action: last_review
+          model: null
+          effort: null
+          timeout_ms: 600000
+          when:
+            fact: last_review_configured
+            equals: true
+          session: fresh
+          optional: true
+          floor: review
+    - id: commit
+      executor: builtin
+      action: commit
+    - id: handover
+      executor: builtin
+      action: handover
+      when:
+        fact: handover_due
+        equals: true
+      optional: true
+transitions:
+  - id: review_fix
+    from:
+      node: review_round
+      status: findings
+    to: fix
+    cap:
+      setting: SF_MAX_ITERATIONS
+      counter: stalled_review_rounds
+  - id: simplify_failed
+    from:
+      node: simplify
+      status: fail
+    to: delivery
+  # The caps of tests_fix and e2e_fix are TEST_FIX_ROUNDS (src/test-command.ts) and
+  # E2E_FIX_ROUNDS (src/e2e-command.ts); the unit tests pin both.
+  - id: tests_fix
+    from:
+      node: tests
+      status: fail
+    to: fix
+    cap: 2
+  - id: e2e_fix
+    from:
+      node: e2e
+      status: fail
+    to: fix
+    cap: 2

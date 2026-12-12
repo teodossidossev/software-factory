@@ -40,7 +40,7 @@ pass. Skill overrides wait for Part 4.
 **Limits.** Each edge back to an earlier step has its own cap; above them a job-wide iteration cap
 and cost caps. The template carries today's limits as data (review rounds, iterations, the turn
 limit). Cost caps are per provider in measured units, Claude in USD as the SDK reports it and Codex
-in tokens, and off by default. Budgets per story point come later.
+in tokens, and off by default. Budgets per story point are decided for Part 3 (see Budgets per point below).
 A caller of the evaluator takes its provider limit policy from the run queue's rule for a reset
 (`RunQueue.#resets` in `queue.ts`): `queue.json`'s `on_limit` value `wait` is `manual`, and both
 `resume-only` and `resume-then-queue` are `auto`. The queue's own holds stay as they are: after
@@ -79,6 +79,77 @@ intact and tested, and nothing removes the classic routing until the user decide
 factory's own workspace switches first; the company frontend follows right after, in propose mode,
 with the features of Parts 3 and 4 turned on for it one by one as they land.
 
+## Decisions for Parts 3 and 4 (amended 2026-12-12)
+
+On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their recommended decisions. Rules marked “coordinator default” are conservative defaults the coordinator settled during planning and the user may change.
+
+### Guards and protected paths
+
+- Dispatch requires read-only workflow files, skills and settings, hidden secrets and state, and private writable scratch.
+- Provider credentials are read-only to agents and refreshed on the host.
+- Exact Task approval grants writes to eligible workflow or skill files explicitly listed under Files in the job’s worktree (coordinator default).
+- Command credentials require scoped grants, and builtins get only their registered capabilities.
+- Hooks get read-only worktrees, and watched-path changes stop for the user without a Fix (coordinator default).
+
+### Hooks
+
+- Hooks are registered deterministic scripts with pinned digests, JSON input and output, and a 60-second timeout ceiling.
+- Hooks run before a step, at confirmed startup or after completion, adding findings or citing evidence from that attempt.
+- Hook failure or changed script bytes stop the workflow for Restart or Abort.
+
+### Decision modes, batches and the arbiter
+
+- Each category uses `human` for user decisions, `propose` for recommendations the user confirms, or `arbiter` for automatic decisions with user notification.
+- A fresh arbiter follows written rules, records reasons and handles only allowlisted actions backed by verified evidence from a single other vendor, otherwise deferring to the user.
+- Only the user can accept risk or a proved quality-floor failure, approve pushes, raise hard caps or supersede decisions.
+- Each run can freeze one immutable ordinary batch for dashboard, chat or CLI confirmation, with Yes approving all and No returning all for manual resolution.
+- Urgent cap and infrastructure proposals go individually before batching.
+- Incompatible proposals go to manual resolution together (coordinator default).
+- Arbitration allows two attempts including interruptions and refusals, with unknown usage barring another (coordinator default).
+- Factory Part 3 arbitrates blocker-or-major versus nit disputes and safe infrastructure retries, with cap decisions in `human` (coordinator default).
+
+### Budgets per point (Part 3 budget calibration)
+
+- Typical cost is median measured usage by workspace, provider and exact frozen story-point size.
+- Calibration uses at least five measured runs per cohort in an inclusive rolling 90-day landing window, visible in Goals and `sf budget` (coordinator default).
+- Opted-in jobs freeze thresholds at claim, warn at 2× and block new dispatch at 3×, or sooner at a lower absolute cap.
+- Sparse cohorts and failed or missing calibration fall back to absolute caps and allow the claim, with one Stream warning for failed or missing calibration (coordinator default).
+- At 2×, Stream warns once per run with a best-effort notice under workspace settings (coordinator default).
+
+### Skills and pinned sources
+
+- The schema-checked registry starts with installed skills and pstack from `https://github.com/cursor/plugins`, commit `c6a1d764ee9eb0308ee099e17c04e566c76128b9`, directory `harness/pstack/claude-code/skills`, with no global install.
+- Sources pin full commits and content digests, and bumps require a planned ticket and user approval of the exact old and new commits and their diff.
+- Tasks replace or clear ordered per-step lists of registered IDs, with read-only bundles pinned at claim.
+- An absent selection loads zero skills (coordinator default).
+
+### Principles and proof
+
+- Flags `ui`, `redesign` and `nontrivial` require applicable design proof before delivery, with fresh review for judgments.
+- The user can waive a named principle with a recorded reason by approving the exact Task before its check (coordinator default).
+- `test_behaviour` applies to `ui` or `nontrivial` and requires selected tests to fail on the base and pass on the change.
+- The `prove_it_works` plan flag, normally on for product Tasks and off for factory Tasks, requires fresh e2e or, where e2e is absent, `live_check` to exercise the running change.
+- Opted-in e2e reruns exact failed specs at the frozen target SHA, skips Fix for reproduced failures and routes inconclusive results to infrastructure.
+
+### Last-review triage, screenshots and hand-over
+
+- Only the user may dismiss last-review comments or select questions and follow-ups.
+- The arbiter selects only verified, clear, in-scope change requests, with at most one triage Fix per job followed by fresh last review (coordinator default).
+- Capture the pinned target and change under matching conditions and route unexpected screenshot differences to `propose` for user confirmation.
+- Only `[visual]` criteria from the exact approved Task define expected differences (coordinator default).
+- IDE hand-over includes approved criteria verbatim and evidence, with an optional managed preview on `127.0.0.1`.
+- Readiness requires readable evidence for each required check, and checklist marks stay page-local (coordinator default).
+
+### Product rollout
+
+- The factory switches first and drills rollback, then the product frontend follows immediately in `propose`, enabling Parts 3 and 4 features individually as they land.
+- Each workspace switches after the user reviews two or three varied workflow canaries and explicitly approves, with advisory coverage of review fixes and a failed spec where e2e exists.
+- Turning Part 3 on for the factory follows the same rule: a successful canary and the user's yes (coordinator default).
+- Last-review triage and ready-to-test hand-over precede design-principle work.
+- Recorded CLI or dashboard rollback immediately routes new workspace claims to classic, while active jobs can finish on workflow or reset and restart on classic.
+- `sf smoke` exercises both engines after each factory landing, and a health warning flags 24 hours without a passing classic job or smoke.
+- Goals shows each Task’s engine and weekly measures by engine for weekly coordinator review.
+
 ## Consequences
 
 - Part 2's tickets (workflow files, overrides and snapshot, the evaluator, parallel groups and
@@ -86,6 +157,6 @@ with the features of Parts 3 and 4 turned on for it one by one as they land.
   switch) build on these decisions; Task checks treat them as settled.
 - Until a workspace switches, its jobs run exactly as today, and a release between Part 2's tickets
   changes nothing a user sees except validation messages.
-- The open questions of later parts (hooks, decision modes and an arbiter, budgets per point,
-  skills as parameters) are decided when those parts are planned, in amendments to this record or
-  in new ones.
+- Parts 3 and 4 (hooks, decision modes and an arbiter, budgets per point, skills as parameters)
+  are decided in "Decisions for Parts 3 and 4" above; Part 5's open points are decided when it is
+  planned, in amendments to this record or in new ones.

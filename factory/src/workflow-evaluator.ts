@@ -2,8 +2,9 @@
 // the result of the step there (if any) and the context, the next move. Pure: it reads its
 // inputs, never changes them, and the same inputs give the same decision. Nothing in production
 // calls it yet; the classic routing drives every job. Persistence and attempt ids are the
-// caller's; a parallel group is a destination whole, its children and its join are not evaluated
-// here.
+// caller's; a parallel group is a destination whole, its children and its join are
+// src/workflow-parallel.ts's, which shares this file's edge selection and cap checks
+// (WorkflowRouter).
 //
 // The order of the rules:
 // 1. A result must belong to the position's step and attempt (else result_mismatch); a
@@ -26,6 +27,14 @@
 // Arrival at a human step stops (human_step). Every dispatch first checks the cost caps: a
 // measured total at or above an enabled cap stops (cost_cap), then an enabled cap whose usage is
 // incomplete (usage_incomplete). Stops, forward moves, skips and waits charge no counter.
+//
+// Within a branch (the branch ID: a direct child of a parallel group, which the position's node
+// lies in or is): only the edges whose destination lies in the branch, the branch itself
+// included, are taken (capped self edges among them); the others wait for the join of the
+// outermost group they leave. The default traversal ends at the branch's end: a pass there
+// completes (to: null), the branch's own end, not the job's. Entry into a branch that is a step
+// dispatches it without a new eligibility check: the group froze it at its entry
+// (src/workflow-parallel.ts's planParallel); every later move checks eligibility as above.
 import type { ResultFinding, ReviewResult } from './review-results.js';
 import type { LimitProvider } from './usage-limit.js';
 import type { EffectiveWorkflow } from './workflow.js';
@@ -104,135 +113,182 @@ export type WorkflowDecision = DecisionBase & (
   | { kind: 'needs_human'; at: string; reason: StopReason }
 );
 
+export type Transition = NonNullable<EffectiveWorkflow['transitions']>[number];
+
+// A transition the router may take: its zero-based index in the workflow's transitions, its
+// source node as placed and the source's result the edge reads.
+export interface EdgeCandidate {
+  transition: Transition;
+  edgeIndex: number;
+  from: Placed;
+  result: WorkflowResult;
+}
+
 const isPositiveInteger = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 
-// One evaluation: the inputs, the flow's nodes by ID, the conditions with the current result over
-// the stored one, and the fields every decision copies (fresh containers, so no input is shared).
-class Evaluation {
+// Whether a placed node lies in another's subtree, the other itself included.
+export const within = (node: Placed, ancestor: Placed): boolean => node.entry >= ancestor.entry && node.exit <= ancestor.exit;
+
+// The node a move into this one dispatches: the step when eligible, a sequential group's first
+// eligible descendant, a parallel group whole; undefined when there is none.
+export function resolveNode(node: Node, conditions: Conditions): Node | undefined {
+  if (!isGroup(node)) {
+    return stepEligible(node, conditions) ? node : undefined;
+  }
+  if (node.kind === 'parallel') {
+    return node;
+  }
+  for (const child of node.children) {
+    const destination = resolveNode(child, conditions);
+    if (destination !== undefined) {
+      return destination;
+    }
+  }
+  return undefined;
+}
+
+// The routing every decision shares, for one position: the flow's nodes by ID, the conditions,
+// the decision's copied fields (fresh containers, so no input is shared) and the branch, if any,
+// whose end ends the default traversal. Edge selection, the cap checks, arrival and the cost
+// stops are the sequential evaluator's and the parallel join's alike.
+export class WorkflowRouter {
   readonly #workflow: EffectiveWorkflow;
   readonly #position: WorkflowPosition;
-  readonly #result: WorkflowResult | undefined;
   readonly #context: WorkflowContext;
-  readonly #byId = new Map<string, Placed>();
   readonly #conditions: Conditions;
-  readonly #base: DecisionBase;
+  readonly #byId = new Map<string, Placed>();
+  readonly #boundary: Placed | undefined;
+  readonly base: DecisionBase;
 
-  constructor(workflow: EffectiveWorkflow, position: WorkflowPosition, result: WorkflowResult | undefined, context: WorkflowContext) {
+  // findings: the decision's, copied; boundary: the branch's ID.
+  constructor(workflow: EffectiveWorkflow, position: WorkflowPosition, context: WorkflowContext, conditions: Conditions, findings: readonly ResultFinding[], boundary?: string) {
     this.#workflow = workflow;
     this.#position = position;
-    this.#result = result;
     this.#context = context;
+    this.#conditions = conditions;
     for (const placed of place(workflow.flow)) {
       this.#byId.set(placed.node.id, placed);
     }
-    const results: Record<string, WorkflowResult> = { ...context.results };
-    if (result !== undefined) {
-      results[result.stepId] = result;
-    }
-    this.#conditions = { facts: context.facts, results };
-    this.#base = { source: { ...position, edgeUses: { ...position.edgeUses } }, findings: [...(result?.findings ?? [])], iterationDelta: 0 };
+    this.#boundary = boundary === undefined ? undefined : this.placed(boundary);
+    this.base = { source: { ...position, edgeUses: { ...position.edgeUses } }, findings: findings.map((finding) => ({ ...finding })), iterationDelta: 0 };
   }
 
-  // The decision, by the rules in the order of the file's header.
-  decide(): WorkflowDecision {
-    const here = this.#placed(this.#position.stepId);
-    const result = this.#result;
-    if (result === undefined) {
-      return this.#arrive(this.#resolve(here.node) ?? this.#successor(here), { kind: 'entry' });
+  // A node by ID; throws for one the workflow does not have.
+  placed(id: string): Placed {
+    const placed = this.#byId.get(id);
+    if (placed === undefined) {
+      throw new Error(`The workflow has no node ${JSON.stringify(id)}.`);
     }
-    if (result.stepId !== this.#position.stepId || result.attempt !== this.#position.attempt) {
-      return this.#stop({ code: 'result_mismatch' });
-    }
-    if (result.status === 'needs_human') {
-      return this.#stop({ code: 'result_needs_human' });
-    }
-    const limit = this.#context.providerLimit;
-    if (result.status === 'fail' && limit !== undefined) {
-      return this.#providerLimited(limit);
-    }
-    const status = effectiveStatus(result);
-    const blocking = isBlocking(result);
-    const transitions = this.#workflow.transitions ?? [];
-    for (const [edgeIndex, transition] of transitions.entries()) {
-      if (transition.from.node !== here.node.id || transition.from.status !== status) {
+    return placed;
+  }
+
+  resolve(node: Node): Node | undefined {
+    return resolveNode(node, this.#conditions);
+  }
+
+  // The first candidate, in the given order, that matches: its result has the edge's status, a
+  // backward or self edge only on a blocking result, its when true, its destination eligible.
+  // The decision it leads to (a stop at its cap, the iteration cap or a human step included);
+  // undefined when none matches. Backward and self are judged by the edge's own endpoints, and
+  // only the selected edge is charged, at its own index.
+  selectEdge(candidates: Iterable<EdgeCandidate>): WorkflowDecision | undefined {
+    for (const { transition, edgeIndex, from, result } of candidates) {
+      if (effectiveStatus(result) !== transition.from.status) {
         continue;
       }
-      const to = this.#placed(transition.to);
-      const backward = isBackward(here, to);
-      if ((backward && !blocking) || (transition.when !== undefined && evaluatePredicate(transition.when, this.#conditions) !== true)) {
+      const to = this.placed(transition.to);
+      const backward = isBackward(from, to);
+      if ((backward && !isBlocking(result)) || (transition.when !== undefined && evaluatePredicate(transition.when, this.#conditions) !== true)) {
         continue;
       }
-      const destination = this.#resolve(to.node);
+      const destination = this.resolve(to.node);
       if (destination === undefined) {
         continue;
       }
       const edge: EdgeRef = { edgeId: transition.id, edgeIndex };
-      // Every capped edge, and every backward or self one (which a valid workflow caps), checks
-      // its cap before it is traversed.
-      if (backward || transition.cap !== undefined) {
-        const cap = transition.cap === undefined ? undefined : typeof transition.cap === 'number' ? transition.cap : own(this.#context.edgeCapSettings, transition.cap.setting);
-        if (!isPositiveInteger(cap)) {
-          return this.#stop({ code: 'unresolved_edge_cap', ...edge });
-        }
-        if ((own(this.#position.edgeUses, edgeIndex) ?? 0) >= cap) {
-          return this.#stop({ code: 'edge_cap', ...edge, cap });
-        }
+      const cap = this.capStop(transition, edgeIndex, backward);
+      if (cap !== undefined) {
+        return this.stop(cap);
       }
       if (!backward) {
-        return this.#arrive(destination, { kind: 'edge', ...edge });
+        return this.arrive(destination, { kind: 'edge', ...edge });
       }
       const iterations = this.#workflow.limits.iterations;
       if (iterations !== null && this.#position.iterations >= iterations) {
-        return this.#stop({ code: 'iteration_cap', ...edge, cap: iterations });
+        return this.stop({ code: 'iteration_cap', ...edge, cap: iterations });
       }
       if (this.#isHumanStep(destination)) {
-        return this.#stop({ code: 'human_step', ...edge }, destination.id);
+        return this.stop({ code: 'human_step', ...edge }, destination.id);
       }
-      const kind = transition.to === here.node.id ? 'retry' : 'back';
-      return this.#dispatch({ ...this.#base, kind, to: destination.id, rule: { kind: 'edge', ...edge }, iterationDelta: 1, incrementEdgeIndex: edgeIndex });
+      const kind = transition.to === transition.from.node ? 'retry' : 'back';
+      return this.dispatch({ ...this.base, kind, to: destination.id, rule: { kind: 'edge', ...edge }, iterationDelta: 1, incrementEdgeIndex: edgeIndex });
     }
-    if (blocking) {
-      return this.#stop({ code: 'unhandled_result' });
-    }
-    return this.#arrive(this.#successor(here), { kind: 'sequential' });
+    return undefined;
   }
 
-  // The provider-limited failure: wait before the reset; at or after it, stop or a new attempt.
-  #providerLimited(limit: ProviderLimit): WorkflowDecision {
-    const reset = Date.parse(limit.resets_at);
-    if (Number.isNaN(reset)) {
-      throw new Error('The provider limit\'s resets_at is not a valid time.');
+  // The cap stop of an edge about to be traversed: every capped edge, and every backward or self
+  // one (which a valid workflow caps), stops when its cap's setting is not resolved or its uses
+  // reached the cap; undefined when it may be traversed.
+  capStop(transition: Transition, edgeIndex: number, backward: boolean): StopReason | undefined {
+    if (!backward && transition.cap === undefined) {
+      return undefined;
     }
-    if (this.#context.now < reset) {
-      return { ...this.#base, kind: 'wait', providerLimit: { ...limit } };
+    const edge: EdgeRef = { edgeId: transition.id, edgeIndex };
+    const cap = transition.cap === undefined ? undefined : typeof transition.cap === 'number' ? transition.cap : own(this.#context.edgeCapSettings, transition.cap.setting);
+    if (!isPositiveInteger(cap)) {
+      return { code: 'unresolved_edge_cap', ...edge };
     }
-    if (limit.policy === 'manual') {
-      return this.#stop({ code: 'manual_reset' });
+    if ((own(this.#position.edgeUses, edgeIndex) ?? 0) >= cap) {
+      return { code: 'edge_cap', ...edge, cap };
     }
-    return this.#dispatch({ ...this.#base, kind: 'retry', to: this.#position.stepId, rule: { kind: 'provider_reset' } });
+    return undefined;
   }
 
   // A forward arrival: completion without a destination, a stop at a human step, else a dispatch
   // once the cost caps allow it.
-  #arrive(destination: Node | undefined, rule: DispatchRule): WorkflowDecision {
+  arrive(destination: Node | undefined, rule: DispatchRule): WorkflowDecision {
     if (destination === undefined) {
-      return { ...this.#base, kind: 'advance', to: null, rule: { kind: 'complete' } };
+      return { ...this.base, kind: 'advance', to: null, rule: { kind: 'complete' } };
     }
     if (this.#isHumanStep(destination)) {
-      return this.#stop({ code: 'human_step', ...(rule.kind === 'edge' ? { edgeId: rule.edgeId, edgeIndex: rule.edgeIndex } : {}) }, destination.id);
+      return this.stop({ code: 'human_step', ...(rule.kind === 'edge' ? { edgeId: rule.edgeId, edgeIndex: rule.edgeIndex } : {}) }, destination.id);
     }
-    return this.#dispatch({ ...this.#base, kind: 'advance', to: destination.id, rule });
+    return this.dispatch({ ...this.base, kind: 'advance', to: destination.id, rule });
   }
 
   // The dispatching decision, or the cost stop that comes before it.
-  #dispatch(decision: WorkflowDecision): WorkflowDecision {
+  dispatch(decision: WorkflowDecision): WorkflowDecision {
     const cost = this.#costStop();
-    return cost === undefined ? decision : this.#stop(cost);
+    return cost === undefined ? decision : this.stop(cost);
   }
 
   // A stop for the user, at the position's node unless another is named.
-  #stop(reason: StopReason, at: string = this.#position.stepId): WorkflowDecision {
-    return { ...this.#base, kind: 'needs_human', at, reason };
+  stop(reason: StopReason, at: string = this.#position.stepId): WorkflowDecision {
+    return { ...this.base, kind: 'needs_human', at, reason };
+  }
+
+  // The first eligible node after this one in order, leaving finished sequences outward;
+  // undefined at the flow's end or the branch's. A node inside a parallel group, outside the
+  // branch, has no successor here (throws): its group's join decides what follows.
+  successor(placed: Placed): Node | undefined {
+    let node = placed.node;
+    for (let depth = placed.ancestors.length - 2; depth >= 0; depth -= 1) {
+      if (node === this.#boundary?.node) {
+        return undefined;
+      }
+      const parent = placed.ancestors[depth] as Node;
+      if (!isGroup(parent) || parent.kind === 'parallel') {
+        throw new Error(`The node ${JSON.stringify(node.id)} is inside a parallel group, whose join decides what follows.`);
+      }
+      for (const sibling of parent.children.slice(parent.children.indexOf(node) + 1)) {
+        const destination = this.resolve(sibling);
+        if (destination !== undefined) {
+          return destination;
+        }
+      }
+      node = parent;
+    }
+    return undefined;
   }
 
   // The first cost stop: a measured total at or above an enabled cap, then an enabled cap whose
@@ -249,62 +305,110 @@ class Evaluation {
     return incomplete === undefined ? undefined : { code: 'usage_incomplete', usage: incomplete[0] };
   }
 
-  // A node by ID; throws for one the workflow does not have.
-  #placed(id: string): Placed {
-    const placed = this.#byId.get(id);
-    if (placed === undefined) {
-      throw new Error(`The workflow has no node ${JSON.stringify(id)}.`);
-    }
-    return placed;
-  }
-
   // Whether a node is a step of a human executor.
   #isHumanStep(node: Node): boolean {
     return !isGroup(node) && own(this.#workflow.bindings.executors ?? {}, node.executor)?.kind === 'human';
   }
+}
 
-  // The node a move into this one dispatches: the step when eligible, a sequential group's first
-  // eligible descendant, a parallel group whole; undefined when there is none.
-  #resolve(node: Node): Node | undefined {
-    if (!isGroup(node)) {
-      return stepEligible(node, this.#conditions) ? node : undefined;
+// One sequential evaluation: the inputs, the conditions with the current result over the stored
+// one, and the router.
+class Evaluation {
+  readonly #workflow: EffectiveWorkflow;
+  readonly #position: WorkflowPosition;
+  readonly #result: WorkflowResult | undefined;
+  readonly #context: WorkflowContext;
+  readonly #router: WorkflowRouter;
+  readonly #branch: Placed | undefined;
+
+  constructor(workflow: EffectiveWorkflow, position: WorkflowPosition, result: WorkflowResult | undefined, context: WorkflowContext, branchId: string | undefined) {
+    this.#workflow = workflow;
+    this.#position = position;
+    this.#result = result;
+    this.#context = context;
+    const results: Record<string, WorkflowResult> = { ...context.results };
+    if (result !== undefined) {
+      results[result.stepId] = result;
     }
-    if (node.kind === 'parallel') {
-      return node;
-    }
-    for (const child of node.children) {
-      const destination = this.#resolve(child);
-      if (destination !== undefined) {
-        return destination;
-      }
-    }
-    return undefined;
+    this.#router = new WorkflowRouter(workflow, position, context, { facts: context.facts, results }, result?.findings ?? [], branchId);
+    this.#branch = branchId === undefined ? undefined : this.#router.placed(branchId);
   }
 
-  // The first eligible node after this one in order, leaving finished sequences outward;
-  // undefined at the flow's end. A node inside a parallel group has no successor here (throws):
-  // its group's join decides what follows.
-  #successor(placed: Placed): Node | undefined {
-    let node = placed.node;
-    for (let depth = placed.ancestors.length - 2; depth >= 0; depth -= 1) {
-      const parent = placed.ancestors[depth] as Node;
-      if (!isGroup(parent) || parent.kind === 'parallel') {
-        throw new Error(`The node ${JSON.stringify(node.id)} is inside a parallel group, whose join decides what follows.`);
+  // The decision, by the rules in the order of the file's header.
+  decide(): WorkflowDecision {
+    const router = this.#router;
+    const here = router.placed(this.#position.stepId);
+    const branch = this.#branch;
+    if (branch !== undefined) {
+      const parent = branch.ancestors.at(-2);
+      if (parent === undefined || !isGroup(parent) || parent.kind !== 'parallel') {
+        throw new Error(`The branch ${JSON.stringify(branch.node.id)} is not a child of a parallel group.`);
       }
-      for (const sibling of parent.children.slice(parent.children.indexOf(node) + 1)) {
-        const destination = this.#resolve(sibling);
-        if (destination !== undefined) {
-          return destination;
-        }
+      if (!within(here, branch)) {
+        throw new Error(`The node ${JSON.stringify(here.node.id)} is not in the branch ${JSON.stringify(branch.node.id)}.`);
       }
-      node = parent;
     }
-    return undefined;
+    const result = this.#result;
+    if (result === undefined) {
+      // A step that is the branch itself was planned by its eligibility at the group's entry.
+      const planned = here === branch && !isGroup(here.node);
+      return router.arrive(planned ? here.node : router.resolve(here.node) ?? router.successor(here), { kind: 'entry' });
+    }
+    if (result.stepId !== this.#position.stepId || result.attempt !== this.#position.attempt) {
+      return router.stop({ code: 'result_mismatch' });
+    }
+    if (result.status === 'needs_human') {
+      return router.stop({ code: 'result_needs_human' });
+    }
+    const limit = this.#context.providerLimit;
+    if (result.status === 'fail' && limit !== undefined) {
+      return this.#providerLimited(limit);
+    }
+    const edge = router.selectEdge(this.#candidates(here, result));
+    if (edge !== undefined) {
+      return edge;
+    }
+    if (isBlocking(result)) {
+      return router.stop({ code: 'unhandled_result' });
+    }
+    return router.arrive(router.successor(here), { kind: 'sequential' });
+  }
+
+  // The transitions from the position's node in the workflow's order, within the branch when
+  // there is one.
+  *#candidates(here: Placed, result: WorkflowResult): Iterable<EdgeCandidate> {
+    for (const [edgeIndex, transition] of (this.#workflow.transitions ?? []).entries()) {
+      if (transition.from.node !== here.node.id) {
+        continue;
+      }
+      if (this.#branch !== undefined && !within(this.#router.placed(transition.to), this.#branch)) {
+        continue;
+      }
+      yield { transition, edgeIndex, from: here, result };
+    }
+  }
+
+  // The provider-limited failure: wait before the reset; at or after it, stop or a new attempt.
+  #providerLimited(limit: ProviderLimit): WorkflowDecision {
+    const reset = Date.parse(limit.resets_at);
+    if (Number.isNaN(reset)) {
+      throw new Error('The provider limit\'s resets_at is not a valid time.');
+    }
+    const router = this.#router;
+    if (this.#context.now < reset) {
+      return { ...router.base, kind: 'wait', providerLimit: { ...limit } };
+    }
+    if (limit.policy === 'manual') {
+      return router.stop({ code: 'manual_reset' });
+    }
+    return router.dispatch({ ...router.base, kind: 'retry', to: this.#position.stepId, rule: { kind: 'provider_reset' } });
   }
 }
 
 // The next move from the position, given the result of its step's attempt (undefined at entry,
-// before the attempt) and the context.
-export function evaluateSequential(workflow: EffectiveWorkflow, position: WorkflowPosition, result: WorkflowResult | undefined, context: WorkflowContext): WorkflowDecision {
-  return new Evaluation(workflow, position, result, context).decide();
+// before the attempt) and the context; with a branch ID, the move within that branch of a
+// parallel group (the header's last paragraph). Throws for a branch that is not a parallel
+// group's child or does not hold the position's node.
+export function evaluateSequential(workflow: EffectiveWorkflow, position: WorkflowPosition, result: WorkflowResult | undefined, context: WorkflowContext, branchId?: string): WorkflowDecision {
+  return new Evaluation(workflow, position, result, context, branchId).decide();
 }

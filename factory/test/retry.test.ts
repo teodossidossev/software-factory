@@ -7,6 +7,7 @@
 // again on mr_push_failed; and no Retry after a conflict turn.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -39,6 +40,22 @@ function alive(pid: number): boolean {
   } catch {
     return false;
   }
+}
+
+// Whether the process has ended: no such pid (also when it is reaped while its proc entry is read),
+// or a zombie its new parent has not reaped yet.
+function ended(pid: number): boolean {
+  let stat: string;
+  try {
+    process.kill(pid, 0);
+    stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+  } catch (error) {
+    if (['ESRCH', 'ENOENT'].includes((error as NodeJS.ErrnoException).code ?? '')) {
+      return true;
+    }
+    throw error;
+  }
+  return stat.slice(stat.lastIndexOf(')') + 2).startsWith('Z');
 }
 
 async function until(what: string, condition: () => Promise<boolean>): Promise<void> {
@@ -231,7 +248,7 @@ test('sf serve ending while the last review runs: the Retry of mr_serve_restarte
   const answer = { summary: 'One question.', comments: [{ path: 'README.md', line: 1, text: 'Which reader?', kind: 'question' }] };
   await reviewScript(env, [
     { output: { verdict: 'clean', summary: 'Right.', items: [], accepted_sensitive: [] } },
-    // The first run outlives its runner; the Retry's waits until the test has seen the commit held.
+    // The first run is left without its runner; the Retry's waits until the test has seen the commit held.
     { output: answer, startFile: 'lr-1-started', waitFile: 'lr-never' },
     { output: answer, startFile: 'lr-2-started', waitFile: 'lr-2' },
   ]);
@@ -247,8 +264,9 @@ test('sf serve ending while the last review runs: the Retry of mr_serve_restarte
   const runner = Number((await readFile(lockOf(env, 'S-2'), 'utf8')).trim().split(' ')[0]);
   process.kill(runner, 'SIGKILL');
   await until('the runner to end', async () => !alive(runner));
-  // The first run's session, left without its runner.
-  process.kill(Number(await readFile(join(env.home, 'lr-1-started'), 'utf8')), 'SIGKILL');
+  // The first run's session, left without its runner, ends on its own (SF-364).
+  const session = Number(await readFile(join(env.home, 'lr-1-started'), 'utf8'));
+  await until("the first run's session to end", async () => ended(session));
   served = await serve(env);
   try {
     assert.equal((await waitFor(served, 'S-2', 'needs_human', 1)).error.code, 'mr_serve_restarted');
@@ -264,7 +282,7 @@ test('sf serve ending while the last review runs: the Retry of mr_serve_restarte
     await waitFor(served, 'S-2', 'ready_for_human_review', 1);
     const record = await jobs.readLastReview('app', 'S-2', 1);
     assert.ok(record !== undefined && 'comments' in record, JSON.stringify(record));
-    // The fake logs a session as it answers: the killed one is not logged.
+    // The fake logs a session as it answers: the one that ended without its runner is not logged.
     const log = await reviewLog(env);
     assert.equal(log.length, 2);
     assert.match(log[1]!.prompt, /^Last review of ticket S-2, iteration 1: /);

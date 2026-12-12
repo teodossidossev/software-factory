@@ -1,0 +1,309 @@
+// The workflow snapshot at a job's claim (src/workflow-snapshot.ts, src/execution/start.ts): a
+// manual and a queued Start publish workflow.snapshot.json (0o600, in a 0o700 job folder) before the
+// first job.json; an invalid Task or overlay refuses the Start before anything is created or
+// retired; a blocked publication fails the Start with start_failed before launch and a retry
+// replaces the bytes a failed claim left; the tests slot stays without a test command, the e2e
+// step only with an e2e command; the frozen reviewer flags match the classic engine's choice at the
+// claim. Those tests run a real Execution in this process (the fake Claude Code as the
+// Implementer, its turn held so no review starts) and abort their live jobs at the end. The last
+// runs sf serve with the fake Claude and the fake Codex through each setting's first review round
+// and checks the reviewers that ran against the frozen flags.
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { lstat, mkdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import type { Config } from '../src/config.js';
+import { Execution } from '../src/execution.js';
+import { type Job, JobStore, TERMINAL_STATES } from '../src/jobs.js';
+import { resolveWorkspace, saveRegistry } from '../src/registry.js';
+import { runnerLauncher } from '../src/runner.js';
+import { writeTask } from '../src/task-file.js';
+import { prepareWorkflowSnapshot, workflowSnapshotDigest, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
+import { isGroup, type Node } from '../src/workflow-schema.js';
+import { call, codexScript, type Env, FAKE, fakeCodex, git, newEnv, newRepo, processEnv, reviewScript, script, serve, stop, task, waitFor } from './support/harness.js';
+
+const TIMEOUT = { timeout: 90_000 };
+
+interface World {
+  env: Env;
+  repo: string;
+  config: Config;
+  execution: Execution;
+  jobs: JobStore;
+}
+
+const BASE: Config = {
+  stateDir: '', checkAfterStartMin: 15, checkAfterFixMin: 5, maxTurns: 10, turnLimitContinues: 1, maxIterations: 5, quickFixMaxLines: 30, quickFixMaxFiles: 2, claudePath: FAKE,
+  sandbox: undefined, model: undefined, worktreeRoot: '', maxJobs: 3, sensitivePaths: [],
+  review: false, reviewModel: undefined, reviewMaxTurns: 60, simplify: false, taskCheckMaxTurns: 30, taskCheckAuto: false, taskCheckParallel: 1, rulesMaxBytes: 49152,
+  gate: { on: false, reason: 'SF_GATE=off' }, codexModel: undefined, gateMaxRounds: 3, gateMaxTokens: 5_000_000, gateTimeoutMs: 900_000, gateLevel: 'auto', gateFullPaths: [],
+  forge: { githubToken: undefined, githubApi: 'https://api.github.com', gitlabToken: undefined, gitlabUrl: undefined }, handoff: 'off', smokeProbeAllow: undefined,
+};
+
+// A workspace "app" with the registry entry's extra fields, the settings folder this process reads
+// (SF_CONFIG_DIR), and an Execution whose Implementer's first turn waits long enough for the test.
+async function world(name: string, entry: Record<string, unknown> = {}, settings: Partial<Config> = {}): Promise<World> {
+  const env = await newEnv(name);
+  const repo = await newRepo(env, `${name}-repo`, false);
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, ...entry } } }, env.config);
+  await script(env, [{ delayMs: 120_000 }]);
+  process.env.HOME = env.home;
+  process.env.SF_CONFIG_DIR = env.config;
+  const config: Config = { ...BASE, stateDir: env.state, worktreeRoot: join(env.state, 'worktrees'), ...settings };
+  const execution = new Execution(config, (workspace) => resolveWorkspace(workspace, env.config), () => {}, '', { launch: runnerLauncher(processEnv(env)), maxRunning: async () => 5 });
+  return { env, repo, config, execution, jobs: new JobStore(env.state) };
+}
+
+async function shutdown(world: World): Promise<void> {
+  for (const job of await world.execution.jobs.list()) {
+    if (!TERMINAL_STATES.includes(job.state)) {
+      await world.execution.abort(job.workspace, job.ticket, false).catch(() => undefined);
+    }
+  }
+}
+
+// The Task file of the ticket with extra front-matter lines.
+async function putTask(world: World, ticket: string, ...lines: string[]): Promise<string> {
+  const content = task(ticket, `Task ${ticket}`).replace('---\n', `---\n${lines.map((line) => `${line}\n`).join('')}`);
+  await writeTask({ name: 'app', readCheckout: world.repo, workCheckout: world.repo }, ticket, content, world.jobs);
+  return content;
+}
+
+const snapshotPath = (world: World, ticket: string): string => join(world.jobs.dir('app', ticket), 'workflow.snapshot.json');
+const exists = (path: string): Promise<boolean> => stat(path).then(() => true, () => false);
+const sha = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex');
+
+async function readSnapshot(world: World, ticket: string): Promise<{ bytes: Buffer; digest: string; payload: WorkflowSnapshotV1 }> {
+  const bytes = await readFile(snapshotPath(world, ticket));
+  const { digest, payload } = JSON.parse(bytes.toString('utf8')) as { digest: string; payload: WorkflowSnapshotV1 };
+  return { bytes, digest, payload };
+}
+
+const stepIds = (node: Node): string[] => (isGroup(node) ? node.children.flatMap(stepIds) : [node.id]);
+
+// Nothing of the ticket's job exists: no record, no branch, no worktree.
+async function nothingOf(world: World, ticket: string): Promise<void> {
+  assert.equal(await exists(join(world.jobs.dir('app', ticket), 'job.json')), false);
+  assert.equal(git(world.repo, 'branch', '--list', `${ticket}-*`).trim(), '');
+  assert.equal(await exists(join(world.env.state, 'worktrees', 'app', ticket)), false);
+}
+
+test('manual and queued claims publish the snapshot before the first job.json: its exact bytes, 0o600 in a 0o700 folder; without a test command the tests slot stays with a null fingerprint, without an e2e command no e2e step', TIMEOUT, async () => {
+  const w = await world('wf-claims');
+  try {
+    const contents = { 'W-1': await putTask(w, 'W-1'), 'W-2': await putTask(w, 'W-2', 'review: codex') };
+    const original = w.execution.jobs.write.bind(w.execution.jobs);
+    const seen = new Map<string, boolean>();
+    w.execution.jobs.write = async (job: Job) => {
+      if (!seen.has(job.ticket)) {
+        seen.set(job.ticket, await exists(snapshotPath(w, job.ticket)));
+      }
+      return original(job);
+    };
+    await w.execution.start('app', 'W-1');
+    await w.execution.start('app', 'W-2', { queued: true });
+    assert.deepEqual(Object.fromEntries(seen), { 'W-1': true, 'W-2': true });
+    for (const [ticket, content] of Object.entries(contents)) {
+      const { bytes, digest, payload } = await readSnapshot(w, ticket);
+      const workspace = await resolveWorkspace('app', w.env.config);
+      assert.deepEqual(bytes, await prepareWorkflowSnapshot(workspace, w.config, content, ticket === 'W-2' ? 'codex' : undefined, w.env.config));
+      assert.equal(digest, workflowSnapshotDigest(payload));
+      assert.equal((await stat(snapshotPath(w, ticket))).mode & 0o777, 0o600);
+      assert.equal((await stat(w.jobs.dir('app', ticket))).mode & 0o777, 0o700);
+      assert.deepEqual(payload.command_fingerprints, { tests: null });
+      assert.ok(payload.required_check_ids.includes('tests'));
+      assert.ok(stepIds(payload.workflow.flow).includes('tests'));
+      assert.ok(!stepIds(payload.workflow.flow).includes('e2e'));
+      assert.ok(!payload.required_check_ids.includes('e2e'));
+      // SF_REVIEW off here: no reviewer, the allowed gap.
+      assert.deepEqual(payload.floor_gaps, ['review']);
+    }
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('an invalid Task or overlay refuses manual and queued Starts with invalid_content before anything is created or a finished job retired', TIMEOUT, async () => {
+  const w = await world('wf-invalid');
+  try {
+    await putTask(w, 'W-3', 'overrides: nope:model=secret-model');
+    for (const queued of [false, true]) {
+      await assert.rejects(w.execution.start('app', 'W-3', { queued }), { code: 'invalid_content', message: '.software-factory/W-3.md: overrides entry 1: Unknown step.' });
+    }
+    assert.equal(await exists(w.jobs.dir('app', 'W-3')), false);
+    await nothingOf(w, 'W-3');
+    // A finished job of the ticket is not archived by a refused Start.
+    const at = new Date().toISOString();
+    const failed: Job = {
+      workspace: 'app', ticket: 'W-3', branch: 'W-3-old', base: 'main', continues: null, builds_on: null, builds_on_commit: null, base_commit: null, state: 'failed', worktree: null, prepared_commit: null,
+      iteration: 0, fixes: 0, gate_fixes: 0, gate_tokens: 0, session_id: null, mr: null, target_commit: null, mr_attempts: 0, mr_conflict_turn: false, created_at: at, updated_at: at,
+    };
+    await w.jobs.write(failed);
+    await assert.rejects(w.execution.start('app', 'W-3'), { code: 'invalid_content' });
+    assert.equal((await w.jobs.read('app', 'W-3'))?.state, 'failed');
+    assert.equal(await exists(snapshotPath(w, 'W-3')), false);
+
+    await putTask(w, 'W-4');
+    await mkdir(join(w.env.config, 'workflows'));
+    await writeFile(join(w.env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\nsteps:\n  tests: {enabled: false}\n');
+    for (const queued of [false, true]) {
+      await assert.rejects(w.execution.start('app', 'W-4', { queued }), { code: 'invalid_content', message: /^workflows\/app\.yaml:4:\d+: steps\.tests\.enabled: Only an optional step can be disabled\.$/ });
+    }
+    assert.equal(await exists(w.jobs.dir('app', 'W-4')), false);
+    await nothingOf(w, 'W-4');
+    // The floor, refused the same way; with SF_REVIEW off (here) and another category missing, the
+    // review's gap is no longer allowed either.
+    await writeFile(join(w.env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\nsteps:\n  evidence: {action: clean}\n');
+    await assert.rejects(w.execution.start('app', 'W-4'), {
+      code: 'invalid_content',
+      message: 'classic.yaml: flow.children.7: Every route to a delivery step must run a review; one does not.\nworkflows/app.yaml: (root): Every route to a delivery step must run the evidence check; one does not.',
+    });
+    await nothingOf(w, 'W-4');
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('a snapshot that cannot be published fails the Start with start_failed before launch; once the blocker is gone a retry replaces what a failed claim left', TIMEOUT, async () => {
+  const w = await world('wf-blocked');
+  try {
+    const content = await putTask(w, 'W-6');
+    // A folder at the snapshot's path: the atomic rename cannot replace it.
+    await mkdir(snapshotPath(w, 'W-6'), { recursive: true });
+    await assert.rejects(w.execution.start('app', 'W-6'), { code: 'start_failed', message: 'The workflow snapshot could not be written (EISDIR).' });
+    await nothingOf(w, 'W-6');
+    await rm(snapshotPath(w, 'W-6'), { recursive: true });
+    // Bytes a claim left without its record are replaced.
+    await writeFile(snapshotPath(w, 'W-6'), 'orphan');
+    await w.execution.start('app', 'W-6');
+    const { bytes } = await readSnapshot(w, 'W-6');
+    assert.deepEqual(bytes, await prepareWorkflowSnapshot(await resolveWorkspace('app', w.env.config), w.config, content, undefined, w.env.config));
+    assert.equal((await w.jobs.read('app', 'W-6'))?.state, 'working');
+    // A link left at the path is replaced by the file, never followed.
+    await putTask(w, 'W-11');
+    const outside = join(w.env.home, 'outside.json');
+    await writeFile(outside, 'outside');
+    await mkdir(w.jobs.dir('app', 'W-11'), { recursive: true });
+    await symlink(outside, snapshotPath(w, 'W-11'));
+    await w.execution.start('app', 'W-11');
+    assert.equal((await lstat(snapshotPath(w, 'W-11'))).isFile(), true);
+    assert.equal(await readFile(outside, 'utf8'), 'outside');
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('with a test and an e2e command: the tests and e2e IDs and the fingerprints of both commands', TIMEOUT, async () => {
+  const w = await world('wf-commands', { test_command: 'npm test', e2e_command: 'npm run e2e -- --spec "a b"' });
+  try {
+    await putTask(w, 'W-7');
+    await w.execution.start('app', 'W-7');
+    const { payload } = await readSnapshot(w, 'W-7');
+    assert.deepEqual(payload.command_fingerprints, { e2e: sha('npm run e2e -- --spec "a b"'), tests: sha('npm test') });
+    assert.deepEqual(payload.required_check_ids, ['e2e', 'evidence', 'tests']);
+    assert.ok(stepIds(payload.workflow.flow).includes('e2e'));
+    assert.deepEqual(payload.workflow.transitions!.map((transition) => transition.id), ['review_fix', 'simplify_failed', 'tests_fix', 'e2e_fix']);
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('the frozen reviewer flags match the classic engine\'s choice at the claim: review: claude both, review: codex the gate alone, no key under SF_CLAUDE_REVIEW=ticket the gate alone', TIMEOUT, async () => {
+  const w = await world('wf-reviewers', {}, { review: true, gate: { on: true, codexPath: fakeCodex }, claudeReview: 'ticket' });
+  try {
+    const cases = [['W-8', 'review: claude', true], ['W-9', 'review: codex', false], ['W-10', '', false]] as const;
+    for (const [ticket, line, claude] of cases) {
+      await putTask(w, ticket, ...(line === '' ? [] : [line]));
+      await w.execution.start('app', ticket);
+      const job = (await w.jobs.read('app', ticket))!;
+      const { payload } = await readSnapshot(w, ticket);
+      const flag = (id: string): boolean | undefined => {
+        const find = (node: Node): Node[] => (isGroup(node) ? node.children.flatMap(find) : node.id === id ? [node] : []);
+        return (find(payload.workflow.flow)[0] as { enabled?: boolean } | undefined)?.enabled;
+      };
+      // The classic engine runs the Claude review on job.claude_review and the gate whenever it is on.
+      assert.deepEqual([job.claude_review, flag('claude_review'), flag('codex_gate')], [claude, claude, true], ticket);
+      assert.deepEqual(payload.required_check_ids[0], { any_of: claude ? ['claude_review', 'codex_gate'] : ['codex_gate'] });
+      assert.deepEqual(payload.floor_gaps, []);
+    }
+  } finally {
+    await shutdown(w);
+  }
+});
+
+const CLEAN = { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] };
+
+// An MR text that passes the factory's rules.
+function mrText(ticket: string): string {
+  return [
+    `feat(${ticket}): Task ${ticket}`, '',
+    '## What', 'x', '## Why', 'The ticket asks for it.', '## How', 'x', '## Why the change', 'x', '## Special things to note', '- None.',
+    '## Change outline', 'x', '## Testing', 'x', '## Screenshots', 'N/A', '## Checklist', '- [x] Branch name', '',
+  ].join('\n');
+}
+
+// One sf serve with the environment's review settings runs each ticket (with its Task's review
+// line) through its first review round, one after another: who reviewed (the job's review events),
+// beside the frozen snapshot's reviewer flags, reviewer group and gaps.
+async function reviewRounds(name: string, extra: Record<string, string>, tickets: [string, string | undefined][]): Promise<Record<string, unknown[]>> {
+  const env = await newEnv(name, { SF_CODEX: fakeCodex, SF_GATE_LEVEL: 'full', ...extra });
+  const repo = await newRepo(env, `${name}-repo`, false);
+  const jobs = new JobStore(env.state);
+  const reviewed = extra.SF_REVIEW === 'on';
+  for (const [ticket, line] of tickets) {
+    const content = task(ticket, `Task ${ticket}`).replace('---\n', `---\n${line !== undefined ? `${line}\n` : ''}`);
+    await writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, ticket, content, jobs);
+  }
+  await script(env, tickets.flatMap(([ticket]) => [
+    { write: { 'a.txt': `${ticket}\n` } },
+    ...(reviewed ? [{ write: { [`.software-factory/${ticket}.mr.md`]: mrText(ticket) }, text: 'prepared' }] : []),
+  ]));
+  await reviewScript(env, tickets.map(() => ({ output: CLEAN })));
+  await codexScript(env, tickets.map(() => ({ output: CLEAN })));
+  const found: Record<string, unknown[]> = {};
+  const served = await serve(env);
+  try {
+    for (const [ticket] of tickets) {
+      await call(served, 'start', { workspace: 'app', ticket });
+      await waitFor(served, ticket, reviewed ? 'ready_for_human_review' : 'awaiting_review', 1);
+      const events = (await readFile(join(env.state, 'jobs', 'app', ticket, 'events.jsonl'), 'utf8')).trim().split('\n').map((text) => JSON.parse(text) as Record<string, unknown>);
+      const { payload } = JSON.parse(await readFile(join(env.state, 'jobs', 'app', ticket, 'workflow.snapshot.json'), 'utf8')) as { payload: WorkflowSnapshotV1 };
+      const flag = (id: string): boolean | undefined => {
+        const find = (node: Node): Node[] => (isGroup(node) ? node.children.flatMap(find) : node.id === id ? [node] : []);
+        return (find(payload.workflow.flow)[0] as { enabled?: boolean } | undefined)?.enabled;
+      };
+      const ran = events.filter((record) => record.type === 'review').map((record) => String(record.reviewer)).sort();
+      found[ticket] = [ran, flag('claude_review'), flag('codex_gate'), payload.required_check_ids.filter((check) => typeof check !== 'string'), payload.floor_gaps];
+    }
+  } finally {
+    await stop(served);
+  }
+  return found;
+}
+
+test('classic reviewer invocations match the frozen flags: the reviewers that ran each first round are the snapshot\'s enabled ones and its reviewer group', { timeout: 300_000 }, async () => {
+  const both = (...ids: string[]): unknown[] => [{ any_of: ids }];
+  // The review and the gate on, SF_CLAUDE_REVIEW=ticket: review: claude both, review: codex and no key the gate alone.
+  assert.deepEqual(await reviewRounds('wf-rounds-ticket', { SF_REVIEW: 'on', SF_GATE: 'codex', SF_CLAUDE_REVIEW: 'ticket' }, [['V-1', 'review: claude'], ['V-2', 'review: codex'], ['V-3', undefined]]), {
+    'V-1': [['claude', 'codex'], true, true, both('claude_review', 'codex_gate'), []],
+    'V-2': [['codex'], false, true, both('codex_gate'), []],
+    'V-3': [['codex'], false, true, both('codex_gate'), []],
+  });
+  // SF_CLAUDE_REVIEW=always and no key: both.
+  assert.deepEqual(await reviewRounds('wf-rounds-always', { SF_REVIEW: 'on', SF_GATE: 'codex', SF_CLAUDE_REVIEW: 'always' }, [['V-4', undefined]]), {
+    'V-4': [['claude', 'codex'], true, true, both('claude_review', 'codex_gate'), []],
+  });
+  // The gate off: Claude alone, even for review: codex.
+  assert.deepEqual(await reviewRounds('wf-rounds-gate-off', { SF_REVIEW: 'on', SF_GATE: 'off', SF_CLAUDE_REVIEW: 'ticket' }, [['V-5', 'review: codex']]), {
+    'V-5': [['claude'], true, false, both('claude_review'), []],
+  });
+  // The gate on but Codex missing (SF_CODEX names no executable file): Claude alone too.
+  assert.deepEqual(await reviewRounds('wf-rounds-codex-missing', { SF_REVIEW: 'on', SF_GATE: 'codex', SF_CODEX: '/nonexistent-sf-codex/codex', SF_CLAUDE_REVIEW: 'ticket' }, [['V-7', 'review: codex']]), {
+    'V-7': [['claude'], true, false, both('claude_review'), []],
+  });
+  // Both switches off and no last review: no reviewer runs, no group, the allowed gap.
+  assert.deepEqual(await reviewRounds('wf-rounds-off', { SF_REVIEW: 'off', SF_GATE: 'off' }, [['V-6', 'review: claude']]), {
+    'V-6': [[], false, false, [], ['review']],
+  });
+});

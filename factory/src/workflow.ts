@@ -2,7 +2,7 @@
 // folder) merged over the template it extends (factory/workflows/<id>.yaml), or the classic
 // template alone when the workspace has no overlay. Both files and the merged document are
 // checked: the schema (src/workflow-schema.ts), then the references and the graph
-// (src/workflow-graph.ts). Every failure is a diagnostic naming the file that defines the field at
+// (src/workflow-graph.ts), and a literal model only on an agent step. Every failure is a diagnostic naming the file that defines the field at
 // fault, its one-based line and column, and the field's path in that file: an overlay's field (a
 // patched step field, a binding entry, an inserted step) cites the overlay, everything else the
 // template. No diagnostic quotes a supplied value or an excerpt of a file.
@@ -18,6 +18,11 @@
 // to null); each insert_after entry puts a step after a step of a sequential group, a template
 // step or an earlier insert, inserts after the same anchor in declaration order, each followed at
 // once by the inserts anchored on it.
+//
+// A Task's overrides (src/task-workflow.ts) patch the result as a third layer: each sets one field
+// of a step of the effective flow, an inserted one too, and is cited by its one-based entry. Every
+// layer (template, template and overlay, then the Task's) is checked whole, so a patch is refused at
+// the layer that breaks the workflow.
 import { constants, existsSync } from 'node:fs';
 import { type FileHandle, lstat, open, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -26,6 +31,7 @@ import { type Document, isAlias, isMap, isScalar, isSeq, LineCounter, type Node 
 import type { z } from 'zod';
 import { FactoryError } from './errors.js';
 import { configDir, WORKSPACE_NAME_PATTERN } from './registry.js';
+import type { TaskOverride, TaskWorkflow } from './task-workflow.js';
 import { checkWorkflow, type Path, type Problem } from './workflow-graph.js';
 import { type Group, isGroup, type Node, overlaySchema, PATCH_FIELDS, type Step, type Template, templateSchema } from './workflow-schema.js';
 
@@ -56,16 +62,30 @@ export function formatDiagnostic(diagnostic: Diagnostic): string {
 }
 
 // The validated merged template: the template's limits and transitions in their order (an overlay
-// changes neither), its parallel groups' join filled in. The evaluator's input
+// or a Task's overrides change neither), its parallel groups' join filled in. The evaluator's input
 // (src/workflow-evaluator.ts).
 export type EffectiveWorkflow = Template;
+
+// The layers of an effective workflow, in order: the template alone, the workspace's overlay merged
+// over it, the Task's overrides applied over that; a layer is there only when its patch is (the
+// Task's with at least one override).
+export type Layer = 'template' | 'overlay' | 'task';
+// A caller's change to one layer's checked document, made in place; the document is then checked
+// again, and a problem cited where its field is defined (a field the hook set, at its step).
+export type LayerHook = (workflow: Template, layer: Layer) => void;
+export type CheckedLayer = { layer: Layer; label: string; workflow: Template };
 
 export type LoadedWorkflow = {
   // The effective workflow.
   workflow: EffectiveWorkflow;
-  // The template's file name, and the overlay's path in the settings folder when there is one.
+  // The template's file name, the overlay's path in the settings folder when there is one, and the
+  // Task file's label when its overrides make a layer.
   template: string;
   overlay?: string;
+  task?: string;
+  // Each layer's effective workflow, built afresh from the sources read once, with the hook's
+  // change checked; a WorkflowError carries the diagnostics.
+  layers: (hook?: LayerHook) => CheckedLayer[];
 };
 
 // A file read for a workflow: its label in diagnostics, its YAML document and line counter, and
@@ -297,20 +317,41 @@ function originOf(root: Json, path: Path, provenance: WeakMap<object, Provenance
   return origin;
 }
 
+// A literal model on a step whose executor is declared but not an agent, at every layer (null and
+// an action's bound setting are not literals); the problem also turns on the step's executor and
+// that binding's kind.
+function agentModels(workflow: Template): Problem[] {
+  const executors = workflow.bindings.executors ?? {};
+  const problems: Problem[] = [];
+  const visit = (node: Node, path: Path): void => {
+    if (isGroup(node)) {
+      node.children.forEach((child, index) => visit(child, [...path, 'children', index]));
+      return;
+    }
+    const executor = Object.hasOwn(executors, node.executor) ? executors[node.executor] : undefined;
+    if (node.model !== undefined && node.model !== null && executor !== undefined && executor.kind !== 'agent') {
+      problems.push({ path: [...path, 'model'], message: 'Only an agent step takes a model.', alternatives: [[...path, 'executor'], ['bindings', 'executors', node.executor, 'kind']] });
+    }
+  };
+  visit(workflow.flow, ['flow']);
+  return problems;
+}
+
 // The effective document checked by the template schema and the graph; the parsed workflow, or
 // the diagnostics, each cited where its field is defined (a problem with alternatives cites the
-// first path an overlay defines, if any).
-function checkEffective(root: Json, provenance: WeakMap<object, Provenance>, overlay: Source | undefined): Template {
+// first path the latest patch defines, the Task's overrides before the overlay, if any).
+function checkEffective(root: Json, provenance: WeakMap<object, Provenance>, patches: readonly Source[]): Template {
   const cite = (problems: Problem[]): WorkflowError => new WorkflowError(problems.map((problem) => {
     const paths = [problem.path, ...(problem.alternatives ?? [])];
     const origins = paths.map((path) => originOf(root, path, provenance));
-    return diagnostic(origins.find((origin) => origin.source === overlay) ?? origins[0]!, problem.message);
+    const patched = patches.map((source) => origins.find((origin) => origin.source === source)).find((origin) => origin !== undefined);
+    return diagnostic(patched ?? origins[0]!, problem.message);
   }));
   const parsed = templateSchema.safeParse(root);
   if (!parsed.success) {
     throw cite(issueProblems(parsed.error.issues, root, []));
   }
-  const problems = checkWorkflow(parsed.data);
+  const problems = [...checkWorkflow(parsed.data), ...agentModels(parsed.data)];
   if (problems.length > 0) {
     throw cite(problems);
   }
@@ -397,6 +438,41 @@ function merge(root: Template, overlay: Source, provenance: WeakMap<object, Prov
   }
 }
 
+// The Task's overrides applied to root (the effective document after the overlay), in place, each
+// field cited at its entry. An entry naming no step and enabled on a step that is not optional are
+// refused here; the rest (declared executors, the action's executor, the model's form and its
+// agent, the effort ladder of the resolved executor, resumes) is the checks of the effective
+// document.
+function applyTask(root: Template, task: TaskSource, provenance: WeakMap<object, Provenance>): void {
+  const steps = new Map<string, Step>();
+  const groups = new Set<string>();
+  const visit = (node: Node): void => {
+    if (isGroup(node)) {
+      groups.add(node.id);
+      node.children.forEach(visit);
+    } else if (!steps.has(node.id)) {
+      steps.set(node.id, node);
+    }
+  };
+  visit(root.flow);
+  const problems: Diagnostic[] = [];
+  for (const override of task.overrides) {
+    const origin: Origin = { source: task, path: [`overrides entry ${override.entry}`] };
+    const step = steps.get(override.step);
+    if (step === undefined) {
+      problems.push(diagnostic(origin, groups.has(override.step) ? 'Only steps can be overridden, not groups.' : 'Unknown step.'));
+    } else if (override.field === 'enabled' && step.optional !== true) {
+      problems.push(diagnostic(origin, 'Only an optional step can be turned on or off.'));
+    } else {
+      (step as Record<string, unknown>)[override.field] = override.value;
+      provenance.get(step)!.fields.set(override.field, origin);
+    }
+  }
+  if (problems.length > 0) {
+    throw new WorkflowError(problems);
+  }
+}
+
 // A source's value checked by a schema; the parsed value or the diagnostics in that file, in the
 // file's order.
 function checkInput<T>(source: Source, schema: z.ZodType<T>): T {
@@ -469,49 +545,91 @@ async function readOverlay(root: string, label: string, workspace: string): Prom
   }
 }
 
-// The effective workflow from the template's text (its file <templateId>.yaml) and an overlay's
-// source: the template checked whole first, then the overlay's shape, the merge and the result.
-function build(templateId: string, templateText: string, overlay: Source | undefined): LoadedWorkflow {
+// The Task's overrides as a source of the effective document: no file of its own to point into,
+// its fields cited at their entries.
+type TaskSource = Source & { overrides: readonly TaskOverride[] };
+type Sources = { template: Source; overlay: Source | undefined; task: TaskSource | undefined };
+
+// One layer's effective document, built afresh: the template, then the overlay merged (from the
+// overlay layer on), then the Task's overrides (on the task layer), checked; with a hook, the hook's
+// change to that document checked again.
+function compose(sources: Sources, layer: Layer, hook?: LayerHook): Template {
+  const provenance = new WeakMap<object, Provenance>();
+  const root = adopt(sources.template.value, { source: sources.template, path: [] }, provenance);
+  const overlay = layer === 'template' ? undefined : sources.overlay;
+  const task = layer === 'task' ? sources.task : undefined;
+  if (overlay !== undefined) {
+    merge(root as unknown as Template, overlay, provenance);
+  }
+  if (task !== undefined) {
+    applyTask(root as unknown as Template, task, provenance);
+  }
+  const patches = [task, overlay].filter((source): source is Source => source !== undefined);
+  const workflow = checkEffective(root, provenance, patches);
+  if (hook === undefined) {
+    return workflow;
+  }
+  hook(root as unknown as Template, layer);
+  return checkEffective(root, provenance, patches);
+}
+
+// The effective workflow from the template's text (its file <templateId>.yaml), an overlay's source
+// and the Task's overrides: the template checked whole first, then the overlay's shape, each layer
+// checked in turn.
+function build(templateId: string, templateText: string, overlay: Source | undefined, task: TaskWorkflow | undefined): LoadedWorkflow {
   const template = parseSource(`${templateId}.yaml`, templateText);
   if (checkInput(template, templateSchema).id !== templateId) {
     throw new WorkflowError([diagnostic({ source: template, path: ['id'] }, 'The template\'s id must match its file name.')]);
   }
-  const alone = new WeakMap<object, Provenance>();
-  checkEffective(adopt(template.value, { source: template, path: [] }, alone), alone, undefined);
+  const taskSource = task === undefined || task.overrides.length === 0 ? undefined : { label: task.label, doc: undefined, lines: undefined, value: undefined, overrides: task.overrides };
+  const sources: Sources = { template, overlay, task: taskSource };
+  let workflow = compose(sources, 'template');
   if (overlay !== undefined && checkInput(overlay, overlaySchema).extends !== templateId) {
     throw new WorkflowError([diagnostic({ source: overlay, path: ['extends'] }, 'Unknown template.')]);
   }
-  const provenance = new WeakMap<object, Provenance>();
-  const root = adopt(template.value, { source: template, path: [] }, provenance);
-  if (overlay !== undefined) {
-    merge(root as unknown as Template, overlay, provenance);
+  const layers: { layer: Layer; label: string }[] = [
+    { layer: 'template', label: template.label },
+    ...(overlay !== undefined ? [{ layer: 'overlay' as const, label: overlay.label }] : []),
+    ...(taskSource !== undefined ? [{ layer: 'task' as const, label: taskSource.label }] : []),
+  ];
+  for (const { layer } of layers.slice(1)) {
+    workflow = compose(sources, layer);
   }
-  const workflow = checkEffective(root, provenance, overlay);
-  return { workflow, template: template.label, ...(overlay !== undefined ? { overlay: overlay.label } : {}) };
+  return {
+    workflow, template: template.label, ...(overlay !== undefined ? { overlay: overlay.label } : {}), ...(taskSource !== undefined ? { task: taskSource.label } : {}),
+    layers: (hook) => layers.map(({ layer, label }) => ({ layer, label, workflow: compose(sources, layer, hook) })),
+  };
 }
 
-// The effective workflow from texts: a template (its file <templateId>.yaml) and an optional
-// workspace overlay; a WorkflowError carries the diagnostics.
-export function buildWorkflow(templateId: string, templateText: string, overlay?: { workspace: string; text: string }): LoadedWorkflow {
-  return build(templateId, templateText, overlay === undefined ? undefined : parseSource(`workflows/${overlay.workspace}.yaml`, overlay.text));
+// The effective workflow from texts: a template (its file <templateId>.yaml), an optional
+// workspace overlay and the Task's overrides; a WorkflowError carries the diagnostics.
+export function buildWorkflow(templateId: string, templateText: string, overlay?: { workspace: string; text: string }, task?: TaskWorkflow): LoadedWorkflow {
+  return build(templateId, templateText, overlay === undefined ? undefined : parseSource(`workflows/${overlay.workspace}.yaml`, overlay.text), task);
 }
 
-// The workspace's effective workflow, checked; a WorkflowError carries the diagnostics.
-export async function loadWorkflow(workspace: string, configRoot: string = configDir()): Promise<LoadedWorkflow> {
+// The workspace's effective workflow, checked, with the Task's workflow and overrides when given:
+// the template is the overlay's, which a Task's workflow must name too, else the Task's, else
+// classic. A WorkflowError carries the diagnostics.
+export async function loadWorkflow(workspace: string, configRoot: string = configDir(), task?: TaskWorkflow): Promise<LoadedWorkflow> {
   if (!WORKSPACE_NAME_PATTERN.test(workspace)) {
     throw new FactoryError('bad_request', 'The workspace name is not valid.');
   }
   const label = `workflows/${workspace}.yaml`;
   const text = await readOverlay(configRoot, label, workspace);
   const overlay = text === undefined ? undefined : parseSource(label, text);
-  const templateId = overlay === undefined ? CLASSIC : checkInput(overlay, overlaySchema).extends;
+  const selected = task?.workflow;
+  const extended = overlay === undefined ? undefined : checkInput(overlay, overlaySchema).extends;
+  if (selected !== undefined && extended !== undefined && selected !== extended) {
+    throw new WorkflowError([{ file: task!.label, path: 'workflow', message: 'The workflow must be the template the workspace file extends.' }]);
+  }
+  const templateId = extended ?? selected ?? CLASSIC;
   const templateText = await readTemplate(templateId);
   if (templateText === undefined) {
-    throw new WorkflowError([overlay === undefined
-      ? { file: `${CLASSIC}.yaml`, path: '(root)', message: 'The classic template is missing.' }
-      : diagnostic({ source: overlay, path: ['extends'] }, 'Unknown template.')]);
+    throw new WorkflowError([overlay !== undefined
+      ? diagnostic({ source: overlay, path: ['extends'] }, 'Unknown template.')
+      : selected !== undefined ? { file: task!.label, path: 'workflow', message: 'Unknown template.' } : { file: `${CLASSIC}.yaml`, path: '(root)', message: 'The classic template is missing.' }]);
   }
-  return build(templateId, templateText, overlay);
+  return build(templateId, templateText, overlay, task);
 }
 
 // The workflow as YAML: two-space indents, no line wrapping, mapping keys sorted.

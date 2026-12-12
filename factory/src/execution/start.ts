@@ -24,6 +24,8 @@ import { collectStartRules, writeJobRules } from '../rules-docs.js';
 import { Runners } from '../runner.js';
 import { jobSkills, recordSkills } from '../skills.js';
 import { isDraft, parseFrontMatter, readTask, TASK_DIR, taskBuildsOn, type TaskFixSession, taskFixSession, taskImportant, taskPoints, type TaskReview, taskReview, taskSha256, TICKET_DESCRIPTION, TICKET_PATTERN } from '../task-file.js';
+import { WorkflowError } from '../workflow.js';
+import { prepareWorkflowSnapshot, writeWorkflowSnapshot } from '../workflow-snapshot.js';
 import { addWorktree, deleteBranch, removeWorktree } from '../worktree.js';
 import type { JobStorePort, LockPort, RunnerPort, SettingsPort } from './ports.js';
 import { checkNotInCheckout } from './errors.js';
@@ -53,8 +55,10 @@ interface BuildsOnStart {
 
 // What a start reads from the Task file: the job's base, continues, builds_on and branch, its
 // review and fix_session keys, whether it is important, its points (taskPoints: invalid_content
-// refuses the start before anything changes), and the Task text they were read from.
+// refuses the start before anything changes), the Task text they were read from, and the bytes of
+// the job's workflow snapshot (src/workflow-snapshot.ts: invalid_content as well).
 interface Plan {
+  snapshot: Buffer;
   base: string;
   continues: string | null;
   buildsOn: BuildsOnStart;
@@ -268,9 +272,13 @@ export class StartPart {
       }
       commit = point === 'merged' ? null : point.commit;
     }
+    const points = taskPoints(fields);
+    const snapshot = await prepareWorkflowSnapshot(workspace, this.#settings.config, content, taskReview(fields)).catch((error: unknown) => {
+      throw error instanceof WorkflowError ? new FactoryError('invalid_content', error.message) : error;
+    });
     return {
       base: fields.get('base')!, continues: taskContinues(fields), buildsOn: { ticket: buildsOn, commit }, branch: branchName(ticket, fields.get('title')!), content, review: taskReview(fields),
-      fixSession: taskFixSession(fields), important: taskImportant(fields), points: taskPoints(fields),
+      fixSession: taskFixSession(fields), important: taskImportant(fields), points, snapshot,
     };
   }
 
@@ -305,7 +313,7 @@ export class StartPart {
     });
   }
 
-  // Writes the record of a new job in starting (the ticket's directory must be free); under the lock. Decided here, once: the job's Claude review (claude_review, its review_setup event), the session of its fix rounds (fix_session, its fix_session_setup event), its skills (synced, its skills event), whether it is important (important) and its points (points, frozen); its Say and Settle are recorded as user_action events (user_actions).
+  // Writes the record of a new job in starting (the ticket's directory must be free); under the lock. Decided here, once: the job's Claude review (claude_review, its review_setup event), the session of its fix rounds (fix_session, its fix_session_setup event), its skills (synced, its skills event), whether it is important (important) and its points (points, frozen); its Say and Settle are recorded as user_action events (user_actions). The plan's workflow snapshot is published in the job's directory before anything else, and archived with it.
   // by: who started it (the run queue, sf start, sf restart).
   async #claim(workspace: Workspace, ticket: string, plan: Plan, images: ResolvedImage[], by: Decider): Promise<Claimed> {
     const { base, continues, buildsOn, branch } = plan;
@@ -320,6 +328,11 @@ export class StartPart {
       ...(plan.important ? { important: true as const } : {}), ...(plan.points !== undefined ? { points: plan.points } : {}),
     };
     checkTransition(null, 'starting', 'create');
+    // The workflow snapshot before the decision row and the first job.json, over any left by a claim
+    // that failed before its record; start_failed when it cannot be published.
+    await writeWorkflowSnapshot(this.#store.jobs.dir(workspace.name, ticket), plan.snapshot).catch((error: unknown) => {
+      throw new FactoryError('start_failed', `The workflow snapshot could not be written (${(error as NodeJS.ErrnoException).code ?? String(error)}).`);
+    });
     const write = async (): Promise<void> => {
       await this.#store.jobs.write(job);
       await this.#store.jobs.appendEvent(workspace.name, ticket, { ts: created, iteration: 0, state: { from: null, to: 'starting' } });

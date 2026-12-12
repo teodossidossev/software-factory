@@ -57,6 +57,8 @@ function leavePages(): void {
   leaveDigest();
   byId('stats').hidden = true;
   byId('goals').hidden = true;
+  byId('workflow').hidden = true;
+  leaveWorkflow();
   byId('merge-requests').hidden = true;
   byId('skills').hidden = true;
   byId('worklog').hidden = true;

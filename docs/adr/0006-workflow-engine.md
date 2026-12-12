@@ -83,6 +83,21 @@ intact and tested, and nothing removes the classic routing until the user decide
 factory's own workspace switches first; the company frontend follows right after, in propose mode,
 with the features of Parts 3 and 4 turned on for it one by one as they land.
 
+**Part 4A: pinned skill sources** (amended 2026-12-12). Skill sources form an open, schema-checked,
+revisioned settings registry (`skill-sources.json` in the settings folder, its JSON Schema
+generated from the runtime schema like the workflow file's). An external source is pinned by its
+HTTPS origin, a full commit and the content digest of its skills, and is read offline from a local
+bare Git mirror; fetching the mirror is not the factory's. A bump of a pin requires a planned ticket
+and the user's approval bound to both exact commits and the complete bytes of the patch between
+them; the registry changes only when that approval is applied. A materialized bundle is sealed
+read-only. Sandbox mounts give every executor read-only access to its skills, with the delivery and
+the Task's selection by registered skill ID only following in SF-393. The repository ships neither
+a seed registry nor a global skill installation: after landing, the coordinator provisions the
+mirrors, registers and materializes pstack and the skills installed from `~/.agents/.skill-lock.json`,
+links each bump's private plan package from its planned Task, and applies the user-approved digest locally.
+The approved pstack pin is `https://github.com/cursor/plugins` at commit
+`c6a1d764ee9eb0308ee099e17c04e566c76128b9`, skills under `harness/pstack/claude-code/skills`.
+
 ## Decisions for Parts 3 and 4 (amended 2026-12-12)
 
 On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their recommended decisions. Rules marked “coordinator default” are conservative defaults the coordinator settled during planning and the user may change.

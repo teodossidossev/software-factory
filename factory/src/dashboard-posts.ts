@@ -83,10 +83,14 @@ const BODIES = {
   // application/octet-stream), not JSON; removing one takes {}.
   'ticket-attachment-add': { shape: 'the image\'s bytes', schema: z.instanceof(Buffer) },
   'ticket-attachment-remove': { shape: '{}', schema: z.strictObject({}) },
-  // New ticket: owner, who plans it, chatgpt when left out.
+  // New ticket: owner, who plans it, chatgpt when left out; jira_points, the Jira estimate that Fill
+  // from the issue read (src/setup.ts createTicket), with a positive finite raw.
   'ticket-new': {
-    shape: '{"workspace": string, "ticket": string, "title": string, "request": string, "owner"?: "chatgpt" | "claude_code"}',
-    schema: z.strictObject({ workspace: z.string(), ticket: z.string(), title: z.string(), request: z.string(), owner: z.enum(TICKET_OWNERS).optional() }),
+    shape: '{"workspace": string, "ticket": string, "title": string, "request": string, "owner"?: "chatgpt" | "claude_code", "jira_points"?: {"issue": string, "raw": number}}',
+    schema: z.strictObject({
+      workspace: z.string(), ticket: z.string(), title: z.string(), request: z.string(), owner: z.enum(TICKET_OWNERS).optional(),
+      jira_points: z.strictObject({ issue: z.string(), raw: z.number().positive().finite() }).optional(),
+    }),
   },
   // The ticket page's switch of who plans the ticket.
   'ticket-owner': { shape: '{"owner": "chatgpt" | "claude_code"}', schema: z.strictObject({ owner: z.enum(TICKET_OWNERS) }) },

@@ -4,7 +4,11 @@
 // replacement, isolation, null clears, protected fields, toggles, inserts and their order), the
 // safe YAML read, the binding, effort, graph and resume checks with the file, line, column and
 // field each diagnostic cites, and the built CLI run from a temporary folder with its own settings
-// folder: help, exact YAML, diagnostics, registry errors and exit codes 0, 1 and 2.
+// folder: help, exact YAML, diagnostics, registry errors and exit codes 0, 1 and 2. Then a Task's
+// workflow and overrides (src/task-workflow.ts: selection, grammar, limits, precedence, the checks
+// at the Task's layer), the quality floor (src/workflow-quality.ts: joins, jumps, predicates,
+// removal at either patch layer, replacement reviewers) and the workflow snapshot
+// (src/workflow-snapshot.ts: reviewer flags, required checks, gaps, fingerprints, canonical bytes).
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
@@ -13,8 +17,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
+import type { Config } from '../src/config.js';
+import type { Workspace } from '../src/registry.js';
+import type { TaskReview } from '../src/task-file.js';
+import { taskWorkflow } from '../src/task-workflow.js';
 import { buildWorkflow, formatDiagnostic, loadWorkflow, WorkflowError, workflowYaml } from '../src/workflow.js';
-import { workflowJsonSchema } from '../src/workflow-schema.js';
+import { type FloorReport, validateQualityFloor } from '../src/workflow-quality.js';
+import { type Group, isGroup, type Step, type Template, workflowJsonSchema } from '../src/workflow-schema.js';
+import { prepareWorkflowSnapshot, workflowSnapshotDigest, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
 import { E2E_FIX_ROUNDS } from '../src/e2e-command.js';
 import { TEST_FIX_ROUNDS } from '../src/test-command.js';
 
@@ -127,12 +138,13 @@ test('classic: the tree in order, every step\'s fields, the parallel joins fille
         id: 'delivery', kind: 'sequential', children: [
           {
             id: 'mr_prep', kind: 'parallel', join: 'all_pass', children: [
-              { id: 'tests', executor: 'command', action: 'tests', timeout_ms: null, when: when('tests_configured'), floor: 'tests', command: 'tests', lock: null, ports: [] },
+              { id: 'tests', executor: 'command', action: 'tests', timeout_ms: null, floor: 'tests', command: 'tests', lock: null, ports: [] },
               { id: 'e2e', executor: 'command', action: 'e2e', timeout_ms: null, when: when('e2e_configured'), floor: 'e2e', command: 'e2e', lock: null, ports: [] },
               { id: 'mr_text', executor: 'claude', action: 'mr_text', model: null, session: { resume: 'implement' } },
             ],
           },
           { id: 'last_review', executor: 'claude', action: 'last_review', model: null, effort: null, timeout_ms: 600_000, when: when('last_review_configured'), session: 'fresh', optional: true, floor: 'review' },
+          { id: 'evidence', executor: 'builtin', action: 'evidence', floor: 'evidence' },
         ],
       },
       { id: 'commit', executor: 'builtin', action: 'commit' },
@@ -165,6 +177,7 @@ test('classic: executors, actions with their settings by source name, commands, 
     e2e: { executor: 'command', handler: 'e2e', settings: { timeout_ms: 'SF_E2E_TIMEOUT_MS', ports: 'e2e_ports' } },
     mr_text: { executor: 'claude', handler: 'mr_text', settings: implementer },
     last_review: { executor: 'claude', handler: 'last_review', settings: { ...reviewer, skill: 'last_review_skill' } },
+    evidence: { executor: 'builtin', handler: 'evidence' },
     commit: { executor: 'builtin', handler: 'commit' },
     handover: { executor: 'builtin', handler: 'handover', settings: { mode: 'handoff', default_mode: 'SF_HANDOFF' } },
   });
@@ -308,7 +321,7 @@ test('insert order: after the same anchor in declaration order, each insert foll
   const text = `schema_version: 1\nextends: classic\ninsert_after:\n  - {after: clean, step: ${step('s1')}}\n  - {after: s1, step: ${step('s2')}}\n  - {after: clean, step: ${step('s3')}}\n  - {after: s2, step: ${step('s4')}}\n  - {after: last_review, step: ${step('s5')}}\n  - {after: handover, step: ${step('s6')}}\n`;
   const { workflow } = await loadWorkflow('demo', await settings(text));
   assert.deepEqual(workflow.flow.children.map((child) => child.id), ['implement', 'fix', 'review_round', 'review_stop', 'clean', 's1', 's2', 's4', 's3', 'simplify', 'delivery', 'commit', 'handover', 's6']);
-  assert.deepEqual((workflow.flow.children[10] as { children: { id: string }[] }).children.map((child) => child.id), ['mr_prep', 'last_review', 's5']);
+  assert.deepEqual((workflow.flow.children[10] as { children: { id: string }[] }).children.map((child) => child.id), ['mr_prep', 'last_review', 's5', 'evidence']);
   const anchors = `schema_version: 1\nextends: classic\ninsert_after:\n  - {after: later, step: ${step('early')}}\n  - {after: clean, step: ${step('later')}}\n  - {after: tests, step: ${step('t')}}\n  - {after: delivery, step: ${step('d')}}\n`;
   assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(anchors))), [
     `workflows/demo.yaml:${at(anchors, 'after: later')}: insert_after.0.after: Unknown step.`,
@@ -770,4 +783,392 @@ test('sf workflow: wrong arguments and invalid names are usage errors with the h
   const help = sf(['help'], config);
   assert.equal(help.status, 0);
   assert.ok(help.stdout.includes('\n  sf workflow validate <workspace>                      Check the workspace\'s workflow'));
+});
+
+// A Task file's text with extra front-matter lines.
+const taskText = (...lines: string[]): string => ['---', 'ticket: T-1', 'title: Task', 'base: main', ...lines, '---', '', '# T-1: Task', ''].join('\n');
+const TASK = '.software-factory/T-1.md';
+
+// The step with an ID anywhere in a flow.
+function stepOf(workflow: Template, id: string): Step {
+  const find = (group: Group): Step | undefined => group.children.map((child) => (isGroup(child) ? find(child) : child.id === id ? child : undefined)).find((step) => step !== undefined);
+  return find(workflow.flow) ?? assert.fail(`no step ${id}`);
+}
+
+const WORKSPACE: Workspace = { name: 'demo', readCheckout: '/repo', workCheckout: '/repo', testCommand: 'npm test' };
+// The Config fields the snapshot reads: the review, the gate and SF_CLAUDE_REVIEW.
+const configWith = (review: boolean, gate: Config['gate'], claudeReview?: 'ticket' | 'always'): Config => ({ review, gate, ...(claudeReview !== undefined ? { claudeReview } : {}) }) as unknown as Config;
+const GATE_ON: Config['gate'] = { on: true, codexPath: '/usr/bin/codex' };
+const GATE_OFF: Config['gate'] = { on: false, reason: 'SF_GATE=off' };
+const CODEX_MISSING: Config['gate'] = { on: false, reason: 'no codex on PATH; set SF_CODEX', missing: true };
+const BOTH = configWith(true, GATE_ON);
+
+type Prepared = { bytes: Buffer; digest: string; payload: WorkflowSnapshotV1 };
+
+// The snapshot prepared for the workspace (WORKSPACE with changes) from a settings folder with the
+// overlay, a Task with the front-matter lines, the config and the Task's review key.
+async function prepare(options: { overlay?: string; lines?: string[]; workspace?: Workspace; config?: Config; review?: TaskReview } = {}): Promise<Prepared> {
+  const bytes = await prepareWorkflowSnapshot(options.workspace ?? WORKSPACE, options.config ?? BOTH, taskText(...(options.lines ?? [])), options.review, await settings(options.overlay));
+  const { digest, payload } = JSON.parse(bytes.toString('utf8')) as { digest: string; payload: WorkflowSnapshotV1 };
+  return { bytes, digest, payload };
+}
+
+test('Task input: workflow and overrides from the front matter, comments and quotes dropped, unrelated keys and the body ignored', async () => {
+  assert.deepEqual(taskWorkflow(taskText()), { label: 'Task file', workflow: undefined, overrides: [] });
+  const read = taskWorkflow(taskText('workflow: classic # the default', 'overrides: "implement:model=claude-opus-4-1, simplify:enabled=false ,claude_review:effort=max , codex_gate:executor=codex" # tuned', 'overrides_note: x', 'review: codex'), 'T.md');
+  assert.deepEqual(read, {
+    label: 'T.md', workflow: 'classic', overrides: [
+      { entry: 1, step: 'implement', field: 'model', value: 'claude-opus-4-1' },
+      { entry: 2, step: 'simplify', field: 'enabled', value: false },
+      { entry: 3, step: 'claude_review', field: 'effort', value: 'max' },
+      { entry: 4, step: 'codex_gate', field: 'executor', value: 'codex' },
+    ],
+  });
+  // A literal value: never substituted, a setting's name or "null" included.
+  assert.deepEqual(taskWorkflow(taskText('overrides: implement:model=SF_MODEL, fix:model=null, simplify:enabled=true')).overrides.map((entry) => entry.value), ['SF_MODEL', 'null', true]);
+  // The body's lines are not the header's, and a comment or blank line continues nothing.
+  assert.deepEqual(taskWorkflow(`${taskText('overrides: fix:model=a', '# a note', '', 'size: small')}overrides: nope\nworkflow: x\n`).overrides.length, 1);
+});
+
+test('Task input: malformed entries, blank values, repeats, invalid IDs, fields and values; the entry and byte limits; repeated and continued keys', async () => {
+  const fails = (...lines: string[]): Promise<string[]> => failure(() => taskWorkflow(taskText(...lines)));
+  assert.deepEqual(await fails('overrides: implement, fix:model, :model=x, Fix:model=x, fix:colour=red, fix:model=  , fix:model=a, fix:model=b, simplify:enabled=yes, simplify:executor=Claude, implement:model=x,'), [
+    'Task file: overrides entry 1: Expected step-id:field=value.',
+    'Task file: overrides entry 2: Expected step-id:field=value.',
+    'Task file: overrides entry 3: Step IDs must match ^[a-z][a-z0-9_-]*$.',
+    'Task file: overrides entry 4: Step IDs must match ^[a-z][a-z0-9_-]*$.',
+    'Task file: overrides entry 5: The field must be one of model, effort, executor, enabled.',
+    'Task file: overrides entry 6: The value must not be blank.',
+    'Task file: overrides entry 8: The step\'s field is already assigned.',
+    'Task file: overrides entry 9: enabled takes true or false.',
+    'Task file: overrides entry 10: Executor names must match ^[a-z][a-z0-9_-]*$.',
+    'Task file: overrides entry 12: Expected step-id:field=value.',
+  ]);
+  assert.deepEqual(await fails('overrides: simplify:enabled=True'), ['Task file: overrides entry 1: enabled takes true or false.']);
+  for (const blank of ['overrides:', 'overrides:   ', 'overrides: # none', 'overrides: ""']) {
+    assert.deepEqual(await fails(blank), ['Task file: overrides: The overrides must not be blank.'], blank);
+  }
+  const entries = (count: number): string => Array.from({ length: count }, (_, index) => `s${index}:model=m`).join(',');
+  assert.equal(taskWorkflow(taskText(`overrides: ${entries(32)}`)).overrides.length, 32);
+  assert.deepEqual(await fails(`overrides: ${entries(33)}`), ['Task file: overrides: At most 32 entries are allowed.']);
+  // The raw text after "overrides:", its spaces, quotes and comment included, a two-byte character
+  // counted as two, the line ending (CRLF here) not.
+  const raw = (bytes: number): string => {
+    const head = ' "implement:model=m" # é';
+    return head + 'x'.repeat(bytes - Buffer.byteLength(head, 'utf8'));
+  };
+  assert.equal(Buffer.byteLength(raw(4096), 'utf8'), 4096);
+  assert.equal(taskWorkflow(taskText(`overrides:${raw(4096)}`).replaceAll('\n', '\r\n')).overrides.length, 1);
+  assert.deepEqual(await fails(`overrides:${raw(4097)}`), ['Task file: overrides: The overrides take at most 4096 bytes.']);
+  assert.deepEqual(await fails('workflow: classic', 'overrides: fix:model=a', 'workflow: classic', 'overrides: fix:model=a'), ['Task file: workflow: The key is given more than once.', 'Task file: overrides: The key is given more than once.']);
+  assert.deepEqual(await fails('overrides:', '  - fix:model=a'), ['Task file: overrides: The value must stay on one line.']);
+  assert.deepEqual(await fails('workflow: >', '  classic'), ['Task file: workflow: The value must stay on one line.']);
+  for (const value of ['Classic', '', 'workflow-v1.schema', '../classic']) {
+    assert.deepEqual(await fails(`workflow: ${value}`), ['Task file: workflow: Must match ^[a-z][a-z0-9_-]*$.'], value);
+  }
+});
+
+test('selection: classic by default, a Task\'s workflow names an installed template, and with an overlay the one it extends', async () => {
+  const bare = await settings();
+  assert.equal((await loadWorkflow('demo', bare, taskWorkflow(taskText()))).template, 'classic.yaml');
+  assert.equal((await loadWorkflow('demo', bare, taskWorkflow(taskText('workflow: classic')))).template, 'classic.yaml');
+  assert.deepEqual(await failure(async () => loadWorkflow('demo', bare, taskWorkflow(taskText('workflow: missing'), TASK))), [`${TASK}: workflow: Unknown template.`]);
+  const overlay = await settings('schema_version: 1\nextends: classic\n');
+  assert.equal((await loadWorkflow('demo', overlay, taskWorkflow(taskText('workflow: classic')))).overlay, 'workflows/demo.yaml');
+  assert.deepEqual(await failure(async () => loadWorkflow('demo', overlay, taskWorkflow(taskText('workflow: other'), TASK))), [`${TASK}: workflow: The workflow must be the template the workspace file extends.`]);
+});
+
+test('precedence: the template, the overlay, then the Task; each layer checked and listed, a Task without overrides adds none', async () => {
+  const root = await settings('schema_version: 1\nextends: classic\nsteps:\n  implement: {model: opus, effort: high}\n  simplify: {enabled: false}\n');
+  const loaded = await loadWorkflow('demo', root, taskWorkflow(taskText('overrides: implement:model=us.anthropic.claude-sonnet-4:1/v2, simplify:enabled=true'), TASK));
+  assert.deepEqual([stepOf(loaded.workflow, 'implement').model, stepOf(loaded.workflow, 'implement').effort, stepOf(loaded.workflow, 'simplify').enabled], ['us.anthropic.claude-sonnet-4:1/v2', 'high', true]);
+  assert.equal(loaded.task, TASK);
+  assert.deepEqual(loaded.layers().map(({ layer, label, workflow }) => [layer, label, stepOf(workflow, 'implement').model, stepOf(workflow, 'simplify').enabled]), [
+    ['template', 'classic.yaml', null, undefined], ['overlay', 'workflows/demo.yaml', 'opus', false], ['task', TASK, 'us.anthropic.claude-sonnet-4:1/v2', true],
+  ]);
+  // The action keeps its bound setting's name; the step's literal is what wins over it.
+  assert.equal(loaded.workflow.bindings.actions!.implement!.settings!.model, 'SF_MODEL');
+  assert.deepEqual((await loadWorkflow('demo', root, taskWorkflow(taskText('workflow: classic')))).layers().map(({ layer }) => layer), ['template', 'overlay']);
+  // The same overrides never reach another workspace or a later load without them.
+  assert.equal(stepOf((await loadWorkflow('demo', root)).workflow, 'implement').model, 'opus');
+});
+
+test('Task overrides: models and efforts for agents only, the model\'s form, the resolved executor\'s ladder, declared executors, steps not groups, enabled only on optional steps; no value quoted', async () => {
+  const root = await settings();
+  const fails = (overrides: string): Promise<string[]> => failure(async () => loadWorkflow('demo', root, taskWorkflow(taskText(`overrides: ${overrides}`), TASK)));
+  assert.deepEqual(await fails('nope:model=x, review_round:effort=high, tests:enabled=false'), [
+    `${TASK}: overrides entry 1: Unknown step.`,
+    `${TASK}: overrides entry 2: Only steps can be overridden, not groups.`,
+    `${TASK}: overrides entry 3: Only an optional step can be turned on or off.`,
+  ]);
+  assert.deepEqual(await fails('mr_text:effort=high, commit:model=x'), [`${TASK}: overrides entry 2: Only an agent step takes a model.`]);
+  const secret = await fails('implement:model=-secret-model');
+  assert.deepEqual(secret, [`${TASK}: overrides entry 1: Must match ^[A-Za-z0-9][A-Za-z0-9._:/-]*$.`]);
+  assert.deepEqual(await fails('codex_gate:effort=max'), [`${TASK}: overrides entry 1: Effort must be one of low, medium, high, xhigh.`]);
+  assert.deepEqual(await fails('commit:effort=high'), [`${TASK}: overrides entry 1: Only an agent step takes an effort.`]);
+  assert.deepEqual(await fails('simplify:escalate=true'), [`${TASK}: overrides entry 1: The field must be one of model, effort, executor, enabled.`]);
+  const robot = await fails('implement:executor=robot');
+  assert.ok(robot.includes(`${TASK}: overrides entry 1: Unknown executor.`), robot.join('\n'));
+  assert.deepEqual(await fails('implement:executor=codex'), [`${TASK}: overrides entry 1: The action is bound to another executor.`, `${TASK}: overrides entry 1: The resumed step uses another agent binding.`]);
+  assert.ok(![...secret, ...robot].some((line) => line.includes('secret') || line.includes('robot')));
+  // Valid: Claude's max, a literal model on an agent, the same executor, optional steps toggled.
+  const loaded = await loadWorkflow('demo', root, taskWorkflow(taskText('overrides: claude_review:effort=max, codex_gate:effort=xhigh, mr_text:model=claude-opus-4-1, simplify:executor=claude, handover:enabled=false, last_review:enabled=true')));
+  assert.deepEqual([stepOf(loaded.workflow, 'claude_review').effort, stepOf(loaded.workflow, 'codex_gate').effort, stepOf(loaded.workflow, 'handover').enabled, stepOf(loaded.workflow, 'last_review').enabled], ['max', 'xhigh', false, true]);
+});
+
+test('a literal model only on an agent step, at every layer: the template\'s, an overlay\'s patch or insert, an executor change; null and bound settings stay', async () => {
+  const bot = '- {id: t, executor: bot, action: tidy, model: m}';
+  const text = mini([A, bot]);
+  assert.deepEqual(await failure(() => buildWorkflow('mini', text)), [`mini.yaml:${at(text, 'model: m')}: flow.children.1.model: Only an agent step takes a model.`]);
+  assert.equal(buildWorkflow('mini', mini([A, '- {id: t, executor: bot, action: tidy, model: null}'])).workflow.bindings.actions!.tidy!.settings!.mode, 'SF_MODE');
+  const patched = 'schema_version: 1\nextends: classic\nsteps:\n  tests: {model: claude-opus-4-1}\n';
+  assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(patched))), [`workflows/demo.yaml:${at(patched, 'model')}: steps.tests.model: Only an agent step takes a model.`]);
+  const inserted = 'schema_version: 1\nextends: classic\ninsert_after:\n  - {after: clean, step: {id: tidy, executor: builtin, action: clean, model: m}}\n';
+  assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(inserted))), [`workflows/demo.yaml:${at(inserted, 'model')}: insert_after.0.step.model: Only an agent step takes a model.`]);
+  // A template step's literal model kept while an overlay moves the step to a builtin executor:
+  // the overlay's executor is cited.
+  const moved = 'schema_version: 1\nbindings:\n  actions:\n    think: {executor: bot, handler: think}\nextends: mini\n';
+  const withModel = mini(['- {id: a, executor: claude, action: think, model: m}']);
+  const movedText = `${moved}steps:\n  a: {executor: bot}\n`;
+  assert.deepEqual(await failure(() => buildWorkflow('mini', withModel, { workspace: 'demo', text: movedText })), [`workflows/demo.yaml:${at(movedText, 'executor: bot}')}: steps.a.executor: Only an agent step takes a model.`]);
+});
+
+test('Task overrides: resume references are checked again, cited at the entry that breaks them', async () => {
+  const overlay = [
+    'schema_version: 1', 'extends: classic', 'insert_after:',
+    '  - {after: clean, step: {id: draft, executor: claude, action: simplify, optional: true}}',
+    '  - {after: draft, step: {id: polish, executor: claude, action: simplify, session: {resume: draft}}}', '',
+  ].join('\n');
+  const root = await settings(overlay);
+  assert.deepEqual(await failure(async () => loadWorkflow('demo', root, taskWorkflow(taskText('overrides: simplify:model=m, draft:enabled=false'), TASK))), [`${TASK}: overrides entry 2: The resumed step is disabled.`]);
+  assert.deepEqual(await failure(async () => loadWorkflow('demo', root, taskWorkflow(taskText('overrides: implement:executor=codex'), TASK))), [`${TASK}: overrides entry 1: The action is bound to another executor.`, `${TASK}: overrides entry 1: The resumed step uses another agent binding.`]);
+});
+
+// A template for the floor's routes: a tests, an e2e, a review, an evidence and a delivery action.
+function floorTemplate(children: string[], transitions: string[] = []): Template {
+  const text = [
+    'schema_version: 1', 'id: floor', 'facts: [ready]', 'bindings:', '  executors:',
+    '    claude: {kind: agent, handler: claude}', '    codex: {kind: agent, handler: codex}', '    sh: {kind: command, handler: command}', '    bot: {kind: builtin, handler: builtin}',
+    '  actions:',
+    '    review: {executor: claude, handler: claude_review}', '    gate: {executor: codex, handler: codex_gate}', '    lookalike: {executor: codex, handler: claude_review}',
+    '    run: {executor: sh, handler: tests}', '    proof: {executor: bot, handler: evidence}', '    ship: {executor: bot, handler: commit}', '    push: {executor: bot, handler: push}',
+    '  commands:', '    tests: {setting: test_command}', '    e2e: {setting: e2e_command}', '    own: {shell: make check}',
+    'limits: {iterations: null, cost_usd: null, codex_tokens: null}',
+    'flow:', '  id: root', '  kind: sequential', '  children:', ...children.map((child) => `    ${child}`),
+    ...(transitions.length > 0 ? ['transitions:', ...transitions.map((transition) => `  - ${transition}`)] : []), '',
+  ].join('\n');
+  return buildWorkflow('floor', text).workflow;
+}
+
+const FT = '{id: t, executor: sh, action: run, floor: tests, command: tests, lock: null, ports: []}';
+const FE = '{id: e, executor: sh, action: run, floor: e2e, command: e2e, lock: null, ports: []}';
+const FR = '{id: r, executor: claude, action: review, floor: review}';
+const FV = '{id: v, executor: bot, action: proof, floor: evidence}';
+const FC = '{id: c, executor: bot, action: ship}';
+
+test('the floor: every route to a delivery step, through sequences, parallel joins and jumps, under resolved and unresolved predicates', () => {
+  const gaps = (workflow: Template, facts: Record<string, boolean> = {}, e2e = true): string[] => validateQualityFloor(workflow, new Map(Object.entries(facts)), e2e).gaps.map((gap) => gap.floor);
+  const all = floorTemplate([FT, FE, FR, FV, FC].map((step) => `- ${step}`));
+  assert.deepEqual(gaps(all), []);
+  assert.deepEqual(validateQualityFloor(all, new Map(), true).eligible, { tests: ['t'], e2e: ['e'], review: ['r'], evidence: ['v'] });
+  // Without an e2e command no route needs e2e specs.
+  const noE2e = floorTemplate([FT, FR, FV, FC].map((step) => `- ${step}`));
+  assert.deepEqual([gaps(noE2e, {}, false), gaps(noE2e, {}, true)], [[], ['e2e']]);
+  // A parallel group joins only when every child passed: each of its children counts.
+  assert.deepEqual(gaps(floorTemplate([`- {id: p, kind: parallel, children: [${FT}, ${FE}, ${FR}]}`, `- ${FV}`, `- ${FC}`])), []);
+  // Parallel branches run side by side: a jump out of one branch does not wait for its siblings, so
+  // their checks do not count on that route; checks before the group do, and a jump back runs it all.
+  assert.deepEqual(gaps(floorTemplate([`- {id: p, kind: parallel, children: [${FT}, ${FE}, ${FR}]}`, `- ${FV}`, `- ${FC}`], ['{id: out, from: {node: e, status: fail}, to: c}'])), ['tests', 'review', 'evidence']);
+  assert.deepEqual(gaps(floorTemplate([`- {id: p, kind: parallel, children: [${FR}, ${FE}]}`, `- ${FT}`, `- ${FV}`, `- ${FC}`], ['{id: out, from: {node: e, status: fail}, to: t}'])), ['review']);
+  assert.deepEqual(gaps(floorTemplate([`- ${FT}`, `- {id: p, kind: parallel, children: [${FE}, ${FR}]}`, `- ${FV}`, `- ${FC}`], ['{id: out, from: {node: r, status: fail}, to: v}'])), ['e2e']);
+  assert.deepEqual(gaps(floorTemplate([`- ${FT}`, `- {id: p, kind: parallel, children: [${FE}, ${FR}]}`, `- ${FV}`, `- ${FC}`], ['{id: back, from: {node: e, status: fail}, to: t, cap: 2}'])), []);
+  // A branch that is a group: a jump from its later step keeps that group's earlier steps, not its siblings'.
+  assert.deepEqual(gaps(floorTemplate([`- {id: p, kind: parallel, children: [{id: g, kind: sequential, children: [${FT}, ${FE}]}, ${FR}]}`, `- ${FV}`, `- ${FC}`], ['{id: out, from: {node: e, status: fail}, to: v}'])), ['review']);
+  // A check in a branch beside a delivery step can run before it, declared after it or before it,
+  // nested in a group too: eligible (though the delivery step's own branch alone misses it).
+  const beside = (children: string): FloorReport => validateQualityFloor(floorTemplate([`- ${FE}`, `- ${FV}`, `- {id: p, kind: parallel, children: [${children}]}`]), new Map(), true);
+  assert.deepEqual([beside(`${FC}, ${FR}, ${FT}`).eligible, beside(`${FC}, ${FR}, ${FT}`).gaps.map((gap) => gap.floor)], [{ tests: ['t'], e2e: ['e'], review: ['r'], evidence: ['v'] }, ['tests', 'review']]);
+  assert.deepEqual(beside(`${FR}, ${FC}, {id: g, kind: sequential, children: [${FT}]}`).eligible, { tests: ['t'], e2e: ['e'], review: ['r'], evidence: ['v'] });
+  // A check after a delivery step in its own branch never runs before it: a sibling does not lead
+  // back into the check's own branch, declared before or after it.
+  const X = '{id: x, executor: bot, action: proof}';
+  const G = `{id: g, kind: sequential, children: [${FC}, ${FT}]}`;
+  for (const children of [`${G}, ${X}`, `${X}, ${G}`]) {
+    const own = floorTemplate([`- ${FT.replace('id: t,', 'id: t0,')}`, `- ${FV}`, `- ${FR.replace('id: r,', 'id: r0,')}`, `- {id: p, kind: parallel, children: [${children}]}`]);
+    assert.deepEqual(validateQualityFloor(own, new Map(), false).eligible.tests, ['t0'], children);
+  }
+  // A jump that stays inside the sibling keeps it bounded: still no way back into the check's branch.
+  const XS = '{id: xs, kind: sequential, children: [{id: a, executor: bot, action: proof}, {id: b, executor: bot, action: proof}]}';
+  for (const children of [`${XS}, ${G}`, `${G}, ${XS}`]) {
+    const inner = floorTemplate([`- ${FT.replace('id: t,', 'id: t0,')}`, `- ${FV}`, `- ${FR.replace('id: r,', 'id: r0,')}`, `- {id: p, kind: parallel, children: [${children}]}`], ['{id: hop, from: {node: a, status: fail}, to: b}']);
+    assert.deepEqual(validateQualityFloor(inner, new Map(), false).eligible.tests, ['t0'], children);
+  }
+  // A step after the last delivery step runs on no delivery route: not eligible, and a gap.
+  const late = floorTemplate([FT, FE, FR, FC, FV].map((step) => `- ${step}`));
+  assert.deepEqual([gaps(late), validateQualityFloor(late, new Map(), true).eligible.evidence], [['evidence'], []]);
+  // A forward jump over a check opens a route without it; a capped backward jump does not.
+  assert.deepEqual(gaps(floorTemplate([FT, FE, FR, FV, FC].map((step) => `- ${step}`), ['{id: skip, from: {node: r, status: fail}, to: c}'])), ['evidence']);
+  assert.deepEqual(gaps(floorTemplate([FT, FE, FR, FV, FC].map((step) => `- ${step}`), ['{id: again, from: {node: v, status: fail}, to: t, cap: 2}'])), []);
+  // A jump whose `when` the facts rule out is no route; one left open may happen.
+  const guardedJump = floorTemplate([FT, FE, FR, FV, FC].map((step) => `- ${step}`), ['{id: skip, from: {node: r, status: fail}, to: c, when: {fact: ready, equals: true}}']);
+  assert.deepEqual([gaps(guardedJump, { ready: false }), gaps(guardedJump)], [[], ['evidence']]);
+  // A jump from a step that never runs (disabled, or its `when` ruled out) is no route either.
+  const source = (fields: string): Template => floorTemplate([FT, FE, `{id: s, executor: claude, action: review, optional: true${fields}}`, FR, FV, FC].map((step) => `- ${step}`), ['{id: skip, from: {node: s, status: fail}, to: c}']);
+  assert.deepEqual([gaps(source('')), gaps(source(', enabled: false')), gaps(source(', when: {fact: ready, equals: true}'), { ready: false }), gaps(source(', when: {fact: ready, equals: true}'))], [['review', 'evidence'], [], [], ['review', 'evidence']]);
+  // A jump into a group's middle passes its later children only.
+  assert.deepEqual(gaps(floorTemplate([`- {id: g, kind: sequential, children: [${FR}, ${FT}]}`, `- ${FE}`, `- ${FV}`, `- ${FC}`], ['{id: in, from: {node: e, status: fail}, to: g, cap: 1}'])), []);
+  // A predicate counts only when resolved true; unresolved or result predicates may skip the step.
+  const guarded = (when: string): Template => floorTemplate([FT, FE, FR.replace('}', `, when: ${when}}`), FV, FC].map((step) => `- ${step}`));
+  assert.deepEqual(gaps(guarded('{fact: ready, equals: true}')), ['review']);
+  assert.deepEqual(gaps(guarded('{fact: ready, equals: true}'), { ready: true }), []);
+  assert.deepEqual(gaps(guarded('{not: {fact: ready, equals: false}}'), { ready: true }), []);
+  assert.deepEqual(gaps(guarded('{any: [{fact: ready, equals: true}, {result: t, status: pass}]}'), { ready: true }), []);
+  assert.deepEqual(gaps(guarded('{all: [{fact: ready, equals: true}, {result: t, status: pass}]}'), { ready: true }), ['review']);
+  assert.deepEqual(validateQualityFloor(guarded('{fact: ready, equals: true}'), new Map(), true).eligible.review, ['r']);
+  assert.deepEqual(validateQualityFloor(guarded('{fact: ready, equals: true}'), new Map([['ready', false]]), true).eligible.review, []);
+  // A disabled step never counts; a mark on a step that does not fit its category counts for nothing.
+  assert.deepEqual(gaps(floorTemplate([FT, FE, FR.replace('}', ', optional: true, enabled: false}'), FV, FC].map((step) => `- ${step}`))), ['review']);
+  assert.deepEqual(gaps(floorTemplate([FT.replace('command: tests', 'command: own'), FE, FR, FV, FC].map((step) => `- ${step}`))), ['tests']);
+  assert.deepEqual(gaps(floorTemplate([FT, FE, '{id: r, executor: codex, action: lookalike, floor: review}', FV, FC].map((step) => `- ${step}`))), ['review']);
+  assert.deepEqual(gaps(floorTemplate([FT, FE, '{id: r, executor: codex, action: gate, floor: review}', FV, FC].map((step) => `- ${step}`))), []);
+  // Every delivery handler is a target: a push after the commit is reached on its own routes.
+  assert.deepEqual(gaps(floorTemplate([FT, FE, FR, FC, '{id: x, executor: bot, action: push}'].map((step) => `- ${step}`), ['{id: back, from: {node: c, status: fail}, to: e, cap: 1}'])), ['evidence']);
+});
+
+test('the floor at either patch layer: removal, an unresolved guard, a jump over a replacement reviewer, a reviewer that does not fit; cited at the layer that breaks it', async () => {
+  const overlay = (...lines: string[]): string => ['schema_version: 1', 'extends: classic', ...lines, ''].join('\n');
+  const fails = async (options: Parameters<typeof prepare>[0]): Promise<string[]> => failure(async () => prepare(options));
+  const floorLine = (what: string): string => `Every route to a delivery step must run ${what}; one does not.`;
+  assert.deepEqual(await fails({ overlay: overlay('bindings:', '  commands:', '    own: {shell: make check}', 'steps:', '  tests: {command: own}') }), [`workflows/demo.yaml: (root): ${floorLine('the tests')}`]);
+  assert.deepEqual(await fails({ overlay: overlay('steps:', '  evidence: {action: clean}') }), [`workflows/demo.yaml: (root): ${floorLine('the evidence check')}`]);
+  assert.deepEqual(await fails({ overlay: overlay('steps:', '  tests: {when: {fact: fix_due, equals: true}}') }), [`workflows/demo.yaml: (root): ${floorLine('the tests')}`]);
+  assert.deepEqual(await fails({ overlay: overlay('steps:', '  claude_review: {enabled: false}', '  codex_gate: {enabled: false}') }), [`workflows/demo.yaml: (root): ${floorLine('a review')}`]);
+  // At the Task's layer: Claude reviews alone (the gate is off) and the Task turns it off.
+  assert.deepEqual(await fails({ config: configWith(true, GATE_OFF), lines: ['overrides: claude_review:enabled=false'] }), [`${TASK}: overrides: ${floorLine('a review')}`]);
+  assert.deepEqual(await fails({ review: 'codex', lines: ['overrides: codex_gate:enabled=false'] }), [`${TASK}: overrides: ${floorLine('a review')}`]);
+  // With both reviewers on, either one off still leaves a review.
+  assert.deepEqual((await prepare({ review: 'claude', lines: ['overrides: codex_gate:enabled=false'] })).payload.required_check_ids, [{ any_of: ['claude_review'] }, 'evidence', 'tests']);
+  // A replacement reviewer after clean holds the floor; after simplify, its failure's jump to delivery skips it.
+  const replaced = (after: string, action = 'claude_review', executor = 'claude'): string => overlay('steps:', '  claude_review: {enabled: false}', '  codex_gate: {enabled: false}', 'insert_after:', `  - {after: ${after}, step: {id: own_review, executor: ${executor}, action: ${action}, floor: review}}`);
+  // Sorted by code unit: a group by its first reviewer.
+  assert.deepEqual((await prepare({ overlay: replaced('clean') })).payload.required_check_ids, ['evidence', { any_of: ['own_review'] }, 'tests']);
+  assert.deepEqual(await fails({ overlay: replaced('simplify') }), [`workflows/demo.yaml: (root): ${floorLine('a review')}`]);
+  // With simplify turned off its failure's jump never happens: the replacement after it holds. A
+  // Task that turns it off cannot rescue an overlay layer that misses the review on its own.
+  const afterSimplify = (...steps: string[]): string => overlay('steps:', '  claude_review: {enabled: false}', '  codex_gate: {enabled: false}', ...steps, 'insert_after:', '  - {after: simplify, step: {id: own_review, executor: claude, action: claude_review, floor: review}}');
+  assert.deepEqual((await prepare({ overlay: afterSimplify('  simplify: {enabled: false}') })).payload.required_check_ids, ['evidence', { any_of: ['own_review'] }, 'tests']);
+  assert.deepEqual(await fails({ overlay: afterSimplify(), lines: ['overrides: simplify:enabled=false'] }), [`workflows/demo.yaml: (root): ${floorLine('a review')}`]);
+  // At the Task's layer: a Task that turns Claude off and keeps a replacement Claude step after a
+  // disabled simplify holds; the jump of an enabled simplify would skip it.
+  const extraAfterSimplify = overlay('insert_after:', '  - {after: simplify, step: {id: own_review, executor: claude, action: claude_review, floor: review}}');
+  assert.deepEqual((await prepare({ config: configWith(true, GATE_OFF), overlay: extraAfterSimplify, lines: ['overrides: claude_review:enabled=false, simplify:enabled=false'] })).payload.required_check_ids, ['evidence', { any_of: ['own_review'] }, 'tests']);
+  assert.deepEqual(await fails({ config: configWith(true, GATE_OFF), overlay: extraAfterSimplify, lines: ['overrides: claude_review:enabled=false'] }), [`${TASK}: overrides: ${floorLine('a review')}`]);
+  const lookalike = overlay('bindings:', '  actions:', '    lookalike: {executor: codex, handler: claude_review}', 'steps:', '  claude_review: {enabled: false}', '  codex_gate: {enabled: false}', 'insert_after:', '  - {after: clean, step: {id: own_review, executor: codex, action: lookalike, floor: review}}');
+  assert.deepEqual(await fails({ overlay: lookalike }), [`workflows/demo.yaml: (root): ${floorLine('a review')}`]);
+  // The overlay's gap is refused even when the Task's overrides would close it again.
+  assert.deepEqual(await fails({ overlay: overlay('steps:', '  claude_review: {enabled: false}'), config: configWith(true, GATE_OFF), lines: ['overrides: claude_review:enabled=true'] }), [`workflows/demo.yaml: (root): ${floorLine('a review')}`]);
+  // Optional toggles that leave the floor whole are frozen as given.
+  const toggled = (await prepare({ lines: ['overrides: simplify:enabled=false, handover:enabled=false, last_review:enabled=true'] })).payload.workflow;
+  assert.deepEqual(['simplify', 'handover', 'last_review'].map((id) => stepOf(toggled, id).enabled), [false, false, true]);
+});
+
+test('the snapshot\'s reviewers: flags frozen from SF_REVIEW, the gate, SF_CLAUDE_REVIEW and the Task\'s review, as the classic engine decides them; the group and the allowed gap', async () => {
+  const settled = async (config: Config, review?: TaskReview, workspace = WORKSPACE): Promise<unknown[]> => {
+    const { payload } = await prepare({ config, ...(review !== undefined ? { review } : {}), workspace });
+    return [stepOf(payload.workflow, 'claude_review').enabled, stepOf(payload.workflow, 'codex_gate').enabled, payload.required_check_ids.filter((check) => typeof check !== 'string'), payload.floor_gaps];
+  };
+  const group = (...ids: string[]): { any_of: string[] }[] => [{ any_of: ids }];
+  assert.deepEqual(await settled(BOTH, 'claude'), [true, true, group('claude_review', 'codex_gate'), []]);
+  assert.deepEqual(await settled(BOTH, 'codex'), [false, true, group('codex_gate'), []]);
+  assert.deepEqual(await settled(configWith(true, GATE_OFF), 'codex'), [true, false, group('claude_review'), []]);
+  assert.deepEqual(await settled(configWith(true, CODEX_MISSING), 'codex'), [true, false, group('claude_review'), []]);
+  // Without the Task's review key SF_CLAUDE_REVIEW decides: the environment's default is ticket,
+  // a Config without it counts as always.
+  assert.deepEqual(await settled(configWith(true, GATE_ON, 'ticket')), [false, true, group('codex_gate'), []]);
+  assert.deepEqual(await settled(configWith(true, GATE_ON, 'always')), [true, true, group('claude_review', 'codex_gate'), []]);
+  assert.deepEqual(await settled(BOTH), [true, true, group('claude_review', 'codex_gate'), []]);
+  // Both switches off and no last review: no reviewer, the gap SF_REVIEW=off allows.
+  assert.deepEqual(await settled(configWith(false, GATE_OFF)), [false, false, [], ['review']]);
+  assert.deepEqual(await settled(configWith(false, GATE_ON), 'claude'), [false, false, [], ['review']]);
+  // A last review is a review of its own: no gap.
+  assert.deepEqual(await settled(configWith(false, GATE_OFF), undefined, { ...WORKSPACE, lastReviewSkill: '/skills/last' }), [false, false, group('last_review'), []]);
+  // The flags agree with the classic engine's decisions (claudeReviewDecision at Start, the gate on).
+  const { claudeReviewDecision } = await import('../src/config.js');
+  for (const [config, review] of [[BOTH, 'claude'], [BOTH, 'codex'], [configWith(true, GATE_OFF), 'codex'], [configWith(true, GATE_ON, 'ticket'), undefined], [configWith(false, GATE_ON), undefined]] as const) {
+    const [claude, codex] = await settled(config, review);
+    assert.deepEqual([claude, codex], [config.review && claudeReviewDecision(config, review).claude_review, config.review && config.gate.on]);
+  }
+  // The allowed gap needs the review alone missing: with the tests broken too both are refused, each
+  // at the first layer that misses it.
+  const broken = 'schema_version: 1\nextends: classic\nbindings:\n  commands:\n    own: {shell: make check}\nsteps:\n  tests: {command: own}\n';
+  assert.deepEqual(await failure(async () => prepare({ config: configWith(false, GATE_OFF), overlay: broken })), [
+    'classic.yaml: flow.children.7: Every route to a delivery step must run a review; one does not.',
+    'workflows/demo.yaml: (root): Every route to a delivery step must run the tests; one does not.',
+  ]);
+  // And it needs the review on to close it at every layer: an overlay that turns Claude off does
+  // not, and is the layer cited.
+  assert.deepEqual(await failure(async () => prepare({ config: configWith(false, GATE_OFF), overlay: 'schema_version: 1\nextends: classic\nsteps:\n  claude_review: {enabled: false}\n' })), [
+    'workflows/demo.yaml: (root): Every route to a delivery step must run a review; one does not.',
+  ]);
+  assert.deepEqual(await failure(async () => prepare({ config: configWith(false, GATE_OFF), lines: ['overrides: claude_review:enabled=false'] })), [
+    `${TASK}: overrides: Every route to a delivery step must run a review; one does not.`,
+  ]);
+});
+
+test('the snapshot\'s payload: the classic excerpts, e2e and tests slots, command fingerprints by binding, no command text or environment value', async () => {
+  const pick = ({ payload }: Prepared): string => JSON.stringify({ floor_gaps: payload.floor_gaps, required_check_ids: payload.required_check_ids });
+  assert.equal(pick(await prepare({ review: 'claude' })), '{"floor_gaps":[],"required_check_ids":[{"any_of":["claude_review","codex_gate"]},"evidence","tests"]}');
+  assert.equal(pick(await prepare({ review: 'codex' })), '{"floor_gaps":[],"required_check_ids":[{"any_of":["codex_gate"]},"evidence","tests"]}');
+  const sha = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex');
+  const plain = (await prepare()).payload;
+  assert.equal(plain.schema_version, 1);
+  assert.equal(plain.template_id, 'classic');
+  assert.deepEqual(plain.command_fingerprints, { tests: sha('npm test') });
+  assert.equal(JSON.stringify(plain.workflow).includes('"id":"e2e"'), false);
+  assert.deepEqual(plain.workflow.transitions!.map((transition) => transition.id), ['review_fix', 'simplify_failed', 'tests_fix']);
+  // No test command: the tests slot stays, required, its fingerprint null.
+  const { name, readCheckout, workCheckout } = WORKSPACE;
+  const untested = (await prepare({ workspace: { name, readCheckout, workCheckout } })).payload;
+  assert.deepEqual([untested.command_fingerprints, untested.required_check_ids.includes('tests'), stepOf(untested.workflow, 'tests').floor], [{ tests: null }, true, 'tests']);
+  // An e2e command: the e2e step, its ID and its fingerprint; the exact bytes are hashed.
+  const e2e = (await prepare({ workspace: { ...WORKSPACE, e2eCommand: ' npm run e2e é ' } })).payload;
+  assert.deepEqual([e2e.required_check_ids, e2e.command_fingerprints], [[{ any_of: ['claude_review', 'codex_gate'] }, 'e2e', 'evidence', 'tests'], { e2e: sha(' npm run e2e é '), tests: sha('npm test') }]);
+  assert.equal(stepOf(e2e.workflow, 'e2e').floor, 'e2e');
+  // An e2e command present but its step skippable: the floor is broken.
+  assert.deepEqual(await failure(async () => prepare({ workspace: { ...WORKSPACE, e2eCommand: 'npm run e2e' }, overlay: 'schema_version: 1\nextends: classic\nsteps:\n  e2e: {when: {fact: fix_due, equals: true}}\n' })), [
+    'workflows/demo.yaml: (root): Every route to a delivery step must run the e2e specs; one does not.',
+  ]);
+  // Without one, a reference to the pruned step is refused where it is made.
+  const pointer = 'schema_version: 1\nextends: classic\ninsert_after:\n  - {after: clean, step: {id: after_e2e, executor: builtin, action: clean, when: {result: e2e, status: pass}}}\n';
+  const refused = await failure(async () => prepare({ overlay: pointer }));
+  assert.deepEqual(refused.map((line) => line.replace(/:\d+:\d+:/, ':L:C:')), ['workflows/demo.yaml:L:C: insert_after.0.step.when.result: Unknown node.']);
+  // Setting names and credential mappings stay; no command text or environment value is stored.
+  const credentials = 'schema_version: 1\nextends: classic\nbindings:\n  commands:\n    tests: {setting: test_command, credentials: {NPM_TOKEN: {env: SF_NPM_TOKEN}}}\n';
+  const kept = await prepare({ overlay: credentials, workspace: { ...WORKSPACE, testCommand: 'npm test --token=hidden' } });
+  assert.deepEqual(kept.payload.workflow.bindings.commands!.tests, { setting: 'test_command', credentials: { NPM_TOKEN: { env: 'SF_NPM_TOKEN' } } });
+  assert.equal(kept.payload.workflow.bindings.actions!.implement!.settings!.model, 'SF_MODEL');
+  assert.ok(!kept.bytes.toString('utf8').includes('hidden') && !kept.bytes.toString('utf8').includes('npm test'));
+});
+
+test('the snapshot\'s bytes: digest then payload in its key order, two-space indents, one final LF; the digest is the canonical payload\'s, stable under reordered keys, not under reordered arrays or an edited command', async () => {
+  const { bytes, digest, payload } = await prepare();
+  const text = bytes.toString('utf8');
+  assert.equal(text, `${JSON.stringify({ digest, payload }, null, 2)}\n`);
+  assert.ok(text.startsWith('{\n  "digest": "') && text.endsWith('}\n') && !text.endsWith('\n\n'));
+  assert.deepEqual(Object.keys(payload), ['schema_version', 'template_id', 'workflow', 'required_check_ids', 'floor_gaps', 'command_fingerprints']);
+  assert.match(digest, /^[0-9a-f]{64}$/);
+  assert.equal(workflowSnapshotDigest(payload), digest);
+  // The canonical form: compact, keys sorted by code unit at every depth (B, _x, a, é), arrays in order.
+  const small = { schema_version: 1, template_id: 't', workflow: { b: [2, 1], é: true, a: { d: null, c: 'é' }, _x: 1, B: 0 }, required_check_ids: ['x', { any_of: ['a', 'b'] }], floor_gaps: [], command_fingerprints: { tests: null } } as unknown as WorkflowSnapshotV1;
+  const canonical = '{"command_fingerprints":{"tests":null},"floor_gaps":[],"required_check_ids":["x",{"any_of":["a","b"]}],"schema_version":1,"template_id":"t","workflow":{"B":0,"_x":1,"a":{"c":"é","d":null},"b":[2,1],"é":true}}';
+  assert.equal(workflowSnapshotDigest(small), createHash('sha256').update(canonical, 'utf8').digest('hex'));
+  const reverseKeys = (value: unknown): unknown => (Array.isArray(value) ? value.map(reverseKeys) : value !== null && typeof value === 'object' ? Object.fromEntries(Object.entries(value).reverse().map(([key, item]) => [key, reverseKeys(item)])) : value);
+  assert.equal(workflowSnapshotDigest(reverseKeys(payload) as WorkflowSnapshotV1), digest);
+  assert.notEqual(workflowSnapshotDigest({ ...payload, required_check_ids: [...payload.required_check_ids].reverse() }), digest);
+  assert.notEqual(workflowSnapshotDigest({ ...payload, workflow: { ...payload.workflow, transitions: [...payload.workflow.transitions!].reverse() } }), digest);
+  // The same inputs give the same bytes; an edited command changes its fingerprint and the digest.
+  assert.deepEqual((await prepare()).bytes, bytes);
+  const edited = await prepare({ workspace: { ...WORKSPACE, testCommand: 'npm test ' } });
+  assert.notEqual(edited.payload.command_fingerprints.tests, payload.command_fingerprints.tests);
+  assert.notEqual(edited.digest, digest);
 });

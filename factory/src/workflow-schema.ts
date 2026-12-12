@@ -8,7 +8,11 @@ import { z } from 'zod';
 import type { CodexEffort, ReviewEffort } from './config.js';
 
 const SCHEMA_ID = 'urn:software-factory:workflow:v1';
-const ID_PATTERN =/^[a-z][a-z0-9_-]*$/;
+export const ID_PATTERN = /^[a-z][a-z0-9_-]*$/;
+// A literal model ID, passed to its executor as is. A step's literal model wins over its action's
+// bound setting (model: SF_MODEL, a setting's name); a step's null leaves the model to that setting,
+// and the setting unset to the executor's own default.
+export const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/;
 
 // The effort ladder of the Codex and Claude handlers, ascending (config.ts's SF_CODEX_EFFORT and
 // SF_REVIEW_EFFORT values): Claude has max above xhigh.
@@ -17,7 +21,7 @@ export const CLAUDE_EFFORTS = [...CODEX_EFFORTS, 'max'] as const satisfies reado
 
 const EXECUTOR_KINDS = ['agent', 'command', 'builtin', 'human'] as const;
 const STATUSES = ['pass', 'findings', 'fail', 'needs_human'] as const;
-const FLOORS = ['tests', 'e2e', 'review', 'evidence'] as const;
+export const FLOORS = ['tests', 'e2e', 'review', 'evidence'] as const;
 const COMMAND_SETTINGS = ['test_command', 'e2e_command'] as const;
 // The fields an overlay may set on a template step, each replaced whole.
 export const PATCH_FIELDS = ['executor', 'action', 'model', 'effort', 'timeout_ms', 'principles', 'budget', 'when', 'session', 'escalate', 'enabled', 'command', 'lock', 'ports'] as const;
@@ -65,7 +69,7 @@ const ports = z.array(z.int().min(1).max(65_535)).refine(distinct, 'Ports must b
 const stepFields = {
   executor: id,
   action: id,
-  model: text.nullable(),
+  model: z.string().regex(MODEL_PATTERN).nullable(),
   effort: text.nullable(),
   timeout_ms: positiveInt.nullable(),
   principles: ids,

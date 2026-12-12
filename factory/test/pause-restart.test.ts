@@ -1,17 +1,21 @@
 // End to end, split from test/pause.test.ts so that no file runs near run-tests' per-file limit:
 // Restart (the archive, the branch deleted only when safe, the refusals for a branch with commits
 // and a pushed one, --keep-files) and the coding rules of a Resume that opens a new session and of
-// a Restart (SF-059), and the Task's points a Restart freezes anew. Pause and Resume themselves are
+// a Restart (SF-059), and the Task's points a Restart freezes anew, and the workflow snapshot a
+// Restart refuses, archives and freezes anew while a Resume keeps it. Pause and Resume themselves are
 // test/pause.test.ts's; the shared helpers are test/support/pause.ts's.
 import assert from 'node:assert/strict';
 import { chmod, mkdir, open, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { mock, test } from 'node:test';
-import { JobStore } from '../src/jobs.js';
-import { firstPrompt } from '../src/execution.js';
+import type { Config } from '../src/config.js';
+import { JobStore, TERMINAL_STATES } from '../src/jobs.js';
+import { Execution, firstPrompt } from '../src/execution.js';
 import { copyEntry, copyKept, saveKept } from '../src/execution/kept-files.js';
+import { resolveWorkspace } from '../src/registry.js';
+import { runnerLauncher } from '../src/runner.js';
 import { taskSha256, writeTask } from '../src/task-file.js';
-import { call, fakeLog, git, newEnv, newRepo, putRules, putTask, runCli, script, serve, stop, task, turnsStarted, waitFor, jobPrompt } from './support/harness.js';
+import { call, FAKE, fakeLog, git, newEnv, newRepo, processEnv, putRules, putTask, runCli, script, serve, stop, task, turnsStarted, waitFor, jobPrompt } from './support/harness.js';
 import { exists, LONG, worktreeOf } from './support/pause.js';
 
 test('Restart: a new job from the current Task file on a fresh branch; the old job archived and its branch deleted; --keep-files copies the old files in', async () => {
@@ -437,6 +441,161 @@ test('Restart and points: a job without points (a legacy job) restarts with the 
     assert.equal((await runCli(env, ['restart', 'app', 'R-5'])).code, 0);
     await waitFor(served, 'R-5', 'awaiting_review', 1);
     assert.deepEqual([(await jobs.read('app', 'R-5'))!.points, (await archived()).length], [13, 2]);
+  } finally {
+    await stop(served);
+  }
+});
+
+const SNAPSHOT = 'workflow.snapshot.json';
+// The step with an ID in a snapshot's workflow, as parsed JSON.
+function snapshotStep(bytes: Buffer, id: string): Record<string, unknown> {
+  const find = (node: Record<string, unknown>): Record<string, unknown>[] => (Array.isArray(node.children) ? (node.children as Record<string, unknown>[]).flatMap(find) : node.id === id ? [node] : []);
+  return find((JSON.parse(bytes.toString('utf8')) as { payload: { workflow: { flow: Record<string, unknown> } } }).payload.workflow.flow)[0]!;
+}
+
+test('Restart and the workflow snapshot: an invalid Task or overlay keeps the job, its bytes, branch and worktree; a valid Restart archives the old bytes and freezes the current Task and overlay', async () => {
+  const env = await newEnv('restart-snapshot');
+  const repo = await newRepo(env, 'restart-snapshot-repo', false);
+  const jobs = new JobStore(env.state);
+  const put = (...lines: string[]): Promise<unknown> => writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, 'R-7', task('R-7', 'Snapshot').replace('---\n', `---\n${lines.map((line) => `${line}\n`).join('')}`), jobs);
+  const overlay = (text: string): Promise<void> => mkdir(join(env.config, 'workflows'), { recursive: true }).then(() => writeFile(join(env.config, 'workflows', 'app.yaml'), text));
+  const live = join(env.state, 'jobs', 'app', 'R-7', SNAPSHOT);
+  const archived = async (): Promise<string[]> => (await readdir(join(env.state, 'jobs', 'app'))).filter((name) => name.startsWith('R-7.'));
+  await put();
+  await script(env, [{ write: { 'a.txt': 'a\n' } }, { write: { 'b.txt': 'b\n' } }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'R-7' });
+    await waitFor(served, 'R-7', 'awaiting_review', 1);
+    assert.equal((await runCli(env, ['abort', 'app', 'R-7'])).code, 0);
+    const first = await readFile(live);
+    const before = (await jobs.read('app', 'R-7'))!;
+    const unchanged = async (): Promise<void> => {
+      assert.deepEqual(await readFile(live), first);
+      const job = (await jobs.read('app', 'R-7'))!;
+      assert.deepEqual([job.state, job.branch, (await archived()).length], ['aborted', before.branch, 0]);
+      assert.notEqual(git(repo, 'branch', '--list', before.branch).trim(), '');
+      assert.equal(await exists(worktreeOf(env, 'R-7')), true);
+    };
+
+    await put('overrides: nope:model=x');
+    const badTask = await runCli(env, ['restart', 'app', 'R-7']);
+    assert.equal(badTask.code, 1);
+    assert.match(badTask.stderr, /^sf: \.software-factory\/R-7\.md: overrides entry 1: Unknown step\.$/m);
+    await unchanged();
+
+    await put('overrides: simplify:enabled=false');
+    await overlay('schema_version: 1\nextends: classic\nsteps:\n  tests: {enabled: false}\n');
+    const badOverlay = await runCli(env, ['restart', 'app', 'R-7']);
+    assert.equal(badOverlay.code, 1);
+    assert.match(badOverlay.stderr, /workflows\/app\.yaml:4:\d+: steps\.tests\.enabled: Only an optional step can be disabled\./);
+    await unchanged();
+
+    await overlay('schema_version: 1\nextends: classic\nsteps:\n  implement: {model: claude-opus-4-1}\n');
+    const restarted = await runCli(env, ['restart', 'app', 'R-7']);
+    assert.equal(restarted.code, 0, restarted.stderr);
+    await waitFor(served, 'R-7', 'awaiting_review', 1);
+    assert.equal((await archived()).length, 1);
+    assert.deepEqual(await readFile(join(env.state, 'jobs', 'app', (await archived())[0]!, SNAPSHOT)), first);
+    const second = await readFile(live);
+    assert.notDeepEqual(second, first);
+    assert.deepEqual([snapshotStep(second, 'implement').model, snapshotStep(second, 'simplify').enabled], ['claude-opus-4-1', false]);
+    assert.deepEqual([snapshotStep(first, 'implement').model, snapshotStep(first, 'simplify').enabled], [null, undefined]);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('Restart whose snapshot cannot be published: start_failed with the old job archived with its bytes, no new job or worktree; with the blocker gone a Start recovers', async () => {
+  const env = await newEnv('restart-snapshot-blocked');
+  const repo = await newRepo(env, 'restart-snapshot-blocked-repo', false);
+  await putTask(env, repo, 'R-8', 'Blocked');
+  await script(env, [{ delayMs: LONG }, { delayMs: LONG }]);
+  process.env.HOME = env.home;
+  process.env.SF_CONFIG_DIR = env.config;
+  const config: Config = {
+    stateDir: env.state, checkAfterStartMin: 15, checkAfterFixMin: 5, maxTurns: 10, turnLimitContinues: 1, maxIterations: 5, quickFixMaxLines: 30, quickFixMaxFiles: 2, claudePath: FAKE,
+    sandbox: undefined, model: undefined, worktreeRoot: join(env.state, 'worktrees'), maxJobs: 3, sensitivePaths: [],
+    review: false, reviewModel: undefined, reviewMaxTurns: 60, simplify: false, taskCheckMaxTurns: 30, taskCheckAuto: false, taskCheckParallel: 1, rulesMaxBytes: 49152,
+    gate: { on: false, reason: 'SF_GATE=off' }, codexModel: undefined, gateMaxRounds: 3, gateMaxTokens: 5_000_000, gateTimeoutMs: 900_000, gateLevel: 'auto', gateFullPaths: [],
+    forge: { githubToken: undefined, githubApi: 'https://api.github.com', gitlabToken: undefined, gitlabUrl: undefined }, handoff: 'off', smokeProbeAllow: undefined,
+  };
+  const execution = new Execution(config, (workspace) => resolveWorkspace(workspace, env.config), () => {}, '', { launch: runnerLauncher(processEnv(env)) });
+  const live = join(execution.jobs.dir('app', 'R-8'), SNAPSHOT);
+  try {
+    await execution.start('app', 'R-8');
+    await execution.abort('app', 'R-8', false);
+    const first = await readFile(live);
+    const old = (await execution.jobs.read('app', 'R-8'))!;
+    // The real archive, then a folder where the new job's snapshot goes.
+    const archive = execution.jobs.archive.bind(execution.jobs);
+    const blocked = mock.method(execution.jobs, 'archive', async (workspace: string, ticket: string) => {
+      const name = await archive(workspace, ticket);
+      await mkdir(join(execution.jobs.dir(workspace, ticket), SNAPSHOT), { recursive: true });
+      return name;
+    });
+    await assert.rejects(execution.restart('app', 'R-8'), { code: 'start_failed', message: 'The workflow snapshot could not be written (EISDIR).' });
+    blocked.mock.restore();
+    const names = (await readdir(join(env.state, 'jobs', 'app'))).filter((name) => name.startsWith('R-8.'));
+    assert.equal(names.length, 1);
+    assert.deepEqual(await readFile(join(env.state, 'jobs', 'app', names[0]!, SNAPSHOT)), first);
+    assert.equal(await execution.jobs.read('app', 'R-8'), undefined);
+    assert.equal(await exists(worktreeOf(env, 'R-8')), false);
+    assert.equal(git(repo, 'branch', '--list', old.branch).trim(), '');
+
+    await rm(live, { recursive: true });
+    await execution.start('app', 'R-8');
+    assert.equal((await execution.jobs.read('app', 'R-8'))?.state, 'working');
+    assert.deepEqual(await readFile(live), first);
+    assert.equal(await exists(worktreeOf(env, 'R-8')), true);
+  } finally {
+    for (const job of await execution.jobs.list()) {
+      if (!TERMINAL_STATES.includes(job.state)) {
+        await execution.abort(job.workspace, job.ticket, false).catch(() => undefined);
+      }
+    }
+  }
+});
+
+test('Resume keeps the snapshot frozen at the claim through Task and overlay edits; a legacy job without one resumes without one', async () => {
+  const env = await newEnv('resume-snapshot');
+  const repo = await newRepo(env, 'resume-snapshot-repo', false);
+  const jobs = new JobStore(env.state);
+  await putTask(env, repo, 'R-9', 'Resume');
+  await script(env, [
+    { write: { 'a.txt': 'a\n' } },
+    { delayMs: LONG, write: { 'never.txt': 'x\n' } },
+    { write: { 'b.txt': 'b\n' } },
+    { delayMs: LONG, write: { 'never2.txt': 'x\n' } },
+    { write: { 'c.txt': 'c\n' } },
+  ]);
+  const live = join(env.state, 'jobs', 'app', 'R-9', SNAPSHOT);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'R-9' });
+    await waitFor(served, 'R-9', 'awaiting_review', 1);
+    const first = await readFile(live);
+    // Paused in a turn, then the Task and the overlay change: Resume keeps the bytes.
+    assert.equal((await runCli(env, ['say', 'app', 'R-9', 'Go', 'on'])).code, 0);
+    await turnsStarted(env, 2);
+    assert.equal((await runCli(env, ['pause', 'app', 'R-9'])).code, 0);
+    await writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, 'R-9', task('R-9', 'Resume').replace('---\n', '---\noverrides: simplify:enabled=false\n'), jobs);
+    await mkdir(join(env.config, 'workflows'), { recursive: true });
+    await writeFile(join(env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\nsteps:\n  implement: {model: claude-opus-4-1}\n');
+    const resumed = await runCli(env, ['resume', 'app', 'R-9']);
+    assert.equal(resumed.code, 0, resumed.stderr);
+    await waitFor(served, 'R-9', 'awaiting_review', 2);
+    assert.deepEqual(await readFile(live), first);
+
+    // A job claimed before snapshots existed: Resume goes on and makes none.
+    await rm(live);
+    assert.equal((await runCli(env, ['say', 'app', 'R-9', 'Again'])).code, 0);
+    await turnsStarted(env, 4);
+    assert.equal((await runCli(env, ['pause', 'app', 'R-9'])).code, 0);
+    const legacy = await runCli(env, ['resume', 'app', 'R-9']);
+    assert.equal(legacy.code, 0, legacy.stderr);
+    await waitFor(served, 'R-9', 'awaiting_review', 3);
+    assert.equal(await exists(live), false);
   } finally {
     await stop(served);
   }

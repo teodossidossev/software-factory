@@ -186,7 +186,8 @@ test('classic: parallel groups are opaque destinations, a human step stops on ar
   assert.partialDeepStrictEqual(evaluateSequential(workflow, at('review_round'), result('review_round', 'pass'), context({ facts: { review_enabled: true } })), { kind: 'advance', to: 'clean' });
   assert.partialDeepStrictEqual(evaluateSequential(workflow, at('review_stop', null), undefined, context({ facts: { review_enabled: false } })), { kind: 'needs_human', at: 'review_stop', reason: { code: 'human_step' } });
   assert.partialDeepStrictEqual(evaluateSequential(workflow, at('clean'), result('clean', 'pass'), context({ facts: { simplify_due: false } })), { kind: 'advance', to: 'mr_prep' });
-  assert.partialDeepStrictEqual(evaluateSequential(workflow, at('last_review'), result('last_review', 'pass'), context()), { kind: 'advance', to: 'commit' });
+  assert.partialDeepStrictEqual(evaluateSequential(workflow, at('last_review'), result('last_review', 'pass'), context()), { kind: 'advance', to: 'evidence' });
+  assert.partialDeepStrictEqual(evaluateSequential(workflow, at('evidence'), result('evidence', 'pass'), context()), { kind: 'advance', to: 'commit' });
   assert.partialDeepStrictEqual(evaluateSequential(workflow, at('commit'), result('commit', 'pass'), context({ facts: { handover_due: false } })), { kind: 'advance', to: null, rule: { kind: 'complete' } });
   assert.throws(() => evaluateSequential(workflow, at('tests'), result('tests', 'pass'), context()), /inside a parallel group/);
   // A forward edge onto a human step stops there, citing the edge.

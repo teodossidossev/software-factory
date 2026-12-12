@@ -1,0 +1,242 @@
+// The workflow a job runs, frozen at its claim (ADR 0006): workflow.snapshot.json in the job's
+// folder. The effective workflow (template, workspace overlay, the Task's overrides) is checked at
+// each layer, the classic reviewers' availability written into it, the e2e steps pruned when the
+// workspace has no e2e command, and the quality floor (src/workflow-quality.ts) validated at each
+// layer. Later edits of the Task, the overlay or the registry never touch the file; a Restart
+// freezes the inputs of its time, and the old file goes to the archive with the old job.
+//
+// The classic reviewers, by step ID: claude_review is on when the review is on (Config.review), its
+// step is enabled in the layer's merged workflow and claudeReviewDecision says so for the Task's
+// review key; codex_gate when the review is on, its step enabled and the gate on (Config.gate). Both
+// flags are written into a classic workflow as explicit enabled booleans. The floor's facts follow: review_enabled from Config.review, claude_review_eligible from Claude's
+// flag, gate_eligible false with the gate's step off, true when the gate reviews alone and left
+// open in a joint round (where the gate's level and the round decide, ReviewsPart.startReview and
+// roundGateDecision); last_review_configured and e2e_configured from the registry.
+//
+// With SF_REVIEW=off a classic workflow has no review on any route. That gap is allowed, and
+// recorded in floor_gaps, only when every other category holds with the review off and the same
+// inputs with the review on (the gate, the Task's review key and every patch kept) close it at
+// every layer; otherwise it is cited at the first layer the review on does not close.
+//
+// The file: {"digest", "payload"} as UTF-8 JSON, two-space indents and one final LF. The payload's
+// keys are schema_version, template_id, workflow, required_check_ids, floor_gaps and
+// command_fingerprints, in that order; the digest is the lowercase SHA-256 of the payload as
+// compact JSON with every object's keys sorted by code unit (arrays keep their order). The
+// workflow keeps setting names and credential mappings (destination name to {env} source), never
+// an environment value; a registry command is kept as its fingerprint only.
+import { createHash } from 'node:crypto';
+import { mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import { writeFileAtomic } from './atomic.js';
+import { claudeReviewDecision, type Config } from './config.js';
+import { configDir, type Workspace } from './registry.js';
+import { parseFrontMatter, TASK_DIR, type TaskReview } from './task-file.js';
+import { taskWorkflow } from './task-workflow.js';
+import { type CheckedLayer, type Diagnostic, type Layer, type LayerHook, loadWorkflow, WorkflowError } from './workflow.js';
+import { type Floor, type FloorReport, validateQualityFloor } from './workflow-quality.js';
+import { type Group, isGroup, type Step, type Template } from './workflow-schema.js';
+
+export const SNAPSHOT_FILE = 'workflow.snapshot.json';
+
+export type RequiredCheck = string | { any_of: string[] };
+
+export type WorkflowSnapshotV1 = {
+  schema_version: 1;
+  template_id: string;
+  workflow: Template;
+  // The tests, e2e and evidence steps that can run on a delivery route, and one group of the
+  // reviewers that can, any one of which meets the review; sorted by ID (a group by its first).
+  required_check_ids: RequiredCheck[];
+  // ['review'] for the gap SF_REVIEW=off allows; [] otherwise.
+  floor_gaps: 'review'[];
+  // Each registry command a step names, by binding ID: the SHA-256 of its exact UTF-8 bytes, null
+  // when the registry has none.
+  command_fingerprints: Record<string, string | null>;
+};
+
+const CLASSIC = 'classic';
+const FLOOR_TEXT: Record<Floor, string> = { tests: 'the tests', e2e: 'the e2e specs', review: 'a review', evidence: 'the evidence check' };
+
+const byCodeUnit = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+const sha256 = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex');
+
+// Compact JSON with every object's keys sorted by code unit; undefined fields left out.
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map(canonical).join(',')}]`;
+  }
+  if (value !== null && typeof value === 'object') {
+    const entries = Object.entries(value).filter(([, item]) => item !== undefined).sort(([a], [b]) => byCodeUnit(a, b));
+    return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${canonical(item)}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+// The payload's digest: lowercase SHA-256 hex of its canonical JSON.
+export function workflowSnapshotDigest(payload: WorkflowSnapshotV1): string {
+  return sha256(canonical(payload));
+}
+
+// Every step of the flow, depth first.
+function stepsOf(group: Group): Step[] {
+  return group.children.flatMap((child) => (isGroup(child) ? stepsOf(child) : [child]));
+}
+
+const stepById = (workflow: Template, id: string): Step | undefined => stepsOf(workflow.flow).find((step) => step.id === id);
+
+// The e2e steps (marked e2e or bound to the e2e command) removed from every group, with the
+// transitions that leave them; references to them that remain are the check's to refuse.
+function pruneE2e(workflow: Template): void {
+  const commands = workflow.bindings.commands ?? {};
+  const isE2e = (step: Step): boolean => {
+    const binding = step.command !== undefined && Object.hasOwn(commands, step.command) ? commands[step.command] : undefined;
+    return step.floor === 'e2e' || (binding !== undefined && 'setting' in binding && binding.setting === 'e2e_command');
+  };
+  const pruned = new Set<string>();
+  const visit = (group: Group): void => {
+    for (let index = group.children.length - 1; index >= 0; index -= 1) {
+      const child = group.children[index]!;
+      if (isGroup(child)) {
+        visit(child);
+      } else if (isE2e(child)) {
+        pruned.add(child.id);
+        group.children.splice(index, 1);
+      }
+    }
+  };
+  visit(workflow.flow);
+  const transitions = workflow.transitions ?? [];
+  for (let index = transitions.length - 1; index >= 0; index -= 1) {
+    if (pruned.has(transitions[index]!.from.node)) {
+      transitions.splice(index, 1);
+    }
+  }
+}
+
+// The classic reviewers' availability in one layer's merged workflow.
+type Reviewers = { claude: boolean; codex: boolean };
+
+// The floor's facts for a layer, from its reviewers' flags, the config and the registry.
+function floorFacts({ claude, codex }: Reviewers, config: Config, workspace: Workspace): Map<string, boolean> {
+  const facts = new Map<string, boolean>([
+    ['review_enabled', config.review], ['claude_review_eligible', claude],
+    ['last_review_configured', workspace.lastReviewSkill !== undefined], ['e2e_configured', workspace.e2eCommand !== undefined],
+  ]);
+  if (!codex || !claude) {
+    facts.set('gate_eligible', codex);
+  }
+  return facts;
+}
+
+type Layers = (hook: LayerHook) => CheckedLayer[];
+type Settled = { layers: CheckedLayer[]; reports: FloorReport[] };
+
+// Every layer settled under config: the classic reviewers' flags (written into a classic
+// workflow), the e2e steps pruned without an e2e command, each layer checked again and its floor
+// validated.
+function settle(layers: Layers, workspace: Workspace, config: Config, review: TaskReview | undefined): Settled {
+  const claudeOn = config.review && claudeReviewDecision(config, review).claude_review;
+  const flags = new Map<Layer, Reviewers>();
+  const settledLayers = layers((workflow, layer) => {
+    const claude = stepById(workflow, 'claude_review');
+    const codex = stepById(workflow, 'codex_gate');
+    const found = { claude: claude !== undefined && claudeOn && claude.enabled !== false, codex: codex !== undefined && config.review && config.gate.on && codex.enabled !== false };
+    flags.set(layer, found);
+    if (workflow.id === CLASSIC) {
+      if (claude !== undefined) {
+        claude.enabled = found.claude;
+      }
+      if (codex !== undefined) {
+        codex.enabled = found.codex;
+      }
+    }
+    if (workspace.e2eCommand === undefined) {
+      pruneE2e(workflow);
+    }
+  });
+  const reports = settledLayers.map(({ workflow, layer }) => validateQualityFloor(workflow, floorFacts(flags.get(layer)!, config, workspace), workspace.e2eCommand !== undefined));
+  return { layers: settledLayers, reports };
+}
+
+// The first layer at which the same inputs with the review on still miss a check (0 when the
+// review's flags make a layer invalid); -1 when they hold the whole floor at every layer.
+function missedWithReview(layers: Layers, workspace: Workspace, config: Config, review: TaskReview | undefined): number {
+  try {
+    return settle(layers, workspace, { ...config, review: true }, review).reports.findIndex((report) => report.gaps.length > 0);
+  } catch (error) {
+    if (error instanceof WorkflowError) {
+      return 0;
+    }
+    throw error;
+  }
+}
+
+// The checks a delivery route can run, as required_check_ids orders them.
+function requiredChecks(report: FloorReport): RequiredCheck[] {
+  const reviewers = [...report.eligible.review].sort(byCodeUnit);
+  const checks: RequiredCheck[] = [...report.eligible.tests, ...report.eligible.e2e, ...report.eligible.evidence, ...(reviewers.length > 0 ? [{ any_of: reviewers }] : [])];
+  const key = (check: RequiredCheck): string => (typeof check === 'string' ? check : check.any_of[0]!);
+  return checks.sort((a, b) => byCodeUnit(key(a), key(b)));
+}
+
+// The registry commands the workflow's steps name, fingerprinted, by binding ID in code-unit order.
+function fingerprints(workflow: Template, workspace: Workspace): Record<string, string | null> {
+  const commands = workflow.bindings.commands ?? {};
+  const found: Record<string, string | null> = {};
+  for (const id of [...new Set(stepsOf(workflow.flow).flatMap((step) => (step.command === undefined ? [] : [step.command])))].sort(byCodeUnit)) {
+    const binding = Object.hasOwn(commands, id) ? commands[id] : undefined;
+    if (binding !== undefined && 'setting' in binding) {
+      const text = binding.setting === 'test_command' ? workspace.testCommand : workspace.e2eCommand;
+      found[id] = text === undefined ? null : sha256(text);
+    }
+  }
+  return found;
+}
+
+// The bytes of workflow.snapshot.json for a job of the workspace from the Task's text (content)
+// and its review key: the effective workflow checked at every layer, settled and validated. A
+// WorkflowError carries the diagnostics (the file, the field or the Task's entry, the reason),
+// never a supplied value.
+export async function prepareWorkflowSnapshot(workspace: Workspace, config: Config, content: string, review: TaskReview | undefined, configRoot: string = configDir()): Promise<Buffer> {
+  const ticket = parseFrontMatter(content)?.get('ticket');
+  const task = taskWorkflow(content, ticket === undefined ? 'Task file' : `${TASK_DIR}/${ticket}.md`);
+  const loaded = await loadWorkflow(workspace.name, configRoot, task);
+  const settled = settle(loaded.layers, workspace, config, review);
+  const reviewGap = settled.reports.some((report) => report.gaps.some((gap) => gap.floor === 'review'));
+  const othersHold = settled.reports.every((report) => report.gaps.every((gap) => gap.floor === 'review'));
+  // With SF_REVIEW=off every classic layer misses the review; the gap is allowed when the review on
+  // closes it, and otherwise cited at the first layer the review on does not close.
+  const missed = reviewGap && othersHold && !config.review && loaded.workflow.id === CLASSIC ? missedWithReview(loaded.layers, workspace, config, review) : 0;
+  const allowed = reviewGap && missed < 0;
+  const reviewFrom = allowed ? settled.layers.length : settled.reports.slice(missed).some((report) => report.gaps.some((gap) => gap.floor === 'review')) ? missed : 0;
+  // Each category missed and not allowed is cited at the first layer that misses it: the
+  // template's at the delivery step reached, an overlay's or the Task's as a whole.
+  const cited = new Set<Floor>();
+  const diagnostics: Diagnostic[] = [];
+  settled.reports.forEach((report, index) => {
+    const { layer, label } = settled.layers[index]!;
+    for (const gap of report.gaps.filter((item) => !cited.has(item.floor) && !(item.floor === 'review' && index < reviewFrom))) {
+      cited.add(gap.floor);
+      diagnostics.push({
+        file: label, path: layer === 'template' ? gap.path.join('.') : layer === 'overlay' ? '(root)' : 'overrides',
+        message: `Every route to a delivery step must run ${FLOOR_TEXT[gap.floor]}; one does not.`,
+      });
+    }
+  });
+  if (diagnostics.length > 0) {
+    throw new WorkflowError(diagnostics);
+  }
+  const floorGaps: 'review'[] = allowed ? ['review'] : [];
+  const workflow = settled.layers.at(-1)!.workflow;
+  const payload: WorkflowSnapshotV1 = {
+    schema_version: 1, template_id: workflow.id, workflow, required_check_ids: requiredChecks(settled.reports.at(-1)!), floor_gaps: floorGaps, command_fingerprints: fingerprints(workflow, workspace),
+  };
+  return Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(payload), payload }, null, 2)}\n`, 'utf8');
+}
+
+// Publishes the prepared bytes in the job's folder, made (mode 0o700) when missing: written whole
+// to a temporary file (0o600) and renamed over workflow.snapshot.json.
+export async function writeWorkflowSnapshot(jobDir: string, bytes: Buffer): Promise<void> {
+  await mkdir(jobDir, { recursive: true, mode: 0o700 });
+  await writeFileAtomic(join(jobDir, SNAPSHOT_FILE), bytes, 0o600);
+}

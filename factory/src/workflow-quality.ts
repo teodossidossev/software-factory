@@ -1,0 +1,215 @@
+// The quality floor of an effective workflow (ADR 0006): every route to a delivery step (one whose
+// action's handler is commit, handover or push) runs the tests, the e2e specs when the workspace
+// has an e2e command, at least one review and the evidence check. A step counts for a category only
+// when it is marked with that floor and fits it:
+//   tests, e2e  a command step bound solely to the registry's test_command or e2e_command setting;
+//   review      a claude_review or last_review handler run by a Claude executor, or a codex_gate
+//               handler run by a Codex executor;
+//   evidence    the builtin evidence handler.
+// and only where it surely runs: not disabled, and its `when` true under the facts resolved for
+// the job (a fact left unresolved may skip it; a result predicate always may).
+//
+// Routes follow the flow's graph as src/workflow-graph.ts numbers it: every node has an entry and
+// an exit point in depth-first child order, control moves from each point to the next (so a
+// sequence runs its children in order and a parallel group, joined only when all pass, runs every
+// child), and each transition jumps from its source's exit to its destination's entry. A branch of
+// a parallel group may also run alone up to a jump out of it, its siblings' checks not counted. A
+// route
+// misses a category when it reaches a delivery step's entry without passing the entry of a step
+// that counts for it. A transition whose `when` the facts make false is no route, nor is one from a
+// step that never runs.
+import { FLOORS, type Group, isGroup, type Node, type Predicate, type Step, type Template } from './workflow-schema.js';
+import type { Path } from './workflow-graph.js';
+
+export type Floor = (typeof FLOORS)[number];
+const DELIVERY_HANDLERS: ReadonlySet<string> = new Set(['commit', 'handover', 'push']);
+
+// A category a route misses, at the delivery step it reaches.
+export type FloorGap = { floor: Floor; path: Path };
+
+export type FloorReport = {
+  // Each category missed, once, in FLOORS order; none when the floor holds.
+  gaps: FloorGap[];
+  // The IDs of the steps that fit each category, are not disabled or ruled out by the facts and lie
+  // on a route from the flow's entry to a delivery step: the checks that can run before delivery,
+  // one in a parallel branch beside a delivery step's included.
+  eligible: Record<Floor, string[]>;
+};
+
+type Placed = { node: Node; path: Path; entry: number; exit: number };
+
+function place(flow: Group): Placed[] {
+  const placed: Placed[] = [];
+  let counter = 0;
+  const visit = (node: Node, path: Path): void => {
+    const item: Placed = { node, path, entry: counter++, exit: 0 };
+    placed.push(item);
+    if (isGroup(node)) {
+      node.children.forEach((child, index) => visit(child, [...path, 'children', index]));
+    }
+    item.exit = counter++;
+  };
+  visit(flow, ['flow']);
+  return placed;
+}
+
+// A predicate under the resolved facts: true, false, or undefined when it turns on what is not
+// resolved (Kleene's three values).
+function evaluate(predicate: Predicate, facts: ReadonlyMap<string, boolean>): boolean | undefined {
+  if ('fact' in predicate) {
+    const value = facts.get(predicate.fact);
+    return value === undefined ? undefined : value === predicate.equals;
+  }
+  if ('result' in predicate) {
+    return undefined;
+  }
+  if ('not' in predicate) {
+    const inner = evaluate(predicate.not, facts);
+    return inner === undefined ? undefined : !inner;
+  }
+  const values = ('all' in predicate ? predicate.all : predicate.any).map((inner) => evaluate(inner, facts));
+  const decisive = 'all' in predicate ? false : true;
+  return values.includes(decisive) ? decisive : values.includes(undefined) ? undefined : !decisive;
+}
+
+// The category a step fits, by its floor mark and its bindings; undefined when it fits none.
+function fits(step: Step, workflow: Template): Floor | undefined {
+  const { executors = {}, actions = {}, commands = {} } = workflow.bindings;
+  const executor = Object.hasOwn(executors, step.executor) ? executors[step.executor] : undefined;
+  const action = Object.hasOwn(actions, step.action) ? actions[step.action] : undefined;
+  if (step.floor === undefined || executor === undefined || action === undefined) {
+    return undefined;
+  }
+  switch (step.floor) {
+    case 'tests':
+    case 'e2e': {
+      const command = step.command !== undefined && Object.hasOwn(commands, step.command) ? commands[step.command] : undefined;
+      const setting = step.floor === 'tests' ? 'test_command' : 'e2e_command';
+      return executor.kind === 'command' && command !== undefined && 'setting' in command && command.setting === setting ? step.floor : undefined;
+    }
+    case 'review': {
+      const claude = executor.kind === 'agent' && executor.handler === 'claude' && (action.handler === 'claude_review' || action.handler === 'last_review');
+      const codex = executor.kind === 'agent' && executor.handler === 'codex' && action.handler === 'codex_gate';
+      return claude || codex ? 'review' : undefined;
+    }
+    case 'evidence':
+      return executor.kind === 'builtin' && action.handler === 'evidence' ? 'evidence' : undefined;
+  }
+}
+
+// The workflow's floor under the resolved facts; e2e: whether the workspace has an e2e command
+// (without one, no route needs e2e specs).
+export function validateQualityFloor(workflow: Template, facts: ReadonlyMap<string, boolean>, e2e: boolean): FloorReport {
+  const placed = place(workflow.flow);
+  const end = placed.length * 2;
+  const byId = new Map<string, Placed>();
+  for (const item of placed) {
+    if (!byId.has(item.node.id)) {
+      byId.set(item.node.id, item);
+    }
+  }
+  const live = (step: Step): boolean => step.enabled !== false && (step.when === undefined || evaluate(step.when, facts) !== false);
+  const sure = (step: Step): boolean => step.enabled !== false && (step.when === undefined || evaluate(step.when, facts) === true);
+  // Every jump that may happen: none whose `when` the facts rule out, nor from a step that never
+  // runs (disabled, or its `when` ruled out).
+  const jumps = new Map<number, number[]>();
+  for (const transition of workflow.transitions ?? []) {
+    const from = byId.get(transition.from.node);
+    const to = byId.get(transition.to);
+    const sourceRuns = from !== undefined && (isGroup(from.node) || live(from.node));
+    if (sourceRuns && to !== undefined && (transition.when === undefined || evaluate(transition.when, facts) !== false)) {
+      jumps.set(from.exit, [...(jumps.get(from.exit) ?? []), to.entry]);
+    }
+  }
+  const byNode = new Map<Node, Placed>(placed.map((item) => [item.node, item]));
+  const branches = new Map<number, { exit: number; lo: number; hi: number; entry: number }[]>();
+  for (const item of placed) {
+    if (isGroup(item.node) && item.node.kind === 'parallel') {
+      branches.set(item.entry, item.node.children.map((child) => ({ entry: byNode.get(child)!.entry, exit: byNode.get(child)!.exit, lo: item.entry, hi: item.exit })));
+    }
+  }
+  // The branches that run beside the one holding point, in every parallel group around it: they
+  // may start before or after it, whatever their declared order.
+  const siblings = (point: number): { entry: number; exit: number }[] => [...branches.values()].flatMap((children) => {
+    const own = children.find((child) => child.entry <= point && point <= child.exit);
+    return own === undefined ? [] : children.filter((child) => child !== own);
+  });
+  // The points that can come after start in the flow's order and by jumps; with beside, also those
+  // of each branch beside start's own (a check's siblings, computed once by the caller), each walked
+  // from its entry and not past its exit into a following sibling (a jump that stays inside the
+  // sibling keeps that bound, one that leaves it walks free), so the check's own branch is never
+  // entered again from a sibling (where a check can run before a delivery step).
+  type Bound = { entry: number; exit: number };
+  const reach = (start: number, beside: readonly Bound[] = []): Set<number> => {
+    const seen = new Set<number>();
+    const walked = new Set<string>();
+    const queue: { point: number; bound?: Bound }[] = [{ point: start }, ...beside.map((bound) => ({ point: bound.entry, bound }))];
+    for (const { point, bound } of queue) {
+      // A point walked within a sibling is walked again unbounded when a free walk reaches it.
+      const key = `${point}|${bound?.exit ?? ''}`;
+      if (walked.has(key)) {
+        continue;
+      }
+      walked.add(key);
+      seen.add(point);
+      const kept = (target: number): { bound?: Bound } => (bound !== undefined && bound.entry <= target && target <= bound.exit ? { bound } : {});
+      queue.push(...(point + 1 < end && point !== bound?.exit ? [{ point: point + 1, ...kept(point + 1) }] : []), ...(jumps.get(point) ?? []).map((target) => ({ point: target, ...kept(target) })));
+    }
+    return seen;
+  };
+  // The points a route reaches without entering a blocked one, where a parallel group's branch may
+  // also run on its own: from the group's entry a route may enter any child alone, confined to it
+  // (its exit does not lead on to the next sibling) until a jump leaves the group. So a jump out of
+  // one branch never counts its siblings' checks, which may not have run yet; the join, reached
+  // through every child in turn, counts them all.
+  type Frame = { exit: number; lo: number; hi: number };
+  const routes = (blocked: ReadonlySet<number>): Set<number> => {
+    const reached = new Set<number>();
+    const seen = new Set<string>();
+    const queue: { point: number; frames: Frame[] }[] = [{ point: 0, frames: [] }];
+    for (const { point, frames } of queue) {
+      const key = `${point}|${frames.map((frame) => frame.exit).join(',')}`;
+      if (seen.has(key) || blocked.has(point)) {
+        continue;
+      }
+      seen.add(key);
+      reached.add(point);
+      if (point + 1 < end && frames.at(-1)?.exit !== point) {
+        queue.push({ point: point + 1, frames });
+      }
+      for (const branch of branches.get(point) ?? []) {
+        queue.push({ point: branch.entry, frames: [...frames, branch] });
+      }
+      for (const target of jumps.get(point) ?? []) {
+        queue.push({ point: target, frames: frames.filter((frame) => frame.lo < target && target < frame.hi) });
+      }
+    }
+    return reached;
+  };
+  const steps = placed.filter((item) => !isGroup(item.node)) as (Placed & { node: Step })[];
+  const delivery = steps.filter((item) => {
+    const { actions = {} } = workflow.bindings;
+    return Object.hasOwn(actions, item.node.action) && DELIVERY_HANDLERS.has(actions[item.node.action]!.handler) && live(item.node);
+  });
+  const gaps: FloorGap[] = [];
+  const eligible: Record<Floor, string[]> = { tests: [], e2e: [], review: [], evidence: [] };
+  const fromEntry = reach(0);
+  for (const floor of FLOORS) {
+    const counted = steps.filter((item) => fits(item.node, workflow) === floor);
+    for (const item of counted) {
+      const after = reach(item.exit, siblings(item.entry));
+      if (live(item.node) && fromEntry.has(item.entry) && delivery.some((target) => after.has(target.entry))) {
+        eligible[floor].push(item.node.id);
+      }
+    }
+    if (floor === 'e2e' && !e2e) {
+      continue;
+    }
+    const open = routes(new Set(counted.filter((item) => sure(item.node)).map((item) => item.entry)));
+    const missed = delivery.find((target) => open.has(target.entry));
+    if (missed !== undefined) {
+      gaps.push({ floor, path: missed.path });
+    }
+  }
+  return { gaps, eligible };
+}

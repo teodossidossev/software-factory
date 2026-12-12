@@ -1,16 +1,17 @@
 // End-to-end tests of the gate level (SF-092) with the real sf serve, the fake Claude and the fake
 // Codex: a light job runs the gate once, a full one after each fix, a none one never; the decision
 // is recorded once per iteration (gate-level.json and one gate_level event), a skipped gate never
-// stops on gate_budget, never shows as running in check, and a pause or a usage limit during the
+// stops on gate_budget (its round's capture says skipped), never shows as running in check, and a pause or a usage limit during the
 // simplification pass of a skipped-gate iteration interrupts the pass, not the gate. SF-125: a gate
 // finding is stored and sent on redacted; a gate the wrapper cannot hold stops the job.
 import assert from 'node:assert/strict';
-import { mkdir, readFile, stat, symlink } from 'node:fs/promises';
+import { mkdir, readdir, readFile, stat, symlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { LIGHT_SKIPPED } from '../src/gate-level.js';
 import { GATE_SANDBOX_UNAVAILABLE } from '../src/gate.js';
 import { JobStore } from '../src/jobs.js';
+import type { ReviewRoundInputV1 } from '../src/workflow-review-input.js';
 import {
   call, codexLog, codexScript, type Env, fakeBwrapBin, fakeCodex, fakeLog, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, temp, waitFor,
 } from './support/harness.js';
@@ -166,6 +167,15 @@ test('none: a change that became docs only skips the gate at gate_tokens = SF_GA
       { level: 'none', reasons: ['docs only'], ran: false, files: 1, lines: 2, at: 'string' },
     ]);
     assert.equal((await reviewLog(env)).length, 3);
+    // At budget equality the skipped gate is captured as skipped, never budget_held; Claude decides.
+    const captures = await Promise.all([2, 3].map(async (n) => {
+      const dir = new JobStore(env.state).iterationDir('app', 'GN-1', n);
+      const [name] = (await readdir(dir)).filter((entry) => /^review-round-.+\.json$/.test(entry));
+      return JSON.parse(await readFile(join(dir, name!), 'utf8')) as ReviewRoundInputV1;
+    }));
+    assert.deepEqual(captures.map((round) => [round.place, round.children.codex_gate.eligibility, round.children.codex_gate.result_attempt, round.policy.gate_tokens, round.policy.gate_max_tokens, round.classic.kind]), [
+      ['off', 'skipped', null, 1100, 1100, 'fix'], ['off', 'skipped', null, 1100, 1100, 'clean'],
+    ]);
   } finally {
     await stop(served);
   }

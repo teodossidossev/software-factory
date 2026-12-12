@@ -80,7 +80,7 @@ export type PauseStep = (typeof PAUSE_STEPS)[number];
 export const RESTARTABLE_STATES = statesWith('restartable');
 export const RESUMABLE_STATES = statesWith('resumable');
 // How long a job parked on a usage limit without a parsed reset time waits before the run queue tries it again.
-export const LIMIT_RETRY_MS = 30 * 60_000;
+export { LIMIT_RETRY_MS } from './usage-limit.js';
 
 // The steps of src/execution/ that change a job's state, each named after the step, not
 // after the error code: every needs_human stop of one step shares its action. The order is the
@@ -381,6 +381,9 @@ export interface IterationMeta {
   // The tree the factory's commit would have when the iteration was published (worktreeTree of
   // src/guard.ts against base_commit, in a temporary index); absent in a meta.json written without it.
   commit_tree?: string;
+  // The Implementer result of the turn whose Report this is (src/implementer-results.ts); absent
+  // when it could not be recorded and in a meta.json written without it.
+  implementer_result?: import('./decision-records.js').ResultRef;
   delta?: IterationDelta;
   // The workspace's rule checks at the publish (src/rule-checks.ts, checkIteration); absent when it has neither rules nor problems of checks.json, or the Task file could not be read.
   rule_checks?: import('./rule-checks.js').RuleChecks;

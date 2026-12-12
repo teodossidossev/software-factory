@@ -13,6 +13,15 @@ export interface UsageLimit {
   resets_at: string | null;
 }
 
+// How long a job parked on a usage limit without a parsed reset time waits before the run queue tries it again.
+export const LIMIT_RETRY_MS = 30 * 60_000;
+
+// The limit a park records, seen at at (ISO): its provider and an absolute reset, the parsed one or
+// else at + LIMIT_RETRY_MS. The Implementer's settlement and the park share it, so both hold the same reset.
+export function resolveParkLimit(limit: UsageLimit, at: string): { provider: LimitProvider; resets_at: string } {
+  return { provider: limit.provider, resets_at: limit.resets_at ?? new Date(Date.parse(at) + LIMIT_RETRY_MS).toISOString() };
+}
+
 // The pattern of each source's usage-limit message.
 const PATTERNS: Record<LimitProvider, RegExp> = {
   claude: /hit your .*limit/i,

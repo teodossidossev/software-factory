@@ -1,12 +1,10 @@
-// The Implementer's turns: the session of each job, the end of a turn (#idle: the Report, the
-// Patch and the published iteration), the turn limit, the answers to the Fix items, say (a user
+// The Implementer's turns: the session of each job (its options, hooks, turn limit and turn records
+// in implementer-adapter.ts), the end of a turn (#idle: the Report, the Patch and the published
+// iteration, each decision row naming the last turn's record), the answers to the Fix items, say (a user
 // message; the Send of the planner's suggestion takes it too), requestFix and the Fix section the
 // factory appends, and goOn (the path after a verdict).
-import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
-import { readFile, stat } from 'node:fs/promises';
 import { join, resolve as resolvePath, sep } from 'node:path';
-import { type ImageRef, jobAttachment, type ResolvedImage, resolveTaskImages, sameImages, withoutImageData } from '../attachments.js';
-import { DEFAULT_TOOL_STALL_MIN } from '../config.js';
+import { type ImageRef, jobAttachment, type ResolvedImage, resolveTaskImages, sameImages } from '../attachments.js';
 import { targetBranch } from '../continues.js';
 import type { DecisionNote } from '../decision-records.js';
 import { FactoryError } from '../errors.js';
@@ -29,26 +27,21 @@ import { checkIteration } from '../rule-checks.js';
 import { copyRulesRecord, readJobRules } from '../rules-docs.js';
 import { fixContent } from '../review.js';
 import { reviewBase } from '../review-base.js';
-import { pathDenials } from '../sandbox-denials.js';
-import { endSession, type IdleOutcome, ImplementerSession, type LimitAnswer, type LimitedTurn } from '../session.js';
-import { CONTINUE_PROMPT, limitDecision, worktreeChanged, type WorktreeState, worktreeState } from '../turn-limit.js';
+import { endSession, type IdleOutcome, type ImplementerSession } from '../session.js';
 import { appendFix, mayTouch, parseFrontMatter, readTask, TASK_DIR, taskScope } from '../task-file.js';
 import { TicketHistory } from '../ticket-history.js';
 import { usageLimit, type UsageLimit } from '../usage-limit.js';
 import type { RunnerRequest } from '../runner.js';
-import { implementerSkills, jobSkills } from '../skills.js';
+import { jobSkills } from '../skills.js';
 import type { JobStorePort, LivePort, LockPort, RunnerPort, SettingsPort, StopPort } from './ports.js';
 import { checkNotInCheckout, cutOffError } from './errors.js';
 import { evidenceLines } from './evidence-lines.js';
+import { createImplementerSession } from './implementer-adapter.js';
 import { changeNote, type FixPack, freshFixPrompt, implementCommand, readJobFindings } from './prompts.js';
 import { exists, type FixOptions, type Live } from './shared.js';
 import { recordSay } from '../user-actions.js';
 
 type Success = Extract<IdleOutcome, { ok: true }>;
-
-// The skill the Implementer's first prompt runs (/implement, firstPrompt) when chosen, and the event of its absence.
-const IMPLEMENT_SKILL = 'implement';
-const SKILL_MISSING = 'skill_missing';
 
 // The stops of the limits: the user's message at one starts their counts again.
 const LIMIT_STOPS: readonly string[] = ['iteration_limit', 'gate_rounds', 'gate_budget'];
@@ -63,7 +56,7 @@ export function iterationLimitMessage(stalled: number, max: number, round: Round
 // What TurnsPart calls of the other parts, by just those methods.
 export interface TurnsControl {
   clean(job: Job, iteration: number, cwd: string): Promise<void>;
-  park(job: Job, step: PauseStep, limit: UsageLimit): Promise<void>;
+  park(job: Job, step: PauseStep, limit: UsageLimit, prepared?: { at: string; result?: string }): Promise<void>;
   request(workspaceName: string, ticket: string, request: Exclude<RunnerRequest, { kind: 'turn' }>): Promise<unknown>;
   taskChange(workspace: Workspace, job: Job): Promise<{ diff: string | undefined; sha256: string } | undefined>;
 }
@@ -151,146 +144,10 @@ export class TurnsPart {
     if (job.worktree === null) {
       throw new FactoryError('worktree_missing', `The job for ${key} has no worktree; it cannot run a turn.`);
     }
-    const cwd = job.worktree;
-    const { workspace: name, ticket } = job;
-    let iteration = job.iteration + 1;
-    // The worktree at the start of the turn running, for its turn limit.
-    let start: WorktreeState | undefined;
-    const probe = this.#settings.config.smokeProbeAllow;
-    const toolStallMin = this.#settings.config.toolStallMin ?? DEFAULT_TOOL_STALL_MIN;
-    const session = new ImplementerSession(
-      {
-        cwd, maxTurns: this.#settings.config.maxTurns, claudePath: this.#settings.config.claudePath,
-        sessionId: job.session_id ?? undefined, sandbox: this.#settings.config.sandbox, model: this.#settings.config.model,
-        turnLimitContinues: this.#settings.config.turnLimitContinues,
-        // The watch of the turns' Bash calls; SF_TOOL_STALL_MIN=0 leaves it out.
-        ...(toolStallMin > 0 ? { toolStall: { afterMs: toolStallMin * 60_000 } } : {}),
-        // sf smoke's probe only, in mode dontAsk: undefined and false for every
-        // real job's state directory.
-        allowCommands: probe !== undefined ? [probe] : undefined,
-        smokeMode: probe !== undefined,
-        // The Implementer's skills the job's start recorded, in the folder it recorded (else the snapshot
-        // link), bound read-only under the wrapper of each turn: a later sync or choice does not change them.
-        skills: () => implementerSkills(this.#settings.config.stateDir, this.#store.jobs.eventsPath(name, ticket)),
-        // Built by the session's first turn, again for every session the factory creates, with
-        // the session's own temporary folder kept; under the wrapper (the sandbox on) its skills readable.
-        pathDenials: (sessionTmp) => pathDenials({
-          session: 'job', workspace: name, checkout: workspace.workCheckout, worktree: cwd, sessionTmp, stateDir: this.#settings.config.stateDir, worktreeRoot: this.#settings.config.worktreeRoot,
-          wrappedSkills: this.#settings.config.sandbox !== undefined,
-        }),
-      },
-      {
-        prompt: async (prompt, continued, images, by, said) => {
-          const current = await this.#store.jobs.read(name, ticket);
-          iteration = (current?.iteration ?? 0) + 1;
-          // The images by name, type and size only, never their bytes.
-          const sent = images === undefined ? undefined : await Promise.all(images.map(async (image) => ({
-            name: image.name, type: image.type,
-            bytes: current?.attachments?.find((record) => record.name === image.name)?.bytes ?? (await stat(image.path).then((info) => info.size, () => 0)),
-          })));
-          // mr_conflict: MR preparation's conflict turn, which counts toward the iteration's time (src/iteration-time.ts).
-          const conflict = current?.state === 'preparing_mr' && current.mr_conflict_turn;
-          await this.#store.jobs.appendEvent(name, ticket, { ts: now(), iteration, prompt, by, ...(said !== undefined ? { said } : {}), ...(sent !== undefined ? { images: sent } : {}), ...(conflict ? { mr_conflict: true as const } : {}) });
-          start = await this.#worktreeState(cwd, current);
-          // A prompt sent starts a new chain: the continuations of the last one no longer show.
-          if (continued === 0 && current?.turn_limit !== undefined) {
-            void this.#recordTurnLimit(name, ticket, undefined).catch(console.error);
-          }
-        },
-        turnLimit: (turn) => this.#turnLimit(name, ticket, iteration, cwd, start, turn),
-        // The session ended a stream stuck after its result; the turn goes on with that result.
-        streamStuck: (waitedS) => this.#store.jobs.appendEvent(name, ticket, { ts: now(), iteration, type: 'turn_stream_stuck', waited_s: waitedS }),
-        // The session ended a turn whose Bash call hung: its instruction goes again, or the job stops.
-        toolStalled: (stall, action) => this.#store.jobs.appendEvent(name, ticket, {
-          ts: now(), iteration, type: 'tool_stalled', tool: stall.tool, command: stall.command, open_s: stall.openS, reason: stall.reason, action,
-        }),
-        message: async (message: SDKMessage) => {
-          // No image bytes in events.jsonl: a Read of an image returns them.
-          await this.#store.jobs.appendEvent(name, ticket, { ts: now(), iteration, message: withoutImageData(message) });
-          if (message.type === 'system' && message.subtype === 'init' && message.permissionMode === session.permissionMode) {
-            // Queued, not awaited: the session must never wait for the lock (abort holds it while
-            // it closes the session).
-            void this.#recordSession(name, ticket, message.session_id);
-          }
-          if (message.type === 'system' && message.subtype === 'init' && !message.slash_commands.includes(IMPLEMENT_SKILL) && (await jobSkills(this.#settings.config.stateDir, this.#store.jobs.eventsPath(name, ticket))).roles.implementer.includes(IMPLEMENT_SKILL)) {
-            await this.#recordSkillMissing(name, ticket, iteration);
-          }
-        },
-        idle: (outcome) => this.#idle(name, ticket, outcome),
-      },
-    );
-    this.#sessions.live.set(key, { workspace, session, cwd });
+    // Its options and hooks, and each turn's record (src/execution/implementer-adapter.ts).
+    const session = createImplementerSession({ store: this.#store, locks: this.#locks, settings: this.#settings }, job, workspace, (outcome) => this.#idle(job.workspace, job.ticket, outcome));
+    this.#sessions.live.set(key, { workspace, session, cwd: job.worktree });
     return session;
-  }
-
-  // The worktree's state for the turn limit; undefined (no change seen) when Git fails.
-  async #worktreeState(cwd: string, job: Job | undefined): Promise<WorktreeState | undefined> {
-    if (job?.base_commit === null || job?.base_commit === undefined) {
-      return undefined;
-    }
-    try {
-      return await worktreeState(cwd, job.base_commit);
-    } catch (error) {
-      console.error(error);
-      return undefined;
-    }
-  }
-
-  // A turn of the job ended at maxTurns: go on with a continuation when the worktree
-  // changed since start and the turn was not repeating itself, and the chain has one left (the
-  // session's bound, turn.allowed); else the plain reason it stops. Never waits for the lock.
-  async #turnLimit(name: string, ticket: string, iteration: number, cwd: string, start: WorktreeState | undefined, turn: LimitedTurn): Promise<LimitAnswer> {
-    const end = await this.#worktreeState(cwd, await this.#store.jobs.read(name, ticket));
-    const { allowed } = turn;
-    const decision = limitDecision({ maxTurns: this.#settings.config.maxTurns, changed: worktreeChanged(start, end), calls: turn.calls, continued: turn.continued, allowed });
-    if (!decision.continue) {
-      return { stop: decision.message };
-    }
-    const continued = turn.continued + 1;
-    await this.#store.jobs.appendEvent(name, ticket, {
-      ts: now(), iteration, type: 'turn_limit_continued', continued, allowed, max_turns: this.#settings.config.maxTurns, changed_paths: end?.paths.length ?? 0, tool_calls: turn.calls.length,
-    });
-    void this.#recordTurnLimit(name, ticket, { continued, allowed }).catch(console.error);
-    return { prompt: CONTINUE_PROMPT };
-  }
-
-  // Writes the continuations of the job's current chain (undefined: a new chain began). Queued,
-  // not awaited by the session's hooks, as #recordSession.
-  #recordTurnLimit(workspace: string, ticket: string, turnLimit: Job['turn_limit']): Promise<void> {
-    return this.#locks.locked(async () => {
-      const job = await this.#store.jobs.read(workspace, ticket);
-      if (job === undefined || job.turn_limit?.continued === turnLimit?.continued) {
-        return;
-      }
-      const { turn_limit: _old, ...rest } = job;
-      await this.#store.jobs.write(turnLimit === undefined ? rest : { ...rest, turn_limit: turnLimit });
-    });
-  }
-
-  // The session's init message lists no implement skill: /implement reaches the model as plain text.
-  // Recorded once per job (none when the event log has one); the job carries on.
-  async #recordSkillMissing(workspace: string, ticket: string, iteration: number): Promise<void> {
-    // A log not there yet has no record.
-    const log = await readFile(this.#store.jobs.eventsPath(workspace, ticket), 'utf8').catch(() => '');
-    const recorded = (line: string): boolean => {
-      try {
-        return (JSON.parse(line) as { type?: unknown }).type === SKILL_MISSING;
-      } catch { // a line that is not JSON is no record of it
-        return false;
-      }
-    };
-    if (!log.split('\n').some((line) => line.includes(`"${SKILL_MISSING}"`) && recorded(line))) {
-      await this.#store.jobs.appendEvent(workspace, ticket, { ts: now(), iteration, type: SKILL_MISSING, skill: IMPLEMENT_SKILL });
-    }
-  }
-
-  #recordSession(workspace: string, ticket: string, sessionId: string): Promise<void> {
-    return this.#locks.locked(async () => {
-      const job = await this.#store.jobs.read(workspace, ticket);
-      if (job !== undefined && job.session_id !== sessionId) {
-        await this.#store.jobs.write({ ...job, session_id: sessionId });
-      }
-    });
   }
 
   // The session's queue is empty: publish the iteration, finish MR preparation, or stop for a person.
@@ -319,10 +176,15 @@ export class TurnsPart {
         await this.#peers.mr.mrIdle(job, live, outcome);
         return;
       }
-      // A turn that hit the plan's usage limit parks the job; its turn runs again on Resume.
-      const limit = !outcome.ok && (outcome.code === 'session_failed' || outcome.code === 'turn_failed') ? usageLimit(outcome.message, new Date(), 'claude') : undefined;
+      // The last turn's record, for the decision rows below; none when it could not be recorded.
+      const result = outcome.settled?.ref?.path;
+      const note: DecisionNote | undefined = result === undefined ? undefined : { results: [result] };
+      // A turn that hit the plan's usage limit parks the job; its turn runs again on Resume. The
+      // settlement's limit (its time and reset, as the record holds them), else read here.
+      const prepared = outcome.settled?.limit;
+      const limit = prepared ?? (!outcome.ok && (outcome.code === 'session_failed' || outcome.code === 'turn_failed') ? usageLimit(outcome.message, new Date(), 'claude') : undefined);
       if (limit !== undefined) {
-        await this.#peers.control.park(job, 'turn', limit);
+        await this.#peers.control.park(job, 'turn', limit, prepared === undefined ? undefined : { at: prepared.at, ...(result === undefined ? {} : { result }) });
         return;
       }
       // A rebase of MR preparation left in progress (a stop, then a message) ends as a conflict turn.
@@ -332,7 +194,7 @@ export class TurnsPart {
       }
       if (!outcome.ok) {
         // from: working (#idle: preparing_mr went to mrIdle)
-        await this.#store.transition(job, 'needs_human', 'publish', { code: outcome.code, message: outcome.message });
+        await this.#store.transition(job, 'needs_human', 'publish', { code: outcome.code, message: outcome.message }, undefined, note);
         return;
       }
       try {
@@ -346,15 +208,15 @@ export class TurnsPart {
         const escalated = await this.#answerFix(published, live.cwd, outcome.text);
         if (escalated.length > 0) {
           // from: working (#idle: preparing_mr went to mrIdle)
-          await this.#store.transition(published, 'needs_human', 'publish', { code: 'escalated', message: escalationMessage(escalated) }, [notificationLine(changes)]);
+          await this.#store.transition(published, 'needs_human', 'publish', { code: 'escalated', message: escalationMessage(escalated) }, [notificationLine(changes)], note);
           return;
         }
         // from: working (#idle: preparing_mr went to mrIdle)
-        await this.#peers.reviews.startReview(await this.#store.transition(published, 'awaiting_review', 'publish', undefined, [notificationLine(changes)]));
+        await this.#peers.reviews.startReview(await this.#store.transition(published, 'awaiting_review', 'publish', undefined, [notificationLine(changes)], note));
       } catch (error) {
         console.error(error);
         // from: working (#idle: preparing_mr went to mrIdle)
-        await this.#store.transition(job, 'needs_human', 'publish', { code: 'publish_failed', message: 'The Report and Patch could not be published.' });
+        await this.#store.transition(job, 'needs_human', 'publish', { code: 'publish_failed', message: 'The Report and Patch could not be published.' }, undefined, note);
       }
     });
   }
@@ -450,6 +312,8 @@ export class TurnsPart {
         commit_tree: commitTree,
         ...delta,
         ...(checked.checks === undefined ? {} : { rule_checks: checked.checks }),
+        // The record of the turn whose Report this is.
+        ...(outcome.settled?.ref === undefined ? {} : { implementer_result: outcome.settled.ref }),
       },
     });
     // The carried spend is in this iteration's cost now.

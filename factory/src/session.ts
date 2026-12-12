@@ -13,6 +13,9 @@
 // With toolStall, a Bash call the watch finds hung (tool-stall.ts) ends the turn; the turn's
 // instruction is sent once more with the stall note, and a second stall in the chain fails it with
 // tool_stalled.
+// Each turn taken from the queue (a prompt sent, a continuation, a resend) is an attempt with its
+// own id (attemptId of the time it was taken): turnStarted is told then, and turnFinished once it
+// ended, however it ended, before the next one is taken or idle is told; a dropped prompt has none.
 import type { SandboxSettings, SDKMessage, SDKResultMessage, SpawnedProcess, SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
 import type { ChildProcess } from 'node:child_process';
 import { lstat } from 'node:fs/promises';
@@ -20,6 +23,9 @@ import { homedir } from 'node:os';
 import { type ImageRef, promptInput } from './attachments.js';
 import { forgetSessionTmp, makeSessionTmp, removeSessionTmp } from './host-tmp.js';
 import { stateDir } from './config.js';
+import type { ResultRef } from './decision-records.js';
+import { claudeUsage } from './claude-usage.js';
+import { attemptId } from './review-results.js';
 import { IMPLEMENTER_TOOLS } from './rules.js';
 import { claudeConfigDir, claudeUserSettings, type PathDenials, withSandboxDenials } from './sandbox-denials.js';
 import { factoryRoots, reapOrphanedSandboxes } from './sandbox-reaper.js';
@@ -216,7 +222,23 @@ export interface LimitedTurn {
 // The hook's answer: the continuation to send (taken only when allowed), or why the turn stops.
 export type LimitAnswer = { prompt: string } | { stop: string };
 
-export type IdleOutcome =
+// A turn as it is taken from the queue: its attempt id, that time, and its chain's continuations and stalls before it.
+export interface StartedTurn { attempt: string; startedAt: string; continued: number; stalls: number }
+
+// How a turn ended: done; at the turn limit with a continuation next or not; stalled with its
+// instruction resent or not; failed (code and message, as an idle outcome's); or closed (interrupted).
+export type TurnEnd = { kind: 'done' } | { kind: 'turn_limit'; continued: boolean } | { kind: 'stall'; resent: boolean } | { kind: 'failed'; code: string; message: string } | { kind: 'interrupted' };
+
+// A finished turn and what the SDK reported of it: its last result (also one an error or the close
+// followed), the model its init named, and its USD as the session's running total minus the total
+// before it (0 for a new session; null when either is unknown).
+export interface FinishedTurn extends StartedTurn { end: TurnEnd; result: SDKResultMessage | undefined; model: string | undefined; costUsd: number | null }
+
+// What turnFinished settled: the turn's result file and, for a usage limit, when it was seen and the
+// limit with its absolute reset; carried to the idle outcome of the last turn.
+export interface SettledTurn { ref?: ResultRef | undefined; limit?: { at: string; provider: 'claude' | 'codex'; resets_at: string } | undefined }
+
+export type IdleOutcome = (
   | {
       ok: true;
       sessionId: string;
@@ -227,7 +249,8 @@ export type IdleOutcome =
       startedAt: string;
       result: SDKResultMessage;
     }
-  | { ok: false; code: string; message: string; startedAt: string };
+  | { ok: false; code: string; message: string; startedAt: string }
+) & { settled?: SettledTurn | undefined };
 
 export interface SessionHooks {
   // Every SDK message, in order; awaited before the next one is handled.
@@ -243,6 +266,11 @@ export interface SessionHooks {
   // A Bash call of a turn hung and the session ended the turn: action resent, its instruction goes
   // again next; stopped, the chain had its resend and the turn fails with tool_stalled.
   toolStalled?(stall: Stall, action: StallAction): Promise<void>;
+  // A turn was taken from the queue, before its prompt hook; a failure is logged.
+  turnStarted?(turn: StartedTurn): Promise<void>;
+  // A turn ended (also by close(), which waits for it); awaited before the next turn or idle, its
+  // answer goes on the idle outcome. A failure is logged and settles nothing.
+  turnFinished?(turn: FinishedTurn): Promise<SettledTurn | undefined>;
   // The queue is empty after one or more turns.
   idle(outcome: IdleOutcome): Promise<void>;
 }
@@ -267,6 +295,12 @@ class StallError extends TurnError {
   constructor(readonly stall: Stall) {
     super('tool_stalled', stallStopMessage(stall));
   }
+}
+
+// A failed turn's code and message, as its idle outcome gives them.
+function failureOf(error: unknown): { code: string; message: string } {
+  const message = (error instanceof Error ? error.message : String(error)).slice(0, 1000);
+  return { code: error instanceof TurnError ? error.code : /sandbox/i.test(message) ? SANDBOX_UNAVAILABLE : 'session_failed', message };
 }
 
 // The tool calls of an assistant message of the main thread (a subagent's are its own).
@@ -346,6 +380,13 @@ export class ImplementerSession {
   // removed meanwhile: removed when the session is closed, when it is dropped without being closed
   // (once collected, droppedSessions) or when its process exits.
   #tmp: string | undefined;
+  // What the SDK reported of the turn running (or last run): its last result and its init's model.
+  #seen: { result?: SDKResultMessage; model?: string } = {};
+  // The session's running USD total after the last turn; null when unknown (a resumed session's
+  // first turn in this driver, a turn without one).
+  #costTotal: number | null = null;
+  // What turnFinished settled for the last turn.
+  #settled: SettledTurn | undefined;
 
   constructor(options: SessionOptions, hooks: SessionHooks) {
     this.#options = options;
@@ -411,22 +452,31 @@ export class ImplementerSession {
     try {
       while (this.#queue.length > 0 && !this.#closed) {
         const next = this.#queue.shift()!;
+        const started = await this.#started(next);
         let turn: TurnResult;
         try {
           turn = await this.#turn(next);
         } catch (error) {
-          this.#queue.unshift(await this.#again(next, error));
+          let again: Queued;
+          try {
+            again = await this.#again(next, error);
+          } catch (failure) {
+            const { code, message } = failureOf(failure);
+            await this.#settle(started, this.#closed ? { kind: 'interrupted' } : code === 'max_turns' ? { kind: 'turn_limit', continued: false } : code === 'tool_stalled' ? { kind: 'stall', resent: false } : { kind: 'failed', code, message });
+            throw failure;
+          }
+          await this.#settle(started, again.stalls > next.stalls ? { kind: 'stall', resent: true } : { kind: 'turn_limit', continued: true });
+          this.#queue.unshift(again);
           continue;
         }
+        await this.#settle(started, { kind: 'done' });
         denials.push(...turn.denials);
-        outcome = { ok: true, sessionId: this.#sessionId!, text: turn.text, denials, startedAt, result: turn.result };
+        outcome = { ok: true, sessionId: this.#sessionId!, text: turn.text, denials, startedAt, result: turn.result, settled: this.#settled };
       }
     } catch (error) {
       // A failed turn drops the prompts still queued: the job needs a person now.
       this.#queue.length = 0;
-      const message = (error instanceof Error ? error.message : String(error)).slice(0, 1000);
-      const code = error instanceof TurnError ? error.code : /sandbox/i.test(message) ? SANDBOX_UNAVAILABLE : 'session_failed';
-      outcome = { ok: false, code, message, startedAt };
+      outcome = { ok: false, ...failureOf(error), startedAt, settled: this.#settled };
     }
     this.#running = false;
     if (this.#closed) {
@@ -434,6 +484,34 @@ export class ImplementerSession {
     }
     try {
       await this.#hooks.idle(outcome!);
+    } catch (error) {
+      console.error(error);
+    }
+  }
+
+  // The attempt of a turn just taken from the queue, told to turnStarted.
+  async #started(next: Queued): Promise<StartedTurn> {
+    const startedAt = new Date().toISOString();
+    const started: StartedTurn = { attempt: attemptId(startedAt), startedAt, continued: next.continued, stalls: next.stalls };
+    this.#seen = {};
+    // A turn of a new session: its running total starts at 0.
+    if (this.#sessionId === undefined) {
+      this.#costTotal = 0;
+    }
+    await this.#hooks.turnStarted?.(started).catch((error: unknown) => console.error(error));
+    return started;
+  }
+
+  // The end of a turn, told to turnFinished with what the SDK reported; its USD is the running
+  // total's growth, null when either total is unknown (as claudeUsage: a zero only beside known tokens).
+  async #settle(started: StartedTurn, end: TurnEnd): Promise<void> {
+    const { result, model } = this.#seen;
+    const total = result === undefined ? null : claudeUsage(result).costUsd;
+    const costUsd = total === null || this.#costTotal === null ? null : Math.round((total - this.#costTotal) * 1e6) / 1e6;
+    this.#costTotal = total;
+    this.#settled = undefined;
+    try {
+      this.#settled = (await this.#hooks.turnFinished?.({ ...started, end, result, model, costUsd })) ?? undefined;
     } catch (error) {
       console.error(error);
     }
@@ -649,6 +727,13 @@ export class ImplementerSession {
       for await (const message of turn) {
         // Before the hook: a tool_result closes its call while the hook still writes the message.
         watch?.see(message);
+        // Measured before the hook, which may fail: the turn settles with what the SDK reported.
+        if (message.type === 'system' && message.subtype === 'init' && typeof message.model === 'string') {
+          this.#seen.model = message.model;
+        }
+        if (message.type === 'result') {
+          this.#seen.result = message;
+        }
         await this.#hooks.message(message);
         if (message.type === 'system' && message.subtype === 'init') {
           if (message.permissionMode !== mode) {

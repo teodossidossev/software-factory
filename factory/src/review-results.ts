@@ -12,6 +12,8 @@
 // file the result names but never holds; an e2e attempt also its runner's summary and failed-spec
 // screenshots as evidence and its exclusions (src/e2e-artifacts.ts). A tests or e2e attempt may
 // also carry its command's proof (CommandProof): what ran, when, on which tree, how it ended.
+// An Implementer turn's or question's result has the same shape with an extension of its own
+// (src/implementer-results.ts).
 import { createHash, randomBytes } from 'node:crypto';
 import { lastReviewComments, type LastReviewOutput } from './last-review.js';
 import type { ReviewItem } from './review.js';
@@ -20,7 +22,8 @@ import type { CheckFinding, CheckRecord, CheckVerdict } from './task-check.js';
 import type { CommandSource } from './test-command.js';
 
 export const RESULT_SCHEMA_VERSION = 1;
-export const RESULT_STEPS = ['claude_review', 'codex_gate', 'last_review', 'simplify', 'task_check', 'tests', 'merge_check', 'e2e'] as const;
+// implementer: an Implementer turn or its question stop (src/implementer-results.ts), in the job's directory.
+export const RESULT_STEPS = ['claude_review', 'codex_gate', 'last_review', 'simplify', 'task_check', 'tests', 'merge_check', 'e2e', 'implementer'] as const;
 export type ResultStep = (typeof RESULT_STEPS)[number];
 // The steps that run a command (the workspace's test command, the merge check's, the e2e command):
 // their results carry no findings, but an outcome reason and the command's output as evidence.

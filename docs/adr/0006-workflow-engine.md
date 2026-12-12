@@ -41,6 +41,10 @@ pass. Skill overrides wait for Part 4.
 and cost caps. The template carries today's limits as data (review rounds, iterations, the turn
 limit). Cost caps are per provider in measured units, Claude in USD as the SDK reports it and Codex
 in tokens, and off by default. Budgets per story point come later.
+A caller of the evaluator takes its provider limit policy from the run queue's rule for a reset
+(`RunQueue.#resets` in `queue.ts`): `queue.json`'s `on_limit` value `wait` is `manual`, and both
+`resume-only` and `resume-then-queue` are `auto`. The queue's own holds stay as they are: after
+`resume-only` and `wait` it holds itself by hand, after `resume-then-queue` it does not.
 
 **Tasks.** A Task keeps today's form and may add `points:` (1, 2, 3, 5, 8 or 13, frozen at Start;
 taken from Jira when present, an off-scale value rounded up to the next one, above 13 the ticket is

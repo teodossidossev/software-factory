@@ -541,15 +541,24 @@ test('dashboard (SF-117): GET api/stats with days 7, 30 or 90 and a workspace; a
 test('dashboard (SF-363): GET api/goals with no query or one workspace, with the token only; any other key, a repeated key, a bad name or a longer path is an empty 404; POST is 405', async () => {
   await withDashboard('dash-goals', fakeActions(), async (dashboard, { jobs, job }) => {
     const base = dashboard.url;
-    await jobs.write({ ...job, workspace: 'web', ticket: 'W-1', branch: 'W-1-x', state: 'pushed' });
+    await jobs.write({ ...job, workspace: 'web', ticket: 'W-1', branch: 'W-1-x', state: 'pushed', points: 3, created_at: new Date(Date.now() - 60_000).toISOString() });
     await jobs.appendEvent('web', 'W-1', { ts: new Date().toISOString(), iteration: 0, type: 'merged_on_target', commit: null, target: 'main' });
     const all = await fetchRaw(new URL('api/goals', base));
     assert.deepEqual([all.status, all.headers['content-type']], [200, 'application/json; charset=utf-8']);
     const payload = JSON.parse(all.body);
     assert.deepEqual([payload.workspace, payload.workspaces, payload.coverage.completed], [null, ['app', 'web'], 1]);
     assert.deepEqual(payload.weeks[0].tickets.map((row: { workspace: string; ticket: string }) => `${row.workspace}/${row.ticket}`), ['web/W-1']);
+    // Every workspace: no budget calibration; one workspace: its own, with its runs only.
+    assert.equal(payload.budget_calibration, null);
     const app = JSON.parse((await fetchRaw(new URL('api/goals?workspace=app', base))).body);
     assert.deepEqual([app.workspace, app.weeks, app.coverage.completed], ['app', [], 0]);
+    assert.deepEqual([app.budget_calibration.workspace, app.budget_calibration.rows.length, app.budget_calibration.rows.every((row: { observed: number }) => row.observed === 0)], ['app', 12, true]);
+    const web = JSON.parse((await fetchRaw(new URL('api/goals?workspace=web', base))).body).budget_calibration;
+    const observed = web.rows.filter((row: { observed: number }) => row.observed > 0).map((row: { points: number; provider: string; observed: number; reason: string | null }) => [row.points, row.provider, row.observed, row.reason]);
+    assert.deepEqual([web.workspace, web.minimum_samples, observed], ['web', 5, [[3, 'claude', 1, 'insufficient_samples'], [3, 'codex', 1, 'insufficient_samples']]]);
+    assert.deepEqual(Object.keys(web.coverage), ['unpointed_runs', 'undated_landings', 'truncated', 'unreadable', 'events_skipped', 'scan_incomplete']);
+    const bareWorkspace = await fetchRaw(new URL('/api/goals?workspace=web', base));
+    assert.deepEqual([bareWorkspace.status, bareWorkspace.body], [404, '']);
     for (const path of ['api/goals?days=7', 'api/goals?workspace=app&workspace=web', 'api/goals?workspace=app&x=1', 'api/goals?workspace=../x', 'api/goals?workspace=', 'api/goals/x', 'api/goals/x?workspace=app']) {
       const reply = await fetchRaw(new URL(path, base));
       assert.deepEqual([reply.status, reply.body], [404, ''], path);

@@ -1090,6 +1090,40 @@ interface GoalsPayload {
   weeks: GoalsWeek[];
   coverage: { completed: number; pointed: number; undated: GoalsTicketRef[] };
   notes: { truncated: number; unreadable: number; events_skipped: number };
+  budget_calibration: BudgetCalibration | null;
+}
+
+// One row of a workspace's budget calibration, a story-point size and a provider: src/budget-calibration.ts BudgetCalibrationRow.
+interface BudgetCalibrationRow {
+  points: 1 | 2 | 3 | 5 | 8 | 13;
+  provider: 'claude' | 'codex';
+  unit: 'usd' | 'tokens';
+  observed: number;
+  measured: number;
+  partial: number;
+  without_usable_measurements: number;
+  measured_share: number | null;
+  median: number | null;
+  proposed_warning: number | null;
+  proposed_stop: number | null;
+  reason: 'insufficient_samples' | 'unusable_median' | null;
+}
+
+// A workspace's budget calibration in the Goals payload: src/budget-calibration.ts BudgetCalibration.
+interface BudgetCalibration {
+  workspace: string;
+  window_start: string;
+  window_end: string;
+  minimum_samples: number;
+  rows: BudgetCalibrationRow[];
+  coverage: {
+    unpointed_runs: number;
+    undated_landings: number;
+    truncated: number;
+    unreadable: number;
+    events_skipped: number;
+    scan_incomplete: boolean;
+  };
 }
 
 // The Workflow page's payload, api/workflows: src/dashboard-workflow.ts WorkflowViewPayload and its

@@ -284,6 +284,8 @@ export interface Checks {
   GoalsLinkedBugs: Copy<GoalsLinkedBugs, ServerGoals['weeks'][number]['recorded_linked_bugs']>;
   GoalsTicketRef: Copy<GoalsTicketRef, ServerGoals['coverage']['undated'][number]>;
   GoalsPayload: Copy<GoalsPayload, ServerGoals>;
+  BudgetCalibrationRow: Copy<BudgetCalibrationRow, NonNullable<ServerGoals['budget_calibration']>['rows'][number]>;
+  BudgetCalibration: Copy<BudgetCalibration, NonNullable<ServerGoals['budget_calibration']>>;
   WorkflowViewSource: Same<WorkflowViewSource, DashboardWorkflow.WorkflowViewSource>;
   WorkflowViewStep: Copy<WorkflowViewStep, Extract<ServerWorkflowOk['nodes'][number], { type: 'step' }>>;
   WorkflowViewGroup: Copy<WorkflowViewGroup, Extract<ServerWorkflowOk['nodes'][number], { type: 'group' }>>;

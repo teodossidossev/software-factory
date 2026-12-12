@@ -59,7 +59,24 @@ function payload(extra: Record<string, unknown> = {}) {
     })],
     coverage: { completed: 2, pointed: 1, undated: [{ workspace: 'app', ticket: 'A-4' }] },
     notes: { truncated: 3, unreadable: 1, events_skipped: 0 },
+    budget_calibration: null,
     ...extra,
+  };
+}
+
+// A workspace's budget calibration: every cohort empty but the 3-point one (Claude with thresholds,
+// Codex with a zero median).
+function calibration(workspace: string, coverage: Record<string, unknown> = {}) {
+  const rows = [1, 2, 3, 5, 8, 13].flatMap((points) => (['claude', 'codex'] as const).map((provider) => ({
+    points, provider, unit: provider === 'claude' ? 'usd' : 'tokens', observed: 0, measured: 0, partial: 0, without_usable_measurements: 0,
+    measured_share: null as number | null, median: null as number | null, proposed_warning: null as number | null, proposed_stop: null as number | null, reason: 'insufficient_samples' as string | null,
+  })));
+  rows[4] = { ...rows[4]!, observed: 6, measured: 5, partial: 1, measured_share: 5 / 6, median: 1.125, proposed_warning: 2.25, proposed_stop: 3.375, reason: null };
+  rows[5] = { ...rows[5]!, observed: 6, measured: 5, without_usable_measurements: 1, measured_share: 5 / 6, median: 0, reason: 'unusable_median' };
+  rows[6] = { ...rows[6]!, observed: 2, measured: 2, measured_share: 1 };
+  return {
+    workspace, window_start: '2026-08-14T12:05:00.000Z', window_end: '2026-11-12T12:05:00.000Z', minimum_samples: 5, rows,
+    coverage: { unpointed_runs: 2, undated_landings: 1, truncated: 0, unreadable: 0, events_skipped: 0, scan_incomplete: false, ...coverage },
   };
 }
 
@@ -259,6 +276,75 @@ test('goals client: the coverage with the merges without a landing time, the sca
   assert.match(sectionOf(clean, 'Coverage').textContent, /Scan: 2 event logs too large to read\./);
   assert.doesNotMatch(sectionOf(clean, 'Coverage').textContent, /Merged without/);
   // No element of the page has a style attribute (the CSP has no unsafe-inline).
+  assert.deepEqual(root(page).querySelectorAll('[style]'), []);
+});
+
+test('goals client: the budget calibration: the prompt for every workspace; the chosen workspace\'s window, minimum, units, thresholds, reasons and coverage; a pending or older answer never shows another workspace\'s report; an incomplete scan said', async () => {
+  const page = await openGoals();
+  const prompt = sectionOf(page, 'Budget calibration');
+  assert.equal(prompt.querySelector('p')!.textContent, 'Select a workspace to see budget calibration.');
+  assert.equal(prompt.querySelector('table'), null);
+
+  // web, then app: while app's read is pending the shown payload is every workspace's, so no report.
+  const pick = (name: string): void => {
+    const select = root(page).querySelector('select')!;
+    select.value = name;
+    select.dispatch('change');
+  };
+  pick('web');
+  await page.flush();
+  pick('app');
+  await page.flush();
+  assert.equal(sectionOf(page, 'Budget calibration').querySelector('p')!.textContent, 'Loading the budget calibration of app…');
+  const [, webRead, appRead] = goalsReads(page);
+  appRead!.respond(200, payload({ workspace: 'app', budget_calibration: calibration('app') }));
+  await page.flush();
+  // web's older answer after app's is ignored.
+  webRead!.respond(200, payload({ workspace: 'web', budget_calibration: calibration('web') }));
+  await page.flush();
+  const section = sectionOf(page, 'Budget calibration');
+  assert.match(section.textContent, /Landing window \(UTC\): 2026-08-14T12:05:00\.000Z to 2026-11-12T12:05:00\.000Z\. Minimum measured runs: 5\./);
+  const table = section.querySelector('table')!;
+  assert.deepEqual(table.querySelectorAll('thead th').map((th) => th.textContent), [
+    'Points', 'Provider', 'Unit', 'Observed', 'Measured', 'Measured share', 'Partial', 'Without usable measurements', 'Median', 'Warning', 'Stop', 'Reason',
+  ]);
+  const rows = rowsOf(table);
+  assert.equal(rows.length, 12);
+  assert.deepEqual(rows.slice(0, 2), [
+    ['1', 'Claude', 'USD', '0', '0', '—', '0', '0', '—', '—', '—', 'Insufficient samples'],
+    ['1', 'Codex', 'tokens', '0', '0', '—', '0', '0', '—', '—', '—', 'Insufficient samples'],
+  ]);
+  assert.deepEqual(rows.slice(4, 7), [
+    // Plain numbers with their fractions, as sf budget prints them.
+    ['3', 'Claude', 'USD', '6', '5', String(5 / 6), '1', '0', '1.125', '2.25', '3.375', '—'],
+    ['3', 'Codex', 'tokens', '6', '5', String(5 / 6), '0', '1', '0', '—', '—', 'Unusable median'],
+    ['5', 'Claude', 'USD', '2', '2', '1', '0', '0', '—', '—', '—', 'Insufficient samples'],
+  ]);
+  assert.match(section.textContent, /2 runs without points · 1 merged run without a landing time · 0 older jobs left out \(scan limit\) · 0 files could not be read · 0 event logs too large to read/);
+  assert.match(section.textContent, /Scan complete\./);
+  assert.doesNotMatch(section.textContent, /web/);
+
+  // Choosing web again: app's report is not web's; then web's answer with an incomplete scan.
+  pick('web');
+  await page.flush();
+  assert.equal(sectionOf(page, 'Budget calibration').querySelector('table'), null);
+  assert.equal(sectionOf(page, 'Budget calibration').querySelector('p')!.textContent, 'Loading the budget calibration of web…');
+  goalsReads(page).at(-1)!.respond(200, payload({ workspace: 'web', budget_calibration: calibration('web', { truncated: 4, unreadable: 1, events_skipped: 2, scan_incomplete: true }) }));
+  await page.flush();
+  const incomplete = sectionOf(page, 'Budget calibration');
+  assert.match(incomplete.textContent, /4 older jobs left out \(scan limit\) · 1 file could not be read · 2 event logs too large to read/);
+  assert.match(incomplete.textContent, /Scan incomplete: the thresholds come from the runs that could be read\./);
+  assert.equal(rowsOf(incomplete.querySelector('table')!)[4]![9], '2.25');
+  // A payload of the chosen workspace without its report (a mismatched one) shows none.
+  pick('app');
+  await page.flush();
+  goalsReads(page).at(-1)!.respond(200, payload({ workspace: 'app', budget_calibration: calibration('web') }));
+  await page.flush();
+  assert.equal(sectionOf(page, 'Budget calibration').querySelector('table'), null);
+  // Back to every workspace: the prompt, whatever the shown payload holds.
+  pick('');
+  await page.flush();
+  assert.equal(sectionOf(page, 'Budget calibration').querySelector('p')!.textContent, 'Select a workspace to see budget calibration.');
   assert.deepEqual(root(page).querySelectorAll('[style]'), []);
 });
 

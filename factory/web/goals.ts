@@ -4,8 +4,8 @@
 // and coverage, the user's actions by kind, the findings at Accept, the answers to the Implementer's
 // and the coordinator's questions with their times, the plan approvals, the findings of human MR
 // reviews and the recorded linked bugs, and below each week, on a click, its Tasks with their
-// timestamps; then the coverage and the scan's omissions. It reuses the Stats page's table, section
-// and format helpers (reports.js).
+// timestamps; then the chosen workspace's budget calibration, the coverage and the scan's omissions.
+// It reuses the Stats page's table, section and format helpers (reports.js).
 // A classic script, loaded in order with defer, sharing the page's globals with the others. This
 // file has no import or export on purpose: the compiler keeps it a script, so its top-level names
 // stay the page's globals.
@@ -192,6 +192,45 @@ function glWeeks(data: GoalsPayload): HTMLElement {
   return section;
 }
 
+// The budget calibration's columns, as sf budget prints them, and its reasons in words.
+const GL_BUDGET_COLUMNS: readonly string[] = ['Points', 'Provider', 'Unit', 'Observed', 'Measured', 'Measured share', 'Partial', 'Without usable measurements', 'Median', 'Warning', 'Stop', 'Reason'];
+const GL_BUDGET_REASONS: Record<NonNullable<BudgetCalibrationRow['reason']>, string> = { insufficient_samples: 'Insufficient samples', unusable_median: 'Unusable median' };
+// A number in full (the fractions kept, as sf budget prints it); — for none.
+const glNumber = (value: number | null): string => (value === null ? '—' : String(value));
+
+// The chosen workspace's budget calibration: its window, sample minimum, rows and coverage; a prompt
+// for every workspace, and a wait while the payload shown is of another choice.
+function glBudget(data: GoalsPayload): HTMLElement {
+  const section = stSection('Budget calibration');
+  const report = data.budget_calibration;
+  if (gl.workspace === null) {
+    section.append(el('p', 'muted fs13', 'Select a workspace to see budget calibration.'));
+    return section;
+  }
+  if (report === null || data.workspace !== gl.workspace || report.workspace !== gl.workspace) {
+    section.append(el('p', 'muted fs13', `Loading the budget calibration of ${gl.workspace}…`));
+    return section;
+  }
+  section.append(el('p', 'muted fs13', `Landing window (UTC): ${report.window_start} to ${report.window_end}. Minimum measured runs: ${report.minimum_samples}. Typical cost is the median of the measured runs of the same story-point size and provider (Claude in the SDK's API-equivalent USD, Codex in input plus output tokens); the proposed warning is 2× the median and the stop 3×. Proposed only: nothing is enforced.`));
+  section.append(stTable(GL_BUDGET_COLUMNS, report.rows.map((row) => [
+    String(row.points), row.provider === 'claude' ? 'Claude' : 'Codex', row.unit === 'usd' ? 'USD' : 'tokens', String(row.observed), String(row.measured), glNumber(row.measured_share),
+    String(row.partial), String(row.without_usable_measurements), glNumber(row.median), glNumber(row.proposed_warning), glNumber(row.proposed_stop),
+    row.reason === null ? '—' : GL_BUDGET_REASONS[row.reason],
+  ])));
+  const { coverage } = report;
+  section.append(el('p', 'muted fs13', [
+    counted(coverage.unpointed_runs, 'run without points', 'runs without points'),
+    counted(coverage.undated_landings, 'merged run without a landing time', 'merged runs without a landing time'),
+    counted(coverage.truncated, 'older job left out (scan limit)', 'older jobs left out (scan limit)'),
+    counted(coverage.unreadable, 'file could not be read', 'files could not be read'),
+    counted(coverage.events_skipped, 'event log too large to read', 'event logs too large to read'),
+  ].join(' · ')));
+  section.append(el('p', coverage.scan_incomplete ? 'err-text fs13' : 'muted fs13', coverage.scan_incomplete
+    ? 'Scan incomplete: the thresholds come from the runs that could be read.'
+    : 'Scan complete.'));
+  return section;
+}
+
 // The coverage and the scan's omissions.
 function glCoverage(data: GoalsPayload): HTMLElement[] {
   const coverage = stSection('Coverage');
@@ -265,7 +304,7 @@ function renderGoals(): void {
     } else {
       body.append(glWeeks(data));
     }
-    body.append(...glCoverage(data));
+    body.append(glBudget(data), ...glCoverage(data));
   }
   // The focus stays on the control it was on; the scroll where it was.
   const active = document.activeElement;

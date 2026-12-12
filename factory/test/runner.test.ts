@@ -4,18 +4,28 @@
 // fake Claude Code, plus the lock and the request queue on their own. Each turn a runner starts
 // leaves one Implementer record (src/implementer-results.ts), the Report and the decision rows name
 // the last one, a park holds the record's reset, and a turn whose runner never settled it is
-// recorded interrupted once.
+// recorded interrupted once. The workflow checkpoint (src/workflow-checkpoint.ts) is the runner's
+// alone: two allocations in one resume commit one, another runner or a process without the lock
+// changes no byte, and the classic routing neither makes nor reads one.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, stat, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { FactoryError } from '../src/errors.js';
 import { ACTIVE_RECEIPT, type ImplementerResult, parseImplementerResult } from '../src/implementer-results.js';
 import { JobStore } from '../src/jobs.js';
 import { liveOwner, tryLock, withLock } from '../src/pid-lock.js';
-import { enqueue, hasRequests, runJob, type RunnerRequest, Runners, takeRequest } from '../src/runner.js';
-import { call, fakeLog, newEnv, newRepo, putTask, runCli, script, serve, stop, temp, turnsStarted, waitFor, jobPrompt } from './support/harness.js';
+import { Redactor } from '../src/redact.js';
+import { enqueue, hasRequests, lockPath, runJob, type RunnerRequest, Runners, takeRequest } from '../src/runner.js';
+import { buildWorkflow } from '../src/workflow.js';
+import { WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
+import { CHECKPOINT_FILE, type WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
+import { SNAPSHOT_FILE, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
+import {
+  call, codexLog, codexScript, fakeCodex, fakeLog, newEnv, newRepo, putTask, runCli, script, serve, stop, temp, turnsStarted, waitFor, jobPrompt,
+} from './support/harness.js';
 
 function alive(pid: number): boolean {
   try {
@@ -466,4 +476,105 @@ test('a request no runner takes fails after three launches instead of launching 
   assert.equal(await hasRequests(jobs.dir('app', 'L-1')), false);
   await assert.rejects(enqueue(jobs.dir('app', 'GONE-1'), { kind: 'review' }), { code: 'job_not_found' });
   assert.equal(await exists(jobs.dir('app', 'GONE-1')), false);
+});
+
+// A job folder with a frozen two-step workflow.
+async function workflowJob(name: string): Promise<string> {
+  const dir = join(temp, name);
+  const template = {
+    schema_version: 1, id: 'mini', limits: { iterations: null, cost_usd: null, codex_tokens: null },
+    bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: { think: { executor: 'claude', handler: 'think' } } },
+    flow: { id: 'root', kind: 'sequential', children: [{ id: 'a', executor: 'claude', action: 'think' }, { id: 'b', executor: 'claude', action: 'think' }] },
+  };
+  const workflow = buildWorkflow('mini', JSON.stringify(template)).workflow;
+  const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: 'mini', workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: {} };
+  await writeWorkflowSnapshot(dir, Buffer.from(JSON.stringify({ digest: workflowSnapshotDigest(payload), payload })));
+  return dir;
+}
+
+const isCode = (code: string) => (error: unknown): boolean => error instanceof FactoryError && error.code === code;
+
+test('the checkpoint is the runner\'s: two allocations of one position in one resume commit one; a second runner, no lock and a live foreign owner change no byte', async () => {
+  const dir = await workflowJob('checkpoint-race');
+  const scrub = new Redactor({ cwd: dir, env: {}, secrets: [] });
+  const job = { workspace: 'app', ticket: 'C-1', created_at: '2026-12-12T09:00:00.000Z' };
+  const [one, two] = [new WorkflowCheckpointStore(dir, job, scrub), new WorkflowCheckpointStore(dir, job, scrub)];
+  const path = join(dir, CHECKPOINT_FILE);
+  const position = { stepId: 'a', attempt: null, iterations: 0, edgeUses: {} };
+  let settled: PromiseSettledResult<unknown>[] = [];
+  let winner = '';
+  let second: unknown;
+  const work = {
+    idle: true,
+    apply: async (): Promise<unknown> => ({}),
+    async resume(): Promise<void> {
+      await one.initialize(position, { facts: {}, results: {}, usage: { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } }, now: 0, edgeCapSettings: {} });
+      settled = await Promise.allSettled([one.beginAttempt(position, '2026-12-12T10:00:00.000Z', ['claude']), two.beginAttempt(position, '2026-12-12T10:00:00.000Z', ['claude'])]);
+      winner = await readFile(path, 'utf8');
+      second = await runJob(dir, work).then(() => 'ran', (error: unknown) => (error as FactoryError).code);
+    },
+    async stop(): Promise<void> {},
+  };
+  await runJob(dir, work, { pollMs: 10 });
+  const won = settled.filter((item): item is PromiseFulfilledResult<unknown> => item.status === 'fulfilled');
+  const lost = settled.filter((item): item is PromiseRejectedResult => item.status === 'rejected');
+  assert.equal(won.length, 1);
+  assert.equal(lost.length, 1);
+  assert.ok(isCode('checkpoint_conflict')(lost[0]!.reason));
+  assert.equal(lost[0]!.reason.message, 'The checkpoint has changed.');
+  const committed = JSON.parse(winner) as WorkflowCheckpointV1;
+  const attempt = committed.position.attempt!;
+  assert.equal(Object.keys(committed.attempts).length, 1);
+  assert.deepEqual(committed, won[0]!.value);
+  assert.equal(second, 'runner_running');
+  assert.equal(await readFile(path, 'utf8'), winner);
+
+  // No runner holds the lock now, then a live process that is not this one does.
+  const lockRequired = (error: unknown): boolean => isCode('checkpoint_lock_required')(error) && (error as Error).message === 'The runner lock is required.';
+  await assert.rejects(one.interruptAttempt(attempt, {}), lockRequired);
+  const foreign = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)']);
+  try {
+    await writeFile(lockPath(dir), `${foreign.pid}\n`);
+    assert.equal(await liveOwner(lockPath(dir)), foreign.pid);
+    await assert.rejects(one.interruptAttempt(attempt, {}), lockRequired);
+    await assert.rejects(two.recordSession(attempt, { provider: 'claude', sourceStepId: 'a', reference: 's' }), lockRequired);
+  } finally {
+    foreign.kill('SIGKILL');
+  }
+  assert.equal(await readFile(path, 'utf8'), winner);
+});
+
+test('the classic routing: Start makes no checkpoint; sf run picks up the review of a killed runner with malformed checkpoint bytes left as they are', async () => {
+  const env = await newEnv('runner-classic-checkpoint', { SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
+  const repo = await newRepo(env, 'runner-classic-checkpoint-repo', false);
+  await putTask(env, repo, 'K-1', 'Classic');
+  const mr = [
+    'feat(K-1): Classic', '',
+    '## What', 'x', '## Why', 'The ticket asks for it.', '## How', 'x', '## Why the change', 'x', '## Special things to note', '- None.',
+    '## Change outline', 'x', '## Testing', 'x', '## Screenshots', 'N/A', '## Checklist', '- [x] Branch name', '',
+  ].join('\n');
+  await script(env, [{ write: { 'a.txt': '1\n' } }, { write: { '.software-factory/K-1.mr.md': mr }, text: 'prepared' }]);
+  await codexScript(env, [{ delayMs: 30_000 }, { output: { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] } }]);
+  const jobs = new JobStore(env.state);
+  const dir = jobs.dir('app', 'K-1');
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'K-1' });
+    await until('the gate to run', async () => exists(join(env.home, 'fake-codex.log')));
+  } finally {
+    await stop(served);
+  }
+  assert.equal(await exists(join(dir, SNAPSHOT_FILE)), true);
+  assert.equal(await exists(join(dir, CHECKPOINT_FILE)), false);
+  const runner = Number((await readFile(lockPath(dir), 'utf8')).trim().split(' ')[0]);
+  process.kill(runner, 'SIGKILL');
+  await until('the runner to end', async () => !alive(runner));
+  assert.equal((await jobs.read('app', 'K-1'))!.state, 'awaiting_review');
+  const malformed = Buffer.from('{"schema_version": 1, "not": "a checkpoint"');
+  await writeFile(join(dir, CHECKPOINT_FILE), malformed, { mode: 0o600 });
+  const run = await runCli(env, ['run', 'app', 'K-1']);
+  assert.equal(run.code, 0, run.stderr);
+  assert.equal((await jobs.read('app', 'K-1'))!.state, 'ready_for_human_review');
+  assert.equal((await codexLog(env)).length, 2);
+  assert.deepEqual(await readFile(join(dir, CHECKPOINT_FILE)), malformed);
 });

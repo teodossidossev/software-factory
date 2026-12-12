@@ -1,0 +1,465 @@
+// The job's frozen workflow read back and its checkpoint (src/workflow-snapshot.ts's
+// readWorkflowSnapshot, src/workflow-checkpoint.ts): both round trips, absence, symbolic and hard
+// links, malformed and unsupported files, the digest and the run they are bound to, the exact
+// diagnostics, the redaction of what is kept, the file's mode, a failed replacement and a stale
+// completion, each refusal leaving the file's bytes as they were.
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { chmod, link, mkdir, mkdtemp, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, test } from 'node:test';
+import { FactoryError } from '../src/errors.js';
+import { type HeldLock, tryLock } from '../src/pid-lock.js';
+import { Redactor } from '../src/redact.js';
+import type { ResultFinding, Scrub } from '../src/review-results.js';
+import { lockPath } from '../src/runner.js';
+import { buildWorkflow, type EffectiveWorkflow, validateEffectiveWorkflow, WorkflowError } from '../src/workflow.js';
+import { checkpointRedactor, WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
+import { CHECKPOINT_FILE, effectKey, type EffectIntent } from '../src/workflow-checkpoint-schema.js';
+import { evaluateSequential, type WorkflowContext, type WorkflowPosition } from '../src/workflow-evaluator.js';
+import { readWorkflowSnapshot, SNAPSHOT_FILE, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
+
+const root = await mkdtemp(join(tmpdir(), 'sf-checkpoint-'));
+after(() => rm(root, { recursive: true, force: true }));
+
+const BINDINGS = {
+  executors: { claude: { kind: 'agent', handler: 'claude' }, human: { kind: 'human', handler: 'human' }, command: { kind: 'command', handler: 'command' } },
+  actions: { think: { executor: 'claude', handler: 'think' }, ask: { executor: 'human', handler: 'ask' }, run: { executor: 'command', handler: 'tests' } },
+  commands: { tests: { setting: 'test_command' } },
+};
+
+function mini(): EffectiveWorkflow {
+  const template = {
+    schema_version: 1, id: 'mini', bindings: BINDINGS, limits: { iterations: null, cost_usd: null, codex_tokens: null },
+    flow: { id: 'root', kind: 'sequential', children: [{ id: 'a', executor: 'claude', action: 'think' }, { id: 'b', executor: 'command', action: 'run', command: 'tests', lock: null, ports: [] }] },
+  };
+  return buildWorkflow('mini', JSON.stringify(template)).workflow;
+}
+
+const PRINT = createHash('sha256').update('npm test').digest('hex');
+const payloadOf = (workflow: EffectiveWorkflow): WorkflowSnapshotV1 => ({ schema_version: 1, template_id: workflow.id, workflow, required_check_ids: ['b'], floor_gaps: [], command_fingerprints: { tests: PRINT } });
+const snapshotBytes = (payload: unknown, digest = workflowSnapshotDigest(payload as WorkflowSnapshotV1)): Buffer => Buffer.from(`${JSON.stringify({ digest, payload }, null, 2)}\n`);
+
+let jobs = 0;
+// A fresh job folder with the mini workflow's snapshot.
+async function jobDir(payload: WorkflowSnapshotV1 = payloadOf(mini())): Promise<string> {
+  jobs += 1;
+  const dir = join(root, `job-${jobs}`);
+  await writeWorkflowSnapshot(dir, snapshotBytes(payload));
+  return dir;
+}
+
+const JOB = { workspace: 'app', ticket: 'T-1', created_at: '2026-12-12T09:00:00.000Z' };
+const plain = new Redactor({ cwd: '/work/app', env: {}, secrets: [] });
+const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
+const context = (extra: Partial<WorkflowContext> = {}): WorkflowContext => ({ facts: {}, results: {}, usage, now: 0, edgeCapSettings: {}, ...extra });
+const at = (stepId: string, attempt: string | null = null, extra: Partial<WorkflowPosition> = {}): WorkflowPosition => ({ stepId, attempt, iterations: 0, edgeUses: {}, ...extra });
+const STARTED = '2026-12-12T10:00:00.000Z';
+
+// Runs work as the job's runner: this process holds runner.pid.
+async function asRunner<T>(dir: string, work: () => Promise<T>): Promise<T> {
+  const taken = await tryLock(lockPath(dir));
+  assert.ok('held' in taken);
+  const held: HeldLock = taken.held;
+  try {
+    return await work();
+  } finally {
+    await held.release();
+  }
+}
+
+// Asserts the refusal's exact code and message.
+async function refuses(promise: Promise<unknown>, code: string, message: string): Promise<void> {
+  await assert.rejects(promise, (error: unknown) => error instanceof FactoryError && error.code === code && error.message === message);
+}
+
+const MESSAGES = {
+  malformed: 'Workflow state is malformed.', linked: 'Workflow state is linked.', unsupported: 'Workflow state version is unsupported.',
+  mismatch: 'Workflow state does not match.', unreadable: 'Workflow state could not be read.',
+} as const;
+
+test('the snapshot round trip: the written payload reads back verified; no file reads as undefined; the workflow validates on its own', async () => {
+  const workflow = mini();
+  const dir = await jobDir();
+  assert.deepEqual(await readWorkflowSnapshot(dir), payloadOf(workflow));
+  assert.equal(await readWorkflowSnapshot(join(root, 'no-job')), undefined);
+  await mkdir(join(root, 'empty-job'));
+  assert.equal(await readWorkflowSnapshot(join(root, 'empty-job')), undefined);
+  assert.deepEqual(validateEffectiveWorkflow(JSON.parse(JSON.stringify(workflow))), workflow);
+  assert.throws(() => validateEffectiveWorkflow({ ...workflow, transitions: [{ id: 'x', from: { node: 'nope', status: 'pass' }, to: 'a' }] }), WorkflowError);
+  assert.throws(() => validateEffectiveWorkflow({ ...workflow, extra: true }), (error: unknown) => error instanceof WorkflowError && error.diagnostics.every((diagnostic) => diagnostic.file === 'workflow'));
+});
+
+test('the snapshot refused: links, a FIFO, malformed and unsupported payloads, a digest that does not match, bad floor references and fingerprints; exact diagnostics', async () => {
+  const payload = payloadOf(mini());
+  const cases: Array<[string, (dir: string) => Promise<void>, keyof typeof MESSAGES]> = [
+    ['symbolic link', async (dir) => {
+      await rename(join(dir, SNAPSHOT_FILE), join(dir, 'real.json'));
+      await symlink('real.json', join(dir, SNAPSHOT_FILE));
+    }, 'linked'],
+    ['hard link', (dir) => link(join(dir, SNAPSHOT_FILE), join(dir, 'other.json')), 'linked'],
+    ['FIFO', async (dir) => {
+      await rm(join(dir, SNAPSHOT_FILE));
+      execFileSync('mkfifo', [join(dir, SNAPSHOT_FILE)]);
+    }, 'unreadable'],
+    ['not JSON', (dir) => writeFile(join(dir, SNAPSHOT_FILE), '{"digest": '), 'malformed'],
+    ['not UTF-8', (dir) => writeFile(join(dir, SNAPSHOT_FILE), Buffer.from([0x7b, 0xff, 0x7d])), 'malformed'],
+    ['an extra top-level key', (dir) => writeFile(join(dir, SNAPSHOT_FILE), JSON.stringify({ digest: workflowSnapshotDigest(payload), payload, more: 1 })), 'malformed'],
+    ['version 2', (dir) => writeFile(join(dir, SNAPSHOT_FILE), snapshotBytes({ ...payload, schema_version: 2 })), 'unsupported'],
+    ['no version', (dir) => writeFile(join(dir, SNAPSHOT_FILE), snapshotBytes({ ...payload, schema_version: undefined })), 'malformed'],
+    ['a tampered payload', (dir) => writeFile(join(dir, SNAPSHOT_FILE), snapshotBytes({ ...payload, floor_gaps: ['review'] }, workflowSnapshotDigest(payload))), 'mismatch'],
+    ['an uppercase digest', (dir) => writeFile(join(dir, SNAPSHOT_FILE), snapshotBytes(payload, workflowSnapshotDigest(payload).toUpperCase())), 'malformed'],
+    ['an extra payload key', (dir) => writeFile(join(dir, SNAPSHOT_FILE), snapshotBytes({ ...payload, notes: 'x' })), 'malformed'],
+    ['an invalid workflow', (dir) => writeFile(join(dir, SNAPSHOT_FILE), snapshotBytes({ ...payload, workflow: { ...payload.workflow, flow: { id: 'root', kind: 'sequential', children: [] } } })), 'malformed'],
+    ['another template ID', (dir) => writeFile(join(dir, SNAPSHOT_FILE), snapshotBytes({ ...payload, template_id: 'classic' })), 'malformed'],
+    ['a required check of no step', (dir) => writeFile(join(dir, SNAPSHOT_FILE), snapshotBytes({ ...payload, required_check_ids: ['ghost'] })), 'malformed'],
+    ['an empty any_of', (dir) => writeFile(join(dir, SNAPSHOT_FILE), snapshotBytes({ ...payload, required_check_ids: [{ any_of: [] }] })), 'malformed'],
+    ['an unknown floor gap', (dir) => writeFile(join(dir, SNAPSHOT_FILE), snapshotBytes({ ...payload, floor_gaps: ['tests'] })), 'malformed'],
+    ['an uppercase fingerprint', (dir) => writeFile(join(dir, SNAPSHOT_FILE), snapshotBytes({ ...payload, command_fingerprints: { tests: PRINT.toUpperCase() } })), 'malformed'],
+    ['a fingerprint value that is not a digest', (dir) => writeFile(join(dir, SNAPSHOT_FILE), snapshotBytes({ ...payload, command_fingerprints: { tests: 7 } })), 'malformed'],
+    // A binding the workflow does not fingerprint, or one it does left out: the bindings do not match.
+    ['a fingerprint of no command binding', (dir) => writeFile(join(dir, SNAPSHOT_FILE), snapshotBytes({ ...payload, command_fingerprints: { tests: PRINT, e2e: null } })), 'mismatch'],
+    ['a used registry command without its fingerprint', (dir) => writeFile(join(dir, SNAPSHOT_FILE), snapshotBytes({ ...payload, command_fingerprints: {} })), 'mismatch'],
+  ];
+  for (const [label, damage, problem] of cases) {
+    const dir = await jobDir();
+    await damage(dir);
+    await refuses(readWorkflowSnapshot(dir), `snapshot_${problem}`, MESSAGES[problem]).catch((error: unknown) => assert.fail(`${label}: ${String(error)}`));
+  }
+  // A null fingerprint and a group of reviewers are valid.
+  const valid = await jobDir({ ...payload, required_check_ids: ['b', { any_of: ['a'] }], command_fingerprints: { tests: null } });
+  assert.deepEqual((await readWorkflowSnapshot(valid))?.command_fingerprints, { tests: null });
+  // The job folder itself as a symbolic link.
+  const real = await jobDir();
+  await symlink(real, join(root, 'linked-job'));
+  await refuses(readWorkflowSnapshot(join(root, 'linked-job')), 'snapshot_linked', MESSAGES.linked);
+});
+
+test('the checkpoint round trip: initialize, begin, complete; load returns what each change committed, at mode 0600; absent reads as undefined', async () => {
+  const dir = await jobDir();
+  const store = new WorkflowCheckpointStore(dir, JOB, plain);
+  assert.equal(await store.load(), undefined);
+  await asRunner(dir, async () => {
+    const first = await store.initialize(at('a', null, { iterations: 2, edgeUses: { 0: 1 } }), context({ facts: { go: true }, edgeCapSettings: { SF_MAX_ITERATIONS: 5 } }));
+    assert.deepEqual(await store.load(), first);
+    assert.deepEqual([first.schema_version, first.workspace, first.ticket, first.created_at, first.position, first.counters, first.usage], [1, 'app', 'T-1', JOB.created_at, { stepId: 'a', attempt: null }, { iterations: 2, edgeUses: { 0: 1 } }, usage]);
+    assert.equal(first.snapshot_digest, workflowSnapshotDigest(payloadOf(mini())));
+    assert.deepEqual(first.context, { facts: { go: true }, edgeCapSettings: { SF_MAX_ITERATIONS: 5 } });
+    const begun = await store.beginAttempt(at('a', null, { iterations: 2, edgeUses: { 0: 1 } }), STARTED, ['claude']);
+    const attempt = begun.position.attempt!;
+    assert.match(attempt, /^20261212T100000000Z-[0-9a-f]{8}$/);
+    assert.deepEqual(begun.attempts[attempt], { stepId: 'a', startedAt: STARTED, usageKeys: ['claude'], disposition: 'active', artifacts: [] });
+    const done = await store.completeAttempt({ stepId: 'a', attempt, status: 'pass', findings: [] }, { claude: 0.25 }, { facts: { more: false }, artifacts: ['evidence/a/log.txt'] });
+    assert.deepEqual(await store.load(), done);
+    assert.deepEqual(done.usage, { claude_usd: { total: 0.25, complete: true }, codex_tokens: { total: 0, complete: true } });
+    assert.deepEqual(done.context.facts, { go: true, more: false });
+    assert.deepEqual(done.attempts[attempt]?.artifacts, ['evidence/a/log.txt']);
+    assert.equal((await stat(join(dir, CHECKPOINT_FILE))).mode & 0o777, 0o600);
+    assert.deepEqual(JSON.parse(await readFile(join(dir, CHECKPOINT_FILE), 'utf8')), done);
+    // A second initialize is refused: the checkpoint exists.
+    await refuses(store.initialize(at('a'), context()), 'checkpoint_conflict', 'The checkpoint has changed.');
+  });
+  // No snapshot: nothing to initialize against.
+  const bare = join(root, 'bare-job');
+  await mkdir(bare);
+  await asRunner(bare, () => refuses(new WorkflowCheckpointStore(bare, JOB, plain).initialize(at('a'), context()), 'snapshot_mismatch', MESSAGES.mismatch));
+  assert.equal(await new WorkflowCheckpointStore(bare, JOB, plain).load(), undefined);
+});
+
+// A job folder with a checkpoint at an active attempt of a, and its bytes.
+async function begun(): Promise<{ dir: string; store: WorkflowCheckpointStore; attempt: string; bytes: Buffer }> {
+  const dir = await jobDir();
+  const store = new WorkflowCheckpointStore(dir, JOB, plain);
+  const attempt = await asRunner(dir, async () => {
+    await store.initialize(at('a'), context());
+    return (await store.beginAttempt(at('a'), STARTED, ['claude'])).position.attempt!;
+  });
+  return { dir, store, attempt, bytes: await readFile(join(dir, CHECKPOINT_FILE)) };
+}
+
+test('timestamps are UTC: a start or reset time without a zone, with another offset or not ISO is malformed, written or read; the bytes stay', async () => {
+  const dir = await jobDir();
+  const store = new WorkflowCheckpointStore(dir, JOB, plain);
+  await asRunner(dir, async () => {
+    await store.initialize(at('a'), context());
+    const initial = await readFile(join(dir, CHECKPOINT_FILE));
+    for (const startedAt of ['2026-12-12T10:00:00', '2026-12-12T12:00:00+02:00', 'December 12, 2026 10:00 UTC', '2026-12-12']) {
+      await refuses(store.beginAttempt(at('a'), startedAt, ['claude']), 'checkpoint_malformed', MESSAGES.malformed).catch((error: unknown) => assert.fail(`${startedAt}: ${String(error)}`));
+    }
+    assert.deepEqual(await readFile(join(dir, CHECKPOINT_FILE)), initial);
+    const attempt = (await store.beginAttempt(at('a'), STARTED, ['claude'])).position.attempt!;
+    const active = await readFile(join(dir, CHECKPOINT_FILE));
+    for (const resetsAt of ['2026-12-12T13:00:00', '2026-12-12T15:00:00+02:00']) {
+      const providerLimit = { provider: 'claude' as const, resets_at: resetsAt, policy: 'auto' as const };
+      await refuses(store.completeAttempt({ stepId: 'a', attempt, status: 'fail', findings: [] }, { claude: 1 }, { providerLimit }), 'checkpoint_malformed', MESSAGES.malformed);
+    }
+    assert.deepEqual(await readFile(join(dir, CHECKPOINT_FILE)), active);
+    // A UTC reset time with or without milliseconds is kept.
+    const done = await store.completeAttempt({ stepId: 'a', attempt, status: 'fail', findings: [] }, { claude: 1 }, { providerLimit: { provider: 'claude', resets_at: '2026-12-12T13:00:00Z', policy: 'auto' } });
+    assert.equal(done.context.providerLimit?.resets_at, '2026-12-12T13:00:00Z');
+  });
+  // A file whose start time has no zone reads as malformed.
+  const { dir: other, store: otherStore, bytes } = await begun();
+  const local = Buffer.from(bytes.toString('utf8').replace(`"startedAt": "${STARTED}"`, '"startedAt": "2026-12-12T10:00:00.000"'));
+  assert.notDeepEqual(local, bytes);
+  await writeFile(join(other, CHECKPOINT_FILE), local);
+  await refuses(otherStore.load(), 'checkpoint_malformed', MESSAGES.malformed);
+});
+
+test('the checkpoint refused: links, malformed and unsupported files, another snapshot, job or workflow, no snapshot; exact diagnostics; the bytes stay', async () => {
+  const cases: Array<[string, (dir: string, text: string) => Promise<void>, keyof typeof MESSAGES]> = [
+    ['symbolic link', async (dir) => {
+      await rename(join(dir, CHECKPOINT_FILE), join(dir, 'real.json'));
+      await symlink('real.json', join(dir, CHECKPOINT_FILE));
+    }, 'linked'],
+    ['hard link', (dir) => link(join(dir, CHECKPOINT_FILE), join(dir, 'other.json')), 'linked'],
+    ['a directory', async (dir) => {
+      await rm(join(dir, CHECKPOINT_FILE));
+      await mkdir(join(dir, CHECKPOINT_FILE));
+    }, 'unreadable'],
+    ['not JSON', (dir) => writeFile(join(dir, CHECKPOINT_FILE), 'garbage'), 'malformed'],
+    ['version 2', (dir, text) => writeFile(join(dir, CHECKPOINT_FILE), JSON.stringify({ ...JSON.parse(text), schema_version: 2 })), 'unsupported'],
+    ['an extra field', (dir, text) => writeFile(join(dir, CHECKPOINT_FILE), JSON.stringify({ ...JSON.parse(text), prompt: 'x' })), 'malformed'],
+    ['an absolute artifact', (dir, text) => {
+      const value = JSON.parse(text);
+      const attempt = value.position.attempt as string;
+      value.attempts[attempt].artifacts = ['/etc/passwd'];
+      return writeFile(join(dir, CHECKPOINT_FILE), JSON.stringify(value));
+    }, 'malformed'],
+    ['a cursor attempt that does not exist', (dir, text) => writeFile(join(dir, CHECKPOINT_FILE), JSON.stringify({ ...JSON.parse(text), attempts: {} })), 'malformed'],
+    ['another snapshot', (dir, text) => writeFile(join(dir, CHECKPOINT_FILE), JSON.stringify({ ...JSON.parse(text), snapshot_digest: '0'.repeat(64) })), 'mismatch'],
+    ['another ticket', (dir, text) => writeFile(join(dir, CHECKPOINT_FILE), JSON.stringify({ ...JSON.parse(text), ticket: 'T-2' })), 'mismatch'],
+    ['another workspace', (dir, text) => writeFile(join(dir, CHECKPOINT_FILE), JSON.stringify({ ...JSON.parse(text), workspace: 'web' })), 'mismatch'],
+    ['another run of the ticket', (dir, text) => writeFile(join(dir, CHECKPOINT_FILE), JSON.stringify({ ...JSON.parse(text), created_at: '2026-12-11T09:00:00.000Z' })), 'mismatch'],
+    ['a step the workflow lacks', (dir, text) => {
+      const value = JSON.parse(text);
+      value.position.stepId = 'ghost';
+      value.attempts[value.position.attempt].stepId = 'ghost';
+      return writeFile(join(dir, CHECKPOINT_FILE), JSON.stringify(value));
+    }, 'mismatch'],
+    ['no snapshot', (dir) => rm(join(dir, SNAPSHOT_FILE)), 'mismatch'],
+  ];
+  for (const [label, damage, problem] of cases) {
+    const { dir, store, attempt, bytes } = await begun();
+    await damage(dir, bytes.toString('utf8'));
+    const before = await readFile(join(dir, CHECKPOINT_FILE)).catch(() => undefined);
+    const code = `checkpoint_${problem}`;
+    await refuses(store.load(), code, MESSAGES[problem]).catch((error: unknown) => assert.fail(`${label}: ${String(error)}`));
+    await asRunner(dir, () => refuses(store.interruptAttempt(attempt, {}), code, MESSAGES[problem])).catch((error: unknown) => assert.fail(`${label}: ${String(error)}`));
+    assert.deepEqual(await readFile(join(dir, CHECKPOINT_FILE)).catch(() => undefined), before, label);
+  }
+});
+
+test('what is kept is scrubbed: secrets in findings\' text and source redacted, quoted prose kept, unsafe paths withheld with their lines, unsafe artifacts refused', async () => {
+  const state = join(root, 'state');
+  await mkdir(state, { recursive: true });
+  const token = createHash('sha256').update('dashboard').digest('hex');
+  await writeFile(join(state, 'dashboard-token'), `${token}\n`, { mode: 0o600 });
+  const worktree = join(root, 'worktrees', 'app', 'T-1');
+  const scrub = await checkpointRedactor({ worktree, stateDir: state });
+  const dir = await jobDir();
+  const store = new WorkflowCheckpointStore(dir, JOB, scrub);
+  const findings: ResultFinding[] = [
+    { severity: 'major', path: 'src/a.ts', line: 3, text: `The log prints "${token}" in plain text.`, source: 'claude' },
+    { severity: 'nit', path: '/etc/passwd', line: 7, text: 'It says: "keep `x` as it is".', source: 'claude' },
+    { severity: 'nit', path: '../outside.ts', line: 1, text: 'Climbs out.', source: 'codex' },
+    { severity: 'advice', path: 'src/b.ts', line: 4, text: 'From a source.', source: `reviewer ${token}` },
+  ];
+  await asRunner(dir, async () => {
+    await store.initialize(at('a'), context());
+    const attempt = (await store.beginAttempt(at('a'), STARTED, ['claude'])).position.attempt!;
+    const position = at('a', attempt);
+    const bytes = await readFile(join(dir, CHECKPOINT_FILE));
+    for (const artifact of ['/abs/log.txt', '../log.txt', 'a/../../b', '', 'a//b', '~/x', 'a\\b']) {
+      await refuses(store.completeAttempt({ stepId: 'a', attempt, status: 'findings', findings }, { claude: 1 }, { artifacts: [artifact] }), 'checkpoint_malformed', MESSAGES.malformed);
+    }
+    assert.deepEqual(await readFile(join(dir, CHECKPOINT_FILE)), bytes);
+    const done = await store.completeAttempt({ stepId: 'a', attempt, status: 'findings', findings }, { claude: 1 }, { artifacts: ['evidence/a/with space.txt'] });
+    const kept = done.results.a!.findings;
+    assert.deepEqual(kept, [
+      { severity: 'major', path: 'src/a.ts', line: 3, text: 'The log prints "[redacted]" in plain text.', source: 'claude' },
+      { severity: 'nit', path: null, line: null, text: 'It says: "keep `x` as it is".', source: 'claude' },
+      { severity: 'nit', path: null, line: null, text: 'Climbs out.', source: 'codex' },
+      { severity: 'advice', path: 'src/b.ts', line: 4, text: 'From a source.', source: 'reviewer [redacted]' },
+    ]);
+    const decision = evaluateSequential(mini(), position, { stepId: 'a', attempt, status: 'findings', findings }, context());
+    const staged = await store.stageDecision('d1', decision);
+    assert.deepEqual(staged.decisions.pending?.decision.findings, kept);
+    assert.equal((await readFile(join(dir, CHECKPOINT_FILE), 'utf8')).includes(token), false);
+  });
+});
+
+test('a write by another process between the read and the replacement: checkpoint_conflict, and that writer\'s bytes stay', async () => {
+  const { dir, attempt } = await begun();
+  const path = join(dir, CHECKPOINT_FILE);
+  let foreign = '';
+  // The scrub runs inside the change, after its first read: there the other writer replaces the file.
+  let wrote = false;
+  const racing: Scrub = {
+    freeText: (text) => {
+      if (!wrote) {
+        wrote = true;
+        foreign = `${readFileSync(path, 'utf8').trimEnd()}\n\n`;
+        writeFileSync(path, foreign);
+      }
+      return text;
+    },
+  };
+  const store = new WorkflowCheckpointStore(dir, JOB, racing);
+  await asRunner(dir, () => refuses(store.completeAttempt({ stepId: 'a', attempt, status: 'findings', findings: [{ severity: 'nit', path: null, line: null, text: 'x', source: 'claude' }] }, {}), 'checkpoint_conflict', 'The checkpoint has changed.'));
+  assert.ok(wrote);
+  assert.equal(await readFile(path, 'utf8'), foreign);
+});
+
+test('a failed replacement leaves the bytes and reports its own reason; a stale or repeated completion is checkpoint_conflict', async () => {
+  const { dir, store, attempt, bytes } = await begun();
+  // The runner holds the lock; then the folder turns read-only and the replacement fails.
+  await asRunner(dir, async () => {
+    await chmod(dir, 0o500);
+    try {
+      await assert.rejects(store.completeAttempt({ stepId: 'a', attempt, status: 'pass', findings: [] }, { claude: 1 }), { code: 'EACCES' });
+    } finally {
+      await chmod(dir, 0o700);
+    }
+    assert.deepEqual(await readFile(join(dir, CHECKPOINT_FILE)), bytes);
+    const done = await store.completeAttempt({ stepId: 'a', attempt, status: 'pass', findings: [] }, { claude: 1 });
+    const after = await readFile(join(dir, CHECKPOINT_FILE));
+    // The same completion again, one of another step and one of an attempt that is not the cursor's.
+    await refuses(store.completeAttempt({ stepId: 'a', attempt, status: 'pass', findings: [] }, { claude: 1 }), 'checkpoint_conflict', 'The checkpoint has changed.');
+    await refuses(store.completeAttempt({ stepId: 'b', attempt, status: 'pass', findings: [] }, {}), 'checkpoint_conflict', 'The checkpoint has changed.');
+    await refuses(store.interruptAttempt(attempt, {}), 'checkpoint_conflict', 'The checkpoint has changed.');
+    await refuses(store.beginAttempt(at('a', attempt), STARTED, ['claude']), 'checkpoint_conflict', 'The checkpoint has changed.');
+    assert.deepEqual(await readFile(join(dir, CHECKPOINT_FILE)), after);
+    assert.equal(done.usage.claude_usd.total, 1);
+  });
+  // An attempt interrupted, then replaced: the old attempt's completion is stale.
+  const second = await begun();
+  await asRunner(second.dir, async () => {
+    await second.store.interruptAttempt(second.attempt, { claude: 0.5 });
+    const replaced = await second.store.beginAttempt(at('a', second.attempt), STARTED, ['claude']);
+    const bytes2 = await readFile(join(second.dir, CHECKPOINT_FILE));
+    await refuses(second.store.completeAttempt({ stepId: 'a', attempt: second.attempt, status: 'pass', findings: [] }, { claude: 1 }), 'checkpoint_conflict', 'The checkpoint has changed.');
+    assert.deepEqual(await readFile(join(second.dir, CHECKPOINT_FILE)), bytes2);
+    assert.notEqual(replaced.position.attempt, second.attempt);
+    assert.equal(replaced.attempts[second.attempt]?.disposition, 'interrupted');
+  });
+});
+
+test('effects: a key not derived from the intent is malformed, a receipt of another intent conflicts, the same intent again is inert, a recorded receipt takes no proof', async () => {
+  const { dir, store, attempt } = await begun();
+  await asRunner(dir, async () => {
+    const intent: EffectIntent = {
+      key: '', stepId: 'a', attempt, targetRef: 'refs/heads/T-1', inputCommit: 'c'.repeat(40), inputDigest: 'd'.repeat(64), kind: 'commit', remoteBinding: null,
+    };
+    intent.key = effectKey(intent);
+    await refuses(store.recordEffectIntent({ ...intent, key: 'e'.repeat(64) }), 'checkpoint_malformed', MESSAGES.malformed);
+    await refuses(store.recordEffectIntent({ ...intent, kind: 'push', key: effectKey({ ...intent, kind: 'push' }) }), 'checkpoint_malformed', MESSAGES.malformed);
+    const recorded = await store.recordEffectIntent(intent);
+    assert.deepEqual(recorded.effects[intent.key], [{ intent }]);
+    assert.deepEqual(await store.recordEffectIntent(intent), recorded);
+    await refuses(store.recordEffectReceipt({ ...intent, inputDigest: 'f'.repeat(64), commit: 'a'.repeat(40) }), 'checkpoint_conflict', 'The checkpoint has changed.');
+    const receipt = { ...intent, commit: 'a'.repeat(40) };
+    const kept = await store.recordEffectReceipt(receipt);
+    assert.deepEqual(kept.effects[intent.key], [{ intent, receipt }]);
+    await refuses(store.recordEffectProof(intent.key, attempt, { kind: 'absent' }), 'checkpoint_conflict', 'The checkpoint has changed.');
+    // A second intent of the same effect by a later attempt, once it has a receipt, conflicts.
+    await store.completeAttempt({ stepId: 'a', attempt, status: 'pass', findings: [] }, {});
+    await refuses(store.recordEffectIntent({ ...intent, attempt: '20261212T100000000Z-00000000' }), 'checkpoint_conflict', 'The checkpoint has changed.');
+  });
+});
+
+// A begun attempt at a that intended a commit, its effect left in this state.
+async function withEffect(settle: 'none' | 'receipt' | 'present' | 'conflicting' | 'unavailable' | 'absent'): Promise<Awaited<ReturnType<typeof begun>> & { intent: EffectIntent }> {
+  const begin = await begun();
+  const { dir, store, attempt } = begin;
+  const fields = { stepId: 'a', targetRef: 'refs/heads/T-1', inputCommit: 'c'.repeat(40), inputDigest: 'd'.repeat(64), kind: 'commit' as const, remoteBinding: null };
+  const intent: EffectIntent = { ...fields, key: effectKey(fields), attempt };
+  await asRunner(dir, async () => {
+    await store.recordEffectIntent(intent);
+    if (settle === 'receipt') {
+      await store.recordEffectReceipt({ ...intent, commit: 'a'.repeat(40) });
+    } else if (settle === 'present') {
+      await store.recordEffectProof(intent.key, attempt, { kind: 'present', receipt: { ...intent, commit: 'a'.repeat(40) } });
+    } else if (settle !== 'none') {
+      await store.recordEffectProof(intent.key, attempt, { kind: settle });
+    }
+  });
+  return { ...begin, intent };
+}
+
+test('an attempt is interrupted only once each effect it intended is proven absent, and completed only once each has a receipt or is proven absent; a file that breaks that is malformed', async () => {
+  const end = {
+    interrupted: (store: WorkflowCheckpointStore, attempt: string) => store.interruptAttempt(attempt, { claude: 1 }),
+    completed: (store: WorkflowCheckpointStore, attempt: string) => store.completeAttempt({ stepId: 'a', attempt, status: 'pass', findings: [] }, { claude: 1 }),
+  };
+  const allowed = { interrupted: ['absent'], completed: ['receipt', 'present', 'absent'] };
+  for (const disposition of ['interrupted', 'completed'] as const) {
+    for (const settle of ['none', 'receipt', 'present', 'conflicting', 'unavailable', 'absent'] as const) {
+      const label = `${disposition} with ${settle}`;
+      const { dir, store, attempt } = await withEffect(settle);
+      await asRunner(dir, async () => {
+        const bytes = await readFile(join(dir, CHECKPOINT_FILE));
+        const byHand = bytes.toString('utf8').replace('"disposition": "active"', `"disposition": "${disposition}"`);
+        if (allowed[disposition].includes(settle)) {
+          // The same state with the attempt ended by hand reads back; then the store ends it.
+          await writeFile(join(dir, CHECKPOINT_FILE), byHand);
+          assert.equal((await store.load())?.attempts[attempt]?.disposition, disposition, label);
+          await writeFile(join(dir, CHECKPOINT_FILE), bytes);
+          assert.equal((await end[disposition](store, attempt)).attempts[attempt]?.disposition, disposition, label);
+          return;
+        }
+        await refuses(end[disposition](store, attempt), 'checkpoint_conflict', 'The checkpoint has changed.');
+        assert.deepEqual(await readFile(join(dir, CHECKPOINT_FILE)), bytes, label);
+        // The same state with the attempt ended by hand reads as malformed.
+        await writeFile(join(dir, CHECKPOINT_FILE), byHand);
+        await refuses(store.load(), 'checkpoint_malformed', MESSAGES.malformed);
+      }).catch((error: unknown) => assert.fail(`${label}: ${String(error)}`));
+    }
+  }
+});
+
+test('a recorded absence is final: no receipt and no other proof after it, active or interrupted; a file with a receipt beside it is malformed', async () => {
+  for (const disposition of ['active', 'interrupted'] as const) {
+    const { dir, store, attempt, intent } = await withEffect('absent');
+    await asRunner(dir, async () => {
+      if (disposition === 'interrupted') {
+        await store.interruptAttempt(attempt, { claude: 1 });
+      }
+      const bytes = await readFile(join(dir, CHECKPOINT_FILE));
+      const receipt = { ...intent, commit: 'a'.repeat(40) };
+      await refuses(store.recordEffectReceipt(receipt), 'checkpoint_conflict', 'The checkpoint has changed.');
+      for (const proof of [{ kind: 'present', receipt }, { kind: 'conflicting' }, { kind: 'unavailable' }] as const) {
+        await refuses(store.recordEffectProof(intent.key, attempt, proof), 'checkpoint_conflict', 'The checkpoint has changed.');
+      }
+      assert.deepEqual(await readFile(join(dir, CHECKPOINT_FILE)), bytes, disposition);
+      // The same absence again is inert.
+      assert.deepEqual((await store.recordEffectProof(intent.key, attempt, { kind: 'absent' })).effects[intent.key], [{ intent, proof: { kind: 'absent' } }]);
+      const edited = JSON.parse(bytes.toString('utf8')) as { effects: Record<string, Array<Record<string, unknown>>> };
+      edited.effects[intent.key]![0]!.receipt = receipt;
+      await writeFile(join(dir, CHECKPOINT_FILE), JSON.stringify(edited));
+      await refuses(store.load(), 'checkpoint_malformed', MESSAGES.malformed);
+    }).catch((error: unknown) => assert.fail(`${disposition}: ${String(error)}`));
+  }
+});
+
+test('a conflicting or unavailable stop takes no late receipt, only an explicit present proof; a file with a receipt beside it is malformed', async () => {
+  for (const settle of ['conflicting', 'unavailable'] as const) {
+    const { dir, store, attempt, intent } = await withEffect(settle);
+    await asRunner(dir, async () => {
+      const bytes = await readFile(join(dir, CHECKPOINT_FILE));
+      const receipt = { ...intent, commit: 'a'.repeat(40) };
+      await refuses(store.recordEffectReceipt(receipt), 'checkpoint_conflict', 'The checkpoint has changed.');
+      assert.deepEqual(await readFile(join(dir, CHECKPOINT_FILE)), bytes, settle);
+      const edited = JSON.parse(bytes.toString('utf8')) as { effects: Record<string, Array<Record<string, unknown>>> };
+      edited.effects[intent.key]![0]!.receipt = receipt;
+      await writeFile(join(dir, CHECKPOINT_FILE), JSON.stringify(edited));
+      await refuses(store.load(), 'checkpoint_malformed', MESSAGES.malformed);
+      await writeFile(join(dir, CHECKPOINT_FILE), bytes);
+      const resolved = await store.recordEffectProof(intent.key, attempt, { kind: 'present', receipt });
+      assert.deepEqual(resolved.effects[intent.key], [{ intent, receipt, proof: { kind: 'present', receipt } }], settle);
+    }).catch((error: unknown) => assert.fail(`${settle}: ${String(error)}`));
+  }
+});

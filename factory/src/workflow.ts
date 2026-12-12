@@ -347,15 +347,30 @@ function checkEffective(root: Json, provenance: WeakMap<object, Provenance>, pat
     const patched = patches.map((source) => origins.find((origin) => origin.source === source)).find((origin) => origin !== undefined);
     return diagnostic(patched ?? origins[0]!, problem.message);
   }));
-  const parsed = templateSchema.safeParse(root);
+  return checkTemplate(root, cite);
+}
+
+// A value checked as an effective workflow: the template schema, then the references and the
+// graph, and a literal model only on an agent step; cite turns the problems into the error thrown.
+function checkTemplate(value: unknown, cite: (problems: Problem[]) => WorkflowError): Template {
+  const parsed = templateSchema.safeParse(value);
   if (!parsed.success) {
-    throw cite(issueProblems(parsed.error.issues, root, []));
+    throw cite(issueProblems(parsed.error.issues, value, []));
   }
   const problems = [...checkWorkflow(parsed.data), ...agentModels(parsed.data)];
   if (problems.length > 0) {
     throw cite(problems);
   }
   return parsed.data;
+}
+
+// An effective workflow read back as a value (a job's frozen snapshot): the loader's checks of
+// each layer (the template schema, then the references and the graph, and a literal model only on
+// an agent step) without reading the workspace's settings, an overlay or a template file. A
+// WorkflowError carries the diagnostics, each at the field's path in the value (file: workflow),
+// never a supplied value.
+export function validateEffectiveWorkflow(value: unknown): EffectiveWorkflow {
+  return checkTemplate(value, (problems) => new WorkflowError(problems.map((problem) => ({ file: 'workflow', path: fieldPath(problem.path), message: problem.message }))));
 }
 
 // The overlay merged into root (the template's adopted copy), in place: its bindings, its step

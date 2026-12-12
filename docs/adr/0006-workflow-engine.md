@@ -50,7 +50,12 @@ and bounded overrides: model, effort and executor per step ID, optional steps on
 **Quality floor.** The tests, the e2e specs, at least one review and the evidence check cannot be
 removed by a workspace file or a Task. A required check is met by a pass, by a reused pass only on
 the same tree and the same command, or by the user's explicit, recorded Accept over a failure. A
-workspace without an e2e command has no e2e step.
+workspace without an e2e command has no e2e step. A workspace without a test command leaves the
+required tests check unavailable, never met (SF-371). An e2e run passes with its exclusions counted
+and kept (SF-362). The user's Accept qualifies only over a proved failure: over a run that could not
+happen, the check stays unavailable and earns credit only from a new run, and so does a timeout that
+the e2e runner's `classicEnd` (`e2e-command.ts`) reclassified as unavailable (decided 2026-12-12 at
+11:00, confirmed at 16:25).
 
 **Snapshot and restart.** Start freezes the effective workflow (template, workspace file, Task)
 with its schema version and digest in the job folder; later edits do not touch a running job, and

@@ -10,6 +10,10 @@
 // before its end applies. A conflict or any other failure to build the merge runs on the worktree.
 // A run whose tree (the commit_tree, or the merge's) an earlier run of the job passed on with exactly
 // the same command runs nothing: its record and its tests_reused event say which run it took over.
+// The run's unified result carries its command's proof: the tree the command saw (on the worktree
+// captured under the Git lock before the command's clock starts, or at a reuse's lookup; on the
+// merge its tree), and a reuse's original pass when its result proves it (reusedSource); its id
+// goes back onto the record (attachCommandResult) before the tests event.
 import { DEFAULT_TEST_TIMEOUT_MS } from '../config.js';
 import { targetBranch } from '../continues.js';
 import type { DecisionNote } from '../decision-records.js';
@@ -23,7 +27,8 @@ import { pathDenials } from '../sandbox-denials.js';
 import { durationText, failureText, inlineCommand, type MergedInto, reusableRun, type ReusedRun, runTestCommand, TEST_FIX_ROUNDS, testsFixContent, TESTS_FAILED, type TestsMergeOutcome, type TestsRecord, type TestsResult, TESTS_UNAVAILABLE } from '../test-command.js';
 import { type TestLane, takeTestLane } from '../test-lane.js';
 import { OutputTail } from '../result-evidence.js';
-import { type CommandRun, recordCommandRun } from './test-result-hooks.js';
+import { attachCommandResult, type CommandRun, recordCommandRun, worktreeProofTree } from './test-result-hooks.js';
+import { reusedSource } from './workflow-command-adapters.js';
 import type { JobStorePort, LivePort, LockPort, RunnerPort, SettingsPort, StopPort } from './ports.js';
 import { TESTS_RUNNER, testsEvent } from './events.js';
 import type { FixOptions, RunningReview } from './shared.js';
@@ -181,17 +186,28 @@ export class TestStep {
       } else {
         shadow.cwd = place.cwd;
         tree = await this.#tree(job, place, signal);
+        // On the merge the proof's tree is the merge's, known before its worktree goes.
+        if (place.merge !== undefined && tree !== undefined) {
+          shadow.proof = { tree };
+        }
         // Only a run whose own tree is known looks for an earlier pass to take over.
-        const reused = tree === undefined || signal.aborted ? undefined : await reusableRun((n) => this.#store.jobs.readTests(job.workspace, job.ticket, n), job.iteration, tree, command);
+        const selected: { hit?: { iteration: number; record: TestsRecord } } = {};
+        const reused = tree === undefined || signal.aborted ? undefined : await reusableRun((n) => this.#store.jobs.readTests(job.workspace, job.ticket, n), job.iteration, tree, command, (iteration, record) => (selected.hit = { iteration, record }));
         if (signal.aborted) {
           result = { aborted: true };
         } else if (reused !== undefined) {
-          // No sandbox, no lane, no run: a pass as the earlier run's, said so.
+          // No sandbox, no lane, no run: a pass as the earlier run's, said so, its proof's tree
+          // captured at the lookup on the worktree, its source the original pass when proved.
+          const proofTree = place.merge !== undefined ? tree : await worktreeProofTree(locks, job, tree);
+          const source = selected.hit === undefined ? undefined : await reusedSource(this.#store.jobs, job, 'tests', selected.hit, proofTree, command);
+          shadow.proof = { ...(proofTree !== undefined ? { tree: proofTree } : {}), ...(source !== undefined ? { source } : {}) };
           result = reusedResult(command, reused);
           reached = true;
         } else {
           const denials = await pathDenials({ session: 'job', workspace: job.workspace, checkout: workspace.workCheckout, worktree: place.cwd, stateDir: settings.config.stateDir, worktreeRoot: settings.config.worktreeRoot });
-          result = await this.#inLane(job, command, run, denials.sandbox.denyRead, place.cwd, signal, shadow);
+          // On the worktree the proof's tree is captured in the lane, before the command's clock.
+          const capture = place.merge === undefined ? () => worktreeProofTree(locks, job, tree) : undefined;
+          result = await this.#inLane(job, command, run, denials.sandbox.denyRead, place.cwd, signal, shadow, capture);
           reached = true;
         }
       }
@@ -314,8 +330,9 @@ export class TestStep {
   // taken lets the run go on without it (tests_lane_skipped); a failed tests_waiting append rejects.
   // From the grant on (at once without the lane): the tests_started event, then the command in cwd
   // (the merge's worktree or the job's), whose record and SF_TEST_TIMEOUT_MS start at the grant,
-  // its output also kept in shadow.output, and the lane let go however the run ends.
-  async #inLane(job: Job, command: string, run: string, hidden: readonly string[], cwd: string, signal: AbortSignal, shadow: CommandRun): Promise<TestsResult> {
+  // its output also kept in shadow.output, and the lane let go however the run ends. capture (a run
+  // on the worktree): the proof's tree, taken once the lane is held, before the grant's clock.
+  async #inLane(job: Job, command: string, run: string, hidden: readonly string[], cwd: string, signal: AbortSignal, shadow: CommandRun, capture?: () => Promise<string | undefined>): Promise<TestsResult> {
     const { config } = this.#ports.settings;
     const { workspace: name, ticket, iteration } = job;
     let lane: TestLane | undefined;
@@ -347,8 +364,12 @@ export class TestStep {
         await this.#store.jobs.appendEvent(name, ticket, { ts: now(), iteration, type: 'tests_lane_skipped', run, reason: error instanceof Error ? error.message : String(error) });
       }
     }
-    const granted = Date.now();
     try {
+      if (capture !== undefined) {
+        const tree = await capture();
+        shadow.proof = tree === undefined ? {} : { tree };
+      }
+      const granted = Date.now();
       await this.#store.jobs.appendEvent(name, ticket, { ts: new Date(granted).toISOString(), iteration, type: 'tests_started', run, command });
       const output = new OutputTail();
       shadow.output = output;
@@ -363,7 +384,9 @@ export class TestStep {
   // turn starts on that worktree). Otherwise, for the job's step, the record and the tests event are
   // written; a pass goes on through the caller's passed; one that could not run stops the job
   // (tests_unavailable); a failure is a Tests Fix, or past TEST_FIX_ROUNDS a stop (tests_failed).
-  // The run's shadow result (shadow: where it ran, its output) goes between the record and the event.
+  // The run's shadow result (shadow: where it ran, its output, its proof) goes between the record and
+  // the event: published, then attached to the record by a second write (attachCommandResult); a
+  // result or an attachment that fails is logged, and the classic outcome goes on.
   async #tested(job: Job, running: RunningReview, run: string, result: TestsResult, context: TestsContext, shadow: CommandRun): Promise<void> {
     const { sessions, settings, fix } = this.#ports;
     const { workspace: name, ticket, iteration } = job;
@@ -385,7 +408,10 @@ export class TestStep {
     const back: Job = { ...current, mr_attempts: context.attempts };
     try {
       await this.#store.jobs.writeTests(name, ticket, iteration, record);
-      await recordCommandRun(this.#store.jobs, current, 'tests', shadow, record);
+      const published = await recordCommandRun(this.#store.jobs, current, 'tests', shadow, record);
+      if (published !== undefined) {
+        await attachCommandResult(this.#store.jobs, current, 'tests', shadow, record, published);
+      }
       const { reused, tree } = record;
       // A reuse is said as one: no run started, none ended.
       await this.#store.jobs.appendEvent(name, ticket, record.outcome === 'passed' && reused !== undefined && tree !== undefined

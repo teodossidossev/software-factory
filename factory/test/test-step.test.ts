@@ -1,9 +1,12 @@
 // The test step (src/execution/test-step.ts) on its own, with an in-memory job store and the
 // other ports faked: a run that stops after its tree is known, before any command (its sandbox
 // could not be built), is unavailable and its record still names the tree; on the worktree the
-// tree is the iteration's commit_tree only while the job's base_commit is the meta's. The rest of
+// tree is the iteration's commit_tree only while the job's base_commit is the meta's. Each such end
+// writes the record twice: the classic record, then, once its result is published, the record
+// with that result's id attached; a superseded run writes nothing. The rest of
 // the step, end to end through sf serve, is test/tests-flow.test.ts's.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -74,10 +77,23 @@ async function unbuildable(jobBase: string, metaBase: string, superseded = false
   }
 }
 
+// The two writes of a run's end: the classic record, then the same record with the published
+// result attached (its id, no tree: no command ran, so none was captured; no source: no reuse).
+function attached(written: TestsRecord[], results: ReviewResult[]): void {
+  assert.equal(written.length, 2);
+  const [classic, attachment] = written;
+  assert.equal(Object.hasOwn(classic!, 'workflow_result'), false);
+  assert.equal(results.length, 1);
+  assert.deepEqual(attachment, { ...classic, workflow_result: { attempt: results[0]!.attempt } });
+  assert.deepEqual(results[0]!.command_proof, {
+    command_sha256: createHash('sha256').update('exit 0', 'utf8').digest('hex'), started_at: classic!.started_at, ended_at: classic!.ended_at, outcome: 'unavailable',
+  });
+}
+
 test('a run whose sandbox cannot be built after its tree is known is unavailable, and its record names the tree: no tests_started, no run', async () => {
   const { error, written, events, reviews, results } = await unbuildable(BASE, BASE);
   assert.equal(error?.code, 'tests_unavailable');
-  assert.equal(written.length, 1);
+  attached(written, results);
   const [record] = written;
   assert.deepEqual([record!.outcome, record!.tree, record!.command, record!.exit_code, Object.hasOwn(record!, 'reused'), Object.hasOwn(record!, 'merged_into')], ['unavailable', TREE, 'exit 0', null, false, false]);
   assert.match(record!.reason!, /^the sandbox could not be built: The factory folder \S+ \(the state directory or SF_WORKTREE_ROOT\) does not exist and could not be made/u);
@@ -94,8 +110,8 @@ test('a run whose job was replaced by the time it ended (superseded) leaves no r
 });
 
 test('on the worktree of a job whose base_commit moved since the iteration (a move onto origin/<base>), the commit_tree is not its tree: the record names none', async () => {
-  const { error, written } = await unbuildable('c'.repeat(40), BASE);
+  const { error, written, results } = await unbuildable('c'.repeat(40), BASE);
   assert.equal(error?.code, 'tests_unavailable');
-  assert.equal(written.length, 1);
+  attached(written, results);
   assert.deepEqual([written[0]!.outcome, Object.hasOwn(written[0]!, 'tree')], ['unavailable', false]);
 });

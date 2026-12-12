@@ -4,6 +4,9 @@
 // e2e lock, src/e2e-lock.ts, held around the run only), registered as the job's running review, and
 // its end under the lock: a pass goes on through the caller's passed; a failure is an E2E Fix, past
 // E2E_FIX_ROUNDS a stop (e2e_failed); a run that could not happen stops the job (e2e_unavailable).
+// The run's unified result carries its command's proof, its tree captured under the Git lock once
+// the e2e lock is held, before the command's clock starts; its id goes back onto the record
+// (attachCommandResult) before the e2e event.
 import { join } from 'node:path';
 import { DEFAULT_E2E_TIMEOUT_MS } from '../config.js';
 import { E2E_FAILED, E2E_FIX_ROUNDS, E2E_UNAVAILABLE, e2eFixContent, type E2eRecord, type E2eResult, runE2eCommand } from '../e2e-command.js';
@@ -17,7 +20,7 @@ import { E2E_RUNNER, e2eEvent } from './events.js';
 import type { JobStorePort } from './ports.js';
 import type { RunningReview } from './shared.js';
 import { OutputTail } from '../result-evidence.js';
-import { type CommandRun, recordCommandRun } from './test-result-hooks.js';
+import { attachCommandResult, type CommandRun, recordCommandRun, worktreeProofTree } from './test-result-hooks.js';
 import type { TestsContext, TestStepPorts } from './test-step.js';
 
 // What E2eStep uses: the test step's ports.
@@ -132,8 +135,10 @@ export class E2eStep {
 
   // The run's inputs, then the run under the host-wide e2e lock, which is let go before this
   // returns, however the run ends (its command's output also to shadow's output, its runner's
-  // report to shadow's artifacts). A run that cannot happen is unavailable with its reason; the
-  // signal's abort, during the wait for the lock too, is aborted.
+  // report to shadow's artifacts, the worktree's tree to shadow's proof once the lock is held: the
+  // iteration's commit_tree, while the job's base_commit is the meta's, must agree with it). A run
+  // that cannot happen is unavailable with its reason; the signal's abort, during the wait for the
+  // lock too, is aborted.
   async #locked(job: Job, workspace: Workspace, settings: E2eRunSettings, signal: AbortSignal, run: string, shadow: CommandRun): Promise<E2eResult> {
     const { config } = this.#ports.settings;
     const { workspace: name, ticket, iteration } = job;
@@ -173,10 +178,14 @@ export class E2eStep {
     if (lock === undefined) {
       return { aborted: true };
     }
-    // SF_E2E_TIMEOUT_MS and the run's record start at the lock's grant, by the clock: the
-    // e2e_started event, the port probes, the setup and the sandbox's preparation count.
-    const granted = Date.now();
     try {
+      const classicTree = meta.base_commit !== undefined && meta.base_commit === job.base_commit ? meta.commit_tree : undefined;
+      const tree = await worktreeProofTree(this.#ports.locks, job, classicTree);
+      shadow.proof = tree === undefined ? {} : { tree };
+      // SF_E2E_TIMEOUT_MS and the run's record start once the lock is held and the tree captured,
+      // by the clock: the e2e_started event, the port probes, the setup and the sandbox's
+      // preparation count.
+      const granted = Date.now();
       const ports = [...settings.ports];
       await this.#store.jobs.appendEvent(name, ticket, { ts: now(), iteration, type: 'e2e_started', run, command: settings.command, ports });
       return await runE2eCommand({
@@ -206,8 +215,10 @@ export class E2eStep {
   // (e2e_failed: no turn starts on that worktree). Otherwise, for the job's step, the record and
   // the e2e event are written; a pass goes on through the caller's passed; one that could not run
   // stops the job (e2e_unavailable); a failure is an E2E Fix, or past E2E_FIX_ROUNDS a stop
-  // (e2e_failed). The run's shadow result (shadow: where it ran, its output) goes between the record
-  // and the event.
+  // (e2e_failed). The run's shadow result (shadow: where it ran, its output, its proof) goes between
+  // the record and the event: published, then attached to the record by a second write
+  // (attachCommandResult); a result or an attachment that fails is logged, and the classic outcome
+  // goes on.
   async #tested(job: Job, running: RunningReview, run: string, result: E2eResult, context: TestsContext, shadow: CommandRun): Promise<void> {
     const { sessions, settings, fix } = this.#ports;
     const { workspace: name, ticket, iteration } = job;
@@ -229,7 +240,10 @@ export class E2eStep {
     const back: Job = { ...current, mr_attempts: context.attempts };
     try {
       await this.#store.jobs.writeTests(name, ticket, iteration, record, 'e2e');
-      await recordCommandRun(this.#store.jobs, current, 'e2e', shadow, record);
+      const published = await recordCommandRun(this.#store.jobs, current, 'e2e', shadow, record);
+      if (published !== undefined) {
+        await attachCommandResult(this.#store.jobs, current, 'e2e', shadow, record, published);
+      }
       await this.#store.jobs.appendEvent(name, ticket, e2eEvent(iteration, run, record));
       if (record.outcome === 'passed') {
         await context.passed(current, sessions.live.get(key)?.workspace ?? (await settings.resolve(name)));

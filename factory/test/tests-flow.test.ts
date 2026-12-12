@@ -11,14 +11,23 @@
 // during the wait takes nothing; a flock that fails lets the run go on without the lane; off, the
 // run starts at once. With test_merged (SF-349-1), once origin's main moved after the job started,
 // the run is on the change merged into it in a temporary worktree, removed however the run ends; a
-// conflict, a workspace without the key or a target that did not move runs on the worktree. The
+// conflict, a workspace without the key or a target that did not move runs on the worktree. Each
+// run's result proves its command on the tree the command saw (captured before it ran, untracked
+// output left after it notwithstanding; the merge's on the merge), a reuse binds its original pass,
+// and the workflow readers (src/execution/workflow-command-adapters.ts) project each end: missing
+// tests, a failure, both Accepts, a changed tree or command; a cancelled run publishes nothing. The
 // rest of the real sandbox is test/test-command.test.ts's.
 import assert from 'node:assert/strict';
 import { type ChildProcess, execFileSync, spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { chmod, mkdir, readdir, readFile, readlink, writeFile } from 'node:fs/promises';
 import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
+import { checkCommandEvidence, readCommandCheck } from '../src/execution/workflow-command-adapters.js';
+import { type Job, JobStore } from '../src/jobs.js';
 import { saveRegistry } from '../src/registry.js';
+import { jobReviewResults } from '../src/review-result-store.js';
+import type { ReviewResult } from '../src/review-results.js';
 import { durationText } from '../src/test-command.js';
 import { CLAUDE_CLEAN, GATE_CLEAN, gateEnv } from './support/gate.js';
 import { BWRAP_CANNOT_START, bubblewrapStarts, bwrapLog, call, codexLog, codexScript, type Env, fakeBwrapBin, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, waitFor } from './support/harness.js';
@@ -47,6 +56,20 @@ const setCommand = (env: Env, repo: string, command: string | undefined): Promis
   saveRegistry({ workspaces: { app: { read_checkout: repo, ...(command !== undefined ? { test_command: command } : {}) } } }, env.config);
 
 const jobDir = (env: Env): string => join(env.state, 'jobs', 'app', 'T-1');
+
+// The job store and the job as stored now, for the workflow readers.
+async function stored(env: Env): Promise<{ jobs: JobStore; job: Job }> {
+  const jobs = new JobStore(env.state);
+  return { jobs, job: (await jobs.read('app', 'T-1'))! };
+}
+
+// The commit_tree of iteration n, and the job's tests results in the order they started.
+const commitTree = async (env: Env, n: number): Promise<string> => (await new JobStore(env.state).readMeta('app', 'T-1', n)).commit_tree!;
+const testsResults = async (env: Env): Promise<ReviewResult[]> => {
+  const { jobs, job } = await stored(env);
+  return (await jobReviewResults(jobs, job)).filter((result) => result.step === 'tests');
+};
+const sha = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex');
 const jobJson = async (env: Env): Promise<Record<string, any>> => JSON.parse(await readFile(join(jobDir(env), 'job.json'), 'utf8'));
 const testsRecord = async (env: Env, iteration: number): Promise<Record<string, any>> => JSON.parse(await readFile(join(jobDir(env), `tests-${iteration}.json`), 'utf8'));
 const taskText = (repo: string): Promise<string> => readFile(join(repo, '.software-factory', 'T-1.md'), 'utf8');
@@ -100,6 +123,19 @@ test('a passing run reaches ready_for_human_review with ### Checks in the MR tex
     const ready = await waitFor(served, 'T-1', 'ready_for_human_review', 1);
     const record = await testsRecord(env, 1);
     assert.deepEqual([record.command, record.outcome, record.exit_code, record.timed_out], ['exit 0', 'passed', 0, false]);
+    // Its result proves the exact command on the iteration's tree, captured before the run; the
+    // record names that result; the check of the completion is a fresh pass.
+    const { jobs, job } = await stored(env);
+    const tree = await commitTree(env, 1);
+    const [result] = await testsResults(env);
+    assert.deepEqual(record.workflow_result, { attempt: result!.attempt, tree });
+    assert.deepEqual(result!.command_proof, { command_sha256: sha('exit 0'), started_at: record.started_at, ended_at: record.ended_at, outcome: 'passed', tree });
+    const current = { step: 'tests', iteration: 1, attempt: result!.attempt };
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', tree, 'exit 0', 'completion', result!.attempt), {
+      result: { stepId: 'tests', attempt: result!.attempt, status: 'pass', findings: [] }, disposition: 'fresh_pass', reason: null, floorEligible: true, attempt: current, evidenceAttempt: current,
+    });
+    // The command printed nothing: no evidence to cite.
+    assert.deepEqual(await checkCommandEvidence(jobs, job, [await readCommandCheck(jobs, job, 'tests', tree, 'exit 0', 'completion', result!.attempt)]), { status: 'needs_human', reason: 'no_readable_evidence' });
     // The command ran through bwrap (the fake, first on PATH) with the sandbox's arguments.
     const runs = await bwrapLog(env);
     assert.equal(runs.length, 1, JSON.stringify(runs));
@@ -150,12 +186,33 @@ test('a failure writes a Tests Fix and the next iteration runs; the third failur
       assert.ok(prompt.split('\n').includes(FACTORY_SUITE_LINE), prompt);
       assert.ok(!prompt.includes(OWN_SUITE_LINE), prompt);
     }
+    // The third run's completion is a failure with its result's reason, not floor-eligible.
+    const command = 'echo "not ok 1"; exit 1';
+    const tree = await commitTree(env, 3);
+    const failedRecord = await testsRecord(env, 3);
+    const attempt = failedRecord.workflow_result.attempt as string;
+    const current = { step: 'tests', iteration: 3, attempt };
+    const before = await stored(env);
+    assert.deepEqual(await readCommandCheck(before.jobs, before.job, 'tests', tree, command, 'completion', attempt), {
+      result: { stepId: 'tests', attempt, status: 'fail', findings: [] }, disposition: 'failed', reason: 'exit 1', floorEligible: false, attempt: current,
+    });
+    const sidecar = await readFile(join(jobDir(env), `tests-3.result-${attempt}.json`), 'utf8');
 
     const accepted = await runCli(env, ['accept', 'app', 'T-1']);
     assert.equal(accepted.code, 0, accepted.stdout + accepted.stderr);
     await waitFor(served, 'T-1', 'ready_for_human_review', 3);
     const record = await testsRecord(env, 3);
     assert.deepEqual([record.outcome, record.accepted_from, record.exit_code], ['accepted_failing', 'failed', 1]);
+    // The Accept keeps the attachment and leaves the result as it was; bypassed, the check is an
+    // accepted failure that cites the failed attempt and its log.
+    assert.deepEqual(record.workflow_result, failedRecord.workflow_result);
+    assert.equal(await readFile(join(jobDir(env), `tests-3.result-${attempt}.json`), 'utf8'), sidecar);
+    const after = await stored(env);
+    const check = await readCommandCheck(after.jobs, after.job, 'tests', tree, command, 'bypass');
+    assert.deepEqual(check, {
+      result: { stepId: 'tests', attempt, status: 'pass', findings: [] }, disposition: 'accepted_failure', reason: 'accepted_failure', floorEligible: true, attempt: current, evidenceAttempt: current,
+    });
+    assert.deepEqual(await checkCommandEvidence(after.jobs, after.job, [check]), { status: 'pass', attempt: current, path: `evidence/tests/${attempt}/output.log` });
     assert.ok((await readFile(join(jobDir(env), 'mr.md'), 'utf8')).includes('### Checks\n- `echo "not ok 1"; exit 1`: failed (exit 1).\n'));
     // The accepted iteration ran no test again.
     assert.equal((await events(env)).filter((event) => event.type === 'tests_started').length, 3);
@@ -192,6 +249,56 @@ test('exit 127 stops the job as tests_unavailable; Retry runs the command again'
   }
 });
 
+test('Accept over tests_unavailable prepares the MR, but for the workflow the check stays unavailable: a new run, not the Accept, earns credit', async () => {
+  const { env } = await testsEnv('tests-accept-unavailable', 'exit 127', { SF_REVIEW: 'on' });
+  await script(env, [{ write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { '.software-factory/T-1.mr.md': mrText() }, text: 'prepared' }]);
+  await reviewScript(env, [{ output: { verdict: 'clean', summary: 'Right.', items: [], accepted_sensitive: [] } }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    assert.equal((await waitFor(served, 'T-1', 'needs_human', 1)).error.code, 'tests_unavailable');
+    const attempt = (await testsRecord(env, 1)).workflow_result.attempt as string;
+    const accepted = await runCli(env, ['accept', 'app', 'T-1']);
+    assert.equal(accepted.code, 0, accepted.stdout + accepted.stderr);
+    await waitFor(served, 'T-1', 'ready_for_human_review', 1);
+    assert.deepEqual([(await testsRecord(env, 1)).outcome, (await testsRecord(env, 1)).accepted_from], ['accepted_failing', 'unavailable']);
+    const { jobs, job } = await stored(env);
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', await commitTree(env, 1), 'exit 127', 'bypass'), {
+      result: { stepId: 'tests', attempt, status: 'needs_human', findings: [] }, disposition: 'accepted_unavailable', reason: 'the command was not found (exit 127)', floorEligible: false,
+      attempt: { step: 'tests', iteration: 1, attempt },
+    });
+  } finally {
+    await stop(served);
+  }
+});
+
+test('the proof\'s tree is the worktree\'s before the command ran: a run that leaves untracked output still proves the iteration\'s commit_tree, and its log is the evidence', async () => {
+  const command = 'echo ran; echo out > untracked-output.txt';
+  const { env } = await testsEnv('tests-untracked', command);
+  await script(env, [{ write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { '.software-factory/T-1.mr.md': mrText() }, text: 'prepared' }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'awaiting_review', 1);
+    const worktree: string = (await jobJson(env)).worktree;
+    await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' });
+    await until(async () => (await testsRecord(env, 1).catch(() => undefined))?.workflow_result !== undefined, 'the attached tests record');
+    assert.equal(await readFile(join(worktree, 'untracked-output.txt'), 'utf8'), 'out\n');
+    const record = await testsRecord(env, 1);
+    const tree = await commitTree(env, 1);
+    const [result] = await testsResults(env);
+    assert.deepEqual([record.outcome, record.tree, record.workflow_result.tree, result!.command_proof?.tree], ['passed', tree, tree, tree]);
+    const { jobs, job } = await stored(env);
+    const check = await readCommandCheck(jobs, job, 'tests', tree, command, 'completion', result!.attempt);
+    assert.equal(check.disposition, 'fresh_pass');
+    const evidence = await checkCommandEvidence(jobs, job, [check]);
+    assert.deepEqual(evidence, { status: 'pass', attempt: { step: 'tests', iteration: 1, attempt: result!.attempt }, path: `evidence/tests/${result!.attempt}/output.log` });
+    assert.equal(await readFile(join(jobDir(env), evidence.status === 'pass' ? evidence.path : ''), 'utf8'), 'ran\n');
+  } finally {
+    await stop(served);
+  }
+});
+
 test('a check answers while a slow run is under way, and Abort during the run leaves no process and no record', async () => {
   const sleep = slowSleep();
   const { env } = await testsEnv('tests-abort', sleep.join(' '));
@@ -211,6 +318,7 @@ test('a check answers while a slow run is under way, and Abort during the run le
     assert.equal((await jobJson(env)).state, 'aborted');
     assert.equal((await events(env)).some((event) => event.type === 'tests'), false);
     await assert.rejects(readFile(join(jobDir(env), 'tests-1.json')), { code: 'ENOENT' });
+    assert.deepEqual(await testsResults(env), []);
   } finally {
     await stop(served);
   }
@@ -278,6 +386,11 @@ test('a workspace without test_command prepares the MR as before: no run, no rec
     assert.equal(await readFile(join(jobDir(env), 'mr.md'), 'utf8'), mrText());
     assert.deepEqual((await readdir(jobDir(env))).filter((name) => name.startsWith('tests-')), []);
     assert.equal((await events(env)).some((event) => event.type === 'tests' || event.type === 'tests_started'), false);
+    // For the workflow the required tests check stays unavailable: no result, never met.
+    const { jobs, job } = await stored(env);
+    const unavailable = { result: null, disposition: 'unavailable', reason: 'test_command_missing', floorEligible: false };
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', await commitTree(env, 1), undefined, 'bypass'), unavailable);
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', await commitTree(env, 1), undefined, 'completion'), unavailable);
     // Without a test command the Implementer keeps today's tests line (SF-345).
     const [first] = await prompts(env);
     assert.ok(first!.split('\n').includes(OWN_SUITE_LINE), first);
@@ -430,6 +543,9 @@ test('LANE-2: Abort while the job waits for the test lane: aborted, no tests_sta
     assert.deepEqual(await ofType(env, 'tests_started'), []);
     assert.deepEqual(await ofType(env, 'tests'), []);
     await assert.rejects(readFile(join(jobDir(env), 'tests-1.json')), { code: 'ENOENT' });
+    // Nothing published either: no tests result, no evidence folder.
+    assert.deepEqual(await testsResults(env), []);
+    await assert.rejects(readdir(join(jobDir(env), 'evidence', 'tests')), { code: 'ENOENT' });
     assert.equal(laneHeld(laneFile(env)), true);
     assert.equal(await readFile(laneFile(env), 'utf8'), 'coordinator script\n');
     assert.equal(held.child.exitCode, null);
@@ -542,6 +658,13 @@ test('MERGED-1: with test_merged and a moved target, the run is on the change me
     const record = await testsRecord(env, 1);
     assert.equal(record.outcome, 'passed', JSON.stringify(record));
     assert.deepEqual(record.merged_into, { ref: 'origin/main', commit: target, base });
+    // The proof's tree is the merge's, carried from before its worktree went.
+    const [result] = await testsResults(env);
+    assert.match(record.tree, /^[0-9a-f]{40}$/u);
+    assert.notEqual(record.tree, await commitTree(env, 1));
+    assert.deepEqual([record.workflow_result, result!.command_proof?.tree], [{ attempt: result!.attempt, tree: record.tree }, record.tree]);
+    const { jobs, job } = await stored(env);
+    assert.equal((await readCommandCheck(jobs, job, 'tests', record.tree, record.command, 'completion', result!.attempt)).disposition, 'fresh_pass');
     const all = await events(env);
     const merges = all.filter((event) => event.type === 'tests_merge');
     assert.equal(merges.length, 1, JSON.stringify(merges));
@@ -799,6 +922,38 @@ test('REUSE-1: a second MR preparation of the same tree with the same command ru
     assert.deepEqual((await ofType(env, 'tests')).map((event) => event.iteration), [1]);
     const text = await readFile(join(jobDir(env), 'mr.md'), 'utf8');
     assert.ok(text.includes(`### Checks\n- \`exit 0\`: passed in ${durationText(first.duration_ms)} in an earlier run on the same tree; not run again.\n`), text);
+    // The reuse's result binds the original pass by its own result; its check is a reused pass that
+    // cites that attempt, and only on the same tree with the same command.
+    const original = first.workflow_result.attempt as string;
+    assert.deepEqual(second.workflow_result, { attempt: second.workflow_result.attempt, tree: first.tree, source: { iteration: 1, attempt: original } });
+    const { jobs, job } = await stored(env);
+    const check = await readCommandCheck(jobs, job, 'tests', first.tree, 'exit 0', 'completion', second.workflow_result.attempt);
+    assert.deepEqual([check.disposition, check.result?.status, check.attempt, check.evidenceAttempt], ['reused_pass', 'pass', { step: 'tests', iteration: 2, attempt: second.workflow_result.attempt }, { step: 'tests', iteration: 1, attempt: original }]);
+    assert.equal((await readCommandCheck(jobs, job, 'tests', 'f'.repeat(40), 'exit 0', 'completion', second.workflow_result.attempt)).reason, 'proof_gap');
+    assert.equal((await readCommandCheck(jobs, job, 'tests', first.tree, 'exit  0', 'completion', second.workflow_result.attempt)).reason, 'proof_gap');
+  } finally {
+    await stop(served);
+  }
+});
+
+test('REUSE-4: a selected record whose reuse metadata is null keeps the classic cached pass: tests-2.json reuses iteration 1, no second run, the MR prepared; its proof binds no source, so its check is a proof gap', async () => {
+  const { env } = await testsEnv('tests-reuse-null', 'exit 0');
+  await script(env, SAME_TREE_TWICE);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'awaiting_review', 1);
+    await prepareTwice(env, served, async () => {
+      const first = await testsRecord(env, 1);
+      await writeFile(join(jobDir(env), 'tests-1.json'), `${JSON.stringify({ ...first, reused: null }, null, 2)}\n`);
+    });
+    assert.equal((await bwrapLog(env)).length, 1);
+    const [first, second] = [await testsRecord(env, 1), await testsRecord(env, 2)];
+    assert.deepEqual([second.outcome, second.tree, second.reused], ['passed', first.tree, { iteration: 1, started_at: first.started_at, duration_ms: first.duration_ms }]);
+    assert.deepEqual((await ofType(env, 'tests_reused')).map((event) => event.iteration), [2]);
+    assert.deepEqual(second.workflow_result, { attempt: second.workflow_result.attempt, tree: first.tree });
+    const { jobs, job } = await stored(env);
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', first.tree, 'exit 0', 'completion', second.workflow_result.attempt), { result: null, disposition: 'needs_human', reason: 'proof_gap', floorEligible: false });
   } finally {
     await stop(served);
   }
@@ -817,6 +972,11 @@ test('REUSE-2: with the workspace\'s test_command changed between the two prepar
     assert.deepEqual([second.outcome, second.command, second.tree, Object.hasOwn(second, 'reused')], ['passed', 'exit  0', first.tree, false]);
     assert.deepEqual(await ofType(env, 'tests_reused'), []);
     assert.equal((await ofType(env, 'tests_started')).length, 2);
+    // A fresh run, no source; its proof holds the new command only.
+    assert.deepEqual(second.workflow_result, { attempt: second.workflow_result.attempt, tree: first.tree });
+    const { jobs, job } = await stored(env);
+    assert.equal((await readCommandCheck(jobs, job, 'tests', first.tree, 'exit  0', 'completion', second.workflow_result.attempt)).disposition, 'fresh_pass');
+    assert.equal((await readCommandCheck(jobs, job, 'tests', first.tree, 'exit 0', 'completion', second.workflow_result.attempt)).reason, 'proof_gap');
   } finally {
     await stop(served);
   }

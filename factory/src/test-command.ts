@@ -93,6 +93,17 @@ export interface TestsRecord {
   // (reusableRun): that run's iteration, start and duration. The record's own times are the
   // lookup's, its duration 0 and its output empty.
   reused?: ReusedRun;
+  // The unified result published for this record (src/review-result-store.ts): its attempt id,
+  // and the proof's tree and source as that result holds them (src/review-results.ts
+  // CommandProof). Written after the result, beside the classic fields; kept by an Accept.
+  workflow_result?: { attempt: string; tree?: string; source?: CommandSource };
+}
+
+// The original pass a reused record stands for, as its unified result names it: the iteration it
+// ran on and the attempt id of its result.
+export interface CommandSource {
+  iteration: number;
+  attempt: string;
 }
 
 // The run a reused record stands for: the iteration it ran on, when it started and how long it took.
@@ -676,7 +687,8 @@ const isReusedRun = (value: unknown): value is ReusedRun => {
 // undefined when there is none) that passed, on the same tree, with exactly the same command; the
 // run it stands for (its reused when it was itself reused). failed, unavailable and accepted_failing
 // never count, nor does a record without a tree. A read that throws counts as no record, logged.
-export async function reusableRun(read: (iteration: number) => Promise<TestsRecord | undefined>, upTo: number, tree: string, command: string): Promise<ReusedRun | undefined> {
+// onHit: the record selected and its iteration, as read, before the new record may overwrite it.
+export async function reusableRun(read: (iteration: number) => Promise<TestsRecord | undefined>, upTo: number, tree: string, command: string, onHit?: (iteration: number, record: TestsRecord) => void): Promise<ReusedRun | undefined> {
   for (let iteration = upTo; iteration >= 1; iteration -= 1) {
     let record: TestsRecord | undefined;
     try {
@@ -690,6 +702,7 @@ export async function reusableRun(read: (iteration: number) => Promise<TestsReco
     }
     const ran = record.reused ?? { iteration, started_at: record.started_at, duration_ms: record.duration_ms };
     if (isReusedRun(ran)) {
+      onHit?.(iteration, record);
       return { iteration: ran.iteration, started_at: ran.started_at, duration_ms: ran.duration_ms };
     }
   }

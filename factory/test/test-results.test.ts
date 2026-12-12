@@ -6,23 +6,30 @@
 // redaction at the cut; the write protocol (one folder per attempt, the log before the result under
 // the same id, retries apart, a redaction that cannot be built, a log or a result that cannot be
 // written, a linked evidence folder); the evidence read and its refusals; and, through sf serve, a
-// run on the merge with test_merged and a reuse, their classic records and MR text unchanged.
+// run on the merge with test_merged and a reuse, their classic records and MR text unchanged. Then
+// the command proof of a tests or e2e result and the workflow readers
+// (src/execution/workflow-command-adapters.ts): every projection of readCommandCheck, the exact
+// attempt read (readCommandAttempt) and a reuse's source, legacy, malformed and mismatched proof,
+// a result or an attachment that cannot be written, an Accept that leaves the result as it was, and
+// the evidence check's order, links, missing files and a quiet pass.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { chmod, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { FactoryError } from '../src/errors.js';
-import { commandOutcome, MergeCheckShadow, mergeRunOutcome } from '../src/execution/test-result-hooks.js';
+import { attachCommandResult, attachmentGapLine, type CommandRun, commandOutcome, MergeCheckShadow, mergeRunOutcome, recordCommandRun } from '../src/execution/test-result-hooks.js';
+import { type AttemptRef, type Check, checkCommandEvidence, type CommandCheck, readCommandCheck, reusedSource } from '../src/execution/workflow-command-adapters.js';
 import { type Job, JobStore } from '../src/jobs.js';
 import type { MergeCheck, MergeCheckRun } from '../src/merge-check.js';
 import { Redactor } from '../src/redact.js';
 import { saveRegistry } from '../src/registry.js';
 import { type E2eArtifacts, MAX_SCREENSHOT_BYTES, PNG_SIGNATURE, SETUP_FAILED } from '../src/e2e-artifacts.js';
 import { evidenceBytes, evidenceLimit, lastBytes, logText, MAX_EVIDENCE_BYTES, OutputTail, recordCommandResult } from '../src/result-evidence.js';
-import { commandClassic, jobCommandResult, jobReviewResults, resultGapLine, resultPath, writeResultAt } from '../src/review-result-store.js';
-import { type CommandOutcome, commandResult, type ReviewResult, safeReason } from '../src/review-results.js';
+import { commandClassic, jobCommandResult, jobReviewResults, readCommandAttempt, resultGapLine, resultPath, writeResultAt } from '../src/review-result-store.js';
+import { type CommandOutcome, type CommandProof, commandResult, parseResult, type ReviewResult, safeReason } from '../src/review-results.js';
 import type { TestsRecord } from '../src/test-command.js';
 import { call, type Env, git, newEnv, newRepo, putTask, runCli, script, serve, stop, waitFor } from './support/harness.js';
 
@@ -595,6 +602,8 @@ test('a merge check\'s shadow: one attempt per run with its own worktree\'s log,
     assert.equal(all.length, 4);
     const early = all.find((result) => !results.some((each) => each.attempt === result.attempt))!;
     assert.deepEqual([early.status, early.reason, early.evidence, early.omissions], ['fail', fetchFailed.message, [], []]);
+    // A merge check proves no command: none of its results carries a command proof.
+    assert.deepEqual(all.filter((result) => Object.hasOwn(result, 'command_proof')), []);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -684,4 +693,497 @@ test('through sf serve, a second preparation of the same tree reuses the first r
   } finally {
     await stop(served);
   }
+});
+
+// --- The command proof and the workflow readers -------------------------------------------------
+
+const TREE = 'a'.repeat(40);
+const OTHER = 'c'.repeat(40);
+const COMMAND = 'npm test';
+const LATER = '2026-12-11T10:20:00.000Z';
+const sha = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex');
+
+// Runs body on a state directory of its own with job app/T-1 on iteration, removed afterwards.
+async function withState(body: (state: Awaited<ReturnType<typeof stateWith>>) => Promise<void>, iteration = 1): Promise<void> {
+  const state = await stateWith(iteration);
+  try {
+    await body(state);
+  } finally {
+    await rm(state.dir, { recursive: true, force: true });
+  }
+}
+
+// One run's end as the steps write it: the classic record, its result with the proof, then the
+// record again with that result attached. Returns the result's attempt id.
+async function ended(jobs: JobStore, job: Job, check: Check, classic: TestsRecord, proof?: CommandRun['proof'], output?: string): Promise<string> {
+  await jobs.writeTests(job.workspace, job.ticket, job.iteration, classic, check);
+  const run: CommandRun = { cwd: '/wt/T-1', ...(output !== undefined ? { output: tailOf(output) } : {}), ...(proof !== undefined ? { proof } : {}) };
+  const id = await recordCommandRun(jobs, job, check, run, classic);
+  assert.ok(id !== undefined, 'the result was published');
+  await attachCommandResult(jobs, job, check, run, classic, id);
+  return id;
+}
+
+const classicOf = async (jobs: JobStore, job: Job, check: Check = 'tests'): Promise<TestsRecord> => (await jobs.readTests(job.workspace, job.ticket, job.iteration, check))!;
+
+// The classic record written over itself as change makes it (an Accept, a field changed since).
+async function rewrite(jobs: JobStore, job: Job, change: (record: TestsRecord) => TestsRecord, check: Check = 'tests'): Promise<void> {
+  await jobs.writeTests(job.workspace, job.ticket, job.iteration, change(await classicOf(jobs, job, check)), check);
+}
+
+const ref = (step: Check, iteration: number, attempt: string): AttemptRef => ({ step, iteration, attempt });
+const noResult = (disposition: CommandCheck['disposition'], reason: string): CommandCheck => ({ result: null, disposition, reason, floorEligible: false });
+const PROOF_GAP = noResult('needs_human', 'proof_gap');
+const NO_REUSE = noResult('skip', 'no_reusable_pass');
+const NO_EVIDENCE = { status: 'needs_human', reason: 'no_readable_evidence' };
+
+function withResult(disposition: CommandCheck['disposition'], status: ReviewResult['status'], reason: string | null, attempt: AttemptRef, evidence?: AttemptRef): CommandCheck {
+  return {
+    result: { stepId: attempt.step, attempt: attempt.attempt, status, findings: [] }, disposition, reason, floorEligible: evidence !== undefined, attempt,
+    ...(evidence !== undefined ? { evidenceAttempt: evidence } : {}),
+  };
+}
+
+const accept = (from: 'failed' | 'unavailable') => (record: TestsRecord): TestsRecord => ({ ...record, outcome: 'accepted_failing', accepted_at: LATER, accepted_from: from });
+const MISSING = 'the command was not found (exit 127)';
+
+test('readCommandCheck: no command, no record, a fresh pass with and without its tree, a bypassed pass, a failure, an unavailable run, reasons without a redaction, a reclassified e2e timeout', async () => {
+  await withState(async ({ jobs, job }) => {
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', TREE, undefined, 'completion'), noResult('unavailable', 'test_command_missing'));
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', TREE, undefined, 'bypass'), noResult('unavailable', 'test_command_missing'));
+    assert.deepEqual(await readCommandCheck(jobs, job, 'e2e', TREE, undefined, 'bypass'), noResult('skip', 'e2e_unconfigured'));
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'completion', '20261211T101500123Z-00000000'), PROOF_GAP);
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'bypass'), NO_REUSE);
+    const id = await ended(jobs, job, 'tests', record({ tree: TREE }), { tree: TREE }, 'ok\n');
+    const current = ref('tests', 1, id);
+    // As written: the proof of the exact command, the classic times and outcome, the tree; the
+    // attachment names the result with the same tree.
+    const [result] = await testsResults(jobs, job);
+    assert.deepEqual(result!.command_proof, { command_sha256: sha(COMMAND), started_at: START, ended_at: END, outcome: 'passed', tree: TREE });
+    assert.deepEqual((await classicOf(jobs, job)).workflow_result, { attempt: id, tree: TREE });
+    const fresh = withResult('fresh_pass', 'pass', null, current, current);
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'completion', id), fresh);
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', undefined, COMMAND, 'completion', id), fresh);
+    // Bypassed, the same pass is a reuse of its own attempt, only with both trees known.
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'bypass'), withResult('reused_pass', 'pass', null, current, current));
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', undefined, COMMAND, 'bypass'), NO_REUSE);
+    // A completion that names no attempt, or another one, proves nothing.
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'completion'), PROOF_GAP);
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'completion', '20261211T101500123Z-00000000'), PROOF_GAP);
+  });
+  // A pass whose tree was not captured: fresh all the same; bypassed, no reuse.
+  await withState(async ({ jobs, job }) => {
+    const id = await ended(jobs, job, 'tests', record(), {}, 'ok\n');
+    assert.equal(Object.hasOwn((await testsResults(jobs, job))[0]!.command_proof!, 'tree'), false);
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'completion', id), withResult('fresh_pass', 'pass', null, ref('tests', 1, id), ref('tests', 1, id)));
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'bypass'), NO_REUSE);
+  });
+  await withState(async ({ jobs, job }) => {
+    const id = await ended(jobs, job, 'tests', record({ outcome: 'failed', exit_code: 1, tree: TREE }), { tree: TREE }, 'not ok 1\n');
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'completion', id), withResult('failed', 'fail', 'exit 1', ref('tests', 1, id)));
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'bypass'), NO_REUSE);
+  });
+  await withState(async ({ jobs, job }) => {
+    const id = await ended(jobs, job, 'tests', record({ outcome: 'unavailable', exit_code: 127, reason: MISSING }));
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'completion', id), withResult('unavailable', 'needs_human', MISSING, ref('tests', 1, id)));
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'bypass'), NO_REUSE);
+  });
+  // Without a redaction a result keeps no reason: the fixed ones stand in.
+  const unredacted: Array<[TestsRecord, CommandCheck['disposition'], ReviewResult['status'], string]> = [
+    [record({ outcome: 'failed', exit_code: 1 }), 'failed', 'fail', 'command_failed'],
+    [record({ outcome: 'unavailable', exit_code: 127, reason: MISSING }), 'unavailable', 'needs_human', 'command_unavailable'],
+  ];
+  for (const [classic, disposition, status, reason] of unredacted) {
+    await withState(async ({ dir, jobs, job, jobDir }) => {
+      await jobs.writeTests('app', 'T-1', 1, classic);
+      const proof: CommandProof = { command_sha256: sha(COMMAND), started_at: START, ended_at: END, outcome: classic.outcome as CommandProof['outcome'] };
+      const id = await recordCommandResult(site(dir), { step: 'tests', jobDir, iteration: 1, startedAt: START, output: undefined },
+        (s, attempt, files) => commandResult('tests', 1, commandOutcome(classic), files, { startedAt: START, endedAt: END }, s, attempt, proof), { redactor: async () => assert.fail('no redaction') });
+      assert.ok(id !== undefined);
+      await attachCommandResult(jobs, job, 'tests', { cwd: '/wt/T-1' }, classic, id);
+      assert.deepEqual(await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'completion', id), withResult(disposition, status, reason, ref('tests', 1, id)));
+    });
+  }
+  // An e2e timeout the port probe reclassified: its result says fail (a timeout) and its proof
+  // unavailable; the check is unavailable with the classic reason, and an Accept over it still
+  // needs a human.
+  const port = '127.0.0.1:9 stopped answering during the run';
+  await withState(async ({ jobs, job }) => {
+    const e2e = { ...record({ command: 'npm run e2e', outcome: 'unavailable', exit_code: null, timed_out: true, reason: port, tree: TREE }), ports: [9], failed_tests: [] };
+    const id = await ended(jobs, job, 'e2e', e2e, { tree: TREE }, 'waiting\n');
+    const [result] = (await jobReviewResults(jobs, job)).filter((each) => each.step === 'e2e');
+    assert.deepEqual([result!.status, result!.command_proof?.outcome], ['fail', 'unavailable']);
+    // The reason is the result's classic reason, as its redaction kept it.
+    const kept = result!.classic_reason!;
+    assert.match(kept, /:9 stopped answering during the run$/u);
+    assert.deepEqual(await readCommandCheck(jobs, job, 'e2e', TREE, 'npm run e2e', 'completion', id), withResult('unavailable', 'needs_human', kept, ref('e2e', 1, id)));
+    await rewrite(jobs, job, accept('unavailable'), 'e2e');
+    assert.deepEqual(await readCommandCheck(jobs, job, 'e2e', TREE, 'npm run e2e', 'bypass'), withResult('accepted_unavailable', 'needs_human', kept, ref('e2e', 1, id)));
+  });
+});
+
+test('an Accept over a proved failure passes and cites the failed attempt, its result file as it was; without both trees, with a bad accepted_at or another accepted_from it is a proof gap; over an unavailable run it still needs a human', async () => {
+  await withState(async ({ jobs, job, jobDir }) => {
+    const id = await ended(jobs, job, 'tests', record({ outcome: 'failed', exit_code: 1, tree: TREE }), { tree: TREE }, 'not ok 1\n');
+    const file = resultPath(join(jobDir, 'tests-1.json'), id);
+    const before = await readFile(file);
+    const attachment = (await classicOf(jobs, job)).workflow_result;
+    await rewrite(jobs, job, accept('failed'));
+    assert.deepEqual((await classicOf(jobs, job)).workflow_result, attachment);
+    const current = ref('tests', 1, id);
+    const accepted = withResult('accepted_failure', 'pass', 'accepted_failure', current, current);
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'bypass'), accepted);
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'completion', id), accepted);
+    assert.deepEqual(await readFile(file), before);
+    assert.deepEqual(await checkCommandEvidence(jobs, job, [accepted]), { status: 'pass', attempt: current, path: `evidence/tests/${id}/output.log` });
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', undefined, COMMAND, 'bypass'), PROOF_GAP);
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', OTHER, COMMAND, 'bypass'), PROOF_GAP);
+    // Any valid ISO UTC time is an accepted_at, with or without a fraction.
+    for (const at of ['2026-12-11T10:20:00Z', '2026-12-11T10:20:00.5Z', '2026-12-11T10:20:00.123456Z']) {
+      await rewrite(jobs, job, (each) => ({ ...accept('failed')(each), accepted_at: at }));
+      assert.deepEqual(await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'bypass'), accepted, at);
+    }
+    const changes: Array<Partial<TestsRecord>> = [
+      { accepted_at: 'yesterday' }, { accepted_at: '2026-12-11T24:00:00Z' }, { accepted_at: '2026-12-11T10:20:00+00:00' }, { accepted_at: undefined }, { accepted_from: 'unavailable' }, { accepted_from: undefined },
+    ];
+    for (const change of changes) {
+      await rewrite(jobs, job, (each) => ({ ...accept('failed')(each), ...change }));
+      assert.deepEqual(await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'bypass'), PROOF_GAP, JSON.stringify(change));
+    }
+  });
+  await withState(async ({ jobs, job }) => {
+    await ended(jobs, job, 'tests', record({ outcome: 'failed', exit_code: 1 }), {}, 'not ok 1\n');
+    await rewrite(jobs, job, accept('failed'));
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'bypass'), PROOF_GAP);
+  });
+  await withState(async ({ jobs, job }) => {
+    const id = await ended(jobs, job, 'tests', record({ outcome: 'unavailable', exit_code: 127, reason: MISSING, tree: TREE }), { tree: TREE });
+    await rewrite(jobs, job, accept('unavailable'));
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'bypass'), withResult('accepted_unavailable', 'needs_human', MISSING, ref('tests', 1, id)));
+  });
+});
+
+// A reuse of iteration 1's run (started at START) on TREE, its own times LATER.
+const reuseOf = (iteration: number): TestsRecord => record({ started_at: LATER, ended_at: LATER, duration_ms: 0, tree: TREE, reused: { iteration, started_at: START, duration_ms: 90_500 } });
+
+test('a reuse proves its original pass through that pass\'s own result: on another iteration, and on the same one after its classic record was overwritten; a hit that does not prove it binds no source', async () => {
+  await withState(async ({ jobs, job }) => {
+    const first = { ...job, iteration: 1 };
+    const original = await ended(jobs, first, 'tests', record({ tree: TREE }), { tree: TREE }, 'first\n');
+    const hit = { iteration: 1, record: await classicOf(jobs, first) };
+    const source = await reusedSource(jobs, job, 'tests', hit, TREE, COMMAND);
+    assert.deepEqual(source, { iteration: 1, attempt: original });
+    const { workflow_result: _attachment, ...legacy } = hit.record;
+    const unproved: Array<[typeof hit, string | undefined, string]> = [
+      [hit, undefined, COMMAND], [hit, OTHER, COMMAND], [hit, TREE, 'npm  test'], [{ ...hit, record: { ...hit.record, command: 'npm  test' } }, TREE, 'npm  test'],
+      [{ ...hit, record: { ...hit.record, started_at: LATER } }, TREE, COMMAND], [{ iteration: 2, record: hit.record }, TREE, COMMAND], [{ ...hit, record: legacy }, TREE, COMMAND],
+      [{ ...hit, record: { ...hit.record, workflow_result: { attempt: original, tree: OTHER } } }, TREE, COMMAND],
+      // The selected record must agree with its own result: an attachment without the tree its
+      // result proves, or with a source its result does not hold; other times; an Accept.
+      [{ ...hit, record: { ...hit.record, workflow_result: { attempt: original } } }, TREE, COMMAND],
+      [{ ...hit, record: { ...hit.record, workflow_result: { attempt: original, tree: TREE, source: { iteration: 1, attempt: original } } } }, TREE, COMMAND],
+      [{ ...hit, record: { ...hit.record, ended_at: LATER } }, TREE, COMMAND],
+      [{ ...hit, record: accept('failed')(hit.record) }, TREE, COMMAND],
+    ];
+    for (const [each, tree, command] of unproved) {
+      assert.equal(await reusedSource(jobs, job, 'tests', each, tree, command), undefined, JSON.stringify([each.iteration, tree, command]));
+    }
+    const reuse = await ended(jobs, job, 'tests', reuseOf(1), { tree: TREE, source: source! });
+    assert.deepEqual((await classicOf(jobs, job)).workflow_result, { attempt: reuse, tree: TREE, source: { iteration: 1, attempt: original } });
+    const check = withResult('reused_pass', 'pass', null, ref('tests', 2, reuse), ref('tests', 1, original));
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'completion', reuse), check);
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'bypass'), check);
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', undefined, COMMAND, 'completion', reuse), PROOF_GAP);
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', undefined, COMMAND, 'bypass'), NO_REUSE);
+    // It cites the original pass's log; a hit that is itself the reuse binds the same source.
+    assert.deepEqual(await checkCommandEvidence(jobs, job, [check]), { status: 'pass', attempt: ref('tests', 1, original), path: `evidence/tests/${original}/output.log` });
+    // A selected reuse is proved against its own result too: its attachment must hold the tree and
+    // the source that result holds.
+    const reuseHit = { iteration: 2, record: await classicOf(jobs, job) };
+    for (const workflow_result of [{ attempt: reuse, source: { iteration: 1, attempt: original } }, { attempt: reuse, tree: TREE }, { attempt: reuse, tree: TREE, source: { iteration: 1, attempt: reuse } }]) {
+      assert.equal(await reusedSource(jobs, job, 'tests', { ...reuseHit, record: { ...reuseHit.record, workflow_result } }, TREE, COMMAND), undefined, JSON.stringify(workflow_result));
+    }
+    assert.deepEqual(await reusedSource(jobs, job, 'tests', { iteration: 2, record: await classicOf(jobs, job) }, TREE, COMMAND), { iteration: 1, attempt: original });
+  }, 2);
+  // A reuse whose source was not proved: no reuse, and no source for the next one either.
+  await withState(async ({ jobs, job }) => {
+    await ended(jobs, { ...job, iteration: 1 }, 'tests', record({ tree: TREE }), { tree: TREE }, 'first\n');
+    const reuse = await ended(jobs, job, 'tests', reuseOf(1), { tree: TREE });
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'completion', reuse), PROOF_GAP);
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'bypass'), NO_REUSE);
+    assert.equal(await reusedSource(jobs, job, 'tests', { iteration: 2, record: await classicOf(jobs, job) }, TREE, COMMAND), undefined);
+  }, 2);
+  // On the same iteration the reuse overwrites the original's classic record; its result still proves it.
+  await withState(async ({ jobs, job }) => {
+    const original = await ended(jobs, job, 'tests', record({ tree: TREE }), { tree: TREE }, 'first\n');
+    const source = await reusedSource(jobs, job, 'tests', { iteration: 1, record: await classicOf(jobs, job) }, TREE, COMMAND);
+    const reuse = await ended(jobs, job, 'tests', reuseOf(1), { tree: TREE, source: source! });
+    assert.equal((await classicOf(jobs, job)).reused?.iteration, 1);
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'completion', reuse), withResult('reused_pass', 'pass', null, ref('tests', 1, reuse), ref('tests', 1, original)));
+  });
+});
+
+test('reuse metadata that is null or malformed proves nothing and throws nothing: a selected record with it binds no source, and its check is a proof gap', async () => {
+  const malformed: unknown[] = [null, {}, 'reused', [], { iteration: '1', started_at: START, duration_ms: 1 }, { iteration: 0, started_at: START, duration_ms: 1 }, { iteration: 1, started_at: null, duration_ms: 1 }, { iteration: 1, started_at: START }];
+  for (const reused of malformed) {
+    await withState(async ({ jobs, job }) => {
+      const id = await ended(jobs, job, 'tests', record({ tree: TREE }), { tree: TREE }, 'ok\n');
+      await rewrite(jobs, job, (each) => ({ ...each, reused: reused as TestsRecord['reused'] }));
+      const hit = { iteration: 1, record: await classicOf(jobs, job) };
+      assert.equal(await reusedSource(jobs, job, 'tests', hit, TREE, COMMAND), undefined, JSON.stringify(reused));
+      assert.deepEqual(await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'completion', id), PROOF_GAP, JSON.stringify(reused));
+      assert.deepEqual(await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'bypass'), NO_REUSE, JSON.stringify(reused));
+    });
+  }
+});
+
+test('readCommandAttempt reads the one attempt asked for: a retry of one iteration keeps both, each by its id; another step, an iteration out of range, a malformed id or a linked file is none; a completion holds only the latest attachment', async () => {
+  await withState(async ({ jobs, job, jobDir }) => {
+    const first = await ended(jobs, job, 'tests', record({ outcome: 'failed', exit_code: 1 }), {}, 'not ok\n');
+    const retry = await ended(jobs, job, 'tests', record({ started_at: LATER, ended_at: LATER }), {}, 'ok\n');
+    assert.deepEqual([(await readCommandAttempt(jobs, job, 'tests', 1, first))?.status, (await readCommandAttempt(jobs, job, 'tests', 1, retry))?.command_proof?.started_at], ['fail', LATER]);
+    const asked: Array<['tests' | 'e2e', number, string]> = [
+      ['e2e', 1, first], ['tests', 2, first], ['tests', 0, first], ['tests', -1, first], ['tests', 1.5, first], ['tests', Number.MAX_SAFE_INTEGER + 1, first], ['tests', 1, 'x'], ['tests', 1, `${first.slice(0, -1)}G`],
+    ];
+    for (const [step, iteration, attempt] of asked) {
+      assert.equal(await readCommandAttempt(jobs, job, step, iteration, attempt), undefined, `${step} ${iteration} ${attempt}`);
+    }
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', undefined, COMMAND, 'completion', first), PROOF_GAP);
+    assert.equal((await readCommandCheck(jobs, job, 'tests', undefined, COMMAND, 'completion', retry)).disposition, 'fresh_pass');
+    const file = resultPath(join(jobDir, 'tests-1.json'), retry);
+    await rename(file, `${file}.moved`);
+    await symlink(`${file}.moved`, file);
+    assert.equal(await readCommandAttempt(jobs, job, 'tests', 1, retry), undefined);
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', undefined, COMMAND, 'completion', retry), PROOF_GAP);
+  });
+});
+
+test('a command proof reads back whole or the result does not: absent stays absent, any malformed field rejects a tests or e2e result, another step leaves it out; a proof that would not read back is never written', () => {
+  const attempt = '20261211T101500123Z-89abcdef';
+  const proof: CommandProof = { command_sha256: sha(COMMAND), started_at: START, ended_at: END, outcome: 'passed', tree: TREE, source: { iteration: 1, attempt: '20261211T101500123Z-0123abcd' } };
+  const made = (step: 'tests' | 'e2e' | 'merge_check', given?: CommandProof): ReviewResult => commandResult(step, 1, outcome('pass', null), { evidence: [], omissions: [] }, { startedAt: START, endedAt: END }, scrub, attempt, given);
+  const raw = (step: 'tests' | 'e2e' | 'merge_check', value: unknown): Record<string, unknown> => ({ ...made(step), command_proof: value });
+  const { tree: _tree, source: _source, ...bare } = proof;
+  const bad: unknown[] = [
+    null, 'proof', [], { ...proof, command_sha256: sha(COMMAND).toUpperCase() }, { ...proof, command_sha256: sha(COMMAND).slice(1) }, { ...proof, command_sha256: undefined },
+    { ...proof, started_at: END, ended_at: START }, { ...proof, started_at: '2026-12-11T10:15:00.123+01:00' }, { ...proof, ended_at: '2026-12-11T10:16:30.Z' },
+    { ...proof, ended_at: '2026-12-11 10:16:30Z' }, { ...proof, ended_at: '2026-12-11T10:16:30z' }, { ...proof, ended_at: '2026-12-11T24:00:00Z' }, { ...proof, ended_at: '2026-12-11T10:16Z' },
+    // In order to the last digit of a fraction: within one millisecond too.
+    { ...proof, started_at: '2026-12-11T10:15:00.51Z', ended_at: '2026-12-11T10:15:00.5Z' }, { ...proof, started_at: '2026-12-11T10:15:00.1236Z', ended_at: '2026-12-11T10:15:00.1235Z' },
+    { ...proof, started_at: '2026-02-30T10:15:00.123Z' }, { ...proof, ended_at: undefined }, { ...proof, outcome: 'accepted_failing' }, { ...proof, outcome: undefined },
+    { ...proof, tree: 'A'.repeat(40) }, { ...proof, tree: 'a'.repeat(39) }, { ...proof, tree: 'a'.repeat(41) }, { ...proof, tree: 'a'.repeat(63) }, { ...proof, tree: null },
+    { ...proof, source: { iteration: 0, attempt } }, { ...proof, source: { iteration: 1.5, attempt } }, { ...proof, source: { iteration: Number.MAX_SAFE_INTEGER + 1, attempt } },
+    { ...proof, source: { iteration: '1', attempt } }, { ...proof, source: { iteration: 1, attempt: 'x' } }, { ...proof, source: null },
+  ];
+  for (const step of ['tests', 'e2e'] as const) {
+    assert.equal(Object.hasOwn(parseResult(made(step))!, 'command_proof'), false);
+    assert.deepEqual(parseResult(raw(step, proof))!.command_proof, proof);
+    assert.deepEqual(parseResult(raw(step, bare))!.command_proof, bare);
+    assert.deepEqual(parseResult(raw(step, { ...proof, tree: 'd'.repeat(64), ended_at: START }))!.command_proof, { ...proof, tree: 'd'.repeat(64), ended_at: START });
+    // Every valid ISO UTC time: a fraction of any length or none, kept as written, in order.
+    const times: Array<[string, string]> = [
+      ['2026-12-11T10:15:00Z', '2026-12-11T10:16:30Z'], ['2026-12-11T10:15:00.123456Z', '2026-12-11T10:15:00.1235Z'], ['2026-12-11T10:15:00.5Z', '2026-12-11T10:15:00.50Z'],
+      ['2026-12-11T10:15:00Z', '2026-12-11T10:15:00.000Z'], ['2024-02-29T23:59:59.9Z', '2024-03-01T00:00:00Z'],
+    ];
+    for (const [started_at, ended_at] of times) {
+      assert.deepEqual(parseResult(raw(step, { ...proof, started_at, ended_at }))?.command_proof, { ...proof, started_at, ended_at }, `${started_at} ${ended_at}`);
+    }
+    for (const value of bad) {
+      assert.equal(parseResult(raw(step, value)), undefined, `${step}: ${JSON.stringify(value)}`);
+    }
+  }
+  assert.equal(Object.hasOwn(parseResult(raw('merge_check', proof))!, 'command_proof'), false);
+  assert.equal(Object.hasOwn(parseResult(raw('merge_check', 'proof'))!, 'command_proof'), false);
+  assert.deepEqual(made('tests', proof).command_proof, proof);
+  assert.equal(Object.hasOwn(made('tests', { ...proof, started_at: END, ended_at: START }), 'command_proof'), false);
+  assert.equal(Object.hasOwn(made('merge_check', proof), 'command_proof'), false);
+});
+
+test('a proof that disagrees with its record proves nothing: another tree in the attachment, the record or the ask; another source; another command; other times; another outcome; a reuse it does not prove; a legacy record or result; a result gone', async () => {
+  const changes: Array<[string, (record: TestsRecord) => TestsRecord]> = [
+    ['attachment tree', (each) => ({ ...each, workflow_result: { ...each.workflow_result!, tree: OTHER } })],
+    ['attachment without tree', (each) => ({ ...each, workflow_result: { attempt: each.workflow_result!.attempt } })],
+    ['attachment source', (each) => ({ ...each, workflow_result: { ...each.workflow_result!, source: { iteration: 1, attempt: each.workflow_result!.attempt } } })],
+    ['attachment attempt', (each) => ({ ...each, workflow_result: { ...each.workflow_result!, attempt: 'x' } })],
+    ['record tree', (each) => ({ ...each, tree: OTHER })],
+    ['record command', (each) => ({ ...each, command: 'npm  test' })],
+    ['started_at', (each) => ({ ...each, started_at: LATER })],
+    ['ended_at', (each) => ({ ...each, ended_at: LATER })],
+    ['outcome', (each) => ({ ...each, outcome: 'failed', exit_code: 1 })],
+    ['reuse', (each) => ({ ...each, reused: { iteration: 1, started_at: START, duration_ms: 1 } })],
+    ['legacy record', ({ workflow_result: _attachment, ...each }) => each],
+  ];
+  for (const [what, change] of changes) {
+    await withState(async ({ jobs, job }) => {
+      const id = await ended(jobs, job, 'tests', record({ tree: TREE }), { tree: TREE }, 'ok\n');
+      await rewrite(jobs, job, change);
+      assert.deepEqual(await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'completion', id), PROOF_GAP, what);
+      assert.deepEqual(await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'bypass'), NO_REUSE, what);
+    });
+  }
+  await withState(async ({ jobs, job, jobDir }) => {
+    const id = await ended(jobs, job, 'tests', record({ tree: TREE }), { tree: TREE }, 'ok\n');
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', OTHER, COMMAND, 'completion', id), PROOF_GAP);
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', TREE, 'npm  test', 'completion', id), PROOF_GAP);
+    await rm(resultPath(join(jobDir, 'tests-1.json'), id));
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'completion', id), PROOF_GAP);
+  });
+  // A result written before command proofs, attached all the same.
+  await withState(async ({ dir, jobs, job, jobDir }) => {
+    const classic = record({ tree: TREE });
+    await jobs.writeTests('app', 'T-1', 1, classic);
+    assert.deepEqual(await recordTests(dir, jobDir, classic, 'ok\n'), []);
+    const [legacy] = await testsResults(jobs, job);
+    assert.equal(Object.hasOwn(legacy!, 'command_proof'), false);
+    await attachCommandResult(jobs, job, 'tests', { cwd: '/wt/T-1', proof: { tree: TREE } }, classic, legacy!.attempt);
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'completion', legacy!.attempt), PROOF_GAP);
+    assert.deepEqual(await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'bypass'), NO_REUSE);
+  });
+});
+
+test('a result that cannot be published gives no id and nothing is attached; an attachment that cannot be written logs its own gap line, the classic record and the result as they were', async () => {
+  const lines: string[] = [];
+  const logged = console.error;
+  console.error = (line: unknown) => void lines.push(String(line));
+  try {
+    await withState(async ({ jobs, job, jobDir }) => {
+      const elsewhere = await mkdtemp(join(tmpdir(), 'sf-test-results-elsewhere-'));
+      try {
+        await symlink(elsewhere, join(jobDir, 'evidence'));
+        const classic = record({ tree: TREE });
+        await jobs.writeTests('app', 'T-1', 1, classic);
+        assert.equal(await recordCommandRun(jobs, job, 'tests', { cwd: '/wt/T-1', output: tailOf('ok\n'), proof: { tree: TREE } }, classic), undefined);
+        assert.deepEqual(lines, [resultGapLine(job, 'tests')]);
+        assert.deepEqual(await testsResults(jobs, job), []);
+        assert.equal(Object.hasOwn(await classicOf(jobs, job), 'workflow_result'), false);
+        assert.deepEqual(await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'completion'), PROOF_GAP);
+      } finally {
+        await rm(elsewhere, { recursive: true, force: true });
+      }
+    });
+    lines.length = 0;
+    await withState(async ({ jobs, job }) => {
+      const classic = record({ tree: TREE });
+      await jobs.writeTests('app', 'T-1', 1, classic);
+      const run: CommandRun = { cwd: '/wt/T-1', output: tailOf('ok\n'), proof: { tree: TREE } };
+      const id = await recordCommandRun(jobs, job, 'tests', run, classic);
+      assert.ok(id !== undefined);
+      await attachCommandResult({ writeTests: async () => assert.fail('disk full') }, job, 'tests', run, classic, id);
+      assert.deepEqual(lines, [attachmentGapLine(job, 'tests')]);
+      assert.deepEqual(await classicOf(jobs, job), classic);
+      assert.deepEqual((await testsResults(jobs, job)).map((each) => [each.attempt, each.command_proof?.tree]), [[id, TREE]]);
+      assert.deepEqual(await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'completion', id), PROOF_GAP);
+    });
+  } finally {
+    console.error = logged;
+  }
+});
+
+test('the evidence check proves a check again before it cites it: a reuse whose original result changed since (tree, start, command, outcome, a source of its own), whose own record changed, or an Accept now over an unavailable run cites nothing', async () => {
+  // The original pass's result rewritten in place as change makes it (the file is replaced whole).
+  const tamper = async (jobDir: string, iteration: number, attempt: string, change: (result: Record<string, any>) => void): Promise<void> => {
+    const file = resultPath(join(jobDir, `tests-${iteration}.json`), attempt);
+    const result = JSON.parse(await readFile(file, 'utf8'));
+    change(result);
+    await rm(file);
+    await writeFile(file, JSON.stringify(result));
+  };
+  const changes: Array<[string, (result: Record<string, any>) => void]> = [
+    ['tree', (result) => void (result.command_proof.tree = OTHER)],
+    ['start', (result) => void (result.command_proof.started_at = LATER)],
+    ['command', (result) => void (result.command_proof.command_sha256 = sha('npm  test'))],
+    ['outcome', (result) => void (result.command_proof.outcome = 'failed')],
+    ['status', (result) => void (result.status = 'fail')],
+    ['source', (result) => void (result.command_proof.source = { iteration: 1, attempt: result.attempt })],
+    ['no proof', (result) => void delete result.command_proof],
+  ];
+  for (const [what, change] of changes) {
+    await withState(async ({ jobs, job, jobDir }) => {
+      const original = await ended(jobs, { ...job, iteration: 1 }, 'tests', record({ tree: TREE }), { tree: TREE }, 'first\n');
+      const source = await reusedSource(jobs, job, 'tests', { iteration: 1, record: await classicOf(jobs, { ...job, iteration: 1 }) }, TREE, COMMAND);
+      const reuse = await ended(jobs, job, 'tests', reuseOf(1), { tree: TREE, source: source! });
+      const check = await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'completion', reuse);
+      assert.equal(check.disposition, 'reused_pass');
+      assert.equal((await checkCommandEvidence(jobs, job, [check])).status, 'pass');
+      await tamper(jobDir, 1, original, change);
+      assert.deepEqual(await checkCommandEvidence(jobs, job, [check]), NO_EVIDENCE, what);
+    }, 2);
+  }
+  // The reuse's own record changed since: its command, its reuse.
+  for (const change of [(each: TestsRecord) => ({ ...each, command: 'npm  test' }), (each: TestsRecord) => ({ ...each, reused: { iteration: 1, started_at: LATER, duration_ms: 1 } })]) {
+    await withState(async ({ jobs, job }) => {
+      await ended(jobs, { ...job, iteration: 1 }, 'tests', record({ tree: TREE }), { tree: TREE }, 'first\n');
+      const source = await reusedSource(jobs, job, 'tests', { iteration: 1, record: await classicOf(jobs, { ...job, iteration: 1 }) }, TREE, COMMAND);
+      const reuse = await ended(jobs, job, 'tests', reuseOf(1), { tree: TREE, source: source! });
+      const check = await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'completion', reuse);
+      await rewrite(jobs, job, change);
+      assert.deepEqual(await checkCommandEvidence(jobs, job, [check]), NO_EVIDENCE);
+    }, 2);
+  }
+  // An accepted failure whose Accept now names an unavailable run.
+  await withState(async ({ jobs, job }) => {
+    await ended(jobs, job, 'tests', record({ outcome: 'failed', exit_code: 1, tree: TREE }), { tree: TREE }, 'not ok\n');
+    await rewrite(jobs, job, accept('failed'));
+    const check = await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'bypass');
+    assert.equal((await checkCommandEvidence(jobs, job, [check])).status, 'pass');
+    await rewrite(jobs, job, (each) => ({ ...each, accepted_from: 'unavailable' }));
+    assert.deepEqual(await checkCommandEvidence(jobs, job, [check]), NO_EVIDENCE);
+  });
+});
+
+test('the evidence check cites the first readable file of the floor-eligible checks, in their order, then their result\'s: a linked or missing file is passed over, a quiet pass has none, a failure is not eligible, a check whose attachment changed since is not bound', async () => {
+  const e2eRecord = { ...record({ command: 'npm run e2e', tree: TREE }), ports: [], failed_tests: [] };
+  await withState(async ({ jobs, job, jobDir }) => {
+    const tests = await ended(jobs, job, 'tests', record({ tree: TREE }), { tree: TREE }, 'tests ok\n');
+    const e2e = await ended(jobs, job, 'e2e', e2eRecord, { tree: TREE }, 'e2e ok\n');
+    const checks = [await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'completion', tests), await readCommandCheck(jobs, job, 'e2e', TREE, 'npm run e2e', 'completion', e2e)];
+    assert.deepEqual(checks.map((check) => check.disposition), ['fresh_pass', 'fresh_pass']);
+    const [testsLog, e2eLog] = [`evidence/tests/${tests}/output.log`, `evidence/e2e/${e2e}/output.log`];
+    assert.deepEqual(await checkCommandEvidence(jobs, job, checks), { status: 'pass', attempt: ref('tests', 1, tests), path: testsLog });
+    assert.deepEqual(await checkCommandEvidence(jobs, job, [...checks].reverse()), { status: 'pass', attempt: ref('e2e', 1, e2e), path: e2eLog });
+    await rename(join(jobDir, testsLog), join(jobDir, 'moved.log'));
+    await symlink(join(jobDir, 'moved.log'), join(jobDir, testsLog));
+    assert.deepEqual(await checkCommandEvidence(jobs, job, checks), { status: 'pass', attempt: ref('e2e', 1, e2e), path: e2eLog });
+    await rm(join(jobDir, testsLog));
+    await rm(join(jobDir, e2eLog));
+    assert.deepEqual(await checkCommandEvidence(jobs, job, checks), NO_EVIDENCE);
+    assert.deepEqual(await checkCommandEvidence(jobs, job, []), NO_EVIDENCE);
+  });
+  await withState(async ({ jobs, job }) => {
+    const quiet = await ended(jobs, job, 'tests', record({ tree: TREE }), { tree: TREE });
+    const check = await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'completion', quiet);
+    assert.deepEqual([check.disposition, check.floorEligible], ['fresh_pass', true]);
+    assert.deepEqual(await checkCommandEvidence(jobs, job, [check]), NO_EVIDENCE);
+  });
+  await withState(async ({ jobs, job }) => {
+    const failed = await ended(jobs, job, 'tests', record({ outcome: 'failed', exit_code: 1, tree: TREE }), { tree: TREE }, 'not ok\n');
+    const check = await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'completion', failed);
+    assert.deepEqual([check.disposition, check.floorEligible], ['failed', false]);
+    assert.deepEqual(await checkCommandEvidence(jobs, job, [check]), NO_EVIDENCE);
+    // Marked eligible, a check that cites another step's attempt is not bound.
+    assert.deepEqual(await checkCommandEvidence(jobs, job, [{ ...check, floorEligible: true, evidenceAttempt: ref('e2e', 1, failed) }]), NO_EVIDENCE);
+  });
+  await withState(async ({ jobs, job }) => {
+    const first = await ended(jobs, job, 'tests', record({ tree: TREE }), { tree: TREE }, 'ok\n');
+    const check = await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'completion', first);
+    await ended(jobs, job, 'tests', record({ started_at: LATER, ended_at: LATER, tree: TREE }), { tree: TREE }, 'again\n');
+    assert.deepEqual(await checkCommandEvidence(jobs, job, [check]), NO_EVIDENCE);
+  });
+  // A result that lists two logs: the first readable one, in its order.
+  await withState(async ({ jobs, job, jobDir }) => {
+    const classic = record({ tree: TREE });
+    await jobs.writeTests('app', 'T-1', 1, classic);
+    const id = '20261211T101500123Z-0123abcd';
+    const folder = join(jobDir, 'evidence', 'tests', id);
+    await mkdir(folder, { recursive: true });
+    await writeFile(join(folder, 'second.log'), 'second\n');
+    const entry = (name: string) => ({ kind: 'log' as const, path: `evidence/tests/${id}/${name}`, note: name, producer: 'tests', created_at: END });
+    const proof: CommandProof = { command_sha256: sha(COMMAND), started_at: START, ended_at: END, outcome: 'passed', tree: TREE };
+    await writeResultAt(join(jobDir, 'tests-1.json'), commandResult('tests', 1, commandOutcome(classic), { evidence: [entry('first.log'), entry('second.log')], omissions: [] }, { startedAt: START, endedAt: END }, scrub, id, proof));
+    await attachCommandResult(jobs, job, 'tests', { cwd: '/wt/T-1', proof: { tree: TREE } }, classic, id);
+    const check = await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'completion', id);
+    assert.deepEqual(await checkCommandEvidence(jobs, job, [check]), { status: 'pass', attempt: ref('tests', 1, id), path: `evidence/tests/${id}/second.log` });
+    await writeFile(join(folder, 'first.log'), 'first\n');
+    assert.deepEqual(await checkCommandEvidence(jobs, job, [check]), { status: 'pass', attempt: ref('tests', 1, id), path: `evidence/tests/${id}/first.log` });
+  });
 });

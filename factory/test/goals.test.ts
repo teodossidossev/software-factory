@@ -848,6 +848,64 @@ async function bugLinks(state: string, workspace: string, ticket: string, conten
 }
 const bug = (id: string, reportedAt: string, createdAt: string, landedAt: string): Record<string, unknown> => ({ bug_id: id, reported_at: reportedAt, selector: 'T', created_at: createdAt, landed_at: landedAt, mr_key: null });
 
+test('engines: each Task under the engine of its first landing (archived runs included, a later rerun on the other engine ignored, a legacy job classic); the weeks again per engine, each cohort over its own Tasks', async () => {
+  const env = await newEnv('goals-engines');
+  const jobs = new JobStore(env.state);
+  const engine = (record: Job, value: 'classic' | 'workflow'): Job => ({ ...record, engine: value }) as Job;
+  // E-1: an archived classic run landed Tuesday; its workflow rerun, created after, landed again Thursday.
+  await makeJob(jobs, 'app', 'E-1.20261103T120000Z', engine(job('app', 'E-1', { state: 'aborted', points: 2, created_at: on('2026-11-02', '09:00') }), 'classic'), [1]);
+  await event(jobs, 'app', 'E-1.20261103T120000Z', on('2026-11-03'), merged);
+  await makeJob(jobs, 'app', 'E-1', engine(job('app', 'E-1', { points: 2, created_at: on('2026-11-04', '09:00') }), 'workflow'), [5]);
+  await event(jobs, 'app', 'E-1', on('2026-11-05'), onTarget);
+  // E-2: an archived workflow run landed Tuesday; its classic rerun landed in the next week.
+  await makeJob(jobs, 'app', 'E-2.20261103T120000Z', engine(job('app', 'E-2', { state: 'aborted', points: 1, created_at: on('2026-11-02', '10:00') }), 'workflow'), [2]);
+  await event(jobs, 'app', 'E-2.20261103T120000Z', on('2026-11-03', '13:00'), merged);
+  await makeJob(jobs, 'app', 'E-2', engine(job('app', 'E-2', { points: 1, created_at: on('2026-11-09', '09:00') }), 'classic'), [9]);
+  await event(jobs, 'app', 'E-2', on('2026-11-10'), onTarget);
+  // E-3: a job claimed before the engine was recorded: classic.
+  await makeJob(jobs, 'app', 'E-3', job('app', 'E-3', { points: 3, created_at: on('2026-11-03', '09:00') }), [3]);
+  await event(jobs, 'app', 'E-3', on('2026-11-04'), onTarget);
+  // E-4: workflow, one point, the next week; E-5: workflow without points.
+  await makeJob(jobs, 'app', 'E-4', engine(job('app', 'E-4', { points: 1, created_at: on('2026-11-09', '10:00') }), 'workflow'), [2]);
+  await event(jobs, 'app', 'E-4', on('2026-11-10', '13:00'), onTarget);
+  await makeJob(jobs, 'app', 'E-5', engine(job('app', 'E-5', { created_at: on('2026-11-03', '10:00') }), 'workflow'), [4]);
+  await event(jobs, 'app', 'E-5', on('2026-11-04', '13:00'), onTarget);
+
+  const payload = await new Goals(env.state, jobs, { now: () => NOW }).compute({ workspace: null });
+  const tickets = payload.weeks.flatMap((week) => week.tickets).map((ticket) => [ticket.ticket, ticket.engine, ticket.runs]);
+  assert.deepEqual(tickets.sort(), [['E-1', 'classic', 1], ['E-2', 'workflow', 1], ['E-3', 'classic', 1], ['E-4', 'workflow', 1], ['E-5', 'workflow', 1]]);
+  // The same Mondays in every list; the cohorts split each week's Tasks between them.
+  const mondays = payload.weeks.map((week) => week.week);
+  assert.deepEqual(mondays, ['2026-11-09', '2026-11-02']);
+  assert.deepEqual([payload.engines.classic.map((week) => week.week), payload.engines.workflow.map((week) => week.week)], [mondays, mondays]);
+  assert.deepEqual(payload.engines.classic.map((week) => week.tickets.map((ticket) => ticket.ticket)), [[], ['E-1', 'E-3']]);
+  assert.deepEqual(payload.engines.workflow.map((week) => week.tickets.map((ticket) => ticket.ticket)), [['E-4'], ['E-2', 'E-5']]);
+  payload.weeks.forEach((week, index) => assert.equal(payload.engines.classic[index]!.completed + payload.engines.workflow[index]!.completed, week.completed));
+  // Cohort denominators: classic's week of 2026-11-02 is E-1's $1 over 2 points and E-3's $3 over 3
+  // (the rerun's $5 came after the landing); workflow's is E-2's $2 over 1 point, E-5 unpointed.
+  const [, classic] = payload.engines.classic;
+  const [workflowLate, workflow] = payload.engines.workflow;
+  assert.deepEqual(classic!.claude_usd, { sum: 4, points: 5, tasks: 2, per_point: 0.8, covered: 1, partial: 0, unknown: 0, unpointed: 0 });
+  assert.deepEqual([classic!.completed, classic!.pointed, classic!.points], [2, 2, 5]);
+  assert.deepEqual(workflow!.claude_usd, { sum: 2, points: 1, tasks: 1, per_point: 2, covered: 0.5, partial: 0, unknown: 0, unpointed: 1 });
+  assert.deepEqual([workflow!.completed, workflow!.pointed, workflow!.points], [2, 1, 1]);
+  assert.deepEqual(payload.weeks[1]!.claude_usd, { sum: 6, points: 6, tasks: 3, per_point: 1, covered: 0.75, partial: 0, unknown: 0, unpointed: 1 });
+  // A cohort without Tasks in a week: nothing per point, its findings and bugs over none.
+  assert.deepEqual([payload.engines.classic[0]!.completed, payload.engines.classic[0]!.claude_usd.per_point, payload.engines.classic[0]!.human_mr_findings], [0, null, { findings: 0, covered: 0, pending: 0, gaps: 0 }]);
+  assert.deepEqual([workflowLate!.completed, workflowLate!.claude_usd.per_point], [1, 2]);
+  // Findings of human MR reviews per cohort: each of its Tasks once.
+  for (const [index, week] of payload.weeks.entries()) {
+    for (const cohort of [payload.engines.classic[index]!, payload.engines.workflow[index]!]) {
+      const { covered, pending, gaps } = cohort.human_mr_findings;
+      assert.equal(covered + pending + gaps, cohort.completed);
+    }
+    assert.equal(payload.engines.classic[index]!.human_mr_findings.pending + payload.engines.workflow[index]!.human_mr_findings.pending, week.human_mr_findings.pending);
+  }
+  // No Task landed: both cohorts empty lists.
+  const empty = await new Goals(env.state, jobs, { now: () => NOW }).compute({ workspace: 'web' });
+  assert.deepEqual([empty.weeks, empty.engines], [[], { classic: [], workflow: [] }]);
+});
+
 test('findings of human MR reviews and linked bugs per week: complete records covered with each merge request\'s root once, pending and every kind of gap; links in (merged_at, merged_at + 720 h], malformed files as gaps; mature, immature and unknown weeks; the first run\'s landing only; the workspace filter', async () => {
   const env = await newEnv('goals-delivery');
   const jobs = new JobStore(env.state);

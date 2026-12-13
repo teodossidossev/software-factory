@@ -30,6 +30,7 @@ import { isDraft, parseFrontMatter, readTask, TASK_DIR, taskBuildsOn, type TaskF
 import { WorkflowError } from '../workflow.js';
 import { prepareWorkflowSnapshot, writeWorkflowSnapshot } from '../workflow-snapshot.js';
 import { addWorktree, deleteBranch, removeWorktree } from '../worktree.js';
+import { type ClaimEngine, withClaimEngine } from '../workspace-engine.js';
 import type { JobStorePort, LockPort, RunnerPort, SettingsPort } from './ports.js';
 import { archiveWithFindings } from './archive.js';
 import { checkNotInCheckout } from './errors.js';
@@ -50,18 +51,16 @@ interface Claimed {
   images: ResolvedImage[];
 }
 
-// The ticket a job builds on (src/builds-on.ts) and the prepared commit of its job the job starts
-// from; commit null when that ticket is merged (the job starts from its base); ticket null without
-// builds_on.
+// The ticket a job builds on (src/builds-on.ts) and the prepared commit of its job the job starts from; commit null when
+// that ticket is merged (the job starts from its base); ticket null without builds_on.
 interface BuildsOnStart {
   ticket: string | null;
   commit: string | null;
 }
 
-// What a start reads from the Task file: the job's base, continues, builds_on and branch, its
-// review and fix_session keys, whether it is important, its points (taskPoints: invalid_content
-// refuses the start before anything changes), the Task text they were read from, and the bytes of
-// the job's workflow snapshot (src/workflow-snapshot.ts: invalid_content as well).
+// What a start reads from the Task file: the job's base, continues, builds_on and branch, its review and fix_session keys,
+// whether it is important, its points (taskPoints: invalid_content refuses the start before anything changes), the Task
+// text they were read from, and the bytes of the job's workflow snapshot (src/workflow-snapshot.ts: invalid_content too).
 interface Plan {
   snapshot: Buffer;
   base: string;
@@ -244,11 +243,12 @@ export class StartPart {
     return claudeReviews(job) || gate === undefined || 'verdict' in gate;
   }
 
-  // Creates the job record and its worktree, then runs the first iteration. The validation and
-  // the record are under the lock, the fetch and the worktree creation under the workspace's Git
-  // lock only, so a long fetch holds no other job. queued: the run queue's own start,
-  // refused with job_limit unless fewer than max_running jobs run; a start by hand has no limit.
-  async start(workspaceName: string, ticket: string, { queued = false }: { queued?: boolean } = {}): Promise<{ branch: string; state: JobState; check_after_minutes: number; worktree: string }> {
+  // Creates the job record and its worktree, then runs the first iteration. The validation and the
+  // record are under the lock (the archive and the claim also under the engines' file lock, which
+  // selects the claim's engine: withClaimEngine), the fetch and the worktree under the workspace's Git
+  // lock only. queued: the run queue's own start, refused with job_limit unless fewer than
+  // max_running jobs run. canary: sf start --workflow-canary, a workflow claim on a classic workspace.
+  async start(workspaceName: string, ticket: string, { queued = false, canary = false }: { queued?: boolean; canary?: boolean } = {}): Promise<{ branch: string; state: JobState; check_after_minutes: number; worktree: string }> {
     const claimed = await this.#locks.locked(async () => {
       if (!TICKET_PATTERN.test(ticket)) {
         throw new FactoryError('invalid_ticket', `ticket must be ${TICKET_DESCRIPTION}.`);
@@ -264,10 +264,10 @@ export class StartPart {
       if (queued) {
         await this.#checkSlot(workspace.name, ticket);
       }
-      if (existing !== undefined) {
-        await archiveWithFindings(this.#store, existing);
-      }
-      return this.#claim(workspace, ticket, plan, images, queued ? 'rule' : { command: 'start', actor: 'unknown' });
+      return withClaimEngine({ root: this.#settings.config.stateDir, workspace: workspace.name, canary, content: plan.content }, async (engine) => {
+        await (existing === undefined ? undefined : archiveWithFindings(this.#store, existing));
+        return this.#claim(workspace, ticket, plan, images, queued ? 'rule' : { command: 'start', actor: 'unknown' }, engine);
+      });
     });
     return this.#launch(claimed, { queued });
   }
@@ -300,10 +300,9 @@ export class StartPart {
     };
   }
 
-  // The run queue's limit: the running jobs of every workspace (RUNNING_STATES), the
-  // ticket's own aside, are fewer than max_running (ExecutionOptions.maxRunning: sf serve reads
-  // queue.json; without it, config.maxJobs); job_limit otherwise. Only the queue's own start runs
-  // it, only under the lock.
+  // The run queue's limit: the running jobs of every workspace (RUNNING_STATES), the ticket's own aside, are fewer than
+  // max_running (ExecutionOptions.maxRunning: sf serve reads queue.json; without it, config.maxJobs); job_limit
+  // otherwise. Only the queue's own start runs it, only under the lock.
   async #checkSlot(workspaceName: string, ticket: string): Promise<void> {
     const limit = this.#settings.maxRunning === undefined ? this.#settings.config.maxJobs : await this.#settings.maxRunning();
     const running = runningJobs(await this.#store.jobs.list()).filter((job) => !(job.workspace === workspaceName && job.ticket === ticket));
@@ -332,8 +331,8 @@ export class StartPart {
   }
 
   // Writes the record of a new job in starting (the ticket's directory must be free); under the lock. Decided here, once: the job's Claude review (claude_review, its review_setup event), the session of its fix rounds (fix_session, its fix_session_setup event), its skills (synced, its skills event), whether it is important (important) and its points (points, frozen); its Say and Settle are recorded as user_action events (user_actions). The plan's workflow snapshot is published in the job's directory before anything else, and archived with it.
-  // by: who started it (the run queue, sf start, sf restart).
-  async #claim(workspace: Workspace, ticket: string, plan: Plan, images: ResolvedImage[], by: Decider): Promise<Claimed> {
+  // by: who started it (the run queue, sf start, sf restart); engine: the claim's, frozen in job.json.
+  async #claim(workspace: Workspace, ticket: string, plan: Plan, images: ResolvedImage[], by: Decider, engine: ClaimEngine): Promise<Claimed> {
     const { base, continues, buildsOn, branch } = plan;
     const created = now();
     const worktree = this.#peers.handover.worktreePath(workspace.name, ticket);
@@ -342,7 +341,7 @@ export class StartPart {
     const job: Job = {
       workspace: workspace.name, ticket, branch, base, continues, builds_on: buildsOn.ticket, builds_on_commit: buildsOn.commit, base_commit: null, state: 'starting', worktree, prepared_commit: null,
       iteration: 0, fixes: 0, gate_fixes: 0, gate_tokens: 0, session_id: null, mr: null, target_commit: null, mr_attempts: 0, mr_conflict_turn: false, created_at: created, updated_at: created, claude_review: setup.claude_review,
-      fix_session: fixSession.fix_session, findings_checklist: null, user_actions: true,
+      fix_session: fixSession.fix_session, findings_checklist: null, user_actions: true, ...engine,
       ...(plan.important ? { important: true as const } : {}), ...(plan.points !== undefined ? { points: plan.points } : {}),
     };
     checkTransition(null, 'starting', 'create');
@@ -366,14 +365,12 @@ export class StartPart {
     return { workspace, ticket, base, continues, buildsOn, branch, worktree, images };
   }
 
-  // The claimed job's worktree, then its first turn. kept (sf restart --keep-files): the
-  // files of the previous job, saved in a directory of their own, are copied into the worktree
-  // before the first turn, whose prompt names only those copied (kept in the result); the
-  // directory goes once they are copied, and stays when the job could not start (named in the
-  // error) or a file was not saved or copied (named in the log, src/execution/kept-files.ts, also
-  // when the start then fails and no file was saved). queued (the
-  // run queue's own start): a fetch of the start branch that fails (fetch_failed, before any branch or worktree exists)
-  // removes the record claimed, so no job is left and the queue tries again (src/queue.ts).
+  // The claimed job's worktree, then its first turn. kept (sf restart --keep-files): the previous job's files, saved
+  // aside, copied into the worktree before the first turn, whose prompt names only those copied (kept in the result);
+  // the directory goes once they are copied, and stays when the job could not start (named in the error) or a file was
+  // not saved or copied (named in the log, src/execution/kept-files.ts). queued (the run queue's own start): a fetch of
+  // the start branch that fails (fetch_failed, before any branch or worktree exists) removes the record claimed, so no
+  // job is left and the queue tries again (src/queue.ts).
   async #launch(claimed: Claimed, { kept, queued = false }: { kept?: Kept; queued?: boolean } = {}): Promise<{ branch: string; state: JobState; check_after_minutes: number; worktree: string; kept?: string[] }> {
     const { workspace, ticket, base, continues, buildsOn, branch, worktree } = claimed;
     const keptNote = kept !== undefined && (kept.paths.length > 0 || kept.skipped) ? ` The files kept from the previous job are in ${kept.dir}.` : '';
@@ -588,13 +585,12 @@ export class StartPart {
     }
   }
 
-  // sf restart: the ticket starts again from its current Task file, as a new job on a fresh worktree
-  // and branch from the Task's base, for a job that is paused, parked on a usage limit, aborted,
-  // failed or needs the user. The old job is retired as reset does (its runner stopped, its worktree
-  // removed, its directory archived), and its branch deleted, only when it has no commit beyond the job's base
-  // and was never pushed; otherwise nothing is touched and the restart is refused with the reason
-  // (restart_refused). keepFiles: the old worktree's changed and new files go into the new worktree
-  // before the first turn, whose prompt says so.
+  // sf restart: the ticket starts again from its current Task file, as a new job on a fresh worktree and branch from
+  // the Task's base, for a job that is paused, parked on a usage limit, aborted, failed or needs the user, on the
+  // workspace's engine now. The old job is retired as reset does (its runner stopped, its worktree removed, its
+  // directory archived), and its branch deleted, only when it has no commit beyond the job's base and was never pushed;
+  // otherwise nothing is touched (restart_refused). keepFiles: the old worktree's changed and new files go into the new
+  // worktree before the first turn, whose prompt says so.
   async restart(workspaceName: string, ticket: string, keepFiles = false): Promise<{ branch: string; state: JobState; check_after_minutes: number; worktree: string; archived: string; branch_deleted: string | null; kept: string[] }> {
     const { claimed, kept, archived, deleted } = await this.#locks.locked(async () => {
       const old = await this.#store.job(workspaceName, ticket);
@@ -605,8 +601,10 @@ export class StartPart {
       const workspace = await this.#settings.resolve(workspaceName);
       const checkout = workspace.workCheckout;
       const plan = await this.#plan(workspace, ticket);
-      // Every image the Task file refers to must be usable, before anything changes.
+      // Every image the Task file refers to must be usable, and the engine's claim valid, before anything changes.
       const images = await resolveTaskImages(checkout, ticket, plan.content);
+      const claimOn = { root: this.#settings.config.stateDir, workspace: workspaceName, canary: false, content: plan.content };
+      await withClaimEngine(claimOn, async () => undefined);
       // Checked before anything changes, and again below, in the Git lock that deletes the branch,
       // once the runner has stopped: nothing can add a commit between that check and the deletion.
       const branchCheck = async (): Promise<boolean> => {
@@ -642,8 +640,11 @@ export class StartPart {
         if (failure !== undefined) {
           throw new FactoryError('restart_failed', failure);
         }
-        const name = await archiveWithFindings(this.#store, old);
-        return { claimed: await this.#claim(workspace, ticket, plan, images, { command: 'restart', actor: 'unknown' }), kept: saved, archived: `jobs/${workspaceName}/${name}`, deleted: deleteOld ? old.branch : null };
+        // The engine selected again under its lock, which holds through the archive and the claim (Git and the runner stay outside it).
+        return await withClaimEngine(claimOn, async (engine) => {
+          const name = await archiveWithFindings(this.#store, old);
+          return { claimed: await this.#claim(workspace, ticket, plan, images, { command: 'restart', actor: 'unknown' }, engine), kept: saved, archived: `jobs/${workspaceName}/${name}`, deleted: deleteOld ? old.branch : null };
+        });
       } catch (error) {
         if (saved !== undefined && !removed) {
           await rm(saved.dir, { recursive: true, force: true });

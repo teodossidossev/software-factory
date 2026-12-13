@@ -12,7 +12,8 @@
 // service, src/service.ts) and `sf update` (the install updated, drained first, src/update.ts) and
 // `sf guard` (the guard, src/guard.ts: run here, no sf serve needed; `sf guard install-hook` writes the pre-push hook)
 // and `sf planner setup` (a workspace's planning copy for Claude Code, src/planning-copy.ts: no sf serve needed)
-// and `sf workflow validate` (a workspace's effective workflow, src/workflow-cli.ts: before the environment file is read).
+// and `sf workflow validate` (a workspace's effective workflow, src/workflow-cli.ts: before the environment file is read)
+// and `sf workflow engine` (a workspace's engine switch, src/workflow-cli.ts: after the environment file is read).
 // The help is src/cli-usage.ts's.
 // Exit codes: 0 ok, 1 error, 2 usage.
 import { spawn } from 'node:child_process';
@@ -70,6 +71,7 @@ import {
   fetchText, forgeTargets, freeSpace, type HealthDeps, healthExitCode, healthLines, httpAnswers, type QueueFacts, runChecks, runCheckCommand,
 } from './health.js';
 import { liveOwner } from './pid-lock.js';
+import { readClassicProof } from './classic-proof.js';
 import { type CheckRecord, CheckStore, checkLines, checkSettings, commitCheck, drainCheckAttempts, recordVerdict, refuseDraft, runTaskCheck, TaskChecks } from './task-check.js';
 import { AutoChecks, planCheck } from './task-check-auto.js';
 import { TicketHistory } from './ticket-history.js';
@@ -918,6 +920,7 @@ function healthDeps(config: Config, sources: HealthSources): Omit<HealthDeps, 's
     diskPaths: [config.stateDir, config.worktreeRoot],
     freeSpace,
     configDir: configDir(),
+    classicProof: () => readClassicProof(config.stateDir),
   };
 }
 
@@ -1501,6 +1504,10 @@ async function main(argv: string[]): Promise<void> {
     return;
   }
   if (command === 'workflow') {
+    if (rest[0] === 'engine') {
+      // sf workflow engine reads and writes the state directory and talks to sf serve: SF_* settings first.
+      loadEnvFile();
+    }
     // Loaded here: the YAML parser stays out of every other command's start.
     process.exitCode = await (await import('./workflow-cli.js')).workflowCommand(rest);
     return;

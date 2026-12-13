@@ -18,6 +18,7 @@ import { changedBetween, type FixFiles, fixNumbers, type SimplifyInput } from '.
 import { TASK_DIR } from '../task-file.js';
 import { type DeliveryAttempt, handoverOutcome } from './delivery-effects.js';
 import type { MrContent } from './dto.js';
+import { pinClassic } from './workflow-dispatch-recovery.js';
 import type { WorkflowSteps } from './workflow-dispatch-steps.js';
 import type { JobStorePort, LivePort, SettingsPort } from './ports.js';
 
@@ -68,7 +69,7 @@ export function checkPushOids(job: Pick<Job, 'prepared_commit' | 'handover'>, ta
 export interface ReadyPorts {
   store: JobStorePort;
   sessions: Pick<LivePort, 'live'>;
-  settings: Pick<SettingsPort, 'config' | 'resolve'>;
+  settings: Pick<SettingsPort, 'config' | 'resolve'> & Partial<Pick<SettingsPort, 'engine'>>;
   lastFiles(job: Job): Promise<FileChange[] | undefined>;
   handOver(job: Job, workspace: Workspace, content: MrContent, attempt?: DeliveryAttempt): Promise<{ ok: true; job: Job } | { ok: false; job: Job; error: { code: string; message: string } }>;
   // The workflow's gates (workflow-dispatch-steps.ts): the commit's and the hand-over's.
@@ -108,8 +109,14 @@ export async function readyStep(ports: ReadyPorts, job: Job, cwd: string, worksp
     const outcome = await ports.handOver(ready, workspace, content, committed?.attempt);
     // The hand-over's outcome: a pass ends the flow; a refusal or a failure goes the classic way. The
     // classic outcome stands whatever the gate answers (ADR 0006's delivery exception): a pass whose
-    // result cannot be bound pins the run (delivery) on the job as the hand-over left it, its record kept.
-    await ports.steps?.gate(outcome.ok ? outcome.job : job, 'handover', { status: handoverOutcome(outcome.ok ? undefined : outcome.error.code).status });
+    // result cannot be bound pins the run (delivery) on the job as the hand-over left it, its record kept,
+    // and so does any answer other than go (a stop, recovery data that no longer matches), so nothing
+    // of the workflow goes on from the checkpoint; the classic state change below publishes the outcome.
+    const settled = await ports.steps?.gate(outcome.ok ? outcome.job : job, 'handover', { status: handoverOutcome(outcome.ok ? undefined : outcome.error.code).status });
+    if (settled?.go === false) {
+      // readyStep runs under the operation lock; the pin takes no other.
+      await pinClassic({ store: core, settings, locks: { locked: (work) => work(), gitLocked: (_workspace, work) => work() } }, settled.job, 'delivery');
+    }
     if (outcome.ok) {
       // from: preparing_mr (mrIdle; handOver writes the job in the same state)
       await core.transition(outcome.job, 'handed_over', 'ready', undefined, lines);

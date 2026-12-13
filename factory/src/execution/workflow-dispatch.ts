@@ -1,6 +1,6 @@
 // The engine a job runs on and the routing of the runner's work between the two engines (ADR 0006):
 // Execution's apply, resume, recover, idle and stop come here. jobEngine is production's selector
-// and answers classic for every job; ExecutionOptions.engine injects another (a canary, a test). A
+// and answers the engine frozen in the job's claim; ExecutionOptions.engine injects another (a test). A
 // run pinned to classic (job.workflow_superseded: a quick fix, a move, the classic recovery of an
 // interrupted delivery step or an undeclared command's classic handler, mirrored from the
 // checkpoint's superseded) is classic whatever the selector says; nothing unpins it.
@@ -34,8 +34,10 @@ export type Engine = 'classic' | 'workflow';
 export type PinOnFirstChange = <T>(job: Job, kind: Superseded, work: () => Promise<T>) => Promise<T>;
 export type EngineSelector = (job: Job) => Engine;
 
-// Production's selector: every job runs on the classic engine until a workspace is switched.
-export const jobEngine: EngineSelector = () => 'classic';
+// Production's selector: the engine frozen in the job's claim (job.engine, written at Start or
+// Restart by src/workspace-engine.ts's withClaimEngine); a job claimed before the switch, without
+// it, is classic.
+export const jobEngine: EngineSelector = (job) => job.engine ?? 'classic';
 
 // The engine of the job's run: classic once pinned (workflow_superseded), else the selector's.
 export const runEngine = (select: EngineSelector, job: Job): Engine => (job.workflow_superseded !== undefined ? 'classic' : select(job));

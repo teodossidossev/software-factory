@@ -3,23 +3,42 @@
 // A wrong argument or a name that cannot be a workspace's is a usage error (exit 2, with the help).
 // The registry's own failures name workspaces.json only: unreadable or invalid, or the workspace
 // is not in it. sf workflow skill-sources ... is src/skill-source-cli.ts's, given the same io.
-import { UsageError } from './commands.js';
+//
+// sf workflow engine <workspace> (src/workspace-engine.ts): without a mode, the workspace's mode and
+// revision and, for each --canary <ticket>, the run as a canary (offline, read-only); classic, the
+// rollback; workflow --yes with two or three --canary <ticket>@<created_at>, the switch. A switch goes
+// to sf serve (the workflow-engine command); with sf serve down only the rollback runs here, under the
+// engines' file lock, once the update gate and the state version allow it. A refusal is one line,
+// sf: <code>: <message>, exit 1.
+import { parseArgs } from 'node:util';
+import { socketName, COMMANDS, UsageError } from './commands.js';
+import { stateDir } from './config.js';
+import { FactoryError } from './errors.js';
+import { callSocket } from './ipc.js';
 import { configDir, loadRegistry, type Registry, WORKSPACE_NAME_DESCRIPTION, WORKSPACE_NAME_PATTERN } from './registry.js';
 import { skillSourcesCommand } from './skill-source-cli.js';
+import { checkStateVersion } from './state-version.js';
+import { TICKET_PATTERN } from './task-file.js';
 import { formatDiagnostic, loadWorkflow, WorkflowError, workflowYaml } from './workflow.js';
+import { type EngineInspection, type EngineWrite, inspectWorkspaceEngine, parseCanaryReference, setWorkspaceEngine } from './workspace-engine.js';
 
-export type WorkflowIo = { stdout: (text: string) => void; stderr: (line: string) => void; configRoot?: string };
+export type WorkflowIo = { stdout: (text: string) => void; stderr: (line: string) => void; configRoot?: string; stateRoot?: string };
 
 const STDIO: WorkflowIo = {
   stdout: (text) => process.stdout.write(text),
   stderr: (line) => process.stderr.write(`${line}\n`),
 };
 
+const ENGINE_USAGE = 'workflow engine needs <workspace> [--canary <ticket>]..., <workspace> classic, or <workspace> workflow --yes --canary <ticket>@<created_at> (2 or 3).';
+
 // The command's exit code: 0 valid, 1 invalid or unreadable. Throws UsageError on wrong arguments.
 export async function workflowCommand(args: readonly string[], io: WorkflowIo = STDIO): Promise<number> {
   const [sub, workspace, ...extra] = args;
   if (sub === 'skill-sources') {
     return skillSourcesCommand(args.slice(1), io);
+  }
+  if (sub === 'engine') {
+    return engineCommand(args.slice(1), io);
   }
   if (sub !== 'validate' || workspace === undefined || extra.length > 0) {
     throw new UsageError('workflow needs validate <workspace>.');
@@ -51,4 +70,96 @@ export async function workflowCommand(args: readonly string[], io: WorkflowIo = 
     }
     return 1;
   }
+}
+
+// The engine's view as printed: workspace, mode and revision, one per line.
+const viewLines = (view: { workspace: string; mode: string; revision: number }): string[] => [`workspace: ${view.workspace}`, `mode: ${view.mode}`, `revision: ${view.revision}`];
+
+// sf workflow engine's inspection, printed: the view, the first activation, each canary and the gaps.
+function inspectionLines(found: EngineInspection): string[] {
+  return [
+    ...viewLines(found),
+    `first activation: ${found.first_activation === null ? 'none' : `revision ${found.first_activation.revision} at ${found.first_activation.at}`}`,
+    ...found.canaries.map((canary) => [
+      `canary ${canary.ticket}: ${canary.reference ?? 'no job'}`,
+      ...(canary.state === null ? [] : [canary.state]),
+      canary.eligible ? 'eligible' : `not eligible (${canary.problem ?? ''})`,
+      `review Fix: ${canary.review_fix}`,
+      ...(canary.e2e_failure === null ? [] : [`failed e2e: ${canary.e2e_failure}`]),
+    ].join('  ')),
+    ...found.gaps.map((gap) => `gap: ${gap}`),
+  ];
+}
+
+function writeLines(written: EngineWrite): string[] {
+  return [...viewLines(written), ...(written.changed ? [] : ['The workspace runs the classic engine already; nothing was written.'])];
+}
+
+// sf workflow engine (the file's header): the arguments checked (UsageError), then the inspection
+// here or the switch through sf serve, its standalone rollback when sf serve is not running.
+async function engineCommand(args: readonly string[], io: WorkflowIo): Promise<number> {
+  let parsed: { positionals: string[]; values: { yes?: boolean; canary?: string[] } };
+  try {
+    parsed = parseArgs({ args: [...args], allowPositionals: true, strict: true, options: { yes: { type: 'boolean' }, canary: { type: 'string', multiple: true } } });
+  } catch (error) {
+    throw (error as NodeJS.ErrnoException).code?.startsWith('ERR_PARSE_ARGS') === true ? new UsageError((error as Error).message) : error;
+  }
+  const [workspace, mode, ...rest] = parsed.positionals;
+  const canaries = parsed.values.canary ?? [];
+  const yes = parsed.values.yes === true;
+  if (workspace === undefined || rest.length > 0 || (mode !== undefined && mode !== 'classic' && mode !== 'workflow')) {
+    throw new UsageError(ENGINE_USAGE);
+  }
+  if (!WORKSPACE_NAME_PATTERN.test(workspace)) {
+    throw new UsageError(`the workspace name must be ${WORKSPACE_NAME_DESCRIPTION}.`);
+  }
+  if (mode === undefined && (yes || canaries.some((ticket) => !TICKET_PATTERN.test(ticket)))) {
+    throw new UsageError('workflow engine <workspace> previews tickets: --canary <ticket>, no --yes.');
+  }
+  if (mode === 'classic' && (yes || canaries.length > 0)) {
+    throw new UsageError('workflow engine <workspace> classic takes no --canary and no --yes.');
+  }
+  if (mode === 'workflow' && (!yes || canaries.length === 0 || canaries.some((ref) => parseCanaryReference(ref) === undefined))) {
+    throw new UsageError('workflow engine <workspace> workflow needs --yes and each --canary as <ticket>@<created_at>, as the preview prints it.');
+  }
+  const root = io.stateRoot ?? stateDir();
+  const configRoot = io.configRoot ?? configDir();
+  try {
+    if (mode === undefined) {
+      io.stdout(`${inspectionLines(await inspectWorkspaceEngine(workspace, canaries, { root, configRoot })).join('\n')}\n`);
+      return 0;
+    }
+    io.stdout(`${writeLines(await engineWrite(root, configRoot, workspace, mode, [...canaries, ...(yes ? ['--yes'] : [])])).join('\n')}\n`);
+    return 0;
+  } catch (error) {
+    if (error instanceof FactoryError) {
+      // A message that starts with its code (state_too_new's) is printed once.
+      io.stderr(`sf: ${error.message.startsWith(`${error.code}:`) ? error.message : `${error.code}: ${error.message}`}`);
+      return 1;
+    }
+    throw error;
+  }
+}
+
+// The switch through sf serve's workflow-engine command; with sf serve down, the rollback alone, here.
+async function engineWrite(root: string, configRoot: string, workspace: string, mode: 'classic' | 'workflow', rest: string[]): Promise<EngineWrite> {
+  try {
+    const response = await callSocket(root, { command: socketName(COMMANDS.workflowEngine), args: [workspace, mode, ...rest] });
+    if (!response.ok) {
+      throw new FactoryError(response.error.code, response.error.message);
+    }
+    return response.result as EngineWrite;
+  } catch (error) {
+    if (!(error instanceof FactoryError) || error.code !== 'serve_not_running' || mode !== 'classic') {
+      throw error;
+    }
+  }
+  // Loaded here: the update's module stays out of the inspection's start. Both checks run under the
+  // engines' file lock, just before the write.
+  const { refuseWhileUpdating } = await import('./update.js');
+  const guard = async (): Promise<void> => {
+    refuseWhileUpdating(root);
+    await checkStateVersion(root);
+  };
+  return setWorkspaceEngine(workspace, { mode: 'classic' }, 'cli', { root, configRoot, guard });
 }

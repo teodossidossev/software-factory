@@ -318,11 +318,17 @@ async function proposedCheck(env: { state: string }, text: string, points: 5): P
   return id;
 }
 
+// The workspace app on the workflow engine, its settings as a switch writes them (src/workspace-engine.ts).
+const WORKFLOW_ENGINE = JSON.stringify({
+  schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1,
+  history: [{ mode: 'workflow', revision: 1, at: '2026-12-12T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T09:00:00.000Z', 'C-2@2026-12-12T09:00:00.000Z'] }],
+});
+
 test('sf plan approve --proposal (SF-379): plan only with a current proposal keeps the bytes; --sha256 and --proposal write points: 5 and approve that revision; stale retries and refusals', E2E, async () => {
   const env = await newEnv('commands-plan-points');
   const repo = await newRepo(env, 'commands-plan-points-repo', false);
   await mkdir(join(env.state, 'workspace-engines'), { recursive: true });
-  await writeFile(join(env.state, 'workspace-engines', 'app.json'), '{"mode":"workflow"}');
+  await writeFile(join(env.state, 'workspace-engines', 'app.json'), WORKFLOW_ENGINE);
   await putTask(env, repo, 'T-1', 'Point me');
   const path = join(repo, '.software-factory', 'T-1.md');
   const text = await readFile(path, 'utf8');
@@ -372,7 +378,7 @@ test('sf plan approve --proposal and the page\'s Approve plan and N points at on
   const env = await newEnv('commands-plan-race');
   const repo = await newRepo(env, 'commands-plan-race-repo', false);
   await mkdir(join(env.state, 'workspace-engines'), { recursive: true });
-  await writeFile(join(env.state, 'workspace-engines', 'app.json'), '{"mode":"workflow"}');
+  await writeFile(join(env.state, 'workspace-engines', 'app.json'), WORKFLOW_ENGINE);
   await putTask(env, repo, 'T-1', 'Point me');
   const path = join(repo, '.software-factory', 'T-1.md');
   const history = new TicketHistory(env.state);

@@ -298,6 +298,19 @@ test('a recorded attempt: its log in evidence/tests/<attempt>/ first, mode 0600,
   }
 });
 
+test('a test command that ran and printed nothing keeps an empty log, cited as its evidence and readable back', async () => {
+  const { dir, jobs, jobDir, job } = await stateWith();
+  try {
+    assert.deepEqual(await recordTests(dir, jobDir, record(), ''), []);
+    const [result] = await testsResults(jobs, job);
+    assert.deepEqual([result!.status, result!.omissions, result!.evidence.map((entry) => [entry.kind, entry.path])], ['pass', [], [['log', `evidence/tests/${result!.attempt}/output.log`]]]);
+    assert.equal(await readFile(join(jobDir, result!.evidence[0]!.path), 'utf8'), '');
+    assert.deepEqual(await evidenceBytes(jobDir, result!, result!.evidence[0]!.path), Buffer.alloc(0));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('two records of the same start at once: each claims its own attempt, and each result lists only its own log', async () => {
   const { dir, jobs, jobDir, job } = await stateWith();
   try {
@@ -735,7 +748,8 @@ const ref = (step: Check, iteration: number, attempt: string): AttemptRef => ({ 
 const noResult = (disposition: CommandCheck['disposition'], reason: string): CommandCheck => ({ result: null, disposition, reason, floorEligible: false });
 const PROOF_GAP = noResult('needs_human', 'proof_gap');
 const NO_REUSE = noResult('skip', 'no_reusable_pass');
-const NO_EVIDENCE = { status: 'needs_human', reason: 'no_readable_evidence' };
+// The evidence check's refusal of a single check (position 0).
+const NO_EVIDENCE = { status: 'needs_human', reason: 'no_readable_evidence', missing: [0] };
 
 function withResult(disposition: CommandCheck['disposition'], status: ReviewResult['status'], reason: string | null, attempt: AttemptRef, evidence?: AttemptRef): CommandCheck {
   return {
@@ -1131,7 +1145,7 @@ test('the evidence check proves a check again before it cites it: a reuse whose 
   });
 });
 
-test('the evidence check cites the first readable file of the floor-eligible checks, in their order, then their result\'s: a linked or missing file is passed over, a quiet pass has none, a failure is not eligible, a check whose attachment changed since is not bound', async () => {
+test('the evidence check needs a readable file of every floor-eligible check, never only the first one\'s: the pass names the first check\'s, a linked or missing file of any check refuses it with that check\'s position, a quiet pass has none, a failure is not eligible, a check whose attachment changed since is not bound', async () => {
   const e2eRecord = { ...record({ command: 'npm run e2e', tree: TREE }), ports: [], failed_tests: [] };
   await withState(async ({ jobs, job, jobDir }) => {
     const tests = await ended(jobs, job, 'tests', record({ tree: TREE }), { tree: TREE }, 'tests ok\n');
@@ -1143,11 +1157,38 @@ test('the evidence check cites the first readable file of the floor-eligible che
     assert.deepEqual(await checkCommandEvidence(jobs, job, [...checks].reverse()), { status: 'pass', attempt: ref('e2e', 1, e2e), path: e2eLog });
     await rename(join(jobDir, testsLog), join(jobDir, 'moved.log'));
     await symlink(join(jobDir, 'moved.log'), join(jobDir, testsLog));
-    assert.deepEqual(await checkCommandEvidence(jobs, job, checks), { status: 'pass', attempt: ref('e2e', 1, e2e), path: e2eLog });
+    assert.deepEqual(await checkCommandEvidence(jobs, job, checks), { status: 'needs_human', reason: 'no_readable_evidence', missing: [0] });
     await rm(join(jobDir, testsLog));
     await rm(join(jobDir, e2eLog));
-    assert.deepEqual(await checkCommandEvidence(jobs, job, checks), NO_EVIDENCE);
-    assert.deepEqual(await checkCommandEvidence(jobs, job, []), NO_EVIDENCE);
+    assert.deepEqual(await checkCommandEvidence(jobs, job, checks), { status: 'needs_human', reason: 'no_readable_evidence', missing: [0, 1] });
+    assert.deepEqual(await checkCommandEvidence(jobs, job, []), { status: 'needs_human', reason: 'no_readable_evidence', missing: [] });
+  });
+  // The gate's case: a passing test command that printed nothing (its empty log counts for the tests)
+  // and an e2e check whose log is missing, linked or empty: refused with the e2e's position; with the
+  // e2e's log readable, a pass.
+  await withState(async ({ jobs, job, jobDir }) => {
+    const tests = await ended(jobs, job, 'tests', record({ tree: TREE }), { tree: TREE }, '');
+    const e2e = await ended(jobs, job, 'e2e', e2eRecord, { tree: TREE }, 'e2e ok\n');
+    const checks = [await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'completion', tests), await readCommandCheck(jobs, job, 'e2e', TREE, 'npm run e2e', 'completion', e2e)];
+    const [testsLog, e2eLog] = [`evidence/tests/${tests}/output.log`, `evidence/e2e/${e2e}/output.log`];
+    assert.equal(await readFile(join(jobDir, testsLog), 'utf8'), '');
+    assert.deepEqual(await checkCommandEvidence(jobs, job, checks), { status: 'pass', attempt: ref('tests', 1, tests), path: testsLog });
+    const e2eGap = { status: 'needs_human', reason: 'no_readable_evidence', missing: [1] };
+    await rename(join(jobDir, e2eLog), join(jobDir, 'e2e-moved.log'));
+    assert.deepEqual(await checkCommandEvidence(jobs, job, checks), e2eGap, 'missing');
+    await symlink(join(jobDir, 'e2e-moved.log'), join(jobDir, e2eLog));
+    assert.deepEqual(await checkCommandEvidence(jobs, job, checks), e2eGap, 'linked');
+    await rm(join(jobDir, e2eLog));
+    await writeFile(join(jobDir, e2eLog), '');
+    assert.deepEqual(await checkCommandEvidence(jobs, job, checks), e2eGap, 'an empty e2e log never stands in');
+  });
+  // An e2e pass that kept no evidence at all (no output, so no log) beside the silent tests: refused too.
+  await withState(async ({ jobs, job }) => {
+    const tests = await ended(jobs, job, 'tests', record({ tree: TREE }), { tree: TREE }, '');
+    const e2e = await ended(jobs, job, 'e2e', e2eRecord, { tree: TREE });
+    const checks = [await readCommandCheck(jobs, job, 'tests', TREE, COMMAND, 'completion', tests), await readCommandCheck(jobs, job, 'e2e', TREE, 'npm run e2e', 'completion', e2e)];
+    assert.deepEqual(checks.map((check) => check.floorEligible), [true, true]);
+    assert.deepEqual(await checkCommandEvidence(jobs, job, checks), { status: 'needs_human', reason: 'no_readable_evidence', missing: [1] });
   });
   await withState(async ({ jobs, job }) => {
     const quiet = await ended(jobs, job, 'tests', record({ tree: TREE }), { tree: TREE });

@@ -27,7 +27,9 @@ test('a probe the sandbox let through: the Sandbox step FAILs naming it, the lat
   assert.equal(ran.code, 1, ran.stdout + ran.stderr);
   assert.deepEqual(statuses(ran), ['PASS', 'PASS', 'PASS', 'PASS', 'FAIL', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'PASS'], ran.stdout);
   assert.equal(ran.rows.get('Sandbox')!.detail, 'the sandbox let through: sf.sock allowed');
-  assert.match(ran.stdout, /\nsmoke: FAIL \(1 of 12 steps\), /);
+  // An ordinary failure: the workflow leg still ran (on what is left of the fakes' scripts).
+  assert.match(ran.stdout, /\nsmoke: FAIL \(classic: 1 of 12 steps; workflow: [^)]+\), /);
+  assert.ok(ran.dirs.workflow !== undefined, ran.stdout);
   await onlyChecksDir(ran.tmp);
 });
 

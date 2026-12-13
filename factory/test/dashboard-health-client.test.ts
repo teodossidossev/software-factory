@@ -1,6 +1,6 @@
 // The top bar's factory pill in web/health.ts (SF-153, SF-160), run under node:vm against the fake
-// page of test/support/fake-dom.ts: its dot's colour, its words ("N down", "recovering", none) and
-// its title and accessible label for down, recovering and ok (off counts as green), red with "sf
+// page of test/support/fake-dom.ts: its dot's colour, its words ("N down", "recovering", "warning",
+// none) and its title and accessible label for down, recovering, warning and ok (off counts as green), red with "sf
 // serve does not answer" after the stream is lost for more than 30 s and back once it answers, and
 // the popover a click opens: "N of M checks down · checked <age>", the failing checks first with
 // their detail and since, then the passing ones one line each, read again from api/health; Escape
@@ -12,7 +12,7 @@ import { loadPage, type Page } from './support/fake-dom.js';
 const STATIC_DIR = new URL('../../static/', import.meta.url);
 process.env.TZ = 'Europe/Sofia';
 
-type Status = 'ok' | 'recovering' | 'down' | 'off';
+type Status = 'ok' | 'recovering' | 'down' | 'off' | 'warning';
 const check = (id: string, label: string, status: Status, detail = `${label} detail`) => ({ id, label, status, detail, since: '2026-11-09T08:00:00.000Z' });
 const ALL_OK = [check('mcp', 'MCP endpoint', 'ok'), check('tunnel', 'ChatGPT tunnel', 'off', 'no tunnel profile'), check('jobs', 'Jobs', 'ok')];
 
@@ -48,6 +48,36 @@ test('the pill before any check (grey, no words), then red with "N down", yellow
   // Off alone is not configured, never red.
   stream.emit('health', [check('tunnel', 'ChatGPT tunnel', 'off')]);
   assert.equal(pill(page).colour, 'hlight green');
+});
+
+test('a Classic engine warning: the pill yellow with "warning" (down and recovering go first); the popover shows it with the proof\'s time and source, an ok one shows them on its line', async () => {
+  const proof = 'last classic proof 2026-12-11T09:00:00.000Z (sf smoke), older than 24 hours';
+  const warned = [check('mcp', 'MCP endpoint', 'ok', 'answers'), check('classic-engine', 'Classic engine', 'warning', proof)];
+  // What api/health answers: the warning, then a fresh proof.
+  const answer = [...warned];
+  const page = await openPage(answer);
+  const stream = page.streams.at(-1)!;
+  stream.emit('open');
+  stream.emit('health', warned);
+  assert.deepEqual([pill(page).colour, pill(page).words, pill(page).label], ['hlight yellow', 'warning', 'Factory health: warning: Classic engine · 0 running']);
+  stream.emit('health', [...warned, check('tunnel', 'ChatGPT tunnel', 'recovering')]);
+  assert.deepEqual([pill(page).colour, pill(page).words], ['hlight yellow', 'recovering']);
+  stream.emit('health', [...warned, check('disk', 'Disk space', 'down')]);
+  assert.deepEqual([pill(page).colour, pill(page).words], ['hlight red', '1 down']);
+  stream.emit('health', warned);
+  page.$('health-light').click();
+  await page.flush();
+  const rows = page.$('health-list').querySelectorAll('li');
+  assert.deepEqual(rows.map((row) => row.className), ['hrow warning', 'hline ok']);
+  assert.ok(rows[0]!.textContent.startsWith(`Classic enginewarning${proof}since `), rows[0]!.textContent);
+  assert.match(page.$('health-head').textContent, /^0 of 2 checks down · /);
+  const fresh = [check('classic-engine', 'Classic engine', 'ok', 'last classic proof 2026-12-13T09:00:00.000Z (job app/T-1)')];
+  answer.splice(0, answer.length, ...fresh);
+  page.$('health-light').click();
+  page.$('health-light').click();
+  await page.flush();
+  assert.deepEqual([pill(page).colour, pill(page).words], ['hlight green', '']);
+  assert.equal(page.$('health-list').querySelectorAll('li')[0]!.textContent, 'Classic enginelast classic proof 2026-12-13T09:00:00.000Z (job app/T-1)');
 });
 
 test('a stream lost for more than 30 s turns the pill red with "sf serve does not answer"; a shorter loss does not; a stream that answers again restores it', async () => {

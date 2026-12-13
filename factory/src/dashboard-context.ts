@@ -118,6 +118,9 @@ export type Target =
   | { kind: 'workspace-remove'; name: string | undefined }
   // The Workspaces dialog's Edit and the Morning digest section, POST only.
   | { kind: 'workspace-edit'; name: string | undefined }
+  // A workspace's engine (src/workspace-engine.ts): GET api/workspaces/<ws>/engine inspects it
+  // (repeated canary=<ticket> previews runs), POST switches it.
+  | { kind: 'workspace-engine'; name: string | undefined }
   | { kind: 'digest-settings' }
   // Generate now: POST api/digests/run.
   | { kind: 'digest-run' }
@@ -180,6 +183,9 @@ export function targetOf(path: string[]): Target {
   }
   if (kind === 'workspaces' && path.length === 4 && b === 'edit') {
     return { kind: 'workspace-edit', name: a };
+  }
+  if (kind === 'workspaces' && path.length === 4 && b === 'engine') {
+    return { kind: 'workspace-engine', name: a };
   }
   if (kind === 'workspaces' && path.length === 6 && b === 'merge-requests' && path[5] === 'job') {
     return { kind: 'mr-job', workspace: a, number: c };
@@ -391,4 +397,6 @@ export interface Post {
   // The action may change the job's record without a state change (mr-status): every page
   // gets the jobs again, and the pages that show the job its detail, as on a state change.
   refreshJob?: JobKey;
+  // The HTTP status of the route's own refusal codes, over statusOf's.
+  statuses?: Readonly<Record<string, number>>;
 }

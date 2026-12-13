@@ -22,6 +22,7 @@ import type { CheckSummary } from './task-check.js';
 import { turnLimitLine } from './turn-limit.js';
 import { mayTouch, parseFrontMatter, taskScope, taskSha256 } from './task-file.js';
 import { type JobFacts, jobActions, NO_FACTS, settleEntries, stopFields } from './stops.js';
+import { jobEngine, runEngine } from './execution/workflow-dispatch.js';
 import { visionPages } from './vision.js';
 import { shortInput } from './watch.js';
 
@@ -162,10 +163,12 @@ async function progressFor(jobs: JobStore, job: Job): Promise<Progress | null> {
 
 // What the rules of a job's actions read (src/stops.ts): for a needs_human job its ledger and the
 // last iteration's Claude review and gate; for every job the workspace's Git host and whether it
-// hands its jobs over (handsOver). Only the stopped jobs cost the extra reads.
+// hands its jobs over (handsOver), and the engine of the job's run as its claim froze it (engine:
+// a workflow job's unavailable check offers no Accept). Only the stopped jobs cost the extra reads.
 async function ruleFacts(jobs: JobStore, job: Job, mrHost: MrHost, handsOver: boolean): Promise<JobFacts> {
+  const engine = runEngine(jobEngine, job);
   if (job.state !== 'needs_human') {
-    return { ...NO_FACTS, mrHost, handsOver };
+    return { ...NO_FACTS, mrHost, handsOver, engine };
   }
   const last = job.iteration >= 1;
   return {
@@ -174,6 +177,7 @@ async function ruleFacts(jobs: JobStore, job: Job, mrHost: MrHost, handsOver: bo
     gate: last ? await jobs.readGate(job.workspace, job.ticket, job.iteration) : undefined,
     mrHost,
     handsOver,
+    engine,
   };
 }
 

@@ -1,5 +1,6 @@
 // The factory's health checks: a fixed list of checks, each answering ok, down or off (not
-// configured, which counts as green); recovering is set by the recovery only. sf serve runs
+// configured, which counts as green), and warning (yellow, classic-engine only: no recovery, no
+// outage, no notification); recovering is set by the recovery only. sf serve runs
 // them every 30 s (logins hourly) in a HealthMonitor, keeps the last result for the dashboard's
 // traffic light (GET api/health, the stream's health event) and notifies a check down for 3 minutes
 // and that is ok again; sf health runs them once in its own process. A check never throws and never
@@ -9,6 +10,7 @@ import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { open, readdir, stat, statfs } from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
+import { CLASSIC_PROOF_MAX_AGE_MS, type ClassicProofRead, proofText } from './classic-proof.js';
 import { DigestStore } from './digest-run.js';
 import { digestFollowed, dueSlot } from './digest-schedule.js';
 import { type ForgeChoice, withoutHostTokens } from './forge.js';
@@ -20,7 +22,7 @@ import { digestSettings, loadRegistry, type Registry } from './registry.js';
 import { mcpUrl, type ProbeOutcome } from './server.js';
 import { durationText } from './test-command.js';
 
-export const HEALTH_STATUSES = ['ok', 'recovering', 'down', 'off'] as const;
+export const HEALTH_STATUSES = ['ok', 'recovering', 'down', 'off', 'warning'] as const;
 export type HealthStatus = (typeof HEALTH_STATUSES)[number];
 
 // One check's result: since is when its status last changed (sf health: the run's time).
@@ -49,6 +51,7 @@ export const HEALTH_CHECKS = [
   { id: 'disk', label: 'Disk space' },
   { id: 'sandboxes', label: 'Sandbox leftovers' },
   { id: 'digest', label: 'Morning digest' },
+  { id: 'classic-engine', label: 'Classic engine' },
 ] as const;
 export type HealthId = (typeof HEALTH_CHECKS)[number]['id'];
 
@@ -90,6 +93,7 @@ export const DIGEST_GRACE_MS = 30 * 60_000;
 const ok = (detail: string): CheckOutcome => ({ status: 'ok', detail });
 const down = (detail: string): CheckOutcome => ({ status: 'down', detail });
 const off = (detail: string): CheckOutcome => ({ status: 'off', detail });
+const warning = (detail: string): CheckOutcome => ({ status: 'warning', detail });
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 // ---------- mcp ----------
@@ -554,6 +558,22 @@ export async function checkDigest(registry: Registry, digests: Pick<DigestStore,
   return ok(last === undefined ? times : `${times}; last scheduled digest ${last.started_at}`);
 }
 
+// ---------- classic engine ----------
+
+// The classic engine's latest proof (src/classic-proof.ts): ok naming its UTC time and source while
+// it is at most 24 hours old; warning when there is none, when it is unusable, or when it is older
+// than 24 hours (strictly). Never down: the classic engine still runs, it only went unproven.
+export function checkClassicEngine(read: ClassicProofRead, nowMs: number): CheckOutcome {
+  if (read.kind === 'absent') {
+    return warning('no classic proof yet: no passing classic job or sf smoke recorded');
+  }
+  if (read.kind === 'unusable') {
+    return warning(`no usable classic proof: ${read.reason}`);
+  }
+  const age = nowMs - Date.parse(read.proof.completed_at);
+  return age > CLASSIC_PROOF_MAX_AGE_MS ? warning(`${proofText(read.proof)}, older than 24 hours`) : ok(proofText(read.proof));
+}
+
 // ---------- the list ----------
 
 // What the checks are run with: sf serve's and sf health's each (src/cli.ts).
@@ -579,6 +599,8 @@ export interface HealthDeps {
   sandboxes(): Promise<{ found: number; persisting: number[] }>;
   configDir: string;
   digests: Pick<DigestStore, 'list'>;
+  // The classic engine's latest proof (readClassicProof of the state directory).
+  classicProof(): Promise<ClassicProofRead>;
 }
 
 // Each check's run, by id.
@@ -600,6 +622,7 @@ function runners(deps: HealthDeps): Record<HealthId, () => Promise<CheckOutcome>
     disk: () => checkDisk(deps.diskPaths, deps.freeSpace),
     sandboxes: () => checkSandboxes(deps.sandboxes),
     digest: async () => checkDigest(await loadRegistry(deps.configDir), deps.digests, deps.now()),
+    'classic-engine': async () => checkClassicEngine(await deps.classicProof(), deps.now().getTime()),
   };
 }
 
@@ -627,12 +650,12 @@ export async function runChecks(deps: HealthDeps, ids: readonly HealthId[] = HEA
   return Promise.all(ids.map(async (id) => ({ id, label: labelOf(id), ...(await guarded(run[id], timeoutMs)), since })));
 }
 
-// The light's colour: red when any check is down, else yellow when any recovers, else green.
+// The light's colour: red when any check is down, else yellow when any recovers or warns, else green.
 export function overall(checks: readonly HealthCheck[]): 'red' | 'yellow' | 'green' {
-  return checks.some((check) => check.status === 'down') ? 'red' : checks.some((check) => check.status === 'recovering') ? 'yellow' : 'green';
+  return checks.some((check) => check.status === 'down') ? 'red' : checks.some((check) => check.status === 'recovering' || check.status === 'warning') ? 'yellow' : 'green';
 }
 
-// sf health's exit code: 0 all ok or off, 3 any recovering and none down, 1 any down.
+// sf health's exit code: 0 all ok or off, 3 any recovering or warning and none down, 1 any down.
 export function healthExitCode(checks: readonly HealthCheck[]): number {
   return { red: 1, yellow: 3, green: 0 }[overall(checks)];
 }
@@ -722,7 +745,15 @@ export class HealthMonitor {
   }
 
   // One notification once a check is down notifyAfterMs after it left ok and off, one when it is back.
+  // A warning is no outage and sends nothing: it ends an outage not notified yet, and keeps a
+  // notified one until the check is ok or off, so its back notification still comes.
   #notifyChange(result: HealthCheck): void {
+    if (result.status === 'warning') {
+      if (this.#outages.get(result.id) !== 'notified') {
+        this.#outages.delete(result.id);
+      }
+      return;
+    }
     const atMs = Date.parse(result.since);
     const outage = this.#outages.get(result.id) ?? atMs;
     let turned: 'down' | 'ok' | undefined;

@@ -1065,6 +1065,72 @@ test('a workflow job whose runner died mid-turn: the restarted sf serve hands it
   assert.deepEqual([checkpoint.counters.iterations, checkpoint.position.stepId], [0, 'review_round']);
 });
 
+test('production\'s selector (no test engine hook): a canary claim frozen in job.json (engine workflow) whose runner died mid-turn is recovered by the restarted sf serve on the workflow engine; an ordinary claim, and a job without engine, recover on classic (serve_restarted, no checkpoint)', async () => {
+  const env = await newEnv('runner-frozen-claim');
+  const repo = await newRepo(env, 'runner-frozen-claim-repo', false);
+  await putTask(env, repo, 'R-1', 'Canary');
+  await putTask(env, repo, 'R-2', 'Ordinary');
+  await script(env, [{ delayMs: 15_000, write: { 'late.txt': 'never\n' } }, { write: { 'b.txt': 'b\n' }, text: 'replayed' }]);
+  const jobs = new JobStore(env.state);
+  let served = await serve(env);
+  const started = await runCli(env, ['start', 'app', 'R-1', '--workflow-canary']);
+  assert.equal(started.code, 0, started.stderr);
+  await turnsStarted(env, 1);
+  const claimed = (await jobs.read('app', 'R-1'))!;
+  assert.deepEqual([claimed.engine, claimed.canary_revision], ['workflow', 0]);
+  const pid = Number((await readFile(lockOf(env.state, 'R-1'), 'utf8')).trim().split(' ')[0]);
+  await stop(served, 'SIGKILL');
+  process.kill(-pid, 'SIGKILL');
+  await until('the runner to die', async () => !alive(pid));
+  served = await serve(env);
+  try {
+    await until('the replayed turn to publish', async () => (await jobs.read('app', 'R-1'))?.state === 'awaiting_review');
+  } finally {
+    await stop(served);
+  }
+  const job = (await jobs.read('app', 'R-1'))!;
+  assert.deepEqual([job.error, job.engine, job.workflow_superseded], [undefined, 'workflow', undefined]);
+  assert.match((await jobs.readIteration('app', 'R-1', 1)).report, /^replayed\n/);
+  const checkpoint = await checkpointIn(jobs.dir('app', 'R-1'));
+  assert.deepEqual(stepsOf(checkpoint).slice(0, 2), ['implement/interrupted', 'implement/completed']);
+
+  // An ordinary claim (engine classic) and the same job without engine (a claim made before the
+  // field existed): its runner dead mid-turn, the restarted sf serve stops it the classic way.
+  let branch: string | undefined;
+  for (const legacy of [false, true]) {
+    await script(env, [{ delayMs: 15_000 }]);
+    served = await serve(env);
+    if (branch !== undefined) {
+      const reset = await runCli(env, ['reset', 'app', 'R-2']);
+      assert.equal(reset.code, 0, reset.stderr);
+      git(repo, 'branch', '-D', branch);
+    }
+    const ordinary = await runCli(env, ['start', 'app', 'R-2']);
+    assert.equal(ordinary.code, 0, ordinary.stderr);
+    await until('the ordinary turn to start', async () => (await jobs.read('app', 'R-2'))?.state === 'working' && (await readFile(lockOf(env.state, 'R-2'), 'utf8').catch(() => '')) !== '');
+    const classic = (await jobs.read('app', 'R-2'))!;
+    assert.equal(classic.engine, 'classic');
+    branch = classic.branch;
+    if (legacy) {
+      const { engine: _engine, ...without } = classic;
+      await writeFile(join(jobs.dir('app', 'R-2'), 'job.json'), `${JSON.stringify(without, null, 2)}\n`);
+    }
+    const runner = Number((await readFile(lockOf(env.state, 'R-2'), 'utf8')).trim().split(' ')[0]);
+    await stop(served, 'SIGKILL');
+    process.kill(-runner, 'SIGKILL');
+    await until('the runner to die', async () => !alive(runner));
+    served = await serve(env);
+    try {
+      await until('the classic recovery', async () => (await jobs.read('app', 'R-2'))?.state === 'needs_human');
+    } finally {
+      await stop(served);
+    }
+    const recovered = (await jobs.read('app', 'R-2'))!;
+    assert.deepEqual([recovered.error?.code, recovered.engine], ['serve_restarted', legacy ? undefined : 'classic'], `legacy ${legacy}`);
+    await assert.rejects(stat(join(jobs.dir('app', 'R-2'), CHECKPOINT_FILE)));
+  }
+});
+
 test('the workflow engine over IPC, the hand-over: a refused one (the checkout has changes) pins the run (delivery) and leaves it ready, and the Hand-over action retries it; one cut off midway is pinned by the restarted sf serve before its repair', async () => {
   const env = await newEnv('runner-workflow-handover', { ...WORKFLOW, SF_HANDOFF: 'checkout', SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
   const repo = await newRepo(env, 'runner-workflow-handover-repo', true);

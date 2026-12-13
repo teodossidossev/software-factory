@@ -47,7 +47,10 @@ bin/sf check-task <workspace> <ticket>  # the Task check (section Task check): p
 bin/sf rules <workspace> [ticket] # the coding rules the agents would be given (section Coding rules): paths, sources, sizes, the files left out; never their text; works without sf serve
 bin/sf attach <workspace> <ticket> <file> [name]   # attach an image to the ticket (section Ticket images): .software-factory/<ticket>/<name>, name by default the next number; works without sf serve
 bin/sf attach <workspace> <ticket> --remove <name>  # remove one; refused while a job of the ticket runs (paused aside)
-bin/sf start <workspace> <ticket> # start the job in a worktree of its own (same as the dashboard's Start); a start by hand is never held by the run limit; needs sf serve
+bin/sf start <workspace> <ticket> [--workflow-canary]  # start the job in a worktree of its own (same as the dashboard's Start) on the workspace's engine; --workflow-canary: on the workflow engine as a canary of a classic workspace (section Workflow engine switch); a start by hand is never held by the run limit; needs sf serve
+bin/sf workflow engine <workspace> [--canary <ticket>]...   # the workspace's engine, its revision and each ticket's run as a canary (section Workflow engine switch); read-only, no sf serve needed
+bin/sf workflow engine <workspace> workflow --yes --canary <ticket>@<created_at>...   # switch new claims to the workflow engine on 2 or 3 canaries; needs sf serve
+bin/sf workflow engine <workspace> classic   # roll back at once; runs without sf serve too
 bin/sf skills                     # the installed skills and which agent role uses each (section The agents' skills); needs sf serve
 bin/sf skills set <role> <skill> on|off  # switch an installed skill on or off for an agent role; jobs started afterwards use it; needs sf serve
 bin/sf coordinator                # the coordinator's state on the board's Coordinator card (section Coordinator card): status, open questions with their ids, the chat's link; needs sf serve
@@ -98,12 +101,12 @@ bin/sf abort <workspace> <ticket> [--discard]  # end the job; the worktree stays
 bin/sf reset <workspace> <ticket>              # end the session, remove the worktree and archive the job; the branch stays; needs sf serve
 bin/sf notify-test                             # one test notification on every channel; works without sf serve
 bin/sf info                                    # version, directories, settings (gate: codex <version> (<path>), model <model> (<source>) | codex <path>, model <model> (<source>) | off (<reason>); gate level: auto | full | invalid: <message>), sf serve and tunnel state, workspaces, jobs; works without sf serve
-bin/sf health [--json]                         # the health checks, computed here once (section Health checks): one row each, --json the list; exit 0 all ok or off, 3 any recovering, 1 any down; works without sf serve
+bin/sf health [--json]                         # the health checks, computed here once (section Health checks): one row each, --json the list; exit 0 all ok or off, 3 any recovering or warning, 1 any down; works without sf serve
 bin/sf health --notify [--force]               # the watchdog the service's timer runs (section Service): notifies once when sf serve stops answering and once when it answers again
 bin/sf metrics [<workspace>] [--since YYYY-MM-DD] [--json]  # the Codex gate per job, current and archived: levels, runs, tokens, items by outcome, yield; then the totals (section sf metrics); works without sf serve
 bin/sf guard <workspace> [<rev> | <a>..<b>] [--remote <name>] [--branch <name>] [--mr <ticket>] [--worktree <ticket>] [--history]  # the guard (section Guard): what a push of <rev> (default HEAD) to --remote (default origin) would publish, a range, or --history every commit; each hit with its matched text (a secret's never); exit 1 on hits; works without sf serve
 bin/sf guard install-hook <workspace>          # write the guard's pre-push hook into the workspace's checkout (section Guard); never over a hook it did not write
-bin/sf smoke [--keep] [--timeout-min N] [--budget-usd N]  # the live smoke test (section Live smoke test): one tiny real job from Task check to push on a throwaway repository and state; a pass/fail table; works without sf serve and never touches yours
+bin/sf smoke [--keep] [--timeout-min N] [--budget-usd N]  # the live smoke test (section Live smoke test): one tiny real job from Task check to push on a throwaway repository and state, on the classic engine then on the workflow engine; a pass/fail table; works without sf serve and touches nothing of yours but the classic proof
 bin/sf run <workspace> <ticket>                # the job's runner (section Jobs); sf serve starts it detached, one per job; refused (runner_running) while the job has one
 bin/sf service install|uninstall|status        # sf serve as a systemd user service with its watchdog (section Service); install refuses while an sf serve started by hand answers; run while the service runs, it rewrites the units and restarts the service
 bin/sf update [--check|--abandon] [--no-smoke] # update this Git install to origin/main, drained first, rolled back on a failed build (section Updating the install)
@@ -188,7 +191,7 @@ leave an `sf serve` running fails; an `sf serve` a test expected to refuse fails
 instead of hanging.
 
 Exit codes: 0 ok, 1 error, 2 usage. `sf check-task` exits 0 when the check ran (ready or not
-ready) and 1 when it failed. `sf smoke` exits 0 when every step passed, 1 otherwise. `sf approve`
+ready) and 1 when it failed. `sf smoke` exits 0 when every step of both legs passed, 1 otherwise. `sf approve`
 exits 1 unless the branch was pushed; `sf guard` exits 0 without hits and 1 with hits or an error; `sf mr create` exits 1 when the push or the merge request
 failed (the branch may be pushed then: the output says so).
 
@@ -775,6 +778,53 @@ socket answers it as `bad_request`. The requests of the factory's own steps (`pi
 `digest-run`, `digest-latest`, `mcp-port`, and `check`, `fix` and `clean` under `SF_TEST_HOOKS`)
 are entries of the table without a description, so no `sf` command or help line of their own.
 
+## Workflow engine switch
+
+Each workspace runs the classic engine or the workflow engine (ADR 0006, `src/workspace-engine.ts`);
+the switch decides the engine of jobs claimed after it, and a job keeps the engine its claim froze.
+
+- **Settings.** `<state dir>/workspace-engines/<workspace>.json` (0600 in a 0700 folder): strict
+  JSON `{schema_version: 1, workspace, mode, revision, history}`. A missing file is `classic` at
+  revision 0. A file that is a link, not a regular file, not JSON or not that shape is refused
+  (`engine_settings_invalid`) by every claim, inspection and switch; fix or remove it. Each switch
+  raises `revision` by one and appends `{mode, revision, at, actor: "user", via: "cli" |
+  "dashboard", canaries?}` to `history`; the history is never cut, so the first switch to workflow
+  stays recorded across a rollback.
+- **Canaries.** `sf start <ws> <ticket> --workflow-canary` claims the job on the workflow engine
+  while the workspace is classic, with the workspace's current revision (`job.json`: `engine:
+  "workflow"`, `canary_revision`); on a workflow workspace it is refused (`workspace_not_classic`)
+  before anything is created. Every other start (the dashboard's Start, the run queue, `sf start`,
+  `sf restart`) takes the workspace's mode. A workflow claim runs the workspace's routing: a Task
+  whose `workflow:` names another template or whose `overrides:` change a step's `executor` or
+  `enabled` is refused (`workflow_routing_variant`); `model` and `effort` overrides are allowed.
+- **Inspection.** `sf workflow engine <ws>` prints `workspace:`, `mode:`, `revision:` and the first
+  activation; each `--canary <ticket>` adds the ticket's run: its exact reference
+  `<ticket>@<created_at>`, its state, whether it can be a canary (and why not), whether it shows a
+  review Fix (the checkpoint's applied uses of the frozen `review_fix` edge) and, with an e2e
+  command, a failed e2e spec (a failed e2e result with a screenshot or the `failed_tests` its
+  iteration's e2e record binds to that attempt; a later pass keeps it), each `seen`, `none` or
+  `unavailable`; then the coverage gaps. The shapes are advisory. Read-only, no `sf serve` needed.
+- **Switch.** `sf workflow engine <ws> workflow --yes --canary <ref> --canary <ref> [--canary
+  <ref>]`, through `sf serve`: under its operation lock and `<state dir>/workspace-engines.lock`,
+  each reference must name the ticket's current job, a canary claimed at the current revision, not
+  superseded (its run never left the workflow), in `ready_for_human_review`, `handed_over` or
+  `pushed`; two or three distinct tickets. Refusals: `confirmation_required`, `canary_invalid`,
+  `canary_count`, `canary_not_eligible`, `workspace_not_classic`. A workspace other than
+  `software-factory` needs a recorded first activation of the registered `software-factory`
+  workspace (`factory_first_required`).
+- **Rollback.** `sf workflow engine <ws> classic` switches new claims to classic at once, whatever
+  runs and whatever the workflow's files hold; again it writes nothing. A job running on the
+  workflow engine finishes there, or is reset and started again on classic. With `sf serve` down it
+  runs in the CLI under the same file lock, after the update marker's gate (`update_in_progress`)
+  and the state version check (`state_too_new`). A switch back to workflow needs fresh canaries
+  and the yes.
+- **Dashboard.** Workspaces → **Engine…** on a workspace shows its mode and revision; Preview reads
+  the typed tickets as canaries (`GET api/workspaces/<ws>/engine?canary=<ticket>...`); with two or
+  three eligible runs a checkbox names their exact references, and **Switch to workflow** posts
+  them once it is ticked. On a workflow workspace **Roll back to classic** is one click.
+- Every write prints `workspace:`, `mode:` and `revision:`. A wrong command line exits 2 with the
+  help; a refusal prints `sf: <code>: <message>` and exits 1.
+
 ## Live smoke test
 
 `sf smoke` (SF-090, `src/live-smoke.ts`) runs one tiny real job from start to push against the
@@ -785,14 +835,28 @@ as SF-054's StructuredOutput that never came through the hook). Run it after eve
 sf smoke [--keep] [--timeout-min N] [--budget-usd N]
 ```
 
-- **Where.** One temporary directory (`mkdtemp` under the OS temp dir; its path is the first output
-  line) holds everything: `origin.git`, a bare repository (the only remote: no GitHub or GitLab);
+- **Legs.** The run goes through every step below twice, one leg after the other: `classic` (an
+  ordinary `sf start`: the job runs on the classic engine) then `workflow` (`sf start
+  --workflow-canary`: a canary on the workflow engine), each in its own temporary directory with its
+  own state, config, Git and `sf serve`. The Start step checks that the job record holds the leg's
+  engine. Every row of the output and the table is prefixed `classic/` or `workflow/`. An ordinary
+  failure ends its leg (its Cleanup runs) and the next leg still runs; a halt (a budget, a signal)
+  fails the running step, runs that leg's Cleanup and skips every step of a leg not started. When
+  the classic leg passes, `sf smoke` records it as the classic proof in your state directory
+  (section Health checks; a `classic proof recorded` line, or why not), whatever the workflow leg
+  does next.
+- **Where.** One temporary directory per leg (`mkdtemp` under the OS temp dir; its path is on the
+  line `classic: <dir>` or `workflow: <dir>` when the leg starts) holds everything of that leg: `origin.git`, a bare repository (the only remote: no GitHub or GitLab);
   `work`, its clone on `main` with `greeting.txt` ("hello"), the sandbox probe `probe.mjs` and
   the Task file `.software-factory/SMOKE-1.md` ("Add a second greeting line", plus running the
   probe; `smokeTask(probe)`), committed as `sf-smoke` and pushed; and the `state`, `config` and
   `worktrees` of the run. `config` holds a canary `auth.env` (one line `SF_CANARY=<random>`,
-  never loaded: the children's `SF_ENV_FILE` is an empty file). It needs no `sf serve` of yours
-  and never touches your state, config, workspaces, checkouts or remotes.
+  never loaded: the children's `SF_ENV_FILE` is an empty file); its `workspaces.json` gives the
+  smoke workspace the `test_command` `test -s greeting.txt`, so MR preparation runs the tests (a
+  test command that prints nothing keeps an empty output log, the evidence the workflow's quality
+  floor cites). It
+  needs no `sf serve` of yours and never touches your state (but the classic proof), config,
+  workspaces, checkouts or remotes.
 - **How.** Every step is a child `sf` process with its own `sf serve` on free ports
   (`SF_PORT=0`, `SF_DASHBOARD_PORT=0`): `sf workspace add smoke`, `sf check-task`, `sf start`,
   `sf approve`, the dashboard's page and API with its token, `sf reset`. The children get your
@@ -898,25 +962,30 @@ sf smoke [--keep] [--timeout-min N] [--budget-usd N]
   being sandboxed, but the probe, the file tools and the loaded settings' allow rules run outside
   any sandbox and without the classifier. With `SF_SANDBOX=off` the step is SKIP (`sandbox off`), which counts as
   a pass: the last line then reads `smoke: PASS (sandbox not checked), cost …`.
-- **Budget.** `--timeout-min` (default 20) counts from Setup to the end of Dashboard;
-  `--budget-usd` (default 2) bounds the cost read from the run's state: the `cost_usd` of the
+- **Budget.** Both budgets are the run's, shared by its legs. `--timeout-min` (default 20) counts
+  from the run's start (the classic leg's Setup) to the end of the last Dashboard;
+  `--budget-usd` (default 2) bounds the cost read from the legs' states, the ended leg's spending
+  added to the running one's: the `cost_usd` of the
   published iterations and their reviews plus the Task check's (an estimate of the
   API-equivalent price, as `EST_USD`; a null cost counts 0 and the total says `unknown`). Both
   take a positive decimal number such as `0.05`. Over either, the running child `sf` command's
   process group (it and the Claude Code or Codex it started) gets SIGTERM (SIGKILL after 15 s);
   once the whole group has ended (a `stopped sf <command> and its process group` line), the job
   is aborted, the step fails with `time budget` or
-  `cost budget` and the rest is skipped. Ctrl+C or SIGTERM does the same (`interrupted`), exit 1; one that comes during Cleanup lets
-  Cleanup finish (a second one stops Cleanup's running child `sf` command). A process group is signalled only while a process the smoke saw in it (same
+  `cost budget`, the rest of the leg is skipped up to its Cleanup, and a leg not started is skipped
+  whole. Ctrl+C or SIGTERM does the same (`interrupted`), exit 1; one that comes during a Cleanup lets
+  that Cleanup finish (a second one stops Cleanup's running child `sf` command) and skips the leg not started. A process group is signalled only while a process the smoke saw in it (same
   pid, same start time in `/proc`; for a job runner, the start time its `runner.pid` lock holds) is
   still in it, so a group id reused after the group ended is never hit.
-- **Cost to expect.** One small Task file read, one one-line change, one review, one gate run and
-  one MR text: with `haiku` a small fraction of the default 2 USD (it usually runs on your Claude
-  plan; the gate's tokens on your Codex plan) and a few minutes. The last line says what this run
-  cost: `smoke: PASS, cost <USD>, gate <N> tokens`, or `smoke: FAIL (<n> of 12 steps), ...`.
-- **Output.** One line per step as it ends, then the table (step, PASS / FAIL / SKIP, seconds,
-  detail: cost in USD for the Claude steps, tokens for the gate), then the last line. Exit 0 when
-  every step passed, 1 otherwise, 2 for a usage error.
+- **Cost to expect.** Per leg one small Task file read, one one-line change, one review, one gate
+  run and one MR text: with `haiku` a small fraction of the default 2 USD (it usually runs on your
+  Claude plan; the gate's tokens on your Codex plan) and a few minutes. Below the table one line per
+  started leg says what it cost (`classic: cost <USD>, gate <N> tokens`), and the last line the
+  combined usage: `smoke: PASS, cost <USD>, gate <N> tokens`, or `smoke: FAIL (classic: <n> of 12
+  steps; workflow: PASS), ...` (each leg `PASS`, `<n> of 12 steps`, `interrupted` or `skipped`).
+- **Output.** One line per step and leg as it ends, then the table (step, PASS / FAIL / SKIP,
+  seconds, detail: cost in USD for the Claude steps, tokens for the gate), the legs' usage and the
+  last line. Exit 0 only when every step of both legs passed, 1 otherwise, 2 for a usage error.
 
 ## Service
 
@@ -1082,7 +1151,8 @@ In this order:
    active it runs `systemctl --user restart software-factory`; installed but not active with no
    `sf serve` answering, `systemctl --user start software-factory`. Then it waits up to 60 s for the
    new `sf serve` to answer and runs `sf smoke` of the new install (unless `--no-smoke`) and
-   reports its verdict; a failed smoke is reported (exit 1), nothing is rolled back. A new `sf
+   reports its verdict: the smoke's own output ends with its `smoke: PASS …` line or its failure
+   summary (`smoke: FAIL (classic: …; workflow: …) …`); a failed smoke is reported (exit 1), nothing is rolled back. A new `sf
    serve` that does not answer is `serve_not_started` (the marker stays in `restart_pending`: the
    first `sf serve` that starts resumes the jobs; see `journalctl --user -u software-factory`).
    Without the service (or with it inactive while a hand-started `sf serve` answers) it says to
@@ -1113,7 +1183,7 @@ a new `sf serve` and an old runner.
 ## State format version
 
 The state directory holds `state-version` (SF-101, `src/state-version.ts`), a whole number: the
-format of the state files the factory last wrote. This release writes `12`. `sf serve` and every
+format of the state files the factory last wrote. This release writes `13`. `sf serve` and every
 runner (`sf run`) read it at start: a missing file gets the current version; an equal one goes on;
 a lower one runs the migrations from it to the current one in order (`MIGRATIONS`), then
 writes the new number; a higher one refuses to start with `state_too_new` ("the state
@@ -1141,7 +1211,10 @@ Version 10 (SF-313): `job.json` may hold `quick_fix` (a quick fix under way); it
 changes nothing. Version 11 (SF-314): `job.json` may hold `clean`, `meta.json` `delta` and a stored
 review or gate item `outside_delta`; its migration from 10 changes nothing. Version 12 (SF-355):
 a `job.json` `handover` record may hold `comment_char`; its migration from 11 changes nothing,
-since a record without it set no comment character.
+since a record without it set no comment character. Version 13 (SF-381): `job.json` may hold
+`engine` and `canary_revision` (section Workflow engine switch); its migration from 12 changes
+nothing, since a job without `engine` was claimed on the classic engine and one without
+`canary_revision` is no canary.
 
 A new file or event that no older factory reads, and that changes the meaning of nothing it does
 read, is not a change of the format. So SF-128 kept `STATE_VERSION` at 1: its `tests-<N>.json`
@@ -4591,7 +4664,9 @@ exists.
 What can be checked by a script is checked by one (SF-153): a fixed list of checks that `sf serve`
 runs every 30 s (`logins` hourly) and keeps, and `sf health` runs once in its own process. Each
 answers `{id, label, status, detail, since}`: `status` is `ok`, `down`, `off` (not configured,
-which counts as green) or `recovering` (set only by the recovery, SF-154); `since` is when the
+which counts as green), `recovering` (set only by the recovery, SF-154) or `warning` (yellow, the
+`classic-engine` check only: no recovery, no outage counted toward a notification, no notification;
+`down` takes precedence over it); `since` is when the
 status last changed (`sf health`: the run's time). A check never throws and never hangs its caller:
 each runs within 20 s (its requests and commands within 3 s and 10 s), and one that fails to run is
 `down` with its error. No detail holds a token or the body of a host's answer.
@@ -4608,6 +4683,16 @@ each runs within 20 s (its requests and commands within 3 s and 10 s), and one t
 | `disk` | Disk space | the file system of the state directory or of the worktree root has less than 10 % or less than 5 GB free | — |
 | `sandboxes` | Sandbox leftovers | a fresh orphan scan (the reaper's finder, section Jobs) finds a pid the previous scan found too, so the reaper did not end it: `sf serve` runs the reaper right before each scan, so such a pid outlived a reap; the first scan of a process is never `down` (`sf health` scans twice, 10 s apart, and reaps between them) | — |
 | `digest` | Morning digest | the scheduled digest was missed (a due slot, the latest of today's `times` passed on a digest day, with no scheduled digest started at or after it, more than 30 minutes past: "the digest due at HH:MM did not start"), or the last scheduled digest's record has an `error`; ok names the times ("scheduled at 08:30, 10:45", then the last scheduled digest's start) | no workspace follows (no digest scheduled) |
+| `classic-engine` | Classic engine | never `down` (only when the check fails to run); `warning` when `classic-proof.json` in the state directory is missing, unusable (a link, not a regular file, not JSON or not a proof) or its proof is more than 24 hours old (strictly); `ok` names the proof's UTC time and source ("last classic proof 2026-12-13T09:00:00.000Z (sf smoke)" or "(job app/T-1)") | — |
+
+**The classic proof** (`src/classic-proof.ts`). `classic-proof.json` in the state directory `sf serve`
+reads (mode 0600) holds `schema_version: 1`, `completed_at` (UTC) and `source`: `smoke` when `sf
+smoke`'s classic leg passed (the `sf smoke` process writes it into your state directory, after the
+state version check, never into the smoke's throwaway state; a passing classic leg is recorded
+even when the workflow leg then fails), or `job` with `job: "<workspace>/<ticket>"` when a job on the
+classic engine reaches `ready_for_human_review` or `handed_over` (its `ready` state change; a
+proof that cannot be written is logged and leaves the job ready). Writers take their own lock
+(`classic-proof.lock`) and replace the file atomically, and only with a newer proof.
 
 **`sf health --notify [--force]`** is the watchdog outside `sf serve` (section Service): only the
 MCP endpoint check and the service's systemd state, one notification on each change.
@@ -4616,7 +4701,7 @@ MCP endpoint check and the service's systemd state, one notification on each cha
 runs; `queue` reads `queue.json` and the stored plan checks; it recovers nothing but reaps sandbox
 leftovers between its two orphan scans) and prints one row per check:
 `STATUS LABEL DETAIL`; `--json` prints the list. Exit 0 when every check is `ok` or `off`, 3 when
-any is `recovering` and none `down`, 1 when any is `down`; 2 on a usage error. It takes about 10 s
+any is `recovering` or `warning` and none `down`, 1 when any is `down`; 2 on a usage error. It takes about 10 s
 (the second orphan scan). With the gate on, when Codex's `models_cache.json` (in `CODEX_HOME`,
 else `~/.codex`) lists an upgrade for the gate's model as `sf info` resolves it, both forms also
 print once on stderr `sf health: Codex offers <replacement> in place of <current>. Set
@@ -4624,12 +4709,12 @@ SF_CODEX_MODEL=<replacement>`; a missing or malformed cache, an unknown model or
 nothing. The advice changes neither the report nor the exit code, and `--notify` never gives it.
 
 **The factory pill.** The board's top bar has one pill for the factory (`web/health.ts`): a dot,
-red when any check is `down`, else yellow when any is `recovering`, else green (`off` is green); grey
-before the first result. Beside the dot its words: "N down" (the checks that are `down`), else
-"recovering", else none; then "R/L running" (below). Its title and accessible label say it in full
+red when any check is `down`, else yellow when any is `recovering` or `warning`, else green (`off`
+is green); grey before the first result. Beside the dot its words: "N down" (the checks that are
+`down`), else "recovering", else "warning", else none; then "R/L running" (below). Its title and accessible label say it in full
 ("Factory health: down: MCP endpoint · 2/3 running"). A click opens a popover under it: "N of M
 checks down · checked 12 s ago" (the time since the page last received the checks), the failing
-checks (`down` and `recovering`) first, each with label, detail and "since 10:43" (the date too
+checks (`down`, `recovering` and `warning`) first, each with label, detail and "since 10:43" (the date too
 before today), then the passing ones one line each (dot, label, detail), read again from `GET
 api/health` (the last result as JSON); with the run queue the popover also holds the run limit and
 the reset rule (section The board). A second click, Escape or a click outside closes it. The live
@@ -5759,6 +5844,7 @@ shares; the setup, Task check, task and attachment posts have their own handlers
 | `POST api/digest-settings` | `{"times"?: ["HH:MM", ...], "weekdays_only"?: boolean, "language"?: string}`, at least one key | `Setup.saveDigestSettings` (SF-103, SF-210): only the keys given change; `times` 1 to 4 distinct `HH:MM`, written sorted, a stored `at` removed; bad times or a bad language `400 invalid_digest_settings` ("1 to 4 times, each HH:MM from 00:00 to 23:59, no time twice"); the model stays; result the settings `{times, weekdays_only, language}` |
 | `POST api/digests/run` | `{}` | `Digests.start('manual')` (SF-103): answers at once `{started: true}`; `409 digest_running` while a digest runs; 404 without the digest |
 | `POST api/workspaces/<name>/remove` | `{}` | `Setup.removeWorkspace`; `409 workspace_busy` while the workspace has a live job; result `{removed}` |
+| `POST api/workspaces/<name>/engine` | `{"mode": "classic"}` or `{"mode": "workflow", "yes": true, "canaries": string[]}` | `setWorkspaceEngine` (section Workflow engine switch) under `Execution.exclusive` and the engines' file lock: the rollback, or the switch on the exact `<ticket>@<created_at>` references; result `{workspace, mode, revision, changed}`; `400 confirmation_required`, `400 canary_invalid`, `400 canary_count`, `409 canary_not_eligible`, `409 workspace_not_classic`, `409 factory_first_required`, `409 engine_settings_invalid`, `404 workspace_not_found`; `GET` on the same path (repeated `canary=<ticket>`, no other parameter) is the inspection, `inspectWorkspaceEngine`'s `{workspace, mode, revision, first_activation, history, e2e_configured, canaries, gaps}` |
 | `POST api/tickets` | `{"workspace", "ticket", "title", "request", "owner"?: "chatgpt" \| "claude_code", "jira_points"?: {"issue": string, "raw": number}}` | `Setup.createTicket`: the ticket skeleton through the Task file writer, the request and the Context owner (`chatgpt` when left out) kept for the conversation; result `{workspace, ticket, path, base}`, with `auto_planner: true` when the workspace has it (section Workspace registry); `jira_points` takes no other key (`points` included) and a finite positive `raw`, else `400 invalid_body`; an `issue` that is not the ticket, or a workspace on the classic engine, is `400 invalid_content` (section Issue import, Jira points) |
 | `POST api/tickets/<ws>/<ticket>/owner` | `{"owner": "chatgpt" \| "claude_code"}` | `Setup.setTicketOwner` (the ticket page's *Plan with*): rewrites `<state dir>/requests/<ws>/<ticket>.owner`; the names checked, `409 job_active` while a job of the ticket is live, `404 task_not_found` without a Task file listed as a ticket; result the ticket's row as the tickets payload has it (with `owner` and its `conversation`, without the queue fields); every page gets the tickets again; POST only |
 | `POST api/tickets/<ws>/<ticket>/chat` | `{"url": string \| null}` | `Setup.setPlanningChat` (SF-208, the planning chat link's Save and Remove): writes `<state dir>/requests/<ws>/<ticket>.chat` (null removes it); the names checked, allowed while a job of the ticket is live, `404 task_not_found` without the ticket's active Task file, `400 invalid_chat_link` for anything but a `https://chatgpt.com/` link or a `https://claude.ai/code/<session>` link; result `{workspace, ticket, planning_chat}`; every page gets the tickets and the jobs again; POST only |
@@ -7203,10 +7289,11 @@ JPEG, WebP or GIF by their type or file name) are listed by name, the first 20 o
 name alone, so a crafted link cannot pose as the site's.
 
 **Jira points (workflow engine only).** A workspace's engine is read from
-`<state dir>/workspace-engines/<ws>.json` (`readWorkspaceEngine`, `src/workspace-engine.ts`): a
-JSON object whose `mode` is `classic` or `workflow`, other keys ignored. A missing, unreadable or
-invalid file (a link or anything but a regular file included), or a name that is not a workspace
-name, is `classic`; the factory does not write the file. On `classic` the read, its prompt and its
+`<state dir>/workspace-engines/<ws>.json` (`readWorkspaceEngine`, `src/workspace-engine.ts`): its
+`mode`, from the strict settings only. A missing, unreadable or invalid file (a link or anything
+but a regular file, or one outside the strict schema, the old `{"mode": ...}` shape included), or a
+name that is not a workspace name, is `classic`; `sf workflow engine` and the dashboard's Workspaces drawer write the file
+(section Workflow engine switch). On `classic` the read, its prompt and its
 answer are as above. On `workflow`:
 
 - The prompt asks `getJiraIssue` for `fields: ["*all"]` and `expand: "names"` (for `executeRead`,

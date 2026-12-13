@@ -890,7 +890,10 @@ test('dashboard Approve plan and N points (SF-379) through the real Setup: point
   const env = await newEnv('dash-plan-points');
   const repo = await newRepo(env, 'dash-plan-points-repo', true);
   await mkdir(join(env.state, 'workspace-engines'), { recursive: true });
-  await writeFile(join(env.state, 'workspace-engines', 'app.json'), '{"mode":"workflow"}');
+  await writeFile(join(env.state, 'workspace-engines', 'app.json'), JSON.stringify({
+    schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1,
+    history: [{ mode: 'workflow', revision: 1, at: '2026-12-12T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T09:00:00.000Z', 'C-2@2026-12-12T09:00:00.000Z'] }],
+  }));
   const jobs = new JobStore(env.state);
   // A history whose plan_approved append can be made to fail (the receipt).
   let failReceipt = false;
@@ -1278,5 +1281,63 @@ test('dashboard setup end to end: sf workspace auto-planner switches it, and the
     assert.deepEqual(JSON.parse((await fetchRaw(new URL('api/tickets/app/T-3/planner', base))).body), { session: null, prototypes: [] });
   } finally {
     await stop(served);
+  }
+});
+
+test('dashboard engine: GET api/workspaces/<ws>/engine inspects with repeated canary tickets; POST switches with a strict body under the Origin check, the yes and the exact references; refusals by their codes; the rollback at once, a repeat changes nothing; without the operation lock no POST', async () => {
+  const config = join(temp, 'dash-engine-config');
+  await mkdir(join(config, 'software-factory'), { recursive: true });
+  await mkdir(join(config, 'app'), { recursive: true });
+  await writeFile(join(config, 'workspaces.json'), JSON.stringify({ workspaces: { 'software-factory': { read_checkout: join(config, 'software-factory') }, app: { read_checkout: join(config, 'app') } } }));
+  const previous = process.env.SF_CONFIG_DIR;
+  process.env.SF_CONFIG_DIR = config;
+  const locked: string[] = [];
+  const fake = { ...fakeActions(), exclusive: async <T>(work: (scope: never) => Promise<T>): Promise<T> => {
+    locked.push('exclusive');
+    return work(undefined as never);
+  } };
+  try {
+    await withDashboard('dash-engine', fake, async (dashboard, store) => {
+      const base = dashboard.url;
+      const at = '2026-12-12T10:00:00.000Z';
+      const refs: string[] = [];
+      for (const [workspace, ticket] of [['software-factory', 'C-1'], ['software-factory', 'C-2'], ['app', 'A-1'], ['app', 'A-2']] as const) {
+        await store.jobs.write({ ...store.job, workspace, ticket, state: 'ready_for_human_review', engine: 'workflow', canary_revision: 0, created_at: at, updated_at: at });
+        refs.push(`${ticket}@${at}`);
+      }
+      const read = JSON.parse((await fetchRaw(new URL('api/workspaces/software-factory/engine?canary=C-1&canary=C-2', base))).body);
+      assert.deepEqual([read.workspace, read.mode, read.revision, read.first_activation], ['software-factory', 'classic', 0, null]);
+      assert.deepEqual(read.canaries.map((item: { reference: string; eligible: boolean }) => [item.reference, item.eligible]), [[refs[0], true], [refs[1], true]]);
+      assert.equal((await fetchRaw(new URL('api/workspaces/software-factory/engine?other=1', base))).status, 404);
+      assert.equal((await fetchRaw(new URL('api/workspaces/web/engine', base))).status, 404);
+      assert.equal((await fetchRaw(new URL('api/workspaces/software-factory/engine', base), { method: 'PUT' })).status, 405);
+      const path = 'api/workspaces/software-factory/engine';
+      assert.deepEqual(error(await act(base, path, { mode: 'classic' }, { headers: { origin: '' } })), { status: 403, code: 'invalid_origin' });
+      for (const body of [{ mode: 'workflow', canaries: refs.slice(0, 2) }, { mode: 'workflow', yes: false, canaries: refs.slice(0, 2) }, { mode: 'workflow', yes: true }, { mode: 'workflow', yes: true, canaries: refs.slice(0, 2), confirm: 'x' },
+        { mode: 'classic', yes: true }, { mode: 'other' }, {}, null]) {
+        assert.deepEqual(error(await act(base, path, body)), { status: 400, code: 'invalid_body' }, JSON.stringify(body));
+      }
+      assert.deepEqual(locked, []);
+      assert.deepEqual(error(await act(base, 'api/workspaces/app/engine', { mode: 'workflow', yes: true, canaries: refs.slice(2) })), { status: 409, code: 'factory_first_required' });
+      assert.deepEqual(error(await act(base, path, { mode: 'workflow', yes: true, canaries: [refs[0], 'C-2@2026-12-12T09:00:00.000Z'] })), { status: 409, code: 'canary_not_eligible' });
+      assert.deepEqual(error(await act(base, path, { mode: 'workflow', yes: true, canaries: [refs[0]] })), { status: 400, code: 'canary_count' });
+      assert.deepEqual(result(await act(base, path, { mode: 'workflow', yes: true, canaries: refs.slice(0, 2) })), { workspace: 'software-factory', mode: 'workflow', revision: 1, changed: true });
+      assert.deepEqual(result(await act(base, 'api/workspaces/app/engine', { mode: 'workflow', yes: true, canaries: refs.slice(2) })), { workspace: 'app', mode: 'workflow', revision: 1, changed: true });
+      const settings = JSON.parse(await readFile(join(store.state, 'workspace-engines', 'software-factory.json'), 'utf8'));
+      assert.deepEqual([settings.history[0].via, settings.history[0].actor, settings.history[0].canaries], ['dashboard', 'user', refs.slice(0, 2)]);
+      assert.deepEqual(result(await act(base, path, { mode: 'classic' })), { workspace: 'software-factory', mode: 'classic', revision: 2, changed: true });
+      assert.deepEqual(result(await act(base, path, { mode: 'classic' })), { workspace: 'software-factory', mode: 'classic', revision: 2, changed: false });
+      assert.ok(locked.length >= 5);
+    });
+    // Actions without the operation lock (exclusive): the switch is not offered.
+    await withDashboard('dash-engine-unlocked', fakeActions(), async (dashboard) => {
+      assert.equal((await act(dashboard.url, 'api/workspaces/software-factory/engine', { mode: 'classic' })).status, 404);
+    });
+  } finally {
+    if (previous === undefined) {
+      delete process.env.SF_CONFIG_DIR;
+    } else {
+      process.env.SF_CONFIG_DIR = previous;
+    }
   }
 });

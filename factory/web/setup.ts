@@ -161,8 +161,16 @@ function renderWorkspaces(): void {
     remove.type = 'button';
     remove.disabled = state.setupPending.has('workspace') || row.liveJobs > 0;
     remove.addEventListener('click', () => void removeWorkspace(row.name));
-    line.append(...(row.vision === true ? [tabLink('btn btn-sm', 'Vision ↗', `vision/${encodeURIComponent(row.name)}`)] : []), edit, remove, el('span', 'hint', row.liveJobs > 0 ? `${row.liveJobs} live job${row.liveJobs === 1 ? '' : 's'}: finish or abort them first.` : 'The registration only; nothing on disk changes.'));
+    const engine = el('button', 'btn btn-sm', 'Engine…');
+    engine.type = 'button';
+    engine.disabled = enginePanel?.workspace === row.name;
+    engine.addEventListener('click', () => openEngine(row.name));
+    line.append(...(row.vision === true ? [tabLink('btn btn-sm', 'Vision ↗', `vision/${encodeURIComponent(row.name)}`)] : []), edit, remove, engine, el('span', 'hint', row.liveJobs > 0 ? `${row.liveJobs} live job${row.liveJobs === 1 ? '' : 's'}: finish or abort them first.` : 'The registration only; nothing on disk changes.'));
     item.append(line);
+    // The engine panel (engine.js), kept across redraws so the typed tickets and the confirmation stay.
+    if (enginePanel?.workspace === row.name) {
+      item.append(enginePanel.node);
+    }
     return item;
   }));
   // The existing apps, the App field's suggestions.

@@ -3,7 +3,8 @@
 // filter reads again and an older answer after a newer request is ignored; the weekly table with
 // its per-point series, points, coverage, partial and unknown counts, the actions by kind and the
 // findings at Accept (and the Accepts whose count is unknown); the usage series' partial and unknown
-// counts and a Task's unknown subtotal; a week's Tasks with their timestamps on a click
+// counts and a Task's unknown subtotal; the weeks by engine, each cohort over its own Tasks; a
+// week's Tasks with their engine and timestamps on a click
 // ("Observed landing", then the exact host merge time verbatim or Unknown); the findings of human MR
 // reviews and the recorded linked bugs per week; the coverage with the merges without a landing
 // time and the scan's omissions, with no "Not measured yet" section; the loading, error and empty
@@ -20,7 +21,7 @@ const measure = (value: number | null, known: number, unknown: number) => ({ val
 
 function ticket(name: string, extra: Record<string, unknown> = {}) {
   return {
-    workspace: 'app', ticket: name, points: 3, runs: 2, first_write: '2026-11-02T07:00:00.000Z', first_start: '2026-11-02T08:00:00.000Z', first_ready: '2026-11-03T07:00:00.000Z',
+    workspace: 'app', ticket: name, points: 3, engine: 'classic', runs: 2, first_write: '2026-11-02T07:00:00.000Z', first_start: '2026-11-02T08:00:00.000Z', first_ready: '2026-11-03T07:00:00.000Z',
     landed_at: '2026-11-04T08:30:00.000Z', landing: 'merge_request', merged_at: '2026-11-04T09:29:59.5+01:00', to_merge_s: 178200, to_ready_s: 86400,
     claude_usd: measure(4.5, 3, 1), claude_tokens: measure(1_500_000, 2, 0), codex_tokens: measure(null, 0, 1),
     actions: { say: 2, settle: 1, accept: 1, quick_fix: 0 }, actions_partial: true, findings_at_accept: 2, findings_unknown: 0,
@@ -43,13 +44,24 @@ function week(day: string, tickets: unknown[], extra: Record<string, unknown> = 
   };
 }
 
+// A-2 first landed on the workflow engine.
+const A2 = ticket('A-2', {
+  engine: 'workflow', points: null, landing: 'merged_on_target', merged_at: null, first_write: null, to_merge_s: null, to_ready_s: null, actions_partial: false, findings_unknown: 1,
+  question_responses: { implementer: { answered: 0, duration: measure(null, 0, 0) }, coordinator: { answered: 0, duration: measure(null, 0, 0) } }, plan_approval_count: 0, plan_approval_times: [],
+});
+
 function payload(extra: Record<string, unknown> = {}) {
   return {
     generated_at: '2026-11-12T12:05:00.000Z', workspace: null, workspaces: ['app', 'web'],
-    weeks: [week('2026-11-09', []), week('2026-11-02', [ticket('A-1'), ticket('A-2', {
-      points: null, landing: 'merged_on_target', merged_at: null, first_write: null, to_merge_s: null, to_ready_s: null, actions_partial: false, findings_unknown: 1,
-      question_responses: { implementer: { answered: 0, duration: measure(null, 0, 0) }, coordinator: { answered: 0, duration: measure(null, 0, 0) } }, plan_approval_count: 0, plan_approval_times: [],
-    })], {
+    // Each cohort over its own Tasks: A-1 classic with its 3 points, A-2 workflow without points.
+    engines: {
+      classic: [week('2026-11-09', []), week('2026-11-02', [ticket('A-1')], { human_mr_findings: { findings: 3, covered: 1, pending: 0, gaps: 0 } })],
+      workflow: [week('2026-11-09', []), week('2026-11-02', [A2], {
+        pointed: 0, points: 0, to_merge: series({ unknown: 1, covered: 0 }), claude_usd: series({ covered: 0, partial: 0, unknown: 1, unpointed: 1 }),
+        human_mr_findings: { findings: 0, covered: 0, pending: 0, gaps: 1 }, recorded_linked_bugs: { known: 0, merge_time_known: 0, link_gaps: 0, maturity: 'unknown' },
+      })],
+    },
+    weeks: [week('2026-11-09', []), week('2026-11-02', [ticket('A-1'), A2], {
       findings_unknown: 1, plan_approval_count: 2,
       human_mr_findings: { findings: 3, covered: 1, pending: 0, gaps: 1 }, recorded_linked_bugs: { known: 1, merge_time_known: 1, link_gaps: 0, maturity: 'immature' },
       question_responses: {
@@ -211,14 +223,14 @@ test('goals client: the weekly table, newest first, with per-point series, point
   const detail = opened.querySelector('tr.gl-detail')!;
   assert.equal(detail.querySelector('td')!.getAttribute('colspan'), '16');
   assert.deepEqual(detail.querySelectorAll('thead th').map((th) => th.textContent), [
-    'Task', 'Points', 'Runs', 'First Task write', 'First ready', 'Observed landing', 'Exact host merge time', 'Write → ready', 'Write → landing', 'Claude USD', 'Claude tokens', 'Codex tokens', 'Say / Settle / Accept / Quick fix', 'Findings at Accept',
+    'Task', 'Engine', 'Points', 'Runs', 'First Task write', 'First ready', 'Observed landing', 'Exact host merge time', 'Write → ready', 'Write → landing', 'Claude USD', 'Claude tokens', 'Codex tokens', 'Say / Settle / Accept / Quick fix', 'Findings at Accept',
     'Implementer answers', 'Coordinator answers', 'Plan approvals',
   ]);
   // The host's merge time as the host wrote it, not in local time; Unknown without one.
   assert.deepEqual(rowsOf(detail.querySelector('table')!), [
-    ['app/A-1', '3', '2', '2026-11-02 09:00', '2026-11-03 09:00', '2026-11-04 10:30 (merge request)', '2026-11-04T09:29:59.5+01:00', '1.0d', '2.1d', '$4.50 (partial, 1 unknown)', '1.5M', 'unknown', '2 / 1 / 1 / 0 (partial)', '2',
+    ['app/A-1', 'Classic', '3', '2', '2026-11-02 09:00', '2026-11-03 09:00', '2026-11-04 10:30 (merge request)', '2026-11-04T09:29:59.5+01:00', '1.0d', '2.1d', '$4.50 (partial, 1 unknown)', '1.5M', 'unknown', '2 / 1 / 1 / 0 (partial)', '2',
       '2 · 1.5h', '1 · time unavailable', '2 (2026-11-02 09:30, 2026-11-03 08:00)'],
-    ['app/A-2', 'no points', '2', 'unknown', '2026-11-03 09:00', '2026-11-04 10:30 (on the target)', 'Unknown', 'unknown', 'unknown', '$4.50 (partial, 1 unknown)', '1.5M', 'unknown', '2 / 1 / 1 / 0', '2 (partial, 1 unknown)',
+    ['app/A-2', 'Workflow', 'no points', '2', 'unknown', '2026-11-03 09:00', '2026-11-04 10:30 (on the target)', 'Unknown', 'unknown', 'unknown', '$4.50 (partial, 1 unknown)', '1.5M', 'unknown', '2 / 1 / 1 / 0', '2 (partial, 1 unknown)',
       '0 · time unavailable', '0 · time unavailable', '0'],
   ]);
   const hide = opened.querySelectorAll('button').find((node) => node.textContent === 'Hide Tasks')!;
@@ -243,7 +255,29 @@ test('goals client: the usage series with the Task checks\' and last reviews\' a
   table.querySelectorAll('button').find((node) => node.textContent === 'Show 2 Tasks')!.click();
   await page.flush();
   const detail = sectionOf(page, 'Weekly delivery').querySelector('tr.gl-detail')!;
-  assert.deepEqual(rowsOf(detail.querySelector('table')!).map((cells) => cells.slice(9, 11)), [['$0.00', '12k (partial, 2 unknown)'], ['unknown', 'unknown']]);
+  assert.deepEqual(rowsOf(detail.querySelector('table')!).map((cells) => cells.slice(10, 12)), [['$0.00', '12k (partial, 2 unknown)'], ['unknown', 'unknown']]);
+});
+
+test('goals client: the weeks by engine, a classic and a workflow row per week, each over its own Tasks; weeks the cohorts do not hold are left out', async () => {
+  const page = await openGoals();
+  const section = sectionOf(page, 'By engine');
+  assert.match(section.textContent, /Each Task counts under the engine of the run that first landed it/);
+  const table = section.querySelector('table')!;
+  assert.deepEqual(table.querySelectorAll('thead th').map((th) => th.textContent), [
+    'Week', 'Engine', 'Tasks', 'Points', 'Write → landing', 'Write → ready', 'Claude USD', 'Claude tokens', 'Codex tokens', 'Findings of human MR reviews', 'Recorded linked bugs',
+  ]);
+  const rows = rowsOf(table);
+  assert.deepEqual(rows.map((cells) => cells.slice(0, 4)), [
+    ['2026-11-09', 'Classic', '0', '0 (0 of 0 pointed)'], ['2026-11-09', 'Workflow', '0', '0 (0 of 0 pointed)'],
+    ['2026-11-02', 'Classic', '1', '3 (1 of 1 pointed)'], ['2026-11-02', 'Workflow', '1', '0 (0 of 1 pointed)'],
+  ]);
+  // The workflow cohort's own denominators: its one Task without points, nothing per point.
+  assert.deepEqual(rows[3]!.slice(4, 7), ['—0 pt · 0% covered · 1 unknown', '—0 pt · 0% covered · 1 unknown', '—0 pt · 0% covered · 1 unknown · 1 without points']);
+  assert.deepEqual(rows[2]!.slice(9), ['3 known · 1/1 covered · 0 pending · 0 gaps', '0 known · 0/1 merge times known · 0 link gaps · unknown']);
+  assert.deepEqual(rows[3]!.slice(9), ['0 known · 0/1 covered · 0 pending · 1 gaps', '0 known · 0/1 merge times known · 0 link gaps · unknown']);
+  // A payload whose cohorts hold another week list shows none of their rows.
+  const other = await openGoals(payload({ engines: { classic: [], workflow: [week('2026-10-26', [])] } }));
+  assert.deepEqual(rowsOf(sectionOf(other, 'By engine').querySelector('table')!), []);
 });
 
 test('goals client: the findings of human MR reviews and the recorded linked bugs per week: zero, pending, partial, immature and mature rows', async () => {

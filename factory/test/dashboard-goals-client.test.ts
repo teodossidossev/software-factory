@@ -240,6 +240,38 @@ test('goals client: the weekly table, newest first, with per-point series, point
   assert.equal(sectionOf(page, 'Weekly delivery').querySelector('tr.gl-detail'), null);
 });
 
+test('goals client: the estimated first writes: a positive count in each interval\'s cell of both tables, none for zero; a Task\'s estimated first write labelled; the elapsed time explained', async () => {
+  const estimated = ticket('A-1', { first_write_estimated: true, to_ready_s: null });
+  const recorded = ticket('A-3', { first_write_estimated: false });
+  const intervals = {
+    to_merge: series({ sum: 356400, points: 6, tasks: 2, per_point: 59400, covered: 1, estimated: 3 }),
+    to_ready: series({ sum: 86400, points: 3, tasks: 1, per_point: 28800, covered: 0.5, unknown: 1, estimated: 0 }),
+  };
+  const day = '2026-11-02';
+  const page = await openGoals(payload({
+    weeks: [week(day, [estimated, recorded], intervals)],
+    // A-4, workflow, without points: its estimated time to landing counted, its time to ready unknown.
+    engines: {
+      classic: [week(day, [estimated, recorded], intervals)],
+      workflow: [week(day, [ticket('A-4', { engine: 'workflow', points: null, first_write_estimated: true, to_ready_s: null })], {
+        to_merge: series({ covered: 0, unpointed: 1, estimated: 1 }), to_ready: series({ covered: 0, unknown: 1, estimated: 0 }),
+      })],
+    },
+  }));
+  const weekly = sectionOf(page, 'Weekly delivery');
+  assert.match(weekly.textContent, /Elapsed time runs from the first recorded Task write before the first Start \(writes outside the factory included\); without one, from the start of the first stored Task check, counted as estimated\./);
+  const [row] = rowsOf(weekly.querySelector('table')!);
+  assert.deepEqual(row!.slice(3, 5), ['16.5h / pt6 pt · 100% covered · 3 estimated', '8.0h / pt3 pt · 50% covered · 1 unknown']);
+  assert.deepEqual(rowsOf(sectionOf(page, 'By engine').querySelector('table')!).map((cells) => cells.slice(4, 6)), [
+    ['16.5h / pt6 pt · 100% covered · 3 estimated', '8.0h / pt3 pt · 50% covered · 1 unknown'],
+    ['—0 pt · 0% covered · 1 estimated · 1 without points', '—0 pt · 0% covered · 1 unknown'],
+  ]);
+  weekly.querySelectorAll('button').find((node) => node.textContent === 'Show 2 Tasks')!.click();
+  await page.flush();
+  const detail = sectionOf(page, 'Weekly delivery').querySelector('tr.gl-detail')!;
+  assert.deepEqual(rowsOf(detail.querySelector('table')!).map((cells) => cells[4]), ['2026-11-02 09:00 (estimated: first Task check)', '2026-11-02 09:00']);
+});
+
 test('goals client: the usage series with the Task checks\' and last reviews\' attempts: coverage, partial and unknown counts per week; a Task\'s partial and entirely unknown subtotals', async () => {
   const usage = week('2026-11-02', [
     ticket('A-1', { claude_usd: measure(0, 2, 0), claude_tokens: measure(12_000, 3, 2) }),

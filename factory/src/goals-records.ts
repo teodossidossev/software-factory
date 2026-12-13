@@ -544,10 +544,12 @@ export class GoalsRecords {
   // present when the attempt had a Codex part (a record that could not be read: all three unknown,
   // since it may have had one). Records and sidecars that cannot be read count in unreadable; so does, once, a checks
   // directory that cannot be listed or is not one of its own (a symbolic link), which adds one
-  // attempt of unknown usage for the checks it hides.
-  async checks(workspace: string, ticket: string): Promise<{ attempts: Attempt[]; unreadable: number }> {
+  // attempt of unknown usage for the checks it hides. first_started_at: the earliest valid started_at
+  // of the stored check records read (never a sidecar's), null without one.
+  async checks(workspace: string, ticket: string): Promise<{ attempts: Attempt[]; unreadable: number; first_started_at: string | null }> {
     const dir = join(dirname(this.#jobs.root), 'checks', workspace, ticket);
     let unreadable = 0;
+    let firstStartedAt: string | null = null;
     const classics = new Map<string, Pick<Attempt, 'started_at' | 'usd' | 'codex'> | 'unreadable'>();
     let names: string[] = [];
     try {
@@ -572,7 +574,11 @@ export class GoalsRecords {
         if (!isObject(record)) {
           throw new Error('not a check record');
         }
-        classics.set(stem, { started_at: timeOf(record.started_at), usd: costOf(record.cost_usd), ...(isObject(record.codex) ? { codex: tokensOf(record.codex.tokens) } : {}) });
+        const startedAt = timeOf(record.started_at);
+        if (startedAt !== null && (firstStartedAt === null || Date.parse(startedAt) < Date.parse(firstStartedAt))) {
+          firstStartedAt = startedAt;
+        }
+        classics.set(stem, { started_at: startedAt, usd: costOf(record.cost_usd), ...(isObject(record.codex) ? { codex: tokensOf(record.codex.tokens) } : {}) });
       } catch { // gone, linked or malformed: counted once, an attempt of unknown usage
         unreadable += 1;
         classics.set(stem, 'unreadable');
@@ -589,6 +595,6 @@ export class GoalsRecords {
       const failed = sidecars.failed.filter((entry) => entry.stem === stem).map((entry) => entry.attempt);
       attempts.push(...mergeAttempts('task_check', null, classics.get(stem), own, failed, (result) => ({ ...sidecarClaude('task_check', result), ...(result.metrics.codex !== undefined ? { codex: result.metrics.codex.tokens } : {}) })));
     }
-    return { attempts, unreadable };
+    return { attempts, unreadable, first_started_at: firstStartedAt };
   }
 }

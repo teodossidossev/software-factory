@@ -160,8 +160,7 @@ test('weeks: Tasks by the week of their first landing, per-point ratios over the
   // The week of 2026-11-02: A-1 (2 points) and A-3 (none).
   assert.deepEqual([early!.completed, early!.pointed, early!.points], [2, 1, 2]);
   assert.deepEqual(early!.claude_usd, { sum: 2, points: 2, tasks: 1, per_point: 1, covered: 0.5, partial: 0, unknown: 1, unpointed: 1 });
-  assert.deepEqual(early!.to_merge, { sum: a1.to_merge_s, points: 2, tasks: 1, per_point: a1.to_merge_s! / 2, covered: 0.5, partial: 0, unknown: 0, unpointed: 1 });
-  // The week of 2026-11-09: A-2 (3 points, $3) and W-1 (1 point, $2): $5 over 4 points; neither was ready.
+  assert.deepEqual(early!.to_merge, { sum: a1.to_merge_s, points: 2, tasks: 1, per_point: a1.to_merge_s! / 2, covered: 0.5, partial: 0, unknown: 0, unpointed: 1, estimated: 0 });  // The week of 2026-11-09: A-2 (3 points, $3) and W-1 (1 point, $2): $5 over 4 points; neither was ready.
   assert.deepEqual(late!.claude_usd, { sum: 5, points: 4, tasks: 2, per_point: 1.25, covered: 1, partial: 0, unknown: 0, unpointed: 0 });
   assert.deepEqual([late!.to_ready.tasks, late!.to_ready.unknown, late!.to_ready.per_point], [0, 2, null]);
   assert.deepEqual([late!.codex_tokens.tasks, late!.codex_tokens.per_point], [0, null]);
@@ -176,6 +175,67 @@ test('weeks: Tasks by the week of their first landing, per-point ratios over the
   assert.deepEqual([web.weeks.map((week) => week.week), web.coverage, web.notes.unreadable], [['2026-11-09'], { completed: 1, pointed: 1, undated: [] }, 0]);
   // No identifiers beyond workspace and ticket: no titles, branches or paths.
   assert.ok(!JSON.stringify(all).includes('A-1-x') && !JSON.stringify(all).includes(env.state));
+});
+
+test('the first write: the earliest recorded write before the first Start (a write by file included), else the earliest valid stored Task check start, estimated (never a sidecar\'s); neither, unknown; the estimated counts per interval, unpointed and per engine', async () => {
+  const env = await newEnv('goals-first-write');
+  const jobs = new JobStore(env.state);
+  const ready = on('2026-11-09', '12:00');
+  const landed = on('2026-11-10', '09:00');
+  const landedJob = async (ticket: string, extra: Partial<Job>): Promise<void> => {
+    await makeJob(jobs, 'app', ticket, job('app', ticket, { created_at: on('2026-11-09', '09:00'), ...extra }), [1]);
+    await event(jobs, 'app', ticket, ready, state('ready_for_human_review'));
+    await event(jobs, 'app', ticket, landed, onTarget);
+  };
+  const rows = async (ticket: string, lines: Array<{ ts: string; kind: string; by: string }>): Promise<void> => {
+    const path = new TicketHistory(env.state).path('app', ticket);
+    await mkdir(join(path, '..'), { recursive: true });
+    await writeFile(path, lines.map((line) => JSON.stringify({ ...line, sha256: 'b'.repeat(64) })).join('\n') + '\n');
+  };
+  const check = async (ticket: string, stem: string, startedAt: unknown): Promise<string> => {
+    const dir = join(env.state, 'checks', 'app', ticket);
+    await mkdir(dir, { recursive: true });
+    const path = join(dir, `${stem.repeat(16)}.json`);
+    await writeFile(path, JSON.stringify({ workspace: 'app', ticket, status: 'checked', started_at: startedAt, ended_at: startedAt, cost_usd: 1 }));
+    return path;
+  };
+  // F-1, one point: a write by file at 08:00 before its Start, and an earlier check: the write counts.
+  await rows('F-1', [{ ts: on('2026-11-09', '07:30'), kind: 'fix_added', by: 'factory' }, { ts: on('2026-11-09', '08:00'), kind: 'written', by: 'file' }]);
+  await check('F-1', 'a', on('2026-11-09', '06:00'));
+  await landedJob('F-1', { points: 1 });
+  // F-2, two points, workflow: only a Fix and a write after its Start; its checks: one without a valid
+  // start, 07:00 and 06:00 (read in that order), and an attempt sidecar of 04:00 with no stored record.
+  await rows('F-2', [{ ts: on('2026-11-09', '10:00'), kind: 'fix_added', by: 'factory' }, { ts: on('2026-11-09', '11:00'), kind: 'written', by: 'context_owner' }]);
+  await check('F-2', 'a', 'not a time');
+  await check('F-2', 'b', on('2026-11-09', '07:00'));
+  await check('F-2', 'd', on('2026-11-09', '06:00'));
+  await sidecar(join(env.state, 'checks', 'app', 'F-2', `${'c'.repeat(16)}.json`), 'task_check', null, on('2026-11-09', '04:00'), { cost: 1 });
+  await landedJob('F-2', { points: 2, engine: 'workflow' } as Partial<Job>);
+  // F-3, one point: no history, no check: both intervals unknown.
+  await landedJob('F-3', { points: 1 });
+  // F-4, no points: no history, a check after its first ready: to ready runs backwards, to landing counts.
+  await check('F-4', 'a', on('2026-11-09', '13:00'));
+  await landedJob('F-4', {});
+  // F-5, one point: only a sidecar, no stored record: unknown.
+  await mkdir(join(env.state, 'checks', 'app', 'F-5'), { recursive: true });
+  await sidecar(join(env.state, 'checks', 'app', 'F-5', `${'e'.repeat(16)}.json`), 'task_check', null, on('2026-11-09', '05:00'), { cost: 1 });
+  await landedJob('F-5', { points: 1 });
+
+  const payload = await new Goals(env.state, jobs, { now: () => NOW }).compute({ workspace: null });
+  const row = (ticket: string): GoalsTicket => ticketOf(payload, `app/${ticket}`);
+  assert.deepEqual([row('F-1').first_write, row('F-1').first_write_estimated, row('F-1').to_merge_s, row('F-1').to_ready_s], [on('2026-11-09', '08:00'), false, 25 * 3600, 4 * 3600]);
+  assert.deepEqual([row('F-2').first_write, row('F-2').first_write_estimated, row('F-2').to_merge_s, row('F-2').to_ready_s], [on('2026-11-09', '06:00'), true, 27 * 3600, 6 * 3600]);
+  assert.deepEqual([row('F-3').first_write, row('F-3').first_write_estimated, row('F-3').to_merge_s, row('F-3').to_ready_s], [null, false, null, null]);
+  assert.deepEqual([row('F-4').first_write, row('F-4').first_write_estimated, row('F-4').to_merge_s, row('F-4').to_ready_s], [on('2026-11-09', '13:00'), true, 20 * 3600, null]);
+  assert.deepEqual([row('F-5').first_write, row('F-5').first_write_estimated, row('F-5').to_merge_s], [null, false, null]);
+  // The week: F-1 and F-2 measured with points, F-4 measured without, F-3 and F-5 unknown (and F-4's
+  // backwards to ready); estimated counts F-2 and F-4 for to landing, F-2 alone for to ready.
+  const [week] = payload.weeks;
+  assert.deepEqual(week!.to_merge, { sum: 52 * 3600, points: 3, tasks: 2, per_point: 52 * 3600 / 3, covered: 0.4, partial: 0, unknown: 2, unpointed: 1, estimated: 2 });
+  assert.deepEqual(week!.to_ready, { sum: 10 * 3600, points: 3, tasks: 2, per_point: 10 * 3600 / 3, covered: 0.4, partial: 0, unknown: 3, unpointed: 0, estimated: 1 });
+  // Per engine: F-2 is the workflow cohort's only Task; the classic cohort keeps F-4's estimate.
+  assert.deepEqual([payload.engines.workflow[0]!.to_merge.estimated, payload.engines.workflow[0]!.to_ready.estimated], [1, 1]);
+  assert.deepEqual([payload.engines.classic[0]!.to_merge.estimated, payload.engines.classic[0]!.to_ready.estimated], [1, 0]);
 });
 
 test('answers and approvals: a stop paired with the first linked Say of its own run, duplicates, malformed, missing and backwards pairs; tagged receipts through the landing, general ones left out; one approval per revision; unpointed counts and the denominators; the workspace filter', async () => {

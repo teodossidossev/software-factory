@@ -1058,7 +1058,9 @@ interface GoalsTicket {
   // The engine of the run that first landed.
   engine: GoalsEngine;
   runs: number;
+  // Estimated: the earliest stored Task check's start, without a recorded write before the first Start.
   first_write: string | null;
+  first_write_estimated: boolean;
   first_start: string;
   first_ready: string | null;
   landed_at: string;
@@ -1116,14 +1118,20 @@ interface GoalsSeries {
   unpointed: number;
 }
 
+// The series of an elapsed time, with the Tasks of a known interval whose first write is estimated
+// from a Task check: src/goals.ts GoalsIntervalSeries.
+interface GoalsIntervalSeries extends GoalsSeries {
+  estimated: number;
+}
+
 // One week, Monday first: src/goals.ts GoalsWeek.
 interface GoalsWeek {
   week: string;
   completed: number;
   pointed: number;
   points: number;
-  to_merge: GoalsSeries;
-  to_ready: GoalsSeries;
+  to_merge: GoalsIntervalSeries;
+  to_ready: GoalsIntervalSeries;
   claude_usd: GoalsSeries;
   claude_tokens: GoalsSeries;
   codex_tokens: GoalsSeries;

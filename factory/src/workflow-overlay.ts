@@ -31,7 +31,7 @@ import { type FileHandle, mkdir, open } from 'node:fs/promises';
 import { join } from 'node:path';
 import { writeFileAtomic } from './atomic.js';
 import type { Config } from './config.js';
-import { projectWorkflowView, type WorkflowViewProjection } from './dashboard-workflow.js';
+import { projectWorkflowView, workflowCheckSettings, type WorkflowViewProjection } from './dashboard-workflow.js';
 import { FactoryError } from './errors.js';
 import { withLock } from './pid-lock.js';
 import { loadRegistry, resolveWorkspace, WORKSPACE_NAME_PATTERN, type Workspace } from './registry.js';
@@ -189,7 +189,10 @@ export async function readWorkflowOverlay(workspace: string, configRoot: string)
 async function checkDraft(workspace: string, content: string, { config, configRoot }: OverlayService): Promise<WorkflowViewProjection> {
   const resolved = await floorWorkspace(workspace, configRoot);
   const { loaded } = await validateWorkflowLayers(resolved, config, '', undefined, { configRoot, overlay: { text: content } });
-  return projectWorkflowView(workspace, loaded);
+  // The same registry entry and Config as the page's read (readWorkflowView): the revision's limits and
+  // the plan check's inherited values project alike.
+  const entry = (await loadRegistry(configRoot)).workspaces[workspace];
+  return projectWorkflowView(workspace, loaded, entry, workflowCheckSettings(config));
 }
 
 // The draft checked without reading or writing the workspace's overlay: its projection, or the

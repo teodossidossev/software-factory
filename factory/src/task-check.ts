@@ -9,8 +9,10 @@
 // that are not merged (none when it reads such a prepared commit) and the Task file, and nothing of the Context owner's conversation, the jobs or the ledger; its output is a paraphrase first, then
 // findings, the files it expects to change and a verdict. A check is stored by the sha256 that folds the Task file's images and
 // chain in (taskCheckSha256), and counts while what it read of the ticket it builds on holds (CheckStore.read), under the state directory, never in the work checkout. It only advises: nothing here starts, refuses or changes
-// a job. A Task not written by ChatGPT's write_task is read by Codex too, at the same time in the
-// same checkout (src/task-check-codex.ts), and the record holds both checks. The checked Task text
+// a job. By default a Task not written by ChatGPT's write_task is read by Codex too, at the same time in the
+// same checkout (src/task-check-codex.ts), and the record holds both checks; the workspace's plan check
+// policy (src/task-check-settings.ts, read afresh at every launch) may instead select Claude alone,
+// Codex alone (Codex's check is then the record's primary, in Claude's place) or both. The checked Task text
 // is kept beside its record, and an automatic re-check of a revised not_ready Task may start from the
 // previous check's findings and the Task file's diff (a follow-up: followUpPlan, runTaskCheck).
 import { createHash, randomUUID } from 'node:crypto';
@@ -21,7 +23,7 @@ import type { SandboxSettings, SDKMessage } from '@anthropic-ai/claude-agent-sdk
 import { writeFileAtomic } from './atomic.js';
 import { type BuildsOnRecord, buildsOnChain, buildsOnHolds, buildsOnTarget, chainLines, checkChain, type PreparedPoint, preparedPoint } from './builds-on.js';
 import { attachmentReferences, imageHashes, type ImageRef, type ResolvedImage, resolveImages, writeImages } from './attachments.js';
-import type { Config, ReviewEffort } from './config.js';
+import type { ReviewEffort } from './config.js';
 import { taskStartBranch } from './continues.js';
 import { workspaceDecisionDocs } from './decisions.js';
 import { FactoryError } from './errors.js';
@@ -32,100 +34,32 @@ import { resolveTarget } from './mr.js';
 import { norms } from './norms.js';
 import { checkPrompt } from './prompts.js';
 import type { Workspace } from './registry.js';
-import { runStructuredSession, SEVERITIES, type Severity } from './review.js';
+import { runStructuredSession, SEVERITIES } from './review.js';
 import { collectRules } from './rules-docs.js';
-import { matchesGlob, scopeOf } from './rules.js';
 import { pathDenials, prepareTaskChecksDir, TASK_CHECK_DIR_UNSAFE } from './sandbox-denials.js';
 import type { ClaudeAttemptUsage } from './claude-usage.js';
 import { roleSkillBlocks, type SkillNames } from './skills.js';
 import { checkAttempt, commitCheck, removedAfter } from './task-check-attempt.js';
-import { sliceFindings } from './slices.js';
 import { checkDeniedRules, cutOutsideLinks, guardHooks } from './task-check-guard.js';
-import { type CodexCheck, codexCheckDue, codexCheckLines, type CodexCheckSettings, runCodexCheck } from './task-check-codex.js';
+import { BOTH_REASON, type CodexCheck, codexCheckDue, codexCheckLines, type CodexCheckSettings, runCodexCheck } from './task-check-codex.js';
 import { movedIntoScope, scopeGlobs } from './task-check-recheck.js';
+import { type CheckSettings, POLICY_INVALID, policyProblem, resolveTaskCheckPolicy, type TaskCheckExecutor, type TaskCheckPolicy, withPolicy } from './task-check-settings.js';
+import type { GateTokens } from './jobs.js';
+import type * as z from 'zod/v4';
 import {
-  type CheckFinding, type CheckOutput, type CheckVerdict, checkOutput, CHECK_SCHEMA, checkSchemas, type Estimated, type FindingKind, type FollowUpOutput, type PointsProposal, type PreviousAnswer,
-  POINTS_INSTRUCTION, proposalFor, proposalLines, proposalOf, proposalSource, recordVerdict,
+  changedLineCount, type CheckFinding, type CheckOutput, checkOutput, CHECK_SCHEMA, checkSchemas, type Estimated, FOLLOW_UP_MAX_CHANGED, type FollowUpOutput, lineCount, type PointsProposal, type PreviousAnswer,
+  POINTS_INSTRUCTION, primaryLabel, proposalFor, proposalLines, proposalOf, proposalSource, recordCounts, recordVerdict, settleCheck, severityCounts,
 } from './task-check-output.js';
-import { ARCHIVE_DIR, checkNeed, isDraft, mayTouch, parseFrontMatter, readTask, TASK_DIR, taskDiff, taskScope, TICKET_DESCRIPTION, TICKET_PATTERN } from './task-file.js';
+import { ARCHIVE_DIR, checkNeed, isDraft, parseFrontMatter, readTask, TASK_DIR, taskDiff, TICKET_DESCRIPTION, TICKET_PATTERN } from './task-file.js';
 import { addDetachedWorktree, removeWorktree } from './worktree.js';
 
-// The output schemas, the verdict of a record and the points proposal (src/task-check-output.ts).
+// The output schemas, the verdict of a record, the settling of an output, the counts, the follow-up's
+// diff limit and the points proposal (src/task-check-output.ts).
 export {
-  CHECK_SCHEMA, checkFile, checkFinding, checkOutput, FILE_ACTIONS, FINDING_KIND_DEFINITIONS, FINDING_KINDS, FOLLOW_UP_SCHEMA, followUpFinding, followUpOutput, PREVIOUS_STATUSES, previousAnswer, recordVerdict,
+  CHECK_SCHEMA, changedLineCount, checkFile, checkFinding, checkOutput, checkVerdict, FILE_ACTIONS, FINDING_KIND_DEFINITIONS, FINDING_KINDS, FOLLOW_UP_MAX_CHANGED, FOLLOW_UP_SCHEMA, followUpFinding, followUpOutput,
+  openPrevious, PREVIOUS_STATUSES, previousAnswer, primaryLabel, recordCounts, recordVerdict, scopeFindings, settleCheck, severityCounts,
 } from './task-check-output.js';
 export type { CheckFinding, CheckOutput, CheckVerdict, FindingKind, FollowUpOutput, PointsProposal, PreviousAnswer } from './task-check-output.js';
-
-// The verdict rule: ready when no finding is a blocker or major, whatever the checker wrote.
-export function checkVerdict(findings: readonly CheckFinding[]): CheckVerdict {
-  return findings.some((item) => item.severity !== 'nit') ? 'not_ready' : 'ready';
-}
-
-// A previous finding's id in a follow-up check: F1 for the first.
-const previousId = (index: number): string => `F${index + 1}`;
-const sameId = (given: string | null | undefined, id: string): boolean => given?.trim().toUpperCase() === id;
-
-// The previous findings a follow-up check keeps as they were: each one it did not answer resolved
-// (an answer open, or none) and restated under no finding's previous_id. An id answered both
-// resolved and open counts as open.
-export function openPrevious(output: CheckOutput | FollowUpOutput, previous: readonly CheckFinding[]): CheckFinding[] {
-  const answers = 'previous' in output ? output.previous : [];
-  return previous.filter((_item, index) => {
-    const id = previousId(index);
-    const mine = answers.filter((answer) => sameId(answer.id, id));
-    const resolved = mine.length > 0 && mine.every((answer) => answer.status === 'resolved');
-    const restated = output.findings.some((item: CheckFinding & { previous_id?: string | null }) => sameId(item.previous_id, id));
-    return !resolved && !restated;
-  });
-}
-
-// The findings of the files the checker expects against the Task's scope, when it has one:
-// an expected file outside scope and may_touch is missing (major: the job would get a scope fix
-// item for it), a scope entry no expected file matches is overreach (nit). One the checker gave
-// already (the same kind naming the path) is not repeated.
-export function scopeFindings(task: string, files: CheckOutput['files'], given: readonly CheckFinding[] = []): CheckFinding[] {
-  const fields = parseFrontMatter(task);
-  const scope = fields === undefined ? undefined : taskScope(fields);
-  if (fields === undefined || scope === undefined) {
-    return [];
-  }
-  const touch = mayTouch(fields);
-  const named = (kind: FindingKind, path: string): boolean => given.some((item) => item.kind === kind && (item.where.includes(path) || item.problem.includes(path)));
-  const result: CheckFinding[] = [];
-  for (const file of files) {
-    if (scopeOf(file.path, scope, touch) === 'out' && !named('missing', file.path)) {
-      result.push({
-        kind: 'missing', severity: 'major', where: 'scope:',
-        problem: `${file.path} (${file.action}) is a file the change needs, and scope: does not name it.`,
-        expected: `Add ${file.path} to scope:, or say why it does not change.`,
-      });
-    }
-  }
-  for (const entry of scope) {
-    if (!files.some((file) => file.path === entry || matchesGlob(file.path, entry)) && !named('overreach', entry)) {
-      result.push({
-        kind: 'overreach', severity: 'nit', where: 'scope:',
-        problem: `scope: names ${entry}, and no change the goal needs falls under it.`,
-        expected: `Remove ${entry} from scope:, or say what changes there.`,
-      });
-    }
-  }
-  return result;
-}
-
-// The output as the factory keeps it: a contradiction is always a blocker, the scope differences
-// and the slice findings (src/slices.ts; maxFiles: the norm's slice.change_max_files) are added,
-// and the verdict is the rule's. For a follow-up check (previous: the previous check's findings, in
-// their order), every previous finding it keeps open (openPrevious) is added back unchanged after
-// its own, unless the factory's scope or slice findings give the same one; previous_id is not kept.
-export function settleCheck(task: string, output: CheckOutput | FollowUpOutput, maxFiles?: number, previous: readonly CheckFinding[] = []): CheckOutput {
-  const own = output.findings.map(({ kind, severity, where, problem, expected }): CheckFinding => ({ kind, severity: kind === 'contradiction' ? 'blocker' : severity, where, problem, expected }));
-  const kept = openPrevious(output, previous);
-  const factory = [...scopeFindings(task, output.files, [...own, ...kept]), ...sliceFindings(task, output.files, maxFiles)];
-  const same = (a: CheckFinding, b: CheckFinding): boolean => a.kind === b.kind && a.where === b.where && a.problem === b.problem;
-  const findings = [...own, ...kept.filter((item) => !factory.some((other) => same(item, other))), ...factory];
-  return { paraphrase: output.paraphrase, findings, files: output.files, verdict: checkVerdict(findings) };
-}
 
 // The sha256 of a Task file's text (UTF-8), as write_task reports it.
 export const taskSha256 = (task: string): string => createHash('sha256').update(task, 'utf8').digest('hex');
@@ -157,9 +91,9 @@ export async function currentCheckSha256(workspace: Workspace, ticket: string, t
 // The name of a check's file: the first 16 hex of the Task file's sha256.
 export const checkId = (sha256: string): string => sha256.slice(0, 16);
 
-// A stored check, by the sha256 that folds the Task file's images and builds_on chain in: the output
-// (null when the check failed) or its redacted error, the commit it read: the Task's base, or the
-// prepared commit of the ticket it builds on (null when it failed before), the model, the estimated cost and the times. ok checks
+// A stored check, by the sha256 that folds the Task file's images and builds_on chain in: the primary
+// check's output (null when it failed) or its redacted error, the commit it read: the Task's base, or the
+// prepared commit of the ticket it builds on (null when it failed before), the primary's executor, model and effort, the cost and the times. ok checks
 // have a verdict (its session's skills: SkillNames, the task_check role's); a failed one never counts as ready.
 // builds_on: how the session's prompt used each Task file of the chain, when the Task has one; for a
 // check that read the prepared commit of the ticket its Task builds on, that one entry (prepared,
@@ -173,12 +107,22 @@ export interface CheckRecord extends SkillNames {
   status: 'checked' | 'failed';
   output: CheckOutput | null;
   error: string | null;
+  // Who made the primary check (the workspace's plan check policy, src/task-check-settings.ts):
+  // claude, or codex when the workspace selects Codex alone; an older record has none and is Claude's.
+  executor?: PrimaryExecutor;
+  // The primary's model: Claude's as its session reported it, else the configured one; Codex's as its
+  // run's settings read it; null when unknown. effort: the primary's configured effort (Claude's) or
+  // the reasoning effort its run read (Codex's), null when none; absent on an older record (unknown).
   model: string | null;
+  effort?: string | null;
+  // The Claude USD the check spent (the SDK's estimate; null when a Claude check failed before it was
+  // measured); 0 for a check of Codex alone, whose measure is codex_tokens.
   cost_usd: number | null;
+  codex_tokens?: GateTokens;
   started_at: string;
   ended_at: string;
-  // The Codex check of the same run, when it was due (src/task-check-codex.ts): absent when Codex did
-  // not check this version.
+  // The supplemental Codex check of the same run beside Claude's (src/task-check-codex.ts), when it
+  // was due or the workspace selects both: absent when Codex did not check beside Claude.
   codex?: CodexCheck;
   // How the Claude check ran: full, or follow_up of the previous check (see runTaskCheck), with that
   // record's sha256 and, once its session answered, its answer on each previous finding. A record
@@ -192,13 +136,20 @@ export interface CheckRecord extends SkillNames {
 
 export type CheckMode = 'full' | 'follow_up';
 
+// Who makes a record's primary check.
+export type PrimaryExecutor = 'claude' | 'codex';
+// The primary executor of a record as read: codex, or claude for none (an older record) or any other value.
+export const primaryOf = (record: Pick<CheckRecord, 'executor'>): PrimaryExecutor => (record.executor === 'codex' ? 'codex' : 'claude');
+
 // One check's record and the Task text it checked (runTaskCheck), stored together (CheckStore.write);
-// what its Claude session measured (absent: never launched); cancelled: its signal had aborted by its
+// what its Claude session measured (absent: never launched); launched: a Codex process of it spawned
+// (a check of Codex alone has no Claude usage); cancelled: its signal had aborted by its
 // end; cleanupFailure: its checkout could not be removed once the record was built (commitCheck).
 export interface CheckRun {
   record: CheckRecord;
   task: string;
   usage?: ClaudeAttemptUsage | null;
+  launched?: true;
   cancelled?: true;
   cleanupFailure?: { cause: unknown };
 }
@@ -356,28 +307,6 @@ export function refuseDraft(ticket: string, task: string): void {
   }
 }
 
-// The counts of a check's findings by severity.
-export function severityCounts(output: CheckOutput | null): Record<Severity, number> {
-  const counts: Record<Severity, number> = { blocker: 0, major: 0, nit: 0 };
-  for (const item of output?.findings ?? []) {
-    counts[item.severity] += 1;
-  }
-  return counts;
-}
-
-// The counts of a record's findings by severity: the Claude check's and its Codex part's, a Codex
-// finding with the kind, where and problem of a Claude finding counted once.
-export function recordCounts(record: CheckRecord): Record<Severity, number> {
-  const counts = severityCounts(record.output);
-  const claude = record.output?.findings ?? [];
-  for (const item of record.codex?.output?.findings ?? []) {
-    if (!claude.some((other) => other.kind === item.kind && other.where === item.where && other.problem === item.problem)) {
-      counts[item.severity] += 1;
-    }
-  }
-  return counts;
-}
-
 // What the board shows of a ticket's last check: none, the verdict (ready, not_ready) or failed;
 // not_needed when the current Task file has no check and checkNeed says it needs none, with
 // check_reason, checkNeed's reason (null otherwise); stale when it read another version of the Task
@@ -444,8 +373,16 @@ export interface CheckOptions {
   configDir: string;
   // The worktree root (SF_WORKTREE_ROOT): every job's worktree is off limits too.
   worktreeRoot: string;
-  // The Codex check's settings; absent: no Codex check (SF_TASK_CHECK_CODEX=off).
+  // The Codex check's settings; absent: no Codex check (SF_TASK_CHECK_CODEX=off, and the workspace
+  // selects no Codex).
   codex?: CodexCheckSettings;
+  // The gate's Codex settings whatever SF_TASK_CHECK_CODEX says (checkSettings): what withPolicy
+  // gives a workspace that selects Codex; absent: codex.
+  codexDefaults?: CodexCheckSettings;
+  // Who checks (the workspace's policy, withPolicy): claude, codex (Codex alone, its check the
+  // record's primary) or both (Claude's primary, Codex's beside it); absent: Claude, with Codex beside
+  // it when codex is given and codexCheckDue says so.
+  executor?: TaskCheckExecutor;
   // Whether this check may be a follow-up (followUpPlan): SF_TASK_CHECK_FOLLOW_UP=on, and an
   // automatic check (TaskChecks.startAuto); a manual check is always full.
   followUp?: boolean;
@@ -507,27 +444,6 @@ async function detachedCheckout(checkout: string, commit: string): Promise<Check
   return { root, commit, remove };
 }
 
-// The most a follow-up check's diff may change: added plus removed lines, as a share of the lines of
-// the text the previous check read.
-export const FOLLOW_UP_MAX_CHANGED = 0.4;
-
-// The lines added plus removed in a unified diff (its --- and +++ header lines left out).
-export function changedLineCount(diff: string): number {
-  let count = 0;
-  let inHunk = false;
-  for (const line of diff.split('\n')) {
-    if (line.startsWith('@@')) {
-      inHunk = true;
-    } else if (inHunk && (line.startsWith('+') || line.startsWith('-'))) {
-      count += 1;
-    }
-  }
-  return count;
-}
-
-// The lines of a text, a final newline ending the last one.
-const lineCount = (text: string): number => (text === '' ? 0 : text.split('\n').length - (text.endsWith('\n') ? 1 : 0));
-
 // What a follow-up check starts from: the previous record, its findings and the diff of the Task
 // text it read to the current one.
 export interface FollowUpPlan {
@@ -539,8 +455,8 @@ export interface FollowUpPlan {
 // Whether the check of task (its check sha256 folding in chain, the current chainLines; reading the
 // checkout at commit) is a follow-up of the ticket's previous check, and what it starts from; undefined
 // for a full check. A follow-up only when all of these hold:
-// - the newest stored record of the ticket is a completed Claude check (not failed) whose verdict is
-//   not_ready, and the Task text it read was kept (CheckStore.checkedTask);
+// - the newest stored record of the ticket is a completed check (not failed) whose primary is Claude
+//   (primaryOf) and whose verdict is not_ready, and the Task text it read was kept (CheckStore.checkedTask);
 // - that text, with its images as they are now and the current chain lines, gives that record's
 //   sha256: the builds_on chain (and the images it refers to) did not change;
 // - its commit is commit, or the commits in between touch none of the Task's scope or may_touch
@@ -553,7 +469,7 @@ export async function followUpPlan(store: CheckStore, workspace: Workspace, tick
   try {
     const records = await store.records(workspace.name, ticket);
     const of = records.at(-1);
-    if (of === undefined || of.status !== 'checked' || of.output === null || of.output.verdict !== 'not_ready') {
+    if (of === undefined || primaryOf(of) !== 'claude' || of.status !== 'checked' || of.output === null || of.output.verdict !== 'not_ready') {
       return undefined;
     }
     if (records.length >= 2 && records.slice(-2).every((record) => record.mode === 'follow_up')) {
@@ -618,8 +534,17 @@ export async function runTaskCheck(workspace: Workspace, ticket: string, task: s
   return { ...run, record, cancelled: true, task };
 }
 
+// The Codex settings of a check that selects Codex without any given (a caller without the gate's).
+const NO_CODEX: CodexCheckSettings = { gate: { on: false, reason: 'no Codex settings were given' }, model: undefined, timeoutMs: 1, maxTokens: 0 };
+
 async function checkRecordOf(workspace: Workspace, ticket: string, task: string, options: CheckOptions): Promise<Omit<CheckRun, 'task'>> {
   const startedAt = new Date().toISOString();
+  // The primary check's executor, and its fields on a record made before it ran: its configured model
+  // and effort; a check of Codex alone costs no Claude USD.
+  const primary: PrimaryExecutor = options.executor === 'codex' ? 'codex' : 'claude';
+  const unrun = primary === 'codex'
+    ? { executor: primary, model: options.codex?.model ?? null, effort: options.codex?.effort ?? null, cost_usd: 0 }
+    : { executor: primary, model: options.model ?? null, effort: options.effort ?? null, cost_usd: null };
   // The chain of Tasks it builds on, read once from the Task files (never throws).
   const chain = await buildsOnChain(workspace, ticket, task);
   // The prepared commit of the ticket it builds on, which the check reads in place of the chain's
@@ -636,7 +561,7 @@ async function checkRecordOf(workspace: Workspace, ticket: string, task: string,
     const message = error instanceof FactoryError ? error.message : 'The Task file\'s images could not be read.';
     return { record: {
       workspace: workspace.name, ticket, sha256: taskCheckSha256(task, await imageHashes(imagesDir(workspace, ticket), references), chainLines(chain)), ...reading, commit: null, status: 'failed', output: null,
-      error: message, model: options.model ?? null, cost_usd: null, started_at: startedAt, ended_at: new Date().toISOString(), mode: 'full',
+      error: message, ...unrun, started_at: startedAt, ended_at: new Date().toISOString(), mode: 'full',
     } };
   }
   const lines = chainLines(chain);
@@ -650,22 +575,27 @@ async function checkRecordOf(workspace: Workspace, ticket: string, task: string,
     const message = `${unsafe}The check could not prepare its checkout: ${error instanceof Error ? error.message : String(error)}`;
     return { record: {
       ...fullRecord, commit: null, status: 'failed', output: null, error: new Redactor({ cwd: workspace.workCheckout }).failure(message.slice(0, 1000)),
-      model: options.model ?? null, cost_usd: null, started_at: startedAt, ended_at: new Date().toISOString(),
+      ...unrun, started_at: startedAt, ended_at: new Date().toISOString(),
     } };
   }
+  // Whether a Codex process of the check spawned (CheckRun.launched).
+  let spawned = false;
+  const onSpawn = (): void => {
+    spawned = true;
+  };
   // The check in its checkout, run below: its usage is taken before the checkout is removed.
-  const inCheckout = async (): Promise<Omit<CheckRun, 'task'>> => {
+  const run = async (): Promise<Omit<CheckRun, 'task'>> => {
     const cwd = checkout.root;
-    // A follow-up of the previous check (followUpPlan), when allowed and due; else full.
-    const plan = options.followUp === true ? await followUpPlan(new CheckStore(options.stateDir), workspace, ticket, task, lines, checkout.commit) : undefined;
+    // A follow-up of the previous check (followUpPlan), when allowed and due and Claude checks first; else full.
+    const plan = options.followUp === true && primary === 'claude' ? await followUpPlan(new CheckStore(options.stateDir), workspace, ticket, task, lines, checkout.commit) : undefined;
     const record = plan === undefined ? fullRecord : { ...fullRecord, mode: 'follow_up' as CheckMode, follow_up_of: plan.of.sha256 };
-    // Who proposes the Task's points (never throws): the Claude session estimates for claude only.
+    // Who proposes the Task's points (never throws): the primary check estimates for claude only.
     const source = await proposalSource(workspace.name, options.stateDir, task, ticket);
     const refs = await placeImages(checkout.root, ticket, images);
     const redactor = new Redactor({ cwd });
     // A failed record of the check, with its error, before its session ran.
     const failed = (error: string): Omit<CheckRun, 'task'> => ({ record: {
-      ...record, commit: checkout.commit, status: 'failed', output: null, error, model: options.model ?? null, cost_usd: null, started_at: startedAt, ended_at: new Date().toISOString(),
+      ...record, commit: checkout.commit, status: 'failed', output: null, error, ...unrun, started_at: startedAt, ended_at: new Date().toISOString(),
     } });
     // The Task files of the chain not merged yet, for the prompt; a chain that cannot be used fails
     // the check before any session (its message holds ticket keys only). None at a prepared commit.
@@ -690,8 +620,28 @@ async function checkRecordOf(workspace: Workspace, ticket: string, task: string,
     const signal = options.signal ?? new AbortController().signal;
     // norms never throws: a bad or missing norms.json is the defaults.
     const maxFiles = (await norms(workspace.name, options.configDir)).norms.slice.change_max_files;
-    // The Codex check, when due, runs beside the session; it never throws, and every way out of the
-    // block below waits for it, so the checkout outlives it.
+    const codexRun = { workspace, root: cwd, images: refs.map((ref) => ref.path), stateDir: options.stateDir, worktreeRoot: options.worktreeRoot, configDir: options.configDir, sandbox: options.sandbox !== undefined, signal, onSpawn };
+    // Codex alone: its run is the primary check, with the full prompt and, when it estimates the
+    // Task's points (source claude), POINTS_INSTRUCTION and the estimating schema; never a follow-up.
+    if (primary === 'codex') {
+      const fullPrompt = checkPrompt(ticket, task, rules, skills.text, await workspaceDecisionDocs(workspace.name, cwd, options.configDir), sent.chain, prepared);
+      const schemas = checkSchemas(false, source === 'claude');
+      const part = await runCodexCheck(source === 'claude' ? `${fullPrompt}${POINTS_INSTRUCTION}` : fullPrompt, options.codex ?? NO_CODEX, {
+        ...codexRun, reason: 'the workspace\'s plan check runs Codex', schema: schemas.schema, output: schemas.output as z.ZodType<CheckOutput>, role: 'primary',
+      });
+      const base = {
+        ...record, ...(sent.record.length > 0 ? { builds_on: sent.record } : {}), ...skills.names, commit: checkout.commit, executor: primary, model: part.model, effort: part.reasoning_effort ?? null,
+        cost_usd: 0, codex_tokens: part.tokens, started_at: startedAt, ended_at: part.ended_at,
+      };
+      if (part.status !== 'checked' || part.output === null) {
+        return { record: { ...base, status: 'failed', output: null, error: part.error ?? 'The Codex check failed.' } };
+      }
+      const proposal = proposalOf(source, (part.output as Estimated<CheckOutput>).points_estimate, task, { sha256: record.sha256, ended_at: part.ended_at }, redactor);
+      return { record: { ...base, status: 'checked', output: settleCheck(task, part.output, maxFiles), error: null, ...(proposal === undefined ? {} : { points_proposal: proposal }) } };
+    }
+    // The Codex check beside Claude's, when the workspace selects both, or by default when it is on
+    // (SF_TASK_CHECK_CODEX=auto) and due; it never throws, and every way out of the block below waits
+    // for it, so the checkout outlives it.
     let codex: Promise<CodexCheck> | undefined;
     try {
       const decisions = await workspaceDecisionDocs(workspace.name, cwd, options.configDir);
@@ -700,12 +650,10 @@ async function checkRecordOf(workspace: Workspace, ticket: string, task: string,
       const fullPrompt = checkPrompt(ticket, task, rules, skills.text, decisions, sent.chain, prepared);
       const chosen = plan === undefined ? fullPrompt : checkPrompt(ticket, task, rules, skills.text, decisions, sent.chain, prepared, { findings: plan.findings, diff: plan.diff });
       const prompt = source === 'claude' ? `${chosen}${POINTS_INSTRUCTION}` : chosen;
-      const due = options.codex === undefined ? { due: false as const } : await codexCheckDue(options.stateDir, workspace.name, ticket, task);
+      const due = options.executor === 'both' ? { due: true as const, reason: BOTH_REASON }
+        : options.executor !== undefined || options.codex === undefined ? { due: false as const } : await codexCheckDue(options.stateDir, workspace.name, ticket, task);
       if (due.due) {
-        codex = runCodexCheck(fullPrompt, options.codex!, {
-          workspace, root: cwd, images: refs.map((ref) => ref.path), stateDir: options.stateDir, worktreeRoot: options.worktreeRoot, configDir: options.configDir,
-          sandbox: options.sandbox !== undefined, signal, reason: due.reason, schema: CHECK_SCHEMA, output: checkOutput,
-        });
+        codex = runCodexCheck(fullPrompt, options.codex ?? NO_CODEX, { ...codexRun, reason: due.reason, schema: CHECK_SCHEMA, output: checkOutput });
       }
       outcome = await runStructuredSession(prompt, {
         cwd, claudePath: options.claudePath, sandbox: options.sandbox, model: options.model, effort: options.effort, maxTurns: options.maxTurns,
@@ -729,7 +677,10 @@ async function checkRecordOf(workspace: Workspace, ticket: string, task: string,
     // The Codex part, its output settled by the factory's rules as the Claude check's.
     const part = await codex;
     const codexKey = part === undefined ? {} : { codex: part.output === null ? part : { ...part, output: settleCheck(task, part.output, maxFiles) } };
-    const base = { ...record, ...(sent.record.length > 0 ? { builds_on: sent.record } : {}), ...skills.names, commit: checkout.commit, model: outcome.model ?? options.model ?? null, started_at: startedAt, ended_at: outcome.endedAt, ...codexKey };
+    const base = {
+      ...record, ...(sent.record.length > 0 ? { builds_on: sent.record } : {}), ...skills.names, commit: checkout.commit, executor: primary, model: outcome.model ?? options.model ?? null, effort: options.effort ?? null,
+      started_at: startedAt, ended_at: outcome.endedAt, ...codexKey,
+    };
     const measured = outcome.usage === undefined ? {} : { usage: outcome.usage };
     if (!outcome.ok) {
       return { ...measured, record: { ...base, status: 'failed', output: null, error: redactor.failure(outcome.message), cost_usd: null } };
@@ -739,6 +690,10 @@ async function checkRecordOf(workspace: Workspace, ticket: string, task: string,
     return { ...measured, record: {
       ...base, ...previous, status: 'checked', output: settleCheck(task, outcome.output, maxFiles, plan?.findings), error: null, cost_usd: outcome.costUsd, ...(proposal === undefined ? {} : { points_proposal: proposal }),
     } };
+  };
+  const inCheckout = async (): Promise<Omit<CheckRun, 'task'>> => {
+    const built = await run();
+    return spawned ? { ...built, launched: true } : built;
   };
   return removedAfter(inCheckout, () => checkout.remove());
 }
@@ -772,25 +727,20 @@ export interface CheckView {
   points_proposal?: PointsProposal;
 }
 
-// The check settings of a loaded Config: the review's executable, sandbox, model and effort, the check's
-// turn limit and the directories off limits; with SF_TASK_CHECK_CODEX=auto, the Codex check's from
-// the gate's; followUp: SF_TASK_CHECK_FOLLOW_UP (TaskChecks uses it for its automatic checks only).
-export function checkSettings(config: Config, configDir: string): Omit<CheckOptions, 'signal' | 'onMessage'> {
-  return {
-    claudePath: config.claudePath, sandbox: config.sandbox, model: config.reviewModel, effort: config.reviewEffort, maxTurns: config.taskCheckMaxTurns, rulesMaxBytes: config.rulesMaxBytes,
-    stateDir: config.stateDir, configDir, worktreeRoot: config.worktreeRoot, followUp: config.taskCheckFollowUp === true,
-    ...(config.taskCheckCodex === 'auto' ? { codex: codexSettings(config) } : {}),
-  };
-}
+// The check settings of a Config and of the workspace's plan check policy (src/task-check-settings.ts).
+export {
+  type CheckGate, checkerWords, type CheckSettings, checkSettings, CHECKS_OFF_REASON, codexSettings, gateReader, manualCheckSettings, POLICY_INVALID, policyOf, policyProblem, resolveTaskCheckPolicy, taskCheckGate,
+  type TaskCheckPolicy, withPolicy,
+} from './task-check-settings.js';
 
-// The gate's Codex settings (executable, SF_CODEX_MODEL, SF_CODEX_EFFORT, SF_GATE_TIMEOUT_MS, SF_GATE_MAX_TOKENS):
-// the Codex check's with SF_TASK_CHECK_CODEX=auto, the plan revision's whatever that setting.
-export function codexSettings(config: Pick<Config, 'gate' | 'codexModel' | 'codexEffort' | 'gateTimeoutMs' | 'gateMaxTokens'>): CodexCheckSettings {
-  return { gate: config.gate, model: config.codexModel, effort: config.codexEffort, timeoutMs: config.gateTimeoutMs, maxTokens: config.gateMaxTokens };
-}
+// The refusal of an automatic check whose workspace turned its automatic checks off meanwhile.
+export const CHECKS_OFF = 'task_check_off';
 
-export interface TaskChecksOptions extends Omit<CheckOptions, 'signal' | 'onMessage'> {
+export interface TaskChecksOptions extends CheckSettings {
   resolve: (name: string) => Promise<Workspace>;
+  // The workspace's plan check policy, read afresh at every launch (default: resolveTaskCheckPolicy in
+  // configDir); a policy that cannot be read refuses the check.
+  policy?: (workspace: string) => Promise<TaskCheckPolicy>;
   // Called when a check started by start() or startAuto() has been stored (or has failed to be),
   // or was cancelled: settled.record is the stored record (undefined when none was), settled.auto
   // whether startAuto started it.
@@ -884,19 +834,21 @@ export class TaskChecks {
     }
     let workspace: Workspace;
     let task: string;
+    let settings: CheckSettings;
     try {
       workspace = await this.#options.resolve(name);
       task = await readTask(workspace, ticket);
       refuseDraft(ticket, task);
+      settings = await this.#settings(name, signal !== undefined);
     } catch (error) {
       void tracked();
       this.#end(key, name, ticket, undefined);
       throw error;
     }
     // A manual check is always full; an automatic one may be a follow-up when the setting allows it, unless asked full.
-    const ended = tracked(runTaskCheck(workspace, ticket, task, { ...this.#options, followUp: this.#options.followUp === true && signal !== undefined && !full, ...(signal !== undefined ? { signal } : {}) })
+    const ended = tracked(runTaskCheck(workspace, ticket, task, { ...settings, followUp: settings.followUp === true && signal !== undefined && !full, ...(signal !== undefined ? { signal } : {}) })
       // An automatic check is stored only when no cancel came before the commit (commitCheck).
-      .then(async (run) => ((await commitCheck(this.store, run, this.#options, signal)) === undefined ? undefined : run.record))
+      .then(async (run) => ((await commitCheck(this.store, run, settings, signal)) === undefined ? undefined : run.record))
       .catch((error: unknown) => {
         console.error(error);
         return undefined;
@@ -906,6 +858,23 @@ export class TaskChecks {
         return record;
       }));
     return { started: true, sha256: await currentCheckSha256(workspace, ticket, task), ended };
+  }
+
+  // The settings of a check of the workspace now: its plan check policy read afresh and applied
+  // (withPolicy). A policy that cannot be read refuses the check (task_check_policy_invalid, with a
+  // safe diagnostic); an automatic check (auto) of a workspace that turned them off meanwhile is
+  // refused too (task_check_off). A manual check runs whatever enabled says.
+  async #settings(name: string, auto: boolean): Promise<CheckSettings> {
+    let policy: TaskCheckPolicy;
+    try {
+      policy = await (this.#options.policy ?? ((workspace: string) => resolveTaskCheckPolicy(workspace, this.#options.configDir)))(name);
+    } catch (error) {
+      throw new FactoryError(POLICY_INVALID, policyProblem(name, error));
+    }
+    if (auto && !policy.enabled) {
+      throw new FactoryError(CHECKS_OFF, `The automatic plan checks of ${name} are off.`);
+    }
+    return withPolicy(this.#options, policy);
   }
 
   // The ticket's check no longer runs: onSettled (when it ran: settled) and the observers hear of it.
@@ -967,11 +936,12 @@ export class TaskChecks {
 
 const indent = (text: string, prefix: string): string[] => text.trimEnd().split(/\r?\n/).map((line) => `${prefix}${line}`);
 
-// A check as sf check-task prints it: the paraphrase first, the findings by severity, the files, the
-// Codex part when there is one, and the record's verdict and counts; a failed check with its error.
+// A check as sf check-task prints it: who made the primary check, the paraphrase first, the findings by
+// severity, the files, the supplemental Codex part when there is one, and the record's verdict and
+// counts (recordCounts: a finding both give counted once); a failed check with its error.
 export function checkLines(record: CheckRecord): string[] {
   const head = [
-    `Task check of ${record.workspace}/${record.ticket} (${TASK_DIR}/${record.ticket}.md, sha256 ${checkId(record.sha256)}), model ${record.model ?? 'default'}`,
+    `Task check of ${record.workspace}/${record.ticket} (${TASK_DIR}/${record.ticket}.md, sha256 ${checkId(record.sha256)}), ${primaryLabel(record)}`,
     ...(record.builds_on === undefined ? [] : [`Builds on: ${record.builds_on.map((item) => (item.how === 'prepared' ? `${item.ticket} (prepared ${item.commit.slice(0, 12)})` : `${item.ticket} (${item.how === 'left_out' ? 'left out' : item.how})`)).join(', ')}`]),
   ];
   if (record.status === 'failed' || record.output === null) {

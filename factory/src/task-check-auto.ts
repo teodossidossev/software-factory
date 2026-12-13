@@ -30,6 +30,7 @@ import { type Job, type JobStore, TERMINAL_STATES } from './jobs.js';
 import type { PlanCheck } from './queue.js';
 import type { Workspace } from './registry.js';
 import { type CheckRecord, currentCheckSha256, recordCounts, recordVerdict, type TaskChecks } from './task-check.js';
+import { type CheckGate, DEFAULT_TASK_CHECK_POLICY } from './task-check-settings.js';
 import { priorityRecheck, type QueuedTicket, type Recheck, recheckApplies, Rechecks, SWEEP_MS } from './task-check-recheck.js';
 import { checkNeed, isDraft, observedTaskVersion, readTask, TASK_DIR, TICKET_PATTERN, withTaskWriteLock } from './task-file.js';
 import { TicketHistory } from './ticket-history.js';
@@ -96,7 +97,13 @@ export interface AutoChecksOptions {
   fullDue?: (workspace: string, ticket: string) => Promise<boolean>;
   managed?: (workspace: string, ticket: string) => Promise<boolean>;
   onTaskChanged?: (workspace: string, ticket: string) => void;
+  // The workspace's plan check gate, read afresh (src/task-check-settings.ts): only on lets an
+  // automatic check be triggered by a queued ticket, start or be re-checked. None: always on.
+  gate?: (workspace: string) => Promise<CheckGate>;
 }
+
+// The gate without a reader: on, with the default policy.
+const ALWAYS_ON =(): Promise<CheckGate> => Promise.resolve({ kind: 'on', policy: DEFAULT_TASK_CHECK_POLICY });
 
 // A ticket's automatic check: scheduled (its timer runs), due (fired; waits for a slot or for the
 // ticket's running check to end), starting (being looked at and started) or running. gen counts the
@@ -136,6 +143,7 @@ export class AutoChecks {
   readonly #fullDue: NonNullable<AutoChecksOptions['fullDue']>;
   readonly #managed: NonNullable<AutoChecksOptions['managed']>;
   readonly #onTaskChanged: NonNullable<AutoChecksOptions['onTaskChanged']>;
+  readonly #gate: NonNullable<AutoChecksOptions['gate']>;
   readonly #entries = new Map<string, Entry>();
   // The due tickets, in the order they fired (their last trigger's order).
   #due: string[] = [];
@@ -177,6 +185,7 @@ export class AutoChecks {
     this.#fullDue = options.fullDue ?? (() => Promise.resolve(false));
     this.#managed = options.managed ?? (() => Promise.resolve(false));
     this.#onTaskChanged = options.onTaskChanged ?? (() => {});
+    this.#gate = options.gate ?? ALWAYS_ON;
     this.#sweepMs = options.sweepMs ?? SWEEP_MS;
     // The CheckStore's root is <state>/checks.
     this.#stateDir = dirname(this.#checks.store.root);
@@ -184,6 +193,7 @@ export class AutoChecks {
     const queued = options.queued;
     this.#rechecks = queued === undefined ? undefined : new Rechecks({
       queued, resolve: this.#resolve, store: this.#checks.store, now: options.now ?? Date.now, fullDue: (workspace, ticket) => this.#fullDue(workspace, ticket),
+      allowed: (workspace) => this.automatic(workspace),
       busy: (workspace, ticket) => this.isPending(workspace, ticket) || this.#checks.isRunning(workspace, ticket),
       trigger: (workspace, ticket, recheck) => this.trigger(workspace, ticket, recheck),
     });
@@ -223,12 +233,24 @@ export class AutoChecks {
     this.#entries.set(key, entry);
   }
 
+  // The workspace's plan check gate, read afresh (write_task's answer); never throws.
+  gate(workspace: string): Promise<CheckGate> {
+    return this.#gate(workspace).catch((error: unknown): CheckGate => ({ kind: 'invalid', reason: `The plan check settings of ${workspace} cannot be read: ${error instanceof Error ? error.message : String(error)}` }));
+  }
+
+  // Whether the workspace's automatic checks run: its policy is valid and enabled (the machine's
+  // SF_TASK_CHECK_AUTO is on, or there would be no AutoChecks).
+  async automatic(workspace: string): Promise<boolean> {
+    return (await this.gate(workspace)).kind === 'on';
+  }
+
   // A trigger for a ticket added to the run queue, or found by a pass of it once nothing else holds
   // it: when its current Task file has no check record, it reschedules the ticket's check as every
   // trigger does, a pending one included; nothing when a record of the current version exists, the
-  // Task needs no check or a check of the ticket runs.
+  // Task needs no check, a check of the ticket runs or the workspace's automatic checks are off or
+  // its policy cannot be read.
   async triggerIfUnchecked(workspace: string, ticket: string): Promise<void> {
-    if (this.#checks.isRunning(workspace, ticket)) {
+    if (this.#checks.isRunning(workspace, ticket) || !(await this.automatic(workspace))) {
       return;
     }
     try {
@@ -446,10 +468,13 @@ export class AutoChecks {
     return recheck !== 'moved' && !(await this.#managed(record.workspace, record.ticket));
   }
 
-  // Whether the ticket's check runs now: a Task file that is not a skeleton, has no check record
-  // yet (or one the re-check is for), needs a check, and whose ticket has no running job (a paused
-  // one does not count).
+  // Whether the ticket's check runs now: its workspace's automatic checks are on (a valid, enabled
+  // policy), a Task file that is not a skeleton, has no check record yet (or one the re-check is
+  // for), needs a check, and whose ticket has no running job (a paused one does not count).
   async #shouldRun(workspace: string, ticket: string, recheck: Recheck | undefined): Promise<boolean> {
+    if (!(await this.automatic(workspace))) {
+      return false;
+    }
     let task: string;
     let resolved: Workspace;
     try {
@@ -613,11 +638,13 @@ export class AutoChecks {
 }
 
 // The plan check of a queued ticket (the run queue's planCheck): checking while a check of it runs;
-// not_needed when its current Task file has no check record and needs none (a pending
-// trigger of it never runs); checking while a check of it is pending; else the verdict of the check
-// of its current Task file (none without one) with its blocker and major counts (the Claude
-// check's and its Codex part's, recordCounts).
-export async function planCheck(checks: Pick<TaskChecks, 'view' | 'store'>, auto: Pick<AutoChecks, 'isPending'> | undefined, workspace: string, ticket: string): Promise<PlanCheck> {
+// the verdict of the check of its current Task file, whatever the workspace's policy says, with its
+// blocker and major counts (the primary check's and its Codex part's, recordCounts). Without one:
+// failed when the workspace's plan check policy cannot be read (gate invalid); not_needed when the
+// workspace turned its plan checks off (gate off) and the Task file exists, or when its current Task
+// file needs none (a pending trigger of it never runs); checking while a check of it is pending;
+// else none. gate: the workspace's gate, read afresh (none: always on).
+export async function planCheck(checks: Pick<TaskChecks, 'view' | 'store'>, auto: Pick<AutoChecks, 'isPending'> | undefined, workspace: string, ticket: string, gate?: (workspace: string) => Promise<CheckGate>): Promise<PlanCheck> {
   const view = await checks.view(workspace, ticket);
   if (view.running) {
     return { state: 'checking', blockers: 0, majors: 0 };
@@ -625,7 +652,11 @@ export async function planCheck(checks: Pick<TaskChecks, 'view' | 'store'>, auto
   const record = view.check !== null && !view.stale
     ? view.check
     : view.current_sha256 === null ? undefined : await checks.store.read(workspace, ticket, view.current_sha256);
-  if (record === undefined && view.check_reason !== null) {
+  const policy = record === undefined && gate !== undefined ? (await gate(workspace).catch((): CheckGate => ({ kind: 'invalid', reason: '' }))).kind : 'on';
+  if (policy === 'invalid') {
+    return { state: 'failed', blockers: 0, majors: 0 };
+  }
+  if (record === undefined && ((policy === 'off' && view.current_sha256 !== null) || view.check_reason !== null)) {
     return { state: 'not_needed', blockers: 0, majors: 0 };
   }
   if (auto?.isPending(workspace, ticket) === true) {

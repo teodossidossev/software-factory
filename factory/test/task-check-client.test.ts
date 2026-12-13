@@ -143,7 +143,8 @@ test('check client: the planned ticket page shows the check in its Plan check ca
   assert.match(box.textContent, /What the checker understoodThe Task greets the reader\.Show all/);
   assert.equal(box.querySelector('summary')!.textContent, 'Files the checker expects to change (1)');
   assert.equal(box.querySelector('.chipx')!.textContent, '~ README.md');
-  assert.match(box.textContent, /· fake-model · \$0\.01/);
+  // A record without an executor is Claude's, of unknown effort.
+  assert.match(box.textContent, /· checked by Claude \(fake-model, effort unknown\) · \$0\.01/);
   // The header's line and button say it too.
   assert.match(page.$('ticket').querySelector('.t2')!.textContent, /Plan not ready: 1 blocker, 0 majors · the plan changed after this check/);
   assert.equal(page.$('ticket').querySelectorAll('button').find((node) => node.dataset.tk === 'check')!.textContent, 'Check again');

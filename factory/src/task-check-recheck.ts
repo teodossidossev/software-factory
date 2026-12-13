@@ -67,6 +67,10 @@ export interface RecheckOptions {
   // Whether a plan revision's re-check of the ticket is awaited (src/plan-revision.ts): its failed
   // check is retried even when checkNeed says it needs none.
   fullDue?: (workspace: string, ticket: string) => Promise<boolean>;
+  // Whether the workspace's automatic checks run (a valid, enabled plan check policy): no retry or
+  // re-check of a ticket of a workspace whose checks are off or whose policy cannot be read, and no
+  // retry follows its failed check. None: always.
+  allowed?: (workspace: string) => Promise<boolean>;
 }
 
 // One look at a queued ticket: its workspace, base (or continues), scope globs and current check record.
@@ -133,10 +137,10 @@ export class Rechecks {
     this.#retries.set(retryKey(record), (this.#retries.get(retryKey(record)) ?? 0) + 1);
   }
 
-  // Whether a retry follows this failed automatic check: its ticket is queued, not forced, and
-  // the retries of this Task text that ran are below MAX_RETRIES.
+  // Whether a retry follows this failed automatic check: its ticket is queued, not forced, its
+  // workspace's automatic checks run (allowed), and the retries of this Task text that ran are below MAX_RETRIES.
   async retryFollows(record: CheckRecord): Promise<boolean> {
-    if ((this.#retries.get(retryKey(record)) ?? 0) >= MAX_RETRIES) {
+    if ((this.#retries.get(retryKey(record)) ?? 0) >= MAX_RETRIES || !(await this.#allowed(record.workspace))) {
       return false;
     }
     const queued = await this.#options.queued();
@@ -176,10 +180,18 @@ export class Rechecks {
     }
   }
 
+  // Whether the workspace's automatic checks run; a reader that throws counts as no.
+  async #allowed(workspace: string): Promise<boolean> {
+    return this.#options.allowed === undefined || (await this.#options.allowed(workspace).catch(() => false));
+  }
+
   // The ticket's Task file and the record of its current text; undefined when there is none, the
-  // file is missing or a draft, or it needs no check.
+  // file is missing or a draft, it needs no check, or its workspace's automatic checks do not run.
   async #look(name: string, ticket: string): Promise<Look | undefined> {
     try {
+      if (!(await this.#allowed(name))) {
+        return undefined;
+      }
       const workspace = await this.#options.resolve(name);
       const task = await readTask(workspace, ticket);
       if (isDraft(task) || (!checkNeed(task, name).needed && (await this.#options.fullDue?.(name, ticket)) !== true)) {

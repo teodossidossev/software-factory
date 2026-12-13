@@ -113,6 +113,9 @@ export interface GateOptions {
   platform?: NodeJS.Platform;
   // The architecture (default process.arch): the wrapper's socket filter holds on x64 and arm64.
   arch?: NodeJS.Architecture;
+  // Called once Codex's process has spawned (a Task check's caller: the attempt was launched); a
+  // failing call changes nothing of the outcome.
+  onSpawn?: () => void;
 }
 
 // What one codex exec run is for: its noun in the messages ("gate", "Codex check"), the schema
@@ -204,9 +207,10 @@ export function codexHome(env: NodeJS.ProcessEnv = process.env): string {
   return env.CODEX_HOME || join(env.HOME || homedir(), '.codex');
 }
 
-// Where a Codex setting came from: env (SF_CODEX_MODEL, SF_CODEX_EFFORT), config (config.toml's top
-// level), config:<name> (its [profiles.<name>] table, selected by its top-level profile) or unknown.
-export type CodexSettingSource = 'env' | 'config' | `config:${string}` | 'unknown';
+// Where a Codex setting came from: env (SF_CODEX_MODEL, SF_CODEX_EFFORT), overlay (a workspace
+// workflow's plan check policy, src/task-check-settings.ts), config (config.toml's top level),
+// config:<name> (its [profiles.<name>] table, selected by its top-level profile) or unknown.
+export type CodexSettingSource = 'env' | 'overlay' | 'config' | `config:${string}` | 'unknown';
 
 // The model and reasoning effort one Codex run uses, each with its source; null when unknown.
 export interface CodexRunSettings {
@@ -545,6 +549,13 @@ export async function runCodex<T>(prompt: string, options: GateOptions, task: Co
     };
     child.once('error', (error) => finish({ spawnError: error }));
     child.once('close', (code, signal) => finish({ code, signal }));
+    child.once('spawn', () => {
+      try {
+        options.onSpawn?.();
+      } catch (error) {
+        console.error(error);
+      }
+    });
   });
   await delivered;
   // The outcome from the run and its output file, which goes once read: the verdict the

@@ -18,7 +18,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { Config } from '../src/config.js';
-import { readWorkflowView } from '../src/dashboard-workflow.js';
+import { NOT_SHOWN, readWorkflowView } from '../src/dashboard-workflow.js';
 import { FactoryError } from '../src/errors.js';
 import { saveRegistry } from '../src/registry.js';
 import { loadWorkflow, workflowOverlayPath } from '../src/workflow.js';
@@ -94,7 +94,8 @@ test('Preview: a valid draft\'s projection is the one the Workflow page reads on
   assert.equal(preview.valid, true);
   assert.equal(await stat(join(root, 'workflows')).then(() => true, () => false), false, 'Preview writes nothing');
   const saved = await saveWorkflowOverlay('app', draft, null, service);
-  const view = await readWorkflowView('app', root);
+  // The page's read with sf serve's Config, as Preview and Save have it (the plan check's inherited values).
+  const view = await readWorkflowView('app', root, false, CONFIG);
   assert.deepEqual(preview.valid && preview.projection, view?.selection);
   assert.deepEqual(saved.projection, view?.selection);
 
@@ -120,6 +121,34 @@ test('Preview: a valid draft\'s projection is the one the Workflow page reads on
   for (const reply of [schema, graph, floor]) {
     assert.ok(!JSON.stringify(reply).includes('SENTINEL') && !JSON.stringify(reply).includes(root));
   }
+});
+
+test('the plan check\'s policy (SF-412): GET, Preview and Save answer the same projection with sf serve\'s Config, the policy from overlay, a model shaped like a path not shown in any; a refused field is overlay_invalid at its line', async () => {
+  const { root, service, repo } = await settings('ov-policy');
+  // plan_revision registered: the revision loop's rounds project alike in all three.
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, plan_revision: { rounds: 3 } }, web: { read_checkout: repo } } }, root);
+  const draft =`${STARTER}planning:\n  task_check:\n    executor: codex\n    codex: {model: a/b/c, effort: high}\n`;
+  const preview = await previewWorkflowOverlay('app', draft, service);
+  assert.equal(preview.valid, true);
+  const saved = await saveWorkflowOverlay('app', draft, null, service);
+  const view = await readWorkflowView('app', root, false, CONFIG);
+  assert.deepEqual(preview.valid && preview.projection, view?.selection);
+  assert.deepEqual(saved.projection, view?.selection);
+  const selection = view?.selection;
+  const loops = selection?.state === 'ok' ? selection.planning!.stages.flatMap((stage) => stage.loop === null ? [] : [[stage.loop.cap, stage.loop.rounds]]) : [];
+  assert.deepEqual(loops, [['plan_revision.rounds', 3]]);
+  const policy = selection?.state === 'ok' ? selection.planning!.stages.find((stage) => stage.id === 'task_check')!.policy : null;
+  assert.deepEqual([policy?.executor, policy?.codex.model, policy?.codex.effort, policy?.codex_beside], [
+    { value: 'codex', from: 'overlay', setting: null }, { value: NOT_SHOWN, from: 'overlay', setting: null }, { value: 'high', from: 'overlay', setting: null }, null,
+  ]);
+  // CONFIG has the automatic checks off; Claude's effort is the default high.
+  assert.deepEqual([policy?.automatic.value, policy?.claude.effort.value], ['off', 'high']);
+  assert.match(selection?.state === 'ok' ? selection.yaml : '', /\nplanning:\n {2}task_check:\n {4}executor: codex\n {4}codex:\n {6}model: "<may be a path: not shown>"\n {6}effort: high\n/);
+  for (const reply of [preview, saved, view]) {
+    assert.ok(!JSON.stringify(reply).includes('a/b/c'));
+  }
+  const refused = await previewWorkflowOverlay('app', `${STARTER}planning:\n  task_check:\n    executor: gemini\n`, service);
+  assert.deepEqual(refused, { valid: false, diagnostic: { code: 'overlay_invalid', message: 'Expected "claude" or "codex" or "both".', line: 5, column: 5 } });
 });
 
 test('Save: refused drafts are overlay_invalid with the message only and keep the file; the exact bytes are written at 0600 in a folder made at 0700; the templates never change', async () => {

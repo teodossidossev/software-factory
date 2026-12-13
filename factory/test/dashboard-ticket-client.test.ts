@@ -218,7 +218,7 @@ test('ticket client: the plan check in words: not checked, checking, ready, not 
     assert.equal(box.querySelector('h3')!.textContent, title);
     assert.deepEqual(box.querySelectorAll('p').map((node) => node.textContent), lines, title);
     assert.equal(action(page, 'check').textContent, label);
-    assert.equal(hint(box), 'A read-only Claude session reads only this plan and the code, and says whether an Implementer could build it without making a design decision of its own. About $0.50. It only advises.');
+    assert.equal(hint(box), 'A read-only session (Claude, Codex or both, as the workspace\'s Workflow chooses) reads only this plan and the code, and says whether an Implementer could build it without making a design decision of its own. About $0.50 when Claude checks. It only advises.');
   }
   const page = await openTicketPage([row], payload(row, { check: VIEW({ paraphrase: 'Long paraphrase.', verdict: 'not_ready', files: [{ path: 'a.ts', action: 'create' }, { path: 'b.ts', action: 'delete' }], findings: FINDINGS }) }));
   const box = cardOf(page, /^Plan check/);
@@ -232,7 +232,7 @@ test('ticket client: the plan check in words: not checked, checking, ready, not 
   action(page, 'para').click();
   assert.deepEqual([cardOf(page, /^Plan check/).querySelector('.para')!.className, action(page, 'para').textContent], ['prose para', 'Show less']);
   assert.deepEqual(cardOf(page, /^Plan check/).querySelectorAll('.chipx').map((chip) => chip.textContent), ['+ a.ts', '− b.ts']);
-  assert.match(cardOf(page, /^Plan check/).textContent, /Nov 5, 10:03 · claude-x · \$0\.48/);
+  assert.match(cardOf(page, /^Plan check/).textContent, /Nov 5, 10:03 · checked by Claude \(claude-x, effort unknown\) · \$0\.48/);
   // Check again: today's route, once; Checking… until the check's end comes with the stream.
   action(page, 'check').click();
   await page.flush();

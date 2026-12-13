@@ -35,11 +35,12 @@ async function recordAttempt(store: CheckStore, run: CheckRun, settings: CheckRu
 // a cancel came first), then its unified result with settings, the review's model and effort. A run
 // whose checkout could not be removed (cleanupFailure) commits nothing: its result says cleanup
 // failed and its error is thrown. A commit that throws: its result says commit failed, and the
-// error is thrown. A cancel (run.cancelled, or one writeUnless saw) once the session was launched:
-// its result says cancelled; before it was launched, there is no result (with no signal, the
+// error is thrown. A cancel (run.cancelled, or one writeUnless saw) once a session was launched
+// (Claude's, with its usage, or a Codex process of the check: run.launched): its result says
+// cancelled; before either was launched, there is no result (with no signal, the
 // record is still written). Otherwise the result has the record's effective verdict.
 export async function commitCheck(store: CheckStore, run: CheckRun, settings: CheckRunSettings, signal?: AbortSignal): Promise<string | undefined> {
-  const launched = run.usage !== undefined;
+  const launched = run.usage !== undefined || run.launched === true;
   const shadow = async (reason?: ReviewFailureReason): Promise<void> => {
     if (launched || run.cancelled !== true) {
       await recordAttempt(store, run, settings, reason);

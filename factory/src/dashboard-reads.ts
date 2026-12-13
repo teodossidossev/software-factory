@@ -376,9 +376,10 @@ export function readHandlers(ctx: DashboardContext) {
   }
 
   // GET api/workflows[?workspace=<name>]: the Workflow page's payload (readWorkflowView), from the
-  // editor's settings folder when the editor is configured; can_edit_overlay true only then and on
-  // the local listener. Any other key, a repeated key, a bad name or a workspace not registered is
-  // an empty 404.
+  // editor's settings folder when the editor is configured, with sf serve's Config (the editor's:
+  // the values the plan check inherits, as Preview and Save project them); can_edit_overlay true only
+  // then and on the local listener. Any other key, a repeated key, a bad name or a workspace not
+  // registered is an empty 404.
   async function workflowsView(res: ServerResponse, query: URLSearchParams, remote: boolean): Promise<void> {
     const keys = [...query.keys()];
     const workspace = query.get('workspace');
@@ -386,7 +387,7 @@ export function readHandlers(ctx: DashboardContext) {
       empty(res, 404);
       return;
     }
-    await hostRead(res, readWorkflowView(workspace ?? undefined, workflowEditor?.configRoot, workflowEditor !== undefined && !remote));
+    await hostRead(res, readWorkflowView(workspace ?? undefined, workflowEditor?.configRoot, workflowEditor !== undefined && !remote, workflowEditor?.config));
   }
 
   // GET api/jobs/<ws>/<ticket>/changes: the base and the published iterations; with

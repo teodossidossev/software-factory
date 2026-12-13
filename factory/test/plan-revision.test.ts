@@ -16,9 +16,10 @@ import { answerQuestion, askQuestion, MAX_QUESTION_CHARS, readCoordinator } from
 import { FactoryError } from '../src/errors.js';
 import { type CodexTask, GATE_SANDBOX_UNAVAILABLE, type GateOptions, runCodex } from '../src/gate.js';
 import { prepareRevision, type RevisionTarget } from '../src/plan-revision.js';
+import { boundaryAnswer } from '../src/plan-revision-admission.js';
 import { REVISION_DIR, RevisionFiles } from '../src/queue-store.js';
 import type { Workspace } from '../src/registry.js';
-import { type CheckRecord, checkoutAtCommit, checkSettings, codexSettings, taskSha256 } from '../src/task-check.js';
+import { type CheckRecord, checkoutAtCommit, checkSettings, codexSettings, taskSha256, withPolicy } from '../src/task-check.js';
 import {
   capQuestion, type CodexCheckSettings, combinedCounts, coordinatorQuestions, droppedProtected, protectedLines, REVISION_SCHEMA, revisionQuestion, REVISION_TOOLS_SENTENCE, type RevisionCheckout, revisionFindings, revisionOutput, revisionPrompt, type RevisionRun, runRevision,
 } from '../src/task-check-codex.js';
@@ -286,6 +287,38 @@ test('codexSettings are the gate\'s whatever SF_TASK_CHECK_CODEX says: with the 
   const settings = codexSettings(config);
   assert.deepEqual(settings, { gate: config.gate, model: 'gpt-y', effort: config.codexEffort, timeoutMs: 900_000, maxTokens: config.gateMaxTokens });
   assert.deepEqual(checkSettings({ ...config, taskCheckCodex: 'auto' }, temp).codex, settings);
+});
+
+test('SF-412: the revision keeps the gate\'s Codex settings whatever the workspace\'s plan check policy says: a policy selecting Codex with its own model and effort changes the check\'s settings, never codexSettings or the settings it was applied to', () => {
+  const config = loadConfig({ ...process.env, SF_TASK_CHECK_CODEX: 'off', SF_CODEX_MODEL: 'gpt-y', SF_CODEX_EFFORT: 'low' });
+  const base = checkSettings(config, temp);
+  const before = JSON.stringify(base);
+  const applied = withPolicy(base, { enabled: true, executor: 'codex', claude: { effort: 'max' }, codex: { model: 'gpt-overlay', effort: 'xhigh' } });
+  assert.deepEqual([applied.executor, applied.codex?.model, applied.codex?.effort, applied.codex?.overlay, applied.effort], ['codex', 'gpt-overlay', 'xhigh', { model: true, effort: true }, 'max']);
+  assert.equal(JSON.stringify(base), before);
+  assert.deepEqual(codexSettings(config), { gate: config.gate, model: 'gpt-y', effort: 'low', timeoutMs: config.gateTimeoutMs, maxTokens: config.gateMaxTokens });
+  assert.deepEqual(base.codexDefaults, codexSettings(config));
+  // Omitted: the switch off keeps Codex out of the check; claude drops it whatever the switch.
+  assert.equal(withPolicy(base, { enabled: true, executor: undefined, claude: {}, codex: { model: 'gpt-overlay' } }).codex, undefined);
+  assert.equal(withPolicy(checkSettings({ ...config, taskCheckCodex: 'auto' }, temp), { enabled: true, executor: 'claude', claude: {}, codex: {} }).codex, undefined);
+  // Each omitted field inherits its own setting: only the model from the overlay.
+  const partial = withPolicy(checkSettings({ ...config, taskCheckCodex: 'auto' }, temp), { enabled: true, executor: undefined, claude: {}, codex: { model: 'gpt-overlay' } });
+  assert.deepEqual([partial.codex?.model, partial.codex?.effort, partial.codex?.overlay, partial.model, partial.effort], ['gpt-overlay', 'low', { model: true }, config.reviewModel, config.reviewEffort]);
+});
+
+test('SF-412: only a completed full check with status checked that started after a boundary answers it: an earlier check, a failed one and a follow-up do not (a failed one is a result: failed_after); a manual check, always full, does', () => {
+  const boundary = { text_sha256: taskSha256(TASK), at: '2026-12-13T10:00:00.000Z', reason: 'after_revision' as const };
+  const at = (startedAt: string, fields: Partial<CheckRecord> = {}): CheckRecord => ({ ...record(), started_at: startedAt, mode: 'full', ...fields });
+  assert.equal(boundaryAnswer(undefined, boundary), 'awaited');
+  assert.equal(boundaryAnswer(at('2026-12-13T09:59:59.999Z'), boundary), 'awaited');
+  assert.equal(boundaryAnswer(at('2026-12-13T10:00:00.000Z'), boundary), 'awaited');
+  assert.equal(boundaryAnswer(at('2026-12-13T10:00:00.001Z', { status: 'failed', output: null }), boundary), 'failed_after');
+  assert.equal(boundaryAnswer(at('2026-12-13T10:00:00.001Z', { mode: 'follow_up' }), boundary), 'awaited');
+  assert.equal(boundaryAnswer(at('2026-12-13T10:00:00.001Z'), boundary), 'answered');
+  // A record without mode counts as full; a Codex primary's check answers like Claude's.
+  const { mode: _mode, ...legacy } = at('2026-12-13T10:00:01.000Z');
+  assert.equal(boundaryAnswer(legacy, { ...boundary, reason: 'after_landing' }), 'answered');
+  assert.equal(boundaryAnswer(at('2026-12-13T10:00:01.000Z', { executor: 'codex', codex_tokens: { input: 1, cached_input: 0, output: 1 } }), boundary), 'answered');
 });
 
 test('prepareRevision makes the checkout at the record\'s exact commit (not the base\'s tip) and its removal takes it away; a commit the checkout lacks or that is none is commit_not_found', async () => {

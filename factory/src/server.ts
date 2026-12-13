@@ -417,8 +417,9 @@ const relativePath = (what: string) => z.string().min(1).max(MAX_PATH_LENGTH).de
 // and the stored checks (write_task's already_checked).
 export type ServerChecks = Pick<TaskChecks, 'current' | 'isRunning' | 'store'>;
 
-// The automatic Task checks: write_task triggers one; task_check says whether one is pending.
-export type ServerAutoChecks = Pick<AutoChecks, 'trigger' | 'isPending'>;
+// The automatic Task checks: write_task triggers one, after reading the workspace's plan check gate
+// (none: always on); task_check says whether one is pending.
+export type ServerAutoChecks = Pick<AutoChecks, 'trigger' | 'isPending'> & Partial<Pick<AutoChecks, 'gate'>>;
 
 // What write_task says of the automatic check of the Task file it wrote.
 export const WRITE_CHECK_STATES = ['scheduled', 'off', 'already_checked', 'draft', 'not_needed'] as const;
@@ -561,8 +562,9 @@ function createMcpServer(
       description:
         `Creates or replaces the Task file .software-factory/<ticket>.md in the workspace's work checkout. content is Markdown starting with a front-matter block ("---" lines) containing ticket ` +
         `(equal to the ticket argument), title and base; at most ${MAX_TASK_BYTES} bytes. The folder is kept out of Git through .git/info/exclude. Returns the checkout-relative path, created or ` +
-        `replaced, byte count and sha256, and check: what happens to the automatic Task check of what was written: scheduled (it starts after check_after_seconds, ${CHECK_AFTER_SECONDS}), off, ` +
-        `already_checked (this exact text has a check), draft (a skeleton is not checked) or not_needed (a small, scoped Task starts without a check; check_reason says why). An automatic Task check ` +
+        `replaced, byte count and sha256, and check: what happens to the automatic Task check of what was written: scheduled (it starts after check_after_seconds, ${CHECK_AFTER_SECONDS}), off ` +
+        `(with check_reason when the workspace's plan check settings cannot be read: the file was written all the same), already_checked (this exact text has a check), draft (a skeleton is not ` +
+        `checked) or not_needed (a small, scoped Task, or any Task of a workspace that turned its plan checks off, starts without a check; check_reason says why). An automatic Task check ` +
         `starts ${CHECK_AFTER_SECONDS} s after the write (unless SF_TASK_CHECK_AUTO=off or not needed); read it with task_check.`,
       inputSchema: z.strictObject({
         workspace: workspaceName,
@@ -652,8 +654,10 @@ function createMcpServer(
     },
   );
 
-  // The automatic check of a Task file write_task wrote: off without the automatic checks; else a
-  // skeleton is a draft, a text with a check record is already_checked, one that needs no check
+  // The automatic check of a Task file write_task wrote (the write has succeeded): off without the
+  // automatic checks (SF_TASK_CHECK_AUTO=off); else a skeleton is a draft, a workspace whose plan check
+  // policy cannot be read is off with check_reason (a safe diagnostic), a text with a check record is
+  // already_checked, one in a workspace that turned its plan checks off or that needs no check
   // (checkNeed) is not_needed with check_reason and joins the run queue by itself, else scheduled.
   async function writeCheck(workspace: string, ticket: string, content: string, sha256: string): Promise<{ check: (typeof WRITE_CHECK_STATES)[number]; check_after_seconds?: number; check_reason?: string }> {
     if (auto === undefined) {
@@ -662,12 +666,18 @@ function createMcpServer(
     if (isDraft(content)) {
       return { check: 'draft' };
     }
+    const gate = auto.gate === undefined ? undefined : await auto.gate(workspace);
+    if (gate?.kind === 'invalid') {
+      return { check: 'off', check_reason: gate.reason };
+    }
     if (checks !== undefined && (await checks.store.read(workspace, ticket, sha256)) !== undefined) {
       return { check: 'already_checked' };
     }
-    const need = checkNeed(content, workspace);
+    const need = gate?.kind === 'off' ? { needed: false, reason: gate.reason } : checkNeed(content, workspace);
     if (!need.needed) {
-      void queue?.addByItself(workspace, ticket).catch((error: unknown) => console.error(error));
+      // The gate is read again under the ticket's lock: checks turned on meanwhile keep it out.
+      const again = auto.gate === undefined ? undefined : (name: string) => auto.gate!(name);
+      void queue?.addByItself(workspace, ticket, undefined, again).catch((error: unknown) => console.error(error));
       return { check: 'not_needed', check_reason: need.reason };
     }
     auto.trigger(workspace, ticket);

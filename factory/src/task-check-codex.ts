@@ -9,7 +9,10 @@
 // revision shares); its model, time limit and token cap are the gate's settings.
 // Its answer is redacted as a reviewer's. A Codex that is off, missing, fails, times out, answers
 // invalidly or goes over the token cap is a failed part, which holds nothing: the Claude check then
-// decides alone. Nothing here throws.
+// decides alone. Nothing here throws. That is the default; a workspace's plan check policy
+// (src/task-check-settings.ts) may select both checkers whoever wrote the Task (the same part, its
+// reason BOTH_REASON), or Codex alone: the same run as the primary check (role primary), its output
+// the record's own and a gate that is off a failed check.
 import { mkdir, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -31,11 +34,15 @@ import { checkTaskContent, TASK_DIR, taskSha256, type TicketRef, withFrontMatter
 import type { CheckFinding, CheckOutput, CheckRecord } from './task-check.js';
 import { type RecordedKind, TicketHistory } from './ticket-history.js';
 
-// The Codex part of a check record, with the model and reasoning effort the run started with and
-// their sources (codexRunSettings, src/gate.ts); model null: unknown. A part written before the
-// sources has model only: SF_CODEX_MODEL, or null for Codex's default.
+// The Codex part of a check record (the supplemental check beside Claude's), with the model and
+// reasoning effort the run started with and their sources (codexRunSettings, src/gate.ts; overlay:
+// the workspace's plan check policy supplied it); model null: unknown. A part written before the
+// sources has model only: SF_CODEX_MODEL, or null for Codex's default; an older one has no executor
+// (it is codex all the same).
 export interface CodexCheck extends Partial<Omit<CodexRunSettings, 'model'>> {
-  // Who wrote the Task file's text (codexCheckDue's reason).
+  executor?: 'codex';
+  // Why Codex checked: who wrote the Task file's text (codexCheckDue's reason), or the workspace's
+  // choice of both checkers (BOTH_REASON).
   reason: string;
   status: 'checked' | 'failed';
   output: CheckOutput | null;
@@ -55,6 +62,9 @@ export interface CodexCheckSettings {
   effort?: CodexEffort | undefined;
   timeoutMs: number;
   maxTokens: number;
+  // The fields the workspace's plan check policy supplied (withPolicy, src/task-check-settings.ts):
+  // their source is overlay.
+  overlay?: { model?: true; effort?: true };
 }
 
 // One Codex check's run, beside the Claude check's session.
@@ -71,13 +81,22 @@ export interface CodexCheckRun {
   // false with SF_SANDBOX=off: no wrapper.
   sandbox: boolean;
   signal: AbortSignal;
-  // Who wrote the Task file's text (codexCheckDue's reason).
+  // Why Codex checks (CodexCheck.reason).
   reason: string;
-  // The check's schema (CHECK_SCHEMA) and its zod definition (checkOutput), given by the caller:
-  // this module imports only types from src/task-check.ts, which imports it.
+  // The check's schema (CHECK_SCHEMA, or an estimating one for a primary Codex check) and its zod
+  // definition, given by the caller: this module imports only types from src/task-check.ts, which
+  // imports it.
   schema: Record<string, unknown>;
   output: z.ZodType<CheckOutput>;
+  // primary: the workspace selected Codex alone, and its check is the record's; supplemental (the
+  // default): beside the Claude check.
+  role?: 'primary' | 'supplemental';
+  // Called once Codex's process has spawned.
+  onSpawn?: () => void;
 }
+
+// Why Codex checks beside Claude when the workspace selects both.
+export const BOTH_REASON = 'the workspace\'s plan check runs both Claude and Codex';
 
 // The files of a Codex check run, in the codex folder beside the check's worktree.
 export const CODEX_CHECK_SCHEMA_FILE = 'codex-check-schema.json';
@@ -185,18 +204,23 @@ export async function readOnlyCodexWrapper(run: ReadOnlyWrapperRun): Promise<str
 }
 
 // Runs the Codex check of one Task check. Never throws: every way it cannot check is a failed part
-// with its error, and every part has the model and effort the run started with. The output is
-// redacted and not yet settled (the caller settles it).
+// with its error, and every part has the model and effort the run started with, a field the
+// workspace's policy supplied cited as overlay. The output is redacted and not yet settled (the
+// caller settles it). A gate that is off fails it with the gate's reason: a supplemental part leaves
+// the Claude check to decide alone, a primary one fails the check.
 export async function runCodexCheck(prompt: string, settings: CodexCheckSettings, run: CodexCheckRun): Promise<CodexCheck> {
-  const resolved: CodexRunSettings = await codexRunSettings({ model: settings.model, effort: settings.effort });
-  const part = (fields: Pick<CodexCheck, 'status' | 'output' | 'error' | 'tokens' | 'started_at' | 'ended_at'>): CodexCheck => ({ reason: run.reason, ...fields, ...resolved });
+  const read: CodexRunSettings = await codexRunSettings({ model: settings.model, effort: settings.effort });
+  const resolved: CodexRunSettings = {
+    ...read, ...(settings.overlay?.model === true ? { model_source: 'overlay' } : {}), ...(settings.overlay?.effort === true ? { reasoning_effort_source: 'overlay' } : {}),
+  };
+  const part = (fields: Pick<CodexCheck, 'status' | 'output' | 'error' | 'tokens' | 'started_at' | 'ended_at'>): CodexCheck => ({ executor: 'codex', reason: run.reason, ...fields, ...resolved });
   const failedNow = (error: string): CodexCheck => {
     const at = new Date().toISOString();
     return part({ status: 'failed', output: null, error, tokens: noTokens(), started_at: at, ended_at: at });
   };
   const { gate } = settings;
   if (!gate.on) {
-    return failedNow(`Codex is not available (${gate.reason}); the Claude check decides alone.`);
+    return failedNow(run.role === 'primary' ? `Codex is not available (${gate.reason}).` : `Codex is not available (${gate.reason}); the Claude check decides alone.`);
   }
   const dir = join(dirname(run.root), 'codex');
   let wrapper: string[] | undefined;
@@ -224,6 +248,7 @@ export async function runCodexCheck(prompt: string, settings: CodexCheckSettings
   try {
     const raw = await runCodex(codexCheckPrompt(prompt), {
       codexPath: gate.codexPath, cwd: run.root, dir, model: settings.model, effort: settings.effort, timeoutMs: settings.timeoutMs, signal: run.signal, images: run.images, wrapper, bwrapPath: findBwrap(),
+      ...(run.onSpawn !== undefined ? { onSpawn: run.onSpawn } : {}),
     }, task);
     const outcome = redactedGateOutcome(raw, new Redactor({ cwd: run.root, secrets: await factoryTokens({ stateDir: run.stateDir }) }));
     const times = { tokens: outcome.tokens, started_at: outcome.startedAt, ended_at: outcome.endedAt };
@@ -278,8 +303,9 @@ export interface RevisionFinding extends CheckFinding {
 const SEVERITY_RANK: Record<Severity, number> = { nit: 0, major: 1, blocker: 2 };
 
 // Both outputs of a record combined by kind, where and problem at the highest severity, in the order
-// found (the Claude check's first).
-export function revisionFindings(record: Pick<CheckRecord, 'output' | 'codex'>): RevisionFinding[] {
+// found (the primary check's first: Claude's, or Codex's for a record whose executor is codex; a
+// record without one is Claude's), each with the checkers that found it.
+export function revisionFindings(record: Pick<CheckRecord, 'output' | 'codex'> & Partial<Pick<CheckRecord, 'executor'>>): RevisionFinding[] {
   const result: RevisionFinding[] = [];
   const add = (item: CheckFinding, checker: Checker): void => {
     const same = result.find((other) => other.kind === item.kind && other.where === item.where && other.problem === item.problem);
@@ -294,14 +320,14 @@ export function revisionFindings(record: Pick<CheckRecord, 'output' | 'codex'>):
       same.checkers.push(checker);
     }
   };
-  (record.output?.findings ?? []).forEach((item) => add(item, 'claude'));
+  (record.output?.findings ?? []).forEach((item) => add(item, record.executor ?? 'claude'));
   (record.codex?.output?.findings ?? []).forEach((item) => add(item, 'codex'));
   return result;
 }
 
 // The counts every revision decision reads (src/plan-revision.ts): both checks' findings combined at
 // the highest severity, so a finding either check calls a blocker is a blocker whatever the other says.
-export function combinedCounts(record: Pick<CheckRecord, 'output' | 'codex'>): Record<Severity, number> {
+export function combinedCounts(record: Pick<CheckRecord, 'output' | 'codex'> & Partial<Pick<CheckRecord, 'executor'>>): Record<Severity, number> {
   const counts: Record<Severity, number> = { blocker: 0, major: 0, nit: 0 };
   revisionFindings(record).forEach((item) => (counts[item.severity] += 1));
   return counts;

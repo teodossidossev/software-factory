@@ -8,10 +8,27 @@
 // file (output log; an e2e attempt's summary and failed-spec screenshots), and an e2e attempt's
 // excluded known failures. Hidden while the job has none; drawn again
 // only when what it shows changed. Also the Merge request screen's ready-to-test card, which
-// renderMrChecks puts first in its side panel (readyToTestCards). A classic script, loaded in order with defer, sharing the page's
+// renderMrChecks puts first in its side panel (readyToTestCards). Also the words of who made a Task
+// check's primary check and what it spent, for the ticket page's Plan check card and the job's Task
+// toggle (checkPrimaryText, checkSpentText). A classic script, loaded in order with defer, sharing the page's
 // globals with the others. This file has no import or export on purpose: the compiler keeps it a
 // script, so its top-level names stay the page's globals.
 'use strict';
+
+// Who made a check's primary check, in words: "checked by Claude" or "checked by Codex" (a record
+// without an executor is Claude's), with its model and effort (unknown on an older record).
+function checkPrimaryText(record: NonNullable<CheckView['check']>): string {
+  const codex = record.executor === 'codex';
+  const model = record.model ?? (codex ? 'Codex\'s configured model' : 'default model');
+  const effort = record.effort === undefined ? 'effort unknown' : record.effort === null ? 'no effort set' : `effort ${record.effort}`;
+  return `checked by ${codex ? 'Codex' : 'Claude'} (${model}, ${effort})`;
+}
+
+// What a check spent: a Codex primary's tokens, else Claude's cost (money).
+function checkSpentText(record: NonNullable<CheckView['check']>): string {
+  const tokens = record.codex_tokens;
+  return record.executor === 'codex' ? (tokens === undefined ? 'tokens not known' : `${tokens.input + tokens.output} tokens`) : money(record.cost_usd);
+}
 
 type ReviewResultRow = NonNullable<JobDetail['review_results']>[number];
 type ReviewResultFindingRow = ReviewResultRow['findings'][number];
@@ -164,7 +181,8 @@ function rrCommandFacts(node: HTMLElement, result: ReviewResultRow): void {
 }
 
 // One attempt: its status, its iteration (ticket-level for a Task check), the counts by severity
-// and the measurements (the Codex part's on a line of its own), then its findings by severity; a
+// and the measurements (a Task check's led by its primary checker, Claude or Codex; the supplemental
+// Codex part's on a line of its own), then its findings by severity; a
 // command step's: its facts instead (rrCommandFacts).
 function rrAttempt(result: ReviewResultRow): HTMLElement {
   const node = el('li', 'finding');
@@ -176,7 +194,9 @@ function rrAttempt(result: ReviewResultRow): HTMLElement {
     return node;
   }
   node.append(el('span', 'muted', rrCounts(result.findings)));
-  const facts = el('div', 'expected', rrMetricsLine(result.metrics));
+  // A Task check's primary line names its checker (metrics.executor; none: Claude), as the
+  // supplemental Codex line below names Codex.
+  const facts = el('div', 'expected', rrMetricsLine(result.metrics, result.step === 'task_check' ? (result.metrics.executor === 'codex' ? 'Codex: ' : 'Claude: ') : ''));
   node.append(facts);
   if (result.metrics.codex !== undefined) {
     node.append(el('div', 'expected', rrMetricsLine(result.metrics.codex, 'Codex: ')));

@@ -257,15 +257,52 @@ function stageProblems(stages: readonly PlanningStage[]): Array<{ path: (string 
   return problems;
 }
 
-const planningSchema = z.strictObject({ note: text, stages: z.array(stageSchema).min(1) }).superRefine((value, context) => {
+// A planning block of the stages given (a template's declarations, or the effective workflow's).
+const planningOf = <S extends z.ZodType<PlanningStage>>(stage: S) => z.strictObject({ note: text, stages: z.array(stage).min(1) }).superRefine((value, context) => {
   for (const problem of stageProblems(value.stages)) {
     context.addIssue({ code: 'custom', ...problem });
   }
 });
-export type Planning = z.output<typeof planningSchema>;
+const planningSchema = planningOf(stageSchema);
 
-// The fields only a template may hold; an overlay's are refused as template-only (src/workflow.ts).
-export const TEMPLATE_ONLY_FIELDS: readonly string[] = ['planning'];
+// The plan check's policy, set by a workspace overlay's planning.task_check and merged onto
+// the template's task_check stage: whether the automatic checks run (enabled; true when omitted), who
+// checks (executor: Claude, Codex or both, Claude leading; omitted: Claude, with Codex beside it as
+// SF_TASK_CHECK_CODEX and the Task's author decide) and each provider's model and effort (an omitted
+// one inherits its setting: SF_REVIEW_MODEL, SF_REVIEW_EFFORT, SF_CODEX_MODEL, SF_CODEX_EFFORT).
+// src/task-check-settings.ts reads it.
+export const TASK_CHECK_STAGE = 'task_check';
+export const TASK_CHECK_EXECUTORS = ['claude', 'codex', 'both'] as const;
+export type TaskCheckExecutor = (typeof TASK_CHECK_EXECUTORS)[number];
+const provider = <E extends readonly [string, ...string[]]>(efforts: E) => z.strictObject({ model: z.string().regex(MODEL_PATTERN).optional(), effort: z.enum(efforts).optional() });
+const taskCheckPolicyFields = {
+  enabled: z.boolean().optional(),
+  executor: z.enum(TASK_CHECK_EXECUTORS).optional(),
+  claude: provider(CLAUDE_EFFORTS).optional(),
+  codex: provider(CODEX_EFFORTS).optional(),
+};
+export const TASK_CHECK_POLICY_FIELDS = Object.keys(taskCheckPolicyFields) as ReadonlyArray<keyof typeof taskCheckPolicyFields>;
+const taskCheckPolicySchema = z.strictObject(taskCheckPolicyFields);
+export type TaskCheckPolicyInput = z.output<typeof taskCheckPolicySchema>;
+
+// An effective planning stage: a declared one, and on the task_check stage alone the policy fields
+// the overlay merged in (each elsewhere an unknown field).
+const effectiveStageSchema = stageSchema.extend(taskCheckPolicyFields).superRefine((value, context) => {
+  if (value.id === TASK_CHECK_STAGE) {
+    return;
+  }
+  for (const field of TASK_CHECK_POLICY_FIELDS) {
+    if (Object.hasOwn(value, field)) {
+      context.addIssue({ code: 'custom', path: [field], message: 'Unknown field.' });
+    }
+  }
+});
+export type EffectivePlanningStage = z.output<typeof effectiveStageSchema>;
+export type Planning = z.output<ReturnType<typeof planningOf<typeof effectiveStageSchema>>>;
+
+// The fields only a template may hold, by their path; an overlay's are refused as template-only
+// (src/workflow.ts): planning's own fields, beside the plan check's policy an overlay may set.
+export const TEMPLATE_ONLY_FIELDS: readonly string[] = ['planning.note', 'planning.stages'];
 
 export const templateSchema = z.strictObject({
   schema_version: z.literal(1),
@@ -284,13 +321,20 @@ export const overlaySchema = z.strictObject({
   schema_version: z.literal(1),
   extends: id,
   bindings: bindings.optional(),
+  planning: z.strictObject({ task_check: taskCheckPolicySchema.optional() }).optional(),
   steps: z.record(id, patch).optional(),
   insert_after: z.array(z.strictObject({ after: id, step: stepSchema })).optional(),
 });
 
+// The effective workflow (a template with its overlay and a Task's overrides merged, or a job's
+// snapshot read back): the template's shape, with the plan check's policy allowed on the task_check
+// planning stage alone.
+export const effectiveWorkflowSchema = templateSchema.extend({ planning: planningOf(effectiveStageSchema).optional() });
+
 const workflowFileSchema = z.xor([templateSchema, overlaySchema]);
 
-export type Template = z.output<typeof templateSchema>;
+// The effective workflow; a template's own value is one too.
+export type Template = z.output<typeof effectiveWorkflowSchema>;
 
 // The JSON Schema (Draft 2020-12) of a workflow file's input, template or overlay.
 export function workflowJsonSchema(): Record<string, unknown> {

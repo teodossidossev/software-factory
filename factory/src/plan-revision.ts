@@ -18,6 +18,7 @@
 // the intent in queue.json, the Task file written, the boundary written, the round counted with the
 // intent cleared in one queue write. After a restart an intent is replayed once from the input text,
 // finished from the proposed text, or dropped on any other text; an outside edit resets the state.
+// It acts only where the automatic checks run, and holds the rest: src/plan-revision-admission.ts.
 import { FactoryError } from './errors.js';
 import { type JobStore, TERMINAL_STATES } from './jobs.js';
 import { DEPENDENCY_RECHECK_MS, type QueueEntry, type RunQueue } from './queue.js';
@@ -26,7 +27,8 @@ import type { PlanCheck, RevisionView } from './queue-plan.js';
 import { type RecheckBoundary, type RevisionAttempt, RevisionFiles, type RevisionState, type StagedRevision } from './queue-store.js';
 import { Redactor } from './redact.js';
 import type { Workspace } from './registry.js';
-import { type CheckRecord, checkoutAtCommit, currentCheckSha256, placeImages, recordMode, recordVerdict, type TaskChecks, taskImages } from './task-check.js';
+import { boundaryAnswer, CHECKING, type CheckGate, gateOrOn, heldPlanCheck, revisionActs, revisionHold } from './plan-revision-admission.js';
+import { type CheckRecord, checkoutAtCommit, currentCheckSha256, placeImages, recordVerdict, type TaskChecks, taskImages } from './task-check.js';
 import { type AutoChecks, type AutoTimers, planCheck } from './task-check-auto.js';
 import {
   combinedCounts, type QuestionReason, type RevisionCheckout, type RevisionFinding, revisionFindings, type RevisionOutcome, type RevisionQuestions, revisionQuestion,
@@ -73,8 +75,10 @@ const REAL_TIMERS: AutoTimers = { setTimeout: (callback, ms) => setTimeout(callb
 
 export interface PlanRevisionOptions {
   stateDir: string;
-  // SF_TASK_CHECK_AUTO: off, the service does nothing.
+  // SF_TASK_CHECK_AUTO: off, the service acts on no workspace (it still reconciles a write's intent).
   enabled: boolean;
+  // A workspace's plan check gate, read afresh: the service acts only on one that is on (none: always).
+  gate?: (workspace: string) => Promise<CheckGate>;
   resolve: (name: string) => Promise<Workspace>;
   // queue.json's entries (QueueStore.read) and the run queue.
   entries: () => Promise<QueueEntry[]>;
@@ -95,9 +99,9 @@ export interface PlanRevisionOptions {
   timers?: AutoTimers;
 }
 
-// What a look at a queued entry decided.
+// What a look at a queued entry decided; none with again: not acted on now, looked at again later.
 type Decision =
-  | { kind: 'none' }
+  | { kind: 'none'; again?: true }
   | { kind: 'reset' | 'recover' }
   | { kind: 'landed'; landed: TicketRef[]; textSha: string }
   | { kind: 'await_check'; reason: RecheckBoundary['reason']; trigger: boolean }
@@ -120,18 +124,6 @@ function writable(entry: QueueEntry | undefined, textSha: string): RevisionState
     return undefined;
   }
   return state ?? freshState(textSha);
-}
-
-// Whether a record answers a boundary: a completed full check that started after it; a failed one
-// started after it is a result but no answer (its retries go on).
-function boundaryAnswer(record: CheckRecord | undefined, boundary: RecheckBoundary): 'answered' | 'failed_after' | 'awaited' {
-  if (record === undefined || !(Date.parse(record.started_at) > Date.parse(boundary.at))) {
-    return 'awaited';
-  }
-  if (record.status !== 'checked' || record.output === null) {
-    return 'failed_after';
-  }
-  return recordMode(record.mode) === 'full' ? 'answered' : 'awaited';
 }
 
 // The watched tickets that landed: the run queue's merged check with a fetch, confirmed by fresh states.
@@ -184,10 +176,11 @@ export class PlanRevisions {
   #changed = (): void => void Promise.resolve().then(() => this.#o.onChange?.()).catch((error: unknown) => console.error(error));
 
   #now = (): string => new Date(this.#clock()).toISOString();
-
-  // Asks for a pass; one waiting to begin covers this one too. Never rejects.
+  // Whether the revision acts on the workspace now (revisionActs).
+  #acting = (workspace: string): Promise<boolean> => revisionActs(this.#o.enabled, this.#o.gate, workspace);
+  // Asks for a pass; one waiting to begin covers this one too. Never rejects. It runs whatever the switches say.
   wake(): Promise<void> {
-    if (this.#closed || !this.#o.enabled) {
+    if (this.#closed) {
       return Promise.resolve();
     }
     if (this.#queued === undefined) {
@@ -232,26 +225,30 @@ export class PlanRevisions {
   }
 
   // Whether the revision acts on the ticket's not_ready checks: a queued entry not forced by hand in a
-  // workspace with plan_revision (managed: no notice of them).
+  // workspace with plan_revision whose automatic checks run (managed: no notice of them).
   async managed(workspace: string, ticket: string): Promise<boolean> {
     try {
       const entry = (await this.#o.entries()).find((other) => other.workspace === workspace && other.ticket === ticket);
-      return this.#o.enabled && entry !== undefined && entry.force !== true && (await this.#o.resolve(workspace)).planRevision !== undefined;
+      return entry !== undefined && entry.force !== true && (await this.#o.resolve(workspace)).planRevision !== undefined && (await this.#acting(workspace));
     } catch { // the queue or the workspace cannot be read: not managed, so the notice is sent
       return false;
     }
   }
 
-  // The run queue's planCheck: planCheck's, with the revision's view of an entry it acts on; a
-  // boundary awaited after a landing reads as checking.
+  // The run queue's planCheck: planCheck's, with the revision's view where it acts (a boundary awaited after a landing
+  // reads as checking); else planCheck's own, held (revisionHold) unless the workspace's policy cannot be read.
   async planCheck(workspace: string, ticket: string, entry?: QueueEntry): Promise<PlanCheck> {
-    const base = await planCheck(this.#o.checks, this.#o.auto(), workspace, ticket);
-    if (!this.#o.enabled || entry === undefined || entry.force === true) {
+    const base = await planCheck(this.#o.checks, this.#o.auto(), workspace, ticket, this.#o.gate);
+    if (entry === undefined || entry.force === true) {
       return base;
     }
     try {
+      const gate = await gateOrOn(this.#o.gate, workspace);
+      if (!this.#o.enabled || gate.kind !== 'on') {
+        return gate.kind === 'invalid' ? base : await heldPlanCheck(base, async () => revisionHold(this.files, this.#o.checks.store, await this.#o.resolve(workspace), entry));
+      }
       const view = await this.#view(entry, base);
-      return view === undefined ? base : view === 'checking' ? { state: 'checking', blockers: 0, majors: 0 } : { ...base, revision: view };
+      return view === undefined ? base : view === 'checking' ? CHECKING : { ...base, revision: view };
     } catch (error) {
       if (!(error instanceof FactoryError)) {
         console.error(error);
@@ -330,7 +327,7 @@ export class PlanRevisions {
       }
       try {
         const decision = await this.#look(entry);
-        watching ||= (entry.revision?.recheck_after.length ?? 0) > 0 || (decision.kind === 'defer' && decision.watch.length > 0);
+        watching ||= (entry.revision?.recheck_after.length ?? 0) > 0 || (decision.kind === 'defer' && decision.watch.length > 0) || (decision.kind === 'none' && decision.again === true);
         if (decision.kind === 'retry_wait') {
           retryAt = Math.min(retryAt, decision.at);
         } else if (decision.kind === 'await_check' && decision.trigger) {
@@ -375,6 +372,9 @@ export class PlanRevisions {
     }
     if (state !== null && state.apply !== null) {
       return { kind: 'recover' };
+    }
+    if (!(await this.#acting(entry.workspace))) {
+      return this.#o.enabled ? { kind: 'none', again: true } : { kind: 'none' };
     }
     const task = await readTask(workspace, entry.ticket);
     if (isDraft(task) || (await this.#liveJob(entry))) {
@@ -456,7 +456,7 @@ export class PlanRevisions {
   }
 
   // The running revision is cancelled (nothing counted) when its entry left, was forced by hand or
-  // approved, its job runs or its text changed.
+  // approved, its job runs, its text changed or the revision no longer acts on its workspace.
   async #checkRunning(entries: readonly QueueEntry[]): Promise<void> {
     const running = this.#running;
     const entry = running === undefined ? undefined : entries.find((other) => keyOf(other) === running.key);
@@ -466,7 +466,7 @@ export class PlanRevisions {
     let holds = entry !== undefined && entry.force !== true;
     if (holds && entry !== undefined) {
       const task = await this.#o.resolve(entry.workspace).then((workspace) => readTask(workspace, entry.ticket)).catch(() => undefined);
-      holds = task !== undefined && taskSha256(task) === running.textSha && !(await this.#liveJob(entry)) && (await this.#o.history.approvedAt(entry.workspace, entry.ticket, running.textSha)) === undefined;
+      holds = task !== undefined && taskSha256(task) === running.textSha && !(await this.#liveJob(entry)) && (await this.#o.history.approvedAt(entry.workspace, entry.ticket, running.textSha)) === undefined && (await this.#acting(entry.workspace));
     }
     if (!holds) {
       running.controller.abort();
@@ -532,14 +532,14 @@ export class PlanRevisions {
     });
   }
 
-  // The bypass of a plan held only by majors after the last round, bound to the final check.
+  // The bypass of a plan held only by majors after the last round, bound to the final check, while acting.
   async #force(entry: QueueEntry, decision: Extract<Decision, { kind: 'force' }>): Promise<void> {
     if (boundTo(entry.revision?.forced, decision)) {
       return;
     }
     await this.#o.queue.reviseEntry(entry.workspace, entry.ticket, async (current) => {
       const state = writable(current, decision.textSha);
-      if (current !== undefined && state !== undefined) {
+      if (current !== undefined && state !== undefined && (await this.#acting(entry.workspace))) {
         current.revision = { ...state, forced: { text_sha256: decision.textSha, majors: decision.majors, at: decision.at } };
       }
     });
@@ -590,14 +590,14 @@ export class PlanRevisions {
 
   // A revision starts under the ticket's lock (the approvals' and the writers'), after a last look:
   // still queued and not forced by hand, no revision ended since the pass read the queue, the same
-  // text, no approval of it. An approval after the start is the running revision's cancel.
+  // text, no approval of it, still acting. An approval after the start is the running revision's cancel.
   async #dispatch(target: RevisionTarget, ended: number): Promise<void> {
     const ws = target.workspace.name;
     await this.#o.queue.withTicket(ws, target.ticket, async () => {
       const entry = (await this.#o.entries()).find((other) => other.workspace === ws && other.ticket === target.ticket);
       const text = await readTask(target.workspace, target.ticket).catch(() => undefined);
       if (this.#running === undefined && this.#ended === ended && !this.#closed && entry !== undefined && entry.force !== true && text !== undefined
-        && taskSha256(text) === target.textSha && (await this.#o.history.approvedAt(ws, target.ticket, target.textSha)) === undefined) {
+        && taskSha256(text) === target.textSha && (await this.#o.history.approvedAt(ws, target.ticket, target.textSha)) === undefined && (await this.#acting(ws))) {
         this.#launch(target);
       }
     });
@@ -650,16 +650,16 @@ export class PlanRevisions {
 
   // The write, under the queue's chain and the ticket's lock, after every look again: saved (a round
   // counted), failed (the writer refused it for anything but a change meanwhile) or dropped (nothing counted).
-  // A cancel or a shutdown (signal, #closed) up to the write drops it: looked at under the lock, before the
-  // intent is saved and once it is saved (the intent then cleared); a stop of the process after that is
-  // finished by the restart's recovery.
+  // A cancel or a shutdown (signal, #closed), or the revision no longer acting on the workspace, up to the
+  // write drops it: looked at under the lock, before the intent is saved and once it is saved (the
+  // intent then cleared); a stop of the process after that is finished by the restart's recovery.
   async #apply(target: RevisionTarget, text: string, attemptName: string, signal: AbortSignal): Promise<'saved' | 'failed' | 'dropped'> {
     const ws = target.workspace.name;
     const ref = { workspace: ws, ticket: target.ticket };
     const stopped = (): boolean => signal.aborted || this.#closed;
     return this.#o.queue.reviseEntry(ws, target.ticket, async (entry, save) => {
       const state = writable(entry, target.textSha);
-      if (stopped() || entry === undefined || state === undefined || state.rounds !== target.rounds || (await this.#liveJob(entry))) {
+      if (stopped() || entry === undefined || state === undefined || state.rounds !== target.rounds || (await this.#liveJob(entry)) || !(await this.#acting(ws))) {
         return 'dropped';
       }
       const workspace = await this.#o.resolve(ws);
@@ -685,9 +685,9 @@ export class PlanRevisions {
       }
       entry.revision = { ...state, apply: { intent_sha256: target.textSha, new_sha256: newSha, at: this.#now() } };
       await save();
-      // A cancel or a shutdown while the intent was being saved: the cleared intent is saved first, then the
-      // staged text goes; a stop in between leaves a staged text with no intent, never an intent without it.
-      if (stopped()) {
+      // A cancel or a shutdown while the intent was being saved, or no longer acting: the cleared intent is saved
+      // first, then the staged text goes; a stop in between leaves a staged text with no intent, never the reverse.
+      if (stopped() || !(await this.#acting(ws))) {
         entry.revision = { ...state, apply: null };
         await save();
         await this.files.unstage(ref);
@@ -758,10 +758,11 @@ export class PlanRevisions {
   }
 
   // A write under way after a restart: the input text on disk replays it once from the staged text
-  // (while the entry, its force, its job, its approval, its check and its dependencies allow it); the proposed text finishes it
-  // without a write; any other text drops it, and the outside edit resets the state.
+  // (while acting and the entry, its force, its job, its approval, its check and its dependencies allow it); the
+  // proposed text finishes it without a write whatever the switches say, an unchanged round too; else the intent is
+  // cleared, saved before the staged text goes (any other text: the state goes, the outside edit resets it).
   async #recover(entry: QueueEntry): Promise<void> {
-    const saved = await this.#o.queue.reviseEntry(entry.workspace, entry.ticket, async (current) => {
+    const saved = await this.#o.queue.reviseEntry(entry.workspace, entry.ticket, async (current, save) => {
       const state = current?.revision ?? null;
       const apply = state?.apply ?? null;
       if (current === undefined || state === null || apply === null) {
@@ -777,7 +778,7 @@ export class PlanRevisions {
         return true;
       }
       if (onDisk === apply.intent_sha256 && current.force !== true && !(await this.#liveJob(current)) && (await this.#o.history.approvedAt(entry.workspace, entry.ticket, apply.intent_sha256)) === undefined
-        && staged?.meta.intent_sha256 === apply.intent_sha256 && taskSha256(staged.text) === apply.new_sha256 && (await this.#replayable(current, workspace, task!, staged.meta))) {
+        && staged?.meta.intent_sha256 === apply.intent_sha256 && taskSha256(staged.text) === apply.new_sha256 && (await this.#replayable(current, workspace, task!, staged.meta)) && (await this.#acting(entry.workspace))) {
         try {
           const written = (await writeTask(workspace, entry.ticket, staged.text, this.#o.jobs, { expectedSha256: apply.intent_sha256, preserveFrontMatter: true, record: this.#record(entry) })).sha256;
           await this.#finalize(current, written, attemptName);
@@ -787,6 +788,7 @@ export class PlanRevisions {
         }
       }
       current.revision = onDisk === apply.intent_sha256 ? { ...state, apply: null } : null;
+      await save();
       await this.files.unstage(entry);
       return false;
     });

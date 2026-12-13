@@ -18,7 +18,8 @@
 // patch under steps replaces the named fields of a template step whole (null sets a nullable field
 // to null); each insert_after entry puts a step after a step of a sequential group, a template
 // step or an earlier insert, inserts after the same anchor in declaration order, each followed at
-// once by the inserts anchored on it.
+// once by the inserts anchored on it; planning.task_check sets the plan check's policy on the
+// template's task_check planning stage, field by field (a provider's model and effort each).
 //
 // A Task's overrides (src/task-workflow.ts) patch the result as a third layer: each sets one field
 // of a step of the effective flow, an inserted one too, and is cited by its one-based entry. Every
@@ -35,7 +36,9 @@ import { configDir, WORKSPACE_NAME_PATTERN } from './registry.js';
 import type { TaskOverride, TaskWorkflow } from './task-workflow.js';
 import { checkDecisionBindings } from './workflow-decision-policy.js';
 import { checkWorkflow, type Path, type Problem } from './workflow-graph.js';
-import { type Group, isGroup, type Node, overlaySchema, PATCH_FIELDS, type Step, type Template, TEMPLATE_ONLY_FIELDS, templateSchema } from './workflow-schema.js';
+import {
+  effectiveWorkflowSchema, type Group, isGroup, type Node, overlaySchema, PATCH_FIELDS, type Step, TASK_CHECK_STAGE, type Template, TEMPLATE_ONLY_FIELDS, templateSchema,
+} from './workflow-schema.js';
 
 const CLASSIC = 'classic';
 // The repository's templates, beside the compiled sources' package.
@@ -352,11 +355,13 @@ function checkEffective(root: Json, provenance: WeakMap<object, Provenance>, pat
   return checkTemplate(root, cite);
 }
 
-// A value checked as an effective workflow: the template schema, then the references and the
-// graph, a literal model only on an agent step, and the decision bindings against the registry
-// (src/workflow-decision-policy.ts); cite turns the problems into the error thrown.
+// A value checked as an effective workflow: the effective schema (the template's, the plan check's
+// policy allowed on the task_check planning stage), then the references and the graph, a literal
+// model only on an agent step, and the decision bindings against the registry
+// (src/workflow-decision-policy.ts); cite turns the problems into the error thrown. The one validator
+// of checkEffective and validateEffectiveWorkflow.
 function checkTemplate(value: unknown, cite: (problems: Problem[]) => WorkflowError): Template {
-  const parsed = templateSchema.safeParse(value);
+  const parsed = effectiveWorkflowSchema.safeParse(value);
   if (!parsed.success) {
     throw cite(issueProblems(parsed.error.issues, value, []));
   }
@@ -397,6 +402,38 @@ function merge(root: Template, overlay: Source, provenance: WeakMap<object, Prov
       record(root.bindings[map]!, name, entry, ['bindings', map, name]);
     }
   }
+  const problems: Diagnostic[] = [];
+  // The plan check's policy onto the template's task_check stage, by stage ID: enabled and executor
+  // each, a provider's model and effort each on its own (an omitted one stays the template's, which
+  // declares none), each cited at its overlay field; no such stage is refused at planning.task_check.
+  const policy = value.planning?.task_check;
+  if (policy !== undefined) {
+    const stage = root.planning?.stages.find((item) => item.id === TASK_CHECK_STAGE);
+    if (stage === undefined) {
+      problems.push(diagnostic({ source: overlay, path: ['planning', TASK_CHECK_STAGE] }, 'The template has no task_check planning stage.'));
+    } else {
+      const at = (...field: string[]): Path => ['planning', TASK_CHECK_STAGE, ...field];
+      for (const field of ['enabled', 'executor'] as const) {
+        if (policy[field] !== undefined) {
+          record(stage, field, policy[field], at(field));
+        }
+      }
+      for (const name of ['claude', 'codex'] as const) {
+        const fields = policy[name];
+        if (fields === undefined) {
+          continue;
+        }
+        if (stage[name] === undefined) {
+          record(stage, name, {}, at(name));
+        }
+        for (const key of ['model', 'effort'] as const) {
+          if (fields[key] !== undefined) {
+            record(stage[name]!, key, fields[key], at(name, key));
+          }
+        }
+      }
+    }
+  }
   // The template's steps by ID, and those of sequential groups with their group's children.
   const steps = new Map<string, Step>();
   const anchors = new Map<string, { step: Step; siblings: Node[] }>();
@@ -416,7 +453,6 @@ function merge(root: Template, overlay: Source, provenance: WeakMap<object, Prov
   };
   groups.add(root.flow.id);
   visit(root.flow);
-  const problems: Diagnostic[] = [];
   for (const [id, patch] of Object.entries(value.steps ?? {})) {
     const step = steps.get(id);
     if (step === undefined) {
@@ -491,11 +527,11 @@ function applyTask(root: Template, task: TaskSource, provenance: WeakMap<object,
   }
 }
 
-// An overlay's problem at a template-only field (TEMPLATE_ONLY_FIELDS), worded as such rather than
-// as an unknown field.
+// An overlay's problem at a template-only field (TEMPLATE_ONLY_FIELDS, by path), worded as such
+// rather than as an unknown field.
 function templateOnly(problem: Problem): Problem {
-  const [field, ...rest] = problem.path;
-  return rest.length === 0 && typeof field === 'string' && TEMPLATE_ONLY_FIELDS.includes(field) ? { path: problem.path, message: `Template-only: a workspace overlay cannot set ${field}.` } : problem;
+  const field = problem.path.join('.');
+  return TEMPLATE_ONLY_FIELDS.includes(field) ? { path: problem.path, message: `Template-only: a workspace overlay cannot set ${field}.` } : problem;
 }
 
 // A source's value checked by a schema; the parsed value or the diagnostics in that file, in the

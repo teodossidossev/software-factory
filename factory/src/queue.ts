@@ -34,7 +34,7 @@ import { type Job, type JobState, type JobStore, now, runningJobs, TERMINAL_STAT
 import { type QueueResourceCheck, QueueResourceGate } from './machine-resources.js';
 import { limitResetNotification, type Notification, type NotifyModeOf } from './notify.js';
 import { type ByItself, lookByItself, RemovedStore, sameTicket } from './queue-by-itself.js';
-import { dependenciesMerged } from './queue-dependencies.js';
+import { dependenciesMerged, type DependencyLookup } from './queue-dependencies.js';
 import { type PlanCheck, PLAN_NOT_CHECKED, planHold } from './queue-plan.js';
 import { fetchRetryNotification, RETRY_CODE, retryDelayMs, retryPending } from './queue-retry.js';
 import { MAX_RUNNING, MIN_RUNNING, ON_LIMIT_RULES, type OnLimitRule, type QueueEntry, type QueueError, type QueueFile, type QueueStore } from './queue-store.js';
@@ -77,8 +77,8 @@ function timedJobs(jobs: Job[]): Job[] {
 
 // A queued ticket as the queue shows it: its 1-based position, the tickets it lands after that are
 // not merged yet and the ticket it builds on while it cannot build on it yet (with their dependency
-// states, each ticket once), whether it is forced, why its plan holds it (null when the plan is
-// ready, the entry forced, or the queue has no plan check) and, after a start that could not fetch,
+// states, each ticket once), whether it is forced by hand, why its plan holds it or why the plan
+// revision forced it (null when ready, forced by hand, or no plan check) and, after a start that could not fetch,
 // its next try while it is ahead (passed over until at; null otherwise: once due, the entry waits
 // as any other).
 export interface QueueRow {
@@ -131,8 +131,10 @@ export interface RunQueueOptions {
   // A workspace's notify setting, for the notification of a start that could not fetch;
   // workspaceNotifyMode by default.
   notifyMode?: NotifyModeOf;
-  // The Task check of a queued ticket; without it every plan counts as ready.
-  planCheck?: (workspace: string, ticket: string) => Promise<PlanCheck>;
+  // The Task check of a queued ticket, given its entry; without it every plan counts as ready.
+  planCheck?: (workspace: string, ticket: string, entry?: QueueEntry) => Promise<PlanCheck>;
+  // Called after every change of the queue and its pass (sf serve: the plan revision); never throws.
+  onQueueChanged?: () => void;
   // Called after a ticket was added (the dashboard, the CLI and MCP alike; sf serve: the automatic
   // check of a ticket without one); never throws.
   onAdded?: (workspace: string, ticket: string) => void;
@@ -173,7 +175,8 @@ export class RunQueue {
   readonly #clock: () => number;
   readonly #notify: (notification: Notification) => Promise<unknown>;
   readonly #notifyMode: NotifyModeOf;
-  readonly #planCheck: ((workspace: string, ticket: string) => Promise<PlanCheck>) | undefined;
+  readonly #planCheck: ((workspace: string, ticket: string, entry?: QueueEntry) => Promise<PlanCheck>) | undefined;
+  readonly #onQueueChanged: () => void;
   readonly #onAdded: (workspace: string, ticket: string) => void;
   readonly #onUnchecked: ((workspace: string, ticket: string) => void) | undefined;
   readonly #updating: () => boolean;
@@ -205,6 +208,7 @@ export class RunQueue {
     this.#notify = options.notify ?? (() => Promise.resolve());
     this.#notifyMode = options.notifyMode ?? ((name) => workspaceNotifyMode(name));
     this.#planCheck = options.planCheck;
+    this.#onQueueChanged = options.onQueueChanged ?? (() => {});
     this.#onAdded = options.onAdded ?? (() => {});
     this.#onUnchecked = options.onUnchecked;
     this.#updating = options.updating ?? (() => false);
@@ -278,8 +282,32 @@ export class RunQueue {
       await this.#store.write(queue);
       return value;
     });
-    result.then(() => this.schedule(), () => undefined);
+    // onQueueChanged never throws (sf serve's wake of the plan revision).
+    result.then(() => void this.schedule().then(this.#onQueueChanged), () => undefined);
     return result;
+  }
+
+  // The plan revision's change of an entry (src/plan-revision.ts): work runs on the chain, then under the ticket's lock
+  // (write_task's, Save's, the approvals'), with the entry (undefined: not queued) and save, which writes queue.json now.
+  reviseEntry<T>(workspace: string, ticket: string, work: (entry: QueueEntry | undefined, save: () => Promise<void>) => Promise<T>): Promise<T> {
+    checkRef(workspace, ticket);
+    return this.#change((queue) => this.withTicket(workspace, ticket, () => work(queue.entries.find((other) => sameTicket(other, { workspace, ticket })), () => this.#store.write(queue))));
+  }
+
+  // What a queued ticket's revision waits for, as last known: its lands_after rows, and the ticket it
+  // builds on while it can neither build on it (#canBuildOn) nor finds it merged (null otherwise).
+  async revisionWaits(ref: TicketRef): Promise<{ landsAfter: DependencyRow[]; buildsOn: DependencyRow | null } | 'gone'> {
+    const info = await this.#taskInfo(ref);
+    if (info === 'gone') {
+      return 'gone';
+    }
+    const open = info.buildsOn === null || (await this.#canBuildOn(info.buildsOn)) ? [] : (await this.#setup.dependencyStates([info.buildsOn], { fresh: false })).filter((row) => row.state !== 'merged');
+    return { landsAfter: await this.#setup.dependencyStates(info.refs, { fresh: false }), buildsOn: open[0] ?? null };
+  }
+
+  // The merged check's lookup: the dependency states and the fetch of a base (the plan revision's landings too).
+  get dependencyLookup(): DependencyLookup {
+    return { setup: this.#setup, fetchBase: (workspace, base) => this.#execution.fetchBase(workspace, base) };
   }
 
   // Adds a planned ticket at position at (1-based; default and beyond the end: the end). Refused:
@@ -458,12 +486,12 @@ export class RunQueue {
     for (const [index, entry] of queue.entries.entries()) {
       const info = await this.#taskInfo(entry);
       const waits = info === 'gone' ? [] : await this.#waits(info);
-      const hold = info === 'gone' ? null : await planHold(this.#planCheck, entry);
-      if (next === null && info !== 'gone' && waits.length === 0 && hold === null && !retryPending(entry, this.#clock())) {
+      const plan = info === 'gone' ? { eligible: true, reason: null } : await planHold(this.#planCheck, entry);
+      if (next === null && info !== 'gone' && waits.length === 0 && plan.eligible && !retryPending(entry, this.#clock())) {
         next = { workspace: entry.workspace, ticket: entry.ticket };
       }
       const retry: QueueRow['retry'] = retryPending(entry, this.#clock()) ? { code: RETRY_CODE, at: entry.retry_at!, retries: entry.retries ?? 1 } : null;
-      entries.push({ workspace: entry.workspace, ticket: entry.ticket, position: index + 1, queued_at: entry.queued_at, waits_for: waits, force: entry.force === true, plan_reason: hold, retry });
+      entries.push({ workspace: entry.workspace, ticket: entry.ticket, position: index + 1, queued_at: entry.queued_at, waits_for: waits, force: entry.force === true, plan_reason: plan.reason, retry });
     }
     // A breach shows only while it is what holds next back.
     const visible = running < queue.max_running && !queue.held && limitHold === null && !this.#updating() && !this.#closed;
@@ -501,7 +529,7 @@ export class RunQueue {
   // Whether the tickets a queued ticket waits for are done: those it lands after merged, the one it
   // builds on merged or with a prepared commit to build on (dependenciesMerged fetches as it says).
   async #dependenciesDone(info: Exclude<TaskInfo, 'gone'>, fetched: Map<string, boolean>): Promise<boolean> {
-    const lookup = { setup: this.#setup, fetchBase: (workspace: string, base: string) => this.#execution.fetchBase(workspace, base) };
+    const lookup = this.dependencyLookup;
     return (await dependenciesMerged(lookup, info.refs, fetched)) && (info.buildsOn === null || (await this.#canBuildOn(info.buildsOn)) || (await dependenciesMerged(lookup, [info.buildsOn], fetched)));
   }
 
@@ -575,7 +603,7 @@ export class RunQueue {
       waiting = false;
       for (const entry of queue.entries) {
         const info = infos.get(`${entry.workspace}/${entry.ticket}`);
-        if (info === undefined || info === 'gone' || heldNow.has(entry) || retryPending(entry, this.#clock()) || (await planHold(this.#planCheck, entry)) !== null) {
+        if (info === undefined || info === 'gone' || heldNow.has(entry) || retryPending(entry, this.#clock()) || !(await planHold(this.#planCheck, entry)).eligible) {
           continue;
         }
         if (await this.#dependenciesDone(info, fetched)) {
@@ -596,7 +624,7 @@ export class RunQueue {
         if (this.#updating()) {
           return 'updating';
         }
-        if ((await planHold(this.#planCheck, entry)) !== null) {
+        if (!(await planHold(this.#planCheck, entry)).eligible) {
           return 'held';
         }
         // The machine, last: a breach, a close or the marker during the sample claims nothing.
@@ -666,7 +694,7 @@ export class RunQueue {
     if (onUnchecked !== undefined && !blocked && !this.#closed && !this.#updating()) {
       for (const entry of queue.entries) {
         const info = infos.get(`${entry.workspace}/${entry.ticket}`);
-        if (info !== undefined && info !== 'gone' && !retryPending(entry, this.#clock()) && (await planHold(this.#planCheck, entry)) === PLAN_NOT_CHECKED && (await this.#dependenciesDone(info, fetched))) {
+        if (info !== undefined && info !== 'gone' && !retryPending(entry, this.#clock()) && (await planHold(this.#planCheck, entry)).reason === PLAN_NOT_CHECKED && (await this.#dependenciesDone(info, fetched))) {
           this.#tell(onUnchecked, entry.workspace, entry.ticket);
         }
       }

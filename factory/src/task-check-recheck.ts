@@ -35,12 +35,19 @@ export const RETRY_AFTER_MS = 15 * 60_000;
 export const MAX_RETRIES = 3;
 
 // Why an automatic check runs on a Task text that already has a record: its failed check is tried
-// again (retry), or its not_ready check is checked again after the base moved (moved).
-export type Recheck = 'retry' | 'moved';
+// again (retry), its not_ready check is checked again after the base moved (moved), or the factory's
+// plan revision (src/plan-revision.ts) asks for a full check after a round (after_revision: the text
+// it saved or kept) or after a lands_after ticket landed (after_landing).
+export type Recheck = 'retry' | 'moved' | 'after_revision' | 'after_landing';
 
-// Whether a record of this verdict may be replaced by a re-check of this kind.
+// The plan revision's re-checks: full checks that go before the other triggers and replace a record
+// of the same key whatever its verdict.
+export const priorityRecheck = (recheck: Recheck | undefined): boolean => recheck === 'after_revision' || recheck === 'after_landing';
+
+// Whether a record of this verdict may be replaced by a re-check of this kind: any by the plan
+// revision's re-checks.
 export const recheckApplies = (recheck: Recheck | undefined, record: CheckRecord): boolean =>
-  (recheck === 'retry' && recordVerdict(record) === 'failed') || (recheck === 'moved' && recordVerdict(record) === 'not_ready');
+  priorityRecheck(recheck) || (recheck === 'retry' && recordVerdict(record) === 'failed') || (recheck === 'moved' && recordVerdict(record) === 'not_ready');
 
 export interface QueuedTicket {
   workspace: string;
@@ -57,6 +64,9 @@ export interface RecheckOptions {
   busy: (workspace: string, ticket: string) => boolean;
   trigger: (workspace: string, ticket: string, recheck: Recheck) => void;
   now: () => number;
+  // Whether a plan revision's re-check of the ticket is awaited (src/plan-revision.ts): its failed
+  // check is retried even when checkNeed says it needs none.
+  fullDue?: (workspace: string, ticket: string) => Promise<boolean>;
 }
 
 // One look at a queued ticket: its workspace, base (or continues), scope globs and current check record.
@@ -172,7 +182,7 @@ export class Rechecks {
     try {
       const workspace = await this.#options.resolve(name);
       const task = await readTask(workspace, ticket);
-      if (isDraft(task) || !checkNeed(task, name).needed) {
+      if (isDraft(task) || (!checkNeed(task, name).needed && (await this.#options.fullDue?.(name, ticket)) !== true)) {
         return undefined;
       }
       const record = await this.#options.store.read(name, ticket, await currentCheckSha256(workspace, ticket, task));

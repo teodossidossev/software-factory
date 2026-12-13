@@ -12,7 +12,7 @@ import { FactoryError } from './errors.js';
 
 export const STATE_VERSION_FILE = 'state-version';
 // The format this release reads and writes.
-export const STATE_VERSION = 14;
+export const STATE_VERSION = 15;
 
 // One step of the format: the state written at version from becomes the state of version from + 1.
 export interface Migration {
@@ -72,6 +72,10 @@ export const MIGRATIONS: readonly Migration[] = [
   // limit without kind is a usage limit and a job without login_retries has no such park counted,
   // so nothing is rewritten.
   { from: 13, run: async () => undefined },
+  // 14 → 15: a queue entry may hold revision (the factory's plan revision of the entry), which an
+  // older factory's strict schema refuses. An entry without it was never revised, so nothing is
+  // rewritten.
+  { from: 14, run: async () => undefined },
 ];
 
 export interface StateVersionOptions {

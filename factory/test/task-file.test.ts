@@ -8,7 +8,7 @@ import { after, before, test } from 'node:test';
 import { FactoryError } from '../src/errors.js';
 import { JobStore } from '../src/jobs.js';
 import type { Workspace } from '../src/registry.js';
-import { appendFix, checkNeed, checkTaskContent, landsAfter, MAX_TASK_BYTES, mayTouch, parseFrontMatter, taskAgreedFiles, taskFixSession, taskImportant, taskReview, taskScope, taskSha256, taskSize, taskSlice, writeTask } from '../src/task-file.js';
+import { appendFix, checkNeed, checkTaskContent, landsAfter, MAX_TASK_BYTES, mayTouch, parseFrontMatter, taskAgreedFiles, taskFixSession, taskImportant, taskReview, taskScope, taskSha256, taskSize, taskSlice, withFrontMatterOf, writeTask } from '../src/task-file.js';
 
 const VALID = '---\nticket: PROJ-1\ntitle: Export as CSV\nbase: master\n---\n\n# PROJ-1: Export as CSV\n';
 
@@ -257,6 +257,37 @@ test('writeTask with expectedSha256 (SF-081): the version read is replaced; a st
   await assert.rejects(writeTask(workspace, 'PROJ-1', `${VALID}\nMine.\n`, jobs, { expectedSha256: taskSha256(VALID), record: async (sha) => void recorded.push(sha) }), isCode('task_changed'));
   assert.equal(await readFile(path, 'utf8'), edited);
   assert.equal(recorded.length, 1);
+});
+
+test('writeTask with preserveFrontMatter: the saved front matter stays byte for byte (CRLF, comments, a Jira estimate) before the incoming body; a stale sha256, a missing file and a text without front matter are refused; withFrontMatterOf', async () => {
+  const workspace = await newWorkspace('preserve');
+  const path = join(workspace.workCheckout, '.software-factory', 'PROJ-1.md');
+  const front = '---\r\nticket: PROJ-1\r\ntitle: "Export: CSV"   # kept\r\nbase: master\r\n# Jira estimate PROJ-1: 3\r\npoints: 3\r\n---\r\n';
+  const saved = `${front}\r\n# PROJ-1: Export as CSV\r\n\r\nOld body.\r\n`;
+  // No file yet: nothing to keep.
+  await assert.rejects(writeTask(workspace, 'PROJ-1', VALID, jobs, { preserveFrontMatter: true }), isCode('task_not_found'));
+  await writeTask(workspace, 'PROJ-1', saved, jobs);
+  // The model's text has an LF front matter of its own, another title and no estimate: the saved one is kept.
+  const incoming = '---\nticket: PROJ-1\ntitle: Something else\nbase: main\n---\n\n# PROJ-1: Export as CSV\n\nNew body.\n';
+  const recorded: string[] = [];
+  const result = await writeTask(workspace, 'PROJ-1', incoming, jobs, { preserveFrontMatter: true, expectedSha256: taskSha256(saved), record: async (sha) => void recorded.push(sha) });
+  const expected = `${front}\n# PROJ-1: Export as CSV\n\nNew body.\n`;
+  assert.equal(await readFile(path, 'utf8'), expected);
+  assert.equal(result.sha256, taskSha256(expected));
+  assert.deepEqual(recorded, [taskSha256(expected)]);
+  assert.equal(withFrontMatterOf(incoming, saved), expected);
+  // A stale sha256: task_changed, nothing written, nothing recorded.
+  await assert.rejects(writeTask(workspace, 'PROJ-1', incoming, jobs, { preserveFrontMatter: true, expectedSha256: taskSha256(saved), record: async (sha) => void recorded.push(sha) }), isCode('task_changed'));
+  assert.equal(await readFile(path, 'utf8'), expected);
+  assert.equal(recorded.length, 1);
+  // An incoming text without a front matter, or a saved one without: invalid_content.
+  await assert.rejects(writeTask(workspace, 'PROJ-1', 'Just a body.\n', jobs, { preserveFrontMatter: true }), isCode('invalid_content'));
+  assert.throws(() => withFrontMatterOf(incoming, 'no front matter\n'), isCode('invalid_content'));
+  // A front matter that ends the text (no line end after its ---) is kept as it is too.
+  assert.equal(withFrontMatterOf('---\nticket: X\n---\nBody\n', '---\nticket: PROJ-1\n---'), '---\nticket: PROJ-1\n---Body\n');
+  // The written text is still checked as any: a kept front matter of another ticket is invalid_content.
+  await writeFile(path, saved.replace('ticket: PROJ-1', 'ticket: PROJ-2'));
+  await assert.rejects(writeTask(workspace, 'PROJ-1', incoming, jobs, { preserveFrontMatter: true }), isCode('invalid_content'));
 });
 
 test('writeTask (SF-081): two concurrent saves from the same version: one wins, the other gets task_changed', async () => {

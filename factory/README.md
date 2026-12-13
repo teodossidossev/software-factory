@@ -1260,7 +1260,11 @@ nothing, since a job without `engine` was claimed on the classic engine and one 
 `canary_revision` is no canary. Version 14 (SF-407): `job.json` may hold `limit.kind` (`login`: a
 park on an expired Claude login) and `login_retries` (at most three times of those parks, section
 Usage limit); its migration from 13 changes nothing, since a limit without `kind` is a usage limit
-and a job without `login_retries` has no such park counted.
+and a job without `login_retries` has no such park counted. Version 15 (SF-406): a `queue.json`
+entry may hold `revision` (the factory's plan revision of the queued Task: the text it belongs to,
+the rounds and failures counted, the next retry, the watched `lands_after` tickets, the coordinator
+question, the bypass of a plan held only by majors and a write under way; null or absent when
+unused); its migration from 14 changes nothing, since an entry without it was never revised.
 
 A new file or event that no older factory reads, and that changes the meaning of nothing it does
 read, is not a change of the format. So SF-128 kept `STATE_VERSION` at 1: its `tests-<N>.json`

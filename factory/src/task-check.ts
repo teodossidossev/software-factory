@@ -463,12 +463,29 @@ export { braceAlternatives, checkDeniedRules, cutOutsideLinks, guardHooks, guard
 // directory check-* under the Task checks' parent directory (<tmp>/sf-task-checks-<uid>, which
 // every other session denies; an unsafe one fails the check with task_check_dir_unsafe), with its
 // symbolic links out of it cut (cutOutsideLinks). remove() takes it away and prunes its registration.
-async function checkCheckout(checkout: string, task: string, prepared?: PreparedPoint): Promise<{ root: string; commit: string; remove: () => Promise<void> }> {
+async function checkCheckout(checkout: string, task: string, prepared?: PreparedPoint): Promise<CheckCheckout> {
   const base = taskStartBranch(parseFrontMatter(task));
   if (base === '' || base.startsWith('-') || (await runGit(checkout, ['check-ref-format', '--branch', base])).code !== 0) {
     throw new FactoryError('base_not_found', `The base "${base}" is not a valid branch name.`);
   }
   const { commit } = prepared === undefined ? await resolveTarget(checkout, base) : await buildsOnTarget(checkout, prepared);
+  return detachedCheckout(checkout, commit);
+}
+
+// A check's checkout: its worktree (root), the commit it holds and its removal.
+export type CheckCheckout = { root: string; commit: string; remove: () => Promise<void> };
+
+// A checkout as checkCheckout makes it at the exact commit a stored check read (the plan revision), nothing
+// fetched; a commit that is not one (40 or 64 hex) or that the work checkout does not have is commit_not_found.
+export async function checkoutAtCommit(checkout: string, commit: string | null): Promise<CheckCheckout> {
+  if (commit === null || !/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(commit) || (await runGit(checkout, ['cat-file', '-e', `${commit}^{commit}`])).code !== 0) {
+    throw new FactoryError('commit_not_found', `The commit the check read (${commit === null ? 'none' : commit.slice(0, 12)}) is not in the work checkout.`);
+  }
+  return detachedCheckout(checkout, commit);
+}
+
+// The detached worktree at commit in a new check-* directory, links out cut; a failed setup removes it.
+async function detachedCheckout(checkout: string, commit: string): Promise<CheckCheckout> {
   const dir = await realpath(await mkdtemp(join(await prepareTaskChecksDir(), 'check-')));
   const root = join(dir, 'repo');
   const remove = async (): Promise<void> => {
@@ -566,6 +583,19 @@ export async function followUpPlan(store: CheckStore, workspace: Workspace, tick
   }
 }
 
+// The Task's referenced images, read by the factory from the work checkout's folder (sessions may not); one that cannot be used throws.
+export async function taskImages(workspace: Workspace, ticket: string, task: string): Promise<ResolvedImage[]> {
+  const references = attachmentReferences(ticket, task);
+  return references.length === 0 ? [] : resolveImages(imagesDir(workspace, ticket), ticket, references);
+}
+
+// The images as read and hashed, written next to a check's checkout (removed with it): a session sees the bytes its sha256 names.
+export async function placeImages(root: string, ticket: string, images: readonly ResolvedImage[]): Promise<ImageRef[]> {
+  const imageDir = join(dirname(root), 'images');
+  await (images.length > 0 ? writeImages(imageDir, images) : undefined);
+  return images.map(({ name, alt, type }) => ({ ticket, name, alt, type, path: join(imageDir, name) }));
+}
+
 // Runs one check of the given Task text in its own worktree of the work checkout at the Task's
 // base, and returns its record with the text it checked, its session's usage (CheckRun) and whether
 // options.signal had aborted by its end (every way out, the checkout's removal included). A checkout that cannot be made or a failed
@@ -601,7 +631,7 @@ async function checkRecordOf(workspace: Workspace, ticket: string, task: string,
   const references = attachmentReferences(ticket, task);
   let images: ResolvedImage[];
   try {
-    images = references.length === 0 ? [] : await resolveImages(imagesDir(workspace, ticket), ticket, references);
+    images = await taskImages(workspace, ticket, task);
   } catch (error) {
     const message = error instanceof FactoryError ? error.message : 'The Task file\'s images could not be read.';
     return { record: {
@@ -631,13 +661,7 @@ async function checkRecordOf(workspace: Workspace, ticket: string, task: string,
     const record = plan === undefined ? fullRecord : { ...fullRecord, mode: 'follow_up' as CheckMode, follow_up_of: plan.of.sha256 };
     // Who proposes the Task's points (never throws): the Claude session estimates for claude only.
     const source = await proposalSource(workspace.name, options.stateDir, task, ticket);
-    // The images as they were read and hashed, next to the check's checkout (removed with it), so
-    // the session sees exactly the bytes its sha256 names.
-    const imageDir = join(dirname(checkout.root), 'images');
-    if (images.length > 0) {
-      await writeImages(imageDir, images);
-    }
-    const refs: ImageRef[] = images.map(({ name, alt, type }) => ({ ticket, name, alt, type, path: join(imageDir, name) }));
+    const refs = await placeImages(checkout.root, ticket, images);
     const redactor = new Redactor({ cwd });
     // A failed record of the check, with its error, before its session ran.
     const failed = (error: string): Omit<CheckRun, 'task'> => ({ record: {
@@ -755,8 +779,14 @@ export function checkSettings(config: Config, configDir: string): Omit<CheckOpti
   return {
     claudePath: config.claudePath, sandbox: config.sandbox, model: config.reviewModel, effort: config.reviewEffort, maxTurns: config.taskCheckMaxTurns, rulesMaxBytes: config.rulesMaxBytes,
     stateDir: config.stateDir, configDir, worktreeRoot: config.worktreeRoot, followUp: config.taskCheckFollowUp === true,
-    ...(config.taskCheckCodex === 'auto' ? { codex: { gate: config.gate, model: config.codexModel, effort: config.codexEffort, timeoutMs: config.gateTimeoutMs, maxTokens: config.gateMaxTokens } } : {}),
+    ...(config.taskCheckCodex === 'auto' ? { codex: codexSettings(config) } : {}),
   };
+}
+
+// The gate's Codex settings (executable, SF_CODEX_MODEL, SF_CODEX_EFFORT, SF_GATE_TIMEOUT_MS, SF_GATE_MAX_TOKENS):
+// the Codex check's with SF_TASK_CHECK_CODEX=auto, the plan revision's whatever that setting.
+export function codexSettings(config: Pick<Config, 'gate' | 'codexModel' | 'codexEffort' | 'gateTimeoutMs' | 'gateMaxTokens'>): CodexCheckSettings {
+  return { gate: config.gate, model: config.codexModel, effort: config.codexEffort, timeoutMs: config.gateTimeoutMs, maxTokens: config.gateMaxTokens };
 }
 
 export interface TaskChecksOptions extends Omit<CheckOptions, 'signal' | 'onMessage'> {
@@ -833,12 +863,12 @@ export class TaskChecks {
 
   // An automatic check: as start, with signal passed to the check. A check cancelled
   // through signal stores nothing. ended settles with the stored record, or undefined when the
-  // check was cancelled or could not be stored.
-  startAuto(name: string, ticket: string, signal: AbortSignal): Promise<{ started: true; sha256: string; ended: Promise<CheckRecord | undefined> }> {
-    return this.#launch(name, ticket, signal);
+  // check was cancelled or could not be stored. full: never a follow-up (the plan revision's re-checks).
+  startAuto(name: string, ticket: string, signal: AbortSignal, options: { full?: boolean } = {}): Promise<{ started: true; sha256: string; ended: Promise<CheckRecord | undefined> }> {
+    return this.#launch(name, ticket, signal, options.full === true);
   }
 
-  async #launch(name: string, ticket: string, signal: AbortSignal | undefined): Promise<{ started: true; sha256: string; ended: Promise<CheckRecord | undefined> }> {
+  async #launch(name: string, ticket: string, signal: AbortSignal | undefined, full = false): Promise<{ started: true; sha256: string; ended: Promise<CheckRecord | undefined> }> {
     const key = `${name}/${ticket}`;
     if (this.#running.has(key)) {
       throw new FactoryError('check_running', `A Task check of ${key} is already running.`);
@@ -863,8 +893,8 @@ export class TaskChecks {
       this.#end(key, name, ticket, undefined);
       throw error;
     }
-    // A manual check is always full; an automatic one may be a follow-up when the setting allows it.
-    const ended = tracked(runTaskCheck(workspace, ticket, task, { ...this.#options, followUp: this.#options.followUp === true && signal !== undefined, ...(signal !== undefined ? { signal } : {}) })
+    // A manual check is always full; an automatic one may be a follow-up when the setting allows it, unless asked full.
+    const ended = tracked(runTaskCheck(workspace, ticket, task, { ...this.#options, followUp: this.#options.followUp === true && signal !== undefined && !full, ...(signal !== undefined ? { signal } : {}) })
       // An automatic check is stored only when no cancel came before the commit (commitCheck).
       .then(async (run) => ((await commitCheck(this.store, run, this.#options, signal)) === undefined ? undefined : run.record))
       .catch((error: unknown) => {

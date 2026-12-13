@@ -132,6 +132,23 @@ test('ticket history (SF-234): queued_by_itself is the factory\'s, labelled "Que
   ]);
 });
 
+test('ticket history: revised is the factory\'s write, labelled "Plan revised by the factory" with the saved sha256; it is the last write, so the revised text is no change outside the factory and a later edit is', async () => {
+  const state = join(temp, 'history-revised');
+  const history = new TicketHistory(state, clock('2026-11-01T09:00:00.000Z', '2026-11-01T10:00:00.000Z', '2026-11-01T10:05:00.000Z'));
+  await history.append('app', 'T-1', { kind: 'created', by: 'you', sha256: sha('0') });
+  await history.append('app', 'T-1', { kind: 'written', by: 'context_owner', sha256: sha('a') });
+  await history.append('app', 'T-1', { kind: 'revised', by: 'factory', sha256: sha('b') });
+  assert.deepEqual((await history.read('app', 'T-1')).at(-1), { ts: '2026-11-01T10:05:00.000Z', kind: 'revised', by: 'factory', sha256: sha('b') });
+  const timeline = await history.timeline('app', 'T-1', { sha256: sha('b'), mtime: '2026-11-01T10:05:00.000Z' });
+  assert.deepEqual(timeline.map((entry) => [entry.kind, entry.by, entry.text]), [
+    ['revised', 'factory', 'Plan revised by the factory'],
+    ['written', 'context_owner', 'Plan written by the Context owner'],
+    ['created', 'you', 'Created by you'],
+  ]);
+  const edited = await history.timeline('app', 'T-1', { sha256: sha('c'), mtime: '2026-11-01T11:00:00.000Z' });
+  assert.deepEqual(edited[0], { ts: '2026-11-01T11:00:00.000Z', kind: 'changed_outside', by: null, text: 'Changed outside the factory' });
+});
+
 test('ticket history: a ticket older than the recording says so once, last: nothing recorded, a first write that is not its creation (written, edited, a Fix), or checks and jobs before it', async () => {
   const state = join(temp, 'history-older');
   // No history file: the checks and the jobs, and the note; no "outside" without a recorded write.

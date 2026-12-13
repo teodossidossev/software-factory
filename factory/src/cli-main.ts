@@ -37,7 +37,8 @@ import { importIssue } from './issue-import.js';
 import { Execution, type ExecutionOptions, MERGED_EVERY_MS, MERGED_FIRST_MS, type Retired, type StateListener } from './execution.js';
 import { startFindingsRefresh } from './findings-checklist.js';
 import { checkForgeToken, chooseForge, forgeSettings } from './forge.js';
-import { gateInfoRow, warnCodexUpgrade } from './gate.js';
+import { findBwrap, gateInfoRow, warnCodexUpgrade } from './gate.js';
+import { PlanRevisions, prepareRevision } from './plan-revision.js';
 import { checkTerms, commitsToCheck, type CommitSpec, type GuardHit, hitReport, installHook, scanBranch, scanChange, scanCommits, scanMrText, worktreeTree } from './guard.js';
 import { existsSync } from 'node:fs';
 import { writeFileAtomic } from './atomic.js';
@@ -73,8 +74,9 @@ import {
 import { createQueueResourceCheck, freeSpace } from './machine-resources.js';
 import { liveOwner } from './pid-lock.js';
 import { readClassicProof } from './classic-proof.js';
-import { type CheckRecord, CheckStore, checkLines, checkSettings, commitCheck, drainCheckAttempts, recordVerdict, refuseDraft, runTaskCheck, TaskChecks } from './task-check.js';
+import { type CheckRecord, CheckStore, checkLines, checkSettings, codexSettings, commitCheck, drainCheckAttempts, recordVerdict, refuseDraft, runTaskCheck, TaskChecks } from './task-check.js';
 import { AutoChecks, planCheck } from './task-check-auto.js';
+import { coordinatorQuestions, runRevision } from './task-check-codex.js';
 import { TicketHistory } from './ticket-history.js';
 import { parseFrontMatter, readTask, TASK_DIR, TICKET_DESCRIPTION, TICKET_PATTERN } from './task-file.js';
 import { type TestHooks, testHooks } from './test-hooks.js';
@@ -154,6 +156,7 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
   const reschedule = (job: Job, from: JobState | null): void => {
     if (scheduling && passWanted(job, from)) {
       void runQueue.schedule();
+      void revisions.wake();
     }
   };
   // A job of the ticket that runs (non-terminal, not paused) cancels its automatic Task checks.
@@ -193,7 +196,8 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
   const runQueue = new RunQueue(queueStore, execution, setup, jobs, {
     onChange: () => dashboard?.refreshSetup(),
     notify: (notification) => sendNotification(notification, notifyConfig()),
-    planCheck: (workspace, ticket) => planCheck(checks, autoChecks, workspace, ticket),
+    planCheck: (workspace, ticket, entry) => revisions.planCheck(workspace, ticket, entry),
+    onQueueChanged: () => void revisions.wake(),
     onAdded: (workspace, ticket) => void autoChecks?.triggerIfUnchecked(workspace, ticket),
     onUnchecked: (workspace, ticket) => void autoChecks?.triggerIfUnchecked(workspace, ticket),
     // The updating marker: no start and no limit reset while sf update drains or builds.
@@ -223,8 +227,22 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
       if (!settled.auto && settled.record !== undefined && recordVerdict(settled.record) === 'ready') {
         queueByItself(workspace, ticket, settled.record);
       }
-      // A queued ticket may be ready after this check.
+      // A queued ticket may be ready after this check, or its plan due for a revision.
       void runQueue.schedule();
+      void revisions.wake();
+    },
+  });
+  // The factory's plan revision of queued Tasks from their checks' findings (src/plan-revision.ts), with the automatic checks.
+  const revisions = new PlanRevisions({
+    stateDir: config.stateDir, enabled: config.taskCheckAuto, resolve: (name) => resolveWorkspace(name), entries: async () => (await queueStore.read()).entries,
+    queue: runQueue, checks, auto: () => autoChecks, jobs, history, questions: coordinatorQuestions(config.stateDir),
+    sandboxMissing: () => (config.sandbox === undefined ? 'SF_SANDBOX is off.' : findBwrap() === undefined ? 'there is no bwrap on PATH.' : undefined),
+    revise: (target, signal) => runRevision({
+      ...target, stateDir: config.stateDir, worktreeRoot: config.worktreeRoot, configDir: configDir(), sandbox: config.sandbox !== undefined, signal, prepare: () => prepareRevision(target),
+    }, codexSettings(config)),
+    onChange: () => {
+      dashboard?.refreshSetup();
+      dashboard?.coordinatorChanged();
     },
   });
   // The automatic Task checks, unless SF_TASK_CHECK_AUTO=off: write_task, the watcher of every
@@ -242,6 +260,9 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
         void notifyTaskCheck(record, notifyConfig(), workspaceNotifyMode);
       },
       onReady: queueByItself,
+      // The plan revision: full checks while a round's re-check is awaited, no notice of the plans it acts on.
+      fullDue: (workspace, ticket) => revisions.boundaryPending(workspace, ticket), managed: (workspace, ticket) => revisions.managed(workspace, ticket),
+      onTaskChanged: () => void revisions.wake(),
       // The updating marker: a check due meanwhile is recorded for the catch-up.
       update: { updating: () => updateMarked(config.stateDir), skipped: (workspace, ticket) => recordSkippedCheck(config.stateDir, { workspace, ticket }) },
     });
@@ -350,6 +371,7 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
   execution.handOverLocked().catch((error: unknown) => console.error(error));
   scheduling = true;
   void runQueue.schedule();
+  void revisions.wake();
   await autoChecks?.start();
   timers.start();
   // The updating marker while sf serve runs: its poll; the catch-up once the marker is gone
@@ -400,6 +422,7 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
     followed.close();
     markerWatch.close();
     runQueue.close();
+    revisions.close();
     autoChecks?.close();
     timers.close();
     explainer.close();

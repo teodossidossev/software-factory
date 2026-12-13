@@ -468,7 +468,7 @@ test('stopAnswers (SF-131): at iteration_limit Accept whatever the last verdict,
 test('stopAnswers (SF-129): per row, its commands are those of the actions the job page shows, then the settlements, Send a message and Abort; they cannot disagree', () => {
   const ledger = [entry('R1', 'escalated'), entry('R2', 'contested'), entry('R3', 'open')];
   const REVIEWS: Array<ReviewRecord | undefined> = [CLEAN_REVIEW, FIX_REVIEW, undefined];
-  const cases: Array<[string, string]> = [...STOP_CODES.filter((code) => code !== 'usage_limit' && code !== 'other').map((code): [string, string] => [code, `The stop of ${code}.`]),
+  const cases: Array<[string, string]> = [...STOP_CODES.filter((code) => code !== 'usage_limit' && code !== 'other' && code !== 'decision_requested').map((code): [string, string] => [code, `The stop of ${code}.`]),
     ['session_failed', "You've hit your limit · resets 3am"], ['odd_code', 'Odd.'],
     ...STOP_CODES.flatMap((code) => STOPS[code].aliases.map((alias): [string, string] => [alias, 'Aliased.']))];
   for (const [code, message] of cases) {
@@ -485,6 +485,17 @@ test('stopAnswers (SF-129): per row, its commands are those of the actions the j
       }
     }
   }
+});
+
+test('a waiting workflow decision: the answers are its list and Abort, the Abort the job page shows; no Send, no settlement', () => {
+  const ledger = [entry('R1', 'escalated')];
+  const job = stopped('decision_requested', {}, 'A workflow decision is waiting for you.');
+  const shown = jobActions(job, { ...NO_FACTS, ledger, review: CLEAN_REVIEW }, new Date()).actions.map((action) => actionCommand(job, action.action));
+  assert.deepEqual(shown, ['sf abort app T-1']);
+  assert.deepEqual(stopAnswers(job, { ledger, review: CLEAN_REVIEW }), [
+    { label: 'List the decisions', command: 'sf decision list app T-1' },
+    { label: 'Abort', command: 'sf abort app T-1' },
+  ]);
 });
 
 test('ledgerStopEntries (SF-131): at iteration_limit the open blocker and major entries, nits and settled ones aside', () => {

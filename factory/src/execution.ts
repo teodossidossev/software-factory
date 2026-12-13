@@ -51,13 +51,14 @@
 import { type BugLink, BugLinks } from './bug-links.js';
 import type { Config } from './config.js';
 import { FactoryError } from './errors.js';
-import type { Decision } from './ledger.js';
+import type { Decision, LedgerEntry } from './ledger.js';
 import type { ForgeKind } from './forge.js';
 import { type OpenRequest, type ReviewThread, workspaceForge } from './forge-comments.js';
-import type { Job, JobMr, JobState, JobStore, PauseStep } from './jobs.js';
+import { type Job, type JobMr, type JobState, type JobStore, type PauseStep, TERMINAL_STATES } from './jobs.js';
 import { type MergeRequestOverview, mergeRequestOverview } from './mr-overview.js';
 import type { Workspace } from './registry.js';
-import type { RunnerRequest, RunnerWork } from './runner.js';
+import { lockPath, type RunnerRequest, type RunnerWork } from './runner.js';
+import { tryLock } from './pid-lock.js';
 import { DEFAULT_PAGE_BYTES } from './repo-files.js';
 import { factoryPrompt } from './prompts.js';
 import { e2eFixContent, type E2eRecord } from './e2e-command.js';
@@ -78,7 +79,8 @@ import { StartPart } from './execution/start.js';
 import { StatusPart } from './execution/status.js';
 import { TurnsPart } from './execution/turns.js';
 import { WorkflowDispatch } from './execution/workflow-dispatch.js';
-import { WorkflowRecovery } from './execution/workflow-dispatch-recovery.js';
+import { checkpointStore, WorkflowRecovery } from './execution/workflow-dispatch-recovery.js';
+import { checkAnswer, checkDecisionAuthority, type DecisionAuthority, listDecisions, type PendingDecision, type Resolved } from './execution/workflow-decisions.js';
 
 export { GATE_OVERRIDE_CODES, LEDGER_ACCEPT_CODES, MR_RETRY_CODES } from './execution/errors.js';
 export { MERGED_EVERY_MS, MERGED_FIRST_MS } from './execution/archive.js';
@@ -207,6 +209,7 @@ export class Execution implements RunnerWork {
     };
     const adapters = {
       resend,
+      goOn: (job: Job, ledger: LedgerEntry[]) => turns.goOn(job, ledger),
       replayPreparation: (job: Job) => mr.replayPreparation(job),
       // A turn's decision applied, its publication cut off: the job to awaiting_review and its review round.
       republishTurn: async (job: Job) => reviews.startReview(await core.transition(job, 'awaiting_review', 'publish')),
@@ -283,6 +286,11 @@ export class Execution implements RunnerWork {
     return this.#parts.turns.dismissSuggestion(workspaceName, ticket);
   }
 
+  // MCP's suggest_changes: the planner's note to the job's Implementer stored (src/planner.ts).
+  suggestChanges(workspaceName: string, ticket: string, note: string): Promise<{ stored: true; sha256: string }> {
+    return this.#parts.turns.suggestChanges(workspaceName, ticket, note);
+  }
+
   // The dashboard's Send and Dismiss of the last review's comments (src/last-review-choices.ts):
   // Send gives the stored texts of the shown comments the page chose, by id, to say.
   sendLastReview(workspaceName: string, ticket: string, iteration: number, ids: string[]): Promise<{ state: JobState; queued: boolean }> {
@@ -304,6 +312,58 @@ export class Execution implements RunnerWork {
 
   settle(workspaceName: string, ticket: string, id: string, decision: Decision, note = ''): Promise<{ state: JobState; id: string; status: string; waiting: string[] }> {
     return this.#parts.reviews.settle(workspaceName, ticket, id, decision, note);
+  }
+
+  // sf decision list: the job's pending workflow decision requests, as its checkpoint loads (none on
+  // a classic job).
+  async listDecisions(workspaceName: string, ticket: string): Promise<PendingDecision[]> {
+    const core = this.#core;
+    return listDecisions({ store: core, locks: core, settings: core }, await core.job(workspaceName, ticket));
+  }
+
+  // sf decision resolve: the user's answer, authorized only by sf serve's local CLI socket handler
+  // (authority: issueDecisionAuthority's, src/ipc-handlers.ts; any other caller, MCP and the
+  // dashboard among them, gets decision_authority_required), the trusted actor set here, queued to
+  // the job's runner after ControlPart.request's guard. On a finished job (no runner serves it) only
+  // a request already consumed is answered, here: an exact repeat gets its receipt (read from the
+  // checkpoint), any other valid answer is kept as history only (resolveRequest's rules), written
+  // under the job's runner lock, which sf serve takes for the write; no continuation runs.
+  async resolveDecision(workspaceName: string, ticket: string, answer: { request: string; head: string | null; action: string; payload: unknown; reason: string }, authority?: DecisionAuthority): Promise<Resolved['result']> {
+    checkDecisionAuthority(authority);
+    const core = this.#core;
+    const job = await core.job(workspaceName, ticket);
+    if (!TERMINAL_STATES.includes(job.state)) {
+      return this.#parts.control.request(workspaceName, ticket, { kind: 'resolve_decision', ...answer, actor: 'user' }) as Promise<Resolved['result']>;
+    }
+    const store = await checkpointStore({ store: core, locks: core, settings: core }, job);
+    const checkpoint = await store.load();
+    checkAnswer(checkpoint, answer);
+    const input = { requestId: answer.request, priorHead: answer.head, action: answer.action, payload: answer.payload, actor: 'user', at: new Date().toISOString(), reason: answer.reason };
+    const receipt = await store.findReceipt(input);
+    const entry = checkpoint?.decision_requests?.[answer.request];
+    // A consumed Stop whose job was aborted before its runner marked it: the receipt finishes it.
+    const finished = receipt !== undefined && job.state === 'aborted' && entry?.consumed === receipt.id && !entry.continued
+      && entry.request.offers.find((offer) => offer.action === receipt.action)?.handler === 'stop';
+    if (receipt !== undefined && !finished) {
+      return { request_id: answer.request, resolution_id: receipt.id, state: job.state };
+    }
+    if (entry?.consumed == null) {
+      throw new FactoryError('invalid_state', `The job is ${job.state}: only an answered decision request takes a further answer, kept as history.`);
+    }
+    const taken = await tryLock(lockPath(core.jobs.dir(workspaceName, ticket)));
+    if (!('held' in taken)) {
+      throw new FactoryError('invalid_state', 'The job\'s runner lock is held: try again once its runner has ended.');
+    }
+    try {
+      if (finished) {
+        await store.markDecisionContinued(answer.request);
+        return { request_id: answer.request, resolution_id: receipt.id, state: job.state };
+      }
+      const { resolution } = await store.resolveDecisionRequest(input);
+      return { request_id: answer.request, resolution_id: resolution.id, state: job.state };
+    } finally {
+      await taken.held.release();
+    }
   }
 
   simplify(workspaceName: string, ticket: string): Promise<{ state: JobState; iteration: number; check_after_minutes: number }> {

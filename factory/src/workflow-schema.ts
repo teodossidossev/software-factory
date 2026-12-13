@@ -152,10 +152,27 @@ const command = z.xor([
   z.strictObject({ shell: text, credentials }),
   z.strictObject({ setting: z.enum(COMMAND_SETTINGS), credentials }),
 ]);
+// A decision category's binding (src/workflow-decision-policy.ts checks the references): its
+// registered category handler, its mode, the rule version, its actions (a local action ID to a
+// handler the category registers) and, outside the human mode, the arbitration: the local actions an
+// arbiter may take and, by the disputed vendor, the action binding whose agent arbitrates.
+export const DECISION_MODES = ['human', 'propose', 'arbiter'] as const;
+const decision = z.strictObject({
+  category_handler: id,
+  mode: z.enum(DECISION_MODES),
+  rule_version: z.literal('v1'),
+  actions: z.record(id, id).refine((value) => Object.keys(value).length > 0, 'At least one action is required.'),
+  arbitration: z.strictObject({
+    actions: ids.min(1).refine(distinct, 'Actions must be distinct.').register(definitions, { uniqueItems: true }),
+    disputed_vendors: z.strictObject({ claude: id, codex: id }),
+  }).optional(),
+});
+export type DecisionBinding = z.output<typeof decision>;
 const bindings = z.strictObject({
   executors: z.record(id, executor).optional(),
   actions: z.record(id, action).optional(),
   commands: z.record(id, command).optional(),
+  decisions: z.record(id, decision).optional(),
 });
 
 // The job's limits. The three caps the evaluator applies (src/workflow-evaluator.ts), each null

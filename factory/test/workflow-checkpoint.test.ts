@@ -20,6 +20,7 @@ import { lockPath } from '../src/runner.js';
 import { buildWorkflow, type EffectiveWorkflow, validateEffectiveWorkflow, WorkflowError } from '../src/workflow.js';
 import { checkpointRedactor, readBoundResult, WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
 import { CHECKPOINT_FILE, effectKey, type EffectIntent } from '../src/workflow-checkpoint-schema.js';
+import { pendingRequests, requestId } from '../src/workflow-decision-records.js';
 import { evaluateSequential, type WorkflowContext, type WorkflowPosition } from '../src/workflow-evaluator.js';
 import { readWorkflowSnapshot, SNAPSHOT_FILE, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 
@@ -482,6 +483,38 @@ test('v1 compatibility: a checkpoint without the bound fields, joins or supersed
     value.superseded = 'other';
   });
   await refuses(store.load(), 'checkpoint_malformed', MESSAGES.malformed);
+});
+
+test('decision requests: a checkpoint without them reads as none and keeps no field; a failed replacement of a request or an answer leaves the bytes', async () => {
+  const dir = await jobDir();
+  const store = new WorkflowCheckpointStore(dir, JOB, plain);
+  await asRunner(dir, async () => {
+    const legacy = await store.initialize(at('a'), context());
+    assert.equal('decision_requests' in legacy, false);
+    assert.deepEqual(pendingRequests((await store.load())!.decision_requests), []);
+    const fields = { workspace: JOB.workspace, ticket: JOB.ticket, created_at: JOB.created_at, snapshot_digest: legacy.snapshot_digest, origin: { step_id: 'a', attempt: null, iterations: 0 }, cause: { kind: 'infrastructure' as const, code: 'tests_unavailable' as const } };
+    const request = {
+      schema_version: 1 as const, id: requestId(fields), ...fields, category: 'infrastructure_error' as const, binding: 'infra', mode: 'human' as const,
+      offers: [{ action: 'retry', handler: 'retry', payload: { type: 'null' as const } }], evidence: [], requested_at: STARTED, stop_code: 'tests_unavailable',
+    };
+    const bytes = await readFile(join(dir, CHECKPOINT_FILE));
+    await chmod(dir, 0o500);
+    try {
+      await assert.rejects(store.stageDecisionRequest(request), { code: 'EACCES' });
+    } finally {
+      await chmod(dir, 0o700);
+    }
+    assert.deepEqual(await readFile(join(dir, CHECKPOINT_FILE)), bytes);
+    await store.stageDecisionRequest(request);
+    const staged = await readFile(join(dir, CHECKPOINT_FILE));
+    await chmod(dir, 0o500);
+    try {
+      await assert.rejects(store.resolveDecisionRequest({ requestId: request.id, priorHead: null, action: 'retry', payload: null, actor: 'user', at: STARTED, reason: 'Run it again.' }), { code: 'EACCES' });
+    } finally {
+      await chmod(dir, 0o700);
+    }
+    assert.deepEqual(await readFile(join(dir, CHECKPOINT_FILE)), staged);
+  });
 });
 
 test('a bound result: only on an active attempt, at its canonical path, once; read back only with its bytes\' SHA-256, through no link', async () => {

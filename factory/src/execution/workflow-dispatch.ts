@@ -28,6 +28,7 @@ import type { EffectiveWorkflow } from '../workflow.js';
 import type { Superseded } from '../workflow-checkpoint-schema.js';
 import { isGroup } from '../workflow-schema.js';
 import { place } from '../workflow-graph.js';
+import type { Resolved } from './workflow-decisions.js';
 
 export type Engine = 'classic' | 'workflow';
 // Runs work with the job's run pinned to classic (kind) just before work's first change (Core's).
@@ -178,6 +179,8 @@ export interface WorkflowSide {
   // The validation on Resume of a paused or parked job; the workflow's own reset request.
   checkResume(job: Job): Promise<void>;
   limitReset(job: Job, request: Extract<RunnerRequest, { kind: 'limit_reset' }>): Promise<unknown>;
+  // The user's answer to a decision request (src/execution/workflow-decisions.ts's resolveDecision).
+  resolveDecision(job: Job, request: Extract<RunnerRequest, { kind: 'resolve_decision' }>): Promise<Resolved>;
 }
 
 // The runner's work by engine: the classic part's (ControlPart's apply, resume and stop; Execution's
@@ -216,6 +219,18 @@ export class WorkflowDispatch implements RunnerWork {
         throw new FactoryError('invalid_state', 'The workflow\'s limit reset needs a job on the workflow engine; a classic job is resumed.');
       }
       return this.#workflow.limitReset(job, request);
+    }
+    if (request.kind === 'resolve_decision') {
+      if (engine !== 'workflow' || job === undefined) {
+        throw new FactoryError('invalid_state', 'Decision requests are a workflow job\'s; this job runs on the classic engine.');
+      }
+      // The answer recorded, consumed and carried out by the workflow's side; a continuation that
+      // would be the stop's command (deferred) is refused here, never routed nor pinned.
+      const resolved = await this.#workflow.resolveDecision(job, request);
+      if (resolved.deferred !== undefined) {
+        throw new FactoryError('invalid_state', 'The decision request offers no continuation for this action.');
+      }
+      return resolved.result;
     }
     if (engine !== 'workflow' || job === undefined) {
       return this.#classic.apply(request);

@@ -230,10 +230,13 @@ export function sendShownComments<T>(
 
 // Dismiss: under the job's lock, a sending file an interrupted Send left removed, then the page's
 // ids checked as a Send's are (chosen) and recorded dismissed; dismissed: how many this call recorded.
+// check: run first under the lock, before the sending file is removed (the caller's pending-decision
+// refusal); a refusal changes nothing.
 export function dismissShownComments(
-  jobs: ChoicesJobs, workspace: string, ticket: string, iteration: number, ids: string[], job: () => Promise<Job>,
+  jobs: ChoicesJobs, workspace: string, ticket: string, iteration: number, ids: string[], job: () => Promise<Job>, check: () => Promise<void> = async () => undefined,
 ): Promise<{ dismissed: number }> {
   return serialized(jobs.dir(workspace, ticket), async () => {
+    await check();
     await rm(sendingPath(jobs, workspace, ticket), { force: true });
     const comments = await chosen(jobs, workspace, ticket, iteration, ids, await job());
     await recordChoices(jobs, workspace, ticket, iteration, 'dismissed', comments.map((item) => item.id));

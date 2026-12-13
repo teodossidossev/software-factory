@@ -17,7 +17,7 @@ import { claudeReviews, type FileChange, type Handover, type Job, type JobState,
 import { checkLastReviewSend, dismissShownComments, sendShownComments } from '../last-review-choices.js';
 import { answerFix, escalationMessage, headings, heldBackNote, type LedgerEntry, roundProgress, type RoundProgress, userFixItems } from '../ledger.js';
 import { rebaseInProgress } from '../mr.js';
-import { checkSuggestionSend, removeSuggestion, sendShownSuggestion } from '../planner.js';
+import { checkSuggestionSend, removeSuggestion, sendShownSuggestion, storeSuggestion } from '../planner.js';
 import { buildPatch, changedFilesSection, fileChanges, iterationDelta, notificationLine, type Patch, treeChanges } from '../patch.js';
 import { factoryPrompt, iterationCost, quickFixNote, roundUsd } from '../prompts.js';
 import { quickFixBaseline, quickFixRecord, withoutQuickFix } from '../quick-fix.js';
@@ -33,13 +33,15 @@ import { TicketHistory } from '../ticket-history.js';
 import { usageLimit, type UsageLimit } from '../usage-limit.js';
 import type { RunnerRequest } from '../runner.js';
 import { jobSkills } from '../skills.js';
-import type { JobStorePort, LivePort, LockPort, RunnerPort, SettingsPort, StopPort } from './ports.js';
+import { type JobStorePort, type LivePort, type LockPort, lockedJob, type RunnerPort, type SettingsPort, type StopPort } from './ports.js';
 import { checkNotInCheckout, cutOffError } from './errors.js';
 import { evidenceLines } from './evidence-lines.js';
 import { createImplementerSession, LOGIN_EXHAUSTED_CODE, LOGIN_EXHAUSTED_MESSAGE, loginRecovery } from './implementer-adapter.js';
 import { changeNote, type FixPack, freshFixPrompt, implementCommand, readJobFindings } from './prompts.js';
 import { exists, type FixOptions, type Live } from './shared.js';
-import { pinClassic } from './workflow-dispatch-recovery.js';
+import { pinClassic, type WorkflowPorts } from './workflow-dispatch-recovery.js';
+import { holdDecisionLock, refusePendingDecision, requestHold } from './workflow-decisions.js';
+import type { HeldLock } from '../pid-lock.js';
 import { recordSay } from '../user-actions.js';
 
 type Success = Extract<IdleOutcome, { ok: true }>;
@@ -232,7 +234,7 @@ export class TurnsPart {
         }
         if (escalation !== undefined) {
           // from: working (#idle: preparing_mr went to mrIdle)
-          await this.#store.transition(published, 'needs_human', 'publish', escalation, [notificationLine(changes)], note);
+          await this.#store.transition(published, 'needs_human', 'publish', await requestHold(this.#holdPorts(), published, escalation), [notificationLine(changes)], note);
           return;
         }
         // from: working (#idle: preparing_mr went to mrIdle)
@@ -436,7 +438,9 @@ export class TurnsPart {
           await this.#store.jobs.writeLedger(workspaceName, ticket, ledger);
         }
         // from: awaiting_review, ready_for_human_review (checkFix), needs_human (fromStop)
-        await this.#store.transition({ ...job, ...judged }, 'needs_human', 'fix', { code: 'iteration_limit', message: iterationLimitMessage(stalled, maxIterations, round, job.iteration) }, undefined, { ...note, by: 'rule' });
+        // The error requestHold publishes for the stop: iteration_limit is deferred, so its native error.
+        const limited = { code: 'iteration_limit', message: iterationLimitMessage(stalled, maxIterations, round, job.iteration) };
+        await this.#store.transition({ ...job, ...judged }, 'needs_human', 'fix', await requestHold(this.#holdPorts(), { ...job, ...judged }, limited), undefined, { ...note, by: 'rule' });
         throw new FactoryError('iteration_limit', `${stalled} of the job's review rounds made no progress (SF_MAX_ITERATIONS is ${maxIterations}); the job needs the user.`);
       }
     }
@@ -543,10 +547,45 @@ export class TurnsPart {
     return sendShownSuggestion(this.#store.jobs, workspaceName, ticket, sha256, () => this.#store.job(workspaceName, ticket), (note) => this.say(workspaceName, ticket, note));
   }
 
-  // Dismiss of the planner's suggestion: its file removed; whether there was one.
-  async dismissSuggestion(workspaceName: string, ticket: string): Promise<{ dismissed: boolean }> {
-    await this.#store.job(workspaceName, ticket);
-    return { dismissed: await removeSuggestion(this.#store.jobs, workspaceName, ticket) };
+  // Dismiss of the planner's suggestion: its file removed; whether there was one. Its check runs under
+  // the decision lock first in the file's section, before anything is removed (#guarded).
+  dismissSuggestion(workspaceName: string, ticket: string): Promise<{ dismissed: boolean }> {
+    return this.#guarded(workspaceName, ticket, async (read) => {
+      await this.#store.job(workspaceName, ticket);
+      return { dismissed: await removeSuggestion(this.#store.jobs, workspaceName, ticket, async () => void (await read())) };
+    });
+  }
+
+  // The planner's suggestion stored (MCP's suggest_changes, src/planner.ts's storeSuggestion), its
+  // job read under the decision lock (#guarded): check and write serialized with a staging.
+  suggestChanges(workspaceName: string, ticket: string, note: string): Promise<{ stored: true; sha256: string }> {
+    return this.#guarded(workspaceName, ticket, (read) => storeSuggestion({ dir: (workspace, id) => this.#store.jobs.dir(workspace, id), read: () => read() }, workspaceName, ticket, note));
+  }
+
+  // A change sf serve makes to the job's files outside its runner, which the operation lock cannot
+  // hold (the file's serialized section is held by a Send while it takes that lock and waits for the
+  // runner). Refused first, before any effect, while a workflow decision of the job's run is pending
+  // (the job-scoped lock's check). Then read, first in the change's section (its job read, or its
+  // check before the first removal), takes the decision lock (holdDecisionLock; a staging takes it
+  // too) and checks again; the lock is held until
+  // the change settled, so a staging comes wholly before or after the check and the write. The lock
+  // order is the section, then the decision lock: a staging holds no section.
+  async #guarded<T>(workspaceName: string, ticket: string, change: (read: () => Promise<Job | undefined>) => Promise<T>): Promise<T> {
+    await lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => undefined);
+    let held: HeldLock | undefined;
+    const read = async (): Promise<Job | undefined> => {
+      held ??= await holdDecisionLock(this.#settings.config.stateDir, { workspace: workspaceName, ticket });
+      const job = await this.#store.jobs.read(workspaceName, ticket);
+      if (job !== undefined) {
+        await refusePendingDecision(this.#holdPorts(), job);
+      }
+      return job;
+    };
+    try {
+      return await change(read);
+    } finally {
+      await held?.release();
+    }
   }
 
   // Send of the last review's comments on the dashboard: the stored texts of the comments the page
@@ -560,9 +599,15 @@ export class TurnsPart {
   }
 
   // Dismiss of the last review's comments: the chosen ids recorded dismissed, refused as a Send is
-  // except for the message's length; how many were recorded.
+  // except for the message's length; how many were recorded. Its check runs under the decision lock
+  // first in the section, before the sending marker is removed (#guarded).
   dismissLastReview(workspaceName: string, ticket: string, iteration: number, ids: string[]): Promise<{ dismissed: number }> {
-    return dismissShownComments(this.#store.jobs, workspaceName, ticket, iteration, ids, () => this.#store.job(workspaceName, ticket));
+    return this.#guarded(workspaceName, ticket, (read) => dismissShownComments(this.#store.jobs, workspaceName, ticket, iteration, ids, () => this.#store.job(workspaceName, ticket), async () => void (await read())));
+  }
+
+  // The ports a stop's decision request is staged with (requestHold).
+  #holdPorts(): WorkflowPorts {
+    return { store: this.#store, locks: this.#locks, settings: this.#settings };
   }
 
   // sf say needs a job with a session to go on with and a non-empty text message.
@@ -621,7 +666,7 @@ export class TurnsPart {
   // job as the user had it, before Ask for changes and #reopen change it, and written with the turn's
   // transition, before the turn is sent.
   #userTurn(workspaceName: string, ticket: string, message: string, quick: boolean): Promise<{ state: JobState; queued: boolean }> {
-    return this.#locks.locked(async () => {
+    return lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       let job = await this.#store.job(workspaceName, ticket);
       if (quick) {
         this.checkQuickFix(job, message);

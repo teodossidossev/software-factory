@@ -4,6 +4,8 @@
 // job's runner may recover it) and makes no Git write or remote call: the probes are the caller's.
 //
 // The order:
+// 0. A decision request's hold, when the caller gives restoreHold: a request that holds the job
+//    stops the recovery there (held), before any effect, decision or attempt is replayed.
 // 1. Unfinished effects first, in the order their intents were recorded: the latest record of each
 //    whose attempt is still active and whose absence is not recorded (the store completes an
 //    attempt only once each of its effects has a receipt or is proven absent, interrupts it only
@@ -84,12 +86,19 @@ export interface RecoveryOptions {
   // join with an unsettled child, is left as it is (running), and a position without an attempt (or
   // with an interrupted one) is allocated none (dispatch): only the bookkeeping is replayed.
   ownedElsewhere?: boolean;
+  // A decision request's hold restored before any replay or dispatch (a staged request whose stop
+  // was cut off, a consumed answer whose continuation did not run;
+  // src/execution/workflow-decisions.ts's restoreDecisionHold): true when the job is held, and the
+  // recovery then replays nothing (held). Absent: no request holds.
+  restoreHold?(checkpoint: WorkflowCheckpointV1): Promise<boolean>;
 }
 
 type Held = { checkpoint: WorkflowCheckpointV1 };
 
 export type RecoveryOutcome =
   | { kind: 'no_checkpoint' }
+  // A decision request holds the job (restoreHold): nothing replayed, nothing dispatched.
+  | (Held & { kind: 'held' })
   | (Held & { kind: 'ready'; stepId: string; attempt: string; session: SessionReference | null })
   | (Held & { kind: 'pending_session'; stepId: string; session: SessionReference })
   | (Held & { kind: 'completed' | 'human_stop' | 'cost_stop'; decision: WorkflowDecision })
@@ -119,6 +128,9 @@ export async function recoverWorkflow(store: WorkflowCheckpointStore, options: R
   let checkpoint = await store.load();
   if (checkpoint === undefined) {
     return { kind: 'no_checkpoint' };
+  }
+  if (options.restoreHold !== undefined && (await options.restoreHold(checkpoint))) {
+    return { kind: 'held', checkpoint: (await store.load())! };
   }
   const workflow = (await store.snapshot())!.payload.workflow;
   const effects = await resolveEffects(store, checkpoint, options);

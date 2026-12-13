@@ -32,12 +32,28 @@ export interface JobStorePort {
   transition(job: Job, to: JobState, action: JobAction, error?: { code: string; message: string }, lines?: string[], note?: DecisionNote): Promise<Job>;
 }
 
+// The job a mutation is of, for the lock's job-scoped entry (Core.lockedJob).
+export interface JobScope {
+  workspace: string;
+  ticket: string;
+}
+
 // The operation lock, the per-workspace Git lock, and the /proc the sandbox's config lock check scans.
 export interface LockPort {
   locked<T>(work: () => Promise<T>): Promise<T>;
+  // The job-scoped entry of a mutation of that job: locked, refused first (invalid_state) while a
+  // workflow decision of the job's current run is pending (execution/core.ts). Absent in a port made
+  // by hand (a test's): lockedJob falls back to locked.
+  lockedJob?<T>(scope: JobScope, work: () => Promise<T>): Promise<T>;
   gitLocked<T>(workspace: string, work: () => Promise<T>): Promise<T>;
   // undefined: the real /proc.
   readonly lockProc: string | undefined;
+}
+
+// A mutation of a job under the job-scoped entry of locks (LockPort.lockedJob; locked in a port
+// made by hand without one).
+export function lockedJob<T>(locks: Pick<LockPort, 'locked' | 'lockedJob'>, scope: JobScope, work: () => Promise<T>): Promise<T> {
+  return locks.lockedJob === undefined ? locks.locked(work) : locks.lockedJob(scope, work);
 }
 
 // The live Implementer sessions and the running reviews of this process, by

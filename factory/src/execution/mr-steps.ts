@@ -32,7 +32,7 @@ import { TEST_CODES } from '../test-command.js';
 import { E2E_CODES } from '../e2e-command.js';
 import { removeWorktree } from '../worktree.js';
 import type { RunnerRequest } from '../runner.js';
-import type { JobStorePort, LivePort, LockPort, NoticePort, RunnerPort, SettingsPort, StopPort } from './ports.js';
+import { type JobStorePort, type LivePort, type LockPort, lockedJob, type NoticePort, type RunnerPort, type SettingsPort, type StopPort } from './ports.js';
 import type { MrContent, MrInput, MrOutcome, MrSaved, MrStatusOutcome, MrView } from './dto.js';
 import { MrHostReads } from './mr-host.js';
 import { landMergeRequest, type MrAction, writeMrEvent } from './mr-landing.js';
@@ -402,7 +402,7 @@ export class MrPart {
   // its verdict. Without the Claude review the last gate.json's: a clean one, or any after
   // an override. On last_review_failed the iteration's last-review.json goes first: it runs again.
   retryMrInRunner(workspaceName: string, ticket: string): Promise<{ state: JobState; iteration: number; branch: string }> {
-    return this.#locks.locked(async () => {
+    return lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       const job = await this.#store.job(workspaceName, ticket);
       this.checkRetryMr(job);
       if (!(await exists(job.worktree!))) {
@@ -463,7 +463,7 @@ export class MrPart {
   // then #ready gives the part back; a conflict takes the conflict turn (its resolution goes back to
   // review through mrIdle and conflictIdle); any failure stops the job (needs_human, move).
   moveInRunner(workspaceName: string, ticket: string): Promise<{ state: JobState; iteration: number; branch: string }> {
-    return this.#locks.locked(async () => {
+    return lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       let job = await this.#store.job(workspaceName, ticket);
       this.checkMove(job);
       const workspace = await this.#settings.resolve(workspaceName);
@@ -708,7 +708,7 @@ export class MrPart {
   // or rebased here; a tip that moved since is refused unless asIs. With delivery (pushEffect), the
   // push is its attempt, and a job that is no longer the one it began on is refused (#checkOrigin).
   approve(workspaceName: string, ticket: string, asIs = false, delivery?: PushDelivery): Promise<MrOutcome> {
-    return this.#locks.locked(async () => {
+    return lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       // Refused at once in a state approve does not take; checked again once the runner has ended.
       this.#checkApprovable(await this.#store.job(workspaceName, ticket), 'approve');
       await this.settled(workspaceName, ticket);
@@ -920,7 +920,7 @@ export class MrPart {
   // With delivery (pushEffect), the combined push is its attempt (the host-only create pushes nothing
   // and records nothing), and a job that is no longer the one it began on is refused.
   createMergeRequest(workspaceName: string, ticket: string, delivery?: PushDelivery): Promise<MrOutcome> {
-    return this.#locks.locked(async () => {
+    return lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       // A job that approve would push: its runner has ended first.
       if (this.#approvable(await this.#store.job(workspaceName, ticket))) {
         await this.settled(workspaceName, ticket);
@@ -1104,7 +1104,7 @@ export class MrPart {
   // check comes first: a refusal changes nothing. The first save keeps the factory's text as
   // mr-factory.md.
   saveMr(workspaceName: string, ticket: string, input: MrInput): Promise<MrSaved> {
-    return this.#locks.locked(async () => {
+    return lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       this.#checkMrEditable(await this.#store.job(workspaceName, ticket), 'Save');
       await this.settled(workspaceName, ticket);
       const job = await this.#store.job(workspaceName, ticket);
@@ -1135,7 +1135,7 @@ export class MrPart {
   // Reset to factory text: mr-factory.md back as mr.md (it stays), and the commit message
   // rewritten as a save does; branch and base stay. Refused when the text already is the factory's.
   resetMr(workspaceName: string, ticket: string): Promise<MrSaved> {
-    return this.#locks.locked(async () => {
+    return lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       this.#checkMrEditable(await this.#store.job(workspaceName, ticket), 'Reset');
       await this.settled(workspaceName, ticket);
       const job = await this.#store.job(workspaceName, ticket);

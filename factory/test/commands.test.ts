@@ -4,12 +4,15 @@
 // table's openWhileUpdating; the CLI's lookup of a command and the argument check as units.
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { checkArgs, cliCommand, type Command, COMMAND_LIST, COMMANDS, socketName, UsageError, usageLine, usageMessage } from '../src/commands.js';
+import { answerLines, checkArgs, cliCommand, type Command, COMMAND_LIST, COMMANDS, type Serve, socketName, UsageError, usageLine, usageMessage } from '../src/commands.js';
 import { readCoordinator } from '../src/coordinator.js';
 import { FactoryError } from '../src/errors.js';
+import { checkDecisionAuthority } from '../src/execution/workflow-decisions.js';
+import { socketHandler, type SocketHandlerOptions } from '../src/ipc-handlers.js';
 import { callSocket } from '../src/ipc.js';
 import { JobStore, now } from '../src/jobs.js';
 import { startTime } from '../src/pid-lock.js';
@@ -100,6 +103,54 @@ test('checkArgs: the count and the a|b words, then the flags\' values and the na
   assert.throws(() => checkArgs(COMMANDS.start, ['app', 'not a ticket']), code('invalid_ticket'));
   // A flagless command takes a word that looks like a flag as it is.
   assert.equal(checkArgs(COMMANDS.say, ['app', 'T-1', '--verbose']).args[2], '--verbose');
+});
+
+test('sf decision: list prints each pending request on one line or that there is none; resolve refuses bad arguments and long reasons (bad_request) before anything is queued', async () => {
+  const usage = (message: string) => (error: unknown): boolean => error instanceof UsageError && error.code === 'bad_request' && error.message === message;
+  const id = 'a'.repeat(64);
+  const head = 'b'.repeat(64);
+  const offers = [{ action: 'settle_findings', payload: { type: 'array', required_ids: ['R1', 'R2'], choices: ['accept_risk', 'must_fix'] } }, { action: 'rerun_review', payload: { type: 'null' } }];
+  assert.deepEqual(answerLines(COMMANDS.decisionList, { decisions: [] }, {}), { lines: ['No pending decisions.'], failed: false });
+  assert.deepEqual(answerLines(COMMANDS.decisionList, { decisions: [{ id, category: 'reviewer_dispute', head: null, offers }, { id: head, category: 'cap_reached', head: id, offers: [offers[1]] }] }, {}).lines, [
+    `request ${id} reviewer_dispute none [{"action":"settle_findings","payload":{"type":"array","required_ids":["R1","R2"],"choices":["accept_risk","must_fix"]}},{"action":"rerun_review","payload":{"type":"null"}}]`,
+    `request ${head} cap_reached ${id} [{"action":"rerun_review","payload":{"type":"null"}}]`,
+  ]);
+  const ok = ['app', 'T-1', id, 'none', 'settle_findings', '[{"id":"R1","choice":"must_fix"}]', 'R1', 'is', 'real.'];
+  assert.deepEqual(checkArgs(COMMANDS.decisionResolve, ok).args, ok);
+  assert.equal(checkArgs(COMMANDS.decisionResolve, ['app', 'T-1', id, head, 'stop', 'null', 'x'.repeat(2000)]).args.length, 7);
+  // A reason of 2,000 UTF-16 units passes, one more is refused (an astral character counts two).
+  assert.throws(() => checkArgs(COMMANDS.decisionResolve, ['app', 'T-1', id, head, 'stop', 'null', `${'x'.repeat(1999)}😀`]), usage('The reason must be at most 2000 characters.'));
+  assert.throws(() => checkArgs(COMMANDS.decisionResolve, ['app', 'T-1', id.toUpperCase(), 'none', 'stop', 'null', 'r']), usage('The request must be the full sha256 that sf decision list shows.'));
+  assert.throws(() => checkArgs(COMMANDS.decisionResolve, ['app', 'T-1', id, 'None', 'stop', 'null', 'r']), usage('The head must be none or the full sha256 that sf decision list shows.'));
+  assert.throws(() => checkArgs(COMMANDS.decisionResolve, ['app', 'T-1', id, 'none', 'Stop', 'null', 'r']), usage('The action must be an action that sf decision list offers.'));
+  for (const payload of ['{nope', '{"id":"R1"}', '"x"', '3']) {
+    assert.throws(() => checkArgs(COMMANDS.decisionResolve, ['app', 'T-1', id, 'none', 'stop', payload, 'r']), usage('The payload must be JSON: null, or the array the offer asks for.'), payload);
+  }
+  assert.throws(() => checkArgs(COMMANDS.decisionResolve, ['app', 'T-1', id, 'none', 'stop', 'null']), usage(usageMessage(COMMANDS.decisionResolve)));
+  // The run sends the answer (none: no head, none or null: no payload; the payload parsed) with the
+  // Serve's authority, and shows the two IDs on their own lines.
+  const asked: unknown[] = [];
+  const resolve: Command = COMMANDS.decisionResolve;
+  const serve = { execution: { resolveDecision: async (...args: unknown[]) => (asked.push(args), { request_id: id, resolution_id: head, state: 'aborted' }) } } as unknown as Parameters<Command['run']>[0];
+  const result = await resolve.run(serve, ['app', 'T-1', id, 'none', 'stop', 'null', 'Too', 'costly.'], {}) as Record<string, unknown>;
+  await resolve.run(serve, ['app', 'T-1', id, head, 'stop', 'none', 'Again.'], {});
+  assert.deepEqual(asked, [['app', 'T-1', { request: id, head: null, action: 'stop', payload: null, reason: 'Too costly.' }, undefined], ['app', 'T-1', { request: id, head, action: 'stop', payload: null, reason: 'Again.' }, undefined]]);
+  assert.deepEqual(answerLines(COMMANDS.decisionResolve, result, {}), { lines: [`request_id: ${id}`, `resolution_id: ${head}`], failed: false });
+});
+
+test('sf decision resolve is authorized by sf serve\'s local CLI socket handler alone: its commands carry the authority, the same command run without it is refused', async () => {
+  const state = await mkdtemp(join(tmpdir(), 'sf-decision-socket-'));
+  const id = 'a'.repeat(64);
+  const execution = { resolveDecision: async (_w: string, _t: string, _answer: unknown, authority?: unknown) => (checkDecisionAuthority(authority), { request_id: id, resolution_id: id, state: 'needs_human' }) };
+  try {
+    const handler = socketHandler({ stateDir: state, testHooks: { socketCommands: false }, execution, onQueueChange: () => undefined, onCoordinatorChange: () => undefined } as unknown as SocketHandlerOptions);
+    assert.deepEqual(await handler({ command: socketName(COMMANDS.decisionResolve), args: ['app', 'T-1', id, 'none', 'stop', 'null', 'r'] }), { request_id: id, resolution_id: id });
+    // The dashboard and MCP reach Execution without the handler's Serve: no authority.
+    await assert.rejects(Promise.resolve(COMMANDS.decisionResolve.run({ execution } as unknown as Serve, ['app', 'T-1', id, 'none', 'stop', 'null', 'r'])),
+      (error: unknown) => error instanceof FactoryError && error.code === 'decision_authority_required');
+  } finally {
+    await rm(state, { recursive: true, force: true });
+  }
 });
 
 test('checkArgs: string flag values; <workspace> and <ticket> checked as names, <sha256> as a full lowercase sha256, N still a whole number', () => {
@@ -195,7 +246,7 @@ test('while sf update drains or builds, a command not open while updating is ref
       }
     }
     assert.deepEqual(COMMAND_LIST.filter((command) => command.openWhileUpdating === true).map(socketName).sort(),
-      ['check', 'checks', 'coordinator', 'digest-latest', 'mcp-port', 'mr-comments', 'mr-list', 'mr-status', 'norms', 'pause', 'ping', 'pins', 'pins-clear', 'pins-resolve', 'queue-list', 'serve-busy', 'skills', 'vision', 'worklog-list', 'worklog-show']);
+      ['check', 'checks', 'coordinator', 'decision-list', 'digest-latest', 'mcp-port', 'mr-comments', 'mr-list', 'mr-status', 'norms', 'pause', 'ping', 'pins', 'pins-clear', 'pins-resolve', 'queue-list', 'serve-busy', 'skills', 'vision', 'worklog-list', 'worklog-show']);
     // From the CLI: refused with exit 1; the open pause reaches the job (there is none).
     const accept = await runCli(env, ['accept', 'app', 'T-1']);
     assert.equal(accept.code, 1);

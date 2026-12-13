@@ -22,7 +22,7 @@ import type { Config } from '../src/config.js';
 import type { Workspace } from '../src/registry.js';
 import type { TaskReview } from '../src/task-file.js';
 import { taskWorkflow } from '../src/task-workflow.js';
-import { buildWorkflow, formatDiagnostic, loadWorkflow, WorkflowError, workflowYaml } from '../src/workflow.js';
+import { buildWorkflow, formatDiagnostic, loadWorkflow, validateEffectiveWorkflow, WorkflowError, workflowYaml } from '../src/workflow.js';
 import { type FloorReport, validateQualityFloor } from '../src/workflow-quality.js';
 import { type Group, isGroup, type Step, type Template, workflowJsonSchema } from '../src/workflow-schema.js';
 import { prepareWorkflowSnapshot, workflowSnapshotDigest, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
@@ -1171,4 +1171,23 @@ test('the snapshot\'s bytes: digest then payload in its key order, two-space ind
   const edited = await prepare({ workspace: { ...WORKSPACE, testCommand: 'npm test ' } });
   assert.notEqual(edited.payload.command_fingerprints.tests, payload.command_fingerprints.tests);
   assert.notEqual(edited.digest, digest);
+});
+
+test('a decision binding of an overlay replaces the template\'s entry whole; the effective workflow checks it against the registry, cited at the overlay', async () => {
+  const caps = '    caps: {category_handler: cap_reached, mode: propose, rule_version: v1, actions: {stop: stop, accept: accept}, arbitration: {actions: [accept], disputed_vendors: {claude: codex_gate, codex: claude_review}}}\n';
+  const template = mini([A]).replace('  commands:\n', `  decisions:\n${caps}  commands:\n`).replace('    gate: {executor: codex, handler: gate}\n', '    gate: {executor: codex, handler: gate}\n    codex_gate: {executor: codex, handler: codex_gate}\n    claude_review: {executor: claude, handler: claude_review}\n');
+  assert.deepEqual(buildWorkflow('mini', template).workflow.bindings.decisions!.caps!.arbitration!.actions, ['accept']);
+  // The overlay's entry replaces the whole entry: its arbitration is gone with the human mode.
+  const overlay = 'schema_version: 1\nextends: mini\nbindings:\n  decisions:\n    caps: {category_handler: cap_reached, mode: human, rule_version: v1, actions: {stop: stop}}\n';
+  assert.deepEqual(buildWorkflow('mini', template, { workspace: 'demo', text: overlay }).workflow.bindings.decisions, { caps: { category_handler: 'cap_reached', mode: 'human', rule_version: 'v1', actions: { stop: 'stop' } } });
+  const broken = 'schema_version: 1\nextends: mini\nbindings:\n  decisions:\n    caps: {category_handler: cap_reached, mode: human, rule_version: v1, actions: {stop: retry}}\n';
+  assert.deepEqual(failureSync(() => buildWorkflow('mini', template, { workspace: 'demo', text: broken })), [
+    `workflows/demo.yaml:${at(broken, 'stop: retry')}: bindings.decisions.caps.actions.stop: Not an action handler of the category.`,
+  ]);
+  // A frozen snapshot's workflow is checked the same way on its own.
+  const workflow = buildWorkflow('mini', template).workflow;
+  assert.deepEqual(validateEffectiveWorkflow(workflow), workflow);
+  const versioned = structuredClone(workflow) as unknown as { bindings: { decisions: { caps: { rule_version: string } } } };
+  versioned.bindings.decisions.caps.rule_version = 'v2';
+  assert.deepEqual(failureSync(() => validateEffectiveWorkflow(versioned)), ['workflow: bindings.decisions.caps.rule_version: Expected "v1".']);
 });

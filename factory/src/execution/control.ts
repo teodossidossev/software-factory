@@ -25,7 +25,7 @@ import { resolveParkLimit, type UsageLimit } from '../usage-limit.js';
 import type { ResolvedLimit } from './review-round.js';
 import { deleteBranch, removeWorktree } from '../worktree.js';
 import type { ImplementerSession } from '../session.js';
-import type { JobStorePort, LivePort, LockPort, RunnerPort, SettingsPort, StopPort } from './ports.js';
+import { type JobStorePort, type LivePort, type LockPort, lockedJob, type RunnerPort, type SettingsPort, type StopPort } from './ports.js';
 import { archiveWithFindings, archiveWithTask, MergedPass } from './archive.js';
 import { MrFindings } from '../mr-findings.js';
 import type { ExclusiveScope, Resumed, Retired } from './dto.js';
@@ -33,6 +33,7 @@ import { checkNotInCheckout } from './errors.js';
 import { firstPrompt, imagesChangedNote, readJobFindings, sessionBlocks } from './prompts.js';
 import { exists, type FixOptions, gateSkipped } from './shared.js';
 import { jobEngine, runEngine } from './workflow-dispatch.js';
+import { refuseStagedMeanwhile } from './workflow-decisions.js';
 import { recordSay } from '../user-actions.js';
 
 // What a park records beside its state change: given the usage limit as resolved (its reset, or
@@ -237,7 +238,7 @@ export class ControlPart {
   // A step that ended on its own as the runner stopped leaves the job as it left it; one that had
   // begun MR preparation hands the job to the user (mr_interrupted).
   pause(workspaceName: string, ticket: string): Promise<{ state: JobState; branch: string; step: PauseStep | null }> {
-    return this.#locks.locked(async () => {
+    return lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       const found = await this.#store.job(workspaceName, ticket);
       if (found.state === 'preparing_mr') {
         throw new FactoryError('invalid_state', 'The job is preparing the MR (the MR text, the commit and the rebase); it cannot be paused now. Wait until it waits for you, or abort it.');
@@ -246,8 +247,9 @@ export class ControlPart {
         throw new FactoryError('invalid_state', `sf pause needs working or awaiting_review; the job is ${found.state}.`);
       }
       await this.endSession(workspaceName, ticket);
-      // The job as its runner left it.
+      // The job as its runner left it; a decision it staged after the check above holds it instead.
       const job = await this.#store.job(workspaceName, ticket);
+      await refuseStagedMeanwhile({ store: this.#store, locks: this.#locks, settings: this.#settings }, job);
       if (job.state === 'preparing_mr') {
         // from: preparing_mr (the guard above)
         const next = await this.#store.transition(job, 'needs_human', 'pause', {
@@ -402,7 +404,7 @@ export class ControlPart {
   // there), its sha256 recorded, and the turn's message carries its diff. A start by hand: the run
   // queue's limit does not apply.
   async resumePaused(workspaceName: string, ticket: string, message = ''): Promise<Resumed> {
-    const id = await this.#locks.locked(async () => {
+    const id = await lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       const job = await this.#store.job(workspaceName, ticket);
       const request = { kind: 'resume' as const, message };
       this.#check(job, request);
@@ -428,7 +430,7 @@ export class ControlPart {
 
   // The Resume in the runner.
   #resumePaused(workspaceName: string, ticket: string, message: string): Promise<Resumed> {
-    return this.#locks.locked(async () => {
+    return lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       const job = await this.#store.job(workspaceName, ticket);
       this.#checkResume(job, message);
       if (job.worktree === null || !(await exists(job.worktree))) {
@@ -616,9 +618,12 @@ export class ControlPart {
   // sf serve's side of a request: under the lock (so approve, abort and reset see it queued), the
   // state is checked first, so a request the runner would refuse starts no runner, and the request
   // is queued; then the runner's reply, outside the lock, is the result. The runner checks again
-  // when it applies the request.
+  // when it applies the request. A pending workflow decision refuses every request but its answer
+  // first (the job-scoped lock).
   async request(workspaceName: string, ticket: string, request: Exclude<RunnerRequest, { kind: 'turn' }>): Promise<unknown> {
-    const id = await this.#locks.locked(async () => {
+    const scope = { workspace: workspaceName, ticket };
+    const lock = <T>(work: () => Promise<T>): Promise<T> => (request.kind === 'resolve_decision' ? this.#locks.locked(work) : lockedJob(this.#locks, scope, work));
+    const id = await lock(async () => {
       const job = await this.#store.job(workspaceName, ticket);
       this.#check(job, request);
       // Ask for changes and every other answer of the user is not a new start: the run queue's
@@ -670,6 +675,15 @@ export class ControlPart {
       case 'resume':
         this.#checkResume(job, request.message);
         break;
+      case 'resolve_decision':
+        // Only the trusted user, and only a job a runner still serves: a finished job decides nothing.
+        if (request.actor !== 'user') {
+          throw new FactoryError('decision_authority_required', 'Only the user resolves a decision request.');
+        }
+        if (TERMINAL_STATES.includes(job.state)) {
+          throw new FactoryError('invalid_state', `A decision is resolved on a job that is not finished; the job is ${job.state}.`);
+        }
+        break;
     }
   }
 
@@ -691,9 +705,9 @@ export class ControlPart {
       case 'quick_fix':
         return this.#peers.turns.quickFixInRunner(workspace, ticket, request.message);
       case 'fix':
-        return this.#locks.locked(async () => this.#peers.turns.fix(await this.#store.job(workspace, ticket), request.content, {}, { by: { command: 'fix', actor: 'unknown' } }));
+        return lockedJob(this.#locks, { workspace, ticket }, async () => this.#peers.turns.fix(await this.#store.job(workspace, ticket), request.content, {}, { by: { command: 'fix', actor: 'unknown' } }));
       case 'clean':
-        return this.#locks.locked(async () => this.#peers.mr.prepareMr(await this.#store.job(workspace, ticket), request.sensitive, { note: { by: { command: 'mark_clean', actor: 'unknown' } } }));
+        return lockedJob(this.#locks, { workspace, ticket }, async () => this.#peers.mr.prepareMr(await this.#store.job(workspace, ticket), request.sensitive, { note: { by: { command: 'mark_clean', actor: 'unknown' } } }));
       case 'review':
         return this.#peers.reviews.retryReviewInRunner(workspace, ticket);
       case 'retry':
@@ -710,6 +724,8 @@ export class ControlPart {
         return this.#resumePaused(workspace, ticket, request.message);
       case 'limit_reset':
         throw new FactoryError('invalid_state', 'A classic job parked on a usage limit is resumed, not reset by its runner.');
+      case 'resolve_decision':
+        throw new FactoryError('invalid_state', 'Decision requests are a workflow job\'s; this job runs on the classic engine.');
     }
   }
 

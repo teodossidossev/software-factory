@@ -43,11 +43,13 @@ import type { EffectiveWorkflow } from '../workflow.js';
 import { place } from '../workflow-graph.js';
 import { planParallel } from '../workflow-parallel.js';
 import { isGroup } from '../workflow-schema.js';
-import { canonicalStop, UNAVAILABLE_CHECKS } from '../stops.js';
-import type { JobStorePort, LockPort, SettingsPort } from './ports.js';
+import { canonicalStop, pendingDecisionMessage, UNAVAILABLE_CHECKS } from '../stops.js';
+import { type JobStorePort, type LockPort, lockedJob, type SettingsPort } from './ports.js';
 import { worktreeProofTree } from './test-result-hooks.js';
 import { checkAcceptable } from './test-step.js';
 import { type EngineSelector, jobEngine, phaseMove, phaseOf, runEngine, stopAction, type WorkflowSide, workflowStop } from './workflow-dispatch.js';
+import { decisionRequestFor, pickUpHeld, type Resolved, resolveDecision, restoreDecisionHold } from './workflow-decisions.js';
+import type { LedgerEntry } from '../ledger.js';
 
 export const RECOVERY_INVALID = 'workflow_recovery_invalid';
 export const RECOVERY_INVALID_MESSAGE = 'Workflow recovery data is missing or invalid.';
@@ -62,7 +64,7 @@ const PICKUP_STATES: readonly JobState[] = ['working', 'awaiting_review', 'prepa
 export interface WorkflowPorts {
   store: JobStorePort;
   // gitLocked: the workspace's Git lock (a declared Accept's delivered tree, authorizedAccept).
-  locks: Pick<LockPort, 'locked' | 'gitLocked'>;
+  locks: Pick<LockPort, 'locked' | 'gitLocked' | 'lockedJob'>;
   // resolve: the workspace as the registry holds it now (absent in a port made by hand: none known).
   settings: Pick<SettingsPort, 'config' | 'engine'> & Partial<Pick<SettingsPort, 'resolve'>>;
 }
@@ -181,6 +183,8 @@ export interface ReplayAdapters {
   republishTurn?: (job: Job) => Promise<void>;
   // A check's Fix decision applied, its Fix turn never sent: the classic Tests or E2E Fix.
   replayCheckFix?: (job: Job) => Promise<void>;
+  // The classic going on after a decision's settlement (TurnsPart.goOn), under the lock.
+  goOn?: (job: Job, ledger: LedgerEntry[]) => Promise<unknown>;
 }
 
 // The steps whose recorded session the Implementer's turns resume.
@@ -334,9 +338,11 @@ export class WorkflowRecovery implements WorkflowSide {
       // Delivery writes no intents: there is never an effect to probe.
       probeEffect: async () => ({ kind: 'unavailable' }),
       isDelivery: (stepId) => isDeliveryStep(workflow, stepId),
+      // A decision request's hold first: a held job replays nothing (src/execution/workflow-decisions.ts).
+      restoreHold: (checkpoint) => restoreDecisionHold(this.#ports, job, checkpoint),
       ...(manualReset && recovery.checkpoint !== undefined ? { manualReset: positionOf(recovery.checkpoint) } : {}),
     });
-    if (outcome.kind === 'no_checkpoint') {
+    if (outcome.kind === 'no_checkpoint' || outcome.kind === 'held') {
       return;
     }
     const current = (await this.#store.jobs.read(job.workspace, job.ticket)) ?? job;
@@ -436,16 +442,18 @@ export class WorkflowRecovery implements WorkflowSide {
     });
   }
 
-  // Send while the data is invalid refuses (workflow_recovery_invalid).
-  async checkSend(job: Job): Promise<void> {
-    await validateRecovery(this.#ports, job);
+  // Send while the data is invalid refuses (workflow_recovery_invalid), after a pending decision's.
+  checkSend(job: Job): Promise<void> {
+    return lockedJob(this.#ports.locks, { workspace: job.workspace, ticket: job.ticket }, async () => {
+      await validateRecovery(this.#ports, job);
+    });
   }
 
   // Resume validates a paused or parked job: invalid data stops it and refuses the Resume. Resume
   // releases a hold (before the reset too) only within the cost caps: a cap reached refuses it with
   // the cap's message (invalid_state), the job left as it is.
   checkResume(job: Job): Promise<void> {
-    return this.#ports.locks.locked(async () => {
+    return lockedJob(this.#ports.locks, { workspace: job.workspace, ticket: job.ticket }, async () => {
       let recovery: Recovery;
       try {
         recovery = await validateRecovery(this.#ports, job);
@@ -474,7 +482,7 @@ export class WorkflowRecovery implements WorkflowSide {
   // is staged and applied once under command:<kind>:<attempt>, and published (a stop with its row's
   // error, a move between phases with its transition, the decision's ID on job.json).
   command(job: Job, request: Exclude<RunnerRequest, { kind: 'turn' }>, kind: CommandKind): Promise<{ kind: 'decided'; result: unknown } | { kind: 'held' } | { kind: 'fallback' }> {
-    return this.#ports.locks.locked(async () => {
+    return lockedJob(this.#ports.locks, { workspace: job.workspace, ticket: job.ticket }, async () => {
       const current = await this.#ports.store.job(job.workspace, job.ticket);
       const { snapshot, store, checkpoint } = await validateRecovery(this.#ports, current);
       const workflow = snapshot.payload.workflow;
@@ -511,6 +519,13 @@ export class WorkflowRecovery implements WorkflowSide {
     });
   }
 
+  // The user's answer to a decision request (src/execution/workflow-decisions.ts), under the lock.
+  resolveDecision(job: Job, request: Extract<RunnerRequest, { kind: 'resolve_decision' }>): Promise<Resolved> {
+    const goOn = this.#adapters.goOn ?? (() => Promise.reject(new FactoryError('invalid_state', 'The classic going on after a decision is not available here.')));
+    const continuations = { goOn, publish: (current: Job, workflow: EffectiveWorkflow, id: string, decision: WorkflowDecision) => this.publish(current, workflow, id, decision) };
+    return this.#ports.locks.locked(() => resolveDecision(this.#ports, continuations, job, request));
+  }
+
   // A workflow job's Accept at a check that could not run is refused (invalid_state, test-step.ts's
   // checkAcceptable) before anything is written: the pin of an undeclared command would otherwise
   // hand it to the classic Accept, which takes an unavailable run.
@@ -533,7 +548,8 @@ export class WorkflowRecovery implements WorkflowSide {
     const marked: Job = { ...job, workflow_decision: id };
     if (decision.kind === 'needs_human') {
       const stop = workflowStop(decision.reason, decision.at);
-      const error = stop.kind === 'stop' ? stop.error : undefined;
+      // A bound, proved stop is staged as a decision request (src/execution/workflow-decisions.ts).
+      const error = stop.kind === 'stop' ? (await decisionRequestFor(this.#ports, job, decision, stop.error)) ?? stop.error : undefined;
       switch (error === undefined ? undefined : stopAction(job.state)) {
         case 'publish':
           // from: working (stopAction)
@@ -545,8 +561,9 @@ export class WorkflowRecovery implements WorkflowSide {
           // from: preparing_mr (stopAction)
           return this.#store.transition(marked, 'needs_human', 'mr_turn_end', error);
       }
-      await this.#store.jobs.write(marked);
-      return marked;
+      const held: Job = job.state === 'needs_human' && error?.code === 'decision_requested' ? { ...marked, error } : marked; // already stopped: the request's hold, with the mark
+      await this.#store.jobs.write(held);
+      return held;
     }
     const to = decision.kind === 'wait' ? undefined : decision.to;
     switch (to === null || to === undefined ? undefined : phaseMove(job.state, phaseOf(workflow, to))?.action) {
@@ -651,6 +668,9 @@ export async function servePickup(ports: WorkflowPorts, job: Job, owned: boolean
   if (job.handover !== undefined && job.handover.step !== null) {
     return pinDelivery(ports, job);
   }
+  if (job.state === 'needs_human') {
+    return pickUpHeld(ports, job);
+  }
   if (!PICKUP_STATES.includes(job.state)) {
     return job;
   }
@@ -670,6 +690,9 @@ export async function servePickup(ports: WorkflowPorts, job: Job, owned: boolean
       await ports.store.jobs.write(mirrored);
     }
     return mirrored;
+  }
+  if (checkpoint !== undefined && (await restoreDecisionHold(ports, job, checkpoint, false))) { // a staged request holds before any classic stop or pin
+    return (await ports.store.jobs.read(job.workspace, job.ticket)) ?? job;
   }
   // Only an interrupted delivery step (commit, hand-over, push) goes the classic way, pinned; an
   // interrupted check or MR text turn is its runner's to replay (workflowReplay).
@@ -754,14 +777,21 @@ export async function pinDelivery(ports: WorkflowPorts, job: Job): Promise<Job> 
 // The run pinned to the classic engine after a quick fix's or a move's runner guards, before any
 // change: the checkpoint's superseded recorded (when the job has a checkpoint), then job.json's
 // mirror; the job as written. A run already pinned, or not on the workflow engine, is returned as it
-// is. Only in the runner, under the operation lock.
+// is; a run with a pending decision request is not pinned (invalid_state). Only in the runner, under
+// the operation lock.
 export async function pinClassic(ports: WorkflowPorts, job: Job, kind: Superseded): Promise<Job> {
   const select = ports.settings.engine ?? jobEngine;
   if (job.workflow_superseded !== undefined || runEngine(select, job) !== 'workflow') {
     return job;
   }
   const store = await checkpointStore(ports, job);
-  if ((await store.load().catch(() => undefined)) !== undefined) {
+  const checkpoint = await store.load().catch(() => undefined);
+  // A pending (unanswered) decision request blocks the pin: the run stays on the workflow, where
+  // it is answered.
+  if (Object.values(checkpoint?.decision_requests ?? {}).some((entry) => entry.consumed === null)) {
+    throw new FactoryError('invalid_state', pendingDecisionMessage(job));
+  }
+  if (checkpoint !== undefined) {
     await store.supersede(kind);
   }
   const pinned: Job = { ...job, workflow_superseded: kind };

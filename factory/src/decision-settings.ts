@@ -169,6 +169,42 @@ export async function readOwnBytes(path: string): Promise<Buffer | undefined> {
   }
 }
 
+// A regular file's bytes and their lowercase SHA-256, read through one open that follows no
+// symbolic link: the open file must be a regular file with a single link (a hard link elsewhere
+// could change it behind the reader). Undefined when there is none; anything else throws.
+export async function readOwnEvidence(path: string): Promise<{ bytes: Buffer; sha256: string } | undefined> {
+  let handle;
+  try {
+    handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return undefined;
+    }
+    throw error;
+  }
+  try {
+    const found = await handle.stat();
+    if (!found.isFile() || found.nlink !== 1) {
+      throw new Error('not a regular file of a single link');
+    }
+    const bytes = await handle.readFile();
+    return { bytes, sha256: createHash('sha256').update(bytes).digest('hex') };
+  } finally {
+    await handle.close();
+  }
+}
+
+// A result file's bytes and SHA-256: as evidence (readOwnEvidence: a single link), or as the
+// classic readers take it (readOwnBytes: a regular file, whatever its links, so a result a crash left
+// with its temp link still reads).
+export async function readResultBytes(path: string, evidence: boolean): Promise<{ bytes: Buffer; sha256: string } | undefined> {
+  if (evidence) {
+    return readOwnEvidence(path);
+  }
+  const bytes = await readOwnBytes(path);
+  return bytes === undefined ? undefined : { bytes, sha256: createHash('sha256').update(bytes).digest('hex') };
+}
+
 export async function readOwnFile(path: string): Promise<string | undefined> {
   return (await readOwnBytes(path))?.toString('utf8');
 }

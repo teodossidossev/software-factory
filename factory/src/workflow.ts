@@ -13,7 +13,8 @@
 // must be a regular file in a workflows folder that is not a symbolic link either; when the folder
 // or the file does not exist the workspace runs the classic template.
 //
-// The merge: a binding entry of the overlay adds a name or replaces the template's entry whole; a
+// The merge: a binding entry of the overlay (an executor, an action, a command or a decision) adds a
+// name or replaces the template's entry whole; a
 // patch under steps replaces the named fields of a template step whole (null sets a nullable field
 // to null); each insert_after entry puts a step after a step of a sequential group, a template
 // step or an earlier insert, inserts after the same anchor in declaration order, each followed at
@@ -32,6 +33,7 @@ import type { z } from 'zod';
 import { FactoryError } from './errors.js';
 import { configDir, WORKSPACE_NAME_PATTERN } from './registry.js';
 import type { TaskOverride, TaskWorkflow } from './task-workflow.js';
+import { checkDecisionBindings } from './workflow-decision-policy.js';
 import { checkWorkflow, type Path, type Problem } from './workflow-graph.js';
 import { type Group, isGroup, type Node, overlaySchema, PATCH_FIELDS, type Step, type Template, templateSchema } from './workflow-schema.js';
 
@@ -351,13 +353,14 @@ function checkEffective(root: Json, provenance: WeakMap<object, Provenance>, pat
 }
 
 // A value checked as an effective workflow: the template schema, then the references and the
-// graph, and a literal model only on an agent step; cite turns the problems into the error thrown.
+// graph, a literal model only on an agent step, and the decision bindings against the registry
+// (src/workflow-decision-policy.ts); cite turns the problems into the error thrown.
 function checkTemplate(value: unknown, cite: (problems: Problem[]) => WorkflowError): Template {
   const parsed = templateSchema.safeParse(value);
   if (!parsed.success) {
     throw cite(issueProblems(parsed.error.issues, value, []));
   }
-  const problems = [...checkWorkflow(parsed.data), ...agentModels(parsed.data)];
+  const problems = [...checkWorkflow(parsed.data), ...agentModels(parsed.data), ...checkDecisionBindings(parsed.data)];
   if (problems.length > 0) {
     throw cite(problems);
   }
@@ -365,8 +368,8 @@ function checkTemplate(value: unknown, cite: (problems: Problem[]) => WorkflowEr
 }
 
 // An effective workflow read back as a value (a job's frozen snapshot): the loader's checks of
-// each layer (the template schema, then the references and the graph, and a literal model only on
-// an agent step) without reading the workspace's settings, an overlay or a template file. A
+// each layer (the template schema, then the references and the graph, a literal model only on an
+// agent step, and the decision bindings) without reading the workspace's settings, an overlay or a template file. A
 // WorkflowError carries the diagnostics, each at the field's path in the value (file: workflow),
 // never a supplied value.
 export function validateEffectiveWorkflow(value: unknown): EffectiveWorkflow {
@@ -382,7 +385,7 @@ function merge(root: Template, overlay: Source, provenance: WeakMap<object, Prov
     (target as Record<string, Json>)[field] = adopt(item, origin, provenance);
     provenance.get(target)!.fields.set(field, origin);
   };
-  for (const map of ['executors', 'actions', 'commands'] as const) {
+  for (const map of ['executors', 'actions', 'commands', 'decisions'] as const) {
     const entries = value.bindings?.[map];
     if (entries === undefined) {
       continue;

@@ -119,6 +119,18 @@ test('no checkpoint: no_checkpoint; a fresh one is allocated its first attempt w
   assert.equal(checkpointOf(ready).attempts[attempt]?.disposition, 'active');
 });
 
+test('a decision request\'s hold comes before any replay or dispatch: held, the checkpoint untouched; without a hold the recovery goes on', async () => {
+  const store = await job();
+  const before = await bytesOf(store);
+  const seen: WorkflowCheckpointV1[] = [];
+  const held = await recover(store, { restoreHold: async (checkpoint) => (seen.push(checkpoint), true) });
+  assert.equal(held.kind, 'held');
+  assert.deepEqual(seen, [await store.load()]);
+  // Nothing was allocated, applied or probed while held.
+  assert.equal(await bytesOf(store), before);
+  readyAt(await recover(store, { restoreHold: async () => false }), 'a');
+});
+
 test('interruption before completion: interrupted once, its usage settled once, the same step retried without a failure or a counter charged; missing readings leave usage incomplete', async () => {
   const store = await job();
   const first = readyAt(await recover(store), 'a');

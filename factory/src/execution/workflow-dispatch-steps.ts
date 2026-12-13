@@ -67,6 +67,7 @@ import { gateSkipped } from './shared.js';
 import { type ClassicPair, jobEngine, runEngine, workflowStop } from './workflow-dispatch.js';
 import { contextOf, pinClassic, RECOVERY_INVALID, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { checkCommandEvidence, readCommandCheck } from './workflow-command-adapters.js';
+import { decisionRequestFor } from './workflow-decisions.js';
 
 // The classic boundaries a gate stands at.
 export type Boundary = 'turn' | 'review' | 'prepare' | 'tests' | 'e2e' | 'mr_text' | 'commit' | 'handover';
@@ -736,23 +737,26 @@ export class WorkflowSteps {
       return held;
     }
     await stop.beforeStop?.();
+    // A stop the workflow binds a decision for is staged as a request first and published as
+    // decision_requested (src/execution/workflow-decisions.ts); any other keeps its native stop.
+    const error = (await decisionRequestFor(this.#ports, job, decision, published.error)) ?? published.error;
     // The job store port Core implements (the call form the transitions test finds).
     const core = this.#ports.store;
     if (job.state === 'working') {
       // from: working (an Implementer turn's gate)
-      return core.transition(job, 'needs_human', 'publish', published.error, stop.lines, stop.note);
+      return core.transition(job, 'needs_human', 'publish', error, stop.lines, stop.note);
     }
     if (job.state === 'awaiting_review') {
       // from: awaiting_review (a review round's gate)
-      return core.transition(job, 'needs_human', 'verdict', published.error, stop.lines, stop.note);
+      return core.transition(job, 'needs_human', 'verdict', error, stop.lines, stop.note);
     }
     if (job.state === 'preparing_mr' && (boundary === 'tests' || boundary === 'e2e')) {
       // from: preparing_mr (a check's gate)
-      return core.transition(job, 'needs_human', 'tests', published.error, stop.lines, stop.note);
+      return core.transition(job, 'needs_human', 'tests', error, stop.lines, stop.note);
     }
     if (job.state === 'preparing_mr') {
       // from: preparing_mr (the MR text's gate)
-      return core.transition(job, 'needs_human', 'mr_turn_end', published.error, stop.lines, stop.note);
+      return core.transition(job, 'needs_human', 'mr_turn_end', error, stop.lines, stop.note);
     }
     return job;
   }

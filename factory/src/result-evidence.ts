@@ -342,7 +342,7 @@ export const evidenceLimit = (kind: ResultEvidence['kind']): number => (kind ===
 
 // The bytes of an evidence file the result lists at path (relative to the job's directory jobDir):
 // the job's directory, evidence, the step's and the attempt's folders each a directory of its own,
-// the file itself a regular file directly in the attempt's folder, of at most the limit of the kind
+// the file itself a regular file of a single link directly in the attempt's folder, of at most the limit of the kind
 // of the result's first entry at path (evidenceLimit), opened without following a link and measured
 // again once open. Undefined otherwise, or when it cannot be read.
 export async function evidenceBytes(jobDir: string, result: ReviewResult, path: string): Promise<Buffer | undefined> {
@@ -372,7 +372,7 @@ export async function evidenceBytes(jobDir: string, result: ReviewResult, path: 
   }
   try {
     const opened = await handle.stat();
-    if (!opened.isFile() || opened.ino !== found.ino || opened.dev !== found.dev || opened.size > limit) {
+    if (!opened.isFile() || opened.nlink !== 1 || opened.ino !== found.ino || opened.dev !== found.dev || opened.size > limit) {
       return undefined;
     }
     const buffer = Buffer.alloc(limit + 1);

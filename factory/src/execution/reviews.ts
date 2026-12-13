@@ -29,12 +29,13 @@ import { guardSuggestions, offerMessage, runSimplify, SIMPLIFY_CODE, SIMPLIFY_TI
 import { checkAcceptable } from './test-step.js';
 import { jobEngine, runEngine } from './workflow-dispatch.js';
 import { simplifyInput } from './workflow-dispatch-adapters.js';
+import { requestHold } from './workflow-decisions.js';
 import { codesWith, codesWithAction, settleCodes, withoutDropped } from '../stops.js';
 import { mayTouch, parseFrontMatter, readTask, TASK_DIR } from '../task-file.js';
 import { TEST_CODES, type TestsRecord } from '../test-command.js';
 import { type UsageLimit, usageLimit } from '../usage-limit.js';
 import type { RunnerRequest } from '../runner.js';
-import type { JobStorePort, LivePort, LockPort, RunnerPort, SettingsPort, StopPort } from './ports.js';
+import { type JobStorePort, type LivePort, type LockPort, lockedJob, type RunnerPort, type SettingsPort, type StopPort } from './ports.js';
 import { LEDGER_ACCEPT_CODES } from './errors.js';
 import { e2eEvent, testsEvent } from './events.js';
 import { LastReviewStep } from './last-review-step.js';
@@ -159,7 +160,9 @@ export class ReviewsPart {
     const place = gatePlace({ claudeReview: claudeReviews(job), levelRuns, stored: stored.gate, tokens: countedTokens(job), maxTokens: budget });
     if (place === 'only' && !stored.gate && countedTokens(job) >= budget) {
       // from: awaiting_review (every caller); the held round is captured first (no attempt).
-      await this.#store.transition(job, 'needs_human', 'verdict', { code: 'gate_budget', message: budgetMessage(countedTokens(job), budget, lines) }, undefined, await recordBudgetHold(this.#roundDeps, job, limit));
+      // The error requestHold publishes for the stop: gate_budget is deferred, so its native error.
+      const held = await recordBudgetHold(this.#roundDeps, job, limit);
+      await this.#store.transition(job, 'needs_human', 'verdict', await requestHold({ store: this.#store, locks: this.#locks, settings: this.#settings }, job, { code: 'gate_budget', message: budgetMessage(countedTokens(job), budget, lines) }), undefined, held);
       return;
     }
     const runs = roundRuns(place, stored);
@@ -254,7 +257,7 @@ export class ReviewsPart {
 
   // The retry in the runner.
   retryReviewInRunner(workspaceName: string, ticket: string): Promise<{ state: JobState; iteration: number }> {
-    return this.#locks.locked(async () => {
+    return lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       const job = await this.#store.job(workspaceName, ticket);
       this.checkRetryReview(job);
       if (job.worktree === null || !(await exists(job.worktree))) {
@@ -312,7 +315,7 @@ export class ReviewsPart {
 
   // The override in the runner.
   acceptGateInRunner(workspaceName: string, ticket: string): Promise<{ state: JobState; iteration: number; branch: string }> {
-    return this.#locks.locked(async () => {
+    return lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       const job = await this.#store.job(workspaceName, ticket);
       const code = this.checkAcceptGate(job);
       const gate = job.iteration > 0 ? await this.#store.jobs.readGate(workspaceName, ticket, job.iteration) : undefined;
@@ -423,7 +426,7 @@ export class ReviewsPart {
 
   // The settlement in the runner.
   settleInRunner(workspaceName: string, ticket: string, id: string, decision: Decision, note: string): Promise<{ state: JobState; id: string; status: string; waiting: string[] }> {
-    return this.#locks.locked(async () => {
+    return lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       const job = await this.#store.job(workspaceName, ticket);
       this.checkSettle(job, id, decision, note);
       const ledger = settle(await this.#store.jobs.readLedger(workspaceName, ticket), id, decision, note, now());
@@ -928,7 +931,7 @@ export class ReviewsPart {
       return;
     }
     // from: awaiting_review (afterClean from afterClaude, #gated and #pickUp; #simplifyEnded current)
-    await this.#store.transition(job, 'needs_human', 'verdict', { code: SIMPLIFY_CODE, message: offerMessage(record.suggestions) });
+    await this.#store.transition(job, 'needs_human', 'verdict', await requestHold({ store: this.#store, locks: this.#locks, settings: this.#settings }, job, { code: SIMPLIFY_CODE, message: offerMessage(record.suggestions) }));
   }
 
   // The user's Simplify on the offer (sf simplify, the dashboard's Simplify): one Fix section
@@ -947,7 +950,7 @@ export class ReviewsPart {
 
   // The Simplify in the runner.
   applySimplify(workspaceName: string, ticket: string): Promise<{ state: JobState; iteration: number; check_after_minutes: number }> {
-    return this.#locks.locked(async () => {
+    return lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       const job = await this.#store.job(workspaceName, ticket);
       this.checkSimplify(job);
       const ledger = await this.#store.jobs.readLedger(workspaceName, ticket);

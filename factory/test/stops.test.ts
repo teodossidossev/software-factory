@@ -7,7 +7,8 @@ import { test } from 'node:test';
 import { GATE_OVERRIDE_CODES, LEDGER_ACCEPT_CODES, MR_RETRY_CODES } from '../src/execution.js';
 import { type Job, JobStore, type ReviewRecord } from '../src/jobs.js';
 import type { LedgerEntry } from '../src/ledger.js';
-import { ACTION_IDS, canonicalStop, codesWith, codesWithAction, type JobFacts, jobActions, NO_FACTS, settleCodes, settleEntries, STOP_CODES, stopFields, STOPS } from '../src/stops.js';
+import { FactoryError } from '../src/errors.js';
+import { ACTION_IDS, canonicalStop, checkNoPendingDecision, pendingDecisionMessage, codesWith, codesWithAction, type JobFacts, jobActions, NO_FACTS, settleCodes, settleEntries, STOP_CODES, stopFields, STOPS } from '../src/stops.js';
 import { call, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, stop, waitFor } from './support/harness.js';
 
 const NOW = new Date('2026-11-07T10:00:00.000Z');
@@ -58,6 +59,22 @@ test('canonicalStop: every row is its own code, aliases resolve to their row, th
   assert.deepEqual(stopFields(stopped('review_churn'), NOW), { stop_code: 'review_churn', stop_kind: 'decision', stop_group: 'ledger' });
   // Only a needs_human job has a stop.
   assert.deepEqual(stopFields(job('failed', { error: { code: 'start_failed', message: 'Git failed.' } }), NOW), { stop_code: null, stop_kind: null, stop_group: null });
+});
+
+test('a pending workflow decision refuses a mutation with its list command: the job published at decision_requested, or any unfinished request (a staged hold at any state); nothing else is refused here', () => {
+  const pending = { workspace: 'app', ticket: 'T-1', state: 'needs_human' as const, error: { code: 'decision_requested', message: 'Waiting for a decision: sf decision list app T-1' } };
+  const refused = (error: unknown): boolean => error instanceof FactoryError && error.code === 'invalid_state' && error.message === 'A decision is pending: sf decision list app T-1';
+  assert.throws(() => checkNoPendingDecision(pending, 0), refused);
+  assert.equal(pendingDecisionMessage(pending), 'A decision is pending: sf decision list app T-1');
+  // A staged hold whose stop was cut off: the job still working, or at another stop.
+  assert.throws(() => checkNoPendingDecision({ ...pending, state: 'working', error: undefined }, 1), refused);
+  assert.throws(() => checkNoPendingDecision({ ...pending, error: { code: 'iteration_limit', message: 'm' } }, 2), refused);
+  for (const job of [{ ...pending, error: { code: 'iteration_limit', message: 'm' } }, { ...pending, state: 'aborted' as const }, { ...pending, error: undefined }]) {
+    assert.doesNotThrow(() => checkNoPendingDecision(job, 0));
+  }
+  // Abort stays on the stop's row; Reset is not a row action and is not refused either.
+  assert.deepEqual(STOPS.decision_requested.actions.map((action) => action.id), ['abort']);
+  assert.equal(canonicalStop('decision_requested', 'm', new Date()), 'decision_requested');
 });
 
 test('jobActions per state: the shown list in order, the first non-dangerous one primary; none primary on a finished or handed-over job', () => {
@@ -118,6 +135,12 @@ test('jobActions per row: each stop shows its row\'s actions in order, each prec
   }
   assert.deepEqual(shown(stopped('simplify_offered')), ['*simplify:Simplify', 'accept:Skip', send, abort]);
   assert.deepEqual(shown(stopped('escalated')), [`*${send}`, abort]);
+  // A waiting workflow decision is answered with sf decision resolve: its row is ungrouped, settles
+  // nothing and offers Abort alone, whatever the review.
+  for (const review of [CLEAN, FIX, undefined]) {
+    assert.deepEqual(shown(stopped('decision_requested'), { review }), [abort]);
+  }
+  assert.deepEqual({ kind: STOPS.decision_requested.kind, group: STOPS.decision_requested.group, settle: STOPS.decision_requested.settle }, { kind: 'decision', group: null, settle: null });
   // retryable and not_retryable: Retry, never after a conflict turn.
   for (const code of ['tests_unavailable', 'e2e_unavailable']) {
     assert.deepEqual(shown(stopped(code), clean), ['*retry:Retry', 'accept:Accept and prepare MR', send, abort], code);

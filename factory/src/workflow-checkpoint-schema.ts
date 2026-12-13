@@ -22,6 +22,7 @@ import { ATTEMPT_ID, DELIVERY_STEPS, type DeliveryStep, RESULT_SEVERITIES, RESUL
 import type { CommandSource } from './test-command.js';
 import type { LimitProvider } from './usage-limit.js';
 import type { WorkflowContext, WorkflowDecision, WorkflowPosition, WorkflowResult } from './workflow-evaluator.js';
+import { type DecisionRequests, entryCoherent, entrySchema } from './workflow-decision-records.js';
 import type { ChildAttempts, ParallelCompletion, ParallelPlan } from './workflow-parallel.js';
 import { CAP_SETTINGS } from './workflow-schema.js';
 import { canonicalSha256, isRecord, SHA256, stateError } from './workflow-snapshot.js';
@@ -140,6 +141,9 @@ export interface WorkflowCheckpointV1 {
   joins?: Record<string, JoinRecord>;
   // Set once the run went to the classic engine (a quick fix, a move); job.json mirrors it.
   superseded?: Superseded;
+  // The decision requests of the run and their resolutions, by request ID
+  // (src/workflow-decision-records.ts); absent reads as none.
+  decision_requests?: DecisionRequests;
 }
 
 // The providers whose usage and sessions a checkpoint keeps, in that order.
@@ -219,6 +223,7 @@ const checkpointSchema = z.strictObject({
   sessions: z.partialRecord(provider, z.record(id, z.strictObject({ attempt: attemptId, reference: id }))),
   joins: z.record(attemptId, joinRecord).optional(),
   superseded: z.enum(SUPERSEDED).optional(),
+  decision_requests: z.record(z.string().regex(SHA256), entrySchema).optional(),
 });
 
 // The key of an effect: the canonical SHA-256 of its intent's fields but key and attempt.
@@ -257,8 +262,13 @@ export function effectSettled({ receipt, proof }: EffectRecord, disposition: Att
 // is not applied; artifacts stay in the job's folder; an effect's records carry its key, each
 // derived from its intent, a receipt or present proof matching its intent, each of an attempt of
 // the intent's step and settled as that attempt's disposition requires (effectSettled); a session
-// is of an attempt of its source step.
+// is of an attempt of its source step; each decision request holds together and binds this run and
+// snapshot (src/workflow-decision-records.ts's entryCoherent).
 function coherent(checkpoint: WorkflowCheckpointV1): boolean {
+  return Object.entries(checkpoint.decision_requests ?? {}).every(([key, entry]) => entryCoherent(key, entry, checkpoint)) && coherentRun(checkpoint);
+}
+
+function coherentRun(checkpoint: WorkflowCheckpointV1): boolean {
   const { position, attempts, results, decisions, effects, sessions } = checkpoint;
   const cursor = position.attempt === null ? undefined : attempts[position.attempt];
   const active = Object.entries(attempts).filter(([, record]) => record.disposition === 'active');

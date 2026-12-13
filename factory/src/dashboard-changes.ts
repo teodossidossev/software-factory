@@ -75,7 +75,7 @@ export function changeFeed(ctx: DashboardContext): DashboardFeed {
     send(stream, 'coordinator', {});
     // The start screen's data: on connect whole, later after each change (changed).
     send(stream, 'workspaces', await workspacesPayload(setup, ctx.stateDir));
-    send(stream, 'tickets', await ticketsPayload(setup, checks, queue));
+    send(stream, 'tickets', await ticketsPayload(setup, checks, queue, ctx.planner));
     if (key === undefined) {
       return;
     }
@@ -181,7 +181,7 @@ export function changeFeed(ctx: DashboardContext): DashboardFeed {
     }
     const workspaces = change.workspaces ? await workspacesPayload(setup, ctx.stateDir) : undefined;
     const tickets = change.tickets === undefined ? undefined : {
-      ...(await ticketsPayload(setup, checks, queue)),
+      ...(await ticketsPayload(setup, checks, queue, ctx.planner)),
       ...(change.tickets === 'all' ? {} : { changed: [...change.tickets.values()].map(([workspace, ticket]) => ({ workspace, ticket })) }),
     };
     for (const stream of streams) {

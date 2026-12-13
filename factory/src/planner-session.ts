@@ -2,7 +2,8 @@
 // them, and sf planner trust <workspace>, the copy's one-time trust dialog. Claude Code with
 // Remote Control runs in the workspace's planning copy, in a terminal of its own (script), detached so that it outlives its starter and a restart of sf serve; one runs per
 // ticket, recorded in <state dir>/planner/<workspace>/<ticket>.json; its claude.ai link is recorded
-// by the copy's hook (sf planner waiting) when the session first waits for the user.
+// by the copy's hook (sf planner waiting) when the session first waits for the user, and the
+// copy's hooks keep in it since when the planner waits for the user's answer (markWaiting).
 // Start takes the ticket's lock and answers with the session that runs, if any; else it checks, in
 // this order, the workspace, the copy set up (.claude/planning-copy.md), none of the repository's
 // Claude Code configuration in the copy's working tree, and the copy's own entry trusted in Claude
@@ -54,6 +55,9 @@ export interface PlannerSession {
   started_at: string;   // ISO 8601
   result_of?: number;   // the job's iteration when a start on its result started this session
   link?: string;        // https://claude.ai/code/<id>, once the session's hook recorded it
+  waiting_since?: string; // ISO 8601: the planner first waited for the user's answer then; none once the user answered
+  last_wait_at?: string;  // ISO 8601: the newest wait since then (a later Stop or permission prompt)
+  answered_at?: string;   // ISO 8601: the user's newest message to the session (sf planner answered)
 }
 
 // A Claude Code session id the link may hold.
@@ -117,8 +121,8 @@ async function markerTime(path: string): Promise<number | undefined> {
 }
 
 // The newest planner activity (ms) of every workspace: first the times of the session records (a
-// record is written at the start and with its link, and its time refreshed each time the planner
-// waits for the user, recordLink), then the ticket markers removed records left (removeRecord), each
+// record is written at the start, with its link and with its waiting mark, and its time refreshed
+// each time the planner waits for the user, recordLink), then the ticket markers removed records left (removeRecord), each
 // folder listed again for them, so a record removed after the first pass has its marker there; the
 // maximum. A marker older than MARKER_KEEP_MS is ignored. Undefined without any. Only regular files
 // are read, never through a link; a folder that cannot be listed counts as none. Never throws.
@@ -229,13 +233,15 @@ async function readRecord(file: string, workspace: string, ticket: string): Prom
     started_at: data.started_at,
     result_of: wholeFromZero(data.result_of) ? data.result_of : undefined,
     link: typeof data.link === 'string' ? data.link : undefined,
+    ...Object.fromEntries((['waiting_since', 'last_wait_at', 'answered_at'] as const).map((key) => [key, typeof data[key] === 'string' ? data[key] : undefined])),
   };
 }
 
 // The record, its keys in the order of PlannerSession (undefined ones left out).
 function writeRecord(file: string, session: PlannerSession): Promise<void> {
-  const { workspace, ticket, name, id, pid, pid_start, started_at, result_of, link } = session;
-  return writeFileAtomic(file, Buffer.from(`${JSON.stringify({ workspace, ticket, name, id, pid, pid_start, started_at, result_of, link }, null, 2)}\n`), 0o600);
+  const { workspace, ticket, name, id, pid, pid_start, started_at, result_of, link, waiting_since, last_wait_at, answered_at } = session;
+  const record = { workspace, ticket, name, id, pid, pid_start, started_at, result_of, link, waiting_since, last_wait_at, answered_at };
+  return writeFileAtomic(file, Buffer.from(`${JSON.stringify(record, null, 2)}\n`), 0o600);
 }
 
 // A session's process, or the trust run's script.
@@ -718,6 +724,50 @@ export async function recordLink(workspace: string, deps: { env: NodeJS.ProcessE
     }
   } catch (error) {
     console.error(`sf planner waiting: ${(error instanceof Error ? error.message : String(error)).replace(/\s+/g, ' ')}`);
+  }
+}
+
+// The copy's hooks, in the record whose id is the session's SF_PLANNER_ID: waiting true (sf planner
+// waiting) sets waiting_since the first time and keeps the newest wait's time as last_wait_at;
+// waiting false (sf planner answered) clears both and keeps the newest answer's time, answered_at.
+// Each compares its time (now: the hook's, src/planning-copy.ts) on the record read again under the
+// ticket's lock, its process alive (a first read without the lock skips another id), and writes
+// atomically: a wait not after the newest answer sets nothing; an answer clears only when no wait
+// is newer than it. The ticket when waiting_since changed, else undefined; a lock not taken in
+// time rejects (planner_starting). beforeLock: awaited between the two reads (tests).
+export async function markWaiting(
+  workspace: string, waiting: boolean,
+  deps: { env: NodeJS.ProcessEnv; stateDir: string; now?: () => Date; beforeLock?: () => Promise<void> },
+): Promise<string | undefined> {
+  const at = (deps.now ?? (() => new Date()))().toISOString();
+  const { SF_PLANNER_TICKET: ticket, SF_PLANNER_ID: id } = deps.env;
+  if (ticket === undefined || !TICKET_PATTERN.test(ticket) || !id) {
+    return undefined;
+  }
+  const matches = (found: PlannerSession | 'missing' | undefined): found is PlannerSession => found !== 'missing' && found !== undefined && found.id === id;
+  const file = sessionFile(deps.stateDir, workspace, ticket);
+  if (!matches(await readRecord(file, workspace, ticket))) {
+    return undefined;
+  }
+  await deps.beforeLock?.();
+  const held = await waitForLock(file, workspace, ticket);
+  try {
+    const again = await readRecord(file, workspace, ticket);
+    if (!matches(again) || !alive(again)) {
+      return undefined;
+    }
+    const t = Date.parse(at), ms = (time: string | undefined): number => (time === undefined ? -Infinity : Date.parse(time));
+    if (!waiting) {
+      const clears = again.waiting_since !== undefined && ms(again.last_wait_at ?? again.waiting_since) <= t;
+      const answeredAt = ms(again.answered_at) >= t ? again.answered_at : at;
+      if (clears || answeredAt !== again.answered_at) await writeRecord(file, { ...again, answered_at: answeredAt, ...(clears ? { waiting_since: undefined, last_wait_at: undefined } : {}) });
+      return clears ? ticket : undefined;
+    }
+    if (ms(again.answered_at) >= t) return undefined;
+    await writeRecord(file, { ...again, waiting_since: again.waiting_since ?? at, last_wait_at: ms(again.last_wait_at) > t ? again.last_wait_at : at });
+    return again.waiting_since === undefined ? ticket : undefined;
+  } finally {
+    await held.release();
   }
 }
 

@@ -1,5 +1,5 @@
 // The Skills page in skills.js (SF-202), run under node:vm against the fake page of
-// test/support/fake-dom.ts: #skills, the Skills tab and the page select open it; the rows and the
+// test/support/fake-dom.ts: #skills and the Settings drawer's Skills link (SF-421) open it; the rows and the
 // role boxes from a fake api/skills, each box labelled, each head with its count; a click sends the
 // role's new list at once (PUT api/skills/roles/<role>), every box disabled until the answer;
 // a refused PUT or a network error puts the box back, shows the message and reads the list again,
@@ -87,7 +87,7 @@ function click(node: FakeElement): void {
   node.dispatch('change');
 }
 
-test('skills client: #skills, the Skills tab and the page select open the page and read api/skills; the rows by name, the boxes labelled, the heads with their counts', async () => {
+test('skills client: #skills and the Settings drawer\'s Skills link open the page and read api/skills; the rows by name, the boxes labelled, the heads with their counts', async () => {
   const page = await openPage('#skills');
   assert.deepEqual([root(page).hidden, page.$('board').hidden], [false, true]);
   assert.deepEqual(reads(page).length, 1);
@@ -113,17 +113,17 @@ test('skills client: #skills, the Skills tab and the page select open the page a
   assert.equal(box(page, 'grilling for Planner (ChatGPT or Claude Code)').checked, true);
   assert.match(root(page).textContent, /Changes apply to jobs started after; running jobs keep their skills\./);
 
+  // SF-421: Settings (the Workspaces drawer) links to Skills; the drawer closes, the page opens.
   const board = await openPage('');
   assert.equal(root(board).hidden, true);
+  board.$('open-settings').click();
+  assert.equal(board.$('drawer').hidden, false);
+  assert.ok(board.$('open-skills').closest('#workspaces-panel') !== null);
   board.$('open-skills').click();
   await board.flush();
-  assert.deepEqual([root(board).hidden, board.location.hash, reads(board).length], [false, '#skills', 1]);
-  const select = await openPage('');
-  const pages = select.$('page-select');
-  pages.value = 'skills';
-  pages.dispatch('change');
-  await select.flush();
-  assert.deepEqual([root(select).hidden, select.location.hash, pages.value], [false, '#skills', 'board']);
+  assert.deepEqual([root(board).hidden, board.$('drawer').hidden, board.location.hash, reads(board).length], [false, true, '#skills', 1]);
+  // The page select has no Skills entry.
+  assert.equal(board.$('page-select').querySelectorAll('option').some((option) => option.value === 'skills'), false);
 });
 
 test('skills client: a click sends the role\'s new list at once, every box disabled until the answer; the answer is shown', async () => {

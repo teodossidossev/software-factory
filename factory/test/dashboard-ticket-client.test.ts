@@ -578,7 +578,8 @@ test('ticket client: Start now asks with today\'s confirmation, the check\'s not
     assert.equal(posts(page).length, 0);
     return page.$('ticket-confirm-text').textContent;
   };
-  assert.match(await confirmText([]), /^Starts a job on \.software-factory\/T-1\.md of workspace app: a new branch from main .* Task check: not ready: 2 blocker, 1 major\.$/);
+  // SF-421: the text names the Task by its title.
+  assert.match(await confirmText([]), /^Starts a job on the Task “Ticket T-1” \(\.software-factory\/T-1\.md\) of workspace app: a new branch from main .* Task check: not ready: 2 blocker, 1 major\.$/);
   assert.match(await confirmText([{ ticket: 'T-0', state: 'merged', merged: true }]), /Task check: not ready: 2 blocker, 1 major\.$/);
   assert.match(await confirmText([{ ticket: 'SF-071', state: 'running', merged: false }, { ticket: 'SF-072', state: 'planned', merged: false }, { ticket: 'T-0', state: 'merged', merged: true }]),
     /Task check: not ready: 2 blocker, 1 major\. Waits for SF-071 \(running\), SF-072 \(planned, not started\): they are not merged yet\.$/);

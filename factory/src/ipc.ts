@@ -19,6 +19,10 @@ export type IpcResponse = { ok: true; result: unknown } | { ok: false; error: { 
 
 export type IpcHandler = (request: IpcRequest) => Promise<unknown>;
 
+// The planning copy's hooks to sf serve: a ticket's planner session record changed (its waiting
+// mark), args [workspace, ticket]; no command of the CLI's table.
+export const PLANNER_CHANGED = 'planner-changed';
+
 export function socketPath(stateDir: string): string {
   const path = join(stateDir, 'sf.sock');
   if (Buffer.byteLength(path) > MAX_SOCKET_PATH_BYTES) {

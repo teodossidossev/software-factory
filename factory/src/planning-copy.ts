@@ -24,8 +24,9 @@
 // 7b. .claude/settings.local.json: permissions, sandbox and enableArtifact replaced with
 //    plannerSettings' (the copy read-only, Write and Edit in the prototypes folder alone, the shell
 //    in Claude Code's sandbox, the secrets denied, no artifacts), its hooks' Stop and Notification
-//    with sf planner waiting, skillOverrides switching off every skill but the planner's and
-//    syncClaudeAiSkills false, the file's other keys and hook events kept;
+//    with sf planner waiting and UserPromptSubmit with sf planner answered (each once, the user's
+//    own entries of those events kept), skillOverrides switching off every skill but the planner's
+//    and syncClaudeAiSkills false, the file's other keys and hook events kept;
 // 8. the factory's MCP server registered for that folder only (claude mcp, local scope: the token
 //    stays in Claude Code's ~/.claude.json), removed and added again so a rotated token arrives;
 // 9. the result, and what the user does next: sf planner trust <workspace> while Claude Code does
@@ -50,7 +51,8 @@ import { FactoryError } from './errors.js';
 import { withoutHostTokens } from './forge.js';
 import { type GitResult, runGit } from './git.js';
 import { PACKAGE_ROOT } from './package-root.js';
-import { acceptTrustDialog, copyTrusted, plannerSessionCommand, recordLink } from './planner-session.js';
+import { callSocket, PLANNER_CHANGED } from './ipc.js';
+import { acceptTrustDialog, copyTrusted, markWaiting, plannerSessionCommand, recordLink } from './planner-session.js';
 import { plannerWaiting } from './planner-waiting.js';
 import { checkPrototypes, preparePrototypes, PROTOTYPES_DIR, prototypesRoot } from './prototypes.js';
 import { loadRegistry, resolveWorkspace } from './registry.js';
@@ -74,7 +76,8 @@ export interface PlannerDeps {
 
 export const PLANNER_USAGE: readonly string[] = [
   "  sf planner setup <workspace>                          Prepare the workspace's planning copy for Claude Code: <SF_PLANNING_DIR or ~/planning>/<workspace>, cloned or fast-forwarded, the factory's MCP server for that folder, the planning skill and .claude/planning-copy.md",
-  "  sf planner waiting <workspace> [permission]           The planning copy's hook (Stop; Notification with permission): tells you that the planner waits for you, through the factory's notifications",
+  "  sf planner waiting <workspace> [permission]           The planning copy's hook (Stop; Notification with permission): tells you that the planner waits for you, through the factory's notifications, and marks the plan waiting on the board",
+  "  sf planner answered <workspace>                       The planning copy's hook (UserPromptSubmit): your message clears the plan's waiting mark on the board",
   "  sf planner start <workspace> <ticket>                 Start the ticket's planner: Claude Code with Remote Control in the workspace's planning copy (set up and trusted), its first message /planning-tasks workspace <workspace>, ticket <ticket>; one per ticket; it keeps running when sf serve restarts; again while it runs: since when, and its link once known",
   "  sf planner stop <workspace> <ticket>                  End the ticket's planner session",
   "  sf planner trust <workspace>                          Once per planning copy: open Claude Code there, in this terminal, to accept its trust dialog (with SF_PLANNER_TRUST=auto, sf planner setup and start accept it for you); refused while the copy holds the repository's Claude Code configuration",
@@ -183,16 +186,42 @@ export async function skillsOff(personal: string, own: string, keep: readonly st
   return [...names].sort();
 }
 
-// The arguments of sf planner waiting: waiting <workspace> [permission].
-export function isPlannerWaiting(args: readonly string[]): boolean {
-  return args[0] === 'waiting' && (args.length === 2 || (args.length === 3 && args[2] === 'permission'));
+// The planning copy's hooks: sf planner waiting and sf planner answered, whatever their arguments.
+export function isPlannerHook(args: readonly string[]): boolean {
+  return args[0] === 'waiting' || args[0] === 'answered';
 }
 
-// sf planner waiting <workspace> [permission] (src/planner-waiting.ts), the planning copy's hook,
-// which exits 0 whatever happens: setup (the CLI's environment file and config folder) that throws,
-// or a name checkName refuses, is one line on stderr and nothing is sent. Before it sends, the
-// session's link goes into its ticket's record (recordLink, for a session sf planner start started).
-export async function plannerWaitingCommand(args: readonly string[], setup: () => { env: NodeJS.ProcessEnv; configDir: string }): Promise<void> {
+// The session's waiting mark (markWaiting, at the hook's time) under its own stderr prefix; after a
+// write that changed the record, sf serve is told (planner-changed) so the open pages get the
+// tickets again. No sf serve is fine: the pages read the record when it starts. Never rejects.
+async function markAndTell(workspace: string, waiting: boolean, at: Date, env: NodeJS.ProcessEnv, state: string, say: (message: string) => void): Promise<void> {
+  try {
+    const ticket = await markWaiting(workspace, waiting, { env, stateDir: state, now: () => at });
+    if (ticket === undefined) return;
+    const response = await callSocket(state, { command: PLANNER_CHANGED, args: [workspace, ticket] });
+    if (!response.ok) say(response.error.message);
+  } catch (error) {
+    if (!(error instanceof FactoryError && error.code === 'serve_not_running')) say(error instanceof Error ? error.message : String(error));
+  }
+}
+
+// sf planner waiting <workspace> [permission] (src/planner-waiting.ts: the Stop and Notification
+// hooks) and sf planner answered <workspace> (the UserPromptSubmit hook, which clears the waiting
+// mark), the planning copy's hooks, which exit 0 whatever happens and print nothing on stdout
+// (Claude Code adds a UserPromptSubmit hook's output to the session): other arguments, setup (the
+// CLI's environment file and config folder) that throws, or a name checkName refuses, is one line
+// on stderr and nothing is done. Before it sends, waiting puts the session's link into its ticket's
+// record (recordLink, for a session sf planner start started). The mark's time is the hook's own
+// (at: its process's start, taken before anything here can delay it: reading the event, the link,
+// the lock), so a wait and an answer whose hooks overlap are ordered as Claude Code ran them.
+export async function plannerHookCommand(args: readonly string[], setup: () => { env: NodeJS.ProcessEnv; configDir: string }, at = new Date(performance.timeOrigin)): Promise<void> {
+  const verb = args[0] === 'answered' ? 'answered' : 'waiting';
+  const say = (message: string): void => console.error(`sf planner ${verb}: ${message.replace(/\s+/g, ' ')}`);
+  const fits = verb === 'answered' ? args.length === 2 : args.length === 2 || (args.length === 3 && args[2] === 'permission');
+  if (!fits) {
+    say(verb === 'answered' ? 'needs <workspace>.' : 'needs <workspace> [permission].');
+    return;
+  }
   let deps: { env: NodeJS.ProcessEnv; configDir: string };
   let workspace: string;
   let state: string;
@@ -201,18 +230,23 @@ export async function plannerWaitingCommand(args: readonly string[], setup: () =
     workspace = checkName(args[1]);
     state = stateDir(deps.env);
   } catch (error) {
-    console.error(`sf planner waiting: ${error instanceof Error ? error.message : String(error)}`);
+    say(error instanceof Error ? error.message : String(error));
+    return;
+  }
+  if (verb === 'answered') {
+    await markAndTell(workspace, false, at, deps.env, state, say);
     return;
   }
   await recordLink(workspace, { env: deps.env, stateDir: state });
-  await plannerWaiting(workspace, args.length === 3, { ...deps, stdin: process.stdin });
+  await plannerWaiting(workspace, args.length === 3, { ...deps, stdin: process.stdin, markWaiting: () => markAndTell(workspace, true, at, deps.env, state, say) });
 }
 
-// sf planner setup <workspace>, sf planner waiting <workspace> [permission], and sf planner
-// start|stop <workspace> <ticket> and trust <workspace> (src/planner-session.ts).
+// sf planner setup <workspace>, the hooks sf planner waiting <workspace> [permission] and answered
+// <workspace>, and sf planner start|stop <workspace> <ticket> and trust <workspace>
+// (src/planner-session.ts).
 export async function plannerCommand(args: string[], deps: PlannerDeps): Promise<void> {
-  if (isPlannerWaiting(args)) {
-    await plannerWaitingCommand(args, () => ({ env: deps.env, configDir: deps.configDir }));
+  if (isPlannerHook(args)) {
+    await plannerHookCommand(args, () => ({ env: deps.env, configDir: deps.configDir }));
     return;
   }
   if ((args.length === 3 && (args[0] === 'start' || args[0] === 'stop')) || (args.length === 2 && args[0] === 'trust')) {
@@ -220,7 +254,7 @@ export async function plannerCommand(args: string[], deps: PlannerDeps): Promise
     return;
   }
   if (args.length !== 2 || args[0] !== 'setup') {
-    throw new UsageError('planner needs setup <workspace>, waiting <workspace> [permission], start <workspace> <ticket>, stop <workspace> <ticket> or trust <workspace>.');
+    throw new UsageError('planner needs setup <workspace>, waiting <workspace> [permission], answered <workspace>, start <workspace> <ticket>, stop <workspace> <ticket> or trust <workspace>.');
   }
   const name = checkName(args[1]);
   if (name === PROTOTYPES_DIR) {
@@ -355,7 +389,7 @@ async function prepare(planning: Planning, deps: PlannerDeps): Promise<void> {
       `Pointers: ${POINTERS}`,
       `Prototypes: ${prototypes}/<ticket>/, the one folder the planner writes`,
       "Settings: the copy read-only; Write and Edit in the prototypes folder only; shell commands in Claude Code's sandbox (no writes, no network); secrets denied; no artifacts",
-      'Hooks: the phone hears when the planner waits for you (sf planner waiting)',
+      'Hooks: the phone hears and the board shows when the planner waits for you (sf planner waiting, sf planner answered)',
       trustLine,
       `Then plan a ticket: /${SKILL} workspace ${name}, ticket <ticket>`,
     ];
@@ -610,19 +644,78 @@ const HOOK_TIMEOUT_S = 30;
 // text in single quotes for the shell, a ' inside written as '\''.
 const shellQuoted = (text: string): string => `'${text.replaceAll("'", "'\\''")}'`;
 
+type HookEvent = 'Stop' | 'Notification' | 'UserPromptSubmit';
+
 // The copy's Stop and Notification (permission prompt) hooks: sf planner waiting tells the user
-// that the planner waits for them (src/planner-waiting.ts). Hooks run outside the sandbox.
-function plannerHooks(name: string): Record<'Stop' | 'Notification', unknown[]> {
-  const command = `${shellQuoted(SF_BIN)} planner waiting ${shellQuoted(name)}`;
+// that the planner waits for them (src/planner-waiting.ts) and marks the session waiting; its
+// UserPromptSubmit hook: sf planner answered clears the mark. Hooks run outside the sandbox.
+function plannerHooks(name: string): Record<HookEvent, unknown[]> {
+  const planner = `${shellQuoted(SF_BIN)} planner`;
+  const command = `${planner} waiting ${shellQuoted(name)}`;
   return {
     Stop: [{ hooks: [{ type: 'command', command, timeout: HOOK_TIMEOUT_S }] }],
     Notification: [{ matcher: 'permission_prompt', hooks: [{ type: 'command', command: `${command} permission`, timeout: HOOK_TIMEOUT_S }] }],
+    UserPromptSubmit: [{ hooks: [{ type: 'command', command: `${planner} answered ${shellQuoted(name)}`, timeout: HOOK_TIMEOUT_S }] }],
   };
+}
+
+// A hook command's first word as the shell reads it (one single-quoted word, '\'' inside, taken as
+// it is; or one bare word, a leading ~/ the home folder) and the rest after one space; null unless
+// it is an absolute path: a relative one runs from the hook's own folder, which setup cannot prove.
+function splitCommand(command: string): { file: string; rest: string } | null {
+  const quoted = /^'((?:[^']|'\\'')*)'(?: (.*))?$/su.exec(command);
+  const bare = quoted === null ? /^([^\s'"\\$`;&|<>()*?[\]{}]+)(?: (.*))?$/su.exec(command) : null;
+  const [file, rest] = quoted !== null ? [quoted[1]!.replaceAll("'\\''", "'"), quoted[2]] : bare !== null ? [bare[1]!.replace(/^~\//u, `${homedir()}/`), bare[2]] : [undefined, undefined];
+  return file?.startsWith('/') === true ? { file, rest: rest ?? '' } : null;
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+
+// The commands of the copy's hooks that are the factory's: the whole command, trimmed, is an
+// executable whose real path (links followed) is the very file of the sf the hooks are written with
+// now (SF_BIN), then exactly the factory's arguments for the workspace. Never by path: another
+// executable at a path ending in bin/sf, one that does not resolve (an earlier factory's included),
+// or a command that runs the factory's hook and more, is the user's and stays.
+async function factoryCommands(hooks: Record<string, unknown>, name: string): Promise<Set<string>> {
+  const factory = await realpath(SF_BIN).catch(() => undefined);
+  const args = [`planner waiting ${shellQuoted(name)}`, `planner waiting ${shellQuoted(name)} permission`, `planner answered ${shellQuoted(name)}`];
+  const commands = Object.keys(plannerHooks(name)).flatMap((event) => (Array.isArray(hooks[event]) ? hooks[event] : []))
+    .flatMap((entry: unknown) => (isRecord(entry) && Array.isArray(entry.hooks) ? entry.hooks : []))
+    .flatMap((hook: unknown) => (isRecord(hook) && typeof hook.command === 'string' ? [hook.command] : []));
+  const ours = new Set<string>();
+  for (const command of new Set(commands)) {
+    const split = splitCommand(command.trim());
+    if (factory !== undefined && split !== null && args.includes(split.rest) && (await realpath(split.file).catch(() => undefined)) === factory) ours.add(command);
+  }
+  return ours;
+}
+
+// An entry of a hook event without the factory's hooks (ours): the user's hooks of a mixed entry
+// kept in their order with its other keys; undefined for one of factory hooks only; else as it is.
+function withoutFactoryHooks(entry: unknown, ours: ReadonlySet<string>): unknown {
+  const factoryHook = (hook: unknown): boolean => isRecord(hook) && typeof hook.command === 'string' && ours.has(hook.command);
+  const hooks = isRecord(entry) ? entry.hooks : undefined;
+  if (!isRecord(entry) || !Array.isArray(hooks) || !hooks.some(factoryHook)) return entry;
+  const own = hooks.filter((hook) => !factoryHook(hook));
+  return own.length === 0 ? undefined : { ...entry, hooks: own };
+}
+
+// The settings' hooks with plannerHooks': each of its events holds the user's own entries and hooks
+// in their order (factoryCommands' taken out, of a mixed entry too), then the factory's entry once;
+// an event that is no list becomes the factory's alone; the other events kept, a new one last.
+async function withPlannerHooks(hooks: Record<string, unknown>, name: string): Promise<Record<string, unknown>> {
+  const merged: Record<string, unknown> = { ...hooks };
+  const ours = await factoryCommands(hooks, name);
+  for (const [event, entries] of Object.entries(plannerHooks(name))) {
+    const found = hooks[event];
+    merged[event] = [...(Array.isArray(found) ? found.map((entry) => withoutFactoryHooks(entry, ours)).filter((entry) => entry !== undefined) : []), ...entries];
+  }
+  return merged;
 }
 
 // .claude/settings.local.json, missing or a regular file (never a link), a JSON object: its
 // permissions, sandbox and enableArtifact replaced whole with settings' (plannerSettings'), its
-// hooks' Stop and Notification with plannerHooks' (the other hook events kept), skillOverrides and
+// hooks with plannerHooks' (withPlannerHooks: the user's own hooks kept), skillOverrides and
 // syncClaudeAiSkills replaced whole with skills', every other key kept in its place (a new key
 // last, in this order); written atomically with the file's mode, else 0600. The checks go by path:
 // the planner cannot write in the copy and the factory is its only writer, so a link there comes
@@ -647,9 +740,9 @@ async function writeSettings(copy: string, name: string, settings: PlannerSettin
   if (typeof data !== 'object' || data === null || Array.isArray(data)) {
     throw new FactoryError('planning_copy_unusable', `${SETTINGS} in ${name}'s planning copy is not a JSON object: fix or remove it.`);
   }
-  const hooks = 'hooks' in data && typeof data.hooks === 'object' && data.hooks !== null && !Array.isArray(data.hooks) ? data.hooks : {};
+  const hooks = 'hooks' in data && isRecord(data.hooks) ? data.hooks : {};
   const written = {
-    ...data, permissions: settings.permissions, sandbox: settings.sandbox, enableArtifact: settings.enableArtifact, hooks: { ...hooks, ...plannerHooks(name) }, ...skills,
+    ...data, permissions: settings.permissions, sandbox: settings.sandbox, enableArtifact: settings.enableArtifact, hooks: await withPlannerHooks(hooks, name), ...skills,
   };
   const mode = found === undefined ? 0o600 : found.mode & 0o777;
   await writeFileAtomicWith(path, async (handle) => {

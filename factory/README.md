@@ -41,7 +41,8 @@ bin/sf planner setup <workspace>   # the workspace's planning copy for Claude Co
 bin/sf planner start <workspace> <ticket>   # the ticket's planner session (section MCP endpoint, The planner session): Claude Code with Remote Control in the planning copy, one per ticket; again while it runs: since when and its link; its tools need sf serve
 bin/sf planner stop <workspace> <ticket>    # end the ticket's planner session
 bin/sf planner trust <workspace>            # once per planning copy: Claude Code opens there, in this terminal, for you to accept its trust dialog (section MCP endpoint, The planner session)
-bin/sf planner waiting <workspace> [permission]   # the planning copy's Stop and Notification hook (section Notifications): tells you that the planner waits for you; always exits 0
+bin/sf planner waiting <workspace> [permission]   # the planning copy's Stop and Notification hook (section Notifications): tells you that the planner waits for you and marks the plan waiting on the board; always exits 0
+bin/sf planner answered <workspace>   # the planning copy's UserPromptSubmit hook: your message to the planner clears the plan's waiting mark on the board; prints nothing, always exits 0
 bin/sf dashboard [--open] [--rotate]  # the dashboard URL of the last sf serve start; --open opens it with xdg-open; --rotate removes the token so the next sf serve makes a new one; works without sf serve
 bin/sf check-task <workspace> <ticket>  # the Task check (section Task check): paraphrase, findings by severity, verdict; stored by sha; works without sf serve
 bin/sf rules <workspace> [ticket] # the coding rules the agents would be given (section Coding rules): paths, sources, sizes, the files left out; never their text; works without sf serve
@@ -53,12 +54,12 @@ bin/sf workflow engine <workspace> workflow --yes --inspection-sha256 <sha256> -
 bin/sf workflow engine <workspace> classic   # roll back at once; runs without sf serve too
 bin/sf skills                     # the installed skills and which agent role uses each (section The agents' skills); needs sf serve
 bin/sf skills set <role> <skill> on|off  # switch an installed skill on or off for an agent role; jobs started afterwards use it; needs sf serve
-bin/sf coordinator                # the coordinator's state on the board's Coordinator card (section Coordinator card): status, open questions with their ids, the chat's link; needs sf serve
+bin/sf coordinator                # the coordinator's state on the Home's Coordinator card (section Coordinator card): status, open questions with their ids, the chat's link; needs sf serve
 bin/sf coordinator status [text...] [--clear]  # what the coordinator does now (at most 2,000 characters, too_long beyond), with the time: several lines in one quoted argument, "- " lines a list; -- before a text that starts with "-"; --clear removes it; needs sf serve
 bin/sf coordinator ask <text...>  # a question that waits for the user's answer (at most 1,000 characters, 10 open: too_many_questions); prints its id, q1, q2, ...; needs sf serve
 bin/sf coordinator answered <id>  # take the answered question off the card (unknown_question for an id not open); needs sf serve
 bin/sf coordinator link <url> | --clear  # the chat's link for Open the chat: an https://claude.ai/ URL only (bad_link otherwise); --clear removes it; needs sf serve
-bin/sf coordinator wait-request [--timeout N]  # wait until the dashboard asks for a status (a click on Zen's screen) and print "status requested at <time>" (exit 0; an open request answers at once, an expired one does not count); --timeout N gives up after N seconds (0 looks once): "no status request before the timeout", exit 3; exit 1 when sf serve is not running, updating or stops while it waits (serve_stopping); for a background task of the coordinator's session; writes nothing; needs sf serve
+bin/sf coordinator wait-request [--timeout N]  # wait until a status is asked for (POST api/coordinator/request) and print "status requested at <time>" (exit 0; an open request answers at once, an expired one does not count); --timeout N gives up after N seconds (0 looks once): "no status request before the timeout", exit 3; exit 1 when sf serve is not running, updating or stops while it waits (serve_stopping); for a background task of the coordinator's session; writes nothing; needs sf serve
 bin/sf pins                       # the open pins the user placed in point mode (section Pins): <id>  #<route>  "<text>" (<id>  <url>  "<text>" for a pin of another page), then the note; "No open pins." without; needs sf serve
 bin/sf pins resolve <id>          # mark a pin resolved (also one resolved already; pin_not_found for an unknown id); it leaves the page at its next read; needs sf serve
 bin/sf pins clear                 # remove every pin, open and resolved, and start the ids at 1 again (also over an unreadable pins.json): "Removed N pins."; needs sf serve
@@ -386,7 +387,7 @@ started by the run queue as before.
   - The job payload's `planner` block (`api/jobs`, `api/jobs/<ws>/<ticket>`) is `{ owner, chat,
     discuss, suggestion }`: `owner` who plans the ticket (`chatgpt` or `claude_code`, as the
     ticket's *Plan with* chose), `chat` its planning chat link, `discuss` while the job waits for
-    the user the message about the result (`{ message, url }`, `url` the prefilled ChatGPT link
+    the user, or is pushed and waits for its merge, the message about the result (`{ message, url }`, `url` the prefilled ChatGPT link
     when ChatGPT plans and it fits, else `null`), and `suggestion` the note while it is shown. For
     a ticket Claude Code plans, `POST api/tickets/<ws>/<ticket>/planner/discuss` starts the
     ticket's planner session on the result with that message (section Dashboard).
@@ -458,8 +459,15 @@ at any time and refreshes the copy in place. The steps, in order:
 
    **The settings.** `.claude/settings.local.json` makes the copy read-only to the planner
    (`plannerSettings`) and lets it write the workspace's prototypes folder alone. Its
-   `permissions`, `sandbox` and `enableArtifact` keys are replaced whole at every run, and in
-   `hooks` the events `Stop` and `Notification`; every other key (your own) and
+   `permissions`, `sandbox` and `enableArtifact` keys are replaced whole at every run; in
+   `hooks` the events `Stop`, `Notification` and `UserPromptSubmit` hold your own entries and hooks
+   in their order, then the factory's once (an earlier setup's factory hooks taken out, also from an
+   entry where you added a hook of your own, which keeps yours; a hook is the factory's only when
+   its executable, an absolute path as the shell reads it, symlinks followed, is this factory's
+   `bin/sf` and its arguments are exactly the factory's, so yours that runs `sf planner waiting`
+   and more, another `.../bin/sf`, or a relative path, stays, and
+   so does an earlier factory's hook at a path that no longer leads to this one); every other key
+   (your own) and
    every other hook event keeps its value and its place, and a rule you added to `permissions` is
    dropped, so the copy stays read-only.
    - `permissions.allow`: the factory's MCP tools (`mcp__software-factory`) and the reading tools
@@ -510,8 +518,12 @@ at any time and refreshes the copy in place. The steps, in order:
      `Notification` with the matcher `permission_prompt` the same with `permission`, each a command
      hook with a 30-second timeout; the factory's `bin/sf` and the workspace's name are in single
      quotes for the shell. They tell you on your phone that the planner waits for you (section
-     Notifications). Hooks run outside the sandbox, with your access, so the command reads the
-     factory's environment file and sends through its channels.
+     Notifications) and mark the plan waiting, so the board moves it to Needs you; a
+     `UserPromptSubmit` hook, `'<factory>/bin/sf' planner answered '<workspace>'`, clears the mark
+     when you write to the planner. Hooks run outside the sandbox, with your access, so the command
+     reads the factory's environment file and sends through its channels. A copy set up before a
+     factory update that brings new hooks gets them when `sf planner setup <workspace>` runs again;
+     an open planner session loads them once it is ended and opened again.
    - `.claude/settings.local.json` must be missing or a regular file: a link or anything else is
      `planning_copy_unsafe`, a file that is not a JSON object `planning_copy_unusable`; neither is
      changed. It is written atomically, with its mode (0600 when new), and holds paths, never a
@@ -615,7 +627,16 @@ factory.
 `workspace`, `ticket`, `name`, `id` (this start's, also `SF_PLANNER_ID`), `pid` (of `script`),
 `pid_start` (its start time, so a reused pid is not taken for it), `started_at`, `result_of` for a
 session started on a job's result (the job's iteration at the start, a whole number from 0; the
-hook's write keeps it), and `link` once known. A record whose process ended is no session, and is
+hook's write keeps it), `link` once known, and `waiting_since` while the planner waits for your
+answer (set by the hook `sf planner waiting` the first time it waits, kept by a later wait, removed
+by `sf planner answered`, which also keeps the newest answer's time as `answered_at`; each later
+wait keeps the newest wait's time as `last_wait_at`, removed with the mark; each hook's time is its
+process's start, writes go only into the record whose `id` is the session's `SF_PLANNER_ID`, read
+again under the ticket's lock with its process alive, and each decides there: a wait not after the
+newest answer sets nothing, and an answer clears the mark only when no wait is newer than it, so
+hooks that overlap or arrive late are ordered as Claude Code ran them; a change tells
+`sf serve`, whose pages get the tickets again; the tickets payload carries
+`waiting_since` as `planner_waiting_since` for a session that was not started on a job's result). A record whose process ended is no session, and is
 removed under the ticket's lock. **The ticket's lock** is `<ticket>.lock` beside it: start, stop and the hook's write take it, so one session
 runs per ticket. **The link** `https://claude.ai/code/<id>` comes from the copy's hook
 (`sf planner waiting`), which sees Claude Code's session id when the session first waits for you: it
@@ -723,7 +744,7 @@ relative one is one warning at start, and the dashboard then shows none.
 | `SF_HANDOFF` | `checkout` | The hand-over at ready for review (SF-073, section Hand-over to your checkout): `checkout` checks the job's branch out in the workspace's checkout with its changes as Local Changes; `off` leaves the job in `ready_for_human_review` with its worktree. A workspace's own `handoff` in `workspaces.json` wins over it (SF-083). Anything else refuses to start (`invalid_config`). |
 | `SF_SIMPLIFY` | on | The simplification pass (SF-055) after the clean round of a job with at least one Fix section; `off` goes straight to MR preparation. It uses `SF_REVIEW_MODEL` and `SF_REVIEW_MAX_TURNS`. |
 | `SF_TASK_CHECK_MAX_TURNS` | `30` | `maxTurns` of the Task check (SF-054); its model is `SF_REVIEW_MODEL`. |
-| `SF_TASK_CHECK_AUTO` | `on` | The automatic Task check of `sf serve` (SF-086, section Task check): `on` checks a written Task file 60 s after its last change; `off` keeps the check manual (Check on the board, `sf check-task`). Empty is the default; anything else refuses to start (`invalid_config`). |
+| `SF_TASK_CHECK_AUTO` | `on` | The automatic Task check of `sf serve` (SF-086, section Task check): `on` checks a written Task file 60 s after its last change; `off` keeps the check manual (Check the plan on the planned ticket page, `sf check-task`). Empty is the default; anything else refuses to start (`invalid_config`). |
 | `SF_TASK_CHECK_PARALLEL` | `1` | The automatic Task checks that run at once over every workspace, 1 to 4 (SF-086); a manual Check counts toward it but never waits. Anything else refuses to start (`invalid_config`). |
 | `SF_TASK_CHECK_CODEX` | `off` | The Codex check of a Task not written by ChatGPT's `write_task` (section Task check): `auto` runs it beside the Claude check, `off` never. Empty is the default; anything else refuses to start (`invalid_config`). |
 | `SF_HEALTH` | `on` | `sf serve`'s health checks (SF-153, section Health checks): `on` runs them every 30 s for the dashboard's light and the notifications; `off` runs none (the tests' own `sf serve`s), the light stays grey. `sf health` runs its checks whatever it says. Empty is the default; anything else refuses to start (`invalid_config`). |
@@ -1163,8 +1184,8 @@ In this order:
    install, then `sf update --abandon`".
 3. **The gates while the marker exists.** `sf serve` refuses every socket command and every
    dashboard POST that changes something with `update_in_progress` before it does anything; Pause
-   (the update's own tool), `mr-status` and the reads (`ping`, `queue-list`, `serve-busy`) still
-   answer. `sf check-task` and `sf attach`, which run in their own processes, refuse too. The
+   (the update's own tool), `mr-status`, the reads (`ping`, `queue-list`, `serve-busy`) and
+   `planner-changed` (the planning copy's hooks telling the open pages) still answer. `sf check-task` and `sf attach`, which run in their own processes, refuse too. The
    background work skips, never as an error: the run queue's pass starts no ticket and applies no
    usage-limit reset (its reset timer is armed again, so a parked job stays in `waiting_limit`); an
    automatic Task check is not started and its trigger goes to `update-skipped-checks.json`; the
@@ -1284,7 +1305,7 @@ events that no older factory reads.
 The Task check (SF-054, `src/task-check.ts`) reads a Task file before Start, the way the
 Elephant–Goldfish model reviews a plan before anyone builds it: with a reader that sees only the
 document, the Tasks it builds on and the code. It only advises: Start is never refused for it; the run queue starts a
-ticket only once it is ready, unless the user says Start anyway (section Run queue). `sf serve`
+ticket only once it is ready, unless the user forces it with `sf queue force` (section Run queue). `sf serve`
 runs it by itself after each change of a Task file (below); the user can always press Check.
 
 - **Where it pays** (SF-130, `checkNeed` in `src/task-file.ts`, the only place of the rule): a
@@ -1545,10 +1566,10 @@ runs it by itself after each change of a Task file (below); the user can always 
   as ready.
 - **Where it runs and shows**: `sf check-task <workspace> <ticket>` runs one in its own process
   (no `sf serve` needed) and prints the paraphrase, the findings by severity, the files and the
-  verdict, and where it stored the record (an open dashboard shows it at its next refresh). On the dashboard a Queue card has **Check** (`POST
+  verdict, and where it stored the record (an open dashboard shows it at its next refresh). On the dashboard the planned ticket page has **Check the plan** (`POST
   api/tickets/<ws>/<ticket>/check`: answers at once, refused with `check_running` while one runs
   or is being set up for the ticket (the ticket is reserved before anything else, so two requests
-  at once start one check) and with `task_draft` for a skeleton) and a note with the last check (`not
+  at once start one check) and with `task_draft` for a skeleton), and a Waiting row of the board a note with the last check (`not
   checked`, `checking…`, `check: ready`, `not ready: N blocker, M major`, `check failed`, `· stale`,
   or `check not needed` with the reason as its title, SF-130); the tickets of the stream carry the
   summary (`check`, with `state` `not_needed` and `check_reason` for a Task that needs no check).
@@ -1806,7 +1827,7 @@ SF-065. The agents of a job see the images its Task file refers to without havin
 
 ## Jobs
 
-One job per ticket; several jobs of a workspace at a time. A start by hand (the board's Start,
+One job per ticket; several jobs of a workspace at a time. A start by hand (the board's Start now…,
 `sf start`) always goes; the run queue (SF-071, section Run queue) starts the queued tickets by
 itself while fewer than its limit `max_running` of jobs run in every workspace together. Every job works in a **worktree** of its own (SF-019,
 ADR-0004): `${SF_WORKTREE_ROOT:-<state dir>/worktrees}/<workspace>/<ticket>`, created from the
@@ -2792,7 +2813,7 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   job directory as `start` archives a terminal job. The branch is not touched. When the workspace is
   no longer registered (or its checkout is gone), only the job record is archived and the result
   says `checkout: unavailable`; the dashboard's Archive of a finished job behaves the same.
-  That Archive (a Done card's, or the job page's: `POST api/jobs/<ws>/<ticket>/archive`,
+  That Archive (the job page's: `POST api/jobs/<ws>/<ticket>/archive`,
   `Execution.archiveFinished`) is for `pushed`, `aborted` and `failed` jobs only (`invalid_state`
   otherwise). While the ticket's Task file is active it is Setup's ticket archive, which retires
   the job and moves the Task file (and its MR text and images) to `.software-factory/archive/` in
@@ -3610,8 +3631,8 @@ SF-072. When a session hits the plan's usage limit ("You've hit your 5-hour limi
   `needs_human` with `session_failed` and "The Claude login expired and was not renewed: log in to
   Claude Code again, then Go on." (Go on, Restart, Abort). The automatic resume and Resume now keep
   the times; Go on or Send from that stop clears them, and Restart claims a job without any. The
-  card says "Waiting for the Claude login to renew · retry at HH:MM", then under `wait` "Claude
-  login retry due: resume?".
+  Working card says "The Claude login expired; the factory retries at HH:MM.", then under `wait`
+  "The Claude login retry is due. Open the job to resume.".
 - **Commands** on a parked job: `sf resume [message...]` goes on now, before the reset (the message
   rule of a paused job: a message only after a turn); `sf abort`, `sf reset` and `sf restart` as
   for a paused job. `sf say` is refused (`invalid_state`, "Resume the job with a message: sf resume
@@ -3628,10 +3649,10 @@ SF-072. When a session hits the plan's usage limit ("You've hit your 5-hour limi
   parked; `resume-only` resumes it and holds the queue by hand ("usage limit reset; release the
   queue to go on"); `wait` resumes nothing, marks the job `limit.reset_seen` (with
   `limit.notified_at`; the timer skips it from then on) and holds the queue by hand, and the card
-  asks "Limit reset: resume?". The resume is SF-067's Resume without a message (a turn goes on in
+  says "The usage limit reset. Open the job to resume.". The resume is SF-067's Resume without a message (a turn goes on in
   the same session, a round runs again); one that fails (`worktree_missing`) hands the job to the
   user in `needs_human` with that error. A session that hits a limit again parks the job again.
-  `sf queue on-limit <rule>` and the rules in the board's factory pill set the rule (`invalid_rule` otherwise);
+  `sf queue on-limit <rule>` and the rules of the run queue under the board's Waiting heading set the rule (`invalid_rule` otherwise);
   `sf queue list` prints it and the limit hold.
 - **Notifications**: each park is notified ("Usage limit (Claude): parked until 03:00"), and each
   reset once: "Usage limit reset: N jobs resumed" (or "N jobs wait for you" under `wait`).
@@ -4697,9 +4718,9 @@ file). The result is `{state, branch, archived}` (`state` `pushed`). Any other s
 `invalid_state` ("Merged — archive needs a handed-over or pushed job; it is <state>."). The user's
 branch, commits and edits in the checkout are not touched, nor any branch or commit, local or on
 origin. When the Archive fails after the mark, the job stays `pushed` with its `merged_on_target`,
-the error is the answer, and a second Merged — archive archives it. On the board the handed-over
-card and the pushed Done card (before Archive) show **Merged — archive**, the job page's hand-over
-panel and a pushed job's action row too; the button is confirmed in place: a first click arms it
+the error is the answer, and a second Merged — archive archives it. The Home's card of a
+handed-over job shows **Merged — archive**, the job page's hand-over panel and a pushed job's
+action row too; the button is confirmed in place: a first click arms it
 ("Click again to archive", primary), a second click on it posts; 4 s after the first click it is
 disarmed. One button is armed at a time. On the remote port the second click asks for the ticket.
 
@@ -4792,19 +4813,19 @@ print once on stderr `sf health: Codex offers <replacement> in place of <current
 SF_CODEX_MODEL=<replacement>`; a missing or malformed cache, an unknown model or no upgrade print
 nothing. The advice changes neither the report nor the exit code, and `--notify` never gives it.
 
-**The factory pill.** The board's top bar has one pill for the factory (`web/health.ts`): a dot,
-red when any check is `down`, else yellow when any is `recovering` or `warning`, else green (`off`
-is green); grey before the first result. Beside the dot its words: "N down" (the checks that are
-`down`), else "recovering", else "warning", else none; then "R/L running" (below). Its title and accessible label say it in full
-("Factory health: down: MCP endpoint · 2/3 running"). A click opens a popover under it: "N of M
-checks down · checked 12 s ago" (the time since the page last received the checks), the failing
-checks (`down`, `recovering` and `warning`) first, each with label, detail and "since 10:43" (the date too
-before today), then the passing ones one line each (dot, label, detail), read again from `GET
-api/health` (the last result as JSON); with the run queue the popover also holds the run limit and
-the reset rule (section The board). A second click, Escape or a click outside closes it. The live
-stream sends a `health` event with the list as its first event on connect and again whenever a
-status changes. When the stream itself is lost for more than 30 s (or the page's first read fails),
-the pill turns red with "sf serve does not answer", until the stream answers again.
+**The health dot.** The top bar has one dot for the factory's health (`web/health.ts`): grey with
+"Checking…" beside it until the first check has run; then green only when every enabled check
+passes (`off`, not configured, is not enabled), and red when any is `down`, `recovering` or
+`warning`. Its title and accessible label say it in full ("Factory health: down: MCP endpoint",
+"Factory health: every check passes"). A click opens the health details under it: "Checking…"
+before the first check, then "N of M checks down · checked 12 s ago" (the time since the page last
+received the checks), the failing checks (`down`, `recovering` and `warning`) first, each with
+label, detail and "since 10:43" (the date too before today), then the passing ones one line each
+(dot, label, detail), read again from `GET api/health` (the last result as JSON). A second click,
+Escape or a click outside closes them. The live stream sends a `health` event with the list as its
+first event on connect and again whenever a status changes. When the stream itself is lost for
+more than 30 s (or the page's first read fails) once checks have arrived, the dot turns red with
+"sf serve does not answer", until the stream answers again.
 
 **Notification** (SF-183). A check that is `down` in `sf serve` 3 minutes or more after it left `ok`
 or `off`, without a break (`recovering` is no break; `NOTIFY_AFTER_MS`, the monitor's
@@ -4960,7 +4981,7 @@ last started a queued ticket, written with the entry's removal before each start
   parked on a usage limit holds its slot, SF-072) (`RUNNING_STATES` in `src/jobs.ts`), whoever
   started the job. A paused job and the jobs that wait for the user
   (`needs_human`, `ready_for_human_review`, `handed_over`) do not count.
-- **The limit gates only the queue's own starts.** A start by hand (the board's Start, `sf start`),
+- **The limit gates only the queue's own starts.** A start by hand (the board's Start now…, `sf start`),
   a restart, a resume, an Ask for changes and a take back always go; their jobs count when the
   queue decides whether a slot is free. The user's answer to a job that waits (`sf say`, a Fix,
   `sf settle`, `sf accept`) is not a start either and may take the count above the limit for a
@@ -5030,8 +5051,8 @@ last started a queued ticket, written with the entry's removal before each start
   planned ticket page's Save also take around their write: such a write lands before that look
   (which then sees the new version) or after the job's claim (which refuses it, `job_active`), so
   the version started is the one found ready. A file changed outside the factory (an editor) is not
-  covered by the lock. **Start anyway** on the card (`POST
-  api/queue/force`) or `sf queue force <ws> <ticket>` sets `force: true` on the entry: it survives a
+  covered by the lock. `sf queue force <ws> <ticket>` (or `POST api/queue/force`; the board has no
+  button for it) sets `force: true` on the entry: it survives a
   restart, holds for any version of the Task file and ends when the entry leaves the queue;
   `not_queued` when the ticket is not queued. Start by hand is never held by it.
 - **Changes**: `sf queue add <ws> <ticket> [--at N]` (refused: `task_not_found`, `task_draft` for a
@@ -5044,7 +5065,7 @@ last started a queued ticket, written with the entry's removal before each start
   hold, the limit hold and the rule, the next ticket to start, the entries with what each waits for
   and why its plan holds it (or "forced (Start anyway)") or when it is tried again ("start failed
   (fetch_failed); next try HH:MM"), and the starts that failed. They go to `sf serve` over its socket, as `sf start` does. The board
-  posts the same changes (`api/queue/*`, section Dashboard) and the Context owner has `queue_list`
+  posts the same changes, all but the force (`api/queue/*`, section Dashboard) and the Context owner has `queue_list`
   and `queue_add` (below); neither removes nor moves.
 - **Queued by itself** (SF-234): in a workspace with `"auto_queue": true` (section Workspace
   registry), a ticket joins the queue by itself (`RunQueue.addByItself`) when a Task check of it
@@ -5172,104 +5193,181 @@ steps:
 
 **The board (SF-046, v3 since SF-077).** The page is the board of the dashboard v3 design
 (`docs/design/dashboard-v3/`, ported from its prototype: the same CSS, light and dark by the system,
-the same markup and keys). The top bar (`web/header.ts`, SF-160) is one 48 px row from 1100 px:
-the favicon and "Software Factory"; "N waits for you" as a button (hidden at 0; N counts every
-workspace, with "(hidden)" while the workspace filter hides some of them; a click lifts that filter
-and scrolls Your turn into view, or Needs you on the home; the page title is `(N) Software Factory`
-while the board shows N there); the page tabs *Home* (the home, section Home, SF-226), *Board*
-(the tab of the main view shown is current), *Digest*, *Stats*, *Archived (n)* and *Workspaces*; the
-workspace filter, a select of *All workspaces (n)* and each workspace's full name with its count of
-jobs (one workspace keeps its cards and counts); the factory pill (section Health checks: the
-health dot, its words and "R/L running", R the queue's running count and L its limit, or "R
-running", the running jobs of every workspace, without the run queue); *Point* (point mode on or
-off, as Shift+P on any page; pressed while it is on; section Pins, SF-211); and *New ticket*. Below
-1100 px the tabs go and a second row holds a page select and the workspace select, half the width
-each; below 420 px the name keeps its icon only, and nothing scrolls sideways. The pill's popover
-holds, with the run queue (SF-071, section Run queue): "Run up to [− N +] jobs at once" (the
-stepper posts `api/queue/limit`, off at 1 and 20 and while a change is out) and the queue's status,
-"2 running · 1 slot free · next: SF-069" ("nothing ready" when no entry can start) or, held, "Queue
-held: <reason> · 2 running" in the warning colour; while a job is parked on a usage limit (SF-072)
-"Queue held: usage limit, resets at 03:00 · 2 running" (once every reset passed under `wait`:
-"Queue held: usage limit reset, resume the parked jobs"); then the rule "When the usage limit
-resets" with the queue's rule checked (*Resume parked jobs, then go on with the queue*, *Resume
-parked jobs only*, *Wait for me*); a choice posts `api/queue/rule` at once. Five columns, each heading with its count: **Queue** (the Task files of
-every usable workspace whose ticket has no job, or whose last job is `failed` or `aborted`: first
-the queued ones in the queue's order, each with its position, or "The queue is empty: add a ticket
-below.", then a "Not queued" divider and the other planned tickets; the heading counts the queued
-ones), **Implementing** (`starting`, `working`, `waiting_limit`), **Reviewing** (`awaiting_review`, that is the
-Claude review or the Codex gate, and `preparing_mr`), **Your turn** (`needs_human`,
-`ready_for_human_review`, `handed_over`, `paused`) and **Done** (`pushed`, and `aborted` or `failed` when the
-ticket has no Queue card; the most recent first; the last eight, then *Show all N*, which shows the
-rest in place and becomes *Show the last 8*). A ticket shows in one column only (SF-057): a pushed
-one only under Done, a failed or aborted one only in the Queue, one with an active job only in that
-job's column. An empty column says so.
+the same markup and keys), with four columns and one next step on each card (`web/DESIGN.md`). The
+top bar (`web/header.ts`, SF-160) is one 48 px row from 1100 px: the favicon and "Software
+Factory"; *Home* (the home, section Home, SF-226) with the count of what needs the user, hidden at
+0: the jobs in `needs_human`, `ready_for_human_review` or `handed_over` (not one the factory lands by
+itself) and the plans whose planner waits for an answer, of every workspace whatever the filter (the
+page title is `(N) Software Factory` while N is not 0); *Board* (the tab of the main view shown is
+current); *Settings*, which opens the Workspaces drawer, whose panel links the Workflow and Skills
+pages; *More*, a menu of *Goals*, *Stats*, *Digest* and, while the worklog is on, *Worklog*, each
+with a line on what it shows (Arrow Down and Up move in it; Escape or a click outside closes it);
+the health dot (section Health checks); the workspace filter, a select of *All workspaces (n)* and
+each workspace's full name with its count of jobs (one workspace keeps its cards and counts); and
+*New ticket*. Below 1100 px the tabs go and a second row holds a page select with the seven
+destinations (Home, Board, Settings, Goals, Stats, Digest and, while the worklog is on, Worklog) and
+the workspace select, half the width each; below 420 px the name keeps its icon only, and nothing
+scrolls sideways. The Merge requests page has no tab: its hash `#merge-requests` opens it (section
+Merge requests). Shift+P on any page turns point mode on or off (section Pins, SF-211).
+
+Above the columns a **search** ("Search keys and titles"; `/` outside a text field puts the focus
+in it, Escape there clears it) keeps the cards whose key (`<ws>/<ticket>` or the ticket alone) or
+title holds its text, in any case, within the workspace filter. The URL keeps both,
+`#board?ws=<name>&q=<text>` (each left out when empty; typing replaces the history entry), so a
+reload, Back and Forward show the same board. Four columns, each heading with its count; an empty
+column shrinks to its name and 0:
+
+- **Waiting**: the planned tickets, the Task files of every usable workspace whose ticket has no
+  job or whose last job is `failed` or `aborted`. First the run queue's tickets in their global
+  order, in two groups: **Next** (everything they land after is merged) and **After other Tasks
+  land** (the first eight, then *Show N more*, which becomes *Show fewer*); then, folded behind
+  their heading and count, **Not in the queue** and **Drafts** (the skeletons). The heading counts
+  them all. At its right, with the run queue (SF-071, section Run queue), "N of M running" ("·
+  held", or "· held by a usage limit") opens the queue's controls under it: "Run up to [− N +] jobs
+  at once" (the stepper posts `api/queue/limit`, off at 1 and 20 and while a change is out);
+  *Hold the queue* or *Release the queue*, as the queue's `held` says, posted once with `{}` to
+  `api/queue/hold` or `api/queue/release` without a question (Release ends the hold by hand only);
+  the queue's status, "2 slots free · next: SF-069" ("nothing ready" when no entry can start) or,
+  held, "Held by you: <reason>" in the warning colour; while a job is parked on a usage limit
+  (SF-072), on a line of its own, "Held by a usage limit until 03:00 (1 job parked)" (once every
+  reset passed under `wait`: "The usage limit reset: Resume the parked jobs"); then the rule "When
+  the usage limit resets" with the queue's rule checked (*Resume parked jobs, then go on with the
+  queue*, *Resume parked jobs only*, *Wait for me*); a choice posts `api/queue/rule` at once.
+- **Working**: the jobs the factory works on, each with its step: *Starting* (`starting`),
+  *Implementing* (`working`), *Reviewing* (`awaiting_review`, the Claude review or the Codex gate),
+  *Preparing merge request* (`preparing_mr`), *Waiting for limits* (`waiting_limit`) and
+  *Landing* (a job whose run and revision the factory's automatic landing owns, `landing` of
+  `api/jobs`, whatever its state); then, folded,
+  **Paused**.
+- **Needs you**: the stops (`needs_human`), the branches ready for review
+  (`ready_for_human_review`), the branches in the user's checkout (`handed_over`) and the plans
+  whose planner session waits for the user's answer (the tickets row's `planner_waiting_since`; the
+  plan moves here from Waiting), the oldest wait first; then, folded, **Stopped, waiting for restart
+  or archive** (`failed` and `aborted` jobs) and **Pushed, waiting for merge** (`pushed` and not
+  merged). Its count is Home's: the three waiting job states and the waiting plans of every
+  workspace, whatever the filter or the search.
+- **Landed today**: the pushed jobs whose current run is merged (`merged` of `api/jobs`) and the
+  landings of the jobs payload (the last 72 hours) whose merge time is today by the browser's clock,
+  one per ticket, the newest first, each with its key, workspace, title and merge time ("undated"
+  without one); a run the factory is still landing says "Landing: the factory finishes its automatic
+  landing". At the right end of its heading **Zen** (below) spells every workspace's count of today.
+  With a search, under them **Earlier landings** (the older landings of the payload and of `GET
+  api/landings`) and, folded, **From the archive** (the archived Task files that match), each
+  ticket once; "Searching the older landings and the archive…" until the answer comes, and an
+  answer for an older search is dropped. A landed row opens the job's Stream when the board has
+  that run, else the archived Task in the drawer when the archive has the ticket (with Restore and
+  Delete…), else nothing.
+
+A ticket shows in one place only: a queued ticket whose last job failed or aborted only in Waiting
+(its queued row stands for the job), a plan whose planner waits only under Needs you, one with an
+active job only in that job's column. While a job runs and the page is visible the board reads
+`api/jobs` again every 15 s, so the steps and the costs move; while the board is shown and nothing
+runs, every 60 s, so Landed today follows the landings; nothing else is polled. At the browser's
+local midnight it is drawn again, and Landed today starts the new day empty.
+
+**Zen** (`web/zen.ts`) is a small screen drawn after Zen's, the ship's computer of *Blake's 7*: a
+regular octagon of dark brown (a 30 × 30 px square, its corners cut at 29.29% and 70.71%, the same
+in both themes) with ten amber lamps behind it, each with slightly rounded corners and a very thin
+dark outline: the bar in the middle, thicker than the small lamps, and nine small lamps, mostly
+square and of slightly different sizes, four down the right, two above the bar with a gap, three
+below it staggered (positions in `static/app.css`). The bar stays at rest, a faint amber. The nine
+small lamps spell in binary how many Tasks landed today in every workspace, counted before the
+search and the workspace filter (all nine lit from 511 up). They change together when the board is
+drawn again, with no transition, animation or timer; a click does nothing. For a screen reader it
+is an image (`role="img"`) whose label, also its title, is "Zen: N landed today", N the count itself.
+
+<img src="../docs/guide/img/zen-rest.svg" alt="Zen, nothing landed today" width="120"> <img src="../docs/guide/img/zen-speaking-6.svg" alt="Zen, the lamps spelling 6" width="120">
+
+Nothing landed today; six landed today. Read the lamps like a page, left to right and top to bottom:
+the two above the bar, the four down the right, then below the bar the two upper ones (left, right)
+and last the lower one between them; the first is the largest bit (256), the last is 1. Lamps
+000000110 = 4 + 2 = 6; 000001001 = 8 + 1 = 9.
 
 Each **card** has a 4 px stripe on its left in its workspace's colour (SF-084) and a first line
 with the ticket key (never wrapped), the workspace chip (SF-280: a pill in the workspace's colour
 with its label, else its whole name, never shortened; it moves to the next row when the first line
-is full; its title, and a tap on a phone, give the name: the colour is never the only sign),
-the stop code as a tag on a `needs_human` job, and the money at the right: the estimated cost
-of its iterations and Claude reviews ("$1.23", not a charge) and the time since the job was
-created, "so far" while it runs (`$1.23 so far · 14 min`; only the time while there is no cost
-yet), or the time it took (`$1.23 · 1 h 4 min`); then the title of its Task file (the branch
-without one). A card never grows wider than its column: long text wraps or is cut with an ellipsis
-and its full text as the title. A **running** card (`starting`,
-`working`, `awaiting_review`, `preparing_mr`) says who acts now and what: "Now: Implementer" with
-its last tool call (`Read factory/src/jobs.ts`) or the first line of its last text, "Now: Claude
-review" or, once the Claude verdict of the joint round is stored, "Now: Codex gate" reviewing
-iteration N, "Now: MR writer" writing the MR text, and the
-iteration with the Implementer's tool calls. While a card runs and the page is visible, the page
-reads `api/jobs` again every 15 s so this line and the time move; nothing else is polled, and the
-board is drawn again every minute for the other cards' times. A **Your turn** card carries the one
-primary button of the board: on `needs_human` the reason in plain words and the button of the stop
-table below (it opens the job's page at the stop, *Retry review* and *Retry* are sent at once, *Push again*
-opens the Approve confirmation), with *Create merge request…* beside it when the branch is
-prepared; on `ready_for_human_review` "Ready to push: reviews clean, MR text written" with *Review
-the MR and push* (the job's page with the Approve confirmation open) and *Create merge request…*,
-and the reason when the automatic hand-over was refused (SF-073); on `handed_over` "In your
-checkout on <branch>" with the same buttons; on `paused` "Paused by you" with *Resume* (sent at once; SF-067: "Task file changed since the job
-started" when it did). A job parked on a usage limit (SF-072, under Implementing) says "Waiting for
-limits · resets at 03:00" and "Iteration N · parked, holds its slot"; once its reset passed under
-`wait`, "Limit reset: resume?" with *Resume* (sent at once). The job's last outcome shows under them. A **Done** card says "Pushed · 2
-iterations · 14:05" (Aborted, Failed); a pushed one keeps its merge request (`#N state` with the
-link), *Create merge request…* or *Merge…*; every Done card, whatever its state, has **Archive**
-(SF-192), which opens the job's page with its confirmation (section Jobs, `sf reset` and Archive: the job
-leaves the board, its active Task file goes to the archive, the branch stays). SF-069's line about a
-turn that went on by itself after the turn limit stays on the card. The iteration is numbered from
-1 and is the same on the card and on the job's page: the one under way while the Implementer works
-on it (`starting`, `working`, paused in its turn, stopped by its session), else the last one
-published.
+is full; its title, and a tap on a phone, give the name: the colour is never the only sign) and
+what each kind adds at the right; then the title of its Task file (the branch without one). A card never grows wider than its
+column: long text wraps or is cut with an ellipsis and its full text as the title. A job card opens
+the job's page on its Stream (a click, or Enter while it has the focus) and holds at most one
+button: the job's other actions are on its page. The board is drawn again every minute, unless the
+focus is on it, so the times move.
 
-A **Queue card** shows the ticket key, the workspace chip, the mark of its last job (`last job
-failed`, a button that opens that job's page), the Task check's chip at the right (`checking…`,
-`check: ready`, `not ready: 1 blocker, 2 major`, `check failed`, each with ` · stale` when the Task
-file changed since, `not checked`, or `draft` for a skeleton; a click opens the planned ticket with
-the check's findings; on a card too narrow for it, it moves to its own line under the title) and
-the title, "Start failed: <message>" when the queue's start of it failed (SF-071), the reason
-when the queue skips the queued ticket for its plan (SF-086: plan not ready, plan check failed, plan
-being checked, plan not checked; section Run queue), then **Start** (an outline button, as every Queue button: the only solid ones on the
-board are Your turn's) or "waiting for the plan" for a skeleton, **Add to queue** or **Remove from
-queue** (SF-071; not on a skeleton), **Start anyway** on a queued card its plan holds (SF-086:
-`api/queue/force`), **Task**, and **⋯**, a menu with
-**Check** (section Task check), Archive and Delete… (Escape or a click elsewhere closes it). A
-click on the card (or on **Task**, or on the check's chip) opens the planned ticket's page (below).
-A queued card is dragged to its new place (a drop on another queued card puts it before that one)
-or moved one place with Alt+Up and Alt+Down while focused (the hint "⠿ drag · Alt+↑↓"); each posts
-`api/queue/move` and the board shows the queue as the server sends it back.
+- A **Working** card has at the right of its first line the estimated cost of the job's iterations
+  and Claude reviews, only when it is positive ("$1.23 so far" while it runs; not a charge); under
+  the title a thin progress bar (the steps done of the job's checklist, none without steps), the
+  step in bold and, while it runs, "ready around 14:20–14:45" (`progress` of `api/jobs`); then who
+  acts now and what: "Implementer" with its last tool call (`Read factory/src/jobs.ts`) or the first
+  line of its last text, "Claude review" or, once the Claude verdict of the joint round is stored,
+  "Codex gate" reviewing iteration N, "MR writer" writing the MR text. A job parked on a usage limit
+  (SF-072) says "The Claude usage limit resets at 03:00; the job holds its slot.", on an expired
+  Claude login "The Claude login expired; the factory retries at 03:00.", and once its reset passed
+  under `wait` "The usage limit reset. Open the job to resume." (or "The Claude login retry is due.
+  Open the job to resume."). A job being landed says "The factory pushes, merges and archives it by
+  itself." A **Paused** card says "Paused by you during iteration N" (and "Task file changed since
+  the job started" when it did, SF-067) with *Resume*, sent at once (off, with the reason as its
+  title, while it is unavailable).
+- A **Needs you** card has the user's ring dot before the key, the stop code as a tag on a
+  `needs_human` job and at the right how long it waits ("waiting 14 min", "Waiting since <time>" as
+  its title); under the title what it waits for, in the colour of its kind, and its one primary
+  button: on a decision stop the stop's reason ("The Implementer waits for your answer." for
+  `implementer_question`) and *Open the decision*, which opens the job's page at the stop block when
+  the stop has findings or suggestions to decide, else at the message box; on an error stop its
+  reason in red and *Restart or archive*, at the message box; on `ready_for_human_review` "Reviews
+  are clean and the MR text is written." and *Review* (the job's Merge request screen); on
+  `handed_over` "In your checkout. Review it there and push when you are ready." and *Open the
+  hand-over* (the job's page at the hand-over panel); for a plan whose planner waits, "The planner
+  waits for your answer" and *Open the plan* (the planned ticket's page). The notices that apply go
+  under it: why the automatic hand-over was refused (SF-073), "Task file changed since the job
+  started", SF-069's line about a turn that went on by itself after the turn limit, "The planner
+  suggests changes: <note>" (clamped to three lines, the whole note as its title) and the last
+  review's "Review: N comments" (section Jobs, The last review).
+- A **Stopped** card says "Failed: <message>" or "Aborted by you. The branch stays." in red, with
+  *Restart or archive* (an outline button) at the job page's message box, where Restart… and
+  Archive are (section Jobs, `sf reset` and Archive: the job leaves the board, its active Task file
+  goes to the archive, the branch stays). A **Pushed** card says "Pushed and waiting for merge", its
+  merge request (`#N state` with the link), "N review comments not sent" while the last review has
+  comments neither sent nor dismissed (`pending_review_comments`), and *Discuss the result* while
+  the planner can discuss it: the ChatGPT link *Discuss the result ↗*, for a ticket Claude Code
+  plans the job's page at the planner block, else *Copy the message for the planner*.
+
+The job's last outcome shows under its card. The iteration is numbered from 1 and is the same on
+the card and on the job's page: the one under way while the Implementer works on it (`starting`,
+`working`, paused in its turn, stopped by its session), else the last one published.
+
+A **Waiting row** shows, for a queued ticket, its position in the global queue, then the ticket
+key, the workspace chip, the Task check's note at the right (`checking…`, `check: ready`, `not
+ready: 1 blocker, 2 major`, `check failed`, each with ` · stale` when the Task file changed since,
+`check not needed` with the reason as its title, `not checked`, or `draft` for a skeleton), the
+title and what it lands after, short: **Waits for** with the first two tickets as chips, then "+ N
+more"; on a queued row "Start failed: <message>" when the queue's start of it failed (SF-071), the
+next try of a start that could not fetch, and the reason when the queue skips it for its plan
+(SF-086: plan not ready, plan check failed, plan being checked, plan not checked; section Run
+queue). A click on a queued row (or Enter while it has the focus) expands it: Waits for and Needed
+by in full, the chain lines (below), and *Open the plan*, *Start now…* and *Remove from queue…*,
+each an outline button. A row not in the queue opens the planned ticket's page on a click and shows
+*Open the plan* and, with the run queue, *Add to queue* (posted at once); a draft *Open the plan*
+only. A queued row is dragged to its new place
+(a drop on another queued row puts it before that one) or moved with Alt+Up and Alt+Down while
+focused, to the global position of the queued row shown above or below it (the filter and the
+search may hide the ones between); each posts `api/queue/move` and the board shows the queue as the
+server sends it back. *Remove from queue…* asks first, naming the Task and its workspace, and posts
+`api/queue/remove` once with the workspace and the ticket; Cancel, which has the focus, sends
+nothing.
 
 **Dependencies** (SF-084). A Task file's `lands_after: [<ticket>, <workspace>/<ticket>]` names
-the tickets it waits for. While one of them is not merged, the Queue card has a line **Waits for**
-with a chip per ticket: its key and its state, ✓ merged (the success colour), ⧗ pushed, running or
-planned (the warning colour), ✗ missing (the error colour), the state in words as the chip's
-title; Start's title then says "Waits for <keys>" (Start by hand still starts it; the run queue
-starts it only once all are merged). A
-card whose dependencies are all merged shows nothing more. The card of a ticket others wait for
-(in any column) has **Needed by** with their keys. Hovering or focusing a card outlines its
-dependencies and dependents in the accent colour and dims the other cards; leaving the card, or
-Escape, clears it. A chip's click scrolls to that card and focuses it (lifting a workspace filter
-or Done's limit that hides it; a ticket without a card says so in the toast). A cycle (A waits for
-B, B for A, at any length) shows on each of its cards as "Dependency cycle: A → B → A" in the error
-colour. The job page header shows the workspace chip, Waits for and Needed by the same way. The
+the tickets it waits for. The Waiting row has a line **Waits for** with a chip per ticket (the first
+two, then "+ N more"; on an expanded queued row all of them, while one is not merged): its key and its state, ✓ merged
+(the success colour), ⧗ pushed, running or planned (the warning colour), ✗ missing (the error
+colour), the state in words as the chip's title. A queued ticket with one not merged is in After
+other Tasks land (the run queue starts it only once all are merged; Start now… still starts it).
+An expanded queued row of a ticket others wait for has **Needed by** with their keys, and a cycle
+(A waits for B, B for A, at any length) as "Dependency cycle: A → B → A" in the error colour.
+Hovering or focusing a card outlines its dependencies and dependents in the accent colour and dims
+the other cards; leaving the card, or Escape, clears it. A chip's click scrolls to that card and
+focuses it (lifting a workspace filter or a search that hides it and opening the folded group that
+holds it; a ticket without a card says so in the toast). The job page header shows the workspace
+chip, Waits for, Needed by and a cycle the same way. The
 state is the server's, one rule, worked out when the tickets payload is built: **merged** when the
 ticket's last job (live or archived) is `pushed` and its merge request is recorded `merged`, or,
 only when no merge request state is recorded, its branch tip (origin's branch, else the prepared
@@ -5282,9 +5380,9 @@ job not merged, a pushed one included) and no live job; **missing** otherwise. `
 event) gives each ticket `lands_after: [{workspace, ticket, state}]` and, for the tickets with a
 live job, `job_lands_after: [{workspace, ticket, lands_after}]`.
 
-**Chains of parts** (SF-263). The card of each part of a chain (the Task files with the same
-`part_of` and a `slice`, the tickets payload's `chains`) and the card of its main ticket get one
-line: `<main>: <k>/<M> merged, <ordinal> <phrase>` for the first number with no merged part
+**Chains of parts** (SF-263). The expanded queued row of each part of a chain (the Task files with
+the same `part_of` and a `slice`, the tickets payload's `chains`) and of its main ticket get one
+line per chain: `<main>: <k>/<M> merged, <ordinal> <phrase>` for the first number with no merged part
 (`ready to submit`, `to be moved onto <base>`, `submitted`, `in progress`, `waits for you`,
 `planned`, or `not written yet` when no Task file has that number), or `<main>: <M>/<M> merged`.
 For example `APP-12: 2/4 merged, 3rd ready to submit`.
@@ -5293,23 +5391,29 @@ For example `APP-12: 2/4 merged, 3rd ready to submit`.
 olive, orange, red, purple and grey (`--ws-<name>` in `static/app.css`, a light and a dark value,
 each at least 4:1 against the page's backgrounds): its `color` in `workspaces.json`, else the
 entry at (the sum of the UTF-16 code units of its name) mod 8. `api/workspaces` gives each
-workspace's `color`; the page only reads it. Start asks first,
-naming the workspace, the ticket and the base branch (and the Task check's note: not checked,
-stale, check failed or not ready: N blocker, M major), then sends `POST
-api/tickets/<ws>/<ticket>/start` once: `Execution.start`, the same call as `sf start`, with its
-refusals (`task_draft`, `job_exists`, `branch_exists`, `checkout_dirty`, ...; never the run limit) shown
-as they come; the job's card appears under Implementing from the stream. An answer that does not
-settle the outcome (no answer, a body cut after the headers, a 2xx without a result, a 5xx without
-a factory code) is an unknown outcome: nothing is re-sent, and Start stays off for that ticket
-until `api/jobs` is read again (at once; when that read fails, until the stream's next `jobs`
-event), with a message saying to check the board before starting again. The board follows the
-stream's `jobs`, `tickets` and `workspaces` events: a card moves column when its job changes state.
-Below 768 px (a phone) the columns are one list with Your turn first, then Implementing, Reviewing,
-Queue and Done; from 768 to 1023 px they sit in two columns (section Phone and tablet).
+workspace's `color`; the page only reads it.
+
+**Start now…** asks first, naming the Task (its title and file), the workspace and the base branch,
+with the Task check's note (not checked, stale, check failed or not ready: N blocker, M major), the
+tickets it lands after that are not merged yet ("a start by hand does not wait for them") and, for
+a queued ticket, how many tickets ahead of it in the global queue it passes; Cancel has the focus
+and sends nothing. Confirmed, it sends `POST api/tickets/<ws>/<ticket>/start` once with `{}`:
+`Execution.start`, the same call as `sf start`, with its refusals (`task_draft`, `job_exists`,
+`branch_exists`, `checkout_dirty`, ...; never the run limit) shown as they come; the job's card
+appears under Working from the stream. An answer that does not settle the outcome (no answer, a
+body cut after the headers, a 2xx without a result, a 5xx without a factory code) is an unknown
+outcome: nothing is re-sent, and Start now… stays off for that ticket until `api/jobs` is read
+again (at once; when that read fails, until the stream's next `jobs` event), with a message saying
+to check the board before starting again. The board follows the stream's `jobs`, `tickets` and
+`workspaces` events: a card moves column when its job changes state. Below 768 px (a phone) the
+search sits above one list, Needs you first, then Working, Waiting and Landed today; from 768 to
+1023 px the columns sit two by two, Needs you and Working first (section Phone and tablet).
 
 **The stop table.** A stop is a **decision** (the factory needs the user's choice; nothing failed:
-never red, never "Stopped") or an **error** (its reason in red). The card shows the reason and the
-button; the job's page (SF-078) says the sentence in its header, its stop block and its composer.
+never red, never "Stopped") or an **error** (its reason in red). The board's Needs you card shows
+the reason with *Open the decision* or *Restart or archive*; the Home's card the sentence and the
+button of the table below; the job's page (SF-078) says the sentence in its header, its stop block
+and its composer.
 One table on the server decides each stop (SF-129, `STOPS` in `src/stops.ts`, section Jobs): its
 kind, the codes that share it, its group, its settlement and its actions; the page renders what
 the payloads send (`stop_code`, `stop_kind`, `stop_group`, `actions`, `availability`, the
@@ -5352,8 +5456,7 @@ words of each row, keyed by `stop_code`:
 | `mr_push_protected` | error | Push refused | Open the job |
 | any other code | error | Stopped | Open the job |
 
-N is the number of findings or suggestions the job waits on (`stop` of `api/jobs`); the card's
-second line says "N findings to decide", or "stopped at HH:MM" when there is none.
+N is the number of findings or suggestions the job waits on (`stop` of `api/jobs`).
 
 On the job's page each stop says in its block what it waits on, and its composer offers what moves
 it on, the first one primary (every action is the API route the page already had, with its
@@ -5400,7 +5503,8 @@ ones (those `sf settle` takes) at a stop whose row has a settlement (`escalated`
 `review_disputed`, `review_churn`).
 
 **Full pages.** One view shows at a time: a main view under the top bar, the home (`#home`,
-section Home) or the board (`#board`, also the empty hash), a job's page or a planned ticket's page; the
+section Home) or the board (the empty hash, or `#board?ws=<name>&q=<text>` with a filter or a
+search), a job's page or a planned ticket's page; the
 URL hash says which, and the browser's Back and Forward move between them: `#<workspace>/<ticket>`
 is the job's page on its Stream (today's job links keep working), `#<workspace>/<ticket>/changes`
 and `/mr` the same page on its Changes or Merge request screen, and `#<workspace>/<ticket>/ticket`
@@ -5408,13 +5512,14 @@ the planned ticket's page (SF-081, below). A hash for a job or
 ticket the board does not have shows the board. A click on a job card opens its page (below); the
 stream follows that job. A job that leaves the board (its ticket archived or deleted) goes back to
 the board. **Keys** on the board: `j` and `k` move between the cards, Enter opens the focused card
-(on the home the same between its cards; Escape there goes nowhere);
+(a queued row expands or folds), `/` puts the focus in the search (on the home `j`, `k` and Enter
+the same between its cards; Escape there goes nowhere);
 on a job's page `s`, `c` and `m` switch to the Stream, Changes and Merge request, and on the Stream
 `j` and `k` select an entry, `G` the last one and Enter opens or closes the selected one;
 Ctrl+Enter in the message box sends it; Escape closes an open confirmation, then goes back one
 level (Changes or Merge request to the job's Stream, the Stream or a planned ticket to the board)
-and the focus returns to the card that opened it. Alt+Up and Alt+Down move the focused queued card
-one place (SF-071). On every page Shift+P (not in a text field) turns point mode on or off, and
+and the focus returns to the card that opened it. Alt+Up and Alt+Down move the focused queued row
+to the place of the queued row shown above or below it (SF-071). On every page Shift+P (not in a text field) turns point mode on or off, and
 Escape leaves it before any other Escape action (section Pins, SF-211).
 
 **The planned ticket page** (SF-081). A planned ticket opens as a full page with everything about
@@ -5454,8 +5559,8 @@ itself), each card with a short help line:
 
 The check is read again (`GET api/tickets/<ws>/<ticket>/check`) on every tickets refresh of the
 stream that may concern the ticket (SF-140: one without `changed`, or one that names it), so a
-check that ends while the page is open shows at once. **Start now** asks with Start's
-confirmation of the Queue card (the check's note too) and adds the dependencies not merged yet
+check that ends while the page is open shows at once. **Start now** asks with the start's
+confirmation of the board's Start now… (the check's note too) and adds the dependencies not merged yet
 ("Waits for SF-071 (running), SF-072 (planned, not started): they are not merged yet."); it still
 starts once confirmed, and the page moves to the new job's Stream.
 
@@ -5496,9 +5601,10 @@ the top: an ok message goes after 6 s (not while the pointer is on
 it), an error stays until closed; × and Escape close it; a new message replaces the old one. The
 messages of a form in the drawer stay under the form.
 
-**The drawer.** The drawer on the right is left for **Workspaces**, **New ticket**, **Archived**
-and an archived ticket's Task (the whole width on a phone); ✕, a click beside it or Escape closes it.
-**Workspaces** lists the registry (name, path, live jobs, a
+**The drawer.** The drawer on the right is left for **Workspaces**, **New ticket** and an archived
+ticket's Task (the whole width on a phone); ✕, a click beside it or Escape closes it.
+**Workspaces** (the top bar's Settings, kicker *Settings*) starts with "Also in Settings:" and links
+to the Workflow and Skills pages (the drawer closes, the page opens), then lists the registry (name, path, live jobs, a
 problem such as a missing checkout) with Remove (off while the workspace has a live job; the
 registration only, nothing on disk changes), led by a *Vision ↗* link on the card of a workspace
 with a vision (section Vision; its page in a new tab), and an Add form: a name and the path of the local
@@ -5522,8 +5628,8 @@ conversation. The Context owner is kept next to them, in `<state dir>/requests/<
 (a Task file written without New ticket has none), and the ticket's row carries it as `owner`;
 deleting the ticket removes it with the words. Images pasted or dropped into the form are uploaded after the ticket is created
 (SF-064, section Ticket images). An existing Task file is never replaced from the page (`409 ticket_exists`). Once
-the ticket is created the dialog closes and the board scrolls to the new Queue card and highlights
-it (a click on it opens its page); a refusal keeps the dialog open with the error and the input.
+the ticket is created the dialog closes and the board scrolls to the new ticket's Waiting row and
+highlights it, opening the folded group that holds it; a refusal keeps the dialog open with the error and the input.
 Only **Create & plan**, beside *Create the ticket*, opens the ChatGPT tab: it creates the ticket
 the same way, opening the tab in the click itself (a browser blocks one opened later) without a
 way back to the dashboard; once the ticket and its images are there, it reads the ticket's page
@@ -5537,11 +5643,13 @@ open instead, as with Create. For a Claude Code owner there is no tab: once the 
 too), it starts the ticket's planner session (`POST api/tickets/<ws>/<ticket>/planner`, as Start
 the planner does, its outcome in the toast), and the ticket's page opens as above, showing it.
 In a workspace with `auto_planner`, *Create the ticket* with Claude Code does the same as *Create &
-plan*. Enter in the form is Create. **Archived** (with the count) lists the archived tickets
-with Task (the archived text), Restore and Delete…; Archive, Restore and Delete… are described
-under SF-027 (a finished job of the ticket leaves the board with them). The archived Task drawer
-shows the file (`GET api/tickets/<ws>/<ticket>/task?archived=1`) as text: one line per line,
-Markdown headings bold by a line rule, never HTML from the file. With no workspace, or no ticket
+plan*. Enter in the form is Create. An archived ticket is found with the board's search (From
+the archive, under Landed today) or opens from a landed row whose ticket the archive has. The
+archived Task drawer shows the file (`GET api/tickets/<ws>/<ticket>/task?archived=1`) as text: one
+line per line, Markdown headings bold by a line rule, never HTML from the file; above it
+**Restore** and **Delete…** (which asks first), off while a request for the ticket is out or a
+confirmation is open; the drawer closes once either is done. Archive, Restore and Delete… are
+described under SF-027 (a finished job of the ticket leaves the board with them). With no workspace, or no ticket
 and no job, a line above the board says where to begin.
 
 The ticket's **conversation** on its page, per Context owner. The card starts with the switch
@@ -5595,7 +5703,7 @@ session link exactly as the factory makes it, the trimmed text matching
 `^https://claude\.ai/code/[A-Za-z0-9_-]{1,128}$` as a whole (no port, credentials, other case,
 path, query or fragment); else `invalid_chat_link`, shown next to the field. It can be set while
 a job of the ticket is live. A stored link shows as *Open the planning chat ↗* (`target=_blank`,
-`rel=noopener`) here, on the job's card and on its page, and only when it starts with
+`rel=noopener`) here and on the job's page, and only when it starts with
 `https://chatgpt.com/` or matches that Claude pattern.
 Whether ChatGPT sends a prefilled message by itself is up to ChatGPT, so the page says to press
 Enter if it is not. Only the server's ChatGPT URL becomes a link. A change made with `sf workspace
@@ -5701,11 +5809,9 @@ a header, then the Stream with the composer pinned at the bottom.
   first waits for you, …" and *Copy the message for the planner* unless it was started on this
   result. Then *Open the planning chat ↗* with a stored link, and the field *Planning chat link*.
   On a ready job, Discuss and the field are in the ready panel's More ▾; the block keeps the
-  suggestion and *Open the planning chat ↗*. The job's board card shows, in a waiting state,
-  *Planner suggests changes* with the note clamped to three lines (the whole note in its title)
-  and *Review the suggestion*, which opens this page with the composer focused (no Send on the
-  card), and the same two links; for a ticket Claude Code plans, *Discuss the result* instead of
-  the Copy, which opens this page at the composer.
+  suggestion and *Open the planning chat ↗*. The job's board card shows, in a waiting state, "The
+  planner suggests changes: <note>" clamped to three lines (the whole note in its title; no Send on
+  the card); a pushed job's card offers *Discuss the result* (section Dashboard, the board).
 - **Changes** (SF-079): the file tree on the left and the diff of the selected file on the right,
   as IntelliJ shows them; see Changes below.
 - **Merge request** (SF-080): the branch, the base, the MR title and text, editable before the
@@ -5732,9 +5838,8 @@ error, so the user accepts them knowingly). The merge request (SF-048) has Creat
 (`sf mr create`; its confirmation shows the title, the host and the target branch, and from
 `ready_for_human_review` says the branch is pushed first), Merge (`sf mr merge`; its confirmation
 names the number and the target branch) and Refresh MR status (`sf mr status`) in the composer,
-with the merge request's link; the Your turn cards offer Create merge request… next to
-their primary button, the Done cards of pushed jobs Create merge request… or Merge… and the link
-(each opens the job's page with its confirmation). Without the
+with the merge request's link; the Home's cards offer Create merge request… next to their primary
+button (it opens the job's page with its confirmation). Without the
 token for the workspace's host the buttons stay off and the reason names the missing variable.
 Approve stays for users who open merge requests themselves. Each is one deliberate click;
 approve (and Push again), abort, restart, accept (and Skip), Simplify, Create merge request, Merge
@@ -5811,13 +5916,18 @@ naming the type, when a type of `web/types.d.ts` has neither.
   comments by kind, Send, Send chosen, Dismiss and Dismiss all), drawn again only when what it shows
   changed.
 - `stop-words.js`: the words of each stop for the cards and the job page (`STOPS`), and their helpers.
-- `header.js`: the top bar of the home and the board: what waits for you, the pages, the workspace
-  filter, the pill's running count, the run limit and the reset rule.
-- `board.js`: board, cards, workspaces and dependencies, queue, toast.
-- `coordinator.js`: the Coordinator card (section Coordinator card), read-only but for a click on Zen's screen, which asks for a status (`POST api/coordinator/request`).
+- `header.js`: the top bar of the home and the board: Home with what needs you, the pages, Settings,
+  the More menu, the workspace filter, and the run queue's controls in Waiting's heading (the run
+  limit, Hold or Release, the reset rule).
+- `zen.js`: Zen's lamps in Landed today's heading, which spell the count of today's landings; it
+  reads nothing, board.js passes the count.
+- `board.js`: the board's columns and groups, the search and the landings, workspaces and
+  dependencies, the Waiting rows and the queue's moves, the Home's cards, the toast.
+- `board-cards.js`: the board's job cards and plan cards (Working, Needs you, Stopped, Pushed) and
+  Start now…'s words.
+- `coordinator.js`: the Coordinator card on the Home (section Coordinator card), read-only.
 - `routing.js`: the view shown, routing, the delegated click, input, change and key handlers.
-- `home.js`: the two main views (`showMain`, `back`) and the home (section Home): Needs you and the
-  Coordinator card's place.
+- `home.js`: the two main views (`showMain`, `back`) and the home (section Home): Needs you.
 - `ticket-page.js`: Markdown preview, the planned ticket page, a ticket's images.
 - `planner.js`: the planned ticket page's planner session: its lines in the Planning conversation
   card and its link in the header, Start the planner, End, and its read every 10 s while it runs.
@@ -5827,10 +5937,11 @@ naming the type, when a type of `web/types.d.ts` has neither.
 - `review-page.js`: the Merge requests page (a job from review comments) and `leavePages`.
 - `digest-brief.js`: the Digest page's Brief tab with Copy for the stand-up, its two languages (the
   headings, the switch, the model's `{text, en}`) and the schedule line with its Edit.
-- `setup.js`: the drawer and the setup (workspaces, new ticket, archived, ticket actions).
+- `setup.js`: the drawer and the setup (workspaces, new ticket, the archived Task with Restore and
+  Delete…, ticket actions and their confirmations).
 - `skills.js`: the Skills page (each agent role's skills, switched by a click).
-- `health.js`: the factory pill's health dot and words and its popover with the checks.
-- `pins.js`: point mode (section Pins): the Point button and Shift+P, the stopped clicks, the
+- `health.js`: the top bar's health dot and its details with the checks.
+- `pins.js`: point mode (section Pins): Shift+P, the stopped clicks, the
   outline, the note field, the markers and the pins panel with its line offering the Point
   bookmarklet on the local listener; `pinKey` goes first in `onKey`.
 - `main.js`: the stream, the job selected, the page's start and loading; it loads last.
@@ -5842,8 +5953,9 @@ POST (anything else `405` with `Allow: GET, POST`):
 
 | Path | Answer |
 |---|---|
-| `api/jobs` | `{jobs: [...]}`: workspace, ticket, branch, base, state, iteration, mr_attempts, fixes, gate_fixes, gate_tokens, updated_at, created_at, error, and for the board (SF-046) `title` (of the Task file, or `null`), `cost_usd` (the estimate of the iterations and their Claude reviews, or `null`), `review` and `gate` (the last iteration's verdicts: `clean`, `fix`, `failed` or `null`) and `review_ended_at` (the end of that clean or fix Claude review, or `null`); `mr` (the merge request on the Git host or `null`) and `mr_host` (`{host, reason}`: `github`, `gitlab` or `null`, and why the merge request actions are off or `null`); for the v3 card (SF-077) `now` (`{who, what, ts}` of a running job: the Implementer's last tool call or the first line of its last text, read from at most the last 256 KB of `events.jsonl`; the Claude review or the Codex gate reviewing iteration N; the MR writer; else `null`), `tool_calls` (the Implementer's tool calls in the job, counted incrementally: only the bytes added since the last count are read) and `stop` (for `needs_human`, `{items, saves_lines}`: the suggestions of the last simplification pass and the lines they save, the ledger entries to settle (`escalated`, `review_disputed`), the open ones (`review_churn`) or the last gate's items (`gate_rounds`, `gate_budget`), none for other codes; `null` otherwise); `progress` (`src/progress.ts`; the job detail's `job` has it too): for a running job (`starting`, `working`, `awaiting_review`, `preparing_mr`) `{steps, phase, fix_round, ready_from, ready_to}`, else `null` (`waiting_limit` and `paused` too). `steps` (`[{text, done}]`) are the checklist lines of the worktree's `.software-factory/<ticket>.steps.md`, read when the payload is built (none for a missing file, a link or a file without checklist lines; any number, each cut to 200 characters); `phase` is `code` (`starting`, `working`), `claude` (`awaiting_review` while the Claude review runs on the job and the iteration's `review.json` has no verdict yet), `codex` (else in `awaiting_review`) or `mr_text` (`preparing_mr`); `fix_round` is the job's `fixes`. The estimate reads the history of the finished jobs (pushed, aborted, failed, ready for review or handed over; current and archived) of the workspace, or of every workspace while it has fewer than 10, read again at most once an hour: per iteration the working turn (`meta.json` `ended_at − started_at`), the Claude review (`review.json` with a verdict) and the gate (`gate.json`), and the MR text (from the state change into `preparing_mr` to the next one in `events.jsonl`), each over the iterations that have it. Remaining from = (the steps left / the steps, 1 without steps, 0 outside `code`) × the working turn's p25 + the medians of the reviews still ahead (Claude's only on a job with it and until its verdict, the gate's until its verdict) + the MR text's median; to = the same with the p75, plus, while `fix_round` is 0, one fix round (the working turn's median and the medians of the job's reviews). `ready_from` and `ready_to` are now plus those (ISO strings). While the history has no working turn yet (a new installation), the estimate starts from the factory's own history when it was planned (`BASE_DURATIONS`: a working turn's p25, median and p75 10, 19 and 32 min, each review 2 min, the MR text 1 min); SF-129 (`src/stops.ts`): `stop_code`, `stop_kind` and `stop_group` (the canonical row of a `needs_human` job's stop, `null` otherwise), `actions` (`[{action, label, primary, danger}]`: the actions the job's page shows, in order) and `availability` (every action's `''` or why it is off; Accept from the real review); SF-309-3: `last_review: {comments} | null` (the count of the last review's comments the job's detail shows, `null` without its `last_review`) |
+| `api/jobs` | `{jobs: [...], landings: [...]}`: workspace, ticket, branch, base, state, iteration, mr_attempts, fixes, gate_fixes, gate_tokens, updated_at, created_at, error, and for the board (SF-046) `title` (of the Task file, or `null`), `cost_usd` (the estimate of the iterations and their Claude reviews, or `null`), `review` and `gate` (the last iteration's verdicts: `clean`, `fix`, `failed` or `null`) and `review_ended_at` (the end of that clean or fix Claude review, or `null`); `mr` (the merge request on the Git host or `null`) and `mr_host` (`{host, reason}`: `github`, `gitlab` or `null`, and why the merge request actions are off or `null`); for the v3 card (SF-077) `now` (`{who, what, ts}` of a running job: the Implementer's last tool call or the first line of its last text, read from at most the last 256 KB of `events.jsonl`; the Claude review or the Codex gate reviewing iteration N; the MR writer; else `null`), `tool_calls` (the Implementer's tool calls in the job, counted incrementally: only the bytes added since the last count are read) and `stop` (for `needs_human`, `{items, saves_lines}`: the suggestions of the last simplification pass and the lines they save, the ledger entries to settle (`escalated`, `review_disputed`), the open ones (`review_churn`) or the last gate's items (`gate_rounds`, `gate_budget`), none for other codes; `null` otherwise); `progress` (`src/progress.ts`; the job detail's `job` has it too): for a running job (`starting`, `working`, `awaiting_review`, `preparing_mr`) `{steps, phase, fix_round, ready_from, ready_to}`, else `null` (`waiting_limit` and `paused` too). `steps` (`[{text, done}]`) are the checklist lines of the worktree's `.software-factory/<ticket>.steps.md`, read when the payload is built (none for a missing file, a link or a file without checklist lines; any number, each cut to 200 characters); `phase` is `code` (`starting`, `working`), `claude` (`awaiting_review` while the Claude review runs on the job and the iteration's `review.json` has no verdict yet), `codex` (else in `awaiting_review`) or `mr_text` (`preparing_mr`); `fix_round` is the job's `fixes`. The estimate reads the history of the finished jobs (pushed, aborted, failed, ready for review or handed over; current and archived) of the workspace, or of every workspace while it has fewer than 10, read again at most once an hour: per iteration the working turn (`meta.json` `ended_at − started_at`), the Claude review (`review.json` with a verdict) and the gate (`gate.json`), and the MR text (from the state change into `preparing_mr` to the next one in `events.jsonl`), each over the iterations that have it. Remaining from = (the steps left / the steps, 1 without steps, 0 outside `code`) × the working turn's p25 + the medians of the reviews still ahead (Claude's only on a job with it and until its verdict, the gate's until its verdict) + the MR text's median; to = the same with the p75, plus, while `fix_round` is 0, one fix round (the working turn's median and the medians of the job's reviews). `ready_from` and `ready_to` are now plus those (ISO strings). While the history has no working turn yet (a new installation), the estimate starts from the factory's own history when it was planned (`BASE_DURATIONS`: a working turn's p25, median and p75 10, 19 and 32 min, each review 2 min, the MR text 1 min); SF-129 (`src/stops.ts`): `stop_code`, `stop_kind` and `stop_group` (the canonical row of a `needs_human` job's stop, `null` otherwise), `actions` (`[{action, label, primary, danger}]`: the actions the job's page shows, in order) and `availability` (every action's `''` or why it is off; Accept from the real review); SF-309-3: `last_review: {comments} | null` (the count of the last review's comments the job's detail shows, `null` without its `last_review`); for the board's columns `merged` (a `pushed` job whose current run is merged: its merge request recorded `merged`, or its pushed commit found on its target, `merged_on_target`), `pending_review_comments` (the comments of the last review of the job's iteration neither sent nor dismissed, in any state; 0 without a record, before the first iteration and for a failed run) and `landing` (the status of the automatic landing that owns the job's run at its iteration and prepared commit, else `null`). `landings` (`src/dashboard-landings.ts`) are the Tasks landed in the last 72 hours, newest first, one row per workspace and ticket: `{workspace, ticket, title, created_at, merged_at, landing}`, the run shown (its `created_at`), its title (the Task file's, else that run's copy of the Task file, else the ticket), its merge time (the host's of its first dated landing mark, else its merged merge request's, else `null`) and its landing's status or `null`; a run is landed when its `events.jsonl` holds a landing mark; of a Task's landed runs the one merged last is shown, a dated one before an undated one, the newest `created_at` on a tie. The job directories, current and archived, are listed at most once a minute, and each `events.jsonl` read again only when it changed; a log that cannot be read leaves its run out, with its error on the console |
 | `api/jobs/<ws>/<ticket>` | `{job, iterations: [{number, started_at, ended_at, cost_usd, changed_files, patch_truncated, denials, files, review, gate, gate_override, simplify}], mr, gate, history: [{ts, from, to, error?} or {ts, event: "gate_overridden", code, unapplied} or {ts, event: "merge_request", action, number, url, state}], mr_title, ledger, settle_ids, confirm_actions, explanation, lead: {size, target_hours, started_at, ready_at, done_at, seconds: {working, waiting_for_user, in_user_hands, parked, total}, returns, over_target}}`; `lead` is the job's lead time from `history` and its target by the Task's `size:` (SF-219, section Lead time); `job` has the fields of an `api/jobs` row's job part, `stop_code`, `stop_kind`, `stop_group`, `actions` and `availability` included (SF-129); `settle_ids` the ids of the ledger entries the stop block offers *Accept risk* / *Must fix* for (`[]` unless the stop's row has a settlement); `confirm_actions` the actions that need the job's ticket typed again on the remote port (SF-139: `approve`, `retry`, `archive`, `mr-create`, `mr-merge`, `merged-archive`), on both ports; `mr_title` is the MR text's first line or `null`; `explanation` is the job's `explanation.json` while it is the current stop's (SF-106, section Stop explanations), else `null`; `ledger` is `ledger.json` as written (`[]` before the first Fix section, SF-052); `gate` is whether the Codex gate is on, `gate_override` the iteration's `gate-override.json` or `null`, `simplify` its `simplify.json` (SF-055) or `null`; `last_review` (SF-309-3) is the last review the job shows while it waits for the user at the iteration it read, `{iteration, summary, comments, sent, dismissed, error, timed_out, ended_at}` (section Jobs, **The last review**), else `null` |
+| `api/landings?ws=<name>&q=<text>` | the board's search beyond the jobs payload (`src/dashboard-landings.ts`): `{landings, archived}`, `landings` the landed Tasks outside the last 72 hours (older, or without a merge time) whose ticket, `<ws>/<ticket>` or title holds `q` in any case, as rows of the jobs payload's `landings`, newest first, undated last; `archived` the archived Task files that match, `[{workspace, ticket, title}]`, less the Tasks of any landed row; an empty `q` answers both empty; an empty or missing `ws` is every workspace; another key, a repeated one or a `ws` that is no workspace name is `400 invalid_request` |
 | `api/workspaces` | `{workspaces: [{name, path, liveJobs, problem, handoff, color, label?, app, description, derived_description, digest, vision?}], handoff_default, digest}`: the registry, the checkout's path, its non-terminal jobs, why the checkout cannot be used now or `null`, its own hand-over setting or `null`, and its colour on the board (SF-084: its `color`, else the one its name picks); SF-280: `label` when the workspace has one (its workspaces.json `label`), else no key; SF-103: its app (its own, else its name), its own description or `null`, the description derived from the repository or `null`, `digest: {track, my_work}`; `vision: true` when the workspace has a vision page (section Vision; the drawer's *Vision ↗* link), else no key; at the top `handoff_default` (`checkout` or `off`, from `SF_HANDOFF`) and the morning digest's `digest: {times, weekdays_only, language}` (SF-210: `times` sorted) |
 | `api/workspaces/<ws>/merge-requests` | the open merge requests of the workspace's origin on its Git host, as `sf mr list` reads them (section Reading the open merge requests and their review comments): `[{number, title, author, source, target, url, updated_at, draft}]`, newest update first, at most 50; read on the host at each request, nothing written to it; `409 mr_token_missing` or `mr_host_unsupported`, `502 mr_auth_failed`, `mr_host_error` or `mr_host_unreachable`; a name that is not a workspace's, an unknown workspace or any query is an empty 404 |
 | `api/workspaces/<ws>/merge-requests/<number>/threads` | the review threads of one merge request, as `sf mr comments` reads them: `[{id, resolved, path, line, comments: [{author, body, created_at, bot}]}]`, oldest first; `path` and `line` `null` for a general comment, `resolved` `null` where the host has no such state (GitHub); `bot` a bot's or SonarQube's comment; the refusals as above; a number that is not a whole number from 1 is an empty 404 |
@@ -5855,7 +5967,7 @@ POST (anything else `405` with `Allow: GET, POST`):
 | `vision/<workspace>` | the workspace's vision page (section Vision), `page.html` as `sf vision` stored it, `text/html; charset=utf-8` under its own `content-security-policy` (`VISION_PAGE_CSP`: a sandbox with scripts only, an opaque origin that loads nothing), with `cache-control: no-store`, `nosniff`, `no-referrer` and `x-frame-options: DENY` kept; a name without a page, any query or a longer path is an empty 404; another method `405`; written only by `sf vision` |
 | `prototypes/<ws>/<ticket>/<name>` | the factory's page for one of the ticket's prototypes (section MCP endpoint, The planning copy): its title and the file in a sandboxed frame that fills the screen, under `PROTOTYPE_PAGE_CSP` (no script, one frame from the dashboard's origin); an empty 404 for a name that is not a workspace's, a ticket's or a prototype's (`[a-z0-9][a-z0-9-]*.html`, at most 64 characters), a missing file, a link anywhere on the way, a file over 4 MiB, any query, and without the dashboard's prototypes folder (`startDashboard`'s `prototypes` option) |
 | `prototype-frames/<ws>/<ticket>/<name>` | the prototype's file, `text/html`, under `PROTOTYPE_FRAME_CSP` (a sandbox with scripts only: an opaque origin that reaches neither the dashboard's cookie, storage nor API, loads nothing and runs only in a frame of the dashboard's origin); only for a frame's request (`Sec-Fetch-Dest: iframe`) with no query, else an empty 404; the page above asks for it at the root, through the cookie, so its address never holds the token |
-| `api/tickets` | `{tickets: [{workspace, ticket, title, base, draft, request, job, lands_after, attachments, conversation: {message, url}, queue_position, queue_error, queue_reason, queue_force, queue_retry}], archived: [{workspace, ticket, title}], job_lands_after: [{workspace, ticket, lands_after}], chains: [{workspace, ticket, count, parts: [{ticket, n, base, state}]}], queue: {max_running, running, held, hold_reason, next, on_limit, limit_hold}}`: the Task files without a live job; `queue_position` its 1-based place in the run queue or `null`, `queue_error` the queue's failed start `{code, message}` or `null`, `queue_reason` why its plan holds it in the queue ("plan not ready: N blocker, M major", "plan check failed", "plan being checked", "plan not checked") or `null`, `queue_force` whether Start anyway was given (SF-086), `queue_retry` the next try of a queued start that could not fetch `{code: "fetch_failed", at, retries}` or `null` (SF-236), `queue` the run queue (`next`: `{workspace, ticket}` of the first entry that waits for nothing and whose plan does not hold it, or `null`; `on_limit` the rule at a usage limit's reset and `limit_hold` `{parked, resets_at}` while a job is parked, else `null`, SF-072; the whole `queue` is `null` without a run queue) (SF-071, section Run queue); `lands_after` the tickets its Task file waits for, `[{workspace, ticket, state}]` with `state` `merged`, `pushed`, `running`, `planned` or `missing` (SF-084, section Dashboard), and `job_lands_after` the same for the Task files with a live job; `chains`: each chain of parts with an active Task file among its parts or as its main ticket: `ticket` the `part_of`, `count` the largest M of `slice`, each part's `state` `merged`, `submitted` (pushed), `ready` (waits for you with its change on its base), `on_part` (waits for you, still on the part it builds on), `stopped`, `working` or `planned` (`src/chains.ts`); `attachments` its images `[{name, bytes, type}]` (SF-064, section Ticket images); `draft` is true for a skeleton; `request` the user's words of New ticket or `null`; `job` is the last job's state or `null`; `url` is `https://chatgpt.com/?q=<message URL-encoded>`, or `null` when too long |
+| `api/tickets` | `{tickets: [{workspace, ticket, title, base, draft, request, job, lands_after, attachments, conversation: {message, url}, queue_position, queue_error, queue_reason, queue_force, queue_retry, planner_waiting_since}], archived: [{workspace, ticket, title}], job_lands_after: [{workspace, ticket, lands_after}], chains: [{workspace, ticket, count, parts: [{ticket, n, base, state}]}], queue: {max_running, running, held, hold_reason, next, on_limit, limit_hold}}`: the Task files without a live job; `queue_position` its 1-based place in the run queue or `null`, `queue_error` the queue's failed start `{code, message}` or `null`, `queue_reason` why its plan holds it in the queue ("plan not ready: N blocker, M major", "plan check failed", "plan being checked", "plan not checked") or `null`, `queue_force` whether the entry is forced (`sf queue force`, SF-086), `queue_retry` the next try of a queued start that could not fetch `{code: "fetch_failed", at, retries}` or `null` (SF-236), `queue` the run queue (`next`: `{workspace, ticket}` of the first entry that waits for nothing and whose plan does not hold it, or `null`; `on_limit` the rule at a usage limit's reset and `limit_hold` `{parked, resets_at}` while a job is parked, else `null`, SF-072; the whole `queue` is `null` without a run queue) (SF-071, section Run queue); `lands_after` the tickets its Task file waits for, `[{workspace, ticket, state}]` with `state` `merged`, `pushed`, `running`, `planned` or `missing` (SF-084, section Dashboard), and `job_lands_after` the same for the Task files with a live job; `chains`: each chain of parts with an active Task file among its parts or as its main ticket: `ticket` the `part_of`, `count` the largest M of `slice`, each part's `state` `merged`, `submitted` (pushed), `ready` (waits for you with its change on its base), `on_part` (waits for you, still on the part it builds on), `stopped`, `working` or `planned` (`src/chains.ts`); `attachments` its images `[{name, bytes, type}]` (SF-064, section Ticket images); `draft` is true for a skeleton; `request` the user's words of New ticket or `null`; `job` is the last job's state or `null`; `url` is `https://chatgpt.com/?q=<message URL-encoded>`, or `null` when too long; `planner_waiting_since` since when the ticket's planner session waits for the user's answer (its record's `waiting_since`, section MCP endpoint, The planner session), `null` without one, for a session started on a job's result and without the dashboard's planner |
 | `api/jobs/<ws>/<ticket>/iterations/<n>/report` | the Report, `text/markdown` |
 | `api/jobs/<ws>/<ticket>/iterations/<n>/patch` | the Patch, `text/x-diff` |
 | `api/jobs/<ws>/<ticket>/mr` | the MR text, `text/markdown`; 404 until there is one |
@@ -5867,7 +5979,7 @@ POST (anything else `405` with `Allow: GET, POST`):
 | `api/tickets/<ws>/<ticket>/task` | the ticket's Task file, `text/markdown`, read through the Task file reader (a regular file of valid Task content); `?archived=1` reads `.software-factory/archive/<ticket>.md` instead (any other `archived` value is 404); an unknown workspace or a missing file is an empty 404, a file the reader refuses its refusal (`400 invalid_content`) |
 | `api/tickets/<ws>/<ticket>/attachments/<name>` | one image of the ticket (SF-064), with the content type its bytes tell and `x-content-type-options: nosniff`; a missing workspace, Task file or image (or any query) is an empty 404, a bad name `400 invalid_name`, a file that is not the image its name says `400 attachment_type` |
 | `api/tickets/<ws>/<ticket>/planner` | the ticket's planner session as it runs now (section MCP endpoint, The planner session): `{session, prototypes}`, `session` `{name, started_at, link, result_of}` (its name in Claude Code, when it started, its `https://claude.ai/code/<id>` link once the session's hook recorded it, else `null`, and the job's iteration it was started on by `.../planner/discuss`, else `null`) or `null` when none runs; `prototypes` as in the page payload; read through `plannerSession`, which removes the record of a session that ended; `POST` on it starts the session (below; `Allow: GET, POST`); a name that is not a workspace's and a ticket's, or any query, is an empty 404, and so is every planner path without the dashboard's planner (`startDashboard`'s `planner` option) |
-| `api/stream?job=<ws>/<ticket>&from=<line>` | server-sent events: `jobs` (on connect and on every state change), `coordinator` (`{}`, on connect, after each `sf coordinator` write and after a `POST api/coordinator/request` that opened a request: the Coordinator card reads `api/coordinator` again), `workspaces` and `tickets` (as the two endpoints, at the same times and after every setup action from a page), `job` (the job's detail, on connect and when it changes state), `event` (`{line, ts, iteration, type, text}` for every visible line of `events.jsonl` from the 0-based `from`, as `sf watch` formats it; the page reads `entries` since SF-078), `entries` (`{line, entries}`, the line's entries as `api/jobs/<ws>/<ticket>/stream` gives them, for every line from `from` that has entries, strictly in line order; a line whose build fails is logged and skipped); a comment every 15 s; at most 8 streams, then 503 |
+| `api/stream?job=<ws>/<ticket>&from=<line>` | server-sent events: `jobs` (the `api/jobs` payload, its `landings` included; on connect and on every state change), `coordinator` (`{}`, on connect, after each `sf coordinator` write and after a `POST api/coordinator/request` that opened a request: the Coordinator card reads `api/coordinator` again), `workspaces` and `tickets` (as the two endpoints, at the same times and after every setup action from a page), `job` (the job's detail, on connect and when it changes state), `event` (`{line, ts, iteration, type, text}` for every visible line of `events.jsonl` from the 0-based `from`, as `sf watch` formats it; the page reads `entries` since SF-078), `entries` (`{line, entries}`, the line's entries as `api/jobs/<ws>/<ticket>/stream` gives them, for every line from `from` that has entries, strictly in line order; a line whose build fails is logged and skipped); a comment every 15 s; at most 8 streams, then 503 |
 
 The reads above are one route table in `src/dashboard-reads.ts` (SF-140), matched in order; a path
 no route matches is an empty 404 (`api/stream` is the change feed's, sent there first by
@@ -5908,7 +6020,7 @@ shares; the setup, Task check, task and attachment posts have their own handlers
 | `POST api/jobs/<ws>/<ticket>/quickfix` | `{"message": "<text>"}` | `Execution.quickFix(ws, ticket, message)` (`sf quickfix`); the text goes as it is (nothing trimmed or split), as `say`'s; `409 invalid_state` on any state but `ready_for_human_review` and `handed_over`, `400 invalid_content` for an empty message, `409 quick_fix_unavailable` when the job has no commit to measure the fix against |
 | `POST api/jobs/<ws>/<ticket>/suggestion-send` | `{"sha256": "<hex>"}` | `Execution.sendSuggestion(ws, ticket, sha256)` (SF-208, dashboard only): `409 no_suggestion` when the job shows no planner suggestion (none, a job that does not wait for the user, an older iteration's), `409 suggestion_changed` when the shown one has another sha256 (nothing is sent); else `say` with the stored note and its result and refusals; the check, the `say` and the removal of the file are one step that a store or a Dismiss waits for, and while the `say` runs `planner-send.json` in the job directory names the note, so the job's runner refuses it with `409 no_suggestion` when another message moved the job out of its waiting state or to another iteration first; the pages get the job again |
 | `POST api/jobs/<ws>/<ticket>/suggestion-dismiss` | `{}` | `Execution.dismissSuggestion(ws, ticket)` (SF-208, dashboard only): removes the planner's suggestion; result `{dismissed}` (false when there was none); the pages get the job again |
-| `POST api/jobs/<ws>/<ticket>/last-review-send` | `{"iteration": <n ≥ 1>, "ids": ["C1", …]}` (at most 30 ids) | `Execution.sendLastReview(ws, ticket, iteration, ids)` (SF-309-3, dashboard only): `409 invalid_state` when the job shows no comments of a last review at that iteration (no record at the job's iteration, a job that does not wait for the user, another iteration); `400 invalid_content` for no ids, an id not shown now (sent, dismissed, unknown, any id of a failed run, which shows none) or given twice, and for a message over 4,000 characters; else `say` with the stored texts of those comments as one message (section Jobs, **The last review**) and its result and refusals; the ids are recorded sent once `say` answered, and while it runs `last-review-send.json` in the job directory names the message, so the job's runner refuses it with `409 invalid_state` when another message moved the job out of its waiting state or to another iteration first; the pages get the job again |
+| `POST api/jobs/<ws>/<ticket>/last-review-send` | `{"iteration": <n ≥ 1>, "ids": ["C1", …]}` (at most 30 ids) | `Execution.sendLastReview(ws, ticket, iteration, ids)` (SF-309-3, dashboard only): `409 review_changed` when the job shows no comments of a last review at that iteration (it moved on or never had one, or shows another iteration's: the page is older than the job and is to be reloaded); `400 invalid_content` for no ids, an id not shown now (sent, dismissed, unknown, any id of a failed run, which shows none) or given twice, and for a message over 4,000 characters; else `say` with the stored texts of those comments as one message (section Jobs, **The last review**) and its result and refusals; the ids are recorded sent once `say` answered, and while it runs `last-review-send.json` in the job directory names the message, so the job's runner refuses it with `409 invalid_state` when another message moved the job out of its waiting state or to another iteration first; the pages get the job again |
 | `POST api/jobs/<ws>/<ticket>/last-review-dismiss` | `{"iteration": <n ≥ 1>, "ids": ["C1", …]}` (at most 30 ids) | `Execution.dismissLastReview(ws, ticket, iteration, ids)` (SF-309-3, dashboard only): the refusals of `last-review-send` but the length; records the ids dismissed, so they are no longer shown; result `{dismissed}` (the number of ids recorded); the pages get the job again |
 | `POST api/jobs/<ws>/<ticket>/retry` | `{}` | `Execution.retryMr(ws, ticket)` (`sf retry`, SF-087): MR preparation runs again without a new review; result `{state, iteration, branch}`; on `mr_push_failed` it is `approve` without `as_is` and its result; `409 invalid_state` unless the job is `needs_human` with one of `MR_RETRY_CODES`, its worktree, no prepared commit and no conflict turn; answered by the job's runner, so `500 runner_failed` or `500 runner_timeout` can come back |
 | `POST api/jobs/<ws>/<ticket>/review` | `{}` | `Execution.retryReview(ws, ticket)` (`sf review`): the failed review of the last iteration runs again; result `{state, iteration}`; `409 invalid_state` unless the job is `needs_human` with `review_failed`, `409 review_off` with `SF_REVIEW=off`; answered by the job's runner, so `500 runner_failed` or `500 runner_timeout` can come back |
@@ -5921,7 +6033,7 @@ shares; the setup, Task check, task and attachment posts have their own handlers
 | `POST api/jobs/<ws>/<ticket>/handover`, `.../takeback`, `.../handed-done` | `{}` | `Execution.handover`, `takeback`, `handedDone` (`sf handover`, `sf takeback`, `sf handed-done`, SF-073); `409` for `invalid_state`, `runner_active` and the hand-over's codes (section Hand-over to your checkout). `GET api/jobs/<ws>/<ticket>` of a `handed_over` job also starts `Execution.checkHandedOver` (at most once a minute), whose push reaches the page through the job's events |
 | `POST api/jobs/<ws>/<ticket>/merged-archive` | `{"confirm"?: string}` | `Execution.markMerged` (`sf handed-done --merged`, Merged — archive): a `handed_over` or `pushed` job marked merged (`merged_on_target`, `how: "user"`) and archived; result `{state, branch, archived, checkout?}`; neither origin nor the host is asked; every page gets the jobs again; on the remote port `confirm` must be the job's ticket (`409 confirm_required` without); `409` for `invalid_state` and `runner_active` |
 | `POST api/jobs/<ws>/<ticket>/mr-merge` | `{}` | `Execution.mergeMergeRequest(ws, ticket)` (`sf mr merge`): result `{state, branch, mr, remote_branch}` (`remote_branch`: `{name, outcome: deleted|gone|kept, reason?}`); `409 mr_not_mergeable` with the host's reason, `409 mr_not_open`, `409 mr_check_failed` (the merge check), `409 runner_stopping` (the check was cancelled), and the codes above |
-| `POST api/jobs/<ws>/<ticket>/archive` | `{"confirm"?: string}` | `Execution.archiveFinished(ws, ticket)` (Archive of a Done card or the job's page): `sf reset` for a `pushed`, `aborted` or `failed` job, its active Task file archived with it (`Setup.archiveTicket`); result `{archived, branch, checkout?}`; `409 invalid_state` for a live job; on the remote port `confirm` must be the job's ticket (`409 confirm_required` without); every page gets the jobs again |
+| `POST api/jobs/<ws>/<ticket>/archive` | `{"confirm"?: string}` | `Execution.archiveFinished(ws, ticket)` (Archive of the job's page): `sf reset` for a `pushed`, `aborted` or `failed` job, its active Task file archived with it (`Setup.archiveTicket`); result `{archived, branch, checkout?}`; `409 invalid_state` for a live job; on the remote port `confirm` must be the job's ticket (`409 confirm_required` without); every page gets the jobs again |
 | `POST api/jobs/<ws>/<ticket>/mr-status` | `{}` | `Execution.mergeRequestStatus(ws, ticket)` (`sf mr status`): result `{state, branch, mr, status?: {number, url, state, draft, mergeable, reason?, checks?, merge_commit?}, found?: {count}}` (`found` and a null `mr` without `status` for a job without a record looked up by its branch, SF-200); every page gets the jobs again, and the pages that show the job its detail (a merge request merged or closed on the host shows so at once) |
 | `POST api/workspaces` | `{"name": string, "path": string, "handoff"?: "checkout" \| "off", "color"?: <palette name>, "description"?: string, "app"?: string, "digest"?: {"track": boolean, "my_work": boolean}}` | `Setup.addWorkspace`: the rules of `sf workspace add`; `color` one of `blue`, `teal`, `green`, `olive`, `orange`, `red`, `purple`, `grey` (SF-084), anything else `400 invalid_body`; `description`, `app` and `digest` (SF-103; absent: none, the name, both off); result the workspace row |
 | `POST api/workspaces/<name>/edit` | `{"path": string, "description": string, "app": string, "handoff": "default" \| "checkout" \| "off", "color": "auto" \| <palette name>, "label"?: string, "digest": {"track": boolean, "my_work": boolean}}`, every key required but `label` | `Setup.editWorkspace` (SF-103): the fields replace the entry's (`""` removes description, app and label, `default` the handoff, `auto` the color; an absent `label` keeps the label, a label that is not one line of at most 24 characters is `workspace_invalid` (SF-281); `work_checkout` and `rules_skip` stay); the path checked as Add checks it; a path change while the workspace has a live job `409 workspace_busy`; result the workspace row |
@@ -5935,7 +6047,7 @@ shares; the setup, Task check, task and attachment posts have their own handlers
 | `POST api/tickets/<ws>/<ticket>/import` | `{}` | `importIssue` (section Issue import): the issue read of the key in the path for the New ticket form; result `{ticket, title, request, images: [{name, url}]}`, with `jira_points` (`{issue, raw, points?}` or `null`) in a workspace on the workflow engine; nothing is stored and no page is told; `409 issue_import_off`, `400 issue_key_invalid`, `403 issue_key_not_allowed`, `403 issue_import_refused` (the allowlist hook's refusal), `503 issue_import_unavailable`, `404 issue_not_found`, `502 issue_import_failed`, `404 workspace_not_found`; names that fail the workspace or ticket pattern: an empty 404, as every ticket route; an empty 404 without the issue read; POST only |
 | `POST api/tickets/<ws>/<ticket>/planner` | `{}` | `startPlanner` (`sf planner start`, section MCP endpoint, The planner session) through the dashboard's planner: only for a ticket of the tickets list (an empty 404 otherwise, before the body is read); it answers once start has watched the new session (about 3 s): `{started, session}`, `started` false with the session that runs already; `409` for `planner_starting`, `planning_copy_missing`, `planning_copy_unsafe` and `planning_copy_untrusted`, `404 workspace_not_found`, `500` with its code for `planner_start_failed` and `invalid_config`; every page gets the tickets again |
 | `POST api/tickets/<ws>/<ticket>/planner/stop` | `{}` | `stopPlanner` (`sf planner stop`): result `{stopped}`, the session it ended or `null` when none ran; for any ticket names (a job of the ticket may have started); `409 planner_starting` while a start of the ticket is under way; every page gets the tickets again; POST only |
-| `POST api/tickets/<ws>/<ticket>/planner/discuss` | `{}` | `startPlanner` on the job's result (*Discuss the result* for a ticket the Claude planner plans): only for a ticket with a job (an empty 404 otherwise, before the body is read); with the job read again, `404 job_not_found` "There is no job for <ws>/<ticket>." and `409 invalid_state` "The job is <state>; Discuss the result needs a job that waits for the user: needs_human, ready_for_human_review or handed_over.", else the start with the job's iteration: a new session in the planning copy whose first message is the message about the job's result, `result_of` the iteration; result `{started, session}` as `POST .../planner`, `started` false with the session that runs already (never restarted, typed into or given a new `result_of`); the planner's refusals as start's; who plans the ticket is not checked; no remote `confirm`; every page gets the tickets again; POST only |
+| `POST api/tickets/<ws>/<ticket>/planner/discuss` | `{}` | `startPlanner` on the job's result (*Discuss the result* for a ticket the Claude planner plans): only for a ticket with a job (an empty 404 otherwise, before the body is read); with the job read again, `404 job_not_found` "There is no job for <ws>/<ticket>.", `409 job_merged` for a pushed job whose run is merged, and `409 invalid_state` "The job is <state>; Discuss the result needs a job that waits for the user (needs_human, ready_for_human_review, handed_over) or a pushed job that waits for its merge.", else the start with the job's iteration: a new session in the planning copy whose first message is the message about the job's result, `result_of` the iteration; result `{started, session}` as `POST .../planner`, `started` false with the session that runs already (never restarted, typed into or given a new `result_of`); the planner's refusals as start's; who plans the ticket is not checked; no remote `confirm`; every page gets the tickets again; POST only |
 | `POST api/tickets/<ws>/<ticket>/start` | `{}` | `Execution.start(ws, ticket)` (`sf start`, SF-040, SF-046): the job's record, branch and worktree, then iteration 1; result `{branch, state, check_after_minutes, worktree}`; refusals as they come (`409 task_draft` for a skeleton, `409 job_exists`, `409 branch_exists`, `404 task_not_found`, ...; a start by hand is never held by the run limit); every page gets the jobs, the workspaces and the tickets again |
 | `POST api/tickets/<ws>/<ticket>/archive`, `.../restore`, `.../delete` | `{}` | `Setup.archiveTicket`, `restoreTicket`, `deleteTicket` (SF-027); the ticket's images folder with them (SF-064) |
 | `POST api/tickets/<ws>/<ticket>/attachments?name=<name>` | the image's raw bytes, `Content-Type: application/octet-stream` (not JSON), at most 5 MB | `Setup.addAttachment` (SF-064, section Ticket images): `name` optional (the next number when left out; another query key or a second `name` is an empty 404); result `{name, bytes, type}`; `400 attachment_type`, `400 invalid_name`, `413 attachment_too_large` (also a body over 5 MB, checked against `Content-Length` and while reading), `409 attachment_limit`, `409 job_active`, `404 task_not_found`; every page gets the tickets again |
@@ -5943,7 +6055,7 @@ shares; the setup, Task check, task and attachment posts have their own handlers
 | `POST api/pins` | `{"route": string, "selector": string, "text": string, "rect": {"x", "y", "w", "h", "vw", "vh": number}, "note": string, "url"?: string}` (`"route"` is `""` with `"url"`) | `src/pins.ts` `addPin` (section Pins): a new open pin with the next id; `url` is another page's address, `http:` or `https:` as `URL` writes it, without user name or password, at most 2,000 characters; result `{pin, pins}`; `400 invalid_body` beyond a bound, with a control character, with any other `url` or with a `url` beside a route, `400 pin_holds_token` when its route, selector, text, note or `url` contains the dashboard's token, `409 too_many_pins` with 50 open, `409 pins_unreadable` |
 | `POST api/pins/<id>` | `{"note"?: string, "resolved"?: boolean}`, at least one | `changePin`: the pin's note, resolved or open again (which counts toward the 50 open); result `{pins}`; `400 pin_holds_token` for a note that contains the dashboard's token, before the id is looked up; an id that is not a whole number from 1 without a leading zero is an empty 404, an unknown one `404 pin_not_found`; there is no PATCH method |
 | `POST api/pins/<id>/remove` | `{}` | `removePin`: result `{pins}`; its id is not given again; `404 pin_not_found`; there is no DELETE method |
-| `POST api/coordinator/request` | `{}` | `src/coordinator.ts` `requestStatus` (a click on Zen's screen, section Coordinator card, Asking for a status): result `{requested_at, opened}`; while a request younger than 2 minutes is open nothing is written and no page is told (`opened: false`, its time); otherwise `status_requested_at` is set to now, every page gets a `coordinator` event and every `sf coordinator wait-request` wakes (`opened: true`); allowed from another device without `confirm`; `409 update_in_progress` while `sf update` drains or builds; POST only |
+| `POST api/coordinator/request` | `{}` | `src/coordinator.ts` `requestStatus` (a request for a status, section Coordinator card, Asking for a status; the page sends none): result `{requested_at, opened}`; while a request younger than 2 minutes is open nothing is written and no page is told (`opened: false`, its time); otherwise `status_requested_at` is set to now, every page gets a `coordinator` event and every `sf coordinator wait-request` wakes (`opened: true`); allowed from another device without `confirm`; `409 update_in_progress` while `sf update` drains or builds; POST only |
 | `POST api/workspaces/<ws>/merge-requests/<number>/job` | `{"threads": string[], "instructions": string}` | `src/review-job.ts` (the Merge requests page): the merge request and its threads read on the host again (the comment text never comes from the page), the Task file `<key>-review-<n>` written with `writeTask` and added to the run queue; result `{workspace, ticket, path, position}`; `400 invalid_request` for no thread and blank instructions, instructions over 4,000 characters or a thread id the host does not list; `409 mr_not_open` when the merge request is not among the open ones; the host's reads' refusals; `400 invalid_content` from the Task file writer (a source branch `continues:` refuses); nothing is written to the host; an empty 404 for a bad workspace name or number, or without the run queue; every page gets the tickets again |
 | `POST api/queue/add` | `{"workspace": string, "ticket": string, "at"?: integer >= 1}` | `RunQueue.add` (`sf queue add`, SF-071): result `{position}`; `404 task_not_found`, `409 task_draft`, `409 job_exists`, `409 already_queued` |
 | `POST api/queue/remove` | `{"workspace": string, "ticket": string}` | `RunQueue.remove` (`sf queue remove`); `409 not_queued` |
@@ -5951,7 +6063,7 @@ shares; the setup, Task check, task and attachment posts have their own handlers
 | `POST api/queue/limit` | `{"max_running": number}` | `RunQueue.limit` (`sf queue limit`): result `{max_running}`; `400 invalid_limit` outside 1-20 or not whole |
 | `POST api/queue/hold`, `.../release` | `{"reason"?: string}`, `{}` | `RunQueue.hold`, `release` (`sf queue hold`, `release`); a release does not end the limit hold of a parked job (SF-072) |
 | `POST api/queue/rule` | `{"rule": string}` | `RunQueue.rule` (`sf queue on-limit`, SF-072): result `{on_limit}`; `400 invalid_rule` unless `resume-then-queue`, `resume-only` or `wait` |
-| `POST api/queue/force` | `{"workspace": string, "ticket": string}` | `RunQueue.force` (`sf queue force`, Start anyway, SF-086): result `{force: true}`; `409 not_queued` |
+| `POST api/queue/force` | `{"workspace": string, "ticket": string}` | `RunQueue.force` (`sf queue force`, SF-086; the board has no button for it): result `{force: true}`; `409 not_queued` |
 
 The actions go to the same `Execution` as the socket commands, under its lock and guards; there
 is no second state machine and no other mutation endpoint. The setup
@@ -5982,7 +6094,8 @@ under `409` for `invalid_state`, `turn_running`, `rebase_in_progress`, `review_o
 `worktree_exists`, `worktree_missing`, `sensitive_unacknowledged`, `ticket_exists`,
 `workspace_exists`, `workspace_busy`, `branch_locked` and `base_unrelated` (SF-080),
 `already_queued` and `not_queued` (SF-071), `attachment_limit` (SF-064), `digest_running` (SF-103),
-`no_suggestion` and `suggestion_changed` (SF-208),
+`no_suggestion` and `suggestion_changed` (SF-208), `review_changed` (the last review's Send and
+Dismiss) and `job_merged` (Discuss the result of a merged job),
 `413` for `attachment_too_large` (SF-064),
 `404` for `job_not_found`, `workspace_not_found` and `task_not_found`, `400` for `invalid_content`, `invalid_ticket`, `invalid_name`,
 `workspace_invalid`, `mr_text_invalid` (SF-080), `invalid_limit` and `invalid_position` (SF-071), `attachment_type` and `attachment_missing` (SF-064), `invalid_digest_settings` (SF-103), `invalid_chat_link` (SF-208), and `500` for any other code (a Git failure before the preparation, for
@@ -6137,12 +6250,11 @@ runs), the state checked before and after. Every check comes first; a refusal ch
 
 ### Merge requests
 
-The Merge requests tab in the header (or `#merge-requests`, `web/review-page.ts`) makes a job from
-an open merge request's review comments, the user's merge request or a colleague's. Nothing is
-written to the Git host from it: no reply, no resolve.
+The Merge requests page (`#merge-requests`, `web/review-page.ts`; no tab or menu item opens it)
+makes a job from an open merge request's review comments, the user's merge request or a
+colleague's. Nothing is written to the Git host from it: no reply, no resolve.
 
-1. Opening the page (the tab, the page select or the hash; at the dashboard's start, as soon as the
-   workspaces are known) reads the chosen workspace's open merge requests (`GET
+1. Opening the page (the hash; at the dashboard's start, as soon as the workspaces are known) reads the chosen workspace's open merge requests (`GET
    api/workspaces/<ws>/merge-requests`) at once, then each one's overview (`GET
    .../merge-requests/<number>/overview`, at most 4 at a time, in the list's order). Choosing
    another workspace reads its list at once; a redraw for any other reason never reads.
@@ -6221,7 +6333,7 @@ request's source branch.
 
 ### Stats
 
-The Stats button in the header (or `#stats`) opens a full page of the factory's numbers over the
+Stats in the top bar's More menu (or `#stats`, or Stats in the page select below 1100 px) opens a full page of the factory's numbers over the
 last 7, 30 or 90 days (30 by default), for every workspace or one; Refresh reads them again (never
 on a timer). Everything is computed by `sf serve` from the state directory (`src/stats.ts`, `GET
 api/stats?days=7|30|90[&workspace=<name>]` under the dashboard token), which it only reads but
@@ -6327,8 +6439,7 @@ used.
 
 ### Skills
 
-The Skills tab in the header, after Workspaces (or `#skills`, or Skills in the page select below
-1100 px), opens a full page where the user sees the installed skills and switches each agent role's
+The Skills link of Settings (the Workspaces drawer, or `#skills`) opens a full page where the user sees the installed skills and switches each agent role's
 skills by clicks (section The agents' skills); it works on the local and the remote dashboard
 alike. It reads `GET api/skills` on open and on Refresh (never on a timer) and uses no route
 outside `api/skills`. Nothing is installed from the page (`npx skills add` in a terminal does); the
@@ -6368,11 +6479,11 @@ choice is one for all workspaces, and every skill may be switched off.
 
 The coordinator (the user's Claude Code session in the factory's checkout, `docs/runbooks/coordinator.md`)
 works out of the dashboard's sight; its chat stays on claude.ai. A compact card **Coordinator**,
-above the columns on the board and under Needs you on the home (`#coord`, `web/coordinator.ts`: one
-card, moved to the main view shown by `placeCoordinator` of `web/home.ts`, SF-226), shows what it does now, the questions that
-wait for the user's answer, and one click to the chat. The card is read-only but for one click: a
-click on Zen's screen asks the coordinator for a status (**Asking for a status**, below); nothing
-else on the dashboard writes the state, answers go to the chat.
+the Coordinator feed beside Needs you on the home (`#coord`, `web/coordinator.ts`, SF-226), shows
+what it does now, the questions that wait for the user's answer, and one click to the chat. The
+card is read-only: nothing on the dashboard writes the state, answers go to the chat, and a request
+for a status comes from `POST api/coordinator/request` (**Asking for a status**, below), never from
+the page.
 
 - **The state**: `${SF_STATE_DIR}/coordinator.json`, mode 0600, written atomically: `{ version: 1,
   status: { text, at } | null, questions: [{ id, text, at }], link: string | null, next_question,
@@ -6401,15 +6512,14 @@ else on the dashboard writes the state, answers go to the chat.
   write of `sf coordinator`, and after a `POST api/coordinator/request` that opened a request, `sf serve` marks the change
   feed's `coordinator` kind: every open page gets a `coordinator` event (no data), and the card
   reads `GET api/coordinator` again; the stream sends one on connect too, so the card reads once
-  when the board opens. There is no timer of its own: each board render renders the card again,
+  when the page opens. There is no timer of its own: each board render renders the card again,
   so its ages follow the board's refresh. `sf coordinator` prints a status's further lines under
   its first, indented by 8 spaces (the width of `status: `).
 - **The card**: hidden until its first read. With no state at all one muted line, "The
   coordinator has not reported (sf coordinator)". Otherwise the title *Coordinator* and a box with,
   in order: the status, *Show all* / *Show less* when it folds, the muted line "The coordinator is
   not answering (no status in 2 minutes)" when a request for a status went unanswered (section
-  Asking for a status), a footer, and the questions. On the
-  board the card has a job card's padding; on the home the title stands above the box, as Needs
+  Asking for a status), a footer, and the questions. The title stands above the box, as Needs
   you's heading above its cards, so from 1100 px the two columns' headings and first boxes line up.
   - *The status* reads as the coordinator's answer to "status?". A blank line ends a block; a line
     that starts with "- " (after any spaces) is a list item, items in a row one list, and a line
@@ -6418,8 +6528,8 @@ else on the dashboard writes the state, answers go to the chat.
     and headings stay text. Without a status, a muted "No status".
   - *Ticket links*: a word (a longest run of letters, digits, `.`, `_`, `-` and `/`, less its dots
     at the end, case-sensitive) `<workspace>/<ticket>` of a known ticket, or a bare `<ticket>` that
-    exactly one workspace's known tickets have, is a link in the same tab: a ticket of the board's
-    Queue to its ticket page (`#<ws>/<ticket>/ticket`), else a job to its job page
+    exactly one workspace's known tickets have, is a link in the same tab: a planned ticket (in
+    Waiting) to its ticket page (`#<ws>/<ticket>/ticket`), else a job to its job page
     (`#<ws>/<ticket>`). A bare key two workspaces have and an unknown key stay text; the workspace
     filter does not narrow them; before the jobs and tickets arrive no word links (the next board
     render draws the links). The ticket's title follows its first mention, in parentheses and
@@ -6429,7 +6539,7 @@ else on the dashboard writes the state, answers go to the chat.
     first 200 are cut before their last space (kept whole without one), the end trimmed and "…"
     added. *Show all* (`aria-expanded`, `aria-controls="coord-text"`) shows only when the preview
     leaves something out (a second block, a fourth line, or a cut); the choice is the page's, not
-    stored, and one for the home and the board. Collapsed, the card stays short above the columns.
+    stored.
   - *The footer*: the status's age at the left ("3 min ago": `ago` of `web/core.ts`, as the health
     panel's "checked ..."; older than 2 hours the status is muted with "quiet since <time>", HH:MM
     today, else the date and time, as the health panel's since), and *Open the chat* at the right
@@ -6441,51 +6551,9 @@ else on the dashboard writes the state, answers go to the chat.
 
   Every text is set as text or a text node, never HTML. Every board render draws the card again;
   the toggle, a ticket link or *Open the chat* that had the focus has it again after.
-- **Zen lights**: after the title, a small screen drawn after Zen's, the ship's computer of
-  *Blake's 7*: a regular octagon of dark brown (a 30 × 30 px square, its corners cut at 29.29% and
-  70.71%, the same in both themes, the title's row grows to hold it) with ten amber lights behind
-  it, each with slightly rounded corners and a very thin dark outline: the bar in the middle,
-  thicker than the small lights, and nine small lights, mostly square and of slightly different
-  sizes, four down the right, two above the bar with a gap, three below it staggered (positions
-  and rhythms in `static/app.css`; the script only sets classes). At rest every light is a faint
-  amber. Zen thinks while a request for a status is open (**Asking for a status**) and for 3 s
-  after a change or a click: the small lights blink, each on its own rhythm, and the bar glows
-  steady. When a `jobs` event
-  of the stream differs from the last one seen by a job's state, a job new to the list or a job
-  gone from it, it thinks for 3 s,
-  then rests again; jobs of every workspace count, shown by the filter or not. A click (a tap on a
-  phone) on the screen wakes it the same way, and asks for a status. Zen speaks when the requested
-  status arrives, only on a page that had the request open: the status shows whole, at once, with
-  no tie between text and lights; the small lights stop, some on and some off; the bar flickers on
-  its own irregular rhythm for min(7 s, 1.5 s + 35 ms per character of the status), and every 1.5
-  to 3 s one, rarely two, small lights switch for under a second and come back; then the screen
-  rests. A page that loads with a status there shows it and speaks nothing; a new status or a
-  click ends a speech at once. The small lights left on while Zen speaks spell a 9-bit number in
-  binary: the jobs landed today, `landed_today` of the `api/coordinator` read that brought the
-  status, taken when it is a whole number from 0 (0 lights none; above 511 all nine are on); when
-  the answer has none (an older `sf serve`) or another value, each speech draws a random one from
-  1 to 511. The first `jobs` event the
-  page receives only sets the starting list, so opening the dashboard does not flash; after a reconnect the first `jobs`
-  event compares with the last list seen, so a change made while away flashes once. Another
-  change while lit starts the 3 s again (one timer at a time; none while nothing changed). The
-  state is the script's, so a render of the card draws the screen as it was. They are
-  drawn only with the title (not while the card is hidden or shows only "has not reported"; a card
-  that gets its title before the 3 s end shows them lit). Decorative: `aria-hidden="true"`, no
-  focus and no text, a tooltip "Zen: lights up when a job changes state; click to ask the
-  coordinator for a status" for the mouse. With reduced motion nothing blinks or flickers: thinking
-  shows the small lights and the bar lit steady; speaking shows the pattern and the bar lit for 1 s.
-
-  <img src="../docs/guide/img/zen-rest.svg" alt="Zen at rest" width="120"> <img src="../docs/guide/img/zen-thinking.svg" alt="Zen thinking" width="120"> <img src="../docs/guide/img/zen-speaking-6.svg" alt="Zen speaking, the lights spelling 6" width="120"> <img src="../docs/guide/img/zen-speaking-9.svg" alt="Zen speaking, the lights spelling 9" width="120">
-
-  At rest; thinking; speaking. While Zen speaks, the small lights left on spell a number in binary.
-  Read them like a page, left to right and top to bottom: the two above the bar, the four down the
-  right, then below the bar the two upper ones (left, right) and last the lower one between them;
-  the first is the largest bit (256), the last is 1. Lights 000000110 = 4 + 2 = 6;
-  000001001 = 8 + 1 = 9. The number is how many jobs landed today: jobs of every workspace whose
-  merge request was merged, or that sf serve found merged on their target, since midnight in sf
-  serve's time zone.
-- **Asking for a status**: a click on Zen's screen posts `POST api/coordinator/request` with `{}`
-  (strict: anything else is `400 invalid_body`), with the transport checks of every action (the
+- **Asking for a status**: `POST api/coordinator/request` with `{}` asks the coordinator for a
+  status; the dashboard's page sends none (Zen's lamps on the board only count the day's landings,
+  section Dashboard). The POST is strict (anything else is `400 invalid_body`), with the transport checks of every action (the
   cookie or the `/d/<token>/` path, the exact Origin, `application/json`), allowed from another
   device without `confirm` (it changes only a time) and refused while `sf update` drains or builds
   (`409 update_in_progress`). One request is open at a time: open while `status_requested_at` is
@@ -6496,15 +6564,12 @@ else on the dashboard writes the state, answers go to the chat.
   command running in the background and answers with `sf coordinator status <text>`, which sets
   `status_requested_at` back to null when the request is not after the status
   (`sf coordinator status --clear` leaves it: it answers nothing). The page learns of a request only
-  from `api/coordinator`: while one is open and younger than 2 minutes by the page's clock, Zen
-  thinks on every page, and the card shows nothing more; one timer per page ends it at the request's
-  time + 2 minutes, after which the screen rests and the card shows the muted line "The
-  coordinator is not answering (no status in 2 minutes)" (a `div.coord-late`, not on the card that
-  shows only "has not reported") until the next status or click. A page whose clock is skewed from
-  `sf serve`'s shows the line early or late; `sf serve`'s own 2 minutes decide whether a new
-  request opens. A click while a request is open, or while this page's last POST waits for its
-  answer, sends nothing and only lights the screen; a refusal shows the error toast `<code>:
-  <message>`, a failure without an answer "The request for a status failed (<message>).".
+  from `api/coordinator`: while one is open and younger than 2 minutes by the page's clock the card
+  shows nothing more; one timer per page ends it at the request's time + 2 minutes, after which the
+  card shows the muted line "The coordinator is not answering (no status in 2 minutes)" (a
+  `div.coord-late`, not on the card that shows only "has not reported") until the next status or
+  request. A page whose clock is skewed from `sf serve`'s shows the line early or late; `sf
+  serve`'s own 2 minutes decide whether a new request opens.
 
 ### Pins
 
@@ -6513,13 +6578,11 @@ mean on the dashboard: they click the thing, a numbered pin (📍1, 📍2, …) 
 optional note, and the coordinator reads the same pins with `sf pins` and sees their markers on a
 screenshot. Nothing leaves the machine.
 
-- **On and off.** The top bar's *Point* button (pressed while the mode is on) or Shift+P on any
-  page (not while the focus is in a text field) turns it on or off; Escape leaves it, before any
+- **On and off.** Shift+P on any page (not while the focus is in a text field) turns it on or off; Escape leaves it, before any
   other Escape action. While it is on the cursor is a crosshair and the element under the pointer
   gets an outline (a box over it; nothing is added to the element).
 - **No action.** While the mode is on, a press, release, click, double click, middle click or drag start on
-  anything but the pins' own elements (the Point button, the panel, the note field, the 📍 N
-  button) is stopped on `window` in the capture phase, so the element's own action never runs: no
+  anything but the pins' own elements (the panel, the note field, the 📍 N button) is stopped on `window` in the capture phase, so the element's own action never runs: no
   request, no navigation. The click places a pin (`POST api/pins`: the page's hash, a selector, the
   element's text with its white space folded, at most 200 characters, and its position), unless it
   is on the page itself or the note field is open; then a note field opens next to it: Save (or
@@ -6713,28 +6776,34 @@ The home (SF-226, `web/home.ts`) puts what the user must do on top: what needs t
 coordinator. It is a view beside the board, under the same top bar; the board stays the first
 screen (the empty hash).
 
-- **Two main views.** `#board` holds the top bar, the hint, the Coordinator card, the home (`#home`)
-  and the columns (`#cols`); the home shows `#home` and hides `#cols`, the board the opposite.
+- **Two main views.** `#board` holds the top bar, the hint, the home (`#home`, with the
+  Coordinator card) and the columns (`#cols`, with the search); the home shows `#home` and hides
+  `#cols`, the board the opposite.
   `showMain` shows one (it leaves a job page and closes the drawer, hides the other pages, draws,
   and focuses the card that opened the page left); `back()` shows the board, as every Back did
   before, and `openHome()` the home.
 - **Addresses.** `#home` is the home and `#board` the board. The board, the first view, is written
-  as the empty hash; an empty or unknown hash shows it.
+  as the empty hash, or `#board?ws=<name>&q=<text>` with a filter or a search; an empty or unknown
+  hash shows it.
 - **The tabs.** *Home* comes before *Board* in the top bar and in the page select below 1100 px;
-  the tab of the view shown is current, and the select shows it after any choice. "N waits for
-  you" scrolls Needs you into view on the home, Your turn on the board.
-- **The Coordinator card** is one element, moved by `placeCoordinator` to the view shown: right
-  after Needs you on the home, right before the columns on the board. Moving it reads nothing:
-  `api/coordinator` is still read once per `coordinator` event. On the home the card is bare: its
-  title stands above its box, as Needs you's heading stands above its cards.
-- **Needs you**, oldest first: the jobs of Your turn (`needs_human`, `ready_for_human_review`,
-  `handed_over`, `paused`) of the workspaces the filter shows, by the time of their last state
-  change, the earliest first (a tie by key), with their count; none: "Nothing waits for you.".
+  the tab of the view shown is current, and the select shows it after any choice. Home's count is
+  what needs the user in every workspace: the jobs below but the paused ones, whatever the filter,
+  and the plans whose planner waits for an answer (those show on the board's Needs you).
+- **The Coordinator card** sits beside Needs you on the home only; the board has none. It is
+  bare: its title stands above its box, as Needs you's heading stands above its cards.
+- **Needs you**, oldest first: the jobs that wait for the user (`needs_human`,
+  `ready_for_human_review`, `handed_over`, and `paused` with its *Resume*; not one the factory
+  lands by itself) of the workspaces
+  the filter shows, by the time of their last state change, the earliest first (a tie by key), with
+  their count; none: "Nothing waits for you.".
   A card is the board's card (the workspace's stripe, a click opens the job's Stream) with the key,
   the workspace chip, a stop's code, how long it waits ("30 min ago", "Waiting since <time>" as its
   title), the title, the job page's sentence with a full stop (the colour of its kind: an error,
-  a question, ready, or none for a paused job), the note of a refused hand-over or of a changed
-  Task file, and Your turn's buttons and last outcome. The buttons are the board's, through the
+  a question or ready), the note of a refused hand-over, and its buttons and last outcome: the
+  stop table's button (*Retry review* and *Retry* are sent at once; *Push again* and a
+  handed-over job's *Review the MR and push* open the Approve confirmation), *Review the MR and
+  push* (the Merge request screen) on a branch ready for review, *Create merge request…* beside it
+  when the branch is prepared, and *Merged — archive* on a handed-over job. The buttons go through the
   page's one delegated click listener; the home decides no rule of a stop and reads nothing from
   the server: the board's drawing draws it, so it follows the stream, the 15 s refresh and the
   one-minute tick, and a focused card keeps the focus.
@@ -6751,16 +6820,13 @@ The dashboard works from a phone (360-430 px wide) and a tablet (768 px) with no
 sideways (SF-119). Below 768 px the page is a phone; from 768 to 1023 px the board is a tablet's
 and the other pages keep their desktop layout, which fits there; from 1024 px nothing changes.
 
-- **Board.** Below 768 px the columns are one list: Your turn, Implementing, Reviewing, Queue,
-  Done; from 768 to 1023 px two columns (Your turn | Implementing, Reviewing | Queue, Done). Each
-  column heading is a button (▾ or ▸ before it) that folds its column, at every width; the folded
-  columns are kept in localStorage (`sf-board-folded`), a dependency chip pointing into a folded
-  column unfolds it, and j / k pass over a folded column's cards. A queued card's ⋯ menu has
-  *Move up* and *Move down* (one place, as Alt+Up / Alt+Down and drag and drop, which stay); the
-  drag hint is hidden on a phone.
-- **Top bar.** Below 1100 px its second row holds the page select and the workspace select; on a
-  phone it is no longer sticky and scrolls away with the board, and the factory pill's popover
-  opens across the screen under it (below 560 px).
+- **Board.** Below 768 px the search sits above one list: Needs you, Working, Waiting, Landed
+  today; from 768 to 1023 px the columns sit two by two (Needs you | Working, Waiting | Landed
+  today). The folded groups (Paused, Stopped, Pushed, Not in the queue, Drafts, From the archive)
+  open with their heading, at every width.
+- **Top bar.** Below 1100 px its second row holds the page select (the seven destinations) and the
+  workspace select; on a phone it is no longer sticky and scrolls away with the board, and the
+  health details open across the screen under it (below 560 px).
 - **Job page.** The header shows the whole title on its own line and the Stream / Changes / Merge
   request switch across the row (the key hints are hidden on a phone; the keys work). A Stream
   row's time and actor sit above its text, which takes the whole width (a stop panel and its
@@ -6773,13 +6839,13 @@ and the other pages keep their desktop layout, which fits there; from 1024 px no
   above the diff and folds behind its *▾ Files* button. Choosing a file folds it so the diff is in
   view; `/` and the arrow keys open it again.
 - **Touch.** On a phone, and on any device without hover (a tablet), buttons, the switch, the
-  stepper, the column headings, the tree rows and the fields are at least 44 px high, fields use
+  stepper, the group headings, Waiting's "N of M running", the More menu's items, the search, the
+  selects, the health dot, the tree rows and the fields are at least 44 px high, fields use
   16 px text (so iOS does not zoom), and the composer and the Merge request bar show the reasons of
   their disabled buttons as text ("Off: Pause, Abort… (a confirmation is open: confirm or cancel it
   first.)"). A tap shows what a hover shows: on a text with a title (the workspace chip, a title
   cut with an ellipsis, a time, a dependency chip's state) its detail appears in the toast, and
-  the Merge request tab without MR text says why. A desktop with a mouse is unchanged, apart from
-  the column headings' fold marks and the Move up / Move down items.
+  the Merge request tab without MR text says why. A desktop with a mouse is unchanged.
 - **Keys.** Every key works at every width (j, k, G, s, c, m, n, p, F7, Shift+F7, Shift+P, /, Escape,
   Ctrl+Enter, Ctrl+S, Alt+Up / Alt+Down, the tree's keys); the new controls are buttons reached by
   Tab.
@@ -6802,16 +6868,21 @@ starts the dashboard in-process on a free loopback port over a state directory o
 in the states the tests need, the planned tickets SF-T1 to SF-T4 with their queue and history),
 with fake actions, setup and run queue that record each call and answer as the real ones do, and a
 temporary Git repository registered under a temporary `SF_CONFIG_DIR` (your registry is never
-read). They cover the board (columns and cards by state, a stop that is a decision, a dependency
-chip, no console error or failed request while it loads), the run queue's controls (the stepper,
-Add to queue and Remove from queue, Alt+Up and Alt+Down, drag and drop), the job page (Stream,
+read). They cover the board (the four columns and the cards by state, each job card with at most
+one button, a stop that is a decision and its *Open the decision*, a dependency chip, no console
+error or failed request while it loads), the run queue's controls (Waiting's "N of M running" and
+its stepper, Add to queue, Remove from queue… with its confirmation, Alt+Up and Alt+Down, drag and
+drop), the top bar (More and each of its pages, Settings and its Workflow and Skills links, Home
+with Needs you), the search (`#board?ws=…&q=…` in the URL without new history entries, a reload,
+Back and Forward), the job page (Stream,
 Changes with its tree's keys, Merge request with Ctrl+S), the planned ticket page (the Task file,
 Edit and Save, Ctrl+S, the history), the Stats page (its chart boxes side by side and stacked at
 390 px, its contrast), Escape and Ctrl+Enter in the composer, light and dark with a contrast of at
 least 4.5:1, and a 390 x 844 window, and the job page's Stream at 600, 1200 and 2000 px (full
 width, long tool rows cut with an ellipsis, long outputs wrapped, no sideways scroll), and the phone
-and tablet layout at 360, 390 and 768 px (no sideways scroll on any screen, the board as one list,
-44 px buttons, Changes unified, SF-119), the ready panel at 360 and 390 px (its row wraps with 44 px
+and tablet layout at 360, 390 and 768 px (no sideways scroll on any screen, also with a search and
+every group open, the board as one list and two by two at 768 px, 44 px buttons, the page select's
+seven destinations, Changes unified, SF-119), the ready panel at 360 and 390 px (its row wraps with 44 px
 buttons and no sideways scroll; More ▾ a sheet inside the screen that Escape closes) and at 768 and
 1200 px (More ▾ above its toggle), with the hand-over off and on, and point mode (section Pins,
 SF-211: a click on a card's
@@ -6833,10 +6904,9 @@ the bar alone with the factory's message, no window, Shift+P still the dashboard
 bar), and the Coordinator card (`test/browser/coordinator.test.ts`, a status of 1,500 to
 2,000 characters as the coordinator writes it and the chat's link: at 1280 px on the home its title
 and box line up with Needs you's heading and first card within 1 px, the footer's age and *Open the
-chat* share a row within 2 px with the button at the right, Enter on the focused *Show all* opens
-and closes the status and keeps the focus, and collapsed above the board's columns the card is at
-most 220 px high; at 360 and 390 px neither the home nor the board scrolls sideways, open or not,
-and the footer keeps its row). A failing
+chat* share a row within 2 px with the button at the right, and Enter on the focused *Show all*
+opens and closes the status and keeps the focus; at 360 and 390 px neither the home, open or not,
+nor the board scrolls sideways, and the footer keeps its row). A failing
 test saves a screenshot to `dist/test-results/<file>-<test name>.png` and prints its path. They
 run headless; `SF_BROWSER_HEADED=1 npm run test:browser` shows the window. A check that fails
 because of a defect in the factory's own code is kept and marked as a node:test todo until the
@@ -6849,30 +6919,36 @@ against the prototype, the flows below) is still checked by hand. With `sf serve
 `SF_CLAUDE` pointing at `dist/test/support/fake-claude.js` (or a real job you are willing to
 end), in a browser:
 
-1. Board: open the URL of `sf dashboard --open` next to `docs/design/dashboard-v3/prototype-full.html`
-   of the branch `prototype-dashboard-v3`: the same top bar, columns and cards, in light and dark
-   (the OS scheme) and at phone width (below 768 px the columns stack with Your turn first). Five
-   columns with their counts; each job is in the column of its state; a running card has the Now
-   line and the tool calls, and its time moves every 15 s; a stopped one its reason, its code and
-   one button. The workspace filter keeps one workspace's cards; two workspaces' cards differ at a glance by their stripes, and each card names its
-   workspace. Dependencies: a Queue card whose Task file has `lands_after:` an open ticket shows
-   Waits for with its chip; hovering it outlines that ticket's card and dims the rest; its chip
-   scrolls to that card. Narrow the window: no Queue card overlaps the next column, keys do not
-   wrap. With more than eight finished
-   jobs Done shows eight and *Show all N*, which expands the column in place. The factory pill's
-   popover shows the checks and, with the run queue, "Run up to N jobs at once", its status and the
-   reset rule with the queue's rule checked; it closes on Escape or a click outside (SF-072, SF-160).
-2. Start: on a Queue card with a written Task file click Start: the dialog names the workspace,
-   the ticket and the base branch; Cancel sends nothing (`sf status` unchanged). Confirm: the toast
-   at the top says the job started and goes after 6 s, and the card appears under Implementing,
-   then moves to Reviewing and Your turn as the job goes on, without a reload. A skeleton shows
-   "waiting for the plan" and no Start; a refused Start (a branch that exists: `branch_exists`)
-   shows the code and message in the toast, which stays until × or Escape. Run queue (SF-071):
-   set the limit to 1 with −; *Add to queue* on two written tickets: the first starts by itself, the
-   second waits ("1 running · 0 slots free"); drag the second above another queued card, or Alt+Up
-   on it: its position changes after the server's answer; once the first job is ready for review the
+1. Board: open the URL of `sf dashboard --open` next to `web/DESIGN.md`, in light and dark (the OS
+   scheme). The top bar holds Home (with its count), Board, Settings, More, the health dot (grey
+   with "Checking…" until the first check, then green or red; a click shows the details, Escape or
+   a click outside closes them), the workspace filter and New ticket; below 1100 px the page select
+   lists the seven destinations. Four columns with their counts, an empty one shrunk to its name
+   and 0; each job is in the column of its state, each job card with at most one button; a Working
+   card shows its step, the thin progress and the cost, which move every 15 s; a Needs you card
+   what it waits for, how long, and one button. The workspace filter keeps one workspace's cards;
+   two workspaces' cards differ at a glance by their stripes, and each card names its workspace.
+   Type in the search: the cards narrow to the matching keys and titles, the URL becomes
+   `#board?q=…`, a reload keeps it, and Earlier landings and From the archive show under Landed
+   today; `/` puts the focus in the search. Dependencies: a Waiting row whose Task file has
+   `lands_after:` an open ticket shows Waits for with its chip; queued, it is under After other
+   Tasks land; hovering it outlines that ticket's card and dims the rest; its chip scrolls to that
+   card. Narrow the window: no card overlaps the next column, keys do not wrap; below 768 px the
+   search sits above one list, Needs you first. Landed today lists the Tasks merged today, and
+   Zen's lamps at its right spell their count in binary.
+2. Start: click a queued Waiting row with a written Task file: it expands; *Start now…* names the
+   Task, the workspace and the base branch, and how many queued tickets it passes; Cancel has the
+   focus and sends nothing (`sf status` unchanged). Confirm: the toast at the top says the job
+   started and goes after 6 s, and the card appears under Working, its step going from Implementing
+   to Reviewing, then under Needs you as the job goes on, without a reload. A draft shows *Open the
+   plan* only; a refused start (a branch that exists: `branch_exists`) shows the code and message
+   in the toast, which stays until × or Escape. Run queue (SF-071): open "N of M running" in
+   Waiting's heading and set the limit to 1 with −; *Add to queue* on two written tickets under Not
+   in the queue: the first starts by itself, the second waits ("0 slots free"); drag the second
+   above another queued row, or Alt+Up on it: its position changes after the server's answer;
+   *Hold the queue* and *Release the queue* act at once; once the first job is ready for review the
    second starts by itself.
-3. Planned ticket page: click a Queue card: the page opens full width, the URL ends in `/ticket`;
+3. Planned ticket page: click a Waiting row not in the queue (or *Open the plan*): the page opens full width, the URL ends in `/ticket`;
    compare it with the prototype's planned ticket (`prototype-full.html`; its queue part is not
    here, and its Images card has no "choose a file", SF-064), in light and dark. Preview shows the Task body as Markdown without the
    front matter; a line `<script>alert(1)</script>` shows as that text, nothing runs; a link
@@ -6882,7 +6958,8 @@ end), in a browser:
    and "Edited by you" in History. Edit again, then rewrite the file with `write_task` (or by
    hand) and Save: "Not saved: the Task file changed…", Reload shows the new file; History says
    "Changed outside the factory" for a change by hand. Escape goes back to the board, the focus on
-   the card. Archived → Task shows an archived file in the drawer.
+   the card. Search for an archived ticket: its row under From the archive shows the archived file
+   in the drawer, with Restore and Delete….
    Images (SF-064): take a screenshot and press Ctrl+V on the page (not in a text field): it
    uploads, the toast says "Attached 1.png.", and the Images card shows it; a click opens it whole
    in a new tab. Drop a JPEG and a text file renamed `.png` on the area: the JPEG is attached, the
@@ -6891,7 +6968,7 @@ end), in a browser:
    removes one. In New ticket paste two screenshots into "What you want": two thumbnails `1.png`,
    `2.png` with ×; Create: `.software-factory/<ticket>/1.png` and `2.png` exist, and the ticket's
    first message names them.
-   Check: on the page click Check the plan (or Check in a card's ⋯ menu): "Checking…", then the
+   Check: on the page click Check the plan: "Checking…", then the
    verdict a few minutes later without a reload. Save a change: the check says "The plan changed
    after this check", and Start now's dialog says "Task check: stale" (and what the ticket waits
    for) and starts once confirmed; the page moves to the job's Stream.
@@ -6913,40 +6990,43 @@ end), in a browser:
    and says the files stay; Cancel: `sf status` is unchanged. Open it again: the discard box is
    unchecked; tick it: the button reads "Abort and discard the branch"; Cancel and reopen:
    unchecked again. Confirm a plain abort on a job you can lose: "Aborted; the branch … stays";
-   the card moves to Done.
-8. Approve: on a Your turn card in `ready_for_human_review` click *Review the MR and push*: the
-   job's Merge request screen opens (no dialog); *Push branch only*: "Pushed …" with the title and
-   the merge request link (or the note to open it by hand); the card moves to Done. In the ready
-   panel's More ▾ *Approve without review…* still opens the approve dialog; on a `handed_over` card *Review the MR and
-   push* opens the job's page with it.
-9. Retry review (a fake review scripted to fail): the job is under Your turn with "Claude review
-   could not run" in red and *Retry review* on its card; click it: the card moves to Reviewing.
+   the card moves to Needs you, folded under Stopped.
+8. Approve: on the board's Needs you card of a job in `ready_for_human_review` click *Review* (or
+   *Review the MR and push* on the Home's card): the job's Merge request screen opens (no dialog);
+   *Push branch only*: "Pushed …" with the title and the merge request link (or the note to open it
+   by hand); the card moves to Pushed, waiting for merge, and once merged to Landed today. In the
+   ready panel's More ▾ *Approve without review…* still opens the approve dialog; on the Home's card
+   of a `handed_over` job *Review the MR and push* opens the job's page with it.
+9. Retry review (a fake review scripted to fail): the job is under Needs you with "Claude review
+   could not run" in red and *Restart or archive* on its board card, *Retry review* on its Home
+   card; click *Retry review*: the card moves to Working, Reviewing.
    A decision stop (`gate_rounds`, below) is never red.
 10. Switching: start a say or an approve and open another job before the answer: that job's
    controls, status and draft are untouched; open the first again: the outcome is there.
 11. Unknown outcome: with DevTools offline (or `sf serve` stopped) send a message: "outcome is
    unknown", the draft stays and Send, Approve… and Abort… stay off with a reason; the read fails
    and Refresh state appears; back online, click it: the state is current and nothing was
-   re-sent. The same for Start: offline, confirm a Start: its outcome is unknown and Start stays
+   re-sent. The same for Start now…: offline, confirm a start: its outcome is unknown and Start now… stays
    off for that ticket until the board is read again; nothing is re-sent.
-12. Reconnect: stop `sf serve` with the page open: after 30 s the factory pill shows "sf serve does not answer" and no request
+12. Reconnect: stop `sf serve` with the page open: after 30 s the health dot turns red with "sf serve does not answer" and no request
    is re-sent; start it again and reopen the page with the new URL (the old token is 404).
 13. Setup: with an empty registry (`SF_CONFIG_DIR` pointing at an empty directory) the board says
-   to add a workspace; Workspaces opens the drawer with the Add form; add a throwaway repository by
+   to add a workspace; Settings opens the Workspaces drawer with the Add form; add a throwaway repository by
    its path (a wrong path shows the refusal in place). New ticket with a key, a title and two lines
    of request writes `.software-factory/<key>.md` as a skeleton (`## Status: waiting for the
-   Context owner`, no request text): the dialog closes and the board scrolls to the new Queue card,
-   highlighted, with "waiting for the plan". Its page has *Open the ChatGPT conversation ↗*: a new
+   Context owner`, no request text): the dialog closes and the board scrolls to the new row under
+   Drafts, highlighted, marked `draft`. Its page has *Open the ChatGPT conversation ↗*: a new
    tab on chatgpt.com with your words in the first message (press Enter if it stays there); Copy
-   puts the first message on the clipboard; History says "Created by you". Once ChatGPT wrote the Task file, Start
-   appears on the card. *Plan with: Claude Code* on the page: the ChatGPT link goes from the header
+   puts the first message on the clipboard; History says "Created by you". Once ChatGPT wrote the
+   Task file, the row leaves Drafts. *Plan with: Claude Code* on the page: the ChatGPT link goes from the header
    and the card, the card says where to paste, and the first message starts "Use the
    software-factory MCP server."; a new ticket created with *Claude Code, in a planner session*
    opens that way; with the workspace's planning copy set up and trusted (`sf planner setup app`,
    `sf planner trust app`), its Create & plan shows "Starting the planner…", then the running
    session with End, and once the planner first waits for you *Open the planner session ↗* (card
-   and header) opens it on claude.ai, from the phone too; End asks, then the card says "The planner
-   session ended.". Remove on a workspace with a live job is off with the reason. Nowhere on
+   and header) opens it on claude.ai, from the phone too, and the plan is under the board's Needs
+   you with "The planner waits for your answer" until you write to the planner; End asks, then the
+   card says "The planner session ended.". Remove on a workspace with a live job is off with the reason. Nowhere on
    the page is there a Reviewer line, a reviewer setup, Nudge, Send test event or Subscriptions.
 14. With a prototype in `<planning folder>/prototypes/<ws>/<ticket>/` (any single HTML file named
    like `try-it.html`), open the ticket's page on the desktop and at 390 px on the phone: the card
@@ -6989,10 +7069,11 @@ end), in a browser:
    least 44 px high. On a phone a ready job's row wraps with *Abort…* at the right end of its last
    line; More ▾ opens as a sheet and Esc closes it.
 18. Accept and prepare MR (a fake Codex scripted to ask for fixes past `SF_GATE_MAX_ROUNDS=1`): the
-   job is under Your turn with "Codex round limit reached", `gate_rounds` and *Decide N findings*;
+   job is under Needs you with "Codex round limit reached", `gate_rounds` and *Open the decision*
+   (*Decide N findings* on the Home);
    its page's stop block says "Your decision" (never red) with the last gate's findings, and the
    composer offers *Accept and prepare MR* first; its confirmation lists the Codex items; Cancel
-   sends nothing; confirm: the job goes to MR preparation and Your turn, the Stream shows the state
+   sends nothing; confirm: the job goes to MR preparation and Needs you, the Stream shows the state
    changes, and Merge request lists the Codex items not applied.
 19. Simplification (a fake simplification pass scripted to suggest something): the stop block says
    "Your decision" with each suggestion (its path, what, why and the lines it saves) and no error
@@ -7145,7 +7226,7 @@ landed, live branches not landed, and mine needing attention: not landed with sh
 than 10 commits behind), `GET api/digests/<id>` reads one, `POST api/digests/run` (`{}`) starts a
 manual run.
 
-**The page** (`#digest`, the header's Digest; `web/reports.ts` the page and the Repositories tab,
+**The page** (`#digest`, Digest in the top bar's More menu; `web/reports.ts` the page and the Repositories tab,
 `web/digest-brief.ts` the Brief, the languages and the schedule line): the period, the cost,
 Generate now (the page polls every 10 s while a run goes and opens the new digest) and the earlier
 digests. Under the period line the schedule: "Updates at 08:30 · 10:45 (weekdays)" (or "(every

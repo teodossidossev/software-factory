@@ -1,14 +1,13 @@
-// health.js, the health checks of the top bar's factory pill, built from web/health.ts into
-// dist/web/: its dot is red when a health check is down ("N down"), else yellow while one is being
-// recovered ("recovering"), else yellow while one warns ("warning": no usable classic proof, or one
-// more than 24 hours old), else green ("off", not configured, counts as green), grey with no
-// words before the first checks; its title and accessible label say the same in words. A click opens
-// the popover under it: "N of M checks down · checked <age>", the failing checks with their detail
-// and since, then the passing ones one line each, read again from api/health; the popover's run
-// queue part is header.js's. Escape and a click outside close it (routing.js). The stream's health
-// events (main.js) bring the checks; a stream lost for more than 30 s turns the pill red: sf serve
-// does not answer. A classic script, loaded before main.js, sharing the page's globals with the
-// others: no import or export.
+// health.js, the health checks of the top bar's health dot, built from web/health.ts into
+// dist/web/: grey with "Checking…" beside it until the first check has run; then green only when
+// every enabled check passes ("off", not configured, is not enabled), and red when one is down,
+// recovering or warning (no usable classic proof, or one more than 24 hours old), or when the
+// stream stays lost for more than 30 s (sf serve does not answer). Its title and accessible label
+// say the same in words. A click opens the health details under it: "Checking…" before the first
+// check, then "N of M checks down · checked <age>", the failing checks with their detail and since,
+// then the passing ones one line each, read again from api/health. Escape and a click outside close
+// it (routing.js). The stream's health events (main.js) bring the checks. A classic script, loaded
+// before main.js, sharing the page's globals with the others: no import or export.
 'use strict';
 
 // How long the stream may be lost before the pill says sf serve does not answer.
@@ -27,27 +26,26 @@ interface HealthPage {
 
 const health: HealthPage = { checks: null, at: null, lost: false, lostTimer: null, open: false };
 
-// The pill's colour, its words in the bar and its words in full (its title and label).
-function healthLight(): { colour: 'red' | 'yellow' | 'green' | 'unknown'; short: string; words: string } {
-  if (health.lost) {
-    return { colour: 'red', short: 'sf serve does not answer', words: 'Factory health: sf serve does not answer' };
-  }
+// Whether a check has run: the checks of an event or a read, at least one.
+const healthChecked = (): boolean => health.checks !== null && health.checks.length > 0;
+
+// The dot's colour, its words beside it ("Checking…" only) and its words in full (its title and
+// label). The lost stream counts once checks have arrived; before, the dot stays grey.
+function healthLight(): { colour: 'red' | 'green' | 'unknown'; short: string; words: string } {
   const checks = health.checks;
   if (checks === null || checks.length === 0) {
-    return { colour: 'unknown', short: '', words: 'Factory health: not checked yet' };
+    return { colour: 'unknown', short: 'Checking…', words: 'Factory health: checking…' };
+  }
+  if (health.lost) {
+    return { colour: 'red', short: '', words: 'Factory health: sf serve does not answer' };
   }
   const of = (status: HealthStatus): HealthCheck[] => checks.filter((check) => check.status === status);
   const labels = (status: HealthStatus): string => of(status).map((check) => check.label).join(', ');
-  if (of('down').length > 0) {
-    return { colour: 'red', short: `${of('down').length} down`, words: `Factory health: down: ${labels('down')}` };
+  const failing = FAILING.filter((status) => of(status).length > 0);
+  if (failing.length > 0) {
+    return { colour: 'red', short: '', words: `Factory health: ${failing.map((status) => `${status}: ${labels(status)}`).join('; ')}` };
   }
-  if (of('recovering').length > 0) {
-    return { colour: 'yellow', short: 'recovering', words: `Factory health: recovering: ${labels('recovering')}` };
-  }
-  if (of('warning').length > 0) {
-    return { colour: 'yellow', short: 'warning', words: `Factory health: warning: ${labels('warning')}` };
-  }
-  return { colour: 'green', short: '', words: 'Factory health: everything works' };
+  return { colour: 'green', short: '', words: 'Factory health: every check passes' };
 }
 
 // The checks shown with their detail and since: down, recovering and warning (the Classic engine's
@@ -68,9 +66,9 @@ const checkedAge = (): string => ago(health.at ?? Date.now());
 function renderHealthPanel(): void {
   const checks = health.checks ?? [];
   const down = checks.filter((check) => check.status === 'down').length;
-  byId('health-head').textContent = checks.length === 0 ? 'No check has run yet.' : `${down} of ${checks.length} checks down · checked ${checkedAge()}`;
+  byId('health-head').textContent = !healthChecked() ? 'Checking… The first checks come with the page\'s connection to sf serve.' : `${down} of ${checks.length} checks down · checked ${checkedAge()}`;
   const rows: HTMLElement[] = [];
-  if (health.lost) {
+  if (health.lost && healthChecked()) {
     rows.push(el('li', 'hlost', 'sf serve does not answer: the checks below are the last ones it sent.'));
   }
   // The failing checks first, each with its detail and since; then the others one line each.
@@ -92,15 +90,14 @@ function renderHealthPanel(): void {
   byId('health-list').replaceChildren(...rows);
 }
 
-// The pill: its colour, its words, its title and label (with the running count header.js wrote).
+// The dot: its colour, its words, its title and label.
 function renderPill(): void {
   const pill = byId('health-light');
   const { colour, short, words } = healthLight();
   pill.className = `hlight ${colour}`;
   byId('health-words').textContent = short;
-  const label = `${words} · ${byId('health-run').textContent}`;
-  pill.title = label;
-  pill.setAttribute('aria-label', label);
+  pill.title = `${words}${words.endsWith('…') ? '' : '.'} Click for the details.`;
+  pill.setAttribute('aria-label', words);
   pill.setAttribute('aria-expanded', String(health.open));
 }
 

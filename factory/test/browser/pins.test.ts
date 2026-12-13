@@ -9,12 +9,18 @@
 import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import type { Locator, Request } from 'playwright';
-import { setLink } from '../../src/coordinator.js';
 import { pinsFile, readPins } from '../../src/pins.js';
 import { browserTest, eventually, type Fixture, PLANNED, WS } from './support.js';
 
 const card = (fx: Fixture, ticket: string) => fx.page.locator(`#cols .card[data-key="${WS}/${ticket}"]`);
-const pressed = (fx: Fixture): Promise<string | null> => fx.page.locator('#point-toggle').getAttribute('aria-pressed');
+// Whether point mode is on (Shift+P turns it on, SF-421 took the top bar's Point button away).
+const pressed = (fx: Fixture): Promise<string> => fx.page.locator('body').evaluate((body) => String(body.classList.contains('pointing')));
+// Opens a folded group of the board ("waiting:unqueued", "you:pushed", ...).
+async function openGroup(fx: Fixture, group: string): Promise<void> {
+  const head = fx.page.locator(`[data-group="${group}"]`);
+  await head.click();
+  assert.equal(await head.getAttribute('aria-expanded'), 'true');
+}
 
 // Every request the page sends from now on.
 function recordRequests(fx: Fixture): Request[] {
@@ -29,6 +35,19 @@ const box = async (locator: Locator): Promise<{ x: number; y: number; width: num
   return found;
 };
 
+// A marker's box: each drawing of the markers (a scroll, the page's DOM changes) replaces them, so a
+// read between two drawings finds none and reads again, for at most 5 s.
+async function markerBoxOf(marker: Locator): Promise<{ x: number; y: number; width: number; height: number }> {
+  const end = Date.now() + 5000;
+  let found = await marker.boundingBox();
+  while (found === null && Date.now() < end) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    found = await marker.boundingBox();
+  }
+  assert.ok(found !== null, 'the marker is drawn');
+  return found;
+}
+
 // A click in point mode on the element: the POST api/pins it places, answered; the pin's selector.
 async function pointAt(fx: Fixture, target: Locator, position?: { x: number; y: number }): Promise<{ id: number; selector: string; text: string }> {
   const placed = fx.page.waitForResponse((response) => response.request().method() === 'POST' && response.url() === `${fx.url}api/pins`);
@@ -40,11 +59,16 @@ async function pointAt(fx: Fixture, target: Locator, position?: { x: number; y: 
 }
 
 browserTest('pins: in point mode a click on a card\'s button and on a link runs neither, places 📍1 over the button and opens the note field; Save stores the note; Escape leaves the mode', async (fx) => {
-  await setLink(fx.state, 'https://claude.ai/chat/abc');
+  // Tall enough that the pins panel, at the bottom right, leaves the link below Needs you free.
+  await fx.page.setViewportSize({ width: 1400, height: 1200 });
   await fx.open();
+  // SF-T3's Add to queue in Not in the queue, and the pushed SF-T9's merge request link.
+  await openGroup(fx, 'waiting:unqueued');
+  await openGroup(fx, 'you:pushed');
   const button = card(fx, PLANNED.unqueued).getByRole('button', { name: 'Add to queue' });
   await button.waitFor();
-  const link = fx.page.locator('#coord a', { hasText: 'Open the chat' });
+  const href = 'https://github.invalid/acme/app/pull/7';
+  const link = fx.page.locator(`#list-you a[href="${href}"]`);
   await link.waitFor();
   const requests = recordRequests(fx);
   const popups: unknown[] = [];
@@ -62,7 +86,7 @@ browserTest('pins: in point mode a click on a card\'s button and on a link runs 
   // The marker sits at the button's top-left corner.
   const marker = fx.page.locator('#pin-layer .pin-marker', { hasText: '📍1' });
   await marker.waitFor();
-  const [markerBox, buttonBox] = [await box(marker), await box(button)];
+  const [markerBox, buttonBox] = [await markerBoxOf(marker), await box(button)];
   assert.ok(Math.abs(markerBox.x - buttonBox.x) <= 1 && Math.abs(markerBox.y - buttonBox.y) <= 1, `${JSON.stringify(markerBox)} at ${JSON.stringify(buttonBox)}`);
   // Save stores the note.
   await note.locator('textarea').fill('Should this say Queue?');
@@ -75,7 +99,7 @@ browserTest('pins: in point mode a click on a card\'s button and on a link runs 
   // A link: no navigation, no new tab; the pin is placed on it.
   const before = fx.page.url();
   const onLink = await pointAt(fx, link);
-  assert.deepEqual([onLink.id, onLink.text, fx.page.url(), popups.length], [2, 'Open the chat', before, 0]);
+  assert.deepEqual([onLink.id, onLink.text, fx.page.url(), popups.length], [2, href, before, 0]);
   // Neither element's own action ran: only the pins' requests went out.
   assert.deepEqual(requests.filter((request) => request.method() === 'POST').map((request) => request.url().slice(fx.url.length)), ['api/pins', 'api/pins/1', 'api/pins']);
   assert.deepEqual(fx.actions.calls, []);
@@ -92,9 +116,10 @@ browserTest('pins: in point mode a click on a card\'s button and on a link runs 
 browserTest('pins: the outline follows the pointer; the selector of an element with an id, with a data- attribute and with neither finds the same element after the board redraws', async (fx) => {
   await fx.open();
   const newTicket = fx.page.locator('#open-new-ticket');
+  await openGroup(fx, 'waiting:unqueued');
   const unqueued = card(fx, PLANNED.unqueued);
   await unqueued.waitFor();
-  await fx.page.locator('#point-toggle').click();
+  await fx.page.keyboard.press('Shift+P');
   const outline = fx.page.locator('#pin-outline');
   for (const target of [newTicket, unqueued.locator('.key')]) {
     const targetBox = await box(target);
@@ -147,6 +172,7 @@ browserTest('pins: the outline follows the pointer; the selector of an element w
 browserTest('pins: a marker sits at its element\'s corner and moves with a scroll; the markers show with the mode off', async (fx) => {
   await fx.page.setViewportSize({ width: 1400, height: 320 });
   await fx.open();
+  await openGroup(fx, 'waiting:drafts');
   const target = card(fx, PLANNED.skeleton);
   await target.waitFor();
   await fx.page.keyboard.press('Shift+P');
@@ -158,9 +184,10 @@ browserTest('pins: a marker sits at its element\'s corner and moves with a scrol
     const key = await box(target.locator('.key'));
     return [Math.round(key.x), Math.round(Math.max(0, key.y))];
   };
-  const markerAt = async (): Promise<[number, number]> => {
-    const found = await box(marker);
-    return [Math.round(found.x), Math.round(found.y)];
+  // Each drawing replaces the markers: one read between two drawings finds none, and reads again.
+  const markerAt = async (): Promise<[number, number] | null> => {
+    const found = await marker.boundingBox();
+    return found === null ? null : [Math.round(found.x), Math.round(found.y)];
   };
   await eventually(markerAt, await corner());
   const scrolled = await fx.page.evaluate(() => {
@@ -179,7 +206,7 @@ browserTest('pins: a marker wider than 44 px (a long id) on an element at the ri
   await fx.open();
   const marker = fx.page.locator('#pin-layer .pin-marker', { hasText: `📍${id}` });
   await marker.waitFor();
-  const [markerBox, buttonBox] = [await box(marker), await box(fx.page.locator('#open-new-ticket'))];
+  const [markerBox, buttonBox] = [await markerBoxOf(marker), await box(fx.page.locator('#open-new-ticket'))];
   const width = await fx.page.evaluate(() => window.innerWidth);
   assert.ok(markerBox.width > 44, `the label is ${markerBox.width} px wide`);
   assert.ok(buttonBox.x + markerBox.width > width, 'at the button\'s corner it would cross the right edge');

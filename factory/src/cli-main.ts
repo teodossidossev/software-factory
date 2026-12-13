@@ -92,7 +92,7 @@ import { turnLimitLine } from './turn-limit.js';
 import { watchEvents } from './watch.js';
 import { DEFAULT_BUDGET_USD, DEFAULT_TIMEOUT_MIN, positiveDecimal, runSmoke } from './live-smoke.js';
 import { INSTALLED_SF, serviceCommand } from './service.js';
-import { isPlannerWaiting, plannerCommand, plannerWaitingCommand } from './planning-copy.js';
+import { isPlannerHook, plannerCommand, plannerHookCommand } from './planning-copy.js';
 import { plannerSession, startPlanner, stopPlanner } from './planner-session.js';
 import { prototypesRoot } from './prototypes.js';
 import { watchdog } from './watchdog.js';
@@ -283,6 +283,8 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
   const socket = await listenSocket(config.stateDir, socketHandler({
     execution, queue: runQueue, checks, digests, worklog: timers.worklog, setup, mcpPort: () => boundMcpPort,
     stateDir: config.stateDir, testHooks: tests, onQueueChange: () => dashboard?.refreshSetup(), onCoordinatorChange: () => dashboard?.coordinatorChanged(),
+    // The plan's waiting mark is on the tickets payload: the open pages get the tickets again.
+    onPlannerChanged: (workspace, ticket) => dashboard?.refreshSetup([workspace, ticket]),
   }));
   let server;
   // The updating marker at the start: the jobs of a finished (restart_pending) or dead
@@ -1523,10 +1525,10 @@ function guardEnvFile(): string[] {
 async function main(argv: string[]): Promise<void> {
   applyNetDefaults(); // before any connection: a longer connect attempt (src/net-defaults.ts)
   const [command, ...rest] = argv;
-  // The planning copy's hook never fails the planner's session: an environment file that cannot be
+  // The planning copy's hooks never fail the planner's session: an environment file that cannot be
   // read or parsed is one stderr line (naming the file only) and exit 0.
-  if (command === 'planner' && isPlannerWaiting(rest)) {
-    await plannerWaitingCommand(rest, () => {
+  if (command === 'planner' && isPlannerHook(rest)) {
+    await plannerHookCommand(rest, () => {
       try {
         loadEnvFile();
       } catch { // unreadable or malformed: named by the file only, as parseEnvFile's message quotes the line

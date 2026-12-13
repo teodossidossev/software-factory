@@ -14,13 +14,14 @@ import { requestStatus } from './coordinator.js';
 import type { DashboardSetup } from './dashboard.js';
 import type { DashboardFeed } from './dashboard-changes.js';
 import { type DashboardContext, isJsonContentType, isOctetStream, jobKey, plannerSessionView, type Post, readBody, type Target } from './dashboard-context.js';
-import { ticketEntry } from './dashboard-payloads.js';
+import { discussable, ticketEntry } from './dashboard-payloads.js';
 import { type JobKey, type JobRoute, openWhileUpdating, type PostRoute, type QueueRoute } from './dashboard-routes.js';
 import { FactoryError } from './errors.js';
 import { internalError, sendJson, statusOf } from './http.js';
+import { LAST_REVIEW_STATUS } from './last-review-choices.js';
 import { addPin, changePin, PIN_CHANGE, PIN_CHANGE_SHAPE, PIN_ID, PIN_INPUT, PIN_INPUT_SHAPE, PIN_REMOVE, pinIdOf, refusePinToken, removePin } from './pins.js';
 import type { ResultStart } from './planner-session.js';
-import { WAITING_STATES, waits } from './planner.js';
+import { WAITING_STATES } from './planner.js';
 import { HANDOFF_MODES, WORKSPACE_COLORS, WORKSPACE_NAME_PATTERN } from './registry.js';
 import { SHA256 } from './plan-approval.js';
 import { REVIEW_JOB_SHAPE, reviewJobCall } from './review-job.js';
@@ -191,6 +192,8 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
       exists: key === undefined ? undefined : async () => (await jobs.read(...key)) !== undefined,
       confirm: route.confirm === true ? key?.[1] : undefined,
       refreshJob: refresh === 'job' ? key : undefined, refreshJobs: refresh === 'jobs', refreshSetup: refresh === 'setup',
+      // Only the last review's Send and Dismiss throw its code: a 409, not statusOf's 500.
+      statuses: LAST_REVIEW_STATUS,
       call: (data) => {
         const parsed = body.safeParse(data);
         return parsed.success ? () => run(parsed.data) : undefined;
@@ -247,8 +250,9 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
   // .../planner/stop (stop) ends it (DashboardPlanner.stop) for any ticket names: {stopped}, the
   // session it ended or null. POST .../planner/discuss (discuss), only for a ticket with a job
   // (else an empty 404 before the body is read): with the job read again, refused without one
-  // (job_not_found) and for a job that does not wait for the User (invalid_state), else start on
-  // the job's result at its iteration, answered as start. Every page gets the tickets again, so an
+  // (job_not_found), for a merged pushed job (job_merged) and for any other job the planner cannot
+  // discuss (invalid_state; discussable, plannerOf's rule), else start on the job's result at its
+  // iteration, answered as start; a refusal starts nothing. Every page gets the tickets again, so an
   // open ticket page reads its payload, with the session, again. None without the planner.
   function plannerPost([workspace, ticket]: [string, string], action: 'start' | 'stop' | 'discuss'): Post | undefined {
     if (planner === undefined) {
@@ -267,9 +271,12 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
         if (job === undefined) {
           throw new FactoryError('job_not_found', `There is no job for ${workspace}/${ticket}.`);
         }
-        if (!waits(job.state)) {
+        if (!(await discussable(jobs, job))) {
+          if (job.state === 'pushed') {
+            throw new FactoryError('job_merged', `${workspace}/${ticket} is merged; Discuss the result needs a job that waits for the user or for its merge.`);
+          }
           const states = `${WAITING_STATES.slice(0, -1).join(', ')} or ${WAITING_STATES.at(-1)}`;
-          throw new FactoryError('invalid_state', `The job is ${job.state}; Discuss the result needs a job that waits for the user: ${states}.`);
+          throw new FactoryError('invalid_state', `The job is ${job.state}; Discuss the result needs a job that waits for the user (${states}) or a pushed job that waits for its merge.`);
         }
         return start({ iteration: job.iteration });
       },
@@ -285,6 +292,7 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
       exists: exists[action],
       call: (data) => (BODIES[route].schema.safeParse(data).success ? run : undefined),
       refreshSetup: true,
+      statuses: { job_merged: 409 },
     };
   }
 

@@ -21,11 +21,11 @@ ticket while you do something else, then review the result in your IDE and push 
    Include `scope:` and a `## Review brief`. *Save*.
 4. Wait a minute for the automatic Task check (the card shows `checking…`, then `check: ready` or
    `not ready: …`). Read its findings on the Plan check card, fix the Task file, save again.
-5. Press **Start**, confirm. The card moves to Implementing, then Reviewing; you get a notification
-   only when you are needed. Keep your checkout clean of uncommitted changes to tracked files by the
+5. Open the ticket's row in Waiting, press **Start now…**, confirm. The card moves to Working
+   (Implementing, then Reviewing); you get a notification only when you are needed. Keep your checkout clean of uncommitted changes to tracked files by the
    time the job finishes (or commit your own work on another branch), so the hand-over can switch
    it.
-6. If the job stops (Your turn, with a reason), do what its button says
+6. If the job stops (Needs you, with a reason), do what its button says
    ([When a job stops](when-a-job-stops.md)): answer a question, accept a finding, tell it to go
    on.
 7. When it is ready, the notification says "in your checkout on `APP-12-export-the-report-as-csv`".
@@ -63,8 +63,8 @@ starting each by hand.
    ```
 
 4. The queue starts a ticket only when its Task check is `ready`. The automatic checks run by
-   themselves; fix what they find. Use *Start anyway* (`sf queue force my-app APP-14`) for a ticket
-   you want to run whatever the check says.
+   themselves; fix what they find. Use `sf queue force my-app APP-14` for a ticket you want the
+   queue to run whatever the check says, or **Start now…** on its row to start it at once.
 5. `sf serve` starts `APP-12` and, with a limit of 2, `APP-14` (it skips `APP-13`, whose card says
    "Waits for APP-12 (running)"). `sf queue list` shows the same: the limit, the running count, the
    next ticket, and what each entry waits for.
@@ -114,21 +114,21 @@ reviewing, each with a fresh context.
 Give a coordinator only what it needs: it may run `sf` commands and read the job states, but your
 tokens and `auth.env` values are never printed, and the dashboard URL is shown as `/d/<token>/`.
 
-### Zen: asking the coordinator for a status
+### Zen: what landed today
 
-A click on Zen's screen on the board's Coordinator card asks the coordinator for a status. The
-small lights blink while it thinks. The bar flickers while the new status shows. After 2 minutes
-without one the card says the coordinator is not answering.
+The coordinator's status shows on the Home, beside Needs you. Zen's lamps sit at the right end of
+the board's Landed today heading and show how many Tasks landed today.
 
-<img src="img/zen-rest.svg" alt="Zen at rest" width="120"> <img src="img/zen-thinking.svg" alt="Zen thinking" width="120"> <img src="img/zen-speaking-6.svg" alt="Zen speaking, the lights spelling 6" width="120"> <img src="img/zen-speaking-9.svg" alt="Zen speaking, the lights spelling 9" width="120">
+<img src="img/zen-rest.svg" alt="Zen with nothing landed today" width="120"> <img src="img/zen-speaking-6.svg" alt="Zen, the lamps spelling 6" width="120"> <img src="img/zen-speaking-9.svg" alt="Zen, the lamps spelling 9" width="120">
 
-At rest; thinking; speaking. While Zen speaks, the small lights left on spell a number in binary.
+Nothing landed yet; 6 landed; 9 landed. The small lamps that are lit spell the number in binary.
 Read them like a page, left to right and top to bottom: the two above the bar, the four down the
 right, then below the bar the two upper ones (left, right) and last the lower one between them;
-the first is the largest bit (256), the last is 1. Lights 000000110 = 4 + 2 = 6;
-000001001 = 8 + 1 = 9. The number is how many jobs landed today: jobs of every workspace whose
-merge request was merged, or that sf serve found merged on their target, since midnight in sf
-serve's time zone.
+the first is the largest bit (256), the last is 1. Lamps 000000110 = 4 + 2 = 6;
+000001001 = 8 + 1 = 9; from 511 on all nine are lit. The number counts every workspace, whatever
+the workspace filter or the search: the merged jobs and the landings whose merge time is today on
+your computer's clock. The bar stays at rest, the lamps change together, and a click does nothing;
+hover for "Zen: N landed today".
 
 ## 4. Planning with ChatGPT and running locally
 

@@ -51,9 +51,12 @@ async function bookmarklet(fx: Fixture): Promise<string> {
   const href = await link.getAttribute('href');
   assert.ok(href !== null && href.startsWith('javascript:'), String(href));
   await fx.page.keyboard.press('Escape');
-  assert.equal(await fx.page.locator('#point-toggle').getAttribute('aria-pressed'), 'false');
+  assert.equal(await pointing(fx.page), false);
   return decodeURIComponent(href.slice('javascript:'.length));
 }
+
+// Whether the dashboard's own point mode is on (Shift+P; the top bar has no Point button, SF-421).
+const pointing = (page: Page): Promise<boolean> => page.locator('body').evaluate((body) => body.classList.contains('pointing'));
 
 const statusOf = (page: Page): Promise<string> => page.locator('#sf-point-status').innerText();
 
@@ -146,11 +149,10 @@ browserTest('point: on the dashboard itself the bookmarklet shows its bar alone 
   assert.equal(fx.page.context().pages().length, 1);
   assert.equal(await fx.page.locator('#sf-point-toggle').isDisabled(), true);
   assert.equal(await fx.page.locator('#sf-point-open').isVisible(), false);
-  const toggle = fx.page.locator('#point-toggle');
   await fx.page.keyboard.press('Shift+P');
-  assert.equal(await toggle.getAttribute('aria-pressed'), 'true');
+  assert.equal(await pointing(fx.page), true);
   await fx.page.keyboard.press('Escape');
-  assert.equal(await toggle.getAttribute('aria-pressed'), 'false');
+  assert.equal(await pointing(fx.page), false);
   await fx.page.locator('#sf-point-close').click();
   assert.equal(await fx.page.locator('#sf-point-bar').count(), 0);
   assert.equal(fx.page.context().pages().length, 1);

@@ -159,6 +159,23 @@ export function lastReviewCount(view: LastReviewView | null): { comments: number
   return view === null ? null : { comments: view.comments.length };
 }
 
+// The comments of the last review of the job's iteration that are neither sent nor dismissed, in
+// any state of the job (the board names them on a pushed job too). Every comment of the record is
+// the factory's own: none goes to the merge request. 0 before the first iteration, without a
+// record, for a failed run, and for a record that cannot be read (logged by readRecord).
+export async function pendingReviewComments(jobs: Pick<JobStore, 'iterationDir' | 'readLastReview'>, job: Job): Promise<number> {
+  if (job.iteration < 1) {
+    return 0;
+  }
+  const record = await readRecord(jobs, job);
+  if (record === undefined || 'error' in record) {
+    return 0;
+  }
+  const choices = await readChoices(jobs, job.workspace, job.ticket, job.iteration);
+  const chosenIds = new Set([...choices.sent, ...choices.dismissed].map((item) => item.id));
+  return record.comments.filter((item) => !chosenIds.has(item.id)).length;
+}
+
 // How the message writes a comment's kind.
 const KIND_WORDS: Record<CommentKind, string> = { change: 'change', question: 'question', follow_up: 'follow-up' };
 
@@ -168,13 +185,17 @@ export function lastReviewMessage(iteration: number, comments: LastReviewComment
   return [`From the last review of iteration ${iteration}:`, ...lines].join('\n');
 }
 
+// The HTTP status of this module's own refusal (the dashboard's last-review-send and -dismiss).
+export const LAST_REVIEW_STATUS: Readonly<Record<string, number>> = { review_changed: 409 };
+
 // The view the job shows now at the page's iteration and the comments the page chose, in the
-// record's order. Refused: no view at that iteration (invalid_state); no ids, an id given twice or
-// not among the shown comments (invalid_content).
+// record's order. Refused: the job shows no last review now (it moved on or never had one) or shows
+// one of another iteration than the page acted on (review_changed, a page older than the job); no
+// ids, an id given twice or not among the shown comments (invalid_content).
 async function chosen(jobs: ChoicesJobs, workspace: string, ticket: string, iteration: number, ids: string[], job: Job): Promise<LastReviewComment[]> {
   const view = await shownLastReview(jobs, job);
   if (view === null || view.iteration !== iteration) {
-    throw new FactoryError('invalid_state', `The job for ${workspace}/${ticket} shows no comments of a last review at iteration ${iteration}.`);
+    throw new FactoryError('review_changed', `The job for ${workspace}/${ticket} shows no comments of a last review at iteration ${iteration}: reload the page.`);
   }
   if (ids.length === 0) {
     throw new FactoryError('invalid_content', 'Choose at least one comment.');

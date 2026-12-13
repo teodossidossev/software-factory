@@ -35,6 +35,7 @@ function openStream(): void {
   source.addEventListener('coordinator', () => void readCoordinatorCard());
   source.addEventListener('jobs', (message: MessageEvent<string>) => {
     state.jobs = jobsOf(message.data);
+    state.landings = landingsOf(message.data);
     state.jobsSeen += 1;
     // A start whose board read failed is settled by this one.
     for (const [ticket, hold] of state.startHolds) {
@@ -42,8 +43,6 @@ function openStream(): void {
         state.startHolds.delete(ticket);
       }
     }
-    // The Coordinator card's Zen lights flash when the list changed (coordinator.js).
-    coordZenOnJobs(state.jobs);
     renderJobs();
     if (ui.pending) {
       route();
@@ -357,9 +356,6 @@ function init(): void {
       });
     }
   }
-  // The board's folded columns.
-  board.folded = readFolds();
-  applyFolds();
   document.addEventListener('visibilitychange', scheduleRefresh);
   byId('toast').addEventListener('mouseenter', () => {
     state.toastHover = true;
@@ -452,6 +448,9 @@ function init(): void {
   document.addEventListener('dragover', onPageDrag);
   document.addEventListener('dragleave', onPageDrag);
   document.addEventListener('drop', onPageDrop);
+  // The archived Task's Restore and Delete… in the drawer.
+  byId('task-restore').addEventListener('click', () => void restoreShownTask());
+  byId('task-delete').addEventListener('click', deleteShownTask);
   byId('ticket-ok').addEventListener('click', () => void submitTicketConfirm());
   byId('ticket-cancel').addEventListener('click', closeTicketConfirm);
   byId('ticket-confirm').addEventListener('keydown', (event) => {
@@ -461,10 +460,10 @@ function init(): void {
     }
   });
 
-  // The top bar and its factory pill with the health checks.
+  // The top bar and its health dot.
   initHeader();
   initHealth();
-  // Point mode: the Point button, Shift+P, the pins' markers and panel (pins.js).
+  // Point mode: Shift+P, the pins' markers and panel (pins.js).
   initPins();
   renderSetup();
   // The worklog's first read: the tab and the settings section show it once it answers.
@@ -488,6 +487,7 @@ function init(): void {
 function load(): void {
   getText('api/jobs').then((text) => {
     state.jobs = jobsOf(text);
+    state.landings = landingsOf(text);
     // The port is known now: the worklog's command field may be editable (worklog.js).
     worklogPortKnown();
     renderBoard();

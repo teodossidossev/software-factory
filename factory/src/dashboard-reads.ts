@@ -1,4 +1,5 @@
-// The dashboard's reads: the GET route table (the page's files, the JSON payloads, a job's
+// The dashboard's reads: the GET route table (the page's files, the JSON payloads, the Board's
+// search of landings, a job's
 // detail, Stream, MR text, Merge request screen, Changes and iteration files, a command step's
 // evidence file, the Stats page, the Goals page, the Workflow page, the
 // digests, the daily worklog, the health checks, the coordinator's state, a workspace's vision page, a ticket's
@@ -9,6 +10,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { type CoordinatorQuestion, type CoordinatorState, readCoordinator } from './coordinator.js';
 import { type DashboardContext, iterationParam, jobKey, matchPath, noQuery, plannerSessionView } from './dashboard-context.js';
+import { landingsOf } from './dashboard-landings.js';
 import { jobDetail, planOf, ticketEntry, ticketsPayload, workspacesPayload } from './dashboard-payloads.js';
 import { readWorkflowView } from './dashboard-workflow.js';
 import { workflowOverlayRead } from './dashboard-workflow-editor.js';
@@ -102,8 +104,9 @@ export function readHandlers(ctx: DashboardContext) {
   const getRoutes: GetRoute[] = [
     ...[...files].map(([pattern, file]): GetRoute => ({ pattern, handler: ({ res }) => body(res, file.type, file.body) })),
     { pattern: 'api/jobs', handler: async ({ res, remote }) => sendJson(res, 200, await jobsOf(remote)) },
+    { pattern: 'api/landings', handler: ({ res, query }) => landingsSearch(res, query) },
     { pattern: 'api/workspaces', handler: async ({ res }) => sendJson(res, 200, await workspacesPayload(setup, ctx.stateDir)) },
-    { pattern: 'api/tickets', handler: async ({ res }) => sendJson(res, 200, await ticketsPayload(setup, checks, queue)) },
+    { pattern: 'api/tickets', handler: async ({ res }) => sendJson(res, 200, await ticketsPayload(setup, checks, queue, planner)) },
     // api/stream is the change feed's (src/dashboard-changes.ts openStream); startDashboard's handle sends it there.
     { pattern: 'api/stats', handler: ({ res, query }) => statsView(res, query) },
     { pattern: 'api/goals', handler: ({ res, query }) => goalsView(res, query) },
@@ -361,6 +364,19 @@ export function readHandlers(ctx: DashboardContext) {
       return;
     }
     sendJson(res, 200, await stats.compute({ days: days satisfies StatsDays, workspace }));
+  }
+
+  // GET api/landings?ws=<name>&q=<text>: the Board's search of earlier landings and archived Task
+  // files (src/dashboard-landings.ts Landings.search); an empty or missing ws is every workspace.
+  // Another key, a repeated one or a ws that is no workspace name is refused (invalid_request).
+  async function landingsSearch(res: ServerResponse, query: URLSearchParams): Promise<void> {
+    const keys = [...query.keys()];
+    const ws = query.get('ws') ?? '';
+    if (new Set(keys).size !== keys.length || keys.some((key) => key !== 'ws' && key !== 'q') || (ws !== '' && !WORKSPACE_NAME_PATTERN.test(ws))) {
+      sendJson(res, 400, { ok: false, error: { code: 'invalid_request', message: 'api/landings takes at most one ws (a workspace name) and one q.' } });
+      return;
+    }
+    sendJson(res, 200, await landingsOf(jobs).search(setup, ws === '' ? null : ws, query.get('q') ?? ''));
   }
 
   // GET api/goals[?workspace=<name>]: the Goals page's payload. Any other key or value or a

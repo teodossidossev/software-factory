@@ -1,55 +1,63 @@
 // header.js, the dashboard's fourth script (DASHBOARD_SCRIPTS in src/dashboard.ts), built from
 // web/header.ts into dist/web/: the top bar of the two main views, the home and the board
-// (home.js). One row from 1100 px: the name, "N waits for you", the page tabs (Home and Board
-// marked while their view is shown), the workspace select, the factory pill and New ticket; below
-// 1100 px a second row holds a page select and the workspace select (app.css). The pill's dot, words and popover
-// with the checks are health.js's; this file gives the pill its running count and fills the
-// popover's run queue part (the run limit's stepper, the queue's status and the rule at a usage
-// limit's reset), which shows only when the tickets payload carries the queue. A classic script,
-// loaded in order with defer, sharing the page's globals with the others. This file has no import
-// or export on purpose: the compiler keeps it a script, so its top-level names stay the page's
-// globals.
+// (home.js), and the run queue's controls in the board's Waiting header. One row from 1100 px:
+// the name, Home with the count of what needs the user (every workspace, whatever the filter),
+// Board (each marked while its view is shown), Settings (the Workspaces drawer, which links to the
+// Workflow and Skills pages), More (a menu of Goals, Stats, Digest and Worklog, each with what it
+// shows), the health dot (health.js), the workspace select and New ticket; below 1100 px a second
+// row holds a page select with those seven destinations and the workspace select (app.css). The
+// Waiting header's "N of M running" opens the run queue: the run limit's stepper, Hold or Release,
+// the hold's reason, the usage limit's hold and the rule at a usage limit's reset; all hidden
+// without the queue. A classic script, loaded in order with defer, sharing the page's globals with
+// the others. This file has no import or export on purpose: the compiler keeps it a script, so its
+// top-level names stay the page's globals.
 'use strict';
 
 // The run limit's range.
 const LIMIT_MIN = 1;
 const LIMIT_MAX = 20;
 
-// The pages of the page select (below 1100 px) and what each opens: the same as the tabs.
+// Settings: the Workspaces drawer, titled Settings.
+function openSettings(): void {
+  openWorkspaces();
+}
+
+// The pages of the page select (below 1100 px) and what each opens: the same as the tabs and the
+// More menu. A page opened here comes without a hashchange: the Merge requests page, reached by its
+// hash alone, hides first.
 const PAGE_OPEN: Readonly<Record<string, () => void>> = {
   home: () => openHome(),
   board: () => showMain('board'),
+  settings: () => openSettings(),
+  goals: () => openGoals(),
+  stats: () => openStats(),
   digest: () => openDigest(null),
   worklog: () => openWorklog(),
-  stats: () => openStats(),
-  goals: () => openGoals(),
-  workflow: () => openWorkflow(),
-  'merge-requests': () => openMergeRequests(),
-  archived: () => openArchived(),
-  workspaces: () => openWorkspaces(),
-  skills: () => openSkills(),
 };
 
-// The jobs that wait for the user, in every workspace whatever the filter: Your turn's.
-const waitingJobs = (): JobRow[] => state.jobs.filter((job) => COLUMN_OF[job.state] === 'you');
+// The states of a job that waits for the user and counts on Home's tab, the board's Needs you
+// header and the page's title: a stop, a branch ready for review, a branch in the user's checkout
+// (src/jobs.ts, the waiting trait). A job the factory lands by itself waits for nobody.
+const WAITING_STATES: readonly JobState[] = ['needs_human', 'ready_for_human_review', 'handed_over'];
+const isLanding = (job: JobRow): boolean => typeof job.landing === 'string' && job.landing !== '';
+// The jobs of Home's Needs you list, in every workspace whatever the filter: the waiting states and
+// the jobs paused by the user (with Resume); the count below leaves the paused ones out.
+const waitingJobs = (): JobRow[] => state.jobs.filter((job) => (WAITING_STATES.includes(job.state) || job.state === 'paused') && !isLanding(job));
+// The jobs that count as needing the user: the waiting states only.
+const actionableJobs = (): JobRow[] => waitingJobs().filter((job) => WAITING_STATES.includes(job.state));
+// The plans whose planner session waits for the user's answer, every workspace's: a ticket without
+// a live job (or after a failed or aborted one) whose tickets row carries planner_waiting_since.
+const waitingPlans = (): TicketRow[] => (state.tickets ?? []).filter((row) => typeof row.planner_waiting_since === 'string' && row.planner_waiting_since !== '' && isPlanned(row));
+// What needs the user, counted globally: the three waiting job states and the waiting plans.
+const actionableCount = (): number => actionableJobs().length + waitingPlans().length;
 
-// The running count of the pill: the queue's when the payload has the queue, with its limit; else
-// the running jobs of every workspace.
-function runningText(): string {
-  const queue = state.queue;
-  return queue !== null ? `${queue.running}/${queue.max_running} running` : `${state.jobs.filter((job) => RUNNING.includes(job.state)).length} running`;
-}
-
-// "N waits for you": hidden at 0; "(hidden)" when the workspace filter hides some of them.
-function renderWaits(): void {
-  const node = byId('waits');
-  const waiting = waitingJobs();
-  const n = waiting.length;
+// Home's count: hidden at 0.
+function renderHomeCount(): void {
+  const node = byId('home-count');
+  const n = actionableCount();
   node.hidden = n === 0;
-  const hidden = waiting.filter((job) => !visible(job.workspace)).length;
-  const words = [document.createTextNode(`${n} wait${n === 1 ? 's' : ''} for you`)];
-  node.replaceChildren(...words, ...(hidden > 0 ? [el('span', 'hid', ' (hidden)')] : []));
-  node.title = hidden > 0 ? `${hidden} of them in a workspace the filter hides: a click shows every workspace` : 'Show what waits for you';
+  node.textContent = String(n);
+  byId('open-home').setAttribute('title', n === 0 ? 'Nothing needs you' : `${counted(n, 'thing')} need${n === 1 ? 's' : ''} you, in every workspace`);
 }
 
 // The workspace filter: a select with every workspace, its full name and its count of jobs.
@@ -73,10 +81,10 @@ function renderFilter(): void {
 // the board.
 const mainShown = (): MainView => (ui.screen === 'home' ? 'home' : 'board');
 
-// The top bar: the waits, the filter, the main view's tab and page, Archived's count, the pill's
-// running count and the run queue.
+// The top bar: Home's count, the filter, the main view's tab and page, the health dot, and the
+// Waiting header's run queue.
 function renderHeader(): void {
-  renderWaits();
+  renderHomeCount();
   renderFilter();
   const view = mainShown();
   for (const [id, tab] of [['open-home', 'home'], ['open-board', 'board']] as const) {
@@ -87,47 +95,85 @@ function renderHeader(): void {
     }
   }
   byIdAs('page-select', 'select').value = view;
-  const archived = `(${state.archived.length})`;
-  byId('archived-count').textContent = archived;
-  byId('page-archived').textContent = `Archived ${archived}`;
-  byId('health-run').textContent = runningText();
   renderPill();
   renderRunQueue();
 }
 
-// "N waits for you"'s click: a filter that hides some of them goes, and Needs you (the home) or
-// Your turn (the board) scrolls into view.
-function showYourTurn(): void {
-  if (waitingJobs().some((job) => !visible(job.workspace))) {
-    state.filter = '';
-    renderBoard();
+// The More menu: open or closed; open puts the focus on its first item, closed back on More when
+// focus says so.
+let moreOpen = false;
+function setMoreNav(open: boolean, focus = false): void {
+  moreOpen = open;
+  byId('more-menu').hidden = !open;
+  byId('open-more').setAttribute('aria-expanded', String(open));
+  if (open) {
+    byId('more-menu').querySelector<HTMLElement>('[role="menuitem"]:not([hidden])')?.focus();
+  } else if (focus) {
+    byId('open-more').focus();
   }
-  document.querySelector<HTMLElement>(ui.screen === 'home' ? '#home-needs' : '#cols .col.you')?.scrollIntoView({ block: 'nearest' });
+}
+// Escape on the open More menu closes it, the focus back on More; false when it was not open.
+function closeMoreNav(focus: boolean): boolean {
+  if (!moreOpen) {
+    return false;
+  }
+  setMoreNav(false, focus);
+  return true;
+}
+// Arrow Down and Up move between the open menu's items shown.
+function moreNavKey(event: KeyboardEvent): boolean {
+  if (!moreOpen || (event.key !== 'ArrowDown' && event.key !== 'ArrowUp')) {
+    return false;
+  }
+  const items = [...byId('more-menu').querySelectorAll<HTMLElement>('[role="menuitem"]')].filter((item) => !item.hidden);
+  const at = items.findIndex((item) => item === document.activeElement);
+  event.preventDefault();
+  items[(at + (event.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length]?.focus();
+  return true;
 }
 
-// The popover's run queue: Run up to N jobs at once with its stepper, and the status line (the
-// running count, the free slots and the next ticket, or the hold); hidden without the queue.
+// The running count of the Waiting header: "4 of 7 running".
+function runningText(queue: QueueView): string {
+  return `${queue.running} of ${queue.max_running} running`;
+}
+
+// Whether the run queue's controls are open under the Waiting header (the page's choice, not stored).
+let queueOpen = false;
+
+// The Waiting header's run queue: "N of M running" (the toggle), and while open the stepper, Hold
+// or Release (as queue.held says), the manual hold's reason, the usage limit's hold (with its reset
+// time, or what to do once it reset) and the rule; hidden without the queue.
 function renderRunQueue(): void {
-  const bar = byId('qctl');
   const queue = state.queue;
-  bar.hidden = queue === null;
+  const toggle = byIdAs('queue-toggle', 'button');
+  toggle.hidden = queue === null;
+  byId('qctl').hidden = queue === null || !queueOpen;
   if (queue === null) {
     return;
   }
+  const limitHold = queue.limit_hold !== null && typeof queue.limit_hold === 'object' ? queue.limit_hold : null;
+  toggle.textContent = `${runningText(queue)}${queue.held ? ' · held' : limitHold !== null ? ' · held by a usage limit' : ''}`;
+  toggle.classList.toggle('held', queue.held || limitHold !== null);
+  toggle.setAttribute('aria-expanded', String(queueOpen));
   const busy = state.setupPending.has('queue:limit');
   byId('limVal').textContent = String(queue.max_running);
   byIdAs('limDown', 'button').disabled = busy || queue.max_running <= LIMIT_MIN;
   byIdAs('limUp', 'button').disabled = busy || queue.max_running >= LIMIT_MAX;
-  const status = byId('qstatus');
-  // A job parked on a usage limit holds the queue, whatever the hold by hand.
-  const limitHold = queue.limit_hold !== null && typeof queue.limit_hold === 'object' ? queue.limit_hold : null;
-  status.className = queue.held || limitHold !== null ? 'qstatus held' : 'qstatus';
+  const hold = byIdAs('queue-hold', 'button');
+  hold.textContent = queue.held ? 'Release the queue' : 'Hold the queue';
+  hold.title = queue.held ? 'The queue starts tickets again; a usage limit hold stays until its jobs resume' : 'The queue starts nothing until you release it; running jobs go on';
+  hold.disabled = state.setupPending.has('queue:hold');
   const free = Math.max(0, queue.max_running - queue.running);
-  status.textContent = limitHold !== null
-    ? `Queue held: usage limit${typeof limitHold.resets_at === 'string' ? `, resets at ${clock(limitHold.resets_at)}` : ' reset, resume the parked jobs'} · ${queue.running} running`
-    : queue.held
-      ? `Queue held${queue.hold_reason ? `: ${queue.hold_reason}` : ''} · ${queue.running} running`
-      : `${queue.running} running · ${free} slot${free === 1 ? '' : 's'} free · next: ${queue.next?.ticket ?? 'nothing ready'}`;
+  const status = byId('qstatus');
+  status.className = queue.held ? 'qstatus held' : 'qstatus';
+  status.textContent = queue.held
+    ? `Held by you${queue.hold_reason ? `: ${queue.hold_reason}` : ''}`
+    : `${free} slot${free === 1 ? '' : 's'} free · next: ${queue.next?.ticket ?? 'nothing ready'}`;
+  const limit = byId('qlimit');
+  limit.hidden = limitHold === null;
+  limit.textContent = limitHold === null ? ''
+    : typeof limitHold.resets_at === 'string' ? `Held by a usage limit until ${clock(limitHold.resets_at)} (${counted(limitHold.parked, 'job')} parked)`
+      : 'The usage limit reset: Resume the parked jobs';
   const busyRule = state.setupPending.has('queue:rule');
   for (const rule of ON_LIMIT_RULES) {
     const input = byIdAs(`rule-${rule}`, 'input');
@@ -136,14 +182,32 @@ function renderRunQueue(): void {
   }
 }
 
+// The run queue's toggle in the Waiting header.
+function toggleRunQueue(): void {
+  queueOpen = !queueOpen;
+  renderRunQueue();
+}
+
+// Hold or Release: posted once with {} as queue.held says, without a question; the board shows
+// the server's queue. Release clears the manual hold only.
+function holdQueue(): void {
+  const queue = state.queue;
+  if (queue === null) {
+    return;
+  }
+  const release = queue.held;
+  void setupRequest('queue:hold', release ? 'api/queue/release' : 'api/queue/hold', {}, 'toast', () =>
+    ({ level: 'ok', text: release ? 'The queue is released: it starts tickets again.' : 'The queue is held: it starts nothing until you release it.' }));
+}
+
 // The toast after a rule was saved.
 const RULE_TEXT: Readonly<Record<string, string>> = {
   'resume-then-queue': 'At a usage limit reset the parked jobs resume, then the queue goes on.',
   'resume-only': 'At a usage limit reset the parked jobs resume; the queue stays held until you release it.',
   wait: 'At a usage limit reset nothing resumes: you resume the parked jobs.',
 };
-// A rule chosen in the popover: posted once unless it is the queue's already (api/queue/rule); the
-// board shows the server's queue.
+// A rule chosen in the run queue: posted once unless it is the queue's already (api/queue/rule);
+// the board shows the server's queue.
 function setRule(rule: string): void {
   if (state.queue === null || !ON_LIMIT_RULES.some((known) => known === rule) || rule === state.queue.on_limit) {
     return;
@@ -163,22 +227,29 @@ function setLimit(delta: number): void {
 }
 
 function initHeader(): void {
-  byId('waits').addEventListener('click', showYourTurn);
-  byId('open-merge-requests').addEventListener('click', openMergeRequests);
-  byId('open-skills').addEventListener('click', openSkills);
-  byId('open-workflow').addEventListener('click', openWorkflow);
-  // The Worklog tab, shown with its count of open days while the worklog is on (worklog.js).
-  byId('open-worklog').addEventListener('click', openWorklog);
   byId('open-home').addEventListener('click', openHome);
   byId('open-board').addEventListener('click', () => showMain('board'));
+  byId('open-settings').addEventListener('click', openSettings);
+  byId('open-more').addEventListener('click', () => setMoreNav(!moreOpen));
+  // The Worklog item, shown with its count of open days while the worklog is on (worklog.js).
+  byId('open-worklog').addEventListener('click', openWorklog);
+  // The Workspaces drawer's links: the drawer closes, the page opens.
+  for (const [id, open] of [['open-workflow', openWorkflow], ['open-skills', openSkills]] as const) {
+    byId(id).addEventListener('click', () => {
+      hideDrawer();
+      open();
+    });
+  }
+  // A choice in the More menu closes it.
+  byId('more-menu').addEventListener('click', () => setMoreNav(false));
+  byId('queue-toggle').addEventListener('click', toggleRunQueue);
+  byId('queue-hold').addEventListener('click', holdQueue);
   // The page select opens what the tabs open, then shows the main view shown (the bar is the main
   // views').
   const pages = byIdAs('page-select', 'select');
   pages.value = mainShown();
   pages.addEventListener('change', () => {
     const open = PAGE_OPEN[pages.value];
-    // A page opened here comes without a hashchange: the Merge requests page hides first (it shows
-    // itself again when it is the one chosen).
     byId('merge-requests').hidden = true;
     open?.();
     pages.value = mainShown();
@@ -187,5 +258,8 @@ function initHeader(): void {
   filter.addEventListener('change', () => {
     state.filter = filter.value;
     renderBoard();
+    if (ui.screen === 'board') {
+      setHash();
+    }
   });
 }

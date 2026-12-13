@@ -116,9 +116,9 @@ Then, for every ticket:
 3. The factory writes a **skeleton**: `.software-factory/APP-12.md` with the front matter
    (`ticket`, `title`, `base`: the branch `origin/HEAD` points at, else `main`), a heading and
    `## Status: waiting for the Context owner`. Your words are kept apart (in the state directory)
-   for the conversation, not written into the file. Its card appears in the Queue column marked
-   `draft`.
-4. Click the card: the planned ticket's page. Press **Open the ChatGPT conversation ↗**: a new tab
+   for the conversation, not written into the file. Its row appears in the board's Waiting column,
+   under Drafts.
+4. Open Drafts and press its **Open the plan**: the planned ticket's page. Press **Open the ChatGPT conversation ↗**: a new tab
    opens ChatGPT with the first message filled in (the connector, `guide`, the ticket, the
    workspace, your words, the names of the images, and what to do). Press Enter if it is not sent
    by itself. (A message too long for a link is offered to copy.)
@@ -177,6 +177,11 @@ secrets are denied to every tool. The planner writes only its prototypes, into
 `<planning folder>/prototypes/<workspace>/<ticket>/`, and publishes none: Claude Code's artifacts
 are off in the copy.
 Your phone hears when the planner waits for you, or for a permission; a tap opens the session.
+The board shows it too: while the planner of a ticket waits for your answer, its plan moves to
+Needs you with "The planner waits for your answer" and **Open the plan**; your next message to the
+planner takes it back. Both come from the copy's hooks: after an update of the factory, run `sf
+planner setup <workspace>` again (it adds the hooks the update brings and keeps your own), then end
+and reopen the planner sessions that are open, so they load them.
 
 Then, with `sf serve` running, start from the dashboard:
 
@@ -498,9 +503,9 @@ To start it anyway:
 sf queue force my-app APP-12
 ```
 
-or *Start anyway* on the card: the entry starts whatever its check says, for any later version of
-the Task file too, until it leaves the queue. Start by hand (the card's *Start*, *Start now*,
-`sf start`) is never held by the check; its confirmation only says "Task check: not ready …".
+The entry then starts whatever its check says, for any later version of the Task file too, until
+it leaves the queue. Start by hand (*Start now…* on its Waiting row, `sf start`) is never held by
+the check; its confirmation only says "Task check: not ready …".
 
 The details: [Task check](../../factory/README.md#task-check) and
 [Ticket images](../../factory/README.md#ticket-images).

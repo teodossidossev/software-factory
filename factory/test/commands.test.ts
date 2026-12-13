@@ -3,6 +3,7 @@
 // serve's socket (bad_request) alike, both checked by checkArgs; the update gate follows the
 // table's openWhileUpdating; the CLI's lookup of a command and the argument check as units.
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -13,16 +14,17 @@ import { readCoordinator } from '../src/coordinator.js';
 import { FactoryError } from '../src/errors.js';
 import { checkDecisionAuthority } from '../src/execution/workflow-decisions.js';
 import { socketHandler, type SocketHandlerOptions } from '../src/ipc-handlers.js';
-import { callSocket } from '../src/ipc.js';
+import { callSocket, type IpcRequest, listenSocket, PLANNER_CHANGED } from '../src/ipc.js';
 import { JobStore, now } from '../src/jobs.js';
 import { startTime } from '../src/pid-lock.js';
+import { sessionFile } from '../src/planner-session.js';
 import { CheckStore } from '../src/task-check.js';
 import { proposalId } from '../src/task-check-output.js';
 import { taskSha256, writeTask } from '../src/task-file.js';
 import { TicketHistory } from '../src/ticket-history.js';
 import { markerPath, writeMarker } from '../src/update.js';
-import { act, openStream } from './support/dashboard-client.js';
-import { call, newEnv, newRepo, putTask, refused, runCli, script, serve, stop, waitFor } from './support/harness.js';
+import { act, fetchRaw, openStream } from './support/dashboard-client.js';
+import { call, CLI, type Env, newEnv, newRepo, processEnv, putTask, refused, runCli, script, serve, stop, waitFor } from './support/harness.js';
 
 const E2E = { timeout: 120_000 };
 
@@ -625,5 +627,190 @@ test('sf worklog goes through sf serve; without the worklog block the reads answ
     assert.equal(existsSync(join(env.state, 'worklog')), false);
   } finally {
     await stop(served);
+  }
+});
+
+// sf planner <args> as Claude Code runs a hook: the event on stdin, the session's markers in the environment.
+function runHook(env: Env, args: string[], extra: Record<string, string>, input = '{}'): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [CLI, 'planner', ...args], { env: { ...processEnv(env), ...extra }, stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk: Buffer) => (stdout += chunk.toString('utf8')));
+    child.stderr.on('data', (chunk: Buffer) => (stderr += chunk.toString('utf8')));
+    child.once('error', reject);
+    child.once('close', (code) => resolve({ code, stdout, stderr }));
+    child.stdin.end(input);
+  });
+}
+
+test("the planning copy's hooks: waiting marks the plan the first time only, answered clears it, each change tells sf serve; another session, filtered Stops and no sf serve change nothing and exit 0", async () => {
+  const env = await newEnv('commands-planner-hooks');
+  const file = sessionFile(env.state, 'app', 'APP-12');
+  await mkdir(join(env.state, 'planner', 'app'), { recursive: true });
+  // The test process stands in for the session's script: alive, and never signalled here.
+  const record = { workspace: 'app', ticket: 'APP-12', name: 'Planner app APP-12', id: 'id-1', pid: process.pid, started_at: new Date().toISOString() };
+  await writeFile(file, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
+  const markers = { SF_PLANNER_TICKET: 'APP-12', SF_PLANNER_ID: 'id-1' };
+  const transcript = async (name: string, secondsAgo: number): Promise<string> => {
+    const path = join(env.home, `${name}.jsonl`);
+    await mkdir(env.home, { recursive: true });
+    await writeFile(path, `${JSON.stringify({ type: 'user', timestamp: new Date(Date.now() - secondsAgo * 1000).toISOString(), message: { role: 'user', content: 'Plan APP-12' } })}\n`);
+    return path;
+  };
+  const stale = JSON.stringify({ transcript_path: await transcript('stale', 600) });
+  const live = JSON.stringify({ transcript_path: await transcript('live', 1) });
+  const background = JSON.stringify({ transcript_path: await transcript('busy', 600), background_tasks: [{ id: 'agent-1' }] });
+  const waitingSince = async (): Promise<string | undefined> => (JSON.parse(await readFile(file, 'utf8')) as { waiting_since?: string }).waiting_since;
+  const quiet = async (args: string[], extra: Record<string, string>, input?: string): Promise<void> => {
+    const result = await runHook(env, args, extra, input);
+    assert.deepEqual([result.code, result.stdout, result.stderr], [0, '', ''], `${args.join(' ')} ${JSON.stringify(extra)}`);
+  };
+
+  // No sf serve listens: the mark is written all the same, serve_not_running stays quiet.
+  const original = await readFile(file, 'utf8');
+  // Another start's id or another ticket, a live exchange's Stop and a Stop while sub-agents run: nothing.
+  for (const extra of [{ ...markers, SF_PLANNER_ID: 'id-2' }, { ...markers, SF_PLANNER_TICKET: 'APP-13' }, {}]) {
+    await quiet(['waiting', 'app'], extra, stale);
+    await quiet(['waiting', 'app', 'permission'], extra);
+  }
+  await quiet(['waiting', 'app'], markers, live);
+  await quiet(['waiting', 'app'], markers, background);
+  assert.equal(await readFile(file, 'utf8'), original);
+  // An answer while nothing waits marks nothing: it records only its time (answered_at).
+  await quiet(['answered', 'app'], markers);
+  const { answered_at: answeredAt, ...rest } = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>;
+  assert.deepEqual([typeof answeredAt, rest], ['string', JSON.parse(original)]);
+
+  await quiet(['waiting', 'app'], markers, stale);
+  const first = await waitingSince();
+  assert.equal(typeof first, 'string');
+  await quiet(['waiting', 'app', 'permission'], markers);
+  assert.equal(await waitingSince(), first);
+  await quiet(['answered', 'app'], { ...markers, SF_PLANNER_ID: 'id-2' });
+  assert.equal(await waitingSince(), first);
+  await quiet(['answered', 'app'], markers);
+  assert.equal(await waitingSince(), undefined);
+
+  // sf serve listens: each change, and only a change, sends planner-changed with the workspace and ticket.
+  const requests: IpcRequest[] = [];
+  let answer: unknown = {};
+  const socket = await listenSocket(env.state, async (request) => {
+    requests.push(request);
+    if (answer instanceof Error) {
+      throw answer;
+    }
+    return answer;
+  });
+  try {
+    await quiet(['waiting', 'app', 'permission'], markers);
+    await quiet(['waiting', 'app'], markers, stale);
+    await quiet(['answered', 'app'], markers);
+    await quiet(['answered', 'app'], markers);
+    const told = { command: PLANNER_CHANGED, args: ['app', 'APP-12'] };
+    assert.deepEqual(requests, [told, told]);
+    // A refusal of sf serve's: one stderr line, exit 0, the mark written.
+    answer = new FactoryError('bad_request', 'refused');
+    const refused = await runHook(env, ['waiting', 'app', 'permission'], markers);
+    assert.deepEqual([refused.code, refused.stdout, refused.stderr], [0, '', 'sf planner waiting: refused\n']);
+    assert.equal(typeof (await waitingSince()), 'string');
+  } finally {
+    await socket.close();
+  }
+});
+
+test("the planning copy's hooks are ordered by when they started: a Stop's hook held up before its mark (its event read late) does not mark the plan after the user's answer has run", async () => {
+  const env = await newEnv('commands-planner-hook-order');
+  const file = sessionFile(env.state, 'app', 'APP-12');
+  await mkdir(join(env.state, 'planner', 'app'), { recursive: true });
+  const record = { workspace: 'app', ticket: 'APP-12', name: 'Planner app APP-12', id: 'id-1', pid: process.pid, started_at: new Date().toISOString() };
+  await writeFile(file, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
+  const markers = { SF_PLANNER_TICKET: 'APP-12', SF_PLANNER_ID: 'id-1' };
+  await mkdir(env.home, { recursive: true });
+  const transcript = join(env.home, 'stale.jsonl');
+  await writeFile(transcript, `${JSON.stringify({ type: 'user', timestamp: new Date(Date.now() - 600_000).toISOString(), message: { role: 'user', content: 'Plan APP-12' } })}\n`);
+  // The Stop's hook starts first; its event arrives only after the answer's hook has finished.
+  const waiting = spawn(process.execPath, [CLI, 'planner', 'waiting', 'app'], { env: { ...processEnv(env), ...markers }, stdio: ['pipe', 'pipe', 'pipe'] });
+  let stderr = '';
+  waiting.stderr.on('data', (chunk: Buffer) => (stderr += chunk.toString('utf8')));
+  const closed = new Promise<number | null>((resolve, reject) => {
+    waiting.once('error', reject);
+    waiting.once('close', resolve);
+  });
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const answered = await runHook(env, ['answered', 'app'], markers);
+  assert.deepEqual([answered.code, answered.stdout, answered.stderr], [0, '', '']);
+  const afterAnswer = JSON.parse(await readFile(file, 'utf8')) as { answered_at?: string; waiting_since?: string };
+  assert.deepEqual([typeof afterAnswer.answered_at, afterAnswer.waiting_since], ['string', undefined]);
+  waiting.stdin.end(JSON.stringify({ transcript_path: transcript }));
+  assert.deepEqual([await closed, stderr], [0, '']);
+  // The older wait set nothing: the plan does not wait, the answer's time stays.
+  assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), { ...record, answered_at: afterAnswer.answered_at });
+});
+
+test('a hook\'s waiting mark reaches the open pages: sf serve sends the tickets with planner_waiting_since, and null again after the answer or for a session on a job\'s result', E2E, async () => {
+  const env = await newEnv('commands-planner-board');
+  const repo = await newRepo(env, 'commands-planner-board-repo', false);
+  await putTask(env, repo, 'T-1', 'Plan me');
+  const file = sessionFile(env.state, 'app', 'T-1');
+  await mkdir(join(env.state, 'planner', 'app'), { recursive: true });
+  const record = { workspace: 'app', ticket: 'T-1', name: 'Planner app T-1', id: 'id-1', pid: process.pid, started_at: new Date().toISOString() };
+  await writeFile(file, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
+  const markers = { SF_PLANNER_TICKET: 'T-1', SF_PLANNER_ID: 'id-1' };
+  const served = await serve(env);
+  const stream = await openStream(new URL('api/stream', served.dashboard!));
+  try {
+    type Row = { ticket: string; planner_waiting_since: string | null };
+    const rowOf = (payload: { tickets: Row[] }): Row | undefined => payload.tickets.find((row) => row.ticket === 'T-1');
+    assert.equal(rowOf(await stream.next('tickets'))?.planner_waiting_since, null, 'on connect');
+    const hook = async (args: string[]): Promise<void> => {
+      const result = await runHook(env, args, markers);
+      assert.deepEqual([result.code, result.stdout, result.stderr], [0, '', ''], args.join(' '));
+    };
+    const fromApi = async (): Promise<string | null | undefined> => rowOf(JSON.parse((await fetchRaw(new URL('api/tickets', served.dashboard!))).body))?.planner_waiting_since;
+
+    // The events that tell (each a tickets event of the whole list, its row as the hook left it).
+    await hook(['waiting', 'app', 'permission']);
+    const since = (JSON.parse(await readFile(file, 'utf8')) as { waiting_since: string }).waiting_since;
+    await stream.next('tickets', (data: { tickets: Row[] }) => rowOf(data)?.planner_waiting_since === since);
+    assert.equal(await fromApi(), since);
+    await hook(['answered', 'app']);
+    await stream.next('tickets', (data: { tickets: Row[] }) => rowOf(data)?.planner_waiting_since === null);
+    assert.equal(await fromApi(), null);
+
+    // A session on a job's result is a discussion, not the plan: marked, but never shown waiting.
+    await writeFile(file, `${JSON.stringify({ ...record, result_of: 1 }, null, 2)}\n`, { mode: 0o600 });
+    const before = stream.events.filter((event) => event.event === 'tickets').length;
+    await hook(['waiting', 'app', 'permission']);
+    assert.equal(typeof (JSON.parse(await readFile(file, 'utf8')) as { waiting_since?: string }).waiting_since, 'string');
+    await stream.seen('tickets', () => stream.events.filter((event) => event.event === 'tickets').length > before);
+    assert.equal(rowOf(stream.events.filter((event) => event.event === 'tickets').at(-1)!.data as { tickets: Row[] })?.planner_waiting_since, null);
+    assert.equal(await fromApi(), null);
+  } finally {
+    stream.close();
+    await stop(served);
+  }
+});
+
+test('sf serve\'s socket handler takes planner-changed with exactly a workspace and a ticket, also while an update runs, and tells onPlannerChanged', async () => {
+  const state = await mkdtemp(join(tmpdir(), 'sf-planner-changed-'));
+  const changed: Array<[string, string]> = [];
+  try {
+    const handler = socketHandler({
+      stateDir: state, testHooks: { socketCommands: false }, onQueueChange: () => undefined, onCoordinatorChange: () => undefined,
+      onPlannerChanged: (workspace: string, ticket: string) => changed.push([workspace, ticket]),
+    } as unknown as SocketHandlerOptions);
+    await writeMarker(state, { phase: 'building', pid: process.pid, pid_start: startTime(process.pid) ?? null, start_commit: 'b'.repeat(40), paused: [], at: now() });
+    assert.deepEqual(await handler({ command: PLANNER_CHANGED, args: ['app', 'APP-12'] }), {});
+    assert.deepEqual(changed, [['app', 'APP-12']]);
+    for (const [args, code] of [[[], 'bad_request'], [['app'], 'bad_request'], [['app', 'APP-12', 'more'], 'bad_request'], [['../app', 'APP-12'], 'invalid_name'], [['app', 'not a ticket'], 'invalid_ticket']] as const) {
+      await assert.rejects(handler({ command: PLANNER_CHANGED, args: [...args] }), (error: unknown) => error instanceof FactoryError && error.code === code, JSON.stringify(args));
+    }
+    assert.deepEqual(changed, [['app', 'APP-12']]);
+    // Another command not open while updating is still refused.
+    await assert.rejects(handler({ command: socketName(COMMANDS.accept), args: ['app', 'T-1'] }),
+      (error: unknown) => error instanceof FactoryError && error.code === 'update_in_progress');
+  } finally {
+    await rm(state, { recursive: true, force: true });
   }
 });

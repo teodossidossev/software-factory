@@ -117,6 +117,9 @@ function byId(id: string): HTMLElement {
 // detail carries the ledger entries to settle (settle_ids). The page renders them.
 
 // The page's own records in the state, as the scripts that fill them write them.
+// Where a card's button puts the focus on the job page: the message box, the stop block, the
+// hand-over panel or the planner block (routing.js applyWantedFocus).
+type WantedFocus = 'composer' | 'stop' | 'handover' | 'planner';
 // A job's last outcome, shown on its page and in the toast (job-page.js setOutcome stamps at); pending
 // while its action's request is out (job-page.js run).
 interface Outcome {
@@ -181,9 +184,14 @@ interface PageState {
   setupPending: Set<string>;
   ticketConfirm: { action: string; key: string; row: ConfirmedTicket } | null;
   filter: string;
-  doneAll: boolean;
-  drawer: 'task' | 'workspaces' | 'ticket' | 'archived' | null;
-  task: { key: string } | null;
+  search: string;
+  found: { workspace: string; q: string; data: LandingSearch } | null;
+  searchSeq: number;
+  landings: LandingRow[];
+  groupsOpen: Set<string>;
+  expanded: Set<string>;
+  drawer: 'task' | 'workspaces' | 'ticket' | null;
+  task: { key: string; row: ArchivedRow } | null;
   wantConfirm: { action: string; key: string } | null;
   startHolds: Map<string, { reason: string; failed: boolean }>;
   mrStatus: Map<string, MergeRequestStatus>;
@@ -197,10 +205,9 @@ interface PageState {
   highlightShown: boolean;
   openWhenListed: string | null;
   ticketSubmits: number;
-  wantFocus: 'composer' | 'stop' | null;
+  wantFocus: WantedFocus | null;
   jobLandsAfter: unknown[];
   chains: ChainRow[];
-  openMenu: string | null;
   queue: QueueView | null;
   drag: string | null;
   tk: TicketPageState;
@@ -261,12 +268,20 @@ const state: PageState = {
   archived: [],
   setupPending: new Set(),
   ticketConfirm: null,
-  // The board: the workspace filter ('' for every workspace), whether Done shows every job, what
-  // the drawer shows (null, 'task', 'workspaces', 'ticket' or 'archived'), the Task shown in it,
-  // the confirmation a card asked the job page to open, and the tickets whose start has an
-  // unknown outcome (Start stays off for them until the board is read again).
+  // The board: the workspace filter ('' for every workspace); the search's text ('' for none), the
+  // last answer of api/landings for a workspace and text, and the number of the latest search
+  // read (an older answer is dropped); the landings of the last 72 hours (the jobs payload's); the
+  // card groups opened ("<column>:<group>") and the Waiting rows expanded (by key); what the drawer
+  // shows (null, 'task', 'workspaces' or 'ticket'), the archived Task shown in it, the confirmation
+  // a card asked the job page to open, and the tickets whose start has an unknown outcome (Start
+  // stays off for them until the board is read again).
   filter: '',
-  doneAll: false,
+  search: '',
+  found: null,
+  searchSeq: 0,
+  landings: [],
+  groupsOpen: new Set(),
+  expanded: new Set(),
   drawer: null,
   task: null,
   wantConfirm: null,
@@ -290,16 +305,15 @@ const state: PageState = {
   // latest New ticket submission, the only one whose Create & plan may still open a page.
   openWhenListed: null,
   ticketSubmits: 0,
-  // Where the job page's focus goes once its detail is shown (a card's button): 'composer', 'stop' or null.
+  // Where the job page's focus goes once its detail is shown (a card's button): 'composer', 'stop',
+  // 'handover', 'planner' or null.
   wantFocus: null,
   // The tickets the live jobs' Task files land after (the tickets payload's
-  // job_lands_after), and the chains of parts (the tickets payload's chains); and the Queue card
-  // whose ⋯ menu is open.
+  // job_lands_after), and the chains of parts (the tickets payload's chains).
   jobLandsAfter: [],
   chains: [],
-  openMenu: null,
   // The run queue as the tickets payload sends it ({max_running, running, held,
-  // hold_reason, next}; null without one) and the queued card being dragged.
+  // hold_reason, next}; null without one) and the queued row being dragged.
   queue: null,
   drag: null,
   // The planned ticket page: the ticket shown, its page payload, its check as last read,

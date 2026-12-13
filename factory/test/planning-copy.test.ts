@@ -12,7 +12,7 @@ import { chmod, lstat, mkdir, readdir, readFile, realpath, rm, stat, symlink, wr
 import { existsSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { FactoryError } from '../src/errors.js';
@@ -167,7 +167,7 @@ test('a first run clones the workspace, installs the skill and the pointers, and
     'Pointers: .claude/planning-copy.md',
     `Prototypes: ${prototypes}/<ticket>/, the one folder the planner writes`,
     SETTINGS_LINE,
-    'Hooks: the phone hears when the planner waits for you (sf planner waiting)',
+    'Hooks: the phone hears and the board shows when the planner waits for you (sf planner waiting, sf planner answered)',
     'Next: let Claude Code trust the copy once: sf planner trust app',
     'Then plan a ticket: /planning-tasks workspace app, ticket <ticket>',
   ]);
@@ -447,10 +447,21 @@ test('sf planner setup refuses what it cannot use, each with its code', async ()
   assert.equal(missing.stderr.trim(), 'sf: Claude Code (claude) is not on PATH: install it, then run sf planner setup again.');
 
   // No arguments, or others: the usage error, exit 2.
-  for (const args of [['planner'], ['planner', 'setup'], ['planner', 'start', 'app'], ['planner', 'setup', 'app', 'more'], ['planner', 'waiting'], ['planner', 'waiting', 'app', 'other'], ['planner', 'waiting', 'app', 'permission', 'more'], ['planner', 'trust'], ['planner', 'trust', 'app', 'more']]) {
+  for (const args of [['planner'], ['planner', 'setup'], ['planner', 'start', 'app'], ['planner', 'setup', 'app', 'more'], ['planner', 'trust'], ['planner', 'trust', 'app', 'more']]) {
     const usage = await runCli(env, args);
     assert.equal(usage.code, 2, args.join(' '));
-    assert.match(usage.stderr, /^sf: planner needs setup <workspace>, waiting <workspace> \[permission\], start <workspace> <ticket>, stop <workspace> <ticket> or trust <workspace>\./);
+    assert.match(usage.stderr, /^sf: planner needs setup <workspace>, waiting <workspace> \[permission\], answered <workspace>, start <workspace> <ticket>, stop <workspace> <ticket> or trust <workspace>\./);
+  }
+  // The hooks' commands with other arguments: one stderr line, exit 0, so a hook never fails the session.
+  for (const [args, line] of [
+    [['planner', 'waiting'], 'sf planner waiting: needs <workspace> [permission].'],
+    [['planner', 'waiting', 'app', 'other'], 'sf planner waiting: needs <workspace> [permission].'],
+    [['planner', 'waiting', 'app', 'permission', 'more'], 'sf planner waiting: needs <workspace> [permission].'],
+    [['planner', 'answered'], 'sf planner answered: needs <workspace>.'],
+    [['planner', 'answered', 'app', 'permission'], 'sf planner answered: needs <workspace>.'],
+  ] as const) {
+    const hook = await runCli(env, [...args]);
+    assert.deepEqual([hook.code, hook.stdout, hook.stderr], [0, '', `${line}\n`], args.join(' '));
   }
   assert.deepEqual(lines.filter((line) => line.includes(TOKEN)), []);
 });
@@ -592,6 +603,7 @@ const SF_BIN = fileURLToPath(new URL('../../bin/sf', import.meta.url));
 const HOOKS = {
   Stop: [{ hooks: [{ type: 'command', command: `'${SF_BIN}' planner waiting 'app'`, timeout: 30 }] }],
   Notification: [{ matcher: 'permission_prompt', hooks: [{ type: 'command', command: `'${SF_BIN}' planner waiting 'app' permission`, timeout: 30 }] }],
+  UserPromptSubmit: [{ hooks: [{ type: 'command', command: `'${SF_BIN}' planner answered 'app'`, timeout: 30 }] }],
 };
 
 test("sf planner setup writes the copy's settings and keeps the file's other keys", async () => {
@@ -609,19 +621,101 @@ test("sf planner setup writes the copy's settings and keeps the file's other key
   assert.equal((await readFile(file, 'utf8')).includes(TOKEN), false);
 
   // The user's keys kept with their values and in their place, permissions and skillOverrides
-  // replaced whole, sandbox, enableArtifact and syncClaudeAiSkills last; the hooks' Stop and
-  // Notification replaced, PreToolUse kept (PW-6); written in place, the file keeps its mode 0600.
-  // An enableArtifact of the user's keeps its place and becomes false.
+  // replaced whole, sandbox, enableArtifact and syncClaudeAiSkills last; the factory's hooks after
+  // the user's own Stop entry, PreToolUse kept (PW-6); written in place, the file keeps its mode
+  // 0600. An enableArtifact of the user's keeps its place and becomes false.
   const preToolUse = [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'echo checked' }] }];
-  const hooks = { Stop: [{ hooks: [{ type: 'command', command: 'echo stopped' }] }], PreToolUse: preToolUse };
+  const ownStop = { hooks: [{ type: 'command', command: 'echo stopped' }] };
+  const hooks = { Stop: [ownStop], PreToolUse: preToolUse };
   await writeFile(file, `${JSON.stringify({ model: 'opus', permissions: { allow: ['Bash(awk:*)'], defaultMode: 'acceptEdits' }, skillOverrides: { mine: 'off' }, hooks })}\n`);
   const second = await setup(env);
   assert.match(second.stdout, /^Settings: /m);
   const written = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>;
   assert.deepEqual(Object.keys(written), ['model', 'permissions', 'skillOverrides', 'hooks', 'sandbox', 'enableArtifact', 'syncClaudeAiSkills']);
   assert.deepEqual(written, {
-    model: 'opus', permissions: expected.permissions, skillOverrides: {}, hooks: { PreToolUse: preToolUse, ...HOOKS }, sandbox: expected.sandbox, enableArtifact: false, syncClaudeAiSkills: false,
+    model: 'opus', permissions: expected.permissions, skillOverrides: {}, hooks: { ...HOOKS, PreToolUse: preToolUse, Stop: [ownStop, ...HOOKS.Stop] }, sandbox: expected.sandbox, enableArtifact: false, syncClaudeAiSkills: false,
   });
+
+  // A factory hook is known by its executable, resolved: linked is a symlink to this factory's sf
+  // (as ~/.local/bin/sf may be), other another executable whose path also ends in bin/sf.
+  const linked = join(env.home, '.local', 'bin', 'sf');
+  const other = join(env.home, 'other', 'bin', 'sf');
+  await mkdir(dirname(linked), { recursive: true });
+  await mkdir(dirname(other), { recursive: true });
+  await symlink(SF_BIN, linked);
+  await writeFile(other, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+  // The upgrade of a file an earlier setup wrote (Stop and Notification only, the Stop through the
+  // link) beside the user's own UserPromptSubmit and Notification entries and an earlier factory's
+  // hook at a path that no longer resolves: the factory's entries replaced, sf planner answered
+  // added after the user's, each once; the hook that does not resolve is left as it is (a leftover
+  // is harmless); a second setup changes nothing.
+  const ownPrompt = { hooks: [{ type: 'command', command: 'echo prompted' }] };
+  const ownNotification = { matcher: 'idle_prompt', hooks: [{ type: 'command', command: 'echo idle' }] };
+  const gone = { hooks: [{ type: 'command', command: "'/old/factory/bin/sf' planner waiting 'app'", timeout: 30 }] };
+  const earlier = {
+    Stop: [gone, { hooks: [{ type: 'command', command: `'${linked}' planner waiting 'app'`, timeout: 30 }] }],
+    Notification: [ownNotification, ...HOOKS.Notification],
+    UserPromptSubmit: [ownPrompt],
+  };
+  await writeFile(file, `${JSON.stringify({ hooks: earlier })}\n`);
+  const upgraded = { Stop: [gone, ...HOOKS.Stop], Notification: [ownNotification, ...HOOKS.Notification], UserPromptSubmit: [ownPrompt, ...HOOKS.UserPromptSubmit] };
+  for (let run = 0; run < 2; run += 1) {
+    await setup(env);
+    assert.deepEqual((JSON.parse(await readFile(file, 'utf8')) as { hooks: unknown }).hooks, upgraded, `run ${run + 1}`);
+  }
+
+  // A mixed entry: the user added a hook of theirs to an earlier setup's factory entry (Stop through
+  // the link, unquoted; Notification with its matcher). The factory hook leaves it, the user's hook
+  // stays in the entry with its other keys, and the factory's current hook runs once; a second
+  // setup changes nothing.
+  const ownBeep = { type: 'command', command: 'echo beep' };
+  const mixed = {
+    Stop: [{ hooks: [{ type: 'command', command: `${linked} planner waiting 'app'`, timeout: 30 }, ownBeep] }],
+    Notification: [{ matcher: 'permission_prompt', hooks: [ownBeep, ...HOOKS.Notification[0]!.hooks] }],
+  };
+  await writeFile(file, `${JSON.stringify({ hooks: mixed })}\n`);
+  const cleaned = {
+    Stop: [{ hooks: [ownBeep] }, ...HOOKS.Stop],
+    Notification: [{ matcher: 'permission_prompt', hooks: [ownBeep] }, ...HOOKS.Notification],
+    UserPromptSubmit: HOOKS.UserPromptSubmit,
+  };
+  for (let run = 0; run < 2; run += 1) {
+    await setup(env);
+    const hooksNow = (JSON.parse(await readFile(file, 'utf8')) as { hooks: Record<string, unknown> }).hooks;
+    assert.deepEqual(hooksNow, cleaned, `run ${run + 1}`);
+    const commands = JSON.stringify(hooksNow).match(/planner (?:waiting|answered) /gu) ?? [];
+    assert.equal(commands.length, 3, 'each factory hook once');
+  }
+
+  // The user's hooks stay as written through setup and an upgrade: one that runs sf planner waiting
+  // and then its own work (alone, or beside the factory's exact hook in an entry), one that runs
+  // another executable at a path ending in bin/sf with the factory's very arguments, one that runs
+  // the factory's answered and more. Only the factory's own hook (padded with spaces, through the
+  // link) is replaced.
+  const userWaits = { type: 'command', command: `'${SF_BIN}' planner waiting 'app' && echo logged >> ~/stops.log` };
+  const userAnswers = { type: 'command', command: `'${linked}' planner answered 'app'; echo answered` };
+  const otherSf = { type: 'command', command: `'${other}' planner waiting 'app'` };
+  // A relative executable runs from the hook's folder, not setup's: even the path that leads from
+  // setup's folder to the factory's sf is the user's. A quoted '~/…' is no home folder for the
+  // shell, so it is the user's too; the same path bare (the shell's ~) through the link is the
+  // factory's and goes.
+  const relativeSf = { type: 'command', command: `${relative(process.cwd(), SF_BIN)} planner waiting 'app'` };
+  const quotedTilde = { type: 'command', command: "'~/.local/bin/sf' planner waiting 'app'" };
+  const own = {
+    Stop: [{ hooks: [userWaits] }, { hooks: [{ type: 'command', command: `  '${linked}' planner waiting 'app'  `, timeout: 30 }, userWaits] }, { hooks: [otherSf] }, { hooks: [relativeSf, quotedTilde] }],
+    UserPromptSubmit: [{ hooks: [userAnswers] }, { hooks: [{ type: 'command', command: "~/.local/bin/sf planner answered 'app'" }] }],
+  };
+  await writeFile(file, `${JSON.stringify({ hooks: own })}\n`);
+  const kept = {
+    Stop: [{ hooks: [userWaits] }, { hooks: [userWaits] }, { hooks: [otherSf] }, { hooks: [relativeSf, quotedTilde] }, ...HOOKS.Stop],
+    UserPromptSubmit: [{ hooks: [userAnswers] }, ...HOOKS.UserPromptSubmit],
+    Notification: HOOKS.Notification,
+  };
+  for (let run = 0; run < 2; run += 1) {
+    await setup(env);
+    assert.deepEqual((JSON.parse(await readFile(file, 'utf8')) as { hooks: unknown }).hooks, kept, `run ${run + 1}`);
+  }
   assert.equal(JSON.stringify(written).includes('Bash(awk:*)'), false);
   await writeFile(file, `${JSON.stringify({ enableArtifact: true, model: 'opus' })}\n`);
   await setup(env);

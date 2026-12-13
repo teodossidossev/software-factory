@@ -1,9 +1,10 @@
-// The Coordinator card in a real browser, with a long status as the coordinator writes it (a first
-// paragraph naming a job, then a list of six items) and the chat's link: at 1280 px on the Home its
-// title and box line up with Needs you's heading and first card, the footer's age and Open the chat
-// share a row with the button at the right, Enter on the focused Show all opens and closes the
-// status and keeps the focus; collapsed above the board's columns the card stays short; at 360 and
-// 390 px neither view scrolls sideways and the footer keeps its row.
+// The Coordinator feed in a real browser, with a long status as the coordinator writes it (a first
+// paragraph naming a job, then a list of six items) and the chat's link: at 1280 px on the Home it
+// shows the status beside Needs you, its title and box lined up with Needs you's heading and first
+// card, the footer's age and Open the chat share a row with the button at the right, Enter on the
+// focused Show all opens and closes the status and keeps the focus; the board shows no feed (it
+// lives on the Home, SF-421); at 360 and 390 px neither view scrolls sideways and the footer keeps
+// its row.
 import assert from 'node:assert/strict';
 import { setLink, setStatus } from '../../src/coordinator.js';
 import { browserTest, type Fixture, JOBS } from './support.js';
@@ -50,14 +51,19 @@ async function report(fx: Fixture): Promise<void> {
   await setLink(fx.state, 'https://claude.ai/chat/abc');
 }
 
-browserTest('coordinator: at 1280 px on the Home the card\'s title and box line up with Needs you\'s, the footer is one row with Open the chat at the right, Enter opens and closes the status; collapsed above the columns the card stays short', async (fx) => {
+browserTest('coordinator: at 1280 px the Home shows the feed with its status beside Needs you, title and box lined up with Needs you\'s, the footer one row with Open the chat at the right, Enter opens and closes the status; the board shows no feed', async (fx) => {
   await fx.page.setViewportSize({ width: 1280, height: 900 });
   await report(fx);
   await fx.open('home');
-  const more = fx.page.locator('#coord .coord-more');
+  const more = fx.page.locator('#home #coord .coord-more');
   await more.waitFor();
   await fx.page.locator('#home-needs-list > li.card').first().waitFor();
+  // The status: its first paragraph, the folded list behind Show all.
+  assert.equal(await fx.page.locator('#coord .coord-title').textContent(), 'Coordinator');
+  assert.match(await fx.page.locator('#coord-text p').first().innerText(), new RegExp(`^Waiting for you on ${JOBS.gate}`));
+  assert.equal(await more.textContent(), 'Show all');
   const [title, heading, coordBox, first] = [await box(fx, '#coord .coord-title'), await box(fx, '#home-needs-title'), await box(fx, '#coord .coord-box'), await box(fx, '#home-needs-list > li')];
+  assert.ok(title.x > first.x + first.width, `the feed ${JSON.stringify(title)} stands right of Needs you ${JSON.stringify(first)}`);
   assert.ok(Math.abs(title.y - heading.y) <= 1, `title ${JSON.stringify(title)}, heading ${JSON.stringify(heading)}`);
   assert.ok(Math.abs(coordBox.y - first.y) <= 1, `box ${JSON.stringify(coordBox)}, first card ${JSON.stringify(first)}`);
   assert.ok(Math.abs(title.x - coordBox.x) <= 1, `title ${JSON.stringify(title)} on the box's left edge ${JSON.stringify(coordBox)}`);
@@ -74,37 +80,36 @@ browserTest('coordinator: at 1280 px on the Home the card\'s title and box line 
   assert.deepEqual([await more.getAttribute('aria-expanded'), await fx.page.locator('#coord-text li').count()], ['false', 0]);
   assert.equal(await fx.page.evaluate(() => document.activeElement?.classList.contains('coord-more')), true);
 
-  // Collapsed above the board's columns: short, the footer one row.
+  // The board: no feed, the columns under the top bar.
   await fx.page.locator('#open-board').click();
-  await fx.page.locator('#board #coord').waitFor();
-  const card = await box(fx, '#coord');
-  assert.ok(card.height <= 220, `the card is ${card.height} px high`);
-  assert.ok(card.y + card.height <= (await box(fx, '#cols')).y, 'the card stands above the columns');
-  await footerRow(fx);
+  await fx.page.locator('#cols').waitFor();
+  assert.equal(await fx.page.locator('#coord').isVisible(), false);
+  assert.equal(await fx.page.locator('#cols #coord').count(), 0);
   assert.deepEqual(fx.problems, []);
 });
 
 for (const [width, height] of [[360, 800], [390, 844]] as const) {
-  browserTest(`coordinator: at ${width} px neither the Home nor the board scrolls sideways with the card, open or not, and its footer keeps its row`, async (fx) => {
+  browserTest(`coordinator: at ${width} px neither the Home with the feed, open or not, nor the board scrolls sideways, and the feed's footer keeps its row`, async (fx) => {
     await fx.page.setViewportSize({ width, height });
     await report(fx);
     await fx.open('home');
     const more = fx.page.locator('#coord .coord-more');
     await more.waitFor();
-    for (const view of ['home', 'board'] as const) {
-      if (view === 'board') {
-        await fx.page.locator('#page-select').selectOption('board');
-        await fx.page.locator('#board #coord').waitFor();
-      }
-      assert.deepEqual(await sideScroll(fx), [], `${view}, collapsed`);
-      await footerRow(fx);
-      await more.click();
-      assert.equal(await more.getAttribute('aria-expanded'), 'true');
-      assert.deepEqual(await sideScroll(fx), [], `${view}, open`);
-      await footerRow(fx);
-      await more.click();
-      assert.equal(await more.getAttribute('aria-expanded'), 'false');
-    }
+    // One column: the feed under Needs you.
+    const [needs, feed] = [await box(fx, '#home-needs'), await box(fx, '#coord')];
+    assert.ok(feed.y >= needs.y + needs.height && Math.abs(feed.x - needs.x) <= 1, `the feed ${JSON.stringify(feed)} under Needs you ${JSON.stringify(needs)}`);
+    assert.deepEqual(await sideScroll(fx), [], 'home, collapsed');
+    await footerRow(fx);
+    await more.click();
+    assert.equal(await more.getAttribute('aria-expanded'), 'true');
+    assert.deepEqual(await sideScroll(fx), [], 'home, open');
+    await footerRow(fx);
+    await more.click();
+    assert.equal(await more.getAttribute('aria-expanded'), 'false');
+    await fx.page.locator('#page-select').selectOption('board');
+    await fx.page.locator('#cols .card').first().waitFor();
+    assert.equal(await fx.page.locator('#coord').isVisible(), false);
+    assert.deepEqual(await sideScroll(fx), [], 'board');
     assert.deepEqual(fx.problems, []);
   });
 }

@@ -1,5 +1,5 @@
 // The Goals page in goals.js, run under node:vm against the fake page of test/support/fake-dom.ts:
-// #goals, the Goals tab and the page select below 1100 px open it and read api/goals; the workspace
+// #goals, the More menu's Goals (SF-421) and the page select below 1100 px open it and read api/goals; the workspace
 // filter reads again and an older answer after a newer request is ignored; the period (6 or 12
 // weeks) changes locally without a read; the headline tiles of this week beside last week (the
 // factory's left out for a product-only selection), the four charts oldest first, the measured
@@ -172,24 +172,29 @@ async function openTables(page: Page): Promise<void> {
   await page.flush();
 }
 
-test('goals client: #goals, the Goals tab and the page select open the page and read api/goals; a workspace reads again; an older answer after a newer request is ignored; Refresh reads again', async () => {
+test('goals client: #goals, the More menu\'s Goals and the page select open the page and read api/goals; a workspace reads again; an older answer after a newer request is ignored; Refresh reads again', async () => {
   const page = await openPage('#goals');
   assert.deepEqual([root(page).hidden, page.$('board').hidden, page.$('stats').hidden], [false, true, true]);
   assert.deepEqual(goalsReads(page).map((request) => request.path), ['api/goals']);
   assert.match(body(page).textContent, /Loading the goals…/);
 
-  // The tab, right after Stats, and the page select's option (a phone's menu) open the same page.
-  const tabs = page.document.querySelectorAll('.topbar .tabs button').map((tab) => tab.id);
-  assert.equal(tabs.indexOf('open-goals'), tabs.indexOf('open-stats') + 1);
+  // SF-421: the More menu's first item, with what it shows, and the page select's option right after
+  // Settings (a phone's menu) open the same page.
+  const items = page.$('more-menu').querySelectorAll('[role="menuitem"]').map((item) => item.id);
+  assert.deepEqual(items, ['open-goals', 'open-stats', 'open-digest', 'open-worklog']);
+  assert.equal(page.$('open-goals').textContent, 'GoalsHow the factory is doing at a glance');
   const board = await openPage('');
   assert.equal(root(board).hidden, true);
+  board.$('open-more').click();
+  assert.deepEqual([board.$('more-menu').hidden, board.$('open-more').getAttribute('aria-expanded')], [false, 'true']);
   board.$('open-goals').click();
   await board.flush();
   assert.deepEqual([root(board).hidden, board.location.hash, goalsReads(board).map((request) => request.path)], [false, '#goals', ['api/goals']]);
+  assert.deepEqual([board.$('more-menu').hidden, board.$('open-more').getAttribute('aria-expanded')], [true, 'false'], 'a choice closes the menu');
   const phone = await openPage('');
   const pages = phone.$('page-select');
   const options = (pages.children as FakeElement[]).map((option) => option.getAttribute('value'));
-  assert.equal(options.indexOf('goals'), options.indexOf('stats') + 1);
+  assert.equal(options.indexOf('goals'), options.indexOf('settings') + 1);
   pages.value = 'goals';
   pages.dispatch('change');
   await phone.flush();

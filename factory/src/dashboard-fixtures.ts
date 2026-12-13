@@ -107,7 +107,7 @@ const PLANNED: TicketRow = {
   workspace: WS, ticket: 'SF-4', title: 'Fixture planned ticket', base: 'main', draft: false, owner: 'claude_code', planning_chat: null, job: null, lands_after: [],
   attachments: [], conversation: { message: 'Plan SF-4.', url: null },
   check: { state: 'ready', check_reason: null, stale: false, running: false, blockers: 0, majors: 0, start_note: null },
-  queue_position: null, queue_error: null, queue_reason: null, queue_force: false, queue_retry: null,
+  queue_position: null, queue_error: null, queue_reason: null, queue_force: false, queue_retry: null, planner_waiting_since: null,
 };
 
 const TICKETS: TicketsPayload = {
@@ -359,7 +359,7 @@ export interface FixtureEvent {
 // tickets; for a page that follows a job (job: "<ws>/<ticket>"), its detail too.
 export function streamEvents(job: string | null): FixtureEvent[] {
   const events: FixtureEvent[] = [
-    { event: 'health', data: HEALTH }, { event: 'coordinator', data: {} }, { event: 'jobs', data: { jobs: JOBS, remote: false } satisfies JobsPayload },
+    { event: 'health', data: HEALTH }, { event: 'coordinator', data: {} }, { event: 'jobs', data: { jobs: JOBS, landings: [], remote: false } satisfies JobsPayload },
     { event: 'workspaces', data: WORKSPACES }, { event: 'tickets', data: TICKETS },
   ];
   const row = JOBS.find((each) => `${each.workspace}/${each.ticket}` === job);
@@ -385,7 +385,7 @@ export function fixtureReply(path: string, query: URLSearchParams): unknown {
     }
   }
   const replies: Readonly<Record<string, () => unknown>> = {
-    '/api/jobs': () => ({ jobs: JOBS, remote: false } satisfies JobsPayload),
+    '/api/jobs': () => ({ jobs: JOBS, landings: [], remote: false } satisfies JobsPayload),
     '/api/health': () => HEALTH,
     '/api/coordinator': () => COORDINATOR,
     '/api/pins': () => PINS,

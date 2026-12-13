@@ -1,31 +1,29 @@
-// board.js, the dashboard's fifth script (DASHBOARD_SCRIPTS in src/dashboard.ts), built from
-// web/board.ts into dist/web/: the board, the workspaces and dependencies on it, its cards,
-// the queue and the toast. A classic script, loaded in order with defer, sharing the page's globals
-// with the others. This file has no import or export on purpose: the compiler keeps it a script, so
-// its top-level names stay the page's globals.
+// board.js, a dashboard script (DASHBOARD_SCRIPTS in src/dashboard.ts) right after zen.js, built
+// from web/board.ts into dist/web/: the board, the workspaces and dependencies on it, its cards,
+// the search and the toast. A classic script, loaded in order with defer, sharing the page's
+// globals with the others. This file has no import or export on purpose: the compiler keeps it a
+// script, so its top-level names stay the page's globals.
+//
+// The board has four columns, one card per ticket:
+// - Waiting: the run queue's tickets in their global order, in two groups: Next (everything they
+//   land after is merged) and After other Tasks land (the first eight, then Show N more); then,
+//   folded, Not in the queue (planned tickets without a job) and Drafts. Its header holds the run
+//   queue's "N of M running" (header.js). An empty column shrinks to its name and 0.
+// - Working: the jobs the factory works on (starting, implementing, reviewing, preparing the merge
+//   request, waiting for a usage limit, landing), then, folded, Paused.
+// - Needs you: the stops, the branches ready for review, the branches in the user's checkout and
+//   the plans whose planner waits for an answer; then, folded, Stopped (failed or aborted jobs) and
+//   Pushed, waiting for merge. Its count is global: the three waiting job states and the waiting
+//   plans of every workspace, whatever the filter or the search.
+// - Landed today: the merged jobs and the landings (the jobs payload's last 72 hours) whose merge
+//   time is today by the browser's clock, Zen's lamps at the header's right end (zen.js) with
+//   every workspace's count; with a search, Earlier landings and From the archive under it.
+// A job card opens the job's Stream and holds at most one button.
 'use strict';
 
-// ---------- The board (the v3 board of docs/design/dashboard-v3/prototype.html) ----------
+// The board's columns (#col-<name>, #list-<name>, #count-<name>).
+type BoardColumn = 'waiting' | 'working' | 'you' | 'landed';
 
-// The columns of the board; a job is in any but the Queue.
-type Column = 'queue' | 'implementing' | 'reviewing' | 'you' | 'done';
-type JobColumn = Exclude<Column, 'queue'>;
-// The column of each job state; the tickets without a live job are in the Queue. One column per
-// ticket: a ticket whose last job failed or was aborted is in the Queue (to start again),
-// not also in Done; a pushed one is only in Done.
-const COLUMN_OF: Readonly<Record<JobState, JobColumn>> = {
-  starting: 'implementing', working: 'implementing', waiting_limit: 'implementing',
-  awaiting_review: 'reviewing', preparing_mr: 'reviewing',
-  needs_human: 'you', ready_for_human_review: 'you', handed_over: 'you', paused: 'you',
-  pushed: 'done', aborted: 'done', failed: 'done',
-};
-const COLUMNS: readonly Column[] = ['queue', 'implementing', 'reviewing', 'you', 'done'];
-// A name of COLUMNS (a stored one, a heading's data-colfold).
-const isColumn = (name: unknown): name is Column => COLUMNS.some((column) => column === name);
-// The list of each column: #qlist as the prototype's Queue, #list-<column> for the others.
-const LIST_OF: Readonly<Record<Column, string>> = { queue: 'qlist', implementing: 'list-implementing', reviewing: 'list-reviewing', you: 'list-you', done: 'list-done' };
-// Without the run queue the Queue column lists the planned tickets, with its empty text.
-const EMPTY_TEXT: Readonly<Record<'planned' | JobColumn, string>> = { planned: 'No ticket waits to start.', implementing: 'Nothing is being implemented.', reviewing: 'Nothing is in review.', you: 'Nothing waits for you.', done: 'No finished job.' };
 // The element an event's target is in that matches the selector, or null (a target that is no
 // element too; the tests' fake events may have none, undefined).
 const closestOf = (target: EventTarget | null | undefined, selector: string): HTMLElement | null => (target !== undefined && isElement(target) ? target.closest<HTMLElement>(selector) : null);
@@ -34,23 +32,20 @@ const fieldOf = (data: unknown, name: string): unknown => (isRecord(data) ? data
 // A ticket in the run queue: it has its position.
 const isQueued = (row: TicketRow): row is QueuedRow => Number.isInteger(row.queue_position);
 
-// The run queue: the Queue column's text without a queued ticket.
-const QUEUE_EMPTY = 'The queue is empty: add a ticket below.';
-// The queue's holds before the plan check (src/queue-plan.ts PLAN_APPROVAL_HOLD, PLAN_UNAVAILABLE):
-// Start anyway cannot lift them.
-const QUEUE_APPROVAL_HOLD = 'plan approval required';
-const QUEUE_PLAN_UNAVAILABLE = 'plan unavailable';
-// Done shows the most recent jobs; "Show all" shows the rest.
-const DONE_LIMIT = 8;
-const DONE_LABELS: Readonly<Partial<Record<JobState, string>>> = { pushed: 'Pushed', aborted: 'Aborted', failed: 'Failed' };
 const RESTARTABLE: readonly JobState[] = ['failed', 'aborted'];
-// The states of a running card: the Now line, the tool calls, the cost "so far"; a job parked on a
-// usage limit holds its slot and counts as running, with a card of its own.
+// The states of a running job: the step line, the progress, the cost "so far"; a job parked on a
+// usage limit holds its slot and counts as running.
 const RUNNING: readonly JobState[] = ['starting', 'working', 'awaiting_review', 'preparing_mr', 'waiting_limit'];
-// While a card runs and the page is visible, api/jobs is read again this often.
+// While a card runs and the page is visible, api/jobs is read again this often; while the board is
+// shown and nothing runs, at IDLE_REFRESH_MS, so Landed today follows the landings.
 const REFRESH_MS = 15000;
+const IDLE_REFRESH_MS = 60000;
 // An ok or info message of the toast goes after this long, unless the pointer is on it.
 const TOAST_MS = 6000;
+// After other Tasks land shows this many rows before Show N more; a row shows this many of what it
+// waits for before "+ N more".
+const BLOCKED_SHOWN = 8;
+const DEPS_SHOWN = 2;
 
 // The job can be pushed: the branch prepared at Clean is ready, or its push failed and approve
 // tries again.
@@ -61,12 +56,9 @@ const canApprove = (job: JobRow): boolean => job.state === 'ready_for_human_revi
 const checkoutLine = (job: JobRow): string => `In your checkout on ${job.branch}`;
 const skippedNote = (job: JobRow): string => (job.handoff_skipped !== null && typeof job.handoff_skipped === 'object' ? `Not handed over to your checkout: ${job.handoff_skipped.message} ` : '');
 
-// The merge request on the Git host: the job has one; Create merge request applies to a
-// branch ready to approve (push, then open) and to a pushed one without an open or merged one;
-// Merge to an open one. mrOff: why the actions are off for the job's workspace, or ''.
+// The merge request on the Git host: the job has one; mrOff: why the merge request actions are off
+// for the job's workspace, or ''.
 const hasMr = (job: JobRow): job is JobRow & { mr: JobMr } => job.mr !== null && typeof job.mr === 'object';
-const canCreateMr = (job: JobRow): boolean => canApprove(job) || (job.state === 'pushed' && !(hasMr(job) && job.mr.state !== 'closed'));
-const canMerge = (job: JobRow): boolean => job.state === 'pushed' && hasMr(job) && job.mr.state === 'open';
 const mrOff = (job: JobRow): string => (job.mr_host === null || typeof job.mr_host !== 'object' ? 'the Git host is not known yet.'
   : typeof job.mr_host.reason === 'string' && job.mr_host.reason !== '' ? `${job.mr_host.reason}.` : '');
 
@@ -117,7 +109,7 @@ function sentence(job: JobRow): string {
     case 'aborted':
       return 'Aborted by you. The branch stays';
     default:
-      return DONE_LABELS[job.state] ?? job.state;
+      return job.state === 'failed' ? 'Failed' : job.state;
   }
 }
 
@@ -145,48 +137,9 @@ interface DependencyGraph {
   deps: Map<string, DependencyRow[]>;
   needed: Map<string, string[]>;
 }
-// What the cards need of the board as a whole: the dependency graph.
-// The board's folded columns: names of COLUMNS, kept in localStorage.
-const board: { graph: DependencyGraph; folded: Set<string> } = { graph: { deps: new Map(), needed: new Map() }, folded: new Set() };
-const FOLD_KEY = 'sf-board-folded';
-
-// The folded columns stored before: the names of COLUMNS of a stored array, else none.
-function readFolds(): Set<string> {
-  let parsed: unknown = null;
-  try {
-    parsed = JSON.parse(store.get(FOLD_KEY) ?? 'null');
-  } catch { // unparseable: nothing folded
-  }
-  return new Set<string>(Array.isArray(parsed) ? parsed.filter(isColumn) : []);
-}
-const storeFolds = (): void => store.set(FOLD_KEY, JSON.stringify(COLUMNS.filter((name) => board.folded.has(name))));
-
-// Each column heading's fold mark and aria-expanded, and its column's folded class.
-function applyFolds(): void {
-  for (const name of COLUMNS) {
-    const fold = document.querySelector(`[data-colfold="${name}"]`);
-    if (fold === null) {
-      continue;
-    }
-    const folded = board.folded.has(name);
-    fold.setAttribute('aria-expanded', String(!folded));
-    fold.closest('.col')?.classList.toggle('folded', folded);
-  }
-}
-
-// A column heading's click: its column folds or unfolds, at every width.
-function toggleFold(name: unknown): void {
-  if (!isColumn(name)) {
-    return;
-  }
-  if (board.folded.has(name)) {
-    board.folded.delete(name);
-  } else {
-    board.folded.add(name);
-  }
-  storeFolds();
-  applyFolds();
-}
+// What the cards need of the board as a whole: the dependency graph, and the key a dependency chip
+// asked to show (its group opens for one drawing).
+const board: { graph: DependencyGraph; reveal: string | null } = { graph: { deps: new Map(), needed: new Map() }, reveal: null };
 
 // ---------- Workspaces and dependencies on the board ----------
 
@@ -233,8 +186,8 @@ const depLabel = (key: string, workspace: string): string => (key.startsWith(`${
 // payload's job_lands_after, else []), which core.ts's state leaves unknown.
 const jobLandsAfter = (): JobDependencies[] => state.jobLandsAfter as JobDependencies[];
 
-// The dependency graph: "<ws>/<ticket>" -> its lands_after rows (the tickets of the Queue and the
-// Done cards with a Task file, and the live jobs' Task files), and the reverse: who waits for it.
+// The dependency graph: "<ws>/<ticket>" -> its lands_after rows (the planned tickets and the live
+// jobs' Task files), and the reverse: who waits for it.
 function dependencyGraph(): DependencyGraph {
   const deps = new Map<string, DependencyRow[]>();
   for (const row of [...(state.tickets ?? []), ...jobLandsAfter()]) {
@@ -296,7 +249,7 @@ function depChip(key: string, workspace: string, stateName?: DependencyState): H
 
 // The dependency lines of a card or the job page header, each null when it does not apply: Waits
 // for (only while one is not merged), Needed by, and a cycle in the error colour; lines: those that
-// apply, in that order; open: the keys not merged yet, for Start's title.
+// apply, in that order; open: the keys not merged yet, for Start's text.
 function dependencyLines(key: string, graph: DependencyGraph, className: 'div' | 'span'): { waits: HTMLElement | null; needed: HTMLElement | null; cycle: HTMLElement | null; lines: HTMLElement[]; open: string[] } {
   const workspace = key.slice(0, key.indexOf('/'));
   const deps = graph.deps.get(key) ?? [];
@@ -344,30 +297,27 @@ function chainLinesOf(key: string): HTMLElement[] {
 // The card of a ticket on the board, or null.
 const cardOf = (key: string): HTMLElement | null => [...document.querySelectorAll<HTMLElement>('#cols .card')].find((card) => card.dataset.key === key) ?? null;
 
-// A chip's click: the board with that ticket's card scrolled to and focused; a filter or Done's
-// limit that hides it is lifted; a ticket without a card says so. It shows the board as the Board
-// tab does, whatever Back's view.
+// A chip's click: the board with that ticket's card scrolled to and focused; a filter or a search
+// that hides it is lifted and a folded group that holds it opens; a ticket without a card says so.
+// It shows the board as the Board tab does, whatever Back's view.
 function showCard(key: string): void {
   if (ui.screen !== 'board') {
     showMain('board');
   }
+  board.reveal = key;
+  renderBoard();
   let card = cardOf(key);
-  if (card === null && (state.filter !== '' || !state.doneAll)) {
+  if (card === null && (state.filter !== '' || state.search !== '')) {
     state.filter = '';
-    state.doneAll = true;
+    state.search = '';
     renderBoard();
+    setHash();
     card = cardOf(key);
   }
+  board.reveal = null;
   if (card === null) {
     toast({ level: 'info', text: `${key} has no card on the board: no Task file and no job.` });
     return;
-  }
-  // A card in a folded column: the column unfolds.
-  const column = card.closest('.col')?.querySelector<HTMLElement>('[data-colfold]')?.dataset.colfold;
-  if (column !== undefined && board.folded.has(column)) {
-    board.folded.delete(column);
-    storeFolds();
-    applyFolds();
   }
   card.scrollIntoView({ block: 'nearest' });
   card.focus();
@@ -417,24 +367,6 @@ function onCardBlur(event: FocusEvent): void {
   }
 }
 
-// The first line of a job card: the key, the workspace chip, the code of a stopped job,
-// and the money: the cost so far (none before there is one) and the time since the start while it
-// runs, the cost and the time it took when it does not.
-function cardRow(job: JobRow): HTMLElement {
-  const row = el('div', 'row1');
-  row.append(el('span', 'key', job.ticket), wsChip(job.workspace));
-  if (job.state === 'needs_human' && typeof job.error?.code === 'string') {
-    const code = el('span', 'tag', job.error.code);
-    code.setAttribute('title', 'error code');
-    row.append(code);
-  }
-  const running = RUNNING.includes(job.state);
-  const end = running ? Date.now() : Date.parse(job.updated_at);
-  const cost = running && typeof job.cost_usd !== 'number' ? '' : `${money(job.cost_usd)}${running ? ' so far' : ''} · `;
-  row.append(el('span', 'money', `${cost}${dur(end - Date.parse(job.created_at))}`));
-  return row;
-}
-
 // Every card: its key for the dependency highlight and its workspace's colour stripe.
 function boardCard(key: string, workspace: string): HTMLLIElement {
   const item = el('li', `card ${wsClass(workspace)}`.trim());
@@ -443,154 +375,218 @@ function boardCard(key: string, workspace: string): HTMLLIElement {
   return item;
 }
 
-// A job card (the prototype's jobCard): a click opens the job's page; one primary action only where
-// the user acts (Your turn); a Done card keeps its merge request and Archive.
-function jobCard(job: JobRow): HTMLLIElement {
-  const key = keyOf(job);
-  const item = boardCard(key, job.workspace);
-  item.dataset.open = key;
-  item.append(cardRow(job), el('div', 'title', titleOf(job)));
-  item.append(...chainLinesOf(key));
-  const progress = RUNNING.includes(job.state) ? progressBlock(job, nowLine(job).what, true) : [];
-  if (job.state === 'waiting_limit') {
-    // Parked on a usage limit or an expired Claude login (kind login), holding its slot; once the
-    // reset passed under the rule wait, the user resumes it.
-    const login = job.limit?.kind === 'login';
-    if (job.limit?.reset_seen === true) {
-      const act = el('div', 'act');
-      const resume = button('btn primary small', ACTION_LABELS.resume, { run: 'resume', key });
-      resume.disabled = availability('resume', job) !== '';
-      act.append(resume);
-      item.append(el('div', 'parked', login ? 'Claude login retry due: resume?' : 'Limit reset: resume?'), el('div', 'meta', `Iteration ${shownIteration(job)} · parked, holds its slot`), act);
+// ---------- Where each ticket goes ----------
+
+// The state of a ticket's last job: the jobs list (read from the stream) before the tickets list,
+// which may be older; null without one.
+function lastJobState(row: TicketRow): JobState | null {
+  return jobByKey(keyOf(row))?.state ?? row.job ?? null;
+}
+
+// A planned ticket: no job, or a failed or aborted last one (its plan page opens; Start starts it
+// again).
+function isPlanned(row: TicketRow): boolean {
+  const last = lastJobState(row);
+  return last === null || RESTARTABLE.includes(last);
+}
+
+// A job the factory lands by itself (an automatic landing owns its run and revision).
+const landingOf = (job: JobRow): string | null => (typeof job.landing === 'string' && job.landing !== '' ? job.landing : null);
+// A pushed job whose current run is merged (the merge request merged or found on its target).
+const isMerged = (job: JobRow): boolean => job.state === 'pushed' && job.merged === true;
+
+// A ticket waits for what it lands after: one of them is not merged.
+const landsAfter = (row: TicketRow): DependencyRow[] => (Array.isArray(row.lands_after) ? row.lands_after : []);
+const waitsForOthers = (row: TicketRow): boolean => landsAfter(row).some((dep) => depState(dep) !== 'merged');
+
+// Whether a planned ticket's planner session waits for the user's answer.
+const planWaits = (row: TicketRow): boolean => typeof row.planner_waiting_since === 'string' && row.planner_waiting_since !== '';
+
+// The workspace filter: '' shows every workspace.
+const visible = (workspace: string): boolean => state.filter === '' || workspace === state.filter;
+
+// The search: a key ("<ws>/<ticket>" or the ticket alone) or a title holding the text, in any case.
+function searched(workspace: string, ticket: string, title: string): boolean {
+  const q = state.search.trim().toLowerCase();
+  return q === '' || ticket.toLowerCase().includes(q) || `${workspace}/${ticket}`.toLowerCase().includes(q) || title.toLowerCase().includes(q);
+}
+const jobOnBoard = (job: JobRow): boolean => visible(job.workspace) && searched(job.workspace, job.ticket, titleOf(job));
+const ticketOnBoard = (row: TicketRow): boolean => visible(row.workspace) && searched(row.workspace, row.ticket, row.title);
+
+// The board's jobs and tickets, placed: each column's groups in order, each group's entries.
+interface Placed {
+  next: QueuedRow[];
+  blocked: QueuedRow[];
+  unqueued: TicketRow[];
+  drafts: TicketRow[];
+  working: JobRow[];
+  paused: JobRow[];
+  you: Array<JobRow | TicketRow>;
+  stopped: JobRow[];
+  pushed: JobRow[];
+}
+
+// Places the jobs and the planned tickets the filter and the search show. A failed or aborted job
+// whose ticket is queued again is left out: its queued row stands for it. A planned ticket whose
+// planner waits for an answer goes to Needs you once, not also to Waiting. An unqueued ticket of a
+// failed or aborted job on the board is shown by that job's card.
+function placeAll(): Placed {
+  const placed: Placed = { next: [], blocked: [], unqueued: [], drafts: [], working: [], paused: [], you: [], stopped: [], pushed: [] };
+  const queuedKeys = new Set<string>();
+  const planned = (state.tickets ?? []).filter(isPlanned);
+  for (const row of planned) {
+    if (state.queue !== null && isQueued(row)) {
+      queuedKeys.add(keyOf(row));
+    }
+  }
+  const byUpdate = (a: JobRow, b: JobRow): number => b.updated_at.localeCompare(a.updated_at);
+  for (const job of state.jobs.filter(jobOnBoard).sort(byUpdate)) {
+    if (landingOf(job) !== null || RUNNING.includes(job.state)) {
+      placed.working.push(job);
+    } else if (job.state === 'paused') {
+      placed.paused.push(job);
+    } else if (WAITING_STATES.includes(job.state)) {
+      placed.you.push(job);
+    } else if (RESTARTABLE.includes(job.state)) {
+      if (!queuedKeys.has(keyOf(job))) {
+        placed.stopped.push(job);
+      }
+    } else if (job.state === 'pushed' && !isMerged(job)) {
+      placed.pushed.push(job);
+    }
+  }
+  const queued: QueuedRow[] = [];
+  for (const row of planned.filter(ticketOnBoard)) {
+    if (planWaits(row)) {
+      placed.you.push(row);
+    } else if (state.queue !== null && isQueued(row)) {
+      queued.push(row);
+    } else if (jobByKey(keyOf(row)) !== null) {
+      continue;
+    } else if (row.draft) {
+      placed.drafts.push(row);
     } else {
-      const waiting = login ? `Waiting for the Claude login to renew · retry at ${limitClock(job) ?? '—'}` : `Waiting for limits · resets at ${limitClock(job) ?? '—'}`;
-      item.append(el('div', 'parked', waiting), el('div', 'meta', `Iteration ${shownIteration(job)} · parked, holds its slot`));
+      placed.unqueued.push(row);
     }
-  } else if (progress.length > 0) {
-    // The steps, the phase and when it is likely ready, in place of the Now line and the iteration.
-    item.append(...progress);
-  } else if (RUNNING.includes(job.state)) {
-    const now = nowLine(job);
-    const line = el('div', 'now');
-    const what = el('span', '', now.what);
-    what.setAttribute('title', now.what);
-    line.append(el('i', 'pulse'), el('b', '', `Now: ${now.who}`), what);
-    item.append(line, el('div', 'meta', `Iteration ${shownIteration(job)} · ${counted(typeof job.tool_calls === 'number' ? job.tool_calls : 0, 'tool call')}`));
-  } else if (job.state === 'needs_human') {
-    const stop = stopEntry(job.stop_code);
-    const reason = el('div', job.stop_kind === 'decision' ? 'reason' : 'reason err', stop.reason);
-    if (typeof job.error?.message === 'string') {
-      reason.setAttribute('title', job.error.message);
+  }
+  queued.sort((a, b) => a.queue_position - b.queue_position);
+  placed.next = queued.filter((row) => !waitsForOthers(row));
+  placed.blocked = queued.filter(waitsForOthers);
+  return placed;
+}
+
+// ---------- Landed today ----------
+
+// A landed row of the board: the key, the title, the run's created_at, the merge time (null:
+// undated), the automatic landing's status, and the job of that run when the board has it.
+interface LandedRow {
+  workspace: string;
+  ticket: string;
+  title: string;
+  created_at: string;
+  merged_at: string | null;
+  landing: string | null;
+  job: JobRow | null;
+}
+
+// Whether a landed run shows over another of its ticket: the later merge time, a dated one over an
+// undated one, then the newer run.
+const landedOver = (a: LandedRow, b: LandedRow): boolean => (a.merged_at === null) !== (b.merged_at === null) ? a.merged_at !== null
+  : a.merged_at !== b.merged_at && a.merged_at !== null && b.merged_at !== null ? Date.parse(a.merged_at) > Date.parse(b.merged_at) : a.created_at > b.created_at;
+
+// The merged jobs and the landings of the last 72 hours, one row per ticket, the run merged last
+// (landedOver). A merged job's merge time is its landing's, else its merged merge request's, else
+// none (an undated merge is never today, so it shows only under a search's Earlier landings). A row
+// opens its job only for the board's current run of the ticket. A live job its automatic landing
+// still owns is Working's ("Landing") until the landing archives it, so its run is not also here.
+function landedRows(older: readonly LandingRow[] = []): LandedRow[] {
+  const landings = [...state.landings, ...older];
+  const landing = new Set(state.jobs.filter((job) => landingOf(job) !== null).map(keyOf));
+  const runs: LandedRow[] = [];
+  for (const job of state.jobs.filter((entry) => isMerged(entry) && !landing.has(keyOf(entry)))) {
+    const found = landings.find((row) => keyOf(row) === keyOf(job) && row.created_at === job.created_at);
+    const merged = found?.merged_at ?? (hasMr(job) && job.mr.state === 'merged' && typeof job.mr.merged_at === 'string' ? job.mr.merged_at : null);
+    runs.push({ workspace: job.workspace, ticket: job.ticket, title: titleOf(job), created_at: job.created_at, merged_at: merged, landing: found?.landing ?? null, job });
+  }
+  for (const row of landings) {
+    const live = jobByKey(keyOf(row));
+    const current = live !== null && live.created_at === row.created_at;
+    if (!(current && (landing.has(keyOf(row)) || isMerged(live)))) {
+      runs.push({ ...row, job: current ? live : null });
     }
-    const n = stopCount(job);
-    item.append(reason, el('div', 'meta', `Iteration ${shownIteration(job)} · ${n ? `${counted(n, 'finding')} to decide` : `stopped at ${clock(job.updated_at)}`}`), ...yourTurn(job));
-  } else if (job.state === 'ready_for_human_review') {
-    // Why the automatic hand-over did not happen, when it was refused.
-    const skipped = skippedNote(job) === '' ? [] : [el('div', 'meta note', skippedNote(job).trim())];
-    item.append(el('div', 'reason ready', 'Ready to push: reviews clean, MR text written'), el('div', 'meta', `Iteration ${shownIteration(job)}`), ...skipped, ...yourTurn(job));
-  } else if (job.state === 'handed_over') {
-    // The job's changes wait in the user's checkout.
-    item.append(el('div', 'reason ready', checkoutLine(job)), el('div', 'meta', `Iteration ${shownIteration(job)}`), ...yourTurn(job));
-  } else if (job.state === 'paused') {
-    item.append(el('div', 'reason', 'Paused by you'), el('div', 'meta', `Iteration ${shownIteration(job)}`));
-    if (job.task_changed === true) {
-      item.append(el('div', 'meta note', 'Task file changed since the job started'));
+  }
+  const rows = new Map<string, LandedRow>();
+  for (const run of runs) {
+    const held = rows.get(keyOf(run));
+    if (held === undefined || landedOver(run, held)) {
+      rows.set(keyOf(run), run);
     }
-    item.append(...yourTurn(job));
+  }
+  return [...rows.values()];
+}
+
+// The browser's local date of a time (YYYY-MM-DD), '' for none or no time.
+const localDay = (ts: string | null): string => (ts === null || !Number.isFinite(Date.parse(ts)) ? '' : localTime(ts).slice(0, 10));
+const today = (): string => localTime(new Date().toISOString()).slice(0, 10);
+const landedToday = (row: LandedRow): boolean => localDay(row.merged_at) === today();
+const newestFirst = (a: LandedRow, b: LandedRow): number => (b.merged_at ?? '').localeCompare(a.merged_at ?? '');
+
+// What a landed row opens: the job's Stream when the board has that run (data-open), else the
+// archived Task (data-task) when the archive has the ticket, else nothing (a plain row).
+function landedCard(row: LandedRow | (LandingRow & { job?: JobRow | null }) | ArchivedRow, archived: boolean): HTMLLIElement {
+  const key = keyOf(row);
+  const item = boardCard(key, row.workspace);
+  item.classList.add('landed');
+  const job = 'job' in row ? row.job ?? null : null;
+  const inArchive = state.archived.find((entry) => keyOf(entry) === key) ?? (archived ? row : undefined);
+  if (job !== null) {
+    item.dataset.open = key;
+  } else if (inArchive !== undefined) {
+    item.dataset.task = key;
   } else {
-    const meta = el('div', 'meta', `${DONE_LABELS[job.state] ?? job.state} · ${counted(job.iteration, 'iteration')} · ${clock(job.updated_at)}`);
-    if (typeof job.error?.message === 'string') {
-      meta.setAttribute('title', `${job.error.code}: ${job.error.message}`);
+    item.classList.add('static');
+    item.removeAttribute('tabindex');
+  }
+  const head = el('div', 'row1');
+  head.append(el('span', 'key', row.ticket), wsChip(row.workspace));
+  if ('merged_at' in row) {
+    const at = row.merged_at;
+    const when = el('span', 'money', at === null ? 'undated' : localDay(at) === today() ? clock(at) : localTime(at).slice(0, 16));
+    if (at !== null) {
+      when.setAttribute('title', `Merged at ${localTime(at)}`);
     }
-    item.append(meta, ...doneFoot(job));
+    head.append(when);
   }
-  item.append(...plannerLines(job), ...lastReviewCardLine(job));
-  // The Implementer's turn went on by itself after the turn limit.
-  if (typeof job.turn_limit === 'string') {
-    item.append(el('div', 'meta note', job.turn_limit));
+  item.append(head, el('div', 'title', row.title));
+  if ('landing' in row && row.landing !== null) {
+    item.append(el('div', 'meta landing', 'Landing: the factory finishes its automatic landing'));
   }
-  // Who waits for this ticket, and a cycle it is part of.
-  const { needed, cycle } = dependencyLines(key, board.graph, 'div');
-  item.append(...[needed, cycle].filter((line) => line !== null));
   return item;
 }
 
-// The states in which a job waits for the user (src/jobs.ts, the waiting trait).
-const WAITING_STATES: readonly JobState[] = ['needs_human', 'ready_for_human_review', 'handed_over'];
+// ---------- Home cards (the board's job cards are board-cards.js's) ----------
 
-// The card's planner lines: in a waiting state, the planner's suggestion clamped to three
-// lines (the whole note in its title) with Review the suggestion, which opens the job page at the
-// composer, where Send is (never on the card); then Discuss the result ↗ (or its message to copy;
-// for a ticket Claude Code plans, Discuss the result, which opens the job page at the composer) in
-// a waiting state, and Open the planning chat ↗ on any card with a stored link. A click on a link
-// or on Copy does not open the job.
-function plannerLines(job: JobRow): HTMLElement[] {
-  const planner = job.planner;
-  if (planner === undefined || planner === null) {
-    return [];
-  }
-  const key = keyOf(job);
-  const waiting = WAITING_STATES.includes(job.state);
-  const lines: HTMLElement[] = [];
-  const suggestion = planner.suggestion;
-  if (waiting && suggestion !== null && typeof suggestion.note === 'string') {
-    const line = el('div', 'planner-card');
-    const note = el('div', 'planner-clip', suggestion.note);
-    note.setAttribute('title', suggestion.note);
-    line.append(el('b', 'fs12', 'Planner suggests changes'), note, button('btn small', 'Review the suggestion', { open: key, focus: 'composer' }));
-    lines.push(line);
-  }
-  const links = el('div', 'planner-links');
-  const discuss = waiting ? planner.discuss : null;
-  if (discuss !== null && typeof discuss.message === 'string') {
-    if (typeof discuss.url === 'string' && discuss.url.startsWith(CHATGPT_PREFILL_URL)) {
-      links.append(tabLink('fs12', 'Discuss the result ↗', discuss.url));
-    } else if (planner.owner === 'claude_code') {
-      links.append(button('btn small', 'Discuss the result', { open: key, focus: 'composer' }));
-    } else {
-      const copy = button('btn small', 'Copy the message for the planner');
-      const message = discuss.message;
-      copy.addEventListener('click', (event) => {
-        event.stopPropagation();
-        copyValue(message, byIdAs('card-copy-text', 'textarea'), (text) => toast({ level: 'info', text: `${text} The message for the planner of ${key}.` }));
-      });
-      links.append(copy);
-    }
-  }
-  const chat = planningChatHref(planner.chat);
-  if (chat !== null) {
-    links.append(tabLink('fs12', 'Open the planning chat ↗', chat));
-  }
-  if (links.children.length > 0) {
-    lines.push(links);
-  }
-  return lines;
-}
-
-// The one primary action of a Your turn card, and the job's last outcome. It opens the job's page
-// at the stop or the message box (a handed-over branch with the Approve confirmation, a branch
-// ready for review on its Merge request screen), except Retry review, Retry and Resume, which go
-// at once; a prepared branch also offers Create merge request…, and a handed-over one Merged
-// another way….
+// The one primary action of a waiting job on the Home, and the job's last outcome. It opens the
+// job's page at the stop or the message box (a handed-over branch with the Approve confirmation, a
+// branch ready for review on its Merge request screen), except Retry review, Retry and Resume,
+// which go at once; a prepared branch also offers Create merge request…, and a handed-over one
+// Merged another way….
 function yourTurn(job: JobRow): HTMLElement[] {
   const key = keyOf(job);
   const act = el('div', 'act');
   let primary: HTMLButtonElement;
   if (job.state === 'ready_for_human_review') {
-    // The job's Merge request screen, where the text is reviewed, saved and pushed.
     primary = button('btn primary small', 'Review the MR and push', { open: key, screen: 'mr' });
   } else if (job.state === 'handed_over') {
     primary = button('btn primary small', 'Review the MR and push', { open: key, confirm: 'approve' });
     primary.disabled = availability('approve', job) !== '';
   } else if (job.state === 'paused') {
-    // Resume needs no confirmation; a message for the Implementer is written in the job.
     primary = button('btn primary small', ACTION_LABELS.resume, { run: 'resume', key });
     primary.disabled = availability('resume', job) !== '';
   } else if (reviewFailed(job)) {
     primary = button('btn primary small', ACTION_LABELS.review, { run: 'review', key });
     primary.disabled = availability('review', job) !== '';
   } else if (retryOn(job)) {
-    // Retry of a transient MR preparation failure, posted at once.
     primary = button('btn primary small', ACTION_LABELS.retry, { run: 'retry', key });
     primary.disabled = availability('retry', job) !== '';
   } else {
@@ -627,8 +623,8 @@ function cardOutcome(key: string, doubts: boolean): HTMLElement[] {
   return parts;
 }
 
-// A card's Create merge request…, Merge… or Archive: opens the job's page with that confirmation
-// (data); off with the reason as its title while the action is unavailable.
+// A Home card's Create merge request…: opens the job's page with that confirmation (data); off with
+// the reason as its title while the action is unavailable.
 function cardConfirmButton(job: JobRow, action: string, label = `${ACTION_LABELS[action]}…`, data: Record<string, string> = { open: keyOf(job), confirm: action }): HTMLButtonElement {
   const node = button('btn small', label, data);
   const reason = availability(action, job);
@@ -639,45 +635,13 @@ function cardConfirmButton(job: JobRow, action: string, label = `${ACTION_LABELS
   return node;
 }
 
-// A card's Merged — archive: confirmed in place on the card, where cardRun arms it, then runs it.
+// A Home card's Merged — archive: confirmed in place on the card, where cardRun arms it, then runs it.
 const cardArmButton = (job: JobRow, action: string): HTMLButtonElement =>
   armable(cardConfirmButton(job, action, ACTION_LABELS[action], { run: action, key: keyOf(job) }), action, keyOf(job));
 
-// A job on Done (pushed, aborted, failed): its merge request with the link, Create merge request… or
-// Merge… where they apply, Merged — archive for a pushed job (confirmed in place), Archive (its
-// confirmation on the job's page: the job leaves the board, and its Task file goes to the archive while
-// it is active), and the job's last outcome. Never a primary button (an armed one is, until disarmed).
-function doneFoot(job: JobRow): HTMLElement[] {
-  const key = keyOf(job);
-  const parts: HTMLElement[] = [];
-  if (hasMr(job)) {
-    const line = el('div', 'meta');
-    line.append(document.createTextNode(`#${job.mr.number} ${job.mr.state} `), mrLink(job.mr));
-    parts.push(line);
-  }
-  const actions = [canCreateMr(job) ? 'mr-create' : null, canMerge(job) ? 'mr-merge' : null].filter((action) => action !== null);
-  const act = el('div', 'act');
-  act.append(...actions.map((action) => cardConfirmButton(job, action)), ...(job.state === 'pushed' ? [cardArmButton(job, 'merged-archive')] : []),
-    cardConfirmButton(job, 'archive', ACTION_LABELS.archive));
-  return [...parts, act, ...cardOutcome(key, false)];
-}
-
-// The state of a ticket's last job: the jobs list (read from the stream) before the tickets list,
-// which may be older; null without one.
-function lastJobState(row: TicketRow): JobState | null {
-  return jobByKey(keyOf(row))?.state ?? row.job ?? null;
-}
-
-// One column per ticket: a ticket is in the Queue without a job or after a failed or
-// aborted one; any other job (active, or pushed) keeps it in that job's column only.
-function isPlanned(row: TicketRow): boolean {
-  const last = lastJobState(row);
-  return last === null || RESTARTABLE.includes(last);
-}
-
-// The Task check of a Queue card in words: checking…, check: ready, not ready: N blocker,
-// M major, check failed (each with " · stale" once the Task file changed after the check), check
-// not needed, not checked; a skeleton is a draft.
+// The Task check of a Waiting row in words: checking…, check: ready, not ready: N blocker, M major,
+// check failed (each with " · stale" once the Task file changed after the check), check not
+// needed, not checked; a skeleton is a draft.
 function checkNote(row: TicketRow): string {
   if (row.draft) {
     return 'draft';
@@ -696,19 +660,31 @@ function checkNote(row: TicketRow): string {
   return `${text}${check.stale ? ' · stale' : ''}`;
 }
 
-// A Queue card (the prototype's queueCard): a click opens the planned ticket's page; the
-// last job's mark opens that failed or aborted job. The first line: with the run queue a
-// queued card's position, then the key, the workspace chip and the plan-check chip (which opens the
-// planned ticket with the check's findings; under the title when the line has no room). Then the
-// dependency lines, the queue's failed start, why the queue does not start it for its plan
-// (plan not ready, plan check failed, plan being checked, plan not checked; with Start
-// anyway, which forces the entry), and the actions: Start (secondary in the
-// Queue, confirmed; its title names what it waits for) or "waiting for the plan" for a skeleton,
-// with the run queue Add to queue / Remove from queue (not on a skeleton), Task, the ⋯ menu with
-// Check, Archive and Delete…, and on a queued card the hint of its drag and Alt+Up / Alt+Down.
-function queueCard(row: TicketRow): HTMLLIElement {
+// What a Waiting row waits for, short: the first DEPS_SHOWN of its lands_after as chips, then
+// "+ N more"; null without any.
+function depsShort(row: TicketRow): HTMLElement | null {
+  const deps = landsAfter(row);
+  if (deps.length === 0) {
+    return null;
+  }
+  const line = el('div', 'deps waits');
+  line.append(el('span', 'lbl', 'Waits for'), ...deps.slice(0, DEPS_SHOWN).map((dep) => depChip(keyOf(dep), row.workspace, depState(dep))));
+  if (deps.length > DEPS_SHOWN) {
+    line.append(el('span', 'muted', `+ ${deps.length - DEPS_SHOWN} more`));
+  }
+  return line;
+}
+
+// A Waiting row: the queue position of a queued one (its drag and Alt+Up / Alt+Down move it
+// among every workspace's queued tickets), the key, the workspace chip, the check in words
+// ("not checked" too), the title and what it waits for in short; the queue's failed start or next
+// try and why its plan holds it. A click expands a queued row: Waits for and Needed by in full,
+// the chain lines, Open the plan, Start now… and Remove from queue…. A row out of the queue shows
+// Open the plan and Add to queue at once; a draft Open the plan. Each then has Archive and Delete….
+function waitingRow(row: TicketRow): HTMLLIElement {
   const key = keyOf(row);
   const item = boardCard(key, row.workspace);
+  item.classList.add('wrow');
   if (state.highlight === key) {
     item.classList.add('hl');
   }
@@ -718,32 +694,24 @@ function queueCard(row: TicketRow): HTMLLIElement {
   if (queued) {
     item.setAttribute('draggable', 'true');
     item.dataset.q = String(row.queue_position - 1);
+    item.dataset.expand = key;
+    item.setAttribute('aria-expanded', String(state.expanded.has(key)));
     const pos = el('span', 'pos', String(row.queue_position));
-    pos.title = 'Position in the queue';
+    pos.title = 'Position in the queue: drag, or Alt+Up / Alt+Down';
     head.append(pos);
   }
   head.append(el('span', 'key', row.ticket), wsChip(row.workspace));
-  const last = lastJobState(row);
-  if (last !== null) {
-    const mark = button('tag', `last job ${last}`, { open: key });
-    mark.title = 'Open the last job';
-    mark.disabled = jobByKey(key) === null; // only from the tickets list: nothing to open yet
-    head.append(mark);
+  const note = el('span', 'tag cnote', checkNote(row));
+  if (checkNote(row) === 'check not needed' && typeof row.check?.check_reason === 'string') {
+    note.title = row.check.check_reason;
   }
-  const note = checkNote(row);
-  const noteChip = (className: string): HTMLButtonElement => {
-    const chip = button(className, note, { ticket: key });
-    // A Task that needs no check: the chip's title is the reason.
-    chip.setAttribute('title', note === 'check not needed' && typeof row.check?.check_reason === 'string' ? row.check.check_reason
-      : `${note}: open the ticket${row.check !== null && typeof row.check === 'object' && row.check.state !== 'none' ? ' and the check\'s findings' : ''}`);
-    return chip;
-  };
-  head.append(noteChip('tag cnote'));
-  item.append(head, el('div', 'title', row.title), noteChip('tag cnote below'));
-  item.append(...chainLinesOf(key));
-  const { lines, open } = dependencyLines(key, board.graph, 'div');
-  item.append(...lines);
-  if (state.queue !== null && row.queue_error !== null && typeof row.queue_error === 'object') {
+  head.append(note);
+  item.append(head, el('div', 'title', row.title));
+  const short = depsShort(row);
+  if (short !== null && !(queued && state.expanded.has(key))) {
+    item.append(short);
+  }
+  if (queued && row.queue_error !== null && typeof row.queue_error === 'object') {
     const failed = el('div', 'waits', `Start failed: ${row.queue_error.message}`);
     failed.title = row.queue_error.code;
     item.append(failed);
@@ -755,17 +723,12 @@ function queueCard(row: TicketRow): HTMLLIElement {
     line.title = `The queue tries again by itself (failure ${retry.retries}); Remove from queue stops it`;
     item.append(line);
   }
-  // Why the queue holds the card: the plan approval its workspace requires, and a plan the queue could not
-  // read, show forced or not (without Start anyway); the plan check's holds only unforced, with it.
-  const queueReason = queued && typeof row.queue_reason === 'string' && row.queue_reason !== '' ? row.queue_reason : null;
-  const approvalHeld = queueReason === QUEUE_APPROVAL_HOLD;
-  // A hold Start anyway cannot lift.
-  const unforceable = approvalHeld || queueReason === QUEUE_PLAN_UNAVAILABLE;
-  const planHeld = queueReason !== null && (row.queue_force !== true || unforceable);
-  if (planHeld) {
-    const reason = el('div', 'waits qreason', queueReason);
-    reason.title = approvalHeld ? 'Approve the saved Task revision to start.' : unforceable ? 'The queue could not read the saved Task file or its workflow; open the ticket to see why'
-      : 'The queue starts a ticket once the Task check of its current Task file is ready, or after Start anyway';
+  const approvalHeld = row.queue_reason === 'plan approval required';
+  const unavailable = row.queue_reason === 'plan unavailable';
+  if (queued && typeof row.queue_reason === 'string' && row.queue_reason !== '' && (row.queue_force !== true || approvalHeld || unavailable)) {
+    const reason = el('div', 'waits qreason', row.queue_reason);
+    reason.title = approvalHeld ? 'Approve the saved Task revision to start.' : unavailable ? 'The queue could not read the saved Task file or its workflow; open the ticket to see why'
+      : 'The queue starts a ticket once the Task check of its current Task file is ready';
     item.append(reason);
     if (approvalHeld && row.queue_force === true) {
       item.append(el('div', 'waits qreason', 'plan check forced'));
@@ -773,36 +736,36 @@ function queueCard(row: TicketRow): HTMLLIElement {
   }
   const act = el('div', 'act');
   const busy = state.setupPending.has(`ticket:${key}`) || state.ticketConfirm !== null;
-  if (row.draft) {
-    act.append(el('span', 'muted', 'waiting for the plan'));
-  } else {
-    const start = button('btn small', 'Start', { qact: 'start', key });
-    start.disabled = busy || state.startHolds.has(key);
-    if (open.length > 0) {
-      start.setAttribute('title', `Waits for ${open.map((other) => depLabel(other, row.workspace)).join(', ')}`);
-    }
-    act.append(start);
-    if (state.queue !== null) {
-      const toggle = button('btn small', queued ? 'Remove from queue' : 'Add to queue', { qtoggle: key });
-      toggle.disabled = state.setupPending.has(`queue:${key}`);
-      toggle.title = queued ? 'Take the ticket out of the queue' : 'The factory starts it by itself when a slot is free, what it waits for is merged and its plan check is ready';
-      act.append(toggle);
-      if (planHeld && !unforceable) {
-        const force = button('btn small', 'Start anyway', { qforce: key });
-        force.disabled = state.setupPending.has(`queue:${key}`);
-        force.title = 'The queue starts it whatever its plan check says, until it leaves the queue';
-        act.append(force);
-      }
-    }
-  }
-  const task = button('btn small', 'Task', { ticket: key });
-  task.setAttribute('title', 'The Task file and its check');
-  act.append(task, ...cardMenu(row, busy));
+  const openPlan = button('btn small', 'Open the plan', { ticket: key });
   if (queued) {
-    const hint = el('span', 'muted qhint', '⠿ drag · Alt+↑↓');
-    hint.title = 'Drag, or Alt+Up / Alt+Down';
-    act.append(hint);
+    if (!state.expanded.has(key)) {
+      return item;
+    }
+    item.append(...dependencyLines(key, board.graph, 'div').lines, ...chainLinesOf(key));
+    const start = button('btn small', 'Start now…', { qact: 'start', key });
+    start.disabled = busy || state.startHolds.has(key);
+    const remove = button('btn small', 'Remove from queue…', { qact: 'remove', key });
+    remove.disabled = busy || state.setupPending.has(`queue:${key}`);
+    act.append(openPlan, start, remove);
+  } else if (row.draft) {
+    act.append(openPlan);
+  } else {
+    act.append(openPlan);
+    if (state.queue !== null) {
+      const add = button('btn small', 'Add to queue', { qtoggle: key });
+      add.disabled = state.setupPending.has(`queue:${key}`);
+      add.title = 'The factory starts it by itself when a slot is free, what it waits for is merged and its plan check is ready';
+      act.append(add);
+    }
   }
+  // The planned ticket's Archive (one request) and Delete… (its confirmation), after the row's own
+  // buttons: the board is where a planned ticket is archived or deleted.
+  const archive = button('btn small', 'Archive', { qact: 'archive', key });
+  archive.title = 'Move the Task file to .software-factory/archive/';
+  const remove = button('btn small danger', 'Delete…', { qact: 'delete', key });
+  archive.disabled = busy;
+  remove.disabled = busy;
+  act.append(archive, remove);
   item.append(act);
   return item;
 }
@@ -810,7 +773,8 @@ function queueCard(row: TicketRow): HTMLLIElement {
 // The queued tickets of every workspace, in their order.
 const queuedRows = (): QueuedRow[] => (state.tickets ?? []).filter(isQueued).sort((a, b) => a.queue_position - b.queue_position);
 
-// Add to queue / Remove from queue of a card: posted once; the board shows the server's queue.
+// Add to queue of a row out of the queue, or the confirmed Remove from queue: posted once with the
+// workspace and the ticket; the board shows the server's queue.
 function queueToggle(key: string): void {
   const row = ticketByKey(key);
   if (row === null || state.queue === null) {
@@ -821,17 +785,8 @@ function queueToggle(key: string): void {
     ({ level: 'ok', text: queued ? `${key} is out of the queue.` : `${key} is queued at position ${fieldOf(data, 'position')}.` }));
 }
 
-// Start anyway of a queued card: the queue starts it whatever its plan check says.
-function queueForce(key: string): void {
-  const row = ticketByKey(key);
-  if (row === null || state.queue === null || !isQueued(row)) {
-    return;
-  }
-  void setupRequest(`queue:${key}`, 'api/queue/force', { workspace: row.workspace, ticket: row.ticket }, 'toast', () =>
-    ({ level: 'ok', text: `${key} starts when a slot is free, whatever its plan check says.` }));
-}
-
-// A queued ticket to position to (1-based), by a drop or Alt+Up / Alt+Down; nothing outside the queue.
+// A queued ticket to position to (1-based, in the global queue), by a drop or Alt+Up / Alt+Down;
+// nothing outside the queue.
 function moveQueued(key: string, to: number): void {
   const row = ticketByKey(key);
   const count = queuedRows().length;
@@ -843,14 +798,27 @@ function moveQueued(key: string, to: number): void {
     ({ level: 'ok', text: `${key} moved to position ${fieldOf(data, 'position')}.` }));
 }
 
-// Drag and drop in the queue (the prototype's): a queued card dropped on another goes before it.
+// Alt+Up / Alt+Down on a queued row: it takes the global position of the queued row shown above or
+// below it (the filter and the search may hide the ones between), one place without either.
+function moveQueuedBy(key: string, step: -1 | 1): void {
+  const row = ticketByKey(key);
+  if (row === null || !isQueued(row)) {
+    return;
+  }
+  const shown = [...document.querySelectorAll<HTMLElement>('#list-waiting .card[data-q]')].map((card) => Number(card.dataset.q) + 1).sort((a, b) => a - b);
+  const at = shown.indexOf(row.queue_position);
+  const target = at >= 0 ? shown[at + step] : undefined;
+  moveQueued(key, target ?? row.queue_position + step);
+}
+
+// Drag and drop in the queue: a queued row dropped on another takes its global position.
 const clearDrop = (): void => document.querySelectorAll('.dragging, .dropbefore').forEach((node) => node.classList.remove('dragging', 'dropbefore'));
 function onDragStart(event: DragEvent): void {
-  const item = closestOf(event.target, '#qlist .card[data-q]');
+  const item = closestOf(event.target, '#list-waiting .card[data-q]');
   if (!item) {
     return;
   }
-  // A queued card has its key (queueCard).
+  // A queued row has its key (waitingRow).
   const ticket = item.dataset.ticket ?? '';
   state.drag = ticket;
   item.classList.add('dragging');
@@ -862,27 +830,27 @@ function onDragStart(event: DragEvent): void {
     }
   }
 }
-// Over a queued card: the drop place shows before it; anywhere in the queue the drop is allowed.
+// Over a queued row: the drop place shows before it; anywhere in Waiting the drop is allowed.
 function onDragOver(event: DragEvent): void {
   if (state.drag === null) {
     return;
   }
-  const item = closestOf(event.target, '#qlist .card[data-q]');
+  const item = closestOf(event.target, '#list-waiting .card[data-q]');
   document.querySelectorAll('.dropbefore').forEach((node) => node.classList.remove('dropbefore'));
   if (item) {
     event.preventDefault();
     item.classList.add('dropbefore');
-  } else if (closestOf(event.target, '#qlist')) {
+  } else if (closestOf(event.target, '#list-waiting')) {
     event.preventDefault();
   }
 }
-// The drop: api/queue/move to the place before the card it lands on; elsewhere nothing moves.
+// The drop: api/queue/move to the place of the row it lands on; elsewhere nothing moves.
 function onDrop(event: DragEvent): void {
   if (state.drag === null) {
     return;
   }
   event.preventDefault();
-  const item = closestOf(event.target, '#qlist .card[data-q]');
+  const item = closestOf(event.target, '#list-waiting .card[data-q]');
   const key = state.drag;
   state.drag = null;
   clearDrop();
@@ -901,110 +869,198 @@ function onDragEnd(): void {
   clearDrop();
 }
 
-// A Queue card's ⋯ menu: Move up and Move down (a queued card), Check (with the Task
-// checks, not for a skeleton), Archive and Delete…, shown while it is open (one card's at a time;
-// a click elsewhere or Escape closes it).
-function cardMenu(row: TicketRow, busy: boolean): HTMLElement[] {
-  const key = keyOf(row);
-  const open = state.openMenu === key;
-  const toggle = button('btn small more', '⋯', { menu: key });
-  toggle.setAttribute('aria-label', `More actions for ${row.ticket}`);
-  toggle.setAttribute('aria-haspopup', 'menu');
-  toggle.setAttribute('aria-expanded', String(open));
-  const menu = el('div', 'cmenu');
-  menu.setAttribute('role', 'menu');
-  menu.hidden = !open;
-  const asItem = (node: HTMLButtonElement): HTMLButtonElement => {
-    node.setAttribute('role', 'menuitem');
-    return node;
-  };
-  // A queued card moves one place by a tap too (drag and Alt+Up / Alt+Down need a mouse or keys).
-  if (state.queue !== null && isQueued(row)) {
-    const pending = state.setupPending.has(`queue:${key}`);
-    const up = button('btn small', 'Move up', { qact: 'up', key });
-    up.disabled = busy || row.queue_position <= 1 || pending;
-    const down = button('btn small', 'Move down', { qact: 'down', key });
-    down.disabled = busy || row.queue_position >= queuedRows().length || pending;
-    menu.append(asItem(up), asItem(down));
+// A click on a queued row (not on its buttons or chips): it expands or folds.
+function toggleExpanded(key: string): void {
+  if (!state.expanded.delete(key)) {
+    state.expanded.add(key);
   }
-  if (!row.draft && row.check !== null && typeof row.check === 'object') {
-    const check = button('btn small', 'Check', { qact: 'check', key });
-    check.title = 'A read-only Claude session reads the Task file and the repository and says whether it is ready; it only advises';
-    check.disabled = row.check.running === true || state.setupPending.has(`check:${key}`);
-    menu.append(asItem(check));
-  }
-  const archive = button('btn small', 'Archive', { qact: 'archive', key });
-  archive.disabled = busy;
-  archive.title = 'Move the Task file to .software-factory/archive/; a finished job of the ticket leaves the board';
-  const remove = button('btn small danger', 'Delete…', { qact: 'delete', key });
-  remove.disabled = busy;
-  menu.append(asItem(archive), asItem(remove));
-  return [toggle, menu];
+  renderBoard();
+  cardOf(key)?.focus();
 }
 
-// Opens or closes a Queue card's ⋯ menu; the board is drawn again with the focus where it was.
-function setCardMenu(key: string | null): void {
-  if (state.openMenu === key) {
+// ---------- Groups and columns ----------
+
+// A group's toggle of a folded group ("Paused 2") or Show N more: open or closed, the page's
+// choice ("<column>:<group>" in state.groupsOpen).
+function toggleGroup(name: string): void {
+  if (!state.groupsOpen.delete(name)) {
+    state.groupsOpen.add(name);
+  }
+  renderBoard();
+  document.querySelector<HTMLElement>(`[data-group="${name}"]`)?.focus();
+}
+
+// A group of a column: an optional heading (a folding button with the count for a folded group, a
+// plain label otherwise; count: the group's entries, its cards unless some are not drawn) and its
+// list of cards (none while folded). A folded group opens while it holds the key a chip asked to
+// show.
+function groupOf(column: BoardColumn, name: string, label: string | null, cards: HTMLLIElement[], folds: boolean, count = cards.length): HTMLElement {
+  const id = `${column}:${name}`;
+  const box = el('div', `grp grp-${name}`);
+  const open = !folds || state.groupsOpen.has(id) || cards.some((card) => card.dataset.key === board.reveal);
+  if (label !== null) {
+    if (folds) {
+      const head = button('grphead', undefined, { group: id });
+      head.setAttribute('aria-expanded', String(open));
+      head.append(el('span', '', label), el('span', 'n', String(count)));
+      box.append(head);
+    } else {
+      const head = el('h3', 'grplabel', label);
+      head.append(el('span', 'n', String(count)));
+      box.append(head);
+    }
+  }
+  if (open) {
+    const list = el('ul');
+    list.append(...cards);
+    box.append(list);
+  }
+  return box;
+}
+
+// After other Tasks land: the first BLOCKED_SHOWN rows, then Show N more (Show fewer once open);
+// its heading counts them all.
+function blockedGroup(rows: QueuedRow[]): HTMLElement {
+  const id = 'waiting:blocked-all';
+  const all = state.groupsOpen.has(id) || rows.slice(BLOCKED_SHOWN).some((row) => keyOf(row) === board.reveal);
+  const box = groupOf('waiting', 'blocked', 'After other Tasks land', (all ? rows : rows.slice(0, BLOCKED_SHOWN)).map(waitingRow), false, rows.length);
+  if (rows.length > BLOCKED_SHOWN) {
+    box.append(button('linkish grpmore', all ? 'Show fewer' : `Show ${rows.length - BLOCKED_SHOWN} more`, { group: id }));
+  }
+  return box;
+}
+
+// One column: its count, its body, and the empty class (the column shrinks to its name and 0).
+function fillColumn(column: BoardColumn, count: number, parts: HTMLElement[]): void {
+  byId(`count-${column}`).textContent = String(count);
+  byId(`list-${column}`).replaceChildren(...parts);
+  byId(`col-${column}`).classList.toggle('empty', count === 0 && parts.length === 0);
+}
+
+// Landed today, and with a search Earlier landings and From the archive: Zen spells every
+// workspace's count of today, before the filter and the search.
+function renderLanded(): void {
+  const rows = landedRows();
+  const todays = rows.filter(landedToday);
+  byId('zen-slot').replaceChildren(coordZen(todays.length));
+  const shown = todays.filter((row) => visible(row.workspace) && searched(row.workspace, row.ticket, row.title)).sort(newestFirst);
+  const parts: HTMLElement[] = [];
+  if (shown.length > 0) {
+    parts.push(groupOf('landed', 'today', null, shown.map((row) => landedCard(row, false)), false));
+  }
+  const q = state.search.trim();
+  if (q !== '') {
+    const seen = new Set(shown.map(keyOf));
+    const found = state.found !== null && state.found.workspace === state.filter && state.found.q === q ? state.found.data : null;
+    // The search's older landings join the payload's runs in the same choice of one run per ticket
+    // (landedRows: the latest merge time, dated over undated; the job only for the current run).
+    const earlier = landedRows(found?.landings ?? []).filter((row) => !landedToday(row) && !seen.has(keyOf(row)))
+      .filter((row) => visible(row.workspace) && searched(row.workspace, row.ticket, row.title))
+      .sort((a, b) => (b.merged_at ?? '').localeCompare(a.merged_at ?? ''));
+    earlier.forEach((row) => seen.add(keyOf(row)));
+    parts.push(groupOf('landed', 'earlier', 'Earlier landings', earlier.map((row) => landedCard(row, false)), false));
+    if (found === null) {
+      parts.push(el('p', 'muted grpnote', 'Searching the older landings and the archive…'));
+    } else {
+      const archived = found.archived.filter((row) => {
+        const fresh = !seen.has(keyOf(row));
+        seen.add(keyOf(row));
+        return fresh;
+      });
+      parts.push(groupOf('landed', 'archive', 'From the archive', archived.map((row) => landedCard(row, true)), true));
+    }
+  }
+  fillColumn('landed', shown.length, parts);
+}
+
+// The search's answer for the workspace and the text shown: GET api/landings once per change; an
+// answer for an older read, or for another workspace or text, is dropped.
+function searchLandings(): void {
+  const q = state.search.trim();
+  const workspace = state.filter;
+  if (q === '' || (state.found !== null && state.found.workspace === workspace && state.found.q === q)) {
     return;
   }
-  state.openMenu = key;
-  renderBoard();
-  if (key !== null) {
-    cardOf(key)?.querySelector<HTMLElement>('.cmenu button:not([disabled])')?.focus();
-  }
+  state.searchSeq += 1;
+  const seq = state.searchSeq;
+  const params = new URLSearchParams();
+  params.set('ws', workspace);
+  params.set('q', q);
+  getJson(`api/landings?${params}`).then((data) => {
+    if (seq !== state.searchSeq || state.search.trim() !== q || state.filter !== workspace || !isRecord(data)) {
+      return;
+    }
+    const landings = Array.isArray(data.landings) ? data.landings as LandingRow[] : [];
+    const archived = Array.isArray(data.archived) ? data.archived as ArchivedRow[] : [];
+    state.found = { workspace, q, data: { landings, archived } };
+    renderBoard();
+  }, () => undefined);
 }
 
-const visible = (workspace: string): boolean => state.filter === '' || workspace === state.filter;
+// The search's text typed: the board redraws, the URL keeps it, the older landings are read.
+function setSearch(text: string): void {
+  if (state.search === text) {
+    return;
+  }
+  state.search = text;
+  renderBoard();
+  setHash(true);
+}
 
-// The board (the prototype's renderBoard): the top bar (header.js), the five columns, the
-// Coordinator card (coordinator.js) and the home (home.js), whichever main view is shown. The focus
-// stays on the card it was on.
+// The board: the top bar (header.js), the four columns, the Coordinator feed (coordinator.js)
+// and the home (home.js), whichever main view is shown. The focus stays on the card it was on.
 function renderBoard(): void {
   renderHeader();
   const active = document.activeElement;
-  const focused = active !== null && active !== undefined && byId('cols').contains(active) && hasDataset(active) && active.classList?.contains('card')
-    ? (active.dataset.open !== undefined ? `[data-open="${active.dataset.open}"]` : `[data-ticket="${active.dataset.ticket}"]`) : null;
-  const byUpdate = (a: JobRow, b: JobRow): number => b.updated_at.localeCompare(a.updated_at);
-  const jobs = state.jobs.filter((job) => visible(job.workspace)).sort(byUpdate);
-  // A failed or aborted job whose ticket is in the Queue is not also in Done.
-  const planned = (state.tickets ?? []).filter((row) => visible(row.workspace) && isPlanned(row));
-  const plannedKeys = new Set(planned.map(keyOf));
-  // With the run queue the queued tickets come first, in their order.
-  const inQueue = (row: TicketRow): row is QueuedRow => state.queue !== null && isQueued(row);
-  const queued = planned.filter(inQueue).sort((a, b) => a.queue_position - b.queue_position);
-  const lists: { queue: TicketRow[] } & Record<JobColumn, JobRow[]> = { queue: [...queued, ...planned.filter((row) => !inQueue(row))], implementing: [], reviewing: [], you: [], done: [] };
-  for (const job of jobs) {
-    if (RESTARTABLE.includes(job.state) && plannedKeys.has(keyOf(job))) {
-      continue;
-    }
-    lists[COLUMN_OF[job.state] ?? 'done'].push(job);
-  }
+  const focused = active !== null && active !== undefined && byId('cols').contains(active) && hasDataset(active) && active.classList?.contains('card') ? active.dataset.key ?? null : null;
   board.graph = dependencyGraph();
-  if (state.openMenu !== null && !planned.some((row) => keyOf(row) === state.openMenu)) {
-    state.openMenu = null;
+  const search = byIdAs('board-search', 'input');
+  if (search.value !== state.search) {
+    search.value = state.search;
   }
-  for (const column of COLUMNS) {
-    const entries = lists[column];
-    byId(`count-${column}`).textContent = String(column === 'queue' && state.queue !== null ? queued.length : entries.length);
-    // The Queue's cards, or a job column's (Done's last DONE_LIMIT unless it shows all).
-    const cards = column === 'queue' ? lists.queue.map(queueCard)
-      : (column === 'done' && !state.doneAll ? lists.done.slice(0, DONE_LIMIT) : lists[column]).map(jobCard);
-    if (column === 'queue' && state.queue !== null) {
-      // The queued cards (or the queue's empty text), "Not queued", then the other planned tickets.
-      const divider = el('li', 'qdiv', 'Not queued');
-      byId(LIST_OF[column]).replaceChildren(...(queued.length > 0 ? cards.slice(0, queued.length) : [el('li', 'empty', QUEUE_EMPTY)]), divider, ...cards.slice(queued.length));
-      continue;
-    }
-    byId(LIST_OF[column]).replaceChildren(...(cards.length > 0 ? cards : [el('li', 'empty', EMPTY_TEXT[column === 'queue' ? 'planned' : column])]));
+  const placed = placeAll();
+  const waiting: HTMLElement[] = [];
+  if (placed.next.length > 0) {
+    waiting.push(groupOf('waiting', 'next', 'Next', placed.next.map(waitingRow), false));
   }
-  const more = byId('done-all');
-  more.hidden = lists.done.length <= DONE_LIMIT;
-  more.textContent = state.doneAll ? `Show the last ${DONE_LIMIT}` : `Show all ${lists.done.length}`;
-  const wait = lists.you.length;
-  document.title = `${wait > 0 ? `(${wait}) ` : ''}Software Factory`;
+  if (placed.blocked.length > 0) {
+    waiting.push(blockedGroup(placed.blocked));
+  }
+  if (placed.unqueued.length > 0) {
+    waiting.push(groupOf('waiting', 'unqueued', 'Not in the queue', placed.unqueued.map(waitingRow), true));
+  }
+  if (placed.drafts.length > 0) {
+    waiting.push(groupOf('waiting', 'drafts', 'Drafts', placed.drafts.map(waitingRow), true));
+  }
+  fillColumn('waiting', placed.next.length + placed.blocked.length + placed.unqueued.length + placed.drafts.length, waiting);
+  const working: HTMLElement[] = [];
+  if (placed.working.length > 0) {
+    working.push(groupOf('working', 'main', null, placed.working.map(workingCard), false));
+  }
+  if (placed.paused.length > 0) {
+    working.push(groupOf('working', 'paused', 'Paused', placed.paused.map(workingCard), true));
+  }
+  fillColumn('working', placed.working.length + placed.paused.length, working);
+  const you: HTMLElement[] = [];
+  // The oldest wait first.
+  const since = (entry: JobRow | TicketRow): string => ('state' in entry ? entry.updated_at : entry.planner_waiting_since ?? '');
+  const main = [...placed.you].sort((a, b) => since(a).localeCompare(since(b)) || keyOf(a).localeCompare(keyOf(b)));
+  if (main.length > 0) {
+    you.push(groupOf('you', 'main', null, main.map((entry) => ('state' in entry ? needsCard(entry) : planCard(entry))), false));
+  }
+  if (placed.stopped.length > 0) {
+    you.push(groupOf('you', 'stopped', 'Stopped, waiting for restart or archive', placed.stopped.map(needsCard), true));
+  }
+  if (placed.pushed.length > 0) {
+    you.push(groupOf('you', 'pushed', 'Pushed, waiting for merge', placed.pushed.map(needsCard), true));
+  }
+  const actionable = actionableCount();
+  fillColumn('you', actionable, you);
+  renderLanded();
+  document.title = `${actionable > 0 ? `(${actionable}) ` : ''}Software Factory`;
   let hint = '';
   if (state.workspaces !== null && state.workspaces.length === 0) {
-    hint = 'No workspace yet: Workspaces adds the local checkout of a repository to work in.';
+    hint = 'No workspace yet: Settings adds the local checkout of a repository to work in.';
   } else if (state.tickets !== null && state.tickets.length === 0 && state.jobs.length === 0) {
     hint = 'No ticket yet: New ticket writes one, and its conversation plans it.';
   }
@@ -1013,20 +1069,29 @@ function renderBoard(): void {
   renderCoordinator();
   renderHome();
   if (focused !== null) {
-    document.querySelector<HTMLElement>(`#cols .card${focused}`)?.focus();
+    cardOf(focused)?.focus();
   }
   showRelated();
   showHighlight();
+  searchLandings();
   scheduleRefresh();
+  scheduleMidnight();
 }
 
-// The new ticket's card, once the stream lists it: scrolled to and focused once; it stays
-// highlighted until another ticket is created.
+// The new ticket's row, once the stream lists it: scrolled to and focused once; it stays
+// highlighted until another ticket is created. A folded group holding it opens.
 function showHighlight(): void {
   if (state.highlight === null || state.highlightShown || ui.screen !== 'board') {
     return;
   }
-  const card = document.querySelector<HTMLElement>(`#qlist .card[data-ticket="${state.highlight}"]`);
+  let card = document.querySelector<HTMLElement>(`#list-waiting .card[data-ticket="${state.highlight}"]`);
+  if (card === null && ticketByKey(state.highlight) !== null) {
+    board.reveal = state.highlight;
+    state.highlightShown = true;
+    renderBoard();
+    board.reveal = null;
+    card = document.querySelector<HTMLElement>(`#list-waiting .card[data-ticket="${state.highlight}"]`);
+  }
   if (card !== null) {
     state.highlightShown = true;
     card.scrollIntoView({ block: 'nearest' });
@@ -1034,15 +1099,18 @@ function showHighlight(): void {
   }
 }
 
-// While a card runs and the page is visible, api/jobs is read again every REFRESH_MS, so the Now
-// line and the elapsed time move: one timer, one read at a time; nothing else is polled.
+// While a card runs and the page is visible, api/jobs is read again every REFRESH_MS, so the steps
+// and the cost move; while the board is shown and nothing runs, every IDLE_REFRESH_MS, so the
+// landings follow. One timer, one read at a time; nothing else is polled.
 const anyRunning = (): boolean => state.jobs.some((job) => visible(job.workspace) && RUNNING.includes(job.state));
+const refreshDue = (): number | null => (document.visibilityState === 'hidden' ? null : anyRunning() ? REFRESH_MS : ui.screen === 'board' ? IDLE_REFRESH_MS : null);
 function scheduleRefresh(): void {
-  if (state.refresh !== null || !anyRunning() || document.visibilityState === 'hidden') {
+  const due = refreshDue();
+  if (state.refresh !== null || due === null) {
     return;
   }
   state.refresh = setTimeout(() => {
-    if (document.visibilityState === 'hidden' || !anyRunning()) {
+    if (refreshDue() === null) {
       state.refresh = null;
       return;
     }
@@ -1051,12 +1119,27 @@ function scheduleRefresh(): void {
     getText('api/jobs').then((text) => {
       if (state.jobsSeen === seen) {
         state.jobs = jobsOf(text);
+        state.landings = landingsOf(text);
       }
     }, () => undefined).finally(() => {
       state.refresh = null;
       renderJobs();
     });
-  }, REFRESH_MS);
+  }, due);
+}
+
+// At the browser's local midnight the board draws again: Landed today starts empty for the new day.
+let midnightTimer: ReturnType<typeof setTimeout> | null = null;
+function scheduleMidnight(): void {
+  if (midnightTimer !== null) {
+    return;
+  }
+  const now = new Date();
+  const next = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 0, 0);
+  midnightTimer = setTimeout(() => {
+    midnightTimer = null;
+    renderBoard();
+  }, Math.max(1000, next.getTime() - now.getTime()));
 }
 
 // ---------- The toast: the board's messages ----------
@@ -1086,4 +1169,3 @@ function armToast(): void {
     state.toastTimer = setTimeout(() => toast(null), TOAST_MS);
   }
 }
-

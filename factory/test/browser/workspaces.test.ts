@@ -1,4 +1,4 @@
-// The Workspaces dialog's Edit in a real browser (SF-103): the card opens as a form with the
+// The Workspaces dialog's Edit in a real browser (SF-103), opened by Settings: the card opens as a form with the
 // workspace's fields, Save posts every field and the card shows the new values, Cancel posts nothing.
 import assert from 'node:assert/strict';
 import { browserTest, eventually, WS } from './support.js';
@@ -7,7 +7,7 @@ const list = '#workspace-list > li';
 
 browserTest('workspaces: Edit saves every field and the card shows them; the name stays', async (fx) => {
   await fx.open();
-  await fx.page.locator('#open-workspaces').click();
+  await fx.page.locator('#open-settings').click();
   const item = fx.page.locator(list).first();
   assert.equal(await item.locator('.ws-digest').innerText(), 'Morning digest: off · My daily: off');
   await item.getByRole('button', { name: 'Edit' }).click();
@@ -42,7 +42,7 @@ browserTest('workspaces: Edit saves every field and the card shows them; the nam
 
 browserTest('workspaces: Cancel and Escape leave the workspace unchanged', async (fx) => {
   await fx.open();
-  await fx.page.locator('#open-workspaces').click();
+  await fx.page.locator('#open-settings').click();
   const item = fx.page.locator(list).first();
   await item.getByRole('button', { name: 'Edit' }).click();
   await item.locator('form.ws-edit').getByLabel('App', { exact: true }).fill('other');

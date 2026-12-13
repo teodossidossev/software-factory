@@ -334,6 +334,13 @@ function jobsOf(text: string): JobRow[] {
   return data.jobs;
 }
 
+// The landings of the last 72 hours of an api/jobs answer or a jobs event (none in an answer
+// without them).
+function landingsOf(text: string): LandingRow[] {
+  const data = payload<JobsPayload>(text);
+  return Array.isArray(data.landings) ? data.landings : [];
+}
+
 // What the dialog says of each action that asks for the job's ticket from another device.
 // Which actions ask is the server's (the detail's confirm_actions, the confirm routes of
 // POST_ROUTES in src/dashboard-routes.ts).

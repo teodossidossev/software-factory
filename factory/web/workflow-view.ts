@@ -1,9 +1,11 @@
-// workflow-view.js, the dashboard's script right after workflow-graph.js (DASHBOARD_SCRIPTS in
+// workflow-view.js, the dashboard's script right after workflow-planning.js (DASHBOARD_SCRIPTS in
 // src/dashboard.ts), built from web/workflow-view.ts into dist/web/: the Workflow page (#workflow),
 // beside Goals. "Workspace workflow": a registered workspace's effective workflow (its template
-// with the workspace's overlay, api/workflows), with its template ID and schema version, drawn by
-// workflow-graph.js; the steps again as buttons in the flow's nesting, for the keyboard (Arrow Up
-// and Down, Home and End move the focus and the selection between them); the inspector of the step
+// with the workspace's overlay, api/workflows), with its template ID and schema version; the
+// template's planning stages above the job and the Start gate, drawn by workflow-planning.js (not
+// in the editor); the job drawn by workflow-graph.js; the steps again as buttons in the flow's
+// nesting, for the keyboard (Arrow Up and Down, Home and End move the focus and the selection
+// between them); the inspector of the step
 // selected from either, with Close (and Escape, routing.js) putting the focus back on the step's
 // button; the Definition pane's numbered YAML, the selected step's lines marked and, when the
 // selection changes or the pane opens, scrolled into view; the explicit transitions and the limits
@@ -372,6 +374,10 @@ function wfBody(): HTMLElement {
       el('p', 'muted fs12', `${at === '' ? '' : `First problem at ${at}. `}${diagnostic.problems} problem${diagnostic.problems === 1 ? '' : 's'}.`),
     ));
   } else {
+    // The template's planning, read-only and apart from the job's graph, then the Start gate.
+    if (selection.planning !== null) {
+      body.append(wpBand(selection.planning), wpGate());
+    }
     body.append(...wfPanes(selection));
   }
   return body;

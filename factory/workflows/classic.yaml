@@ -137,6 +137,197 @@ limits:
   gate_token_budget:
     tokens_per_block: 5000000
     changed_lines_per_block: 2000
+# The stages before the job, as the factory runs them today: described here, never run from here,
+# and left out of a job's snapshot. Each setting by its unresolved name, with the code that reads
+# it; a workspace overlay cannot change them.
+planning:
+  note: before Start, nothing touches the code yet
+  stages:
+    - id: request
+      label: Request
+      executors:
+        - kind: human
+          handler: user
+      when: from New ticket, or filled from a Jira issue
+      does: "You open a ticket: what you want, why, and images if there are any."
+      settings:
+        - name: issue_import
+          readers:
+            - workspaceIssueImport (factory/src/registry.ts)
+            - importIssue (factory/src/issue-import.ts)
+    - id: planner_session
+      label: Planner session
+      executors:
+        - kind: agent
+          handler: chatgpt
+        - kind: agent
+          handler: claude
+      when: when you open the ticket in ChatGPT or Claude Code
+      does: A planning conversation in a copy of the repository. The planner reads the code itself.
+      settings:
+        - name: auto_planner
+          readers:
+            - createTicket (factory/src/setup.ts)
+        - name: SF_PLANNING_DIR
+          readers:
+            - planningDir (factory/src/config.ts)
+        - name: planner skills (skill-roles.json)
+          readers:
+            - rolesOf (factory/src/skill-roles.ts)
+    - id: grill
+      label: Grill
+      within: planner_session
+      executors:
+        - kind: human
+          handler: user
+        - kind: agent
+          handler: chatgpt
+        - kind: agent
+          handler: claude
+      when: before the plan is written
+      does: The planner asks you rounds of numbered questions, each with a recommended answer. Facts it looks up itself; decisions are yours.
+    - id: prototype
+      label: Prototype
+      within: planner_session
+      optional: true
+      executors:
+        - kind: agent
+          handler: claude
+      when: when needed, in a Claude planner session
+      does: "Only when a decision needs to be seen: a throwaway page or state model."
+    - id: write_task
+      label: Write the plan
+      within: planner_session
+      executors:
+        - kind: builtin
+          handler: write_task
+      when: after you agree
+      does: Goal, decisions, files and acceptance criteria, saved through one serialized write.
+    - id: task_check
+      label: Plan check
+      executors:
+        - kind: agent
+          handler: claude
+        - kind: agent
+          handler: codex
+      when: 60 seconds after the plan last changed, or by hand
+      does: "Another model reads the plan against the code and lists findings: blockers, majors and nits. The result is kept with the plan's revision it checked."
+      facts:
+        - label: Codex
+          value: when enabled and a second vendor is due
+        - label: Needed
+          value: always for a plan whose front matter says required, never for one that says skip
+        - label: Otherwise not needed for a small plan
+          value: a scope of at most 10 entries without a glob, no ticket of another workspace to land after, at most 1200 words
+      settings:
+        - name: SF_TASK_CHECK_AUTO
+          readers:
+            - taskCheckAutoSetting (factory/src/config.ts)
+        - name: SF_REVIEW_MODEL
+          readers:
+            - checkSettings (factory/src/task-check.ts)
+        - name: SF_REVIEW_EFFORT
+          readers:
+            - checkSettings (factory/src/task-check.ts)
+        - name: SF_TASK_CHECK_MAX_TURNS
+          readers:
+            - checkSettings (factory/src/task-check.ts)
+        - name: SF_TASK_CHECK_CODEX
+          readers:
+            - taskCheckCodexSetting (factory/src/config.ts)
+            - checkSettings (factory/src/task-check.ts)
+        - name: "check: skip | required (the Task's front matter)"
+          readers:
+            - checkNeed (factory/src/task-file.ts)
+      records:
+        - name: each check's result and the Task text it checked, by the plan's revision, in the state folder
+          writers:
+            - CheckStore (factory/src/task-check.ts)
+    - id: points
+      label: Story points
+      within: task_check
+      executors:
+        - kind: agent
+          handler: claude
+        - kind: builtin
+          handler: points
+      when: in a workspace on the workflow engine, for a plan without points
+      does: Without a Jira estimate the check proposes story points; a Jira estimate within the scale gets no proposal, one above it gets split advice. A numeric proposal you approve is saved into the plan.
+      facts:
+        - label: Scale
+          value: 1, 2, 3, 5, 8, 13
+      settings:
+        - name: the workspace's engine (sf workflow engine)
+          readers:
+            - proposalSource (factory/src/task-check-output.ts)
+        - name: "points and the Jira estimate (the Task's front matter)"
+          readers:
+            - proposalSource (factory/src/task-check-output.ts)
+            - writeProposal (factory/src/plan-approval.ts)
+    - id: plan_revision
+      label: Plan revision
+      executors:
+        - kind: agent
+          handler: codex
+      when: only for plans in the queue
+      does: Codex rewrites the plan from the findings, and the check runs again. Blockers left after the last round come to you.
+      facts:
+        - label: Rounds
+          value: 1 to 5, set per workspace
+        - label: Majors left at the cap
+          value: start anyway where the workspace allows it
+      settings:
+        - name: plan_revision.rounds
+          readers:
+            - resolveWorkspace (factory/src/registry.ts)
+            - factory/src/plan-revision.ts
+        - name: plan_revision.force_majors
+          readers:
+            - resolveWorkspace (factory/src/registry.ts)
+            - factory/src/plan-revision.ts
+      loop:
+        to: task_check
+        cap: plan_revision.rounds
+    - id: approval
+      label: Approve the plan
+      executors:
+        - kind: human
+          handler: user
+      when: "advisory here: the queue does not wait for it"
+      does: You approve the exact saved version of the plan, recorded in the ticket's History. A later automatic revision never rewrites an approved version.
+      records:
+        - name: the approval of the saved revision, with its sha256, in the ticket's History
+          writers:
+            - approvePlan (factory/src/plan-approval.ts), run by sf plan approve (planApprove, factory/src/commands.ts)
+            - TicketHistory (factory/src/ticket-history.ts)
+    - id: queue
+      label: Queue
+      executors:
+        - kind: builtin
+          handler: queue
+      when: when the plan check is ready, not needed or forced
+      does: Starts the job once what it lands after is merged, what it builds on is merged or prepared, its plan check is ready, not needed or forced, a slot is free and the machine is quiet.
+      facts:
+        - label: Waits for
+          value: dependencies, plan, slot, machine
+        - label: Forced
+          value: by hand with Force, or by a revision whose last round left only majors
+      settings:
+        - name: auto_queue
+          readers:
+            - factory/src/queue-by-itself.ts
+        - name: SF_MAX_JOBS
+          readers:
+            - loadConfig (factory/src/config.ts)
+        - name: SF_QUEUE_MAX_LOAD
+          readers:
+            - loadConfig (factory/src/config.ts)
+        - name: SF_QUEUE_MIN_MEMORY_GB
+          readers:
+            - loadConfig (factory/src/config.ts)
+        - name: SF_QUEUE_MIN_DISK_GB
+          readers:
+            - loadConfig (factory/src/config.ts)
 flow:
   id: job
   kind: sequential

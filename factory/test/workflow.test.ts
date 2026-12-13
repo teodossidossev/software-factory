@@ -9,6 +9,8 @@
 // at the Task's layer), the quality floor (src/workflow-quality.ts: joins, jumps, predicates,
 // removal at either patch layer, replacement reviewers) and the workflow snapshot
 // (src/workflow-snapshot.ts: reviewer flags, required checks, gaps, fingerprints, canonical bytes).
+// And the template's planning: classic's ten stages, their checks, the printed order (right before
+// flow), the overlay's refusal, its absence from the snapshot and its projection for the page.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
@@ -19,13 +21,15 @@ import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import type { Config } from '../src/config.js';
-import type { Workspace } from '../src/registry.js';
-import type { TaskReview } from '../src/task-file.js';
+import { projectWorkflowView } from '../src/dashboard-workflow.js';
+import type { Workspace, WorkspaceEntry } from '../src/registry.js';
+import { TASK_POINTS } from '../src/jobs.js';
+import { CHECK_NEED_MAX_SCOPE, CHECK_NEED_MAX_WORDS, type TaskReview } from '../src/task-file.js';
 import { taskWorkflow } from '../src/task-workflow.js';
 import { buildWorkflow, formatDiagnostic, loadWorkflow, validateEffectiveWorkflow, WorkflowError, workflowYaml } from '../src/workflow.js';
 import { type FloorReport, validateQualityFloor } from '../src/workflow-quality.js';
 import { type Group, isGroup, type Step, type Template, workflowJsonSchema } from '../src/workflow-schema.js';
-import { prepareWorkflowSnapshot, workflowSnapshotDigest, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
+import { prepareWorkflowSnapshot, workflowSnapshotBytes, workflowSnapshotDigest, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
 import { E2E_FIX_ROUNDS } from '../src/e2e-command.js';
 import { TEST_FIX_ROUNDS } from '../src/test-command.js';
 
@@ -715,6 +719,170 @@ test('sf workflow validate: the effective workflow as YAML, exit 0, before the e
   const classic = sf(['workflow', 'validate', 'demo'], await registered());
   assert.equal(classic.status, 0);
   assert.equal(classic.stdout, workflowYaml((await loadWorkflow('demo', await settings())).workflow));
+});
+
+const PLANNING_STAGES = ['request', 'planner_session', 'grill', 'prototype', 'write_task', 'task_check', 'points', 'plan_revision', 'approval', 'queue'];
+
+test('planning: classic describes the ten stages before the job, in order, with their executors, nesting, loop and settings by name', async () => {
+  const { workflow } = await loadWorkflow('demo', await settings());
+  const planning = workflow.planning!;
+  assert.equal(planning.note, 'before Start, nothing touches the code yet');
+  assert.deepEqual(planning.stages.map((stage) => stage.id), PLANNING_STAGES);
+  assert.deepEqual(planning.stages.map((stage) => stage.label), ['Request', 'Planner session', 'Grill', 'Prototype', 'Write the plan', 'Plan check', 'Story points', 'Plan revision', 'Approve the plan', 'Queue']);
+  const stage = (id: string) => planning.stages.find((entry) => entry.id === id)!;
+  const actors = (id: string): string[] => stage(id).executors.map((executor) => `${executor.kind}:${executor.handler}`);
+  assert.deepEqual(PLANNING_STAGES.map(actors), [
+    ['human:user'], ['agent:chatgpt', 'agent:claude'], ['human:user', 'agent:chatgpt', 'agent:claude'], ['agent:claude'], ['builtin:write_task'], ['agent:claude', 'agent:codex'], ['agent:claude', 'builtin:points'],
+    ['agent:codex'], ['human:user'], ['builtin:queue'],
+  ]);
+  assert.deepEqual(PLANNING_STAGES.map((id) => stage(id).within ?? null), [null, null, 'planner_session', 'planner_session', 'planner_session', null, 'task_check', null, null, null]);
+  assert.deepEqual(PLANNING_STAGES.filter((id) => stage(id).optional === true), ['prototype']);
+  assert.deepEqual(stage('plan_revision').loop, { to: 'task_check', cap: 'plan_revision.rounds' });
+  const names = (id: string): string[] => (stage(id).settings ?? []).map((setting) => setting.name);
+  assert.deepEqual(names('task_check'), ['SF_TASK_CHECK_AUTO', 'SF_REVIEW_MODEL', 'SF_REVIEW_EFFORT', 'SF_TASK_CHECK_MAX_TURNS', 'SF_TASK_CHECK_CODEX', 'check: skip | required (the Task\'s front matter)']);
+  assert.deepEqual(names('plan_revision'), ['plan_revision.rounds', 'plan_revision.force_majors']);
+  assert.deepEqual(names('planner_session'), ['auto_planner', 'SF_PLANNING_DIR', 'planner skills (skill-roles.json)']);
+  assert.deepEqual(names('queue'), ['auto_queue', 'SF_MAX_JOBS', 'SF_QUEUE_MAX_LOAD', 'SF_QUEUE_MIN_MEMORY_GB', 'SF_QUEUE_MIN_DISK_GB']);
+  // The plan check's rule as checkNeed applies it: skip and required first, then the small-plan limits.
+  const fact = (id: string, label: string): string => stage(id).facts!.find((entry) => entry.label === label)!.value;
+  assert.equal(fact('task_check', 'Needed'), 'always for a plan whose front matter says required, never for one that says skip');
+  assert.equal(fact('task_check', 'Otherwise not needed for a small plan'), `a scope of at most ${CHECK_NEED_MAX_SCOPE} entries without a glob, no ticket of another workspace to land after, at most ${CHECK_NEED_MAX_WORDS} words`);
+  // Points as proposalSource chooses them, on the scale writeProposal saves.
+  assert.equal(fact('points', 'Scale'), TASK_POINTS.join(', '));
+  assert.match(stage('points').does, /Without a Jira estimate the check proposes .*within the scale gets no proposal, one above it gets split advice/);
+  assert.deepEqual(stage('points').settings!.flatMap((setting) => setting.readers), ['proposalSource (factory/src/task-check-output.ts)', 'proposalSource (factory/src/task-check-output.ts)', 'writeProposal (factory/src/plan-approval.ts)']);
+  // Where the check's results and the approval are kept, with the code that writes them; no other stage records.
+  assert.deepEqual(planning.stages.filter((entry) => entry.records !== undefined).map((entry) => [entry.id, entry.records!.flatMap((record) => record.writers)]), [
+    ['task_check', ['CheckStore (factory/src/task-check.ts)']],
+    ['approval', ['approvePlan (factory/src/plan-approval.ts), run by sf plan approve (planApprove, factory/src/commands.ts)', 'TicketHistory (factory/src/ticket-history.ts)']],
+  ]);
+  assert.match(stage('approval').does, /recorded in the ticket's History/);
+  // The queue starts on a ready, not needed or forced check.
+  assert.equal(stage('queue').when, 'when the plan check is ready, not needed or forced');
+  assert.equal(fact('queue', 'Forced'), 'by hand with Force, or by a revision whose last round left only majors');
+  // Every setting names the code that reads it, as a repository path, never a host's.
+  for (const setting of planning.stages.flatMap((entry) => entry.settings ?? [])) {
+    assert.ok(setting.readers.length > 0 && setting.readers.every((reader) => /(^|\()factory\/src\/[a-z-]+\.ts\)?$/.test(reader)), setting.name);
+  }
+});
+
+test('planning: sf workflow validate prints it right before flow, its ten stages in order before implement; the output reads back as the same workflow', async () => {
+  const result = sf(['workflow', 'validate', 'demo'], await registered());
+  assert.equal(result.stderr, '');
+  assert.equal(result.status, 0);
+  const lines = result.stdout.split('\n');
+  assert.deepEqual(lines.filter((line) => /^\S/.test(line)), ['bindings:', 'facts:', 'planning:', 'flow:', 'id: classic', 'limits:', 'schema_version: 1', 'transitions:']);
+  const at = (needle: string): number => lines.indexOf(needle);
+  const stages = PLANNING_STAGES.map((id) => at(`      id: ${id}`));
+  assert.ok(stages.every((index, position) => index > at('planning:') && (position === 0 || index > stages[position - 1]!)), stages.join(','));
+  assert.ok(stages.at(-1)! < at('flow:') && at('flow:') < at('      id: implement'));
+  assert.deepEqual(buildWorkflow('classic', result.stdout).workflow, (await loadWorkflow('demo', await settings())).workflow);
+  // A workflow without planning prints as before: keys sorted.
+  const bare = workflowYaml(buildWorkflow('mini', mini([A])).workflow).split('\n').filter((line) => /^\S/.test(line));
+  assert.deepEqual(bare, ['bindings:', 'facts:', 'flow:', 'id: mini', 'limits:', 'schema_version: 1']);
+});
+
+// A mini template with a planning block of the stages given, one flow-style line each.
+const planned = (stages: string[], note = 'before Start'): string => mini([A]).replace('flow:\n', ['planning:', `  note: ${note}`, '  stages:', ...stages.map((stage) => `    ${stage}`), 'flow:', ''].join('\n'));
+const stageLine = (id: string, extra = '', executors = '[{kind: human, handler: user}]'): string => `- {id: ${id}, label: The ${id}, executors: ${executors}, when: always, does: something${extra}}`;
+
+test('planning: optional in a template; its shape and references checked, each problem at its field', () => {
+  assert.equal(buildWorkflow('mini', mini([A])).workflow.planning, undefined);
+  const good = planned([
+    stageLine('s_one'), stageLine('s_sub', ', within: s_one, optional: true'),
+    stageLine('s_two', ', facts: [{label: Waits for, value: a slot}], settings: [{name: rounds, readers: [r (x.ts)]}], loop: {to: s_one, cap: rounds}', '[{kind: agent, handler: claude}, {kind: builtin, handler: queue}]'),
+  ]);
+  assert.deepEqual(buildWorkflow('mini', good).workflow.planning!.stages.map((stage) => [stage.id, stage.within ?? null, stage.executors.length]), [['s_one', null, 1], ['s_sub', 's_one', 1], ['s_two', null, 2]]);
+  // References: a repeated ID, within a later, an unknown or a nested stage, a loop forward or onto
+  // itself, a cap that is not one of the stage's settings.
+  const references = planned([
+    stageLine('s_one'), stageLine('s_one'), stageLine('s_in', ', within: s_one'), stageLine('s_deep', ', within: s_in'), stageLine('s_early', ', within: s_late'),
+    stageLine('s_late', ', settings: [{name: rounds, readers: [x]}], loop: {to: s_late, cap: rounds}'), stageLine('s_cap', ', loop: {to: s_one, cap: other}'),
+    // Within an earlier top-level stage, but not the last one: shown under it, it would leave the declared order.
+    stageLine('s_back', ', within: s_late'),
+  ]);
+  const within = 'A stage runs within the last top-level stage before it.';
+  assert.deepEqual(failureSync(() => buildWorkflow('mini', references)), [
+    `mini.yaml:${at(references, 'id: s_one', 2)}: planning.stages.1.id: Stage IDs must be distinct.`,
+    `mini.yaml:${at(references, 'within: s_in')}: planning.stages.3.within: ${within}`,
+    `mini.yaml:${at(references, 'within: s_late')}: planning.stages.4.within: ${within}`,
+    `mini.yaml:${at(references, 'to: s_late')}: planning.stages.5.loop.to: A loop goes back to an earlier stage.`,
+    `mini.yaml:${at(references, 'cap: other')}: planning.stages.6.loop.cap: A loop's cap names one of the stage's settings.`,
+    `mini.yaml:${at(references, 'within: s_late', 2)}: planning.stages.7.within: ${within}`,
+  ]);
+  // The order A, B, then a stage within A is refused; A, its stage, then B is accepted.
+  assert.deepEqual(failureSync(() => buildWorkflow('mini', planned([stageLine('s_a'), stageLine('s_b'), stageLine('s_c', ', within: s_a')]))).map((line) => line.replace(/:\d+:\d+:/, ':L:C:')), [`mini.yaml:L:C: planning.stages.2.within: ${within}`]);
+  assert.deepEqual(buildWorkflow('mini', planned([stageLine('s_a'), stageLine('s_c', ', within: s_a'), stageLine('s_b')])).workflow.planning!.stages.map((stage) => stage.id), ['s_a', 's_c', 's_b']);
+  // Shape: no stages, no executor, an empty label, a missing does, an unknown field, an executor kind.
+  assert.deepEqual(failureSync(() => buildWorkflow('mini', planned([]).replace('  stages:\n', '  stages: []\n'))).map((line) => line.replace(/:\d+:\d+:/, ':L:C:')), ['mini.yaml:L:C: planning.stages: Must be at least 1.']);
+  const shape = planned([
+    '- {id: s_a, label: A, executors: [], when: w, does: d}', '- {id: s_b, label: "", executors: [{kind: human, handler: user}], when: w, does: d}',
+    '- {id: s_c, label: C, executors: [{kind: human, handler: user}], when: w}', '- {id: s_d, label: D, executors: [{kind: robot, handler: user}], when: w, does: d, colour: red}',
+  ]);
+  assert.deepEqual(failureSync(() => buildWorkflow('mini', shape)), [
+    `mini.yaml:${at(shape, 'executors: []')}: planning.stages.0.executors: Must be at least 1.`,
+    `mini.yaml:${at(shape, 'label: ""')}: planning.stages.1.label: Must not be empty.`,
+    `mini.yaml:${at(shape, '{id: s_c')}: planning.stages.2.does: Required field is missing.`,
+    `mini.yaml:${at(shape, 'kind: robot')}: planning.stages.3.executors.0.kind: Expected "agent" or "command" or "builtin" or "human".`,
+    `mini.yaml:${at(shape, 'colour: red')}: planning.stages.3.colour: Unknown field.`,
+  ]);
+  // Any non-empty text: long labels, spaces, colons and quotes are accepted as they are.
+  const wide = `${'Wide label '.repeat(40).trim()}`;
+  assert.equal(buildWorkflow('mini', planned([`- {id: s_w, label: "${wide}", executors: [{kind: human, handler: user}], when: "a: b", does: "it's \\"quoted\\""}`])).workflow.planning!.stages[0]!.label, wide);
+});
+
+test('planning is template-only: an overlay that sets it is refused at planning, by the loader and by sf workflow validate', async () => {
+  const overlay = 'schema_version: 1\nextends: classic\nplanning:\n  note: mine\n  stages: []\n';
+  const message = 'workflows/demo.yaml:3:1: planning: Template-only: a workspace overlay cannot set planning.';
+  assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(overlay))), [message]);
+  assert.deepEqual(failureSync(() => buildWorkflow('mini', planned([stageLine('s_one')]), { workspace: 'demo', text: overlay.replace('classic', 'mini') })), [message]);
+  // With another problem too, both in the file's order; a field named like it deeper is unknown as ever.
+  const mixed = 'schema_version: 1\nextends: classic\nplanning: {}\nsteps:\n  implement: {planning: 1}\n';
+  assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(mixed))), [message, `workflows/demo.yaml:${at(mixed, 'planning: 1')}: steps.implement.planning: Unknown field.`]);
+  const result = sf(['workflow', 'validate', 'demo'], await registered(overlay));
+  assert.deepEqual([result.status, result.stdout, result.stderr], [1, '', `${message}\n`]);
+});
+
+test('planning is left out of the job snapshot: the classic snapshot holds none, and a difference in planning alone gives the same bytes and digest', async () => {
+  assert.ok((await loadWorkflow('demo', await settings())).workflow.planning !== undefined);
+  const { bytes, payload } = await prepare();
+  assert.equal(Object.hasOwn(payload.workflow, 'planning'), false);
+  assert.ok(!bytes.toString('utf8').includes('planner_session'));
+  const snapshot = (text: string): Buffer => {
+    const { workflow } = buildWorkflow('mini', text);
+    return workflowSnapshotBytes(workflow, validateQualityFloor(workflow, new Map(), true), [], WORKSPACE);
+  };
+  const without = snapshot(mini([A]));
+  const one = snapshot(planned([stageLine('s_one')]));
+  const other = snapshot(planned([stageLine('s_two'), stageLine('s_three', ', within: s_two')], 'another note'));
+  assert.deepEqual([one, other], [without, without]);
+  const digest = (bytes: Buffer): string => (JSON.parse(bytes.toString('utf8')) as { digest: string }).digest;
+  assert.equal(digest(one), digest(without));
+  // The rest still counts: a change of the flow changes the bytes.
+  assert.notDeepEqual(snapshot(planned([stageLine('s_one')]).replace('session: fresh', 'session: fresh, model: opus')), without);
+});
+
+test('planning on the Workflow page: the stages copied in order, the user\'s marked, a loop\'s cap with the workspace\'s value or null; none without planning', async () => {
+  const loaded = await loadWorkflow('demo', await settings());
+  const view = projectWorkflowView('demo', loaded, { read_checkout: '/repo', plan_revision: { rounds: 3 } } as WorkspaceEntry).planning!;
+  assert.equal(view.note, 'before Start, nothing touches the code yet');
+  assert.deepEqual(view.stages.map((stage) => stage.id), PLANNING_STAGES);
+  assert.deepEqual(view.stages.filter((stage) => stage.user).map((stage) => stage.id), ['request', 'grill', 'approval']);
+  assert.deepEqual(view.stages.find((stage) => stage.id === 'plan_revision')!.loop, { to: 'task_check', cap: 'plan_revision.rounds', rounds: 3 });
+  assert.deepEqual(view.stages.find((stage) => stage.id === 'prototype')!, {
+    id: 'prototype', label: 'Prototype', executors: [{ kind: 'agent', handler: 'claude' }], user: false, within: 'planner_session', optional: true,
+    when: 'when needed, in a Claude planner session', does: 'Only when a decision needs to be seen: a throwaway page or state model.', facts: [], settings: [], records: [], loop: null,
+  });
+  // Without plan_revision in the registry, or without the entry (the editor's preview), the cap is null.
+  const rounds = (entry?: WorkspaceEntry): number | null | undefined => projectWorkflowView('demo', loaded, entry).planning!.stages.find((stage) => stage.id === 'plan_revision')!.loop?.rounds;
+  assert.deepEqual([rounds({ read_checkout: '/repo' } as WorkspaceEntry), rounds()], [null, null]);
+  // The job's nodes are the same with or without planning in the template.
+  const bare = buildWorkflow('mini', mini([A]));
+  const withPlanning = buildWorkflow('mini', planned([stageLine('s_one')]));
+  assert.equal(projectWorkflowView('demo', bare).planning, null);
+  const { planning: _planning, ...job } = projectWorkflowView('demo', withPlanning);
+  const { planning: _none, ...bareJob } = projectWorkflowView('demo', bare);
+  assert.deepEqual(job, bareJob);
 });
 
 test('sf workflow validate: each diagnostic on stderr with its file, line, column and field, exit 1', async () => {

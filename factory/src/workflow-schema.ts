@@ -198,12 +198,82 @@ const limits = z.strictObject({
 });
 export type Limits = z.output<typeof limits>;
 
+// Planning (template-only, ADR 0006's planning amendment): the stages before the job's first
+// step, described and never run. The factory's planning code runs them as before, the job snapshot
+// leaves them out (src/workflow-snapshot.ts) and an overlay cannot set them. Each stage: a stable
+// ID, a plain-language label, who acts: its executor, the alternatives or those that act together
+// (each { kind, handler } as a binding's; a human one makes it the user's own stage), the stage it
+// runs inside (within: the last top-level stage before it), whether it is optional, when it runs
+// and what it does in a line each, short facts, the settings it reads by their unresolved names,
+// each with the repository code that reads it, and what it records, each with the code that
+// writes it. A loop goes back to an earlier stage; its cap names one of the
+// stage's settings, resolved by the reader (the Workflow page: the workspace's value).
+const plannedSetting = z.strictObject({ name: text, readers: z.array(text).min(1) });
+const stageSchema = z.strictObject({
+  id,
+  label: text,
+  executors: z.array(executor).min(1),
+  within: id.optional(),
+  optional: z.boolean().optional(),
+  when: text,
+  does: text,
+  facts: z.array(z.strictObject({ label: text, value: text })).optional(),
+  settings: z.array(plannedSetting).optional(),
+  records: z.array(z.strictObject({ name: text, writers: z.array(text).min(1) })).optional(),
+  loop: z.strictObject({ to: id, cap: text }).optional(),
+});
+export type PlanningStage = z.output<typeof stageSchema>;
+
+// The references between stages, each problem at its field: IDs once each, within the last
+// top-level stage before it (so a stage's sub-stages follow it at once, and the declared order is
+// the order shown), a loop back to an earlier stage, its cap one of the stage's settings.
+function stageProblems(stages: readonly PlanningStage[]): Array<{ path: (string | number)[]; message: string }> {
+  const problems: Array<{ path: (string | number)[]; message: string }> = [];
+  const seen = new Map<string, PlanningStage>();
+  // The last top-level stage so far: a sub-stage follows it (or its other sub-stages) at once.
+  let top: PlanningStage | undefined;
+  stages.forEach((stage, index) => {
+    const at = (...field: string[]): (string | number)[] => ['stages', index, ...field];
+    if (seen.has(stage.id)) {
+      problems.push({ path: at('id'), message: 'Stage IDs must be distinct.' });
+    }
+    if (stage.within === undefined) {
+      top = stage;
+    } else if (top === undefined || stage.within !== top.id) {
+      problems.push({ path: at('within'), message: 'A stage runs within the last top-level stage before it.' });
+    }
+    if (stage.loop !== undefined) {
+      if (!seen.has(stage.loop.to)) {
+        problems.push({ path: at('loop', 'to'), message: 'A loop goes back to an earlier stage.' });
+      }
+      if (!(stage.settings ?? []).some((setting) => setting.name === stage.loop!.cap)) {
+        problems.push({ path: at('loop', 'cap'), message: 'A loop\'s cap names one of the stage\'s settings.' });
+      }
+    }
+    if (!seen.has(stage.id)) {
+      seen.set(stage.id, stage);
+    }
+  });
+  return problems;
+}
+
+const planningSchema = z.strictObject({ note: text, stages: z.array(stageSchema).min(1) }).superRefine((value, context) => {
+  for (const problem of stageProblems(value.stages)) {
+    context.addIssue({ code: 'custom', ...problem });
+  }
+});
+export type Planning = z.output<typeof planningSchema>;
+
+// The fields only a template may hold; an overlay's are refused as template-only (src/workflow.ts).
+export const TEMPLATE_ONLY_FIELDS: readonly string[] = ['planning'];
+
 export const templateSchema = z.strictObject({
   schema_version: z.literal(1),
   id,
   facts: ids.refine(distinct, 'Facts must be distinct.').register(definitions, { uniqueItems: true }).optional(),
   bindings,
   limits,
+  planning: planningSchema.optional(),
   flow: groupSchema,
   transitions: z.array(transition).optional(),
 });

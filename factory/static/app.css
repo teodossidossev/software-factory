@@ -886,6 +886,51 @@ pre.raw.doc .heading { font-weight: 700; }
 .wf-glabel { color: var(--muted); font-size: 12px; }
 .wf-stepbtn { font: 12.5px var(--mono); background: var(--panel); color: var(--fg); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 2px 8px; cursor: pointer; }
 .wf-stepbtn[aria-pressed="true"] { background: var(--selected); border-color: var(--accent); }
+/* The Workflow page's Planning band (workflow-planning.js): one rail with a dot per stage, the
+   actors' tags in their tokens, a loop's dashed bracket in the left gutter, and the Start gate. */
+.wp-a-you { --wp-c: var(--a-you); } .wp-a-chatgpt { --wp-c: var(--ws-teal); } .wp-a-claude { --wp-c: var(--a-claude); }
+.wp-a-codex { --wp-c: var(--a-codex); } .wp-a-impl { --wp-c: var(--a-impl); } .wp-a-factory, .wp-a-other { --wp-c: var(--a-factory); }
+.wp-band { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 18px 4px; min-width: 0; }
+.wp-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; padding-left: 64px; }
+.wp-head h3 { margin: 0; font-size: 15px; }
+.wp-note { color: var(--muted); font-size: 13px; }
+.wp-toggle { margin-left: auto; color: var(--muted); font-size: 12.5px; cursor: pointer; }
+.wp-rail { list-style: none; margin: 16px 0 0; padding: 0; position: relative; }
+.wp-rail::before { content: ""; position: absolute; left: 42px; top: 10px; bottom: 28px; width: 2px; background: var(--border); }
+.wp-stage { position: relative; padding: 0 0 22px 64px; min-width: 0; }
+.wp-dot { position: absolute; left: 37px; top: 5px; width: 12px; height: 12px; border-radius: 50%; z-index: 1; }
+.wp-fill { background: var(--wp-c); }
+.wp-ring { border: 3px solid var(--wp-c); background: var(--panel); }
+.wp-optional { border: 2px dashed var(--wp-c); background: var(--panel); }
+.wp-subdot { left: 4px; top: 7px; width: 8px; height: 8px; }
+.wp-subdot.wp-ring { border-width: 2px; }
+.wp-subdot.wp-optional { border-width: 1.5px; }
+.wp-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
+.wp-name { border: 0; background: none; padding: 0; color: var(--fg); font: 600 15px var(--sans); cursor: pointer; }
+.wp-name:hover, .wp-name[aria-expanded="true"] { text-decoration: underline; }
+.wp-sub .wp-name { font-size: 14px; }
+.wp-id { color: var(--muted); font: 11.5px var(--mono); }
+.wp-tag { color: var(--wp-c); background: color-mix(in srgb, var(--wp-c) 14%, var(--panel)); border-radius: 999px; padding: 0 8px; font: 600 11.5px/18px var(--sans); }
+.wp-when { color: var(--muted); font-size: 12.5px; }
+.wp-does { margin: 2px 0 0; max-width: 72ch; }
+.wp-facts { display: flex; flex-wrap: wrap; gap: 2px 16px; margin-top: 4px; color: var(--muted); font-size: 12.5px; }
+.wp-facts b { color: var(--fg); }
+.wp-looplabel { margin-top: 4px; color: var(--wp-c); font-size: 12.5px; font-weight: 600; }
+.wp-detail { margin-top: 6px; max-width: 72ch; background: var(--panel-2); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 6px 10px; }
+.wp-detail p { margin: 0; }
+.wp-detail dl + p { margin-top: 8px; }
+.wp-detail .wf-dl dt { font-family: var(--mono); }
+.wp-subs { list-style: none; margin: 10px 0 0; padding: 0; display: grid; gap: 10px; }
+.wp-sub { position: relative; padding-left: 22px; }
+.wp-loop { position: absolute; left: 18px; width: 19px; border: 0 dashed var(--wp-c); }
+.wp-loop-head { top: 10px; bottom: 0; border-top-width: 1.5px; border-left-width: 1.5px; }
+.wp-loop-head::after { content: ""; position: absolute; right: -2px; top: -5.5px; border: 4.5px solid transparent; border-left: 7px solid var(--wp-c); border-right-width: 0; }
+.wp-loop-through { top: 0; bottom: 0; border-left-width: 1.5px; }
+.wp-loop-tail { top: 0; height: 11px; border-left-width: 1.5px; border-bottom-width: 1.5px; }
+.wp-gate { position: relative; display: flex; align-items: center; gap: 10px; padding-left: 64px; }
+.wp-gate::before { content: ""; position: absolute; left: 0; right: 0; top: 50%; border-top: 2px solid var(--fg); }
+.wp-pill { position: relative; background: var(--bar); color: var(--bar-fg); border-radius: 999px; padding: 2px 12px; font: 600 12.5px var(--sans); }
+.wp-gatenote { position: relative; background: var(--bg); color: var(--muted); font-size: 12.5px; padding: 0 8px; }
 /* The overlay's editor (workflow-editor.js): the source and its diff side by side, the status with
    Save, Reload and Cancel, then the draft's panes as the page draws them. */
 .we { display: grid; gap: 12px; min-width: 0; }

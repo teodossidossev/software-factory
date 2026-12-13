@@ -25,6 +25,7 @@
   <script src="reports.js" defer></script>
   <script src="goals.js" defer></script>
   <script src="workflow-graph.js" defer></script>
+  <script src="workflow-planning.js" defer></script>
   <script src="workflow-view.js" defer></script>
   <script src="workflow-editor.js" defer></script>
   <script src="worklog.js" defer></script>
@@ -188,9 +189,10 @@
   <!-- The Goals page: the delivered Tasks by week, per point, with the user's actions (goals.js). -->
   <section id="goals" hidden aria-label="Goals"></section>
 
-  <!-- The Workflow page: a workspace's effective workflow as a graph, a step's inspector and its
-       read-only definition (workflow-view.js, workflow-graph.js), and the editor of the workspace's
-       overlay (workflow-editor.js). -->
+  <!-- The Workflow page: the template's planning stages above the job (workflow-planning.js), a
+       workspace's effective workflow as a graph, a step's inspector and its read-only definition
+       (workflow-view.js, workflow-graph.js), and the editor of the workspace's overlay
+       (workflow-editor.js). -->
   <section id="workflow" hidden aria-label="Workspace workflow"></section>
 
   <!-- The Skills page: each agent role's skills, switched by a click (skills.js). -->

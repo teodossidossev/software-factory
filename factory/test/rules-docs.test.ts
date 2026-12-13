@@ -324,17 +324,20 @@ test('no rule files: no block', async () => {
 test("rules_skip with this repository's layout: AGENTS.md points the coordinator at docs/runbooks/coordinator.md, which the workspace skips", async () => {
   const agents = await readFile(OWN_AGENTS, 'utf8');
   assert.match(agents, /\(docs\/runbooks\/coordinator\.md\)/);
-  const { repo, commit } = await repoWith('own', { 'AGENTS.md': agents, 'CLAUDE.md': '# Software Factory\n', 'docs/runbooks/coordinator.md': '# Coordinator\n', 'factory/HANDBOOK.md': '# Handbook\n' });
+  // SF-417: AGENTS.md links the dashboard design guide directly, so every job gets it.
+  assert.match(agents, /\(factory\/web\/DESIGN\.md\)/);
+  const { repo, commit } = await repoWith('own', { 'AGENTS.md': agents, 'CLAUDE.md': '# Software Factory\n', 'docs/runbooks/coordinator.md': '# Coordinator\n', 'factory/HANDBOOK.md': '# Handbook\n', 'factory/web/DESIGN.md': '# Dashboard design\n' });
   const config = await configWith('own', { 'rules/software-factory.md': 'Mine\n' });
   const all = await collectRules(repo, commit, options(config, { workspace: 'software-factory' }));
-  assert.deepEqual(all.list.files.map((file) => file.path), ['AGENTS.md', 'docs/runbooks/coordinator.md', 'rules/software-factory.md']);
+  assert.deepEqual(all.list.files.map((file) => file.path), ['AGENTS.md', 'docs/runbooks/coordinator.md', 'factory/web/DESIGN.md', 'rules/software-factory.md']);
   const skipped = await collectRules(repo, commit, options(config, { workspace: 'software-factory', skip: ['docs/runbooks/coordinator.md'] }));
-  assert.deepEqual(skipped.list.files.map((file) => file.path), ['AGENTS.md', 'rules/software-factory.md']);
+  assert.deepEqual(skipped.list.files.map((file) => [file.source, file.path]), [['repository', 'AGENTS.md'], ['repository', 'factory/web/DESIGN.md'], ['workspace', 'rules/software-factory.md']]);
   assert.deepEqual(skipped.list.skipped, ['docs/runbooks/coordinator.md']);
   assert.doesNotMatch(skipped.block, /Coordinator/);
+  assert.ok(skipped.block.includes('\n### repository: factory/web/DESIGN.md\n\n# Dashboard design\n'), 'the guide is in the rules block');
   // Globs, and never the factory's own rules files.
   const globbed = await collectRules(repo, commit, options(config, { workspace: 'software-factory', skip: ['docs/**', 'rules/*'] }));
-  assert.deepEqual(globbed.list.files.map((file) => file.path), ['AGENTS.md', 'rules/software-factory.md']);
+  assert.deepEqual(globbed.list.files.map((file) => file.path), ['AGENTS.md', 'factory/web/DESIGN.md', 'rules/software-factory.md']);
 });
 
 test("the job's copies: rules.md and rules.json written once, the block read back, rules.json copied into an iteration; nothing for a job without rules.md", async () => {

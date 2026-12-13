@@ -208,7 +208,8 @@ function mergeAttempts(step: UsageStep, iteration: number | null, classic: Pick<
   if (classic === undefined) {
     return attempts;
   }
-  const own: Attempt = { step, source: 'classic', iteration, ...classic, ...claudeKey(step) };
+  // A classic record without a USD (a Task check of Codex alone) has no Claude tokens either.
+  const own: Attempt = { step, source: 'classic', iteration, ...classic, ...('usd' in classic ? claudeKey(step) : {}) };
   const matches = classic.started_at === null ? [] : attempts.flatMap((attempt, index) => (sameTime(attempt.started_at, classic.started_at) ? [index] : []));
   if (matches.length === 0) {
     attempts.push(own);
@@ -227,6 +228,13 @@ function mergeAttempts(step: UsageStep, iteration: number | null, classic: Pick<
 
 // The Claude usage of a Claude step's sidecar: its USD, and for a step that carries them its Claude tokens.
 const sidecarClaude = (step: UsageStep, result: ReviewResult): Usage => ({ usd: result.metrics.cost_usd, ...(CLAUDE_TOKEN_STEPS.includes(step) ? { claude: result.metrics.tokens } : {}) });
+
+// The usage of a Task check's sidecar by its primary's role: a Codex primary's tokens (metrics.tokens,
+// metrics.executor codex) and no Claude usage at all; else the Claude primary's (a result without an
+// executor is Claude's) and its supplemental Codex part's tokens (metrics.codex.tokens) when it ran.
+const checkUsage = (result: ReviewResult): Usage => (result.metrics.executor === 'codex'
+  ? { codex: result.metrics.tokens }
+  : { ...sidecarClaude('task_check', result), ...(result.metrics.codex !== undefined ? { codex: result.metrics.codex.tokens } : {}) });
 
 // The tokens of an SDK result message (input with the cache reads and writes, and output), or
 // undefined when it is not one.
@@ -543,7 +551,8 @@ export class GoalsRecords {
   // The Task check attempts of a ticket: each stored check record and each sidecar of its
   // stem, merged as an iteration's are (mergeAttempts); usd and claude the Claude check's, codex
   // present when the attempt had a Codex part (a record that could not be read: all three unknown,
-  // since it may have had one). Records and sidecars that cannot be read count in unreadable; so does, once, a checks
+  // since it may have had one). A check of Codex alone (executor codex: a record's codex_tokens, a
+  // sidecar's metrics.tokens) has codex only, no Claude usage. Records and sidecars that cannot be read count in unreadable; so does, once, a checks
   // directory that cannot be listed or is not one of its own (a symbolic link), which adds one
   // attempt of unknown usage for the checks it hides. first_started_at: the earliest valid started_at
   // of the stored check records read (never a sidecar's), null without one.
@@ -579,7 +588,9 @@ export class GoalsRecords {
         if (startedAt !== null && (firstStartedAt === null || Date.parse(startedAt) < Date.parse(firstStartedAt))) {
           firstStartedAt = startedAt;
         }
-        classics.set(stem, { started_at: startedAt, usd: costOf(record.cost_usd), ...(isObject(record.codex) ? { codex: tokensOf(record.codex.tokens) } : {}) });
+        classics.set(stem, record.executor === 'codex'
+          ? { started_at: startedAt, codex: tokensOf(record.codex_tokens) }
+          : { started_at: startedAt, usd: costOf(record.cost_usd), ...(isObject(record.codex) ? { codex: tokensOf(record.codex.tokens) } : {}) });
       } catch { // gone, linked or malformed: counted once, an attempt of unknown usage
         unreadable += 1;
         classics.set(stem, 'unreadable');
@@ -594,7 +605,7 @@ export class GoalsRecords {
     for (const stem of [...stems].sort()) {
       const own = sidecars.results.filter((entry) => entry.stem === stem).map((entry) => entry.result);
       const failed = sidecars.failed.filter((entry) => entry.stem === stem).map((entry) => entry.attempt);
-      attempts.push(...mergeAttempts('task_check', null, classics.get(stem), own, failed, (result) => ({ ...sidecarClaude('task_check', result), ...(result.metrics.codex !== undefined ? { codex: result.metrics.codex.tokens } : {}) })));
+      attempts.push(...mergeAttempts('task_check', null, classics.get(stem), own, failed, checkUsage));
     }
     return { attempts, unreadable, first_started_at: firstStartedAt };
   }

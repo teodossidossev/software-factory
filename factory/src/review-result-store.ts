@@ -17,7 +17,9 @@ import { readOwnFile, readResultBytes } from './decision-settings.js';
 import type { Job, JobStore } from './jobs.js';
 import { Redactor } from './redact.js';
 import type { ClaudeAttemptUsage } from './claude-usage.js';
-import { ATTEMPT_ID, attemptId, type CommandStep, DELIVERY_STEPS, type DeliveryResult, type DeliveryStep, metricsOf, parseResult, type ResultStep, type ReviewFailureReason, type ReviewResult, type Scrub, taskCheckResult } from './review-results.js';
+import {
+  ATTEMPT_ID, attemptId, type CheckExecutor, type CommandStep, DELIVERY_STEPS, type DeliveryResult, type DeliveryStep, metricsOf, parseResult, type ResultStep, type ReviewFailureReason, type ReviewResult, type Scrub, taskCheckResult,
+} from './review-results.js';
 import { factoryTokens } from './secrets.js';
 import type { CheckRecord, CheckVerdict } from './task-check.js';
 
@@ -276,15 +278,20 @@ export interface CheckAttemptShadow {
 }
 
 // Records the result of a Task check (classic: its record's path, or where it would be) by its
-// effective verdict (verdict: recordVerdict of the record); the Claude session's tokens and USD from
-// its usage; its Codex part's measurements, tokens only, under metrics.codex.
+// effective verdict (verdict: recordVerdict of the record); the primary check's measurements with its
+// executor (metrics.executor): a Claude primary's tokens and USD from its session's usage, a Codex
+// primary's tokens (codex_tokens), model and effort from its record, no USD; the supplemental Codex
+// part's measurements, tokens only, under metrics.codex.
 export function recordCheckResult(stateDir: string, classic: string, record: CheckRecord, verdict: CheckVerdict | 'failed', settings: CheckRunSettings = {}, shadow: CheckAttemptShadow = {}): Promise<void> {
   const site = { workspace: record.workspace, ticket: record.ticket, stateDir, cwd: '' };
   const { usage } = shadow;
-  const measured = usage === undefined ? { costUsd: record.cost_usd } : { costUsd: usage?.costUsd ?? null, tokens: usage?.tokens ?? null };
+  // A record without an executor (an older one) is Claude's.
+  const executor: CheckExecutor = record.executor === 'codex' ? 'codex' : 'claude';
+  const measured = executor === 'codex' ? { costUsd: null, tokens: record.codex_tokens ?? null, model: record.model, effort: record.effort ?? null }
+    : { ...(usage === undefined ? { costUsd: record.cost_usd } : { costUsd: usage?.costUsd ?? null, tokens: usage?.tokens ?? null }), model: settings.model, reported: record.model, effort: settings.effort };
   return recordResult(site, 'task_check', classic, record.started_at, (scrub, attempt) => {
     const { codex } = record;
-    const metrics = metricsOf({ startedAt: record.started_at, endedAt: record.ended_at, ...measured, model: settings.model, reported: record.model, effort: settings.effort, role: 'primary' }, scrub);
+    const metrics = { ...metricsOf({ startedAt: record.started_at, endedAt: record.ended_at, ...measured, role: 'primary' }, scrub), executor };
     const part = codex === undefined ? {} : {
       codex: metricsOf({ startedAt: codex.started_at, endedAt: codex.ended_at, tokens: codex.tokens, model: codex.model, effort: codex.reasoning_effort, role: 'supplemental' }, scrub),
     };

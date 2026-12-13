@@ -190,9 +190,9 @@ type ReviewRecord =
   | { error: string; verdict?: undefined; items?: undefined };
 type GateRecord = ReviewRecord & {
   model?: string | null;
-  model_source?: 'env' | 'config' | `config:${string}` | 'unknown';
+  model_source?: 'env' | 'overlay' | 'config' | `config:${string}` | 'unknown';
   reasoning_effort?: string | null;
-  reasoning_effort_source?: 'env' | 'config' | `config:${string}` | 'unknown';
+  reasoning_effort_source?: 'env' | 'overlay' | 'config' | `config:${string}` | 'unknown';
 };
 
 // gate-override.json of an iteration: src/jobs.ts GateOverride.
@@ -313,7 +313,8 @@ interface JobDetail {
     // An e2e attempt's known failures its run skipped; absent when it reported none.
     exclusions?: string[];
     findings: Array<{ severity: 'blocker' | 'major' | 'nit' | 'advice'; path: string | null; line: number | null; text: string; source: string }>;
-    // The measurements; codex: the Task check's supplemental Codex part's, when it ran.
+    // The measurements; executor: who made a Task check's primary check (absent: Claude); codex: the
+    // Task check's supplemental Codex part's, when it ran.
     metrics: {
       seconds: number | null;
       cost_usd: number | null;
@@ -322,6 +323,7 @@ interface JobDetail {
       model_version: string | null;
       effort: string | null;
       role: 'only' | 'joint' | 'primary' | 'supplemental' | 'advisory';
+      executor?: 'claude' | 'codex';
       codex?: {
         seconds: number | null;
         cost_usd: number | null;
@@ -371,8 +373,13 @@ interface CheckOutput {
   files: Array<{ path: string; action: 'create' | 'modify' | 'delete' }>;
   verdict: 'ready' | 'not_ready';
 }
+// check.executor: who made the primary check (absent: Claude, an older record);
+// effort: the primary's effort (null: none; absent: not known); codex_tokens: a Codex primary's tokens.
 interface CheckView {
-  check: { status: 'checked' | 'failed'; output: CheckOutput | null; error: string | null; model: string | null; cost_usd: number | null; ended_at: string } | null;
+  check: {
+    status: 'checked' | 'failed'; output: CheckOutput | null; error: string | null; model: string | null; cost_usd: number | null; ended_at: string;
+    executor?: 'claude' | 'codex'; effort?: string | null; codex_tokens?: { input: number; cached_input: number; output: number };
+  } | null;
   stale: boolean;
   running: boolean;
   check_reason: string | null;
@@ -1338,6 +1345,27 @@ interface WorkflowViewPlanningStage {
   settings: Array<{ name: string; readers: string[] }>;
   records: Array<{ name: string; writers: string[] }>;
   loop: { to: string; cap: string; rounds: number | null } | null;
+  // The plan check's policy for the workspace: the task_check stage's, null on every other stage.
+  policy: WorkflowViewCheckPolicy | null;
+}
+
+// One value of the plan check's policy: src/dashboard-workflow.ts WorkflowViewPolicyValue (from:
+// the workspace overlay, a setting set in the environment, or the default; setting: the setting it
+// is inherited from; value null: the executor's own default, or not known).
+interface WorkflowViewPolicyValue {
+  value: string | null;
+  from: 'overlay' | 'setting' | 'default';
+  setting: string | null;
+}
+
+// The plan check's policy: src/dashboard-workflow.ts WorkflowViewCheckPolicy.
+interface WorkflowViewCheckPolicy {
+  enabled: WorkflowViewPolicyValue;
+  automatic: WorkflowViewPolicyValue;
+  executor: WorkflowViewPolicyValue;
+  codex_beside: WorkflowViewPolicyValue | null;
+  claude: { model: WorkflowViewPolicyValue; effort: WorkflowViewPolicyValue };
+  codex: { model: WorkflowViewPolicyValue; effort: WorkflowViewPolicyValue };
 }
 
 // The template's planning: src/dashboard-workflow.ts WorkflowViewPlanning.

@@ -700,17 +700,21 @@ test('dashboard (SF-403): GET api/workflows: the registered workspaces sorted an
       assert.ok(webYaml.slice(web.selection.lines.fix.start - 1, web.selection.lines.fix.end).some((line) => line.trim() === 'model: anthropic/claude-opus-4.5'));
       assert.deepEqual(webYaml.slice(web.selection.lines.simplify.start - 1, web.selection.lines.simplify.end).map((line) => line.trim()).filter((line) => line.startsWith('enabled') || line.startsWith('optional')), ['optional: true', 'enabled: false']);
       assert.ok(webYaml.includes('  commands:') && webYaml.includes('    - lint'), 'the command bindings by name');
-      // The template's planning names the settings its stages read, for a stage's detail
-      // (SF_REVIEW_EFFORT among them); no other part of the answer names a setting.
+      // The template's planning names the settings its stages read, and the plan check's policy the
+      // settings it inherits from, for a stage's detail (SF_REVIEW_EFFORT among them); no other part
+      // of the answer names a setting.
       const planningSettings = (body: string): string[] => JSON.parse(body).selection.planning.stages.flatMap((stage: { settings: Array<{ name: string }> }) => stage.settings.map((setting) => setting.name));
+      const policySettings = (body: string): unknown => JSON.parse(body).selection.planning.stages.find((stage: { id: string }) => stage.id === 'task_check').policy.claude.effort.setting;
       const withoutPlanningSettings = (body: string): string => {
         const value = JSON.parse(body);
         for (const stage of value.selection.planning.stages) {
           stage.settings = [];
+          stage.policy = null;
         }
         return JSON.stringify(value);
       };
       assert.ok(planningSettings(first.body).includes('SF_REVIEW_EFFORT') && planningSettings(webReply.body).includes('SF_REVIEW_EFFORT'));
+      assert.deepEqual([policySettings(first.body), policySettings(webReply.body)], ['SF_REVIEW_EFFORT', 'SF_REVIEW_EFFORT']);
       for (const secret of [...WORKFLOW_SECRETS, temp, config]) {
         assert.ok(!withoutPlanningSettings(webReply.body).includes(secret), secret);
         assert.ok(!withoutPlanningSettings(first.body).includes(secret), secret);

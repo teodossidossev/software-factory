@@ -856,6 +856,68 @@
           },
           "additionalProperties": false
         },
+        "planning": {
+          "type": "object",
+          "properties": {
+            "task_check": {
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "executor": {
+                  "type": "string",
+                  "enum": [
+                    "claude",
+                    "codex",
+                    "both"
+                  ]
+                },
+                "claude": {
+                  "type": "object",
+                  "properties": {
+                    "model": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$"
+                    },
+                    "effort": {
+                      "type": "string",
+                      "enum": [
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh",
+                        "max"
+                      ]
+                    }
+                  },
+                  "additionalProperties": false
+                },
+                "codex": {
+                  "type": "object",
+                  "properties": {
+                    "model": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]*$"
+                    },
+                    "effort": {
+                      "type": "string",
+                      "enum": [
+                        "low",
+                        "medium",
+                        "high",
+                        "xhigh"
+                      ]
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
         "steps": {
           "type": "object",
           "propertyNames": {

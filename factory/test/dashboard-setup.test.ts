@@ -717,7 +717,8 @@ test('dashboard ticket page (SF-081) through the real Setup: the history and the
     });
     const checked = await pageOf();
     assert.deepEqual([checked.check.check.output.verdict, checked.check.stale], ['ready', false]);
-    assert.equal(checked.history[0].text, 'Checked: ready · $0.48');
+    // An older record (no executor, no effort): Claude's, of unknown effort.
+    assert.equal(checked.history[0].text, 'Checked: ready · by Claude m, effort unknown · $0.48');
     // The rounds, newest first, each with its mode, verdict and cost.
     assert.equal(checked.check_rounds, 3);
     assert.deepEqual(checked.check_round_list, [

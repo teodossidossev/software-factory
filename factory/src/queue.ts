@@ -33,7 +33,7 @@ import type { Execution } from './execution.js';
 import { type Job, type JobState, type JobStore, now, runningJobs, TERMINAL_STATES } from './jobs.js';
 import { type QueueResourceCheck, QueueResourceGate } from './machine-resources.js';
 import { limitResetNotification, type Notification, type NotifyModeOf } from './notify.js';
-import { type ByItself, lookByItself, RemovedStore, sameTicket } from './queue-by-itself.js';
+import { type ByItself, type ByItselfDeps, lookByItself, RemovedStore, sameTicket } from './queue-by-itself.js';
 import { dependenciesMerged, type DependencyLookup } from './queue-dependencies.js';
 import { type PlanCheck, PLAN_NOT_CHECKED, planHold } from './queue-plan.js';
 import { fetchRetryNotification, RETRY_CODE, retryDelayMs, retryPending } from './queue-retry.js';
@@ -327,17 +327,17 @@ export class RunQueue {
   }
 
   // In a workspace with auto_queue, a ticket whose plan is ready joins the queue by itself:
-  // checkSha256, the check sha256 of the Task file the ready check read (none: a Task that needs no
-  // check, as write_task found it). Left out with the reason (ByItself, lookByItself), never thrown.
+  // checkSha256, the check sha256 of the Task file the ready check read (none: a Task that needs no check, as write_task
+  // found it); gate: the plan check gate, read in the look (none: on). Left out with the reason (ByItself), never thrown.
   // The look, the entry's write and its history entry hold the queue's chain, then the ticket's lock:
   // a write_task or a Save lands before the look (task_changed) or after them all, where the
   // scheduler's plan check holds the new version. So the version queued is the one found ready.
-  async addByItself(workspace: string, ticket: string, checkSha256?: string): Promise<ByItself> {
+  async addByItself(workspace: string, ticket: string, checkSha256?: string, gate?: ByItselfDeps['gate']): Promise<ByItself> {
     checkRef(workspace, ticket);
     const ref = { workspace, ticket };
     const result = await this.#change((queue) => this.withTicket(workspace, ticket, async (): Promise<ByItself> => {
       const admit = async (resolved: Workspace): Promise<string> => (await this.#admit(queue, workspace, ticket, resolved)).content;
-      const looked = await lookByItself({ resolve: this.#resolve, admit, removed: this.#removed }, queue.entries, ref, checkSha256);
+      const looked = await lookByItself({ resolve: this.#resolve, admit, removed: this.#removed, gate }, queue.entries, ref, checkSha256);
       if ('reason' in looked) {
         return { queued: false, reason: looked.reason };
       }

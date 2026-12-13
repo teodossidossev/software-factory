@@ -80,7 +80,8 @@ export interface ResultTokens {
 // factory's settings asked for (SF_REVIEW_MODEL, or Codex's model as the run's settings read it);
 // model_version: the exact model the run itself reported (the Claude session's init message), null
 // when it reported none or the same name as model. cost_usd for Claude, tokens for Codex. codex: the
-// Task check's supplemental Codex part, when it ran.
+// Task check's supplemental Codex part, when it ran. executor: who made a Task check's primary check;
+// a Task check's result without it (an older one) is Claude's.
 export interface ResultMetrics {
   seconds: number | null;
   cost_usd: number | null;
@@ -89,8 +90,13 @@ export interface ResultMetrics {
   model_version: string | null;
   effort: string | null;
   role: ResultRole;
+  executor?: CheckExecutor;
   codex?: ResultMetrics;
 }
+
+// Who makes a Task check's primary check.
+export const CHECK_EXECUTORS = ['claude', 'codex'] as const;
+export type CheckExecutor = (typeof CHECK_EXECUTORS)[number];
 
 // The kinds of evidence: a command's output log; the e2e runner's summary and a failed spec's
 // screenshot (src/e2e-artifacts.ts).
@@ -518,7 +524,8 @@ function checkFinding(item: CheckFinding, source: string, scrub: Scrub): ResultF
 // A stored Task check by its effective verdict (recordVerdict of src/task-check.ts): ready is pass,
 // not_ready findings (a supplemental Codex not_ready included), failed fail (the primary check
 // failed; a failed Codex part leaves the primary verdict). The findings of both parts, each with its
-// checker; metrics.codex holds the Codex part's measurements when it ran. With reason (the attempt
+// checker (the primary's: codex for a record whose executor is codex, else claude); metrics.executor
+// names the primary, metrics.codex holds the supplemental Codex part's measurements when it ran. With reason (the attempt
 // itself failed: REVIEW_FAILURE_REASONS), fail with no findings and that reason, whatever the verdict.
 export function taskCheckResult(record: CheckRecord, verdict: CheckVerdict | 'failed', metrics: ResultMetrics, scrub: Scrub, attempt: string, reason?: ReviewFailureReason): ReviewResult {
   if (reason !== undefined) {
@@ -526,7 +533,7 @@ export function taskCheckResult(record: CheckRecord, verdict: CheckVerdict | 'fa
   }
   const status: ResultStatus = verdict === 'ready' ? 'pass' : verdict === 'not_ready' ? 'findings' : 'fail';
   const findings = [
-    ...(record.output?.findings ?? []).map((item) => checkFinding(item, 'claude', scrub)),
+    ...(record.output?.findings ?? []).map((item) => checkFinding(item, record.executor === 'codex' ? 'codex' : 'claude', scrub)),
     ...(record.codex?.output?.findings ?? []).map((item) => checkFinding(item, 'codex', scrub)),
   ];
   return result('task_check', null, status, findings, metrics, attempt);
@@ -549,9 +556,13 @@ function readMetrics(value: unknown, nested: boolean): ResultMetrics | undefined
   if (value.codex !== undefined && codex === undefined) {
     return undefined;
   }
+  // The primary's executor, optional (an older result has none); only on the outer metrics.
+  if (value.executor !== undefined && (nested || !(CHECK_EXECUTORS as readonly unknown[]).includes(value.executor))) {
+    return undefined;
+  }
   return {
     seconds: value.seconds, cost_usd: value.cost_usd, tokens: tokens === null ? null : { input: tokens.input as number, cached_input: tokens.cached_input as number, output: tokens.output as number },
-    model: value.model, model_version: value.model_version, effort: value.effort, role: value.role as ResultRole, ...(codex === undefined ? {} : { codex }),
+    model: value.model, model_version: value.model_version, effort: value.effort, role: value.role as ResultRole, ...(value.executor === undefined ? {} : { executor: value.executor as CheckExecutor }), ...(codex === undefined ? {} : { codex }),
   };
 }
 

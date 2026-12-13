@@ -376,7 +376,7 @@ test("stream client: the implement prompt's Task toggle shows the Task text and 
   buttonIn(entryOf(page, '2'), 'Task').click();
   await page.flush();
   const entry = entryOf(page, '2');
-  assert.match(byClass(entry, 'task-check')[0]!.textContent, /^Task check: not ready: 1 blocker, 0 major · 2026-11-01 11:00:00 · default modelParaphraseIt adds a greeting\.Findingsblocker \(1\)gap §Goal: Vague\. Expected: Precise\.$/);
+  assert.match(byClass(entry, 'task-check')[0]!.textContent, /^Task check: not ready: 1 blocker, 0 major · 2026-11-01 11:00:00 · checked by Claude \(default model, effort unknown\)ParaphraseIt adds a greeting\.Findingsblocker \(1\)gap §Goal: Vague\. Expected: Precise\.$/);
   const text = byClass(entry, 'doc')[0]!;
   assert.equal(text.textContent, `${task}\n`);
   assert.deepEqual(text.all().filter((node) => node.className === 'heading').map((node) => node.textContent), ['# T-1: Demo\n']);

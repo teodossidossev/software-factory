@@ -5,14 +5,17 @@
 // a Task whose front matter records the ticket's Jira estimate (readJiraEstimate) is not estimated,
 // and above MAX_TASK_POINTS the factory itself advises a split. The proposal is kept on the check's
 // record (CheckRecord.points_proposal) and counts only while that record is the current Task file's
-// check and the Task is still eligible (proposalFor). Codex never estimates.
+// check and the Task is still eligible (proposalFor). The primary check estimates (Claude's, or
+// Codex's when the workspace selects Codex alone); a supplemental Codex check never does.
 import { createHash } from 'node:crypto';
 import * as z from 'zod/v4';
 import { TASK_POINTS, type TaskPoints } from './jobs.js';
 import type { Redactor } from './redact.js';
-import { SEVERITIES, SEVERITY_DEFINITIONS } from './review.js';
+import { SEVERITIES, SEVERITY_DEFINITIONS, type Severity } from './review.js';
+import { matchesGlob, scopeOf } from './rules.js';
+import { sliceFindings } from './slices.js';
 import type { CheckRecord } from './task-check.js';
-import { jiraTaskPoints, MAX_TASK_POINTS, parseFrontMatter, readJiraEstimate, taskSha256 } from './task-file.js';
+import { jiraTaskPoints, MAX_TASK_POINTS, mayTouch, parseFrontMatter, readJiraEstimate, taskScope, taskSha256 } from './task-file.js';
 import { readWorkspaceEngine } from './workspace-engine.js';
 
 export const FINDING_KINDS = ['decision', 'contradiction', 'missing', 'overreach', 'unclear'] as const;
@@ -77,9 +80,134 @@ export type PreviousAnswer = z.output<typeof previousAnswer>;
 export type FollowUpOutput = z.output<typeof followUpOutput>;
 export const FOLLOW_UP_SCHEMA: Record<string, unknown> = jsonSchema(followUpOutput);
 
-// What a stored check counts as: failed when the Claude check failed (never ready); not_ready when
-// its Codex part gave an output that is not ready; else the Claude check's verdict. A failed Codex
-// part holds nothing.
+// The verdict rule: ready when no finding is a blocker or major, whatever the checker wrote.
+export function checkVerdict(findings: readonly CheckFinding[]): CheckVerdict {
+  return findings.some((item) => item.severity !== 'nit') ? 'not_ready' : 'ready';
+}
+
+// A previous finding's id in a follow-up check: F1 for the first.
+const previousId = (index: number): string => `F${index + 1}`;
+const sameId = (given: string | null | undefined, id: string): boolean => given?.trim().toUpperCase() === id;
+
+// The previous findings a follow-up check keeps as they were: each one it did not answer resolved
+// (an answer open, or none) and restated under no finding's previous_id. An id answered both
+// resolved and open counts as open.
+export function openPrevious(output: CheckOutput | FollowUpOutput, previous: readonly CheckFinding[]): CheckFinding[] {
+  const answers = 'previous' in output ? output.previous : [];
+  return previous.filter((_item, index) => {
+    const id = previousId(index);
+    const mine = answers.filter((answer) => sameId(answer.id, id));
+    const resolved = mine.length > 0 && mine.every((answer) => answer.status === 'resolved');
+    const restated = output.findings.some((item: CheckFinding & { previous_id?: string | null }) => sameId(item.previous_id, id));
+    return !resolved && !restated;
+  });
+}
+
+// The findings of the files the checker expects against the Task's scope, when it has one:
+// an expected file outside scope and may_touch is missing (major: the job would get a scope fix
+// item for it), a scope entry no expected file matches is overreach (nit). One the checker gave
+// already (the same kind naming the path) is not repeated.
+export function scopeFindings(task: string, files: CheckOutput['files'], given: readonly CheckFinding[] = []): CheckFinding[] {
+  const fields = parseFrontMatter(task);
+  const scope = fields === undefined ? undefined : taskScope(fields);
+  if (fields === undefined || scope === undefined) {
+    return [];
+  }
+  const touch = mayTouch(fields);
+  const named = (kind: FindingKind, path: string): boolean => given.some((item) => item.kind === kind && (item.where.includes(path) || item.problem.includes(path)));
+  const result: CheckFinding[] = [];
+  for (const file of files) {
+    if (scopeOf(file.path, scope, touch) === 'out' && !named('missing', file.path)) {
+      result.push({
+        kind: 'missing', severity: 'major', where: 'scope:',
+        problem: `${file.path} (${file.action}) is a file the change needs, and scope: does not name it.`,
+        expected: `Add ${file.path} to scope:, or say why it does not change.`,
+      });
+    }
+  }
+  for (const entry of scope) {
+    if (!files.some((file) => file.path === entry || matchesGlob(file.path, entry)) && !named('overreach', entry)) {
+      result.push({
+        kind: 'overreach', severity: 'nit', where: 'scope:',
+        problem: `scope: names ${entry}, and no change the goal needs falls under it.`,
+        expected: `Remove ${entry} from scope:, or say what changes there.`,
+      });
+    }
+  }
+  return result;
+}
+
+// The output as the factory keeps it, the primary's or the Codex part's: a contradiction is always a
+// blocker, the scope differences and the slice findings (src/slices.ts; maxFiles: the norm's
+// slice.change_max_files) are added, and the verdict is the rule's. For a follow-up check (previous:
+// the previous check's findings, in their order), every previous finding it keeps open (openPrevious)
+// is added back unchanged after its own, unless the factory's scope or slice findings give the same
+// one; previous_id is not kept.
+export function settleCheck(task: string, output: CheckOutput | FollowUpOutput, maxFiles?: number, previous: readonly CheckFinding[] = []): CheckOutput {
+  const own = output.findings.map(({ kind, severity, where, problem, expected }): CheckFinding => ({ kind, severity: kind === 'contradiction' ? 'blocker' : severity, where, problem, expected }));
+  const kept = openPrevious(output, previous);
+  const factory = [...scopeFindings(task, output.files, [...own, ...kept]), ...sliceFindings(task, output.files, maxFiles)];
+  const same = (a: CheckFinding, b: CheckFinding): boolean => a.kind === b.kind && a.where === b.where && a.problem === b.problem;
+  const findings = [...own, ...kept.filter((item) => !factory.some((other) => same(item, other))), ...factory];
+  return { paraphrase: output.paraphrase, findings, files: output.files, verdict: checkVerdict(findings) };
+}
+
+// The counts of a check's findings by severity.
+export function severityCounts(output: CheckOutput | null): Record<Severity, number> {
+  const counts: Record<Severity, number> = { blocker: 0, major: 0, nit: 0 };
+  for (const item of output?.findings ?? []) {
+    counts[item.severity] += 1;
+  }
+  return counts;
+}
+
+// The counts of a record's findings by severity: the primary check's and its Codex part's, a Codex
+// finding with the kind, where and problem of a primary finding counted once.
+export function recordCounts(record: CheckRecord): Record<Severity, number> {
+  const counts = severityCounts(record.output);
+  const primary = record.output?.findings ?? [];
+  for (const item of record.codex?.output?.findings ?? []) {
+    if (!primary.some((other) => other.kind === item.kind && other.where === item.where && other.problem === item.problem)) {
+      counts[item.severity] += 1;
+    }
+  }
+  return counts;
+}
+
+// The label of a record's primary check, with its model (and its tokens for Codex); a record without
+// an executor is Claude's.
+export function primaryLabel(record: CheckRecord): string {
+  if (record.executor === 'codex') {
+    const tokens = record.codex_tokens === undefined ? '' : `, ${record.codex_tokens.input + record.codex_tokens.output} tokens`;
+    return `primary check by Codex, model ${record.model ?? 'unknown'}${tokens}`;
+  }
+  return `primary check by Claude, model ${record.model ?? 'default'}`;
+}
+
+// The most a follow-up check's diff may change: added plus removed lines, as a share of the lines of
+// the text the previous check read.
+export const FOLLOW_UP_MAX_CHANGED = 0.4;
+
+// The lines added plus removed in a unified diff (its --- and +++ header lines left out).
+export function changedLineCount(diff: string): number {
+  let count = 0;
+  let inHunk = false;
+  for (const line of diff.split('\n')) {
+    if (line.startsWith('@@')) {
+      inHunk = true;
+    } else if (inHunk && (line.startsWith('+') || line.startsWith('-'))) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+// The lines of a text, a final newline ending the last one.
+export const lineCount = (text: string): number => (text === '' ? 0 : text.split('\n').length - (text.endsWith('\n') ? 1 : 0));
+
+// What a stored check counts as: failed when the primary check (Claude's, or Codex's alone) failed
+// (never ready); not_ready when its supplemental Codex part gave an output that is not ready; else the
+// primary check's verdict. A failed Codex part holds nothing.
 export const recordVerdict = (record: CheckRecord): CheckVerdict | 'failed' =>
   record.status === 'failed' || record.output === null ? 'failed' : record.codex?.output?.verdict === 'not_ready' ? 'not_ready' : record.output.verdict;
 
@@ -214,10 +342,13 @@ export function proposalLines(proposal: PointsProposal | undefined): string[] {
 
 const pointsProposal = z.object({ points: z.literal(TASK_POINTS).nullable(), split: z.boolean(), reason: z.string(), sha256: z.string(), proposal_id: z.string().nullable() });
 
-// task_check's answer (src/server.ts); its sha256 is the check sha256 of the current Task file.
+// task_check's answer (src/server.ts); its sha256 is the check sha256 of the current Task file;
+// executor: who made the primary check whose paraphrase, findings, files, error and model these are
+// (null without a check; claude for an older record without one); codex: the supplemental part.
 export const TASK_CHECK_RESULT = z.object({
   verdict: z.enum(['none', 'ready', 'not_ready', 'failed']),
   sha256: z.string(),
+  executor: z.enum(['claude', 'codex']).nullable(),
   paraphrase: z.string().nullable(),
   findings: z.array(checkFinding),
   files: z.array(checkFile),
@@ -234,10 +365,10 @@ export function taskCheckResult(current: { sha256: string; record: CheckRecord |
   const { sha256, record } = current;
   const proposal = current.points_proposal === undefined ? {} : { points_proposal: current.points_proposal };
   if (record === undefined) {
-    return { verdict: 'none', sha256, paraphrase: null, findings: [], files: [], error: null, model: null, checked_at: null, running, pending, codex: null, ...proposal };
+    return { verdict: 'none', sha256, executor: null, paraphrase: null, findings: [], files: [], error: null, model: null, checked_at: null, running, pending, codex: null, ...proposal };
   }
   return {
-    verdict: recordVerdict(record), sha256, paraphrase: record.output?.paraphrase ?? null, findings: record.output?.findings ?? [], files: record.output?.files ?? [],
+    verdict: recordVerdict(record), sha256, executor: record.executor === 'codex' ? 'codex' : 'claude', paraphrase: record.output?.paraphrase ?? null, findings: record.output?.findings ?? [], files: record.output?.files ?? [],
     error: record.error, model: record.model, checked_at: record.ended_at, running, pending,
     codex: record.codex === undefined ? null : { verdict: record.codex.output?.verdict ?? 'failed', reason: record.codex.reason, findings: record.codex.output?.findings ?? [], error: record.codex.error, model: record.codex.model },
     ...proposal,

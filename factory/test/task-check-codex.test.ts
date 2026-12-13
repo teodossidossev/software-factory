@@ -7,15 +7,18 @@
 // the ticket's history.
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import type { CheckChain } from '../src/builds-on.js';
 import { taskCheckCodexSetting } from '../src/config.js';
 import { FactoryError } from '../src/errors.js';
 import { type CodexTask, GATE_TASK, gateArgs, type GateOptions, runCodex, runGate } from '../src/gate.js';
+import { GoalsRecords } from '../src/goals-records.js';
 import { JobStore } from '../src/jobs.js';
 import { taskCheckNotification } from '../src/notify.js';
+import { approvePlan } from '../src/plan-approval.js';
+import { ticketCheckResults } from '../src/review-result-store.js';
 import { checkPrompt } from '../src/prompts.js';
 import { Redactor } from '../src/redact.js';
 import type { PathDenials } from '../src/sandbox-denials.js';
@@ -25,7 +28,8 @@ import {
 import { planCheck } from '../src/task-check-auto.js';
 import { POINTS_INSTRUCTION } from '../src/task-check-output.js';
 import {
-  CHECK_TOOLS_SENTENCE, type CodexCheck, codexCheckLines, CODEX_CHECK_OUTPUT_FILE, CODEX_CHECK_SCHEMA_FILE, CODEX_TOOLS_SENTENCE, codexCheckDue, codexCheckPrompt, codexCheckSchema, withTaskFolderHidden,
+  BOTH_REASON, CHECK_TOOLS_SENTENCE, type CodexCheck, codexCheckLines, CODEX_CHECK_OUTPUT_FILE, CODEX_CHECK_SCHEMA_FILE, CODEX_TOOLS_SENTENCE, codexCheckDue, codexCheckPrompt, codexCheckSchema,
+  combinedCounts, revisionFindings, withTaskFolderHidden,
 } from '../src/task-check-codex.js';
 import { writeTask } from '../src/task-file.js';
 import { within } from '../src/test-command.js';
@@ -291,7 +295,7 @@ test('CC-5: sf check-task with the Codex check: Codex runs once beside the Claud
   assert.deepEqual(record.output?.findings.map((item) => item.severity), ['nit']);
   const { started_at: startedAt, ended_at: endedAt, ...part } = record.codex!;
   assert.deepEqual(part, {
-    reason: OUTSIDE, status: 'checked', output: { ...CODEX, findings: [{ ...CODEX.findings[0]!, severity: 'blocker' }], verdict: 'not_ready' }, error: null,
+    executor: 'codex', reason: OUTSIDE, status: 'checked', output: { ...CODEX, findings: [{ ...CODEX.findings[0]!, severity: 'blocker' }], verdict: 'not_ready' }, error: null,
     model: null, model_source: 'unknown', reasoning_effort: null, reasoning_effort_source: 'unknown', tokens: { input: 1000, cached_input: 200, output: 100 },
   });
   assert.ok(startedAt <= endedAt);
@@ -478,7 +482,7 @@ test('TC-1: task_check answers the combined verdict, the Claude check\'s fields 
   const answer = await taskCheckOf(env, 'X-8');
   const record = await stored(env, 'X-8', content);
   assert.deepEqual(answer, {
-    verdict: 'not_ready', sha256: taskSha256(content), paraphrase: CLAUDE.paraphrase, findings: CLAUDE.findings, files: CLAUDE.files, error: null, model: 'fake-model',
+    verdict: 'not_ready', sha256: taskSha256(content), executor: 'claude', paraphrase: CLAUDE.paraphrase, findings: CLAUDE.findings, files: CLAUDE.files, error: null, model: 'fake-model',
     checked_at: record.ended_at, running: false, pending: false,
     codex: { verdict: 'not_ready', reason: OUTSIDE, findings: [{ ...CODEX.findings[0]!, severity: 'blocker' }], error: null, model: null },
   });
@@ -543,15 +547,165 @@ test('TC-6: the ticket\'s history says the combined verdict and counts and names
     await writeFile(join(dir, `${String(index).repeat(16)}.json`), JSON.stringify({ ...held, ticket: 'T-1', ended_at: endedAt }));
   }
   const timeline = await new TicketHistory(state).timeline('app', 'T-1');
+  // Records written before SF-412: a Claude primary of unknown effort, the nested part Codex's beside it.
+  const legacy = ' · by Claude fake-model, effort unknown';
   assert.deepEqual(timeline.filter((entry) => entry.kind === 'checked').map((entry) => entry.text), [
-    'Check failed · Codex ready · $0.10',
-    'Checked: not ready (0 blockers, 1 major) · Codex not ready · $0.20',
-    'Checked: ready · $0.48',
-    'Checked: ready · Codex failed · $0.31',
-    'Checked: not ready (0 blockers, 1 major) · Codex not ready · $0.48',
+    `Check failed${legacy} · Codex ready · $0.10`,
+    `Checked: not ready (0 blockers, 1 major)${legacy} · Codex not ready · $0.20`,
+    `Checked: ready${legacy} · $0.48`,
+    `Checked: ready${legacy} · Codex failed · $0.31`,
+    `Checked: not ready (0 blockers, 1 major)${legacy} · Codex not ready · $0.48`,
   ]);
   // The shared scope: major counts once, as planCheck and the notification count it.
   const shared = { ...records[3]![1], ticket: 'T-1' };
   assert.deepEqual(recordCounts(shared), { blocker: 0, major: 1, nit: 0 });
   assert.equal(taskCheckNotification(shared)?.body, '0 blocker, 1 major · app');
+});
+
+// ------------------------------------------------------------------ who checks, by the workspace's policy (SF-412)
+
+// The workspace app's overlay with its plan check policy's lines; none removes it.
+async function policy(env: Env, lines?: string[]): Promise<void> {
+  const path = join(env.config, 'workflows', 'app.yaml');
+  await mkdir(dirname(path), { recursive: true });
+  if (lines === undefined) {
+    await rm(path, { force: true });
+    return;
+  }
+  await writeFile(path, ['schema_version: 1', 'extends: classic', 'planning:', '  task_check:', ...lines.map((line) => `    ${line}`), ''].join('\n'));
+}
+
+// The ticket's Task as ChatGPT wrote it through write_task: by default, Codex does not check it.
+async function chatgptWrote(env: Env, ticket: string, content: string): Promise<void> {
+  await mkdir(join(env.state, 'requests', 'app'), { recursive: true });
+  await writeFile(join(env.state, 'requests', 'app', `${ticket}.owner`), 'chatgpt\n');
+  await mkdir(join(env.state, 'tickets', 'app', ticket), { recursive: true });
+  await writeFile(join(env.state, 'tickets', 'app', ticket, 'history.jsonl'), `${JSON.stringify({ ts: '2026-11-20T10:00:00.000Z', kind: 'written', by: 'context_owner', sha256: taskSha256(content) })}\n`);
+}
+
+const TOKENS = { input: 1000, cached_input: 200, output: 100 };
+
+test('SF-412: Codex alone, with SF_TASK_CHECK_CODEX off and a Task ChatGPT wrote: no Claude session, its check the record\'s primary (executor, model, effort and tokens from the overlay\'s settings, no Claude USD); labelled in the output, task_check, the History, the sidecar and Goals', async () => {
+  const { env, content } = await codexEnv('policy-codex', 'P-1', { SF_TASK_CHECK_CODEX: 'off' });
+  await chatgptWrote(env, 'P-1', content);
+  await policy(env, ['executor: codex', 'codex: {model: gpt-overlay, effort: high}']);
+  await codexScript(env, [{ output: CODEX }]);
+  const run = await runCli(env, ['check-task', 'app', 'P-1']);
+  assert.equal(run.code, 0, run.stderr);
+  await assert.rejects(reviewLog(env));
+  const [codex] = await codexLog(env);
+  assert.deepEqual([codex!.argv.includes('model_reasoning_effort=high'), codex!.argv.at(-2)], [true, 'gpt-overlay']);
+  assert.equal(codex!.prompt, codexCheckPrompt(checkPrompt('P-1', content)));
+  const record = await stored(env, 'P-1', content);
+  assert.deepEqual([record.executor, record.model, record.effort, record.codex_tokens, record.cost_usd, record.codex, record.mode], ['codex', 'gpt-overlay', 'high', TOKENS, 0, undefined, 'full']);
+  // Its output settled as Claude's is: the contradiction a blocker.
+  assert.deepEqual([record.output?.findings.map((item) => item.severity), recordVerdict(record)], [['blocker'], 'not_ready']);
+  assert.ok(run.stdout.startsWith(`Task check of app/P-1 (.software-factory/P-1.md, sha256 ${taskSha256(content).slice(0, 16)}), primary check by Codex, model gpt-overlay, 1100 tokens\n`), run.stdout);
+  assert.ok(!run.stdout.includes('\nCodex check ('));
+  // task_check: the primary's executor, no supplemental part.
+  const answer = await taskCheckOf(env, 'P-1');
+  assert.deepEqual([answer.verdict, answer.executor, answer.model, answer.codex, answer.findings.length], ['not_ready', 'codex', 'gpt-overlay', null, 1]);
+  // The History: by Codex, its tokens instead of a Claude cost.
+  const timeline = await new TicketHistory(env.state).timeline('app', 'P-1');
+  assert.deepEqual(timeline.filter((entry) => entry.kind === 'checked').map((entry) => entry.text), ['Checked: not ready (1 blocker, 0 majors) · by Codex gpt-overlay, effort high · 1100 tokens']);
+  // The sidecar: the primary's measurements with its executor, its findings Codex's; no supplemental metrics.
+  const sidecars = await ticketCheckResults(new JobStore(env.state), 'app', 'P-1');
+  const result = sidecars.results[0]!.result;
+  assert.deepEqual([result.metrics.executor, result.metrics.role, result.metrics.tokens, result.metrics.cost_usd, result.metrics.model, result.metrics.effort, result.metrics.codex], ['codex', 'primary', TOKENS, null, 'gpt-overlay', 'high', undefined]);
+  assert.deepEqual(result.findings.map((item) => item.source), ['codex']);
+  // Goals: Codex tokens only, no Claude usage, one attempt for the record and its sidecar.
+  const { attempts } = await new GoalsRecords(new JobStore(env.state)).checks('app', 'P-1');
+  assert.equal(attempts.length, 1);
+  assert.deepEqual([attempts[0]!.codex, 'usd' in attempts[0]!, 'claude' in attempts[0]!], [TOKENS, false, false]);
+});
+
+test('SF-412: the executor rule: omitted, Codex beside Claude only with SF_TASK_CHECK_CODEX=auto and an author that asks for it; claude never runs Codex; both always does whoever wrote it, its reason the workspace\'s choice and the overlay\'s model cited as overlay; each omitted field inherits its setting', async () => {
+  // Omitted with the switch off: Claude alone, even for a Task written outside the factory.
+  const off = await codexEnv('policy-default-off', 'P-2', { SF_TASK_CHECK_CODEX: 'off', SF_REVIEW_EFFORT: 'medium' });
+  await reviewScript(off.env, [{ output: CLAUDE }]);
+  assert.equal((await runCli(off.env, ['check-task', 'app', 'P-2'])).code, 0);
+  const plain = await stored(off.env, 'P-2', off.content);
+  // The model the session reported (the fake Claude's), the effort SF_REVIEW_EFFORT's.
+  assert.deepEqual([plain.executor, plain.model, plain.effort, plain.codex], ['claude', 'fake-model', 'medium', undefined]);
+  assert.ok((await reviewLog(off.env))[0]!.argv.join(' ').includes('fake-checker'));
+  // claude with the switch on and a Task written outside: no Codex.
+  const claudeOnly = await codexEnv('policy-claude', 'P-3');
+  await policy(claudeOnly.env, ['executor: claude', 'claude: {model: claude-overlay}']);
+  await reviewScript(claudeOnly.env, [{ output: CLAUDE }]);
+  assert.equal((await runCli(claudeOnly.env, ['check-task', 'app', 'P-3'])).code, 0);
+  assert.equal(existsSync(join(claudeOnly.env.home, 'fake-codex.log')), false);
+  const own = await stored(claudeOnly.env, 'P-3', claudeOnly.content);
+  // The overlay's Claude model; the effort inherited from SF_REVIEW_EFFORT's default.
+  assert.deepEqual([own.executor, own.effort, own.codex], ['claude', 'high', undefined]);
+  assert.ok((await reviewLog(claudeOnly.env))[0]!.argv.join(' ').includes('claude-overlay'));
+  // both with the switch off and a Task ChatGPT wrote: Codex beside Claude, the reason the choice.
+  const both = await codexEnv('policy-both', 'P-4', { SF_TASK_CHECK_CODEX: 'off', SF_CODEX_EFFORT: 'low' });
+  await chatgptWrote(both.env, 'P-4', both.content);
+  await policy(both.env, ['executor: both', 'codex: {model: gpt-overlay}']);
+  await reviewScript(both.env, [{ output: CLAUDE }]);
+  await codexScript(both.env, [{ output: CODEX }]);
+  const bothRun = await runCli(both.env, ['check-task', 'app', 'P-4']);
+  assert.equal(bothRun.code, 0, bothRun.stderr);
+  const pair = await stored(both.env, 'P-4', both.content);
+  assert.deepEqual([pair.executor, pair.codex?.executor, pair.codex?.reason, pair.codex?.status], ['claude', 'codex', BOTH_REASON, 'checked']);
+  assert.deepEqual([pair.codex?.model, pair.codex?.model_source, pair.codex?.reasoning_effort, pair.codex?.reasoning_effort_source], ['gpt-overlay', 'overlay', 'low', 'env']);
+  assert.ok(bothRun.stdout.includes(`\n\nCodex check (${BOTH_REASON}), model gpt-overlay, 1100 tokens\n`), bothRun.stdout);
+  // The record's findings by checker: Claude's primary, Codex's beside it.
+  assert.deepEqual(revisionFindings(pair).map((item) => item.checkers), [['claude'], ['codex']]);
+});
+
+test('SF-412: a gate that is off fails Codex alone with the gate\'s reason (the check failed, exit 1); beside Claude it is a failed part with that reason and Claude\'s verdict stands', async () => {
+  const alone = await codexEnv('policy-gate-codex', 'P-5', { SF_GATE: 'off' });
+  await policy(alone.env, ['executor: codex']);
+  const run = await runCli(alone.env, ['check-task', 'app', 'P-5']);
+  assert.equal(run.code, 1);
+  const record = await stored(alone.env, 'P-5', alone.content);
+  assert.deepEqual([record.executor, record.status, record.error, record.output, recordVerdict(record), record.cost_usd], ['codex', 'failed', 'Codex is not available (SF_GATE=off).', null, 'failed', 0]);
+  assert.match(run.stdout, /primary check by Codex, model unknown, 0 tokens\nCheck failed: Codex is not available \(SF_GATE=off\)\./);
+  const beside = await codexEnv('policy-gate-both', 'P-6', { SF_GATE: 'off', SF_TASK_CHECK_CODEX: 'off' });
+  await policy(beside.env, ['executor: both']);
+  await reviewScript(beside.env, [{ output: CLAUDE }]);
+  assert.equal((await runCli(beside.env, ['check-task', 'app', 'P-6'])).code, 0);
+  const pair = await stored(beside.env, 'P-6', beside.content);
+  assert.deepEqual([pair.executor, pair.codex?.status, pair.codex?.reason, pair.codex?.error, recordVerdict(pair)], ['claude', 'failed', BOTH_REASON, 'Codex is not available (SF_GATE=off); the Claude check decides alone.', 'ready']);
+});
+
+test('SF-412: a settings change reaches the next check, the stored results and proposals stay; in a workflow workspace Codex alone estimates the points with the instruction and schema; approval refuses a stale text and a proposal a later check superseded', async () => {
+  const { env, repo, content } = await codexEnv('policy-points', 'P-7');
+  await mkdir(join(env.state, 'workspace-engines'), { recursive: true });
+  await writeFile(join(env.state, 'workspace-engines', 'app.json'), JSON.stringify({
+    schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1,
+    history: [{ mode: 'workflow', revision: 1, at: '2026-12-12T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T09:00:00.000Z', 'C-2@2026-12-12T09:00:00.000Z'] }],
+  }));
+  await policy(env, ['executor: codex']);
+  await codexScript(env, [{ output: { ...CLAUDE, points_estimate: { points: 5, split: false, reason: 'Two modules.' } } }]);
+  assert.equal((await runCli(env, ['check-task', 'app', 'P-7'])).code, 0);
+  const [codex] = await codexLog(env);
+  assert.equal(codex!.prompt, codexCheckPrompt(`${checkPrompt('P-7', content)}${POINTS_INSTRUCTION}`));
+  const first = await stored(env, 'P-7', content);
+  assert.deepEqual([first.executor, first.points_proposal?.points, first.points_proposal?.reason, Object.keys(first.output!)], ['codex', 5, 'Two modules.', ['paraphrase', 'findings', 'files', 'verdict']]);
+  const firstId = first.points_proposal!.proposal_id!;
+  // The overlay edited: the stored result and its proposal stay until the next check.
+  await policy(env, ['executor: claude']);
+  assert.deepEqual((await stored(env, 'P-7', content)).points_proposal, first.points_proposal);
+  // The next check of the same text is Claude's, with its own proposal: the earlier one is superseded.
+  await reviewScript(env, [{ output: { ...CLAUDE, points_estimate: { points: 3, split: false, reason: 'One module.' } } }]);
+  assert.equal((await runCli(env, ['check-task', 'app', 'P-7'])).code, 0);
+  const second = await stored(env, 'P-7', content);
+  assert.deepEqual([second.executor, second.points_proposal?.points], ['claude', 3]);
+  const workspace = { name: 'app', readCheckout: repo, workCheckout: repo };
+  const history = new TicketHistory(env.state);
+  const jobs = new JobStore(env.state);
+  await assert.rejects(approvePlan(workspace, 'P-7', history, jobs, taskSha256(content), firstId), (error: FactoryError) => error.code === 'task_changed');
+  await assert.rejects(approvePlan(workspace, 'P-7', history, jobs, taskSha256(`${content}x`), second.points_proposal!.proposal_id!), (error: FactoryError) => error.code === 'task_changed');
+  const approved = await approvePlan(workspace, 'P-7', history, jobs, taskSha256(content), second.points_proposal!.proposal_id!);
+  assert.equal(approved.recorded, true);
+});
+
+test('SF-412: legacy records read as before: a record without an executor is Claude\'s and its nested part Codex\'s; a primary Codex record\'s findings carry its checker into the revision and the counts', () => {
+  const legacy = record(output([finding('major')], 'not_ready'), codexPart(output([finding('major'), finding('blocker', 'missing', 'scope:')], 'not_ready')));
+  assert.deepEqual(revisionFindings(legacy).map((item) => [item.severity, item.checkers]), [['major', ['claude', 'codex']], ['blocker', ['codex']]]);
+  const primary: CheckRecord = { ...record(output([finding('major'), finding('blocker')], 'not_ready')), executor: 'codex', model: 'gpt-x', effort: 'high', codex_tokens: TOKENS, cost_usd: 0 };
+  assert.deepEqual(revisionFindings(primary).map((item) => item.checkers), [['codex'], ['codex']]);
+  assert.deepEqual([combinedCounts(primary), recordCounts(primary), recordVerdict(primary)], [{ blocker: 1, major: 1, nit: 0 }, { blocker: 1, major: 1, nit: 0 }, 'not_ready']);
 });

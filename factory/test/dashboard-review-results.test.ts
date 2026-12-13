@@ -293,7 +293,7 @@ test('the Review results section: folded by default, the steps in the pipeline\'
   ]);
   assert.deepEqual(attempts(blocks[0]!), [[
     '20261210T090000000Z-00000001', 'verdict fix', 'findings', 'ticket-level', '1 blocker · 1 major',
-    ['1 min 31 s · $0.42 (est.) · opus → claude-opus-x · primary', 'Codex: 1 min 31 s · 10 in, 4 cached, 2 out tokens · gpt-x · effort high · supplemental'],
+    ['Claude: 1 min 31 s · $0.42 (est.) · opus → claude-opus-x · primary', 'Codex: 1 min 31 s · 10 in, 4 cached, 2 out tokens · gpt-x · effort high · supplemental'],
   ]]);
   assert.deepEqual(attempts(blocks[1]!), [
     ['20261211T101500123Z-00000002', 'verdict stop', 'failed', 'iteration 1', 'no findings', ['1 min 31 s · default model · only']],

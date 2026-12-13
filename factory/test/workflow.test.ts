@@ -20,8 +20,9 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
+import { parse as parseYaml } from 'yaml';
 import type { Config } from '../src/config.js';
-import { projectWorkflowView } from '../src/dashboard-workflow.js';
+import { NOT_SHOWN, projectWorkflowView, workflowCheckSettings } from '../src/dashboard-workflow.js';
 import type { Workspace, WorkspaceEntry } from '../src/registry.js';
 import { TASK_POINTS } from '../src/jobs.js';
 import { CHECK_NEED_MAX_SCOPE, CHECK_NEED_MAX_WORDS, type TaskReview } from '../src/task-file.js';
@@ -831,16 +832,103 @@ test('planning: optional in a template; its shape and references checked, each p
   assert.equal(buildWorkflow('mini', planned([`- {id: s_w, label: "${wide}", executors: [{kind: human, handler: user}], when: "a: b", does: "it's \\"quoted\\""}`])).workflow.planning!.stages[0]!.label, wide);
 });
 
-test('planning is template-only: an overlay that sets it is refused at planning, by the loader and by sf workflow validate', async () => {
+test('planning is template-only but for the plan check\'s policy: an overlay that sets its note or stages is refused there, by the loader and by sf workflow validate; planning: {} changes nothing', async () => {
   const overlay = 'schema_version: 1\nextends: classic\nplanning:\n  note: mine\n  stages: []\n';
-  const message = 'workflows/demo.yaml:3:1: planning: Template-only: a workspace overlay cannot set planning.';
-  assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(overlay))), [message]);
-  assert.deepEqual(failureSync(() => buildWorkflow('mini', planned([stageLine('s_one')]), { workspace: 'demo', text: overlay.replace('classic', 'mini') })), [message]);
+  const messages = [
+    `workflows/demo.yaml:${at(overlay, 'note')}: planning.note: Template-only: a workspace overlay cannot set planning.note.`,
+    `workflows/demo.yaml:${at(overlay, 'stages')}: planning.stages: Template-only: a workspace overlay cannot set planning.stages.`,
+  ];
+  assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(overlay))), messages);
+  assert.deepEqual(failureSync(() => buildWorkflow('mini', planned([stageLine('s_one')]), { workspace: 'demo', text: overlay.replace('classic', 'mini') })), messages);
+  assert.deepEqual((await loadWorkflow('demo', await settings('schema_version: 1\nextends: classic\nplanning: {}\n'))).workflow, (await loadWorkflow('demo', await settings())).workflow);
   // With another problem too, both in the file's order; a field named like it deeper is unknown as ever.
-  const mixed = 'schema_version: 1\nextends: classic\nplanning: {}\nsteps:\n  implement: {planning: 1}\n';
-  assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(mixed))), [message, `workflows/demo.yaml:${at(mixed, 'planning: 1')}: steps.implement.planning: Unknown field.`]);
+  const mixed = 'schema_version: 1\nextends: classic\nplanning: {note: x}\nsteps:\n  implement: {planning: 1}\n';
+  assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(mixed))), [
+    `workflows/demo.yaml:${at(mixed, 'note')}: planning.note: Template-only: a workspace overlay cannot set planning.note.`,
+    `workflows/demo.yaml:${at(mixed, 'planning: 1')}: steps.implement.planning: Unknown field.`,
+  ]);
   const result = sf(['workflow', 'validate', 'demo'], await registered(overlay));
-  assert.deepEqual([result.status, result.stdout, result.stderr], [1, '', `${message}\n`]);
+  assert.deepEqual([result.status, result.stdout, result.stderr], [1, '', `${messages.join('\n')}\n`]);
+});
+
+// SF-412: a workspace overlay's plan check policy, its lines under planning.task_check.
+const policyOverlay = (lines: string[], template = 'classic'): string => ['schema_version: 1', `extends: ${template}`, 'planning:', '  task_check:', ...lines.map((line) => `    ${line}`), ''].join('\n');
+const checkStage = (workflow: Template) => workflow.planning!.stages.find((stage) => stage.id === 'task_check')!;
+
+test('the plan check\'s policy (SF-412): an overlay patches the task_check stage field by field, a provider\'s model and effort each; every other stage and the job stay the template\'s', async () => {
+  const declared = (await loadWorkflow('demo', await settings())).workflow;
+  const partial = (await loadWorkflow('demo', await settings(policyOverlay(['codex: {effort: high}'])))).workflow;
+  const { enabled, executor, claude, codex, ...rest } = checkStage(partial);
+  assert.deepEqual([enabled, executor, claude, codex], [undefined, undefined, undefined, { effort: 'high' }]);
+  assert.deepEqual(rest, checkStage(declared));
+  const others = (workflow: Template) => workflow.planning!.stages.filter((stage) => stage.id !== 'task_check');
+  assert.deepEqual(others(partial), others(declared));
+  assert.deepEqual([partial.flow, partial.bindings, partial.limits], [declared.flow, declared.bindings, declared.limits]);
+  const full = (await loadWorkflow('demo', await settings(policyOverlay(['enabled: false', 'executor: both', 'claude: {model: claude-opus-4-1, effort: max}', 'codex: {model: gpt-5.1-codex}'])))).workflow;
+  const stage = checkStage(full);
+  assert.deepEqual([stage.enabled, stage.executor, stage.claude, stage.codex], [false, 'both', { model: 'claude-opus-4-1', effort: 'max' }, { model: 'gpt-5.1-codex' }]);
+  // The merged document passes the effective checks read back as a value (a snapshot's check).
+  assert.deepEqual(validateEffectiveWorkflow(JSON.parse(JSON.stringify(full))), full);
+});
+
+test('the plan check\'s policy: wrong types, unknown fields, a model\'s form and Codex\'s effort ladder refused at their overlay fields, no value quoted', async () => {
+  const text = policyOverlay(['enabled: "no"', 'executor: gemini', 'colour: red', 'claude: {model: "two words", effort: max, temperature: 1}', 'codex: {effort: max}']);
+  assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(text))), [
+    `workflows/demo.yaml:${at(text, 'enabled')}: planning.task_check.enabled: Expected boolean.`,
+    `workflows/demo.yaml:${at(text, 'executor')}: planning.task_check.executor: Expected "claude" or "codex" or "both".`,
+    `workflows/demo.yaml:${at(text, 'colour')}: planning.task_check.colour: Unknown field.`,
+    `workflows/demo.yaml:${at(text, 'model')}: planning.task_check.claude.model: Must match ^[A-Za-z0-9][A-Za-z0-9._:/-]*$.`,
+    `workflows/demo.yaml:${at(text, 'temperature')}: planning.task_check.claude.temperature: Unknown field.`,
+    `workflows/demo.yaml:${at(text, 'effort', 2)}: planning.task_check.codex.effort: Expected "low" or "medium" or "high" or "xhigh".`,
+  ]);
+  // planning.task_check of the wrong type, and a stage other than task_check: unknown.
+  const typed = 'schema_version: 1\nextends: classic\nplanning:\n  task_check: on\n  plan_revision: {enabled: false}\n';
+  assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(typed))), [
+    `workflows/demo.yaml:${at(typed, 'task_check')}: planning.task_check: Expected object.`,
+    `workflows/demo.yaml:${at(typed, 'plan_revision')}: planning.plan_revision: Unknown field.`,
+  ]);
+});
+
+test('the plan check\'s policy: a template without a task_check stage is refused at the overlay\'s planning.task_check; a template with one takes it', () => {
+  const overlay = policyOverlay(['enabled: false'], 'mini');
+  const message = `workflows/demo.yaml:${at(overlay, 'task_check')}: planning.task_check: The template has no task_check planning stage.`;
+  assert.deepEqual(failureSync(() => buildWorkflow('mini', mini([A]), { workspace: 'demo', text: overlay })), [message]);
+  assert.deepEqual(failureSync(() => buildWorkflow('mini', planned([stageLine('s_one')]), { workspace: 'demo', text: overlay })), [message]);
+  assert.equal(checkStage(buildWorkflow('mini', planned([stageLine('task_check')]), { workspace: 'demo', text: overlay }).workflow).enabled, false);
+});
+
+test('the plan check\'s policy is the overlay\'s alone: a template declaring enabled: false on classic\'s sixth stage is Unknown field at planning.stages.5.enabled; an effective workflow takes the fields on task_check only', async () => {
+  const classic = await readFile(join(PACKAGE, 'workflows', 'classic.yaml'), 'utf8');
+  const text = classic.replace('    - id: task_check\n', '    - id: task_check\n      enabled: false\n');
+  assert.notEqual(text, classic);
+  assert.deepEqual(failureSync(() => buildWorkflow('classic', text)), [`classic.yaml:${at(text, 'enabled: false')}: planning.stages.5.enabled: Unknown field.`]);
+  const value = JSON.parse(JSON.stringify((await loadWorkflow('demo', await settings())).workflow)) as Template;
+  value.planning!.stages[0]!.executor = 'codex';
+  assert.deepEqual(failureSync(() => validateEffectiveWorkflow(value)), ['workflow: planning.stages.0.executor: Unknown field.']);
+  value.planning!.stages[0]!.executor = undefined;
+  value.planning!.stages[5]!.executor = 'codex';
+  assert.equal(checkStage(validateEffectiveWorkflow(JSON.parse(JSON.stringify(value)))).executor, 'codex');
+});
+
+test('the plan check\'s policy: sf workflow validate prints the merged stage before flow, read back as the same effective workflow; the job snapshot\'s bytes and digest do not change; a Task cannot override it', async () => {
+  const text = policyOverlay(['executor: codex', 'codex: {effort: low}']);
+  const result = sf(['workflow', 'validate', 'demo'], await registered(text));
+  assert.deepEqual([result.status, result.stderr], [0, '']);
+  const lines = result.stdout.split('\n');
+  const stage = lines.indexOf('      id: task_check');
+  const next = lines.indexOf('      id: points');
+  assert.ok(lines.indexOf('planning:') < stage && stage < next && next < lines.indexOf('flow:'));
+  // The stage's own lines, its keys sorted: from the item that holds its ID to the next stage's.
+  const starts = lines.flatMap((line, index) => (line.startsWith('    - ') && index <= stage ? [index] : []));
+  const own = lines.slice(starts.at(-1)!, next).join('\n');
+  assert.match(own, /(^|\n) {4}- codex:\n {8}effort: low\n/);
+  assert.match(own, /\n {6}executor: codex\n/);
+  const loaded = (await loadWorkflow('demo', await settings(text))).workflow;
+  assert.deepEqual(validateEffectiveWorkflow(parseYaml(result.stdout)), loaded);
+  const plain = await prepare();
+  const policed = await prepare({ overlay: policyOverlay(['enabled: false', 'executor: codex', 'claude: {model: opus}']) });
+  assert.deepEqual([policed.bytes, policed.digest], [plain.bytes, plain.digest]);
+  assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(text), taskWorkflow(taskText('overrides: task_check:executor=claude'), TASK))), [`${TASK}: overrides entry 1: Unknown step.`]);
 });
 
 test('planning is left out of the job snapshot: the classic snapshot holds none, and a difference in planning alone gives the same bytes and digest', async () => {
@@ -871,8 +959,9 @@ test('planning on the Workflow page: the stages copied in order, the user\'s mar
   assert.deepEqual(view.stages.find((stage) => stage.id === 'plan_revision')!.loop, { to: 'task_check', cap: 'plan_revision.rounds', rounds: 3 });
   assert.deepEqual(view.stages.find((stage) => stage.id === 'prototype')!, {
     id: 'prototype', label: 'Prototype', executors: [{ kind: 'agent', handler: 'claude' }], user: false, within: 'planner_session', optional: true,
-    when: 'when needed, in a Claude planner session', does: 'Only when a decision needs to be seen: a throwaway page or state model.', facts: [], settings: [], records: [], loop: null,
+    when: 'when needed, in a Claude planner session', does: 'Only when a decision needs to be seen: a throwaway page or state model.', facts: [], settings: [], records: [], loop: null, policy: null,
   });
+  assert.deepEqual(view.stages.filter((stage) => stage.policy !== null).map((stage) => stage.id), ['task_check']);
   // Without plan_revision in the registry, or without the entry (the editor's preview), the cap is null.
   const rounds = (entry?: WorkspaceEntry): number | null | undefined => projectWorkflowView('demo', loaded, entry).planning!.stages.find((stage) => stage.id === 'plan_revision')!.loop?.rounds;
   assert.deepEqual([rounds({ read_checkout: '/repo' } as WorkspaceEntry), rounds()], [null, null]);
@@ -883,6 +972,35 @@ test('planning on the Workflow page: the stages copied in order, the user\'s mar
   const { planning: _planning, ...job } = projectWorkflowView('demo', withPlanning);
   const { planning: _none, ...bareJob } = projectWorkflowView('demo', bare);
   assert.deepEqual(job, bareJob);
+});
+
+test('the plan check\'s policy on the Workflow page (SF-412): each value the overlay states from overlay, each omission inherited from its setting when set, else the default naming it; unknown without settings', async () => {
+  const value = (v: string | null, from: 'overlay' | 'setting' | 'default', setting: string | null = null) => ({ value: v, from, setting });
+  const config = { taskCheckAuto: true, taskCheckCodex: 'off', reviewModel: 'claude-opus-4-1', reviewEffort: 'high', codexModel: undefined, codexEffort: 'medium' } as unknown as Config;
+  // SF_REVIEW_MODEL and SF_CODEX_EFFORT set; the rest left to their defaults.
+  const settingsOf = workflowCheckSettings(config, { SF_REVIEW_MODEL: 'claude-opus-4-1', SF_CODEX_EFFORT: 'medium' });
+  const inherited = (await loadWorkflow('demo', await settings())).workflow;
+  const policyOf = (loaded: Template, given: typeof settingsOf | undefined = settingsOf) => projectWorkflowView('demo', { workflow: loaded, template: 'classic.yaml', layers: () => [] }, undefined, given).planning!.stages.find((stage) => stage.id === 'task_check')!.policy;
+  assert.deepEqual(policyOf(inherited), {
+    enabled: value('on', 'default'), automatic: value('on', 'default', 'SF_TASK_CHECK_AUTO'), executor: value('default', 'default'), codex_beside: value('off', 'default', 'SF_TASK_CHECK_CODEX'),
+    claude: { model: value('claude-opus-4-1', 'setting', 'SF_REVIEW_MODEL'), effort: value('high', 'default', 'SF_REVIEW_EFFORT') },
+    codex: { model: value(null, 'default', 'SF_CODEX_MODEL'), effort: value('medium', 'setting', 'SF_CODEX_EFFORT') },
+  });
+  // Stated by the overlay: from overlay, a model with a path's shape not shown; an explicit executor drops SF_TASK_CHECK_CODEX.
+  const stated = (await loadWorkflow('demo', await settings(policyOverlay(['enabled: false', 'executor: codex', 'claude: {effort: low}', 'codex: {model: org/team/model, effort: xhigh}'])))).workflow;
+  assert.deepEqual(policyOf(stated), {
+    enabled: value('off', 'overlay'), automatic: value('on', 'default', 'SF_TASK_CHECK_AUTO'), executor: value('codex', 'overlay'), codex_beside: null,
+    claude: { model: value('claude-opus-4-1', 'setting', 'SF_REVIEW_MODEL'), effort: value('low', 'overlay') },
+    codex: { model: value(NOT_SHOWN, 'overlay'), effort: value('xhigh', 'overlay') },
+  });
+  // Without settings (no Config given): the inherited values are not known; the overlay's still show.
+  const unknown = projectWorkflowView('demo', { workflow: stated, template: 'classic.yaml', layers: () => [] }).planning!.stages.find((stage) => stage.id === 'task_check')!.policy!;
+  assert.deepEqual([unknown.automatic, unknown.claude.model, unknown.codex.effort], [value(null, 'setting', 'SF_TASK_CHECK_AUTO'), value(null, 'setting', 'SF_REVIEW_MODEL'), value('xhigh', 'overlay')]);
+  // The Definition pane: the declared policy under planning.task_check, the model filtered; none without one.
+  const yaml = projectWorkflowView('demo', { workflow: stated, template: 'classic.yaml', layers: () => [] }).yaml;
+  assert.match(yaml, /\nplanning:\n {2}task_check:\n {4}enabled: false\n {4}executor: codex\n {4}claude:\n {6}effort: low\n {4}codex:\n {6}model: "<may be a path: not shown>"\n {6}effort: xhigh\n/);
+  assert.ok(!yaml.includes('org/team'));
+  assert.ok(!projectWorkflowView('demo', { workflow: inherited, template: 'classic.yaml', layers: () => [] }).yaml.includes('planning'));
 });
 
 test('sf workflow validate: each diagnostic on stderr with its file, line, column and field, exit 1', async () => {

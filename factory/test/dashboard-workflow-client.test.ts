@@ -14,7 +14,7 @@
 // rail, the actors' tags and dots, sub-steps, the loop's bracket and label, IDs behind their toggle,
 // settings only in a stage's detail. Script checks, not browser acceptance.
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -678,6 +678,48 @@ test('workflow client: the Planning band above the job and the Start gate, from 
     assert.ok(web?.selection?.state === 'ok');
     const other = await openWorkflow(web.selection);
     assert.deepEqual(root(other).querySelectorAll('.wp-looplabel').map((node) => node.textContent), ['↺ Back to the plan check; off in this workspace']);
+  } finally {
+    await rm(config, { recursive: true, force: true });
+  }
+});
+
+test('workflow client (SF-412): the plan check\'s tags, dot, loop colour and agent-named facts follow who checks in the workspace: Codex alone, Claude alone, both, the default rule with Codex beside it off', async () => {
+  const config = await mkdtemp(join(tmpdir(), 'sf-workflow-policy-'));
+  try {
+    await saveRegistry({ workspaces: { app: { read_checkout: '/srv/app', plan_revision: { rounds: 2 } } } }, config);
+    await mkdir(join(config, 'workflows'));
+    const settings = { taskCheckAuto: true, taskCheckCodex: 'off' } as Parameters<typeof readWorkflowView>[3];
+    // The task_check row's tags, dot, loop bracket and facts with the overlay's planning (none: the default rule).
+    const shown = async (overlay: string | null): Promise<unknown[]> => {
+      if (overlay === null) {
+        await rm(join(config, 'workflows', 'app.yaml'), { force: true });
+      } else {
+        await writeFile(join(config, 'workflows', 'app.yaml'), `schema_version: 1\nextends: classic\nplanning:\n  task_check:\n    ${overlay}\n`);
+      }
+      const data = await readWorkflowView('app', config, false, settings);
+      assert.ok(data?.selection?.state === 'ok');
+      const row = root(await openWorkflow(data.selection)).querySelectorAll('.wp-stage').find((node) => node.dataset.wpstage === 'task_check')!;
+      return [
+        row.querySelector('.wp-title')!.querySelectorAll('.wp-tag').map((node) => `${node.textContent}:${node.className.replace('wp-tag wp-a-', '')}`),
+        row.querySelector('.wp-dot')!.className, row.querySelector('.wp-loop')!.className,
+        row.querySelector('.wp-facts')!.children.filter((node) => (node as FakeElement).className === 'wp-fact').map((node) => shownText(node as FakeElement).split(' ')[0]),
+      ];
+    };
+    const others = ['Needed', 'Otherwise'];
+    assert.deepEqual(await shown('executor: codex'), [['Codex:codex'], 'wp-dot wp-fill wp-a-codex', 'wp-loop wp-loop-head wp-a-codex', ['In', ...others]]);
+    assert.deepEqual(await shown('executor: claude'), [['Claude:claude'], 'wp-dot wp-fill wp-a-claude', 'wp-loop wp-loop-head wp-a-claude', ['In', ...others]]);
+    assert.deepEqual(await shown('executor: both'), [['Claude:claude', 'Codex:codex'], 'wp-dot wp-fill wp-a-claude', 'wp-loop wp-loop-head wp-a-claude', ['In', ...others]]);
+    // The default rule with SF_TASK_CHECK_CODEX off: Claude alone, the template's Codex fact left out.
+    assert.deepEqual(await shown(null), [['Claude:claude'], 'wp-dot wp-fill wp-a-claude', 'wp-loop wp-loop-head wp-a-claude', others]);
+    // The default rule with Codex beside it (auto): both tags and the template's Codex fact.
+    const auto = await readWorkflowView('app', config, false, { ...settings!, taskCheckCodex: 'auto' });
+    assert.ok(auto?.selection?.state === 'ok');
+    const row = root(await openWorkflow(auto.selection)).querySelectorAll('.wp-stage').find((node) => node.dataset.wpstage === 'task_check')!;
+    assert.deepEqual(row.querySelector('.wp-title')!.querySelectorAll('.wp-tag').map((node) => node.textContent), ['Claude', 'Codex']);
+    assert.match(shownText(row.querySelector('.wp-facts')!), /^Codex when enabled and a second vendor is due/);
+    // The detail words the default rule as codexCheckDue applies it: a Claude Code planner makes Codex due too.
+    row.querySelector('.wp-name')!.click();
+    assert.match(shownText(row.querySelector('.wp-detail')!), /Who checks.*Claude; Codex beside it when SF_TASK_CHECK_CODEX is auto and the ticket's planner is Claude Code or the Task's text was not last written by ChatGPT \(the default rule\) \(inherited from the default\)Codex beside/);
   } finally {
     await rm(config, { recursive: true, force: true });
   }

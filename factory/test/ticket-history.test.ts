@@ -91,10 +91,10 @@ test('ticket history: the timeline merges the recorded writes, every check and e
     ['2026-11-03T12:00:00.000Z', 'fix_added', 'factory', 'Fix 2 added by the factory'],
     ['2026-11-03T08:00:00.000Z', 'started', 'you', 'Started as a job (ended: pushed)'],
     ['2026-11-02T11:00:00.000Z', 'started', 'you', 'Started as a job (ended: aborted)'],
-    ['2026-11-02T10:30:00.000Z', 'checked', 'factory', 'Check failed · $0.12'],
-    ['2026-11-02T10:00:00.000Z', 'checked', 'factory', 'Checked: ready · $0.50'],
+    ['2026-11-02T10:30:00.000Z', 'checked', 'factory', 'Check failed · by Claude m, effort unknown · $0.12'],
+    ['2026-11-02T10:00:00.000Z', 'checked', 'factory', 'Checked: ready · by Claude m, effort unknown · $0.50'],
     ['2026-11-02T09:00:00.000Z', 'edited', 'you', 'Edited by you'],
-    ['2026-11-01T11:00:00.000Z', 'checked', 'factory', 'Checked: not ready (2 blockers, 1 major) · $0.48'],
+    ['2026-11-01T11:00:00.000Z', 'checked', 'factory', 'Checked: not ready (2 blockers, 1 major) · by Claude m, effort unknown · $0.48'],
     ['2026-11-01T10:00:00.000Z', 'written', 'context_owner', 'Plan written by the Context owner'],
     ['2026-11-01T09:00:00.000Z', 'created', 'you', 'Created by you'],
   ]);
@@ -158,13 +158,13 @@ test('ticket history: a ticket older than the recording says so once, last: noth
   const before = await history.timeline('app', 'T-1', { sha256: sha('b'), mtime: '2026-11-01T00:00:00.000Z' });
   assert.deepEqual(before.map((entry) => [entry.ts, entry.kind, entry.text]), [
     ['2026-10-31T10:00:00.000Z', 'started', 'Started as a job (ended: failed)'],
-    ['2026-10-30T10:00:00.000Z', 'checked', 'Checked: ready'],
+    ['2026-10-30T10:00:00.000Z', 'checked', 'Checked: ready · by Claude m, effort unknown'],
     [null, 'note', OLDER_NOTE],
   ]);
   assert.equal(OLDER_NOTE, 'Older steps were not recorded; they are known only from checks and jobs.');
   // Recorded since: an edit after the older steps; the note stays, once.
   await history.append('app', 'T-1', { kind: 'edited', by: 'you', sha256: sha('b') });
-  assert.deepEqual(texts(await history.timeline('app', 'T-1', { sha256: sha('b'), mtime: '2026-11-05T09:00:00.000Z' })), ['Edited by you', 'Started as a job (ended: failed)', 'Checked: ready', OLDER_NOTE]);
+  assert.deepEqual(texts(await history.timeline('app', 'T-1', { sha256: sha('b'), mtime: '2026-11-05T09:00:00.000Z' })), ['Edited by you', 'Started as a job (ended: failed)', 'Checked: ready · by Claude m, effort unknown', OLDER_NOTE]);
   // A ticket created since the recording has no note; one with nothing recorded or read has the note alone.
   const fresh = new TicketHistory(state, clock('2026-11-05T09:00:00.000Z'));
   await fresh.append('app', 'T-2', { kind: 'created', by: 'you', sha256: sha('c') });

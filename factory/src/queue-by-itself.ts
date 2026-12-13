@@ -10,6 +10,7 @@ import { writeFileAtomic } from './atomic.js';
 import { FactoryError } from './errors.js';
 import { type Workspace, WORKSPACE_NAME_PATTERN } from './registry.js';
 import { currentCheckSha256, taskSha256 } from './task-check.js';
+import { type CheckGate, POLICY_INVALID } from './task-check-settings.js';
 import { checkNeed, parseFrontMatter, readTask, TICKET_PATTERN, type TicketRef, taskSlice } from './task-file.js';
 
 export const QUEUE_REMOVED_FILE = 'queue-removed.json';
@@ -111,17 +112,21 @@ export async function partIndex(entries: TicketRef[], workspace: Workspace, cont
 }
 
 // What the look of addByItself needs of the run queue: the workspace of a ticket, add's refusals
-// (admit throws them, else gives the Task file's text) and the user's removals.
+// (admit throws them, else gives the Task file's text), the user's removals and the workspace's plan
+// check gate, read afresh (src/task-check-settings.ts; none: always on).
 export interface ByItselfDeps {
   resolve: (name: string) => Promise<Workspace>;
   admit: (resolved: Workspace) => Promise<string>;
   removed: RemovedStore;
+  gate?: ((workspace: string) => Promise<CheckGate>) | undefined;
 }
 
 // RunQueue.addByItself's look, under the queue's chain and the ticket's lock (see there): where ref
 // goes among entries (partIndex) with the sha256 of its Task file's text, or why it is left out:
-// auto_queue_off, a FactoryError's code (add's refusals), task_changed (not the version
-// checkSha256 names; without it, a Task that now needs a check) or removed_by_user.
+// auto_queue_off, a FactoryError's code (add's refusals), task_check_policy_invalid (the workspace's
+// plan check policy cannot be read now), task_changed (not the version checkSha256 names; without it,
+// a Task that now needs a check: its workspace's plan checks are on and checkNeed says so) or
+// removed_by_user.
 export async function lookByItself(deps: ByItselfDeps, entries: TicketRef[], ref: TicketRef, checkSha256: string | undefined): Promise<{ index: number; textSha256: string } | { reason: string }> {
   let resolved: Workspace;
   let content: string;
@@ -137,7 +142,11 @@ export async function lookByItself(deps: ByItselfDeps, entries: TicketRef[], ref
     }
     throw error;
   }
-  const changed = checkSha256 === undefined ? checkNeed(content, ref.workspace).needed : (await currentCheckSha256(resolved, ref.ticket, content)) !== checkSha256;
+  const gate = deps.gate === undefined ? 'on' : (await deps.gate(ref.workspace)).kind;
+  if (gate === 'invalid') {
+    return { reason: POLICY_INVALID };
+  }
+  const changed = checkSha256 === undefined ? gate === 'on' && checkNeed(content, ref.workspace).needed : (await currentCheckSha256(resolved, ref.ticket, content)) !== checkSha256;
   if (changed) {
     return { reason: 'task_changed' };
   }

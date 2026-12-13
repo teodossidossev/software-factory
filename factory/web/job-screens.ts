@@ -149,9 +149,8 @@ function mrStatusText(status: MergeRequestStatus): string {
 // ---------- Task check ----------
 
 // The last check of a ticket, as the implement prompt's Task toggle shows it (the planned ticket
-// page has its own Plan check card):
-// the stale mark and the verdict, the paraphrase above the findings (by severity), then the
-// expected files.
+// page has its own Plan check card): the stale mark and the verdict with who made the primary check
+// (checkPrimaryText, review-results.js), the paraphrase above the findings (by severity), then the expected files.
 function renderCheck(view: CheckView): HTMLElement[] {
   const box: HTMLElement[] = [];
   const record = view.check;
@@ -168,7 +167,7 @@ function renderCheck(view: CheckView): HTMLElement[] {
   const counts = tkCounts(output);
   const verdict = output === null ? 'check failed' : output.verdict === 'ready' ? 'ready' : `not ready: ${counts.blocker} blocker, ${counts.major} major`;
   const head = el('p', 'check-head');
-  head.append(document.createTextNode(`Task check: ${verdict} · `), timeEl(record.ended_at), document.createTextNode(` · ${record.model ?? 'default model'}${view.running ? ' · a new check is running…' : ''}`));
+  head.append(document.createTextNode(`Task check: ${verdict} · `), timeEl(record.ended_at), document.createTextNode(` · ${checkPrimaryText(record)}${view.running ? ' · a new check is running…' : ''}`));
   box.push(head);
   if (view.stale) {
     box.push(el('p', 'check-stale', 'Stale: the Task file changed since this check.'));

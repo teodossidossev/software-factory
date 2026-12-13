@@ -207,7 +207,7 @@ const TK_HELP = {
   lock: '🔒 marks a sensitive file (build, CI, packages, credentials) the ticket is allowed to change.',
   waits: 'These tickets should be merged before this one starts; Start now still starts it.',
   noWaits: 'Nothing: it can start now.',
-  check: 'A read-only Claude session reads only this plan and the code, and says whether an Implementer could build it without making a design decision of its own. About $0.50. It only advises.',
+  check: 'A read-only session (Claude, Codex or both, as the workspace\'s Workflow chooses) reads only this plan and the code, and says whether an Implementer could build it without making a design decision of its own. About $0.50 when Claude checks. It only advises.',
   history: 'What happened to this plan.',
   images: (ticket: string): string => `Screenshots for the plan: PNG, JPEG, WebP or GIF, at most 5 MB each and 10 per ticket. The Context owner reads them with read_attachment; the Task file refers to one as ![what it shows](${ticket}/<name>).`,
 };
@@ -619,8 +619,8 @@ const TK_ROUND_VERDICTS: Readonly<Record<CheckRound['verdict'], string>> = { rea
 const roundsText = (rounds: number, usd: number, complete: boolean, format: (value: number) => string): string => `${counted(rounds, 'round')} · ${complete ? format(usd) : `at least ${format(usd)}`}`;
 
 // The Plan check card: the result in words, the findings with their kind in words, what the checker
-// understood (clamped) and the files it expects to change; the date, model and cost; the rounds and
-// their cost. A Task that needs no check says why instead of a result.
+// understood (clamped) and the files it expects to change; the date, who checked (checkPrimaryText,
+// review-results.js) and what it spent; the rounds and their cost. A Task that needs no check says why.
 function tkCheckCard(key: string, row: TicketEntry, view: CheckView, s: TicketEditor): HTMLElement {
   const record = view.check;
   const output = record?.output ?? null;
@@ -704,7 +704,7 @@ function tkCheckCard(key: string, row: TicketEntry, view: CheckView, s: TicketEd
   }
   // The points the current revision's own check proposes, or its split advice, with the reason; said apart when the last check is of another revision.
   content.push(...[view.points_proposal].filter((p) => p !== undefined).map((p) => el('p', 'fs13', `${view.stale ? 'The current revision\'s own check: ' : ''}${p.points === null ? `Split advised: ${p.reason}` : `Proposed points: ${p.points}. ${p.reason}`}`)));
-  content.push(el('span', 'muted fs12', `${day(record.ended_at)} · ${record.model ?? 'default model'} · ${money(record.cost_usd)}`), tkRounds());
+  content.push(el('span', 'muted fs12', `${day(record.ended_at)} · ${checkPrimaryText(record)} · ${checkSpentText(record)}`), tkRounds());
   return tkCard(h3, TK_HELP.check, ...content);
 }
 

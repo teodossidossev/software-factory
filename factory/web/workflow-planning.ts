@@ -11,7 +11,11 @@
 // in the stage ('Back to the plan check, up to N rounds', N the workspace's value). Then the Start
 // gate: a full-width rule with a dark pill, between the band and the job. Step IDs show only behind
 // 'Show step IDs'; no setting is named on the canvas: a stage's name opens its detail, the settings
-// it reads with the code that reads them and what it records with the code that writes it. The
+// it reads with the code that reads them and what it records with the code that writes it, and for
+// the plan check the workspace's own settings (who checks, the automatic checks, each provider's
+// model and effort), each value with its source: "Workspace overlay" when the overlay states it,
+// "inherited from" its setting or the default otherwise; its row says the overlay's choice in words,
+// and its tags and agent-named facts follow who checks in the workspace (wpActors, wpFacts). The
 // stages are shown in their declared order (the schema keeps a stage's sub-stages right after it).
 // Every string of the answer is set as text. A classic
 // script, loaded in order with defer, sharing the page's globals with the others. This file has no
@@ -19,9 +23,9 @@
 // page's globals.
 'use strict';
 
-// The band's state while the dashboard is open: whether the step IDs show, and the stages whose
-// detail is open.
-const wp: { ids: boolean; open: Set<string> } = { ids: false, open: new Set() };
+// The band's state while the dashboard is open: whether the step IDs show, the stages whose detail
+// is open, and the workspace the band is drawn for (its plan check's settings).
+const wp: { ids: boolean; open: Set<string>; workspace: string | null } = { ids: false, open: new Set(), workspace: null };
 
 // Who acts, as a tag: its words and its actor token's class (wp-a-<token>).
 type WpActor = { name: string; token: 'you' | 'chatgpt' | 'claude' | 'codex' | 'impl' | 'factory' | 'other' };
@@ -45,10 +49,38 @@ function wpActor(executor: WorkflowViewPlanningStage['executors'][number]): WpAc
   return Object.hasOwn(WP_AGENTS, executor.handler) ? WP_AGENTS[executor.handler]! : { name: executor.handler, token: 'other' };
 }
 
-// The stage's actors, each once, in the executors' order.
+// The agents the plan check's policy makes check, by handler, the leading one first: the overlay's
+// executor (claude, codex, both: Claude leading), else the default rule's Claude with Codex beside it
+// unless SF_TASK_CHECK_CODEX is off (when its value is not known, Codex may join).
+function wpPolicyAgents(policy: WorkflowViewCheckPolicy): string[] {
+  const executor = policy.executor.value;
+  if (executor === 'claude' || executor === 'codex') {
+    return [executor];
+  }
+  return executor === 'both' || policy.codex_beside?.value !== 'off' ? ['claude', 'codex'] : ['claude'];
+}
+
+// The stage's actors, each once: for the plan check, the agents its policy makes check
+// (wpPolicyAgents) and then its executors that are no agent; for any other stage its executors, in
+// their order.
 function wpActors(stage: WorkflowViewPlanningStage): WpActor[] {
-  const actors = stage.executors.map(wpActor);
+  const executors = stage.policy === null ? stage.executors
+    : [...wpPolicyAgents(stage.policy).map((handler) => ({ kind: 'agent' as const, handler })), ...stage.executors.filter((executor) => executor.kind !== 'agent')];
+  const actors = executors.map(wpActor);
   return actors.filter((actor, index) => actors.findIndex((other) => other.name === actor.name) === index);
+}
+
+// The stage's facts as its row shows them. The plan check's facts named after an agent (Claude,
+// Codex) describe the default rule: shown only while that rule decides and the agent checks
+// (wpPolicyAgents); a workspace's own choice is said in the row's "In this workspace" fact instead.
+function wpFacts(stage: WorkflowViewPlanningStage): WorkflowViewPlanningStage['facts'] {
+  const policy = stage.policy;
+  if (policy === null) {
+    return stage.facts;
+  }
+  const checking = policy.executor.from === 'overlay' ? [] : wpPolicyAgents(policy).map((handler) => WP_AGENTS[handler]!.name);
+  const agents = Object.values(WP_AGENTS).map((agent) => agent.name);
+  return stage.facts.filter((fact) => !agents.includes(fact.label) || checking.includes(fact.label));
 }
 
 // The stage's dot on the rail: its first actor's colour, a ring for the user's stage, a dashed ring
@@ -74,8 +106,59 @@ function wpLoopText(loop: WpLoop, stages: WorkflowViewPlanningStage[]): string {
   return loop.rounds === null ? `Back to ${name}; off in this workspace` : `Back to ${name}, up to ${loop.rounds} round${loop.rounds === 1 ? '' : 's'}`;
 }
 
-// The stage's detail, open from its name: the settings it reads, each with the code that reads it,
-// and what it records, each with the code that writes it.
+// The words of each executor choice of the plan check.
+const WP_EXECUTORS: Readonly<Record<string, string>> = {
+  claude: 'Claude alone',
+  codex: 'Codex alone',
+  both: 'Claude and Codex, Claude\'s check leading',
+  // The default rule follows codexCheckDue (src/task-check-codex.ts): a Claude Code planner makes
+  // Codex due whoever wrote the text; otherwise only a text ChatGPT wrote last is not due.
+  default: 'Claude; Codex beside it when SF_TASK_CHECK_CODEX is auto and the ticket\'s planner is Claude Code or the Task\'s text was not last written by ChatGPT (the default rule)',
+};
+
+// One policy value with where it comes from: "<value> (Workspace overlay)" for what the overlay
+// states, "<value> (inherited from <setting>)" for a setting set in the environment, "<value>
+// (inherited from the default)" otherwise, naming the setting left unset. unset: the words of a
+// value left to the executor's own default.
+function wpPolicyText(item: WorkflowViewPolicyValue, unset: string, words: (value: string) => string = (value) => value): string {
+  const value = item.value === null ? unset : words(item.value);
+  if (item.from === 'overlay') {
+    return `${value} (Workspace overlay)`;
+  }
+  if (item.from === 'setting') {
+    return item.value === null && item.setting !== null ? `${item.setting} decides; its value is not known here` : `${value} (inherited from ${item.setting ?? 'its setting'})`;
+  }
+  return `${value} (inherited from the default${item.setting === null ? '' : `: ${item.setting} is not set`})`;
+}
+
+// The plan check's settings for the selected workspace, each with its value and where it comes from.
+function wpPolicyRows(policy: WorkflowViewCheckPolicy): Array<[string, string]> {
+  const codexDefault = 'Codex\'s config.toml or its profile decides';
+  return [
+    ['Automatic checks in this workspace', wpPolicyText(policy.enabled, 'on')],
+    ['Automatic checks on this machine', wpPolicyText(policy.automatic, 'on')],
+    ['Who checks', wpPolicyText(policy.executor, WP_EXECUTORS.default!, (value) => WP_EXECUTORS[value] ?? value)],
+    ...(policy.codex_beside === null ? [] : [['Codex beside Claude', wpPolicyText(policy.codex_beside, 'off')] as [string, string]]),
+    ['Claude model', wpPolicyText(policy.claude.model, 'Claude Code\'s default model')],
+    ['Claude effort', wpPolicyText(policy.claude.effort, 'high')],
+    ['Codex model', wpPolicyText(policy.codex.model, codexDefault)],
+    ['Codex effort', wpPolicyText(policy.codex.effort, codexDefault)],
+  ];
+}
+
+// The plan check's choices in a few words for its row: who checks and whether the automatic checks
+// run, when the workspace overlay states them; undefined when it states neither.
+function wpPolicyFact(policy: WorkflowViewCheckPolicy): string | undefined {
+  const words = [
+    ...(policy.executor.from === 'overlay' && policy.executor.value !== null ? [WP_EXECUTORS[policy.executor.value] ?? policy.executor.value] : []),
+    ...(policy.enabled.from === 'overlay' ? [policy.enabled.value === 'off' ? 'automatic checks off' : 'automatic checks on'] : []),
+  ];
+  return words.length === 0 ? undefined : words.join(', ');
+}
+
+// The stage's detail, open from its name: the plan check's settings for the selected workspace with
+// their values and sources (the task_check stage), the settings it reads, each with the code that
+// reads it, and what it records, each with the code that writes it.
 function wpDetail(stage: WorkflowViewPlanningStage): HTMLElement {
   const detail = el('div', 'wp-detail');
   detail.id = `wp-detail-${stage.id}`;
@@ -87,6 +170,9 @@ function wpDetail(stage: WorkflowViewPlanningStage): HTMLElement {
     }
     return items;
   };
+  if (stage.policy !== null) {
+    detail.append(el('p', 'muted fs12', `This workspace's plan check${wp.workspace === null ? '' : ` (${wp.workspace})`}: each value and where it comes from.`), list(wpPolicyRows(stage.policy)));
+  }
   if (stage.settings.length === 0) {
     detail.append(el('p', 'muted fs12', 'It reads no setting.'));
   } else {
@@ -130,9 +216,11 @@ function wpTitle(stage: WorkflowViewPlanningStage, detail: HTMLElement): HTMLEle
 function wpContent(stage: WorkflowViewPlanningStage, stages: WorkflowViewPlanningStage[]): HTMLElement[] {
   const detail = wpDetail(stage);
   const parts: HTMLElement[] = [wpTitle(stage, detail), el('p', 'wp-does', stage.does)];
-  if (stage.facts.length > 0) {
+  const chosen = stage.policy === null ? undefined : wpPolicyFact(stage.policy);
+  const shown = chosen === undefined ? wpFacts(stage) : [{ label: 'In this workspace', value: chosen }, ...wpFacts(stage)];
+  if (shown.length > 0) {
     const facts = el('div', 'wp-facts');
-    for (const fact of stage.facts) {
+    for (const fact of shown) {
       const item = el('span', 'wp-fact', `${fact.label} `);
       item.append(el('b', '', fact.value));
       facts.append(item);
@@ -167,8 +255,9 @@ function wpLoopPiece(index: number, rows: WorkflowViewPlanningStage[], stages: W
   return null;
 }
 
-// The Planning band: its heading, note and Show step IDs, then the stages on the rail.
-function wpBand(planning: WorkflowViewPlanning): HTMLElement {
+// The Planning band of a workspace: its heading, note and Show step IDs, then the stages on the rail.
+function wpBand(planning: WorkflowViewPlanning, workspace: string | null = null): HTMLElement {
+  wp.workspace = workspace;
   const band = el('section', 'wp-band');
   band.setAttribute('aria-label', 'Planning');
   const head = el('div', 'wp-head');

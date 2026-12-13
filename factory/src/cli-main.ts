@@ -76,8 +76,9 @@ import {
 import { createQueueResourceCheck, freeSpace } from './machine-resources.js';
 import { liveOwner } from './pid-lock.js';
 import { readClassicProof } from './classic-proof.js';
-import { type CheckRecord, CheckStore, checkLines, checkSettings, codexSettings, commitCheck, drainCheckAttempts, recordVerdict, refuseDraft, runTaskCheck, TaskChecks } from './task-check.js';
+import { type CheckRecord, checkerWords, CheckStore, checkLines, checkSettings, codexSettings, commitCheck, drainCheckAttempts, gateReader, manualCheckSettings, recordVerdict, refuseDraft, runTaskCheck, TaskChecks } from './task-check.js';
 import { AutoChecks, planCheck } from './task-check-auto.js';
+import { readOnlyPlanCheck } from './plan-revision-admission.js';
 import { coordinatorQuestions, runRevision } from './task-check-codex.js';
 import { TicketHistory } from './ticket-history.js';
 import { parseFrontMatter, readTask, TASK_DIR, TICKET_DESCRIPTION, TICKET_PATTERN } from './task-file.js';
@@ -214,9 +215,9 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
     resourceCheck: createQueueResourceCheck({ stateDir: config.stateDir, maxLoad: config.queueMaxLoad, minMemoryGb: config.queueMinMemoryGb, minDiskGb: config.queueMinDiskGb }),
   });
   // A ready check, automatic or the dashboard's Check, puts its ticket in the queue in a workspace
-  // with auto_queue (addByItself).
+  // with auto_queue (addByItself, which reads the workspace's plan check gate again under the lock).
   const queueByItself = (workspace: string, ticket: string, record: CheckRecord): void => {
-    void runQueue.addByItself(workspace, ticket, record.sha256).catch((error: unknown) => console.error(error));
+    void runQueue.addByItself(workspace, ticket, record.sha256, gateReader(configDir())).catch((error: unknown) => console.error(error));
   };
   // The Task checks: started from the dashboard, read by the Context owner's task_check; an ended
   // check reaches every page, and the page of the ticket's job gets its detail (its results).
@@ -240,7 +241,7 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
   });
   // The factory's plan revision of queued Tasks from their checks' findings (src/plan-revision.ts), with the automatic checks.
   const revisions = new PlanRevisions({
-    stateDir: config.stateDir, enabled: config.taskCheckAuto, resolve: (name) => resolveWorkspace(name), entries: async () => (await queueStore.read()).entries,
+    stateDir: config.stateDir, enabled: config.taskCheckAuto, gate: gateReader(configDir()), resolve: (name) => resolveWorkspace(name), entries: async () => (await queueStore.read()).entries,
     queue: runQueue, checks, auto: () => autoChecks, jobs, history, questions: coordinatorQuestions(config.stateDir),
     sandboxMissing: () => (config.sandbox === undefined ? 'SF_SANDBOX is off.' : findBwrap() === undefined ? 'there is no bwrap on PATH.' : undefined),
     revise: (target, signal) => runRevision({
@@ -268,7 +269,7 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
       onReady: queueByItself,
       // The plan revision: full checks while a round's re-check is awaited, no notice of the plans it acts on.
       fullDue: (workspace, ticket) => revisions.boundaryPending(workspace, ticket), managed: (workspace, ticket) => revisions.managed(workspace, ticket),
-      onTaskChanged: () => void revisions.wake(),
+      onTaskChanged: () => void revisions.wake(), gate: gateReader(configDir()),
       // The updating marker: a check due meanwhile is recorded for the catch-up.
       update: { updating: () => updateMarked(config.stateDir), skipped: (workspace, ticket) => recordSkippedCheck(config.stateDir, { workspace, ticket }) },
     });
@@ -741,12 +742,13 @@ async function checkTask(args: string[]): Promise<void> {
   const workspace = await resolveWorkspace(name);
   const task = await readTask(workspace, ticket);
   refuseDraft(ticket, task);
+  const settings = await manualCheckSettings(config, configDir(), name);
   const abort = new AbortController();
   process.once('SIGINT', () => abort.abort());
-  console.error(`Checking ${TASK_DIR}/${ticket}.md of ${name}: a read-only Claude session reads it and the repository; this takes a few minutes.`);
+  console.error(`Checking ${TASK_DIR}/${ticket}.md of ${name}: ${checkerWords(settings)} it and the repository; this takes a few minutes.`);
   // A manual check: always full, never a follow-up.
-  const run = await runTaskCheck(workspace, ticket, task, { ...checkSettings(config, configDir()), followUp: false, signal: abort.signal });
-  const path = await commitCheck(new CheckStore(config.stateDir), run, { model: config.reviewModel, effort: config.reviewEffort });
+  const run = await runTaskCheck(workspace, ticket, task, { ...settings, followUp: false, signal: abort.signal });
+  const path = await commitCheck(new CheckStore(config.stateDir), run, { model: settings.model, effort: settings.effort });
   console.log([...checkLines(run.record), '', `stored: ${path}`].join('\n'));
   // The check's worktree shared the checkout's Git directory: the config lock its sandbox left
   // goes as after a check of sf serve's, unless a job of the workspace runs.
@@ -979,7 +981,7 @@ function newestJob(all: Job[]): string | undefined {
   return all.map((job) => job.created_at).sort().at(-1);
 }
 
-// The run queue as sf health sees it: a read-only RunQueue of its own, the plan checks as stored.
+// The run queue as sf health sees it: a read-only RunQueue of its own, the plan checks as stored, with the revision's holds.
 async function localQueueFacts(config: Config): Promise<QueueFacts> {
   const store = new QueueStore(config.stateDir, config.maxJobs);
   const jobs = new JobStore(config.stateDir);
@@ -987,7 +989,7 @@ async function localQueueFacts(config: Config): Promise<QueueFacts> {
   const setup = new Setup({ configDir: configDir(), jobs, exclusive: refused });
   const checks = new TaskChecks({ ...checkSettings(config, configDir()), resolve: (name) => resolveWorkspace(name) });
   const queue = new RunQueue(store, { start: refused, fetchBase: refused, limitReset: refused }, setup, jobs, {
-    planCheck: (workspace, ticket) => planCheck(checks, undefined, workspace, ticket),
+    planCheck: readOnlyPlanCheck(config.stateDir, checks.store, (name) => resolveWorkspace(name), gateReader(configDir()), (workspace, ticket) => planCheck(checks, undefined, workspace, ticket, gateReader(configDir()))),
   });
   return { view: await queue.view(), lastStart: (await store.read()).last_start, newestJob: newestJob(await jobs.list()) };
 }

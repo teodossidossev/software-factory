@@ -26,13 +26,14 @@ import type { RevisionState } from '../src/queue-store.js';
 import { type NotifyMode, resolveWorkspace, saveRegistry, type Workspace } from '../src/registry.js';
 import { Setup } from '../src/setup.js';
 import { type CheckRecord, CheckStore, TaskChecks, type TaskChecksOptions, taskSha256 } from '../src/task-check.js';
+import { type CheckGate, CHECKS_OFF_REASON, gateReader, POLICY_INVALID, type TaskCheckPolicy } from '../src/task-check-settings.js';
 import { AutoChecks, planCheck, type WatchFolder } from '../src/task-check-auto.js';
 import type { RevisionOutcome } from '../src/task-check-codex.js';
 import { Rechecks, RETRY_AFTER_MS } from '../src/task-check-recheck.js';
 import { appendFix, observedTaskVersion, readTask, taskWriteLockPath, writeTask } from '../src/task-file.js';
 import { TicketHistory } from '../src/ticket-history.js';
 import { FakeClock, FakeRunner } from './support/auto-checks.js';
-import { fetchRaw } from './support/dashboard-client.js';
+import { act, fetchRaw } from './support/dashboard-client.js';
 import { type Env, newEnv, newRepo, reviewLog, reviewScript, runCli, serve, stop, task, temp } from './support/harness.js';
 
 const MINUTE = 60_000;
@@ -72,8 +73,9 @@ interface Rig {
   put(ticket: string, content?: string): Promise<string>;
 }
 
-// Workspace app: a folder with its Task files, a fake runner, jobs by key and a fake clock.
-async function rig(name: string, parallel = 1): Promise<Rig> {
+// Workspace app: a folder with its Task files, a fake runner, jobs by key and a fake clock; gate:
+// the kind of the workspace's plan check gate at each read (none: always on).
+async function rig(name: string, parallel = 1, gate?: () => CheckGate['kind']): Promise<Rig> {
   const dir = join(temp, name);
   await mkdir(join(dir, '.software-factory'), { recursive: true });
   const clock = new FakeClock();
@@ -85,6 +87,7 @@ async function rig(name: string, parallel = 1): Promise<Rig> {
   const auto = new AutoChecks({
     checks: runner, jobs: { read: async (ws, ticket) => jobs.get(`${ws}/${ticket}`) }, resolve: async () => workspace, workspaces: async () => [],
     parallel, timers: clock, onCheckEnded: (record) => ended.push(record), onReady: (ws, ticket, record) => ready.push(`${ws}/${ticket} ${record.sha256}`),
+    ...(gate !== undefined ? { gate: async () => gateOf(gate()) } : {}),
   });
   const put = async (ticket: string, content = text(ticket)): Promise<string> => {
     await writeFile(join(dir, '.software-factory', `${ticket}.md`), content);
@@ -1049,6 +1052,12 @@ class FullRunner extends FakeRunner {
   }
 }
 
+// A plan check gate of the kind given (SF-412), the default policy behind it.
+function gateOf(kind: CheckGate['kind'], policy: Partial<TaskCheckPolicy> = {}): CheckGate {
+  const full = { enabled: kind !== 'off', executor: undefined, claude: {}, codex: {}, ...policy };
+  return kind === 'invalid' ? { kind, reason: 'The plan check settings of app cannot be read: workflows/app.yaml:3:1: planning: Expected object.' } : kind === 'off' ? { kind, policy: full, reason: CHECKS_OFF_REASON } : { kind, policy: full };
+}
+
 const T0 = Date.parse('2026-12-13T10:00:00.000Z');
 const planText = (ticket: string, body = 'Change the README.', extra = ''): string => `---\nticket: ${ticket}\ntitle: Ticket ${ticket}\nbase: main\n${extra}---\n\n# ${ticket}\n\n${body}\n`;
 const REVISION_TOKENS = { input: 10, cached_input: 0, output: 5 };
@@ -1074,6 +1083,10 @@ interface RevisionRig {
   outcome: ((target: RevisionTarget) => Promise<RevisionOutcome>) | undefined;
   sandbox: string | undefined;
   refuseAsk: boolean;
+  // The workspace's plan check gate (SF-412), read at every use: on (the default), off or invalid;
+  // readGate reads it (what sf serve passes to the run queue's addByItself).
+  gate: CheckGate['kind'];
+  readGate: (workspace: string) => Promise<CheckGate>;
   now(): string;
   put(ticket: string, body?: string, extra?: string): Promise<string>;
   check(ticket: string, severities: Array<'blocker' | 'major' | 'nit'>, options?: { failed?: boolean }): Promise<CheckRecord>;
@@ -1104,16 +1117,18 @@ async function revisionRig(name: string, planRevision: { rounds: number; force_m
   };
   const starts: string[] = [];
   const execution = { start: async (workspace: string, ticket: string) => void starts.push(`${workspace}/${ticket}`), fetchBase: async () => undefined, limitReset: async () => 'resumed' } as unknown as Execution;
-  const rig = { env, repo, clock, runner, jobs, store, history, setup, starts, asked: [], answered: [], revises: [], ended: [], outcome: undefined, sandbox: undefined, refuseAsk: false } as unknown as RevisionRig;
+  const rig = { env, repo, clock, runner, jobs, store, history, setup, starts, asked: [], answered: [], revises: [], ended: [], outcome: undefined, sandbox: undefined, refuseAsk: false, gate: 'on' } as unknown as RevisionRig;
   const now = (): number => T0 + clock.now;
   rig.now = () => new Date(now()).toISOString();
+  const gate = async (): Promise<CheckGate> => gateOf(rig.gate);
+  rig.readGate = gate;
   rig.queue = new RunQueue(store, execution, setup, jobs, { resolve, planCheck: (workspace, ticket, entry) => rig.revisions.planCheck(workspace, ticket, entry), onQueueChanged: () => void rig.revisions.wake() });
   rig.auto = new AutoChecks({
-    checks: runner, jobs, resolve, workspaces: async () => [], parallel: 2, timers: clock, delayMs: 1_000,
+    checks: runner, jobs, resolve, workspaces: async () => [], parallel: 2, timers: clock, delayMs: 1_000, gate,
     onCheckEnded: (record) => rig.ended.push(record), fullDue: (workspace, ticket) => rig.revisions.boundaryPending(workspace, ticket), managed: (workspace, ticket) => rig.revisions.managed(workspace, ticket),
   });
   const make = (): PlanRevisions => new PlanRevisions({
-    stateDir: env.state, enabled: options.enabled ?? true, resolve, entries: async () => (await store.read()).entries, queue: options.queue?.(rig) ?? rig.queue, checks, auto: () => rig.auto, jobs, history,
+    stateDir: env.state, enabled: options.enabled ?? true, gate, resolve, entries: async () => (await store.read()).entries, queue: options.queue?.(rig) ?? rig.queue, checks, auto: () => (options.enabled ?? true) ? rig.auto : undefined, jobs, history,
     revise: async (target, signal) => {
       rig.revises.push({ target, signal });
       return rig.outcome !== undefined ? rig.outcome(target) : { ok: true, task: target.task.replace(/\n$/, `\nRevised ${rig.revises.length}.\n`), tokens: REVISION_TOKENS };
@@ -1889,4 +1904,424 @@ test('plan revision: a shutdown while the revision\'s write waits for the ticket
     assert.equal(((await rig.entry('Z-1'))?.revision ?? null)?.rounds ?? 0, 0, name);
     assert.equal(((await rig.entry('Z-1'))?.revision ?? null)?.apply ?? null, null, name);
   }
+});
+
+// ------------------------------------------------------------------ a workspace's plan check policy (SF-412)
+
+const policyText = (lines: string[]): string => ['schema_version: 1', 'extends: classic', 'planning:', '  task_check:', ...lines.map((line) => `    ${line}`), ''].join('\n');
+
+// The workspace app's engine, as src/workspace-engine.ts writes it.
+async function engineFile(env: Env, mode: 'classic' | 'workflow'): Promise<void> {
+  const at = '2026-12-12T10:00:00.000Z';
+  await mkdir(join(env.state, 'workspace-engines'), { recursive: true });
+  await writeFile(join(env.state, 'workspace-engines', 'app.json'), JSON.stringify(mode === 'classic'
+    ? { schema_version: 1, workspace: 'app', mode, revision: 0, history: [] }
+    : { schema_version: 1, workspace: 'app', mode, revision: 1, history: [{ mode, revision: 1, at, actor: 'user', via: 'cli', canaries: [`C-1@${at}`, `C-2@${at}`] }] }));
+}
+
+test('SF-412: the gate, read afresh from the workspace\'s workflow on either engine: on by default, off with its reason, invalid with a safe reason for invalid YAML, an unreadable overlay, an unrelated invalid patch, a missing template and a bad name', async () => {
+  const env = await newEnv('gate-files');
+  const folder = join(env.config, 'workflows');
+  const overlay = join(folder, 'app.yaml');
+  await mkdir(folder, { recursive: true });
+  const read = gateReader(env.config);
+  const defaults: TaskCheckPolicy = { enabled: true, executor: undefined, claude: {}, codex: {} };
+  assert.deepEqual(await read('app'), { kind: 'on', policy: defaults });
+  for (const engine of ['classic', 'workflow'] as const) {
+    await engineFile(env, engine);
+    await writeFile(overlay, policyText(['enabled: false', 'executor: codex', 'codex: {effort: low}']));
+    assert.deepEqual(await read('app'), { kind: 'off', policy: { enabled: false, executor: 'codex', claude: {}, codex: { effort: 'low' } }, reason: CHECKS_OFF_REASON }, engine);
+    // Edited: the next read has it.
+    await writeFile(overlay, policyText(['executor: both', 'claude: {model: claude-opus-4-1}']));
+    assert.deepEqual(await read('app'), { kind: 'on', policy: { ...defaults, executor: 'both', claude: { model: 'claude-opus-4-1' } } }, engine);
+  }
+  const secret = 'overlay-text-kept-out-of-reason';
+  const head = 'The plan check settings of app cannot be read: workflows/app.yaml';
+  const reasonOf = async (): Promise<string> => {
+    const gate = await read('app');
+    assert.equal(gate.kind, 'invalid');
+    const reason = gate.kind === 'invalid' ? gate.reason : '';
+    assert.ok(!reason.includes(secret) && !reason.includes(env.config), reason);
+    return reason;
+  };
+  await writeFile(overlay, `schema_version: 1\nextends: classic\nplanning: [${secret}\n`);
+  assert.match(await reasonOf(), new RegExp(`^${head}:\\d+:\\d+: \\(root\\): Invalid YAML`));
+  await writeFile(overlay, `schema_version: 1\nextends: classic\nsteps:\n  nope: {model: ${secret}}\n`);
+  assert.equal(await reasonOf(), `${head}:4:3: steps.nope: Unknown template step.`);
+  await writeFile(overlay, `schema_version: 1\nextends: nope\nplanning:\n  task_check: {executor: codex}\n`);
+  assert.equal(await reasonOf(), `${head}:2:1: extends: Unknown template.`);
+  await writeFile(overlay, policyText(['executor: gemini', `colour: ${secret}`]));
+  assert.equal(await reasonOf(), `${head}:5:5: planning.task_check.executor: Expected "claude" or "codex" or "both". (and 1 more)`);
+  await rm(overlay);
+  await mkdir(overlay);
+  assert.equal(await reasonOf(), `${head}: (root): The workflow file is not a regular file.`);
+  assert.deepEqual(await read('../app'), { kind: 'invalid', reason: 'The plan check settings of ../app cannot be read: The workspace name is not valid.' });
+});
+
+test('SF-412: with the workspace\'s checks off or its policy unreadable nothing automatic runs: no trigger fires, the queue\'s trigger does nothing, a trigger whose gate turned off before its start is dropped; on again, they run', async () => {
+  let kind: CheckGate['kind'] = 'off';
+  const r = await rig('gate-auto', 1, () => kind);
+  await r.put('G-1');
+  for (const each of ['off', 'invalid'] as const) {
+    kind = each;
+    r.auto.trigger('app', 'G-1');
+    await advance(r, MINUTE);
+    await r.auto.triggerIfUnchecked('app', 'G-1');
+    await advance(r, MINUTE);
+    assert.deepEqual([r.runner.starts, r.auto.isPending('app', 'G-1')], [[], false], each);
+    assert.equal(await r.auto.automatic('app'), false);
+  }
+  // Pending while on, off by the time it fires: dropped.
+  kind = 'on';
+  r.auto.trigger('app', 'G-1');
+  kind = 'off';
+  await advance(r, MINUTE);
+  assert.deepEqual(r.runner.starts, []);
+  kind = 'on';
+  await r.auto.triggerIfUnchecked('app', 'G-1');
+  await advance(r, MINUTE);
+  assert.deepEqual(r.runner.starts, ['auto app/G-1']);
+  // The gate a reader cannot give is invalid.
+  const broken = new AutoChecks({ checks: r.runner, jobs: { read: async () => undefined }, resolve: async () => ({ name: 'app', readCheckout: r.dir, workCheckout: r.dir }), workspaces: async () => [], parallel: 1, gate: async () => Promise.reject(new Error('boom')) });
+  assert.equal((await broken.gate('app')).kind, 'invalid');
+});
+
+test('SF-412: the re-checks follow the gate: no retry of a failed check and no moved re-check while it is not on, and no retry follows a failed check (so it is notified); on, the retry runs', async () => {
+  const dir = join(temp, 'gate-recheck');
+  await mkdir(join(dir, '.software-factory'), { recursive: true });
+  await writeFile(join(dir, '.software-factory', 'H-1.md'), text('H-1'));
+  const store = new CheckStore(join(dir, 'state'));
+  const failed = { ...checkRecord('app', 'H-1', text('H-1'), 'failed'), ended_at: new Date(Date.now() - 2 * RETRY_AFTER_MS).toISOString() };
+  await store.write(failed);
+  let allowed = false;
+  const triggered: string[] = [];
+  const rechecks = new Rechecks({
+    queued: async () => [{ workspace: 'app', ticket: 'H-1', force: false }], resolve: async () => ({ name: 'app', readCheckout: dir, workCheckout: dir }), store,
+    busy: () => false, trigger: (workspace, ticket, recheck) => triggered.push(`${workspace}/${ticket} ${recheck}`), now: Date.now, allowed: async () => allowed,
+  });
+  await rechecks.sweep();
+  assert.deepEqual([triggered, await rechecks.retryFollows(failed)], [[], false]);
+  allowed = true;
+  await rechecks.sweep();
+  assert.deepEqual([triggered, await rechecks.retryFollows(failed)], [['app/H-1 retry'], true]);
+  // A reader that throws counts as not allowed.
+  const throwing = new Rechecks({ queued: async () => [{ workspace: 'app', ticket: 'H-1', force: false }], resolve: async () => ({ name: 'app', readCheckout: dir, workCheckout: dir }), store, busy: () => false, trigger: () => triggered.push('x'), now: Date.now, allowed: async () => Promise.reject(new Error('boom')) });
+  await throwing.sweep();
+  assert.equal(await throwing.retryFollows(failed), false);
+  assert.equal(triggered.length, 1);
+});
+
+test('SF-412: the queue\'s plan check by the gate: off, a written unchecked Task is not_needed and a stored verdict stays (its blockers hold it); invalid, an unchecked one is failed and a stored verdict stays; on, as before', async () => {
+  const { checks, dir, release } = await realChecks('gate-plan');
+  release();
+  await writeFile(join(dir, '.software-factory', 'P-1.md'), text('P-1'));
+  await writeFile(join(dir, '.software-factory', 'P-2.md'), text('P-2'));
+  await writeFile(join(dir, '.software-factory', 'P-3.md'), text('P-3'));
+  await checks.store.write(checkRecord('app', 'P-2', text('P-2'), 'not_ready'));
+  await checks.store.write(checkRecord('app', 'P-3', text('P-3'), 'ready'));
+  const plan = (ticket: string, kind: CheckGate['kind']) => planCheck(checks, undefined, 'app', ticket, async () => gateOf(kind));
+  assert.deepEqual([await plan('P-1', 'on'), await plan('P-1', 'off'), await plan('P-1', 'invalid')], [
+    { state: 'none', blockers: 0, majors: 0 }, { state: 'not_needed', blockers: 0, majors: 0 }, { state: 'failed', blockers: 0, majors: 0 },
+  ]);
+  for (const kind of ['on', 'off', 'invalid'] as const) {
+    assert.deepEqual(await plan('P-2', kind), { state: 'not_ready', blockers: 1, majors: 1 }, kind);
+    assert.deepEqual(await plan('P-3', kind), { state: 'ready', blockers: 0, majors: 0 }, kind);
+  }
+  // No Task file: none, whatever the gate says of a written one.
+  assert.equal((await plan('P-9', 'off')).state, 'none');
+});
+
+test('SF-412: a ticket joins the queue by itself by the gate read again under its lock: off, a Task that needs a check joins without one and starts; invalid, none joins; on, it needs its check; a gate turned on while the caller waited for the lock keeps it out; auto_queue off stays out', async () => {
+  const rig = await revisionRig('gate-admit', undefined);
+  await saveRegistry({ workspaces: { app: { read_checkout: rig.repo, auto_queue: true } } }, rig.env.config);
+  await takeSlot(rig);
+  await rig.put('Q-1');
+  const join = (ticket: string) => rig.queue.addByItself('app', ticket, undefined, rig.readGate);
+  rig.gate = 'on';
+  assert.deepEqual(await join('Q-1'), { queued: false, reason: 'task_changed' });
+  rig.gate = 'invalid';
+  assert.deepEqual(await join('Q-1'), { queued: false, reason: POLICY_INVALID });
+  // Without a gate the look is as before: the Task needs its check.
+  rig.gate = 'off';
+  assert.deepEqual(await rig.queue.addByItself('app', 'Q-1'), { queued: false, reason: 'task_changed' });
+  assert.deepEqual(await join('Q-1'), { queued: true, position: 1 });
+  assert.equal(await rig.row('Q-1'), null);
+  await rig.jobs.write(jobOf('app', 'BUSY-1', TERMINAL_STATES[0]!));
+  await rig.settle();
+  assert.deepEqual(rig.starts, ['app/Q-1']);
+  // The caller saw the checks off; the gate is on by the time it holds the ticket's lock.
+  await rig.put('Q-2');
+  let joined: Promise<unknown> | undefined;
+  await rig.queue.withTicket('app', 'Q-2', async () => {
+    joined = join('Q-2');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    rig.gate = 'on';
+  });
+  assert.deepEqual(await joined, { queued: false, reason: 'task_changed' });
+  rig.gate = 'off';
+  await saveRegistry({ workspaces: { app: { read_checkout: rig.repo } } }, rig.env.config);
+  assert.deepEqual(await join('Q-2'), { queued: false, reason: 'auto_queue_off' });
+});
+
+test('SF-412: TaskChecks reads the policy afresh at each launch: a manual check runs with the checks off; an automatic one is refused then (task_check_off); a policy that cannot be read refuses both with a safe diagnostic', async () => {
+  const { checks: _unused, dir } = await realChecks('gate-launch');
+  let policy: TaskCheckPolicy | Error = { enabled: false, executor: undefined, claude: {}, codex: {} };
+  const reads: string[] = [];
+  const checks = new TaskChecks({
+    resolve: async () => ({ name: 'app', readCheckout: dir, workCheckout: dir }), claudePath: undefined, sandbox: undefined, model: undefined, maxTurns: 1, rulesMaxBytes: 49152,
+    stateDir: join(dir, 'state'), configDir: join(dir, 'config'), worktreeRoot: join(dir, 'worktrees'),
+    policy: async (workspace) => {
+      reads.push(workspace);
+      if (policy instanceof Error) {
+        throw policy;
+      }
+      return policy;
+    },
+  });
+  // base -nope: the check fails before any session.
+  await writeFile(join(dir, '.software-factory', 'L-1.md'), text('L-1').replace('base: main', 'base: -nope'));
+  const waitEnd = async (): Promise<void> => {
+    const deadline = Date.now() + 10_000;
+    while (checks.isRunning('app', 'L-1')) {
+      assert.ok(Date.now() < deadline, 'the check did not end');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  };
+  assert.equal((await checks.start('app', 'L-1')).started, true);
+  await waitEnd();
+  await assert.rejects(checks.startAuto('app', 'L-1', new AbortController().signal), (error: FactoryError) => error.code === 'task_check_off');
+  policy = { enabled: true, executor: undefined, claude: {}, codex: {} };
+  const auto = await checks.startAuto('app', 'L-1', new AbortController().signal);
+  await auto.ended;
+  const secret = 'SECRETVALUE-in-the-overlay';
+  policy = new Error(`could not parse ${secret}`);
+  for (const launch of [() => checks.start('app', 'L-1'), () => checks.startAuto('app', 'L-1', new AbortController().signal)]) {
+    await assert.rejects(launch(), (error: FactoryError) => error.code === POLICY_INVALID && error.message === 'The plan check settings of app cannot be read; see sf workflow validate app.' && !error.message.includes(secret));
+  }
+  assert.equal(checks.isRunning('app', 'L-1'), false);
+  assert.deepEqual(reads, ['app', 'app', 'app', 'app', 'app']);
+});
+
+test('sf serve (SF-412): write_task in a workspace with its plan checks off answers not_needed with the reason and joins the queue by itself (auto_queue); an unreadable policy answers off with its reason, the file written; a manual Check runs anyway; sf check-task refuses an unreadable policy', { timeout: 60_000 }, async () => {
+  const { env, repo } = await autoEnv('gate-serve');
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, auto_queue: true } } }, env.config);
+  await mkdir(join(env.config, 'workflows'), { recursive: true });
+  await writeFile(join(env.config, 'workflows', 'app.yaml'), policyText(['enabled: false']));
+  await reviewScript(env, [{ output: OUTPUT }]);
+  const served = await serve(env);
+  const store = new QueueStore(env.state, 3);
+  try {
+    assert.equal((await runCli(env, ['queue', 'hold'])).code, 0);
+    const content = task('O-1', 'A large plan that would need a check');
+    const written = (await served.client.callTool({ name: 'write_task', arguments: { workspace: 'app', ticket: 'O-1', content } })).structuredContent as Record<string, unknown>;
+    assert.deepEqual([written.check, written.check_reason, written.sha256], ['not_needed', CHECKS_OFF_REASON, taskSha256(content)]);
+    const deadline = Date.now() + 20_000;
+    while (!(await store.read()).entries.some((entry) => entry.ticket === 'O-1')) {
+      assert.ok(Date.now() < deadline, 'O-1 did not join the queue');
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    // No automatic session ran, after the delay and the watcher's event.
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    await assert.rejects(reviewLog(env));
+    const taskCheck = (await served.client.callTool({ name: 'task_check', arguments: { workspace: 'app', ticket: 'O-1' } })).structuredContent as Record<string, unknown>;
+    assert.deepEqual([taskCheck.verdict, taskCheck.executor, taskCheck.pending], ['none', null, false]);
+    // A manual Check runs with the checks off.
+    const reply = await act(served.dashboard!, 'api/tickets/app/O-1/check', {});
+    assert.equal(reply.status, 200, reply.body);
+    // An unreadable policy: the write stands, the answer says why there is no check.
+    await writeFile(join(env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\nplanning: [\n');
+    const second = task('O-2', 'Another');
+    const refused = (await served.client.callTool({ name: 'write_task', arguments: { workspace: 'app', ticket: 'O-2', content: second } })).structuredContent as Record<string, unknown>;
+    assert.equal(refused.check, 'off');
+    assert.match(String(refused.check_reason), /^The plan check settings of app cannot be read: workflows\/app\.yaml:\d+:\d+: \(root\): Invalid YAML/);
+    assert.equal(await readFile(join(repo, '.software-factory', 'O-2.md'), 'utf8'), second);
+    const dashboardRefused = await act(served.dashboard!, 'api/tickets/app/O-2/check', {});
+    assert.deepEqual([dashboardRefused.status >= 400, JSON.parse(dashboardRefused.body).error.code], [true, POLICY_INVALID]);
+  } finally {
+    await stop(served);
+  }
+  const cli = await runCli(env, ['check-task', 'app', 'O-2']);
+  assert.notEqual(cli.code, 0);
+  assert.match(cli.stderr, /The plan check settings of app cannot be read: workflows\/app\.yaml/);
+});
+
+test('plan revision (SF-412): with the checks off nothing is dispatched, forced or asked; the plan holds by its own verdict, and the force_majors bypass bound to the final check is not honoured until they are on again', async () => {
+  const rig = await revisionRig('gate-rev-dispatch', { rounds: 1, force_majors: true });
+  await takeSlot(rig);
+  await rig.put('D-1');
+  await rig.queue.add('app', 'D-1');
+  rig.gate = 'off';
+  await rig.check('D-1', ['blocker']);
+  await rig.settle();
+  assert.deepEqual([rig.revises.length, rig.asked.length, await rig.revisions.managed('app', 'D-1')], [0, 0, false]);
+  assert.equal(await rig.row('D-1'), 'plan not ready: 1 blocker, 0 major');
+  // On: one round; its re-check ends with majors only; forced, bound to that final check.
+  rig.gate = 'on';
+  await rig.settle();
+  assert.equal(rig.revises.length, 1);
+  rig.clock.advance(1_000);
+  await rig.auto.idle();
+  rig.clock.advance(5);
+  await rig.check('D-1', ['major']);
+  await rig.settle();
+  assert.equal((await rig.entry('D-1'))?.revision?.forced?.majors, 1);
+  assert.match(String(await rig.row('D-1')), /^forced after 1 revision/);
+  // Off again: the bypass is not honoured, the plan holds as not ready, nothing starts.
+  rig.gate = 'off';
+  await rig.jobs.write(jobOf('app', 'BUSY-1', TERMINAL_STATES[0]!));
+  await rig.settle();
+  assert.equal(await rig.row('D-1'), 'plan not ready: 0 blocker, 1 major');
+  assert.deepEqual(rig.starts, []);
+  // A manual Force starts it (the user's own bypass).
+  await rig.queue.force('app', 'D-1');
+  await rig.settle();
+  assert.deepEqual(rig.starts, ['app/D-1']);
+});
+
+test('plan revision (SF-412): checks turned off after the intent is saved drop the write before the Task file: the cleared intent saved before the staged text goes, nothing written or counted', async () => {
+  let offOnSave = false;
+  const rig = await revisionRig('gate-rev-staged', { rounds: 2 }, {
+    queue: (self) => ({
+      reviseEntry: (workspace, ticket, work) => self.queue.reviseEntry(workspace, ticket, (entry, save) => work(entry, async () => {
+        await save();
+        if (offOnSave && entry?.revision?.apply != null) {
+          self.gate = 'off';
+        }
+      })),
+      withTicket: (workspace, ticket, work) => self.queue.withTicket(workspace, ticket, work),
+      revisionWaits: (ref) => self.queue.revisionWaits(ref),
+      dependencyLookup: self.queue.dependencyLookup,
+    }),
+  });
+  await takeSlot(rig);
+  const text = await rig.put('K-1');
+  await rig.queue.add('app', 'K-1');
+  await rig.check('K-1', ['blocker']);
+  const files = rig.revisions.files;
+  const unstage = files.unstage;
+  let atUnstage: { apply: unknown; staged: boolean } | undefined;
+  files.unstage = async (ref) => {
+    atUnstage ??= { apply: (await rig.entry('K-1'))?.revision?.apply ?? null, staged: (await files.staged(ref)) !== undefined };
+    await unstage(ref);
+  };
+  offOnSave = true;
+  await rig.revisions.wake();
+  await rig.revisions.idle();
+  await rig.queue.idle();
+  assert.equal(rig.revises.length, 1);
+  assert.deepEqual(atUnstage, { apply: null, staged: true });
+  const workspace = await resolveWorkspace('app', rig.env.config);
+  assert.equal(await readTask(workspace, 'K-1'), text);
+  assert.equal((await rig.history.read('app', 'K-1')).length, 0);
+  const state = (await rig.entry('K-1'))?.revision ?? null;
+  assert.deepEqual([state?.rounds ?? 0, state?.apply ?? null], [0, null]);
+  assert.equal(await files.boundary({ workspace: 'app', ticket: 'K-1' }), undefined);
+});
+
+test('plan revision (SF-412): a write\'s intent after a restart with the checks off or unreadable: finished once when the Task file holds the proposed text, an unchanged round too; on the input text cleared (saved first), never replayed or counted; the boundary holds the plan as checking until the checks are on again, then its re-check is asked for', async () => {
+  for (const kind of ['off', 'invalid'] as const) {
+    const rig = await revisionRig(`gate-rev-recover-${kind}`, { rounds: 2 });
+    await takeSlot(rig);
+    const workspace = await resolveWorkspace('app', rig.env.config);
+    const ref = { workspace: 'app', ticket: 'V-1' };
+    const input = await rig.put('V-1');
+    const proposed = planText('V-1', 'Change the README, line 1.');
+    const source = await rig.check('V-1', ['blocker']);
+    const at = rig.now();
+    const meta = { intent_sha256: taskSha256(input), new_sha256: taskSha256(proposed), attempt: 'x', check_sha256: source.sha256, check_started_at: source.started_at };
+    const queueWith = async (revision: RevisionState | null): Promise<void> => {
+      const queue = await rig.store.read();
+      await rig.store.write({ ...queue, entries: [{ workspace: 'app', ticket: 'V-1', queued_at: at, revision }] });
+    };
+    const intent = (from: string, to: string, rounds = 0): RevisionState => ({
+      text_sha256: taskSha256(from), rounds, failures: 0, retry_at: null, recheck_after: [], question_id: null, forced: null, apply: { intent_sha256: taskSha256(from), new_sha256: taskSha256(to), at },
+    });
+    rig.gate = kind;
+    // 1. The input on disk: cleared, saved before the staged text goes; not replayed, not counted.
+    await queueWith(intent(input, proposed));
+    await rig.revisions.files.stage(ref, proposed, meta);
+    rig.restart();
+    // What queue.json holds when the staged text goes: the intent already cleared.
+    const files = rig.revisions.files;
+    const unstage = files.unstage.bind(files);
+    const seen: unknown[] = [];
+    files.unstage = async (at2) => {
+      seen.push((await rig.entry('V-1'))?.revision?.apply ?? null);
+      await unstage(at2);
+    };
+    await rig.settle();
+    assert.equal(seen[0], null, kind);
+    assert.equal(await readTask(workspace, 'V-1'), input, kind);
+    assert.deepEqual(await rig.entry('V-1').then((entry) => [entry?.revision?.rounds, entry?.revision?.apply]), [0, null], kind);
+    assert.equal(await rig.revisions.files.staged(ref), undefined);
+    assert.deepEqual([rig.revises.length, (await rig.history.read('app', 'V-1')).length], [0, 0]);
+    // 2. The proposed text on disk (written before the stop): finished once, the boundary written.
+    await writeTask(workspace, 'V-1', proposed, rig.jobs, { record: (sha256) => rig.history.append('app', 'V-1', { kind: 'revised', by: 'factory', sha256 }) });
+    await queueWith(intent(input, proposed));
+    await rig.revisions.files.stage(ref, proposed, meta);
+    rig.restart();
+    await rig.settle();
+    await rig.settle();
+    assert.deepEqual(await rig.entry('V-1').then((entry) => [entry?.revision?.rounds, entry?.revision?.text_sha256, entry?.revision?.apply]), [1, taskSha256(proposed), null], kind);
+    assert.equal((await rig.history.read('app', 'V-1')).length, 1);
+    assert.equal((await rig.revisions.files.boundary(ref))?.text_sha256, taskSha256(proposed));
+    // The awaited boundary holds it with the checks off (checking); with an unreadable policy the plan is unchecked: failed. No re-check runs.
+    assert.equal(await rig.row('V-1'), kind === 'off' ? 'plan being checked' : 'plan check failed');
+    rig.clock.advance(5_000);
+    await rig.auto.idle();
+    assert.deepEqual(rig.runner.fulls, []);
+    // 3. An unchanged round's intent: finished once, no write, no History event.
+    await queueWith(intent(proposed, proposed, 1));
+    await rig.revisions.files.stage(ref, proposed, { ...meta, intent_sha256: taskSha256(proposed), new_sha256: taskSha256(proposed) });
+    rig.restart();
+    await rig.settle();
+    await rig.settle();
+    assert.deepEqual(await rig.entry('V-1').then((entry) => [entry?.revision?.rounds, entry?.revision?.apply]), [2, null], kind);
+    assert.equal((await rig.history.read('app', 'V-1')).length, 1);
+    // On again: the boundary's full re-check is asked for by a later pass.
+    rig.gate = 'on';
+    rig.clock.advance(REVISION_WATCH_MS);
+    await rig.settle();
+    rig.clock.advance(1_000);
+    await rig.auto.idle();
+    assert.deepEqual(rig.runner.fulls, [true], kind);
+  }
+});
+
+test('plan revision (SF-412): with SF_TASK_CHECK_AUTO off and the workspace\'s policy on, the revision\'s holds still apply: a write being reconciled, watched landings and an awaited boundary keep a check-free Task from starting until a manual check answers the boundary', async () => {
+  const rig = await revisionRig('gate-rev-machine-off', { rounds: 2 }, { enabled: false });
+  const workspace = await resolveWorkspace('app', rig.env.config);
+  const ref = { workspace: 'app', ticket: 'M-1' };
+  const input = await rig.put('M-1');
+  const source = await rig.check('M-1', ['blocker']);
+  // The revised text needs no check (check: skip): without the holds it would start at once.
+  const proposed = planText('M-1', 'Change the README, line 1.', 'check: skip\n');
+  const at = rig.now();
+  const intent: RevisionState = {
+    text_sha256: taskSha256(input), rounds: 0, failures: 0, retry_at: null, recheck_after: [], question_id: null, forced: null, apply: { intent_sha256: taskSha256(input), new_sha256: taskSha256(proposed), at },
+  };
+  // A write's intent with the proposed text already on disk: held while it is reconciled.
+  await writeTask(workspace, 'M-1', proposed, rig.jobs, { record: (sha256) => rig.history.append('app', 'M-1', { kind: 'revised', by: 'factory', sha256 }) });
+  await rig.store.write({ ...(await rig.store.read()), entries: [{ workspace: 'app', ticket: 'M-1', queued_at: at, revision: intent }] });
+  await rig.revisions.files.stage(ref, proposed, { intent_sha256: taskSha256(input), new_sha256: taskSha256(proposed), attempt: 'x', check_sha256: source.sha256, check_started_at: source.started_at });
+  assert.equal(await rig.row('M-1'), 'plan being checked');
+  // Reconciled once after a restart: the boundary it writes holds the plan as checking; nothing starts.
+  rig.restart();
+  await rig.settle();
+  assert.deepEqual(await rig.entry('M-1').then((entry) => [entry?.revision?.rounds, entry?.revision?.apply]), [1, null]);
+  assert.equal((await rig.revisions.files.boundary(ref))?.text_sha256, taskSha256(proposed));
+  assert.equal(await rig.row('M-1'), 'plan being checked');
+  assert.deepEqual([rig.starts, rig.revises.length, rig.runner.fulls], [[], 0, []]);
+  // Watched landings of the current text hold it too, with no boundary.
+  const other = { workspace: 'app', ticket: 'L-1' };
+  await rig.put('L-1', 'Change the README.', 'check: skip\n');
+  const watched: RevisionState = { ...intent, text_sha256: taskSha256(await readTask(workspace, 'L-1')), rounds: 1, recheck_after: [{ workspace: 'app', ticket: 'DEP-1' }], apply: null };
+  const queue = await rig.store.read();
+  await rig.store.write({ ...queue, entries: [...queue.entries, { workspace: 'app', ticket: 'L-1', queued_at: rig.now(), revision: watched }] });
+  assert.equal(await rig.row(other.ticket), 'plan being checked');
+  // A manual check after the boundary answers it: M-1 starts.
+  rig.clock.advance(5);
+  await rig.check('M-1', ['nit']);
+  await rig.settle();
+  assert.deepEqual(rig.starts, ['app/M-1']);
 });

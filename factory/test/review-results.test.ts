@@ -14,9 +14,12 @@ import { test } from 'node:test';
 import { JobStore } from '../src/jobs.js';
 import { lastReviewComments, MAX_COMMENT_CHARS, MAX_COMMENTS } from '../src/last-review.js';
 import { Redactor } from '../src/redact.js';
-import { jobReviewResults, recordCheckResult, recordResult, resultGapLine, resultPath, writeResult } from '../src/review-result-store.js';
+import { createHash } from 'node:crypto';
+import { PNG_SIGNATURE } from '../src/e2e-artifacts.js';
+import { saveDashboardScreenshots } from '../src/result-evidence.js';
+import { canonicalResultPath, jobCommandResult, jobReviewResults, readBoundResult, readCommandAttempt, recordCheckResult, recordResult, resultGapLine, resultPath, writeResult } from '../src/review-result-store.js';
 import {
-  ATTEMPT_ID, attemptId, commandResult, lastReviewResult, location, metricsOf, parseResult, type ResultMetrics, type ReviewResult, safePath, safeText, simplifyResult, taskCheckResult, verdictResult,
+  ATTEMPT_ID, attemptId, commandResult, dashboardScreenshotsResult, lastReviewResult, location, metricsOf, parseResult, type ResultMetrics, type ReviewResult, safePath, safeText, simplifyResult, taskCheckResult, verdictResult,
 } from '../src/review-results.js';
 import { type CheckFinding, type CheckRecord, recordVerdict } from '../src/task-check.js';
 
@@ -471,6 +474,71 @@ test('a job\'s results for its page: every iteration\'s and the ticket\'s Task c
     assert.deepEqual([checked.metrics.model, checked.metrics.model_version, checked.metrics.effort, checked.metrics.cost_usd, checked.metrics.role], ['opus', 'claude-x-20260101', 'high', 0.42, 'primary']);
     // A job before its first iteration, or of a ticket with no folder: none, no throw.
     assert.deepEqual(await jobReviewResults(jobs, { workspace: 'app', ticket: 'T-9', iteration: 0 }), []);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// A dashboard capture's result of iteration 2 with its screenshots' entries.
+const SHOTS_ATTEMPT = '20261213T101500123Z-0a1b2c3d';
+const shot = (n: number, note: string, extra: Record<string, unknown> = {}): Record<string, unknown> => ({
+  kind: 'screenshot', path: `evidence/dashboard_screenshots/${SHOTS_ATTEMPT}/dashboard-${n}.png`, note, producer: 'dashboard_screenshots', created_at: START, ...extra,
+});
+const shotsResult = (evidence: unknown[], extra: Record<string, unknown> = {}): unknown => ({ ...dashboardScreenshotsResult(2, [], { startedAt: START, endedAt: END }, SHOTS_ATTEMPT), evidence, ...extra });
+
+test('a dashboard capture\'s result reads back with its screenshots only: each named dashboard-<N>.png, made by the capture, a page and a theme as its note, each note and file once; anything else is unsupported, and the tests\' and e2e command proof stays theirs', () => {
+  const kept = parseResult(shotsResult([shot(1, '#board [light]'), shot(2, '#board [dark]'), shot(3, '#fixture/SF-1/mr [dark]')]));
+  assert.deepEqual(kept?.evidence.map((entry) => entry.note), ['#board [light]', '#board [dark]', '#fixture/SF-1/mr [dark]']);
+  assert.deepEqual([kept?.step, kept?.status, kept?.findings, kept?.metrics.seconds], ['dashboard_screenshots', 'pass', [], 90.5]);
+  const refused: Array<[string, unknown[]]> = [
+    ['an e2e screenshot\'s name', [shot(1, '#board [light]', { path: `evidence/dashboard_screenshots/${SHOTS_ATTEMPT}/failed-1.png` })]],
+    ['a log', [shot(1, '#board [light]', { kind: 'log', path: `evidence/dashboard_screenshots/${SHOTS_ATTEMPT}/output.log` })]],
+    ['a summary', [shot(1, '#board [light]', { kind: 'summary', path: `evidence/dashboard_screenshots/${SHOTS_ATTEMPT}/summary.txt` })]],
+    ['position zero', [shot(0, '#board [light]')]],
+    ['another folder', [shot(1, '#board [light]', { path: `evidence/e2e/${SHOTS_ATTEMPT}/dashboard-1.png` })]],
+    ['another producer', [shot(1, '#board [light]', { producer: 'e2e' })]],
+    ['no hash', [shot(1, 'board [light]')]],
+    ['another theme', [shot(1, '#board [sepia]')]],
+    ['a space in the page', [shot(1, '#board x [light]')]],
+    ['two lines', [shot(1, '#board [light]\n#goals [dark]')]],
+    ['a note twice', [shot(1, '#board [light]'), shot(2, '#board [light]')]],
+    ['a file twice', [shot(1, '#board [light]'), shot(1, '#board [dark]')]],
+  ];
+  for (const [what, evidence] of refused) {
+    assert.equal(parseResult(shotsResult(evidence)), undefined, what);
+  }
+  // A command proof is the tests' and the e2e step's only: on a capture it is left out, not kept.
+  const proof = { command_sha256: 'a'.repeat(64), started_at: START, ended_at: END, outcome: 'passed' };
+  assert.equal(parseResult(shotsResult([shot(1, '#board [light]')], { command_proof: proof }))?.command_proof, undefined);
+  const tests = commandResult('tests', 2, { status: 'pass', reason: null, classicReason: null, reusedFrom: null }, { evidence: [], omissions: [] }, { startedAt: START, endedAt: END }, scrub, ATTEMPT, proof as never);
+  assert.deepEqual(parseResult(JSON.parse(JSON.stringify(tests)))?.command_proof, proof);
+});
+
+test('a dashboard capture\'s result is found by the job\'s page (jobReviewResults), by its attempt (readCommandAttempt, jobCommandResult) and at its canonical path; another iteration\'s stem or a later iteration\'s is not', async () => {
+  const dir = await stateDir();
+  try {
+    const jobs = new JobStore(dir);
+    const job = { workspace: 'software-factory', ticket: 'SF-9', iteration: 2 };
+    const jobDir = jobs.dir(job.workspace, job.ticket);
+    const labels = ['#board [light]', '#board [dark]'];
+    const png = Buffer.concat([PNG_SIGNATURE, Buffer.from('fixture')]);
+    const saved = await saveDashboardScreenshots(jobDir, 2, '2026-12-13T10:15:00.123Z', labels, labels.map((label) => ({ label, png })));
+    assert.equal(canonicalResultPath('dashboard_screenshots', 2, saved.attempt), `dashboard-screenshots-2.result-${saved.attempt}.json`);
+    assert.equal((await readdir(jobDir)).includes(`dashboard-screenshots-2.result-${saved.attempt}.json`), true);
+    assert.deepEqual((await jobReviewResults(jobs, job)).map((result) => [result.step, result.attempt]), [['dashboard_screenshots', saved.attempt]]);
+    assert.deepEqual(await readCommandAttempt(jobs, job, 'dashboard_screenshots', 2, saved.attempt), saved);
+    assert.deepEqual(await jobCommandResult(jobs, job, saved.attempt, saved.evidence[1]!.path), saved);
+    assert.equal(await jobCommandResult(jobs, job, saved.attempt, `evidence/dashboard_screenshots/${saved.attempt}/dashboard-3.png`), undefined);
+    // Not as another step, iteration or attempt; not past the job's iteration.
+    assert.equal(await readCommandAttempt(jobs, job, 'e2e', 2, saved.attempt), undefined);
+    assert.equal(await readCommandAttempt(jobs, job, 'dashboard_screenshots', 1, saved.attempt), undefined);
+    assert.equal(await readCommandAttempt(jobs, { ...job, iteration: 1 }, 'dashboard_screenshots', 2, saved.attempt), undefined);
+    assert.deepEqual(await jobReviewResults(jobs, { ...job, iteration: 1 }), []);
+    // The bound read: its canonical path and its bytes' SHA-256.
+    const bytes = await readFile(join(jobDir, `dashboard-screenshots-2.result-${saved.attempt}.json`));
+    const ref = { attempt: saved.attempt, path: `dashboard-screenshots-2.result-${saved.attempt}.json`, step: 'dashboard_screenshots' as const, iteration: 2, sha256: createHash('sha256').update(bytes).digest('hex') };
+    assert.deepEqual(await readBoundResult(jobDir, ref), saved);
+    assert.equal(await readBoundResult(jobDir, { ...ref, path: `e2e-2.result-${saved.attempt}.json` }), undefined);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

@@ -214,7 +214,7 @@ export class Execution implements RunnerWork {
     const adapters = {
       resend,
       goOn: (job: Job, ledger: LedgerEntry[]) => turns.goOn(job, ledger),
-      replayPreparation: (job: Job) => mr.replayPreparation(job),
+      replayPreparation: (job: Job, captureSince?: string) => mr.replayPreparation(job, captureSince),
       // A turn's decision applied, its publication cut off: the job to awaiting_review and its review round.
       republishTurn: async (job: Job) => reviews.startReview(await core.transition(job, 'awaiting_review', 'publish')),
       // A check's Fix decision applied, its turn never sent: the classic Tests or E2E Fix of the failed run.

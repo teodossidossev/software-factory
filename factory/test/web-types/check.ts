@@ -207,6 +207,7 @@ export interface Checks {
   JobDetail: Copy<JobDetail, ServerDetail>;
   LastReviewView: Copy<LastReviewView, NonNullable<ServerDetail['last_review']>>;
   LastReviewComment: Copy<LastReviewComment, NonNullable<ServerDetail['last_review']>['comments'][number]>;
+  ReviewResultStep: Same<ReviewResultStep, NonNullable<ServerDetail['review_results']>[number]['step']>;
   MergeRequestStatus: Copy<MergeRequestStatus, NonNullable<Awaited<ReturnType<ServerActions['mergeRequestStatus']>>['status']>>;
   CheckOutput: Copy<CheckOutput, NonNullable<NonNullable<ServerCheckView['check']>['output']>>;
   CheckView: Copy<CheckView, ServerCheckView>;
@@ -313,6 +314,8 @@ export interface Checks {
   WorkflowViewPlanningStage: Copy<WorkflowViewPlanningStage, NonNullable<ServerWorkflowOk['planning']>['stages'][number]>;
   WorkflowViewCheckPolicy: Copy<WorkflowViewCheckPolicy, NonNullable<NonNullable<ServerWorkflowOk['planning']>['stages'][number]['policy']>>;
   WorkflowViewPolicyValue: Copy<WorkflowViewPolicyValue, NonNullable<NonNullable<ServerWorkflowOk['planning']>['stages'][number]['policy']>['enabled']>;
+  WorkflowViewRevisionSource: Same<WorkflowViewRevisionSource, DashboardWorkflow.WorkflowViewRevisionSource>;
+  WorkflowViewRevisionPolicy: Copy<WorkflowViewRevisionPolicy, NonNullable<NonNullable<ServerWorkflowOk['planning']>['stages'][number]['revision_policy']>>;
   WorkflowViewDiagnostic: Copy<WorkflowViewDiagnostic, Extract<ServerWorkflowSelection, { state: 'invalid' }>['diagnostic']>;
   WorkflowViewSelection: Copy<WorkflowViewSelection, ServerWorkflowSelection>;
   WorkflowViewPayload: Copy<WorkflowViewPayload, ServerWorkflowView>;

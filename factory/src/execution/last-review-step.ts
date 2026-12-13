@@ -2,7 +2,8 @@
 // (src/last-review.ts) that starts as MR preparation starts and runs beside the test step and the
 // MR text turn, in a slot of its own (the test step aborts the job's running review). An MR
 // preparation that started none (an Accept over a stop, a Retry) starts it when its MR text turn
-// ends (holds). A failed session (an error, no output, the time limit) runs once more with the same
+// ends (holds); so does one of a dashboard change, whose run waits for the iteration's published
+// screenshots and reads them as its images. A failed session (an error, no output, the time limit) runs once more with the same
 // input; the end of the last one, under the lock, writes iterations/NNN/last-review.json and the
 // last_review event, and lets an MR preparation that waited for it go on (holds). A commit waits for
 // a successful run: where the workspace has a last_review_skill, an MR preparation whose iteration
@@ -14,7 +15,10 @@
 // runner (running) and stop() (stopAll) waiting.
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import type { VerifiedImage } from '../attachments.js';
+import { screenshotsReady } from '../dashboard-screenshots.js';
 import { FactoryError } from '../errors.js';
+import { dashboardEvidence } from '../review-results.js';
 import { type Job, type JobStore, now } from '../jobs.js';
 import { copySkill, LAST_REVIEW_TIMEOUT_MS, LAST_REVIEWER, lastReviewComments, type LastReviewOutput, lastReviewPrompt, type LastReviewRecord, runLastReview, skillMethod, type SkillCopy } from '../last-review.js';
 import { Redactor } from '../redact.js';
@@ -103,8 +107,8 @@ export class LastReviewStep {
   // stops, the job has no worktree, a run of this iteration is under way or ended (its
   // last-review.json), or the workspace (as the registry holds it now) names no last_review_skill.
   // A run of an earlier iteration is replaced. It runs outside the lock; its end applies under it
-  // (#ended). Only under the lock, in the runner.
-  async start(job: Job): Promise<void> {
+  // (#ended). afterText: called once the MR text turn ended (holds). Only under the lock, in the runner.
+  async start(job: Job, afterText = false): Promise<void> {
     const { runner, stop, settings } = this.#ports;
     runner.runnerJob();
     if (stop.isStopping() || job.worktree === null) {
@@ -125,6 +129,13 @@ export class LastReviewStep {
     if (workspace?.lastReviewSkill === undefined) {
       return;
     }
+    // A dashboard change waits for this preparation's screenshots (an older capture of the iteration may be
+    // replaced): the run starts only when the MR text turn ends (holds, afterText), which follows the capture,
+    // and only with a complete one. An iteration whose files cannot be read waits too.
+    const shots = await screenshotsReady(this.#store.jobs, job, workspace).catch((error: unknown) => (console.error(error), undefined));
+    if (shots === undefined || (shots.hashes.length > 0 && (!afterText || shots.capture === undefined))) {
+      return;
+    }
     // The run of an earlier iteration is replaced: cancelled, it leaves no classic trace.
     earlier?.controller.abort();
     const run: LastReviewRun = { iteration: job.iteration, controller: new AbortController() };
@@ -143,7 +154,7 @@ export class LastReviewStep {
   // the lock, in the runner.
   async holds(job: Job, resume: (job: Job) => Promise<void>, startRun: boolean): Promise<boolean> {
     if (startRun && job.quick_fix === undefined) {
-      await this.start(job);
+      await this.start(job, true);
     }
     const run = this.#runs.get(keyOf(job));
     if (run === undefined || run.iteration !== job.iteration) {
@@ -204,7 +215,8 @@ export class LastReviewStep {
 
   // One session: the skill's copy, the input (the factory's copy of the Task file, the iteration's
   // Patch, the copy's method), then the session (the review's settings, SF_REVIEW_MODEL, the job's
-  // path denials; no live messages, no images). Any error before the session ends is a failed one.
+  // path denials; no live messages; as images only the iteration's dashboard screenshots, #screenshots).
+  // Any error before the session ends is a failed one.
   // The output and a failure message are redacted; then the sandbox's leftovers go.
   async #session(job: Job, run: LastReviewRun, source: string, checkout: string, redactor: Redactor): Promise<{ skill: SkillCopy | null; outcome: LastReviewOutcome }> {
     const { settings, sessions } = this.#ports;
@@ -223,8 +235,9 @@ export class LastReviewStep {
       const method = await skillMethod(this.#store.jobs.lastReviewSkillDir(workspace, ticket));
       // A workflow step's own effort (workflow-dispatch-steps.ts), else SF_REVIEW_EFFORT.
       const effort = (await settings.steps?.override(job, 'last_review'))?.effort ?? config.reviewEffort;
+      const images = await this.#screenshots(job);
       outcome = await runLastReview(lastReviewPrompt({ ticket, iteration, task, patch, patchTruncated: meta.patch_truncated, method }), {
-        cwd: worktree, claudePath: config.claudePath, sandbox: config.sandbox, model: config.reviewModel, effort, maxTurns: config.reviewMaxTurns, signal: run.controller.signal,
+        cwd: worktree, claudePath: config.claudePath, sandbox: config.sandbox, model: config.reviewModel, effort, maxTurns: config.reviewMaxTurns, signal: run.controller.signal, images,
         pathDenials: (sessionTmp) => pathDenials({ session: 'job', workspace, checkout, worktree, stateDir: config.stateDir, worktreeRoot: config.worktreeRoot, sessionTmp }),
       });
     } catch (error) {
@@ -236,6 +249,18 @@ export class LastReviewStep {
     outcome = outcome.ok ? { ...outcome, output: redactor.output(outcome.output) } : { ...outcome, message: redactor.failure(outcome.message) };
     await sessions.afterSession(job).catch((error: unknown) => console.error(error));
     return { skill, outcome };
+  }
+
+  // The iteration's dashboard screenshots as the session's images, verified (verifiedScreenshots),
+  // each with its page and theme as its alt text; none for an iteration without a dashboard change.
+  // Throws when a dashboard change has no complete capture: the session fails, it never runs blind.
+  async #screenshots(job: Job): Promise<VerifiedImage[]> {
+    const registry = await this.#ports.settings.resolve(job.workspace).catch(() => undefined);
+    const shots = await screenshotsReady(this.#store.jobs, job, { name: job.workspace, product: registry?.product });
+    if (shots.hashes.length > 0 && shots.capture === undefined) {
+      throw new Error(`the dashboard screenshots of iteration ${job.iteration} are missing`);
+    }
+    return (shots.capture?.shots ?? []).map((shot, index) => ({ name: dashboardEvidence(index + 1), alt: shot.label, type: 'image/png', data: shot.png }));
   }
 
   // The unified result of one session of a run that is not the end of a counting run (#ended): a

@@ -23,6 +23,7 @@ lock check and the process checks read `/proc`). Other systems are not tested.
 | **tunnel-client** | v0.0.18 (OpenAI's Secure MCP Tunnel) | planning with ChatGPT only | `tunnel-client --version`; see the [connection runbook](../runbooks/chatgpt-connection.md) |
 | **notify-send**, **xdg-open** | optional (`libnotify`, `xdg-utils`) | desktop notifications; opening the dashboard | `command -v notify-send xdg-open` |
 | **Playwright's Chromium** | the Playwright pinned in `factory/package.json` | only the dashboard's browser tests (`npm run browsers` once) | |
+| **Chrome or Chromium** | a current Google Chrome or Chromium; `SF_DASHBOARD_CHROME` names its absolute path, else the first of `/usr/bin/google-chrome`, `/usr/bin/google-chrome-stable`, `/usr/bin/chromium` | the factory's own workspace: the screenshots a dashboard change (`factory/web/`, `factory/static/`) carries before it is ready (else `dashboard_screenshots_missing`) | `"${SF_DASHBOARD_CHROME:-/usr/bin/google-chrome}" --version` |
 
 ### The agents' skills
 

@@ -180,6 +180,47 @@ test('the plan check\'s policy (SF-412): GET, Preview and Save answer the same p
   assert.deepEqual(refused, { valid: false, diagnostic: { code: 'overlay_invalid', message: 'Expected "claude" or "codex" or "both".', line: 5, column: 5 } });
 });
 
+test('the plan revision\'s cap: an explicit enablement without rounds and no plan_revision in workspaces.json is overlay_invalid at plan_revision for Preview, refused by Save with nothing written, and invalid on GET; with the registry\'s cap GET, Preview and Save answer the same policy and sources, the loop off with its rounds when disabled', async () => {
+  const { root, service, repo } = await settings('ov-revision');
+  const draft = `${STARTER}planning:\n  plan_revision:\n    enabled: true\n`;
+  const message = 'Set planning.plan_revision.rounds here or plan_revision.rounds in workspaces.json.';
+  // The omitted rounds are cited where their parent, plan_revision, stands: line 4, column 3.
+  assert.deepEqual(await previewWorkflowOverlay('app', draft, service), { valid: false, diagnostic: { code: 'overlay_invalid', message, line: 4, column: 3 } });
+  await assert.rejects(saveWorkflowOverlay('app', draft, null, service), refusal('overlay_invalid', message));
+  assert.deepEqual(await readdir(join(root, 'workflows')), []);
+  // Another workspace's cap does not count; the same text written by hand reads as invalid on the page.
+  await saveRegistry({ workspaces: { app: { read_checkout: repo }, web: { read_checkout: repo, plan_revision: { rounds: 2 } } } }, root);
+  assert.equal((await previewWorkflowOverlay('app', draft, service)).valid, false);
+  await writeFile(overlay(root), draft);
+  const invalid = await readWorkflowView('app', root, false, CONFIG);
+  assert.deepEqual(invalid?.selection?.state === 'invalid' ? [invalid.selection.diagnostic.file, invalid.selection.diagnostic.line, invalid.selection.diagnostic.column] : null, ['workflows/app.yaml', 4, 3]);
+  await rm(overlay(root));
+  // With the registry's cap: the same projection from all three, each value with its source.
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, plan_revision: { rounds: 3, force_majors: true } }, web: { read_checkout: repo } } }, root);
+  const config = { ...CONFIG, codexModel: 'gate-model' };
+  const withSettings = { config, configRoot: root };
+  const preview = await previewWorkflowOverlay('app', draft, withSettings);
+  const saved = await saveWorkflowOverlay('app', draft, null, withSettings);
+  const view = await readWorkflowView('app', root, false, config);
+  assert.equal(preview.valid, true);
+  assert.deepEqual(preview.valid && preview.projection, view?.selection);
+  assert.deepEqual(saved.projection, view?.selection);
+  const stage = view?.selection?.state === 'ok' ? view.selection.planning!.stages.find((item) => item.id === 'plan_revision')! : undefined;
+  assert.deepEqual(stage?.revision_policy, {
+    enabled: { value: true, source: 'overlay' }, executor: { value: 'codex', source: 'default' }, rounds: { value: 3, source: 'workspaces.json' },
+    model: { value: 'gate-model', source: 'SF_CODEX_MODEL' }, effort: { value: null, source: 'default' }, force_majors: { value: true, source: 'workspaces.json' },
+  });
+  assert.deepEqual(stage?.loop, { to: 'task_check', cap: 'plan_revision.rounds', rounds: 3, enabled: true });
+  assert.match(view?.selection?.state === 'ok' ? view.selection.yaml : '', /\nplanning:\n {2}plan_revision:\n {4}enabled: true\n/);
+  // The overlay's rounds win; a disablement keeps them, its loop off; a model shaped like a path is not shown.
+  const disabled = await previewWorkflowOverlay('app', `${STARTER}planning:\n  plan_revision: {enabled: false, rounds: 2, model: a/b/c, effort: high}\n`, withSettings);
+  const off = disabled.valid ? disabled.projection.planning!.stages.find((item) => item.id === 'plan_revision')! : undefined;
+  assert.deepEqual([off?.revision_policy?.enabled, off?.revision_policy?.rounds, off?.revision_policy?.model, off?.revision_policy?.effort, off?.loop?.rounds, off?.loop?.enabled], [
+    { value: false, source: 'overlay' }, { value: 2, source: 'overlay' }, { value: NOT_SHOWN, source: 'overlay' }, { value: 'high', source: 'overlay' }, 2, false,
+  ]);
+  assert.ok(!JSON.stringify(disabled).includes('a/b/c'));
+});
+
 test('Save: refused drafts are overlay_invalid with the message only and keep the file; the exact bytes are written at 0600 in a folder made at 0700; the templates never change', async () => {
   const { root, service } = await settings('ov-save');
   const templates = await Promise.all((await readdir(TEMPLATES)).map(async (name) => [name, await readFile(new URL(name, TEMPLATES))] as const));

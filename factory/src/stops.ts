@@ -79,7 +79,9 @@ export const STOPS = {
   mr_serve_restarted: row('error', [RETRY, GO_ON, ABORT], { aliases: ['mr_interrupted'] }),
   // last_review_failed: the last review failed twice before the commit; its Retry runs it again. An
   // alias, not a row: it shows mr_failed's words of the page's STOPS (web/stop-words.ts).
-  mr_failed: row('error', [RETRY, GO_ON, ABORT], { aliases: ['mr_commit_failed', 'mr_rebase_failed', 'last_review_failed'] }),
+  // dashboard_screenshots_missing: a dashboard change's capture gave no complete, readable set
+  // (src/dashboard-screenshots.ts); its message says why, and Retry captures again.
+  mr_failed: row('error', [RETRY, GO_ON, ABORT], { aliases: ['mr_commit_failed', 'mr_rebase_failed', 'last_review_failed', 'dashboard_screenshots_missing'] }),
   // The guard's stops of MR preparation: sf retry runs new MR text turns, or the check
   // again after a fix of guard-terms.txt or auth.env.
   guard_hit: row('error', [RETRY, SEND, ABORT], { aliases: ['guard_terms_invalid', 'guard_failed'] }),

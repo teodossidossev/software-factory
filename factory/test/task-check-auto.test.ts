@@ -14,7 +14,7 @@ import { mkdir, readdir, readFile, rename, rm, symlink, utimes, writeFile } from
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { answerLines, COMMANDS } from '../src/commands.js';
-import { loadConfig } from '../src/config.js';
+import { type Config, loadConfig } from '../src/config.js';
 import { ticketsPayload } from '../src/dashboard-payloads.js';
 import { FactoryError } from '../src/errors.js';
 import type { ExclusiveScope, Execution } from '../src/execution.js';
@@ -26,9 +26,10 @@ import type { RevisionState } from '../src/queue-store.js';
 import { type NotifyMode, resolveWorkspace, saveRegistry, type Workspace } from '../src/registry.js';
 import { Setup } from '../src/setup.js';
 import { type CheckRecord, CheckStore, TaskChecks, type TaskChecksOptions, taskSha256 } from '../src/task-check.js';
-import { type CheckGate, CHECKS_OFF_REASON, gateReader, POLICY_INVALID, type TaskCheckPolicy } from '../src/task-check-settings.js';
+import { type CheckGate, CHECKS_OFF_REASON, gateReader, manualCheckSettings, POLICY_INVALID, type TaskCheckPolicy } from '../src/task-check-settings.js';
 import { AutoChecks, planCheck, type WatchFolder } from '../src/task-check-auto.js';
-import type { RevisionOutcome } from '../src/task-check-codex.js';
+import type { CodexCheckSettings, RevisionOutcome } from '../src/task-check-codex.js';
+import type { PlanRevisionPatch } from '../src/workflow-schema.js';
 import { Rechecks, RETRY_AFTER_MS } from '../src/task-check-recheck.js';
 import { appendFix, observedTaskVersion, readTask, taskWriteLockPath, writeTask } from '../src/task-file.js';
 import { TicketHistory } from '../src/ticket-history.js';
@@ -1061,6 +1062,8 @@ function gateOf(kind: CheckGate['kind'], policy: Partial<TaskCheckPolicy> = {}):
 const T0 = Date.parse('2026-12-13T10:00:00.000Z');
 const planText = (ticket: string, body = 'Change the README.', extra = ''): string => `---\nticket: ${ticket}\ntitle: Ticket ${ticket}\nbase: main\n${extra}---\n\n# ${ticket}\n\n${body}\n`;
 const REVISION_TOKENS = { input: 10, cached_input: 0, output: 5 };
+// The gate's Codex settings the rig's revisions start from (SF_CODEX_MODEL gate-model, SF_CODEX_EFFORT medium).
+const REVISION_CODEX: CodexCheckSettings = { gate: { on: true, codexPath: '/bin/codex' }, model: 'gate-model', effort: 'medium', timeoutMs: 600_000, maxTokens: 200_000 };
 
 interface RevisionRig {
   env: Env;
@@ -1077,7 +1080,7 @@ interface RevisionRig {
   starts: string[];
   asked: Array<{ id: string; text: string; at: string; workspace: string; ticket: string }>;
   answered: string[];
-  revises: Array<{ target: RevisionTarget; signal: AbortSignal }>;
+  revises: Array<{ target: RevisionTarget; settings: CodexCheckSettings; signal: AbortSignal }>;
   ended: CheckRecord[];
   // What the next revision answers (default: the text with one more line).
   outcome: ((target: RevisionTarget) => Promise<RevisionOutcome>) | undefined;
@@ -1087,6 +1090,13 @@ interface RevisionRig {
   // readGate reads it (what sf serve passes to the run queue's addByItself).
   gate: CheckGate['kind'];
   readGate: (workspace: string) => Promise<CheckGate>;
+  // The overlay's planning.plan_revision patch the gate carries (TaskCheckPolicy.revisionPatch), read
+  // at every use; undefined: none.
+  patch: PlanRevisionPatch | undefined;
+  // SF_TASK_CHECK_AUTO (options.enabled, default on), read when the service is made (restart).
+  machine: boolean;
+  // Rewrites the workspace's workspaces.json plan_revision (none when undefined).
+  registry(planRevision: { rounds: number; force_majors?: boolean } | undefined): Promise<void>;
   now(): string;
   put(ticket: string, body?: string, extra?: string): Promise<string>;
   check(ticket: string, severities: Array<'blocker' | 'major' | 'nit'>, options?: { failed?: boolean }): Promise<CheckRecord>;
@@ -1098,11 +1108,13 @@ interface RevisionRig {
 }
 
 // Workspace app with plan_revision (none when undefined), a queue of one slot, fake checks and a fake
-// revision on a fake clock (from T0), questions kept in memory.
-async function revisionRig(name: string, planRevision: { rounds: number; force_majors?: boolean } | undefined, options: { enabled?: boolean; queue?: (rig: RevisionRig) => ConstructorParameters<typeof PlanRevisions>[0]['queue'] } = {}): Promise<RevisionRig> {
+// revision on a fake clock (from T0), questions kept in memory; patch: the overlay's plan_revision.
+async function revisionRig(name: string, planRevision: { rounds: number; force_majors?: boolean } | undefined, options: { enabled?: boolean; patch?: PlanRevisionPatch; queue?: (rig: RevisionRig) => ConstructorParameters<typeof PlanRevisions>[0]['queue'] } = {}): Promise<RevisionRig> {
   const env = await newEnv(name);
   const repo = await newRepo(env, `${name}-repo`, false);
-  await saveRegistry({ workspaces: { app: { read_checkout: repo, ...(planRevision !== undefined ? { plan_revision: planRevision } : {}) } } }, env.config);
+  const register = (settings: { rounds: number; force_majors?: boolean } | undefined): Promise<void> =>
+    saveRegistry({ workspaces: { app: { read_checkout: repo, ...(settings !== undefined ? { plan_revision: settings } : {}) } } }, env.config);
+  await register(planRevision);
   const resolve = (workspace: string): Promise<Workspace> => resolveWorkspace(workspace, env.config);
   const jobs = new JobStore(env.state);
   const store = new QueueStore(env.state, 1);
@@ -1117,10 +1129,11 @@ async function revisionRig(name: string, planRevision: { rounds: number; force_m
   };
   const starts: string[] = [];
   const execution = { start: async (workspace: string, ticket: string) => void starts.push(`${workspace}/${ticket}`), fetchBase: async () => undefined, limitReset: async () => 'resumed' } as unknown as Execution;
-  const rig = { env, repo, clock, runner, jobs, store, history, setup, starts, asked: [], answered: [], revises: [], ended: [], outcome: undefined, sandbox: undefined, refuseAsk: false, gate: 'on' } as unknown as RevisionRig;
+  const rig = { env, repo, clock, runner, jobs, store, history, setup, starts, asked: [], answered: [], revises: [], ended: [], outcome: undefined, sandbox: undefined, refuseAsk: false, gate: 'on', patch: options.patch, machine: options.enabled ?? true } as unknown as RevisionRig;
+  rig.registry = register;
   const now = (): number => T0 + clock.now;
   rig.now = () => new Date(now()).toISOString();
-  const gate = async (): Promise<CheckGate> => gateOf(rig.gate);
+  const gate = async (): Promise<CheckGate> => gateOf(rig.gate, rig.patch === undefined ? {} : { revisionPatch: rig.patch });
   rig.readGate = gate;
   rig.queue = new RunQueue(store, execution, setup, jobs, { resolve, planCheck: (workspace, ticket, entry) => rig.revisions.planCheck(workspace, ticket, entry), onQueueChanged: () => void rig.revisions.wake() });
   rig.auto = new AutoChecks({
@@ -1128,9 +1141,10 @@ async function revisionRig(name: string, planRevision: { rounds: number; force_m
     onCheckEnded: (record) => rig.ended.push(record), fullDue: (workspace, ticket) => rig.revisions.boundaryPending(workspace, ticket), managed: (workspace, ticket) => rig.revisions.managed(workspace, ticket),
   });
   const make = (): PlanRevisions => new PlanRevisions({
-    stateDir: env.state, enabled: options.enabled ?? true, gate, resolve, entries: async () => (await store.read()).entries, queue: options.queue?.(rig) ?? rig.queue, checks, auto: () => (options.enabled ?? true) ? rig.auto : undefined, jobs, history,
-    revise: async (target, signal) => {
-      rig.revises.push({ target, signal });
+    stateDir: env.state, enabled: rig.machine, gate, resolve, entries: async () => (await store.read()).entries, queue: options.queue?.(rig) ?? rig.queue, checks, auto: () => (rig.machine ? rig.auto : undefined), jobs, history,
+    codex: REVISION_CODEX,
+    revise: async (target, settings, signal) => {
+      rig.revises.push({ target, settings, signal });
       return rig.outcome !== undefined ? rig.outcome(target) : { ok: true, task: target.task.replace(/\n$/, `\nRevised ${rig.revises.length}.\n`), tokens: REVISION_TOKENS };
     },
     sandboxMissing: () => rig.sandbox,
@@ -2324,4 +2338,458 @@ test('plan revision (SF-412): with SF_TASK_CHECK_AUTO off and the workspace\'s p
   await rig.check('M-1', ['nit']);
   await rig.settle();
   assert.deepEqual(rig.starts, ['app/M-1']);
+});
+
+type Severities = Array<'blocker' | 'major' | 'nit'>;
+
+// One counted round of the ticket from a check with the first severities, its full re-check run and
+// ended with the final ones: the final record.
+async function revisedOnce(rig: RevisionRig, ticket: string, first: Severities, final: Severities): Promise<CheckRecord> {
+  await rig.check(ticket, first);
+  await rig.settle();
+  rig.clock.advance(1_000);
+  await rig.auto.idle();
+  rig.clock.advance(5);
+  const record = await rig.check(ticket, final);
+  await rig.settle();
+  return record;
+}
+
+// The rig's run queue with hooks each run once, under the ticket's lock, before the next work of
+// PlanRevisions' reviseEntry (revise; seen then gets the entry's bypass once that work ended) or
+// withTicket (start).
+type QueueHooks = { revise?: () => Promise<void>; start?: () => Promise<void>; seen: unknown[] };
+const hookedQueue = (hooks: QueueHooks) => (self: RevisionRig): ConstructorParameters<typeof PlanRevisions>[0]['queue'] => ({
+  reviseEntry: (workspace, ticket, work) => self.queue.reviseEntry(workspace, ticket, async (entry, save) => {
+    const hook = hooks.revise;
+    hooks.revise = undefined;
+    await hook?.();
+    const result = await work(entry, save);
+    if (hook !== undefined) {
+      hooks.seen.push(entry?.revision?.forced ?? null);
+    }
+    return result;
+  }),
+  withTicket: (workspace, ticket, work) => self.queue.withTicket(workspace, ticket, async () => {
+    const hook = hooks.start;
+    hooks.start = undefined;
+    await hook?.();
+    return work();
+  }),
+  revisionWaits: (ref) => self.queue.revisionWaits(ref),
+  dependencyLookup: self.queue.dependencyLookup,
+});
+
+test('plan revision (SF-413): the policy read afresh at each start: workspaces.json alone revises with the gate\'s Codex settings; the overlay\'s model and effort each replace theirs, the gate, timeout and token cap kept; the overlay turns it on without workspaces.json, rounds alone do not; an unqueued Task is never revised', async () => {
+  const rig = await revisionRig('rev413-settings', { rounds: 2 });
+  await takeSlot(rig);
+  await rig.put('P-1');
+  await rig.queue.add('app', 'P-1');
+  await rig.check('P-1', ['blocker']);
+  await rig.settle();
+  assert.deepEqual(rig.revises.map((call) => [call.target.ticket, call.settings]), [['P-1', REVISION_CODEX]]);
+  // The overlay's model alone: the gate's effort stays.
+  rig.patch = { model: 'gpt-5.1-codex' };
+  rig.clock.advance(1_000);
+  await rig.auto.idle();
+  rig.clock.advance(5);
+  await rig.check('P-1', ['blocker']);
+  await rig.settle();
+  assert.deepEqual(rig.revises.map((call) => call.settings), [REVISION_CODEX, { ...REVISION_CODEX, model: 'gpt-5.1-codex' }]);
+  // The overlay's effort alone, on another ticket: the gate's model stays.
+  rig.patch = { effort: 'high' };
+  await rig.put('P-2');
+  await rig.queue.add('app', 'P-2');
+  await rig.check('P-2', ['blocker']);
+  await rig.settle();
+  assert.deepEqual(rig.revises.at(-1)!.target.ticket, 'P-2');
+  assert.deepEqual(rig.revises.at(-1)!.settings, { ...REVISION_CODEX, effort: 'high' });
+  // A Task not in the queue: its not_ready check is not the revision's, and it is notified.
+  await rig.put('P-3');
+  await rig.check('P-3', ['blocker']);
+  await rig.settle();
+  assert.ok(!rig.revises.some((call) => call.target.ticket === 'P-3'));
+  assert.equal(await rig.revisions.managed('app', 'P-3'), false);
+  // Without workspaces.json's plan_revision: the overlay's enabled with its rounds turns it on, with its settings.
+  const overlay = await revisionRig('rev413-overlay-on', undefined, { patch: { enabled: true, rounds: 1, model: 'gpt-5.1-codex', effort: 'low' } });
+  await takeSlot(overlay);
+  await overlay.put('O-1');
+  await overlay.queue.add('app', 'O-1');
+  assert.equal(await overlay.revisions.managed('app', 'O-1'), true);
+  await overlay.check('O-1', ['blocker']);
+  await overlay.settle();
+  assert.deepEqual(overlay.revises.map((call) => call.settings), [{ ...REVISION_CODEX, model: 'gpt-5.1-codex', effort: 'low' }]);
+  assert.equal(await overlay.row('O-1'), 'plan revised 1/1');
+  // Rounds alone inherit the enablement, here none: nothing revised, the plan holds by its verdict and is notified.
+  const roundsOnly = await revisionRig('rev413-rounds-only', undefined, { patch: { rounds: 3 } });
+  await roundsOnly.put('R-1');
+  await roundsOnly.queue.add('app', 'R-1');
+  await roundsOnly.check('R-1', ['blocker']);
+  await roundsOnly.settle();
+  assert.deepEqual([roundsOnly.revises.length, roundsOnly.asked.length, await roundsOnly.revisions.managed('app', 'R-1')], [0, 0, false]);
+  assert.equal(await roundsOnly.row('R-1'), 'plan not ready: 1 blocker, 0 major');
+});
+
+test('plan revision (SF-413): at a cap of one, the overlay\'s over workspaces.json\'s or workspaces.json\'s own, one round, then its fresh full check, then one question about the blockers left; later passes ask no more', async () => {
+  for (const [name, registry, patch] of [['rev413-cap-overlay', { rounds: 3 }, { rounds: 1 }], ['rev413-cap-registry', { rounds: 1 }, undefined]] as const) {
+    const rig = await revisionRig(name, registry, { ...(patch !== undefined ? { patch } : {}) });
+    await takeSlot(rig);
+    await rig.put('C-1');
+    await rig.queue.add('app', 'C-1');
+    await rig.check('C-1', ['blocker']);
+    await rig.settle();
+    assert.equal(rig.revises.length, 1, name);
+    assert.equal(await rig.row('C-1'), 'plan revised 1/1', name);
+    assert.equal(rig.asked.length, 0, name);
+    rig.clock.advance(1_000);
+    await rig.auto.idle();
+    assert.deepEqual(rig.runner.fulls, [true], name);
+    rig.clock.advance(5);
+    await rig.check('C-1', ['blocker', 'major']);
+    await rig.settle();
+    await rig.settle();
+    assert.equal(rig.revises.length, 1, name);
+    assert.equal(rig.asked.length, 1, name);
+    assert.ok(rig.asked[0]!.text.startsWith('app/C-1: the plan still has 1 blocker left after 1 revision.'), rig.asked[0]!.text);
+    assert.equal(await rig.row('C-1'), 'plan needs you: 1 blocker', name);
+    rig.clock.advance(REVISION_WATCH_MS);
+    await rig.settle();
+    assert.deepEqual([rig.revises.length, rig.asked.length], [1, 1], name);
+  }
+});
+
+test('plan revision (SF-413): the policy is read again right before a question: the revision turned off, the workspace\'s checks off or the cap raised while the intent is saved ask nothing and leave no intent; turned back on, it asks once; unchanged, it asks', async () => {
+  const cases: Array<[string, (rig: RevisionRig) => void, number]> = [
+    ['unchanged', () => {}, 1],
+    ['revision off', (rig) => void (rig.patch = { enabled: false }), 0],
+    ['checks off', (rig) => void (rig.gate = 'off'), 0],
+    ['cap raised', (rig) => void (rig.patch = { rounds: 2 }), 0],
+  ];
+  for (const [name, change, asked] of cases) {
+    const rig = await revisionRig(`rev413-ask-${cases.findIndex((item) => item[0] === name)}`, { rounds: 1 });
+    await takeSlot(rig);
+    await rig.put('Q-1');
+    await rig.queue.add('app', 'Q-1');
+    await rig.check('Q-1', ['blocker']);
+    await rig.settle();
+    rig.clock.advance(1_000);
+    await rig.auto.idle();
+    rig.clock.advance(5);
+    // The policy changes between #look's decision and the ask: while the new intent is saved.
+    const files = rig.revisions.files;
+    const save = files.writeQuestion;
+    let changed = false;
+    files.writeQuestion = async (ref, intent) => {
+      await save(ref, intent);
+      if (!changed && intent.id === null) {
+        changed = true;
+        change(rig);
+      }
+    };
+    await rig.check('Q-1', ['blocker']);
+    await rig.revisions.wake();
+    await rig.revisions.idle();
+    files.writeQuestion = save;
+    assert.equal(changed, true, name);
+    assert.equal(rig.asked.length, asked, name);
+    assert.equal((await files.question({ workspace: 'app', ticket: 'Q-1' }))?.id ?? null, asked === 1 ? 'q1' : null, name);
+    if (asked === 0) {
+      assert.equal(await files.question({ workspace: 'app', ticket: 'Q-1' }), undefined, name);
+      assert.equal(rig.revises.length, 1, name);
+      // Back on (and the cap of one again): the question is asked once.
+      rig.patch = undefined;
+      rig.gate = 'on';
+      await rig.settle();
+      await rig.settle();
+      assert.equal(rig.asked.length, 1, name);
+      assert.ok(rig.asked[0]!.text.startsWith('app/Q-1: the plan still has 1 blocker left after 1 revision.'), rig.asked[0]!.text);
+    }
+  }
+});
+
+test('plan revision (SF-413): the overlay turning the revision off, the workspace\'s checks off and SF_TASK_CHECK_AUTO off each suppress it: no revision, bypass or question, even after a manual check; the bypass bound to the final check is not honoured', async () => {
+  for (const off of ['revision', 'workspace', 'machine'] as const) {
+    const rig = await revisionRig(`rev413-off-${off}`, { rounds: 1, force_majors: true });
+    await takeSlot(rig);
+    await rig.put('F-1');
+    await rig.queue.add('app', 'F-1');
+    const final = await revisedOnce(rig, 'F-1', ['major'], ['major']);
+    const bound = { text_sha256: final.sha256, majors: 1, at: final.started_at };
+    assert.deepEqual((await rig.entry('F-1'))?.revision?.forced, bound, off);
+    assert.equal(await rig.row('F-1'), 'forced after 1 revision: 1 major', off);
+    if (off === 'revision') {
+      rig.patch = { enabled: false };
+    } else if (off === 'workspace') {
+      rig.gate = 'off';
+    } else {
+      rig.machine = false;
+      rig.restart();
+    }
+    assert.equal(await rig.row('F-1'), 'plan not ready: 0 blocker, 1 major', off);
+    assert.equal(await rig.revisions.managed('app', 'F-1'), false, off);
+    // A manual check with majors alone at the cap: no new bypass; one with a blocker: no question.
+    rig.clock.advance(5);
+    await rig.check('F-1', ['major']);
+    await rig.settle();
+    assert.deepEqual((await rig.entry('F-1'))?.revision?.forced, bound, off);
+    assert.equal(await rig.row('F-1'), 'plan not ready: 0 blocker, 1 major', off);
+    rig.clock.advance(5);
+    await rig.check('F-1', ['blocker']);
+    await rig.jobs.write(jobOf('app', 'BUSY-1', TERMINAL_STATES[0]!));
+    await rig.settle();
+    assert.deepEqual([rig.revises.length, rig.asked.length, rig.starts], [1, 0, []], off);
+  }
+});
+
+test('plan revision (SF-413): the bypass looks again under the ticket\'s lock: a newer final check, other majors, another text, a cap no longer spent, force_majors gone or the revision off between the look and the lock write none; unchanged, it is written', async () => {
+  const cases: Array<[string, (rig: RevisionRig, final: CheckRecord) => Promise<void>, boolean]> = [
+    ['unchanged', async () => {}, true],
+    ['newer check', async (rig, final) => {
+      rig.clock.advance(1);
+      await rig.runner.store.write({ ...final, started_at: rig.now() });
+    }, false],
+    ['other majors', async (rig, final) => void (await rig.runner.store.write({ ...final, output: { ...final.output!, findings: [...final.output!.findings, { ...final.output!.findings[0]!, where: '## Other' }] } })), false],
+    ['another text', async (rig) => void (await rig.put('F-1', 'Edited by hand.')), false],
+    ['cap raised', async (rig) => void (rig.patch = { rounds: 2 }), false],
+    ['force_majors gone', async (rig) => rig.registry({ rounds: 1 }), false],
+    ['revision off', async (rig) => void (rig.patch = { enabled: false }), false],
+  ];
+  for (const [name, change, written] of cases) {
+    const hooks: QueueHooks = { seen: [] };
+    const rig = await revisionRig(`rev413-lock-${cases.findIndex((item) => item[0] === name)}`, { rounds: 1, force_majors: true }, { queue: hookedQueue(hooks) });
+    await takeSlot(rig);
+    await rig.put('F-1');
+    await rig.queue.add('app', 'F-1');
+    await rig.check('F-1', ['major']);
+    await rig.settle();
+    rig.clock.advance(1_000);
+    await rig.auto.idle();
+    rig.clock.advance(5);
+    const final = await rig.check('F-1', ['major']);
+    hooks.revise = () => change(rig, final);
+    await rig.revisions.wake();
+    await rig.revisions.idle();
+    assert.deepEqual(hooks.seen, [written ? { text_sha256: final.sha256, majors: 1, at: final.started_at } : null], name);
+  }
+});
+
+test('plan revision (SF-413): the start looks again under the ticket\'s lock: the revision turned off or a cap lowered to the rounds spent launches nothing; a cap lowered while a revision runs drops its write; the user is asked about what is left', async () => {
+  const hooks: QueueHooks = { seen: [] };
+  const rig = await revisionRig('rev413-start-off', { rounds: 2 }, { queue: hookedQueue(hooks) });
+  await takeSlot(rig);
+  await rig.put('S-1');
+  await rig.queue.add('app', 'S-1');
+  hooks.start = async () => void (rig.patch = { enabled: false });
+  await rig.check('S-1', ['blocker']);
+  await rig.settle();
+  assert.deepEqual([rig.revises.length, rig.asked.length], [0, 0]);
+  // On again: round 1 starts; before round 2's start the cap drops to 1: no launch, the blockers go to the user.
+  rig.patch = undefined;
+  await rig.settle();
+  assert.equal(rig.revises.length, 1);
+  rig.clock.advance(1_000);
+  await rig.auto.idle();
+  rig.clock.advance(5);
+  hooks.start = async () => void (rig.patch = { rounds: 1 });
+  await rig.check('S-1', ['blocker']);
+  await rig.settle();
+  assert.equal(rig.revises.length, 1);
+  assert.equal(rig.asked.length, 1);
+  assert.ok(rig.asked[0]!.text.startsWith('app/S-1: the plan still has 1 blocker left after 1 revision.'), rig.asked[0]!.text);
+  // A cap lowered while round 2 runs: its write is dropped, nothing written or counted.
+  const other = await revisionRig('rev413-running-cap', { rounds: 2 });
+  await takeSlot(other);
+  await other.put('S-2');
+  await other.queue.add('app', 'S-2');
+  await other.check('S-2', ['blocker']);
+  await other.settle();
+  other.clock.advance(1_000);
+  await other.auto.idle();
+  other.clock.advance(5);
+  const workspace = await resolveWorkspace('app', other.env.config);
+  const afterRound = await readTask(workspace, 'S-2');
+  const held = heldRevision(other);
+  await other.check('S-2', ['blocker']);
+  await revisionsStarted(other, 2);
+  other.patch = { rounds: 1 };
+  held.release();
+  await other.settle();
+  assert.equal(await readTask(workspace, 'S-2'), afterRound);
+  assert.equal((await other.entry('S-2'))?.revision?.rounds, 1);
+  assert.equal(other.revises.length, 2);
+});
+
+test('plan revision (SF-413): the revision turned off by the overlay after the intent is saved drops the write before the Task file: the cleared intent saved before the staged text goes, nothing written or counted', async () => {
+  let offOnSave = false;
+  const rig = await revisionRig('rev413-staged', { rounds: 2 }, {
+    queue: (self) => ({
+      reviseEntry: (workspace, ticket, work) => self.queue.reviseEntry(workspace, ticket, (entry, save) => work(entry, async () => {
+        await save();
+        if (offOnSave && entry?.revision?.apply != null) {
+          self.patch = { enabled: false };
+        }
+      })),
+      withTicket: (workspace, ticket, work) => self.queue.withTicket(workspace, ticket, work),
+      revisionWaits: (ref) => self.queue.revisionWaits(ref),
+      dependencyLookup: self.queue.dependencyLookup,
+    }),
+  });
+  await takeSlot(rig);
+  const text = await rig.put('K-1');
+  await rig.queue.add('app', 'K-1');
+  await rig.check('K-1', ['blocker']);
+  const files = rig.revisions.files;
+  const unstage = files.unstage;
+  let atUnstage: { apply: unknown; staged: boolean } | undefined;
+  files.unstage = async (ref) => {
+    atUnstage ??= { apply: (await rig.entry('K-1'))?.revision?.apply ?? null, staged: (await files.staged(ref)) !== undefined };
+    await unstage(ref);
+  };
+  offOnSave = true;
+  await rig.revisions.wake();
+  await rig.revisions.idle();
+  await rig.queue.idle();
+  assert.equal(rig.revises.length, 1);
+  assert.deepEqual(atUnstage, { apply: null, staged: true });
+  assert.equal(await readTask(await resolveWorkspace('app', rig.env.config), 'K-1'), text);
+  assert.equal((await rig.history.read('app', 'K-1')).length, 0);
+  assert.deepEqual(await rig.entry('K-1').then((entry) => [entry?.revision?.rounds ?? 0, entry?.revision?.apply ?? null]), [0, null]);
+  assert.equal(await files.boundary({ workspace: 'app', ticket: 'K-1' }), undefined);
+});
+
+test('plan revision (SF-413): with the checks on and the revision off, a restart\'s intent is reconciled: the input text cleared and never replayed, the proposed text and an unchanged round finished once; the boundary\'s full re-check still runs, a failed one holds as failed, and only a full checked result answers it', async () => {
+  const rig = await revisionRig('rev413-recover-off', { rounds: 2 }, { patch: { enabled: false } });
+  await takeSlot(rig);
+  const workspace = await resolveWorkspace('app', rig.env.config);
+  const ref = { workspace: 'app', ticket: 'V-1' };
+  const input = await rig.put('V-1');
+  const proposed = planText('V-1', 'Change the README, line 1.');
+  const source = await rig.check('V-1', ['blocker']);
+  const at = rig.now();
+  const meta = { intent_sha256: taskSha256(input), new_sha256: taskSha256(proposed), attempt: 'x', check_sha256: source.sha256, check_started_at: source.started_at };
+  const queueWith = async (revision: RevisionState | null): Promise<void> => rig.store.write({ ...(await rig.store.read()), entries: [{ workspace: 'app', ticket: 'V-1', queued_at: at, revision }] });
+  const intent = (from: string, to: string, rounds = 0): RevisionState => ({
+    text_sha256: taskSha256(from), rounds, failures: 0, retry_at: null, recheck_after: [], question_id: null, forced: null, apply: { intent_sha256: taskSha256(from), new_sha256: taskSha256(to), at },
+  });
+  // The input on disk: cleared (saved before the staged text goes), not replayed though the check it came from holds.
+  await queueWith(intent(input, proposed));
+  await rig.revisions.files.stage(ref, proposed, meta);
+  rig.restart();
+  const files = rig.revisions.files;
+  const unstage = files.unstage.bind(files);
+  const seen: unknown[] = [];
+  files.unstage = async (where) => {
+    seen.push((await rig.entry('V-1'))?.revision?.apply ?? null);
+    await unstage(where);
+  };
+  await rig.settle();
+  assert.equal(seen[0], null);
+  assert.equal(await readTask(workspace, 'V-1'), input);
+  assert.deepEqual(await rig.entry('V-1').then((entry) => [entry?.revision?.rounds, entry?.revision?.apply]), [0, null]);
+  assert.deepEqual([rig.revises.length, (await rig.history.read('app', 'V-1')).length], [0, 0]);
+  // The proposed text on disk: finished once, its boundary written.
+  await writeTask(workspace, 'V-1', proposed, rig.jobs, { record: (sha256) => rig.history.append('app', 'V-1', { kind: 'revised', by: 'factory', sha256 }) });
+  await queueWith(intent(input, proposed));
+  await rig.revisions.files.stage(ref, proposed, meta);
+  rig.restart();
+  await rig.settle();
+  rig.restart();
+  await rig.settle();
+  assert.deepEqual(await rig.entry('V-1').then((entry) => [entry?.revision?.rounds, entry?.revision?.text_sha256, entry?.revision?.apply]), [1, taskSha256(proposed), null]);
+  assert.equal((await rig.history.read('app', 'V-1')).length, 1);
+  assert.equal((await rig.revisions.files.boundary(ref))?.text_sha256, taskSha256(proposed));
+  // The checks are on: the boundary holds the plan as checking and its full re-check runs, though the revision is off.
+  assert.equal(await rig.row('V-1'), 'plan being checked');
+  rig.clock.advance(1_000);
+  await rig.auto.idle();
+  assert.deepEqual(rig.runner.fulls, [true]);
+  // That re-check fails: plan check failed, the boundary kept for its retry.
+  rig.clock.advance(5);
+  await rig.check('V-1', ['blocker'], { failed: true });
+  await rig.settle();
+  assert.equal(await rig.row('V-1'), 'plan check failed');
+  assert.notEqual(await rig.revisions.files.boundary(ref), undefined);
+  // A full checked result that started after it answers it: the plan's own verdict, no revision or question.
+  rig.clock.advance(5);
+  await rig.check('V-1', ['blocker']);
+  await rig.settle();
+  assert.equal(await rig.revisions.files.boundary(ref), undefined);
+  assert.equal(await rig.row('V-1'), 'plan not ready: 1 blocker, 0 major');
+  assert.deepEqual([rig.revises.length, rig.asked.length], [0, 0]);
+  // An unchanged round's intent: finished once, no write, no History event.
+  await queueWith(intent(proposed, proposed, 1));
+  await rig.revisions.files.stage(ref, proposed, { ...meta, intent_sha256: taskSha256(proposed), new_sha256: taskSha256(proposed) });
+  rig.restart();
+  await rig.settle();
+  rig.restart();
+  await rig.settle();
+  assert.deepEqual(await rig.entry('V-1').then((entry) => [entry?.revision?.rounds, entry?.revision?.apply]), [2, null]);
+  assert.equal((await rig.history.read('app', 'V-1')).length, 1);
+  assert.equal(rig.revises.length, 0);
+});
+
+test('plan revision (SF-413): with the checks on and the revision off, a watched ticket\'s landing is still reconciled: it leaves the watch, its boundary holds the plan as checking and its full check runs; that result answers it and nothing is revised', async () => {
+  let state: 'running' | 'merged' = 'running';
+  const rig = await revisionRig('rev413-landing-off', { rounds: 2 }, {
+    queue: (self) => ({
+      reviseEntry: (workspace, ticket, work) => self.queue.reviseEntry(workspace, ticket, work),
+      withTicket: (workspace, ticket, work) => self.queue.withTicket(workspace, ticket, work),
+      revisionWaits: async () => ({ landsAfter: [{ workspace: 'app', ticket: 'D-1', state }], buildsOn: null }),
+      dependencyLookup: { setup: { dependencyStates: async (refs) => refs.map((ref) => ({ ...ref, state })), lastJobBase: async () => undefined }, fetchBase: async () => undefined },
+    }),
+  });
+  await takeSlot(rig);
+  await rig.put('L-1', 'Change the README.', 'lands_after: D-1\n');
+  await rig.queue.add('app', 'L-1');
+  await rig.check('L-1', ['blocker']);
+  await rig.settle();
+  assert.deepEqual((await rig.entry('L-1'))?.revision?.recheck_after, [{ workspace: 'app', ticket: 'D-1' }]);
+  rig.patch = { enabled: false };
+  assert.equal(await rig.row('L-1'), 'plan being checked');
+  state = 'merged';
+  rig.clock.advance(REVISION_WATCH_MS);
+  await rig.settle();
+  assert.deepEqual((await rig.entry('L-1'))?.revision?.recheck_after, []);
+  assert.equal((await rig.revisions.files.boundary({ workspace: 'app', ticket: 'L-1' }))?.reason, 'after_landing');
+  assert.equal(await rig.row('L-1'), 'plan being checked');
+  rig.clock.advance(1_000);
+  await rig.auto.idle();
+  assert.deepEqual(rig.runner.fulls, [true]);
+  rig.clock.advance(5);
+  await rig.check('L-1', ['blocker']);
+  await rig.settle();
+  assert.equal(await rig.row('L-1'), 'plan not ready: 1 blocker, 0 major');
+  assert.deepEqual([rig.revises.length, rig.asked.length], [0, 0]);
+});
+
+test('plan revision (SF-413): an overlay that turns the revision on without rounds needs workspaces.json\'s cap: with it the gate is on and carries the patch; with it removed, or the registry unreadable, the gate is invalid with the cap\'s diagnostic and automatic and manual checks are refused', async () => {
+  const env = await newEnv('rev413-fallback');
+  const repo = await newRepo(env, 'rev413-fallback-repo', false);
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, plan_revision: { rounds: 2 } } } }, env.config);
+  await mkdir(join(env.config, 'workflows'), { recursive: true });
+  await writeFile(join(env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\nplanning:\n  plan_revision:\n    enabled: true\n');
+  const read = gateReader(env.config);
+  const on = await read('app');
+  assert.deepEqual(on.kind === 'on' ? on.policy.revisionPatch : on, { enabled: true });
+  await mkdir(join(repo, '.software-factory'), { recursive: true });
+  await writeFile(join(repo, '.software-factory', 'R-1.md'), text('R-1'));
+  const checks = new TaskChecks({
+    resolve: (name) => resolveWorkspace(name, env.config), claudePath: undefined, sandbox: undefined, model: undefined, maxTurns: 1, rulesMaxBytes: 49152,
+    stateDir: env.state, configDir: env.config, worktreeRoot: join(env.state, 'worktrees'),
+  });
+  const head = 'The plan check settings of app cannot be read: workflows/app.yaml:4:3: planning.plan_revision.rounds: ';
+  for (const [registry, message] of [
+    [JSON.stringify({ workspaces: { app: { read_checkout: repo } } }), 'Set planning.plan_revision.rounds here or plan_revision.rounds in workspaces.json.'],
+    ['not json', 'Workspace registry is unreadable or invalid.'],
+  ] as const) {
+    await writeFile(join(env.config, 'workspaces.json'), registry);
+    assert.deepEqual(await read('app'), { kind: 'invalid', reason: `${head}${message}` });
+    await assert.rejects(manualCheckSettings({} as Config, env.config, 'app'), (error: FactoryError) => error.code === POLICY_INVALID && error.message === `${head}${message}`);
+    if (registry !== 'not json') {
+      for (const launch of [() => checks.start('app', 'R-1'), () => checks.startAuto('app', 'R-1', new AbortController().signal)]) {
+        await assert.rejects(launch(), (error: FactoryError) => error.code === POLICY_INVALID && error.message === `${head}${message}`);
+      }
+    }
+  }
+  assert.equal(checks.isRunning('app', 'R-1'), false);
 });

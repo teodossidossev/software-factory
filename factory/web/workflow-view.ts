@@ -268,9 +268,14 @@ function wfCheckRules(stage: WorkflowViewPlanningStage, shown: WfShown): Array<[
   }
   const rounds = wpSetting(shown, 'plan_revision.rounds');
   const majors = wpSetting(shown, 'plan_revision.force_majors');
-  if (rounds !== undefined) {
-    rows.push(['Plan revision', rounds.value === null ? 'A Task enters plan revision only when queued; off in this workspace'
-      : `A Task enters plan revision only when queued: ${wfSettingText(rounds, '')}${majors === undefined || majors.value === null ? '' : `; majors alone start the job at the cap: ${wfSettingText(majors, 'no')}`}`]);
+  const revision = shown.planning?.stages.find((item) => item.revision_policy !== null)?.revision_policy;
+  if (rounds !== undefined || revision != null) {
+    const cap = revision?.rounds.source === 'overlay' ? `${revision.rounds.value} (planning.plan_revision.rounds, Workspace overlay)`
+      : rounds === undefined || rounds.value === null ? null : wfSettingText(rounds, '');
+    const force = majors !== undefined && majors.value !== null ? wfSettingText(majors, 'no')
+      : revision == null ? null : 'no (plan_revision.force_majors, default)';
+    rows.push(['Plan revision', revision?.enabled.value === false || cap === null ? 'A Task enters plan revision only when queued; off in this workspace'
+      : `A Task enters plan revision only when queued: ${cap}${force === null ? '' : `; majors alone start the job at the cap: ${force}`}`]);
   }
   return rows;
 }
@@ -284,8 +289,14 @@ const WF_STAGE_SETTINGS: Readonly<Record<string, string>> = { 'plan_revision.rou
 // reads it; the plan revision's without its policy "off in this workspace".
 function wfStageSettings(shown: WfShown, stage: WorkflowViewPlanningStage): Array<[string, string]> {
   const rows: Array<[string, string]> = stage.policy === null ? [] : [...wpPolicyRows(stage.policy), ...wfCheckRules(stage, shown)];
+  if (stage.revision_policy !== null) {
+    rows.push(...wpRevisionRows(stage.revision_policy));
+  }
   for (const setting of stage.settings) {
     if (stage.policy !== null && (WF_POLICY_SETTINGS.has(setting.name) || setting.name.startsWith('check:'))) {
+      continue;
+    }
+    if (stage.revision_policy !== null && Object.hasOwn(WF_STAGE_SETTINGS, setting.name)) {
       continue;
     }
     const found = wpSetting(shown, setting.name);
@@ -319,7 +330,7 @@ function wfStageRoutes(shown: WfShown, stage: WorkflowViewPlanningStage): string
   const label = (id: string): string => stages.find((item) => item.id === id)?.label ?? wpHuman(id);
   return stages.filter((item) => item.loop !== null && (item.id === stage.id || item.loop.to === stage.id)).map((item) => {
     const loop = item.loop!;
-    return `${item.label}: back to ${label(loop.to)}, ${loop.rounds === null ? 'off in this workspace' : `up to ${loop.rounds} round${loop.rounds === 1 ? '' : 's'}`}.`;
+    return `${item.label}: back to ${label(loop.to)}, ${!loop.enabled || loop.rounds === null ? 'off in this workspace' : `up to ${loop.rounds} round${loop.rounds === 1 ? '' : 's'}`}.`;
   });
 }
 

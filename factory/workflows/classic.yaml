@@ -14,6 +14,7 @@ facts:
   - e2e_configured
   - last_review_configured
   - handover_due
+  - dashboard_screenshots_required
 bindings:
   executors:
     claude:
@@ -89,6 +90,11 @@ bindings:
       settings:
         timeout_ms: SF_E2E_TIMEOUT_MS
         ports: e2e_ports
+    dashboard_screenshots:
+      executor: builtin
+      handler: dashboard_screenshots
+      settings:
+        chrome: SF_DASHBOARD_CHROME
     mr_text:
       executor: claude
       handler: mr_text
@@ -417,12 +423,20 @@ flow:
               command: e2e
               lock: null
               ports: []
-            - id: mr_text
-              executor: claude
-              action: mr_text
-              model: null
-              session:
-                resume: implement
+        # A change of the factory's own dashboard carries screenshots of its pages before it is ready
+        # (factory/web/DESIGN.md, Process): captured after the checks, before the MR text.
+        - id: dashboard_screenshots
+          executor: builtin
+          action: dashboard_screenshots
+          when:
+            fact: dashboard_screenshots_required
+            equals: true
+        - id: mr_text
+          executor: claude
+          action: mr_text
+          model: null
+          session:
+            resume: implement
         - id: last_review
           executor: claude
           action: last_review

@@ -279,6 +279,10 @@ interface LastReviewView {
   ended_at: string;
 }
 
+// The step of a unified result: src/review-results.ts RESULT_STEPS (dashboard_screenshots: the
+// dashboard capture's screenshots of a dashboard change).
+type ReviewResultStep = 'claude_review' | 'codex_gate' | 'last_review' | 'simplify' | 'task_check' | 'tests' | 'merge_check' | 'e2e' | 'implementer' | 'dashboard_screenshots';
+
 // A job's detail, api/jobs/<ws>/<ticket> and the stream's job events: src/dashboard.ts jobView.
 interface JobDetail {
   job: JobSummary;
@@ -297,7 +301,7 @@ interface JobDetail {
   // without any (and in older fixtures).
   review_results?: Array<{
     schema_version: 1;
-    step: 'claude_review' | 'codex_gate' | 'last_review' | 'simplify' | 'task_check' | 'tests' | 'merge_check' | 'e2e' | 'implementer';
+    step: ReviewResultStep;
     attempt: string;
     iteration: number | null;
     status: 'pass' | 'findings' | 'fail' | 'needs_human';
@@ -1350,7 +1354,9 @@ interface WorkflowViewDiagnostic {
 }
 
 // A planning stage: src/dashboard-workflow.ts WorkflowViewPlanningStage (user: a human executor;
-// within: null for a top-level stage; loop.rounds: the workspace's value of the cap, or null).
+// within: null for a top-level stage; loop.rounds: the workspace's value of the cap, or null, kept
+// when the loop is off; loop.enabled: whether the loop runs in the workspace; revision_policy: the
+// plan revision's policy, each value with its source, on the plan_revision stage alone).
 interface WorkflowViewPlanningStage {
   id: string;
   label: string;
@@ -1363,11 +1369,26 @@ interface WorkflowViewPlanningStage {
   facts: Array<{ label: string; value: string }>;
   settings: Array<{ name: string; readers: string[] }>;
   records: Array<{ name: string; writers: string[] }>;
-  loop: { to: string; cap: string; rounds: number | null } | null;
+  loop: { to: string; cap: string; rounds: number | null; enabled: boolean } | null;
   // The plan check's policy for the workspace: the task_check stage's, null on every other stage.
   policy: WorkflowViewCheckPolicy | null;
-  // What a workspace overlay may set on the stage (the plan check's policy paths; none elsewhere).
+  // What a workspace overlay may set on the stage (policy paths for the plan check or plan revision).
   overlay_paths: string[];
+  revision_policy: WorkflowViewRevisionPolicy | null;
+}
+
+// Where a value of the plan revision's policy comes from: src/dashboard-workflow.ts WorkflowViewRevisionSource.
+type WorkflowViewRevisionSource = 'overlay' | 'workspaces.json' | 'SF_CODEX_MODEL' | 'SF_CODEX_EFFORT' | 'default';
+
+// The plan revision's policy: src/dashboard-workflow.ts WorkflowViewRevisionPolicy (rounds null: none
+// known; model and effort null: Codex's own config decides).
+interface WorkflowViewRevisionPolicy {
+  enabled: { value: boolean; source: WorkflowViewRevisionSource };
+  executor: { value: 'codex'; source: WorkflowViewRevisionSource };
+  rounds: { value: number | null; source: WorkflowViewRevisionSource };
+  model: { value: string | null; source: WorkflowViewRevisionSource };
+  effort: { value: string | null; source: WorkflowViewRevisionSource };
+  force_majors: { value: boolean; source: WorkflowViewRevisionSource };
 }
 
 // One value of the plan check's policy: src/dashboard-workflow.ts WorkflowViewPolicyValue (from:

@@ -22,8 +22,9 @@
 // when shared) or "no round limit" for an uncapped return. A flattened group's route leaves from its
 // last row and enters its first; a card's is its group's row's. A route between two nodes of one
 // parallel row draws no bracket: its words ("Go to" or "Back to" the node it goes to, by its
-// declared direction) sit in the card it leaves (wpRouteOf). Step IDs show only behind Show step IDs; no setting is named on the
-// canvas. Every string of the answer is set as text. A classic script, loaded in order with defer,
+// declared direction) sit in the card it leaves (wpRouteOf). Step IDs show only behind Show step IDs.
+// Settings and their sources are in the inspector. A disabled revision loop reads off even when
+// the workspace has a cap. Every string of the answer is set as text. A classic script, loaded in order with defer,
 // sharing the page's globals with the others. This file has no import or export on purpose: the
 // compiler keeps it a script, so its top-level names stay the page's globals.
 'use strict';
@@ -64,12 +65,15 @@ const WP_COPY: Readonly<Record<string, WpCopy>> = {
   mr_prep: { name: 'Tests, end-to-end and the merge request text', when: '', does: 'Three things at once on the finished change.', join: 'All must pass.', children: ['tests', 'e2e', 'mr_text'] },
   tests: { name: 'Tests', when: '', does: 'The workspace\'s test command.' },
   e2e: { name: 'End-to-end', when: '', does: 'Specs of the changed area, where the workspace has them.' },
+  dashboard_screenshots: { name: 'Dashboard screenshots', when: 'for changes to the factory\'s dashboard', does: 'Captures the affected dashboard pages in light and dark for the Stream and last review.' },
   mr_text: { name: 'Merge request text', when: '', does: 'Written from the Task and the change.' },
   last_review: { name: 'Last review', when: 'when the workspace has a last review skill', does: 'Claude reviews the finished change once more with the workspace\'s last review skill.' },
   evidence: { name: 'Evidence check', when: '', does: 'Verifies the evidence the Task requires.' },
   commit: { name: 'Commit', when: '', does: 'Prepares the commit.' },
   handover: { name: 'Hand-over', when: 'when due', does: 'Delivers the change to your checkout.' },
 };
+// In the current template, MR text follows dashboard screenshots outside the parallel checks.
+const WP_MR_CHECKS = { name: 'Tests and end-to-end', when: '', does: 'The configured checks run at once on the finished change.', join: 'Both must pass.', children: ['tests', 'e2e'] };
 // Planning sub-stages folded into their stage's details instead of a row of their own.
 const WP_FOLDED: ReadonlySet<string> = new Set(['points']);
 
@@ -178,6 +182,37 @@ function wpPolicyRows(policy: WorkflowViewCheckPolicy): Array<[string, string]> 
 
 // A row's settings line: label and value pairs.
 type WpLine = Array<[string, string]>;
+
+type WpRevisionValue = WorkflowViewRevisionPolicy[keyof WorkflowViewRevisionPolicy];
+
+// One value of the plan revision's policy with its setting's name and where it comes from: "<value>
+// (Workspace overlay: planning.plan_revision.<field>)" for what the overlay states, "<value>
+// (workspaces.json: <name>)", "<value> (inherited from SF_CODEX_MODEL)" for a setting set in the
+// environment, else "<value> (default: <why>)". unset: the words of a value left null.
+function wpRevisionText(item: WpRevisionValue, field: string, registry: string, unset: string, why: string): string {
+  const value = item.value === null ? unset : typeof item.value === 'boolean' ? (item.value ? 'on' : 'off') : String(item.value);
+  if (item.source === 'overlay') {
+    return `${value} (Workspace overlay: planning.plan_revision.${field})`;
+  }
+  if (item.source === 'workspaces.json') {
+    return `${value} (workspaces.json: ${registry})`;
+  }
+  return item.source === 'default' ? `${value} (default: ${why})` : `${value} (inherited from ${item.source})`;
+}
+
+// The plan revision's settings for the selected workspace, each with its value, its setting's name
+// and where it comes from.
+function wpRevisionRows(policy: WorkflowViewRevisionPolicy): Array<[string, string]> {
+  const codexDefault = 'Codex\'s config.toml or its profile decides';
+  return [
+    ['Revision in this workspace', wpRevisionText(policy.enabled, 'enabled', 'plan_revision', 'off', 'no plan_revision in workspaces.json')],
+    ['Rounds', wpRevisionText(policy.rounds, 'rounds', 'plan_revision.rounds', 'not set', 'set planning.plan_revision.rounds here or plan_revision.rounds in workspaces.json')],
+    ['Who revises', wpRevisionText(policy.executor, 'executor', 'plan_revision', 'codex', 'Codex, the only one')],
+    ['Codex model', wpRevisionText(policy.model, 'model', 'plan_revision', codexDefault, 'SF_CODEX_MODEL is not set')],
+    ['Codex effort', wpRevisionText(policy.effort, 'effort', 'plan_revision', codexDefault, 'SF_CODEX_EFFORT is not set')],
+    ['Start anyway with majors left at the cap', wpRevisionText(policy.force_majors, 'force_majors', 'plan_revision.force_majors', 'off', 'plan_revision.force_majors is not set in workspaces.json')],
+  ];
+}
 
 // The plan check's line: the Claude model when Claude checks and when Codex joins (the template's
 // Codex fact under the default rule, else the overlay's choice); automatic checks off in its place.
@@ -330,8 +365,9 @@ const wpParts = (tree: WpTree): WpPart[] => tree.children.map((child): WpPart =>
 // children's names>.", "Both must pass." for two, "All must pass." otherwise, and its ID humanized
 // for its name (a classic name may list or count children it no longer has).
 function wpGroupWords(group: WorkflowViewGroup, tree: WpTree, parts: readonly WpPart[]): { name: string; when: string; does: string; join: string } {
-  const copy = Object.hasOwn(WP_COPY, group.id) ? WP_COPY[group.id] : undefined;
   const children = tree.children.map((child) => child.node);
+  const copy = group.id === 'mr_prep' && children.length === WP_MR_CHECKS.children.length ? WP_MR_CHECKS
+    : Object.hasOwn(WP_COPY, group.id) ? WP_COPY[group.id] : undefined;
   const fits = copy?.children !== undefined && copy.children.length === children.length
     && children.every((child, index) => child.type === 'step' && child.origin === 'template' && child.id === copy.children![index]);
   if (copy !== undefined && fits) {
@@ -516,7 +552,7 @@ function wpPlanningBrackets(planning: WorkflowViewPlanning, rows: readonly WpRow
     if (stage.loop === null || from < 0 || to < 0) {
       return [];
     }
-    const label = stage.loop.rounds === null ? `Back to ${rows[to]!.name}; off in this workspace` : wpRouteText(to < from ? 'back' : 'go', rows[to]!.name, stage.loop.rounds, false);
+    const label = !stage.loop.enabled || stage.loop.rounds === null ? `Back to ${rows[to]!.name}; off in this workspace` : wpRouteText(to < from ? 'back' : 'go', rows[to]!.name, stage.loop.rounds, false);
     return [{ from, to, label, token: rows[to]!.actors[0]?.token ?? 'other', ids: [stage.id], lane: 0 }];
   });
 }

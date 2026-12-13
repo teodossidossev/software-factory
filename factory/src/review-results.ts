@@ -24,7 +24,8 @@ import type { CommandSource } from './test-command.js';
 
 export const RESULT_SCHEMA_VERSION = 1;
 // implementer: an Implementer turn or its question stop (src/implementer-results.ts), in the job's directory.
-export const RESULT_STEPS = ['claude_review', 'codex_gate', 'last_review', 'simplify', 'task_check', 'tests', 'merge_check', 'e2e', 'implementer'] as const;
+// dashboard_screenshots: the dashboard captured for a dashboard change (src/dashboard-screenshots.ts).
+export const RESULT_STEPS = ['claude_review', 'codex_gate', 'last_review', 'simplify', 'task_check', 'tests', 'merge_check', 'e2e', 'implementer', 'dashboard_screenshots'] as const;
 export type ResultStep = (typeof RESULT_STEPS)[number];
 // The delivery steps (src/execution/delivery-effects.ts), apart from the review and command steps:
 // the MR text, the commit and rebase at Clean, the hand-over to the user's checkout and the push.
@@ -32,9 +33,10 @@ export type ResultStep = (typeof RESULT_STEPS)[number];
 // (handover, push), and no scan of the job's results reads them.
 export const DELIVERY_STEPS = ['mr_text', 'commit', 'handover', 'push'] as const;
 export type DeliveryStep = (typeof DELIVERY_STEPS)[number];
-// The steps that run a command (the workspace's test command, the merge check's, the e2e command):
-// their results carry no findings, but an outcome reason and the command's output as evidence.
-export const COMMAND_STEPS = ['tests', 'merge_check', 'e2e'] as const;
+// The steps that run a command (the workspace's test command, the merge check's, the e2e command,
+// the dashboard's capture): their results carry no findings, but an outcome reason and their files
+// as evidence (the dashboard's capture: its screenshots only, DASHBOARD_EVIDENCE).
+export const COMMAND_STEPS = ['tests', 'merge_check', 'e2e', 'dashboard_screenshots'] as const;
 export type CommandStep = (typeof COMMAND_STEPS)[number];
 // Why a file of an attempt is not attached, each a fixed text: the redaction could not be built,
 // the text shows a home dotfile or an environment dump (Redactor.withholds), the file could not be
@@ -462,6 +464,14 @@ export function commandResult(step: CommandStep, iteration: number, outcome: Com
   });
 }
 
+// The dashboard's capture of the job's iteration (src/result-evidence.ts saveDashboardScreenshots):
+// a pass whose evidence is its screenshots, its seconds from its own start and end, every other
+// measurement null.
+export function dashboardScreenshotsResult(iteration: number, evidence: readonly ResultEvidence[], times: { startedAt: string; endedAt: string }, attempt: string): ReviewResult {
+  const metrics = metricsOf({ ...times, role: 'only' }, { freeText: (text) => text });
+  return result(DASHBOARD_STEP, iteration, 'pass', [], metrics, attempt, { ...NONE_BEYOND, evidence: [...evidence] });
+}
+
 // One item of a Claude review or gate verdict: its severity (major when missing), its path (an
 // unambiguous path:line split), and its problem with what is expected.
 export function itemFinding(item: ReviewItem, source: string, scrub: Scrub): ResultFinding {
@@ -587,21 +597,36 @@ export const SUMMARY_EVIDENCE = 'summary.txt';
 export const screenshotEvidence = (position: number): string => `failed-${position}.png`;
 const SCREENSHOT_EVIDENCE = /^failed-[1-9][0-9]*\.png$/u;
 
-// Whether a file named name in an attempt's folder may be evidence of kind for step: a log of any
-// command step under any plain name; a summary or a screenshot of an e2e attempt only, under its
-// own name.
+// The dashboard's capture (src/dashboard-screenshots.ts): its step and producer, the name of its
+// N-th screenshot (1-based, in the order of its expected labels), and the note of each, the page's
+// URL hash and the theme it was drawn in: "#board [light]".
+export const DASHBOARD_STEP = 'dashboard_screenshots';
+export const dashboardEvidence = (position: number): string => `dashboard-${position}.png`;
+const DASHBOARD_EVIDENCE = /^dashboard-[1-9][0-9]*\.png$/u;
+export const DASHBOARD_NOTE = /^#\S+ \[(?:light|dark)\]$/u;
+
+// Whether a file named name in an attempt's folder may be evidence of kind for step: a screenshot
+// of the dashboard's capture, under its own name, and nothing else of it; a log of any other command
+// step under any plain name; a summary or a screenshot of an e2e attempt only, under its own name.
 function evidenceNamed(kind: unknown, name: string, step: ResultStep | DeliveryStep): kind is EvidenceKind {
+  if (step === DASHBOARD_STEP) {
+    return kind === 'screenshot' && DASHBOARD_EVIDENCE.test(name);
+  }
   if (kind === 'log') {
     return EVIDENCE_NAME.test(name);
   }
   return step === 'e2e' && ((kind === 'summary' && name === SUMMARY_EVIDENCE) || (kind === 'screenshot' && SCREENSHOT_EVIDENCE.test(name)));
 }
 
-// An evidence entry as read back: a file directly in the attempt's own folder, named as its kind is.
+// An evidence entry as read back: a file directly in the attempt's own folder, named as its kind is;
+// a screenshot of the dashboard's capture made by it, with a page and theme as its note.
 function readEvidence(value: unknown, step: ResultStep | DeliveryStep, attempt: string): ResultEvidence | undefined {
   const folder = evidenceFolder(step, attempt);
   if (!isObject(value) || typeof value.path !== 'string' || !value.path.startsWith(folder) || !evidenceNamed(value.kind, value.path.slice(folder.length), step)
     || typeof value.note !== 'string' || typeof value.producer !== 'string' || typeof value.created_at !== 'string' || !Number.isFinite(Date.parse(value.created_at))) {
+    return undefined;
+  }
+  if (step === DASHBOARD_STEP && (value.producer !== DASHBOARD_STEP || !DASHBOARD_NOTE.test(value.note))) {
     return undefined;
   }
   return { kind: value.kind as EvidenceKind, path: value.path, note: value.note, producer: value.producer, created_at: value.created_at };
@@ -645,6 +670,11 @@ function readBeyond(value: Record<string, unknown>, step: ResultStep | DeliveryS
   const kept = omissions.map(readOmission);
   const files = evidence.map((entry) => readEvidence(entry, step, attempt));
   if (kept.some((entry) => entry === undefined) || files.some((entry) => entry === undefined)) {
+    return undefined;
+  }
+  // The dashboard's capture names each page and theme once, each file once.
+  const unique = (values: readonly string[]): boolean => new Set(values).size === values.length;
+  if (step === DASHBOARD_STEP && !(unique(files.map((entry) => entry!.note)) && unique(files.map((entry) => entry!.path)))) {
     return undefined;
   }
   return {

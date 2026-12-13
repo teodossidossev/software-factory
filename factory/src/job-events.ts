@@ -103,6 +103,8 @@ export type EventRecord = { ts: string; iteration: number } & (
   | { type: 'mr_edited'; action: 'saved' | 'reset' | 'factory_new'; branch?: string; base?: string }
   | import('./test-command.js').TestsEvent // the test step's: waiting for the test lane or running without it, the run started, how it ended or its Accept
   | import('./e2e-command.js').E2eEvent // the e2e step's: waiting for the host-wide lock, the run started, how it ended or its Accept
+  // MR preparation's dashboard capture published its screenshots (src/execution/dashboard-screenshots-step.ts): the attempt's id and how many.
+  | { type: 'dashboard_screenshots'; attempt: string; shots: number }
   // skills: what a job uses, once at its start (src/skills.ts); skill_missing: the Implementer's session listed no such skill (its slash command reached the model as plain text).
   | import('./skills.js').SkillsEvent | { type: 'skill_missing'; skill: string }
   | import('./quick-fix.js').QuickFixEvent // a quick fix asked, then quick (no review) or full (the review round)

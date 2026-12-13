@@ -11,13 +11,14 @@
 //   switch and the author, Claude leading both.
 // - claude and codex: each provider's model and effort; each omitted field inherits its setting on its
 //   own (SF_REVIEW_MODEL, SF_REVIEW_EFFORT, SF_CODEX_MODEL, SF_CODEX_EFFORT).
-// The plan revision keeps the gate's Codex settings (codexSettings), whatever the policy says.
+// The plan revision runs with the gate's Codex settings (codexSettings) under its own patch
+// (revisionPatch, src/plan-revision-settings.ts), whatever the plan check's policy says.
 import type { Config, CodexEffort, ReviewEffort } from './config.js';
 import { FactoryError } from './errors.js';
 import type { CheckOptions } from './task-check.js';
 import type { CodexCheckSettings } from './task-check-codex.js';
 import { type EffectiveWorkflow, formatDiagnostic, loadWorkflow, WorkflowError } from './workflow.js';
-import { TASK_CHECK_STAGE, type TaskCheckExecutor } from './workflow-schema.js';
+import { PLAN_REVISION_POLICY_FIELDS, PLAN_REVISION_STAGE, type PlanRevisionPatch, TASK_CHECK_STAGE, type TaskCheckExecutor } from './workflow-schema.js';
 
 export type { TaskCheckExecutor } from './workflow-schema.js';
 
@@ -45,33 +46,47 @@ export function codexSettings(config: Pick<Config, 'gate' | 'codexModel' | 'code
 
 // A workspace's plan check policy as its effective workflow states it; an omitted field is undefined
 // (enabled: true).
+// revisionPatch: the plan revision's patch the same workflow declares on its plan_revision stage
+// (src/plan-revision-settings.ts reads it); absent when it declares none.
 export interface TaskCheckPolicy {
   enabled: boolean;
   executor: TaskCheckExecutor | undefined;
   claude: { model?: string; effort?: ReviewEffort };
   codex: { model?: string; effort?: CodexEffort };
+  revisionPatch?: PlanRevisionPatch;
 }
 
 // The policy of a workflow without a task_check stage, or a stage that states none.
 export const DEFAULT_TASK_CHECK_POLICY: TaskCheckPolicy = { enabled: true, executor: undefined, claude: {}, codex: {} };
 
-// The policy an effective workflow's task_check planning stage carries.
+// The plan revision's patch an effective workflow's plan_revision stage declares; undefined for none.
+function revisionPatchOf(workflow: EffectiveWorkflow): PlanRevisionPatch | undefined {
+  const stage = workflow.planning?.stages.find((item) => item.id === PLAN_REVISION_STAGE);
+  const declared = PLAN_REVISION_POLICY_FIELDS.filter((field) => stage?.[field] !== undefined).map((field) => [field, stage![field]]);
+  return declared.length === 0 ? undefined : Object.fromEntries(declared) as PlanRevisionPatch;
+}
+
+// The policy an effective workflow's task_check planning stage carries, with its revision's patch.
 export function policyOf(workflow: EffectiveWorkflow): TaskCheckPolicy {
   const stage = workflow.planning?.stages.find((item) => item.id === TASK_CHECK_STAGE);
+  const revisionPatch = revisionPatchOf(workflow);
+  const revision = revisionPatch === undefined ? {} : { revisionPatch };
   if (stage === undefined) {
-    return DEFAULT_TASK_CHECK_POLICY;
+    return { ...DEFAULT_TASK_CHECK_POLICY, ...revision };
   }
   const provider = <T extends { model?: string; effort?: string }>(fields: T | undefined): T => ({
     ...(fields?.model !== undefined ? { model: fields.model } : {}), ...(fields?.effort !== undefined ? { effort: fields.effort } : {}),
   }) as T;
-  return { enabled: stage.enabled ?? true, executor: stage.executor, claude: provider(stage.claude), codex: provider(stage.codex) };
+  return { enabled: stage.enabled ?? true, executor: stage.executor, claude: provider(stage.claude), codex: provider(stage.codex), ...revision };
 }
 
 // The workspace's plan check policy, from its effective workflow as loadWorkflow reads it now (its
-// overlay in configRoot over the template, no Task's overrides). Throws what loadWorkflow throws: a
-// WorkflowError with its diagnostics, a FactoryError for a name that is not valid.
+// overlay in configRoot over the template, no Task's overrides), the plan revision's cap checked
+// against the workspace's workspaces.json entry (loadWorkflow's 'registry'). Throws what loadWorkflow
+// throws: a WorkflowError with its diagnostics (a missing cap or an unreadable registry included), a
+// FactoryError for a name that is not valid.
 export async function resolveTaskCheckPolicy(workspace: string, configRoot: string): Promise<TaskCheckPolicy> {
-  return policyOf((await loadWorkflow(workspace, configRoot)).workflow);
+  return policyOf((await loadWorkflow(workspace, configRoot, undefined, undefined, 'registry')).workflow);
 }
 
 // What a workspace's policy means for its automatic checks, the run queue and the plan revision: on,

@@ -38,7 +38,7 @@ import { FactoryError } from './errors.js';
 import { configDir, type Workspace } from './registry.js';
 import { parseFrontMatter, TASK_DIR, type TaskReview } from './task-file.js';
 import { taskWorkflow } from './task-workflow.js';
-import { type CheckedLayer, type Diagnostic, type Layer, type LayerHook, type LoadedWorkflow, loadWorkflow, validateEffectiveWorkflow, WorkflowError } from './workflow.js';
+import { type CapCheck, type CheckedLayer, type Diagnostic, type Layer, type LayerHook, type LoadedWorkflow, loadWorkflow, validateEffectiveWorkflow, WorkflowError } from './workflow.js';
 import { type Floor, type FloorReport, validateQualityFloor } from './workflow-quality.js';
 import { type Group, isGroup, type Step, type Template } from './workflow-schema.js';
 
@@ -358,15 +358,16 @@ function fingerprints(workflow: Template, workspace: Workspace): Record<string, 
 // The workspace's effective workflow from the Task's text (content) and its review key, checked at
 // every layer, each layer settled and its quality floor validated: the loaded workflow, the settled
 // layers with their floor reports, and the floor gaps allowed. source: the settings folder
-// (configDir() by default) and the overlay's text to check instead of its file's (loadWorkflow's
-// supplied). A WorkflowError carries the diagnostics (the file, the field or the Task's entry, the
+// (configDir() by default), the overlay's text to check instead of its file's (loadWorkflow's
+// supplied) and the plan revision's cap check (loadWorkflow's caps: the editor's; a job's snapshot
+// passes none). A WorkflowError carries the diagnostics (the file, the field or the Task's entry, the
 // reason), never a supplied value.
 export async function validateWorkflowLayers(
-  workspace: Workspace, config: Config, content: string, review: TaskReview | undefined, source?: { configRoot: string; overlay?: { text: string } },
+  workspace: Workspace, config: Config, content: string, review: TaskReview | undefined, source?: { configRoot: string; overlay?: { text: string }; caps?: CapCheck },
 ): Promise<{ loaded: LoadedWorkflow; settled: Settled; floorGaps: WorkflowSnapshotV1['floor_gaps'] }> {
   const ticket = parseFrontMatter(content)?.get('ticket');
   const task = taskWorkflow(content, ticket === undefined ? 'Task file' : `${TASK_DIR}/${ticket}.md`);
-  const loaded = await loadWorkflow(workspace.name, source?.configRoot ?? configDir(), task, source?.overlay);
+  const loaded = await loadWorkflow(workspace.name, source?.configRoot ?? configDir(), task, source?.overlay, source?.caps);
   const settled = settle(loaded.layers, workspace, config, review);
   const reviewGap = settled.reports.some((report) => report.gaps.some((gap) => gap.floor === 'review'));
   const othersHold = settled.reports.every((report) => report.gaps.every((gap) => gap.floor === 'review'));

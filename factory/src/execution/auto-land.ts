@@ -6,8 +6,9 @@
 // from handed_over, no cut-off hand-over step; every lands_after ticket merged (Setup.dependencyStates, fresh), a builds_on ticket merged and moved off; its
 // prepared commit's tree the reviewed commit_tree, or its change from the target it was prepared on exactly the reviewed change (auto-land-evidence.ts);
 // the review proved by the iteration's unified results (a gate's Accept waives the findings it named, no other); the test and e2e commands, when configured,
-// proved passed on the reviewed tree with the command configured now: on classic by the iteration's record and its embedded output, else (and on the workflow
-// engine) by the unified results (a pass, a reuse on the same tree and command, or a failure the user accepted) and a readable evidence file.
+// proved passed with the command configured now: on classic by the iteration's record and its embedded output, on the reviewed tree or the prepared commit's
+// (the record and its attachment on one tree), else (and on the workflow engine) on the reviewed tree by the unified results (a pass, a reuse on the same tree
+// and command, or a failure the user accepted) and a readable evidence file.
 // Anything missing stays with the user. Order: the latest readiness, oldest first (else the push's time, else updated_at), then workspace and ticket.
 // The claim, under the operation lock with the job read again, creates <stateDir>/auto-land/<id>.json exclusively before any effect (id: the SHA-256 hex of
 // [workspace, ticket, created_at, iteration, sha]); a record not finished owns the slot and its ticket (Start, Reset, the Archive, Merged — archive, the pass of
@@ -387,16 +388,17 @@ export class AutoLand {
     if (meta === undefined || tree === undefined) {
       return 'the reviewed iteration has no recorded tree';
     }
+    // The prepared tree is the tree of sha, the commit the claim names and the landing pushes.
     const change = await changeProof(workspace.workCheckout, job, meta, sha);
-    if (change !== undefined) {
-      return change;
+    if (change.missing !== undefined) {
+      return change.missing;
     }
     const review = await this.#reviewProof(job);
     if (review !== undefined) {
       return review;
     }
     for (const [check, command] of [['tests', workspace.testCommand], ['e2e', workspace.e2eCommand]] as const) {
-      const missing = command === undefined ? undefined : await commandProof(jobs, job, check, tree, command);
+      const missing = command === undefined ? undefined : await commandProof(jobs, job, check, tree, command, change.preparedTree);
       if (missing !== undefined) {
         return missing;
       }

@@ -17,7 +17,8 @@
 // review key, the quality floor at each layer, the registry's commands for the floor's facts), with
 // the plan revision's cap checked against the registered entry (loadWorkflow's caps), and
 // answer the declared effective workflow's projection (src/dashboard-workflow.ts
-// projectWorkflowView), the one the Workflow page reads. Preview reads no file of the workspace's.
+// projectWorkflowView, with the workspace's registry entry and the service's Config), the one the
+// Workflow page reads. Preview reads no file of the workspace's.
 // A refused draft is overlay_invalid with the first diagnostic's message only (Preview adds its
 // one-based line and column when they point into the overlay itself); never a supplied value.
 //
@@ -32,7 +33,7 @@ import { type FileHandle, mkdir, open } from 'node:fs/promises';
 import { join } from 'node:path';
 import { writeFileAtomic } from './atomic.js';
 import type { Config } from './config.js';
-import { projectWorkflowView, workflowCheckSettings, type WorkflowViewProjection } from './dashboard-workflow.js';
+import { projectWorkflowView, type WorkflowViewProjection } from './dashboard-workflow.js';
 import { FactoryError } from './errors.js';
 import { withLock } from './pid-lock.js';
 import { loadRegistry, resolveWorkspace, WORKSPACE_NAME_PATTERN, type Workspace } from './registry.js';
@@ -197,7 +198,7 @@ async function checkDraft(workspace: string, content: string, { config, configRo
   }
   const entry = workspaces[workspace]!;
   const { loaded } = await validateWorkflowLayers(resolved, config, '', undefined, { configRoot, overlay: { text: content }, caps: { rounds: entry.plan_revision?.rounds } });
-  return projectWorkflowView(workspace, loaded, entry, workflowCheckSettings(config));
+  return projectWorkflowView(workspace, loaded, entry, config);
 }
 
 // The draft checked without reading or writing the workspace's overlay: its projection, or the

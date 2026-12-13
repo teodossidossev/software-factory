@@ -139,6 +139,27 @@ export interface Config {
   queueMaxLoad?: number;
   queueMinMemoryGb?: number;
   queueMinDiskGb?: number;
+  // Where each setting of SOURCED_SETTINGS comes from, by its environment name (the Workflow page's
+  // settings, src/dashboard-workflow.ts): environment when the environment loadConfig read (the
+  // environment file's values merged in by loadEnvFile included) sets it to a nonempty value, default
+  // when it is missing or empty. loadConfig always sets it; a Config made by hand may leave it out
+  // (each source then not known).
+  sources?: Readonly<Partial<Record<SourcedSetting, 'environment' | 'default'>>>;
+}
+
+// The settings whose source Config.sources records: those the Workflow page resolves for a
+// workflow's planning stages, action bindings and caps (src/dashboard-workflow.ts).
+export const SOURCED_SETTINGS = [
+  'SF_MODEL', 'SF_MAX_TURNS', 'SF_TURN_LIMIT_CONTINUES', 'SF_FIX_SESSION', 'SF_MAX_ITERATIONS', 'SF_REVIEW_MODEL', 'SF_REVIEW_EFFORT', 'SF_REVIEW_MAX_TURNS',
+  'SF_CODEX_MODEL', 'SF_CODEX_EFFORT', 'SF_GATE_TIMEOUT_MS', 'SF_GATE_MAX_TOKENS', 'SF_GATE_MAX_ROUNDS', 'SF_TEST_TIMEOUT_MS', 'SF_TEST_LANE', 'SF_E2E_TIMEOUT_MS',
+  'SF_HANDOFF', 'SF_TASK_CHECK_AUTO', 'SF_TASK_CHECK_MAX_TURNS', 'SF_TASK_CHECK_CODEX', 'SF_PLANNING_DIR', 'SF_MAX_JOBS', 'SF_QUEUE_MAX_LOAD', 'SF_QUEUE_MIN_MEMORY_GB',
+  'SF_QUEUE_MIN_DISK_GB',
+] as const;
+export type SourcedSetting = (typeof SOURCED_SETTINGS)[number];
+
+// Each setting of SOURCED_SETTINGS: environment when env sets it to a nonempty value, else default.
+export function settingSources(env: NodeJS.ProcessEnv = process.env): Record<SourcedSetting, 'environment' | 'default'> {
+  return Object.fromEntries(SOURCED_SETTINGS.map((name) => [name, (env[name] ?? '') !== '' ? 'environment' : 'default'])) as Record<SourcedSetting, 'environment' | 'default'>;
 }
 
 // The gate: on with its Codex executable, or off with why (missing: no executable was found).
@@ -691,5 +712,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     queueMaxLoad: resourceSetting(env, 'SF_QUEUE_MAX_LOAD', defaultQueueMaxLoad()),
     queueMinMemoryGb: resourceSetting(env, 'SF_QUEUE_MIN_MEMORY_GB', DEFAULT_QUEUE_MIN_MEMORY_GB),
     queueMinDiskGb: resourceSetting(env, 'SF_QUEUE_MIN_DISK_GB', DEFAULT_QUEUE_MIN_DISK_GB),
+    sources: settingSources(env),
   };
 }

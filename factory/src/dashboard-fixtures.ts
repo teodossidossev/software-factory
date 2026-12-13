@@ -10,6 +10,7 @@
 // Also the pages a capture takes, each with what it shows of this data once it is drawn (PAGES).
 /// <reference path="../web/types.d.ts" />
 import { readFileSync } from 'node:fs';
+import { loadConfig } from './config.js';
 import { projectWorkflowView } from './dashboard-workflow.js';
 import { PACKAGE_ROOT } from './package-root.js';
 import { buildWorkflow } from './workflow.js';
@@ -343,7 +344,7 @@ const PINS: PinsView = { pins: [] };
 // The installed classic workflow, as the Workflow page shows it for the fixture's workspace.
 function workflowView(): WorkflowViewPayload {
   const text = readFileSync(new URL('workflows/classic.yaml', PACKAGE_ROOT), 'utf8');
-  return { workspaces: [WS], selection: projectWorkflowView(WS, buildWorkflow('classic', text)), can_edit_overlay: false };
+  return { workspaces: [WS], selection: projectWorkflowView(WS, buildWorkflow('classic', text), { read_checkout: '/fixture' }, loadConfig({})), can_edit_overlay: false };
 }
 
 // ---------- The replies ----------

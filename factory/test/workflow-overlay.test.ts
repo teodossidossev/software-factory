@@ -17,7 +17,7 @@ import { chmod, link, mkdir, readdir, readFile, rm, stat, symlink, writeFile } f
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import type { Config } from '../src/config.js';
+import { type Config, settingSources } from '../src/config.js';
 import { NOT_SHOWN, readWorkflowView } from '../src/dashboard-workflow.js';
 import { FactoryError } from '../src/errors.js';
 import { saveRegistry } from '../src/registry.js';
@@ -120,6 +120,35 @@ test('Preview: a valid draft\'s projection is the one the Workflow page reads on
   assert.equal((await previewWorkflowOverlay('app', STARTER, service)).valid, true);
   for (const reply of [schema, graph, floor]) {
     assert.ok(!JSON.stringify(reply).includes('SENTINEL') && !JSON.stringify(reply).includes(root));
+  }
+});
+
+test('SF-416: GET, Preview and Save answer the same projection: the policy, a nondefault cap with its source, the revision settings with and without the workspace\'s policy, a model patch, Simplify off and an insert', async () => {
+  const { root, repo } = await settings('ov-parity');
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, plan_revision: { rounds: 4 } }, web: { read_checkout: repo } } }, root);
+  const config: Config = { ...CONFIG, maxIterations: 7, model: 'claude-opus-5-5', sources: { ...settingSources({}), SF_MAX_ITERATIONS: 'environment', SF_MODEL: 'environment' } };
+  const service: OverlayService = { config, configRoot: root };
+  const draft = [
+    STARTER.trimEnd(), 'planning:', '  task_check:', '    executor: both', 'steps:', '  implement:', '    model: claude-opus-4-1', '  simplify:', '    enabled: false',
+    'insert_after:', '  - after: clean', '    step: {id: lint_check, executor: command, action: tests, command: tests, lock: null, ports: []}', '',
+  ].join('\n');
+  for (const workspace of ['app', 'web']) {
+    const preview = await previewWorkflowOverlay(workspace, draft, service);
+    assert.equal(preview.valid, true, workspace);
+    const saved = await saveWorkflowOverlay(workspace, draft, null, service);
+    const view = await readWorkflowView(workspace, root, false, config);
+    assert.deepEqual(preview.valid && preview.projection, view?.selection, workspace);
+    assert.deepEqual(saved.projection, view?.selection, workspace);
+    const selection = view?.selection;
+    assert.ok(selection?.state === 'ok');
+    const rows = Object.fromEntries(selection.settings.map((row) => [row.name, [row.value, row.source]]));
+    // The revision's settings: the workspace's own, or not known without its policy.
+    assert.deepEqual([rows['plan_revision.rounds'], rows['plan_revision.force_majors']], workspace === 'app' ? [[4, 'workspaces.json'], [false, 'default']] : [[null, null], [null, null]]);
+    // The nondefault cap, resolved and with its source; the model setting with its own.
+    assert.deepEqual([selection.transitions[0]!.resolved_cap, rows.SF_MAX_ITERATIONS, rows.SF_MODEL], [7, [7, 'environment'], ['claude-opus-5-5', 'environment']]);
+    const step = (id: string) => selection.nodes.find((node): node is Extract<typeof node, { type: 'step' }> => node.type === 'step' && node.id === id)!;
+    assert.deepEqual([step('implement').model, step('implement').model_from, step('simplify').enabled, step('lint_check').origin], ['claude-opus-4-1', 'step', false, 'inserted']);
+    assert.equal(selection.planning!.stages.find((stage) => stage.id === 'task_check')!.policy!.executor.value, 'both');
   }
 });
 

@@ -1,36 +1,42 @@
-// The Workflow page in workflow-view.js and workflow-graph.js, run under node:vm against the fake
+// The Workflow page in workflow-planning.js and workflow-view.js, run under node:vm against the fake
 // page of test/support/fake-dom.ts: #workflow, the Workflow tab right after Goals and the page
 // select's option open it and read api/workflows; Back and Escape; a workspace change reads again,
-// clearing the graph, the inspector and the definition, and an older answer or one to a page left
-// is dropped; the choice is kept on a later open; the loading, empty, error and invalid states with
-// Retry. The graph: the declared order, a parallel group's fork and join bars around its branches,
-// a nested group's frame, conditional, optional and disabled steps marked, explicit transitions
-// labelled with their ID, condition and cap, backward and self edges told apart, and no line running
-// through a box but its own two (a transition from a left parallel branch included, and the classic
-// workflow as the server projects it). The inspector says where a model and effort come from. The selection from
-// the graph and from the step buttons (Arrow keys too) is the same in the graph, the inspector and
-// the Definition pane's lines; closing the inspector puts the focus back on the step's button.
-// The Planning band of workflow-planning.js above the job and the Start gate: the stages on one
-// rail, the actors' tags and dots, sub-steps, the loop's bracket and label, IDs behind their toggle,
-// settings only in a stage's detail. Script checks, not browser acceptance.
+// clearing the rail and the details, and an older answer or one to a page left is dropped; an
+// explicit choice is remembered (sf-workflow-workspace), a remembered one the server no longer knows
+// is removed and the default read silently; the loading, empty, error and invalid states with Retry.
+// The rail (SF-416): the planning, the Start rule and the job in the effective order, sequential
+// groups flattened, parallel groups as cards with their join, the classic names, actors as tags,
+// dots, disabled steps; every route a bracket in the gutter (shared when rows, direction and cap
+// match, split otherwise, on lanes of their own where they overlap, a compact loop on one row) with
+// its words beside the row it leaves; "Who does what" highlights an actor; the keyboard moves the
+// selection; the details panel in its order, IDs only with Show step IDs; the YAML pane's keys and
+// the selected step's lines. Then the overlay's editor (SF-404): its validated draft drawn on the
+// same rail, the preview message while pending, refused or stale; Save, Reload and Cancel. Script
+// checks, not browser acceptance.
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { loadConfig } from '../src/config.js';
 import { readWorkflowView } from '../src/dashboard-workflow.js';
 import { saveRegistry } from '../src/registry.js';
 import { type FakeElement, type FetchRequest, loadPage, type Page } from './support/fake-dom.js';
 
 const STATIC_DIR = new URL('../../static/', import.meta.url);
 
+// A projected step; template_when follows when unless given (the template's own condition).
 function stepNode(id: string, parent: string, extra: Record<string, unknown> = {}) {
-  return {
-    type: 'step', id, parent, executor: 'claude', executor_kind: 'agent', action: id, model: null, model_from: 'undeclared', effort: null, effort_from: 'undeclared', when: null, session: null, escalate: null,
+  const step = {
+    type: 'step', id, parent, origin: 'template', overlay_paths: [`steps.${id}.model`], executor: 'claude', executor_kind: 'agent', executor_handler: 'claude', action: id, action_handler: id,
+    action_settings: [], model: null, model_from: 'undeclared', effort: null, effort_from: 'undeclared', when: null, session: null, escalate: null,
     skills: [], principles: [], timeout_ms: null, budget: null, optional: false, enabled: true, floor: null, command: null, lock: null, ports: [], ...extra,
   };
+  return { ...step, template_when: Object.hasOwn(extra, 'template_when') ? extra.template_when : step.when };
 }
 const groupNode = (id: string, kind: string, parent: string | null) => ({ type: 'group', id, kind, join: kind === 'parallel' ? 'all_pass' : null, parent });
+const edge = (id: string, from: string, status: string, to: string, cap: number | null, direction: string, extra: Record<string, unknown> = {}) =>
+  ({ id, from, status, to, when: null, cap, resolved_cap: cap, direction, ...extra });
 
 // A YAML text with one block of lines per step, and each step's line range.
 function yamlOf(steps: string[]): { yaml: string; lines: Record<string, { start: number; end: number }> } {
@@ -48,31 +54,33 @@ const LIMITS = {
   implementer_turn_limit_continues: 1, review_max_turns: 60, gate_token_budget: { tokens_per_block: 5_000_000, changed_lines_per_block: 2000 },
 };
 
-// app: nested groups, a parallel join, a disabled optional conditional step, and backward,
-// forward, conditional and self transitions.
+// app: a parallel group with a nested sequence (its steps the group's cards), a disabled optional
+// conditional step, an inserted step, and routes back (capped, from a card, into a card, uncapped),
+// forward and onto one row.
 function appSelection() {
   const nodes = [
     groupNode('job', 'sequential', null),
-    stepNode('implement', 'job', { session: 'fresh', model_from: 'default' }),
-    stepNode('fix', 'job', { when: 'fix_due = true', session: { resume: 'implement' } }),
+    stepNode('implement', 'job', { session: 'fresh', model_from: 'default', action_handler: 'implement' }),
+    stepNode('fix', 'job', { when: 'fix_due = true', session: { resume: 'implement' }, action_handler: 'fix' }),
     groupNode('review_round', 'parallel', 'job'),
     stepNode('claude_review', 'review_round', { model_from: 'setting', effort_from: 'setting', optional: true, floor: 'review', skills: ['code-review'], principles: ['small'] }),
     groupNode('checks', 'sequential', 'review_round'),
-    stepNode('lint', 'checks', { executor: 'command', executor_kind: 'command', command: 'lint', lock: null, ports: [] }),
-    stepNode('tests', 'checks', { executor: 'command', executor_kind: 'command', command: 'tests', lock: 'e2e', ports: [9000, 9001], timeout_ms: 600000, floor: 'tests' }),
+    stepNode('lint', 'checks', { executor: 'command', executor_kind: 'command', executor_handler: 'command', command: 'lint', lock: null, ports: [], origin: 'inserted', overlay_paths: ['insert_after[].step'] }),
+    stepNode('tests', 'checks', { executor: 'command', executor_kind: 'command', executor_handler: 'command', command: 'tests', lock: 'e2e', ports: [9000, 9001], timeout_ms: 600000, floor: 'tests' }),
     stepNode('simplify', 'job', { when: '<b>simplify_due</b> = true', optional: true, enabled: false, effort: 'high', effort_from: 'step', escalate: true, budget: { cost_usd: 2, codex_tokens: null } }),
-    stepNode('commit', 'job', { executor: 'builtin', executor_kind: 'builtin' }),
+    stepNode('commit', 'job', { executor: 'builtin', executor_kind: 'builtin', executor_handler: 'builtin' }),
   ];
   return {
-    workspace: 'app', state: 'ok', template_id: 'classic', schema_version: 1, overlay: true, planning: null, nodes, limits: LIMITS,
+    workspace: 'app', state: 'ok', template_id: 'classic', schema_version: 1, overlay: true, planning: null, nodes, limits: LIMITS, settings: [],
     transitions: [
-      { id: 'review_fix', from: 'review_round', status: 'findings', to: 'fix', when: null, cap: { setting: 'SF_MAX_ITERATIONS' }, direction: 'backward' },
-      // From the left branch of review_round, with the checks branch beside it.
-      { id: 'review_retry', from: 'claude_review', status: 'fail', to: 'implement', when: null, cap: 1, direction: 'backward' },
-      // Into the inner sequence of the right branch, from below it.
-      { id: 'recheck', from: 'simplify', status: 'findings', to: 'lint', when: null, cap: 2, direction: 'backward' },
-      { id: 'simplify_failed', from: 'simplify', status: 'fail', to: 'commit', when: 'claude_review is findings (blocking major)', cap: null, direction: 'forward' },
-      { id: 'commit_again', from: 'commit', status: 'fail', to: 'commit', when: null, cap: 3, direction: 'self' },
+      edge('review_fix', 'review_round', 'findings', 'fix', 3, 'backward', { cap: { setting: 'SF_MAX_ITERATIONS' } }),
+      // From a card of review_round: its group's row.
+      edge('review_retry', 'claude_review', 'fail', 'implement', 1, 'backward'),
+      // Into a card of review_round (the inner sequence of its second branch).
+      edge('recheck', 'simplify', 'findings', 'lint', 2, 'backward'),
+      edge('simplify_failed', 'simplify', 'fail', 'commit', null, 'forward', { when: 'claude_review is findings (blocking major)' }),
+      edge('fix_again', 'fix', 'fail', 'implement', null, 'backward'),
+      edge('commit_again', 'commit', 'fail', 'commit', 3, 'self'),
     ],
     ...yamlOf(['implement', 'fix', 'claude_review', 'lint', 'tests', 'simplify', 'commit']),
   };
@@ -81,8 +89,8 @@ function appSelection() {
 // web: a different definition, two steps and no transitions.
 function webSelection() {
   return {
-    workspace: 'web', state: 'ok', template_id: 'classic', schema_version: 1, overlay: false, planning: null, limits: LIMITS, transitions: [],
-    nodes: [groupNode('job', 'sequential', null), stepNode('build', 'job'), stepNode('ship', 'job', { executor: 'human', executor_kind: 'human' })],
+    workspace: 'web', state: 'ok', template_id: 'classic', schema_version: 1, overlay: false, planning: null, limits: LIMITS, transitions: [], settings: [],
+    nodes: [groupNode('job', 'sequential', null), stepNode('build', 'job'), stepNode('ship', 'job', { executor: 'human', executor_kind: 'human', executor_handler: 'human' })],
     ...yamlOf(['build', 'ship']),
   };
 }
@@ -97,10 +105,15 @@ function job(ticketName: string, state: string) {
   };
 }
 
+// A localStorage over a map.
+const storageOf = (map: Map<string, string>) => ({
+  getItem: (name: string) => map.get(name) ?? null, setItem: (name: string, value: string) => void map.set(name, value), removeItem: (name: string) => void map.delete(name),
+});
+
 // The page at the hash, with the board's data; GETs of api/workflows stay pending for the test.
-async function openPage(hash: string): Promise<Page> {
+async function openPage(hash: string, globals: Record<string, unknown> = {}): Promise<Page> {
   const jobs = [job('T-1', 'working')];
-  const page = await loadPage(STATIC_DIR, (path) => (path === 'api/jobs' ? { jobs } : undefined));
+  const page = await loadPage(STATIC_DIR, (path) => (path === 'api/jobs' ? { jobs } : undefined), undefined, globals);
   page.location.hash = hash;
   page.document.dispatch('DOMContentLoaded');
   await page.flush();
@@ -116,14 +129,11 @@ async function openPage(hash: string): Promise<Page> {
 const reads = (page: Page): FetchRequest[] => page.requests.filter((request) => request.path.startsWith('api/workflows'));
 const root = (page: Page): FakeElement => page.$('workflow');
 const body = (page: Page): FakeElement => root(page).querySelector('.st-body')!;
-const box = (page: Page, id: string): FakeElement => root(page).querySelectorAll('g[data-wfstep]').find((node) => node.dataset.wfstep === id)!;
-const stepButton = (page: Page, id: string): FakeElement => root(page).querySelectorAll('button[data-wfstep]').find((node) => node.dataset.wfstep === id)!;
-const rect = (node: FakeElement) => {
-  const shape = node.tagName === 'RECT' ? node : node.querySelector('rect')!;
-  return { x: Number(shape.getAttribute('x')), y: Number(shape.getAttribute('y')), w: Number(shape.getAttribute('width')), h: Number(shape.getAttribute('height')) };
-};
+const stepButton = (page: Page, key: string): FakeElement => root(page).querySelectorAll('.wp-railcard button[data-wfstep]').find((node) => node.dataset.wfstep === key)!;
+const railKeys = (page: Page): string[] => root(page).querySelectorAll('.wp-railcard button[data-wfstep]').map((node) => node.dataset.wfstep!);
 const inspector = (page: Page): FakeElement => root(page).querySelector('.wf-inspector')!;
-const inspectorRows = (page: Page): Record<string, string> => {
+const detailsTitle = (page: Page): string => inspector(page).querySelector('h3')!.textContent;
+const settingRows = (page: Page): Record<string, string> => {
   const cells = inspector(page).querySelectorAll('dt, dd');
   const rows: Record<string, string> = {};
   for (let index = 0; index < cells.length; index += 2) {
@@ -131,32 +141,22 @@ const inspectorRows = (page: Page): Record<string, string> => {
   }
   return rows;
 };
-// The transitions whose line runs through a step box other than its source's and destination's,
-// as "<transition> runs through <step>"; a line's parts are straight.
-function crossings(page: Page, transitions: ReadonlyArray<{ id: string; from: string; to: string }>): string[] {
-  const found: string[] = [];
-  const steps = root(page).querySelectorAll('g[data-wfstep]').map((node) => ({ id: node.dataset.wfstep!, r: rect(node) }));
-  for (const edge of transitions) {
-    const line = root(page).querySelectorAll('g[data-wfedge]').find((node) => node.dataset.wfedge === edge.id)!;
-    const numbers = line.querySelector('path')!.getAttribute('d')!.match(/-?[\d.]+/g)!.map(Number);
-    const points = numbers.flatMap((value, index) => (index % 2 === 0 ? [{ x: value, y: numbers[index + 1]! }] : []));
-    points.slice(1).forEach((point, index) => {
-      const previous = points[index]!;
-      assert.ok(point.x === previous.x || point.y === previous.y, `${edge.id}: a straight part`);
-      for (const { id, r } of steps.filter((step) => step.id !== edge.from && step.id !== edge.to)) {
-        const through = point.y === previous.y
-          ? point.y > r.y && point.y < r.y + r.h && Math.max(point.x, previous.x) > r.x && Math.min(point.x, previous.x) < r.x + r.w
-          : point.x > r.x && point.x < r.x + r.w && Math.max(point.y, previous.y) > r.y && Math.min(point.y, previous.y) < r.y + r.h;
-        if (through) {
-          found.push(`${edge.id} runs through ${id}`);
-        }
-      }
-    });
-  }
-  return found;
-}
-
 const marked = (page: Page): string[] => root(page).querySelectorAll('.wf-yaml li.hl').map((line) => line.querySelector('code')!.textContent);
+const control = (page: Page, name: string): FakeElement | undefined => root(page).querySelectorAll('button, select, textarea, input').find((node) => node.dataset.wf === name);
+// The rows of a band, by their data-wfrow.
+const rowsOf = (page: Page, band: string): FakeElement[] => root(page).querySelectorAll('.wp-band').find((node) => node.getAttribute('aria-label') === band)!.querySelectorAll('li.wp-stage');
+const rowOf = (page: Page, id: string): FakeElement => root(page).querySelectorAll('li.wp-stage').find((node) => node.dataset.wfrow === id)!;
+// A row's own children of a class (not its sub-steps' or cards').
+const own = (row: FakeElement, className: string): FakeElement[] => (row.children as FakeElement[]).filter((node) => 'classList' in node && node.classList.contains(className));
+// Each route label: its routes and its words.
+const labels = (page: Page): Array<[string, string]> => root(page).querySelectorAll('.wp-looplabel').map((node) => [node.dataset.wfroute!, node.textContent]);
+// The bracket pieces of a route (its data-wfroute), by the row they are in: piece class and lane.
+function pieces(page: Page, routes: string): Array<[string, string, string]> {
+  return root(page).querySelectorAll('li.wp-stage').flatMap((row) => row.querySelectorAll('.wp-br').filter((node) => node.parentNode === row && node.dataset.wfroute === routes)
+    .map((node): [string, string, string] => [row.dataset.wfrow!, node.className.replace(/ wp-a-\w+$/, ''), node.style.getPropertyValue('--lane')]));
+}
+// The text a node shows: its own and its children's, a hidden element's left out.
+const shownText = (node: FakeElement): string => (node.hidden ? '' : node.children.map((child) => ('tagName' in child ? shownText(child as FakeElement) : child.textContent)).join(''));
 
 async function openWorkflow(selection: unknown = appSelection()): Promise<Page> {
   const page = await openPage('#workflow');
@@ -165,12 +165,27 @@ async function openWorkflow(selection: unknown = appSelection()): Promise<Page> 
   return page;
 }
 
+// The classic projection of a registry (app with two revision rounds, web without), with
+// SF_MODEL and SF_MAX_ITERATIONS set in the environment.
+async function classic(workspace = 'app') {
+  const config = await mkdtemp(join(tmpdir(), 'sf-workflow-view-'));
+  try {
+    await saveRegistry({ workspaces: { app: { read_checkout: '/srv/app', plan_revision: { rounds: 2 } }, web: { read_checkout: '/srv/web' } } }, config);
+    const data = await readWorkflowView(workspace, config, false, loadConfig({ HOME: config, SF_STATE_DIR: join(config, 'state'), SF_MODEL: 'claude-opus-5-5', SF_MAX_ITERATIONS: '8' }));
+    assert.ok(data?.selection?.state === 'ok');
+    return data.selection;
+  } finally {
+    await rm(config, { recursive: true, force: true });
+  }
+}
+
 test('workflow client: #workflow, the Workflow tab after Goals and the page select open the page and read api/workflows; Back and Escape go to the board', async () => {
   const page = await openPage('#workflow');
   assert.deepEqual([root(page).hidden, page.$('board').hidden, page.$('goals').hidden], [false, true, true]);
   assert.deepEqual(reads(page).map((request) => request.path), ['api/workflows']);
   assert.match(body(page).textContent, /Loading the workflow…/);
-  assert.equal(root(page).querySelector('.jhead .title')!.textContent, 'Workspace workflow');
+  assert.equal(root(page).querySelector('.jhead .title')!.textContent, 'How a ticket reaches main');
+  assert.equal(root(page).getAttribute('aria-label'), 'How a ticket reaches main');
 
   const tabs = page.document.querySelectorAll('.topbar .tabs button').map((tab) => tab.id);
   assert.equal(tabs.indexOf('open-workflow'), tabs.indexOf('open-goals') + 1);
@@ -215,277 +230,412 @@ test('workflow client: #workflow, the Workflow tab after Goals and the page sele
   }
 });
 
-test('workflow client: the graph keeps the declared order, a parallel group between its fork and join bars, a nested group\'s frame, and marks conditional, optional and disabled steps', async () => {
-  const page = await openWorkflow();
-  const head = root(page).querySelector('.jhead')!.textContent;
-  assert.match(head, /app · template classic · schema version 1 · with the workspace overlay/);
-  const pick = root(page).querySelector('select')!;
-  assert.deepEqual([pick.getAttribute('aria-label'), pick.querySelectorAll('option').map((option) => option.textContent), pick.value], ['Workspace', ['app', 'web'], 'app']);
-  const svg = root(page).querySelector('.wf-graph svg')!;
-  assert.deepEqual(svg.querySelectorAll('g[data-wfstep]').map((node) => node.dataset.wfstep), ['implement', 'fix', 'claude_review', 'lint', 'tests', 'simplify', 'commit']);
-
-  // The flow's sequence runs top-down; the parallel branches sit side by side at one height.
-  const [implement, fix, claude, lint, tests, simplify, commit] = ['implement', 'fix', 'claude_review', 'lint', 'tests', 'simplify', 'commit'].map((id) => rect(box(page, id)));
-  assert.ok(implement!.y < fix!.y && fix!.y < claude!.y && claude!.y < simplify!.y && simplify!.y < commit!.y);
-  const frames: Record<string, FakeElement> = Object.fromEntries(svg.querySelectorAll('g[data-wfgroup]').map((node) => [node.dataset.wfgroup!, node]));
-  assert.deepEqual(Object.keys(frames), ['review_round', 'checks']);
-  assert.deepEqual(svg.querySelectorAll('.wg-glabel').map((node) => node.textContent), ['review_round · parallel', 'checks · sequence']);
-  const round = rect(frames.review_round!);
-  const checks = rect(frames.checks!);
-  // checks is the second branch: beside claude_review, and holds lint above tests.
-  assert.equal(checks.x > claude!.x + claude!.w, true);
-  assert.ok(lint!.y < tests!.y && lint!.x >= checks.x && tests!.y + tests!.h <= checks.y + checks.h);
-  for (const inner of [claude!, checks]) {
-    assert.ok(inner.x >= round.x && inner.x + inner.w <= round.x + round.w && inner.y > round.y && inner.y + inner.h < round.y + round.h);
-  }
-  // The fork bar above the branches and the join bar below them, inside the frame, with its rule.
-  const bars = svg.querySelectorAll('line.wg-bar').map((line) => Number(line.getAttribute('y1')));
-  assert.equal(bars.length, 2);
-  assert.ok(bars[0]! < claude!.y && bars[0]! < checks.y && bars[1]! > checks.y + checks.h && bars[1]! < round.y + round.h);
-  assert.deepEqual(svg.querySelectorAll('.wg-join').map((node) => node.textContent), ['join: all pass']);
-  // The declared order: an arrow from each step down to the next, and from the fork to each branch.
-  const orders = svg.querySelectorAll('line.wg-order').map((line) => [Number(line.getAttribute('y1')), Number(line.getAttribute('y2'))]);
-  assert.ok(orders.some(([from, to]) => from === implement!.y + implement!.h && to === fix!.y));
-  assert.ok(orders.some(([from, to]) => from === bars[0] && to === checks.y));
-  assert.ok(orders.some(([from, to]) => from === lint!.y + lint!.h && to === tests!.y));
-
-  // Marks: the conditional step "if", the disabled optional one kept, greyed and marked.
-  assert.equal(box(page, 'fix').querySelector('.wg-mark')!.textContent, 'if');
-  assert.equal(box(page, 'simplify').querySelector('.wg-mark')!.textContent, 'if · optional · disabled');
-  assert.equal(box(page, 'simplify').classList.contains('wg-disabled'), true);
-  assert.equal(box(page, 'implement').querySelector('.wg-mark'), null);
-  assert.equal(box(page, 'tests').querySelector('.wg-sub')!.textContent, 'command · tests');
-  assert.match(stepButton(page, 'simplify').textContent, /simplify · disabled/);
-  // The step buttons follow the nesting.
-  assert.deepEqual(root(page).querySelectorAll('.wf-outline .wf-glabel').map((node) => node.textContent), ['review_round · parallel, join all pass', 'checks · sequence']);
-  // Every string is text: no element comes from a condition's markup; nothing has a style attribute.
-  assert.deepEqual([root(page).querySelectorAll('b').length, root(page).querySelectorAll('[style]').length], [0, 0]);
-});
-
-test('workflow client: a step box is as wide as its longest line and holds its marks on a line of their own; long IDs never overlap a sibling branch', async () => {
-  const long = 'a_very_long_step_identifier_that_goes_on_and_on_and_on';
-  const page = await openWorkflow({
-    workspace: 'app', state: 'ok', template_id: 'classic', schema_version: 1, overlay: true, planning: null, limits: LIMITS, transitions: [],
-    nodes: [
-      groupNode('job', 'sequential', null),
-      groupNode('round', 'parallel', 'job'),
-      stepNode(long, 'round', { action: 'an_action_with_a_rather_long_name_too' }),
-      stepNode('x', 'round', { when: 'fix_due = true', optional: true, enabled: false }),
-      stepNode('plain', 'job'),
-    ],
-    ...yamlOf([long, 'x', 'plain']),
-  });
-  // The ID's 12 px bold and the other lines' 11 px, both monospace (app.css): at most 7.6 and 6.8 px a character.
-  const widths: Record<string, number> = { 'wg-id': 7.6, 'wg-sub': 6.8, 'wg-mark': 6.8 };
-  for (const id of [long, 'x', 'plain']) {
-    const r = rect(box(page, id));
-    const lines = box(page, id).querySelectorAll('text');
-    for (const line of lines) {
-      const x = Number(line.getAttribute('x'));
-      const y = Number(line.getAttribute('y'));
-      assert.ok(x >= r.x && x + line.textContent.length * widths[line.className]! <= r.x + r.w, `${id}: ${line.className} fits across`);
-      assert.ok(y > r.y && y < r.y + r.h, `${id}: ${line.className} fits down`);
-      assert.equal(line.getAttribute('text-anchor'), null, `${id}: ${line.className} starts at the left`);
-    }
-    // Each line has its own height.
-    const ys = lines.map((line) => Number(line.getAttribute('y')));
-    assert.equal(new Set(ys).size, ys.length, id);
-  }
-  assert.ok(rect(box(page, long)).w > 176);
-  // The conditional, optional and disabled step: its marks under its executor and action, inside the box.
-  const marks = box(page, 'x').querySelector('.wg-mark')!;
-  assert.equal(marks.textContent, 'if · optional · disabled');
-  assert.ok(Number(marks.getAttribute('y')) > Number(box(page, 'x').querySelector('.wg-sub')!.getAttribute('y')));
-  assert.equal(rect(box(page, 'plain')).h, 46);
-  assert.ok(rect(box(page, 'x')).h > 46);
-  // The wide branch pushes its sibling right: no overlap.
-  assert.ok(rect(box(page, long)).x + rect(box(page, long)).w < rect(box(page, 'x')).x);
-});
-
-test('workflow client: a group\'s frame is at least as wide as its label; long group IDs in a parallel layout stay inside their frames and never reach a sibling branch', async () => {
-  const outer = 'a_parallel_group_with_a_very_long_identifier_indeed_that_keeps_going';
-  const inner = 'a_nested_sequence_whose_identifier_is_much_longer_than_its_steps';
-  const page = await openWorkflow({
-    workspace: 'app', state: 'ok', template_id: 'classic', schema_version: 1, overlay: true, planning: null, limits: LIMITS, transitions: [],
-    nodes: [
-      groupNode('job', 'sequential', null),
-      groupNode(outer, 'parallel', 'job'),
-      groupNode(inner, 'sequential', outer),
-      stepNode('a', inner),
-      stepNode('b', outer),
-      stepNode('after', 'job'),
-    ],
-    ...yamlOf(['a', 'b', 'after']),
-  });
-  const svg = root(page).querySelector('.wf-graph svg')!;
-  const frame = (id: string) => svg.querySelectorAll('g[data-wfgroup]').find((node) => node.dataset.wfgroup === id)!;
-  // The label's 11 px monospace: at most 6.8 px a character.
-  for (const id of [outer, inner]) {
-    const r = rect(frame(id));
-    const label = frame(id).querySelector('.wg-glabel')!;
-    assert.ok(label.textContent.startsWith(id));
-    const x = Number(label.getAttribute('x'));
-    assert.ok(x >= r.x && x + label.textContent.length * 6.8 <= r.x + r.w, `${id}: the label fits its frame`);
-  }
-  // The nested sequence's frame (and its label) ends before the sibling branch; its step sits centred in it.
-  const nested = rect(frame(inner));
-  const sibling = rect(box(page, 'b'));
-  assert.ok(nested.x + nested.w < sibling.x);
-  const a = rect(box(page, 'a'));
-  assert.ok(Math.abs(a.x + a.w / 2 - (nested.x + nested.w / 2)) < 1);
-  // Both branches inside the outer frame; the graph wide enough for it.
-  const parallel = rect(frame(outer));
-  assert.ok(nested.x > parallel.x && sibling.x + sibling.w < parallel.x + parallel.w);
-  assert.ok(Number(svg.getAttribute('width')) >= parallel.x + parallel.w);
-});
-
-test('workflow client: explicit transitions are labelled with their ID, condition and cap; backward, forward and self edges differ; the table repeats them', async () => {
-  const page = await openWorkflow();
-  const svg = root(page).querySelector('.wf-graph svg')!;
-  const edges: Record<string, FakeElement> = Object.fromEntries(svg.querySelectorAll('g[data-wfedge]').map((node) => [node.dataset.wfedge!, node]));
-  assert.deepEqual(Object.keys(edges).sort(), ['commit_again', 'recheck', 'review_fix', 'review_retry', 'simplify_failed']);
-  assert.deepEqual(Object.entries(edges).map(([id, node]) => [id, node.className]).sort(), [
-    ['commit_again', 'wg-edge wg-self'], ['recheck', 'wg-edge wg-backward'], ['review_fix', 'wg-edge wg-backward'], ['review_retry', 'wg-edge wg-backward'], ['simplify_failed', 'wg-edge wg-forward'],
+test('workflow client (SF-416): the classic workflow on one rail: the title, the lede and the tools; the planning, the Start rule and the job in order, groups flattened or as cards with their join, the classic names, actors, dots and settings lines', async () => {
+  const page = await openWorkflow(await classic());
+  const head = root(page).querySelector('.jhead')!;
+  assert.equal(head.querySelector('.t2')!.textContent, 'From your request to a merge in app. You act at the request, the grilling and the plan approval; after Start only when the factory asks.');
+  assert.deepEqual(head.querySelectorAll('.tools button, .tools select').map((node) => node.dataset.wf), ['workspace', 'yaml']);
+  assert.deepEqual([control(page, 'yaml')!.textContent, control(page, 'yaml')!.getAttribute('aria-pressed')], ['Show YAML', 'false']);
+  // The rail: Planning, the Start rule, the job.
+  const rail = root(page).querySelector('.wp-railcard')!;
+  assert.deepEqual((rail.children as FakeElement[]).map((node) => `${node.className}:${node.getAttribute('aria-label')}`), ['wp-band:Planning', 'wp-gate:Start: the queue starts the job in its own worktree', 'wp-band:The job']);
+  assert.equal(rail.querySelector('.wp-pill')!.textContent, 'Start');
+  assert.deepEqual(rowsOf(page, 'Planning').map((row) => row.dataset.wfrow), ['request', 'planner_session', 'task_check', 'plan_revision', 'approval', 'queue']);
+  // Sub-steps indented; Story points folded into the plan check's details.
+  assert.deepEqual(rowOf(page, 'planner_session').querySelectorAll('.wp-sub').map((node) => node.dataset.wfrow), ['grill', 'prototype', 'write_task']);
+  assert.deepEqual(rowOf(page, 'task_check').querySelectorAll('.wp-sub'), []);
+  // Each sub-step with its own actors' tags, the user's and the others'.
+  assert.deepEqual(rowOf(page, 'planner_session').querySelectorAll('.wp-sub').map((sub) => [sub.dataset.wfrow, sub.querySelectorAll('.wp-tag').map((tag) => `${tag.textContent}:${tag.className}`)]), [
+    ['grill', ['You:wp-tag wp-a-you', 'ChatGPT:wp-tag wp-a-chatgpt', 'Claude:wp-tag wp-a-claude']],
+    ['prototype', ['Claude:wp-tag wp-a-claude']],
+    ['write_task', ['Factory:wp-tag wp-a-factory']],
   ]);
-  const labels = (id: string) => [edges[id]!.querySelector('.wg-elabel')!.textContent, edges[id]!.querySelector('.wg-enote')?.textContent ?? null];
-  assert.deepEqual(labels('review_fix'), ['review_fix · findings', 'cap SF_MAX_ITERATIONS']);
-  assert.deepEqual(labels('simplify_failed'), ['simplify_failed · fail', 'if claude_review is findings (blocking major)']);
-  assert.deepEqual(labels('commit_again'), ['commit_again · fail', 'cap 3']);
-  // Each line's corners, in order.
-  const path = (id: string): Array<{ x: number; y: number }> => {
-    const numbers = edges[id]!.querySelector('path')!.getAttribute('d')!.match(/-?[\d.]+/g)!.map(Number);
-    return numbers.flatMap((value, index) => (index % 2 === 0 ? [{ x: value, y: numbers[index + 1]! }] : []));
-  };
-  const boxes = Object.fromEntries(['implement', 'fix', 'claude_review', 'lint', 'tests', 'simplify', 'commit'].map((id) => [id, rect(box(page, id))]));
-  // No line runs through a box but its own two.
-  assert.deepEqual(crossings(page, appSelection().transitions), []);
-  // A line leaves its source's right edge and ends at its destination's (6 short of it, for the head).
-  const route = (id: string, from: string | null, to: string) => {
-    const points = path(id);
-    const last = points.at(-1)!;
-    const target = boxes[to]!;
-    assert.ok(last.x === target.x + target.w + 6 && last.y > target.y && last.y < target.y + target.h, id);
-    if (from !== null) {
-      const source = boxes[from]!;
-      assert.ok(points[0]!.x === source.x + source.w && points[0]!.y > source.y && points[0]!.y < source.y + source.h, id);
-    }
-    return points;
-  };
-  // A backward edge goes up from its source to its destination, right of the flow.
-  const fixLine = route('review_fix', null, 'fix');
-  assert.ok(fixLine.at(-1)!.y < fixLine[0]!.y);
-  // From the left branch, with the checks branch beside it: down the gap right of its branch,
-  // below the parallel group, then out to its lane; never at claude_review's height past checks.
-  const frame = (id: string) => rect(root(page).querySelectorAll('g[data-wfgroup]').find((node) => node.dataset.wfgroup === id)!);
-  const retry = route('review_retry', 'claude_review', 'implement');
-  const claude = boxes.claude_review!;
-  assert.ok(retry[1]!.x > claude.x + claude.w && retry[1]!.x < frame('checks').x);
-  assert.ok(retry[2]!.y > frame('review_round').y + frame('review_round').h && retry[2]!.y < boxes.simplify!.y);
-  // Into the inner sequence of the right branch, and between nodes of the flow.
-  route('recheck', 'simplify', 'lint');
-  route('simplify_failed', 'simplify', 'commit');
-  // A self edge leaves and enters one box.
-  const self = route('commit_again', 'commit', 'commit');
-  assert.ok(self.length === 4 && self[0]!.y !== self.at(-1)!.y);
-  const ys = Object.values(edges).map((node) => Number(node.querySelector('.wg-elabel')!.getAttribute('y'))).sort((a, b) => a - b);
-  assert.ok(ys.every((y, index) => index === 0 || y - ys[index - 1]! >= 28));
-  const svgHeight = Number(svg.getAttribute('height'));
-  assert.ok(ys.at(-1)! < svgHeight);
-
-  const table = root(page).querySelectorAll('section').find((section) => section.querySelector('h3')?.textContent === 'Transitions')!;
-  assert.deepEqual(table.querySelectorAll('tbody > tr').map((row) => (row.children as FakeElement[]).map((cell) => cell.textContent)), [
-    ['review_fix', 'review_round', 'findings', 'fix', 'backward', '—', 'SF_MAX_ITERATIONS'],
-    ['review_retry', 'claude_review', 'fail', 'implement', 'backward', '—', '1'],
-    ['recheck', 'simplify', 'findings', 'lint', 'backward', '—', '2'],
-    ['simplify_failed', 'simplify', 'fail', 'commit', 'forward', 'claude_review is findings (blocking major)', '—'],
-    ['commit_again', 'commit', 'fail', 'commit', 'self', '—', '3'],
+  // The You chip: Grill, a user's sub-step, stays highlighted inside Planner session, whose own dot,
+  // title and purpose dim with its other sub-steps.
+  root(page).querySelectorAll('.wf-who .wp-chip').find((chip) => chip.textContent === 'You')!.click();
+  const session = rowOf(page, 'planner_session');
+  const sub = (id: string) => session.querySelectorAll('.wp-sub').find((node) => node.dataset.wfrow === id)!;
+  assert.deepEqual([session.classList.contains('wp-dim'), sub('grill').classList.contains('wp-dim'), sub('prototype').classList.contains('wp-dim'), sub('write_task').classList.contains('wp-dim')], [false, false, true, true]);
+  assert.deepEqual(['wp-dot', 'wp-title', 'wp-does'].map((name) => own(session, name)[0]!.classList.contains('wp-dim')), [true, true, true]);
+  // A row without sub-steps dims whole; the user's own rows stay.
+  assert.deepEqual([rowOf(page, 'task_check').classList.contains('wp-dim'), rowOf(page, 'request').classList.contains('wp-dim'), own(rowOf(page, 'request'), 'wp-title')[0]!.classList.contains('wp-dim')], [true, false, false]);
+  root(page).querySelectorAll('.wf-who .wp-chip').find((chip) => chip.textContent === 'You')!.click();
+  assert.deepEqual(root(page).querySelectorAll('.wp-dim'), []);
+  // The job in the effective order: delivery flattened, the parallel groups one row of cards each.
+  const job = rowsOf(page, 'The job');
+  assert.deepEqual(job.map((row) => row.dataset.wfrow), ['implement', 'fix', 'review_round', 'review_stop', 'clean', 'simplify', 'mr_prep', 'dashboard_screenshots', 'mr_text', 'last_review', 'evidence', 'commit', 'handover']);
+  assert.deepEqual(job.map((row) => row.querySelector('.wp-name')!.textContent), [
+    'Implement', 'Fix', 'Reviews', 'Review stop', 'Clean', 'Simplify', 'Tests and end-to-end', 'Dashboard screenshots', 'Merge request text', 'Last review', 'Evidence check', 'Commit', 'Hand-over',
   ]);
-  const limits = root(page).querySelectorAll('section').find((section) => section.querySelector('h3')?.textContent === 'Limits')!;
-  assert.match(limits.textContent, /Iterations \(backward and self traversals\)off/);
-  assert.match(limits.textContent, /Gate tokens5000000 per 2000 changed lines/);
+  const cards = (id: string) => rowOf(page, id).querySelectorAll('.wp-card').map((card) => [card.querySelector('.wp-cardname')!.textContent, card.querySelector('.wp-carddoes')!.textContent]);
+  assert.deepEqual(cards('review_round'), [['Claude review', 'Spec and the repository\'s standards.'], ['Codex gate', 'An independent check by the other vendor.']]);
+  assert.deepEqual(cards('mr_prep').map(([name]) => name), ['Tests', 'End-to-end']);
+  assert.equal(rowOf(page, 'dashboard_screenshots').querySelector('.wp-when')!.textContent, 'for changes to the factory\'s dashboard');
+  assert.equal(rowOf(page, 'review_round').querySelector('.wp-does')!.textContent, 'Two vendors review the same change at once. Both must pass.');
+  assert.equal(rowOf(page, 'mr_prep').querySelector('.wp-does')!.textContent, 'The configured checks run at once on the finished change. Both must pass.');
+  // The purposes and timings keyed by ID.
+  assert.equal(rowOf(page, 'review_stop').querySelector('.wp-when')!.textContent, 'only when review is off');
+  assert.equal(rowOf(page, 'review_stop').querySelector('.wp-does')!.textContent, 'The job waits for you: you read the change yourself and mark it Clean.');
+  assert.equal(rowOf(page, 'evidence').querySelector('.wp-does')!.textContent, 'Verifies the evidence the Task requires.');
+  assert.equal(rowOf(page, 'commit').querySelector('.wp-does')!.textContent, 'Prepares the commit.');
+  assert.deepEqual([rowOf(page, 'handover').querySelector('.wp-when')!.textContent, rowOf(page, 'handover').querySelector('.wp-does')!.textContent], ['when due', 'Delivers the change to your checkout.']);
+  // Actors: Implement and Fix the Implementer's, a builtin the factory's, the user's step ringed, optional ones dashed.
+  const tags = (id: string) => own(rowOf(page, id), 'wp-title')[0]!.querySelectorAll('.wp-tag').map((tag) => tag.textContent);
+  assert.deepEqual([tags('implement'), tags('fix'), tags('review_round'), tags('review_stop'), tags('clean'), tags('mr_prep'), tags('dashboard_screenshots'), tags('mr_text')], [['Implementer'], ['Implementer'], ['Claude', 'Codex'], ['You'], ['Factory'], ['Factory'], ['Factory'], ['Claude']]);
+  const dot = (id: string) => rowOf(page, id).querySelector('.wp-dot')!.className;
+  assert.deepEqual([dot('implement'), dot('review_stop'), dot('simplify'), dot('request')], ['wp-dot wp-fill wp-a-impl', 'wp-dot wp-ring wp-a-you', 'wp-dot wp-optional wp-a-claude', 'wp-dot wp-ring wp-a-you']);
+  // One short settings line at most: Implement's model, the plan check's Claude model, the queue's wait.
+  const line = (id: string) => own(rowOf(page, id), 'wp-facts')[0]?.textContent ?? null;
+  assert.deepEqual([line('implement'), line('task_check'), line('queue'), line('fix'), line('plan_revision')], ['Model Opus 5.5', 'Claude Claude Code default', 'Waits for dependencies, plan, slot, machine', null, null]);
+  // No setting named on the canvas; no IDs shown.
+  assert.doesNotMatch(shownText(rail), /SF_|plan_revision\.|workspaces\.json/);
+  assert.deepEqual(rail.querySelectorAll('.wp-id').filter((node) => !node.hidden), []);
+  // "Who does what" and "Where you act".
+  assert.deepEqual(root(page).querySelectorAll('.wf-who .wp-chip').map((chip) => chip.textContent), ['You', 'ChatGPT', 'Claude', 'Implementer', 'Codex', 'Factory']);
+  assert.equal(inspector(page).getAttribute('aria-label'), 'Where you act');
+  assert.deepEqual(inspector(page).querySelectorAll('.wf-act').map((link) => link.textContent), ['Request', 'Planner session', 'Approve the plan', 'Review stop']);
 });
 
-test('workflow client: a step selected in the graph or by its button is the same in the graph, the inspector and the Definition\'s lines; the arrows move it; Close and Escape put the focus back on its button', async () => {
+test('workflow client (SF-416): the classic routes: a bracket each, tests_fix and e2e_fix sharing one, on lanes apart where they overlap, the planning loop with the workspace\'s rounds; their words in the row they leave', async () => {
+  const selection = await classic();
+  const page = await openWorkflow(selection);
+  assert.deepEqual(labels(page), [
+    ['plan_revision', '↺ Back to Plan check, up to 2 rounds'],
+    ['review_fix', '↺ Back to Fix, up to 8 rounds'],
+    ['simplify_failed', '→ Go to Tests and end-to-end'],
+    ['tests_fix e2e_fix', '↺ Back to Fix, up to 2 rounds each'],
+  ]);
+  // Each label in the row its routes leave.
+  assert.deepEqual(['plan_revision', 'review_round', 'simplify', 'mr_prep'].map((id) => own(rowOf(page, id), 'wp-looplabel').length), [1, 1, 1, 1]);
+  // The shared bracket: out of the merge request preparation's row, through the rows between, into Fix with the arrowhead; on the outer lane, since it spans the two short ones.
+  assert.deepEqual(pieces(page, 'tests_fix e2e_fix'), [
+    ['fix', 'wp-br wp-br-in wp-down', '1'], ['review_round', 'wp-br wp-br-through', '1'], ['review_stop', 'wp-br wp-br-through', '1'], ['clean', 'wp-br wp-br-through', '1'],
+    ['simplify', 'wp-br wp-br-through', '1'], ['mr_prep', 'wp-br wp-br-out wp-up', '1'],
+  ]);
+  assert.deepEqual(pieces(page, 'review_fix'), [['fix', 'wp-br wp-br-in wp-down', '0'], ['review_round', 'wp-br wp-br-out wp-up', '0']]);
+  assert.deepEqual(pieces(page, 'simplify_failed'), [['simplify', 'wp-br wp-br-out wp-down', '0'], ['mr_prep', 'wp-br wp-br-in wp-up', '0']]);
+  assert.deepEqual(pieces(page, 'plan_revision'), [['task_check', 'wp-br wp-br-in wp-down', '0'], ['plan_revision', 'wp-br wp-br-out wp-up', '0']]);
+  const band = (label: string) => root(page).querySelectorAll('.wp-band').find((node) => node.getAttribute('aria-label') === label)!;
+  assert.deepEqual([band('Planning').style.getPropertyValue('--lanes'), band('The job').style.getPropertyValue('--lanes')], ['1', '2']);
+  // The bracket takes the colour of the row it enters (Fix: the Implementer's).
+  assert.match(rowOf(page, 'fix').querySelector('.wp-br')!.className, /wp-a-impl$/);
+
+  // Different resolved caps split the shared bracket; each then says its own.
+  const split = { ...selection, transitions: selection.transitions.map((item) => (item.id === 'e2e_fix' ? { ...item, cap: 3, resolved_cap: 3 } : item)) };
+  const other = await openWorkflow(split);
+  assert.deepEqual(labels(other).slice(-2), [['tests_fix', '↺ Back to Fix, up to 2 rounds'], ['e2e_fix', '↺ Back to Fix, up to 3 rounds']]);
+  assert.deepEqual([pieces(other, 'tests_fix')[0]![2], pieces(other, 'e2e_fix')[0]![2]], ['1', '2']);
+  // Without plan_revision in the registry the loop is off in this workspace.
+  const web = await openWorkflow(await classic('web'));
+  assert.equal(labels(web)[0]![1], '↺ Back to Plan check; off in this workspace');
+});
+
+test('workflow client (SF-416): changed endpoints and caps: a card\'s route leaves its group\'s row, one into a card enters it, an uncapped return has no round limit, a forward route none, a loop on one row repeats it compactly', async () => {
   const page = await openWorkflow();
-  assert.equal(inspector(page).hidden, true);
-  assert.equal(root(page).querySelector('.wf-def')!.hidden, true);
+  assert.deepEqual(rowsOf(page, 'The job').map((row) => row.dataset.wfrow), ['implement', 'fix', 'review_round', 'simplify', 'commit']);
+  // review_round's children: Claude review's card and the nested sequence's branch card, its steps inside in their order, the inserted one humanized.
+  assert.deepEqual(rowOf(page, 'review_round').querySelectorAll('.wp-cardname').map((node) => node.textContent), ['Claude review', 'Checks', 'Lint', 'Tests']);
+  // Not the classic two vendors: the group's own words and its ID for its name.
+  assert.equal(rowOf(page, 'review_round').querySelector('.wp-does')!.textContent, 'These run at once: Claude review and Checks. Both must pass.');
+  assert.deepEqual(labels(page), [
+    ['fix_again', '↺ Back to Implement, no round limit'],
+    ['review_fix', '↺ Back to Fix, up to 3 rounds'],
+    ['review_retry', '↺ Back to Implement, up to 1 round'],
+    ['recheck', '↺ Back to Review round, up to 2 rounds'],
+    ['simplify_failed', '→ Go to Commit'],
+    ['commit_again', '↺ Repeat Commit, up to 3 rounds'],
+  ]);
+  assert.deepEqual(pieces(page, 'review_retry').map(([row, piece]) => `${row} ${piece}`), ['implement wp-br wp-br-in wp-down', 'fix wp-br wp-br-through', 'review_round wp-br wp-br-out wp-up']);
+  assert.deepEqual(pieces(page, 'recheck').map(([row, piece]) => `${row} ${piece}`), ['review_round wp-br wp-br-in wp-down', 'simplify wp-br wp-br-out wp-up']);
+  assert.deepEqual(pieces(page, 'commit_again'), [['commit', 'wp-br wp-br-self', '0']]);
+  // Overlapping spans on lanes apart: fix_again [0,1], review_fix [1,2], recheck [2,3], simplify_failed [3,4] alternate; review_retry [0,2] outside both.
+  const lane = (id: string) => pieces(page, id)[0]![2];
+  assert.deepEqual(['fix_again', 'review_fix', 'recheck', 'simplify_failed', 'review_retry'].map(lane), ['0', '1', '0', '1', '2']);
+  // The condition of the inserted step and of a changed one: their condition or In sequence.
+  assert.equal(rowOf(page, 'simplify').querySelector('.wp-when')!.textContent, 'when it finds something worth it');
+  const changed = appSelection();
+  changed.nodes[2] = stepNode('fix', 'job', { when: 'review_enabled = true', template_when: 'fix_due = true', action_handler: 'fix' });
+  const other = await openWorkflow(changed);
+  assert.equal(rowOf(other, 'fix').querySelector('.wp-when')!.textContent, 'when review_enabled = true');
+  // Strings of the answer stay text; the disabled step is marked.
+  assert.equal(rowOf(page, 'simplify').querySelectorAll('b').length, 0);
+  assert.deepEqual([rowOf(page, 'simplify').classList.contains('wp-off'), rowOf(page, 'simplify').querySelector('.wp-offtag')!.textContent], [true, 'off in this workspace']);
+});
 
-  // From the graph.
-  box(page, 'tests').click();
-  assert.equal(box(page, 'tests').classList.contains('wg-sel'), true);
-  assert.equal(root(page).querySelectorAll('g.wg-sel').length, 1);
-  assert.deepEqual(root(page).querySelectorAll('button[aria-pressed="true"][data-wfstep]').map((node) => node.dataset.wfstep), ['tests']);
-  assert.equal(inspector(page).hidden, false);
-  assert.deepEqual(inspectorRows(page), {
-    Step: 'tests', Group: 'job (sequence) › review_round (parallel) › checks (sequence)', Executor: 'command (command)', Action: 'tests', Condition: 'always',
-    Timeout: '600000 ms', 'Quality floor': 'tests', Command: 'tests', Lock: 'e2e', Ports: '9000, 9001',
-  });
+test('workflow client (SF-416): a card says when it runs by the rows\' rules: a changed condition, an inserted step\'s condition, nothing where it runs with its group', async () => {
+  const selection = await classic();
+  const changed = {
+    ...selection, nodes: selection.nodes.map((node) => (node.type === 'step' && node.id === 'codex_gate' ? { ...node, when: 'gate_forced = true' }
+      : node.type === 'step' && node.id === 'e2e' ? { ...node, origin: 'inserted' as const, template_when: null } : node)),
+  };
+  const page = await openWorkflow(changed);
+  const when = (row: string) => rowOf(page, row).querySelectorAll('.wp-card').map((card) => [card.querySelector('.wp-cardname')!.textContent, card.querySelector('.wp-when')?.textContent ?? null]);
+  // Codex gate's condition changed from the template's; Claude review's kept: the classic timing (none).
+  assert.deepEqual(when('review_round'), [['Claude review', null], ['Codex gate', 'when gate_forced = true']]);
+  // An inserted step's own condition, with Tests unchanged.
+  assert.deepEqual(when('mr_prep'), [['Tests', null], ['E2e', 'when e2e_configured = true']]);
+  // Its children no longer the classic ones: the group says what it holds, under its ID; Reviews, unchanged children, keeps its words.
+  assert.deepEqual([rowOf(page, 'mr_prep').querySelector('.wp-name')!.textContent, rowOf(page, 'mr_prep').querySelector('.wp-does')!.textContent],
+    ['Mr prep', 'These run at once: Tests and E2e. Both must pass.']);
+  assert.equal(rowOf(page, 'review_round').querySelector('.wp-does')!.textContent, 'Two vendors review the same change at once. Both must pass.');
+  // An inserted card in the fixture with a condition of its own, and its details say it too.
+  const app = appSelection();
+  app.nodes[6] = stepNode('lint', 'checks', { executor: 'command', executor_kind: 'command', executor_handler: 'command', command: 'lint', lock: null, ports: [], origin: 'inserted', when: 'lint_due = true', template_when: null });
+  const other = await openWorkflow(app);
+  const lint = root(other).querySelectorAll('.wp-branchpart').find((node) => node.querySelector('.wp-cardname')!.textContent === 'Lint')!;
+  assert.equal(lint.querySelector('.wp-when')!.textContent, 'when lint_due = true');
+  stepButton(other, 'lint').click();
+  assert.equal(inspector(other).querySelector('.wf-when')!.textContent, 'Runs when lint_due = true.');
+});
 
-  // The Definition pane: the step's lines marked and scrolled into view.
-  const toggle = root(page).querySelectorAll('button').find((node) => node.dataset.wf === 'definition')!;
-  toggle.click();
-  const pane = root(page).querySelector('.wf-def')!;
-  assert.deepEqual([pane.hidden, toggle.getAttribute('aria-pressed')], [false, 'true']);
-  const numbers = pane.querySelectorAll('.wf-yaml li').map((line) => line.querySelector('.ln')!.textContent);
-  assert.deepEqual(numbers.slice(0, 3), ['1', '2', '3']);
-  assert.deepEqual(marked(page), ['  - id: tests', '    executor: claude', '    action: tests']);
-  const first = pane.querySelectorAll('.wf-yaml li.hl')[0]!;
-  assert.equal(first.scrolledIntoView, 1);
-  // Closing the inspector scrolls nothing again.
-  inspector(page).querySelector('button')!.click();
-  assert.equal(first.scrolledIntoView, 1);
-
-  // From a button, then the arrows: graph, inspector and lines follow.
+test('workflow client (SF-416): a sequential branch inside a parallel group is one card with its steps numbered in their order, a parallel one at once; its route anchors stay the group\'s row', async () => {
+  const page = await openWorkflow();
+  const branch = rowOf(page, 'review_round').querySelectorAll('.wp-branch').find((node) => node.dataset.wfbranch === 'checks')!;
+  assert.deepEqual([branch.querySelector('.wp-cardname')!.textContent, branch.querySelector('.wp-when')!.textContent], ['Checks', 'one after the other']);
+  const list = branch.querySelector('.wp-branchparts')!;
+  assert.deepEqual([list.tagName, list.querySelectorAll('.wp-branchpart').map((node) => node.querySelector('.wp-cardname')!.textContent)], ['OL', ['Lint', 'Tests']]);
+  // Two children: Both must pass; a route into the branch's step enters the group's row.
+  assert.equal(rowOf(page, 'review_round').querySelector('.wp-does')!.textContent, 'These run at once: Claude review and Checks. Both must pass.');
+  assert.deepEqual(labels(page).find(([routes]) => routes === 'recheck'), ['recheck', '↺ Back to Review round, up to 2 rounds']);
+  // The details of a branch step: in order within its branch; of a direct card: at once.
+  stepButton(page, 'tests').click();
+  assert.equal(inspector(page).querySelector('.wf-when')!.textContent, 'Runs in order within its branch, beside the group\'s other branches.');
   stepButton(page, 'claude_review').click();
-  assert.deepEqual([box(page, 'claude_review').classList.contains('wg-sel'), box(page, 'tests').classList.contains('wg-sel')], [true, false]);
-  assert.deepEqual(marked(page)[0], '  - id: claude_review');
-  const rows = inspectorRows(page);
-  assert.deepEqual([rows.Model, rows.Effort, rows.Skills, rows.Principles, rows.Optional, rows['Quality floor']], ['the action\'s setting', 'the action\'s setting', 'code-review', 'small', 'yes', 'review']);
-  stepButton(page, 'claude_review').focus();
-  const down = page.key('ArrowDown');
-  assert.equal(down.defaultPrevented, true);
-  assert.equal(page.document.activeElement, stepButton(page, 'lint'));
-  assert.deepEqual([inspectorRows(page).Step, marked(page)[0], box(page, 'lint').classList.contains('wg-sel')], ['lint', '  - id: lint', true]);
-  page.key('End');
-  assert.equal(page.document.activeElement, stepButton(page, 'commit'));
-  assert.deepEqual(inspectorRows(page).Transitions, 'commit_again: on fail → commit (cap 3)');
-  page.key('ArrowUp');
-  const simplify = inspectorRows(page);
-  assert.deepEqual([simplify.Step, simplify.Condition, simplify.Enabled, simplify.Effort, simplify.Escalation, simplify.Budget, simplify.Transitions], [
-    'simplify', '<b>simplify_due</b> = true', 'no: disabled', 'high', 'escalates', '$2', 'recheck: on findings → lint (cap 2); simplify_failed: on fail → commit (if claude_review is findings (blocking major))',
-  ]);
-  page.key('Home');
-  // implement declares a null model without the action's setting, and no effort.
-  const implement = inspectorRows(page);
-  assert.deepEqual([page.document.activeElement, implement.Session, implement.Model, implement.Effort], [stepButton(page, 'implement'), 'fresh', 'the executor\'s default', 'not declared']);
-
-  // Escape closes the inspector only; the step stays selected and its button has the focus.
-  stepButton(page, 'fix').click();
-  box(page, 'fix').click();
-  page.document.activeElement = null;
-  page.key('Escape');
-  assert.deepEqual([inspector(page).hidden, root(page).hidden, page.document.activeElement, box(page, 'fix').classList.contains('wg-sel')], [true, false, stepButton(page, 'fix'), true]);
-  assert.deepEqual(marked(page)[0], '  - id: fix');
-  // Close does the same; a second Escape leaves the page.
-  box(page, 'tests').click();
-  inspector(page).querySelector('button')!.click();
-  assert.deepEqual([inspector(page).hidden, page.document.activeElement], [true, stepButton(page, 'tests')]);
-  page.key('Escape');
-  assert.deepEqual([root(page).hidden, page.$('board').hidden], [true, false]);
+  assert.equal(inspector(page).querySelector('.wf-when')!.textContent, 'Runs at once with the other steps of its group.');
+  // A parallel branch: its steps at once, in an unnumbered list; a group's own name humanized.
+  const nested = appSelection();
+  nested.nodes[5] = groupNode('checks', 'parallel', 'review_round');
+  const other = await openWorkflow(nested);
+  const at = root(other).querySelectorAll('.wp-branch')[0]!;
+  assert.deepEqual([at.querySelector('.wp-when')!.textContent, at.querySelector('.wp-branchparts')!.tagName], ['at once', 'UL']);
+  assert.equal(rowOf(other, 'review_round').querySelectorAll('.wp-branch').length, 1);
 });
 
-test('workflow client: a workspace change reads again and clears the graph, inspector and definition; an older answer, or one after the page was left, is dropped; the choice is kept', async () => {
+test('workflow client (SF-416): a route between two steps of one parallel row keeps its declared direction and names the step it goes to, beside the step it leaves, with no bracket; a card\'s own loop repeats that card', async () => {
+  const app = appSelection();
+  app.transitions.push(
+    edge('lint_ok', 'lint', 'pass', 'tests', null, 'forward'),
+    edge('tests_back', 'tests', 'fail', 'lint', 2, 'backward'),
+    edge('tests_back_too', 'tests', 'needs_human', 'lint', null, 'backward'),
+    edge('lint_again', 'lint', 'fail', 'lint', null, 'self'),
+    // From the group to one of its own steps: in the group's row, beside its cards.
+    edge('round_retest', 'review_round', 'findings', 'tests', 1, 'backward'),
+  );
+  const page = await openWorkflow(app);
+  const entry = (name: string) => root(page).querySelectorAll('.wp-branchpart').find((node) => node.querySelector('.wp-cardname')!.textContent === name)!;
+  const inner = (name: string) => entry(name).querySelectorAll('.wp-inner').map((node) => [node.dataset.wfroute, node.textContent]);
+  assert.deepEqual(inner('Lint'), [['lint_ok', '→ Go to Tests']]);
+  assert.deepEqual(inner('Tests'), [['tests_back', '↺ Back to Lint, up to 2 rounds'], ['tests_back_too', '↺ Back to Lint, no round limit']]);
+  assert.deepEqual(own(rowOf(page, 'review_round'), 'wp-inner').map((node) => [node.dataset.wfroute, node.textContent]), [['round_retest', '↺ Back to Tests, up to 1 round']]);
+  // No bracket for them; none of them a loop of the row.
+  for (const id of ['lint_ok', 'tests_back', 'tests_back_too', 'round_retest']) {
+    assert.deepEqual(pieces(page, id), [], id);
+  }
+  // A card's own loop: on the row's gutter, repeating the card, not the group.
+  assert.deepEqual([pieces(page, 'lint_again').map(([row, piece]) => `${row} ${piece}`), labels(page).find(([routes]) => routes === 'lint_again')],
+    [['review_round wp-br wp-br-self'], ['lint_again', '↺ Repeat Lint, no round limit']]);
+  // The details say the same.
+  stepButton(page, 'tests').click();
+  const routes = inspector(page).querySelectorAll('.wf-routes li').map((node) => node.textContent);
+  assert.ok(routes.includes('Lint, on pass: go to Tests.') && routes.includes('Tests, on failure: back to Lint, up to 2 rounds.'), routes.join(' | '));
+});
+
+test('workflow client (SF-416): every card and nested step carries its own actor tag', async () => {
+  const page = await openWorkflow(await classic());
+  const tags = (row: string) => rowOf(page, row).querySelectorAll('.wp-cardhead').map((head) => [head.querySelector('.wp-cardname')!.textContent, head.querySelector('.wp-tag')?.className ?? null, head.querySelector('.wp-tag')?.textContent ?? null]);
+  assert.deepEqual(tags('review_round'), [['Claude review', 'wp-tag wp-a-claude', 'Claude'], ['Codex gate', 'wp-tag wp-a-codex', 'Codex']]);
+  assert.deepEqual(tags('mr_prep'), [['Tests', 'wp-tag wp-a-factory', 'Factory'], ['End-to-end', 'wp-tag wp-a-factory', 'Factory']]);
+  assert.equal(own(rowOf(page, 'mr_text'), 'wp-title')[0]!.querySelector('.wp-tag')!.className, 'wp-tag wp-a-claude');
+  // In a branch: each step its own tag; the branch's head none of its own.
+  const app = await openWorkflow();
+  const branch = rowOf(app, 'review_round').querySelectorAll('.wp-branch')[0]!;
+  assert.deepEqual(branch.querySelectorAll('.wp-branchpart .wp-tag').map((tag) => tag.textContent), ['Factory', 'Factory']);
+  assert.equal(branch.querySelector('.wp-cardhead')!.querySelector('.wp-tag'), null);
+});
+
+test('workflow client (SF-416): two loops on one row with different caps draw on lanes apart with their own words; a loop and a bracket ending at its row too', async () => {
+  const app = appSelection();
+  app.transitions.push(edge('commit_retry', 'commit', 'needs_human', 'commit', 5, 'self'));
+  const page = await openWorkflow(app);
+  assert.deepEqual(labels(page).slice(-2), [['commit_again', '↺ Repeat Commit, up to 3 rounds'], ['commit_retry', '↺ Repeat Commit, up to 5 rounds']]);
+  assert.deepEqual([pieces(page, 'commit_again'), pieces(page, 'commit_retry')], [[['commit', 'wp-br wp-br-self', '0']], [['commit', 'wp-br wp-br-self', '1']]]);
+  // simplify_failed enters Commit: on a lane neither loop holds.
+  assert.equal(pieces(page, 'simplify_failed').find(([row]) => row === 'commit')![2], '2');
+  // The same loop with the same cap twice shares one, "each".
+  const twice = appSelection();
+  twice.transitions.push(edge('commit_again_too', 'commit', 'needs_human', 'commit', 3, 'self'));
+  const other = await openWorkflow(twice);
+  assert.deepEqual(labels(other).at(-1), ['commit_again commit_again_too', '↺ Repeat Commit, up to 3 rounds each']);
+});
+
+test('workflow client (SF-416): "Who does what" highlights an actor\'s rows and cards; the arrows, Home and End move the selection; Close and Escape put the focus back on the step\'s name', async () => {
   const page = await openWorkflow();
-  box(page, 'tests').click();
-  root(page).querySelectorAll('button').find((node) => node.dataset.wf === 'definition')!.click();
+  const chip = (name: string) => root(page).querySelectorAll('.wf-who .wp-chip').find((node) => node.textContent === name)!;
+  assert.deepEqual(root(page).querySelectorAll('.wf-who .wp-chip').map((node) => node.textContent), ['Claude', 'Implementer', 'Factory']);
+  chip('Implementer').click();
+  const dim = (): string[] => root(page).querySelectorAll('[data-actors]').filter((node) => node.classList.contains('wp-dim')).map((node) => node.dataset.wfrow ?? node.querySelector('.wp-cardname')!.textContent);
+  assert.deepEqual(dim(), ['review_round', 'Claude review', 'Checks', 'Lint', 'Tests', 'simplify', 'commit']);
+  assert.equal(chip('Implementer').getAttribute('aria-pressed'), 'true');
+  chip('Factory').click();
+  assert.deepEqual(dim(), ['implement', 'fix', 'Claude review', 'simplify']);
+  chip('Factory').click();
+  assert.deepEqual(dim(), []);
+
+  // The names are buttons in the rail's order, cards included; the arrows move between them.
+  assert.deepEqual(railKeys(page), ['implement', 'fix', 'claude_review', 'lint', 'tests', 'simplify', 'commit']);
+  assert.equal(stepButton(page, 'implement').getAttribute('type'), 'button');
+  stepButton(page, 'implement').focus();
+  page.key('ArrowDown');
+  assert.deepEqual([page.document.activeElement?.dataset.wfstep, detailsTitle(page), stepButton(page, 'fix').getAttribute('aria-pressed')], ['fix', 'Fix', 'true']);
+  page.key('End');
+  assert.deepEqual([page.document.activeElement?.dataset.wfstep, detailsTitle(page)], ['commit', 'Commit']);
+  page.key('ArrowUp');
+  page.key('ArrowUp');
+  assert.deepEqual([page.document.activeElement?.dataset.wfstep, detailsTitle(page)], ['tests', 'Tests']);
+  page.key('Home');
+  assert.equal(detailsTitle(page), 'Implement');
+  // Close: back to "Where you act", the focus on the step's name.
+  control(page, 'close')!.click();
+  assert.deepEqual([inspector(page).getAttribute('aria-label'), detailsTitle(page), page.document.activeElement?.dataset.wfstep], ['Where you act', 'Where you act', 'implement']);
+  // Escape closes the details first, then leaves the page.
+  stepButton(page, 'lint').click();
+  stepButton(page, 'lint').focus();
+  page.key('Escape');
+  assert.deepEqual([root(page).hidden, detailsTitle(page), page.document.activeElement?.dataset.wfstep], [false, 'Where you act', 'lint']);
+  // A "Where you act" link selects its step and focuses its name.
+  const web = await openWorkflow(webSelection());
+  inspector(web).querySelectorAll('.wf-act').find((node) => node.textContent === 'Ship')!.click();
+  assert.deepEqual([detailsTitle(web), web.document.activeElement?.dataset.wfstep], ['Ship', 'ship']);
+});
+
+test('workflow client (SF-416): a step\'s details in order: what it does with its actor, when, its settings with values and sources, its routes, what the overlay may change, its origin; the ID only with Show step IDs', async () => {
+  const page = await openWorkflow(await classic());
+  stepButton(page, 'tests').click();
+  assert.equal(inspector(page).getAttribute('aria-label'), 'Step details');
+  const parts = (inspector(page).children as FakeElement[]).map((node) => node.className === 'wf-part' ? node.querySelector('h4')!.textContent : node.className);
+  assert.deepEqual(parts, ['wf-ihead', 'wf-purpose', 'wf-when', 'Settings', 'Routes', 'What the workspace overlay may change', 'wf-origin']);
+  assert.deepEqual([inspector(page).querySelector('.wf-purpose')!.textContent, inspector(page).querySelector('.wf-when')!.textContent], ['Factory The workspace\'s test command.', 'Runs at once with the other steps of its group.']);
+  assert.deepEqual(settingRows(page), {
+    'Time limit': '30 min (SF_TEST_TIMEOUT_MS, default)', 'Test lane': 'on (SF_TEST_LANE, default)', 'Tests on the merged change': 'no (test_merged, default)',
+    'Quality floor': 'the tests must pass', Command: 'tests', Lock: 'none', Ports: 'none',
+  });
+  // Its own route, and the one into delivery, the group around it.
+  assert.deepEqual(inspector(page).querySelectorAll('.wf-routes li').map((node) => node.textContent), [
+    'Simplify, on failure: go to Tests and end-to-end.', 'Tests, on failure: back to Fix, up to 2 rounds.',
+  ]);
+  assert.equal(inspector(page).querySelectorAll('.wf-paths li')[2]!.textContent, 'steps.tests.model (null only)');
+  assert.equal(inspector(page).querySelector('.wf-origin')!.textContent, 'Template step');
+  assert.equal(inspector(page).querySelector('.wf-stepid'), null);
+  // The Group and raw Transitions rows are gone.
+  assert.doesNotMatch(inspector(page).textContent, /Group|Transitions|review_round/);
+
+  // Implement: the model from SF_MODEL, set in the environment; its routes in and out.
+  stepButton(page, 'implement').click();
+  assert.deepEqual([settingRows(page).Model, settingRows(page)['Turn limit'], settingRows(page).Session], ['Opus 5.5 (SF_MODEL, environment)', '150 (SF_MAX_TURNS, default)', 'a fresh session']);
+  stepButton(page, 'fix').click();
+  assert.deepEqual(inspector(page).querySelectorAll('.wf-routes li').map((node) => node.textContent), [
+    'Reviews, on findings: back to Fix, up to 8 rounds.', 'Tests, on failure: back to Fix, up to 2 rounds.', 'End-to-end, on failure: back to Fix, up to 2 rounds.',
+  ]);
+  assert.equal(settingRows(page).Session, 'resumes Implement\'s session');
+  // The plan check: its policy, the check-needed and story point rules and the revision, then its overlay paths.
+  stepButton(page, 'plan:task_check').click();
+  const check = settingRows(page);
+  assert.equal(check['Who checks']!.startsWith('Claude; Codex beside it when SF_TASK_CHECK_CODEX is auto'), true);
+  assert.match(check['Check needed']!, /^always for a plan whose front matter says required, never for one that says skip; otherwise not needed for a small plan: /);
+  assert.match(check['Story points']!, /^On the workflow engine, when a plan lacks points: and has no Jira estimate usable on the scale \(1, 2, 3, 5, 8, 13\), Plan check can propose points or advise a split\. Off-scale Jira estimates round up, with split advice above 13\. Approved numeric proposals are saved\.$/);
+  assert.equal(check['Plan revision'], 'A Task enters plan revision only when queued: 2 (plan_revision.rounds, workspaces.json); majors alone start the job at the cap: no (plan_revision.force_majors, default)');
+  assert.equal(check.SF_TASK_CHECK_MAX_TURNS, '30 (SF_TASK_CHECK_MAX_TURNS, default)');
+  assert.deepEqual(inspector(page).querySelectorAll('.wf-paths li').map((node) => node.textContent).slice(0, 2), ['planning.task_check.enabled', 'planning.task_check.executor']);
+  assert.match(inspector(page).textContent, /A workspace overlay may change "a step's fields, an optional step on or off, a step added after a named one\."/);
+  // Another planning stage: nothing the overlay may change; the planning dir only as set or not.
+  stepButton(page, 'plan:planner_session').click();
+  assert.deepEqual([settingRows(page).SF_PLANNING_DIR, settingRows(page).auto_planner], ['not set (SF_PLANNING_DIR, default)', 'no (auto_planner, default)']);
+  assert.match(inspector(page).textContent, /Nothing: the planning is the template's\./);
+  // The plan revision without the policy: off in this workspace.
+  const web = await openWorkflow(await classic('web'));
+  stepButton(web, 'plan:plan_revision').click();
+  assert.match(settingRows(web)['Revision in this workspace']!, /^off /);
+  assert.match(settingRows(web).Rounds!, /^not set /);
+  assert.match(settingRows(web)['Start anyway with majors left at the cap']!, /^off /);
+  assert.match(inspector(web).querySelector('.wf-routes')!.textContent, /off in this workspace/);
+
+  // Show step IDs: the IDs on the rail and the step's ID in its details.
+  const app = await openWorkflow();
+  stepButton(app, 'lint').click();
+  // With the IDs hidden, the inserted step's entry is described without its ID, and no part of the details names it.
+  assert.deepEqual([inspector(app).querySelector('.wf-origin')!.textContent, inspector(app).querySelector('.wf-paths')!.textContent], ['Inserted step', 'insert_after[].step (the entry whose step.id is this step\'s ID)']);
+  assert.doesNotMatch(inspector(app).textContent, /\blint\b/);
+  const ids = control(app, 'ids')!;
+  ids.checked = true;
+  ids.dispatch('change');
+  assert.equal(inspector(app).querySelector('.wf-stepid')!.textContent, 'Step ID lint');
+  assert.equal(inspector(app).querySelector('.wf-paths')!.textContent, 'insert_after[].step (the entry whose step.id is lint)');
+  assert.deepEqual(root(app).querySelectorAll('.wp-railcard .wp-id').filter((node) => !node.hidden).map((node) => node.textContent), ['implement', 'fix', 'review_round', 'claude_review', 'checks', 'lint', 'tests', 'simplify', 'commit']);
+  ids.checked = false;
+  ids.dispatch('change');
+  assert.deepEqual([inspector(app).querySelector('.wf-stepid'), root(app).querySelectorAll('.wp-id').filter((node) => !node.hidden).length], [null, 0]);
+  assert.equal(inspector(app).querySelector('.wf-paths')!.textContent, 'insert_after[].step (the entry whose step.id is this step\'s ID)');
+});
+
+test('workflow client (SF-416): Show YAML opens the YAML pane, its keys marked and the selected step\'s lines highlighted and scrolled into view', async () => {
+  const page = await openWorkflow();
+  const pane = root(page).querySelector('.wf-def')!;
+  assert.deepEqual([pane.hidden, pane.getAttribute('aria-label'), pane.querySelector('h3')!.textContent], [true, 'Show YAML', 'Show YAML']);
+  stepButton(page, 'tests').click();
+  assert.deepEqual(marked(page), ['  - id: tests', '    executor: claude', '    action: tests']);
+  control(page, 'yaml')!.click();
+  assert.deepEqual([pane.hidden, control(page, 'yaml')!.getAttribute('aria-pressed')], [false, 'true']);
+  const line = root(page).querySelectorAll('.wf-yaml li').find((node) => node.querySelector('code')!.textContent === '  - id: tests')!;
+  assert.deepEqual([line.classList.contains('hl'), line.querySelector('.wf-yk')!.textContent, line.querySelector('.ln')!.textContent], [true, 'id', '16']);
+  stepButton(page, 'lint').click();
+  assert.ok(root(page).querySelectorAll('.wf-yaml li.hl')[0]!.scrolledIntoView > 0);
+  // A planning stage has no lines of its own.
+  const classicPage = await openWorkflow(await classic());
+  stepButton(classicPage, 'plan:request').click();
+  assert.deepEqual(marked(classicPage), []);
+});
+
+test('workflow client (SF-416): the workspace: the default read without a query, an explicit choice remembered and read by name on the next page, a remembered one the server no longer knows removed and the default read silently', async () => {
+  const stored = new Map<string, string>();
+  const page = await openPage('#workflow', { localStorage: storageOf(stored) });
+  assert.deepEqual(reads(page).map((request) => request.path), ['api/workflows']);
+  reads(page)[0]!.respond(200, answer(appSelection()));
+  await page.flush();
+  assert.deepEqual([root(page).querySelector('select')!.value, stored.size], ['app', 0]);
+  const pick = root(page).querySelector('select')!;
+  pick.value = 'web';
+  pick.dispatch('change');
+  await page.flush();
+  assert.deepEqual([reads(page).at(-1)!.path, stored.get('sf-workflow-workspace')], ['api/workflows?workspace=web', 'web']);
+
+  // A new page reads the remembered workspace by name.
+  const next = await openPage('#workflow', { localStorage: storageOf(stored) });
+  assert.deepEqual(reads(next).map((request) => request.path), ['api/workflows?workspace=web']);
+  // Gone from the registry: an empty 404 removes it, and the default is read at once without an error.
+  reads(next)[0]!.respond(404, '');
+  await next.flush();
+  assert.deepEqual([reads(next).map((request) => request.path), stored.has('sf-workflow-workspace')], [['api/workflows?workspace=web', 'api/workflows'], false]);
+  assert.match(body(next).textContent, /^Loading the workflow…$/);
+  reads(next)[1]!.respond(200, answer(appSelection()));
+  await next.flush();
+  assert.deepEqual([root(next).querySelector('select')!.value, railKeys(next)[0]], ['app', 'implement']);
+  // A 404 of the default read is an error with Retry.
+  const empty = await openPage('#workflow', { localStorage: storageOf(new Map()) });
+  reads(empty)[0]!.respond(404, '');
+  await empty.flush();
+  assert.match(body(empty).textContent, /api\/workflows: HTTP 404/);
+});
+
+test('workflow client: a workspace change reads again and clears the rail and the details; an older answer, or one after the page was left, is dropped; the choice is kept', async () => {
+  const page = await openWorkflow();
+  stepButton(page, 'tests').click();
   const pick = root(page).querySelector('select')!;
   pick.value = 'web';
   pick.dispatch('change');
   await page.flush();
   assert.deepEqual(reads(page).map((request) => request.path), ['api/workflows', 'api/workflows?workspace=web']);
   assert.match(body(page).textContent, /^Loading the workflow…$/);
-  assert.deepEqual([root(page).querySelector('svg'), root(page).querySelector('.wf-inspector'), root(page).querySelector('.wf-def')], [null, null, null]);
-  // The picker stays usable during the read.
+  assert.deepEqual([root(page).querySelector('.wp-railcard'), root(page).querySelector('.wf-inspector'), root(page).querySelector('.wf-def')], [null, null, null]);
   assert.deepEqual([root(page).querySelector('select')!.value, root(page).querySelector('select')!.disabled], ['web', false]);
 
   // A newer read (back to app) answered first; the older web answer arriving later is dropped.
@@ -497,26 +647,22 @@ test('workflow client: a workspace change reads again and clears the graph, insp
   await page.flush();
   reads(page)[1]!.respond(200, answer(webSelection()));
   await page.flush();
-  assert.deepEqual(root(page).querySelectorAll('g[data-wfstep]').map((node) => node.dataset.wfstep), ['implement', 'fix', 'claude_review', 'lint', 'tests', 'simplify', 'commit']);
-  // The workspace change cleared the selection.
-  assert.deepEqual([inspector(page).hidden, root(page).querySelectorAll('g.wg-sel').length], [true, 0]);
+  assert.deepEqual(railKeys(page), ['implement', 'fix', 'claude_review', 'lint', 'tests', 'simplify', 'commit']);
+  assert.deepEqual([detailsTitle(page), root(page).querySelectorAll('button[aria-pressed="true"][data-wfstep]').length], ['Where you act', 0]);
 
-  // web's own graph, inspector and lines.
+  // web's own rail, details and lines.
   const third = root(page).querySelector('select')!;
   third.value = 'web';
   third.dispatch('change');
   await page.flush();
   reads(page)[3]!.respond(200, answer(webSelection()));
   await page.flush();
-  assert.match(root(page).querySelector('.jhead')!.textContent, /web · template classic · schema version 1 · no workspace overlay/);
-  assert.deepEqual(root(page).querySelectorAll('g[data-wfstep]').map((node) => node.dataset.wfstep), ['build', 'ship']);
-  assert.deepEqual(root(page).querySelectorAll('g[data-wfedge]'), []);
+  assert.deepEqual([railKeys(page), root(page).querySelectorAll('.wp-br')], [['build', 'ship'], []]);
   stepButton(page, 'ship').click();
-  assert.deepEqual([inspectorRows(page).Executor, inspectorRows(page).Model], ['human (human)', undefined]);
+  assert.deepEqual([detailsTitle(page), inspector(page).querySelector('.wf-purpose .wp-tag')!.textContent, settingRows(page).Model], ['Ship', 'You', undefined]);
   assert.deepEqual(marked(page), ['  - id: ship', '    executor: claude', '    action: ship']);
 
-  // Retry reads the same workspace again, keeping the step; an answer after the page was left is
-  // dropped, and the next open reads the workspace chosen.
+  // The page left and opened again reads the workspace chosen and keeps the step.
   root(page).querySelector('[data-back]')!.click();
   await page.flush();
   page.$('open-workflow').click();
@@ -531,22 +677,10 @@ test('workflow client: a workspace change reads again and clears the graph, insp
   await page.flush();
   reads(page).at(-1)!.respond(200, answer(webSelection()));
   await page.flush();
-  assert.deepEqual([root(page).querySelector('select')!.value, inspectorRows(page).Step, box(page, 'ship').classList.contains('wg-sel')], ['web', 'ship', true]);
-
-  // A chosen workspace no longer registered (an empty 404): Retry reads the first one.
-  const fourth = root(page).querySelector('select')!;
-  fourth.value = 'app';
-  fourth.dispatch('change');
-  await page.flush();
-  reads(page).at(-1)!.respond(404, '');
-  await page.flush();
-  assert.match(body(page).textContent, /api\/workflows\?workspace=app: HTTP 404/);
-  root(page).querySelectorAll('button').find((node) => node.textContent === 'Retry')!.click();
-  await page.flush();
-  assert.equal(reads(page).at(-1)!.path, 'api/workflows');
+  assert.deepEqual([root(page).querySelector('select')!.value, detailsTitle(page), stepButton(page, 'ship').getAttribute('aria-pressed')], ['web', 'Ship', 'true']);
 });
 
-test('workflow client: loading, empty, failed and invalid states; Retry reads again; the page is in one column of graph, inspector, definition and steps', async () => {
+test('workflow client: loading, empty, failed and invalid states; Retry reads again; the rail and YAML beside the details', async () => {
   const page = await openPage('#workflow');
   reads(page)[0]!.respond(500, '');
   await page.flush();
@@ -572,154 +706,111 @@ test('workflow client: loading, empty, failed and invalid states; Retry reads ag
   assert.match(body(page).textContent, /^The workflow does not pass its checks\. Run sf workflow validate with the workspace for the details\.First problem at workflows\/bad\.yaml:5:7\. 2 problems\.Retry$/);
   const pick = root(page).querySelector('select')!;
   assert.deepEqual([pick.value, pick.disabled, pick.querySelectorAll('option').map((option) => option.textContent)], ['bad', false, ['app', 'bad']]);
-  assert.equal(root(page).querySelector('[data-wf="definition"]'), null);
+  assert.equal(control(page, 'yaml'), undefined);
   root(page).querySelectorAll('button').find((node) => node.textContent === 'Retry')!.click();
   await page.flush();
-  assert.equal(reads(page).at(-1)!.path, 'api/workflows?workspace=bad');
+  assert.equal(reads(page).at(-1)!.path, 'api/workflows');
   reads(page).at(-1)!.respond(200, answer({ ...appSelection(), workspace: 'bad' }, ['app', 'bad']));
   await page.flush();
-  // The order the narrow screen stacks: graph (in its own scrolling box), inspector, definition, steps.
-  page.window.innerWidth = 390;
-  assert.deepEqual((root(page).querySelector('.wf-main')!.children as FakeElement[]).map((node) => node.className), ['wf-graph', 'wf-inspector', 'wf-def', 'wf-outline']);
-  assert.equal(root(page).querySelector('.wf-graph')!.getAttribute('aria-label'), 'Graph');
+  assert.deepEqual((body(page).children as FakeElement[]).map((node) => node.className), ['wf-who', 'wf-main']);
+  assert.deepEqual((root(page).querySelector('.wf-main')!.children as FakeElement[]).map((node) => node.className), ['wf-left', 'wf-inspector']);
+  assert.deepEqual((root(page).querySelector('.wf-left')!.children as FakeElement[]).map((node) => node.className), ['wp-railcard', 'wf-def']);
 });
 
-test('workflow client: the classic workflow as the server projects it: tests_fix and e2e_fix leave mr_prep\'s left branches without running behind e2e or mr_text, and no line runs through another box', async () => {
-  const config = await mkdtemp(join(tmpdir(), 'sf-workflow-view-'));
-  try {
-    await saveRegistry({ workspaces: { app: { read_checkout: '/srv/app' } } }, config);
-    const data = await readWorkflowView(undefined, config);
-    assert.ok(data?.selection?.state === 'ok');
-    const page = await openWorkflow(data.selection);
-    assert.deepEqual(crossings(page, data.selection.transitions), []);
-    // tests sits left of e2e and mr_text at their height: its line goes down the gap beside it, not across them.
-    const line = root(page).querySelectorAll('g[data-wfedge]').find((node) => node.dataset.wfedge === 'tests_fix')!;
-    const numbers = line.querySelector('path')!.getAttribute('d')!.match(/-?[\d.]+/g)!.map(Number);
-    const tests = rect(box(page, 'tests'));
-    const e2e = rect(box(page, 'e2e'));
-    assert.deepEqual([numbers[0], numbers[1]! > tests.y && numbers[1]! < tests.y + tests.h], [tests.x + tests.w, true]);
-    assert.ok(numbers[2]! > tests.x + tests.w && numbers[2]! < e2e.x && numbers[3] === numbers[1] && numbers[4] === numbers[2] && numbers[5]! > tests.y + tests.h);
-  } finally {
-    await rm(config, { recursive: true, force: true });
+test('workflow client: the classic checks send both failure routes through the gutter, outside the cards and standalone delivery steps', async () => {
+  const selection = await classic();
+  const page = await openWorkflow(selection);
+  const checks = rowOf(page, 'mr_prep');
+  assert.deepEqual(checks.querySelectorAll('.wp-card .wp-br'), []);
+  assert.equal(own(checks, 'wp-br').filter((piece) => piece.dataset.wfroute === 'tests_fix e2e_fix').length, 1);
+  assert.deepEqual(pieces(page, 'tests_fix e2e_fix').map(([id]) => id), ['fix', 'review_round', 'review_stop', 'clean', 'simplify', 'mr_prep']);
+  for (const id of ['dashboard_screenshots', 'mr_text']) {
+    assert.deepEqual(own(rowOf(page, id), 'wp-br'), []);
   }
+  // The earlier three-card join still describes its cards and uses the same gutter.
+  const legacy = await openWorkflow({ ...selection, nodes: selection.nodes.filter((node) => node.id !== 'dashboard_screenshots')
+    .map((node) => node.id === 'mr_text' ? { ...node, parent: 'mr_prep' } : node) });
+  const oldChecks = rowOf(legacy, 'mr_prep');
+  assert.equal(oldChecks.querySelector('.wp-name')!.textContent, 'Tests, end-to-end and the merge request text');
+  assert.equal(oldChecks.querySelector('.wp-does')!.textContent, 'Three things at once on the finished change. All must pass.');
+  assert.deepEqual(oldChecks.querySelectorAll('.wp-cardname').map((card) => card.textContent), ['Tests', 'End-to-end', 'Merge request text']);
+  assert.deepEqual(oldChecks.querySelectorAll('.wp-card .wp-br'), []);
+  assert.deepEqual(pieces(legacy, 'tests_fix e2e_fix'), pieces(page, 'tests_fix e2e_fix'));
 });
 
-// The text a node shows: its own and its children's, a hidden element's left out.
-const shownText = (node: FakeElement): string => (node.hidden ? '' : node.children.map((child) => ('tagName' in child ? shownText(child as FakeElement) : child.textContent)).join(''));
-
-test('workflow client: the Planning band above the job and the Start gate, from the classic projection: the stages in order on one rail, actors as tags, the user\'s ring and the optional dashed dots, sub-steps indented, the loop\'s bracket and label with the workspace\'s rounds; IDs behind Show step IDs; settings only in a stage\'s detail', async () => {
-  const config = await mkdtemp(join(tmpdir(), 'sf-workflow-planning-'));
-  try {
-    await saveRegistry({ workspaces: { app: { read_checkout: '/srv/app', plan_revision: { rounds: 2 } }, web: { read_checkout: '/srv/web' } } }, config);
-    const data = await readWorkflowView(undefined, config);
-    assert.ok(data?.selection?.state === 'ok');
-    const page = await openWorkflow(data.selection);
-    // The band, then the gate, then the job's panes as before.
-    assert.deepEqual((body(page).children as FakeElement[]).map((node) => node.className).slice(0, 3), ['wp-band', 'wp-gate', 'wf-main']);
-    const band = root(page).querySelector('.wp-band')!;
-    assert.equal(band.getAttribute('aria-label'), 'Planning');
-    assert.deepEqual([band.querySelector('h3')!.textContent, band.querySelector('.wp-note')!.textContent], ['Planning', 'before Start, nothing touches the code yet']);
-    const rows = band.querySelectorAll('.wp-stage');
-    assert.deepEqual(rows.map((row) => row.dataset.wpstage), ['request', 'planner_session', 'task_check', 'plan_revision', 'approval', 'queue']);
-    const row = (id: string): FakeElement => band.querySelectorAll('[data-wpstage]').find((node) => node.dataset.wpstage === id)!;
-    assert.deepEqual(row('planner_session').querySelectorAll('.wp-sub').map((node) => node.dataset.wpstage), ['grill', 'prototype', 'write_task']);
-    assert.deepEqual(row('task_check').querySelectorAll('.wp-sub').map((node) => node.dataset.wpstage), ['points']);
-    // The labels in order, each followed by its ID, the IDs hidden until Show step IDs.
-    const names = band.querySelectorAll('.wp-name');
-    assert.deepEqual(names.map((node) => node.textContent), ['Request', 'Planner session', 'Grill', 'Prototype', 'Write the plan', 'Plan check', 'Story points', 'Plan revision', 'Approve the plan', 'Queue']);
-    const ids = band.querySelectorAll('.wp-id');
-    assert.deepEqual(ids.map((node) => node.textContent), ['request', 'planner_session', 'grill', 'prototype', 'write_task', 'task_check', 'points', 'plan_revision', 'approval', 'queue']);
-    assert.ok(names.every((name, index) => name.parentNode!.children.indexOf(ids[index]!) === name.parentNode!.children.indexOf(name) + 1));
-    assert.ok(ids.every((node) => node.hidden));
-    const toggle = band.querySelector('input')!;
-    assert.deepEqual([toggle.type, toggle.checked, shownText(band.querySelector('.wp-toggle')!)], ['checkbox', false, ' Show step IDs']);
-    toggle.checked = true;
-    toggle.dispatch('change');
-    assert.ok(ids.every((node) => !node.hidden));
-    toggle.checked = false;
-    toggle.dispatch('change');
-    assert.ok(ids.every((node) => node.hidden));
-    // Who acts, as tags in the actors' tokens; the dots: the user's a ring, an optional one dashed.
-    const tags = (id: string): string[] => row(id).querySelector('.wp-title')!.querySelectorAll('.wp-tag').map((node) => `${node.textContent}:${node.className.replace('wp-tag wp-a-', '')}`);
-    assert.deepEqual(['request', 'planner_session', 'task_check', 'points', 'plan_revision', 'queue'].map(tags), [
-      ['You:you'], ['ChatGPT:chatgpt', 'Claude:claude'], ['Claude:claude', 'Codex:codex'], ['Claude:claude', 'Factory:factory'], ['Codex:codex'], ['Factory:factory'],
-    ]);
-    const dot = (id: string): string => row(id).querySelector('.wp-dot')!.className;
-    assert.deepEqual(['request', 'planner_session', 'grill', 'prototype', 'approval', 'queue'].map(dot), [
-      'wp-dot wp-ring wp-a-you', 'wp-dot wp-fill wp-a-chatgpt', 'wp-dot wp-ring wp-a-you wp-subdot', 'wp-dot wp-optional wp-a-claude wp-subdot', 'wp-dot wp-ring wp-a-you', 'wp-dot wp-fill wp-a-factory',
-    ]);
-    assert.match(row('task_check').querySelector('.wp-when')!.textContent, /^60 seconds after the plan last changed/);
-    // The loop: its bracket from plan_revision back to task_check, in the plan check's colour; its label in the stage.
-    assert.deepEqual(rows.map((node) => node.querySelector('.wp-loop')?.className ?? null), [null, null, 'wp-loop wp-loop-head wp-a-claude', 'wp-loop wp-loop-tail wp-a-claude', null, null]);
-    assert.equal(row('plan_revision').querySelector('.wp-looplabel')!.textContent, '↺ Back to the plan check, up to 2 rounds');
-    // No setting is named on the canvas; a stage's name opens its detail, which holds them.
-    const canvas = shownText(band);
-    for (const name of ['SF_', 'plan_revision.rounds', 'auto_queue', 'auto_planner', 'issue_import', 'factory/src']) {
-      assert.ok(!canvas.includes(name), name);
-    }
-    const revision = names.find((node) => node.dataset.wpstage === 'plan_revision')!;
-    assert.equal(revision.getAttribute('aria-expanded'), 'false');
-    revision.click();
-    const detail = row('plan_revision').querySelector('.wp-detail')!;
-    assert.deepEqual([revision.getAttribute('aria-expanded'), revision.getAttribute('aria-controls'), detail.id, detail.hidden], ['true', 'wp-detail-plan_revision', 'wp-detail-plan_revision', false]);
-    assert.match(shownText(detail), /plan_revision\.rounds.*read by resolveWorkspace \(factory\/src\/registry\.ts\), factory\/src\/plan-revision\.ts/);
-    revision.click();
-    assert.deepEqual([revision.getAttribute('aria-expanded'), detail.hidden], ['false', true]);
-    // The approval's detail: no setting, and what it records with the code that writes it.
-    names.find((node) => node.dataset.wpstage === 'approval')!.click();
-    const approval = shownText(row('approval').querySelector('.wp-detail')!);
-    assert.match(approval, /^It reads no setting\.What it records, and the code that writes it\.the approval of the saved revision, with its sha256, in the ticket's Historywritten by approvePlan \(factory\/src\/plan-approval\.ts\)/);
-    assert.ok(!shownText(row('task_check')).includes('CheckStore'), 'records only in the detail');
-    // The gate: a dark pill and its words.
-    const gate = root(page).querySelector('.wp-gate')!;
-    assert.deepEqual([gate.querySelector('.wp-pill')!.textContent, gate.querySelector('.wp-gatenote')!.textContent], ['Start', 'the queue starts the job in its own worktree']);
-    // A workspace without plan_revision: the loop is off there.
-    const web = await readWorkflowView('web', config);
-    assert.ok(web?.selection?.state === 'ok');
-    const other = await openWorkflow(web.selection);
-    assert.deepEqual(root(other).querySelectorAll('.wp-looplabel').map((node) => node.textContent), ['↺ Back to the plan check; off in this workspace']);
-  } finally {
-    await rm(config, { recursive: true, force: true });
-  }
+test('workflow client: the Planning band keeps stage order, names, IDs, actors, dots and Start, with settings in the inspector', async () => {
+  const selection = await classic();
+  const page = await openWorkflow(selection);
+  const band = root(page).querySelector('.wp-band')!;
+  assert.equal(band.querySelector('.wp-note')!.textContent, 'before Start, nothing touches the code yet');
+  const names = band.querySelectorAll('.wp-name');
+  assert.deepEqual(names.map((name) => name.textContent), ['Request', 'Planner session', 'Grill', 'Prototype', 'Write the plan', 'Plan check', 'Plan revision', 'Approve the plan', 'Queue']);
+  const ids = band.querySelectorAll('.wp-id');
+  assert.ok(names.every((name, index) => name.parentNode!.children.indexOf(ids[index]!) === name.parentNode!.children.indexOf(name) + 1));
+  assert.ok(ids.every((id) => id.hidden));
+  const toggle = control(page, 'ids')!;
+  assert.deepEqual([toggle.type, toggle.checked], ['checkbox', false]);
+  toggle.checked = true;
+  toggle.dispatch('change');
+  assert.ok(ids.every((id) => !id.hidden));
+  toggle.checked = false;
+  toggle.dispatch('change');
+  assert.ok(ids.every((id) => id.hidden));
+  const dot = (id: string) => band.querySelectorAll('[data-wfrow]').find((node) => node.dataset.wfrow === id)!.querySelector('.wp-dot')!.className;
+  assert.deepEqual(['request', 'planner_session', 'grill', 'prototype', 'approval', 'queue'].map(dot), [
+    'wp-dot wp-ring wp-a-you', 'wp-dot wp-fill wp-a-chatgpt', 'wp-dot wp-ring wp-a-you wp-subdot',
+    'wp-dot wp-optional wp-a-claude wp-subdot', 'wp-dot wp-ring wp-a-you', 'wp-dot wp-fill wp-a-factory',
+  ]);
+  assert.match(rowOf(page, 'task_check').querySelector('.wp-when')!.textContent, /^60 seconds after the plan last changed/);
+  assert.equal(root(page).querySelector('.wp-gatenote')!.textContent, 'the queue starts the job in its own worktree');
+  assert.doesNotMatch(shownText(band), /SF_|plan_revision\.|auto_queue|auto_planner|issue_import|factory\/src|CheckStore/);
+  stepButton(page, 'plan:plan_revision').click();
+  assert.equal(settingRows(page).Rounds, '2 (workspaces.json: plan_revision.rounds)');
+  stepButton(page, 'plan:approval').click();
+  assert.match(inspector(page).textContent, /It has no settings of its own/);
+  assert.match(inspector(page).textContent, /recorded in the ticket's History/);
+  assert.match(selection.planning!.stages.find((stage) => stage.id === 'approval')!.records[0]!.writers.join(), /approvePlan/);
 });
 
-test('workflow client (SF-412): the plan check\'s tags, dot, loop colour and agent-named facts follow who checks in the workspace: Codex alone, Claude alone, both, the default rule with Codex beside it off', async () => {
+test('workflow client (SF-412): Plan check actors, loop colour and facts follow the workspace policy', async () => {
   const config = await mkdtemp(join(tmpdir(), 'sf-workflow-policy-'));
   try {
     await saveRegistry({ workspaces: { app: { read_checkout: '/srv/app', plan_revision: { rounds: 2 } } } }, config);
     await mkdir(join(config, 'workflows'));
-    const settings = { taskCheckAuto: true, taskCheckCodex: 'off' } as Parameters<typeof readWorkflowView>[3];
-    // The task_check row's tags, dot, loop bracket and facts with the overlay's planning (none: the default rule).
-    const shown = async (overlay: string | null): Promise<unknown[]> => {
-      if (overlay === null) {
-        await rm(join(config, 'workflows', 'app.yaml'), { force: true });
+    const overlay = join(config, 'workflows', 'app.yaml');
+    const shown = async (executor: string | null, supplement = 'off') => {
+      if (executor === null) {
+        await rm(overlay, { force: true });
       } else {
-        await writeFile(join(config, 'workflows', 'app.yaml'), `schema_version: 1\nextends: classic\nplanning:\n  task_check:\n    ${overlay}\n`);
+        await writeFile(overlay, `schema_version: 1\nextends: classic\nplanning:\n  task_check:\n    executor: ${executor}\n`);
       }
-      const data = await readWorkflowView('app', config, false, settings);
+      const data = await readWorkflowView('app', config, false, loadConfig({ HOME: config, SF_TASK_CHECK_CODEX: supplement }));
       assert.ok(data?.selection?.state === 'ok');
-      const row = root(await openWorkflow(data.selection)).querySelectorAll('.wp-stage').find((node) => node.dataset.wpstage === 'task_check')!;
-      return [
-        row.querySelector('.wp-title')!.querySelectorAll('.wp-tag').map((node) => `${node.textContent}:${node.className.replace('wp-tag wp-a-', '')}`),
-        row.querySelector('.wp-dot')!.className, row.querySelector('.wp-loop')!.className,
-        row.querySelector('.wp-facts')!.children.filter((node) => (node as FakeElement).className === 'wp-fact').map((node) => shownText(node as FakeElement).split(' ')[0]),
+      const page = await openWorkflow(data.selection);
+      const row = rowOf(page, 'task_check');
+      stepButton(page, 'plan:task_check').click();
+      const details = settingRows(page);
+      assert.match(details['Check needed']!, /always for a plan whose front matter says required.*otherwise not needed for a small plan/);
+      const appearance = [
+        row.querySelector('.wp-title')!.querySelectorAll('.wp-tag').map((tag) => tag.textContent),
+        row.querySelector('.wp-dot')!.className,
+        row.querySelector('.wp-br')!.className,
+        row.querySelectorAll('.wp-fact').map((fact) => fact.textContent),
       ];
+      return { appearance, details };
     };
-    const others = ['Needed', 'Otherwise'];
-    assert.deepEqual(await shown('executor: codex'), [['Codex:codex'], 'wp-dot wp-fill wp-a-codex', 'wp-loop wp-loop-head wp-a-codex', ['In', ...others]]);
-    assert.deepEqual(await shown('executor: claude'), [['Claude:claude'], 'wp-dot wp-fill wp-a-claude', 'wp-loop wp-loop-head wp-a-claude', ['In', ...others]]);
-    assert.deepEqual(await shown('executor: both'), [['Claude:claude', 'Codex:codex'], 'wp-dot wp-fill wp-a-claude', 'wp-loop wp-loop-head wp-a-claude', ['In', ...others]]);
-    // The default rule with SF_TASK_CHECK_CODEX off: Claude alone, the template's Codex fact left out.
-    assert.deepEqual(await shown(null), [['Claude:claude'], 'wp-dot wp-fill wp-a-claude', 'wp-loop wp-loop-head wp-a-claude', others]);
-    // The default rule with Codex beside it (auto): both tags and the template's Codex fact.
-    const auto = await readWorkflowView('app', config, false, { ...settings!, taskCheckCodex: 'auto' });
-    assert.ok(auto?.selection?.state === 'ok');
-    const row = root(await openWorkflow(auto.selection)).querySelectorAll('.wp-stage').find((node) => node.dataset.wpstage === 'task_check')!;
-    assert.deepEqual(row.querySelector('.wp-title')!.querySelectorAll('.wp-tag').map((node) => node.textContent), ['Claude', 'Codex']);
-    assert.match(shownText(row.querySelector('.wp-facts')!), /^Codex when enabled and a second vendor is due/);
-    // The detail words the default rule as codexCheckDue applies it: a Claude Code planner makes Codex due too.
-    row.querySelector('.wp-name')!.click();
-    assert.match(shownText(row.querySelector('.wp-detail')!), /Who checks.*Claude; Codex beside it when SF_TASK_CHECK_CODEX is auto and the ticket's planner is Claude Code or the Task's text was not last written by ChatGPT \(the default rule\) \(inherited from the default\)Codex beside/);
+    const claude = 'Claude Claude Code default';
+    const codex = 'Codex Codex default';
+    const claudeDot = 'wp-dot wp-fill wp-a-claude';
+    const claudeLoop = 'wp-br wp-br-in wp-down wp-a-claude';
+    assert.deepEqual((await shown('codex')).appearance, [['Codex'], 'wp-dot wp-fill wp-a-codex', 'wp-br wp-br-in wp-down wp-a-codex', [codex]]);
+    assert.deepEqual((await shown('claude')).appearance, [['Claude'], claudeDot, claudeLoop, [claude]]);
+    assert.deepEqual((await shown('both')).appearance, [['Claude', 'Codex'], claudeDot, claudeLoop, [claude, codex]]);
+    assert.deepEqual((await shown(null)).appearance, [['Claude'], claudeDot, claudeLoop, [claude]]);
+    const auto = await shown(null, 'auto');
+    assert.deepEqual(auto.appearance, [['Claude', 'Codex'], claudeDot, claudeLoop, [claude, 'Codex when enabled and a second vendor is due']]);
+    assert.match(auto.details['Who checks']!, /Claude; Codex beside it when SF_TASK_CHECK_CODEX is auto and the ticket's planner is Claude Code or the Task's text was not last written by ChatGPT/);
+    assert.match(auto.details['Codex beside Claude']!, /^auto /);
   } finally {
     await rm(config, { recursive: true, force: true });
   }
@@ -730,9 +821,9 @@ test('workflow client: the plan revision\'s loop and detail follow the workspace
   try {
     await saveRegistry({ workspaces: { app: { read_checkout: '/srv/app', plan_revision: { rounds: 2, force_majors: true } } } }, config);
     await mkdir(join(config, 'workflows'));
-    const settings = { taskCheckAuto: true, taskCheckCodex: 'off', codexModel: 'gate-model', codexEffort: undefined } as Parameters<typeof readWorkflowView>[3];
+    const settings = loadConfig({ HOME: config, SF_STATE_DIR: join(config, 'state'), SF_TASK_CHECK_CODEX: 'off', SF_CODEX_MODEL: 'gate-model' });
     // The plan_revision row's loop label, then its detail's revision rows (name: value with source).
-    const shown = async (lines: string[] | null): Promise<{ label: string; canvas: string; rows: Record<string, string> }> => {
+    const shown = async (lines: string[] | null) => {
       if (lines === null) {
         await rm(join(config, 'workflows', 'app.yaml'), { force: true });
       } else {
@@ -740,17 +831,18 @@ test('workflow client: the plan revision\'s loop and detail follow the workspace
       }
       const data = await readWorkflowView('app', config, false, settings);
       assert.ok(data?.selection?.state === 'ok');
-      const band = root(await openWorkflow(data.selection)).querySelector('.wp-band')!;
-      const row = band.querySelectorAll('.wp-stage').find((node) => node.dataset.wpstage === 'plan_revision')!;
-      const canvas = shownText(band);
-      row.querySelector('.wp-name')!.click();
-      const list = row.querySelector('.wp-detail')!.querySelectorAll('dl')[0]!;
-      const terms = list.querySelectorAll('dt').map((node) => node.textContent);
-      const values = list.querySelectorAll('dd').map((node) => node.textContent);
-      return { label: row.querySelector('.wp-looplabel')!.textContent, canvas, rows: Object.fromEntries(terms.map((term, index) => [term, values[index]!])) };
+      const page = await openWorkflow(data.selection);
+      const canvas = shownText(root(page).querySelector('.wp-band')!);
+      stepButton(page, 'plan:plan_revision').click();
+      const routes = inspector(page).querySelector('.wf-routes')!.textContent;
+      const label = rowOf(page, 'plan_revision').querySelector('.wp-looplabel')!.textContent;
+      assert.match(routes, label.includes('off in this workspace') ? /off in this workspace/ : /up to [24] rounds/);
+      const rows = settingRows(page);
+      stepButton(page, 'plan:task_check').click();
+      return { label, canvas, rows, summary: settingRows(page)['Plan revision'] };
     };
     const inherited = await shown(null);
-    assert.equal(inherited.label, '↺ Back to the plan check, up to 2 rounds');
+    assert.equal(inherited.label, '↺ Back to Plan check, up to 2 rounds');
     assert.deepEqual(inherited.rows, {
       'Revision in this workspace': 'on (workspaces.json: plan_revision)',
       Rounds: '2 (workspaces.json: plan_revision.rounds)',
@@ -761,13 +853,15 @@ test('workflow client: the plan revision\'s loop and detail follow the workspace
     });
     // The overlay's rounds and effort win; enablement and the model stay inherited.
     const overlay = await shown(['rounds: 4', 'effort: high']);
-    assert.equal(overlay.label, '↺ Back to the plan check, up to 4 rounds');
+    assert.equal(overlay.label, '↺ Back to Plan check, up to 4 rounds');
+    assert.match(overlay.summary!, /only when queued: 4 \(planning\.plan_revision\.rounds, Workspace overlay\)/);
     assert.deepEqual([overlay.rows.Rounds, overlay.rows['Codex effort'], overlay.rows['Revision in this workspace'], overlay.rows['Codex model']], [
       '4 (Workspace overlay: planning.plan_revision.rounds)', 'high (Workspace overlay: planning.plan_revision.effort)', 'on (workspaces.json: plan_revision)', 'gate-model (inherited from SF_CODEX_MODEL)',
     ]);
     // Turned off by the overlay: the loop reads off, the rounds kept in the detail.
     const off = await shown(['enabled: false']);
-    assert.equal(off.label, '↺ Back to the plan check; off in this workspace');
+    assert.equal(off.label, '↺ Back to Plan check; off in this workspace');
+    assert.match(off.summary!, /off in this workspace/);
     assert.deepEqual([off.rows['Revision in this workspace'], off.rows.Rounds], ['off (Workspace overlay: planning.plan_revision.enabled)', '2 (workspaces.json: plan_revision.rounds)']);
     for (const { canvas } of [inherited, overlay, off]) {
       for (const name of ['SF_', 'plan_revision.', 'workspaces.json', 'Workspace overlay']) {
@@ -779,27 +873,27 @@ test('workflow client: the plan revision\'s loop and detail follow the workspace
   }
 });
 
-test('workflow client: a workflow without planning has no band and no gate', async () => {
+test('workflow client: a workflow without planning has no Planning band and no Start rule', async () => {
   const page = await openWorkflow();
-  assert.deepEqual([root(page).querySelector('.wp-band'), root(page).querySelector('.wp-gate')], [null, null]);
-  assert.equal((body(page).children as FakeElement[])[0]!.className, 'wf-main');
+  assert.deepEqual((root(page).querySelector('.wp-railcard')!.children as FakeElement[]).map((node) => node.getAttribute('aria-label')), ['The job']);
+  assert.equal(root(page).querySelector('.wp-gate'), null);
 });
 
 // ---------- SF-404: the overlay's editor (workflow-editor.js) ----------
 
 const STARTER = 'schema_version: 1\nextends: classic\n';
 const DIGEST = 'a'.repeat(64);
+const PREVIEW_PENDING = 'The workflow preview appears once the draft passes its checks.';
 const editable = (selection: unknown = appSelection()) => ({ workspaces: ['app', 'web'], selection, can_edit_overlay: true });
-const control = (page: Page, name: string): FakeElement | undefined => root(page).querySelectorAll('button, select, textarea').find((node) => node.dataset.wf === name);
 const overlayReads = (page: Page, workspace = 'app'): FetchRequest[] => page.requests.filter((request) => request.method === 'GET' && request.path === `api/workspaces/${workspace}/workflow-overlay`);
 const checksOf = (page: Page, workspace = 'app'): FetchRequest[] => page.requests.filter((request) => request.method === 'POST' && request.path === `api/workspaces/${workspace}/workflow-overlay/validate`);
 const savesOf = (page: Page, workspace = 'app'): FetchRequest[] => page.requests.filter((request) => request.method === 'POST' && request.path === `api/workspaces/${workspace}/workflow-overlay`);
 const source = (page: Page): FakeElement => root(page).querySelector('textarea')!;
 const status = (page: Page): string => root(page).querySelector('.we-status')!.textContent;
 const diffRows = (page: Page): string[] => root(page).querySelectorAll('.we-diff .r').map((row) => `${row.className === 'r' ? ' ' : row.className === 'r add' ? '+' : '-'}${row.querySelector('.c')!.textContent}`);
-const graphSteps = (page: Page): string[] => root(page).querySelectorAll('g[data-wfstep]').map((node) => node.dataset.wfstep!);
-// The three panes the draft's projection fills: the graph, the inspector and the definition.
-const panes = (page: Page) => [root(page).querySelector('svg'), root(page).querySelector('.wf-inspector'), root(page).querySelector('.wf-def')];
+// The three parts the draft's projection fills: the rail, the details panel and the YAML pane.
+const panes = (page: Page) => [root(page).querySelector('.wp-railcard'), root(page).querySelector('.wf-inspector'), root(page).querySelector('.wf-def')];
+const previewText = (page: Page): string => root(page).querySelector('.we-panes')!.textContent;
 const valid = (projection: unknown = appSelection()) => ({ ok: true, result: { valid: true, projection } });
 const refused = (message: string, at: { line?: number; column?: number } = {}) => ({ ok: true, result: { valid: false, diagnostic: { code: 'overlay_invalid', message, ...at } } });
 
@@ -848,15 +942,17 @@ test('workflow editor: Edit shows only with can_edit_overlay, for a valid and a 
   assert.equal(root(page).querySelector('label')!.getAttribute('for'), source(page).id);
   assert.deepEqual(diffRows(page).filter((row) => row !== ' '), ['+schema_version: 1', '+extends: classic']);
   assert.match(root(page).querySelector('.jhead .t2')!.textContent, /^app · editing workflows\/app\.yaml · no saved file yet$/);
-  // Checked at once: the panes empty, Save off, until the answer.
+  // Checked at once: the preview pending, Save off, until the answer.
   assert.deepEqual(checksOf(page).map((request) => JSON.parse(request.body!)), [{ content: STARTER }]);
-  assert.deepEqual(panes(page), [null, null, null]);
+  assert.deepEqual([panes(page), previewText(page)], [[null, null, null], PREVIEW_PENDING]);
   assert.equal(control(page, 'save')!.disabled, true);
   assert.match(status(page), /^Checking the draft…$/);
   assert.equal(root(page).querySelector('.we-status')!.getAttribute('role'), 'status');
   checksOf(page)[0]!.respond(200, valid());
   await page.flush();
-  assert.deepEqual(graphSteps(page), ['implement', 'fix', 'claude_review', 'lint', 'tests', 'simplify', 'commit']);
+  // The validated preview: the same rail as the page's.
+  assert.deepEqual(railKeys(page), ['implement', 'fix', 'claude_review', 'lint', 'tests', 'simplify', 'commit']);
+  assert.equal(root(page).querySelector('.we-panes .wp-railcard')!.getAttribute('aria-label'), 'How a ticket reaches main');
   // A starter without a file can be saved; the buttons are buttons.
   assert.equal(control(page, 'save')!.disabled, false);
   assert.deepEqual(['save', 'reload', 'cancel'].map((name) => control(page, name)!.tagName), ['BUTTON', 'BUTTON', 'BUTTON']);
@@ -880,13 +976,13 @@ test('workflow editor: the source and the diff are set as text, never as markup'
   assert.equal(root(page).querySelectorAll('i').length, 0);
 });
 
-test('workflow editor: an edit clears the three panes and turns Save off until its check, sent 300 ms after the last edit; one projection fills the graph, the inspector and the definition; answers to an older draft, another workspace or an older editor are dropped', async () => {
+test('workflow editor: an edit clears the preview and turns Save off until its check, sent 300 ms after the last edit; one projection fills the rail, the details and the YAML; answers to an older draft (stale), another workspace or an older editor are dropped', async () => {
   const page = await openEditor(STARTER, DIGEST);
   checksOf(page)[0]!.respond(200, valid());
   await page.flush();
   assert.equal(control(page, 'save')!.disabled, true, 'nothing to save in an unchanged file');
   await typeInto(page, `${STARTER}# a\n`);
-  assert.deepEqual(panes(page), [null, null, null]);
+  assert.deepEqual([panes(page), previewText(page)], [[null, null, null], PREVIEW_PENDING]);
   assert.equal(control(page, 'save')!.disabled, true);
   assert.equal(page.document.activeElement, source(page));
   await typeInto(page, `${STARTER}# ab\n`);
@@ -895,17 +991,17 @@ test('workflow editor: an edit clears the three panes and turns Save off until i
   assert.equal(page.tick(300), 1);
   await page.flush();
   assert.deepEqual(checksOf(page).map((request) => JSON.parse(request.body!).content), [STARTER, `${STARTER}# ab\n`]);
-  // An edit while the check runs: its answer is dropped.
+  // An edit while the check runs: its answer is stale and dropped.
   await typeInto(page, `${STARTER}# abc\n`);
   checksOf(page)[1]!.respond(200, valid(webSelection()));
   await page.flush();
-  assert.deepEqual(panes(page), [null, null, null]);
+  assert.deepEqual([panes(page), previewText(page)], [[null, null, null], PREVIEW_PENDING]);
   page.tick(300);
   await page.flush();
-  // A refusal: no panes, Save off, the message and its place.
+  // A refusal: no preview, Save off, the message and its place.
   checksOf(page)[2]!.respond(200, refused('Expected boolean.', { line: 5, column: 5 }));
   await page.flush();
-  assert.deepEqual([panes(page), control(page, 'save')!.disabled, status(page)], [[null, null, null], true, 'The draft does not pass its checks (line 5, column 5): Expected boolean.']);
+  assert.deepEqual([panes(page), previewText(page), control(page, 'save')!.disabled, status(page)], [[null, null, null], PREVIEW_PENDING, true, 'The draft does not pass its checks (line 5, column 5): Expected boolean.']);
   await typeInto(page, `${STARTER}# abcd\n`);
   page.tick(300);
   await page.flush();
@@ -918,21 +1014,21 @@ test('workflow editor: an edit clears the three panes and turns Save off until i
   await page.flush();
   checksOf(page)[4]!.respond(200, valid());
   await page.flush();
-  // The graph, the inspector and the definition of the one projection, the selection shared.
+  // The rail, the details and the YAML of the one projection, the selection shared.
   assert.equal(control(page, 'save')!.disabled, false);
-  box(page, 'tests').click();
-  control(page, 'definition')!.click();
-  assert.deepEqual([inspector(page).hidden, inspectorRows(page).Step, marked(page)], [false, 'tests', ['  - id: tests', '    executor: claude', '    action: tests']]);
+  stepButton(page, 'tests').click();
+  control(page, 'yaml')!.click();
+  assert.deepEqual([detailsTitle(page), marked(page)], ['Tests', ['  - id: tests', '    executor: claude', '    action: tests']]);
   stepButton(page, 'lint').click();
-  assert.deepEqual([inspectorRows(page).Step, marked(page)[0], root(page).querySelectorAll('g.wg-sel').map((node) => node.dataset.wfstep)], ['lint', '  - id: lint', ['lint']]);
-  // A failed check: its reason, the panes empty.
+  assert.deepEqual([detailsTitle(page), marked(page)[0], root(page).querySelectorAll('button[aria-pressed="true"][data-wfstep]').map((node) => node.dataset.wfstep)], ['Lint', '  - id: lint', ['lint']]);
+  // A failed check: its reason, the preview pending.
   await typeInto(page, `${STARTER}# x\n`);
   page.tick(300);
   await page.flush();
   checksOf(page)[5]!.fail();
   await page.flush();
   assert.match(status(page), /^The draft could not be checked \(Failed to fetch\)\.$/);
-  assert.deepEqual(panes(page), [null, null, null]);
+  assert.deepEqual([panes(page), previewText(page)], [[null, null, null], PREVIEW_PENDING]);
 
   // Another workspace chosen while app's check runs: app's answer is dropped there.
   page.tick(300);
@@ -964,7 +1060,7 @@ test('workflow editor: an edit clears the three panes and turns Save off until i
   assert.deepEqual(panes(page), [null, null, null]);
   checksOf(page, 'web')[1]!.respond(200, valid(webSelection()));
   await page.flush();
-  assert.deepEqual(graphSteps(page), ['build', 'ship']);
+  assert.deepEqual(railKeys(page), ['build', 'ship']);
 });
 
 test('workflow editor: each workspace keeps its draft in memory; the picker switches the draft shown, reading only a workspace without one', async () => {
@@ -1022,7 +1118,7 @@ test('workflow editor: Save sends the text over the digest read and adopts the t
   savesOf(page)[0]!.respond(200, { ok: true, result: { sha256: next, projection: webSelection() } });
   await page.flush();
   assert.deepEqual([control(page, 'reload')!.disabled, control(page, 'cancel')!.disabled], [false, false]);
-  assert.deepEqual([status(page), graphSteps(page), diffRows(page)], ['Saved workflows/app.yaml.', ['build', 'ship'], []]);
+  assert.deepEqual([status(page), railKeys(page), diffRows(page)], ['Saved workflows/app.yaml.', ['build', 'ship'], []]);
   assert.equal(root(page).querySelector('.we-diff')!.textContent, 'No difference.');
   assert.equal(control(page, 'save')!.disabled, true, 'nothing left to save');
   assert.equal(page.requests.filter((request) => request.path.startsWith('api/workflows')).length, 1, 'Save reads no other page data');

@@ -1,32 +1,41 @@
 // workflow-view.js, the dashboard's script right after workflow-planning.js (DASHBOARD_SCRIPTS in
 // src/dashboard.ts), built from web/workflow-view.ts into dist/web/: the Workflow page (#workflow),
-// beside Goals. "Workspace workflow": a registered workspace's effective workflow (its template
-// with the workspace's overlay, api/workflows), with its template ID and schema version; the
-// template's planning stages above the job and the Start gate, drawn by workflow-planning.js for the
-// selected workspace (its plan check settings in that stage's detail; not in the editor); the job
-// drawn by workflow-graph.js; the steps again as buttons in the flow's
-// nesting, for the keyboard (Arrow Up and Down, Home and End move the focus and the selection
-// between them); the inspector of the step
-// selected from either, with Close (and Escape, routing.js) putting the focus back on the step's
-// button; the Definition pane's numbered YAML, the selected step's lines marked and, when the
-// selection changes or the pane opens, scrolled into view; the explicit transitions and the limits
-// as tables. The first registered workspace is chosen on the first open and the choice, with the
-// step selected, is kept while the dashboard is open, the page left and opened again included; a
-// chosen workspace the server no longer knows (an empty 404) gives way to the first on Retry. Each
-// open, change of workspace and Retry reads again, clearing the graph, the inspector and the
-// definition until the answer, and an answer to an older read or to a page left is dropped. Where
-// the answer says can_edit_overlay, Edit opens the workspace's overlay in the editor
-// (workflow-editor.js), which draws its draft's graph, inspector and definition with these same
-// functions (wfShown is then the draft's projection). Every string of the answer is set as text. A classic script, loaded in order with defer, sharing the page's globals
-// with the others. This file has no import or export on purpose: the compiler keeps it a script,
-// so its top-level names stay the page's globals.
+// beside Goals. "How a ticket reaches main": a registered workspace's effective workflow (its
+// template with the workspace's overlay, api/workflows) on one rail from the request to the
+// hand-over, drawn by workflow-planning.js: the planning, the Start rule and the job. Above it "Who
+// does what", whose chips highlight an actor's rows, and Show step IDs; at the top right the
+// workspace, Edit and Show YAML. Beside the rail a sticky panel: "Where you act", links to the
+// user's own steps, until a step is selected, then that step's details in order: what it does with
+// its actor, when it runs, its settings with their current values and sources, its routes in words,
+// what the workspace overlay may change on it, whether it is the template's or an inserted step, and
+// its ID only with Show step IDs. Close (and Escape, routing.js) goes back to "Where you act" and
+// puts the focus on the step's name. The YAML pane numbers the read-only definition, the selected
+// step's lines marked and, when the selection changes or the pane opens, scrolled into view. The
+// arrows, Home and End move the focus and the selection between the steps' names.
+//
+// The workspace shown is the one chosen on this page, kept in localStorage (WF_WORKSPACE_KEY);
+// without a choice the read names none and the server shows its default (software-factory when
+// registered, else the first). A kept choice the server no longer knows (an empty 404) is forgotten
+// and the default read at once, without an error. Each open, change of workspace and Retry reads
+// again, clearing the rail and the panel until the answer, and an answer to an older read or to a
+// page left is dropped. Where the answer says can_edit_overlay, Edit opens the workspace's overlay
+// in the editor (workflow-editor.js), which draws its validated draft's rail, panel and YAML with
+// these same functions (wfShown is then the draft's projection). Every string of the answer is set
+// as text. A classic script, loaded in order with defer, sharing the page's globals with the others.
+// This file has no import or export on purpose: the compiler keeps it a script, so its top-level
+// names stay the page's globals.
 'use strict';
 
-// The page's state: the workspace chosen (null until the first answer names one), the registered
+const WF_WORKSPACE_KEY = 'sf-workflow-workspace';
+
+// The page's state: the workspace shown (null until an answer names one), the one chosen (asked for
+// by name; null: the server's default; undefined until read from the store), the registered
 // workspaces as last read, the selection read (null while a read runs), a read's error, the read
-// under way, the step selected and whether its inspector and the Definition pane are open.
+// under way, the step selected (its key: a job step's ID, "plan:<id>" for a planning stage) and
+// whether its details and the YAML pane are open.
 const wf: {
   workspace: string | null;
+  chosen: string | null | undefined;
   workspaces: string[];
   selection: WorkflowViewSelection | null;
   loading: boolean;
@@ -34,9 +43,9 @@ const wf: {
   load: number;
   step: string | null;
   inspector: boolean;
-  definition: boolean;
+  yaml: boolean;
   canEdit: boolean;
-} = { workspace: null, workspaces: [], selection: null, loading: false, error: null, load: 0, step: null, inspector: false, definition: false, canEdit: false };
+} = { workspace: null, chosen: undefined, workspaces: [], selection: null, loading: false, error: null, load: 0, step: null, inspector: false, yaml: false, canEdit: false };
 
 type WfShown = Extract<WorkflowViewSelection, { state: 'ok' }>;
 
@@ -57,6 +66,7 @@ function openWorkflow(): void {
   leavePages();
   byId('workflow').hidden = false;
   setHash();
+  wf.chosen ??= store.get(WF_WORKSPACE_KEY);
   void loadWorkflowView();
   byId('workflow').querySelector<HTMLElement>('[data-back]')?.focus();
 }
@@ -68,8 +78,9 @@ function leaveWorkflow(): void {
   leaveWorkflowEditor();
 }
 
-// One read of the chosen workspace (the first registered one before any is chosen); its answer is
-// applied only when it is the last read and the page is shown.
+// One read of the chosen workspace (the server's default without a choice); its answer is applied
+// only when it is the last read and the page is shown. A chosen workspace the server does not know
+// is forgotten and the default read instead.
 async function loadWorkflowView(): Promise<void> {
   wf.load += 1;
   const load = wf.load;
@@ -77,7 +88,8 @@ async function loadWorkflowView(): Promise<void> {
   wf.selection = null;
   wf.error = null;
   renderWorkflow();
-  const path = `api/workflows${wf.workspace === null ? '' : `?workspace=${encodeURIComponent(wf.workspace)}`}`;
+  const asked = wf.chosen ?? null;
+  const path = `api/workflows${asked === null ? '' : `?workspace=${encodeURIComponent(asked)}`}`;
   try {
     const data = payload<WorkflowViewPayload>(await getText(path));
     if (load !== wf.load || ui.screen !== 'workflow') {
@@ -96,13 +108,17 @@ async function loadWorkflowView(): Promise<void> {
     if (load !== wf.load || ui.screen !== 'workflow') {
       return;
     }
-    wf.error = errorMessage(error);
-    // The workspace is not registered (any more): Retry reads the first one.
-    if (wf.error.endsWith(': HTTP 404')) {
+    const message = errorMessage(error);
+    if (message.endsWith(': HTTP 404') && asked !== null) {
+      store.remove(WF_WORKSPACE_KEY);
+      wf.chosen = null;
       wf.workspace = null;
       wf.step = null;
       wf.inspector = false;
+      void loadWorkflowView();
+      return;
     }
+    wf.error = message;
   }
   wf.loading = false;
   renderWorkflow();
@@ -112,39 +128,54 @@ async function loadWorkflowView(): Promise<void> {
 // draft is checked or refused), else the selection read when it is valid.
 const wfShown = (): WfShown | null => (workflowEditorOpen() ? workflowEditorProjection() : wf.selection !== null && wf.selection.state === 'ok' ? wf.selection : null);
 
-// The steps of a flow in their order, each with the groups around it (outermost first).
-function wfSteps(tree: WgTree, around: WorkflowViewGroup[] = []): Array<{ step: WorkflowViewStep; groups: WorkflowViewGroup[] }> {
-  const node = tree.node;
-  return node.type === 'step' ? [{ step: node, groups: around }] : tree.children.flatMap((child) => wfSteps(child, [...around, node]));
+// What a key selects: a planning stage, or a job step with the groups around it (outermost first).
+type WfFound = { kind: 'stage'; stage: WorkflowViewPlanningStage } | { kind: 'step'; step: WorkflowViewStep; groups: WorkflowViewGroup[] };
+
+function wfFind(shown: WfShown, key: string): WfFound | undefined {
+  if (key.startsWith('plan:')) {
+    const stage = shown.planning?.stages.find((item) => `plan:${item.id}` === key && !WP_FOLDED.has(item.id));
+    return stage === undefined ? undefined : { kind: 'stage', stage };
+  }
+  const tree = wpTree(shown.nodes);
+  const walk = (node: WpTree, around: WorkflowViewGroup[]): WfFound | undefined => {
+    if (node.node.type === 'step') {
+      return node.node.id === key ? { kind: 'step', step: node.node, groups: around } : undefined;
+    }
+    const group = node.node;
+    for (const child of node.children) {
+      const found = walk(child, [...around, group]);
+      if (found !== undefined) {
+        return found;
+      }
+    }
+    return undefined;
+  };
+  return tree === null ? undefined : walk(tree, []);
 }
 
-function wfFind(shown: WfShown, id: string): { step: WorkflowViewStep; groups: WorkflowViewGroup[] } | undefined {
-  const tree = wgTree(shown.nodes);
-  return tree === null ? undefined : wfSteps(tree).find((entry) => entry.step.id === id);
-}
-
-// A step chosen in the graph or by its button: selected, its inspector opened.
-function selectWorkflowStep(id: string, focus = false): void {
+// A step chosen on the rail or in "Where you act": selected, its details opened.
+function selectWorkflowStep(key: string, focus = false): void {
   const shown = wfShown();
-  if (shown === null || wfFind(shown, id) === undefined) {
+  if (shown === null || wfFind(shown, key) === undefined) {
     return;
   }
-  wf.step = id;
+  wf.step = key;
   wf.inspector = true;
   wfSync(true);
   if (focus) {
-    wfStepButton(id)?.focus();
+    wfStepButton(key)?.focus();
   }
 }
 
-const wfStepButton = (id: string): HTMLElement | undefined =>
-  [...byId('workflow').querySelectorAll<HTMLElement>('[data-wfstep]')].find((node) => node.tagName === 'BUTTON' && node.dataset.wfstep === id);
+const wfStepButton = (key: string): HTMLElement | undefined =>
+  [...byId('workflow').querySelectorAll<HTMLElement>('button[data-wfstep]')].find((node) => node.dataset.wfstep === key);
 
 function workflowInspectorShown(): boolean {
   return ui.screen === 'workflow' && wf.inspector && wf.step !== null && wfShown() !== null;
 }
 
-// The inspector closed: the step stays selected and its button has the focus.
+// The details closed: the panel shows "Where you act", the step stays selected and its name has
+// the focus.
 function closeWorkflowInspector(): void {
   wf.inspector = false;
   wfSync();
@@ -153,83 +184,289 @@ function closeWorkflowInspector(): void {
   }
 }
 
-const wfOff = (value: number | null, format: (n: number) => string = String): string => (value === null ? 'off' : format(value));
-
-// A step's model or effort as declared: its literal, the action's setting, the executor's default
-// (declared null without such a setting) or not declared; an undeclared one is left out for a step
-// that is not an agent's.
-function wfDeclared(value: string | null, from: WorkflowViewSource, agent: boolean): string | null {
-  if (from === 'step') {
-    return value;
+// A time in milliseconds in words: whole hours, minutes or seconds where it is one, else ms.
+function wfDuration(ms: number): string {
+  for (const [unit, size] of [['h', 3_600_000], ['min', 60_000], ['s', 1000]] as const) {
+    if (ms >= size && ms % size === 0) {
+      return `${ms / size} ${unit}`;
+    }
   }
-  if (from === 'setting') {
-    return 'the action\'s setting';
-  }
-  if (from === 'default') {
-    return 'the executor\'s default';
-  }
-  return agent ? 'not declared' : null;
+  return `${ms} ms`;
 }
 
-// The inspector's rows of a step: each field the step has, by name.
-function wfInspectorRows(shown: WfShown, step: WorkflowViewStep, groups: WorkflowViewGroup[]): Array<[string, string]> {
+// A setting's value and where it comes from: "<value> (<name>, <source>)"; unset: the words of a
+// null value; format: how a value is said.
+function wfSettingText(setting: WorkflowViewSetting, unset: string, format: (value: string | number) => string = String): string {
+  const value = setting.value === null ? unset : typeof setting.value === 'boolean' ? (setting.value ? 'yes' : 'no') : format(setting.value);
+  return `${value} (${setting.name}${setting.source === null ? '' : `, ${setting.source}`})`;
+}
+
+// An action setting's field in words.
+const WF_FIELDS: Readonly<Record<string, string>> = {
+  max_turns: 'Turn limit', turn_limit_continues: 'Continues after the turn limit', session: 'Fix session', timeout_ms: 'Time limit',
+  tokens_per_2000_changed_lines: 'Tokens per 2000 changed lines', joint_stalled_rounds: 'Rounds without progress', lane: 'Test lane',
+  merged: 'Tests on the merged change', ports: 'The workspace\'s end-to-end ports', skill: 'Last review skill', mode: 'Hand-over in this workspace', default_mode: 'Hand-over by default',
+};
+const WF_FLOORS: Readonly<Record<string, string>> = { tests: 'the tests must pass', e2e: 'the end-to-end specs must pass', review: 'a review must pass', evidence: 'the evidence must be there' };
+
+// A job step's settings, each with its current value and where it comes from: the step's own
+// literal first ("this step"), else its action's setting, then the rest of what the step declares.
+function wfStepSettings(shown: WfShown, step: WorkflowViewStep): Array<[string, string]> {
+  const rows: Array<[string, string]> = [];
   const agent = step.executor_kind === 'agent';
-  const rows: Array<[string, string | null]> = [
-    ['Step', step.id],
-    ['Group', groups.map((group) => `${group.id} (${wgKindText(group)})`).join(' › ')],
-    ['Executor', `${step.executor}${step.executor_kind === null ? '' : ` (${step.executor_kind})`}`],
-    ['Action', step.action],
-    ['Model', wfDeclared(step.model, step.model_from, agent)],
-    ['Effort', wfDeclared(step.effort, step.effort_from, agent)],
-    ['Condition', step.when ?? 'always'],
-    ['Session', step.session === null ? null : step.session === 'fresh' ? 'fresh' : `resumes ${step.session.resume}`],
-    ['Escalation', step.escalate === null ? null : step.escalate ? 'escalates' : 'does not escalate'],
+  const executorDefault = step.executor_handler === 'codex' ? 'Codex default' : 'Claude Code default';
+  const bound = (field: string): WorkflowViewSetting | undefined => {
+    const reference = step.action_settings.find((entry) => entry.field === field);
+    return reference === undefined ? undefined : wpSetting(shown, reference.setting);
+  };
+  if (agent) {
+    const model = bound('model');
+    rows.push(['Model', step.model !== null ? `${wpModelName(step.model)} (this step)` : model !== undefined ? wfSettingText(model, executorDefault, (value) => wpModelName(String(value))) : executorDefault]);
+    const effort = bound('effort');
+    if (step.effort !== null || effort !== undefined) {
+      rows.push(['Effort', step.effort !== null ? `${step.effort} (this step)` : wfSettingText(effort!, executorDefault)]);
+    }
+  }
+  for (const { field, setting } of step.action_settings) {
+    const found = wpSetting(shown, setting);
+    if (field === 'model' || field === 'effort' || found === undefined || (field === 'timeout_ms' && step.timeout_ms !== null)) {
+      continue;
+    }
+    rows.push([WF_FIELDS[field] ?? wpHuman(field), wfSettingText(found, 'not set', (value) => (field.endsWith('timeout_ms') && typeof value === 'number' ? wfDuration(value) : String(value)))]);
+  }
+  const named = (id: string): string => {
+    const found = wfFind(shown, id);
+    return found?.kind === 'step' ? wpStepWords(found.step).name : wpHuman(id);
+  };
+  const extra: Array<[string, string | null]> = [
+    ['Time limit', step.timeout_ms === null ? null : `${wfDuration(step.timeout_ms)} (this step)`],
+    ['Session', step.session === null ? null : step.session === 'fresh' ? 'a fresh session' : `resumes ${named(step.session.resume)}'s session`],
+    ['Escalation', step.escalate === null ? null : step.escalate ? 'raises its effort when it stalls' : 'does not escalate'],
     ['Skills', step.skills.length === 0 ? null : step.skills.join(', ')],
     ['Principles', step.principles.length === 0 ? null : step.principles.join(', ')],
-    ['Timeout', step.timeout_ms === null ? null : `${step.timeout_ms} ms`],
     ['Budget', step.budget === null ? null : [step.budget.cost_usd === null ? '' : `$${step.budget.cost_usd}`, step.budget.codex_tokens === null ? '' : `${step.budget.codex_tokens} Codex tokens`].filter((part) => part !== '').join(' · ') || 'none'],
-    ['Quality floor', step.floor],
-    ['Optional', step.optional ? 'yes' : null],
-    ['Enabled', step.enabled ? null : 'no: disabled'],
+    ['Quality floor', step.floor === null ? null : WF_FLOORS[step.floor] ?? step.floor],
+    ['Optional', step.optional ? 'yes: a workspace may turn it off' : null],
+    ['Enabled', step.optional ? (step.enabled ? 'on' : 'off in this workspace') : null],
     ['Command', step.command],
     ['Lock', step.command === null ? null : step.lock ?? 'none'],
     ['Ports', step.command === null ? null : step.ports.length === 0 ? 'none' : step.ports.join(', ')],
   ];
-  const out = shown.transitions.filter((edge) => edge.from === step.id)
-    .map(wgEdgeLine);
-  rows.push(['Transitions', out.length === 0 ? null : out.join('; ')]);
-  return rows.filter((row): row is [string, string] => row[1] !== null);
+  return [...rows, ...extra.filter((row): row is [string, string] => row[1] !== null)];
 }
 
-// The selection drawn where it shows: the graph's mark, the buttons' state, the inspector and the
-// Definition pane's marked lines, with scroll their first one scrolled into view while the pane is open.
+// The plan check's rules: when a check is needed and the story points.
+function wfCheckRules(stage: WorkflowViewPlanningStage, shown: WfShown): Array<[string, string]> {
+  const needed = stage.facts.find((fact) => fact.label === 'Needed');
+  const small = stage.facts.find((fact) => fact.label.startsWith('Otherwise not needed'));
+  const rows: Array<[string, string]> = [];
+  if (needed !== undefined) {
+    rows.push(['Check needed', `${needed.value}${small === undefined ? '' : `; ${small.label.charAt(0).toLowerCase()}${small.label.slice(1)}: ${small.value}`}`]);
+  }
+  if (shown.planning?.stages.some((item) => item.id === 'points' && item.within === stage.id) === true) {
+    rows.push(['Story points', 'On the workflow engine, when a plan lacks points: and has no Jira estimate usable on the scale (1, 2, 3, 5, 8, 13), Plan check can propose points or advise a split. Off-scale Jira estimates round up, with split advice above 13. Approved numeric proposals are saved.']);
+  }
+  const rounds = wpSetting(shown, 'plan_revision.rounds');
+  const majors = wpSetting(shown, 'plan_revision.force_majors');
+  const revision = shown.planning?.stages.find((item) => item.revision_policy !== null)?.revision_policy;
+  if (rounds !== undefined || revision != null) {
+    const cap = revision?.rounds.source === 'overlay' ? `${revision.rounds.value} (planning.plan_revision.rounds, Workspace overlay)`
+      : rounds === undefined || rounds.value === null ? null : wfSettingText(rounds, '');
+    const force = majors !== undefined && majors.value !== null ? wfSettingText(majors, 'no')
+      : revision == null ? null : 'no (plan_revision.force_majors, default)';
+    rows.push(['Plan revision', revision?.enabled.value === false || cap === null ? 'A Task enters plan revision only when queued; off in this workspace'
+      : `A Task enters plan revision only when queued: ${cap}${force === null ? '' : `; majors alone start the job at the cap: ${force}`}`]);
+  }
+  return rows;
+}
+
+// The settings the plan check's policy rows already say, left out of its list of settings.
+const WF_POLICY_SETTINGS: ReadonlySet<string> = new Set(['SF_TASK_CHECK_AUTO', 'SF_REVIEW_MODEL', 'SF_REVIEW_EFFORT', 'SF_TASK_CHECK_CODEX']);
+const WF_STAGE_SETTINGS: Readonly<Record<string, string>> = { 'plan_revision.rounds': 'Rounds', 'plan_revision.force_majors': 'Majors alone start the job at the cap' };
+
+// A planning stage's settings: the plan check's policy for the workspace and its rules, then each
+// setting the stage reads with its value and source where the page knows it, else the code that
+// reads it; the plan revision's without its policy "off in this workspace".
+function wfStageSettings(shown: WfShown, stage: WorkflowViewPlanningStage): Array<[string, string]> {
+  const rows: Array<[string, string]> = stage.policy === null ? [] : [...wpPolicyRows(stage.policy), ...wfCheckRules(stage, shown)];
+  if (stage.revision_policy !== null) {
+    rows.push(...wpRevisionRows(stage.revision_policy));
+  }
+  for (const setting of stage.settings) {
+    if (stage.policy !== null && (WF_POLICY_SETTINGS.has(setting.name) || setting.name.startsWith('check:'))) {
+      continue;
+    }
+    if (stage.revision_policy !== null && Object.hasOwn(WF_STAGE_SETTINGS, setting.name)) {
+      continue;
+    }
+    const found = wpSetting(shown, setting.name);
+    const label = WF_STAGE_SETTINGS[setting.name] ?? setting.name;
+    rows.push([label, found === undefined ? `read by ${setting.readers.join(', ')}` : setting.name.startsWith('plan_revision.') && found.value === null ? 'off in this workspace' : wfSettingText(found, 'not set')]);
+  }
+  return rows;
+}
+
+const WF_STATUS: Readonly<Record<WorkflowViewTransition['status'], string>> = { pass: 'on pass', findings: 'on findings', fail: 'on failure', needs_human: 'when it needs you' };
+const wfLower = (text: string): string => `${text.charAt(0).toLowerCase()}${text.slice(1)}`;
+
+// The routes of a job step in words: every transition leaving or entering it or a group around it,
+// "<source>, <status>: <where to>", where to in the rail's words (wpRouteOf).
+function wfStepRoutes(shown: WfShown, step: WorkflowViewStep, groups: readonly WorkflowViewGroup[]): string[] {
+  const own = new Set([step.id, ...groups.map((group) => group.id)]);
+  const { rows, anchors } = wpJobRows(shown);
+  return shown.transitions.filter((edge) => own.has(edge.from) || own.has(edge.to)).flatMap((edge) => {
+    const route = wpRouteOf(shown, rows, anchors, edge);
+    if (route === undefined) {
+      return [];
+    }
+    const when = edge.when === null ? '' : ` and ${edge.when}`;
+    return [`${wpNodeName(shown, edge.from, rows)}, ${WF_STATUS[edge.status]}${when}: ${wfLower(route.label)}.`];
+  });
+}
+
+// A planning stage's routes in words: its loop and the loops back to it.
+function wfStageRoutes(shown: WfShown, stage: WorkflowViewPlanningStage): string[] {
+  const stages = shown.planning?.stages ?? [];
+  const label = (id: string): string => stages.find((item) => item.id === id)?.label ?? wpHuman(id);
+  return stages.filter((item) => item.loop !== null && (item.id === stage.id || item.loop.to === stage.id)).map((item) => {
+    const loop = item.loop!;
+    return `${item.label}: back to ${label(loop.to)}, ${!loop.enabled || loop.rounds === null ? 'off in this workspace' : `up to ${loop.rounds} round${loop.rounds === 1 ? '' : 's'}`}.`;
+  });
+}
+
+const WF_OVERLAY_RULE = 'A workspace overlay may change "a step\'s fields, an optional step on or off, a step added after a named one."';
+
+// A titled part of the details.
+function wfPart(title: string, ...content: HTMLElement[]): HTMLElement {
+  const part = el('section', 'wf-part');
+  part.append(el('h4', '', title), ...content);
+  return part;
+}
+
+function wfList(rows: ReadonlyArray<[string, string]>): HTMLElement {
+  const list = el('dl', 'wf-dl');
+  for (const [name, value] of rows) {
+    list.append(el('dt', '', name), el('dd', '', value));
+  }
+  return list;
+}
+
+// The details of what is selected, in order: what it does with its actor, when it runs, its
+// settings, its routes, what the overlay may change, its origin and, with Show step IDs, its ID.
+function wfDetails(shown: WfShown, found: WfFound): HTMLElement[] {
+  const stage = found.kind === 'stage' ? found.stage : null;
+  const step = found.kind === 'step' ? found.step : null;
+  const groups = found.kind === 'step' ? found.groups : [];
+  const inParallel = groups.some((group) => group.kind === 'parallel');
+  const words = step === null ? { name: stage!.label, when: stage!.when, does: stage!.does } : wpStepWords(step, inParallel ? '' : 'In sequence');
+  const actors = step === null ? wpStageActors(stage!) : [wpStepActor(step)];
+  const purpose = el('p', 'wf-purpose');
+  for (const actor of actors) {
+    purpose.append(el('span', `wp-tag wp-a-${actor.token}`, actor.name), document.createTextNode(' '));
+  }
+  purpose.append(document.createTextNode(words.does));
+  // Without a timing of its own, a step in a parallel group runs at once with its siblings, or, in a
+  // sequential branch of one, after the step before it in that branch.
+  const branch = inParallel && groups.at(-1)?.kind === 'sequential';
+  const when = words.when !== '' ? words.when : branch ? 'in order within its branch, beside the group\'s other branches' : inParallel ? 'at once with the other steps of its group' : 'in sequence';
+  const parts: HTMLElement[] = [purpose, el('p', 'wf-when', `Runs ${wfLower(when)}.`)];
+  const settings = step === null ? wfStageSettings(shown, stage!) : wfStepSettings(shown, step);
+  parts.push(wfPart('Settings', settings.length === 0 ? el('p', 'muted fs12', 'It has no settings of its own.') : wfList(settings)));
+  const routes = step === null ? wfStageRoutes(shown, stage!) : wfStepRoutes(shown, step, found.kind === 'step' ? found.groups : []);
+  if (routes.length > 0) {
+    const list = el('ul', 'wf-routes');
+    list.append(...routes.map((route) => el('li', '', route)));
+    parts.push(wfPart('Routes', list));
+  }
+  const paths = step === null ? stage!.overlay_paths : step.overlay_paths;
+  const overlay = paths.length === 0 ? [el('p', 'muted fs12', 'Nothing: the planning is the template\'s.')] : [el('p', 'fs12', WF_OVERLAY_RULE), (() => {
+    const list = el('ul', 'wf-paths');
+    list.append(...paths.map((path) => {
+      const item = el('li');
+      item.append(el('code', '', path));
+      if (path === 'insert_after[].step' && step !== null) {
+        // The ID itself only behind Show step IDs.
+        item.append(document.createTextNode(` (the entry whose step.id is ${wp.ids ? step.id : 'this step\'s ID'})`));
+      }
+      return item;
+    }));
+    return list;
+  })()];
+  parts.push(wfPart('What the workspace overlay may change', ...overlay));
+  parts.push(el('p', 'wf-origin', step !== null && step.origin === 'inserted' ? 'Inserted step' : 'Template step'));
+  if (wp.ids) {
+    const id = el('p', 'wf-stepid muted fs12', 'Step ID ');
+    id.append(el('code', '', step === null ? stage!.id : step.id));
+    parts.push(id);
+  }
+  return parts;
+}
+
+// "Where you act": a link to each of the user's own steps, with when it runs.
+function wfWhereYouAct(shown: WfShown): HTMLElement[] {
+  const links: Array<{ key: string; name: string; when: string }> = [];
+  for (const row of shown.planning === null ? [] : wpPlanningRows(shown.planning)) {
+    const stage = shown.planning!.stages.find((item) => item.id === row.id)!;
+    if (row.key !== null && (stage.user || row.subs.some((sub) => sub.stage.user))) {
+      links.push({ key: row.key, name: row.name, when: row.when });
+    }
+  }
+  for (const row of wpJobRows(shown).rows) {
+    for (const [key, actor, name, when] of row.key !== null ? [[row.key, row.actors[0], row.name, row.when] as const] : row.cards.map((card) => [card.key, card.actor, card.name, card.when] as const)) {
+      if (actor?.token === 'you') {
+        links.push({ key, name, when });
+      }
+    }
+  }
+  const lede = el('p', 'fs13', links.length === 0 ? 'Everything runs by itself. Select a step to see what drives it.' : 'Everything else runs by itself. Select a step to see what drives it.');
+  const list = el('ul', 'wf-acts');
+  for (const link of links) {
+    const item = el('li');
+    const pick = button('wf-act', link.name, { wfact: link.key });
+    pick.addEventListener('click', () => selectWorkflowStep(link.key, true));
+    item.append(pick);
+    if (link.when !== '') {
+      item.append(el('span', 'muted', ` ${link.when}`));
+    }
+    list.append(item);
+  }
+  return [el('h3', '', 'Where you act'), lede, list];
+}
+
+// The selection drawn where it shows: the names' pressed state, the actor's highlight, the IDs, the
+// panel and the YAML pane's marked lines, with scroll their first one scrolled into view while the
+// pane is open.
 function wfSync(scroll = false): void {
   const page = byId('workflow');
   const shown = wfShown();
-  const svg = page.querySelector('.wg-svg');
-  if (svg !== null) {
-    wgMark(svg, wf.step);
-  }
   for (const node of page.querySelectorAll<HTMLElement>('button[data-wfstep]')) {
     node.setAttribute('aria-pressed', String(node.dataset.wfstep === wf.step));
   }
+  for (const node of page.querySelectorAll<HTMLElement>('[data-actors]')) {
+    node.classList.toggle('wp-dim', wp.actor !== null && !(node.dataset.actors ?? '').split(' ').includes(wp.actor));
+  }
+  for (const node of page.querySelectorAll<HTMLElement>('button[data-wfactor]')) {
+    node.setAttribute('aria-pressed', String(node.dataset.wfactor === wp.actor));
+  }
+  for (const node of page.querySelectorAll<HTMLElement>('.wp-id')) {
+    node.hidden = !wp.ids;
+  }
   const inspector = page.querySelector<HTMLElement>('.wf-inspector');
   const found = shown === null || wf.step === null ? undefined : wfFind(shown, wf.step);
-  if (inspector !== null) {
-    inspector.hidden = !wf.inspector || found === undefined;
+  if (inspector !== null && shown !== null) {
     inspector.replaceChildren();
-    if (shown !== null && found !== undefined && wf.inspector) {
+    if (wf.inspector && found !== undefined) {
       const head = el('div', 'wf-ihead');
-      head.append(el('h3', '', found.step.id));
+      head.append(el('h3', '', found.kind === 'stage' ? found.stage.label : wpStepWords(found.step).name));
       const close = button('btn small', 'Close', { wf: 'close' });
-      close.setAttribute('aria-label', 'Close the inspector');
+      close.setAttribute('aria-label', 'Close the details');
       close.addEventListener('click', closeWorkflowInspector);
       head.append(close);
-      const list = el('dl', 'wf-dl');
-      for (const [name, value] of wfInspectorRows(shown, found.step, found.groups)) {
-        list.append(el('dt', '', name), el('dd', '', value));
-      }
-      inspector.append(head, list);
+      inspector.setAttribute('aria-label', 'Step details');
+      inspector.append(head, ...wfDetails(shown, found));
+    } else {
+      inspector.setAttribute('aria-label', 'Where you act');
+      inspector.append(...wfWhereYouAct(shown));
     }
   }
   const range = shown !== null && wf.step !== null && Object.hasOwn(shown.lines, wf.step) ? shown.lines[wf.step] : undefined;
@@ -242,34 +479,14 @@ function wfSync(scroll = false): void {
       first = line;
     }
   }
-  if (scroll && wf.definition) {
+  if (scroll && wf.yaml) {
     first?.scrollIntoView({ block: 'nearest' });
   }
 }
 
-// The steps as buttons in the flow's nesting; the arrows move between them.
-function wfOutline(tree: WgTree): HTMLElement {
-  const node = tree.node;
-  const item = el('li', node.type === 'step' ? 'wf-oi' : 'wf-og');
-  if (node.type === 'step') {
-    const pick = button('wf-stepbtn', node.id, { wfstep: node.id, wf: `step-${node.id}` });
-    pick.setAttribute('aria-pressed', 'false');
-    if (!node.enabled) {
-      pick.append(el('span', 'muted', ' · disabled'));
-    }
-    pick.addEventListener('click', () => selectWorkflowStep(node.id));
-    item.append(pick);
-    return item;
-  }
-  item.append(el('span', 'wf-glabel', `${node.id} · ${wgKindText(node, true)}`));
-  const list = el(node.kind === 'parallel' ? 'ul' : 'ol');
-  list.append(...tree.children.map(wfOutline));
-  item.append(list);
-  return item;
-}
-
-function wfOutlineKey(event: KeyboardEvent): void {
-  const buttons = [...byId('workflow').querySelectorAll<HTMLElement>('button[data-wfstep]')];
+// The arrows, Home and End move the focus and the selection between the steps' names.
+function wfKey(event: KeyboardEvent): void {
+  const buttons = [...byId('workflow').querySelectorAll<HTMLElement>('.wp-railcard button[data-wfstep]')];
   const at = buttons.findIndex((node) => node === document.activeElement);
   const to = event.key === 'ArrowDown' ? at + 1 : event.key === 'ArrowUp' ? at - 1 : event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1 : null;
   if (to === null || at < 0 || event.altKey || event.ctrlKey || event.metaKey) {
@@ -282,43 +499,60 @@ function wfOutlineKey(event: KeyboardEvent): void {
   }
 }
 
-// The definition's lines, numbered.
-function wfDefinition(shown: WfShown): HTMLElement {
+// A line of the YAML with its key marked: the indent and list dash, the key, the rest.
+function wfYamlLine(text: string): HTMLElement {
+  const code = el('code');
+  const match = /^(\s*(?:- )?)([A-Za-z_][A-Za-z0-9_.-]*)(:)(.*)$/.exec(text);
+  if (match === null) {
+    code.textContent = text;
+    return code;
+  }
+  code.append(document.createTextNode(match[1]!), el('span', 'wf-yk', match[2]), document.createTextNode(`${match[3]}${match[4]}`));
+  return code;
+}
+
+// The YAML pane, headed and labelled "Show YAML" as its toggle is: the definition's lines, numbered.
+function wfYaml(shown: WfShown): HTMLElement {
   const pane = el('section', 'wf-def');
-  pane.setAttribute('aria-label', 'Definition');
-  pane.hidden = !wf.definition;
-  pane.append(el('h3', '', 'Definition'), el('p', 'muted fs12', 'Read-only: the fields the page shows, without command bodies, credentials or settings.'));
+  pane.setAttribute('aria-label', 'Show YAML');
+  pane.hidden = !wf.yaml;
+  pane.append(el('h3', '', 'Show YAML'), el('p', 'muted fs12', `Read-only: template ${shown.template_id}, schema version ${shown.schema_version}, ${shown.overlay ? 'with the workspace overlay' : 'no workspace overlay'}; without command bodies, credentials or settings' values.`));
   const list = el('ol', 'wf-yaml');
   shown.yaml.replace(/\n$/, '').split('\n').forEach((text, index) => {
     const line = el('li');
     line.dataset.line = String(index + 1);
-    line.append(el('span', 'ln', String(index + 1)), el('code', '', text));
+    line.append(el('span', 'ln', String(index + 1)), wfYamlLine(text));
     list.append(line);
   });
   pane.append(list);
   return pane;
 }
 
-function wfTables(shown: WfShown): HTMLElement[] {
-  const edges = stSection('Transitions');
-  edges.append(shown.transitions.length === 0 ? el('p', 'muted fs13', 'No explicit transitions: the flow runs in its declared order.') : stTable(
-    ['Transition', 'From', 'On', 'To', 'Kind', 'Condition', 'Cap'],
-    shown.transitions.map((edge) => [edge.id, edge.from, edge.status, edge.to, edge.direction, edge.when ?? '—', edge.cap === null ? '—' : wgCapValue(edge.cap)]),
-  ));
-  const { limits } = shown;
-  const caps = stSection('Limits');
-  caps.append(stTable(['Limit', 'Value'], [
-    ['Iterations (backward and self traversals)', wfOff(limits.iterations)],
-    ['Claude USD', wfOff(limits.cost_usd, (n) => `$${n}`)],
-    ['Codex tokens', wfOff(limits.codex_tokens)],
-    ['Stalled review rounds', wfOff(limits.stalled_review_rounds)],
-    ['Stalled gate rounds', wfOff(limits.stalled_gate_rounds)],
-    ['Implementer turns', wfOff(limits.implementer_max_turns)],
-    ['Implementer turn-limit continues', wfOff(limits.implementer_turn_limit_continues)],
-    ['Review turns', wfOff(limits.review_max_turns)],
-    ['Gate tokens', limits.gate_token_budget === null ? 'off' : `${limits.gate_token_budget.tokens_per_block} per ${limits.gate_token_budget.changed_lines_per_block} changed lines`],
-  ]));
-  return [edges, caps];
+// "Who does what": a chip per actor, highlighting its rows; Show step IDs at the right.
+function wfWho(shown: WfShown): HTMLElement {
+  const bar = el('div', 'wf-who');
+  bar.append(el('span', 'wf-wholabel', 'Who does what'));
+  for (const actor of wpActorsOf(shown)) {
+    const chip = button(`wp-chip wp-a-${actor.token}`, actor.name, { wfactor: actor.token, wf: `actor-${actor.token}` });
+    chip.setAttribute('aria-pressed', String(wp.actor === actor.token));
+    chip.addEventListener('click', () => {
+      wp.actor = wp.actor === actor.token ? null : actor.token;
+      wfSync();
+    });
+    bar.append(chip);
+  }
+  const toggle = el('label', 'wp-toggle');
+  const box = el('input');
+  box.type = 'checkbox';
+  box.checked = wp.ids;
+  box.dataset.wf = 'ids';
+  box.addEventListener('change', () => {
+    wp.ids = box.checked;
+    wfSync();
+  });
+  toggle.append(box, document.createTextNode(' Show step IDs'));
+  bar.append(toggle);
+  return bar;
 }
 
 // A card with its lines and Retry.
@@ -330,28 +564,18 @@ function wfRetryCard(...lines: HTMLElement[]): HTMLElement {
   return card;
 }
 
-// A valid workflow's panes: the graph, the inspector, the definition and the steps, then the
-// transitions' and the limits' tables.
+// A valid workflow's panes: "Who does what", then the rail (the Planning band and the Start rule
+// when there is planning, the job) with the YAML pane under it, beside the sticky panel.
 function wfPanes(shown: WfShown): HTMLElement[] {
-  // The server sends the flow's own group first; without it the graph and the step list stay empty.
-  const tree = wgTree(shown.nodes);
   const main = el('div', 'wf-main');
-  const graph = el('div', 'wf-graph');
-  graph.setAttribute('aria-label', 'Graph');
-  const outline = el('nav', 'wf-outline');
-  outline.setAttribute('aria-label', 'Steps');
-  const list = el('ol');
-  if (tree !== null) {
-    graph.append(wgGraph(tree, shown.transitions, (id) => selectWorkflowStep(id)));
-    list.append(...tree.children.map(wfOutline));
-  }
-  outline.append(list);
-  outline.addEventListener('keydown', wfOutlineKey);
+  const left = el('div', 'wf-left');
+  const rail = wpRail(shown, (key) => selectWorkflowStep(key));
+  rail.addEventListener('keydown', wfKey);
+  left.append(rail, wfYaml(shown));
   const inspector = el('aside', 'wf-inspector');
-  inspector.setAttribute('aria-label', 'Step');
-  inspector.hidden = true;
-  main.append(graph, inspector, wfDefinition(shown), outline);
-  return [main, ...wfTables(shown)];
+  inspector.setAttribute('aria-label', 'Where you act');
+  main.append(left, inspector);
+  return [wfWho(shown), main];
 }
 
 function wfBody(): HTMLElement {
@@ -375,14 +599,15 @@ function wfBody(): HTMLElement {
       el('p', 'muted fs12', `${at === '' ? '' : `First problem at ${at}. `}${diagnostic.problems} problem${diagnostic.problems === 1 ? '' : 's'}.`),
     ));
   } else {
-    // The template's planning, read-only and apart from the job's graph, with the selected
-    // workspace's plan check settings in the plan check's detail, then the Start gate.
-    if (selection.planning !== null) {
-      body.append(wpBand(selection.planning, selection.workspace), wpGate());
-    }
     body.append(...wfPanes(selection));
   }
   return body;
+}
+
+// The one-line lede under the title.
+function wfLede(): string {
+  const where = wf.workspace === null ? '' : ` in ${wf.workspace}`;
+  return `From your request to a merge${where}. You act at the request, the grilling and the plan approval; after Start only when the factory asks.`;
 }
 
 function renderWorkflow(): void {
@@ -394,7 +619,7 @@ function renderWorkflow(): void {
   backButton.append(el('span', 'kbd', 'Esc'));
   backButton.setAttribute('title', 'Back to the board (Esc)');
   const t1 = el('div', 't1');
-  t1.append(el('span', 'title', 'Workspace workflow'));
+  t1.append(el('h2', 'title', 'How a ticket reaches main'));
   const pick = el('select', 'dg-pick');
   pick.setAttribute('aria-label', 'Workspace');
   pick.dataset.wf = 'workspace';
@@ -407,7 +632,9 @@ function renderWorkflow(): void {
   pick.value = wf.workspace ?? '';
   pick.disabled = names.length === 0;
   pick.addEventListener('change', () => {
+    wf.chosen = pick.value;
     wf.workspace = pick.value;
+    store.set(WF_WORKSPACE_KEY, pick.value);
     wf.step = null;
     wf.inspector = false;
     // An open editor follows the choice: the draft of the workspace left stays in memory.
@@ -428,25 +655,21 @@ function renderWorkflow(): void {
     tools.append(edit);
   }
   if (shown !== null || editing) {
-    const toggle = button('btn', 'Definition', { wf: 'definition' });
-    toggle.setAttribute('aria-pressed', String(wf.definition));
+    const toggle = button('btn', 'Show YAML', { wf: 'yaml' });
+    toggle.setAttribute('aria-pressed', String(wf.yaml));
     toggle.addEventListener('click', () => {
-      wf.definition = !wf.definition;
-      toggle.setAttribute('aria-pressed', String(wf.definition));
+      wf.yaml = !wf.yaml;
+      toggle.setAttribute('aria-pressed', String(wf.yaml));
       const pane = page.querySelector<HTMLElement>('.wf-def');
       if (pane !== null) {
-        pane.hidden = !wf.definition;
+        pane.hidden = !wf.yaml;
       }
-      wfSync(wf.definition);
+      wfSync(wf.yaml);
     });
     tools.append(toggle);
   }
   const t2 = el('div', 't2');
-  if (editing) {
-    t2.append(el('span', '', workflowEditorTitle()));
-  } else if (shown !== null) {
-    t2.append(el('span', '', `${shown.workspace} · template ${shown.template_id} · schema version ${shown.schema_version} · ${shown.overlay ? 'with the workspace overlay' : 'no workspace overlay'}`));
-  }
+  t2.append(el('span', '', editing ? workflowEditorTitle() : wfLede()));
   const head = el('header', 'jhead');
   head.append(backButton, t1, tools, t2);
   // The focus stays on the control it was on.

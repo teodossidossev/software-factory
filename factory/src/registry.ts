@@ -26,7 +26,10 @@
 // `last_review_skill` (src/last-review.ts: the absolute path of the folder of the last review's
 // skill; absent: no last review) and an optional `issue_import` (src/issue-import.ts: on, the issue
 // key prefixes, the Jira site, the allowlist hook of the issue read and an optional points_field;
-// absent or off: no import).
+// absent or off: no import) and an optional `plan_revision` (src/plan-revision.ts: `rounds`, a whole
+// number from 1 to 5, and `force_majors`, absent false: the factory revises a queued Task from its
+// check's findings up to rounds times, and with force_majors starts a plan held only by majors after
+// the last check; absent: no revision).
 // The registry's optional top-level `worklog` sets the daily worklog (worklogSettings; absent or
 // off: no runs).
 import { mkdir, readFile, realpath } from 'node:fs/promises';
@@ -72,6 +75,14 @@ export const ISSUE_SITE_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-
 export const JIRA_SITE_MESSAGE = 'must be the Jira site\'s host name in lower case, such as example.atlassian.net';
 export const MAX_ISSUE_PREFIXES = 20;
 export const MAX_POINTS_FIELD_CHARS = 200;
+// A workspace's plan revision (src/plan-revision.ts): the rounds, 1 to MAX_REVISION_ROUNDS, and
+// force_majors (absent: false).
+export const MAX_REVISION_ROUNDS = 5;
+const planRevisionSchema = z.strictObject({
+  rounds: z.number().int().min(1).max(MAX_REVISION_ROUNDS),
+  force_majors: z.boolean().optional(),
+});
+
 const issueImportSchema = z.strictObject({
   on: z.boolean(),
   prefixes: z.array(z.string().regex(ISSUE_PREFIX_PATTERN, 'must be an issue key prefix: A-Z, then up to 19 of A-Z, 0-9 and _')).min(1).max(MAX_ISSUE_PREFIXES),
@@ -212,6 +223,7 @@ const registrySchema = z.strictObject({
       auto_planner: z.boolean().optional(),
       last_review_skill: absolutePath.optional(),
       issue_import: issueImportSchema.optional(),
+      plan_revision: planRevisionSchema.optional(),
     }).refine((entry) => entry.e2e_ports === undefined || entry.e2e_command !== undefined, { message: 'e2e_ports needs e2e_command', path: ['e2e_ports'] }),
   ),
   digest: digestSettingsSchema.optional(),
@@ -429,6 +441,13 @@ export interface Workspace {
   autoPlanner?: boolean;
   // The workspace's last_review_skill: the folder of the last review's skill; absent: no last review.
   lastReviewSkill?: string;
+  // The workspace's plan_revision: the rounds and force_majors (false when absent); absent: no revision.
+  planRevision?: PlanRevisionSettings;
+}
+
+export interface PlanRevisionSettings {
+  rounds: number;
+  forceMajors: boolean;
 }
 
 // The entries whose ignored work_checkout differs from the checkout, for one warning at start.
@@ -512,6 +531,7 @@ export async function resolveWorkspace(name: string, dir = configDir()): Promise
       ...(entry.auto_queue === true ? { autoQueue: true } : {}),
       ...(entry.auto_planner === true ? { autoPlanner: true } : {}),
       ...(entry.last_review_skill !== undefined ? { lastReviewSkill: entry.last_review_skill } : {}),
+      ...(entry.plan_revision !== undefined ? { planRevision: { rounds: entry.plan_revision.rounds, forceMajors: entry.plan_revision.force_majors === true } } : {}),
     };
   } catch (error) {
     if (error instanceof FactoryError) {

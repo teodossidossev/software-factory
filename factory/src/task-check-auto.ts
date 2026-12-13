@@ -15,6 +15,11 @@
 // the re-checks of the queued tickets; a failed automatic check is notified only when no retry
 // follows, a re-check after the base moved that ends not_ready again not at all. One that ends
 // ready goes to onReady (sf serve: the run queue's addByItself, for a workspace with auto_queue).
+// The factory's plan revision (src/plan-revision.ts) triggers after_revision and after_landing
+// re-checks: full checks that go first among the due tickets, are kept over a later trigger of
+// another kind, replace a record of the same key and run whatever checkNeed says; while one is
+// awaited (fullDue) every check of the ticket is full, and a not_ready check of a ticket the revision
+// acts on (managed) is not notified.
 import { type FSWatcher, watch as fsWatch } from 'node:fs';
 import { lstat } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -23,7 +28,7 @@ import { type Job, type JobStore, TERMINAL_STATES } from './jobs.js';
 import type { PlanCheck } from './queue.js';
 import type { Workspace } from './registry.js';
 import { type CheckRecord, currentCheckSha256, recordCounts, recordVerdict, type TaskChecks } from './task-check.js';
-import { type QueuedTicket, type Recheck, recheckApplies, Rechecks, SWEEP_MS } from './task-check-recheck.js';
+import { priorityRecheck, type QueuedTicket, type Recheck, recheckApplies, Rechecks, SWEEP_MS } from './task-check-recheck.js';
 import { checkNeed, isDraft, readTask, TASK_DIR, TICKET_PATTERN } from './task-file.js';
 
 // The time from a ticket's last trigger to its check.
@@ -79,6 +84,12 @@ export interface AutoChecksOptions {
   // The updating marker: while updating() is true no automatic check starts; its trigger
   // goes to skipped (update-skipped-checks.json) for the catch-up after the update.
   update?: { updating(): boolean; skipped(workspace: string, ticket: string): Promise<void> };
+  // The factory's plan revision (src/plan-revision.ts): fullDue, whether the ticket's next check must
+  // be full (a round's re-check is awaited); managed, whether its not_ready checks are the revision's
+  // to act on (no notice); onTaskChanged, a Task file the watcher saw change. None: no revision.
+  fullDue?: (workspace: string, ticket: string) => Promise<boolean>;
+  managed?: (workspace: string, ticket: string) => Promise<boolean>;
+  onTaskChanged?: (workspace: string, ticket: string) => void;
 }
 
 // A ticket's automatic check: scheduled (its timer runs), due (fired; waits for a slot or for the
@@ -116,6 +127,9 @@ export class AutoChecks {
   readonly #timers: AutoTimers;
   readonly #watch: WatchFolder;
   readonly #update: AutoChecksOptions['update'];
+  readonly #fullDue: NonNullable<AutoChecksOptions['fullDue']>;
+  readonly #managed: NonNullable<AutoChecksOptions['managed']>;
+  readonly #onTaskChanged: NonNullable<AutoChecksOptions['onTaskChanged']>;
   readonly #entries = new Map<string, Entry>();
   // The due tickets, in the order they fired (their last trigger's order).
   #due: string[] = [];
@@ -146,10 +160,13 @@ export class AutoChecks {
     this.#timers = options.timers ?? REAL_TIMERS;
     this.#watch = options.watch ?? watchFolder;
     this.#update = options.update;
+    this.#fullDue = options.fullDue ?? (() => Promise.resolve(false));
+    this.#managed = options.managed ?? (() => Promise.resolve(false));
+    this.#onTaskChanged = options.onTaskChanged ?? (() => {});
     this.#sweepMs = options.sweepMs ?? SWEEP_MS;
     const queued = options.queued;
     this.#rechecks = queued === undefined ? undefined : new Rechecks({
-      queued, resolve: this.#resolve, store: this.#checks.store, now: options.now ?? Date.now,
+      queued, resolve: this.#resolve, store: this.#checks.store, now: options.now ?? Date.now, fullDue: (workspace, ticket) => this.#fullDue(workspace, ticket),
       busy: (workspace, ticket) => this.isPending(workspace, ticket) || this.#checks.isRunning(workspace, ticket),
       trigger: (workspace, ticket, recheck) => this.trigger(workspace, ticket, recheck),
     });
@@ -167,16 +184,23 @@ export class AutoChecks {
   }
 
   // (Re)schedules the ticket's check delayMs from now; cancels its pending check and its running
-  // automatic one. recheck: the sweep's re-check of the stored record (none for every other trigger).
+  // automatic one. recheck: the sweep's re-check of the stored record, or the plan revision's (none for
+  // every other trigger). A plan revision's re-check the ticket has pending is kept: another trigger
+  // reschedules it as that re-check, and the same re-check again changes nothing while it waits.
   trigger(workspace: string, ticket: string, recheck?: Recheck): void {
     if (this.#closed) {
       return;
     }
     const key = keyOf(workspace, ticket);
-    const entry = this.#entries.get(key) ?? { workspace, ticket, gen: 0, recheck, phase: 'scheduled' as const, timer: undefined, controller: undefined };
+    const found = this.#entries.get(key);
+    if (found !== undefined && priorityRecheck(found.recheck) && found.recheck === recheck && found.phase !== 'running') {
+      return;
+    }
+    const kind = found !== undefined && priorityRecheck(found.recheck) && !priorityRecheck(recheck) ? found.recheck : recheck;
+    const entry = found ?? { workspace, ticket, gen: 0, recheck: kind, phase: 'scheduled' as const, timer: undefined, controller: undefined };
     this.#stop(key, entry);
     const gen = entry.gen;
-    entry.recheck = recheck;
+    entry.recheck = kind;
     entry.phase = 'scheduled';
     entry.timer = this.#timers.setTimeout(() => this.#fire(key, gen), this.#delayMs);
     this.#entries.set(key, entry);
@@ -253,7 +277,13 @@ export class AutoChecks {
     }
     entry.timer = undefined;
     entry.phase = 'due';
-    this.#due.push(key);
+    // The plan revision's re-checks go before the other due tickets, in the order they fired.
+    if (priorityRecheck(entry.recheck)) {
+      const at = this.#due.findIndex((other) => !priorityRecheck(this.#entries.get(other)?.recheck));
+      this.#due.splice(at < 0 ? this.#due.length : at, 0, key);
+    } else {
+      this.#due.push(key);
+    }
     this.#pump();
   }
 
@@ -327,9 +357,24 @@ export class AutoChecks {
         backToHead();
         continue;
       }
+      // A plan revision's re-check, or any check while one is awaited, is full.
+      let full: boolean;
+      try {
+        full = priorityRecheck(recheck) || (await this.#fullDue(entry.workspace, entry.ticket));
+      } catch (error) {
+        console.error(error);
+        full = true;
+      }
+      if (entry.gen !== gen) {
+        continue;
+      }
+      if (this.#checks.runningCount() >= this.#parallel || this.#checks.isRunning(entry.workspace, entry.ticket)) {
+        backToHead();
+        continue;
+      }
       let ended: Promise<CheckRecord | undefined>;
       // TaskChecks counts it as running from the call on, while it sets the check up.
-      const launched = this.#checks.startAuto(entry.workspace, entry.ticket, controller.signal);
+      const launched = this.#checks.startAuto(entry.workspace, entry.ticket, controller.signal, full ? { full: true } : {});
       entry.phase = 'running';
       try {
         ({ ended } = await launched);
@@ -372,12 +417,13 @@ export class AutoChecks {
   }
 
   // Whether an automatic check that ended not ready or failed is notified: a failed one unless a
-  // retry follows, a not_ready one unless it is a re-check after the base moved.
+  // retry follows, a not_ready one unless it is a re-check after the base moved or the plan revision
+  // acts on it (managed: its coordinator question tells the user what it needs).
   async #notifies(record: CheckRecord, recheck: Recheck | undefined): Promise<boolean> {
     if (recordVerdict(record) === 'failed') {
       return this.#rechecks === undefined || !(await this.#rechecks.retryFollows(record));
     }
-    return recheck !== 'moved';
+    return recheck !== 'moved' && !(await this.#managed(record.workspace, record.ticket));
   }
 
   // Whether the ticket's check runs now: a Task file that is not a skeleton, has no check record
@@ -395,8 +441,9 @@ export class AutoChecks {
       }
       throw error;
     }
-    // Found by the check sha256: the text and its referenced images.
-    if (isDraft(task) || !checkNeed(task, workspace).needed) {
+    // Found by the check sha256: the text and its referenced images. The plan revision's re-checks, and
+    // any check (a failed one's retry) while one of them is awaited, run whatever checkNeed says.
+    if (isDraft(task) || (!priorityRecheck(recheck) && !checkNeed(task, workspace).needed && !(await this.#fullDue(workspace, ticket)))) {
       return false;
     }
     const record = await this.#checks.store.read(workspace, ticket, await currentCheckSha256(resolved, ticket, task));
@@ -485,6 +532,11 @@ export class AutoChecks {
     const stats = await lstat(join(dir, name!)).catch(() => undefined);
     if (stats?.isFile() === true) {
       this.trigger(workspace, ticket);
+      try {
+        this.#onTaskChanged(workspace, ticket);
+      } catch (error) {
+        console.error(error);
+      }
     }
   }
 

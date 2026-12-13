@@ -1,0 +1,406 @@
+// The plan revision's parts (src/plan-revision.ts, src/task-check-codex.ts, src/queue-store.ts): the
+// findings both checks give, the prompt, the strict answer, runRevision with a fake runCodex (no
+// sandbox, no bwrap or Codex off never launch; the read-only wrapper with both .software-factory
+// folders hidden; redaction with the factory's tokens; the token cap; an unusable answer; the
+// checkout removed on every way out, a cancel included), the Codex settings whatever
+// SF_TASK_CHECK_CODEX says, the checkout at the record's exact commit, the sidecars and the attempts,
+// and the coordinator question. The service itself is tested in task-check-auto.test.ts.
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { after, before, test } from 'node:test';
+import { loadConfig } from '../src/config.js';
+import { answerQuestion, askQuestion, MAX_QUESTION_CHARS, readCoordinator } from '../src/coordinator.js';
+import { FactoryError } from '../src/errors.js';
+import { type CodexTask, GATE_SANDBOX_UNAVAILABLE, type GateOptions, runCodex } from '../src/gate.js';
+import { prepareRevision, type RevisionTarget } from '../src/plan-revision.js';
+import { REVISION_DIR, RevisionFiles } from '../src/queue-store.js';
+import type { Workspace } from '../src/registry.js';
+import { type CheckRecord, checkoutAtCommit, checkSettings, codexSettings, taskSha256 } from '../src/task-check.js';
+import {
+  capQuestion, type CodexCheckSettings, combinedCounts, coordinatorQuestions, droppedProtected, protectedLines, REVISION_SCHEMA, revisionQuestion, REVISION_TOOLS_SENTENCE, type RevisionCheckout, revisionFindings, revisionOutput, revisionPrompt, type RevisionRun, runRevision,
+} from '../src/task-check-codex.js';
+import { TASK_DIR } from '../src/task-file.js';
+
+let temp: string;
+
+before(async () => {
+  temp = await realpath(await mkdtemp(join(process.env.TMPDIR ?? '/tmp', 'sf-plan-revision-')));
+  // A home of this file's own: the wrapper's denials read the user's Claude settings there.
+  process.env.HOME = join(temp, 'home');
+  await mkdir(process.env.HOME, { recursive: true });
+  // A temporary folder of its own too: the Task checks' directory (<tmp>/sf-task-checks-<uid>) the
+  // checkouts are made in is this file's, never the machine's (which a sandbox may mount read-only).
+  process.env.TMPDIR = join(temp, 'tmp');
+  await mkdir(process.env.TMPDIR, { recursive: true });
+});
+
+after(async () => {
+  await rm(temp, { recursive: true, force: true });
+});
+
+const TASK = '---\r\nticket: R-1\r\ntitle: Revise me\r\nbase: main\r\n---\r\n\r\n# R-1\r\n\r\nChange the README.\r\n';
+const finding = (severity: 'blocker' | 'major' | 'nit', where = '## Behaviour', problem = `A ${severity}.`, kind: 'decision' | 'missing' = 'decision') => ({ kind, severity, where, problem, expected: 'Say which.' });
+
+function record(): CheckRecord {
+  return {
+    workspace: 'app', ticket: 'R-1', sha256: taskSha256(TASK), commit: 'c'.repeat(40), status: 'checked', error: null, model: null, cost_usd: null,
+    started_at: '2026-12-13T10:00:00.000Z', ended_at: '2026-12-13T10:01:00.000Z',
+    output: { paraphrase: 'p', files: [], verdict: 'not_ready', findings: [finding('major', '## A', 'Same.'), finding('nit')] },
+    codex: {
+      reason: 'r', status: 'checked', error: null, model: null, tokens: { input: 1, cached_input: 0, output: 1 }, started_at: 'x', ended_at: 'y',
+      output: { paraphrase: 'p', files: [], verdict: 'not_ready', findings: [finding('blocker', '## A', 'Same.'), finding('major', '## B', 'Codex only.')] },
+    },
+  };
+}
+
+test('revisionFindings combines both checks by kind, where and problem at the highest severity, with the checks that found each; the prompt holds the rules, every finding and the Task', () => {
+  const findings = revisionFindings(record());
+  assert.deepEqual(findings.map((item) => [item.severity, item.where, item.checkers]), [
+    ['blocker', '## A', ['claude', 'codex']],
+    ['nit', '## Behaviour', ['claude']],
+    ['major', '## B', ['codex']],
+  ]);
+  assert.deepEqual(revisionFindings({ output: null }), []);
+  // The decisions' counts: a finding Codex calls a blocker is one, though Claude called it a major.
+  assert.deepEqual(combinedCounts(record()), { blocker: 1, major: 1, nit: 1 });
+  const prompt = revisionPrompt('R-1', TASK, findings);
+  assert.equal(prompt.split('\n')[1], REVISION_TOOLS_SENTENCE);
+  for (const words of ['targeted edits', 'repository-relative paths', 'architecture decision records (ADRs)', 'every decision the Task quotes', 'one string, task']) {
+    assert.ok(prompt.includes(words), words);
+  }
+  assert.ok(prompt.includes('1. [blocker] [decision] ## A: Same. Expected: Say which. (found by the Claude check and the Codex check)'), prompt);
+  assert.ok(prompt.includes('3. [major] [decision] ## B: Codex only. Expected: Say which. (found by the Codex check)'), prompt);
+  assert.ok(prompt.endsWith(`<task>\n${TASK}\n</task>`));
+});
+
+test('the answer is strict: one string, task; anything else is refused', () => {
+  assert.deepEqual(REVISION_SCHEMA, { type: 'object', properties: { task: { type: 'string' } }, required: ['task'], additionalProperties: false });
+  assert.equal(revisionOutput.safeParse({ task: '' }).success, true);
+  for (const bad of [{}, { task: 1 }, { task: 'x', extra: true }, ['x'], 'x', null]) {
+    assert.equal(revisionOutput.safeParse(bad).success, false, JSON.stringify(bad));
+  }
+});
+
+interface Rig {
+  run: RevisionRun;
+  settings: CodexCheckSettings;
+  calls: Array<{ prompt: string; options: GateOptions }>;
+  removed: () => number;
+  root: string;
+  work: string;
+}
+
+// A workspace with .software-factory, a checkout made by prepare (with a .software-factory of its own), a state directory.
+async function rig(name: string, overrides: Partial<RevisionRun> = {}): Promise<Rig> {
+  const work = join(temp, name, 'work');
+  const root = join(temp, name, 'check-x', 'repo');
+  const state = join(temp, name, 'state');
+  await mkdir(join(work, TASK_DIR), { recursive: true });
+  await mkdir(join(root, TASK_DIR), { recursive: true });
+  await mkdir(state, { recursive: true });
+  let removed = 0;
+  const workspace: Workspace = { name: 'app', readCheckout: work, workCheckout: work };
+  // Each run gets a checkout of its own, as checkoutAtCommit makes it; its removal takes it away.
+  const prepare = async (): Promise<RevisionCheckout> => {
+    await mkdir(join(root, TASK_DIR), { recursive: true });
+    return { root, images: [], remove: async () => {
+      removed += 1;
+      await rm(join(temp, name, 'check-x'), { recursive: true, force: true });
+    } };
+  };
+  const run: RevisionRun = {
+    workspace, ticket: 'R-1', task: TASK, findings: revisionFindings(record()), stateDir: state, worktreeRoot: join(temp, name, 'worktrees'), configDir: join(temp, name, 'config'),
+    sandbox: true, signal: new AbortController().signal, prepare, ...overrides,
+  };
+  const settings: CodexCheckSettings = { gate: { on: true, codexPath: join(temp, 'codex') } as CodexCheckSettings['gate'], model: 'gpt-x', timeoutMs: 900_000, maxTokens: 10_000 };
+  return { run, settings, calls: [], removed: () => removed, root, work };
+}
+
+type Answer = Awaited<ReturnType<typeof runCodex>>;
+const tokens = { input: 100, cached_input: 10, output: 20 };
+const answered = (output: unknown, extra: Partial<Answer> = {}): Answer => ({ ok: true, output, tokens, startedAt: 'a', endedAt: 'b', ...extra }) as Answer;
+
+// A fake runCodex: logs the call and answers through the task's own parse.
+function fakeCodex(rig: Rig, answer: (options: GateOptions) => Answer | Promise<Answer>): typeof runCodex {
+  return (async <T>(prompt: string, options: GateOptions, task: CodexTask<T>) => {
+    rig.calls.push({ prompt, options });
+    const raw = await answer(options);
+    if (!raw.ok) {
+      return raw;
+    }
+    const parsed = task.parse(raw.output);
+    return parsed.ok ? { ...raw, output: parsed.output } : { ok: false, message: parsed.message, tokens: raw.tokens, startedAt: 'a', endedAt: 'b' };
+  }) as typeof runCodex;
+}
+
+const bwrap = (): string => '/usr/bin/bwrap';
+
+test('runRevision fails closed: SF_SANDBOX off, no bwrap, a platform bwrap cannot hold and Codex off never launch; the first three are sandbox (nothing counted)', async () => {
+  for (const [name, overrides, deps, kind, message] of [
+    ['closed-off', { sandbox: false }, { findBwrap: bwrap }, 'sandbox', /SF_SANDBOX is off/],
+    ['closed-bwrap', {}, { findBwrap: () => undefined }, 'sandbox', /no bwrap on PATH/],
+  ] as const) {
+    const r = await rig(name, overrides);
+    let prepared = 0;
+    r.run.prepare = async () => {
+      prepared += 1;
+      throw new Error('never');
+    };
+    const outcome = await runRevision(r.run, r.settings, { ...deps, runCodex: fakeCodex(r, () => answered({ task: TASK })) });
+    assert.equal(outcome.ok, false);
+    assert.equal(!outcome.ok && outcome.kind, kind);
+    assert.match(!outcome.ok ? outcome.error : '', message);
+    assert.equal(prepared, 0);
+    assert.equal(r.calls.length, 0);
+  }
+  const off = await rig('closed-codex');
+  const outcome = await runRevision(off.run, { ...off.settings, gate: { on: false, reason: 'SF_GATE=off' } as CodexCheckSettings['gate'] }, { findBwrap: bwrap, runCodex: fakeCodex(off, () => answered({ task: TASK })) });
+  assert.deepEqual(outcome, { ok: false, kind: 'failed', error: 'Codex is not available (SF_GATE=off).', tokens: { input: 0, cached_input: 0, output: 0 } });
+  assert.equal(off.calls.length, 0);
+  // runCodex refusing to start without a sandbox it can hold: sandbox, the checkout removed.
+  const platform = await rig('closed-platform');
+  const refused = await runRevision(platform.run, platform.settings, { findBwrap: bwrap, runCodex: fakeCodex(platform, () => ({ ok: false, message: 'The plan revision did not start: it runs only inside bubblewrap, on Linux (gate_sandbox_unavailable).', code: GATE_SANDBOX_UNAVAILABLE, tokens, startedAt: 'a', endedAt: 'b' }) as Answer) });
+  assert.equal(!refused.ok && refused.kind, 'sandbox');
+  assert.equal(platform.removed(), 1);
+});
+
+test('runRevision runs Codex only inside the read-only wrapper, both .software-factory folders hidden, the gate\'s model and limits, read-only in the check\'s checkout; the text keeps the saved front matter; the checkout goes', async () => {
+  const r = await rig('wrapped');
+  const body = '---\nticket: R-1\ntitle: Something else\nbase: other\n---\n\n# R-1\n\nChange the README, line 3 of README.md.\n';
+  const outcome = await runRevision(r.run, r.settings, { findBwrap: bwrap, runCodex: fakeCodex(r, () => answered({ task: body })) });
+  assert.deepEqual(outcome, { ok: true, task: `---\r\nticket: R-1\r\ntitle: Revise me\r\nbase: main\r\n---\r\n\n# R-1\n\nChange the README, line 3 of README.md.\n`, tokens });
+  assert.equal(r.calls.length, 1);
+  const { options, prompt } = r.calls[0]!;
+  assert.equal(options.cwd, r.root);
+  assert.equal(options.bwrapPath, '/usr/bin/bwrap');
+  assert.equal(options.model, 'gpt-x');
+  assert.equal(options.timeoutMs, 900_000);
+  assert.ok(options.wrapper !== undefined && options.wrapper.length > 0);
+  const wrapper = options.wrapper!.join(' ');
+  assert.ok(wrapper.includes(`--tmpfs ${join(r.work, TASK_DIR)}`), wrapper);
+  assert.ok(wrapper.includes(`--tmpfs ${join(r.root, TASK_DIR)}`), wrapper);
+  assert.ok(wrapper.includes(`--ro-bind ${r.root} ${r.root}`), wrapper);
+  assert.ok(prompt.includes(REVISION_TOOLS_SENTENCE));
+  assert.equal(r.removed(), 1);
+});
+
+test('runRevision redacts the text with the factory\'s tokens and the environment\'s values, and a failure\'s detail; usage over SF_GATE_MAX_TOKENS fails with its tokens; an unusable answer fails; the checkout goes each time', async () => {
+  const r = await rig('redacted');
+  const token = 'ab12'.repeat(16);
+  await writeFile(join(r.run.stateDir, 'mcp-token'), `${token}\n`, { mode: 0o600 });
+  process.env.SF_TEST_REVISION_SECRET = 'sekret-value-of-the-environment';
+  try {
+    const leaked = `${TASK}Use ${token} and sekret-value-of-the-environment.\n`;
+    const outcome = await runRevision(r.run, r.settings, { findBwrap: bwrap, runCodex: fakeCodex(r, () => answered({ task: leaked })) });
+    assert.equal(outcome.ok, true);
+    assert.ok(outcome.ok && outcome.task.endsWith('Use [redacted] and [redacted].\n'), outcome.ok ? outcome.task : '');
+  } finally {
+    delete process.env.SF_TEST_REVISION_SECRET;
+  }
+  // A checkout that cannot be made: its error loses the factory's token too.
+  const prepared = await runRevision({ ...r.run, prepare: async () => Promise.reject(new Error(`bad ref ${token}`)) }, r.settings, { findBwrap: bwrap, runCodex: fakeCodex(r, () => answered({ task: TASK })) });
+  assert.equal(!prepared.ok && prepared.error, 'The plan revision could not prepare its checkout: bad ref [redacted]');
+  // A failure whose detail shows a file of ~/.codex is withheld after its lead-in.
+  const failed = await runRevision(r.run, r.settings, { findBwrap: bwrap, runCodex: fakeCodex(r, () => ({ ok: false, message: `Codex exited with code 1: cannot read ${process.env.HOME}/.codex/auth.json`, tokens, startedAt: 'a', endedAt: 'b' }) as Answer) });
+  assert.equal(!failed.ok && failed.kind, 'failed');
+  assert.ok(!failed.ok && !failed.error.includes('auth.json') && failed.error.startsWith('Codex exited with code ') && failed.error.endsWith('[withheld: it may hold the environment or a file outside the worktree]'), JSON.stringify(failed));
+  assert.deepEqual(!failed.ok && failed.tokens, tokens);
+  // Over the cap: failed, with the usage.
+  const over = await runRevision(r.run, { ...r.settings, maxTokens: 50 }, { findBwrap: bwrap, runCodex: fakeCodex(r, () => answered({ task: TASK })) });
+  assert.deepEqual(over, { ok: false, kind: 'failed', error: 'Codex used 120 tokens, over SF_GATE_MAX_TOKENS (50); its revision is not used.', tokens });
+  // An answer that is not strict, one without a front matter and one with a NUL: failed.
+  const loose = await runRevision(r.run, r.settings, { findBwrap: bwrap, runCodex: fakeCodex(r, () => answered({ task: TASK, note: 'extra' })) });
+  assert.match(!loose.ok ? loose.error : '', /invalid revision/);
+  const bare = await runRevision(r.run, r.settings, { findBwrap: bwrap, runCodex: fakeCodex(r, () => answered({ task: 'No front matter at all.' })) });
+  assert.match(!bare.ok ? bare.error : '', /not a usable Task file/);
+  const nul = await runRevision(r.run, r.settings, { findBwrap: bwrap, runCodex: fakeCodex(r, () => answered({ task: `${TASK}\0` })) });
+  assert.match(!nul.ok ? nul.error : '', /not a usable Task file/);
+  assert.equal(r.removed(), 6);
+});
+
+test('runRevision cancelled before it starts, during the run, or when its checkout cannot be made: nothing launched or counted, the checkout goes when it was made', async () => {
+  const before = new AbortController();
+  before.abort();
+  const early = await rig('cancel-early', { signal: before.signal });
+  assert.equal((await runRevision(early.run, early.settings, { findBwrap: bwrap, runCodex: fakeCodex(early, () => answered({ task: TASK })) })).ok, false);
+  assert.equal(early.calls.length, 0);
+  assert.equal(early.removed(), 0);
+  const during = new AbortController();
+  const mid = await rig('cancel-mid', { signal: during.signal });
+  const outcome = await runRevision(mid.run, mid.settings, { findBwrap: bwrap, runCodex: fakeCodex(mid, () => {
+    during.abort();
+    return answered({ task: `${TASK}More.\n` });
+  }) });
+  assert.deepEqual(outcome, { ok: false, kind: 'cancelled', error: 'The plan revision was cancelled.', tokens });
+  assert.equal(mid.removed(), 1);
+  const missing = await rig('cancel-missing', { prepare: async () => Promise.reject(new FactoryError('commit_not_found', 'The commit the check read (cccccccccccc) is not in the work checkout.')) });
+  const lost = await runRevision(missing.run, missing.settings, { findBwrap: bwrap, runCodex: fakeCodex(missing, () => answered({ task: TASK })) });
+  assert.deepEqual(lost, { ok: false, kind: 'failed', error: 'The plan revision could not prepare its checkout: The commit the check read (cccccccccccc) is not in the work checkout.', tokens: { input: 0, cached_input: 0, output: 0 } });
+  assert.equal(missing.calls.length, 0);
+});
+
+test('protected lines: a decisions section, quotations, approvals, waivers and grants must stay exactly; runRevision refuses a revision that drops or changes one and keeps one that only adds lines', async () => {
+  const task = [
+    '---', 'ticket: R-1', 'title: "Quoted in the front matter"', 'base: main', '---', '', '# R-1', '',
+    '## Decisions', '', '- Rounds stay at two.', '- The user waived the e2e run.', '',
+    '## Behaviour', '', 'Show “plan revised N/R” on the card.', '', 'The approval of 12 December holds.', '', 'Grant the job write access to docs/.', '', 'Change the README.', '', 'Say "ok".', '',
+  ].join('\n');
+  assert.deepEqual(protectedLines(task), [
+    '## Decisions', '- Rounds stay at two.', '- The user waived the e2e run.',
+    'Show “plan revised N/R” on the card.', 'The approval of 12 December holds.', 'Grant the job write access to docs/.',
+  ]);
+  const added = task.replace('Change the README.', 'Change the README.\nAdd one line to README.md.');
+  assert.deepEqual(droppedProtected(task, added), []);
+  // Indentation does not count; a reworded decision does.
+  assert.deepEqual(droppedProtected(task, task.replace('- Rounds stay at two.', '   - Rounds stay at two.')), []);
+  assert.deepEqual(droppedProtected(task, task.replace('- Rounds stay at two.', '- Rounds stay at three.')), ['- Rounds stay at two.']);
+  assert.deepEqual(droppedProtected(task, task.replace('The approval of 12 December holds.\n', '')), ['The approval of 12 December holds.']);
+  // Units: a quotation wrapped over two lines protects both lines of its paragraph.
+  const wrapped = ['# R-1', '', 'The card says “plan revised', 'N/R” while it waits.', 'Nothing else changes.', '', 'Change the README.', ''].join('\n');
+  assert.deepEqual(protectedLines(wrapped), ['The card says “plan revised', 'N/R” while it waits.', 'Nothing else changes.']);
+  assert.deepEqual(droppedProtected(wrapped, wrapped.replace('N/R” while it waits.', 'N/R” for now.')), ['N/R” while it waits.']);
+  // A waiver bullet with an indented continuation line: both lines; the next bullet is a unit of its own.
+  const bullets = ['# R-1', '', '- The e2e run is waived', '  for this ticket only.', '- Run the unit tests.', ''].join('\n');
+  assert.deepEqual(protectedLines(bullets), ['- The e2e run is waived', 'for this ticket only.']);
+  // A decisions section keeps its subsections up to the next heading of its level or higher.
+  const nested = ['# R-1', '', '## Decisions', '', '- Two rounds.', '', '### Limits', '', 'At most five rounds.', '', '## Behaviour', '', 'Change the README.', ''].join('\n');
+  assert.deepEqual(protectedLines(nested), ['## Decisions', '- Two rounds.', '### Limits', 'At most five rounds.']);
+  // A Files list where one bullet says approved: only that bullet.
+  const filesList = ['# R-1', '', '## Files', '', '- src/a.ts: the new reader.', '- src/b.ts: approved by the user on 12 December.', '- src/c.ts: its test.', ''].join('\n');
+  assert.deepEqual(protectedLines(filesList), ['- src/b.ts: approved by the user on 12 December.']);
+  // Through runRevision: the reworded decision is refused as a failure, the added line is kept.
+  const r = await rig('protected', { task });
+  const refused = await runRevision(r.run, r.settings, { findBwrap: bwrap, runCodex: fakeCodex(r, () => answered({ task: task.replace('- The user waived the e2e run.', '- The e2e run is optional.') })) });
+  assert.deepEqual(refused, { ok: false, kind: 'failed', error: 'The revision drops or changes 1 protected line of the Task (a decision, a quotation, an approval, a waiver or a grant); it is not used.', tokens });
+  const kept = await runRevision(r.run, r.settings, { findBwrap: bwrap, runCodex: fakeCodex(r, () => answered({ task: added })) });
+  assert.deepEqual(kept, { ok: true, task: added, tokens });
+  assert.equal(r.removed(), 2);
+});
+
+test('codexSettings are the gate\'s whatever SF_TASK_CHECK_CODEX says: with the Codex check off the checks have none, the revision has them (900000 ms by default)', () => {
+  const config = loadConfig({ ...process.env, SF_TASK_CHECK_CODEX: 'off', SF_GATE_TIMEOUT_MS: '', SF_GATE_MAX_TOKENS: '', SF_CODEX_MODEL: 'gpt-y' });
+  assert.equal(checkSettings(config, temp).codex, undefined);
+  const settings = codexSettings(config);
+  assert.deepEqual(settings, { gate: config.gate, model: 'gpt-y', effort: config.codexEffort, timeoutMs: 900_000, maxTokens: config.gateMaxTokens });
+  assert.deepEqual(checkSettings({ ...config, taskCheckCodex: 'auto' }, temp).codex, settings);
+});
+
+test('prepareRevision makes the checkout at the record\'s exact commit (not the base\'s tip) and its removal takes it away; a commit the checkout lacks or that is none is commit_not_found', async () => {
+  const repo = join(temp, 'exact');
+  await mkdir(repo);
+  const git = (...args: string[]): string => execFileSync('git', ['-c', 'user.email=t@e', '-c', 'user.name=t', ...args], { cwd: repo, encoding: 'utf8' }).trim();
+  git('init', '-q', '-b', 'main');
+  await writeFile(join(repo, 'README.md'), 'first\n');
+  git('add', '.');
+  git('commit', '-q', '-m', 'one');
+  const first = git('rev-parse', 'HEAD');
+  await writeFile(join(repo, 'README.md'), 'second\n');
+  git('commit', '-q', '-am', 'two');
+  const workspace: Workspace = { name: 'app', readCheckout: repo, workCheckout: repo };
+  const target: RevisionTarget = { workspace, ticket: 'R-1', task: TASK, textSha: taskSha256(TASK), record: { ...record(), commit: first }, findings: [], rounds: 0 };
+  const checkout = await prepareRevision(target);
+  assert.equal(await readFile(join(checkout.root, 'README.md'), 'utf8'), 'first\n');
+  assert.deepEqual(checkout.images, []);
+  await checkout.remove();
+  assert.equal(existsSync(checkout.root), false);
+  for (const commit of ['d'.repeat(40), null, 'main']) {
+    await assert.rejects(prepareRevision({ ...target, record: { ...target.record, commit } }), (error: unknown) => error instanceof FactoryError && error.code === 'commit_not_found');
+  }
+  await assert.rejects(checkoutAtCommit(repo, '--help'), (error: unknown) => error instanceof FactoryError && error.code === 'commit_not_found');
+});
+
+test('RevisionFiles: the sidecars are strict, private and refuse links; the attempts are recorded atomically under the check\'s folder by name and read oldest first; names are checked', async () => {
+  const state = join(temp, 'files');
+  const files = new RevisionFiles(state);
+  const ref = { workspace: 'app', ticket: 'R-1' };
+  assert.equal(files.root, join(state, REVISION_DIR));
+  assert.deepEqual(await files.tickets(), []);
+  const meta = { intent_sha256: 'a'.repeat(64), new_sha256: 'b'.repeat(64), attempt: 'x', check_sha256: 'c'.repeat(64), check_started_at: '2026-12-13T09:59:00.000Z' };
+  await files.stage(ref, 'text with spaces\nand lines\n', meta);
+  assert.deepEqual(await files.staged(ref), { text: 'text with spaces\nand lines\n', meta });
+  const boundary = { text_sha256: 'b'.repeat(64), at: '2026-12-13T10:00:00.000Z', reason: 'after_revision' as const };
+  await files.writeBoundary(ref, boundary);
+  assert.deepEqual(await files.boundary(ref), boundary);
+  const intent = { text_sha256: 'b'.repeat(64), asked_at: '2026-12-13T10:00:00.000Z', reason: 'blockers', id: null };
+  await files.writeQuestion(ref, intent);
+  assert.deepEqual(await files.question(ref), intent);
+  assert.deepEqual(await files.tickets(), [ref]);
+  const dir = files.dir('app', 'R-1');
+  assert.equal((await stat(join(dir, 'boundary.json'))).mode & 0o777, 0o600);
+  assert.equal((await stat(dir)).mode & 0o777, 0o700);
+  // An unknown field, a wrong type and a file that is not JSON read as none.
+  await writeFile(join(dir, 'boundary.json'), JSON.stringify({ ...boundary, extra: 1 }));
+  assert.equal(await files.boundary(ref), undefined);
+  await writeFile(join(dir, 'question.json'), JSON.stringify({ ...intent, id: 7 }));
+  assert.equal(await files.question(ref), undefined);
+  await writeFile(join(dir, 'staged.json'), 'not json');
+  assert.equal(await files.staged(ref), undefined);
+  // A link in a sidecar's place reads as none.
+  await rm(join(dir, 'boundary.json'));
+  await writeFile(join(temp, 'outside.json'), JSON.stringify(boundary));
+  await symlink(join(temp, 'outside.json'), join(dir, 'boundary.json'));
+  assert.equal(await files.boundary(ref), undefined);
+  await files.removeBoundary(ref);
+  assert.equal(existsSync(join(temp, 'outside.json')), true);
+  // The attempts.
+  const name = RevisionFiles.attemptName('c'.repeat(64), 2, '0123abcd');
+  assert.equal(name, 'cccccccccccccccc.revision-2-0123abcd.json');
+  assert.match(RevisionFiles.attemptName('c'.repeat(64), 1), /^c{16}\.revision-1-[0-9a-f]{8}\.json$/);
+  const attempt = { at: '2026-12-13T10:05:00.000Z', round: 2, findings: revisionFindings(record()), tokens, input_sha256: 'a'.repeat(64), saved_sha256: null, error: null };
+  await files.writeAttempt(ref, name, attempt);
+  await files.writeAttempt(ref, RevisionFiles.attemptName('c'.repeat(64), 1, '89abcdef'), { ...attempt, at: '2026-12-13T10:00:00.000Z', round: 1, error: 'Codex timed out.' });
+  assert.deepEqual(JSON.parse(await readFile(join(state, 'checks', 'app', 'R-1', name), 'utf8')), attempt);
+  assert.deepEqual((await files.attempts(ref)).map((item) => [item.round, item.error]), [[1, 'Codex timed out.'], [2, null]]);
+  // A record of another form (no time) or not JSON is left out.
+  await writeFile(join(state, 'checks', 'app', 'R-1', RevisionFiles.attemptName('c'.repeat(64), 3, 'aaaaaaaa')), JSON.stringify({ round: 3 }));
+  await writeFile(join(state, 'checks', 'app', 'R-1', RevisionFiles.attemptName('c'.repeat(64), 4, 'bbbbbbbb')), 'not json');
+  assert.equal((await files.attempts(ref)).length, 2);
+  for (const bad of ['../x.json', 'cccccccccccccccc.revision-0-0123abcd.json', 'x.json']) {
+    await assert.rejects(files.writeAttempt(ref, bad, attempt), (error: unknown) => error instanceof FactoryError && error.code === 'invalid_name');
+  }
+  assert.throws(() => files.dir('App', 'R-1'), (error: unknown) => error instanceof FactoryError && error.code === 'invalid_name');
+  assert.throws(() => files.dir('app', '../R-1'), (error: unknown) => error instanceof FactoryError && error.code === 'invalid_ticket');
+  await files.removeAll(ref);
+  assert.deepEqual(await files.tickets(), []);
+});
+
+test('the coordinator question: <ws>/<ticket> first, why and the remaining findings, cut to MAX_QUESTION_CHARS; ask, recover by attribution and time (open or answered) and answer through the coordinator', async () => {
+  const findings = revisionFindings(record());
+  const blockers = revisionQuestion('app', 'R-1', { kind: 'blockers', rounds: 2, findings });
+  assert.ok(blockers.startsWith('app/R-1: the plan still has 1 blocker left after 2 revisions.'), blockers);
+  assert.ok(blockers.includes('- [blocker] ## A: Same.') && blockers.includes('- [major] ## B: Codex only.') && !blockers.includes('[nit]'), blockers);
+  assert.ok(revisionQuestion('app', 'R-1', { kind: 'majors', rounds: 1, findings }).startsWith('app/R-1: the plan still has 1 major left after 1 revision, and force_majors is off. What should the plan say?'));
+  assert.ok(revisionQuestion('app', 'R-1', { kind: 'approved', findings }).startsWith('app/R-1: you approved this plan'));
+  assert.equal(revisionQuestion('app', 'R-1', { kind: 'failed', error: 'Codex timed out.' }), 'app/R-1: two plan revisions failed; the last: Codex timed out.. Revise the plan by hand, or fix the cause and edit it to try again.');
+  assert.ok(revisionQuestion('app', 'R-1', { kind: 'sandbox', detail: 'SF_SANDBOX is off.' }).startsWith('app/R-1: plan revision needs the sandbox: SF_SANDBOX is off.'));
+  const long = revisionQuestion('app', 'R-1', { kind: 'blockers', rounds: 2, findings: Array.from({ length: 60 }, (_, index) => ({ ...findings[0]!, problem: `Problem ${index} 😀.` })) });
+  assert.equal([...long].length, MAX_QUESTION_CHARS);
+  assert.ok(long.endsWith('…'));
+  assert.equal(capQuestion('  short  '), 'short');
+  // Through the coordinator of a state directory, with a registered workspace.
+  const state = join(temp, 'questions-state');
+  const config = join(temp, 'questions-config');
+  await mkdir(config, { recursive: true });
+  await mkdir(state, { recursive: true });
+  await writeFile(join(config, 'workspaces.json'), JSON.stringify({ workspaces: { app: { read_checkout: temp } } }));
+  const questions = coordinatorQuestions(state, config);
+  const at = new Date('2026-12-13T10:00:00.000Z');
+  const about = { workspace: 'app', ticket: 'R-1' };
+  const id = await questions.ask(blockers, at, about);
+  assert.deepEqual((await readCoordinator(state)).questions.map((entry) => [entry.id, entry.workspace, entry.ticket, entry.at]), [[id, 'app', 'R-1', at.toISOString()]]);
+  assert.equal(await questions.recover(about, at.toISOString()), id);
+  assert.equal(await questions.recover(about, '2026-12-13T10:00:01.000Z'), undefined);
+  assert.equal(await questions.recover({ workspace: 'app', ticket: 'R-2' }, at.toISOString()), undefined);
+  await answerQuestion(state, id);
+  // Answered: the receipt still recovers it, and answering it again counts as answered.
+  assert.equal(await questions.recover(about, at.toISOString()), id);
+  await questions.answer(id);
+  // A refusal of the ask is thrown as it is (the service logs it and asks again later).
+  for (let index = 0; index < 10; index += 1) {
+    await askQuestion(state, `filler ${index}`);
+  }
+  await assert.rejects(questions.ask(blockers, at, about), (error: unknown) => error instanceof FactoryError && error.code === 'too_many_questions');
+});

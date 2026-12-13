@@ -133,6 +133,26 @@ test('parseRegistry, resolveWorkspace and editedEntry (SF-234): auto_queue is tr
   assert.deepEqual(editedEntry({ read_checkout: '/srv/a', auto_queue: true }, edit), { read_checkout: '/srv/b', auto_queue: true });
 });
 
+test('parseRegistry, resolveWorkspace and editedEntry: plan_revision holds whole rounds 1 to 5 and an optional boolean force_majors (default false), nothing else; absent, no planRevision; the Edit keeps it', async () => {
+  const parsed = (planRevision: unknown): unknown => parseRegistry(JSON.stringify({ workspaces: { app: { read_checkout: '/srv/app', plan_revision: planRevision } } })).workspaces.app?.plan_revision;
+  for (const rounds of [1, 2, 5]) {
+    assert.deepEqual(parsed({ rounds }), { rounds });
+    assert.deepEqual(parsed({ rounds, force_majors: true }), { rounds, force_majors: true });
+    assert.deepEqual(parsed({ rounds, force_majors: false }), { rounds, force_majors: false });
+  }
+  for (const bad of [{}, { rounds: 0 }, { rounds: 6 }, { rounds: 1.5 }, { rounds: '2' }, { rounds: null }, { rounds: 2, force_majors: 'yes' }, { rounds: 2, force_majors: null }, { rounds: 2, extra: true }, true, null, 2]) {
+    invalid(JSON.stringify({ workspaces: { app: { read_checkout: '/srv/app', plan_revision: bad } } }));
+  }
+  assert.throws(() => parseRegistry(JSON.stringify({ workspaces: { app: { read_checkout: '/srv/app', plan_revision: { rounds: 9 } } } })), /workspaces\.app\.plan_revision\.rounds/);
+  const dir = join(temp, 'resolve-plan-revision');
+  await saveRegistry({ workspaces: { on: { read_checkout: repo, plan_revision: { rounds: 2, force_majors: true } }, plain: { read_checkout: repo, plan_revision: { rounds: 3 } }, off: { read_checkout: repo } } }, dir);
+  assert.deepEqual(await resolveWorkspace('on', dir), { name: 'on', readCheckout: repo, workCheckout: repo, planRevision: { rounds: 2, forceMajors: true } });
+  assert.deepEqual(await resolveWorkspace('plain', dir), { name: 'plain', readCheckout: repo, workCheckout: repo, planRevision: { rounds: 3, forceMajors: false } });
+  assert.deepEqual(await resolveWorkspace('off', dir), { name: 'off', readCheckout: repo, workCheckout: repo });
+  const edit = { read_checkout: '/srv/b', description: '', app: '', handoff: 'default', color: 'auto', digest: { track: false, my_work: false } } as const;
+  assert.deepEqual(editedEntry({ read_checkout: '/srv/a', plan_revision: { rounds: 2 } }, edit), { read_checkout: '/srv/b', plan_revision: { rounds: 2 } });
+});
+
 test('parseRegistry, resolveWorkspace and editedEntry (SF-301): auto_planner is true or false, any other value refused; autoPlanner only when true; the Edit keeps it', async () => {
   for (const autoPlanner of [true, false]) {
     assert.deepEqual(parseRegistry(JSON.stringify({ workspaces: { app: { read_checkout: '/srv/app', auto_planner: autoPlanner } } })).workspaces.app, { read_checkout: '/srv/app', auto_planner: autoPlanner });

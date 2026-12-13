@@ -91,6 +91,12 @@ test('CC-1: codexCheckDue: the owner first, then the last write of the text in t
   assert.deepEqual(await due(), { due: true, reason: 'you wrote it on the ticket\'s page' });
   await history(['written', 'context_owner', sha], ['fix_added', 'factory', sha]);
   assert.deepEqual(await due(), { due: true, reason: 'the factory added a Fix section to it' });
+  // The factory's plan revision: due, saying so; the owner Claude Code still wins over it.
+  await history(['written', 'context_owner', other], ['revised', 'factory', sha]);
+  assert.deepEqual(await due(), { due: true, reason: 'the factory revised the plan' });
+  await writeFile(ownerFile, 'claude_code\n');
+  assert.deepEqual(await due(), { due: true, reason: 'the ticket\'s planner is Claude Code' });
+  await writeFile(ownerFile, 'chatgpt');
   // Writes of other texts do not count: none of this text.
   await history(['written', 'context_owner', other], ['queued_by_itself', 'factory', sha]);
   assert.deepEqual(await due(), { due: true, reason: OUTSIDE });

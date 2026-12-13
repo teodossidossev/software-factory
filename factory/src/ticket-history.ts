@@ -18,8 +18,9 @@ import { TICKET_DESCRIPTION, TICKET_PATTERN } from './task-file.js';
 // queued_by_itself: the run queue took the ticket after a ready check (auto_queue; the factory),
 // with the sha256 of the Task file's text, which it does not change; plan_approved: you approved
 // the plan, the saved Task file of that sha256 (sf plan approve, Approve plan on the page), which
-// it does not change either.
-export const RECORDED_KINDS = ['created', 'written', 'edited', 'fix_added', 'queued_by_itself', 'plan_approved'] as const;
+// it does not change either; revised: the factory revised the queued plan from its check's findings
+// (src/plan-revision.ts), with the sha256 of the text it saved.
+export const RECORDED_KINDS = ['created', 'written', 'edited', 'fix_added', 'queued_by_itself', 'plan_approved', 'revised'] as const;
 export type RecordedKind = (typeof RECORDED_KINDS)[number];
 export const ACTORS = ['you', 'context_owner', 'factory'] as const;
 export type Actor = (typeof ACTORS)[number];
@@ -86,6 +87,8 @@ function recordedText(event: HistoryEvent): string {
       return 'Queued by itself after a ready check';
     case 'plan_approved':
       return `Plan approved by you (${event.sha256.slice(0, 12)})`;
+    case 'revised':
+      return 'Plan revised by the factory';
   }
 }
 

@@ -485,9 +485,36 @@ async function recordWrite(record: RecordWrite | undefined, sha256: string): Pro
 // expectedSha256 (the page's Save): the sha256 of the version the edit started from; the
 // write is refused with task_changed when the file is another version now (or task_not_found when
 // it is gone), so a concurrent write is never overwritten unseen. record: see RecordWrite.
+// preserveFrontMatter (the factory's plan revision, src/plan-revision.ts): the text written is the
+// saved file's leading front matter, byte for byte (its line ends included), followed by what comes
+// after the incoming text's own front matter (withFrontMatterOf); a missing file is task_not_found,
+// and carriedEstimate does not apply (the saved front matter already holds the estimate).
 export interface WriteTaskOptions {
   expectedSha256?: string;
   record?: RecordWrite;
+  preserveFrontMatter?: boolean;
+}
+
+// The incoming text with its leading front matter replaced by the saved text's, byte for byte (from
+// the opening `---` through the closing `---` and its line end); every byte after the incoming
+// front matter stays. Either text without a leading front matter is invalid_content.
+export function withFrontMatterOf(incoming: string, saved: string): string {
+  const head = frontMatterBytes(saved);
+  const own = frontMatterBytes(incoming);
+  if (head === undefined) {
+    throw new FactoryError('invalid_content', 'The saved Task file has no front matter to keep.');
+  }
+  if (own === undefined) {
+    throw new FactoryError('invalid_content', 'The Task text has no front matter: it must start with the saved front matter.');
+  }
+  return `${head}${incoming.slice(own.length)}`;
+}
+
+// The leading front matter of a text as it is written: from the opening `---` through the closing
+// `---` and its line end (none when the text ends there); undefined without one.
+function frontMatterBytes(content: string): string | undefined {
+  const front = frontMatterParts(content);
+  return front === undefined ? undefined : front.parts.slice(0, front.end + 2).join('');
 }
 
 export async function writeTask(workspace: Workspace, ticket: string, content: string, jobs: JobStore, options: WriteTaskOptions = {}): Promise<WriteTaskResult> {
@@ -511,9 +538,14 @@ export async function writeTaskSerialized(workspace: Workspace, ticket: string, 
   }
   // The text written first (a missing file is created as given), so every check below is the
   // written text's: an incoming text is never refused for comments the rewrite removes.
-  const workflow = (await readWorkspaceEngine(workspace.name, dirname(jobs.root))) === 'workflow';
-  const saved = workflow ? await readTaskOrMissing(workspace, ticket) : undefined;
-  const text = workflow && saved !== undefined && !isDraft(content) ? carriedEstimate(content, saved, ticket) : content;
+  let text: string;
+  if (options.preserveFrontMatter === true) {
+    text = withFrontMatterOf(content, await readTaskRaw(workspace, ticket));
+  } else {
+    const workflow = (await readWorkspaceEngine(workspace.name, dirname(jobs.root))) === 'workflow';
+    const saved = workflow ? await readTaskOrMissing(workspace, ticket) : undefined;
+    text = workflow && saved !== undefined && !isDraft(content) ? carriedEstimate(content, saved, ticket) : content;
+  }
   const buffer = checkTaskContent(ticket, text);
   await refuseWhileJobRunning(workspace, ticket, jobs);
   if (options.expectedSha256 !== undefined && taskSha256(await readTaskRaw(workspace, ticket)) !== options.expectedSha256) {

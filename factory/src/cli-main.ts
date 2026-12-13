@@ -79,6 +79,7 @@ import { readClassicProof } from './classic-proof.js';
 import { type CheckRecord, checkerWords, CheckStore, checkLines, checkSettings, codexSettings, commitCheck, drainCheckAttempts, gateReader, manualCheckSettings, recordVerdict, refuseDraft, runTaskCheck, TaskChecks } from './task-check.js';
 import { AutoChecks, planCheck } from './task-check-auto.js';
 import { readOnlyPlanCheck } from './plan-revision-admission.js';
+import { checkPlanApproval } from './plan-approval.js';
 import { coordinatorQuestions, runRevision } from './task-check-codex.js';
 import { TicketHistory } from './ticket-history.js';
 import { parseFrontMatter, readTask, TASK_DIR, TICKET_DESCRIPTION, TICKET_PATTERN } from './task-file.js';
@@ -204,6 +205,7 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
     onChange: () => dashboard?.refreshSetup(),
     notify: (notification) => sendNotification(notification, notifyConfig()),
     planCheck: (workspace, ticket, entry) => revisions.planCheck(workspace, ticket, entry),
+    planApproval: queuePlanApproval(history),
     onQueueChanged: () => void revisions.wake(),
     onAdded: (workspace, ticket) => void autoChecks?.triggerIfUnchecked(workspace, ticket),
     onUnchecked: (workspace, ticket) => void autoChecks?.triggerIfUnchecked(workspace, ticket),
@@ -982,7 +984,10 @@ function newestJob(all: Job[]): string | undefined {
   return all.map((job) => job.created_at).sort().at(-1);
 }
 
-// The run queue as sf health sees it: a read-only RunQueue of its own, the plan checks as stored, with the revision's holds.
+// The run queue's plan approval of a queued ticket (sf serve, sf health): checkPlanApproval of its saved Task file, read through history.
+const queuePlanApproval = (history: TicketHistory) => async (workspace: string, ticket: string): Promise<void> => void (await checkPlanApproval(await resolveWorkspace(workspace), ticket, configDir(), history));
+
+// The run queue as sf health sees it: a read-only RunQueue of its own, the plan checks as stored, with the revision's holds and the plan approvals.
 async function localQueueFacts(config: Config): Promise<QueueFacts> {
   const store = new QueueStore(config.stateDir, config.maxJobs);
   const jobs = new JobStore(config.stateDir);
@@ -991,6 +996,7 @@ async function localQueueFacts(config: Config): Promise<QueueFacts> {
   const checks = new TaskChecks({ ...checkSettings(config, configDir()), resolve: (name) => resolveWorkspace(name) });
   const queue = new RunQueue(store, { start: refused, fetchBase: refused, limitReset: refused }, setup, jobs, {
     planCheck: readOnlyPlanCheck(config.stateDir, checks.store, (name) => resolveWorkspace(name).then(holdable), gateReader(configDir()), (workspace, ticket) => planCheck(checks, undefined, workspace, ticket, gateReader(configDir()))),
+    planApproval: queuePlanApproval(new TicketHistory(config.stateDir)),
   });
   return { view: await queue.view(), lastStart: (await store.read()).last_start, newestJob: newestJob(await jobs.list()) };
 }

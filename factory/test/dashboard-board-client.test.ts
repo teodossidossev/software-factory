@@ -1109,7 +1109,7 @@ test('board client (SF-071): the Queue column holds the queued cards in order wi
   assert.equal(page.$('count-queue').textContent, '0');
 });
 
-test('board client (SF-086): a queued card held by its plan says why, with Start anyway posting api/queue/force once; none when ready, forced or not queued', async () => {
+test('board client (SF-086): a queued card held by its plan says why, with Start anyway posting api/queue/force once; none when ready, forced or not queued; the plan approval hold and an unreadable plan show forced or not, without Start anyway', async () => {
   const page = await openQueue([
     ticket('app/T-3', { queue_position: 1, queue_error: null, queue_reason: 'plan not ready: 2 blocker, 1 major', queue_force: false }),
     ticket('app/T-2', { queue_position: 2, queue_error: null, queue_reason: 'plan being checked', queue_force: false }),
@@ -1137,6 +1137,31 @@ test('board client (SF-086): a queued card held by its plan says why, with Start
   page.streams.at(-1)!.emit('tickets', { tickets: [ticket('app/T-3', { queue_position: 1, queue_error: null, queue_reason: 'plan not ready: 2 blocker, 1 major', queue_force: true })], archived: [], queue: QUEUE });
   await page.flush();
   assert.deepEqual([reason('app/T-3'), button(card(page, 'app/T-3'), 'Start anyway')], [undefined, undefined]);
+  // The approval the workspace requires holds a card forced or not, with its help and without Start anyway; a forced
+  // one also says its check is forced. A plan the queue could not read shows forced or not; another forced card stays silent.
+  page.streams.at(-1)!.emit('tickets', {
+    tickets: [
+      ticket('app/A-1', { queue_position: 1, queue_error: null, queue_reason: 'plan approval required', queue_force: false }),
+      ticket('app/A-2', { queue_position: 2, queue_error: null, queue_reason: 'plan approval required', queue_force: true }),
+      ticket('app/A-3', { queue_position: 3, queue_error: null, queue_reason: 'plan unavailable', queue_force: false }),
+      ticket('app/A-4', { queue_position: 4, queue_error: null, queue_reason: 'plan unavailable', queue_force: true }),
+      ticket('app/A-5', { queue_position: 5, queue_error: null, queue_reason: 'plan not ready: 1 blocker, 0 major', queue_force: true }),
+      ticket('app/A-6', { queue_position: 6, queue_error: null, queue_reason: 'plan approved', queue_force: false }),
+    ],
+    archived: [], queue: QUEUE,
+  });
+  await page.flush();
+  const keys = ['app/A-1', 'app/A-2', 'app/A-3', 'app/A-4', 'app/A-5', 'app/A-6'];
+  const lines = (key: string): Array<[string, string | null]> => card(page, key).all().filter((element) => element.classList.contains('qreason')).map((element) => [element.textContent, (element as unknown as { title?: string }).title ?? null]);
+  const help = 'Approve the saved Task revision to start.';
+  const unreadable = 'The queue could not read the saved Task file or its workflow; open the ticket to see why';
+  const checkHelp = 'The queue starts a ticket once the Task check of its current Task file is ready, or after Start anyway';
+  assert.deepEqual(keys.map(lines), [
+    [['plan approval required', help]], [['plan approval required', help], ['plan check forced', null]], [['plan unavailable', unreadable]], [['plan unavailable', unreadable]], [],
+    [['plan approved', checkHelp]],
+  ]);
+  // Start anyway only for the unforced check hold (an exact match: "plan approved" is not the approval hold).
+  assert.deepEqual(keys.map((key) => button(card(page, key), 'Start anyway') !== undefined), [false, false, false, false, false, true]);
 });
 
 test('board client (SF-236): a queued card whose start could not fetch says when the queue tries again (HH:MM, local time); none without a retry or out of the queue', async () => {

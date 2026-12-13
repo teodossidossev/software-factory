@@ -564,6 +564,9 @@ export class FakeQueue implements DashboardQueue {
   withTicket<T>(_workspace: string, _ticket: string, work: () => Promise<T>): Promise<T> {
     return work();
   }
+
+  // A pass asked for (after Approve plan): the fixture's queue starts nothing.
+  async schedule(): Promise<void> {}
 }
 
 // The job actions: each call recorded. say, simplify and the Merge request screen's view and Save

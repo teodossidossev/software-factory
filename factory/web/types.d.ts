@@ -1373,9 +1373,12 @@ interface WorkflowViewPlanningStage {
   loop: { to: string; cap: string; rounds: number | null; enabled: boolean } | null;
   // The plan check's policy for the workspace: the task_check stage's, null on every other stage.
   policy: WorkflowViewCheckPolicy | null;
-  // What a workspace overlay may set on the stage (policy paths for the plan check or plan revision).
+  // What a workspace overlay may set on the stage (policy paths for the plan check, plan revision or plan approval).
   overlay_paths: string[];
   revision_policy: WorkflowViewRevisionPolicy | null;
+  // The plan approval's mode (advisory or required, from overlay or default, setting null): the
+  // approval stage's, null on every other stage.
+  approval_mode: WorkflowViewPolicyValue | null;
 }
 
 // Where a value of the plan revision's policy comes from: src/dashboard-workflow.ts WorkflowViewRevisionSource.

@@ -474,7 +474,11 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
               return undefined;
             }
             const approve = (): ReturnType<DashboardSetup['approvePlan']> => setup.approvePlan(workspace, ticket, parsed.data.sha256, parsed.data.proposal_id);
-            return () => (queue === undefined ? approve() : queue.withTicket(workspace, ticket, approve));
+            // An approval, recorded now or before, asks the queue for a pass outside its lock, and answers at once.
+            return () => (queue === undefined ? approve() : queue.withTicket(workspace, ticket, approve).then((receipt) => {
+              void queue.schedule();
+              return receipt;
+            }));
           },
           refreshSetup: true,
         };

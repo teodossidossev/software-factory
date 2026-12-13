@@ -947,6 +947,19 @@
                 }
               },
               "additionalProperties": false
+            },
+            "approval": {
+              "type": "object",
+              "properties": {
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "advisory",
+                    "required"
+                  ]
+                }
+              },
+              "additionalProperties": false
             }
           },
           "additionalProperties": false

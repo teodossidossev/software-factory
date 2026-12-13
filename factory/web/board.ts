@@ -36,6 +36,10 @@ const isQueued = (row: TicketRow): row is QueuedRow => Number.isInteger(row.queu
 
 // The run queue: the Queue column's text without a queued ticket.
 const QUEUE_EMPTY = 'The queue is empty: add a ticket below.';
+// The queue's holds before the plan check (src/queue-plan.ts PLAN_APPROVAL_HOLD, PLAN_UNAVAILABLE):
+// Start anyway cannot lift them.
+const QUEUE_APPROVAL_HOLD = 'plan approval required';
+const QUEUE_PLAN_UNAVAILABLE = 'plan unavailable';
 // Done shows the most recent jobs; "Show all" shows the rest.
 const DONE_LIMIT = 8;
 const DONE_LABELS: Readonly<Partial<Record<JobState, string>>> = { pushed: 'Pushed', aborted: 'Aborted', failed: 'Failed' };
@@ -751,12 +755,21 @@ function queueCard(row: TicketRow): HTMLLIElement {
     line.title = `The queue tries again by itself (failure ${retry.retries}); Remove from queue stops it`;
     item.append(line);
   }
-  const planHeld = queued && row.queue_force !== true && typeof row.queue_reason === 'string' && row.queue_reason !== '';
+  // Why the queue holds the card: the plan approval its workspace requires, and a plan the queue could not
+  // read, show forced or not (without Start anyway); the plan check's holds only unforced, with it.
+  const queueReason = queued && typeof row.queue_reason === 'string' && row.queue_reason !== '' ? row.queue_reason : null;
+  const approvalHeld = queueReason === QUEUE_APPROVAL_HOLD;
+  // A hold Start anyway cannot lift.
+  const unforceable = approvalHeld || queueReason === QUEUE_PLAN_UNAVAILABLE;
+  const planHeld = queueReason !== null && (row.queue_force !== true || unforceable);
   if (planHeld) {
-    // planHeld: a string.
-    const reason = el('div', 'waits qreason', row.queue_reason ?? '');
-    reason.title = 'The queue starts a ticket once the Task check of its current Task file is ready, or after Start anyway';
+    const reason = el('div', 'waits qreason', queueReason);
+    reason.title = approvalHeld ? 'Approve the saved Task revision to start.' : unforceable ? 'The queue could not read the saved Task file or its workflow; open the ticket to see why'
+      : 'The queue starts a ticket once the Task check of its current Task file is ready, or after Start anyway';
     item.append(reason);
+    if (approvalHeld && row.queue_force === true) {
+      item.append(el('div', 'waits qreason', 'plan check forced'));
+    }
   }
   const act = el('div', 'act');
   const busy = state.setupPending.has(`ticket:${key}`) || state.ticketConfirm !== null;
@@ -774,7 +787,7 @@ function queueCard(row: TicketRow): HTMLLIElement {
       toggle.disabled = state.setupPending.has(`queue:${key}`);
       toggle.title = queued ? 'Take the ticket out of the queue' : 'The factory starts it by itself when a slot is free, what it waits for is merged and its plan check is ready';
       act.append(toggle);
-      if (planHeld) {
+      if (planHeld && !unforceable) {
         const force = button('btn small', 'Start anyway', { qforce: key });
         force.disabled = state.setupPending.has(`queue:${key}`);
         force.title = 'The queue starts it whatever its plan check says, until it leaves the queue';

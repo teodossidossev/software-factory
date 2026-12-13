@@ -1,8 +1,10 @@
 // The plan check of a queued ticket as the run queue sees it (src/queue.ts): PlanCheck,
-// PLAN_NOT_CHECKED, planReason, planStatus and planHold. Whether a plan lets its entry start
+// PLAN_NOT_CHECKED, planReason, planStatus and planHold, with startHold, the plan approval before
+// them. Whether a plan lets its entry start
 // (eligible) and what its row says (reason) are apart: a plan the factory's revision forced after its
 // last round starts and still says why.
 import { FactoryError } from './errors.js';
+import { PLAN_APPROVAL_REQUIRED } from './plan-approval.js';
 import type { QueueEntry } from './queue-store.js';
 
 // The factory's plan revision of a queued ticket as its row shows it (src/plan-revision.ts):
@@ -112,4 +114,31 @@ export async function planHold(planCheck: ((workspace: string, ticket: string, e
     return { state: 'none', blockers: 0, majors: 0 };
   });
   return planStatus(plan);
+}
+
+// The reasons of an entry held by its plan approval, before its plan check: the approval its
+// workspace requires is missing or its History cannot be read (plan_approval_required), or the
+// approval could not be checked otherwise (no Task file to read, a workflow the loader refuses).
+export const PLAN_APPROVAL_HOLD = 'plan approval required';
+export const PLAN_UNAVAILABLE = 'plan unavailable';
+
+// The plan approval a queued ticket's start needs (src/plan-approval.ts checkPlanApproval on its saved
+// Task file): resolves when it may start, rejects with plan_approval_required when not.
+export type PlanApprovalCheck = (workspace: string, ticket: string) => Promise<void>;
+
+// Whether the entry may start and what its row says: its plan approval first (planApproval; none adds
+// no approval hold), for a forced entry and in a queue without a plan check too, then planHold.
+export async function startHold(planApproval: PlanApprovalCheck | undefined, planCheck: Parameters<typeof planHold>[0], entry: QueueEntry): Promise<PlanStatus> {
+  if (planApproval !== undefined) {
+    const held = await planApproval(entry.workspace, entry.ticket).then(() => undefined, (error: unknown) => {
+      if (!(error instanceof FactoryError)) {
+        console.error(error);
+      }
+      return error instanceof FactoryError && error.code === PLAN_APPROVAL_REQUIRED ? PLAN_APPROVAL_HOLD : PLAN_UNAVAILABLE;
+    });
+    if (held !== undefined) {
+      return { eligible: false, reason: held };
+    }
+  }
+  return planHold(planCheck, entry);
 }

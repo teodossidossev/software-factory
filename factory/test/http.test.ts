@@ -81,6 +81,8 @@ test('statusOf maps each code as the dashboard did before SF-139; any other code
     worktree_missing: 409, sensitive_unacknowledged: 409, ticket_exists: 409, workspace_exists: 409, workspace_busy: 409,
     job_not_found: 404, workspace_not_found: 404, task_not_found: 404,
     task_changed: 409, check_running: 409, restart_refused: 409,
+    // A new claim without the plan approval its workspace requires.
+    plan_approval_required: 409,
     checkout_busy: 409, handover_refused: 409, handover_mismatch: 409, checkout_changing: 409, checkout_moved: 409,
     takeback_changed: 409, takeback_switch_failed: 409, branch_in_checkout: 409, not_pushed: 409, handed_over: 409, handover_interrupted: 409, ask_interrupted: 409,
     // SF-313-2: a quick fix on a job without a commit to measure the fix against.

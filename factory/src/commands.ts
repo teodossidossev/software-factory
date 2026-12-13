@@ -241,12 +241,17 @@ export const COMMANDS = {
     run: (s, [w = '', t = ''], flags) => s.execution.approve(w, t, flags['as-is'] === true),
   },
   // sf plan approve: the user's approval of a planned ticket's saved Task file (src/plan-approval.ts),
-  // under the run queue's lock of the ticket, as the page's.
+  // under the run queue's lock of the ticket, as the page's. An approval, recorded now or before, asks the
+  // queue for a pass outside that lock (a queued ticket held for it may start) and answers at once.
   planApprove: {
     name: 'plan approve', args: ['<workspace>', '<ticket>'], flags: ['--sha256 <sha256>', '--proposal <sha256>'],
     description: 'Approve the plan: your approval of the saved Task file (a written Task, no live job) goes into the ticket\'s History with its sha256, once per revision; --sha256 approves only the revision you reviewed (task_changed when the file is another one now); --proposal (with --sha256) also writes the Task check\'s proposed points of that revision, with that proposal id, into the Task file and approves the revision written',
     refuse: (_args, { sha256, proposal }) => (proposal !== undefined && sha256 === undefined ? '--proposal needs --sha256.' : undefined),
-    run: (s, [w = '', t = ''], { sha256, proposal }) => s.queue.withTicket(w, t, () => s.setup.approvePlan(w, t, typeof sha256 === 'string' ? sha256 : undefined, typeof proposal === 'string' ? proposal : undefined)),
+    run: async (s, [w = '', t = ''], { sha256, proposal }) => {
+      const receipt = await s.queue.withTicket(w, t, () => s.setup.approvePlan(w, t, typeof sha256 === 'string' ? sha256 : undefined, typeof proposal === 'string' ? proposal : undefined));
+      void s.queue.schedule();
+      return receipt;
+    },
   },
   // sf mr create|merge|status, and the reads list and comments.
   mrCreate: {
@@ -595,7 +600,8 @@ function queueLines(view: QueueView): string[] {
   lines.push(view.entries.length === 0 ? 'queue: empty' : 'queue:');
   for (const entry of view.entries) {
     const waits = entry.waits_for.map((dep) => `${ref(dep)} (${dep.state})`).join(', ');
-    const plan = entry.force ? '  forced (Start anyway)' : entry.plan_reason !== null ? `  ${entry.plan_reason}` : '';
+    // Forced (Start anyway) and why the plan still holds it (its approval), each when there is one.
+    const plan = [...(entry.force ? ['forced (Start anyway)'] : []), ...(entry.plan_reason !== null ? [entry.plan_reason] : [])].map((part) => `  ${part}`).join('');
     // The next try of a start that could not fetch, HH:MM of the local time.
     const retry = entry.retry !== null ? `  start failed (${entry.retry.code}); next try ${localTime(entry.retry.at)?.slice(11, 16) ?? entry.retry.at}` : '';
     lines.push(`  ${entry.position}. ${ref(entry)}${waits !== '' ? `  waits for ${waits}` : ''}${retry}${plan}`);

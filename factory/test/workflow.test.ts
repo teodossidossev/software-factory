@@ -30,7 +30,7 @@ import { CHECK_NEED_MAX_SCOPE, CHECK_NEED_MAX_WORDS, type TaskReview } from '../
 import { taskWorkflow } from '../src/task-workflow.js';
 import { buildWorkflow, formatDiagnostic, loadWorkflow, validateEffectiveWorkflow, WorkflowError, workflowYaml } from '../src/workflow.js';
 import { type FloorReport, validateQualityFloor } from '../src/workflow-quality.js';
-import { type Group, isGroup, type Step, type Template, workflowJsonSchema } from '../src/workflow-schema.js';
+import { approvalMode, type Group, isGroup, type Step, type Template, workflowJsonSchema } from '../src/workflow-schema.js';
 import { prepareWorkflowSnapshot, workflowSnapshotBytes, workflowSnapshotDigest, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
 import { E2E_FIX_ROUNDS } from '../src/e2e-command.js';
 import { TEST_FIX_ROUNDS } from '../src/test-command.js';
@@ -791,6 +791,11 @@ test('sf workflow validate: the effective workflow as YAML, exit 0, before the e
 
 const PLANNING_STAGES = ['request', 'planner_session', 'grill', 'prototype', 'write_task', 'task_check', 'points', 'plan_revision', 'approval', 'queue'];
 
+// The effective workflow as sf workflow validate prints it: the approval stage states its effective mode.
+const printed = (workflow: Template, mode = 'advisory'): Template => ({
+  ...workflow, planning: { ...workflow.planning!, stages: workflow.planning!.stages.map((stage) => (stage.id === 'approval' ? { ...stage, mode: mode as 'advisory' | 'required' } : stage)) },
+});
+
 test('planning: classic describes the ten stages before the job, in order, with their executors, nesting, loop and settings by name', async () => {
   const { workflow } = await loadWorkflow('demo', await settings());
   const planning = workflow.planning!;
@@ -825,9 +830,13 @@ test('planning: classic describes the ten stages before the job, in order, with 
     ['approval', ['approvePlan (factory/src/plan-approval.ts), run by sf plan approve (planApprove, factory/src/commands.ts)', 'TicketHistory (factory/src/ticket-history.ts)']],
   ]);
   assert.match(stage('approval').does, /recorded in the ticket's History/);
-  // The queue starts on a ready, not needed or forced check.
-  assert.equal(stage('queue').when, 'when the plan check is ready, not needed or forced');
-  assert.equal(fact('queue', 'Forced'), 'by hand with Force, or by a revision whose last round left only majors');
+  // The queue starts on a ready, not needed or forced check, and an approved plan where approval is required.
+  assert.equal(stage('queue').when, 'when the plan check is ready, not needed or forced, and the plan is approved where approval is required');
+  assert.equal(fact('queue', 'Forced'), 'by hand with Force, or by a revision whose last round left only majors; Force never skips a required approval');
+  // The approval in both modes.
+  assert.match(stage('approval').when, /^advisory by default: Start and the queue do not wait for it; required where the workspace sets it/);
+  assert.equal(fact('approval', 'Advisory'), 'the default, and always in the factory\'s own workspace');
+  assert.equal(fact('approval', 'Required'), 'Start, Restart and the queue wait for it; Start anyway skips only the plan check');
   // Every setting names the code that reads it, as a repository path, never a host's.
   for (const setting of planning.stages.flatMap((entry) => entry.settings ?? [])) {
     assert.ok(setting.readers.length > 0 && setting.readers.every((reader) => /(^|\()factory\/src\/[a-z-]+\.ts\)?$/.test(reader)), setting.name);
@@ -844,7 +853,8 @@ test('planning: sf workflow validate prints it right before flow, its ten stages
   const stages = PLANNING_STAGES.map((id) => at(`      id: ${id}`));
   assert.ok(stages.every((index, position) => index > at('planning:') && (position === 0 || index > stages[position - 1]!)), stages.join(','));
   assert.ok(stages.at(-1)! < at('flow:') && at('flow:') < at('      id: implement'));
-  assert.deepEqual(buildWorkflow('classic', result.stdout).workflow, (await loadWorkflow('demo', await settings())).workflow);
+  // Read back as an effective workflow: the template's, its approval stage stating the default mode.
+  assert.deepEqual(validateEffectiveWorkflow(parseYaml(result.stdout)), printed((await loadWorkflow('demo', await settings())).workflow));
   // A workflow without planning prints as before: keys sorted.
   const bare = workflowYaml(buildWorkflow('mini', mini([A])).workflow).split('\n').filter((line) => /^\S/.test(line));
   assert.deepEqual(bare, ['bindings:', 'facts:', 'flow:', 'id: mini', 'limits:', 'schema_version: 1']);
@@ -991,7 +1001,7 @@ test('the plan check\'s policy: sf workflow validate prints the merged stage bef
   assert.match(own, /(^|\n) {4}- codex:\n {8}effort: low\n/);
   assert.match(own, /\n {6}executor: codex\n/);
   const loaded = (await loadWorkflow('demo', await settings(text))).workflow;
-  assert.deepEqual(validateEffectiveWorkflow(parseYaml(result.stdout)), loaded);
+  assert.deepEqual(validateEffectiveWorkflow(parseYaml(result.stdout)), printed(loaded));
   const plain = await prepare();
   const policed = await prepare({ overlay: policyOverlay(['enabled: false', 'executor: codex', 'claude: {model: opus}']) });
   assert.deepEqual([policed.bytes, policed.digest], [plain.bytes, plain.digest]);
@@ -1036,16 +1046,17 @@ test('planning on the Workflow page: the stages copied in order, the user\'s mar
   assert.deepEqual(view.stages.find((stage) => stage.id === 'prototype')!, {
     id: 'prototype', label: 'Prototype', executors: [{ kind: 'agent', handler: 'claude' }], user: false, within: 'planner_session', optional: true,
     when: 'when needed, in a Claude planner session', does: 'Only when a decision needs to be seen: a throwaway page or state model.', facts: [], settings: [], records: [], loop: null, policy: null,
-    overlay_paths: [], revision_policy: null,
+    overlay_paths: [], revision_policy: null, approval_mode: null,
   });
   assert.deepEqual(view.stages.filter((stage) => stage.policy !== null).map((stage) => stage.id), ['task_check']);
   assert.deepEqual(view.stages.filter((stage) => stage.revision_policy !== null).map((stage) => stage.id), ['plan_revision']);
-  // The plan check and revision stages expose the policy fields an overlay may set.
+  assert.deepEqual(view.stages.filter((stage) => stage.approval_mode !== null).map((stage) => [stage.id, stage.approval_mode]), [['approval', { value: 'advisory', from: 'default', setting: null }]]);
+  // The plan check, revision and approval stages expose the policy fields an overlay may set.
   assert.deepEqual(view.stages.filter((stage) => stage.overlay_paths.length > 0).map((stage) => [stage.id, stage.overlay_paths]), [['task_check', [
     'planning.task_check.enabled', 'planning.task_check.executor', 'planning.task_check.claude.model', 'planning.task_check.claude.effort', 'planning.task_check.codex.model', 'planning.task_check.codex.effort',
   ]], ['plan_revision', [
     'planning.plan_revision.enabled', 'planning.plan_revision.executor', 'planning.plan_revision.model', 'planning.plan_revision.effort', 'planning.plan_revision.rounds',
-  ]]]);
+  ]], ['approval', ['planning.approval.mode']]]);
   // Without plan_revision in the registry the cap is null.
   const rounds = (entry: WorkspaceEntry): number | null | undefined => projectWorkflowView('demo', loaded, entry, VIEW_CONFIG).planning!.stages.find((stage) => stage.id === 'plan_revision')!.loop?.rounds;
   assert.equal(rounds(ENTRY), null);
@@ -1157,7 +1168,7 @@ test('the plan revision\'s patch: an overlay patches the plan_revision stage fie
   for (const line of ['effort: high', 'enabled: true', 'executor: codex', 'model: gpt-5.1-codex', 'rounds: 3']) {
     assert.match(own, new RegExp(`\\n {6}${line}\\n`), line);
   }
-  assert.deepEqual(validateEffectiveWorkflow(parseYaml(result.stdout)), loaded);
+  assert.deepEqual(validateEffectiveWorkflow(parseYaml(result.stdout)), printed(loaded));
   // The job's snapshot leaves planning out: the same bytes and digest.
   const plain = await prepare();
   const revised = await prepare({ overlay: text });
@@ -1257,6 +1268,97 @@ test('the plan revision\'s cap (loadWorkflow\'s caps): an explicit enabled witho
   const plain = await prepare();
   const without = await prepare({ overlay: enabledOnly });
   assert.deepEqual([without.bytes, without.digest], [plain.bytes, plain.digest]);
+});
+
+const approvalOverlay = (lines: string[], template = 'classic'): string => ['schema_version: 1', `extends: ${template}`, 'planning:', '  approval:', ...lines.map((line) => `    ${line}`), ''].join('\n');
+const approvalStage = (workflow: Template) => workflow.planning!.stages.find((stage) => stage.id === 'approval')!;
+// The fields sf workflow validate prints at the approval stage's own level, between its item and the next stage's.
+function approvalLines(stdout: string): string[] {
+  const lines = stdout.split('\n');
+  const stage = lines.indexOf('      id: approval');
+  const first = lines.flatMap((line, index) => (line.startsWith('    - ') && index <= stage ? [index] : [])).at(-1)!;
+  return lines.slice(first, lines.indexOf('      id: queue')).filter((line) => /^( {4}- | {6})mode: /.test(line)).map((line) => line.trim().replace(/^- /, ''));
+}
+
+test('the plan approval\'s mode: omitted it is advisory, stated by no field (the default\'s source) and printed by sf workflow validate; advisory and required are merged onto the approval stage alone; a workflow without the stage is advisory; the job snapshot\'s bytes and digest stay; a Task cannot override it', async () => {
+  const plain = (await loadWorkflow('demo', await settings())).workflow;
+  const empty = (await loadWorkflow('demo', await settings(approvalOverlay([]).replace('  approval:\n', '  approval: {}\n')))).workflow;
+  for (const workflow of [plain, empty]) {
+    assert.equal(Object.hasOwn(approvalStage(workflow), 'mode'), false);
+    assert.equal(approvalMode(workflow), 'advisory');
+  }
+  assert.deepEqual(empty, plain);
+  for (const [overlay, mode] of [[undefined, 'advisory'], [approvalOverlay(['mode: advisory']), 'advisory'], [approvalOverlay(['mode: required']), 'required']] as const) {
+    const loaded = (await loadWorkflow('demo', await settings(overlay))).workflow;
+    assert.equal(approvalMode(loaded), mode);
+    if (overlay !== undefined) {
+      const { mode: stated, ...rest } = approvalStage(loaded);
+      assert.equal(stated, mode);
+      assert.deepEqual(rest, approvalStage(plain));
+      const others = (workflow: Template) => workflow.planning!.stages.filter((stage) => stage.id !== 'approval');
+      assert.deepEqual(others(loaded), others(plain));
+      assert.deepEqual([loaded.flow, loaded.bindings, loaded.limits], [plain.flow, plain.bindings, plain.limits]);
+    }
+    // sf workflow validate prints the effective mode in the stage, the default too, and reads back.
+    const result = sf(['workflow', 'validate', 'demo'], await registered(overlay));
+    assert.deepEqual([result.status, result.stderr, approvalLines(result.stdout)], [0, '', [`mode: ${mode}`]], mode);
+    assert.deepEqual(validateEffectiveWorkflow(parseYaml(result.stdout)), printed(loaded, mode));
+    // The job's snapshot leaves planning out: the same bytes and digest in every mode.
+    const snapshot = await prepare(overlay === undefined ? {} : { overlay });
+    const base = await prepare();
+    assert.deepEqual([snapshot.bytes, snapshot.digest], [base.bytes, base.digest]);
+  }
+  assert.equal(approvalMode(buildWorkflow('mini', mini([A])).workflow), 'advisory');
+  assert.equal(approvalMode(buildWorkflow('mini', planned([stageLine('task_check')])).workflow), 'advisory');
+  assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(approvalOverlay(['mode: required'])), taskWorkflow(taskText('overrides: approval:enabled=false'), TASK))), [`${TASK}: overrides entry 1: Unknown step.`]);
+  assert.throws(() => taskWorkflow(taskText('overrides: approval:mode=advisory'), TASK), /The field must be one of model, effort, executor, enabled\./);
+});
+
+test('the plan approval\'s mode: an invalid mode, an unknown key and a template without the stage refused at their overlay fields, no value quoted; a template cannot declare it; required is refused for the factory\'s own workspace, saved, supplied and by sf workflow validate, advisory taken', async () => {
+  const text = approvalOverlay(['mode: always', 'label: Mine']);
+  const refused = await failure(async () => loadWorkflow('demo', await settings(text)));
+  assert.deepEqual(refused, [
+    `workflows/demo.yaml:${at(text, 'mode')}: planning.approval.mode: Expected "advisory" or "required".`,
+    `workflows/demo.yaml:${at(text, 'label')}: planning.approval.label: Unknown field.`,
+  ]);
+  assert.ok(refused.every((line) => !line.includes('always') && !line.includes('Mine')));
+  for (const value of ['true', '"Required"', 'null']) {
+    const bad = approvalOverlay([`mode: ${value}`]);
+    assert.equal((await failure(async () => loadWorkflow('demo', await settings(bad)))).length, 1, value);
+  }
+  // A template without an approval stage refuses the mode at the overlay's planning.approval.
+  const overlay = approvalOverlay(['mode: required'], 'mini');
+  const message = `workflows/demo.yaml:${at(overlay, 'approval')}: planning.approval: The template has no approval planning stage.`;
+  assert.deepEqual(failureSync(() => buildWorkflow('mini', mini([A]), { workspace: 'demo', text: overlay })), [message]);
+  assert.deepEqual(failureSync(() => buildWorkflow('mini', planned([stageLine('task_check')]), { workspace: 'demo', text: overlay })), [message]);
+  assert.equal(approvalStage(buildWorkflow('mini', planned([stageLine('approval')]), { workspace: 'demo', text: overlay }).workflow).mode, 'required');
+  // A template's own declarations stay strict: mode on its approval stage is an unknown field.
+  const classic = await readFile(join(PACKAGE, 'workflows', 'classic.yaml'), 'utf8');
+  const declaring = classic.replace('    - id: approval\n', '    - id: approval\n      mode: required\n');
+  assert.notEqual(declaring, classic);
+  const index = PLANNING_STAGES.indexOf('approval');
+  assert.deepEqual(failureSync(() => buildWorkflow('classic', declaring)), [`classic.yaml:${at(declaring, 'mode: required')}: planning.stages.${index}.mode: Unknown field.`]);
+  // An effective workflow read back: the mode on the approval stage alone, of the two values.
+  const value = JSON.parse(JSON.stringify((await loadWorkflow('demo', await settings())).workflow)) as Template;
+  (value.planning!.stages[PLANNING_STAGES.indexOf('queue')] as { mode?: string }).mode = 'required';
+  (value.planning!.stages[index] as { mode?: string }).mode = 'always';
+  assert.deepEqual(failureSync(() => validateEffectiveWorkflow(value)), [
+    `workflow: planning.stages.${index}.mode: Expected "advisory" or "required".`,
+    `workflow: planning.stages.${PLANNING_STAGES.indexOf('queue')}.mode: Unknown field.`,
+  ]);
+  // The factory's own workspace keeps approval advisory: required is refused at planning.approval.mode, saved or supplied.
+  const required = approvalOverlay(['mode: required']);
+  const factory = [`workflows/software-factory.yaml:${at(required, 'mode')}: planning.approval.mode: The software-factory workspace keeps plan approval advisory.`];
+  const factoryRoot = await settings(required, 'software-factory');
+  assert.deepEqual(await failure(() => loadWorkflow('software-factory', factoryRoot)), factory);
+  assert.deepEqual(await failure(async () => loadWorkflow('software-factory', await settings(), undefined, { text: required })), factory);
+  assert.deepEqual(failureSync(() => buildWorkflow('classic', classic, { workspace: 'software-factory', text: required })), factory);
+  await writeFile(join(factoryRoot, 'workspaces.json'), '{"workspaces":{"software-factory":{"read_checkout":"/nonexistent"}}}');
+  const cli = sf(['workflow', 'validate', 'software-factory'], factoryRoot);
+  assert.deepEqual([cli.status, cli.stdout, cli.stderr.trim().split('\n')], [1, '', factory]);
+  // Advisory is taken there, and required in any other workspace.
+  assert.equal(approvalMode((await loadWorkflow('software-factory', await settings(approvalOverlay(['mode: advisory']), 'software-factory'))).workflow), 'advisory');
+  assert.equal(approvalMode((await loadWorkflow('other', await settings(required, 'other'))).workflow), 'required');
 });
 
 test('the plan revision\'s policy (src/plan-revision-settings.ts): the overlay\'s rounds win and an explicit disablement keeps them; enablement inherits the entry\'s plan_revision, rounds alone too; force_majors from the entry alone; model and effort each the overlay\'s, else their setting\'s', () => {

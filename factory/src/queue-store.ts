@@ -1,5 +1,6 @@
 // The run queue's file: <state>/queue.json, its format (queueSchema) and QueueStore, which reads and
-// writes it. RunQueue (src/queue.ts) changes it and re-exports what is here. Beside it, the private
+// writes it, with the checks and edits of its entries RunQueue makes (checkRef, checkPosition, insert,
+// queuedIndex). RunQueue (src/queue.ts) changes it and re-exports what is here. Beside it, the private
 // sidecars of the factory's plan revision of the queued entries and its attempt records (RevisionFiles).
 import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, readdir, readFile, rm } from 'node:fs/promises';
@@ -7,10 +8,11 @@ import { dirname, join } from 'node:path';
 import * as z from 'zod/v4';
 import { writeFileAtomic } from './atomic.js';
 import { FactoryError } from './errors.js';
-import type { GateTokens } from './jobs.js';
-import { WORKSPACE_NAME_PATTERN } from './registry.js';
+import { type GateTokens, now } from './jobs.js';
+import { sameTicket } from './queue-by-itself.js';
+import { WORKSPACE_NAME_DESCRIPTION, WORKSPACE_NAME_PATTERN } from './registry.js';
 import type { RevisionFinding } from './task-check-codex.js';
-import { TICKET_PATTERN, type TicketRef } from './task-file.js';
+import { TICKET_DESCRIPTION, TICKET_PATTERN, type TicketRef } from './task-file.js';
 
 export const QUEUE_FILE = 'queue.json';
 export const MIN_RUNNING = 1;
@@ -110,6 +112,42 @@ export class QueueStore {
     await mkdir(dirname(this.path), { recursive: true, mode: 0o700 });
     await writeFileAtomic(this.path, Buffer.from(`${JSON.stringify(queue, null, 2)}\n`));
   }
+}
+
+// The names of a queue change: invalid_name, invalid_ticket.
+export function checkRef(workspace: string, ticket: string): void {
+  if (!WORKSPACE_NAME_PATTERN.test(workspace)) {
+    throw new FactoryError('invalid_name', `workspace name must be ${WORKSPACE_NAME_DESCRIPTION}.`);
+  }
+  if (!TICKET_PATTERN.test(ticket)) {
+    throw new FactoryError('invalid_ticket', `ticket must be ${TICKET_DESCRIPTION}.`);
+  }
+}
+
+// A 1-based position, as a 0-based index; invalid_position otherwise.
+export function checkPosition(value: number, name: string): number {
+  if (!Number.isInteger(value) || value < 1) {
+    throw new FactoryError('invalid_position', `${name} must be a whole number from 1.`);
+  }
+  return value - 1;
+}
+
+// Puts the ticket in the queue at index (0-based; beyond the end: the end) and clears its last start
+// error; returns its 1-based position.
+export function insert(queue: QueueFile, ref: TicketRef, index: number): number {
+  const position = Math.min(index, queue.entries.length);
+  queue.entries.splice(position, 0, { workspace: ref.workspace, ticket: ref.ticket, queued_at: now() });
+  queue.errors = queue.errors.filter((error) => !sameTicket(error, ref));
+  return position + 1;
+}
+
+// The 0-based index of a queued ticket; not_queued otherwise.
+export function queuedIndex(queue: QueueFile, workspace: string, ticket: string): number {
+  const index = queue.entries.findIndex((entry) => sameTicket(entry, { workspace, ticket }));
+  if (index < 0) {
+    throw new FactoryError('not_queued', `${workspace}/${ticket} is not in the queue.`);
+  }
+  return index;
 }
 
 // ------------------------------------------------------------------ the plan revision's sidecars

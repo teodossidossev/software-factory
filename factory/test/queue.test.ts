@@ -126,7 +126,7 @@ interface World {
 }
 
 // Workspace app (a checkout cloned from a bare origin) and, with web, workspace web too.
-async function world(name: string, options: { web?: boolean; recheckMs?: number } & Pick<RunQueueOptions, 'planCheck' | 'onAdded' | 'onUnchecked' | 'history' | 'resourceCheck' | 'onChange' | 'updating'> = {}): Promise<World> {
+async function world(name: string, options: { web?: boolean; recheckMs?: number } & Pick<RunQueueOptions, 'planCheck' | 'planApproval' | 'onAdded' | 'onUnchecked' | 'history' | 'resourceCheck' | 'onChange' | 'updating'> = {}): Promise<World> {
   const env = await newEnv(name);
   const repo = await newRepo(env, `${name}-repo`, true);
   if (options.web === true) {
@@ -141,6 +141,7 @@ async function world(name: string, options: { web?: boolean; recheckMs?: number 
   const make = (): RunQueue => new RunQueue(store, execution, setup, jobs, {
     resolve, ...(options.recheckMs !== undefined ? { recheckMs: options.recheckMs } : {}),
     ...(options.planCheck !== undefined ? { planCheck: options.planCheck } : {}), ...(options.onAdded !== undefined ? { onAdded: options.onAdded } : {}),
+    ...(options.planApproval !== undefined ? { planApproval: options.planApproval } : {}),
     ...(options.onUnchecked !== undefined ? { onUnchecked: options.onUnchecked } : {}),
     ...(options.history !== undefined ? { history: options.history } : {}),
     ...(options.resourceCheck !== undefined ? { resourceCheck: options.resourceCheck } : {}),
@@ -298,6 +299,157 @@ test('SF-086: a queued ticket starts only when its plan is ready or it is forced
   // A plan check that throws counts as not checked.
   const broken = new RunQueue(w.store, w.execution, w.setup, w.jobs, { resolve: (name) => resolveWorkspace(name, w.env.config), planCheck: async () => { throw new FactoryError('workspace_not_found', 'gone'); } });
   assert.deepEqual((await reasons(broken)).map((row) => row[1]), ['plan not checked', 'plan not checked']);
+});
+
+// A plan approval check over the tickets approved (by "<workspace>/<ticket>"): plan_approval_required for any
+// other, except those given another failure.
+function approvals(approved: Set<string>, failures: Map<string, unknown> = new Map()): (workspace: string, ticket: string) => Promise<void> {
+  return async (workspace, ticket) => {
+    const key = `${workspace}/${ticket}`;
+    if (failures.has(key)) {
+      throw failures.get(key);
+    }
+    if (!approved.has(key)) {
+      throw new FactoryError('plan_approval_required', `app requires plan approval: ${ticket} is not approved.`);
+    }
+  };
+}
+
+test('plan approval in the queue: the approval holds before the plan check, a ready, a not needed, a revision-forced and a forced entry alike, and in a queue without a plan check; other failures are plan unavailable; onUnchecked still asks; an approval lets it start', TIMEOUT, async () => {
+  const plans = new Map<string, PlanCheck>([
+    ['app/A-1', { state: 'ready', blockers: 0, majors: 0 }],
+    ['app/A-2', { state: 'not_needed', blockers: 0, majors: 0 }],
+    ['app/A-3', { state: 'not_ready', blockers: 0, majors: 2, revision: { state: 'forced', rounds: 2, majors: 2 } }],
+    ['app/A-4', { state: 'not_ready', blockers: 1, majors: 0 }],
+    ['app/A-6', { state: 'ready', blockers: 0, majors: 0 }],
+    ['app/A-7', { state: 'ready', blockers: 0, majors: 0 }],
+  ]);
+  const approved = new Set<string>();
+  const failures = new Map<string, unknown>([['app/A-6', new FactoryError('task_not_found', 'gone')], ['app/A-7', new Error('a bug')]]);
+  const asked: string[] = [];
+  const w = await world('queue-approval', {
+    planCheck: async (workspace, ticket) => plans.get(`${workspace}/${ticket}`) ?? { state: 'none', blockers: 0, majors: 0 },
+    planApproval: approvals(approved, failures),
+    onUnchecked: (workspace, ticket) => asked.push(`${workspace}/${ticket}`),
+  });
+  const tickets = ['A-1', 'A-2', 'A-3', 'A-4', 'A-5', 'A-6', 'A-7'];
+  for (const ticket of tickets) {
+    await plan(w, ticket);
+  }
+  await w.queue.limit(10);
+  await w.queue.hold();
+  // Admission stays open: every ticket joins without an approval.
+  for (const ticket of tickets) {
+    await w.queue.add('app', ticket);
+  }
+  // Start anyway refused without the approval: queue.json's bytes unchanged.
+  const before = await readFile(w.store.path);
+  await assert.rejects(w.queue.force('app', 'A-4'), { code: 'plan_approval_required', message: 'app requires plan approval: A-4 is not approved.' });
+  assert.deepEqual(await readFile(w.store.path), before);
+  await assert.rejects(w.queue.force('app', 'A-9'), { code: 'not_queued' });
+  const rows = async (queue: RunQueue): Promise<Array<[string, string | null, boolean]>> => (await queue.view()).entries.map((row) => [row.ticket, row.plan_reason, row.force]);
+  const HELD = 'plan approval required';
+  assert.deepEqual(await rows(w.queue), [
+    ['A-1', HELD, false], ['A-2', HELD, false], ['A-3', HELD, false], ['A-4', HELD, false], ['A-5', HELD, false], ['A-6', 'plan unavailable', false], ['A-7', 'plan unavailable', false],
+  ]);
+  assert.equal((await w.queue.view()).next, null);
+  await w.queue.release();
+  await settle(w.queue);
+  assert.deepEqual(w.execution.starts, []);
+  // The check of an unchecked plan is asked for all the same (the plan check alone decides it).
+  assert.ok(asked.length > 0 && asked.every((key) => key === 'app/A-5'), asked.join(','));
+  // Approved, A-4 can be forced; it starts, as the approved ready, not needed and revision-forced ones.
+  await w.queue.hold();
+  for (const ticket of ['A-1', 'A-2', 'A-3', 'A-4']) {
+    approved.add(`app/${ticket}`);
+  }
+  assert.deepEqual(await w.queue.force('app', 'A-4'), { force: true });
+  assert.deepEqual(await rows(w.queue), [
+    ['A-1', null, false], ['A-2', null, false], ['A-3', 'forced after 2 revisions: 2 majors', false], ['A-4', null, true], ['A-5', HELD, false], ['A-6', 'plan unavailable', false], ['A-7', 'plan unavailable', false],
+  ]);
+  await w.queue.release();
+  await settle(w.queue);
+  assert.deepEqual(w.execution.starts, ['app/A-1', 'app/A-2', 'app/A-3', 'app/A-4']);
+  assert.deepEqual(await queued(w), ['app/A-5', 'app/A-6', 'app/A-7']);
+});
+
+test('plan approval in the queue: a queue without a plan check holds an unapproved entry; without the callback nothing waits for an approval; a forced entry whose approval goes stale is held again, still forced', TIMEOUT, async () => {
+  const approved = new Set<string>(['app/C-2']);
+  const w = await world('queue-approval-checkerless', { planApproval: approvals(approved) });
+  for (const ticket of ['C-1', 'C-2']) {
+    await plan(w, ticket);
+  }
+  await w.queue.hold();
+  await w.queue.add('app', 'C-1');
+  await w.queue.add('app', 'C-2');
+  assert.deepEqual((await w.queue.view()).entries.map((row) => [row.ticket, row.plan_reason]), [['C-1', 'plan approval required'], ['C-2', null]]);
+  assert.deepEqual((await w.queue.view()).next, { workspace: 'app', ticket: 'C-2' });
+  // Forced while approved; its Task edited (approval stale): held again, still forced.
+  approved.add('app/C-1');
+  await w.queue.force('app', 'C-1');
+  approved.delete('app/C-1');
+  assert.deepEqual((await w.queue.view()).entries.map((row) => [row.ticket, row.plan_reason, row.force]), [['C-1', 'plan approval required', true], ['C-2', null, false]]);
+  await w.queue.release();
+  await settle(w.queue);
+  assert.deepEqual(w.execution.starts, ['app/C-2']);
+  assert.deepEqual(await queued(w), ['app/C-1']);
+  // The same queue.json read without the callback: nothing waits for an approval.
+  const plain = new RunQueue(w.store, w.execution, w.setup, w.jobs, { resolve: (name) => resolveWorkspace(name, w.env.config) });
+  assert.deepEqual((await plain.view()).entries.map((row) => [row.ticket, row.plan_reason, row.force]), [['C-1', null, true]]);
+  await settle(plain);
+  assert.deepEqual(w.execution.starts, ['app/C-2', 'app/C-1']);
+});
+
+test('plan approval in the queue: a start refused for its approval after the entry left queue.json puts it back as it was (its fields, its place, last_start present or absent), with no error, tried once in the pass, which goes on to the next entry', TIMEOUT, async () => {
+  const plans = new Map<string, PlanCheck>([['app/D-2', { state: 'not_ready', blockers: 1, majors: 0 }]]);
+  const w = await world('queue-approval-dequeued', {
+    planCheck: async (workspace, ticket) => plans.get(`${workspace}/${ticket}`) ?? { state: 'ready', blockers: 0, majors: 0 },
+    // The look finds every Task approved; the Start reads the file again and refuses D-1's (an edit in between).
+    planApproval: async () => undefined,
+  });
+  for (const ticket of ['D-1', 'D-2', 'D-3']) {
+    await plan(w, ticket);
+  }
+  w.execution.refuse.set('app/D-1', new FactoryError('plan_approval_required', 'app requires plan approval: D-1 is not approved.'));
+  await w.queue.limit(10);
+  await w.queue.hold();
+  await w.queue.add('app', 'D-1');
+  await w.queue.force('app', 'D-1');
+  // An earlier next try that is due, kept as it was.
+  const file = await w.store.read();
+  await w.store.write({ ...file, entries: file.entries.map((entry) => ({ ...entry, retry_at: new Date(Date.now() - 60_000).toISOString(), retries: 2 })) });
+  // The hold lifted in queue.json alone, so each settle below is one pass.
+  const unhold = async (): Promise<void> => w.store.write({ ...(await w.store.read()), held: false, hold_reason: null });
+  // last_start absent: D-1 alone, refused; queue.json back to its bytes.
+  await unhold();
+  const absent = await readFile(w.store.path);
+  assert.equal(Object.hasOwn(JSON.parse(absent.toString('utf8')) as object, 'last_start'), false);
+  await settle(w.queue);
+  assert.deepEqual(w.execution.starts, ['app/D-1']);
+  assert.deepEqual(await readFile(w.store.path), absent);
+  // last_start present: D-1 refused once in the pass, D-2 held by its plan check, D-3 starts.
+  await w.queue.hold();
+  await w.queue.add('app', 'D-2');
+  await w.queue.add('app', 'D-3');
+  const stamped = await w.store.read();
+  const lastStart = '2026-12-01T08:00:00.000Z';
+  await w.store.write({ ...stamped, last_start: lastStart });
+  // D-3 waits for a ticket not merged yet: the pass stops after D-1 and D-2; last_start as it was.
+  await plan(w, 'D-3', { landsAfter: 'D-0' });
+  await plan(w, 'D-0');
+  await unhold();
+  const entries = (await w.store.read()).entries;
+  await settle(w.queue);
+  assert.deepEqual(w.execution.starts, ['app/D-1', 'app/D-1']);
+  const kept = await w.store.read();
+  assert.deepEqual([kept.entries, kept.last_start, kept.errors], [entries, lastStart, []]);
+  // D-3 free: the pass tries D-1 once, passes D-2 and starts D-3.
+  await plan(w, 'D-3');
+  await settle(w.queue);
+  assert.deepEqual(w.execution.starts, ['app/D-1', 'app/D-1', 'app/D-1', 'app/D-3']);
+  const after = await w.store.read();
+  assert.deepEqual([after.entries, after.errors], [entries.slice(0, 2), []]);
+  assert.notEqual(after.last_start, lastStart);
 });
 
 test('SF-086: the plan is asked again just before the start: a Task file written while the pass looked at the dependencies holds the entry', TIMEOUT, async () => {

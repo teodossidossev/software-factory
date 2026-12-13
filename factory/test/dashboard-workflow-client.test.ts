@@ -321,7 +321,7 @@ test('workflow client (SF-416): the classic workflow on one rail: the title, the
   assert.deepEqual([dot('implement'), dot('review_stop'), dot('simplify'), dot('request')], ['wp-dot wp-fill wp-a-impl', 'wp-dot wp-ring wp-a-you', 'wp-dot wp-optional wp-a-claude', 'wp-dot wp-ring wp-a-you']);
   // One short settings line at most: Implement's model, the plan check's Claude model, the queue's wait.
   const line = (id: string) => own(rowOf(page, id), 'wp-facts')[0]?.textContent ?? null;
-  assert.deepEqual([line('implement'), line('task_check'), line('queue'), line('fix'), line('plan_revision')], ['Model Opus 5.5', 'Claude Claude Code default', 'Waits for dependencies, plan, slot, machine', null, null]);
+  assert.deepEqual([line('implement'), line('task_check'), line('queue'), line('fix'), line('plan_revision')], ['Model Opus 5.5', 'Claude Claude Code default', 'Waits for dependencies, plan, approval where required, slot, machine', null, null]);
   // No setting named on the canvas; no IDs shown.
   assert.doesNotMatch(shownText(rail), /SF_|plan_revision\.|workspaces\.json/);
   assert.deepEqual(rail.querySelectorAll('.wp-id').filter((node) => !node.hidden), []);
@@ -807,8 +807,9 @@ test('workflow client: the Planning band keeps stage order, names, IDs, actors, 
   assert.doesNotMatch(shownText(band), /SF_|plan_revision\.|auto_queue|auto_planner|issue_import|factory\/src|CheckStore/);
   stepButton(page, 'plan:plan_revision').click();
   assert.equal(settingRows(page).Rounds, '2 (workspaces.json: plan_revision.rounds)');
+  // The approval's only setting is its mode with its source; it records the approval in the History.
   stepButton(page, 'plan:approval').click();
-  assert.match(inspector(page).textContent, /It has no settings of its own/);
+  assert.equal(settingRows(page)['Approval mode'], 'advisory (inherited from the default)');
   assert.match(inspector(page).textContent, /recorded in the ticket's History/);
   assert.match(selection.planning!.stages.find((stage) => stage.id === 'approval')!.records[0]!.writers.join(), /approvePlan/);
 });
@@ -915,6 +916,54 @@ test('workflow client: the plan revision\'s loop and detail follow the workspace
     for (const { canvas } of [inherited, overlay, off]) {
       for (const name of ['SF_', 'plan_revision.', 'workspaces.json', 'Workspace overlay']) {
         assert.ok(!canvas.includes(name), name);
+      }
+    }
+  } finally {
+    await rm(config, { recursive: true, force: true });
+  }
+});
+
+test('workflow client: the plan approval\'s details show its mode and where it comes from: advisory by default without an overlay or a mode, the overlay\'s mode otherwise; no other stage shows it and the canvas names no source', async () => {
+  const config = await mkdtemp(join(tmpdir(), 'sf-workflow-approval-'));
+  try {
+    await saveRegistry({ workspaces: { app: { read_checkout: '/srv/app' } } }, config);
+    await mkdir(join(config, 'workflows'));
+    const settings = loadConfig({ HOME: config, SF_STATE_DIR: join(config, 'state') });
+    // The approval stage's details rows (name: value), the projection's approval_mode, the other stages'
+    // Approval mode rows, and the canvas.
+    const shown = async (text: string | null): Promise<{ rows: Record<string, string>; mode: unknown; others: string[]; canvas: string }> => {
+      if (text === null) {
+        await rm(join(config, 'workflows', 'app.yaml'), { force: true });
+      } else {
+        await writeFile(join(config, 'workflows', 'app.yaml'), text);
+      }
+      const data = await readWorkflowView('app', config, false, settings);
+      assert.ok(data?.selection?.state === 'ok');
+      const stages = data.selection.planning!.stages;
+      const page = await openWorkflow(data.selection);
+      const canvas = shownText(root(page).querySelector('.wp-band')!);
+      // Every other stage the rail offers to select.
+      const others = stages.filter((stage) => stage.id !== 'approval' && railKeys(page).includes(`plan:${stage.id}`)).filter((stage) => {
+        stepButton(page, `plan:${stage.id}`).click();
+        return Object.hasOwn(settingRows(page), 'Approval mode');
+      }).map((stage) => stage.id);
+      stepButton(page, 'plan:approval').click();
+      return { rows: settingRows(page), mode: stages.find((stage) => stage.id === 'approval')!.approval_mode, others, canvas };
+    };
+    const overlay = (body: string): string => `schema_version: 1\nextends: classic\nplanning:\n${body}`;
+    const cases: Array<[string | null, string, unknown]> = [
+      [null, 'advisory (inherited from the default)', { value: 'advisory', from: 'default', setting: null }],
+      [overlay('  approval: {}\n'), 'advisory (inherited from the default)', { value: 'advisory', from: 'default', setting: null }],
+      [overlay('  approval: {mode: advisory}\n'), 'advisory (Workspace overlay)', { value: 'advisory', from: 'overlay', setting: null }],
+      [overlay('  approval: {mode: required}\n'), 'required (Workspace overlay)', { value: 'required', from: 'overlay', setting: null }],
+    ];
+    for (const [text, label, mode] of cases) {
+      const view = await shown(text);
+      assert.equal(view.rows['Approval mode'], label, String(text));
+      assert.deepEqual(view.mode, mode, String(text));
+      assert.deepEqual(view.others, [], String(text));
+      for (const name of ['Workspace overlay', 'planning.approval', 'Approval mode', 'inherited from the default']) {
+        assert.ok(!view.canvas.includes(name), `${name}: ${String(text)}`);
       }
     }
   } finally {

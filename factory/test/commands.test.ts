@@ -18,11 +18,11 @@ import { JobStore, now } from '../src/jobs.js';
 import { startTime } from '../src/pid-lock.js';
 import { CheckStore } from '../src/task-check.js';
 import { proposalId } from '../src/task-check-output.js';
-import { taskSha256 } from '../src/task-file.js';
+import { taskSha256, writeTask } from '../src/task-file.js';
 import { TicketHistory } from '../src/ticket-history.js';
 import { markerPath, writeMarker } from '../src/update.js';
 import { act, openStream } from './support/dashboard-client.js';
-import { call, newEnv, newRepo, putTask, runCli, script, serve, stop, waitFor } from './support/harness.js';
+import { call, newEnv, newRepo, putTask, refused, runCli, script, serve, stop, waitFor } from './support/harness.js';
 
 const E2E = { timeout: 120_000 };
 
@@ -460,6 +460,88 @@ test('sf plan approve --proposal and the page\'s Approve plan and N points at on
     const text = await readFile(path, 'utf8');
     await race(text, 0);
     await race(text.replace('Change the README.', 'Change the README twice.'), 300);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('plan approval required (sf serve): check: skip still waits for it; Force is refused without it and skips only the check; an edit after Force is held again in sf queue list and the local sf health; the CLI\'s and the page\'s approvals wake the queue; the approval of the saved points: lets Start claim', { timeout: 240_000 }, async () => {
+  const env = await newEnv('commands-approval');
+  const repo = await newRepo(env, 'commands-approval-repo', false);
+  await mkdir(join(env.config, 'workflows'), { recursive: true });
+  await writeFile(join(env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\nplanning:\n  approval: {mode: required}\n');
+  // On the workflow engine, the check proposes points (SF-379).
+  await mkdir(join(env.state, 'workspace-engines'), { recursive: true });
+  await writeFile(join(env.state, 'workspace-engines', 'app.json'), WORKFLOW_ENGINE);
+  const workspace = { name: 'app', readCheckout: repo, workCheckout: repo };
+  const jobs = new JobStore(env.state);
+  const front = (ticket: string, line: string): string => `---\nticket: ${ticket}\ntitle: Task ${ticket}\nbase: main\n${line}\n---\n\n# ${ticket}: Task ${ticket}\n\nChange the README.\n`;
+  await writeTask(workspace, 'T-4', front('T-4', 'check: required'), jobs);
+  await writeTask(workspace, 'T-2', front('T-2', 'check: skip'), jobs);
+  await putTask(env, repo, 'T-1', 'Point me');
+  const path = (ticket: string): string => join(repo, '.software-factory', `${ticket}.md`);
+  await script(env, [{ write: { 'a.txt': 'a\n' } }, { write: { 'b.txt': 'b\n' } }, { write: { 'c.txt': 'c\n' } }]);
+  const served = await serve(env);
+  const ok = async (args: string[]): Promise<string> => {
+    const result = await runCli(env, args);
+    assert.equal(result.code, 0, `${args.join(' ')}: ${result.stderr}`);
+    return result.stdout;
+  };
+  // The queue's own claim of the ticket, which no other event asks for: within 20 s.
+  const claimed = async (ticket: string): Promise<void> => {
+    const deadline = Date.now() + 20_000;
+    while ((await jobs.read('app', ticket)) === undefined) {
+      assert.ok(Date.now() < deadline, `${ticket} was not claimed`);
+      await new Promise((done) => setTimeout(done, 100));
+    }
+  };
+  const required = (ticket: string, text: string): RegExp => new RegExp(`app requires plan approval: the saved revision of \\.software-factory/${ticket}\\.md is not approved\\. Review it, then run: sf plan approve app ${ticket} --sha256 ${taskSha256(text)}`);
+  try {
+    await ok(['queue', 'hold']);
+    await ok(['queue', 'add', 'app', 'T-4']);
+    await ok(['queue', 'add', 'app', 'T-2']);
+    // check: skip needs no plan check; the approval still holds it, and a Start by hand is refused.
+    const listed = await ok(['queue', 'list']);
+    assert.match(listed, /^ {2}1\. app\/T-4 {2}plan approval required$/m);
+    assert.match(listed, /^ {2}2\. app\/T-2 {2}plan approval required$/m);
+    const start = await refused(served, 'start', { workspace: 'app', ticket: 'T-2' });
+    assert.equal(start.code, 'plan_approval_required');
+    assert.match(start.message, required('T-2', await readFile(path('T-2'), 'utf8')));
+    // Force without the approval: refused, nothing stored. Approved, T-4 waits for its check; Force skips only that.
+    const force = await runCli(env, ['queue', 'force', 'app', 'T-4']);
+    assert.equal(force.code, 1);
+    assert.match(force.stderr, required('T-4', await readFile(path('T-4'), 'utf8')));
+    await ok(['plan', 'approve', 'app', 'T-4']);
+    assert.match(await ok(['queue', 'list']), /^ {2}1\. app\/T-4 {2}plan not checked$/m);
+    await ok(['queue', 'force', 'app', 'T-4']);
+    // An edit after Force: held again for its approval, still forced; the local sf health names it.
+    await writeFile(path('T-4'), (await readFile(path('T-4'), 'utf8')).replace('Change the README.', 'Change the README twice.'));
+    assert.match(await ok(['queue', 'list']), /^ {2}1\. app\/T-4 {2}forced \(Start anyway\) {2}plan approval required$/m);
+    await ok(['queue', 'release']);
+    const health = JSON.parse((await runCli(env, ['health', '--json'])).stdout) as Array<{ id: string; detail: string }>;
+    assert.equal(health.find((check) => check.id === 'queue')?.detail, '2 queued; the head app/T-4: plan approval required');
+    assert.deepEqual(await jobs.list(), []);
+    // The CLI's approval of the edited revision wakes the queue: T-4 starts, forced past its check.
+    await ok(['plan', 'approve', 'app', 'T-4']);
+    await claimed('T-4');
+    await waitFor(served, 'T-4', 'awaiting_review', 1);
+    // The page's approval wakes it too: T-2 starts.
+    const page = await act(new URL(served.dashboard!), 'api/tickets/app/T-2/plan-approve', { sha256: taskSha256(await readFile(path('T-2'), 'utf8')) });
+    assert.equal(page.status, 200, page.body);
+    await claimed('T-2');
+    await waitFor(served, 'T-2', 'awaiting_review', 1);
+    assert.match(await ok(['queue', 'list']), /queue: empty/);
+    // The approval that writes the proposed points: approves the revision written, which Start claims.
+    const text = await readFile(path('T-1'), 'utf8');
+    assert.equal((await refused(served, 'start', { workspace: 'app', ticket: 'T-1' })).code, 'plan_approval_required');
+    const id = await proposedCheck(env, text, 5);
+    await ok(['plan', 'approve', 'app', 'T-1', '--sha256', taskSha256(text), '--proposal', id]);
+    const written = await readFile(path('T-1'), 'utf8');
+    assert.equal(written, text.replace('\n---\n', '\npoints: 5\n---\n'));
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'awaiting_review', 1);
+    const job = (await jobs.read('app', 'T-1'))!;
+    assert.deepEqual([job.points, job.task_sha256], [5, taskSha256(written)]);
   } finally {
     await stop(served);
   }

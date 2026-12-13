@@ -19,8 +19,10 @@
 // to null); each insert_after entry puts a step after a step of a sequential group, a template
 // step or an earlier insert, inserts after the same anchor in declaration order, each followed at
 // once by the inserts anchored on it; planning.task_check sets the plan check's policy on the
-// template's task_check planning stage, field by field (a provider's model and effort each), and
-// planning.plan_revision the plan revision's patch on its plan_revision stage, field by field.
+// template's task_check planning stage, field by field (a provider's model and effort each),
+// planning.plan_revision the plan revision's patch on its plan_revision stage, field by field, and
+// planning.approval the plan approval's mode on its approval stage (required is refused for the
+// factory's own workspace, FACTORY_WORKSPACE, whose approval stays advisory).
 //
 // A Task's overrides (src/task-workflow.ts) patch the result as a third layer: each sets one field
 // of a step of the effective flow, an inserted one too, and is cited by its one-based entry. Every
@@ -38,9 +40,10 @@ import type { TaskOverride, TaskWorkflow } from './task-workflow.js';
 import { checkDecisionBindings } from './workflow-decision-policy.js';
 import { checkWorkflow, type Path, type Problem } from './workflow-graph.js';
 import {
-  effectiveWorkflowSchema, type Group, isGroup, type Node, overlaySchema, PATCH_FIELDS, PLAN_REVISION_POLICY_FIELDS, PLAN_REVISION_STAGE, type Step, TASK_CHECK_STAGE, type Template, TEMPLATE_ONLY_FIELDS,
-  templateSchema,
+  APPROVAL_POLICY_FIELDS, APPROVAL_STAGE, approvalMode, effectiveWorkflowSchema, type Group, isGroup, type Node, overlaySchema, PATCH_FIELDS, PLAN_REVISION_POLICY_FIELDS,
+  PLAN_REVISION_STAGE, type Step, TASK_CHECK_STAGE, type Template, TEMPLATE_ONLY_FIELDS, templateSchema,
 } from './workflow-schema.js';
+import { FACTORY_WORKSPACE } from './workspace-engine.js';
 
 const CLASSIC = 'classic';
 // The repository's templates, beside the compiled sources' package.
@@ -436,19 +439,19 @@ function merge(root: Template, overlay: Source, provenance: WeakMap<object, Prov
       }
     }
   }
-  // The plan revision's patch onto the template's plan_revision stage, by stage ID, field by field,
-  // each cited at its overlay field; no such stage is refused at planning.plan_revision.
-  const revision = value.planning?.plan_revision;
-  if (revision !== undefined) {
-    const stage = root.planning?.stages.find((item) => item.id === PLAN_REVISION_STAGE);
-    if (stage === undefined) {
-      problems.push(diagnostic({ source: overlay, path: ['planning', PLAN_REVISION_STAGE] }, 'The template has no plan_revision planning stage.'));
-    } else {
-      for (const field of PLAN_REVISION_POLICY_FIELDS) {
-        if (revision[field] !== undefined) {
-          record(stage, field, revision[field], ['planning', PLAN_REVISION_STAGE, field]);
-        }
-      }
+  // The plan revision's patch onto the template's plan_revision stage and the plan approval's mode onto
+  // its approval stage, by stage ID, field by field, each cited at its overlay field; no such stage is
+  // refused at planning.plan_revision or planning.approval.
+  const stagePatches: Array<[string, Record<string, unknown> | undefined, readonly string[]]> = [
+    [PLAN_REVISION_STAGE, value.planning?.plan_revision, PLAN_REVISION_POLICY_FIELDS], [APPROVAL_STAGE, value.planning?.approval, APPROVAL_POLICY_FIELDS],
+  ];
+  for (const [id, patch, fields] of stagePatches) {
+    const stage = patch === undefined ? undefined : root.planning?.stages.find((item) => item.id === id);
+    if (patch !== undefined && stage === undefined) {
+      problems.push(diagnostic({ source: overlay, path: ['planning', id] }, `The template has no ${id} planning stage.`));
+    }
+    for (const field of stage === undefined ? [] : fields.filter((name) => patch![name] !== undefined)) {
+      record(stage!, field, patch![field], ['planning', id, field]);
     }
   }
   // The template's steps by ID, and those of sequential groups with their group's children.
@@ -654,7 +657,7 @@ function compose(sources: Sources, layer: Layer, hook?: LayerHook): Template {
 // The effective workflow from the template's text (its file <templateId>.yaml), an overlay's source
 // and the Task's overrides: the template checked whole first, then the overlay's shape, each layer
 // checked in turn.
-function build(templateId: string, templateText: string, overlay: Source | undefined, task: TaskWorkflow | undefined): LoadedWorkflow {
+function build(templateId: string, templateText: string, overlay: Source | undefined, task: TaskWorkflow | undefined, workspace: string | undefined): LoadedWorkflow {
   const template = parseSource(`${templateId}.yaml`, templateText);
   if (checkInput(template, templateSchema).id !== templateId) {
     throw new WorkflowError([diagnostic({ source: template, path: ['id'] }, 'The template\'s id must match its file name.')]);
@@ -664,6 +667,10 @@ function build(templateId: string, templateText: string, overlay: Source | undef
   let workflow = compose(sources, 'template');
   if (overlay !== undefined && checkInput(overlay, overlaySchema, templateOnly).extends !== templateId) {
     throw new WorkflowError([diagnostic({ source: overlay, path: ['extends'] }, 'Unknown template.')]);
+  }
+  // The factory's own workspace keeps the plan approval advisory: required is refused, saved or supplied.
+  if (overlay !== undefined && workspace === FACTORY_WORKSPACE && overlaySchema.parse(overlay.value).planning?.approval?.mode === 'required') {
+    throw new WorkflowError([diagnostic({ source: overlay, path: ['planning', APPROVAL_STAGE, 'mode'] }, FACTORY_APPROVAL_ADVISORY)]);
   }
   const layers: { layer: Layer; label: string }[] = [
     { layer: 'template', label: template.label },
@@ -682,8 +689,11 @@ function build(templateId: string, templateText: string, overlay: Source | undef
 // The effective workflow from texts: a template (its file <templateId>.yaml), an optional
 // workspace overlay and the Task's overrides; a WorkflowError carries the diagnostics.
 export function buildWorkflow(templateId: string, templateText: string, overlay?: { workspace: string; text: string }, task?: TaskWorkflow): LoadedWorkflow {
-  return build(templateId, templateText, overlay === undefined ? undefined : parseSource(`workflows/${overlay.workspace}.yaml`, overlay.text), task);
+  return build(templateId, templateText, overlay === undefined ? undefined : parseSource(`workflows/${overlay.workspace}.yaml`, overlay.text), task, overlay?.workspace);
 }
+
+// The refusal of required plan approval in the factory's own workspace.
+export const FACTORY_APPROVAL_ADVISORY = `The ${FACTORY_WORKSPACE} workspace keeps plan approval advisory.`;
 
 // The workspace's overlay file in the settings folder: <configRoot>/workflows/<workspace>.yaml.
 export function workflowOverlayPath(configRoot: string, workspace: string): string {
@@ -751,7 +761,7 @@ export async function loadWorkflow(workspace: string, configRoot: string = confi
       ? diagnostic({ source: overlay, path: ['extends'] }, 'Unknown template.')
       : selected !== undefined ? { file: task!.label, path: 'workflow', message: 'Unknown template.' } : { file: `${CLASSIC}.yaml`, path: '(root)', message: 'The classic template is missing.' }]);
   }
-  const loaded = build(templateId, templateText, overlay, task);
+  const loaded = build(templateId, templateText, overlay, task, workspace);
   if (caps !== undefined) {
     await checkRevisionCap(overlay, workspace, configRoot, caps);
   }
@@ -759,9 +769,13 @@ export async function loadWorkflow(workspace: string, configRoot: string = confi
 }
 
 // The workflow as YAML: two-space indents, no line wrapping, mapping keys sorted, except that
-// planning, the stages before the job, comes right before flow.
+// planning, the stages before the job, comes right before flow. The approval stage states its
+// effective mode (approvalMode), the default included.
 export function workflowYaml(workflow: Template): string {
-  const doc = new Document(workflow, { sortMapEntries: true });
+  const planning = workflow.planning === undefined ? undefined : {
+    ...workflow.planning, stages: workflow.planning.stages.map((stage) => (stage.id === APPROVAL_STAGE ? { ...stage, mode: approvalMode(workflow) } : stage)),
+  };
+  const doc = new Document(planning === undefined ? workflow : { ...workflow, planning }, { sortMapEntries: true });
   const root = doc.contents;
   if (isMap(root)) {
     const keyOf = (pair: (typeof root.items)[number]): unknown => (isScalar(pair.key) ? pair.key.value : pair.key);

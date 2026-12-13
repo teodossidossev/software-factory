@@ -19,6 +19,7 @@ import { checkTransition, claudeReviews, type Handover, type Job, type JobState,
 import { resolveTarget } from '../mr.js';
 import { copyKept, type Kept, logKeptStays, saveKept } from './kept-files.js';
 import { removeSandboxPlaceholders } from '../placeholders.js';
+import { checkPlanApproval } from '../plan-approval.js';
 import { factoryPrompt } from '../prompts.js';
 import { freezeApprovedAcceptance } from '../ready-to-test.js';
 import { TicketHistory } from '../ticket-history.js';
@@ -52,6 +53,10 @@ interface Claimed {
   worktree: string;
   // The images the Task file refers to, read when the start was accepted.
   images: ResolvedImage[];
+  // Where the workspace requires plan approval: the approved Task text the claim read, which the first
+  // turn's copies (the worktree's Task file, task.md, review-task.md) and job.task_sha256 use, whatever
+  // the checkout holds by then. Undefined in advisory mode: the checkout's file is copied.
+  approved?: string;
 }
 
 // The ticket a job builds on (src/builds-on.ts) and the prepared commit of its job the job starts from; commit null when
@@ -249,7 +254,8 @@ export class StartPart {
 
   // Creates the job record and its worktree, then runs the first iteration. The validation and the record are under the lock (the archive and the claim also under the engines'
   // file lock, which selects the claim's engine: withClaimEngine), the fetch and the worktree under the workspace's Git lock only; a ticket the automatic landing owns is
-  // refused (job_exists). queued: the run queue's own start, refused with job_limit unless fewer than max_running jobs run. canary: sf start --workflow-canary, a workflow claim on a classic workspace.
+  // refused (job_exists), and so is a Task text without the approval its workspace requires (plan_approval_required, before the archive and the claim; Resume claims nothing and needs none).
+  // queued: the run queue's own start, refused with job_limit unless fewer than max_running jobs run. canary: sf start --workflow-canary, a workflow claim on a classic workspace.
   async start(workspaceName: string, ticket: string, { queued = false, canary = false }: { queued?: boolean; canary?: boolean } = {}): Promise<{ branch: string; state: JobState; check_after_minutes: number; worktree: string }> {
     const claimed = await this.#locks.locked(async () => {
       if (!TICKET_PATTERN.test(ticket)) {
@@ -264,12 +270,14 @@ export class StartPart {
         throw new FactoryError('job_exists', `The job for ${workspace.name}/${ticket} is ${existing.state}.`);
       }
       await checkLandingFence(this.#settings.config.stateDir, workspace.name, ticket, undefined, 'job_exists'); // owned by the automatic landing: before the archive and the claim
+      // The approval the workspace requires, of the text read (plan_approval_required): before the archive and the claim.
+      const approved = await this.#approval(workspace, ticket, plan);
       if (queued) {
         await this.#checkSlot(workspace.name, ticket);
       }
       return withClaimEngine({ root: this.#settings.config.stateDir, workspace: workspace.name, canary, content: plan.content }, async (engine) => {
         await (existing === undefined ? undefined : archiveWithFindings(this.#store, existing));
-        return this.#claim(workspace, ticket, plan, images, queued ? 'rule' : { command: 'start', actor: 'unknown' }, engine);
+        return { ...(await this.#claim(workspace, ticket, plan, images, queued ? 'rule' : { command: 'start', actor: 'unknown' }, engine)), ...approved };
       });
     });
     return this.#launch(claimed, { queued });
@@ -301,6 +309,13 @@ export class StartPart {
       base: fields.get('base')!, continues: taskContinues(fields), buildsOn: { ticket: buildsOn, commit }, branch: branchName(ticket, fields.get('title')!), content, review: taskReview(fields),
       fixSession: taskFixSession(fields), important: taskImportant(fields), points, snapshot,
     };
+  }
+
+  // The plan approval a new claim needs (src/plan-approval.ts checkPlanApproval) of the text the plan read: plan_approval_required
+  // without it where the workspace requires it. Only under the lock. In required mode, the approved text to carry into the claim.
+  async #approval(workspace: Workspace, ticket: string, plan: Plan): Promise<{ approved?: string }> {
+    const mode = await checkPlanApproval(workspace, ticket, configDir(), new TicketHistory(this.#settings.config.stateDir), plan.content);
+    return mode === 'required' ? { approved: plan.content } : {};
   }
 
   // The run queue's limit: the running jobs of every workspace (RUNNING_STATES), the ticket's own aside, are fewer than
@@ -428,7 +443,8 @@ export class StartPart {
       copied = kept === undefined ? undefined : await copyKept(kept, worktree, `${workspace.name}/${ticket}`);
       job = await this.storeImages(job, claimed.images);
       // from: starting (checked when the job was read above)
-      job = await this.#store.transition(await this.syncTask(workspace, job), 'working', 'launch');
+      // The approved text where the workspace requires approval, after the kept files: an edit since the claim reaches no first copy.
+      job = await this.#store.transition(await this.syncTask(workspace, job, claimed.approved), 'working', 'launch');
       // The first turn runs in the job's runner, with the images' blocks.
       const prompt = factoryPrompt(firstPrompt(ticket, copied?.copied ?? [], rules, (await jobSkills(this.#settings.config.stateDir, this.#store.jobs.eventsPath(workspace.name, ticket))).roles.implementer, findings), ticket, job.iteration + 1, this.#peers.turns.imagesLine(job), job.base_commit, workspace.testCommand !== undefined);
       const images = this.#peers.reviews.imageRefs(job, (await this.#store.jobs.readTaskCopy(workspace.name, ticket)) ?? '');
@@ -507,9 +523,10 @@ export class StartPart {
 
   // The Task file of the checkout, copied into the worktree before every Implementer turn. The
   // version copied is the one the Implementer was last given: kept as task.md in the job
-  // directory, and recorded as the job's version (recordTask). Returns the job.
-  async syncTask(workspace: Workspace, job: Job): Promise<Job> {
-    const content = await this.copyTask(workspace, job);
+  // directory, and recorded as the job's version (recordTask). text: the Task text to copy instead of
+  // the checkout's file (the launch's approved text). Returns the job.
+  async syncTask(workspace: Workspace, job: Job, text?: string): Promise<Job> {
+    const content = await this.copyTask(workspace, job, text);
     if (content === undefined) {
       return job;
     }
@@ -533,12 +550,13 @@ export class StartPart {
   // Copies the checkout's Task file into the worktree, where the Implementer reads it, and the same
   // bytes into the job directory as the reviewers' copy (review-task.md). Called alone on Resume of
   // a review round, it leaves task.md, what the Implementer was last given, as it is, so its next
-  // prompt carries the change. Returns the text copied; undefined without a worktree.
-  async copyTask(workspace: Workspace, job: Job): Promise<string | undefined> {
+  // prompt carries the change. text: the Task text to copy instead of the checkout's file (syncTask's).
+  // Returns the text copied; undefined without a worktree.
+  async copyTask(workspace: Workspace, job: Job, text?: string): Promise<string | undefined> {
     if (job.worktree === null) {
       return undefined;
     }
-    const content = await readFile(join(workspace.workCheckout, TASK_DIR, `${job.ticket}.md`));
+    const content = text !== undefined ? Buffer.from(text, 'utf8') : await readFile(join(workspace.workCheckout, TASK_DIR, `${job.ticket}.md`));
     const path = join(await ownTaskDir(job.worktree), `${job.ticket}.md`);
     const info = await lstatOrMissing(path);
     if (info !== undefined && !info.isFile()) {
@@ -592,7 +610,8 @@ export class StartPart {
   // the Task's base, for a job that is paused, parked on a usage limit, aborted, failed or needs the user, on the
   // workspace's engine now. The old job is retired as reset does (its runner stopped, its worktree removed, its
   // directory archived), and its branch deleted, only when it has no commit beyond the job's base and was never pushed;
-  // otherwise nothing is touched (restart_refused). keepFiles: the old worktree's changed and new files go into the new
+  // otherwise nothing is touched (restart_refused), as with a Task text without the approval its workspace requires
+  // (plan_approval_required). keepFiles: the old worktree's changed and new files go into the new
   // worktree before the first turn, whose prompt says so.
   async restart(workspaceName: string, ticket: string, keepFiles = false): Promise<{ branch: string; state: JobState; check_after_minutes: number; worktree: string; archived: string; branch_deleted: string | null; kept: string[] }> {
     const { claimed, kept, archived, deleted } = await lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
@@ -608,6 +627,8 @@ export class StartPart {
       const images = await resolveTaskImages(checkout, ticket, plan.content);
       const claimOn = { root: this.#settings.config.stateDir, workspace: workspaceName, canary: false, content: plan.content };
       await withClaimEngine(claimOn, async () => undefined);
+      // The approval the workspace requires, before the runner stops and the kept files, the branch or the worktree are touched.
+      const approved = await this.#approval(workspace, ticket, plan);
       // Checked before anything changes, and again below, in the Git lock that deletes the branch,
       // once the runner has stopped: nothing can add a commit between that check and the deletion.
       const branchCheck = async (): Promise<boolean> => {
@@ -646,7 +667,8 @@ export class StartPart {
         // The engine selected again under its lock, which holds through the archive and the claim (Git and the runner stay outside it).
         return await withClaimEngine(claimOn, async (engine) => {
           const name = await archiveWithFindings(this.#store, old);
-          return { claimed: await this.#claim(workspace, ticket, plan, images, { command: 'restart', actor: 'unknown' }, engine), kept: saved, archived: `jobs/${workspaceName}/${name}`, deleted: deleteOld ? old.branch : null };
+          const claimed = { ...(await this.#claim(workspace, ticket, plan, images, { command: 'restart', actor: 'unknown' }, engine)), ...approved };
+          return { claimed, kept: saved, archived: `jobs/${workspaceName}/${name}`, deleted: deleteOld ? old.branch : null };
         });
       } catch (error) {
         if (saved !== undefined && !removed) {

@@ -13,11 +13,11 @@ import { randomUUID } from 'node:crypto';
 import { link, lstat, open, readdir, rm } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { iterationPath } from './decision-records.js';
-import { readOwnFile } from './decision-settings.js';
+import { readOwnFile, readResultBytes } from './decision-settings.js';
 import type { Job, JobStore } from './jobs.js';
 import { Redactor } from './redact.js';
 import type { ClaudeAttemptUsage } from './claude-usage.js';
-import { ATTEMPT_ID, attemptId, type CommandStep, type DeliveryResult, type DeliveryStep, metricsOf, parseResult, type ResultStep, type ReviewFailureReason, type ReviewResult, type Scrub, taskCheckResult } from './review-results.js';
+import { ATTEMPT_ID, attemptId, type CommandStep, DELIVERY_STEPS, type DeliveryResult, type DeliveryStep, metricsOf, parseResult, type ResultStep, type ReviewFailureReason, type ReviewResult, type Scrub, taskCheckResult } from './review-results.js';
 import { factoryTokens } from './secrets.js';
 import type { CheckRecord, CheckVerdict } from './task-check.js';
 
@@ -184,19 +184,31 @@ export async function ownIterationDir(jobs: JobStore, job: Pick<Job, 'workspace'
 // A reviewer's attempt of the iteration read back by its reference: undefined unless the id has the
 // attempt form, the path is the canonical one for the step, the iteration and the id, every
 // directory from the job's through the iteration's is one of its own, the file is a regular one
-// (readOwnFile) and its result parses (parseResult) and names the same step, iteration and attempt.
-// Never throws.
-export async function readReviewerResult(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket'>, step: ReviewerStep, iteration: number, ref: ResultAttemptRef): Promise<ReviewResult | undefined> {
+// (readResultBytes: of a single link too with evidence) and its result parses (parseResult) and
+// names the same step, iteration and attempt. With evidence: the result with the bytes read and
+// their SHA-256. Never throws.
+export async function readReviewerResult(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket'>, step: ReviewerStep, iteration: number, ref: ResultAttemptRef): Promise<ReviewResult | undefined>;
+export async function readReviewerResult(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket'>, step: ReviewerStep, iteration: number, ref: ResultAttemptRef, options: { evidence: true }): Promise<Evidenced<ReviewResult> | undefined>;
+export async function readReviewerResult(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket'>, step: ReviewerStep, iteration: number, ref: ResultAttemptRef, options?: { evidence: true }): Promise<ReviewResult | Evidenced<ReviewResult> | undefined> {
   try {
     if (typeof ref.id !== 'string' || !ATTEMPT_ID.test(ref.id) || !Number.isSafeInteger(iteration) || iteration < 1 || ref.path !== reviewerResultPath(step, iteration, ref.id)) {
       return undefined;
     }
-    const text = await readOwnFile(join(await ownIterationDir(jobs, job, iteration), basename(ref.path)));
-    const result = text === undefined ? undefined : parseResult(JSON.parse(text));
-    return result !== undefined && result.step === step && result.iteration === iteration && result.attempt === ref.id ? result : undefined;
+    const read = await readResultBytes(join(await ownIterationDir(jobs, job, iteration), basename(ref.path)), options?.evidence === true);
+    const result = read === undefined ? undefined : parseResult(JSON.parse(read.bytes.toString('utf8')));
+    return result !== undefined && result.step === step && result.iteration === iteration && result.attempt === ref.id ? evidenced(result, read!, options) : undefined;
   } catch { // a linked, missing or malformed attempt: none, the caller logs the gap
     return undefined;
   }
+}
+
+// A verified result with the exact bytes it was parsed from and their lowercase SHA-256: what a
+// decision request binds as evidence.
+export type Evidenced<T> = { result: T; bytes: Buffer; sha256: string };
+
+// The result alone, or with its bytes and digest when the caller asked for evidence.
+function evidenced<T>(result: T, read: { bytes: Buffer; sha256: string }, options: { evidence: true } | undefined): T | Evidenced<T> {
+  return options?.evidence === true ? { result, bytes: read.bytes, sha256: read.sha256 } : result;
 }
 
 // The virtual classic files the delivery attempts' results go beside, in the job's directory: the
@@ -228,18 +240,21 @@ export async function recordDeliveryResult(jobDir: string, result: DeliveryResul
 
 // A delivery attempt read back by its reference: undefined unless the attempt has the id form, the
 // path is the canonical one for the step and the attempt, the job's directory is one of its own, the
-// file is a regular one (readOwnFile) and its result parses as a delivery result of the step
-// (parseResult) naming the same step, iteration and attempt. Never throws.
-export async function readDeliveryResult(jobDir: string, ref: DeliveryResultRef, step: DeliveryStep, iteration: number): Promise<DeliveryResult | undefined> {
+// file is a regular one (readResultBytes: of a single link too with evidence) and its result parses as a delivery
+// result of the step (parseResult) naming the same step, iteration and attempt. With evidence: the
+// result with its bytes and their SHA-256. Never throws.
+export async function readDeliveryResult(jobDir: string, ref: DeliveryResultRef, step: DeliveryStep, iteration: number): Promise<DeliveryResult | undefined>;
+export async function readDeliveryResult(jobDir: string, ref: DeliveryResultRef, step: DeliveryStep, iteration: number, options: { evidence: true }): Promise<Evidenced<DeliveryResult> | undefined>;
+export async function readDeliveryResult(jobDir: string, ref: DeliveryResultRef, step: DeliveryStep, iteration: number, options?: { evidence: true }): Promise<DeliveryResult | Evidenced<DeliveryResult> | undefined> {
   try {
     if (typeof ref !== 'object' || ref === null || typeof ref.attempt !== 'string' || !ATTEMPT_ID.test(ref.attempt) || !Number.isSafeInteger(iteration) || iteration < 1
       || ref.path !== deliveryResultRef(step, ref.attempt).path) {
       return undefined;
     }
     await ownDirectory(jobDir);
-    const text = await readOwnFile(join(jobDir, ref.path));
-    const result = text === undefined ? undefined : parseResult(JSON.parse(text), [step]);
-    return result !== undefined && result.step === step && result.iteration === iteration && result.attempt === ref.attempt ? result : undefined;
+    const read = await readResultBytes(join(jobDir, ref.path), options?.evidence === true);
+    const result = read === undefined ? undefined : parseResult(JSON.parse(read.bytes.toString('utf8')), [step]);
+    return result !== undefined && result.step === step && result.iteration === iteration && result.attempt === ref.attempt ? evidenced(result as DeliveryResult, read!, options) : undefined;
   } catch { // a linked, missing or malformed attempt: none
     return undefined;
   }
@@ -394,20 +409,95 @@ export async function jobCommandResult(jobs: JobStore, job: Pick<Job, 'workspace
 
 // The one result of the job's command step at iteration (a safe integer from 1 up to the job's
 // iteration) and attempt (an attempt id): the file <stem>-<iteration>.result-<attempt>.json of the
-// job's directory, a directory of its own, the file a regular one (no link), read back by
-// parseResult, its step, iteration and attempt those asked for. Undefined otherwise, or when it
-// cannot be read. Never throws.
-export async function readCommandAttempt(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket' | 'iteration'>, step: CommandStep, iteration: number, attempt: string): Promise<ReviewResult | undefined> {
+// job's directory, a directory of its own, the file a regular one (readResultBytes: of a single link
+// too with evidence), read back by parseResult, its step, iteration and attempt those asked for. With
+// evidence: the result with its bytes and their SHA-256. Undefined otherwise, or when it cannot be
+// read. Never throws.
+export async function readCommandAttempt(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket' | 'iteration'>, step: CommandStep, iteration: number, attempt: string): Promise<ReviewResult | undefined>;
+export async function readCommandAttempt(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket' | 'iteration'>, step: CommandStep, iteration: number, attempt: string, options: { evidence: true }): Promise<Evidenced<ReviewResult> | undefined>;
+export async function readCommandAttempt(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket' | 'iteration'>, step: CommandStep, iteration: number, attempt: string, options?: { evidence: true }): Promise<ReviewResult | Evidenced<ReviewResult> | undefined> {
   if (typeof attempt !== 'string' || !ATTEMPT_ID.test(attempt) || !Number.isSafeInteger(iteration) || iteration < 1 || iteration > job.iteration) {
     return undefined;
   }
   try {
     const classic = commandClassic(jobs.dir(job.workspace, job.ticket), step, iteration);
     await ownDirectory(dirname(classic));
-    const text = await readOwnFile(resultPath(classic, attempt));
-    const result = text === undefined ? undefined : parseResult(JSON.parse(text));
-    return result !== undefined && result.step === step && result.iteration === iteration && result.attempt === attempt ? result : undefined;
+    const read = await readResultBytes(resultPath(classic, attempt), options?.evidence === true);
+    const result = read === undefined ? undefined : parseResult(JSON.parse(read.bytes.toString('utf8')));
+    return result !== undefined && result.step === step && result.iteration === iteration && result.attempt === attempt ? evidenced(result, read!, options) : undefined;
   } catch { // no directory of its own, a linked or unreadable file, malformed JSON: no such result
+    return undefined;
+  }
+}
+
+// A bound result's reference: its canonical path relative to the job's folder, its attempt, step
+// and iteration, and the lowercase SHA-256 of the bytes it was bound with.
+export type BoundRef = DeliveryResultRef & { step: ResultStep | DeliveryStep; iteration: number; sha256: string };
+
+// The canonical path, relative to the job's folder, of a step's unified result at an iteration and
+// attempt; undefined for a step whose results are not the job's (a Task check).
+export function canonicalResultPath(step: BoundRef['step'], iteration: number, attempt: string): string | undefined {
+  switch (step) {
+    case 'claude_review':
+    case 'codex_gate':
+      return reviewerResultPath(step, iteration, attempt);
+    case 'last_review':
+      return iterationPath(iteration, basename(resultPath('last-review.json', attempt)));
+    case 'simplify':
+      return iterationPath(iteration, basename(resultPath('simplify.json', attempt)));
+    case 'tests':
+    case 'e2e':
+    case 'merge_check':
+      return basename(resultPath(commandClassic('', step, iteration), attempt));
+    case 'implementer':
+      return `implementer.result-${attempt}.json`;
+    case 'mr_text':
+    case 'commit':
+    case 'handover':
+    case 'push':
+      return deliveryResultRef(step, attempt).path;
+    case 'task_check':
+      return undefined;
+  }
+}
+
+// The unified result a bound reference names, read back: only at its canonical path, through
+// directories of their own from the job's folder (no symbolic link), from a regular file opened
+// without following a link (readResultBytes: of a single link too with evidence), whose bytes' lowercase SHA-256 is the
+// reference's, and which parses as a result of the reference's step, iteration and attempt (a
+// delivery step's through readDeliveryResult too). With evidence: the result with its bytes and
+// their SHA-256. Undefined otherwise; never throws.
+export async function readBoundResult(jobDir: string, ref: BoundRef): Promise<ReviewResult | DeliveryResult | undefined>;
+export async function readBoundResult(jobDir: string, ref: BoundRef, options: { evidence: true }): Promise<Evidenced<ReviewResult | DeliveryResult> | undefined>;
+export async function readBoundResult(jobDir: string, ref: BoundRef, options?: { evidence: true }): Promise<ReviewResult | DeliveryResult | Evidenced<ReviewResult | DeliveryResult> | undefined> {
+  try {
+    if (ref.path !== canonicalResultPath(ref.step, ref.iteration, ref.attempt) || !/^[0-9a-f]{64}$/.test(ref.sha256)) {
+      return undefined;
+    }
+    const parts = ref.path.split('/');
+    let dir = jobDir;
+    for (const part of [undefined, ...parts.slice(0, -1)]) {
+      dir = part === undefined ? dir : join(dir, part);
+      const found = await lstat(dir);
+      if (found.isSymbolicLink() || !found.isDirectory()) {
+        return undefined;
+      }
+    }
+    const read = await readResultBytes(join(jobDir, ref.path), options?.evidence === true);
+    if (read === undefined || read.sha256 !== ref.sha256) {
+      return undefined;
+    }
+    const value: unknown = JSON.parse(read.bytes.toString('utf8'));
+    const delivery = (DELIVERY_STEPS as readonly string[]).includes(ref.step) ? ref.step as DeliveryStep : undefined;
+    const result = delivery === undefined ? parseResult(value) : parseResult(value, [delivery]);
+    if (result === undefined || result.step !== ref.step || result.iteration !== ref.iteration || result.attempt !== ref.attempt) {
+      return undefined;
+    }
+    if (delivery !== undefined && (await readDeliveryResult(jobDir, { attempt: ref.attempt, path: ref.path }, delivery, ref.iteration)) === undefined) {
+      return undefined;
+    }
+    return evidenced(result, read, options);
+  } catch { // a missing, linked or malformed sidecar binds nothing: the caller treats it as invalid
     return undefined;
   }
 }

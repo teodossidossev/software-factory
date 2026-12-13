@@ -1,10 +1,12 @@
 // What more than one part of the job lifecycle uses: the report's size bound, the branch name and
-// file helpers, the gate's skip, and the runtime types of a job's session, of a running review, of
+// file helpers, the restart's check of the old branch, the gate's skip, and the runtime types of a job's session, of a running review, of
 // Execution's options and of a Fix section's options (what the parts that write a Fix section
 // pass). The data shapes are in ./dto.ts, the codes and refusals in ./errors.ts, the Implementer's
 // text in ./prompts.ts and the tests event in ./events.ts.
 import { stat } from 'node:fs/promises';
+import { FactoryError } from '../errors.js';
 import type { GATE_REVIEWER } from '../gate.js';
+import { runGit } from '../git.js';
 import type { Job, JobStore } from '../jobs.js';
 import type { LedgerEntry, SIMPLIFIER } from '../ledger.js';
 import type { Workspace } from '../registry.js';
@@ -38,6 +40,60 @@ export async function exists(path: string): Promise<boolean> {
   } catch { // stat fails: the path does not exist
     return false;
   }
+}
+
+// How long sf restart waits for a remote to say whether the old branch was pushed.
+const LS_REMOTE_TIMEOUT_MS = 30_000;
+
+// Whether the old job's branch is to be deleted at restart: false when the checkout has no such
+// branch; true when it has no commit beyond the job's base commit and was never pushed (no
+// merge request, no upstream, no remote-tracking branch, on no configured remote); refused otherwise
+// (restart_refused, with the reason). Only under the workspace's Git lock.
+export async function restartableBranch(checkout: string, job: Job): Promise<boolean> {
+  const ref = `refs/heads/${job.branch}`;
+  if ((await runGit(checkout, ['rev-parse', '--verify', '--quiet', ref])).code !== 0) {
+    return false;
+  }
+  const refuse = (reason: string): FactoryError => new FactoryError('restart_refused', `The restart was refused: ${reason}. Nothing was changed.`);
+  if (job.base_commit === null) {
+    throw refuse(`the branch ${job.branch} exists, but the job never created it (it has no base commit); rename or delete it by hand`);
+  }
+  const count = await runGit(checkout, ['rev-list', '--count', `${job.base_commit}..${ref}`]);
+  const commits = Number(count.stdout.toString('utf8').trim());
+  if (count.code !== 0 || !Number.isInteger(commits)) {
+    throw refuse(`the commits of ${job.branch} beyond the base could not be counted (${count.stderr.trim().slice(0, 300)})`);
+  }
+  if (commits > 0) {
+    throw refuse(`the branch ${job.branch} has ${commits} commit(s) beyond the base; push or delete it by hand first`);
+  }
+  if (job.mr !== null) {
+    throw refuse(`the branch ${job.branch} has a merge request (#${job.mr.number})`);
+  }
+  const upstream = await runGit(checkout, ['config', '--get', `branch.${job.branch}.remote`]);
+  if (upstream.code === 0 && upstream.stdout.toString('utf8').trim() !== '') {
+    throw refuse(`the branch ${job.branch} has an upstream (${upstream.stdout.toString('utf8').trim()}): it was pushed`);
+  }
+  const tracking = (await runGit(checkout, ['for-each-ref', '--format=%(refname)', 'refs/remotes/'])).stdout.toString('utf8').split('\n')
+    .filter((name) => name.endsWith(`/${job.branch}`));
+  if (tracking.length > 0) {
+    throw refuse(`the branch ${job.branch} was pushed (${tracking.map((name) => name.replace(/^refs\/remotes\//, '')).join(', ')})`);
+  }
+  // Every configured remote is asked: a push needs no upstream and no fetched
+  // remote-tracking branch. One that cannot answer refuses: the branch may be on it.
+  const remotes = await runGit(checkout, ['remote']);
+  if (remotes.code !== 0) {
+    throw refuse(`the remotes of the checkout could not be listed (${remotes.stderr.trim().slice(0, 300)})`);
+  }
+  for (const name of remotes.stdout.toString('utf8').split('\n').map((line) => line.trim()).filter((line) => line !== '')) {
+    const remote = await runGit(checkout, ['ls-remote', '--heads', name, ref], 64 * 1024, LS_REMOTE_TIMEOUT_MS);
+    if (remote.code !== 0) {
+      throw refuse(`the remote ${name} could not be asked whether ${job.branch} was pushed (${remote.code === null ? `no answer within ${LS_REMOTE_TIMEOUT_MS / 1000} s` : remote.stderr.trim().slice(0, 300)})`);
+    }
+    if (remote.stdout.toString('utf8').trim() !== '') {
+      throw refuse(`the branch ${job.branch} is on the remote ${name}: it was pushed`);
+    }
+  }
+  return true;
 }
 
 // Whether the job's last iteration skipped the gate by its gate level: its gate-level.json

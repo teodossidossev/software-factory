@@ -169,6 +169,89 @@
                   }
                 ]
               }
+            },
+            "decisions": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9_-]*$"
+              },
+              "additionalProperties": {
+                "type": "object",
+                "properties": {
+                  "category_handler": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_-]*$"
+                  },
+                  "mode": {
+                    "type": "string",
+                    "enum": [
+                      "human",
+                      "propose",
+                      "arbiter"
+                    ]
+                  },
+                  "rule_version": {
+                    "type": "string",
+                    "const": "v1"
+                  },
+                  "actions": {
+                    "type": "object",
+                    "propertyNames": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_-]*$"
+                    },
+                    "additionalProperties": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_-]*$"
+                    }
+                  },
+                  "arbitration": {
+                    "type": "object",
+                    "properties": {
+                      "actions": {
+                        "minItems": 1,
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "pattern": "^[a-z][a-z0-9_-]*$"
+                        },
+                        "uniqueItems": true
+                      },
+                      "disputed_vendors": {
+                        "type": "object",
+                        "properties": {
+                          "claude": {
+                            "type": "string",
+                            "pattern": "^[a-z][a-z0-9_-]*$"
+                          },
+                          "codex": {
+                            "type": "string",
+                            "pattern": "^[a-z][a-z0-9_-]*$"
+                          }
+                        },
+                        "required": [
+                          "claude",
+                          "codex"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "required": [
+                      "actions",
+                      "disputed_vendors"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "category_handler",
+                  "mode",
+                  "rule_version",
+                  "actions"
+                ],
+                "additionalProperties": false
+              }
             }
           },
           "additionalProperties": false
@@ -515,6 +598,89 @@
                     "additionalProperties": false
                   }
                 ]
+              }
+            },
+            "decisions": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9_-]*$"
+              },
+              "additionalProperties": {
+                "type": "object",
+                "properties": {
+                  "category_handler": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_-]*$"
+                  },
+                  "mode": {
+                    "type": "string",
+                    "enum": [
+                      "human",
+                      "propose",
+                      "arbiter"
+                    ]
+                  },
+                  "rule_version": {
+                    "type": "string",
+                    "const": "v1"
+                  },
+                  "actions": {
+                    "type": "object",
+                    "propertyNames": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_-]*$"
+                    },
+                    "additionalProperties": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_-]*$"
+                    }
+                  },
+                  "arbitration": {
+                    "type": "object",
+                    "properties": {
+                      "actions": {
+                        "minItems": 1,
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "pattern": "^[a-z][a-z0-9_-]*$"
+                        },
+                        "uniqueItems": true
+                      },
+                      "disputed_vendors": {
+                        "type": "object",
+                        "properties": {
+                          "claude": {
+                            "type": "string",
+                            "pattern": "^[a-z][a-z0-9_-]*$"
+                          },
+                          "codex": {
+                            "type": "string",
+                            "pattern": "^[a-z][a-z0-9_-]*$"
+                          }
+                        },
+                        "required": [
+                          "claude",
+                          "codex"
+                        ],
+                        "additionalProperties": false
+                      }
+                    },
+                    "required": [
+                      "actions",
+                      "disputed_vendors"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "category_handler",
+                  "mode",
+                  "rule_version",
+                  "actions"
+                ],
+                "additionalProperties": false
               }
             }
           },

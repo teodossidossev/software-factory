@@ -10,6 +10,7 @@ import type { Digests } from './digest-run.js';
 import { COORDINATOR_ANSWERS, COORDINATOR_COMMANDS } from './coordinator.js';
 import { FactoryError } from './errors.js';
 import type { Execution } from './execution.js';
+import type { DecisionAuthority } from './execution/workflow-decisions.js';
 import { FINDINGS_ANSWERS, FINDINGS_COMMANDS } from './findings-checklist.js';
 import type { OpenRequest, ReviewThread } from './forge-comments.js';
 import { type Decision, DECISIONS } from './ledger.js';
@@ -28,6 +29,8 @@ import type { TaskChecks } from './task-check.js';
 import { TICKET_DESCRIPTION, TICKET_PATTERN } from './task-file.js';
 import { VISION_ANSWERS, VISION_COMMANDS } from './vision.js';
 import { setWorkspaceEngine } from './workspace-engine.js';
+import { isActionId } from './workflow-decision-policy.js';
+import { MAX_REASON } from './workflow-decision-records.js';
 import { type Worklog, WORKLOG_ANSWERS, WORKLOG_COMMANDS } from './worklog.js';
 
 // A wrong command line: exit 2 from the CLI (with the help), bad_request from the socket.
@@ -36,6 +39,40 @@ export class UsageError extends FactoryError {
     super('bad_request', message);
     this.name = 'UsageError';
   }
+}
+
+// sf decision resolve's payload word as the answer takes it: none is null, else its JSON.
+const decisionPayload = (word: string): unknown => (word === 'none' ? null : JSON.parse(word));
+
+// sf decision resolve's arguments beyond their words: the request a full lowercase SHA-256, the head
+// none or one, the action an ID, the payload none or JSON null or an array, the reason at most
+// MAX_REASON UTF-16 code units. Checked before anything is queued or redacted.
+function decisionRefusal(request: string, head: string, action: string, payload: string, reason: string): string | undefined {
+  if (!SHA256.test(request)) {
+    return 'The request must be the full sha256 that sf decision list shows.';
+  }
+  if (head !== 'none' && !SHA256.test(head)) {
+    return 'The head must be none or the full sha256 that sf decision list shows.';
+  }
+  if (!isActionId(action)) {
+    return 'The action must be an action that sf decision list offers.';
+  }
+  let parsed: unknown;
+  try {
+    parsed = decisionPayload(payload);
+  } catch { // not JSON: the refusal below says what the payload must be
+    parsed = undefined;
+  }
+  if (parsed !== null && !Array.isArray(parsed)) {
+    return 'The payload must be JSON: null, or the array the offer asks for.';
+  }
+  return reason.length > MAX_REASON ? `The reason must be at most ${MAX_REASON} characters.` : undefined;
+}
+
+// sf decision list: one line per pending request, or that there is none.
+function decisionLines(result: Result): string[] {
+  const decisions = (result.decisions ?? []) as Array<{ id: string; category: string; head: string | null; offers: unknown[] }>;
+  return decisions.length === 0 ? ['No pending decisions.'] : decisions.map((entry) => `request ${entry.id} ${entry.category} ${entry.head ?? 'none'} ${JSON.stringify(entry.offers)}`);
 }
 
 // What a command reaches in sf serve.
@@ -49,6 +86,9 @@ export interface Serve {
   setup: Setup;
   // The port the MCP endpoint bound; undefined until it listens.
   mcpPort(): number | undefined;
+  // The local CLI socket handler's authority for sf decision resolve (src/ipc-handlers.ts); absent
+  // for every other caller.
+  decisionAuthority?: DecisionAuthority;
 }
 
 export type Flags = Readonly<Record<string, string | boolean | undefined>>;
@@ -178,6 +218,22 @@ export const COMMANDS = {
     name: 'settle', args: ['<workspace>', '<ticket>', '<id>', DECISIONS.join('|'), '[note...]'],
     description: 'Settle an escalated or contested finding of the ledger (needs_human): accept the risk, or the Implementer must fix it; the job goes on once nothing is left to settle',
     run: (s, [w = '', t = '', id = '', decision = '', ...note]) => s.execution.settle(w, t, id, decision as Decision, note.join(' ')),
+  },
+  // sf decision: a workflow job's decision requests (src/execution/workflow-decisions.ts).
+  decisionList: {
+    name: 'decision list', args: ['<workspace>', '<ticket>'], openWhileUpdating: true,
+    description: 'List the workflow job\'s pending decision requests: request <id> <category> <head> <offers-json>, each offer its action and the payload it takes',
+    run: async (s, [w = '', t = '']) => ({ decisions: await s.execution.listDecisions(w, t) }),
+  },
+  decisionResolve: {
+    name: 'decision resolve', args: ['<workspace>', '<ticket>', '<request>', '<head>', '<action>', '<payload-json>', '<reason...>'],
+    description: 'Answer a workflow decision request with one of its offered actions: <head> is the head sf decision list shows (none at first), <payload-json> is null (or none) or the settlement array it asks for, the reason at most 2,000 characters',
+    refuse: ([, , request = '', head = '', action = '', payload = '', ...reason]) => decisionRefusal(request, head, action, payload, reason.join(' ')),
+    // The local CLI's authority (src/ipc-handlers.ts) goes with the answer; any other caller has none.
+    run: async (s, [w = '', t = '', request = '', head = '', action = '', payload = '', ...reason]) => {
+      const answer = await s.execution.resolveDecision(w, t, { request, head: head === 'none' ? null : head, action, payload: decisionPayload(payload), reason: reason.join(' ') }, s.decisionAuthority);
+      return { request_id: answer.request_id, resolution_id: answer.resolution_id };
+    },
   },
   approve: {
     name: 'approve', args: ['<workspace>', '<ticket>'], flags: ['--as-is'],
@@ -656,6 +712,7 @@ const ANSWERS = new Map<Command, (result: Result, flags: Flags) => Answer>([
   [COMMANDS.mrStatus, (result) => mergeRequestShown(COMMANDS.mrStatus, result)],
   [COMMANDS.mrList, (result) => ({ lines: openRequestLines(result), failed: false })],
   [COMMANDS.mrComments, (result) => ({ lines: threadLines(result), failed: false })],
+  [COMMANDS.decisionList, (result) => ({ lines: decisionLines(result), failed: false })],
   [COMMANDS.skills, (result) => ({ lines: skillsLines(result as unknown as SkillsView), failed: false })],
   [COMMANDS.skillsSet, (result) => ({ lines: skillsLines(result as unknown as SkillsView), failed: false })],
   ...COORDINATOR_ANSWERS,

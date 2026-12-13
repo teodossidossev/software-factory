@@ -26,23 +26,20 @@
 // to its provider's total (Claude in SDK USD, Codex in input plus output tokens), and an expected
 // provider without a reading leaves its total incomplete. A provider no attempt used stays at zero,
 // complete.
-import { createHash } from 'node:crypto';
-import { lstat } from 'node:fs/promises';
-import { basename, resolve, join } from 'node:path';
+import { resolve, join } from 'node:path';
 import { writeFileAtomic } from './atomic.js';
-import { iterationPath } from './decision-records.js';
-import { readOwnBytes } from './decision-settings.js';
 import { FactoryError } from './errors.js';
 import type { Job } from './jobs.js';
 import { liveOwner } from './pid-lock.js';
 import { Redactor } from './redact.js';
-import { commandClassic, deliveryResultRef, readDeliveryResult, resultPath, reviewerResultPath } from './review-result-store.js';
-import { attemptId, DELIVERY_STEPS, type DeliveryResult, type DeliveryStep, parseResult, type ResultFinding, type ReviewResult, safeLine, safePath, safeText, type Scrub } from './review-results.js';
+import { canonicalResultPath } from './review-result-store.js';
+import { attemptId, type ResultFinding, safeLine, safePath, safeText, type Scrub } from './review-results.js';
 import { lockPath } from './runner.js';
 import { factoryTokens } from './secrets.js';
 import type { CommandSource } from './test-command.js';
 import type { ProviderLimit, WorkflowContext, WorkflowDecision, WorkflowPosition, WorkflowResult } from './workflow-evaluator.js';
 import { place } from './workflow-graph.js';
+import { consumeResolution, type ResolutionInput, resolveRequest, stageRequest, type WorkflowDecisionRequestV1, type WorkflowDecisionResolutionV1 } from './workflow-decision-records.js';
 import type { ParallelPlan } from './workflow-parallel.js';
 import { isGroup } from './workflow-schema.js';
 import {
@@ -50,6 +47,10 @@ import {
   type JoinRecord, parseCheckpoint, parseDecision, PROVIDERS, receiptMatches, safeArtifactPath, type SessionReference, type Superseded, type Usage, type UsageKey, type WorkflowCheckpointV1,
 } from './workflow-checkpoint-schema.js';
 import { canonical, parseStateJson, readStateBytes, readVerifiedSnapshot, stateError, type VerifiedSnapshot } from './workflow-snapshot.js';
+
+// A bound result's canonical path and verified read live with the result files; the checkpoint's
+// callers keep importing them from here.
+export { canonicalResultPath, readBoundResult } from './review-result-store.js';
 
 // What a completion adds beside its result: facts (merged over the context's), the provider limit
 // the attempt hit (null clears the context's) and the artifacts it kept.
@@ -325,6 +326,87 @@ export class WorkflowCheckpointStore {
         delete next.context.providerLimit;
       }
       next.decisions = { pending: null, last: entry, applied: [...next.decisions.applied, id] };
+      return next;
+    });
+  }
+
+  // A decision request staged under its ID (src/workflow-decision-records.ts's stageRequest): the
+  // same request again is inert; another under its ID is checkpoint_conflict. Only for this run and
+  // snapshot (else checkpoint_mismatch).
+  stageDecisionRequest(request: WorkflowDecisionRequestV1): Promise<WorkflowCheckpointV1> {
+    return this.#change((checkpoint) => {
+      const next = existing(checkpoint);
+      if (request.workspace !== next.workspace || request.ticket !== next.ticket || request.created_at !== next.created_at || request.snapshot_digest !== next.snapshot_digest) {
+        throw mismatch();
+      }
+      next.decision_requests = { ...next.decision_requests };
+      return stageRequest(next.decision_requests, request) ? next : undefined;
+    });
+  }
+
+  // The user's answer to a request (resolveRequest's rules), its reason redacted: the resolution and
+  // whether it is the receipt of one recorded already (nothing written then). A refusal changes no
+  // byte of the file.
+  async resolveDecisionRequest(input: ResolutionInput): Promise<{ checkpoint: WorkflowCheckpointV1; resolution: WorkflowDecisionResolutionV1; receipt: boolean }> {
+    let answer: { resolution: WorkflowDecisionResolutionV1; receipt: boolean } | undefined;
+    const checkpoint = await this.#change((current) => {
+      const next = existing(current);
+      next.decision_requests = { ...next.decision_requests };
+      answer = resolveRequest(next.decision_requests, { ...input, reason: safeText(input.reason, this.#scrub) });
+      return answer.receipt ? undefined : next;
+    });
+    return { checkpoint, ...answer! };
+  }
+
+  // The recorded resolution an answer exactly repeats (resolveRequest's receipt), read without any
+  // change and without the runner's lock; undefined for any other answer.
+  async findReceipt(input: ResolutionInput): Promise<WorkflowDecisionResolutionV1 | undefined> {
+    const requests = structuredClone((await this.load())?.decision_requests ?? {});
+    try {
+      const answer = resolveRequest(requests, { ...input, reason: safeText(input.reason, this.#scrub) });
+      return answer.receipt ? answer.resolution : undefined;
+    } catch { // an answer that is no receipt (refused, or new): none; the caller refuses it
+      return undefined;
+    }
+  }
+
+  // A request's head resolution consumed and, in the same replacement, its continuation staged
+  // under decision:<resolution ID> (stageDecision's rules: from the current position, nothing else
+  // staged). Consuming the same resolution again is inert; any other is checkpoint_conflict.
+  consumeDecisionResolution(requestIdValue: string, resolution: string, continuation?: WorkflowDecision): Promise<WorkflowCheckpointV1> {
+    return this.#change((checkpoint, snapshot) => {
+      const next = existing(checkpoint);
+      next.decision_requests = { ...next.decision_requests };
+      if (!consumeResolution(next.decision_requests, requestIdValue, resolution)) {
+        return undefined;
+      }
+      if (continuation !== undefined) {
+        const kept = parseDecision({ ...continuation, findings: continuation.findings.map((finding) => scrubFinding(finding, this.#scrub)) });
+        const target = kept.kind === 'needs_human' ? kept.at : kept.kind === 'wait' ? null : kept.to;
+        if (kept.kind === 'wait' || next.decisions.pending !== null || !samePosition(kept.source, positionOf(next))) {
+          throw conflict();
+        }
+        if (target !== null && !nodeIds(snapshot!).has(target)) {
+          throw mismatch();
+        }
+        next.decisions.pending = { id: `decision:${resolution}`, decision: kept };
+      }
+      return next;
+    });
+  }
+
+  // A consumed request's continuation published: marked continued (once; inert again).
+  markDecisionContinued(requestIdValue: string): Promise<WorkflowCheckpointV1> {
+    return this.#change((checkpoint) => {
+      const next = existing(checkpoint);
+      const entry = next.decision_requests?.[requestIdValue];
+      if (entry === undefined || entry.consumed === null) {
+        throw conflict();
+      }
+      if (entry.continued) {
+        return undefined;
+      }
+      entry.continued = true;
       return next;
     });
   }
@@ -652,72 +734,6 @@ function planFits(snapshot: VerifiedSnapshot, plan: ParallelPlan): boolean {
     previous = index;
   }
   return true;
-}
-
-// The canonical path, relative to the job's folder, of a step's unified result at an iteration and
-// attempt (src/review-result-store.ts's helpers); undefined for a step whose results are not the
-// job's (a Task check).
-export function canonicalResultPath(step: BoundResultRef['step'], iteration: number, attempt: string): string | undefined {
-  switch (step) {
-    case 'claude_review':
-    case 'codex_gate':
-      return reviewerResultPath(step, iteration, attempt);
-    case 'last_review':
-      return iterationPath(iteration, basename(resultPath('last-review.json', attempt)));
-    case 'simplify':
-      return iterationPath(iteration, basename(resultPath('simplify.json', attempt)));
-    case 'tests':
-    case 'e2e':
-    case 'merge_check':
-      return basename(resultPath(commandClassic('', step, iteration), attempt));
-    case 'implementer':
-      return `implementer.result-${attempt}.json`;
-    case 'mr_text':
-    case 'commit':
-    case 'handover':
-    case 'push':
-      return deliveryResultRef(step, attempt).path;
-    case 'task_check':
-      return undefined;
-  }
-}
-
-// The unified result a bound reference names, read back: only at its canonical path, through
-// directories of their own from the job's folder (no symbolic link), from a regular file opened
-// without following one, whose bytes' lowercase SHA-256 is the reference's, and which parses as a
-// result of the reference's step, iteration and attempt (a delivery step's through
-// readDeliveryResult too). Undefined otherwise; never throws.
-export async function readBoundResult(jobDir: string, ref: BoundResultRef): Promise<ReviewResult | DeliveryResult | undefined> {
-  try {
-    if (ref.path !== canonicalResultPath(ref.step, ref.iteration, ref.attempt) || !/^[0-9a-f]{64}$/.test(ref.sha256)) {
-      return undefined;
-    }
-    const parts = ref.path.split('/');
-    let dir = jobDir;
-    for (const part of [undefined, ...parts.slice(0, -1)]) {
-      dir = part === undefined ? dir : join(dir, part);
-      const found = await lstat(dir);
-      if (found.isSymbolicLink() || !found.isDirectory()) {
-        return undefined;
-      }
-    }
-    const bytes = await readOwnBytes(join(jobDir, ref.path));
-    if (bytes === undefined || createHash('sha256').update(bytes).digest('hex') !== ref.sha256) {
-      return undefined;
-    }
-    const value: unknown = JSON.parse(bytes.toString('utf8'));
-    const delivery = (DELIVERY_STEPS as readonly string[]).includes(ref.step) ? ref.step as DeliveryStep : undefined;
-    const result = delivery === undefined ? parseResult(value) : parseResult(value, [delivery]);
-    if (result === undefined || result.step !== ref.step || result.iteration !== ref.iteration || result.attempt !== ref.attempt) {
-      return undefined;
-    }
-    if (delivery !== undefined) {
-      return (await readDeliveryResult(jobDir, { attempt: ref.attempt, path: ref.path }, delivery, ref.iteration)) === undefined ? undefined : result;
-    }
-    return result;
-  } catch { // a missing, linked or malformed sidecar binds nothing: the caller treats it as invalid
-    return undefined;
-  }
 }
 
 // The checkpoint a change other than initialize needs; checkpoint_conflict without one.

@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { writeFileAtomic } from './atomic.js';
 import { claudeUsage } from './claude-usage.js';
 import type { ResultRef } from './decision-records.js';
-import { readOwnBytes } from './decision-settings.js';
+import { readOwnBytes, readResultBytes } from './decision-settings.js';
 import type { OnLimitRule } from './queue-store.js';
 import { resultGapLine, writeResultAt } from './review-result-store.js';
 import { ATTEMPT_ID, metricsOf, parseResult, RESULT_SCHEMA_VERSION, type ResultMetrics, type ResultStatus, type ReviewResult, type Scrub } from './review-results.js';
@@ -248,21 +248,27 @@ export async function recordImplementerResult(jobDir: string, result: Implemente
 }
 
 // The record a reference names: exactly a record's name in the job's directory, a regular file
-// whose bytes have its sha256, that parses as a record of the attempt its name holds; undefined for
-// anything else (missing, linked, changed or malformed).
-export async function readImplementerResult(jobDir: string, ref: ResultRef): Promise<ImplementerResult | undefined> {
+// (readResultBytes: of a single link too with evidence) whose bytes have its sha256, that parses as a record of the
+// attempt its name holds; undefined for anything else (missing, linked, changed or malformed). With
+// evidence: the record with its bytes and their SHA-256.
+export async function readImplementerResult(jobDir: string, ref: ResultRef): Promise<ImplementerResult | undefined>;
+export async function readImplementerResult(jobDir: string, ref: ResultRef, options: { evidence: true }): Promise<{ result: ImplementerResult; bytes: Buffer; sha256: string } | undefined>;
+export async function readImplementerResult(jobDir: string, ref: ResultRef, options?: { evidence: true }): Promise<ImplementerResult | { result: ImplementerResult; bytes: Buffer; sha256: string } | undefined> {
   const match = typeof ref?.path === 'string' ? RESULT_FILE.exec(ref.path) : null;
   if (match === null || !ATTEMPT_ID.test(match[1]!) || typeof ref.sha256 !== 'string' || !SHA256.test(ref.sha256)) {
     return undefined;
   }
   try {
     await ownJobDir(jobDir);
-    const bytes = await readOwnBytes(join(jobDir, ref.path));
-    if (bytes === undefined || digest(bytes) !== ref.sha256) {
+    const read = await readResultBytes(join(jobDir, ref.path), options?.evidence === true);
+    if (read === undefined || read.sha256 !== ref.sha256) {
       return undefined;
     }
-    const parsed = parseImplementerResult(JSON.parse(bytes.toString('utf8')));
-    return parsed?.attempt === match[1] ? parsed : undefined;
+    const parsed = parseImplementerResult(JSON.parse(read.bytes.toString('utf8')));
+    if (parsed === undefined || parsed.attempt !== match[1]) {
+      return undefined;
+    }
+    return options?.evidence === true ? { result: parsed, bytes: read.bytes, sha256: read.sha256 } : parsed;
   } catch { // unreadable, linked, not a regular file or not JSON: no record
     return undefined;
   }

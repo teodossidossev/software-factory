@@ -455,8 +455,13 @@ function jobWorktreeRoot(): string | undefined {
 // history: the tickets' history, where write_task records "written"; none records nothing.
 // queue: the run queue; without it queue_list and queue_add answer queue_unavailable.
 // auto: the automatic Task checks; without it write_task triggers none (check: off), task_check's pending is false. Server: the SDK's McpServer, loaded by startServer.
+// What the endpoint uses of sf serve's Execution: the job store, and suggest_changes' store, which
+// a pending workflow decision refuses (Execution.suggestChanges; absent in an Execution made by hand,
+// a test's: the note is stored directly).
+export type ServerExecution = Pick<Execution, 'jobs'> & Partial<Pick<Execution, 'suggestChanges'>>;
+
 function createMcpServer(
-  Server: typeof McpServer, handbook: Handbook, version: string, execution: Pick<Execution, 'jobs'>, checks: ServerChecks | undefined, history?: TicketHistory, queue?: ServerQueue, auto?: ServerAutoChecks,
+  Server: typeof McpServer, handbook: Handbook, version: string, execution: ServerExecution, checks: ServerChecks | undefined, history?: TicketHistory, queue?: ServerQueue, auto?: ServerAutoChecks,
   onSuggested?: (workspace: string, ticket: string) => void,
 ): McpServer {
   const served = servedHandbook(handbook);
@@ -789,7 +794,7 @@ function createMcpServer(
     async ({ workspace, ticket, note }) => {
       try {
         await resolveWorkspace(workspace);
-        const stored = await storeSuggestion(execution.jobs, workspace, ticket, note);
+        const stored = execution.suggestChanges === undefined ? await storeSuggestion(execution.jobs, workspace, ticket, note) : await execution.suggestChanges(workspace, ticket, note);
         try {
           onSuggested?.(workspace, ticket);
         } catch (error) {
@@ -841,7 +846,7 @@ function unauthorized(res: ServerResponse): void {
 // used refuses every request (fail closed). The planning method is read again before a request when skill-roles.json's mtime changed.
 // onSuggested: called once after each note suggest_changes stored (sf serve: the open pages get the job again).
 export async function startServer(
-  port: number, stateDir: string, handbook: Handbook, version: string, execution: Pick<Execution, 'jobs'>, checks?: ServerChecks, history?: TicketHistory, queue?: ServerQueue, auto?: ServerAutoChecks,
+  port: number, stateDir: string, handbook: Handbook, version: string, execution: ServerExecution, checks?: ServerChecks, history?: TicketHistory, queue?: ServerQueue, auto?: ServerAutoChecks,
   onSuggested?: (workspace: string, ticket: string) => void,
 ): Promise<RunningServer> {
   const [{ localhostHostValidation, localhostOriginValidation, toNodeHandler }, { createMcpHandler, McpServer }] = await Promise.all([import('@modelcontextprotocol/node'), import('@modelcontextprotocol/server')]);

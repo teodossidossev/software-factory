@@ -31,11 +31,11 @@ import { WorkflowError } from '../workflow.js';
 import { prepareWorkflowSnapshot, writeWorkflowSnapshot } from '../workflow-snapshot.js';
 import { addWorktree, deleteBranch, removeWorktree } from '../worktree.js';
 import { type ClaimEngine, withClaimEngine } from '../workspace-engine.js';
-import type { JobStorePort, LockPort, RunnerPort, SettingsPort } from './ports.js';
+import { type JobStorePort, type LockPort, lockedJob, type RunnerPort, type SettingsPort } from './ports.js';
 import { archiveWithFindings } from './archive.js';
 import { checkNotInCheckout } from './errors.js';
 import { findingsBlock, firstPrompt, writeJobFindings } from './prompts.js';
-import { branchName, exists } from './shared.js';
+import { branchName, exists, restartableBranch } from './shared.js';
 import { servePickup, workflowReplay } from './workflow-dispatch-recovery.js';
 
 // A job record claimed by start or restart, before its worktree exists.
@@ -73,9 +73,6 @@ interface Plan {
   important: boolean;
   points: TaskPoints | undefined;
 }
-
-// How long sf restart waits for origin to say whether the old branch was pushed.
-const LS_REMOTE_TIMEOUT_MS = 30_000;
 
 // The run queue's fetch of a base (fetchBase), as the fetch of a start.
 const FETCH_TIMEOUT_MS = 60_000;
@@ -592,7 +589,7 @@ export class StartPart {
   // otherwise nothing is touched (restart_refused). keepFiles: the old worktree's changed and new files go into the new
   // worktree before the first turn, whose prompt says so.
   async restart(workspaceName: string, ticket: string, keepFiles = false): Promise<{ branch: string; state: JobState; check_after_minutes: number; worktree: string; archived: string; branch_deleted: string | null; kept: string[] }> {
-    const { claimed, kept, archived, deleted } = await this.#locks.locked(async () => {
+    const { claimed, kept, archived, deleted } = await lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       const old = await this.#store.job(workspaceName, ticket);
       checkNotInCheckout(old);
       if (!RESTARTABLE_STATES.includes(old.state)) {
@@ -608,7 +605,7 @@ export class StartPart {
       // Checked before anything changes, and again below, in the Git lock that deletes the branch,
       // once the runner has stopped: nothing can add a commit between that check and the deletion.
       const branchCheck = async (): Promise<boolean> => {
-        const oldExists = await this.#restartableBranch(checkout, old);
+        const oldExists = await restartableBranch(checkout, old);
         if (plan.branch !== old.branch && (await runGit(checkout, ['rev-parse', '--verify', '--quiet', `refs/heads/${plan.branch}`])).code === 0) {
           throw new FactoryError('branch_exists', `The branch ${plan.branch} of the current Task file already exists in the checkout.`);
         }
@@ -661,54 +658,4 @@ export class StartPart {
     return { ...started, archived, branch_deleted: deleted, kept: copied };
   }
 
-  // Whether the old job's branch is to be deleted at restart: false when the checkout has no such
-  // branch; true when it has no commit beyond the job's base commit and was never pushed (no
-  // merge request, no upstream, no remote-tracking branch, on no configured remote); refused otherwise
-  // (restart_refused, with the reason). Only under the workspace's Git lock.
-  async #restartableBranch(checkout: string, job: Job): Promise<boolean> {
-    const ref = `refs/heads/${job.branch}`;
-    if ((await runGit(checkout, ['rev-parse', '--verify', '--quiet', ref])).code !== 0) {
-      return false;
-    }
-    const refuse = (reason: string): FactoryError => new FactoryError('restart_refused', `The restart was refused: ${reason}. Nothing was changed.`);
-    if (job.base_commit === null) {
-      throw refuse(`the branch ${job.branch} exists, but the job never created it (it has no base commit); rename or delete it by hand`);
-    }
-    const count = await runGit(checkout, ['rev-list', '--count', `${job.base_commit}..${ref}`]);
-    const commits = Number(count.stdout.toString('utf8').trim());
-    if (count.code !== 0 || !Number.isInteger(commits)) {
-      throw refuse(`the commits of ${job.branch} beyond the base could not be counted (${count.stderr.trim().slice(0, 300)})`);
-    }
-    if (commits > 0) {
-      throw refuse(`the branch ${job.branch} has ${commits} commit(s) beyond the base; push or delete it by hand first`);
-    }
-    if (job.mr !== null) {
-      throw refuse(`the branch ${job.branch} has a merge request (#${job.mr.number})`);
-    }
-    const upstream = await runGit(checkout, ['config', '--get', `branch.${job.branch}.remote`]);
-    if (upstream.code === 0 && upstream.stdout.toString('utf8').trim() !== '') {
-      throw refuse(`the branch ${job.branch} has an upstream (${upstream.stdout.toString('utf8').trim()}): it was pushed`);
-    }
-    const tracking = (await runGit(checkout, ['for-each-ref', '--format=%(refname)', 'refs/remotes/'])).stdout.toString('utf8').split('\n')
-      .filter((name) => name.endsWith(`/${job.branch}`));
-    if (tracking.length > 0) {
-      throw refuse(`the branch ${job.branch} was pushed (${tracking.map((name) => name.replace(/^refs\/remotes\//, '')).join(', ')})`);
-    }
-    // Every configured remote is asked: a push needs no upstream and no fetched
-    // remote-tracking branch. One that cannot answer refuses: the branch may be on it.
-    const remotes = await runGit(checkout, ['remote']);
-    if (remotes.code !== 0) {
-      throw refuse(`the remotes of the checkout could not be listed (${remotes.stderr.trim().slice(0, 300)})`);
-    }
-    for (const name of remotes.stdout.toString('utf8').split('\n').map((line) => line.trim()).filter((line) => line !== '')) {
-      const remote = await runGit(checkout, ['ls-remote', '--heads', name, ref], 64 * 1024, LS_REMOTE_TIMEOUT_MS);
-      if (remote.code !== 0) {
-        throw refuse(`the remote ${name} could not be asked whether ${job.branch} was pushed (${remote.code === null ? `no answer within ${LS_REMOTE_TIMEOUT_MS / 1000} s` : remote.stderr.trim().slice(0, 300)})`);
-      }
-      if (remote.stdout.toString('utf8').trim() !== '') {
-        throw refuse(`the branch ${job.branch} is on the remote ${name}: it was pushed`);
-      }
-    }
-    return true;
-  }
 }

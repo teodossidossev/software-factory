@@ -17,7 +17,7 @@ import { checkoutGitDir, type LockScan, removeStaleSandboxLock, staleSandboxLock
 import type { Workspace } from '../registry.js';
 import { updateMarked } from '../update.js';
 import { removeWorktree } from '../worktree.js';
-import type { JobStorePort, LockPort, SettingsPort } from './ports.js';
+import { type JobStorePort, type LockPort, lockedJob, type SettingsPort } from './ports.js';
 import type { MrContent } from './dto.js';
 import { cutOffError, mrFailure } from './errors.js';
 import { type DeliveryAttempt, handoverOutcome, openAttempt, settleDelivery } from './delivery-effects.js';
@@ -379,7 +379,7 @@ export class HandoverPart {
   // no longer waiting so is left alone, and a refusal becomes its handoff_skipped instead of an
   // error; undefined then.
   #handoverLocked(workspaceName: string, ticket: string, retry: boolean): Promise<{ state: JobState; branch: string } | undefined> {
-    return this.#locks.locked(async () => {
+    return lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       const check = (job: Job): boolean => {
         if (retry && !lockedOut(job)) {
           return false;
@@ -426,7 +426,7 @@ export class HandoverPart {
   // the checkout is as the factory left it (takeback_changed otherwise). ready_for_human_review is
   // not running: no limit applies.
   takeback(workspaceName: string, ticket: string): Promise<{ state: JobState; branch: string; worktree: string }> {
-    return this.#tracked(workspaceName, ticket, 'take_back', () => this.#locks.locked(async () => {
+    return this.#tracked(workspaceName, ticket, 'take_back', () => lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       this.checkHandedOverJob(await this.#store.job(workspaceName, ticket), 'sf takeback');
       await this.#peers.mr.settled(workspaceName, ticket);
       const job = await this.#store.job(workspaceName, ticket);
@@ -475,7 +475,7 @@ export class HandoverPart {
   // handed-over job: its changes are merged (any way). Origin is not asked; the checkout is left as on
   // a push; prepared_commit stays. ControlPart then marks the job merged and archives it.
   markHandedDone(workspaceName: string, ticket: string): Promise<{ state: JobState; branch: string }> {
-    return this.#tracked(workspaceName, ticket, 'handed_done', () => this.#locks.locked(async () => {
+    return this.#tracked(workspaceName, ticket, 'handed_done', () => lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       this.checkHandedOverJob(await this.#store.job(workspaceName, ticket), 'sf handed-done --merged');
       await this.#peers.mr.settled(workspaceName, ticket);
       const job = await this.#store.job(workspaceName, ticket);

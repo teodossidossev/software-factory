@@ -7,6 +7,7 @@
 // holds. job.error.code stays a string on disk: canonicalStop resolves it, and an unknown code is
 // `other`. Pure: the caller reads the facts (the ledger, the last review and gate, the Git host).
 import type { DashboardAction } from './dashboard-routes.js';
+import { FactoryError } from './errors.js';
 import { claudeReviews, type GateRecord, type Job, type JobState, PAUSABLE_STATES, RESTARTABLE_STATES, RESUMABLE_STATES, type ReviewRecord, statesWith, TERMINAL_STATES } from './jobs.js';
 import type { Decision, LedgerEntry } from './ledger.js';
 import { QUICK_FIX_STATES } from './quick-fix.js';
@@ -60,6 +61,10 @@ const row = (kind: StopKind, actions: StopAction[], extra: Partial<Omit<StopRow,
 // Retry rows as sf retry does). The
 // dashboard's STOPS (web/stop-words.ts) has the words of each row, under the same keys.
 export const STOPS = {
+  // A workflow decision request waits (src/execution/workflow-decisions.ts): it is answered with sf
+  // decision resolve, so the row offers Abort alone (checkNoPendingDecision refuses every other
+  // mutation of the job but Reset).
+  decision_requested: row('decision', [ABORT]),
   escalated: row('decision', [SEND, ABORT], { settle: { resumes: true } }),
   gate_rounds: row('decision', [ACCEPT, GO_ON, SEND, ABORT], { group: 'gate' }),
   gate_budget: row('decision', [ACCEPT, GO_ON, SEND, ABORT], { group: 'gate' }),
@@ -123,6 +128,20 @@ export function canonicalStop(code: string | null | undefined, message: string |
     return 'other';
   }
   return Object.hasOwn(STOPS, code) ? (code as StopCode) : (ALIASES.get(code) ?? 'other');
+}
+
+// The message of a waiting workflow decision (decision_requested).
+export const pendingDecisionMessage = (job: Pick<Job, 'workspace' | 'ticket'>): string => `A decision is pending: sf decision list ${job.workspace} ${job.ticket}`;
+
+// Refuses (invalid_state) a job's mutation while a workflow decision of its current run is pending:
+// pending, the run's unfinished decision requests (staged holds among them; the caller reads them
+// from the checkpoint), or the job published at decision_requested. Core.lockedJob, the lock's job-scoped entry,
+// calls it before any action check, enqueue or effect; the answer (sf decision resolve), Abort and
+// Reset do not pass it.
+export function checkNoPendingDecision(job: Pick<Job, 'workspace' | 'ticket' | 'state' | 'error'>, pending: number): void {
+  if (pending > 0 || (job.state === 'needs_human' && job.error?.code === 'decision_requested')) {
+    throw new FactoryError('invalid_state', pendingDecisionMessage(job));
+  }
 }
 
 // The canonical codes of a group's rows.

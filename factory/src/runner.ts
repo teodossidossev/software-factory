@@ -46,7 +46,11 @@ export type RunnerRequest =
   | { kind: 'move' }
   // The run queue's reset of a workflow job parked on a usage limit (ControlPart.limitReset):
   // parkedAt its paused.at; resume: the queue's policy resumes it (else the reset is only marked).
-  | { kind: 'limit_reset'; parkedAt: string; resume: boolean };
+  | { kind: 'limit_reset'; parkedAt: string; resume: boolean }
+  // The user's answer to a workflow decision request (sf decision resolve): the request, the head the
+  // user saw (null for none), the action, its payload and the reason (redacted when kept); actor is set
+  // by sf serve, never taken from the command line.
+  | { kind: 'resolve_decision'; request: string; head: string | null; action: string; payload: unknown; reason: string; actor: 'user' };
 
 export type RunnerReply = { ok: true; result: unknown } | { ok: false; error: { code: string; message: string } };
 

@@ -25,6 +25,10 @@ const SETTLE_CHOICE = `${SETTLE_LABELS.accept} or ${SETTLE_LABELS.fix}`;
 // the card's reason, the sentence (with the job's numbers, or the words without one that is not
 // known) and the card's button. N, M, X and T come from the job.
 const STOPS = {
+  decision_requested: {
+    reason: 'Waiting for a decision', button: () => 'Decide in the CLI',
+    sentence: (job: JobRow) => `Waiting for a decision: sf decision list ${job.workspace} ${job.ticket}. Answer it with sf decision resolve, or abort the job.`,
+  },
   simplify_offered: {
     reason: 'Simplification offered', button: () => 'Simplify or skip',
     sentence: (job: JobRow) => (stopCount(job) !== null && typeof job.stop?.saves_lines === 'number'

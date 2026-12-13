@@ -38,6 +38,10 @@ export type EventRecord = { ts: string; iteration: number } & (
   // dropped, or its error), and the user's choice on the offer (simplify or skip).
   | { type: 'simplify'; reviewer: string; suggestions: number; dropped: number; error?: string; ignored?: true }
   | { type: 'simplify_chosen'; choice: 'simplify' | 'skip'; suggestions: number }
+  // A workflow decision request staged at a stop, before the job's state changed
+  // (src/execution/workflow-decisions.ts): its ID, category, head (null until answered) and the
+  // stop code the request replaces.
+  | { type: 'decision_requested'; request_id: string; category: string; head: string | null; stop_code: string }
   // The last review of the iteration: its comments, or its error (timed_out: it reached its time
   // limit); ignored when the job had moved on before it ended.
   | { type: 'last_review'; comments: number; error?: string; timed_out?: true; ignored?: true }

@@ -21,11 +21,12 @@ import { withLock } from '../pid-lock.js';
 import { Runners } from '../runner.js';
 import { TICKET_DESCRIPTION, TICKET_PATTERN } from '../task-file.js';
 import type { Retired, StateListener } from './dto.js';
-import type { JobStorePort, LivePort, LockPort, NoticePort, RunnerPort, SettingsPort, StopPort } from './ports.js';
+import type { JobScope, JobStorePort, LivePort, LockPort, NoticePort, RunnerPort, SettingsPort, StopPort } from './ports.js';
 import type { ExecutionOptions, Live, RunningReview } from './shared.js';
 import type { Superseded } from '../workflow-checkpoint-schema.js';
 import { type EngineSelector, jobEngine } from './workflow-dispatch.js';
 import { pinClassic } from './workflow-dispatch-recovery.js';
+import { refusePendingDecision } from './workflow-decisions.js';
 import { WorkflowSteps } from './workflow-dispatch-steps.js';
 
 // The hand-over part's check of the sandbox's leftover config lock after a session (clearAfter).
@@ -152,6 +153,27 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
     };
     next.then(settled, settled);
     return next;
+  }
+
+  // The job-scoped entry of the operation lock, for a mutation of that job (a command of the user,
+  // the dashboard's or MCP's, a queued request where sf serve queues it and where the runner applies
+  // it): in the same turn of the lock, before work's action checks, enqueue or effects, it is refused
+  // while a workflow decision of the job's current run is pending (#refusePending). The answer, Abort
+  // and Reset take locked instead.
+  lockedJob<T>(scope: JobScope, work: () => Promise<T>): Promise<T> {
+    return this.locked(async () => {
+      await this.#refusePending(scope);
+      return work();
+    });
+  }
+
+  // A pending workflow decision refuses the job's mutation (workflow-decisions.ts's
+  // refusePendingDecision); a missing job is work's to refuse.
+  async #refusePending(scope: JobScope): Promise<void> {
+    const job = await this.jobs.read(scope.workspace, scope.ticket);
+    if (job !== undefined) {
+      await refusePendingDecision({ store: this, locks: this, settings: this }, job);
+    }
   }
 
   // The checkout's Git operations of one workspace (fetch, worktree add and remove, branch

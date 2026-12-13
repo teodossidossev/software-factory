@@ -154,6 +154,7 @@ function routed(command: 'decided' | 'held' | 'fallback' = 'fallback'): { classi
     checkSend: async () => void calls.push('workflow:checkSend'),
     checkResume: async () => void calls.push('workflow:checkResume'),
     limitReset: async () => (calls.push('workflow:limitReset'), 'waiting'),
+    resolveDecision: async () => (calls.push('workflow:resolveDecision'), { result: { request_id: '', resolution_id: '', state: 'aborted' } }),
   };
   return { classic, side, calls };
 }
@@ -195,6 +196,25 @@ test('the dispatch routes by the run\'s engine: classic jobs and pinned runs to 
   const gone = routed();
   await new WorkflowDispatch(gone.classic, gone.side, workflowAll, async () => undefined).apply({ kind: 'review' });
   assert.deepEqual(gone.calls, ['classic:review']);
+});
+
+test('the dispatch hands a decision answer to the workflow\'s side alone: a classic run refuses it, a deferred continuation is refused before any routing or pin', async () => {
+  const answer = { kind: 'resolve_decision' as const, request: 'a'.repeat(64), head: null, action: 'stop', payload: null, reason: 'r', actor: 'user' as const };
+  const flow = routed();
+  assert.deepEqual(await new WorkflowDispatch(flow.classic, flow.side, workflowAll, async () => job('D-1', { state: 'needs_human' })).apply(answer), { request_id: '', resolution_id: '', state: 'aborted' });
+  assert.deepEqual(flow.calls, ['workflow:resolveDecision']);
+  for (const select of [jobEngine, workflowAll]) {
+    const classic = routed();
+    const pinnedOrClassic = new WorkflowDispatch(classic.classic, classic.side, select, async () => job('D-1', select === workflowAll ? { workflow_superseded: 'move' } : {}));
+    await assert.rejects(pinnedOrClassic.apply(answer), { code: 'invalid_state', message: 'Decision requests are a workflow job\'s; this job runs on the classic engine.' });
+    assert.deepEqual(classic.calls, []);
+  }
+  const deferred = routed();
+  const pins: string[] = [];
+  deferred.side.resolveDecision = async () => (deferred.calls.push('workflow:resolveDecision'), { result: { request_id: 'r', resolution_id: 's', state: 'needs_human' }, deferred: 'accept' });
+  const dispatch = new WorkflowDispatch(deferred.classic, deferred.side, workflowAll, async () => job('D-1', { state: 'needs_human' }), async (_job, kind, work) => (pins.push(kind), work()));
+  await assert.rejects(dispatch.apply(answer), { code: 'invalid_state', message: 'The decision request offers no continuation for this action.' });
+  assert.deepEqual([deferred.calls, pins], [['workflow:resolveDecision'], []]);
 });
 
 test('the stop table: each reason\'s job.error and stop row with its actions, or a hold with its own', () => {

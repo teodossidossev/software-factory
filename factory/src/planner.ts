@@ -203,10 +203,12 @@ export async function checkSuggestionSend(jobs: Pick<JobStore, 'dir'>, job: Job,
   }
 }
 
-// Dismiss: removes the suggestion's file; whether there was one.
-export function removeSuggestion(jobs: Pick<JobStore, 'dir'>, workspace: string, ticket: string): Promise<boolean> {
+// Dismiss: removes the suggestion's file; whether there was one. check: run first in the section,
+// before anything is removed (the caller's pending-decision refusal); a refusal removes nothing.
+export function removeSuggestion(jobs: Pick<JobStore, 'dir'>, workspace: string, ticket: string, check: () => Promise<void> = async () => undefined): Promise<boolean> {
   const path = suggestionPath(jobs, workspace, ticket);
   return serialized(path, async () => {
+    await check();
     await rm(sendingPath(jobs, workspace, ticket), { force: true });
     try {
       await rm(path);

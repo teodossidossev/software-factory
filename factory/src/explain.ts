@@ -159,9 +159,14 @@ export function actionCommand(job: Pick<Job, 'workspace' | 'ticket'>, action: Ac
 // The stop's real answers, each a button label and its sf command: the actions the job page shows
 // for the stop (jobActions, without its Send and Abort), Accept risk and Must fix for each entry
 // to settle (settleEntries), labelled with the entry's id as the page shows them side by side
-// ("Must fix (R5)"), and always Send a message and Abort.
+// ("Must fix (R5)"), and always Send a message and Abort. A waiting workflow decision
+// (decision_requested) is answered from its list (sf decision list, then sf decision resolve) or
+// the job aborted: nothing else.
 export function stopAnswers(job: Job, facts: StopFacts, now = new Date()): StopAnswer[] {
   const answer = (label: string, command: string): StopAnswer => ({ label, command });
+  if (job.state === 'needs_human' && job.error?.code === 'decision_requested') {
+    return [answer('List the decisions', `sf decision list ${job.workspace} ${job.ticket}`), answer('Abort', actionCommand(job, 'abort'))];
+  }
   // The engine of the job's run as its claim froze it: a workflow job's unavailable check offers no Accept.
   const actions = jobActions(job, { ...facts, gate: undefined, mrHost: null, engine: runEngine(jobEngine, job) }, now).actions
     .filter((shown) => shown.action !== 'abort' && !(shown.action === 'say' && shown.label === 'Send'))

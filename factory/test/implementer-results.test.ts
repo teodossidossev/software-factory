@@ -1,6 +1,7 @@
 // The Implementer's attempt results (src/implementer-results.ts) and the session driver's turn
 // hooks (src/session.ts) on the fake Claude Code: every row of the outcome table, startup and stream
-// errors, a close after the result, known and unknown SDK usage, fresh and resumed USD baselines and
+// errors, a failed turn's diagnostics (each error on its own, a thrown error's status, scrubbed before
+// the cut), a close after the result, known and unknown SDK usage, fresh and resumed USD baselines and
 // same-session deltas, immutable writes, exact reads, malformed payloads, write gaps, receipts and
 // their recovery, and the evaluator on the projected records.
 import assert from 'node:assert/strict';
@@ -280,13 +281,82 @@ test('session: a message hook that fails on the result settles the turn failed w
   });
 });
 
+// A synthetic Claude login token, as scrubCredentials removes it.
+const OAT = `sk-ant-oat01-${'Zq9x'.repeat(10)}`;
+const LEAD = 'The turn ended with error_during_execution: ';
+
+test('session: each error of error_during_execution is a diagnostic line of its own, scrubbed, before the errors are joined and given the lead-in; no status', async () => {
+  const errors = ['OAuth token has expired: the first error', 'the second error\nwith a second line', `a third with ${OAT}`];
+  await drive('diagnostics-errors', [{ subtype: 'error_during_execution', errors }], async (session, idle, log) => {
+    session.send('one', []);
+    const outcome = await idle();
+    const lines = ['OAuth token has expired: the first error', 'the second error\nwith a second line', 'a third with [redacted]'];
+    const message = `${LEAD}${lines.join('; ')}`;
+    assert.deepEqual(log.finished[0]!.end, { kind: 'failed', code: 'turn_failed', message, diagnostics: lines });
+    assert.ok(!outcome.ok);
+    assert.deepEqual([outcome.code, outcome.message, outcome.diagnostics, 'status' in outcome], ['turn_failed', message, lines, false]);
+  });
+});
+
+test('session: a thrown SDK error reaches failureOf with its message as the diagnostic and its structured status; one without a status gives none', async () => {
+  const text = `Failed to authenticate. API Error: 401 OAuth token has expired. Token ${OAT}`;
+  const scrubbed = 'Failed to authenticate. API Error: 401 OAuth token has expired. Token [redacted]';
+  for (const [name, status] of [['diagnostics-thrown-401', 401], ['diagnostics-thrown-plain', undefined]] as const) {
+    await drive(name, [{}], async (session, idle, log) => {
+      session.send('one', []);
+      const outcome = await idle();
+      assert.ok(!outcome.ok);
+      const expected = { code: 'session_failed', message: scrubbed, diagnostics: [scrubbed], ...(status === undefined ? {} : { status }) };
+      assert.deepEqual({ code: outcome.code, message: outcome.message, diagnostics: outcome.diagnostics, ...('status' in outcome ? { status: outcome.status } : {}) }, expected);
+      assert.deepEqual(log.finished[0]!.end, { kind: 'failed', ...expected });
+    }, {}, undefined, async (message) => {
+      if (message.type === 'result') {
+        throw Object.assign(new Error(text), status === undefined ? {} : { status });
+      }
+    });
+  }
+});
+
+test('session: a failure is scrubbed before it is cut to 1000 characters: a token across the cut never shows, in a thrown error or a failed result', async () => {
+  // Thrown: the token starts 10 characters before the cut (after a space: the sk- pattern starts at a word boundary).
+  const filler = `${'x'.repeat(989)} `;
+  const thrown = `${filler}${OAT} tail`;
+  await drive('diagnostics-cut-thrown', [{}], async (session, idle, log) => {
+    session.send('one', []);
+    const outcome = await idle();
+    assert.ok(!outcome.ok);
+    assert.equal(outcome.message, `${filler}[redacted]`);
+    assert.deepEqual(outcome.diagnostics, [`${filler}[redacted] tail`]);
+    const end = log.finished[0]!.end;
+    assert.ok(end.kind === 'failed' && end.message === outcome.message);
+  }, {}, undefined, async (message) => {
+    if (message.type === 'result') {
+      throw new Error(thrown);
+    }
+  });
+  // A failed result: the token starts 5 characters before the cut of the lead-in and its error.
+  const before = `${'y'.repeat(1000 - LEAD.length - 6)} `;
+  const error = `${before}${OAT}`;
+  await drive('diagnostics-cut-result', [{ subtype: 'error_during_execution', errors: [error] }], async (session, idle) => {
+    session.send('one', []);
+    const outcome = await idle();
+    assert.ok(!outcome.ok);
+    assert.equal(outcome.message, `${LEAD}${before}[reda`);
+    assert.deepEqual(outcome.diagnostics, [`${before}[redacted]`]);
+  });
+  for (const text of [thrown, error]) {
+    assert.ok(text.includes('sk-ant'), 'the fixture holds the token');
+  }
+});
+
 test('session: a failed result (a usage limit message) settles failed with its result measured; the turn limit stops; a startup error has no result', async () => {
   await drive('failed', [{ subtype: 'error_during_execution', errors: ["You've hit your 5-hour limit · resets 3am (Europe/Sofia)"], costTotal: 0.2 }, { maxTurns: true }], async (session, idle, log) => {
     session.send('one', []);
     const outcome = await idle();
     assert.equal(outcome.ok, false);
     const [turn] = log.finished;
-    assert.deepEqual(turn!.end, { kind: 'failed', code: 'turn_failed', message: !outcome.ok ? outcome.message : '' });
+    // Its diagnostics: each error as Claude Code wrote it, without the lead-in; no HTTP status.
+    assert.deepEqual(turn!.end, { kind: 'failed', code: 'turn_failed', message: !outcome.ok ? outcome.message : '', diagnostics: ["You've hit your 5-hour limit · resets 3am (Europe/Sofia)"] });
     assert.equal(turn!.costUsd, 0.2);
     assert.equal(turn!.result?.subtype, 'error_during_execution');
     // The turn limit with no continuation left stops, its error result kept.

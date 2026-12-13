@@ -3,8 +3,9 @@
 // limit's continuation, record the session id and a missing implement skill, and record each turn
 // as an attempt (src/implementer-results.ts): at its dequeue the receipt of the turn running
 // (implementer.active.json) with its iteration and kind; at its settlement, without the job's lock
-// (close() settles while abort holds it), its record, the usage limit a working turn's failure
-// reports (its absolute reset, shared with the park), and the receipt removed. A record or a
+// (close() settles while abort holds it), its record, the usage limit or the expired Claude login a
+// working turn's failure reports (its absolute reset, shared with the park), and the receipt removed;
+// the SDK messages go to events.jsonl scrubbed of the login's secrets. A record or a
 // receipt that cannot be written is logged as one line and changes nothing of the classic routing.
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { readFile, stat } from 'node:fs/promises';
@@ -13,7 +14,7 @@ import { DEFAULT_TOOL_STALL_MIN } from '../config.js';
 import { clearReceipt, recordImplementerResult, type TurnKind, turnResult, writeReceipt } from '../implementer-results.js';
 import { type Job, now } from '../jobs.js';
 import { rebaseInProgress } from '../mr.js';
-import { Redactor } from '../redact.js';
+import { Redactor, scrubCredentials } from '../redact.js';
 import type { Workspace } from '../registry.js';
 import { resultGapLine } from '../review-result-store.js';
 import { pathDenials } from '../sandbox-denials.js';
@@ -21,7 +22,9 @@ import { factoryTokens } from '../secrets.js';
 import { type FinishedTurn, type IdleOutcome, ImplementerSession, type LimitAnswer, type LimitedTurn, type PromptSender, type SettledTurn, type StartedTurn } from '../session.js';
 import { implementerSkills, jobSkills } from '../skills.js';
 import { CONTINUE_PROMPT, limitDecision, worktreeChanged, type WorktreeState, worktreeState } from '../turn-limit.js';
-import { resolveParkLimit, usageLimit } from '../usage-limit.js';
+import { loginExpired, resolveParkLimit, type UsageLimit, usageLimit } from '../usage-limit.js';
+import type { Diagnostics } from '../turn-failure.js';
+import { FACTORY_WORKSPACE } from '../workspace-engine.js';
 import type { JobStorePort, LockPort, SettingsPort } from './ports.js';
 
 // The skill the Implementer's first prompt runs (/implement, firstPrompt) when chosen, and the event of its absence.
@@ -43,14 +46,66 @@ export async function turnKind(job: Job, cwd: string): Promise<TurnKind> {
   return job.state === 'preparing_mr' ? 'mr_text' : 'implementation';
 }
 
-// The usage limit a failed turn of a working job reports, seen at at, with its absolute reset.
+// The parks on an expired Claude login a job may make in LOGIN_RETRY_WINDOW_MS; the next failure
+// in that window stops it with LOGIN_EXHAUSTED_CODE and LOGIN_EXHAUSTED_MESSAGE.
+export const LOGIN_RETRY_BUDGET = 3;
+export const LOGIN_RETRY_WINDOW_MS = 30 * 60_000;
+export const LOGIN_EXHAUSTED_CODE = 'session_failed';
+export const LOGIN_EXHAUSTED_MESSAGE = 'The Claude login expired and was not renewed: log in to Claude Code again, then Go on.';
+
+// A failed turn as the settlement (its TurnEnd) and the idle outcome both give it.
+type Failure = { code: string; message: string } & Diagnostics;
+
+// Whether a failure of the job may park it: a turn of a working job that failed with session_failed or turn_failed.
+function parkable(failure: Failure, job: Job | undefined): job is Job {
+  return job?.state === 'working' && (failure.code === 'session_failed' || failure.code === 'turn_failed');
+}
+
+// What an expired Claude login does to a failed turn of a working job of the factory's own workspace
+// at at (ISO): park, with the job's login_retries kept from the last LOGIN_RETRY_WINDOW_MS and at
+// appended, while fewer than LOGIN_RETRY_BUDGET are kept; else exhausted. Undefined when the failure
+// is no expired login (loginExpired on its diagnostics) or the job may not park on one. The
+// settlement and the locked idle both decide by it, the idle on the job as it is then.
+export function loginRecovery(failure: Failure, job: Job | undefined, at: string): { kind: 'park'; limit: UsageLimit; retries: string[] } | { kind: 'exhausted' } | undefined {
+  if (!parkable(failure, job) || job.workspace !== FACTORY_WORKSPACE) {
+    return undefined;
+  }
+  const limit = loginExpired((failure.diagnostics ?? []).join('\n'), failure.status);
+  if (limit === undefined) {
+    return undefined;
+  }
+  const cutoff = Date.parse(at) - LOGIN_RETRY_WINDOW_MS;
+  const kept = (job.login_retries ?? []).filter((time) => Date.parse(time) >= cutoff);
+  return kept.length >= LOGIN_RETRY_BUDGET ? { kind: 'exhausted' } : { kind: 'park', limit, retries: [...kept, at] };
+}
+
+// The limit a failed turn of a working job reports, seen at at, with its absolute reset: a usage
+// limit first, else an expired login that may still park (loginRecovery).
 export function settledLimit(turn: FinishedTurn, job: Job | undefined, at: string): SettledTurn['limit'] {
   const { end } = turn;
-  if (end.kind !== 'failed' || job?.state !== 'working' || (end.code !== 'session_failed' && end.code !== 'turn_failed')) {
+  if (end.kind !== 'failed' || !parkable(end, job)) {
     return undefined;
   }
   const found = usageLimit(end.message, new Date(at), 'claude');
-  return found === undefined ? undefined : { at, ...resolveParkLimit(found, at) };
+  if (found !== undefined) {
+    return { at, ...resolveParkLimit(found, at) };
+  }
+  const login = loginRecovery(end, job, at);
+  return login?.kind === 'park' ? { at, ...resolveParkLimit(login.limit, at) } : undefined;
+}
+
+// An SDK message for events.jsonl: every string in it scrubbed of the login's secrets; keys and shape kept.
+function scrubbed(value: unknown): unknown {
+  if (typeof value === 'string') {
+    return scrubCredentials(value);
+  }
+  if (Array.isArray(value)) {
+    return value.map(scrubbed);
+  }
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, scrubbed(entry)]));
+  }
+  return value;
 }
 
 // The job's session with its worktree as cwd; idle: the end of its queue (TurnsPart's #idle).
@@ -169,7 +224,7 @@ class ImplementerAdapter {
       }
       await clearReceipt(this.#dir, this.#createdAt, finished.attempt).catch(() => this.#gap());
     }
-    return { ref, limit };
+    return { ref, at, limit };
   }
 
   async #prompt(prompt: string, continued: number, images: ImageRef[] | undefined, by: PromptSender, said: string | undefined): Promise<void> {
@@ -194,8 +249,8 @@ class ImplementerAdapter {
   async #message(message: SDKMessage): Promise<void> {
     const { jobs } = this.#ports.store;
     const { stateDir } = this.#ports.settings.config;
-    // No image bytes in events.jsonl: a Read of an image returns them.
-    await jobs.appendEvent(this.#name, this.#ticket, { ts: now(), iteration: this.#iteration, message: withoutImageData(message) });
+    // No image bytes in events.jsonl: a Read of an image returns them; no secret of the login either.
+    await jobs.appendEvent(this.#name, this.#ticket, { ts: now(), iteration: this.#iteration, message: scrubbed(withoutImageData(message)) as SDKMessage });
     if (message.type === 'system' && message.subtype === 'init' && message.permissionMode === this.session.permissionMode) {
       // Queued, not awaited: the session must never wait for the lock (abort holds it while
       // it closes the session).

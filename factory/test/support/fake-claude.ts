@@ -112,6 +112,10 @@ interface Turn {
   hangTool?: { endAfterMs?: number; command?: string };
   // Implementer runs only (SF-342): the duration_ms of the turn's result, at the turn limit too; default 1234.
   durationMs?: number;
+  // Implementer runs only (SF-407): the turn ends as SDK 0.3.316 reports an expired Claude login, a
+  // result of subtype success with is_error and api_error_status 401, its text LOGIN_EXPIRED_TEXT
+  // followed by append when given.
+  loginExpired?: { append?: string };
   // Review runs only: the counters of the result, as the SDK reports them (usage's snake-case
   // counters, modelUsage's per-model ones); default {} for each: a result that measured no tokens.
   usage?: Record<string, unknown>;
@@ -125,6 +129,8 @@ interface Turn {
 }
 
 const CLEAN = { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] };
+// The result text of an expired Claude login, as SDK 0.3.316 reports it (anthropics/claude-code#33811).
+const LOGIN_EXPIRED_TEXT = 'Failed to authenticate. API Error: 401 OAuth token has expired. Please obtain a new token or refresh your existing token.';
 const EXPLANATION = {
   headline: 'The job needs your answer.', explanation: 'The fake explains the stop.',
   choices: [{ choice: 'Go on', effect: 'The job goes on.', recommended: true }], recommendation: 'Go on: it is the simplest.',
@@ -427,6 +433,13 @@ async function run(prompt: string, blocks?: LoggedBlock[]): Promise<void> {
       errors: [`Reached maximum number of turns (${limit})`],
     });
     setTimeout(() => process.exit(1), 20);
+    return;
+  }
+  if (turn.loginExpired !== undefined) {
+    out({
+      type: 'result', subtype: 'success', is_error: true, api_error_status: 401, result: `${LOGIN_EXPIRED_TEXT}${turn.loginExpired.append ?? ''}`, num_turns: 1,
+      duration_ms: turn.durationMs ?? 1234, duration_api_ms: 1000, total_cost_usd: turn.costTotal ?? 0.0123, usage: {}, modelUsage: {}, stop_reason: null, permission_denials: [],
+    });
     return;
   }
   const text = turn.text ?? `Report for: ${prompt}`;

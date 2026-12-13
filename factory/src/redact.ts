@@ -42,10 +42,32 @@ const KEY_WORDS = 'key|token|secret|password|passwd|credentials?';
 // A quoted value, escaped quotes included.
 const QUOTED = `"(?:[^"\\\\\\n]|\\\\.)*"|'(?:[^'\\\\\\n]|\\\\.)*'`;
 
+// An API key or OAuth token of the sk- form (sk-ant-oat… of Claude Code's login among them).
+const SK_KEY: [RegExp, string] = [/\bsk-[A-Za-z0-9_-]{16,}/g, REDACTED];
+// The characters that end a path in a text: whitespace, quotes, brackets and the shell's separators.
+const PATH_STOP = `\\s'"\`<>|;,()[\\]{}=`;
+// A complete path of a credentials file, ~/.claude/.credentials.json or wherever its config
+// directory was moved, as a whole up to /.credentials.json: an absolute, ~ or $VAR path from its
+// start, across spaces or tabs in its directory names (never across a newline or into a word that
+// starts another path), else the relative path the file's name ends. Each starts only where a path
+// can (after a separator), so a long line is scanned once, not from every character; each segment
+// after spaces or tabs holds at least one other character, so a run of them splits one way only.
+const CREDENTIALS_PATH: [RegExp, string] = [
+  new RegExp(`(?<![^${PATH_STOP}])(?:[/~$][^${PATH_STOP}]*(?:[ \\t]+(?![/~$])[^${PATH_STOP}]+)*?|[^${PATH_STOP}]*)\\/\\.credentials\\.json(?![\\w-]|\\.\\w)`, 'g'),
+  REDACTED,
+];
+
+// A failure text from Claude Code or the SDK without its login's secrets: every sk- key or token
+// and every complete path of a credentials file, each as [redacted].
+export function scrubCredentials(text: string): string {
+  return text.replace(SK_KEY[0], SK_KEY[1]).replace(CREDENTIALS_PATH[0], CREDENTIALS_PATH[1]);
+}
+
 // Keys by their form, each replaced as a whole (the replacement keeps what precedes the key).
 const KEY_PATTERNS: Array<[RegExp, string]> = [
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g, REDACTED],
-  [/\bsk-[A-Za-z0-9_-]{16,}/g, REDACTED],
+  SK_KEY,
+  CREDENTIALS_PATH,
   [/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g, REDACTED],
   [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, REDACTED],
   [/\bxox[abprs]-[A-Za-z0-9-]{10,}/g, REDACTED],

@@ -30,8 +30,11 @@ import { markerPath, writeMarker } from '../src/update.js';
 import { authorizedAccept } from '../src/execution/workflow-dispatch-recovery.js';
 import { CHECKPOINT_FILE, type WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
 import { readVerifiedSnapshot, SNAPSHOT_FILE, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
+import { writeTask } from '../src/task-file.js';
+import { FACTORY_WORKSPACE } from '../src/workspace-engine.js';
+import { LOGIN_EXHAUSTED_MESSAGE } from '../src/execution/implementer-adapter.js';
 import {
-  call, codexLog, codexScript, type Env, fakeCodex, fakeLog, git, newEnv, newRepo, putTask, runCli, script, serve, stop, temp, turnsStarted, waitFor, jobPrompt,
+  call, codexLog, codexScript, type Env, fakeCodex, fakeLog, git, newEnv, newRepo, putTask, runCli, script, serve, stop, task, temp, turnsStarted, waitFor, jobPrompt,
 } from './support/harness.js';
 import { startFakeForge } from './support/fake-forge.js';
 import { mrTurn, worktreeOf } from './support/handoff.js';
@@ -287,6 +290,180 @@ test('usage limits, Pause and Resume: each park holds its record\'s reset (parse
   } finally {
     await stop(served);
   }
+});
+
+// SF-407: an expired Claude login in a turn of the factory's own workspace (FACTORY_WORKSPACE).
+// The turn as SDK 0.3.316 ends it (fake-claude's loginExpired), and the usage limit before it.
+const LOGIN_TURN = { loginExpired: {} };
+const LIMIT_TURN = { subtype: 'error_during_execution', errors: ["You've hit your limit · try again in 2 hours"] };
+
+// The login scenario on the engine of extra (SF_TEST_ENGINE): an ordinary usage limit keeps its
+// route; three parks (resume-then-queue, resume-only, then wait and Resume now), each two minutes
+// from its paused.at, holding the slot and the queue and resumed by a fresh process on the session;
+// the fourth failure stops the job; Go on counts again; times older than 30 minutes drop out; a
+// spent budget again, then Restart counts again.
+async function loginScenario(name: string, extra: Record<string, string>): Promise<void> {
+  const env = await newEnv(name, extra);
+  const repo = await newRepo(env, `${name}-repo`, false);
+  await saveRegistry({ workspaces: { [FACTORY_WORKSPACE]: { read_checkout: repo, work_checkout: repo } } }, env.config);
+  await writeTask({ name: FACTORY_WORKSPACE, readCheckout: repo, workCheckout: repo }, 'S-1', task('S-1', 'Login'), new JobStore(env.state));
+  await script(env, [LIMIT_TURN, LOGIN_TURN, LOGIN_TURN, LOGIN_TURN, LOGIN_TURN, LOGIN_TURN, LOGIN_TURN, LOGIN_TURN, LOGIN_TURN]);
+  const jobs = new JobStore(env.state);
+  const dir = jobs.dir(FACTORY_WORKSPACE, 'S-1');
+  const read = async (): Promise<import('../src/jobs.js').Job> => (await jobs.read(FACTORY_WORKSPACE, 'S-1'))!;
+  const parked = async (other?: string): Promise<import('../src/jobs.js').Job> => {
+    await until('the park', async () => {
+      const job = await jobs.read(FACTORY_WORKSPACE, 'S-1');
+      return job?.state === 'waiting_limit' && job.paused?.at !== other;
+    });
+    return read();
+  };
+  const stopped = async (): Promise<import('../src/jobs.js').Job> => {
+    await until('the stop', async () => (await jobs.read(FACTORY_WORKSPACE, 'S-1'))?.state === 'needs_human');
+    return read();
+  };
+  // A login park: two minutes from its paused.at, retries counted with it last, its record parked
+  // with the usual provider_limit, the slot and the queue held.
+  const loginPark = async (job: import('../src/jobs.js').Job, retries: number): Promise<void> => {
+    assert.deepEqual([job.limit?.provider, job.limit?.kind, job.paused?.from, job.paused?.step, job.error], ['claude', 'login', 'working', 'turn', undefined]);
+    assert.equal(Date.parse(job.limit!.resets_at) - Date.parse(job.paused!.at), 2 * 60_000);
+    assert.equal(job.login_retries?.length, retries);
+    assert.equal(job.login_retries!.at(-1), job.paused!.at);
+    const made = (await records(dir)).at(-1)!;
+    assert.deepEqual([made.implementer.outcome, made.implementer.disposition, made.implementer.provider_limit], ['usage_limit', 'parked', { provider: 'claude', resets_at: job.limit!.resets_at }]);
+    const queue = (await runCli(env, ['queue', 'list'])).stdout;
+    assert.match(queue, /^running: 1$/m);
+    assert.match(queue, /^usage limit: 1 parked job holds the queue, resets at /m);
+  };
+  // The reset due: once the parked runner exited, resets_at moved into the past in job.json and the
+  // rule set again, which runs a pass of the run queue.
+  const due = async (rule: string): Promise<void> => {
+    await until('the parked runner to exit', async () => !(await exists(join(dir, 'runner.pid'))));
+    const job = await read();
+    await jobs.write({ ...job, limit: { ...job.limit!, resets_at: new Date(Date.now() - 1000).toISOString() } });
+    const set = await runCli(env, ['queue', 'on-limit', rule]);
+    assert.equal(set.code, 0, set.stderr);
+  };
+  // The last Implementer run: a new process resuming the job's session.
+  const resumed = async (runs: number, session: string): Promise<void> => {
+    const log = await fakeLog(env);
+    assert.equal(log.length, runs);
+    assert.equal(log.at(-1)!.sessionId, session);
+    assert.ok(log.at(-1)!.argv.includes(`--resume=${session}`), 'the run resumes the job\'s session');
+  };
+  const minutesAgo = (minutes: number): string => new Date(Date.now() - minutes * 60_000).toISOString();
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: FACTORY_WORKSPACE, ticket: 'S-1' });
+    // A usage limit keeps its route here too: its parsed reset, no kind, nothing counted.
+    const limited = await parked();
+    assert.deepEqual([limited.limit?.kind, limited.login_retries], [undefined, undefined]);
+    assert.equal(Date.parse(limited.limit!.resets_at) - Date.parse(limited.paused!.at), 2 * 3600_000);
+    const session = limited.session_id!;
+    assert.equal(typeof session, 'string');
+    assert.equal((await runCli(env, ['resume', FACTORY_WORKSPACE, 'S-1'])).code, 0);
+    const first = await parked(limited.paused!.at);
+    await loginPark(first, 1);
+    await resumed(2, session);
+    // resume-then-queue resumes it.
+    await due('resume-then-queue');
+    const second = await parked(first.paused!.at);
+    await loginPark(second, 2);
+    assert.deepEqual(second.login_retries, [first.paused!.at, second.paused!.at]);
+    assert.equal(second.session_id, session);
+    await resumed(3, session);
+    // resume-only resumes it.
+    await due('resume-only');
+    const third = await parked(second.paused!.at);
+    await loginPark(third, 3);
+    await resumed(4, session);
+    // wait marks the retry due and holds; Resume now keeps the history, so the fourth failure in the
+    // window stops the job as an ordinary failed turn.
+    await due('wait');
+    await until('the retry to be due', async () => (await read()).limit?.reset_seen === true);
+    assert.deepEqual([(await read()).state, (await read()).login_retries], ['waiting_limit', third.login_retries]);
+    assert.equal((await runCli(env, ['resume', FACTORY_WORKSPACE, 'S-1'])).code, 0);
+    const spent = await stopped();
+    assert.deepEqual(spent.error, { code: 'session_failed', message: LOGIN_EXHAUSTED_MESSAGE });
+    assert.deepEqual(spent.login_retries, third.login_retries);
+    let made = (await records(dir)).at(-1)!;
+    assert.deepEqual([made.implementer.outcome, made.implementer.disposition, made.implementer.provider_limit], ['execution_error', 'stopped', null]);
+    await resumed(5, session);
+    // Go on: the retries count again.
+    const said = await runCli(env, ['say', FACTORY_WORKSPACE, 'S-1', 'Go on.']);
+    assert.equal(said.code, 0, said.stderr);
+    const renewed = await parked(third.paused!.at);
+    await loginPark(renewed, 1);
+    // Times older than 30 minutes no longer count at the next park.
+    await until('the parked runner to exit', async () => !(await exists(join(dir, 'runner.pid'))));
+    await jobs.write({ ...renewed, login_retries: [minutesAgo(45), minutesAgo(31), renewed.paused!.at] });
+    await due('resume-then-queue');
+    const expired = await parked(renewed.paused!.at);
+    await loginPark(expired, 2);
+    assert.deepEqual(expired.login_retries, [renewed.paused!.at, expired.paused!.at]);
+    // Three in the window again: the next failure stops; Restart claims the job with none counted.
+    await until('the parked runner to exit', async () => !(await exists(join(dir, 'runner.pid'))));
+    await jobs.write({ ...expired, login_retries: [minutesAgo(3), minutesAgo(2), expired.paused!.at] });
+    await due('resume-then-queue');
+    assert.deepEqual((await stopped()).error, { code: 'session_failed', message: LOGIN_EXHAUSTED_MESSAGE });
+    made = (await records(dir)).at(-1)!;
+    assert.equal(made.implementer.outcome, 'execution_error');
+    await until('the stopped runner to exit', async () => !(await exists(join(dir, 'runner.pid'))));
+    const restarted = await runCli(env, ['restart', FACTORY_WORKSPACE, 'S-1']);
+    assert.equal(restarted.code, 0, restarted.stdout + restarted.stderr);
+    const fresh = await parked(expired.paused!.at);
+    await loginPark(fresh, 1);
+  } finally {
+    await stop(served);
+  }
+}
+
+test('an expired Claude login in the factory\'s workspace, classic engine: parks for two minutes holding the slot and the queue, goes on by itself on the same session three times per 30 minutes, then stops for the user; Go on and Restart count again', async () => {
+  await loginScenario('runner-login-classic', {});
+});
+
+test('an expired Claude login in the factory\'s workspace, workflow engine: the same parks, resets, stop, Go on and Restart through the workflow\'s reset', async () => {
+  await loginScenario('runner-login-workflow', WORKFLOW);
+});
+
+test('an expired Claude login outside the factory\'s workspace stops as an ordinary failed turn after an ordinary usage limit park; neither its token nor its credentials path is stored', async () => {
+  const env = await newEnv('runner-login-app');
+  const repo = await newRepo(env, 'runner-login-app-repo', false);
+  await putTask(env, repo, 'A-1', 'Login elsewhere');
+  const token = `sk-ant-oat01-${'Zq9x'.repeat(12)}`;
+  // A relocated config directory whose name holds a space: the whole path goes.
+  const credentials = join(env.home, 'claude config', '.credentials.json');
+  await script(env, [LIMIT_TURN, { loginExpired: { append: ` Token ${token} read from ${credentials}` } }]);
+  const jobs = new JobStore(env.state);
+  const dir = jobs.dir('app', 'A-1');
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'A-1' });
+    await until('the park', async () => (await jobs.read('app', 'A-1'))?.state === 'waiting_limit');
+    const limited = (await jobs.read('app', 'A-1'))!;
+    assert.deepEqual([limited.limit?.provider, limited.limit?.kind, limited.login_retries], ['claude', undefined, undefined]);
+    assert.equal(Date.parse(limited.limit!.resets_at) - Date.parse(limited.paused!.at), 2 * 3600_000);
+    assert.equal((await runCli(env, ['resume', 'app', 'A-1'])).code, 0);
+    await until('the stop', async () => (await jobs.read('app', 'A-1'))?.state === 'needs_human');
+    await until('the runner to exit', async () => !(await exists(join(dir, 'runner.pid'))));
+  } finally {
+    await stop(served);
+  }
+  const job = (await jobs.read('app', 'A-1'))!;
+  assert.equal(job.error?.code, 'turn_failed');
+  assert.match(job.error!.message, /^The turn ended with success: Failed to authenticate\. API Error: 401 OAuth token has expired\. .* Token \[redacted\] read from \[redacted\]$/);
+  assert.deepEqual([job.limit, job.login_retries], [undefined, undefined]);
+  const made = await records(dir);
+  assert.deepEqual(made.map(brief), ['implementation/usage_limit/parked/1', 'implementation/execution_error/stopped/1']);
+  const files = ['events.jsonl', 'job.json', 'runner.log', ...made.map((record) => record.ref.path)];
+  for (const name of files) {
+    const text = await readFile(join(dir, name), 'utf8');
+    assert.ok(!text.includes(token), `${name} holds the token`);
+    assert.ok(!text.includes(credentials), `${name} holds the credentials path`);
+    assert.ok(!text.includes('claude config'), `${name} holds part of the credentials path`);
+  }
+  // The failed result reached events.jsonl, scrubbed.
+  assert.match(await readFile(join(dir, 'events.jsonl'), 'utf8'), /OAuth token has expired\. [^"]* Token \[redacted\] read from \[redacted\]/);
 });
 
 test('fix rounds: a resumed session in a new runner has no USD baseline for its first turn; a fresh fix round\'s session starts from 0', async () => {

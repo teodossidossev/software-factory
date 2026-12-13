@@ -12,7 +12,7 @@ import { FactoryError } from './errors.js';
 
 export const STATE_VERSION_FILE = 'state-version';
 // The format this release reads and writes.
-export const STATE_VERSION = 13;
+export const STATE_VERSION = 14;
 
 // One step of the format: the state written at version from becomes the state of version from + 1.
 export interface Migration {
@@ -67,6 +67,11 @@ export const MIGRATIONS: readonly Migration[] = [
   // claimed on the classic engine and one without canary_revision is no canary, so nothing is
   // rewritten.
   { from: 12, run: async () => undefined },
+  // 13 → 14: job.json may hold limit.kind (login: a park on an expired Claude login) and
+  // login_retries (the times of those parks), which an older factory's strict schema refuses. A
+  // limit without kind is a usage limit and a job without login_retries has no such park counted,
+  // so nothing is rewritten.
+  { from: 13, run: async () => undefined },
 ];
 
 export interface StateVersionOptions {

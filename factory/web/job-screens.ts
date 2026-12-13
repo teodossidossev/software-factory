@@ -104,10 +104,10 @@ function pausedNext(job: JobRow): string {
   return `${again}; Restart starts the ticket again from its current Task file`;
 }
 
-// What moves a job parked on a usage limit on.
+// What moves a job parked on a usage limit or an expired Claude login (its retry time is in its sentence) on.
 function parkedNext(job: JobRow): string {
   const turn = job.paused?.from === 'working';
-  if (job.limit?.reset_seen === true) {
+  if (job.limit?.reset_seen === true || job.limit?.kind === 'login') {
     return `Resume now goes on${turn ? ' (with your message, if you write one below)' : ''}`;
   }
   return `The factory resumes it then; Resume now goes on before the reset${turn ? ' (with your message, if you write one below)' : ''}`;

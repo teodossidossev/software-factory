@@ -11,15 +11,43 @@ export interface UsageLimit {
   provider: LimitProvider;
   // The reset as ISO UTC; null when the message gives none that parses.
   resets_at: string | null;
+  // login: an expired Claude login (loginExpired), not a plan's limit; absent: a usage limit.
+  kind?: 'login';
 }
 
 // How long a job parked on a usage limit without a parsed reset time waits before the run queue tries it again.
 export const LIMIT_RETRY_MS = 30 * 60_000;
+// How long a job parked on an expired Claude login waits before the run queue tries it again.
+export const LOGIN_RETRY_MS = 2 * 60_000;
 
 // The limit a park records, seen at at (ISO): its provider and an absolute reset, the parsed one or
-// else at + LIMIT_RETRY_MS. The Implementer's settlement and the park share it, so both hold the same reset.
-export function resolveParkLimit(limit: UsageLimit, at: string): { provider: LimitProvider; resets_at: string } {
-  return { provider: limit.provider, resets_at: limit.resets_at ?? new Date(Date.parse(at) + LIMIT_RETRY_MS).toISOString() };
+// else at + LIMIT_RETRY_MS (a login's: at + LOGIN_RETRY_MS), and a login's kind. The Implementer's
+// settlement and the park share it, so both hold the same reset.
+export function resolveParkLimit(limit: UsageLimit, at: string): { provider: LimitProvider; resets_at: string; kind?: 'login' } {
+  const retry = limit.kind === 'login' ? LOGIN_RETRY_MS : LIMIT_RETRY_MS;
+  return {
+    provider: limit.provider, resets_at: limit.resets_at ?? new Date(Date.parse(at) + retry).toISOString(),
+    ...(limit.kind === 'login' ? { kind: 'login' as const } : {}),
+  };
+}
+
+// The phrase of Claude Code's expired OAuth login, and its HTTP status.
+const LOGIN_PHRASE = 'OAuth token has expired';
+const LOGIN_STATUS = 401;
+// The status in the text: a standalone 401 at the start of the line or right after "API Error:".
+const LOGIN_STATUS_TEXT = /^(?:.*?\bAPI Error:\s*)?401(?!\w|\.\d)/;
+
+// An expired Claude login in a failed turn's diagnostics (text: its diagnostic lines, only the first
+// read; status: the structured HTTP status, when the SDK gave one): the exact phrase on the first
+// line and the status 401, structured when given (another one vetoes), else written as a standalone
+// 401 at the start of that line or right after "API Error:". Undefined otherwise.
+export function loginExpired(text: string, status?: number | null): UsageLimit | undefined {
+  const first = text.split('\n', 1)[0] ?? '';
+  if (!first.includes(LOGIN_PHRASE)) {
+    return undefined;
+  }
+  const statusSeen = status === undefined || status === null ? LOGIN_STATUS_TEXT.test(first.trimStart()) : status === LOGIN_STATUS;
+  return statusSeen ? { provider: 'claude', resets_at: null, kind: 'login' } : undefined;
 }
 
 // The pattern of each source's usage-limit message.

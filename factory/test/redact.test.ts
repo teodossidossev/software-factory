@@ -3,7 +3,7 @@
 // reviewer's output, redacted in its free-text fields only.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { Redactor, WITHHELD } from '../src/redact.js';
+import { Redactor, scrubCredentials, WITHHELD } from '../src/redact.js';
 
 const WORKTREE = '/work/tree';
 const ENV = {
@@ -366,4 +366,81 @@ test('output (SF-125): a reviewer\'s free text loses keys, long environment valu
   });
   // Never withheld whole, whatever it names.
   assert.equal(new Redactor({ cwd: WORKTREE, env, home: '/home/alice' }).output({ summary: 'It reads ~/.codex/auth.json.' }).summary, 'It reads ~/.codex/auth.json.');
+});
+
+// SF-407: a failure of an expired Claude login loses the login's token and its credentials file's
+// path, wherever the config directory is, before it is stored or shown.
+const TOKEN = `sk-ant-oat01-${'Qw7e'.repeat(10)}`;
+
+test('scrubCredentials and Redactor.text remove an sk-ant-oat token and the complete path of a credentials file, default or relocated', () => {
+  const cases: Array<[string, string]> = [
+    [`Failed: token ${TOKEN} expired`, 'Failed: token [redacted] expired'],
+    ['Could not read ~/.claude/.credentials.json.', 'Could not read [redacted].'],
+    ['open /home/alice/.claude/.credentials.json: EACCES', 'open [redacted]: EACCES'],
+    // A relocated path with spaces in its directory names goes as a whole, quoted or not, from its
+    // start (~, $VAR or /), never across the path before it or a newline.
+    ['config at "/srv/claude config/x/.credentials.json"', 'config at "[redacted]"'],
+    ['read /tmp/a and /srv/claude config/x y/.credentials.json failed', 'read /tmp/a and [redacted] failed'],
+    ['Could not read ~/My Claude/.credentials.json.', 'Could not read [redacted].'],
+    ['at $CLAUDE_CONFIG_DIR/sub\tdir/.credentials.json', 'at [redacted]'],
+    ['first /a b\nx/.credentials.json', 'first /a b\n[redacted]'],
+    ['CLAUDE_CONFIG_DIR=/opt/cfg/claude (/opt/cfg/claude/.credentials.json)', 'CLAUDE_CONFIG_DIR=/opt/cfg/claude ([redacted])'],
+    // Ordinary paths stay: another file of the config directory, and a credentials file that is not the dotfile.
+    ['read /home/alice/.claude/settings.json and /work/tree/credentials.json and /x/.credentials.json.bak', 'read /home/alice/.claude/settings.json and /work/tree/credentials.json and /x/.credentials.json.bak'],
+    ['sk-short stays', 'sk-short stays'],
+  ];
+  for (const [text, expected] of cases) {
+    assert.equal(scrubCredentials(text), expected, text);
+    assert.equal(redactor({ HOME: '/home/alice' }).text(text), expected, text);
+  }
+  // Nothing of a spaced path is left, by either.
+  const spaced = '/srv/claude config/x y/.credentials.json';
+  for (const shown of [scrubCredentials(`open ${spaced}: EACCES`), redactor({ HOME: '/home/alice' }).text(`open ${spaced}: EACCES`)]) {
+    for (const part of ['/srv', 'claude config', 'x y', '.credentials.json']) {
+      assert.ok(!shown.includes(part), `${shown} keeps ${part}`);
+    }
+  }
+});
+
+test('scrubCredentials applies only the sk- pattern and the credentials-file path: the other key forms of Redactor.text stay, so ordinary code and logs in the stream are not mangled', () => {
+  const others = [
+    'Authorization: Bearer abc123def456ghi',
+    'OPENAI_API_KEY=opaque-value-1234567890',
+    '{"access_token": "value-1"}',
+    'const apiKey = "value-2";',
+    'https://user:pass@example.com/x',
+    'ghp_abcdefghijklmnopqrstuvwxyz0123',
+    'eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.signature',
+  ];
+  for (const text of others) {
+    assert.equal(scrubCredentials(text), text, text);
+    assert.notEqual(redactor({ HOME: '/home/alice' }).text(text), text, text);
+  }
+});
+
+test('the path of a credentials file is matched once along a long line without separators', () => {
+  const long = `${'a'.repeat(1_000_000)}/.credentials.json`;
+  const started = Date.now();
+  assert.equal(scrubCredentials(long), '[redacted]');
+  assert.equal(scrubCredentials('b'.repeat(1_000_000)).length, 1_000_000);
+  // Long lines of words after a path start, or of many path starts, are scanned once too.
+  for (const line of [`/a${' b'.repeat(500_000)}`, '/x '.repeat(300_000), `/a ${'word '.repeat(200_000)}`]) {
+    assert.equal(scrubCredentials(line), line);
+  }
+  // Long runs of spaces or tabs after a path start, with no credentials file after them: each run
+  // splits one way only, by scrubCredentials and by Redactor.text.
+  const padded = [
+    `/a${' '.repeat(40)}y`,
+    `$x${'\t'.repeat(40)}|`,
+    `| /path${' '.repeat(40)} |`,
+    // Aligned columns of paths, and tab-separated lines.
+    Array.from({ length: 2000 }, (_, row) => `/src/file${row}.ts${' '.repeat(40)}/dist/file${row}.js${' '.repeat(40)}${row} B`).join('\n'),
+    Array.from({ length: 2000 }, (_, row) => `/data/${row}\t\t\t\tname ${row}\t\t\t\t\t\tvalue\t\t\t\t~/x`).join('\n'),
+  ];
+  const text = redactor({ HOME: '/home/alice' });
+  for (const line of padded) {
+    assert.equal(scrubCredentials(line), line);
+    assert.equal(text.text(line), line);
+  }
+  assert.ok(Date.now() - started < 2000);
 });

@@ -302,13 +302,18 @@ const jobSchema = z.strictObject({
   paused: z.strictObject({ from: z.enum(PAUSABLE_STATES), step: z.enum(PAUSE_STEPS).nullable(), at: timestamp }).optional(),
   // While waiting_limit: whose usage limit the session hit and when the run queue goes on
   // (the parsed reset, else paused.at + 30 minutes); reset_seen once that time passed under the
-  // rule wait (the user resumes), with when the user was told.
+  // rule wait (the user resumes), with when the user was told. kind login: an expired Claude login
+  // (paused.at + 2 minutes); absent: a usage limit.
   limit: z.strictObject({
     provider: z.enum(['claude', 'codex']),
     resets_at: timestamp,
+    kind: z.literal('login').optional(),
     reset_seen: z.literal(true).optional(),
     notified_at: timestamp.optional(),
   }).optional(),
+  // The paused.at of the job's parks on an expired Claude login in the last 30 minutes, as the last
+  // park kept them (src/execution/implementer-adapter.ts's loginRecovery); absent: none.
+  login_retries: z.array(timestamp).max(3).optional(),
   // The continuations the factory sent by itself in the Implementer's current chain of turns, after
   // a turn limit, and how many the chain may have; absent once a new chain starts.
   turn_limit: z.strictObject({ continued: z.number().int().min(1), allowed: z.number().int().min(0) }).optional(),

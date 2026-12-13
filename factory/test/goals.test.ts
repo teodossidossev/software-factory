@@ -238,6 +238,79 @@ test('the first write: the earliest recorded write before the first Start (a wri
   assert.deepEqual([payload.engines.classic[0]!.to_merge.estimated, payload.engines.classic[0]!.to_ready.estimated], [1, 0]);
 });
 
+test('overview: 12 local Mondays newest first, each first landing in the factory or the product group (a removed workspace and both registry flag values in product), empty Mondays, medians from the first Start over valid intervals only, the selection\'s actions and series, an older first pointed week; the workspace filter first', async () => {
+  const env = await newEnv('goals-overview');
+  const jobs = new JobStore(env.state);
+  // The registry marks app a product and web not one: the groups never read it.
+  await mkdir(env.config, { recursive: true });
+  await writeFile(join(env.config, 'workspaces.json'), JSON.stringify({ app: { path: '/srv/app', product: true }, web: { path: '/srv/web', product: false } }));
+  const landed = async (workspace: string, name: string, record: Partial<Job>, ready: string | null, landing: string, extra: Array<Record<string, unknown>> = []): Promise<void> => {
+    const ticket = name.split('.')[0]!;
+    await makeJob(jobs, workspace, name, job(workspace, ticket, { user_actions: true, ...record }), [1]);
+    if (ready !== null) {
+      await event(jobs, workspace, name, ready, state('ready_for_human_review'));
+    }
+    for (const record of extra) {
+      await event(jobs, workspace, name, on('2026-11-09', '11:30'), record);
+    }
+    await event(jobs, workspace, name, landing, onTarget);
+  };
+  const say = { type: 'user_action', action: 'say' };
+  // The factory's week of 2026-11-09: S-1 ready after 3 h and landed after 24 h, with two Says; S-2
+  // without points never ready, landed after 10 h; S-3's ready before its Start (backwards), landed
+  // after 1 h.
+  await landed('software-factory', 'S-1', { points: 2, created_at: on('2026-11-09', '09:00') }, on('2026-11-09', '12:00'), on('2026-11-10', '09:00'), [say, say]);
+  await landed('software-factory', 'S-2', { created_at: on('2026-11-09', '10:00') }, null, on('2026-11-09', '20:00'));
+  await landed('software-factory', 'S-3', { points: 1, created_at: on('2026-11-09', '15:00') }, on('2026-11-09', '14:00'), on('2026-11-09', '16:00'));
+  // The product workspaces' same week: app's A-1 (2 h, 48 h, a quick fix) and web's W-1 without
+  // points (4 h, 12 h).
+  await landed('app', 'A-1', { points: 3, created_at: on('2026-11-09', '09:00') }, on('2026-11-09', '11:00'), on('2026-11-11', '09:00'), [{ type: 'quick_fix', action: 'asked', from: 'ready_for_human_review' }]);
+  await landed('web', 'W-1', { created_at: on('2026-11-10', '09:00') }, on('2026-11-10', '13:00'), on('2026-11-10', '21:00'));
+  // old: a removed workspace, only an archived run of O-1, landed in the week of 2026-10-26 after 24 h.
+  await landed('old', 'O-1.20261026T070000Z', { points: 1, created_at: on('2026-10-26', '09:00') }, null, on('2026-10-27', '09:00'));
+  // app's A-0, one point, landed in July: before the overview's weeks, still its first pointed week.
+  await landed('app', 'A-0', { points: 1, created_at: on('2026-07-01', '09:00') }, null, on('2026-07-01', '10:00'));
+
+  const goals = new Goals(env.state, jobs, { now: () => NOW });
+  const all = await goals.compute({ workspace: null });
+  const { overview } = all;
+  assert.equal(overview.first_pointed_week, '2026-06-29');
+  assert.deepEqual(overview.weeks.map((week) => week.week), [
+    '2026-11-09', '2026-11-02', '2026-10-26', '2026-10-19', '2026-10-12', '2026-10-05', '2026-09-28', '2026-09-21', '2026-09-14', '2026-09-07', '2026-08-31', '2026-08-24',
+  ]);
+  const [current, empty, older] = overview.weeks;
+  // Factory: landed medians of 24, 10 and 1 h; to ready S-1's 3 h alone (S-2 never ready, S-3 backwards).
+  assert.deepEqual(current!.factory, { completed: 3, median_start_to_ready_h: 3, median_start_to_landed_h: 10 });
+  // Product: app and web alike, the even median the mean of the middle two.
+  assert.deepEqual(current!.product, { completed: 2, median_start_to_ready_h: 3, median_start_to_landed_h: 30 });
+  // The selection's aggregates are the week's: three actions over five landed Tasks.
+  const week = all.weeks.find((row) => row.week === '2026-11-09')!;
+  assert.deepEqual(current!.actions, { say: 2, settle: 0, accept: 0, quick_fix: 1 });
+  assert.deepEqual([current!.actions_per_task, current!.actions_partial], [3 / 5, 0]);
+  assert.deepEqual([current!.claude_usd, current!.to_ready, current!.to_merge], [week.claude_usd, week.to_ready, week.to_merge]);
+  // An empty Monday: nothing landed, no medians, no actions per Task, no series coverage.
+  assert.deepEqual([empty!.factory, empty!.product], [{ completed: 0, median_start_to_ready_h: null, median_start_to_landed_h: null }, { completed: 0, median_start_to_ready_h: null, median_start_to_landed_h: null }]);
+  assert.deepEqual([empty!.actions_per_task, empty!.actions, empty!.claude_usd.covered, empty!.to_merge.covered], [null, { say: 0, settle: 0, accept: 0, quick_fix: 0 }, null, null]);
+  // The removed workspace's archived landing is a product one; never ready, its ready median null.
+  assert.deepEqual(older!.product, { completed: 1, median_start_to_ready_h: null, median_start_to_landed_h: 24 });
+  assert.equal(older!.factory.completed, 0);
+  // Mondays before the first landing in the window and after the last are empty too.
+  assert.ok(overview.weeks.slice(3).every((row) => row.factory.completed + row.product.completed === 0));
+
+  // The workspace filter comes first: the factory alone, then web alone (no points anywhere), then
+  // the removed workspace.
+  const factory = await goals.compute({ workspace: 'software-factory' });
+  assert.deepEqual([factory.overview.weeks[0]!.factory.completed, factory.overview.weeks.every((row) => row.product.completed === 0), factory.overview.first_pointed_week], [3, true, '2026-11-09']);
+  assert.equal(factory.overview.weeks[0]!.actions_per_task, 2 / 3);
+  const web = await goals.compute({ workspace: 'web' });
+  assert.deepEqual([web.overview.weeks[0]!.product, web.overview.weeks.every((row) => row.factory.completed === 0), web.overview.first_pointed_week], [{ completed: 1, median_start_to_ready_h: 4, median_start_to_landed_h: 12 }, true, null]);
+  const old = await goals.compute({ workspace: 'old' });
+  assert.deepEqual([old.overview.weeks[2]!.product.completed, old.overview.weeks[0]!.product.completed, old.overview.first_pointed_week], [1, 0, '2026-10-26']);
+  // Nothing landed in the selection: still 12 empty Mondays.
+  const none = await goals.compute({ workspace: 'nobody' });
+  assert.deepEqual([none.weeks, none.overview.weeks.length, none.overview.weeks[0]!.week, none.overview.first_pointed_week], [[], 12, '2026-11-09', null]);
+});
+
 test('answers and approvals: a stop paired with the first linked Say of its own run, duplicates, malformed, missing and backwards pairs; tagged receipts through the landing, general ones left out; one approval per revision; unpointed counts and the denominators; the workspace filter', async () => {
   const env = await newEnv('goals-answers');
   const jobs = new JobStore(env.state);

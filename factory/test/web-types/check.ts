@@ -296,6 +296,9 @@ export interface Checks {
   GoalsEngine: Same<GoalsEngine, Goals.GoalsEngine>;
   GoalsEngines: Copy<GoalsEngines, ServerGoals['engines']>;
   GoalsTicketRef: Copy<GoalsTicketRef, ServerGoals['coverage']['undated'][number]>;
+  GoalsGroupWeek: Copy<GoalsGroupWeek, ServerGoals['overview']['weeks'][number]['factory']>;
+  GoalsOverviewWeek: Copy<GoalsOverviewWeek, ServerGoals['overview']['weeks'][number]>;
+  GoalsOverview: Copy<GoalsOverview, ServerGoals['overview']>;
   GoalsPayload: Copy<GoalsPayload, ServerGoals>;
   BudgetCalibrationRow: Copy<BudgetCalibrationRow, NonNullable<ServerGoals['budget_calibration']>['rows'][number]>;
   BudgetCalibration: Copy<BudgetCalibration, NonNullable<ServerGoals['budget_calibration']>>;

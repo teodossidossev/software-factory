@@ -7,7 +7,7 @@ import { readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import type { McpServerConfig, Options, SandboxSettings, SDKMessage, SDKResultMessage, SettingSource } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod/v4';
-import { type ImageRef, promptInput } from './attachments.js';
+import { type PromptImage, promptInput } from './attachments.js';
 import { type ClaudeAttemptUsage, claudeUsage } from './claude-usage.js';
 import type { ReviewEffort } from './config.js';
 import { type DecisionDocs, reviewDecisionLines } from './decisions.js';
@@ -306,9 +306,10 @@ export interface ReviewOptions {
   // Every SDK message of the session, in order, awaited before the next one; a failing
   // call changes nothing of the outcome.
   onMessage?: (message: SDKMessage) => Promise<void>;
-  // The Task's images: their image blocks follow the prompt in the session's user message,
-  // each after a line naming it, as for the Implementer.
-  images?: ImageRef[] | undefined;
+  // The Task's images, or images its caller verified (the last review's dashboard screenshots):
+  // their image blocks follow the prompt in the session's user message, each after a line naming
+  // it, as for the Implementer.
+  images?: PromptImage[] | undefined;
   // Builds the session's path denials (src/sandbox-denials.ts) for the temporary folder
   // runStructuredSession makes: their tools, sandbox lists, claudeTmp and hooks go into the fields
   // below. Its error is the one runStructuredSession throws (the session's refusal before it starts).

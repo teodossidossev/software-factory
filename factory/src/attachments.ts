@@ -389,6 +389,19 @@ export interface ImageRef {
   path: string;
 }
 
+// One image of a prompt that its caller has read and verified already (the dashboard's screenshots,
+// src/dashboard-screenshots.ts verifiedScreenshots): its name and alt text, its type and its bytes,
+// sent as they are; no file is read for it.
+export interface VerifiedImage {
+  name: string;
+  alt: string;
+  type: AttachmentType;
+  data: Buffer;
+}
+
+// An image of a prompt: a file the factory reads when the message is sent, or verified bytes.
+export type PromptImage = ImageRef | VerifiedImage;
+
 // The sha256 of bytes, in hex.
 const sha256Of = (data: Uint8Array): string => createHash('sha256').update(data).digest('hex');
 
@@ -493,13 +506,14 @@ export function imageRefs(ticket: string, dir: string, attachments: readonly Job
 
 // The content of a user message with images: the prompt text, then per image a line naming it and
 // its image block (base64, its media type), in order. The files are read here, when the message is
-// sent.
-export async function imageContent(prompt: string, images: readonly ImageRef[]): Promise<Array<Record<string, unknown>>> {
+// sent; verified bytes go as they are.
+export async function imageContent(prompt: string, images: readonly PromptImage[]): Promise<Array<Record<string, unknown>>> {
   const content: Array<Record<string, unknown>> = [{ type: 'text', text: prompt }];
   for (const image of images) {
-    const data = await readFile(image.path);
+    const verified = 'data' in image;
+    const data = verified ? image.data : await readFile(image.path);
     content.push(
-      { type: 'text', text: `Image ${image.ticket}/${image.name} ("${image.alt}"), referenced in the Task file:` },
+      { type: 'text', text: verified ? `Image ${image.name} ("${image.alt}"):` : `Image ${image.ticket}/${image.name} ("${image.alt}"), referenced in the Task file:` },
       { type: 'image', source: { type: 'base64', media_type: image.type, data: data.toString('base64') } },
     );
   }
@@ -510,7 +524,7 @@ export async function imageContent(prompt: string, images: readonly ImageRef[]):
 // with imageContent (the files read now, so a missing one fails here, not inside the SDK), given as
 // a stream that stays open until done() (the turn's result, or its end), as the SDK keeps its input
 // open for a string prompt.
-export async function promptInput(prompt: string, images: readonly ImageRef[] | undefined): Promise<{ prompt: string | AsyncIterable<SDKUserMessage>; done: () => void }> {
+export async function promptInput(prompt: string, images: readonly PromptImage[] | undefined): Promise<{ prompt: string | AsyncIterable<SDKUserMessage>; done: () => void }> {
   if (images === undefined || images.length === 0) {
     return { prompt, done: () => {} };
   }

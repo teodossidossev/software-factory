@@ -21,9 +21,14 @@
 //   stops the job;
 // - tests, e2e: a check ended: its child completes; a failed or unavailable check settles the
 //   children after it as not run (MR preparation stops at the first check that does not pass, as the
-//   classic one does) and the join decides: a Tests or E2E Fix under its cap, or a stop;
-// - mr_text: the MR text is valid (MrPart.mrIdle, before the commit): its child completes, the join
-//   advances to the last review (completed from the classic one's result), the evidence check (the
+//   classic one does) and the join decides: a Tests or E2E Fix under its cap, or a stop; past the
+//   checks, the dashboard screenshots when the iteration changes the dashboard
+//   (dashboard_screenshots_required), else the MR text;
+// - dashboard_screenshots: the capture ended (DashboardScreenshotsStep): its pass bound to the very
+//   attempt it published, or its stop (dashboard_screenshots_missing); a frozen workflow without the
+//   step (MR text inside mr_prep) lets the classic continuation run unchanged;
+// - mr_text: the MR text is valid (MrPart.mrIdle, before the commit): its step (or, in a frozen
+//   workflow, its child of mr_prep) completes, the flow advances to the last review (completed from the classic one's result), the evidence check (the
 //   frozen quality floor: readCommandCheck and checkCommandEvidence of every required check, a
 //   reuse only on the same tree and command), then the commit, whose attempt (beginAttempt's id and
 //   start) the commit effect records;
@@ -40,6 +45,7 @@
 import { createHash } from 'node:crypto';
 import { readdir } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
+import { dashboardSelection } from '../dashboard-screenshots.js';
 import type { DecisionNote } from '../decision-records.js';
 import { readOwnBytes } from '../decision-settings.js';
 import { ATTEMPT_ID, readSource } from '../review-results.js';
@@ -70,13 +76,15 @@ import { checkCommandEvidence, readCommandCheck } from './workflow-command-adapt
 import { decisionRequestFor } from './workflow-decisions.js';
 
 // The classic boundaries a gate stands at.
-export type Boundary = 'turn' | 'review' | 'prepare' | 'tests' | 'e2e' | 'mr_text' | 'commit' | 'handover';
+export type Boundary = 'turn' | 'review' | 'prepare' | 'tests' | 'e2e' | 'dashboard_screenshots' | 'mr_text' | 'commit' | 'handover';
 
 // What the classic step ended with: the unified status, and for a review round asking for a Fix its
 // blocking findings.
 export interface StepOutcome {
   status: ResultStatus;
   findings?: ResultFinding[];
+  // The attempt id of the result the step published, bound as it is (the dashboard's capture).
+  attempt?: string;
   // The step never ran (the tests without a test command, a gate its gate level skipped), so it
   // published no result to bind.
   unpublished?: true;
@@ -114,7 +122,7 @@ export interface GateAnswer {
 // The action handlers each boundary ends (a step of them, or a parallel group of such steps).
 const ENDS: Readonly<Record<Boundary, readonly string[]>> = {
   turn: ['implement', 'fix'], review: ['claude_review', 'codex_gate'], prepare: ['clean', 'simplify'],
-  tests: ['tests', 'e2e', 'mr_text'], e2e: ['tests', 'e2e', 'mr_text'], mr_text: ['tests', 'e2e', 'mr_text'], commit: ['commit'], handover: ['handover'],
+  tests: ['tests', 'e2e', 'mr_text'], e2e: ['tests', 'e2e', 'mr_text'], dashboard_screenshots: ['dashboard_screenshots'], mr_text: ['tests', 'e2e', 'mr_text'], commit: ['commit'], handover: ['handover'],
 };
 
 // The stop of a workflow job whose workspace has no test command (ADR 0006: the required tests check
@@ -124,7 +132,7 @@ const NO_TEST_COMMAND = 'The workspace has no test command, so the required test
 // The unified result step each action handler's classic step publishes.
 const RESULT_STEP: Readonly<Record<string, BoundResultRef['step']>> = {
   implement: 'implementer', fix: 'implementer', claude_review: 'claude_review', codex_gate: 'codex_gate', simplify: 'simplify',
-  tests: 'tests', e2e: 'e2e', mr_text: 'mr_text', last_review: 'last_review', commit: 'commit', handover: 'handover',
+  tests: 'tests', e2e: 'e2e', dashboard_screenshots: 'dashboard_screenshots', mr_text: 'mr_text', last_review: 'last_review', commit: 'commit', handover: 'handover',
 };
 
 // The action handlers of the Implementer's turns (its session, no effort).
@@ -214,11 +222,14 @@ export class WorkflowSteps {
   // the registry holds it now, else none of its commands): a Fix due after a round or a check that
   // asked for one; the reviewers by the job's frozen choice and the config; the simplification pass
   // when the classic one ran on the iteration; the commands and the last review the workspace has;
-  // the hand-over as readyStep decided it.
+  // the hand-over as readyStep decided it; the dashboard screenshots when the iteration's files show
+  // pages of the factory's own dashboard (dashboardSelection; required when its files cannot be read).
   async #facts(job: Job, outcome: StepOutcome, boundary: Boundary, stop: ClassicStop): Promise<Record<string, boolean>> {
     const { config } = this.#ports.settings;
     const workspace: Partial<Workspace> = (await this.#ports.settings.resolve?.(job.workspace).catch(() => undefined)) ?? {};
+    const screenshots = await dashboardSelection(this.#ports.store.jobs, job, { name: job.workspace, product: workspace.product }).then((hashes) => hashes.length > 0, () => true);
     return {
+      dashboard_screenshots_required: screenshots,
       fix_due: (boundary === 'review' && outcome.status === 'findings') || ((boundary === 'tests' || boundary === 'e2e') && outcome.status === 'fail'),
       claude_review_eligible: config.review && claudeReviews(job),
       gate_eligible: config.gate.on,
@@ -255,6 +266,10 @@ export class WorkflowSteps {
     const workflow = snapshot.payload.workflow;
     const attempt = checkpoint?.position.attempt ?? null;
     if (checkpoint === undefined || checkpoint.superseded !== undefined) {
+      return go;
+    }
+    if (boundary === 'dashboard_screenshots' && !place(workflow.flow).some((placed) => handlerOf(workflow, placed.node.id) === 'dashboard_screenshots')) {
+      // A workflow frozen before the step (the MR text a child of mr_prep): the capture is classic's alone.
       return go;
     }
     const last = checkpoint.decisions.last;
@@ -317,7 +332,7 @@ export class WorkflowSteps {
     if (join === undefined) {
       const usage = boundary === 'turn' ? await this.#turnUsage(job) : {};
       const result: WorkflowResult = { stepId, attempt, status: outcome.status, findings: outcome.findings ?? [] };
-      if (!(await this.#bind(job, store, checkpoint, attempt, stepId))) {
+      if (outcome.unpublished !== true && !(await this.#bind(job, store, checkpoint, attempt, stepId, outcome.attempt))) {
         return { checkpoint, id: '', unbound: stepId };
       }
       checkpoint = await store.completeAttempt(result, usage, { facts });
@@ -466,7 +481,9 @@ export class WorkflowSteps {
   // attachment). readBoundResult reads it back for evaluateCommand and an Accept. True when bound, or
   // when the step publishes none (Clean, the evidence check); false when no readable sidecar started
   // inside the attempt's start-time bound: the caller does not route on it (fail closed, #unbound).
-  async #bind(job: Job, store: WorkflowCheckpointStore, checkpoint: WorkflowCheckpointV1, attempt: string, stepId: string): Promise<boolean> {
+  // published: the attempt id the classic step says it published (the dashboard's capture), bound
+  // only as that one.
+  async #bind(job: Job, store: WorkflowCheckpointStore, checkpoint: WorkflowCheckpointV1, attempt: string, stepId: string, published?: string): Promise<boolean> {
     const workflow = (await store.snapshot())!.payload.workflow;
     const step = RESULT_STEP[handlerOf(workflow, stepId) ?? ''];
     if (step === undefined || checkpoint.attempts[attempt]?.adapterAttempt !== undefined) {
@@ -474,7 +491,8 @@ export class WorkflowSteps {
     }
     const jobDir = store.jobDir;
     const iteration = job.iteration;
-    const known = step === 'commit' || step === 'handover' ? attempt : step === 'tests' || step === 'e2e' ? await this.#checkAttempt(job, step) : undefined;
+    const known = step === 'commit' || step === 'handover' ? attempt : step === 'tests' || step === 'e2e' ? await this.#checkAttempt(job, step)
+      : step === 'dashboard_screenshots' ? published : undefined;
     const sample = canonicalResultPath(step, iteration, 'X')!;
     const dir = join(jobDir, dirname(sample));
     const prefix = basename(sample).slice(0, basename(sample).indexOf('X'));

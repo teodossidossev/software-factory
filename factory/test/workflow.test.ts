@@ -145,9 +145,11 @@ test('classic: the tree in order, every step\'s fields, the parallel joins fille
             id: 'mr_prep', kind: 'parallel', join: 'all_pass', children: [
               { id: 'tests', executor: 'command', action: 'tests', timeout_ms: null, floor: 'tests', command: 'tests', lock: null, ports: [] },
               { id: 'e2e', executor: 'command', action: 'e2e', timeout_ms: null, when: when('e2e_configured'), floor: 'e2e', command: 'e2e', lock: null, ports: [] },
-              { id: 'mr_text', executor: 'claude', action: 'mr_text', model: null, session: { resume: 'implement' } },
             ],
           },
+          // After the checks, before the MR text: the dashboard screenshots, only where the iteration changes the dashboard.
+          { id: 'dashboard_screenshots', executor: 'builtin', action: 'dashboard_screenshots', when: when('dashboard_screenshots_required') },
+          { id: 'mr_text', executor: 'claude', action: 'mr_text', model: null, session: { resume: 'implement' } },
           { id: 'last_review', executor: 'claude', action: 'last_review', model: null, effort: null, timeout_ms: 600_000, when: when('last_review_configured'), session: 'fresh', optional: true, floor: 'review' },
           { id: 'evidence', executor: 'builtin', action: 'evidence', floor: 'evidence' },
         ],
@@ -156,7 +158,21 @@ test('classic: the tree in order, every step\'s fields, the parallel joins fille
       { id: 'handover', executor: 'builtin', action: 'handover', when: when('handover_due'), optional: true },
     ],
   });
-  assert.deepEqual(workflow.facts, ['fix_due', 'claude_review_eligible', 'gate_eligible', 'review_enabled', 'simplify_due', 'tests_configured', 'e2e_configured', 'last_review_configured', 'handover_due']);
+  assert.deepEqual(workflow.facts, ['fix_due', 'claude_review_eligible', 'gate_eligible', 'review_enabled', 'simplify_due', 'tests_configured', 'e2e_configured', 'last_review_configured', 'handover_due', 'dashboard_screenshots_required']);
+});
+
+test('classic: the Workflow page draws the dashboard screenshots after the checks and before the MR text, a builtin step under its fact', async () => {
+  const projection = projectWorkflowView('demo', await loadWorkflow('demo', await settings()));
+  const delivery = projection.nodes.filter((node) => node.parent === 'delivery').map((node) => node.id);
+  assert.deepEqual(delivery, ['mr_prep', 'dashboard_screenshots', 'mr_text', 'last_review', 'evidence']);
+  assert.deepEqual(projection.nodes.filter((node) => node.parent === 'mr_prep').map((node) => node.id), ['tests', 'e2e']);
+  const step = projection.nodes.find((node) => node.id === 'dashboard_screenshots');
+  assert.ok(step !== undefined && step.type === 'step');
+  assert.deepEqual([step.executor, step.executor_kind, step.action, step.optional, step.enabled, step.floor], ['builtin', 'builtin', 'dashboard_screenshots', false, true, null]);
+  assert.match(step.when ?? '', /dashboard_screenshots_required/);
+  const mrText = projection.nodes.find((node) => node.id === 'mr_text');
+  assert.ok(mrText !== undefined && mrText.type === 'step');
+  assert.deepEqual(mrText.session, { resume: 'implement' });
 });
 
 test('classic: executors, actions with their settings by source name, commands, null limits and the capped transitions', async () => {
@@ -180,6 +196,7 @@ test('classic: executors, actions with their settings by source name, commands, 
     simplify: { executor: 'claude', handler: 'simplify', settings: reviewer },
     tests: { executor: 'command', handler: 'tests', settings: { timeout_ms: 'SF_TEST_TIMEOUT_MS', lane: 'SF_TEST_LANE', merged: 'test_merged' } },
     e2e: { executor: 'command', handler: 'e2e', settings: { timeout_ms: 'SF_E2E_TIMEOUT_MS', ports: 'e2e_ports' } },
+    dashboard_screenshots: { executor: 'builtin', handler: 'dashboard_screenshots', settings: { chrome: 'SF_DASHBOARD_CHROME' } },
     mr_text: { executor: 'claude', handler: 'mr_text', settings: implementer },
     last_review: { executor: 'claude', handler: 'last_review', settings: { ...reviewer, skill: 'last_review_skill' } },
     evidence: { executor: 'builtin', handler: 'evidence' },
@@ -270,10 +287,11 @@ test('isolation: one workspace\'s overlay never reaches another\'s workflow or c
 test('null clears a nullable field, a field is replaced whole, and null on any other field is refused at its line', async () => {
   const overlay = 'schema_version: 1\nextends: classic\nsteps:\n  last_review:\n    timeout_ms: null\n    model: opus\n    when: {not: {fact: fix_due, equals: true}}\n  tests:\n    lock: e2e\n    ports: [9000]\n';
   const { workflow } = await loadWorkflow('demo', await settings(overlay));
-  const delivery = workflow.flow.children[6] as unknown as { children: [{ children: Record<string, unknown>[] }, Record<string, unknown>] };
-  assert.equal(delivery.children[1].timeout_ms, null);
-  assert.equal(delivery.children[1].model, 'opus');
-  assert.deepEqual(delivery.children[1].when, { not: { fact: 'fix_due', equals: true } });
+  const delivery = workflow.flow.children[6] as unknown as { children: [{ children: Record<string, unknown>[] }, ...Record<string, unknown>[]] };
+  const lastReview = (delivery.children as Record<string, unknown>[]).find((child) => child.id === 'last_review')!;
+  assert.equal(lastReview.timeout_ms, null);
+  assert.equal(lastReview.model, 'opus');
+  assert.deepEqual(lastReview.when, { not: { fact: 'fix_due', equals: true } });
   assert.equal(delivery.children[0].children[0]!.lock, 'e2e');
   assert.deepEqual(delivery.children[0].children[0]!.ports, [9000]);
   const refused = 'schema_version: 1\nextends: classic\nsteps:\n  implement:\n    escalate: null\n    principles: null\n';
@@ -326,7 +344,7 @@ test('insert order: after the same anchor in declaration order, each insert foll
   const text = `schema_version: 1\nextends: classic\ninsert_after:\n  - {after: clean, step: ${step('s1')}}\n  - {after: s1, step: ${step('s2')}}\n  - {after: clean, step: ${step('s3')}}\n  - {after: s2, step: ${step('s4')}}\n  - {after: last_review, step: ${step('s5')}}\n  - {after: handover, step: ${step('s6')}}\n`;
   const { workflow } = await loadWorkflow('demo', await settings(text));
   assert.deepEqual(workflow.flow.children.map((child) => child.id), ['implement', 'fix', 'review_round', 'review_stop', 'clean', 's1', 's2', 's4', 's3', 'simplify', 'delivery', 'commit', 'handover', 's6']);
-  assert.deepEqual((workflow.flow.children[10] as { children: { id: string }[] }).children.map((child) => child.id), ['mr_prep', 'last_review', 's5', 'evidence']);
+  assert.deepEqual((workflow.flow.children[10] as { children: { id: string }[] }).children.map((child) => child.id), ['mr_prep', 'dashboard_screenshots', 'mr_text', 'last_review', 's5', 'evidence']);
   const anchors = `schema_version: 1\nextends: classic\ninsert_after:\n  - {after: later, step: ${step('early')}}\n  - {after: clean, step: ${step('later')}}\n  - {after: tests, step: ${step('t')}}\n  - {after: delivery, step: ${step('d')}}\n`;
   assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(anchors))), [
     `workflows/demo.yaml:${at(anchors, 'after: later')}: insert_after.0.after: Unknown step.`,

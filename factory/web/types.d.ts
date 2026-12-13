@@ -279,6 +279,10 @@ interface LastReviewView {
   ended_at: string;
 }
 
+// The step of a unified result: src/review-results.ts RESULT_STEPS (dashboard_screenshots: the
+// dashboard capture's screenshots of a dashboard change).
+type ReviewResultStep = 'claude_review' | 'codex_gate' | 'last_review' | 'simplify' | 'task_check' | 'tests' | 'merge_check' | 'e2e' | 'implementer' | 'dashboard_screenshots';
+
 // A job's detail, api/jobs/<ws>/<ticket> and the stream's job events: src/dashboard.ts jobView.
 interface JobDetail {
   job: JobSummary;
@@ -297,7 +301,7 @@ interface JobDetail {
   // without any (and in older fixtures).
   review_results?: Array<{
     schema_version: 1;
-    step: 'claude_review' | 'codex_gate' | 'last_review' | 'simplify' | 'task_check' | 'tests' | 'merge_check' | 'e2e' | 'implementer';
+    step: ReviewResultStep;
     attempt: string;
     iteration: number | null;
     status: 'pass' | 'findings' | 'fail' | 'needs_human';

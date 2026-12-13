@@ -13,7 +13,7 @@ import { jobDetail } from '../src/dashboard-payloads.js';
 import type { JobStore } from '../src/jobs.js';
 import { Redactor } from '../src/redact.js';
 import { type E2eArtifacts, MAX_SCREENSHOT_BYTES, PNG_SIGNATURE } from '../src/e2e-artifacts.js';
-import { OutputTail, recordCommandResult } from '../src/result-evidence.js';
+import { OutputTail, recordCommandResult, saveDashboardScreenshots } from '../src/result-evidence.js';
 import { recordCheckResult, writeResult } from '../src/review-result-store.js';
 import { type CommandOutcome, commandResult, metricsOf, type ReviewResult, verdictResult } from '../src/review-results.js';
 import { fakeActions, fakeSetup, fetchRaw, openStream, served, servedDetail } from './support/dashboard-client.js';
@@ -410,4 +410,64 @@ test('an e2e attempt shows its Summary link, each failed spec\'s screenshot one 
   // The tests step's attempts show no exclusions line.
   const tests = await openJob(detail([result('tests', '20261211T110000000Z-00000024', 2, 'pass', [])]));
   assert.deepEqual((tests.$('review-results-body').children[0] as FakeElement).querySelectorAll('.expected').map((line) => line.textContent), []);
+});
+
+// A dashboard capture of app/T-1 on iteration 1: two pages in both themes, each PNG its own bytes.
+const SHOT_LABELS = ['#board [light]', '#board [dark]', '#goals [light]', '#goals [dark]'];
+const shotsAttempt = (jobs: JobStore, startedAt = START): Promise<ReviewResult> =>
+  saveDashboardScreenshots(jobs.dir('app', 'T-1'), 1, startedAt, SHOT_LABELS, SHOT_LABELS.map((label, index) => ({ label, png: png(256 + index, 0x40 + index) })));
+
+test('the live updates: a dashboard_screenshots event of the followed job (its result published before it) sends the open job page its detail with the screenshots', async () => {
+  await withDashboard('dash-results-shots-live', fakeActions(), async (dashboard, { jobs }) => {
+    const followed = await openStream(new URL('api/stream?job=app/T-1', dashboard.url));
+    assert.equal('review_results' in (await followed.next('job')), false);
+    const shots = await shotsAttempt(jobs);
+    await jobs.appendEvent('app', 'T-1', { ts: END, iteration: 1, type: 'dashboard_screenshots', attempt: shots.attempt, shots: shots.evidence.length });
+    const sent = await followed.next('job');
+    assert.deepEqual((sent.review_results as ReviewResult[]).map((each) => [each.step, each.attempt, each.status, each.evidence.map((entry) => entry.note)]), [['dashboard_screenshots', shots.attempt, 'pass', SHOT_LABELS]]);
+    followed.close();
+  });
+});
+
+test('the evidence GET of a dashboard capture: each screenshot it lists as image/png, byte for byte; a file of its folder it does not list, another position, another job\'s route and a linked file are an empty 404', async () => {
+  await withDashboard('dash-shots-evidence', fakeActions(), async (dashboard, { jobs }) => {
+    const shots = await shotsAttempt(jobs);
+    for (const [index, entry] of shots.evidence.entries()) {
+      const image = await fetchRaw(evidenceUrl(dashboard.url, shots, entry.path));
+      assert.deepEqual([image.status, image.headers['content-type']], [200, 'image/png'], entry.note);
+      assert.deepEqual(image.raw, png(256 + index, 0x40 + index), entry.note);
+    }
+    const refusedWith = async (url: URL): Promise<void> => {
+      const reply = await fetchRaw(url);
+      assert.deepEqual([reply.status, reply.body], [404, ''], String(url));
+    };
+    const folder = join(jobs.dir('app', 'T-1'), 'evidence', 'dashboard_screenshots', shots.attempt);
+    await writeFile(join(folder, 'dashboard-5.png'), png(64));
+    await refusedWith(evidenceUrl(dashboard.url, shots, `evidence/dashboard_screenshots/${shots.attempt}/dashboard-5.png`));
+    await writeFile(join(folder, 'notes.txt'), 'not listed');
+    await refusedWith(evidenceUrl(dashboard.url, shots, `evidence/dashboard_screenshots/${shots.attempt}/notes.txt`));
+    await refusedWith(evidenceUrl(dashboard.url, shots, shots.evidence[0]!.path, 'T-0'));
+    await refusedWith(evidenceUrl(dashboard.url, shots, shots.evidence[0]!.path.replace('dashboard_screenshots', 'e2e')));
+    await rm(join(folder, 'dashboard-2.png'));
+    await symlink(join(folder, 'dashboard-1.png'), join(folder, 'dashboard-2.png'));
+    await refusedWith(evidenceUrl(dashboard.url, shots, shots.evidence[1]!.path));
+  });
+});
+
+test('the Dashboard screenshots group: after the command steps\' checks, each attempt with its iteration and duration, one link per page and theme, each opening its screenshot through the evidence GET', async () => {
+  const attempt = '20261211T115000000Z-00000031';
+  const file = (n: number, note: string) => ({ kind: 'screenshot', path: `evidence/dashboard_screenshots/${attempt}/dashboard-${n}.png`, note, producer: 'dashboard_screenshots', created_at: END });
+  const page = await openJob(detail([
+    result('tests', '20261211T110000000Z-00000030', 2, 'pass', []),
+    { ...result('dashboard_screenshots', attempt, 2, 'pass', []), evidence: [file(1, '#board [light]'), file(2, '#board [dark]'), file(3, '#fixture/SF-1/mr [light]'), file(4, '#fixture/SF-1/mr [dark]')] },
+  ]));
+  const blocks = page.$('review-results-body').children as FakeElement[];
+  assert.deepEqual(blocks.map((block) => [block.dataset.step, block.querySelector('.bh')!.textContent]), [['tests', 'Workspace tests1 attempt'], ['dashboard_screenshots', 'Dashboard screenshots1 attempt']]);
+  const [shot] = blocks[1]!.querySelector('ul.findings')!.children as FakeElement[];
+  assert.deepEqual(shot!.querySelectorAll('.expected').map((line) => line.textContent), ['#board [light]', '#board [dark]', '#fixture/SF-1/mr [light]', '#fixture/SF-1/mr [dark]']);
+  const href = (n: number): string => `api/jobs/app/T-1/evidence?attempt=${attempt}&path=${encodeURIComponent(`evidence/dashboard_screenshots/${attempt}/dashboard-${n}.png`)}`;
+  assert.deepEqual(shot!.querySelectorAll('a').map((link) => [link.textContent, link.href, link.target]), [
+    ['#board [light]', href(1), '_blank'], ['#board [dark]', href(2), '_blank'], ['#fixture/SF-1/mr [light]', href(3), '_blank'], ['#fixture/SF-1/mr [dark]', href(4), '_blank'],
+  ]);
+  assert.equal(shot!.textContent.includes('Failed'), false);
 });

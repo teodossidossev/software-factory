@@ -15,19 +15,23 @@
 // redaction (sanitizeArtifacts) after its log, in the same folder and the same way: summary.txt and
 // failed-<N>.png (N: the screenshot's position in the runner's manifest) as evidence, its exclusions
 // on the result, every file not kept as an omission; a file that cannot be written is one too.
+// The dashboard's capture (saveDashboardScreenshots) keeps its screenshots the same way, as
+// dashboard-<N>.png beside its result, but throws on any failure: its caller stops the job.
 // The dashboard reads a file back only through evidenceBytes: one its result lists, a regular file
 // of at most MAX_EVIDENCE_BYTES (a screenshot: MAX_SCREENSHOT_BYTES) in the attempt's own folder,
 // no link on the way.
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, mkdir, open, rename, rm } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { ownDir } from './decision-settings.js';
-import { type E2eArtifacts, MAX_SCREENSHOT_BYTES, sanitizeArtifacts } from './e2e-artifacts.js';
+import { type E2eArtifacts, MAX_SCREENSHOT_BYTES, PNG_SIGNATURE, sanitizeArtifacts } from './e2e-artifacts.js';
+import { FactoryError } from './errors.js';
 import { Redactor } from './redact.js';
 import { commandClassic, resultGapLine, type ResultSite, writeResultAt } from './review-result-store.js';
 import {
-  attemptId, type CommandStep, evidenceFolder, type ResultEvidence, type ResultOmission, type ReviewResult, type Scrub, screenshotEvidence, SUMMARY_EVIDENCE,
+  attemptId, type CommandStep, DASHBOARD_NOTE, DASHBOARD_STEP, dashboardEvidence, dashboardScreenshotsResult, evidenceFolder, type ResultEvidence, type ResultOmission, type ReviewResult, type Scrub,
+  screenshotEvidence, SUMMARY_EVIDENCE,
 } from './review-results.js';
 import { factoryTokens } from './secrets.js';
 import { cleanOutput } from './test-command.js';
@@ -327,6 +331,83 @@ export async function recordCommandResult(site: ResultSite, attempt: CommandAtte
     }
     log(resultGapLine(site, step));
     return undefined;
+  }
+}
+
+// The most bytes one attempt of the dashboard's capture keeps (each screenshot: MAX_SCREENSHOT_BYTES).
+export const MAX_DASHBOARD_ATTEMPT_BYTES = 8 * 1024 * 1024;
+
+// One screenshot of the dashboard's capture: its label (DASHBOARD_NOTE: "#board [light]") and its PNG.
+export interface DashboardShot {
+  label: string;
+  png: Buffer;
+}
+
+// Why a set of screenshots cannot be kept as the capture of expected (the labels in their order),
+// or undefined: every expected label once, a page and a theme each (DASHBOARD_NOTE), exactly one
+// screenshot of each and none else, each a PNG (PNG_SIGNATURE) of at most MAX_SCREENSHOT_BYTES,
+// all of them together at most MAX_DASHBOARD_ATTEMPT_BYTES.
+function unkeptShots(expected: readonly string[], shots: readonly DashboardShot[]): string | undefined {
+  if (expected.length === 0 || new Set(expected).size !== expected.length || expected.some((label) => !DASHBOARD_NOTE.test(label))) {
+    return 'the expected pages and themes are not a set of page and theme labels';
+  }
+  const labels = shots.map((shot) => shot.label);
+  if (new Set(labels).size !== labels.length || labels.length !== expected.length || expected.some((label) => !labels.includes(label))) {
+    return `the screenshots are not exactly one of each expected page and theme (${expected.length} expected, ${labels.length} taken)`;
+  }
+  const bad = shots.find((shot) => shot.png.length <= PNG_SIGNATURE.length || !shot.png.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE));
+  if (bad !== undefined) {
+    return `the screenshot of ${bad.label} is not a PNG`;
+  }
+  const large = shots.find((shot) => shot.png.length > MAX_SCREENSHOT_BYTES);
+  if (large !== undefined) {
+    return `the screenshot of ${large.label} is over ${MAX_SCREENSHOT_BYTES / 1024 / 1024} MiB`;
+  }
+  if (shots.reduce((sum, shot) => sum + shot.png.length, 0) > MAX_DASHBOARD_ATTEMPT_BYTES) {
+    return `the screenshots are over ${MAX_DASHBOARD_ATTEMPT_BYTES / 1024 / 1024} MiB together`;
+  }
+  return undefined;
+}
+
+// Keeps the dashboard's capture of the job's iteration (jobDir: the job's directory) as one attempt
+// that started at startedAt, and returns its result: the shots checked against expected first
+// (unkeptShots), the attempt's folder claimed (claim), each shot written as dashboard-<N>.png in the
+// order of expected (writeEvidence, the note its label), every file read back through evidenceBytes
+// and compared byte for byte with the folder holding exactly those files, and only then the result
+// published (writeResultAt, linked into place once: nothing replaces it). Throws
+// dashboard_screenshots_missing with the reason when the shots cannot be kept, and whatever the
+// claim, a write or the publication threw otherwise; after the claim, the folder goes with it.
+export async function saveDashboardScreenshots(jobDir: string, iteration: number, startedAt: string, expected: readonly string[], shots: readonly DashboardShot[]): Promise<ReviewResult> {
+  const reason = unkeptShots(expected, shots);
+  if (reason !== undefined) {
+    throw new FactoryError('dashboard_screenshots_missing', `The dashboard screenshots cannot be kept: ${reason}.`);
+  }
+  const own = await claim(jobDir, DASHBOARD_STEP, startedAt);
+  try {
+    const byLabel = new Map(shots.map((shot) => [shot.label, shot.png]));
+    const evidence: ResultEvidence[] = [];
+    for (const [index, label] of expected.entries()) {
+      const name = dashboardEvidence(index + 1);
+      await writeEvidence(own.folder, name, byLabel.get(label)!);
+      evidence.push({ kind: 'screenshot', path: `${evidenceFolder(DASHBOARD_STEP, own.attempt)}${name}`, note: label, producer: DASHBOARD_STEP, created_at: new Date().toISOString() });
+    }
+    const result = dashboardScreenshotsResult(iteration, evidence, { startedAt, endedAt: new Date().toISOString() }, own.attempt);
+    const names = (await readdir(own.folder)).sort();
+    const listed = evidence.map((entry) => entry.path.slice(entry.path.lastIndexOf('/') + 1)).sort();
+    if (names.join('\n') !== listed.join('\n')) {
+      throw new FactoryError('dashboard_screenshots_missing', 'The dashboard screenshots cannot be kept: their folder holds other files than the screenshots.');
+    }
+    for (const entry of evidence) {
+      const read = await evidenceBytes(jobDir, result, entry.path);
+      if (read === undefined || !read.equals(byLabel.get(entry.note)!)) {
+        throw new FactoryError('dashboard_screenshots_missing', `The dashboard screenshots cannot be kept: the screenshot of ${entry.note} does not read back as written.`);
+      }
+    }
+    await writeResultAt(commandClassic(jobDir, DASHBOARD_STEP, iteration), result);
+    return result;
+  } catch (error) {
+    await rm(own.folder, { recursive: true, force: true }).catch(() => undefined);
+    throw error;
   }
 }
 

@@ -11,17 +11,21 @@
 // and its retry, one whose stream failed after its result, and one cancelled by Abort, by a newer
 // iteration's run or by a reset (in the archived job, not the ticket's next one) as cancelled.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { verifiedScreenshots } from '../src/dashboard-screenshots.js';
 import { lastReviewRecord, lastReviewStop } from '../src/execution/last-review-step.js';
 import { type Job, JobStore } from '../src/jobs.js';
 import { skillSha256 } from '../src/last-review.js';
-import { saveRegistry } from '../src/registry.js';
+import { saveRegistry, type Workspace } from '../src/registry.js';
 import { REVIEW_DENIED_TOOLS } from '../src/review.js';
 import { parseResult, type ReviewResult } from '../src/review-results.js';
+import { writeTask } from '../src/task-file.js';
+import { type FakeChromeMode, ONE_PIXEL_PNG, writeFakeChrome } from './support/fake-chrome.js';
 import { gateEnv } from './support/gate.js';
-import { assertPathDenials, call, codexScript, type Env, fakeLog, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, temp, waitFor } from './support/harness.js';
+import { assertPathDenials, call, codexScript, type Env, fakeLog, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, task, temp, waitFor } from './support/harness.js';
 
 const ENV = { SF_REVIEW: 'on', SF_GATE: 'off', SF_SIMPLIFY: 'off' };
 const CLEAN = { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] };
@@ -516,6 +520,127 @@ test("LR2-8: after a Tests Fix, iteration 2's clean round replaces iteration 1's
     // One result per session, each in its own iteration: the replaced one's cancelled, before any result.
     assert.deepEqual((await lastReviewResults(env, 'L-7', 1)).map(shapeOf), [['fail', 'cancelled', 0, null, null]]);
     assert.deepEqual((await lastReviewResults(env, 'L-7', 2)).map((result) => [result.iteration, result.status, result.reason]), [[2, 'pass', null]]);
+  } finally {
+    await stop(served);
+  }
+});
+
+// ---------- A dashboard change of the factory's own workspace: its screenshots, then the MR text and the last review ----------
+
+const FACTORY_WS = 'software-factory';
+const WEB_TSCONFIG = JSON.stringify({ compilerOptions: { target: 'es2023', strict: true, types: [], lib: ['es2023', 'dom'], rootDir: 'web' }, include: ['web'] });
+// The turns of a dashboard change: iteration 1 changes factory/web/board.ts (with the tsconfig the
+// capture compiles), then the MR text turn.
+const dashboardTurns = (ticket: string): unknown[] => [
+  { write: { 'factory/tsconfig.web.json': WEB_TSCONFIG, 'factory/web/board.ts': '"use strict";\nconst board: number = 1;\nvoid board;\n' }, text: 'Report of iteration 1' },
+  { write: { [`.software-factory/${ticket}.mr.md`]: mrText(ticket) }, text: 'prepared' },
+];
+const BOARD_LABELS = ['#board [light]', '#board [dark]'];
+
+// Workspace software-factory (no origin, no test or e2e command) with a fake Chrome of mode, and a
+// last review when skill.
+async function dashboardEnv(name: string, options: { skill?: boolean; mode?: FakeChromeMode } = {}): Promise<{ env: Env; repo: string; chrome: Awaited<ReturnType<typeof writeFakeChrome>> }> {
+  const chrome = await writeFakeChrome(join(temp, name), options.mode ?? 'ok');
+  const env = await newEnv(name, { ...ENV, SF_DASHBOARD_CHROME: chrome.path });
+  const repo = await newRepo(env, `${name}-repo`, false);
+  const skill = options.skill === true ? await skillFolder(env, 'team-review') : undefined;
+  await saveRegistry({ workspaces: { [FACTORY_WS]: { read_checkout: repo, work_checkout: repo, ...(skill !== undefined ? { last_review_skill: skill } : {}) } } }, env.config);
+  return { env, repo, chrome };
+}
+
+async function startDashboardJob(env: Env, repo: string, ticket: string): Promise<Awaited<ReturnType<typeof serve>>> {
+  await writeTask({ name: FACTORY_WS, readCheckout: repo, workCheckout: repo } as Workspace, ticket, task(ticket, 'Draw the board'), new JobStore(env.state));
+  const served = await serve(env);
+  await call(served, 'start', { workspace: FACTORY_WS, ticket });
+  return served;
+}
+
+// The job once it waits for the user (ready or stopped), within a minute.
+async function waitingJob(env: Env, ticket: string): Promise<Job> {
+  const jobs = new JobStore(env.state);
+  await until(async () => ['ready_for_human_review', 'needs_human'].includes((await jobs.read(FACTORY_WS, ticket))?.state ?? ''), `${ticket} to wait for the user`, 60_000);
+  return (await jobs.read(FACTORY_WS, ticket))!;
+}
+
+const factoryEvents = async (env: Env, ticket: string): Promise<Array<Record<string, any>>> =>
+  (await readFile(new JobStore(env.state).eventsPath(FACTORY_WS, ticket), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as Record<string, any>);
+const screenshotCalls = async (log: string): Promise<number> => (await readFile(log, 'utf8').catch(() => '')).split('\n').filter((line) => line === 'Page.captureScreenshot').length;
+
+test('a dashboard change of the factory\'s own workspace, without e2e specs and without a last review: its screenshots are published after the checks and before the MR text turn, and the job is ready', async () => {
+  const { env, repo, chrome } = await dashboardEnv('shots-plain');
+  await script(env, dashboardTurns('D-1'));
+  await reviewScript(env, [{ output: CLEAN }]);
+  const served = await startDashboardJob(env, repo, 'D-1');
+  try {
+    const job = await waitingJob(env, 'D-1');
+    assert.equal(job.state, 'ready_for_human_review', JSON.stringify(job.error));
+    const jobs = new JobStore(env.state);
+    const capture = await verifiedScreenshots(jobs, job, BOARD_LABELS);
+    assert.deepEqual(capture?.shots.map((shot) => [shot.label, shot.png.equals(ONE_PIXEL_PNG)]), BOARD_LABELS.map((label) => [label, true]));
+    assert.equal(await screenshotCalls(chrome.log), 2);
+    const events = await factoryEvents(env, 'D-1');
+    const shot = events.findIndex((event) => event.type === 'dashboard_screenshots');
+    const mrPrompt = events.findIndex((event) => typeof event.prompt === 'string' && event.prompt.includes('merge request'));
+    assert.deepEqual(events[shot], { ts: events[shot]!.ts, iteration: 1, type: 'dashboard_screenshots', attempt: capture!.result.attempt, shots: 2 });
+    assert.ok(shot >= 0 && mrPrompt > shot, `${shot} ${mrPrompt}`);
+    // No last review was asked for: only the review round's session.
+    assert.equal((await reviewLog(env)).length, 1);
+    assert.equal(await exists(join(jobs.iterationDir(FACTORY_WS, 'D-1', 1), 'last-review.json')), false);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('with a last review: it waits for the screenshots, then sees each as an image labelled with its page and theme, and the commit waits for it', async () => {
+  const { env, repo } = await dashboardEnv('shots-review', { skill: true });
+  await script(env, dashboardTurns('D-2'));
+  await reviewScript(env, [{ output: CLEAN }, { output: ANSWER }]);
+  const served = await startDashboardJob(env, repo, 'D-2');
+  try {
+    const job = await waitingJob(env, 'D-2');
+    assert.equal(job.state, 'ready_for_human_review', JSON.stringify(job.error));
+    assert.notEqual(job.prepared_commit, null);
+    const runs = await reviewLog(env);
+    assert.equal(runs.length, 2);
+    const blocks = runs[1]!.blocks ?? [];
+    const sha = createHash('sha256').update(ONE_PIXEL_PNG).digest('hex');
+    assert.deepEqual(blocks.slice(1).map((block) => ('text' in block ? block.text : `${(block as { media_type: string }).media_type} ${(block as { sha256: string }).sha256}`)), [
+      'Image dashboard-1.png ("#board [light]"):', `image/png ${sha}`, 'Image dashboard-2.png ("#board [dark]"):', `image/png ${sha}`,
+    ]);
+    const events = await factoryEvents(env, 'D-2');
+    const order = events.map((event) => event.type).filter((type) => type === 'dashboard_screenshots' || type === 'last_review');
+    assert.deepEqual(order, ['dashboard_screenshots', 'last_review']);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('a capture that fails stops the job before its MR text (dashboard_screenshots_missing, with why and Retry); Retry captures afresh and the MR text turn is not told the stop', async () => {
+  const { env, repo, chrome } = await dashboardEnv('shots-retry', { mode: 'error' });
+  await script(env, dashboardTurns('D-3'));
+  await reviewScript(env, [{ output: CLEAN }]);
+  const served = await startDashboardJob(env, repo, 'D-3');
+  try {
+    const stopped = await waitingJob(env, 'D-3');
+    assert.equal(stopped.error?.code, 'dashboard_screenshots_missing', JSON.stringify(stopped.error));
+    assert.match(stopped.error!.message, /^The dashboard screenshots of iteration 1 are missing: the page #board \[light\] logged an error: uncaught Error: fixture boom/);
+    assert.match(stopped.error!.message, /Retry captures them again/);
+    assert.equal(stopped.prepared_commit, null);
+    const jobs = new JobStore(env.state);
+    assert.equal(await verifiedScreenshots(jobs, stopped, BOARD_LABELS), undefined);
+    assert.equal((await fakeLog(env)).length, 1);
+    const before = await screenshotCalls(chrome.log);
+    await chrome.setMode('ok');
+    const retried = await runCli(env, ['retry', FACTORY_WS, 'D-3']);
+    assert.equal(retried.code, 0, retried.stdout + retried.stderr);
+    const ready = await waitingJob(env, 'D-3');
+    assert.equal(ready.state, 'ready_for_human_review', JSON.stringify(ready.error));
+    // A fresh capture: both pages' themes again.
+    assert.notEqual(await verifiedScreenshots(jobs, ready, BOARD_LABELS), undefined);
+    assert.equal(await screenshotCalls(chrome.log), before + 2);
+    const prompts = (await fakeLog(env)).map((run) => run.prompt);
+    assert.equal(prompts.length, 2);
+    assert.ok(!prompts[1]!.includes('dashboard screenshots'), prompts[1]);
   } finally {
     await stop(served);
   }

@@ -117,13 +117,17 @@ export interface Live {
   mr?: { targetRef: string; conflicts?: string[]; guardTurns?: number };
 }
 
+// The reviewer name of MR preparation's dashboard capture among the running reviews
+// (src/execution/dashboard-screenshots-step.ts).
+export const DASHBOARD_SCREENSHOTS_RUNNER = 'dashboard_screenshots';
+
 // A review in progress, one at a time per job: a review round (src/round.ts: the Claude review and
 // the gate of a joint round together, reviewer then Claude's, or the one of them that runs), the
-// simplification pass, the run of the workspace's test command (tests), or the e2e step's wait for
-// the e2e lock and run of its e2e command (e2e); the iteration it reviews and what cancels it (one
-// controller for both sessions of a round).
+// simplification pass, the run of the workspace's test command (tests), the e2e step's wait for
+// the e2e lock and run of its e2e command (e2e), or the dashboard's capture (dashboard_screenshots);
+// the iteration it reviews and what cancels it (one controller for both sessions of a round).
 export interface RunningReview {
-  reviewer: typeof REVIEWER | typeof GATE_REVIEWER | typeof SIMPLIFIER | typeof TESTS_RUNNER | typeof E2E_RUNNER;
+  reviewer: typeof REVIEWER | typeof GATE_REVIEWER | typeof SIMPLIFIER | typeof TESTS_RUNNER | typeof E2E_RUNNER | typeof DASHBOARD_SCREENSHOTS_RUNNER;
   iteration: number;
   controller: AbortController;
 }

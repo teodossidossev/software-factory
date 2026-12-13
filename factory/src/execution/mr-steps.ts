@@ -14,35 +14,37 @@ import { type Forge, type ForgeKind, forgeFor } from '../forge.js';
 import { runGit } from '../git.js';
 import { checkTerms, commitsToCheck, GUARD_MAX_FIXES, guardFixContent, guardFixCount, guardMessage, type GuardHit, type GuardTerm, maskedMrTextProblem, maskTerms, MAX_GUARD_MESSAGE, scanBranch, scanChange, scanCommits, scanMrText, worktreeTree } from '../guard.js';
 import { checkBranchFree, isAncestor, savedRef, settleAfterPush, subjectOf } from '../handoff.js';
-import { claudeReviews, type FileChange, type Handover, type Job, type JobMr, type JobState, now } from '../jobs.js';
+import { claudeReviews, type Job, type JobMr, type JobState, now } from '../jobs.js';
 import { checkContinuesOpen, pushedBranch, targetBranch } from '../continues.js';
 import { abortRebase, branchesOnOrigin, commitMessage, continueRebase, gitFailure, MAX_UNREVIEWED_PATHS, mergeRequestLink, messageText, mrMessage, mrProblems, mrTextProblem, originUrl, parseOrigin, PROTECTED_BRANCHES, pushBranch, rebaseOnto, refuseGuardedLfs, rebaseInProgress, resolveTarget, rewriteMessage, sameMessage, unmergedPaths, unreviewedAgainMessage, unreviewedNote, validBranchName, worktreesOn } from '../mr.js';
 import { type MergeCheckObservation, MergeChecks } from '../merge-check.js';
 import { mrNotes } from '../mr-notes.js';
-import { buildPatch, notificationLine, type Patch } from '../patch.js';
+import { buildPatch, notificationLine } from '../patch.js';
 import { conflictPrompt } from '../prompts.js';
 import { COMMIT_TYPES, DENIED_TOOLS, MANUAL_CLAIM, MAX_HEADER_CHARS, MR_REQUIRED_HEADINGS } from '../rules.js';
 import { configDir, type Workspace } from '../registry.js';
 import { ticketMerged } from '../setup.js';
-import { actedVerdict, type ReviewItem } from '../review.js';
-import { endSession, type IdleOutcome, type ImplementerSession } from '../session.js';
+import { actedVerdict } from '../review.js';
+import { endSession, type IdleOutcome } from '../session.js';
 import { withoutDropped } from '../stops.js';
 import { implementerQuestion, recordQuestion } from '../question-stop.js';
 import { readTask } from '../task-file.js';
 import { TEST_CODES } from '../test-command.js';
 import { E2E_CODES } from '../e2e-command.js';
 import { removeWorktree } from '../worktree.js';
-import type { RunnerRequest } from '../runner.js';
 import { type JobStorePort, type LivePort, type LockPort, lockedJob, type NoticePort, type RunnerPort, type SettingsPort, type StopPort } from './ports.js';
 import type { MrContent, MrInput, MrOutcome, MrSaved, MrStatusOutcome, MrView } from './dto.js';
 import { MrHostReads } from './mr-host.js';
+import type { MrControl, MrHandover, MrReviews, MrStart, MrStatus, MrTurns } from './mr-peers.js';
 import { landMergeRequest, type MrAction, writeMrEvent } from './mr-landing.js';
 import { cutOffError, MR_RETRY_CODES, mrFailure } from './errors.js';
 import { lastReviewStop, removeLastReview } from './last-review-step.js';
 import { markedGroups } from './prompts.js';
-import { exists, type FixOptions, type Live } from './shared.js';
+import { exists, type Live } from './shared.js';
 import { TestStep } from './test-step.js';
 import { E2eStep } from './e2e-step.js';
+import { DashboardScreenshotsStep } from './dashboard-screenshots-step.js';
+import { capturedSince, DASHBOARD_SCREENSHOTS_MISSING, missingMessage, screenshotsReady } from '../dashboard-screenshots.js';
 import { continueCommandChecks } from './workflow-command-adapters.js';
 import { commitEffect, type DeliveryAttempt, openAttempt, type PushDelivery, pushOutcome, recoveryCommitEffect, settleDelivery } from './delivery-effects.js';
 import { checkLandingFence, landingStore } from './auto-land.js';
@@ -90,39 +92,10 @@ async function samePath(a: string, b: string | null): Promise<boolean> {
   return (await real(a)) === (await real(b));
 }
 
-// What MrPart calls of the other parts, by just those methods.
-export interface MrControl {
-  request(workspaceName: string, ticket: string, request: Exclude<RunnerRequest, { kind: 'turn' }>): Promise<unknown>;
-}
+// What became of the pushed branch on the host after sf mr merge: reason only with kept.
+export interface RemoteBranch { name: string; outcome: 'deleted' | 'gone' | 'kept'; reason?: string }
 
-export interface MrHandover {
-  checkHandedOverJob(job: Job, command: string): Handover;
-  handOver(job: Job, workspace: Workspace, content: MrContent, attempt?: DeliveryAttempt): Promise<{ ok: true; job: Job } | { ok: false; job: Job; error: { code: string; message: string } }>;
-  handoverNote(job: Job, note: string): Promise<void>;
-  leaveCheckout(job: Job, workspace: Workspace, pushed: boolean): Promise<Job>;
-  takenBack(job: Job, workspace: Workspace, command: string): Promise<Job>;
-}
-
-export interface MrReviews {
-  startReview(job: Job): Promise<void>;
-  unaccepted(job: Job, accepted: string[]): Promise<ReviewItem[]>;
-}
-
-export interface MrStart {
-  syncTask(workspace: Workspace, job: Job): Promise<Job>;
-}
-
-export interface MrStatus {
-  lastFiles(job: Job): Promise<FileChange[] | undefined>;
-}
-
-export interface MrTurns {
-  fix(current: Job, content: string, options?: FixOptions, note?: import('../decision-records.js').DecisionNote): Promise<{ iteration: number; check_after_minutes: number }>;
-  publish(job: Job, live: Live, outcome: Extract<IdleOutcome, { ok: true }>, built: Patch, extraSections: string[]): Promise<{ job: Job; changes: FileChange[] }>;
-  session(job: Job, workspace: Workspace): ImplementerSession;
-  resumeFix?(job: Job): Promise<boolean>;
-}
-
+// What MrPart calls of the other parts; each one's methods are in mr-peers.ts.
 export interface MrPeers {
   readonly control: MrControl;
   readonly handover: MrHandover;
@@ -131,9 +104,6 @@ export interface MrPeers {
   readonly status: MrStatus;
   readonly turns: MrTurns;
 }
-
-// What became of the pushed branch on the host after sf mr merge: reason only with kept.
-export interface RemoteBranch { name: string; outcome: 'deleted' | 'gone' | 'kept'; reason?: string }
 
 export class MrPart {
   readonly #store: JobStorePort;
@@ -149,6 +119,8 @@ export class MrPart {
   // MR preparation's test step (src/execution/test-step.ts) and e2e step (src/execution/e2e-step.ts).
   readonly #tests: TestStep;
   readonly #e2e: E2eStep;
+  // MR preparation's dashboard screenshots step, after the checks (src/execution/dashboard-screenshots-step.ts).
+  readonly #screens: DashboardScreenshotsStep;
   // MR preparation's MR text step (src/execution/mr-text-step.ts): its turn, its draft, its attempts.
   readonly #mrText: MrTextStep;
 
@@ -165,6 +137,7 @@ export class MrPart {
     this.#tests = new TestStep({ store, locks, sessions, runner, settings, stop, fix: (current, content, options, note) => this.#peers.turns.fix(current, content, options, note) });
     this.#e2e = new E2eStep({ store, locks, sessions, runner, settings, stop, fix: (current, content, options, note) => this.#peers.turns.fix(current, content, options, note) });
     this.#mrText = new MrTextStep({ store, sessions, settings, session: (job, workspace) => this.#peers.turns.session(job, workspace) });
+    this.#screens = new DashboardScreenshotsStep({ store, locks, sessions, runner, settings, stop });
   }
 
   // The end of a turn of MR preparation (mark_clean). After the MR text turn: validate the text,
@@ -196,6 +169,13 @@ export class MrPart {
       if (question !== undefined) {
         await this.#mrText.settle(job, HUMAN_STOP);
         await recordQuestion(this.#store.jobs, await needsHuman(question.code, question.message));
+        return;
+      }
+      // No last review's check, MR text gate or commit without a complete, readable capture of a dashboard change.
+      const shots = await screenshotsReady(this.#store.jobs, job, await this.#settings.resolve(job.workspace).catch(() => live.workspace));
+      if (shots.hashes.length > 0 && shots.capture === undefined) {
+        await this.#mrText.settle(job, HUMAN_STOP);
+        await needsHuman(DASHBOARD_SCREENSHOTS_MISSING, missingMessage(job.iteration, 'no complete, readable set of them is published.'));
         return;
       }
       // No commit without a successful last review where the workspace (as #ready reads it) has one, but after a move's conflict turn.
@@ -609,13 +589,14 @@ export class MrPart {
       return { state: stopped.state, iteration: stopped.iteration, branch: stopped.branch };
     }
     const next = await this.#peers.start.syncTask(workspace, await this.#store.transition({ ...job, target_commit: target.commit, mr_attempts: attempt, mr_conflict_turn: false, ...onPart }, 'preparing_mr', 'prepare_mr', undefined, undefined, { ...options.note, by: options.retry === true ? { command: 'retry', actor: 'unknown' } : onAccepted !== undefined ? { command: 'accept', actor: 'user' } : options.note?.by ?? 'rule' }));
-    // A stop of the test or e2e step ran no MR text turn, and the last review's did not fault the text: the next turn is not told its error.
-    const previousError = afterTextTurn && ![...TEST_CODES, ...E2E_CODES, 'last_review_failed'].includes(job.error?.code ?? '') ? job.error?.message : undefined;
+    // A stop of the test, e2e or capture step ran no MR text turn, and the last review's did not fault the text: the next turn is not told its error.
+    const previousError = afterTextTurn && ![...TEST_CODES, ...E2E_CODES, 'last_review_failed', DASHBOARD_SCREENSHOTS_MISSING].includes(job.error?.code ?? '') ? job.error?.message : undefined;
     const turn: MrTurn = { targetRef: target.ref, targetCommit: target.commit, attempt, previousError };
     // The workspace's test and e2e commands as the registry holds them now (when it cannot be read, as in hand): their runs come
-    // first, outside the lock, the test command's then the e2e command's, each unless this iteration passed or was accepted.
+    // first, outside the lock, the test command's then the e2e command's, each unless this iteration passed or was accepted;
+    // then a fresh capture of a dashboard change, then the MR text turn.
     const commands = await this.#settings.resolve(workspaceName).catch(() => workspace);
-    await continueCommandChecks(this.#tests, this.#e2e, next, workspace, commands, { attempts, passed: (job, at) => this.#mrText.launch(job, at, turn) });
+    await continueCommandChecks(this.#tests, this.#e2e, next, workspace, commands, { attempts, passed: (job, at) => this.#screens.continue(job, at, false, (shown, from) => this.#mrText.launch(shown, from, turn)) });
     return { state: next.state, iteration: next.iteration, branch: next.branch };
   }
 
@@ -626,16 +607,19 @@ export class MrPart {
     return (await this.#peers.turns.resumeFix?.(job)) === true;
   }
 
-  // The replay of MR preparation whose runner ended during a check or the MR text turn (a workflow
-  // job's pickup, workflow-dispatch-recovery.ts): its steps from the first not settled, as prepareMr
-  // runs them, on the target it resolved. Only under the lock, in the runner.
-  async replayPreparation(job: Job): Promise<void> {
+  // The replay of MR preparation whose runner ended during a check, the dashboard capture or the MR
+  // text turn (a workflow job's pickup, workflow-dispatch-recovery.ts): its steps from the first not
+  // settled, as prepareMr runs them, on the target it resolved; the iteration's complete published
+  // capture used as it is, but one older than captureSince (the start of the cut-off preparation's or
+  // capture's attempt): the capture then runs afresh. Only under the lock, in the runner.
+  async replayPreparation(job: Job, captureSince?: string): Promise<void> {
     const workspace = await this.#settings.resolve(job.workspace);
     const turn: MrTurn = { targetRef: targetBranch(job), targetCommit: job.target_commit!, attempt: job.mr_attempts, previousError: undefined };
     if (await this.#stagedChecksFix(job)) {
       return;
     }
-    await continueCommandChecks(this.#tests, this.#e2e, job, workspace, workspace, { attempts: job.mr_attempts, passed: (current, at) => this.#mrText.launch(current, at, turn) });
+    const reuse = captureSince === undefined || (await capturedSince(this.#store.jobs, job, captureSince));
+    await continueCommandChecks(this.#tests, this.#e2e, job, workspace, workspace, { attempts: job.mr_attempts, passed: (current, at) => this.#screens.continue(current, at, reuse, (shown, from) => this.#mrText.launch(shown, from, turn)) });
   }
 
   // The target of MR preparation, under the workspace's Git lock: for a job that builds on a ticket

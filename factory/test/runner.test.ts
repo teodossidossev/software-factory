@@ -13,12 +13,20 @@ import { createHash } from 'node:crypto';
 import { chmod, mkdir, readdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { test } from 'node:test';
+import type { Config } from '../src/config.js';
+import { verifiedScreenshots } from '../src/dashboard-screenshots.js';
 import { DECISIONS_FILE } from '../src/decision-records.js';
+import type { WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
+import type { EngineSelector } from '../src/execution/workflow-dispatch.js';
+import { WorkflowSteps } from '../src/execution/workflow-dispatch-steps.js';
+import type { Workspace } from '../src/registry.js';
+import { type FakeChromeMode, ONE_PIXEL_PNG, writeFakeChrome } from './support/fake-chrome.js';
+import { saveDashboardScreenshots } from '../src/result-evidence.js';
 import { commandClassic, writeResult } from '../src/review-result-store.js';
 import { commandResult } from '../src/review-results.js';
 import { FactoryError } from '../src/errors.js';
 import { ACTIVE_RECEIPT, type ImplementerResult, parseImplementerResult } from '../src/implementer-results.js';
-import { JobStore, now } from '../src/jobs.js';
+import { type Job, JobStore, now } from '../src/jobs.js';
 import { liveOwner, startTime, tryLock, withLock } from '../src/pid-lock.js';
 import { Redactor } from '../src/redact.js';
 import { saveRegistry } from '../src/registry.js';
@@ -34,7 +42,7 @@ import { writeTask } from '../src/task-file.js';
 import { FACTORY_WORKSPACE } from '../src/workspace-engine.js';
 import { LOGIN_EXHAUSTED_MESSAGE } from '../src/execution/implementer-adapter.js';
 import {
-  call, codexLog, codexScript, type Env, fakeCodex, fakeLog, git, newEnv, newRepo, putTask, runCli, script, serve, stop, task, temp, turnsStarted, waitFor, jobPrompt,
+  call, codexLog, codexScript, type Env, fakeCodex, fakeLog, git, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, stop, task, temp, turnsStarted, waitFor, jobPrompt,
 } from './support/harness.js';
 import { startFakeForge } from './support/fake-forge.js';
 import { mrTurn, worktreeOf } from './support/handoff.js';
@@ -875,7 +883,8 @@ test('the workflow engine over IPC: a test command failing three times takes tes
   const checkpoint = await checkpointIn(dir);
   // tests_fix is the classic template's third transition (index 2): used twice.
   assert.equal(checkpoint.counters.edgeUses[2], 2);
-  assert.equal(checkpoint.results.mr_text?.status, 'skipped');
+  // The MR text, a step after mr_prep, never began: neither the screenshots nor the MR text have a result.
+  assert.deepEqual([checkpoint.results.dashboard_screenshots, checkpoint.results.mr_text], [undefined, undefined]);
   const workflow = (await readVerifiedSnapshot(dir))!.payload.workflow;
   const ports = { store: { jobs }, locks: { gitLocked: <T>(_workspace: string, work: () => Promise<T>): Promise<T> => work() } };
   const accept = await authorizedAccept(ports, job, checkpoint, workflow);
@@ -936,10 +945,10 @@ test('the workflow engine over IPC: a workspace without a test command stops at 
   assert.equal(job.error?.code, 'tests_unavailable');
   assert.match(job.error!.message, /^The workspace has no test command/);
   const checkpoint = await checkpointIn(jobs.dir('app', 'N-1'));
-  assert.deepEqual(stepsOf(checkpoint).slice(3), ['clean/completed', 'mr_prep/completed', 'tests/completed', 'mr_text/completed']);
+  assert.deepEqual(stepsOf(checkpoint).slice(3), ['clean/completed', 'mr_prep/completed', 'tests/completed']);
   assert.equal(checkpoint.results.tests?.status, 'needs_human');
-  // The MR text never ran: not run, never a pass.
-  assert.equal(checkpoint.results.mr_text?.status, 'skipped');
+  // The MR text, a step after mr_prep, never began: no result, never a pass.
+  assert.equal(checkpoint.results.mr_text, undefined);
 });
 
 test('the workflow engine over IPC: a round asking for a Fix goes back to the fix step under review_fix (counters charged once), the Fix turn\'s end starts the next round, a clean one hands over to classic', async () => {
@@ -1602,6 +1611,234 @@ test('invalid recovery data over IPC: the runner\'s pickup stops the workflow jo
     assert.match(said.stderr, /Workflow recovery data is missing or invalid\./);
     const job = (await jobs.read('app', 'V-1'))!;
     assert.deepEqual([job.state, job.error?.code], ['needs_human', 'workflow_recovery_invalid']);
+  } finally {
+    await stop(served);
+  }
+});
+
+// ---------- The dashboard screenshots of a dashboard change in the factory's own workspace ----------
+
+const WEB_TSCONFIG = JSON.stringify({ compilerOptions: { target: 'es2023', strict: true, types: [], lib: ['es2023', 'dom'], rootDir: 'web' }, include: ['web'] });
+const SHOT_MR = (ticket: string): string => [
+  `feat(${ticket}): Draw the board`, '',
+  '## What', 'x', '## Why', 'The ticket asks for it.', '## How', 'x', '## Why the change', 'x', '## Special things to note', '- None.',
+  '## Change outline', 'x', '## Testing', 'x', '## Screenshots', 'N/A', '## Checklist', '- [x] Branch name', '',
+].join('\n');
+// A dashboard change (factory/web/board.ts, with the tsconfig the capture compiles), then its MR text
+// turn with what it is given (a startFile, a waitFile).
+const shotTurns = (ticket: string, mrTurnExtra: Record<string, unknown> = {}): unknown[] => [
+  { write: { 'factory/tsconfig.web.json': WEB_TSCONFIG, 'factory/web/board.ts': '"use strict";\nconst board: number = 1;\nvoid board;\n' } },
+  { write: { [`.software-factory/${ticket}.mr.md`]: SHOT_MR(ticket) }, text: 'prepared', ...mrTurnExtra },
+];
+const BOARD = ['#board [light]', '#board [dark]'];
+
+// The factory's own workspace with a test command, a fake Chrome of mode and the given settings.
+async function shotEnv(name: string, mode: FakeChromeMode, settings: Record<string, string>, testCommand = (_env: Env) => 'echo all tests passed'): Promise<{ env: Env; repo: string; jobs: JobStore; chrome: Awaited<ReturnType<typeof writeFakeChrome>> }> {
+  const chrome = await writeFakeChrome(join(temp, name), mode);
+  const env = await newEnv(name, { ...settings, SF_DASHBOARD_CHROME: chrome.path });
+  const repo = await newRepo(env, `${name}-repo`, false);
+  await saveRegistry({ workspaces: { [FACTORY_WORKSPACE]: { read_checkout: repo, work_checkout: repo, test_command: testCommand(env) } } }, env.config);
+  return { env, repo, jobs: new JobStore(env.state), chrome };
+}
+const shotEvents = async (jobs: JobStore, ticket: string): Promise<Array<Record<string, any>>> =>
+  (await readFile(jobs.eventsPath(FACTORY_WORKSPACE, ticket), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as Record<string, any>);
+const screenshotCallsIn = async (log: string): Promise<number> => (await readFile(log, 'utf8').catch(() => '')).split('\n').filter((line) => line === 'Page.captureScreenshot').length;
+const waiting = async (jobs: JobStore, ticket: string): Promise<boolean> => ['ready_for_human_review', 'needs_human'].includes((await jobs.read(FACTORY_WORKSPACE, ticket))?.state ?? '');
+
+test('the workflow engine over IPC, a dashboard change: the checks first (mr_prep), then the dashboard screenshots bound to the very attempt they published, then the MR text, the quality floor and the commit', async () => {
+  const { env, repo, jobs } = await shotEnv('runner-shots-workflow', 'ok', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
+  await writeTask({ name: FACTORY_WORKSPACE, readCheckout: repo, workCheckout: repo }, 'W-2', task('W-2', 'Draw the board'), jobs);
+  await script(env, shotTurns('W-2'));
+  await codexScript(env, [{ output: { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] } }]);
+  const dir = jobs.dir(FACTORY_WORKSPACE, 'W-2');
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: FACTORY_WORKSPACE, ticket: 'W-2' });
+    await until('the job to wait for the user', () => waiting(jobs, 'W-2'));
+  } finally {
+    await stop(served);
+  }
+  const ended = (await jobs.read(FACTORY_WORKSPACE, 'W-2'))!;
+  const checkpoint = await checkpointIn(dir);
+  assert.equal(ended.state, 'ready_for_human_review', `${JSON.stringify(ended.error)} ${stepsOf(checkpoint).join(' ')}`);
+  assert.deepEqual(stepsOf(checkpoint), [
+    'implement/completed', 'review_round/completed', 'codex_gate/completed', 'clean/completed', 'mr_prep/completed', 'tests/completed', 'dashboard_screenshots/completed', 'mr_text/completed',
+    'evidence/completed', 'commit/completed',
+  ]);
+  const capture = await verifiedScreenshots(jobs, ended, BOARD);
+  assert.ok(capture !== undefined);
+  const step = Object.values(checkpoint.attempts).find((attempt) => attempt.stepId === 'dashboard_screenshots')!;
+  assert.deepEqual([step.adapterAttempt, step.resultRef?.step, step.resultRef?.path], [capture.result.attempt, 'dashboard_screenshots', `dashboard-screenshots-1.result-${capture.result.attempt}.json`]);
+  assert.equal((await readBoundResult(dir, step.resultRef!))?.attempt, capture.result.attempt);
+  assert.equal(checkpoint.results.dashboard_screenshots?.status, 'pass');
+  // The tests' end, then the capture's, then the MR text turn's prompt.
+  const events = await shotEvents(jobs, 'W-2');
+  const index = (find: (event: Record<string, any>) => boolean): number => events.findIndex(find);
+  const [tested, shot, mrPrompt] = [index((event) => event.type === 'tests'), index((event) => event.type === 'dashboard_screenshots'), index((event) => typeof event.prompt === 'string' && event.prompt.includes('merge request'))];
+  assert.ok(tested >= 0 && shot > tested && mrPrompt > shot, `${tested} ${shot} ${mrPrompt}`);
+  assert.equal(ended.workflow_superseded, undefined);
+});
+
+test('a workflow job whose runner died during the dashboard capture: its runner goes on from the capture\'s attempt (no failure charged) and, with nothing published within it, captures afresh to ready', async () => {
+  const { env, repo, jobs, chrome } = await shotEnv('runner-shots-replay', 'hang', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
+  await writeTask({ name: FACTORY_WORKSPACE, readCheckout: repo, workCheckout: repo }, 'W-3', task('W-3', 'Draw the board'), jobs);
+  await script(env, shotTurns('W-3'));
+  await codexScript(env, [{ output: { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] } }]);
+  const dir = jobs.dir(FACTORY_WORKSPACE, 'W-3');
+  let served = await serve(env);
+  await call(served, 'start', { workspace: FACTORY_WORKSPACE, ticket: 'W-3' });
+  await until('the capture to wait on its first screenshot', async () => (await readFile(chrome.log, 'utf8').catch(() => '')).includes('Page.captureScreenshot'));
+  const pid = Number((await readFile(join(dir, 'runner.pid'), 'utf8')).trim().split(' ')[0]);
+  await stop(served, 'SIGKILL');
+  process.kill(-pid, 'SIGKILL');
+  await until('the runner to die', async () => !alive(pid));
+  assert.equal((await jobs.read(FACTORY_WORKSPACE, 'W-3'))!.state, 'preparing_mr');
+  assert.equal(await verifiedScreenshots(jobs, (await jobs.read(FACTORY_WORKSPACE, 'W-3'))!, BOARD), undefined);
+  await chrome.setMode('ok');
+  served = await serve(env);
+  try {
+    await until('the replayed capture to be ready', () => waiting(jobs, 'W-3'));
+  } finally {
+    await stop(served);
+  }
+  const job = (await jobs.read(FACTORY_WORKSPACE, 'W-3'))!;
+  assert.deepEqual([job.state, job.error, job.workflow_superseded], ['ready_for_human_review', undefined, undefined]);
+  const checkpoint = await checkpointIn(dir);
+  // One attempt of the capture, completed with the fresh capture's result; no failure, no counter.
+  const capture = await verifiedScreenshots(jobs, job, BOARD);
+  const attempts = Object.values(checkpoint.attempts).filter((attempt) => attempt.stepId === 'dashboard_screenshots');
+  assert.deepEqual(attempts.map((attempt) => [attempt.disposition, attempt.adapterAttempt]), [['completed', capture?.result.attempt]]);
+  assert.equal(checkpoint.results.dashboard_screenshots?.status, 'pass');
+  assert.deepEqual(checkpoint.counters.edgeUses, {});
+  assert.equal(await screenshotCallsIn(chrome.log), 3);
+});
+
+test('a workflow job whose runner died during its preparation\'s checks, with a complete capture of the iteration published before that preparation: the replay captures afresh (the older one never bound, no workflow_result_mismatch) to ready', async () => {
+  // The first test run hangs (the runner is killed during it); the second passes.
+  const marker = (env: Env): string => join(env.home, 'tests-ran');
+  const { env, repo, jobs, chrome } = await shotEnv('runner-shots-stale', 'ok', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' },
+    (each) => `test -f '${marker(each)}' && echo all tests passed || { touch '${marker(each)}'; sleep 60; }`);
+  await writeTask({ name: FACTORY_WORKSPACE, readCheckout: repo, workCheckout: repo }, 'W-4', task('W-4', 'Draw the board'), jobs);
+  await script(env, shotTurns('W-4'));
+  await codexScript(env, [{ output: { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] } }]);
+  const dir = jobs.dir(FACTORY_WORKSPACE, 'W-4');
+  let served = await serve(env);
+  await call(served, 'start', { workspace: FACTORY_WORKSPACE, ticket: 'W-4' });
+  await until('the tests to run', async () => exists(marker(env)));
+  // An earlier preparation's capture of the same iteration, complete and readable.
+  const running = (await jobs.read(FACTORY_WORKSPACE, 'W-4'))!;
+  const older = await saveDashboardScreenshots(dir, running.iteration, '2026-01-01T00:00:00.000Z', BOARD, BOARD.map((label) => ({ label, png: ONE_PIXEL_PNG })));
+  const pid = Number((await readFile(join(dir, 'runner.pid'), 'utf8')).trim().split(' ')[0]);
+  await stop(served, 'SIGKILL');
+  process.kill(-pid, 'SIGKILL');
+  await until('the runner to die', async () => !alive(pid));
+  served = await serve(env);
+  try {
+    await until('the replayed preparation to be ready', () => waiting(jobs, 'W-4'));
+  } finally {
+    await stop(served);
+  }
+  const job = (await jobs.read(FACTORY_WORKSPACE, 'W-4'))!;
+  assert.deepEqual([job.state, job.error, job.workflow_superseded], ['ready_for_human_review', undefined, undefined]);
+  const capture = await verifiedScreenshots(jobs, job, BOARD);
+  assert.ok(capture !== undefined && capture.result.attempt !== older.attempt);
+  const checkpoint = await checkpointIn(dir);
+  const attempts = Object.values(checkpoint.attempts).filter((attempt) => attempt.stepId === 'dashboard_screenshots');
+  assert.deepEqual(attempts.map((attempt) => [attempt.disposition, attempt.adapterAttempt]), [['completed', capture.result.attempt]]);
+  assert.equal(await screenshotCallsIn(chrome.log), 2);
+});
+
+test('a workflow frozen before the dashboard screenshots (the MR text a child of mr_prep): the capture\'s gate lets the classic continuation run and changes no byte; on the current template the same gate stops a cursor that is not at the capture', async () => {
+  const root = join(temp, 'runner-shots-legacy');
+  await mkdir(root, { recursive: true });
+  const jobs = new JobStore(root);
+  const classic = buildWorkflow('classic', await readFile(new URL('../../workflows/classic.yaml', import.meta.url), 'utf8')).workflow;
+  // The template as it was: mr_prep's children the tests, the e2e specs and the MR text; no capture.
+  type Node = { id: string; children?: Node[] };
+  const legacy = structuredClone(classic) as unknown as { flow: { children: Node[] }; bindings: { actions: Record<string, unknown> }; facts: string[] };
+  const delivery = legacy.flow.children.find((node) => node.id === 'delivery')!;
+  const mrText = delivery.children!.find((node) => node.id === 'mr_text')!;
+  delivery.children = delivery.children!.filter((node) => node.id !== 'dashboard_screenshots' && node.id !== 'mr_text');
+  delivery.children.find((node) => node.id === 'mr_prep')!.children!.push(mrText);
+  delete legacy.bindings.actions.dashboard_screenshots;
+  legacy.facts = legacy.facts.filter((fact) => fact !== 'dashboard_screenshots_required');
+  const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
+  const transitions: string[] = [];
+  const ports = {
+    store: {
+      jobs, job: async (workspace: string, ticket: string) => (await jobs.read(workspace, ticket))!,
+      transition: async (current: Job, to: Job['state'], action: string, error?: { code: string; message: string }) => {
+        transitions.push(`${current.ticket} ${to} ${action} ${error?.code}`);
+        const next = { ...current, state: to, ...(error !== undefined ? { error } : {}) } as Job;
+        await jobs.write(next);
+        return next;
+      },
+    },
+    locks: { locked: <T>(work: () => Promise<T>) => work(), gitLocked: <T>(_workspace: string, work: () => Promise<T>) => work() },
+    settings: { config: { stateDir: root } as Config, engine: (() => 'workflow') as EngineSelector, resolve: async () => ({ name: FACTORY_WORKSPACE }) as Workspace },
+  } as unknown as WorkflowPorts;
+  const frozenAt = async (ticket: string, workflow: unknown, childIds: string[]): Promise<{ job: Job; bytes: () => Promise<Buffer>; release: () => Promise<void> }> => {
+    const dir = jobs.dir(FACTORY_WORKSPACE, ticket);
+    const payload = { schema_version: 1, template_id: 'classic', workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: { tests: null, e2e: null } } as unknown as WorkflowSnapshotV1;
+    await writeWorkflowSnapshot(dir, Buffer.from(JSON.stringify({ digest: workflowSnapshotDigest(payload), payload })));
+    const at = '2026-12-13T10:00:00.000Z';
+    const job = {
+      workspace: FACTORY_WORKSPACE, ticket, branch: `${ticket}-x`, base: 'main', base_commit: null, target_commit: null, worktree: '/work/sf', prepared_commit: null, mr_attempts: 1, mr_conflict_turn: false,
+      state: 'preparing_mr', iteration: 1, fixes: 0, gate_fixes: 0, gate_tokens: 0, session_id: null, created_at: at, updated_at: at, mr: null,
+    } as unknown as Job;
+    await jobs.write(job);
+    await mkdir(jobs.iterationDir(FACTORY_WORKSPACE, ticket, 1), { recursive: true });
+    await writeFile(join(jobs.iterationDir(FACTORY_WORKSPACE, ticket, 1), 'meta.json'), JSON.stringify({ iteration: 1, changed_files: [{ path: 'factory/web/board.ts', added: 1, removed: 0 }] }));
+    const held = await tryLock(lockPath(dir));
+    assert.ok('held' in held);
+    const store = new WorkflowCheckpointStore(dir, job, new Redactor({ cwd: dir, env: {}, secrets: [] }));
+    const position = { stepId: 'mr_prep', attempt: null, iterations: 0, edgeUses: {} };
+    await store.initialize(position, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: {} });
+    const group = (await store.beginAttempt(position, at, [])).position.attempt!;
+    await store.beginJoin({ groupId: 'mr_prep', groupAttempt: group, childIds }, at, () => []);
+    return { job, bytes: () => readFile(join(dir, CHECKPOINT_FILE)), release: () => held.held.release() };
+  };
+  const old = await frozenAt('L-1', legacy, ['tests', 'mr_text']);
+  try {
+    const before = await old.bytes();
+    const answer = await new WorkflowSteps(ports).gate(old.job, 'dashboard_screenshots', { status: 'pass', attempt: '20261213T100100000Z-0a1b2c3d' }, { expect: ['mr_text'] });
+    assert.deepEqual([answer.go, answer.job.state, answer.job.error], [true, 'preparing_mr', undefined]);
+    assert.deepEqual(await old.bytes(), before);
+    assert.deepEqual(transitions, []);
+  } finally {
+    await old.release();
+  }
+  const current = await frozenAt('L-2', classic, ['tests']);
+  try {
+    const answer = await new WorkflowSteps(ports).gate(current.job, 'dashboard_screenshots', { status: 'pass', attempt: '20261213T100100000Z-0a1b2c3d' }, { expect: ['mr_text'] });
+    assert.equal(answer.go, false);
+    assert.deepEqual(transitions, ['L-2 needs_human recover workflow_recovery_invalid']);
+  } finally {
+    await current.release();
+  }
+});
+
+test('the commit is refused without a complete, readable capture: screenshots broken while the MR text turn runs stop the job (dashboard_screenshots_missing) before its commit, with Retry offered', async () => {
+  const { env, repo, jobs } = await shotEnv('runner-shots-precommit', 'ok', { SF_REVIEW: 'on', SF_GATE: 'off', SF_SIMPLIFY: 'off' });
+  await writeTask({ name: FACTORY_WORKSPACE, readCheckout: repo, workCheckout: repo }, 'C-9', task('C-9', 'Draw the board'), jobs);
+  await script(env, shotTurns('C-9', { startFile: 'mr-started', waitFile: 'mr-go' }));
+  await reviewScript(env, [{ output: { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] } }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: FACTORY_WORKSPACE, ticket: 'C-9' });
+    await until('the MR text turn to start', () => exists(join(env.home, 'mr-started')));
+    const running = (await jobs.read(FACTORY_WORKSPACE, 'C-9'))!;
+    const capture = await verifiedScreenshots(jobs, running, BOARD);
+    assert.ok(capture !== undefined);
+    // One screenshot replaced by bytes that are no PNG.
+    await writeFile(join(jobs.dir(FACTORY_WORKSPACE, 'C-9'), capture.result.evidence[1]!.path), 'not a png');
+    await writeFile(join(env.home, 'mr-go'), '');
+    await until('the job to stop', () => waiting(jobs, 'C-9'));
+    const stopped = (await jobs.read(FACTORY_WORKSPACE, 'C-9'))!;
+    assert.deepEqual([stopped.state, stopped.error?.code, stopped.prepared_commit], ['needs_human', 'dashboard_screenshots_missing', null]);
+    assert.match(stopped.error!.message, /no complete, readable set of them is published\. Retry captures them again/);
+    assert.equal(git(repo, 'branch', '--list', stopped.branch).trim() === '' || git(repo, 'rev-parse', stopped.branch).trim() === git(repo, 'rev-parse', 'main').trim(), true);
+    assert.deepEqual(jobActions(stopped, { ledger: [], review: undefined, gate: undefined, mrHost: null }, new Date()).actions.map((action) => action.action).includes('retry'), true);
   } finally {
     await stop(served);
   }

@@ -1,9 +1,9 @@
 // The sidecar files of the unified review results (src/review-results.ts): one file per attempt,
 // <classic stem>.result-<attempt>.json beside the classic file of its step (review.json, gate.json,
 // last-review.json and simplify.json in the iteration's directory; a Task check's <sha256, first 16
-// hex>.json in the ticket's checks directory; a command step's tests-<N>.json, e2e-<N>.json and
-// merge-check-<N>.json in the job's directory, N the iteration, the last with no classic file of
-// its own; their evidence: src/result-evidence.ts). A file is written once, complete (a temp file linked
+// hex>.json in the ticket's checks directory; a command step's tests-<N>.json, e2e-<N>.json,
+// merge-check-<N>.json and dashboard-screenshots-<N>.json in the job's directory, N the iteration,
+// the last two with no classic file of their own; their evidence: src/result-evidence.ts). A file is written once, complete (a temp file linked
 // into place, never over another attempt's) and mode 0600, into a directory of its own (not a
 // symbolic link). Writing never reaches the classic code: any failure is caught here and logged as
 // one fixed line with the job's identity. The dashboard reads the files back (jobReviewResults), and
@@ -28,10 +28,11 @@ const ITERATION_STEMS: Readonly<Record<string, ResultStep>> = { review: 'claude_
 // A Task check's stem: the first 16 hex of its sha256 (checkId of src/task-check.ts).
 const CHECK_STEM = /^[0-9a-f]{16}$/;
 // The stems of the command steps in the job's directory: <stem>-<N>, N the iteration (the classic
-// tests-<N>.json and e2e-<N>.json; the merge check has no classic file of its own).
-const COMMAND_STEMS: Readonly<Record<CommandStep, string>> = { tests: 'tests', e2e: 'e2e', merge_check: 'merge-check' };
-const JOB_STEMS: Readonly<Record<string, CommandStep>> = { tests: 'tests', e2e: 'e2e', 'merge-check': 'merge_check' };
-const JOB_STEM = /^(tests|e2e|merge-check)-([1-9][0-9]*)$/;
+// tests-<N>.json and e2e-<N>.json; the merge check and the dashboard's capture have no classic file
+// of their own).
+const COMMAND_STEMS: Readonly<Record<CommandStep, string>> = { tests: 'tests', e2e: 'e2e', merge_check: 'merge-check', dashboard_screenshots: 'dashboard-screenshots' };
+const JOB_STEMS: Readonly<Record<string, CommandStep>> = { tests: 'tests', e2e: 'e2e', 'merge-check': 'merge_check', 'dashboard-screenshots': 'dashboard_screenshots' };
+const JOB_STEM = /^(tests|e2e|merge-check|dashboard-screenshots)-([1-9][0-9]*)$/;
 const RESULT_NAME = /^(.+)\.result-(\d{8}T\d{9}Z-[0-9a-f]{8})\.json$/;
 
 // The classic path a command step's results go beside, in the job's directory jobDir:
@@ -455,6 +456,7 @@ export function canonicalResultPath(step: BoundRef['step'], iteration: number, a
     case 'tests':
     case 'e2e':
     case 'merge_check':
+    case 'dashboard_screenshots':
       return basename(resultPath(commandClassic('', step, iteration), attempt));
     case 'implementer':
       return `implementer.result-${attempt}.json`;

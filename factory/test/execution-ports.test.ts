@@ -518,7 +518,7 @@ test('sf serve pins a workflow job only before the classic recovery of an interr
     await store.initialize(position, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: {} });
     const begun = await store.beginAttempt(position, '2026-11-08T11:00:00.000Z', []);
     if (stepId === 'mr_prep') {
-      await store.beginJoin({ groupId: 'mr_prep', groupAttempt: begun.position.attempt!, childIds: ['tests', 'mr_text'] }, '2026-11-08T11:00:00.000Z', () => []);
+      await store.beginJoin({ groupId: 'mr_prep', groupAttempt: begun.position.attempt!, childIds: ['tests'] }, '2026-11-08T11:00:00.000Z', () => []);
     }
     await held.held.release();
     return preparing;
@@ -791,7 +791,7 @@ test('a check whose classic record attaches a result that started before the che
     const position = { stepId: 'mr_prep', attempt: null, iterations: 0, edgeUses: {} };
     await store.initialize(position, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: {} });
     const group = (await store.beginAttempt(position, '2026-11-08T11:00:00.000Z', [])).position.attempt!;
-    await store.beginJoin({ groupId: 'mr_prep', groupAttempt: group, childIds: ['tests', 'mr_text'] }, '2026-11-08T11:00:00.000Z', () => []);
+    await store.beginJoin({ groupId: 'mr_prep', groupAttempt: group, childIds: ['tests'] }, '2026-11-08T11:00:00.000Z', () => []);
     assert.equal((await new WorkflowSteps(ports).gate(preparing, 'tests', { status: 'pass' })).go, false);
     assert.equal((await jobs.read('app', 'S-3'))!.error?.code, 'workflow_result_mismatch');
     const kept = (await store.load())!;

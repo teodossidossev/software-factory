@@ -13,7 +13,8 @@ import { JobStore } from '../src/jobs.js';
 import { mrNotes } from '../src/mr-notes.js';
 import { REVIEW_DENIED_TOOLS } from '../src/review.js';
 import { SIMPLIFY_HEADING } from '../src/rules.js';
-import { assertPathDenials, call, codexLog, codexScript, fakeCodex, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, waitFor } from './support/harness.js';
+import { MAX_TASK_BYTES, writeTask } from '../src/task-file.js';
+import { assertPathDenials, call, codexLog, codexScript, fakeCodex, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, task, waitFor } from './support/harness.js';
 
 const ITEM = { path: 'README.md', problem: 'It greets anyone.', expected: 'Check the reader first.', severity: 'blocker' };
 const FIX = { verdict: 'fix', summary: 'Unchecked.', items: [ITEM], accepted_sensitive: [] };
@@ -121,6 +122,45 @@ test('gate off, no suggestions: the pass runs after the clean Claude review on t
     assert.ok(failed !== undefined && 'error' in failed && /The simplification pass ended with error_during_execution: The pass broke\./.test(failed.error), JSON.stringify(failed));
     assert.match(String((await events(jobs, 'S-4')).find((event) => event.type === 'simplify')?.error), /The pass broke\./);
     assert.ok(!(await jobs.readMrText('app', 'S-4'))!.includes(SIMPLIFY_HEADING));
+  } finally {
+    await stop(served);
+  }
+});
+
+test('Fix sections of an earlier job: the pass reads the Task base alone and lists every Fix, a legacy one whose pointer the Task dropped too', async () => {
+  const env = await newEnv('simplify-legacy', { SF_REVIEW: 'on', SF_SIMPLIFY: 'on' });
+  const repo = await newRepo(env, 'simplify-legacy-repo', false);
+  const legacy = ['## Fix 1\n\nAn earlier job asked for this.\n', '## Fix 2: Guard\n\nAnd for this.\n'];
+  // Sized so that the pointers of both legacy Fixes and the job's Fix 1 pass the cap by 70 bytes:
+  // even Fix 1's heading with its footer (the reservation) does not fit beside both pointers, so the
+  // oldest goes; then Fix 1 fits whole, and the other pointer stays.
+  const run = 'x'.repeat(24);
+  const pointers = [`## Fix 1 (full text: legacy-fixes/001-fix-1.md in job ${run})`, `## Fix 2: Guard (full text: legacy-fixes/002-fix-2.md in job ${run})`];
+  const fix1 = '## Fix 1\n\nReview by Claude: Unchecked.\n\n1. [R1, blocker] `README.md`: It greets anyone. Expected: Check the reader first.\n';
+  const used = [...pointers, fix1].reduce((total, part) => total + 2 + Buffer.byteLength(part), 0);
+  const head = task('S-9', 'Greet the reader');
+  const base = `${head}${'f'.repeat(MAX_TASK_BYTES + 70 - used - Buffer.byteLength(head) - 1)}\n`;
+  await writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, 'S-9', [base, ...legacy].join('\n\n'), new JobStore(env.state));
+  await script(env, turns('S-9'));
+  await reviewScript(env, [{ output: FIX }, { output: CLEAN }, { output: NONE }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'S-9' });
+    await waitFor(served, 'S-9', 'ready_for_human_review', 2);
+    const text = await taskFile(repo, 'S-9');
+    const tail = text.slice(base.length);
+    assert.ok(text.startsWith(base) && Buffer.byteLength(text) <= MAX_TASK_BYTES, tail);
+    assert.ok(!tail.includes('legacy-fixes/001-fix-1.md'), tail);
+    assert.match(tail, /^## Fix 2: Guard \(full text: legacy-fixes\/002-fix-2\.md in job /mu);
+    assert.ok(tail.endsWith(`\n\n${fix1}`), tail);
+    const jobs = new JobStore(env.state);
+    assert.deepEqual((await jobs.readLegacyFixIndex('app', 'S-9'))!.map((entry) => [entry.ordinal, entry.n, entry.title]), [[1, 1, null], [2, 2, 'Guard']]);
+    const pass = (await reviewLog(env))[2]!;
+    assert.match(pass.prompt, /^Simplification pass of ticket S-9/);
+    // The base alone: no legacy body, no pointer line, no Fix section.
+    assert.ok(pass.prompt.includes(`<task_file path=".software-factory/S-9.md" fix_sections="cut">\n${base.trimEnd()}\n</task_file>`));
+    assert.ok(!pass.prompt.includes('An earlier job asked') && !pass.prompt.includes('(full text: '));
+    assert.match(pass.prompt, /<fix_sections>\n- Fix 1, before this job: not known\n- Fix 2, before this job: not known\n- Fix 1, answered by iteration 2: README\.md, guard\.txt\n<\/fix_sections>/u);
   } finally {
     await stop(served);
   }

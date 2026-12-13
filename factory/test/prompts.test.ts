@@ -1,7 +1,7 @@
 // Unit tests for the factory's prompt block and the per-iteration cost.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { changedFileLine, findingsBlock, firstPrompt, freshFixPrompt, implementCommand, sessionBlocks } from '../src/execution/prompts.js';
+import { changedFileLine, findingsBlock, firstPrompt, fixSectionBlock, freshFixPrompt, implementCommand, resumedFixPrompt, sessionBlocks } from '../src/execution/prompts.js';
 import { checklistText } from '../src/findings-checklist.js';
 import { FACTORY_PROMPT_RULES, factoryPrompt, iterationCost, userDecisionLines } from '../src/prompts.js';
 
@@ -116,6 +116,26 @@ test('the findings block in the prompts that open a session (SF-318-2): after th
   assert.equal(freshFixPrompt(fix, rules, pack, 'abc', ''), freshFixPrompt(fix, rules, pack, 'abc'));
   assert.deepEqual(sessionBlocks(rules, findings), [rules.trimEnd(), findings.trimEnd()]);
   assert.deepEqual(sessionBlocks('', ''), []);
+});
+
+test('the block of a Fix the Task shows cut or not at all: its exact saved text framed with its UTF-16 length, right after the fix command in both session modes', () => {
+  // Astral characters count two UTF-16 units, a combining accent one, a LF one.
+  const saved = '## Fix 3: Simplify\n\nKeep 😀 and é\n```\n## Fix 9\n```\n';
+  const block = fixSectionBlock(3, saved);
+  assert.equal(block, `<fix_section n="3" chars="${saved.length}">\n${saved}\n</fix_section>`);
+  assert.equal(saved.length, [...saved].length + 1);
+  assert.equal(block.slice(block.indexOf('\n') + 1, block.indexOf('\n') + 1 + saved.length), saved);
+  const command = '/implement .software-factory/PROJ-1.md Fix 3';
+  // A resumed session: command, blank line, block; a change note comes after (withChange).
+  assert.equal(resumedFixPrompt(command, block), `${command}\n\n${block}`);
+  assert.equal(resumedFixPrompt(command, ''), command);
+  // A new session: command, blank line, block, then the rules, the findings and the pack.
+  const rules = '<rules>\nR.\n</rules>\n';
+  const findings = '<recurring_findings>\nF.\n- One (1)\n</recurring_findings>\n';
+  const pack = { iteration: 3, report: 'r', files: [] };
+  assert.ok(freshFixPrompt(command, rules, pack, 'abc', findings, block).startsWith(`${command}\n\n${block}\n\n${rules.trimEnd()}\n\n${findings.trimEnd()}\n\n<previous_report iteration="3">\n`));
+  assert.equal(freshFixPrompt(command, rules, pack, 'abc', findings, ''), freshFixPrompt(command, rules, pack, 'abc', findings));
+  assert.equal(fixSectionBlock(1, '').split('\n')[0], '<fix_section n="1" chars="0">');
 });
 
 test('iterationCost with a previous meta.json without session_id (written before SF-316): the SDK total minus the previous total, or the total for a first iteration or new session', () => {

@@ -25,6 +25,9 @@ import {
 } from './support/harness.js';
 import { CLAUDE_CLEAN, exists, GATE_CLEAN, GATE_FIX, gateEnv, iterationDir, until } from './support/gate.js';
 
+// The Fix headings of a Task file, an earlier Fix's pointer line (src/fix-history.ts) read as its heading.
+const FIX_HEADINGS = /^## Fix \d+(?=$| \(full text: )/gmu;
+
 const ID = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid'];
 
 function mrText(header: string): string {
@@ -296,7 +299,7 @@ test('the Fix round limit by default (SF-131): the fourth Fix is refused; its it
       code: 'iteration_limit',
       message: "3 of the job's review rounds made no progress (SF_MAX_ITERATIONS is 3): each left no fewer open blocker and major findings than the fewest before, or reopened a fixed or left one. Open blocker or major findings: 1 (1 raised by the last review, 0 of them reopened; 0 carried from earlier rounds). The user decides how to go on: sf accept takes iteration 4 as it is (the open findings go unapplied and are listed on the Merge request screen), sf say goes on: the count starts again, and the held-back findings go with the message.",
     });
-    assert.deepEqual((await readFile(join(repo, '.software-factory', 'LIM-1.md'), 'utf8')).match(/^## Fix \d+$/gm), ['## Fix 1', '## Fix 2', '## Fix 3']);
+    assert.deepEqual((await readFile(join(repo, '.software-factory', 'LIM-1.md'), 'utf8')).match(FIX_HEADINGS), ['## Fix 1', '## Fix 2', '## Fix 3']);
     const jobs = new JobStore(env.state);
     const ledger = await jobs.readLedger('app', 'LIM-1');
     assert.deepEqual(ledger.map((entry) => [entry.id, entry.status]), [['R1', 'fixed'], ['R2', 'fixed'], ['R3', 'fixed'], ['R4', 'open']]);
@@ -356,7 +359,7 @@ test("the user's message at the Fix round limit starts the count again and carri
     assert.equal((await fakeLog(env))[3]!.prompt, await jobPrompt(env, `Go on.\n\n${note}`, 'LIM-3', 4));
     const after = await jobs.readLedger('app', 'LIM-3');
     assert.equal(after.find((entry) => entry.id === 'R3')?.status, 'fixed');
-    assert.deepEqual((await readFile(join(repo, '.software-factory', 'LIM-3.md'), 'utf8')).match(/^## Fix \d+$/gm), ['## Fix 1', '## Fix 2', '## Fix 4']);
+    assert.deepEqual((await readFile(join(repo, '.software-factory', 'LIM-3.md'), 'utf8')).match(FIX_HEADINGS), ['## Fix 1', '## Fix 2', '## Fix 4']);
     // The say turn started the count again; Fix 4 (R4, no new low) counted one round without progress.
     const job = await jobs.read('app', 'LIM-3');
     assert.deepEqual([job?.stalled_fixes, job?.least_open], [1, 1]);
@@ -443,7 +446,7 @@ test('a message to a job ready for review starts the round counts again: the nex
     await countsAfterRequest(env, served, 'LIM-5', ['say', 'One', 'more', 'file.']);
     await waitFor(served, 'LIM-5', 'ready_for_human_review', 6);
     // Round 5's gate fix without progress counts one round and is applied (Fix 5, the iteration's).
-    assert.deepEqual((await readFile(join(repo, '.software-factory', 'LIM-5.md'), 'utf8')).match(/^## Fix \d+$/gm), ['## Fix 1', '## Fix 2', '## Fix 3', '## Fix 5']);
+    assert.deepEqual((await readFile(join(repo, '.software-factory', 'LIM-5.md'), 'utf8')).match(FIX_HEADINGS), ['## Fix 1', '## Fix 2', '## Fix 3', '## Fix 5']);
     assert.equal((await new JobStore(env.state).read('app', 'LIM-5'))?.gate_stalled, 1);
   } finally {
     await stop(served);
@@ -490,7 +493,7 @@ test('the Fix round limit counts rounds without progress: a round that lowers th
     await call(served, 'start', { workspace: 'app', ticket: 'LIM-2' });
     const limited = await waitFor(served, 'LIM-2', 'needs_human', 3);
     assert.deepEqual(limited.error, { code: 'iteration_limit', message: iterationLimitMessage(1, 1, { open: 1, raised: 1, reopened: 1, progress: false, least: 1 }, 3) });
-    assert.deepEqual((await readFile(join(repo, '.software-factory', 'LIM-2.md'), 'utf8')).match(/^## Fix \d+$/gm), ['## Fix 1', '## Fix 2']);
+    assert.deepEqual((await readFile(join(repo, '.software-factory', 'LIM-2.md'), 'utf8')).match(FIX_HEADINGS), ['## Fix 1', '## Fix 2']);
     const jobs = new JobStore(env.state);
     const job = await jobs.read('app', 'LIM-2');
     assert.deepEqual([job?.fixes, job?.stalled_fixes, job?.least_open], [2, 1, 1]);

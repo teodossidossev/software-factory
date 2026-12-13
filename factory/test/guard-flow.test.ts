@@ -114,12 +114,50 @@ test('Clean: a term never removed stops the job after two Guard fixes, each revi
     assert.equal((await reviewLog(env)).length, 3);
     assert.equal(stopped.error.code, 'guard_hit');
     assert.equal(stopped.error.message, 'The guard found text that must not be published in this repository, after 2 Guard fixes: src/a.txt:2:5 (7 characters, ticket key of another workspace). Remove it (sf say, or by hand and sf say), or drop a false positive with a "!" line in guard-terms.txt and sf retry. See the matches with: sf guard app --worktree T-1');
-    assert.equal((await taskText(repo, 'T-1')).match(/^## Fix \d+: Guard$/gm)?.length, 2);
+    // The first Guard Fix is a pointer line now, still counted by its original heading.
+    assert.equal((await taskText(repo, 'T-1')).match(/^## Fix \d+: Guard(?=$| \(full text: )/gmu)?.length, 2);
+    assert.match(await readFile(join(env.state, 'jobs', 'app', 'T-1', 'iterations', '001', 'fix.md'), 'utf8'), /^## Fix 1: Guard\n\nThe guard of this workspace found text/u);
 
     await writeFile(join(env.config, 'guard-terms.txt'), '!ABC\n');
     const retried = await runCli(env, ['retry', 'app', 'T-1']);
     assert.equal(retried.code, 0, retried.stdout + retried.stderr);
     await waitFor(served, 'T-1', 'ready_for_human_review', 3);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('a Tests Fix saved and not applied goes before the guard: sf retry with a hit in the worktree starts the saved Fix\'s turn, no Guard Fix uses its iteration, and the guard reads the next one', async () => {
+  const { env, repo, origin } = await guardEnv('guard-staged', true, { SF_REVIEW: 'on' });
+  await putTask(env, repo, 'T-1', 'Change README');
+  // The first turn points origin at a missing path, so MR preparation stops with fetch_failed.
+  await script(env, [
+    { write: { 'src/a.txt': 'one\n' }, run: [['git', 'remote', 'set-url', 'origin', join(temp, 'no-such-origin.git')]], text: 'iteration 1' },
+    { write: { 'src/a.txt': 'one\ntwo\n' }, text: 'Fixed as saved.' },
+    { write: { '.software-factory/T-1.mr.md': mrText(TITLE) }, text: 'prepared' },
+  ]);
+  const clean = { output: { verdict: 'clean', summary: 'Right.', items: [], accepted_sensitive: [] } };
+  await reviewScript(env, [clean, clean]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    assert.equal((await waitFor(served, 'T-1', 'needs_human', 1)).error.code, 'fetch_failed');
+    // A hit in the worktree, and what a stop right after a Tests Fix's fix.md leaves at iteration 1.
+    await writeFile(join(env.state, 'worktrees', 'app', 'T-1', 'src', 'a.txt'), 'see ABC-123 here\n');
+    const jobs = new JobStore(env.state);
+    await jobs.writeLegacyFixIndex('app', 'T-1', []);
+    await jobs.writeFixLedger('app', 'T-1', 1, { ledger: null, action: 'tests', by: 'factory', counts: {}, note: { results: ['tests-1.json'] } });
+    await jobs.writeFix('app', 'T-1', { kind: 'iteration', n: 1 }, '## Fix 1: Tests\n\nThe tests failed before the stop.\n');
+    git(repo, 'remote', 'set-url', 'origin', origin);
+    const retried = await runCli(env, ['retry', 'app', 'T-1']);
+    assert.equal(retried.code, 0, retried.stdout + retried.stderr);
+    assert.match(retried.stdout, /^state: working$/m);
+    await waitFor(served, 'T-1', 'ready_for_human_review', 2);
+    const text = await taskText(repo, 'T-1');
+    assert.ok(text.endsWith('\n\n## Fix 1: Tests\n\nThe tests failed before the stop.\n'), text);
+    assert.doesNotMatch(text, /: Guard/u);
+    const job = JSON.parse(await jobJson(env, 'T-1')) as Record<string, unknown>;
+    assert.deepEqual([job.fixes, job.last_applied_fix], [0, { n: 1, visibility: 'full' }]);
   } finally {
     await stop(served);
   }

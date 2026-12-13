@@ -224,12 +224,14 @@ test('E2E-2: a failure is an E2E Fix with the failing tests; the third is e2e_fa
     assert.equal(stopped.error.code, 'e2e_failed');
     assert.equal(stopped.error.message, `The workspace's e2e specs still fail after 2 E2E Fix rounds: \`${command}\` (exit 1) on iteration 3. Accept the iteration without passing e2e specs (sf accept), or tell the Implementer what to do (sf say).`);
     const task = await taskText(repo);
-    assert.equal(task.match(/^## Fix \d+: E2E$/gmu)?.length, 2, task);
-    assert.equal(task.match(/^## Fix \d+: Tests$/gmu), null, task);
+    // The first E2E Fix is a pointer line now, its body saved whole in the job directory.
+    assert.equal(task.match(/^## Fix \d+: E2E(?=$| \(full text: )/gmu)?.length, 2, task);
+    assert.equal(task.match(/^## Fix \d+: Tests/gmu), null, task);
     for (const n of [1, 2]) {
-      const section = task.slice(task.indexOf(`## Fix ${n}: E2E`));
-      assert.ok(section.includes(['The failing tests it listed:', '', '```text', 'login.cy.ts › shows an error', '```'].join('\n')), section);
+      const section = await readFile(join(env.state, 'jobs', 'app', 'T-1', 'iterations', String(n).padStart(3, '0'), 'fix.md'), 'utf8');
+      assert.ok(section.startsWith(`## Fix ${n}: E2E\n`) && section.includes(['The failing tests it listed:', '', '```text', 'login.cy.ts › shows an error', '```'].join('\n')), section);
     }
+    assert.ok(task.endsWith(await readFile(join(env.state, 'jobs', 'app', 'T-1', 'iterations', '002', 'fix.md'), 'utf8')), task);
     // An E2E Fix uses up neither SF_MAX_ITERATIONS (1 here) nor an MR attempt.
     const job = await jobJson(env);
     assert.deepEqual([job.fixes, job.mr_attempts], [0, 0]);

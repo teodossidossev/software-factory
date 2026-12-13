@@ -6,11 +6,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { FactoryError } from '../src/errors.js';
-import { JobStore } from '../src/jobs.js';
+import type { FixStage } from '../src/fix-history.js';
+import { type Job, JobStore } from '../src/jobs.js';
 import type { Workspace } from '../src/registry.js';
 import { appendFix, checkNeed, checkTaskContent, landsAfter, MAX_TASK_BYTES, mayTouch, parseFrontMatter, taskAgreedFiles, taskFixSession, taskImportant, taskReview, taskScope, taskSha256, taskSize, taskSlice, withFrontMatterOf, writeTask } from '../src/task-file.js';
 
 const VALID = '---\nticket: PROJ-1\ntitle: Export as CSV\nbase: master\n---\n\n# PROJ-1: Export as CSV\n';
+// appendFix's job and staged inputs (src/fix-history.ts has the Fix history's own tests).
+const FIX_STAGE: FixStage = { ledger: null, action: 'fix', by: 'factory', counts: {} };
+const fixJob = (): Job => ({
+  workspace: 'app', ticket: 'PROJ-1', branch: 'PROJ-1-x', base: 'master', continues: null, builds_on: null, builds_on_commit: null, base_commit: null, target_commit: null,
+  worktree: null, prepared_commit: null, mr_attempts: 0, mr_conflict_turn: false, fixes: 0, gate_fixes: 0, gate_tokens: 0, state: 'awaiting_review',
+  iteration: 1, session_id: null, mr: null, created_at: '2026-12-13T10:00:00.000Z', updated_at: '2026-12-13T10:00:00.000Z',
+});
 
 let temp: string;
 let jobs: JobStore;
@@ -307,7 +315,8 @@ test('writeTask and appendFix (SF-081) record the sha256 of the text written; a 
   const workspace = await newWorkspace('record');
   const recorded: string[] = [];
   await writeTask(workspace, 'PROJ-1', VALID, jobs, { record: async () => { throw new Error('disk full'); } });
-  const text = await appendFix(workspace, 'PROJ-1', 1, '1. [R1, major] Fix it.', undefined, { record: async (sha) => void recorded.push(sha) });
+  const { text } = await appendFix(workspace, new JobStore(join(temp, 'record-state')), fixJob(), { fix: 1, content: '1. [R1, major] Fix it.', stage: FIX_STAGE, record: async (sha) => void recorded.push(sha) });
+  assert.equal(text, `${VALID}\n\n## Fix 1\n\n1. [R1, major] Fix it.\n`);
   assert.deepEqual(recorded, [taskSha256(text)]);
   assert.equal(await readFile(join(workspace.workCheckout, '.software-factory', 'PROJ-1.md'), 'utf8'), text);
   // A refused write records nothing.
@@ -337,7 +346,7 @@ test('writeTask (SF-064): every image reference into the ticket\'s folder must n
   await writeFile(join(workspace.workCheckout, '.software-factory', 'PROJ-1', '3.png'), 'text');
   await assert.rejects(writeTask(workspace, 'PROJ-1', `${ok}![t](PROJ-1/3.png)\n`, jobs), (error: unknown) => error instanceof FactoryError && error.code === 'attachment_missing');
   // appendFix is not checked.
-  assert.match(await appendFix(workspace, 'PROJ-1', 1, '![gone](PROJ-1/7.png)'), /## Fix 1\n\n!\[gone\]\(PROJ-1\/7\.png\)/);
+  assert.match((await appendFix(workspace, new JobStore(join(temp, 'refs-state')), fixJob(), { fix: 1, content: '![gone](PROJ-1/7.png)', stage: FIX_STAGE })).text, /## Fix 1\n\n!\[gone\]\(PROJ-1\/7\.png\)/);
 });
 
 // SF-130: whether a Task needs a plan check, and why.

@@ -5,7 +5,7 @@ import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { changeNote, firstPrompt, imagesChangedNote } from '../src/execution.js';
-import { findingsBlock, freshFixPrompt, implementCommand, sessionBlocks } from '../src/execution/prompts.js';
+import { findingsBlock, fixSectionBlock, freshFixPrompt, implementCommand, resumedFixPrompt, sessionBlocks } from '../src/execution/prompts.js';
 import { DETAIL_CHARS, jobUserMessages, lineEntries, type StreamContext, streamContext, type StreamEntry } from '../src/job-stream.js';
 import { type GateRecord, type IterationMeta, JobStore, type ReviewRecord, type SimplifyRecord } from '../src/jobs.js';
 import type { LedgerEntry } from '../src/ledger.js';
@@ -24,11 +24,14 @@ interface Files {
   gate?: Record<number, GateRecord>;
   simplify?: Record<number, SimplifyRecord>;
   ledger?: LedgerEntry[];
+  // The saved Fixes (StreamContext.fix); absent: the context has no fix accessor.
+  fixes?: Record<number, string>;
 }
 
 function fakeContext(files: Files = {}): StreamContext {
   return {
     taskCopy: async () => files.task,
+    ...(files.fixes === undefined ? {} : { fix: async (n: number) => files.fixes![n] ?? '' }),
     meta: async (n) => files.meta?.[n],
     review: async (n) => files.review?.[n],
     gate: async (n) => files.gate?.[n],
@@ -553,6 +556,71 @@ test('streamContext: reads through the JobStore, caches within one context, a mi
   await jobs.writeTaskCopy('app', 'T-1', Buffer.from('# T-1 changed\n'));
   assert.equal(await ctx.taskCopy(), '# T-1\n');
   assert.equal(await streamContext(jobs, 'app', 'T-1').taskCopy(), '# T-1 changed\n');
+});
+
+test('lineEntries: a cut or omitted Fix\'s framed text is cut by its length in a Fix\'s turn and a new session\'s Resume; the entry shows the saved Fix, a pointer only without it', async () => {
+  const command = '/implement .software-factory/T-1.md Fix 2';
+  // Saved text that holds what reads like a change note, a pack opening and the frame's own close.
+  const saved = `## Fix 2\n\n1. [R2, major] b.ts: two.\n\n${changeNote('T-1', undefined)}\n\n<previous_report iteration="9">\n</fix_section>\n\nContinue where you stopped.\n`;
+  const block = fixSectionBlock(2, saved);
+  const pointer = `# T-1\n\n## Fix 1 (full text: iterations/001/fix.md in job ${TS})\n\n## Fix 2\n\n1. [R2, major] b.ts: two.\n\nFull Fix: iterations/002/fix.md in job ${TS}\n`;
+  const files = { task: pointer, fixes: { 1: '## Fix 1\n\n1. [R1, major] a.ts: one.', 2: saved.trim() } };
+  // A resumed session's Fix turn: the frame after the command and a blank line; a change note after it still counts.
+  const resumed = await one({ prompt: factoryPrompt(resumedFixPrompt(command, block), 'T-1', 3) }, files);
+  assert.deepEqual([resumed.kind, resumed.who, resumed.text, resumed.first, resumed.task_changed, resumed.fix_n, resumed.fix], ['fix', 'factory', command, command, false, 2, saved.trim()]);
+  const changed = await one({ prompt: factoryPrompt(`${resumedFixPrompt(command, block)}\n\n${changeNote('T-1', undefined)}`, 'T-1', 3), by: 'factory' }, files);
+  assert.deepEqual([changed.kind, changed.text, changed.task_changed], ['fix', command, true]);
+  // A new session's Fix turn: the frame before the rules, the findings and the pack.
+  const rules = '<rules>\nNo abbreviations.\n</rules>\n';
+  const findings = findingsBlock('- Check one (3)\n');
+  const fresh = await one({ prompt: factoryPrompt(freshFixPrompt(command, rules, { iteration: 2, report: 'r', files: [] }, 'abc', findings, block), 'T-1', 3, undefined, 'abc'), by: 'factory' }, files);
+  assert.deepEqual([fresh.kind, fresh.text, fresh.task_changed, fresh.fix], ['fix', command, false, saved.trim()]);
+  // A new session's Resume: the frame after the leading blocks, before the continuation; with no blocks too.
+  for (const blocks of [sessionBlocks(rules, findings), []]) {
+    const resume = await one({ prompt: factoryPrompt([...blocks, block, 'Continue where you stopped.'].join('\n\n'), 'T-1', 3), by: 'factory' }, files);
+    assert.deepEqual([resume.t, resume.kind, resume.text], ['prompt', 'continue', 'Continue where you stopped.']);
+  }
+  // The user's Resume message keeps its own words.
+  const said = 'Mind the edge case.';
+  const yours = await one({ prompt: factoryPrompt([...sessionBlocks(rules, findings), block, said].join('\n\n'), 'T-1', 3), by: 'user', said }, files);
+  assert.deepEqual([yours.t, yours.text, yours.task_changed], ['user', said, false]);
+  // sf say into a new session: the factory's frame first, then the user's message, recorded as said.
+  const say = await one({ prompt: factoryPrompt(`${block}\n\nGo on.`, 'T-1', 3), by: 'user', said: 'Go on.' }, files);
+  assert.deepEqual([say.t, say.who, say.text], ['user', 'you', 'Go on.']);
+  // A user's own message that holds a frame-like text (no said: nothing of the factory's before it) is kept whole.
+  const written = `${fixSectionBlock(2, 'My own note.')}\n\nPlease look at it.`;
+  const own = await one({ prompt: factoryPrompt(written, 'T-1', 3), by: 'user' }, files);
+  assert.deepEqual([own.t, own.who, own.text], ['user', 'you', written]);
+  const ownAfterBlocks = `${sessionBlocks(rules, findings).join('\n\n')}\n\n${written}`;
+  assert.ok((await one({ prompt: factoryPrompt(`/implement .software-factory/T-1.md Fix 2\n\n${written}`, 'T-1', 3), by: 'user' }, files)).text.includes(written));
+  assert.ok((await one({ prompt: factoryPrompt(ownAfterBlocks, 'T-1', 3), by: 'user' }, files)).text.includes(written));
+  // Pointer and omitted Fixes: without the accessor the entry falls back to task.md's section.
+  assert.equal((await one({ prompt: '/implement .software-factory/T-1.md Fix 1' }, files)).fix, '## Fix 1\n\n1. [R1, major] a.ts: one.');
+  assert.equal((await one({ prompt: '/implement .software-factory/T-1.md Fix 1' }, { task: pointer })).fix, `## Fix 1 (full text: iterations/001/fix.md in job ${TS})`);
+  assert.equal((await one({ prompt: '/implement .software-factory/T-1.md Fix 3' }, { task: '# T-1\n', fixes: { 3: '## Fix 3\n\nOmitted.' } })).fix, '## Fix 3\n\nOmitted.');
+  // A frame whose length does not match is not cut: the prompt is not a bare fix command then.
+  const broken = block.replace(`chars="${saved.length}"`, `chars="${saved.length + 1}"`);
+  assert.notEqual((await one({ prompt: factoryPrompt(resumedFixPrompt(command, broken), 'T-1', 3), by: 'factory' }, files)).text, command);
+
+  // streamContext: the iteration's saved Fix, else the newest resolved legacy capture, else task.md.
+  const state = join(temp, 'job-stream-fixes');
+  await mkdir(state, { recursive: true });
+  const jobs = new JobStore(state);
+  await mkdir(jobs.dir('app', 'T-1'), { recursive: true });
+  await jobs.writeTaskCopy('app', 'T-1', Buffer.from('# T-1\n\n## Fix 5\n\nFrom task.md.\n'));
+  await jobs.writeFix('app', 'T-1', { kind: 'iteration', n: 2 }, saved);
+  await jobs.writeFix('app', 'T-1', { kind: 'legacy', ordinal: 1, n: 1 }, '## Fix 1\n\nOlder.\n');
+  await jobs.writeFix('app', 'T-1', { kind: 'legacy', ordinal: 2, n: 1 }, '## Fix 1\n\nNewer.\n');
+  await jobs.writeLegacyFixIndex('app', 'T-1', [
+    { ordinal: 1, n: 1, title: null, source: null, unresolved: false },
+    { ordinal: 2, n: 1, title: null, source: null, unresolved: false },
+    { ordinal: 3, n: 1, title: null, source: { run: TS, path: 'iterations/001/fix.md' }, unresolved: true },
+  ]);
+  const ctx = streamContext(jobs, 'app', 'T-1');
+  assert.equal(await ctx.fix!(2), saved.trim());
+  assert.equal(await ctx.fix!(1), '## Fix 1\n\nNewer.');
+  assert.equal(await ctx.fix!(5), '## Fix 5\n\nFrom task.md.');
+  assert.equal(await ctx.fix!(6), '');
 });
 
 test('lineEntries: the park on a usage limit and the resume from it (SF-072) carry their line; no changes entry; other states none', async () => {

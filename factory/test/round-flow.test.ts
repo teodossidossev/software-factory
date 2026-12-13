@@ -14,8 +14,11 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { JobStore } from '../src/jobs.js';
 import { lineEntries, streamContext } from '../src/job-stream.js';
+import { codexCheckDue } from '../src/task-check-codex.js';
+import { taskSha256 } from '../src/task-file.js';
+import { TicketHistory } from '../src/ticket-history.js';
 import type { ReviewRoundInputV1 } from '../src/workflow-review-input.js';
-import { call, codexLog, codexScript, type Env, fakeCodex, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, waitFor } from './support/harness.js';
+import { call, codexLog, codexScript, type Env, fakeCodex, fakeLog, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, turnsStarted, waitFor } from './support/harness.js';
 
 const ITEM = { path: 'README.md', problem: 'It greets the world.', expected: 'It greets the reader.', severity: 'major' };
 const CLAUDE_FIX = { verdict: 'fix', summary: 'The greeting is wrong.', items: [ITEM], accepted_sensitive: [] };
@@ -170,14 +173,28 @@ test('Claude fix and gate clean, then Claude clean and gate fix: one Fix section
     await waitFor(served, 'J-2', 'awaiting_review', 2);
     const jobs = new JobStore(env.state);
     assert.deepEqual([(await jobs.read('app', 'J-2'))!.fixes, (await jobs.read('app', 'J-2'))!.gate_fixes], [1, 0]);
+    // The Task text appendFix wrote is the one syncTask copied into the worktree, task.md and
+    // review-task.md and recorded, and the one the ticket's history records as fix_added.
+    const fixed = await taskFile(repo, 'J-2');
+    const between = (await jobs.read('app', 'J-2'))!;
+    assert.deepEqual(between.last_applied_fix, { n: 1, visibility: 'full' });
+    assert.equal(await readFile(join(env.state, 'worktrees', 'app', 'J-2', '.software-factory', 'J-2.md'), 'utf8'), fixed);
+    assert.deepEqual([await jobs.readTaskCopy('app', 'J-2'), await jobs.readReviewTask('app', 'J-2'), between.task_sha256], [fixed, fixed, taskSha256(fixed)]);
+    const added = (await new TicketHistory(env.state).read('app', 'J-2')).filter((event) => event.kind === 'fix_added');
+    assert.deepEqual(added.map((event) => [event.sha256, event.by]), [[taskSha256(fixed), 'factory']]);
+    assert.deepEqual(await codexCheckDue(env.state, 'app', 'J-2', fixed), { due: true, reason: 'the factory added a Fix section to it' });
     await writeFile(join(env.home, 'release-2'), '');
     const ready = await waitFor(served, 'J-2', 'ready_for_human_review', 3);
     assert.deepEqual(ready.review, { status: 'done', verdict: 'clean', summary: CLAUDE_CLEAN.summary, gate: { status: 'done', verdict: 'clean', summary: GATE_CLEAN.summary } });
     const text = await taskFile(repo, 'J-2');
-    assert.ok(text.includes([
+    // Fix 1 is a pointer line now; its body is saved whole in the job directory.
+    const run = (await jobs.read('app', 'J-2'))!.created_at;
+    assert.ok(text.includes(`\n\n## Fix 1 (full text: iterations/001/fix.md in job ${run})\n\n## Fix 2\n`), text);
+    assert.ok(!text.includes('The greeting is wrong.'), text);
+    assert.equal(await readFile(join(jobs.iterationDir('app', 'J-2', 1), 'fix.md'), 'utf8'), [
       '## Fix 1', '', 'Review by Claude: The greeting is wrong.', 'Review by Codex: Codex found it right.', '',
       '1. [R1, major] `README.md`: It greets the world. Expected: It greets the reader. (raised by Claude)', '',
-    ].join('\n')), text);
+    ].join('\n'));
     assert.ok(text.endsWith([
       '## Fix 2', '', 'Review by Claude: Claude found it right.', 'Review by Codex: a.txt is empty.', '',
       '1. [R2, major] `a.txt`: It is empty. Expected: A line. (raised by Codex)', '',
@@ -312,3 +329,139 @@ test('a Claude fix beside a failed gate: Claude\'s Fix section alone, no stop; t
     await stop(served);
   }
 });
+
+test('a Fix saved and not applied (a stop between its file and its turn): the next review round starts that Fix\'s turn as saved, no review runs again for the iteration', async () => {
+  const env = await newEnv('round-staged', { SF_REVIEW: 'on' });
+  const repo = await newRepo(env, 'round-staged-repo', false);
+  await putTask(env, repo, 'J-6', 'Greet the reader');
+  await script(env, [
+    { write: { 'README.md': 'hello world\n' }, text: 'Report of iteration 1' },
+    { write: { 'README.md': 'hello reader\n' }, text: 'Done as saved.' },
+    { write: { '.software-factory/J-6.mr.md': mrText('feat(J-6): Greet the reader') }, text: 'prepared' },
+  ]);
+  // The first review hangs until the Pause kills it; the second is the iteration 2 round.
+  await reviewScript(env, [{ delayMs: 60_000, output: CLAUDE_FIX }, { output: CLAUDE_CLEAN }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'J-6' });
+    await waitFor(served, 'J-6', 'awaiting_review', 1);
+    const jobs = new JobStore(env.state);
+    await waitForReviews(env, 1);
+    assert.equal((await runCli(env, ['pause', 'app', 'J-6'])).code, 0);
+    // What a stop right after fix.md leaves: the staged inputs, then fix.md; the Task file untouched.
+    await jobs.writeLegacyFixIndex('app', 'J-6', []);
+    // The decision's note names the workspace settings it used (a guarded workspace, as a Guard
+    // decision's): the resumed Fix records those, not the registry's (no guard here).
+    await jobs.writeFixLedger('app', 'J-6', 1, { ledger: null, action: 'fix', by: 'factory', counts: { stalled_fixes: 0, least_open: 0 }, note: { by: 'rule', workspace: { name: 'app', readCheckout: repo, workCheckout: repo, guard: true } } });
+    await jobs.writeFix('app', 'J-6', { kind: 'iteration', n: 1 }, '## Fix 1\n\nStaged before the stop.\n');
+    assert.ok(!(await taskFile(repo, 'J-6')).includes('## Fix'));
+    const resumed = await runCli(env, ['resume', 'app', 'J-6']);
+    assert.equal(resumed.code, 0, resumed.stderr);
+    await waitFor(served, 'J-6', 'ready_for_human_review', 2);
+    const text = await taskFile(repo, 'J-6');
+    assert.ok(text.endsWith('\n\n## Fix 1\n\nStaged before the stop.\n'), text);
+    const job = (await jobs.read('app', 'J-6'))!;
+    assert.deepEqual([job.fixes, job.stalled_fixes, job.least_open, job.last_applied_fix], [1, 0, 0, { n: 1, visibility: 'full' }]);
+    // Two review runs: the killed one and iteration 2's; iteration 1's round never ran again.
+    assert.equal((await reviewLog(env)).length, 1);
+    assert.equal(await readFile(join(env.home, 'fake-review.count'), 'utf8'), '2');
+    assert.ok((await fakeLog(env))[1]!.prompt.startsWith('/implement .software-factory/J-6.md Fix 1\n'));
+    // The Fix's decision row (to working, action fix) observed the saved note's workspace settings.
+    const dir = jobs.dir('app', 'J-6');
+    const rows = (await readFile(join(dir, 'decisions.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as { action: string; to: string; settings: string });
+    const fixRow = rows.find((row) => row.action === 'fix' && row.to === 'working');
+    assert.ok(fixRow !== undefined, JSON.stringify(rows.map((row) => [row.action, row.to])));
+    const snapshot = JSON.parse(await readFile(join(dir, 'decision-settings', `${fixRow.settings}.json`), 'utf8')) as { settings: { workspace: { guard: boolean } } };
+    assert.equal(snapshot.settings.workspace.guard, true);
+    // A later turn's row observes the registry's workspace again (no guard).
+    const later = rows.findLast((row) => row.to === 'ready_for_human_review');
+    assert.ok(later !== undefined);
+    assert.equal((JSON.parse(await readFile(join(dir, 'decision-settings', `${later.settings}.json`), 'utf8')) as { settings: { workspace: { guard: boolean } } }).settings.workspace.guard, false);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('a review Fix of a Claude-only job and of a gate-only job, committed and not applied when sf serve and the runner die, is resumed from fix-ledger.json after the restart: its decision row records its result reference with no coverage gap', async () => {
+  const cases: Array<{ ticket: string; env: Record<string, string>; file: string; claude: unknown[]; gate: unknown[] }> = [
+    { ticket: 'J-7', env: { SF_REVIEW: 'on' }, file: 'review.json', claude: [{ output: CLAUDE_FIX }, { output: CLAUDE_CLEAN }], gate: [] },
+    { ticket: 'J-8', env: { ...roundEnv(), SF_CLAUDE_REVIEW: 'ticket' }, file: 'gate.json', claude: [], gate: [{ output: GATE_FIX }, { output: GATE_CLEAN }] },
+  ];
+  type Row = { action: string; to: string; iteration: number; results?: Array<{ path: string }> };
+  for (const { ticket, env: extra, file, claude, gate } of cases) {
+    const env = await newEnv(`round-note-${ticket}`, extra);
+    const repo = await newRepo(env, `round-note-${ticket}-repo`, false);
+    await putTask(env, repo, ticket, 'Greet the reader');
+    // The first Fix turn hangs until the crash; the resumed Fix's turn answers it.
+    await script(env, [
+      { write: { 'README.md': 'hello world\n', 'a.txt': '\n' }, text: 'Report of iteration 1' },
+      { delayMs: 60_000 },
+      { write: { 'README.md': 'hello reader\n', 'a.txt': 'a line\n' }, text: '| R1 | fixed | Done. |' },
+      { write: { [`.software-factory/${ticket}.mr.md`]: mrText(`feat(${ticket}): Greet the reader`) }, text: 'prepared' },
+    ]);
+    await reviewScript(env, claude);
+    await codexScript(env, gate);
+    const jobs = new JobStore(env.state);
+    const dir = jobs.dir('app', ticket);
+    const rowsOf = async (): Promise<Row[]> => (await readFile(join(dir, 'decisions.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as Row);
+    let served = await serve(env);
+    try {
+      await call(served, 'start', { workspace: 'app', ticket });
+      await turnsStarted(env, 2);
+    } finally {
+      await crash(env, served, ticket);
+    }
+    // The saved pair is the round's own, written by the factory; the saved note holds only the file
+    // the round held, no hole for the reviewer that did not run.
+    const saved = (await jobs.readFixLedger('app', ticket, 1))!;
+    assert.deepEqual(saved.note?.iterationResults, [file], ticket);
+    assert.ok((await readFile(join(dir, 'iterations', '001', 'fix.md'), 'utf8')).startsWith('## Fix 1\n'));
+    // job.json as it was before the Fix's transition: the pair committed, not applied.
+    const { last_applied_fix: _applied, stalled_fixes: _stalled, least_open: _least, ...unapplied } = (await jobs.read('app', ticket))!;
+    await jobs.write({ ...unapplied, state: 'awaiting_review', fixes: 0, gate_fixes: 0 });
+    const before = (await rowsOf()).length;
+    served = await serve(env);
+    try {
+      await waitFor(served, ticket, 'ready_for_human_review', 2);
+      const job = (await jobs.read('app', ticket))!;
+      assert.deepEqual([job.fixes, job.last_applied_fix], [1, { n: 1, visibility: 'full' }], ticket);
+      // The resumed Fix's row (after the restart), made from the note read back from fix-ledger.json.
+      const fixRow = (await rowsOf()).slice(before).find((row) => row.action === 'fix' && row.to === 'working');
+      assert.ok(fixRow?.results?.some((ref) => ref.path === `iterations/001/${file}`), `${ticket}: ${JSON.stringify(fixRow)}`);
+      assert.doesNotMatch(await readFile(join(dir, 'runner.log'), 'utf8').catch(() => ''), /coverage gap: result/u, ticket);
+    } finally {
+      await stop(served);
+    }
+  }
+});
+
+// sf serve and the job's runner both die, as in a crash: a turn they ran never settles.
+async function crash(env: Env, served: Awaited<ReturnType<typeof serve>>, ticket: string): Promise<void> {
+  const pid = Number((await readFile(join(env.state, 'jobs', 'app', ticket, 'runner.pid'), 'utf8')).trim().split(' ')[0]);
+  await stop(served, 'SIGKILL');
+  process.kill(-pid, 'SIGKILL');
+  const deadline = Date.now() + 20_000;
+  for (;;) {
+    let gone: boolean;
+    try {
+      process.kill(pid, 0);
+      gone = (await readFile(`/proc/${pid}/stat`, 'utf8')).split(') ')[1]!.startsWith('Z');
+    } catch { // no such process: it is gone
+      gone = true;
+    }
+    if (gone) {
+      return;
+    }
+    assert.ok(Date.now() < deadline, 'timed out waiting for the runner to die');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
+// Resolves once the fake Claude review started count runs.
+async function waitForReviews(env: Env, count: number): Promise<void> {
+  const deadline = Date.now() + 20_000;
+  while (Number(await readFile(join(env.home, 'fake-review.count'), 'utf8').catch(() => '0')) < count) {
+    assert.ok(Date.now() < deadline, `timed out waiting for ${count} review run(s)`);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}

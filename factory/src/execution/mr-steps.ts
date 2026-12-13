@@ -9,6 +9,7 @@ import { resolve as resolvePath } from 'node:path';
 import { buildsOnPoint, buildsOnTarget, MOVE_STATES, notMerged, notMoved, notReadyAtPreparation, sitsOnPart } from '../builds-on.js';
 import { envFilePath } from '../config.js';
 import { FactoryError } from '../errors.js';
+import { appliedFixHeadings } from '../fix-history.js';
 import { type Forge, type ForgeKind, forgeFor } from '../forge.js';
 import { runGit } from '../git.js';
 import { checkTerms, commitsToCheck, GUARD_MAX_FIXES, guardFixContent, guardFixCount, guardMessage, type GuardHit, type GuardTerm, maskedMrTextProblem, maskTerms, MAX_GUARD_MESSAGE, scanBranch, scanChange, scanCommits, scanMrText, worktreeTree } from '../guard.js';
@@ -117,6 +118,7 @@ export interface MrTurns {
   fix(current: Job, content: string, options?: FixOptions, note?: import('../decision-records.js').DecisionNote): Promise<{ iteration: number; check_after_minutes: number }>;
   publish(job: Job, live: Live, outcome: Extract<IdleOutcome, { ok: true }>, built: Patch, extraSections: string[]): Promise<{ job: Job; changes: FileChange[] }>;
   session(job: Job, workspace: Workspace): ImplementerSession;
+  resumeFix?(job: Job): Promise<boolean>;
 }
 
 export interface MrPeers {
@@ -509,7 +511,9 @@ export class MrPart {
           // The MR text the prepared commit carries, as the job store keeps it.
           const mrText = (await this.#store.jobs.readMrText(workspaceName, ticket)) ?? '';
           const command = workspace.testCommand;
-          if (command !== undefined) {
+          if (await this.#stagedChecksFix(current)) {
+            current = await this.#store.job(workspaceName, ticket);
+          } else if (command !== undefined) {
             this.#tests.start(current, workspace, command, { attempts: current.mr_attempts, passed: (next, at) => this.#ready(next, cwd, at, mrText) });
           } else {
             await this.#ready(current, cwd, workspace, mrText);
@@ -567,6 +571,11 @@ export class MrPart {
     if (live?.session.busy === true) {
       throw new FactoryError('turn_running', 'A turn of the Implementer is running; wait for it to end.');
     }
+    // A Fix of this iteration saved and not applied goes first, before the guard, the gate and any check: the guard reads its next iteration.
+    if (await this.#stagedChecksFix(job)) {
+      const fixing = await this.#store.job(workspaceName, ticket);
+      return { state: fixing.state, iteration: fixing.iteration, branch: fixing.branch };
+    }
     const workspace = live?.workspace ?? (await this.#settings.resolve(workspaceName));
     const cwd = job.worktree;
     // A rebase left in progress when sf serve restarted during a conflict turn: aborted before the guard reads the worktree, so it sees the change and not the target's files.
@@ -605,12 +614,22 @@ export class MrPart {
     return { state: next.state, iteration: next.iteration, branch: next.branch };
   }
 
+  // A Fix saved at the job's iteration and not applied (a stop came between its file and its turn),
+  // a Tests or E2E Fix above all, starts its turn as saved before MR preparation's guard and checks
+  // run, so no later pass goes past it (TurnsPart.resumeFix); whether it did. Only under the lock.
+  async #stagedChecksFix(job: Job): Promise<boolean> {
+    return (await this.#peers.turns.resumeFix?.(job)) === true;
+  }
+
   // The replay of MR preparation whose runner ended during a check or the MR text turn (a workflow
   // job's pickup, workflow-dispatch-recovery.ts): its steps from the first not settled, as prepareMr
   // runs them, on the target it resolved. Only under the lock, in the runner.
   async replayPreparation(job: Job): Promise<void> {
     const workspace = await this.#settings.resolve(job.workspace);
     const turn: MrTurn = { targetRef: targetBranch(job), targetCommit: job.target_commit!, attempt: job.mr_attempts, previousError: undefined };
+    if (await this.#stagedChecksFix(job)) {
+      return;
+    }
     await continueCommandChecks(this.#tests, this.#e2e, job, workspace, workspace, { attempts: job.mr_attempts, passed: (current, at) => this.#mrText.launch(current, at, turn) });
   }
 
@@ -664,7 +683,8 @@ export class MrPart {
     if (hits.length === 0) {
       return undefined;
     }
-    const fixes = guardFixCount(await readTask(workspace, job.ticket));
+    // Counted on the original headings of the job's applied Fixes, pointers the Task dropped included (src/fix-history.ts).
+    const fixes = guardFixCount(await appliedFixHeadings(this.#store.jobs, job, await readTask(workspace, job.ticket)));
     if (fixes < GUARD_MAX_FIXES) {
       const { iteration } = await this.#peers.turns.fix(job, guardFixContent(hits, terms), { title: 'Guard', fromStop: job.state === 'needs_human' }, { by: 'rule', workspace: { ...workspace, guard: guarded === true } });
       return { state: 'working', iteration, branch: job.branch };

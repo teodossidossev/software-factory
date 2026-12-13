@@ -385,7 +385,8 @@ test('an Accept survives a Guard fix: the churned gate item without an id become
     const gate = await jobs.readGate('app', 'L-11', 3);
     assert.ok(gate !== undefined && 'verdict' in gate);
     assert.deepEqual(gate.dropped, [reworded]);
-    assert.deepEqual((await taskFile(repo, 'L-11')).match(/^## Fix \d+.*$/gm), ['## Fix 1', '## Fix 2: Guard']);
+    // Fix 1 is a pointer line now, read as the heading it points to.
+    assert.deepEqual((await taskFile(repo, 'L-11')).match(/^## Fix \d+.*?(?=$| \(full text: )/gmu), ['## Fix 1', '## Fix 2: Guard']);
     const notes = await mrNotes(jobs, (await jobs.read('app', 'L-11'))!);
     assert.ok(notes.includes(`${FINDINGS_HEADING}\n- R2 [major, accepted risk] \`b.txt\`: The fix broke b. — Accepted over review_churn in iteration 2.`), notes);
   } finally {

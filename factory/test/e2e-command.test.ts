@@ -22,7 +22,7 @@ import {
 } from '../src/e2e-command.js';
 import type { E2eArtifacts } from '../src/e2e-artifacts.js';
 import { E2E_RUNNER, e2eEvent } from '../src/execution/events.js';
-import { bwrapArgs, cleanOutput, configChangedReason, type TestsRecord } from '../src/test-command.js';
+import { bwrapArgs, cleanOutput, configChangedReason, NODE_HEAP_REASON, type TestsRecord } from '../src/test-command.js';
 import { BWRAP_CANNOT_START, bubblewrapStarts, fakeBwrapBin } from './support/harness.js';
 
 const SELF = fileURLToPath(import.meta.url);
@@ -298,6 +298,43 @@ test('a run that failed by changing a watched path, after which a listed port st
   } finally {
     await closeServer(host.server);
   }
+});
+
+// Node's heap error after a failure (SF-410): the ports probed again as after a failure without a
+// reason; a silent one makes the run unavailable as before, answering ones keep the heap failure.
+const HEAP_FATAL = 'FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory';
+
+// In the real sandbox only, as EC-3: the fake one has no network namespace, so the forwarder could
+// not listen on the port the live backend holds.
+sandboxTest('a run that failed with Node heap limit reached while the backend answers stays failed with that reason, its ports probed again', async () => {
+  const host = await hostServer('host-A');
+  try {
+    const record = await recordOf(`echo '${HEAP_FATAL}' >&2; exit 134`, { ports: [host.port] });
+    assert.deepEqual([record.outcome, record.exit_code, record.reason], ['failed', 134, NODE_HEAP_REASON], record.output);
+    // The probe before the run and the one after it.
+    assert.equal(host.accepted(), 2);
+    assert.match(e2eChecksLine(record), /: failed \(Node heap limit reached\)\.$/);
+    assert.deepEqual(await leftDirs(), []);
+  } finally {
+    await closeServer(host.server);
+  }
+});
+
+test('a run that failed with Node heap limit reached after which a listed port stops answering is unavailable, naming the port', async () => {
+  // The probe before the run is the only connection it answers.
+  const host = await hostServer('host-A', 1);
+  try {
+    const record = await recordOf(`echo '${HEAP_FATAL}'; exit 134`, { ports: [host.port], env: anyBwrap() });
+    assert.deepEqual([record.outcome, record.exit_code, record.reason], ['unavailable', 134, `127.0.0.1:${host.port} stopped answering during the run`], record.output);
+    assert.equal(host.accepted(), 1);
+    assert.deepEqual(await leftDirs(), []);
+  } finally {
+    await closeServer(host.server);
+  }
+  // Without ports nothing can go silent: the heap failure stays, wherever the sandbox runs.
+  const portless = await recordOf(`echo '${HEAP_FATAL}'; exit 134`, { env: anyBwrap() });
+  assert.deepEqual([portless.outcome, portless.exit_code, portless.reason], ['failed', 134, NODE_HEAP_REASON], portless.output);
+  assert.ok(e2eFixContent(portless).includes('It failed because Node heap limit reached.'), e2eFixContent(portless));
 });
 
 // Waits until nothing holds marker in its argv and the run directory is gone.

@@ -15,10 +15,12 @@ import { createServer } from 'node:net';
 import { delimiter, dirname, join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { testHeapMb } from '../src/config.js';
+import { FactoryError } from '../src/errors.js';
 import { saveRegistry } from '../src/registry.js';
 import { pathDenials } from '../src/sandbox-denials.js';
 import {
-  bwrapArgs, checksLine, configChangedReason, configFingerprint, durationText, firstChange, hiddenMounts, inlineCommand, KeptOutput, lastLines, MAX_TESTS_OUTPUT_BYTES, MAX_TESTS_OUTPUT_HEAD_BYTES, reusableRun, runTestCommand, testEnvironment,
+  bwrapArgs, checksLine, configChangedReason, configFingerprint, durationText, firstChange, HeapWatch, hiddenMounts, inlineCommand, KeptOutput, lastLines, MAX_TESTS_OUTPUT_BYTES, MAX_TESTS_OUTPUT_HEAD_BYTES, NODE_HEAP_REASON, nodeOptions, reusableRun, runTestCommand, testEnvironment,
   type TestsRecord, testsFixContent, WATCHED_PATH_UNSAFE, watchedPaths,
 } from '../src/test-command.js';
 
@@ -416,11 +418,11 @@ if (process.env[CHILD] !== undefined) {
     }
   });
 
-  sandboxTest('the environment is PATH, LANG, CI, HOME, TMPDIR and npm_config_cache only: no SF_* variable reaches the run', async () => {
+  sandboxTest('the environment is PATH, LANG, CI, HOME, TMPDIR, npm_config_cache and the heap cap in NODE_OPTIONS only: no SF_* variable reaches the run', async () => {
     process.env.SF_SECRET_SF128 = 'sf128-secret-value';
     try {
       const record = await recordOf(
-        `if env | grep -q -e '^SF_' -e sf128-secret; then echo LEAKED; exit 1; fi; [ "$CI" = 1 ] && [ "$TMPDIR" = /tmp ] && [ "$npm_config_cache" = /tmp/npm-cache ] && [ "$HOME" = '${process.env.HOME}' ] && echo ok`,
+        `if env | grep -q -e '^SF_' -e sf128-secret; then echo LEAKED; exit 1; fi; [ "$CI" = 1 ] && [ "$TMPDIR" = /tmp ] && [ "$npm_config_cache" = /tmp/npm-cache ] && [ "$HOME" = '${process.env.HOME}' ] && [ "$NODE_OPTIONS" = --max-old-space-size=${testHeapMb()} ] && echo ok`,
       );
       assert.equal(record.output, 'ok\n', record.output);
     } finally {
@@ -702,5 +704,151 @@ if (process.env[CHILD] !== undefined) {
     assert.equal(checksLine(reused), '- `npm test`: passed in 14 min 58 s in an earlier run on the same tree; not run again.');
     // A record that was not reused: as before.
     assert.equal(checksLine(passed(1)), '- `npm test`: passed in 1 min.');
+  });
+
+  // ---------------------------------------------------------------- Node's heap (SF-410)
+
+  const SHOW_ENV = 'printf \'[%s] [%s] [%s]\\n\' "${NODE_OPTIONS-unset}" "${SF_TEST_HEAP_MB-unset}" "${E2E_X-unset}"';
+  const REACHED = 'FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory';
+  const INEFFECTIVE = 'FATAL ERROR: Ineffective mark-compacts near heap limit Allocation failed - JavaScript heap out of memory';
+
+  test('SF_TEST_HEAP_MB: 4096 when unset or empty, 1 to 100000 or off; anything else is invalid_config naming it', () => {
+    assert.equal(testHeapMb({}), 4096);
+    assert.equal(testHeapMb({ SF_TEST_HEAP_MB: '' }), 4096);
+    for (const [raw, value] of [['1', 1], ['16', 16], ['100000', 100000], ['off', 'off']] as const) {
+      assert.equal(testHeapMb({ SF_TEST_HEAP_MB: raw }), value);
+    }
+    for (const raw of ['0', '100001', '-1', '1.5', '4096MB', '4G', 'OFF', 'on', ' 16', '16 ', '1e3']) {
+      assert.throws(() => testHeapMb({ SF_TEST_HEAP_MB: raw }), (error: unknown) => {
+        assert.ok(error instanceof FactoryError, raw);
+        assert.equal(error.code, 'invalid_config');
+        assert.match(error.message, /^SF_TEST_HEAP_MB /);
+        return true;
+      });
+    }
+  });
+
+  test("nodeOptions: the cap after the caller's options, or alone when they are absent or empty; off keeps the caller's as they are", () => {
+    assert.equal(nodeOptions(undefined, 4096), '--max-old-space-size=4096');
+    assert.equal(nodeOptions('', 16), '--max-old-space-size=16');
+    assert.equal(nodeOptions('--trace-warnings --max-old-space-size=99', 16), '--trace-warnings --max-old-space-size=99 --max-old-space-size=16');
+    assert.equal(nodeOptions(undefined, 'off'), undefined);
+    assert.equal(nodeOptions('', 'off'), '');
+    assert.equal(nodeOptions(' --x ', 'off'), ' --x ');
+  });
+
+  test("the run's NODE_OPTIONS: the cap by default, at SF_TEST_HEAP_MB after the caller's options, none with off; the factory's own NODE_OPTIONS and SF_TEST_HEAP_MB never reach it", async () => {
+    const env = anyBwrap();
+    const shown = async (extra: Partial<Parameters<typeof runTestCommand>[0]>): Promise<string> => {
+      const record = await recordOf(SHOW_ENV, extra);
+      assert.equal(record.outcome, 'passed', record.output);
+      return record.output;
+    };
+    assert.equal(await shown({ env }), '[--max-old-space-size=4096] [unset] [unset]\n');
+    // The factory's environment (the host's and auth.env's values) with its own NODE_OPTIONS.
+    const host = { ...env, NODE_OPTIONS: '--no-warnings --max-old-space-size=9999', SF_TEST_HEAP_MB: '2048' };
+    assert.equal(await shown({ env: host }), '[--max-old-space-size=2048] [unset] [unset]\n');
+    assert.equal(await shown({ env: host, extraEnv: { NODE_OPTIONS: '--trace-warnings', E2E_X: 'kept' } }), '[--trace-warnings --max-old-space-size=2048] [unset] [kept]\n');
+    assert.equal(await shown({ env: { ...env, SF_TEST_HEAP_MB: '100000' }, extraEnv: { NODE_OPTIONS: '' } }), '[--max-old-space-size=100000] [unset] [unset]\n');
+    const off = { ...host, SF_TEST_HEAP_MB: 'off' };
+    assert.equal(await shown({ env: off }), '[unset] [unset] [unset]\n');
+    assert.equal(await shown({ env: off, extraEnv: { NODE_OPTIONS: '--trace-warnings  ', E2E_X: 'kept' } }), '[--trace-warnings  ] [unset] [kept]\n');
+  });
+
+  test('an invalid SF_TEST_HEAP_MB is unavailable with its message before the sandbox is prepared, a watched link is looked at or the limit is checked; an abort comes first', async () => {
+    const own = await freshWorktree('heap-invalid');
+    await mkdir(join(own, 'innocent'));
+    await symlink('innocent', join(own, '.claude'));
+    const env = { ...anyBwrap(), SF_TEST_HEAP_MB: '100001' };
+    for (const extra of [{ cwd: own }, { cwd: join(root, 'no-such-worktree') }, { cwd: own, since: Date.now() - 120_000 }]) {
+      const record = await recordOf('touch ran.txt', { env, ...extra });
+      assert.deepEqual([record.outcome, record.exit_code, record.timed_out, record.reason, record.output], ['unavailable', null, false, 'SF_TEST_HEAP_MB must be a positive integer, got "100001".', '']);
+      assert.equal(checksLine(record), '- `touch ran.txt`: could not run (SF_TEST_HEAP_MB must be a positive integer, got "100001".).');
+    }
+    assert.equal(existsSync(join(own, 'ran.txt')), false);
+    const controller = new AbortController();
+    controller.abort();
+    assert.deepEqual(await run('touch ran.txt', { env, cwd: own, signal: controller.signal }), { aborted: true });
+  });
+
+  test('a test run past a 16 MB heap fails with "Node heap limit reached", in its record, Fix section and ### Checks line', async () => {
+    // Bounded: 32 arrays of a million small integers (256 MB at most) were the cap not applied; no core file.
+    const command = 'ulimit -c 0; node -e "const kept = []; for (let i = 0; i < 32; i++) kept.push(new Array(1e6).fill(i)); console.log(\'survived\', kept.length)"';
+    const record = await recordOf(command, { env: { ...anyBwrap(), SF_TEST_HEAP_MB: '16' } });
+    assert.deepEqual([record.outcome, record.timed_out, record.reason], ['failed', false, NODE_HEAP_REASON], record.output);
+    assert.equal(NODE_HEAP_REASON, 'Node heap limit reached');
+    assert.match(record.output, /^FATAL ERROR: .*JavaScript heap out of memory$/m);
+    assert.doesNotMatch(record.output, /survived/);
+    assert.ok(testsFixContent(record).includes('It failed because Node heap limit reached.'), testsFixContent(record));
+    assert.equal(checksLine(record), `- \`${command}\`: failed (Node heap limit reached).`);
+  });
+
+  test("Node's heap error in a failed run's output: both forms, on stdout or stderr, split across chunks, CR line ends, cut from the kept output", async () => {
+    const env = anyBwrap();
+    const failed = async (command: string, extra: Partial<Parameters<typeof runTestCommand>[0]> = {}): Promise<TestsRecord> => {
+      const record = await recordOf(command, { env, ...extra });
+      assert.equal(record.outcome, 'failed', record.output);
+      return record;
+    };
+    for (const line of [REACHED, INEFFECTIVE]) {
+      assert.equal((await failed(`echo before; echo '${line}'; exit 1`)).reason, NODE_HEAP_REASON);
+      assert.equal((await failed(`echo '${line}' >&2; exit 134`)).reason, NODE_HEAP_REASON);
+    }
+    // Split across chunks, on each stream; after a CR.
+    assert.equal((await failed("printf 'FATAL ER'; sleep 0.2; printf 'ROR: Reached heap limit - JavaScript he'; sleep 0.2; printf 'ap out of memory\\n'; exit 1")).reason, NODE_HEAP_REASON);
+    assert.equal((await failed("printf 'x\\rFATAL ERROR: ' >&2; sleep 0.2; printf 'JavaScript heap out of memory' >&2; exit 1")).reason, NODE_HEAP_REASON);
+    // Past the kept output: the line is gone from the record, the reason stays.
+    const lines = (count: number): string => `yes aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa | head -n ${count}`;
+    const cut = await failed(`${lines(200)}; echo '${REACHED}'; ${lines(3000)}; exit 1`);
+    assert.equal(cut.output_truncated, true);
+    assert.equal(cut.output.includes('FATAL ERROR'), false);
+    assert.equal(cut.reason, NODE_HEAP_REASON);
+    // Not the line: no reason.
+    for (const command of [
+      "echo 'heap limit'; echo 'Node heap limit reached'; exit 1",
+      "echo 'JavaScript heap out of memory'; exit 1",
+      `echo ' ${REACHED}'; exit 1`,
+      `echo '${REACHED.toLowerCase()}'; exit 1`,
+      "echo 'FATAL ERROR: something else'; echo 'JavaScript heap out of memory'; exit 1",
+      // Half on stdout, half on stderr: neither stream has the line.
+      "printf 'FATAL ERROR: Reached heap limit - '; printf 'JavaScript heap out of memory\\n' >&2; exit 1",
+      "printf 'FATAL ERROR: Reached heap limit - JavaScript heap\\rout of memory\\n'; exit 1",
+    ]) {
+      assert.equal((await failed(command)).reason, undefined, command);
+    }
+  });
+
+  test("Node's heap error names only a failure: a pass, a timeout, exit 127 and a watched path's change keep their own outcome and reason", async () => {
+    const env = anyBwrap();
+    const passedRun = await recordOf(`echo '${REACHED}'; exit 0`, { env });
+    assert.deepEqual([passedRun.outcome, passedRun.reason], ['passed', undefined]);
+    const timedOut = await recordOf(`echo '${REACHED}'; sleep 30`, { env, timeoutMs: 1500 });
+    assert.deepEqual([timedOut.outcome, timedOut.timed_out, timedOut.reason], ['failed', true, undefined]);
+    const missing = await recordOf(`echo '${REACHED}'; exit 127`, { env });
+    assert.deepEqual([missing.outcome, missing.reason], ['unavailable', 'the command was not found (exit 127)']);
+    const own = await freshWorktree('heap-watched');
+    const changed = await recordOf(`echo '${REACHED}'; echo {} > .mcp.json; exit 1`, { env, cwd: own });
+    assert.deepEqual([changed.outcome, changed.reason], ['failed', configChangedReason('.mcp.json')]);
+  });
+
+  test('HeapWatch: the line at the start of a line of its stream, fed one byte at a time; its state stays small', () => {
+    const fed = (text: string, step = 1): boolean => {
+      const watch = new HeapWatch();
+      const bytes = Buffer.from(text, 'utf8');
+      for (let at = 0; at < bytes.length; at += step) {
+        watch.push(bytes.subarray(at, at + step));
+      }
+      return watch.found;
+    };
+    for (const step of [1, 2, 7, 1000]) {
+      assert.equal(fed(`${REACHED}\n`, step), true);
+      assert.equal(fed(`noise\r\n${INEFFECTIVE}`, step), true);
+      assert.equal(fed(`a\rFATAL ERROR: JavaScript heap out of memory`, step), true);
+      assert.equal(fed(`FATAL ERROR: ${'x'.repeat(100_000)} JavaScript heap out of memory`, step), true);
+      assert.equal(fed(`é${REACHED}`, step), false);
+      assert.equal(fed(`FATAL ERROR:JavaScript heap out of memory`, step), false);
+      assert.equal(fed(`FATAL ERROR: JavaScript heap out of\nmemory`, step), false);
+      assert.equal(fed(`FATAL ERROR: JavaScript Heap out of memory`, step), false);
+    }
   });
 }

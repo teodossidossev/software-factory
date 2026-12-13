@@ -16,7 +16,7 @@
     "build": "node scripts/build.mjs",
     "start": "node dist/src/cli.js serve",
     "check-code": "node scripts/check-code.mjs",
-    "test": "npm run check-code && npm run build && node scripts/run-tests.mjs unit",
+    "test": "npm run check-code && npm run build && NODE_OPTIONS=\"--max-old-space-size=4096 $NODE_OPTIONS\" node scripts/run-tests.mjs unit",
     "browsers": "playwright install chromium",
     "test:browser": "npm run build && node scripts/check-browser.mjs && node scripts/run-tests.mjs browser",
     "workflow-schema": "npm run build && node scripts/workflow-schema.mjs"

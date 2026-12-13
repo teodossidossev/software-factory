@@ -4,8 +4,12 @@
 // and systemd's default control-group mode would kill them on every stop, restart or crash
 // restart. The unit caps the CPU of its whole control group (sf serve, the runners and everything
 // they run) at half the cores and runs it at Nice=10, so the factory leaves the user's
-// machine responsive; a drop-in overrides them. Its environment is the PATH of the shell that ran
-// the install (node, git, gh, claude and codex are found as there) and the directory settings set
+// machine responsive; a drop-in overrides them. Its memory.conf drop-in
+// (software-factory.service.d/, rewritten whole by install and by sf update's restart or start,
+// removed by uninstall) sets OOMPolicy=continue, so systemd does not stop the whole service when the
+// kernel kills one of its processes for memory (the kernel may still pick sf serve itself), and
+// MemoryMax= from SF_SERVICE_MEMORY_MAX (75% by default, none with off; no swap limit).
+// Its environment is the PATH of the shell that ran the install (node, git, gh, claude and codex are found as there) and the directory settings set
 // in that shell; every other setting comes from auth.env, which sf serve reads. Logs go to
 // journald. On a machine without systemd user services sf service says so, and sf serve works
 // without it. Run while the service's own sf serve answers, install rewrites the unit and restarts the
@@ -15,7 +19,7 @@
 // service and runs software-factory-alert.service (OnFailure=), which sends the alert once.
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, rm } from 'node:fs/promises';
+import { lstat, mkdir, rm } from 'node:fs/promises';
 import { availableParallelism, homedir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -37,6 +41,12 @@ export const START_LIMIT_INTERVAL_S = 300;
 const HEADER = '# Written by sf service install (Software Factory); sf service uninstall removes it.';
 // The settings copied from the shell into the unit, when set there: where the factory's files are.
 export const COPIED_SETTINGS = ['XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'SF_CONFIG_DIR', 'SF_STATE_DIR', 'SF_ENV_FILE', 'SF_WORKTREE_ROOT'] as const;
+// The setting that becomes the memory drop-in's MemoryMax= (ServiceOptions.memoryMax): never copied
+// into the unit's environment, nor named as left out of it.
+const MEMORY_MAX_SETTING = 'SF_SERVICE_MEMORY_MAX';
+// The drop-in sf service writes for the service's memory, in its drop-in directory.
+const DROPIN_DIR = `${UNIT_FILE}.d`;
+const MEMORY_DROPIN = 'memory.conf';
 
 // The installed sf: bin/sf of this package (dist/src/service.js is two levels below it).
 export const INSTALLED_SF = fileURLToPath(new URL('../../bin/sf', import.meta.url));
@@ -68,6 +78,10 @@ export interface ServiceOptions {
   sf?: string;
   // The machine's cores, for the unit's CPUQuota; by default os.availableParallelism().
   cores?: number;
+  // MemoryMax= of the memory drop-in, as serviceMemoryMax (src/config.ts) returned it, or off for
+  // none. install and updateService's restart and start refuse to run without it (invalid_config);
+  // status and uninstall do not need it.
+  memoryMax?: string;
   run?: RunCommand;
   // Whether an sf serve answers on the state directory's socket.
   serveAnswers: () => Promise<boolean>;
@@ -174,9 +188,16 @@ export function watchdogTimerText(): string {
   ].join('\n');
 }
 
-// The SF_* settings of the shell that the unit does not take: they belong in auth.env.
+// The memory drop-in's text: OOMPolicy=continue (systemd does not stop the service after the
+// kernel's OOM kill of one of its processes) and MemoryMax= of the whole control group, none with off.
+function memoryDropinText(memoryMax: string): string {
+  return [HEADER, '[Service]', 'OOMPolicy=continue', ...(memoryMax === 'off' ? [] : [`MemoryMax=${memoryMax}`]), ''].join('\n');
+}
+
+// The SF_* settings of the shell that the unit does not take: they belong in auth.env. The memory
+// setting is not one of them: install writes it into the memory drop-in.
 export function uncopiedSettings(env: NodeJS.ProcessEnv, fromEnvFile: readonly string[] = []): string[] {
-  return Object.keys(env).filter((name) => name.startsWith('SF_') && env[name] !== undefined && !(COPIED_SETTINGS as readonly string[]).includes(name) && !fromEnvFile.includes(name)).sort();
+  return Object.keys(env).filter((name) => name.startsWith('SF_') && name !== MEMORY_MAX_SETTING && env[name] !== undefined && !(COPIED_SETTINGS as readonly string[]).includes(name) && !fromEnvFile.includes(name)).sort();
 }
 
 class Service {
@@ -185,6 +206,7 @@ class Service {
   readonly #print: (line: string) => void;
   readonly path: string;
   readonly dir: string;
+  readonly memoryDropin: string;
 
   constructor(options: ServiceOptions) {
     this.#o = options;
@@ -192,6 +214,28 @@ class Service {
     this.#print = options.print ?? console.log;
     this.path = unitPath(options.env, options.home ?? homedir());
     this.dir = unitDir(options.env, options.home ?? homedir());
+    this.memoryDropin = join(this.dir, DROPIN_DIR, MEMORY_DROPIN);
+  }
+
+  // The memory limit the drop-in gets; without one, invalid_config before anything is written or
+  // systemctl runs.
+  memoryMax(): string {
+    if (this.#o.memoryMax === undefined) {
+      throw new FactoryError('invalid_config', `invalid_config: ${MEMORY_MAX_SETTING} was not resolved, so the service's memory drop-in cannot be written; nothing was changed.`);
+    }
+    return this.#o.memoryMax;
+  }
+
+  // Writes the memory drop-in whole, replacing whatever is at its path; its siblings stay.
+  async writeMemoryDropin(memoryMax: string): Promise<void> {
+    await mkdir(join(this.dir, DROPIN_DIR), { recursive: true });
+    await writeFileAtomic(this.memoryDropin, Buffer.from(memoryDropinText(memoryMax), 'utf8'), 0o644);
+  }
+
+  // The memory drop-in, written fresh, and systemd's reload of it: before sf update's restart or start.
+  async refreshMemoryDropin(memoryMax: string): Promise<void> {
+    await this.writeMemoryDropin(memoryMax);
+    await this.#must('daemon-reload');
   }
 
   systemctl(...args: string[]): Promise<CommandOutput> {
@@ -247,6 +291,7 @@ class Service {
   }
 
   async install(): Promise<void> {
+    const memoryMax = this.memoryMax();
     await this.refuseWithoutSystemd();
     const running = await this.#ownServe();
     const sf = this.#o.sf ?? INSTALLED_SF;
@@ -263,6 +308,8 @@ class Service {
     }
     this.#print(`Wrote ${this.path} (ExecStart=${sf} serve, KillMode=process: the job runners outlive a restart; ${limitSettings(cores).join(', ')}).`);
     this.#print(`Wrote the watchdog next to it: ${WATCHDOG_TIMER} runs sf health --notify every five minutes, and after ${START_LIMIT_BURST} failed starts in ${START_LIMIT_INTERVAL_S / 60} minutes systemd stops restarting the service and runs ${ALERT_UNIT}, which notifies you once.`);
+    await this.writeMemoryDropin(memoryMax);
+    this.#print(`Wrote ${this.memoryDropin} (OOMPolicy=continue, ${memoryMax === 'off' ? `no MemoryMax: ${MEMORY_MAX_SETTING}=off` : `MemoryMax=${memoryMax}`}).`);
     const uncopied = uncopiedSettings(this.#o.env, this.#o.fromEnvFile);
     if (uncopied.length > 0) {
       this.#print(`Not copied into the unit: ${uncopied.join(', ')}. Put them in auth.env (sf info shows where it is), which the service reads.`);
@@ -295,7 +342,15 @@ class Service {
     await this.refuseWithoutSystemd();
     const paths = UNIT_FILES.map((name) => join(this.dir, name));
     if (!paths.some((path) => existsSync(path))) {
-      this.#print(`The service is not installed (${this.path} does not exist).`);
+      // Only the memory drop-in left (an uninstall interrupted after the units went): removed and
+      // reloaded, nothing to disable.
+      if ((await lstat(this.memoryDropin).catch(() => undefined)) === undefined) {
+        this.#print(`The service is not installed (${this.path} does not exist).`);
+        return;
+      }
+      await rm(this.memoryDropin, { force: true });
+      await this.#must('daemon-reload');
+      this.#print(`The service is not installed (${this.path} does not exist); removed its memory drop-in ${this.memoryDropin}.`);
       return;
     }
     // disable --now stops them too; a unit already stopped or disabled is no failure. systemctl
@@ -309,8 +364,10 @@ class Service {
     for (const path of paths) {
       await rm(path, { force: true });
     }
+    // The other drop-ins (the user's own) and the drop-in directory stay.
+    await rm(this.memoryDropin, { force: true });
     await this.#must('daemon-reload');
-    this.#print(`Stopped, disabled and removed ${SERVICE_NAME} and its watchdog (${UNIT_FILES.join(', ')} in ${this.dir}). Running jobs keep running; start sf serve by hand to follow them.`);
+    this.#print(`Stopped, disabled and removed ${SERVICE_NAME} and its watchdog (${UNIT_FILES.join(', ')} in ${this.dir}, and ${DROPIN_DIR}/${MEMORY_DROPIN}). Running jobs keep running; start sf serve by hand to follow them.`);
   }
 
   async status(): Promise<void> {
@@ -378,13 +435,20 @@ export async function serviceCommand(command: string | undefined, options: Servi
   throw new FactoryError('bad_request', 'sf service needs install, uninstall or status.');
 }
 
-// The service as sf update uses it (src/update.ts): installed means its unit file exists.
+// The service as sf update uses it (src/update.ts): installed means its unit file exists. restart
+// and start (after a good build) first rewrite the memory drop-in and reload systemd, so the new
+// code's limit applies from that restart on; without options.memoryMax they refuse (invalid_config)
+// before either.
 export function updateService(options: ServiceOptions): { installed(): Promise<boolean>; active(): Promise<boolean>; restart(): Promise<void>; start(): Promise<void> } {
   const service = new Service(options);
+  const afterRefresh = (action: () => Promise<void>) => async (): Promise<void> => {
+    await service.refreshMemoryDropin(service.memoryMax());
+    await action();
+  };
   return {
     installed: async () => service.installed(),
     active: () => service.active(),
-    restart: () => service.restart(),
-    start: () => service.start(),
+    restart: afterRefresh(() => service.restart()),
+    start: afterRefresh(() => service.start()),
   };
 }

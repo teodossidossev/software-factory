@@ -47,6 +47,11 @@ paused stay paused) and catches up on what the marker held back; then `sf update
   running `sf serve` by itself.
 - **The new `sf serve` did not start** (`serve_not_started`): `journalctl --user -u
   software-factory`; the first `sf serve` that starts resumes the paused jobs.
+- **The memory drop-in**: before it restarts or starts the service, `sf update` writes the
+  service's `memory.conf` again from `SF_SERVICE_MEMORY_MAX` and reloads systemd
+  ([The memory drop-in](#the-memory-drop-in)); an invalid value refuses the update before it
+  starts. The update that brings this runs the old updater, so run `sf service install` after it
+  to write the drop-in at once.
 
 **From the clone you develop in** ([Install (a)](install.md#a-from-the-clone-you-develop-in)):
 `sf update` works there too when the clone is clean and on `main`; while you develop on a branch,
@@ -77,8 +82,9 @@ The systemd user service (`sf service install`) caps the whole factory, `sf serv
 runner and everything they run, at half the machine's cores (at least one, at most eight:
 `CPUQuota=800%` on 20 cores) and runs it at `Nice=10`, so a busy factory leaves your IDE and other
 programs responsive. `sf service install` writes these into the unit each time; there is no
-setting for them. To change them, add a drop-in, which `sf service install` never writes or
-removes:
+setting for them. To change them, add a drop-in of your own, such as `limits.conf` (any name but
+`memory.conf`, which is the factory's: [The memory drop-in](#the-memory-drop-in)), which
+`sf service install` never writes or removes:
 
 ```sh
 mkdir -p ~/.config/systemd/user/software-factory.service.d
@@ -92,6 +98,50 @@ systemctl --user show software-factory -p CPUQuotaPerSecUSec -p Nice   # 12s and
 no limits. The CPU cap needs the `cpu` controller delegated to your systemd user instance (the
 default on current distributions); `Nice=10` applies either way. More:
 [Service](../../factory/README.md#service).
+
+## The memory drop-in
+
+A test run that grows without bound could fill the memory and the swap until the kernel kills
+processes for memory, `sf serve` among them. The service therefore has a drop-in of the factory's
+own, `~/.config/systemd/user/software-factory.service.d/memory.conf`:
+
+```ini
+# Written by sf service install (Software Factory); sf service uninstall removes it.
+[Service]
+OOMPolicy=continue
+MemoryMax=75%
+```
+
+`MemoryMax=` caps the memory of the whole control group: `sf serve`, the runners and everything they
+run. Past it, the kernel reclaims the group's memory and kills a process of the group. Its value is
+`SF_SERVICE_MEMORY_MAX` (`75%` of the machine's memory by default, a size such as `48G`, or `off`
+for no `MemoryMax=` line: [Configuration](configuration.md#limits)). `OOMPolicy=continue` only
+keeps systemd from stopping the whole service after such a kill. When the kernel kills a test run,
+the run fails as killed and `sf serve` goes on. The kernel chooses the process, though, and when it
+chooses `sf serve` itself, the service restarts it (`Restart=on-failure`). The drop-in sets no swap
+limit (`MemorySwapMax=`), so the group can still push memory into swap. Inside the runs, Node's own
+heap is capped as well (`SF_TEST_HEAP_MB`, 4096 MB by default), so a runaway Node test usually fails
+with `Node heap limit reached` before the service's limit. That cap covers Node's heap only, not
+native memory or other programs.
+
+- `sf service install` writes the file whole, replacing whatever `memory.conf` held, before its
+  `systemctl --user daemon-reload`.
+- `sf update`, after a good build, writes it again and runs `systemctl --user daemon-reload` right
+  before it restarts or starts the service. An update without the service installed, or one that
+  asks you to restart an `sf serve` you started by hand, leaves the file alone.
+- `sf service uninstall` removes it before its `daemon-reload`, also when only the file is left;
+  your other drop-ins and the folder stay.
+
+Manage `MemoryMax=` through `SF_SERVICE_MEMORY_MAX` and `OOMPolicy=` through `memory.conf`, not in a
+drop-in of your own: systemd reads the drop-ins in the order of their names, and for a setting two
+of them set the later one wins, so `memory.conf` overrides any file whose name sorts before it
+(`limits.conf` among them). Keep every other limit (`CPUQuota=`, `Nice=`, `TasksMax=`, …) in a
+drop-in of your own such as `limits.conf`.
+
+```sh
+systemctl --user show software-factory -p MemoryMax -p OOMPolicy   # the limit in bytes, and continue
+systemctl --user cat software-factory                              # the unit and its drop-ins, in order
+```
 
 ## The service's watchdog
 
@@ -413,7 +463,7 @@ Use `tailscale serve`, never `tailscale funnel`: Funnel puts the address on the 
 The factory's own tests need no model and no network:
 
 ```sh
-npm test                 # from the repository root, or in factory/: npm run check-code, then npm run build, then node scripts/run-tests.mjs unit
+npm test                 # from the repository root, or in factory/: npm run check-code, then npm run build, then node scripts/run-tests.mjs unit with Node's heap capped at 4096 MB
 npm test -- --test-name-pattern=foo   # arguments after -- go on to node --test, before the files
 npm run typecheck        # tsc --noEmit
 ```
@@ -421,7 +471,10 @@ npm run typecheck        # tsc --noEmit
 `scripts/run-tests.mjs unit` runs `node --test --test-timeout=120000 --test-concurrency=<N>
 dist/test/*.test.js` with N half the cores rounded down (at least 1) and at nice 10, which every
 test process inherits, so the IDE and other work stay responsive while the suite (or several jobs'
-suites) run. Its exit code is the tests' own (1 when `node --test` was killed by a signal).
+suites) run. `npm test` starts it with `NODE_OPTIONS="--max-old-space-size=4096 $NODE_OPTIONS"`,
+and every test file's process inherits that environment, so no test file's Node heap grows past
+4096 MB; a `--max-old-space-size` in your own `NODE_OPTIONS` comes later and wins. Its exit code is
+the tests' own (1 when `node --test` was killed by a signal).
 `SF_TEST_CONCURRENCY=4 npm test` runs 4 files at once; `SF_TEST_NICE=0 npm test` keeps the normal
 priority; any other value of either stops with exit code 2 before a test runs
 ([Configuration](configuration.md#for-running-the-tests)). Since SF-223 a run gives way when the
@@ -435,7 +488,7 @@ running fails; an `sf serve` a test expected to refuse fails the test after 30 s
 The script lines in `factory/package.json`:
 
 ```json
-"test": "npm run check-code && npm run build && node scripts/run-tests.mjs unit",
+"test": "npm run check-code && npm run build && NODE_OPTIONS=\"--max-old-space-size=4096 $NODE_OPTIONS\" node scripts/run-tests.mjs unit",
 "test:browser": "npm run build && node scripts/check-browser.mjs && node scripts/run-tests.mjs browser"
 ```
 

@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { chmod, cp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { FactoryError } from '../src/errors.js';
@@ -16,6 +16,7 @@ import { lockPath } from '../src/runner.js';
 import {
   type JobRef, markerAtServeStart, markerLines, readMarker, runUpdate, UPDATE_LOG_FILE, type UpdateMarker, type UpdateOptions, type UpdateServer, type UpdateService, writeMarker,
 } from '../src/update.js';
+import { type RunCommand, unitDir, updateService } from '../src/service.js';
 import { callSocket } from '../src/ipc.js';
 import { fileURLToPath } from 'node:url';
 import { git, newEnv, newRepo, processEnv, putTask, runCli, script, serve, type Served, stop, temp, turnsStarted } from './support/harness.js';
@@ -838,4 +839,173 @@ test('an sf update killed mid-drain leaves every job it paused in the marker, an
     child.process?.kill('SIGKILL');
     await stop(served);
   }
+});
+
+// ---------------------------------------------------------------- the memory drop-in (SF-410)
+
+const STALE = '[Service]\nstale\n';
+
+// The real service of sf update (updateService, SF_SERVICE_MEMORY_MAX=48G) over a fake systemctl,
+// in a unit directory of its own: the unit file there unless not installed, memory.conf holding
+// STALE. Every systemctl call and npm step is logged in order with what memory.conf held then. The
+// fake restart and start stand for the new sf serve, as FakeService's do.
+async function realService(r: Repos, run: Run, opts: { installed?: boolean; active?: boolean } = {}): Promise<{ events: string[]; dropin: string }> {
+  const home = join(r.state, '..', 'home');
+  const env = { XDG_CONFIG_HOME: join(home, 'cfg') };
+  const dir = unitDir(env, home);
+  const dropin = join(dir, 'software-factory.service.d', 'memory.conf');
+  await mkdir(join(dropin, '..'), { recursive: true });
+  await writeFile(dropin, STALE);
+  if (opts.installed !== false) {
+    await writeFile(join(dir, 'software-factory.service'), '[Service]\n');
+  }
+  const events: string[] = [];
+  const held = async (): Promise<string> => {
+    const text = await readFile(dropin, 'utf8');
+    return text === STALE ? 'stale' : (text.split('\n').find((line) => line.startsWith('MemoryMax=')) ?? 'no MemoryMax');
+  };
+  const server = run.server;
+  const systemctl: RunCommand = async (file, args) => {
+    const line = [file, ...args].join(' ');
+    events.push(`${line} <- ${await held()}`);
+    if (line === 'systemctl --user is-active software-factory') {
+      return { code: 0, stdout: opts.active === false ? 'inactive\n' : 'active\n', stderr: '' };
+    }
+    if (line === 'systemctl --user restart software-factory' || line === 'systemctl --user start software-factory') {
+      server.up = false;
+      const { resume } = await markerAtServeStart(server.state, () => undefined);
+      server.up = true;
+      for (const ref of resume ?? []) {
+        await server.request('resume', [ref.workspace, ref.ticket]);
+      }
+    }
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  const npm = run.options.npm;
+  run.options.npm = async (args, cwd) => {
+    events.push(`npm ${args.join(' ')} <- ${await held()}`);
+    return npm(args, cwd);
+  };
+  run.options.service = updateService({ env, home, memoryMax: '48G', run: systemctl, serveAnswers: () => server.answers() });
+  return { events, dropin };
+}
+
+const BUILD = ['npm run build <- stale', 'npm run typecheck <- stale'];
+
+test('sf update with the real service: after a good build memory.conf is rewritten and systemd reloaded, then the service restarted (with or without sf serve) or started', async () => {
+  const r = await repos('memory-restart');
+  await push(r, 'second', { 'factory/code.txt': 'v2\n' });
+  const run = setup(r);
+  const { events, dropin } = await realService(r, run);
+  assert.equal(await runUpdate(run.options), 0, run.lines.join('\n'));
+  assert.deepEqual(events, [...BUILD, 'systemctl --user is-active software-factory <- stale', 'systemctl --user daemon-reload <- MemoryMax=48G', 'systemctl --user restart software-factory <- MemoryMax=48G']);
+  assert.equal(await readFile(dropin, 'utf8'), '# Written by sf service install (Software Factory); sf service uninstall removes it.\n[Service]\nOOMPolicy=continue\nMemoryMax=48G\n');
+
+  // No sf serve answers: updated directly, then restarted the same way.
+  await push(r, 'third', { 'factory/code.txt': 'v3\n' });
+  const direct = setup(r);
+  direct.server.up = false;
+  const second = await realService(r, direct);
+  assert.equal(await runUpdate(direct.options), 0, direct.lines.join('\n'));
+  assert.deepEqual(second.events, [...BUILD, 'systemctl --user daemon-reload <- MemoryMax=48G', 'systemctl --user restart software-factory <- MemoryMax=48G']);
+
+  // The service inactive and sf serve gone during the build: started.
+  await push(r, 'fourth', { 'factory/code.txt': 'v4\n' });
+  const started = setup(r);
+  const third = await realService(r, started, { active: false });
+  const npm = started.options.npm;
+  started.options.npm = async (args, cwd) => {
+    started.server.up = false;
+    return npm(args, cwd);
+  };
+  assert.equal(await runUpdate(started.options), 0, started.lines.join('\n'));
+  assert.deepEqual(third.events, [...BUILD, 'systemctl --user is-active software-factory <- stale', 'systemctl --user daemon-reload <- MemoryMax=48G', 'systemctl --user start software-factory <- MemoryMax=48G']);
+});
+
+test('sf update with the real service leaves memory.conf alone after a failed build, with a hand-started sf serve and without the unit', async () => {
+  const r = await repos('memory-untouched');
+  const start = head(r);
+  await push(r, 'broken', { 'factory/BROKEN': 'x\n' });
+  const broken = setup(r);
+  const first = await realService(r, broken);
+  await rejectsWith(runUpdate(broken.options), 'update_failed');
+  assert.ok(first.events.every((event) => event.startsWith('npm ')), first.events.join('\n'));
+  assert.equal(await readFile(first.dropin, 'utf8'), STALE);
+  assert.equal(head(r), start);
+
+  git(r.dev, 'rm', '-q', 'factory/BROKEN');
+  git(r.dev, 'commit', '-q', '-m', 'unbroken');
+  git(r.dev, 'push', '-q', 'origin', 'main');
+  const handStarted = setup(r);
+  const second = await realService(r, handStarted, { active: false });
+  assert.equal(await runUpdate(handStarted.options), 0, handStarted.lines.join('\n'));
+  assert.match(handStarted.lines.join('\n'), /Restart sf serve now/);
+  assert.deepEqual(second.events, [...BUILD, 'systemctl --user is-active software-factory <- stale']);
+  assert.equal(await readFile(second.dropin, 'utf8'), STALE);
+  await markerAtServeStart(r.state, () => undefined);
+
+  for (const up of [true, false]) {
+    await push(r, `no unit ${up}`, { 'factory/code.txt': `v-${up}\n` });
+    const noUnit = setup(r);
+    noUnit.server.up = up;
+    const third = await realService(r, noUnit, { installed: false });
+    await rm(join(r.state, '..', 'home', 'cfg', 'systemd', 'user', 'software-factory.service'), { force: true });
+    assert.equal(await runUpdate(noUnit.options), 0, noUnit.lines.join('\n'));
+    assert.deepEqual(third.events, BUILD);
+    assert.equal(await readFile(third.dropin, 'utf8'), STALE);
+    await markerAtServeStart(r.state, () => undefined);
+  }
+});
+
+// sf of an install of its own: a clone of origin holding this package's package.json, its built
+// dist/src copied in and node_modules linked (both ignored), so sf update looks up that clone, not
+// this checkout. Git on PATH is a wrapper that logs each call, then runs the real one.
+async function isolatedInstall(r: Repos): Promise<{ cli: string; gitLog: string; gitBin: string }> {
+  const ownPackage = fileURLToPath(new URL('../..', import.meta.url));
+  await push(r, 'the package', { '.gitignore': 'node_modules\ndist/\n', 'factory/package.json': await readFile(join(ownPackage, 'package.json'), 'utf8') });
+  git(r.install, 'pull', '-q', '--ff-only');
+  await cp(join(ownPackage, 'dist', 'src'), join(r.install, 'factory', 'dist', 'src'), { recursive: true });
+  await symlink(join(ownPackage, 'node_modules'), join(r.install, 'factory', 'node_modules'));
+  assert.equal(git(r.install, 'status', '--porcelain'), '');
+  const gitBin = join(r.state, '..', 'git-bin');
+  const gitLog = join(gitBin, 'calls.log');
+  await mkdir(gitBin, { recursive: true });
+  const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  await writeFile(join(gitBin, 'git'), `#!/bin/sh\necho "git $*" >> "${gitLog}"\nexec "${realGit}" "$@"\n`);
+  await chmod(join(gitBin, 'git'), 0o755);
+  return { cli: join(r.install, 'factory', 'dist', 'src', 'cli.js'), gitLog, gitBin };
+}
+
+function runSf(cli: string, env: NodeJS.ProcessEnv, args: string[]): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [cli, ...args], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk: Buffer) => (stdout += chunk.toString('utf8')));
+    child.stderr.on('data', (chunk: Buffer) => (stderr += chunk.toString('utf8')));
+    child.once('close', (code) => resolve({ code, stdout, stderr }));
+  });
+}
+
+test('the CLI: an invalid SF_SERVICE_MEMORY_MAX refuses a normal sf update before Git is asked or a marker written; --check and --abandon succeed with it', { timeout: 60_000 }, async () => {
+  const r = await repos('memory-cli');
+  const fixture = await isolatedInstall(r);
+  await push(r, 'newer', { 'factory/code.txt': 'v2\n' });
+  const env = await newEnv('update-memory-cli');
+  const sfEnv = { ...processEnv(env), PATH: `${fixture.gitBin}:${process.env.PATH}`, SF_SERVICE_MEMORY_MAX: '48g' };
+  const refused = await runSf(fixture.cli, sfEnv, ['update']);
+  assert.equal(refused.code, 1, refused.stdout);
+  assert.match(refused.stderr, /^sf: SF_SERVICE_MEMORY_MAX must be off, .*got "48g"\.$/m);
+  assert.equal(refused.stdout, '');
+  // Not a Git call, so no install looked up and nothing pulled; no marker, so nothing drained.
+  assert.equal(existsSync(fixture.gitLog), false);
+  assert.equal(await readMarker(env.state), undefined);
+
+  const checked = await runSf(fixture.cli, sfEnv, ['update', '--check']);
+  assert.equal(checked.code, 0, checked.stderr);
+  assert.match(checked.stdout, /1 commit\(s\) behind origin\/main; newest: newer/);
+  assert.match(await readFile(fixture.gitLog, 'utf8'), /^git /m);
+  const abandoned = await runSf(fixture.cli, sfEnv, ['update', '--abandon']);
+  assert.equal(abandoned.code, 0, abandoned.stderr);
+  assert.match(abandoned.stdout, /There is no updating marker; nothing to abandon\./);
 });

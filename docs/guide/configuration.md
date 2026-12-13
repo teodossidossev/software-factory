@@ -88,9 +88,18 @@ effect and says only whether each token is set.
 | `SF_QUICK_FIX_MAX_FILES` | `2` | positive integer | The files a quick fix may change since the hand-over and still skip the review round; over it, the full loop. |
 | `SF_TEST_TIMEOUT_MS` | `1800000` (30 min) | 1 to 14400000 (4 h) | How long one run of a workspace's `test_command` may take, counted from the moment the run gets the test lane (the wait for it does not count); then it is killed, and the run counts as a failure (a Tests Fix that says it timed out). |
 | `SF_TEST_LANE` | `on` | `on` or `off` | `on`: one test suite at a time on this machine. MR preparation's runs of `test_command` and the merge checks before `sf mr merge` take turns, and a waiting merge check goes first. A job that waits says so in its Stream (`tests: waits for the test lane, held by <holder>`). Your own scripts join the lane with `flock ~/.local/state/software-factory/test-lane.lock <command>`. `off`: every run starts at once. Without a usable `flock` (util-linux 2.38 or later) the runs go on without the lane and say so in the Stream. The e2e command keeps its own lock. |
+| `SF_TEST_HEAP_MB` | `4096` | 1 to 100000 (MB), `off`, empty | The old-space heap of Node in each run of a workspace's `test_command` and `e2e_command`: the factory appends `--max-old-space-size=<MB>` to the run's `NODE_OPTIONS`, after any options the factory itself gives the run, so this cap wins. `off` adds nothing. Neither this setting nor the `NODE_OPTIONS` of your shell or `auth.env` reaches the run. A failed run whose output, stdout or stderr, has a line that begins `FATAL ERROR:` and names `JavaScript heap out of memory` says `Node heap limit reached` in its Tests or E2E Fix and in `### Checks`. An invalid value makes each run unavailable with its message. Read at each run from the environment of the process that runs it: restart `sf serve` after a change; a running job keeps the value its runner started with. |
+| `SF_SERVICE_MEMORY_MAX` | `75%` | `off`; a whole percentage from `1%` to `100%`; or a positive number of bytes with an optional uppercase suffix `K`, `M`, `G` or `T` (powers of 1024), at most 9007199254740991 bytes; empty | `MemoryMax=` of the systemd service's control group (`sf serve`, the job runners and everything they run), written as given into the service's `memory.conf` drop-in next to `OOMPolicy=continue`, so systemd does not stop the whole service when the kernel kills one of its processes for memory; it sets no swap limit, and the kernel may still pick `sf serve` itself ([Operations](operations.md#the-memory-drop-in)). `off` writes no `MemoryMax=` line. Read by `sf service install` and by a normal `sf update`, not by `sf serve`; a value in your shell wins over `auth.env`. An invalid value (`0%`, `101%`, `48g`, `8192T`) stops `sf service install` before it writes anything, and `sf update` before it looks at the install, pauses a job or writes its marker; `sf service status`, `sf service uninstall`, `sf update --check` and `sf update --abandon` do not read it. A change takes effect at the next `sf service install`, or at the next `sf update` that restarts or starts the service. |
 | `SF_E2E_TIMEOUT_MS` | `1800000` (30 min) | 1 to 14400000 (4 h) | How long one run of a workspace's `e2e_command` may take, counted from the moment it gets the e2e lock (the wait for another run does not count); then it is killed, and the run counts as a failure (an E2E Fix that says it timed out). For example `SF_E2E_TIMEOUT_MS=3600000` for a suite that needs an hour. |
 | `SF_CHECK_AFTER_START_MIN` | `15` | positive integer | `check_after_minutes` the job status reports during the first iteration (a hint for a polling client; the dashboard does not need it). |
 | `SF_CHECK_AFTER_FIX_MIN` | `5` | positive integer | The same hint for later iterations. |
+
+The memory drop-in arrives with the first `sf update` to a version that has it only from the next
+update on: that first update still runs the old updater, which restarts the service without writing
+the drop-in. Run `sf service install` right after it to write `memory.conf` at once; it replaces a
+`memory.conf` you wrote by hand. `SF_TEST_HEAP_MB=off` stops the factory from adding the cap to its
+runs; `npm test` of the factory's own package still caps its test files at 4096 MB unless your
+`NODE_OPTIONS` sets a cap ([For running the tests](#for-running-the-tests)).
 
 ### Reviewers and the Task check
 
@@ -283,7 +292,10 @@ at fake hosts or open test-only paths. The test suites set them themselves.
 ### For running the tests
 
 Read by `factory/scripts/run-tests.mjs` (`npm test`, `npm run test:browser`), not by the factory. Set
-them in the shell that runs the tests, not in `auth.env`.
+them in the shell that runs the tests, not in `auth.env`. `npm test` runs it with
+`NODE_OPTIONS="--max-old-space-size=4096 $NODE_OPTIONS"`, and each test file's process inherits that,
+so the unit tests' Node heap is capped at 4096 MB; a `--max-old-space-size` in your own
+`NODE_OPTIONS` comes later and wins (`NODE_OPTIONS=--max-old-space-size=8192 npm test`).
 
 | Key | Default | Allowed | Meaning | Example |
 | --- | --- | --- | --- | --- |

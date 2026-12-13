@@ -27,7 +27,7 @@ import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { collectArtifacts, E2E_ARTIFACT_ENV, type E2eArtifacts, makeArtifactFolder, removeArtifactFolder, SETUP_FAILED } from './e2e-artifacts.js';
 import {
-  durationText, failureText, fence, fixEnding, fixOutput, inlineCommand, runTestCommand, type TestsOutcome, type TestsRecord,
+  durationText, failureText, fence, fixEnding, fixOutput, inlineCommand, NODE_HEAP_REASON, runTestCommand, type TestsOutcome, type TestsRecord,
 } from './test-command.js';
 
 // The failing tests a record keeps at most, and the characters of each.
@@ -522,14 +522,15 @@ async function inRunDirectory(run: E2eRun, dir: string, ports: number[], bridges
   }
 }
 
-// How a run whose command ended ends. A run that failed by its exit or its timeout (no reason) may
-// have failed because the backend went away: then it is unavailable, with that reason (the ports
-// probed again at once, the bridges closed first). One that failed with a reason of its own, a
+// How a run whose command ended ends. A run that failed by its exit or its timeout (no reason), or
+// with Node's heap limit reached (NODE_HEAP_REASON), may have failed because the backend went away:
+// then it is unavailable, with that reason (the ports probed again at once, the bridges closed
+// first); while every port answers, the heap failure stays. One that failed with another reason, a
 // changed watched path (configChangedReason, src/test-command.ts) or a watched path that is a link,
 // stays failed with it, as a config change overrides every outcome of the test step. The signal's
 // abort during the probe is aborted.
 async function classicEnd(run: E2eRun, record: E2eRecord, bridges: Bridges): Promise<E2eResult> {
-  if (record.outcome === 'failed' && record.reason === undefined) {
+  if (record.outcome === 'failed' && (record.reason === undefined || record.reason === NODE_HEAP_REASON)) {
     await bridges.close();
     const silent = await silentPort(record.ports, run.signal);
     if (run.signal.aborted) {

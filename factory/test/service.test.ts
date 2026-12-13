@@ -7,12 +7,13 @@
 // timer), written, enabled and removed with the service; then the CLI with fake systemctl and
 // loginctl on PATH.
 import assert from 'node:assert/strict';
-import { chmod, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { serviceMemoryMax } from '../src/config.js';
 import { FactoryError } from '../src/errors.js';
-import { alertUnitText, type CommandOutput, type RunCommand, serviceCommand, type ServiceOptions, unitDir, unitPath, unitText, watchdogTimerText, watchdogUnitText } from '../src/service.js';
+import { alertUnitText, type CommandOutput, type RunCommand, serviceCommand, type ServiceOptions, uncopiedSettings, unitDir, unitPath, unitText, updateService, watchdogTimerText, watchdogUnitText } from '../src/service.js';
 import { callSocket } from '../src/ipc.js';
 import { newEnv, runCli, serve, stop, temp } from './support/harness.js';
 
@@ -39,7 +40,7 @@ function options(home: string, fake: Fake, extra: Partial<ServiceOptions> = {}):
   const lines: string[] = [];
   return {
     env: { PATH: '/opt/node/bin:/home/u/.local/bin', HOME: home, SF_STATE_DIR: '/state dir/sf', XDG_CONFIG_HOME: join(home, 'cfg'), SF_GATE: 'off', SF_GITHUB_TOKEN: 'secret', OTHER: 'x' },
-    sf: '/opt/sf/factory/bin/sf', cores: 20, run: fake.run, serveAnswers: async () => false, print: (line) => lines.push(line), home, user: 'u', lines, ...extra,
+    sf: '/opt/sf/factory/bin/sf', cores: 20, memoryMax: '75%', run: fake.run, serveAnswers: async () => false, print: (line) => lines.push(line), home, user: 'u', lines, ...extra,
   };
 }
 
@@ -226,7 +227,9 @@ test('sf service status shows the unit state and the journal; uninstall stops, d
   const removed = options(home, fake);
   await serviceCommand('uninstall', removed);
   assert.deepEqual(fake.calls, ['systemctl --user show-environment', 'systemctl --user disable --now software-factory-watchdog.timer software-factory.service', 'systemctl --user daemon-reload']);
-  assert.deepEqual(await readdir(unitDir(removed.env, home)), []);
+  // The drop-in directory stays, empty.
+  assert.deepEqual(await readdir(unitDir(removed.env, home)), ['software-factory.service.d']);
+  assert.deepEqual(await readdir(join(unitDir(removed.env, home), 'software-factory.service.d')), []);
 });
 
 const UNITS = ['software-factory-alert.service', 'software-factory-watchdog.service', 'software-factory-watchdog.timer', 'software-factory.service'];
@@ -269,7 +272,7 @@ test('sf service install writes the four units next to each other and enables th
   const opts = options(home, fake);
   await serviceCommand('install', opts);
   const dir = unitDir(opts.env, home);
-  assert.deepEqual((await readdir(dir)).sort(), UNITS);
+  assert.deepEqual((await readdir(dir)).sort(), [...UNITS, 'software-factory.service.d']);
   assert.equal(await readFile(join(dir, 'software-factory-alert.service'), 'utf8'), alertUnitText('/opt/sf/factory/bin/sf', opts.env));
   assert.equal(await readFile(join(dir, 'software-factory-watchdog.service'), 'utf8'), watchdogUnitText('/opt/sf/factory/bin/sf', opts.env));
   assert.equal(await readFile(join(dir, 'software-factory-watchdog.timer'), 'utf8'), watchdogTimerText());
@@ -289,7 +292,7 @@ test('sf service install writes the four units next to each other and enables th
     'systemctl --user disable --now software-factory.service',
     'systemctl --user daemon-reload',
   ]);
-  assert.deepEqual(await readdir(dir), []);
+  assert.deepEqual(await readdir(dir), ['software-factory.service.d']);
   // Nothing left: not installed.
   const again = options(home, fakeCommands());
   await serviceCommand('uninstall', again);
@@ -307,6 +310,149 @@ test('sf service status says when the watchdog timer is missing or never ran', a
   const missing = options(home, fake);
   await serviceCommand('status', missing);
   assert.match(missing.lines.join('\n'), /^watchdog: not installed; run sf service install again/m);
+});
+
+// The memory drop-in (SF-410).
+const dropinOf = (env: NodeJS.ProcessEnv, home: string): string => join(unitDir(env, home), 'software-factory.service.d', 'memory.conf');
+const dropinText = (limit?: string): string => [HEADER, '[Service]', 'OOMPolicy=continue', ...(limit === undefined ? [] : [`MemoryMax=${limit}`]), ''].join('\n');
+
+// fake, with each call logged next to what the memory drop-in held at that moment (absent: none).
+function seeing(fake: Fake, dropin: string): Fake & { seen: string[] } {
+  const seen: string[] = [];
+  return {
+    calls: fake.calls,
+    seen,
+    run: async (file, args) => {
+      const held = await readFile(dropin, 'utf8').catch(() => 'absent');
+      seen.push(`${[file, ...args].join(' ')} <- ${held === 'absent' ? 'absent' : held.split('\n').filter((line) => line.startsWith('MemoryMax=') || line === 'stale').join(',') || 'no MemoryMax'}`);
+      return fake.run(file, args);
+    },
+  };
+}
+
+test('SF_SERVICE_MEMORY_MAX: 75% when unset or empty; off, 1% to 100% and bytes with K, M, G or T within a safe integer are kept as written; anything else is invalid_config', () => {
+  assert.equal(serviceMemoryMax({}), '75%');
+  assert.equal(serviceMemoryMax({ SF_SERVICE_MEMORY_MAX: '' }), '75%');
+  for (const value of ['off', '1%', '75%', '100%', '48G', '1', '512M', '1024K', '2T', '8191T', String(Number.MAX_SAFE_INTEGER)]) {
+    assert.equal(serviceMemoryMax({ SF_SERVICE_MEMORY_MAX: value }), value);
+  }
+  for (const value of ['0%', '101%', '48g', '8192T', String(Number.MAX_SAFE_INTEGER + 1), '0', '0G', '-1G', '1.5G', '48GB', ' 48G', '48G ', '%', '50 %', 'OFF', 'none', 'infinity', '1e9']) {
+    assert.throws(() => serviceMemoryMax({ SF_SERVICE_MEMORY_MAX: value }), (error: unknown) => {
+      assert.ok(error instanceof FactoryError, value);
+      assert.equal(error.code, 'invalid_config', value);
+      assert.match(error.message, /SF_SERVICE_MEMORY_MAX/);
+      assert.ok(error.message.includes(`"${value}"`), error.message);
+      return true;
+    });
+  }
+});
+
+test('sf service install writes memory.conf exactly, the default, a byte limit and off, replacing what was there, before the reload', async () => {
+  for (const [limit, expected] of [['75%', dropinText('75%')], ['48G', dropinText('48G')], ['off', dropinText()]] as const) {
+    const home = join(temp, `service-memory-${limit.replace('%', 'pct')}`);
+    const dropin = dropinOf(options(home, fakeCommands()).env, home);
+    // A memory.conf of the user's or an old install: replaced whole.
+    await mkdir(join(dropin, '..'), { recursive: true });
+    await writeFile(dropin, '[Service]\nstale\nMemoryMax=48G\n');
+    const fake = seeing(fakeCommands(), dropin);
+    const opts = options(home, fake, { memoryMax: limit });
+    await serviceCommand('install', opts);
+    assert.equal(await readFile(dropin, 'utf8'), expected);
+    const memory = limit === 'off' ? 'no MemoryMax' : `MemoryMax=${limit}`;
+    assert.deepEqual(fake.seen, [
+      'systemctl --user show-environment <- stale,MemoryMax=48G',
+      `loginctl show-user u --property=Linger <- ${memory}`,
+      `systemctl --user daemon-reload <- ${memory}`,
+      `systemctl --user enable --now software-factory.service software-factory-watchdog.timer <- ${memory}`,
+    ]);
+    assert.ok(opts.lines.some((line) => line.startsWith(`Wrote ${dropin} (OOMPolicy=continue, `) && line.includes(limit === 'off' ? 'no MemoryMax' : `MemoryMax=${limit}`)), opts.lines.join('\n'));
+  }
+});
+
+test('sf service install replaces a link at memory.conf with a file, leaving its target alone', async () => {
+  const home = join(temp, 'service-memory-link');
+  const dropin = dropinOf(options(home, fakeCommands()).env, home);
+  await mkdir(join(dropin, '..'), { recursive: true });
+  const target = join(home, 'elsewhere.conf');
+  await writeFile(target, 'mine\n');
+  await symlink(target, dropin);
+  await serviceCommand('install', options(home, fakeCommands()));
+  assert.equal((await lstat(dropin)).isFile(), true);
+  assert.equal(await readFile(dropin, 'utf8'), dropinText('75%'));
+  assert.equal(await readFile(target, 'utf8'), 'mine\n');
+});
+
+test('sf service install without a memory limit is invalid_config before anything is written or systemctl runs', async () => {
+  const home = join(temp, 'service-memory-missing');
+  const fake = fakeCommands();
+  const opts = options(home, fake);
+  delete opts.memoryMax;
+  await assert.rejects(serviceCommand('install', opts), (error: unknown) => error instanceof FactoryError && error.code === 'invalid_config' && /SF_SERVICE_MEMORY_MAX/.test(error.message));
+  assert.deepEqual(fake.calls, []);
+  assert.equal(existsSync(join(home, 'cfg')), false);
+});
+
+test('sf service uninstall removes memory.conf before the reload and keeps the other drop-ins and the folder', async () => {
+  const home = join(temp, 'service-memory-uninstall');
+  await serviceCommand('install', options(home, fakeCommands()));
+  const dropin = dropinOf(options(home, fakeCommands()).env, home);
+  const sibling = join(dropin, '..', 'limits.conf');
+  await writeFile(sibling, '[Service]\nTasksMax=500\n');
+  const fake = seeing(fakeCommands(), dropin);
+  const removed = options(home, fake);
+  delete removed.memoryMax;
+  await serviceCommand('uninstall', removed);
+  assert.deepEqual(fake.seen, [
+    'systemctl --user show-environment <- MemoryMax=75%',
+    'systemctl --user disable --now software-factory-watchdog.timer software-factory.service <- MemoryMax=75%',
+    'systemctl --user daemon-reload <- absent',
+  ]);
+  assert.deepEqual(await readdir(join(dropin, '..')), ['limits.conf']);
+  assert.equal(await readFile(sibling, 'utf8'), '[Service]\nTasksMax=500\n');
+});
+
+test('sf service uninstall with only memory.conf left removes it and reloads without disabling anything; the folder and its other files stay', async () => {
+  const home = join(temp, 'service-memory-orphan');
+  const dropin = dropinOf(options(home, fakeCommands()).env, home);
+  await mkdir(join(dropin, '..'), { recursive: true });
+  await writeFile(dropin, dropinText('48G'));
+  await writeFile(join(dropin, '..', 'limits.conf'), '[Service]\nTasksMax=500\n');
+  const fake = seeing(fakeCommands(), dropin);
+  const removed = options(home, fake);
+  await serviceCommand('uninstall', removed);
+  assert.deepEqual(fake.seen, ['systemctl --user show-environment <- MemoryMax=48G', 'systemctl --user daemon-reload <- absent']);
+  assert.deepEqual(await readdir(join(dropin, '..')), ['limits.conf']);
+  assert.match(removed.lines.join('\n'), /not installed.*removed its memory drop-in/);
+  // Then nothing is left to remove: no reload.
+  const again = fakeCommands();
+  await serviceCommand('uninstall', options(home, again));
+  assert.deepEqual(again.calls, ['systemctl --user show-environment']);
+});
+
+test("updateService's restart and start rewrite memory.conf and reload before the restart or start; without a memory limit they refuse before either", async () => {
+  for (const action of ['restart', 'start'] as const) {
+    const home = join(temp, `service-memory-update-${action}`);
+    await serviceCommand('install', options(home, fakeCommands()));
+    const dropin = dropinOf(options(home, fakeCommands()).env, home);
+    await writeFile(dropin, '[Service]\nstale\n');
+    const fake = seeing(fakeCommands(), dropin);
+    await updateService(options(home, fake, { memoryMax: '48G' }))[action]();
+    assert.deepEqual(fake.seen, ['systemctl --user daemon-reload <- MemoryMax=48G', `systemctl --user ${action} software-factory <- MemoryMax=48G`]);
+    assert.equal(await readFile(dropin, 'utf8'), dropinText('48G'));
+
+    await writeFile(dropin, '[Service]\nstale\n');
+    const missing = fakeCommands();
+    const opts = options(home, missing);
+    delete opts.memoryMax;
+    await assert.rejects(updateService(opts)[action](), (error: unknown) => error instanceof FactoryError && error.code === 'invalid_config' && /SF_SERVICE_MEMORY_MAX/.test(error.message));
+    assert.deepEqual(missing.calls, []);
+    assert.equal(await readFile(dropin, 'utf8'), '[Service]\nstale\n');
+  }
+});
+
+test('SF_SERVICE_MEMORY_MAX is never named as a setting left out of the unit, nor copied into it', () => {
+  assert.deepEqual(uncopiedSettings({ SF_SERVICE_MEMORY_MAX: '48G', SF_GATE: 'off', SF_TEST_HEAP_MB: '2048' }), ['SF_GATE', 'SF_TEST_HEAP_MB']);
+  assert.doesNotMatch(unitText('/opt/sf', { PATH: '/bin', SF_SERVICE_MEMORY_MAX: '48G' }, 20), /SF_SERVICE_MEMORY_MAX|MemoryMax/);
 });
 
 // A fake systemctl and loginctl on PATH, logging their arguments; with mainPid, systemctl prints it
@@ -351,6 +497,54 @@ test('the CLI: sf service install writes the unit under the user config, refuses
   const missing = await runCli(env, ['service', 'status']);
   assert.equal(missing.code, 1);
   assert.match(missing.stderr, /systemd_unavailable/);
+});
+
+test("the CLI: SF_SERVICE_MEMORY_MAX of the shell wins over auth.env's, auth.env's over the default; it reaches memory.conf only, never the unit or the notices", async () => {
+  const bin = await fakeBin(join(temp, 'service-cli-memory-bin'));
+  const env = await newEnv('service-cli-memory');
+  const config = join(env.home, '.config');
+  const dropin = join(config, 'systemd', 'user', 'software-factory.service.d', 'memory.conf');
+  env.extra = { PATH: `${bin}:${process.env.PATH}`, XDG_CONFIG_HOME: config };
+  const installed = await runCli(env, ['service', 'install']);
+  assert.equal(installed.code, 0, installed.stderr);
+  assert.equal(await readFile(dropin, 'utf8'), dropinText('75%'));
+  await mkdir(env.config, { recursive: true });
+  await writeFile(join(env.config, 'auth.env'), 'SF_SERVICE_MEMORY_MAX=40G\n');
+  const fromFile = await runCli(env, ['service', 'install']);
+  assert.equal(fromFile.code, 0, fromFile.stderr);
+  assert.equal(await readFile(dropin, 'utf8'), dropinText('40G'));
+  env.extra = { ...env.extra, SF_SERVICE_MEMORY_MAX: '48G' };
+  const fromShell = await runCli(env, ['service', 'install']);
+  assert.equal(fromShell.code, 0, fromShell.stderr);
+  assert.equal(await readFile(dropin, 'utf8'), dropinText('48G'));
+  const unit = await readFile(join(config, 'systemd', 'user', 'software-factory.service'), 'utf8');
+  assert.doesNotMatch(unit, /SF_SERVICE_MEMORY_MAX|MemoryMax/);
+  assert.doesNotMatch(fromShell.stdout, /SF_SERVICE_MEMORY_MAX/);
+  assert.match(fromShell.stdout, /MemoryMax=48G/);
+});
+
+test('the CLI: an invalid SF_SERVICE_MEMORY_MAX refuses sf service install before anything is written or systemctl runs; status and uninstall do not read it', async () => {
+  const bin = await fakeBin(join(temp, 'service-cli-memory-invalid-bin'));
+  const env = await newEnv('service-cli-memory-invalid');
+  const config = join(env.home, '.config');
+  const units = join(config, 'systemd', 'user');
+  env.extra = { PATH: `${bin}:${process.env.PATH}`, XDG_CONFIG_HOME: config, SF_SERVICE_MEMORY_MAX: '48g' };
+  const refused = await runCli(env, ['service', 'install']);
+  assert.equal(refused.code, 1);
+  assert.match(refused.stderr, /^sf: SF_SERVICE_MEMORY_MAX must be off, .*got "48g"\.$/m);
+  assert.equal(existsSync(units), false);
+  assert.equal(existsSync(join(bin, 'calls.log')), false);
+  // Installed with a valid value, then status and uninstall with the invalid one.
+  env.extra = { ...env.extra, SF_SERVICE_MEMORY_MAX: 'off' };
+  assert.equal((await runCli(env, ['service', 'install'])).code, 0);
+  assert.equal(await readFile(join(units, 'software-factory.service.d', 'memory.conf'), 'utf8'), dropinText());
+  env.extra = { ...env.extra, SF_SERVICE_MEMORY_MAX: '101%' };
+  const status = await runCli(env, ['service', 'status']);
+  assert.equal(status.code, 0, status.stderr);
+  const uninstalled = await runCli(env, ['service', 'uninstall']);
+  assert.equal(uninstalled.code, 0, uninstalled.stderr);
+  assert.equal(existsSync(join(units, 'software-factory.service.d', 'memory.conf')), false);
+  assert.equal(existsSync(join(units, 'software-factory.service')), false);
 });
 
 test('the CLI: sf service install, while the service\'s own sf serve answers (its pid is the MainPID), rewrites the unit and restarts the service', async () => {

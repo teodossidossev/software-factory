@@ -24,7 +24,7 @@ import { parseArgs } from 'node:util';
 import { open, readFile, realpath } from 'node:fs/promises';
 import { addAttachment, checkSize, removeAttachment } from './attachments.js';
 import { openInBrowser } from './browser.js';
-import { type Config, DEFAULT_TEST_TIMEOUT_MS, envFilePath, gateConfig, gateLevelSetting, handoffSetting, healthSetting, keepAwakeSetting, loadConfig, loadEnvFile, planningDir, rulesMaxBytes, stateDir, tunnelSetting } from './config.js';
+import { type Config, DEFAULT_TEST_TIMEOUT_MS, envFilePath, gateConfig, gateLevelSetting, handoffSetting, healthSetting, keepAwakeSetting, loadConfig, loadEnvFile, planningDir, rulesMaxBytes, serviceMemoryMax, stateDir, tunnelSetting } from './config.js';
 import { DigestStore, Digests } from './digest-run.js';
 import { serveTimers } from './serve-timers.js';
 import {
@@ -1439,7 +1439,10 @@ async function service(args: string[], fromEnvFile: readonly string[]): Promise<
   if (args.length !== 1 || (command !== 'install' && command !== 'uninstall' && command !== 'status')) {
     throw new UsageError('service needs install, uninstall or status.');
   }
-  await serviceCommand(command, { env: shellEnv(fromEnvFile), fromEnvFile, serveAnswers, servePid, serveBusy });
+  // SF_SERVICE_MEMORY_MAX for install's memory drop-in, from the shell or else auth.env (loadEnvFile
+  // sets only what the shell did not); an invalid value refuses before anything is written.
+  const memoryMax = command === 'install' ? serviceMemoryMax(process.env) : undefined;
+  await serviceCommand(command, { env: shellEnv(fromEnvFile), fromEnvFile, serveAnswers, servePid, serveBusy, memoryMax });
 }
 
 // This package's root (factory/): dist/src/cli-main.js is two levels below it.
@@ -1452,6 +1455,11 @@ async function update(args: string[], fromEnvFile: readonly string[]): Promise<v
   if (positionals.length !== 0 || (values.check === true && values.abandon === true)) {
     throw new UsageError('update takes no arguments, and --check or --abandon at most (with --no-smoke).');
   }
+  const mode = values.check === true ? 'check' : values.abandon === true ? 'abandon' : 'update';
+  // The memory drop-in the restart or start rewrites (src/service.ts): an invalid
+  // SF_SERVICE_MEMORY_MAX refuses a normal update before the install is looked up, anything is
+  // written or a job is drained; --check and --abandon restart nothing and do not read it.
+  const memoryMax = mode === 'update' ? serviceMemoryMax(process.env) : undefined;
   const install = await gitToplevel(PACKAGE_ROOT);
   if (install === undefined) {
     throw new FactoryError('install_not_git', 'install_not_git: this factory is not in a Git clone; sf update updates a Git install only.');
@@ -1461,10 +1469,10 @@ async function update(args: string[], fromEnvFile: readonly string[]): Promise<v
   const sf = join(install, packageDir, 'bin', 'sf');
   process.exitCode = await runUpdate({
     stateDir: state, install, packageDir,
-    mode: values.check === true ? 'check' : values.abandon === true ? 'abandon' : 'update',
+    mode,
     smoke: values['no-smoke'] !== true,
     server: { answers: serveAnswers, request: (command, commandArgs) => callSocket(state, { command, args: commandArgs }) },
-    service: updateService({ env: shellEnv(fromEnvFile), serveAnswers }),
+    service: updateService({ env: shellEnv(fromEnvFile), serveAnswers, memoryMax }),
     npm: (npmArgs, cwd) => runCommand('npm', npmArgs, cwd),
     // The new code's smoke, in a process of its own.
     runSmoke: () => new Promise((resolve) => {

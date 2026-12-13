@@ -121,7 +121,10 @@ test that hangs fails after 2 minutes instead of holding the suite (a test may s
 of its own). Since SF-108 `scripts/run-tests.mjs` (`src/run-tests.ts`) runs them N at once, N half
 the cores rounded down (at least 1; the cores Node counts, `os.availableParallelism()`, which under
 `sf service`'s CPUQuota are the quota's: a job's test run on a 20-core machine gets 8, so N is 4),
-at nice 10, which the test processes inherit, so the machine stays usable while the suite runs. Since SF-152 each file is a `node --test <file>` child of its
+at nice 10, which the test processes inherit, so the machine stays usable while the suite runs.
+Since SF-410 `npm test` starts it with `NODE_OPTIONS="--max-old-space-size=4096 $NODE_OPTIONS"`; the
+runner hands its environment to each file's child, so no unit test's Node heap grows past 4096 MB,
+and a `--max-old-space-size` in the caller's `NODE_OPTIONS`, coming later, wins. Since SF-152 each file is a `node --test <file>` child of its
 own, detached (a process group of its own). Its output is printed whole under a line that names the
 file, how it ended and how long it ran (`run-tests: <file> (exit 0, 4.2 s)`): a passing file's when
 it ends, a failing file's at the end of the run, so the last lines show the failures. A file that
@@ -738,6 +741,8 @@ relative one is one warning at start, and the dashboard then shows none.
 | `SF_TEST_TIMEOUT_MS` | `1800000` (30 min) | How long one run of a workspace's `test_command` may take (SF-128, section MR preparation), 1 to 14400000 (4 h), by the clock, the time the machine sleeps included (SF-152), counted from the grant of the test lane (the sandbox's preparation counts, the wait for the lane does not); then its process group is killed with SIGKILL and the run failed (a Tests Fix that names the timeout). |
 | `SF_TEST_LANE` | `on` | The machine-wide test lane (SF-348, `src/test-lane.ts`), `on` or `off`; empty is `on`, anything else refuses to start (`invalid_config`). `on`: one test suite at a time on this machine. MR preparation's runs of `test_command` and the merge checks before `sf mr merge` take turns, and a waiting merge check goes first. A job that waits says so in its Stream (`tests: waits for the test lane, held by <holder>`). Your own scripts join the lane with `flock ~/.local/state/software-factory/test-lane.lock <command>`. `off`: every run starts at once. Without a usable `flock` (util-linux 2.38 or later) the runs go on without the lane and say so in the Stream. The e2e command keeps its own lock. |
 | `SF_E2E_TIMEOUT_MS` | `1800000` (30 min) | How long one run of a workspace's `e2e_command` may take (SF-326, section MR preparation), 1 to 14400000 (4 h), by the clock, the time the machine sleeps included, counted from the grant of the e2e lock (the port checks and the sandbox's preparation count, the wait for the lock does not); then its process group is killed with SIGKILL and the run failed (an E2E Fix that names the timeout). For example `SF_E2E_TIMEOUT_MS=3600000` gives each run an hour. |
+| `SF_TEST_HEAP_MB` | `4096` | Node's old-space heap in MB in each run of a workspace's `test_command` and `e2e_command` (SF-410, section MR preparation): `--max-old-space-size=<MB>` appended to the run's `NODE_OPTIONS`; 1 to 100000 (digits only), empty is `4096`, `off` adds nothing. Read by each run from the environment of the process that runs it; neither it nor the factory's own `NODE_OPTIONS` reaches the sandbox. An invalid value makes the run `unavailable` with its message. A failed run whose output has Node's `FATAL ERROR: … JavaScript heap out of memory` line gets the reason "Node heap limit reached"; after it an e2e run probes its ports again as after a failure without a reason, and a port that stopped answering makes it `unavailable` as before. |
+| `SF_SERVICE_MEMORY_MAX` | `75%` | `MemoryMax=` of the service's `memory.conf` drop-in (SF-410, section Service): `off` (no `MemoryMax=` line), a whole percentage `1%` to `100%`, or a positive number of bytes with an optional uppercase binary suffix `K`, `M`, `G` or `T`, at most 9007199254740991 bytes; empty is `75%`; written as given (`48G` stays `48G`). Read by `sf service install` and a normal `sf update` (from the shell, else `auth.env`) before either writes anything or looks at the install; anything else refuses with `invalid_config` naming it. `sf service status`, `sf service uninstall`, `sf update --check` and `sf update --abandon` do not read it, nor does `sf serve`. |
 | `SF_GATE_LEVEL` | `auto` | The gate level of each iteration (SF-092, section Jobs): `auto` by the risk of the job's change (`full`, `light` or `none`); `full` runs the gate in every round, as before SF-092. Empty is the default; anything else refuses to start (`invalid_config`). |
 | `SF_GATE_FULL_PATHS` | empty | Comma-separated globs (as `SF_SENSITIVE_PATHS`) whose changed paths make an iteration's gate level `full`. |
 | `SF_SMOKE_MODEL` | `haiku` | The model of `sf smoke`'s job (section Live smoke test): its `SF_MODEL` and `SF_REVIEW_MODEL` (Implementer, Claude review, Task check). |
@@ -1006,9 +1011,9 @@ at login, restarts after a crash and logs to journald. `sf up` and `sf serve` ke
 before for development.
 
 ```
-sf service install     # writes ~/.config/systemd/user/software-factory.service and the watchdog's three units, then systemctl --user daemon-reload and enable --now of the service and the watchdog's timer
+sf service install     # writes ~/.config/systemd/user/software-factory.service, the watchdog's three units and the memory drop-in, then systemctl --user daemon-reload and enable --now of the service and the watchdog's timer
 sf service status      # the unit's state (systemctl --user show), the watchdog timer's state and last run, and where its logs are
-sf service uninstall   # stops, disables and removes all four units
+sf service uninstall   # stops, disables and removes all four units and the memory drop-in
 ```
 
 - **The unit.** `ExecStart=<absolute path of the installed bin/sf> serve`, `Restart=on-failure`,
@@ -1023,8 +1028,9 @@ sf service uninstall   # stops, disables and removes all four units
   but in the same control group) and everything they run, so the whole factory gets at most that
   much CPU, at a lower priority than your own programs, and leaves the machine responsive.
   `sf service install` names the limits in its "Wrote …" line. There is no setting for them: to
-  change them write a systemd drop-in, which `sf service install` never writes or removes, for
-  example `~/.config/systemd/user/software-factory.service.d/limits.conf`:
+  change them write a systemd drop-in of your own, which `sf service install` never writes or
+  removes (any name but `memory.conf`, below), for example
+  `~/.config/systemd/user/software-factory.service.d/limits.conf`:
 
   ```ini
   [Service]
@@ -1038,6 +1044,28 @@ sf service uninstall   # stops, disables and removes all four units
   manages the `cpu` controller: `cpu` is listed in
   `/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers`;
   where it is not, `Nice=10` still applies.
+- **Its memory** (SF-410). The factory's own drop-in
+  `software-factory.service.d/memory.conf` holds, one line each and in this order, the header
+  line of the units, `[Service]`, `OOMPolicy=continue` and `MemoryMax=<SF_SERVICE_MEMORY_MAX>`
+  (`75%` by default; the value as written, such as `48G`; no `MemoryMax=` line with `off`).
+  `MemoryMax=` caps the memory of the whole control group (not its swap: no `MemorySwapMax=` is
+  set), and `OOMPolicy=continue` keeps systemd from stopping the whole service when the kernel's
+  OOM killer ends one of its processes, such as a runaway test run. The kernel chooses that
+  process: when it chooses `sf serve` itself, `Restart=on-failure` brings the service back. `sf service
+  install` writes the file whole before its `daemon-reload`, replacing whatever was at that path
+  (a `memory.conf` of yours included), and names it in a "Wrote …" line. `sf service uninstall`
+  removes it before its `daemon-reload`; when only the drop-in is left (no unit file), it removes
+  it and reloads without disabling anything. Your other drop-ins and the drop-in folder stay, the
+  folder also when empty. `sf update`, after a good build, writes it again and runs
+  `systemctl --user daemon-reload` before it restarts or starts the service; an update without the
+  unit, or one that asks you to restart a hand-started `sf serve`, leaves it alone. Manage
+  `MemoryMax=` through `SF_SERVICE_MEMORY_MAX` and `OOMPolicy=` through `memory.conf`: systemd reads
+  the drop-ins in the order of their names and the later one wins a setting both set, so
+  `memory.conf` overrides a file that sorts before it, such as `limits.conf`. Keep every other
+  limit in a drop-in of your own such as `limits.conf`. `SF_SERVICE_MEMORY_MAX` is read by
+  `sf service install` and a normal `sf update` from the shell, else from `auth.env`, before
+  either writes anything (section Environment); it is never copied into the unit nor named among
+  the settings install leaves out.
 - **Its environment.** `Environment=PATH=<the PATH of the shell that ran install>`, so `node`,
   `git`, `gh`, `claude` and `codex` are found as in that shell (nvm, a user-prefix npm,
   `~/.local/bin`), and one `Environment` line for each of `XDG_CONFIG_HOME`, `XDG_STATE_HOME`,
@@ -1099,6 +1127,9 @@ sf service uninstall   # stops, disables and removes all four units
   **After updating to a version with the watchdog, run `sf service install` again**: `sf update`
   restarts the service but does not rewrite its units, so the start limit, the alert unit and the
   timer appear only then. `sf service status` says "watchdog: not installed" until it is done.
+  Likewise the update that brings the memory drop-in runs the old updater, which does not write
+  it; `sf service install` right after it writes it at once, and every later `sf update` rewrites
+  it before its restart.
 
 ## Updating the install
 
@@ -3747,8 +3778,17 @@ sandbox (ADR-0005): inside it, `git rebase` could not unlink the sandbox's place
      clean up. Being a tmpfs, it is held in memory (the kernel's default bound, half of RAM) and
      counts against the service's memory limit; a suite that writes gigabytes to `/tmp` needs that
      headroom. No network but loopback. The environment is `PATH`, `LANG`, `CI=1`, the real `HOME`
-     (read-only, its credentials hidden), `TMPDIR=/tmp` and `npm_config_cache=/tmp/npm-cache`, and
-     nothing else: no `SF_*` variable and no value of the env file. It inherits the runner's control
+     (read-only, its credentials hidden), `TMPDIR=/tmp`, `npm_config_cache=/tmp/npm-cache` and
+     `NODE_OPTIONS=--max-old-space-size=<SF_TEST_HEAP_MB>` (SF-410: 4096 by default, after any
+     `NODE_OPTIONS` the factory's own caller gives the run, such as the e2e runner, so the cap wins;
+     with `off` that caller's value as it is, or none), and nothing else: no `SF_*` variable, no
+     value of the env file and not the factory's own `NODE_OPTIONS`. `SF_TEST_HEAP_MB` is read from
+     the runner's environment right after the run's first abort check, before the sandbox is
+     prepared; an invalid value makes the run `unavailable` with its message as `reason`. A run that
+     ends `failed` (not by its timeout) after a line of its stdout or stderr began `FATAL ERROR: `
+     and named `JavaScript heap out of memory` (each stream watched as it comes, a CR or LF ending a
+     line, before the output is cut to its bounds) gets `reason` "Node heap limit reached"; a change
+     to the agent configuration (below) replaces that reason. It inherits the runner's control
      group and nice value. bwrap runs detached, so a timeout (`SF_TEST_TIMEOUT_MS`) or the abort
      kills its whole process group, and `--die-with-parent` with `--unshare-pid` ends the sandbox
      and every process in it when the runner dies, however it dies. A stuck run is ended by that

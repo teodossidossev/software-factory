@@ -569,6 +569,41 @@ export function testLaneSetting(env: NodeJS.ProcessEnv = process.env): boolean {
   return mode === 'on';
 }
 
+// SF_TEST_HEAP_MB: the old-space heap of Node in a test run, in MB (--max-old-space-size in the
+// run's NODE_OPTIONS, src/test-command.ts): 1 to 100000, 4096 when unset or empty, or off (no flag).
+export const DEFAULT_TEST_HEAP_MB = 4096;
+export function testHeapMb(env: NodeJS.ProcessEnv = process.env): number | 'off' {
+  return env.SF_TEST_HEAP_MB === 'off' ? 'off' : positiveInteger(env, 'SF_TEST_HEAP_MB', DEFAULT_TEST_HEAP_MB, 100000);
+}
+
+// SF_SERVICE_MEMORY_MAX: MemoryMax= of the systemd service (its memory.conf drop-in, src/service.ts):
+// 75% when unset or empty; off (no MemoryMax line); a whole percentage from 1% to 100%; or a
+// positive number of bytes with an optional binary suffix K, M, G or T, at most
+// Number.MAX_SAFE_INTEGER bytes. The valid text itself is returned, as systemd reads it.
+export const DEFAULT_SERVICE_MEMORY_MAX = '75%';
+const MEMORY_SUFFIXES: Record<string, bigint> = { '': 1n, K: 1n << 10n, M: 1n << 20n, G: 1n << 30n, T: 1n << 40n };
+export function serviceMemoryMax(env: NodeJS.ProcessEnv = process.env): string {
+  const raw = env.SF_SERVICE_MEMORY_MAX;
+  if (raw === undefined || raw === '') {
+    return DEFAULT_SERVICE_MEMORY_MAX;
+  }
+  if (raw === 'off') {
+    return raw;
+  }
+  const percent = /^(\d+)%$/.exec(raw);
+  if (percent !== null && Number(percent[1]) >= 1 && Number(percent[1]) <= 100) {
+    return raw;
+  }
+  const bytes = /^(\d+)([KMGT]?)$/.exec(raw);
+  if (bytes !== null) {
+    const value = BigInt(bytes[1]!) * MEMORY_SUFFIXES[bytes[2]!]!;
+    if (value >= 1n && value <= BigInt(Number.MAX_SAFE_INTEGER)) {
+      return raw;
+    }
+  }
+  throw new FactoryError('invalid_config', `SF_SERVICE_MEMORY_MAX must be off, a whole percentage from 1% to 100%, or a positive number of bytes with an optional suffix K, M, G or T (at most ${Number.MAX_SAFE_INTEGER} bytes), got "${raw}".`);
+}
+
 // SF_TEST_TIMEOUT_MS: 30 minutes by default, at most 4 hours.
 export const DEFAULT_TEST_TIMEOUT_MS = 30 * 60_000;
 export const MAX_TEST_TIMEOUT_MS = 4 * 60 * 60_000;

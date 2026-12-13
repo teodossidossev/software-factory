@@ -5,7 +5,7 @@
 // here with a fake spawn, a fake setPriority, a fake kill and a fake load over a folder of fake test
 // files, and once for real over a file that hangs.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -201,6 +201,35 @@ test("the children get the caller's environment, the run's compile cache and a m
   const callers = fakeDeps({ env: { NODE_COMPILE_CACHE: '/elsewhere' }, emit: exitWith(0) });
   assert.equal(await main(['unit'], callers.deps), 0);
   for (const { env } of callers.spawned) assert.equal(env.NODE_COMPILE_CACHE, '/elsewhere');
+});
+
+// npm test's heap cap (SF-410): the test script runs the unit files with --max-old-space-size=4096
+// ahead of the caller's NODE_OPTIONS, so a cap of the caller's (later, so it wins) replaces it.
+test("npm test caps Node's heap at 4096 MB unless the caller's NODE_OPTIONS sets a cap, and every file's child gets that NODE_OPTIONS", async () => {
+  const pkg = JSON.parse(await readFile(new URL('../../package.json', import.meta.url), 'utf8')) as { scripts: Record<string, string> };
+  const found = /&& (NODE_OPTIONS="--max-old-space-size=4096 \$NODE_OPTIONS") node scripts\/run-tests\.mjs unit$/.exec(pkg.scripts.test!);
+  assert.ok(found, pkg.scripts.test);
+  // The script's own prefix in front of a Node that prints its heap limit, in MiB.
+  const limitMiB = (callers: string | undefined): number => {
+    const env = { ...process.env };
+    delete env.NODE_OPTIONS;
+    if (callers !== undefined) env.NODE_OPTIONS = callers;
+    const out = spawnSync('sh', ['-c', `${found[1]} exec "$0" -p "require('node:v8').getHeapStatistics().heap_size_limit"`, process.execPath], { env, encoding: 'utf8' });
+    assert.equal(out.status, 0, out.stderr);
+    return Number(out.stdout.trim()) / 2 ** 20;
+  };
+  for (const callers of [undefined, '', '--no-warnings']) {
+    const limit = limitMiB(callers);
+    assert.ok(limit >= 4096 && limit < 4400, `${callers}: ${limit}`);
+  }
+  const capped = limitMiB('--no-warnings --max-old-space-size=64');
+  assert.ok(capped >= 64 && capped < 300, String(capped));
+  // run-tests hands the environment it was given to each file's child.
+  const options = '--max-old-space-size=4096 --no-warnings';
+  const { deps, spawned } = fakeDeps({ env: { NODE_OPTIONS: options }, emit: exitWith(0) });
+  assert.equal(await main(['unit'], deps), 0);
+  assert.equal(spawned.length, FILES.length);
+  for (const { env } of spawned) assert.equal(env.NODE_OPTIONS, options);
 });
 
 test('each file runs once, in its own child, from the root, and its output is written whole when it ends, under a line that names it', async () => {

@@ -1,0 +1,57 @@
+// How an Implementer turn failed (src/session.ts): the session's own refusals (TurnError, StallError
+// for a hung Bash call), and the code, message and diagnostics of any failure as the idle outcome and
+// the turn's settlement give them (failureOf, resultFailure).
+import { scrubCredentials } from './redact.js';
+import { SANDBOX_UNAVAILABLE } from './session-wrapper.js';
+import { type Stall, stallStopMessage } from './tool-stall.js';
+
+// What Claude Code or the SDK itself said of a failed turn, without the factory's lead-in and with
+// its login's secrets scrubbed (scrubCredentials): diagnostics, its lines (a failed result's text, each
+// error of error_during_execution, a thrown error's message), and status, the HTTP status the SDK gave
+// (a failed result's api_error_status, a thrown error's status); each absent when it gave none.
+export interface Diagnostics { diagnostics?: string[]; status?: number | null }
+
+export class TurnError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+    readonly diagnostics?: Diagnostics,
+  ) {
+    super(message);
+  }
+}
+
+// A turn the session ended because a Bash call of it hung.
+export class StallError extends TurnError {
+  constructor(readonly stall: Stall) {
+    super('tool_stalled', stallStopMessage(stall));
+  }
+}
+
+// A failed turn's code and message, as its idle outcome gives them, and its diagnostics: a TurnError's
+// own, else a thrown error's message and its structured status when it has one. Every text is scrubbed
+// of the login's secrets before it is cut or goes anywhere.
+export function failureOf(error: unknown): { code: string; message: string } & Diagnostics {
+  const raw = scrubCredentials(error instanceof Error ? error.message : String(error));
+  const message = raw.slice(0, 1000);
+  if (error instanceof TurnError) {
+    return { code: error.code, message, ...error.diagnostics };
+  }
+  const status = (error as { status?: unknown } | null)?.status;
+  return {
+    code: /sandbox/i.test(message) ? SANDBOX_UNAVAILABLE : 'session_failed', message, diagnostics: [raw],
+    ...(typeof status === 'number' ? { status } : {}),
+  };
+}
+
+// The failure of a result that is not a success (or is marked is_error): turn_failed (max_turns for
+// error_max_turns) with "The turn ended with <subtype>: <its lines>", each line as Claude Code wrote
+// it and scrubbed before the lines are joined and given the lead-in, kept as its diagnostics with the
+// result's api_error_status.
+export function resultFailure(result: { subtype: string; is_error: boolean; result?: string; errors?: string[]; api_error_status?: number | null }): TurnError {
+  const lines = (result.subtype === 'success' ? [result.result ?? ''] : (result.errors ?? [])).map(scrubCredentials);
+  const status = result.subtype === 'success' ? result.api_error_status : undefined;
+  return new TurnError(result.subtype === 'error_max_turns' ? 'max_turns' : 'turn_failed', `The turn ended with ${result.subtype}: ${lines.join('; ')}`.trim(), {
+    diagnostics: lines, ...(status !== undefined ? { status } : {}),
+  });
+}

@@ -1522,6 +1522,36 @@ test('board client (SF-072): a parked job is in Implementing, holds its slot and
     'Waiting for limits: the Claude usage limit resets at 03:00 (iteration 1). The factory resumes it then; Resume now goes on before the reset (with your message, if you write one below)');
 });
 
+test('board client (SF-407): a job parked on an expired Claude login says when the login is retried, and once due under wait asks to resume; both offer Resume now and Abort; the spent budget offers Go on, Restart and Abort', async () => {
+  const LOGIN_LIMIT = { provider: 'claude', resets_at: '2026-11-05T01:02:00.000Z', kind: 'login' };
+  const pending = parkedJob('L-1', { limit: LOGIN_LIMIT });
+  const due = parkedJob('L-2', { limit: { ...LOGIN_LIMIT, reset_seen: true, notified_at: PARK_AT } });
+  const spent = job('L-3', 'needs_human', { error: { code: 'session_failed', message: 'The Claude login expired and was not renewed: log in to Claude Code again, then Go on.' } });
+  const page = await openBoard([pending, due, spent], []);
+  // 03:02 in Sofia; the turn was under way: iteration 1, on its own line as for a usage limit.
+  const waiting = card(page, 'app/L-1');
+  assert.deepEqual([part(waiting, 'parked')?.textContent, part(waiting, 'meta')?.textContent, labels(waiting)],
+    ['Waiting for the Claude login to renew · retry at 03:02', 'Iteration 1 · parked, holds its slot', []]);
+  const retry = card(page, 'app/L-2');
+  assert.deepEqual([part(retry, 'parked')?.textContent, part(retry, 'meta')?.textContent, labels(retry)],
+    ['Claude login retry due: resume?', 'Iteration 1 · parked, holds its slot', ['Resume']]);
+  button(retry, 'Resume')!.click();
+  await page.flush();
+  assert.deepEqual(posts(page).map((request) => [request.path, request.body]), [['api/jobs/app/L-2/resume', '{}']]);
+  // The actions the server gives: Resume now and Abort in either phase; the ordinary row of session_failed once the budget is spent.
+  const ids = (row: Job): Array<[string, string]> => (row as unknown as { actions: Array<{ action: string; label: string }> }).actions.map((shown) => [shown.action, shown.label]);
+  assert.deepEqual(ids(pending), [['resume', 'Resume now'], ['abort', 'Abort…']]);
+  assert.deepEqual(ids(due), [['resume', 'Resume now'], ['abort', 'Abort…']]);
+  assert.deepEqual(ids(spent).map(([id]) => id), ['goon', 'restart', 'abort']);
+  // The job page's sentences.
+  const sentenceOf = async (row: Job): Promise<string> => {
+    const jobPage = await openBoard([row], [], [workspace('app')], `#app/${row.ticket}`);
+    return jobPage.$('jhead').all().find((element) => element.className === 'sentence')!.textContent;
+  };
+  assert.equal(await sentenceOf(pending), 'Waiting for the Claude login to renew (retry at 03:02, iteration 1). Resume now goes on (with your message, if you write one below)');
+  assert.equal(await sentenceOf(due), 'The Claude login retry is due (iteration 1). Resume now goes on (with your message, if you write one below)');
+});
+
 test('board client (SF-072): #qstatus while a job is parked: held by the usage limit with its reset, whatever the hold by hand; once every reset passed under wait, the jobs to resume', async () => {
   const page = await openQueue(queuedTickets(), { ...QUEUE, running: 2, limit_hold: { parked: 1, resets_at: '2026-11-05T01:00:00.000Z' } });
   assert.deepEqual([page.$('qstatus').className, page.$('qstatus').textContent], ['qstatus held', 'Queue held: usage limit, resets at 03:00 · 2 running']);

@@ -87,7 +87,10 @@ function sentence(job: JobRow): string {
     case 'paused':
       return `Paused by you during iteration ${it}`;
     case 'waiting_limit': {
-      // Parked on a usage limit.
+      // Parked on a usage limit, or on an expired Claude login (kind login).
+      if (job.limit?.kind === 'login') {
+        return job.limit.reset_seen === true ? `The Claude login retry is due (iteration ${it})` : `Waiting for the Claude login to renew (retry at ${limitClock(job) ?? 'its time'}, iteration ${it})`;
+      }
       const who = LIMIT_PROVIDERS[job.limit?.provider ?? ''] ?? 'The';
       if (job.limit?.reset_seen === true) {
         return `The ${who} usage limit reset during iteration ${it}; the job waits for you`;
@@ -446,16 +449,18 @@ function jobCard(job: JobRow): HTMLLIElement {
   item.append(...chainLinesOf(key));
   const progress = RUNNING.includes(job.state) ? progressBlock(job, nowLine(job).what, true) : [];
   if (job.state === 'waiting_limit') {
-    // Parked on a usage limit, holding its slot; once the reset passed under the rule wait,
-    // the user resumes it.
+    // Parked on a usage limit or an expired Claude login (kind login), holding its slot; once the
+    // reset passed under the rule wait, the user resumes it.
+    const login = job.limit?.kind === 'login';
     if (job.limit?.reset_seen === true) {
       const act = el('div', 'act');
       const resume = button('btn primary small', ACTION_LABELS.resume, { run: 'resume', key });
       resume.disabled = availability('resume', job) !== '';
       act.append(resume);
-      item.append(el('div', 'parked', 'Limit reset: resume?'), el('div', 'meta', `Iteration ${shownIteration(job)} · parked, holds its slot`), act);
+      item.append(el('div', 'parked', login ? 'Claude login retry due: resume?' : 'Limit reset: resume?'), el('div', 'meta', `Iteration ${shownIteration(job)} · parked, holds its slot`), act);
     } else {
-      item.append(el('div', 'parked', `Waiting for limits · resets at ${limitClock(job) ?? '—'}`), el('div', 'meta', `Iteration ${shownIteration(job)} · parked, holds its slot`));
+      const waiting = login ? `Waiting for the Claude login to renew · retry at ${limitClock(job) ?? '—'}` : `Waiting for limits · resets at ${limitClock(job) ?? '—'}`;
+      item.append(el('div', 'parked', waiting), el('div', 'meta', `Iteration ${shownIteration(job)} · parked, holds its slot`));
     }
   } else if (progress.length > 0) {
     // The steps, the phase and when it is likely ready, in place of the Now line and the iteration.

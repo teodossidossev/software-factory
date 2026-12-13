@@ -36,7 +36,7 @@ import { jobSkills } from '../skills.js';
 import type { JobStorePort, LivePort, LockPort, RunnerPort, SettingsPort, StopPort } from './ports.js';
 import { checkNotInCheckout, cutOffError } from './errors.js';
 import { evidenceLines } from './evidence-lines.js';
-import { createImplementerSession } from './implementer-adapter.js';
+import { createImplementerSession, LOGIN_EXHAUSTED_CODE, LOGIN_EXHAUSTED_MESSAGE, loginRecovery } from './implementer-adapter.js';
 import { changeNote, type FixPack, freshFixPrompt, implementCommand, readJobFindings } from './prompts.js';
 import { exists, type FixOptions, type Live } from './shared.js';
 import { pinClassic } from './workflow-dispatch-recovery.js';
@@ -183,10 +183,26 @@ export class TurnsPart {
       // A turn that hit the plan's usage limit parks the job; its turn runs again on Resume. The
       // settlement's limit (its time and reset, as the record holds them), else read here.
       const prepared = outcome.settled?.limit;
-      const limit = prepared ?? (!outcome.ok && (outcome.code === 'session_failed' || outcome.code === 'turn_failed') ? usageLimit(outcome.message, new Date(), 'claude') : undefined);
+      const limit = prepared?.kind === 'login' ? undefined : prepared ?? (!outcome.ok && (outcome.code === 'session_failed' || outcome.code === 'turn_failed') ? usageLimit(outcome.message, new Date(), 'claude') : undefined);
       if (limit !== undefined) {
         await this.#peers.control.park(job, 'turn', limit, prepared === undefined ? undefined : { at: prepared.at, ...(result === undefined ? {} : { result }) });
         return;
+      }
+      // An expired Claude login, decided again on the job as it is now at the settlement's time (else
+      // now): a park with the login's retries kept and this one added in the same write, or the stop
+      // once the budget is spent.
+      if (!outcome.ok) {
+        const at = outcome.settled?.at ?? now();
+        const login = loginRecovery(outcome, job, at);
+        if (login?.kind === 'park') {
+          await this.#peers.control.park({ ...job, login_retries: login.retries }, 'turn', login.limit, { at, ...(result === undefined ? {} : { result }) });
+          return;
+        }
+        if (login?.kind === 'exhausted') {
+          // from: working (#idle: preparing_mr went to mrIdle)
+          await this.#store.transition(job, 'needs_human', 'publish', { code: LOGIN_EXHAUSTED_CODE, message: LOGIN_EXHAUSTED_MESSAGE }, undefined, note);
+          return;
+        }
       }
       // A rebase of MR preparation left in progress (a stop, then a message) ends as a conflict turn.
       if (job.target_commit !== null && (await rebaseInProgress(live.cwd))) {
@@ -660,8 +676,11 @@ export class TurnsPart {
         job = await this.#store.transition({ ...job, ...restart, quick_fix: record }, 'working', 'quick_fix');
         text = `${message}\n\n${quickFixNote(this.#settings.config.quickFixMaxLines, this.#settings.config.quickFixMaxFiles)}`;
       } else if (job.state !== 'working') {
+        // A message after the expired login's budget was spent (Go on, Send): the login's retries count again.
+        const { login_retries: _retries, ...renewed } = job;
+        const stopped = job.state === 'needs_human' && job.error?.code === LOGIN_EXHAUSTED_CODE && job.error.message === LOGIN_EXHAUSTED_MESSAGE ? renewed : job;
         // from: awaiting_review, needs_human, ready_for_human_review, handed_over (checkSay; working changes no state)
-        job = await this.#store.transition({ ...withoutQuickFix(job), ...restart }, 'working', 'say');
+        job = await this.#store.transition({ ...withoutQuickFix(stopped), ...restart }, 'working', 'say');
         said = job.updated_at;
       } else if (job.quick_fix !== undefined) {
         job = withoutQuickFix(job);

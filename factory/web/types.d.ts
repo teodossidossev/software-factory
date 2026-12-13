@@ -55,7 +55,7 @@ interface JobSummary {
   mr: JobMr | null;
   mr_host: { host: 'github' | 'gitlab' | null; reason: string | null };
   paused: { from: JobState; step: PauseStep | null; at: string } | null;
-  limit: { provider: 'claude' | 'codex'; resets_at: string; reset_seen?: true } | null;
+  limit: { provider: 'claude' | 'codex'; resets_at: string; kind?: 'login'; reset_seen?: true } | null;
   task_changed: boolean | null;
   turn_limit: string | null;
   // The job in the user's checkout (src/jobs.ts Handover): only what the page reads.

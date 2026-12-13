@@ -1183,7 +1183,7 @@ a new `sf serve` and an old runner.
 ## State format version
 
 The state directory holds `state-version` (SF-101, `src/state-version.ts`), a whole number: the
-format of the state files the factory last wrote. This release writes `13`. `sf serve` and every
+format of the state files the factory last wrote. This release writes `14`. `sf serve` and every
 runner (`sf run`) read it at start: a missing file gets the current version; an equal one goes on;
 a lower one runs the migrations from it to the current one in order (`MIGRATIONS`), then
 writes the new number; a higher one refuses to start with `state_too_new` ("the state
@@ -1214,7 +1214,10 @@ a `job.json` `handover` record may hold `comment_char`; its migration from 11 ch
 since a record without it set no comment character. Version 13 (SF-381): `job.json` may hold
 `engine` and `canary_revision` (section Workflow engine switch); its migration from 12 changes
 nothing, since a job without `engine` was claimed on the classic engine and one without
-`canary_revision` is no canary.
+`canary_revision` is no canary. Version 14 (SF-407): `job.json` may hold `limit.kind` (`login`: a
+park on an expired Claude login) and `login_retries` (at most three times of those parks, section
+Usage limit); its migration from 13 changes nothing, since a limit without `kind` is a usage limit
+and a job without `login_retries` has no such park counted.
 
 A new file or event that no older factory reads, and that changes the meaning of nothing it does
 read, is not a change of the format. So SF-128 kept `STATE_VERSION` at 1: its `tests-<N>.json`
@@ -3527,7 +3530,15 @@ SF-072. When a session hits the plan's usage limit ("You've hit your 5-hour limi
   unknown one is `sf serve`'s; nothing parseable: the queue tries again 30 minutes after the park.
   MR preparation (`preparing_mr`) is not parked: it stops in `needs_human` as before, and so do the
   Task checks (their stored error names the limit). A round the job had moved on from is recorded
-  as before, `ignored`.
+  as before, `ignored`. SF-407: an expired Claude login (`loginExpired(text, status?)`) parks an
+  Implementer turn too, only for a working job of the factory's own workspace (`software-factory`,
+  `FACTORY_WORKSPACE`) whose turn ended `session_failed` or `turn_failed` and matched no usage limit
+  (a usage limit goes first). It reads the turn's diagnostics, not the failure message: a failed
+  result's text, each error of `error_during_execution`, a thrown error's message, each scrubbed of
+  `sk-` tokens and credentials-file paths (`scrubCredentials`), and the SDK's HTTP status when it
+  gave one. It needs `OAuth token has expired` on the first line and status 401: the structured
+  status when given (another one vetoes), else a standalone `401` at the start of that line or right
+  after `API Error:`. Every other workspace's login failure stops as before.
 - **Park**: the job goes to `waiting_limit`; in a joint round once the other reviewer ended too,
   whose verdict stays, so Resume runs only the reviewer that hit the limit. Nothing of the
   reviewer that hit it is recorded (no `review.json`, `gate.json` or `simplify.json`, no
@@ -3536,7 +3547,18 @@ SF-072. When a session hits the plan's usage limit ("You've hit your 5-hour limi
   interrupted simplification pass does not use up its one run). `job.json` keeps `paused` (`from` `working` for a turn, `awaiting_review` for a
   round; `step`, `at`) and gets `limit: {provider, resets_at}`, with `resets_at` the parsed reset or
   `paused.at` + 30 minutes. A parked job holds its slot: `waiting_limit` counts as running
-  (`RUNNING_STATES`), though no session runs. `sf serve`'s recovery leaves it alone.
+  (`RUNNING_STATES`), though no session runs. `sf serve`'s recovery leaves it alone. An expired
+  login parks with `limit: {provider: claude, resets_at, kind: login}`, `resets_at` being `paused.at`
+  + 2 minutes (`LOGIN_RETRY_MS`), and its record is `usage_limit`/`parked` as a usage limit's. Its
+  budget is three parks in 30 minutes: each park keeps the times of `login_retries` at or after
+  `paused.at` − 30 minutes and adds its own `paused.at`, in the same write. The settlement and the
+  locked idle decide by the same rule (`loginRecovery`), the idle on the job as it is then, at the
+  settlement's time. The fourth failure in the window is an ordinary failed turn: the job stops in
+  `needs_human` with `session_failed` and "The Claude login expired and was not renewed: log in to
+  Claude Code again, then Go on." (Go on, Restart, Abort). The automatic resume and Resume now keep
+  the times; Go on or Send from that stop clears them, and Restart claims a job without any. The
+  card says "Waiting for the Claude login to renew · retry at HH:MM", then under `wait` "Claude
+  login retry due: resume?".
 - **Commands** on a parked job: `sf resume [message...]` goes on now, before the reset (the message
   rule of a paused job: a message only after a turn); `sf abort`, `sf reset` and `sf restart` as
   for a paused job. `sf say` is refused (`invalid_state`, "Resume the job with a message: sf resume

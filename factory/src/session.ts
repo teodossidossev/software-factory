@@ -31,7 +31,8 @@ import { claudeConfigDir, claudeUserSettings, type PathDenials, withSandboxDenia
 import { factoryRoots, reapOrphanedSandboxes } from './sandbox-reaper.js';
 import { implementerSkills } from './skills.js';
 import { BWRAP_MISSING, prepareClaudeState, SANDBOX_UNAVAILABLE, WrappedSpawn } from './session-wrapper.js';
-import { type Stall, type StallAction, stallNote, stallStopMessage, type ToolStallOptions, ToolStallWatch } from './tool-stall.js';
+import { type Stall, type StallAction, stallNote, type ToolStallOptions, ToolStallWatch } from './tool-stall.js';
+import { type Diagnostics, failureOf, resultFailure, StallError, TurnError } from './turn-failure.js';
 
 // Markers a running Claude Code session sets for its children; a session inheriting them acts as
 // a child and may not save its transcript.
@@ -226,17 +227,23 @@ export type LimitAnswer = { prompt: string } | { stop: string };
 export interface StartedTurn { attempt: string; startedAt: string; continued: number; stalls: number }
 
 // How a turn ended: done; at the turn limit with a continuation next or not; stalled with its
-// instruction resent or not; failed (code and message, as an idle outcome's); or closed (interrupted).
-export type TurnEnd = { kind: 'done' } | { kind: 'turn_limit'; continued: boolean } | { kind: 'stall'; resent: boolean } | { kind: 'failed'; code: string; message: string } | { kind: 'interrupted' };
+// instruction resent or not; failed (code and message, as an idle outcome's, with its diagnostics:
+// src/turn-failure.ts); or closed (interrupted).
+export type TurnEnd = { kind: 'done' } | { kind: 'turn_limit'; continued: boolean } | { kind: 'stall'; resent: boolean } | ({ kind: 'failed'; code: string; message: string } & Diagnostics) | { kind: 'interrupted' };
 
 // A finished turn and what the SDK reported of it: its last result (also one an error or the close
 // followed), the model its init named, and its USD as the session's running total minus the total
 // before it (0 for a new session; null when either is unknown).
 export interface FinishedTurn extends StartedTurn { end: TurnEnd; result: SDKResultMessage | undefined; model: string | undefined; costUsd: number | null }
 
-// What turnFinished settled: the turn's result file and, for a usage limit, when it was seen and the
-// limit with its absolute reset; carried to the idle outcome of the last turn.
-export interface SettledTurn { ref?: ResultRef | undefined; limit?: { at: string; provider: 'claude' | 'codex'; resets_at: string } | undefined }
+// What turnFinished settled: the turn's result file, the time of its settlement (at, also without a
+// limit) and, for a usage limit or an expired login, the limit with its absolute reset (its at: when it
+// was seen); carried to the idle outcome of the last turn.
+export interface SettledTurn {
+  ref?: ResultRef | undefined;
+  at?: string | undefined;
+  limit?: { at: string; provider: 'claude' | 'codex'; resets_at: string; kind?: 'login' } | undefined;
+}
 
 export type IdleOutcome = (
   | {
@@ -249,7 +256,7 @@ export type IdleOutcome = (
       startedAt: string;
       result: SDKResultMessage;
     }
-  | { ok: false; code: string; message: string; startedAt: string }
+  | ({ ok: false; code: string; message: string; startedAt: string } & Diagnostics)
 ) & { settled?: SettledTurn | undefined };
 
 export interface SessionHooks {
@@ -279,28 +286,6 @@ interface TurnResult {
   text: string;
   denials: string[];
   result: SDKResultMessage;
-}
-
-class TurnError extends Error {
-  constructor(
-    readonly code: string,
-    message: string,
-  ) {
-    super(message);
-  }
-}
-
-// A turn the session ended because a Bash call of it hung.
-class StallError extends TurnError {
-  constructor(readonly stall: Stall) {
-    super('tool_stalled', stallStopMessage(stall));
-  }
-}
-
-// A failed turn's code and message, as its idle outcome gives them.
-function failureOf(error: unknown): { code: string; message: string } {
-  const message = (error instanceof Error ? error.message : String(error)).slice(0, 1000);
-  return { code: error instanceof TurnError ? error.code : /sandbox/i.test(message) ? SANDBOX_UNAVAILABLE : 'session_failed', message };
 }
 
 // The tool calls of an assistant message of the main thread (a subagent's are its own).
@@ -461,8 +446,8 @@ export class ImplementerSession {
           try {
             again = await this.#again(next, error);
           } catch (failure) {
-            const { code, message } = failureOf(failure);
-            await this.#settle(started, this.#closed ? { kind: 'interrupted' } : code === 'max_turns' ? { kind: 'turn_limit', continued: false } : code === 'tool_stalled' ? { kind: 'stall', resent: false } : { kind: 'failed', code, message });
+            const { code, ...failed } = failureOf(failure);
+            await this.#settle(started, this.#closed ? { kind: 'interrupted' } : code === 'max_turns' ? { kind: 'turn_limit', continued: false } : code === 'tool_stalled' ? { kind: 'stall', resent: false } : { kind: 'failed', code, ...failed });
             throw failure;
           }
           await this.#settle(started, again.stalls > next.stalls ? { kind: 'stall', resent: true } : { kind: 'turn_limit', continued: true });
@@ -792,8 +777,7 @@ export class ImplementerSession {
       throw new TurnError(SANDBOX_UNAVAILABLE, result.errors.join('; ') || 'The sandbox is not available.');
     }
     if (result.subtype !== 'success' || result.is_error) {
-      const detail = result.subtype === 'success' ? result.result : result.errors.join('; ');
-      throw new TurnError(result.subtype === 'error_max_turns' ? 'max_turns' : 'turn_failed', `The turn ended with ${result.subtype}: ${detail}`.trim());
+      throw resultFailure(result);
     }
     return { text: text || result.result, denials: result.permission_denials.map((denial) => denial.tool_name), result };
   }

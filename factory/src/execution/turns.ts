@@ -42,6 +42,7 @@ import { changeNote, type FixPack, fixSectionBlock, freshFixPrompt, implementCom
 import { exists, type FixOptions, type Live } from './shared.js';
 import { pinClassic, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { holdDecisionLock, refusePendingDecision, requestHold } from './workflow-decisions.js';
+import { keyedFix, sayEvidence } from './continuation-effects.js';
 import type { HeldLock } from '../pid-lock.js';
 import { recordSay } from '../user-actions.js';
 import { applyRecoveryFix, checkRecoveryFix, type LandingRecovery } from './auto-land-recovery.js';
@@ -477,8 +478,7 @@ export class TurnsPart {
       job = await this.#reopen(job, workspace);
     }
     const fix = job.iteration;
-    // A change made while the job was paused, before the factory's own Fix section; a fresh fix
-    // round gives none.
+    // A change made while the job was paused, before the factory's own Fix section; a fresh fix round gives none.
     const changed = job.task_sha256 === undefined || job.worktree === null || fresh ? undefined : await this.#peers.control.taskChange(workspace, job);
     // A saved Fix whose Task text was written before a stop is the factory's own change, not one made
     // while paused: only a change of the Task's base counts then.
@@ -486,7 +486,7 @@ export class TurnsPart {
     // The inputs the transition applies, staged before the Fix's file: the decision note whole, with
     // the workspace settings the decision used (the Guard's), so a resumed Fix records those.
     const stage: FixStage = staged ?? { ledger: ledger ?? null, action: fromTests ? 'tests' : 'fix', by: byUser ? 'you' : 'factory', counts: { ...counts, ...judged }, ...(note === undefined ? {} : { note }) };
-    const appended = await appendFix(workspace, this.#store.jobs, job, { fix, content, ...(title === undefined ? {} : { title }), stage, record: (sha256, saved) => this.#history.append(workspaceName, ticket, { kind: 'fix_added', by: saved.by, sha256, fix }) });
+    const appended = await appendFix(workspace, this.#store.jobs, job, { fix, ...(await keyedFix(this.#history, workspaceName, ticket, fix, content)), ...(title === undefined ? {} : { title }), stage });
     const applied = (await this.#store.jobs.readFixLedger(workspaceName, ticket, fix)) ?? stage;
     if (applied.ledger !== null) {
       await this.#store.jobs.writeLedger(workspaceName, ticket, applied.ledger);
@@ -792,7 +792,7 @@ export class TurnsPart {
       const withFix = fixBlock === undefined ? text : `${fixBlock}\n\n${text}`;
       // The user's own message (a planner note or last review comments they sent too); the held-back note goes in it on their behalf.
       // With the Fix before it, the user's text is recorded as said: the Stream shows it whole and nothing of the frame.
-      session.send(factoryPrompt(this.withChange(withFix, ticket, change), ticket, job.iteration + 1, this.imagesLine(job), job.base_commit, workspace.testCommand !== undefined), DENIED_TOOLS, undefined, 'user', fixBlock === undefined ? undefined : text);
+      session.send(factoryPrompt(this.withChange(withFix, ticket, change), ticket, job.iteration + 1, this.imagesLine(job), job.base_commit, workspace.testCommand !== undefined), DENIED_TOOLS, undefined, 'user', fixBlock === undefined ? undefined : text, sayEvidence(quick));
       if (!quick) await recordSay(this.#store.jobs, workspaceName, ticket, job.iteration, said, free);
       return { state: job.state, queued };
     });

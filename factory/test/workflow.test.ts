@@ -34,6 +34,7 @@ import { type Group, isGroup, type Step, type Template, workflowJsonSchema } fro
 import { prepareWorkflowSnapshot, workflowSnapshotBytes, workflowSnapshotDigest, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
 import { E2E_FIX_ROUNDS } from '../src/e2e-command.js';
 import { TEST_FIX_ROUNDS } from '../src/test-command.js';
+import { STOCK_EDGES } from '../src/execution/workflow-dispatch-adapters.js';
 
 // The tests run from dist/test: the package is two levels up, the built CLI in dist/src.
 const PACKAGE = fileURLToPath(new URL('../../', import.meta.url));
@@ -159,7 +160,12 @@ test('classic: the tree in order, every step\'s fields, the parallel joins fille
       { id: 'handover', executor: 'builtin', action: 'handover', when: when('handover_due'), optional: true },
     ],
   });
-  assert.deepEqual(workflow.facts, ['fix_due', 'claude_review_eligible', 'gate_eligible', 'review_enabled', 'simplify_due', 'tests_configured', 'e2e_configured', 'last_review_configured', 'handover_due', 'dashboard_screenshots_required']);
+  assert.deepEqual(workflow.facts, [
+    'fix_due', 'claude_review_eligible', 'gate_eligible', 'review_enabled', 'simplify_due', 'tests_configured', 'e2e_configured', 'last_review_configured', 'handover_due',
+    'dashboard_screenshots_required',
+    'command_accept', 'command_simplify', 'command_retry', 'command_say', 'gate_rounds', 'gate_budget', 'gate_failed', 'review_churn', 'review_disputed', 'iteration_limit',
+    'simplify_offered', 'tests_failed', 'e2e_failed', 'tests_unavailable', 'e2e_unavailable', 'escalated', 'owns_implement', 'owns_fix',
+  ]);
 });
 
 test('classic: the Workflow page draws the dashboard screenshots after the checks and before the MR text, a builtin step under its fact', async () => {
@@ -206,12 +212,54 @@ test('classic: executors, actions with their settings by source name, commands, 
   });
   assert.deepEqual(workflow.bindings.commands, { tests: { setting: 'test_command' }, e2e: { setting: 'e2e_command' } });
   assert.deepEqual({ iterations: workflow.limits.iterations, cost_usd: workflow.limits.cost_usd, codex_tokens: workflow.limits.codex_tokens }, { iterations: null, cost_usd: null, codex_tokens: null });
+  // The Task's table, row by row: id, from node, from status, the facts its when's all reads, to.
+  const table: [string, string, string, string, string][] = [
+    ['accept_gate_rounds', 'review_round', 'needs_human', 'command_accept+gate_rounds', 'mr_prep'],
+    ['accept_gate_budget', 'review_round', 'needs_human', 'command_accept+gate_budget', 'mr_prep'],
+    ['accept_gate_failed', 'review_round', 'needs_human', 'command_accept+gate_failed', 'mr_prep'],
+    ['accept_review_churn', 'review_round', 'needs_human', 'command_accept+review_churn', 'mr_prep'],
+    ['accept_review_disputed', 'review_round', 'needs_human', 'command_accept+review_disputed', 'mr_prep'],
+    ['accept_iteration_limit', 'review_round', 'findings', 'command_accept+iteration_limit', 'mr_prep'],
+    ['skip_simplify', 'simplify', 'needs_human', 'command_accept+simplify_offered', 'mr_prep'],
+    ['apply_simplify', 'simplify', 'needs_human', 'command_simplify+simplify_offered', 'fix'],
+    ['accept_tests_failed', 'mr_prep', 'fail', 'command_accept+tests_failed', 'mr_prep'],
+    ['accept_e2e_failed', 'mr_prep', 'fail', 'command_accept+e2e_failed', 'mr_prep'],
+    ['retry_tests_unavailable', 'mr_prep', 'needs_human', 'command_retry+tests_unavailable', 'mr_prep'],
+    ['retry_e2e_unavailable', 'mr_prep', 'needs_human', 'command_retry+e2e_unavailable', 'mr_prep'],
+    ['say_gate_rounds_implement', 'review_round', 'needs_human', 'command_say+gate_rounds+owns_implement', 'implement'],
+    ['say_gate_rounds_fix', 'review_round', 'needs_human', 'command_say+gate_rounds+owns_fix', 'fix'],
+    ['say_gate_budget_implement', 'review_round', 'needs_human', 'command_say+gate_budget+owns_implement', 'implement'],
+    ['say_gate_budget_fix', 'review_round', 'needs_human', 'command_say+gate_budget+owns_fix', 'fix'],
+    ['say_gate_failed_implement', 'review_round', 'needs_human', 'command_say+gate_failed+owns_implement', 'implement'],
+    ['say_gate_failed_fix', 'review_round', 'needs_human', 'command_say+gate_failed+owns_fix', 'fix'],
+    ['say_review_churn_implement', 'review_round', 'needs_human', 'command_say+review_churn+owns_implement', 'implement'],
+    ['say_review_churn_fix', 'review_round', 'needs_human', 'command_say+review_churn+owns_fix', 'fix'],
+    ['say_review_disputed_implement', 'review_round', 'needs_human', 'command_say+review_disputed+owns_implement', 'implement'],
+    ['say_review_disputed_fix', 'review_round', 'needs_human', 'command_say+review_disputed+owns_fix', 'fix'],
+    ['say_iteration_limit_implement', 'review_round', 'findings', 'command_say+iteration_limit+owns_implement', 'implement'],
+    ['say_iteration_limit_fix', 'review_round', 'findings', 'command_say+iteration_limit+owns_fix', 'fix'],
+    ['say_simplify_implement', 'simplify', 'needs_human', 'command_say+simplify_offered+owns_implement', 'implement'],
+    ['say_simplify_fix', 'simplify', 'needs_human', 'command_say+simplify_offered+owns_fix', 'fix'],
+    ['say_escalated_implement', 'implement', 'needs_human', 'command_say+escalated', 'implement'],
+    ['say_escalated_fix', 'fix', 'needs_human', 'command_say+escalated', 'fix'],
+    ['say_tests_failed_implement', 'mr_prep', 'fail', 'command_say+tests_failed+owns_implement', 'implement'],
+    ['say_tests_failed_fix', 'mr_prep', 'fail', 'command_say+tests_failed+owns_fix', 'fix'],
+    ['say_e2e_failed_implement', 'mr_prep', 'fail', 'command_say+e2e_failed+owns_implement', 'implement'],
+    ['say_e2e_failed_fix', 'mr_prep', 'fail', 'command_say+e2e_failed+owns_fix', 'fix'],
+    ['say_tests_unavailable_implement', 'mr_prep', 'needs_human', 'command_say+tests_unavailable+owns_implement', 'implement'],
+    ['say_tests_unavailable_fix', 'mr_prep', 'needs_human', 'command_say+tests_unavailable+owns_fix', 'fix'],
+    ['say_e2e_unavailable_implement', 'mr_prep', 'needs_human', 'command_say+e2e_unavailable+owns_implement', 'implement'],
+    ['say_e2e_unavailable_fix', 'mr_prep', 'needs_human', 'command_say+e2e_unavailable+owns_fix', 'fix'],
+  ];
   assert.deepEqual(workflow.transitions, [
     { id: 'review_fix', from: { node: 'review_round', status: 'findings' }, to: 'fix', cap: { setting: 'SF_MAX_ITERATIONS' } },
     { id: 'simplify_failed', from: { node: 'simplify', status: 'fail' }, to: 'delivery' },
     { id: 'tests_fix', from: { node: 'tests', status: 'fail' }, to: 'fix', cap: TEST_FIX_ROUNDS },
     { id: 'e2e_fix', from: { node: 'e2e', status: 'fail' }, to: 'fix', cap: E2E_FIX_ROUNDS },
+    ...table.map(([id, node, status, when, to]) => ({ id, from: { node, status }, to, when: { all: when.split('+').map((fact) => ({ fact, equals: true })) }, cap: null })),
   ]);
+  // The code's table of stock edges is the file's.
+  assert.deepEqual((workflow.transitions ?? []).slice(4), STOCK_EDGES);
   assert.deepEqual([TEST_FIX_ROUNDS, E2E_FIX_ROUNDS], [2, 2]);
 });
 
@@ -1040,7 +1088,9 @@ test('the Workflow page\'s steps (SF-416): what an overlay may set by the execut
   assert.deepEqual([step('implement').model, step('simplify').enabled], ['claude-opus-5-5', false]);
   assert.deepEqual(step('implement').action_settings, [{ field: 'model', setting: 'SF_MODEL' }, { field: 'max_turns', setting: 'SF_MAX_TURNS' }, { field: 'turn_limit_continues', setting: 'SF_TURN_LIMIT_CONTINUES' }]);
   // Each cap resolved: review_fix's SF_MAX_ITERATIONS from the Config, the numbers as they are.
-  assert.deepEqual(view.transitions.map((edge) => [edge.id, edge.resolved_cap]), [['review_fix', 3], ['simplify_failed', null], ['tests_fix', 2], ['e2e_fix', 2]]);
+  assert.deepEqual(view.transitions.slice(0, 4).map((edge) => [edge.id, edge.resolved_cap]), [['review_fix', 3], ['simplify_failed', null], ['tests_fix', 2], ['e2e_fix', 2]]);
+  // The 36 stock command edges after them, uncapped (cap: null).
+  assert.deepEqual(view.transitions.slice(4).map((edge) => [edge.cap, edge.resolved_cap]), Array.from({ length: 36 }, () => [null, null]));
   assert.equal(projectWorkflowView('demo', await loadWorkflow('demo', await settings(overlay)), ENTRY, { ...VIEW_CONFIG, maxIterations: 8 }).transitions[0]!.resolved_cap, 8);
   // A workflow loaded without its template layer: every step counts as the template's.
   const flat = projectWorkflowView('demo', { workflow: (await loadWorkflow('demo', await settings())).workflow, template: 'classic.yaml', layers: () => [] }, ENTRY, VIEW_CONFIG);
@@ -1645,7 +1695,8 @@ test('the snapshot\'s payload: the classic excerpts, e2e and tests slots, comman
   assert.equal(plain.template_id, 'classic');
   assert.deepEqual(plain.command_fingerprints, { tests: sha('npm test') });
   assert.equal(JSON.stringify(plain.workflow).includes('"id":"e2e"'), false);
-  assert.deepEqual(plain.workflow.transitions!.map((transition) => transition.id), ['review_fix', 'simplify_failed', 'tests_fix']);
+  // Without an e2e step its Fix edge goes; the command edges (from mr_prep, never from e2e) all stay.
+  assert.deepEqual(plain.workflow.transitions!.map((transition) => transition.id), ['review_fix', 'simplify_failed', 'tests_fix', ...STOCK_EDGES.map((edge) => edge.id)]);
   // No test command: the tests slot stays, required, its fingerprint null.
   const { name, readCheckout, workCheckout } = WORKSPACE;
   const untested = (await prepare({ workspace: { name, readCheckout, workCheckout } })).payload;

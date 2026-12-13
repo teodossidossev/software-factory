@@ -164,14 +164,15 @@ const REVIEWER_CLASSIC: Readonly<Record<ReviewerStep, string>> = { claude_review
 export const reviewerResultPath = (step: ReviewerStep, iteration: number, id: string): string =>
   iterationPath(iteration, basename(resultPath(REVIEWER_CLASSIC[step], id)));
 
-// Records a reviewer's attempt of the iteration as recordResult does, at the job's site, beside the
-// step's classic file. Returns the id that won and its path; undefined after a failure, logged as
-// resultGapLine. Never throws.
-export async function recordPublishedResult(jobs: JobStore, job: Job, step: ReviewerStep, iteration: number, startedAt: string, make: (scrub: Scrub, attempt: string) => ReviewResult, log: (line: string) => void = (line) => console.error(line)): Promise<ResultAttemptRef | undefined> {
+// Records a reviewer's or the simplification pass's attempt of the iteration as recordResult does, at
+// the job's site, beside the step's classic file. Returns the id that won and its canonical path;
+// undefined after a failure, logged as resultGapLine. Never throws.
+export async function recordPublishedResult(jobs: JobStore, job: Job, step: ReviewerStep | 'simplify', iteration: number, startedAt: string, make: (scrub: Scrub, attempt: string) => ReviewResult, log: (line: string) => void = (line) => console.error(line)): Promise<ResultAttemptRef | undefined> {
   const site: ResultSite = { workspace: job.workspace, ticket: job.ticket, stateDir: dirname(jobs.root), cwd: job.worktree ?? '' };
-  const classic = join(jobs.iterationDir(job.workspace, job.ticket, iteration), REVIEWER_CLASSIC[step]);
+  const classic = join(jobs.iterationDir(job.workspace, job.ticket, iteration), step === 'simplify' ? 'simplify.json' : REVIEWER_CLASSIC[step]);
   const id = await recordAttempt(site, step, classic, startedAt, make, log);
-  return id === undefined ? undefined : { id, path: reviewerResultPath(step, iteration, id) };
+  const path = id === undefined ? undefined : canonicalResultPath(step, iteration, id);
+  return id === undefined || path === undefined ? undefined : { id, path };
 }
 
 // The directory of the job's iteration once every directory from the job's through it is one of its

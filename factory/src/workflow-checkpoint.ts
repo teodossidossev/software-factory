@@ -33,18 +33,16 @@ import type { Job } from './jobs.js';
 import { liveOwner } from './pid-lock.js';
 import { Redactor } from './redact.js';
 import { canonicalResultPath } from './review-result-store.js';
-import { attemptId, type ResultFinding, safeLine, safePath, safeText, type Scrub } from './review-results.js';
+import { type ResultFinding, safeLine, safePath, safeText, type Scrub } from './review-results.js';
 import { lockPath } from './runner.js';
 import { factoryTokens } from './secrets.js';
 import type { CommandSource } from './test-command.js';
 import type { ProviderLimit, WorkflowContext, WorkflowDecision, WorkflowPosition, WorkflowResult } from './workflow-evaluator.js';
-import { place } from './workflow-graph.js';
 import { consumeResolution, type ResolutionInput, resolveRequest, stageRequest, type WorkflowDecisionRequestV1, type WorkflowDecisionResolutionV1 } from './workflow-decision-records.js';
 import type { ParallelPlan } from './workflow-parallel.js';
-import { isGroup } from './workflow-schema.js';
 import {
-  type AcceptRecord, acceptTargets, activeAttempts, type AttemptRecord, type BoundResultRef, CHECKPOINT_FILE, type EffectIntent, effectKey, type EffectProof, type EffectReceipt, type EffectRecord, effectSettled,
-  type JoinRecord, parseCheckpoint, parseDecision, PROVIDERS, receiptMatches, safeArtifactPath, type SessionReference, type Superseded, type Usage, type UsageKey, type WorkflowCheckpointV1,
+  type AcceptRecord, acceptTargets, activeAttempts, type AttemptRecord, type BoundResultRef, CHECKPOINT_FILE, type ContinuationRecord, type EffectIntent, effectKey, type EffectProof, type EffectReceipt, type EffectRecord, effectSettled,
+  freshAttempt, type JoinRecord, joinFits, nodeIds, parseCheckpoint, parseDecision, planFits, PROVIDERS, receiptMatches, safeArtifactPath, type SessionReference, type Superseded, type Usage, type UsageKey, withdrawContinuation, type WorkflowCheckpointV1,
 } from './workflow-checkpoint-schema.js';
 import { canonical, parseStateJson, readStateBytes, readVerifiedSnapshot, stateError, type VerifiedSnapshot } from './workflow-snapshot.js';
 
@@ -275,28 +273,98 @@ export class WorkflowCheckpointStore {
   stageDecision(id: string, decision: WorkflowDecision, accept?: AcceptRecord): Promise<WorkflowCheckpointV1> {
     return this.#change((checkpoint, snapshot) => {
       const next = existing(checkpoint);
-      if (next.decisions.applied.includes(id)) {
-        return undefined;
-      }
-      const kept = parseDecision({ ...decision, findings: decision.findings.map((finding) => scrubFinding(finding, this.#scrub)) });
-      if (id === '' || kept.kind === 'wait') {
-        throw malformed();
-      }
-      if (next.decisions.pending?.id === id && canonical(next.decisions.pending.decision) === canonical(kept)) {
-        return undefined;
-      }
-      if (next.decisions.pending !== null || !samePosition(kept.source, positionOf(next))) {
+      return this.#stage(next, snapshot!, id, decision, accept) ? next : undefined;
+    });
+  }
+
+  // stageDecision's change on next: false when inert (applied, or the same staged).
+  #stage(next: WorkflowCheckpointV1, snapshot: VerifiedSnapshot, id: string, decision: WorkflowDecision, accept?: AcceptRecord): boolean {
+    if (next.decisions.applied.includes(id)) {
+      return false;
+    }
+    const kept = parseDecision({ ...decision, findings: decision.findings.map((finding) => scrubFinding(finding, this.#scrub)) });
+    if (id === '' || kept.kind === 'wait') {
+      throw malformed();
+    }
+    if (next.decisions.pending?.id === id && canonical(next.decisions.pending.decision) === canonical(kept)) {
+      return false;
+    }
+    if (next.decisions.pending !== null || !samePosition(kept.source, positionOf(next))) {
+      throw conflict();
+    }
+    const target = kept.kind === 'needs_human' ? kept.at : kept.to;
+    if (target !== null && !nodeIds(snapshot).has(target)) {
+      throw mismatch();
+    }
+    if (accept !== undefined) {
+      applyAccept(next, accept);
+    }
+    next.decisions.pending = { id, decision: kept };
+    return true;
+  }
+
+  // A continuation staged under its key, continued_at null, with a workflow route's decision staged
+  // in the same replacement (stageDecision's rules, an Accept's record with it): the same record again
+  // is inert, another under the key checkpoint_conflict. Its original stop's message is redacted.
+  stageContinuation(key: string, record: ContinuationRecord, accept?: AcceptRecord): Promise<WorkflowCheckpointV1> {
+    return this.#change((checkpoint, snapshot) => {
+      const next = existing(checkpoint);
+      const kept: ContinuationRecord = { ...record, original_stop: { code: record.original_stop.code, message: safeText(record.original_stop.message, this.#scrub) }, continued_at: null };
+      const found = next.continuations?.[key];
+      // The same record again (whatever became of its decision since) is inert.
+      const plain = (each: ContinuationRecord): string => canonical({ ...each, continued_at: null, ...(each.route === 'workflow' ? { decision: null, destination_attempt: null } : {}) });
+      if (found !== undefined && plain(found) !== plain(kept)) {
         throw conflict();
       }
-      const target = kept.kind === 'needs_human' ? kept.at : kept.to;
-      if (target !== null && !nodeIds(snapshot!).has(target)) {
-        throw mismatch();
+      if (found !== undefined) {
+        return undefined;
       }
-      if (accept !== undefined) {
-        applyAccept(next, accept);
+      if (kept.route === 'workflow') {
+        this.#stage(next, snapshot!, key, kept.decision, accept);
+        kept.decision = next.decisions.pending?.id === key ? next.decisions.pending.decision : kept.decision;
       }
-      next.decisions.pending = { id, decision: kept };
+      next.continuations = { ...next.continuations, [key]: kept };
       return next;
+    });
+  }
+
+  // A workflow continuation's destination attempt, once its applied decision's step was begun at the
+  // cursor: inert when set to it already; checkpoint_conflict for another, or a cursor elsewhere.
+  setContinuationDestination(key: string, attempt: string): Promise<WorkflowCheckpointV1> {
+    return this.#change((checkpoint) => {
+      const next = existing(checkpoint);
+      const record = next.continuations?.[key];
+      if (record?.route !== 'workflow' || !next.decisions.applied.includes(key) || next.position.attempt !== attempt || ![null, attempt].includes(record.destination_attempt)) {
+        throw conflict();
+      }
+      return record.destination_attempt === attempt ? undefined : (record.destination_attempt = attempt, next);
+    });
+  }
+
+  // A continuation carried out at the time: continued_at set once (inert again).
+  markContinuation(key: string, at: string): Promise<WorkflowCheckpointV1> {
+    return this.#change((checkpoint) => {
+      const next = existing(checkpoint);
+      const record = next.continuations?.[key];
+      if (record === undefined) {
+        throw conflict();
+      }
+      return record.continued_at !== null ? undefined : (record.continued_at = at, next);
+    });
+  }
+
+  // A continuation whose classic handler refused before any change, removed with its staged decision
+  // and Accept (drop); or one whose handler failed after its decision applied, the job still at its
+  // stop, withdrawn with the cursor back at its source (abandon); in one replacement each
+  // (withdrawContinuation's rules). Inert when gone; checkpoint_conflict otherwise.
+  dropContinuation(key: string, abandon = false): Promise<WorkflowCheckpointV1> {
+    return this.#change((checkpoint) => {
+      const next = existing(checkpoint);
+      const outcome = withdrawContinuation(next, key, abandon);
+      if (outcome === 'conflict') {
+        throw conflict();
+      }
+      return outcome === 'inert' ? undefined : next;
     });
   }
 
@@ -340,7 +408,8 @@ export class WorkflowCheckpointStore {
         throw mismatch();
       }
       next.decision_requests = { ...next.decision_requests };
-      return stageRequest(next.decision_requests, request) ? next : undefined;
+      const kept = request.stop_message === undefined ? request : { ...request, stop_message: safeText(request.stop_message, this.#scrub) };
+      return stageRequest(next.decision_requests, kept) ? next : undefined;
     });
   }
 
@@ -370,15 +439,19 @@ export class WorkflowCheckpointStore {
     }
   }
 
-  // A request's head resolution consumed and, in the same replacement, its continuation staged
-  // under decision:<resolution ID> (stageDecision's rules: from the current position, nothing else
-  // staged). Consuming the same resolution again is inert; any other is checkpoint_conflict.
-  consumeDecisionResolution(requestIdValue: string, resolution: string, continuation?: WorkflowDecision): Promise<WorkflowCheckpointV1> {
+  // A request's head resolution consumed and, in the same replacement, its decision staged and its
+  // continuation record kept under decision:<resolution ID> (stageDecision's rules: from the current
+  // position, nothing else staged). The same resolution again is inert; any other checkpoint_conflict.
+  consumeDecisionResolution(requestIdValue: string, resolution: string, continuation?: WorkflowDecision, record?: ContinuationRecord): Promise<WorkflowCheckpointV1> {
     return this.#change((checkpoint, snapshot) => {
       const next = existing(checkpoint);
       next.decision_requests = { ...next.decision_requests };
       if (!consumeResolution(next.decision_requests, requestIdValue, resolution)) {
         return undefined;
+      }
+      if (record !== undefined) {
+        const message = safeText(record.original_stop.message, this.#scrub);
+        next.continuations = { ...next.continuations, [`decision:${resolution}`]: { ...record, original_stop: { code: record.original_stop.code, message }, continued_at: null } };
       }
       if (continuation !== undefined) {
         const kept = parseDecision({ ...continuation, findings: continuation.findings.map((finding) => scrubFinding(finding, this.#scrub)) });
@@ -390,6 +463,10 @@ export class WorkflowCheckpointStore {
           throw mismatch();
         }
         next.decisions.pending = { id: `decision:${resolution}`, decision: kept };
+        const staged = next.continuations?.[`decision:${resolution}`];
+        if (staged?.route === 'workflow') {
+          staged.decision = kept;
+        }
       }
       return next;
     });
@@ -661,11 +738,6 @@ export class WorkflowCheckpointStore {
   }
 }
 
-// Every node ID of the snapshot's workflow.
-function nodeIds(snapshot: VerifiedSnapshot): Set<string> {
-  return new Set(place(snapshot.payload.workflow.flow).map((placed) => placed.node.id));
-}
-
 // The Accept set on the cursor's completed attempt (recordAccept's rules): true when set, false when
 // the same one is there already; checkpoint_conflict for another target or another Accept.
 function applyAccept(checkpoint: WorkflowCheckpointV1, accept: AcceptRecord): boolean {
@@ -684,15 +756,6 @@ function applyAccept(checkpoint: WorkflowCheckpointV1, accept: AcceptRecord): bo
   return true;
 }
 
-// A fresh attempt id of the start, one the checkpoint has not allocated.
-function freshAttempt(checkpoint: WorkflowCheckpointV1, startedAt: string): string {
-  let id = attemptId(startedAt);
-  while (Object.hasOwn(checkpoint.attempts, id)) {
-    id = attemptId(startedAt);
-  }
-  return id;
-}
-
 // The join of a group attempt that may run (activeAttempts); checkpoint_conflict otherwise.
 function activeJoin(checkpoint: WorkflowCheckpointV1, groupAttempt: string): JoinRecord {
   const join = checkpoint.joins !== undefined && Object.hasOwn(checkpoint.joins, groupAttempt) ? checkpoint.joins[groupAttempt] : undefined;
@@ -700,40 +763,6 @@ function activeJoin(checkpoint: WorkflowCheckpointV1, groupAttempt: string): Joi
     throw conflict();
   }
   return join;
-}
-
-// Whether a join is its group's in the snapshot: a parallel group whose direct children the plan
-// names, each once, in declaration order, and each completion's descendant results of proper
-// descendants of its child.
-function joinFits(snapshot: VerifiedSnapshot, join: Pick<JoinRecord, 'plan' | 'completions'>): boolean {
-  const placed = place(snapshot.payload.workflow.flow);
-  const byId = new Map(placed.map((each) => [each.node.id, each]));
-  const inSubtree = (id: string, ancestor: string): boolean => {
-    const node = byId.get(id);
-    const root = byId.get(ancestor);
-    return node !== undefined && root !== undefined && node !== root && node.entry >= root.entry && node.exit <= root.exit;
-  };
-  return planFits(snapshot, join.plan)
-    && join.completions.every((completion) => completion.descendantResults.every((descendant) => inSubtree(descendant.stepId, completion.result.stepId)));
-}
-
-// Whether a plan is its group's in the snapshot: a parallel group whose direct children the plan
-// names, each once, in declaration order.
-function planFits(snapshot: VerifiedSnapshot, plan: ParallelPlan): boolean {
-  const node = place(snapshot.payload.workflow.flow).find((placed) => placed.node.id === plan.groupId)?.node;
-  if (node === undefined || !isGroup(node) || node.kind !== 'parallel') {
-    return false;
-  }
-  const order = node.children.map((child) => child.id);
-  let previous = -1;
-  for (const childId of plan.childIds) {
-    const index = order.indexOf(childId);
-    if (index <= previous) {
-      return false;
-    }
-    previous = index;
-  }
-  return true;
 }
 
 // The checkpoint a change other than initialize needs; checkpoint_conflict without one.

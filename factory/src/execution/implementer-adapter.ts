@@ -161,7 +161,7 @@ class ImplementerAdapter {
       {
         turnStarted: (turn) => this.#turnStarted(turn),
         turnFinished: (turn) => this.#turnFinished(turn),
-        prompt: (prompt, continued, images, by, said) => this.#prompt(prompt, continued, images, by, said),
+        prompt: (prompt, continued, images, by, said, say) => this.#prompt(prompt, continued, images, by, said, say),
         turnLimit: (turn) => this.#turnLimit(turn),
         // The session ended a stream stuck after its result; the turn goes on with that result.
         streamStuck: (waitedS) => jobs.appendEvent(name, ticket, { ts: now(), iteration: this.#iteration, type: 'turn_stream_stuck', waited_s: waitedS }),
@@ -227,7 +227,8 @@ class ImplementerAdapter {
     return { ref, at, limit };
   }
 
-  async #prompt(prompt: string, continued: number, images: ImageRef[] | undefined, by: PromptSender, said: string | undefined): Promise<void> {
+  // say: a held Say's delivery evidence (runner.ts's sayMarker), kept on the prompt's record.
+  async #prompt(prompt: string, continued: number, images: ImageRef[] | undefined, by: PromptSender, said: string | undefined, say?: string): Promise<void> {
     const { jobs } = this.#ports.store;
     const current = await jobs.read(this.#name, this.#ticket);
     this.#iteration = (current?.iteration ?? 0) + 1;
@@ -238,7 +239,7 @@ class ImplementerAdapter {
     })));
     // mr_conflict: MR preparation's conflict turn, which counts toward the iteration's time (src/iteration-time.ts).
     const conflict = current?.state === 'preparing_mr' && current.mr_conflict_turn;
-    await jobs.appendEvent(this.#name, this.#ticket, { ts: now(), iteration: this.#iteration, prompt, by, ...(said !== undefined ? { said } : {}), ...(sent !== undefined ? { images: sent } : {}), ...(conflict ? { mr_conflict: true as const } : {}) });
+    await jobs.appendEvent(this.#name, this.#ticket, { ts: now(), iteration: this.#iteration, prompt, by, ...(said !== undefined ? { said } : {}), ...(say !== undefined ? { say } : {}), ...(sent !== undefined ? { images: sent } : {}), ...(conflict ? { mr_conflict: true as const } : {}) });
     this.#start = await this.#worktreeState(current);
     // A prompt sent starts a new chain: the continuations of the last one no longer show.
     if (continued === 0 && current?.turn_limit !== undefined) {

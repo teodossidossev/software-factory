@@ -38,6 +38,8 @@ import type { FixOptions, RunningReview } from './shared.js';
 export interface TestsContext {
   attempts: number;
   passed: (job: Job, workspace: Workspace) => void | Promise<void>;
+  // The test run takes over no earlier pass on its tree (a workflow Retry: only its own run earns credit).
+  fresh?: boolean;
 }
 
 // What TestStep uses: MrPart's ports, and the Tests Fix (TurnsPart's fix, reached late).
@@ -205,9 +207,9 @@ export class TestStep {
         if (place.merge !== undefined && tree !== undefined) {
           shadow.proof = { tree };
         }
-        // Only a run whose own tree is known looks for an earlier pass to take over.
+        // Only a run whose own tree is known looks for an earlier pass to take over, never a fresh one.
         const selected: { hit?: { iteration: number; record: TestsRecord } } = {};
-        const reused = tree === undefined || signal.aborted ? undefined : await reusableRun((n) => this.#store.jobs.readTests(job.workspace, job.ticket, n), job.iteration, tree, command, (iteration, record) => (selected.hit = { iteration, record }));
+        const reused = tree === undefined || signal.aborted || context.fresh === true ? undefined : await reusableRun((n) => this.#store.jobs.readTests(job.workspace, job.ticket, n), job.iteration, tree, command, (iteration, record) => (selected.hit = { iteration, record }));
         if (signal.aborted) {
           result = { aborted: true };
         } else if (reused !== undefined) {

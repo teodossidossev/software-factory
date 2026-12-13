@@ -1,37 +1,43 @@
 // A workflow job's decision requests at its stops and their continuations (ADR 0006, decision modes;
 // the records: src/workflow-decision-records.ts, the policy: src/workflow-decision-policy.ts).
 //
-// The request: before a workflow stop publishes needs_human, decisionRequestFor classifies it. Only
-// the caps the evaluator counted (edge_cap, iteration_cap, cost_cap: the frozen limit with the
-// counter or the usage that reached it) are staged, when the frozen workflow binds cap_reached with
-// a stop action, offering Stop alone. Every other stop is deferred: the native review_churn,
-// iteration_limit, gate_rounds and gate_budget, the simplification's Skip/Simplify, the escalated
-// and review_disputed disputes and the tests_unavailable/e2e_unavailable Retry keep their native
-// stop, as do a classic run (a rollback, a pin), an unbound category and an unproved stop (a bound
-// result of the cursor's attempt that does not read back). A staged request is in the checkpoint and
+// The request: before a workflow stop publishes needs_human, decisionRequestFor classifies it, and a
+// stop whose category the frozen workflow binds is staged: the caps the evaluator counted
+// (edge_cap, iteration_cap, cost_cap: the frozen limit with the counter or the usage that reached
+// it), offering Stop alone; and the native stops (classifyNative: the review caps, the
+// simplification's offer, the escalated and review_disputed disputes, a check that could not run, the
+// Implementer's execution_error), each bound to its own proof. The prelaunch gate_budget hold, a classic
+// run (a rollback, a pin), an unbound category and an unproved stop (a bound result of the cursor's
+// attempt that does not read back, or none that is the cause's own) keep their native stop. A staged request is in the checkpoint and
 // its decision_requested event appended, both before the job's state changes (a cut in between
 // leaves the request, which the pickup publishes: restoreDecisionHold), and the stop published as
 // decision_requested, the stop row that offers only Abort and points to sf decision list. The mode
 // (human, propose, arbiter) is frozen with the request; every mode holds for the user.
 //
-// The proof the deferred categories will need (evidenceFor), tested on fixtures: every bound result
-// of the cursor's attempt, its joined children and their descendants verified by SHA-256, one of
-// them the cause's own (proofSpec). An Accept would waive what the classic Accept leaves unapplied
-// (acceptWaivedIds).
+// The proof (evidenceFor): every bound result of the cursor's attempt, its joined children and their
+// descendants verified by SHA-256, one of them the cause's own (proofSpec). An Accept waives exactly
+// what the classic Accept leaves unapplied (acceptWaivedIds).
 //
 // The resolution, in the job's runner (resolveDecision): only the trusted user (sf serve sets the
 // actor; Execution.resolveDecision takes the local CLI's authority alone). An action the request
-// does not offer, or a deferred one (accept, skip, simplify, retry), is refused before anything is
-// written (decision_action_unknown), as is a payload that does not fit (decision_payload_invalid).
+// does not offer, or a classic-route one (accept, skip, simplify, retry) whose native handler does
+// not admit the saved stop (CLASSIC_ROUTES), is refused before anything is written
+// (decision_action_unknown), as is a payload that does not fit (decision_payload_invalid).
 // The request must still hold for this run and snapshot (binding, action, evidence) and the
-// continuation's own checks pass; the answer is recorded, then consumed under its ID: stop aborts
-// the job (Core.transition, the worktree kept); settle_findings settles every listed entry in one
+// continuation's own checks pass; the answer is recorded, then consumed under its ID, with its
+// continuation kept as decision:<resolution ID> in the same write: stop aborts the job (Core's
+// transition, the worktree kept; the stop route); a classic-route action puts the job back at its
+// saved stop and hands its native command to the dispatch, pinned (the classic route); settle_findings settles every listed entry in one
 // ledger write (with the resolution's ID and time, so a replay finds it applied) and goes on as the
 // user's settle would; rerun_review goes on with the ledger kept. A declared settle's or rerun's
 // decision is staged with the consumption as decision:<resolution ID>, applied and published once.
 // Until its continuation ran the request stays listed and only the consumed action with its payload
 // carries it out; any other answer after the consumption is history only, its own ID returned.
 // Records of an archived (pinned) run are not listed, answered nor replayed.
+//
+// A stock command edge's continuation (classic.yaml's command edges) is
+// src/execution/workflow-dispatch-adapters.ts's (applyContinuation, settleContinuation,
+// openContinuation, pickUpContinuations).
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -43,7 +49,7 @@ import { type HeldLock, tryLock, withLock } from '../pid-lock.js';
 import { checkNoPendingDecision, withoutDropped } from '../stops.js';
 import { readBoundResult } from '../review-result-store.js';
 import { recordSettle } from '../user-actions.js';
-import { CHECKPOINT_FILE, type WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
+import { CHECKPOINT_FILE, type ContinuationAction, type ContinuationRecord, type WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { positionOf } from '../workflow-checkpoint.js';
 import { checkPayload, type DecisionCategory, type DecisionPayload, decisionBinding, type Offer, offersFor, type SettleItem } from '../workflow-decision-policy.js';
 import {
@@ -53,7 +59,9 @@ import {
 import { evaluateCommand, type StopReason, type WorkflowDecision } from '../workflow-evaluator.js';
 import { canonicalSha256 } from '../workflow-snapshot.js';
 import type { EffectiveWorkflow } from '../workflow.js';
+import { readOwnEvidence } from '../decision-settings.js';
 import { type ClassicPair, jobEngine, runEngine, stopAction } from './workflow-dispatch.js';
+import { latestRound, postReviewBudget, unreconciled } from './workflow-dispatch-adapters.js';
 import { checkpointStore, contextOf, pinClassic, RECOVERY_INVALID, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 
 export const DECISION_REQUESTED = 'decision_requested';
@@ -61,9 +69,19 @@ export const DECISION_REQUESTED = 'decision_requested';
 // The message of a decision_requested stop.
 export const decisionMessage = (job: Pick<Job, 'workspace' | 'ticket'>): string => `Waiting for a decision: sf decision list ${job.workspace} ${job.ticket}`;
 
-// The action handlers whose continuation is deferred (fresh Retry, the Accept, Skip and Simplify
-// hand-offs): an answer with one is refused before anything is written.
-export const DEFERRED_HANDLERS: readonly string[] = ['accept', 'skip', 'simplify', 'retry'];
+// The action handlers that go on as a native command (the classic route: the Accept, Skip, Simplify
+// and Retry hand-offs). An answer with one is taken only when the native handler admits the stop the
+// request saved (CLASSIC_ROUTES); otherwise it is refused before anything is written.
+export const CLASSIC_ROUTE_HANDLERS: readonly string[] = ['accept', 'skip', 'simplify', 'retry'];
+// Each classic route's native command and the stops it admits.
+export const CLASSIC_ROUTES: Readonly<Record<string, { kind: 'accept' | 'simplify' | 'retry'; stops: readonly string[] }>> = {
+  accept: { kind: 'accept', stops: ['gate_rounds', 'gate_budget', 'gate_failed', 'review_churn', 'review_disputed', 'iteration_limit', 'tests_failed', 'e2e_failed'] },
+  skip: { kind: 'accept', stops: ['simplify_offered'] },
+  simplify: { kind: 'simplify', stops: ['simplify_offered'] },
+  retry: { kind: 'retry', stops: ['tests_unavailable', 'e2e_unavailable'] },
+};
+// Whether a request's offer goes the classic route: its handler's native command admits the saved stop.
+const classicAdmits = (request: WorkflowDecisionRequestV1, handler: string): boolean => Object.hasOwn(CLASSIC_ROUTES, handler) && CLASSIC_ROUTES[handler]!.stops.includes(request.stop_code);
 // The stop reasons the evaluator counts, the only ones staged.
 const COUNTED_CAPS: readonly string[] = ['edge_cap', 'iteration_cap', 'cost_cap'];
 
@@ -90,7 +108,7 @@ export function checkDecisionAuthority(authority: unknown): void {
 }
 
 // The cap request of an evaluator-counted stop: the frozen limit and the counter or usage that
-// reached it, with Stop the only handler it allows; undefined for any other stop (deferred) and for a
+// reached it, with Stop the only handler it allows; undefined for any other stop (classifyNative's) and for a
 // cost cap without a frozen limit.
 function classify(checkpoint: WorkflowCheckpointV1, workflow: EffectiveWorkflow, reason: StopReason): { category: DecisionCategory; allowed: string[]; cause: DecisionCause } | undefined {
   if (reason.code === 'edge_cap' || reason.code === 'iteration_cap') {
@@ -105,6 +123,83 @@ function classify(checkpoint: WorkflowCheckpointV1, workflow: EffectiveWorkflow,
   return undefined;
 }
 
+// The native stops a bound category may stage as a request (classifyNative).
+// The Implementer's failed turns (session_failed, turn_failed) are classified by their result
+// (execution_error) alone.
+const NATIVE_CODES = ['iteration_limit', 'gate_rounds', 'gate_budget', 'review_churn', 'simplify_offered', 'escalated', 'review_disputed', 'tests_unavailable', 'e2e_unavailable', 'execution_error', 'session_failed', 'turn_failed'] as const;
+
+// The request of a native stop, by its classic code, bound to what proves it:
+// - the review caps (cap_reached, Stop or Accept): iteration_limit against the frozen
+//   stalled_review_rounds and the job's stalled Fix rounds, gate_rounds against stalled_gate_rounds
+//   and the job's stalled gate rounds; review_churn is a cap alone (never a dispute), against
+//   stalled_review_rounds; gate_budget after a review only: the round that stopped on it (its
+//   capture), the snapshot's frozen gate_token_budget its gate tokens reached, and the fresh
+//   reviewer result it cites, verified (postReviewBudget; a prelaunch hold cites none: native). Each with the
+//   exact findings the classic Accept waives (acceptWaivedIds).
+// - the simplification's offer (Skip or Simplify): the published result its saved suggestions bind
+//   (SimplifyRecord.result_attempt), their count and SHA-256.
+// - escalated and review_disputed (reviewer_dispute: Settle or Rerun): the ledger's escalated, or
+//   contested, entries, exactly; none left proves nothing (native).
+// - a configured check that could not run (infrastructure_error: Retry or Stop) and the Implementer's
+//   execution_error (Stop alone, filtered before any offer is made).
+// Undefined for anything else, and where the record it needs is missing (the native stop then).
+type Classified = { category: DecisionCategory; allowed: string[]; cause: DecisionCause; requiredIds?: string[]; extra?: DecisionEvidence[] };
+
+async function classifyNative(ports: WorkflowPorts, job: Job, workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1, code: string): Promise<Classified | undefined> {
+  const { jobs } = ports.store;
+  const limits = workflow.limits;
+  if (code === 'iteration_limit' || code === 'review_churn' || code === 'gate_rounds') {
+    // The frozen limit, and the job's counter at or past it (else it proves no cap).
+    const limit = code === 'gate_rounds' ? limits.stalled_gate_rounds : limits.stalled_review_rounds;
+    const used = (code === 'gate_rounds' ? job.gate_stalled : job.stalled_fixes) ?? 0;
+    return limit === undefined || used < limit ? undefined
+      : { category: 'cap_reached', allowed: ['stop', 'accept'], cause: { kind: 'cap', code, limit, used, waived_ids: await waivedNow(ports, job, code) } };
+  }
+  if (code === 'gate_budget') {
+    const budget = await postReviewBudget(jobs, job, limits.gate_token_budget);
+    return budget === undefined ? undefined
+      : { category: 'cap_reached', allowed: ['stop', 'accept'], extra: budget.extra, cause: { kind: 'cap', code, limit: budget.limit, used: budget.used, waived_ids: await waivedNow(ports, job, code) } };
+  }
+  if (code === 'simplify_offered') {
+    // The saved suggestions bound to the published result they came with, read back as the pass's own.
+    const record = await jobs.readSimplify(job.workspace, job.ticket, job.iteration).catch(() => undefined);
+    const ref = record !== undefined && 'suggestions' in record ? record.result_attempt : undefined;
+    const sidecar = ref === undefined ? undefined : await readOwnEvidence(join(jobs.dir(job.workspace, job.ticket), ref.path)).catch(() => undefined);
+    return ref === undefined || sidecar === undefined ? undefined : {
+      category: 'simplify_offered', allowed: ['skip', 'simplify'], extra: [{ path: ref.path, sha256: sidecar.sha256 }],
+      cause: { kind: 'simplify', attempt: ref.id, suggestions: (record as { suggestions: unknown[] }).suggestions.length, suggestions_sha256: canonicalSha256((record as { suggestions: unknown[] }).suggestions), waived_ids: [] },
+    };
+  }
+  if (code === 'escalated') {
+    // The escalated entries the owned Implementer result answered (its proof: proofSpec), exactly.
+    const ids = (await readLedger(ports, job)).filter((entry) => entry.status === 'escalated').map((entry) => entry.id);
+    return ids.length === 0 ? undefined : { category: 'reviewer_dispute', allowed: ['settle_findings', 'rerun_review'], cause: { kind: 'dispute', code, ledger_ids: ids }, requiredIds: ids };
+  }
+  if (code === 'review_disputed') {
+    // The exact round that stopped as review_disputed (its capture) and every reviewer result it cites;
+    // the contests it leaves are the disputed entries. A clean, unrelated, unread or incomplete round proves nothing.
+    const captured = await latestRound(jobs, job);
+    const contested = captured?.round.classic.code !== 'review_disputed' ? [] : (captured.round.ledger.proposed ?? captured.round.ledger.before).filter((entry) => entry.status === 'contested').map((entry) => entry.id);
+    const cited = captured === undefined ? [] : await Promise.all(Object.values(captured.citedPaths).map(async (path) => ({ path, read: await readOwnEvidence(join(jobs.dir(job.workspace, job.ticket), path)).catch(() => undefined) })));
+    return captured === undefined || !captured.complete || contested.length === 0 || cited.some((each) => each.read === undefined) ? undefined : {
+      category: 'reviewer_dispute', allowed: ['settle_findings', 'rerun_review'], cause: { kind: 'dispute', code, ledger_ids: contested }, requiredIds: contested,
+      extra: [{ path: captured.path, sha256: captured.sha256 }, ...cited.map((each) => ({ path: each.path, sha256: each.read!.sha256 }))],
+    };
+  }
+  if (code === 'tests_unavailable' || code === 'e2e_unavailable') {
+    // A configured check whose run could not happen: its record unavailable, or an Accept over that (accepted_unavailable).
+    const record = await jobs.readTests(job.workspace, job.ticket, job.iteration, code === 'e2e_unavailable' ? 'e2e' : 'tests').catch(() => undefined);
+    const unavailable = record?.outcome === 'unavailable' || (record?.outcome === 'accepted_failing' && record.accepted_from === 'unavailable');
+    return unavailable ? { category: 'infrastructure_error', allowed: ['retry', 'stop'], cause: { kind: 'infrastructure', code } } : undefined;
+  }
+  // The Implementer's own execution error (its bound result of the cursor's attempt: outcome
+  // execution_error), whatever stop published it: infrastructure, Stop alone.
+  const ref = checkpoint.position.attempt === null ? undefined : checkpoint.attempts[checkpoint.position.attempt]?.resultRef;
+  const own = ref?.step === 'implementer' ? await readBoundResult(jobs.dir(job.workspace, job.ticket), ref) : undefined;
+  return own !== undefined && (own as { implementer?: { outcome?: string } }).implementer?.outcome === 'execution_error'
+    ? { category: 'infrastructure_error', allowed: ['stop'], cause: { kind: 'infrastructure', code: 'execution_error' } } : undefined;
+}
+
 // The results that prove a cause: the step each must be of and, when it matters, its status. A
 // review cap's and a disputed contest's reviewer results with findings; an escalation's Implementer
 // result; a simplification's own result; an unavailable check's own run at needs_human. An
@@ -112,13 +207,15 @@ function classify(checkpoint: WorkflowCheckpointV1, workflow: EffectiveWorkflow,
 function proofSpec(cause: DecisionCause): { steps: readonly string[]; status?: string } | undefined {
   switch (cause.kind) {
     case 'cap':
-      return (REVIEW_CAP_CODES as readonly string[]).includes(cause.code) ? { steps: ['claude_review', 'codex_gate'], status: 'findings' } : undefined;
+      // A gate budget's reviewer result is the cause's whatever its status (a clean verdict over the budget stops too).
+      return (REVIEW_CAP_CODES as readonly string[]).includes(cause.code) ? { steps: ['claude_review', 'codex_gate'], ...(cause.code === 'gate_budget' ? {} : { status: 'findings' }) } : undefined;
     case 'simplify':
       return { steps: ['simplify'] };
     case 'dispute':
       return cause.code === 'escalated' ? { steps: ['implementer'] } : { steps: ['claude_review', 'codex_gate'], status: 'findings' };
     case 'infrastructure':
-      return cause.code === 'tests_unavailable' ? { steps: ['tests'], status: 'needs_human' } : cause.code === 'e2e_unavailable' ? { steps: ['e2e'], status: 'needs_human' } : { steps: [] };
+      return cause.code === 'tests_unavailable' ? { steps: ['tests'], status: 'needs_human' } : cause.code === 'e2e_unavailable' ? { steps: ['e2e'], status: 'needs_human' }
+        : cause.code === 'execution_error' ? { steps: ['implementer'], status: 'fail' } : { steps: [] };
   }
 }
 
@@ -170,7 +267,8 @@ async function appendRequestEvent(ports: WorkflowPorts, job: Job, entry: Pick<De
 // request was consumed already (a republication: the native stop). Only under the operation lock,
 // as the job's runner.
 export async function decisionRequestFor(ports: WorkflowPorts, job: Job, decision: Extract<WorkflowDecision, { kind: 'needs_human' }>, error: ClassicPair): Promise<ClassicPair | undefined> {
-  if (!COUNTED_CAPS.includes(decision.reason.code) || runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow') {
+  const counted = COUNTED_CAPS.includes(decision.reason.code);
+  if ((!counted && !(NATIVE_CODES as readonly string[]).includes(error.code)) || runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow') {
     return undefined;
   }
   const { snapshot, store, checkpoint } = await validateRecovery(ports, job);
@@ -178,10 +276,15 @@ export async function decisionRequestFor(ports: WorkflowPorts, job: Job, decisio
     return undefined;
   }
   const workflow = snapshot.payload.workflow;
-  const classified = classify(checkpoint, workflow, decision.reason);
+  const classified: Classified | undefined = counted ? classify(checkpoint, workflow, decision.reason) : await classifyNative(ports, job, workflow, checkpoint, error.code);
   const bound = classified === undefined ? undefined : decisionBinding(workflow, classified.category);
-  const offers = bound === undefined ? [] : offersFor(bound.binding, classified!.allowed);
-  const evidence = offers.length === 0 ? undefined : await evidenceFor(ports, job, checkpoint, classified!.cause, true);
+  // An infrastructure error offers Stop alone in every mode (filtered before the offers are made).
+  const allowed = classified?.category === 'infrastructure_error' && classified.cause.kind === 'infrastructure' && classified.cause.code === 'execution_error' ? ['stop'] : classified?.allowed ?? [];
+  const offers = bound === undefined ? [] : offersFor(bound.binding, allowed, classified!.requiredIds ?? []);
+  // A native stop is proved by its own results (proofSpec), never by counters alone, and by the
+  // records its cause binds beside them (a round's capture and cited results, a pass's sidecar).
+  const own = offers.length === 0 ? undefined : await evidenceFor(ports, job, checkpoint, classified!.cause, counted);
+  const evidence = own === undefined ? undefined : [...own, ...(classified!.extra ?? []).filter((item) => !own.some((each) => each.path === item.path))];
   if (evidence === undefined) {
     return undefined;
   }
@@ -190,7 +293,7 @@ export async function decisionRequestFor(ports: WorkflowPorts, job: Job, decisio
     origin: { step_id: checkpoint.position.stepId, attempt: checkpoint.position.attempt, iterations: checkpoint.counters.iterations }, cause: classified!.cause,
   };
   const request: WorkflowDecisionRequestV1 = {
-    schema_version: 1, id: requestId(fields), ...fields, category: classified!.category, binding: bound!.name, mode: bound!.binding.mode, offers, evidence, requested_at: now(), stop_code: error.code,
+    schema_version: 1, id: requestId(fields), ...fields, category: classified!.category, binding: bound!.name, mode: bound!.binding.mode, offers, evidence, requested_at: now(), stop_code: error.code, stop_message: error.message,
   };
   const existing = checkpoint.decision_requests?.[request.id];
   if (existing !== undefined && existing.consumed !== null) {
@@ -223,8 +326,7 @@ export async function holdDecisionLock(stateDir: string, job: Pick<Job, 'workspa
 
 // A stop a classic part publishes itself (the gate's budget and the simplification's offer in
 // reviews.ts, the Fix round limit and the escalation in turns.ts): the error to publish, the one
-// decisionRequestFor stages for it, else the native one. Each of these stops is deferred and no
-// evaluator cap, so this version always publishes the native error. Recovery data
+// decisionRequestFor stages for it (classifyNative: a bound category, proved), else the native one. Recovery data
 // that fails its checks proves nothing: the native stop is published (the job's own pickup reports
 // the data); any other failure is the stop's to surface. Only under the operation lock.
 export async function requestHold(ports: WorkflowPorts, job: Job, error: ClassicPair): Promise<ClassicPair> {
@@ -248,7 +350,10 @@ export async function unfinishedDecisions(ports: WorkflowPorts, job: Job): Promi
     return [];
   }
   const { checkpoint } = await validateRecovery(ports, job);
-  return checkpoint === undefined || checkpoint.superseded !== undefined ? [] : Object.values(checkpoint.decision_requests ?? {}).filter((entry) => !entry.continued);
+  // A consumed answer whose classic-route continuation is staged is being carried out by its native
+  // handler (the job back at its original stop): that handler is no mutation to refuse.
+  const carried = (entry: DecisionRequestEntry): boolean => entry.consumed !== null && checkpoint?.continuations?.[`decision:${entry.consumed}`]?.route === 'classic' && job.error?.code !== DECISION_REQUESTED;
+  return checkpoint === undefined || checkpoint.superseded !== undefined ? [] : Object.values(checkpoint.decision_requests ?? {}).filter((entry) => !entry.continued && !carried(entry));
 }
 
 // Refuses (stops.ts's checkNoPendingDecision, invalid_state) a mutation of the job while a workflow
@@ -256,18 +361,26 @@ export async function unfinishedDecisions(ports: WorkflowPorts, job: Job): Promi
 // among them), or the job published at decision_requested. A finished job holds no decision of a run
 // in progress. Recovery data that fails its checks proves no request: the job's own checks and its
 // runner's pickup report it (workflow_recovery_invalid), so only the published stop refuses then.
+// Also refuses while a stock command edge's continuation is not reconciled (unreconciled: applied, not
+// carried out, wherever the cursor went): its runner reconciles it before anything else changes the
+// job; continuing: the caller is that continuation's own handler (Core.continueOnFirstChange's), or a
+// request sf serve queues for the runner that reconciles it first (Core.lockedJob), which go on.
 // Takes no lock: Core.lockedJob calls it in the lock's turn, a file's section in its own.
-export async function refusePendingDecision(ports: WorkflowPorts, job: Job): Promise<void> {
+export async function refusePendingDecision(ports: WorkflowPorts, job: Job, continuing = false): Promise<void> {
   if (TERMINAL_STATES.includes(job.state)) {
     return;
   }
-  const unfinished = await unfinishedDecisions(ports, job).catch((error: unknown) => {
+  const invalidAsNone = (error: unknown): never[] => {
     if (error instanceof FactoryError && error.code === RECOVERY_INVALID) {
       return [];
     }
     throw error;
-  });
+  };
+  const unfinished = await unfinishedDecisions(ports, job).catch(invalidAsNone);
   checkNoPendingDecision(job, unfinished.length);
+  if (!continuing && (await unreconciled(ports, job).catch(invalidAsNone)).length > 0) {
+    throw new FactoryError('invalid_state', 'A command of this job is not carried out yet: its runner reconciles it first, then takes the next command. Only Abort and Reset change the job meanwhile.');
+  }
 }
 
 // An unfinished request as sf decision list shows it.
@@ -296,11 +409,12 @@ export interface DecisionAnswer {
   actor: string;
 }
 
-// What a resolution leaves: the receipt, and for a deferred continuation (never staged by this
-// version) the handler the dispatch refuses before routing or pinning.
+// What a resolution leaves: the receipt, and for a classic-route continuation its key and the native
+// command the dispatch runs, pinned (the job back at its original stop), before it is marked carried
+// out (WorkflowSide.classicContinued).
 export interface Resolved {
   result: { request_id: string; resolution_id: string; state: Job['state'] };
-  deferred?: string;
+  classic?: { key: string; kind: 'accept' | 'simplify' | 'retry' };
 }
 
 // The stop code a request replaces, by its cause.
@@ -357,7 +471,8 @@ const handlerOf = (request: WorkflowDecisionRequestV1, action: string): string |
 
 // An answer checked against the checkpoint's requests before anything is written: the request
 // (decision_request_unknown, also for a pinned run's archival records), an offered action that is
-// not deferred (decision_action_unknown) and its payload as kept (decision_payload_invalid).
+// not a classic route its native handler refuses (decision_action_unknown) and its payload as kept
+// (decision_payload_invalid).
 export function checkAnswer(checkpoint: WorkflowCheckpointV1 | undefined, answer: Pick<DecisionAnswer, 'request' | 'action' | 'payload'>): { entry: DecisionRequestEntry; offer: Offer; payload: DecisionPayload } {
   const requests = checkpoint === undefined || checkpoint.superseded !== undefined ? {} : checkpoint.decision_requests ?? {};
   const entry = Object.hasOwn(requests, answer.request) ? requests[answer.request]! : undefined;
@@ -365,7 +480,7 @@ export function checkAnswer(checkpoint: WorkflowCheckpointV1 | undefined, answer
     throw new FactoryError('decision_request_unknown', 'No such decision request.');
   }
   const offer = entry.request.offers.find((candidate) => candidate.action === answer.action);
-  if (offer === undefined || DEFERRED_HANDLERS.includes(offer.handler)) {
+  if (offer === undefined || (CLASSIC_ROUTE_HANDLERS.includes(offer.handler) && !classicAdmits(entry.request, offer.handler))) {
     throw unknownAction();
   }
   const checked = checkPayload(offer.payload, answer.payload);
@@ -414,7 +529,7 @@ export async function resolveDecision(ports: WorkflowPorts, continuations: Decis
   // Every check of the continuation runs before anything is recorded: a refused answer leaves the
   // request open and the job at its decision stop.
   await recheck(ports, job, snapshot.digest, workflow, entry.request, answer.action);
-  await checkContinuation(ports, job, checkpoint, workflow, offer.handler, payload);
+  await checkContinuation(ports, job, offer.handler, payload);
   const { resolution } = await store.resolveDecisionRequest(answerInput);
   const result = { request_id: answer.request, resolution_id: resolution.id, state: job.state };
   const current = (await store.load())!.decision_requests![answer.request]!;
@@ -423,23 +538,28 @@ export async function resolveDecision(ports: WorkflowPorts, continuations: Decis
     return { result };
   }
   // Consumed under the resolution's ID (inert on a replay), in the same replacement as a declared
-  // settle's or rerun's decision staged as decision:<resolution ID>; carried out below.
+  // settle's or rerun's decision staged as decision:<resolution ID>, or a classic-route or stop
+  // continuation kept under that key; carried out below.
   const going = goingOn(offer.handler);
   const evaluated = going === undefined ? undefined : evaluateCommand(workflow, positionOf(checkpoint), going, contextOf(checkpoint, Date.now()));
-  await store.consumeDecisionResolution(answer.request, resolution.id, evaluated?.kind === 'decision' ? evaluated.decision : undefined);
+  // Every consumed answer keeps its continuation, with the stop it answers as natively published: stop
+  // (Core's Abort), a classic-route action (its native command, pinned), a settlement or rerun the
+  // workflow takes (its decision staged under the same key) or goes on classic (pinned).
+  const decided = evaluated?.kind === 'decision' ? evaluated.decision : undefined;
+  const original_stop = { code: entry.request.stop_code, message: entry.request.stop_message ?? decisionMessage(job) };
+  const action = offer.handler as ContinuationAction;
+  const record: ContinuationRecord = offer.handler === 'stop' ? { action, original_stop, continued_at: null, route: 'stop' }
+    : decided !== undefined ? { action, original_stop, continued_at: null, route: 'workflow', decision: decided, destination_attempt: null }
+      : { action, original_stop, continued_at: null, route: 'classic' };
+  await store.consumeDecisionResolution(answer.request, resolution.id, decided, record);
   return continueWith(ports, continuations, job, store, entry.request, resolution, result);
 }
 
 // The user command a settlement or a rerun goes on as.
 const goingOn = (handler: string): 'settle' | 'review' | undefined => (handler === 'settle_findings' ? 'settle' : handler === 'rerun_review' ? 'review' : undefined);
 
-// The continuation's own checks: a settlement or a rerun not held by the workflow (evaluateCommand's
-// settle or review); a settlement's entries still unsettled.
-async function checkContinuation(ports: WorkflowPorts, job: Job, checkpoint: WorkflowCheckpointV1, workflow: EffectiveWorkflow, handler: string, payload: unknown): Promise<void> {
-  const going = goingOn(handler);
-  if (going !== undefined && evaluateCommand(workflow, positionOf(checkpoint), going, contextOf(checkpoint, Date.now())).kind === 'hold') {
-    throw refused(`The workflow holds ${going} at this step.`);
-  }
+// The continuation's own checks: a settlement's entries still unsettled.
+async function checkContinuation(ports: WorkflowPorts, job: Job, handler: string, payload: unknown): Promise<void> {
   if (handler === 'settle_findings' && Array.isArray(payload)) {
     const ledger = await readLedger(ports, job);
     const stale = (payload as SettleItem[]).find((item) => !ledger.some((entry) => entry.id === item.id && isUnsettled(entry)));
@@ -476,15 +596,27 @@ type Store = Awaited<ReturnType<typeof validateRecovery>>['store'];
 // The consumed resolution's continuation (the file's header), marked continued once it ran.
 async function continueWith(ports: WorkflowPorts, continuations: DecisionContinuations, job: Job, store: Store, request: WorkflowDecisionRequestV1, resolution: WorkflowDecisionResolutionV1, result: Resolved['result']): Promise<Resolved> {
   const handler = handlerOf(request, resolution.action)!;
+  const key = `decision:${resolution.id}`;
+  const staged = (await store.load())?.continuations?.[key];
   if (handler === 'stop') {
-    // from: needs_human (the decision's stop); a replay after the abort was written aborts nothing.
+    // Core's Abort (the worktree kept), from needs_human (the decision's stop); a replay after the
+    // abort was written aborts nothing and only carries the continuation out.
     const aborted = job.state === 'aborted' ? job : await ports.store.transition(job, 'aborted', 'abort');
+    if (staged !== undefined) {
+      await store.markContinuation(key, now());
+    }
     await store.markDecisionContinued(request.id);
     return { result: { ...result, state: aborted.state } };
   }
   const going = goingOn(handler);
   if (going === undefined) {
-    return { result, deferred: handler };
+    // The classic route: the job back at the stop the request saved (no state event), and the native
+    // command handed to the dispatch, which runs it pinned and then carries the continuation out.
+    const current = await ports.store.job(job.workspace, job.ticket);
+    if (current.state === 'needs_human' && current.error?.code === DECISION_REQUESTED) {
+      await ports.store.jobs.write({ ...current, error: { code: request.stop_code, message: staged?.original_stop.message ?? decisionMessage(current) } });
+    }
+    return { result, classic: { key, kind: CLASSIC_ROUTES[handler]!.kind } };
   }
   // A settlement in one ledger write (replayed as applied once written), then the job goes on as
   // the user's settle command would; a rerun goes on with the ledger as it is.
@@ -503,8 +635,33 @@ async function continueWith(ports: WorkflowPorts, continuations: DecisionContinu
     }
   }
   await goOn(ports, continuations, job, store, ledger, going, causeCode(request.cause), resolution.id);
+  // Carried out once published (a replay finds the job gone on and only marks it).
+  if (staged !== undefined) {
+    await store.markContinuation(key, now());
+  }
   await store.markDecisionContinued(request.id);
   return { result: { ...result, state: (await ports.store.jobs.read(job.workspace, job.ticket))?.state ?? job.state } };
+}
+
+// A classic-route continuation once its native command ended (the dispatch's; only under the lock).
+// key given: it ran, so it and its request are carried out (a consumption from before continuations
+// were kept has none to mark). key absent: it refused; a job still at the stop the request saved, on a
+// run its handler did not pin, goes back to decision_requested (no state event), so the consumed
+// answer can be repeated; a pinned run is the classic engine's, at its native stop.
+export async function classicRouteEnded(ports: WorkflowPorts, given: Job, requestId: string, key?: string): Promise<void> {
+  const job = (await ports.store.jobs.read(given.workspace, given.ticket)) ?? given;
+  const { store, checkpoint } = await validateRecovery(ports, job);
+  const entry = checkpoint?.decision_requests?.[requestId];
+  if (key !== undefined) {
+    if (checkpoint?.continuations?.[key] !== undefined) {
+      await store.markContinuation(key, now());
+    }
+    await store.markDecisionContinued(requestId);
+    return;
+  }
+  if (entry !== undefined && checkpoint!.superseded === undefined && job.workflow_superseded === undefined && job.state === 'needs_human' && job.error?.code === entry.request.stop_code) {
+    await ports.store.jobs.write({ ...job, error: { code: DECISION_REQUESTED, message: decisionMessage(job) } });
+  }
 }
 
 // The job going on after a settlement or for the round again: a declared command's decision
@@ -531,12 +688,9 @@ async function goOn(ports: WorkflowPorts, continuations: DecisionContinuations, 
   if (decision !== undefined) {
     await store.applyDecision(id);
     await continuations.publish(restored, snapshot.payload.workflow, id, decision);
-  } else if (evaluated?.kind === 'fallback') {
-    await continuations.goOn(await pinClassic(ports, restored, 'command'), ledger);
   } else {
-    // Held by the workflow (checkContinuation refuses it first): never pinned, the job back at its decision stop.
-    await ports.store.jobs.write({ ...restored, error: { code: DECISION_REQUESTED, message: decisionMessage(restored) } });
-    throw refused(`The workflow holds ${kind} at this step.`);
+    // Every miss of the workflow (evaluateCommand's fallback) is the classic going on, pinned.
+    await continuations.goOn(await pinClassic(ports, restored, 'command'), ledger);
   }
 }
 
@@ -574,7 +728,7 @@ export async function refuseStagedMeanwhile(ports: WorkflowPorts, job: Job): Pro
 // own code, which goes back to decision_requested; a repeat of the answer carries it out); a job the
 // continuation moved on (or aborted) has it marked continued (owner: the job's runner, which alone
 // writes the checkpoint). A request staged but never published (a runner that ended between the
-// request and the stop), and an unfinished record of a deferred action, are published now: the
+// request and the stop), and an unfinished record of a classic-route action, are published now: the
 // event appended when missing (exactly one), the job at decision_requested (from a running state by
 // the stop's transition; at needs_human under another code, by the code alone). True when the job is
 // held. A pinned run's records are archival: never replayed. Only under the operation lock.
@@ -585,9 +739,20 @@ export async function restoreDecisionHold(ports: WorkflowPorts, job: Job, checkp
   const entries = Object.values(checkpoint.decision_requests ?? {}).filter((entry) => !entry.continued);
   const consumedHandler = (entry: DecisionRequestEntry): string | undefined => handlerOf(entry.request, entry.resolutions.find((each) => each.id === entry.consumed)?.action ?? '');
   const atStop = job.state === 'needs_human' && job.error?.code === DECISION_REQUESTED;
+  // A classic-route answer holds only while the job is at the stop its request saved (or the hold).
+  const atSaved = (entry: DecisionRequestEntry): boolean => atStop || (job.state === 'needs_human' && job.error?.code === entry.request.stop_code);
   for (const entry of entries) {
     const handler = entry.consumed === null ? undefined : consumedHandler(entry);
-    if (handler === undefined || DEFERRED_HANDLERS.includes(handler)) {
+    if (handler !== undefined && CLASSIC_ROUTE_HANDLERS.includes(handler) && !atSaved(entry) && owner) {
+      // The job moved on from the saved stop (its native command ran, or another the user gave
+      // there): reconciled as carried out, never held again.
+      const store = await checkpointStore(ports, job);
+      if (checkpoint.continuations?.[`decision:${entry.consumed}`]?.continued_at === null) {
+        await store.markContinuation(`decision:${entry.consumed}`, now());
+      }
+      await store.markDecisionContinued(entry.request.id);
+    }
+    if (handler === undefined || CLASSIC_ROUTE_HANDLERS.includes(handler)) {
       continue;
     }
     if (atStop) {
@@ -601,7 +766,7 @@ export async function restoreDecisionHold(ports: WorkflowPorts, job: Job, checkp
       await (await checkpointStore(ports, job)).markDecisionContinued(entry.request.id);
     }
   }
-  const held = entries.find((entry) => entry.consumed === null || DEFERRED_HANDLERS.includes(consumedHandler(entry) ?? ''));
+  const held = entries.find((entry) => entry.consumed === null || (CLASSIC_ROUTE_HANDLERS.includes(consumedHandler(entry) ?? '') && atSaved(entry)));
   if (held === undefined) {
     return false;
   }

@@ -23,6 +23,7 @@ import { writeTask } from '../src/task-file.js';
 import { prepareWorkflowSnapshot, workflowSnapshotDigest, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
 import { saveWorkflowOverlay } from '../src/workflow-overlay.js';
 import { isGroup, type Node, type Step } from '../src/workflow-schema.js';
+import { STOCK_EDGES } from '../src/workflow-graph.js';
 import { call, codexScript, type Env, FAKE, fakeCodex, git, newEnv, newRepo, processEnv, reviewScript, script, serve, stop, task, waitFor } from './support/harness.js';
 
 const TIMEOUT = { timeout: 90_000 };
@@ -206,7 +207,10 @@ test('with a test and an e2e command: the tests and e2e IDs and the fingerprints
     assert.deepEqual(payload.command_fingerprints, { e2e: sha('npm run e2e -- --spec "a b"'), tests: sha('npm test') });
     assert.deepEqual(payload.required_check_ids, ['e2e', 'evidence', 'tests']);
     assert.ok(stepIds(payload.workflow.flow).includes('e2e'));
-    assert.deepEqual(payload.workflow.transitions!.map((transition) => transition.id), ['review_fix', 'simplify_failed', 'tests_fix', 'e2e_fix']);
+    // The four result edges, then the 36 command edges in classic.yaml's order, frozen as they are.
+    assert.deepEqual(payload.workflow.transitions!.map((transition) => transition.id), ['review_fix', 'simplify_failed', 'tests_fix', 'e2e_fix', ...STOCK_EDGES.map((edge) => edge.id)]);
+    assert.deepEqual(payload.workflow.transitions!.slice(4), STOCK_EDGES);
+    assert.equal(payload.template_id, 'classic');
   } finally {
     await shutdown(w);
   }

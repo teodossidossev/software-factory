@@ -464,7 +464,7 @@ export type GateRecord = (
 export interface GateOverride {
   at: string;
   code: string;
-  unapplied: Array<ReviewItem & { id?: string }> | string;
+  unapplied: Array<ReviewItem & { id?: string }> | string; continuation?: string; // the key of the workflow continuation that wrote it
 }
 
 // iterations/NNN/gate-level.json: the gate level of the iteration, decided once at its
@@ -506,7 +506,8 @@ export type SimplifyRecord =
       started_at: string;
       ended_at: string;
       // When the suggestions were skipped (sf accept on simplify_offered, or the automatic landing's rule); absent otherwise.
-      skipped_at?: string;
+      // result_attempt: the pass's published result; continuation: the Skip's.
+      skipped_at?: string; result_attempt?: { id: string; path: string }; continuation?: string;
       skipped_by?: 'rule'; // the automatic landing's rule skipped them (src/execution/reviews.ts); absent: the user
     }
   | { reviewer: string; error: string; started_at: string; ended_at: string };

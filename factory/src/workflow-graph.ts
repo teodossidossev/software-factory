@@ -6,13 +6,14 @@
 // The graph: nodes are numbered in depth-first child order, each with an entry and an exit (after
 // its whole subtree). A transition whose destination's entry comes after its source's exit is
 // forward; any other (backward, into its own subtree or onto itself) needs a cap, so every cycle
-// is capped. A transition between two subtrees of the same parallel group is refused. A step that
+// is capped, except through a command edge (its when reads a command fact), which may say cap: null:
+// the user's command is the bound on it. No other edge takes cap: null. A transition between two subtrees of the same parallel group is refused. A step that
 // resumes another's session needs that step earlier on every path into it: control passes the
 // entry and exit numbers in order, each to the next, and each transition goes from its source's
 // exit to its destination's entry, so the resumed step must lie on every path from the flow's
 // entry; it must also have no `when`, not be disabled, use the same agent binding and not sit in
 // a sibling branch of a parallel group.
-import { CLAUDE_EFFORTS, CODEX_EFFORTS, type Group, isGroup, type Node, type Predicate, type Step, type Template } from './workflow-schema.js';
+import { CLAUDE_EFFORTS, CODEX_EFFORTS, type Group, isGroup, type Node, type Predicate, type Status, type Step, type Template } from './workflow-schema.js';
 
 export type Path = readonly (string | number)[];
 // A problem at path; alternatives: other paths at fault for the same problem (a duplicate ID's
@@ -24,6 +25,73 @@ export type Placed = { node: Node; path: Path; ancestors: Node[]; entry: number;
 // Whether a transition from one placed node to another is backward, into the source's own subtree
 // or onto itself: the edges that need a cap, and the only ones the evaluator charges.
 export const isBackward = (from: Placed, to: Placed): boolean => to.entry <= from.exit;
+
+// The user's commands a workflow may route, each with the template fact its edges read.
+export const COMMAND_KINDS = ['say', 'fix', 'clean', 'review', 'accept', 'settle', 'simplify', 'retry'] as const;
+export type CommandKind = (typeof COMMAND_KINDS)[number];
+export const COMMAND_FACTS: Readonly<Record<CommandKind, string>> = Object.freeze(Object.fromEntries(COMMAND_KINDS.map((kind) => [kind, `command_${kind}`])) as Record<CommandKind, string>);
+export const COMMAND_FACT_SET: ReadonlySet<string> = new Set(Object.values(COMMAND_FACTS));
+
+// Whether a predicate reads one of the facts, at any depth.
+export function readsFact(predicate: Predicate, facts: ReadonlySet<string>): boolean {
+  if ('fact' in predicate) {
+    return facts.has(predicate.fact);
+  }
+  if ('result' in predicate) {
+    return false;
+  }
+  if ('all' in predicate) {
+    return predicate.all.some((inner) => readsFact(inner, facts));
+  }
+  if ('any' in predicate) {
+    return predicate.any.some((inner) => readsFact(inner, facts));
+  }
+  return readsFact(predicate.not, facts);
+}
+
+// Whether a transition is a command edge: its when reads a command fact (any, or the given command's).
+export const isCommandTransition = (transition: { when?: Predicate }, kind?: CommandKind): boolean =>
+  transition.when !== undefined && readsFact(transition.when, kind === undefined ? COMMAND_FACT_SET : new Set([COMMAND_FACTS[kind]]));
+
+// The ownership facts, by the handler of the Implementer step whose bound attempt is the newest.
+export const OWNERSHIP_FACTS = { implement: 'owns_implement', fix: 'owns_fix' } as const;
+type Owner = keyof typeof OWNERSHIP_FACTS;
+const OWNERS: readonly Owner[] = ['implement', 'fix'];
+type StockTransition = { id: string; from: { node: string; status: Status }; to: string; when: Predicate; cap: null };
+
+// classic.yaml's command edges, in its order: [id, from node, from status, the facts its when's all
+// reads (each equal to true), to]; each uncapped (cap: null). The user's Accept (Skip at the
+// simplification's offer), Simplify, Retry, and Say back to the Implementer step that owns the change.
+const STOCK_ROWS: readonly (readonly [string, string, Status, readonly string[], string])[] = [
+  ...(['gate_rounds', 'gate_budget', 'gate_failed', 'review_churn', 'review_disputed'] as const).map((stop) => [`accept_${stop}`, 'review_round', 'needs_human', ['command_accept', stop], 'mr_prep'] as const),
+  ['accept_iteration_limit', 'review_round', 'findings', ['command_accept', 'iteration_limit'], 'mr_prep'],
+  ['skip_simplify', 'simplify', 'needs_human', ['command_accept', 'simplify_offered'], 'mr_prep'],
+  ['apply_simplify', 'simplify', 'needs_human', ['command_simplify', 'simplify_offered'], 'fix'],
+  ['accept_tests_failed', 'mr_prep', 'fail', ['command_accept', 'tests_failed'], 'mr_prep'],
+  ['accept_e2e_failed', 'mr_prep', 'fail', ['command_accept', 'e2e_failed'], 'mr_prep'],
+  ['retry_tests_unavailable', 'mr_prep', 'needs_human', ['command_retry', 'tests_unavailable'], 'mr_prep'],
+  ['retry_e2e_unavailable', 'mr_prep', 'needs_human', ['command_retry', 'e2e_unavailable'], 'mr_prep'],
+  ...([['gate_rounds', 'review_round', 'needs_human'], ['gate_budget', 'review_round', 'needs_human'], ['gate_failed', 'review_round', 'needs_human'], ['review_churn', 'review_round', 'needs_human'],
+    ['review_disputed', 'review_round', 'needs_human'], ['iteration_limit', 'review_round', 'findings'], ['simplify', 'simplify', 'needs_human']] as const)
+    .flatMap(([stop, node, status]) => OWNERS.map((owner) => [`say_${stop}_${owner}`, node, status, ['command_say', stop === 'simplify' ? 'simplify_offered' : stop, OWNERSHIP_FACTS[owner]], owner] as const)),
+  ...OWNERS.map((owner) => [`say_escalated_${owner}`, owner, 'needs_human', ['command_say', 'escalated'], owner] as const),
+  ...([['tests_failed', 'fail'], ['e2e_failed', 'fail'], ['tests_unavailable', 'needs_human'], ['e2e_unavailable', 'needs_human']] as const)
+    .flatMap(([stop, status]) => OWNERS.map((owner) => [`say_${stop}_${owner}`, 'mr_prep', status, ['command_say', stop, OWNERSHIP_FACTS[owner]], owner] as const)),
+];
+
+// classic.yaml's command edges as its transitions.
+export const STOCK_EDGES: readonly StockTransition[] = STOCK_ROWS.map(([id, node, status, facts, to]) => ({ id, from: { node, status }, to, when: { all: facts.map((fact) => ({ fact, equals: true })) }, cap: null }));
+
+// A value's JSON with its object keys sorted, at every depth.
+const sortedJson = (value: unknown): string => JSON.stringify(value, (_key, inner: unknown) => (inner !== null && typeof inner === 'object' && !Array.isArray(inner)
+  ? Object.fromEntries(Object.entries(inner as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : inner));
+
+// Whether a transition is a stock edge: in a workflow of the classic template (its ID), exactly one
+// of STOCK_EDGES, field for field.
+export function isStockTransition(templateId: string, transition: object & { id?: unknown }): boolean {
+  const stock = templateId === 'classic' ? STOCK_EDGES.find((each) => each.id === transition.id) : undefined;
+  return stock !== undefined && sortedJson(stock) === sortedJson(transition);
+}
 
 // Every node of the flow in depth-first child order, with its path, its ancestors (itself last)
 // and its entry and exit numbers.
@@ -275,10 +343,13 @@ class Checker {
       if (from === undefined || to === undefined) {
         return;
       }
+      const command = isCommandTransition(transition);
       if (siblingBranches(from, to)) {
         this.#problem(at('to'), 'A transition cannot join two branches of a parallel group.');
+      } else if (transition.cap === null && !command) {
+        this.#problem(at('cap'), 'Only a command edge may be uncapped (cap: null).', [at('when')]);
       } else if (isBackward(from, to) && transition.cap === undefined) {
-        this.#problem(at('cap'), 'A backward or self transition requires a cap.');
+        this.#problem(at('cap'), command ? 'A backward or self transition requires a cap (a command edge may say cap: null).' : 'A backward or self transition requires a cap.');
       }
     });
   }

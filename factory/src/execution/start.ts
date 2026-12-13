@@ -39,6 +39,7 @@ import { branchName, exists, restartableBranch } from './shared.js';
 import { servePickup, workflowReplay } from './workflow-dispatch-recovery.js';
 import { checkLandingFence } from './auto-land.js';
 import type { LandingRecovery } from './auto-land-recovery.js';
+import { unreconciled } from './workflow-dispatch-adapters.js';
 
 // A job record claimed by start or restart, before its worktree exists.
 interface Claimed {
@@ -189,6 +190,12 @@ export class StartPart {
   // recover() for one job. Only under the lock.
   async #recoverJob(runners: Runners, found: Job, startRunners: boolean): Promise<void> {
     const owned = (await runners.owner(found.workspace, found.ticket)) !== undefined;
+    // A stock command's continuation not reconciled yet: the job's runner reconciles it first (its
+    // pickup), before anything here judges the job. Recovery data that fails its checks proves none.
+    if (!owned && (await unreconciled({ store: this.#store, locks: this.#locks, settings: this.#settings }, found, true).catch(() => [] as string[])).length > 0) {
+      await (startRunners ? runners.ensure(found.workspace, found.ticket) : undefined);
+      return;
+    }
     // A workflow job's pickup first (workflow-dispatch-recovery.ts): stopped on invalid data, pinned before a classic delivery recovery.
     const job = await servePickup({ store: this.#store, locks: this.#locks, settings: this.#settings }, found, owned);
     if (job === undefined) {

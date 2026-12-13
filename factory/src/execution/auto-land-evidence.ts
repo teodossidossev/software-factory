@@ -1,0 +1,177 @@
+// What the automatic landing (auto-land.ts) proves of a job's iteration beyond its review: that
+// the prepared commit lands the change that was reviewed (changeProof), and that each configured
+// command passed on the reviewed tree (commandProof). Both read only; both answer why the proof is
+// missing, or undefined when it holds. Anything not proved stays with the user.
+import { createHash, type Hash } from 'node:crypto';
+import { runGit, runGitToHash } from '../git.js';
+import type { IterationMeta, Job, JobStore } from '../jobs.js';
+import { GIT_OBJECT } from '../review-results.js';
+import type { TestsRecord } from '../test-command.js';
+import { type Check, checkCommandEvidence, readCommandCheck } from './workflow-command-adapters.js';
+import { jobEngine, runEngine } from './workflow-dispatch.js';
+
+// The plumbing diff both changes are taken with: every file on its own path (no rename pairing),
+// binary files in full, full blob ids, three context lines, every submodule pointer change whatever
+// the checkout's diff.ignoreSubmodules, submodule.<name>.ignore or .gitmodules ignore; diff-tree
+// reads no porcelain setting (no colour, external diff, textconv or prefix of the user's configuration).
+const DIFF = ['diff-tree', '-r', '-p', '--binary', '--full-index', '--no-renames', '--unified=3', '--ignore-submodules=none'];
+
+// A SHA-256 digest of a diff, like `git patch-id --verbatim` (stricter: file order counts): every
+// byte of every line in order, whitespace kept, but for the lines that only say where the change
+// sits (the blob ids of an index line, a hunk header with its positions and function context),
+// which differ once the target moved under an unchanged change. Content lines always start with ' ', '+', '-' or '\', and a binary patch's lines with a
+// length letter and base-85 digits (no space), so neither prefix below can be a content line.
+// Fed as runGitToHash feeds a Hash (update per chunk), lines split on the byte \n, unbounded.
+class DiffDigest {
+  readonly #hash = createHash('sha256');
+  #rest: Buffer = Buffer.alloc(0);
+  lines = 0;
+
+  update(chunk: Buffer): this {
+    let data = this.#rest.length > 0 ? Buffer.concat([this.#rest, chunk]) : chunk;
+    for (let at = data.indexOf(0x0a); at >= 0; at = data.indexOf(0x0a)) {
+      this.#line(data.subarray(0, at + 1));
+      data = data.subarray(at + 1);
+    }
+    this.#rest = Buffer.from(data);
+    return this;
+  }
+
+  #line(line: Buffer): void {
+    if (line.subarray(0, 6).toString('latin1') === 'index ' || line.subarray(0, 4).toString('latin1') === '@@ -') {
+      return;
+    }
+    this.lines += 1;
+    this.#hash.update(line);
+  }
+
+  digest(): string {
+    if (this.#rest.length > 0) {
+      this.#line(this.#rest);
+      this.#rest = Buffer.alloc(0);
+    }
+    return this.#hash.digest('hex');
+  }
+}
+
+// The digest of the change from → to in the checkout, or undefined when Git did not complete it
+// (Git that cannot start rejects: AutoLand.candidates logs why).
+async function changeDigest(cwd: string, from: string, to: string): Promise<{ digest: string; lines: number } | undefined> {
+  const digest = new DiffDigest();
+  const run = await runGitToHash(cwd, [...DIFF, from, to], digest as unknown as Hash);
+  return run.code === 0 ? { digest: digest.digest(), lines: digest.lines } : undefined;
+}
+
+// The object's id as the type in the checkout (a full lowercase id peeled to it), or undefined when
+// it is no Git object id or the checkout has no such object.
+async function objectOf(cwd: string, object: string, type: 'commit' | 'tree'): Promise<string | undefined> {
+  if (!GIT_OBJECT.test(object)) {
+    return undefined;
+  }
+  const found = await runGit(cwd, ['rev-parse', '--verify', '--quiet', `${object}^{${type}}`]);
+  return found.code === 0 ? found.stdout.toString('utf8').trim() : undefined;
+}
+
+// Whether the prepared commit lands the reviewed change: its tree is the reviewed tree
+// (meta.commit_tree), or, once main moved between the review and the preparation, the change from
+// the target it was prepared on to it (job.target_commit → prepared) is exactly the reviewed change
+// (meta.base_commit → meta.commit_tree), as DiffDigest compares them. A base or target not
+// recorded, a missing Git object, a comparison Git did not complete, an empty change and a change
+// that differs (another conflict resolution among them) stay with the user.
+export async function changeProof(cwd: string, job: Job, meta: Pick<IterationMeta, 'base_commit' | 'commit_tree'>, prepared: string): Promise<string | undefined> {
+  const tree = meta.commit_tree;
+  if (tree === undefined) {
+    return 'the reviewed iteration has no recorded tree';
+  }
+  const preparedTree = await objectOf(cwd, prepared, 'tree');
+  if (preparedTree === undefined) {
+    return 'the prepared commit is missing from the checkout';
+  }
+  if (preparedTree === tree) {
+    return undefined;
+  }
+  const base = meta.base_commit, target = job.target_commit;
+  if (base === undefined || target === null) {
+    return 'the prepared commit is not the reviewed tree, and the reviewed base or the target it was prepared on is not recorded';
+  }
+  const objects = await Promise.all([objectOf(cwd, base, 'commit'), objectOf(cwd, tree, 'tree'), objectOf(cwd, target, 'commit')]);
+  if (objects.includes(undefined)) {
+    return 'a commit or tree of the reviewed or the prepared change is missing from the checkout';
+  }
+  const [reviewed, landing] = await Promise.all([changeDigest(cwd, base, tree), changeDigest(cwd, target, prepared)]);
+  if (reviewed === undefined || landing === undefined) {
+    return 'the reviewed and the prepared change could not be compared';
+  }
+  if (reviewed.lines === 0 || landing.lines === 0) {
+    return 'the reviewed or the prepared change is empty';
+  }
+  return reviewed.digest === landing.digest ? undefined : 'the prepared change differs from the reviewed change';
+}
+
+// What a check is called in a reason.
+const label = (check: Check): string => (check === 'tests' ? 'test command' : 'e2e command');
+
+// Why the classic record of the check on the job's iteration proves no pass of command on tree,
+// or undefined when it does: a record of a run of its own (no reuse) that passed, of exactly the
+// command, on the tree (its own tree and its attachment's, as far as each is recorded, at least one
+// of them), with its output embedded (empty only for the tests: a test command may print nothing;
+// any e2e output counts, whitespace alone too, as an evidence file of those bytes would).
+function classicGap(record: unknown, check: Check, tree: string, command: string): string | undefined {
+  if (record === undefined) {
+    return 'no run is recorded';
+  }
+  if (record === null || typeof record !== 'object' || Array.isArray(record)) {
+    return 'its record cannot be read';
+  }
+  const run = record as Partial<TestsRecord>;
+  if (run.outcome !== 'passed') {
+    return `its run ${typeof run.outcome === 'string' ? `is ${run.outcome}` : 'has no outcome'}`;
+  }
+  if (run.reused !== undefined) {
+    return 'its pass is reused, not run';
+  }
+  if (run.command !== command) {
+    return 'its run had another command than the one configured now';
+  }
+  const attached: unknown = run.workflow_result;
+  const trees = [run.tree, attached !== null && typeof attached === 'object' ? (attached as { tree?: unknown }).tree : undefined].filter((each) => each !== undefined);
+  if (trees.length === 0) {
+    return 'the tree of its run is not recorded';
+  }
+  if (trees.some((each) => each !== tree)) {
+    return 'its run was on another tree than the reviewed one';
+  }
+  if (typeof run.output !== 'string' || (check === 'e2e' && run.output === '')) {
+    return 'its record keeps no output';
+  }
+  return undefined;
+}
+
+// The unified results' proof (readCommandCheck as a bypass, checkCommandEvidence): a pass proved on
+// the tree with the command (fresh, or a reuse proved on the same tree and command) or the user's
+// recorded Accept of a failure, each citing a readable evidence file.
+async function resultsGap(jobs: JobStore, job: Job, check: Check, tree: string, command: string): Promise<string | undefined> {
+  const read = await readCommandCheck(jobs, job, check, tree, command, 'bypass');
+  if (!['fresh_pass', 'reused_pass', 'accepted_failure'].includes(read.disposition)) {
+    return `the ${label(check)} has no proved pass (${read.reason ?? read.disposition})`;
+  }
+  const proof = await checkCommandEvidence(jobs, job, [read]);
+  return proof.status === 'pass' ? undefined : `the ${label(check)}'s evidence cannot be read`;
+}
+
+// Why the check's command is not proved passed on the reviewed tree, or undefined when it is. By
+// the job's effective engine (runEngine: a classic claim, an older job without one and a run pinned
+// to classic are classic): on classic, the iteration's classic record proves it (classicGap: its
+// embedded output is the evidence), else the unified results do (an Accept, a proved reuse); on
+// the workflow engine, the unified results alone, with a readable evidence file.
+export async function commandProof(jobs: JobStore, job: Job, check: Check, tree: string, command: string): Promise<string | undefined> {
+  if (runEngine(jobEngine, job) !== 'classic') {
+    return resultsGap(jobs, job, check, tree, command);
+  }
+  const record: unknown = await jobs.readTests(job.workspace, job.ticket, job.iteration, check).catch(() => null);
+  const gap = classicGap(record, check, tree, command);
+  if (gap === undefined || (await resultsGap(jobs, job, check, tree, command)) === undefined) {
+    return undefined;
+  }
+  return `the ${label(check)} has no proved pass (${gap})`;
+}

@@ -4,8 +4,10 @@
 // reconciled, then, unless a record owns the slot or cannot be read, sf update runs or the run queue is held, at most one job is claimed.
 // Eligible: an opted-in workspace's job without continues (reported once per revision), ready_for_human_review or pushed in its current iteration, not pushed
 // from handed_over, no cut-off hand-over step; every lands_after ticket merged (Setup.dependencyStates, fresh), a builds_on ticket merged and moved off; its
-// prepared commit's tree the reviewed commit_tree; the review proved by the iteration's unified results (a gate's Accept waives the findings it named, no other);
-// the test and e2e commands, when configured, proved passed (or reused on the same tree and command, or a failure the user accepted) by readable evidence.
+// prepared commit's tree the reviewed commit_tree, or its change from the target it was prepared on exactly the reviewed change (auto-land-evidence.ts);
+// the review proved by the iteration's unified results (a gate's Accept waives the findings it named, no other); the test and e2e commands, when configured,
+// proved passed on the reviewed tree with the command configured now: on classic by the iteration's record and its embedded output, else (and on the workflow
+// engine) by the unified results (a pass, a reuse on the same tree and command, or a failure the user accepted) and a readable evidence file.
 // Anything missing stays with the user. Order: the latest readiness, oldest first (else the push's time, else updated_at), then workspace and ticket.
 // The claim, under the operation lock with the job read again, creates <stateDir>/auto-land/<id>.json exclusively before any effect (id: the SHA-256 hex of
 // [workspace, ticket, created_at, iteration, sha]); a record not finished owns the slot and its ticket (Start, Reset, the Archive, Merged — archive, the pass of
@@ -41,7 +43,7 @@ import type { EventRecord } from '../job-events.js';
 import { recoveryFix } from './auto-land-recovery.js';
 import { ownHold, releaseStaleHold } from './auto-land-holds.js';
 import { claimStart } from './auto-land-start.js';
-import { checkCommandEvidence, readCommandCheck } from './workflow-command-adapters.js';
+import { changeProof, commandProof } from './auto-land-evidence.js';
 
 export const AUTO_LAND_DIR = 'auto-land'; // the records' folder in the state directory
 export const LANDING_STATUSES = ['pending', 'retry_wait', 'recovering', 'archiving', 'planner_wait', 'updating', 'finished'] as const; // a record's steps, in order
@@ -382,28 +384,21 @@ export class AutoLand {
     const { jobs } = this.#ports;
     const meta = await jobs.readMeta(job.workspace, job.ticket, job.iteration).catch(() => undefined);
     const tree = meta?.commit_tree;
-    if (tree === undefined) {
+    if (meta === undefined || tree === undefined) {
       return 'the reviewed iteration has no recorded tree';
     }
-    const prepared = await runGit(workspace.workCheckout, ['rev-parse', '--verify', '--quiet', `${sha}^{tree}`]);
-    if (prepared.code !== 0 || prepared.stdout.toString('utf8').trim() !== tree) {
-      return 'the prepared commit is not the reviewed tree';
+    const change = await changeProof(workspace.workCheckout, job, meta, sha);
+    if (change !== undefined) {
+      return change;
     }
     const review = await this.#reviewProof(job);
     if (review !== undefined) {
       return review;
     }
     for (const [check, command] of [['tests', workspace.testCommand], ['e2e', workspace.e2eCommand]] as const) {
-      if (command === undefined) {
-        continue;
-      }
-      const read = await readCommandCheck(jobs, job, check, tree, command, 'bypass');
-      if (!['fresh_pass', 'reused_pass', 'accepted_failure'].includes(read.disposition)) {
-        return `the ${check === 'tests' ? 'test command' : 'e2e command'} has no proved pass (${read.reason ?? read.disposition})`;
-      }
-      const proof = await checkCommandEvidence(jobs, job, [read]);
-      if (proof.status !== 'pass') {
-        return `the ${check === 'tests' ? 'test command' : 'e2e command'}'s evidence cannot be read`;
+      const missing = command === undefined ? undefined : await commandProof(jobs, job, check, tree, command);
+      if (missing !== undefined) {
+        return missing;
       }
     }
     return undefined;

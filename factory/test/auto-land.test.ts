@@ -43,7 +43,7 @@ import { readyStep } from '../src/execution/workflow-dispatch-adapters.js';
 import { messageText, mrMessage } from '../src/mr.js';
 import { stateNotifier } from '../src/notify.js';
 import { OutputTail } from '../src/result-evidence.js';
-import { resultPath, writeResult } from '../src/review-result-store.js';
+import { readCommandAttempt, resultPath, writeResult } from '../src/review-result-store.js';
 import type { ResultFinding, ReviewResult } from '../src/review-results.js';
 import { runnerLauncher } from '../src/runner.js';
 import { Setup } from '../src/setup.js';
@@ -1191,11 +1191,14 @@ test('recoveryFix: the diagnostic and the tail, credentials scrubbed', () => {
 const COMMAND = 'npm test';
 const RESULT_AT = '2026-12-13T09:20:00.000Z';
 
-// The iteration's meta.json with its commit_tree, as publish writes it.
-async function putIteration(jobs: JobStore, ticket: string, iteration: number, tree: string): Promise<void> {
+// The iteration's meta.json with its commit_tree and, when given, the base_commit it was reviewed on, as publish writes them.
+async function putIteration(jobs: JobStore, ticket: string, iteration: number, tree: string, base?: string): Promise<void> {
   await jobs.writeIteration(WS, ticket, {
     report: 'r', patch: Buffer.from(''),
-    meta: { iteration, started_at: T0, ended_at: T0, denials: [], changed_files: [], patch_truncated: false, submodule_changed: [], cost_usd: null, cost_usd_total: null, duration_ms: null, commit_tree: tree },
+    meta: {
+      iteration, started_at: T0, ended_at: T0, denials: [], changed_files: [], patch_truncated: false, submodule_changed: [], cost_usd: null, cost_usd_total: null, duration_ms: null,
+      commit_tree: tree, ...(base !== undefined ? { base_commit: base } : {}),
+    },
   });
 }
 
@@ -1207,15 +1210,26 @@ async function putResult(jobs: JobStore, ticket: string, iteration: number, step
   }));
 }
 
-// One run of the test command recorded as the test step records it: the classic record, its proved result, the attachment.
+// One run of the check's command recorded as its step records it: the classic record, its proved result, the attachment; the
+// attempt's id. proof: the tree the run saw (the test step's record names it too, the e2e step's only its attachment); log:
+// the output the result keeps as its evidence file (undefined: none, evidence: [], the classic record's output aside).
+async function putCommand(jobs: JobStore, job: Job, check: 'tests' | 'e2e', classic: TestsRecord, proof: string | undefined, log: string | undefined): Promise<string> {
+  await jobs.writeTests(job.workspace, job.ticket, job.iteration, classic, check);
+  let output: OutputTail | undefined;
+  if (log !== undefined) {
+    output = new OutputTail();
+    output.push(Buffer.from(log));
+  }
+  const run: CommandRun = { cwd: '/wt/SF-1', ...(output !== undefined ? { output } : {}), proof: proof === undefined ? {} : { tree: proof } };
+  const id = await recordCommandRun(jobs, job, check, run, classic);
+  assert.ok(id !== undefined, `the ${check} result was published`);
+  await attachCommandResult(jobs, job, check, run, classic, id);
+  return id;
+}
+
+// One run of the test command as the test step records it, its output kept as the result's evidence.
 async function putTests(jobs: JobStore, job: Job, classic: TestsRecord): Promise<void> {
-  await jobs.writeTests(job.workspace, job.ticket, job.iteration, classic);
-  const output = new OutputTail();
-  output.push(Buffer.from('ok 1\n'));
-  const run: CommandRun = { cwd: '/wt/SF-1', output, proof: classic.tree === undefined ? {} : { tree: classic.tree } };
-  const id = await recordCommandRun(jobs, job, 'tests', run, classic);
-  assert.ok(id !== undefined, 'the tests result was published');
-  await attachCommandResult(jobs, job, 'tests', run, classic, id);
+  await putCommand(jobs, job, 'tests', classic, classic.tree, 'ok 1\n');
 }
 
 const testsRecord = (tree: string, extra: Partial<TestsRecord> = {}): TestsRecord => ({
@@ -1297,6 +1311,185 @@ test('evidence on real records: a proved pass and a recorded Accept of a proved 
   assert.equal(await gateCase('fail', [], []), 'the gate of the iteration has no clean result');
   assert.equal(await gateCase('findings', [blocker], []), 'the gate\'s Accept does not name every finding');
   assert.equal(await gateCase('findings', [blocker], [{ path: 'README.md', problem: 'It greets anyone.', expected: 'Check the reader first.', severity: 'blocker' }]), undefined);
+});
+
+// --- A change reviewed on an older main, and the classic records' own proof ----------------------------------
+
+const E2E_COMMAND = 'npm run e2e';
+
+// A world whose main moved after the review: the change reviewed on main's first commit (base, the branch's tree), main moved
+// (other.txt) to target, the change prepared on target as the same change (prepared, a cherry-pick) and as other ones
+// (changed: feature.txt resolved otherwise; spaced: only a trailing space more); the checkout back on main.
+async function movedMain(): Promise<{ w: Awaited<ReturnType<typeof world>>; base: string; tree: string; target: string; prepared: string; changed: string; spaced: string }> {
+  const w = await world();
+  const base = git(w.repo, 'rev-parse', 'main').trim();
+  const tree = git(w.repo, 'rev-parse', `${w.sha}^{tree}`).trim();
+  const target = w.moveMain('other.txt', 'main moved\n');
+  git(w.repo, 'fetch', '-q', 'origin');
+  git(w.repo, 'checkout', '-q', '--detach', target);
+  git(w.repo, 'cherry-pick', w.sha);
+  const prepared = git(w.repo, 'rev-parse', 'HEAD').trim();
+  const otherwise = async (text: string): Promise<string> => {
+    git(w.repo, 'checkout', '-q', '--detach', target);
+    await writeFile(join(w.repo, 'feature.txt'), text);
+    git(w.repo, 'add', 'feature.txt');
+    git(w.repo, 'commit', '-q', '-m', 'feat(SF-1): The feature');
+    return git(w.repo, 'rev-parse', 'HEAD').trim();
+  };
+  const changed = await otherwise('feature, resolved otherwise\n');
+  const spaced = await otherwise('feature \n'); // whitespace counts
+  git(w.repo, 'checkout', '-q', 'main');
+  await putTask(w.repo, 'SF-1');
+  return { w, base, tree, target, prepared, changed, spaced };
+}
+
+// The test and e2e records as the classic steps leave them: a pass on the tree with the command and its embedded output,
+// each unified result without an evidence file (evidence: []); the e2e record names its tree only in its attachment.
+const testsPass = (tree: string, extra: Partial<TestsRecord> = {}): TestsRecord => testsRecord(tree, { output: 'ok 1\n', ...extra });
+const e2ePass = (extra: Partial<TestsRecord> = {}): TestsRecord & { ports: number[]; failed_tests: string[] } => ({
+  command: E2E_COMMAND, started_at: '2026-12-13T09:12:00.000Z', ended_at: '2026-12-13T09:14:00.000Z', duration_ms: 120_000, exit_code: 0, timed_out: false, outcome: 'passed',
+  output: '  ✓ the feature (1 spec)\n', output_truncated: false, ports: [], failed_tests: [], ...extra,
+});
+
+interface Moved { r: Rig; job: Job; logged: string[]; land: AutoLand }
+
+// A ready classic job of the moved world on a fresh rig, both commands configured: prepared on target as the commit given,
+// reviewed on base (the meta's base_commit unless base is null) with a clean Claude review, its records put by setup.
+async function movedJob(m: Awaited<ReturnType<typeof movedMain>>, prepared: string, setup: (jobs: JobStore, job: Job) => Promise<void>, extra: Partial<Job> = {}, base: string | null = m.base): Promise<Moved> {
+  const r = await rig(m.w.repo);
+  r.workspace.testCommand = COMMAND;
+  r.workspace.e2eCommand = E2E_COMMAND;
+  const job = jobOf({ prepared_commit: prepared, target_commit: m.target, base_commit: m.target, worktree: '/wt/SF-1', ...extra });
+  await putJob(r.jobs, job, READY);
+  await putIteration(r.jobs, 'SF-1', 1, m.tree, base ?? undefined);
+  await putResult(r.jobs, 'SF-1', 1, 'claude_review', 'pass');
+  await setup(r.jobs, job);
+  const logged: string[] = [];
+  return { r, job, logged, land: new AutoLand(r.ports({ log: (line) => logged.push(line), remoteTip: async () => prepared })) };
+}
+
+// The classic records of a clean run: the tests and the e2e passes as the classic steps leave them.
+const classicPasses = (tree: string) => async (jobs: JobStore, job: Job): Promise<void> => {
+  await putCommand(jobs, job, 'tests', testsPass(tree), tree, undefined);
+  await putCommand(jobs, job, 'e2e', e2ePass(), tree, undefined);
+};
+
+test('auto_land: a classic job reviewed on an older main lands when its prepared diff is the reviewed change, its test and e2e passes proved by their classic records and embedded output with evidence: []', async () => {
+  const m = await movedMain();
+  assert.notEqual(git(m.w.repo, 'rev-parse', `${m.prepared}^{tree}`).trim(), m.tree, 'main moved: the trees differ');
+  assert.notEqual(m.base, m.target);
+  const { r, job, logged, land } = await movedJob(m, m.prepared, classicPasses(m.tree));
+  // The unified results keep no evidence file: only the classic records prove the runs.
+  for (const check of ['tests', 'e2e'] as const) {
+    const attempt = (await r.jobs.readTests(WS, 'SF-1', 1, check))!.workflow_result!.attempt;
+    assert.deepEqual((await readCommandAttempt(r.jobs, job, check, 1, attempt))?.evidence, [], check);
+  }
+  assert.equal((await r.jobs.readTests(WS, 'SF-1', 1, 'e2e'))!.tree, undefined, 'the e2e record names its tree in its attachment only');
+  await land.pass();
+  const id = landingId({ workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: m.prepared });
+  assert.deepEqual(r.calls, [`create ${id.slice(0, 8)}`, `merge ${m.prepared.slice(0, 8)}`, 'mark', 'archive'], logged.join('\n'));
+  assert.deepEqual(logged, []);
+  // A job pinned to classic (a quick fix) on the workflow engine is classic too.
+  const pinned = await movedJob(m, m.prepared, classicPasses(m.tree), { engine: 'workflow', workflow_superseded: 'quick_fix' });
+  assert.equal(await pinned.land.evidence(pinned.job, pinned.r.workspace, m.prepared), undefined);
+  // An e2e output of whitespace alone is still output: it proves the run as its evidence file would.
+  const blank = await movedJob(m, m.prepared, async (jobs, job) => {
+    await putCommand(jobs, job, 'tests', testsPass(m.tree), m.tree, undefined);
+    await putCommand(jobs, job, 'e2e', e2ePass({ output: ' \n\t\n' }), m.tree, undefined);
+  });
+  assert.equal(await blank.land.evidence(blank.job, blank.r.workspace, m.prepared), undefined);
+});
+
+test('auto_land: a submodule pointer counts in both changes, whatever the checkout\'s settings ignore: another prepared pointer is refused, the reviewed one lands', async () => {
+  const m = await movedMain();
+  const repo = m.w.repo;
+  const [reviewedSub, otherSub] = ['2'.repeat(40), '3'.repeat(40)];
+  // A commit on parent with the files and, when given, the gitlink sub at that commit.
+  const commit = async (parent: string, files: Record<string, string>, sub?: string): Promise<string> => {
+    git(repo, 'checkout', '-q', '--detach', parent);
+    for (const [file, text] of Object.entries(files)) {
+      await writeFile(join(repo, file), text);
+      git(repo, 'add', file);
+    }
+    if (sub !== undefined) {
+      git(repo, 'update-index', '--add', '--cacheinfo', `160000,${sub},sub`);
+    }
+    git(repo, 'commit', '-q', '-m', 'commit');
+    return git(repo, 'rev-parse', 'HEAD').trim();
+  };
+  const gitmodules = '[submodule "sub"]\n\tpath = sub\n\turl = ./sub\n\tignore = all\n';
+  const base = await commit(m.base, { '.gitmodules': gitmodules }, '1'.repeat(40));
+  const reviewed = await commit(base, { 'feature.txt': 'feature\n' }, reviewedSub);
+  const target = await commit(base, { 'other.txt': 'main moved\n' });
+  const prepared = await commit(target, { 'feature.txt': 'feature\n' }, reviewedSub);
+  const otherPointer = await commit(target, { 'feature.txt': 'feature\n' }, otherSub);
+  // Every setting that hides a submodule's changes: the checkout's .gitmodules (on a branch with the submodule) and its config.
+  git(repo, 'checkout', '-q', '--detach', prepared);
+  git(repo, 'config', 'diff.ignoreSubmodules', 'all');
+  git(repo, 'config', 'submodule.sub.ignore', 'all');
+  assert.equal(await readFile(join(repo, '.gitmodules'), 'utf8'), gitmodules);
+  const sub = { ...m, base, target, tree: git(repo, 'rev-parse', `${reviewed}^{tree}`).trim() };
+  const refused = await movedJob(sub, otherPointer, classicPasses(sub.tree));
+  assert.equal(await refused.land.evidence(refused.job, refused.r.workspace, otherPointer), 'the prepared change differs from the reviewed change');
+  const same = await movedJob(sub, prepared, classicPasses(sub.tree));
+  assert.equal(await same.land.evidence(same.job, same.r.workspace, prepared), undefined);
+});
+
+test('auto_land: a changed prepared diff, a missing object or base, a failed, missing or outputless run, a wrong tree and a stale command each leave the classic job ready with no claim, their reason logged once', async () => {
+  const m = await movedMain();
+  const missingTarget = 'f'.repeat(40);
+  const cases: Array<[string, () => Promise<Moved>]> = [
+    ['the prepared change differs from the reviewed change', () => movedJob(m, m.changed, classicPasses(m.tree))],
+    ['the prepared change differs from the reviewed change', () => movedJob(m, m.spaced, classicPasses(m.tree))],
+    ['a commit or tree of the reviewed or the prepared change is missing from the checkout', () => movedJob(m, m.prepared, classicPasses(m.tree), { target_commit: missingTarget })],
+    ['the prepared commit is not the reviewed tree, and the reviewed base or the target it was prepared on is not recorded', () => movedJob(m, m.prepared, classicPasses(m.tree), {}, null)],
+    ['the test command has no proved pass (its run is failed)', () => movedJob(m, m.prepared, async (jobs, job) => {
+      await putCommand(jobs, job, 'tests', testsPass(m.tree, { outcome: 'failed', exit_code: 1 }), m.tree, undefined);
+      await putCommand(jobs, job, 'e2e', e2ePass(), m.tree, undefined);
+    })],
+    ['the e2e command has no proved pass (no run is recorded)', () => movedJob(m, m.prepared, async (jobs, job) => {
+      await putCommand(jobs, job, 'tests', testsPass(m.tree), m.tree, undefined);
+    })],
+    ['the e2e command has no proved pass (its record keeps no output)', () => movedJob(m, m.prepared, async (jobs, job) => {
+      await putCommand(jobs, job, 'tests', testsPass(m.tree), m.tree, undefined);
+      await putCommand(jobs, job, 'e2e', e2ePass({ output: '' }), m.tree, undefined);
+    })],
+    // The prepared commit's own tree is no reviewed tree: a run there proves nothing.
+    ['the test command has no proved pass (its run was on another tree than the reviewed one)', () => movedJob(m, m.prepared, async (jobs, job) => {
+      const preparedTree = git(m.w.repo, 'rev-parse', `${m.prepared}^{tree}`).trim();
+      await putCommand(jobs, job, 'tests', testsPass(preparedTree), preparedTree, undefined);
+      await putCommand(jobs, job, 'e2e', e2ePass(), m.tree, undefined);
+    })],
+    ['the e2e command has no proved pass (its run was on another tree than the reviewed one)', () => movedJob(m, m.prepared, async (jobs, job) => {
+      await putCommand(jobs, job, 'tests', testsPass(m.tree), m.tree, undefined);
+      await putCommand(jobs, job, 'e2e', e2ePass(), git(m.w.repo, 'rev-parse', `${m.target}^{tree}`).trim(), undefined);
+    })],
+    ['the test command has no proved pass (its run had another command than the one configured now)', () => movedJob(m, m.prepared, async (jobs, job) => {
+      await putCommand(jobs, job, 'tests', testsPass(m.tree, { command: 'npm run old-test' }), m.tree, undefined);
+      await putCommand(jobs, job, 'e2e', e2ePass(), m.tree, undefined);
+    })],
+  ];
+  for (const [reason, make] of cases) {
+    const { r, logged, land } = await make();
+    await land.pass();
+    await land.pass();
+    assert.deepEqual(logged, [`software-factory/SF-1: not landed by itself: ${reason}.`], reason);
+    assert.deepEqual([r.calls, await autoLandEvents(r.jobs), (await listLandings(r.state)).records, (await r.jobs.read(WS, 'SF-1'))!.state], [[], [], [], 'ready_for_human_review'], reason);
+  }
+});
+
+test('auto_land: a workflow job\'s command proof needs the unified results\' evidence files: readable ones pass, evidence: [] is refused whatever the classic records hold', async () => {
+  const m = await movedMain();
+  const workflowJob = (log: string | undefined): Promise<Moved> => movedJob(m, m.prepared, async (jobs, job) => {
+    await putCommand(jobs, job, 'tests', testsPass(m.tree), m.tree, log);
+    await putCommand(jobs, job, 'e2e', e2ePass(), m.tree, log);
+  }, { engine: 'workflow' });
+  const files = await workflowJob('ok 1\n');
+  assert.equal(await files.land.evidence(files.job, files.r.workspace, m.prepared), undefined);
+  const empty = await workflowJob(undefined);
+  assert.equal(await empty.land.evidence(empty.job, empty.r.workspace, m.prepared), 'the test command\'s evidence cannot be read');
+  await empty.land.pass();
+  assert.deepEqual([empty.r.calls, (await listLandings(empty.r.state)).records], [[], []]);
 });
 
 test('the quiet planner minutes count from the archive too: an update right after the archive waits ten minutes even with no planner at all', async () => {

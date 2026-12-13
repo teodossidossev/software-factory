@@ -286,6 +286,52 @@ test('an e2e result read back: its summary and screenshots, every omission kind 
   }
 });
 
+test('an e2e attempt\'s failed spec names: kept on a fresh failed proof, each redacted, blank names left out before and after; none without a redaction, on a pass, a reuse or an unavailable run; read back only on a failed e2e proof, a malformed value unsupported there', () => {
+  const failed = { status: 'fail' as const, reason: 'failed', classicReason: null, reusedFrom: null };
+  const proof = (outcome: 'failed' | 'passed' | 'unavailable', extra: object = {}) => ({ command_sha256: 'a'.repeat(64), started_at: START, ended_at: END, outcome, ...extra });
+  const none = { evidence: [], omissions: [] };
+  const times = { startedAt: START, endedAt: END };
+  const names = ['forms.cy.ts › saves', '   ', '', `leak ${SECRET}`, '/home/someone/x.cy.ts', 'spec with spaces\nand a newline'];
+  const e2e = commandResult('e2e', 1, failed, none, times, scrub, ATTEMPT, proof('failed'), names);
+  assert.deepEqual(e2e.failed_tests, ['forms.cy.ts › saves', 'leak [redacted]', '[path withheld]', 'spec with spaces\nand a newline']);
+  assert.deepEqual(parseResult(JSON.parse(JSON.stringify(e2e))), e2e);
+  // A name that is blank only after the redaction is left out too.
+  const blankAfter = { freeText: (text: string) => (text === 'gone' ? '  ' : text) };
+  assert.deepEqual(commandResult('e2e', 1, failed, none, times, blankAfter, ATTEMPT, proof('failed'), ['gone', 'kept']).failed_tests, ['kept']);
+  // Nothing left, no redaction, a reuse (by its iteration or its source), a pass, an unavailable run,
+  // a proof that does not read back, no proof, or the tests step: no field.
+  const absent = [
+    commandResult('e2e', 1, failed, none, times, scrub, ATTEMPT, proof('failed'), [' ', '\n']),
+    commandResult('e2e', 1, failed, none, times, scrub, ATTEMPT, proof('failed'), []),
+    commandResult('e2e', 1, failed, none, times, undefined, ATTEMPT, proof('failed'), names),
+    commandResult('e2e', 1, { ...failed, reusedFrom: 1 }, none, times, scrub, ATTEMPT, proof('failed'), names),
+    commandResult('e2e', 1, failed, none, times, scrub, ATTEMPT, proof('failed', { source: { iteration: 1, attempt: ATTEMPT } }), names),
+    commandResult('e2e', 1, { ...failed, status: 'pass' }, none, times, scrub, ATTEMPT, proof('passed'), names),
+    commandResult('e2e', 1, { ...failed, status: 'needs_human' }, none, times, scrub, ATTEMPT, proof('unavailable'), names),
+    commandResult('e2e', 1, failed, none, times, scrub, ATTEMPT, proof('failed', { started_at: END, ended_at: START }), names),
+    commandResult('e2e', 1, failed, none, times, scrub, ATTEMPT, undefined, names),
+    commandResult('tests', 1, failed, none, times, scrub, ATTEMPT, proof('failed'), names),
+  ];
+  for (const [index, result] of absent.entries()) {
+    assert.equal('failed_tests' in result, false, String(index));
+  }
+  // Read back: a failed e2e proof's value must be an array of strings (an empty one stays); on a
+  // passed or unavailable proof, without a proof and on another step it is left out.
+  assert.deepEqual(parseResult({ ...JSON.parse(JSON.stringify(e2e)), failed_tests: [] })?.failed_tests, []);
+  for (const bad of ['forms.cy.ts', [1], null, [['nested']], {}]) {
+    assert.equal(parseResult({ ...JSON.parse(JSON.stringify(e2e)), failed_tests: bad }), undefined, JSON.stringify(bad));
+  }
+  const passed = commandResult('e2e', 1, { ...failed, status: 'pass' }, none, times, scrub, ATTEMPT, proof('passed'));
+  const unavailable = commandResult('e2e', 1, { ...failed, status: 'needs_human' }, none, times, scrub, ATTEMPT, proof('unavailable'));
+  const unproved = commandResult('e2e', 1, failed, none, times, scrub, ATTEMPT);
+  const tests = commandResult('tests', 1, failed, none, times, scrub, ATTEMPT, proof('failed'));
+  for (const other of [passed, unavailable, unproved, tests]) {
+    for (const value of [['x'], 'x', null]) {
+      assert.deepEqual(parseResult({ ...JSON.parse(JSON.stringify(other)), failed_tests: value }), other, `${other.step} ${other.command_proof?.outcome} ${JSON.stringify(value)}`);
+    }
+  }
+});
+
 test('attempt ids sort by start time, carry a unique suffix and fall back to now for an unreadable time', () => {
   const first = attemptId('2026-12-11T10:15:00.123Z');
   const second = attemptId('2026-12-11T10:15:00.124Z');

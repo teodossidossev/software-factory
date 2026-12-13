@@ -23,6 +23,7 @@ import { CheckStore, currentCheckSha256, TaskChecks } from '../src/task-check.js
 import { proposalId } from '../src/task-check-output.js';
 import { MAX_TASK_BYTES, parseFrontMatter, taskPoints, taskSha256 } from '../src/task-file.js';
 import { TicketHistory } from '../src/ticket-history.js';
+import { inspectWorkspaceEngine } from '../src/workspace-engine.js';
 import { act, CSP, fakeActions, fakeSetup, fetchRaw, openStream, type Reply, ticketRow, workspaceRow } from './support/dashboard-client.js';
 import { fixture, withDashboard } from './support/dashboard-state.js';
 import { call, newEnv, newRepo, runCli, script, serve, stop, temp, waitFor } from './support/harness.js';
@@ -1284,7 +1285,7 @@ test('dashboard setup end to end: sf workspace auto-planner switches it, and the
   }
 });
 
-test('dashboard engine: GET api/workspaces/<ws>/engine inspects with repeated canary tickets; POST switches with a strict body under the Origin check, the yes and the exact references; refusals by their codes; the rollback at once, a repeat changes nothing; without the operation lock no POST', async () => {
+test('dashboard engine: GET api/workspaces/<ws>/engine inspects with repeated canary tickets, each run\'s outcomes and the digest; POST switches with a strict body under the Origin check, the yes, the exact references and the preview\'s digest; a changed run 409; refusals by their codes; the rollback at once, a repeat changes nothing; without the operation lock no POST', async () => {
   const config = join(temp, 'dash-engine-config');
   await mkdir(join(config, 'software-factory'), { recursive: true });
   await mkdir(join(config, 'app'), { recursive: true });
@@ -1305,24 +1306,46 @@ test('dashboard engine: GET api/workspaces/<ws>/engine inspects with repeated ca
         await store.jobs.write({ ...store.job, workspace, ticket, state: 'ready_for_human_review', engine: 'workflow', canary_revision: 0, created_at: at, updated_at: at });
         refs.push(`${ticket}@${at}`);
       }
-      const read = JSON.parse((await fetchRaw(new URL('api/workspaces/software-factory/engine?canary=C-1&canary=C-2', base))).body);
+      const engineRead = async (workspace: string, query: string) => JSON.parse((await fetchRaw(new URL(`api/workspaces/${workspace}/engine?${query}`, base))).body);
+      const read = await engineRead('software-factory', 'canary=C-1&canary=C-2');
       assert.deepEqual([read.workspace, read.mode, read.revision, read.first_activation], ['software-factory', 'classic', 0, null]);
-      assert.deepEqual(read.canaries.map((item: { reference: string; eligible: boolean }) => [item.reference, item.eligible]), [[refs[0], true], [refs[1], true]]);
+      assert.deepEqual(read.canaries.map((item: { reference: string; eligible: boolean; outcomes: unknown[] }) => [item.reference, item.eligible, item.outcomes]), [[refs[0], true, []], [refs[1], true, []]]);
+      // The digest of the preview: the inspection's own; none for a single ticket.
+      assert.match(read.inspection_sha256, /^[0-9a-f]{64}$/);
+      assert.equal(read.inspection_sha256, (await inspectWorkspaceEngine('software-factory', ['C-1', 'C-2'], { root: store.state, configRoot: config })).inspection_sha256);
+      assert.equal((await engineRead('software-factory', 'canary=C-1')).inspection_sha256, null);
       assert.equal((await fetchRaw(new URL('api/workspaces/software-factory/engine?other=1', base))).status, 404);
       assert.equal((await fetchRaw(new URL('api/workspaces/web/engine', base))).status, 404);
       assert.equal((await fetchRaw(new URL('api/workspaces/software-factory/engine', base), { method: 'PUT' })).status, 405);
       const path = 'api/workspaces/software-factory/engine';
       assert.deepEqual(error(await act(base, path, { mode: 'classic' }, { headers: { origin: '' } })), { status: 403, code: 'invalid_origin' });
-      for (const body of [{ mode: 'workflow', canaries: refs.slice(0, 2) }, { mode: 'workflow', yes: false, canaries: refs.slice(0, 2) }, { mode: 'workflow', yes: true }, { mode: 'workflow', yes: true, canaries: refs.slice(0, 2), confirm: 'x' },
-        { mode: 'classic', yes: true }, { mode: 'other' }, {}, null]) {
+      const digest: string = read.inspection_sha256;
+      const any = 'f'.repeat(64);
+      for (const body of [{ mode: 'workflow', canaries: refs.slice(0, 2), inspection_sha256: digest }, { mode: 'workflow', yes: false, canaries: refs.slice(0, 2), inspection_sha256: digest },
+        { mode: 'workflow', yes: true, inspection_sha256: digest }, { mode: 'workflow', yes: true, canaries: refs.slice(0, 2), inspection_sha256: digest, confirm: 'x' },
+        { mode: 'classic', yes: true }, { mode: 'other' }, {}, null,
+        // The digest: required on a switch to workflow, 64 lowercase hexadecimal digits; never on the rollback.
+        { mode: 'workflow', yes: true, canaries: refs.slice(0, 2) }, { mode: 'workflow', yes: true, canaries: refs.slice(0, 2), inspection_sha256: digest.toUpperCase() },
+        { mode: 'workflow', yes: true, canaries: refs.slice(0, 2), inspection_sha256: digest.slice(1) }, { mode: 'workflow', yes: true, canaries: refs.slice(0, 2), inspection_sha256: `${digest}0` },
+        { mode: 'workflow', yes: true, canaries: refs.slice(0, 2), inspection_sha256: `${digest}\n` }, { mode: 'workflow', yes: true, canaries: refs.slice(0, 2), inspection_sha256: `${digest}\r\n` },
+        { mode: 'workflow', yes: true, canaries: refs.slice(0, 2), inspection_sha256: '' }, { mode: 'workflow', yes: true, canaries: refs.slice(0, 2), inspection_sha256: null },
+        { mode: 'workflow', yes: true, canaries: refs.slice(0, 2), inspection_sha256: 7 }, { mode: 'classic', inspection_sha256: digest }]) {
         assert.deepEqual(error(await act(base, path, body)), { status: 400, code: 'invalid_body' }, JSON.stringify(body));
       }
       assert.deepEqual(locked, []);
-      assert.deepEqual(error(await act(base, 'api/workspaces/app/engine', { mode: 'workflow', yes: true, canaries: refs.slice(2) })), { status: 409, code: 'factory_first_required' });
-      assert.deepEqual(error(await act(base, path, { mode: 'workflow', yes: true, canaries: [refs[0], 'C-2@2026-12-12T09:00:00.000Z'] })), { status: 409, code: 'canary_not_eligible' });
-      assert.deepEqual(error(await act(base, path, { mode: 'workflow', yes: true, canaries: [refs[0]] })), { status: 400, code: 'canary_count' });
-      assert.deepEqual(result(await act(base, path, { mode: 'workflow', yes: true, canaries: refs.slice(0, 2) })), { workspace: 'software-factory', mode: 'workflow', revision: 1, changed: true });
-      assert.deepEqual(result(await act(base, 'api/workspaces/app/engine', { mode: 'workflow', yes: true, canaries: refs.slice(2) })), { workspace: 'app', mode: 'workflow', revision: 1, changed: true });
+      assert.deepEqual(error(await act(base, 'api/workspaces/app/engine', { mode: 'workflow', yes: true, canaries: refs.slice(2), inspection_sha256: any })), { status: 409, code: 'factory_first_required' });
+      assert.deepEqual(error(await act(base, path, { mode: 'workflow', yes: true, canaries: [refs[0], 'C-2@2026-12-12T09:00:00.000Z'], inspection_sha256: any })), { status: 409, code: 'canary_not_eligible' });
+      assert.deepEqual(error(await act(base, path, { mode: 'workflow', yes: true, canaries: [refs[0]], inspection_sha256: any })), { status: 400, code: 'canary_count' });
+      // A run that changed since the preview (same reference, a prepared commit now): 409, nothing written.
+      const c2 = (await store.jobs.read('software-factory', 'C-2'))!;
+      await store.jobs.write({ ...c2, prepared_commit: 'b'.repeat(40) });
+      assert.deepEqual(error(await act(base, path, { mode: 'workflow', yes: true, canaries: refs.slice(0, 2), inspection_sha256: digest })), { status: 409, code: 'canary_inspection_changed' });
+      await assert.rejects(readFile(join(store.state, 'workspace-engines', 'software-factory.json')));
+      const fresh: string = (await engineRead('software-factory', 'canary=C-1&canary=C-2')).inspection_sha256;
+      assert.notEqual(fresh, digest);
+      assert.deepEqual(result(await act(base, path, { mode: 'workflow', yes: true, canaries: refs.slice(0, 2), inspection_sha256: fresh })), { workspace: 'software-factory', mode: 'workflow', revision: 1, changed: true });
+      const appDigest: string = (await engineRead('app', 'canary=A-2&canary=A-1')).inspection_sha256;
+      assert.deepEqual(result(await act(base, 'api/workspaces/app/engine', { mode: 'workflow', yes: true, canaries: refs.slice(2), inspection_sha256: appDigest })), { workspace: 'app', mode: 'workflow', revision: 1, changed: true });
       const settings = JSON.parse(await readFile(join(store.state, 'workspace-engines', 'software-factory.json'), 'utf8'));
       assert.deepEqual([settings.history[0].via, settings.history[0].actor, settings.history[0].canaries], ['dashboard', 'user', refs.slice(0, 2)]);
       assert.deepEqual(result(await act(base, path, { mode: 'classic' })), { workspace: 'software-factory', mode: 'classic', revision: 2, changed: true });

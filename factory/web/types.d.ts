@@ -623,6 +623,14 @@ interface EngineCanary {
   problem: string | null;
   review_fix: CanaryEvidence;
   e2e_failure: CanaryEvidence | null;
+  outcomes: EngineCanaryOutcome[];
+}
+
+// One attempt of a canary's run: src/workspace-engine.ts CanaryOutcome.
+interface EngineCanaryOutcome {
+  step: string;
+  attempt: string;
+  status: string;
 }
 
 // GET api/workspaces/<ws>/engine: src/workspace-engine.ts EngineInspection.
@@ -635,6 +643,7 @@ interface WorkspaceEngineView {
   e2e_configured: boolean;
   canaries: EngineCanary[];
   gaps: string[];
+  inspection_sha256: string | null;
 }
 
 // POST api/workspaces/<ws>/engine's result: src/workspace-engine.ts EngineWrite.

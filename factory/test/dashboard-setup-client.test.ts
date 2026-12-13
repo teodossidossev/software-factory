@@ -1736,15 +1736,20 @@ test('setup client: Create & plan uploads the images before it reads the link; a
 });
 
 // A workspace's engine as GET api/workspaces/<ws>/engine answers it.
-function engineView(mode: 'classic' | 'workflow', revision: number, canaries: Record<string, unknown>[] = [], gaps: string[] = []) {
-  return { workspace: 'software-factory', mode, revision, first_activation: revision > 0 ? { revision: 1, at: '2026-12-12T11:00:00.000Z' } : null, history: [], e2e_configured: true, canaries, gaps };
+function engineView(mode: 'classic' | 'workflow', revision: number, canaries: Record<string, unknown>[] = [], gaps: string[] = [], digest: string | null = null) {
+  return { workspace: 'software-factory', mode, revision, first_activation: revision > 0 ? { revision: 1, at: '2026-12-12T11:00:00.000Z' } : null, history: [], e2e_configured: true, canaries, gaps, inspection_sha256: digest };
 }
+const ENGINE_TESTS = '20261212T100500000Z-0000000a';
+const ENGINE_E2E = '20261212T100600000Z-0000000b';
 const engineCanary = (ticket: string, eligible = true) => ({
   ticket, reference: `${ticket}@2026-12-12T10:00:00.000Z`, state: 'ready_for_human_review', engine: 'workflow', canary_revision: 0, eligible, problem: eligible ? null : 'its job is needs_human',
   review_fix: ticket === 'C-1' ? 'seen' : 'none', e2e_failure: 'unavailable',
+  outcomes: ticket === 'C-1' ? [{ step: 'tests', attempt: ENGINE_TESTS, status: 'pass' }, { step: 'e2e', attempt: ENGINE_E2E, status: 'fail' }] : [],
 });
+const ENGINE_DIGEST = 'a'.repeat(64);
+const NEWER_DIGEST = 'b'.repeat(64);
 
-test('setup client: a workspace\'s Engine… shows its mode and revision; Preview reads the typed tickets as canaries with their references, evidence and advisory gaps; Switch to workflow posts the shown references only after the explicit yes; Roll back to classic is one action', async () => {
+test('setup client: a workspace\'s Engine… shows its mode and revision; Preview reads the typed tickets as canaries with their references, evidence, outcomes and advisory gaps; a mixed selection offers no switch; editing the tickets or a new Preview takes the yes away and an older answer is ignored; Switch to workflow posts the shown references and digest only after the explicit yes; Roll back to classic is one action', async () => {
   const page = await openPage([], [workspace('software-factory')], []);
   page.$('open-workspaces').click();
   named(items(page, 'workspace-list')[0]!, 'Engine…').click();
@@ -1755,6 +1760,9 @@ test('setup client: a workspace\'s Engine… shows its mode and revision; Previe
   await page.flush();
   const panel = (): FakeElement => items(page, 'workspace-list')[0]!.querySelector('.ws-engine')!;
   const find = (className: string): FakeElement | undefined => panel().all().find((element) => element.className === className);
+  // A boolean, not the element: a failed assert prints its values in depth, and an element reaches
+  // the whole fake page.
+  const confirmShown = (): boolean => find('ws-engine-confirm') !== undefined;
   assert.equal(find('ws-engine-mode')!.textContent, 'Engine: classic · revision 0 · never switched to workflow');
   assert.equal(buttons(panel()).some((button) => button.textContent === 'Switch to workflow'), false);
   const input = find('ws-engine-tickets')!;
@@ -1763,31 +1771,89 @@ test('setup client: a workspace\'s Engine… shows its mode and revision; Previe
   named(panel(), 'Preview').click();
   await page.flush();
   assert.equal(gets()[1]!.path, 'api/workspaces/software-factory/engine?canary=C-1&canary=C-2&canary=C-3');
+  // A mixed selection: its lines with their outcomes, the advisory gap, no digest and so no switch.
   gets()[1]!.respond(200, engineView('classic', 0, [engineCanary('C-1'), engineCanary('C-2'), engineCanary('C-3', false)], ['No eligible canary shows a failed e2e spec.']));
   await page.flush();
-  const lines = panel().all().filter((element) => element.tagName === 'LI').map((element) => element.textContent);
-  assert.deepEqual(lines, [
-    'C-1@2026-12-12T10:00:00.000Z · ready_for_human_review · eligible · review Fix: seen · failed e2e: unavailable',
-    'C-2@2026-12-12T10:00:00.000Z · ready_for_human_review · eligible · review Fix: none · failed e2e: unavailable',
-    'C-3@2026-12-12T10:00:00.000Z · ready_for_human_review · not eligible: its job is needs_human · review Fix: none · failed e2e: unavailable',
+  const lines = (): string[] => panel().all().filter((element) => element.tagName === 'LI').map((element) => element.textContent);
+  assert.deepEqual(lines(), [
+    `C-1@2026-12-12T10:00:00.000Z · ready_for_human_review · eligible · review Fix: seen · failed e2e: unavailable · outcomes: tests#${ENGINE_TESTS}=pass e2e#${ENGINE_E2E}=fail`,
+    'C-2@2026-12-12T10:00:00.000Z · ready_for_human_review · eligible · review Fix: none · failed e2e: unavailable · outcomes: none',
+    'C-3@2026-12-12T10:00:00.000Z · ready_for_human_review · not eligible: its job is needs_human · review Fix: none · failed e2e: unavailable · outcomes: none',
   ]);
+  assert.equal(find('ws-engine-gap hint')!.textContent, 'Advisory: No eligible canary shows a failed e2e spec.');
+  assert.equal(confirmShown(), false);
+  assert.equal(buttons(panel()).some((button) => button.textContent === 'Switch to workflow'), false);
+  // Two eligible runs with a digest: the yes names their references; Switch is off until it is ticked.
+  const typed = (text: string): void => {
+    const field = find('ws-engine-tickets')!;
+    field.value = text;
+    field.dispatch('input');
+  };
+  typed('C-1 C-2');
+  named(panel(), 'Preview').click();
+  await page.flush();
+  assert.equal(gets()[2]!.path, 'api/workspaces/software-factory/engine?canary=C-1&canary=C-2');
+  gets()[2]!.respond(200, engineView('classic', 0, [engineCanary('C-1'), engineCanary('C-2')], ['No eligible canary shows a failed e2e spec.'], ENGINE_DIGEST));
+  await page.flush();
   assert.equal(find('ws-engine-gap hint')!.textContent, 'Advisory: No eligible canary shows a failed e2e spec.');
   assert.match(find('ws-engine-confirm')!.textContent, /Yes: switch new claims of software-factory to the workflow engine on these runs: C-1@2026-12-12T10:00:00\.000Z, C-2@2026-12-12T10:00:00\.000Z$/);
   assert.equal(named(panel(), 'Switch to workflow').disabled, true);
   named(panel(), 'Switch to workflow').click();
   await page.flush();
   assert.equal(posts(page).length, 0);
-  const box = find('ws-engine-confirm')!.all().find((element) => element.tagName === 'INPUT')!;
-  box.checked = true;
-  box.dispatch('change');
+  const tick = (): void => {
+    const box = find('ws-engine-confirm')!.all().find((element) => element.tagName === 'INPUT')!;
+    box.checked = true;
+    box.dispatch('change');
+  };
+  tick();
+  assert.equal(named(panel(), 'Switch to workflow').disabled, false);
+  // Editing the tickets takes the yes and the switch away, even when typed back.
+  const staleSwitch = named(panel(), 'Switch to workflow');
+  typed('C-1 C-2 C-4');
+  assert.equal(confirmShown(), false);
+  assert.equal(buttons(panel()).some((button) => button.textContent === 'Switch to workflow'), false);
+  staleSwitch.click();
+  typed('C-1 C-2');
+  assert.equal(confirmShown(), false);
+  await page.flush();
+  assert.equal(posts(page).length, 0);
+  // A Preview answered after the tickets were edited while it was asked for, even when typed back
+  // before the answer: its lines show, but it previews nothing, so no yes and no switch.
+  named(panel(), 'Preview').click();
+  await page.flush();
+  typed('C-1 C-4');
+  typed('C-1 C-2');
+  gets()[3]!.respond(200, engineView('classic', 0, [engineCanary('C-1'), engineCanary('C-2')], [], ENGINE_DIGEST));
+  await page.flush();
+  assert.deepEqual(lines().map((line) => line.split(' · ')[0]), ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z']);
+  assert.equal(confirmShown(), false);
+  assert.equal(buttons(panel()).some((button) => button.textContent === 'Switch to workflow'), false);
+  // Two Previews: no switch while they are asked for; the older answer, coming last, is ignored.
+  named(panel(), 'Preview').click();
+  await page.flush();
+  assert.equal(buttons(panel()).some((button) => button.textContent === 'Switch to workflow'), false);
+  named(panel(), 'Preview').click();
+  await page.flush();
+  assert.equal(gets().length, 6);
+  gets()[5]!.respond(200, engineView('classic', 0, [engineCanary('C-1'), engineCanary('C-2')], [], NEWER_DIGEST));
+  await page.flush();
+  gets()[4]!.respond(200, engineView('classic', 0, [engineCanary('C-1'), engineCanary('C-3', false)], [], null));
+  await page.flush();
+  assert.deepEqual(lines().map((line) => line.split(' · ')[0]), ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z']);
+  // The new preview's yes starts unticked.
+  assert.equal(named(panel(), 'Switch to workflow').disabled, true);
+  tick();
   named(panel(), 'Switch to workflow').click();
   named(panel(), 'Switch to workflow').click();
   await page.flush();
   assert.equal(posts(page).length, 1);
-  assert.deepEqual([posts(page)[0]!.path, JSON.parse(posts(page)[0]!.body!)], ['api/workspaces/software-factory/engine', { mode: 'workflow', yes: true, canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'] }]);
+  assert.deepEqual([posts(page)[0]!.path, JSON.parse(posts(page)[0]!.body!)], ['api/workspaces/software-factory/engine', {
+    mode: 'workflow', yes: true, canaries: ['C-1@2026-12-12T10:00:00.000Z', 'C-2@2026-12-12T10:00:00.000Z'], inspection_sha256: NEWER_DIGEST,
+  }]);
   posts(page)[0]!.respond(200, { ok: true, result: { workspace: 'software-factory', mode: 'workflow', revision: 1, changed: true } });
   await page.flush();
-  gets()[2]!.respond(200, engineView('workflow', 1));
+  gets()[6]!.respond(200, engineView('workflow', 1));
   await page.flush();
   assert.equal(find('status ok')!.textContent, 'software-factory: workflow engine, revision 1. New claims run it from now on.');
   assert.equal(find('ws-engine-mode')!.textContent, 'Engine: workflow · revision 1 · first switched to workflow at revision 1 (2026-12-12T11:00:00.000Z)');
@@ -1797,7 +1863,7 @@ test('setup client: a workspace\'s Engine… shows its mode and revision; Previe
   assert.deepEqual([posts(page)[1]!.path, JSON.parse(posts(page)[1]!.body!)], ['api/workspaces/software-factory/engine', { mode: 'classic' }]);
   posts(page)[1]!.respond(409, { ok: false, error: { code: 'engine_settings_invalid', message: 'workspace-engines/software-factory.json is not valid; fix or remove it (missing is classic).' } });
   await page.flush();
-  gets()[3]!.respond(200, engineView('workflow', 1));
+  gets()[7]!.respond(200, engineView('workflow', 1));
   await page.flush();
   assert.equal(find('status error')!.textContent, 'engine_settings_invalid: workspace-engines/software-factory.json is not valid; fix or remove it (missing is classic).');
   named(panel(), 'Close').click();

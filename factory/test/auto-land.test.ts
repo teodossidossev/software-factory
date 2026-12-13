@@ -1400,6 +1400,37 @@ test('auto_land: a classic job reviewed on an older main lands when its prepared
   assert.equal(await blank.land.evidence(blank.job, blank.r.workspace, m.prepared), undefined);
 });
 
+test('auto_land: a classic job whose test and e2e passed on the prepared commit\'s tree (test_merged) lands that commit, the e2e tree from its attachment alone, evidence: []; the workflow engine still needs the reviewed tree', async () => {
+  const m = await movedMain();
+  const preparedTree = git(m.w.repo, 'rev-parse', `${m.prepared}^{tree}`).trim();
+  assert.notEqual(preparedTree, m.tree, 'main moved: the trees differ');
+  const { r, job, logged, land } = await movedJob(m, m.prepared, classicPasses(preparedTree));
+  for (const check of ['tests', 'e2e'] as const) {
+    const record = (await r.jobs.readTests(WS, 'SF-1', 1, check))!;
+    assert.equal(record.workflow_result!.tree, preparedTree, check);
+    assert.deepEqual((await readCommandAttempt(r.jobs, job, check, 1, record.workflow_result!.attempt))?.evidence, [], check);
+  }
+  assert.equal((await r.jobs.readTests(WS, 'SF-1', 1, 'tests'))!.tree, preparedTree);
+  assert.equal((await r.jobs.readTests(WS, 'SF-1', 1, 'e2e'))!.tree, undefined, 'the e2e record names its tree in its attachment only');
+  await land.pass();
+  await land.pass();
+  const id = landingId({ workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: m.prepared });
+  assert.deepEqual(r.calls, [`create ${id.slice(0, 8)}`, `merge ${m.prepared.slice(0, 8)}`, 'mark', 'archive'], logged.join('\n'));
+  assert.deepEqual(logged, []);
+  // Each check proved on either eligible tree: the test on the reviewed tree, the e2e on the prepared one.
+  const mixed = await movedJob(m, m.prepared, async (jobs, job) => {
+    await putCommand(jobs, job, 'tests', testsPass(m.tree), m.tree, undefined);
+    await putCommand(jobs, job, 'e2e', e2ePass(), preparedTree, undefined);
+  });
+  assert.equal(await mixed.land.evidence(mixed.job, mixed.r.workspace, m.prepared), undefined);
+  // The workflow engine's unified results prove a pass on the reviewed tree only, evidence files or not.
+  const workflow = await movedJob(m, m.prepared, async (jobs, job) => {
+    await putCommand(jobs, job, 'tests', testsPass(preparedTree), preparedTree, 'ok 1\n');
+    await putCommand(jobs, job, 'e2e', e2ePass(), preparedTree, 'ok 1\n');
+  }, { engine: 'workflow' });
+  assert.match((await workflow.land.evidence(workflow.job, workflow.r.workspace, m.prepared)) ?? '', /^the test command has no proved pass \(/);
+});
+
 test('auto_land: a submodule pointer counts in both changes, whatever the checkout\'s settings ignore: another prepared pointer is refused, the reviewed one lands', async () => {
   const m = await movedMain();
   const repo = m.w.repo;
@@ -1438,6 +1469,17 @@ test('auto_land: a submodule pointer counts in both changes, whatever the checko
 test('auto_land: a changed prepared diff, a missing object or base, a failed, missing or outputless run, a wrong tree and a stale command each leave the classic job ready with no claim, their reason logged once', async () => {
   const m = await movedMain();
   const missingTarget = 'f'.repeat(40);
+  const preparedTree = git(m.w.repo, 'rev-parse', `${m.prepared}^{tree}`).trim();
+  const targetTree = git(m.w.repo, 'rev-parse', `${m.target}^{tree}`).trim();
+  assert.equal(new Set([m.tree, preparedTree, targetTree]).size, 3, 'three distinct trees');
+  // A test record on one tree whose attachment names another (the step's writer drops such a tree: a record edited or
+  // left by an older factory), the e2e passed on the reviewed tree.
+  const splitTests = (recordTree: string, attachedTree: string) => async (jobs: JobStore, job: Job): Promise<void> => {
+    await putCommand(jobs, job, 'tests', testsPass(recordTree), recordTree, undefined);
+    const record = (await jobs.readTests(WS, 'SF-1', 1, 'tests'))!;
+    await jobs.writeTests(WS, 'SF-1', 1, { ...record, workflow_result: { ...record.workflow_result!, tree: attachedTree } }, 'tests');
+    await putCommand(jobs, job, 'e2e', e2ePass(), m.tree, undefined);
+  };
   const cases: Array<[string, () => Promise<Moved>]> = [
     ['the prepared change differs from the reviewed change', () => movedJob(m, m.changed, classicPasses(m.tree))],
     ['the prepared change differs from the reviewed change', () => movedJob(m, m.spaced, classicPasses(m.tree))],
@@ -1454,15 +1496,17 @@ test('auto_land: a changed prepared diff, a missing object or base, a failed, mi
       await putCommand(jobs, job, 'tests', testsPass(m.tree), m.tree, undefined);
       await putCommand(jobs, job, 'e2e', e2ePass({ output: '' }), m.tree, undefined);
     })],
-    // The prepared commit's own tree is no reviewed tree: a run there proves nothing.
+    // A tree that is neither the reviewed nor the prepared one (main's moved tree): a run there proves nothing.
     ['the test command has no proved pass (its run was on another tree than the reviewed one)', () => movedJob(m, m.prepared, async (jobs, job) => {
-      const preparedTree = git(m.w.repo, 'rev-parse', `${m.prepared}^{tree}`).trim();
-      await putCommand(jobs, job, 'tests', testsPass(preparedTree), preparedTree, undefined);
+      await putCommand(jobs, job, 'tests', testsPass(targetTree), targetTree, undefined);
       await putCommand(jobs, job, 'e2e', e2ePass(), m.tree, undefined);
     })],
+    // A record and its attachment on two eligible trees, either way round, bind no run to one tree.
+    ['the test command has no proved pass (its run was on another tree than the reviewed one)', () => movedJob(m, m.prepared, splitTests(m.tree, preparedTree))],
+    ['the test command has no proved pass (its run was on another tree than the reviewed one)', () => movedJob(m, m.prepared, splitTests(preparedTree, m.tree))],
     ['the e2e command has no proved pass (its run was on another tree than the reviewed one)', () => movedJob(m, m.prepared, async (jobs, job) => {
       await putCommand(jobs, job, 'tests', testsPass(m.tree), m.tree, undefined);
-      await putCommand(jobs, job, 'e2e', e2ePass(), git(m.w.repo, 'rev-parse', `${m.target}^{tree}`).trim(), undefined);
+      await putCommand(jobs, job, 'e2e', e2ePass(), targetTree, undefined);
     })],
     ['the test command has no proved pass (its run had another command than the one configured now)', () => movedJob(m, m.prepared, async (jobs, job) => {
       await putCommand(jobs, job, 'tests', testsPass(m.tree, { command: 'npm run old-test' }), m.tree, undefined);

@@ -8,16 +8,19 @@
 // (PLAIN_NAME), its literal model when it has a model ID's shape (MODEL_ID). A workflow the loader
 // refuses is a fixed diagnostic: the file's label in the settings folder or the template's name, the first
 // problem's line and column and how many problems there are, never a message, a field path or an
-// excerpt of the input (an unknown field's path would quote its key).
+// excerpt of the input (an unknown field's path would quote its key). The template's planning goes
+// as the template has it (an overlay cannot set it): each stage's settings by name with the
+// repository code that reads them and what it records with the code that writes it, for the
+// stage's detail, and a loop's cap with the workspace's value of it, never another setting's value.
 //
 // The flow goes out flat: every node in depth-first child order (the flow's own group first), each
 // with its parent's ID, and a condition as words, so the page's types (web/types.d.ts) stay
 // finite for their check against these.
 import { isMap, isSeq, LineCounter, parseDocument, stringify, type YAMLMap } from 'yaml';
-import { configDir, loadRegistry, WORKSPACE_NAME_PATTERN } from './registry.js';
+import { configDir, loadRegistry, WORKSPACE_NAME_PATTERN, type WorkspaceEntry } from './registry.js';
 import { type LoadedWorkflow, loadWorkflow, WorkflowError } from './workflow.js';
 import { isBackward, place } from './workflow-graph.js';
-import { type Cap, type CapSetting, type FLOORS, isGroup, type Limits, type Node, type Predicate, type Status, type Step, type Template } from './workflow-schema.js';
+import { type Cap, type CapSetting, type FLOORS, isGroup, type Limits, type Node, type Planning, type Predicate, type Status, type Step, type Template } from './workflow-schema.js';
 
 // A group: its kind, a parallel group's join rule (null for a sequential one) and the group it is
 // in (null for the flow's own).
@@ -85,15 +88,37 @@ export type WorkflowViewLimits = {
   gate_token_budget: { tokens_per_block: number; changed_lines_per_block: number } | null;
 };
 
+// A planning stage as the Planning band shows it (the template's planning, src/workflow-schema.ts):
+// its executors' kinds and handlers, user (one of them is human: the user's own stage), the stage
+// it runs within (null for a top-level one), and its loop with the cap's setting resolved for the
+// workspace (rounds: the workspace's value, null when the workspace does not set it).
+export type WorkflowViewPlanningStage = {
+  id: string;
+  label: string;
+  executors: Array<{ kind: 'agent' | 'command' | 'builtin' | 'human'; handler: string }>;
+  user: boolean;
+  within: string | null;
+  optional: boolean;
+  when: string;
+  does: string;
+  facts: Array<{ label: string; value: string }>;
+  settings: Array<{ name: string; readers: string[] }>;
+  records: Array<{ name: string; writers: string[] }>;
+  loop: { to: string; cap: string; rounds: number | null } | null;
+};
+export type WorkflowViewPlanning = { note: string; stages: WorkflowViewPlanningStage[] };
+
 // file: the first problem's file, when it is the overlay's label (workflows/<workspace>.yaml) or a
 // template's (<id>.yaml), else null (a failure that is not the loader's included); line and
 // column: the first problem's, when known.
 export type WorkflowViewDiagnostic = { message: string; file: string | null; line: number | null; column: number | null; problems: number };
 
-// nodes: the flow, flat (above); lines: each step's one-based first and last line in yaml.
+// nodes: the flow, flat (above); lines: each step's one-based first and last line in yaml;
+// planning: the template's stages before the job, null when it describes none.
 export type WorkflowViewSelection =
   | {
     workspace: string; state: 'ok'; template_id: string; schema_version: 1; overlay: boolean;
+    planning: WorkflowViewPlanning | null;
     nodes: WorkflowViewNode[]; transitions: WorkflowViewTransition[]; limits: WorkflowViewLimits;
     yaml: string; lines: Record<string, { start: number; end: number }>;
   }
@@ -308,21 +333,41 @@ function diagnosticOf(error: unknown, workspace: string): WorkflowViewDiagnostic
 
 export type WorkflowViewProjection = Extract<WorkflowViewSelection, { state: 'ok' }>;
 
+// The template's planning copied field by field, each loop's cap resolved from the workspace's
+// registry entry: plan_revision.rounds is the only cap known; any other, a workspace without it
+// or no entry gives null. The planning is described only: nothing here runs it.
+function planningOf(planning: Planning, entry: WorkspaceEntry | undefined): WorkflowViewPlanning {
+  const capValue = (cap: string): number | null => (cap === 'plan_revision.rounds' ? entry?.plan_revision?.rounds ?? null : null);
+  return {
+    note: planning.note,
+    stages: planning.stages.map((stage) => ({
+      id: stage.id, label: stage.label, executors: stage.executors.map(({ kind, handler }) => ({ kind, handler })),
+      user: stage.executors.some((executor) => executor.kind === 'human'), within: stage.within ?? null, optional: stage.optional ?? false,
+      when: stage.when, does: stage.does, facts: (stage.facts ?? []).map(({ label, value }) => ({ label, value })),
+      settings: (stage.settings ?? []).map(({ name, readers }) => ({ name, readers: [...readers] })),
+      records: (stage.records ?? []).map(({ name, writers }) => ({ name, writers: [...writers] })),
+      loop: stage.loop === undefined ? null : { to: stage.loop.to, cap: stage.loop.cap, rounds: capValue(stage.loop.cap) },
+    })),
+  };
+}
+
 // A loaded workflow's projection, as the page shows it: the effective workflow (loaded.workflow)
-// copied by the allowlist above. The Workflow page's read and the editor's Preview and Save
-// (src/workflow-overlay.ts) answer the same projection.
-export function projectWorkflowView(workspace: string, loaded: LoadedWorkflow): WorkflowViewProjection {
+// copied by the allowlist above, with the template's planning and its caps resolved from the
+// workspace's registry entry (entry; without it every cap is null). The Workflow page's read and
+// the editor's Preview and Save (src/workflow-overlay.ts) answer the same projection.
+export function projectWorkflowView(workspace: string, loaded: LoadedWorkflow, entry?: WorkspaceEntry): WorkflowViewProjection {
   const { workflow } = loaded;
   const edges = transitionsOf(workflow);
   const shownLimits = limitsOf(workflow.limits);
   const yaml = stringify(definition(workflow, edges, shownLimits), { indent: 2, lineWidth: 0 });
   return {
     workspace, state: 'ok', template_id: workflow.id, schema_version: workflow.schema_version, overlay: loaded.overlay !== undefined,
+    planning: workflow.planning === undefined ? null : planningOf(workflow.planning, entry),
     nodes: nodesOf(workflow.flow, null, workflow), transitions: edges, limits: shownLimits, yaml, lines: stepLines(yaml),
   };
 }
 
-async function selection(workspace: string, configRoot: string): Promise<WorkflowViewSelection> {
+async function selection(workspace: string, configRoot: string, entry: WorkspaceEntry): Promise<WorkflowViewSelection> {
   let loaded: LoadedWorkflow;
   try {
     loaded = await loadWorkflow(workspace, configRoot);
@@ -333,7 +378,7 @@ async function selection(workspace: string, configRoot: string): Promise<Workflo
     }
     return { workspace, state: 'invalid', diagnostic: diagnosticOf(error, workspace) };
   }
-  return projectWorkflowView(workspace, loaded);
+  return projectWorkflowView(workspace, loaded, entry);
 }
 
 // The registered workspaces, sorted, and the selection: the named workspace, else the first; none
@@ -351,5 +396,5 @@ export async function readWorkflowView(workspace?: string, configRoot: string = 
     return undefined;
   }
   const chosen = workspace ?? names[0];
-  return { workspaces: names, selection: chosen === undefined ? null : await selection(chosen, configRoot), can_edit_overlay: canEdit };
+  return { workspaces: names, selection: chosen === undefined ? null : await selection(chosen, configRoot, registry.workspaces[chosen]!), can_edit_overlay: canEdit };
 }

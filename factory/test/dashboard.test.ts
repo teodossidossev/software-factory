@@ -110,8 +110,9 @@ test('dashboard: token, static files with the security headers, 404 and 405 with
     // Review results section, review-results.js, right after last-review.js; SF-363: the Goals
     // page, goals.js, right after reports.js; SF-403: the Workflow page, workflow-graph.js and
     // workflow-view.js, right after goals.js; SF-404: the workflow editor, workflow-editor.js, right
-    // after workflow-view.js).
-    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'pin-selector.js', 'job-screens.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'board.js', 'coordinator.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'goals.js', 'workflow-graph.js', 'workflow-view.js', 'workflow-editor.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'engine.js', 'skills.js', 'health.js', 'pins.js', 'main.js']);
+    // after workflow-view.js; SF-411: the Workflow page's Planning band, workflow-planning.js, right
+    // after workflow-graph.js).
+    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'pin-selector.js', 'job-screens.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'board.js', 'coordinator.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'goals.js', 'workflow-graph.js', 'workflow-planning.js', 'workflow-view.js', 'workflow-editor.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'engine.js', 'skills.js', 'health.js', 'pins.js', 'main.js']);
     // SF-136: every script of DASHBOARD_SCRIPTS is served as JavaScript, each with its own text (its
     // header names it); SF-137: none is longer than 2,500 lines.
     for (const file of DASHBOARD_SCRIPTS) {
@@ -699,9 +700,21 @@ test('dashboard (SF-403): GET api/workflows: the registered workspaces sorted an
       assert.ok(webYaml.slice(web.selection.lines.fix.start - 1, web.selection.lines.fix.end).some((line) => line.trim() === 'model: anthropic/claude-opus-4.5'));
       assert.deepEqual(webYaml.slice(web.selection.lines.simplify.start - 1, web.selection.lines.simplify.end).map((line) => line.trim()).filter((line) => line.startsWith('enabled') || line.startsWith('optional')), ['optional: true', 'enabled: false']);
       assert.ok(webYaml.includes('  commands:') && webYaml.includes('    - lint'), 'the command bindings by name');
+      // The template's planning names the settings its stages read, for a stage's detail
+      // (SF_REVIEW_EFFORT among them); no other part of the answer names a setting.
+      const planningSettings = (body: string): string[] => JSON.parse(body).selection.planning.stages.flatMap((stage: { settings: Array<{ name: string }> }) => stage.settings.map((setting) => setting.name));
+      const withoutPlanningSettings = (body: string): string => {
+        const value = JSON.parse(body);
+        for (const stage of value.selection.planning.stages) {
+          stage.settings = [];
+        }
+        return JSON.stringify(value);
+      };
+      assert.ok(planningSettings(first.body).includes('SF_REVIEW_EFFORT') && planningSettings(webReply.body).includes('SF_REVIEW_EFFORT'));
       for (const secret of [...WORKFLOW_SECRETS, temp, config]) {
-        assert.ok(!webReply.body.includes(secret), secret);
-        assert.ok(!first.body.includes(secret), secret);
+        assert.ok(!withoutPlanningSettings(webReply.body).includes(secret), secret);
+        assert.ok(!withoutPlanningSettings(first.body).includes(secret), secret);
+        assert.ok(secret.startsWith('SF_') || (!webReply.body.includes(secret) && !first.body.includes(secret)), secret);
       }
       // Isolation: web's overlay never reaches app's workflow.
       assert.ok(!first.body.includes('"lint"') && !classic.selection.yaml.includes('lint'));

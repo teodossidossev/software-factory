@@ -1288,11 +1288,35 @@ interface WorkflowViewDiagnostic {
   problems: number;
 }
 
+// A planning stage: src/dashboard-workflow.ts WorkflowViewPlanningStage (user: a human executor;
+// within: null for a top-level stage; loop.rounds: the workspace's value of the cap, or null).
+interface WorkflowViewPlanningStage {
+  id: string;
+  label: string;
+  executors: Array<{ kind: 'agent' | 'command' | 'builtin' | 'human'; handler: string }>;
+  user: boolean;
+  within: string | null;
+  optional: boolean;
+  when: string;
+  does: string;
+  facts: Array<{ label: string; value: string }>;
+  settings: Array<{ name: string; readers: string[] }>;
+  records: Array<{ name: string; writers: string[] }>;
+  loop: { to: string; cap: string; rounds: number | null } | null;
+}
+
+// The template's planning: src/dashboard-workflow.ts WorkflowViewPlanning.
+interface WorkflowViewPlanning {
+  note: string;
+  stages: WorkflowViewPlanningStage[];
+}
+
 // The selected workspace's workflow: src/dashboard-workflow.ts WorkflowViewSelection (nodes: the
-// flow in depth-first child order, the flow's own group first).
+// flow in depth-first child order, the flow's own group first; planning: null without one).
 type WorkflowViewSelection =
   | {
     workspace: string; state: 'ok'; template_id: string; schema_version: 1; overlay: boolean;
+    planning: WorkflowViewPlanning | null;
     nodes: WorkflowViewNode[]; transitions: WorkflowViewTransition[]; limits: WorkflowViewLimits;
     yaml: string; lines: Record<string, { start: number; end: number }>;
   }

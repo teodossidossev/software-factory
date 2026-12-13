@@ -10,7 +10,9 @@
 // workflow as the server projects it). The inspector says where a model and effort come from. The selection from
 // the graph and from the step buttons (Arrow keys too) is the same in the graph, the inspector and
 // the Definition pane's lines; closing the inspector puts the focus back on the step's button.
-// Script checks, not browser acceptance.
+// The Planning band of workflow-planning.js above the job and the Start gate: the stages on one
+// rail, the actors' tags and dots, sub-steps, the loop's bracket and label, IDs behind their toggle,
+// settings only in a stage's detail. Script checks, not browser acceptance.
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -62,7 +64,7 @@ function appSelection() {
     stepNode('commit', 'job', { executor: 'builtin', executor_kind: 'builtin' }),
   ];
   return {
-    workspace: 'app', state: 'ok', template_id: 'classic', schema_version: 1, overlay: true, nodes, limits: LIMITS,
+    workspace: 'app', state: 'ok', template_id: 'classic', schema_version: 1, overlay: true, planning: null, nodes, limits: LIMITS,
     transitions: [
       { id: 'review_fix', from: 'review_round', status: 'findings', to: 'fix', when: null, cap: { setting: 'SF_MAX_ITERATIONS' }, direction: 'backward' },
       // From the left branch of review_round, with the checks branch beside it.
@@ -79,7 +81,7 @@ function appSelection() {
 // web: a different definition, two steps and no transitions.
 function webSelection() {
   return {
-    workspace: 'web', state: 'ok', template_id: 'classic', schema_version: 1, overlay: false, limits: LIMITS, transitions: [],
+    workspace: 'web', state: 'ok', template_id: 'classic', schema_version: 1, overlay: false, planning: null, limits: LIMITS, transitions: [],
     nodes: [groupNode('job', 'sequential', null), stepNode('build', 'job'), stepNode('ship', 'job', { executor: 'human', executor_kind: 'human' })],
     ...yamlOf(['build', 'ship']),
   };
@@ -263,7 +265,7 @@ test('workflow client: the graph keeps the declared order, a parallel group betw
 test('workflow client: a step box is as wide as its longest line and holds its marks on a line of their own; long IDs never overlap a sibling branch', async () => {
   const long = 'a_very_long_step_identifier_that_goes_on_and_on_and_on';
   const page = await openWorkflow({
-    workspace: 'app', state: 'ok', template_id: 'classic', schema_version: 1, overlay: true, limits: LIMITS, transitions: [],
+    workspace: 'app', state: 'ok', template_id: 'classic', schema_version: 1, overlay: true, planning: null, limits: LIMITS, transitions: [],
     nodes: [
       groupNode('job', 'sequential', null),
       groupNode('round', 'parallel', 'job'),
@@ -304,7 +306,7 @@ test('workflow client: a group\'s frame is at least as wide as its label; long g
   const outer = 'a_parallel_group_with_a_very_long_identifier_indeed_that_keeps_going';
   const inner = 'a_nested_sequence_whose_identifier_is_much_longer_than_its_steps';
   const page = await openWorkflow({
-    workspace: 'app', state: 'ok', template_id: 'classic', schema_version: 1, overlay: true, limits: LIMITS, transitions: [],
+    workspace: 'app', state: 'ok', template_id: 'classic', schema_version: 1, overlay: true, planning: null, limits: LIMITS, transitions: [],
     nodes: [
       groupNode('job', 'sequential', null),
       groupNode(outer, 'parallel', 'job'),
@@ -600,6 +602,91 @@ test('workflow client: the classic workflow as the server projects it: tests_fix
   } finally {
     await rm(config, { recursive: true, force: true });
   }
+});
+
+// The text a node shows: its own and its children's, a hidden element's left out.
+const shownText = (node: FakeElement): string => (node.hidden ? '' : node.children.map((child) => ('tagName' in child ? shownText(child as FakeElement) : child.textContent)).join(''));
+
+test('workflow client: the Planning band above the job and the Start gate, from the classic projection: the stages in order on one rail, actors as tags, the user\'s ring and the optional dashed dots, sub-steps indented, the loop\'s bracket and label with the workspace\'s rounds; IDs behind Show step IDs; settings only in a stage\'s detail', async () => {
+  const config = await mkdtemp(join(tmpdir(), 'sf-workflow-planning-'));
+  try {
+    await saveRegistry({ workspaces: { app: { read_checkout: '/srv/app', plan_revision: { rounds: 2 } }, web: { read_checkout: '/srv/web' } } }, config);
+    const data = await readWorkflowView(undefined, config);
+    assert.ok(data?.selection?.state === 'ok');
+    const page = await openWorkflow(data.selection);
+    // The band, then the gate, then the job's panes as before.
+    assert.deepEqual((body(page).children as FakeElement[]).map((node) => node.className).slice(0, 3), ['wp-band', 'wp-gate', 'wf-main']);
+    const band = root(page).querySelector('.wp-band')!;
+    assert.equal(band.getAttribute('aria-label'), 'Planning');
+    assert.deepEqual([band.querySelector('h3')!.textContent, band.querySelector('.wp-note')!.textContent], ['Planning', 'before Start, nothing touches the code yet']);
+    const rows = band.querySelectorAll('.wp-stage');
+    assert.deepEqual(rows.map((row) => row.dataset.wpstage), ['request', 'planner_session', 'task_check', 'plan_revision', 'approval', 'queue']);
+    const row = (id: string): FakeElement => band.querySelectorAll('[data-wpstage]').find((node) => node.dataset.wpstage === id)!;
+    assert.deepEqual(row('planner_session').querySelectorAll('.wp-sub').map((node) => node.dataset.wpstage), ['grill', 'prototype', 'write_task']);
+    assert.deepEqual(row('task_check').querySelectorAll('.wp-sub').map((node) => node.dataset.wpstage), ['points']);
+    // The labels in order, each followed by its ID, the IDs hidden until Show step IDs.
+    const names = band.querySelectorAll('.wp-name');
+    assert.deepEqual(names.map((node) => node.textContent), ['Request', 'Planner session', 'Grill', 'Prototype', 'Write the plan', 'Plan check', 'Story points', 'Plan revision', 'Approve the plan', 'Queue']);
+    const ids = band.querySelectorAll('.wp-id');
+    assert.deepEqual(ids.map((node) => node.textContent), ['request', 'planner_session', 'grill', 'prototype', 'write_task', 'task_check', 'points', 'plan_revision', 'approval', 'queue']);
+    assert.ok(names.every((name, index) => name.parentNode!.children.indexOf(ids[index]!) === name.parentNode!.children.indexOf(name) + 1));
+    assert.ok(ids.every((node) => node.hidden));
+    const toggle = band.querySelector('input')!;
+    assert.deepEqual([toggle.type, toggle.checked, shownText(band.querySelector('.wp-toggle')!)], ['checkbox', false, ' Show step IDs']);
+    toggle.checked = true;
+    toggle.dispatch('change');
+    assert.ok(ids.every((node) => !node.hidden));
+    toggle.checked = false;
+    toggle.dispatch('change');
+    assert.ok(ids.every((node) => node.hidden));
+    // Who acts, as tags in the actors' tokens; the dots: the user's a ring, an optional one dashed.
+    const tags = (id: string): string[] => row(id).querySelector('.wp-title')!.querySelectorAll('.wp-tag').map((node) => `${node.textContent}:${node.className.replace('wp-tag wp-a-', '')}`);
+    assert.deepEqual(['request', 'planner_session', 'task_check', 'points', 'plan_revision', 'queue'].map(tags), [
+      ['You:you'], ['ChatGPT:chatgpt', 'Claude:claude'], ['Claude:claude', 'Codex:codex'], ['Claude:claude', 'Factory:factory'], ['Codex:codex'], ['Factory:factory'],
+    ]);
+    const dot = (id: string): string => row(id).querySelector('.wp-dot')!.className;
+    assert.deepEqual(['request', 'planner_session', 'grill', 'prototype', 'approval', 'queue'].map(dot), [
+      'wp-dot wp-ring wp-a-you', 'wp-dot wp-fill wp-a-chatgpt', 'wp-dot wp-ring wp-a-you wp-subdot', 'wp-dot wp-optional wp-a-claude wp-subdot', 'wp-dot wp-ring wp-a-you', 'wp-dot wp-fill wp-a-factory',
+    ]);
+    assert.match(row('task_check').querySelector('.wp-when')!.textContent, /^60 seconds after the plan last changed/);
+    // The loop: its bracket from plan_revision back to task_check, in the plan check's colour; its label in the stage.
+    assert.deepEqual(rows.map((node) => node.querySelector('.wp-loop')?.className ?? null), [null, null, 'wp-loop wp-loop-head wp-a-claude', 'wp-loop wp-loop-tail wp-a-claude', null, null]);
+    assert.equal(row('plan_revision').querySelector('.wp-looplabel')!.textContent, '↺ Back to the plan check, up to 2 rounds');
+    // No setting is named on the canvas; a stage's name opens its detail, which holds them.
+    const canvas = shownText(band);
+    for (const name of ['SF_', 'plan_revision.rounds', 'auto_queue', 'auto_planner', 'issue_import', 'factory/src']) {
+      assert.ok(!canvas.includes(name), name);
+    }
+    const revision = names.find((node) => node.dataset.wpstage === 'plan_revision')!;
+    assert.equal(revision.getAttribute('aria-expanded'), 'false');
+    revision.click();
+    const detail = row('plan_revision').querySelector('.wp-detail')!;
+    assert.deepEqual([revision.getAttribute('aria-expanded'), revision.getAttribute('aria-controls'), detail.id, detail.hidden], ['true', 'wp-detail-plan_revision', 'wp-detail-plan_revision', false]);
+    assert.match(shownText(detail), /plan_revision\.rounds.*read by resolveWorkspace \(factory\/src\/registry\.ts\), factory\/src\/plan-revision\.ts/);
+    revision.click();
+    assert.deepEqual([revision.getAttribute('aria-expanded'), detail.hidden], ['false', true]);
+    // The approval's detail: no setting, and what it records with the code that writes it.
+    names.find((node) => node.dataset.wpstage === 'approval')!.click();
+    const approval = shownText(row('approval').querySelector('.wp-detail')!);
+    assert.match(approval, /^It reads no setting\.What it records, and the code that writes it\.the approval of the saved revision, with its sha256, in the ticket's Historywritten by approvePlan \(factory\/src\/plan-approval\.ts\)/);
+    assert.ok(!shownText(row('task_check')).includes('CheckStore'), 'records only in the detail');
+    // The gate: a dark pill and its words.
+    const gate = root(page).querySelector('.wp-gate')!;
+    assert.deepEqual([gate.querySelector('.wp-pill')!.textContent, gate.querySelector('.wp-gatenote')!.textContent], ['Start', 'the queue starts the job in its own worktree']);
+    // A workspace without plan_revision: the loop is off there.
+    const web = await readWorkflowView('web', config);
+    assert.ok(web?.selection?.state === 'ok');
+    const other = await openWorkflow(web.selection);
+    assert.deepEqual(root(other).querySelectorAll('.wp-looplabel').map((node) => node.textContent), ['↺ Back to the plan check; off in this workspace']);
+  } finally {
+    await rm(config, { recursive: true, force: true });
+  }
+});
+
+test('workflow client: a workflow without planning has no band and no gate', async () => {
+  const page = await openWorkflow();
+  assert.deepEqual([root(page).querySelector('.wp-band'), root(page).querySelector('.wp-gate')], [null, null]);
+  assert.equal((body(page).children as FakeElement[])[0]!.className, 'wf-main');
 });
 
 // ---------- SF-404: the overlay's editor (workflow-editor.js) ----------

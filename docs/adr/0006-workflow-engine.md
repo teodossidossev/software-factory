@@ -169,6 +169,8 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 - `sf smoke` exercises both engines after each factory landing, and a health warning flags 24 hours without a passing classic job or smoke.
 - Goals shows each Task’s engine and weekly measures by engine for weekly coordinator review.
 
+> Amendment 2026-12-13 (SF-411): Planning is part of the workflow. Workflow definitions describe the stages before `implement`, and the Workflow page draws them above it. The first release describes existing behaviour and its settings. Later releases let workspaces configure the planning stages (SF-412 to SF-414) and choose a planner session or a Jira issue as the plan source (SF-415).
+
 ## Consequences
 
 - Part 2's tickets (workflow files, overrides and snapshot, the evaluator, parallel groups and

@@ -28,14 +28,14 @@ import { constants, existsSync } from 'node:fs';
 import { type FileHandle, lstat, open, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { type Document, isAlias, isMap, isScalar, isSeq, LineCounter, type Node as YamlNode, parseDocument, stringify } from 'yaml';
+import { Document, isAlias, isMap, isScalar, isSeq, LineCounter, type Node as YamlNode, parseDocument } from 'yaml';
 import type { z } from 'zod';
 import { FactoryError } from './errors.js';
 import { configDir, WORKSPACE_NAME_PATTERN } from './registry.js';
 import type { TaskOverride, TaskWorkflow } from './task-workflow.js';
 import { checkDecisionBindings } from './workflow-decision-policy.js';
 import { checkWorkflow, type Path, type Problem } from './workflow-graph.js';
-import { type Group, isGroup, type Node, overlaySchema, PATCH_FIELDS, type Step, type Template, templateSchema } from './workflow-schema.js';
+import { type Group, isGroup, type Node, overlaySchema, PATCH_FIELDS, type Step, type Template, TEMPLATE_ONLY_FIELDS, templateSchema } from './workflow-schema.js';
 
 const CLASSIC = 'classic';
 // The repository's templates, beside the compiled sources' package.
@@ -491,12 +491,19 @@ function applyTask(root: Template, task: TaskSource, provenance: WeakMap<object,
   }
 }
 
+// An overlay's problem at a template-only field (TEMPLATE_ONLY_FIELDS), worded as such rather than
+// as an unknown field.
+function templateOnly(problem: Problem): Problem {
+  const [field, ...rest] = problem.path;
+  return rest.length === 0 && typeof field === 'string' && TEMPLATE_ONLY_FIELDS.includes(field) ? { path: problem.path, message: `Template-only: a workspace overlay cannot set ${field}.` } : problem;
+}
+
 // A source's value checked by a schema; the parsed value or the diagnostics in that file, in the
-// file's order.
-function checkInput<T>(source: Source, schema: z.ZodType<T>): T {
+// file's order, each problem worded by word first (an overlay's: templateOnly).
+function checkInput<T>(source: Source, schema: z.ZodType<T>, word: (problem: Problem) => Problem = (problem) => problem): T {
   const parsed = schema.safeParse(source.value);
   if (!parsed.success) {
-    const diagnostics = issueProblems(parsed.error.issues, source.value, []).map((problem) => diagnostic({ source, path: problem.path }, problem.message));
+    const diagnostics = issueProblems(parsed.error.issues, source.value, []).map(word).map((problem) => diagnostic({ source, path: problem.path }, problem.message));
     throw new WorkflowError(diagnostics.sort((a, b) => (a.line ?? 0) - (b.line ?? 0) || (a.column ?? 0) - (b.column ?? 0)));
   }
   return parsed.data;
@@ -602,7 +609,7 @@ function build(templateId: string, templateText: string, overlay: Source | undef
   const taskSource = task === undefined || task.overrides.length === 0 ? undefined : { label: task.label, doc: undefined, lines: undefined, value: undefined, overrides: task.overrides };
   const sources: Sources = { template, overlay, task: taskSource };
   let workflow = compose(sources, 'template');
-  if (overlay !== undefined && checkInput(overlay, overlaySchema).extends !== templateId) {
+  if (overlay !== undefined && checkInput(overlay, overlaySchema, templateOnly).extends !== templateId) {
     throw new WorkflowError([diagnostic({ source: overlay, path: ['extends'] }, 'Unknown template.')]);
   }
   const layers: { layer: Layer; label: string }[] = [
@@ -643,7 +650,7 @@ export async function loadWorkflow(workspace: string, configRoot: string = confi
   const text = supplied !== undefined ? supplied.text : await readOverlay(configRoot, label, workspace);
   const overlay = text === undefined ? undefined : parseSource(label, text);
   const selected = task?.workflow;
-  const extended = overlay === undefined ? undefined : checkInput(overlay, overlaySchema).extends;
+  const extended = overlay === undefined ? undefined : checkInput(overlay, overlaySchema, templateOnly).extends;
   if (selected !== undefined && extended !== undefined && selected !== extended) {
     throw new WorkflowError([{ file: task!.label, path: 'workflow', message: 'The workflow must be the template the workspace file extends.' }]);
   }
@@ -657,7 +664,19 @@ export async function loadWorkflow(workspace: string, configRoot: string = confi
   return build(templateId, templateText, overlay, task);
 }
 
-// The workflow as YAML: two-space indents, no line wrapping, mapping keys sorted.
+// The workflow as YAML: two-space indents, no line wrapping, mapping keys sorted, except that
+// planning, the stages before the job, comes right before flow.
 export function workflowYaml(workflow: Template): string {
-  return stringify(workflow, { indent: 2, lineWidth: 0, sortMapEntries: true });
+  const doc = new Document(workflow, { sortMapEntries: true });
+  const root = doc.contents;
+  if (isMap(root)) {
+    const keyOf = (pair: (typeof root.items)[number]): unknown => (isScalar(pair.key) ? pair.key.value : pair.key);
+    const planning = root.items.findIndex((pair) => keyOf(pair) === 'planning');
+    if (planning >= 0) {
+      const [pair] = root.items.splice(planning, 1);
+      const flow = root.items.findIndex((item) => keyOf(item) === 'flow');
+      root.items.splice(flow < 0 ? root.items.length : flow, 0, pair!);
+    }
+  }
+  return doc.toString({ indent: 2, lineWidth: 0 });
 }

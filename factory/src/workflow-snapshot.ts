@@ -400,9 +400,16 @@ export async function validateWorkflowLayers(
 // (validateWorkflowLayers). A WorkflowError carries the diagnostics.
 export async function prepareWorkflowSnapshot(workspace: Workspace, config: Config, content: string, review: TaskReview | undefined, configRoot: string = configDir()): Promise<Buffer> {
   const { settled, floorGaps } = await validateWorkflowLayers(workspace, config, content, review, { configRoot });
-  const workflow = settled.layers.at(-1)!.workflow;
+  return workflowSnapshotBytes(settled.layers.at(-1)!.workflow, settled.reports.at(-1)!, floorGaps, workspace);
+}
+
+// The file's bytes from the settled workflow, its floor report and gaps. The template's planning
+// (the stages before the job) is left out before the payload is serialized and hashed: the job
+// never runs it, and a difference in planning alone gives the same bytes and digest.
+export function workflowSnapshotBytes(settled: Template, report: FloorReport, floorGaps: WorkflowSnapshotV1['floor_gaps'], workspace: Workspace): Buffer {
+  const { planning: _planning, ...workflow } = settled;
   const payload: WorkflowSnapshotV1 = {
-    schema_version: 1, template_id: workflow.id, workflow, required_check_ids: requiredChecks(settled.reports.at(-1)!), floor_gaps: floorGaps, command_fingerprints: fingerprints(workflow, workspace),
+    schema_version: 1, template_id: workflow.id, workflow, required_check_ids: requiredChecks(report), floor_gaps: floorGaps, command_fingerprints: fingerprints(workflow, workspace),
   };
   return Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(payload), payload }, null, 2)}\n`, 'utf8');
 }

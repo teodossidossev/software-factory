@@ -1,6 +1,7 @@
 // The workspace registry: ${SF_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/software-factory}/workspaces.json.
-// Strictly parsed; an invalid file is an error, a missing file an empty registry. The checkout
-// path is verified at use time: it must be the root of a non-bare Git work tree. A workspace is
+// Strictly parsed; an invalid file is an error, a missing file an empty registry. Only sf run reads
+// it in runner mode (RegistryReadMode): unknown keys in workspace entries are left out and logged.
+// The checkout path is verified at use time: it must be the root of a non-bare Git work tree. A workspace is
 // one checkout: the Implementer works in a worktree of it, so a separate work checkout
 // (`work_checkout`) is read for compatibility and ignored. A workspace's optional `handoff` wins
 // over SF_HANDOFF for its jobs; its optional `color` marks its cards on the board; its optional
@@ -476,7 +477,58 @@ export function configDir(env: NodeJS.ProcessEnv = process.env): string {
   return join(env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'software-factory');
 }
 
-export function parseRegistry(text: string): Registry {
+// How a registry read treats a key the schema does not know inside a workspace entry or one of its
+// nested objects: strict refuses the file (registry_invalid); a runner (sf run, which may have been
+// built before an update added the key) leaves such keys out and logs their qualified names in one
+// line through its log. The root, the workspace names, the known keys' values and the cross-field
+// rules are validated the same in both.
+export type RegistryReadMode = 'strict' | { runner: (line: string) => void };
+
+let defaultReadMode: RegistryReadMode = 'strict';
+
+// The mode of every registry read that names none: sf run sets the runner mode for its lifetime and
+// sets strict back at its end.
+export function setRegistryReadMode(mode: RegistryReadMode): void {
+  defaultReadMode = mode;
+}
+
+// A qualified name as one log line shows it: quoted as JSON when it holds anything beyond letters,
+// digits, "_", "-" and ".", so a key with a line break stays on the line.
+function shownKeyName(name: string): string {
+  return /^[\w.-]+$/.test(name) ? name : JSON.stringify(name);
+}
+
+// The unknown keys of the workspace entries (and their nested objects) of a failed strict parse,
+// removed from data in place; their qualified names, empty when the failure has none.
+function dropUnknownEntryKeys(data: unknown, issues: readonly z.core.$ZodIssue[]): string[] {
+  const names: string[] = [];
+  for (const issue of issues) {
+    if (issue.code !== 'unrecognized_keys' || issue.path.length < 2 || issue.path[0] !== 'workspaces') {
+      continue;
+    }
+    let holder: unknown = data;
+    for (const segment of issue.path) {
+      holder = holder !== null && typeof holder === 'object' && Object.hasOwn(holder, segment) ? (holder as Record<PropertyKey, unknown>)[segment] : undefined;
+    }
+    if (holder === null || typeof holder !== 'object') {
+      continue;
+    }
+    for (const key of issue.keys) {
+      if (Object.hasOwn(holder, key)) {
+        delete (holder as Record<string, unknown>)[key];
+        names.push([...issue.path.map(String), key].join('.'));
+      }
+    }
+  }
+  return names;
+}
+
+function registryInvalid(issues: readonly z.core.$ZodIssue[]): FactoryError {
+  const lines = issues.map((issue) => `${issue.path.join('.') || '(root)'}: ${issue.message}`);
+  return new FactoryError('registry_invalid', `${REGISTRY_FILE} is invalid: ${lines.join('; ')}.`);
+}
+
+export function parseRegistry(text: string, mode: RegistryReadMode = 'strict'): Registry {
   let data: unknown;
   try {
     data = JSON.parse(text);
@@ -484,14 +536,27 @@ export function parseRegistry(text: string): Registry {
     throw new FactoryError('registry_invalid', `${REGISTRY_FILE} is not valid JSON.`);
   }
   const parsed = registrySchema.safeParse(data);
-  if (!parsed.success) {
-    const issues = parsed.error.issues.map((issue) => `${issue.path.join('.') || '(root)'}: ${issue.message}`);
-    throw new FactoryError('registry_invalid', `${REGISTRY_FILE} is invalid: ${issues.join('; ')}.`);
+  if (parsed.success) {
+    return parsed.data;
   }
-  return parsed.data;
+  if (mode === 'strict') {
+    throw registryInvalid(parsed.error.issues);
+  }
+  // A runner: the entries' unknown keys left out, the rest parsed strictly again; logged only when
+  // that parse succeeds.
+  const dropped = dropUnknownEntryKeys(data, parsed.error.issues);
+  if (dropped.length === 0) {
+    throw registryInvalid(parsed.error.issues);
+  }
+  const again = registrySchema.safeParse(data);
+  if (!again.success) {
+    throw registryInvalid(again.error.issues);
+  }
+  mode.runner(`${REGISTRY_FILE}: this runner ignores settings it does not know (added after it started): ${dropped.sort().map(shownKeyName).join(', ')}`);
+  return again.data;
 }
 
-export async function loadRegistry(dir = configDir()): Promise<Registry> {
+export async function loadRegistry(dir = configDir(), mode: RegistryReadMode = defaultReadMode): Promise<Registry> {
   let text: string;
   try {
     text = await readFile(join(dir, REGISTRY_FILE), 'utf8');
@@ -501,7 +566,7 @@ export async function loadRegistry(dir = configDir()): Promise<Registry> {
     }
     throw new FactoryError('registry_invalid', `${REGISTRY_FILE} could not be read (${(error as NodeJS.ErrnoException).code ?? 'unknown error'}).`);
   }
-  return parseRegistry(text);
+  return parseRegistry(text, mode);
 }
 
 export async function saveRegistry(registry: Registry, dir = configDir()): Promise<void> {

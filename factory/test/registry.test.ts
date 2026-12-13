@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { FactoryError } from '../src/errors.js';
 import {
-  configDir, digestSettings, editedEntry, MAX_DIGEST_TIMES, MAX_LABEL_CHARS, explainSettings, isNotifyMode, loadRegistry, NOTIFY_MODES, parseRegistry, resolveWorkspace, saveRegistry, setWorkspaceAutoPlanner, WORKSPACE_COLORS, workspaceApp, workspaceColor,
+  configDir, digestSettings, editedEntry, MAX_DIGEST_TIMES, MAX_LABEL_CHARS, explainSettings, isNotifyMode, loadRegistry, NOTIFY_MODES, parseRegistry, type RegistryReadMode, resolveWorkspace, saveRegistry, setRegistryReadMode, setWorkspaceAutoPlanner, WORKSPACE_COLORS, workspaceApp, workspaceColor,
   workspaceDigest, workspaceIssueImport, workspaceNotify, workspaceNotifyMode,
 } from '../src/registry.js';
 
@@ -416,6 +416,111 @@ test('loadRegistry treats a missing file as empty and round-trips saved registri
   assert.equal((await stat(dir)).mode & 0o777, 0o700);
   await writeFile(join(dir, 'workspaces.json'), '{"workspaces":{"Bad":{}}}');
   await assert.rejects(loadRegistry(dir), { code: 'registry_invalid' });
+});
+
+// A runner mode that collects its log lines.
+function runnerMode(): { mode: RegistryReadMode; lines: string[] } {
+  const lines: string[] = [];
+  return { mode: { runner: (line) => lines.push(line) }, lines };
+}
+
+test('loadRegistry in runner mode leaves out unknown keys of an entry and of its digest, naming both in one line; the default read refuses the file', async () => {
+  const dir = join(temp, 'runner-read');
+  await mkdir(dir);
+  const file = {
+    workspaces: {
+      app: { read_checkout: '/srv/app', guard: true, future_setting: true, digest: { track: true, later: 'x' } },
+      web: { read_checkout: '/srv/web', notify: 'brief' },
+    },
+    digest: { times: ['08:00'] },
+  };
+  await writeFile(join(dir, 'workspaces.json'), JSON.stringify(file));
+  const { mode, lines } = runnerMode();
+  assert.deepEqual(await loadRegistry(dir, mode), {
+    workspaces: { app: { read_checkout: '/srv/app', guard: true, digest: { track: true } }, web: { read_checkout: '/srv/web', notify: 'brief' } },
+    digest: { times: ['08:00'] },
+  });
+  assert.deepEqual(lines, ['workspaces.json: this runner ignores settings it does not know (added after it started): workspaces.app.digest.later, workspaces.app.future_setting']);
+  // Read at each use: each read that meets them logs them again.
+  await loadRegistry(dir, mode);
+  assert.equal(lines.length, 2);
+  // The default read and an explicit strict one refuse the same file.
+  await assert.rejects(loadRegistry(dir), { code: 'registry_invalid' });
+  await assert.rejects(loadRegistry(dir, 'strict'), (error: unknown) => error instanceof FactoryError && error.code === 'registry_invalid' && error.message.includes('future_setting'));
+  // A file without unknown keys logs nothing.
+  const clean = runnerMode();
+  await writeFile(join(dir, 'workspaces.json'), JSON.stringify({ workspaces: { web: file.workspaces.web } }));
+  assert.deepEqual(await loadRegistry(dir, clean.mode), { workspaces: { web: file.workspaces.web } });
+  assert.deepEqual(clean.lines, []);
+});
+
+test('runner mode still refuses a wrong known value, an unknown root key, a bad name and a broken cross-field rule, beside an unknown key, logging nothing', () => {
+  const files = [
+    // A known key with a wrong value, alongside an unknown key in the same digest and in the entry.
+    { workspaces: { app: { read_checkout: '/srv/app', future_setting: 1, digest: { track: 'yes', later: true } } } },
+    { workspaces: { app: { read_checkout: '/srv/app', future_setting: 1 } }, future_root: true },
+    { workspaces: { app: { read_checkout: '/srv/app' } }, digest: { times: ['08:00'], later: true } },
+    { workspaces: { Bad: { read_checkout: '/srv/app', future_setting: 1 } } },
+    { workspaces: { app: { future_setting: 1 } } },
+    { workspaces: { app: { read_checkout: '/srv/app', future_setting: 1, e2e_ports: [3000] } } },
+    { workspaces: { app: { read_checkout: '/srv/app', future_setting: 1, auto_land: true } } },
+    { workspaces: { app: { read_checkout: '/srv/app', issue_import: { on: true, prefixes: ['ABC'], site: 'a.example.net', hook: 'relative', later: 1 } } } },
+  ];
+  for (const file of files) {
+    const text = JSON.stringify(file);
+    for (const mode of ['strict', runnerMode()] as const) {
+      const read = mode === 'strict' ? mode : mode.mode;
+      assert.throws(() => parseRegistry(text, read), (error: unknown) => error instanceof FactoryError && error.code === 'registry_invalid', `${text} ${mode === 'strict' ? 'strict' : 'runner'}`);
+      if (mode !== 'strict') {
+        assert.deepEqual(mode.lines, [], text);
+      }
+    }
+  }
+  const { mode } = runnerMode();
+  assert.throws(() => parseRegistry('{"workspaces":', mode), { code: 'registry_invalid' });
+});
+
+test('runner mode: unknown keys in every nested object of an entry, and keys with a line break, a space or __proto__, stay on one quoted line', () => {
+  const { mode, lines } = runnerMode();
+  const text = JSON.stringify({
+    workspaces: {
+      app: {
+        read_checkout: '/srv/app',
+        'line\nbreak': 1,
+        'with space': 2,
+        plan_revision: { rounds: 2, later: true },
+        issue_import: { on: false, prefixes: ['ABC'], site: 'a.example.net', hook: '/hook', later: 1 },
+      },
+    },
+  }).replace('"read_checkout"', '"__proto__":{"x":1},"read_checkout"');
+  const registry = parseRegistry(text, mode);
+  assert.deepEqual(Object.keys(registry.workspaces.app!).sort(), ['issue_import', 'plan_revision', 'read_checkout']);
+  assert.deepEqual(registry.workspaces.app!.plan_revision, { rounds: 2 });
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0]!.split('\n').length, 1, lines[0]);
+  for (const name of ['"workspaces.app.line\\nbreak"', '"workspaces.app.with space"', 'workspaces.app.__proto__', 'workspaces.app.plan_revision.later', 'workspaces.app.issue_import.later']) {
+    assert.ok(lines[0]!.includes(name), `${name} in ${lines[0]}`);
+  }
+});
+
+test('setRegistryReadMode makes the reads that name no mode runner reads until strict is set back; saveRegistry stays strict', async () => {
+  const dir = join(temp, 'runner-default');
+  await mkdir(dir);
+  await writeFile(join(dir, 'workspaces.json'), JSON.stringify({ workspaces: { app: { read_checkout: repo, notify: 'off', future_setting: true } } }));
+  const { mode, lines } = runnerMode();
+  setRegistryReadMode(mode);
+  try {
+    assert.deepEqual(await resolveWorkspace('app', dir), { name: 'app', readCheckout: repo, workCheckout: repo });
+    assert.equal(await workspaceNotifyMode('app', dir), 'off');
+    assert.equal(lines.length, 2);
+    await assert.rejects(saveRegistry({ workspaces: { app: { read_checkout: repo, future_setting: true } as never } }, join(temp, 'runner-save')));
+  } finally {
+    setRegistryReadMode('strict');
+  }
+  await assert.rejects(resolveWorkspace('app', dir), { code: 'registry_invalid' });
+  // An invalid registry: the notification goes out in full.
+  assert.equal(await workspaceNotifyMode('app', dir), 'full');
+  assert.equal(lines.length, 2);
 });
 
 test('resolveWorkspace verifies that the checkout is a Git work tree root; work_checkout is ignored', async () => {

@@ -311,7 +311,9 @@ The full table with every detail is in the reference,
 `<config dir>/workspaces.json` lists your repositories. `sf workspace add` and the dashboard's
 **Workspaces** drawer write it; you may edit it by hand (it is read at every use). The parser is
 strict: an unknown key, at the top or in an entry, makes the whole file invalid, and `sf serve`
-refuses to start (`registry_invalid`).
+refuses to start (`registry_invalid`). The one exception is a job's runner (`sf run`), which may
+have been built before an update added a setting: it leaves out the keys it does not know inside an
+entry and its nested settings, and names them in one line of the job's `runner.log` at each read.
 
 The top level is `{"workspaces": {<name>: <entry>}}` and, optionally, the morning digest's
 `"digest"` settings and the daily worklog's `"worklog"` settings (below). A **name** is 1 to 64 characters of

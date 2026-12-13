@@ -19,6 +19,8 @@
   /* The workspace palette (stripe and dot, at least 4:1 against --bg, --panel and --panel-2;
      blue and red apart from --accent and --del, so a stripe never reads as a highlight or an error). */
   --ws-blue: #3451b2; --ws-teal: #0f766e; --ws-green: #2f855a; --ws-olive: #6b7a12; --ws-orange: #c05621; --ws-red: #c53030; --ws-purple: #6f42c1; --ws-grey: #5f6b7a;
+  /* The Goals page's groups: the factory's own Tasks and the product workspaces'. */
+  --g-factory: #2b6cb0; --g-product: #d6611a;
 }
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
   --bg: #141619; --panel: #1d2024; --panel-2: #23272c; --fg: #e6e8eb; --muted: #9aa3ad; --border: #343a41; --border-strong: #454c55;
@@ -26,14 +28,16 @@
   --warn: #e3b341; --warn-bg: #3b2f12; --hunk: #b392f0; --s-working: #6fa8ff; --s-review: #e3b341; --s-human: #f0883e; --s-ready: #56d364;
   --s-ended: #9aa3ad; --s-failed: #ff7b72; --a-impl: #6fa8ff; --a-claude: #e3b341; --a-codex: #b392f0; --a-you: #56d364; --a-factory: #9aa3ad; --st-last-review: #f778ba;
   --proto: #ff7b72; --bar: #e6e8eb; --bar-fg: #141619; --shadow: none; --vcs-mod: #6c9ef8; --vcs-add: #73bd79; --vcs-del: #8f9399; --wbg-add: #2c5d36; --wbg-del: #6b2b2b; color-scheme: dark;
-  --ws-blue: #8da2fb; --ws-teal: #2cc5b4; --ws-green: #56d364; --ws-olive: #b8c74a; --ws-orange: #f0883e; --ws-red: #f47067; --ws-purple: #b392f0; --ws-grey: #a3acb7; } }
+  --ws-blue: #8da2fb; --ws-teal: #2cc5b4; --ws-green: #56d364; --ws-olive: #b8c74a; --ws-orange: #f0883e; --ws-red: #f47067; --ws-purple: #b392f0; --ws-grey: #a3acb7;
+  --g-factory: #6fa8ff; --g-product: #f0883e; } }
 :root[data-theme="dark"] {
   --bg: #141619; --panel: #1d2024; --panel-2: #23272c; --fg: #e6e8eb; --muted: #9aa3ad; --border: #343a41; --border-strong: #454c55;
   --accent: #6fa8ff; --accent-fg: #0b1220; --selected: #26354a; --add: #56d364; --add-bg: #1b3524; --del: #ff7b72; --del-bg: #3d1f1f;
   --warn: #e3b341; --warn-bg: #3b2f12; --hunk: #b392f0; --s-working: #6fa8ff; --s-review: #e3b341; --s-human: #f0883e; --s-ready: #56d364;
   --s-ended: #9aa3ad; --s-failed: #ff7b72; --a-impl: #6fa8ff; --a-claude: #e3b341; --a-codex: #b392f0; --a-you: #56d364; --a-factory: #9aa3ad; --st-last-review: #f778ba;
   --proto: #ff7b72; --bar: #e6e8eb; --bar-fg: #141619; --shadow: none; --vcs-mod: #6c9ef8; --vcs-add: #73bd79; --vcs-del: #8f9399; --wbg-add: #2c5d36; --wbg-del: #6b2b2b; color-scheme: dark;
-  --ws-blue: #8da2fb; --ws-teal: #2cc5b4; --ws-green: #56d364; --ws-olive: #b8c74a; --ws-orange: #f0883e; --ws-red: #f47067; --ws-purple: #b392f0; --ws-grey: #a3acb7; }
+  --ws-blue: #8da2fb; --ws-teal: #2cc5b4; --ws-green: #56d364; --ws-olive: #b8c74a; --ws-orange: #f0883e; --ws-red: #f47067; --ws-purple: #b392f0; --ws-grey: #a3acb7;
+  --g-factory: #6fa8ff; --g-product: #f0883e; }
 * { box-sizing: border-box; }
 html, body { height: 100%; }
 body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.5 var(--sans); }
@@ -861,8 +865,66 @@ pre.raw.doc .heading { font-weight: 700; }
 #stats, #goals, #workflow, #skills { position: fixed; inset: 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6; padding-top: env(safe-area-inset-top, 0px); padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }
 #stats .jhead .t1 .title, #goals .jhead .t1 .title, #workflow .jhead .t1 .title, #skills .jhead .t1 .title { font-size: 16px; font-weight: 600; }
 #stats .jhead .tools, #goals .jhead .tools, #workflow .jhead .tools { flex-wrap: wrap; }
-/* Goals: the weekly table of .st-table; a week opened by its toggle shows its Tasks in a row of their own below it. */
-#goals .gl-detail > td { white-space: normal; padding: 4px 8px 12px 24px; background: var(--panel); }
+/* Goals: the title and controls, four tiles, the 2×2 charts (Factory beneath Product, the user's
+   actions in --a-you, dashed readiness and solid landing lines with ringed markers), the lists, the
+   closed tables, and a week's Tasks in a side panel that scrolls inside. */
+#goals .gl-body { max-width: 1232px; gap: 16px; }
+.gl-head { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: flex-start; justify-content: space-between; }
+.gl-words { min-width: 0; flex: 1 1 420px; max-width: 620px; }
+.gl-title { margin: 0; font-size: 22px; font-weight: 600; }
+.gl-head .gl-lede { margin: 4px 0 0; font-size: 14px; }
+.gl-tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.gl-tools .dg-pick { height: var(--control); font-size: 14px; }
+#goals .gl-tiles { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+.gl-tiles .st-tile { padding: 12px 14px; }
+.gl-tiles .st-tile-label { font-size: 13px; }
+.gl-tiles .st-tile-value { font-size: 28px; line-height: 1.3; }
+.gl-tiles .st-tile-sub { font-size: 13px; }
+.gl-tiles .st-tile-sub b { color: var(--fg); }
+.gl-unit { font-size: 16px; font-weight: 600; margin-left: 2px; }
+#goals .gl-chart { padding: 12px 14px; gap: 4px; }
+.gl-chart h4, .gl-list h4 { margin: 0; font-size: 15px; font-weight: 600; }
+.gl-chart .gl-lede { margin: 0; }
+.gl-svg { width: 100%; }
+.gl-svg .st-axis { font-size: 11px; }
+.gl-grid { stroke: var(--border); stroke-width: 1; opacity: .7; }
+.gl-hit { fill: transparent; }
+.gl-week:hover .gl-hit { fill: var(--panel-2); }
+.gl-value { fill: var(--fg); font: 600 11px var(--sans); }
+.gl-svg path.gl-factory { fill: var(--g-factory); }
+.gl-svg path.gl-product { fill: var(--g-product); }
+.gl-svg path.gl-actions { fill: var(--a-you); }
+.gl-svg path.gl-line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.gl-svg path.gl-line.gl-factory { stroke: var(--g-factory); }
+.gl-svg path.gl-line.gl-product { stroke: var(--g-product); }
+.gl-svg path.gl-ready { stroke-dasharray: 6 4; }
+.gl-dot { stroke: var(--panel); stroke-width: 2; }
+.gl-dot.gl-factory { fill: var(--g-factory); }
+.gl-dot.gl-product { fill: var(--g-product); }
+.gl-dot.gl-ready { fill: var(--panel); stroke-width: 2; }
+.gl-dot.gl-ready.gl-factory { stroke: var(--g-factory); }
+.gl-dot.gl-ready.gl-product { stroke: var(--g-product); }
+.gl-swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+.gl-swatch.gl-factory { background: var(--g-factory); }
+.gl-swatch.gl-product { background: var(--g-product); }
+.gl-swatch-line { width: 18px; height: 0; border-top: 2px solid; display: inline-block; }
+.gl-swatch-line.gl-dashed { border-top-style: dashed; }
+.gl-swatch-line.gl-factory { border-color: var(--g-factory); }
+.gl-swatch-line.gl-product { border-color: var(--g-product); }
+#goals .gl-list { padding: 12px 14px; }
+.gl-list ul { margin: 0; padding-left: 18px; display: grid; gap: 6px; font-size: 14px; color: var(--muted); }
+.gl-item-name { color: var(--fg); }
+.gl-tables > summary { cursor: pointer; color: var(--accent); font-size: 14px; }
+.gl-tables-body { display: grid; gap: 18px; margin-top: 12px; min-width: 0; }
+.gl-tasks { display: flex; gap: 8px; align-items: center; }
+.gl-panel { position: fixed; top: 0; right: 0; bottom: 0; z-index: 7; width: min(440px, 100vw); display: flex; flex-direction: column; background: var(--panel); border-left: 1px solid var(--border-strong); box-shadow: var(--shadow); padding-top: env(safe-area-inset-top, 0px); }
+.gl-panel-head { display: flex; gap: 8px; align-items: center; justify-content: space-between; padding: 12px 16px; border-bottom: 1px solid var(--border); }
+.gl-panel-head h3 { margin: 0; font-size: 15px; }
+.gl-panel-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 8px 16px 24px; display: grid; gap: 16px; align-content: start; }
+.gl-ticket h4 { margin: 8px 0 6px; font: 600 13px var(--mono); }
+.gl-ticket dl { margin: 0; display: grid; grid-template-columns: minmax(120px, 40%) minmax(0, 1fr); gap: 4px 12px; font-size: 13px; }
+.gl-ticket dt { color: var(--muted); }
+.gl-ticket dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 /* Workflow: the graph scrolls in its own box; the inspector and the Definition pane sit beside it
    from 980 px, below it on a narrow screen (graph, inspector, definition, then the step buttons). */
 .wf-main { display: grid; grid-template-columns: minmax(0, 1fr) minmax(280px, 380px); grid-template-areas: "graph side" "graph def" "outline def"; gap: 12px; align-items: start; min-width: 0; }

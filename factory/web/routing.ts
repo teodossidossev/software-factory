@@ -521,7 +521,7 @@ function onChange(event: Event): void {
 // job page: Escape closes an open confirmation, then goes back one level (a screen of the job to
 // its Stream, the Stream to the main view back() shows, home.js); c, m and s switch the screens; on the Stream j and k select
 // an entry, G the last, Enter toggles the selected one; Ctrl+Enter in the message box sends.
-// Escape closes the toast first. Alt+Up and Alt+Down move a queued card with the run queue (the board). On
+// Escape closes the toast first, and on the Goals page the Tasks panel before going back. Alt+Up and Alt+Down move a queued card with the run queue (the board). On
 // Changes: / the filter (Arrow Down or Enter in it goes to the tree), the tree's keys
 // (treeKey), F7 / Shift+F7 and n / p the next and previous file, Arrow Left and Right on the
 // divider its width.
@@ -653,6 +653,8 @@ function onKey(event: KeyboardEvent): void {
       closeWorklogConfirm();
     } else if (workflowInspectorShown()) {
       closeWorkflowInspector();
+    } else if (goalsPanelShown()) {
+      closeGoalsPanel();
     } else if (ui.screen === 'changes' || ui.screen === 'mr') {
       if (ui.job !== null) {
         go(ui.job, 'stream');

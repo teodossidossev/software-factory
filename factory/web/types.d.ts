@@ -1175,12 +1175,39 @@ interface GoalsTicketRef {
   ticket: string;
 }
 
+// One group of an overview week, its landings and median hours from the first Start: src/goals.ts GoalsGroupWeek.
+interface GoalsGroupWeek {
+  completed: number;
+  median_start_to_ready_h: number | null;
+  median_start_to_landed_h: number | null;
+}
+
+// One week of the overview, factory and product groups, then the selection's: src/goals.ts GoalsOverviewWeek.
+interface GoalsOverviewWeek {
+  week: string;
+  factory: GoalsGroupWeek;
+  product: GoalsGroupWeek;
+  actions: GoalsActions;
+  actions_partial: number;
+  actions_per_task: number | null;
+  claude_usd: GoalsSeries;
+  to_ready: GoalsIntervalSeries;
+  to_merge: GoalsIntervalSeries;
+}
+
+// The last 12 Mondays, newest first: src/goals.ts GoalsOverview.
+interface GoalsOverview {
+  first_pointed_week: string | null;
+  weeks: GoalsOverviewWeek[];
+}
+
 // The payload: src/goals.ts GoalsPayload.
 interface GoalsPayload {
   generated_at: string;
   workspace: string | null;
   workspaces: string[];
   weeks: GoalsWeek[];
+  overview: GoalsOverview;
   engines: GoalsEngines;
   coverage: { completed: number; pointed: number; undated: GoalsTicketRef[] };
   notes: { truncated: number; unreadable: number; events_skipped: number };

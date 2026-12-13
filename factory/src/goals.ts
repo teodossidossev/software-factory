@@ -43,7 +43,10 @@
 // that is missing or runs backwards too. A Task whose measurements of a kind are all unknown has no
 // value for it (null). The payload holds
 // identifiers, counts, times, measurements and coverage only, the weeks once over every Task and
-// once per engine (each cohort over its own Tasks: payload.engines). For one workspace it also holds the
+// once per engine (each cohort over its own Tasks: payload.engines), and the overview: the last 12
+// Mondays with each week's Tasks split into the factory's own workspace and the product workspaces
+// (every other one, removed ones included), the medians of their hours from the first Start, and the
+// selection's actions, Claude USD and first-plan intervals. For one workspace it also holds the
 // budget calibration (src/budget-calibration.ts) of the same scan's runs, before the receipts, the
 // ticket histories and the Task checks are read.
 import type { AnsweredQuestion } from './coordinator.js';
@@ -56,6 +59,7 @@ import { type JobStore, sameMr, type TaskPoints, TERMINAL_STATES } from './jobs.
 import { firstLanding, landingMergeTime } from './landings.js';
 import { STATS_CACHE_MS, STATS_MAX_JOBS } from './stats.js';
 import { type HistoryEvent, TicketHistory } from './ticket-history.js';
+import { FACTORY_WORKSPACE } from './workspace-engine.js';
 
 export interface GoalsQuery {
   // One workspace, or null for every workspace.
@@ -219,12 +223,46 @@ export interface GoalsNotes {
   events_skipped: number;
 }
 
+// One group of a week in the overview: its landed Tasks and the medians, in hours, of their valid
+// intervals from the first Start to the first ready and to the landing (unpointed Tasks included;
+// null without one).
+export interface GoalsGroupWeek {
+  completed: number;
+  median_start_to_ready_h: number | null;
+  median_start_to_landed_h: number | null;
+}
+
+// One week of the overview: the factory's own Tasks (FACTORY_WORKSPACE) and every other
+// workspace's (Product workspaces, removed ones included, whatever their registry product flag),
+// then the selection's actions, Claude USD and first-plan intervals, as GoalsWeek holds them.
+export interface GoalsOverviewWeek {
+  week: string;
+  factory: GoalsGroupWeek;
+  product: GoalsGroupWeek;
+  actions: GoalsActions;
+  actions_partial: number;
+  // The actions over every landed Task of the week; null without a landing.
+  actions_per_task: number | null;
+  claude_usd: GoalsSeries;
+  to_ready: GoalsWeek['to_ready'];
+  to_merge: GoalsWeek['to_merge'];
+}
+
+export interface GoalsOverview {
+  // The week of the earliest landing of a Task with points, over the whole filtered history.
+  first_pointed_week: string | null;
+  // Exactly 12 Mondays, newest first, the current week's first.
+  weeks: GoalsOverviewWeek[];
+}
+
 export interface GoalsPayload {
   generated_at: string;
   workspace: string | null;
   workspaces: string[];
   // Newest first: every week from the current one back to the week of the earliest landing.
   weeks: GoalsWeek[];
+  // The page's headline numbers and charts: the last 12 weeks by group.
+  overview: GoalsOverview;
   // The same weeks by the engine of each Task's first landing.
   engines: GoalsEngines;
   // The completed Tasks of the weeks, those with points, and the confirmed merges without a
@@ -252,6 +290,12 @@ const earliest = (times: ReadonlyArray<string | null>): string | null =>
 export function mondayOf(ts: string | Date): string {
   const date = new Date(ts);
   return dateOf(new Date(date.getFullYear(), date.getMonth(), date.getDate() - ((date.getDay() + 6) % 7)));
+}
+
+// The Monday a number of weeks before a Monday.
+function mondayBefore(monday: string, weeks: number): string {
+  const [year, month, day] = monday.split('-').map(Number) as [number, number, number];
+  return dateOf(new Date(year, month - 1, day - 7 * weeks));
 }
 
 // Every Monday from first to last, newest first.
@@ -370,6 +414,50 @@ function weekOf(week: string, tickets: GoalsTicket[], delivery: ReadonlyMap<Goal
     findings_at_accept: tickets.reduce((total, ticket) => total + ticket.findings_at_accept, 0), findings_unknown: tickets.reduce((total, ticket) => total + ticket.findings_unknown, 0),
     question_responses: weekResponses(tickets), plan_approval_count: tickets.reduce((total, ticket) => total + ticket.plan_approval_count, 0),
     human_mr_findings: weekFindings(rows.map((row) => row.findings)), recorded_linked_bugs: weekBugs(rows.map((row) => row.bugs), generatedAt), tickets,
+  };
+}
+
+// The weeks the overview holds.
+export const OVERVIEW_WEEKS = 12;
+const HOUR_S = 3600;
+
+// The median of the values; null without one.
+function median(values: readonly number[]): number | null {
+  if (values.length === 0) {
+    return null;
+  }
+  const sorted = [...values].sort((a, b) => a - b);
+  const middle = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[middle]! : (sorted[middle - 1]! + sorted[middle]!) / 2;
+}
+
+// A group's week: its Tasks and the medians of their valid intervals from the first Start, in hours.
+function groupWeek(tickets: readonly GoalsTicket[]): GoalsGroupWeek {
+  const hours = (end: (ticket: GoalsTicket) => string | null): number | null =>
+    median(tickets.map((ticket) => interval(ticket.first_start, end(ticket))).filter((seconds): seconds is number => seconds !== null).map((seconds) => seconds / HOUR_S));
+  return { completed: tickets.length, median_start_to_ready_h: hours((ticket) => ticket.first_ready), median_start_to_landed_h: hours((ticket) => ticket.landed_at) };
+}
+
+// The overview: the OVERVIEW_WEEKS Mondays up to the current one, newest first, each week's Tasks
+// split into the factory's and the product workspaces', with the selection's aggregates of the week
+// (weekOf's); and the first week a Task with points landed in.
+function overviewOf(current: string, byWeek: ReadonlyMap<string, GoalsTicket[]>, week: (monday: string) => GoalsWeek): GoalsOverview {
+  const mondays = weeksBetween(mondayBefore(current, OVERVIEW_WEEKS - 1), current);
+  const pointed = [...byWeek.entries()].filter(([, tickets]) => tickets.some((ticket) => ticket.points !== null)).map(([monday]) => monday).sort();
+  return {
+    first_pointed_week: pointed[0] ?? null,
+    weeks: mondays.map((monday) => {
+      const tickets = byWeek.get(monday) ?? [];
+      const all = week(monday);
+      const total = all.actions.say + all.actions.settle + all.actions.accept + all.actions.quick_fix;
+      return {
+        week: monday,
+        factory: groupWeek(tickets.filter((ticket) => ticket.workspace === FACTORY_WORKSPACE)),
+        product: groupWeek(tickets.filter((ticket) => ticket.workspace !== FACTORY_WORKSPACE)),
+        actions: all.actions, actions_partial: all.actions_partial, actions_per_task: all.completed === 0 ? null : total / all.completed,
+        claude_usd: all.claude_usd, to_ready: all.to_ready, to_merge: all.to_merge,
+      };
+    }),
   };
 }
 
@@ -493,8 +581,9 @@ export class Goals {
     const mondays = known.length === 0 ? [] : weeksBetween(known[0]!, known.at(-1)! > current ? known.at(-1)! : current);
     const weeks = mondays.map((week) => weekOf(week, byWeek.get(week) ?? [], delivery, now));
     const cohort = (engine: GoalsEngine): GoalsWeek[] => mondays.map((week) => weekOf(week, (byWeek.get(week) ?? []).filter((ticket) => ticket.engine === engine), delivery, now));
+    const overview = overviewOf(current, byWeek, (monday) => weeks.find((week) => week.week === monday) ?? weekOf(monday, [], delivery, now));
     return {
-      generated_at: now.toISOString(), workspace, workspaces: await this.#jobs.workspaceNames(), weeks, engines: { classic: cohort('classic'), workflow: cohort('workflow') },
+      generated_at: now.toISOString(), workspace, workspaces: await this.#jobs.workspaceNames(), weeks, overview, engines: { classic: cohort('classic'), workflow: cohort('workflow') },
       coverage: { completed: tickets.length, pointed: tickets.filter((ticket) => ticket.points !== null).length, undated: undated.sort((a, b) => `${a.workspace}/${a.ticket}`.localeCompare(`${b.workspace}/${b.ticket}`)) },
       notes, budget_calibration: budget,
     };

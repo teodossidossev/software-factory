@@ -47,8 +47,8 @@ export type Decider = 'rule' | 'timer' | 'unknown' | { command: string; actor: '
 export interface DecisionNote {
   by?: Decider;
   results?: string[];
-  // undefined entries are the files the site does not hold (a review it did not read).
-  iterationResults?: Array<string | undefined>;
+  // The names of the files the site holds in the iteration's directory (review.json, gate.json).
+  iterationResults?: string[];
   ticket?: TicketPart;
   // The workspace the decision used where it is neither the live session's nor the registry's as it
   // resolves at the change (the guard's check reads guard from the registry beside the session's).
@@ -245,7 +245,8 @@ export class DecisionRecorder {
     }
     const settings = await settingsId(dir, await this.#observe(job, note.ticket, note.workspace), job.updated_at);
     const results: ResultRef[] = [];
-    const named = (note.iterationResults ?? []).filter((name) => name !== undefined).map((name) => iterationPath(iteration, name));
+    // Names only: a note read back from JSON (a saved Fix's, src/fix-history.ts) may hold anything else.
+    const named = (note.iterationResults ?? []).filter((name) => typeof name === 'string').map((name) => iterationPath(iteration, name));
     for (const path of [...(note.results ?? []), ...named]) {
       try {
         results.push(await resultRef(dir, path));

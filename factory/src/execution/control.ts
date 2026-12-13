@@ -30,7 +30,7 @@ import { archiveWithFindings, archiveWithTask, MergedPass } from './archive.js';
 import { MrFindings } from '../mr-findings.js';
 import type { ExclusiveScope, Resumed, Retired } from './dto.js';
 import { checkNotInCheckout } from './errors.js';
-import { firstPrompt, imagesChangedNote, readJobFindings, sessionBlocks } from './prompts.js';
+import { firstPrompt, imagesChangedNote, pendingFixBlock, readJobFindings, sessionBlocks } from './prompts.js';
 import { exists, type FixOptions, gateSkipped } from './shared.js';
 import { jobEngine, runEngine } from './workflow-dispatch.js';
 import { refuseStagedMeanwhile } from './workflow-decisions.js';
@@ -486,7 +486,7 @@ export class ControlPart {
   // The first prompt of a Resume from working: the message, else "Continue where you stopped.". A
   // Resume that opens a new Implementer session (no session_id yet) gives the job's <rules> and
   // <recurring_findings> blocks first: with iteration 0 and no message, the job's first prompt. Also
-  // the workflow replay's turn sent again (execution.ts's resend).
+  // the workflow replay's turn sent again (execution.ts's resend). A new session working on a cut or omitted Fix gets its <fix_section> block next (pendingFixBlock).
   async resumePrompt(job: Job, message: string): Promise<string> {
     const text = message.trim() !== '' ? message : 'Continue where you stopped.';
     if (job.session_id !== null) {
@@ -497,7 +497,8 @@ export class ControlPart {
     if (message.trim() === '' && job.iteration === 0) {
       return firstPrompt(job.ticket, [], rules, undefined, findings);
     }
-    return [...sessionBlocks(rules, findings), text].join('\n\n');
+    const block = job.state === 'working' ? await pendingFixBlock(this.#store.jobs, job) : undefined;
+    return [...sessionBlocks(rules, findings), ...(block === undefined ? [] : [block]), text].join('\n\n');
   }
 
   // Whether the ticket's Task file changed since the Implementer was last given it (the job's copy, else the worktree's), and its diff; undefined when it did not, or when nothing tells.

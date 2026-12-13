@@ -1,5 +1,6 @@
 // The lines of a job's events.jsonl (JobStore.appendEvent of src/jobs.ts, which re-exports
-// EventRecord): every record a job's log may hold, by its shape. Types only.
+// EventRecord, cutEvent and MAX_LIVE_EVENT_BYTES): every record a job's log may hold, by its shape,
+// and the cut of a reviewer event to its bound.
 import type { GateLevel } from './gate-level.js';
 import type { Handover, JobMr, JobState, PauseStep } from './jobs.js';
 import type { Decision } from './ledger.js';
@@ -104,3 +105,49 @@ export type EventRecord = { ts: string; iteration: number } & (
   // change (to needs_human with implementer_question) at its time and iteration, as the job held it.
   | { type: 'user_action'; action: 'say' | 'settle'; id?: string; decision?: Decision; question_stop?: { ts: string; iteration: number } }
 );
+
+// The bound of one reviewer event or message in events.jsonl, in bytes of its JSON.
+export const MAX_LIVE_EVENT_BYTES = 16 * 1024;
+
+// A string cut to at most limit UTF-16 units and marked, without splitting a surrogate pair.
+function cutString(text: string, limit: number): string {
+  if (text.length <= limit) {
+    return text;
+  }
+  const code = text.charCodeAt(limit - 1);
+  const end = code >= 0xd800 && code <= 0xdbff ? limit - 1 : limit;
+  return `${text.slice(0, end)}…`;
+}
+
+// The value with every string cut to limit and every array to its first limit entries.
+function shrink(value: unknown, limit: number): unknown {
+  if (typeof value === 'string') {
+    return cutString(value, limit);
+  }
+  if (Array.isArray(value)) {
+    return value.slice(0, limit).map((entry) => shrink(entry, limit));
+  }
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, shrink(entry, limit)]));
+  }
+  return value;
+}
+
+const jsonBytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value) ?? 'null');
+
+// An event (a parsed Codex event, an SDK message) within MAX_LIVE_EVENT_BYTES of JSON: as it is
+// when it fits, else with its strings and arrays cut ever shorter until it fits, at the last its
+// type alone.
+export function cutEvent(value: unknown): { value: unknown; truncated: boolean } {
+  if (jsonBytes(value) <= MAX_LIVE_EVENT_BYTES) {
+    return { value, truncated: false };
+  }
+  for (const limit of [4096, 1024, 256, 64, 16]) {
+    const cut = shrink(value, limit);
+    if (jsonBytes(cut) <= MAX_LIVE_EVENT_BYTES) {
+      return { value: cut, truncated: true };
+    }
+  }
+  const type = (value as { type?: unknown } | null)?.type;
+  return { value: typeof type === 'string' ? { type: cutString(type, 64) } : null, truncated: true };
+}

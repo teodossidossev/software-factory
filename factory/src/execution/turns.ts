@@ -8,6 +8,7 @@ import { type ImageRef, jobAttachment, type ResolvedImage, resolveTaskImages, sa
 import { targetBranch } from '../continues.js';
 import type { DecisionNote } from '../decision-records.js';
 import { FactoryError } from '../errors.js';
+import { checkStagedState, type FixStage, hasStagedFix, sameTaskBase, stagedFix, withoutPointerSuffixes } from '../fix-history.js';
 import { runGit } from '../git.js';
 import { worktreeTree } from '../guard.js';
 import { attachWorktree, checkBranchFree, isAncestor } from '../handoff.js';
@@ -37,7 +38,7 @@ import { type JobStorePort, type LivePort, type LockPort, lockedJob, type Runner
 import { checkNotInCheckout, cutOffError } from './errors.js';
 import { evidenceLines } from './evidence-lines.js';
 import { createImplementerSession, LOGIN_EXHAUSTED_CODE, LOGIN_EXHAUSTED_MESSAGE, loginRecovery } from './implementer-adapter.js';
-import { changeNote, type FixPack, freshFixPrompt, implementCommand, readJobFindings } from './prompts.js';
+import { changeNote, type FixPack, fixSectionBlock, freshFixPrompt, implementCommand, pendingFixBlock, readJobFindings, resumedFixPrompt } from './prompts.js';
 import { exists, type FixOptions, type Live } from './shared.js';
 import { pinClassic, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { holdDecisionLock, refusePendingDecision, requestHold } from './workflow-decisions.js';
@@ -271,7 +272,8 @@ export class TurnsPart {
       (await runGit(cwd, ['grep', '--untracked', '-q', '-F', '-e', name, '--', '*test*', '*spec*'])).code === 0;
     // The user's own messages up to this iteration: a contest may quote one.
     const userMessages = (await jobUserMessages(this.#store.jobs, job.workspace, job.ticket)).filter((m) => m.iteration <= job.iteration).map((m) => m.text);
-    const answered = await answerFix(ledger, report, fix, { lines, testNamed, sections: headings(task), userMessages });
+    // A pointer line of an earlier Fix counts as the heading it points to (src/fix-history.ts).
+    const answered = await answerFix(ledger, report, fix, { lines, testNamed, sections: headings(withoutPointerSuffixes(task)), userMessages });
     await this.#store.jobs.writeLedger(job.workspace, job.ticket, answered.ledger);
     return answered.escalated;
   }
@@ -410,12 +412,22 @@ export class TurnsPart {
   // fromTests: the Tests Fix of a failed test run, from preparing_mr.
   // byUser: the Fix of the user's Must fix on a resuming settle, never judged, so never refused.
   // note: the Fix's decision row: who decided (undefined: unknown) and the result files it came from; its refusal is the limit's rule.
+  // A Fix saved at the job's iteration and not applied yet (src/fix-history.ts) goes on as saved:
+  // its staged inputs (fix-ledger.json) replace this call's content, options and judgement, and the
+  // Fix of an iteration already applied is refused (invalid_state) before anything is written.
   async fix(current: Job, content: string, options: FixOptions = {}, note?: DecisionNote): Promise<{ iteration: number; check_after_minutes: number }> {
-    const { counts = {}, ledger, fromStop = false, title, fromTests = false, byUser = false } = options;
-    const overLimit = options.overLimit === true || fromTests || byUser;
     let job = current;
     const { workspace: workspaceName, ticket } = job;
-    if (fromTests) {
+    const staged = await stagedFix(this.#store.jobs, job);
+    const { counts = {}, ledger, fromStop = false, title } = options;
+    const fromTests = staged === undefined ? options.fromTests === true : staged.action === 'tests';
+    const byUser = staged === undefined ? options.byUser === true : staged.by === 'you';
+    const overLimit = options.overLimit === true || fromTests || byUser || staged !== undefined;
+    if (staged !== undefined) {
+      // A saved Fix goes on from any state that can hold one (STAGED_FIX_STATES).
+      checkNotInCheckout(job);
+      checkStagedState(job);
+    } else if (fromTests) {
       if (job.state !== 'preparing_mr') {
         throw new FactoryError('invalid_state', `A Tests Fix needs preparing_mr; the job is ${job.state}.`);
       }
@@ -459,31 +471,56 @@ export class TurnsPart {
     const fix = job.iteration;
     // A change made while the job was paused, before the factory's own Fix section; a fresh fix
     // round gives none.
-    const change = job.task_sha256 === undefined || job.worktree === null || fresh ? undefined : await this.#peers.control.taskChange(workspace, job);
-    await appendFix(workspace, ticket, fix, content, title, { record: (sha256) => this.#history.append(workspaceName, ticket, { kind: 'fix_added', by: byUser ? 'you' : 'factory', sha256, fix }) });
-    if (ledger !== undefined) {
-      await this.#store.jobs.writeLedger(workspaceName, ticket, ledger);
+    const changed = job.task_sha256 === undefined || job.worktree === null || fresh ? undefined : await this.#peers.control.taskChange(workspace, job);
+    // A saved Fix whose Task text was written before a stop is the factory's own change, not one made
+    // while paused: only a change of the Task's base counts then.
+    const change = changed !== undefined && staged !== undefined && (await sameTaskBase(this.#store.jobs, job, await readTask(workspace, ticket))) ? undefined : changed;
+    // The inputs the transition applies, staged before the Fix's file: the decision note whole, with
+    // the workspace settings the decision used (the Guard's), so a resumed Fix records those.
+    const stage: FixStage = staged ?? { ledger: ledger ?? null, action: fromTests ? 'tests' : 'fix', by: byUser ? 'you' : 'factory', counts: { ...counts, ...judged }, ...(note === undefined ? {} : { note }) };
+    const appended = await appendFix(workspace, this.#store.jobs, job, { fix, content, ...(title === undefined ? {} : { title }), stage, record: (sha256, saved) => this.#history.append(workspaceName, ticket, { kind: 'fix_added', by: saved.by, sha256, fix }) });
+    const applied = (await this.#store.jobs.readFixLedger(workspaceName, ticket, fix)) ?? stage;
+    if (applied.ledger !== null) {
+      await this.#store.jobs.writeLedger(workspaceName, ticket, applied.ledger);
     }
+    // The saved note exactly, never this call's: a retry's regenerated note does not replace it.
+    const decided = applied.note;
     job = await this.#peers.start.syncTask(workspace, job);
-    // A commit prepared before this turn is never pushed.
-    job = fromTests
-      // from: preparing_mr (fromTests)
-      ? await this.#store.transition({ ...job, ...counts, prepared_commit: null }, 'working', 'tests', undefined, undefined, note)
-      // from: awaiting_review, ready_for_human_review (checkFix), needs_human (fromStop)
-      : await this.#store.transition({ ...job, ...counts, ...judged, fixes: job.fixes + 1, prepared_commit: null }, 'working', 'fix', undefined, undefined, note);
+    // A commit prepared before this turn is never pushed; the Fix is marked applied with the transition.
+    const marked = { ...job, ...applied.counts, last_applied_fix: { n: fix, visibility: appended.visibility }, prepared_commit: null };
+    // A Tests or E2E Fix counts in no fixes; a saved Fix's transition is the one its state allows.
+    const counted = applied.action === 'tests' ? marked : { ...marked, fixes: job.fixes + 1 };
+    job = (staged === undefined ? applied.action === 'tests' : job.state === 'preparing_mr')
+      // from: preparing_mr (fromTests, or a saved Fix)
+      ? await this.#store.transition(counted, 'working', 'tests', undefined, undefined, decided)
+      // from: awaiting_review, ready_for_human_review (checkFix, or a saved Fix), needs_human (fromStop, or a saved Fix)
+      : await this.#store.transition(counted, 'working', 'fix', undefined, undefined, decided);
     const command = implementCommand(ticket, (await jobSkills(this.#settings.config.stateDir, this.#store.jobs.eventsPath(workspaceName, ticket))).roles.implementer, fix);
-    let first = this.withChange(command, ticket, change);
+    // A Fix the Task file shows cut or not at all goes whole in the prompt, right after the command.
+    const fixBlock = appended.visibility === 'full' ? '' : fixSectionBlock(fix, appended.fullFix);
+    let first = this.withChange(resumedFixPrompt(command, fixBlock), ticket, change);
     let blocks: ImageRef[] | undefined;
     if (fresh) {
       // A new session reads the Task file as it is now: no change note; its images, as it refers to
       // them now, go as blocks.
       job = await this.#currentImages(await this.#endSessionForFix(job), images ?? []);
       const dir = this.#store.jobs.dir(workspaceName, ticket);
-      first = freshFixPrompt(command, await readJobRules(dir), await this.#fixPack(job), job.base_commit, await readJobFindings(dir));
+      first = freshFixPrompt(command, await readJobRules(dir), await this.#fixPack(job), job.base_commit, await readJobFindings(dir), fixBlock);
       blocks = this.#peers.reviews.imageRefs(job, (await this.#store.jobs.readTaskCopy(workspaceName, ticket)) ?? '');
     }
     this.session(job, workspace).send(factoryPrompt(first, ticket, job.iteration + 1, this.imagesLine(job), job.base_commit, workspace.testCommand !== undefined), DENIED_TOOLS, blocks);
     return { iteration: job.iteration + 1, check_after_minutes: this.#settings.config.checkAfterFixMin };
+  }
+
+  // A review round, MR preparation (before its Guard, its gate and its checks) or a user's message
+  // that finds a Fix saved and not applied (src/fix-history.ts, hasStagedFix) starts that Fix's turn
+  // as saved (fix) before anything else, so nothing goes past it; false without one. Only under the lock.
+  async resumeFix(job: Job): Promise<boolean> {
+    if (!(await hasStagedFix(this.#store.jobs, job))) {
+      return false;
+    }
+    await this.fix(job, '');
+    return true;
   }
 
   // Before a fix round of a job whose fix rounds run fresh: its live session object ends and
@@ -697,6 +734,15 @@ export class TurnsPart {
       // No turn while the user's checkout holds the branch, before anything else is written.
       const free = job;
       await this.#locks.gitLocked(workspaceName, () => checkBranchFree(workspace.workCheckout, free.worktree, free.branch, ticket));
+      // A Fix saved and not applied (a stop came between its file and its turn) goes first, as saved
+      // (fix): its turn gets the Fix, and the message is queued after it with the limits' restart.
+      if (!quick && (await this.resumeFix(job))) {
+        job = await this.#store.job(workspaceName, ticket);
+        if (restarts) {
+          job = { ...job, ...restart };
+          await this.#store.jobs.write(job);
+        }
+      }
       if (job.state === 'ready_for_human_review') {
         job = await this.#reopen(await pin(job), workspace);
       }
@@ -731,8 +777,13 @@ export class TurnsPart {
         job = withoutQuickFix(job);
         await this.#store.jobs.write(job);
       }
+      // A new session of a job whose current Fix the Task file shows cut or not at all (a fresh Fix
+      // turn stopped before its session started) gets the Fix whole before the message.
+      const fixBlock = await pendingFixBlock(this.#store.jobs, job);
+      const withFix = fixBlock === undefined ? text : `${fixBlock}\n\n${text}`;
       // The user's own message (a planner note or last review comments they sent too); the held-back note goes in it on their behalf.
-      session.send(factoryPrompt(this.withChange(text, ticket, change), ticket, job.iteration + 1, this.imagesLine(job), job.base_commit, workspace.testCommand !== undefined), DENIED_TOOLS, undefined, 'user');
+      // With the Fix before it, the user's text is recorded as said: the Stream shows it whole and nothing of the frame.
+      session.send(factoryPrompt(this.withChange(withFix, ticket, change), ticket, job.iteration + 1, this.imagesLine(job), job.base_commit, workspace.testCommand !== undefined), DENIED_TOOLS, undefined, 'user', fixBlock === undefined ? undefined : text);
       if (!quick) await recordSay(this.#store.jobs, workspaceName, ticket, job.iteration, said, free);
       return { state: job.state, queued };
     });

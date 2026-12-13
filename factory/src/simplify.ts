@@ -6,6 +6,7 @@
 // what a fixed blocker entry needed: the prompt says so, and the factory drops a suggestion that
 // names one (guardSuggestions). Knows nothing about job states; the Execution applies the outcome.
 import * as z from 'zod/v4';
+import { fixHeadings } from './fix-history.js';
 import { LEDGER_ID, type LedgerEntry, nextNumber, SIMPLIFIER, stopMessage } from './ledger.js';
 import { fileSections } from './patch.js';
 import { cutBuffer, MAX_REVIEW_PATCH_BYTES, oneLine, type ReviewOptions, runStructuredSession, type StructuredOutcome } from './review.js';
@@ -36,10 +37,12 @@ const { $schema: _draft, ...simplifySchema } = z.toJSONSchema(simplifyOutput, { 
 export const SIMPLIFY_SCHEMA: Record<string, unknown> = simplifySchema;
 
 // A Fix section of the job and the files its iteration changed (undefined when that is not known:
-// the iteration that answered it, or the one before, is missing).
+// the iteration that answered it, or the one before, is missing). legacy: a Fix section the Task
+// file held before the job's first Fix (src/fix-history.ts), whose files are never known.
 export interface FixFiles {
   fix: number;
   files: string[] | undefined;
+  legacy?: true;
 }
 
 export interface SimplifyInput {
@@ -53,39 +56,17 @@ export interface SimplifyInput {
   fixes: FixFiles[];
 }
 
-const FIX_HEADING = /^## Fix (\d+)\b/u;
-
-// The Task file up to its first `## Fix N` heading outside a code fence: the factory appends every
-// Fix section at the end (src/task-file.ts, appendFix).
+// The Task file up to its first `## Fix N` heading outside a backtick or tilde fence, a pointer
+// line of an earlier Fix included: the factory appends every Fix section at the end
+// (src/task-file.ts, appendFix; the scan is src/fix-history.ts's).
 export function withoutFixSections(task: string): string {
-  const lines = task.split('\n');
-  let fenced = false;
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index]!;
-    if (line.startsWith('```')) {
-      fenced = !fenced;
-    } else if (!fenced && FIX_HEADING.test(line)) {
-      return `${lines.slice(0, index).join('\n').trimEnd()}\n`;
-    }
-  }
-  return task;
+  const first = fixHeadings(task)[0];
+  return first === undefined ? task : `${task.slice(0, first.at).trimEnd()}\n`;
 }
 
-// The numbers of the Task file's Fix sections, in order.
+// The numbers of the Task file's Fix sections and pointer lines, in order.
 export function fixNumbers(task: string): number[] {
-  let fenced = false;
-  const numbers: number[] = [];
-  for (const line of task.split('\n')) {
-    if (line.startsWith('```')) {
-      fenced = !fenced;
-    } else if (!fenced) {
-      const match = FIX_HEADING.exec(line);
-      if (match !== null) {
-        numbers.push(Number(match[1]));
-      }
-    }
-  }
-  return numbers;
+  return fixHeadings(task).map((heading) => heading.n);
 }
 
 // The files whose diff differs between two Patches against the same base: what the later
@@ -160,7 +141,7 @@ export function simplifyPrompt(input: SimplifyInput): string {
     '',
     '<fix_sections>',
     ...(input.fixes.length > 0
-      ? input.fixes.map(({ fix, files }) => `- Fix ${fix}, answered by iteration ${fix + 1}: ${files === undefined ? 'not known' : files.length === 0 ? 'no file changed' : files.join(', ')}`)
+      ? input.fixes.map(({ fix, files, legacy }) => `- Fix ${fix}, ${legacy === true ? 'before this job' : `answered by iteration ${fix + 1}`}: ${files === undefined ? 'not known' : files.length === 0 ? 'no file changed' : files.join(', ')}`)
       : ['None.']),
     '</fix_sections>',
     '',

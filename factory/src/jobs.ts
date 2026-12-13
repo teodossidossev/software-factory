@@ -1,6 +1,6 @@
 // Job state on disk: <state dir>/jobs/<workspace>/<ticket>/ with job.json, events.jsonl and
-// iterations/NNN/{report.md,patch.diff,meta.json,review.json,gate.json,gate-level.json,gate-override.json,simplify.json,last-review.json} (plus the
-// gate's schema and output files, and tree), ledger.json (the findings ledger) from the first Fix section on, task.md
+// iterations/NNN/{report.md,patch.diff,meta.json,review.json,gate.json,gate-level.json,gate-override.json,simplify.json,last-review.json,fix.md,fix-ledger.json} (plus the
+// gate's schema and output files, and tree), legacy-fixes/ (src/fix-history.ts), ledger.json (the findings ledger) from the first Fix section on, task.md
 // (the Task file as the Implementer was last given it), from MR preparation on mr.md (and mr-factory.md once the user
 // edited it), tests-<N>.json (a run of the workspace's test command on iteration N), e2e-<N>.json (a run of its e2e command), planner-suggestion.json (the
 // planner's pending note while the job waits for the user, src/planner.ts), planner-send.json (while
@@ -15,6 +15,7 @@ import { writeFileAtomic, writeFileAtomicWith } from './atomic.js';
 import { FactoryError } from './errors.js';
 import type { CodexRunSettings } from './gate.js';
 import { GATE_LEVELS } from './gate-level.js';
+import { type FixAddress, fixLedgerPath, fixPath, type FixStage, fixStageSchema, FIX_VISIBILITIES, LEGACY_INDEX_PATH, type LegacyFixIndex, legacyFixIndexSchema, parseJobJson, readJobFile, writeJobFile } from './fix-history.js';
 import type { EventRecord } from './job-events.js';
 import type { LastReviewRecord, SkillCopy } from './last-review.js';
 import { type LedgerEntry, ledgerSchema } from './ledger.js';
@@ -251,6 +252,8 @@ const jobSchema = z.strictObject({
   // Number of Fix sections written: the reviewers', sf fix, the user's Must fix, Simplify and the
   // Guard's (not the Tests Fix).
   fixes: z.number().int().min(0).default(0),
+  // The Fix section the last transition to working applied (src/fix-history.ts): its iteration and how the Task file shows it.
+  last_applied_fix: z.strictObject({ n: z.number().int().min(0), visibility: z.enum(FIX_VISIBILITIES) }).optional(),
   // Fix sections the gate asked for (a joint Fix only when the gate's verdict is a fix); the light gate level reads it (a delta round counts from its clean round, src/review-delta.ts).
   gate_fixes: z.number().int().min(0).default(0),
   // Input plus output tokens of every gate run of the job; the gate budget limits them
@@ -514,54 +517,9 @@ export interface Iteration {
   meta: IterationMeta;
 }
 
-// One line of events.jsonl, by its shape: src/job-events.ts.
+// One line of events.jsonl, by its shape, and the bound of a reviewer event in it: src/job-events.ts.
 export type { EventRecord } from './job-events.js';
-
-// The bound of one reviewer event or message in events.jsonl, in bytes of its JSON.
-export const MAX_LIVE_EVENT_BYTES = 16 * 1024;
-
-// A string cut to at most limit UTF-16 units and marked, without splitting a surrogate pair.
-function cutString(text: string, limit: number): string {
-  if (text.length <= limit) {
-    return text;
-  }
-  const code = text.charCodeAt(limit - 1);
-  const end = code >= 0xd800 && code <= 0xdbff ? limit - 1 : limit;
-  return `${text.slice(0, end)}…`;
-}
-
-// The value with every string cut to limit and every array to its first limit entries.
-function shrink(value: unknown, limit: number): unknown {
-  if (typeof value === 'string') {
-    return cutString(value, limit);
-  }
-  if (Array.isArray(value)) {
-    return value.slice(0, limit).map((entry) => shrink(entry, limit));
-  }
-  if (value !== null && typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, shrink(entry, limit)]));
-  }
-  return value;
-}
-
-const jsonBytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value) ?? 'null');
-
-// An event (a parsed Codex event, an SDK message) within MAX_LIVE_EVENT_BYTES of JSON: as it is
-// when it fits, else with its strings and arrays cut ever shorter until it fits, at the last its
-// type alone.
-export function cutEvent(value: unknown): { value: unknown; truncated: boolean } {
-  if (jsonBytes(value) <= MAX_LIVE_EVENT_BYTES) {
-    return { value, truncated: false };
-  }
-  for (const limit of [4096, 1024, 256, 64, 16]) {
-    const cut = shrink(value, limit);
-    if (jsonBytes(cut) <= MAX_LIVE_EVENT_BYTES) {
-      return { value: cut, truncated: true };
-    }
-  }
-  const type = (value as { type?: unknown } | null)?.type;
-  return { value: typeof type === 'string' ? { type: cutString(type, 64) } : null, truncated: true };
-}
+export { cutEvent, MAX_LIVE_EVENT_BYTES } from './job-events.js';
 
 // Whether the Claude review runs on the job: its claude_review, true when absent (a job.json
 // written without it). False: the Codex gate is the review, and its last gate.json decides.
@@ -887,6 +845,40 @@ export class JobStore {
       throw new FactoryError('ledger_invalid', `ledger.json of ${workspace}/${ticket} is invalid.`);
     }
     return parsed.data;
+  }
+
+  // A saved Fix (src/fix-history.ts), its exact text: iterations/NNN/fix.md, whose presence commits
+  // the Fix with its staged fix-ledger.json, or legacy-fixes/KKK-fix-N.md.
+  async writeFix(workspace: string, ticket: string, address: FixAddress, text: string): Promise<void> {
+    await this.#changing(workspace, ticket);
+    await writeJobFile(this.dir(workspace, ticket), fixPath(address), Buffer.from(text, 'utf8'));
+  }
+
+  // run: the created_at of the job of the ticket whose file it is, an archived one too; undefined
+  // when that job or the file is missing.
+  async readFix(workspace: string, ticket: string, address: FixAddress, run?: string): Promise<string | undefined> {
+    const name = run === undefined ? ticket : (await this.listAll()).find((dir) => dir.workspace === workspace && dir.job?.ticket === ticket && dir.job.created_at === run && (dir.archived || dir.name === ticket))?.name;
+    return name === undefined ? undefined : readJobFile(this.dir(workspace, name), fixPath(address));
+  }
+
+  // iterations/NNN/fix-ledger.json: the staged inputs of the Fix of iteration n; read undefined while missing.
+  async writeFixLedger(workspace: string, ticket: string, n: number, stage: FixStage): Promise<void> {
+    await this.#changing(workspace, ticket);
+    await writeJobFile(this.dir(workspace, ticket), fixLedgerPath(n), Buffer.from(`${JSON.stringify(fixStageSchema.parse(stage), null, 2)}\n`));
+  }
+
+  async readFixLedger(workspace: string, ticket: string, n: number): Promise<FixStage | undefined> {
+    return parseJobJson(await readJobFile(this.dir(workspace, ticket), fixLedgerPath(n)), fixStageSchema, `${fixLedgerPath(n)} of ${workspace}/${ticket}`);
+  }
+
+  // legacy-fixes/index.json: the Task's Fix sections at the job's first append; read undefined before it.
+  async writeLegacyFixIndex(workspace: string, ticket: string, index: LegacyFixIndex): Promise<void> {
+    await this.#changing(workspace, ticket);
+    await writeJobFile(this.dir(workspace, ticket), LEGACY_INDEX_PATH, Buffer.from(`${JSON.stringify(legacyFixIndexSchema.parse(index), null, 2)}\n`));
+  }
+
+  async readLegacyFixIndex(workspace: string, ticket: string): Promise<LegacyFixIndex | undefined> {
+    return parseJobJson(await readJobFile(this.dir(workspace, ticket), LEGACY_INDEX_PATH), legacyFixIndexSchema, `${LEGACY_INDEX_PATH} of ${workspace}/${ticket}`);
   }
 
   // Replaced atomically; only under the job lock of the Execution.

@@ -30,7 +30,7 @@ import { jobReviewResults } from '../src/review-result-store.js';
 import type { ReviewResult } from '../src/review-results.js';
 import { durationText } from '../src/test-command.js';
 import { CLAUDE_CLEAN, GATE_CLEAN, gateEnv } from './support/gate.js';
-import { BWRAP_CANNOT_START, bubblewrapStarts, bwrapLog, call, codexLog, codexScript, type Env, fakeBwrapBin, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, waitFor } from './support/harness.js';
+import { BWRAP_CANNOT_START, bubblewrapStarts, bwrapLog, call, codexLog, codexScript, type Env, fakeBwrapBin, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, temp, waitFor } from './support/harness.js';
 
 const TITLE = 'feat(T-1): Change the README';
 
@@ -168,8 +168,10 @@ test('a failure writes a Tests Fix and the next iteration runs; the third failur
     assert.equal(stopped.error.code, 'tests_failed');
     assert.equal(stopped.error.message, 'The workspace\'s tests still fail after 2 Tests Fix rounds: `echo "not ok 1"; exit 1` (exit 1) on iteration 3. Accept the iteration without passing tests (sf accept), or tell the Implementer what to do (sf say).');
     const task = await taskText(repo);
-    assert.equal(task.match(/^## Fix \d+: Tests$/gmu)?.length, 2);
-    assert.ok(task.includes([
+    // The first Tests Fix is a pointer line now; its body is saved whole in the job directory.
+    assert.equal(task.match(/^## Fix \d+: Tests(?=$| \(full text: )/gmu)?.length, 2);
+    assert.match(task, /^## Fix 1: Tests \(full text: iterations\/001\/fix\.md in job /mu);
+    assert.ok((await readFile(join(env.state, 'jobs', 'app', 'T-1', 'iterations', '001', 'fix.md'), 'utf8')).startsWith([
       '## Fix 1: Tests', '',
       "The factory ran the workspace's test command on your worktree, in a sandbox without network, and it failed: `echo \"not ok 1\"; exit 1`. It exited with 1. Make the tests pass; do not weaken or skip a test to get there.",
       '', 'The last lines of its output (all of it):', '', '```text', 'not ok 1', '```',
@@ -1022,6 +1024,74 @@ test('REUSE-3: a second preparation on the merge (main moved again by an empty c
     assert.deepEqual(reused.map((event) => [event.iteration, event.run]), [[2, merges[1]!.run]]);
     assert.equal((await ofType(env, 'tests_started')).length, 1);
     assert.deepEqual(await mergeLeftovers(env, repo), []);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('a Tests Fix saved and not applied (a stop between its file and its turn): sf retry of MR preparation starts its turn as saved before any check, and no pass goes past it', async () => {
+  const { env, repo } = await testsEnv('tests-staged', 'true', { SF_REVIEW: 'on' });
+  // The first turn points origin at a missing path, so MR preparation stops with fetch_failed.
+  await script(env, [
+    { write: { 'README.md': 'hello world\n' }, run: [['git', 'remote', 'set-url', 'origin', join(temp, 'no-such-origin.git')]], text: 'iteration 1' },
+    { write: { 'README.md': 'hello reader\n' }, text: 'Fixed as saved.' },
+    { write: { '.software-factory/T-1.mr.md': mrText() }, text: 'prepared' },
+  ]);
+  await reviewScript(env, [{ output: CLAUDE_CLEAN }, { output: CLAUDE_CLEAN }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    assert.equal((await waitFor(served, 'T-1', 'needs_human', 1)).error.code, 'fetch_failed');
+    // What a stop right after the Tests Fix's fix.md leaves at iteration 1.
+    const jobs = new JobStore(env.state);
+    await jobs.writeLegacyFixIndex('app', 'T-1', []);
+    await jobs.writeFixLedger('app', 'T-1', 1, { ledger: null, action: 'tests', by: 'factory', counts: {}, note: { results: ['tests-1.json'] } });
+    await jobs.writeFix('app', 'T-1', { kind: 'iteration', n: 1 }, '## Fix 1: Tests\n\nThe tests failed before the stop.\n');
+    git(repo, 'remote', 'set-url', 'origin', join(temp, 'tests-staged-repo-origin.git'));
+    const retried = await runCli(env, ['retry', 'app', 'T-1']);
+    assert.equal(retried.code, 0, retried.stdout + retried.stderr);
+    assert.match(retried.stdout, /^state: working$/m);
+    await waitFor(served, 'T-1', 'ready_for_human_review', 2);
+    assert.ok((await taskText(repo)).endsWith('\n\n## Fix 1: Tests\n\nThe tests failed before the stop.\n'));
+    // No check ran on iteration 1 before the Fix; iteration 2's passed. A Tests Fix counts in no fixes.
+    await assert.rejects(readFile(join(jobDir(env), 'tests-1.json'), 'utf8'));
+    assert.equal((await testsRecord(env, 2)).outcome, 'passed');
+    const job = await jobJson(env);
+    assert.deepEqual([job.fixes, job.last_applied_fix], [0, { n: 1, visibility: 'full' }]);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('a Tests Fix saved and not applied, then sf say: the saved Fix\'s turn goes first with its Task text, the message is queued after it, and one iteration publishes both', async () => {
+  const { env, repo } = await testsEnv('tests-staged-say', 'true', { SF_REVIEW: 'on' });
+  await script(env, [
+    { write: { 'README.md': 'hello world\n' }, run: [['git', 'remote', 'set-url', 'origin', join(temp, 'no-such-origin.git')]], text: 'iteration 1' },
+    { write: { 'README.md': 'hello reader\n' }, text: 'Fixed as saved.' },
+    { write: { 'b.txt': 'b\n' }, text: 'Went on as asked.' },
+    { write: { '.software-factory/T-1.mr.md': mrText() }, text: 'prepared' },
+  ]);
+  await reviewScript(env, [{ output: CLAUDE_CLEAN }, { output: CLAUDE_CLEAN }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    assert.equal((await waitFor(served, 'T-1', 'needs_human', 1)).error.code, 'fetch_failed');
+    const jobs = new JobStore(env.state);
+    await jobs.writeLegacyFixIndex('app', 'T-1', []);
+    await jobs.writeFixLedger('app', 'T-1', 1, { ledger: null, action: 'tests', by: 'factory', counts: {}, note: { results: ['tests-1.json'] } });
+    await jobs.writeFix('app', 'T-1', { kind: 'iteration', n: 1 }, '## Fix 1: Tests\n\nThe tests failed before the stop.\n');
+    git(repo, 'remote', 'set-url', 'origin', join(temp, 'tests-staged-say-repo-origin.git'));
+    const said = await runCli(env, ['say', 'app', 'T-1', 'Go on.']);
+    assert.equal(said.code, 0, said.stdout + said.stderr);
+    await waitFor(served, 'T-1', 'ready_for_human_review', 2);
+    const text = await taskText(repo);
+    assert.ok(text.endsWith('\n\n## Fix 1: Tests\n\nThe tests failed before the stop.\n'), text);
+    // The worktree had the saved Fix's Task text when its turn ran.
+    assert.equal(await readFile(join(env.state, 'worktrees', 'app', 'T-1', '.software-factory', 'T-1.md'), 'utf8'), text);
+    const sent = (await prompts(env)).map((prompt) => prompt.split('\n')[0]);
+    assert.deepEqual(sent.slice(1, 3), ['/implement .software-factory/T-1.md Fix 1', 'Go on.']);
+    const job = await jobJson(env);
+    assert.deepEqual([job.fixes, job.last_applied_fix, job.iteration], [0, { n: 1, visibility: 'full' }, 2]);
   } finally {
     await stop(served);
   }

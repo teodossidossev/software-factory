@@ -79,6 +79,7 @@ export interface ReviewsStatus {
 
 export interface ReviewsTurns {
   fix(current: Job, content: string, options?: FixOptions, note?: import('../decision-records.js').DecisionNote): Promise<{ iteration: number; check_after_minutes: number }>;
+  resumeFix?(job: Job): Promise<boolean>;
   goOn(job: Job, ledger: LedgerEntry[]): Promise<JobState>;
 }
 
@@ -137,13 +138,13 @@ export class ReviewsPart {
   // review gets the gate alone, which is then its review; one whose gate runs used up
   // the gate budget gets no gate. A review still running for the job is cancelled. Nothing with
   // SF_REVIEW=off. Every caller (the publish, the go-on after a settlement, the end of a conflict
-  // turn, the retry, the pick-up of a runner) goes through here. Only under the lock.
+  // turn, the retry, the pick-up of a runner) goes through here. Only under the lock. A saved, unapplied Fix of the iteration starts its turn first, before any round or limit (TurnsPart.resumeFix).
   // A job with quick_fix meets the quick fix's decision first, whatever SF_REVIEW says
   // (QuickFixStep): quick goes on to MR preparation with no round; full goes on below.
   async startReview(given: Job): Promise<void> {
     this.#runner.runnerJob();
     const { config } = this.#settings;
-    if (this.#stop.isStopping()) {
+    if (this.#stop.isStopping() || (await this.#peers.turns.resumeFix?.(given)) === true) {
       return;
     }
     const job = given.quick_fix === undefined ? given : await this.#quickFix.decide(given);
@@ -206,7 +207,7 @@ export class ReviewsPart {
     const round = await prepareRound(this.#roundDeps, job, place, ends, limit);
     const outcome = roundOutcome(round.input);
     await writeDropped(this.#store.jobs, job, round, outcome);
-    const iterationResults = [round.stored && 'review.json', round.storedGate && 'gate.json'];
+    const iterationResults = [round.stored && 'review.json', round.storedGate && 'gate.json'].filter((name): name is string => typeof name === 'string');
     if (outcome.kind === 'park') {
       await this.#peers.control.park(job, outcome.step, outcome.limit, { evidence: async (resolved) => ({ results: await recordReviewRound(this.#roundDeps, job, round, outcome, resolved), iterationResults }) });
       return;

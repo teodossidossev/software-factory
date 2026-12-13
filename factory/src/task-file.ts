@@ -10,7 +10,8 @@ import { writeFileAtomic } from './atomic.js';
 import { validContinues } from './continues.js';
 import { FactoryError } from './errors.js';
 import { runGit } from './git.js';
-import { TASK_POINTS, type TaskPoints, TERMINAL_STATES, type JobStore } from './jobs.js';
+import { earlierFixes, fixPath, fixSections, type FixStage, type FixVisibility, footerLine, migrateLegacyFixes, renderFixTask } from './fix-history.js';
+import { type Job, TASK_POINTS, type TaskPoints, TERMINAL_STATES, type JobStore } from './jobs.js';
 import { type Workspace, WORKSPACE_NAME_PATTERN } from './registry.js';
 import { readWorkspaceEngine } from './workspace-engine.js';
 
@@ -643,17 +644,59 @@ export async function readTask(workspace: Workspace, ticket: string, archived = 
   return content;
 }
 
-// Appends "## Fix N" to the Task file, keeping its existing content; returns the new text. A title
-// goes after the number: "## Fix N: <title>" (Simplify). record: see RecordWrite.
-export function appendFix(workspace: Workspace, ticket: string, fix: number, content: string, title?: string, options: { record?: RecordWrite } = {}): Promise<string> {
+// What appendFix is asked to append at iteration fix of the job: the body, the title after the
+// number ("## Fix N: <title>", Simplify), the inputs its transition applies (stage) and the record
+// of the Task text it leaves (record: see RecordWrite, given the stage the Fix holds too).
+export interface FixRequest {
+  fix: number;
+  content: string;
+  title?: string;
+  stage: FixStage;
+  record?: (sha256: string, stage: FixStage) => Promise<unknown>;
+}
+
+// Appends the job's Fix at iteration fix: "## Fix N[: title]", a blank line and the body, saved
+// whole as iterations/NNN/fix.md in the job directory after its staged inputs (fix-ledger.json),
+// the Task's legacy Fix sections saved first at the job's first append (src/fix-history.ts). A Fix
+// already saved there and not applied yet (last_applied_fix) is taken as saved, whatever this
+// request holds; one applied is refused (invalid_state). The Task file then becomes its base, a
+// pointer line per earlier Fix and this Fix within MAX_TASK_BYTES (renderFixTask), written unless
+// it holds that text already. Returns the Task text, the Fix's full text and how the Task shows it.
+export function appendFix(workspace: Workspace, jobs: JobStore, job: Job, request: FixRequest): Promise<{ text: string; fullFix: string; visibility: FixVisibility }> {
   return serialized(async () => {
-    if (content.includes('\0') || /\p{Surrogate}/u.test(content) || content.length === 0 || Buffer.byteLength(content, 'utf8') > MAX_FIX_BYTES) {
-      throw new FactoryError('invalid_content', `content must be 1 to ${MAX_FIX_BYTES} bytes of well-formed UTF-8 without NUL characters.`);
+    const { ticket } = job;
+    const { fix } = request;
+    if (job.last_applied_fix?.n === fix) {
+      throw new FactoryError('invalid_state', `The Fix of iteration ${fix} was applied already; another needs the next iteration.`);
     }
-    const text = `${await readTask(workspace, ticket)}\n\n## Fix ${fix}${title !== undefined ? `: ${title}` : ''}\n\n${content}\n`;
-    const result = await writeTaskFile(workspace, ticket, checkTaskContent(ticket, text));
-    await recordWrite(options.record, result.sha256);
-    return text;
+    const task = await readTask(workspace, ticket);
+    const address = { kind: 'iteration', n: fix } as const;
+    let fullFix = await jobs.readFix(job.workspace, ticket, address);
+    let stage = fullFix === undefined ? request.stage : await jobs.readFixLedger(job.workspace, ticket, fix);
+    if (stage === undefined) {
+      throw new FactoryError('job_invalid', `The Fix of iteration ${fix} of ${job.workspace}/${ticket} has no staged inputs.`);
+    }
+    if (fullFix === undefined) {
+      const { content, title } = request;
+      if (content.includes('\0') || /\p{Surrogate}/u.test(content) || content.length === 0 || Buffer.byteLength(content, 'utf8') > MAX_FIX_BYTES) {
+        throw new FactoryError('invalid_content', `content must be 1 to ${MAX_FIX_BYTES} bytes of well-formed UTF-8 without NUL characters.`);
+      }
+      if ((await jobs.readLegacyFixIndex(job.workspace, ticket)) === undefined) {
+        await migrateLegacyFixes(jobs, job, task);
+      }
+      fullFix = `## Fix ${fix}${title !== undefined ? `: ${title}` : ''}\n\n${content}\n`;
+      stage = request.stage;
+      await jobs.writeFixLedger(job.workspace, ticket, fix, stage);
+      await jobs.writeFix(job.workspace, ticket, address, fullFix);
+    }
+    const pointers = (await earlierFixes(jobs, job, fix)).map((row) => row.pointer);
+    const { text, visibility } = renderFixTask(fixSections(task).base, pointers, fullFix, footerLine(fixPath(address), job.created_at), MAX_TASK_BYTES);
+    const buffer = checkTaskContent(ticket, text);
+    const sha256 = text === task ? taskSha256(text) : (await writeTaskFile(workspace, ticket, buffer)).sha256;
+    const { record } = request;
+    const saved = stage;
+    await recordWrite(record === undefined ? undefined : (written) => record(written, saved), sha256);
+    return { text, fullFix, visibility };
   });
 }
 

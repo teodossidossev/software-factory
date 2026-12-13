@@ -24,6 +24,9 @@ import { fetchRaw } from './support/dashboard-client.js';
 import { call, codexLog, codexScript, type Env, fakeLog, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, task, temp, waitFor } from './support/harness.js';
 import { alive, CLAUDE_CLEAN, eventsOf, exists, GATE_CLEAN, GATE_FIX, gateEnv, iterationDir, mrText, taskFile, until } from './support/gate.js';
 
+// The Fix headings of a Task file, an earlier Fix's pointer line (src/fix-history.ts) read as its heading.
+const FIX_HEADINGS = /^## Fix \d+(?=$| \(full text: )/gmu;
+
 // The review round captures of the ticket's iteration, oldest first.
 async function roundsIn(env: Env, ticket: string, iteration: number): Promise<ReviewRoundInputV1[]> {
   const dir = iterationDir(env, ticket, iteration);
@@ -76,7 +79,9 @@ test('SF_GATE_MAX_ROUNDS=2 counts the gate\'s fix rounds without progress: a new
     const limited = await waitFor(served, 'G-21', 'needs_human', 4);
     assert.equal(limited.error.code, 'gate_rounds');
     assert.equal(limited.error.message, gateRoundsMessage(2, 2, { open: 1, raised: 1, reopened: 0, progress: false, least: 1 }, CLAUDE_CLEAN.summary, 'Still wrong.'));
-    assert.deepEqual((await taskFile(repo, 'G-21')).match(/^## Fix \d+$/gm), ['## Fix 1', '## Fix 2', '## Fix 3']);
+    // The earlier Fixes are pointer lines, their bodies saved whole in the job directory.
+    assert.deepEqual((await taskFile(repo, 'G-21')).match(FIX_HEADINGS), ['## Fix 1', '## Fix 2', '## Fix 3']);
+    assert.match((await readFile(join(env.state, 'jobs', 'app', 'G-21', 'iterations', '001', 'fix.md'), 'utf8')), /^## Fix 1\n\nReview by Claude: /u);
     const job = (await new JobStore(env.state).read('app', 'G-21'))!;
     assert.deepEqual([job.gate_fixes, job.gate_stalled], [3, 1]);
     // The stalled limit's round: its capture holds the counts it was judged on and the stop.
@@ -238,7 +243,7 @@ test('the gate budget grows with the change: SF_GATE_MAX_TOKENS for every starte
     assert.equal(stopped.error.code, 'gate_budget');
     assert.equal(stopped.error.message, budgetMessage(2000, 2000, 2003));
     assert.equal((await codexLog(env)).length, 2);
-    assert.deepEqual((await taskFile(repo, 'B-4')).match(/^## Fix \d+$/gm), ['## Fix 1', '## Fix 2']);
+    assert.deepEqual((await taskFile(repo, 'B-4')).match(FIX_HEADINGS), ['## Fix 1', '## Fix 2']);
   } finally {
     await stop(served);
   }

@@ -4,7 +4,7 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { writeFileAtomic } from '../atomic.js';
-import type { FileChange } from '../jobs.js';
+import type { FileChange, Job, JobStore } from '../jobs.js';
 import { SCOPE_PROBLEM, SENSITIVE_PROBLEM } from '../ledger.js';
 import type { ReviewItem } from '../review.js';
 import { TASK_DIR } from '../task-file.js';
@@ -99,16 +99,43 @@ export interface FixPack {
   files: Array<Pick<FileChange, 'path' | 'status' | 'from'>>;
 }
 
+// The Fix a Task file shows cut or leaves out (src/fix-history.ts), for the Implementer's prompt:
+// its exact saved text between <fix_section n="N" chars="C"> and </fix_section>, each on a line of
+// its own; C counts the text's UTF-16 code units, so a reader cuts the frame by length.
+export function fixSectionBlock(n: number, text: string): string {
+  return `<fix_section n="${n}" chars="${text.length}">\n${text}\n</fix_section>`;
+}
+
+// The <fix_section> block a prompt that opens a new Implementer session gives (a Resume, sf say):
+// the saved Fix of the job's current iteration, applied with the Task file showing it cut or not at
+// all (last_applied_fix); undefined when the job has a session to resume or no such Fix.
+export async function pendingFixBlock(jobs: JobStore, job: Job): Promise<string | undefined> {
+  const applied = job.last_applied_fix;
+  if (job.session_id !== null || applied === undefined || applied.n !== job.iteration || applied.visibility === 'full') {
+    return undefined;
+  }
+  const fix = await jobs.readFix(job.workspace, job.ticket, { kind: 'iteration', n: applied.n });
+  return fix === undefined ? undefined : fixSectionBlock(applied.n, fix);
+}
+
+// The prompt of a fix round that resumes the Implementer's session, before a change note and
+// factoryPrompt: the fix command, then a blank line and the Fix's block when there is one.
+export function resumedFixPrompt(command: string, fixBlock: string): string {
+  return fixBlock === '' ? command : `${command}\n\n${fixBlock}`;
+}
+
 // The prompt of a fix round that starts a new Implementer session (fix_session fresh), before
-// factoryPrompt: the fix command (implementCommand … Fix N) first, then the job's <rules> and
-// <recurring_findings> blocks when it has them, as in a first prompt; then <previous_report> with the
-// previous iteration's Report, then <changed_files> with its files against the base commit, one
+// factoryPrompt: the fix command (implementCommand … Fix N) first, then the Fix's <fix_section>
+// block (fixSectionBlock) when the Task file shows the Fix cut or not at all, then the job's <rules>
+// and <recurring_findings> blocks when it has them, as in a first prompt; then <previous_report> with
+// the previous iteration's Report, then <changed_files> with its files against the base commit, one
 // "<status> <path>" line each and how to read them. No diff text. base: the job's base commit, null
 // when it has none.
-export function freshFixPrompt(command: string, rules: string, pack: FixPack, base: string | null, findings = ''): string {
+export function freshFixPrompt(command: string, rules: string, pack: FixPack, base: string | null, findings = '', fixBlock = ''): string {
   const commit = base ?? 'the commit your branch started from';
   return [
     command,
+    ...(fixBlock === '' ? [] : ['', fixBlock]),
     ...sessionBlocks(rules, findings).flatMap((block) => ['', block]),
     '',
     `<previous_report iteration="${pack.iteration}">`,

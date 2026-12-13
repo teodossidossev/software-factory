@@ -5,6 +5,7 @@
 import { sitsOnPart } from '../builds-on.js';
 import { handoffOffNotice } from '../config.js';
 import { FactoryError } from '../errors.js';
+import { simplifyFixRows } from '../fix-history.js';
 import { targetBranch } from '../continues.js';
 import { runGit } from '../git.js';
 import { handoffSensitive, partHandoffSensitive } from '../handoff-sensitive.js';
@@ -23,8 +24,10 @@ import type { WorkflowSteps } from './workflow-dispatch-steps.js';
 import type { JobStorePort, LivePort, SettingsPort } from './ports.js';
 
 // The material of the simplification pass: the factory's copy of the Task file, the final Patch,
-// the ledger and, per Fix section N, the files iteration N+1 changed against iteration N (their
-// Patches compared).
+// the ledger and, per Fix section N the job appended, the files iteration N+1 changed against
+// iteration N (their Patches compared). Its Fixes are its saved ones (src/fix-history.ts), those the
+// Task file no longer points to included, the legacy ones with files unknown; a job without them
+// reads the Task copy's Fix headings.
 export async function simplifyInput(jobs: JobStore, job: Job): Promise<SimplifyInput> {
   const { workspace, ticket, iteration } = job;
   const { patch } = await jobs.readIteration(workspace, ticket, iteration);
@@ -34,8 +37,13 @@ export async function simplifyInput(jobs: JobStore, job: Job): Promise<SimplifyI
     throw new Error(`the job has no copy of ${TASK_DIR}/${ticket}.md`);
   }
   const fixes: FixFiles[] = [];
-  for (const fix of fixNumbers(task)) {
+  const rows = (await simplifyFixRows(jobs, job)) ?? fixNumbers(task).map((fix) => ({ fix, legacy: false }));
+  for (const { fix, legacy } of rows) {
     let files: string[] | undefined;
+    if (legacy) {
+      fixes.push({ fix, files: undefined, legacy: true });
+      continue;
+    }
     if (fix >= 1 && fix + 1 <= iteration) {
       try {
         const before = (await jobs.readIteration(workspace, ticket, fix)).patch.toString('utf8');

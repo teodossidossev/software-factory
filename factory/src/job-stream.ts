@@ -5,6 +5,7 @@
 // review record). The builder never joins a tool and its result: the client does, by id.
 import { createReadStream } from 'node:fs';
 import { createInterface } from 'node:readline';
+import { savedFixText } from './fix-history.js';
 import { GATE_SANDBOX_UNAVAILABLE } from './gate.js';
 import type { GateRecord, IterationMeta, JobStore, ReviewRecord, SimplifyRecord } from './jobs.js';
 import { FACTORY_PROBLEMS, type LedgerEntry } from './ledger.js';
@@ -51,6 +52,12 @@ const REPORT_OPEN = '<previous_report iteration="';
 const REPORT_CLOSE = '\n</previous_report>';
 const FILES_OPEN = '\n\n<changed_files>\n';
 const FILES_CLOSE = '\n</changed_files>';
+// The frame of a Fix's full text (fixSectionBlock, src/execution/prompts.ts): its opening line's
+// parts around the two numbers, and its closing line.
+const FRAME_OPEN = '<fix_section n="';
+const FRAME_CHARS = '" chars="';
+const FRAME_OPENED = '">\n';
+const FRAME_CLOSE = '\n</fix_section>';
 
 export type Who = 'implementer' | 'claude' | 'codex' | 'you' | 'factory' | 'mr';
 export type PromptKind = 'implement' | 'fix' | 'mr' | 'conflict' | 'continue';
@@ -101,6 +108,9 @@ export type StreamEntry = { k: string; ts: string | null; it: number } & Draft;
 // lives for one page request; the live stream makes one per line.
 export interface StreamContext {
   taskCopy(): Promise<string | undefined>;
+  // The full text of the job's Fix n (src/fix-history.ts, savedFixText), else its section of
+  // task.md; absent: task.md's section.
+  fix?(n: number): Promise<string>;
   // undefined when the iteration has no meta.json.
   meta(iteration: number): Promise<IterationMeta | undefined>;
   review(iteration: number): Promise<ReviewRecord | undefined>;
@@ -119,8 +129,10 @@ export function streamContext(jobs: JobStore, workspace: string, ticket: string)
     }
     return value;
   };
+  const taskCopy = (): Promise<string | undefined> => once('task', () => jobs.readTaskCopy(workspace, ticket));
   return {
-    taskCopy: () => once('task', () => jobs.readTaskCopy(workspace, ticket)),
+    taskCopy,
+    fix: (n) => once(`fix ${n}`, async () => (await savedFixText(jobs, workspace, ticket, n))?.trim() ?? fixSection(await taskCopy(), n)),
     meta: (iteration) => once(`meta ${iteration}`, () => jobs.readMeta(workspace, ticket, iteration).catch((error: unknown) => {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
         return undefined;
@@ -282,14 +294,54 @@ function withoutFirstBlocks(rest: string): string {
   return rest.slice(at);
 }
 
-// The blocks at the start of the text cut, each with the blank line after it.
-function withoutLeadingBlocks(text: string): string {
+// Where the text goes on past the blocks at its start, each with the blank line after it.
+function leadingBlocksEnd(text: string): number {
   let at = 0;
   for (const tag of BLOCK_TAGS) {
     const end = blockEnd(text, tag, at);
     at = end < 0 ? at : end === text.length ? end : end + 2;
   }
-  return text.slice(at);
+  return at;
+}
+
+// The blocks at the start of the text cut, each with the blank line after it.
+function withoutLeadingBlocks(text: string): string {
+  return text.slice(leadingBlocksEnd(text));
+}
+
+// The end of a <fix_section n="N" chars="C"> frame that starts at from (fixSectionBlock,
+// src/execution/prompts.ts): past its closing tag, found C UTF-16 units after the opening line, so
+// nothing in the Fix's text can end it early; -1 when no frame starts there.
+function frameEnd(text: string, from: number): number {
+  if (!text.startsWith(FRAME_OPEN, from)) {
+    return -1;
+  }
+  const number = from + FRAME_OPEN.length;
+  const numberEnd = digitsEnd(text, number);
+  if (numberEnd === number || !text.startsWith(FRAME_CHARS, numberEnd)) {
+    return -1;
+  }
+  const chars = numberEnd + FRAME_CHARS.length;
+  const charsEnd = digitsEnd(text, chars);
+  if (charsEnd === chars || !text.startsWith(FRAME_OPENED, charsEnd)) {
+    return -1;
+  }
+  const close = charsEnd + FRAME_OPENED.length + Number(text.slice(chars, charsEnd));
+  return text.startsWith(FRAME_CLOSE, close) ? close + FRAME_CLOSE.length : -1;
+}
+
+// The prompt without the frame of a Fix the Task file shows cut or not at all: after its fix
+// command line and a blank line (a Fix's turn, its blank line before cut too), or after the leading
+// blocks of a new session's Resume (its blank line after cut too). Any other text as it is.
+function withoutFixFrame(text: string): string {
+  const newline = text.indexOf('\n');
+  const end = newline >= 0 && text.startsWith('\n\n', newline) ? frameEnd(text, newline + 2) : -1;
+  if (end >= 0 && (end === text.length || text.startsWith('\n\n', end))) {
+    return `${text.slice(0, newline)}${text.slice(end)}`;
+  }
+  const at = leadingBlocksEnd(text);
+  const after = frameEnd(text, at);
+  return after >= 0 && text.startsWith('\n\n', after) ? `${text.slice(0, at)}${text.slice(after + 2)}` : text;
 }
 
 // A fresh fix round's pack cut to its fix command line: a first line ending in " Fix <n>", a blank
@@ -342,6 +394,10 @@ async function promptEntry(prompt: string, ctx: StreamContext, sent: unknown, by
   let text = withoutImagesLine(rules < 0 ? prompt : prompt.slice(0, rules));
   // The note of changed images is cut too; task_changed stays the Task text's.
   text = withoutLastLine(text, IMAGES_CHANGED_LEAD, '.', 1);
+  // The frame of a Fix's full text is cut by its length first: the Fix's text may hold anything. Only
+  // in the factory's prompts: a 'user' prompt the factory put a frame before records the user's own
+  // words (said), and one without said is the user's text alone, kept whole whatever it holds.
+  text = by === 'user' ? text : withoutFixFrame(text);
   // A fresh fix round's pack is cut as a first prompt's rules are, before a Report in it could
   // read as a change note: the command line stays.
   text = withoutFixPack(text);
@@ -386,7 +442,7 @@ async function promptEntry(prompt: string, ctx: StreamContext, sent: unknown, by
   // not recognised).
   if (fix !== null && (rest === '' || by === 'factory')) {
     const number = Number(fix[1]);
-    return { ...base, who: 'factory', kind: 'fix', fix_n: number, fix: fixSection(await ctx.taskCopy(), number) };
+    return { ...base, who: 'factory', kind: 'fix', fix_n: number, fix: ctx.fix !== undefined ? await ctx.fix(number) : fixSection(await ctx.taskCopy(), number) };
   }
   if (text.startsWith('MR preparation for ')) {
     return { ...base, who: 'mr', kind: 'mr' };

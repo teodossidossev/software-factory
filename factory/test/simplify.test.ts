@@ -33,6 +33,22 @@ test('withoutFixSections cuts from the first Fix heading outside a fence; fixNum
   assert.deepEqual(fixNumbers(TASK), []);
 });
 
+test('both scanners skip tilde fences and read pointer headings of earlier Fixes as Fix headings', () => {
+  const tilde = `${TASK}\n~~~md\n## Fix 8 in a tilde fence\n\`\`\`\n## Fix 7 still inside\n~~~\n`;
+  const pointers = `${tilde}\n\n## Fix 1 (full text: iterations/001/fix.md in job 2026-12-13T10:00:00.000Z)\n\n## Fix 2: Guard (full text: legacy-fixes/001-fix-2.md in job 2026-12-13T10:00:00.000Z)\n\n## Fix 3\n\nBody.\n`;
+  assert.deepEqual(fixNumbers(tilde), []);
+  assert.equal(withoutFixSections(tilde), tilde);
+  assert.deepEqual(fixNumbers(pointers), [1, 2, 3]);
+  assert.equal(withoutFixSections(pointers), `${tilde.trimEnd()}\n`);
+  // A tilde fence is not closed by backticks: a heading after a backtick line inside it stays hidden.
+  assert.deepEqual(fixNumbers('~~~\n```\n## Fix 4\n```\n~~~\n## Fix 5\n'), [5]);
+});
+
+test('the prompt lists a legacy Fix as one before this job, its files not known', () => {
+  const prompt = simplifyPrompt({ ticket: 'S-1', iteration: 2, task: WITH_FIXES, patch: Buffer.from(diff('src/a.ts', 'x')), patchTruncated: false, ledger: [], fixes: [{ fix: 4, files: undefined, legacy: true }, { fix: 1, files: [] }] });
+  assert.match(prompt, /- Fix 4, before this job: not known\n- Fix 1, answered by iteration 2: no file changed/);
+});
+
 test('changedBetween: the files whose diff differs between two Patches, added and gone ones included', () => {
   const before = diff('a.ts', 'one') + diff('b.ts', 'two');
   const after = diff('a.ts', 'one') + diff('b.ts', 'three') + diff('c.ts', 'new');

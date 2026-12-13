@@ -19,22 +19,28 @@
 // re-checks: full checks that go first among the due tickets, are kept over a later trigger of
 // another kind, replace a record of the same key and run whatever checkNeed says; while one is
 // awaited (fullDue) every check of the ticket is full, and a not_ready check of a ticket the revision
-// acts on (managed) is not notified.
+// acts on (managed) is not notified. Whatever a trigger of the watcher does, the version of the Task
+// file it saw is recorded in the ticket's history as a write by file when no recorded write left it
+// (a write by hand or by a script, outside the shared writer of src/task-file.ts).
 import { type FSWatcher, watch as fsWatch } from 'node:fs';
 import { lstat } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { FactoryError } from './errors.js';
 import { type Job, type JobStore, TERMINAL_STATES } from './jobs.js';
 import type { PlanCheck } from './queue.js';
 import type { Workspace } from './registry.js';
 import { type CheckRecord, currentCheckSha256, recordCounts, recordVerdict, type TaskChecks } from './task-check.js';
 import { priorityRecheck, type QueuedTicket, type Recheck, recheckApplies, Rechecks, SWEEP_MS } from './task-check-recheck.js';
-import { checkNeed, isDraft, readTask, TASK_DIR, TICKET_PATTERN } from './task-file.js';
+import { checkNeed, isDraft, observedTaskVersion, readTask, TASK_DIR, TICKET_PATTERN, withTaskWriteLock } from './task-file.js';
+import { TicketHistory } from './ticket-history.js';
 
 // The time from a ticket's last trigger to its check.
 export const AUTO_CHECK_DELAY_MS = 60_000;
 // How often the registry is read again for workspaces to watch or to stop watching.
 export const WATCH_REREAD_MS = 60_000;
+// The refusals of a file that is no valid Task file now (gone, not a regular file, not a Task
+// file's text): the watcher records nothing of it and says nothing.
+const NOT_A_TASK_FILE: ReadonlySet<string> = new Set(['task_not_found', 'forbidden_path', 'invalid_content']);
 
 // The timers of the automatic checks; real ones by default (unref'd), a fake clock in the tests.
 export interface AutoTimers {
@@ -145,6 +151,14 @@ export class AutoChecks {
   #sweeping: Promise<void> = Promise.resolve();
   // The notifications of ended checks, one after the other.
   #notices: Promise<void> = Promise.resolve();
+  // The records of the Task file versions the watcher saw (#observe), in the state directory of the
+  // CheckStore: the last pending one of each ticket (<ws>/<ticket>), and all of them settled together.
+  readonly #observing = new Map<string, Promise<void>>();
+  #observations: Promise<void> = Promise.resolve();
+  // The watcher's notifications being looked at (#changed), settled together.
+  #pendingChanges: Promise<void> = Promise.resolve();
+  readonly #stateDir: string;
+  readonly #history: TicketHistory;
   #closed = false;
 
   constructor(options: AutoChecksOptions) {
@@ -164,6 +178,9 @@ export class AutoChecks {
     this.#managed = options.managed ?? (() => Promise.resolve(false));
     this.#onTaskChanged = options.onTaskChanged ?? (() => {});
     this.#sweepMs = options.sweepMs ?? SWEEP_MS;
+    // The CheckStore's root is <state>/checks.
+    this.#stateDir = dirname(this.#checks.store.root);
+    this.#history = new TicketHistory(this.#stateDir);
     const queued = options.queued;
     this.#rechecks = queued === undefined ? undefined : new Rechecks({
       queued, resolve: this.#resolve, store: this.#checks.store, now: options.now ?? Date.now, fullDue: (workspace, ticket) => this.#fullDue(workspace, ticket),
@@ -292,14 +309,17 @@ export class AutoChecks {
     this.#drain = this.#drain.then(() => this.#startDue()).catch((error: unknown) => console.error(error));
   }
 
-  // Settles once the sweeps, starts and notifications asked for so far are done (tests).
+  // Settles once the sweeps, starts, notifications, the watcher's notifications and the records of
+  // the versions it saw asked for so far are done (tests).
   async idle(): Promise<void> {
     for (;;) {
-      const [sweeping, drain, notices] = [this.#sweeping, this.#drain, this.#notices];
+      const [sweeping, drain, notices, changes, observations] = [this.#sweeping, this.#drain, this.#notices, this.#pendingChanges, this.#observations];
       await sweeping;
       await drain;
       await notices;
-      if (sweeping === this.#sweeping && drain === this.#drain && notices === this.#notices) {
+      await changes;
+      await observations;
+      if (sweeping === this.#sweeping && drain === this.#drain && notices === this.#notices && changes === this.#pendingChanges && observations === this.#observations) {
         return;
       }
     }
@@ -501,7 +521,10 @@ export class AutoChecks {
           continue;
         }
         try {
-          const watcher = this.#watch(dir, (file) => void this.#changed(name, dir, file), () => {
+          const watcher = this.#watch(dir, (file) => {
+            const changed = this.#changed(name, dir, file).catch((error: unknown) => console.error(error));
+            this.#pendingChanges = Promise.all([this.#pendingChanges, changed]).then(() => undefined);
+          }, () => {
             if (this.#watchers.get(name) === entry) {
               this.#watchers.delete(name);
             }
@@ -521,7 +544,8 @@ export class AutoChecks {
     return [...this.#watchers.keys()].sort();
   }
 
-  // A file directly in the folder named <ticket>.md, with a valid ticket, that exists: a trigger.
+  // A file directly in the folder named <ticket>.md, with a valid ticket, that exists: a trigger,
+  // and its version recorded in the ticket's history (#observe), whatever the trigger then does.
   // Deletions, the archive folder and every other name are ignored.
   async #changed(workspace: string, dir: string, name: string | null): Promise<void> {
     const match = name === null ? null : /^(.+)\.md$/.exec(name);
@@ -531,6 +555,7 @@ export class AutoChecks {
     }
     const stats = await lstat(join(dir, name!)).catch(() => undefined);
     if (stats?.isFile() === true) {
+      this.#observe(workspace, ticket);
       this.trigger(workspace, ticket);
       try {
         this.#onTaskChanged(workspace, ticket);
@@ -538,6 +563,37 @@ export class AutoChecks {
         console.error(error);
       }
     }
+  }
+
+  // Records the ticket's Task file as the watcher reads it, dated by the mtime of the version read
+  // (observedTaskVersion: stat, read, stat again), when it is a valid one the history holds no write
+  // of (TicketHistory.recordObserved: a write the factory did not make). The file is read at once, so
+  // a wait for the lock changes neither the version nor its time, and a read delayed past a later
+  // edit records that edit at its own time. The history is looked at and appended to under the
+  // ticket's Task write lock in the state directory of the CheckStore, so a write of the shared
+  // writer and its record are seen together: a save of the factory (written before it is read here)
+  // is never recorded a second time. The records of a ticket follow each other; those of other
+  // tickets do not wait for them. A file that is gone, is not a regular file or not a valid Task file
+  // is not recorded.
+  #observe(workspace: string, ticket: string): void {
+    const read = this.#resolve(workspace).then((resolved) => observedTaskVersion(resolved, ticket));
+    read.catch(() => {}); // its refusal is handled in the record below
+    const key = `${workspace}/${ticket}`;
+    const record = (this.#observing.get(key) ?? Promise.resolve()).then(async () => {
+      const { sha256, mtime } = await read;
+      await withTaskWriteLock(this.#stateDir, workspace, ticket, () => this.#history.recordObserved(workspace, ticket, sha256, mtime));
+    }).catch((error: unknown) => {
+      if (!(error instanceof FactoryError && NOT_A_TASK_FILE.has(error.code))) {
+        console.error(error);
+      }
+    });
+    this.#observing.set(key, record);
+    void record.then(() => {
+      if (this.#observing.get(key) === record) {
+        this.#observing.delete(key);
+      }
+    });
+    this.#observations = Promise.all([this.#observations, record]).then(() => undefined);
   }
 
   // sf serve stops: no timer, watcher or start any more; running automatic checks are cancelled.

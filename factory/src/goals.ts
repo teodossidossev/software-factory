@@ -13,8 +13,10 @@
 // dated fact by its time; an attempt without a start, which no time places, as unknown usage).
 //
 // For each Task: its elapsed time from the first recorded Task write (the earliest written or
-// edited history entry before its first Start; created, the skeleton, is not one) to the landing
-// and to its first ready (the earliest change to ready_for_human_review or handed_over); its usage:
+// edited history entry before its first Start, by any actor, the watcher's writes by file included;
+// created, the skeleton, is not one; without one, the earliest valid started_at of its stored Task
+// check records, an estimate counted per interval as estimated when that interval is known) to the
+// landing and to its first ready (the earliest change to ready_for_human_review or handed_over); its usage:
 // Claude's USD (the SDK's API-equivalent cost: Implementer meta.json costs, the review,
 // simplification, last review and Task check attempts), Claude's tokens (the SDK result event of
 // each turn of the Implementer and each attempt of the review and the simplification, a turn or
@@ -84,7 +86,10 @@ export interface GoalsTicket {
   engine: GoalsEngine;
   // The job directories of the Task up to its landing.
   runs: number;
+  // The earliest recorded write before the first Start, else the earliest stored Task check's start
+  // (first_write_estimated); null with neither.
   first_write: string | null;
+  first_write_estimated: boolean;
   first_start: string;
   first_ready: string | null;
   landed_at: string;
@@ -158,14 +163,20 @@ export interface GoalsSeries {
   unpointed: number;
 }
 
+// The series of an elapsed time, with estimated: of the week's Tasks whose interval is known (with or
+// without points), those whose first write is estimated from a Task check.
+export interface GoalsIntervalSeries extends GoalsSeries {
+  estimated: number;
+}
+
 export interface GoalsWeek {
   // The Monday the week starts on, YYYY-MM-DD in local time.
   week: string;
   completed: number;
   pointed: number;
   points: number;
-  to_merge: GoalsSeries;
-  to_ready: GoalsSeries;
+  to_merge: GoalsIntervalSeries;
+  to_ready: GoalsIntervalSeries;
   claude_usd: GoalsSeries;
   claude_tokens: GoalsSeries;
   codex_tokens: GoalsSeries;
@@ -328,6 +339,12 @@ export function userActionsOf(facts: Pick<JobFacts, 'says' | 'settles' | 'say_de
 }
 
 const elapsed = (value: number | null): { value: number | null; unknown: number } => ({ value, unknown: value === null ? 1 : 0 });
+// An elapsed time's series of a week's Tasks, and how many of the Tasks with a known interval have an
+// estimated first write.
+const intervalSeries = (tickets: readonly GoalsTicket[], read: (ticket: GoalsTicket) => number | null): GoalsIntervalSeries => ({
+  ...seriesOf(tickets, (ticket) => elapsed(read(ticket))),
+  estimated: tickets.filter((ticket) => ticket.first_write_estimated && read(ticket) !== null).length,
+});
 const noActions = (): GoalsActions => ({ say: 0, settle: 0, accept: 0, quick_fix: 0 });
 
 // What a Task adds after its merge (src/goals-delivery.ts).
@@ -347,7 +364,7 @@ function weekOf(week: string, tickets: GoalsTicket[], delivery: ReadonlyMap<Goal
   const pointed = tickets.filter((ticket) => ticket.points !== null);
   return {
     week, completed: tickets.length, pointed: pointed.length, points: pointed.reduce((total, ticket) => total + ticket.points!, 0),
-    to_merge: seriesOf(tickets, (ticket) => elapsed(ticket.to_merge_s)), to_ready: seriesOf(tickets, (ticket) => elapsed(ticket.to_ready_s)),
+    to_merge: intervalSeries(tickets, (ticket) => ticket.to_merge_s), to_ready: intervalSeries(tickets, (ticket) => ticket.to_ready_s),
     claude_usd: seriesOf(tickets, (ticket) => ticket.claude_usd), claude_tokens: seriesOf(tickets, (ticket) => ticket.claude_tokens),
     codex_tokens: seriesOf(tickets, (ticket) => ticket.codex_tokens), actions, actions_partial: tickets.filter((ticket) => ticket.actions_partial).length,
     findings_at_accept: tickets.reduce((total, ticket) => total + ticket.findings_at_accept, 0), findings_unknown: tickets.reduce((total, ticket) => total + ticket.findings_unknown, 0),
@@ -494,11 +511,15 @@ export class Goals {
     } catch { // an unreadable history: no first write, counted once
       notes.unreadable += 1;
     }
-    const firstWrite = earliest(history.filter((event) => (event.kind === 'written' || event.kind === 'edited') && timeMs(event.ts) < timeMs(firstStart)).map((event) => event.ts));
+    const recordedWrite = earliest(history.filter((event) => (event.kind === 'written' || event.kind === 'edited') && timeMs(event.ts) < timeMs(firstStart)).map((event) => event.ts));
     const approvals = approvalTimes(history, landing.ts);
     const firstReady = earliest(jobs.flatMap((facts) => facts.ready));
     const checks = await this.records.checks(workspace, ticket);
     notes.unreadable += checks.unreadable;
+    // Without a recorded write before the first Start, the earliest stored Task check's start stands
+    // for the first write, estimated.
+    const firstWrite = recordedWrite ?? checks.first_started_at;
+    const estimated = recordedWrite === null && firstWrite !== null;
     const attempts = [...jobs.flatMap((facts) => facts.attempts), ...attemptsThrough(checks.attempts, landing.ts)];
     const actions = noActions();
     let partial = false;
@@ -516,7 +537,7 @@ export class Goals {
       partial ||= !facts.user_actions || facts.actions_gap || users.legacy > 0 || facts.events !== 'read' || facts.malformed > 0;
     }
     return {
-      workspace, ticket, points: landing.facts.points, engine: landing.facts.engine ?? 'classic', runs: jobs.length, first_write: firstWrite, first_start: firstStart, first_ready: firstReady, landed_at: landing.ts, landing: landing.how,
+      workspace, ticket, points: landing.facts.points, engine: landing.facts.engine ?? 'classic', runs: jobs.length, first_write: firstWrite, first_write_estimated: estimated, first_start: firstStart, first_ready: firstReady, landed_at: landing.ts, landing: landing.how,
       merged_at: landingMergeTime(landing, landing.facts.mr),
       to_merge_s: interval(firstWrite, landing.ts), to_ready_s: interval(firstWrite, firstReady),
       claude_usd: measure(attempts.filter((attempt) => 'usd' in attempt).map(usdOf)),

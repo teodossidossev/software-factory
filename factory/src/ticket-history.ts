@@ -19,11 +19,16 @@ import { TICKET_DESCRIPTION, TICKET_PATTERN } from './task-file.js';
 // with the sha256 of the Task file's text, which it does not change; plan_approved: you approved
 // the plan, the saved Task file of that sha256 (sf plan approve, Approve plan on the page), which
 // it does not change either; revised: the factory revised the queued plan from its check's findings
-// (src/plan-revision.ts), with the sha256 of the text it saved.
+// (src/plan-revision.ts), with the sha256 of the text it saved. by file: a write the factory did not
+// make, seen by the watcher of the .software-factory folder (recordObserved): written while the
+// history has no written line, edited after it.
 export const RECORDED_KINDS = ['created', 'written', 'edited', 'fix_added', 'queued_by_itself', 'plan_approved', 'revised'] as const;
 export type RecordedKind = (typeof RECORDED_KINDS)[number];
-export const ACTORS = ['you', 'context_owner', 'factory'] as const;
+export const ACTORS = ['you', 'context_owner', 'factory', 'file'] as const;
 export type Actor = (typeof ACTORS)[number];
+// The kinds that record a write of the Task file: every kind but a queueing and an approval, which
+// leave the file as it is.
+const WRITE_KINDS: ReadonlySet<RecordedKind> = new Set<RecordedKind>(['created', 'written', 'edited', 'fix_added', 'revised']);
 
 export interface HistoryEvent {
   ts: string;
@@ -77,9 +82,9 @@ function recordedText(event: HistoryEvent): string {
     case 'created':
       return 'Created by you';
     case 'written':
-      return 'Plan written by the Context owner';
+      return event.by === 'file' ? 'Plan written outside the factory' : 'Plan written by the Context owner';
     case 'edited':
-      return 'Edited by you';
+      return event.by === 'file' ? 'Edited outside the factory' : 'Edited by you';
     case 'fix_added':
       // by you: the Fix of your Must fix, which the factory wrote.
       return `${event.fix !== undefined ? `Fix ${event.fix}` : 'A Fix'} added by the factory${event.by === 'you' ? ' for your Must fix' : ''}`;
@@ -147,13 +152,28 @@ export class TicketHistory {
     await this.appendLine(workspace, ticket, event);
   }
 
-  // append, answering the line written (its time: an approval's approved_at).
-  async appendLine(workspace: string, ticket: string, event: Omit<HistoryEvent, 'ts'>): Promise<HistoryEvent> {
+  // append, answering the line written (its time: an approval's approved_at), dated at (now by default).
+  async appendLine(workspace: string, ticket: string, event: Omit<HistoryEvent, 'ts'>, at: Date = this.#now()): Promise<HistoryEvent> {
     const path = this.path(workspace, ticket);
-    const line: HistoryEvent = { ts: this.#now().toISOString(), kind: event.kind, by: event.by, sha256: event.sha256, ...(event.fix !== undefined ? { fix: event.fix } : {}) };
+    const line: HistoryEvent = { ts: at.toISOString(), kind: event.kind, by: event.by, sha256: event.sha256, ...(event.fix !== undefined ? { fix: event.fix } : {}) };
     await mkdir(join(path, '..'), { recursive: true, mode: 0o700 });
     await appendFile(path, `${JSON.stringify(line)}\n`, { encoding: 'utf8', mode: 0o600 });
     return line;
+  }
+
+  // A version of the Task file the watcher read (src/task-check-auto.ts), of this sha256, at its
+  // time (the mtime of the version read): appended with by file, dated at, unless a recorded write
+  // left that sha256 already (any write kind, the factory's own included); written while the history
+  // has no written line, edited after it. Answers the line appended, or undefined when there was
+  // one. The caller holds the ticket's Task write lock (withTaskWriteLock of src/task-file.ts), so no
+  // write of the factory comes between the read and the append.
+  async recordObserved(workspace: string, ticket: string, sha256: string, at: Date): Promise<HistoryEvent | undefined> {
+    const events = await this.read(workspace, ticket);
+    if (events.some((event) => WRITE_KINDS.has(event.kind) && event.sha256 === sha256)) {
+      return undefined;
+    }
+    const kind = events.some((event) => event.kind === 'written') ? 'edited' : 'written';
+    return this.appendLine(workspace, ticket, { kind, by: 'file', sha256 }, at);
   }
 
   // The time of the first recorded approval of the plan of this sha256; undefined when there is none.

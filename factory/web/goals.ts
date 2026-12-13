@@ -69,11 +69,15 @@ async function loadGoals(): Promise<void> {
 const glTime = (ts: string | null): string => (ts === null ? 'unknown' : localTime(ts).slice(0, 16));
 const glShare = (part: number | null): string => (part === null ? '—' : `${Math.round(part * 100)}%`);
 
-// A series' cell: its value per point, then its points, coverage and what is missing.
-function glSeries(series: GoalsSeries, format: (value: number) => string): HTMLElement {
+// A series' cell: its value per point, then its points, coverage, the Tasks timed from an estimated
+// first write (an elapsed time's) and what is missing.
+function glSeries(series: GoalsSeries | GoalsIntervalSeries, format: (value: number) => string): HTMLElement {
   const cell = el('div');
   cell.append(el('div', '', series.per_point === null ? '—' : `${format(series.per_point)} / pt`));
   const notes = [`${stCount(series.points)} pt`, `${glShare(series.covered)} covered`];
+  if ('estimated' in series && series.estimated > 0) {
+    notes.push(`${series.estimated} estimated`);
+  }
   if (series.partial > 0) {
     notes.push(`${series.partial} partial`);
   }
@@ -121,6 +125,9 @@ const glLinkedBugs = (week: GoalsWeek): string => {
   const { known, merge_time_known: dated, link_gaps: gaps, maturity } = week.recorded_linked_bugs;
   return `${known} known · ${dated}/${week.completed} merge times known · ${gaps} link gaps · ${maturity.toLowerCase()}`;
 };
+// A Task's first write, said estimated when it is its first Task check's start.
+const glFirstWrite = (ticket: GoalsTicket): string =>
+  (ticket.first_write !== null && ticket.first_write_estimated ? `${glTime(ticket.first_write)} (estimated: first Task check)` : glTime(ticket.first_write));
 // A Task's plan approvals: how many, and when.
 const glApprovals = (ticket: GoalsTicket): string => (ticket.plan_approval_count === 0 ? '0' : `${ticket.plan_approval_count} (${ticket.plan_approval_times.map(glTime).join(', ')})`);
 
@@ -155,7 +162,7 @@ function glEngines(data: GoalsPayload): HTMLElement {
 function glTickets(week: GoalsWeek): HTMLElement {
   const head = ['Task', 'Engine', 'Points', 'Runs', 'First Task write', 'First ready', 'Observed landing', 'Exact host merge time', 'Write → ready', 'Write → landing', 'Claude USD', 'Claude tokens', 'Codex tokens', 'Say / Settle / Accept / Quick fix', 'Findings at Accept', 'Implementer answers', 'Coordinator answers', 'Plan approvals'];
   return stTable(head, week.tickets.map((ticket) => [
-    `${ticket.workspace}/${ticket.ticket}`, GL_ENGINES[ticket.engine], ticket.points === null ? 'no points' : String(ticket.points), String(ticket.runs), glTime(ticket.first_write), glTime(ticket.first_ready),
+    `${ticket.workspace}/${ticket.ticket}`, GL_ENGINES[ticket.engine], ticket.points === null ? 'no points' : String(ticket.points), String(ticket.runs), glFirstWrite(ticket), glTime(ticket.first_ready),
     `${glTime(ticket.landed_at)} (${ticket.landing === 'merge_request' ? 'merge request' : 'on the target'})`,
     // The host's own string, as it wrote it.
     ticket.merged_at ?? 'Unknown',
@@ -169,7 +176,7 @@ function glTickets(week: GoalsWeek): HTMLElement {
 // The weekly table: one row per week, newest first, and below a week shown open its Tasks.
 function glWeeks(data: GoalsPayload): HTMLElement {
   const section = stSection('Weekly delivery');
-  section.append(el('p', 'muted fs13', 'Weeks start on Monday, local time; a Task counts in the week of its first observed landing. Per point: the sum of the measurements over the points of the Tasks that have both. Elapsed time runs from the first recorded Task write. Claude USD is the SDK\'s API-equivalent cost; Codex USD is not available. Answers: the Implementer\'s questions timed from its stop to your message that answered it, the coordinator\'s questions about the Task from the ask to its answer (general questions left out); the mean counts Tasks without points too. Plan approvals: one per approved revision of the Task file.'));
+  section.append(el('p', 'muted fs13', 'Weeks start on Monday, local time; a Task counts in the week of its first observed landing. Per point: the sum of the measurements over the points of the Tasks that have both. Elapsed time runs from the first recorded Task write before the first Start (writes outside the factory included); without one, from the start of the first stored Task check, counted as estimated. Claude USD is the SDK\'s API-equivalent cost; Codex USD is not available. Answers: the Implementer\'s questions timed from its stop to your message that answered it, the coordinator\'s questions about the Task from the ask to its answer (general questions left out); the mean counts Tasks without points too. Plan approvals: one per approved revision of the Task file.'));
   const head = ['Week', 'Tasks', 'Points', 'Write → landing', 'Write → ready', 'Claude USD', 'Claude tokens', 'Codex tokens', 'Say / Settle / Accept / Quick fix', 'Findings at Accept', 'Implementer answers', 'Coordinator answers', 'Plan approvals', 'Findings of human MR reviews', 'Recorded linked bugs', ''];
   const table = stTable(head, []);
   const tbody = table.querySelector('tbody')!;

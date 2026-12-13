@@ -289,6 +289,7 @@ export interface Checks {
   GoalsWeekResponseSource: Copy<GoalsWeekResponseSource, ServerGoals['weeks'][number]['question_responses']['coordinator']>;
   GoalsWeekResponses: Copy<GoalsWeekResponses, ServerGoals['weeks'][number]['question_responses']>;
   GoalsSeries: Copy<GoalsSeries, ServerGoals['weeks'][number]['claude_usd']>;
+  GoalsIntervalSeries: Copy<GoalsIntervalSeries, ServerGoals['weeks'][number]['to_merge']>;
   GoalsWeek: Copy<GoalsWeek, ServerGoals['weeks'][number]>;
   GoalsHumanFindings: Copy<GoalsHumanFindings, ServerGoals['weeks'][number]['human_mr_findings']>;
   GoalsLinkedBugs: Copy<GoalsLinkedBugs, ServerGoals['weeks'][number]['recorded_linked_bugs']>;

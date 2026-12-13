@@ -3,13 +3,15 @@
 // Check that counts toward it, a trigger during a manual check, a re-check that runs only on a
 // record of its kind); TaskChecks' automatic start (a cancelled run stores nothing, the running
 // count, a manual Check that cancels a pending automatic one and is refused during a running one);
-// the watcher of the .software-factory folders; the notification; then sf serve end to end with the
+// the watcher of the .software-factory folders and its history records of the writes the factory
+// did not make (SF-419), beside the shared writer's saves; the notification; then sf serve end to end with the
 // fake Claude: write_task, the watcher and the run queue trigger one check each, and the board shows
 // the verdict.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdir, readdir, readFile, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { answerLines, COMMANDS } from '../src/commands.js';
 import { loadConfig } from '../src/config.js';
@@ -27,7 +29,7 @@ import { type CheckRecord, CheckStore, TaskChecks, type TaskChecksOptions, taskS
 import { AutoChecks, planCheck, type WatchFolder } from '../src/task-check-auto.js';
 import type { RevisionOutcome } from '../src/task-check-codex.js';
 import { Rechecks, RETRY_AFTER_MS } from '../src/task-check-recheck.js';
-import { readTask, writeTask } from '../src/task-file.js';
+import { appendFix, observedTaskVersion, readTask, taskWriteLockPath, writeTask } from '../src/task-file.js';
 import { TicketHistory } from '../src/ticket-history.js';
 import { FakeClock, FakeRunner } from './support/auto-checks.js';
 import { fetchRaw } from './support/dashboard-client.js';
@@ -568,6 +570,264 @@ test('the watcher: a <ticket>.md directly in a workspace\'s .software-factory fo
     auto.close();
   }
   assert.deepEqual(auto.watched(), []);
+});
+
+// Workspace app in a Git checkout, its history, and AutoChecks with a fake watch whose notifications
+// the test sends (notify) and a fake runner on the same state directory; nothing fires the checks.
+// Each resolve of the workspace waits for hold first (none by default).
+async function observeRig(name: string, hold: () => Promise<void> = async () => {}): Promise<{ workspace: Workspace; jobs: JobStore; history: TicketHistory; auto: AutoChecks; state: string; notify(name: string): void; path(ticket: string): string }> {
+  const env = await newEnv(name);
+  const repo = await newRepo(env, `${name}-repo`, false);
+  await saveRegistry({ workspaces: { app: { read_checkout: repo } } }, env.config);
+  const workspace = await resolveWorkspace('app', env.config);
+  await mkdir(join(workspace.workCheckout, '.software-factory'), { recursive: true });
+  const jobs = new JobStore(env.state);
+  let onName: (name: string | null) => void = () => {};
+  const watch: WatchFolder = (_dir, listener) => {
+    onName = listener;
+    return { close: () => {} };
+  };
+  const auto = new AutoChecks({
+    checks: new FakeRunner(env.state), jobs, resolve: async () => {
+      await hold();
+      return workspace;
+    }, workspaces: async () => [{ name: 'app', workCheckout: workspace.workCheckout }],
+    parallel: 1, timers: new FakeClock(), watch,
+  });
+  await auto.start();
+  return {
+    workspace, jobs, history: new TicketHistory(env.state), auto, state: env.state, notify: (file) => onName(file),
+    path: (ticket) => join(workspace.workCheckout, '.software-factory', `${ticket}.md`),
+  };
+}
+
+const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+const fileSha256 = async (path: string): Promise<string> => createHash('sha256').update(await readFile(path)).digest('hex');
+const recorded = async (history: TicketHistory, ticket: string): Promise<Array<[string, string, string]>> => (await history.read('app', ticket)).map((event) => [event.kind, event.by, event.sha256]);
+
+test('the watcher records a plain write: one written by file with the file\'s sha256 however often it is notified, then one edited per new version; a version any recorded write left (created, a Fix, a revision, a Save) is not recorded again; an invalid Task file never', async () => {
+  const r = await observeRig('auto-observe-plain');
+  try {
+    await writeFile(r.path('H-1'), text('H-1'));
+    const first = await fileSha256(r.path('H-1'));
+    for (let i = 0; i < 3; i += 1) {
+      r.notify('H-1.md');
+    }
+    await r.auto.idle();
+    r.notify('H-1.md');
+    await r.auto.idle();
+    assert.deepEqual(await recorded(r.history, 'H-1'), [['written', 'file', first]]);
+    // The trigger still schedules the ticket's check.
+    assert.equal(r.auto.isPending('app', 'H-1'), true);
+    await writeFile(r.path('H-1'), text('H-1', 'Edited by hand.'));
+    const second = await fileSha256(r.path('H-1'));
+    r.notify('H-1.md');
+    r.notify('H-1.md');
+    await r.auto.idle();
+    // Back to the first version: recorded already.
+    await writeFile(r.path('H-1'), text('H-1'));
+    r.notify('H-1.md');
+    await r.auto.idle();
+    assert.deepEqual(await recorded(r.history, 'H-1'), [['written', 'file', first], ['edited', 'file', second]]);
+    const labels = (await r.history.timeline('app', 'H-1')).map((entry) => entry.text);
+    assert.deepEqual(labels.filter((label) => label.includes('outside the factory')).sort(), ['Edited outside the factory', 'Plan written outside the factory']);
+
+    // H-2: created, a Fix and a revision of the factory left three versions: none is recorded again;
+    // a fourth by hand is written (the history has no written line yet), by file.
+    const versions = ['Created.', 'Fixed.', 'Revised.', 'By hand.'];
+    const shas: string[] = [];
+    for (const body of versions) {
+      await writeFile(r.path('H-2'), text('H-2', body));
+      shas.push(await fileSha256(r.path('H-2')));
+    }
+    await r.history.append('app', 'H-2', { kind: 'created', by: 'you', sha256: shas[0]! });
+    await r.history.append('app', 'H-2', { kind: 'fix_added', by: 'factory', sha256: shas[1]!, fix: 1 });
+    await r.history.append('app', 'H-2', { kind: 'revised', by: 'factory', sha256: shas[2]! });
+    for (const body of versions) {
+      await writeFile(r.path('H-2'), text('H-2', body));
+      r.notify('H-2.md');
+      await r.auto.idle();
+    }
+    assert.deepEqual(await recorded(r.history, 'H-2'), [['created', 'you', shas[0]!], ['fix_added', 'factory', shas[1]!], ['revised', 'factory', shas[2]!], ['written', 'file', shas[3]!]]);
+
+    // H-3: not a Task file (no front matter, another ticket's, not UTF-8), a symbolic link, a deletion: nothing.
+    for (const content of [Buffer.from('no front matter\n'), Buffer.from(text('H-9')), Buffer.concat([Buffer.from(text('H-3')), Buffer.from([0xff, 0xfe])])]) {
+      await writeFile(r.path('H-3'), content);
+      r.notify('H-3.md');
+      await r.auto.idle();
+    }
+    await rm(r.path('H-3'));
+    await writeFile(join(r.workspace.workCheckout, 'elsewhere.md'), text('H-3'));
+    await symlink(join(r.workspace.workCheckout, 'elsewhere.md'), r.path('H-3'));
+    r.notify('H-3.md');
+    await rm(r.path('H-3'));
+    r.notify('H-3.md');
+    await r.auto.idle();
+    assert.deepEqual(await recorded(r.history, 'H-3'), []);
+  } finally {
+    r.auto.close();
+  }
+});
+
+test('observedTaskVersion: the sha256 of the file\'s bytes and their mtime; a symbolic link or a linked folder forbidden_path, a missing file task_not_found, bytes that are not UTF-8 or not a Task file invalid_content; a ticket name with dots', async () => {
+  const r = await observeRig('auto-observe-read');
+  r.auto.close();
+  await writeFile(r.path('H.1.x'), text('H.1.x'));
+  const mtime = new Date('2026-11-30T08:15:42.000Z');
+  await utimes(r.path('H.1.x'), mtime, mtime);
+  assert.deepEqual(await observedTaskVersion(r.workspace, 'H.1.x'), { sha256: await fileSha256(r.path('H.1.x')), mtime });
+  assert.equal((await observedTaskVersion(r.workspace, 'H.1.x')).sha256, taskSha256(text('H.1.x')));
+  const refused = (code: string) => (error: FactoryError): boolean => error instanceof FactoryError && error.code === code;
+  await assert.rejects(observedTaskVersion(r.workspace, 'H-0'), refused('task_not_found'));
+  await symlink(r.path('H.1.x'), r.path('H-1'));
+  await assert.rejects(observedTaskVersion(r.workspace, 'H-1'), refused('forbidden_path'));
+  await writeFile(r.path('H-2'), Buffer.concat([Buffer.from(text('H-2')), Buffer.from([0xc3])]));
+  await assert.rejects(observedTaskVersion(r.workspace, 'H-2'), refused('invalid_content'));
+  await writeFile(r.path('H-3'), text('H-4'));
+  await assert.rejects(observedTaskVersion(r.workspace, 'H-3'), refused('invalid_content'));
+  await assert.rejects(observedTaskVersion(r.workspace, '../H-3'), refused('invalid_ticket'));
+  // The folder itself a symbolic link: refused before the file is opened.
+  const folder = join(r.workspace.workCheckout, '.software-factory');
+  await rename(folder, `${folder}-real`);
+  await symlink(`${folder}-real`, folder);
+  await assert.rejects(observedTaskVersion(r.workspace, 'H.1.x'), refused('forbidden_path'));
+});
+
+test('an observation is dated by the mtime of the version it read: a read delayed past a Start and a later edit records the edit at its own time, after the Start, so Goals does not take it for a write before the Start', async () => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const r = await observeRig('auto-observe-mtime', () => held);
+  try {
+    const written = new Date('2026-12-01T09:00:00.000Z');
+    const start = new Date('2026-12-01T10:00:00.000Z');
+    const edited = new Date('2026-12-01T11:00:00.000Z');
+    await writeFile(r.path('M-1'), text('M-1'));
+    await utimes(r.path('M-1'), written, written);
+    // Seen at once; its read waits for the workspace past the Start and an edit.
+    r.notify('M-1.md');
+    await pause(100);
+    await writeFile(r.path('M-1'), text('M-1', 'Edited after the Start.'));
+    await utimes(r.path('M-1'), edited, edited);
+    release();
+    await r.auto.idle();
+    const events = await r.history.read('app', 'M-1');
+    assert.deepEqual(events.map((event) => [event.kind, event.by, event.sha256, event.ts]), [['written', 'file', await fileSha256(r.path('M-1')), edited.toISOString()]]);
+    assert.ok(Date.parse(events[0]!.ts) > start.getTime());
+  } finally {
+    r.auto.close();
+  }
+});
+
+test('a save through the shared writer is recorded once, even when the watcher sees it before its record is written, and while another process holds the ticket\'s Task write lock', async () => {
+  const r = await observeRig('auto-observe-save');
+  try {
+    const content = text('S-1');
+    // The watcher hears the save before the writer's history record: it waits for the record.
+    const written = await writeTask(r.workspace, 'S-1', content, r.jobs, {
+      record: async (sha256) => {
+        r.notify('S-1.md');
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        await r.history.append('app', 'S-1', { kind: 'written', by: 'context_owner', sha256 });
+      },
+    });
+    await r.auto.idle();
+    assert.deepEqual(await recorded(r.history, 'S-1'), [['written', 'context_owner', written.sha256]]);
+    assert.equal(written.sha256, await fileSha256(r.path('S-1')));
+
+    // Another live process (this one's parent) holds S-2's lock while it writes and records: the
+    // watcher waits, then finds the record.
+    const lock = taskWriteLockPath(r.state, 'app', 'S-2');
+    await mkdir(dirname(lock), { recursive: true });
+    await writeFile(lock, `${process.ppid}\n`);
+    await writeFile(r.path('S-2'), text('S-2'));
+    r.notify('S-2.md');
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.deepEqual(await recorded(r.history, 'S-2'), []);
+    const sha = await fileSha256(r.path('S-2'));
+    await r.history.append('app', 'S-2', { kind: 'edited', by: 'you', sha256: sha });
+    await rm(lock);
+    await r.auto.idle();
+    assert.deepEqual(await recorded(r.history, 'S-2'), [['edited', 'you', sha]]);
+    // The lock is released after each record: a later plain write is recorded.
+    await writeFile(r.path('S-2'), text('S-2', 'By hand.'));
+    r.notify('S-2.md');
+    await r.auto.idle();
+    assert.deepEqual((await recorded(r.history, 'S-2')).map(([kind, by]) => `${kind} ${by}`), ['edited you', 'written file']);
+    assert.equal(existsSync(lock), false);
+  } finally {
+    r.auto.close();
+  }
+});
+
+// Another live process (this one's parent) holds the ticket's Task write lock; answers its path.
+async function holdLock(state: string, ticket: string): Promise<string> {
+  const lock = taskWriteLockPath(state, 'app', ticket);
+  await mkdir(dirname(lock), { recursive: true });
+  await writeFile(lock, `${process.ppid}\n`);
+  return lock;
+}
+
+test('the watcher records each ticket on its own: a held lock of one ticket holds no other ticket\'s record; each version is read when seen and dated then, so two quick edits under a held lock are both recorded before a later time', async () => {
+  const r = await observeRig('auto-observe-tickets');
+  try {
+    const lockA = await holdLock(r.state, 'A-1');
+    await writeFile(r.path('A-1'), text('A-1'));
+    r.notify('A-1.md');
+    await writeFile(r.path('B-1'), text('B-1'));
+    const first = await fileSha256(r.path('B-1'));
+    r.notify('B-1.md');
+    await pause(300);
+    assert.deepEqual(await recorded(r.history, 'B-1'), [['written', 'file', first]]);
+    assert.deepEqual(await recorded(r.history, 'A-1'), []);
+
+    // B-1's lock held too: two edits, each seen before the next.
+    const lockB = await holdLock(r.state, 'B-1');
+    const edits: string[] = [];
+    for (const body of ['One.', 'Two.']) {
+      await writeFile(r.path('B-1'), text('B-1', body));
+      edits.push(await fileSha256(r.path('B-1')));
+      r.notify('B-1.md');
+      await pause(150);
+    }
+    const seen = Date.now();
+    await pause(100);
+    await rm(lockA);
+    await rm(lockB);
+    await r.auto.idle();
+    const events = await r.history.read('app', 'B-1');
+    assert.deepEqual(events.map((event) => [event.kind, event.by, event.sha256]), [['written', 'file', first], ['edited', 'file', edits[0]!], ['edited', 'file', edits[1]!]]);
+    assert.ok(events.every((event) => Date.parse(event.ts) <= seen), 'dated by the version read, not when the lock was free');
+    assert.deepEqual(await recorded(r.history, 'A-1'), [['written', 'file', await fileSha256(r.path('A-1'))]]);
+  } finally {
+    r.auto.close();
+  }
+});
+
+test('a writer waiting for the ticket\'s Task write lock reads and checks the version saved while it waited: a stale expectedSha256 is task_changed, and appendFix renders over the saved Task', async () => {
+  const r = await observeRig('auto-observe-wait');
+  r.auto.close();
+  const v1 = text('W-1');
+  await writeTask(r.workspace, 'W-1', v1, r.jobs);
+  let lock = await holdLock(r.state, 'W-1');
+  const outcome = writeTask(r.workspace, 'W-1', text('W-1', 'Mine.'), r.jobs, { expectedSha256: taskSha256(v1) })
+    .then(() => 'saved', (error: unknown) => (error instanceof FactoryError ? error.code : String(error)));
+  await pause(150);
+  // The other process saves its version while it holds the lock.
+  await writeFile(r.path('W-1'), text('W-1', 'Theirs.'));
+  await rm(lock);
+  assert.equal(await outcome, 'task_changed');
+  assert.equal(await readFile(r.path('W-1'), 'utf8'), text('W-1', 'Theirs.'));
+
+  lock = await holdLock(r.state, 'W-1');
+  const appended = appendFix(r.workspace, r.jobs, jobOf('app', 'W-1', 'awaiting_review'), { fix: 1, content: 'Do X.', stage: { ledger: null, action: 'fix', by: 'factory', counts: {} } });
+  await pause(150);
+  await writeFile(r.path('W-1'), text('W-1', 'Saved while it waited.'));
+  await rm(lock);
+  const written = (await appended).text;
+  assert.match(written, /Saved while it waited\.\n[\s\S]*## Fix 1\n\nDo X\./);
+  assert.equal(await readFile(r.path('W-1'), 'utf8'), written);
 });
 
 test('a watch that breaks is taken down and made again at the next re-read', async () => {

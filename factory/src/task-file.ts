@@ -12,7 +12,8 @@ import { FactoryError } from './errors.js';
 import { runGit } from './git.js';
 import { earlierFixes, fixPath, fixSections, type FixStage, type FixVisibility, footerLine, migrateLegacyFixes, renderFixTask } from './fix-history.js';
 import { type Job, TASK_POINTS, type TaskPoints, TERMINAL_STATES, type JobStore } from './jobs.js';
-import { type Workspace, WORKSPACE_NAME_PATTERN } from './registry.js';
+import { withLock } from './pid-lock.js';
+import { type Workspace, WORKSPACE_NAME_DESCRIPTION, WORKSPACE_NAME_PATTERN } from './registry.js';
 import { readWorkspaceEngine } from './workspace-engine.js';
 
 export const TICKET_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -470,8 +471,28 @@ export function serialized<T>(work: () => Promise<T>): Promise<T> {
   return next;
 }
 
+// The lock of a ticket's Task file writes and their history records, across the factory's processes
+// (sf serve and the job runners): <state>/locks/task-writes/<ws>/<ticket>.lock, both names checked.
+export function taskWriteLockPath(stateDir: string, workspace: string, ticket: string): string {
+  if (!WORKSPACE_NAME_PATTERN.test(workspace)) {
+    throw new FactoryError('invalid_name', `workspace name must be ${WORKSPACE_NAME_DESCRIPTION}.`);
+  }
+  if (!TICKET_PATTERN.test(ticket)) {
+    throw new FactoryError('invalid_ticket', `ticket must be ${TICKET_DESCRIPTION}.`);
+  }
+  return join(stateDir, 'locks', 'task-writes', workspace, `${ticket}.lock`);
+}
+
+// Runs work holding the ticket's Task write lock: the shared writer from its first read of the file
+// to its history record (writeTaskSerialized, appendFix), and the watcher's look at the history and
+// its record of a write the factory did not make (src/task-check-auto.ts). Not reentrant.
+export function withTaskWriteLock<T>(stateDir: string, workspace: string, ticket: string, work: () => Promise<T>): Promise<T> {
+  return withLock(taskWriteLockPath(stateDir, workspace, ticket), work);
+}
+
 // Records a write of the Task file in the ticket's history, given the sha256 of the text
-// written; called inside the write's serialized section, so the history follows the file's order.
+// written; called inside the write's serialized section and the ticket's Task write lock, so the
+// history follows the file's order and the watcher sees the record with the write.
 export type RecordWrite = (sha256: string) => Promise<unknown>;
 
 // A failed history append does not undo or fail the write that happened: it is logged.
@@ -533,10 +554,16 @@ export function writeTaskWithText(workspace: Workspace, ticket: string, content:
 
 // The writer's core, for a caller already inside serialized (src/plan-approval.ts): every check of
 // writeTaskWithText, refuseWhileJobRunning with jobs included, then the write and options.record.
+// All under the ticket's Task write lock: a writer of another process waiting for it reads and
+// checks (expectedSha256) the version this one saved; the watcher sees the write with its record.
 export async function writeTaskSerialized(workspace: Workspace, ticket: string, content: string, jobs: JobStore, options: WriteTaskOptions = {}): Promise<{ result: WriteTaskResult; text: string }> {
   if (!TICKET_PATTERN.test(ticket)) {
     throw new FactoryError('invalid_ticket', `ticket must be ${TICKET_DESCRIPTION}.`);
   }
+  return withTaskWriteLock(dirname(jobs.root), workspace.name, ticket, () => writeTaskLocked(workspace, ticket, content, jobs, options));
+}
+
+async function writeTaskLocked(workspace: Workspace, ticket: string, content: string, jobs: JobStore, options: WriteTaskOptions): Promise<{ result: WriteTaskResult; text: string }> {
   // The text written first (a missing file is created as given), so every check below is the
   // written text's: an incoming text is never refused for comments the rewrite removes.
   let text: string;
@@ -578,16 +605,35 @@ export function withPointsLine(content: string, points: TaskPoints): string {
 // task_not_found, anything but a regular file, or a file under a folder that is not plain
 // (checkTaskFolders), forbidden_path.
 async function readTaskRaw(workspace: Workspace, ticket: string, archived = false): Promise<string> {
+  return (await readTaskVersion(workspace, ticket, archived)).bytes.toString('utf8');
+}
+
+// The bytes of the Task file (or its archived copy) and their mtime, opened without following a
+// symbolic link and read from the regular file opened: stat, read, stat again, the whole read again
+// (opened anew) while the size or the mtime changed in between, so the mtime is the bytes'.
+async function readTaskVersion(workspace: Workspace, ticket: string, archived: boolean): Promise<{ bytes: Buffer; mtime: Date }> {
   await checkTaskFolders(workspace.workCheckout, archived);
   const path = archived ? `${TASK_DIR}/${ARCHIVE_DIR}/${ticket}.md` : `${TASK_DIR}/${ticket}.md`;
-  const stats = await lstatOrMissing(join(workspace.workCheckout, path));
-  if (stats === undefined) {
-    throw new FactoryError('task_not_found', `${path} does not exist in the work checkout of "${workspace.name}".`);
+  for (;;) {
+    // Non-blocking, so a FIFO in its place is refused below rather than waited on.
+    const handle = await open(join(workspace.workCheckout, path), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch((error: NodeJS.ErrnoException) => {
+      throw error.code === 'ENOENT' ? new FactoryError('task_not_found', `${path} does not exist in the work checkout of "${workspace.name}".`)
+        : error.code === 'ELOOP' ? new FactoryError('forbidden_path', `${path} is not a regular file.`) : error;
+    });
+    try {
+      const before = await handle.stat();
+      if (!before.isFile()) {
+        throw new FactoryError('forbidden_path', `${path} is not a regular file.`);
+      }
+      const bytes = await handle.readFile();
+      const after = await handle.stat();
+      if (after.size === before.size && after.mtimeMs === before.mtimeMs) {
+        return { bytes, mtime: after.mtime };
+      }
+    } finally {
+      await handle.close();
+    }
   }
-  if (!stats.isFile()) {
-    throw new FactoryError('forbidden_path', `${path} is not a regular file.`);
-  }
-  return readFile(join(workspace.workCheckout, path), 'utf8');
 }
 
 // readTaskRaw, with undefined for a missing file (task_not_found); any other refusal is thrown.
@@ -644,6 +690,26 @@ export async function readTask(workspace: Workspace, ticket: string, archived = 
   return content;
 }
 
+// The sha256 of the bytes of the ticket's Task file (not its archived copy) and their mtime
+// (readTaskVersion) when they are a valid Task file (readTask's checks, and well-formed UTF-8 byte
+// for byte, so the digest is the file's): what the watcher records of a write the factory did not
+// make, dated by its mtime. readTaskRaw's refusals (a symbolic link or anything but a regular file
+// forbidden_path, a missing file task_not_found); bytes that are not UTF-8 invalid_content.
+export async function observedTaskVersion(workspace: Workspace, ticket: string): Promise<{ sha256: string; mtime: Date }> {
+  if (!TICKET_PATTERN.test(ticket)) {
+    throw new FactoryError('invalid_ticket', `ticket must be ${TICKET_DESCRIPTION}.`);
+  }
+  const { bytes, mtime } = await readTaskVersion(workspace, ticket, false);
+  let content: string;
+  try {
+    content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch { // not UTF-8: not a Task file
+    throw new FactoryError('invalid_content', 'content must be well-formed UTF-8 text without NUL characters.');
+  }
+  checkTaskContent(ticket, content);
+  return { sha256: createHash('sha256').update(bytes).digest('hex'), mtime };
+}
+
 // What appendFix is asked to append at iteration fix of the job: the body, the title after the
 // number ("## Fix N: <title>", Simplify), the inputs its transition applies (stage) and the record
 // of the Task text it leaves (record: see RecordWrite, given the stage the Fix holds too).
@@ -664,40 +730,45 @@ export interface FixRequest {
 // it holds that text already. Returns the Task text, the Fix's full text and how the Task shows it.
 export function appendFix(workspace: Workspace, jobs: JobStore, job: Job, request: FixRequest): Promise<{ text: string; fullFix: string; visibility: FixVisibility }> {
   return serialized(async () => {
-    const { ticket } = job;
-    const { fix } = request;
-    if (job.last_applied_fix?.n === fix) {
-      throw new FactoryError('invalid_state', `The Fix of iteration ${fix} was applied already; another needs the next iteration.`);
+    if (job.last_applied_fix?.n === request.fix) {
+      throw new FactoryError('invalid_state', `The Fix of iteration ${request.fix} was applied already; another needs the next iteration.`);
     }
-    const task = await readTask(workspace, ticket);
-    const address = { kind: 'iteration', n: fix } as const;
-    let fullFix = await jobs.readFix(job.workspace, ticket, address);
-    let stage = fullFix === undefined ? request.stage : await jobs.readFixLedger(job.workspace, ticket, fix);
-    if (stage === undefined) {
-      throw new FactoryError('job_invalid', `The Fix of iteration ${fix} of ${job.workspace}/${ticket} has no staged inputs.`);
-    }
-    if (fullFix === undefined) {
-      const { content, title } = request;
-      if (content.includes('\0') || /\p{Surrogate}/u.test(content) || content.length === 0 || Buffer.byteLength(content, 'utf8') > MAX_FIX_BYTES) {
-        throw new FactoryError('invalid_content', `content must be 1 to ${MAX_FIX_BYTES} bytes of well-formed UTF-8 without NUL characters.`);
-      }
-      if ((await jobs.readLegacyFixIndex(job.workspace, ticket)) === undefined) {
-        await migrateLegacyFixes(jobs, job, task);
-      }
-      fullFix = `## Fix ${fix}${title !== undefined ? `: ${title}` : ''}\n\n${content}\n`;
-      stage = request.stage;
-      await jobs.writeFixLedger(job.workspace, ticket, fix, stage);
-      await jobs.writeFix(job.workspace, ticket, address, fullFix);
-    }
-    const pointers = (await earlierFixes(jobs, job, fix)).map((row) => row.pointer);
-    const { text, visibility } = renderFixTask(fixSections(task).base, pointers, fullFix, footerLine(fixPath(address), job.created_at), MAX_TASK_BYTES);
-    const buffer = checkTaskContent(ticket, text);
-    const sha256 = text === task ? taskSha256(text) : (await writeTaskFile(workspace, ticket, buffer)).sha256;
-    const { record } = request;
-    const saved = stage;
-    await recordWrite(record === undefined ? undefined : (written) => record(written, saved), sha256);
-    return { text, fullFix, visibility };
+    // The ticket's Task write lock from the read of the Task to the record, as writeTaskSerialized.
+    return withTaskWriteLock(dirname(jobs.root), job.workspace, job.ticket, () => appendFixLocked(workspace, jobs, job, request));
   });
+}
+
+async function appendFixLocked(workspace: Workspace, jobs: JobStore, job: Job, request: FixRequest): Promise<{ text: string; fullFix: string; visibility: FixVisibility }> {
+  const { ticket } = job;
+  const { fix } = request;
+  const task = await readTask(workspace, ticket);
+  const address = { kind: 'iteration', n: fix } as const;
+  let fullFix = await jobs.readFix(job.workspace, ticket, address);
+  let stage = fullFix === undefined ? request.stage : await jobs.readFixLedger(job.workspace, ticket, fix);
+  if (stage === undefined) {
+    throw new FactoryError('job_invalid', `The Fix of iteration ${fix} of ${job.workspace}/${ticket} has no staged inputs.`);
+  }
+  if (fullFix === undefined) {
+    const { content, title } = request;
+    if (content.includes('\0') || /\p{Surrogate}/u.test(content) || content.length === 0 || Buffer.byteLength(content, 'utf8') > MAX_FIX_BYTES) {
+      throw new FactoryError('invalid_content', `content must be 1 to ${MAX_FIX_BYTES} bytes of well-formed UTF-8 without NUL characters.`);
+    }
+    if ((await jobs.readLegacyFixIndex(job.workspace, ticket)) === undefined) {
+      await migrateLegacyFixes(jobs, job, task);
+    }
+    fullFix = `## Fix ${fix}${title !== undefined ? `: ${title}` : ''}\n\n${content}\n`;
+    stage = request.stage;
+    await jobs.writeFixLedger(job.workspace, ticket, fix, stage);
+    await jobs.writeFix(job.workspace, ticket, address, fullFix);
+  }
+  const pointers = (await earlierFixes(jobs, job, fix)).map((row) => row.pointer);
+  const { text, visibility } = renderFixTask(fixSections(task).base, pointers, fullFix, footerLine(fixPath(address), job.created_at), MAX_TASK_BYTES);
+  const buffer = checkTaskContent(ticket, text);
+  const sha256 = text === task ? taskSha256(text) : (await writeTaskFile(workspace, ticket, buffer)).sha256;
+  const { record } = request;
+  const saved = stage;
+  await recordWrite(record === undefined ? undefined : (written) => record(written, saved), sha256);
+  return { text, fullFix, visibility };
 }
 
 async function writeTaskFile(workspace: Workspace, ticket: string, buffer: Buffer): Promise<WriteTaskResult> {

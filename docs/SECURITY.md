@@ -5,7 +5,12 @@ was last checked. The mechanics are in the [trust model](guide/trust-model.md); 
 found the gaps are in [audits/](audits/README.md). Update this file whenever a change moves a line
 between "protected" and "open", and after every audit.
 
-Last checked: 2026-11-09, the [audit of 2026-11-09](audits/2026-11-09-audit.md) on `main` at
+Last checked: 2026-12-13, memory containment (SF-410): on 2026-12-13 two test runs grew past
+50 GB, filled the swap and the kernel's OOM killer took `sf serve` down twice. Every test run's
+Node heap is now capped, and the service's `memory.conf` drop-in sets `MemoryMax=` and
+`OOMPolicy=continue`. These limits narrow such a run but do not cap swap and do not guarantee that
+`sf serve` survives ("Memory is limited, not contained" below).
+Before it: 2026-11-09, the [audit of 2026-11-09](audits/2026-11-09-audit.md) on `main` at
 c4f6d33. It found two critical ways out of the sandbox, both closed by SF-159: a test run could
 rewrite the worktree's `.git` so that the factory's next Git call ran a command as you, and a job
 could write `.claude/settings.json` hooks (or `.mcp.json`, `.codex/`) that the next Claude session
@@ -102,6 +107,17 @@ refused), and the factory's test command passed in a sandbox without network on 
   factory's own forwarder and bridge, and no other service, socket or host. One e2e
   run at a time runs on the machine (a host-wide lock, which a script takes too with `flock`), so
   two of the factory's runs never use a backend at the same time.
+- **Memory is limited, not contained.** Node's heap in every test and e2e run is capped
+  (`--max-old-space-size`, 4096 MB by default, `SF_TEST_HEAP_MB`), and a Node run that reaches the
+  cap fails as `Node heap limit reached`. The cap covers Node's old-space heap only: buffers,
+  native memory and programs other than Node are not capped by it. The systemd service sets
+  `MemoryMax=` (75% of the machine by default, `SF_SERVICE_MEMORY_MAX`) on the control group of
+  `sf serve`, the runners and everything they run: past it the kernel reclaims the group's memory
+  and kills a process of the group. It is not a swap limit: no `MemorySwapMax=` is set, so the
+  group can still push memory into swap. `OOMPolicy=continue` only keeps systemd from stopping the
+  whole service after such a kill. The kernel chooses the process, and it may choose `sf serve`
+  itself, which then dies and is restarted (`Restart=on-failure`). An `sf serve` started by hand
+  gets neither service setting; the heap cap applies either way.
 - **What is committed is what the reviewers saw.** Every published iteration records the tree the
   factory's commit would have: the worktree's change built in a temporary index, without
   `.software-factory/` (the MR text, the steps checklist). MR preparation stages the worktree's
@@ -354,6 +370,9 @@ refused), and the factory's test command passed in a sandbox without network on 
   never pushed without your go.
 - **The test command runs only where it is set.** The company workspaces have none yet, so their
   jobs reach the merge request without a test run.
+- **A runaway run can still reach swap and `sf serve`.** The service's `MemoryMax=` sets no swap
+  limit, and the kernel may pick `sf serve` for an OOM kill as well as a test run; a run outside
+  Node's heap (native memory, another program) is not capped by `SF_TEST_HEAP_MB`.
 - **An e2e run reaches the backend's data.** Through the listed ports it can read and change
   whatever the backend behind them holds, so list the backend's ports only, of a backend whose
   data a test may change.

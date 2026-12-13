@@ -337,8 +337,11 @@ into its target in a temporary worktree:
   of them is a link, the run does not start and fails with "the test run did not start: <path> is
   a link";
 - no network (a network namespace of its own); loopback works, for tests that start a server;
-- an environment of `PATH`, `LANG`, `CI=1`, your `HOME` (read-only), `TMPDIR=/tmp` and
-  `npm_config_cache=/tmp/npm-cache` only: no `SF_*` setting and no value of the env file;
+- an environment of `PATH`, `LANG`, `CI=1`, your `HOME` (read-only), `TMPDIR=/tmp`,
+  `npm_config_cache=/tmp/npm-cache` and `NODE_OPTIONS=--max-old-space-size=<MB>` only (the heap
+  cap of `SF_TEST_HEAP_MB`, 4096 MB by default; none with `off`): no `SF_*` setting, no value of
+  the env file and not your own `NODE_OPTIONS`. A failed run whose output has Node's
+  `FATAL ERROR: … JavaScript heap out of memory` line fails with "Node heap limit reached";
 - in a process namespace of its own that dies with the runner (`--die-with-parent`,
   `--unshare-pid`): no process of the run outlives it, however the runner ends; a timeout
   (`SF_TEST_TIMEOUT_MS`) or an abort kills the run's whole process group.

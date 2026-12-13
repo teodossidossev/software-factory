@@ -4,8 +4,10 @@
 // to the factory, so it never runs outside a bubblewrap (bwrap) sandbox the factory builds: the
 // whole file system read-only, the paths of the job's path denials (src/sandbox-denials.ts)
 // hidden, only the worktree (but its .git) and a private /tmp writable, no network but loopback, an
-// environment of PATH, LANG, CI, HOME, TMPDIR and npm_config_cache only. A run that changes the
-// worktree's .git or agent configuration (.claude, .mcp.json, .codex) failed, whatever its exit:
+// environment of PATH, LANG, CI, HOME, TMPDIR and npm_config_cache only, and NODE_OPTIONS capping
+// Node's old-space heap at SF_TEST_HEAP_MB (4096 MB by default; off: no cap); a failure whose output
+// has Node's heap error says Node heap limit reached. A run that changes the worktree's .git or
+// agent configuration (.claude, .mcp.json, .codex) failed, whatever its exit:
 // the runner compares a fingerprint of them taken before and after it; a run where one of them is
 // a link does not start, and failed. The private /tmp of each run is a tmpfs of the sandbox's own
 // mount namespace, never a directory of the host: it goes with the sandbox, so a runner killed
@@ -175,7 +177,7 @@ export interface TestRun {
   mounts?: readonly string[];
   // The argv that runs the start script and the command as its last arguments (bwrapArgs).
   wrapper?: readonly string[];
-  // Variables added to testEnvironment's.
+  // Variables added to testEnvironment's; its NODE_OPTIONS gets the heap cap after it (nodeOptions).
   extraEnv?: Readonly<Record<string, string>>;
   // Each chunk of the output as it comes, by its stream.
   onOutput?: (chunk: Buffer, stream: 'stdout' | 'stderr') => void;
@@ -332,13 +334,75 @@ export function firstChange(before: Fingerprint, after: Fingerprint): string | u
   return [...new Set([...before.keys(), ...after.keys()])].sort().find((path) => before.get(path) !== after.get(path));
 }
 
+// Why a failed run failed when Node said so: a line of its output, stdout or stderr, that begins
+// with V8's fatal error for a heap out of memory (the old-space cap of SF_TEST_HEAP_MB reached).
+export const NODE_HEAP_REASON = 'Node heap limit reached';
+const HEAP_PREFIX = 'FATAL ERROR: ';
+const HEAP_NEEDLE = 'JavaScript heap out of memory';
+
+// Watches one stream, chunk by chunk, for a line matching ^FATAL ERROR: [^\r\n]*JavaScript heap out
+// of memory (case-sensitive; CR and LF both end a line). Its state is bounded whatever the output:
+// the line's first bytes until they are the prefix or not, then the last bytes that may begin the
+// needle. Bytes are compared as latin1 characters, so a multi-byte character never matches.
+export class HeapWatch {
+  found = false;
+  #state: 'head' | 'body' | 'skip' = 'head';
+  #carry = '';
+
+  push(chunk: Buffer): void {
+    const parts = chunk.toString('latin1').split(/[\r\n]/u);
+    parts.forEach((part, index) => {
+      if (index > 0) {
+        this.#state = 'head';
+        this.#carry = '';
+      }
+      this.#feed(part);
+    });
+  }
+
+  #feed(part: string): void {
+    if (this.found || part === '' || this.#state === 'skip') {
+      return;
+    }
+    if (this.#state === 'head') {
+      const head = this.#carry + part;
+      if (head.length < HEAP_PREFIX.length) {
+        this.#state = HEAP_PREFIX.startsWith(head) ? 'head' : 'skip';
+        this.#carry = this.#state === 'head' ? head : '';
+        return;
+      }
+      if (!head.startsWith(HEAP_PREFIX)) {
+        this.#state = 'skip';
+        this.#carry = '';
+        return;
+      }
+      this.#state = 'body';
+      this.#carry = '';
+      part = head.slice(HEAP_PREFIX.length);
+    }
+    const body = this.#carry + part;
+    this.found = body.includes(HEAP_NEEDLE);
+    this.#carry = body.slice(-(HEAP_NEEDLE.length - 1));
+  }
+}
+
+// The NODE_OPTIONS of a run: the caller's (TestRun.extraEnv) with the heap cap after it, so the cap
+// wins over a cap of the caller's; with off the caller's as it is, or none.
+export function nodeOptions(callers: string | undefined, heapMb: number | 'off'): string | undefined {
+  if (heapMb === 'off') {
+    return callers;
+  }
+  const flag = `--max-old-space-size=${heapMb}`;
+  return callers === undefined || callers === '' ? flag : `${callers} ${flag}`;
+}
+
 // Why a run that changed path failed.
 export const configChangedReason = (path: string): string =>
   `the test run changed ${path}: the factory does not let a test run change .git, .claude, .mcp.json or .codex`;
 
 // The only environment of a run: PATH and LANG as the factory has them, CI, the real HOME (read-only
 // in the sandbox) and the private /tmp for TMPDIR and npm's cache. No SF_* variable, no value of
-// the env file.
+// the env file, no NODE_OPTIONS of the factory's (the run's own is set by sandboxed).
 export function testEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   return {
     PATH: env.PATH || '/usr/local/bin:/usr/bin:/bin',
@@ -438,6 +502,15 @@ export async function runTestCommand(run: TestRun): Promise<TestsResult> {
   if (run.signal.aborted) {
     return { aborted: true };
   }
+  // SF_TEST_HEAP_MB of the factory's environment (never the sandbox's: testEnvironment leaves it
+  // out); invalid, the run cannot happen. config.js is loaded here, not imported at the top:
+  // src/registry.ts, which config.js imports, reads MAX_TEST_COMMAND_CHARS of this module when it loads.
+  let heapMb: number | 'off';
+  try {
+    heapMb = (await import('./config.js')).testHeapMb(run.env ?? process.env);
+  } catch (error) {
+    return finish({ exit_code: null, timed_out: false, outcome: 'unavailable', reason: error instanceof Error ? error.message : String(error) });
+  }
   let cwd: string;
   let hidden: HiddenMount[];
   try {
@@ -457,7 +530,7 @@ export async function runTestCommand(run: TestRun): Promise<TestsResult> {
   if (clock() >= deadline) {
     return finish({ exit_code: null, timed_out: true, outcome: 'failed' });
   }
-  const result = await sandboxed(run, cwd, hidden, { clock, deadline }, finish);
+  const result = await sandboxed(run, cwd, hidden, heapMb, { clock, deadline }, finish);
   const changed = firstChange(before, await configFingerprint(cwd));
   if (result.aborted) {
     return changed === undefined ? result : { aborted: true, changed };
@@ -465,10 +538,15 @@ export async function runTestCommand(run: TestRun): Promise<TestsResult> {
   return changed === undefined ? result : { aborted: false, record: { ...result.record, outcome: 'failed', reason: configChangedReason(changed) } };
 }
 
-// The run in bwrap itself, with the worktree and the hidden paths prepared, until the deadline (ms of
-// the clock); finish makes the record of how it ended.
-async function sandboxed(run: TestRun, cwd: string, hidden: readonly HiddenMount[], limit: { clock: () => number; deadline: number }, finish: (fields: Ending) => TestsResult): Promise<TestsResult> {
+// The run in bwrap itself, with the worktree and the hidden paths prepared, Node's heap capped at
+// heapMb (NODE_OPTIONS, nodeOptions), until the deadline (ms of the clock); finish makes the record
+// of how it ended. A failure (not a timeout) whose output had Node's heap error (HeapWatch, on each
+// stream as it came, before KeptOutput cuts it) says NODE_HEAP_REASON.
+async function sandboxed(run: TestRun, cwd: string, hidden: readonly HiddenMount[], heapMb: number | 'off', limit: { clock: () => number; deadline: number }, finish: (fields: Ending) => TestsResult): Promise<TestsResult> {
   const output = new KeptOutput(MAX_TESTS_OUTPUT_HEAD_BYTES, MAX_TESTS_OUTPUT_BYTES);
+  const heap = { stdout: new HeapWatch(), stderr: new HeapWatch() };
+  const { NODE_OPTIONS: callers, ...extraEnv } = run.extraEnv ?? {};
+  const options = nodeOptions(callers, heapMb);
   let stderr = '';
   let started = false;
   let timedOut = false;
@@ -477,7 +555,7 @@ async function sandboxed(run: TestRun, cwd: string, hidden: readonly HiddenMount
     // Detached: the run's process group is the sandbox's, killed whole. The environment is the
     // sandbox's, so nothing else of the factory's reaches bwrap or the command.
     const child = spawn('bwrap', bwrapArgs({ command: run.command, cwd, hidden, mounts: run.mounts, wrapper: run.wrapper }), {
-      cwd, env: { ...testEnvironment(run.env), ...run.extraEnv }, stdio: ['ignore', 'pipe', 'pipe', 'pipe'], detached: true,
+      cwd, env: { ...testEnvironment(run.env), ...extraEnv, ...(options !== undefined ? { NODE_OPTIONS: options } : {}) }, stdio: ['ignore', 'pipe', 'pipe', 'pipe'], detached: true,
     });
     const killGroup = (): void => {
       if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) {
@@ -515,10 +593,12 @@ async function sandboxed(run: TestRun, cwd: string, hidden: readonly HiddenMount
     // The runner does not leave a run behind it (--die-with-parent covers a runner that is killed).
     process.once('exit', killGroup);
     child.stdout!.on('data', (chunk: Buffer) => {
+      heap.stdout.push(chunk);
       output.push(chunk);
       run.onOutput?.(chunk, 'stdout');
     });
     child.stderr!.on('data', (chunk: Buffer) => {
+      heap.stderr.push(chunk);
       output.push(chunk);
       run.onOutput?.(chunk, 'stderr');
       if (!started && stderr.length < 4096) {
@@ -560,7 +640,8 @@ async function sandboxed(run: TestRun, cwd: string, hidden: readonly HiddenMount
     const reason = ended.code === 127 ? 'the command was not found (exit 127)' : 'the command could not be executed (exit 126)';
     return finish({ exit_code: ended.code, timed_out: false, outcome: 'unavailable', reason, ...tail });
   }
-  return finish({ exit_code: ended.code, timed_out: false, outcome: 'failed', ...tail });
+  const heapFailed = heap.stdout.found || heap.stderr.found;
+  return finish({ exit_code: ended.code, timed_out: false, outcome: 'failed', ...(heapFailed ? { reason: NODE_HEAP_REASON } : {}), ...tail });
 }
 
 // A duration in words: "12 s", "4 min 12 s", "2 min", "1 h 5 min".

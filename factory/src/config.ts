@@ -7,6 +7,7 @@ import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:pa
 import { FactoryError } from './errors.js';
 import { type ForgeSettings, forgeSettings } from './forge.js';
 import type { Job } from './jobs.js';
+import { DEFAULT_QUEUE_MIN_DISK_GB, DEFAULT_QUEUE_MIN_MEMORY_GB, defaultQueueMaxLoad } from './machine-resources.js';
 import { configDir, HANDOFF_OFF_CODE, type HandoffMode } from './registry.js';
 import { DEFAULT_RULES_MAX_BYTES } from './rules-docs.js';
 import { snapshotSkillFile } from './skills.js';
@@ -131,6 +132,13 @@ export interface Config {
   // check of the Implementer, whose session it puts in dontAsk; undefined everywhere but
   // in sf smoke's own state (smokeProbeAllow).
   smokeProbeAllow: string | undefined;
+  // The run queue's resource gate (src/machine-resources.ts): the most 5-minute load, the least
+  // available memory and the least free space of the state directory, in GB, under which a queued
+  // ticket starts (SF_QUEUE_MAX_LOAD, SF_QUEUE_MIN_MEMORY_GB, SF_QUEUE_MIN_DISK_GB; 0 turns one off).
+  // loadConfig always sets them; a Config made by hand takes the defaults.
+  queueMaxLoad?: number;
+  queueMinMemoryGb?: number;
+  queueMinDiskGb?: number;
 }
 
 // The gate: on with its Codex executable, or off with why (missing: no executable was found).
@@ -327,6 +335,19 @@ function positiveInteger(env: NodeJS.ProcessEnv, name: string, fallback: number,
     throw new FactoryError('invalid_config', `${name} must be a positive integer, got "${raw}".`);
   }
   return Number(raw);
+}
+
+// A number of zero or more, digits with an optional decimal part (the resource gate's thresholds).
+function resourceSetting(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
+  const raw = env[name];
+  if (raw === undefined || raw === '') {
+    return fallback;
+  }
+  const value = Number(raw);
+  if (!/^\d+(?:\.\d+)?$/.test(raw) || !Number.isFinite(value)) {
+    throw new FactoryError('invalid_config', `${name} must be a non-negative number, got "${raw}".`);
+  }
+  return value;
 }
 
 // A whole number from 0 to max.
@@ -632,5 +653,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     forge: forgeSettings(env),
     handoff: handoffSetting(env),
     smokeProbeAllow: smokeProbeAllow(env, stateDir(env)),
+    queueMaxLoad: resourceSetting(env, 'SF_QUEUE_MAX_LOAD', defaultQueueMaxLoad()),
+    queueMinMemoryGb: resourceSetting(env, 'SF_QUEUE_MIN_MEMORY_GB', DEFAULT_QUEUE_MIN_MEMORY_GB),
+    queueMinDiskGb: resourceSetting(env, 'SF_QUEUE_MIN_DISK_GB', DEFAULT_QUEUE_MIN_DISK_GB),
   };
 }

@@ -171,6 +171,11 @@ export function processEnv(env: Env): NodeJS.ProcessEnv {
     // The mark of the test file's processes (SF-152, RUN_MARK of src/run-tests.ts): run-tests kills
     // the sf processes a file left behind by it.
     ...(process.env.RUN_TESTS_MARK !== undefined ? { RUN_TESTS_MARK: process.env.RUN_TESTS_MARK } : {}),
+    // No resource gate on the run queue: the machine running the tests is busy by design. The cases
+    // of the gate set a threshold (test/queue.test.ts).
+    SF_QUEUE_MAX_LOAD: '0',
+    SF_QUEUE_MIN_MEMORY_GB: '0',
+    SF_QUEUE_MIN_DISK_GB: '0',
     ...env.extra,
   };
 }

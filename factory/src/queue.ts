@@ -24,14 +24,17 @@
 // without end: removing the entry stops it), and the reset timer also wakes at the earliest
 // retry_at. One notification at the first failure. Every other start error fails as before.
 // With auto_queue, a ticket whose plan is ready joins by itself (addByItself, src/queue-by-itself.ts).
+// With resourceCheck, a busy machine stops every queued start (src/machine-resources.ts).
 import { dirname } from 'node:path';
 import { buildsOnCommit } from './builds-on.js';
 import { taskStartBranch } from './continues.js';
 import { FactoryError } from './errors.js';
 import type { Execution } from './execution.js';
 import { type Job, type JobState, type JobStore, now, runningJobs, TERMINAL_STATES } from './jobs.js';
+import { type QueueResourceCheck, QueueResourceGate } from './machine-resources.js';
 import { limitResetNotification, type Notification, type NotifyModeOf } from './notify.js';
 import { type ByItself, lookByItself, RemovedStore, sameTicket } from './queue-by-itself.js';
+import { dependenciesMerged } from './queue-dependencies.js';
 import { type PlanCheck, PLAN_NOT_CHECKED, planHold } from './queue-plan.js';
 import { fetchRetryNotification, RETRY_CODE, retryDelayMs, retryPending } from './queue-retry.js';
 import { MAX_RUNNING, MIN_RUNNING, ON_LIMIT_RULES, type OnLimitRule, type QueueEntry, type QueueError, type QueueFile, type QueueStore } from './queue-store.js';
@@ -105,11 +108,15 @@ export interface QueueView {
   // The first entry that waits for nothing, whose plan does not hold it and whose next try (if
   // any) is due, or null.
   next: TicketRef | null;
+  // The next line with the resource gate's words (QueueResourceGate.view); resource_blocked while a
+  // busy machine holds next back.
+  next_text?: string;
+  resource_blocked?: true;
 }
 
 export interface RunQueueOptions {
-  // Called after a pass that changed the queue or started a job (sf serve: the dashboard's
-  // refreshSetup); never throws.
+  // Called after a pass that changed the queue, started a job or changed the resource gate's words
+  // (sf serve: the dashboard's refreshSetup); never throws.
   onChange?: () => void;
   // The workspace of a ticket; resolveWorkspace by default.
   resolve?: (name: string) => Promise<Workspace>;
@@ -139,6 +146,8 @@ export interface RunQueueOptions {
   updating?: () => boolean;
   // The tickets' history, where addByItself records queued_by_itself; none records nothing.
   history?: Pick<TicketHistory, 'append'>;
+  // The machine's resources, sampled right before each queued start (sf serve only); none: no gate.
+  resourceCheck?: QueueResourceCheck;
 }
 
 type QueueExecution = Pick<Execution, 'start' | 'fetchBase' | 'limitReset'>;
@@ -171,6 +180,7 @@ export class RunQueue {
   readonly #history: Pick<TicketHistory, 'append'> | undefined;
   // The user's removals, beside queue.json.
   readonly #removed: RemovedStore;
+  readonly #gate: QueueResourceGate;
   // Every pass and every change, one at a time.
   #chain: Promise<unknown> = Promise.resolve();
   // A pass is queued on the chain and has not begun: a new event needs no second one.
@@ -200,6 +210,7 @@ export class RunQueue {
     this.#updating = options.updating ?? (() => false);
     this.#history = options.history;
     this.#removed = new RemovedStore(dirname(store.path));
+    this.#gate = new QueueResourceGate({ check: options.resourceCheck, schedule: () => void this.schedule(), stopped: () => this.#closed || this.#updating(), onChange: this.#onChange });
   }
 
   // Runs work after every pass and change asked for before it.
@@ -218,7 +229,7 @@ export class RunQueue {
     }
     this.#passQueued ??= this.#serial(async () => {
       this.#passQueued = undefined;
-      await this.#pass();
+      await this.#gate.runPass(() => this.#pass());
     }).catch((error: unknown) => console.error(error));
     return this.#passQueued;
   }
@@ -249,9 +260,10 @@ export class RunQueue {
     }
   }
 
-  // No pass runs after this (sf serve stops); the dependency and reset timers go.
+  // No pass runs after this (sf serve stops); the dependency, reset and resource timers go.
   close(): void {
     this.#closed = true;
+    this.#gate.close();
     clearTimeout(this.#timer);
     this.#timer = undefined;
     clearTimeout(this.#resetTimer);
@@ -453,7 +465,9 @@ export class RunQueue {
       const retry: QueueRow['retry'] = retryPending(entry, this.#clock()) ? { code: RETRY_CODE, at: entry.retry_at!, retries: entry.retries ?? 1 } : null;
       entries.push({ workspace: entry.workspace, ticket: entry.ticket, position: index + 1, queued_at: entry.queued_at, waits_for: waits, force: entry.force === true, plan_reason: hold, retry });
     }
-    return { max_running: queue.max_running, running, held: queue.held, hold_reason: queue.hold_reason, on_limit: queue.on_limit, limit_hold: limitHold, entries, errors: queue.errors, next };
+    // A breach shows only while it is what holds next back.
+    const visible = running < queue.max_running && !queue.held && limitHold === null && !this.#updating() && !this.#closed;
+    return { max_running: queue.max_running, running, held: queue.held, hold_reason: queue.hold_reason, on_limit: queue.on_limit, limit_hold: limitHold, entries, errors: queue.errors, next, ...this.#gate.view(next, visible) };
   }
 
   #taskInfo(entry: TicketRef): Promise<TaskInfo> {
@@ -485,9 +499,10 @@ export class RunQueue {
   }
 
   // Whether the tickets a queued ticket waits for are done: those it lands after merged, the one it
-  // builds on merged or with a prepared commit to build on (#merged fetches as it says).
+  // builds on merged or with a prepared commit to build on (dependenciesMerged fetches as it says).
   async #dependenciesDone(info: Exclude<TaskInfo, 'gone'>, fetched: Map<string, boolean>): Promise<boolean> {
-    return (await this.#merged(info.refs, fetched)) && (info.buildsOn === null || (await this.#canBuildOn(info.buildsOn)) || (await this.#merged([info.buildsOn], fetched)));
+    const lookup = { setup: this.#setup, fetchBase: (workspace: string, base: string) => this.#execution.fetchBase(workspace, base) };
+    return (await dependenciesMerged(lookup, info.refs, fetched)) && (info.buildsOn === null || (await this.#canBuildOn(info.buildsOn)) || (await dependenciesMerged(lookup, [info.buildsOn], fetched)));
   }
 
   // One pass: first the parked jobs whose usage limit reset (#resets) and the reset timer;
@@ -500,22 +515,21 @@ export class RunQueue {
   // (retry_at) is passed over; a start that fails with RETRY_CODE puts its entry back in its place
   // with the next try, and the reset timer is armed again for it. Last, unless the factory is being
   // updated, each entry that nothing else holds and whose plan has no check gets it asked for
-  // (onUnchecked), whatever the free slots.
-  async #pass(): Promise<void> {
+  // (onUnchecked), whatever the free slots. The resource gate samples the machine right before each
+  // start; a breach ends the starts of the pass and asks for no check. Returns whether it changed
+  // the queue or started a job.
+  async #pass(): Promise<boolean> {
     clearTimeout(this.#timer);
     this.#timer = undefined;
     if (this.#closed) {
-      return;
+      return false;
     }
     let changed = await this.#resets();
     const queue = await this.#store.read();
     const jobs = await this.#jobs.list();
     // While the factory is being updated nothing starts; the catch-up asks for a pass.
     if (queue.held || parkedJobs(jobs).length > 0 || this.#closed || this.#updating()) {
-      if (changed) {
-        this.#onChange();
-      }
-      return;
+      return changed;
     }
     const live = new Set(jobs.filter((job) => !TERMINAL_STATES.includes(job.state)).map((job) => `${job.workspace}/${job.ticket}`));
     const infos = new Map<string, TaskInfo>();
@@ -555,6 +569,7 @@ export class RunQueue {
     const heldNow = new Set<QueueEntry>();
     // A start in this pass could not fetch: the timer is armed again for its next try.
     let retried = false;
+    let blocked = false;
     while (running < queue.max_running && !this.#closed) {
       let chosen: QueueEntry | undefined;
       waiting = false;
@@ -576,13 +591,18 @@ export class RunQueue {
       // The last look at the plan and the start under the ticket's lock (withTicket): a write_task
       // or a Save of the Task file lands before the look, which sees it, or after the job's claim,
       // which refuses it (job_active). So the version started is the one found ready.
-      const outcome = await this.withTicket(entry.workspace, entry.ticket, async (): Promise<'held' | 'limit' | 'next' | 'updating'> => {
+      const outcome = await this.withTicket(entry.workspace, entry.ticket, async (): Promise<'held' | 'limit' | 'next' | 'updating' | 'blocked' | 'stopped'> => {
         // The merged check may have fetched for seconds: the marker is looked at again.
         if (this.#updating()) {
           return 'updating';
         }
         if ((await planHold(this.#planCheck, entry)) !== null) {
           return 'held';
+        }
+        // The machine, last: a breach, a close or the marker during the sample claims nothing.
+        const gate = await this.#gate.check(entry);
+        if (gate !== 'allow') {
+          return gate;
         }
         const index = queue.entries.indexOf(entry);
         queue.entries.splice(index, 1);
@@ -630,7 +650,8 @@ export class RunQueue {
         }
         return 'next';
       });
-      if (outcome === 'limit' || outcome === 'updating') {
+      blocked = outcome === 'blocked';
+      if (outcome === 'limit' || outcome === 'updating' || outcome === 'blocked' || outcome === 'stopped') {
         break;
       }
       if (outcome === 'held') {
@@ -640,9 +661,9 @@ export class RunQueue {
       running = runningJobs(await this.#jobs.list()).length;
     }
     // An entry whose plan has no check of its current Task file and that nothing else holds gets its
-    // check asked for, whatever the free slots.
+    // check asked for, whatever the free slots, unless a busy machine stopped the starts.
     const onUnchecked = this.#onUnchecked;
-    if (onUnchecked !== undefined && !this.#closed && !this.#updating()) {
+    if (onUnchecked !== undefined && !blocked && !this.#closed && !this.#updating()) {
       for (const entry of queue.entries) {
         const info = infos.get(`${entry.workspace}/${entry.ticket}`);
         if (info !== undefined && info !== 'gone' && !retryPending(entry, this.#clock()) && (await planHold(this.#planCheck, entry)) === PLAN_NOT_CHECKED && (await this.#dependenciesDone(info, fetched))) {
@@ -658,9 +679,7 @@ export class RunQueue {
     if (retried) {
       await this.#armResetTimer();
     }
-    if (changed) {
-      this.#onChange();
-    }
+    return changed;
   }
 
   // The parked jobs whose reset has passed, in park order, under queue.json's rule: resumed
@@ -732,43 +751,6 @@ export class RunQueue {
     // setTimeout's bound is about 24.8 days; a later reset is looked at again then.
     this.#resetTimer = setTimeout(() => void this.schedule(), Math.min(...waits, 2 ** 31 - 1));
     this.#resetTimer.unref();
-  }
-
-  // Whether every ticket of refs is merged. When one is not, its workspace's base
-  // is fetched (once per workspace and base in a pass: fetched) and the states asked again past the
-  // merged check's cache whenever a base of theirs was fetched in this pass; a failed fetch leaves
-  // them as they were.
-  async #merged(refs: TicketRef[], fetched: Map<string, boolean>): Promise<boolean> {
-    if (refs.length === 0) {
-      return true;
-    }
-    const states = await this.#setup.dependencyStates(refs, { fresh: false });
-    const open = states.filter((row) => row.state !== 'merged');
-    if (open.length === 0) {
-      return true;
-    }
-    let again = false;
-    for (const row of open) {
-      // Only a ticket whose last job was pushed can turn merged (pushed, or planned with an archived
-      // Task file); running and missing cannot, nor planned without a job (no base).
-      if (row.state !== 'pushed' && row.state !== 'planned') {
-        continue;
-      }
-      const base = await this.#setup.lastJobBase(row);
-      if (base === undefined) {
-        continue;
-      }
-      const key = `${row.workspace} ${base}`;
-      if (!fetched.has(key)) {
-        // Offline or refused: the states stay as they are.
-        fetched.set(key, await this.#execution.fetchBase(row.workspace, base).then(() => true, () => false));
-      }
-      again ||= fetched.get(key) === true;
-    }
-    if (!again) {
-      return false;
-    }
-    return (await this.#setup.dependencyStates(refs, { fresh: true })).every((row) => row.state === 'merged');
   }
 }
 

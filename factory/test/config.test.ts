@@ -3,7 +3,7 @@
 // resolved; every other state directory ignores it.
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, realpath, rm, symlink } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { availableParallelism, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createHash } from 'node:crypto';
@@ -113,6 +113,28 @@ test('SF_CLAUDE_REVIEW and SF_MAX_ITERATIONS (SF-131): defaults ticket and 3; al
       assert.equal(error.message, `SF_CLAUDE_REVIEW must be ticket or always, got "${value}".`);
       return true;
     });
+  }
+});
+
+test('SF_QUEUE_MAX_LOAD, SF_QUEUE_MIN_MEMORY_GB, SF_QUEUE_MIN_DISK_GB: unset or empty give 1.5 × the CPUs, 6 and 15; whole and decimal numbers and 0 are kept; anything else is invalid_config naming the setting and the raw value', () => {
+  const base = { HOME: '/home/u', SF_STATE_DIR: '/tmp/sf-config-test-state' };
+  const defaults = loadConfig(base);
+  assert.deepEqual([defaults.queueMaxLoad, defaults.queueMinMemoryGb, defaults.queueMinDiskGb], [1.5 * availableParallelism(), 6, 15]);
+  const empty = loadConfig({ ...base, SF_QUEUE_MAX_LOAD: '', SF_QUEUE_MIN_MEMORY_GB: '', SF_QUEUE_MIN_DISK_GB: '' });
+  assert.deepEqual([empty.queueMaxLoad, empty.queueMinMemoryGb, empty.queueMinDiskGb], [1.5 * availableParallelism(), 6, 15]);
+  const set = loadConfig({ ...base, SF_QUEUE_MAX_LOAD: '30', SF_QUEUE_MIN_MEMORY_GB: '0.5', SF_QUEUE_MIN_DISK_GB: '0' });
+  assert.deepEqual([set.queueMaxLoad, set.queueMinMemoryGb, set.queueMinDiskGb], [30, 0.5, 0]);
+  assert.equal(loadConfig({ ...base, SF_QUEUE_MIN_DISK_GB: '015.250' }).queueMinDiskGb, 15.25);
+  const overflow = `1${'0'.repeat(400)}`;
+  for (const name of ['SF_QUEUE_MAX_LOAD', 'SF_QUEUE_MIN_MEMORY_GB', 'SF_QUEUE_MIN_DISK_GB']) {
+    for (const value of ['-1', '-0.5', ' 6', '6 ', '\t6', '1e3', '0x10', '6.', '.5', '6GB', overflow]) {
+      assert.throws(() => loadConfig({ ...base, [name]: value }), (error: unknown) => {
+        assert.ok(error instanceof FactoryError);
+        assert.equal(error.code, 'invalid_config');
+        assert.equal(error.message, `${name} must be a non-negative number, got "${value}".`);
+        return true;
+      });
+    }
   }
 });
 

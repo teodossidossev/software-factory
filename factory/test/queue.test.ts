@@ -9,6 +9,8 @@ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { answerLines, COMMANDS } from '../src/commands.js';
+import { ticketsPayload } from '../src/dashboard-payloads.js';
+import { createQueueResourceCheck, GB, RESOURCE_RECHECK_MS, type ResourceSample } from '../src/machine-resources.js';
 import type { Config } from '../src/config.js';
 import { FactoryError } from '../src/errors.js';
 import { type ExclusiveScope, Execution } from '../src/execution.js';
@@ -122,7 +124,7 @@ interface World {
 }
 
 // Workspace app (a checkout cloned from a bare origin) and, with web, workspace web too.
-async function world(name: string, options: { web?: boolean; recheckMs?: number } & Pick<RunQueueOptions, 'planCheck' | 'onAdded' | 'onUnchecked' | 'history'> = {}): Promise<World> {
+async function world(name: string, options: { web?: boolean; recheckMs?: number } & Pick<RunQueueOptions, 'planCheck' | 'onAdded' | 'onUnchecked' | 'history' | 'resourceCheck' | 'onChange' | 'updating'> = {}): Promise<World> {
   const env = await newEnv(name);
   const repo = await newRepo(env, `${name}-repo`, true);
   if (options.web === true) {
@@ -139,6 +141,9 @@ async function world(name: string, options: { web?: boolean; recheckMs?: number 
     ...(options.planCheck !== undefined ? { planCheck: options.planCheck } : {}), ...(options.onAdded !== undefined ? { onAdded: options.onAdded } : {}),
     ...(options.onUnchecked !== undefined ? { onUnchecked: options.onUnchecked } : {}),
     ...(options.history !== undefined ? { history: options.history } : {}),
+    ...(options.resourceCheck !== undefined ? { resourceCheck: options.resourceCheck } : {}),
+    ...(options.onChange !== undefined ? { onChange: options.onChange } : {}),
+    ...(options.updating !== undefined ? { updating: options.updating } : {}),
   });
   return { env, repo, origin: join(temp, `${name}-repo-origin.git`), jobs, store, execution, setup, queue: make(), again: make };
 }
@@ -1480,4 +1485,285 @@ test('SF-234: three parts of one ticket whose checks end in the order 3, 1, 2 st
   assert.deepEqual(await queued(w), ['app/X-1', 'app/Q-1', 'app/P-1', 'app/P-2', 'app/P-3']);
   const plain = await put(w, 'Y-1');
   assert.deepEqual(await w.queue.addByItself('app', 'Y-1', taskSha256(plain)), { queued: true, position: 6 });
+});
+
+// The resource gate: a machine whose readings a test sets, read through the production sampler
+// (thresholds: load 30, memory 6 GB, disk 15 GB); memoryKb undefined leaves MemAvailable out
+// (memory unreadable). samples counts the samples.
+function machine(): { readings: { load: number; memoryKb: number | undefined; diskBytes: number }; samples: () => number; check: () => Promise<ResourceSample> } {
+  const readings: { load: number; memoryKb: number | undefined; diskBytes: number } = { load: 1, memoryKb: 20 * 1024 * 1024, diskBytes: 100 * GB };
+  let samples = 0;
+  const sample = createQueueResourceCheck({ stateDir: '/state', maxLoad: 30, minMemoryGb: 6, minDiskGb: 15 }, {
+    platform: 'linux',
+    readMeminfo: async () => (readings.memoryKb === undefined ? 'MemFree: 1 kB\n' : `MemAvailable: ${readings.memoryKb} kB\n`),
+    loadavg: () => [0, readings.load, 0],
+    freeSpace: async () => ({ device: 1, free: readings.diskBytes, total: 1000 * GB }),
+  });
+  return { readings, samples: () => samples, check: () => {
+    samples += 1;
+    return sample();
+  } };
+}
+const CALM_MEMORY_KB = 20 * 1024 * 1024;
+const nextLine = async (w: World): Promise<string | undefined> => answerLines(COMMANDS.queueList, (await w.queue.view()) as unknown as Record<string, unknown>, {}).lines.find((line) => line.startsWith('next: '));
+
+test('resource gate: a load, memory or disk breach starts no queued ticket of any workspace; order, last_start and the hold stay; sf queue list and the tickets payload name the reason', TIMEOUT, async () => {
+  const m = machine();
+  const w = await world('queue-resource-breach', { web: true, resourceCheck: m.check });
+  await plan(w, 'A-1');
+  await plan(w, 'W-1', { workspace: 'web' });
+  await w.queue.hold();
+  await w.queue.add('app', 'A-1');
+  await w.queue.add('web', 'W-1');
+  await w.store.write({ ...(await w.store.read()), last_start: '2026-12-01T08:00:00.000Z' });
+  const breaches: Array<[() => void, string]> = [
+    [() => void (m.readings.load = 31.2), 'load 31.2 over 30'],
+    [() => Object.assign(m.readings, { load: 1, memoryKb: Math.round(3.2 * 1024 * 1024) }), 'memory 3.2 GB under 6'],
+    [() => Object.assign(m.readings, { memoryKb: CALM_MEMORY_KB, diskBytes: 9.8 * GB }), 'disk 9.8 GB under 15 GB'],
+  ];
+  let released = false;
+  for (const [busy, reason] of breaches) {
+    busy();
+    if (released) {
+      await settle(w.queue);
+    } else {
+      await w.queue.release();
+      await w.queue.idle();
+      released = true;
+    }
+    assert.deepEqual(w.execution.starts, []);
+    assert.deepEqual(await queued(w), ['app/A-1', 'web/W-1']);
+    const file = await w.store.read();
+    assert.deepEqual([file.last_start, file.held, file.hold_reason], ['2026-12-01T08:00:00.000Z', false, null]);
+    const view = await w.queue.view();
+    assert.deepEqual([view.next, view.resource_blocked, view.next_text], [{ workspace: 'app', ticket: 'A-1' }, true, `app/A-1 waits for a calm machine: ${reason}`]);
+    const lines = answerLines(COMMANDS.queueList, view as unknown as Record<string, unknown>, {}).lines;
+    assert.ok(lines.includes('held: no'), lines.join('\n'));
+    assert.ok(lines.includes(`next: app/A-1 waits for a calm machine: ${reason}`), lines.join('\n'));
+    const payload = await ticketsPayload(w.setup, undefined, w.queue);
+    assert.deepEqual([payload.queue?.next, payload.queue?.next_text], [{ workspace: 'app', ticket: 'A-1' }, `app/A-1 waits for a calm machine: ${reason}`]);
+  }
+  // Calm again: both start in order, and the words go.
+  m.readings.diskBytes = 100 * GB;
+  await settle(w.queue);
+  assert.deepEqual(w.execution.starts, ['app/A-1', 'web/W-1']);
+  const view = await w.queue.view();
+  assert.deepEqual([view.next_text, view.resource_blocked], [undefined, undefined]);
+  assert.equal(await nextLine(w), 'next: nothing ready');
+  assert.equal('next_text' in ((await ticketsPayload(w.setup, undefined, w.queue)).queue ?? {}), false);
+});
+
+test('resource gate: the pass stops at the gate whatever the order of the workspaces, a forced entry too, and asks for no Task check while blocked', TIMEOUT, async () => {
+  const m = machine();
+  const asked: string[] = [];
+  const w = await world('queue-resource-order', {
+    web: true, resourceCheck: m.check,
+    planCheck: async (workspace, ticket) => (workspace === 'app' && ticket === 'A-1' ? { state: 'ready', blockers: 0, majors: 0 } : { state: 'none', blockers: 0, majors: 0 }),
+    onUnchecked: (workspace, ticket) => asked.push(`${workspace}/${ticket}`),
+  });
+  await plan(w, 'A-1');
+  await plan(w, 'U-1');
+  await plan(w, 'W-1', { workspace: 'web' });
+  await w.queue.hold();
+  // web's forced entry first, then app's ready one; app/U-1 has no check and nothing else holds it.
+  await w.queue.add('web', 'W-1');
+  await w.queue.add('app', 'A-1');
+  await w.queue.add('app', 'U-1');
+  await w.queue.force('web', 'W-1');
+  m.readings.load = 31.2;
+  await w.queue.release();
+  await w.queue.idle();
+  assert.deepEqual([w.execution.starts, asked, m.samples()], [[], [], 1]);
+  assert.equal(await nextLine(w), 'next: web/W-1 waits for a calm machine: load 31.2 over 30');
+  // Reversed: app first.
+  await w.queue.move('app', 'A-1', 1);
+  await w.queue.idle();
+  assert.deepEqual(await queued(w), ['app/A-1', 'web/W-1', 'app/U-1']);
+  assert.deepEqual([w.execution.starts, asked, m.samples()], [[], [], 2]);
+  assert.equal(await nextLine(w), 'next: app/A-1 waits for a calm machine: load 31.2 over 30');
+  // Calm: both start, and U-1's check is asked for.
+  m.readings.load = 1;
+  await settle(w.queue);
+  assert.deepEqual([w.execution.starts, asked], [['app/A-1', 'web/W-1'], ['app/U-1']]);
+});
+
+test('resource gate: the wake-up comes 60 s after the breach and no earlier, a pass meanwhile keeps it, a continuing breach arms it again, recovery starts at the next wake, close cancels it', TIMEOUT, async (t) => {
+  const m = machine();
+  const w = await world('queue-resource-timer', { resourceCheck: m.check });
+  await plan(w, 'A-1');
+  await plan(w, 'A-2');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  m.readings.load = 31.2;
+  await w.queue.add('app', 'A-1');
+  await w.queue.idle();
+  assert.equal(m.samples(), 1);
+  t.mock.timers.tick(RESOURCE_RECHECK_MS / 2);
+  await w.queue.idle();
+  assert.equal(m.samples(), 1);
+  // A pass meanwhile (an event) samples again and keeps the pending wake-up.
+  await settle(w.queue);
+  assert.equal(m.samples(), 2);
+  t.mock.timers.tick(RESOURCE_RECHECK_MS / 2 - 1);
+  await w.queue.idle();
+  assert.equal(m.samples(), 2);
+  t.mock.timers.tick(1);
+  await w.queue.idle();
+  assert.deepEqual([m.samples(), w.execution.starts], [3, []]);
+  // Still busy: armed again for another minute.
+  t.mock.timers.tick(RESOURCE_RECHECK_MS - 1);
+  await w.queue.idle();
+  assert.equal(m.samples(), 3);
+  m.readings.load = 1;
+  t.mock.timers.tick(1);
+  await w.queue.idle();
+  assert.deepEqual([m.samples(), w.execution.starts], [4, ['app/A-1']]);
+  // No breach, no wake-up.
+  t.mock.timers.tick(10 * RESOURCE_RECHECK_MS);
+  await w.queue.idle();
+  assert.equal(m.samples(), 4);
+  // A new breach arms it; close cancels it.
+  m.readings.load = 31.2;
+  await w.queue.add('app', 'A-2');
+  await w.queue.idle();
+  assert.equal(m.samples(), 5);
+  w.queue.close();
+  t.mock.timers.tick(10 * RESOURCE_RECHECK_MS);
+  await w.queue.idle();
+  assert.deepEqual([m.samples(), w.execution.starts], [5, ['app/A-1']]);
+});
+
+test('resource gate: the breach shows only while it holds next back; a hold clears it and tells onChange; the same words again tell nothing, new ones do', TIMEOUT, async () => {
+  const m = machine();
+  let changes = 0;
+  const w = await world('queue-resource-change', { resourceCheck: m.check, onChange: () => void (changes += 1) });
+  await plan(w, 'A-1');
+  m.readings.load = 31.2;
+  await w.queue.add('app', 'A-1');
+  await w.queue.idle();
+  assert.equal(changes, 1);
+  assert.equal(await nextLine(w), 'next: app/A-1 waits for a calm machine: load 31.2 over 30');
+  await settle(w.queue);
+  assert.equal(changes, 1);
+  m.readings.load = 32;
+  await settle(w.queue);
+  assert.equal(changes, 2);
+  assert.equal(await nextLine(w), 'next: app/A-1 waits for a calm machine: load 32.0 over 30');
+  // No free slot: the breach is not what holds next back.
+  await w.store.write({ ...(await w.store.read()), max_running: 1 });
+  await w.jobs.write(jobRecord('app', 'X-1', 'working'));
+  assert.equal(await nextLine(w), 'next: app/A-1');
+  await w.jobs.write(jobRecord('app', 'X-1', 'ready_for_human_review'));
+  assert.equal(await nextLine(w), 'next: app/A-1 waits for a calm machine: load 32.0 over 30');
+  // A hold: no sample, the words go, onChange is told though queue.json's change is the hold's.
+  await w.queue.hold('lunch');
+  await w.queue.idle();
+  assert.equal(changes, 3);
+  const view = await w.queue.view();
+  assert.deepEqual([view.next_text, view.resource_blocked, m.samples()], [undefined, undefined, 3]);
+  assert.deepEqual(w.execution.starts, []);
+});
+
+test('resource gate: an unreadable metric never blocks and is named after a breach, after a start (nothing ready) and beside next; a clean sample clears it', TIMEOUT, async () => {
+  const m = machine();
+  const w = await world('queue-resource-unreadable', { resourceCheck: m.check });
+  await plan(w, 'A-1');
+  await plan(w, 'A-2');
+  Object.assign(m.readings, { load: 31.2, memoryKb: undefined });
+  await w.queue.add('app', 'A-1');
+  await w.queue.idle();
+  assert.equal(await nextLine(w), 'next: app/A-1 waits for a calm machine: load 31.2 over 30; memory unreadable');
+  m.readings.load = 1;
+  await settle(w.queue);
+  assert.deepEqual(w.execution.starts, ['app/A-1']);
+  assert.equal(await nextLine(w), 'next: nothing ready; memory unreadable');
+  assert.equal((await ticketsPayload(w.setup, undefined, w.queue)).queue?.next_text, 'nothing ready; memory unreadable');
+  // Held, so nothing is sampled: the latest sample's words beside next.
+  await w.queue.hold();
+  await w.queue.add('app', 'A-2');
+  await w.queue.idle();
+  assert.equal(await nextLine(w), 'next: app/A-2; memory unreadable');
+  m.readings.memoryKb = CALM_MEMORY_KB;
+  await w.queue.release();
+  await w.queue.idle();
+  assert.deepEqual(w.execution.starts, ['app/A-1', 'app/A-2']);
+  assert.equal(await nextLine(w), 'next: nothing ready');
+  assert.equal((await w.queue.view()).next_text, undefined);
+});
+
+// A sampler that waits for the test: sampled settles when a sample began; answer ends it.
+function pendingSampler(): { check: () => Promise<ResourceSample>; sampled: () => Promise<void>; answer: (sample: ResourceSample) => void; samples: () => number } {
+  let samples = 0;
+  let began: (() => void) | undefined;
+  let begun = new Promise<void>((resolve) => (began = resolve));
+  let answer: ((sample: ResourceSample) => void) | undefined;
+  return {
+    check: () => new Promise<ResourceSample>((resolve) => {
+      samples += 1;
+      answer = resolve;
+      began?.();
+    }),
+    sampled: () => begun,
+    answer: (sample) => {
+      begun = new Promise<void>((resolve) => (began = resolve));
+      answer!(sample);
+    },
+    samples: () => samples,
+  };
+}
+
+test('resource gate: the update marker or a close that comes during a sample claims nothing and drops the sample; no wake-up is armed after a close', TIMEOUT, async (t) => {
+  const sampler = pendingSampler();
+  let updating = false;
+  const w = await world('queue-resource-pending', { resourceCheck: sampler.check, updating: () => updating });
+  await plan(w, 'A-1');
+  await plan(w, 'A-2');
+  await w.queue.add('app', 'A-1');
+  await sampler.sampled();
+  updating = true;
+  sampler.answer({ breach: null, unreadable: ['memory'] });
+  await w.queue.idle();
+  assert.deepEqual([w.execution.starts, await queued(w), (await w.store.read()).last_start], [[], ['app/A-1'], undefined]);
+  assert.equal((await w.queue.view()).next_text, undefined);
+  // The marker gone: the catch-up's pass starts it.
+  updating = false;
+  const pass = w.queue.schedule();
+  await sampler.sampled();
+  sampler.answer({ breach: null, unreadable: [] });
+  await pass;
+  await w.queue.idle();
+  assert.deepEqual(w.execution.starts, ['app/A-1']);
+  // A close during a sample that finds a breach: nothing claimed, no wake-up.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  await w.queue.add('app', 'A-2');
+  await sampler.sampled();
+  w.queue.close();
+  sampler.answer({ breach: 'load 99.0 over 30', unreadable: [] });
+  await w.queue.idle();
+  t.mock.timers.tick(10 * RESOURCE_RECHECK_MS);
+  await w.queue.idle();
+  assert.deepEqual([w.execution.starts, await queued(w), sampler.samples()], [['app/A-1'], ['app/A-2'], 3]);
+});
+
+test('resource gate in sf serve: with a disk threshold no machine meets, a queued ticket waits with the reason while a start by hand goes', TIMEOUT, async () => {
+  const env = await newEnv('queue-resource-serve', { SF_QUEUE_MIN_DISK_GB: '100000000' });
+  const repo = await newRepo(env, 'queue-resource-serve-repo', true);
+  for (const ticket of ['Q-1', 'M-1']) {
+    await putTask(env, repo, ticket, `Job ${ticket}`);
+  }
+  await readyCheck(env, repo, 'Q-1');
+  await script(env, [{ write: { 'm1.txt': 'm1\n' }, text: 'M-1 iteration 1' }]);
+  const served = await serve(env);
+  try {
+    assert.equal((await runCli(env, ['queue', 'add', 'app', 'Q-1'])).stdout, 'position: 1\n');
+    assert.equal((await call(served, 'start', { workspace: 'app', ticket: 'M-1' })).state, 'working');
+    await waitFor(served, 'M-1', 'awaiting_review', 1);
+    // M-1's state changes asked for passes: Q-1 is still queued, with the reason.
+    const list = (await runCli(env, ['queue', 'list'])).stdout;
+    assert.match(list, /^held: no\n/m);
+    assert.match(list, /^next: app\/Q-1 waits for a calm machine: disk \d+\.\d GB under 100000000 GB\nqueue:\n {2}1\. app\/Q-1\n/m);
+    assert.equal(await new JobStore(env.state).read('app', 'Q-1'), undefined);
+  } finally {
+    await runCli(env, ['abort', 'app', 'M-1']);
+    await stop(served);
+  }
 });

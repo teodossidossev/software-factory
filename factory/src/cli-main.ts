@@ -68,8 +68,9 @@ import { reapThenScan, upkeep } from './recovery.js';
 import { KEEP_AWAKE_COMMAND, KEEP_AWAKE_EVERY_MS, KeepAwake } from './keep-awake.js';
 import { TunnelChild, tunnelHealthAddress, tunnelProfile, tunnelScript } from './tunnel.js';
 import {
-  fetchText, forgeTargets, freeSpace, type HealthDeps, healthExitCode, healthLines, httpAnswers, type QueueFacts, runChecks, runCheckCommand,
+  fetchText, forgeTargets, type HealthDeps, healthExitCode, healthLines, httpAnswers, type QueueFacts, runChecks, runCheckCommand,
 } from './health.js';
+import { createQueueResourceCheck, freeSpace } from './machine-resources.js';
 import { liveOwner } from './pid-lock.js';
 import { readClassicProof } from './classic-proof.js';
 import { type CheckRecord, CheckStore, checkLines, checkSettings, commitCheck, drainCheckAttempts, recordVerdict, refuseDraft, runTaskCheck, TaskChecks } from './task-check.js';
@@ -199,6 +200,8 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
     updating: () => updateMarked(config.stateDir),
     // A ticket queued by itself (auto_queue) is recorded in its history.
     history,
+    // No queued start while the machine is busy (SF_QUEUE_MAX_LOAD, SF_QUEUE_MIN_MEMORY_GB, SF_QUEUE_MIN_DISK_GB).
+    resourceCheck: createQueueResourceCheck({ stateDir: config.stateDir, maxLoad: config.queueMaxLoad, minMemoryGb: config.queueMinMemoryGb, minDiskGb: config.queueMinDiskGb }),
   });
   // A ready check, automatic or the dashboard's Check, puts its ticket in the queue in a workspace
   // with auto_queue (addByItself).

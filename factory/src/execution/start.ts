@@ -151,14 +151,11 @@ export class StartPart {
     this.#peers = peers;
   }
 
-  // At serve start: a job in working, preparing_mr or awaiting_review whose runner is alive is left
-  // alone, and so is a paused one and one parked on a usage limit (the run queue arms its timer from
-  // limit.resets_at). Without a runner, a working job and an MR preparation need a person, an
-  // interrupted start failed, and a job awaiting review whose last iteration has no review, or a
-  // clean review but no gate.json, or a clean gate.json and a simplification pass that never applied,
-  // gets a runner, which resumes it (resume: the review, the gate, the pass, or, with the gate off,
-  // Clean). With startRunners false (under an updating marker that stays) the states are repaired
-  // but no runner starts: ensureResumable starts them in the catch-up.
+  // At serve start, jobs with a live runner, paused ones and ones parked on a usage limit are left alone. Without a
+  // runner, a workflow job is picked up first (workflow-dispatch-recovery.ts: invalid data stops it, a runner replays
+  // its interrupted step); a classic working job or MR preparation needs a person, an interrupted start failed, and a
+  // job awaiting review with a step left (review, gate, simplification pass, Clean with the gate off) gets a runner.
+  // With startRunners false (an updating marker stays) the states are repaired and ensureResumable starts runners later.
   recover({ startRunners = true }: { startRunners?: boolean } = {}): Promise<void> {
     return this.#locks.locked(async () => {
       const runners = this.#runner.serveRunners();
@@ -196,8 +193,7 @@ export class StartPart {
   // recover() for one job. Only under the lock.
   async #recoverJob(runners: Runners, found: Job, startRunners: boolean): Promise<void> {
     const owned = (await runners.owner(found.workspace, found.ticket)) !== undefined;
-    // A workflow job's pickup first (workflow-dispatch-recovery.ts): stopped when its data is invalid,
-    // pinned to classic before a classic recovery of its delivery.
+    // A workflow job's pickup first (workflow-dispatch-recovery.ts): stopped on invalid data, pinned before a classic delivery recovery.
     const job = await servePickup({ store: this.#store, locks: this.#locks, settings: this.#settings }, found, owned);
     if (job === undefined) {
       return;

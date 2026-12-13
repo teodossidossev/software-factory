@@ -430,7 +430,8 @@ async function checkOf(checks: DashboardChecks, workspace: string, ticket: strin
 // of a start that could not fetch or null); job_lands_after: the same for the
 // tickets with a live job, for the job page's Waits for and the board's Needed by; chains: each
 // chain of parts with an active Task file (src/chains.ts), for the board's line; queue: the run
-// queue's limit, running count, hold and next ticket (null without a queue).
+// queue's limit, running count, hold and next ticket, with next_text when the resource gate has
+// words for it (null without a queue).
 export async function ticketsPayload(setup: DashboardSetup, checks: DashboardChecks | undefined, queue: DashboardQueue | undefined) {
   const view = queue === undefined ? undefined : await queue.view();
   const same = (row: TicketRow) => (other: { workspace: string; ticket: string }): boolean => other.workspace === row.workspace && other.ticket === row.ticket;
@@ -453,6 +454,7 @@ export async function ticketsPayload(setup: DashboardSetup, checks: DashboardChe
     tickets, archived: await setup.archivedTickets(lookup), job_lands_after: await setup.jobDependencies(lookup), chains: await setup.chains(lookup),
     queue: view === undefined ? null : {
       max_running: view.max_running, running: view.running, held: view.held, hold_reason: view.hold_reason, next: view.next, on_limit: view.on_limit, limit_hold: view.limit_hold,
+      ...(view.next_text !== undefined ? { next_text: view.next_text } : {}),
     },
   };
 }

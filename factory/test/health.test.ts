@@ -23,6 +23,7 @@ import { localTime } from '../src/local-time.js';
 import type { Notification } from '../src/notify.js';
 import { QUEUE_FILE, QueueStore, RunQueue } from '../src/queue.js';
 import { STATE_VERSION } from '../src/state-version.js';
+import { durationText } from '../src/test-command.js';
 import type { Registry } from '../src/registry.js';
 import { reapThenScan } from '../src/recovery.js';
 import { OrphanWatch } from '../src/sandbox-reaper.js';
@@ -203,6 +204,30 @@ test('queue: down when not held, not empty, nothing runs and nothing started for
   const waiting = queueFacts();
   waiting.view.entries[0] = { ...waiting.view.entries[0]!, plan_reason: null, waits_for: [{ workspace: 'app', ticket: 'T-8', state: 'pushed' } as never] };
   assert.match(checkQueue(waiting, NOW).detail, /waits: waits for T-8 \(pushed\)/);
+});
+
+test('queue: while a busy machine holds the next ticket back its wait text stands for the head\'s, even behind a row its plan holds; ok at 10 minutes since the later of the oldest entry and the last start (queued or by hand), down just after', () => {
+  const blocked = (text: string, lastStart: number, newestJob?: number): QueueFacts => {
+    const facts = queueFacts({ resource_blocked: true, next_text: text }, lastStart);
+    facts.view.entries = [{ ...facts.view.entries[0]!, ticket: 'T-8' }, { ...facts.view.entries[0]!, ticket: 'T-9', position: 2, plan_reason: null }];
+    return newestJob === undefined ? facts : { ...facts, newestJob: iso(newestJob) };
+  };
+  const memory = 'app/T-9 waits for a calm machine: memory 4.1 GB under 6';
+  assert.deepEqual(checkQueue(blocked(memory, NOW - 10 * MIN), NOW), { status: 'ok', detail: `2 queued; ${memory}` });
+  assert.deepEqual(checkQueue(blocked(memory, NOW - 10 * MIN - 1), NOW), { status: 'down', detail: `nothing started for ${durationText(10 * MIN + 1)} and nothing runs; ${memory}` });
+  // A start by hand 10 minutes ago counts as the latest start.
+  assert.deepEqual(checkQueue(blocked(memory, NOW - 60 * MIN, NOW - 10 * MIN), NOW).status, 'ok');
+  assert.deepEqual(checkQueue(blocked(memory, NOW - 60 * MIN, NOW - 10 * MIN - 1), NOW).status, 'down');
+  const disk = 'app/T-9 waits for a calm machine: disk 9.8 GB under 15 GB; load unreadable';
+  assert.deepEqual(checkQueue(blocked(disk, NOW - 5 * MIN), NOW), { status: 'ok', detail: `2 queued; ${disk}` });
+  assert.deepEqual(checkQueue(blocked(disk, NOW - 15 * MIN), NOW), { status: 'down', detail: `nothing started for 15 min and nothing runs; ${disk}` });
+  // The early returns stay: running, held.
+  assert.deepEqual(checkQueue({ ...blocked(memory, NOW - 15 * MIN), view: { ...blocked(memory, NOW - 15 * MIN).view, running: 1 } }, NOW), { status: 'ok', detail: '2 queued, 1 running' });
+  assert.deepEqual(checkQueue({ ...blocked(memory, NOW - 15 * MIN), view: { ...blocked(memory, NOW - 15 * MIN).view, held: true } }, NOW), { status: 'ok', detail: 'held with 2 queued' });
+  // Words without a block (an unreadable metric only) leave the head's detail.
+  const diagnostic = queueFacts({ next_text: 'nothing ready; memory unreadable' });
+  assert.deepEqual(checkQueue(diagnostic, NOW), { status: 'down', detail: 'nothing started for 3 h and nothing runs; the head app/T-9 waits: plan not ready: 1 blocker, 0 major' });
+  assert.deepEqual(checkQueue(queueFacts({ next_text: 'app/T-9; memory unreadable' }, NOW - 5 * MIN), NOW), { status: 'ok', detail: '1 queued; the head app/T-9: plan not ready: 1 blocker, 0 major' });
 });
 
 test('queue (SF-236): an entry waiting for the next try of a start that could not fetch is not stuck; the other entries are judged without it', () => {

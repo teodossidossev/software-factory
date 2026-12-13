@@ -530,7 +530,8 @@ function queueLines(view: QueueView): string[] {
     // The limit hold: parked jobs hold the queue, whatever the hold by hand.
     ...(view.limit_hold !== null ? [`usage limit: ${view.limit_hold.parked} parked job${view.limit_hold.parked === 1 ? ' holds' : 's hold'} the queue${view.limit_hold.resets_at !== null ? `, resets at ${localTime(view.limit_hold.resets_at)}` : ''}`] : []),
     `on limit reset: ${view.on_limit}`,
-    `next: ${view.next !== null ? ref(view.next) : 'nothing ready'}`,
+    // The resource gate's words when it has any (the busy machine, an unreadable metric).
+    `next: ${view.next_text ?? (view.next !== null ? ref(view.next) : 'nothing ready')}`,
   ];
   lines.push(view.entries.length === 0 ? 'queue: empty' : 'queue:');
   for (const entry of view.entries) {

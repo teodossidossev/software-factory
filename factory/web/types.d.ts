@@ -652,6 +652,8 @@ interface QueueView {
   held: boolean;
   hold_reason: string | null;
   next: { workspace: string; ticket: string } | null;
+  // The next line with the resource gate's words (a busy machine, an unreadable metric), when it has any.
+  next_text?: string;
   on_limit: OnLimitRule;
   limit_hold: { parked: number; resets_at: string | null } | null;
 }

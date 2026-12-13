@@ -8,14 +8,16 @@
 // No check's detail holds a token or the body of a host's answer.
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { open, readdir, stat, statfs } from 'node:fs/promises';
-import { dirname, join, relative } from 'node:path';
+import { open, readdir, stat } from 'node:fs/promises';
+import { join, relative } from 'node:path';
 import { CLASSIC_PROOF_MAX_AGE_MS, type ClassicProofRead, proofText } from './classic-proof.js';
 import { DigestStore } from './digest-run.js';
 import { digestFollowed, dueSlot } from './digest-schedule.js';
 import { type ForgeChoice, withoutHostTokens } from './forge.js';
 import { type Job, type JobStore, runningJobs, statesWith } from './jobs.js';
 import { localTime } from './local-time.js';
+// The free space of a path's file system (freeSpace there), for the disk check.
+import type { FreeSpace } from './machine-resources.js';
 import { healthNotification, type Notification } from './notify.js';
 import type { QueueView } from './queue.js';
 import { digestSettings, loadRegistry, type Registry } from './registry.js';
@@ -313,7 +315,7 @@ export async function checkJobs(options: JobsCheckOptions): Promise<CheckOutcome
 // health), when the scheduler last started a ticket (queue.json's last_start) and when the newest
 // job was created (a start by hand).
 export interface QueueFacts {
-  view: Pick<QueueView, 'held' | 'limit_hold' | 'running' | 'entries'>;
+  view: Pick<QueueView, 'held' | 'limit_hold' | 'running' | 'entries' | 'resource_blocked' | 'next_text'>;
   lastStart: string | undefined;
   newestJob: string | undefined;
 }
@@ -335,7 +337,8 @@ function waitReason(row: QueueView['entries'][number]): string {
 // down when the queue is not held, not empty, nothing runs, and nothing started for 10 minutes
 // (since the last start, or since the oldest entry was queued when that is later). An entry whose
 // start could not fetch and whose next try is ahead (its row's retry) waits, it is not stuck: it
-// counts for neither, and a queue of such entries only is ok.
+// counts for neither, and a queue of such entries only is ok. While a busy machine holds the next
+// ticket back (the view's resource_blocked), its wait text (next_text) stands for the head's.
 export function checkQueue(facts: QueueFacts, nowMs: number): CheckOutcome {
   const { view } = facts;
   if (view.entries.length === 0) {
@@ -355,10 +358,11 @@ export function checkQueue(facts: QueueFacts, nowMs: number): CheckOutcome {
   const queuedSince = Math.min(...waiting.map((entry) => Date.parse(entry.queued_at)));
   const since = Math.max(queuedSince, ...[facts.lastStart, facts.newestJob].filter((mark): mark is string => mark !== undefined).map(Date.parse));
   const head = waiting[0]!;
+  const resource = view.resource_blocked === true && view.next_text !== undefined ? view.next_text : undefined;
   if (nowMs - since > QUEUE_STUCK_MS) {
-    return down(`nothing started for ${durationText(nowMs - since)} and nothing runs; the head ${head.workspace}/${head.ticket} waits: ${waitReason(head)}`);
+    return down(`nothing started for ${durationText(nowMs - since)} and nothing runs; ${resource ?? `the head ${head.workspace}/${head.ticket} waits: ${waitReason(head)}`}`);
   }
-  return ok(`${view.entries.length} queued; the head ${head.workspace}/${head.ticket}: ${waitReason(head)}`);
+  return ok(`${view.entries.length} queued; ${resource ?? `the head ${head.workspace}/${head.ticket}: ${waitReason(head)}`}`);
 }
 
 // ---------- remote ----------
@@ -487,18 +491,6 @@ export async function forgeTargets(registry: Registry, origin: (checkout: string
 }
 
 // ---------- disk ----------
-
-export type FreeSpace = (path: string) => Promise<{ device: number; free: number; total: number }>;
-
-// The file system of path (of its nearest existing parent when it does not exist yet).
-export const freeSpace: FreeSpace = async (path) => {
-  let existing = path;
-  while (!existsSync(existing) && dirname(existing) !== existing) {
-    existing = dirname(existing);
-  }
-  const [fs, info] = await Promise.all([statfs(existing), stat(existing)]);
-  return { device: info.dev, free: fs.bavail * fs.bsize, total: fs.blocks * fs.bsize };
-};
 
 const gigabytes = (bytes: number): string => `${(bytes / 1024 ** 3).toFixed(1)} GB`;
 

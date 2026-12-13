@@ -15,7 +15,7 @@
 // finite for their check against these.
 import { isMap, isSeq, LineCounter, parseDocument, stringify, type YAMLMap } from 'yaml';
 import { configDir, loadRegistry, WORKSPACE_NAME_PATTERN } from './registry.js';
-import { loadWorkflow, WorkflowError } from './workflow.js';
+import { type LoadedWorkflow, loadWorkflow, WorkflowError } from './workflow.js';
 import { isBackward, place } from './workflow-graph.js';
 import { type Cap, type CapSetting, type FLOORS, isGroup, type Limits, type Node, type Predicate, type Status, type Step, type Template } from './workflow-schema.js';
 
@@ -99,7 +99,8 @@ export type WorkflowViewSelection =
   }
   | { workspace: string; state: 'invalid'; diagnostic: WorkflowViewDiagnostic };
 
-export type WorkflowViewPayload = { workspaces: string[]; selection: WorkflowViewSelection | null };
+// can_edit_overlay: the editor's routes (src/dashboard-workflow-editor.ts) answer on this listener.
+export type WorkflowViewPayload = { workspaces: string[]; selection: WorkflowViewSelection | null; can_edit_overlay: boolean };
 
 const INVALID = 'The workflow does not pass its checks. Run sf workflow validate with the workspace for the details.';
 const UNLOADED = 'The workflow could not be loaded.';
@@ -305,17 +306,12 @@ function diagnosticOf(error: unknown, workspace: string): WorkflowViewDiagnostic
   return { message: INVALID, file, line: first?.line ?? null, column: first?.column ?? null, problems: Math.max(1, error.diagnostics.length) };
 }
 
-async function selection(workspace: string, configRoot: string): Promise<WorkflowViewSelection> {
-  let loaded: Awaited<ReturnType<typeof loadWorkflow>>;
-  try {
-    loaded = await loadWorkflow(workspace, configRoot);
-  } catch (error) {
-    if (!(error instanceof WorkflowError)) {
-      // The answer names no cause; the log only the error's kind, never its message.
-      console.error(`warning: the workflow of ${workspace} could not be loaded (${(error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.name : 'unknown error')}).`);
-    }
-    return { workspace, state: 'invalid', diagnostic: diagnosticOf(error, workspace) };
-  }
+export type WorkflowViewProjection = Extract<WorkflowViewSelection, { state: 'ok' }>;
+
+// A loaded workflow's projection, as the page shows it: the effective workflow (loaded.workflow)
+// copied by the allowlist above. The Workflow page's read and the editor's Preview and Save
+// (src/workflow-overlay.ts) answer the same projection.
+export function projectWorkflowView(workspace: string, loaded: LoadedWorkflow): WorkflowViewProjection {
   const { workflow } = loaded;
   const edges = transitionsOf(workflow);
   const shownLimits = limitsOf(workflow.limits);
@@ -326,10 +322,26 @@ async function selection(workspace: string, configRoot: string): Promise<Workflo
   };
 }
 
+async function selection(workspace: string, configRoot: string): Promise<WorkflowViewSelection> {
+  let loaded: LoadedWorkflow;
+  try {
+    loaded = await loadWorkflow(workspace, configRoot);
+  } catch (error) {
+    if (!(error instanceof WorkflowError)) {
+      // The answer names no cause; the log only the error's kind, never its message.
+      console.error(`warning: the workflow of ${workspace} could not be loaded (${(error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.name : 'unknown error')}).`);
+    }
+    return { workspace, state: 'invalid', diagnostic: diagnosticOf(error, workspace) };
+  }
+  return projectWorkflowView(workspace, loaded);
+}
+
 // The registered workspaces, sorted, and the selection: the named workspace, else the first; none
 // for an empty registry. undefined for a name that is not a workspace's or not registered (the
-// route's empty 404). The registry's own failure is loadRegistry's FactoryError.
-export async function readWorkflowView(workspace?: string, configRoot: string = configDir()): Promise<WorkflowViewPayload | undefined> {
+// route's empty 404). The registry's own failure is loadRegistry's FactoryError. canEdit: the
+// payload's can_edit_overlay, true only where the editor's routes answer (the configured local
+// listener), whatever the selection.
+export async function readWorkflowView(workspace?: string, configRoot: string = configDir(), canEdit = false): Promise<WorkflowViewPayload | undefined> {
   if (workspace !== undefined && !WORKSPACE_NAME_PATTERN.test(workspace)) {
     return undefined;
   }
@@ -339,5 +351,5 @@ export async function readWorkflowView(workspace?: string, configRoot: string = 
     return undefined;
   }
   const chosen = workspace ?? names[0];
-  return { workspaces: names, selection: chosen === undefined ? null : await selection(chosen, configRoot) };
+  return { workspaces: names, selection: chosen === undefined ? null : await selection(chosen, configRoot), can_edit_overlay: canEdit };
 }

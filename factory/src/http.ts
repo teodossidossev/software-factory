@@ -116,6 +116,10 @@ export const ERROR_STATUS: Readonly<Record<string, number>> = {
   day_not_found: 404, invalid_row: 400, invalid_date: 400, command_local_only: 403,
   worklog_off: 409, day_not_open: 409, run_busy: 409, worklog_command_missing: 409, invalid_worklog_settings: 400, worklog_unreadable: 409,
   worklog_jira_unset: 409, day_busy: 409,
+  // The workflow editor (src/workflow-overlay.ts): a draft refused by the workflow's checks (and an
+  // overlay that is not UTF-8), an overlay or its folder that is a link or not a regular file, an
+  // overlay changed since it was read, a source over its byte bound.
+  overlay_invalid: 400, overlay_unsafe: 409, overlay_changed: 409, overlay_too_large: 413,
 };
 
 // The HTTP status of a FactoryError's code: ERROR_STATUS's, else fallback.

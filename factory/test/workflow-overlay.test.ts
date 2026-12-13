@@ -1,0 +1,297 @@
+// The workflow editor's storage (src/workflow-overlay.ts): the overlay read as its exact UTF-8 text
+// with the digest of its bytes (none without a file, a byte order mark kept, bytes that are not
+// UTF-8 refused), a draft checked alone (the schema, the graph and the quality floor, the first
+// problem's message with its coordinates only inside the draft), and Save under the folder's lock
+// over the digest read (a file created, changed or removed since refused; two first or two
+// replacement saves at once: one wins), writing the exact bytes at 0600 in a folder made at 0700.
+// A link at the folder or the file, a file that is not regular or has two links, and a source over
+// 65,536 bytes are refused; a name that is malformed or not the registry's own is workspace_invalid;
+// a failed replacement keeps the previous file; the repository's templates never change. The
+// claim's own read keeps taking a hard-linked overlay, and loadWorkflow's supplied text replaces the
+// file's whatever is at its path.
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import { chmod, link, mkdir, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import type { Config } from '../src/config.js';
+import { readWorkflowView } from '../src/dashboard-workflow.js';
+import { FactoryError } from '../src/errors.js';
+import { saveRegistry } from '../src/registry.js';
+import { loadWorkflow, workflowOverlayPath } from '../src/workflow.js';
+import { MAX_OVERLAY_BYTES, OVERLAY_ERRORS, OVERLAY_UNDECODABLE, type OverlayService, previewWorkflowOverlay, readWorkflowOverlay, saveWorkflowOverlay } from '../src/workflow-overlay.js';
+import { newEnv, newRepo } from './support/harness.js';
+
+const CONFIG: Config = {
+  stateDir: '', checkAfterStartMin: 15, checkAfterFixMin: 5, maxTurns: 10, turnLimitContinues: 1, maxIterations: 5, quickFixMaxLines: 30, quickFixMaxFiles: 2, claudePath: 'claude',
+  sandbox: undefined, model: undefined, worktreeRoot: '', maxJobs: 3, sensitivePaths: [],
+  review: true, reviewModel: undefined, reviewMaxTurns: 60, simplify: false, taskCheckMaxTurns: 30, taskCheckAuto: false, taskCheckParallel: 1, rulesMaxBytes: 49152,
+  gate: { on: false, reason: 'SF_GATE=off' }, codexModel: undefined, gateMaxRounds: 3, gateMaxTokens: 5_000_000, gateTimeoutMs: 900_000, gateLevel: 'auto', gateFullPaths: [],
+  forge: { githubToken: undefined, githubApi: 'https://api.github.com', gitlabToken: undefined, gitlabUrl: undefined }, handoff: 'off', smokeProbeAllow: undefined,
+};
+
+const STARTER = 'schema_version: 1\nextends: classic\n';
+const sha = (bytes: Buffer | string): string => createHash('sha256').update(bytes).digest('hex');
+const TEMPLATES = new URL('../../workflows/', import.meta.url);
+
+// A settings folder with app and web registered (each a Git checkout), and the service.
+async function settings(name: string): Promise<{ root: string; service: OverlayService; repo: string }> {
+  const env = await newEnv(name);
+  const repo = await newRepo(env, `${name}-repo`, false);
+  await saveRegistry({ workspaces: { app: { read_checkout: repo }, web: { read_checkout: repo } } }, env.config);
+  return { root: env.config, service: { config: CONFIG, configRoot: env.config }, repo };
+}
+
+const refusal = (code: string, message?: string) => (error: unknown): boolean => {
+  assert.ok(error instanceof FactoryError, String(error));
+  assert.equal(error.code, code);
+  if (message !== undefined) {
+    assert.equal(error.message, message);
+  }
+  return true;
+};
+
+const overlay = (root: string, workspace = 'app'): string => workflowOverlayPath(root, workspace);
+
+test('workflowOverlayPath names workflows/<ws>.yaml in the settings folder; loadWorkflow\'s supplied text replaces the file\'s, even where the path is absent or a link', async () => {
+  const { root } = await settings('ov-path');
+  assert.equal(overlay(root), join(root, 'workflows', 'app.yaml'));
+  const supplied = { text: `${STARTER}steps:\n  simplify: {enabled: false}\n` };
+  const absent = await loadWorkflow('app', root, undefined, supplied);
+  assert.equal(absent.overlay, 'workflows/app.yaml');
+  await mkdir(join(root, 'elsewhere'));
+  await writeFile(join(root, 'elsewhere', 'app.yaml'), 'not: [valid');
+  await symlink(join(root, 'elsewhere'), join(root, 'workflows'));
+  await assert.rejects(loadWorkflow('app', root), { name: 'WorkflowError' });
+  const linked = await loadWorkflow('app', root, undefined, supplied);
+  assert.deepEqual(linked.workflow, absent.workflow);
+});
+
+test('the read: no file is {content: null, sha256: null}; the exact UTF-8 text and the digest of its bytes, a byte order mark, CRLF and no final newline kept; bytes that are not UTF-8 are overlay_invalid', async () => {
+  const { root } = await settings('ov-read');
+  assert.deepEqual(await readWorkflowOverlay('app', root), { content: null, sha256: null });
+  await mkdir(join(root, 'workflows'));
+  assert.deepEqual(await readWorkflowOverlay('app', root), { content: null, sha256: null });
+  const text = '﻿schema_version: 1\r\nextends: classic\r\n# é ✓ 𝄞';
+  const bytes = Buffer.from(text, 'utf8');
+  await writeFile(overlay(root), bytes);
+  assert.deepEqual(await readWorkflowOverlay('app', root), { content: text, sha256: sha(bytes) });
+  assert.match(sha(bytes), /^[0-9a-f]{64}$/);
+  await writeFile(overlay(root), Buffer.from([0x65, 0x78, 0xff, 0x0a]));
+  await assert.rejects(readWorkflowOverlay('app', root), refusal('overlay_invalid', OVERLAY_UNDECODABLE));
+  // An empty file is a file: its text and digest.
+  await writeFile(overlay(root), '');
+  assert.deepEqual(await readWorkflowOverlay('app', root), { content: '', sha256: sha('') });
+});
+
+test('Preview: a valid draft\'s projection is the one the Workflow page reads once it is saved; schema, graph and floor refusals give the first problem\'s message, with coordinates only inside the draft; nothing is read or written', async () => {
+  const { root, service } = await settings('ov-preview');
+  const draft = `${STARTER}steps:\n  simplify: {enabled: false}\n`;
+  const preview = await previewWorkflowOverlay('app', draft, service);
+  assert.equal(preview.valid, true);
+  assert.equal(await stat(join(root, 'workflows')).then(() => true, () => false), false, 'Preview writes nothing');
+  const saved = await saveWorkflowOverlay('app', draft, null, service);
+  const view = await readWorkflowView('app', root);
+  assert.deepEqual(preview.valid && preview.projection, view?.selection);
+  assert.deepEqual(saved.projection, view?.selection);
+
+  // The schema: two problems, the first one's message and place in the draft.
+  const schema = await previewWorkflowOverlay('app', `${STARTER}steps:\n  implement:\n    escalate: SENTINEL_VALUE\n    sentinel_key: 1\n`, service);
+  assert.deepEqual(schema, { valid: false, diagnostic: { code: 'overlay_invalid', message: 'Expected boolean.', line: 5, column: 5 } });
+  // The graph: a condition naming no node.
+  const graph = await previewWorkflowOverlay('app', `${STARTER}insert_after:\n  - {after: clean, step: {id: x, executor: builtin, action: clean, when: {result: nope, status: pass}}}\n`, service);
+  assert.equal(graph.valid, false);
+  assert.deepEqual(!graph.valid && [graph.diagnostic.message, graph.diagnostic.line], ['Unknown node.', 4]);
+  // A YAML error: the parser's code and its place in the draft.
+  assert.deepEqual(await previewWorkflowOverlay('app', 'a: [1\n', service), { valid: false, diagnostic: { code: 'overlay_invalid', message: 'Invalid YAML (BAD_INDENT).', line: 2, column: 1 } });
+  // The floor: no coordinates.
+  const floor = await previewWorkflowOverlay('app', `${STARTER}bindings:\n  commands:\n    own: {shell: make check}\nsteps:\n  tests: {command: own}\n`, service);
+  assert.deepEqual(floor, { valid: false, diagnostic: { code: 'overlay_invalid', message: 'Every route to a delivery step must run the tests; one does not.' } });
+  // A problem cited in the template has no coordinates either.
+  const unknownTemplate = await previewWorkflowOverlay('app', 'schema_version: 1\nextends: nope\n', service);
+  assert.deepEqual(!unknownTemplate.valid && unknownTemplate.diagnostic.message, 'Unknown template.');
+  // Preview checks the draft alone: a linked overlay is not read.
+  await rm(overlay(root));
+  await symlink('/etc/passwd', overlay(root));
+  assert.equal((await previewWorkflowOverlay('app', STARTER, service)).valid, true);
+  for (const reply of [schema, graph, floor]) {
+    assert.ok(!JSON.stringify(reply).includes('SENTINEL') && !JSON.stringify(reply).includes(root));
+  }
+});
+
+test('Save: refused drafts are overlay_invalid with the message only and keep the file; the exact bytes are written at 0600 in a folder made at 0700; the templates never change', async () => {
+  const { root, service } = await settings('ov-save');
+  const templates = await Promise.all((await readdir(TEMPLATES)).map(async (name) => [name, await readFile(new URL(name, TEMPLATES))] as const));
+  await assert.rejects(saveWorkflowOverlay('app', `${STARTER}steps:\n  implement:\n    escalate: SENTINEL_VALUE\n`, null, service), refusal('overlay_invalid', 'Expected boolean.'));
+  await assert.rejects(saveWorkflowOverlay('app', `${STARTER}steps:\n  tests: {command: own}\nbindings:\n  commands:\n    own: {shell: x}\n`, null, service), refusal('overlay_invalid', 'Every route to a delivery step must run the tests; one does not.'));
+  assert.deepEqual(await readdir(join(root, 'workflows')), [], 'nothing published, no temporary file or lock left');
+  assert.equal((await stat(join(root, 'workflows'))).mode & 0o777, 0o700);
+
+  const text = '﻿# é ✓\r\nschema_version: 1\r\nextends: classic\r\nsteps:\r\n  simplify: {enabled: false}';
+  const first = await saveWorkflowOverlay('app', text, null, service);
+  const bytes = await readFile(overlay(root));
+  assert.deepEqual(bytes, Buffer.from(text, 'utf8'));
+  assert.equal(first.sha256, sha(bytes));
+  assert.equal((await stat(overlay(root))).mode & 0o777, 0o600);
+  assert.deepEqual(await readWorkflowOverlay('app', root), { content: text, sha256: first.sha256 });
+  const simplify = first.projection.nodes.find((node) => node.id === 'simplify');
+  assert.deepEqual([simplify?.type, simplify?.type === 'step' && simplify.enabled, first.projection.overlay], ['step', false, true]);
+
+  // A replacement over a 0644 file is 0600 again.
+  await chmod(overlay(root), 0o644);
+  const second = await saveWorkflowOverlay('app', STARTER, first.sha256, service);
+  assert.equal((await stat(overlay(root))).mode & 0o777, 0o600);
+  assert.equal(await readFile(overlay(root), 'utf8'), STARTER);
+  // An invalid draft over it keeps the file.
+  await assert.rejects(saveWorkflowOverlay('app', 'a: [1\n', second.sha256, service), refusal('overlay_invalid'));
+  assert.equal(await readFile(overlay(root), 'utf8'), STARTER);
+  assert.deepEqual((await readdir(join(root, 'workflows'))).sort(), ['app.yaml']);
+  for (const [name, before] of templates) {
+    assert.deepEqual(await readFile(new URL(name, TEMPLATES)), before, name);
+  }
+});
+
+test('Save compares the digest under the lock: a file created, changed or removed since it was read is overlay_changed and stays as it is', async () => {
+  const { root, service } = await settings('ov-conflicts');
+  await mkdir(join(root, 'workflows'), { mode: 0o700 });
+  // Created since a read that found none.
+  await writeFile(overlay(root), `${STARTER}# theirs\n`);
+  await assert.rejects(saveWorkflowOverlay('app', STARTER, null, service), refusal('overlay_changed', OVERLAY_ERRORS.overlay_changed));
+  assert.equal(await readFile(overlay(root), 'utf8'), `${STARTER}# theirs\n`);
+  // Changed since it was read.
+  const read = await readWorkflowOverlay('app', root);
+  await writeFile(overlay(root), `${STARTER}# changed\n`);
+  await assert.rejects(saveWorkflowOverlay('app', STARTER, read.sha256, service), refusal('overlay_changed'));
+  assert.equal(await readFile(overlay(root), 'utf8'), `${STARTER}# changed\n`);
+  // Removed since it was read.
+  const again = await readWorkflowOverlay('app', root);
+  await rm(overlay(root));
+  await assert.rejects(saveWorkflowOverlay('app', STARTER, again.sha256, service), refusal('overlay_changed'));
+  assert.equal(await stat(overlay(root)).then(() => true, () => false), false);
+  // A digest of another workspace's file does not open this one.
+  await writeFile(overlay(root, 'web'), STARTER);
+  await assert.rejects(saveWorkflowOverlay('app', STARTER, sha(STARTER), service), refusal('overlay_changed'));
+});
+
+test('two first saves at once, and two replacements over the same digest: one wins, the other is overlay_changed; the file holds the winner\'s bytes', async () => {
+  const { root, service } = await settings('ov-race');
+  const drafts = [`${STARTER}# one\n`, `${STARTER}# two\n`];
+  const firsts = await Promise.allSettled(drafts.map((draft) => saveWorkflowOverlay('app', draft, null, service)));
+  const won = firsts.findIndex((result) => result.status === 'fulfilled');
+  assert.equal(firsts.filter((result) => result.status === 'fulfilled').length, 1);
+  const lost = firsts[1 - won]!;
+  assert.ok(lost.status === 'rejected' && refusal('overlay_changed')(lost.reason));
+  assert.equal(await readFile(overlay(root), 'utf8'), drafts[won]);
+  const digest = sha(drafts[won]!);
+  const replacements = [`${STARTER}# three\n`, `${STARTER}# four\n`];
+  const next = await Promise.allSettled(replacements.map((draft) => saveWorkflowOverlay('app', draft, digest, service)));
+  const nextWon = next.findIndex((result) => result.status === 'fulfilled');
+  assert.equal(next.filter((result) => result.status === 'fulfilled').length, 1);
+  assert.equal(await readFile(overlay(root), 'utf8'), replacements[nextWon]);
+  assert.deepEqual((await readdir(join(root, 'workflows'))).sort(), ['app.yaml'], 'the lock released, no temporary file left');
+});
+
+test('a link or a folder that is not one at the workflows folder, and a link, a FIFO, a folder or a hard-linked file at the overlay, are overlay_unsafe for the read and Save; the claim still reads a hard-linked overlay', async () => {
+  const { root, service } = await settings('ov-unsafe');
+  const unsafe = refusal('overlay_unsafe', OVERLAY_ERRORS.overlay_unsafe);
+  const elsewhere = join(root, 'elsewhere');
+  await mkdir(elsewhere);
+  await writeFile(join(elsewhere, 'app.yaml'), STARTER);
+  // The folder: a link, then a regular file.
+  await symlink(elsewhere, join(root, 'workflows'));
+  await assert.rejects(readWorkflowOverlay('app', root), unsafe);
+  await assert.rejects(saveWorkflowOverlay('app', STARTER, null, service), unsafe);
+  assert.equal(await readFile(join(elsewhere, 'app.yaml'), 'utf8'), STARTER);
+  assert.deepEqual(await readdir(elsewhere), ['app.yaml'], 'nothing written through the link');
+  await rm(join(root, 'workflows'));
+  await writeFile(join(root, 'workflows'), 'a file');
+  await assert.rejects(readWorkflowOverlay('app', root), unsafe);
+  await assert.rejects(saveWorkflowOverlay('app', STARTER, null, service), unsafe);
+  await rm(join(root, 'workflows'));
+  await mkdir(join(root, 'workflows'));
+  // The file: a link (to a file and dangling), a FIFO, a folder, a second hard link.
+  const layouts: Array<[string, () => Promise<void>]> = [
+    ['link to a file', () => symlink(join(elsewhere, 'app.yaml'), overlay(root))],
+    ['dangling link', () => symlink(join(root, 'nowhere.yaml'), overlay(root))],
+    ['FIFO', async () => {
+      execFileSync('mkfifo', [overlay(root)]);
+    }],
+    ['folder', () => mkdir(overlay(root))],
+    ['hard link', () => link(join(elsewhere, 'app.yaml'), overlay(root))],
+  ];
+  for (const [layout, make] of layouts) {
+    await make();
+    const before = await readFile(join(elsewhere, 'app.yaml'), 'utf8');
+    await assert.rejects(readWorkflowOverlay('app', root), unsafe, layout);
+    await assert.rejects(saveWorkflowOverlay('app', `${STARTER}# mine\n`, null, service), unsafe, layout);
+    await assert.rejects(saveWorkflowOverlay('app', `${STARTER}# mine\n`, sha(before), service), unsafe, layout);
+    assert.equal(await readFile(join(elsewhere, 'app.yaml'), 'utf8'), before, layout);
+    if (layout === 'hard link') {
+      // The claim's read (readOverlay) keeps taking a hard-linked overlay.
+      assert.equal((await loadWorkflow('app', root)).overlay, 'workflows/app.yaml');
+    }
+    await rm(overlay(root), { recursive: true });
+  }
+});
+
+test('names: malformed, unregistered or inherited ones are workspace_invalid before any file is touched; one workspace\'s Save never touches another\'s file', async () => {
+  const { root, service } = await settings('ov-names');
+  const invalid = refusal('workspace_invalid', OVERLAY_ERRORS.workspace_invalid);
+  await mkdir(join(root, 'workflows'));
+  await writeFile(overlay(root, 'ghost'), STARTER);
+  for (const name of ['ghost', 'App', '../app', '', 'constructor', '__proto__', 'toString', 'a'.repeat(65), 'app/x']) {
+    await assert.rejects(readWorkflowOverlay(name, root), invalid, name);
+    await assert.rejects(previewWorkflowOverlay(name, STARTER, service), invalid, name);
+    await assert.rejects(saveWorkflowOverlay(name, STARTER, null, service), invalid, name);
+  }
+  assert.equal(await readFile(overlay(root, 'ghost'), 'utf8'), STARTER);
+  // A registered name whose checkout is no longer valid: Preview and Save need its floor facts.
+  await saveRegistry({ workspaces: { app: { read_checkout: join(root, 'gone') }, web: { read_checkout: join(root, 'gone') } } }, root);
+  await assert.rejects(previewWorkflowOverlay('app', STARTER, service), invalid);
+  const { root: other, service: otherService, repo } = await settings('ov-names-isolated');
+  await saveRegistry({ workspaces: { app: { read_checkout: repo }, web: { read_checkout: repo } } }, other);
+  await saveWorkflowOverlay('web', `${STARTER}# web\n`, null, otherService);
+  await saveWorkflowOverlay('app', STARTER, null, otherService);
+  assert.equal(await readFile(overlay(other, 'web'), 'utf8'), `${STARTER}# web\n`);
+  assert.equal(await readFile(overlay(other, 'app'), 'utf8'), STARTER);
+});
+
+test('sizes: 65,536 source bytes are read, checked and saved; one more is overlay_too_large for the read, Preview and Save', async () => {
+  const { root, service } = await settings('ov-sizes');
+  const pad = (bytes: number): string => `${STARTER}# ${'é'.repeat(Math.floor((bytes - STARTER.length - 2) / 2))}${(bytes - STARTER.length - 2) % 2 === 1 ? 'x' : ''}`;
+  const largest = pad(MAX_OVERLAY_BYTES);
+  assert.equal(Buffer.byteLength(largest), MAX_OVERLAY_BYTES);
+  assert.equal((await previewWorkflowOverlay('app', largest, service)).valid, true);
+  const saved = await saveWorkflowOverlay('app', largest, null, service);
+  assert.deepEqual(await readWorkflowOverlay('app', root), { content: largest, sha256: saved.sha256 });
+  const over = pad(MAX_OVERLAY_BYTES + 1);
+  assert.equal(Buffer.byteLength(over), MAX_OVERLAY_BYTES + 1);
+  const tooLarge = refusal('overlay_too_large', OVERLAY_ERRORS.overlay_too_large);
+  await assert.rejects(previewWorkflowOverlay('app', over, service), tooLarge);
+  await assert.rejects(saveWorkflowOverlay('app', over, saved.sha256, service), tooLarge);
+  await writeFile(overlay(root), over);
+  await assert.rejects(readWorkflowOverlay('app', root), tooLarge);
+});
+
+test('a replacement that fails before its rename keeps the previous file, leaves no temporary file and releases the lock; the failure is thrown as it is', async () => {
+  const { root, service } = await settings('ov-failed');
+  const first = await saveWorkflowOverlay('app', STARTER, null, service);
+  const rename = fs.promises.rename;
+  fs.promises.rename = async () => {
+    throw Object.assign(new Error('rename refused'), { code: 'EIO' });
+  };
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(saveWorkflowOverlay('app', `${STARTER}# next\n`, first.sha256, service), { code: 'EIO' });
+  } finally {
+    fs.promises.rename = rename;
+    syncBuiltinESMExports();
+  }
+  assert.equal(await readFile(overlay(root), 'utf8'), STARTER);
+  assert.deepEqual(await readdir(join(root, 'workflows')), ['app.yaml']);
+  const next = await saveWorkflowOverlay('app', `${STARTER}# next\n`, first.sha256, service);
+  assert.equal(next.sha256, sha(`${STARTER}# next\n`));
+});

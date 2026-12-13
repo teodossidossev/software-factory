@@ -3,7 +3,8 @@
 // first job.json; an invalid Task or overlay refuses the Start before anything is created or
 // retired; a blocked publication fails the Start with start_failed before launch and a retry
 // replaces the bytes a failed claim left; the tests slot stays without a test command, the e2e
-// step only with an e2e command; the frozen reviewer flags match the classic engine's choice at the
+// step only with an e2e command; an overlay saved by the dashboard's editor is what the next manual
+// and queued claims freeze; the frozen reviewer flags match the classic engine's choice at the
 // claim. Those tests run a real Execution in this process (the fake Claude Code as the
 // Implementer, its turn held so no review starts) and abort their live jobs at the end. The last
 // runs sf serve with the fake Claude and the fake Codex through each setting's first review round
@@ -20,7 +21,8 @@ import { resolveWorkspace, saveRegistry } from '../src/registry.js';
 import { runnerLauncher } from '../src/runner.js';
 import { writeTask } from '../src/task-file.js';
 import { prepareWorkflowSnapshot, workflowSnapshotDigest, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
-import { isGroup, type Node } from '../src/workflow-schema.js';
+import { saveWorkflowOverlay } from '../src/workflow-overlay.js';
+import { isGroup, type Node, type Step } from '../src/workflow-schema.js';
 import { call, codexScript, type Env, FAKE, fakeCodex, git, newEnv, newRepo, processEnv, reviewScript, script, serve, stop, task, waitFor } from './support/harness.js';
 
 const TIMEOUT = { timeout: 90_000 };
@@ -81,6 +83,7 @@ async function readSnapshot(world: World, ticket: string): Promise<{ bytes: Buff
 }
 
 const stepIds = (node: Node): string[] => (isGroup(node) ? node.children.flatMap(stepIds) : [node.id]);
+const stepsOf = (node: Node): Step[] => (isGroup(node) ? node.children.flatMap(stepsOf) : [node]);
 
 // Nothing of the ticket's job exists: no record, no branch, no worktree.
 async function nothingOf(world: World, ticket: string): Promise<void> {
@@ -204,6 +207,28 @@ test('with a test and an e2e command: the tests and e2e IDs and the fingerprints
     assert.deepEqual(payload.required_check_ids, ['e2e', 'evidence', 'tests']);
     assert.ok(stepIds(payload.workflow.flow).includes('e2e'));
     assert.deepEqual(payload.workflow.transitions!.map((transition) => transition.id), ['review_fix', 'simplify_failed', 'tests_fix', 'e2e_fix']);
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('an overlay saved by the dashboard\'s editor (saveWorkflowOverlay) is what the next manual and queued claims freeze: the Implementer\'s model, as the Save\'s projection shows it', TIMEOUT, async () => {
+  const w = await world('wf-editor-save');
+  try {
+    await putTask(w, 'W-8');
+    await putTask(w, 'W-9');
+    const service = { config: w.config, configRoot: w.env.config };
+    const first = await saveWorkflowOverlay('app', 'schema_version: 1\nextends: classic\nsteps:\n  implement: {model: claude-sonnet-4-5}\n', null, service);
+    const saved = await saveWorkflowOverlay('app', 'schema_version: 1\nextends: classic\nsteps:\n  implement: {model: claude-opus-4-1}\n', first.sha256, service);
+    const shown = saved.projection.nodes.find((node) => node.id === 'implement');
+    assert.deepEqual(shown?.type === 'step' && [shown.model, shown.model_from], ['claude-opus-4-1', 'step']);
+    await w.execution.start('app', 'W-8');
+    await w.execution.start('app', 'W-9', { queued: true });
+    for (const ticket of ['W-8', 'W-9']) {
+      const { payload } = await readSnapshot(w, ticket);
+      const implement = stepsOf(payload.workflow.flow).find((step) => step.id === 'implement')!;
+      assert.equal(implement.model, 'claude-opus-4-1', ticket);
+    }
   } finally {
     await shutdown(w);
   }

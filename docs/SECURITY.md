@@ -287,6 +287,18 @@ refused), and the factory's test command passed in a sandbox without network on 
     after you press Allow in it, only for addresses of that page's own origin, and only through
     `POST api/pins`; it tells the page nothing but each pin's number. The page never gets the token
     or the cookie and sends `sf serve` no request.
+  - The Workflow page's editor writes one settings file, a registered workspace's overlay
+    (`workflows/<workspace>.yaml` in the settings folder). Its routes
+    (`api/workspaces/<workspace>/workflow-overlay` and its `/validate` check) answer only on the
+    local listener, with the token or the dashboard's cookie, and Save and the check go through the
+    checks of the dashboard's other actions (the exact Origin, JSON, the body's bound, strict
+    fields). The remote listener refuses them with an empty 404 and keeps only the read-only
+    Workflow page. Save writes only under the file's lock, after it compares the SHA-256 of the
+    file's bytes with the version the page read (a file created, changed or removed since is
+    refused), and replaces the file whole (a temporary file of mode 0600, renamed over it) in a
+    `workflows` folder it creates with mode 0700. The folder and the file are reached without
+    following a link; a link, a file that is not regular or one with more than one link is refused.
+    No refusal, diagnostic or log line holds the file's text, a path or an exception's details.
   - A pin never holds the dashboard's token. A new pin, or a pin's note, with the token anywhere
     in its address, route, selector, text or note is refused (`400 pin_holds_token`) before
     anything is stored, whichever page it comes from; so neither `pins.json` nor `sf pins` shows

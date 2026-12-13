@@ -21,8 +21,8 @@ import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { parse as parseYaml } from 'yaml';
-import type { Config } from '../src/config.js';
-import { NOT_SHOWN, projectWorkflowView, workflowCheckSettings } from '../src/dashboard-workflow.js';
+import { type Config, settingSources } from '../src/config.js';
+import { NOT_SHOWN, projectWorkflowView, workflowCheckSettings, type WorkflowViewConfig } from '../src/dashboard-workflow.js';
 import type { Workspace, WorkspaceEntry } from '../src/registry.js';
 import { TASK_POINTS } from '../src/jobs.js';
 import { CHECK_NEED_MAX_SCOPE, CHECK_NEED_MAX_WORDS, type TaskReview } from '../src/task-file.js';
@@ -950,9 +950,18 @@ test('planning is left out of the job snapshot: the classic snapshot holds none,
   assert.notDeepEqual(snapshot(planned([stageLine('s_one')]).replace('session: fresh', 'session: fresh, model: opus')), without);
 });
 
+// The parts of sf serve's Config the Workflow page's projection reads, at loadConfig's defaults with
+// no source known.
+const VIEW_CONFIG: WorkflowViewConfig = {
+  model: undefined, maxTurns: 150, turnLimitContinues: 1, fixSession: 'resume', maxIterations: 3, reviewModel: undefined, reviewEffort: 'high', reviewMaxTurns: 60,
+  codexModel: undefined, codexEffort: undefined, gateTimeoutMs: 900_000, gateMaxTokens: 5_000_000, gateMaxRounds: 5, testTimeoutMs: 1_800_000, testLane: true,
+  e2eTimeoutMs: 1_800_000, handoff: 'checkout', taskCheckAuto: true, taskCheckMaxTurns: 30, taskCheckCodex: 'off', maxJobs: 3, queueMaxLoad: 4, queueMinMemoryGb: 6, queueMinDiskGb: 15,
+};
+const ENTRY = { read_checkout: '/repo' } as WorkspaceEntry;
+
 test('planning on the Workflow page: the stages copied in order, the user\'s marked, a loop\'s cap with the workspace\'s value or null; none without planning', async () => {
   const loaded = await loadWorkflow('demo', await settings());
-  const view = projectWorkflowView('demo', loaded, { read_checkout: '/repo', plan_revision: { rounds: 3 } } as WorkspaceEntry).planning!;
+  const view = projectWorkflowView('demo', loaded, { read_checkout: '/repo', plan_revision: { rounds: 3 } } as WorkspaceEntry, VIEW_CONFIG).planning!;
   assert.equal(view.note, 'before Start, nothing touches the code yet');
   assert.deepEqual(view.stages.map((stage) => stage.id), PLANNING_STAGES);
   assert.deepEqual(view.stages.filter((stage) => stage.user).map((stage) => stage.id), ['request', 'grill', 'approval']);
@@ -960,27 +969,72 @@ test('planning on the Workflow page: the stages copied in order, the user\'s mar
   assert.deepEqual(view.stages.find((stage) => stage.id === 'prototype')!, {
     id: 'prototype', label: 'Prototype', executors: [{ kind: 'agent', handler: 'claude' }], user: false, within: 'planner_session', optional: true,
     when: 'when needed, in a Claude planner session', does: 'Only when a decision needs to be seen: a throwaway page or state model.', facts: [], settings: [], records: [], loop: null, policy: null,
+    overlay_paths: [],
   });
   assert.deepEqual(view.stages.filter((stage) => stage.policy !== null).map((stage) => stage.id), ['task_check']);
-  // Without plan_revision in the registry, or without the entry (the editor's preview), the cap is null.
-  const rounds = (entry?: WorkspaceEntry): number | null | undefined => projectWorkflowView('demo', loaded, entry).planning!.stages.find((stage) => stage.id === 'plan_revision')!.loop?.rounds;
-  assert.deepEqual([rounds({ read_checkout: '/repo' } as WorkspaceEntry), rounds()], [null, null]);
+  // SF-416: the plan check's policy fields are what an overlay may set on the planning; nothing else.
+  assert.deepEqual(view.stages.filter((stage) => stage.overlay_paths.length > 0).map((stage) => [stage.id, stage.overlay_paths]), [['task_check', [
+    'planning.task_check.enabled', 'planning.task_check.executor', 'planning.task_check.claude.model', 'planning.task_check.claude.effort', 'planning.task_check.codex.model', 'planning.task_check.codex.effort',
+  ]]]);
+  // Without plan_revision in the registry the cap is null.
+  const rounds = (entry: WorkspaceEntry): number | null | undefined => projectWorkflowView('demo', loaded, entry, VIEW_CONFIG).planning!.stages.find((stage) => stage.id === 'plan_revision')!.loop?.rounds;
+  assert.equal(rounds(ENTRY), null);
   // The job's nodes are the same with or without planning in the template.
   const bare = buildWorkflow('mini', mini([A]));
   const withPlanning = buildWorkflow('mini', planned([stageLine('s_one')]));
-  assert.equal(projectWorkflowView('demo', bare).planning, null);
-  const { planning: _planning, ...job } = projectWorkflowView('demo', withPlanning);
-  const { planning: _none, ...bareJob } = projectWorkflowView('demo', bare);
+  assert.equal(projectWorkflowView('demo', bare, ENTRY, VIEW_CONFIG).planning, null);
+  const { planning: _planning, settings: _settings, ...job } = projectWorkflowView('demo', withPlanning, ENTRY, VIEW_CONFIG);
+  const { planning: _none, settings: _noSettings, ...bareJob } = projectWorkflowView('demo', bare, ENTRY, VIEW_CONFIG);
   assert.deepEqual(job, bareJob);
 });
 
-test('the plan check\'s policy on the Workflow page (SF-412): each value the overlay states from overlay, each omission inherited from its setting when set, else the default naming it; unknown without settings', async () => {
+test('the Workflow page\'s steps (SF-416): what an overlay may set by the executor\'s kind and the step\'s optionality, the origin and the template\'s condition, the effective handlers and the action\'s settings', async () => {
+  const overlay = [
+    'schema_version: 1', 'extends: classic', 'steps:', '  implement:', '    model: claude-opus-5-5', '  simplify:', '    enabled: false', '  clean:', '    when: {fact: review_enabled, equals: true}',
+    'insert_after:', '  - after: clean', '    step: {id: lint_check, executor: command, action: tests, command: tests, lock: null, ports: []}', '',
+  ].join('\n');
+  const view = projectWorkflowView('demo', await loadWorkflow('demo', await settings(overlay)), ENTRY, VIEW_CONFIG);
+  const step = (id: string) => view.nodes.find((node): node is Extract<typeof node, { type: 'step' }> => node.type === 'step' && node.id === id)!;
+  const paths = (id: string): string[] => step(id).overlay_paths;
+  // An agent step: the agent's fields, enabled only when it is optional.
+  const agent = ['executor', 'action', 'model', 'effort', 'timeout_ms', 'principles', 'budget', 'when', 'session', 'escalate'];
+  assert.deepEqual(paths('implement'), agent.map((field) => `steps.implement.${field}`));
+  assert.deepEqual(paths('simplify'), [...agent, 'enabled'].map((field) => `steps.simplify.${field}`));
+  // A command step: the agent's list with model and effort null only, session fresh only and escalate false only, then command, lock and ports.
+  const limited = (id: string, fields: string[]): string[] => fields.map((field) => `steps.${id}.${field}${{ model: ' (null only)', effort: ' (null only)', session: ' (fresh only)', escalate: ' (false only)' }[field] ?? ''}`);
+  assert.deepEqual(paths('tests'), limited('tests', [...agent, 'command', 'lock', 'ports']));
+  // A builtin and a human step: the agent's list, limited alike; an optional builtin step adds enabled.
+  assert.deepEqual(paths('clean'), limited('clean', agent));
+  assert.deepEqual(paths('review_stop'), limited('review_stop', agent));
+  assert.deepEqual(paths('handover'), limited('handover', [...agent, 'enabled']));
+  // An inserted step: its insert_after entry's step; the template's are template steps.
+  assert.deepEqual([step('lint_check').origin, paths('lint_check'), step('clean').origin], ['inserted', ['insert_after[].step'], 'template']);
+  // The template's condition beside the effective one: clean's changed, fix's kept, an inserted one's none.
+  assert.deepEqual([step('clean').when, step('clean').template_when], ['review_enabled = true', null]);
+  assert.deepEqual([step('fix').when, step('fix').template_when], ['fix_due = true', 'fix_due = true']);
+  assert.equal(step('lint_check').template_when, null);
+  // The effective bindings: Implement's and Fix's handlers, a command's, the literal model the overlay set and simplify off.
+  assert.deepEqual([step('implement').executor_handler, step('implement').action_handler, step('fix').action_handler, step('tests').executor_handler], ['claude', 'implement', 'fix', 'command']);
+  assert.deepEqual([step('implement').model, step('simplify').enabled], ['claude-opus-5-5', false]);
+  assert.deepEqual(step('implement').action_settings, [{ field: 'model', setting: 'SF_MODEL' }, { field: 'max_turns', setting: 'SF_MAX_TURNS' }, { field: 'turn_limit_continues', setting: 'SF_TURN_LIMIT_CONTINUES' }]);
+  // Each cap resolved: review_fix's SF_MAX_ITERATIONS from the Config, the numbers as they are.
+  assert.deepEqual(view.transitions.map((edge) => [edge.id, edge.resolved_cap]), [['review_fix', 3], ['simplify_failed', null], ['tests_fix', 2], ['e2e_fix', 2]]);
+  assert.equal(projectWorkflowView('demo', await loadWorkflow('demo', await settings(overlay)), ENTRY, { ...VIEW_CONFIG, maxIterations: 8 }).transitions[0]!.resolved_cap, 8);
+  // A workflow loaded without its template layer: every step counts as the template's.
+  const flat = projectWorkflowView('demo', { workflow: (await loadWorkflow('demo', await settings())).workflow, template: 'classic.yaml', layers: () => [] }, ENTRY, VIEW_CONFIG);
+  assert.ok(flat.nodes.every((node) => node.type === 'group' || node.origin === 'template'));
+});
+
+test('the plan check\'s policy on the Workflow page (SF-412): each value the overlay states from overlay, each omission inherited from its setting when the environment sets it, else the default naming it', async () => {
   const value = (v: string | null, from: 'overlay' | 'setting' | 'default', setting: string | null = null) => ({ value: v, from, setting });
-  const config = { taskCheckAuto: true, taskCheckCodex: 'off', reviewModel: 'claude-opus-4-1', reviewEffort: 'high', codexModel: undefined, codexEffort: 'medium' } as unknown as Config;
   // SF_REVIEW_MODEL and SF_CODEX_EFFORT set; the rest left to their defaults.
-  const settingsOf = workflowCheckSettings(config, { SF_REVIEW_MODEL: 'claude-opus-4-1', SF_CODEX_EFFORT: 'medium' });
+  const config: WorkflowViewConfig = {
+    ...VIEW_CONFIG, reviewModel: 'claude-opus-4-1', codexEffort: 'medium',
+    sources: { ...settingSources({}), SF_REVIEW_MODEL: 'environment', SF_CODEX_EFFORT: 'environment' },
+  };
+  assert.deepEqual(workflowCheckSettings(config).reviewEffort, { value: 'high', set: false });
   const inherited = (await loadWorkflow('demo', await settings())).workflow;
-  const policyOf = (loaded: Template, given: typeof settingsOf | undefined = settingsOf) => projectWorkflowView('demo', { workflow: loaded, template: 'classic.yaml', layers: () => [] }, undefined, given).planning!.stages.find((stage) => stage.id === 'task_check')!.policy;
+  const policyOf = (loaded: Template, given: WorkflowViewConfig = config) => projectWorkflowView('demo', { workflow: loaded, template: 'classic.yaml', layers: () => [] }, ENTRY, given).planning!.stages.find((stage) => stage.id === 'task_check')!.policy;
   assert.deepEqual(policyOf(inherited), {
     enabled: value('on', 'default'), automatic: value('on', 'default', 'SF_TASK_CHECK_AUTO'), executor: value('default', 'default'), codex_beside: value('off', 'default', 'SF_TASK_CHECK_CODEX'),
     claude: { model: value('claude-opus-4-1', 'setting', 'SF_REVIEW_MODEL'), effort: value('high', 'default', 'SF_REVIEW_EFFORT') },
@@ -993,14 +1047,14 @@ test('the plan check\'s policy on the Workflow page (SF-412): each value the ove
     claude: { model: value('claude-opus-4-1', 'setting', 'SF_REVIEW_MODEL'), effort: value('low', 'overlay') },
     codex: { model: value(NOT_SHOWN, 'overlay'), effort: value('xhigh', 'overlay') },
   });
-  // Without settings (no Config given): the inherited values are not known; the overlay's still show.
-  const unknown = projectWorkflowView('demo', { workflow: stated, template: 'classic.yaml', layers: () => [] }).planning!.stages.find((stage) => stage.id === 'task_check')!.policy!;
-  assert.deepEqual([unknown.automatic, unknown.claude.model, unknown.codex.effort], [value(null, 'setting', 'SF_TASK_CHECK_AUTO'), value(null, 'setting', 'SF_REVIEW_MODEL'), value('xhigh', 'overlay')]);
-  // The Definition pane: the declared policy under planning.task_check, the model filtered; none without one.
-  const yaml = projectWorkflowView('demo', { workflow: stated, template: 'classic.yaml', layers: () => [] }).yaml;
+  // A Config without sources (one made by hand): every inherited value counts as a default; the overlay's still show.
+  const bare = projectWorkflowView('demo', { workflow: stated, template: 'classic.yaml', layers: () => [] }, ENTRY, VIEW_CONFIG).planning!.stages.find((stage) => stage.id === 'task_check')!.policy!;
+  assert.deepEqual([bare.automatic, bare.claude.model, bare.codex.effort], [value('on', 'default', 'SF_TASK_CHECK_AUTO'), value(null, 'default', 'SF_REVIEW_MODEL'), value('xhigh', 'overlay')]);
+  // The YAML pane: the declared policy under planning.task_check, the model filtered; none without one.
+  const yaml = projectWorkflowView('demo', { workflow: stated, template: 'classic.yaml', layers: () => [] }, ENTRY, config).yaml;
   assert.match(yaml, /\nplanning:\n {2}task_check:\n {4}enabled: false\n {4}executor: codex\n {4}claude:\n {6}effort: low\n {4}codex:\n {6}model: "<may be a path: not shown>"\n {6}effort: xhigh\n/);
   assert.ok(!yaml.includes('org/team'));
-  assert.ok(!projectWorkflowView('demo', { workflow: inherited, template: 'classic.yaml', layers: () => [] }).yaml.includes('planning'));
+  assert.ok(!projectWorkflowView('demo', { workflow: inherited, template: 'classic.yaml', layers: () => [] }, ENTRY, config).yaml.includes('planning'));
 });
 
 test('sf workflow validate: each diagnostic on stderr with its file, line, column and field, exit 1', async () => {

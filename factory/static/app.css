@@ -925,42 +925,55 @@ pre.raw.doc .heading { font-weight: 700; }
 .gl-ticket dl { margin: 0; display: grid; grid-template-columns: minmax(120px, 40%) minmax(0, 1fr); gap: 4px 12px; font-size: 13px; }
 .gl-ticket dt { color: var(--muted); }
 .gl-ticket dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
-/* Workflow: the graph scrolls in its own box; the inspector and the Definition pane sit beside it
-   from 980 px, below it on a narrow screen (graph, inspector, definition, then the step buttons). */
-.wf-main { display: grid; grid-template-columns: minmax(0, 1fr) minmax(280px, 380px); grid-template-areas: "graph side" "graph def" "outline def"; gap: 12px; align-items: start; min-width: 0; }
-@media (max-width: 980px) { .wf-main { grid-template-columns: minmax(0, 1fr); grid-template-areas: "graph" "side" "def" "outline"; } }
-.wf-graph { grid-area: graph; overflow: auto; max-height: 70vh; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 6px; min-width: 0; }
-.wf-inspector { grid-area: side; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; min-width: 0; }
+/* Workflow: "Who does what", then the rail with the YAML pane under it and the sticky details panel
+   beside it from 980 px; on a narrow screen the panel follows the rail. */
+.wf-who { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
+.wf-wholabel { color: var(--muted); font-size: 13px; margin-right: 2px; }
+.wf-main { display: grid; grid-template-columns: minmax(0, 1fr) minmax(260px, 340px); gap: 16px; align-items: start; min-width: 0; }
+@media (max-width: 980px) { .wf-main { grid-template-columns: minmax(0, 1fr); } }
+.wf-left { display: grid; gap: 12px; min-width: 0; }
+.wf-inspector { position: sticky; top: 12px; max-height: calc(100vh - 24px); overflow: auto; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px 16px; min-width: 0; font-size: 13.5px; }
+@media (max-width: 980px) { .wf-inspector { position: static; max-height: none; } }
+.wf-inspector h3 { margin: 0; font-size: 15px; overflow-wrap: anywhere; }
+.wf-inspector p { margin: 6px 0 0; }
 .wf-ihead { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
-.wf-ihead h3 { margin: 0; font: 600 14px var(--mono); overflow-wrap: anywhere; }
-.wf-dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; margin: 8px 0 0; font-size: 13px; }
-.wf-dl dt { color: var(--muted); }
+.wf-part h4 { margin: 14px 0 4px; font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+.wf-when, .wf-origin { color: var(--muted); }
+.wf-acts, .wf-routes, .wf-paths { margin: 8px 0 0; padding: 0; list-style: none; display: grid; gap: 6px; }
+.wf-paths code { overflow-wrap: anywhere; }
+.wf-act { border: 0; background: none; padding: 0; color: var(--accent); font: inherit; cursor: pointer; text-align: left; }
+.wf-act:hover { text-decoration: underline; }
+.wf-dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; margin: 4px 0 0; font-size: 13px; }
+.wf-dl dt { color: var(--muted); max-width: 14em; overflow-wrap: anywhere; }
 .wf-dl dd { margin: 0; overflow-wrap: anywhere; }
-.wf-def { grid-area: def; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; min-width: 0; }
+.wf-inspector .wf-dl { grid-template-columns: minmax(0, 1fr); gap: 0; }
+.wf-inspector .wf-dl dt { max-width: none; font-size: 12px; }
+.wf-inspector .wf-dl dd { margin-bottom: 8px; }
+.wf-def { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; min-width: 0; }
 .wf-def h3 { margin: 0; font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
 .wf-yaml { list-style: none; margin: 6px 0 0; padding: 0; max-height: 60vh; overflow: auto; font: 12px/1.5 var(--mono); }
 .wf-yaml li { display: flex; gap: 10px; white-space: pre; }
 .wf-yaml li.hl { background: var(--selected); }
 .wf-yaml .ln { flex: none; width: 3.5em; text-align: right; color: var(--muted); user-select: none; }
-.wf-outline { grid-area: outline; font-size: 13px; min-width: 0; }
-.wf-outline ol, .wf-outline ul { list-style: none; margin: 0; padding-left: 14px; display: grid; gap: 3px; }
-.wf-outline > ol { padding-left: 0; }
-.wf-glabel { color: var(--muted); font-size: 12px; }
-.wf-stepbtn { font: 12.5px var(--mono); background: var(--panel); color: var(--fg); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 2px 8px; cursor: pointer; }
-.wf-stepbtn[aria-pressed="true"] { background: var(--selected); border-color: var(--accent); }
-/* The Workflow page's Planning band (workflow-planning.js): one rail with a dot per stage, the
-   actors' tags in their tokens, a loop's dashed bracket in the left gutter, and the Start gate. */
+.wf-yk { color: var(--accent); }
+/* The rail (workflow-planning.js): a dot per row on one vertical line, the actors' tags in their
+   tokens, each route a dashed bracket in the left gutter on its own lane (--lanes, --lane), with an
+   arrowhead into the row it enters; the Start rule across the whole card. */
 .wp-a-you { --wp-c: var(--a-you); } .wp-a-chatgpt { --wp-c: var(--ws-teal); } .wp-a-claude { --wp-c: var(--a-claude); }
 .wp-a-codex { --wp-c: var(--a-codex); } .wp-a-impl { --wp-c: var(--a-impl); } .wp-a-factory, .wp-a-other { --wp-c: var(--a-factory); }
-.wp-band { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 18px 4px; min-width: 0; }
-.wp-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; padding-left: 64px; }
+.wp-chip { border: 1px solid var(--border); background: var(--panel); color: var(--fg); border-radius: 999px; padding: 2px 10px 2px 8px; font: 500 12.5px var(--sans); cursor: pointer; }
+.wp-chip::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%; background: var(--wp-c); }
+.wp-chip[aria-pressed="true"] { border-color: var(--wp-c); background: color-mix(in srgb, var(--wp-c) 14%, var(--panel)); }
+.wp-toggle { margin-left: auto; color: var(--muted); font-size: 12.5px; cursor: pointer; }
+.wp-railcard { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 18px 4px; min-width: 0; overflow: hidden; }
+.wp-band { --wp-x: calc(22px + var(--lanes, 0) * 12px); min-width: 0; }
+.wp-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; padding-left: calc(var(--wp-x) + 22px); }
 .wp-head h3 { margin: 0; font-size: 15px; }
 .wp-note { color: var(--muted); font-size: 13px; }
-.wp-toggle { margin-left: auto; color: var(--muted); font-size: 12.5px; cursor: pointer; }
 .wp-rail { list-style: none; margin: 16px 0 0; padding: 0; position: relative; }
-.wp-rail::before { content: ""; position: absolute; left: 42px; top: 10px; bottom: 28px; width: 2px; background: var(--border); }
-.wp-stage { position: relative; padding: 0 0 22px 64px; min-width: 0; }
-.wp-dot { position: absolute; left: 37px; top: 5px; width: 12px; height: 12px; border-radius: 50%; z-index: 1; }
+.wp-rail::before { content: ""; position: absolute; left: calc(var(--wp-x) - 1px); top: 10px; bottom: 28px; width: 2px; background: var(--border); }
+.wp-stage { position: relative; padding: 0 0 22px calc(var(--wp-x) + 22px); min-width: 0; }
+.wp-dot { position: absolute; left: calc(var(--wp-x) - 6px); top: 5px; width: 12px; height: 12px; box-sizing: border-box; border-radius: 50%; z-index: 1; }
 .wp-fill { background: var(--wp-c); }
 .wp-ring { border: 3px solid var(--wp-c); background: var(--panel); }
 .wp-optional { border: 2px dashed var(--wp-c); background: var(--panel); }
@@ -968,31 +981,50 @@ pre.raw.doc .heading { font-weight: 700; }
 .wp-subdot.wp-ring { border-width: 2px; }
 .wp-subdot.wp-optional { border-width: 1.5px; }
 .wp-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
-.wp-name { border: 0; background: none; padding: 0; color: var(--fg); font: 600 15px var(--sans); cursor: pointer; }
-.wp-name:hover, .wp-name[aria-expanded="true"] { text-decoration: underline; }
+.wp-name, .wp-cardname { border: 0; background: none; padding: 0; color: var(--fg); font: 600 15px var(--sans); cursor: pointer; text-align: left; }
+.wp-cardname { font-size: 13.5px; }
+.wp-name:hover, .wp-cardname:hover { text-decoration: underline; }
+.wp-name[aria-pressed="true"], .wp-cardname[aria-pressed="true"] { color: var(--accent); text-decoration: underline; }
+.wp-name.wp-group { cursor: default; text-decoration: none; }
 .wp-sub .wp-name { font-size: 14px; }
 .wp-id { color: var(--muted); font: 11.5px var(--mono); }
-.wp-tag { color: var(--wp-c); background: color-mix(in srgb, var(--wp-c) 14%, var(--panel)); border-radius: 999px; padding: 0 8px; font: 600 11.5px/18px var(--sans); }
+.wp-tag { color: var(--wp-c); background: color-mix(in srgb, var(--wp-c) 14%, var(--panel)); border-radius: 999px; padding: 0 8px; font: 600 11.5px/18px var(--sans); white-space: nowrap; }
+.wp-offtag { color: var(--muted); border: 1px dashed var(--border-strong); border-radius: 999px; padding: 0 7px; font: 600 11px/16px var(--sans); }
+.wp-off > .wp-title .wp-name, .wp-off > .wp-does, .wp-card.wp-off { opacity: .65; }
 .wp-when { color: var(--muted); font-size: 12.5px; }
 .wp-does { margin: 2px 0 0; max-width: 72ch; }
 .wp-facts { display: flex; flex-wrap: wrap; gap: 2px 16px; margin-top: 4px; color: var(--muted); font-size: 12.5px; }
 .wp-facts b { color: var(--fg); }
-.wp-looplabel { margin-top: 4px; color: var(--wp-c); font-size: 12.5px; font-weight: 600; }
-.wp-detail { margin-top: 6px; max-width: 72ch; background: var(--panel-2); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 6px 10px; }
-.wp-detail p { margin: 0; }
-.wp-detail dl + p { margin-top: 8px; }
-.wp-detail .wf-dl dt { font-family: var(--mono); }
+.wp-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; margin-top: 8px; max-width: 760px; }
+.wp-card { background: var(--panel); border: 1px solid var(--border); border-left: 3px solid var(--wp-c); border-radius: var(--radius-sm); padding: 6px 10px; min-width: 0; }
+.wp-cardhead { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
+.wp-carddoes { margin: 2px 0 0; color: var(--muted); font-size: 12.5px; }
+.wp-cardhead .wp-when { font-size: 12px; }
+/* A branch of a parallel group: its parts inside it, numbered when they run one after the other. */
+.wp-branch { border-left-style: double; }
+.wp-branchparts { margin: 6px 0 0; padding-left: 20px; display: grid; gap: 6px; }
+.wp-branchpart { min-width: 0; }
+.wp-branchpart.wp-off { opacity: .65; }
+.wp-branchpart::marker { color: var(--muted); font-size: 12px; }
+.wp-looplabel { margin-top: 6px; color: var(--wp-c); font-size: 12.5px; font-weight: 600; }
+.wp-dim { opacity: .35; }
+/* Inside a dimmed row its dimmed cards stay at the row's level, not dimmer still. */
+.wp-dim .wp-dim { opacity: 1; }
 .wp-subs { list-style: none; margin: 10px 0 0; padding: 0; display: grid; gap: 10px; }
 .wp-sub { position: relative; padding-left: 22px; }
-.wp-loop { position: absolute; left: 18px; width: 19px; border: 0 dashed var(--wp-c); }
-.wp-loop-head { top: 10px; bottom: 0; border-top-width: 1.5px; border-left-width: 1.5px; }
-.wp-loop-head::after { content: ""; position: absolute; right: -2px; top: -5.5px; border: 4.5px solid transparent; border-left: 7px solid var(--wp-c); border-right-width: 0; }
-.wp-loop-through { top: 0; bottom: 0; border-left-width: 1.5px; }
-.wp-loop-tail { top: 0; height: 11px; border-left-width: 1.5px; border-bottom-width: 1.5px; }
-.wp-gate { position: relative; display: flex; align-items: center; gap: 10px; padding-left: 64px; }
+.wp-br { position: absolute; left: calc(var(--wp-x) - 18px - var(--lane, 0) * 12px); width: calc(12px + var(--lane, 0) * 12px); border: 0 dashed var(--wp-c); box-sizing: border-box; }
+.wp-br-out.wp-down, .wp-br-in.wp-down { top: 11px; bottom: 0; border-top-width: 1.5px; border-left-width: 1.5px; }
+.wp-br-out.wp-up, .wp-br-in.wp-up { top: 0; height: 11px; border-bottom-width: 1.5px; border-left-width: 1.5px; }
+.wp-br-through { top: 0; bottom: 0; border-left-width: 1.5px; }
+.wp-br-in::after, .wp-br-self::after { content: ""; position: absolute; right: -2px; border: 4.5px solid transparent; border-left: 7px solid var(--wp-c); border-right-width: 0; }
+.wp-br-in.wp-down::after { top: -5.5px; }
+.wp-br-in.wp-up::after { bottom: -5.5px; }
+.wp-br-self { left: calc(var(--wp-x) - 18px - var(--lane, 0) * 12px); width: calc(12px + var(--lane, 0) * 12px); top: calc(1px - var(--lane, 0) * 2px); height: calc(12px + var(--lane, 0) * 4px); border-width: 1.5px 0 1.5px 1.5px; border-radius: 7px 0 0 7px; }
+.wp-br-self::after { bottom: -5.5px; }
+.wp-gate { position: relative; display: flex; align-items: center; gap: 10px; margin: 2px -18px 18px; padding-left: 40px; }
 .wp-gate::before { content: ""; position: absolute; left: 0; right: 0; top: 50%; border-top: 2px solid var(--fg); }
 .wp-pill { position: relative; background: var(--bar); color: var(--bar-fg); border-radius: 999px; padding: 2px 12px; font: 600 12.5px var(--sans); }
-.wp-gatenote { position: relative; background: var(--bg); color: var(--muted); font-size: 12.5px; padding: 0 8px; }
+.wp-gatenote { position: relative; background: var(--panel); color: var(--muted); font-size: 12.5px; padding: 0 8px; }
 /* The overlay's editor (workflow-editor.js): the source and its diff side by side, the status with
    Save, Reload and Cancel, then the draft's panes as the page draws them. */
 .we { display: grid; gap: 12px; min-width: 0; }
@@ -1007,32 +1039,6 @@ pre.raw.doc .heading { font-weight: 700; }
 .we-status.we-ok { color: var(--add); }
 .we-status.we-warn { color: var(--warn); }
 .we-actions { display: flex; gap: 8px; }
-.wg-svg { display: block; font: 12px var(--sans); }
-.wg-group rect { fill: none; stroke: var(--border-strong); stroke-dasharray: 4 3; }
-.wg-glabel, .wg-join, .wg-enote, .wg-mark { fill: var(--muted); font-size: 11px; }
-/* The texts whose room the graph reserves by their length (workflow-graph.js WG.charW): monospace. */
-.wg-sub, .wg-mark, .wg-enote, .wg-glabel { font-family: var(--mono); }
-.wg-bar { stroke: var(--fg); stroke-width: 3; }
-.wg-order { stroke: var(--border-strong); stroke-width: 1.5; }
-.wg-order.wg-head { fill: var(--border-strong); stroke: none; }
-.wg-step { cursor: pointer; }
-.wg-step rect { fill: var(--panel-2); stroke: var(--border-strong); stroke-width: 1.5; }
-.wg-kind-agent rect { stroke: var(--a-impl); }
-.wg-kind-command rect { stroke: var(--ws-teal); }
-.wg-kind-human rect { stroke: var(--a-you); }
-.wg-step.wg-disabled rect { stroke-dasharray: 3 3; fill: var(--bg); }
-.wg-step.wg-disabled text { fill: var(--muted); }
-.wg-step.wg-sel rect { fill: var(--selected); stroke: var(--accent); stroke-width: 2.5; }
-.wg-id { font: 600 12px var(--mono); fill: var(--fg); }
-.wg-sub { fill: var(--muted); font-size: 11px; }
-.wg-edge .wg-line { fill: none; stroke: var(--a-codex); stroke-width: 1.5; }
-.wg-edge .wg-head { fill: var(--a-codex); }
-.wg-backward .wg-line { stroke: var(--s-human); stroke-dasharray: 6 4; }
-.wg-backward .wg-head { fill: var(--s-human); }
-.wg-self .wg-line { stroke: var(--s-review); stroke-dasharray: 2 3; }
-.wg-self .wg-head { fill: var(--s-review); }
-.wg-leader { stroke: var(--border); stroke-dasharray: 1 3; }
-.wg-elabel { fill: var(--fg); font: 600 11px var(--mono); }
 .st-body { max-width: 1440px; margin: 0 auto; display: grid; gap: 18px; min-width: 0; }
 .st-sec { display: grid; gap: 10px; min-width: 0; }
 .st-sec > h3 { margin: 0; font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }

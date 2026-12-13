@@ -16,7 +16,8 @@
 // validateWorkflowLayers: every layer settled under the service's Config, an empty Task without a
 // review key, the quality floor at each layer, the registry's commands for the floor's facts) and
 // answer the declared effective workflow's projection (src/dashboard-workflow.ts
-// projectWorkflowView), the one the Workflow page reads. Preview reads no file of the workspace's.
+// projectWorkflowView, with the workspace's registry entry and the service's Config), the one the
+// Workflow page reads. Preview reads no file of the workspace's.
 // A refused draft is overlay_invalid with the first diagnostic's message only (Preview adds its
 // one-based line and column when they point into the overlay itself); never a supplied value.
 //
@@ -31,7 +32,7 @@ import { type FileHandle, mkdir, open } from 'node:fs/promises';
 import { join } from 'node:path';
 import { writeFileAtomic } from './atomic.js';
 import type { Config } from './config.js';
-import { projectWorkflowView, workflowCheckSettings, type WorkflowViewProjection } from './dashboard-workflow.js';
+import { projectWorkflowView, type WorkflowViewProjection } from './dashboard-workflow.js';
 import { FactoryError } from './errors.js';
 import { withLock } from './pid-lock.js';
 import { loadRegistry, resolveWorkspace, WORKSPACE_NAME_PATTERN, type Workspace } from './registry.js';
@@ -189,10 +190,13 @@ export async function readWorkflowOverlay(workspace: string, configRoot: string)
 async function checkDraft(workspace: string, content: string, { config, configRoot }: OverlayService): Promise<WorkflowViewProjection> {
   const resolved = await floorWorkspace(workspace, configRoot);
   const { loaded } = await validateWorkflowLayers(resolved, config, '', undefined, { configRoot, overlay: { text: content } });
-  // The same registry entry and Config as the page's read (readWorkflowView): the revision's limits and
-  // the plan check's inherited values project alike.
-  const entry = (await loadRegistry(configRoot)).workspaces[workspace];
-  return projectWorkflowView(workspace, loaded, entry, workflowCheckSettings(config));
+  // The same registry entry and Config as the page's read (readWorkflowView): the revision's limits,
+  // the settings' values and sources and the plan check's inherited values project alike.
+  const registry = await loadRegistry(configRoot);
+  if (!Object.hasOwn(registry.workspaces, workspace)) {
+    throw refusal('workspace_invalid');
+  }
+  return projectWorkflowView(workspace, loaded, registry.workspaces[workspace]!, config);
 }
 
 // The draft checked without reading or writing the workspace's overlay: its projection, or the

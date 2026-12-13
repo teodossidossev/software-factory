@@ -251,22 +251,20 @@ async function iterationText(key: string, number: number, view: 'report' | 'patc
   return text;
 }
 
-// localStorage as the prototype's store: a browser that refuses it keeps the default.
+// localStorage as the prototype's store: a browser that refuses it keeps the default, and keeps
+// nothing set or removes nothing.
 const store = {
-  get(name: string): string | null {
-    try {
-      return localStorage.getItem(name);
-    } catch { // storage refused (private mode, blocked): nothing stored
-      return null;
-    }
-  },
-  set(name: string, value: string): void {
-    try {
-      localStorage.setItem(name, value);
-    } catch { // storage refused (private mode, full or blocked): the value is not kept
-    }
-  },
+  get: (name: string): string | null => storageCall(() => localStorage.getItem(name), null),
+  set: (name: string, value: string): void => storageCall(() => localStorage.setItem(name, value), undefined),
+  remove: (name: string): void => storageCall(() => localStorage.removeItem(name), undefined),
 };
+function storageCall<T>(run: () => T, refused: T): T {
+  try {
+    return run();
+  } catch { // storage refused (private mode, full or blocked)
+    return refused;
+  }
+}
 const DIFF_MODE_KEY = 'sf-diff-mode';
 // A phone (below 768 px), and a phone or a device without hover (app.css has the same
 // two queries). Without matchMedia (the test stand-in) neither applies.

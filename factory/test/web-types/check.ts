@@ -307,6 +307,7 @@ export interface Checks {
   WorkflowViewGroup: Copy<WorkflowViewGroup, Extract<ServerWorkflowOk['nodes'][number], { type: 'group' }>>;
   WorkflowViewNode: Copy<WorkflowViewNode, ServerWorkflowOk['nodes'][number]>;
   WorkflowViewTransition: Copy<WorkflowViewTransition, ServerWorkflowOk['transitions'][number]>;
+  WorkflowViewSetting: Copy<WorkflowViewSetting, ServerWorkflowOk['settings'][number]>;
   WorkflowViewLimits: Copy<WorkflowViewLimits, ServerWorkflowOk['limits']>;
   WorkflowViewPlanning: Copy<WorkflowViewPlanning, NonNullable<ServerWorkflowOk['planning']>>;
   WorkflowViewPlanningStage: Copy<WorkflowViewPlanningStage, NonNullable<ServerWorkflowOk['planning']>['stages'][number]>;

@@ -1258,14 +1258,23 @@ interface BudgetCalibration {
 // parts. Where a step's model or effort comes from: src/dashboard-workflow.ts WorkflowViewSource.
 type WorkflowViewSource = 'step' | 'setting' | 'default' | 'undeclared';
 
-// A step: src/dashboard-workflow.ts WorkflowViewStep (when: the condition in words).
+// A step: src/dashboard-workflow.ts WorkflowViewStep (when and template_when: the effective and the
+// template's condition in words; origin: the template's step or one an overlay inserted;
+// overlay_paths: what a workspace overlay may set on it; action_settings: each field of the action
+// with the setting it reads, its value in the selection's settings).
 interface WorkflowViewStep {
   type: 'step';
   id: string;
   parent: string;
+  origin: 'template' | 'inserted';
+  overlay_paths: string[];
+  template_when: string | null;
   executor: string;
   executor_kind: 'agent' | 'command' | 'builtin' | 'human' | null;
+  executor_handler: string | null;
   action: string;
+  action_handler: string | null;
+  action_settings: Array<{ field: string; setting: string }>;
   model: string | null;
   model_from: WorkflowViewSource;
   effort: string | null;
@@ -1297,7 +1306,8 @@ interface WorkflowViewGroup {
 
 type WorkflowViewNode = WorkflowViewGroup | WorkflowViewStep;
 
-// An explicit transition: src/dashboard-workflow.ts WorkflowViewTransition.
+// An explicit transition: src/dashboard-workflow.ts WorkflowViewTransition (resolved_cap: the
+// cap's number, a setting's resolved; null without a cap).
 interface WorkflowViewTransition {
   id: string;
   from: string;
@@ -1305,7 +1315,16 @@ interface WorkflowViewTransition {
   to: string;
   when: string | null;
   cap: number | { setting: 'SF_MAX_ITERATIONS' | 'SF_GATE_MAX_ROUNDS' } | null;
+  resolved_cap: number | null;
   direction: 'forward' | 'backward' | 'self';
+}
+
+// A setting the workflow references: src/dashboard-workflow.ts WorkflowViewSetting (value null:
+// unset, its reader decides; source null: not known).
+interface WorkflowViewSetting {
+  name: string;
+  value: string | number | boolean | null;
+  source: 'environment' | 'default' | 'workspaces.json' | null;
 }
 
 // The job's limits: src/dashboard-workflow.ts WorkflowViewLimits.
@@ -1347,6 +1366,8 @@ interface WorkflowViewPlanningStage {
   loop: { to: string; cap: string; rounds: number | null } | null;
   // The plan check's policy for the workspace: the task_check stage's, null on every other stage.
   policy: WorkflowViewCheckPolicy | null;
+  // What a workspace overlay may set on the stage (the plan check's policy paths; none elsewhere).
+  overlay_paths: string[];
 }
 
 // One value of the plan check's policy: src/dashboard-workflow.ts WorkflowViewPolicyValue (from:
@@ -1375,12 +1396,14 @@ interface WorkflowViewPlanning {
 }
 
 // The selected workspace's workflow: src/dashboard-workflow.ts WorkflowViewSelection (nodes: the
-// flow in depth-first child order, the flow's own group first; planning: null without one).
+// flow in depth-first child order, the flow's own group first; planning: null without one;
+// settings: the settings referenced, with their values and sources).
 type WorkflowViewSelection =
   | {
     workspace: string; state: 'ok'; template_id: string; schema_version: 1; overlay: boolean;
     planning: WorkflowViewPlanning | null;
     nodes: WorkflowViewNode[]; transitions: WorkflowViewTransition[]; limits: WorkflowViewLimits;
+    settings: WorkflowViewSetting[];
     yaml: string; lines: Record<string, { start: number; end: number }>;
   }
   | { workspace: string; state: 'invalid'; diagnostic: WorkflowViewDiagnostic };

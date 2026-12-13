@@ -21,7 +21,7 @@ import { FactoryError } from '../src/errors.js';
 import { explanationPath } from '../src/explain.js';
 import { answerQuestion, askQuestion, readCoordinator, setLink, setStatus } from '../src/coordinator.js';
 import { coordinatorView } from '../src/dashboard-reads.js';
-import { NOT_SHOWN } from '../src/dashboard-workflow.js';
+import { NOT_SHOWN, readWorkflowView } from '../src/dashboard-workflow.js';
 import { markerPath } from '../src/update.js';
 import { ACCEPTANCE_FILE, READY_FILE } from '../src/ready-to-test.js';
 import { type EventRecord, type Job, JobStore } from '../src/jobs.js';
@@ -32,7 +32,7 @@ import { putVision, VISION_PAGE_CSP } from '../src/vision.js';
 import { PROTOTYPE_FRAME_CSP, PROTOTYPE_PAGE_CSP, prototypePage } from '../src/prototypes.js';
 import { act, CSP, fakeActions, fakeSetup, fetchRaw, openStream, type Stream, ticketRow, workspaceRow } from './support/dashboard-client.js';
 import type { DashboardDigests } from '../src/dashboard.js';
-import type { Config } from '../src/config.js';
+import { type Config, loadConfig, loadEnvFile } from '../src/config.js';
 import type { HealthCheck } from '../src/health.js';
 import { fixture, withDashboard } from './support/dashboard-state.js';
 import { call, git, newEnv, newRepo, putTask, runCli, script, serve, stop, temp, waitFor } from './support/harness.js';
@@ -111,8 +111,9 @@ test('dashboard: token, static files with the security headers, 404 and 405 with
     // page, goals.js, right after reports.js; SF-403: the Workflow page, workflow-graph.js and
     // workflow-view.js, right after goals.js; SF-404: the workflow editor, workflow-editor.js, right
     // after workflow-view.js; SF-411: the Workflow page's Planning band, workflow-planning.js, right
-    // after workflow-graph.js).
-    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'pin-selector.js', 'job-screens.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'board.js', 'coordinator.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'goals.js', 'workflow-graph.js', 'workflow-planning.js', 'workflow-view.js', 'workflow-editor.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'engine.js', 'skills.js', 'health.js', 'pins.js', 'main.js']);
+    // after workflow-graph.js; SF-416: the rail replaces the graph, workflow-graph.js gone, so
+    // workflow-planning.js comes right after goals.js).
+    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'pin-selector.js', 'job-screens.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'board.js', 'coordinator.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'goals.js', 'workflow-planning.js', 'workflow-view.js', 'workflow-editor.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'engine.js', 'skills.js', 'health.js', 'pins.js', 'main.js']);
     // SF-136: every script of DASHBOARD_SCRIPTS is served as JavaScript, each with its own text (its
     // header names it); SF-137: none is longer than 2,500 lines.
     for (const file of DASHBOARD_SCRIPTS) {
@@ -701,7 +702,8 @@ test('dashboard (SF-403): GET api/workflows: the registered workspaces sorted an
       assert.deepEqual(webYaml.slice(web.selection.lines.simplify.start - 1, web.selection.lines.simplify.end).map((line) => line.trim()).filter((line) => line.startsWith('enabled') || line.startsWith('optional')), ['optional: true', 'enabled: false']);
       assert.ok(webYaml.includes('  commands:') && webYaml.includes('    - lint'), 'the command bindings by name');
       // The template's planning names the settings its stages read, and the plan check's policy the
-      // settings it inherits from, for a stage's detail (SF_REVIEW_EFFORT among them); no other part
+      // settings it inherits from, for a stage's detail (SF_REVIEW_EFFORT among them); SF-416: the
+      // settings rows and each step's action settings name the settings they resolve; no other part
       // of the answer names a setting.
       const planningSettings = (body: string): string[] => JSON.parse(body).selection.planning.stages.flatMap((stage: { settings: Array<{ name: string }> }) => stage.settings.map((setting) => setting.name));
       const policySettings = (body: string): unknown => JSON.parse(body).selection.planning.stages.find((stage: { id: string }) => stage.id === 'task_check').policy.claude.effort.setting;
@@ -710,6 +712,10 @@ test('dashboard (SF-403): GET api/workflows: the registered workspaces sorted an
         for (const stage of value.selection.planning.stages) {
           stage.settings = [];
           stage.policy = null;
+        }
+        value.selection.settings = [];
+        for (const node of value.selection.nodes) {
+          node.action_settings = [];
         }
         return JSON.stringify(value);
       };
@@ -757,6 +763,83 @@ test('dashboard (SF-403): GET api/workflows: the registered workspaces sorted an
       const post = await act(base, 'api/workflows', {});
       assert.deepEqual([post.status, post.headers.allow], [405, 'GET']);
     });
+  });
+});
+
+test('dashboard (SF-416): readWorkflowView\'s default: software-factory when registered, else the first sorted, none for an empty registry; a named workspace as asked', async () => {
+  await withConfigDir('dash-workflows-default', async (config) => {
+    const view = (name?: string) => readWorkflowView(name, config, false, EDITOR_CONFIG);
+    assert.deepEqual(await view(), { workspaces: [], selection: null, can_edit_overlay: false });
+    await saveRegistry({ workspaces: { zeta: { read_checkout: join(temp, 'z') }, alpha: { read_checkout: join(temp, 'a') } } }, config);
+    assert.deepEqual([(await view())!.workspaces, (await view())!.selection!.workspace], [['alpha', 'zeta'], 'alpha']);
+    await saveRegistry({ workspaces: { zeta: { read_checkout: join(temp, 'z') }, 'software-factory': { read_checkout: join(temp, 's') }, alpha: { read_checkout: join(temp, 'a') } } }, config);
+    assert.deepEqual([(await view())!.workspaces, (await view())!.selection!.workspace], [['alpha', 'software-factory', 'zeta'], 'software-factory']);
+    assert.equal((await view('zeta'))!.selection!.workspace, 'zeta');
+    assert.equal(await view('nope'), undefined);
+  });
+});
+
+test('dashboard (SF-416): the settings a workflow references, with values and sources: environment for a nonempty value (the environment file\'s included), default for a missing or empty one, workspaces.json for the registry\'s; without the editor, loadConfig() of the environment; paths only as set or not set, nothing off the allowlist', async () => {
+  await withConfigDir('dash-workflows-settings', async (config) => {
+    const skill = join(temp, 'SENTINEL_SKILL_DIR');
+    await saveRegistry({ workspaces: { app: { read_checkout: join(temp, 'app-repo'), plan_revision: { rounds: 3, force_majors: true }, test_merged: true, last_review_skill: skill } } }, config);
+    await mkdir(join(config, 'workflows'), { recursive: true });
+    // An inserted step whose action reads a setting by a path-like name and one off the allowlist.
+    await writeFile(join(config, 'workflows', 'app.yaml'), [
+      'schema_version: 1', 'extends: classic', 'bindings:', '  actions:', '    odd: {executor: claude, handler: implement, settings: {model: /srv/SENTINEL_REF, token: SF_GITHUB_TOKEN}}',
+      'insert_after:', '  - after: clean', '    step: {id: note, executor: claude, action: odd}', '',
+    ].join('\n'));
+    const envFile = join(temp, 'dash-workflows-settings.env');
+    await writeFile(envFile, 'SF_MAX_JOBS=5\nSF_REVIEW_EFFORT=\n');
+    const env: NodeJS.ProcessEnv = {
+      HOME: temp, SF_STATE_DIR: join(temp, 'dash-workflows-settings-state'), SF_MODEL: 'claude-opus-5-5', SF_MAX_ITERATIONS: '8', SF_TASK_CHECK_CODEX: '',
+      SF_PLANNING_DIR: '/home/SENTINEL_PLANNING', SF_GITHUB_TOKEN: 'SENTINEL_TOKEN', SF_CODEX_MODEL: '/opt/SENTINEL_CODEX/model',
+    };
+    loadEnvFile(env, envFile);
+    const payload = (await readWorkflowView('app', config, false, loadConfig(env)))!;
+    assert.ok(payload.selection?.state === 'ok');
+    const rows = Object.fromEntries(payload.selection.settings.map((row) => [row.name, [row.value, row.source]]));
+    assert.deepEqual(rows.SF_MODEL, ['claude-opus-5-5', 'environment']);
+    assert.deepEqual(rows.SF_MAX_JOBS, [5, 'environment'], 'the environment file\'s value');
+    assert.deepEqual(rows.SF_REVIEW_EFFORT, ['high', 'default'], 'empty is the default');
+    assert.deepEqual(rows.SF_TASK_CHECK_CODEX, ['off', 'default']);
+    assert.deepEqual(rows.SF_MAX_TURNS, [150, 'default']);
+    assert.deepEqual(rows.SF_GATE_MAX_ROUNDS, [5, 'default'], 'a cap\'s setting');
+    assert.deepEqual(rows.SF_PLANNING_DIR, ['set', 'environment']);
+    assert.deepEqual(rows.SF_CODEX_MODEL, [NOT_SHOWN, 'environment']);
+    assert.deepEqual([rows['plan_revision.rounds'], rows['plan_revision.force_majors'], rows.test_merged, rows.auto_queue], [[3, 'workspaces.json'], [true, 'workspaces.json'], [true, 'workspaces.json'], [false, 'default']]);
+    assert.deepEqual(rows.last_review_skill, ['set', 'workspaces.json']);
+    assert.equal(Object.hasOwn(rows, 'SF_GITHUB_TOKEN'), false, 'off the allowlist');
+    // The resolved cap of review_fix follows SF_MAX_ITERATIONS.
+    assert.equal(payload.selection.transitions[0]!.resolved_cap, 8);
+    // The inserted step's references: a path-like one not shown, the other by its name only.
+    const note = payload.selection.nodes.find((node) => node.id === 'note');
+    assert.ok(note?.type === 'step');
+    assert.deepEqual([note.origin, note.action_settings], ['inserted', [{ field: 'model', setting: NOT_SHOWN }, { field: 'token', setting: 'SF_GITHUB_TOKEN' }]]);
+    // Redaction, in the JSON and its YAML alike.
+    const text = JSON.stringify(payload);
+    for (const secret of ['SENTINEL_PLANNING', 'SENTINEL_TOKEN', 'SENTINEL_CODEX', 'SENTINEL_REF', 'SENTINEL_SKILL_DIR', temp]) {
+      assert.ok(!text.includes(secret), secret);
+    }
+    // A Config without sources: every source not known.
+    const bare = (await readWorkflowView('app', config, false, EDITOR_CONFIG))!;
+    assert.ok(bare.selection?.state === 'ok');
+    assert.deepEqual(bare.selection.settings.filter((row) => row.name.startsWith('SF_')).map((row) => row.source).filter((source) => source !== null), []);
+    // Without the editor, the page's read resolves loadConfig() of sf serve's environment.
+    const saved = process.env.SF_MAX_JOBS;
+    process.env.SF_MAX_JOBS = '6';
+    try {
+      await withDashboard('dash-workflows-settings-state', fakeActions(), async (dashboard) => {
+        const reply = JSON.parse((await fetchRaw(new URL('api/workflows?workspace=app', dashboard.url))).body);
+        assert.deepEqual(reply.selection.settings.find((row: { name: string }) => row.name === 'SF_MAX_JOBS'), { name: 'SF_MAX_JOBS', value: 6, source: 'environment' });
+      });
+    } finally {
+      if (saved === undefined) {
+        delete process.env.SF_MAX_JOBS;
+      } else {
+        process.env.SF_MAX_JOBS = saved;
+      }
+    }
   });
 });
 

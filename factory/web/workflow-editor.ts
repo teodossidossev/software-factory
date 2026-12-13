@@ -3,11 +3,11 @@
 // a workspace's overlay (workflows/<ws>.yaml in the settings folder), opened by the page's Edit
 // where api/workflows says can_edit_overlay. The source is a text area of the overlay as saved
 // (GET api/workspaces/<ws>/workflow-overlay; without a file, the starter ED_STARTER, diffed against
-// nothing), with a unified diff against the saved text, and the draft's graph, inspector and
-// definition drawn by workflow-view.js from the one projection its check answered (POST
-// .../workflow-overlay/validate, sent when the editor opens and ED_CHECK_MS after the last edit).
-// While a check is due or under way, and while the draft is refused, the three panes are empty and
-// Save is off; an answer to a draft edited since, to another workspace or to an editor closed or
+// nothing), with a unified diff against the saved text, and the draft's preview: the same rail,
+// details panel and YAML the page draws (workflow-view.js wfPanes), from the one projection its
+// check answered (POST .../workflow-overlay/validate, sent when the editor opens and ED_CHECK_MS
+// after the last edit). While a check is due or under way, and while the draft is refused, the
+// preview says it appears once the draft passes its checks and Save is off; an answer to a draft edited since, to another workspace or to an editor closed or
 // opened again since is dropped. Each workspace's draft stays in memory while the dashboard is open.
 // Save (POST .../workflow-overlay with the digest of the version read) adopts the text sent, the
 // digest and the projection it answers; a file changed since it was read keeps the draft and offers
@@ -433,8 +433,7 @@ function edFill(wrap: HTMLElement, draft: EdDraft): void {
   const panes = wrap.querySelector<HTMLElement>('.we-panes');
   if (panes !== null) {
     const shown = workflowEditorProjection();
-    panes.replaceChildren(...(shown !== null ? wfPanes(shown)
-      : [el('p', 'muted fs13', draft.check === null && draft.checkError === null ? 'The graph, the step and the definition follow once the draft is checked.' : 'The graph, the step and the definition show once the draft passes its checks.')]));
+    panes.replaceChildren(...(shown !== null ? wfPanes(shown) : [el('p', 'muted fs13', 'The workflow preview appears once the draft passes its checks.')]));
   }
 }
 

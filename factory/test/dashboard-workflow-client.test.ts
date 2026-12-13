@@ -166,12 +166,12 @@ async function openWorkflow(selection: unknown = appSelection()): Promise<Page> 
 }
 
 // The classic projection of a registry (app with two revision rounds, web without), with
-// SF_MODEL and SF_MAX_ITERATIONS set in the environment.
-async function classic(workspace = 'app') {
+// SF_MODEL and SF_MAX_ITERATIONS set in the environment, and env's settings beside them.
+async function classic(workspace = 'app', env: NodeJS.ProcessEnv = {}) {
   const config = await mkdtemp(join(tmpdir(), 'sf-workflow-view-'));
   try {
     await saveRegistry({ workspaces: { app: { read_checkout: '/srv/app', plan_revision: { rounds: 2 } }, web: { read_checkout: '/srv/web' } } }, config);
-    const data = await readWorkflowView(workspace, config, false, loadConfig({ HOME: config, SF_STATE_DIR: join(config, 'state'), SF_MODEL: 'claude-opus-5-5', SF_MAX_ITERATIONS: '8' }));
+    const data = await readWorkflowView(workspace, config, false, loadConfig({ HOME: config, SF_STATE_DIR: join(config, 'state'), SF_MODEL: 'claude-opus-5-5', SF_MAX_ITERATIONS: '8', ...env }));
     assert.ok(data?.selection?.state === 'ok');
     return data.selection;
   } finally {
@@ -228,6 +228,36 @@ test('workflow client: #workflow, the Workflow tab after Goals and the page sele
     await page.flush();
     assert.deepEqual([root(page).hidden, page.$(shown).hidden], [true, false], hash);
   }
+});
+
+test('workflow client (SF-435): an older projection without action_settings draws the rail, Implement with its executor\'s default model, and opens each step\'s details on that fallback', async () => {
+  const selection = await classic();
+  const older = { ...selection, nodes: selection.nodes.map((node) => (node.type === 'step' ? Object.fromEntries(Object.entries(node).filter(([key]) => key !== 'action_settings')) : node)) };
+  assert.ok(older.nodes.every((node) => !Object.hasOwn(node, 'action_settings')));
+  const page = await openWorkflow(older);
+  assert.equal(root(page).querySelector('.wp-railcard') !== null, true);
+  assert.deepEqual(rowOf(page, 'implement').querySelectorAll('.wp-fact').map((fact) => fact.textContent), ['Model Claude Code default']);
+  stepButton(page, 'implement').click();
+  assert.equal(detailsTitle(page), 'Implement');
+  assert.equal(settingRows(page).Model, 'Claude Code default');
+  stepButton(page, 'dashboard_screenshots').click();
+  assert.equal(detailsTitle(page), 'Dashboard screenshots');
+  assert.equal(settingRows(page).Browser, undefined);
+});
+
+test('workflow client (SF-435): the dashboard screenshots\' browser shows only whether SF_DASHBOARD_CHROME is set and where: set from the environment with a path, not set by default when missing or empty; the path itself never in the projection nor on the page', async () => {
+  const sentinel = '/opt/sentinel-browser-4f1c/chrome';
+  const browser = async (env: NodeJS.ProcessEnv) => {
+    const selection = await classic('app', env);
+    const page = await openWorkflow(selection);
+    stepButton(page, 'dashboard_screenshots').click();
+    return { row: settingRows(page).Browser, projection: JSON.stringify(selection), page: shownText(root(page)) };
+  };
+  const set = await browser({ SF_DASHBOARD_CHROME: sentinel });
+  assert.equal(set.row, 'set (SF_DASHBOARD_CHROME, environment)');
+  assert.ok(!set.projection.includes('sentinel-browser') && !set.page.includes('sentinel-browser'));
+  assert.equal((await browser({})).row, 'not set (SF_DASHBOARD_CHROME, default)');
+  assert.equal((await browser({ SF_DASHBOARD_CHROME: '' })).row, 'not set (SF_DASHBOARD_CHROME, default)');
 });
 
 test('workflow client (SF-416): the classic workflow on one rail: the title, the lede and the tools; the planning, the Start rule and the job in order, groups flattened or as cards with their join, the classic names, actors, dots and settings lines', async () => {
@@ -839,7 +869,10 @@ test('workflow client: the plan revision\'s loop and detail follow the workspace
       assert.match(routes, label.includes('off in this workspace') ? /off in this workspace/ : /up to [24] rounds/);
       const rows = settingRows(page);
       stepButton(page, 'plan:task_check').click();
-      return { label, canvas, rows, summary: settingRows(page)['Plan revision'] };
+      // The rail's disabled marker on the revision's row, and the Plan check's (enabled throughout).
+      const marker = (id: string) => [rowOf(page, id).className, rowOf(page, id).querySelector('.wp-offtag')?.textContent ?? null];
+      assert.deepEqual(marker('task_check'), ['wp-stage', null]);
+      return { label, canvas, rows, summary: settingRows(page)['Plan revision'], marker: marker('plan_revision') };
     };
     const inherited = await shown(null);
     assert.equal(inherited.label, '↺ Back to Plan check, up to 2 rounds');
@@ -863,6 +896,11 @@ test('workflow client: the plan revision\'s loop and detail follow the workspace
     assert.equal(off.label, '↺ Back to Plan check; off in this workspace');
     assert.match(off.summary!, /off in this workspace/);
     assert.deepEqual([off.rows['Revision in this workspace'], off.rows.Rounds], ['off (Workspace overlay: planning.plan_revision.enabled)', '2 (workspaces.json: plan_revision.rounds)']);
+    // The rail marks the revision off beside its off loop; an enabled revision has no marker.
+    assert.deepEqual(off.marker, ['wp-stage wp-off', 'off in this workspace']);
+    for (const { marker } of [inherited, overlay]) {
+      assert.deepEqual(marker, ['wp-stage', null]);
+    }
     for (const { canvas } of [inherited, overlay, off]) {
       for (const name of ['SF_', 'plan_revision.', 'workspaces.json', 'Workspace overlay']) {
         assert.ok(!canvas.includes(name), name);

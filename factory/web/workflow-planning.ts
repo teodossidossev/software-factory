@@ -246,7 +246,8 @@ function wpStageLine(stage: WorkflowViewPlanningStage): WpLine {
 const wpSetting = (shown: WfShown, name: string): WorkflowViewSetting | undefined => shown.settings.find((setting) => setting.name === name);
 
 // A step's model in words, the step's literal first, else its action's setting, else its executor's
-// default; null for a step that is no agent's.
+// default; null for a step that is no agent's. An older projection without action_settings binds
+// no setting.
 function wpStepModel(shown: WfShown, step: WorkflowViewStep): string | null {
   if (step.executor_kind !== 'agent') {
     return null;
@@ -254,7 +255,7 @@ function wpStepModel(shown: WfShown, step: WorkflowViewStep): string | null {
   if (step.model !== null) {
     return wpModelName(step.model);
   }
-  const bound = step.action_settings.find((setting) => setting.field === 'model');
+  const bound = (step.action_settings ?? []).find((setting) => setting.field === 'model');
   const value = bound === undefined ? undefined : wpSetting(shown, bound.setting)?.value;
   return typeof value === 'string' ? wpModelName(value) : (step.executor_handler === 'codex' ? 'Codex default' : 'Claude Code default');
 }
@@ -321,11 +322,14 @@ interface WpRow {
   subs: WpSub[];
 }
 
-// The planning's rows: each top-level stage, its sub-stages (but the folded ones) under it.
+// The planning's rows: each top-level stage, its sub-stages (but the folded ones) under it. A row is
+// disabled by its own policy: the plan revision's by its revision policy, the plan check's by its
+// check policy.
 function wpPlanningRows(planning: WorkflowViewPlanning): WpRow[] {
   return planning.stages.filter((stage) => stage.within === null).map((stage): WpRow => ({
     key: `plan:${stage.id}`, id: stage.id, name: stage.label, when: stage.when, does: stage.does, join: null, actors: wpStageActors(stage),
-    shape: stage.optional ? 'optional' : stage.user ? 'ring' : 'fill', disabled: stage.policy?.enabled.value === 'off', line: wpStageLine(stage), parts: [], cards: [],
+    shape: stage.optional ? 'optional' : stage.user ? 'ring' : 'fill',
+    disabled: stage.revision_policy?.enabled.value === false || stage.policy?.enabled.value === 'off', line: wpStageLine(stage), parts: [], cards: [],
     subs: planning.stages.filter((sub) => sub.within === stage.id && !WP_FOLDED.has(sub.id)).map((sub) => ({ key: `plan:${sub.id}`, stage: sub })),
   }));
 }

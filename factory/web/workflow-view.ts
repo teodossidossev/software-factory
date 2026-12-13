@@ -205,18 +205,20 @@ function wfSettingText(setting: WorkflowViewSetting, unset: string, format: (val
 const WF_FIELDS: Readonly<Record<string, string>> = {
   max_turns: 'Turn limit', turn_limit_continues: 'Continues after the turn limit', session: 'Fix session', timeout_ms: 'Time limit',
   tokens_per_2000_changed_lines: 'Tokens per 2000 changed lines', joint_stalled_rounds: 'Rounds without progress', lane: 'Test lane',
-  merged: 'Tests on the merged change', ports: 'The workspace\'s end-to-end ports', skill: 'Last review skill', mode: 'Hand-over in this workspace', default_mode: 'Hand-over by default',
+  merged: 'Tests on the merged change', ports: 'The workspace\'s end-to-end ports', chrome: 'Browser', skill: 'Last review skill', mode: 'Hand-over in this workspace', default_mode: 'Hand-over by default',
 };
 const WF_FLOORS: Readonly<Record<string, string>> = { tests: 'the tests must pass', e2e: 'the end-to-end specs must pass', review: 'a review must pass', evidence: 'the evidence must be there' };
 
 // A job step's settings, each with its current value and where it comes from: the step's own
 // literal first ("this step"), else its action's setting, then the rest of what the step declares.
+// An older projection without action_settings binds no setting.
 function wfStepSettings(shown: WfShown, step: WorkflowViewStep): Array<[string, string]> {
   const rows: Array<[string, string]> = [];
   const agent = step.executor_kind === 'agent';
   const executorDefault = step.executor_handler === 'codex' ? 'Codex default' : 'Claude Code default';
+  const actionSettings = step.action_settings ?? [];
   const bound = (field: string): WorkflowViewSetting | undefined => {
-    const reference = step.action_settings.find((entry) => entry.field === field);
+    const reference = actionSettings.find((entry) => entry.field === field);
     return reference === undefined ? undefined : wpSetting(shown, reference.setting);
   };
   if (agent) {
@@ -227,7 +229,7 @@ function wfStepSettings(shown: WfShown, step: WorkflowViewStep): Array<[string, 
       rows.push(['Effort', step.effort !== null ? `${step.effort} (this step)` : wfSettingText(effort!, executorDefault)]);
     }
   }
-  for (const { field, setting } of step.action_settings) {
+  for (const { field, setting } of actionSettings) {
     const found = wpSetting(shown, setting);
     if (field === 'model' || field === 'effort' || found === undefined || (field === 'timeout_ms' && step.timeout_ms !== null)) {
       continue;

@@ -8,7 +8,7 @@
 // (test/support/fake-chrome.ts), its failures and its cancel, the scratch folder gone after each;
 // the Goals readiness on both versions of the page (with tiles, and with one weekly table); where a
 // Chrome is installed, every page of this checkout's dashboard captured with it through the
-// pass-through bwrap, and where the real bubblewrap starts too, one capture in both for real, with a
+// pass-through bwrap (and #workflow on an older api/workflows answer without action_settings), and where the real bubblewrap starts too, one capture in both for real, with a
 // worktree script run in the worker's own sandbox; and the fixture replies.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -354,6 +354,51 @@ test('with the real browser (through a pass-through bwrap): every page of this c
   for (const shot of shots) {
     assert.ok(shot.png.length > 10_000 && shot.png.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE), `${shot.label}: ${shot.png.length} bytes`);
   }
+  assert.deepEqual(await scratchLeft(tmp), []);
+});
+
+// A test-only page script: api/workflows answered as an older projection, its step nodes without
+// action_settings (loaded before the dashboard's own scripts).
+const OLDER_WORKFLOWS = `(() => {
+  const original = window.fetch.bind(window);
+  window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const response = await original(input, init);
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (!/(^|\\/)api\\/workflows(\\?|$)/u.test(url)) {
+      return response;
+    }
+    const data = await response.json() as { selection?: { nodes?: Array<Record<string, unknown>> } };
+    for (const node of data.selection?.nodes ?? []) {
+      if (node.type === 'step') {
+        delete node.action_settings;
+      }
+    }
+    return new Response(JSON.stringify(data), { status: response.status, headers: response.headers });
+  };
+})();
+`;
+
+test('with the real browser (through a pass-through bwrap): an older api/workflows answer, its steps without action_settings, still draws #workflow in both themes', { skip: browserSkip(), timeout: 300_000 }, async (t) => {
+  const factory = realpathSync(fileURLToPath(PACKAGE_ROOT));
+  const tree = join(realpathSync(root), 'wt-older-workflows');
+  for (const name of ['web', 'static', 'tsconfig.web.json']) {
+    await cp(join(factory, name), join(tree, 'factory', name), { recursive: true });
+  }
+  await writeFile(join(tree, 'factory', 'web', 'older-workflows.ts'), OLDER_WORKFLOWS);
+  const html = join(tree, 'factory', 'static', 'dashboard.html');
+  const page = await readFile(html, 'utf8');
+  assert.ok(page.includes('<script src="core.js" defer></script>'));
+  await writeFile(html, page.replace('<script src="core.js" defer></script>', '<script src="older-workflows.js"></script>\n  <script src="core.js" defer></script>'));
+  // A short scratch parent: Chrome refuses a profile socket path longer than a Unix socket's.
+  const tmp = realpathSync(await mkdtemp(join(tmpdir(), 'sfd-')));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+  const hashes = ['#workflow'];
+  const shots = await captureDashboard({ worktree: tree, hashes, hidden: [], signal: new AbortController().signal, env: { SF_DASHBOARD_CHROME: realChrome! }, tmp, bwrap: await passThroughBwrap() });
+  assert.deepEqual(shots.map((shot) => shot.label), dashboardLabels(hashes));
+  for (const shot of shots) {
+    assert.ok(shot.png.length > 10_000 && shot.png.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE), `${shot.label}: ${shot.png.length} bytes`);
+  }
+  assert.equal(shots[0]!.png.equals(shots[1]!.png), false);
   assert.deepEqual(await scratchLeft(tmp), []);
 });
 

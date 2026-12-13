@@ -154,7 +154,7 @@ test('the unavailable run\'s proof: its own command and tree read it as unavaila
     ['unavailable', 'needs_human', 'string', false],
     'proof_gap', 'proof_gap', 'proof_gap',
     ['accepted_unavailable', 'needs_human', false],
-    { status: 'needs_human', reason: 'no_readable_evidence' },
+    { status: 'needs_human', reason: 'no_readable_evidence', missing: [0] },
   ]);
 });
 

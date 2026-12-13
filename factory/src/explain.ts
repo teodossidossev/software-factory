@@ -20,6 +20,7 @@ import { explainPrompt } from './prompts.js';
 import { configDir as defaultConfigDir, explainSettings, type ExplainSettings, loadRegistry } from './registry.js';
 import { runStructuredSession, type StructuredOutcome } from './review.js';
 import { type ActionId, canonicalStop, type JobFacts, jobActions, SETTLE_LABELS, settleEntries } from './stops.js';
+import { jobEngine, runEngine } from './execution/workflow-dispatch.js';
 import { parseFrontMatter } from './task-file.js';
 
 export const EXPLANATION_FILE = 'explanation.json';
@@ -161,7 +162,8 @@ export function actionCommand(job: Pick<Job, 'workspace' | 'ticket'>, action: Ac
 // ("Must fix (R5)"), and always Send a message and Abort.
 export function stopAnswers(job: Job, facts: StopFacts, now = new Date()): StopAnswer[] {
   const answer = (label: string, command: string): StopAnswer => ({ label, command });
-  const actions = jobActions(job, { ...facts, gate: undefined, mrHost: null }, now).actions
+  // The engine of the job's run as its claim froze it: a workflow job's unavailable check offers no Accept.
+  const actions = jobActions(job, { ...facts, gate: undefined, mrHost: null, engine: runEngine(jobEngine, job) }, now).actions
     .filter((shown) => shown.action !== 'abort' && !(shown.action === 'say' && shown.label === 'Send'))
     .map((shown) => answer(shown.label.replace(/…$/u, ''), actionCommand(job, shown.action)));
   const settle = settleEntries(job, facts.ledger, now).flatMap((entry) => DECISIONS.map((decision) => (

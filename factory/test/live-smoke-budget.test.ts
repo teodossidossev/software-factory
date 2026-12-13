@@ -6,9 +6,9 @@ import { readdir, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { git, reviewScript, script } from './support/harness.js';
-import { BRANCH, CHECK_READY, CLEAN_TURNS, HALT_BUDGET_MIN, onlyChecksDir, processesOf, smoke, statuses, untouched } from './support/live-smoke.js';
+import { ALL_SKIP, BRANCH, CHECK_READY, CLEAN_TURNS, HALT_BUDGET_MIN, onlyChecksDir, processesOf, smoke, statuses, untouched } from './support/live-smoke.js';
 
-test('a time budget of a fraction of a minute with a slow turn: the step running FAILs with "time budget", the rest SKIP, the job aborted, cleanup done', async () => {
+test('a time budget of a fraction of a minute with a slow turn: the step running FAILs with "time budget", the rest SKIP, the job aborted, cleanup done; the workflow leg never starts', async () => {
   const ran = await smoke('smoke-time', ['--timeout-min', HALT_BUDGET_MIN, '--keep'], async (env) => {
     await script(env, [{ ...CLEAN_TURNS[0], delayMs: 60_000 }]);
     await reviewScript(env, [{ output: CHECK_READY }]);
@@ -16,6 +16,9 @@ test('a time budget of a fraction of a minute with a slow turn: the step running
   try {
     assert.equal(ran.code, 1, ran.stdout + ran.stderr);
     assert.deepEqual(statuses(ran), ['PASS', 'PASS', 'PASS', 'FAIL', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'PASS'], ran.stdout);
+    assert.deepEqual(statuses(ran, 'workflow'), ALL_SKIP, ran.stdout);
+    assert.equal(ran.dirs.workflow, undefined, 'a halted run makes no directory for the leg it skips');
+    assert.match(ran.stdout, /\nsmoke: FAIL \(classic: 1 of 12 steps; workflow: skipped\), /);
     assert.equal(ran.rows.get('Implementer turn')!.detail, 'time budget');
     assert.match(ran.stdout, /\njob aborted \(sf abort smoke SMOKE-1\)\n/);
     assert.match(ran.rows.get('Cleanup')!.detail, /^job reset, sf serve stopped, kept /);
@@ -39,6 +42,7 @@ test('a halt during sf check-task ends its whole process group: the Task check\'
   });
   assert.equal(ran.code, 1, ran.stdout + ran.stderr);
   assert.deepEqual(statuses(ran), ['PASS', 'FAIL', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'PASS'], ran.stdout);
+  assert.deepEqual(statuses(ran, 'workflow'), ALL_SKIP, ran.stdout);
   assert.equal(ran.rows.get('Task check')!.detail, 'time budget');
   // The fake review started (it counts its run first) and was ended with the group.
   assert.equal(await readFile(join(ran.env.home, 'fake-review.count'), 'utf8'), '1');

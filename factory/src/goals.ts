@@ -6,7 +6,7 @@
 // Task), within the Stats page's scan limit (the newest STATS_MAX_JOBS), created up to its first landing (the earliest merge_request event
 // with mr_state merged, or merged_on_target event, of any of them: the "observed landing"; on a tie
 // the newer run's, firstLanding of src/landings.ts), and its
-// points the frozen points of the job that landed. Its week is the Monday-start week of that
+// points and engine the frozen points and engine of the job that landed. Its week is the Monday-start week of that
 // landing in the factory's local time. A confirmed merge without a landing time (job.json's merge
 // request merged, or a landing event whose time cannot be read, and no dated one) is only counted
 // in the coverage, outside the weeks. Of those jobs only the facts up to the landing count (each
@@ -40,7 +40,8 @@
 // used some; a zero USD beside an attempt's own known tokens is measured), is unknown; an interval
 // that is missing or runs backwards too. A Task whose measurements of a kind are all unknown has no
 // value for it (null). The payload holds
-// identifiers, counts, times, measurements and coverage only. For one workspace it also holds the
+// identifiers, counts, times, measurements and coverage only, the weeks once over every Task and
+// once per engine (each cohort over its own Tasks: payload.engines). For one workspace it also holds the
 // budget calibration (src/budget-calibration.ts) of the same scan's runs, before the receipts, the
 // ticket histories and the Task checks are read.
 import type { AnsweredQuestion } from './coordinator.js';
@@ -78,6 +79,9 @@ export interface GoalsTicket {
   workspace: string;
   ticket: string;
   points: TaskPoints | null;
+  // The engine of the run that first landed (firstLanding's run, archived runs included), frozen in
+  // its job.json at the claim; classic for a run whose job.json has none.
+  engine: GoalsEngine;
   // The job directories of the Task up to its landing.
   runs: number;
   first_write: string | null;
@@ -182,6 +186,15 @@ export interface GoalsWeek {
   tickets: GoalsTicket[];
 }
 
+export type GoalsEngine = 'classic' | 'workflow';
+
+// The weeks again by engine: the same Mondays as weeks, each cohort's week computed over its own
+// Tasks only (its denominators, coverage, findings of human MR reviews and linked bugs).
+export interface GoalsEngines {
+  classic: GoalsWeek[];
+  workflow: GoalsWeek[];
+}
+
 export interface GoalsTicketRef {
   workspace: string;
   ticket: string;
@@ -201,6 +214,8 @@ export interface GoalsPayload {
   workspaces: string[];
   // Newest first: every week from the current one back to the week of the earliest landing.
   weeks: GoalsWeek[];
+  // The same weeks by the engine of each Task's first landing.
+  engines: GoalsEngines;
   // The completed Tasks of the weeks, those with points, and the confirmed merges without a
   // landing time.
   coverage: { completed: number; pointed: number; undated: GoalsTicketRef[] };
@@ -458,9 +473,11 @@ export class Goals {
     }
     const known = [...byWeek.keys()].sort();
     const current = mondayOf(now);
-    const weeks = known.length === 0 ? [] : weeksBetween(known[0]!, known.at(-1)! > current ? known.at(-1)! : current).map((week) => weekOf(week, byWeek.get(week) ?? [], delivery, now));
+    const mondays = known.length === 0 ? [] : weeksBetween(known[0]!, known.at(-1)! > current ? known.at(-1)! : current);
+    const weeks = mondays.map((week) => weekOf(week, byWeek.get(week) ?? [], delivery, now));
+    const cohort = (engine: GoalsEngine): GoalsWeek[] => mondays.map((week) => weekOf(week, (byWeek.get(week) ?? []).filter((ticket) => ticket.engine === engine), delivery, now));
     return {
-      generated_at: now.toISOString(), workspace, workspaces: await this.#jobs.workspaceNames(), weeks,
+      generated_at: now.toISOString(), workspace, workspaces: await this.#jobs.workspaceNames(), weeks, engines: { classic: cohort('classic'), workflow: cohort('workflow') },
       coverage: { completed: tickets.length, pointed: tickets.filter((ticket) => ticket.points !== null).length, undated: undated.sort((a, b) => `${a.workspace}/${a.ticket}`.localeCompare(`${b.workspace}/${b.ticket}`)) },
       notes, budget_calibration: budget,
     };
@@ -499,7 +516,7 @@ export class Goals {
       partial ||= !facts.user_actions || facts.actions_gap || users.legacy > 0 || facts.events !== 'read' || facts.malformed > 0;
     }
     return {
-      workspace, ticket, points: landing.facts.points, runs: jobs.length, first_write: firstWrite, first_start: firstStart, first_ready: firstReady, landed_at: landing.ts, landing: landing.how,
+      workspace, ticket, points: landing.facts.points, engine: landing.facts.engine ?? 'classic', runs: jobs.length, first_write: firstWrite, first_start: firstStart, first_ready: firstReady, landed_at: landing.ts, landing: landing.how,
       merged_at: landingMergeTime(landing, landing.facts.mr),
       to_merge_s: interval(firstWrite, landing.ts), to_ready_s: interval(firstWrite, firstReady),
       claude_usd: measure(attempts.filter((attempt) => 'usd' in attempt).map(usdOf)),

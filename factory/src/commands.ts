@@ -27,6 +27,7 @@ import { stateDir } from './config.js';
 import type { TaskChecks } from './task-check.js';
 import { TICKET_DESCRIPTION, TICKET_PATTERN } from './task-file.js';
 import { VISION_ANSWERS, VISION_COMMANDS } from './vision.js';
+import { setWorkspaceEngine } from './workspace-engine.js';
 import { type Worklog, WORKLOG_ANSWERS, WORKLOG_COMMANDS } from './worklog.js';
 
 // A wrong command line: exit 2 from the CLI (with the help), bad_request from the socket.
@@ -82,9 +83,17 @@ export interface Command {
 
 export const COMMANDS = {
   start: {
-    name: 'start', args: ['<workspace>', '<ticket>'],
-    description: 'Start the job for .software-factory/<ticket>.md in a worktree of its own',
-    run: (s, [w = '', t = '']) => s.execution.start(w, t),
+    name: 'start', args: ['<workspace>', '<ticket>'], flags: ['--workflow-canary'],
+    description: 'Start the job for .software-factory/<ticket>.md in a worktree of its own, on the workspace\'s engine (sf workflow engine); --workflow-canary: on the workflow engine as a canary of a classic workspace, at its current revision (workspace_not_classic on a workflow one)',
+    run: (s, [w = '', t = ''], flags) => s.execution.start(w, t, { canary: flags['workflow-canary'] === true }),
+  },
+  // sf workflow engine's switch on the socket (src/workflow-cli.ts sends it; no CLI command of its
+  // own): classic, or workflow with --yes and the canaries' exact references, under
+  // Execution.exclusive and the engines' file lock (src/workspace-engine.ts).
+  workflowEngine: {
+    name: 'workflow-engine', args: ['<workspace>', 'classic|workflow', '[canaries...]'], flags: ['--yes'],
+    refuse: ([, mode, ...canaries], { yes }) => (mode === 'classic' && (canaries.length > 0 || yes !== undefined) ? 'workflow-engine classic takes no canaries and no --yes.' : undefined),
+    run: (s, [w = '', mode, ...canaries], { yes }) => s.execution.exclusive(() => setWorkspaceEngine(w, mode === 'classic' ? { mode } : { mode: 'workflow', yes: yes === true, canaries }, 'cli')),
   },
   // sf queue: the run queue of sf serve.
   queueList: {

@@ -12,7 +12,7 @@ import { FactoryError } from './errors.js';
 
 export const STATE_VERSION_FILE = 'state-version';
 // The format this release reads and writes.
-export const STATE_VERSION = 12;
+export const STATE_VERSION = 13;
 
 // One step of the format: the state written at version from becomes the state of version from + 1.
 export interface Migration {
@@ -62,6 +62,11 @@ export const MIGRATIONS: readonly Migration[] = [
   // the hand-over and the character the factory set), which an older factory's strict schema
   // refuses. A record without it set no comment character, so nothing is rewritten.
   { from: 11, run: async () => undefined },
+  // 12 → 13: job.json may hold engine and canary_revision (the claim's engine, a workflow canary's
+  // classic revision), which an older factory's strict schema refuses. A job without engine was
+  // claimed on the classic engine and one without canary_revision is no canary, so nothing is
+  // rewritten.
+  { from: 12, run: async () => undefined },
 ];
 
 export interface StateVersionOptions {

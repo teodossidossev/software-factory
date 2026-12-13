@@ -28,6 +28,7 @@ import { setRoleSkills, skillsForClients } from './skills.js';
 import { MAX_TASK_BYTES } from './task-file.js';
 import { refuseWhileUpdating } from './update.js';
 import { DISMISS_REASONS } from './worklog-store.js';
+import { ENGINE_STATUS, setWorkspaceEngine } from './workspace-engine.js';
 
 // The raw body of an action request, in bytes: a transport bound, not a lifecycle rule.
 export const MAX_ACTION_BODY_BYTES = 128 * 1024;
@@ -70,6 +71,12 @@ const BODIES = {
   // Generate now on the Digest page.
   'digest-run': { shape: '{}', schema: z.strictObject({}) },
   'workspace-remove': { shape: '{}', schema: z.strictObject({}) },
+  // The engine's switch: the rollback, or the switch to workflow with the user's yes and the exact
+  // canary references the drawer showed.
+  'workspace-engine': {
+    shape: '{"mode": "classic"} | {"mode": "workflow", "yes": true, "canaries": string[]}',
+    schema: z.union([z.strictObject({ mode: z.literal('classic') }), z.strictObject({ mode: z.literal('workflow'), yes: z.literal(true), canaries: z.array(z.string()) })]),
+  },
   'ticket-archive': { shape: '{}', schema: z.strictObject({}) },
   'ticket-restore': { shape: '{}', schema: z.strictObject({}) },
   'ticket-delete': { shape: '{}', schema: z.strictObject({}) },
@@ -401,6 +408,22 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
         refreshSetup: true,
       };
     }
+    if (target.kind === 'workspace-engine') {
+      // POST api/workspaces/<ws>/engine: the switch as sf workflow engine makes it, under the
+      // operation lock and the engines' file lock (src/workspace-engine.ts).
+      const name = target.name;
+      const exclusive = actions.exclusive?.bind(actions);
+      if (name === undefined || !WORKSPACE_NAME_PATTERN.test(name) || exclusive === undefined) {
+        return undefined;
+      }
+      return {
+        ...setupBody('workspace-engine'), statuses: ENGINE_STATUS, refreshSetup: true,
+        call: (data) => {
+          const parsed = BODIES['workspace-engine'].schema.safeParse(data);
+          return parsed.success ? () => exclusive(() => setWorkspaceEngine(name, parsed.data, 'dashboard', { root: stateDir })) : undefined;
+        },
+      };
+    }
     if (target.kind === 'digest-settings') {
       return {
         ...setupBody('digest-settings'),
@@ -433,7 +456,8 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
         // sf start: the Execution refuses a skeleton (task_draft), a live job and every other
         // reason a job cannot start; the new job and the shorter ticket list reach every page.
         const run = (): Promise<unknown> => actions.start(workspace, ticket);
-        return { ...setupBody('ticket-start'), call: (data) => (BODIES['ticket-start'].schema.safeParse(data).success ? run : undefined), refreshJobs: true };
+        // On the workspace's engine (no canary from the dashboard); the engine's refusals by ENGINE_STATUS.
+        return { ...setupBody('ticket-start'), call: (data) => (BODIES['ticket-start'].schema.safeParse(data).success ? run : undefined), refreshJobs: true, statuses: ENGINE_STATUS };
       }
       if (target.action === 'plan-approve') {
         // Setup.approvePlan over the revision the page shows ({sha256, approved_at, recorded}), with
@@ -607,7 +631,7 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
         return;
       }
       if (error instanceof FactoryError) {
-        fail(statusOf(error.code), error.code, error.message);
+        fail(post.statuses !== undefined && Object.hasOwn(post.statuses, error.code) ? post.statuses[error.code]! : statusOf(error.code), error.code, error.message);
         return;
       }
       console.error(error);

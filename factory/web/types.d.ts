@@ -598,6 +598,53 @@ interface WorkspaceRow {
   vision?: true;
 }
 
+// A workspace's engine: src/workspace-engine.ts.
+type WorkspaceEngineMode = 'classic' | 'workflow';
+type CanaryEvidence = 'seen' | 'none' | 'unavailable';
+
+// One switch of a workspace's engine: src/workspace-engine.ts EngineHistoryEntry.
+interface EngineHistoryEntry {
+  mode: WorkspaceEngineMode;
+  revision: number;
+  at: string;
+  actor: 'user';
+  via: 'cli' | 'dashboard';
+  canaries?: string[];
+}
+
+// A selected run as a canary: src/workspace-engine.ts CanaryPreview.
+interface EngineCanary {
+  ticket: string;
+  reference: string | null;
+  state: JobState | null;
+  engine: WorkspaceEngineMode | null;
+  canary_revision: number | null;
+  eligible: boolean;
+  problem: string | null;
+  review_fix: CanaryEvidence;
+  e2e_failure: CanaryEvidence | null;
+}
+
+// GET api/workspaces/<ws>/engine: src/workspace-engine.ts EngineInspection.
+interface WorkspaceEngineView {
+  workspace: string;
+  mode: WorkspaceEngineMode;
+  revision: number;
+  first_activation: { revision: number; at: string } | null;
+  history: EngineHistoryEntry[];
+  e2e_configured: boolean;
+  canaries: EngineCanary[];
+  gaps: string[];
+}
+
+// POST api/workspaces/<ws>/engine's result: src/workspace-engine.ts EngineWrite.
+interface EngineWriteResult {
+  workspace: string;
+  mode: WorkspaceEngineMode;
+  revision: number;
+  changed: boolean;
+}
+
 // The run queue of the tickets payload: src/queue.ts QueueView.
 interface QueueView {
   max_running: number;
@@ -997,6 +1044,8 @@ interface GoalsTicket {
   workspace: string;
   ticket: string;
   points: number | null;
+  // The engine of the run that first landed.
+  engine: GoalsEngine;
   runs: number;
   first_write: string | null;
   first_start: string;
@@ -1092,6 +1141,15 @@ interface GoalsLinkedBugs {
   maturity: 'mature' | 'immature' | 'unknown';
 }
 
+// A landed Task's engine: src/goals.ts GoalsEngine.
+type GoalsEngine = 'classic' | 'workflow';
+
+// The weeks again by engine, each cohort over its own Tasks: src/goals.ts GoalsEngines.
+interface GoalsEngines {
+  classic: GoalsWeek[];
+  workflow: GoalsWeek[];
+}
+
 // A confirmed merge without a landing time: src/goals.ts GoalsTicketRef.
 interface GoalsTicketRef {
   workspace: string;
@@ -1104,6 +1162,7 @@ interface GoalsPayload {
   workspace: string | null;
   workspaces: string[];
   weeks: GoalsWeek[];
+  engines: GoalsEngines;
   coverage: { completed: number; pointed: number; undated: GoalsTicketRef[] };
   notes: { truncated: number; unreadable: number; events_skipped: number };
   budget_calibration: BudgetCalibration | null;
@@ -1234,8 +1293,9 @@ interface WorkflowViewPayload {
   selection: WorkflowViewSelection | null;
 }
 
-// A health check's status: src/health.ts HEALTH_STATUSES. off is "not configured" and counts as green.
-type HealthStatus = 'ok' | 'recovering' | 'down' | 'off';
+// A health check's status: src/health.ts HEALTH_STATUSES. off is "not configured" and counts as
+// green; warning (the classic engine unproven) is yellow, like recovering.
+type HealthStatus = 'ok' | 'recovering' | 'down' | 'off' | 'warning';
 
 // One health check of api/health and of the stream's health events: src/health.ts
 // HealthCheck.

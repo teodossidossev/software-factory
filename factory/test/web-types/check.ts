@@ -29,6 +29,7 @@ import type * as Stats from '../../src/stats.js';
 import type * as TicketHistory from '../../src/ticket-history.js';
 import type * as Worklog from '../../src/worklog.js';
 import type * as WorklogStore from '../../src/worklog-store.js';
+import type * as WorkspaceEngine from '../../src/workspace-engine.js';
 
 // The page types with no server value to check against, each with why.
 export const PAGE_ONLY = [
@@ -232,6 +233,12 @@ export interface Checks {
   ChainRow: Copy<ChainRow, ServerTickets['chains'][number]>;
   ArchivedRow: Copy<ArchivedRow, ServerTickets['archived'][number]>;
   WorkspaceRow: Copy<WorkspaceRow, ServerWorkspaces['workspaces'][number]>;
+  WorkspaceEngineMode: Same<WorkspaceEngineMode, WorkspaceEngine.WorkspaceEngine>;
+  CanaryEvidence: Same<CanaryEvidence, WorkspaceEngine.CanaryEvidence>;
+  EngineHistoryEntry: Copy<EngineHistoryEntry, WorkspaceEngine.EngineHistoryEntry>;
+  EngineCanary: Copy<EngineCanary, WorkspaceEngine.CanaryPreview>;
+  WorkspaceEngineView: Copy<WorkspaceEngineView, Awaited<ReturnType<typeof WorkspaceEngine.inspectWorkspaceEngine>>>;
+  EngineWriteResult: Copy<EngineWriteResult, Awaited<ReturnType<typeof WorkspaceEngine.setWorkspaceEngine>>>;
   QueueView: Copy<QueueView, NonNullable<ServerTickets['queue']>>;
   DigestSettings: Copy<DigestSettings, ServerWorkspaces['digest']>;
   WorkspacesPayload: Copy<WorkspacesPayload, ServerWorkspaces>;
@@ -283,6 +290,8 @@ export interface Checks {
   GoalsWeek: Copy<GoalsWeek, ServerGoals['weeks'][number]>;
   GoalsHumanFindings: Copy<GoalsHumanFindings, ServerGoals['weeks'][number]['human_mr_findings']>;
   GoalsLinkedBugs: Copy<GoalsLinkedBugs, ServerGoals['weeks'][number]['recorded_linked_bugs']>;
+  GoalsEngine: Same<GoalsEngine, Goals.GoalsEngine>;
+  GoalsEngines: Copy<GoalsEngines, ServerGoals['engines']>;
   GoalsTicketRef: Copy<GoalsTicketRef, ServerGoals['coverage']['undated'][number]>;
   GoalsPayload: Copy<GoalsPayload, ServerGoals>;
   BudgetCalibrationRow: Copy<BudgetCalibrationRow, NonNullable<ServerGoals['budget_calibration']>['rows'][number]>;

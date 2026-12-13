@@ -22,7 +22,7 @@
 //   pass of merged jobs (the host's and the base's signals of a merge, merged_on_target).
 // - execution/status.ts: check and status.
 // - execution/workflow-dispatch.ts: the engine each job runs on (ExecutionOptions.engine, else
-//   classic) and the runner's apply, resume, recover, idle and stop by engine;
+//   the engine its claim froze) and the runner's apply, resume, recover, idle and stop by engine;
 //   execution/workflow-dispatch-recovery.ts the workflow's side (validation, pickup, pins, reset).
 // - execution/dto.ts: the data shapes Execution's calls return or take.
 // - execution/errors.ts: the codes sf accept and sf retry take on, and the shared refusals.
@@ -246,8 +246,9 @@ export class Execution implements RunnerWork {
     return this.#parts.start.ensureResumable();
   }
 
-  start(workspaceName: string, ticket: string, { queued = false }: { queued?: boolean } = {}): Promise<{ branch: string; state: JobState; check_after_minutes: number; worktree: string }> {
-    return this.#parts.start.start(workspaceName, ticket, { queued });
+  // canary: sf start --workflow-canary (src/workspace-engine.ts); every other start takes the workspace's engine.
+  start(workspaceName: string, ticket: string, { queued = false, canary = false }: { queued?: boolean; canary?: boolean } = {}): Promise<{ branch: string; state: JobState; check_after_minutes: number; worktree: string }> {
+    return this.#parts.start.start(workspaceName, ticket, { queued, canary });
   }
 
   fetchBase(workspaceName: string, base: string): Promise<void> {

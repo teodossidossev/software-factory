@@ -671,8 +671,8 @@ export class WorkflowSteps {
 
   // The frozen quality floor before the commit: each required check (the snapshot's tests and e2e)
   // met by a pass of its own run, a pass reused on the same tree and command, or the user's Accept over
-  // a proved failure (readCommandCheck), and a readable evidence file cited (checkCommandEvidence);
-  // needs_human otherwise, with what is missing.
+  // a proved failure (readCommandCheck), and each citing a readable evidence file of its own
+  // (checkCommandEvidence); needs_human otherwise, with what is missing.
   async #evidence(job: Job, workflow: EffectiveWorkflow): Promise<StepOutcome & { classic?: ClassicPair }> {
     const { jobs } = this.#ports.store;
     const recovery = await validateRecovery(this.#ports, job);
@@ -686,7 +686,10 @@ export class WorkflowSteps {
     const unmet = checks.map((check, index) => (check.floorEligible ? undefined : `${required[index]}: ${check.reason ?? check.disposition}`)).filter((each) => each !== undefined);
     const evidence = unmet.length === 0 && checks.length > 0 ? await checkCommandEvidence(jobs, job, checks) : undefined;
     if (unmet.length > 0 || (evidence !== undefined && evidence.status !== 'pass')) {
-      const missing = unmet.length > 0 ? unmet.join('; ') : 'no readable evidence';
+      // Each required check without readable evidence of its own is named (an empty test log counts
+      // for the tests, never for the e2e specs).
+      const gaps = evidence?.status === 'needs_human' ? evidence.missing.map((index) => `${required[index]}: no readable evidence`) : [];
+      const missing = unmet.length > 0 ? unmet.join('; ') : gaps.length > 0 ? gaps.join('; ') : 'no readable evidence';
       return { status: 'needs_human', classic: { code: 'workflow_floor_unmet', message: `The quality floor is not met before the commit (${missing}). Run the checks again with sf retry, or tell the Implementer what to do.` } };
     }
     return { status: 'pass' };

@@ -241,28 +241,38 @@ const NAMES = { summary: 'Summary', [SP]: 'Story Points', [SPE]: 'Story point es
 // An issue as getJiraIssue gives it with fields ["*all"] and expand "names".
 const jiraIssue = (fields: Record<string, unknown>, names: Record<string, unknown> = NAMES, key = KEY): Record<string, unknown> => ({ key, fields: { summary: 'Export', ...fields }, names });
 
-// The engine state file of a workspace under a state directory.
-async function putEngine(root: string, workspace: string, text: string): Promise<void> {
+// The engine state file of a workspace under a state directory, as written (putEngineText) or in
+// the strict schema src/workspace-engine.ts writes (putEngine).
+async function putEngineText(root: string, workspace: string, text: string): Promise<void> {
   await mkdir(join(root, 'workspace-engines'), { recursive: true });
   await writeFile(join(root, 'workspace-engines', `${workspace}.json`), text);
 }
+const engineText = (workspace: string, mode: 'classic' | 'workflow'): string => {
+  const at = '2026-12-12T10:00:00.000Z';
+  return JSON.stringify(mode === 'classic'
+    ? { schema_version: 1, workspace, mode, revision: 0, history: [] }
+    : { schema_version: 1, workspace, mode, revision: 1, history: [{ mode, revision: 1, at, actor: 'user', via: 'cli', canaries: [`C-1@${at}`, `C-2@${at}`] }] });
+};
+const putEngine = (root: string, workspace: string, mode: 'classic' | 'workflow'): Promise<void> => putEngineText(root, workspace, engineText(workspace, mode));
 
-test('readWorkspaceEngine: classic without a usable state file or for an invalid name; workflow by mode alone, other keys ignored, each workspace its own', async () => {
+test('readWorkspaceEngine: classic without a usable state file, for settings outside the strict schema (the old {"mode"} shape included) or for an invalid name; workflow from strict settings alone, each workspace its own', async () => {
   const root = await mkdtemp(join(tmpdir(), 'sf-engine-'));
   try {
     assert.equal(await readWorkspaceEngine('app', root), 'classic');
     await mkdir(join(root, 'workspace-engines'));
     assert.equal(await readWorkspaceEngine('app', root), 'classic');
-    for (const text of ['', 'not json', '[]', 'null', '"workflow"', '{}', '{"mode":"Workflow"}', '{"mode":1}', '{"mode":["workflow"]}', '{"engine":"workflow"}']) {
-      await putEngine(root, 'app', text);
+    for (const text of ['', 'not json', '[]', 'null', '"workflow"', '{}', '{"mode":"Workflow"}', '{"mode":1}', '{"mode":["workflow"]}', '{"engine":"workflow"}',
+      '{"mode":"workflow"}', '{"mode":"workflow","since":"2026-12-12","approved_by":"user","comparisons":20}', JSON.stringify({ ...JSON.parse(engineText('app', 'workflow')), extra: true }),
+      engineText('web', 'workflow')]) {
+      await putEngineText(root, 'app', text);
       assert.equal(await readWorkspaceEngine('app', root), 'classic', text);
     }
-    await putEngine(root, 'app', '{"mode":"workflow","since":"2026-12-12","approved_by":"user","comparisons":20}');
+    await putEngine(root, 'app', 'workflow');
     assert.equal(await readWorkspaceEngine('app', root), 'workflow');
-    await putEngine(root, 'web', '{"mode":"classic","extra":true}');
+    await putEngine(root, 'web', 'classic');
     assert.deepEqual([await readWorkspaceEngine('web', root), await readWorkspaceEngine('other', root), await readWorkspaceEngine('constructor', root)], ['classic', 'classic', 'classic']);
     // A name that is not a workspace name is classic before any file is read, its file there or not.
-    await putEngine(root, 'App', '{"mode":"workflow"}');
+    await putEngineText(root, 'App', engineText('App', 'workflow'));
     for (const name of ['App', '', '../workspace-engines/app', 'app/..', '-app']) {
       assert.equal(await readWorkspaceEngine(name, root), 'classic', name);
     }
@@ -392,9 +402,9 @@ test('end to end through sf serve: a workflow workspace reads the estimate from 
     },
   }, env.config);
   for (const name of ['app', 'named', 'denied']) {
-    await putEngine(env.state, name, '{"mode":"workflow"}');
+    await putEngine(env.state, name, 'workflow');
   }
-  await putEngine(env.state, 'classic', '{"mode":"classic","note":"not yet"}');
+  await putEngine(env.state, 'classic', 'classic');
   const get = (key: string) => ({ tool: 'mcp__atlassian__getJiraIssue', input: { cloudId: SITE, issueIdOrKey: key, fields: ['*all'], expand: 'names' } });
   const read = (key: string) => ({ tool: 'mcp__atlassian__executeRead', input: { cloudId: SITE, name: 'getJiraIssue', inputs: { issueIdOrKey: key, fields: ['*all'], expand: 'names' } } });
   const comments = (key: string) => ({ tool: 'mcp__atlassian__listJiraIssueComments', input: { cloudId: SITE, issueIdOrKey: key } });
@@ -480,7 +490,7 @@ test('sf serve: Create writes the estimate into a workflow skeleton; write_task 
   const env = await newEnv('jira-points-writes', { SF_TASK_CHECK_AUTO: 'on' });
   const [app, plain] = [await newRepo(env, 'points-writes-app', false), await newRepo(env, 'points-writes-plain', false)];
   await saveRegistry({ workspaces: { app: { read_checkout: app }, plain: { read_checkout: plain } } }, env.config);
-  await putEngine(env.state, 'app', '{"mode":"workflow"}');
+  await putEngine(env.state, 'app', 'workflow');
   const file = (repo: string, ticket: string): string => join(repo, '.software-factory', `${ticket}.md`);
   const saved = (repo: string, ticket: string): Promise<string> => readFile(file(repo, ticket), 'utf8');
   const served = await serve(env);
@@ -579,8 +589,8 @@ test('Create and the writer read the engine under their JobStore\'s state direct
   const repo = await newRepo(env, 'points-roots-app', false);
   await saveRegistry({ workspaces: { app: { read_checkout: repo } } }, env.config);
   const [workflowRoot, classicRoot] = [join(env.home, 'workflow-state'), join(env.home, 'classic-state')];
-  await putEngine(workflowRoot, 'app', '{"mode":"workflow"}');
-  await putEngine(classicRoot, 'app', '{"mode":"classic"}');
+  await putEngine(workflowRoot, 'app', 'workflow');
+  await putEngine(classicRoot, 'app', 'classic');
   const saved = process.env.SF_STATE_DIR;
   // The environment's state directory says classic; the JobStore's says workflow.
   process.env.SF_STATE_DIR = classicRoot;
@@ -615,7 +625,7 @@ test('the writer: concurrent plan writes over an estimate are serialized, each c
   const env = await newEnv('jira-points-concurrent');
   const repo = await newRepo(env, 'points-concurrent-app', false);
   await saveRegistry({ workspaces: { app: { read_checkout: repo } } }, env.config);
-  await putEngine(env.state, 'app', '{"mode":"workflow"}');
+  await putEngine(env.state, 'app', 'workflow');
   const jobs = new JobStore(env.state);
   const workspace = await resolveWorkspace('app', env.config);
   await writeTask(workspace, 'ABC-1', skeleton('ABC-1', '# Jira estimate ABC-1: 4\npoints: 5\n'), jobs);
@@ -637,7 +647,7 @@ test('the writer checks the text it writes: a plan over MAX_TASK_BYTES only thro
   const env = await newEnv('jira-points-final-text');
   const [app, plain] = [await newRepo(env, 'points-final-app', false), await newRepo(env, 'points-final-plain', false)];
   await saveRegistry({ workspaces: { app: { read_checkout: app }, plain: { read_checkout: plain } } }, env.config);
-  await putEngine(env.state, 'app', '{"mode":"workflow"}');
+  await putEngine(env.state, 'app', 'workflow');
   const jobs = new JobStore(env.state);
   const estimate = '# Jira estimate ABC-1: 4\npoints: 5\n';
   // Stale comments of the ticket, more than MAX_TASK_BYTES of them in all.

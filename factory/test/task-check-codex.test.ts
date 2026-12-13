@@ -306,7 +306,10 @@ test('CC-5: sf check-task with the Codex check: Codex runs once beside the Claud
 test('SF-379: in a workflow workspace the Claude check estimates and Codex does not: Codex gets the full prompt without the instruction and the strict check output (an estimate of its own fails its part); the proposal is Claude\'s', async () => {
   const { env, content } = await codexEnv('codex-points', 'X-9');
   await mkdir(join(env.state, 'workspace-engines'), { recursive: true });
-  await writeFile(join(env.state, 'workspace-engines', 'app.json'), '{"mode":"workflow"}');
+  await writeFile(join(env.state, 'workspace-engines', 'app.json'), JSON.stringify({
+    schema_version: 1, workspace: 'app', mode: 'workflow', revision: 1,
+    history: [{ mode: 'workflow', revision: 1, at: '2026-12-12T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T09:00:00.000Z', 'C-2@2026-12-12T09:00:00.000Z'] }],
+  }));
   const estimate = { points: 3, split: false, reason: 'One module.' };
   await reviewScript(env, [{ output: { ...CLAUDE, points_estimate: estimate } }, { output: { ...CLAUDE, points_estimate: estimate } }]);
   await codexScript(env, [{ output: CODEX }, { output: { ...CODEX, points_estimate: estimate } }]);

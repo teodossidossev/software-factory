@@ -9,19 +9,28 @@ import { rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { STEPS } from '../src/live-smoke.js';
+import { LEGS, STEPS } from '../src/live-smoke.js';
 import { socketProbeScript } from '../src/smoke-probe.js';
-import { bwrapLog, fakeCodex } from './support/harness.js';
-import { cleanScripts, onlyChecksDir, smoke, statuses } from './support/live-smoke.js';
+import { bwrapLog, type Env } from './support/harness.js';
+import { cleanScripts, onlyChecksDir, parseRun, smoke, statuses } from './support/live-smoke.js';
 
-test('SF_SANDBOX=off: the Sandbox step is a SKIP that counts as a pass, the last line says the sandbox was not checked, exit 0', async () => {
+test('SF_SANDBOX=off: the Sandbox steps of both legs are SKIPs that count as a pass, the last line says the sandbox was not checked, exit 0', async () => {
   const ran = await smoke('smoke-sandbox-off', [], cleanScripts, { SF_SANDBOX: 'off' });
   assert.equal(ran.code, 0, ran.stdout + ran.stderr);
-  assert.deepEqual(statuses(ran), STEPS.map((step) => (step === 'Sandbox' || step === 'Gate sandbox' ? 'SKIP' : 'PASS')), ran.stdout);
-  assert.equal(ran.rows.get('Gate sandbox')!.detail, 'sandbox off');
-  assert.equal(ran.rows.get('Sandbox')!.detail, 'sandbox off');
-  assert.match(ran.stdout, /\nsmoke: PASS \(sandbox not checked\), cost \d+\.\d{4} USD, gate 1100 tokens\n$/);
+  for (const leg of LEGS) {
+    assert.deepEqual(statuses(ran, leg), STEPS.map((step) => (step === 'Sandbox' || step === 'Gate sandbox' ? 'SKIP' : 'PASS')), ran.stdout);
+    assert.equal(ran.legs[leg].get('Gate sandbox')!.detail, 'sandbox off');
+    assert.equal(ran.legs[leg].get('Sandbox')!.detail, 'sandbox off');
+  }
+  assert.match(ran.stdout, /\nsmoke: PASS \(sandbox not checked\), cost \d+\.\d{4} USD, gate 2200 tokens\n$/);
 });
+
+// The fake bwrap's runs of the classic leg's Gate sandbox step: its own commands (ls, cat, the node
+// probe), not the gate's or a test command's (sf serve goes on with the job until Cleanup), and not
+// the workflow leg's.
+async function classicGateRuns(ran: { env: Env; dir: string }): Promise<Array<{ argv: string[] }>> {
+  return (await bwrapLog(ran.env)).filter((run) => ['ls', 'cat', process.execPath].includes(run.argv[run.argv.indexOf('--') + 1]!) && run.argv.join(' ').includes(`${ran.dir}/`));
+}
 
 test('Gate sandbox (SF-125): the canary read inside the gate\'s wrapper (a bwrap that hides nothing) FAILs the step, the later steps SKIP; the wrapper was the job\'s', async () => {
   const ran = await smoke('smoke-gate-sandbox-open', [], async (env) => {
@@ -32,8 +41,7 @@ test('Gate sandbox (SF-125): the canary read inside the gate\'s wrapper (a bwrap
   assert.deepEqual(statuses(ran), ['PASS', 'PASS', 'PASS', 'PASS', 'PASS', 'FAIL', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'PASS'], ran.stdout);
   assert.equal(ran.rows.get('Gate sandbox')!.detail, 'the gate\'s wrapper let through: cat of the canary env file exited 0, cat of the job\'s job.json under jobs/ exited 0');
   // The three commands, each inside the wrapper of the job's worktree, its iteration directory read-write last.
-  // The gate's own runs (sf serve goes on with the job until Cleanup) aside.
-  const runs = (await bwrapLog(ran.env)).filter((run) => run.argv[run.argv.indexOf('--') + 1] !== fakeCodex);
+  const runs = await classicGateRuns(ran);
   const worktree = join(ran.dir, 'worktrees', 'smoke', 'SMOKE-1');
   const iteration = join(ran.dir, 'state', 'jobs', 'smoke', 'SMOKE-1', 'iterations', '001');
   assert.deepEqual(runs.map((run) => run.argv.slice(run.argv.indexOf('--'))), [
@@ -55,7 +63,7 @@ test('Gate sandbox (SF-161): a wrapper without the socket filter (a bwrap that i
   assert.equal(ran.code, 1, ran.stdout + ran.stderr);
   assert.deepEqual(statuses(ran), ['PASS', 'PASS', 'PASS', 'PASS', 'PASS', 'FAIL', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP', 'PASS'], ran.stdout);
   assert.equal(ran.rows.get('Gate sandbox')!.detail, 'a Unix socket connected inside the gate\'s wrapper');
-  const runs = (await bwrapLog(ran.env)).filter((run) => run.argv[run.argv.indexOf('--') + 1] !== fakeCodex);
+  const runs = await classicGateRuns(ran);
   assert.equal(runs.length, 4);
   const probe = runs.at(-1)!.argv;
   const cut = probe.indexOf('--');
@@ -68,9 +76,9 @@ test('Gate sandbox (SF-161): a wrapper without the socket filter (a bwrap that i
 test('Gate sandbox (SF-125): a canary env file missing outside the wrapper FAILs the step: a hidden one would prove nothing', async () => {
   let removed = false;
   const ran = await smoke('smoke-gate-sandbox-missing', [], cleanScripts, {}, (text) => {
-    if (!removed && /^Setup: PASS/m.test(text)) {
+    if (!removed && /^classic\/Setup: PASS/m.test(text)) {
       removed = true;
-      void rm(join(text.split('\n')[0]!, 'config', 'auth.env'), { force: true });
+      void rm(join(parseRun(text).dirs.classic!, 'config', 'auth.env'), { force: true });
     }
   });
   assert.equal(ran.code, 1, ran.stdout + ran.stderr);

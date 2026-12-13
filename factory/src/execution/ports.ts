@@ -73,7 +73,7 @@ export interface SettingsPort {
   readonly maxRunning: (() => Promise<number>) | undefined;
   // ExecutionOptions.archiveTicket; undefined: none (the runner, a test without Setup).
   readonly archiveTicket: ((workspace: string, ticket: string) => Promise<Retired | undefined>) | undefined;
-  // The engine a job runs on: ExecutionOptions.engine, else jobEngine (classic). Absent in a port
+  // The engine a job runs on: ExecutionOptions.engine, else jobEngine (the claim's frozen engine). Absent in a port
   // made by hand (a test's): classic.
   readonly engine?: EngineSelector;
   // The workflow's gates at the classic boundaries (execution/workflow-dispatch-steps.ts); absent in a

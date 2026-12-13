@@ -323,6 +323,11 @@ const jobSchema = z.strictObject({
   // A workflow job's run left the workflow for the classic engine, for good: the checkpoint's superseded, mirrored (a quick
   // fix, a move, the classic recovery of an interrupted delivery step, an undeclared command's classic handler).
   workflow_superseded: z.enum(['quick_fix', 'move', 'delivery', 'command']).optional(),
+  // The engine the job was claimed on at Start or Restart (src/workspace-engine.ts's withClaimEngine), frozen for the run;
+  // absent: classic.
+  engine: z.enum(['classic', 'workflow']).optional(),
+  // A workflow canary's claim (sf start --workflow-canary): the workspace's classic engine revision it was claimed at.
+  canary_revision: z.number().int().min(0).optional(),
   // The ID of the last workflow decision this job's state change published, written in that change; a decision is published once.
   workflow_decision: z.string().min(1).optional(),
   // While a quick fix runs (sf quickfix, src/quick-fix.ts): where it came from, its baseline tree, the paths accepted before it.
@@ -643,19 +648,23 @@ export class JobStore {
     return parsed.data;
   }
 
-  // job.json written. A run pinned to the classic engine stays pinned, and a workflow decision once
-  // published stays marked: a write of the same run (its created_at) without workflow_superseded or
-  // workflow_decision keeps the one job.json holds.
+  // job.json written. A run pinned to the classic engine stays pinned, a workflow decision once
+  // published stays marked, and the claim's engine stays frozen: a write of the same run (its
+  // created_at) without workflow_superseded, workflow_decision, engine or canary_revision keeps the
+  // one job.json holds.
   async write(job: Job): Promise<void> {
     await this.#changing(job.workspace, job.ticket);
     const dir = this.dir(job.workspace, job.ticket);
     await mkdir(dir, { recursive: true, mode: 0o700 });
-    const held = job.workflow_superseded === undefined || job.workflow_decision === undefined ? await this.read(job.workspace, job.ticket).catch(() => undefined) : undefined;
+    const complete = job.workflow_superseded !== undefined && job.workflow_decision !== undefined && job.engine !== undefined && job.canary_revision !== undefined;
+    const held = complete ? undefined : await this.read(job.workspace, job.ticket).catch(() => undefined);
     const same = held?.created_at === job.created_at;
     const kept: Job = {
       ...job,
       ...(same && job.workflow_superseded === undefined && held.workflow_superseded !== undefined ? { workflow_superseded: held.workflow_superseded } : {}),
       ...(same && job.workflow_decision === undefined && held.workflow_decision !== undefined ? { workflow_decision: held.workflow_decision } : {}),
+      ...(same && job.engine === undefined && held.engine !== undefined ? { engine: held.engine } : {}),
+      ...(same && job.canary_revision === undefined && held.canary_revision !== undefined ? { canary_revision: held.canary_revision } : {}),
     };
     await writeFileAtomic(join(dir, 'job.json'), Buffer.from(`${JSON.stringify(jobSchema.parse(kept), null, 2)}\n`));
   }

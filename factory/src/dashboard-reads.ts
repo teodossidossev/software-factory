@@ -15,6 +15,7 @@ import { mergeRequestOverviewRead, mergeRequestThreadsRead, openMergeRequestsRea
 import { landedToday } from './digest-jobs.js';
 import { FactoryError } from './errors.js';
 import { sendJson, statusOf } from './http.js';
+import { ENGINE_STATUS, inspectWorkspaceEngine } from './workspace-engine.js';
 import { lineEntries, type StreamEntry, streamContext } from './job-stream.js';
 import type { Job, JobStore } from './jobs.js';
 import { readPins } from './pins.js';
@@ -148,6 +149,9 @@ export function readHandlers(ctx: DashboardContext) {
     { pattern: 'api/jobs/*/*/iterations/*/report', handler: jobRead((get, job) => iterationFile(get, job, 'report')) },
     { pattern: 'api/jobs/*/*/iterations/*/patch', handler: jobRead((get, job) => iterationFile(get, job, 'patch')) },
     { pattern: 'api/jobs/*/*/evidence', handler: jobRead(evidenceRead) },
+    // A workspace's engine, mode and revision, and the runs of the repeated canary=<ticket> as canaries
+    // (src/workspace-engine.ts), read-only; POST switches it (src/dashboard-posts.ts).
+    { pattern: 'api/workspaces/*/engine', when: (query) => [...query.keys()].every((key) => key === 'canary'), handler: ({ res, params: [workspace], query }) => engineRead(res, workspace!, query.getAll('canary')) },
     // A workspace's merge requests on its Git host, read when asked; a refusal as refuseRead says.
     { pattern: 'api/workspaces/*/merge-requests', when: noQuery, handler: ({ res, params }) => hostRead(res, openMergeRequestsRead(actions, params)) },
     { pattern: 'api/workspaces/*/merge-requests/*/threads', when: noQuery, handler: ({ res, params }) => hostRead(res, mergeRequestThreadsRead(actions, params)) },
@@ -178,6 +182,19 @@ export function readHandlers(ctx: DashboardContext) {
       return;
     }
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': PROTOTYPE_FRAME_CSP }).end(bytes);
+  }
+
+  // GET api/workspaces/<ws>/engine: the inspection, or the refusal with its code (ENGINE_STATUS's status).
+  async function engineRead(res: ServerResponse, workspace: string, canaries: string[]): Promise<void> {
+    try {
+      sendJson(res, 200, await inspectWorkspaceEngine(workspace, canaries, { root: ctx.stateDir }));
+    } catch (error) {
+      if (error instanceof FactoryError && Object.hasOwn(ENGINE_STATUS, error.code)) {
+        sendJson(res, ENGINE_STATUS[error.code]!, { ok: false, error: { code: error.code, message: error.message } });
+        return;
+      }
+      refuseRead(res, error);
+    }
   }
 
   async function hostRead(res: ServerResponse, found: Promise<unknown>): Promise<void> {

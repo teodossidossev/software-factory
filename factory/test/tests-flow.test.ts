@@ -134,8 +134,8 @@ test('a passing run reaches ready_for_human_review with ### Checks in the MR tex
     assert.deepEqual(await readCommandCheck(jobs, job, 'tests', tree, 'exit 0', 'completion', result!.attempt), {
       result: { stepId: 'tests', attempt: result!.attempt, status: 'pass', findings: [] }, disposition: 'fresh_pass', reason: null, floorEligible: true, attempt: current, evidenceAttempt: current,
     });
-    // The command printed nothing: no evidence to cite.
-    assert.deepEqual(await checkCommandEvidence(jobs, job, [await readCommandCheck(jobs, job, 'tests', tree, 'exit 0', 'completion', result!.attempt)]), { status: 'needs_human', reason: 'no_readable_evidence' });
+    // The command printed nothing: its empty log is the evidence cited.
+    assert.deepEqual(await checkCommandEvidence(jobs, job, [await readCommandCheck(jobs, job, 'tests', tree, 'exit 0', 'completion', result!.attempt)]), { status: 'pass', attempt: current, path: `evidence/tests/${result!.attempt}/output.log` });
     // The command ran through bwrap (the fake, first on PATH) with the sandbox's arguments.
     const runs = await bwrapLog(env);
     assert.equal(runs.length, 1, JSON.stringify(runs));

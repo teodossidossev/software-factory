@@ -257,8 +257,11 @@ test('E2E-2: a failure is an E2E Fix with the failing tests; the third is e2e_fa
     assert.deepEqual([acceptedCheck.disposition, acceptedCheck.result?.status, acceptedCheck.reason, acceptedCheck.floorEligible, acceptedCheck.evidenceAttempt], ['accepted_failure', 'pass', 'accepted_failure', true, failedAttempt]);
     const testsCheck = await readCommandCheck(proved.jobs, proved.job, 'tests', tree, 'exit 0', 'completion', (await record(env, 'tests', 3)).workflow_result.attempt);
     assert.equal(testsCheck.disposition, 'fresh_pass');
-    // Its evidence: the tests printed nothing, so the e2e failure's log is the first readable file.
-    assert.deepEqual(await checkCommandEvidence(proved.jobs, proved.job, [testsCheck, acceptedCheck]), { status: 'pass', attempt: failedAttempt, path: `evidence/e2e/${failedAttempt.attempt}/output.log` });
+    // Its evidence: each check its own, the tests' empty log (they printed nothing) and the e2e
+    // failure's log; the pass names the first check's.
+    const testsAttempt = testsCheck.evidenceAttempt!;
+    assert.deepEqual(await checkCommandEvidence(proved.jobs, proved.job, [testsCheck, acceptedCheck]), { status: 'pass', attempt: testsAttempt, path: `evidence/tests/${testsAttempt.attempt}/output.log` });
+    assert.deepEqual(await checkCommandEvidence(proved.jobs, proved.job, [acceptedCheck, testsCheck]), { status: 'pass', attempt: failedAttempt, path: `evidence/e2e/${failedAttempt.attempt}/output.log` });
   } finally {
     await stop(served);
   }

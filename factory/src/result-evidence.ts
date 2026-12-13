@@ -3,7 +3,7 @@
 // bounded to its last MAX_EVIDENCE_BYTES (OutputTail), cut to its first whole line, cleaned as the
 // classic records clean output, redacted as reviewer output is (Redactor.freeText) and kept as
 // evidence/<step>/<attempt>/output.log of the job's directory, mode 0600, beside the attempt's
-// result. Unless the output would be withheld (Redactor.withholds), the redaction cannot be built
+// result (empty for a test command that printed nothing). Unless the output would be withheld (Redactor.withholds), the redaction cannot be built
 // or the file cannot be written: then the result says so in omissions, with a fixed reason. The
 // write, for every attempt, a log or not: the attempt's id first, claimed by an exclusive mkdir of
 // its own folder (a taken id tries a fresh one), the log through a temp file and a rename, then the
@@ -276,7 +276,8 @@ const siteRedactor = async (site: ResultSite): Promise<Redactor> => new Redactor
 
 // Records one attempt of a command step: the redaction of its site (site.cwd: where the command
 // ran; redactor builds it), the attempt's folder claimed, its log (when the command printed
-// anything: kept, or an omission with its reason), an e2e run's report (keepArtifacts), then its
+// anything: kept, or an omission with its reason; a test command that printed nothing: an empty
+// log), an e2e run's report (keepArtifacts), then its
 // result under the claimed id only.
 // Never throws: a failure anywhere (a claim that cannot be made too) is logged as resultGapLine only
 // (log), and a result that could not be written takes its claimed folder with it. Returns the
@@ -298,7 +299,11 @@ export async function recordCommandResult(site: ResultSite, attempt: CommandAtte
     const own = await claim(jobDir, step, startedAt);
     claimed = own;
     const files: CommandFiles = { evidence: [], omissions: [] };
-    const kept = redactor === undefined || output === undefined || output.received === 0 ? undefined : logText(output, redactor);
+    // A test command that ran and printed nothing keeps an empty log: its run's only evidence, which
+    // the workflow's quality floor cites (an e2e run has its runner's summary; the others keep none).
+    const silent = output !== undefined && output.received === 0;
+    const kept = redactor === undefined || output === undefined ? undefined
+      : silent ? (step === 'tests' ? { text: '', cut: false } : undefined) : logText(output, redactor);
     if (redactor === undefined) {
       files.omissions.push({ kind: 'log', reason: 'redaction unavailable' });
     } else if (output !== undefined && output.received > 0 && kept === undefined) {

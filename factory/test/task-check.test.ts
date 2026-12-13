@@ -1104,9 +1104,13 @@ test('sf check-task (SF-317): keeps the checked text beside the record, 0600; a 
 
 // --- Proposed points (SF-379).
 
-const workflowEngine = async (env: Env, mode = 'workflow'): Promise<void> => {
+// The workspace app's engine, its settings in the strict schema src/workspace-engine.ts writes.
+const workflowEngine = async (env: Env, mode: 'classic' | 'workflow' = 'workflow'): Promise<void> => {
+  const at = '2026-12-12T10:00:00.000Z';
   await mkdir(join(env.state, 'workspace-engines'), { recursive: true });
-  await writeFile(join(env.state, 'workspace-engines', 'app.json'), JSON.stringify({ mode }));
+  await writeFile(join(env.state, 'workspace-engines', 'app.json'), JSON.stringify(mode === 'classic'
+    ? { schema_version: 1, workspace: 'app', mode, revision: 0, history: [] }
+    : { schema_version: 1, workspace: 'app', mode, revision: 1, history: [{ mode, revision: 1, at, actor: 'user', via: 'cli', canaries: [`C-1@${at}`, `C-2@${at}`] }] }));
 };
 const REASON = 'Two modules and their tests.';
 

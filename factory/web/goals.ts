@@ -4,7 +4,7 @@
 // and coverage, the user's actions by kind, the findings at Accept, the answers to the Implementer's
 // and the coordinator's questions with their times, the plan approvals, the findings of human MR
 // reviews and the recorded linked bugs, and below each week, on a click, its Tasks with their
-// timestamps; then the chosen workspace's budget calibration, the coverage and the scan's omissions.
+// engine and timestamps; then the same weeks by engine (classic and workflow cohorts); then the chosen workspace's budget calibration, the coverage and the scan's omissions.
 // It reuses the Stats page's table, section and format helpers (reports.js).
 // A classic script, loaded in order with defer, sharing the page's globals with the others. This
 // file has no import or export on purpose: the compiler keeps it a script, so its top-level names
@@ -124,11 +124,38 @@ const glLinkedBugs = (week: GoalsWeek): string => {
 // A Task's plan approvals: how many, and when.
 const glApprovals = (ticket: GoalsTicket): string => (ticket.plan_approval_count === 0 ? '0' : `${ticket.plan_approval_count} (${ticket.plan_approval_times.map(glTime).join(', ')})`);
 
+// The engines in words.
+const GL_ENGINES: Record<GoalsEngine, string> = { classic: 'Classic', workflow: 'Workflow' };
+
+// The weeks by engine: per week, newest first, one row per cohort, each over its own Tasks (its
+// points, coverage, findings of human MR reviews and linked bugs counted among them only).
+function glEngines(data: GoalsPayload): HTMLElement {
+  const section = stSection('By engine');
+  section.append(el('p', 'muted fs13', 'Each Task counts under the engine of the run that first landed it. A cohort\'s per-point values, coverage, findings and bugs are over its own Tasks only.'));
+  const head = ['Week', 'Engine', 'Tasks', 'Points', 'Write → landing', 'Write → ready', 'Claude USD', 'Claude tokens', 'Codex tokens', 'Findings of human MR reviews', 'Recorded linked bugs'];
+  const rows: Array<Array<string | Node>> = [];
+  data.weeks.forEach((all, index) => {
+    for (const engine of ['classic', 'workflow'] as const) {
+      const week = data.engines[engine][index];
+      if (week === undefined || week.week !== all.week) {
+        continue;
+      }
+      rows.push([
+        week.week, GL_ENGINES[engine], String(week.completed), `${week.points} (${week.pointed} of ${week.completed} pointed)`,
+        glSeries(week.to_merge, stDuration), glSeries(week.to_ready, stDuration), glSeries(week.claude_usd, stMoney), glSeries(week.claude_tokens, stTokens), glSeries(week.codex_tokens, stTokens),
+        glHumanFindings(week), glLinkedBugs(week),
+      ]);
+    }
+  });
+  section.append(stTable(head, rows));
+  return section;
+}
+
 // A week's Tasks with their timestamps.
 function glTickets(week: GoalsWeek): HTMLElement {
-  const head = ['Task', 'Points', 'Runs', 'First Task write', 'First ready', 'Observed landing', 'Exact host merge time', 'Write → ready', 'Write → landing', 'Claude USD', 'Claude tokens', 'Codex tokens', 'Say / Settle / Accept / Quick fix', 'Findings at Accept', 'Implementer answers', 'Coordinator answers', 'Plan approvals'];
+  const head = ['Task', 'Engine', 'Points', 'Runs', 'First Task write', 'First ready', 'Observed landing', 'Exact host merge time', 'Write → ready', 'Write → landing', 'Claude USD', 'Claude tokens', 'Codex tokens', 'Say / Settle / Accept / Quick fix', 'Findings at Accept', 'Implementer answers', 'Coordinator answers', 'Plan approvals'];
   return stTable(head, week.tickets.map((ticket) => [
-    `${ticket.workspace}/${ticket.ticket}`, ticket.points === null ? 'no points' : String(ticket.points), String(ticket.runs), glTime(ticket.first_write), glTime(ticket.first_ready),
+    `${ticket.workspace}/${ticket.ticket}`, GL_ENGINES[ticket.engine], ticket.points === null ? 'no points' : String(ticket.points), String(ticket.runs), glTime(ticket.first_write), glTime(ticket.first_ready),
     `${glTime(ticket.landed_at)} (${ticket.landing === 'merge_request' ? 'merge request' : 'on the target'})`,
     // The host's own string, as it wrote it.
     ticket.merged_at ?? 'Unknown',
@@ -302,7 +329,7 @@ function renderGoals(): void {
       card.append(el('p', 'fs13', 'No data yet: no Task has an observed landing.'));
       body.append(card);
     } else {
-      body.append(glWeeks(data));
+      body.append(glWeeks(data), glEngines(data));
     }
     body.append(glBudget(data), ...glCoverage(data));
   }

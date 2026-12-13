@@ -70,6 +70,9 @@ export interface JobFacts {
   created_at: string;
   // The points frozen in job.json; null for an unpointed or legacy job.
   points: TaskPoints | null;
+  // The engine frozen in job.json at the claim (ADR 0006); the reader sets it, classic for a
+  // job.json without one. A facts object without it counts as classic.
+  engine?: 'classic' | 'workflow';
   // job.json says its merge request was merged.
   mr_merged: boolean;
   // That merged merge request (host, number, URL) with the host's merge time when job.json holds a
@@ -511,7 +514,8 @@ export class GoalsRecords {
     const findings = (await readFindings(jobs.dir(workspace, name))) ?? null;
     return {
       findings,
-      workspace, dir: name, archived: dir.archived, ticket: job.ticket, created_at: job.created_at, points: job.points ?? null, mr_merged: job.mr?.state === 'merged',
+      workspace, dir: name, archived: dir.archived, ticket: job.ticket, created_at: job.created_at, points: job.points ?? null,
+      engine: job.engine ?? 'classic', mr_merged: job.mr?.state === 'merged',
       mr: job.mr?.state === 'merged' ? { host: job.mr.host, number: job.mr.number, url: job.mr.url, merged_at: mergeTime(job.mr.merged_at) ?? null } : null, user_actions: job.user_actions === true, actions_gap: gap,
       events: events.status, ...events.facts, accept_files: acceptFiles, attempts, ledger_settlements: settlements, say_decisions: sayDecisions, unreadable,
     };

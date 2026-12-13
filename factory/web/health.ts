@@ -1,6 +1,7 @@
 // health.js, the health checks of the top bar's factory pill, built from web/health.ts into
 // dist/web/: its dot is red when a health check is down ("N down"), else yellow while one is being
-// recovered ("recovering"), else green ("off", not configured, counts as green), grey with no
+// recovered ("recovering"), else yellow while one warns ("warning": no usable classic proof, or one
+// more than 24 hours old), else green ("off", not configured, counts as green), grey with no
 // words before the first checks; its title and accessible label say the same in words. A click opens
 // the popover under it: "N of M checks down · checked <age>", the failing checks with their detail
 // and since, then the passing ones one line each, read again from api/health; the popover's run
@@ -43,10 +44,15 @@ function healthLight(): { colour: 'red' | 'yellow' | 'green' | 'unknown'; short:
   if (of('recovering').length > 0) {
     return { colour: 'yellow', short: 'recovering', words: `Factory health: recovering: ${labels('recovering')}` };
   }
+  if (of('warning').length > 0) {
+    return { colour: 'yellow', short: 'warning', words: `Factory health: warning: ${labels('warning')}` };
+  }
   return { colour: 'green', short: '', words: 'Factory health: everything works' };
 }
 
-const FAILING: readonly HealthStatus[] = ['down', 'recovering'];
+// The checks shown with their detail and since: down, recovering and warning (the Classic engine's
+// proof time and source, or why there is none).
+const FAILING: readonly HealthStatus[] = ['down', 'recovering', 'warning'];
 
 // "since 10:43" today, "since 2026-11-08 10:43" before; the exact moment in its title.
 function sinceEl(ts: unknown): HTMLElement {

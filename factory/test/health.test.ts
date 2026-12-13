@@ -3,7 +3,8 @@
 // job past its test limit, a stuck queue, ...), the guard that keeps a failing or hanging check from
 // its caller, sf serve's monitor (since, the change callback, one notification down and one ok
 // again for a check down NOTIFY_AFTER_MS, none for a shorter outage: SF-183), the reaper before
-// each sandboxes check (SF-154), and sf health's exit codes and --json.
+// each sandboxes check (SF-154), the classic engine's proof (a silent yellow warning past 24 hours),
+// and sf health's exit codes and --json.
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -13,9 +14,10 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { checkForgeToken, chooseForge, type ForgeChoice, forgeSettings } from '../src/forge.js';
 import {
-  checkDigest, checkDisk, checkJobs, checkLogins, checkMcp, checkQueue, checkRemote, checkSandboxes, checkTunnel, checkTunnelCli, type CommandRunner, fetchText, forgeTargets, guarded,
-  HEALTH_CHECKS, type HealthCheck, healthExitCode, healthLines, HealthMonitor, type HealthStatus, metricValue, NOTIFY_AFTER_MS, type QueueFacts, runChecks,
+  checkClassicEngine, checkDigest, checkDisk, checkJobs, checkLogins, checkMcp, checkQueue, checkRemote, checkSandboxes, checkTunnel, checkTunnelCli, type CommandRunner, fetchText, forgeTargets, guarded,
+  HEALTH_CHECKS, type HealthCheck, healthExitCode, healthLines, HealthMonitor, type HealthStatus, metricValue, NOTIFY_AFTER_MS, overall, type QueueFacts, runChecks,
 } from '../src/health.js';
+import { CLASSIC_PROOF_MAX_AGE_MS, type ClassicProofRead, recordClassicProof } from '../src/classic-proof.js';
 import type { Job } from '../src/jobs.js';
 import { localTime } from '../src/local-time.js';
 import type { Notification } from '../src/notify.js';
@@ -440,11 +442,15 @@ test('guarded: a check that throws is down with its error; one that hangs is dow
 
 const check = (status: HealthStatus): HealthCheck => ({ id: 'mcp', label: 'MCP endpoint', status, detail: '', since: iso(NOW) });
 
-test('sf health\'s exit code: 0 all ok or off (off is never red), 3 any recovering and none down, 1 any down', () => {
+test('sf health\'s exit code: 0 all ok or off (off is never red), 3 any recovering or warning and none down, 1 any down', () => {
   assert.equal(healthExitCode([check('ok'), check('off')]), 0);
   assert.equal(healthExitCode([check('off')]), 0);
   assert.equal(healthExitCode([check('ok'), check('recovering')]), 3);
+  assert.equal(healthExitCode([check('ok'), check('warning')]), 3);
+  assert.equal(overall([check('ok'), check('warning')]), 'yellow');
   assert.equal(healthExitCode([check('recovering'), check('down')]), 1);
+  assert.equal(healthExitCode([check('warning'), check('down')]), 1, 'down takes precedence over a warning');
+  assert.equal(overall([check('down'), check('warning')]), 'red');
   assert.deepEqual(healthLines([{ ...check('down'), detail: 'refused' }]), ['DOWN       MCP endpoint  refused']);
 });
 
@@ -456,7 +462,83 @@ test('runChecks: one result per check in the fixed order, since the run\'s time;
   assert.deepEqual(results.map((result) => result.id), HEALTH_CHECKS.map((one) => one.id));
   assert.ok(results.every((result) => result.since === at.toISOString()));
   const byId = Object.fromEntries(results.map((result) => [result.id, result.status]));
-  assert.deepEqual(byId, { mcp: 'ok', tunnel: 'off', 'tunnel-cli': 'off', jobs: 'ok', queue: 'down', remote: 'off', logins: 'ok', disk: 'ok', sandboxes: 'ok', digest: 'off' });
+  assert.deepEqual(byId, { mcp: 'ok', tunnel: 'off', 'tunnel-cli': 'off', jobs: 'ok', queue: 'down', remote: 'off', logins: 'ok', disk: 'ok', sandboxes: 'ok', digest: 'off', 'classic-engine': 'ok' });
+  assert.equal(results.find((result) => result.id === 'classic-engine')!.label, 'Classic engine');
+});
+
+test('classic-engine: ok naming the proof\'s UTC time and source up to exactly 24 hours; warning one millisecond later, without a proof and with an unusable one; never down', () => {
+  const proof = (source: 'smoke' | 'job', at: number): ClassicProofRead => ({ kind: 'proof', proof: { schema_version: 1, completed_at: iso(at), source, ...(source === 'job' ? { job: 'app/T-1' } : {}) } });
+  assert.deepEqual(checkClassicEngine(proof('smoke', NOW - CLASSIC_PROOF_MAX_AGE_MS), NOW), { status: 'ok', detail: `last classic proof ${iso(NOW - 24 * 60 * MIN)} (sf smoke)` });
+  assert.deepEqual(checkClassicEngine(proof('job', NOW - MIN), NOW), { status: 'ok', detail: `last classic proof ${iso(NOW - MIN)} (job app/T-1)` });
+  assert.deepEqual(checkClassicEngine(proof('smoke', NOW - CLASSIC_PROOF_MAX_AGE_MS - 1), NOW), { status: 'warning', detail: `last classic proof ${iso(NOW - CLASSIC_PROOF_MAX_AGE_MS - 1)} (sf smoke), older than 24 hours` });
+  assert.deepEqual(checkClassicEngine({ kind: 'absent' }, NOW), { status: 'warning', detail: 'no classic proof yet: no passing classic job or sf smoke recorded' });
+  assert.deepEqual(checkClassicEngine({ kind: 'unusable', reason: 'the proof file is not JSON' }, NOW), { status: 'warning', detail: 'no usable classic proof: the proof file is not JSON' });
+});
+
+test('HealthMonitor: a classic-engine warning is yellow and silent: no notification however long it lasts, no outage that a later down would count', async () => {
+  let clock = NOW;
+  let read: ClassicProofRead = { kind: 'absent' };
+  let failing = false;
+  const sent: Notification[] = [];
+  const monitor = new HealthMonitor(deps(() => new Date(clock), {
+    classicProof: async () => {
+      if (failing) {
+        throw new Error('EIO');
+      }
+      return read;
+    },
+  }), { notify: async (notification) => sent.push(notification) });
+  const classic = (): HealthCheck => monitor.list().find((one) => one.id === 'classic-engine')!;
+  for (let passes = 0; passes <= 2 * NOTIFY_AFTER_MS / 30_000; passes += 1) {
+    await monitor.check();
+    assert.equal(classic().status, 'warning');
+    clock += 30_000;
+  }
+  assert.equal(classic().since, iso(NOW), 'one warning since its first pass');
+  assert.equal(overall(monitor.list()), 'yellow');
+  assert.deepEqual(sent, [], 'a warning sends no notification');
+  // A check that fails to run is down (guarded): its outage starts then, not at the first warning.
+  failing = true;
+  await monitor.check();
+  assert.equal(classic().status, 'down');
+  clock += 30_000;
+  await monitor.check();
+  assert.deepEqual(sent, [], 'a down after a long warning is not notified at once');
+  failing = false;
+  read = { kind: 'proof', proof: { schema_version: 1, completed_at: iso(clock), source: 'smoke' } };
+  await monitor.check();
+  assert.equal(classic().status, 'ok');
+  assert.deepEqual(sent, []);
+  // Down long enough to be notified, then a warning, then ok: the warning sends nothing and keeps the
+  // notified outage, so the back notification still comes once it is ok; a down again in between is
+  // not notified twice.
+  failing = true;
+  for (let passes = 0; passes <= NOTIFY_AFTER_MS / 30_000 + 1; passes += 1) {
+    clock += 30_000;
+    await monitor.check();
+  }
+  // Read through a function: the deepEqual above narrowed sent to never[].
+  const notes = (): Notification[] => sent;
+  assert.equal(notes().length, 1, 'the down notification');
+  const down = notes()[0]!.title;
+  failing = false;
+  read = { kind: 'absent' };
+  clock += 30_000;
+  await monitor.check();
+  assert.equal(classic().status, 'warning');
+  failing = true;
+  clock += 30_000;
+  await monitor.check();
+  failing = false;
+  clock += 30_000;
+  await monitor.check();
+  assert.equal(notes().length, 1, 'a warning and a down again after a notified outage send nothing');
+  read = { kind: 'proof', proof: { schema_version: 1, completed_at: iso(clock), source: 'smoke' } };
+  clock += 30_000;
+  await monitor.check();
+  assert.equal(classic().status, 'ok');
+  assert.equal(notes().length, 2, 'the back notification of the notified outage');
+  assert.notEqual(notes()[1]!.title, down);
 });
 
 test('HealthMonitor: since moves on a status change only; the change callback on a status change; the list shows a check down from its first pass, and a check down for one minute is not notified; logins hourly', async () => {
@@ -586,7 +668,15 @@ test('sf health computes the checks without sf serve: one row per check, --json 
   assert.equal(rows.code, 1);
   assert.equal(rows.stdout.trim().split('\n').length, HEALTH_CHECKS.length);
   assert.match(rows.stdout, /^DOWN {7}MCP endpoint/m);
+  // No classic proof in the state directory: the Classic engine warns (down still decides the exit).
+  assert.equal(status['classic-engine'], 'warning');
+  assert.match(rows.stdout, /^WARNING {4}Classic engine +no classic proof yet: no passing classic job or sf smoke recorded$/m);
   once(rows.stderr);
+  // A fresh proof: the row names its UTC time and source.
+  const at = new Date();
+  await recordClassicProof(env.state, { completedAt: at, source: 'job', job: 'app/T-1' });
+  const proved = JSON.parse((await runCli(env, ['health', '--json'])).stdout) as HealthCheck[];
+  assert.deepEqual(proved.find((one) => one.id === 'classic-engine'), { id: 'classic-engine', label: 'Classic engine', status: 'ok', detail: `last classic proof ${at.toISOString()} (job app/T-1)`, since: proved[0]!.since });
   const usage = await runCli(env, ['health', 'extra']);
   assert.equal(usage.code, 2);
 });

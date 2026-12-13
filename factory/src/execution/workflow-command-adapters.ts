@@ -1,6 +1,6 @@
 // The command steps (the workspace's tests and e2e command) as the workflow engine will read them,
 // while the classic routing still drives every job: what a completed or bypassed run proves
-// (readCommandCheck), the evidence a check that meets the quality floor cites
+// (readCommandCheck), the evidence each check that meets the quality floor cites
 // (checkCommandEvidence), and MR preparation's continuation from the tests through the e2e step to
 // the MR text turn (continueCommandChecks). The readers write nothing; they read the classic record
 // of the job's iteration (<check>-<N>.json), its attachment (TestsRecord.workflow_result: the id of
@@ -43,9 +43,10 @@ export type CommandCheck = {
   attempt?: AttemptRef;
   evidenceAttempt?: AttemptRef;
 };
-// The evidence check: the first readable evidence file of the floor-eligible checks, or why none.
+// The evidence check: every required check cites a readable evidence file (the pass names the
+// first check's), or the positions of the checks that do not.
 export type EvidenceCheck = { status: 'pass'; attempt: AttemptRef; path: string }
-  | { status: 'needs_human'; reason: 'no_readable_evidence' };
+  | { status: 'needs_human'; reason: 'no_readable_evidence'; missing: number[] };
 
 // A classic record's attachment as read back.
 interface Attachment {
@@ -263,25 +264,34 @@ async function citedResult(jobs: JobStore, job: Job, attempt: AttemptRef, cited:
   return found.source !== undefined && sameSource(found.source, { iteration: cited.iteration, attempt: cited.attempt }) ? found.original : undefined;
 }
 
-// The evidence the floor-eligible checks cite: for each, in the order given, the result it cites
-// once the check still holds (citedResult), and in that result's order the first evidence file
-// evidenceBytes can read (a regular file in the attempt's own folder, no link on the way); its
-// attempt and path only. needs_human (no_readable_evidence) when none is readable.
-export async function checkCommandEvidence(jobs: JobStore, job: Job, checks: readonly CommandCheck[]): Promise<EvidenceCheck> {
+// The evidence of one floor-eligible check: the result it cites once the check still holds
+// (citedResult), and in that result's order the first evidence file evidenceBytes can read (a
+// regular file in the attempt's own folder, no link on the way). An empty file counts for the
+// tests (a test command that printed nothing keeps an empty log), never for the e2e specs.
+async function checkEvidence(jobs: JobStore, job: Job, check: CommandCheck): Promise<{ attempt: AttemptRef; path: string } | undefined> {
+  const { attempt, evidenceAttempt: cited } = check;
+  const result = !check.floorEligible || check.result === null || attempt === undefined || cited === undefined ? undefined : await citedResult(jobs, job, attempt, cited);
+  if (result === undefined || cited === undefined) {
+    return undefined;
+  }
   const jobDir = jobs.dir(job.workspace, job.ticket);
-  for (const check of checks) {
-    const { attempt, evidenceAttempt: cited } = check;
-    const result = !check.floorEligible || check.result === null || attempt === undefined || cited === undefined ? undefined : await citedResult(jobs, job, attempt, cited);
-    if (result === undefined || cited === undefined) {
-      continue;
-    }
-    for (const entry of result.evidence) {
-      if ((await evidenceBytes(jobDir, result, entry.path)) !== undefined) {
-        return { status: 'pass', attempt: { step: cited.step, iteration: cited.iteration, attempt: cited.attempt }, path: entry.path };
-      }
+  for (const entry of result.evidence) {
+    const bytes = await evidenceBytes(jobDir, result, entry.path);
+    if (bytes !== undefined && (bytes.length > 0 || cited.step === 'tests')) {
+      return { attempt: { step: cited.step, iteration: cited.iteration, attempt: cited.attempt }, path: entry.path };
     }
   }
-  return { status: 'needs_human', reason: 'no_readable_evidence' };
+  return undefined;
+}
+
+// The evidence the required checks cite: every check, in the order given, must cite a readable file
+// of its own (checkEvidence); the pass names the first check's. needs_human (no_readable_evidence)
+// with missing, the positions of the checks without one, when any has none, and for no check at all.
+export async function checkCommandEvidence(jobs: JobStore, job: Job, checks: readonly CommandCheck[]): Promise<EvidenceCheck> {
+  const found = await Promise.all(checks.map((check) => checkEvidence(jobs, job, check)));
+  const missing = found.flatMap((each, index) => (each === undefined ? [index] : []));
+  const first = found[0];
+  return missing.length > 0 || first === undefined ? { status: 'needs_human', reason: 'no_readable_evidence', missing } : { status: 'pass', ...first };
 }
 
 // MR preparation from its command steps on: the test command's run unless the iteration's tests are

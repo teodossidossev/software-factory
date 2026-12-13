@@ -17,9 +17,12 @@
 // when the outcome was not recorded. The key names the effect whatever the attempt: the canonical
 // SHA-256 (src/workflow-snapshot.ts's canonicalSha256) of the intent's fields but key and attempt.
 import { z } from 'zod';
-import { ATTEMPT_ID, RESULT_SEVERITIES, RESULT_STATUSES } from './review-results.js';
+import type { DeliveryResultRef } from './review-result-store.js';
+import { ATTEMPT_ID, DELIVERY_STEPS, type DeliveryStep, RESULT_SEVERITIES, RESULT_STATUSES, RESULT_STEPS, type ResultStep } from './review-results.js';
+import type { CommandSource } from './test-command.js';
 import type { LimitProvider } from './usage-limit.js';
 import type { WorkflowContext, WorkflowDecision, WorkflowPosition, WorkflowResult } from './workflow-evaluator.js';
+import type { ChildAttempts, ParallelCompletion, ParallelPlan } from './workflow-parallel.js';
 import { CAP_SETTINGS } from './workflow-schema.js';
 import { canonicalSha256, isRecord, SHA256, stateError } from './workflow-snapshot.js';
 
@@ -39,6 +42,19 @@ export interface SessionReference {
   reference: string;
 }
 
+// The unified result an attempt's adapter published, bound by its canonical path relative to the
+// job's folder (src/review-result-store.ts's helpers), its step and iteration, and the lowercase
+// SHA-256 of the sidecar's bytes as read when it was bound.
+export type BoundResultRef = DeliveryResultRef & { step: ResultStep | DeliveryStep; iteration: number; sha256: string };
+
+// The user's Accept over a proved failure: when, the stop's code it answered, and the attempt of
+// the unified result it accepts (the attempt's own adapterAttempt, or a joined child's).
+export interface AcceptRecord {
+  at: string;
+  code: string;
+  targetAttempt: string;
+}
+
 export interface AttemptRecord {
   stepId: string;
   startedAt: string;
@@ -46,7 +62,27 @@ export interface AttemptRecord {
   disposition: 'active' | 'interrupted' | 'completed';
   // Files the attempt kept, relative to the job's folder.
   artifacts: string[];
+  // The unified result's attempt id the adapter published (resultRef names the same).
+  adapterAttempt?: string;
+  resultRef?: BoundResultRef;
+  // A reused check: the original passing run, by its iteration and attempt.
+  sourceRef?: CommandSource;
+  accept?: AcceptRecord;
 }
+
+// A parallel group's attempt as it runs: its plan, each planned child's current attempt, and the
+// completions so far (src/workflow-parallel.ts), keyed by the group's attempt.
+export interface JoinRecord {
+  plan: ParallelPlan;
+  childAttempts: ChildAttempts;
+  completions: ParallelCompletion[];
+}
+
+// Why a run left the workflow for the classic engine, for good: a quick fix, the move of a part, the
+// classic recovery of an interrupted delivery step, or a command the workflow does not declare
+// handled by its classic handler.
+export const SUPERSEDED = ['quick_fix', 'move', 'delivery', 'command'] as const;
+export type Superseded = (typeof SUPERSEDED)[number];
 
 export interface DecisionEntry {
   id: string;
@@ -100,6 +136,10 @@ export interface WorkflowCheckpointV1 {
   // By provider, then by the step whose attempt left the session: the last one reported,
   // each by the step's latest attempt at the time (src/workflow-checkpoint.ts's recordSession).
   sessions: Partial<Record<LimitProvider, Record<string, { attempt: string; reference: string }>>>;
+  // The parallel groups' attempts, by group attempt.
+  joins?: Record<string, JoinRecord>;
+  // Set once the run went to the classic engine (a quick fix, a move); job.json mirrors it.
+  superseded?: Superseded;
 }
 
 // The providers whose usage and sessions a checkpoint keeps, in that order.
@@ -115,7 +155,8 @@ const attemptId = z.string().regex(ATTEMPT_ID);
 const provider = z.enum(PROVIDERS);
 const edgeUses = z.record(z.string().regex(/^(?:0|[1-9][0-9]*)$/), count);
 const finding = z.strictObject({ severity: z.enum(RESULT_SEVERITIES), path: z.string().nullable(), line: z.int().min(1).nullable(), text: z.string(), source: z.string() });
-const result = z.strictObject({ stepId: id, attempt: z.string(), status: z.enum(RESULT_STATUSES), findings: z.array(finding) });
+// A result's status, or skipped: the step never ran (src/workflow-conditions.ts's SKIPPED).
+const result = z.strictObject({ stepId: id, attempt: z.string(), status: z.enum([...RESULT_STATUSES, 'skipped']), findings: z.array(finding) });
 const source = z.strictObject({ stepId: id, attempt: z.string().nullable(), iterations: count, edgeUses });
 const providerLimit = z.strictObject({ provider, resets_at: time, policy: z.enum(['auto', 'manual']) });
 const edgeRef = { edgeId: id, edgeIndex: count };
@@ -146,8 +187,19 @@ const receiptSchema = z.strictObject({ ...intentFields, commit: z.string().regex
 const proofSchema = z.union([z.strictObject({ kind: z.literal('present'), receipt: receiptSchema }), z.strictObject({ kind: z.enum(['absent', 'conflicting', 'unavailable']) })]);
 const effectRecord = z.strictObject({ intent: intentSchema, receipt: receiptSchema.optional(), proof: proofSchema.optional() });
 const totals = z.strictObject({ total: z.number().min(0), complete: z.boolean() });
+const iteration = z.int().min(1);
+const sha256 = z.string().regex(SHA256);
+const commandSource = z.strictObject({ iteration, attempt: attemptId });
+const resultRefSchema = z.strictObject({ attempt: attemptId, path: z.string().min(1), step: z.enum([...RESULT_STEPS, ...DELIVERY_STEPS]), iteration, sha256 });
 const attemptRecord = z.strictObject({
   stepId: id, startedAt: time, usageKeys: z.array(provider), disposition: z.enum(['active', 'interrupted', 'completed']), artifacts: z.array(z.string()),
+  adapterAttempt: attemptId.optional(), resultRef: resultRefSchema.optional(), sourceRef: commandSource.optional(),
+  accept: z.strictObject({ at: time, code: id, targetAttempt: attemptId }).optional(),
+});
+const joinRecord = z.strictObject({
+  plan: z.strictObject({ groupId: id, groupAttempt: attemptId, childIds: z.array(id) }),
+  childAttempts: z.record(id, attemptId),
+  completions: z.array(z.strictObject({ groupAttempt: attemptId, result, descendantResults: z.array(result) })),
 });
 
 const checkpointSchema = z.strictObject({
@@ -165,6 +217,8 @@ const checkpointSchema = z.strictObject({
   decisions: z.strictObject({ pending: decisionEntry.nullable(), last: decisionEntry.nullable(), applied: z.array(id) }),
   effects: z.record(z.string().regex(SHA256), z.array(effectRecord).min(1)),
   sessions: z.partialRecord(provider, z.record(id, z.strictObject({ attempt: attemptId, reference: id }))),
+  joins: z.record(attemptId, joinRecord).optional(),
+  superseded: z.enum(SUPERSEDED).optional(),
 });
 
 // The key of an effect: the canonical SHA-256 of its intent's fields but key and attempt.
@@ -210,8 +264,11 @@ function coherent(checkpoint: WorkflowCheckpointV1): boolean {
   const active = Object.entries(attempts).filter(([, record]) => record.disposition === 'active');
   const ofStep = (attempt: string, stepId: string): boolean => Object.hasOwn(attempts, attempt) && attempts[attempt]!.stepId === stepId;
   const settled = (record: EffectRecord): boolean => effectSettled(record, attempts[record.intent.attempt]!.disposition);
+  const runnable = activeAttempts(checkpoint);
   return (position.attempt === null || (cursor !== undefined && cursor.stepId === position.stepId))
-    && active.every(([attempt]) => attempt === position.attempt)
+    && active.every(([attempt]) => runnable.has(attempt))
+    && Object.entries(attempts).every(([attempt, record]) => boundCoherently(record) && (record.accept === undefined || acceptTargets(checkpoint, attempt).has(record.accept.targetAttempt)))
+    && Object.entries(checkpoint.joins ?? {}).every(([groupAttempt, join]) => joinCoherent(groupAttempt, join, ofStep))
     && Object.values(attempts).every((record) => record.artifacts.every(safeArtifactPath) && new Set(record.usageKeys).size === record.usageKeys.length)
     && Object.entries(results).every(([stepId, item]) => item.stepId === stepId)
     && new Set(decisions.applied).size === decisions.applied.length
@@ -222,6 +279,72 @@ function coherent(checkpoint: WorkflowCheckpointV1): boolean {
         && (receipt === undefined || receiptMatches(intent, receipt)) && (proof?.kind !== 'present' || receiptMatches(intent, proof.receipt));
     }))
     && Object.values(sessions).every((bySource) => Object.entries(bySource ?? {}).every(([stepId, entry]) => ofStep(entry.attempt, stepId)));
+}
+
+// The attempts that may be active: the cursor's, and each current child attempt of a join whose
+// group attempt may be active (a nested group's children within its active branch too).
+export function activeAttempts(checkpoint: Pick<WorkflowCheckpointV1, 'position' | 'joins'>): Set<string> {
+  const allowed = new Set<string>(checkpoint.position.attempt === null ? [] : [checkpoint.position.attempt]);
+  const joins = checkpoint.joins ?? {};
+  for (let grown = true; grown;) {
+    grown = false;
+    for (const [groupAttempt, join] of Object.entries(joins)) {
+      if (!allowed.has(groupAttempt)) {
+        continue;
+      }
+      for (const child of Object.values(join.childAttempts)) {
+        if (!allowed.has(child)) {
+          allowed.add(child);
+          grown = true;
+        }
+      }
+    }
+  }
+  return allowed;
+}
+
+// The unified results an Accept on this attempt may target: its own adapter's, and for a group's
+// attempt the adapter attempts of its joined children (the child attempts its completions name).
+export function acceptTargets(checkpoint: Pick<WorkflowCheckpointV1, 'attempts' | 'joins'>, attempt: string): Set<string> {
+  const record = Object.hasOwn(checkpoint.attempts, attempt) ? checkpoint.attempts[attempt] : undefined;
+  const targets = new Set<string>(record?.adapterAttempt === undefined ? [] : [record.adapterAttempt]);
+  const join = checkpoint.joins !== undefined && Object.hasOwn(checkpoint.joins, attempt) ? checkpoint.joins[attempt] : undefined;
+  for (const completion of join?.completions ?? []) {
+    const child = Object.hasOwn(checkpoint.attempts, completion.result.attempt) ? checkpoint.attempts[completion.result.attempt] : undefined;
+    if (child?.adapterAttempt !== undefined) {
+      targets.add(child.adapterAttempt);
+    }
+  }
+  return targets;
+}
+
+// An attempt's bound fields agree: the result reference names the adapter's attempt (a reference
+// needs one), and an Accept targets an attempt id.
+function boundCoherently(record: AttemptRecord): boolean {
+  const { adapterAttempt, resultRef } = record;
+  return resultRef === undefined || (adapterAttempt !== undefined && resultRef.attempt === adapterAttempt && resultRef.path.length > 0);
+}
+
+// A join's record holds together: keyed by its plan's group attempt, an attempt of the group; its
+// plan's children distinct and each given one current attempt, an attempt of that child; each
+// completion of this group attempt, of a planned child at its current attempt, once per child
+// attempt, its descendants' results each of an attempt of their own step (that each lies in the
+// child's subtree is the store's check against the snapshot).
+function joinCoherent(groupAttempt: string, join: JoinRecord, ofStep: (attempt: string, stepId: string) => boolean): boolean {
+  const { plan, childAttempts, completions } = join;
+  const keys = Object.keys(childAttempts);
+  const seen = new Set<string>();
+  return plan.groupAttempt === groupAttempt && ofStep(groupAttempt, plan.groupId)
+    && new Set(plan.childIds).size === plan.childIds.length && !plan.childIds.includes(plan.groupId)
+    && keys.length === plan.childIds.length && plan.childIds.every((childId) => Object.hasOwn(childAttempts, childId) && ofStep(childAttempts[childId]!, childId))
+    && completions.every((completion) => {
+      const { stepId, attempt } = completion.result;
+      const key = `${stepId}\u0000${attempt}`;
+      const fresh = !seen.has(key);
+      seen.add(key);
+      return fresh && completion.groupAttempt === groupAttempt && plan.childIds.includes(stepId) && childAttempts[stepId] === attempt && ofStep(attempt, stepId)
+        && completion.descendantResults.every((descendant) => descendant.stepId !== stepId && ofStep(descendant.attempt, descendant.stepId));
+    });
 }
 
 // A checkpoint read back: an object whose schema_version is a number other than 1 is

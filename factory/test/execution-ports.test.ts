@@ -2,18 +2,41 @@
 // without the other parts. StatusPart takes a real JobStore on a temporary directory and hand-made
 // fakes of its other ports; its check and status read through them.
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { Execution } from '../src/execution.js';
+import type { Workspace } from '../src/registry.js';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { after, test } from 'node:test';
 import type { Config } from '../src/config.js';
 import { FactoryError } from '../src/errors.js';
 import { GATE_REVIEWER } from '../src/gate.js';
 import { type Job, JobStore } from '../src/jobs.js';
 import { REVIEWER } from '../src/review.js';
+import { Core } from '../src/execution/core.js';
 import type { JobStorePort, LivePort, SettingsPort } from '../src/execution/ports.js';
 import type { RunningReview } from '../src/execution/shared.js';
 import { StatusPart } from '../src/execution/status.js';
+import {
+  type EngineSelector, jobEngine, phaseMove, phaseOf, runEngine, stopAction, WorkflowDispatch, type WorkflowSide, type WorkflowStop, workflowStop,
+} from '../src/execution/workflow-dispatch.js';
+import { checkpointStore, pinClassic, pinDelivery, servePickup, workflowReplay, validateRecovery, WorkflowRecovery, type WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
+import { tryLock } from '../src/pid-lock.js';
+import { enqueue, lockPath, type RunnerWork } from '../src/runner.js';
+import { checkPushOids, readyStep } from '../src/execution/workflow-dispatch-adapters.js';
+import { WorkflowSteps } from '../src/execution/workflow-dispatch-steps.js';
+import { commandClassic, recordDeliveryResult, writeResult } from '../src/review-result-store.js';
+import { attemptId, commandResult, deliveryResult, metricsOf, simplifyResult } from '../src/review-results.js';
+import { Redactor } from '../src/redact.js';
+import { questionResult, recordImplementerResult } from '../src/implementer-results.js';
+import { exists } from '../src/execution/shared.js';
+import { jobActions, stopFields } from '../src/stops.js';
+import { buildWorkflow, loadWorkflow } from '../src/workflow.js';
+import type { WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
+import { CHECKPOINT_FILE } from '../src/workflow-checkpoint-schema.js';
+import { workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 
 const roots: string[] = [];
 after(async () => {
@@ -62,6 +85,965 @@ async function publish(jobs: JobStore, ticket: string, report: string): Promise<
     meta: { iteration: 1, started_at: at, ended_at: at, denials: [], changed_files: [], patch_truncated: false, submodule_changed: [], cost_usd: null, cost_usd_total: null, duration_ms: null },
   });
 }
+
+// ---------- The engine selector and the workflow's dispatch ----------
+
+// The ports of the workflow's side over a real JobStore: transition writes the job in its new state
+// with its error and records the change.
+async function workflowPorts(engine?: EngineSelector): Promise<{ root: string; jobs: JobStore; ports: WorkflowPorts; changes: Array<[string, string, string, string | undefined]> }> {
+  const root = await mkdtemp(join(tmpdir(), 'sf-execution-workflow-'));
+  roots.push(root);
+  const jobs = new JobStore(root);
+  const changes: Array<[string, string, string, string | undefined]> = [];
+  const store: JobStorePort = {
+    jobs,
+    job: async (workspace, ticket) => (await jobs.read(workspace, ticket))!,
+    transition: async (current, to, action, error) => {
+      changes.push([current.state, to, action, error?.code]);
+      const { error: _old, ...rest } = current;
+      const next = { ...rest, state: to, ...(error !== undefined ? { error } : {}) } as Job;
+      await jobs.write(next);
+      return next;
+    },
+  };
+  return { root, jobs, changes, ports: { store, locks: { locked: (work) => work(), gitLocked: (_workspace, work) => work() }, settings: { config: { stateDir: root } as Config, ...(engine !== undefined ? { engine } : {}) } } };
+}
+
+// The job's folder with the classic template frozen as its snapshot.
+async function frozen(jobs: JobStore, ticket: string): Promise<void> {
+  const workflow = (await loadWorkflow('app', await mkdtemp(join(tmpdir(), 'sf-execution-config-')))).workflow;
+  const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: workflow.id, workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: { tests: null, e2e: null } };
+  await writeWorkflowSnapshot(jobs.dir('app', ticket), Buffer.from(JSON.stringify({ digest: workflowSnapshotDigest(payload), payload })));
+}
+
+const workflowAll: EngineSelector = () => 'workflow';
+
+test('the selector: production\'s jobEngine answers classic; Core takes ExecutionOptions.engine, else jobEngine, and keeps a legacy job (no frozen workflow) classic; a pinned run is classic whatever it says', async () => {
+  assert.equal(jobEngine(job('S-1')), 'classic');
+  const root = await mkdtemp(join(tmpdir(), 'sf-execution-core-'));
+  roots.push(root);
+  const config = { stateDir: root } as Config;
+  const resolve = async (): Promise<never> => assert.fail('no registry');
+  assert.equal(new Core(config, resolve, () => undefined, '', {}).engine, jobEngine);
+  const core = new Core(config, resolve, () => undefined, '', { engine: workflowAll });
+  // A legacy job: no workflow.snapshot.json in its folder.
+  assert.equal(core.engine(job('S-1')), 'classic');
+  await frozen(core.jobs, 'S-1');
+  assert.equal(core.engine(job('S-1')), 'workflow');
+  assert.equal(new Core(config, resolve, () => undefined, '', { engine: () => 'classic' }).engine(job('S-1')), 'classic');
+  assert.equal(runEngine(workflowAll, job('S-1')), 'workflow');
+  assert.equal(runEngine(workflowAll, job('S-1', { workflow_superseded: 'quick_fix' })), 'classic');
+  assert.equal(runEngine(workflowAll, job('S-1', { workflow_superseded: 'move' })), 'classic');
+  assert.equal(runEngine(jobEngine, job('S-1')), 'classic');
+});
+
+// A classic part and a workflow side that record what they are asked.
+function routed(command: 'decided' | 'held' | 'fallback' = 'fallback'): { classic: RunnerWork; side: WorkflowSide; calls: string[] } {
+  const calls: string[] = [];
+  const classic: RunnerWork = {
+    idle: true,
+    apply: async (request) => (calls.push(`classic:${request.kind}`), { classic: request.kind }),
+    resume: async () => void calls.push('classic:resume()'),
+    recover: async () => assert.fail('the classic part recovers nothing'),
+    stop: async () => void calls.push('classic:stop()'),
+  };
+  const side: WorkflowSide = {
+    recover: async () => void calls.push('workflow:recover'),
+    firstTurn: async () => void calls.push('workflow:firstTurn'),
+    command: async (_job, _request, kind) => (calls.push(`workflow:command:${kind}`), command === 'decided' ? { kind: 'decided', result: { decided: kind } } : { kind: command }),
+    checkSend: async () => void calls.push('workflow:checkSend'),
+    checkResume: async () => void calls.push('workflow:checkResume'),
+    limitReset: async () => (calls.push('workflow:limitReset'), 'waiting'),
+  };
+  return { classic, side, calls };
+}
+
+test('the dispatch routes by the run\'s engine: classic jobs and pinned runs to the classic part, workflow jobs through the workflow\'s side first', async () => {
+  const classicJob = job('R-1');
+  const { classic, side, calls } = routed();
+  const byClassic = new WorkflowDispatch(classic, side, jobEngine, async () => classicJob);
+  assert.deepEqual(await byClassic.apply({ kind: 'say', message: 'x' }), { classic: 'say' });
+  await byClassic.recover();
+  await byClassic.resume();
+  await byClassic.stop();
+  await assert.rejects(byClassic.apply({ kind: 'limit_reset', parkedAt: '2026-11-08T10:00:00.000Z', resume: true }), { code: 'invalid_state' });
+  assert.deepEqual(calls.splice(0), ['classic:say', 'classic:resume()', 'classic:stop()']);
+  // The same selector with a pinned run: classic all the same.
+  const pinned = new WorkflowDispatch(classic, side, workflowAll, async () => job('R-1', { workflow_superseded: 'move' }));
+  await pinned.apply({ kind: 'review' });
+  await pinned.recover();
+  assert.deepEqual(calls.splice(0), ['classic:review']);
+  const flow = new WorkflowDispatch(classic, side, workflowAll, async () => job('R-1'));
+  await flow.apply({ kind: 'turn', prompt: 'p', images: [] });
+  await flow.apply({ kind: 'resume', message: '' });
+  await flow.apply({ kind: 'say', message: 'x' });
+  await flow.apply({ kind: 'quick_fix', message: 'x' });
+  await flow.apply({ kind: 'move' });
+  assert.equal(await flow.apply({ kind: 'limit_reset', parkedAt: '2026-11-08T10:00:00.000Z', resume: false }), 'waiting');
+  await flow.recover();
+  assert.deepEqual(calls.splice(0), [
+    'workflow:firstTurn', 'classic:turn', 'workflow:checkResume', 'classic:resume', 'workflow:checkSend', 'workflow:command:say', 'classic:say', 'classic:quick_fix', 'classic:move',
+    'workflow:limitReset', 'workflow:recover',
+  ]);
+  // A declared command's decision is the reply, a hold answers held: the classic command never runs.
+  const decided = routed('decided');
+  assert.deepEqual(await new WorkflowDispatch(decided.classic, decided.side, workflowAll, async () => job('R-1')).apply({ kind: 'retry' }), { decided: 'retry' });
+  const held = routed('held');
+  assert.deepEqual(await new WorkflowDispatch(held.classic, held.side, workflowAll, async () => job('R-1', { state: 'needs_human' })).apply({ kind: 'clean', sensitive: [] }), { state: 'needs_human', held: true });
+  assert.deepEqual([decided.calls, held.calls], [['workflow:command:retry'], ['workflow:command:clean']]);
+  // A job that is gone is classic's to refuse.
+  const gone = routed();
+  await new WorkflowDispatch(gone.classic, gone.side, workflowAll, async () => undefined).apply({ kind: 'review' });
+  assert.deepEqual(gone.calls, ['classic:review']);
+});
+
+test('the stop table: each reason\'s job.error and stop row with its actions, or a hold with its own', () => {
+  const edge = { edgeId: 'x', edgeIndex: 0 };
+  const row = (stop: WorkflowStop): unknown => (stop.kind === 'stop' ? [stop.error.code, stop.error.message, stop.row, stop.actions.map((action) => action.id)] : [stop.state, stop.actions.map((action) => action.id)]);
+  const classicPair = { code: 'tests_unavailable', message: 'The tests could not run.' };
+  assert.deepEqual(row(workflowStop({ code: 'result_mismatch' }, 'a')), ['workflow_result_mismatch', 'Workflow result does not match the current attempt.', 'other', ['say', 'abort']]);
+  assert.deepEqual(row(workflowStop({ code: 'result_needs_human' }, 'a')), ['workflow_result_needs_human', 'A workflow result needs your decision.', 'other', ['say', 'abort']]);
+  // An unavailable check offers no Accept on the workflow engine.
+  assert.deepEqual(row(workflowStop({ code: 'result_needs_human' }, 'tests', classicPair)), ['tests_unavailable', 'The tests could not run.', 'tests_unavailable', ['retry', 'say', 'abort']]);
+  assert.deepEqual(row(workflowStop({ code: 'result_needs_human' }, 'e2e', { code: 'e2e_unavailable', message: 'm' })), ['e2e_unavailable', 'm', 'e2e_unavailable', ['retry', 'say', 'abort']]);
+  assert.deepEqual(row(workflowStop({ code: 'unhandled_result' }, 'a')), ['workflow_unhandled_result', 'No workflow transition handles this result.', 'other', ['say', 'abort']]);
+  assert.deepEqual(row(workflowStop({ code: 'unhandled_result' }, 'a', { code: 'review_failed', message: 'm' })), ['review_failed', 'm', 'review_failed', ['review', 'abort']]);
+  assert.deepEqual(row(workflowStop({ code: 'manual_reset' }, 'a')), ['waiting_limit', ['resume', 'abort']]);
+  assert.deepEqual(row(workflowStop({ code: 'human_step' }, 'review_stop')), ['awaiting_review', ['clean']]);
+  assert.deepEqual(row(workflowStop({ code: 'human_step', ...edge }, 'ask')), ['workflow_human_step', 'The workflow is waiting for your decision.', 'other', ['say', 'abort']]);
+  assert.deepEqual(row(workflowStop({ code: 'edge_cap', edgeId: 'tests_fix', edgeIndex: 2, cap: 2 }, 'tests', undefined, 'The tests still fail.')), ['tests_failed', 'The tests still fail.', 'tests_failed', ['accept', 'say', 'abort']]);
+  assert.deepEqual(row(workflowStop({ code: 'edge_cap', edgeId: 'e2e_fix', edgeIndex: 3, cap: 2 }, 'e2e', undefined, 'The specs still fail.')), ['e2e_failed', 'The specs still fail.', 'e2e_failed', ['accept', 'say', 'abort']]);
+  assert.deepEqual(row(workflowStop({ code: 'edge_cap', edgeId: 'review_fix', edgeIndex: 0, cap: 3 }, 'review_round')), ['iteration_limit', 'Workflow edge review_fix reached limit 3.', 'iteration_limit', ['accept', 'goon', 'say', 'restart', 'abort']]);
+  assert.deepEqual(row(workflowStop({ code: 'edge_cap', ...edge, cap: 1 }, 'a')), ['workflow_edge_cap', 'Workflow edge x reached limit 1.', 'other', ['say', 'abort']]);
+  assert.deepEqual(row(workflowStop({ code: 'iteration_cap', ...edge, cap: 9 }, 'a')), ['iteration_limit', 'Workflow iteration limit 9 reached.', 'iteration_limit', ['accept', 'goon', 'say', 'restart', 'abort']]);
+  assert.deepEqual(row(workflowStop({ code: 'unresolved_edge_cap', ...edge }, 'a')), ['workflow_unresolved_edge_cap', 'Workflow edge x has no resolved limit.', 'other', ['say', 'abort']]);
+  assert.deepEqual(row(workflowStop({ code: 'cost_cap', usage: 'claude_usd' }, 'a')), ['workflow_cost_cap', 'Workflow cost limit reached for claude_usd.', 'other', ['say', 'abort']]);
+  assert.deepEqual(row(workflowStop({ code: 'usage_incomplete', usage: 'codex_tokens' }, 'a')), ['workflow_usage_incomplete', 'Workflow usage is incomplete for codex_tokens.', 'other', ['say', 'abort']]);
+});
+
+test('the phase moves: publish, review Fix, MR preparation and a check\'s Fix; same-phase routing none; a stop\'s action by the state it leaves', async () => {
+  assert.deepEqual(phaseMove('working', 'awaiting_review'), { to: 'awaiting_review', action: 'publish' });
+  assert.deepEqual(phaseMove('awaiting_review', 'working'), { to: 'working', action: 'fix' });
+  assert.deepEqual(phaseMove('awaiting_review', 'preparing_mr'), { to: 'preparing_mr', action: 'prepare_mr' });
+  assert.deepEqual(phaseMove('preparing_mr', 'working'), { to: 'working', action: 'tests' });
+  assert.equal(phaseMove('awaiting_review', 'awaiting_review'), undefined);
+  assert.equal(phaseMove('working', undefined), undefined);
+  assert.equal(phaseMove('preparing_mr', 'awaiting_review'), undefined);
+  assert.deepEqual([stopAction('working'), stopAction('awaiting_review'), stopAction('preparing_mr'), stopAction('paused')], ['publish', 'verdict', 'mr_turn_end', undefined]);
+  const workflow = (await loadWorkflow('app', await mkdtemp(join(tmpdir(), 'sf-execution-phases-')))).workflow;
+  assert.deepEqual(['implement', 'fix', 'review_round', 'review_stop', 'clean', 'simplify', 'delivery', 'mr_prep', 'tests', 'commit', 'handover', 'job'].map((id) => phaseOf(workflow, id)), [
+    'working', 'working', 'awaiting_review', 'awaiting_review', 'awaiting_review', 'awaiting_review', 'preparing_mr', 'preparing_mr', 'preparing_mr', 'preparing_mr', 'preparing_mr', 'working',
+  ]);
+});
+
+test('validation and the first turn: no snapshot is invalid; a snapshot without a checkpoint only on the initial working run with its first turn at the queue\'s head; the first turn begins the root\'s first step', async () => {
+  const { jobs, ports } = await workflowPorts(workflowAll);
+  const first = job('V-1', { worktree: '/work/app' });
+  await jobs.write(first);
+  await assert.rejects(validateRecovery(ports, first), { code: 'workflow_recovery_invalid', message: 'Workflow recovery data is missing or invalid.' });
+  await frozen(jobs, 'V-1');
+  await assert.rejects(validateRecovery(ports, first), { code: 'workflow_recovery_invalid' });
+  await enqueue(jobs.dir('app', 'V-1'), { kind: 'turn', prompt: 'p' });
+  assert.equal((await validateRecovery(ports, first)).checkpoint, undefined);
+  await assert.rejects(validateRecovery(ports, { ...first, iteration: 1 }), { code: 'workflow_recovery_invalid' });
+  await assert.rejects(validateRecovery(ports, { ...first, state: 'awaiting_review' }), { code: 'workflow_recovery_invalid' });
+  const held = await tryLock(lockPath(jobs.dir('app', 'V-1')));
+  assert.ok('held' in held);
+  try {
+    const side = new WorkflowRecovery(ports, () => ({ workspace: 'app', ticket: 'V-1' }), async () => undefined);
+    await side.firstTurn(first);
+    const checkpoint = (await validateRecovery(ports, first)).checkpoint!;
+    assert.equal(checkpoint.position.stepId, 'implement');
+    assert.equal(checkpoint.attempts[checkpoint.position.attempt!]!.disposition, 'active');
+    assert.deepEqual(checkpoint.decisions.applied, ['entry:start']);
+    // Again: the checkpoint stands as it is.
+    await side.firstTurn(first);
+    assert.deepEqual((await validateRecovery(ports, first)).checkpoint, checkpoint);
+    // A checkpoint whose bytes are broken is invalid, and Send refuses with that error.
+    await writeFile(join(jobs.dir('app', 'V-1'), CHECKPOINT_FILE), '{');
+    await assert.rejects(side.checkSend(first), { code: 'workflow_recovery_invalid' });
+  } finally {
+    await held.held.release();
+  }
+});
+
+test('the pickups: sf serve leaves owned, classic, paused and parked jobs, and stops a running workflow job whose data is invalid; the runner\'s pickup does the same', async () => {
+  const { jobs, ports, changes } = await workflowPorts(workflowAll);
+  for (const [ticket, state] of [['P-1', 'awaiting_review'], ['P-2', 'paused'], ['P-3', 'waiting_limit'], ['P-4', 'preparing_mr']] as const) {
+    await jobs.write(job(ticket, { state, iteration: 1 }));
+  }
+  // Left to the classic handling: the job given back as it is.
+  const left = async (ticket: string, owned: boolean, at: WorkflowPorts = ports): Promise<void> => {
+    const found = (await jobs.read('app', ticket))!;
+    assert.equal(await servePickup(at, found, owned), found);
+  };
+  await left('P-1', true);
+  await left('P-1', false, { ...ports, settings: { config: ports.settings.config } });
+  await left('P-2', false);
+  await left('P-3', false);
+  assert.deepEqual(changes, []);
+  assert.equal(await servePickup(ports, (await jobs.read('app', 'P-1'))!, false), undefined);
+  assert.deepEqual(changes.splice(0), [['awaiting_review', 'needs_human', 'recover', 'workflow_recovery_invalid']]);
+  // Stopped already: a second pickup changes nothing.
+  await left('P-1', false);
+  const side = new WorkflowRecovery(ports, () => ({ workspace: 'app', ticket: 'P-4' }), async () => undefined);
+  await side.recover();
+  assert.deepEqual(changes.splice(0), [['preparing_mr', 'needs_human', 'recover', 'workflow_recovery_invalid']]);
+  assert.deepEqual((await jobs.read('app', 'P-4'))!.error, { code: 'workflow_recovery_invalid', message: 'Workflow recovery data is missing or invalid.' });
+});
+
+test('the pin: a workflow run\'s checkpoint records superseded once and job.json mirrors it; a classic or pinned run is left as it is; pickup repairs a missing mirror', async () => {
+  const { jobs, ports } = await workflowPorts(workflowAll);
+  const running = job('Q-1', { worktree: '/work/app' });
+  await jobs.write(running);
+  await frozen(jobs, 'Q-1');
+  await enqueue(jobs.dir('app', 'Q-1'), { kind: 'turn', prompt: 'p' });
+  const held = await tryLock(lockPath(jobs.dir('app', 'Q-1')));
+  assert.ok('held' in held);
+  try {
+    const side = new WorkflowRecovery(ports, () => ({ workspace: 'app', ticket: 'Q-1' }), async () => undefined);
+    await side.firstTurn(running);
+    const pinned = await pinClassic(ports, running, 'quick_fix');
+    assert.equal(pinned.workflow_superseded, 'quick_fix');
+    assert.equal((await jobs.read('app', 'Q-1'))!.workflow_superseded, 'quick_fix');
+    const store = await checkpointStore(ports, running);
+    assert.equal((await store.load())!.superseded, 'quick_fix');
+    assert.equal(await pinClassic(ports, pinned, 'move'), pinned);
+    assert.equal((await store.load())!.superseded, 'quick_fix');
+    // A mirror lost (job.json written without it) is repaired by the runner's pickup.
+    await jobs.write(running);
+    const before = await store.load();
+    await side.recover();
+    assert.equal((await jobs.read('app', 'Q-1'))!.workflow_superseded, 'quick_fix');
+    // The superseded checkpoint is not replayed: its attempt stays as it was.
+    assert.deepEqual(await store.load(), before);
+    const classicJob = job('Q-2');
+    assert.equal(await pinClassic({ ...ports, settings: { config: ports.settings.config } }, classicJob, 'move'), classicJob);
+  } finally {
+    await held.held.release();
+  }
+});
+
+test('the workflow\'s reset: skipped unless still parked as the queue saw it; waiting before the reset; manual stamps reset_seen and holds; auto resumes once', async () => {
+  const { jobs, ports } = await workflowPorts(workflowAll);
+  const parkedAt = '2026-11-08T10:00:00.000Z';
+  const past = '2026-11-08T10:30:00.000Z';
+  const parked = job('L-1', { state: 'waiting_limit', iteration: 1, paused: { from: 'awaiting_review', step: 'review', at: parkedAt }, limit: { provider: 'claude', resets_at: past } });
+  await jobs.write(parked);
+  let resumed = 0;
+  const side = new WorkflowRecovery(ports, () => ({ workspace: 'app', ticket: 'L-1' }), async () => void (resumed += 1));
+  assert.equal(await side.limitReset(parked, { kind: 'limit_reset', parkedAt: '2026-11-08T09:00:00.000Z', resume: true }), 'skipped');
+  await jobs.write({ ...parked, limit: { provider: 'claude', resets_at: '2999-01-01T00:00:00.000Z' } });
+  assert.equal(await side.limitReset(parked, { kind: 'limit_reset', parkedAt, resume: false }), 'waiting');
+  assert.equal((await jobs.read('app', 'L-1'))!.limit!.reset_seen, undefined);
+  await jobs.write(parked);
+  assert.equal(await side.limitReset(parked, { kind: 'limit_reset', parkedAt, resume: false }), 'waiting');
+  const stamped = (await jobs.read('app', 'L-1'))!;
+  assert.equal(stamped.limit!.reset_seen, true);
+  assert.equal(typeof stamped.limit!.notified_at, 'string');
+  // A duplicate reset after the stamp is skipped.
+  assert.equal(await side.limitReset(stamped, { kind: 'limit_reset', parkedAt, resume: true }), 'skipped');
+  // The auto policy on a job without recovery data stops it as invalid, never resumes it.
+  await jobs.write(parked);
+  assert.equal(await side.limitReset(parked, { kind: 'limit_reset', parkedAt, resume: true }), 'failed');
+  assert.equal((await jobs.read('app', 'L-1'))!.error?.code, 'workflow_recovery_invalid');
+  assert.equal(resumed, 0);
+});
+
+test('the push\'s recorded commits: an explicit Approve or Create MR pushes only from full object ids (SHA-1 or SHA-256): the target, the prepared and the hand-over\'s commit', () => {
+  const full = 'a'.repeat(40);
+  const ready = { prepared_commit: full, handover: undefined };
+  assert.doesNotThrow(() => checkPushOids(ready, full));
+  assert.doesNotThrow(() => checkPushOids({ ...ready, prepared_commit: 'b'.repeat(64) }, 'c'.repeat(64)));
+  assert.doesNotThrow(() => checkPushOids({ ...ready, prepared_commit: null }, full));
+  assert.doesNotThrow(() => checkPushOids({ prepared_commit: full, handover: { saved: 'd'.repeat(40) } } as never, full));
+  const refused = { code: 'invalid_state', message: 'The recorded commit is not a full object id.' };
+  for (const [job, target] of [
+    [ready, 'a'.repeat(39)], [ready, 'A'.repeat(40)], [ready, `${full}0`], [ready, 'a'.repeat(63)], [ready, 'main'], [ready, ''],
+    [{ ...ready, prepared_commit: 'a'.repeat(41) }, full], [{ ...ready, prepared_commit: 'a'.repeat(50) }, full],
+  ] as const) {
+    assert.throws(() => checkPushOids(job, target), refused);
+  }
+  assert.throws(() => checkPushOids({ prepared_commit: null, handover: { saved: 'abc123' } } as never, full), refused);
+});
+
+// A job whose frozen workflow declares Accept on a's failure (to b), at a's completed attempt with a
+// bound delivery result of the status given; the store held as its runner.
+async function declared(ports: WorkflowPorts, jobs: JobStore, ticket: string, status: 'fail' | 'needs_human'): Promise<{ current: Job; attempt: string; adapter: string; path: string; release: () => Promise<void> }> {
+  const template = {
+    schema_version: 1, id: 'mini', facts: ['command_accept'], limits: { iterations: null, cost_usd: null, codex_tokens: null },
+    bindings: { executors: { claude: { kind: 'agent', handler: 'claude' } }, actions: { think: { executor: 'claude', handler: 'think' } } },
+    flow: { id: 'root', kind: 'sequential', children: [{ id: 'a', executor: 'claude', action: 'think' }, { id: 'b', executor: 'claude', action: 'think' }] },
+    transitions: [{ id: 'accept_a', from: { node: 'a', status: 'fail' }, to: 'b', when: { fact: 'command_accept', equals: true } }],
+  };
+  const workflow = buildWorkflow('mini', JSON.stringify(template)).workflow;
+  const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: 'mini', workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: {} };
+  const dir = jobs.dir('app', ticket);
+  await writeWorkflowSnapshot(dir, Buffer.from(JSON.stringify({ digest: workflowSnapshotDigest(payload), payload })));
+  const current = job(ticket, { state: 'needs_human', iteration: 1, worktree: '/work/app', error: { code: 'tests_failed', message: 'm' } });
+  await jobs.write(current);
+  const held = await tryLock(lockPath(dir));
+  assert.ok('held' in held);
+  const store = await checkpointStore(ports, current);
+  const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
+  await store.initialize({ stepId: 'a', attempt: null, iterations: 0, edgeUses: {} }, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: {} });
+  const attempt = (await store.beginAttempt({ stepId: 'a', attempt: null, iterations: 0, edgeUses: {} }, '2026-11-08T11:00:00.000Z', [])).position.attempt!;
+  const adapter = '20261108T110001000Z-0000000a';
+  const written = await recordDeliveryResult(dir, deliveryResult('commit', 1, { status, reason: status === 'fail' ? 'commit failed' : 'rebase conflict' }, { startedAt: '2026-11-08T11:00:01.000Z', endedAt: '2026-11-08T11:00:02.000Z' }, adapter));
+  assert.ok(written !== undefined);
+  const sha256 = createHash('sha256').update(await readFile(join(dir, written.path))).digest('hex');
+  await store.bindResult(attempt, { adapterAttempt: adapter, resultRef: { ...written, step: 'commit', iteration: 1, sha256 } });
+  await store.completeAttempt({ stepId: 'a', attempt, status: 'fail', findings: [] }, {});
+  return { current, attempt, adapter, path: join(dir, written.path), release: () => held.held.release() };
+}
+
+test('a declared command: the owner rechecks the classic guards first; the cursor\'s bound result is verified; an Accept of tests_failed over a failed commit result (not the stop\'s check) is refused', async () => {
+  const { jobs, ports } = await workflowPorts(workflowAll);
+  const guarded: string[] = [];
+  let refuse = true;
+  const guard = (current: Job, request: { kind: string }): void => {
+    guarded.push(`${current.ticket}:${request.kind}`);
+    if (refuse) {
+      throw new FactoryError('invalid_state', 'not now');
+    }
+  };
+  const proved = await declared(ports, jobs, 'D-1', 'fail');
+  try {
+    const side = new WorkflowRecovery(ports, () => ({ workspace: 'app', ticket: 'D-1' }), async () => undefined, guard);
+    const store = await checkpointStore(ports, proved.current);
+    const before = await store.load();
+    await assert.rejects(side.command(proved.current, { kind: 'accept' }, 'accept'), { code: 'invalid_state', message: 'not now' });
+    assert.deepEqual(await store.load(), before);
+    // An undeclared command its guard refuses changes nothing: no pin.
+    await assert.rejects(side.command(proved.current, { kind: 'review' }, 'review'), { code: 'invalid_state', message: 'not now' });
+    assert.deepEqual(await store.load(), before);
+    assert.equal((await jobs.read('app', 'D-1'))!.workflow_superseded, undefined);
+    refuse = false;
+    // A sidecar changed since it was bound: invalid, nothing routed.
+    const bytes = await readFile(proved.path);
+    await writeFile(proved.path, Buffer.concat([bytes, Buffer.from(' ')]));
+    await assert.rejects(side.command(proved.current, { kind: 'accept' }, 'accept'), { code: 'workflow_recovery_invalid' });
+    assert.deepEqual(await store.load(), before);
+    await writeFile(proved.path, bytes);
+    // A tests_failed stop credits only the tests child of the current preparation attempt: a failed
+    // commit's result (the cursor's own, no join) is refused, nothing staged or routed.
+    await assert.rejects(side.command(proved.current, { kind: 'accept' }, 'accept'), { code: 'invalid_state', message: /^An Accept counts only over a proved failure/u });
+    assert.deepEqual(await store.load(), before);
+    assert.equal((await jobs.read('app', 'D-1'))!.workflow_decision, undefined);
+    // An undeclared command its guard lets through is the classic handler's; the side pins nothing
+    // (the dispatch pins at the handler's first change).
+    assert.deepEqual(await side.command((await jobs.read('app', 'D-1'))!, { kind: 'review' }, 'review'), { kind: 'fallback' });
+    assert.equal((await jobs.read('app', 'D-1'))!.workflow_superseded, undefined);
+    assert.deepEqual(guarded, ['D-1:accept', 'D-1:review', 'D-1:accept', 'D-1:accept', 'D-1:review']);
+  } finally {
+    await proved.release();
+  }
+  const unproved = await declared(ports, jobs, 'D-2', 'needs_human');
+  try {
+    const side = new WorkflowRecovery(ports, () => ({ workspace: 'app', ticket: 'D-2' }), async () => undefined, () => undefined);
+    const store = await checkpointStore(ports, unproved.current);
+    const before = await store.load();
+    await assert.rejects(side.command(unproved.current, { kind: 'accept' }, 'accept'), { code: 'invalid_state', message: /^An Accept counts only over a proved failure/u });
+    assert.deepEqual(await store.load(), before);
+  } finally {
+    await unproved.release();
+  }
+});
+
+test('Accept over an unavailable check: hidden on a workflow job\'s row (shown on a classic one), and refused with invalid_state before any pin', async () => {
+  // Without the Claude review (the gate is the review), Accept applies at a tests stop.
+  const stopped = job('U-1', { state: 'needs_human', iteration: 2, claude_review: false, error: { code: 'tests_unavailable', message: 'the backend is down' } });
+  const facts = { ledger: [], review: undefined, gate: undefined, mrHost: null };
+  const ids = (engine?: 'classic' | 'workflow'): string[] => jobActions(stopped, { ...facts, ...(engine !== undefined ? { engine } : {}) }, new Date()).actions.map((item) => item.action);
+  assert.ok(ids().includes('accept'));
+  assert.ok(ids('classic').includes('accept'));
+  assert.deepEqual(ids('workflow'), ['retry', 'say', 'abort']);
+  assert.match(jobActions(stopped, { ...facts, engine: 'workflow' }, new Date()).availability.accept, /^on the workflow engine an Accept counts only over a failed run/u);
+  const e2e = { ...stopped, error: { code: 'e2e_unavailable', message: 'm' } };
+  assert.ok(!jobActions(e2e, { ...facts, engine: 'workflow' }, new Date()).actions.some((item) => item.action === 'accept'));
+  // A failed run's stop keeps its Accept on both engines.
+  assert.ok(jobActions({ ...stopped, error: { code: 'tests_failed', message: 'm' } }, { ...facts, engine: 'workflow' }, new Date()).actions.some((item) => item.action === 'accept'));
+  // The runner refuses the Accept (the classic one an undeclared command would get) before pinning.
+  const { jobs, ports } = await workflowPorts(workflowAll);
+  await jobs.write({ ...stopped, worktree: '/work/app' });
+  await frozen(jobs, 'U-1');
+  await jobs.writeTests('app', 'U-1', 2, { command: 'npm test', started_at: '2026-11-08T10:00:00.000Z', ended_at: '2026-11-08T10:01:00.000Z', outcome: 'unavailable', reason: 'the backend is down' } as never);
+  const held = await tryLock(lockPath(jobs.dir('app', 'U-1')));
+  assert.ok('held' in held);
+  try {
+    const store = await checkpointStore(ports, stopped);
+    const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
+    await store.initialize({ stepId: 'job', attempt: null, iterations: 0, edgeUses: {} }, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: {} });
+    const side = new WorkflowRecovery(ports, () => ({ workspace: 'app', ticket: 'U-1' }), async () => undefined, () => undefined);
+    await assert.rejects(side.command(stopped, { kind: 'accept' }, 'accept'), { code: 'invalid_state', message: /^The test command could not run on iteration 2; an Accept counts only over a failed run/u });
+    assert.equal((await jobs.read('app', 'U-1'))!.workflow_superseded, undefined);
+    assert.equal((await store.load())!.superseded, undefined);
+  } finally {
+    await held.held.release();
+  }
+});
+
+test('sf serve pins a workflow job only before the classic recovery of an interrupted delivery step (the commit), under the runner lock it takes, the attempt marked interrupted; MR preparation\'s checks are replayed instead; a live owner\'s job is left', async () => {
+  const { jobs, ports } = await workflowPorts(workflowAll);
+  const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
+  // A job whose cursor is at the step given, its attempt begun.
+  const at = async (ticket: string, stepId: string): Promise<Job> => {
+    const preparing = job(ticket, { state: 'preparing_mr', iteration: 1, worktree: '/work/app' });
+    await jobs.write(preparing);
+    await frozen(jobs, ticket);
+    const held = await tryLock(lockPath(jobs.dir('app', ticket)));
+    assert.ok('held' in held);
+    const store = await checkpointStore(ports, preparing);
+    const position = { stepId, attempt: null, iterations: 0, edgeUses: {} };
+    await store.initialize(position, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: {} });
+    const begun = await store.beginAttempt(position, '2026-11-08T11:00:00.000Z', []);
+    if (stepId === 'mr_prep') {
+      await store.beginJoin({ groupId: 'mr_prep', groupAttempt: begun.position.attempt!, childIds: ['tests', 'mr_text'] }, '2026-11-08T11:00:00.000Z', () => []);
+    }
+    await held.held.release();
+    return preparing;
+  };
+  const committing = await at('M-1', 'commit');
+  // A live owner's job is left to that runner.
+  assert.equal(await servePickup(ports, committing, true), committing);
+  const picked = await servePickup(ports, committing, false);
+  assert.equal(picked?.workflow_superseded, 'delivery');
+  const store = await checkpointStore(ports, committing);
+  const pinned = (await store.load())!;
+  assert.deepEqual([pinned.superseded, pinned.attempts[pinned.position.attempt!]!.disposition], ['delivery', 'interrupted']);
+  assert.equal(await exists(lockPath(jobs.dir('app', 'M-1'))), false);
+  // Pinned: nothing moves it back, the selector notwithstanding.
+  assert.equal(runEngine(workflowAll, picked!), 'classic');
+  // MR preparation's checks: not pinned, its runner replays them.
+  const checking = await at('M-2', 'mr_prep');
+  assert.equal(await servePickup(ports, checking, false), checking);
+  assert.equal((await (await checkpointStore(ports, checking)).load())!.superseded, undefined);
+  assert.equal(await workflowReplay(ports, checking), true);
+  assert.equal(await workflowReplay(ports, committing), false);
+});
+
+test('a commit that does not succeed (a conflict turn, a review again) goes the classic way: the gate completes its attempt with that status and pins the run (delivery), ADR 0006\'s delivery exception', async () => {
+  const { jobs, ports } = await workflowPorts(workflowAll);
+  const preparing = job('K-9', { state: 'preparing_mr', iteration: 1, worktree: '/work/app' });
+  await jobs.write(preparing);
+  await frozen(jobs, 'K-9');
+  const held = await tryLock(lockPath(jobs.dir('app', 'K-9')));
+  assert.ok('held' in held);
+  try {
+    const store = await checkpointStore(ports, preparing);
+    const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
+    const position = { stepId: 'commit', attempt: null, iterations: 0, edgeUses: {} };
+    await store.initialize(position, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: {} });
+    const attempt = (await store.beginAttempt(position, '2026-11-08T11:00:00.000Z', [])).position.attempt!;
+    const answer = await new WorkflowSteps(ports).gate(preparing, 'commit', { status: 'needs_human' });
+    // The classic continuation runs (go), on a pinned run.
+    assert.deepEqual([answer.go, answer.job.workflow_superseded], [true, 'delivery']);
+    assert.equal((await jobs.read('app', 'K-9'))!.workflow_superseded, 'delivery');
+    const pinned = (await store.load())!;
+    assert.deepEqual([pinned.superseded, pinned.attempts[attempt]!.disposition, pinned.results.commit?.status], ['delivery', 'completed', 'needs_human']);
+  } finally {
+    await held.held.release();
+  }
+});
+
+test('a successful hand-over whose result cannot be bound: the classic outcome stands (ADR 0006\'s delivery exception) through the real Core.transition: handed_over, pinned (delivery), its record kept', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'sf-execution-handover-'));
+  roots.push(root);
+  // The job's checkout: main, and the job's branch with its one prepared commit.
+  const repo = join(root, 'repo');
+  const git = (...args: string[]): string => execFileSync('git', ['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { encoding: 'utf8' }).trim();
+  await mkdir(repo);
+  git('init', '-q', '-b', 'main');
+  await writeFile(join(repo, 'README.md'), 'hello\n');
+  git('add', '.');
+  git('commit', '-q', '-m', 'base');
+  const target = git('rev-parse', 'HEAD');
+  git('checkout', '-q', '-b', 'K-8-x');
+  await writeFile(join(repo, 'a.txt'), 'a\n');
+  git('add', '.');
+  git('commit', '-q', '-m', 'feat(K-8): Hand it over');
+  git('checkout', '-q', 'main');
+  const workspace = { name: 'app', readCheckout: repo, workCheckout: repo, handoff: 'checkout' } as Workspace;
+  const config = { stateDir: root, review: true, gate: { on: false }, handoff: 'checkout', sensitivePaths: [] } as unknown as Config;
+  const core = new Core(config, async () => workspace, () => undefined, '', { runner: { workspace: 'app', ticket: 'K-8' }, engine: workflowAll });
+  const preparing = job('K-8', { state: 'preparing_mr', iteration: 1, branch: 'K-8-x', worktree: repo, base_commit: target, target_commit: target });
+  await core.jobs.write(preparing);
+  await frozen(core.jobs, 'K-8');
+  const dir = core.jobs.dir('app', 'K-8');
+  const held = await tryLock(lockPath(dir));
+  assert.ok('held' in held);
+  try {
+    // The commit's attempt begun, its result published (the gate binds it); the hand-over will publish none.
+    const store = await checkpointStore({ store: core, locks: core, settings: core }, preparing);
+    const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
+    const position = { stepId: 'commit', attempt: null, iterations: 0, edgeUses: {} };
+    await store.initialize(position, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: {} });
+    const begun = await store.beginAttempt(position, '2026-11-08T11:00:00.000Z', []);
+    const commit = begun.position.attempt!;
+    assert.ok((await recordDeliveryResult(dir, deliveryResult('commit', 1, { status: 'pass', reason: null }, { startedAt: begun.attempts[commit]!.startedAt, endedAt: '2026-11-08T11:00:01.000Z' }, commit))) !== undefined);
+    const record = { branch: 'K-8-x', saved: target, base: target, previous: { branch: 'main' }, untracked: [], template: null, cleanup: null, at: '2026-11-08T11:00:02.000Z', checked_at: null, step: null };
+    let handedOver = 0;
+    await readyStep({
+      store: core, sessions: core, settings: core, lastFiles: async () => [], steps: core.steps,
+      // The hand-over succeeds (its record written) and publishes no result.
+      handOver: async (ready) => {
+        handedOver += 1;
+        const handed = { ...ready, handover: record } as Job;
+        await core.jobs.write(handed);
+        return { ok: true, job: handed };
+      },
+    }, preparing, repo, workspace, 'feat(K-8): Hand it over\n\nThe change.\n');
+    const done = (await core.jobs.read('app', 'K-8'))!;
+    assert.deepEqual([done.state, done.error, done.workflow_superseded, done.handover, handedOver], ['handed_over', undefined, 'delivery', record, 1]);
+    const pinned = (await store.load())!;
+    assert.equal(pinned.superseded, 'delivery');
+    assert.equal(pinned.attempts[commit]!.resultRef?.step, 'commit');
+  } finally {
+    await held.held.release();
+  }
+});
+
+test('the runner\'s pickup republishes a turn\'s applied decision whose publication was cut off: the review round begun, the job still working', async () => {
+  const { jobs, ports } = await workflowPorts(workflowAll);
+  const working = job('U-2', { state: 'working', iteration: 1, worktree: '/work/app' });
+  await jobs.write(working);
+  await frozen(jobs, 'U-2');
+  const held = await tryLock(lockPath(jobs.dir('app', 'U-2')));
+  assert.ok('held' in held);
+  try {
+    const store = await checkpointStore(ports, working);
+    const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
+    const implement = { stepId: 'implement', attempt: null, iterations: 0, edgeUses: {} };
+    await store.initialize(implement, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: {} });
+    const attempt = (await store.beginAttempt(implement, '2026-11-08T11:00:00.000Z', ['claude'])).position.attempt!;
+    await store.completeAttempt({ stepId: 'implement', attempt, status: 'pass', findings: [] }, { claude: 0 });
+    await store.stageDecision(`result:${attempt}`, { source: { ...implement, attempt }, findings: [], iterationDelta: 0, kind: 'advance', to: 'review_round', rule: { kind: 'sequential' } });
+    const moved = await store.applyDecision(`result:${attempt}`);
+    const group = (await store.beginAttempt({ ...moved.position, ...moved.counters }, '2026-11-08T11:01:00.000Z', [])).position.attempt!;
+    await store.beginJoin({ groupId: 'review_round', groupAttempt: group, childIds: ['codex_gate'] }, '2026-11-08T11:01:00.000Z', () => ['codex']);
+    assert.equal(await workflowReplay(ports, working), true);
+    const republished: string[] = [];
+    const side = new WorkflowRecovery(ports, () => ({ workspace: 'app', ticket: 'U-2' }), async () => undefined, () => undefined, {
+      republishTurn: async (current) => void republished.push(current.state), resend: async () => assert.fail('no turn to send again'),
+    });
+    await side.recover();
+    assert.deepEqual(republished, ['working']);
+  } finally {
+    await held.held.release();
+  }
+});
+
+// A job working on a one-off template (implement, then the steps given), its snapshot published,
+// the implement attempt begun; the lock held by this process.
+async function onMini(ports: WorkflowPorts, jobs: JobStore, ticket: string, steps: readonly Record<string, unknown>[], fields: Partial<Job> = {}, recordAt: string | null = '2026-11-08T11:00:01.000Z'): Promise<{ current: Job; store: WorkflowCheckpointStore; release: () => Promise<void> }> {
+  const template = {
+    schema_version: 1, id: 'mini', limits: { iterations: null, cost_usd: null, codex_tokens: null },
+    bindings: {
+      executors: { claude: { kind: 'agent', handler: 'claude' } },
+      actions: Object.fromEntries(['implement', 'claude_review', 'fix'].map((handler) => [handler, { executor: 'claude', handler }])),
+    },
+    flow: { id: 'root', kind: 'sequential', children: [{ id: 'implement', executor: 'claude', action: 'implement', session: 'fresh' }, ...steps] },
+  };
+  const workflow = buildWorkflow('mini', JSON.stringify(template)).workflow;
+  const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: 'mini', workflow, required_check_ids: [], floor_gaps: [], command_fingerprints: {} };
+  const dir = jobs.dir('app', ticket);
+  await writeWorkflowSnapshot(dir, Buffer.from(JSON.stringify({ digest: workflowSnapshotDigest(payload), payload })));
+  const current = job(ticket, { state: 'working', iteration: 1, worktree: '/work/app', session_id: 'session-1', ...fields });
+  await jobs.write(current);
+  const held = await tryLock(lockPath(dir));
+  assert.ok('held' in held);
+  const store = await checkpointStore(ports, current);
+  const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
+  const position = { stepId: 'implement', attempt: null, iterations: 0, edgeUses: {} };
+  await store.initialize(position, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: {} });
+  await store.beginAttempt(position, '2026-11-08T11:00:00.000Z', ['claude']);
+  // The turn's own record, as a turn's end publishes it (the gate binds it); none with recordAt null.
+  if (recordAt !== null) {
+    await turnRecord(dir, recordAt);
+  }
+  return { current, store, release: () => held.held.release() };
+}
+
+// An Implementer record of iteration 1 that started at the time given, in the job's folder.
+async function turnRecord(dir: string, at: string): Promise<void> {
+  await recordImplementerResult(dir, questionResult(attemptId(at), 1, at, null));
+}
+
+test('sessions and effort through workflow-agent.ts: a review step\'s own effort reaches its launch as the attempt\'s override; the turn\'s session is recorded; a review step that resumes a session stops the job (workflow_setting_unsupported)', async () => {
+  const { jobs, ports } = await workflowPorts(workflowAll);
+  Object.assign(ports.settings.config, { reviewEffort: 'low', review: true, gate: { on: false } });
+  const { current, store, release } = await onMini(ports, jobs, 'E-1', [{ id: 'claude_review', executor: 'claude', action: 'claude_review', effort: 'high', session: 'fresh' }]);
+  try {
+    const steps = new WorkflowSteps(ports);
+    assert.equal((await steps.gate(current, 'turn', { status: 'pass' })).go, true);
+    assert.equal((await jobs.read('app', 'E-1'))!.error ?? null, null);
+    assert.equal((await store.load())!.sessions.claude?.implement?.reference, 'session-1');
+    // The Claude review's launch takes high (SF_REVIEW_EFFORT is low); no other launch is overridden.
+    assert.deepEqual(await steps.override(current, 'claude_review'), { effort: 'high', fresh: true });
+    assert.equal(await steps.override(current, 'codex_gate'), undefined);
+  } finally {
+    await release();
+  }
+  const resuming = await onMini(ports, jobs, 'E-2', [{ id: 'claude_review', executor: 'claude', action: 'claude_review', session: { resume: 'implement' } }]);
+  try {
+    assert.equal((await new WorkflowSteps(ports).gate(resuming.current, 'turn', { status: 'pass' })).go, false);
+    const stopped = (await jobs.read('app', 'E-2'))!;
+    assert.deepEqual([stopped.state, stopped.error?.code], ['needs_human', 'workflow_setting_unsupported']);
+    assert.match(stopped.error!.message, /the step claude_review resumes a session, which a review session does not take/);
+  } finally {
+    await resuming.release();
+  }
+});
+
+test('the gate fails closed: a completed turn with no readable record inside its start-time bound (none, or an earlier run\'s) is not routed on; the job stops with workflow_result_mismatch on the other row', async () => {
+  const { jobs, ports } = await workflowPorts(workflowAll);
+  Object.assign(ports.settings.config, { review: true, gate: { on: false } });
+  const review = [{ id: 'claude_review', executor: 'claude', action: 'claude_review', session: 'fresh' }];
+  // No record at all; then a record that started before the attempt began (an earlier run's).
+  for (const [ticket, recordAt] of [['E-5', null], ['E-6', '2026-11-08T10:59:00.000Z']] as const) {
+    const { current, store, release } = await onMini(ports, jobs, ticket, review, {}, recordAt);
+    try {
+      assert.equal((await new WorkflowSteps(ports).gate(current, 'turn', { status: 'pass' })).go, false);
+      const stopped = (await jobs.read('app', ticket))!;
+      assert.deepEqual([stopped.state, stopped.error?.code, stopFields(stopped, new Date()).stop_code], ['needs_human', 'workflow_result_mismatch', 'other']);
+      // Not routed: the turn's attempt stays as it was, unbound, no decision applied.
+      const kept = (await store.load())!;
+      const attempt = kept.attempts[kept.position.attempt!]!;
+      assert.deepEqual([kept.position.stepId, attempt.disposition, attempt.resultRef, kept.decisions.applied], ['implement', 'active', undefined, []]);
+    } finally {
+      await release();
+    }
+  }
+});
+
+test('a step completed in passing (the simplification pass at MR preparation\'s gate) binds only a result inside its start-time bound: the start of the attempt whose decision led to it (Clean\'s); an earlier run\'s stops the job (workflow_result_mismatch)', async () => {
+  const { jobs, ports } = await workflowPorts(workflowAll);
+  Object.assign(ports.settings.config, { review: true, gate: { on: false } });
+  const scrub = new Redactor({ cwd: '/work/app', secrets: [] });
+  for (const [ticket, ranAt] of [['S-1', '2026-11-08T11:00:30.000Z'], ['S-2', '2026-11-08T10:59:00.000Z']] as const) {
+    const preparing = job(ticket, { state: 'preparing_mr', iteration: 1, worktree: '/work/app', simplify_iteration: 1 });
+    await jobs.write(preparing);
+    await frozen(jobs, ticket);
+    // The pass's own result: after Clean's attempt began (S-1), or before it (S-2).
+    const iterations = join(jobs.dir('app', ticket), 'iterations', '001');
+    await mkdir(iterations, { recursive: true });
+    await writeResult(join(iterations, 'simplify.json'), ranAt, (attempt) => simplifyResult(1, [], 'simplify', metricsOf({ startedAt: ranAt, endedAt: ranAt, role: 'advisory' }, scrub), scrub, attempt));
+    const held = await tryLock(lockPath(jobs.dir('app', ticket)));
+    assert.ok('held' in held);
+    try {
+      const store = await checkpointStore(ports, preparing);
+      const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
+      const position = { stepId: 'clean', attempt: null, iterations: 0, edgeUses: {} };
+      await store.initialize(position, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: {} });
+      await store.beginAttempt(position, '2026-11-08T11:00:00.000Z', []);
+      await new WorkflowSteps(ports).gate(preparing, 'prepare', { status: 'pass' }, { expect: ['tests', 'e2e', 'mr_text'] });
+      const after = (await store.load())!;
+      const simplify = Object.values(after.attempts).find((attempt) => attempt.stepId === 'simplify')!;
+      if (ticket === 'S-1') {
+        assert.deepEqual([simplify.disposition, simplify.resultRef?.step], ['completed', 'simplify']);
+      } else {
+        assert.deepEqual([simplify.disposition, simplify.resultRef, (await jobs.read('app', ticket))!.error?.code], ['active', undefined, 'workflow_result_mismatch']);
+      }
+    } finally {
+      await held.held.release();
+    }
+  }
+});
+
+test('a check whose classic record attaches a result that started before the check\'s attempt is not bound or routed: the job stops (workflow_result_mismatch)', async () => {
+  const { jobs, ports } = await workflowPorts(workflowAll);
+  Object.assign(ports.settings.config, { review: true, gate: { on: false } });
+  const preparing = job('S-3', { state: 'preparing_mr', iteration: 1, worktree: '/work/app' });
+  await jobs.write(preparing);
+  await frozen(jobs, 'S-3');
+  const dir = jobs.dir('app', 'S-3');
+  // An earlier run's passing result, valid at its canonical path, attached by the tests record.
+  const ranAt = '2026-11-08T10:59:00.000Z';
+  const passed = { status: 'pass' as const, reason: null, classicReason: null, reusedFrom: null };
+  const written = await writeResult(commandClassic(dir, 'tests', 1), ranAt, (attempt) => commandResult('tests', 1, passed, { evidence: [], omissions: [] }, { startedAt: ranAt, endedAt: ranAt }, undefined, attempt));
+  const attached = basename(written).replace(/^tests-1\.result-|\.json$/g, '');
+  await jobs.writeTests('app', 'S-3', 1, { command: 'npm test', started_at: ranAt, ended_at: ranAt, outcome: 'passed', workflow_result: { attempt: attached } } as never);
+  const held = await tryLock(lockPath(dir));
+  assert.ok('held' in held);
+  try {
+    const store = await checkpointStore(ports, preparing);
+    const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
+    const position = { stepId: 'mr_prep', attempt: null, iterations: 0, edgeUses: {} };
+    await store.initialize(position, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: {} });
+    const group = (await store.beginAttempt(position, '2026-11-08T11:00:00.000Z', [])).position.attempt!;
+    await store.beginJoin({ groupId: 'mr_prep', groupAttempt: group, childIds: ['tests', 'mr_text'] }, '2026-11-08T11:00:00.000Z', () => []);
+    assert.equal((await new WorkflowSteps(ports).gate(preparing, 'tests', { status: 'pass' })).go, false);
+    assert.equal((await jobs.read('app', 'S-3'))!.error?.code, 'workflow_result_mismatch');
+    const kept = (await store.load())!;
+    const tests = kept.attempts[kept.joins![group]!.childAttempts.tests!]!;
+    assert.deepEqual([tests.disposition, tests.resultRef], ['active', undefined]);
+  } finally {
+    await held.held.release();
+  }
+});
+
+test('sessions through workflow-agent.ts: a Fix step that runs fresh makes the Fix round start a fresh session though the job\'s fix_session resumes', async () => {
+  const { jobs, ports } = await workflowPorts(workflowAll);
+  Object.assign(ports.settings.config, { review: true, gate: { on: false } });
+  const { current, store, release } = await onMini(ports, jobs, 'E-3', [{ id: 'fix', executor: 'claude', action: 'fix', session: 'fresh' }], { fix_session: 'resume' });
+  try {
+    const steps = new WorkflowSteps(ports);
+    // Before the Fix step's attempt begins, the launch keeps its own settings.
+    assert.equal(await steps.override(current, 'fix'), undefined);
+    assert.equal((await steps.gate(current, 'turn', { status: 'pass' })).go, true);
+    assert.equal((await store.load())!.position.stepId, 'fix');
+    assert.deepEqual(await steps.override(current, 'fix'), { fresh: true });
+  } finally {
+    await release();
+  }
+});
+
+// A workflow job awaiting review whose cursor is at the review round, its join planning the gate
+// alone, the iteration's gate skipped by its gate level (so the gate's own record says nothing); the
+// lock held by this process; the release returned.
+async function atReview(ports: WorkflowPorts, jobs: JobStore, ticket: string): Promise<{ current: Job; release: () => Promise<void> }> {
+  Object.assign(ports.settings.config, { review: true, gate: { on: true }, maxIterations: 3, gateMaxRounds: 5 });
+  const current = job(ticket, { state: 'awaiting_review', iteration: 1, worktree: '/work/app', claude_review: false });
+  await jobs.write(current);
+  await frozen(jobs, ticket);
+  await publish(jobs, ticket, `# Report: ${ticket}, iteration 1`);
+  await jobs.writeGateLevel('app', ticket, 1, { level: 'none', reasons: ['small'], ran: false, files: 1, lines: 1, at: '2026-11-08T11:00:00.000Z' });
+  const held = await tryLock(lockPath(jobs.dir('app', ticket)));
+  assert.ok('held' in held);
+  const store = await checkpointStore(ports, current);
+  const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
+  const position = { stepId: 'review_round', attempt: null, iterations: 0, edgeUses: {} };
+  await store.initialize(position, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: { SF_MAX_ITERATIONS: 3, SF_GATE_MAX_ROUNDS: 5 } });
+  const group = (await store.beginAttempt(position, '2026-11-08T11:00:00.000Z', [])).position.attempt!;
+  await store.beginJoin({ groupId: 'review_round', groupAttempt: group, childIds: ['codex_gate'] }, '2026-11-08T11:00:00.000Z', () => ['codex']);
+  return { current, release: () => held.held.release() };
+}
+
+test('a classic Fix round while every reviewer is clean (the factory\'s own items, the ledger) still takes review_fix: the join blocks with the round\'s Fix item, the cursor goes to fix', async () => {
+  const { jobs, ports } = await workflowPorts(workflowAll);
+  const { current, release } = await atReview(ports, jobs, 'X-1');
+  try {
+    const answer = await new WorkflowSteps(ports).gate(current, 'review', { status: 'findings' }, { expect: ['fix'] });
+    assert.equal(answer.go, true);
+    const checkpoint = (await (await checkpointStore(ports, current)).load())!;
+    assert.deepEqual([checkpoint.position.stepId, checkpoint.counters.edgeUses[0]], ['fix', 1]);
+    assert.deepEqual(checkpoint.results.codex_gate?.findings.map((finding) => [finding.severity, finding.source]), [['major', 'factory']]);
+  } finally {
+    await release();
+  }
+});
+
+test('the route check: a step the evaluator selects that the classic continuation does not run stops the job (workflow_route_unsupported) before anything runs', async () => {
+  const { jobs, ports } = await workflowPorts(workflowAll);
+  const { current, release } = await atReview(ports, jobs, 'X-2');
+  try {
+    // The round asked for a Fix, but the caller's continuation runs Clean.
+    const answer = await new WorkflowSteps(ports).gate(current, 'review', { status: 'findings' }, { expect: ['clean'] });
+    assert.equal(answer.go, false);
+    const stopped = (await jobs.read('app', 'X-2'))!;
+    assert.deepEqual([stopped.state, stopped.error?.code], ['needs_human', 'workflow_route_unsupported']);
+    assert.match(stopped.error!.message, /selects the step fix, which the classic continuation here does not run \(it runs clean\)/);
+  } finally {
+    await release();
+  }
+});
+
+test('the replay of an interrupted turn probes the recorded session as classic Go on does: the job\'s own session resumes; another one, or none at all, starts fresh', async () => {
+  const { jobs, ports } = await workflowPorts(workflowAll);
+  const cases: Array<[string, string | null, string | undefined, 'resume' | 'fresh']> = [
+    ['P-1', 'session-1', 'session-1', 'resume'],
+    ['P-2', 'session-1', 'session-old', 'fresh'],
+    ['P-3', 'session-1', undefined, 'resume'],
+    ['P-4', null, undefined, 'fresh'],
+  ];
+  for (const [ticket, sessionId, recorded, expected] of cases) {
+    const working = job(ticket, { state: 'working', iteration: 0, worktree: '/work/app', session_id: sessionId });
+    await jobs.write(working);
+    await frozen(jobs, ticket);
+    const held = await tryLock(lockPath(jobs.dir('app', ticket)));
+    assert.ok('held' in held);
+    try {
+      const store = await checkpointStore(ports, working);
+      const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
+      const position = { stepId: 'implement', attempt: null, iterations: 0, edgeUses: {} };
+      await store.initialize(position, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: {} });
+      const attempt = (await store.beginAttempt(position, '2026-11-08T11:00:00.000Z', ['claude'])).position.attempt!;
+      if (recorded !== undefined) {
+        await store.recordSession(attempt, { provider: 'claude', sourceStepId: 'implement', reference: recorded });
+      }
+      const sent: string[] = [];
+      const side = new WorkflowRecovery(ports, () => ({ workspace: 'app', ticket }), async () => undefined, () => undefined, {
+        resend: async (_current, replace, session) => {
+          await replace();
+          sent.push(session);
+        },
+      });
+      await side.recover();
+      assert.deepEqual(sent, [expected], ticket);
+    } finally {
+      await held.held.release();
+    }
+  }
+});
+
+test('a check\'s Fix decision applied, its Fix turn never sent: sf serve hands the job to its runner, whose pickup sends the classic Fix', async () => {
+  const { jobs, ports } = await workflowPorts(workflowAll);
+  const preparing = job('X-3', { state: 'preparing_mr', iteration: 1, worktree: '/work/app' });
+  await jobs.write(preparing);
+  await frozen(jobs, 'X-3');
+  const held = await tryLock(lockPath(jobs.dir('app', 'X-3')));
+  assert.ok('held' in held);
+  try {
+    const store = await checkpointStore(ports, preparing);
+    const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
+    const position = { stepId: 'fix', attempt: null, iterations: 1, edgeUses: { 2: 1 } };
+    await store.initialize(position, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: {} });
+    await store.beginAttempt(position, '2026-11-08T11:00:00.000Z', ['claude']);
+    assert.equal(await workflowReplay(ports, preparing), true);
+    const sent: string[] = [];
+    const side = new WorkflowRecovery(ports, () => ({ workspace: 'app', ticket: 'X-3' }), async () => undefined, () => undefined, {
+      replayCheckFix: async (current) => void sent.push(current.state), resend: async () => assert.fail('not a working turn'),
+    });
+    await side.recover();
+    assert.deepEqual(sent, ['preparing_mr']);
+  } finally {
+    await held.held.release();
+  }
+});
+
+test('a pinned run stays pinned: a later write of the same run without workflow_superseded keeps it; a new run does not inherit it', async () => {
+  const { jobs } = await workflowPorts();
+  await jobs.write(job('K-1', { workflow_superseded: 'command' }));
+  await jobs.write(job('K-1', { state: 'needs_human' }));
+  assert.deepEqual([(await jobs.read('app', 'K-1'))!.state, (await jobs.read('app', 'K-1'))!.workflow_superseded], ['needs_human', 'command']);
+  await jobs.write(job('K-1', { created_at: '2026-11-09T10:00:00.000Z' }));
+  assert.equal((await jobs.read('app', 'K-1'))!.workflow_superseded, undefined);
+});
+
+test('Core\'s pending pin: recorded once, just before work\'s first change of the job\'s files (an event append is none); work that changes nothing leaves the run unpinned', async () => {
+  const { root, jobs, ports } = await workflowPorts(workflowAll);
+  const running = job('N-1', { state: 'needs_human', iteration: 1, worktree: '/work/app' });
+  await jobs.write(running);
+  await frozen(jobs, 'N-1');
+  const held = await tryLock(lockPath(jobs.dir('app', 'N-1')));
+  assert.ok('held' in held);
+  try {
+    const store = await checkpointStore(ports, running);
+    const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
+    await store.initialize({ stepId: 'job', attempt: null, iterations: 0, edgeUses: {} }, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: {} });
+    const core = new Core({ stateDir: root } as Config, async () => assert.fail('no registry'), () => undefined, '', { runner: { workspace: 'app', ticket: 'N-1' }, engine: workflowAll });
+    await assert.rejects(core.pinOnFirstChange(running, 'command', async () => {
+      await core.jobs.appendEvent('app', 'N-1', { ts: '2026-11-08T10:00:00.000Z', iteration: 1, type: 'note' } as never);
+      throw new FactoryError('invalid_state', 'refused');
+    }), { code: 'invalid_state' });
+    assert.equal((await jobs.read('app', 'N-1'))!.workflow_superseded, undefined);
+    assert.equal((await store.load())!.superseded, undefined);
+    // The first change pins; the stale job written after it keeps the pin.
+    await core.pinOnFirstChange(running, 'command', async () => {
+      await core.jobs.writeLedger('app', 'N-1', []);
+      assert.equal((await jobs.read('app', 'N-1'))!.workflow_superseded, 'command');
+      await core.jobs.write({ ...running, state: 'needs_human', iteration: 1 });
+    });
+    assert.equal((await jobs.read('app', 'N-1'))!.workflow_superseded, 'command');
+    assert.equal((await store.load())!.superseded, 'command');
+    // Once settled, nothing is pending: a later change pins nothing more.
+    await core.jobs.writeLedger('app', 'N-1', []);
+    assert.equal((await store.load())!.superseded, 'command');
+  } finally {
+    await held.held.release();
+  }
+});
+
+test('an undeclared command its classic handler refuses before any change (Retry, its worktree missing) leaves the run unpinned', async () => {
+  const { root, jobs, ports } = await workflowPorts(workflowAll);
+  const stopped = job('W-1', { state: 'needs_human', iteration: 1, mr_attempts: 1, worktree: join(root, 'gone'), error: { code: 'fetch_failed', message: 'm' } });
+  await jobs.write(stopped);
+  await frozen(jobs, 'W-1');
+  const held = await tryLock(lockPath(jobs.dir('app', 'W-1')));
+  assert.ok('held' in held);
+  try {
+    const store = await checkpointStore(ports, stopped);
+    const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
+    await store.initialize({ stepId: 'job', attempt: null, iterations: 0, edgeUses: {} }, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: {} });
+    const execution = new Execution({ stateDir: root, worktreeRoot: join(root, 'worktrees'), review: true, gate: { on: true } } as Config, async () => assert.fail('no registry'), () => undefined, '', {
+      runner: { workspace: 'app', ticket: 'W-1' }, engine: workflowAll,
+    });
+    await assert.rejects(execution.apply({ kind: 'retry' }), { code: 'invalid_state', message: /worktree .* is missing/u });
+    assert.equal((await jobs.read('app', 'W-1'))!.workflow_superseded, undefined);
+    assert.equal((await store.load())!.superseded, undefined);
+  } finally {
+    await held.held.release();
+  }
+});
+
+test('sf serve\'s delivery pin: left to a runner that holds the job\'s lock, nothing pinned; pinned (delivery) under the lock it takes otherwise; a classic job left', async () => {
+  const { jobs, ports } = await workflowPorts(workflowAll);
+  const ready = job('A-9', { state: 'ready_for_human_review', iteration: 1, worktree: '/work/app' });
+  await jobs.write(ready);
+  await frozen(jobs, 'A-9');
+  const held = await tryLock(lockPath(jobs.dir('app', 'A-9')));
+  assert.ok('held' in held);
+  const store = await checkpointStore(ports, ready);
+  const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
+  await store.initialize({ stepId: 'job', attempt: null, iterations: 0, edgeUses: {} }, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: {} });
+  assert.equal(await pinDelivery(ports, ready), ready);
+  assert.equal((await jobs.read('app', 'A-9'))!.workflow_superseded, undefined);
+  await held.held.release();
+  assert.equal((await pinDelivery(ports, ready)).workflow_superseded, 'delivery');
+  assert.equal((await store.load())!.superseded, 'delivery');
+  const classicJob = job('A-8');
+  assert.equal(await pinDelivery({ ...ports, settings: { config: ports.settings.config } }, classicJob), classicJob);
+});
+
+test('a replay that fails stops the running job with its own reason (here the runner lock not held), and returns', async () => {
+  const { jobs, ports, changes } = await workflowPorts(workflowAll);
+  const running = job('F-1', { state: 'awaiting_review', iteration: 1, worktree: '/work/app' });
+  await jobs.write(running);
+  await frozen(jobs, 'F-1');
+  const held = await tryLock(lockPath(jobs.dir('app', 'F-1')));
+  assert.ok('held' in held);
+  const store = await checkpointStore(ports, running);
+  const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
+  const root = { stepId: 'job', attempt: null, iterations: 0, edgeUses: {} };
+  await store.initialize(root, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: {} });
+  await store.stageDecision('command:say:none', { source: root, findings: [], iterationDelta: 0, kind: 'advance', to: 'implement', rule: { kind: 'entry' } });
+  await held.held.release();
+  const side = new WorkflowRecovery(ports, () => ({ workspace: 'app', ticket: 'F-1' }), async () => undefined);
+  await side.recover();
+  assert.deepEqual(changes, [['awaiting_review', 'needs_human', 'recover', 'checkpoint_lock_required']]);
+  assert.equal((await jobs.read('app', 'F-1'))!.error?.message, 'The runner lock is required.');
+});
+
+test('a quick fix its runner guards refuse (the branch in the user\'s checkout) leaves the run unpinned: no superseded, no mirror', async () => {
+  const { root, jobs, ports } = await workflowPorts(workflowAll);
+  const repo = join(root, 'repo');
+  const git = (...args: string[]): string => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim();
+  execFileSync('git', ['init', '-q', '-b', 'main', repo]);
+  await writeFile(join(repo, 'a.txt'), 'a\n');
+  git('add', 'a.txt');
+  git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'one');
+  git('checkout', '-q', '-b', 'Q-3-x');
+  const tip = git('rev-parse', 'HEAD');
+  const ready = job('Q-3', { state: 'ready_for_human_review', iteration: 1, branch: 'Q-3-x', prepared_commit: tip, base_commit: tip });
+  await jobs.write(ready);
+  await publish(jobs, 'Q-3', '# Report: Q-3, iteration 1');
+  await frozen(jobs, 'Q-3');
+  const held = await tryLock(lockPath(jobs.dir('app', 'Q-3')));
+  assert.ok('held' in held);
+  try {
+    const store = await checkpointStore(ports, ready);
+    const usage = { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } };
+    await store.initialize({ stepId: 'job', attempt: null, iterations: 0, edgeUses: {} }, { facts: {}, results: {}, usage, now: 0, edgeCapSettings: {} });
+    const execution = new Execution({ stateDir: root, worktreeRoot: join(root, 'worktrees'), review: true, gate: { on: true } } as Config, async () => ({ name: 'app', workCheckout: repo }) as Workspace, () => undefined, '', {
+      runner: { workspace: 'app', ticket: 'Q-3' }, engine: workflowAll,
+    });
+    await assert.rejects(execution.apply({ kind: 'quick_fix', message: 'rename it' }), { code: 'branch_in_checkout' });
+    assert.equal((await jobs.read('app', 'Q-3'))!.workflow_superseded, undefined);
+    assert.equal((await store.load())!.superseded, undefined);
+  } finally {
+    await held.held.release();
+  }
+});
 
 test('StatusPart is built from its ports alone: status lists the store\'s jobs and reads one through the job store port', async () => {
   const { jobs, store, sessions, settings } = await ports();

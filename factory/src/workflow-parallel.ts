@@ -26,11 +26,13 @@
 // the conditions read the accepted results of the subtree (not the context's for those nodes)
 // and the joined result under the group's ID. Without an edge, blocking findings or a failure
 // stop (unhandled_result) and a pass advances by the sequential order, which inside another
-// group's branch ends at that branch's end (to: null). The join is no attempt: a provider limit
+// group's branch ends at that branch's end (to: null). A command edge (src/workflow-evaluator.ts's
+// isCommandEdge) is passed over here as in every result routing: only evaluateCommand takes one,
+// at the group's attempt with the joined result. The join is no attempt: a provider limit
 // in the context is a child's, waited for within its branch, and the join does not read it.
 import type { ResultFinding } from './review-results.js';
 import type { EffectiveWorkflow } from './workflow.js';
-import { isBlocking } from './workflow-conditions.js';
+import { isBlocking, SKIPPED } from './workflow-conditions.js';
 import {
   type EdgeCandidate, resolveNode, type WorkflowContext, type WorkflowDecision, type WorkflowPosition, type WorkflowResult, WorkflowRouter, within,
 } from './workflow-evaluator.js';
@@ -218,7 +220,9 @@ export function evaluateParallel(
   }
   const settled = plan.childIds.map((childId) => accepted.get(childId)!);
   const childResults = settled.map((completion) => completion.result);
-  const status = WORST_FIRST.find((candidate) => childResults.some((child) => child.status === candidate)) ?? 'pass';
+  // A skipped child (it never ran) is never a pass: a join of ran passes and skipped children needs a human.
+  const worst = WORST_FIRST.find((candidate) => childResults.some((child) => child.status === candidate)) ?? 'pass';
+  const status = worst === 'pass' && childResults.some((child) => child.status === SKIPPED) ? 'needs_human' : worst;
   const result: WorkflowResult = { stepId: group.node.id, attempt: position.attempt, status, findings: distinctFindings(childResults) };
   const descendantResults = settled.flatMap((completion) => [completion.result, ...completion.descendantResults]).map(copyResult);
   return { kind: 'joined', result: copyResult(result), descendantResults, decision: joinDecision(workflow, byId, group, position, result, descendantResults, context) };

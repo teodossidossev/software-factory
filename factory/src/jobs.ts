@@ -113,6 +113,8 @@ export const JOB_TRANSITIONS: readonly JobTransition[] = Object.freeze([
   ...rows('create', [null], ['starting']),
   ...rows('launch', ['starting'], ['working', 'failed']),
   ...rows('recover', ['working', 'preparing_mr'], ['needs_human']),
+  // A workflow job whose recovery data is missing or invalid (workflow_recovery_invalid), found at its pickup or on Resume.
+  ...rows('recover', ['awaiting_review', 'paused', 'waiting_limit', 'ready_for_human_review', 'handed_over'], ['needs_human']),
   ...rows('recover', ['starting'], ['failed']),
   // A cut-off step of the hand-over (handover.step) stays on the job through every later change
   // until recover() repairs it. handing_over is cut off in preparing_mr or ready_for_human_review,
@@ -318,6 +320,11 @@ const jobSchema = z.strictObject({
   handover: handoverSchema.optional(),
   // Why the automatic hand-over did not happen; absent once the job leaves ready_for_human_review.
   handoff_skipped: z.strictObject({ code: z.string(), message: z.string() }).optional(),
+  // A workflow job's run left the workflow for the classic engine, for good: the checkpoint's superseded, mirrored (a quick
+  // fix, a move, the classic recovery of an interrupted delivery step, an undeclared command's classic handler).
+  workflow_superseded: z.enum(['quick_fix', 'move', 'delivery', 'command']).optional(),
+  // The ID of the last workflow decision this job's state change published, written in that change; a decision is published once.
+  workflow_decision: z.string().min(1).optional(),
   // While a quick fix runs (sf quickfix, src/quick-fix.ts): where it came from, its baseline tree, the paths accepted before it.
   quick_fix: quickFixSchema.optional(),
   clean: cleanSchema.optional(),
@@ -585,10 +592,23 @@ const ARCHIVED_NAME = /\.\d{8}T\d{6}Z$/;
 
 export class JobStore {
   readonly root: string;
+  // Awaited before every change of a job's files but its events (setBeforeChange).
+  #beforeChange: ((workspace: string, ticket: string) => Promise<void>) | undefined;
 
   // stateDir: the factory state directory; jobs live in its jobs/ subdirectory.
   constructor(stateDir: string) {
     this.root = join(stateDir, 'jobs');
+  }
+
+  // What runs before every change of a job's files (job.json, its records, its texts, its
+  // iterations), events.jsonl's appends aside: src/execution/core.ts's pending pin of a workflow
+  // run, recorded at the first change a classic handler makes.
+  setBeforeChange(hook: (workspace: string, ticket: string) => Promise<void>): void {
+    this.#beforeChange = hook;
+  }
+
+  #changing(workspace: string, ticket: string): Promise<void> {
+    return this.#beforeChange?.(workspace, ticket) ?? Promise.resolve();
   }
 
   // workspace and ticket are validated names (registry and Task file patterns), never paths.
@@ -623,10 +643,21 @@ export class JobStore {
     return parsed.data;
   }
 
+  // job.json written. A run pinned to the classic engine stays pinned, and a workflow decision once
+  // published stays marked: a write of the same run (its created_at) without workflow_superseded or
+  // workflow_decision keeps the one job.json holds.
   async write(job: Job): Promise<void> {
+    await this.#changing(job.workspace, job.ticket);
     const dir = this.dir(job.workspace, job.ticket);
     await mkdir(dir, { recursive: true, mode: 0o700 });
-    await writeFileAtomic(join(dir, 'job.json'), Buffer.from(`${JSON.stringify(jobSchema.parse(job), null, 2)}\n`));
+    const held = job.workflow_superseded === undefined || job.workflow_decision === undefined ? await this.read(job.workspace, job.ticket).catch(() => undefined) : undefined;
+    const same = held?.created_at === job.created_at;
+    const kept: Job = {
+      ...job,
+      ...(same && job.workflow_superseded === undefined && held.workflow_superseded !== undefined ? { workflow_superseded: held.workflow_superseded } : {}),
+      ...(same && job.workflow_decision === undefined && held.workflow_decision !== undefined ? { workflow_decision: held.workflow_decision } : {}),
+    };
+    await writeFileAtomic(join(dir, 'job.json'), Buffer.from(`${JSON.stringify(jobSchema.parse(kept), null, 2)}\n`));
   }
 
   // The workspaces that have a job directory, current or archived, sorted.
@@ -704,6 +735,7 @@ export class JobStore {
 
   // Replaced atomically, by syncTask (src/execution/start.ts) only.
   async writeTaskCopy(workspace: string, ticket: string, content: Buffer): Promise<void> {
+    await this.#changing(workspace, ticket);
     await writeFileAtomic(join(this.dir(workspace, ticket), 'task.md'), content);
   }
 
@@ -717,6 +749,7 @@ export class JobStore {
 
   // Replaced atomically, by copyTask (src/execution/start.ts) only.
   async writeReviewTask(workspace: string, ticket: string, content: Buffer): Promise<void> {
+    await this.#changing(workspace, ticket);
     await writeFileAtomic(join(this.dir(workspace, ticket), 'review-task.md'), content);
   }
 
@@ -726,6 +759,7 @@ export class JobStore {
   }
 
   async writeMrText(workspace: string, ticket: string, text: string): Promise<void> {
+    await this.#changing(workspace, ticket);
     await writeFileAtomic(join(this.dir(workspace, ticket), 'mr.md'), Buffer.from(text, 'utf8'));
   }
 
@@ -736,11 +770,13 @@ export class JobStore {
   }
 
   async writeMrFactoryText(workspace: string, ticket: string, text: string): Promise<void> {
+    await this.#changing(workspace, ticket);
     await writeFileAtomic(join(this.dir(workspace, ticket), 'mr-factory.md'), Buffer.from(text, 'utf8'));
   }
 
   // At a Clean without an edit: the factory's text is mr.md again.
   async removeMrFactoryText(workspace: string, ticket: string): Promise<void> {
+    await this.#changing(workspace, ticket);
     await rm(join(this.dir(workspace, ticket), 'mr-factory.md'), { force: true });
   }
 
@@ -749,6 +785,7 @@ export class JobStore {
   }
 
   async writeIteration(workspace: string, ticket: string, iteration: Iteration): Promise<void> {
+    await this.#changing(workspace, ticket);
     const dir = join(this.dir(workspace, ticket), 'iterations', String(iteration.meta.iteration).padStart(3, '0'));
     await mkdir(dir, { recursive: true, mode: 0o700 });
     await writeFileAtomic(join(dir, 'patch.diff'), iteration.patch);
@@ -784,17 +821,20 @@ export class JobStore {
   // The resolution of a conflict turn whose rebase could not continue, kept with the
   // iteration being rebased, its content written by write; returns the file's path.
   async writeConflictResolution(workspace: string, ticket: string, number: number, write: (handle: FileHandle) => Promise<void>): Promise<string> {
+    await this.#changing(workspace, ticket);
     const path = join(this.iterationDir(workspace, ticket, number), 'conflict-resolution.diff');
     await writeFileAtomicWith(path, write);
     return path;
   }
 
   async writeReview(workspace: string, ticket: string, number: number, review: ReviewRecord): Promise<void> {
+    await this.#changing(workspace, ticket);
     await writeFileAtomic(join(this.iterationDir(workspace, ticket, number), 'review.json'), Buffer.from(`${JSON.stringify(review, null, 2)}\n`));
   }
 
   // Before a retried review: the failed record goes, so the iteration's review shows as running.
   async removeReview(workspace: string, ticket: string, number: number): Promise<void> {
+    await this.#changing(workspace, ticket);
     const dir = join(this.dir(workspace, ticket), 'iterations', String(number).padStart(3, '0'));
     await rm(join(dir, 'review.json'), { force: true });
   }
@@ -806,11 +846,13 @@ export class JobStore {
   }
 
   async writeGate(workspace: string, ticket: string, number: number, gate: GateRecord): Promise<void> {
+    await this.#changing(workspace, ticket);
     await writeFileAtomic(join(this.iterationDir(workspace, ticket, number), 'gate.json'), Buffer.from(`${JSON.stringify(gate, null, 2)}\n`));
   }
 
   // Before the stopped gate runs again, after the user settled a dispute.
   async removeGate(workspace: string, ticket: string, number: number): Promise<void> {
+    await this.#changing(workspace, ticket);
     await rm(join(this.iterationDir(workspace, ticket, number), 'gate.json'), { force: true });
   }
 
@@ -835,11 +877,13 @@ export class JobStore {
 
   // Replaced atomically; only under the job lock of the Execution.
   async writeLedger(workspace: string, ticket: string, ledger: LedgerEntry[]): Promise<void> {
+    await this.#changing(workspace, ticket);
     await writeFileAtomic(join(this.dir(workspace, ticket), 'ledger.json'), Buffer.from(`${JSON.stringify(ledgerSchema.parse(ledger), null, 2)}\n`));
   }
 
   // The outcome of the simplification pass on an iteration, replaced atomically.
   async writeSimplify(workspace: string, ticket: string, number: number, record: SimplifyRecord): Promise<void> {
+    await this.#changing(workspace, ticket);
     await writeFileAtomic(join(this.iterationDir(workspace, ticket, number), 'simplify.json'), Buffer.from(`${JSON.stringify(record, null, 2)}\n`));
   }
 
@@ -851,6 +895,7 @@ export class JobStore {
 
   // The outcome of the last review on an iteration, replaced atomically.
   async writeLastReview(workspace: string, ticket: string, number: number, record: LastReviewRecord): Promise<void> {
+    await this.#changing(workspace, ticket);
     await writeFileAtomic(join(this.iterationDir(workspace, ticket, number), 'last-review.json'), Buffer.from(`${JSON.stringify(record, null, 2)}\n`));
   }
 
@@ -885,6 +930,7 @@ export class JobStore {
   }
 
   async writeGateOverride(workspace: string, ticket: string, number: number, override: GateOverride): Promise<void> {
+    await this.#changing(workspace, ticket);
     await writeFileAtomic(join(this.iterationDir(workspace, ticket, number), 'gate-override.json'), Buffer.from(`${JSON.stringify(override, null, 2)}\n`));
   }
 
@@ -920,12 +966,14 @@ export class JobStore {
 
   // Written once per iteration, at its clean Claude verdict; parsed with the schema first.
   async writeGateLevel(workspace: string, ticket: string, number: number, record: GateLevelRecord): Promise<void> {
+    await this.#changing(workspace, ticket);
     await writeFileAtomic(join(this.iterationDir(workspace, ticket, number), 'gate-level.json'), Buffer.from(`${JSON.stringify(gateLevelSchema.parse(record), null, 2)}\n`));
   }
 
   // The run of the workspace's test command (kind tests) or e2e command (kind e2e) on an iteration: <kind>-<N>.json of the job
   // directory, replaced by a later run of the same iteration (Retry) and by the user's Accept.
   async writeTests(workspace: string, ticket: string, number: number, record: TestsRecord, kind: 'tests' | 'e2e' = 'tests'): Promise<void> {
+    await this.#changing(workspace, ticket);
     await writeFileAtomic(join(this.dir(workspace, ticket), `${kind}-${number}.json`), Buffer.from(`${JSON.stringify(record, null, 2)}\n`));
   }
 

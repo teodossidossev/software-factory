@@ -7,13 +7,12 @@ import { type FileHandle, realpath } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { resolve as resolvePath } from 'node:path';
 import { buildsOnPoint, buildsOnTarget, MOVE_STATES, notMerged, notMoved, notReadyAtPreparation, sitsOnPart } from '../builds-on.js';
-import { envFilePath, handoffOffNotice } from '../config.js';
+import { envFilePath } from '../config.js';
 import { FactoryError } from '../errors.js';
 import { type Forge, type ForgeKind, forgeFor } from '../forge.js';
 import { runGit } from '../git.js';
 import { checkTerms, commitsToCheck, GUARD_MAX_FIXES, guardFixContent, guardFixCount, guardMessage, type GuardHit, type GuardTerm, maskedMrTextProblem, maskTerms, MAX_GUARD_MESSAGE, scanBranch, scanChange, scanCommits, scanMrText, worktreeTree } from '../guard.js';
 import { checkBranchFree, isAncestor, savedRef, settleAfterPush, subjectOf } from '../handoff.js';
-import { handoffSensitive, partHandoffSensitive } from '../handoff-sensitive.js';
 import { claudeReviews, type FileChange, type Handover, type Job, type JobMr, type JobState, now } from '../jobs.js';
 import { checkContinuesOpen, pushedBranch, targetBranch } from '../continues.js';
 import { abortRebase, branchesOnOrigin, commitMessage, continueRebase, gitFailure, MAX_UNREVIEWED_PATHS, mergeRequestLink, messageText, mrMessage, mrProblems, mrTextProblem, originUrl, parseOrigin, PROTECTED_BRANCHES, pushBranch, rebaseOnto, refuseGuardedLfs, rebaseInProgress, resolveTarget, rewriteMessage, sameMessage, unmergedPaths, unreviewedAgainMessage, unreviewedNote, validBranchName, worktreesOn } from '../mr.js';
@@ -31,7 +30,6 @@ import { implementerQuestion, recordQuestion } from '../question-stop.js';
 import { readTask } from '../task-file.js';
 import { TEST_CODES } from '../test-command.js';
 import { E2E_CODES } from '../e2e-command.js';
-import { withoutQuickFix } from '../quick-fix.js';
 import { removeWorktree } from '../worktree.js';
 import type { RunnerRequest } from '../runner.js';
 import type { JobStorePort, LivePort, LockPort, NoticePort, RunnerPort, SettingsPort, StopPort } from './ports.js';
@@ -47,6 +45,8 @@ import { E2eStep } from './e2e-step.js';
 import { continueCommandChecks } from './workflow-command-adapters.js';
 import { commitEffect, type DeliveryAttempt, openAttempt, type PushDelivery, pushOutcome, settleDelivery } from './delivery-effects.js';
 import { editedText, HUMAN_STOP, MrTextStep, type MrTurn } from './mr-text-step.js';
+import { pinClassic } from './workflow-dispatch-recovery.js';
+import { checkPushOids, readyStep } from './workflow-dispatch-adapters.js';
 
 // The Merge request screen: the needs_human codes of a push that failed or was refused,
 // in which the MR text stays editable (the prepared commit and its worktree are kept until the push).
@@ -227,7 +227,17 @@ export class MrPart {
       const mrText = { text: draft.text };
       const targetCommit = job.target_commit!;
       const reviewedTree = (await this.#store.jobs.readMeta(job.workspace, job.ticket, job.iteration)).commit_tree;
-      const prepared = await commitEffect(this.#store.jobs, this.#locks, job, cwd, { baseCommit: job.base_commit!, targetCommit, mrText: mrText.text, onlyOwn: job.builds_on !== null, reviewedTree });
+      // A workflow job's gate: the MR text settled, the last review and the quality floor checked, the commit's attempt begun.
+      const gated = await this.#settings.steps?.gate(job, 'mr_text', { status: 'pass' }, { expect: ['commit'] });
+      if (gated?.go === false) {
+        await this.#mrText.settle(job, HUMAN_STOP);
+        return;
+      }
+      const prepared = await commitEffect(this.#store.jobs, this.#locks, job, cwd, { baseCommit: job.base_commit!, targetCommit, mrText: mrText.text, onlyOwn: job.builds_on !== null, reviewedTree }, gated?.attempt);
+      if (prepared.kind !== 'ready') {
+        // A commit that did not succeed goes the classic way (the gate pins the run).
+        await this.#settings.steps?.gate(job, 'commit', { status: prepared.kind === 'failed' ? 'fail' : 'needs_human' });
+      }
       if (prepared.kind === 'failed') {
         await needsHuman(prepared.failure.code, prepared.failure.message);
         return;
@@ -326,46 +336,13 @@ export class MrPart {
     await this.#peers.reviews.startReview(await this.#store.transition(published, 'awaiting_review', 'mr_turn_end', undefined, [notificationLine(changes)]));
   }
 
-  // The branch holds the one commit on top of the target. With hand-over on (the workspace's
-  // handoff in workspaces.json, else SF_HANDOFF) the factory hands it over to the workspace's
-  // checkout at once (handed_over); a refusal leaves it in ready_for_human_review with the reason
-  // (handoff_skipped), and so do hand-over off, naming the setting, and a change to a file the
-  // user's IDE or tools run (handoff_sensitive), which a person hands over; for a part on a part,
-  // counted from the protected base, so the parts below count too. The worktree stays.
-  // A quick fix's record goes here, either way; one from handed_over hands over again whatever
-  // those settings say: the user had this change in the checkout, and the fix added no sensitive path.
-  async #ready(job: Job, cwd: string, workspace: Workspace, mrText: string): Promise<void> {
-    const tip = (await runGit(cwd, ['rev-parse', '--verify', `refs/heads/${job.branch}`])).stdout.toString('utf8').trim();
-    const content = mrMessage(mrText);
-    await endSession(this.#sessions.live, `${job.workspace}/${job.ticket}`);
-    const lines = [content.title, notificationLine((await this.#peers.status.lastFiles(job)) ?? [])];
-    let ready: Job = { ...withoutQuickFix(job), base_commit: job.target_commit, prepared_commit: tip };
-    // The registry as it is now (its handoff may have changed while the job ran); when it cannot be
-    // read, the setting from the job's start (the hand-over then answers the checkout's problem).
-    const own = (await this.#settings.resolve(job.workspace).catch(() => workspace)).handoff;
-    const skip = job.quick_fix?.from === 'handed_over' ? undefined
-      : handoffOffNotice(own, this.#settings.config.handoff, job.ticket) ?? (sitsOnPart(job) ? await partHandoffSensitive(cwd, targetBranch(job), tip, this.#settings.config.sensitivePaths)
-        : await handoffSensitive(cwd, job.target_commit!, tip, this.#settings.config.sensitivePaths));
-    if (skip !== undefined) {
-      ready = { ...ready, handoff_skipped: skip };
-    } else {
-      const outcome = await this.#peers.handover.handOver(ready, workspace, content);
-      if (outcome.ok) {
-        // from: preparing_mr (mrIdle; handOver writes the job in the same state)
-        await this.#store.transition(outcome.job, 'handed_over', 'ready', undefined, lines);
-        console.log(`${job.workspace}/${job.ticket}: branch ${job.branch} ready (${content.title}), in the checkout`);
-        return;
-      }
-      if (outcome.error.code === 'handover_interrupted') {
-        // from: preparing_mr (mrIdle; handOver writes the job in the same state)
-        await this.#store.transition(outcome.job, 'needs_human', 'ready', outcome.error);
-        return;
-      }
-      ready = { ...outcome.job, handoff_skipped: outcome.error };
-    }
-    // from: preparing_mr (mrIdle; handOver writes the job in the same state)
-    await this.#store.transition(ready, 'ready_for_human_review', 'ready', undefined, lines);
-    console.log(`${job.workspace}/${job.ticket}: branch ${job.branch} ready (${content.title})`);
+  // The branch ready for the user's review (execution/workflow-dispatch-adapters.ts's readyStep).
+  #ready(job: Job, cwd: string, workspace: Workspace, mrText: string): Promise<void> {
+    return readyStep({
+      store: this.#store, sessions: this.#sessions, settings: this.#settings,
+      lastFiles: (current) => this.#peers.status.lastFiles(current), handOver: (ready, at, content, attempt) => this.#peers.handover.handOver(ready, at, content, attempt),
+      ...(this.#settings.steps !== undefined ? { steps: this.#settings.steps } : {}),
+    }, job, cwd, workspace, mrText);
   }
 
   // Clean (the deciding clean verdict): every undeclared sensitive path and every path outside the
@@ -507,9 +484,10 @@ export class MrPart {
         }
         return resolveTarget(workspace.workCheckout, targetBranch(stored));
       });
-      if (handedOver) {
-        job = await this.#peers.handover.takenBack(stored, workspace, 'The move onto the base');
-      }
+      // The move's runner guards are behind it: its run is the classic engine's from here, before its
+      // first change (the take back from the user's checkout, or its state change).
+      job = await pinClassic({ store: this.#store, locks: this.#locks, settings: this.#settings }, stored, 'move');
+      job = handedOver ? await this.#peers.handover.takenBack(job, workspace, 'The move onto the base') : job;
       const cwd = job.worktree!;
       // from: ready_for_human_review, handed_over (checkMove)
       let current = await this.#store.transition({ ...job, prepared_commit: null, target_commit: target.commit, builds_on_commit: null, mr_conflict_turn: false }, 'preparing_mr', 'move');
@@ -611,6 +589,11 @@ export class MrPart {
     // A part records the prepared commit its change now sits on, null once it is on its base.
     const onPart = job.builds_on !== null ? { builds_on_commit: target.onPart ? target.commit : null } : {};
     // from: awaiting_review, or needs_human: the retry and Accept or Skip (checkPrepareMr, checkAcceptGate), the Retry (checkRetryMr)
+    // A workflow job's gate (workflow-dispatch-steps.ts): Clean settled, MR preparation's children begun.
+    if ((await this.#settings.steps?.gate(job, 'prepare', { status: 'pass' }, { expect: ['tests', 'e2e', 'mr_text'] }))?.go === false) {
+      const stopped = await this.#store.job(workspaceName, ticket);
+      return { state: stopped.state, iteration: stopped.iteration, branch: stopped.branch };
+    }
     const next = await this.#peers.start.syncTask(workspace, await this.#store.transition({ ...job, target_commit: target.commit, mr_attempts: attempt, mr_conflict_turn: false, ...onPart }, 'preparing_mr', 'prepare_mr', undefined, undefined, { ...options.note, by: options.retry === true ? { command: 'retry', actor: 'unknown' } : onAccepted !== undefined ? { command: 'accept', actor: 'user' } : options.note?.by ?? 'rule' }));
     // A stop of the test or e2e step ran no MR text turn, and the last review's did not fault the text: the next turn is not told its error.
     const previousError = afterTextTurn && ![...TEST_CODES, ...E2E_CODES, 'last_review_failed'].includes(job.error?.code ?? '') ? job.error?.message : undefined;
@@ -620,6 +603,15 @@ export class MrPart {
     const commands = await this.#settings.resolve(workspaceName).catch(() => workspace);
     await continueCommandChecks(this.#tests, this.#e2e, next, workspace, commands, { attempts, passed: (job, at) => this.#mrText.launch(job, at, turn) });
     return { state: next.state, iteration: next.iteration, branch: next.branch };
+  }
+
+  // The replay of MR preparation whose runner ended during a check or the MR text turn (a workflow
+  // job's pickup, workflow-dispatch-recovery.ts): its steps from the first not settled, as prepareMr
+  // runs them, on the target it resolved. Only under the lock, in the runner.
+  async replayPreparation(job: Job): Promise<void> {
+    const workspace = await this.#settings.resolve(job.workspace);
+    const turn: MrTurn = { targetRef: targetBranch(job), targetCommit: job.target_commit!, attempt: job.mr_attempts, previousError: undefined };
+    await continueCommandChecks(this.#tests, this.#e2e, job, workspace, workspace, { attempts: job.mr_attempts, passed: (current, at) => this.#mrText.launch(current, at, turn) });
   }
 
   // The target of MR preparation, under the workspace's Git lock: for a job that builds on a ticket
@@ -786,6 +778,8 @@ export class MrPart {
       throw new FactoryError('branch_missing', `The branch ${job.branch} no longer exists in the checkout.`);
     }
     const plan = job.state === 'handed_over' ? await this.#handedOverPush(job, checkout, tip) : { commit: tip, source: undefined, message: undefined };
+    // Full object IDs only, on every explicit Approve and Create MR, before anything is sent.
+    checkPushOids(job, plan.commit);
     if (job.state !== 'handed_over' && tip !== job.prepared_commit && !asIs) {
       throw new FactoryError('branch_changed', `The tip of ${job.branch} is ${tip.slice(0, 12)}, not the prepared ${(job.prepared_commit ?? '').slice(0, 12)}: it was edited by hand. Approve with --as-is to push it as it is.`);
     }

@@ -21,6 +21,9 @@
 // - execution/archive.ts: the Archive with the ticket's active Task file, Merged — archive, and the
 //   pass of merged jobs (the host's and the base's signals of a merge, merged_on_target).
 // - execution/status.ts: check and status.
+// - execution/workflow-dispatch.ts: the engine each job runs on (ExecutionOptions.engine, else
+//   classic) and the runner's apply, resume, recover, idle and stop by engine;
+//   execution/workflow-dispatch-recovery.ts the workflow's side (validation, pickup, pins, reset).
 // - execution/dto.ts: the data shapes Execution's calls return or take.
 // - execution/errors.ts: the codes sf accept and sf retry take on, and the shared refusals.
 // - execution/prompts.ts: the first prompt and the notes the Implementer is given.
@@ -56,6 +59,13 @@ import { type MergeRequestOverview, mergeRequestOverview } from './mr-overview.j
 import type { Workspace } from './registry.js';
 import type { RunnerRequest, RunnerWork } from './runner.js';
 import { DEFAULT_PAGE_BYTES } from './repo-files.js';
+import { factoryPrompt } from './prompts.js';
+import { e2eFixContent, type E2eRecord } from './e2e-command.js';
+import { testsFixContent } from './test-command.js';
+import { TESTS_TITLE } from './execution/test-step.js';
+import { E2E_TITLE } from './execution/e2e-step.js';
+import { DENIED_TOOLS } from './rules.js';
+import { endSession } from './session.js';
 import { ControlPart } from './execution/control.js';
 import { Core } from './execution/core.js';
 import type { CheckResult, ExclusiveScope, MrInput, MrOutcome, MrSaved, MrStatusOutcome, MrView, Resumed, Retired, StateListener } from './execution/dto.js';
@@ -67,6 +77,8 @@ import type { ExecutionOptions } from './execution/shared.js';
 import { StartPart } from './execution/start.js';
 import { StatusPart } from './execution/status.js';
 import { TurnsPart } from './execution/turns.js';
+import { WorkflowDispatch } from './execution/workflow-dispatch.js';
+import { WorkflowRecovery } from './execution/workflow-dispatch-recovery.js';
 
 export { GATE_OVERRIDE_CODES, LEDGER_ACCEPT_CODES, MR_RETRY_CODES } from './execution/errors.js';
 export { MERGED_EVERY_MS, MERGED_FIRST_MS } from './execution/archive.js';
@@ -90,6 +102,7 @@ export class Execution implements RunnerWork {
   readonly #config: Config;
   readonly #resolve: (name: string) => Promise<Workspace>;
   readonly #parts: { start: StartPart; turns: TurnsPart; reviews: ReviewsPart; mr: MrPart; handover: HandoverPart; control: ControlPart; status: StatusPart };
+  readonly #dispatch: WorkflowDispatch;
 
   // handbook: the loaded Handbook text; MR preparation sends its Git rules and MR template, the
   // review its review rules.
@@ -160,6 +173,56 @@ export class Execution implements RunnerWork {
     core.bindClearAfter((workspace, except, log) => handover.clearAfter(workspace, except, log));
     wired = { turns, mr, control };
     this.#parts = { start, turns, reviews, mr, handover, control, status };
+    // The runner's work by engine (execution/workflow-dispatch.ts): the classic part's, and the
+    // workflow's side for a job whose run is on the workflow engine.
+    const classic: RunnerWork = {
+      apply: (request) => control.apply(request),
+      resume: () => control.resume(),
+      recover: async () => undefined,
+      stop: () => control.stop(),
+      get idle() {
+        return core.pending === 0 && core.reviews.size === 0 && !reviews.lastReviewRuns() && ![...core.live.values()].some((live) => live.session.busy);
+      },
+    };
+    const runnerJob = async (): Promise<Job | undefined> => (options.runner === undefined ? undefined : core.jobs.read(options.runner.workspace, options.runner.ticket));
+    // The replay of an interrupted turn, as Resume sends it: "Continue where you stopped." on the job's
+    // session; with session fresh (the recorded session is not available), the job's session ended and
+    // cleared first, and a new one gets the turn's prompt (ControlPart.resumePrompt) and the images.
+    const resend = async (job: Job, replace: () => Promise<void>, session: 'resume' | 'fresh'): Promise<void> => {
+      const key = `${job.workspace}/${job.ticket}`;
+      if (core.live.get(key)?.session.busy === true) {
+        return;
+      }
+      const workspace = await core.resolve(job.workspace);
+      await replace();
+      let current = job;
+      if (session === 'fresh' && job.session_id !== null) {
+        await endSession(core.live, key);
+        current = { ...job, session_id: null };
+        await core.jobs.write(current);
+      }
+      const blocks = current.session_id === null ? reviews.imageRefs(current, (await core.jobs.readTaskCopy(job.workspace, job.ticket)) ?? '') : [];
+      const text = await control.resumePrompt(current, '');
+      turns.session(current, workspace).send(factoryPrompt(text, job.ticket, job.iteration + 1, turns.imagesLine(current), job.base_commit, workspace.testCommand !== undefined), DENIED_TOOLS, blocks);
+    };
+    const adapters = {
+      resend,
+      replayPreparation: (job: Job) => mr.replayPreparation(job),
+      // A turn's decision applied, its publication cut off: the job to awaiting_review and its review round.
+      republishTurn: async (job: Job) => reviews.startReview(await core.transition(job, 'awaiting_review', 'publish')),
+      // A check's Fix decision applied, its turn never sent: the classic Tests or E2E Fix of the failed run.
+      replayCheckFix: async (job: Job) => {
+        const tests = await core.jobs.readTests(job.workspace, job.ticket, job.iteration, 'tests').catch(() => undefined);
+        const e2e = await core.jobs.readTests(job.workspace, job.ticket, job.iteration, 'e2e').catch(() => undefined);
+        const failed = tests?.outcome === 'failed' ? { content: testsFixContent(tests), title: TESTS_TITLE, file: `tests-${job.iteration}.json` }
+          : e2e?.outcome === 'failed' ? { content: e2eFixContent(e2e as E2eRecord), title: E2E_TITLE, file: `e2e-${job.iteration}.json` } : undefined;
+        if (failed !== undefined) {
+          await turns.fix(job, failed.content, { title: failed.title, fromTests: true }, { results: [failed.file] });
+        }
+      },
+    };
+    const side = new WorkflowRecovery({ store, locks, settings }, () => runner.runnerJob(), () => control.apply({ kind: 'resume', message: '' }), (job, request) => control.checkRequest(job, request), adapters);
+    this.#dispatch = new WorkflowDispatch(classic, side, core.engine, runnerJob, (job, kind, work) => core.pinOnFirstChange(job, kind, work));
     this.#core = core;
     this.#config = config;
     this.#resolve = resolve;
@@ -169,13 +232,13 @@ export class Execution implements RunnerWork {
   // Runner mode: no turn runs or waits, no review, gate or last review runs, no state change is in
   // progress.
   get idle(): boolean {
-    return this.#core.pending === 0 && this.#core.reviews.size === 0 && !this.#parts.reviews.lastReviewRuns()
-      && ![...this.#core.live.values()].some((live) => live.session.busy);
+    return this.#dispatch.idle;
   }
 
-  // execution/start.ts
+  // execution/start.ts in sf serve (its start's recovery); in runner mode the runner's pickup of a
+  // workflow job after each lock it takes (execution/workflow-dispatch.ts).
   recover(options: { startRunners?: boolean } = {}): Promise<void> {
-    return this.#parts.start.recover(options);
+    return this.#core.runners === undefined ? this.#dispatch.recover() : this.#parts.start.recover(options);
   }
 
   // The catch-up after an update: runners for the resumable jobs recover() left alone.
@@ -386,16 +449,17 @@ export class Execution implements RunnerWork {
     return this.#core.locked(() => new BugLinks(this.#config.stateDir, this.jobs, this.#resolve).link(workspaceName, origin, bugId, reportedAt));
   }
 
+  // Runner mode, through execution/workflow-dispatch.ts: the classic part's, or the workflow's side.
   apply(request: RunnerRequest): Promise<unknown> {
-    return this.#parts.control.apply(request);
+    return this.#dispatch.apply(request);
   }
 
   resume(): Promise<void> {
-    return this.#parts.control.resume();
+    return this.#dispatch.resume();
   }
 
   stop(): Promise<void> {
-    return this.#parts.control.stop();
+    return this.#dispatch.stop();
   }
 
   // execution/status.ts

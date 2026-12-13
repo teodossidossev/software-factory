@@ -1,0 +1,756 @@
+// The workflow engine's step-by-step dispatch at the classic parts' boundaries (ADR 0006): before
+// a classic continuation starts the next step, its gate completes the ending step's attempt in the
+// checkpoint with the step's result, its measured usage and the facts read from the job and its
+// workspace, decides the next move with the evaluator (src/workflow-evaluator.ts, and
+// src/workflow-parallel.ts for a parallel group's join), and stages and applies it once under its
+// stable ID. Steps the classic part already ran within the same boundary (Clean, the
+// simplification pass, the last review, the evidence check) are begun and completed in order as the
+// decisions reach them. A stop is published (the stop table of src/execution/workflow-dispatch.ts,
+// with the classic step's own code, message, notification lines and decision note when it has one)
+// and the classic continuation does not run; a dispatch begins the next step's attempt (a parallel
+// group with its frozen plan of children) and the classic entry point runs it as the adapter:
+// - turn: an Implementer turn ended (implement or fix, published; its usage from the iteration's
+//   meta.json): the review round (ReviewsPart.startReview);
+// - review: a review round ended (each planned reviewer completed from its own record: its verdict,
+//   items and usage; the join decides): the Fix (TurnsPart.fix) back to the fix step under
+//   review_fix's cap, or Clean;
+// - prepare: MR preparation begins (MrPart.prepareMr, after Clean and the simplification pass): the
+//   mr_prep group, its children (the tests, the e2e specs when configured, the MR text) run one at
+//   a time in declaration order by the classic steps (TestStep.start, E2eStep.start, MrTextStep);
+//   without a test command the tests' child settles at once as unavailable (never met) and the join
+//   stops the job;
+// - tests, e2e: a check ended: its child completes; a failed or unavailable check settles the
+//   children after it as not run (MR preparation stops at the first check that does not pass, as the
+//   classic one does) and the join decides: a Tests or E2E Fix under its cap, or a stop;
+// - mr_text: the MR text is valid (MrPart.mrIdle, before the commit): its child completes, the join
+//   advances to the last review (completed from the classic one's result), the evidence check (the
+//   frozen quality floor: readCommandCheck and checkCommandEvidence of every required check, a
+//   reuse only on the same tree and command), then the commit, whose attempt (beginAttempt's id and
+//   start) the commit effect records;
+// - commit: the commit is ready (readyStep): the hand-over when it is due, whose attempt the
+//   hand-over effect records, or the end of the flow; handover: its outcome.
+// A commit or a hand-over that did not succeed goes the classic way (a conflict turn, a review again,
+// the hand-over's refusal): the run is pinned (delivery), ADR 0006's delivery exception. A job not on the workflow engine, a pinned
+// run and one an undeclared command's classic handler is about to pin (Core.pinOnFirstChange) let the
+// classic continuation run unchanged. A boundary whose decision was applied but whose continuation
+// was cut off follows that decision again (never deciding twice), and a step the boundary passes
+// through (Clean, the simplification pass, the last review, the evidence check) left active by a
+// cut-off gate is completed where it stands. Any other cursor that is not at the step that ended
+// stops the job (workflow_recovery_invalid).
+import { createHash } from 'node:crypto';
+import { readdir } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
+import type { DecisionNote } from '../decision-records.js';
+import { readOwnBytes } from '../decision-settings.js';
+import { ATTEMPT_ID, readSource } from '../review-results.js';
+import type { CommandSource } from '../test-command.js';
+import { canonicalResultPath, readBoundResult } from '../workflow-checkpoint.js';
+import { type BoundResultRef, PROVIDERS } from '../workflow-checkpoint-schema.js';
+import { resolveWorkflowEffort, resolveWorkflowSession } from '../workflow-agent.js';
+import { FactoryError } from '../errors.js';
+import { claudeReviews, type GateRecord, type Job, type ReviewRecord } from '../jobs.js';
+import type { Workspace } from '../registry.js';
+import { actedVerdict } from '../review.js';
+import type { ResultFinding } from '../review-results.js';
+import { withoutDropped } from '../stops.js';
+import { positionOf, type WorkflowCheckpointStore } from '../workflow-checkpoint.js';
+import type { JoinRecord, Usage, WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
+import { evaluateSequential, type WorkflowDecision, type WorkflowResult } from '../workflow-evaluator.js';
+import { evaluateParallel, planParallel } from '../workflow-parallel.js';
+import { place } from '../workflow-graph.js';
+import { CLAUDE_EFFORTS, CODEX_EFFORTS, isGroup } from '../workflow-schema.js';
+import type { CodexEffort, ReviewEffort } from '../config.js';
+import { isBlocking, type ResultStatus, SKIPPED } from '../workflow-conditions.js';
+import type { EffectiveWorkflow } from '../workflow.js';
+import { type DeliveryAttempt } from './delivery-effects.js';
+import { gateSkipped } from './shared.js';
+import { type ClassicPair, jobEngine, runEngine, workflowStop } from './workflow-dispatch.js';
+import { contextOf, pinClassic, RECOVERY_INVALID, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
+import { checkCommandEvidence, readCommandCheck } from './workflow-command-adapters.js';
+
+// The classic boundaries a gate stands at.
+export type Boundary = 'turn' | 'review' | 'prepare' | 'tests' | 'e2e' | 'mr_text' | 'commit' | 'handover';
+
+// What the classic step ended with: the unified status, and for a review round asking for a Fix its
+// blocking findings.
+export interface StepOutcome {
+  status: ResultStatus;
+  findings?: ResultFinding[];
+  // The step never ran (the tests without a test command, a gate its gate level skipped), so it
+  // published no result to bind.
+  unpublished?: true;
+}
+
+// What a stop the gate publishes carries of the classic step it replaces: its code and message, its
+// notification lines, its decision note; its state change's action (a check's stop is tests's).
+export interface ClassicStop {
+  classic?: ClassicPair;
+  lines?: string[];
+  note?: DecisionNote;
+  // handover_due, for the commit's gate: readyStep's decision.
+  handoverDue?: boolean;
+  // What the classic step writes before its own stop (a Fix round's ledger): run before a stop's
+  // state change, never when the classic continuation runs.
+  beforeStop?: () => Promise<void>;
+  // A failed check's bound message (the test or e2e step's failedMessage): the stop of its Fix
+  // edge's cap (tests_fix, e2e_fix) carries it with tests_failed or e2e_failed.
+  failedMessage?: string;
+  // The action handlers the classic continuation runs next (a Fix turn, the review round's reviewers,
+  // Clean, MR preparation's children, the commit, the hand-over): a step the evaluator selects that is
+  // not one of them stops the job (workflow_route_unsupported), so classic never runs a step the
+  // workflow did not choose. Absent: no check (a step completed in passing, the end of the flow).
+  expect?: readonly string[];
+}
+
+// A gate's answer: whether the classic continuation runs, the job as the gate left it (carry it into
+// the classic step's state change), and the attempt a delivery effect records.
+export interface GateAnswer {
+  go: boolean;
+  job: Job;
+  attempt?: DeliveryAttempt;
+}
+
+// The action handlers each boundary ends (a step of them, or a parallel group of such steps).
+const ENDS: Readonly<Record<Boundary, readonly string[]>> = {
+  turn: ['implement', 'fix'], review: ['claude_review', 'codex_gate'], prepare: ['clean', 'simplify'],
+  tests: ['tests', 'e2e', 'mr_text'], e2e: ['tests', 'e2e', 'mr_text'], mr_text: ['tests', 'e2e', 'mr_text'], commit: ['commit'], handover: ['handover'],
+};
+
+// The stop of a workflow job whose workspace has no test command (ADR 0006: the required tests check
+// is unavailable, never met).
+const NO_TEST_COMMAND = 'The workspace has no test command, so the required tests check cannot be met on the workflow engine. Add a test_command to the workspace and run sf retry, or roll the workspace back to classic.';
+
+// The unified result step each action handler's classic step publishes.
+const RESULT_STEP: Readonly<Record<string, BoundResultRef['step']>> = {
+  implement: 'implementer', fix: 'implementer', claude_review: 'claude_review', codex_gate: 'codex_gate', simplify: 'simplify',
+  tests: 'tests', e2e: 'e2e', mr_text: 'mr_text', last_review: 'last_review', commit: 'commit', handover: 'handover',
+};
+
+// The action handlers of the Implementer's turns (its session, no effort).
+const IMPLEMENTER_HANDLERS: readonly string[] = ['implement', 'fix', 'mr_text'];
+
+// The action handlers of the delivery steps whose classic outcome is authoritative (#unbound).
+const DELIVERY_HANDLERS: readonly string[] = ['commit', 'handover'];
+
+// The result steps a gate completes in passing: their classic step ran before their attempt began.
+const PASSING: readonly string[] = ['simplify', 'last_review'];
+
+// A child's settlement: its outcome and usage.
+type Settled = { outcome: StepOutcome; usage: Usage };
+
+// The child a boundary completes in a parallel group.
+const CHILD: Partial<Record<Boundary, string>> = { tests: 'tests', e2e: 'e2e', mr_text: 'mr_text' };
+
+// A finding of a reviewer's item, as the result keeps it.
+const itemFinding = (item: { severity?: string; path?: string | null; problem?: string }, source: string): ResultFinding => ({
+  severity: item.severity === 'blocker' || item.severity === 'major' || item.severity === 'nit' ? item.severity : 'major', path: item.path ?? null, line: null, text: item.problem ?? '', source,
+});
+
+// A reviewer's record of the iteration as a step's outcome: clean is a pass, a Fix its items as
+// findings, a failure (no verdict) fails; with its usage (Claude USD, Codex input plus output tokens).
+function reviewerOutcome(record: ReviewRecord | GateRecord | undefined, source: string): { outcome: StepOutcome; usage: Usage } {
+  if (record === undefined || !('verdict' in record)) {
+    return { outcome: { status: 'fail' }, usage: {} };
+  }
+  const acted = actedVerdict(withoutDropped(record));
+  const items = withoutDropped(record).items;
+  const usage: Usage = 'tokens' in record && record.tokens !== undefined ? { codex: record.tokens.input + record.tokens.output } : { claude: (record as { cost_usd?: number | null }).cost_usd ?? null };
+  return { outcome: acted === 'clean' ? { status: 'pass' } : { status: 'findings', findings: items.map((item) => itemFinding(item, source)) }, usage };
+}
+
+// The step or group a node ID names, with the action handler of a step.
+function nodeOf(workflow: EffectiveWorkflow, id: string): { group: boolean; parallel: boolean; handler: string | undefined; children: string[] } | undefined {
+  const node = place(workflow.flow).find((placed) => placed.node.id === id)?.node;
+  if (node === undefined) {
+    return undefined;
+  }
+  if (isGroup(node)) {
+    return { group: true, parallel: node.kind === 'parallel', handler: undefined, children: node.children.map((child) => child.id) };
+  }
+  const actions = workflow.bindings.actions ?? {};
+  return { group: false, parallel: false, handler: Object.hasOwn(actions, node.action) ? actions[node.action]!.handler : undefined, children: [] };
+}
+
+const handlerOf = (workflow: EffectiveWorkflow, id: string): string | undefined => nodeOf(workflow, id)?.handler;
+
+// Whether the cursor's node is one the boundary ends: a step of the boundary's handlers, or a
+// parallel group of such steps.
+function endsHere(workflow: EffectiveWorkflow, stepId: string, boundary: Boundary): boolean {
+  const node = nodeOf(workflow, stepId);
+  const handlers = ENDS[boundary];
+  if (node === undefined) {
+    return false;
+  }
+  return node.group ? node.parallel && node.children.every((child) => handlers.includes(handlerOf(workflow, child) ?? '')) : handlers.includes(node.handler ?? '');
+}
+
+// The providers a step's attempt reports usage for.
+function usageKeys(workflow: EffectiveWorkflow, stepId: string): ('claude' | 'codex')[] {
+  const node = place(workflow.flow).find((placed) => placed.node.id === stepId)?.node;
+  const executors = workflow.bindings.executors ?? {};
+  if (node === undefined || isGroup(node) || !Object.hasOwn(executors, node.executor)) {
+    return [];
+  }
+  const executor = executors[node.executor]!;
+  return executor.kind === 'agent' && (executor.handler === 'claude' || executor.handler === 'codex') ? [executor.handler] : [];
+}
+
+export class WorkflowSteps {
+  readonly #ports: WorkflowPorts;
+
+  readonly #pinPending: (job: Job) => boolean;
+  // The decision each job's gate applied, waiting for the state change that publishes it.
+  readonly #marks = new Map<string, { createdAt: string; id: string }>();
+
+  // pinPending: whether the job's run is about to be pinned to classic (Core.pinOnFirstChange: an
+  // undeclared command's classic handler runs).
+  constructor(ports: WorkflowPorts, pinPending: (job: Job) => boolean = () => false) {
+    this.#ports = ports;
+    this.#pinPending = pinPending;
+  }
+
+  // The facts of the classic template at a boundary, from the job, the config and the workspace (as
+  // the registry holds it now, else none of its commands): a Fix due after a round or a check that
+  // asked for one; the reviewers by the job's frozen choice and the config; the simplification pass
+  // when the classic one ran on the iteration; the commands and the last review the workspace has;
+  // the hand-over as readyStep decided it.
+  async #facts(job: Job, outcome: StepOutcome, boundary: Boundary, stop: ClassicStop): Promise<Record<string, boolean>> {
+    const { config } = this.#ports.settings;
+    const workspace: Partial<Workspace> = (await this.#ports.settings.resolve?.(job.workspace).catch(() => undefined)) ?? {};
+    return {
+      fix_due: (boundary === 'review' && outcome.status === 'findings') || ((boundary === 'tests' || boundary === 'e2e') && outcome.status === 'fail'),
+      claude_review_eligible: config.review && claudeReviews(job),
+      gate_eligible: config.gate.on,
+      review_enabled: config.review,
+      simplify_due: job.simplify_iteration === job.iteration,
+      tests_configured: workspace.testCommand !== undefined,
+      e2e_configured: workspace.e2eCommand !== undefined,
+      last_review_configured: workspace.lastReviewSkill !== undefined,
+      handover_due: stop.handoverDue === true,
+    };
+  }
+
+  // The gate at a classic boundary (the file's header), in the runner under the operation lock, with
+  // the job as the classic step left it.
+  async gate(job: Job, boundary: Boundary, outcome: StepOutcome, stop: ClassicStop = {}): Promise<GateAnswer> {
+    const go: GateAnswer = { go: true, job };
+    // A pinned run, or one an undeclared command's classic handler is about to pin (its first change
+    // records the pin), is the classic engine's: the classic continuation runs.
+    if (job.workflow_superseded !== undefined || this.#pinPending(job) || runEngine(this.#ports.settings.engine ?? jobEngine, job) !== 'workflow') {
+      return go;
+    }
+    let recovery;
+    try {
+      recovery = await validateRecovery(this.#ports, job);
+    } catch (error) {
+      if (error instanceof FactoryError && error.code === RECOVERY_INVALID) {
+        await stopInvalidRecovery(this.#ports, job);
+        return { go: false, job };
+      }
+      throw error;
+    }
+    const { store, snapshot } = recovery;
+    let checkpoint = recovery.checkpoint;
+    const workflow = snapshot.payload.workflow;
+    const attempt = checkpoint?.position.attempt ?? null;
+    if (checkpoint === undefined || checkpoint.superseded !== undefined) {
+      return go;
+    }
+    const last = checkpoint.decisions.last;
+    if (last !== null && endsHere(workflow, last.decision.source.stepId, boundary) && attempt !== null && checkpoint.attempts[attempt]?.disposition === 'active'
+      && !endsHere(workflow, checkpoint.position.stepId, boundary)) {
+      // This boundary's decision was applied (the cursor moved on to the step it began) but the
+      // classic continuation was cut off (the runner ended): the classic step that came again follows
+      // it once more, never deciding twice.
+      return this.#republish(job, workflow, checkpoint, last.id, last.decision, boundary, stop);
+    }
+    const passing = attempt !== null && checkpoint.attempts[attempt]?.disposition === 'active' && !endsHere(workflow, checkpoint.position.stepId, boundary)
+      ? await this.#ran(job, workflow, checkpoint.position.stepId, boundary) : undefined;
+    if (passing !== undefined) {
+      // A step this boundary passes through, left active by a gate that was cut off: completed where
+      // it stands, and the gate goes on from it.
+      const facts = await this.#facts(job, outcome, boundary, stop);
+      const stepId = checkpoint.position.stepId;
+      const result: WorkflowResult = { stepId, attempt: attempt!, status: passing.status, findings: passing.findings ?? [] };
+      if (!(await this.#bind(job, store, checkpoint, attempt!, stepId))) {
+        return this.#unbound(job, workflow, checkpoint, stepId, boundary, stop);
+      }
+      checkpoint = await store.completeAttempt(result, {}, { facts });
+      const decision = evaluateSequential(workflow, positionOf(checkpoint), result, contextOf(checkpoint, Date.now()));
+      return this.#follow(job, workflow, store, checkpoint, `result:${attempt}`, decision, boundary, passing.classic === undefined ? stop : { ...stop, classic: passing.classic }, facts);
+    }
+    if (attempt === null || checkpoint.attempts[attempt]?.disposition !== 'active' || !endsHere(workflow, checkpoint.position.stepId, boundary)) {
+      // The cursor is not at the step that ended: the recovery data no longer matches the job.
+      console.error(`${job.workspace}/${job.ticket}: the workflow's cursor (${checkpoint.position.stepId}) is not at the ${boundary} that ended.`);
+      await stopInvalidRecovery(this.#ports, job);
+      return { go: false, job: (await this.#ports.store.jobs.read(job.workspace, job.ticket)) ?? job };
+    }
+    if ((boundary === 'commit' || boundary === 'handover') && outcome.status !== 'pass') {
+      // A commit or a hand-over that did not succeed goes the classic way, pinned: ADR 0006's
+      // delivery exception (classic delivery and its recovery on both engines). Its result is bound when
+      // found; the pinned run routes nothing on it either way.
+      await this.#bind(job, store, checkpoint, attempt, checkpoint.position.stepId);
+      checkpoint = await store.completeAttempt({ stepId: checkpoint.position.stepId, attempt, status: outcome.status, findings: [] }, {});
+      return { go: true, job: await pinClassic(this.#ports, job, 'delivery') };
+    }
+    const facts = await this.#facts(job, outcome, boundary, stop);
+    const settled = await this.#complete(job, store, workflow, checkpoint, attempt, boundary, outcome, facts);
+    checkpoint = settled.checkpoint;
+    if (settled.unbound !== undefined) {
+      return this.#unbound(job, workflow, checkpoint, settled.unbound, boundary, stop);
+    }
+    if (settled.decision === undefined) {
+      return go;
+    }
+    return this.#follow(job, workflow, store, checkpoint, settled.id, settled.decision, boundary, stop, facts);
+  }
+
+  // The ending attempt completed (a group's child, then the join once every child settled) and the
+  // decision there; none while the group waits for its children. unbound: the step or child whose
+  // result could not be bound, left uncompleted (#unbound).
+  async #complete(job: Job, store: WorkflowCheckpointStore, workflow: EffectiveWorkflow, start: WorkflowCheckpointV1, attempt: string, boundary: Boundary, outcome: StepOutcome, facts: Record<string, boolean>):
+    Promise<{ checkpoint: WorkflowCheckpointV1; decision?: WorkflowDecision; id: string; unbound?: string }> {
+    let checkpoint = start;
+    const stepId = checkpoint.position.stepId;
+    const join = checkpoint.joins?.[attempt];
+    if (join === undefined) {
+      const usage = boundary === 'turn' ? await this.#turnUsage(job) : {};
+      const result: WorkflowResult = { stepId, attempt, status: outcome.status, findings: outcome.findings ?? [] };
+      if (!(await this.#bind(job, store, checkpoint, attempt, stepId))) {
+        return { checkpoint, id: '', unbound: stepId };
+      }
+      checkpoint = await store.completeAttempt(result, usage, { facts });
+      if (boundary === 'turn' && job.session_id !== null) {
+        // The Implementer's session the turn left, for the steps that resume it (workflow-agent.ts).
+        checkpoint = await store.recordSession(attempt, { provider: 'claude', sourceStepId: stepId, reference: job.session_id });
+      }
+      return { checkpoint, decision: evaluateSequential(workflow, positionOf(checkpoint), result, contextOf(checkpoint, Date.now())), id: `result:${attempt}` };
+    }
+    const reviewers = boundary === 'review' ? await this.#roundReviewers(job, checkpoint, join, outcome) : new Map<string, Settled>();
+    for (const childId of join.plan.childIds) {
+      const child = checkpoint.joins![attempt]!.childAttempts[childId]!;
+      if (checkpoint.attempts[child]?.disposition !== 'active') {
+        continue;
+      }
+      const reviewer = reviewers.get(childId);
+      const own = reviewer ?? (childId === CHILD[boundary] ? { outcome, usage: {} } : undefined);
+      // A check that did not pass settles the children after it as not run (skipped): MR preparation stops there.
+      const after = own === undefined && outcome.status !== 'pass' && CHILD[boundary] !== undefined && join.plan.childIds.indexOf(childId) > join.plan.childIds.indexOf(CHILD[boundary]!);
+      const settledAs = own ?? (after ? { outcome: { status: SKIPPED, findings: [] }, usage: {} } : undefined);
+      if (settledAs !== undefined) {
+        if (settledAs.outcome.status !== SKIPPED && settledAs.outcome.unpublished !== true && !(await this.#bind(job, store, checkpoint, child, childId))) {
+          return { checkpoint, id: '', unbound: childId };
+        }
+        checkpoint = await store.completeChild(attempt, { stepId: childId, attempt: child, status: settledAs.outcome.status, findings: settledAs.outcome.findings ?? [] }, [], settledAs.usage, { facts });
+      }
+    }
+    const now = checkpoint.joins![attempt]!;
+    const evaluated = evaluateParallel(workflow, { ...positionOf(checkpoint), attempt }, now.plan, now.childAttempts, now.completions, contextOf(checkpoint, Date.now()));
+    if (evaluated.kind === 'pending') {
+      return { checkpoint, id: '' };
+    }
+    checkpoint = await store.completeAttempt(evaluated.result, {}, { facts });
+    return { checkpoint, decision: evaluated.decision, id: `join:${attempt}` };
+  }
+
+  // The route check (ClassicStop.expect): the steps the evaluator selected to run next (a step, or a
+  // parallel group's children) against the handlers the classic continuation runs. A step it does not
+  // run stops the job (workflow_route_unsupported) before anything runs; undefined when they agree.
+  // Deliberately a stop, not a dispatch: the engine runs the classic template here, whose routes are
+  // always the classic continuation, so only an edited workflow can select another step; the stop is
+  // explicit and the user can roll the workspace back. The first ticket that brings a non-classic
+  // route builds its dispatch.
+  #route(job: Job, workflow: EffectiveWorkflow, stepIds: readonly string[], decision: WorkflowDecision, boundary: Boundary, stop: ClassicStop, checkpoint: WorkflowCheckpointV1): Promise<GateAnswer> | undefined {
+    const expect = stop.expect;
+    const other = expect === undefined ? undefined : stepIds.find((id) => !expect.includes(handlerOf(workflow, id) ?? ''));
+    if (other === undefined || decision.kind === 'needs_human' || decision.kind === 'wait') {
+      return undefined;
+    }
+    const stopped: Extract<WorkflowDecision, { kind: 'needs_human' }> = { source: positionOf(checkpoint), findings: [], iterationDelta: 0, kind: 'needs_human', at: other, reason: { code: 'result_needs_human' } };
+    const message = `The workflow selects the step ${other}, which the classic continuation here does not run (it runs ${expect!.join(', ')}). Change the workflow, or roll the workspace back to classic.`;
+    return this.#stop(job, stopped, boundary, { classic: { code: 'workflow_route_unsupported', message } }).then((stoppedJob) => ({ go: false, job: stoppedJob }));
+  }
+
+  // The agent step's session and effort (src/workflow-agent.ts: the step, its executor and action,
+  // the job's frozen fix_session, the sessions the checkpoint recorded oldest first; the effort from
+  // the classic base, SF_REVIEW_EFFORT or SF_CODEX_EFFORT, raised by escalate after a failed attempt
+  // of its own) as the launch applies them (override): a review session's effort; a Fix round fresh or
+  // resuming the job's session. unsupported: why a launch cannot take it (an Implementer turn's
+  // effort, a resume of another session than the job's, a fresh MR text turn, a review session that
+  // resumes); undefined for a step that is no agent's.
+  #resolveAgent(job: Job, workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1, stepId: string): { effort: string | undefined; fresh: boolean; unsupported?: string } | undefined {
+    const node = place(workflow.flow).find((placed) => placed.node.id === stepId)?.node;
+    const executors = workflow.bindings.executors ?? {};
+    const actions = workflow.bindings.actions ?? {};
+    if (node === undefined || isGroup(node) || !Object.hasOwn(executors, node.executor) || !Object.hasOwn(actions, node.action)) {
+      return undefined;
+    }
+    const executor = executors[node.executor]!;
+    const action = actions[node.action]!;
+    const executorOf = (id: string): string => {
+      const source = place(workflow.flow).find((placed) => placed.node.id === id)?.node;
+      return source === undefined || isGroup(source) ? '' : source.executor;
+    };
+    const references = PROVIDERS.flatMap((provider) => Object.entries(checkpoint.sessions[provider] ?? {}))
+      .sort(([, a], [, b]) => a.attempt.localeCompare(b.attempt))
+      .map(([sourceStepId, saved]) => ({ sourceStepId, executorId: executorOf(sourceStepId), reference: saved.reference, available: true }));
+    const session = resolveWorkflowSession(node, executor, action, job.fix_session, references);
+    if (session === undefined) {
+      return undefined;
+    }
+    const { config } = this.#ports.settings;
+    const prior = Object.values(checkpoint.attempts).filter((attempt) => attempt.stepId === stepId && attempt.disposition === 'completed').length;
+    const failed = ['fail', 'findings'].includes(checkpoint.results[stepId]?.status ?? '') ? prior : 0;
+    const resolvedSession = session.kind === 'resume' ? session.reference : undefined;
+    if (IMPLEMENTER_HANDLERS.includes(action.handler)) {
+      // An Implementer turn takes no effort; it resumes the job's own session, or (a Fix) starts fresh.
+      const effort = resolveWorkflowEffort(node, executor, undefined, failed);
+      if (effort !== undefined) {
+        return { effort: undefined, fresh: false, unsupported: `the step ${stepId} sets the effort ${effort}, which an Implementer turn does not take` };
+      }
+      if (resolvedSession !== undefined && resolvedSession !== job.session_id) {
+        return { effort: undefined, fresh: false, unsupported: `the step ${stepId} resumes another session than the job's own` };
+      }
+      if (resolvedSession === undefined && action.handler === 'mr_text') {
+        return { effort: undefined, fresh: false, unsupported: `the step ${stepId} starts a fresh session, which the MR text turn does not take` };
+      }
+      return { effort: undefined, fresh: resolvedSession === undefined && action.handler === 'fix' };
+    }
+    // A review session (the review, the gate, the simplification pass, the last review) always starts
+    // fresh and takes its effort.
+    if (resolvedSession !== undefined) {
+      return { effort: undefined, fresh: true, unsupported: `the step ${stepId} resumes a session, which a review session does not take` };
+    }
+    const codex = action.handler === 'codex_gate';
+    const effort = resolveWorkflowEffort(node, executor, codex ? config.codexEffort : config.reviewEffort, failed);
+    if (effort !== undefined && !(codex ? CODEX_EFFORTS : CLAUDE_EFFORTS).some((known) => known === effort)) {
+      return { effort: undefined, fresh: true, unsupported: `the step ${stepId} sets the effort ${effort}, which its review session does not take` };
+    }
+    return { effort, fresh: true };
+  }
+
+  // The per-attempt override of an agent step's launch (the classic launches' effort and session):
+  // the step of this handler whose attempt runs (the cursor's, or a child of its join), its session
+  // and effort as the workflow resolves them; undefined for a job not on the workflow engine, a pinned
+  // run or no such attempt (the launch uses its own settings).
+  async override<H extends string>(job: Job, handler: H): Promise<{ effort?: H extends 'codex_gate' ? CodexEffort : ReviewEffort; fresh: boolean } | undefined> {
+    if (job.workflow_superseded !== undefined || this.#pinPending(job) || runEngine(this.#ports.settings.engine ?? jobEngine, job) !== 'workflow') {
+      return undefined;
+    }
+    const recovery = await validateRecovery(this.#ports, job).catch(() => undefined);
+    const checkpoint = recovery?.checkpoint;
+    if (recovery === undefined || checkpoint === undefined || checkpoint.superseded !== undefined) {
+      return undefined;
+    }
+    const workflow = recovery.snapshot.payload.workflow;
+    const cursor = checkpoint.position.attempt;
+    const join = cursor === null ? undefined : checkpoint.joins?.[cursor];
+    const running = [cursor, ...Object.values(join?.childAttempts ?? {})].filter((attempt): attempt is string => attempt !== null && checkpoint.attempts[attempt]?.disposition === 'active');
+    const stepId = running.map((attempt) => checkpoint.attempts[attempt]!.stepId).find((id) => handlerOf(workflow, id) === handler);
+    const resolved = stepId === undefined ? undefined : this.#resolveAgent(job, workflow, checkpoint, stepId);
+    // #resolveAgent checked the effort against its launch's list (CODEX_EFFORTS for the gate).
+    type Effort = H extends 'codex_gate' ? CodexEffort : ReviewEffort;
+    return resolved === undefined || resolved.unsupported !== undefined ? undefined : { ...(resolved.effort !== undefined ? { effort: resolved.effort as Effort } : {}), fresh: resolved.fresh };
+  }
+
+  // Why an agent step's resolved session or effort is one no launch takes (#resolveAgent); undefined
+  // when its launch can apply it.
+  #agentMismatch(job: Job, workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1, stepId: string): string | undefined {
+    return this.#resolveAgent(job, workflow, checkpoint, stepId)?.unsupported;
+  }
+
+  // An attempt of the checkpoint bound to the unified result its classic step published for the
+  // job's iteration (bindResult): the newest sidecar of the step at its canonical path whose result
+  // names the step and the iteration, by its lowercase SHA-256, with a reuse's source (a check's
+  // attachment). readBoundResult reads it back for evaluateCommand and an Accept. True when bound, or
+  // when the step publishes none (Clean, the evidence check); false when no readable sidecar started
+  // inside the attempt's start-time bound: the caller does not route on it (fail closed, #unbound).
+  async #bind(job: Job, store: WorkflowCheckpointStore, checkpoint: WorkflowCheckpointV1, attempt: string, stepId: string): Promise<boolean> {
+    const workflow = (await store.snapshot())!.payload.workflow;
+    const step = RESULT_STEP[handlerOf(workflow, stepId) ?? ''];
+    if (step === undefined || checkpoint.attempts[attempt]?.adapterAttempt !== undefined) {
+      return true;
+    }
+    const jobDir = store.jobDir;
+    const iteration = job.iteration;
+    const known = step === 'commit' || step === 'handover' ? attempt : step === 'tests' || step === 'e2e' ? await this.#checkAttempt(job, step) : undefined;
+    const sample = canonicalResultPath(step, iteration, 'X')!;
+    const dir = join(jobDir, dirname(sample));
+    const prefix = basename(sample).slice(0, basename(sample).indexOf('X'));
+    // A step binds only a result that started inside its start-time bound, never an earlier run's (an
+    // attempt id's first 19 characters are its start, sortable): a step begun before its classic step
+    // ran, its own attempt's start; a step completed in passing (the simplification pass, the last
+    // review), whose classic step ran before its attempt began, the start of the attempt whose
+    // decision led to it (Clean's, MR preparation's), which began before that classic step ran.
+    const boundFrom = PASSING.includes(step) ? checkpoint.decisions.last?.decision.source.attempt ?? null : attempt;
+    const since = (checkpoint.attempts[boundFrom ?? attempt] ?? checkpoint.attempts[attempt]!).startedAt.replace(/[-:.]/g, '').slice(0, 19);
+    // A known id (a check's attached result, a delivery step's own attempt) is held to the same bound.
+    const names = (known !== undefined ? [`${prefix}${known}.json`] : (await readdir(dir).catch(() => [] as string[])))
+      .filter((name) => name.startsWith(prefix) && name.endsWith('.json') && name.slice(prefix.length, prefix.length + 19) >= since).sort().reverse();
+    for (const name of names) {
+      const id = name.slice(prefix.length, -'.json'.length);
+      const path = canonicalResultPath(step, iteration, id);
+      const bytes = path === undefined || !ATTEMPT_ID.test(id) ? undefined : await readOwnBytes(join(jobDir, path)).catch(() => undefined);
+      if (bytes === undefined) {
+        continue;
+      }
+      const resultRef = { attempt: id, path: path!, step, iteration, sha256: createHash('sha256').update(bytes).digest('hex') };
+      if ((await readBoundResult(jobDir, resultRef)) === undefined) {
+        continue;
+      }
+      const source = step === 'tests' || step === 'e2e' ? await this.#checkSource(job, step) : undefined;
+      await store.bindResult(attempt, { adapterAttempt: id, resultRef, ...(source !== undefined ? { sourceRef: source } : {}) });
+      return true;
+    }
+    // The classic step's result could not be recorded (it logged its gap), or none started inside the bound.
+    console.error(`${job.workspace}/${job.ticket}: the workflow found no unified result of ${stepId} to bind on iteration ${iteration}.`);
+    return false;
+  }
+
+  // A completed attempt or child whose result #bind could not bind is not routed on: the job stops
+  // (result_mismatch: workflow_result_mismatch, the other row): a non-delivery step (the Implementer's
+  // turns, the reviews, the simplification pass, the checks, the MR text, the last review). For a
+  // delivery step (the commit, the hand-over) the classic outcome is authoritative (ADR 0006's
+  // delivery exception): the run is pinned (delivery) and the classic continuation goes on, routed on
+  // by nothing of the workflow's.
+  async #unbound(job: Job, workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1, stepId: string, boundary: Boundary, stop: ClassicStop): Promise<GateAnswer> {
+    if (DELIVERY_HANDLERS.includes(handlerOf(workflow, stepId) ?? '')) {
+      return { go: true, job: await pinClassic(this.#ports, job, 'delivery') };
+    }
+    const stopped: Extract<WorkflowDecision, { kind: 'needs_human' }> = { source: positionOf(checkpoint), findings: [], iterationDelta: 0, kind: 'needs_human', at: stepId, reason: { code: 'result_mismatch' } };
+    return { go: false, job: await this.#stop(job, stopped, boundary, stop) };
+  }
+
+  // The attempt a check's classic record attaches (its published result's id), when well formed.
+  async #checkAttempt(job: Job, step: 'tests' | 'e2e'): Promise<string | undefined> {
+    const record = await this.#ports.store.jobs.readTests(job.workspace, job.ticket, job.iteration, step).catch(() => undefined);
+    const attached = record?.workflow_result as { attempt?: unknown } | undefined;
+    return typeof attached?.attempt === 'string' && ATTEMPT_ID.test(attached.attempt) ? attached.attempt : undefined;
+  }
+
+  // A reused check's source (the original passing run) as its classic record attaches it.
+  async #checkSource(job: Job, step: 'tests' | 'e2e'): Promise<CommandSource | undefined> {
+    const record = await this.#ports.store.jobs.readTests(job.workspace, job.ticket, job.iteration, step).catch(() => undefined);
+    const attached = record?.workflow_result as { source?: unknown } | undefined;
+    return attached?.source === undefined ? undefined : readSource(attached.source);
+  }
+
+  // The usage of the turn that published the job's iteration: its meta.json's cost (null: unknown).
+  async #turnUsage(job: Job): Promise<Usage> {
+    const meta = await this.#ports.store.jobs.readMeta(job.workspace, job.ticket, job.iteration).catch(() => undefined);
+    return { claude: meta?.cost_usd ?? null };
+  }
+
+  // The round's planned reviewers still active, each from its own record (its verdict, items and
+  // usage), aligned with the round's decision as the classic round made it (the status reviews.ts
+  // passes): a stop makes each needs_human; a clean round leaves none blocking (each a pass, its
+  // findings kept); a Fix round with no blocking reviewer (the factory's own items, the ledger's
+  // pending fixes) gives the first planned reviewer the round's Fix item, so the join takes review_fix.
+  async #roundReviewers(job: Job, checkpoint: WorkflowCheckpointV1, join: JoinRecord, outcome: StepOutcome): Promise<Map<string, Settled>> {
+    const reviewers = new Map<string, Settled>();
+    for (const childId of join.plan.childIds) {
+      if (checkpoint.attempts[join.childAttempts[childId]!]?.disposition !== 'active') {
+        continue;
+      }
+      const own = await this.#reviewer(job, childId);
+      const status = outcome.status === 'needs_human' ? 'needs_human' : outcome.status === 'pass' ? 'pass' : own.outcome.status;
+      reviewers.set(childId, { ...own, outcome: { ...own.outcome, status } });
+    }
+    const blocking = [...reviewers.values()].some((each) => isBlocking({ status: each.outcome.status, findings: each.outcome.findings ?? [] }));
+    const first = [...reviewers.keys()][0];
+    if (outcome.status === 'findings' && !blocking && first !== undefined) {
+      const own = reviewers.get(first)!;
+      const fix: ResultFinding = { severity: 'major', path: null, line: null, text: 'The review round asked for a Fix (the factory\'s own items or the ledger\'s open entries).', source: 'factory' };
+      reviewers.set(first, { ...own, outcome: { ...own.outcome, status: 'findings', findings: [...(own.outcome.findings ?? []), fix] } });
+    }
+    return reviewers;
+  }
+
+  // A planned reviewer's outcome from its own record of the iteration.
+  async #reviewer(job: Job, childId: string): Promise<Settled> {
+    const { jobs } = this.#ports.store;
+    const gate = childId === 'codex_gate';
+    const record = gate ? await jobs.readGate(job.workspace, job.ticket, job.iteration).catch(() => undefined) : await jobs.readReview(job.workspace, job.ticket, job.iteration).catch(() => undefined);
+    if (gate && record === undefined && (await gateSkipped(jobs, job))) {
+      // The iteration's gate level skipped the gate: absent, as the classic round counts it. It never
+      // ran, so it published no result; its gate-level record says why.
+      return { outcome: { status: 'pass', unpublished: true }, usage: {} };
+    }
+    return reviewerOutcome(record, gate ? 'codex' : 'claude');
+  }
+
+  // A decision followed: applied once, then published (a stop), or the next step begun; steps the
+  // classic part already ran in this boundary completed in order, and the evidence check run.
+  async #follow(job: Job, workflow: EffectiveWorkflow, store: WorkflowCheckpointStore, start: WorkflowCheckpointV1, firstId: string, firstDecision: WorkflowDecision, boundary: Boundary, stop: ClassicStop, facts: Record<string, boolean>): Promise<GateAnswer> {
+    let checkpoint = start;
+    let id = firstId;
+    let decision = firstDecision;
+    let current = job;
+    for (let steps = 0; steps < 16; steps += 1) {
+      if (decision.kind === 'wait') {
+        return { go: true, job: current };
+      }
+      await store.stageDecision(id, decision);
+      checkpoint = await store.applyDecision(id);
+      current = await this.#mark(current, id);
+      if (decision.kind === 'needs_human') {
+        return { go: false, job: await this.#stop(current, decision, boundary, stop) };
+      }
+      if (decision.to === null) {
+        return { go: true, job: current };
+      }
+      const at = new Date().toISOString();
+      checkpoint = await store.beginAttempt(positionOf(checkpoint), at, usageKeys(workflow, decision.to));
+      const begun = checkpoint.position.attempt!;
+      const next = nodeOf(workflow, decision.to);
+      const plan = next?.parallel === true ? planParallel(workflow, { ...positionOf(checkpoint), attempt: begun }, contextOf(checkpoint, Date.now())) : undefined;
+      // Each agent step about to run: its session and effort as the workflow resolves them, which the
+      // classic launch must be able to apply.
+      const unsupported = [decision.to, ...(plan?.childIds ?? [])].map((id) => this.#agentMismatch(current, workflow, checkpoint, id)).find((reason) => reason !== undefined);
+      if (unsupported !== undefined) {
+        const stopped: Extract<WorkflowDecision, { kind: 'needs_human' }> = { source: positionOf(checkpoint), findings: [], iterationDelta: 0, kind: 'needs_human', at: decision.to, reason: { code: 'result_needs_human' } };
+        const message = `The workflow's settings for this step cannot be applied by the classic launch: ${unsupported}. Change the workflow, or roll the workspace back to classic.`;
+        return { go: false, job: await this.#stop(current, stopped, boundary, { classic: { code: 'workflow_setting_unsupported', message } }) };
+      }
+      if (plan !== undefined) {
+        const routed = this.#route(current, workflow, next!.children, decision, boundary, stop, checkpoint);
+        if (routed !== undefined) {
+          return routed;
+        }
+        await store.beginJoin(plan, at, (childId) => usageKeys(workflow, childId));
+        if (boundary === 'prepare' && facts.tests_configured === false && plan.childIds.includes('tests')) {
+          // No test command: the required tests check is unavailable, never met (the classic step would
+          // skip it). It settles at once, and the join decides.
+          return this.gate(current, 'tests', { status: 'needs_human', unpublished: true }, { classic: { code: 'tests_unavailable', message: NO_TEST_COMMAND } });
+        }
+        return { go: true, job: current };
+      }
+      // A step the classic part already ran within this boundary completes at once.
+      const ran = await this.#ran(current, workflow, decision.to, boundary);
+      if (ran === undefined) {
+        const routed = this.#route(current, workflow, [decision.to], decision, boundary, stop, checkpoint);
+        if (routed !== undefined) {
+          return routed;
+        }
+        return { go: true, job: current, ...(['commit', 'handover'].includes(handlerOf(workflow, decision.to) ?? '') ? { attempt: { id: begun, startedAt: at } } : {}) };
+      }
+      const result: WorkflowResult = { stepId: decision.to, attempt: begun, status: ran.status, findings: ran.findings ?? [] };
+      if (!(await this.#bind(current, store, checkpoint, begun, decision.to))) {
+        return this.#unbound(current, workflow, checkpoint, decision.to, boundary, stop);
+      }
+      checkpoint = await store.completeAttempt(result, {}, { facts });
+      decision = evaluateSequential(workflow, positionOf(checkpoint), result, contextOf(checkpoint, Date.now()));
+      id = `result:${begun}`;
+      stop = ran.classic === undefined ? stop : { ...stop, classic: ran.classic };
+    }
+    throw new Error('The workflow gate did not settle.');
+  }
+
+  // A step the classic part already ran when this boundary's gate reaches it: Clean and the
+  // simplification pass before MR preparation; the last review (its classic stop came first) and the
+  // evidence check before the commit. Undefined for a step still to run.
+  async #ran(job: Job, workflow: EffectiveWorkflow, stepId: string, boundary: Boundary): Promise<(StepOutcome & { classic?: ClassicPair }) | undefined> {
+    const handler = handlerOf(workflow, stepId);
+    if (boundary === 'review' && handler === 'clean') {
+      // Clean (the reviewed paths acknowledged) is MR preparation's start: completed at its gate.
+      return undefined;
+    }
+    if (boundary === 'prepare' && (handler === 'clean' || handler === 'simplify')) {
+      return { status: 'pass' };
+    }
+    if (boundary === 'mr_text' && handler === 'last_review') {
+      // Reached only when the workspace has a last review (its when): the classic one passed, since
+      // its failure stops MR preparation before the MR text's gate.
+      return { status: 'pass' };
+    }
+    if (boundary === 'mr_text' && handler === 'evidence') {
+      return this.#evidence(job, workflow);
+    }
+    return undefined;
+  }
+
+  // The frozen quality floor before the commit: each required check (the snapshot's tests and e2e)
+  // met by a pass of its own run, a pass reused on the same tree and command, or the user's Accept over
+  // a proved failure (readCommandCheck), and a readable evidence file cited (checkCommandEvidence);
+  // needs_human otherwise, with what is missing.
+  async #evidence(job: Job, workflow: EffectiveWorkflow): Promise<StepOutcome & { classic?: ClassicPair }> {
+    const { jobs } = this.#ports.store;
+    const recovery = await validateRecovery(this.#ports, job);
+    const required = recovery.snapshot.payload.required_check_ids.filter((check): check is string => typeof check === 'string' && ['tests', 'e2e'].includes(handlerOf(workflow, check) ?? ''));
+    const workspace = await this.#ports.settings.resolve?.(job.workspace).catch(() => undefined);
+    const tree = (await jobs.readMeta(job.workspace, job.ticket, job.iteration).catch(() => undefined))?.commit_tree;
+    const checks = await Promise.all(required.map((check) => {
+      const kind = handlerOf(workflow, check) === 'e2e' ? 'e2e' as const : 'tests' as const;
+      return readCommandCheck(jobs, job, kind, tree, kind === 'e2e' ? workspace?.e2eCommand : workspace?.testCommand, 'bypass');
+    }));
+    const unmet = checks.map((check, index) => (check.floorEligible ? undefined : `${required[index]}: ${check.reason ?? check.disposition}`)).filter((each) => each !== undefined);
+    const evidence = unmet.length === 0 && checks.length > 0 ? await checkCommandEvidence(jobs, job, checks) : undefined;
+    if (unmet.length > 0 || (evidence !== undefined && evidence.status !== 'pass')) {
+      const missing = unmet.length > 0 ? unmet.join('; ') : 'no readable evidence';
+      return { status: 'needs_human', classic: { code: 'workflow_floor_unmet', message: `The quality floor is not met before the commit (${missing}). Run the checks again with sf retry, or tell the Implementer what to do.` } };
+    }
+    return { status: 'pass' };
+  }
+
+  // An applied decision whose publication was cut off, followed again: a stop published, else the
+  // classic continuation runs (with the begun commit's or hand-over's attempt).
+  async #republish(job: Job, workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1, id: string, decision: WorkflowDecision, boundary: Boundary, stop: ClassicStop): Promise<GateAnswer> {
+    const current = await this.#mark(job, id);
+    if (decision.kind === 'needs_human') {
+      return { go: false, job: await this.#stop(current, decision, boundary, stop) };
+    }
+    const attempt = checkpoint.position.attempt!;
+    const delivery = ['commit', 'handover'].includes(handlerOf(workflow, checkpoint.position.stepId) ?? '');
+    return { go: true, job: current, ...(delivery ? { attempt: { id: attempt, startedAt: checkpoint.attempts[attempt]!.startedAt } } : {}) };
+  }
+
+  // job.json marked with the decision's ID (published once); the job as written.
+  async #mark(job: Job, id: string): Promise<Job> {
+    // Written with the publication's own state change (Core.transition takes it, takeMark), never
+    // before it: a cut-off gate leaves no marker of a publication that did not happen.
+    this.#marks.set(`${job.workspace}/${job.ticket}`, { createdAt: job.created_at, id });
+    return (await this.#ports.store.jobs.read(job.workspace, job.ticket)) ?? job;
+  }
+
+  // The decision a gate applied for the job, for the state change that publishes it (once).
+  takeMark(job: Job): string | undefined {
+    const key = `${job.workspace}/${job.ticket}`;
+    const mark = this.#marks.get(key);
+    this.#marks.delete(key);
+    return mark?.createdAt === job.created_at ? mark.id : undefined;
+  }
+
+  // A stop published from the job's phase, with the classic step's code and message, lines and note
+  // when it has them: publish from working, verdict from awaiting_review, tests for a check's stop
+  // and mr_turn_end otherwise from preparing_mr. A hold keeps the state.
+  async #stop(job: Job, decision: Extract<WorkflowDecision, { kind: 'needs_human' }>, boundary: Boundary, stop: ClassicStop): Promise<Job> {
+    const published = workflowStop(decision.reason, decision.at, stop.classic, stop.failedMessage);
+    if (published.kind === 'hold') {
+      // A hold keeps the state: no state change publishes it, so the marker is written alone.
+      const id = this.takeMark(job);
+      const held: Job = id === undefined ? job : { ...job, workflow_decision: id };
+      await this.#ports.store.jobs.write(held);
+      return held;
+    }
+    await stop.beforeStop?.();
+    // The job store port Core implements (the call form the transitions test finds).
+    const core = this.#ports.store;
+    if (job.state === 'working') {
+      // from: working (an Implementer turn's gate)
+      return core.transition(job, 'needs_human', 'publish', published.error, stop.lines, stop.note);
+    }
+    if (job.state === 'awaiting_review') {
+      // from: awaiting_review (a review round's gate)
+      return core.transition(job, 'needs_human', 'verdict', published.error, stop.lines, stop.note);
+    }
+    if (job.state === 'preparing_mr' && (boundary === 'tests' || boundary === 'e2e')) {
+      // from: preparing_mr (a check's gate)
+      return core.transition(job, 'needs_human', 'tests', published.error, stop.lines, stop.note);
+    }
+    if (job.state === 'preparing_mr') {
+      // from: preparing_mr (the MR text's gate)
+      return core.transition(job, 'needs_human', 'mr_turn_end', published.error, stop.lines, stop.note);
+    }
+    return job;
+  }
+}

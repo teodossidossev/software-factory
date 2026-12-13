@@ -13,6 +13,7 @@ import type { Launch } from '../runner.js';
 import type { ImplementerSession } from '../session.js';
 import type { Retired } from './dto.js';
 import type { E2E_RUNNER, TESTS_RUNNER } from './events.js';
+import type { EngineSelector } from './workflow-dispatch.js';
 
 export const MAX_REPORT_BYTES = 64 * 1024;
 
@@ -87,6 +88,9 @@ export interface ExecutionOptions {
   // the Execution: moves the ticket's active Task file to the archive and retires its finished job in
   // one lock acquisition; the retired job, if any. Without it the Archive retires the job alone.
   archiveTicket?: (workspace: string, ticket: string) => Promise<Retired | undefined>;
+  // The engine each job runs on (src/execution/workflow-dispatch.ts); without it jobEngine, which
+  // answers classic. sf serve and the job's runner must be given the same selector.
+  engine?: EngineSelector;
 }
 
 // The options of a Fix section (fix).

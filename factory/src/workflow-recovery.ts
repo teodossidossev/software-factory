@@ -26,6 +26,18 @@
 //    usage_incomplete) until a decision is staged explicitly; a manual_reset hold is released, at
 //    or after the reset, by a manualReset equal to the position, as a retry under
 //    release:<attempt> after the budget guard. A completion holds (completed).
+// 4a. A parallel group's active attempt with a join (the checkpoint's joins) is replayed: its
+//    settled children kept, each other planned child replaced by a new attempt (an active one
+//    interrupted first, its usage settled once; no failure, no counter charged), the outstanding
+//    ones returned (children); once all settled, the joined result completes the group's attempt
+//    and its decision (evaluateParallel) is staged and applied under join:<group attempt>, also
+//    when a group attempt completed before its decision was kept. A delivery step (isDelivery) that
+//    did not complete, alone or a group's child, is never replaced or retried: an active one is
+//    marked interrupted, the run is pinned to classic (superseded: delivery) and the step goes the
+//    classic way (delivery_interrupted), whatever ownedElsewhere says.
+// 4b. With ownedElsewhere (another engine runs the steps): an active attempt, a group's included
+//    while a child is unsettled, is left as it is (running), and step 5 and an interrupted attempt
+//    allocate nothing (dispatch); stops, releases, staged decisions and settled joins replay as above.
 // 4. An active attempt without a result is interrupted once (its usage settled with
 //    interruptedUsage when it names that attempt) and its step retried: no failure, no counter
 //    charged, the budget guard (src/workflow-evaluator.ts's dispatchBudgetStop) first, its stop
@@ -42,9 +54,12 @@ import { FactoryError } from './errors.js';
 import type { LimitProvider } from './usage-limit.js';
 import { dispatchBudgetStop, evaluateSequential, type WorkflowContext, type WorkflowDecision, type WorkflowPosition } from './workflow-evaluator.js';
 import { place } from './workflow-graph.js';
+import { evaluateParallel } from './workflow-parallel.js';
 import { type EffectiveWorkflow } from './workflow.js';
 import { positionOf, samePosition, type WorkflowCheckpointStore } from './workflow-checkpoint.js';
-import { type EffectIntent, type EffectProof, type EffectReceipt, PROVIDERS, receiptMatches, type SessionReference, type Usage, type UsageKey, type WorkflowCheckpointV1 } from './workflow-checkpoint-schema.js';
+import {
+  type EffectIntent, type EffectProof, type EffectReceipt, type JoinRecord, PROVIDERS, receiptMatches, type SessionReference, type Usage, type UsageKey, type WorkflowCheckpointV1,
+} from './workflow-checkpoint-schema.js';
 import { isGroup, type Step } from './workflow-schema.js';
 
 export interface RecoveryOptions {
@@ -62,6 +77,13 @@ export interface RecoveryOptions {
   manualReset?: WorkflowPosition;
   // The user's resolution of an effect that stopped the job.
   effectResolution?: { key: string; attempt: string; proof: { kind: 'present'; receipt: EffectReceipt } | { kind: 'absent' } };
+  // Whether a step is a delivery step (commit, hand-over, push): one that did not complete pins the
+  // run and goes the classic way (delivery_interrupted), never a new attempt. Absent: none is.
+  isDelivery?(stepId: string): boolean;
+  // The steps run by another engine than the caller's (the classic parts): an active attempt, or a
+  // join with an unsettled child, is left as it is (running), and a position without an attempt (or
+  // with an interrupted one) is allocated none (dispatch): only the bookkeeping is replayed.
+  ownedElsewhere?: boolean;
 }
 
 type Held = { checkpoint: WorkflowCheckpointV1 };
@@ -73,6 +95,13 @@ export type RecoveryOutcome =
   | (Held & { kind: 'completed' | 'human_stop' | 'cost_stop'; decision: WorkflowDecision })
   | (Held & { kind: 'waiting'; decision: WorkflowDecision; until: string })
   | (Held & { kind: 'finalize_effect'; receipt: EffectReceipt })
+  // A parallel group's attempt whose outstanding children run next, each at its current attempt.
+  | (Held & { kind: 'children'; groupAttempt: string; children: { childId: string; attempt: string }[] })
+  // An interrupted delivery step: the classic recovery's (mr_serve_restarted, the hand-over's repair).
+  | (Held & { kind: 'delivery_interrupted'; stepId: string; attempt: string })
+  // ownedElsewhere: the step's attempt the other engine runs, left as it is; the step to dispatch.
+  | (Held & { kind: 'running'; stepId: string; attempt: string })
+  | (Held & { kind: 'dispatch'; stepId: string })
   | (Held & { kind: 'needs_human'; intent: EffectIntent; reason: 'conflicting' | 'unavailable' });
 
 // More moves than any recovery makes (an interruption, a staged decision, a release, then the
@@ -116,7 +145,7 @@ export async function recoverWorkflow(store: WorkflowCheckpointStore, options: R
         checkpoint = await decide(store, `budget:after:${last?.id ?? 'start'}`, { source: position, findings: [], iterationDelta: 0, kind: 'needs_human', at: position.stepId, reason: stop });
         continue;
       }
-      return allocate(store, checkpoint, workflow, options, undefined);
+      return options.ownedElsewhere === true ? { kind: 'dispatch', checkpoint, stepId: position.stepId } : allocate(store, checkpoint, workflow, options, undefined);
     }
     if (last !== null && samePosition(last.decision.source, position)) {
       const release = releaseDecision(checkpoint, workflow, last.decision, options);
@@ -124,6 +153,26 @@ export async function recoverWorkflow(store: WorkflowCheckpointStore, options: R
         return held(checkpoint, last.decision);
       }
       checkpoint = await decide(store, `release:${attempt}`, release);
+      continue;
+    }
+    const join = record.disposition === 'active' && checkpoint.joins !== undefined && Object.hasOwn(checkpoint.joins, attempt) ? checkpoint.joins[attempt]! : undefined;
+    const attempts = checkpoint.attempts;
+    // A delivery step that did not complete, alone or as a child of this group: never a new attempt.
+    const open = (candidate: string): boolean => attempts[candidate] !== undefined && attempts[candidate].disposition !== 'completed' && options.isDelivery?.(attempts[candidate].stepId) === true;
+    const delivery = join === undefined ? (open(attempt) ? attempt : undefined) : Object.values(join.childAttempts).find(open);
+    if (delivery !== undefined) {
+      return pinDelivery(store, checkpoint, delivery, options);
+    }
+    const unsettled = join !== undefined && join.plan.childIds.some((childId) => attempts[join.childAttempts[childId]!]?.disposition !== 'completed');
+    if (options.ownedElsewhere === true && record.disposition === 'active' && (join === undefined || unsettled)) {
+      return { kind: 'running', checkpoint, stepId: record.stepId, attempt };
+    }
+    if (join !== undefined) {
+      const replayed = await replayJoin(store, checkpoint, workflow, join, options);
+      if ('kind' in replayed) {
+        return replayed;
+      }
+      checkpoint = replayed.checkpoint;
       continue;
     }
     if (record.disposition === 'active') {
@@ -137,7 +186,17 @@ export async function recoverWorkflow(store: WorkflowCheckpointStore, options: R
         checkpoint = await decide(store, `budget:${attempt}`, { source: position, findings: [], iterationDelta: 0, kind: 'needs_human', at: position.stepId, reason: stop });
         continue;
       }
-      return allocate(store, checkpoint, workflow, options, attempt);
+      return options.ownedElsewhere === true ? { kind: 'dispatch', checkpoint, stepId: position.stepId } : allocate(store, checkpoint, workflow, options, attempt);
+    }
+    const joined = checkpoint.joins !== undefined && Object.hasOwn(checkpoint.joins, attempt) ? checkpoint.joins[attempt]! : undefined;
+    if (joined !== undefined) {
+      // The group's attempt completed before its join's decision was kept: the join decides again.
+      const outcome = evaluateParallel(workflow, { ...position, attempt }, joined.plan, joined.childAttempts, joined.completions, contextOf(checkpoint, options.now));
+      if (outcome.kind === 'pending') {
+        throw new Error('A completed group attempt has outstanding children.');
+      }
+      checkpoint = await decide(store, `join:${attempt}`, outcome.decision);
+      continue;
     }
     const result = checkpoint.results[record.stepId];
     const limited = result?.status === 'fail' && checkpoint.context.providerLimit !== undefined;
@@ -148,6 +207,50 @@ export async function recoverWorkflow(store: WorkflowCheckpointStore, options: R
     checkpoint = await decide(store, `${limited ? 'reset' : 'result'}:${attempt}`, decision);
   }
   throw new Error('The workflow recovery did not settle.');
+}
+
+// A parallel group's attempt replayed (the header's 4a): each planned child whose current attempt
+// is not completed is replaced by a new attempt (an active one interrupted first, its usage settled
+// once; no failure, no traversal), the settled children kept; outstanding children go back to the
+// caller (children). Once every child settled, the joined result completes the group's attempt and
+// its decision is staged and applied under join:<group attempt>, the budget guard and caps the
+// evaluator's (evaluateParallel).
+async function replayJoin(store: WorkflowCheckpointStore, start: WorkflowCheckpointV1, workflow: EffectiveWorkflow, join: JoinRecord, options: RecoveryOptions): Promise<RecoveryOutcome | { checkpoint: WorkflowCheckpointV1 }> {
+  let checkpoint = start;
+  const groupAttempt = join.plan.groupAttempt;
+  const startedAt = new Date(options.now).toISOString();
+  for (const childId of join.plan.childIds) {
+    const current = checkpoint.joins![groupAttempt]!.childAttempts[childId]!;
+    if (checkpoint.attempts[current]?.disposition === 'completed') {
+      continue;
+    }
+    if (options.isDelivery?.(childId) === true) {
+      return pinDelivery(store, checkpoint, current, options);
+    }
+    const usage = options.interruptedUsage?.attempt === current ? options.interruptedUsage.usage : {};
+    checkpoint = await store.replaceChild(groupAttempt, childId, startedAt, usage, options.usageKeys(childId));
+  }
+  const now = checkpoint.joins![groupAttempt]!;
+  const position = { ...positionOf(checkpoint), attempt: groupAttempt };
+  const outcome = evaluateParallel(workflow, position, now.plan, now.childAttempts, now.completions, contextOf(checkpoint, options.now));
+  if (outcome.kind === 'pending') {
+    return { kind: 'children', checkpoint, groupAttempt, children: outcome.outstanding.map((each) => ({ ...each })) };
+  }
+  checkpoint = await store.completeAttempt(outcome.result, {});
+  return { checkpoint: await decide(store, `join:${groupAttempt}`, outcome.decision) };
+}
+
+// A delivery step that did not complete (ADR 0006's delivery exception): an active attempt marked
+// interrupted (its usage settled once, with interruptedUsage when it names it), then the run pinned
+// to classic (superseded: delivery), and the step left to the classic recovery; never a new attempt.
+async function pinDelivery(store: WorkflowCheckpointStore, start: WorkflowCheckpointV1, attempt: string, options: RecoveryOptions): Promise<RecoveryOutcome> {
+  let checkpoint = start;
+  if (checkpoint.attempts[attempt]!.disposition === 'active') {
+    const usage = options.interruptedUsage?.attempt === attempt ? options.interruptedUsage.usage : {};
+    checkpoint = await store.interruptAttempt(attempt, usage);
+  }
+  checkpoint = await store.supersede('delivery');
+  return { kind: 'delivery_interrupted', checkpoint, stepId: checkpoint.attempts[attempt]!.stepId, attempt };
 }
 
 // The evaluator's context from the checkpoint at now.

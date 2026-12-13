@@ -16,7 +16,8 @@ import { callSocket } from '../src/ipc.js';
 import { type Job, type JobState, JobStore, now } from '../src/jobs.js';
 import { saveRegistry } from '../src/registry.js';
 import { writeTask } from '../src/task-file.js';
-import { call, type Env, git, newEnv, newRepo, refused, reviewScript, runCli, script, serve, type Served, stop, temp, waitFor } from './support/harness.js';
+import { CHECKPOINT_FILE } from '../src/workflow-checkpoint-schema.js';
+import { call, codexScript, type Env, fakeCodex, git, newEnv, newRepo, refused, reviewScript, runCli, script, serve, type Served, stop, temp, waitFor } from './support/harness.js';
 import { mrText, remoteTip, rev } from './support/handoff.js';
 
 const PART_ONE = 'T-1-part-one';
@@ -321,6 +322,33 @@ test('once the part it builds on is merged, Merged — archive moves a part wait
   } finally {
     await stop(served);
   }
+});
+
+test('a part on the workflow engine (SF_TEST_ENGINE): prepared by the workflow, never pinned; the move after Merged — archive pins its run to classic (move) before the move changes it, and gives it back', TIMEOUT, async () => {
+  const p = await parts('builds-on-move-workflow', { SF_TEST_ENGINE: 'workflow', SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
+  // With output: its log is the evidence the workflow's quality floor cites.
+  await saveRegistry({ workspaces: { app: { read_checkout: p.repo, work_checkout: p.repo, test_command: 'test -f part1.txt && echo part one present' } } }, p.env.config);
+  await script(p.env, [{ write: { 'README.md': 'hello part two\n' } }, { write: { '.software-factory/T-2.mr.md': mrText('feat(T-2): Part two') } }]);
+  await codexScript(p.env, [{ output: { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] } }]);
+  const checkpoint = async (): Promise<{ superseded?: string }> => JSON.parse(await readFile(join(p.jobs.dir('app', 'T-2'), CHECKPOINT_FILE), 'utf8')) as { superseded?: string };
+  const served = await serve(p.env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-2' });
+    await waitFor(served, 'T-2', 'ready_for_human_review', 1);
+    assert.equal((await p.jobs.read('app', 'T-2'))!.workflow_superseded, undefined);
+    assert.equal((await checkpoint()).superseded, undefined);
+    await squashOnOrigin(p, { 'part1.txt': 'part one\n' });
+    await setPartOne(p, 'pushed', p.first);
+    const done = await runCli(p.env, ['handed-done', 'app', 'T-1', '--merged']);
+    assert.equal(done.code, 0, done.stdout + done.stderr);
+    await waitFor(served, 'T-2', 'ready_for_human_review', 1);
+  } finally {
+    await stop(served);
+  }
+  assert.deepEqual((await stateChanges(p, 'T-2')).slice(-2), ['ready_for_human_review → preparing_mr', 'preparing_mr → ready_for_human_review']);
+  const moved = (await p.jobs.read('app', 'T-2'))!;
+  assert.deepEqual([moved.state, moved.builds_on_commit, moved.workflow_superseded], ['ready_for_human_review', null, 'move']);
+  assert.equal((await checkpoint()).superseded, 'move');
 });
 
 test('MERGED-8: with test_merged, a part whose part one was merged before its MR preparation runs its tests on its worktree: no tests_merge event, a record without merged_into', TIMEOUT, async () => {

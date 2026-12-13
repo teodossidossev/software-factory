@@ -221,8 +221,10 @@ export class LastReviewStep {
       }
       const [{ patch }, meta] = await Promise.all([this.#store.jobs.readIteration(workspace, ticket, iteration), this.#store.jobs.readMeta(workspace, ticket, iteration)]);
       const method = await skillMethod(this.#store.jobs.lastReviewSkillDir(workspace, ticket));
+      // A workflow step's own effort (workflow-dispatch-steps.ts), else SF_REVIEW_EFFORT.
+      const effort = (await settings.steps?.override(job, 'last_review'))?.effort ?? config.reviewEffort;
       outcome = await runLastReview(lastReviewPrompt({ ticket, iteration, task, patch, patchTruncated: meta.patch_truncated, method }), {
-        cwd: worktree, claudePath: config.claudePath, sandbox: config.sandbox, model: config.reviewModel, effort: config.reviewEffort, maxTurns: config.reviewMaxTurns, signal: run.controller.signal,
+        cwd: worktree, claudePath: config.claudePath, sandbox: config.sandbox, model: config.reviewModel, effort, maxTurns: config.reviewMaxTurns, signal: run.controller.signal,
         pathDenials: (sessionTmp) => pathDenials({ session: 'job', workspace, checkout, worktree, stateDir: config.stateDir, worktreeRoot: config.worktreeRoot, sessionTmp }),
       });
     } catch (error) {

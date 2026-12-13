@@ -32,6 +32,7 @@ import type { ExclusiveScope, Resumed, Retired } from './dto.js';
 import { checkNotInCheckout } from './errors.js';
 import { firstPrompt, imagesChangedNote, readJobFindings, sessionBlocks } from './prompts.js';
 import { exists, type FixOptions, gateSkipped } from './shared.js';
+import { jobEngine, runEngine } from './workflow-dispatch.js';
 import { recordSay } from '../user-actions.js';
 
 // What a park records beside its state change: given the usage limit as resolved (its reset, or
@@ -324,10 +325,16 @@ export class ControlPart {
       }
       return 'failed';
     };
+    let workflow = false;
     const queued = await this.#locks.locked(async (): Promise<string | 'waiting' | 'skipped' | 'failed'> => {
       const job = await this.#store.jobs.read(workspaceName, ticket);
       if (job === undefined || job.state !== 'waiting_limit' || job.limit === undefined || job.limit.reset_seen === true || job.paused?.at !== parkedAt) {
         return 'skipped';
+      }
+      // A workflow job's reset is its runner's (limit_reset): the reply is the outcome.
+      workflow = runEngine(this.#settings.engine ?? jobEngine, job) === 'workflow';
+      if (workflow) {
+        return this.#runner.serveRunners().queue(workspaceName, ticket, { kind: 'limit_reset', parkedAt, resume }).catch(fail);
       }
       if (!resume) {
         await this.#store.jobs.write({ ...job, limit: { ...job.limit, reset_seen: true, notified_at: now() } });
@@ -343,8 +350,8 @@ export class ControlPart {
       return queued;
     }
     try {
-      await this.#runner.serveRunners().reply(workspaceName, ticket, queued);
-      return 'resumed';
+      const reply = await this.#runner.serveRunners().reply(workspaceName, ticket, queued);
+      return workflow ? reply as 'resumed' | 'waiting' | 'failed' | 'skipped' : 'resumed';
     } catch (error) {
       return this.#locks.locked(() => fail(error));
     }
@@ -448,7 +455,7 @@ export class ControlPart {
       if (pause.from === 'working') {
         // from: paused, waiting_limit (#checkResume)
         next = await this.#store.transition(await this.#peers.start.syncTask(workspace, current), 'working', 'resume');
-        const first = await this.#resumePrompt(next, message);
+        const first = await this.resumePrompt(next, message);
         // Only the order changed: every image is named.
         const names = imagesChanged === undefined ? [] : imagesChanged.length > 0 ? imagesChanged : records.map((image) => image.name);
         const text = names.length > 0 ? `${this.#peers.turns.withChange(first, ticket, change)}\n\n${imagesChangedNote(names)}` : this.#peers.turns.withChange(first, ticket, change);
@@ -476,8 +483,9 @@ export class ControlPart {
 
   // The first prompt of a Resume from working: the message, else "Continue where you stopped.". A
   // Resume that opens a new Implementer session (no session_id yet) gives the job's <rules> and
-  // <recurring_findings> blocks first: with iteration 0 and no message, the job's first prompt.
-  async #resumePrompt(job: Job, message: string): Promise<string> {
+  // <recurring_findings> blocks first: with iteration 0 and no message, the job's first prompt. Also
+  // the workflow replay's turn sent again (execution.ts's resend).
+  async resumePrompt(job: Job, message: string): Promise<string> {
     const text = message.trim() !== '' ? message : 'Continue where you stopped.';
     if (job.session_id !== null) {
       return text;
@@ -620,6 +628,12 @@ export class ControlPart {
     return this.#runner.serveRunners().reply(workspaceName, ticket, id);
   }
 
+  // The state checks of a request, for the workflow's owner before a declared command (the guards
+  // of its classic command, the stop rows' preconditions among them).
+  checkRequest(job: Job, request: Exclude<RunnerRequest, { kind: 'turn' }>): void {
+    this.#check(job, request);
+  }
+
   // The state checks of a request, the same in sf serve and in the runner.
   #check(job: Job, request: Exclude<RunnerRequest, { kind: 'turn' }>): void {
     switch (request.kind) {
@@ -694,6 +708,8 @@ export class ControlPart {
         return this.#peers.reviews.applySimplify(workspace, ticket);
       case 'resume':
         return this.#resumePaused(workspace, ticket, request.message);
+      case 'limit_reset':
+        throw new FactoryError('invalid_state', 'A classic job parked on a usage limit is resumed, not reset by its runner.');
     }
   }
 

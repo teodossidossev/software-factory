@@ -11,6 +11,7 @@ import { test } from 'node:test';
 import { FactoryError } from '../src/errors.js';
 import type { IpcResponse } from '../src/ipc.js';
 import { type Job, type JobState, JobStore, now } from '../src/jobs.js';
+import { liveOwner } from '../src/pid-lock.js';
 import { lockPath } from '../src/runner.js';
 import {
   type JobRef, markerAtServeStart, markerLines, readMarker, runUpdate, UPDATE_LOG_FILE, type UpdateMarker, type UpdateOptions, type UpdateServer, type UpdateService, writeMarker,
@@ -821,6 +822,18 @@ test('an sf update killed mid-drain leaves every job it paused in the marker, an
     }
     // Killed before the pull: the install is where it was.
     assert.equal(head(r), start);
+    // The resumed turns go on to their end ("Went on."), and their runners end: nothing this test
+    // started still writes in its folders when the file's cleanup removes them.
+    const settled = Date.now() + 30_000;
+    for (;;) {
+      const states = await Promise.all(['W-1', 'V-1'].map(async (ticket) => (await jobs.read('app', ticket))!.state));
+      const owners = await Promise.all(['W-1', 'V-1'].map((ticket) => liveOwner(lockPath(jobs.dir('app', ticket)))));
+      if (states.every((state) => state !== 'working' && state !== 'paused') && owners.every((owner) => owner === undefined)) {
+        break;
+      }
+      assert.ok(Date.now() < settled, `the resumed turns did not end: ${states.join(', ')}`);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
   } finally {
     child.process?.kill('SIGKILL');
     await stop(served);

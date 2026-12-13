@@ -3235,6 +3235,7 @@ any other is refused with `illegal_transition`.
 | `working` | `aborted` | `abort` |
 | `awaiting_review` | `working` | `fix` |
 | `awaiting_review` | `working` | `say` |
+| `awaiting_review` | `needs_human` | `recover` |
 | `awaiting_review` | `needs_human` | `repair_handover` |
 | `awaiting_review` | `needs_human` | `verdict` |
 | `awaiting_review` | `needs_human` | `fix` |
@@ -3256,16 +3257,19 @@ any other is refused with `illegal_transition`.
 | `needs_human` | `aborted` | `abort` |
 | `paused` | `working` | `resume` |
 | `paused` | `awaiting_review` | `resume` |
+| `paused` | `needs_human` | `recover` |
 | `paused` | `needs_human` | `repair_handover` |
 | `paused` | `aborted` | `abort` |
 | `waiting_limit` | `working` | `resume` |
 | `waiting_limit` | `awaiting_review` | `resume` |
+| `waiting_limit` | `needs_human` | `recover` |
 | `waiting_limit` | `needs_human` | `repair_handover` |
 | `waiting_limit` | `needs_human` | `limit_reset` |
 | `waiting_limit` | `aborted` | `abort` |
 | `ready_for_human_review` | `working` | `fix` |
 | `ready_for_human_review` | `working` | `say` |
 | `ready_for_human_review` | `working` | `quick_fix` |
+| `ready_for_human_review` | `needs_human` | `recover` |
 | `ready_for_human_review` | `needs_human` | `repair_handover` |
 | `ready_for_human_review` | `needs_human` | `hand_over` |
 | `ready_for_human_review` | `needs_human` | `push` |
@@ -3277,6 +3281,7 @@ any other is refused with `illegal_transition`.
 | `ready_for_human_review` | `aborted` | `abort` |
 | `handed_over` | `working` | `say` |
 | `handed_over` | `working` | `quick_fix` |
+| `handed_over` | `needs_human` | `recover` |
 | `handed_over` | `needs_human` | `repair_handover` |
 | `handed_over` | `needs_human` | `ask_for_changes` |
 | `handed_over` | `ready_for_human_review` | `take_back` |

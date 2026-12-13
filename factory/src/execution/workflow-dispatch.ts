@@ -1,0 +1,262 @@
+// The engine a job runs on and the routing of the runner's work between the two engines (ADR 0006):
+// Execution's apply, resume, recover, idle and stop come here. jobEngine is production's selector
+// and answers classic for every job; ExecutionOptions.engine injects another (a canary, a test). A
+// run pinned to classic (job.workflow_superseded: a quick fix, a move, the classic recovery of an
+// interrupted delivery step or an undeclared command's classic handler, mirrored from the
+// checkpoint's superseded) is classic whatever the selector says; nothing unpins it.
+//
+// On the workflow engine (src/execution/workflow-dispatch-recovery.ts holds the checkpoint's
+// side): the runner's pickup recovers the workflow after each lock it takes (recover), before it
+// takes a request; the first turn initializes the checkpoint at the frozen workflow's root and
+// begins its first step's attempt before the classic turn is sent with its prompt and images; a
+// user's command is evaluated (src/workflow-evaluator.ts's evaluateCommand): a declared command's
+// decision is staged and applied, a declared miss holds and writes nothing, and an undeclared one,
+// once its classic guards pass, is the classic command, the run's pin to classic (command)
+// recorded just before its first change (pinOnFirstChange: a handler that refuses before any change
+// leaves the run on the workflow). Send refuses while the recovery data is invalid. The
+// limit_reset request is the workflow's own reset of a parked job (classic keeps its resume).
+//
+// The stop table (workflowStop) and the phase moves (phaseMove, stopAction) are what a workflow
+// decision publishes: a stop's job.error and the stop row whose actions (src/stops.ts) the user is
+// offered, or a hold that keeps the job's state without an error.
+import { FactoryError } from '../errors.js';
+import type { Job, JobAction, JobState } from '../jobs.js';
+import type { RunnerRequest, RunnerWork } from '../runner.js';
+import { canonicalStop, engineActions, type StopAction, type StopCode, STOPS } from '../stops.js';
+import { type CommandKind, COMMAND_KINDS, type StopReason } from '../workflow-evaluator.js';
+import type { EffectiveWorkflow } from '../workflow.js';
+import type { Superseded } from '../workflow-checkpoint-schema.js';
+import { isGroup } from '../workflow-schema.js';
+import { place } from '../workflow-graph.js';
+
+export type Engine = 'classic' | 'workflow';
+// Runs work with the job's run pinned to classic (kind) just before work's first change (Core's).
+export type PinOnFirstChange = <T>(job: Job, kind: Superseded, work: () => Promise<T>) => Promise<T>;
+export type EngineSelector = (job: Job) => Engine;
+
+// Production's selector: every job runs on the classic engine until a workspace is switched.
+export const jobEngine: EngineSelector = () => 'classic';
+
+// The engine of the job's run: classic once pinned (workflow_superseded), else the selector's.
+export const runEngine = (select: EngineSelector, job: Job): Engine => (job.workflow_superseded !== undefined ? 'classic' : select(job));
+
+// A classic stop's code and message, as the classic step would have written it.
+export interface ClassicPair {
+  code: string;
+  message: string;
+}
+
+// What a workflow stop publishes: a stop with its error and its row's actions, or a hold of the job's
+// state (waiting_limit for a manual reset, awaiting_review at the review stop) with its own actions.
+export type WorkflowStop =
+  | { kind: 'stop'; error: ClassicPair; row: StopCode; actions: readonly StopAction[] }
+  | { kind: 'hold'; state: 'waiting_limit' | 'awaiting_review'; actions: readonly HoldAction[] };
+
+// The actions of the holds: a manual reset's Resume now and Abort; the review stop's classic Clean
+// (mark_clean, which has no stop row: the review is off).
+export interface HoldAction {
+  id: 'resume' | 'abort' | 'clean';
+  label: string;
+}
+const RESUME_NOW: HoldAction = { id: 'resume', label: 'Resume now' };
+const ABORT: HoldAction = { id: 'abort', label: 'Abort…' };
+const CLEAN: HoldAction = { id: 'clean', label: 'Clean' };
+
+// The stop row of a code and its actions as the workflow engine offers them (canonicalStop: an
+// unknown code is other, Send and Abort; an unavailable check without Accept, engineActions).
+function stopOf(error: ClassicPair, row: StopCode = canonicalStop(error.code, error.message, new Date())): WorkflowStop {
+  return { kind: 'stop', error, row, actions: engineActions(row, STOPS[row].actions, 'workflow') };
+}
+
+// What a decision's stop publishes, by its reason (the Task's table): classic: the classic pair the
+// step that ended would have stopped with (TurnsPart's idle, the review round, the Simplify offer,
+// the check's and the delivery's settlement); failedMessage: the test or e2e step's bound message,
+// for the cap of tests_fix or e2e_fix.
+export function workflowStop(reason: StopReason, at: string, classic?: ClassicPair, failedMessage?: string): WorkflowStop {
+  switch (reason.code) {
+    case 'result_mismatch':
+      return stopOf({ code: 'workflow_result_mismatch', message: 'Workflow result does not match the current attempt.' }, 'other');
+    case 'result_needs_human':
+      return stopOf(classic ?? { code: 'workflow_result_needs_human', message: 'A workflow result needs your decision.' });
+    case 'unhandled_result':
+      return stopOf(classic ?? { code: 'workflow_unhandled_result', message: 'No workflow transition handles this result.' });
+    case 'manual_reset':
+      return { kind: 'hold', state: 'waiting_limit', actions: [RESUME_NOW, ABORT] };
+    case 'human_step':
+      return at === 'review_stop'
+        ? { kind: 'hold', state: 'awaiting_review', actions: [CLEAN] }
+        : stopOf({ code: 'workflow_human_step', message: 'The workflow is waiting for your decision.' }, 'other');
+    case 'edge_cap': {
+      const limit = `Workflow edge ${reason.edgeId} reached limit ${reason.cap}.`;
+      if (reason.edgeId === 'tests_fix' || reason.edgeId === 'e2e_fix') {
+        const code = reason.edgeId === 'tests_fix' ? 'tests_failed' : 'e2e_failed';
+        return stopOf({ code, message: failedMessage ?? limit }, code);
+      }
+      return reason.edgeId === 'review_fix' ? stopOf({ code: 'iteration_limit', message: limit }, 'iteration_limit') : stopOf({ code: 'workflow_edge_cap', message: limit }, 'other');
+    }
+    case 'iteration_cap':
+      return stopOf({ code: 'iteration_limit', message: `Workflow iteration limit ${reason.cap} reached.` }, 'iteration_limit');
+    case 'unresolved_edge_cap':
+      return stopOf({ code: 'workflow_unresolved_edge_cap', message: `Workflow edge ${reason.edgeId} has no resolved limit.` }, 'other');
+    case 'cost_cap':
+      return stopOf({ code: 'workflow_cost_cap', message: `Workflow cost limit reached for ${reason.usage}.` }, 'other');
+    case 'usage_incomplete':
+      return stopOf({ code: 'workflow_usage_incomplete', message: `Workflow usage is incomplete for ${reason.usage}.` }, 'other');
+  }
+}
+
+// The phase a step runs in, by its action's handler: the Implementer's turns are working, the
+// review round, its stop, Clean and Simplify awaiting_review, and MR preparation's steps
+// preparing_mr; undefined for a group or a handler none of those (it stays in the phase it is in).
+export type Phase = 'working' | 'awaiting_review' | 'preparing_mr';
+const PHASES: Readonly<Record<string, Phase>> = {
+  implement: 'working', fix: 'working',
+  claude_review: 'awaiting_review', codex_gate: 'awaiting_review', review_stop: 'awaiting_review', clean: 'awaiting_review', simplify: 'awaiting_review',
+  tests: 'preparing_mr', e2e: 'preparing_mr', mr_text: 'preparing_mr', last_review: 'preparing_mr', evidence: 'preparing_mr', commit: 'preparing_mr', handover: 'preparing_mr',
+};
+
+// The phase of a node: a step's by its action's handler; a group's by its first descendant step's.
+export function phaseOf(workflow: EffectiveWorkflow, nodeId: string): Phase | undefined {
+  const node = place(workflow.flow).find((placed) => placed.node.id === nodeId)?.node;
+  let step = node;
+  while (step !== undefined && isGroup(step)) {
+    step = step.children[0];
+  }
+  if (step === undefined || isGroup(step)) {
+    return undefined;
+  }
+  const actions = workflow.bindings.actions ?? {};
+  const handler = Object.hasOwn(actions, step.action) ? actions[step.action]!.handler : undefined;
+  return handler !== undefined && Object.hasOwn(PHASES, handler) ? PHASES[handler] : undefined;
+}
+
+// The state change a routing between phases publishes: the published iteration to awaiting_review
+// (publish), a review Fix to working (fix), MR preparation to preparing_mr (prepare_mr), a check's
+// Fix to working (tests). Same-phase routing, and a move none of those, publishes none.
+export function phaseMove(from: JobState, to: Phase | undefined): { to: JobState; action: JobAction } | undefined {
+  if (to === undefined || to === from) {
+    return undefined;
+  }
+  if (from === 'working' && to === 'awaiting_review') {
+    return { to, action: 'publish' };
+  }
+  if (from === 'awaiting_review' && to === 'working') {
+    return { to, action: 'fix' };
+  }
+  if ((from === 'awaiting_review' || from === 'needs_human') && to === 'preparing_mr') {
+    return { to, action: 'prepare_mr' };
+  }
+  if (from === 'preparing_mr' && to === 'working') {
+    return { to, action: 'tests' };
+  }
+  return undefined;
+}
+
+// The action a phase's stop publishes to needs_human with: publish from working, verdict from
+// awaiting_review, mr_turn_end from preparing_mr; undefined from any other state.
+export function stopAction(from: JobState): JobAction | undefined {
+  return ({ working: 'publish', awaiting_review: 'verdict', preparing_mr: 'mr_turn_end' } as Partial<Record<JobState, JobAction>>)[from];
+}
+
+// The command a runner request is, when it is one a workflow may route.
+export function commandOf(request: RunnerRequest): CommandKind | undefined {
+  return (COMMAND_KINDS as readonly string[]).includes(request.kind) ? request.kind as CommandKind : undefined;
+}
+
+// What the routing calls of the workflow's side (src/execution/workflow-dispatch-recovery.ts).
+export interface WorkflowSide {
+  // The pickup after each lock the runner takes: the recovery of a workflow job, else nothing.
+  recover(): Promise<void>;
+  // The first turn of a workflow job: the checkpoint initialized, its first attempt begun.
+  firstTurn(job: Job): Promise<void>;
+  // A user's command: decided by the workflow (its reply), held (none), or the classic command's.
+  command(job: Job, request: Exclude<RunnerRequest, { kind: 'turn' }>, kind: CommandKind): Promise<{ kind: 'decided'; result: unknown } | { kind: 'held' } | { kind: 'fallback' }>;
+  // Send while the recovery data is invalid: refused (workflow_recovery_invalid).
+  checkSend(job: Job): Promise<void>;
+  // The validation on Resume of a paused or parked job; the workflow's own reset request.
+  checkResume(job: Job): Promise<void>;
+  limitReset(job: Job, request: Extract<RunnerRequest, { kind: 'limit_reset' }>): Promise<unknown>;
+}
+
+// The runner's work by engine: the classic part's (ControlPart's apply, resume and stop; Execution's
+// idle) and the workflow's side for a job whose run is on the workflow engine.
+export class WorkflowDispatch implements RunnerWork {
+  readonly #classic: RunnerWork;
+  readonly #workflow: WorkflowSide;
+  readonly #select: EngineSelector;
+  readonly #job: () => Promise<Job | undefined>;
+  readonly #pinOnFirstChange: PinOnFirstChange;
+
+  // job: runner mode's job as job.json holds it now (undefined when it is gone); pinOnFirstChange:
+  // Core's, which records the run's pin to classic just before the first change work makes.
+  constructor(classic: RunnerWork, workflow: WorkflowSide, select: EngineSelector, job: () => Promise<Job | undefined>, pinOnFirstChange: PinOnFirstChange = (_job, _kind, work) => work()) {
+    this.#classic = classic;
+    this.#workflow = workflow;
+    this.#select = select;
+    this.#job = job;
+    this.#pinOnFirstChange = pinOnFirstChange;
+  }
+
+  get idle(): boolean {
+    return this.#classic.idle;
+  }
+
+  // The engine of the runner's job now; classic for a job that is gone.
+  async #engine(): Promise<{ engine: Engine; job: Job | undefined }> {
+    const job = await this.#job();
+    return { engine: job === undefined ? 'classic' : runEngine(this.#select, job), job };
+  }
+
+  async apply(request: RunnerRequest): Promise<unknown> {
+    const { engine, job } = await this.#engine();
+    if (request.kind === 'limit_reset') {
+      if (engine !== 'workflow' || job === undefined) {
+        throw new FactoryError('invalid_state', 'The workflow\'s limit reset needs a job on the workflow engine; a classic job is resumed.');
+      }
+      return this.#workflow.limitReset(job, request);
+    }
+    if (engine !== 'workflow' || job === undefined) {
+      return this.#classic.apply(request);
+    }
+    if (request.kind === 'turn') {
+      await this.#workflow.firstTurn(job);
+      return this.#classic.apply(request);
+    }
+    if (request.kind === 'resume') {
+      await this.#workflow.checkResume(job);
+      return this.#classic.apply(request);
+    }
+    if (request.kind === 'say') {
+      await this.#workflow.checkSend(job);
+    }
+    const kind = commandOf(request);
+    if (kind === undefined) {
+      return this.#classic.apply(request);
+    }
+    const routed = await this.#workflow.command(job, request, kind);
+    if (routed.kind === 'decided') {
+      return routed.result;
+    }
+    if (routed.kind === 'held') {
+      return { state: job.state, held: true };
+    }
+    // The classic handler of an undeclared command: the run pinned (command) at its first change.
+    return this.#pinOnFirstChange(job, 'command', () => this.#classic.apply(request));
+  }
+
+  // The classic pickup (the runner recovered the workflow when it took the lock).
+  resume(): Promise<void> {
+    return this.#classic.resume();
+  }
+
+  async recover(): Promise<void> {
+    const { engine } = await this.#engine();
+    if (engine === 'workflow') {
+      await this.#workflow.recover();
+    }
+  }
+
+  stop(): Promise<void> {
+    return this.#classic.stop();
+  }
+}

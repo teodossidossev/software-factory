@@ -4,7 +4,9 @@
 // for notifications and for JOB_TRANSITIONS in src/jobs.ts), and the runner seams. No job
 // logic: the parts hold it. Core implements the narrow ports of ./ports.ts; each part takes
 // only the ports it uses, and src/execution.ts wires the parts to each other.
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { SNAPSHOT_FILE } from '../workflow-snapshot.js';
 import { withoutImageData } from '../attachments.js';
 import type { Config } from '../config.js';
 import { type DecisionNote, DecisionRecorder } from '../decision-records.js';
@@ -20,6 +22,10 @@ import { TICKET_DESCRIPTION, TICKET_PATTERN } from '../task-file.js';
 import type { Retired, StateListener } from './dto.js';
 import type { JobStorePort, LivePort, LockPort, NoticePort, RunnerPort, SettingsPort, StopPort } from './ports.js';
 import type { ExecutionOptions, Live, RunningReview } from './shared.js';
+import type { Superseded } from '../workflow-checkpoint-schema.js';
+import { type EngineSelector, jobEngine } from './workflow-dispatch.js';
+import { pinClassic } from './workflow-dispatch-recovery.js';
+import { WorkflowSteps } from './workflow-dispatch-steps.js';
 
 // The hand-over part's check of the sandbox's leftover config lock after a session (clearAfter).
 export type ClearAfter = (workspace: string, except: string | undefined, log: { job: Job; iteration: number }) => Promise<void>;
@@ -49,8 +55,14 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
   readonly maxRunning: (() => Promise<number>) | undefined;
   // Setup's ticket archive (ExecutionOptions.archiveTicket); undefined: none.
   readonly archiveTicket: ((workspace: string, ticket: string) => Promise<Retired | undefined>) | undefined;
+  // The engine each job runs on (ExecutionOptions.engine, else jobEngine: classic).
+  readonly engine: EngineSelector;
+  // The workflow's gates at the classic boundaries (execution/workflow-dispatch-steps.ts).
+  readonly steps: WorkflowSteps;
   // Runner mode: stop() was called; nothing new starts.
   #stopping = false;
+  // The pins to classic waiting for a job's first change (pinOnFirstChange), by "<workspace>/<ticket>".
+  readonly #pendingPins = new Map<string, { kind: Superseded; createdAt: string }>();
   // The hand-over part's clearAfter, set by src/execution.ts once it has built the part (the
   // Core↔handover pair); afterSession throws before.
   #clearAfter: ClearAfter | undefined;
@@ -72,6 +84,43 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
     this.lockProc = options.lockProc;
     this.maxRunning = options.maxRunning;
     this.archiveTicket = options.archiveTicket;
+    // A legacy job (claimed before workflows were frozen: no workflow.snapshot.json) runs classic,
+    // whatever the selector says.
+    const select = options.engine;
+    this.engine = select === undefined ? jobEngine : (job) => (select(job) === 'workflow' && existsSync(join(this.jobs.dir(job.workspace, job.ticket), SNAPSHOT_FILE)) ? 'workflow' : 'classic');
+    this.jobs.setBeforeChange((workspace, ticket) => this.#applyPendingPin(workspace, ticket));
+    this.steps = new WorkflowSteps({ store: this, locks: this, settings: this }, (job) => this.#pendingPins.get(`${job.workspace}/${job.ticket}`)?.createdAt === job.created_at);
+  }
+
+  // Runs work (a classic handler of a workflow job) with the run's pin to classic pending: recorded
+  // (pinClassic) just before the first change work makes to the job's files, so a handler that
+  // refuses before any change leaves the run on the workflow; dropped once work settles.
+  async pinOnFirstChange<T>(job: Job, kind: Superseded, work: () => Promise<T>): Promise<T> {
+    const key = `${job.workspace}/${job.ticket}`;
+    const pending = { kind, createdAt: job.created_at };
+    this.#pendingPins.set(key, pending);
+    try {
+      return await work();
+    } finally {
+      if (this.#pendingPins.get(key) === pending) {
+        this.#pendingPins.delete(key);
+      }
+    }
+  }
+
+  // The job's pending pin, recorded once before its first change (JobStore's beforeChange); only
+  // for the run it was set for.
+  async #applyPendingPin(workspace: string, ticket: string): Promise<void> {
+    const key = `${workspace}/${ticket}`;
+    const pending = this.#pendingPins.get(key);
+    if (pending === undefined) {
+      return;
+    }
+    this.#pendingPins.delete(key);
+    const job = await this.jobs.read(workspace, ticket);
+    if (job !== undefined && job.created_at === pending.createdAt) {
+      await pinClassic({ store: this, locks: this, settings: this }, job, pending.kind);
+    }
   }
 
   isStopping(): boolean {
@@ -125,8 +174,10 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
     // the limit); why the hand-over did not happen only while ready_for_human_review, and the
     // hand-over only while handed_over, unless one of its steps was cut off (recover() repairs it).
     const { error: _previous, paused, limit, handoff_skipped: skipped, handover, ...rest } = job;
+    // The workflow decision this state change publishes (a gate's), written with it.
+    const mark = this.steps.takeMark(job);
     const next: Job = {
-      ...rest, state: to, updated_at: now(), ...(error !== undefined ? { error } : {}),
+      ...rest, state: to, updated_at: now(), ...(error !== undefined ? { error } : {}), ...(mark !== undefined ? { workflow_decision: mark } : {}),
       ...(RESUMABLE_STATES.includes(to) && paused !== undefined ? { paused } : {}),
       ...(to === 'waiting_limit' && limit !== undefined ? { limit } : {}),
       ...(to === 'ready_for_human_review' && skipped !== undefined ? { handoff_skipped: skipped } : {}),

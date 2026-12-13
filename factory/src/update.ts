@@ -14,8 +14,8 @@
 // the marker (at start and on a poll), and the update itself (runUpdate), with its seams (the
 // server, npm, the service and the smoke) injected so that the tests use fakes.
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { appendFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { closeSync, constants, existsSync, openSync } from 'node:fs';
+import { appendFile, lstat, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import * as z from 'zod/v4';
 import { writeFileAtomic } from './atomic.js';
@@ -26,6 +26,8 @@ import { type Job, type JobState, JobStore, now, PAUSABLE_STATES, statesWith, TE
 import { liveOwner, ownerAlive, startTime } from './pid-lock.js';
 import { lockPath } from './runner.js';
 import { JOURNAL_HINT, SERVICE_NAME } from './service.js';
+import { LANDING_ID, landingPath, readLanding, writeLanding } from './execution/auto-land.js';
+import { claimUpdaterStart } from './execution/auto-land-start.js';
 
 export const UPDATE_MARKER_FILE = 'updating';
 export const SKIPPED_CHECKS_FILE = 'update-skipped-checks.json';
@@ -365,6 +367,9 @@ export interface UpdateOptions {
   drainTimeoutMs?: number;
   serveStartMs?: number;
   pollMs?: number;
+  // Told each step's exit code as it ends (null: it did not run to an end): the build's steps by
+  // their command, restart and smoke (the automatic landing's updater records them). onRestartAsked: before it asks for a restart by hand.
+  onStep?: (name: string, code: number | null) => void | Promise<void>; onRestartAsked?: () => Promise<void>;
 }
 
 // The job states the drain pauses, and those it waits through.
@@ -639,6 +644,7 @@ class Updater {
       return this.#afterRestart();
     }
     await removeMarker(this.#o.stateDir);
+    await this.#o.onRestartAsked?.(); // as in #restart: the boundary persisted before the ask
     this.#print('The install is updated. Start sf serve (the service is not installed: sf service install, or sf serve by hand).');
     return 0;
   }
@@ -793,6 +799,7 @@ class Updater {
     const result = await work().catch((error: unknown): CommandResult => ({ code: null, output: error instanceof Error ? error.message : String(error) }));
     await this.#log(result.output);
     await this.#log(`[${name}: exit ${result.code ?? 'none'}]`);
+    await this.#o.onStep?.(name, result.code);
     if (result.code !== 0) {
       this.#print(`${name} failed`);
       return false;
@@ -865,6 +872,7 @@ class Updater {
         return this.#afterRestart();
       }
     }
+    await this.#o.onRestartAsked?.(); // the boundary a restart by hand is told by, persisted before the ask (smokeAfterRestart)
     this.#print('The install is built. Restart sf serve now (it was started by hand): the new one finishes the update and resumes the jobs the update paused. Until then sf serve refuses changes.');
     return 0;
   }
@@ -873,7 +881,9 @@ class Updater {
   async #serviceStep(step: () => Promise<void>): Promise<void> {
     try {
       await step();
+      await this.#o.onStep?.('restart', 0);
     } catch (error) {
+      await this.#o.onStep?.('restart', null);
       throw new FactoryError(
         'serve_not_started',
         `serve_not_started: ${error instanceof Error ? error.message : String(error)}. The smoke was skipped and the marker stays (restart_pending): the first sf serve that starts resumes the paused jobs. See ${JOURNAL_HINT}.`,
@@ -899,8 +909,98 @@ class Updater {
       return 0;
     }
     const passed = await this.#o.runSmoke();
+    await this.#o.onStep?.('smoke', passed ? 0 : 1);
     this.#print(`smoke: ${passed ? 'PASS' : 'FAIL (nothing is rolled back)'}`);
     return passed ? 0 : 1;
+  }
+}
+
+// sf update --landing <id>: the automatic landing's updater (src/execution/auto-land.ts), started
+// detached by sf serve after the landed job was archived (the service's KillMode=process keeps it
+// through the restart). Its record goes from archiving (or planner_wait) to updating with this
+// process's pid and start before any gate; then runUpdate as sf update runs it (the cross-workspace
+// drain, pull, npm ci when the lockfile changed, build, typecheck, restart, the installed smoke and
+// the rollback), each step's exit code and the outcome written into the record as they come:
+// updated (restarted, the installed smoke passed), up_to_date (nothing to pull), restart_pending (built,
+// the restart left to the user: the landing stays updating, the queue held, until a restarted sf serve's
+// smoke passed, smokeAfterRestart), smoke_failed, or the refusal's code (update_failed, drain_timeout,
+// ...). sf serve holds the run queue on a failed build or rollback, a failed smoke, a restart not come
+// back, and an updater that ended without an outcome (auto-land.ts HOLD_CODES). Returns runUpdate's exit
+// code; a refusal is recorded and thrown.
+export async function runLandingUpdate(options: UpdateOptions, landingId: string, updater: { pid: number; start: string } = { pid: process.pid, start: startTime(process.pid) ?? '' }): Promise<number> {
+  const { stateDir } = options;
+  const record = LANDING_ID.test(landingId) ? await readLanding(stateDir, landingId) : undefined;
+  if (record === undefined) {
+    throw new FactoryError('landing_not_found', 'There is no landing record of that id.');
+  }
+  if ((record.status !== 'archiving' && record.status !== 'planner_wait') || record.archive_dir === null) {
+    throw new FactoryError('landing_not_updatable', `The landing is ${record.status}; only an archived landing is updated.`);
+  }
+  await claimUpdaterStart(landingPath(stateDir, landingId), updater); // exclusive of the pass's "did not start" (auto-land-start.ts)
+  await writeLanding(stateDir, landingId, { ...record, status: 'updating', updater, update_started_at: record.update_started_at ?? now() });
+  let steps = 0;
+  let smoke: number | null | undefined;
+  const onStep = async (name: string, code: number | null): Promise<void> => {
+    steps += 1;
+    smoke = name === 'smoke' ? code : smoke;
+    await recordUpdate(stateDir, landingId, { step: { name, code } });
+    await options.onStep?.(name, code);
+  };
+  let code: number;
+  try {
+    code = await runUpdate({ ...options, mode: 'update', onStep, onRestartAsked: () => recordUpdate(stateDir, landingId, { restartAskedAt: now() }) });
+  } catch (error) {
+    const reason = (error instanceof Error ? error.message : String(error)).split('\n')[0]!.slice(0, 500);
+    await recordUpdate(stateDir, landingId, { result: { code: error instanceof FactoryError ? error.code : 'update_failed', reason } });
+    throw error;
+  }
+  // Updated only once the restarted sf serve answered and the installed smoke passed; a build left for a restart by hand (sf serve
+  // started by hand, or no service) is restart_pending: neither the restart nor the smoke happened, so the run queue is held.
+  const result = smoke !== undefined && smoke !== 0 ? { code: 'smoke_failed', reason: 'The smoke of the updated install failed (nothing was rolled back).' }
+    : code !== 0 ? { code: 'update_failed', reason: `sf update ended with exit code ${code}.` }
+      : steps === 0 ? { code: 'up_to_date', reason: 'The install was up to date.' }
+        : smoke === 0 ? { code: 'updated', reason: 'The install is updated, sf serve restarted and its smoke passed.' }
+          : { code: 'restart_pending', reason: 'The install is built but sf serve was not restarted by the update (started by hand, or no service): restart it; the installed smoke has not run.' };
+  await recordUpdate(stateDir, landingId, { result });
+  return code;
+}
+
+// A landing update left at restart_pending: once an sf serve started (startedAt, ms) after the updater asked for the restart (restart_asked_at,
+// written before the ask; none: the record's last write), the installed smoke runs and its step and outcome (updated, smoke_failed) are
+// recorded; 'waiting' while the build's sf serve still runs. A smoke cut off by a restart leaves restart_pending: the next sf serve runs it.
+export async function smokeAfterRestart(stateDir: string, id: string, startedAt: number, runSmoke: () => Promise<boolean>): Promise<'waiting' | 'updated' | 'smoke_failed'> {
+  const asked = (await readLanding(stateDir, id).catch(() => undefined))?.restart_asked_at;
+  if (startedAt <= (asked !== undefined ? Date.parse(asked) : await lstat(landingPath(stateDir, id)).then((found) => found.mtimeMs, () => Number.POSITIVE_INFINITY))) {
+    return 'waiting';
+  }
+  const passed = await runSmoke();
+  await recordUpdate(stateDir, id, {
+    step: { name: 'smoke', code: passed ? 0 : 1 },
+    result: passed ? { code: 'updated', reason: 'sf serve was restarted by hand and the installed smoke passed.' } : { code: 'smoke_failed', reason: 'The installed smoke failed after sf serve was restarted by hand.' },
+  });
+  return passed ? 'updated' : 'smoke_failed';
+}
+
+// A step's exit code or the outcome written into an updating landing record (atomically, a new record).
+async function recordUpdate(stateDir: string, id: string, change: { step?: { name: string; code: number | null }; result?: { code: string; reason: string }; restartAskedAt?: string }): Promise<void> {
+  const record = await readLanding(stateDir, id);
+  if (record?.status === 'updating') {
+    const steps = change.step !== undefined ? { steps: { ...record.steps, [change.step.name]: change.step.code } } : {};
+    const asked = change.restartAskedAt !== undefined ? { restart_asked_at: change.restartAskedAt } : {};
+    await writeLanding(stateDir, id, { ...record, ...steps, ...asked, ...(change.result !== undefined ? { result: change.result } : {}) });
+  }
+}
+
+// sf serve's start of the updater: sf update --landing <id> (cli: the sf entry point), detached in a
+// process group of its own, its output appended to update-landing.log in the state directory (never through a link).
+export function spawnLandingUpdater(stateDir: string, id: string, cli: string): void {
+  const out = openSync(join(stateDir, 'update-landing.log'), constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
+  try {
+    const child = spawn(process.execPath, [cli, 'update', '--landing', id], { detached: true, stdio: ['ignore', out, out] });
+    child.on('error', (error) => console.error(`the automatic landing's updater could not start: ${error.message}`));
+    child.unref();
+  } finally {
+    closeSync(out);
   }
 }
 

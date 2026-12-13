@@ -17,7 +17,7 @@ import { checkBranchFree, isAncestor, savedRef, settleAfterPush, subjectOf } fro
 import { claudeReviews, type FileChange, type Handover, type Job, type JobMr, type JobState, now } from '../jobs.js';
 import { checkContinuesOpen, pushedBranch, targetBranch } from '../continues.js';
 import { abortRebase, branchesOnOrigin, commitMessage, continueRebase, gitFailure, MAX_UNREVIEWED_PATHS, mergeRequestLink, messageText, mrMessage, mrProblems, mrTextProblem, originUrl, parseOrigin, PROTECTED_BRANCHES, pushBranch, rebaseOnto, refuseGuardedLfs, rebaseInProgress, resolveTarget, rewriteMessage, sameMessage, unmergedPaths, unreviewedAgainMessage, unreviewedNote, validBranchName, worktreesOn } from '../mr.js';
-import { MergeChecks } from '../merge-check.js';
+import { type MergeCheckObservation, MergeChecks } from '../merge-check.js';
 import { mrNotes } from '../mr-notes.js';
 import { buildPatch, notificationLine, type Patch } from '../patch.js';
 import { conflictPrompt } from '../prompts.js';
@@ -44,7 +44,9 @@ import { exists, type FixOptions, type Live } from './shared.js';
 import { TestStep } from './test-step.js';
 import { E2eStep } from './e2e-step.js';
 import { continueCommandChecks } from './workflow-command-adapters.js';
-import { commitEffect, type DeliveryAttempt, openAttempt, type PushDelivery, pushOutcome, settleDelivery } from './delivery-effects.js';
+import { commitEffect, type DeliveryAttempt, openAttempt, type PushDelivery, pushOutcome, recoveryCommitEffect, settleDelivery } from './delivery-effects.js';
+import { checkLandingFence, landingStore } from './auto-land.js';
+import { checkLandingHead, checkRecoveryPush } from './auto-land-hooks.js';
 import { editedText, HUMAN_STOP, MrTextStep, type MrTurn } from './mr-text-step.js';
 import { pinClassic } from './workflow-dispatch-recovery.js';
 import { checkPushOids, readyStep } from './workflow-dispatch-adapters.js';
@@ -235,7 +237,10 @@ export class MrPart {
         await this.#mrText.settle(job, HUMAN_STOP);
         return;
       }
-      const prepared = await commitEffect(this.#store.jobs, this.#locks, job, cwd, { baseCommit: job.base_commit!, targetCommit, mrText: mrText.text, onlyOwn: job.builds_on !== null, reviewedTree }, gated?.attempt);
+      // The first push's commit and rebase; a recovered pushed branch's one Clean commit on top of its merge.
+      const prepared = job.landing_recovery !== undefined
+        ? await recoveryCommitEffect(this.#store.jobs, this.#locks, job, cwd, { parent: job.landing_recovery.fix_parent_sha ?? '', mrText: mrText.text, reviewedTree }, gated?.attempt)
+        : await commitEffect(this.#store.jobs, this.#locks, job, cwd, { baseCommit: job.base_commit!, targetCommit, mrText: mrText.text, onlyOwn: job.builds_on !== null, reviewedTree }, gated?.attempt);
       if (prepared.kind !== 'ready') {
         // A commit that did not succeed goes the classic way (the gate pins the run).
         await this.#settings.steps?.gate(job, 'commit', { status: prepared.kind === 'failed' ? 'fail' : 'needs_human' });
@@ -638,6 +643,10 @@ export class MrPart {
   // is being changed); otherwise targetBranch on origin. onPart: the target is that ticket's
   // prepared commit.
   async #target(job: Job, checkout: string): Promise<{ ref: string; commit: string; onPart: boolean }> {
+    // A recovered pushed branch is prepared against the base it merged, never a newer one: its Clean commit goes on that merge, not rebased.
+    if (job.landing_recovery !== undefined) {
+      return { ref: targetBranch(job), commit: job.landing_recovery.base_sha, onPart: false };
+    }
     const buildsOn = job.builds_on;
     if (buildsOn !== null) {
       const point = await buildsOnPoint(this.#store.jobs, job.workspace, checkout, buildsOn);
@@ -731,6 +740,7 @@ export class MrPart {
     return lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       // Refused at once in a state approve does not take; checked again once the runner has ended.
       this.#checkApprovable(await this.#store.job(workspaceName, ticket), 'approve');
+      await checkLandingFence(this.#settings.config.stateDir, workspaceName, ticket);
       await this.settled(workspaceName, ticket);
       const job = await this.#store.job(workspaceName, ticket);
       this.#checkOrigin(job, delivery);
@@ -788,7 +798,7 @@ export class MrPart {
   // of it is pushed before that ticket is merged, nor before the job is moved onto the base (builds_on_not_moved);
   // a continuing job, only while its merge request is open (continues_no_open_mr). The send is one
   // push attempt: supplied (pushEffect), else opened just before it. Only under the lock.
-  async #approve(job: Job, workspace: Workspace, asIs: boolean, open?: { forge: Forge; content: MrContent }, supplied?: DeliveryAttempt): Promise<MrOutcome> {
+  async #approve(job: Job, workspace: Workspace, asIs: boolean, open?: { forge: Forge; content: MrContent }, supplied?: DeliveryAttempt, landingId?: string): Promise<MrOutcome> {
     const { workspace: workspaceName, ticket } = job;
     const checkout = workspace.workCheckout;
     await this.#checkBuildsOnMerged(job, checkout);
@@ -811,6 +821,8 @@ export class MrPart {
     // The guard on every push the factory makes, --as-is included.
     await this.#checkGuard(job, workspace, plan.commit);
     await checkContinuesOpen(job, async () => open?.forge ?? this.#forge(job, workspace));
+    // A recovered pushed branch: its one Clean commit, the same open merge request and origin's branch checked before the plain push.
+    await checkRecoveryPush({ forge: async () => open?.forge ?? this.#forge(job, workspace), gitLocked: (work) => this.#locks.gitLocked(workspaceName, work) }, job, checkout, plan.commit);
     // The commit the guard checked is what is pushed, so a branch that moved on since is not
     // published unchecked; a handed-over job's saved commit is pushed through its saved ref. Every
     // refusal above records nothing: the push attempt (one opened just before the send, unless the
@@ -879,9 +891,10 @@ export class MrPart {
     const mr = opened === undefined ? job.mr : { host: opened.host, number: opened.number, url: opened.url, state: opened.state };
     const lines = [title, ...(opened !== undefined ? [`Merge request #${opened.number}: ${opened.url}`] : link !== undefined ? [link] : [])];
     // from: ready_for_human_review, handed_over, needs_human (#approvable)
-    const pushed = await this.#store.transition({ ...after, prepared_commit: plan.commit, mr }, 'pushed', 'push', undefined, lines);
+    const { landing_recovery: _recovered, ...settled } = after; // a recovery's record goes with its push
+    const pushed = await this.#store.transition({ ...settled, prepared_commit: plan.commit, mr }, 'pushed', 'push', undefined, lines, landingId === undefined ? undefined : { by: 'rule', note: 'auto_land: push' }); // the landing's push: by rule
     if (opened !== undefined) {
-      await this.#mrEvent(pushed, opened.reused ? 'reused' : 'created');
+      await this.#mrEvent(pushed, opened.reused ? 'reused' : 'created', landingId);
     }
     await endSession(this.#sessions.live, `${workspaceName}/${ticket}`);
     console.log(`${job.workspace}/${job.ticket}: pushed ${pushedBranch(job)}\n  ${title}${link !== undefined ? `\n  ${link}` : ''}`);
@@ -930,8 +943,8 @@ export class MrPart {
     return { host: forge.kind, number: opened.number, url: opened.url, state: opened.state, reused: opened.reused };
   }
 
-  #mrEvent(job: Job, action: MrAction): Promise<void> {
-    return writeMrEvent(this.#store, job, action);
+  #mrEvent(job: Job, action: MrAction, landingId?: string): Promise<void> { // landingId: the automatic landing's, marked on the event (landingStore)
+    return writeMrEvent(landingId === undefined ? this.#store : landingStore(this.#store, landingId), job, action);
   }
 
   // sf mr create: opens the merge request of a pushed job on the Git host, or reuses the
@@ -939,8 +952,10 @@ export class MrPart {
   // the merge request, in one action. The host and its token are checked before anything is pushed.
   // With delivery (pushEffect), the combined push is its attempt (the host-only create pushes nothing
   // and records nothing), and a job that is no longer the one it began on is refused.
-  createMergeRequest(workspaceName: string, ticket: string, delivery?: PushDelivery): Promise<MrOutcome> {
+  createMergeRequest(workspaceName: string, ticket: string, delivery?: PushDelivery, landingId?: string): Promise<MrOutcome> {
     return lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
+      // On a ticket the automatic landing owns, its own only (landingId; landing_in_progress otherwise).
+      await checkLandingFence(this.#settings.config.stateDir, workspaceName, ticket, landingId);
       // A job that approve would push: its runner has ended first.
       if (this.#approvable(await this.#store.job(workspaceName, ticket))) {
         await this.settled(workspaceName, ticket);
@@ -964,13 +979,13 @@ export class MrPart {
       const forge = await this.#forge(job, workspace);
       const content = await this.mrContent(job);
       if (combined) {
-        return this.#approve(job, workspace, false, { forge, content }, delivery?.attempt);
+        return this.#approve(job, workspace, false, { forge, content }, delivery?.attempt, landingId);
       }
       await this.#checkGuard(job, workspace, undefined);
       const opened = await this.#openMr(job, forge, content);
       const next: Job = { ...job, mr: { host: opened.host, number: opened.number, url: opened.url, state: opened.state } };
       await this.#store.jobs.write(next);
-      await this.#mrEvent(next, opened.reused ? 'reused' : 'created');
+      await this.#mrEvent(next, opened.reused ? 'reused' : 'created', landingId);
       this.#notice.announce(next, [content.title, `Merge request #${opened.number}: ${opened.url}`]);
       return { state: next.state, branch: next.branch, title: content.title, mr: opened };
     });
@@ -1126,6 +1141,7 @@ export class MrPart {
   saveMr(workspaceName: string, ticket: string, input: MrInput): Promise<MrSaved> {
     return lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       this.#checkMrEditable(await this.#store.job(workspaceName, ticket), 'Save');
+      await checkLandingFence(this.#settings.config.stateDir, workspaceName, ticket);
       await this.settled(workspaceName, ticket);
       const job = await this.#store.job(workspaceName, ticket);
       this.#checkMrEditable(job, 'Save');
@@ -1157,6 +1173,7 @@ export class MrPart {
   resetMr(workspaceName: string, ticket: string): Promise<MrSaved> {
     return lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       this.#checkMrEditable(await this.#store.job(workspaceName, ticket), 'Reset');
+      await checkLandingFence(this.#settings.config.stateDir, workspaceName, ticket);
       await this.settled(workspaceName, ticket);
       const job = await this.#store.job(workspaceName, ticket);
       this.#checkMrEditable(job, 'Reset');
@@ -1324,9 +1341,17 @@ export class MrPart {
   // host's refusal (conflicts, failing required checks, a draft) comes back as mr_not_mergeable
   // with its reason, and nothing changes. After the merge, the pushed branch is deleted on the
   // host; a deletion that fails keeps the branch, with the reason, and leaves the merge as it is.
-  // The landing and the host's merge time: src/execution/mr-landing.ts.
-  mergeMergeRequest(workspaceName: string, ticket: string): Promise<{ state: JobState; branch: string; mr: JobMr; remote_branch: RemoteBranch }> {
-    return this.#mergeChecks.merge(workspaceName, ticket, (job) => this.#forge(job), (job, forge, head) => landMergeRequest({ store: this.#store, notice: this.#notice }, job, forge, head));
+  // The landing and the host's merge time: src/execution/mr-landing.ts. The automatic landing's merge (landing: its id, the attempted
+  // commit and the check's observer), on a ticket it owns (its own only), merges the attempted commit only (checkLandingHead).
+  mergeMergeRequest(workspaceName: string, ticket: string, landing?: { id: string; sha: string; onOutcome?: (observed: MergeCheckObservation) => void }): Promise<{ state: JobState; branch: string; mr: JobMr; remote_branch: RemoteBranch }> {
+    return this.#mergeChecks.merge(workspaceName, ticket, async (job) => {
+      await checkLandingFence(this.#settings.config.stateDir, workspaceName, ticket, landing?.id);
+      checkLandingHead(landing, job.prepared_commit, `The prepared commit of ${workspaceName}/${ticket}`);
+      return this.#forge(job);
+    }, (job, forge, head) => {
+      checkLandingHead(landing, head ?? landing?.sha ?? null, `The head the merge check tested (${head})`); // none without a check
+      return landMergeRequest({ store: landing === undefined ? this.#store : landingStore(this.#store, landing.id), notice: this.#notice }, job, forge, landing?.sha ?? head);
+    }, landing?.onOutcome !== undefined ? { onOutcome: landing.onOutcome } : {});
   }
 
   // sf mr status, and whether the merge request actions are on (src/execution/mr-host.ts).

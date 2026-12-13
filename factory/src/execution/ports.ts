@@ -87,8 +87,9 @@ export interface SettingsPort {
   readonly resolve: (name: string) => Promise<Workspace>;
   // undefined: config.maxJobs.
   readonly maxRunning: (() => Promise<number>) | undefined;
-  // ExecutionOptions.archiveTicket; undefined: none (the runner, a test without Setup).
-  readonly archiveTicket: ((workspace: string, ticket: string) => Promise<Retired | undefined>) | undefined;
+  // ExecutionOptions.archiveTicket; undefined: none (the runner, a test without Setup). landingId: the
+  // automatic landing's own Archive of a ticket it owns.
+  readonly archiveTicket: ((workspace: string, ticket: string, landingId?: string) => Promise<Retired | undefined>) | undefined;
   // The engine a job runs on: ExecutionOptions.engine, else jobEngine (the claim's frozen engine). Absent in a port
   // made by hand (a test's): classic.
   readonly engine?: EngineSelector;

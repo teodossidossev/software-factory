@@ -393,9 +393,9 @@ interface JobData {
   events: EventSums | null;
 }
 
-const emptySums = (): EventSums => ({ tokens: new Map(), runs: [], ready: null, stops: [], chosen: [] });
+const emptySums = (): EventSums => ({ tokens: new Map(), runs: [], ready: null, pushed: null, stops: [], chosen: [] });
 const copySums = (sums: EventSums): EventSums => ({
-  tokens: new Map([...sums.tokens].map(([key, value]) => [key, { ...value }])), runs: [...sums.runs], ready: sums.ready, stops: [...sums.stops], chosen: [...sums.chosen],
+  tokens: new Map([...sums.tokens].map(([key, value]) => [key, { ...value }])), runs: [...sums.runs], ready: sums.ready, pushed: sums.pushed ?? null, stops: [...sums.stops], chosen: [...sums.chosen],
 });
 const tokenKey = (role: string, day: string): string => `${role}\n${day}`;
 
@@ -490,6 +490,9 @@ function addLine(sums: EventSums, line: string): void {
   if (record.type === undefined && isObject(record.state) && typeof record.state.to === 'string') {
     if (sums.ready === null && READY_STATES.includes(record.state.to)) {
       sums.ready = ts;
+    }
+    if ((sums.pushed ?? null) === null && record.state.to === 'pushed') {
+      sums.pushed = ts;
     }
     const error = record.state.error;
     if (isObject(error) && typeof error.code === 'string' && CHURN_CODES.includes(error.code)) {
@@ -1020,12 +1023,16 @@ export class Stats {
           wsRow.jobs_started += 1;
         }
       }
-      const finishedRow = isTerminal(job.state) ? rows.get(dayOf(job.updated_at) ?? '') : undefined;
+      // A job's terminal finish is its first push when it was pushed (the automatic landing's recovery takes a pushed job
+      // back to work and pushes it again: the first finish stays), else its terminal state's last change.
+      const firstPush = events?.pushed ?? null;
+      const finishedState = firstPush !== null ? 'pushed' : job.state;
+      const finishedRow = firstPush !== null || isTerminal(job.state) ? rows.get(dayOf(firstPush ?? job.updated_at) ?? '') : undefined;
       if (finishedRow !== undefined) {
         finishedRow.finished += 1;
         totals.jobs_finished.total += 1;
-        totals.jobs_finished[job.state as 'pushed' | 'aborted' | 'failed'] += 1;
-        if (job.state === 'pushed') {
+        totals.jobs_finished[finishedState as 'pushed' | 'aborted' | 'failed'] += 1;
+        if (finishedState === 'pushed') {
           pushedIterations.push(job.iteration);
         }
       }

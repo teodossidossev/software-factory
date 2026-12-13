@@ -44,6 +44,7 @@ import { pinClassic, type WorkflowPorts } from './workflow-dispatch-recovery.js'
 import { holdDecisionLock, refusePendingDecision, requestHold } from './workflow-decisions.js';
 import type { HeldLock } from '../pid-lock.js';
 import { recordSay } from '../user-actions.js';
+import { applyRecoveryFix, checkRecoveryFix, type LandingRecovery } from './auto-land-recovery.js';
 
 type Success = Extract<IdleOutcome, { ok: true }>;
 
@@ -63,6 +64,7 @@ export interface TurnsControl {
   park(job: Job, step: PauseStep, limit: UsageLimit, prepared?: { at: string; result?: string }): Promise<void>;
   request(workspaceName: string, ticket: string, request: Exclude<RunnerRequest, { kind: 'turn' }>): Promise<unknown>;
   taskChange(workspace: Workspace, job: Job): Promise<{ diff: string | undefined; sha256: string } | undefined>;
+  readonly recovery: Pick<LandingRecovery, 'idleIfMergeConflict'>; // the automatic landing's recovery (auto-land-recovery.ts): its merge conflict turn's end
 }
 
 export interface TurnsHandover {
@@ -206,6 +208,10 @@ export class TurnsPart {
           await this.#store.transition(job, 'needs_human', 'publish', { code: LOGIN_EXHAUSTED_CODE, message: LOGIN_EXHAUSTED_MESSAGE }, undefined, note);
           return;
         }
+      }
+      // The merge conflict turn of the automatic landing's recovery: the merge committed and the Fix sent, or aborted.
+      if (await this.#peers.control.recovery.idleIfMergeConflict(job, live, outcome)) {
+        return;
       }
       // A rebase of MR preparation left in progress (a stop, then a message) ends as a conflict turn.
       if (job.target_commit !== null && (await rebaseInProgress(live.cwd))) {
@@ -419,11 +425,13 @@ export class TurnsPart {
     let job = current;
     const { workspace: workspaceName, ticket } = job;
     const staged = await stagedFix(this.#store.jobs, job);
-    const { counts = {}, ledger, fromStop = false, title } = options;
+    const { counts = {}, ledger, fromStop = false, title, fromLanding = false } = options;
     const fromTests = staged === undefined ? options.fromTests === true : staged.action === 'tests';
     const byUser = staged === undefined ? options.byUser === true : staged.by === 'you';
-    const overLimit = options.overLimit === true || fromTests || byUser || staged !== undefined;
-    if (staged !== undefined) {
+    const overLimit = options.overLimit === true || fromTests || byUser || fromLanding || staged !== undefined;
+    if (fromLanding) {
+      checkRecoveryFix(job);
+    } else if (staged !== undefined) {
       // A saved Fix goes on from any state that can hold one (STAGED_FIX_STATES).
       checkNotInCheckout(job);
       checkStagedState(job);
@@ -490,11 +498,12 @@ export class TurnsPart {
     const marked = { ...job, ...applied.counts, last_applied_fix: { n: fix, visibility: appended.visibility }, prepared_commit: null };
     // A Tests or E2E Fix counts in no fixes; a saved Fix's transition is the one its state allows.
     const counted = applied.action === 'tests' ? marked : { ...marked, fixes: job.fixes + 1 };
-    job = (staged === undefined ? applied.action === 'tests' : job.state === 'preparing_mr')
-      // from: preparing_mr (fromTests, or a saved Fix)
-      ? await this.#store.transition(counted, 'working', 'tests', undefined, undefined, decided)
-      // from: awaiting_review, ready_for_human_review (checkFix, or a saved Fix), needs_human (fromStop, or a saved Fix)
-      : await this.#store.transition(counted, 'working', 'fix', undefined, undefined, decided);
+    job = fromLanding ? await applyRecoveryFix(this.#store, counted, decided) // the automatic landing's recovery Fix: from pushed, or working on
+      : (staged === undefined ? applied.action === 'tests' : job.state === 'preparing_mr')
+        // from: preparing_mr (fromTests, or a saved Fix)
+        ? await this.#store.transition(counted, 'working', 'tests', undefined, undefined, decided)
+        // from: awaiting_review, ready_for_human_review (checkFix, or a saved Fix), needs_human (fromStop, or a saved Fix)
+        : await this.#store.transition(counted, 'working', 'fix', undefined, undefined, decided);
     const command = implementCommand(ticket, (await jobSkills(this.#settings.config.stateDir, this.#store.jobs.eventsPath(workspaceName, ticket))).roles.implementer, fix);
     // A Fix the Task file shows cut or not at all goes whole in the prompt, right after the command.
     const fixBlock = appended.visibility === 'full' ? '' : fixSectionBlock(fix, appended.fullFix);

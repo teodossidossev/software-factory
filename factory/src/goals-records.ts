@@ -334,7 +334,7 @@ function addLine(facts: EventFacts, line: string): void {
     facts.accept_events.push({ kind: 'gate_override', iteration, ts, findings });
   } else if ((record.type === 'tests' || record.type === 'e2e') && record.outcome === 'accepted_failing') {
     facts.accept_events.push({ kind: record.type, iteration, ts, findings: 0 });
-  } else if (record.type === 'simplify_chosen' && record.choice === 'skip') {
+  } else if (record.type === 'simplify_chosen' && record.choice === 'skip' && record.by !== 'rule') { // the automatic landing's Skip is no Accept
     facts.accept_events.push({ kind: 'simplify_skip', iteration, ts, findings: 0 });
   }
 }
@@ -480,7 +480,8 @@ export class GoalsRecords {
         attempts.push(...mergeAttempts(step, number, classic, of(stem), failedOf(stem), (result) => (gate ? { codex: result.metrics.tokens } : sidecarClaude(step, result)), sidecars.unlisted));
       }
       const simplify = classics.simplify;
-      const skipped = isObject(simplify) ? timeOf(simplify.skipped_at) : null;
+      // A Skip the automatic landing's rule wrote (skipped_by rule) is no Accept of the user's.
+      const skipped = isObject(simplify) && simplify.skipped_by !== 'rule' ? timeOf(simplify.skipped_at) : null;
       if (skipped !== null) {
         acceptFiles.push({ kind: 'simplify_skip', iteration: number, ts: skipped, findings: 0 });
       }

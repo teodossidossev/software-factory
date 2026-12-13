@@ -143,7 +143,8 @@ export interface ExecutionOptions {
   // sf serve: Setup's ticket archive (src/setup.ts archiveTicket), bound late as Setup is built after
   // the Execution: moves the ticket's active Task file to the archive and retires its finished job in
   // one lock acquisition; the retired job, if any. Without it the Archive retires the job alone.
-  archiveTicket?: (workspace: string, ticket: string) => Promise<Retired | undefined>;
+  // landingId: the automatic landing's own Archive of a ticket it owns (src/execution/auto-land.ts).
+  archiveTicket?: (workspace: string, ticket: string, landingId?: string) => Promise<Retired | undefined>;
   // The engine each job runs on (src/execution/workflow-dispatch.ts); without it jobEngine, which
   // answers classic. sf serve and the job's runner must be given the same selector.
   engine?: EngineSelector;
@@ -164,4 +165,8 @@ export interface FixOptions {
   // written even at SF_MAX_ITERATIONS, and fixes is not counted (TEST_FIX_ROUNDS bounds the Tests
   // Fix, E2E_FIX_ROUNDS the E2E Fix).
   fromTests?: boolean;
+  // The automatic landing's recovery Fix (src/execution/auto-land-recovery.ts): from pushed, the
+  // transition's action is recover_landing; from working (after its merge conflict turn) no state
+  // changes; no checkFix, written even at SF_MAX_ITERATIONS, counted in fixes.
+  fromLanding?: boolean;
 }

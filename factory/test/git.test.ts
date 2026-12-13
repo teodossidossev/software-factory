@@ -22,9 +22,13 @@ const COMPUTED: readonly string[] = [
   'service.ts: file',
   'notify.ts: executable',
   'runner.ts: process.execPath',
+  // The automatic landing's updater (SF-405, spawnLandingUpdater): this Node on the factory's own CLI, sf update --landing <id>, never git.
+  'update.ts: process.execPath',
   // The tunnel script (scripts/sf-tunnel.sh or SF_TUNNEL_SCRIPT), sf serve's child.
   'tunnel.ts: script',
-  'cli-main.ts: sf',
+  // sf update's smoke of the new code (this install's bin/sf), and the automatic landing's installed smoke after a restart by hand.
+  'update-command.ts: sf',
+  'auto-land-serve.ts: serve.sf',
   // The gate's Codex unwrapped (SF_CODEX or codex on PATH; the wrapped one goes through spawnSeccomped).
   'gate.ts: options.codexPath',
   'gate.ts: codexPath',

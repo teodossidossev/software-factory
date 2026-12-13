@@ -17,7 +17,7 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { closeSync, openSync, readFileSync } from 'node:fs';
-import { lstat, readFile, realpath, rm } from 'node:fs/promises';
+import { lstat, lutimes, readdir, readFile, realpath, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { writeFileAtomic } from './atomic.js';
@@ -78,6 +78,79 @@ const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
 
 export function sessionFile(stateDir: string, workspace: string, ticket: string): string {
   return join(stateDir, 'planner', workspace, `${ticket}.json`);
+}
+
+// The last activity of a removed session record, kept in a marker of its own ticket beside the
+// records (<ticket>.activity: the time as ISO UTC), so plannerActivity still sees it. Each ticket has
+// its own marker: removals of different tickets never write the same file, and nothing is shared or
+// locked. A marker older than MARKER_KEEP_MS (the automatic landing's two-hour cap, UPDATE_CAP_MS of
+// src/execution/auto-land.ts) no longer counts.
+export const activityFile = (stateDir: string, workspace: string, ticket: string): string => join(stateDir, 'planner', workspace, `${ticket}.activity`);
+const MARKER_KEEP_MS = 2 * 60 * 60_000;
+
+// Removes a session record: first its last activity (the record's own time) written to its ticket's
+// marker (atomically: a temporary file renamed over it; a newer time the marker holds stays), then the
+// record. So a read that overlaps the removal finds the time in the record or in the marker.
+// afterMarker: awaited between the two (tests).
+export async function removeRecord(file: string, afterMarker?: () => Promise<void>): Promise<void> {
+  const found = await lstat(file).catch(() => undefined);
+  if (found?.isFile() === true) {
+    const marker = file.replace(/\.json$/u, '.activity');
+    const held = await markerTime(marker);
+    if (held === undefined || held < found.mtimeMs) {
+      await writeFileAtomic(marker, Buffer.from(`${new Date(found.mtimeMs).toISOString()}\n`));
+    }
+  }
+  await afterMarker?.();
+  await rm(file, { force: true });
+}
+
+// The time a marker holds (ms); undefined when there is none, it is no regular file (never read
+// through a link) or it holds no time.
+async function markerTime(path: string): Promise<number | undefined> {
+  const found = await lstat(path).catch(() => undefined);
+  if (found?.isFile() !== true) {
+    return undefined;
+  }
+  const time = Date.parse((await readFile(path, 'utf8').catch(() => '')).trim());
+  return Number.isNaN(time) ? undefined : time;
+}
+
+// The newest planner activity (ms) of every workspace: first the times of the session records (a
+// record is written at the start and with its link, and its time refreshed each time the planner
+// waits for the user, recordLink), then the ticket markers removed records left (removeRecord), each
+// folder listed again for them, so a record removed after the first pass has its marker there; the
+// maximum. A marker older than MARKER_KEEP_MS is ignored. Undefined without any. Only regular files
+// are read, never through a link; a folder that cannot be listed counts as none. Never throws.
+export async function plannerActivity(stateDir: string, now: number = Date.now()): Promise<number | undefined> {
+  const root = join(stateDir, 'planner');
+  let newest: number | undefined;
+  const keep = (time: number | undefined): void => {
+    if (time !== undefined && (newest === undefined || time > newest)) {
+      newest = time;
+    }
+  };
+  const entries = async (dir: string): Promise<Array<{ name: string; isFile: boolean; isDirectory: boolean }>> => {
+    try {
+      return (await readdir(dir, { withFileTypes: true })).map((entry) => ({ name: entry.name, isFile: entry.isFile(), isDirectory: entry.isDirectory() }));
+    } catch { // a folder that cannot be listed: no records in it
+      return [];
+    }
+  };
+  const workspaces = (await entries(root)).filter((entry) => entry.isDirectory).map((entry) => join(root, entry.name));
+  for (const dir of workspaces) {
+    for (const record of (await entries(dir)).filter((entry) => entry.isFile && entry.name.endsWith('.json'))) {
+      const found = await lstat(join(dir, record.name)).catch(() => undefined);
+      keep(found?.isFile() === true ? found.mtimeMs : undefined);
+    }
+  }
+  for (const dir of workspaces) {
+    for (const marker of (await entries(dir)).filter((entry) => entry.isFile && entry.name.endsWith('.activity'))) {
+      const time = await markerTime(join(dir, marker.name));
+      keep(time !== undefined && now - time <= MARKER_KEEP_MS ? time : undefined);
+    }
+  }
+  return newest;
 }
 
 // The ticket's lock: the record's path with .lock for .json.
@@ -183,7 +256,7 @@ async function liveSession(workspace: string, ticket: string, stateDir: string, 
     return found;
   }
   if (locked) {
-    await rm(file, { force: true });
+    await removeRecord(file);
     return undefined;
   }
   const taken = await tryLock(lockFile(file));
@@ -191,7 +264,7 @@ async function liveSession(workspace: string, ticket: string, stateDir: string, 
     try {
       const again = await readRecord(file, workspace, ticket);
       if (again !== 'missing' && (again === undefined || !alive(again))) {
-        await rm(file, { force: true });
+        await removeRecord(file);
       }
     } finally {
       await taken.held.release();
@@ -505,7 +578,7 @@ async function launch(workspace: string, ticket: string, copy: string, file: str
   ]);
   clearTimeout(timer);
   if (ended) {
-    await rm(file, { force: true });
+    await rm(file, { force: true }); // never active: no activity to keep
     throw new FactoryError('planner_start_failed', `The planner of ${workspace} ${ticket} ended within 3 s of its start: open Claude Code in the planning copy of ${workspace} by hand to see why (claude on PATH, its login, its sandbox).`);
   }
   return session;
@@ -583,7 +656,7 @@ export async function stopPlanner(workspace: string, ticket: string, deps: Sessi
       return undefined;
     }
     await endSession(session);
-    await rm(file, { force: true });
+    await removeRecord(file);
     return session;
   } finally {
     await held.release();
@@ -630,8 +703,15 @@ export async function recordLink(workspace: string, deps: { env: NodeJS.ProcessE
     try {
       const again = await readRecord(file, workspace, ticket);
       const link = `https://claude.ai/code/${bridge}`;
-      if (again !== 'missing' && again !== undefined && again.id === id && again.link !== link) {
-        await writeRecord(file, { ...again, link });
+      if (again !== 'missing' && again !== undefined && again.id === id) {
+        if (again.link !== link) {
+          await writeRecord(file, { ...again, link });
+        } else {
+          // The same link: its record's time says the planner waited for the user just now
+          // (plannerActivity, the automatic landing's quiet planner minutes).
+          const at = new Date();
+          await lutimes(file, at, at); // never through a link
+        }
       }
     } finally {
       await taken.held.release();

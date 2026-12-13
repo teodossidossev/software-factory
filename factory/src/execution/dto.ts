@@ -128,5 +128,7 @@ export interface Retired {
 export interface ExclusiveScope {
   // Retires the ticket's current job, which must be terminal (job_active otherwise), as reset
   // does; job_not_found without a job. A failure also fails the exclusive section.
-  retireFinished(workspace: string, ticket: string): Promise<Retired>;
+  // landingId: the automatic landing's own retirement of a ticket it owns (src/execution/auto-land.ts);
+  // without it such a ticket is refused (landing_in_progress).
+  retireFinished(workspace: string, ticket: string, landingId?: string): Promise<Retired>;
 }

@@ -7,6 +7,8 @@ import { createReadStream } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { savedFixText } from './fix-history.js';
 import { GATE_SANDBOX_UNAVAILABLE } from './gate.js';
+import { AUTO_LAND_TITLES, type AutoLandAction } from './job-events.js';
+import { scrubText } from './execution/auto-land.js';
 import type { GateRecord, IterationMeta, JobStore, ReviewRecord, SimplifyRecord } from './jobs.js';
 import { FACTORY_PROBLEMS, type LedgerEntry } from './ledger.js';
 import { QUICK_FIX_END, QUICK_FIX_LEAD } from './prompts.js';
@@ -117,10 +119,14 @@ export interface StreamContext {
   gate(iteration: number): Promise<GateRecord | undefined>;
   simplify(iteration: number): Promise<SimplifyRecord | undefined>;
   ledger(): Promise<LedgerEntry[]>;
+  // Whether the key was shown already in this context (and marks it shown): the automatic landing's
+  // actions show once each. Absent: every line shows.
+  seen?(key: string): boolean;
 }
 
 export function streamContext(jobs: JobStore, workspace: string, ticket: string): StreamContext {
   const cache = new Map<string, Promise<unknown>>();
+  const shown = new Set<string>();
   const once = <T>(key: string, read: () => Promise<T>): Promise<T> => {
     let value = cache.get(key) as Promise<T> | undefined;
     if (value === undefined) {
@@ -143,6 +149,13 @@ export function streamContext(jobs: JobStore, workspace: string, ticket: string)
     gate: (iteration) => once(`gate ${iteration}`, () => jobs.readGate(workspace, ticket, iteration)),
     simplify: (iteration) => once(`simplify ${iteration}`, () => jobs.readSimplify(workspace, ticket, iteration)),
     ledger: () => once('ledger', () => jobs.readLedger(workspace, ticket)),
+    seen: (key) => {
+      if (shown.has(key)) {
+        return true;
+      }
+      shown.add(key);
+      return false;
+    },
   };
 }
 
@@ -660,6 +673,18 @@ async function drafts(raw: string, record: Record<string, unknown>, it: number, 
   if (record.type === 'skill_missing') {
     const skill = String(record.skill);
     return [{ t: 'note', who: 'factory', text: `The ${skill} skill is missing: /${skill} was read as plain text.` }];
+  }
+  // The automatic landing's action: its title and its detail (scrubbed again), once per landing and action.
+  if (record.type === 'auto_land') {
+    const action = typeof record.action === 'string' && Object.hasOwn(AUTO_LAND_TITLES, record.action) ? record.action as AutoLandAction : undefined;
+    if (action === undefined) {
+      return noteEntry(raw, 'factory');
+    }
+    if (ctx.seen?.(`auto_land ${String(record.landing_id)} ${action}`) === true) {
+      return [];
+    }
+    const detail = typeof record.detail === 'string' ? scrubText(record.detail).replace(/\s+/gu, ' ').trim() : '';
+    return [{ t: 'note', who: 'factory', text: `${AUTO_LAND_TITLES[action]}${detail !== '' ? `: ${detail}` : '.'}` }];
   }
   // The MR text: the user's save or reset; a new Clean that kept the user's text.
   if (record.type === 'mr_edited') {

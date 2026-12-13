@@ -37,3 +37,16 @@ worktree; iterations still commit nothing.
   the User edit it; the factory copies it into the worktree before every Implementer turn.
 - The checkout's Git operations of one workspace (fetch, worktree add and remove, branch delete,
   snapshot ref, push) are serialized; everything else runs concurrently.
+
+## Amendment 2026-12-13: after the first push
+
+The User's decision of 2026-12-13 11:50: when a pushed branch conflicts with main, the factory
+merges main into the branch with a merge commit, Claude resolves the conflict, then the Fix, one
+commit on top and a plain push, without rebase and without force push.
+
+So the one commit and the amend at the next Clean hold only until the branch's first push. Once
+pushed, the branch is never rebased, amended or force-pushed: the automatic landing's recovery
+(`factory/src/execution/auto-land-recovery.ts`, SF-405) merges the base into it with a merge
+commit (`git merge --no-ff origin/<base>`), its conflict turn resolves the files and the factory
+commits the merge, the Fix is reviewed against the merged base, and Clean adds exactly one commit
+on top of that merge, pushed as a fast-forward of the same merge request.

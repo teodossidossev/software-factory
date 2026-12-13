@@ -12,7 +12,7 @@ import { FactoryError } from './errors.js';
 
 export const STATE_VERSION_FILE = 'state-version';
 // The format this release reads and writes.
-export const STATE_VERSION = 15;
+export const STATE_VERSION = 16;
 
 // One step of the format: the state written at version from becomes the state of version from + 1.
 export interface Migration {
@@ -76,6 +76,12 @@ export const MIGRATIONS: readonly Migration[] = [
   // older factory's strict schema refuses. An entry without it was never revised, so nothing is
   // rewritten.
   { from: 14, run: async () => undefined },
+  // 15 → 16: job.json may hold landing_recovery (the automatic landing's recovery of a pushed job),
+  // simplify.json skipped_by, the event log simplify_chosen by and auto_land events, and the state
+  // folder auto-land/ (the landing records), which an older factory's strict schemas refuse or
+  // ignore. A job without landing_recovery is not recovering, a Skip without skipped_by or by is the
+  // user's, and no auto-land/ folder means no landing ever ran, so nothing is rewritten.
+  { from: 15, run: async () => undefined },
 ];
 
 export interface StateVersionOptions {

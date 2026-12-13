@@ -33,6 +33,8 @@
 // - execution/last-review-step.ts: the last review after a clean round (ReviewsPart's): its run and
 //   its end, and MR preparation's wait for it.
 // - execution/shared.ts: the helpers and runtime types more than one part uses.
+// - execution/auto-land.ts: sf serve's automatic landing of the factory's own ready jobs (autoLand);
+//   execution/auto-land-recovery.ts its recovery of a pushed job (ControlPart's recover_landing).
 // The Implementer session of each job works in the job's own worktree and publishes an iteration
 // (Report, Patch and the file list) when the session goes idle; then the Claude review of that
 // iteration runs (src/review.ts), and after a clean one the Codex gate (src/gate.ts); the
@@ -68,6 +70,8 @@ import { E2E_TITLE } from './execution/e2e-step.js';
 import { DENIED_TOOLS } from './rules.js';
 import { endSession } from './session.js';
 import { ControlPart } from './execution/control.js';
+import { markLanded } from './execution/archive.js';
+import { AutoLand, type AutoLandPorts } from './execution/auto-land.js';
 import { Core } from './execution/core.js';
 import type { CheckResult, ExclusiveScope, MrInput, MrOutcome, MrSaved, MrStatusOutcome, MrView, Resumed, Retired, StateListener } from './execution/dto.js';
 import { type HandoverRunning, HandoverPart } from './execution/handover-steps.js';
@@ -498,6 +502,23 @@ export class Execution implements RunnerWork {
 
   archiveMergedJobs(): Promise<Job[]> {
     return this.#parts.control.archiveMergedJobs();
+  }
+
+  // sf serve's automatic landing (src/execution/auto-land.ts) on this Execution's parts: the push and
+  // the merge request, the merge with its check's observer, the landing's mark, the Archive with the
+  // landing's id, and the runner's recover_landing; the rest of its ports is sf serve's (serve).
+  autoLand(serve: Omit<AutoLandPorts, 'stateDir' | 'jobs' | 'locks' | 'resolve' | 'createMergeRequest' | 'mergeMergeRequest' | 'markLanded' | 'archive' | 'recover'>): AutoLand {
+    const { mr, control } = this.#parts;
+    const core = this.#core;
+    return new AutoLand({
+      ...serve,
+      stateDir: this.#config.stateDir, jobs: this.jobs, locks: core, resolve: (name) => core.resolve(name),
+      createMergeRequest: (workspace, ticket, landing) => mr.createMergeRequest(workspace, ticket, { job: landing.job, attempt: landing.attempt }, landing.id),
+      mergeMergeRequest: (workspace, ticket, landing) => mr.mergeMergeRequest(workspace, ticket, landing),
+      markLanded: (job, id, commit) => markLanded({ store: core, locks: core, settings: core }, job, id, commit),
+      archive: (workspace, ticket, id) => control.archiveFinished(workspace, ticket, id),
+      recover: (workspace, ticket, request) => control.request(workspace, ticket, { kind: 'recover_landing', ...request }),
+    });
   }
 
   // The drain of the MR findings records (src/mr-findings.ts): the one under way, else a new one.

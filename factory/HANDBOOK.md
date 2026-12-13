@@ -502,7 +502,7 @@ with every iteration. The Context owner does not review.
 
 - The branch is `<ticket>-<slug>`, created by the factory from the base branch in the Task
   file header, in a worktree of the job. It is never renamed.
-- One commit per merge request. Header `<type>(<ticket>): <imperative summary>`, where
+- One commit per merge request until its first push (after it, see the pushed branch below). Header `<type>(<ticket>): <imperative summary>`, where
   `<type>` is one of `feat`, `fix`, `chore`, `refactor`, `docs`, `test`, `perf`, `build`,
   `ci`, `style`, `revert`, chosen from what the Task file asks for; `<ticket>` is the Jira
   issue (always present in a factory job). At most 72 characters, no trailing period.
@@ -515,7 +515,7 @@ with every iteration. The Context owner does not review.
   the test run, the e2e run or the MR text turn changes after the review is not committed; the
   worktree goes back to the reviewers as a new iteration.
   The user's approve pushes the prepared commit.
-- The factory always rebases onto the target branch in MR preparation, so the merge request can
+- Before the first push, the factory always rebases onto the target branch in MR preparation, so the merge request can
   be fast-forwarded. On a conflict the Implementer resolves the listed files by editing them
   (and other files only as far as the merge needs them to build and pass), keeping the reviewed
   behaviour, and runs no Git command; the factory stages every change and the resolved change
@@ -529,7 +529,11 @@ with every iteration. The Context owner does not review.
   not merged.
 - Nothing is ever pushed to `main` (or `master`) directly, by anyone or any tool: every change
   reaches it through a merge request. The factory refuses to push a branch named like the base.
-- Never: force push, amend after the push, rewrite the base branch, change a submodule
+- A pushed branch is never rebased (user decision, 2026-12-13 11:50): when it conflicts with main,
+  the factory merges main into it with a merge commit, the Implementer resolves the listed files
+  as above and the factory commits the merge; then the Fix, one Clean commit on top, and a plain
+  push of the same merge request.
+- Never: force push, rebase or amend after the push, rewrite the base branch, change a submodule
   pointer unless the Task file asks for it.
 
 ## MR template

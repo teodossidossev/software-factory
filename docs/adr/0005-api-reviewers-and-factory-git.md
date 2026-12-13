@@ -308,3 +308,26 @@ next round: a Guard fix after the Accept ran the reviews again, a reviewer raise
 finding again in other words, and the job stopped over it a second time.
 
 The rest of this ADR stands.
+
+## Amendment 2026-12-13 (SF-405): Git after the push, and the delegated Skip
+
+What changes, Git at Clean: the one commit and the rebase onto the target hold until the branch's
+first push. The User's decision of 2026-12-13 11:50: when a pushed branch conflicts with main, the
+factory merges main into the branch with a merge commit, Claude resolves the conflict, then the
+Fix, one commit on top and a plain push, without rebase and without force push. A pushed branch is
+never rebased, amended or force-pushed; the automatic landing's recovery
+(`factory/src/execution/auto-land-recovery.ts`) merges the base in, its conflict turn resolves the
+files and the factory commits the merge, and Clean adds one commit on top of it (ADR-0004's
+amendment of the same day).
+
+What changes, the simplification pass: in the workspace `software-factory` with `auto_land` on, the
+User's standing approval of 2026-12-13 delegates Skip to the factory: suggestions offered there are
+skipped by the rule (`simplify.json` `skipped_by: rule`, the `simplify_chosen` event `by: rule`)
+and MR preparation goes on as after the User's Skip. Goals does not count that Skip as the User's
+Accept. In every other workspace Skip and Simplify stay the User's.
+
+Why: the factory lands its own ready jobs (SF-405). A rebase or force push of a branch with an open
+merge request rewrites what reviewers and the host already saw; a merge commit and a fast-forward
+keep it.
+
+The rest of this ADR stands.

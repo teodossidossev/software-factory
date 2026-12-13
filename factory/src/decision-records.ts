@@ -53,6 +53,8 @@ export interface DecisionNote {
   // The workspace the decision used where it is neither the live session's nor the registry's as it
   // resolves at the change (the guard's check reads guard from the registry beside the session's).
   workspace?: Workspace;
+  // A short fixed note of the site, kept on the row (the automatic landing's "auto_land: <action>").
+  note?: string;
 }
 
 // The job-relative path of a file of an iteration's directory (JobStore.iterationDir).
@@ -73,6 +75,8 @@ export interface DecisionRow {
   actor?: 'user' | 'unknown';
   settings: string;
   results?: ResultRef[];
+  // DecisionNote.note, when the site gave one.
+  note?: string;
 }
 
 // before: what the job's files held before the classic write (events.jsonl's size in bytes, job.json's
@@ -105,7 +109,7 @@ export const ACTION_DECIDERS: Readonly<Record<JobAction, Decider>> = {
   // push: sf approve, sf retry on mr_push_failed and sf mr create; ask_for_changes: sf say and sf quickfix.
   push: 'unknown', pushed_by_user: 'unknown', marked_done: 'unknown', abort: command('abort'), pause: command('pause'),
   resume: 'unknown', park: 'rule', limit_reset: 'timer', fix: 'unknown', say: command('say', 'user'),
-  ask_for_changes: 'unknown', quick_fix: command('quickfix', 'user'),
+  ask_for_changes: 'unknown', quick_fix: command('quickfix', 'user'), recover_landing: 'rule',
 };
 
 // The fixed diagnostics of a coverage gap; the log line holds the job's identity and one of these only.
@@ -257,6 +261,7 @@ export class DecisionRecorder {
     const row: DecisionRow = {
       v: DECISIONS_VERSION, id: randomUUID(), ts: job.updated_at, iteration, from, to: job.state, action,
       ...deciderFields(note.by ?? ACTION_DECIDERS[action]), settings, ...(results.length > 0 ? { results } : {}),
+      ...(note.note !== undefined ? { note: note.note } : {}),
     };
     const start = startTime(process.pid);
     const before: Before = { events_bytes: (await statOf(join(dir, 'events.jsonl')))?.size ?? 0, job_ino: (await statOf(join(dir, 'job.json')))?.ino ?? null };

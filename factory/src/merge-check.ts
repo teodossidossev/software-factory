@@ -600,6 +600,49 @@ export function checkMergeable(job: Job, running: RunningReview | undefined): as
 }
 
 // The ports a merge with its check uses.
+// The lines of a run's output an observer of a check is given at most: its last ones.
+export const OBSERVED_TAIL_LINES = 60;
+
+// What an observer of a check (MergeChecks.merge's onOutcome) is told once it ended: how it ended
+// (aborted for a cancellation), the refusal's message or the error's (none for a pass), and the last
+// OBSERVED_TAIL_LINES lines of its last run's test command output, apart from the refusal's own
+// FAILURE_LINES (empty when the command printed nothing or did not run).
+export interface MergeCheckObservation {
+  outcome: MergeCheckOutcome;
+  diagnostic: string | undefined;
+  outputTail: string[];
+}
+
+// MergeChecks.merge's options: the observer told how the check ended.
+export interface MergeOptions {
+  onOutcome?: (observed: MergeCheckObservation) => void | Promise<void>;
+}
+
+// The last lines of a run's output as it comes: every chunk appended, only the last limit complete
+// or partial lines kept (no line is cut).
+class LineTail {
+  readonly #limit: number;
+  #lines: string[] = [''];
+
+  constructor(limit: number) {
+    this.#limit = limit;
+  }
+
+  push(chunk: Buffer): void {
+    const parts = chunk.toString('utf8').split('\n');
+    this.#lines[this.#lines.length - 1] += parts[0]!;
+    this.#lines.push(...parts.slice(1));
+    if (this.#lines.length > this.#limit + 1) {
+      this.#lines = this.#lines.slice(-(this.#limit + 1));
+    }
+  }
+
+  lines(): string[] {
+    const all = this.#lines.at(-1) === '' ? this.#lines.slice(0, -1) : this.#lines;
+    return all.slice(-this.#limit);
+  }
+}
+
 export interface MergeCheckPorts {
   store: JobStorePort;
   locks: LockPort;
@@ -617,8 +660,11 @@ export class MergeChecks {
 
   // Merges the job's merge request: prepare (under the lock, before any check) and merge (under the
   // lock, given what prepare returned and the head the check tested, undefined without a check).
-  // Without a test command, both in one lock acquisition, as before the check existed.
-  async merge<P, T>(workspaceName: string, ticket: string, prepare: (job: Job & { mr: JobMr }) => Promise<P>, merge: (job: Job & { mr: JobMr }, prepared: P, head: string | undefined) => Promise<T>): Promise<T> {
+  // Without a test command, both in one lock acquisition, as before the check existed. options.onOutcome
+  // (the automatic landing's) is told how a check ended, under the lock, after its merge_checked event
+  // and before a refusal is thrown or the merge starts; a check that threw is failed with the error's
+  // message, a cancelled one aborted. An observer that throws is logged; the merge goes on as it would.
+  async merge<P, T>(workspaceName: string, ticket: string, prepare: (job: Job & { mr: JobMr }) => Promise<P>, merge: (job: Job & { mr: JobMr }, prepared: P, head: string | undefined) => Promise<T>, options: MergeOptions = {}): Promise<T> {
     const { store, locks, sessions, settings, stop } = this.#ports;
     const key = `${workspaceName}/${ticket}`;
     type Started = { checked: false; merged: T } | { checked: true; job: Job; workspace: Workspace; command: string; prepared: P; running: RunningReview };
@@ -648,6 +694,23 @@ export class MergeChecks {
       onSkip: (reason) => this.#note(job, { type: 'merge_check_lane_skipped', reason }),
     } : undefined;
     const shadow = new MergeCheckShadow();
+    // The output of the check's last run, for the observer: each run starts a new tail.
+    let tail = new LineTail(OBSERVED_TAIL_LINES);
+    const onRound = (worktree: string): ((chunk: Buffer) => void) => {
+      const recorded = shadow.onRound(worktree);
+      const own = (tail = new LineTail(OBSERVED_TAIL_LINES));
+      return (chunk) => {
+        recorded(chunk);
+        own.push(chunk);
+      };
+    };
+    const observe = async (observed: MergeCheckObservation): Promise<void> => {
+      try {
+        await options.onOutcome?.(observed);
+      } catch (error) {
+        console.error(`merge check of ${key}: its observer failed: ${messageOf(error)}`);
+      }
+    };
     let outcome: { check: MergeCheck } | { error: unknown };
     try {
       const check = await checkMerge({
@@ -659,7 +722,7 @@ export class MergeChecks {
         ...(lane !== undefined ? { lane } : {}),
         // A pass of this job on the merge's tree with the same command, up to its iteration.
         reusable: (tree) => reusableRun((n) => store.jobs.readTests(workspaceName, ticket, n), job.iteration, tree, command),
-        onRound: shadow.onRound,
+        onRound,
       });
       outcome = { check };
     } catch (error) {
@@ -673,6 +736,7 @@ export class MergeChecks {
       // A cancellation comes first, whatever else the check met.
       const aborted = !ours || running.controller.signal.aborted;
       if ('error' in outcome) {
+        await observe({ outcome: aborted ? 'aborted' : 'failed', diagnostic: aborted ? undefined : messageOf(outcome.error), outputTail: tail.lines() });
         throw aborted ? cancelled() : outcome.error;
       }
       // The event goes to the job the check started on; one that reset archived gets none. The
@@ -684,6 +748,9 @@ export class MergeChecks {
         }
         await store.jobs.appendEvent(workspaceName, ticket, mergeCheckedEvent(current.iteration, outcome.check, command, aborted ? 'aborted' : outcome.check.outcome));
       }
+      await observe({
+        outcome: aborted ? 'aborted' : outcome.check.outcome, diagnostic: aborted ? undefined : outcome.check.refusal?.message, outputTail: tail.lines(),
+      });
       if (aborted) {
         throw cancelled();
       }

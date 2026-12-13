@@ -580,6 +580,43 @@ export async function continueRebase(
   return undefined;
 }
 
+// Clean of a branch the automatic landing recovered after its push (src/execution/auto-land-recovery.ts;
+// Handbook, Git rules): the reviewed change as one commit on top of parent (the recovery's
+// fix_parent_sha, which HEAD must be), with the whole MR text as its message, never rebased. A
+// staged tree that is not reviewedTree is not committed (unreviewed); without one nothing is
+// (mr_commit_failed). An empty Fix still gets its commit (--allow-empty): the push adds exactly one.
+export async function commitOnPushedBranch(cwd: string, input: { parent: string; mrText: string; reviewedTree: string | undefined }): Promise<Exclude<Prepared, { kind: 'conflict' }>> {
+  const { parent, mrText, reviewedTree } = input;
+  const head = (await factoryGitOk(cwd, ['rev-parse', 'HEAD'])).trim();
+  if (head !== parent || reviewedTree === undefined) {
+    return { kind: 'failed', failure: { code: 'mr_commit_failed', message: head !== parent ? `The worktree's HEAD is ${head}, not ${parent}, the commit the recovery's Clean commit must sit on.` : 'The reviewed iteration has no recorded tree to commit.' } };
+  }
+  await factoryGitOk(cwd, ['reset', '-q', '--mixed', parent]);
+  for (const chunk of chunks(await commitPaths(cwd, parent))) {
+    await factoryGitOk(cwd, ['add', '--all', '--', ...chunk.map(literal)]);
+  }
+  if ((await factoryGitOk(cwd, ['write-tree'])).trim() !== reviewedTree) {
+    const listed = await factoryGit(cwd, ['diff-index', '--cached', '--name-only', '-z', reviewedTree]);
+    const differ = listed.code === 0 && !listed.truncated ? nulList(listed.stdout.toString('utf8')) : [];
+    await factoryGitOk(cwd, ['reset', '-q', '--mixed', parent]);
+    return { kind: 'unreviewed', paths: differ.length > 0 ? differ : null };
+  }
+  const { title, body } = mrMessage(mrText);
+  const messagePath = resolve(cwd, (await factoryGitOk(cwd, ['rev-parse', '--git-path', 'factory-commit-msg'])).trim());
+  const commitArgs = ['commit', '-q', '--allow-empty', '--cleanup=verbatim', '-F', messagePath];
+  let committed: Awaited<ReturnType<typeof runGit>>;
+  try {
+    await writeFile(messagePath, messageText({ title, body }));
+    committed = await factoryGit(cwd, commitArgs);
+  } finally {
+    await rm(messagePath, { force: true });
+  }
+  if (committed.code !== 0) {
+    return { kind: 'failed', failure: { code: 'mr_commit_failed', message: `${gitFailure(commitArgs, committed)}.` } };
+  }
+  return { kind: 'ready' };
+}
+
 // Nothing is pushed to main (or master) or to the job's base directly; every change reaches it
 // through a merge request (Handbook, Git rules).
 export const PROTECTED_BRANCHES: readonly string[] = ['main', 'master'];

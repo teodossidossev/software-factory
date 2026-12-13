@@ -10,6 +10,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { sitsOnPart } from './builds-on.js';
 import { pushedBranch } from './continues.js';
 import { withoutHostTokens } from './forge.js';
+import { AUTO_LAND_TITLES, type AutoLandAction } from './job-events.js';
 import type { Job, JobState, JobStore } from './jobs.js';
 import { now, statesWith } from './jobs.js';
 import type { LastReviewRecord } from './last-review.js';
@@ -354,6 +355,41 @@ export function lastReviewNote(record: LastReviewRecord | undefined): string | u
   return 'error' in record ? 'last review failed' : `last review: ${record.comments.length} comment${record.comments.length === 1 ? '' : 's'}`;
 }
 
+// The automatic landing's actions whose notification is high: the user must act.
+const LANDING_ACT: readonly AutoLandAction[] = ['refused', 'held'];
+
+// The notification of an action of the automatic landing (src/execution/auto-land.ts): its title
+// (AUTO_LAND_TITLES) after the ticket, the detail (scrubbed, one line) and the workspace; high for a
+// refusal and a held update, low otherwise.
+export function landingNotification(workspace: string, ticket: string, action: AutoLandAction, detail: string): Notification {
+  const high = LANDING_ACT.includes(action);
+  return {
+    title: `${ticket}: ${AUTO_LAND_TITLES[action]}`, body: [detail, workspace].filter((line) => line !== '').join('\n'),
+    priority: high ? 'high' : 'low', tags: high ? 'warning' : 'rocket',
+  };
+}
+
+// The automatic landing's notifier, beside stateNotifier: each action as the workspace's notify
+// setting has it (off sends nothing; brief, ntfy gets the workspace and the action only); each failed
+// channel is logged, nothing is stored. The promise never rejects.
+export function landingNotifier(config: NotifyConfig, notifyModeOf: NotifyModeOf, send: typeof sendNotification = sendNotification): (workspace: string, ticket: string, action: AutoLandAction, detail: string) => Promise<void> {
+  return async (workspace, ticket, action, detail) => {
+    try {
+      const notification = withNotifyMode(landingNotification(workspace, ticket, action, detail), await notifyModeOf(workspace), `${workspace} · ${action}`);
+      if (notification === undefined) {
+        return;
+      }
+      for (const result of await send(notification, config)) {
+        if (result.status === 'failed') {
+          console.error(`${workspace}/${ticket}: the automatic landing's notification via ${result.channel} failed: ${result.message}`);
+        }
+      }
+    } catch (error) {
+      console.error(error);
+    }
+  };
+}
+
 // The states whose notification carries the last review's note.
 const LAST_REVIEW_STATES: readonly JobState[] = ['handed_over', 'ready_for_human_review'];
 
@@ -377,7 +413,10 @@ export function stateNotifier(
       // Off sends nothing: the record is not read.
       const record = mode !== 'off' && LAST_REVIEW_STATES.includes(job.state)
         ? await jobs.readLastReview(job.workspace, job.ticket, job.iteration).catch(() => undefined) : undefined;
-      const notification = withNotifyMode(jobNotification(job, lines, lastReviewNote(record)), mode, briefJobBody(job));
+      const full = jobNotification(job, lines, lastReviewNote(record));
+      // A branch the automatic landing recovered is ready for its next landing: nothing to do.
+      const recovered = job.state === 'ready_for_human_review' && job.landing_recovery !== undefined ? { ...full, priority: 'low' as const } : full;
+      const notification = withNotifyMode(recovered, mode, briefJobBody(job));
       if (notification === undefined) {
         return;
       }

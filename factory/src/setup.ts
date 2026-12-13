@@ -752,8 +752,8 @@ export class Setup {
 
   // A finished job of the ticket leaves the Jobs list before its Task file goes, in the same lock
   // acquisition as the check that found it: its Retired, undefined without one.
-  async #retire(scope: ExclusiveScope, name: string, ticket: string, jobEnded: boolean): Promise<Retired | undefined> {
-    return jobEnded ? scope.retireFinished(name, ticket) : undefined;
+  async #retire(scope: ExclusiveScope, name: string, ticket: string, jobEnded: boolean, landingId?: string): Promise<Retired | undefined> {
+    return jobEnded ? scope.retireFinished(name, ticket, landingId) : undefined;
   }
 
   // Moves <ticket>.md (and <ticket>.mr.md) into .software-factory/archive/, replacing an older
@@ -761,10 +761,14 @@ export class Setup {
   // a finished job of the ticket is archived first (retired: its Retired). All under one lock
   // acquisition: check, retire the job, then move the files. A failed retirement moves nothing; a
   // file operation that fails after it leaves the job archived and the files as far as they got.
-  archiveTicket(name: string, ticket: string): Promise<{ workspace: string; ticket: string; path: string; jobArchived: boolean; retired?: Retired }> {
+  // landingId: the automatic landing's own archive (src/execution/auto-land.ts; without it an owned ticket is refused,
+  // landing_in_progress), which also finishes one cut off after the Task file moved (its MR text and images).
+  archiveTicket(name: string, ticket: string, landingId?: string): Promise<{ workspace: string; ticket: string; path: string; jobArchived: boolean; retired?: Retired }> {
     return this.#exclusive(async (scope) => {
       const target = await this.#ticketTarget(name, ticket);
-      if (!(await isFile(join(target.dir, `${ticket}.md`)))) {
+      // The landing's replay of an archive cut off after its Task file moved: the MR text and the images still active follow it.
+      const replay = landingId !== undefined && !(await isFile(join(target.dir, `${ticket}.md`))) && (await isFile(join(target.dir, ARCHIVE_DIR, `${ticket}.md`)));
+      if (!replay && !(await isFile(join(target.dir, `${ticket}.md`)))) {
         throw new FactoryError('task_not_found', `${TASK_DIR}/${ticket}.md does not exist in workspace "${name}".`);
       }
       const files: string[] = [];
@@ -773,13 +777,13 @@ export class Setup {
           files.push(file);
         }
       }
-      const retired = await this.#retire(scope, name, ticket, target.jobEnded);
+      const retired = await this.#retire(scope, name, ticket, target.jobEnded, landingId);
       await mkdir(join(target.dir, ARCHIVE_DIR), { recursive: true, mode: 0o700 });
       for (const file of files) {
         await rename(join(target.dir, file), join(target.dir, ARCHIVE_DIR, file));
       }
-      // The older archived images go with the older archived Task file, images or not now.
-      if (canHaveAttachments(ticket)) {
+      // The older archived images go with the older archived Task file, images or not now; a replay only when it has images to move.
+      if (canHaveAttachments(ticket) && (!replay || (await isDirectory(join(target.dir, ticket))))) {
         await rm(join(target.dir, ARCHIVE_DIR, ticket), { recursive: true, force: true });
         if (await isDirectory(join(target.dir, ticket))) {
           await rename(join(target.dir, ticket), join(target.dir, ARCHIVE_DIR, ticket));

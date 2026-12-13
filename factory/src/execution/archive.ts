@@ -24,6 +24,7 @@ import type { Workspace } from '../registry.js';
 import { branchMerged, ticketMerged } from '../setup.js';
 import { TASK_DIR } from '../task-file.js';
 import { updateMarked } from '../update.js';
+import { checkLandingFence, landingOwner } from './auto-land.js';
 import type { Retired } from './dto.js';
 import { sameRequest } from './mr-landing.js';
 import type { JobStorePort, LockPort, SettingsPort } from './ports.js';
@@ -39,13 +40,30 @@ export const MERGED_EVERY_MS = 10 * 60_000;
 // it retired with it, in Setup's own lock acquisition. undefined when it does not apply (no Setup
 // bound, a workspace that cannot be resolved, no active Task file), or when no job was left to
 // retire: the caller then retires the job alone (and refuses a job that is gone).
-export async function archiveWithTask(settings: SettingsPort, job: Job): Promise<Retired | undefined> {
+// landingId: the automatic landing's own Archive, passed on to Setup's (src/execution/auto-land.ts).
+export async function archiveWithTask(settings: SettingsPort, job: Job, landingId?: string): Promise<Retired | undefined> {
   const archive = settings.archiveTicket;
   const workspace = archive === undefined ? undefined : await settings.resolve(job.workspace).catch(() => undefined);
   if (archive === undefined || workspace === undefined || !(await exists(join(workspace.workCheckout, TASK_DIR, `${job.ticket}.md`)))) {
     return undefined;
   }
-  return archive(job.workspace, job.ticket);
+  return archive(job.workspace, job.ticket, landingId);
+}
+
+// The automatic landing's mark of its landing (src/execution/auto-land.ts): merged_on_target once,
+// through logMerged with the landing's id: how host with the job's recorded merge request and its
+// merge commit when known; without a recorded merge request, how base with the prepared commit. The
+// job when marked, else undefined.
+export function markLanded(ports: Pick<MergedPorts, 'store' | 'locks' | 'settings'>, job: Job, landingId: string, commit: string | null): Promise<Job | undefined> {
+  const found: Found = job.mr !== null ? recordedMerge(job.mr, commit ?? job.mr.merge_commit ?? null, job.mr.merged_at) : { how: 'base', commit: job.prepared_commit };
+  return logMerged(ports, job, found, landingId);
+}
+
+// Whether the automatic landing owns the ticket (its records, src/execution/auto-land.ts); a record
+// that cannot be read leaves it owned (the pass and Merged — archive leave it alone).
+async function owned(settings: SettingsPort, job: Pick<Job, 'workspace' | 'ticket'>, landingId?: string): Promise<boolean> {
+  const owner = await landingOwner(settings.config.stateDir, job.workspace, job.ticket);
+  return owner === 'unresolved' || (owner !== undefined && owner.id !== landingId);
 }
 
 // The move of a job directory to its archive name (JobStore.archive), its MR findings record staged
@@ -157,6 +175,7 @@ export class MergedPass {
   async markMerged(workspaceName: string, ticket: string): Promise<Retired & { state: JobState }> {
     const ports = this.#ports();
     const job = await ports.store.job(workspaceName, ticket);
+    await checkLandingFence(ports.settings.config.stateDir, workspaceName, ticket);
     if (job.state === 'handed_over') {
       await ports.markHandedDone(workspaceName, ticket);
     } else if (job.state !== 'pushed') {
@@ -238,6 +257,10 @@ async function archiveMerged(ports: MergedPorts, failures: Set<string>): Promise
       continue;
     }
     try {
+      // A job the automatic landing owns is its own to mark and archive (checked again in logMerged).
+      if (await owned(ports.settings, job)) {
+        continue;
+      }
       const workspace = await ports.settings.resolve(job.workspace).catch(() => undefined);
       const found = workspace === undefined ? undefined : await signal(ports, failures, run, job, workspace);
       if (found === undefined) {
@@ -381,12 +404,13 @@ async function fetchTarget(locks: LockPort, workspace: Workspace, base: string, 
 // still no record on the same pushed branch and base. A recorded merge request is written merged
 // first, with the merge commit (a null one counts as missing) and the host's merge time it lacked;
 // the mark then carries the record's commit and time as written, so a time recorded meanwhile (the
-// first one) is the mark's too. The current job when it is marked, else undefined.
-function logMerged(ports: MergedPorts, job: Job, found: Found): Promise<Job | undefined> {
+// first one) is the mark's too. A ticket the automatic landing owns is marked only by that landing
+// (landingId). The current job when it is marked, else undefined.
+function logMerged(ports: Pick<MergedPorts, 'store' | 'locks' | 'settings'>, job: Job, found: Found, landingId?: string): Promise<Job | undefined> {
   const { store, locks } = ports;
   return locks.locked(async () => {
     let current = await store.jobs.read(job.workspace, job.ticket).catch(() => undefined);
-    if (current?.state !== 'pushed' || current.created_at !== job.created_at) {
+    if (current?.state !== 'pushed' || current.created_at !== job.created_at || (await owned(ports.settings, job, landingId))) {
       return undefined;
     }
     let mark = found;

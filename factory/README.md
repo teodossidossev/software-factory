@@ -1226,7 +1226,7 @@ a new `sf serve` and an old runner.
 ## State format version
 
 The state directory holds `state-version` (SF-101, `src/state-version.ts`), a whole number: the
-format of the state files the factory last wrote. This release writes `14`. `sf serve` and every
+format of the state files the factory last wrote. This release writes `16`. `sf serve` and every
 runner (`sf run`) read it at start: a missing file gets the current version; an equal one goes on;
 a lower one runs the migrations from it to the current one in order (`MIGRATIONS`), then
 writes the new number; a higher one refuses to start with `state_too_new` ("the state
@@ -1265,6 +1265,11 @@ entry may hold `revision` (the factory's plan revision of the queued Task: the t
 the rounds and failures counted, the next retry, the watched `lands_after` tickets, the coordinator
 question, the bypass of a plan held only by majors and a write under way; null or absent when
 unused); its migration from 14 changes nothing, since an entry without it was never revised.
+Version 16 (SF-405): `job.json` may hold `landing_recovery` (the automatic landing's recovery of a
+pushed job), `simplify.json` `skipped_by` and the event log `simplify_chosen` `by` and `auto_land`
+events, and the state directory `auto-land/` (the landing records); its migration from 15 changes
+nothing, since a job without `landing_recovery` is not recovering, a Skip without `skipped_by` or
+`by` is the user's, and no `auto-land/` folder means no landing ever ran.
 
 A new file or event that no older factory reads, and that changes the meaning of nothing it does
 read, is not a change of the format. So SF-128 kept `STATE_VERSION` at 1: its `tests-<N>.json`
@@ -3426,6 +3431,7 @@ any other is refused with `illegal_transition`.
 | `preparing_mr` | `ready_for_human_review` | `ready` |
 | `preparing_mr` | `handed_over` | `ready` |
 | `preparing_mr` | `aborted` | `abort` |
+| `pushed` | `working` | `recover_landing` |
 | `aborted` | `needs_human` | `repair_handover` |
 | `aborted` | `ready_for_human_review` | `repair_handover` |
 <!-- transitions:end -->

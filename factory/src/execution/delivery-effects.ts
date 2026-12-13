@@ -9,7 +9,7 @@
 // way. No checkpoint, intent, receipt or probe: an interrupted delivery goes the classic way.
 import type { Job, JobStore } from '../jobs.js';
 import { now } from '../jobs.js';
-import { commitAndRebase, isUnreviewedReport, type MrFailure, type Prepared } from '../mr.js';
+import { commitAndRebase, commitOnPushedBranch, isUnreviewedReport, type MrFailure, type Prepared } from '../mr.js';
 import type { Workspace } from '../registry.js';
 import { type DeliveryResultRef, recordDeliveryResult, resultGapLine } from '../review-result-store.js';
 import { attemptId, type DeliveryOutcome, deliveryResult, type DeliveryStep } from '../review-results.js';
@@ -80,6 +80,23 @@ export async function commitEffect(jobs: JobStore, locks: Pick<LockPort, 'gitLoc
   let result: CommitEffectResult;
   try {
     const prepared = await locks.gitLocked(job.workspace, () => commitAndRebase(cwd, input));
+    result = prepared.kind === 'unreviewed' ? { ...prepared, repeated: isUnreviewedReport((await jobs.readIteration(job.workspace, job.ticket, job.iteration)).report) } : prepared;
+  } catch (error) {
+    await settleDelivery(jobs, job, 'commit', own, { status: 'fail', reason: 'commit failed' });
+    throw error;
+  }
+  await settleDelivery(jobs, job, 'commit', own, commitOutcome(result));
+  return result;
+}
+
+// The Clean commit of a recovered pushed branch (mr.ts's commitOnPushedBranch: one commit on top of
+// the recovery's merge, no rebase) as one commit attempt, settled as commitEffect settles its own: a
+// first push uses commitEffect; only a branch the automatic landing recovers comes here.
+export async function recoveryCommitEffect(jobs: JobStore, locks: Pick<LockPort, 'gitLocked'>, job: Job, cwd: string, input: Parameters<typeof commitOnPushedBranch>[1], attempt?: DeliveryAttempt): Promise<CommitEffectResult> {
+  const own = attempt ?? openAttempt();
+  let result: CommitEffectResult;
+  try {
+    const prepared = await locks.gitLocked(job.workspace, () => commitOnPushedBranch(cwd, input));
     result = prepared.kind === 'unreviewed' ? { ...prepared, repeated: isUnreviewedReport((await jobs.readIteration(job.workspace, job.ticket, job.iteration)).report) } : prepared;
   } catch (error) {
     await settleDelivery(jobs, job, 'commit', own, { status: 'fail', reason: 'commit failed' });

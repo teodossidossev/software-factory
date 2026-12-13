@@ -16,15 +16,18 @@ import { codesWith } from './stops.js';
 export const EVENT_SUMS_FILE = 'stats-event-sums.json';
 // Raise it whenever the stored shape or the reduction of the lines (stats.ts addLine) changes:
 // every record of another version is a miss.
-export const EVENT_SUMS_VERSION = 1;
+export const EVENT_SUMS_VERSION = 2;
 
 // What the event log adds: tokens by role and day, the reviewers' runs, the first ready line, the
-// ledger stops and the user's simplification choices.
+// first push (a job the automatic landing recovers is pushed again later), the ledger stops and the
+// user's simplification choices.
 export interface EventSums {
   // By `${role}\n${day}`.
   tokens: Map<string, ClaudeTokens>;
   runs: Array<{ ts: string; reviewer: string; failed: boolean }>;
   ready: string | null;
+  // The first state change to pushed; absent or null: none.
+  pushed?: string | null;
   stops: Array<{ ts: string; code: string }>;
   chosen: Array<{ ts: string; choice: 'simplify' | 'skip' }>;
 }
@@ -117,7 +120,7 @@ export async function writeEventSums(log: string, identity: LogIdentity, sums: E
     version: EVENT_SUMS_VERSION,
     zone: timeZone(),
     log: { ino: identity.ino, size: identity.size, mtime_ms: identity.mtimeMs },
-    sums: { tokens: [...sums.tokens], runs: sums.runs, ready: sums.ready, stops: sums.stops, chosen: sums.chosen },
+    sums: { tokens: [...sums.tokens], runs: sums.runs, ready: sums.ready, pushed: sums.pushed ?? null, stops: sums.stops, chosen: sums.chosen },
   };
   await writeFileAtomic(sumsPath(log), Buffer.from(`${JSON.stringify(record)}\n`), 0o600);
 }
@@ -127,7 +130,7 @@ function parseSums(value: unknown): EventSums | undefined {
   if (!isObject(value) || !Array.isArray(value.tokens) || !Array.isArray(value.runs) || !Array.isArray(value.stops) || !Array.isArray(value.chosen)) {
     return undefined;
   }
-  if (value.ready !== null && !isTime(value.ready)) {
+  if ((value.ready !== null && !isTime(value.ready)) || (value.pushed !== null && !isTime(value.pushed))) {
     return undefined;
   }
   const tokens = new Map<string, ClaudeTokens>();
@@ -163,5 +166,5 @@ function parseSums(value: unknown): EventSums | undefined {
     }
     chosen.push({ ts: one.ts, choice: one.choice });
   }
-  return { tokens, runs, ready: value.ready as string | null, stops, chosen };
+  return { tokens, runs, ready: value.ready as string | null, pushed: value.pushed as string | null, stops, chosen };
 }

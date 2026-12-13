@@ -35,6 +35,7 @@ import { exists, type FixOptions, gateSkipped } from './shared.js';
 import { jobEngine, runEngine } from './workflow-dispatch.js';
 import { refuseStagedMeanwhile } from './workflow-decisions.js';
 import { recordSay } from '../user-actions.js';
+import { checkLandingFence, type LandingRecovery, landingRecovery } from './auto-land-recovery.js';
 
 // What a park records beside its state change: given the usage limit as resolved (its reset, or
 // the fallback), the note of the park's decision row.
@@ -116,6 +117,7 @@ export class ControlPart {
     move: (w, t) => this.request(w, t, { kind: 'move' }), drainFindings: () => void this.drainFindings() }));
   // The drain of the MR findings records the pass starts (src/mr-findings.ts).
   readonly #findings = new MrFindings(() => ({ jobs: this.#store.jobs, resolve: this.#settings.resolve, forge: this.#settings.config.forge }));
+  readonly recovery: LandingRecovery; // the automatic landing's recovery (auto-land-recovery.ts): recover_landing, its merge conflict turn's end
 
   constructor(store: JobStorePort, locks: LockPort, sessions: LivePort, runner: RunnerPort, settings: SettingsPort, stop: StopPort, peers: ControlPeers) {
     this.#store = store;
@@ -125,6 +127,7 @@ export class ControlPart {
     this.#settings = settings;
     this.#stop = stop;
     this.#peers = peers;
+    this.recovery = landingRecovery(store, locks, settings, () => this.#peers);
   }
 
   // Runs work under the same lock as the job operations, for changes that must not interleave
@@ -142,11 +145,11 @@ export class ControlPart {
       const started: Array<Promise<void>> = [];
       const failures: unknown[] = [];
       const scope: ExclusiveScope = {
-        retireFinished: (workspaceName, ticket) => {
+        retireFinished: (workspaceName, ticket, landingId) => {
           if (!open) {
             return Promise.reject(new FactoryError('scope_closed', 'The exclusive section has ended; the job was not retired.'));
           }
-          const retirement = this.#finishedJob(workspaceName, ticket, 'job_active').then((job) => this.#retire(job));
+          const retirement = this.#finishedJob(workspaceName, ticket, 'job_active').then((job) => this.#retire(job, landingId));
           started.push(retirement.then(() => undefined, (error: unknown) => {
             failures.push(error);
           }));
@@ -523,9 +526,9 @@ export class ControlPart {
     this.#sessions.live.delete(key);
     await live?.session.close();
     await this.#runner.runners?.stop(workspace, ticket);
-    // The Bash sandboxes the session's Claude Code left, before the config lock check
-    // below, as one of them may still hold the lock open.
-    await this.#reapSandboxes();
+    // The Bash sandboxes the session's Claude Code left (those under the worktree root or state directory; never throws), before the
+    // config lock check below, as one of them may still hold the lock open.
+    await reapOrphanedSandboxes(factoryRoots(this.#settings.config));
     // The session stopped without an idle outcome (abort, pause, restart, reset): the sandbox's
     // leftover config lock goes as after a turn's end, unless another job runs.
     const job = await this.#store.jobs.read(workspace, ticket).catch(() => undefined);
@@ -562,10 +565,10 @@ export class ControlPart {
 
   // The Archive of a Done card or job page, of Merged — archive and of the pass of merged jobs: reset, for a finished job
   // only. With an active Task file, Setup's ticket archive checks it again and moves the file too in its
-  // own lock acquisition; else the state is checked and the job retired in one, so a newer job is refused.
-  async archiveFinished(workspaceName: string, ticket: string): Promise<Retired> {
+  // own lock acquisition; else the state is checked and the job retired in one, so a newer job is refused. landingId: the landing's own (#retire).
+  async archiveFinished(workspaceName: string, ticket: string, landingId?: string): Promise<Retired> {
     const job = await this.#locks.locked(() => this.#finishedJob(workspaceName, ticket, 'invalid_state'));
-    return (await archiveWithTask(this.#settings, job)) ?? this.#locks.locked(async () => this.#retire(await this.#finishedJob(workspaceName, ticket, 'invalid_state')));
+    return (await archiveWithTask(this.#settings, job, landingId)) ?? this.#locks.locked(async () => this.#retire(await this.#finishedJob(workspaceName, ticket, 'invalid_state'), landingId));
   }
 
   // sf serve's pass of merged jobs and Merged — archive (MergedPass, archive.ts): the jobs found merged, or the user's, marked and archived.
@@ -591,9 +594,10 @@ export class ControlPart {
     return job;
   }
 
-  // Ends the session, removes the worktree (best effort, logged) and archives the job directory;
-  // the branch is not touched. Only under the lock, with the job read under the same acquisition.
-  async #retire(job: Job): Promise<Retired> {
+  // Ends the session, removes the worktree (best effort, logged) and archives the job directory; the branch is not touched. Only under
+  // the lock, with the job read under the same acquisition; refused while the automatic landing owns the ticket, but for its own (landingId).
+  async #retire(job: Job, landingId?: string): Promise<Retired> {
+    await checkLandingFence(this.#settings.config.stateDir, job.workspace, job.ticket, landingId);
     const { workspace: workspaceName, ticket } = job;
     const key = `${workspaceName}/${ticket}`;
     const unregistered = (error: unknown): undefined => {
@@ -685,6 +689,9 @@ export class ControlPart {
           throw new FactoryError('invalid_state', `A decision is resolved on a job that is not finished; the job is ${job.state}.`);
         }
         break;
+      case 'recover_landing':
+        this.recovery.check(job, request.landing_id);
+        break;
     }
   }
 
@@ -727,6 +734,8 @@ export class ControlPart {
         throw new FactoryError('invalid_state', 'A classic job parked on a usage limit is resumed, not reset by its runner.');
       case 'resolve_decision':
         throw new FactoryError('invalid_state', 'Decision requests are a workflow job\'s; this job runs on the classic engine.');
+      case 'recover_landing':
+        return this.recovery.recoverInRunner(workspace, ticket, request);
     }
   }
 
@@ -773,15 +782,9 @@ export class ControlPart {
     const sessions = [...this.#sessions.live.values()].map((live) => live.session);
     this.#sessions.live.clear();
     await Promise.all(sessions.map((session) => session.close()));
-    await this.#reapSandboxes();
+    await reapOrphanedSandboxes(factoryRoots(this.#settings.config)); // the orphaned Bash sandboxes of the factory's sessions; never throws
     // Outside the lock: the results are written under it.
     await lastReviews;
     await this.#locks.locked(async () => undefined);
-  }
-
-  // Ends the orphaned Bash sandboxes of the factory's sessions: those under its worktree
-  // root or state directory. Never throws.
-  #reapSandboxes(): Promise<number[]> {
-    return reapOrphanedSandboxes(factoryRoots(this.#settings.config));
   }
 }

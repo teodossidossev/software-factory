@@ -274,16 +274,16 @@ export class RunQueue {
     this.#resetTimer = undefined;
   }
 
-  // A change of the queue, then a pass.
-  #change<T>(work: (queue: QueueFile) => Promise<T> | T): Promise<T> {
+  // A change of the queue, then a pass (pass false: none) and onQueueChanged (it never throws: sf serve's wake of the plan revision); changeHold: the automatic landing's compare-and-change of the hold (src/execution/auto-land-holds.ts).
+  changeHold<T>(step: (hold: { held: boolean; hold_reason: string | null }) => T, pass = true): Promise<T> { return this.#change(step, pass); }
+  #change<T>(work: (queue: QueueFile) => Promise<T> | T, pass = true): Promise<T> {
     const result = this.#serial(async () => {
       const queue = await this.#store.read();
       const value = await work(queue);
       await this.#store.write(queue);
       return value;
     });
-    // onQueueChanged never throws (sf serve's wake of the plan revision).
-    result.then(() => void this.schedule().then(this.#onQueueChanged), () => undefined);
+    result.then(() => void (pass ? this.schedule().then(this.#onQueueChanged) : this.#onQueueChanged()), () => undefined);
     return result;
   }
 

@@ -4,6 +4,7 @@ import { open } from 'node:fs/promises';
 import { StringDecoder } from 'node:string_decoder';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { FactoryError } from './errors.js';
+import { AUTO_LAND_TITLES, type AutoLandAction } from './job-events.js';
 import { localTime } from './local-time.js';
 import { durationText, failureText } from './test-command.js';
 
@@ -36,7 +37,7 @@ function resultText(content: unknown): string {
 export interface DescribedEvent {
   ts: string | null;
   iteration: number | null;
-  // "prompt", "state", "notify_failed", "placeholders_removed", "review", "review_failed" (Claude's or the gate's), "gate_overridden" (the user accepted over the stopped gate), "gate_level", "simplify" and "simplify_chosen", "interrupted" and "task_changed", "attachments", "turn_limit_continued", "turn_stream_stuck", "tool_stalled", "sandbox_lock_removed", "mr_edited", "gate_event" (a Codex event of the gate), "review_message" (a message of the Claude review), or the SDK message type ("assistant", "user", "result", "system", ...).
+  // "prompt", "state", "notify_failed", "placeholders_removed", "review", "review_failed" (Claude's or the gate's), "gate_overridden" (the user accepted over the stopped gate), "gate_level", "simplify" and "simplify_chosen", "interrupted" and "task_changed", "attachments", "turn_limit_continued", "turn_stream_stuck", "tool_stalled", "sandbox_lock_removed", "mr_edited", "auto_land" (the automatic landing's action), "gate_event" (a Codex event of the gate), "review_message" (a message of the Claude review), or the SDK message type ("assistant", "user", "result", "system", ...).
   type: string;
   lines: string[];
 }
@@ -250,7 +251,13 @@ function recordLines(record: Record<string, unknown>): string[] {
   }
   if (record.type === 'simplify_chosen') {
     const count = typeof record.suggestions === 'number' ? record.suggestions : 0;
-    return [`${prefix} simplification ${record.choice === 'skip' ? 'skipped' : 'chosen'} by the user: ${count} ${count === 1 ? 'suggestion' : 'suggestions'}`];
+    const by = record.by === 'rule' ? 'by the automatic landing\'s rule' : 'by the user';
+    return [`${prefix} simplification ${record.choice === 'skip' ? 'skipped' : 'chosen'} ${by}: ${count} ${count === 1 ? 'suggestion' : 'suggestions'}`];
+  }
+  // The automatic landing's action (src/execution/auto-land.ts): its title and its detail.
+  if (record.type === 'auto_land') {
+    const action = typeof record.action === 'string' && Object.hasOwn(AUTO_LAND_TITLES, record.action) ? AUTO_LAND_TITLES[record.action as AutoLandAction] : 'Automatic landing';
+    return [`${prefix} ${action}${typeof record.detail === 'string' && record.detail !== '' ? `: ${oneLine(record.detail)}` : ''}`];
   }
   // The last review: its comments, its error or its time limit (LAST_REVIEW_TIMEOUT_MS of
   // src/last-review.ts, written out so the display does not load the session's module).

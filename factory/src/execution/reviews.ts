@@ -36,6 +36,7 @@ import { TEST_CODES, type TestsRecord } from '../test-command.js';
 import { type UsageLimit, usageLimit } from '../usage-limit.js';
 import type { RunnerRequest } from '../runner.js';
 import { type JobStorePort, type LivePort, type LockPort, lockedJob, type RunnerPort, type SettingsPort, type StopPort } from './ports.js';
+import { skipSimplifyByRule } from './auto-land-hooks.js';
 import { LEDGER_ACCEPT_CODES } from './errors.js';
 import { e2eEvent, testsEvent } from './events.js';
 import { LastReviewStep } from './last-review-step.js';
@@ -924,20 +925,20 @@ export class ReviewsPart {
     await this.applying(job, () => this.#offerSimplify(job, record, sensitive));
   }
 
-  // The outcome of the pass: suggestions are offered to the user (needs_human, simplify_offered);
-  // none, or a failed run, goes on to MR preparation. Only under the lock.
+  // The outcome of the pass: suggestions are offered to the user (needs_human, simplify_offered) or, where jobs land by themselves, skipped by rule
+  // (skipSimplifyByRule), then MR preparation as for none or a failed run. Only under the lock.
   async #offerSimplify(job: Job, record: SimplifyRecord, sensitive: string[]): Promise<void> {
-    if (!('suggestions' in record) || record.suggestions.length === 0) {
-      await this.#prepare(job, sensitive);
+    const offered = 'suggestions' in record && record.suggestions.length > 0;
+    if (!offered || (await skipSimplifyByRule(this.#settings, this.#store, job, record))) {
+      await this.#prepare(job, sensitive, offered ? { note: { by: 'rule', note: 'auto_land: simplify_skip' } } : undefined);
       return;
     }
     // from: awaiting_review (afterClean from afterClaude, #gated and #pickUp; #simplifyEnded current)
     await this.#store.transition(job, 'needs_human', 'verdict', await requestHold({ store: this.#store, locks: this.#locks, settings: this.#settings }, job, { code: SIMPLIFY_CODE, message: offerMessage(record.suggestions) }));
   }
 
-  // The user's Simplify on the offer (sf simplify, the dashboard's Simplify): one Fix section
-  // "Simplify" with the suggestions, each recorded in the ledger as accepted_risk of reviewer
-  // simplify, and the normal pipeline (the Implementer, the Claude review, the gate). Never twice.
+  // The user's Simplify on the offer (sf simplify, the dashboard's Simplify): one Fix section "Simplify" with the suggestions, each recorded
+  // in the ledger as accepted_risk of reviewer simplify, and the normal pipeline (the Implementer, the Claude review, the gate). Never twice.
   simplify(workspaceName: string, ticket: string): Promise<{ state: JobState; iteration: number; check_after_minutes: number }> {
     return this.#peers.control.request(workspaceName, ticket, { kind: 'simplify' }) as Promise<{ state: JobState; iteration: number; check_after_minutes: number }>;
   }

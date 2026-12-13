@@ -291,8 +291,8 @@ test('sf planner start refuses what it cannot run, each with its code', async ()
     // A session that ends at once.
     await writeClaude(bin, 'exit 1');
     await refused('planner_start_failed', 'The planner of app APP-12 ended within 3 s of its start: open Claude Code in the planning copy of app by hand to see why (claude on PATH, its login, its sandbox).');
-    // No record, lock or FIFO left.
-    assert.deepEqual(await readdir(join(env.state, 'planner', 'app')), []);
+    // No record, lock or FIFO left; only the activity marker the earlier stop wrote (src/planner-session.ts, removeRecord).
+    assert.deepEqual(await readdir(join(env.state, 'planner', 'app')), ['APP-12.activity']);
 
     // A record that cannot be written: a fake mkfifo puts a folder in its way once the checks are
     // done; the session that was spawned is ended before start reports the failure.

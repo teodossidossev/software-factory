@@ -92,7 +92,7 @@ export const JOB_ACTIONS = [
   // tests: the end of the run of the workspace's test command or of the e2e step's run of its e2e command, a Tests or E2E Fix or a stop. mr_retry: the Retry's own stop when MR
   // preparation fails again before it began (retryMr). move: the move of a part onto its base, and its stop.
   'tests', 'mr_retry', 'ready', 'move', 'hand_over', 'take_back', 'push', 'pushed_by_user', 'marked_done', 'abort', 'pause', 'resume', 'park',
-  'limit_reset', 'fix', 'say', 'ask_for_changes', 'quick_fix',
+  'limit_reset', 'fix', 'say', 'ask_for_changes', 'quick_fix', 'recover_landing', // recover_landing: the automatic landing's recovery (src/execution/auto-land-recovery.ts)
 ] as const;
 export type JobAction = (typeof JOB_ACTIONS)[number];
 
@@ -156,6 +156,7 @@ export const JOB_TRANSITIONS: readonly JobTransition[] = Object.freeze([
   ...rows('say', ['awaiting_review', 'needs_human', 'ready_for_human_review', 'handed_over'], ['working']),
   ...rows('ask_for_changes', ['handed_over'], ['needs_human']),
   ...rows('quick_fix', ['ready_for_human_review', 'handed_over'], ['working']), // sf quickfix (src/quick-fix.ts)
+  ...rows('recover_landing', ['pushed'], ['working']), // a pushed job whose merge check failed twice or conflicted: main merged in, a Fix
 ].map((row) => Object.freeze(row)));
 
 // Every refusal of checkTransition in this process; nothing clears it.
@@ -241,10 +242,8 @@ const jobSchema = z.strictObject({
   prepared_commit: commit.nullable().default(null),
   // Number of MR preparation turns started.
   mr_attempts: z.number().int().min(0).default(0),
-  // Whether the MR preparation in progress ran a conflict turn: set before the conflict
-  // prompt is sent, cleared when the resolved iteration goes back to review and when MR preparation
-  // starts. Its resolution is applied before the job goes back to review, so a stop in between
-  // leaves code no reviewer saw: no Retry then.
+  // Whether the MR preparation in progress ran a conflict turn: set before the conflict prompt is sent, cleared when the resolved iteration
+  // goes back to review and when MR preparation starts. Its resolution is applied before the job goes back to review, so a stop in between leaves code no reviewer saw: no Retry then.
   mr_conflict_turn: z.boolean().default(false),
   state: z.enum(JOB_STATES),
   // Number of published iterations.
@@ -303,10 +302,8 @@ const jobSchema = z.strictObject({
   })).optional(),
   // While paused or waiting_limit: the state the job was paused in, what was interrupted, and when.
   paused: z.strictObject({ from: z.enum(PAUSABLE_STATES), step: z.enum(PAUSE_STEPS).nullable(), at: timestamp }).optional(),
-  // While waiting_limit: whose usage limit the session hit and when the run queue goes on
-  // (the parsed reset, else paused.at + 30 minutes); reset_seen once that time passed under the
-  // rule wait (the user resumes), with when the user was told. kind login: an expired Claude login
-  // (paused.at + 2 minutes); absent: a usage limit.
+  // While waiting_limit: whose usage limit the session hit and when the run queue goes on (the parsed reset, else paused.at + 30 minutes); reset_seen once
+  // that time passed under the rule wait (the user resumes), with when the user was told. kind login: an expired Claude login (paused.at + 2 minutes); absent: a usage limit.
   limit: z.strictObject({
     provider: z.enum(['claude', 'codex']),
     resets_at: timestamp,
@@ -341,6 +338,8 @@ const jobSchema = z.strictObject({
   // While a quick fix runs (sf quickfix, src/quick-fix.ts): where it came from, its baseline tree, the paths accepted before it.
   quick_fix: quickFixSchema.optional(),
   clean: cleanSchema.optional(),
+  // While the automatic landing recovers a pushed job (src/execution/auto-land-recovery.ts): its landing, the pushed commit, the merged base, the commit the Clean commit sits on (null before the merge), the merge request the push must still match.
+  landing_recovery: z.strictObject({ landing_id: z.string().regex(/^[0-9a-f]{64}$/), pushed_sha: commit, base_sha: commit, fix_parent_sha: commit.nullable(), mr: z.strictObject({ host: z.enum(['github', 'gitlab']), number: z.number().int().min(1), url: z.string().min(1) }) }).optional(),
   // The merge request the factory opened on the Git host, from pushed on; null before.
   mr: z.strictObject({
     host: z.enum(['github', 'gitlab']),
@@ -506,8 +505,9 @@ export type SimplifyRecord =
       model: string | null;
       started_at: string;
       ended_at: string;
-      // When the user skipped the suggestions (sf accept on simplify_offered); absent otherwise.
+      // When the suggestions were skipped (sf accept on simplify_offered, or the automatic landing's rule); absent otherwise.
       skipped_at?: string;
+      skipped_by?: 'rule'; // the automatic landing's rule skipped them (src/execution/reviews.ts); absent: the user
     }
   | { reviewer: string; error: string; started_at: string; ended_at: string };
 

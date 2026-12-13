@@ -92,6 +92,8 @@ export interface ReadyPorts {
 // counted from the protected base, so the parts below count too. The worktree stays.
 // A quick fix's record goes here, either way; one from handed_over hands over again whatever
 // those settings say: the user had this change in the checkout, and the fix added no sensitive path.
+// A branch the automatic landing recovers (landing_recovery) is never handed over: it is ready again,
+// with a fresh readiness, for the landing's next pass (handoff_skipped landing_recovery).
 export async function readyStep(ports: ReadyPorts, job: Job, cwd: string, workspace: Workspace, mrText: string): Promise<void> {
   // core: the job store port Core implements (the call form the transitions test finds).
   const { store: core, settings } = ports;
@@ -103,7 +105,10 @@ export async function readyStep(ports: ReadyPorts, job: Job, cwd: string, worksp
   // The registry as it is now (its handoff may have changed while the job ran); when it cannot be
   // read, the setting from the job's start (the hand-over then answers the checkout's problem).
   const own = (await settings.resolve(job.workspace).catch(() => workspace)).handoff;
-  const skip = job.quick_fix?.from === 'handed_over' ? undefined
+  // A branch the automatic landing recovers is ready for its next landing, fresh, never handed over
+  // (src/execution/auto-land-recovery.ts): its push goes on top of what was pushed.
+  const skip = job.landing_recovery !== undefined ? { code: 'landing_recovery', message: 'The automatic landing pushes the recovered branch; it is not handed over.' }
+    : job.quick_fix?.from === 'handed_over' ? undefined
     : handoffOffNotice(own, settings.config.handoff, job.ticket) ?? (sitsOnPart(job) ? await partHandoffSensitive(cwd, targetBranch(job), tip, settings.config.sensitivePaths)
       : await handoffSensitive(cwd, job.target_commit!, tip, settings.config.sensitivePaths));
   // A workflow job's gate: the commit settled, the hand-over begun when due (its attempt recorded by it).

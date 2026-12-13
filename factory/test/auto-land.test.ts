@@ -1,0 +1,1908 @@
+// SF-405: sf serve lands the factory's own ready jobs (src/execution/auto-land.ts) and recovers a
+// pushed branch whose merge check failed or conflicted (src/execution/auto-land-recovery.ts): the
+// opt-in and its workspace, the landing records and the claim, eligibility and its order, the
+// landing against fake ports and a local origin, the retry's timing, cancellation, the forge's
+// error with and without the base's proof, the archive's replay, the planner wait and the update's
+// holds; the recovery's Git (main merged in, the merge conflict turn, the one Clean commit, the
+// plain push's checks) against a local origin and the fake forge; the merge check's observer, the
+// Stream, the notifications and Goals.
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
+import { after, test } from 'node:test';
+import { FactoryError } from '../src/errors.js';
+import { type Forge } from '../src/forge.js';
+import { GoalsRecords } from '../src/goals-records.js';
+import { checkTransition, type Job, type JobState, JobStore, now } from '../src/jobs.js';
+import { lineEntries, streamContext } from '../src/job-stream.js';
+import { MergeChecks, OBSERVED_TAIL_LINES, type MergeCheckObservation } from '../src/merge-check.js';
+import { commitOnPushedBranch } from '../src/mr.js';
+import { landingNotification, landingNotifier } from '../src/notify.js';
+import { activityFile, plannerActivity, plannerSession, recordLink, removeRecord, sessionFile } from '../src/planner-session.js';
+import { parseRegistry, resolveWorkspace, saveRegistry, type Workspace } from '../src/registry.js';
+import type { IdleOutcome, ImplementerSession } from '../src/session.js';
+import { runLandingUpdate, smokeAfterRestart, type UpdateOptions } from '../src/update.js';
+import { describeEvent } from '../src/watch.js';
+import {
+  AutoLand, type AutoLandPorts, checkLandingFence, claimLanding, CONTINUES_REFUSAL, landingId, landingPath, type LandingRecord, listLandings, readLanding,
+  writeLanding, PLANNER_QUIET_MS, UPDATE_CAP_MS, CHECK_RETRY_CAP_MS, UPDATER_START_MS,
+} from '../src/execution/auto-land.js';
+import { ownHold, serveStartHolds } from '../src/execution/auto-land-holds.js';
+import { claimStart } from '../src/execution/auto-land-start.js';
+import { checkRecoveryPush, commitMerge, LANDING_FIX_FILE, LandingRecovery, mergeBase, recoveryFix } from '../src/execution/auto-land-recovery.js';
+import type { JobStorePort, LockPort, SettingsPort } from '../src/execution/ports.js';
+import type { Live } from '../src/execution/shared.js';
+import { chmod, lstat, readdir } from 'node:fs/promises';
+import type { Config } from '../src/config.js';
+import { Execution } from '../src/execution.js';
+import { attachCommandResult, type CommandRun, recordCommandRun } from '../src/execution/test-result-hooks.js';
+import { readyStep } from '../src/execution/workflow-dispatch-adapters.js';
+import { messageText, mrMessage } from '../src/mr.js';
+import { stateNotifier } from '../src/notify.js';
+import { OutputTail } from '../src/result-evidence.js';
+import { resultPath, writeResult } from '../src/review-result-store.js';
+import type { ResultFinding, ReviewResult } from '../src/review-results.js';
+import { runnerLauncher } from '../src/runner.js';
+import { Setup } from '../src/setup.js';
+import { Stats } from '../src/stats.js';
+import type { TestsRecord } from '../src/test-command.js';
+import { startFakeForge, type FakeForge } from './support/fake-forge.js';
+import { call, FAKE, fakeBwrapBin, newEnv, newRepo, processEnv, putTask as putHarnessTask, reviewScript, script, serve, stop } from './support/harness.js';
+
+const root = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), 'sf-auto-land-'));
+after(() => rm(root, { recursive: true, force: true }));
+let counter = 0;
+const fresh = async (name: string): Promise<string> => {
+  counter += 1;
+  const dir = join(root, `${name}-${counter}`);
+  await mkdir(dir, { recursive: true });
+  return dir;
+};
+
+const WS = 'software-factory';
+// A path the scrub removes (Claude Code's credentials file, scrubCredentials), so the scrubbing is tested without any key in the file.
+const CREDENTIALS_PATH = '/home/someone/.claude/.credentials.json';
+const T0 = '2026-12-13T09:00:00.000Z';
+const ID = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false'];
+const git = (cwd: string, ...args: string[]): string => execFileSync('git', [...ID, ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+
+// A checkout cloned from a bare origin whose main has README.md; the branch SF-1-x with one commit
+// (feature.txt, and README.md as readme when given) pushed. Local identity set for the factory's own Git.
+async function world(readme?: string): Promise<{ repo: string; bare: string; sha: string; pusher: string; moveMain: (file: string, text: string) => string }> {
+  const dir = await fresh('world');
+  const seed = join(dir, 'seed');
+  await mkdir(seed);
+  git(seed, 'init', '-q', '-b', 'main');
+  await writeFile(join(seed, 'README.md'), 'hello\n');
+  git(seed, 'add', '.');
+  git(seed, 'commit', '-q', '-m', 'initial');
+  const bare = join(dir, 'origin.git');
+  execFileSync('git', ['clone', '-q', '--bare', seed, bare]);
+  const repo = join(dir, 'repo');
+  execFileSync('git', ['clone', '-q', bare, repo]);
+  for (const [key, value] of [['user.name', 't'], ['user.email', 't@example.invalid'], ['gc.auto', '0'], ['maintenance.auto', 'false']]) {
+    git(repo, 'config', key!, value!);
+  }
+  git(repo, 'checkout', '-q', '-b', 'SF-1-x');
+  await writeFile(join(repo, 'feature.txt'), 'feature\n');
+  if (readme !== undefined) {
+    await writeFile(join(repo, 'README.md'), readme);
+  }
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-q', '-m', 'feat(SF-1): The feature');
+  git(repo, 'push', '-q', 'origin', 'SF-1-x');
+  const sha = git(repo, 'rev-parse', 'HEAD').trim();
+  git(repo, 'checkout', '-q', 'main');
+  const pusher = join(dir, 'pusher');
+  execFileSync('git', ['clone', '-q', bare, pusher]);
+  const moveMain = (file: string, text: string): string => {
+    execFileSync('sh', ['-c', 'printf "%s" "$1" > "$2"', 'sh', text, file], { cwd: pusher });
+    git(pusher, 'add', file);
+    git(pusher, 'commit', '-q', '-m', `chore: ${file}`);
+    git(pusher, 'push', '-q', 'origin', 'main');
+    return git(pusher, 'rev-parse', 'HEAD').trim();
+  };
+  return { repo, bare, sha, pusher, moveMain };
+}
+
+const SHA = 'a'.repeat(40);
+const MR = { host: 'github' as const, number: 7, url: 'https://github.com/acme/factory/pull/7', state: 'open' as const };
+
+function jobOf(extra: Partial<Job> = {}): Job {
+  return {
+    workspace: WS, ticket: 'SF-1', branch: 'SF-1-x', base: 'main', continues: null, builds_on: null, builds_on_commit: null, base_commit: null, target_commit: null,
+    worktree: null, prepared_commit: SHA, mr_attempts: 1, mr_conflict_turn: false, fixes: 0, gate_fixes: 0, gate_tokens: 0, state: 'ready_for_human_review',
+    iteration: 1, session_id: null, mr: null, created_at: T0, updated_at: T0, ...extra,
+  };
+}
+
+// A job written with its state events: each [from, to, iteration, ts].
+async function putJob(jobs: JobStore, job: Job, events: Array<[JobState | null, JobState, number, string]>): Promise<void> {
+  await jobs.write(job);
+  for (const [from, to, iteration, ts] of events) {
+    await jobs.appendEvent(job.workspace, job.ticket, { ts, iteration, state: { from, to } });
+  }
+}
+
+async function putTask(checkout: string, ticket: string, extra = ''): Promise<void> {
+  await mkdir(join(checkout, '.software-factory'), { recursive: true });
+  await writeFile(join(checkout, '.software-factory', `${ticket}.md`), `---\nticket: ${ticket}\ntitle: The feature\nbase: main\n${extra}---\n\n# ${ticket}: The feature\n\nDo it.\n`);
+}
+
+async function events(jobs: JobStore, ticket = 'SF-1'): Promise<Array<Record<string, unknown>>> {
+  const text = await readFile(jobs.eventsPath(WS, ticket), 'utf8').catch(() => '');
+  return text.trim().split('\n').filter((line) => line !== '').map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
+const autoLandEvents = async (jobs: JobStore, ticket = 'SF-1'): Promise<Array<[unknown, unknown]>> =>
+  (await events(jobs, ticket)).filter((event) => event.type === 'auto_land').map((event) => [event.action, event.detail]);
+
+// AutoLand with the evidence taken as given (the evidence has its own test).
+class Evidenced extends AutoLand {
+  override async evidence(): Promise<string | undefined> {
+    return undefined;
+  }
+}
+
+interface Rig {
+  state: string;
+  jobs: JobStore;
+  workspace: Workspace;
+  calls: string[];
+  notes: Array<[string, string]>;
+  // The holds the landing took, and the run queue's hold as it is now (RunQueue's rules: taken only when free, released only while still the same).
+  holds: string[];
+  queue: { reason: string | null };
+  spawned: string[];
+  recovered: Array<{ landing_id: string; fix: string }>;
+  clock: { now: number };
+  load: { value: number };
+  ports(over?: Partial<AutoLandPorts>): AutoLandPorts;
+}
+
+// The ports of the automatic landing with fakes for the merge request, the archive and the rest; the
+// merge passes unless the test's merge port says otherwise.
+async function rig(checkout?: string): Promise<Rig> {
+  const state = await fresh('state');
+  const jobs = new JobStore(state);
+  const workspace: Workspace = { name: WS, readCheckout: checkout ?? state, workCheckout: checkout ?? state, autoLand: true };
+  const r: Omit<Rig, 'ports'> = { state, jobs, workspace, calls: [], notes: [], holds: [], queue: { reason: null }, spawned: [], recovered: [], clock: { now: Date.parse('2026-12-13T10:00:00.000Z') }, load: { value: 0 } };
+  const ports = (over: Partial<AutoLandPorts> = {}): AutoLandPorts => ({
+    stateDir: state, jobs, locks: { locked: (work) => work(), gitLocked: (_name, work) => work() },
+    resolve: async (name) => (name === WS ? workspace : { ...workspace, name, autoLand: undefined }),
+    createMergeRequest: async (w, t, landing) => {
+      r.calls.push(`create ${landing.id.slice(0, 8)}`);
+      const job = (await jobs.read(w, t))!;
+      await jobs.write({ ...job, state: 'pushed', mr: MR });
+      return { state: 'pushed', branch: job.branch, mr: { ...MR, reused: false } };
+    },
+    mergeMergeRequest: async (w, t, landing) => {
+      r.calls.push(`merge ${landing.sha.slice(0, 8)}`);
+      landing.onOutcome({ outcome: 'passed', diagnostic: undefined, outputTail: [] });
+      const job = (await jobs.read(w, t))!;
+      const mr = { ...MR, state: 'merged' as const, merge_commit: 'c'.repeat(40) };
+      await jobs.write({ ...job, mr });
+      return { mr };
+    },
+    markLanded: async (job) => {
+      r.calls.push('mark');
+      return job;
+    },
+    archive: async (w, t) => {
+      r.calls.push('archive');
+      const name = await jobs.archive(w, t);
+      return { archived: `jobs/${w}/${name}`, branch: 'SF-1-x' };
+    },
+    archiveTask: async () => {
+      r.calls.push('archive task');
+    },
+    recover: async (_w, _t, request) => {
+      r.recovered.push(request);
+    },
+    dependencyStates: async (refs) => refs.map((ref) => ({ ...ref, state: 'merged' as const })),
+    updating: () => false,
+    queueHeld: async () => false,
+    holdIfFree: async (reason) => {
+      if (r.queue.reason !== null) {
+        return r.queue.reason === reason ? 'own' : 'other';
+      }
+      r.holds.push((r.queue.reason = reason));
+      return 'taken';
+    },
+    releaseIfOwn: async (reason) => (r.queue.reason === reason ? ((r.queue.reason = null), true) : false),
+    replaceHoldIfOwn: async (own, failure) => {
+      if (r.queue.reason !== null && r.queue.reason !== own && r.queue.reason !== failure) {
+        return 'other';
+      }
+      const was = r.queue.reason !== null;
+      r.holds.push((r.queue.reason = failure));
+      return was ? 'replaced' : 'taken';
+    },
+    holdReason: async () => r.queue.reason,
+    plannerActivity: async () => undefined,
+    spawnUpdater: (id) => {
+      r.spawned.push(id);
+    },
+    updaterAlive: () => true,
+    notify: (_w, _t, action, detail) => {
+      r.notes.push([action, detail]);
+    },
+    remoteTip: async () => SHA,
+    baseContains: async () => false,
+    clock: () => r.clock.now,
+    load: () => r.load.value,
+    parallelism: () => 4,
+    log: () => undefined,
+    ...over,
+  });
+  return { ...r, ports };
+}
+
+const READY: Array<[JobState | null, JobState, number, string]> = [[null, 'starting', 0, T0], ['preparing_mr', 'ready_for_human_review', 1, '2026-12-13T09:30:00.000Z']];
+
+test('auto_land: off by default, only the workspace software-factory without product may set it, and resolveWorkspace exposes it', async () => {
+  const checkout = await fresh('reg');
+  git(checkout, 'init', '-q', '-b', 'main');
+  const config = await fresh('reg-config');
+  assert.throws(() => parseRegistry(JSON.stringify({ workspaces: { app: { read_checkout: checkout, auto_land: true } } })),
+    (error: unknown) => error instanceof FactoryError && error.code === 'registry_invalid' && /workspaces\.app\.auto_land: auto_land is only for the workspace software-factory without product/.test(error.message));
+  assert.throws(() => parseRegistry(JSON.stringify({ workspaces: { [WS]: { read_checkout: checkout, product: true, auto_land: true } } })),
+    (error: unknown) => error instanceof FactoryError && error.code === 'registry_invalid');
+  await saveRegistry({ workspaces: { [WS]: { read_checkout: checkout } } }, config);
+  assert.equal((await resolveWorkspace(WS, config)).autoLand, undefined);
+  await saveRegistry({ workspaces: { [WS]: { read_checkout: checkout, auto_land: false } } }, config);
+  assert.equal((await resolveWorkspace(WS, config)).autoLand, undefined);
+  await saveRegistry({ workspaces: { [WS]: { read_checkout: checkout, auto_land: true } } }, config);
+  assert.equal((await resolveWorkspace(WS, config)).autoLand, true);
+});
+
+test('a landing id is the SHA-256 of [workspace, ticket, created_at, iteration, sha]; the claim is exclusive and a link or an unreadable record leaves ownership unresolved', async () => {
+  const key = { workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 3, sha: SHA };
+  const expected = (await import('node:crypto')).createHash('sha256').update(JSON.stringify([WS, 'SF-1', T0, 3, SHA])).digest('hex');
+  assert.equal(landingId(key), expected);
+  const state = await fresh('claim');
+  const record: LandingRecord = {
+    key, status: 'pending', ready_at: T0, retries: 0, check_deadline: null, update_deadline: null, update_started_at: null, request_id: null,
+    merge_commit: null, archive_dir: null, mr: null, updater: null, steps: {}, result: null,
+  };
+  assert.equal(await claimLanding(state, expected, record), true);
+  assert.equal(await claimLanding(state, expected, record), false);
+  assert.deepEqual(await readLanding(state, expected), record);
+  // The owner fences everyone but itself; Start refuses with job_exists.
+  await assert.rejects(checkLandingFence(state, WS, 'SF-1'), (error: unknown) => error instanceof FactoryError && error.code === 'landing_in_progress');
+  await assert.rejects(checkLandingFence(state, WS, 'SF-1', undefined, 'job_exists'), (error: unknown) => error instanceof FactoryError && error.code === 'job_exists');
+  await checkLandingFence(state, WS, 'SF-1', expected);
+  await checkLandingFence(state, WS, 'SF-2');
+  await writeLanding(state, expected, { ...record, status: 'finished' });
+  await checkLandingFence(state, WS, 'SF-1');
+  // A link in place of a record is unreadable; a link in place of the folder too.
+  const other = 'b'.repeat(64);
+  await symlink(join(state, 'auto-land', `${expected}.json`), join(state, 'auto-land', `${other}.json`));
+  assert.deepEqual((await listLandings(state)).unreadable, [other]);
+  // Unresolved ownership fails closed: every ticket's fence refuses, Start with job_exists.
+  await assert.rejects(checkLandingFence(state, WS, 'SF-9'), (error: unknown) => error instanceof FactoryError && error.code === 'landing_in_progress' && /cannot be read/.test(error.message));
+  await assert.rejects(checkLandingFence(state, WS, 'SF-9', undefined, 'job_exists'), (error: unknown) => error instanceof FactoryError && error.code === 'job_exists');
+  // The exclusive create never writes through the link.
+  assert.equal(await claimLanding(state, other, record), false);
+  assert.equal((await readLanding(state, expected))!.status, 'finished');
+  const linked = await fresh('claim-link');
+  await symlink(state, join(linked, 'auto-land'));
+  assert.deepEqual((await listLandings(linked)).unreadable, ['auto-land']);
+  await assert.rejects(checkLandingFence(linked, WS, 'SF-1'), (error: unknown) => error instanceof FactoryError && error.code === 'landing_in_progress');
+  await assert.rejects(claimLanding(linked, expected, record), (error: unknown) => error instanceof FactoryError && error.code === 'landing_dir_unsafe');
+  // Records of every id length the spec allows: a 64-hex SHA-256 OID too.
+  const long = { ...key, sha: 'f'.repeat(64) };
+  assert.equal(await claimLanding(state, landingId(long), { ...record, key: long }), true);
+});
+
+test('a records folder that cannot be inspected (EACCES on its listing, or on its lstat through the state folder) is unresolved ownership: every fence refuses; only ENOENT is no folder', async () => {
+  const state = await fresh('eacces');
+  await checkLandingFence(state, WS, 'SF-1'); // no folder: nothing owns the ticket
+  const dir = join(state, 'auto-land');
+  await mkdir(dir, { mode: 0o700 });
+  const refused = (error: unknown): boolean => error instanceof FactoryError && error.code === 'landing_in_progress' && /cannot be read/.test(error.message);
+  try {
+    await chmod(dir, 0o000); // lstat works, the listing fails
+    assert.deepEqual(await listLandings(state), { records: [], unreadable: ['auto-land'] });
+    await assert.rejects(checkLandingFence(state, WS, 'SF-1'), refused);
+  } finally {
+    await chmod(dir, 0o700);
+  }
+  const inner = join(state, 'inner');
+  await mkdir(join(inner, 'auto-land'), { recursive: true });
+  try {
+    await chmod(inner, 0o600); // no search permission: the folder's own lstat fails with EACCES
+    assert.deepEqual(await listLandings(inner), { records: [], unreadable: ['auto-land'] });
+    await assert.rejects(checkLandingFence(inner, WS, 'SF-1', undefined, 'job_exists'), (error: unknown) => error instanceof FactoryError && error.code === 'job_exists');
+  } finally {
+    await chmod(inner, 0o700);
+  }
+});
+
+test('eligibility: the opted-in workspace, ready or pushed in the current iteration, not from handed_over, no cut-off hand-over, lands_after merged; oldest readiness first, then ticket', async () => {
+  const r = await rig();
+  await putTask(r.state, 'SF-1');
+  await putTask(r.state, 'SF-2');
+  await putTask(r.state, 'SF-3', 'lands_after: [SF-1]\n');
+  await putJob(r.jobs, jobOf(), READY);
+  await putJob(r.jobs, jobOf({ ticket: 'SF-2', branch: 'SF-2-x' }), [[null, 'starting', 0, T0], ['preparing_mr', 'ready_for_human_review', 1, '2026-12-13T09:10:00.000Z']]);
+  await putJob(r.jobs, jobOf({ ticket: 'SF-3', branch: 'SF-3-x' }), [[null, 'starting', 0, T0], ['preparing_mr', 'ready_for_human_review', 1, '2026-12-13T09:05:00.000Z']]);
+  // Excluded: pushed from handed_over; readiness of an older iteration; a cut-off hand-over step; another workspace.
+  await putJob(r.jobs, jobOf({ ticket: 'SF-4', branch: 'SF-4-x', state: 'pushed', mr: MR }), [[null, 'starting', 0, T0], ['handed_over', 'pushed', 1, T0]]);
+  await putJob(r.jobs, jobOf({ ticket: 'SF-5', branch: 'SF-5-x', iteration: 2 }), [[null, 'starting', 0, T0], ['preparing_mr', 'ready_for_human_review', 1, T0]]);
+  await putJob(r.jobs, jobOf({ workspace: 'app', ticket: 'SF-6', branch: 'SF-6-x' }), []);
+  await r.jobs.appendEvent('app', 'SF-6', { ts: T0, iteration: 1, state: { from: 'preparing_mr', to: 'ready_for_human_review' } });
+  const pending = new Set(['SF-1']);
+  const land = new Evidenced(r.ports({ dependencyStates: async (refs) => refs.map((ref) => ({ ...ref, state: pending.has(ref.ticket) ? 'running' as const : 'merged' as const })) }));
+  // SF-3 waits for SF-1 (lands_after); SF-2 is ready before SF-1.
+  assert.deepEqual((await land.candidates()).map((candidate) => candidate.job.ticket), ['SF-2', 'SF-1']);
+  pending.clear();
+  assert.deepEqual((await land.candidates()).map((candidate) => candidate.job.ticket), ['SF-3', 'SF-2', 'SF-1']);
+  // Off in the registry: nothing.
+  r.workspace.autoLand = undefined;
+  assert.deepEqual(await land.candidates(), []);
+});
+
+test('a job that continues another ticket\'s merge request is not landed: reported once per revision, again for a new iteration', async () => {
+  const r = await rig();
+  await putTask(r.state, 'SF-1');
+  await putJob(r.jobs, jobOf({ continues: 'release' }), READY);
+  const land = new Evidenced(r.ports());
+  await land.pass();
+  await land.pass();
+  assert.deepEqual(await autoLandEvents(r.jobs), [['refused', CONTINUES_REFUSAL]]);
+  assert.deepEqual(r.notes, [['refused', CONTINUES_REFUSAL]]);
+  assert.deepEqual(r.calls, []);
+  const job = (await r.jobs.read(WS, 'SF-1'))!;
+  await putJob(r.jobs, { ...job, iteration: 2, prepared_commit: 'b'.repeat(40) }, [['preparing_mr', 'ready_for_human_review', 2, '2026-12-13T09:40:00.000Z']]);
+  await land.pass();
+  assert.deepEqual((await autoLandEvents(r.jobs)).map(([action]) => action), ['refused', 'refused']);
+  assert.deepEqual((await listLandings(r.state)).records, []);
+});
+
+test('evidence: a job whose iteration lacks the reviewed tree stays with the user, logged once, with no refusal reported', async () => {
+  const r = await rig();
+  await putTask(r.state, 'SF-1');
+  await putJob(r.jobs, jobOf(), READY);
+  const logged: string[] = [];
+  const land = new AutoLand(r.ports({ log: (line) => logged.push(line) }));
+  await land.pass();
+  await land.pass();
+  assert.deepEqual(logged, ['software-factory/SF-1: not landed by itself: the reviewed iteration has no recorded tree.']);
+  assert.deepEqual([await autoLandEvents(r.jobs), r.notes, r.calls], [[], [], []]);
+  assert.deepEqual((await listLandings(r.state)).records, []);
+});
+
+test('a landing merged before sf serve stopped (its record still pending) is marked once and archived on the next pass, not refused', async () => {
+  const r = await rig();
+  await putJob(r.jobs, jobOf({ state: 'pushed', mr: { ...MR, state: 'merged', merge_commit: 'c'.repeat(40) } }), []);
+  const key = { workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: SHA };
+  const id = landingId(key);
+  await writeLanding(r.state, id, {
+    key, status: 'pending', ready_at: T0, retries: 0, check_deadline: null, update_deadline: null, update_started_at: null, request_id: null,
+    merge_commit: null, archive_dir: null, mr: { host: MR.host, number: MR.number, url: MR.url }, updater: null, steps: {}, result: null,
+  });
+  await new Evidenced(r.ports()).pass();
+  assert.deepEqual(r.calls, ['mark', 'archive']);
+  assert.equal((await readLanding(r.state, id))!.status, 'planner_wait');
+  assert.deepEqual(r.notes.map(([action]) => action), ['archived']);
+});
+
+test('a ready job lands: push and merge request, origin\'s branch checked, merged, marked once, archived; then the planner wait and the updater; one record owns the slot throughout', async () => {
+  const r = await rig();
+  await putTask(r.state, 'SF-1');
+  await putJob(r.jobs, jobOf(), READY);
+  await putTask(r.state, 'SF-2');
+  await putJob(r.jobs, jobOf({ ticket: 'SF-2', branch: 'SF-2-x' }), [[null, 'starting', 0, T0], ['preparing_mr', 'ready_for_human_review', 1, '2026-12-13T09:50:00.000Z']]);
+  let quietSince = r.clock.now;
+  const land = new Evidenced(r.ports({ plannerActivity: async () => quietSince }));
+  await land.pass();
+  const id = landingId({ workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: SHA });
+  assert.deepEqual(r.calls, [`create ${id.slice(0, 8)}`, `merge ${SHA.slice(0, 8)}`, 'mark', 'archive']);
+  let record = (await readLanding(r.state, id))!;
+  assert.equal(record.status, 'planner_wait');
+  assert.deepEqual(record.mr, { host: MR.host, number: MR.number, url: MR.url });
+  assert.equal(record.merge_commit, 'c'.repeat(40));
+  assert.match(record.archive_dir!, /^jobs\/software-factory\/SF-1\.\d{8}T\d{6}Z$/);
+  assert.equal(record.update_deadline, new Date(r.clock.now + UPDATE_CAP_MS).toISOString());
+  // The archived event went with the job; the other ready job waits while the slot is owned.
+  const archived = record.archive_dir!.split('/').at(-1)!;
+  assert.deepEqual((await events(r.jobs, archived)).filter((event) => event.type === 'auto_land').map((event) => event.action), ['archived']);
+  await land.pass();
+  assert.equal(r.calls.filter((call) => call.startsWith('create')).length, 1);
+  assert.deepEqual(r.spawned, []);
+  // Ten quiet planner minutes: the updater, once.
+  r.clock.now += PLANNER_QUIET_MS;
+  await land.pass();
+  await land.pass();
+  assert.deepEqual(r.spawned, [id]);
+  record = (await readLanding(r.state, id))!;
+  assert.equal(record.update_started_at, new Date(r.clock.now).toISOString());
+  // The landing's own hold, taken before the spawn, holds the queue through the whole update.
+  assert.deepEqual([r.holds, r.queue.reason], [[ownHold(record, id)], ownHold(record, id)]);
+  // The updater takes the record and installs; the next pass finishes it and claims SF-2.
+  await writeLanding(r.state, id, { ...record, status: 'updating', updater: { pid: 1, start: 'x' }, result: { code: 'updated', reason: 'The install is updated and its smoke passed.' } });
+  quietSince = 0;
+  await land.pass();
+  assert.equal((await readLanding(r.state, id))!.status, 'finished');
+  assert.deepEqual([r.holds.length, r.queue.reason], [1, null]); // released with the outcome applied
+  assert.deepEqual(r.notes.map(([action]) => action), ['archived', 'updated', 'archived']);
+  assert.equal(r.calls.filter((call) => call.startsWith('create')).length, 2);
+});
+
+test('passes are serialized: a pass asked during a landing runs once more after it, never beside it', async () => {
+  const r = await rig();
+  await putTask(r.state, 'SF-1');
+  await putJob(r.jobs, jobOf(), READY);
+  let release: () => void = () => undefined;
+  let started: () => void = () => undefined;
+  const merging = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  let running = 0;
+  let most = 0;
+  const base = r.ports();
+  const land = new Evidenced(r.ports({
+    mergeMergeRequest: async (w, t, landing) => {
+      running += 1;
+      most = Math.max(most, running);
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      started();
+      await held;
+      running -= 1;
+      return base.mergeMergeRequest(w, t, landing);
+    },
+  }));
+  const first = land.pass();
+  // The landing is inside its merge: the next passes are asked while it runs.
+  await merging;
+  const second = land.pass();
+  const third = land.pass();
+  release();
+  await Promise.all([first, second, third]);
+  assert.equal(most, 1);
+  assert.equal(r.calls.filter((call) => call.startsWith('create')).length, 1);
+});
+
+test('the claim is atomic: a job that changed between the eligibility and the claim, or a ticket owned meanwhile, is not claimed', async () => {
+  const r = await rig();
+  await putTask(r.state, 'SF-1');
+  await putJob(r.jobs, jobOf(), READY);
+  const land = new Evidenced(r.ports({
+    locks: {
+      locked: async (work) => {
+        // A Fix lands between the read and the lock: the job is working on iteration 2.
+        const job = (await r.jobs.read(WS, 'SF-1'))!;
+        await r.jobs.write({ ...job, state: 'working', iteration: 2, prepared_commit: null });
+        return work();
+      },
+      gitLocked: (_name, work) => work(),
+    },
+  }));
+  await land.pass();
+  assert.deepEqual((await listLandings(r.state)).records, []);
+  assert.deepEqual(r.calls, []);
+});
+
+test('a failed check waits for a calm machine (or 30 minutes) and retries once; a second failure sends the recovery with its diagnostic and 60-line tail', async () => {
+  const r = await rig();
+  await putTask(r.state, 'SF-1');
+  await putJob(r.jobs, jobOf({ state: 'pushed', mr: MR }), [[null, 'starting', 0, T0], ['ready_for_human_review', 'pushed', 1, T0]]);
+  const tail = Array.from({ length: OBSERVED_TAIL_LINES }, (_, index) => `line ${index + 41}`);
+  let merges = 0;
+  r.load.value = 9;
+  const land = new Evidenced(r.ports({
+    mergeMergeRequest: async (_w, _t, landing) => {
+      merges += 1;
+      landing.onOutcome({ outcome: 'failed', diagnostic: 'npm test failed (exit 1)', outputTail: tail });
+      throw new FactoryError('mr_check_failed', 'The merge check failed.');
+    },
+  }));
+  await land.pass();
+  const id = landingId({ workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: SHA });
+  let record = (await readLanding(r.state, id))!;
+  assert.deepEqual([record.status, record.retries, record.check_deadline], ['retry_wait', 0, new Date(r.clock.now + CHECK_RETRY_CAP_MS).toISOString()]);
+  // Busy: no retry; the load is sampled at most every 30 s.
+  r.clock.now += 10_000;
+  await land.pass();
+  assert.equal(merges, 1);
+  r.load.value = 1;
+  await land.pass();
+  assert.equal(merges, 1, 'sampled again only after 30 s');
+  r.clock.now += 30_000;
+  await land.pass();
+  assert.equal(merges, 2);
+  record = (await readLanding(r.state, id))!;
+  assert.deepEqual([record.status, record.result?.code], ['finished', 'recovery']);
+  assert.equal(r.recovered.length, 1);
+  assert.equal(r.recovered[0]!.landing_id, id);
+  assert.match(r.recovered[0]!.fix, /failed twice/);
+  assert.match(r.recovered[0]!.fix, /npm test failed \(exit 1\)/);
+  assert.ok(r.recovered[0]!.fix.includes(tail.join('\n')));
+  // One retry event per retry; the Fix kept beside the record for a dispatch after a restart.
+  assert.deepEqual((await autoLandEvents(r.jobs)).map(([action]) => action), ['retry', 'recovery']);
+  assert.equal(await readFile(join(r.state, 'auto-land', `${id}.json.fix`), 'utf8'), r.recovered[0]!.fix);
+});
+
+test('the retry runs at the 30-minute cap whatever the load', async () => {
+  const r = await rig();
+  await putTask(r.state, 'SF-1');
+  await putJob(r.jobs, jobOf({ state: 'pushed', mr: MR }), [[null, 'starting', 0, T0], ['ready_for_human_review', 'pushed', 1, T0]]);
+  let merges = 0;
+  r.load.value = 99;
+  const land = new Evidenced(r.ports({
+    mergeMergeRequest: async (_w, _t, landing) => {
+      merges += 1;
+      landing.onOutcome({ outcome: 'timed_out', diagnostic: 'timed out', outputTail: [] });
+      throw new FactoryError('mr_check_failed', 'timed out');
+    },
+  }));
+  await land.pass();
+  r.clock.now += CHECK_RETRY_CAP_MS - 1;
+  await land.pass();
+  assert.equal(merges, 1);
+  r.clock.now += 1;
+  await land.pass();
+  assert.equal(merges, 2);
+});
+
+test('a conflict goes to the recovery at once; a cancelled check leaves the job pushed and releases the revision', async () => {
+  const r = await rig();
+  await putTask(r.state, 'SF-1');
+  await putJob(r.jobs, jobOf({ state: 'pushed', mr: MR }), [[null, 'starting', 0, T0], ['ready_for_human_review', 'pushed', 1, T0]]);
+  const land = new Evidenced(r.ports({
+    mergeMergeRequest: async (_w, _t, landing) => {
+      landing.onOutcome({ outcome: 'conflict', diagnostic: 'The merge conflicted in README.md.', outputTail: [] });
+      throw new FactoryError('mr_check_failed', 'conflict');
+    },
+  }));
+  await land.pass();
+  assert.equal(r.recovered.length, 1);
+  assert.match(r.recovered[0]!.fix, /conflicted with the base/);
+
+  const c = await rig();
+  await putTask(c.state, 'SF-1');
+  await putJob(c.jobs, jobOf({ state: 'pushed', mr: MR }), [[null, 'starting', 0, T0], ['ready_for_human_review', 'pushed', 1, T0]]);
+  const cancelled = new Evidenced(c.ports({
+    mergeMergeRequest: async (_w, _t, landing) => {
+      landing.onOutcome({ outcome: 'aborted', diagnostic: undefined, outputTail: [] });
+      throw new FactoryError('runner_stopping', 'cancelled');
+    },
+  }));
+  await cancelled.pass();
+  const id = landingId({ workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: SHA });
+  assert.deepEqual([(await readLanding(c.state, id))!.status, (await readLanding(c.state, id))!.result?.code], ['finished', 'cancelled']);
+  assert.equal((await c.jobs.read(WS, 'SF-1'))!.state, 'pushed');
+  assert.deepEqual(c.recovered, []);
+  // The revision is not attempted again.
+  await cancelled.pass();
+  assert.equal((await listLandings(c.state)).records.length, 1);
+});
+
+test('a forge error on the merge (502) lands only when origin\'s fetched base contains the attempted commit', async () => {
+  const w = await world();
+  for (const merged of [false, true]) {
+    if (merged) {
+      git(w.pusher, 'fetch', '-q', 'origin', 'SF-1-x');
+      git(w.pusher, 'merge', '-q', '--no-ff', '--no-edit', 'origin/SF-1-x');
+      git(w.pusher, 'push', '-q', 'origin', 'main');
+    }
+    const r = await rig(w.repo);
+    await putTask(w.repo, 'SF-1');
+    await putJob(r.jobs, jobOf({ state: 'pushed', mr: MR, prepared_commit: w.sha }), [[null, 'starting', 0, T0], ['ready_for_human_review', 'pushed', 1, T0]]);
+    const { baseContains: _fake, ...ports } = r.ports({
+      remoteTip: async () => w.sha,
+      mergeMergeRequest: async (_wn, _t, landing) => {
+        landing.onOutcome({ outcome: 'passed', diagnostic: undefined, outputTail: [] });
+        throw new FactoryError('mr_merge_failed', 'GitHub answered 502.');
+      },
+    });
+    await new Evidenced(ports).pass();
+    const id = landingId({ workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: w.sha });
+    const record = (await readLanding(r.state, id))!;
+    if (merged) {
+      assert.equal(record.status, 'planner_wait');
+      assert.deepEqual(r.calls.slice(-2), ['mark', 'archive']);
+    } else {
+      assert.deepEqual([record.status, record.result?.code], ['finished', 'mr_merge_failed']);
+      assert.ok(!r.calls.includes('mark'));
+    }
+  }
+});
+
+test('stale tips: origin\'s branch is not the attempted commit, so nothing is merged and the revision goes to the user', async () => {
+  const r = await rig();
+  await putTask(r.state, 'SF-1');
+  await putJob(r.jobs, jobOf({ state: 'pushed', mr: MR }), [[null, 'starting', 0, T0], ['ready_for_human_review', 'pushed', 1, T0]]);
+  await new Evidenced(r.ports({ remoteTip: async () => 'e'.repeat(40) })).pass();
+  assert.ok(!r.calls.some((call) => call.startsWith('merge')));
+  const id = landingId({ workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: SHA });
+  assert.equal((await readLanding(r.state, id))!.result?.code, 'remote_moved');
+  assert.deepEqual(r.notes.map(([action]) => action), ['refused']);
+});
+
+test('claims wait while sf update runs or the run queue is held', async () => {
+  const r = await rig();
+  await putTask(r.state, 'SF-1');
+  await putJob(r.jobs, jobOf(), READY);
+  await new Evidenced(r.ports({ updating: () => true })).pass();
+  await new Evidenced(r.ports({ queueHeld: async () => true })).pass();
+  assert.deepEqual(r.calls, []);
+});
+
+test('archive replay: a job archived before an interruption is found by its created_at and its Task file\'s move resumed', async () => {
+  const r = await rig();
+  await putJob(r.jobs, jobOf({ state: 'pushed', mr: { ...MR, state: 'merged' } }), []);
+  const name = await r.jobs.archive(WS, 'SF-1');
+  const key = { workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: SHA };
+  const id = landingId(key);
+  await writeLanding(r.state, id, {
+    key, status: 'archiving', ready_at: T0, retries: 0, check_deadline: null, update_deadline: null, update_started_at: null, request_id: null,
+    merge_commit: null, archive_dir: null, mr: null, updater: null, steps: {}, result: null,
+  });
+  await new Evidenced(r.ports()).pass();
+  const record = (await readLanding(r.state, id))!;
+  assert.deepEqual([record.status, record.archive_dir], ['planner_wait', `jobs/${WS}/${name}`]);
+  assert.deepEqual(r.calls, ['archive task']);
+});
+
+test('the planner wait: ten quiet minutes or the two-hour cap; an updater that never takes its record, a failed or interrupted update, hold the run queue', async () => {
+  const r = await rig();
+  const key = { workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: SHA };
+  const id = landingId(key);
+  const base: LandingRecord = {
+    key, status: 'planner_wait', ready_at: T0, retries: 0, check_deadline: null, update_deadline: new Date(r.clock.now + UPDATE_CAP_MS).toISOString(),
+    update_started_at: null, request_id: null, merge_commit: null, archive_dir: `jobs/${WS}/SF-1.20261213T100000Z`, mr: null, updater: null, steps: {}, result: null,
+  };
+  await writeLanding(r.state, id, base);
+  let activity = r.clock.now;
+  let alive = true;
+  const land = new Evidenced(r.ports({ plannerActivity: async () => activity, updaterAlive: () => alive }));
+  // A planner keeps working: no update until the cap.
+  for (let minutes = 0; minutes < 120; minutes += 30) {
+    activity = r.clock.now - 60_000;
+    await land.pass();
+    r.clock.now += 30 * 60_000;
+  }
+  assert.deepEqual(r.spawned, []);
+  activity = r.clock.now - 60_000;
+  await land.pass();
+  assert.deepEqual([r.spawned, r.holds], [[id], [ownHold(base, id)]]); // the landing's own hold, taken before the spawn
+  // Never taken to updating: interrupted after a minute, the own hold swapped for the failure hold.
+  r.clock.now += UPDATER_START_MS;
+  await land.pass();
+  assert.equal(r.holds.length, 2);
+  assert.match(r.holds[1]!, /update_interrupted/);
+  assert.equal(r.queue.reason, r.holds[1]);
+  assert.equal((await readLanding(r.state, id))!.result?.code, 'update_interrupted');
+  // A smoke that failed: held; an updater that died without an outcome: held (the user released the hold before each).
+  for (const [result, dead, code] of [[{ code: 'smoke_failed', reason: 'The smoke failed.' }, false, 'smoke_failed'], [null, true, 'update_interrupted']] as const) {
+    r.queue.reason = null;
+    await writeLanding(r.state, id, { ...base, status: 'updating', updater: { pid: 99999999, start: 'x' }, result });
+    alive = !dead;
+    await land.pass();
+    assert.equal((await readLanding(r.state, id))!.result?.code, code);
+  }
+  assert.equal(r.holds.length, 4);
+  assert.deepEqual(r.notes.map(([action]) => action), ['held', 'held', 'held']);
+  // A failure on a queue held already (here the last failure's, not released): no second hold, the one there stays.
+  const there = r.queue.reason;
+  await writeLanding(r.state, id, { ...base, status: 'updating', updater: { pid: 1, start: 'x' }, result: { code: 'update_failed', reason: 'The build failed.' } });
+  await land.pass();
+  assert.deepEqual([r.holds.length, r.queue.reason, r.notes.at(-1)?.[0]], [4, there, 'held']);
+  assert.match(r.notes.at(-1)![1], /held by someone else already: that hold stays as it is/);
+  // A refusal before anything was pulled (a drain that timed out) is reported, not held, and leaves the hold there as it is.
+  await writeLanding(r.state, id, { ...base, status: 'updating', updater: { pid: 1, start: 'x' }, result: { code: 'drain_timeout', reason: 'did not settle' } });
+  await land.pass();
+  assert.deepEqual([r.holds.length, r.queue.reason, r.notes.at(-1)?.[0], (await readLanding(r.state, id))!.status], [4, there, 'refused', 'finished']);
+});
+
+test('an updater that took its record past the start limit is followed, not declared interrupted', async () => {
+  const r = await rig();
+  const key = { workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: SHA };
+  const id = landingId(key);
+  await writeLanding(r.state, id, {
+    key, status: 'updating', ready_at: T0, retries: 0, check_deadline: null, update_deadline: null, update_started_at: new Date(r.clock.now - 10 * UPDATER_START_MS).toISOString(),
+    request_id: null, merge_commit: null, archive_dir: `jobs/${WS}/SF-1.20261213T100000Z`, mr: null, updater: { pid: 1, start: 'x' }, steps: {}, result: null,
+  });
+  await new Evidenced(r.ports()).pass();
+  assert.deepEqual([(await readLanding(r.state, id))!.status, r.holds], ['updating', []]);
+});
+
+test('sf update --landing takes an archived record to updating with its pid before any gate, records each step and the outcome; any other status is refused', async () => {
+  const state = await fresh('updater');
+  const key = { workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: SHA };
+  const id = landingId(key);
+  const base: LandingRecord = {
+    key, status: 'pending', ready_at: T0, retries: 0, check_deadline: null, update_deadline: null, update_started_at: null, request_id: null,
+    merge_commit: null, archive_dir: null, mr: null, updater: null, steps: {}, result: null,
+  };
+  await writeLanding(state, id, base);
+  const options = { stateDir: state } as unknown as UpdateOptions;
+  await assert.rejects(runLandingUpdate(options, id, { pid: 4242, start: 's' }), (error: unknown) => error instanceof FactoryError && error.code === 'landing_not_updatable');
+  await assert.rejects(runLandingUpdate(options, 'nope', { pid: 4242, start: 's' }), (error: unknown) => error instanceof FactoryError && error.code === 'landing_not_found');
+  // An install that is not a Git clone: the refusal is the recorded outcome.
+  await writeLanding(state, id, { ...base, status: 'planner_wait', archive_dir: `jobs/${WS}/SF-1.20261213T100000Z`, update_started_at: T0 });
+  const install = await fresh('updater-install');
+  const lines: string[] = [];
+  await assert.rejects(runLandingUpdate({
+    stateDir: state, install, packageDir: '', mode: 'update', smoke: true, print: (line) => lines.push(line),
+    server: { answers: async () => false, request: async () => ({ ok: true, result: null }) },
+    service: { installed: async () => false, active: async () => false, restart: async () => undefined, start: async () => undefined },
+    npm: async () => ({ code: 0, output: '' }), runSmoke: async () => true,
+  }, id, { pid: 4242, start: 's' }));
+  const record = (await readLanding(state, id))!;
+  assert.deepEqual([record.status, record.updater, record.update_started_at], ['updating', { pid: 4242, start: 's' }, T0]);
+  assert.ok(record.result !== null && record.result.code !== 'updated');
+});
+
+test('the merge check\'s observer gets the outcome, the refusal\'s diagnostic and the last 60 lines of the run\'s output, apart from the refusal\'s 20', async () => {
+  const w = await world();
+  const home = await fresh('observer-home');
+  await writeFile(join(home, '.gitconfig'), '[user]\n\tname = t\n\temail = t@example.invalid\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n');
+  process.env.HOME = home;
+  if (!(process.env.PATH ?? '').startsWith(`${fakeBwrapBin}${delimiter}`)) {
+    process.env.PATH = `${fakeBwrapBin}${delimiter}${process.env.PATH ?? ''}`;
+  }
+  const state = await fresh('observer-state');
+  const jobs = new JobStore(state);
+  await jobs.write(jobOf({ state: 'pushed', mr: MR, prepared_commit: w.sha }));
+  const command = 'i=1; while [ $i -le 100 ]; do echo "out $i"; i=$((i+1)); done; exit 1';
+  const workspace: Workspace = { name: WS, readCheckout: w.repo, workCheckout: w.repo, testCommand: command };
+  const ports = {
+    store: { jobs, job: async (wn: string, t: string) => (await jobs.read(wn, t))!, transition: async () => { throw new Error('no transition'); } },
+    locks: { locked: <T>(work: () => Promise<T>) => work(), gitLocked: <T>(_n: string, work: () => Promise<T>) => work(), lockProc: undefined },
+    sessions: { live: new Map(), reviews: new Map(), appendLive: async () => undefined, afterSession: async () => undefined },
+    settings: { config: { stateDir: state, worktreeRoot: join(state, 'worktrees'), testTimeoutMs: 60_000 }, handbook: '', resolve: async () => workspace, maxRunning: undefined, archiveTicket: undefined },
+    stop: { isStopping: () => false, setStopping: () => undefined },
+  };
+  const seen: MergeCheckObservation[] = [];
+  const checks = new MergeChecks(ports as unknown as ConstructorParameters<typeof MergeChecks>[0]);
+  await assert.rejects(checks.merge(WS, 'SF-1', async () => undefined, async () => 'merged', { onOutcome: (observed) => {
+    seen.push(observed);
+  } }), (error: unknown) => error instanceof FactoryError && error.code === 'mr_check_failed');
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0]!.outcome, 'failed');
+  assert.deepEqual(seen[0]!.outputTail, Array.from({ length: 60 }, (_, index) => `out ${index + 41}`));
+  // The refusal quotes its own last 20 lines at most.
+  assert.match(seen[0]!.diagnostic!, /^The change fails on main as it is now/);
+  assert.match(seen[0]!.diagnostic!, /out 81\n/);
+  assert.doesNotMatch(seen[0]!.diagnostic!, /out 79\n/);
+});
+
+// A JobStorePort over a JobStore for the recovery: every state change checked against JOB_TRANSITIONS.
+function storePort(jobs: JobStore, notes: Array<string | undefined>): JobStorePort {
+  return {
+    jobs,
+    job: async (w, t) => {
+      const job = await jobs.read(w, t);
+      if (job === undefined) {
+        throw new FactoryError('job_not_found', 'none');
+      }
+      return job;
+    },
+    transition: async (job, to, action, error, _lines, note) => {
+      checkTransition(job.state, to, action);
+      notes.push(note?.note);
+      const { error: _old, ...rest } = job;
+      const next: Job = { ...rest, state: to, updated_at: now(), ...(error !== undefined ? { error } : {}) };
+      await jobs.write(next);
+      await jobs.appendEvent(job.workspace, job.ticket, { ts: next.updated_at, iteration: next.iteration, state: { from: job.state, to, ...(error !== undefined ? { error } : {}) } });
+      return next;
+    },
+  };
+}
+
+const locks: LockPort = { locked: (work) => work(), gitLocked: (_name, work) => work(), lockProc: undefined };
+
+// A forge whose merge request #7 answers with state.
+const fakeForge = (state: 'open' | 'closed' | 'merged'): Forge => ({ kind: 'github', name: 'GitHub', status: async () => ({ number: 7, url: MR.url, state, draft: false, mergeable: true }) }) as unknown as Forge;
+
+interface RecoveryRig {
+  w: Awaited<ReturnType<typeof world>>;
+  jobs: JobStore;
+  state: string;
+  recovery: LandingRecovery;
+  fixes: Array<{ content: string; state: JobState }>;
+  sent: string[];
+  notes: Array<string | undefined>;
+  id: string;
+  worktree: string;
+}
+
+// A pushed job of the world's branch with an open merge request, its landing record in recovering.
+async function recoveryRig(readme?: string): Promise<RecoveryRig> {
+  const w = await world(readme);
+  const state = await fresh('recovery-state');
+  const jobs = new JobStore(state);
+  const worktree = join(state, 'worktrees', WS, 'SF-1');
+  await mkdir(join(state, 'worktrees', WS), { recursive: true });
+  const job = jobOf({ state: 'pushed', mr: MR, prepared_commit: w.sha, base_commit: git(w.repo, 'rev-parse', 'main').trim() });
+  await jobs.write(job);
+  const key = { workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: w.sha };
+  const id = landingId(key);
+  await writeLanding(state, id, {
+    key, status: 'recovering', ready_at: T0, retries: 1, check_deadline: null, update_deadline: null, update_started_at: null, request_id: null,
+    merge_commit: null, archive_dir: null, mr: { host: MR.host, number: MR.number, url: MR.url }, updater: null, steps: {}, result: null,
+  });
+  const fixes: Array<{ content: string; state: JobState }> = [];
+  const sent: string[] = [];
+  const notes: Array<string | undefined> = [];
+  const store = storePort(jobs, notes);
+  const workspace: Workspace = { name: WS, readCheckout: w.repo, workCheckout: w.repo, autoLand: true };
+  const settings = { config: { stateDir: state, forge: {} }, handbook: '', resolve: async () => workspace, maxRunning: undefined, archiveTicket: undefined } as unknown as SettingsPort;
+  const recovery = new LandingRecovery(store, locks, settings, () => ({
+    worktreePath: () => worktree,
+    fix: async (current, content, options, note) => {
+      assert.equal(options.fromLanding, true);
+      fixes.push({ content, state: current.state });
+      // As TurnsPart's fix: from pushed by recover_landing, from working without a change of state.
+      if (current.state === 'pushed') {
+        await store.transition({ ...current, fixes: current.fixes + 1 }, 'working', 'recover_landing', undefined, undefined, note);
+      } else {
+        await jobs.write({ ...current, fixes: current.fixes + 1 });
+      }
+      return { iteration: current.iteration + 1, check_after_minutes: 5 };
+    },
+    session: () => ({ send: (prompt: string) => sent.push(prompt) }) as unknown as ImplementerSession,
+    forge: async () => fakeForge('open'),
+  }));
+  return { w, jobs, state, recovery, fixes, sent, notes, id, worktree };
+}
+
+test('recovery with an unchanged base: the worktree back on the pushed commit, the Fix sent once by recover_landing (rule), reviewed against the base', async () => {
+  const x = await recoveryRig();
+  await x.recovery.recoverInRunner(WS, 'SF-1', { landing_id: x.id, fix: 'Make it pass.' });
+  const job = (await x.jobs.read(WS, 'SF-1'))!;
+  const main = git(x.w.repo, 'rev-parse', 'origin/main').trim();
+  assert.equal(job.state, 'working');
+  assert.deepEqual(job.landing_recovery, { landing_id: x.id, pushed_sha: x.w.sha, base_sha: main, fix_parent_sha: x.w.sha, mr: { host: MR.host, number: MR.number, url: MR.url } });
+  assert.deepEqual([job.prepared_commit, job.base_commit, job.worktree], [null, main, x.worktree]);
+  assert.equal(git(x.worktree, 'rev-parse', 'HEAD').trim(), x.w.sha);
+  assert.deepEqual(x.fixes, [{ content: 'Make it pass.', state: 'pushed' }]);
+  assert.deepEqual(x.notes, ['auto_land: recovery']);
+  // A second request of the same landing, once dispatched (the job left pushed), is refused; another landing's on a working job too.
+  await assert.rejects(x.recovery.recoverInRunner(WS, 'SF-1', { landing_id: x.id, fix: 'again' }), (error: unknown) => error instanceof FactoryError && error.code === 'landing_recovered');
+  assert.throws(() => x.recovery.check(job, 'f'.repeat(64)), (error: unknown) => error instanceof FactoryError && error.code === 'invalid_state');
+  // Still pushed with the record (cut off before the dispatch): taken up again.
+  x.recovery.check({ ...job, state: 'pushed' }, x.id);
+});
+
+test('recovery with a moved base merges main in with a merge commit (no rebase); the Clean commit goes on top, the reviewed tree checked; the push is a plain fast-forward of the same merge request', async () => {
+  const x = await recoveryRig();
+  const main = x.w.moveMain('other.txt', 'other\n');
+  await x.recovery.recoverInRunner(WS, 'SF-1', { landing_id: x.id, fix: 'Fix it.' });
+  let job = (await x.jobs.read(WS, 'SF-1'))!;
+  const merge = git(x.worktree, 'rev-parse', 'HEAD').trim();
+  assert.deepEqual(git(x.worktree, 'rev-list', '--parents', '-n', '1', 'HEAD').trim().split(' ').slice(1), [x.w.sha, main]);
+  assert.deepEqual([job.landing_recovery?.fix_parent_sha, job.landing_recovery?.base_sha, job.base_commit], [merge, main, main]);
+  // The Fix's change, its reviewed tree, and the one Clean commit on the merge.
+  await writeFile(join(x.worktree, 'feature.txt'), 'feature, fixed\n');
+  git(x.worktree, 'add', '-A');
+  const reviewed = git(x.worktree, 'write-tree').trim();
+  git(x.worktree, 'reset', '-q');
+  const wrong = await commitOnPushedBranch(x.worktree, { parent: merge, mrText: 'feat(SF-1): The feature\n\n## What\nIt.\n', reviewedTree: 'f'.repeat(40) });
+  assert.equal(wrong.kind, 'unreviewed');
+  assert.deepEqual((await commitOnPushedBranch(x.worktree, { parent: x.w.sha, mrText: 'x', reviewedTree: reviewed })).kind, 'failed');
+  assert.deepEqual(await commitOnPushedBranch(x.worktree, { parent: merge, mrText: 'feat(SF-1): The feature\n\n## What\nIt.\n', reviewedTree: reviewed }), { kind: 'ready' });
+  const clean = git(x.worktree, 'rev-parse', 'HEAD').trim();
+  assert.equal(git(x.worktree, 'rev-parse', 'HEAD^{tree}').trim(), reviewed);
+  assert.deepEqual(git(x.worktree, 'rev-list', '--parents', '-n', '1', 'HEAD').trim().split(' ').slice(1), [merge]);
+  job = { ...job, state: 'ready_for_human_review', prepared_commit: clean };
+  const ports = { forge: async () => fakeForge('open'), gitLocked: <T>(work: () => Promise<T>) => work() };
+  // The checks before the push: one commit on the merge, the pushed commit and the base in it, the same open merge request, origin unmoved.
+  await checkRecoveryPush(ports, { ...job, mr: MR }, x.w.repo, clean);
+  await assert.rejects(checkRecoveryPush(ports, { ...job, mr: MR }, x.w.repo, merge), (error: unknown) => error instanceof FactoryError && error.code === 'landing_recovery_mismatch');
+  await assert.rejects(checkRecoveryPush({ ...ports, forge: async () => fakeForge('closed') }, { ...job, mr: MR }, x.w.repo, clean), (error: unknown) => error instanceof FactoryError && error.code === 'landing_recovery_mismatch');
+  await assert.rejects(checkRecoveryPush(ports, { ...job, mr: { ...MR, number: 8 } }, x.w.repo, clean), (error: unknown) => error instanceof FactoryError && error.code === 'landing_recovery_mismatch');
+  // A plain push: a fast-forward of origin's branch, the base untouched.
+  git(x.w.repo, 'push', '-q', 'origin', 'SF-1-x');
+  assert.equal(execFileSync('git', ['--git-dir', x.w.bare, 'rev-parse', 'SF-1-x'], { encoding: 'utf8' }).trim(), clean);
+  assert.equal(execFileSync('git', ['--git-dir', x.w.bare, 'rev-parse', 'main'], { encoding: 'utf8' }).trim(), main);
+  assert.equal(execFileSync('git', ['--git-dir', x.w.bare, 'merge-base', '--is-ancestor', x.w.sha, 'SF-1-x']).toString(), '');
+  // Origin moved meanwhile: refused.
+  await assert.rejects(checkRecoveryPush(ports, { ...job, mr: MR }, x.w.repo, clean), (error: unknown) => error instanceof FactoryError && /origin's branch/.test(error.message));
+});
+
+test('recovery with a conflict: the merge conflict turn, then the merge committed by the factory and the Fix; markers left abort the merge and stop the job (mr_conflict)', async () => {
+  for (const resolved of [true, false]) {
+    const x = await recoveryRig('hello from the branch\n');
+    x.w.moveMain('README.md', 'hello from main\n');
+    await x.recovery.recoverInRunner(WS, 'SF-1', { landing_id: x.id, fix: 'The Fix after the merge.' });
+    let job = (await x.jobs.read(WS, 'SF-1'))!;
+    assert.deepEqual([job.state, job.landing_recovery?.fix_parent_sha], ['working', null]);
+    assert.equal(x.sent.length, 1);
+    assert.match(x.sent[0]!, /^The factory's merge of origin\/main \([0-9a-f]{40}\) into the pushed branch of SF-1 stopped with conflicts in these files:\n- README\.md\n/);
+    assert.deepEqual(x.fixes, []);
+    assert.equal(await readFile(join(x.jobs.dir(WS, 'SF-1'), LANDING_FIX_FILE), 'utf8'), 'The Fix after the merge.');
+    assert.equal(await x.recovery.inMergeConflict(job, x.worktree), true);
+    await writeFile(join(x.worktree, 'README.md'), resolved ? 'hello from both\n' : '<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> main\n');
+    const live = { cwd: x.worktree } as Live;
+    await x.recovery.mergeConflictIdle(job, live, { ok: true } as IdleOutcome);
+    job = (await x.jobs.read(WS, 'SF-1'))!;
+    if (resolved) {
+      const head = git(x.worktree, 'rev-parse', 'HEAD').trim();
+      assert.equal(git(x.worktree, 'rev-list', '--parents', '-n', '1', 'HEAD').trim().split(' ').length, 3);
+      assert.deepEqual([job.state, job.landing_recovery?.fix_parent_sha], ['working', head]);
+      assert.deepEqual(x.fixes, [{ content: 'The Fix after the merge.', state: 'working' }]);
+      await assert.rejects(readFile(join(x.jobs.dir(WS, 'SF-1'), LANDING_FIX_FILE)), { code: 'ENOENT' });
+    } else {
+      assertKeptOnPushedPath(x, job);
+    }
+  }
+});
+
+// After an aborted merge the job stays on the pushed branch's path: stopped with mr_conflict, nothing prepared, the merge gone, and
+// landing_recovery kept with its Clean commit to sit on the pushed commit and the base the pushed commit holds (also base_commit).
+function assertKeptOnPushedPath(x: RecoveryRig, job: Job): void {
+  const held = git(x.w.repo, 'merge-base', x.w.sha, 'origin/main').trim();
+  assert.deepEqual([job.state, job.error?.code, job.prepared_commit, job.base_commit], ['needs_human', 'mr_conflict', null, held]);
+  assert.deepEqual(job.landing_recovery, { landing_id: x.id, pushed_sha: x.w.sha, base_sha: held, fix_parent_sha: x.w.sha, mr: { host: MR.host, number: MR.number, url: MR.url } });
+  assert.equal(git(x.worktree, 'rev-parse', 'HEAD').trim(), x.w.sha);
+  assert.throws(() => git(x.worktree, 'rev-parse', '--verify', '--quiet', 'MERGE_HEAD'));
+  assert.deepEqual(x.fixes, []);
+}
+
+test('a merge conflict turn whose runner ended (sf serve restarted), or that undid the merge itself: the merge aborted, the job stopped with mr_conflict, still on the pushed branch\'s path', async () => {
+  const x = await recoveryRig('hello from the branch\n');
+  x.w.moveMain('README.md', 'hello from main\n');
+  await x.recovery.recoverInRunner(WS, 'SF-1', { landing_id: x.id, fix: 'Fix.' });
+  await x.recovery.orphaned((await x.jobs.read(WS, 'SF-1'))!);
+  assertKeptOnPushedPath(x, (await x.jobs.read(WS, 'SF-1'))!);
+  await assert.rejects(readFile(join(x.jobs.dir(WS, 'SF-1'), LANDING_FIX_FILE)), { code: 'ENOENT' });
+  // A turn that ran git merge --abort itself: no merge in progress at its end, so nothing is published.
+  const y = await recoveryRig('hello from the branch\n');
+  y.w.moveMain('README.md', 'hello from main\n');
+  await y.recovery.recoverInRunner(WS, 'SF-1', { landing_id: y.id, fix: 'Fix.' });
+  git(y.worktree, 'merge', '--abort');
+  const job = (await y.jobs.read(WS, 'SF-1'))!;
+  assert.equal(await y.recovery.inMergeConflict(job, y.worktree), true);
+  await y.recovery.mergeConflictIdle(job, { cwd: y.worktree } as Live, { ok: true } as IdleOutcome);
+  assertKeptOnPushedPath(y, (await y.jobs.read(WS, 'SF-1'))!);
+});
+
+test('a recovery cut off between its metadata and the Fix\'s dispatch: the job still pushed is taken up again once (its unpushed merge undone), and sf serve dispatches again instead of counting it recovered', async () => {
+  const x = await recoveryRig();
+  const main = x.w.moveMain('other.txt', 'other\n');
+  // The cut: the worktree attached with the merge committed on the branch, job.json holding this landing's record, still pushed.
+  git(x.w.repo, 'fetch', '-q', 'origin');
+  git(x.w.repo, 'worktree', 'add', '-q', x.worktree, 'SF-1-x');
+  git(x.worktree, 'merge', '-q', '--no-ff', '--no-edit', main);
+  const stale = git(x.worktree, 'rev-parse', 'HEAD').trim();
+  const pushed = (await x.jobs.read(WS, 'SF-1'))!;
+  const cut: Job = { ...pushed, worktree: x.worktree, prepared_commit: null, base_commit: main, landing_recovery: { landing_id: x.id, pushed_sha: x.w.sha, base_sha: main, fix_parent_sha: stale, mr: { host: MR.host, number: MR.number, url: MR.url } } };
+  await x.jobs.write(cut);
+  // sf serve: still pushed, so not counted as recovered: dispatched again with the kept Fix.
+  const r = await rig();
+  const dispatched: Array<{ landing_id: string; fix: string }> = [];
+  const record = (await readLanding(x.state, x.id))!;
+  await writeLanding(r.state, x.id, record);
+  await writeFile(join(r.state, 'auto-land', `${x.id}.json.fix`), 'The kept Fix.');
+  await new Evidenced(r.ports({ jobs: x.jobs, recover: async (_w, _t, request) => void dispatched.push(request) })).pass();
+  assert.deepEqual(dispatched, [{ landing_id: x.id, fix: 'The kept Fix.' }]);
+  assert.equal((await readLanding(r.state, x.id))!.result?.code, 'recovery');
+  // The runner takes it up: the unpushed merge undone, the attempt run again, the Fix sent once from pushed.
+  x.recovery.check(cut, x.id);
+  await x.recovery.recoverInRunner(WS, 'SF-1', { landing_id: x.id, fix: 'The kept Fix.' });
+  const job = (await x.jobs.read(WS, 'SF-1'))!;
+  assert.deepEqual(x.fixes, [{ content: 'The kept Fix.', state: 'pushed' }]);
+  assert.equal(job.state, 'working');
+  assert.deepEqual(git(x.worktree, 'rev-list', '--parents', '-n', '1', 'HEAD').trim().split(' ').slice(1), [x.w.sha, main]);
+  assert.equal(job.landing_recovery?.fix_parent_sha, git(x.worktree, 'rev-parse', 'HEAD').trim());
+  // Dispatched: the job left pushed; a second request of the landing is refused, and sf serve counts it recovered.
+  assert.throws(() => x.recovery.check(job, x.id), (error: unknown) => error instanceof FactoryError && error.code === 'landing_recovered');
+  await writeLanding(r.state, x.id, record);
+  await new Evidenced(r.ports({ jobs: x.jobs, recover: async (_w, _t, request) => void dispatched.push(request) })).pass();
+  assert.equal(dispatched.length, 1);
+});
+
+test('recovery refuses stale tips and another run, before anything changes', async () => {
+  const x = await recoveryRig();
+  // Origin's branch moved after the check.
+  git(x.w.pusher, 'fetch', '-q', 'origin', 'SF-1-x');
+  git(x.w.pusher, 'checkout', '-q', '-b', 'SF-1-x', 'origin/SF-1-x');
+  await writeFile(join(x.w.pusher, 'extra.txt'), 'x\n');
+  git(x.w.pusher, 'add', 'extra.txt');
+  git(x.w.pusher, 'commit', '-q', '-m', 'extra');
+  git(x.w.pusher, 'push', '-q', 'origin', 'SF-1-x');
+  await assert.rejects(x.recovery.recoverInRunner(WS, 'SF-1', { landing_id: x.id, fix: 'x' }), (error: unknown) => error instanceof FactoryError && error.code === 'landing_recovery_mismatch' && /branch tips/.test(error.message));
+  const job = (await x.jobs.read(WS, 'SF-1'))!;
+  assert.deepEqual([job.state, job.landing_recovery, job.prepared_commit], ['pushed', undefined, x.w.sha]);
+  // Another run of the ticket: refused.
+  await x.jobs.write({ ...job, created_at: '2026-12-13T09:59:00.000Z' });
+  await assert.rejects(x.recovery.recoverInRunner(WS, 'SF-1', { landing_id: x.id, fix: 'x' }), (error: unknown) => error instanceof FactoryError && error.code === 'landing_recovery_mismatch');
+});
+
+test('mergeBase and commitMerge: unchanged, merged and conflict; a commit of a resolution', async () => {
+  const w = await world('branch readme\n');
+  git(w.repo, 'checkout', '-q', 'SF-1-x');
+  const main = git(w.repo, 'rev-parse', 'origin/main').trim();
+  assert.deepEqual(await mergeBase(w.repo, 'main', main), { kind: 'unchanged' });
+  assert.equal((await mergeBase(w.repo, 'main', 'f'.repeat(40))).kind, 'failed');
+  const moved = w.moveMain('README.md', 'main readme\n');
+  git(w.repo, 'fetch', '-q', 'origin');
+  const conflict = await mergeBase(w.repo, 'main', moved);
+  assert.deepEqual(conflict, { kind: 'conflict', files: ['README.md'] });
+  await writeFile(join(w.repo, 'README.md'), 'both\n');
+  const committed = await commitMerge(w.repo, ['README.md']);
+  assert.ok('commit' in committed);
+  assert.equal(git(w.repo, 'rev-parse', 'HEAD').trim(), committed.commit);
+});
+
+test('Simplify\'s rule Skip is no Accept in Goals; the user\'s Skip is', async () => {
+  const state = await fresh('goals');
+  const jobs = new JobStore(state);
+  for (const [ticket, by] of [['SF-1', 'rule'], ['SF-2', undefined]] as const) {
+    const job = jobOf({ ticket, branch: `${ticket}-x`, state: 'needs_human' });
+    await jobs.write(job);
+    await mkdir(jobs.iterationDir(WS, ticket, 1), { recursive: true });
+    await jobs.writeSimplify(WS, ticket, 1, {
+      reviewer: 'claude', summary: 's', suggestions: [], dropped: [], cost_usd: null, model: null, started_at: T0, ended_at: T0, skipped_at: T0, ...(by !== undefined ? { skipped_by: by } : {}),
+    });
+    await jobs.appendEvent(WS, ticket, { ts: T0, iteration: 1, type: 'simplify_chosen', choice: 'skip', suggestions: 1, ...(by !== undefined ? { by } : {}) });
+  }
+  const goals = new GoalsRecords(jobs);
+  for (const [ticket, count] of [['SF-1', 0], ['SF-2', 1]] as const) {
+    const facts = await goals.job({ workspace: WS, name: ticket, archived: false, job: (await jobs.read(WS, ticket))! });
+    assert.deepEqual([facts.accept_events.length, facts.accept_files.length], [count, count], ticket);
+  }
+  const line = JSON.stringify({ ts: T0, iteration: 1, type: 'simplify_chosen', choice: 'skip', suggestions: 2, by: 'rule' });
+  assert.match(describeEvent(line)!.lines.join('\n'), /simplification skipped by the automatic landing's rule: 2 suggestions$/);
+});
+
+test('the Stream shows each automatic landing action once, scrubbed, in the current and the archived job', async () => {
+  const state = await fresh('stream');
+  const jobs = new JobStore(state);
+  await jobs.write(jobOf());
+  const id = 'd'.repeat(64);
+  const line = JSON.stringify({ ts: T0, iteration: 1, type: 'auto_land', action: 'refused', landing_id: id, detail: `read ${CREDENTIALS_PATH} failed` });
+  for (const name of ['SF-1', await (async () => {
+    await jobs.appendEvent(WS, 'SF-1', JSON.parse(line));
+    return jobs.archive(WS, 'SF-1');
+  })()]) {
+    const ctx = streamContext(jobs, WS, name);
+    const first = await lineEntries(line, 0, ctx);
+    const again = await lineEntries(line, 1, ctx);
+    assert.equal(first.length, 1);
+    assert.deepEqual(again, []);
+    const entry = first[0] as { t: string; text: string };
+    assert.equal(entry.t, 'note');
+    assert.match(entry.text, /^Landing refused: /);
+    assert.ok(!entry.text.includes('.credentials.json') && entry.text.includes('[redacted]'), entry.text);
+  }
+  assert.match(describeEvent(line)!.lines.join('\n'), /Landing refused/);
+});
+
+test('notifications: refused and held are high, the others low; the workspace\'s notify mode applies (off: none, brief: the workspace and the action)', async () => {
+  assert.deepEqual(['refused', 'retry', 'recovery', 'archived', 'updated', 'held'].map((action) => landingNotification(WS, 'SF-1', action as never, 'd').priority),
+    ['high', 'low', 'low', 'low', 'low', 'high']);
+  assert.equal(landingNotification(WS, 'SF-1', 'archived', 'Merged.').title, 'SF-1: Merged and archived');
+  const sent: Array<{ title: string; ntfyBody?: string }> = [];
+  const send = async (notification: { title: string; ntfyBody?: string }) => {
+    sent.push(notification);
+    return [];
+  };
+  const modes: Record<string, 'full' | 'brief' | 'off'> = { a: 'off', b: 'brief', c: 'full' };
+  const notifier = landingNotifier({} as never, async (workspace) => modes[workspace]!, send as never);
+  for (const workspace of ['a', 'b', 'c']) {
+    await notifier(workspace, 'SF-1', 'held', 'The update failed at /home/x.');
+  }
+  assert.deepEqual(sent.map((one) => [one.title, one.ntfyBody]), [['SF-1: Update held', 'b · held'], ['SF-1: Update held', undefined]]);
+});
+
+test('the planner\'s activity: the newest record time; recordLink refreshes an unchanged link\'s time', async () => {
+  const state = await fresh('planner');
+  assert.equal(await plannerActivity(state), undefined);
+  const file = sessionFile(state, WS, 'SF-1');
+  await mkdir(join(state, 'planner', WS), { recursive: true });
+  const bridge = 'session_0123456789abcdefABCDEF';
+  const record = { workspace: WS, ticket: 'SF-1', id: 'p1', pid: process.pid, start: 'x', name: 'n', started_at: T0, link: `https://claude.ai/code/${bridge}` };
+  await writeFile(file, JSON.stringify(record));
+  const old = new Date(Date.now() - 3_600_000);
+  await utimes(file, old, old);
+  assert.ok(Math.abs((await plannerActivity(state))! - old.getTime()) < 1000);
+  await recordLink(WS, { env: { SF_PLANNER_TICKET: 'SF-1', SF_PLANNER_ID: 'p1', CLAUDE_CODE_BRIDGE_SESSION_ID: bridge }, stateDir: state });
+  const refreshed = (await plannerActivity(state))!;
+  assert.ok(refreshed > old.getTime() + 60_000, `${refreshed} vs ${old.getTime()}`);
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).link, record.link);
+});
+
+// A session record of a planner that ended (its pid is no process, so the next look removes it), last active at.
+async function endedRecord(state: string, ticket: string, at: Date): Promise<string> {
+  const file = sessionFile(state, WS, ticket);
+  await mkdir(join(state, 'planner', WS), { recursive: true });
+  await writeFile(file, JSON.stringify({ workspace: WS, ticket, id: 'p1', pid: 2 ** 22 + 7, start: 'x', name: 'n', started_at: T0 }));
+  await utimes(file, at, at);
+  return file;
+}
+
+const near = (actual: number | undefined, expected: Date): boolean => actual !== undefined && Math.abs(actual - expected.getTime()) < 1000;
+// The time a ticket's activity marker holds (its one line, ISO UTC).
+const markerOf = async (state: string, ticket: string): Promise<number> => Date.parse((await readFile(activityFile(state, WS, ticket), 'utf8')).trim());
+
+test('the planner\'s activity outlives its record: the stale cleanup writes the record\'s time to its own ticket\'s marker before removing it, and the landing still waits ten quiet minutes from it', async () => {
+  const state = await fresh('planner-gone');
+  const recent = new Date(Date.now() - 2 * 60_000);
+  await endedRecord(state, 'SF-1', recent);
+  assert.equal(await plannerSession(WS, 'SF-1', { env: {}, stateDir: state, configDir: state }), undefined);
+  await assert.rejects(readFile(sessionFile(state, WS, 'SF-1')), { code: 'ENOENT' });
+  assert.ok(near(await markerOf(state, 'SF-1'), recent));
+  assert.ok(near(await plannerActivity(state), recent));
+  // No shared marker: the planner folder holds only workspace folders.
+  assert.deepEqual(await readdir(join(state, 'planner')), [WS]);
+  // The landing archived long ago (the cap far off): it waits until ten minutes after that activity.
+  const r = await rig();
+  r.clock.now = Date.now();
+  const key = { workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: SHA };
+  const id = landingId(key);
+  await writeLanding(r.state, id, {
+    key, status: 'planner_wait', ready_at: T0, retries: 0, check_deadline: null, update_deadline: new Date(r.clock.now + 60 * 60_000).toISOString(), update_started_at: null,
+    request_id: null, merge_commit: null, archive_dir: `jobs/${WS}/SF-1.20261213T100000Z`, mr: null, updater: null, steps: {}, result: null,
+  });
+  const land = new Evidenced(r.ports({ plannerActivity: () => plannerActivity(state) }));
+  await land.pass();
+  assert.deepEqual(r.spawned, []);
+  r.clock.now = recent.getTime() + PLANNER_QUIET_MS;
+  await land.pass();
+  assert.deepEqual(r.spawned, [id]);
+});
+
+test('planner activity markers: two concurrent removals of different tickets keep both times; a read between the marker write and the record\'s removal, and one after it, both see the activity; a marker past the two-hour cap no longer counts', async () => {
+  const state = await fresh('planner-markers');
+  const first = new Date(Date.now() - 3 * 60_000);
+  const second = new Date(Date.now() - 7 * 60_000);
+  const [a, b] = [await endedRecord(state, 'SF-1', first), await endedRecord(state, 'SF-2', second)];
+  // Concurrent removals of different tickets: each writes only its own marker.
+  await Promise.all([removeRecord(a), removeRecord(b), plannerSession(WS, 'SF-1', { env: {}, stateDir: state, configDir: state })]);
+  assert.ok(near(await markerOf(state, 'SF-1'), first));
+  assert.ok(near(await markerOf(state, 'SF-2'), second));
+  assert.ok(near(await plannerActivity(state), first));
+  // A read between the marker's write and the record's removal, and one after it.
+  const third = new Date(Date.now() - 60_000);
+  const c = await endedRecord(state, 'SF-3', third);
+  let between: number | undefined;
+  await removeRecord(c, async () => {
+    between = await plannerActivity(state);
+    await lstat(c); // the record is still there
+  });
+  assert.ok(near(between, third));
+  await assert.rejects(lstat(c), { code: 'ENOENT' });
+  assert.ok(near(await plannerActivity(state), third));
+  // A marker older than the cap is ignored; the records' own times still count.
+  assert.equal(await plannerActivity(state, Date.now() + UPDATE_CAP_MS + 60_000), undefined);
+  const live = await endedRecord(state, 'SF-4', new Date(Date.now() - 4 * 60 * 60_000));
+  assert.ok(near(await plannerActivity(state, Date.now() + UPDATE_CAP_MS + 60_000), new Date(Date.now() - 4 * 60 * 60_000)));
+  await rm(live);
+});
+
+test('recoveryFix: the diagnostic and the tail, credentials scrubbed', () => {
+  const fix = recoveryFix({ outcome: 'failed', diagnostic: `failed reading ${CREDENTIALS_PATH}`, outputTail: ['a', `cat ${CREDENTIALS_PATH}`] });
+  assert.ok(!fix.includes('.credentials.json') && fix.includes('[redacted]'), fix);
+  assert.match(fix, /```text\na\ncat \[redacted\]\n```/);
+});
+
+// --- Evidence on the job's real records, and the production wiring on the fake forge -----------------
+
+const COMMAND = 'npm test';
+const RESULT_AT = '2026-12-13T09:20:00.000Z';
+
+// The iteration's meta.json with its commit_tree, as publish writes it.
+async function putIteration(jobs: JobStore, ticket: string, iteration: number, tree: string): Promise<void> {
+  await jobs.writeIteration(WS, ticket, {
+    report: 'r', patch: Buffer.from(''),
+    meta: { iteration, started_at: T0, ended_at: T0, denials: [], changed_files: [], patch_truncated: false, submodule_changed: [], cost_usd: null, cost_usd_total: null, duration_ms: null, commit_tree: tree },
+  });
+}
+
+// A reviewer's unified result of the iteration, as the review round records it beside review.json or gate.json.
+async function putResult(jobs: JobStore, ticket: string, iteration: number, step: 'claude_review' | 'codex_gate', status: ReviewResult['status'], findings: ResultFinding[] = []): Promise<void> {
+  await writeResult(join(jobs.iterationDir(WS, ticket, iteration), step === 'claude_review' ? 'review.json' : 'gate.json'), RESULT_AT, (attempt) => ({
+    schema_version: 1, step, attempt, iteration, status, reason: null, classic_reason: null, reused_from: null, findings, omissions: [], evidence: [],
+    metrics: { seconds: null, cost_usd: null, tokens: null, model: null, model_version: null, effort: null, role: 'only' },
+  }));
+}
+
+// One run of the test command recorded as the test step records it: the classic record, its proved result, the attachment.
+async function putTests(jobs: JobStore, job: Job, classic: TestsRecord): Promise<void> {
+  await jobs.writeTests(job.workspace, job.ticket, job.iteration, classic);
+  const output = new OutputTail();
+  output.push(Buffer.from('ok 1\n'));
+  const run: CommandRun = { cwd: '/wt/SF-1', output, proof: classic.tree === undefined ? {} : { tree: classic.tree } };
+  const id = await recordCommandRun(jobs, job, 'tests', run, classic);
+  assert.ok(id !== undefined, 'the tests result was published');
+  await attachCommandResult(jobs, job, 'tests', run, classic, id);
+}
+
+const testsRecord = (tree: string, extra: Partial<TestsRecord> = {}): TestsRecord => ({
+  command: COMMAND, started_at: '2026-12-13T09:10:00.000Z', ended_at: '2026-12-13T09:11:00.000Z', duration_ms: 60_000, exit_code: 0, timed_out: false, outcome: 'passed',
+  output: '', output_truncated: false, tree, ...extra,
+});
+
+test('evidence on real records: a proved pass and a recorded Accept of a proved failure land; an unavailable run, or an Accept over one, stays manual; a gate Accept waives only the blocking findings it names', async () => {
+  const w = await world();
+  const tree = git(w.repo, 'rev-parse', `${w.sha}^{tree}`).trim();
+  const evidenceOf = async (setup: (jobs: JobStore, job: Job) => Promise<void>, extra: Partial<Job> = {}): Promise<string | undefined> => {
+    const r = await rig(w.repo);
+    r.workspace.testCommand = COMMAND;
+    const job = jobOf({ prepared_commit: w.sha, worktree: '/wt/SF-1', ...extra });
+    await r.jobs.write(job);
+    await putIteration(r.jobs, 'SF-1', 1, tree);
+    await setup(r.jobs, job);
+    return new AutoLand(r.ports()).evidence(job, r.workspace, w.sha);
+  };
+  const claudePass = (jobs: JobStore): Promise<void> => putResult(jobs, 'SF-1', 1, 'claude_review', 'pass');
+  assert.equal(await evidenceOf(async (jobs, job) => {
+    await claudePass(jobs);
+    await putTests(jobs, job, testsRecord(tree));
+  }), undefined);
+  assert.equal(await evidenceOf(async (jobs, job) => {
+    await claudePass(jobs);
+    await putTests(jobs, job, testsRecord(tree, { outcome: 'failed', exit_code: 1 }));
+    await jobs.writeTests(WS, 'SF-1', 1, { ...(await jobs.readTests(WS, 'SF-1', 1))!, outcome: 'accepted_failing', accepted_at: '2026-12-13T09:12:00.000Z', accepted_from: 'failed' });
+  }), undefined);
+  const unavailable = { outcome: 'unavailable' as const, exit_code: 127, reason: 'the command was not found (exit 127)' };
+  assert.match((await evidenceOf(async (jobs, job) => {
+    await claudePass(jobs);
+    await putTests(jobs, job, testsRecord(tree, unavailable));
+  }))!, /^the test command has no proved pass/);
+  assert.match((await evidenceOf(async (jobs, job) => {
+    await claudePass(jobs);
+    await putTests(jobs, job, testsRecord(tree, unavailable));
+    await jobs.writeTests(WS, 'SF-1', 1, { ...(await jobs.readTests(WS, 'SF-1', 1))!, outcome: 'accepted_failing', accepted_at: '2026-12-13T09:12:00.000Z', accepted_from: 'unavailable' });
+  }))!, /^the test command has no proved pass/);
+  // No test run recorded at all; a review that is not clean.
+  assert.match((await evidenceOf(claudePass))!, /^the test command has no proved pass/);
+  // Unreadable or missing review evidence never lands: a malformed gate.json, a gate level that says the gate ran without a
+  // gate.json, an unreadable gate level, and an unreadable result that could be the latest attempt (a passing older one aside).
+  const passing = async (jobs: JobStore, job: Job): Promise<void> => {
+    await claudePass(jobs);
+    await putTests(jobs, job, testsRecord(tree));
+  };
+  assert.equal(await evidenceOf(async (jobs, job) => {
+    await passing(jobs, job);
+    await writeFile(join(jobs.iterationDir(WS, 'SF-1', 1), 'gate.json'), '{ broken');
+  }), 'the gate record of the iteration cannot be read');
+  assert.equal(await evidenceOf(async (jobs, job) => {
+    await passing(jobs, job);
+    await jobs.writeGateLevel(WS, 'SF-1', 1, { level: 'full', reasons: ['large change'], ran: true, files: 1, lines: 10, at: RESULT_AT });
+  }), 'the gate ran on the iteration but left no record');
+  assert.equal(await evidenceOf(async (jobs, job) => {
+    await passing(jobs, job);
+    await jobs.writeGateLevel(WS, 'SF-1', 1, { level: 'none', reasons: ['docs only'], ran: false, files: 1, lines: 10, at: RESULT_AT });
+  }), undefined);
+  assert.equal(await evidenceOf(async (jobs, job) => {
+    await passing(jobs, job);
+    await writeFile(join(jobs.iterationDir(WS, 'SF-1', 1), 'gate-level.json'), '{ broken');
+  }), 'the gate record of the iteration cannot be read');
+  assert.equal(await evidenceOf(async (jobs, job) => {
+    await passing(jobs, job);
+    await writeFile(join(jobs.iterationDir(WS, 'SF-1', 1), resultPath('review.json', '20261213T095900000Z-0000000f').split('/').at(-1)!), '{ broken');
+  }), 'a review or gate result of the iteration cannot be read');
+  assert.equal(await evidenceOf(async (jobs, job) => {
+    await putResult(jobs, 'SF-1', 1, 'claude_review', 'fail');
+    await putTests(jobs, job, testsRecord(tree));
+  }), 'the Claude review of the iteration has no clean result');
+  // The gate as the review: a failed gate result is never waived, even by an Accept that names nothing (an iteration limit's).
+  const blocker: ResultFinding = { severity: 'blocker', path: 'README.md', line: null, text: 'It greets anyone. Expected: Check the reader first.', source: 'codex' };
+  const gateCase = async (status: ReviewResult['status'], findings: ResultFinding[], unapplied: Array<{ path: string; problem: string; expected: string; severity: 'blocker' }>): Promise<string | undefined> => evidenceOf(async (jobs, job) => {
+    await putResult(jobs, 'SF-1', 1, 'codex_gate', status, findings);
+    await jobs.writeGateOverride(WS, 'SF-1', 1, { at: RESULT_AT, code: 'gate_rounds', unapplied });
+    await putTests(jobs, job, testsRecord(tree));
+  }, { claude_review: false });
+  assert.equal(await gateCase('fail', [], []), 'the gate of the iteration has no clean result');
+  assert.equal(await gateCase('findings', [blocker], []), 'the gate\'s Accept does not name every finding');
+  assert.equal(await gateCase('findings', [blocker], [{ path: 'README.md', problem: 'It greets anyone.', expected: 'Check the reader first.', severity: 'blocker' }]), undefined);
+});
+
+test('the quiet planner minutes count from the archive too: an update right after the archive waits ten minutes even with no planner at all', async () => {
+  const r = await rig();
+  const key = { workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: SHA };
+  const id = landingId(key);
+  await writeLanding(r.state, id, {
+    key, status: 'planner_wait', ready_at: T0, retries: 0, check_deadline: null, update_deadline: new Date(r.clock.now + UPDATE_CAP_MS).toISOString(), update_started_at: null,
+    request_id: null, merge_commit: null, archive_dir: `jobs/${WS}/SF-1.20261213T100000Z`, mr: null, updater: null, steps: {}, result: null,
+  });
+  const land = new Evidenced(r.ports({ plannerActivity: async () => undefined }));
+  await land.pass();
+  r.clock.now += PLANNER_QUIET_MS - 1;
+  await land.pass();
+  assert.deepEqual(r.spawned, []);
+  r.clock.now += 1;
+  await land.pass();
+  assert.deepEqual(r.spawned, [id]);
+});
+
+test('the transition-free merge request events of a landing carry its id (auto_land), and only those', async () => {
+  const state = await fresh('mark');
+  const jobs = new JobStore(state);
+  await jobs.write(jobOf());
+  const { landingStore } = await import('../src/execution/auto-land.js');
+  const store = landingStore(storePort(jobs, []), 'f'.repeat(64));
+  await store.jobs.appendEvent(WS, 'SF-1', { ts: T0, iteration: 1, type: 'merge_request', action: 'created', host: 'github', number: 7, url: MR.url, mr_state: 'open' });
+  await store.jobs.appendEvent(WS, 'SF-1', { ts: T0, iteration: 1, type: 'notify_failed', channel: 'ntfy', message: 'x' });
+  await store.jobs.write({ ...jobOf(), mr: MR });
+  const [created, other] = await events(jobs);
+  assert.deepEqual([created!.auto_land, other!.auto_land, (await jobs.read(WS, 'SF-1'))!.mr?.number], [{ landing_id: 'f'.repeat(64) }, undefined, 7]);
+});
+
+test('Stats keeps a recovered job\'s terminal finish at its first push, through pushed → working → pushed', async () => {
+  const state = await fresh('stats');
+  const jobs = new JobStore(state);
+  const first = '2026-12-10T10:00:00.000Z';
+  const again = '2026-12-12T10:00:00.000Z';
+  const job = jobOf({ state: 'working', mr: MR, iteration: 2, created_at: '2026-12-10T08:00:00.000Z', updated_at: '2026-12-11T09:00:00.000Z' });
+  await putJob(jobs, job, [[null, 'starting', 0, job.created_at], ['preparing_mr', 'ready_for_human_review', 1, '2026-12-10T09:00:00.000Z'], ['ready_for_human_review', 'pushed', 1, first], ['pushed', 'working', 1, '2026-12-11T09:00:00.000Z']]);
+  const compute = async (): Promise<{ total: number; pushed: number; day: string | undefined }> => {
+    const payload = await new Stats(state, jobs, { now: () => new Date('2026-12-13T12:00:00.000Z') }).compute({ days: 7, workspace: null });
+    return { ...payload.totals.jobs_finished, day: payload.days_rows.find((row) => row.finished > 0)?.day };
+  };
+  const recovering = await compute();
+  assert.deepEqual([recovering.total, recovering.pushed, recovering.day], [1, 1, '2026-12-10']);
+  await jobs.write({ ...job, state: 'pushed', updated_at: again });
+  await jobs.appendEvent(WS, 'SF-1', { ts: again, iteration: 2, state: { from: 'ready_for_human_review', to: 'pushed' } });
+  const repushed = await compute();
+  assert.deepEqual([repushed.total, repushed.pushed, repushed.day], [1, 1, '2026-12-10']);
+});
+
+test('readyStep publishes a recovered job ready for its next landing, fresh, without a hand-over, and its notification is low', async () => {
+  const w = await world();
+  const state = await fresh('ready');
+  const jobs = new JobStore(state);
+  const target = git(w.repo, 'rev-parse', 'main').trim();
+  const recovery = { landing_id: 'e'.repeat(64), pushed_sha: w.sha, base_sha: target, fix_parent_sha: w.sha, mr: { host: MR.host, number: MR.number, url: MR.url } };
+  const job = jobOf({ state: 'preparing_mr', mr: MR, target_commit: target, landing_recovery: recovery });
+  await jobs.write(job);
+  const handovers: string[] = [];
+  const workspace: Workspace = { name: WS, readCheckout: w.repo, workCheckout: w.repo, handoff: 'checkout' };
+  await readyStep({
+    store: storePort(jobs, []), sessions: { live: new Map() }, settings: { config: { handoff: 'checkout', sensitivePaths: [] } as unknown as Config, resolve: async () => workspace },
+    lastFiles: async () => [], handOver: async (ready) => {
+      handovers.push(ready.ticket);
+      return { ok: true, job: ready };
+    },
+  }, job, w.repo, workspace, 'feat(SF-1): The feature\n\n## What\nIt.\n');
+  const ready = (await jobs.read(WS, 'SF-1'))!;
+  assert.deepEqual([ready.state, ready.prepared_commit, ready.base_commit, ready.handoff_skipped?.code, handovers], ['ready_for_human_review', git(w.repo, 'rev-parse', 'SF-1-x').trim(), target, 'landing_recovery', []]);
+  assert.deepEqual((await events(jobs)).filter((event) => event.state !== undefined).at(-1)!.state, { from: 'preparing_mr', to: 'ready_for_human_review' });
+  const sent: Array<{ priority: string }> = [];
+  await stateNotifier({} as never, jobs, async () => 'full', (async (notification: { priority: string }) => {
+    sent.push(notification);
+    return [];
+  }) as never)(ready, 'preparing_mr');
+  assert.deepEqual(sent.map((one) => one.priority), ['low']);
+});
+
+const MR_TEXT = [
+  'feat(SF-1): The feature', '',
+  '## What', 'Adds the feature.', '## Why', 'The ticket asks for it.', '## How', 'One file.', '## Why the change', 'Readers need it.',
+  '## Special things to note', '- None.', '## Change outline', '- feature.txt', '## Testing', 'npm test: passed', '## Screenshots', 'N/A',
+  '## Checklist', '- [x] Branch name', '- [x] Target branch', '',
+].join('\n');
+
+// The production wiring in this process: the workspace software-factory (auto_land on) over a checkout whose origin is
+// git@github.com:acme/factory.git served from the bare repository (an ssh command), the fake GitHub, an Execution with Setup's
+// ticket archive bound exactly as sf serve binds it, and the automatic landing on its parts.
+interface Wired { w: Awaited<ReturnType<typeof world>>; fake: FakeForge; execution: Execution; setup: Setup; state: string; config: string; notes: Array<[string, string]>; land: AutoLand }
+
+async function wired(): Promise<Wired> {
+  const w = await world();
+  const root = await fresh('wired');
+  const state = join(root, 'state');
+  const config = join(root, 'config');
+  await mkdir(join(state, 'worktrees', WS), { recursive: true });
+  const ssh = join(root, 'ssh');
+  await writeFile(ssh, `#!/bin/sh\ncase "$*" in *git-receive-pack*) exec git-receive-pack '${w.bare}';; *) exec git-upload-pack '${w.bare}';; esac\n`);
+  await chmod(ssh, 0o755);
+  git(w.repo, 'remote', 'set-url', 'origin', 'git@github.com:acme/factory.git');
+  git(w.repo, 'config', 'core.sshCommand', ssh);
+  git(w.repo, 'config', 'ssh.variant', 'simple');
+  await saveRegistry({ workspaces: { [WS]: { read_checkout: w.repo, auto_land: true, handoff: 'off' } } }, config);
+  process.env.SF_CONFIG_DIR = config;
+  const fake = await startFakeForge('github', 'acme/factory');
+  const settings: Config = {
+    stateDir: state, checkAfterStartMin: 15, checkAfterFixMin: 5, maxTurns: 10, turnLimitContinues: 1, maxIterations: 5, quickFixMaxLines: 30, quickFixMaxFiles: 2, claudePath: FAKE,
+    sandbox: undefined, model: undefined, worktreeRoot: join(state, 'worktrees'), maxJobs: 3, sensitivePaths: [],
+    review: false, reviewModel: undefined, reviewMaxTurns: 60, simplify: false, taskCheckMaxTurns: 30, taskCheckAuto: false, taskCheckParallel: 1, rulesMaxBytes: 49152,
+    gate: { on: false, reason: 'SF_GATE=off' }, codexModel: undefined, gateMaxRounds: 3, gateMaxTokens: 5_000_000, gateTimeoutMs: 900_000, gateLevel: 'auto', gateFullPaths: [],
+    forge: { githubToken: 'github_pat_TEST', githubApi: fake.url, gitlabToken: undefined, gitlabUrl: undefined }, handoff: 'off', smokeProbeAllow: undefined, testTimeoutMs: 60_000,
+  };
+  const env = await newEnv(`auto-land-wired-${counter}`);
+  let setup: Setup | undefined;
+  // As sf serve binds it (src/cli-main.ts): Setup's ticket archive with the landing's id.
+  const archiveTicket = async (workspace: string, ticket: string, landingId?: string) => (await setup!.archiveTicket(workspace, ticket, landingId)).retired;
+  const execution = new Execution(settings, (name) => resolveWorkspace(name, config), () => {}, '', { launch: runnerLauncher(processEnv(env)), archiveTicket });
+  setup = new Setup({ configDir: config, jobs: execution.jobs, exclusive: (work) => execution.exclusive(work) });
+  const notes: Array<[string, string]> = [];
+  const land = execution.autoLand({
+    dependencyStates: async (refs) => refs.map((ref) => ({ ...ref, state: 'merged' as const })), updating: () => false, queueHeld: async () => false, holdIfFree: async () => 'taken', releaseIfOwn: async () => false, replaceHoldIfOwn: async () => 'taken', holdReason: async () => null,
+    plannerActivity: async () => undefined, spawnUpdater: () => undefined, updaterAlive: () => true, notify: (_w, _t, action, detail) => void notes.push([action, detail]),
+    archiveTask: async (workspace, ticket, id) => void await setup!.archiveTicket(workspace, ticket, id).catch((error: unknown) => (error instanceof FactoryError && error.code === 'task_not_found' ? undefined : Promise.reject(error))),
+    log: () => undefined,
+  });
+  return { w, fake, execution, setup, state, config, notes, land };
+}
+
+const mrTextOf = (ticket: string): string => MR_TEXT.replace('feat(SF-1)', `feat(${ticket})`);
+
+// A commit on the checkout's branch with the ticket's MR text as its message (as Clean commits it).
+function commitWithMrText(repo: string, file: string, text: string, ticket: string): string {
+  execFileSync('sh', ['-c', 'printf "%s" "$1" > "$2"', 'sh', text, file], { cwd: repo });
+  git(repo, 'add', file);
+  const message = join(repo, '.git', 'test-message');
+  execFileSync('sh', ['-c', 'printf "%s" "$1" > "$2"', 'sh', messageText(mrMessage(mrTextOf(ticket))), message]);
+  git(repo, 'commit', '-q', '--cleanup=verbatim', '-F', message);
+  return git(repo, 'rev-parse', 'HEAD').trim();
+}
+
+// A ready job of the branch with its evidence (meta.json's tree, a clean Claude review result), its Task file and MR text.
+async function readyJob(x: Wired, job: Job): Promise<void> {
+  const jobs = x.execution.jobs;
+  await putJob(jobs, job, [[null, 'starting', 0, T0], ['preparing_mr', 'ready_for_human_review', job.iteration, '2026-12-13T09:30:00.000Z']]);
+  await putIteration(jobs, job.ticket, job.iteration, git(x.w.repo, 'rev-parse', `${job.prepared_commit}^{tree}`).trim());
+  await putResult(jobs, job.ticket, job.iteration, 'claude_review', 'pass');
+  await jobs.writeMrText(WS, job.ticket, mrTextOf(job.ticket));
+  await putTask(x.w.repo, job.ticket);
+}
+
+test('production wiring on the fake forge: a ready job is pushed, its pull request opened and merged, marked once and archived with its Task file (the landing id through Setup), each merge_request event the landing\'s', async () => {
+  const x = await wired();
+  try {
+    git(x.w.repo, 'checkout', '-q', '-b', 'SF-2-x', 'main');
+    const tip = commitWithMrText(x.w.repo, 'two.txt', 'two\n', 'SF-2');
+    git(x.w.repo, 'checkout', '-q', 'main');
+    await readyJob(x, jobOf({ ticket: 'SF-2', branch: 'SF-2-x', prepared_commit: tip }));
+    // The user's Archive of a ticket the landing owns is refused; the landing's own goes through.
+    await x.land.pass();
+    const id = landingId({ workspace: WS, ticket: 'SF-2', created_at: T0, iteration: 1, sha: tip });
+    const record = (await readLanding(x.state, id))!;
+    assert.deepEqual([record.status, record.result], ['planner_wait', null], JSON.stringify([record, x.notes]));
+    assert.equal(execFileSync('git', ['--git-dir', x.w.bare, 'rev-parse', 'SF-2-x'], { encoding: 'utf8' }).trim(), tip);
+    assert.deepEqual(x.fake.mrs.map((mr) => [mr.number, mr.branch, mr.state]), [[1, 'SF-2-x', 'merged']]);
+    assert.deepEqual(x.fake.requests.filter((request) => request.method === 'PUT').map((request) => request.body), [{ merge_method: 'merge', sha: tip }]);
+    // Archived with its Task file: the job directory and .software-factory/archive/SF-2.md.
+    assert.equal(await x.execution.jobs.read(WS, 'SF-2'), undefined);
+    assert.deepEqual(await readdir(join(x.w.repo, '.software-factory', 'archive')), ['SF-2.md']);
+    const archived = record.archive_dir!.split('/').at(-1)!;
+    const logged = (await readFile(x.execution.jobs.eventsPath(WS, archived), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>);
+    assert.deepEqual(logged.filter((event) => event.type === 'merge_request').map((event) => [event.action, event.auto_land]), [['created', { landing_id: id }], ['merged', { landing_id: id }]]);
+    assert.equal(logged.filter((event) => event.type === 'merged_on_target').length, 1);
+    assert.deepEqual(logged.filter((event) => event.state !== undefined).map((event) => (event.state as { to: string }).to).slice(-1), ['pushed']);
+    assert.deepEqual(x.notes.map(([action]) => action), ['archived']);
+  } finally {
+    await x.fake.close();
+  }
+});
+
+test('production wiring: an archive cut off after the Task file moved is finished on replay (the MR text and the images follow it) before the landing moves on', async () => {
+  const x = await wired();
+  try {
+    const dir = join(x.w.repo, '.software-factory');
+    await putTask(x.w.repo, 'SF-4');
+    await writeFile(join(dir, 'SF-4.mr.md'), mrTextOf('SF-4'));
+    await mkdir(join(dir, 'SF-4'));
+    await writeFile(join(dir, 'SF-4', '1.png'), 'png');
+    // The old archive of the ticket, then the cut: the job retired and the Task file moved, the rest still active.
+    await mkdir(join(dir, 'archive', 'SF-4'), { recursive: true });
+    await writeFile(join(dir, 'archive', 'SF-4', 'old.png'), 'old');
+    await x.execution.jobs.write(jobOf({ ticket: 'SF-4', branch: 'SF-4-x', state: 'pushed', mr: { ...MR, state: 'merged' } }));
+    const name = await x.execution.jobs.archive(WS, 'SF-4');
+    await writeFile(join(dir, 'archive', 'SF-4.md'), await readFile(join(dir, 'SF-4.md')));
+    await rm(join(dir, 'SF-4.md'));
+    const key = { workspace: WS, ticket: 'SF-4', created_at: T0, iteration: 1, sha: SHA };
+    const id = landingId(key);
+    await writeLanding(x.state, id, {
+      key, status: 'archiving', ready_at: T0, retries: 0, check_deadline: null, update_deadline: null, update_started_at: null, request_id: null,
+      merge_commit: null, archive_dir: null, mr: null, updater: null, steps: {}, result: null,
+    });
+    await x.land.pass();
+    assert.deepEqual([(await readLanding(x.state, id))!.status, (await readLanding(x.state, id))!.archive_dir], ['planner_wait', `jobs/${WS}/${name}`]);
+    assert.deepEqual((await readdir(dir)).sort(), ['archive']);
+    assert.deepEqual((await readdir(join(dir, 'archive'))).sort(), ['SF-4', 'SF-4.md', 'SF-4.mr.md']);
+    assert.deepEqual(await readdir(join(dir, 'archive', 'SF-4')), ['1.png']);
+    // Without the landing's id, a Task file no longer active is still task_not_found.
+    await assert.rejects(x.setup.archiveTicket(WS, 'SF-4'), (error: unknown) => error instanceof FactoryError && error.code === 'task_not_found');
+  } finally {
+    await x.fake.close();
+  }
+});
+
+test('production wiring: Start refuses a ticket the landing owns (job_exists), before the archive and the claim; the user\'s Archive is refused while it owns the ticket', async () => {
+  const x = await wired();
+  try {
+    await putTask(x.w.repo, 'SF-3');
+    await x.execution.jobs.write(jobOf({ ticket: 'SF-3', branch: 'SF-3-x', state: 'pushed', mr: MR }));
+    const key = { workspace: WS, ticket: 'SF-3', created_at: T0, iteration: 1, sha: SHA };
+    await claimLanding(x.state, landingId(key), {
+      key, status: 'pending', ready_at: T0, retries: 0, check_deadline: null, update_deadline: null, update_started_at: null, request_id: null,
+      merge_commit: null, archive_dir: null, mr: null, updater: null, steps: {}, result: null,
+    });
+    await assert.rejects(x.execution.start(WS, 'SF-3'), (error: unknown) => error instanceof FactoryError && error.code === 'job_exists');
+    await assert.rejects(x.execution.archiveFinished(WS, 'SF-3'), (error: unknown) => error instanceof FactoryError && error.code === 'landing_in_progress');
+    await assert.rejects(x.execution.reset(WS, 'SF-3'), (error: unknown) => error instanceof FactoryError && error.code === 'landing_in_progress');
+    // Nothing archived, nothing claimed.
+    assert.equal((await x.execution.jobs.read(WS, 'SF-3'))!.created_at, T0);
+    assert.deepEqual(await readdir(join(x.w.repo, '.software-factory')), ['SF-3.md']);
+  } finally {
+    await x.fake.close();
+  }
+});
+
+test('production wiring: a recovered branch lands by a plain fast-forward of the same pull request, the Clean commit on the merge checked first, one push delivery, no rebase', async () => {
+  const x = await wired();
+  try {
+    x.fake.mrs.push({ number: 1, branch: 'SF-1-x', base: 'main', title: 'feat(SF-1): The feature', body: 'Published.', state: 'open', draft: false, mergeable: true, mergeableState: 'clean', detailed: 'mergeable', merge_commit: null });
+    const main = x.w.moveMain('other.txt', 'other\n');
+    git(x.w.repo, 'fetch', '-q', x.w.bare, 'main:refs/remotes/origin/main');
+    git(x.w.repo, 'checkout', '-q', 'SF-1-x');
+    git(x.w.repo, 'merge', '-q', '--no-ff', '--no-edit', 'origin/main');
+    const merge = git(x.w.repo, 'rev-parse', 'HEAD').trim();
+    const clean = commitWithMrText(x.w.repo, 'feature.txt', 'feature, fixed\n', 'SF-1');
+    git(x.w.repo, 'checkout', '-q', 'main');
+    const opened = (await (await import('../src/forge.js')).forgeFor('git@github.com:acme/factory.git', { githubToken: 'github_pat_TEST', githubApi: x.fake.url, gitlabToken: undefined, gitlabUrl: undefined }).status(1));
+    const identity = { host: 'github' as const, number: 1, url: opened.url };
+    const recovery = { landing_id: 'e'.repeat(64), pushed_sha: x.w.sha, base_sha: main, fix_parent_sha: merge, mr: identity };
+    await readyJob(x, jobOf({ iteration: 2, prepared_commit: clean, mr: { ...identity, state: 'open' }, base_commit: main, landing_recovery: recovery }));
+    await x.land.pass();
+    const id = landingId({ workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 2, sha: clean });
+    const record = (await readLanding(x.state, id))!;
+    assert.deepEqual([record.status, record.result], ['planner_wait', null], JSON.stringify([record, x.notes]));
+    // Origin's branch fast-forwarded from the pushed commit through the merge to the Clean commit; main untouched; the same pull request.
+    assert.equal(execFileSync('git', ['--git-dir', x.w.bare, 'rev-parse', 'SF-1-x'], { encoding: 'utf8' }).trim(), clean);
+    execFileSync('git', ['--git-dir', x.w.bare, 'merge-base', '--is-ancestor', x.w.sha, clean]);
+    assert.equal(execFileSync('git', ['--git-dir', x.w.bare, 'rev-parse', 'main'], { encoding: 'utf8' }).trim(), main);
+    assert.deepEqual(x.fake.mrs.map((one) => [one.number, one.state, one.body]), [[1, 'merged', 'Published.']]);
+    assert.ok(!x.fake.requests.some((request) => request.method === 'POST' && request.path.endsWith('/pulls')), 'no new pull request');
+    const archived = record.archive_dir!.split('/').at(-1)!;
+    const dir = x.execution.jobs.dir(WS, archived);
+    const pushes = (await readdir(dir)).filter((name) => /^job\.result-.+\.json$/.test(name));
+    const results = await Promise.all(pushes.map(async (name) => JSON.parse(await readFile(join(dir, name), 'utf8')) as { step: string; iteration: number; status: string }));
+    assert.deepEqual(results.filter((result) => result.step === 'push').map((result) => [result.iteration, result.status]), [[2, 'pass']]);
+    const pushed = JSON.parse(await readFile(join(dir, 'job.json'), 'utf8')) as Job;
+    assert.equal(pushed.landing_recovery, undefined);
+  } finally {
+    await x.fake.close();
+  }
+});
+
+test('the rule Skip on a real run: the simplification pass\'s suggestions are skipped by the rule in the opted-in workspace (skipped_by and by rule, decision row auto_land: simplify_skip), and MR preparation goes on', async () => {
+  const env = await newEnv('auto-land-skip', { SF_REVIEW: 'on', SF_SIMPLIFY: 'on', SF_GATE: 'off' });
+  const repo = await newRepo(env, 'auto-land-skip-repo', false);
+  await saveRegistry({ workspaces: { [WS]: { read_checkout: repo, auto_land: true, handoff: 'off' } } }, env.config);
+  await putHarnessTask(env, repo, 'S-5', 'Greet the reader');
+  const item = { path: 'README.md', problem: 'It greets anyone.', expected: 'Check the reader first.', severity: 'blocker' };
+  await script(env, [
+    { write: { 'README.md': 'hello world\n' }, text: 'Report of iteration 1' },
+    { write: { 'README.md': 'hello reader\n', 'guard.txt': 'guard\nguard again\n' }, text: '| R1 | fixed | Checked now. |' },
+    { write: { '.software-factory/S-5.mr.md': MR_TEXT.replace('feat(SF-1)', 'feat(S-5)') }, text: 'prepared' },
+  ]);
+  await reviewScript(env, [
+    { output: { verdict: 'fix', summary: 'Unchecked.', items: [item], accepted_sensitive: [] } }, { output: { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] } },
+    { output: { summary: 'One guard too many.', suggestions: [{ path: 'guard.txt', what: 'The second guard.', why: 'The first one covers it.', saves_lines: 3, ledger_ids: [] }] } },
+  ]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: WS, ticket: 'S-5' });
+    const jobs = new JobStore(env.state);
+    let job: Job | undefined;
+    for (const deadline = Date.now() + 120_000; Date.now() < deadline; await new Promise((resolve) => setTimeout(resolve, 200))) {
+      job = await jobs.read(WS, 'S-5');
+      if (job !== undefined && (['ready_for_human_review', 'pushed', 'failed', 'aborted'].includes(job.state) || (job.state === 'needs_human' && job.error?.code !== undefined))) {
+        break;
+      }
+    }
+    assert.ok(job !== undefined && job.state !== 'needs_human', JSON.stringify(job));
+    const record = await jobs.readSimplify(WS, 'S-5', 2);
+    assert.ok(record !== undefined && 'suggestions' in record);
+    assert.deepEqual([typeof record.skipped_at, record.skipped_by], ['string', 'rule']);
+    const logged = (await readFile(jobs.eventsPath(WS, 'S-5'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>);
+    assert.deepEqual(logged.filter((event) => event.type === 'simplify_chosen').map((event) => [event.choice, event.by]), [['skip', 'rule']]);
+    const rows = (await readFile(join(jobs.dir(WS, 'S-5'), 'decisions.jsonl'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>);
+    assert.deepEqual(rows.filter((row) => row.action === 'prepare_mr').map((row) => [row.decided_by, row.note]), [['rule', 'auto_land: simplify_skip']]);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('sf update --landing on a real install: a build that fails rolls back and records update_failed, a smoke that fails records smoke_failed, a build left for a restart by hand records restart_pending (no restart, no smoke); the pass holds the run queue for each, and only a restarted install whose smoke passed is updated', async () => {
+  // build, smoke: the service restarts; hand: sf serve started by hand (it answers, no service), direct: no sf serve and no service; passed: the service restarts and the smoke passes.
+  for (const failing of ['build', 'smoke', 'hand', 'direct', 'passed'] as const) {
+    const root = await fresh(`install-${failing}`);
+    const seed = join(root, 'seed');
+    await mkdir(seed);
+    git(seed, 'init', '-q', '-b', 'main');
+    await writeFile(join(seed, 'package-lock.json'), '{}\n');
+    git(seed, 'add', '.');
+    git(seed, 'commit', '-q', '-m', 'initial');
+    const bare = join(root, 'origin.git');
+    execFileSync('git', ['clone', '-q', '--bare', seed, bare]);
+    const install = join(root, 'install');
+    execFileSync('git', ['clone', '-q', bare, install]);
+    await writeFile(join(seed, 'new.txt'), 'new\n');
+    git(seed, 'add', '.');
+    git(seed, 'commit', '-q', '-m', 'newer');
+    git(seed, 'push', '-q', bare, 'main');
+    const r = await rig();
+    const key = { workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: SHA };
+    const id = landingId(key);
+    await writeLanding(r.state, id, {
+      key, status: 'planner_wait', ready_at: T0, retries: 0, check_deadline: null, update_deadline: null, update_started_at: r.clock.now === 0 ? null : new Date(r.clock.now).toISOString(),
+      request_id: null, merge_commit: null, archive_dir: `jobs/${WS}/SF-1.20261213T100000Z`, mr: null, updater: null, steps: {}, result: null,
+    });
+    let builds = 0;
+    let answers = 0;
+    let smokes = 0;
+    let askedAtAsk: string | undefined; // the record's restart_asked_at when the updater asks for the restart by hand
+    const service = failing !== 'hand' && failing !== 'direct';
+    const options: UpdateOptions = {
+      stateDir: r.state, install, packageDir: '', mode: 'update', smoke: true, pollMs: 1,
+      print: (line) => void (/Restart sf serve now|Start sf serve/.test(line) ? (askedAtAsk = (JSON.parse(readFileSync(join(r.state, 'auto-land', `${id}.json`), 'utf8')) as LandingRecord).restart_asked_at) : undefined),
+      server: { answers: async () => (failing === 'hand' ? true : failing === 'direct' ? false : (answers += 1) > 1), request: async () => ({ ok: true, result: { checks: [], handovers: [] } }) },
+      service: { installed: async () => service, active: async () => service, restart: async () => undefined, start: async () => undefined },
+      npm: async (args) => ({ code: failing === 'build' && args[1] === 'build' && (builds += 1) === 1 ? 1 : 0, output: '' }),
+      runSmoke: async () => {
+        smokes += 1;
+        return failing !== 'smoke';
+      },
+    };
+    const run = runLandingUpdate(options, id, { pid: process.pid, start: 'x' });
+    if (failing === 'build') {
+      await assert.rejects(run, (error: unknown) => error instanceof FactoryError && error.code === 'update_failed');
+    } else {
+      assert.equal(await run, failing === 'smoke' ? 1 : 0);
+    }
+    const expected = { build: 'update_failed', smoke: 'smoke_failed', hand: 'restart_pending', direct: 'restart_pending', passed: 'updated' }[failing];
+    const recorded = (await readLanding(r.state, id))!;
+    assert.deepEqual([recorded.status, recorded.result?.code], ['updating', expected]);
+    assert.equal(recorded.steps['git pull --ff-only origin main'], 0);
+    if (failing === 'smoke' || failing === 'passed') {
+      assert.deepEqual([recorded.steps.restart, recorded.steps.smoke], [0, failing === 'smoke' ? 1 : 0]);
+    }
+    if (failing === 'hand' || failing === 'direct') {
+      // Neither the restart nor the smoke happened; the restart boundary was written before the ask (and is the recorded one).
+      assert.deepEqual([recorded.steps.restart, recorded.steps.smoke, smokes], [undefined, undefined, 0]);
+      assert.equal(typeof askedAtAsk, 'string');
+      assert.equal(recorded.restart_asked_at, askedAtAsk);
+    } else {
+      assert.deepEqual([askedAtAsk, recorded.restart_asked_at], [undefined, undefined]);
+    }
+    if (failing === 'hand' || failing === 'direct') {
+      // Left for a restart by hand: the landing keeps the slot and its own hold (ownHold, on the free queue) while the build's sf serve
+      // runs; an sf serve started after the build runs the installed smoke. A passing one finishes the landing and releases its hold only
+      // while it is still its own (hand: the user put a hold of their own in its place, which stays); a failing one (direct) holds again.
+      let startedAt = 0;
+      // The archived job, whose event log the landing's held event goes to (a restarted sf serve finds it there and sends none again).
+      await mkdir(join(r.state, 'jobs', WS, 'SF-1.20261213T100000Z'), { recursive: true });
+      const ports = r.ports({
+        verifyRestart: (landing) => smokeAfterRestart(r.state, landing, startedAt, async () => {
+          smokes += 1;
+          return failing === 'hand';
+        }),
+      });
+      const land = new Evidenced(ports); // one per sf serve, as sf serve keeps it
+      await land.pass();
+      await land.pass();
+      assert.deepEqual([(await readLanding(r.state, id))!.status, r.holds, smokes, r.notes.map(([action]) => action)], ['updating', [ownHold(recorded, id)], 0, ['held']]);
+      if (failing === 'hand') {
+        r.queue.reason = 'the user\'s own hold';
+      }
+      startedAt = Date.now() + 1000;
+      await new Evidenced(ports).pass(); // the restarted sf serve: a new AutoLand
+      const done = (await readLanding(r.state, id))!;
+      assert.deepEqual([done.status, done.result?.code, done.steps.smoke, smokes], ['finished', failing === 'hand' ? 'updated' : 'smoke_failed', failing === 'hand' ? 0 : 1, 1]);
+      assert.deepEqual(r.notes.map(([action]) => action), ['held', failing === 'hand' ? 'updated' : 'held']);
+      // hand: the user's hold stays as it is; direct: the landing's own hold released, the smoke failure's taken on the free queue.
+      assert.equal(r.queue.reason, failing === 'hand' ? 'the user\'s own hold' : r.holds[1]);
+      assert.match(r.queue.reason!, failing === 'hand' ? /user/ : /^auto_land:software-factory\/SF-1 The automatic landing's update smoke_failed/);
+      continue;
+    }
+    await new Evidenced(r.ports()).pass();
+    assert.equal((await readLanding(r.state, id))!.status, 'finished');
+    assert.deepEqual([r.holds.length, r.notes.map(([action]) => action)], failing === 'passed' ? [0, ['updated']] : [1, ['held']]);
+  }
+});
+
+test('a restart by hand releases the landing\'s own hold once the installed smoke passed', async () => {
+  const r = await rig();
+  const key = { workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: SHA };
+  const id = landingId(key);
+  await writeLanding(r.state, id, {
+    key, status: 'updating', ready_at: T0, retries: 0, check_deadline: null, update_deadline: null, update_started_at: T0, request_id: null, merge_commit: null,
+    archive_dir: `jobs/${WS}/SF-1.20261213T100000Z`, mr: null, updater: { pid: 1, start: 'x' }, steps: { 'npm run build': 0 }, result: { code: 'restart_pending', reason: 'Restart it.' },
+  });
+  const ports = r.ports({ verifyRestart: (landing) => smokeAfterRestart(r.state, landing, Date.now() + 1000, async () => true) });
+  await new Evidenced(ports).pass();
+  const done = (await readLanding(r.state, id))!;
+  assert.deepEqual([done.status, done.result?.code, done.steps, r.holds.length, r.queue.reason], ['finished', 'updated', { 'npm run build': 0, smoke: 0 }, 1, null]);
+  assert.deepEqual(r.notes.map(([action]) => action), ['held', 'updated']);
+});
+
+test('a user\'s hold placed before the landing survives the restart_pending update and the installed smoke, passed or failed; the landing records it took none', async () => {
+  for (const passes of [true, false]) {
+    const r = await rig();
+    const key = { workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: SHA };
+    const id = landingId(key);
+    await writeLanding(r.state, id, {
+      key, status: 'updating', ready_at: T0, retries: 0, check_deadline: null, update_deadline: null, update_started_at: T0, request_id: null, merge_commit: null,
+      archive_dir: `jobs/${WS}/SF-1.20261213T100000Z`, mr: null, updater: { pid: 1, start: 'x' }, steps: { 'npm run build': 0 }, result: { code: 'restart_pending', reason: 'Restart it.' },
+    });
+    r.queue.reason = 'the user\'s own hold';
+    await mkdir(join(r.state, 'jobs', WS, 'SF-1.20261213T100000Z'), { recursive: true }); // the held event's log: sent once
+    let startedAt = 0; // the build's sf serve, started before it: no smoke yet
+    const ports = r.ports({ verifyRestart: (landing) => smokeAfterRestart(r.state, landing, startedAt, async () => passes) });
+    await new Evidenced(ports).pass();
+    assert.deepEqual([(await readLanding(r.state, id))!.status, r.holds, r.queue.reason], ['updating', [], 'the user\'s own hold']);
+    assert.match(r.notes[0]![1], /held by someone else already: that hold stays as it is, and the landing took none/);
+    startedAt = Date.now() + 1000; // the restarted sf serve
+    await new Evidenced(ports).pass();
+    const done = (await readLanding(r.state, id))!;
+    assert.deepEqual([done.status, done.result?.code, r.holds, r.queue.reason], ['finished', passes ? 'updated' : 'smoke_failed', [], 'the user\'s own hold']);
+    assert.deepEqual(r.notes.map(([action]) => action), ['held', passes ? 'updated' : 'held']);
+    assert.match(r.notes[1]![1], passes ? /./ : /held by someone else already: that hold stays as it is/);
+    assert.match(done.result!.reason, passes ? /./ : /held by someone else already: that hold stays as it is/); // recorded on the landing record
+  }
+});
+
+test('an interrupted finish (record finished or gone, the hold still the landing\'s own) is released on the next pass; a user\'s hold, a failure hold and a live landing\'s hold stay', async () => {
+  const key = { workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: SHA };
+  const id = landingId(key);
+  const user = 'the user\'s own hold', failure = 'auto_land:software-factory/SF-1 The automatic landing\'s update smoke_failed: Failed.';
+  const cases: Array<[string, 'finished' | 'restart_pending' | 'missing' | 'unreadable', string, string | null]> = [
+    ['finished', 'finished', ownHold({ key }, id), null], ['missing', 'missing', ownHold({ key }, id), null],
+    ['user', 'finished', user, user], ['failure hold', 'finished', failure, failure],
+    ['live', 'restart_pending', ownHold({ key }, id), ownHold({ key }, id)], ['unreadable', 'unreadable', ownHold({ key }, id), ownHold({ key }, id)],
+  ];
+  for (const [name, state, before, after] of cases) {
+    const r = await rig();
+    if (state === 'finished' || state === 'restart_pending') {
+      await writeLanding(r.state, id, {
+        key, status: state === 'finished' ? 'finished' : 'updating', ready_at: T0, retries: 0, check_deadline: null, update_deadline: null, update_started_at: T0,
+        request_id: null, merge_commit: null, archive_dir: `jobs/${WS}/SF-1.20261213T100000Z`, mr: null, updater: { pid: 1, start: 'x' }, steps: { 'npm run build': 0 },
+        result: { code: state === 'finished' ? 'updated' : 'restart_pending', reason: 'Then.' },
+      });
+    } else if (state === 'unreadable') {
+      await mkdir(join(r.state, 'auto-land'), { recursive: true });
+      await writeFile(join(r.state, 'auto-land', `${id}.json`), '{');
+    }
+    r.queue.reason = before;
+    await new Evidenced(r.ports()).pass();
+    assert.equal(r.queue.reason, after, name);
+  }
+});
+
+test('R23, R25: sf serve\'s start holds for a failure not applied yet (serve_not_started, update_failed after a rollback) and for an updater spawned but not updating yet; the pass swaps the own hold for the failure hold', async () => {
+  for (const code of ['serve_not_started', 'update_failed', 'spawned'] as const) {
+    const r = await rig();
+    const key = { workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: SHA };
+    const id = landingId(key);
+    await writeLanding(r.state, id, {
+      key, status: code === 'spawned' ? 'planner_wait' : 'updating', ready_at: T0, retries: 0, check_deadline: null, update_deadline: null,
+      update_started_at: new Date(r.clock.now - UPDATER_START_MS).toISOString(), request_id: null, merge_commit: null, archive_dir: `jobs/${WS}/SF-1.20261213T100000Z`, mr: null,
+      updater: code === 'spawned' ? null : { pid: 1, start: 'x' }, steps: {}, result: code === 'spawned' ? null : { code, reason: 'It failed.' },
+    });
+    const ports = r.ports();
+    await serveStartHolds(await listLandings(r.state), r.queue.reason, ports);
+    assert.equal(r.queue.reason, ownHold({ key }, id), code);
+    await new Evidenced(ports).pass();
+    assert.deepEqual([(await readLanding(r.state, id))!.status, r.holds.length], ['finished', 2]);
+    assert.match(r.queue.reason!, new RegExp(`^auto_land:software-factory/SF-1 The automatic landing's update ${code === 'spawned' ? 'update_interrupted' : code}`));
+  }
+});
+
+test('R26: the updater\'s start and the pass\'s "did not start" claim the start once: a live updater that claimed first stays updating, an interrupted landing never starts', async () => {
+  for (const order of ['updater first', 'dead updater', 'timeout first'] as const) {
+    const r = await rig();
+    const key = { workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: SHA };
+    const id = landingId(key);
+    const waiting: LandingRecord = {
+      key, status: 'planner_wait', ready_at: T0, retries: 0, check_deadline: null, update_deadline: null, update_started_at: new Date(r.clock.now - UPDATER_START_MS).toISOString(),
+      request_id: null, merge_commit: null, archive_dir: `jobs/${WS}/SF-1.20261213T100000Z`, mr: null, updater: null, steps: {}, result: null,
+    };
+    await writeLanding(r.state, id, waiting);
+    const updater = { pid: 4242, start: 'x' };
+    const land = new Evidenced(r.ports({ updaterAlive: () => order !== 'dead updater' }));
+    if (order === 'timeout first') {
+      // The pass claimed the start as interrupted between the updater's read of planner_wait and its claim: the updater refuses, writing nothing.
+      assert.equal(await claimStart(landingPath(r.state, id), 'interrupted'), undefined);
+      await assert.rejects(runLandingUpdate({ stateDir: r.state } as UpdateOptions, id, updater), (error: unknown) => error instanceof FactoryError && error.code === 'landing_not_updatable');
+      assert.deepEqual([(await readLanding(r.state, id))!.status, (await readLanding(r.state, id))!.updater], ['planner_wait', null]);
+      await land.pass(); // the interrupted claim, replayed: the landing finished, the failure hold taken
+      assert.deepEqual([(await readLanding(r.state, id))!.status, (await readLanding(r.state, id))!.result?.code], ['finished', 'update_interrupted']);
+      continue;
+    }
+    // The updater claimed the start (its first step) and has not written updating yet when the start limit passes.
+    assert.equal(await claimStart(landingPath(r.state, id), updater), undefined);
+    await land.pass();
+    if (order === 'dead updater') { // it died before it took the record: interrupted
+      assert.deepEqual([(await readLanding(r.state, id))!.status, (await readLanding(r.state, id))!.result?.code], ['finished', 'update_interrupted']);
+      continue;
+    }
+    assert.deepEqual([(await readLanding(r.state, id))!.status, r.notes], ['planner_wait', []]); // followed, not declared interrupted
+    await writeLanding(r.state, id, { ...waiting, status: 'updating', updater, steps: { 'npm run build': 0 } }); // the updater takes the record
+    await land.pass();
+    assert.equal((await readLanding(r.state, id))!.status, 'updating');
+    await writeLanding(r.state, id, { ...waiting, status: 'updating', updater, steps: { 'npm run build': 0, restart: 0, smoke: 0 }, result: { code: 'updated', reason: 'Updated.' } });
+    await land.pass(); // its outcome is kept and applied
+    assert.deepEqual([(await readLanding(r.state, id))!.status, (await readLanding(r.state, id))!.result?.code, r.notes.map(([action]) => action)], ['finished', 'updated', ['updated']]);
+  }
+});
+
+test('R26: claims of the start made at once: exactly one wins, the others find its claim whole; no temporary file stays', async () => {
+  const r = await rig();
+  await mkdir(join(r.state, 'auto-land'), { recursive: true });
+  const record = landingPath(r.state, 'f'.repeat(64));
+  const results = await Promise.all([claimStart(record, 'interrupted'), claimStart(record, { pid: 7, start: 'x' }), claimStart(record, { pid: 8, start: 'y' })]);
+  assert.equal(results.filter((found) => found === undefined).length, 1);
+  const winner = [{ code: 'interrupted' }, { pid: 7, start: 'x' }, { pid: 8, start: 'y' }][results.indexOf(undefined)]!;
+  for (const found of results.filter((one) => one !== undefined)) {
+    assert.deepEqual(found === 'interrupted' ? { code: 'interrupted' } : found, winner);
+  }
+  assert.deepEqual(await readdir(join(r.state, 'auto-land')), [`${'f'.repeat(64)}.start`]);
+});
+
+test('R24: a restart by hand counts from the restart boundary written before the ask, also when sf serve started before the outcome\'s write', async () => {
+  const r = await rig();
+  const key = { workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: SHA };
+  const id = landingId(key);
+  const asked = Date.now() - 60_000;
+  const record: LandingRecord = {
+    key, status: 'updating', ready_at: T0, retries: 0, check_deadline: null, update_deadline: null, update_started_at: T0, request_id: null, merge_commit: null,
+    archive_dir: `jobs/${WS}/SF-1.20261213T100000Z`, mr: null, updater: { pid: 1, start: 'x' }, steps: { 'npm run build': 0 }, result: { code: 'restart_pending', reason: 'Restart it.' },
+  };
+  let smokes = 0;
+  const smoke = async (): Promise<boolean> => ((smokes += 1), true);
+  // No boundary (an older record): the record's last write, as before; this sf serve started before it.
+  await writeLanding(r.state, id, record);
+  assert.equal(await smokeAfterRestart(r.state, id, asked + 1000, smoke), 'waiting');
+  // The boundary: the build's sf serve (started before the ask) waits; one started after the ask, before the outcome's write (now), smokes.
+  await writeLanding(r.state, id, { ...record, restart_asked_at: new Date(asked).toISOString() });
+  assert.equal(await smokeAfterRestart(r.state, id, asked - 1, smoke), 'waiting');
+  assert.equal(smokes, 0);
+  assert.equal(await smokeAfterRestart(r.state, id, asked + 1000, smoke), 'updated');
+  const done = (await readLanding(r.state, id))!;
+  assert.deepEqual([smokes, done.result?.code, done.steps.smoke, done.restart_asked_at], [1, 'updated', 0, new Date(asked).toISOString()]);
+});
+
+test('R23: sf serve\'s start holds the queue for an update still under way (no outcome yet: the restart\'s sf serve, the smoke to come); the outcome releases or swaps that hold, never with a free moment', async () => {
+  for (const outcome of ['updated', 'smoke_failed'] as const) {
+    const r = await rig();
+    const key = { workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: SHA };
+    const id = landingId(key);
+    const record: LandingRecord = {
+      key, status: 'updating', ready_at: T0, retries: 0, check_deadline: null, update_deadline: null, update_started_at: T0, request_id: null, merge_commit: null,
+      archive_dir: `jobs/${WS}/SF-1.20261213T100000Z`, mr: null, updater: { pid: 1, start: 'x' }, steps: { 'npm run build': 0, restart: 0 }, result: null,
+    };
+    await writeLanding(r.state, id, record);
+    const ports = r.ports(); // updaterAlive: true, the updater runs its smoke
+    await serveStartHolds(await listLandings(r.state), r.queue.reason, ports);
+    assert.equal(r.queue.reason, ownHold({ key }, id));
+    const land = new Evidenced(ports);
+    await land.pass(); // still no outcome: the hold stays
+    assert.deepEqual([(await readLanding(r.state, id))!.status, r.queue.reason], ['updating', ownHold({ key }, id)]);
+    await writeLanding(r.state, id, { ...record, steps: { ...record.steps, smoke: outcome === 'updated' ? 0 : 1 }, result: { code: outcome, reason: 'The outcome.' } });
+    await land.pass();
+    assert.equal((await readLanding(r.state, id))!.status, 'finished');
+    assert.equal(r.queue.reason, outcome === 'updated' ? null : r.holds.at(-1));
+    assert.match(r.queue.reason ?? 'free', outcome === 'updated' ? /free/ : /^auto_land:software-factory\/SF-1 The automatic landing's update smoke_failed/);
+  }
+});
+
+test('a replayed updated result (the record finished by no sf serve yet) finishes the landing and releases its own hold; a user\'s stays', async () => {
+  for (const before of ['own', 'user', null] as const) {
+    const r = await rig();
+    const key = { workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: SHA };
+    const id = landingId(key);
+    await writeLanding(r.state, id, {
+      key, status: 'updating', ready_at: T0, retries: 0, check_deadline: null, update_deadline: null, update_started_at: T0, request_id: null, merge_commit: null,
+      archive_dir: `jobs/${WS}/SF-1.20261213T100000Z`, mr: null, updater: { pid: 1, start: 'x' }, steps: { 'npm run build': 0, smoke: 0 }, result: { code: 'updated', reason: 'Updated.' },
+    });
+    r.queue.reason = before === 'own' ? ownHold({ key }, id) : before === 'user' ? 'the user\'s own hold' : null;
+    await new Evidenced(r.ports()).pass();
+    assert.deepEqual([(await readLanding(r.state, id))!.status, r.holds, r.queue.reason], ['finished', [], before === 'user' ? 'the user\'s own hold' : null]);
+    assert.deepEqual(r.notes.map(([action]) => action), ['updated']);
+  }
+});

@@ -22,10 +22,10 @@ const versionIn = async (dir: string): Promise<string> => (await readFile(join(d
 test('a missing state-version gets the current version', async () => {
   const dir = await stateDir();
   try {
-    assert.equal(STATE_VERSION, 15);
+    assert.equal(STATE_VERSION, 16);
     const result = await checkStateVersion(dir);
-    assert.deepEqual(result, { found: undefined, version: 15, migrated: [] });
-    assert.equal(await versionIn(dir), '15');
+    assert.deepEqual(result, { found: undefined, version: 16, migrated: [] });
+    assert.equal(await versionIn(dir), '16');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -110,8 +110,8 @@ test('14 → 15: a populated queue.json of version 14 stays byte for byte and re
     }, null, 2)}\n`;
     await writeFile(join(dir, 'queue.json'), queue);
     await writeFile(join(dir, STATE_VERSION_FILE), '14\n');
-    assert.deepEqual(await checkStateVersion(dir), { found: 14, version: 15, migrated: [14] });
-    assert.equal(await versionIn(dir), '15');
+    assert.deepEqual(await checkStateVersion(dir), { found: 14, version: 16, migrated: [14, 15] });
+    assert.equal(await versionIn(dir), '16');
     assert.equal(await readFile(join(dir, 'queue.json'), 'utf8'), queue);
     const store = new QueueStore(dir, 3);
     const read = await store.read();
@@ -143,7 +143,7 @@ test('14 → 15: a populated queue.json of version 14 stays byte for byte and re
   }
 });
 
-test('the real migrations 1 → 2 (SF-131: claude_review in job.json), 2 → 3 (SF-153: last_start in queue.json), 3 → 4 (SF-210: the digest record\'s texts and in_progress), 4 → 5 (SF-236: retry_at and retries of a queue entry), 5 → 6 (the limits\' counts and the important mark in job.json) , 6 → 7 (a pin of another page, with url, in pins.json), 7 → 8 (SF-316: the fix session and the carried costs in job.json), 8 → 9 (SF-318-2: findings_checklist in job.json), 9 → 10 (SF-313: quick_fix in job.json), 10 → 11 (SF-314: job.json clean, meta.json delta, item outside_delta), 11 → 12 (SF-355: comment_char in a job\'s handover record), 12 → 13 (SF-381: engine and canary_revision in job.json), 13 → 14 (SF-407: limit.kind and login_retries in job.json) and 14 → 15 (SF-406: revision of a queue entry) change nothing in the state directory', async () => {
+test('the real migrations 1 → 2 (SF-131: claude_review in job.json), 2 → 3 (SF-153: last_start in queue.json), 3 → 4 (SF-210: the digest record\'s texts and in_progress), 4 → 5 (SF-236: retry_at and retries of a queue entry), 5 → 6 (the limits\' counts and the important mark in job.json) , 6 → 7 (a pin of another page, with url, in pins.json), 7 → 8 (SF-316: the fix session and the carried costs in job.json), 8 → 9 (SF-318-2: findings_checklist in job.json), 9 → 10 (SF-313: quick_fix in job.json), 10 → 11 (SF-314: job.json clean, meta.json delta, item outside_delta), 11 → 12 (SF-355: comment_char in a job\'s handover record), 12 → 13 (SF-381: engine and canary_revision in job.json), 13 → 14 (SF-407: limit.kind and login_retries in job.json), 14 → 15 (SF-406: revision of a queue entry) and 15 → 16 (SF-405: landing_recovery in job.json, the automatic landing\'s records) change nothing in the state directory', async () => {
   const dir = await stateDir();
   try {
     const jobDir = join(dir, 'jobs', 'app', 'V-1');
@@ -159,44 +159,44 @@ test('the real migrations 1 → 2 (SF-131: claude_review in job.json), 2 → 3 (
     const pins = '{"version":1,"next":2,"pins":[{"id":1,"route":"","selector":"#buy","text":"Place order","rect":{"x":1,"y":2,"w":3,"h":4,"vw":1280,"vh":800},"note":"","url":"http://localhost:3000/orders?id=42","at":"2026-11-16T10:00:00.000Z","resolved":false}]}\n';
     await writeFile(join(dir, 'pins.json'), pins);
     await writeFile(join(dir, STATE_VERSION_FILE), '1\n');
-    assert.deepEqual(MIGRATIONS.map((migration) => migration.from), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
-    assert.deepEqual(await checkStateVersion(dir), { found: 1, version: 15, migrated: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14] });
-    assert.equal(await versionIn(dir), '15');
+    assert.deepEqual(MIGRATIONS.map((migration) => migration.from), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+    assert.deepEqual(await checkStateVersion(dir), { found: 1, version: 16, migrated: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] });
+    assert.equal(await versionIn(dir), '16');
     assert.equal(await readFile(join(jobDir, 'job.json'), 'utf8'), job);
     assert.equal(await readFile(join(dir, 'queue.json'), 'utf8'), queue);
     assert.equal(await readFile(join(digestDir, '20261101T060000Z-scheduled.json'), 'utf8'), record);
     assert.equal(await readFile(join(dir, 'pins.json'), 'utf8'), pins);
     // From 3: the steps 3 → 4 to 12 → 13.
     await writeFile(join(dir, STATE_VERSION_FILE), '3\n');
-    assert.deepEqual(await checkStateVersion(dir), { found: 3, version: 15, migrated: [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14] });
+    assert.deepEqual(await checkStateVersion(dir), { found: 3, version: 16, migrated: [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] });
     assert.equal(await readFile(join(digestDir, '20261101T060000Z-scheduled.json'), 'utf8'), record);
     // From 4: the steps 4 → 5 to 12 → 13.
     await writeFile(join(dir, STATE_VERSION_FILE), '4\n');
-    assert.deepEqual(await checkStateVersion(dir), { found: 4, version: 15, migrated: [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14] });
+    assert.deepEqual(await checkStateVersion(dir), { found: 4, version: 16, migrated: [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] });
     assert.equal(await readFile(join(dir, 'queue.json'), 'utf8'), queue);
     // From 5: the steps 5 → 6 to 12 → 13.
     await writeFile(join(dir, STATE_VERSION_FILE), '5\n');
-    assert.deepEqual(await checkStateVersion(dir), { found: 5, version: 15, migrated: [5, 6, 7, 8, 9, 10, 11, 12, 13, 14] });
+    assert.deepEqual(await checkStateVersion(dir), { found: 5, version: 16, migrated: [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] });
     assert.equal(await readFile(join(jobDir, 'job.json'), 'utf8'), job);
     // From 6: the steps 6 → 7 to 12 → 13.
     await writeFile(join(dir, STATE_VERSION_FILE), '6\n');
-    assert.deepEqual(await checkStateVersion(dir), { found: 6, version: 15, migrated: [6, 7, 8, 9, 10, 11, 12, 13, 14] });
+    assert.deepEqual(await checkStateVersion(dir), { found: 6, version: 16, migrated: [6, 7, 8, 9, 10, 11, 12, 13, 14, 15] });
     assert.equal(await readFile(join(dir, 'pins.json'), 'utf8'), pins);
     // From 7: the steps 7 → 8 to 12 → 13.
     await writeFile(join(dir, STATE_VERSION_FILE), '7\n');
-    assert.deepEqual(await checkStateVersion(dir), { found: 7, version: 15, migrated: [7, 8, 9, 10, 11, 12, 13, 14] });
+    assert.deepEqual(await checkStateVersion(dir), { found: 7, version: 16, migrated: [7, 8, 9, 10, 11, 12, 13, 14, 15] });
     assert.equal(await readFile(join(jobDir, 'job.json'), 'utf8'), job);
     // From 8: the steps 8 → 9 to 12 → 13.
     await writeFile(join(dir, STATE_VERSION_FILE), '8\n');
-    assert.deepEqual(await checkStateVersion(dir), { found: 8, version: 15, migrated: [8, 9, 10, 11, 12, 13, 14] });
+    assert.deepEqual(await checkStateVersion(dir), { found: 8, version: 16, migrated: [8, 9, 10, 11, 12, 13, 14, 15] });
     assert.equal(await readFile(join(jobDir, 'job.json'), 'utf8'), job);
     // From 9: the steps 9 → 10 to 12 → 13.
     await writeFile(join(dir, STATE_VERSION_FILE), '9\n');
-    assert.deepEqual(await checkStateVersion(dir), { found: 9, version: 15, migrated: [9, 10, 11, 12, 13, 14] });
+    assert.deepEqual(await checkStateVersion(dir), { found: 9, version: 16, migrated: [9, 10, 11, 12, 13, 14, 15] });
     assert.equal(await readFile(join(jobDir, 'job.json'), 'utf8'), job);
     // From 10: the steps 10 → 11 to 12 → 13.
     await writeFile(join(dir, STATE_VERSION_FILE), '10\n');
-    assert.deepEqual(await checkStateVersion(dir), { found: 10, version: 15, migrated: [10, 11, 12, 13, 14] });
+    assert.deepEqual(await checkStateVersion(dir), { found: 10, version: 16, migrated: [10, 11, 12, 13, 14, 15] });
     assert.equal(await readFile(join(jobDir, 'job.json'), 'utf8'), job);
     // From 11: the steps 11 → 12 and 12 → 13. A handed-over job as version 11 wrote it, its handover
     // record without comment_char, stays as written and reads as before.
@@ -214,7 +214,7 @@ test('the real migrations 1 → 2 (SF-131: claude_review in job.json), 2 → 3 (
     const handedText = await readFile(handedPath, 'utf8');
     assert.doesNotMatch(handedText, /comment_char/);
     await writeFile(join(dir, STATE_VERSION_FILE), '11\n');
-    assert.deepEqual(await checkStateVersion(dir), { found: 11, version: 15, migrated: [11, 12, 13, 14] });
+    assert.deepEqual(await checkStateVersion(dir), { found: 11, version: 16, migrated: [11, 12, 13, 14, 15] });
     assert.equal(await readFile(join(jobDir, 'job.json'), 'utf8'), job);
     assert.equal(await readFile(handedPath, 'utf8'), handedText);
     assert.deepEqual(await jobs.read('app', 'V-2'), handed);
@@ -222,7 +222,7 @@ test('the real migrations 1 → 2 (SF-131: claude_review in job.json), 2 → 3 (
     // canary_revision, stays as written and reads as a classic claim; one with them reads back.
     assert.doesNotMatch(handedText, /engine|canary_revision/);
     await writeFile(join(dir, STATE_VERSION_FILE), '12\n');
-    assert.deepEqual(await checkStateVersion(dir), { found: 12, version: 15, migrated: [12, 13, 14] });
+    assert.deepEqual(await checkStateVersion(dir), { found: 12, version: 16, migrated: [12, 13, 14, 15] });
     assert.equal(await readFile(handedPath, 'utf8'), handedText);
     assert.equal((await jobs.read('app', 'V-2'))?.engine, undefined);
     const canary: Job = { ...handed, ticket: 'V-3', engine: 'workflow', canary_revision: 0 };
@@ -240,8 +240,8 @@ test('the real migrations 1 → 2 (SF-131: claude_review in job.json), 2 → 3 (
     const parkedText = await readFile(parkedPath, 'utf8');
     assert.doesNotMatch(parkedText, /login/);
     await writeFile(join(dir, STATE_VERSION_FILE), '13\n');
-    assert.deepEqual(await checkStateVersion(dir), { found: 13, version: 15, migrated: [13, 14] });
-    assert.equal(await versionIn(dir), '15');
+    assert.deepEqual(await checkStateVersion(dir), { found: 13, version: 16, migrated: [13, 14, 15] });
+    assert.equal(await versionIn(dir), '16');
     assert.equal(await readFile(parkedPath, 'utf8'), parkedText);
     assert.equal(await readFile(handedPath, 'utf8'), handedText);
     assert.deepEqual(await jobs.read('app', 'V-4'), parked);
@@ -254,6 +254,22 @@ test('the real migrations 1 → 2 (SF-131: claude_review in job.json), 2 → 3 (
     // At most three times are kept, each a timestamp.
     await assert.rejects(jobs.write({ ...login, ticket: 'V-6', login_retries: [...login.login_retries!, at] }));
     await assert.rejects(jobs.write({ ...login, ticket: 'V-6', login_retries: ['yesterday'] }));
+    // From 15 alone: the one step 15 → 16. Every job as version 15 wrote it, without
+    // landing_recovery, stays byte for byte as written; a recovering one reads back.
+    const v15Texts = await Promise.all(['V-2', 'V-3', 'V-4', 'V-5'].map((ticket) => readFile(join(dir, 'jobs', 'app', ticket, 'job.json'), 'utf8')));
+    v15Texts.forEach((text) => assert.doesNotMatch(text, /landing_recovery/));
+    await writeFile(join(dir, STATE_VERSION_FILE), '15\n');
+    assert.deepEqual(await checkStateVersion(dir), { found: 15, version: 16, migrated: [15] });
+    assert.equal(await versionIn(dir), '16');
+    assert.deepEqual(await Promise.all(['V-2', 'V-3', 'V-4', 'V-5'].map((ticket) => readFile(join(dir, 'jobs', 'app', ticket, 'job.json'), 'utf8'))), v15Texts);
+    assert.equal(await readFile(join(jobDir, 'job.json'), 'utf8'), job);
+    const recovering: Job = {
+      ...unhanded, ticket: 'V-7', state: 'working',
+      landing_recovery: { landing_id: 'a'.repeat(64), pushed_sha: 'b'.repeat(40), base_sha: 'c'.repeat(40), fix_parent_sha: null, mr: { host: 'github', number: 7, url: 'https://github.com/o/r/pull/7' } },
+    };
+    await jobs.write(recovering);
+    assert.deepEqual(await jobs.read('app', 'V-7'), recovering);
+    await assert.rejects(jobs.write({ ...recovering, ticket: 'V-8', landing_recovery: { ...recovering.landing_recovery!, pushed_sha: 'abc' } }));
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

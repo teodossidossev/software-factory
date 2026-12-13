@@ -196,6 +196,28 @@ export function conflictPrompt(input: ConflictPromptInput): string {
   ].join('\n');
 }
 
+// The prompt of the merge conflict turn of the automatic landing's recovery
+// (src/execution/auto-land-recovery.ts): the factory merged the base into the pushed branch and the
+// merge stays in progress; the Implementer only edits the listed files, the factory stages them and
+// commits the merge. No rebase, no amend, no force push: the branch was pushed.
+export function mergeConflictPrompt(input: ConflictPromptInput): string {
+  const { ticket, targetRef, targetCommit, files } = input;
+  return [
+    `The factory's merge of ${targetRef} (${targetCommit}) into the pushed branch of ${ticket} stopped with conflicts in these files:`,
+    ...files.map((file) => `- ${file}`),
+    '',
+    'Resolve the conflicts by editing these files. Keep the reviewed behaviour and the changes of the target. Leave no conflict markers: no line starting with `<<<<<<< `, `=======` or `>>>>>>> `.',
+    'Run the checks of these files.',
+    'Edit other files only as far as the merge needs them to build and pass. Run no Git command; the factory stages every change and commits the merge. A file left with a marker aborts the merge.',
+    `Do not edit ${TASK_DIR}/${ticket}.md; the Context owner owns it.`,
+    'End your turn with a report in this form, as your last message:',
+    `  # Report: ${ticket}, conflict resolution`,
+    '  ## Done        (per file: how the conflict was resolved)',
+    '  ## Checks      (each command run with its result; "not run" and why, when not run)',
+    '  ## Open questions   ("None." when there are none)',
+  ].join('\n');
+}
+
 // The prompt of the Task check (src/task-check.ts): what it is and how to answer, then, when the
 // workspace has decision documents, how to check against them and their list (src/decisions.ts),
 // the task_check role's <skill> blocks and the <rules> block when there are any, then, for a Task

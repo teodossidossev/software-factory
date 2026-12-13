@@ -126,6 +126,7 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 - Incompatible proposals go to manual resolution together (coordinator default).
 - Arbitration allows two attempts including interruptions and refusals, with unknown usage barring another (coordinator default).
 - Factory Part 3 arbitrates blocker-or-major versus nit disputes and safe infrastructure retries, with cap decisions in `human` (coordinator default).
+- Standing delegation (user, 2026-12-13, SF-405): in the workspace `software-factory` with `auto_land` on, the user's approval covers the push, the merge request's creation and merge, and the simplification Skip; the factory takes them by rule (`decided_by: rule`, note `auto_land: <action>`) on both engines, reading `auto_land` from the registry live. Accepting risk, a proved quality-floor failure without the user's recorded Accept, and every other workspace stay the user's.
 
 ### Budgets per point (Part 3 budget calibration)
 

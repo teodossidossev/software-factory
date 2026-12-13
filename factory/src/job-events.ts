@@ -1,9 +1,20 @@
 // The lines of a job's events.jsonl (JobStore.appendEvent of src/jobs.ts, which re-exports
 // EventRecord, cutEvent and MAX_LIVE_EVENT_BYTES): every record a job's log may hold, by its shape,
-// and the cut of a reviewer event to its bound.
+// the cut of a reviewer event to its bound, and the titles of the automatic landing's actions.
 import type { GateLevel } from './gate-level.js';
 import type { Handover, JobMr, JobState, PauseStep } from './jobs.js';
 import type { Decision } from './ledger.js';
+
+// What the automatic landing did, as its auto_land event and its notification title name it.
+export const AUTO_LAND_TITLES = {
+  refused: 'Landing refused',
+  retry: 'Merge check retry',
+  recovery: 'Landing recovery started',
+  archived: 'Merged and archived',
+  updated: 'Install updated',
+  held: 'Update held',
+} as const;
+export type AutoLandAction = keyof typeof AUTO_LAND_TITLES;
 
 // One line of events.jsonl: an SDK message, a prompt sent, a state change, a failed notification,
 // removed placeholders, or a review's outcome, Codex event or Claude message.
@@ -38,11 +49,15 @@ export type EventRecord = { ts: string; iteration: number } & (
   // The simplification pass: its outcome (the suggestions offered, those the factory
   // dropped, or its error), and the user's choice on the offer (simplify or skip).
   | { type: 'simplify'; reviewer: string; suggestions: number; dropped: number; error?: string; ignored?: true }
-  | { type: 'simplify_chosen'; choice: 'simplify' | 'skip'; suggestions: number }
+  // by: rule, the automatic landing's Skip (src/execution/reviews.ts); absent: the user's choice.
+  | { type: 'simplify_chosen'; choice: 'simplify' | 'skip'; suggestions: number; by?: 'rule' }
   // A workflow decision request staged at a stop, before the job's state changed
   // (src/execution/workflow-decisions.ts): its ID, category, head (null until answered) and the
   // stop code the request replaces.
   | { type: 'decision_requested'; request_id: string; category: string; head: string | null; stop_code: string }
+  // sf serve's automatic landing (src/execution/auto-land.ts): the landing's ID, what it did and its
+  // detail (one line, scrubbed). The titles: AUTO_LAND_TITLES.
+  | { type: 'auto_land'; action: AutoLandAction; landing_id: string; detail: string }
   // The last review of the iteration: its comments, or its error (timed_out: it reached its time
   // limit); ignored when the job had moved on before it ended.
   | { type: 'last_review'; comments: number; error?: string; timed_out?: true; ignored?: true }
@@ -64,7 +79,8 @@ export type EventRecord = { ts: string; iteration: number } & (
   // factory; by sf mr status, updated (merged or closed on the host) or found (open for the branch).
   // mr_state, not state: a record with state is a state change. merged_at: the host's merge time
   // (src/merge-time.ts) when known; the record's ts stays when the factory saw it.
-  | { type: 'merge_request'; action: 'created' | 'reused' | 'merged' | 'updated' | 'found'; host: JobMr['host']; number: number; url: string; mr_state: JobMr['state']; merge_commit?: string; merged_at?: string }
+  // auto_land: the automatic landing's creation or merge (its landing's id), never a decision row.
+  | { type: 'merge_request'; action: 'created' | 'reused' | 'merged' | 'updated' | 'found'; host: JobMr['host']; number: number; url: string; mr_state: JobMr['state']; merge_commit?: string; merged_at?: string; auto_land?: { landing_id: string } }
   // The hand-over to the user's checkout: done, ended (by Ask for changes, Take it back, the
   // push or abort, with the record as it was), or a note (a worktree that could not be removed, the
   // files Ask for changes left in the checkout because they changed).

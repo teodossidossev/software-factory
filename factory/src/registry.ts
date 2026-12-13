@@ -29,7 +29,9 @@
 // absent or off: no import) and an optional `plan_revision` (src/plan-revision.ts: `rounds`, a whole
 // number from 1 to 5, and `force_majors`, absent false: the factory revises a queued Task from its
 // check's findings up to rounds times, and with force_majors starts a plan held only by majors after
-// the last check; absent: no revision).
+// the last check; absent: no revision) and an optional `auto_land` (src/execution/auto-land.ts: sf
+// serve lands the workspace's ready jobs by itself; only the workspace software-factory without
+// product may set it, by editing the file; absent: false).
 // The registry's optional top-level `worklog` sets the daily worklog (worklogSettings; absent or
 // off: no runs).
 import { mkdir, readFile, realpath } from 'node:fs/promises';
@@ -224,12 +226,22 @@ const registrySchema = z.strictObject({
       last_review_skill: absolutePath.optional(),
       issue_import: issueImportSchema.optional(),
       plan_revision: planRevisionSchema.optional(),
+      auto_land: z.boolean().optional(),
     }).refine((entry) => entry.e2e_ports === undefined || entry.e2e_command !== undefined, { message: 'e2e_ports needs e2e_command', path: ['e2e_ports'] }),
   ),
   digest: digestSettingsSchema.optional(),
   explain: explainSettingsSchema.optional(),
   worklog: worklogSettingsSchema.optional(),
+}).superRefine((registry, context) => {
+  for (const [name, entry] of Object.entries(registry.workspaces)) {
+    if (entry.auto_land === true && (name !== AUTO_LAND_WORKSPACE || entry.product === true)) {
+      context.addIssue({ code: 'custom', message: `auto_land is only for the workspace ${AUTO_LAND_WORKSPACE} without product`, path: ['workspaces', name, 'auto_land'] });
+    }
+  }
 });
+
+// The one workspace whose ready jobs sf serve may land by itself (auto_land), the factory's own.
+export const AUTO_LAND_WORKSPACE = 'software-factory';
 
 export type Registry = z.infer<typeof registrySchema>;
 export type WorkspaceEntry = Registry['workspaces'][string];
@@ -443,6 +455,8 @@ export interface Workspace {
   lastReviewSkill?: string;
   // The workspace's plan_revision: the rounds and force_majors (false when absent); absent: no revision.
   planRevision?: PlanRevisionSettings;
+  // "auto_land": true in workspaces.json (only software-factory without product, registrySchema); absent otherwise.
+  autoLand?: boolean;
 }
 
 export interface PlanRevisionSettings {
@@ -532,6 +546,7 @@ export async function resolveWorkspace(name: string, dir = configDir()): Promise
       ...(entry.auto_planner === true ? { autoPlanner: true } : {}),
       ...(entry.last_review_skill !== undefined ? { lastReviewSkill: entry.last_review_skill } : {}),
       ...(entry.plan_revision !== undefined ? { planRevision: { rounds: entry.plan_revision.rounds, forceMajors: entry.plan_revision.force_majors === true } } : {}),
+      ...(entry.auto_land === true && name === AUTO_LAND_WORKSPACE && entry.product !== true ? { autoLand: true } : {}),
     };
   } catch (error) {
     if (error instanceof FactoryError) {

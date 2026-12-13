@@ -16,8 +16,7 @@
 // and `sf workflow engine` (a workspace's engine switch, src/workflow-cli.ts: after the environment file is read).
 // The help is src/cli-usage.ts's.
 // Exit codes: 0 ok, 1 error, 2 usage.
-import { spawn } from 'node:child_process';
-import { basename, dirname, join, relative, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -42,6 +41,9 @@ import { PlanRevisions, prepareRevision } from './plan-revision.js';
 import { checkTerms, commitsToCheck, type CommitSpec, type GuardHit, hitReport, installHook, scanBranch, scanChange, scanCommits, scanMrText, worktreeTree } from './guard.js';
 import { existsSync } from 'node:fs';
 import { writeFileAtomic } from './atomic.js';
+import type { AutoLand } from './execution/auto-land.js';
+import { settleLandingHolds, startAutoLand } from './auto-land-serve.js';
+import { updateCommand } from './update-command.js';
 import { callSocket, listenSocket, socketPath } from './ipc.js';
 import { type Job, type JobState, JobStore } from './jobs.js';
 import { localTime } from './local-time.js';
@@ -80,14 +82,14 @@ import { coordinatorQuestions, runRevision } from './task-check-codex.js';
 import { TicketHistory } from './ticket-history.js';
 import { parseFrontMatter, readTask, TASK_DIR, TICKET_DESCRIPTION, TICKET_PATTERN } from './task-file.js';
 import { type TestHooks, testHooks } from './test-hooks.js';
-import { gitToplevel, runGit } from './git.js';
+import { runGit } from './git.js';
 import { originUrl, resolveTarget } from './mr.js';
 import { taskStartBranch } from './continues.js';
 import { collectRules, overBudgetLines, readJobRulesList, rulesLines } from './rules-docs.js';
 import { turnLimitLine } from './turn-limit.js';
 import { watchEvents } from './watch.js';
 import { DEFAULT_BUDGET_USD, DEFAULT_TIMEOUT_MIN, positiveDecimal, runSmoke } from './live-smoke.js';
-import { INSTALLED_SF, serviceCommand, updateService } from './service.js';
+import { INSTALLED_SF, serviceCommand } from './service.js';
 import { isPlannerWaiting, plannerCommand, plannerWaitingCommand } from './planning-copy.js';
 import { plannerSession, startPlanner, stopPlanner } from './planner-session.js';
 import { prototypesRoot } from './prototypes.js';
@@ -98,7 +100,7 @@ import { DEFAULT_PORT, USAGE } from './cli-usage.js';
 import { socketHandler } from './ipc-handlers.js';
 import { endRequestWaits } from './coordinator.js';
 import {
-  MARKER_POLL_MS, markerAtServeStart, markerLines, MarkerWatch, putMarkerBack, readSkippedChecks, recordSkippedCheck, refuseWhileUpdating, removeSkippedChecks, runCommand, runUpdate, updateMarked,
+  MARKER_POLL_MS, markerAtServeStart, markerLines, MarkerWatch, putMarkerBack, readSkippedChecks, recordSkippedCheck, refuseWhileUpdating, removeSkippedChecks, updateMarked,
 } from './update.js';
 
 function parsePort(name: 'SF_PORT' | 'SF_DASHBOARD_PORT' | 'SF_DASHBOARD_REMOTE_PORT', fallback: number): number {
@@ -152,7 +154,7 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
   const notify = stateNotifier(notifyConfig(), jobs, workspaceNotifyMode);
   // The dashboard starts after recovery; until then its listener is a no-op. So does the run queue's scheduler.
   let dashboard: RunningDashboard | undefined;
-  let scheduling = false;
+  let scheduling = false, landingHolds = false;
   const reschedule = (job: Job, from: JobState | null): void => {
     if (scheduling && passWanted(job, from)) {
       void runQueue.schedule();
@@ -161,15 +163,19 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
   };
   // A job of the ticket that runs (non-terminal, not paused) cancels its automatic Task checks.
   let autoChecks: AutoChecks | undefined;
+  // The automatic landing (src/execution/auto-land.ts), made after the recovery: a pass on every ready or pushed job.
+  let autoLand: AutoLand | undefined;
+  const landingPass = (job: Job): void => void (job.state === 'ready_for_human_review' || job.state === 'pushed' ? autoLand?.pass() : undefined);
   const onStateChange: StateListener = (job, from, lines) => {
     autoChecks?.jobChanged(job);
     notify(job, from, lines);
     dashboard?.onStateChange(job, from);
     reschedule(job, from);
+    landingPass(job);
   };
   const tests = testHooks();
   // The Archive of a job whose Task file is active archives the Task file too, through Setup (below).
-  const archiveTicket = async (workspace: string, ticket: string): Promise<Retired | undefined> => (await setup.archiveTicket(workspace, ticket)).retired;
+  const archiveTicket = async (workspace: string, ticket: string, landingId?: string): Promise<Retired | undefined> => (await setup.archiveTicket(workspace, ticket, landingId)).retired;
   const execution = new Execution(config, (name) => resolveWorkspace(name), onStateChange, handbook.text, { ...executionOptions(config, tests), archiveTicket });
   // The tickets' history: New ticket and Save (Setup) and write_task (the MCP server) record the Task file's writes.
   const history = new TicketHistory(config.stateDir);
@@ -200,8 +206,8 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
     onQueueChanged: () => void revisions.wake(),
     onAdded: (workspace, ticket) => void autoChecks?.triggerIfUnchecked(workspace, ticket),
     onUnchecked: (workspace, ticket) => void autoChecks?.triggerIfUnchecked(workspace, ticket),
-    // The updating marker: no start and no limit reset while sf update drains or builds.
-    updating: () => updateMarked(config.stateDir),
+    // The updating marker: no start or limit reset while sf update drains or builds, nor before the landings' holds are settled (serveStartHolds, below).
+    updating: () => !landingHolds || updateMarked(config.stateDir),
     // A ticket queued by itself (auto_queue) is recorded in its history.
     history,
     // No queued start while the machine is busy (SF_QUEUE_MAX_LOAD, SF_QUEUE_MIN_MEMORY_GB, SF_QUEUE_MIN_DISK_GB).
@@ -290,6 +296,7 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
     }
     atStart = await markerAtServeStart(config.stateDir);
     await execution.recover({ startRunners: !atStart.gated });
+    landingHolds = (await settleLandingHolds({ stateDir: config.stateDir, queueStore, runQueue }), true); // before any start of the run queue
     // A note suggest_changes stored reaches the open pages of its job, as the Explainer's onWritten does.
     server = await startServer(port, config.stateDir, handbook, await packageVersion(), execution, checks, history, runQueue, autoChecks, (workspace, ticket) => dashboard?.refreshJob(workspace, ticket));
     boundMcpPort = server.port;
@@ -367,11 +374,15 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
     dashboard?.onStateChange(job, from);
     execution.afterJobChange(job, from).catch((error: unknown) => console.error(error));
     reschedule(job, from);
+    landingPass(job);
   });
   execution.handOverLocked().catch((error: unknown) => console.error(error));
   scheduling = true;
   void runQueue.schedule();
   void revisions.wake();
+  // The automatic landing (src/auto-land-serve.ts): a pass now, after the recovery, on every ready or pushed state change and every PASS_EVERY_MS.
+  const landing = startAutoLand(execution, { stateDir: config.stateDir, queueStore, runQueue, setup, sf: join(PACKAGE_ROOT, 'bin', 'sf'), cli: fileURLToPath(new URL('./cli.js', import.meta.url)) });
+  autoLand = landing.autoLand;
   await autoChecks?.start();
   timers.start();
   // The updating marker while sf serve runs: its poll; the catch-up once the marker is gone
@@ -429,6 +440,7 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
     upkept.close();
     keepAwake?.stop();
     mergedTimers.forEach((timer) => clearTimeout(timer));
+    landing.stop();
     findingsRefresh?.close();
     // The waits of sf coordinator wait-request end first: their open connections would hold the socket's close.
     endRequestWaits();
@@ -1471,43 +1483,9 @@ async function service(args: string[], fromEnvFile: readonly string[]): Promise<
 // This package's root (factory/): dist/src/cli-main.js is two levels below it.
 const PACKAGE_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 
-// sf update [--check|--abandon] [--no-smoke]: the install is the Git top level of this
-// package's root; npm runs in the package.
+// sf update (src/update-command.ts): the install is the Git top level of this package's root.
 async function update(args: string[], fromEnvFile: readonly string[]): Promise<void> {
-  const { values, positionals } = parseArgs({ args, allowPositionals: true, strict: true, options: { check: { type: 'boolean' }, abandon: { type: 'boolean' }, 'no-smoke': { type: 'boolean' } } });
-  if (positionals.length !== 0 || (values.check === true && values.abandon === true)) {
-    throw new UsageError('update takes no arguments, and --check or --abandon at most (with --no-smoke).');
-  }
-  const mode = values.check === true ? 'check' : values.abandon === true ? 'abandon' : 'update';
-  // The memory drop-in the restart or start rewrites (src/service.ts): an invalid
-  // SF_SERVICE_MEMORY_MAX refuses a normal update before the install is looked up, anything is
-  // written or a job is drained; --check and --abandon restart nothing and do not read it.
-  const memoryMax = mode === 'update' ? serviceMemoryMax(process.env) : undefined;
-  const install = await gitToplevel(PACKAGE_ROOT);
-  if (install === undefined) {
-    throw new FactoryError('install_not_git', 'install_not_git: this factory is not in a Git clone; sf update updates a Git install only.');
-  }
-  const packageDir = relative(install, await realpath(PACKAGE_ROOT));
-  const state = stateDir();
-  const sf = join(install, packageDir, 'bin', 'sf');
-  process.exitCode = await runUpdate({
-    stateDir: state, install, packageDir,
-    mode,
-    smoke: values['no-smoke'] !== true,
-    server: { answers: serveAnswers, request: (command, commandArgs) => callSocket(state, { command, args: commandArgs }) },
-    service: updateService({ env: shellEnv(fromEnvFile), serveAnswers, memoryMax }),
-    npm: (npmArgs, cwd) => runCommand('npm', npmArgs, cwd),
-    // The new code's smoke, in a process of its own.
-    runSmoke: () => new Promise((resolve) => {
-      const child = spawn(sf, ['smoke'], { stdio: 'inherit' });
-      child.once('error', (error) => {
-        console.error(`sf: sf smoke could not start: ${error.message}`);
-        resolve(false);
-      });
-      child.once('close', (code) => resolve(code === 0));
-    }),
-    print: (line) => console.log(line),
-  });
+  await updateCommand(args, { env: shellEnv(fromEnvFile), serveAnswers, packageRoot: PACKAGE_ROOT });
 }
 
 // The environment file as every command reads it, for sf guard: a file that cannot be read

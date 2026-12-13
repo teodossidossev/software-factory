@@ -55,8 +55,8 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
   readonly lockProc: string | undefined;
   // The run queue's limit max_running (ExecutionOptions.maxRunning); undefined: config.maxJobs.
   readonly maxRunning: (() => Promise<number>) | undefined;
-  // Setup's ticket archive (ExecutionOptions.archiveTicket); undefined: none.
-  readonly archiveTicket: ((workspace: string, ticket: string) => Promise<Retired | undefined>) | undefined;
+  // Setup's ticket archive (ExecutionOptions.archiveTicket), the automatic landing's id forwarded; undefined: none.
+  readonly archiveTicket: ((workspace: string, ticket: string, landingId?: string) => Promise<Retired | undefined>) | undefined;
   // The engine each job runs on (ExecutionOptions.engine, else jobEngine: classic).
   readonly engine: EngineSelector;
   // The workflow's gates at the classic boundaries (execution/workflow-dispatch-steps.ts).

@@ -855,11 +855,12 @@ test('archived event sums (SF-354): the first computation reads the log and save
     assert.equal(first.jobs.find((row) => row.ticket === 'C-1')!.time_to_ready_s, 7200);
     assert.equal((await stat(saved)).mode & 0o777, 0o600);
     assert.deepEqual(JSON.parse(await readFile(saved, 'utf8')), {
-      version: 1, zone: 'Europe/Sofia', log: await logFields(log),
+      version: 2, zone: 'Europe/Sofia', log: await logFields(log),
       sums: {
         tokens: [['implementer\n2026-11-05', { input: 100, output: 10 }], ['claude_review\n2026-11-05', { input: 50, output: 5 }]],
         runs: [{ ts: on('2026-11-05', '10:30'), reviewer: 'claude', failed: false }, { ts: on('2026-11-05', '10:40'), reviewer: 'codex', failed: true }],
         ready: on('2026-11-05', '11:00'),
+        pushed: null,
         stops: [{ ts: on('2026-11-05', '12:00'), code: 'review_churn' }],
         chosen: [{ ts: on('2026-11-06'), choice: 'skip' }],
       },
@@ -965,7 +966,9 @@ test('archived event sums (SF-354): a record of another version or zone, bad JSO
   };
   const addTokens = (pair: unknown[]): string => withSums((sums) => void (sums.tokens as unknown[]).push(pair));
   const bad: Record<string, string> = {
-    'another version': JSON.stringify({ ...record(), version: 2 }),
+    'another version': JSON.stringify({ ...record(), version: 3 }),
+    'the version before the first push was kept': JSON.stringify({ ...record(), version: 1 }),
+    'a malformed first push': withSums((sums) => void (sums.pushed = 'yesterday')),
     'another zone': JSON.stringify({ ...record(), zone: 'UTC' }),
     'another inode': JSON.stringify({ ...record(), log: { ...record().log, ino: record().log.ino! + 1 } }),
     'bad JSON': '{ broken',

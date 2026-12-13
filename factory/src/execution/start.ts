@@ -37,6 +37,8 @@ import { checkNotInCheckout } from './errors.js';
 import { findingsBlock, firstPrompt, writeJobFindings } from './prompts.js';
 import { branchName, exists, restartableBranch } from './shared.js';
 import { servePickup, workflowReplay } from './workflow-dispatch-recovery.js';
+import { checkLandingFence } from './auto-land.js';
+import type { LandingRecovery } from './auto-land-recovery.js';
 
 // A job record claimed by start or restart, before its worktree exists.
 interface Claimed {
@@ -108,6 +110,7 @@ async function ownTaskDir(worktree: string): Promise<string> {
 // What StartPart calls of the other parts, by just those methods.
 export interface StartControl {
   endSession(workspace: string, ticket: string): Promise<void>;
+  readonly recovery: Pick<LandingRecovery, 'orphaned'>; // the automatic landing's merge conflict turn whose runner ended
 }
 
 export interface StartHandover {
@@ -147,11 +150,9 @@ export class StartPart {
     this.#peers = peers;
   }
 
-  // At serve start, jobs with a live runner, paused ones and ones parked on a usage limit are left alone. Without a
-  // runner, a workflow job is picked up first (workflow-dispatch-recovery.ts: invalid data stops it, a runner replays
-  // its interrupted step); a classic working job or MR preparation needs a person, an interrupted start failed, and a
-  // job awaiting review with a step left (review, gate, simplification pass, Clean with the gate off) gets a runner.
-  // With startRunners false (an updating marker stays) the states are repaired and ensureResumable starts runners later.
+  // At serve start, jobs with a live runner, paused ones and ones parked on a usage limit are left alone. Without a runner, a workflow job is picked up first (workflow-dispatch-recovery.ts:
+  // invalid data stops it, a runner replays its interrupted step); a classic working job or MR preparation needs a person (the automatic landing's merge conflict turn: its merge aborted, mr_conflict),
+  // an interrupted start failed, and a job awaiting review with a step left (review, gate, simplification pass, Clean with the gate off) gets a runner. With startRunners false (an updating marker stays) the states are repaired and ensureResumable starts runners later.
   recover({ startRunners = true }: { startRunners?: boolean } = {}): Promise<void> {
     return this.#locks.locked(async () => {
       const runners = this.#runner.serveRunners();
@@ -166,8 +167,7 @@ export class StartPart {
     });
   }
 
-  // The catch-up after an update: a runner for each job awaiting review that has something
-  // to resume and none running, as recover() starts them.
+  // The catch-up after an update: a runner for each job awaiting review that has something to resume and none running, as recover() starts them.
   ensureResumable(): Promise<void> {
     return this.#locks.locked(async () => {
       const runners = this.#runner.serveRunners();
@@ -216,6 +216,8 @@ export class StartPart {
     } else if ((job.state === 'working' || job.state === 'preparing_mr') && (await workflowReplay({ store: this.#store, locks: this.#locks, settings: this.#settings }, job))) {
       // A workflow job's interrupted step (a turn, a check, the MR text): its runner replays it (startRunners false: the catch-up).
       await (startRunners ? runners.ensure(job.workspace, job.ticket) : undefined);
+    } else if (job.state === 'working' && job.landing_recovery !== undefined && job.landing_recovery.fix_parent_sha === null) {
+      await this.#peers.control.recovery.orphaned(job); // the landing's merge conflict turn: the merge aborted, mr_conflict
     } else if (job.state === 'working') {
       // from: working (the branch above)
       await this.#store.transition(job, 'needs_human', 'recover', { code: 'serve_restarted', message: 'sf serve restarted and the runner of the job had ended while the iteration ran; use sf say to continue.' });
@@ -228,10 +230,8 @@ export class StartPart {
     }
   }
 
-  // A job awaiting review that has something to resume, with the review on (a quick fix's, whatever
-  // SF_REVIEW says: its decision first): its round (src/round.ts) while a reviewer of it has no stored
-  // verdict, or with every verdict stored its outcome, which never applied (the Fix section, a stop,
-  // the pass, its record or MR preparation). Without the Claude review the gate is the round: no gate.json, or a verdict.
+  // A job awaiting review that has something to resume, with the review on (a quick fix's, whatever SF_REVIEW says: its decision first): its round (src/round.ts) while a reviewer
+  // of it has no stored verdict, or with every verdict stored its outcome, which never applied (the Fix section, a stop, the pass, its record or MR preparation). Without the Claude review the gate is the round: no gate.json, or a verdict.
   async resumable(job: Job): Promise<boolean> {
     if (job.state !== 'awaiting_review' || job.iteration === 0 || (!this.#settings.config.review && job.quick_fix === undefined)) {
       return false;
@@ -240,11 +240,9 @@ export class StartPart {
     return claudeReviews(job) || gate === undefined || 'verdict' in gate;
   }
 
-  // Creates the job record and its worktree, then runs the first iteration. The validation and the
-  // record are under the lock (the archive and the claim also under the engines' file lock, which
-  // selects the claim's engine: withClaimEngine), the fetch and the worktree under the workspace's Git
-  // lock only. queued: the run queue's own start, refused with job_limit unless fewer than
-  // max_running jobs run. canary: sf start --workflow-canary, a workflow claim on a classic workspace.
+  // Creates the job record and its worktree, then runs the first iteration. The validation and the record are under the lock (the archive and the claim also under the engines'
+  // file lock, which selects the claim's engine: withClaimEngine), the fetch and the worktree under the workspace's Git lock only; a ticket the automatic landing owns is
+  // refused (job_exists). queued: the run queue's own start, refused with job_limit unless fewer than max_running jobs run. canary: sf start --workflow-canary, a workflow claim on a classic workspace.
   async start(workspaceName: string, ticket: string, { queued = false, canary = false }: { queued?: boolean; canary?: boolean } = {}): Promise<{ branch: string; state: JobState; check_after_minutes: number; worktree: string }> {
     const claimed = await this.#locks.locked(async () => {
       if (!TICKET_PATTERN.test(ticket)) {
@@ -258,6 +256,7 @@ export class StartPart {
       if (existing !== undefined && !TERMINAL_STATES.includes(existing.state)) {
         throw new FactoryError('job_exists', `The job for ${workspace.name}/${ticket} is ${existing.state}.`);
       }
+      await checkLandingFence(this.#settings.config.stateDir, workspace.name, ticket, undefined, 'job_exists'); // owned by the automatic landing: before the archive and the claim
       if (queued) {
         await this.#checkSlot(workspace.name, ticket);
       }

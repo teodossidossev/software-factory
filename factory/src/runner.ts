@@ -50,7 +50,11 @@ export type RunnerRequest =
   // The user's answer to a workflow decision request (sf decision resolve): the request, the head the
   // user saw (null for none), the action, its payload and the reason (redacted when kept); actor is set
   // by sf serve, never taken from the command line.
-  | { kind: 'resolve_decision'; request: string; head: string | null; action: string; payload: unknown; reason: string; actor: 'user' };
+  | { kind: 'resolve_decision'; request: string; head: string | null; action: string; payload: unknown; reason: string; actor: 'user' }
+  // sf serve's automatic landing only (src/execution/auto-land.ts), never a user's command: the
+  // recovery of a pushed job whose merge check failed twice or conflicted, with the landing's id and
+  // the Fix's text (src/execution/auto-land-recovery.ts).
+  | { kind: 'recover_landing'; landing_id: string; fix: string };
 
 export type RunnerReply = { ok: true; result: unknown } | { ok: false; error: { code: string; message: string } };
 

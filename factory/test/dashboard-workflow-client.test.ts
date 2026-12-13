@@ -725,6 +725,60 @@ test('workflow client (SF-412): the plan check\'s tags, dot, loop colour and age
   }
 });
 
+test('workflow client: the plan revision\'s loop and detail follow the workspace\'s policy: the overlay\'s rounds over workspaces.json\'s, each inherited value with its setting and source, an overlay that turns it off keeps the rounds and its loop reads off; no setting named on the canvas', async () => {
+  const config = await mkdtemp(join(tmpdir(), 'sf-workflow-revision-'));
+  try {
+    await saveRegistry({ workspaces: { app: { read_checkout: '/srv/app', plan_revision: { rounds: 2, force_majors: true } } } }, config);
+    await mkdir(join(config, 'workflows'));
+    const settings = { taskCheckAuto: true, taskCheckCodex: 'off', codexModel: 'gate-model', codexEffort: undefined } as Parameters<typeof readWorkflowView>[3];
+    // The plan_revision row's loop label, then its detail's revision rows (name: value with source).
+    const shown = async (lines: string[] | null): Promise<{ label: string; canvas: string; rows: Record<string, string> }> => {
+      if (lines === null) {
+        await rm(join(config, 'workflows', 'app.yaml'), { force: true });
+      } else {
+        await writeFile(join(config, 'workflows', 'app.yaml'), ['schema_version: 1', 'extends: classic', 'planning:', '  plan_revision:', ...lines.map((line) => `    ${line}`), ''].join('\n'));
+      }
+      const data = await readWorkflowView('app', config, false, settings);
+      assert.ok(data?.selection?.state === 'ok');
+      const band = root(await openWorkflow(data.selection)).querySelector('.wp-band')!;
+      const row = band.querySelectorAll('.wp-stage').find((node) => node.dataset.wpstage === 'plan_revision')!;
+      const canvas = shownText(band);
+      row.querySelector('.wp-name')!.click();
+      const list = row.querySelector('.wp-detail')!.querySelectorAll('dl')[0]!;
+      const terms = list.querySelectorAll('dt').map((node) => node.textContent);
+      const values = list.querySelectorAll('dd').map((node) => node.textContent);
+      return { label: row.querySelector('.wp-looplabel')!.textContent, canvas, rows: Object.fromEntries(terms.map((term, index) => [term, values[index]!])) };
+    };
+    const inherited = await shown(null);
+    assert.equal(inherited.label, '↺ Back to the plan check, up to 2 rounds');
+    assert.deepEqual(inherited.rows, {
+      'Revision in this workspace': 'on (workspaces.json: plan_revision)',
+      Rounds: '2 (workspaces.json: plan_revision.rounds)',
+      'Who revises': 'codex (default: Codex, the only one)',
+      'Codex model': 'gate-model (inherited from SF_CODEX_MODEL)',
+      'Codex effort': 'Codex\'s config.toml or its profile decides (default: SF_CODEX_EFFORT is not set)',
+      'Start anyway with majors left at the cap': 'on (workspaces.json: plan_revision.force_majors)',
+    });
+    // The overlay's rounds and effort win; enablement and the model stay inherited.
+    const overlay = await shown(['rounds: 4', 'effort: high']);
+    assert.equal(overlay.label, '↺ Back to the plan check, up to 4 rounds');
+    assert.deepEqual([overlay.rows.Rounds, overlay.rows['Codex effort'], overlay.rows['Revision in this workspace'], overlay.rows['Codex model']], [
+      '4 (Workspace overlay: planning.plan_revision.rounds)', 'high (Workspace overlay: planning.plan_revision.effort)', 'on (workspaces.json: plan_revision)', 'gate-model (inherited from SF_CODEX_MODEL)',
+    ]);
+    // Turned off by the overlay: the loop reads off, the rounds kept in the detail.
+    const off = await shown(['enabled: false']);
+    assert.equal(off.label, '↺ Back to the plan check; off in this workspace');
+    assert.deepEqual([off.rows['Revision in this workspace'], off.rows.Rounds], ['off (Workspace overlay: planning.plan_revision.enabled)', '2 (workspaces.json: plan_revision.rounds)']);
+    for (const { canvas } of [inherited, overlay, off]) {
+      for (const name of ['SF_', 'plan_revision.', 'workspaces.json', 'Workspace overlay']) {
+        assert.ok(!canvas.includes(name), name);
+      }
+    }
+  } finally {
+    await rm(config, { recursive: true, force: true });
+  }
+});
+
 test('workflow client: a workflow without planning has no band and no gate', async () => {
   const page = await openWorkflow();
   assert.deepEqual([root(page).querySelector('.wp-band'), root(page).querySelector('.wp-gate')], [null, null]);

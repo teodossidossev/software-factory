@@ -1331,7 +1331,9 @@ interface WorkflowViewDiagnostic {
 }
 
 // A planning stage: src/dashboard-workflow.ts WorkflowViewPlanningStage (user: a human executor;
-// within: null for a top-level stage; loop.rounds: the workspace's value of the cap, or null).
+// within: null for a top-level stage; loop.rounds: the workspace's value of the cap, or null, kept
+// when the loop is off; loop.enabled: whether the loop runs in the workspace; revision_policy: the
+// plan revision's policy, each value with its source, on the plan_revision stage alone).
 interface WorkflowViewPlanningStage {
   id: string;
   label: string;
@@ -1344,9 +1346,24 @@ interface WorkflowViewPlanningStage {
   facts: Array<{ label: string; value: string }>;
   settings: Array<{ name: string; readers: string[] }>;
   records: Array<{ name: string; writers: string[] }>;
-  loop: { to: string; cap: string; rounds: number | null } | null;
+  loop: { to: string; cap: string; rounds: number | null; enabled: boolean } | null;
   // The plan check's policy for the workspace: the task_check stage's, null on every other stage.
   policy: WorkflowViewCheckPolicy | null;
+  revision_policy: WorkflowViewRevisionPolicy | null;
+}
+
+// Where a value of the plan revision's policy comes from: src/dashboard-workflow.ts WorkflowViewRevisionSource.
+type WorkflowViewRevisionSource = 'overlay' | 'workspaces.json' | 'SF_CODEX_MODEL' | 'SF_CODEX_EFFORT' | 'default';
+
+// The plan revision's policy: src/dashboard-workflow.ts WorkflowViewRevisionPolicy (rounds null: none
+// known; model and effort null: Codex's own config decides).
+interface WorkflowViewRevisionPolicy {
+  enabled: { value: boolean; source: WorkflowViewRevisionSource };
+  executor: { value: 'codex'; source: WorkflowViewRevisionSource };
+  rounds: { value: number | null; source: WorkflowViewRevisionSource };
+  model: { value: string | null; source: WorkflowViewRevisionSource };
+  effort: { value: string | null; source: WorkflowViewRevisionSource };
+  force_majors: { value: boolean; source: WorkflowViewRevisionSource };
 }
 
 // One value of the plan check's policy: src/dashboard-workflow.ts WorkflowViewPolicyValue (from:

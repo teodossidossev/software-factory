@@ -312,6 +312,8 @@ export interface Checks {
   WorkflowViewPlanningStage: Copy<WorkflowViewPlanningStage, NonNullable<ServerWorkflowOk['planning']>['stages'][number]>;
   WorkflowViewCheckPolicy: Copy<WorkflowViewCheckPolicy, NonNullable<NonNullable<ServerWorkflowOk['planning']>['stages'][number]['policy']>>;
   WorkflowViewPolicyValue: Copy<WorkflowViewPolicyValue, NonNullable<NonNullable<ServerWorkflowOk['planning']>['stages'][number]['policy']>['enabled']>;
+  WorkflowViewRevisionSource: Same<WorkflowViewRevisionSource, DashboardWorkflow.WorkflowViewRevisionSource>;
+  WorkflowViewRevisionPolicy: Copy<WorkflowViewRevisionPolicy, NonNullable<NonNullable<ServerWorkflowOk['planning']>['stages'][number]['revision_policy']>>;
   WorkflowViewDiagnostic: Copy<WorkflowViewDiagnostic, Extract<ServerWorkflowSelection, { state: 'invalid' }>['diagnostic']>;
   WorkflowViewSelection: Copy<WorkflowViewSelection, ServerWorkflowSelection>;
   WorkflowViewPayload: Copy<WorkflowViewPayload, ServerWorkflowView>;

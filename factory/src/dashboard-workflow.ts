@@ -22,8 +22,10 @@ import { configDir, loadRegistry, WORKSPACE_NAME_PATTERN, type WorkspaceEntry } 
 import { type LoadedWorkflow, loadWorkflow, WorkflowError } from './workflow.js';
 import { isBackward, place } from './workflow-graph.js';
 import {
-  type Cap, type CapSetting, type EffectivePlanningStage, type FLOORS, isGroup, type Limits, type Node, type Planning, type Predicate, type Status, type Step, TASK_CHECK_STAGE, type Template,
+  type Cap, type CapSetting, type EffectivePlanningStage, type FLOORS, isGroup, type Limits, type Node, PLAN_REVISION_POLICY_FIELDS, PLAN_REVISION_STAGE, type PlanRevisionPatch, type Planning, type Predicate,
+  type Status, type Step, TASK_CHECK_STAGE, type Template,
 } from './workflow-schema.js';
+import { sourcedRevisionPolicy } from './plan-revision-settings.js';
 
 // A group: its kind, a parallel group's join rule (null for a sequential one) and the group it is
 // in (null for the flow's own).
@@ -94,7 +96,9 @@ export type WorkflowViewLimits = {
 // A planning stage as the Planning band shows it (the template's planning, src/workflow-schema.ts):
 // its executors' kinds and handlers, user (one of them is human: the user's own stage), the stage
 // it runs within (null for a top-level one), and its loop with the cap's setting resolved for the
-// workspace (rounds: the workspace's value, null when the workspace does not set it).
+// workspace (rounds: the workspace's value, null when the workspace does not set it, kept when the
+// workspace turns the loop off; enabled: whether the loop runs in the workspace, the plan revision's
+// enablement for its loop).
 export type WorkflowViewPlanningStage = {
   id: string;
   label: string;
@@ -107,9 +111,27 @@ export type WorkflowViewPlanningStage = {
   facts: Array<{ label: string; value: string }>;
   settings: Array<{ name: string; readers: string[] }>;
   records: Array<{ name: string; writers: string[] }>;
-  loop: { to: string; cap: string; rounds: number | null } | null;
+  loop: { to: string; cap: string; rounds: number | null; enabled: boolean } | null;
   // The plan check's policy for the workspace (the task_check stage only, null elsewhere).
   policy: WorkflowViewCheckPolicy | null;
+  // The plan revision's policy for the workspace (the plan_revision stage only, null elsewhere).
+  revision_policy: WorkflowViewRevisionPolicy | null;
+};
+
+// One value of the plan revision's policy and where it comes from (src/plan-revision-settings.ts's
+// sources): the workspace overlay, workspaces.json, SF_CODEX_MODEL or SF_CODEX_EFFORT set in the
+// environment, or the default.
+export type WorkflowViewRevisionSource = 'overlay' | 'workspaces.json' | 'SF_CODEX_MODEL' | 'SF_CODEX_EFFORT' | 'default';
+// The plan revision's policy: whether it runs, who revises, the rounds (null: none known), Codex's
+// model and effort (null: Codex's own config decides; a model through modelOrNull, an effort through
+// plainOrNull) and force_majors.
+export type WorkflowViewRevisionPolicy = {
+  enabled: { value: boolean; source: WorkflowViewRevisionSource };
+  executor: { value: 'codex'; source: WorkflowViewRevisionSource };
+  rounds: { value: number | null; source: WorkflowViewRevisionSource };
+  model: { value: string | null; source: WorkflowViewRevisionSource };
+  effort: { value: string | null; source: WorkflowViewRevisionSource };
+  force_majors: { value: boolean; source: WorkflowViewRevisionSource };
 };
 export type WorkflowViewPlanning = { note: string; stages: WorkflowViewPlanningStage[] };
 
@@ -312,17 +334,18 @@ function nodeDefinition(value: Node): Definition {
   return { id: value.id, kind: value.kind, ...(value.kind === 'parallel' ? { join: value.join } : {}), children: value.children.map(nodeDefinition) };
 }
 
-// The Definition pane's document: the limits, the plan check's declared policy (declaredPolicy, as
-// planning.task_check, when the overlay sets one), the flow (stepDefinition), the transitions, and the
-// bindings as their names, kinds and handlers (no action settings, no command bodies or credentials).
+// The Definition pane's document: the limits, the plan check's declared policy and the plan
+// revision's declared patch (declaredPolicy, declaredRevision, as planning.task_check and
+// planning.plan_revision, when the overlay sets them), the flow (stepDefinition), the transitions, and
+// the bindings as their names, kinds and handlers (no action settings, no command bodies or credentials).
 function definition(workflow: Template, edges: WorkflowViewTransition[], shownLimits: WorkflowViewLimits): Definition {
   const { executors = {}, actions = {}, commands = {} } = workflow.bindings;
-  const policy = declaredPolicy(workflow.planning);
+  const declared = Object.entries({ [TASK_CHECK_STAGE]: declaredPolicy(workflow.planning), [PLAN_REVISION_STAGE]: declaredRevision(workflow.planning) }).filter(([, value]) => value !== undefined);
   return {
     schema_version: workflow.schema_version,
     id: workflow.id,
     limits: Object.fromEntries(Object.entries(shownLimits).filter(([key, value]) => value !== null || key === 'iterations' || key === 'cost_usd' || key === 'codex_tokens')),
-    ...(policy !== undefined ? { planning: { [TASK_CHECK_STAGE]: policy } } : {}),
+    ...(declared.length > 0 ? { planning: Object.fromEntries(declared) } : {}),
     flow: nodeDefinition(workflow.flow),
     transitions: (workflow.transitions ?? []).map((edge, index) => ({
       id: edge.id, from: { node: edge.from.node, status: edge.from.status }, to: edge.to,
@@ -427,12 +450,42 @@ function declaredPolicy(planning: Planning | undefined): Definition | undefined 
   return declared.length === 0 ? undefined : Object.fromEntries(declared);
 }
 
-// The template's planning copied field by field, each loop's cap resolved from the workspace's
-// registry entry: plan_revision.rounds is the only cap known; any other, a workspace without it
-// or no entry gives null. The task_check stage carries the plan check's policy for the workspace
-// (policyOf). The planning is described only: nothing here runs it.
+// The plan revision's patch the plan_revision stage declares (the overlay merged it), as the
+// Definition pane shows it under planning.plan_revision: a model through modelOrNull, an effort
+// through plainOrNull; undefined when it declares none.
+function declaredRevision(planning: Planning | undefined): Definition | undefined {
+  const stage = planning?.stages.find((item) => item.id === PLAN_REVISION_STAGE);
+  const fields: Array<[string, unknown]> = [['enabled', stage?.enabled], ['executor', stage?.executor], ['model', modelOrNull(stage?.model)], ['effort', plainOrNull(stage?.effort)], ['rounds', stage?.rounds]];
+  const declared = fields.filter(([, value]) => value !== undefined);
+  return declared.length === 0 ? undefined : Object.fromEntries(declared);
+}
+
+// The plan revision's policy of the plan_revision stage for the workspace (sourcedRevisionPolicy:
+// the overlay's patch over the entry's plan_revision, model and effort over sf serve's settings;
+// without them, the default), a model through modelOrNull and an effort through plainOrNull.
+function revisionPolicyOf(stage: EffectivePlanningStage, entry: WorkspaceEntry | undefined, settings: WorkflowCheckSettings | undefined): WorkflowViewRevisionPolicy {
+  const registered = entry?.plan_revision;
+  const patch = Object.fromEntries(PLAN_REVISION_POLICY_FIELDS.filter((field) => stage[field] !== undefined).map((field) => [field, stage[field]])) as PlanRevisionPatch;
+  const policy = sourcedRevisionPolicy(patch, registered === undefined ? undefined : { rounds: registered.rounds, ...(registered.force_majors !== undefined ? { forceMajors: registered.force_majors } : {}) }, {
+    model: settings?.codexModel, effort: settings?.codexEffort,
+  });
+  return { ...policy, model: { ...policy.model, value: modelOrNull(policy.model.value) ?? null }, effort: { ...policy.effort, value: plainOrNull(policy.effort.value) ?? null } };
+}
+
+// The template's planning copied field by field, each loop's cap resolved for the workspace:
+// plan_revision.rounds is the only cap known, the plan revision's rounds (the overlay's, else the
+// registry entry's), kept when the revision is off, its loop enabled as the revision is; any other
+// cap, or no value, gives null and a loop that is off. The task_check stage carries the plan check's
+// policy for the workspace (policyOf), the plan_revision stage the revision's (revisionPolicyOf).
+// The planning is described only: nothing here runs it.
 function planningOf(planning: Planning, entry: WorkspaceEntry | undefined, settings: WorkflowCheckSettings | undefined): WorkflowViewPlanning {
-  const capValue = (cap: string): number | null => (cap === 'plan_revision.rounds' ? entry?.plan_revision?.rounds ?? null : null);
+  const revisionStage = planning.stages.find((stage) => stage.id === PLAN_REVISION_STAGE);
+  const revision = revisionStage === undefined ? undefined : revisionPolicyOf(revisionStage, entry, settings);
+  const loopOf = (loop: NonNullable<EffectivePlanningStage['loop']>): NonNullable<WorkflowViewPlanningStage['loop']> => {
+    const rounds = loop.cap === 'plan_revision.rounds' ? revision?.rounds.value ?? entry?.plan_revision?.rounds ?? null : null;
+    const enabled = loop.cap === 'plan_revision.rounds' && revision !== undefined ? revision.enabled.value && rounds !== null : rounds !== null;
+    return { to: loop.to, cap: loop.cap, rounds, enabled };
+  };
   return {
     note: planning.note,
     stages: planning.stages.map((stage) => ({
@@ -441,8 +494,9 @@ function planningOf(planning: Planning, entry: WorkspaceEntry | undefined, setti
       when: stage.when, does: stage.does, facts: (stage.facts ?? []).map(({ label, value }) => ({ label, value })),
       settings: (stage.settings ?? []).map(({ name, readers }) => ({ name, readers: [...readers] })),
       records: (stage.records ?? []).map(({ name, writers }) => ({ name, writers: [...writers] })),
-      loop: stage.loop === undefined ? null : { to: stage.loop.to, cap: stage.loop.cap, rounds: capValue(stage.loop.cap) },
+      loop: stage.loop === undefined ? null : loopOf(stage.loop),
       policy: stage.id === TASK_CHECK_STAGE ? policyOf(stage, settings) : null,
+      revision_policy: stage.id === PLAN_REVISION_STAGE ? revision! : null,
     })),
   };
 }
@@ -467,7 +521,7 @@ export function projectWorkflowView(workspace: string, loaded: LoadedWorkflow, e
 async function selection(workspace: string, configRoot: string, entry: WorkspaceEntry, settings: WorkflowCheckSettings | undefined): Promise<WorkflowViewSelection> {
   let loaded: LoadedWorkflow;
   try {
-    loaded = await loadWorkflow(workspace, configRoot);
+    loaded = await loadWorkflow(workspace, configRoot, undefined, undefined, { rounds: entry.plan_revision?.rounds });
   } catch (error) {
     if (!(error instanceof WorkflowError)) {
       // The answer names no cause; the log only the error's kind, never its message.

@@ -8,13 +8,17 @@
 // what it does and its short facts; a stage run within another an indented sub-step of that row.
 // The user's stages have a ring dot, optional ones a dashed ring. A loop is a dashed bracket in the
 // left gutter from its stage back to the stage it returns to, with an arrowhead there, and its label
-// in the stage ('Back to the plan check, up to N rounds', N the workspace's value). Then the Start
+// in the stage ('Back to the plan check, up to N rounds', N the workspace's value; 'off in this
+// workspace' where the workspace turns it off or sets no cap). Then the Start
 // gate: a full-width rule with a dark pill, between the band and the job. Step IDs show only behind
 // 'Show step IDs'; no setting is named on the canvas: a stage's name opens its detail, the settings
 // it reads with the code that reads them and what it records with the code that writes it, and for
 // the plan check the workspace's own settings (who checks, the automatic checks, each provider's
 // model and effort), each value with its source: "Workspace overlay" when the overlay states it,
-// "inherited from" its setting or the default otherwise; its row says the overlay's choice in words,
+// "inherited from" its setting or the default otherwise; for the plan revision its settings by name
+// (on or off, rounds, who revises, Codex's model and effort, force_majors), each value with its
+// source: "Workspace overlay", workspaces.json, the setting it inherits or the default with what
+// sets it; the plan check's row says the overlay's choice in words,
 // and its tags and agent-named facts follow who checks in the workspace (wpActors, wpFacts). The
 // stages are shown in their declared order (the schema keeps a stage's sub-stages right after it).
 // Every string of the answer is set as text. A classic
@@ -99,11 +103,11 @@ type WpLoop = NonNullable<WorkflowViewPlanningStage['loop']>;
 const wpLoopTarget = (loop: WpLoop, stages: WorkflowViewPlanningStage[]): WorkflowViewPlanningStage | undefined => stages.find((stage) => stage.id === loop.to);
 
 // The loop's words: back to the stage it returns to, up to the workspace's number of rounds, or
-// off where the workspace does not set it.
+// off where the workspace turns it off or sets no cap (its rounds kept for the detail).
 function wpLoopText(loop: WpLoop, stages: WorkflowViewPlanningStage[]): string {
   const target = wpLoopTarget(loop, stages);
   const name = target === undefined ? loop.to : `the ${target.label.charAt(0).toLowerCase()}${target.label.slice(1)}`;
-  return loop.rounds === null ? `Back to ${name}; off in this workspace` : `Back to ${name}, up to ${loop.rounds} round${loop.rounds === 1 ? '' : 's'}`;
+  return !loop.enabled || loop.rounds === null ? `Back to ${name}; off in this workspace` : `Back to ${name}, up to ${loop.rounds} round${loop.rounds === 1 ? '' : 's'}`;
 }
 
 // The words of each executor choice of the plan check.
@@ -146,6 +150,37 @@ function wpPolicyRows(policy: WorkflowViewCheckPolicy): Array<[string, string]> 
   ];
 }
 
+type WpRevisionValue = WorkflowViewRevisionPolicy[keyof WorkflowViewRevisionPolicy];
+
+// One value of the plan revision's policy with its setting's name and where it comes from: "<value>
+// (Workspace overlay: planning.plan_revision.<field>)" for what the overlay states, "<value>
+// (workspaces.json: <name>)", "<value> (inherited from SF_CODEX_MODEL)" for a setting set in the
+// environment, else "<value> (default: <why>)". unset: the words of a value left null.
+function wpRevisionText(item: WpRevisionValue, field: string, registry: string, unset: string, why: string): string {
+  const value = item.value === null ? unset : typeof item.value === 'boolean' ? (item.value ? 'on' : 'off') : String(item.value);
+  if (item.source === 'overlay') {
+    return `${value} (Workspace overlay: planning.plan_revision.${field})`;
+  }
+  if (item.source === 'workspaces.json') {
+    return `${value} (workspaces.json: ${registry})`;
+  }
+  return item.source === 'default' ? `${value} (default: ${why})` : `${value} (inherited from ${item.source})`;
+}
+
+// The plan revision's settings for the selected workspace, each with its value, its setting's name
+// and where it comes from.
+function wpRevisionRows(policy: WorkflowViewRevisionPolicy): Array<[string, string]> {
+  const codexDefault = 'Codex\'s config.toml or its profile decides';
+  return [
+    ['Revision in this workspace', wpRevisionText(policy.enabled, 'enabled', 'plan_revision', 'off', 'no plan_revision in workspaces.json')],
+    ['Rounds', wpRevisionText(policy.rounds, 'rounds', 'plan_revision.rounds', 'not set', 'set planning.plan_revision.rounds here or plan_revision.rounds in workspaces.json')],
+    ['Who revises', wpRevisionText(policy.executor, 'executor', 'plan_revision', 'codex', 'Codex, the only one')],
+    ['Codex model', wpRevisionText(policy.model, 'model', 'plan_revision', codexDefault, 'SF_CODEX_MODEL is not set')],
+    ['Codex effort', wpRevisionText(policy.effort, 'effort', 'plan_revision', codexDefault, 'SF_CODEX_EFFORT is not set')],
+    ['Start anyway with majors left at the cap', wpRevisionText(policy.force_majors, 'force_majors', 'plan_revision.force_majors', 'off', 'plan_revision.force_majors is not set in workspaces.json')],
+  ];
+}
+
 // The plan check's choices in a few words for its row: who checks and whether the automatic checks
 // run, when the workspace overlay states them; undefined when it states neither.
 function wpPolicyFact(policy: WorkflowViewCheckPolicy): string | undefined {
@@ -172,6 +207,9 @@ function wpDetail(stage: WorkflowViewPlanningStage): HTMLElement {
   };
   if (stage.policy !== null) {
     detail.append(el('p', 'muted fs12', `This workspace's plan check${wp.workspace === null ? '' : ` (${wp.workspace})`}: each value and where it comes from.`), list(wpPolicyRows(stage.policy)));
+  }
+  if (stage.revision_policy !== null) {
+    detail.append(el('p', 'muted fs12', `This workspace's plan revision${wp.workspace === null ? '' : ` (${wp.workspace})`}: each value, its setting and where it comes from.`), list(wpRevisionRows(stage.revision_policy)));
   }
   if (stage.settings.length === 0) {
     detail.append(el('p', 'muted fs12', 'It reads no setting.'));

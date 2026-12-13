@@ -203,6 +203,46 @@ test('the MR text: a name of another workspace gets a second MR text turn told t
   }
 });
 
+test('a workspace setting this runner does not know, added to the registry during the MR text turn: the same runner checks the MR text, reaches ready and logs the key in runner.log', async () => {
+  const { env, repo } = await guardEnv('guard-new-key', true);
+  await putTask(env, repo, 'T-1', 'Change README');
+  // The MR text turn is held once its session is live, until the registry has the new key.
+  await script(env, [
+    { write: { 'README.md': 'hello world\n' }, text: 'iteration 1' },
+    { write: { '.software-factory/T-1.mr.md': mrText(TITLE) }, text: 'prepared', startFile: 'k-started', waitFile: 'k-release' },
+  ]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'awaiting_review', 1);
+    assert.equal((await call(served, 'mark_clean', { workspace: 'app', ticket: 'T-1' })).state, 'preparing_mr');
+    const started = join(env.home, 'k-started');
+    for (const deadline = Date.now() + 60_000; !(await stat(started).then(() => true, () => false));) {
+      assert.ok(Date.now() < deadline, 'timed out waiting for the MR text turn to start');
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    const registryFile = join(env.config, 'workspaces.json');
+    const registry = JSON.parse(await readFile(registryFile, 'utf8'));
+    registry.workspaces.app.future_setting = true;
+    await writeFile(registryFile, `${JSON.stringify(registry, null, 2)}\n`);
+    const runnerLog = join(env.state, 'jobs', 'app', 'T-1', 'runner.log');
+    const before = await readFile(runnerLog, 'utf8');
+    await writeFile(join(env.home, 'k-release'), '');
+    const ready = await waitFor(served, 'T-1', 'ready_for_human_review', 1);
+    assert.equal(ready.mr, mrText(TITLE));
+    assert.equal((await new JobStore(env.state).read('app', 'T-1'))!.mr_attempts, 1);
+    const added = (await readFile(runnerLog, 'utf8')).slice(before.length);
+    assert.doesNotMatch(before, /future_setting/);
+    // The runner of the held turn, started before the key was added, read it: no other runner started.
+    const pid = [...before.matchAll(/runner (\d+) for app\/T-1 started/g)].at(-1)?.[1];
+    assert.ok(pid !== undefined, before);
+    assert.doesNotMatch(added, / started\n/);
+    assert.match(added, new RegExp(`runner ${pid}: workspaces\\.json: this runner ignores settings it does not know \\(added after it started\\): workspaces\\.app\\.future_setting\\n`));
+  } finally {
+    await stop(served);
+  }
+});
+
 test('the MR text: a review nit holding a private term stays off it and is listed on the Merge request screen, with no extra MR text turn', async () => {
   const { env, repo } = await guardEnv('guard-nit', true, { SF_REVIEW: 'on' });
   await writeFile(join(env.config, 'guard-terms.txt'), 'ACME\n');

@@ -53,7 +53,7 @@ import { followJobs, lockPath, runJob } from './runner.js';
 import { applyNetDefaults } from './net-defaults.js';
 import { notifyConfig, notifyTaskCheck, sendNotification, stateNotifier, testNotification } from './notify.js';
 import {
-  checkLabel, configDir, HANDOFF_MODES, ignoredWorkCheckouts, isHandoffMode, isNotifyMode, isWorkspaceColor, loadRegistry, resolveWorkspace, saveRegistry, setWorkspaceAutoPlanner, setWorkspaceNotify, verifyCheckout,
+  checkLabel, configDir, HANDOFF_MODES, ignoredWorkCheckouts, isHandoffMode, isNotifyMode, isWorkspaceColor, loadRegistry, resolveWorkspace, saveRegistry, setRegistryReadMode, setWorkspaceAutoPlanner, setWorkspaceNotify, verifyCheckout,
   WORKSPACE_COLORS, workspaceColor, type WorkspaceEntry, workspaceNotify, workspaceNotifyMode,
 } from './registry.js';
 import {
@@ -651,6 +651,18 @@ async function run(args: string[]): Promise<void> {
     throw new UsageError('run needs <workspace> <ticket>.');
   }
   const [workspace, ticket] = checkJob(args, 'run');
+  // A runner may have been built before an update added a workspace setting: its registry reads
+  // leave unknown entry keys out and log them in runner.log, for as long as it runs.
+  setRegistryReadMode({ runner: (line) => console.log(`${new Date().toISOString()} runner ${process.pid}: ${line}`) });
+  try {
+    await runJobOf(workspace, ticket);
+  } finally {
+    setRegistryReadMode('strict');
+  }
+}
+
+// The body of sf run, with its registry reads in runner mode.
+async function runJobOf(workspace: string, ticket: string): Promise<void> {
   const config = loadConfig();
   // The state format: a runner refuses a newer one (state_too_new).
   await checkStateVersion(config.stateDir);

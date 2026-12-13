@@ -368,12 +368,13 @@ function nodesOf(node: Node, parent: string | null, projected: Projected, into: 
   return into;
 }
 
-const capCopy = (value: Cap | undefined): WorkflowViewTransition['cap'] => (value === undefined ? null : typeof value === 'number' ? value : { setting: value.setting });
+// An edge's cap as the view shows it: null for none and for a command edge's explicit cap: null.
+const capCopy = (value: Cap | null | undefined): WorkflowViewTransition['cap'] => (value === undefined || value === null ? null : typeof value === 'number' ? value : { setting: value.setting });
 
 // A cap's number: its own, or its setting's as sf serve's Config resolves it (the workflow engine's
-// edgeCapSettings, src/execution/workflow-dispatch-recovery.ts); null without a cap.
-function resolvedCap(value: Cap | undefined, config: WorkflowViewConfig): number | null {
-  if (value === undefined) {
+// edgeCapSettings, src/execution/workflow-dispatch-recovery.ts); null without a cap (a command edge's cap: null included).
+function resolvedCap(value: Cap | null | undefined, config: WorkflowViewConfig): number | null {
+  if (value === undefined || value === null) {
     return null;
   }
   if (typeof value === 'number') {
@@ -464,7 +465,7 @@ function settingsOf(workflow: Template, entry: WorkspaceEntry, config: WorkflowV
   const names = [
     ...(workflow.planning?.stages ?? []).flatMap((stage) => (stage.settings ?? []).map((setting) => setting.name)),
     ...Object.values(workflow.bindings.actions ?? {}).flatMap((action) => Object.values(action.settings ?? {})),
-    ...(workflow.transitions ?? []).flatMap((edge) => (edge.cap !== undefined && typeof edge.cap !== 'number' ? [edge.cap.setting] : [])),
+    ...(workflow.transitions ?? []).flatMap((edge) => (edge.cap !== undefined && edge.cap !== null && typeof edge.cap !== 'number' ? [edge.cap.setting] : [])),
   ];
   return [...new Set(names)].map((name) => settingOf(name, entry, config)).filter((row): row is WorkflowViewSetting => row !== undefined);
 }
@@ -517,7 +518,7 @@ function definition(workflow: Template, edges: WorkflowViewTransition[], shownLi
     flow: nodeDefinition(workflow.flow),
     transitions: (workflow.transitions ?? []).map((edge, index) => ({
       id: edge.id, from: { node: edge.from.node, status: edge.from.status }, to: edge.to,
-      ...(edge.when !== undefined ? { when: predicateCopy(edge.when) } : {}), ...(edges[index]!.cap !== null ? { cap: edges[index]!.cap } : {}),
+      ...(edge.when !== undefined ? { when: predicateCopy(edge.when) } : {}), ...(edge.cap !== undefined ? { cap: edges[index]!.cap } : {}),
     })),
     bindings: {
       executors: Object.fromEntries(Object.entries(executors).map(([name, entry]) => [name, { kind: entry.kind, handler: entry.handler }])),

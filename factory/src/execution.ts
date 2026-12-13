@@ -84,6 +84,7 @@ import { StatusPart } from './execution/status.js';
 import { TurnsPart } from './execution/turns.js';
 import { WorkflowDispatch } from './execution/workflow-dispatch.js';
 import { checkpointStore, WorkflowRecovery } from './execution/workflow-dispatch-recovery.js';
+import { retriedCheck } from './execution/workflow-command-adapters.js';
 import { checkAnswer, checkDecisionAuthority, type DecisionAuthority, listDecisions, type PendingDecision, type Resolved } from './execution/workflow-decisions.js';
 
 export { GATE_OVERRIDE_CODES, LEDGER_ACCEPT_CODES, MR_RETRY_CODES } from './execution/errors.js';
@@ -214,7 +215,10 @@ export class Execution implements RunnerWork {
     const adapters = {
       resend,
       goOn: (job: Job, ledger: LedgerEntry[]) => turns.goOn(job, ledger),
-      replayPreparation: (job: Job, captureSince?: string) => mr.replayPreparation(job, captureSince),
+      // An open stock continuation's classic handler run again under it (its effects found by its key).
+      replay: (job: Job, key: string, request: Exclude<RunnerRequest, { kind: 'turn' }>) => core.continueOnFirstChange(job, key, () => control.apply(request)),
+      // MR preparation from its first step not settled, a Retry's check whose new result is not bound yet included.
+      replayPreparation: async (job: Job, captureSince?: string) => mr.replayPreparation(job, captureSince, retriedCheck(await (await checkpointStore({ store: core, locks: core, settings: core }, job)).load())),
       // A turn's decision applied, its publication cut off: the job to awaiting_review and its review round.
       republishTurn: async (job: Job) => reviews.startReview(await core.transition(job, 'awaiting_review', 'publish')),
       // A check's Fix decision applied, its turn never sent: the classic Tests or E2E Fix of the failed run.
@@ -229,7 +233,7 @@ export class Execution implements RunnerWork {
       },
     };
     const side = new WorkflowRecovery({ store, locks, settings }, () => runner.runnerJob(), () => control.apply({ kind: 'resume', message: '' }), (job, request) => control.checkRequest(job, request), adapters);
-    this.#dispatch = new WorkflowDispatch(classic, side, core.engine, runnerJob, (job, kind, work) => core.pinOnFirstChange(job, kind, work));
+    this.#dispatch = new WorkflowDispatch(classic, side, core.engine, runnerJob, (job, kind, work) => core.pinOnFirstChange(job, kind, work), (job, key, work) => core.continueOnFirstChange(job, key, work));
     this.#core = core;
     this.#config = config;
     this.#resolve = resolve;
@@ -246,6 +250,13 @@ export class Execution implements RunnerWork {
   // workflow job after each lock it takes (execution/workflow-dispatch.ts).
   recover(options: { startRunners?: boolean } = {}): Promise<void> {
     return this.#core.runners === undefined ? this.#dispatch.recover() : this.#parts.start.recover(options);
+  }
+
+  // Runner mode: the workflow's unreconciled stock continuations, before a request (RunnerWork's).
+  async reconcile(): Promise<void> {
+    if (this.#core.runners === undefined) {
+      await this.#dispatch.reconcile();
+    }
   }
 
   // The catch-up after an update: runners for the resumable jobs recover() left alone.
@@ -532,8 +543,8 @@ export class Execution implements RunnerWork {
   }
 
   // Runner mode, through execution/workflow-dispatch.ts: the classic part's, or the workflow's side.
-  apply(request: RunnerRequest): Promise<unknown> {
-    return this.#dispatch.apply(request);
+  apply(request: RunnerRequest, id?: string): Promise<unknown> {
+    return this.#dispatch.apply(request, id);
   }
 
   resume(): Promise<void> {

@@ -584,7 +584,8 @@ export class MrPart {
     const onPart = job.builds_on !== null ? { builds_on_commit: target.onPart ? target.commit : null } : {};
     // from: awaiting_review, or needs_human: the retry and Accept or Skip (checkPrepareMr, checkAcceptGate), the Retry (checkRetryMr)
     // A workflow job's gate (workflow-dispatch-steps.ts): Clean settled, MR preparation's children begun.
-    if ((await this.#settings.steps?.gate(job, 'prepare', { status: 'pass' }, { expect: ['tests', 'e2e', 'mr_text'] }))?.go === false) {
+    const gated = await this.#settings.steps?.gate(job, 'prepare', { status: 'pass' }, { expect: ['tests', 'e2e', 'mr_text'] });
+    if (gated?.go === false) {
       const stopped = await this.#store.job(workspaceName, ticket);
       return { state: stopped.state, iteration: stopped.iteration, branch: stopped.branch };
     }
@@ -596,7 +597,10 @@ export class MrPart {
     // first, outside the lock, the test command's then the e2e command's, each unless this iteration passed or was accepted;
     // then a fresh capture of a dashboard change, then the MR text turn.
     const commands = await this.#settings.resolve(workspaceName).catch(() => workspace);
-    await continueCommandChecks(this.#tests, this.#e2e, next, workspace, commands, { attempts, passed: (job, at) => this.#screens.continue(job, at, false, (shown, from) => this.#mrText.launch(shown, from, turn)) });
+    // A workflow Retry's check runs again, fresh (the gate's fresh: its record not taken as settled, no earlier pass taken over).
+    await continueCommandChecks(this.#tests, this.#e2e, next, workspace, commands, {
+      attempts, passed: (job, at) => this.#screens.continue(job, at, false, (shown, from) => this.#mrText.launch(shown, from, turn)), ...(gated?.fresh !== undefined ? { retried: gated.fresh } : {}),
+    });
     return { state: next.state, iteration: next.iteration, branch: next.branch };
   }
 
@@ -611,15 +615,18 @@ export class MrPart {
   // text turn (a workflow job's pickup, workflow-dispatch-recovery.ts): its steps from the first not
   // settled, as prepareMr runs them, on the target it resolved; the iteration's complete published
   // capture used as it is, but one older than captureSince (the start of the cut-off preparation's or
-  // capture's attempt): the capture then runs afresh. Only under the lock, in the runner.
-  async replayPreparation(job: Job, captureSince?: string): Promise<void> {
+  // capture's attempt): the capture then runs afresh; retried: a workflow Retry's check whose new
+  // result is not bound yet (retriedCheck), run again, fresh. Only under the lock, in the runner.
+  async replayPreparation(job: Job, captureSince?: string, retried?: 'tests' | 'e2e'): Promise<void> {
     const workspace = await this.#settings.resolve(job.workspace);
     const turn: MrTurn = { targetRef: targetBranch(job), targetCommit: job.target_commit!, attempt: job.mr_attempts, previousError: undefined };
     if (await this.#stagedChecksFix(job)) {
       return;
     }
     const reuse = captureSince === undefined || (await capturedSince(this.#store.jobs, job, captureSince));
-    await continueCommandChecks(this.#tests, this.#e2e, job, workspace, workspace, { attempts: job.mr_attempts, passed: (current, at) => this.#screens.continue(current, at, reuse, (shown, from) => this.#mrText.launch(shown, from, turn)) });
+    await continueCommandChecks(this.#tests, this.#e2e, job, workspace, workspace, {
+      attempts: job.mr_attempts, passed: (current, at) => this.#screens.continue(current, at, reuse, (shown, from) => this.#mrText.launch(shown, from, turn)), ...(retried !== undefined ? { retried } : {}),
+    });
   }
 
   // The target of MR preparation, under the workspace's Git lock: for a job that builds on a ticket

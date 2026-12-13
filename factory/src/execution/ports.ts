@@ -43,8 +43,15 @@ export interface LockPort {
   locked<T>(work: () => Promise<T>): Promise<T>;
   // The job-scoped entry of a mutation of that job: locked, refused first (invalid_state) while a
   // workflow decision of the job's current run is pending (execution/core.ts). Absent in a port made
-  // by hand (a test's): lockedJob falls back to locked.
-  lockedJob?<T>(scope: JobScope, work: () => Promise<T>): Promise<T>;
+  // by hand (a test's): lockedJob falls back to locked. queued: work only queues a request for the
+  // job's runner; work's reconciling: a stock command's continuation is not reconciled yet, so sf
+  // serve started the runner, which reconciles it before it checks and applies the request.
+  lockedJob?<T>(scope: JobScope, work: (reconciling: boolean) => Promise<T>, queued?: boolean): Promise<T>;
+  // The stock continuation whose classic handler runs in this process for the job, if any
+  // (Core.continueOnFirstChange's). Absent in a port made by hand: none.
+  inFlight?(scope: JobScope): string | undefined;
+  // That continuation applied now, once (before the workflow gate's first write). Absent: nothing.
+  applyInFlight?(scope: JobScope): Promise<void>;
   gitLocked<T>(workspace: string, work: () => Promise<T>): Promise<T>;
   // undefined: the real /proc.
   readonly lockProc: string | undefined;
@@ -52,8 +59,8 @@ export interface LockPort {
 
 // A mutation of a job under the job-scoped entry of locks (LockPort.lockedJob; locked in a port
 // made by hand without one).
-export function lockedJob<T>(locks: Pick<LockPort, 'locked' | 'lockedJob'>, scope: JobScope, work: () => Promise<T>): Promise<T> {
-  return locks.lockedJob === undefined ? locks.locked(work) : locks.lockedJob(scope, work);
+export function lockedJob<T>(locks: Pick<LockPort, 'locked' | 'lockedJob'>, scope: JobScope, work: (reconciling: boolean) => Promise<T>, queued = false): Promise<T> {
+  return locks.lockedJob === undefined ? locks.locked(() => work(false)) : locks.lockedJob(scope, work, queued);
 }
 
 // The live Implementer sessions and the running reviews of this process, by

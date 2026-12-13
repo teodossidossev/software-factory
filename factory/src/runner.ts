@@ -5,10 +5,11 @@
 // file in queue/ (taken oldest first), the runner's answer to it a file of the same name in
 // replies/; abort, pause, restart and reset stop it with SIGTERM. The runner exits when
 // nothing is left to run: the job waits for a person or has ended. Its output goes to runner.log in the job directory.
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, type FSWatcher, mkdirSync, openSync, watch } from 'node:fs';
-import { mkdir, readdir, readFile, rm } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, rm } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writeFileAtomic } from './atomic.js';
@@ -119,7 +120,52 @@ export async function hasRequests(jobDir: string): Promise<boolean> {
   return (await queued(jobDir)).length > 0;
 }
 
-// Takes the oldest request off the queue; an unreadable one is answered with an error and skipped.
+// A Say taken off the queue is held, its file kept as enqueue wrote it (mode 0600) under a name the
+// queue skips (.say-<id>.json), so it is taken once and a workflow continuation can bind its bytes
+// (heldSay). It is retired (retireSay) once refused, or once its message reached the Implementer
+// (sayDelivered), its bytes kept under a name nothing takes (.said-<id>.json): the durable proof of
+// the message a continuation bound. A held Say an earlier runner left undelivered is put back on the
+// queue (requeueSay), as is a workflow continuation's whose delivery is not proved.
+const heldPath = (jobDir: string, id: string): string => join(queueDir(jobDir), `.say-${id}.json`);
+const retiredPath = (jobDir: string, id: string): string => join(queueDir(jobDir), `.said-${id}.json`);
+
+// The held Say the runner is applying (runJob, or a continuation's replay of it): its queue ID, which
+// the prompt that hands its message on is recorded with (sayMarker).
+export const sayScope = new AsyncLocalStorage<string>();
+
+// A Say's delivery evidence, recorded by the session with the prompt that carries its message (the
+// prompt record's say, written as the turn starts): its request's ID and, sent by a workflow
+// continuation (its classic handler, continueOnFirstChange), that continuation's ID.
+export const sayMarker = (requestId: string, continuation: string | undefined): string =>
+  `say: ${requestId}${continuation === undefined ? '' : ` continuation: ${continuation}`}`;
+
+// Whether a Say reached the Implementer, by its own evidence alone, never its text: a prompt of the
+// user's (events.jsonl's prompt record with by user) recorded with its marker (sayMarker: its request's
+// ID; bound, a continuation's: that continuation's ID too, and the request's bytes, held or retired,
+// still those it bound), and after it a message of the session (an SDK message record: the turn ran).
+// A request neither held nor retired proves nothing.
+export async function sayDelivered(jobDir: string, id: string, bound?: { sha256: string; continuation: string }): Promise<boolean> {
+  const held = (await heldSay(jobDir, id)) ?? (await heldSay(jobDir, id, true));
+  if (held === undefined || (bound !== undefined && held.sha256 !== bound.sha256)) {
+    return false;
+  }
+  const events = (await readFile(join(jobDir, 'events.jsonl'), 'utf8').catch(() => '')).split('\n').map((line) => {
+    try {
+      return JSON.parse(line) as { by?: unknown; prompt?: unknown; say?: unknown; message?: unknown };
+    } catch { // a line cut off by a crash proves nothing
+      return undefined;
+    }
+  });
+  const own = (say: unknown): boolean => {
+    const marker = typeof say === 'string' ? /^say: (\S+)(?: continuation: (\S+))?$/.exec(say) : null;
+    return marker !== null && marker[1] === id && (bound === undefined || marker[2] === bound.continuation);
+  };
+  const sent = events.findIndex((event) => event?.by === 'user' && typeof event.prompt === 'string' && own(event.say));
+  return sent >= 0 && events.slice(sent + 1).some((event) => typeof event?.message === 'object' && event.message !== null);
+}
+
+// Takes the oldest request off the queue (a Say held, any other removed); an unreadable one is
+// answered with an error and skipped.
 export async function takeRequest(jobDir: string): Promise<{ id: string; request: RunnerRequest } | undefined> {
   for (const id of await queued(jobDir)) {
     const path = join(queueDir(jobDir), `${id}.json`);
@@ -132,15 +178,67 @@ export async function takeRequest(jobDir: string): Promise<{ id: string; request
       }
       throw error;
     }
-    await rm(path, { force: true });
+    let request: RunnerRequest;
     try {
-      return { id, request: JSON.parse(text) as RunnerRequest };
+      request = JSON.parse(text) as RunnerRequest;
     } catch { // not JSON: answered with bad_request
+      await rm(path, { force: true });
       await writeReply(jobDir, id, { ok: false, error: { code: 'bad_request', message: 'The request file is not valid JSON.' } });
+      continue;
     }
+    if (request?.kind === 'say') {
+      await rename(path, heldPath(jobDir, id));
+    } else {
+      await rm(path, { force: true });
+    }
+    return { id, request };
   }
   return undefined;
 }
+
+// A held Say's ID and the SHA-256 of its bytes, with its message (retired: a retired Say's);
+// undefined when it is not held (retired).
+export async function heldSay(jobDir: string, id: string, retired = false): Promise<{ request_id: string; sha256: string; message: string } | undefined> {
+  const bytes = await readFile(retired ? retiredPath(jobDir, id) : heldPath(jobDir, id)).catch(() => undefined);
+  const request = bytes === undefined ? undefined : (() => {
+    try {
+      return JSON.parse(bytes.toString('utf8')) as RunnerRequest;
+    } catch { // a held file that is not JSON holds no Say
+      return undefined;
+    }
+  })();
+  return request?.kind !== 'say' ? undefined : { request_id: id, sha256: createHash('sha256').update(bytes!).digest('hex'), message: request.message };
+}
+
+// The held Says of this process, shared by runJob and the workflow's continuations
+// (src/execution/workflow-dispatch-adapters.ts): handed, those handed to the classic Say whose
+// message has not been seen delivered (their turn may still start here: never put back on the queue);
+// owed, those an open continuation still owes after its handler failed (kept held, not retired with
+// the refusal: the pickup delivers them by replaying the continuation).
+export const handedSays = new Set<string>();
+export const owedSays = new Set<string>();
+
+// A held Say retired (once its reply is written, or its continuation carried it out): its bytes kept
+// as the proof of what was delivered (.said-<id>.json).
+export const retireSay = (jobDir: string, id: string): Promise<void> => rename(heldPath(jobDir, id), retiredPath(jobDir, id)).catch((error: unknown) => {
+  // A Say already retired (or never held) has nothing more to retire.
+  if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+    throw error;
+  }
+});
+
+// The IDs of the held Says.
+export async function heldSays(jobDir: string): Promise<string[]> {
+  return (await readdir(queueDir(jobDir)).catch(() => [] as string[])).filter((name) => name.startsWith('.say-') && name.endsWith('.json')).map((name) => name.slice('.say-'.length, -'.json'.length)).sort();
+}
+
+// A held Say put back on the queue under its own ID, taken again by the next runner loop.
+export const requeueSay = (jobDir: string, id: string): Promise<void> => rename(heldPath(jobDir, id), join(queueDir(jobDir), `${id}.json`)).catch((error: unknown) => {
+  // A held Say already gone (retired, or put back by another pickup) has nothing to put back.
+  if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+    throw error;
+  }
+});
 
 // The runner's answer to the request id.
 export async function writeReply(jobDir: string, id: string, reply: RunnerReply): Promise<void> {
@@ -375,13 +473,16 @@ async function endGroups(pids: number[]): Promise<void> {
 
 // What the runner drives: the Execution of one job in runner mode.
 export interface RunnerWork {
-  // Applies one request; its result or refusal is the reply.
-  apply(request: RunnerRequest): Promise<unknown>;
+  // Applies one request (id: its queue ID, a held Say's); its result or refusal is the reply.
+  apply(request: RunnerRequest, id?: string): Promise<unknown>;
   // Picks up what the job was doing when its last runner ended (a review or gate to run).
   resume(): Promise<void>;
   // The workflow's recovery of the job (src/execution/workflow-dispatch.ts), after each lock the
   // runner takes and before it takes a request; nothing for a classic job.
   recover(): Promise<void>;
+  // The workflow's stock command continuations a cut left unreconciled, reconciled (the pickup's
+  // first step) before each request is applied; absent or nothing for a classic job.
+  reconcile?(): Promise<void>;
   // Nothing runs: no turn, no review or gate, no state change in progress.
   readonly idle: boolean;
   // Ends the turn, the review and the gate without applying their outcome.
@@ -415,6 +516,9 @@ export async function runJob(jobDir: string, work: RunnerWork, options: RunOptio
   };
   process.on('SIGTERM', onSignal);
   process.on('SIGINT', onSignal);
+  // The Says handed on in this process whose message has not been seen delivered yet (shared with the
+  // continuations' pickup and replay).
+  const handed = handedSays;
   try {
     let resumed = false;
     for (;;) {
@@ -422,13 +526,28 @@ export async function runJob(jobDir: string, work: RunnerWork, options: RunOptio
         // A recovery that fails is logged with its own reason and the loop goes on: the queued
         // requests are answered all the same (the work stops the job itself when it can).
         await work.recover().catch((error: unknown) => console.error(error));
+        // The held Says: one delivered is retired; one handed on in this process (a pickup's replay
+        // among them) stays while its turn may still start, as does one an open continuation owes
+        // (its pickup replays it); one an earlier runner left undelivered goes back on the queue,
+        // taken once more.
+        for (const id of await heldSays(jobDir)) {
+          if (await sayDelivered(jobDir, id)) {
+            await retireSay(jobDir, id);
+            handed.delete(id);
+            owedSays.delete(id);
+          } else if (!handed.has(id) && !owedSays.has(id)) {
+            await requeueSay(jobDir, id);
+          }
+        }
       }
       while (stopped === undefined) {
         const next = await takeRequest(jobDir);
         if (next !== undefined) {
           let reply: RunnerReply;
           try {
-            reply = { ok: true, result: (await work.apply(next.request)) ?? {} };
+            // A continuation a cut left (in this runner too) is reconciled before the request is judged.
+            await work.reconcile?.().catch((error: unknown) => console.error(error));
+            reply = { ok: true, result: (await sayScope.run(next.id, () => work.apply(next.request, next.id))) ?? {} };
           } catch (error) {
             if (!(error instanceof FactoryError)) {
               console.error(error);
@@ -436,6 +555,13 @@ export async function runJob(jobDir: string, work: RunnerWork, options: RunOptio
             reply = { ok: false, error: error instanceof FactoryError ? { code: error.code, message: error.message } : internalError('The request failed inside the runner.') };
           }
           await writeReply(jobDir, next.id, reply);
+          // A refused Say delivered nothing: retired, unless an open continuation still owes it; an
+          // accepted one stays held until its message reached the Implementer (sayDelivered).
+          if (next.request.kind === 'say' && ((!reply.ok && !owedSays.has(next.id)) || (await sayDelivered(jobDir, next.id)))) {
+            await retireSay(jobDir, next.id);
+          } else if (next.request.kind === 'say' && reply.ok) {
+            handed.add(next.id);
+          }
           continue;
         }
         if (!resumed) {
@@ -455,6 +581,13 @@ export async function runJob(jobDir: string, work: RunnerWork, options: RunOptio
       if (stopped !== undefined) {
         await stopped;
         break;
+      }
+      // A Say this runner handed on whose message has been delivered meanwhile is retired before it lets go.
+      for (const id of handed) {
+        if (await sayDelivered(jobDir, id)) {
+          await retireSay(jobDir, id);
+          handed.delete(id);
+        }
       }
       await options.settle?.();
       await held.release();

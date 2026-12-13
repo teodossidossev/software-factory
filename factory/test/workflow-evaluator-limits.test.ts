@@ -14,7 +14,8 @@ import { E2E_FIX_ROUNDS } from '../src/e2e-command.js';
 import type { ResultFinding } from '../src/review-results.js';
 import { TEST_FIX_ROUNDS } from '../src/test-command.js';
 import { buildWorkflow, type EffectiveWorkflow, loadWorkflow, WorkflowError } from '../src/workflow.js';
-import { evaluateSequential, type UsageTotal, type WorkflowContext, type WorkflowPosition, type WorkflowResult } from '../src/workflow-evaluator.js';
+import { evaluateCommand, evaluateSequential, type UsageTotal, type WorkflowContext, type WorkflowPosition, type WorkflowResult } from '../src/workflow-evaluator.js';
+import { STOCK_EDGES } from '../src/execution/workflow-dispatch-adapters.js';
 
 const BINDINGS = {
   executors: { claude: { kind: 'agent', handler: 'claude' }, human: { kind: 'human', handler: 'human' } },
@@ -59,6 +60,40 @@ test('a backward or self edge without its own cap is a graph error; a capped sel
   assert.deepEqual(problems(template([step('a')], [edge('self', 'a', 'fail', 'a', { cap: { setting: 'SF_MAX_ITERATIONS', counter: 'stalled_review_rounds' } })])), ['transitions.0.cap: Expected number.']);
   const workflow = mini([step('a')], [edge('self', 'a', 'fail', 'a', { cap: 1 }), edge('gate', 'a', 'findings', 'a', { cap: { setting: 'SF_GATE_MAX_ROUNDS' } })]);
   assert.deepEqual(workflow.transitions?.map((transition) => transition.cap), [1, { setting: 'SF_GATE_MAX_ROUNDS' }]);
+});
+
+test('cap: null is a command edge\'s alone: an ordinary edge refuses it, a backward command edge without a cap still needs one, the schema keeps null', () => {
+  const say = { all: [{ fact: 'command_say', equals: true }, { fact: 'stuck', equals: true }] };
+  const facts = (text: string): string => text.replace('"facts":["go"]', '"facts":["go","command_say","stuck"]');
+  assert.deepEqual(problems(facts(template([step('a'), step('b')], [edge('back', 'b', 'fail', 'a', { cap: null }), edge('on', 'a', 'pass', 'b', { cap: null })]))), [
+    'transitions.0.cap: Only a command edge may be uncapped (cap: null).',
+    'transitions.1.cap: Only a command edge may be uncapped (cap: null).',
+  ]);
+  assert.deepEqual(problems(facts(template([step('a'), step('b')], [edge('back', 'b', 'fail', 'a', { when: say })]))), [
+    'transitions.0.cap: A backward or self transition requires a cap (a command edge may say cap: null).',
+  ]);
+  const workflow = buildWorkflow('mini', facts(template([step('a'), step('b')], [edge('back', 'b', 'fail', 'a', { when: say, cap: null }), edge('self', 'b', 'needs_human', 'b', { when: say, cap: null })]))).workflow;
+  assert.deepEqual(workflow.transitions?.map((transition) => transition.cap), [null, null]);
+});
+
+test('a command edge passes no cap and charges no counter, whatever the counters, on any result; a capped ordinary edge still stops at its cap; the cost caps stop both', () => {
+  const say = { all: [{ fact: 'command_say', equals: true }, { fact: 'stuck', equals: true }] };
+  const text = template([step('a'), step('b')], [edge('again', 'b', 'findings', 'a', { cap: 1 }), edge('told', 'b', 'needs_human', 'a', { when: say, cap: null }), edge('told_pass', 'b', 'pass', 'b', { when: say, cap: null })], { iterations: 1, cost_usd: 2, codex_tokens: null })
+    .replace('"facts":["go"]', '"facts":["go","command_say","stuck"]');
+  const workflow = buildWorkflow('mini', text).workflow;
+  const spent = at('b', { iterations: 7, edgeUses: { 0: 1, 1: 40 } });
+  const command = (status: WorkflowResult['status'], claude = used(0)): unknown => evaluateCommand(workflow, spent, 'say', context({ facts: { stuck: true }, results: { b: result('b', status) }, usage: { claude_usd: claude, codex_tokens: used(0) } }));
+  // Repeated Says: past the iteration cap and any count, uncharged, on needs_human and on a pass alike.
+  assert.deepEqual(command('needs_human'), { kind: 'decision', decision: { source: spent, findings: [], kind: 'back', to: 'a', rule: { kind: 'edge', edgeId: 'told', edgeIndex: 1 }, iterationDelta: 0 } });
+  assert.deepEqual(command('pass'), { kind: 'decision', decision: { source: spent, findings: [], kind: 'retry', to: 'b', rule: { kind: 'edge', edgeId: 'told_pass', edgeIndex: 2 }, iterationDelta: 0 } });
+  // The cost caps stay: a command edge stops at an exhausted or unmeasured budget before it dispatches.
+  assert.partialDeepStrictEqual(command('needs_human', used(2)), { kind: 'decision', decision: { kind: 'needs_human', reason: { code: 'cost_cap', usage: 'claude_usd' } } });
+  assert.partialDeepStrictEqual(command('needs_human', used(1, false)), { kind: 'decision', decision: { kind: 'needs_human', reason: { code: 'usage_incomplete', usage: 'claude_usd' } } });
+  // The ordinary edge beside it is capped and counted as before.
+  assert.partialDeepStrictEqual(evaluateSequential(workflow, spent, result('b', 'findings', [blocker]), context()), { kind: 'needs_human', reason: { code: 'edge_cap', edgeId: 'again', cap: 1 } });
+  // A miss of a declared command falls back: no edge for the status, no current result.
+  assert.deepEqual(command('fail'), { kind: 'fallback' });
+  assert.deepEqual(evaluateCommand(workflow, spent, 'say', context({ facts: { stuck: true } })), { kind: 'fallback' });
 });
 
 test('a capped self edge retries the step, charging the iteration and its own edge once', () => {
@@ -203,7 +238,13 @@ test('classic: its limits are the classic defaults with the evaluator\'s caps of
     gate_token_budget: { tokens_per_block: 5_000_000, changed_lines_per_block: 2000 },
   });
   const caps = Object.fromEntries((workflow.transitions ?? []).map((transition) => [transition.id, transition.cap]));
-  assert.deepEqual(caps, { review_fix: { setting: 'SF_MAX_ITERATIONS' }, simplify_failed: undefined, tests_fix: TEST_FIX_ROUNDS, e2e_fix: E2E_FIX_ROUNDS });
+  // The four result edges keep their caps; each of the 36 command edges after them is uncapped.
+  assert.deepEqual(caps, {
+    review_fix: { setting: 'SF_MAX_ITERATIONS' }, simplify_failed: undefined, tests_fix: TEST_FIX_ROUNDS, e2e_fix: E2E_FIX_ROUNDS,
+    ...Object.fromEntries(STOCK_EDGES.map((edge) => [edge.id, null])),
+  });
+  assert.equal(STOCK_EDGES.length, 36);
+  assert.deepEqual((workflow.transitions ?? []).slice(4), STOCK_EDGES);
   assert.deepEqual([TEST_FIX_ROUNDS, E2E_FIX_ROUNDS], [2, 2]);
   await mkdir(join(root, 'workflows'));
   await writeFile(join(root, 'workflows', 'demo.yaml'), 'schema_version: 1\nextends: classic\nsteps:\n  simplify:\n    enabled: false\n');

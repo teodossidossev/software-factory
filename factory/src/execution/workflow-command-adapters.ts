@@ -18,6 +18,8 @@ import { evidenceBytes } from '../result-evidence.js';
 import { readCommandAttempt } from '../review-result-store.js';
 import { ATTEMPT_ID, type CommandProof, commandSha256, GIT_OBJECT, isIsoUtc, type ProofOutcome, readSource, type ReviewResult } from '../review-results.js';
 import type { CommandSource, ReusedRun, TestsRecord } from '../test-command.js';
+import type { JoinRecord, WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
+import type { WorkflowCheckpointStore } from '../workflow-checkpoint.js';
 import type { WorkflowResult } from '../workflow-evaluator.js';
 import type { E2eStep } from './e2e-step.js';
 import type { TestsContext, TestStep } from './test-step.js';
@@ -294,24 +296,68 @@ export async function checkCommandEvidence(jobs: JobStore, job: Job, checks: rea
   return missing.length > 0 || first === undefined ? { status: 'needs_human', reason: 'no_readable_evidence', missing } : { status: 'pass', ...first };
 }
 
+// MR preparation re-entered by a check's stock continuation (an Accept over a proved failure, a
+// Retry) at its destination attempt: each planned child whose check the iteration's record already
+// proves (readCommandCheck's bypass: a pass of its own run, a reuse on the same tree and command, the
+// user's Accept over the named failure) completes at once with the result the earlier attempt (before:
+// the source attempt's join) bound, as the classic step skips it; a Retry's own check (retried) never
+// does. handler: a child's action handler. Returns the checkpoint as it is after.
+export async function carryProvedChecks(
+  jobs: JobStore, job: Job, workspace: Partial<Pick<Workspace, 'testCommand' | 'e2eCommand'>> | undefined, store: WorkflowCheckpointStore, checkpoint: WorkflowCheckpointV1,
+  attempt: string, before: JoinRecord | undefined, handler: (childId: string) => string | undefined, retried: 'tests' | 'e2e' | undefined,
+): Promise<WorkflowCheckpointV1> {
+  const join = checkpoint.joins![attempt]!;
+  const tree = (await jobs.readMeta(job.workspace, job.ticket, job.iteration).catch(() => undefined))?.commit_tree;
+  let current = checkpoint;
+  for (const childId of join.plan.childIds) {
+    const check = handler(childId);
+    const earlier = before?.childAttempts[childId] === undefined ? undefined : checkpoint.attempts[before.childAttempts[childId]!];
+    if ((check !== 'tests' && check !== 'e2e') || check === retried || earlier?.resultRef === undefined || earlier.adapterAttempt === undefined) {
+      continue;
+    }
+    const proved = await readCommandCheck(jobs, job, check, tree, check === 'e2e' ? workspace?.e2eCommand : workspace?.testCommand, 'bypass');
+    if (proved.result?.status !== 'pass' || proved.attempt?.attempt !== earlier.adapterAttempt) {
+      continue;
+    }
+    const child = join.childAttempts[childId]!;
+    await store.bindResult(child, { adapterAttempt: earlier.adapterAttempt, resultRef: earlier.resultRef, ...(earlier.sourceRef !== undefined ? { sourceRef: earlier.sourceRef } : {}) });
+    current = await store.completeChild(attempt, { stepId: childId, attempt: child, status: 'pass', findings: [] }, [], {});
+  }
+  return current;
+}
+
+// The check a workflow Retry asked to run again in the cursor's preparation attempt (its stock
+// continuation's destination: a tests_unavailable Retry's tests, an e2e_unavailable one's e2e) while
+// that check's child is not completed, its new result not bound yet: a replay of the preparation
+// (MrPart.replayPreparation) runs it again too, whatever the iteration's record says.
+export function retriedCheck(checkpoint: WorkflowCheckpointV1 | undefined): 'tests' | 'e2e' | undefined {
+  const attempt = checkpoint?.position.attempt ?? null;
+  const record = attempt === null ? undefined : Object.values(checkpoint!.continuations ?? {}).find((each) => each.action === 'retry' && each.route === 'workflow' && each.destination_attempt === attempt);
+  const check = record === undefined ? undefined : record.original_stop.code === 'e2e_unavailable' ? 'e2e' : 'tests';
+  const child = check === undefined ? undefined : checkpoint!.joins?.[attempt!]?.childAttempts[check];
+  return child !== undefined && checkpoint!.attempts[child]?.disposition !== 'completed' ? check : undefined;
+}
+
 // MR preparation from its command steps on: the test command's run unless the iteration's tests are
 // settled (passed or accepted), its pass going on to the e2e step; the e2e command's run unless none
 // is configured or the iteration's e2e is settled, its pass going on to context.passed (the MR text
-// turn); with neither to run, context.passed at once. settings: the workspace's commands as the
+// turn); with neither to run, context.passed at once. context.retried: a workflow Retry's check, run
+// even when the iteration's record settles it (an Accept over its unavailable run), the test run
+// taking over no earlier pass (fresh): only its own new result earns credit. settings: the workspace's commands as the
 // caller resolved them (the registry now, else the workspace in hand); workspace: the one the first
 // step to run is started with (the test run, else the e2e run or context.passed).
 export async function continueCommandChecks(
   tests: Pick<TestStep, 'start' | 'settled'>, e2e: Pick<E2eStep, 'start' | 'settled'>,
   job: Job, workspace: Workspace,
-  settings: Pick<Workspace, 'testCommand' | 'e2eCommand' | 'e2ePorts'>, context: TestsContext,
+  settings: Pick<Workspace, 'testCommand' | 'e2eCommand' | 'e2ePorts'>, context: Omit<TestsContext, 'fresh'> & { retried?: 'tests' | 'e2e' },
 ): Promise<void> {
   const { testCommand: command, e2eCommand, e2ePorts = [] } = settings;
-  const { attempts, passed } = context;
-  const afterTests = async (current: Job, at: Workspace): Promise<void> => (e2eCommand !== undefined && !(await e2e.settled(current))
+  const { attempts, passed, retried } = context;
+  const afterTests = async (current: Job, at: Workspace): Promise<void> => (e2eCommand !== undefined && (retried === 'e2e' || !(await e2e.settled(current)))
     ? e2e.start(current, at, { command: e2eCommand, ports: e2ePorts }, { attempts, passed })
     : passed(current, at));
-  if (command !== undefined && !(await tests.settled(job))) {
-    tests.start(job, workspace, command, { attempts, passed: afterTests });
+  if (command !== undefined && (retried === 'tests' || !(await tests.settled(job)))) {
+    tests.start(job, workspace, command, { attempts, passed: afterTests, ...(retried === 'tests' ? { fresh: true } : {}) });
     return;
   }
   await afterTests(job, workspace);

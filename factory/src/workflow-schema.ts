@@ -133,7 +133,9 @@ parallelSchema.register(definitions, { id: 'parallel_group' });
 nodeSchema.register(definitions, { id: 'node' });
 
 // The settings an edge's cap may name; the caller resolves each to a positive integer. A cap
-// counts the edge's own traversals; the stalled-round policies are limits, not caps.
+// counts the edge's own traversals; the stalled-round policies are limits, not caps. A command edge
+// (src/workflow-graph.ts's isCommandTransition) takes cap: null, as the user's command is neither
+// capped nor counted (src/workflow-evaluator.ts); every other edge refuses null.
 export const CAP_SETTINGS = ['SF_MAX_ITERATIONS', 'SF_GATE_MAX_ROUNDS'] as const;
 export type CapSetting = (typeof CAP_SETTINGS)[number];
 const cap = z.xor([positiveInt, z.strictObject({ setting: z.enum(CAP_SETTINGS) })]);
@@ -143,7 +145,8 @@ const transition = z.strictObject({
   from: z.strictObject({ node: id, status }),
   to: id,
   when: predicateSchema.optional(),
-  cap: cap.optional(),
+  // null: uncapped, which only a command edge may be (src/workflow-graph.ts).
+  cap: cap.nullable().optional(),
 });
 
 const executor = z.strictObject({ kind: z.enum(EXECUTOR_KINDS), handler: id });

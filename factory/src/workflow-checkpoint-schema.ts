@@ -1,7 +1,8 @@
 // The checkpoint of a job's frozen workflow (ADR 0006): workflow.checkpoint.json in the job's
 // folder, beside workflow.snapshot.json (src/workflow-snapshot.ts), so a job resumes where it was
-// after an interruption or a takeover (src/workflow-recovery.ts). Its types, its validation and
-// the derivation of an effect's key; src/workflow-checkpoint.ts reads and writes it.
+// after an interruption or a takeover (src/workflow-recovery.ts). Its types, its validation, the
+// derivation of an effect's key and the checks of a join or plan against the snapshot (nodeIds,
+// joinFits, planFits, freshAttempt); src/workflow-checkpoint.ts reads and writes it.
 //
 // The evaluator's types are reused (src/workflow-evaluator.ts): the position is WorkflowPosition
 // split into the cursor (position: stepId, attempt) and the counters (iterations, edgeUses); the
@@ -18,14 +19,15 @@
 // SHA-256 (src/workflow-snapshot.ts's canonicalSha256) of the intent's fields but key and attempt.
 import { z } from 'zod';
 import type { DeliveryResultRef } from './review-result-store.js';
-import { ATTEMPT_ID, DELIVERY_STEPS, type DeliveryStep, RESULT_SEVERITIES, RESULT_STATUSES, RESULT_STEPS, type ResultStep } from './review-results.js';
+import { ATTEMPT_ID, attemptId as newAttemptId, DELIVERY_STEPS, type DeliveryStep, RESULT_SEVERITIES, RESULT_STATUSES, RESULT_STEPS, type ResultStep } from './review-results.js';
 import type { CommandSource } from './test-command.js';
 import type { LimitProvider } from './usage-limit.js';
 import type { WorkflowContext, WorkflowDecision, WorkflowPosition, WorkflowResult } from './workflow-evaluator.js';
 import { type DecisionRequests, entryCoherent, entrySchema } from './workflow-decision-records.js';
 import type { ChildAttempts, ParallelCompletion, ParallelPlan } from './workflow-parallel.js';
-import { CAP_SETTINGS } from './workflow-schema.js';
-import { canonicalSha256, isRecord, SHA256, stateError } from './workflow-snapshot.js';
+import { COMMAND_KINDS, place } from './workflow-graph.js';
+import { CAP_SETTINGS, isGroup } from './workflow-schema.js';
+import { canonicalSha256, isRecord, SHA256, stateError, type VerifiedSnapshot } from './workflow-snapshot.js';
 
 export const CHECKPOINT_FILE = 'workflow.checkpoint.json';
 
@@ -144,7 +146,30 @@ export interface WorkflowCheckpointV1 {
   // The decision requests of the run and their resolutions, by request ID
   // (src/workflow-decision-records.ts); absent reads as none.
   decision_requests?: DecisionRequests;
+  // What carries out a user's answer or command, by decision:<resolution ID> or
+  // command:<kind>:<attempt> (ContinuationRecord); absent reads as none.
+  continuations?: Record<string, ContinuationRecord>;
 }
+
+// The actions a continuation carries out, and where it goes: the workflow's decision (its classic
+// handler run as the decision's adapter), the classic handler pinned, or the stop (Core's Abort).
+export const CONTINUATION_ACTIONS = ['accept', 'skip', 'simplify', 'retry', 'settle_findings', 'rerun_review', 'stop', 'say'] as const;
+export type ContinuationAction = (typeof CONTINUATION_ACTIONS)[number];
+export const CONTINUATION_ROUTES = ['workflow', 'classic', 'stop'] as const;
+
+// A continuation: its action, the stop it answers as that was published (code and message), when it
+// was carried out (null until then), its route; a workflow route's decision (staged in the same
+// write) and the destination's attempt once begun (null before); a Say's queued request (its ID and
+// the SHA-256 of its bytes), the message the continuation delivers.
+export type ContinuationRecord = {
+  action: ContinuationAction;
+  original_stop: { code: string; message: string };
+  continued_at: string | null;
+  input?: { request_id: string; sha256: string };
+} & ({ route: 'workflow'; decision: WorkflowDecision; destination_attempt: string | null } | { route: 'classic' | 'stop' });
+
+// A continuation's key: decision:<resolution ID> or command:<kind>:<attempt>.
+export const CONTINUATION_KEY = new RegExp(`^(?:decision:[0-9a-f]{64}|command:(?:${COMMAND_KINDS.join('|')}):${ATTEMPT_ID.source.slice(1, -1)})$`);
 
 // The providers whose usage and sessions a checkpoint keeps, in that order.
 export const PROVIDERS = ['claude', 'codex'] as const satisfies readonly LimitProvider[];
@@ -206,6 +231,15 @@ const joinRecord = z.strictObject({
   completions: z.array(z.strictObject({ groupAttempt: attemptId, result, descendantResults: z.array(result) })),
 });
 
+const continuationFields = {
+  action: z.enum(CONTINUATION_ACTIONS), original_stop: z.strictObject({ code: z.string(), message: z.string() }), continued_at: time.nullable(),
+  input: z.strictObject({ request_id: z.string(), sha256 }).optional(),
+};
+const continuationSchema = z.union([
+  z.strictObject({ ...continuationFields, route: z.literal('workflow'), decision: decisionSchema, destination_attempt: attemptId.nullable() }),
+  z.strictObject({ ...continuationFields, route: z.enum(['classic', 'stop']) }),
+]);
+
 const checkpointSchema = z.strictObject({
   schema_version: z.literal(1),
   workspace: id,
@@ -224,6 +258,7 @@ const checkpointSchema = z.strictObject({
   joins: z.record(attemptId, joinRecord).optional(),
   superseded: z.enum(SUPERSEDED).optional(),
   decision_requests: z.record(z.string().regex(SHA256), entrySchema).optional(),
+  continuations: z.record(z.string().regex(CONTINUATION_KEY), continuationSchema).optional(),
 });
 
 // The key of an effect: the canonical SHA-256 of its intent's fields but key and attempt.
@@ -265,7 +300,24 @@ export function effectSettled({ receipt, proof }: EffectRecord, disposition: Att
 // is of an attempt of its source step; each decision request holds together and binds this run and
 // snapshot (src/workflow-decision-records.ts's entryCoherent).
 function coherent(checkpoint: WorkflowCheckpointV1): boolean {
-  return Object.entries(checkpoint.decision_requests ?? {}).every(([key, entry]) => entryCoherent(key, entry, checkpoint)) && coherentRun(checkpoint);
+  return Object.entries(checkpoint.decision_requests ?? {}).every(([key, entry]) => entryCoherent(key, entry, checkpoint)) && coherentRun(checkpoint)
+    && Object.entries(checkpoint.continuations ?? {}).every(([key, record]) => continuationCoherent(checkpoint, key, record));
+}
+
+// A continuation holds together: a Say's alone carries its request, and a stop's alone goes the stop
+// route; a decision's answers a consumed resolution of the run, a command's names an attempt of the
+// run; a workflow route's decision is staged or applied under its key, and its destination (once
+// begun) an attempt of the step the decision moves to.
+function continuationCoherent(checkpoint: WorkflowCheckpointV1, key: string, record: ContinuationRecord): boolean {
+  const [kind, ...rest] = key.split(':');
+  const named = rest.at(-1)!;
+  const answered = kind === 'decision'
+    ? Object.values(checkpoint.decision_requests ?? {}).some((entry) => entry.consumed === named)
+    : Object.hasOwn(checkpoint.attempts, named);
+  const { decisions, attempts } = checkpoint;
+  const routed = record.route !== 'workflow' || ((decisions.pending?.id === key || decisions.applied.includes(key))
+    && (record.destination_attempt === null || (record.decision.kind !== 'needs_human' && record.decision.kind !== 'wait' && attempts[record.destination_attempt]?.stepId === record.decision.to)));
+  return answered && routed && (record.action === 'say') === (record.input !== undefined) && (record.action === 'stop') === (record.route === 'stop');
 }
 
 function coherentRun(checkpoint: WorkflowCheckpointV1): boolean {
@@ -369,6 +421,90 @@ export function parseCheckpoint(value: unknown): WorkflowCheckpointV1 {
     throw stateError('checkpoint', 'malformed');
   }
   return parsed.data as WorkflowCheckpointV1;
+}
+
+// A continuation withdrawn on a checkpoint copy, with the Accept it staged on its source attempt (a
+// check Accept's, so a withdrawn one leaves no credit): drop, while its decision is only staged (the
+// staging cleared); abandon, once its decision was applied but its handler failed with the job still
+// at the stop it answers: the destination's attempt and its active children interrupted (nothing ran
+// on them), the cursor back at the source attempt, the decision no longer applied, so the next command
+// is evaluated where the stop is. inert: no such continuation; conflict: carried out, or not in the
+// state the withdrawal needs.
+export function withdrawContinuation(checkpoint: WorkflowCheckpointV1, key: string, abandon: boolean): 'inert' | 'changed' | 'conflict' {
+  const record = checkpoint.continuations?.[key];
+  if (record === undefined) {
+    return 'inert';
+  }
+  const applied = checkpoint.decisions.applied.includes(key);
+  if (record.continued_at !== null || applied !== abandon || (abandon && record.route !== 'workflow')) {
+    return 'conflict';
+  }
+  const source = record.route === 'workflow' ? record.decision.source : undefined;
+  if (abandon && source !== undefined) {
+    const destination = checkpoint.position.attempt;
+    for (const attempt of destination === null ? [] : [destination, ...Object.values(checkpoint.joins?.[destination]?.childAttempts ?? {})]) {
+      if (checkpoint.attempts[attempt]?.disposition === 'active') {
+        checkpoint.attempts[attempt]!.disposition = 'interrupted';
+      }
+    }
+    checkpoint.position = { stepId: source.stepId, attempt: source.attempt };
+    checkpoint.decisions.applied = checkpoint.decisions.applied.filter((id) => id !== key);
+  }
+  checkpoint.decisions.pending = checkpoint.decisions.pending?.id === key ? null : checkpoint.decisions.pending;
+  const staged = source?.attempt === null || source === undefined ? undefined : checkpoint.attempts[source.attempt];
+  if (record.action === 'accept' && staged?.accept?.code === record.original_stop.code) {
+    delete staged.accept;
+  }
+  checkpoint.continuations = Object.fromEntries(Object.entries(checkpoint.continuations ?? {}).filter(([each]) => each !== key));
+  return 'changed';
+}
+
+// A fresh attempt id of the start, one the checkpoint has not allocated.
+export function freshAttempt(checkpoint: Pick<WorkflowCheckpointV1, 'attempts'>, startedAt: string): string {
+  let id = newAttemptId(startedAt);
+  while (Object.hasOwn(checkpoint.attempts, id)) {
+    id = newAttemptId(startedAt);
+  }
+  return id;
+}
+
+// Every node ID of the snapshot's workflow.
+export function nodeIds(snapshot: VerifiedSnapshot): Set<string> {
+  return new Set(place(snapshot.payload.workflow.flow).map((placed) => placed.node.id));
+}
+
+// Whether a join is its group's in the snapshot: a parallel group whose direct children the plan
+// names, each once, in declaration order, and each completion's descendant results of proper
+// descendants of its child.
+export function joinFits(snapshot: VerifiedSnapshot, join: Pick<JoinRecord, 'plan' | 'completions'>): boolean {
+  const placed = place(snapshot.payload.workflow.flow);
+  const byId = new Map(placed.map((each) => [each.node.id, each]));
+  const inSubtree = (id: string, ancestor: string): boolean => {
+    const node = byId.get(id);
+    const root = byId.get(ancestor);
+    return node !== undefined && root !== undefined && node !== root && node.entry >= root.entry && node.exit <= root.exit;
+  };
+  return planFits(snapshot, join.plan)
+    && join.completions.every((completion) => completion.descendantResults.every((descendant) => inSubtree(descendant.stepId, completion.result.stepId)));
+}
+
+// Whether a plan is its group's in the snapshot: a parallel group whose direct children the plan
+// names, each once, in declaration order.
+export function planFits(snapshot: VerifiedSnapshot, plan: ParallelPlan): boolean {
+  const node = place(snapshot.payload.workflow.flow).find((placed) => placed.node.id === plan.groupId)?.node;
+  if (node === undefined || !isGroup(node) || node.kind !== 'parallel') {
+    return false;
+  }
+  const order = node.children.map((child) => child.id);
+  let previous = -1;
+  for (const childId of plan.childIds) {
+    const index = order.indexOf(childId);
+    if (index <= previous) {
+      return false;
+    }
+    previous = index;
+  }
+  return true;
 }
 
 // A decision as the checkpoint keeps it; malformed otherwise.

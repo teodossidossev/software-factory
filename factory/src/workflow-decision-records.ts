@@ -88,6 +88,9 @@ export interface WorkflowDecisionRequestV1 {
   // The code of the native stop the request replaces, as it was published (the decision_requested
   // event's stop_code, restored with it when a cut left the event out).
   stop_code: string;
+  // The native stop's message as it would have been published (redacted when kept; outside the ID):
+  // what a continuation puts the job back at. Absent on a request made before it was kept.
+  stop_message?: string;
 }
 
 export interface WorkflowDecisionResolutionV1 {
@@ -133,7 +136,7 @@ const originSchema = z.strictObject({ step_id: id, attempt: attemptOrNull, itera
 export const requestSchema = z.strictObject({
   schema_version: z.literal(1), id: sha256, workspace: id, ticket: id, created_at: time, snapshot_digest: sha256,
   category: z.enum(DECISION_CATEGORIES), binding: id, mode: z.enum(DECISION_MODES),
-  origin: originSchema, cause: causeSchema, offers: z.array(offerSchema).min(1), evidence: z.array(z.strictObject({ path: id, sha256 })), requested_at: time, stop_code: id,
+  origin: originSchema, cause: causeSchema, offers: z.array(offerSchema).min(1), evidence: z.array(z.strictObject({ path: id, sha256 })), requested_at: time, stop_code: id, stop_message: z.string().optional(),
 });
 const payloadSchema = z.union([z.null(), z.array(z.strictObject({ id, choice: z.enum(SETTLE_CHOICES) })).min(1)]);
 export const resolutionSchema = z.strictObject({

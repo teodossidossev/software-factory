@@ -428,6 +428,7 @@ const CONFIG_VALUES: Readonly<Record<SourcedSetting, ((config: WorkflowViewConfi
   SF_QUEUE_MAX_LOAD: (config) => config.queueMaxLoad ?? defaultQueueMaxLoad(),
   SF_QUEUE_MIN_MEMORY_GB: (config) => config.queueMinMemoryGb ?? DEFAULT_QUEUE_MIN_MEMORY_GB,
   SF_QUEUE_MIN_DISK_GB: (config) => config.queueMinDiskGb ?? DEFAULT_QUEUE_MIN_DISK_GB,
+  SF_DASHBOARD_CHROME: PRESENCE,
 };
 
 // A registry-backed setting, by its key in the workspace's entry: the entry's value (workspaces.json)

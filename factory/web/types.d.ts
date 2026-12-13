@@ -1265,7 +1265,8 @@ type WorkflowViewSource = 'step' | 'setting' | 'default' | 'undeclared';
 // A step: src/dashboard-workflow.ts WorkflowViewStep (when and template_when: the effective and the
 // template's condition in words; origin: the template's step or one an overlay inserted;
 // overlay_paths: what a workspace overlay may set on it; action_settings: each field of the action
-// with the setting it reads, its value in the selection's settings).
+// with the setting it reads, its value in the selection's settings; absent in an older projection,
+// such as the one a dashboard capture serves from the installed factory).
 interface WorkflowViewStep {
   type: 'step';
   id: string;
@@ -1278,7 +1279,7 @@ interface WorkflowViewStep {
   executor_handler: string | null;
   action: string;
   action_handler: string | null;
-  action_settings: Array<{ field: string; setting: string }>;
+  action_settings?: Array<{ field: string; setting: string }>;
   model: string | null;
   model_from: WorkflowViewSource;
   effort: string | null;

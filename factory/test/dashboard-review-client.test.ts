@@ -1,7 +1,7 @@
 // The Merge requests page in review-page.js and its rows in mr-row.js, run under node:vm against the
-// fake page of test/support/fake-dom.ts: #merge-requests and its header tab; the read of the open
-// merge requests when the page opens (the tab, the page select, the hash before and after the
-// workspaces event), once, and when another workspace is chosen, never on a re-render (SF-209);
+// fake page of test/support/fake-dom.ts: #merge-requests, reached by its hash alone (SF-421: no tab,
+// no page select entry); the read of the open merge requests when the page opens (the hash before
+// and after the workspaces event), once, and when another workspace is chosen, never on a re-render (SF-209);
 // Refresh and the read's age on the board's one-minute tick; the overviews, at most 4 at a time;
 // each row's badges, a refused overview; expanding a row reads its threads (open ones first, the
 // resolved and the bot threads behind their toggles); Refresh keeps the expanded row and its
@@ -129,9 +129,13 @@ test('review client: the page reads the open merge requests when it opens, once:
   await later.flush();
   assert.deepEqual(lists(later), ['api/workspaces/app/merge-requests']);
 
-  // The tab, then the page select after going back: one read each time it opens.
+  // SF-421: no tab and no page select entry; the hash again after going back: one read each time
+  // it opens.
   const tab = await openPage('');
-  tab.$('open-merge-requests').click();
+  assert.equal(tab.document.querySelectorAll('#open-merge-requests').length, 0);
+  assert.equal(tab.$('page-select').querySelectorAll('option').some((option) => option.value === 'merge-requests'), false);
+  tab.location.hash = '#merge-requests';
+  tab.window.dispatch('hashchange');
   await tab.flush();
   assert.deepEqual([root(tab).hidden, tab.$('board').hidden, tab.location.hash, lists(tab).length], [false, true, '#merge-requests', 1]);
   reads(tab, '/merge-requests')[0]!.respond(200, []);
@@ -139,8 +143,8 @@ test('review client: the page reads the open merge requests when it opens, once:
   assert.match(root(tab).querySelector('.mq-body')!.textContent, /No open merge requests in app\./);
   tab.key('Escape');
   assert.equal(root(tab).hidden, true);
-  tab.$('page-select').value = 'merge-requests';
-  tab.$('page-select').dispatch('change');
+  tab.location.hash = '#merge-requests';
+  tab.window.dispatch('hashchange');
   await tab.flush();
   assert.deepEqual(lists(tab), ['api/workspaces/app/merge-requests', 'api/workspaces/app/merge-requests']);
 });
@@ -468,11 +472,17 @@ test('review client: Escape goes back to the board; the board, job, ticket, dige
   }
 });
 
-test('review client: Digest and Stats opened by their tab or the page select, without a hashchange, hide #merge-requests', async () => {
+test('review client: Digest and Stats opened by the More menu or the page select, without a hashchange, hide #merge-requests', async () => {
   const page = await openPage('#merge-requests');
   const opens: Array<[string, () => void]> = [
-    ['digest', () => page.$('open-digest').click()],
-    ['stats', () => page.$('open-stats').click()],
+    ['digest', () => {
+      page.$('open-more').click();
+      page.$('open-digest').click();
+    }],
+    ['stats', () => {
+      page.$('open-more').click();
+      page.$('open-stats').click();
+    }],
     ['digest', () => {
       page.$('page-select').value = 'digest';
       page.$('page-select').dispatch('change');
@@ -483,8 +493,8 @@ test('review client: Digest and Stats opened by their tab or the page select, wi
     }],
   ];
   for (const [shown, open] of opens) {
-    page.$('page-select').value = 'merge-requests';
-    page.$('page-select').dispatch('change');
+    page.location.hash = '#merge-requests';
+    page.window.dispatch('hashchange');
     await page.flush();
     assert.deepEqual([root(page).hidden, page.location.hash], [false, '#merge-requests'], shown);
     const hashchanges = page.pushed.length;

@@ -21,6 +21,8 @@ import { FactoryError } from '../src/errors.js';
 import { explanationPath } from '../src/explain.js';
 import { answerQuestion, askQuestion, readCoordinator, setLink, setStatus } from '../src/coordinator.js';
 import { coordinatorView } from '../src/dashboard-reads.js';
+import { Landings, LANDINGS_READ_MS } from '../src/dashboard-landings.js';
+import { landingId, type LandingRecord, type LandingStatus, writeLanding } from '../src/execution/auto-land.js';
 import { NOT_SHOWN, readWorkflowView } from '../src/dashboard-workflow.js';
 import { markerPath } from '../src/update.js';
 import { ACCEPTANCE_FILE, READY_FILE } from '../src/ready-to-test.js';
@@ -31,7 +33,8 @@ import { saveRegistry } from '../src/registry.js';
 import { putVision, VISION_PAGE_CSP } from '../src/vision.js';
 import { PROTOTYPE_FRAME_CSP, PROTOTYPE_PAGE_CSP, prototypePage } from '../src/prototypes.js';
 import { act, CSP, fakeActions, fakeSetup, fetchRaw, openStream, type Stream, ticketRow, workspaceRow } from './support/dashboard-client.js';
-import type { DashboardDigests } from '../src/dashboard.js';
+import type { DashboardDigests, DashboardPlanner } from '../src/dashboard.js';
+import type { PlannerSession } from '../src/planner-session.js';
 import { type Config, loadConfig, loadEnvFile } from '../src/config.js';
 import type { HealthCheck } from '../src/health.js';
 import { fixture, withDashboard } from './support/dashboard-state.js';
@@ -112,8 +115,9 @@ test('dashboard: token, static files with the security headers, 404 and 405 with
     // workflow-view.js, right after goals.js; SF-404: the workflow editor, workflow-editor.js, right
     // after workflow-view.js; SF-411: the Workflow page's Planning band, workflow-planning.js, right
     // after workflow-graph.js; SF-416: the rail replaces the graph, workflow-graph.js gone, so
-    // workflow-planning.js comes right after goals.js).
-    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'pin-selector.js', 'job-screens.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'board.js', 'coordinator.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'goals.js', 'workflow-planning.js', 'workflow-view.js', 'workflow-editor.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'engine.js', 'skills.js', 'health.js', 'pins.js', 'main.js']);
+    // workflow-planning.js comes right after goals.js; SF-421: Zen's lamps, zen.js, right after
+    // header.js, and the board's cards, board-cards.js, right after board.js).
+    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'pin-selector.js', 'job-screens.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'coordinator.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'goals.js', 'workflow-planning.js', 'workflow-view.js', 'workflow-editor.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'engine.js', 'skills.js', 'health.js', 'pins.js', 'main.js']);
     // SF-136: every script of DASHBOARD_SCRIPTS is served as JavaScript, each with its own text (its
     // header names it); SF-137: none is longer than 2,500 lines.
     for (const file of DASHBOARD_SCRIPTS) {
@@ -189,7 +193,11 @@ test('dashboard: every script is served from the build output dist/web/, static/
     const stopWords = (await fetchRaw(new URL('stop-words.js', dashboard.url))).body;
     assert.match(stopWords, /^const STOPS = \{$/m);
     const boardScript = (await fetchRaw(new URL('board.js', dashboard.url))).body;
-    assert.match(boardScript, /^const COLUMN_OF = \{$/m);
+    assert.match(boardScript, /^function renderBoard\(\) \{$/m);
+    const cardsScript = (await fetchRaw(new URL('board-cards.js', dashboard.url))).body;
+    assert.match(cardsScript, /^function needsCard\(job\) \{$/m);
+    const zenScript = (await fetchRaw(new URL('zen.js', dashboard.url))).body;
+    assert.match(zenScript, /^'use strict';$/m);
     const routing = (await fetchRaw(new URL('routing.js', dashboard.url))).body;
     assert.match(routing, /^function go\(key, screen = 'stream', focus = undefined, confirm = undefined\) \{$/m);
     const setupScript = (await fetchRaw(new URL('setup.js', dashboard.url))).body;
@@ -1160,9 +1168,10 @@ test('dashboard: jobs, job detail, report, patch and mr endpoints; bad names are
     assert.equal(list.headers['content-type'], 'application/json; charset=utf-8');
     const { jobs: all } = JSON.parse(list.body);
     assert.deepEqual(all.map((job: Job) => [job.ticket, job.state]), [['T-0', 'failed'], ['T-1', 'awaiting_review']]);
-    assert.deepEqual(Object.keys(all[1]).sort(), ['actions', 'availability', 'base', 'branch', 'claude_review', 'continues', 'cost_usd', 'created_at', 'deleted', 'error', 'files', 'fixes', 'gate', 'gate_fixes', 'gate_tokens', 'handoff_skipped', 'handover', 'iteration', 'last_review', 'limit', 'mr', 'mr_attempts', 'mr_conflict_turn', 'mr_host', 'now', 'paused', 'planner', 'prepared_commit', 'progress', 'review', 'review_ended_at', 'state', 'stop', 'stop_code', 'stop_group', 'stop_kind', 'task_changed', 'ticket', 'title', 'tool_calls', 'turn_limit', 'undeclared', 'updated_at', 'workspace', 'worktree']);
+    assert.deepEqual(Object.keys(all[1]).sort(), ['actions', 'availability', 'base', 'branch', 'claude_review', 'continues', 'cost_usd', 'created_at', 'deleted', 'error', 'files', 'fixes', 'gate', 'gate_fixes', 'gate_tokens', 'handoff_skipped', 'handover', 'iteration', 'landing', 'last_review', 'limit', 'merged', 'mr', 'mr_attempts', 'mr_conflict_turn', 'mr_host', 'now', 'paused', 'pending_review_comments', 'planner', 'prepared_commit', 'progress', 'review', 'review_ended_at', 'state', 'stop', 'stop_code', 'stop_group', 'stop_kind', 'task_changed', 'ticket', 'title', 'tool_calls', 'turn_limit', 'undeclared', 'updated_at', 'workspace', 'worktree']);
     // No last review: none in either row (SF-309-3).
     assert.deepEqual(all.map((job: Record<string, unknown>) => job.last_review), [null, null]);
+    assert.deepEqual(all.map((job: Record<string, unknown>) => [job.merged, job.pending_review_comments, job.landing]), [[false, 0, null], [false, 0, null]]);
     assert.deepEqual(all[0].error, { code: 'start_failed', message: 'Git failed.' });
     // The running job's progress (no worktree: no steps; the Claude review ahead), none for the failed one.
     assert.deepEqual({ ...all[1].progress, ready_from: typeof all[1].progress.ready_from, ready_to: typeof all[1].progress.ready_to }, { steps: [], phase: 'claude', fix_round: 0, ready_from: 'string', ready_to: 'string' });
@@ -1203,6 +1212,113 @@ test('dashboard: jobs, job detail, report, patch and mr endpoints; bad names are
       assert.deepEqual([reply.status, reply.body], [404, ''], path);
     }
   });
+});
+
+test('dashboard: GET api/tickets and the tickets event carry planner_waiting_since of a plan session; null for a session on a job\'s result, none or an unreadable one, and after the answer', async () => {
+  const store = await fixture('dash-planner-waiting');
+  const session = (ticket: string, extra: Partial<PlannerSession>): PlannerSession => ({ workspace: 'app', ticket, name: `Planner app ${ticket}`, id: 'id-1', pid: 4242, started_at: '2026-12-13T09:00:00.000Z', ...extra });
+  const since = '2026-12-13T10:00:00.000Z';
+  const sessions = new Map<string, PlannerSession>([['T-1', session('T-1', { waiting_since: since })], ['T-2', session('T-2', { waiting_since: since, result_of: 1 })], ['T-3', session('T-3', {})]]);
+  const planner: DashboardPlanner = {
+    start: async () => { throw new Error('not started here'); },
+    session: async (_workspace, ticket) => {
+      if (ticket === 'T-5') {
+        throw new Error('unreadable');
+      }
+      return sessions.get(ticket);
+    },
+    stop: async () => undefined,
+  };
+  const rows = ['T-1', 'T-2', 'T-3', 'T-4', 'T-5'].map((ticket) => ticketRow('app', ticket));
+  const dashboard = await startDashboard(0, store.state, store.jobs, fakeActions(), fakeSetup([workspaceRow('app')], rows), { planner });
+  try {
+    const waits = (payload: { tickets: Array<{ ticket: string; planner_waiting_since: string | null }> }): Array<[string, string | null]> =>
+      payload.tickets.map((row) => [row.ticket, row.planner_waiting_since]);
+    const expected: Array<[string, string | null]> = [['T-1', since], ['T-2', null], ['T-3', null], ['T-4', null], ['T-5', null]];
+    assert.deepEqual(waits(JSON.parse((await fetchRaw(new URL('api/tickets', dashboard.url))).body)), expected);
+    const stream = await openStream(new URL('api/stream', dashboard.url));
+    try {
+      assert.deepEqual(waits(await stream.next('tickets')), expected, 'on connect');
+      // The user answered (the hook cleared the record) and sf serve was told (onPlannerChanged).
+      sessions.set('T-1', session('T-1', {}));
+      dashboard.refreshSetup(['app', 'T-1']);
+      assert.deepEqual(waits(await stream.next('tickets')), [['T-1', null], ...expected.slice(1)]);
+    } finally {
+      stream.close();
+    }
+    assert.equal(JSON.parse((await fetchRaw(new URL('api/tickets', dashboard.url))).body).tickets[0].planner_waiting_since, null);
+  } finally {
+    await dashboard.close();
+  }
+});
+
+test('dashboard: a job row\'s merged (the MR state or merged_on_target of a pushed job), pending_review_comments and landing (the owning record of the run and revision); Discuss the result offered and started on an unmerged pushed job, refused (job_merged) on a merged one', async () => {
+  const store = await fixture('dash-pushed-row');
+  const { jobs, job } = store;
+  const calls: Array<{ iteration: number } | undefined> = [];
+  const planner: DashboardPlanner = {
+    async start(workspace, ticket, result) {
+      calls.push(result);
+      return { started: true, session: { workspace, ticket, name: `Planner ${workspace} ${ticket}`, id: 'id-1', pid: 4242, started_at: '2026-11-16T12:03:00.000Z', result_of: result?.iteration } };
+    },
+    session: async () => undefined,
+    stop: async () => undefined,
+  };
+  const dashboard = await startDashboard(0, store.state, jobs, fakeActions(), fakeSetup([workspaceRow('app')], []), { planner });
+  try {
+    const base = dashboard.url;
+    const rowOf = async (): Promise<Record<string, any>> => JSON.parse((await fetchRaw(new URL('api/jobs', base))).body).jobs.find((row: Job) => row.ticket === 'T-1');
+    const sha = 'a'.repeat(40);
+    const mr = { host: 'github' as const, number: 7, url: 'https://github.com/o/r/pull/7', state: 'open' as const };
+    // A pushed job whose MR is open: not merged; the planner discusses it; its unsent, undismissed comments counted.
+    await jobs.write({ ...job, state: 'pushed', prepared_commit: sha, mr });
+    await jobs.writeLastReview('app', 'T-1', 1, {
+      reviewer: 'last_review', summary: 'Two.', dropped: 0, skill: { path: '/s', sha256: 'b'.repeat(64), files: 1 }, cost_usd: null, model: null, started_at: job.created_at, ended_at: job.updated_at,
+      comments: [{ id: 'C1', path: 'a.ts', line: 1, text: 'One.', kind: 'change' }, { id: 'C2', path: 'a.ts', line: 2, text: 'Two.', kind: 'question' }],
+    });
+    await writeFile(join(jobs.iterationDir('app', 'T-1', 1), 'last-review-choices.json'), JSON.stringify({ sent: [], dismissed: [{ id: 'C2', at: job.updated_at }] }));
+    let row = await rowOf();
+    assert.deepEqual([row.merged, row.pending_review_comments, row.landing], [false, 1, null]);
+    assert.notEqual(row.planner.discuss, null);
+    assert.equal((await act(base, 'api/tickets/app/T-1/planner/discuss', {})).status, 200);
+    assert.deepEqual(calls, [{ iteration: 1 }]);
+
+    // landing: only an owning record whose key is the job's workspace, ticket, created_at, iteration and prepared commit.
+    const key = { workspace: 'app', ticket: 'T-1', created_at: job.created_at, iteration: 1, sha };
+    const record = (status: LandingStatus, change: Partial<typeof key> = {}): LandingRecord => ({
+      key: { ...key, ...change }, status, ready_at: job.updated_at, retries: 0, check_deadline: null, update_deadline: null, update_started_at: null,
+      request_id: null, merge_commit: null, archive_dir: null, mr: null, updater: null, steps: {}, result: null,
+    });
+    const landingDir = join(store.state, 'auto-land');
+    for (const stale of [record('pending', { created_at: '2026-10-01T10:00:00.000Z' }), record('pending', { iteration: 2 }), record('pending', { sha: 'c'.repeat(40) }), record('finished')]) {
+      await writeLanding(store.state, landingId(stale.key), stale);
+      assert.equal((await rowOf()).landing, null, JSON.stringify([stale.key, stale.status]));
+      await rm(landingDir, { recursive: true });
+    }
+    const owning = record('updating');
+    await writeLanding(store.state, landingId(owning.key), owning);
+    assert.equal((await rowOf()).landing, 'updating');
+    await rm(landingDir, { recursive: true });
+
+    // merged_on_target in the log: merged, no discussion.
+    await jobs.appendEvent('app', 'T-1', { ts: '2026-11-01T11:00:00.000Z', iteration: 1, type: 'merged_on_target', commit: sha, target: 'main' } as EventRecord);
+    row = await rowOf();
+    assert.deepEqual([row.merged, row.planner.discuss], [true, null]);
+    const refused = await act(base, 'api/tickets/app/T-1/planner/discuss', {});
+    assert.deepEqual([refused.status, JSON.parse(refused.body).error.code], [409, 'job_merged']);
+    assert.deepEqual(calls, [{ iteration: 1 }]);
+
+    // The MR answered merged: merged too, on another log; a merged MR on a job that is not pushed is not.
+    await jobs.write({ ...job, ticket: 'T-2', branch: 'T-2-x', state: 'pushed', prepared_commit: sha, mr: { ...mr, state: 'merged' } });
+    await jobs.write({ ...job, ticket: 'T-3', branch: 'T-3-x', state: 'ready_for_human_review', prepared_commit: sha, mr: { ...mr, state: 'merged' } });
+    const rows = JSON.parse((await fetchRaw(new URL('api/jobs', base))).body).jobs;
+    assert.deepEqual(rows.filter((one: Job) => one.ticket !== 'T-0').map((one: Record<string, any>) => [one.ticket, one.merged]), [['T-1', true], ['T-2', true], ['T-3', false]]);
+    const merged = await act(base, 'api/tickets/app/T-2/planner/discuss', {});
+    assert.deepEqual([merged.status, JSON.parse(merged.body).error.code], [409, 'job_merged']);
+    assert.deepEqual(calls, [{ iteration: 1 }]);
+  } finally {
+    await dashboard.close();
+  }
 });
 
 test('dashboard: the authenticated job detail carries ready_to_test: none while the job works; awaiting at ready; handed_over with package_unavailable for an absent, invalid or stale package (time, commit, run) and while Ask for changes runs; the package\'s gaps and evidence once it matches', async () => {
@@ -2380,4 +2496,209 @@ test('dashboard (SF-065): attachment_invalid (a Start, Restart or Resume whose T
     const reply = await act(dashboard.url, 'api/tickets/app/T-5/start', {});
     assert.deepEqual([reply.status, JSON.parse(reply.body).error], [409, { code: 'attachment_invalid', message }]);
   });
+});
+
+// A landed run of a ticket: its job.json (state pushed) and one landing mark in its events.jsonl,
+// dated with merged_at when given, or undated; task: its task.md copy; archive: the run moved to
+// <ticket>.<stamp>. Answers the run's directory name.
+async function landedRun(jobs: JobStore, base: Job, workspace: string, ticket: string, run: { created_at: string; merged_at?: string; undated?: true; mr?: Job['mr']; task?: string; archive?: true }): Promise<string> {
+  await jobs.write({ ...base, workspace, ticket, branch: `${ticket}-x`, state: 'pushed', iteration: 1, prepared_commit: 'a'.repeat(40), created_at: run.created_at, updated_at: run.created_at, mr: run.mr ?? null });
+  const mark = { type: 'merge_request', action: 'merged', host: 'github', number: 7, url: 'https://github.com/o/r/pull/7', mr_state: 'merged', iteration: 1 };
+  await jobs.appendEvent(workspace, ticket, (run.undated === true ? mark : { ts: run.merged_at ?? run.created_at, ...mark, ...(run.merged_at === undefined ? {} : { merged_at: run.merged_at }) }) as unknown as EventRecord);
+  if (run.task !== undefined) {
+    await jobs.writeTaskCopy(workspace, ticket, Buffer.from(run.task));
+  }
+  return run.archive === true ? jobs.archive(workspace, ticket) : ticket;
+}
+
+// A record of the automatic landing for one run and revision (landedRun's: iteration 1, sha a…a).
+async function landingRecord(state: string, workspace: string, ticket: string, created_at: string, status: LandingStatus, revision: { iteration: number; sha: string } = { iteration: 1, sha: 'a'.repeat(40) }): Promise<void> {
+  const key = { workspace, ticket, created_at, ...revision };
+  await writeLanding(state, landingId(key), {
+    key, status, ready_at: created_at, retries: 0, check_deadline: null, update_deadline: null, update_started_at: null, request_id: null,
+    merge_commit: null, archive_dir: null, mr: null, updater: null, steps: {}, result: null,
+  });
+}
+
+const mergeMark = (ts: string): EventRecord => ({ ts, type: 'merge_request', action: 'merged', host: 'github', number: 7, url: 'https://github.com/o/r/pull/7', mr_state: 'merged', iteration: 1, merged_at: ts }) as unknown as EventRecord;
+
+test('dashboard landings: one listing of the job directories per 60 s, shared by concurrent callers; an events.jsonl is read again only when its device, inode, size or modification time changed', async () => {
+  const { jobs, job } = await fixture('dash-landings-cache');
+  let clock = Date.parse('2026-12-13T12:00:00.000Z');
+  const landings = new Landings(jobs, { now: () => clock });
+  const setup = fakeSetup();
+  const listAll = mock.method(jobs, 'listAll');
+  await landedRun(jobs, job, 'app', 'L-1', { created_at: '2026-12-13T10:00:00.000Z', merged_at: '2026-12-13T11:00:00.000Z' });
+  const path = jobs.eventsPath('app', 'L-1');
+  const second = new Date('2026-12-13T11:00:05.000Z');
+  await fs.promises.utimes(path, second, second);
+
+  // Two concurrent callers share one listing.
+  const [first, again] = await Promise.all([landings.recent(setup), landings.recent(setup)]);
+  assert.equal(listAll.mock.callCount(), 1);
+  assert.deepEqual(first, again);
+  assert.deepEqual(first, [{ workspace: 'app', ticket: 'L-1', title: 'L-1', created_at: '2026-12-13T10:00:00.000Z', merged_at: '2026-12-13T11:00:00.000Z', landing: null }]);
+
+  // Within 60 s the listing is reused: a new landing is not seen yet; at 60 s it is listed again.
+  await landedRun(jobs, job, 'app', 'L-2', { created_at: '2026-12-13T10:30:00.000Z', merged_at: '2026-12-13T11:30:00.000Z' });
+  clock += LANDINGS_READ_MS - 1;
+  assert.deepEqual((await landings.recent(setup)).map((row) => row.ticket), ['L-1']);
+  assert.equal(listAll.mock.callCount(), 1);
+  clock += 1;
+  assert.deepEqual((await landings.recent(setup)).map((row) => row.ticket), ['L-2', 'L-1']);
+  assert.equal(listAll.mock.callCount(), 2);
+
+  // The same identity (rewritten in place with the same size and modification time) is not parsed again.
+  const rewrite = async (mergedAt: string, mtime: Date): Promise<void> => {
+    await writeFile(path, `${JSON.stringify(mergeMark(mergedAt))}\n`);
+    await fs.promises.utimes(path, mtime, mtime);
+  };
+  const before = (await stat(path)).size;
+  await rewrite('2026-12-13T11:40:00.000Z', second);
+  assert.equal((await stat(path)).size, before);
+  const mergedOf = async (): Promise<string | null | undefined> => {
+    clock += LANDINGS_READ_MS;
+    return (await landings.recent(setup)).find((row) => row.ticket === 'L-1')?.merged_at;
+  };
+  assert.equal(await mergedOf(), '2026-12-13T11:00:00.000Z');
+  // A changed modification time: parsed again.
+  const later = new Date('2026-12-13T11:00:06.000Z');
+  await fs.promises.utimes(path, later, later);
+  assert.equal(await mergedOf(), '2026-12-13T11:40:00.000Z');
+  // A changed size alone: parsed again.
+  await rewrite('2026-12-13T11:50:00.000Z', later);
+  assert.equal(await mergedOf(), '2026-12-13T11:40:00.000Z');
+  await appendFile(path, '\n');
+  await fs.promises.utimes(path, later, later);
+  assert.equal(await mergedOf(), '2026-12-13T11:50:00.000Z');
+
+  // A link in place of a log: that directory is left out, with its error on the console; the others stay.
+  const errors = mock.method(console, 'error', () => undefined);
+  try {
+    await rm(path);
+    await symlink(jobs.eventsPath('app', 'L-2'), path);
+    assert.deepEqual((await mergedOf()), undefined);
+    assert.deepEqual((await landings.recent(setup)).map((row) => row.ticket), ['L-2']);
+    assert.ok(errors.mock.calls.some((call) => String(call.arguments[0]).includes('app/L-1')));
+  } finally {
+    errors.mock.restore();
+  }
+});
+
+test('dashboard landings: one row per Task, the run merged last (the mark\'s merge time, else its merged MR\'s), dated over undated, then the newest run; titled by the Task file, the run\'s own task.md, else the ticket; landing: the owning record of that run', async () => {
+  const { state, jobs, job } = await fixture('dash-landings-rows');
+  const landings = new Landings(jobs, { now: () => Date.parse('2026-12-13T12:00:00.000Z') });
+  const setup = fakeSetup();
+  setup.texts.set('app/D-1', '---\ntitle: Active title\n---\n');
+  const mr = (merged_at: string): Job['mr'] => ({ host: 'github', number: 7, url: 'https://github.com/o/r/pull/7', state: 'merged', merged_at });
+  // D-1: the archived run merged later wins over the newer run.
+  await landedRun(jobs, job, 'app', 'D-1', { created_at: '2026-12-13T05:00:00.000Z', merged_at: '2026-12-13T09:00:00.000Z', archive: true });
+  await landedRun(jobs, job, 'app', 'D-1', { created_at: '2026-12-13T06:00:00.000Z', merged_at: '2026-12-13T08:00:00.000Z' });
+  await landingRecord(state, 'app', 'D-1', '2026-12-13T05:00:00.000Z', 'archiving');
+  await landingRecord(state, 'app', 'D-1', '2026-12-13T06:00:00.000Z', 'pending');
+  // D-2: a dated mark without a merge time loses to an undated mark whose run's MR merged at 07:00.
+  await landedRun(jobs, job, 'app', 'D-2', { created_at: '2026-12-13T01:00:00.000Z', task: '---\ntitle: Archived copy title\n---\n', archive: true });
+  await landedRun(jobs, job, 'app', 'D-2', { created_at: '2026-12-13T00:30:00.000Z', undated: true, mr: mr('2026-12-13T07:00:00.000Z'), task: '---\ntitle: Current copy title\n---\n' });
+  await landingRecord(state, 'app', 'D-2', '2026-12-13T00:30:00.000Z', 'finished');
+  // D-5: a mark without merged_at takes the merge time of the MR it names (landingMergeTime). The
+  // owning landings of the same run but another revision (a later iteration, another prepared
+  // commit) are not its landing, in update or smoke either.
+  await landedRun(jobs, job, 'app', 'D-5', { created_at: '2026-12-13T02:00:00.000Z', mr: mr('2026-12-13T10:00:00.000Z') });
+  await landingRecord(state, 'app', 'D-5', '2026-12-13T02:00:00.000Z', 'updating', { iteration: 2, sha: 'a'.repeat(40) });
+  await landingRecord(state, 'app', 'D-5', '2026-12-13T02:00:00.000Z', 'pending', { iteration: 1, sha: 'b'.repeat(40) });
+  // D-3: two undated runs: the newest one.
+  await landedRun(jobs, job, 'app', 'D-3', { created_at: '2026-12-10T00:00:00.000Z', undated: true, archive: true });
+  await landedRun(jobs, job, 'app', 'D-3', { created_at: '2026-12-11T00:00:00.000Z', undated: true });
+  // D-6 at the 72-hour edge is recent; D-4 a millisecond before it is not.
+  await landedRun(jobs, job, 'app', 'D-6', { created_at: '2026-12-10T00:00:00.000Z', merged_at: '2026-12-10T12:00:00.000Z' });
+  await landedRun(jobs, job, 'app', 'D-4', { created_at: '2026-12-09T00:00:00.000Z', merged_at: '2026-12-10T11:59:59.999Z' });
+
+  assert.deepEqual(await landings.recent(setup), [
+    { workspace: 'app', ticket: 'D-5', title: 'D-5', created_at: '2026-12-13T02:00:00.000Z', merged_at: '2026-12-13T10:00:00.000Z', landing: null },
+    { workspace: 'app', ticket: 'D-1', title: 'Active title', created_at: '2026-12-13T05:00:00.000Z', merged_at: '2026-12-13T09:00:00.000Z', landing: 'archiving' },
+    { workspace: 'app', ticket: 'D-2', title: 'Current copy title', created_at: '2026-12-13T00:30:00.000Z', merged_at: '2026-12-13T07:00:00.000Z', landing: null },
+    { workspace: 'app', ticket: 'D-6', title: 'D-6', created_at: '2026-12-10T00:00:00.000Z', merged_at: '2026-12-10T12:00:00.000Z', landing: null },
+  ]);
+  assert.deepEqual((await landings.search(setup, null, 'd-')).landings, [
+    { workspace: 'app', ticket: 'D-4', title: 'D-4', created_at: '2026-12-09T00:00:00.000Z', merged_at: '2026-12-10T11:59:59.999Z', landing: null },
+    { workspace: 'app', ticket: 'D-3', title: 'D-3', created_at: '2026-12-11T00:00:00.000Z', merged_at: null, landing: null },
+  ]);
+});
+
+test('dashboard landings: api/jobs and the stream\'s jobs event carry the Tasks landed within 72 hours', async () => {
+  const store = await fixture('dash-landings-jobs');
+  const hour = 60 * 60_000;
+  const at = (ago: number): string => new Date(Date.now() - ago).toISOString();
+  const created = at(3 * hour), merged = at(hour);
+  await landedRun(store.jobs, store.job, 'app', 'R-1', { created_at: created, merged_at: merged });
+  await landedRun(store.jobs, store.job, 'app', 'R-2', { created_at: at(80 * hour), merged_at: at(73 * hour) });
+  const setup = fakeSetup();
+  setup.texts.set('app/R-1', '---\ntitle: Recent one\n---\n');
+  const dashboard = await startDashboard(0, store.state, store.jobs, fakeActions(), setup);
+  try {
+    const expected = [{ workspace: 'app', ticket: 'R-1', title: 'Recent one', created_at: created, merged_at: merged, landing: null }];
+    const body = JSON.parse((await fetchRaw(new URL('api/jobs', dashboard.url))).body);
+    assert.deepEqual(body.landings, expected);
+    const stream = await openStream(new URL('api/stream', dashboard.url));
+    try {
+      assert.deepEqual((await stream.next('jobs')).landings, expected);
+    } finally {
+      stream.close();
+    }
+  } finally {
+    await dashboard.close();
+  }
+});
+
+test('dashboard api/landings: older and undated landings and archived Task files matching q by key or title, any case, in ws or every workspace; an empty q answers nothing; another key or a repeated one is invalid_request (400)', async () => {
+  const store = await fixture('dash-landings-search');
+  const day = 24 * 60 * 60_000;
+  const at = (ago: number): string => new Date(Date.now() - ago).toISOString();
+  const older = at(5 * day);
+  await landedRun(store.jobs, store.job, 'app', 'O-1', { created_at: at(6 * day), merged_at: older });
+  await landedRun(store.jobs, store.job, 'app', 'O-2', { created_at: at(7 * day), undated: true });
+  await landedRun(store.jobs, store.job, 'web', 'O-3', { created_at: at(6 * day), merged_at: older });
+  await landedRun(store.jobs, store.job, 'app', 'R-1', { created_at: at(day / 2), merged_at: at(day / 4) });
+  const setup = fakeSetup([], [], [
+    { workspace: 'app', ticket: 'A-9', title: 'CSV archive' }, { workspace: 'app', ticket: 'O-1', title: 'Older CSV export' },
+    { workspace: 'app', ticket: 'R-1', title: 'csv recent' }, { workspace: 'web', ticket: 'W-1', title: 'csv web' }, { workspace: 'web', ticket: 'W-2', title: 'Other' },
+  ]);
+  setup.texts.set('app/O-1', '---\ntitle: Older CSV export\n---\n');
+  setup.texts.set('app/O-2', '---\ntitle: csv import\n---\n');
+  setup.texts.set('web/O-3', '---\ntitle: Other\n---\n');
+  setup.texts.set('app/R-1', '---\ntitle: csv recent\n---\n');
+  const dashboard = await startDashboard(0, store.state, store.jobs, fakeActions(), setup);
+  try {
+    const search = async (query: string): Promise<{ status: number; body: { landings?: Array<{ ticket: string; merged_at: string | null }>; archived?: Array<{ ticket: string }>; error?: { code: string } } }> => {
+      const reply = await fetchRaw(new URL(`api/landings${query}`, dashboard.url));
+      return { status: reply.status, body: JSON.parse(reply.body) };
+    };
+    const tickets = async (query: string): Promise<[string[], string[]]> => {
+      const { status, body } = await search(query);
+      assert.equal(status, 200, query);
+      return [body.landings!.map((row) => row.ticket), body.archived!.map((row) => row.ticket)];
+    };
+    // By title, any case: the dated landing before the undated one; the recent R-1 left out; the
+    // archived files of landed Tasks (O-1, R-1) left out.
+    assert.deepEqual(await tickets('?q=CSV'), [['O-1', 'O-2'], ['A-9', 'W-1']]);
+    assert.deepEqual(await tickets('?ws=&q=csv'), [['O-1', 'O-2'], ['A-9', 'W-1']]);
+    assert.deepEqual((await search('?q=CSV')).body.landings!.map((row) => row.merged_at), [older, null]);
+    // One workspace.
+    assert.deepEqual(await tickets('?ws=web&q=csv'), [[], ['W-1']]);
+    // By the ticket and by "<ws>/<ticket>".
+    assert.deepEqual(await tickets('?q=WEB/o-3'), [['O-3'], []]);
+    assert.deepEqual(await tickets('?q=o-2'), [['O-2'], []]);
+    assert.deepEqual(await tickets('?q=r-1'), [[], []]);
+    // No q, or an empty one: nothing.
+    for (const query of ['', '?q=', '?ws=app', '?ws=app&q=']) {
+      assert.deepEqual(await search(query), { status: 200, body: { landings: [], archived: [] } }, query);
+    }
+    // A repeated parameter, another key or a bad workspace name: refused.
+    for (const query of ['?q=a&q=b', '?ws=app&ws=web&q=a', '?q=a&x=1', '?ws=..&q=a']) {
+      const { status, body } = await search(query);
+      assert.deepEqual([status, body.error?.code], [400, 'invalid_request'], query);
+    }
+  } finally {
+    await dashboard.close();
+  }
 });

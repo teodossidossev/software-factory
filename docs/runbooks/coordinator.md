@@ -78,7 +78,7 @@ rule changes, change it here, through a pull request like any other change.
   for a person.
 - Wait for jobs with a background watcher; do not poll. Read job results with short summaries
   (states, verdicts, counts), never whole logs or diffs.
-- **Show the user on the dashboard what you do** (the Coordinator card on the board; the user
+- **Show the user on the dashboard what you do** (the Coordinator card on the Home; the user
   follows the chat on another device):
   - Once per session, set the chat's link: `sf coordinator link https://claude.ai/chat/<id>`.
   - When you start a step that takes minutes, set your status, written as your answer to
@@ -118,7 +118,8 @@ rule changes, change it here, through a pull request like any other change.
     `--sha256` without `--proposal`. On `task_changed`, the Task file or the estimate changed: read
     `task_check` again, show the new proposal and ask for a fresh yes.
   - `sf coordinator` shows what the card shows. The answers to your questions come in the chat.
-  - A click on Zen's screen on the card asks you for a status. Keep
+  - A request for a status (`POST api/coordinator/request`; the dashboard has no button for it)
+    asks you for a status. Keep
     `sf coordinator wait-request` running in the background: start it once per session, after
     `sf coordinator link`. When it exits 0 (a request), write the status with
     `sf coordinator status`, in the same plain, short form as a status in the chat (what landed,

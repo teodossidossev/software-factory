@@ -8,7 +8,7 @@ import { mock, test } from 'node:test';
 import { FactoryError } from '../src/errors.js';
 import { type Job, type JobState, JobStore } from '../src/jobs.js';
 import {
-  CHOICES_FILE, checkLastReviewSend, dismissShownComments, lastReviewCount, lastReviewMessage, sendShownComments, SENDING_FILE, shownLastReview,
+  CHOICES_FILE, checkLastReviewSend, dismissShownComments, lastReviewCount, lastReviewMessage, pendingReviewComments, sendShownComments, SENDING_FILE, shownLastReview,
 } from '../src/last-review-choices.js';
 import type { LastReviewComment, LastReviewRecord } from '../src/last-review.js';
 import { noteSha256 } from '../src/planner.js';
@@ -143,11 +143,11 @@ test('LR3-3: a Send gives the stored texts of the chosen ids, in the record\'s o
   assert.equal(await refusedWith(sendShownComments(jobs, 'app', 'L-2', 3, [], read, say), 'invalid_content'), 'Choose at least one comment.');
   await refusedWith(sendShownComments(jobs, 'app', 'L-2', 3, ['C9'], read, say), 'invalid_content');
   await refusedWith(sendShownComments(jobs, 'app', 'L-2', 3, ['C2', 'C2'], read, say), 'invalid_content');
-  // Another iteration, a job that stopped waiting: invalid_state.
-  assert.equal(await refusedWith(sendShownComments(jobs, 'app', 'L-2', 2, ['C2'], read, say), 'invalid_state'),
-    'The job for app/L-2 shows no comments of a last review at iteration 2.');
+  // Another iteration, a job that stopped waiting: review_changed.
+  assert.equal(await refusedWith(sendShownComments(jobs, 'app', 'L-2', 2, ['C2'], read, say), 'review_changed'),
+    'The job for app/L-2 shows no comments of a last review at iteration 2: reload the page.');
   await jobs.write({ ...(await read()), state: 'working' });
-  await refusedWith(sendShownComments(jobs, 'app', 'L-2', 3, ['C2'], read, say), 'invalid_state');
+  await refusedWith(sendShownComments(jobs, 'app', 'L-2', 3, ['C2'], read, say), 'review_changed');
   await jobs.write({ ...(await read()), state: 'needs_human' });
   assert.deepEqual(said, []);
   // A send that throws records nothing and leaves no sending file.
@@ -179,7 +179,7 @@ test('LR3-4: a Dismiss records the ids dismissed, which are no longer shown; it 
   assert.deepEqual([view?.comments, view?.dismissed, view?.sent], [[C1], 2, 0]);
   await refusedWith(dismissShownComments(jobs, 'app', 'L-3', 2, ['C2'], read), 'invalid_content');
   await refusedWith(dismissShownComments(jobs, 'app', 'L-3', 2, [], read), 'invalid_content');
-  await refusedWith(dismissShownComments(jobs, 'app', 'L-3', 1, ['C1'], read), 'invalid_state');
+  await refusedWith(dismissShownComments(jobs, 'app', 'L-3', 1, ['C1'], read), 'review_changed');
   // A failed run shows no comment: a Dismiss names an id it does not show.
   await jobs.writeLastReview('app', 'L-3', 2, { reviewer: 'last_review', error: 'failed', timed_out: false, skill: null, started_at: T0, ended_at: T0 });
   await refusedWith(dismissShownComments(jobs, 'app', 'L-3', 2, ['C1'], read), 'invalid_content');
@@ -205,4 +205,79 @@ test('LR3-5: the runner\'s check refuses the message being sent once the job no 
   // A sending file that is not JSON of its shape: no Send under way.
   await writeFile(join(jobs.dir('app', 'L-4'), SENDING_FILE), 'not json');
   await checkLastReviewSend(jobs, { ...(await read()), state: 'working' }, other);
+});
+
+test('LR3-6: the pending count is the current iteration\'s comments neither sent nor dismissed, in any state; 0 without a record, before the first iteration and for a failed run', async () => {
+  const { jobs, read } = await world('lr-pending', 'L-5', 'pushed', 3);
+  assert.equal(await pendingReviewComments(jobs, await read()), 0);
+  assert.equal(await pendingReviewComments(jobs, { ...(await read()), iteration: 0 }), 0);
+  // An older iteration's record and choices do not count.
+  await jobs.writeLastReview('app', 'L-5', 2, success());
+  assert.equal(await pendingReviewComments(jobs, await read()), 0);
+  await jobs.writeLastReview('app', 'L-5', 3, success());
+  await writeFile(join(jobs.iterationDir('app', 'L-5', 2), CHOICES_FILE), JSON.stringify({ sent: [{ id: 'C2', at: T0 }], dismissed: [] }));
+  // A pushed job shows no last review, and its comments still count.
+  assert.equal(await shownLastReview(jobs, await read()), null);
+  assert.equal(await pendingReviewComments(jobs, await read()), 3);
+  await writeFile(join(jobs.iterationDir('app', 'L-5', 3), CHOICES_FILE), JSON.stringify({ sent: [{ id: 'C1', at: T0 }], dismissed: [{ id: 'C3', at: T0 }] }));
+  assert.equal(await pendingReviewComments(jobs, await read()), 1);
+  assert.equal(await pendingReviewComments(jobs, { ...(await read()), state: 'needs_human' }), 1);
+  await jobs.writeLastReview('app', 'L-5', 3, { reviewer: 'last_review', error: 'failed', timed_out: false, skill: null, started_at: T0, ended_at: T0 });
+  assert.equal(await pendingReviewComments(jobs, await read()), 0);
+});
+
+test('LR3-7: Send and Dismiss are refused (review_changed) and write nothing unless the job shows the review the page acted on; a Dismiss waiting on a Send that moved the job on is refused once its turn comes', async () => {
+  const { jobs, read } = await world('lr-guard', 'L-6');
+  await jobs.writeLastReview('app', 'L-6', 2, success());
+  await jobs.writeLastReview('app', 'L-6', 3, success());
+  const choicesOf = (iteration: number): string => join(jobs.iterationDir('app', 'L-6', iteration), CHOICES_FILE);
+  let said = 0;
+  const say = async (): Promise<string> => {
+    said += 1;
+    return 'said';
+  };
+  // A page showing the older review (iteration 2) while the job shows iteration 3's.
+  await refusedWith(sendShownComments(jobs, 'app', 'L-6', 2, ['C1'], read, say), 'review_changed');
+  await refusedWith(dismissShownComments(jobs, 'app', 'L-6', 2, ['C1'], read), 'review_changed');
+  // A job that shows no last review now (pushed): refused at its own iteration too.
+  await jobs.write({ ...(await read()), state: 'pushed' });
+  await refusedWith(sendShownComments(jobs, 'app', 'L-6', 3, ['C1'], read, say), 'review_changed');
+  await refusedWith(dismissShownComments(jobs, 'app', 'L-6', 3, ['C1'], read), 'review_changed');
+  assert.equal(said, 0);
+  for (const iteration of [2, 3]) {
+    await assert.rejects(readFile(choicesOf(iteration)), { code: 'ENOENT' });
+  }
+
+  // Interleaved: a Dismiss sent while a Send's say runs waits for the Send; the say moved the job on, so the Dismiss is refused and records nothing.
+  await jobs.write({ ...(await read()), state: 'needs_human' });
+  let release = (): void => undefined;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let entered = (): void => undefined;
+  const inSay = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const sending = sendShownComments(jobs, 'app', 'L-6', 3, ['C1'], read, async () => {
+    entered();
+    await gate;
+    await jobs.write({ ...(await read()), state: 'working', iteration: 4 });
+    return 'said';
+  });
+  await inSay;
+  const dismissing = dismissShownComments(jobs, 'app', 'L-6', 3, ['C2'], read);
+  await new Promise((resolve) => setImmediate(resolve));
+  await assert.rejects(readFile(choicesOf(3)), { code: 'ENOENT' });
+  release();
+  assert.equal(await sending, 'said');
+  await refusedWith(dismissing, 'review_changed');
+  const recorded = JSON.parse(await readFile(choicesOf(3), 'utf8'));
+  assert.deepEqual([recorded.sent.map((item: { id: string }) => item.id), recorded.dismissed], [['C1'], []]);
+
+  // Two Dismisses of one comment at once: the first records it, the second finds it no longer shown.
+  await jobs.write({ ...(await read()), state: 'needs_human', iteration: 3 });
+  const both = await Promise.allSettled([dismissShownComments(jobs, 'app', 'L-6', 3, ['C2'], read), dismissShownComments(jobs, 'app', 'L-6', 3, ['C2'], read)]);
+  assert.deepEqual(both[0], { status: 'fulfilled', value: { dismissed: 1 } });
+  assert.ok(both[1].status === 'rejected' && both[1].reason instanceof FactoryError && both[1].reason.code === 'invalid_content');
+  assert.deepEqual(JSON.parse(await readFile(choicesOf(3), 'utf8')).dismissed.map((item: { id: string }) => item.id), ['C2']);
 });

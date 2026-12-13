@@ -9,9 +9,11 @@ import { existsSync, readFileSync } from 'node:fs';
 import { chmod, mkdir, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { resultConversation } from '../src/conversation.js';
 import { FactoryError } from '../src/errors.js';
-import { acceptTrustDialog, copyTrusted, sessionFile, startPlanner, trustDialogShown } from '../src/planner-session.js';
+import { tryLock } from '../src/pid-lock.js';
+import { acceptTrustDialog, copyTrusted, markWaiting, plannerSession, recordLink, sessionFile, startPlanner, trustDialogShown } from '../src/planner-session.js';
 import { type Env, git, newEnv, newRepo, processEnv, runCli, temp } from './support/harness.js';
 
 const COMMAND_LINE = "exec claude --remote-control 'Planner app APP-12' '/planning-tasks workspace app, ticket APP-12'";
@@ -313,7 +315,7 @@ test('sf planner start refuses what it cannot run, each with its code', async ()
     // The usage error.
     const usage = await runCli(env, ['planner', 'start', 'app']);
     assert.equal(usage.code, 2);
-    assert.match(usage.stderr, /^sf: planner needs setup <workspace>, waiting <workspace> \[permission\], start <workspace> <ticket>, stop <workspace> <ticket> or trust <workspace>\./);
+    assert.match(usage.stderr, /^sf: planner needs setup <workspace>, waiting <workspace> \[permission\], answered <workspace>, start <workspace> <ticket>, stop <workspace> <ticket> or trust <workspace>\./);
   } finally {
     await killLeft(file);
     await killClaudes(bin);
@@ -425,7 +427,7 @@ test('sf planner trust refuses what it cannot open', async () => {
   // No workspace: the planner's usage error.
   const usage = await runCli(env, ['planner', 'trust']);
   assert.equal(usage.code, 2);
-  assert.match(usage.stderr, /^sf: planner needs setup <workspace>, waiting <workspace> \[permission\], start <workspace> <ticket>, stop <workspace> <ticket> or trust <workspace>\./);
+  assert.match(usage.stderr, /^sf: planner needs setup <workspace>, waiting <workspace> \[permission\], answered <workspace>, start <workspace> <ticket>, stop <workspace> <ticket> or trust <workspace>\./);
   assert.equal(existsSync(log), false);
   assert.equal(existsSync(config), false);
 });
@@ -445,28 +447,35 @@ test('the hook records the link in its own session\'s record only', async () => 
     assert.deepEqual([result.code, result.stdout, result.stderr], [0, '', ''], JSON.stringify(extra));
   };
 
-  // Another start's id, a session id outside the pattern, a ticket without a record, a workspace
-  // without one: nothing changes and nothing is created.
+  // Another start's id, a ticket without a record, a workspace without one: nothing changes and
+  // nothing is created.
   await waiting({ ...markers, SF_PLANNER_ID: 'id-2' });
-  await waiting({ ...markers, CLAUDE_CODE_BRIDGE_SESSION_ID: 'bad/id' });
   await waiting({ ...markers, SF_PLANNER_TICKET: 'APP-13' });
   await waiting(markers, 'beta');
   await waiting({});
   assert.equal(await readFile(file, 'utf8'), original);
   assert.deepEqual(await readdir(join(env.state, 'planner', 'app')), ['APP-12.json']);
   assert.equal(existsSync(join(env.state, 'planner', 'beta')), false);
+  // A session id outside the pattern: no link; the session is marked waiting all the same.
+  await waiting({ ...markers, CLAUDE_CODE_BRIDGE_SESSION_ID: 'bad/id' });
+  const unlinked = await recordOf(file);
+  assert.deepEqual(unlinked, { ...record, waiting_since: unlinked.waiting_since, last_wait_at: unlinked.waiting_since });
+  await writeFile(file, original, { mode: 0o600 });
 
-  // The session's own record gets its link.
+  // The session's own record gets its link, and the Stop marks it waiting.
   await waiting(markers);
-  assert.deepEqual(await recordOf(file), { ...record, link: 'https://claude.ai/code/session_01Ab' });
+  const linked = await recordOf(file);
+  assert.equal(typeof linked.waiting_since, 'string');
+  assert.deepEqual(linked, { ...record, link: 'https://claude.ai/code/session_01Ab', waiting_since: linked.waiting_since, last_wait_at: linked.waiting_since });
   assert.deepEqual(await readdir(join(env.state, 'planner', 'app')), ['APP-12.json']);
   // A session started on a job's result keeps its result_of through the link's write.
   const onResult = { ...record, result_of: 2 };
   await writeFile(file, `${JSON.stringify(onResult, null, 2)}\n`, { mode: 0o600 });
   await waiting(markers);
   const kept = await recordOf(file);
-  assert.deepEqual(kept, { ...onResult, link: 'https://claude.ai/code/session_01Ab' });
-  assert.deepEqual(Object.keys(kept), ['workspace', 'ticket', 'name', 'id', 'pid', 'started_at', 'result_of', 'link']);
+  assert.deepEqual(kept, { ...onResult, link: 'https://claude.ai/code/session_01Ab', waiting_since: kept.waiting_since, last_wait_at: kept.last_wait_at });
+  assert.equal(typeof kept.last_wait_at, 'string');
+  assert.deepEqual(Object.keys(kept), ['workspace', 'ticket', 'name', 'id', 'pid', 'started_at', 'result_of', 'link', 'waiting_since', 'last_wait_at']);
   // Start on the running session prints it.
   env.extra = {};
   const running = await runCli(env, ['planner', 'start', 'app', 'APP-12']);
@@ -716,5 +725,149 @@ test("the trust fake is faithful: a lone Enter on the dialog's default leaves th
     assert.equal(await copyTrusted(copy, processEnv(env)), false);
   } finally {
     await killClaudes(bin);
+  }
+});
+
+// The waiting mark: a record of app APP-12 whose process is the test's own (alive, never signalled).
+const MARKERS = { SF_PLANNER_TICKET: 'APP-12', SF_PLANNER_ID: 'id-1' };
+const FIRST_WAIT = '2026-12-13T10:00:00.000Z';
+
+async function liveRecord(name: string): Promise<{ env: Env; file: string; record: Record<string, unknown> }> {
+  const env = await newEnv(name);
+  const file = sessionFile(env.state, 'app', 'APP-12');
+  await mkdir(join(env.state, 'planner', 'app'), { recursive: true });
+  const record = { workspace: 'app', ticket: 'APP-12', name: 'Planner app APP-12', id: 'id-1', pid: process.pid, started_at: '2026-12-13T09:00:00.000Z' };
+  await writeFile(file, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600 });
+  return { env, file, record };
+}
+
+test('markWaiting sets waiting_since the first time only and clears it on the answer; another session, none or an ended one changes nothing', async () => {
+  const { env, file, record } = await liveRecord('planner-mark');
+  const deps = (extra: Record<string, string> = {}, now = FIRST_WAIT) => ({ env: { ...MARKERS, ...extra }, stateDir: env.state, now: () => new Date(now) });
+  const original = await readFile(file, 'utf8');
+
+  // Another start's id, another ticket, no id, a ticket outside the pattern, no markers and a
+  // workspace without a record: nothing changes or is created.
+  const others: Array<Record<string, string>> = [{ SF_PLANNER_ID: 'id-2' }, { SF_PLANNER_TICKET: 'APP-13' }, { SF_PLANNER_ID: '' }, { SF_PLANNER_TICKET: '../x' }];
+  for (const extra of others) {
+    assert.equal(await markWaiting('app', true, deps(extra)), undefined, JSON.stringify(extra));
+  }
+  assert.equal(await markWaiting('app', true, { env: {}, stateDir: env.state }), undefined);
+  assert.equal(await markWaiting('beta', true, deps()), undefined);
+  assert.equal(await readFile(file, 'utf8'), original);
+  assert.deepEqual(await readdir(join(env.state, 'planner')), ['app']);
+  assert.deepEqual(await readdir(join(env.state, 'planner', 'app')), ['APP-12.json']);
+  // An answer while nothing waits changes no mark; it records its time only.
+  const earlier = '2026-12-13T09:30:00.000Z';
+  assert.equal(await markWaiting('app', false, deps({}, earlier)), undefined);
+  assert.deepEqual(await recordOf(file), { ...record, answered_at: earlier });
+
+  // The first wait (after that answer) sets it; a later one keeps the first time and becomes the
+  // newest wait.
+  const laterWait = '2026-12-13T10:05:00.000Z';
+  assert.equal(await markWaiting('app', true, deps()), 'APP-12');
+  assert.deepEqual(await recordOf(file), { ...record, answered_at: earlier, waiting_since: FIRST_WAIT, last_wait_at: FIRST_WAIT });
+  assert.equal(await markWaiting('app', true, deps({}, laterWait)), undefined);
+  assert.deepEqual(await recordOf(file), { ...record, answered_at: earlier, waiting_since: FIRST_WAIT, last_wait_at: laterWait });
+
+  // The record's reader and its other writer keep it: the session as read, and its link's write.
+  const sessionDeps = { env: processEnv(env), stateDir: env.state, configDir: env.config };
+  assert.equal((await plannerSession('app', 'APP-12', sessionDeps))?.waiting_since, FIRST_WAIT);
+  await recordLink('app', { env: { ...MARKERS, CLAUDE_CODE_BRIDGE_SESSION_ID: 'session_01Ab' }, stateDir: env.state });
+  const link = 'https://claude.ai/code/session_01Ab';
+  assert.deepEqual(await recordOf(file), { ...record, answered_at: earlier, link, waiting_since: FIRST_WAIT, last_wait_at: laterWait });
+
+  // The user's answer clears it, the rest kept; another start's answer changes nothing.
+  const answer = '2026-12-13T10:10:00.000Z';
+  assert.equal(await markWaiting('app', true, deps()), undefined);
+  assert.equal(await markWaiting('app', false, deps({ SF_PLANNER_ID: 'id-2' }, answer)), undefined);
+  assert.equal(await markWaiting('app', false, deps({}, answer)), 'APP-12');
+  assert.deepEqual(await recordOf(file), { ...record, answered_at: answer, link });
+
+  // A record whose process ended (another process's start time): never marked.
+  const ended = `${JSON.stringify({ ...record, pid_start: 'not-its-start' }, null, 2)}\n`;
+  await writeFile(file, ended);
+  assert.equal(await markWaiting('app', true, deps()), undefined);
+  assert.equal(await readFile(file, 'utf8'), ended);
+});
+
+test('markWaiting orders a wait and an answer in flight together by their times: an answer that reaches the lock first is not undone by the older wait; a wait that does is cleared by the answer', async () => {
+  const { env, file, record } = await liveRecord('planner-mark-answer');
+  const at = (time: string) => ({ env: MARKERS, stateDir: env.state, now: () => new Date(time) });
+  const answer = '2026-12-13T10:00:05.000Z';
+
+  // The Stop's hook read the record, unmarked; before it takes the lock the user's message comes
+  // and its hook (later) takes the lock first: nothing waits, the answer's time is recorded, and
+  // the older wait then sets nothing.
+  let answered: Promise<string | undefined> | undefined;
+  const waited = await markWaiting('app', true, { ...at(FIRST_WAIT), beforeLock: async () => {
+    answered = markWaiting('app', false, at(answer));
+    await answered;
+  } });
+  assert.deepEqual([waited, await answered], [undefined, undefined]);
+  assert.deepEqual(await recordOf(file), { ...record, answered_at: answer });
+
+  // The other order: the wait reaches the lock first and marks; the answer then clears it.
+  const later = '2026-12-13T10:01:00.000Z';
+  const answeredLater = '2026-12-13T10:01:05.000Z';
+  assert.equal(await markWaiting('app', true, at(later)), 'APP-12');
+  assert.equal(await markWaiting('app', false, at(answeredLater)), 'APP-12');
+  assert.deepEqual(await recordOf(file), { ...record, answered_at: answeredLater });
+
+  // A delayed answer older than a newer wait: the wait stays; the answer, newer than the recorded
+  // one, becomes the newest answer's time.
+  const newerWait = '2026-12-13T10:02:00.000Z';
+  const delayed = '2026-12-13T10:01:30.000Z';
+  assert.equal(await markWaiting('app', true, at(newerWait)), 'APP-12');
+  assert.equal(await markWaiting('app', false, at(delayed)), undefined);
+  assert.deepEqual(await recordOf(file), { ...record, answered_at: delayed, waiting_since: newerWait, last_wait_at: newerWait });
+  // The newer answer clears it; a delayed older answer then neither rewinds answered_at nor lets a
+  // wait older than the newest answer back in.
+  const newest = '2026-12-13T10:03:00.000Z';
+  assert.equal(await markWaiting('app', false, at(newest)), 'APP-12');
+  assert.equal(await markWaiting('app', false, at('2026-12-13T10:02:30.000Z')), undefined);
+  assert.equal(await markWaiting('app', true, at('2026-12-13T10:02:45.000Z')), undefined);
+  assert.deepEqual(await recordOf(file), { ...record, answered_at: newest });
+
+  // A wait at T1 is marked, a newer wait at T3 comes, then a delayed answer at T2 (between them):
+  // the planner waits again after that answer, so the mark stays, from T1, with T3 the newest wait.
+  const [t1, t2, t3] = ['2026-12-13T10:04:00.000Z', '2026-12-13T10:04:30.000Z', '2026-12-13T10:05:00.000Z'];
+  assert.equal(await markWaiting('app', true, at(t1)), 'APP-12');
+  assert.equal(await markWaiting('app', true, at(t3)), undefined);
+  assert.equal(await markWaiting('app', false, at(t2)), undefined);
+  assert.deepEqual(await recordOf(file), { ...record, answered_at: t2, waiting_since: t1, last_wait_at: t3 });
+  // An answer after T3 clears it.
+  const t4 = '2026-12-13T10:05:30.000Z';
+  assert.equal(await markWaiting('app', false, at(t4)), 'APP-12');
+  assert.deepEqual(await recordOf(file), { ...record, answered_at: t4 });
+});
+
+test("markWaiting reads the record again under the ticket's lock: a session replaced meanwhile is not marked, a start holding the lock is waited for", async () => {
+  const { env, file, record } = await liveRecord('planner-mark-race');
+  const original = await readFile(file, 'utf8');
+  const replaced = `${JSON.stringify({ ...record, id: 'id-2', started_at: '2026-12-13T10:00:01.000Z' }, null, 2)}\n`;
+  const deps = { env: MARKERS, stateDir: env.state, now: () => new Date(FIRST_WAIT) };
+
+  // A new start replaced the session between the hook's first read and the lock.
+  assert.equal(await markWaiting('app', true, { ...deps, beforeLock: () => writeFile(file, replaced) }), undefined);
+  assert.equal(await readFile(file, 'utf8'), replaced);
+
+  // A start holds the ticket's lock: the mark waits for it, then reads what the start wrote.
+  const holdLock = async (): Promise<() => Promise<void>> => {
+    const taken = await tryLock(file.replace(/\.json$/u, '.lock'));
+    assert.ok('held' in taken);
+    return () => taken.held.release();
+  };
+  for (const [during, expected] of [[replaced, undefined], [original, 'APP-12']] as const) {
+    await writeFile(file, original);
+    const release = await holdLock();
+    let settled = false;
+    const marking = markWaiting('app', true, deps).finally(() => (settled = true));
+    await sleep(300);
+    assert.equal(settled, false, 'the mark waits for the lock');
+    await writeFile(file, during);
+    await release();
+    assert.equal(await marking, expected);
+    assert.deepEqual(await recordOf(file), expected === undefined ? JSON.parse(replaced) : { ...record, waiting_since: FIRST_WAIT, last_wait_at: FIRST_WAIT });
   }
 });

@@ -16,7 +16,9 @@
   <script src="review-results.js" defer></script>
   <script src="stop-words.js" defer></script>
   <script src="header.js" defer></script>
+  <script src="zen.js" defer></script>
   <script src="board.js" defer></script>
+  <script src="board-cards.js" defer></script>
   <script src="coordinator.js" defer></script>
   <script src="routing.js" defer></script>
   <script src="home.js" defer></script>
@@ -44,77 +46,88 @@
     <!-- A card's Copy the message for the planner, where the clipboard cannot be written: the text to select. -->
     <textarea id="card-copy-text" class="copy-fallback" rows="1" readonly aria-label="The message for the planner" hidden></textarea>
     <!-- The top bar of the two main views, the home (#home) and the board (#cols) (web/header.ts):
-         one row from 1100 px, a second row with the page and workspace selects below; the factory
-         pill's popover holds the checks (web/health.ts), the run limit and the reset rule. -->
+         Home with what needs you, Board, Settings (the Workspaces drawer), More (the other pages),
+         the health dot (web/health.ts), the workspace filter and New ticket; one row from 1100 px,
+         a second row with the page and workspace selects below. -->
     <header class="topbar">
       <h1 class="brand"><img src="favicon.svg" alt="" width="20" height="20"><span class="bname">Software Factory</span></h1>
-      <button id="waits" type="button" class="needs" hidden></button>
       <nav class="tabs" aria-label="Pages">
-        <button id="open-home" type="button" class="tab">Home</button>
+        <button id="open-home" type="button" class="tab">Home <span id="home-count" class="count you" hidden></span></button>
         <button id="open-board" type="button" class="tab" aria-current="page">Board</button>
-        <button id="open-digest" type="button" class="tab">Digest</button>
-        <!-- Shown only while the daily worklog is on (worklog.js), with its open days. -->
-        <button id="open-worklog" type="button" class="tab" hidden>Worklog <span id="worklog-count" class="count"></span></button>
-        <button id="open-stats" type="button" class="tab">Stats</button>
-        <button id="open-goals" type="button" class="tab">Goals</button>
-        <button id="open-workflow" type="button" class="tab">Workflow</button>
-        <button id="open-merge-requests" type="button" class="tab">Merge requests</button>
-        <button id="open-archived" type="button" class="tab">Archived <span id="archived-count" class="count"></span></button>
-        <button id="open-workspaces" type="button" class="tab">Workspaces</button>
-        <button id="open-skills" type="button" class="tab">Skills</button>
+        <button id="open-settings" type="button" class="tab">Settings</button>
+        <span class="navwrap" id="more-wrap">
+          <button id="open-more" type="button" class="tab" aria-haspopup="menu" aria-expanded="false" aria-controls="more-menu">More</button>
+          <span id="more-menu" class="navmenu" role="menu" aria-label="More pages" hidden>
+            <button id="open-goals" type="button" role="menuitem"><b>Goals</b><span>How the factory is doing at a glance</span></button>
+            <button id="open-stats" type="button" role="menuitem"><b>Stats</b><span>What the reviews found, the spend and the load</span></button>
+            <button id="open-digest" type="button" role="menuitem"><b>Digest</b><span>The morning digest of your repositories</span></button>
+            <!-- Shown only while the daily worklog is on (worklog.js), with its open days. -->
+            <button id="open-worklog" type="button" role="menuitem" hidden><b>Worklog <span id="worklog-count" class="count"></span></b><span>Each working day's worklog to correct and approve</span></button>
+          </span>
+        </span>
       </nav>
       <span class="hgap"></span>
       <span class="hbreak"></span>
       <select id="page-select" class="hselect" aria-label="Page">
         <option value="home">Home</option>
         <option value="board">Board</option>
+        <option value="settings">Settings</option>
+        <option value="goals">Goals</option>
+        <option value="stats">Stats</option>
         <option value="digest">Digest</option>
         <option value="worklog" id="page-worklog" hidden disabled>Worklog</option>
-        <option value="stats">Stats</option>
-        <option value="goals">Goals</option>
-        <option value="workflow">Workflow</option>
-        <option value="merge-requests">Merge requests</option>
-        <option value="archived" id="page-archived">Archived</option>
-        <option value="workspaces">Workspaces</option>
-        <option value="skills">Skills</option>
       </select>
-      <select id="workspace-filter" class="hselect" aria-label="Workspace"></select>
       <div class="hwrap" id="health-wrap">
-        <button id="health-light" class="hlight unknown" type="button" aria-expanded="false" aria-controls="health-panel" aria-haspopup="true"><span class="hbulb" aria-hidden="true"></span><span id="health-words" class="hwords"></span><span id="health-run" class="hrun"></span></button>
-        <div id="health-panel" class="hpanel" role="region" aria-label="Factory" hidden>
+        <button id="health-light" class="hlight unknown" type="button" aria-expanded="false" aria-controls="health-panel" aria-haspopup="true"><span class="hbulb" aria-hidden="true"></span><span id="health-words" class="hwords"></span></button>
+        <div id="health-panel" class="hpanel" role="region" aria-label="Factory health" hidden>
           <h3>Health</h3>
           <div id="health-head" class="hp-head"></div>
           <ul id="health-list"></ul>
-          <!-- The run queue: shown when the tickets payload carries the queue -->
-          <div class="qctl" id="qctl" hidden>
-            <h3>Run queue</h3>
-            <div class="qrow"><span>Run up to</span><span class="stepper"><button id="limDown" type="button" aria-label="One job fewer">−</button><output id="limVal"></output><button id="limUp" type="button" aria-label="One job more">+</button></span><span>jobs at once</span></div>
-            <div class="qstatus" id="qstatus"></div>
-            <!-- The rule at a usage limit's reset -->
-            <fieldset class="rules" id="rules"><legend>When the usage limit resets</legend><label><input type="radio" name="rule" value="resume-then-queue" id="rule-resume-then-queue"> Resume parked jobs, then go on with the queue</label><label><input type="radio" name="rule" value="resume-only" id="rule-resume-only"> Resume parked jobs only</label><label><input type="radio" name="rule" value="wait" id="rule-wait"> Wait for me</label></fieldset>
-          </div>
         </div>
       </div>
-      <button id="point-toggle" type="button" class="btn point" aria-pressed="false" title="Point at something on the page (Shift+P)">Point</button>
+      <select id="workspace-filter" class="hselect" aria-label="Workspace"></select>
       <button id="open-new-ticket" type="button" class="btn primary">New ticket</button>
     </header>
     <p id="board-hint" class="bhint" hidden></p>
-    <!-- The home (home.js): what needs you, oldest first; the Coordinator card moves under it while the home is shown. -->
+    <!-- The home (home.js): what needs you, oldest first, and the Coordinator feed (coordinator.js). -->
     <div id="home" hidden>
       <section id="home-needs" class="hm-needs" aria-labelledby="home-needs-title">
         <h2 id="home-needs-title">Needs you <span class="n" id="home-needs-count"></span> <span class="hm-sub">oldest first</span></h2>
         <ul id="home-needs-list" class="hm-list"></ul>
       </section>
+      <section id="coord" class="coord" aria-label="Coordinator" hidden></section>
     </div>
-    <!-- The Coordinator card (coordinator.js): read-only, filled from api/coordinator; one card, here
-         above the columns on the board and moved under Needs you on the home (home.js placeCoordinator). -->
-    <section id="coord" class="coord" aria-label="Coordinator" hidden></section>
-    <div class="cols" id="cols">
-      <section class="col queue" aria-labelledby="col-queue-title"><h2 id="col-queue-title"><button type="button" class="colfold" data-colfold="queue" aria-expanded="true" aria-controls="qlist">Queue <span class="n" id="count-queue"></span></button></h2><ul id="qlist"></ul></section>
-      <section class="col impl" aria-labelledby="col-implementing-title"><h2 id="col-implementing-title"><button type="button" class="colfold" data-colfold="implementing" aria-expanded="true" aria-controls="list-implementing">Implementing <span class="n" id="count-implementing"></span></button></h2><ul id="list-implementing"></ul></section>
-      <section class="col rev" aria-labelledby="col-reviewing-title"><h2 id="col-reviewing-title"><button type="button" class="colfold" data-colfold="reviewing" aria-expanded="true" aria-controls="list-reviewing">Reviewing <span class="n" id="count-reviewing"></span></button></h2><ul id="list-reviewing"></ul></section>
-      <section class="col you" aria-labelledby="col-you-title"><h2 id="col-you-title"><button type="button" class="colfold" data-colfold="you" aria-expanded="true" aria-controls="list-you">Your turn <span class="n" id="count-you"></span></button></h2><ul id="list-you"></ul></section>
-      <section class="col done" aria-labelledby="col-done-title"><h2 id="col-done-title"><button type="button" class="colfold" data-colfold="done" aria-expanded="true" aria-controls="list-done">Done <span class="n" id="count-done"></span></button></h2><ul id="list-done"></ul><button id="done-all" type="button" class="linkish" hidden></button></section>
+    <!-- The board (board.js): the search, then Waiting, Working, Needs you and Landed today. -->
+    <div id="cols">
+      <div class="bbar">
+        <input id="board-search" type="search" class="bsearch" placeholder="Search keys and titles" aria-label="Search the board by key or title (/)" autocomplete="off" spellcheck="false">
+      </div>
+      <div class="cols">
+        <section class="col waiting" id="col-waiting" aria-labelledby="col-waiting-title">
+          <div class="colhead"><h2 id="col-waiting-title">Waiting <span class="n" id="count-waiting"></span></h2><button id="queue-toggle" type="button" class="qsum" aria-expanded="false" aria-controls="qctl" hidden></button></div>
+          <!-- The run queue: shown when the tickets payload carries the queue. -->
+          <div class="qctl" id="qctl" hidden>
+            <div class="qrow"><span>Run up to</span><span class="stepper"><button id="limDown" type="button" aria-label="One job fewer">−</button><output id="limVal"></output><button id="limUp" type="button" aria-label="One job more">+</button></span><span>jobs at once</span></div>
+            <div class="qrow"><button id="queue-hold" type="button" class="btn small"></button><span class="qstatus" id="qstatus"></span></div>
+            <div class="qstatus held" id="qlimit" hidden></div>
+            <!-- The rule at a usage limit's reset -->
+            <fieldset class="rules" id="rules"><legend>When the usage limit resets</legend><label><input type="radio" name="rule" value="resume-then-queue" id="rule-resume-then-queue"> Resume parked jobs, then go on with the queue</label><label><input type="radio" name="rule" value="resume-only" id="rule-resume-only"> Resume parked jobs only</label><label><input type="radio" name="rule" value="wait" id="rule-wait"> Wait for me</label></fieldset>
+          </div>
+          <div class="colbody" id="list-waiting"></div>
+        </section>
+        <section class="col working" id="col-working" aria-labelledby="col-working-title">
+          <div class="colhead"><h2 id="col-working-title">Working <span class="n" id="count-working"></span></h2></div>
+          <div class="colbody" id="list-working"></div>
+        </section>
+        <section class="col you" id="col-you" aria-labelledby="col-you-title">
+          <div class="colhead"><h2 id="col-you-title">Needs you <span class="n" id="count-you"></span></h2></div>
+          <div class="colbody" id="list-you"></div>
+        </section>
+        <section class="col landed" id="col-landed" aria-labelledby="col-landed-title">
+          <div class="colhead"><h2 id="col-landed-title">Landed today <span class="n" id="count-landed"></span></h2><span id="zen-slot" class="zen-slot"></span></div>
+          <div class="colbody" id="list-landed"></div>
+        </section>
+      </div>
     </div>
   </div>
 
@@ -243,10 +256,15 @@
 
     <!-- An archived ticket's Task file; a planned ticket opens as its page (#ticket). -->
     <section id="task-panel" class="panel" hidden>
+      <div id="task-actions" class="row" hidden>
+        <button id="task-restore" type="button" class="btn btn-sm">Restore</button>
+        <button id="task-delete" type="button" class="btn btn-sm btn-ghost-danger">Delete…</button>
+      </div>
       <pre id="task-body" class="document"></pre>
     </section>
 
     <section id="workspaces-panel" class="panel" hidden>
+      <p class="settings-links">Also in Settings: <button id="open-workflow" type="button" class="linkish">Workflow</button>, how a job runs step by step, and <button id="open-skills" type="button" class="linkish">Skills</button>, the skills each agent uses.</p>
       <p id="no-workspaces" class="hint" hidden>No workspace yet. Add the local checkout of the repository to work in.</p>
       <ul id="workspace-list" class="cards"></ul>
       <form id="workspace-form" class="form">
@@ -394,11 +412,6 @@
         </div>
         <div id="ticket-status" class="status" role="status" aria-live="polite"></div>
       </form>
-    </section>
-
-    <section id="archived-panel" class="panel" hidden>
-      <p id="no-archived" class="hint">No archived ticket.</p>
-      <ul id="archived-list" class="cards"></ul>
     </section>
   </aside>
 </body>

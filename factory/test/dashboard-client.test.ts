@@ -108,7 +108,7 @@ function assertControls(page: Page, label: string, approve: boolean, abort: bool
 
 // The card of a job on the board: a click opens the job's page.
 function jobButton(page: Page, key: string) {
-  const all = ['implementing', 'reviewing', 'you', 'done'].flatMap((column) => page.$(`list-${column}`).all());
+  const all = ['working', 'you', 'landed'].flatMap((column) => page.$(`list-${column}`).all());
   return all.find((element) => element.tagName === 'LI' && element.dataset.open === key)!;
 }
 

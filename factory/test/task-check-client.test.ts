@@ -1,9 +1,9 @@
 // The Task check in static/job-screens.js (SF-054), under node:vm against the fake page of
-// test/support/fake-dom.ts: the Queue card's check note and Check (one POST, off while a check runs),
-// the Start confirmation's note (not checked, stale, not ready: N blocker, M major; none for a
-// ready check), the last check in the planned ticket page's Plan check card (SF-081) and behind the
-// job's Task toggle (on the implement prompt of its Stream, SF-078): the stale mark, the paraphrase
-// and the findings. Start stays on whatever the check says.
+// test/support/fake-dom.ts: the Waiting row's check note, the planned ticket page's Check (one
+// POST, off while a check runs), the Start confirmation's note (not checked, stale, not ready: N
+// blocker, M major; none for a ready check), the last check in the planned ticket page's Plan check
+// card (SF-081) and behind the job's Task toggle (on the implement prompt of its Stream, SF-078):
+// the stale mark, the paraphrase and the findings. Start stays on whatever the check says.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { type FakeElement, type FetchRequest, loadPage, type Page } from './support/fake-dom.js';
@@ -13,8 +13,13 @@ process.env.TZ = 'Europe/Sofia';
 
 const summary = (extra: Record<string, unknown> = {}) => ({ state: 'none', check_reason: null, stale: false, running: false, blockers: 0, majors: 0, nits: 0, ended_at: null, start_note: 'not checked', ...extra });
 
+// A planned ticket as the tickets payload has it: out of the queue unless given a position.
 function ticket(name: string, extra: Record<string, unknown> = {}) {
-  return { workspace: 'app', ticket: name, title: `Ticket ${name}`, base: 'main', draft: false, request: null, job: null, conversation: { message: 'm', url: null }, ...extra };
+  return {
+    workspace: 'app', ticket: name, title: `Ticket ${name}`, base: 'main', draft: false, request: null, job: null, conversation: { message: 'm', url: null }, lands_after: [] as unknown[],
+    attachments: [], owner: 'chatgpt', planning_chat: null, queue_position: null as number | null, queue_error: null, queue_reason: null, queue_force: false, queue_retry: null,
+    planner_waiting_since: null as string | null, ...extra,
+  };
 }
 
 const VIEW = {
@@ -43,21 +48,41 @@ async function openBoard(tickets: ReturnType<typeof ticket>[], get: (path: strin
   stream.emit('open');
   stream.emit('jobs', { jobs });
   stream.emit('workspaces', { workspaces: [{ name: 'app', path: '/srv/app', liveJobs: 0, problem: null }] });
-  // With the run queue (SF-071): the cards sit below "Not queued", each with Add to queue.
-  stream.emit('tickets', { tickets: tickets.map((row) => ({ queue_position: null, queue_error: null, ...row })), archived: [], queue: { max_running: 3, running: 0, held: false, hold_reason: null, next: null } });
+  // With the run queue (SF-071): a ticket out of it sits in Waiting's folded Not in the queue, a
+  // draft in its folded Drafts; both groups are opened.
+  stream.emit('tickets', { tickets, archived: [], queue: { max_running: 3, running: 0, held: false, hold_reason: null, next: null } });
+  await page.flush();
+  for (const group of ['waiting:unqueued', 'waiting:drafts']) {
+    page.document.querySelector(`button.grphead[data-group="${group}"]`)?.click();
+  }
   await page.flush();
   return page;
 }
 
-const card = (page: Page, key: string): FakeElement => page.$('qlist').children.find((child) => (child as FakeElement).dataset?.ticket === key) as FakeElement;
+// A Waiting row of the board.
+const card = (page: Page, key: string): FakeElement => page.$('list-waiting').all().find((element) => element.classList?.contains('card') === true && element.dataset.ticket === key)!;
 const button = (item: FakeElement, label: string): FakeElement | undefined => item.all().find((element) => element.tagName === 'BUTTON' && element.textContent === label);
-// The check note on the card's right side (SF-077).
-// The plan-check chip of the card's first line (SF-084: a button that opens the ticket).
+// The check note of the row's first line.
 const note = (item: FakeElement): string => item.all().find((element) => element.className === 'tag cnote')!.textContent;
 const posts = (page: Page): FetchRequest[] => page.requests.filter((request) => request.method === 'POST');
+// The planned ticket page's answer (api/tickets/<ws>/<ticket>/page) with its check view.
+const ticketPage = (row: ReturnType<typeof ticket>, check: unknown) => ({
+  ticket: row, task: { text: `---\nticket: ${row.ticket}\ntitle: ${row.title}\nbase: main\n---\n# ${row.ticket}\n`, sha256: 'b'.repeat(64) },
+  plan: { starts_from: 'main', files: [], scoped: false, waits_for: [] }, check, history: [], queue: null,
+});
+const noCheck = { check: null, stale: false, running: false, current_sha256: 'b'.repeat(64) };
+// The planned ticket page's buttons: Check (data-tk check) and Start now (data-tk start).
+const tkButton = (page: Page, action: string): FakeElement | undefined => page.$('ticket').querySelectorAll('button').find((node) => node.dataset.tk === action);
+// Opens the planned ticket page of a row out of the queue by a click on its row, answered with view.
+async function openPlan(page: Page, row: ReturnType<typeof ticket>, view: unknown): Promise<void> {
+  card(page, `app/${row.ticket}`).click();
+  await page.flush();
+  page.requests.filter((request) => request.path === `api/tickets/app/${row.ticket}/page`).at(-1)!.respond(200, ticketPage(row, view));
+  await page.flush();
+}
 
-test('check client: the card\'s check note and Check: one POST, off while the check runs; none for a draft or without the Task checks', async () => {
-  const page = await openBoard([
+test('check client: the Waiting row\'s check note; no Check on the board; the plan page\'s Check: one POST, off while the check runs; Start stays on', async () => {
+  const rows = [
     ticket('T-1', { check: summary() }),
     ticket('T-2', { check: summary({ state: 'not_ready', blockers: 2, majors: 1, start_note: 'not ready: 2 blocker, 1 major' }) }),
     ticket('T-3', { check: summary({ state: 'ready', stale: true, start_note: 'stale' }) }),
@@ -67,38 +92,52 @@ test('check client: the card\'s check note and Check: one POST, off while the ch
     ticket('T-7', { check: summary({ state: 'ready', start_note: null }) }),
     ticket('T-8', { check: summary({ state: 'failed', start_note: 'check failed' }) }),
     ticket('T-9', { check: summary({ state: 'not_ready', stale: true, blockers: 1, majors: 0, start_note: 'stale' }) }),
-  ]);
+  ];
+  const page = await openBoard(rows);
   assert.deepEqual(['T-1', 'T-2', 'T-3', 'T-4', 'T-5', 'T-6', 'T-7', 'T-8', 'T-9'].map((name) => note(card(page, `app/${name}`))),
     ['not checked', 'not ready: 2 blocker, 1 major', 'check: ready · stale', 'checking…', 'draft', 'not checked', 'check: ready', 'check failed', 'not ready: 1 blocker, 0 major · stale']);
-  assert.deepEqual(['T-1', 'T-4'].map((name) => button(card(page, `app/${name}`), 'Check')!.disabled), [false, true]);
-  assert.deepEqual(['T-5', 'T-6'].map((name) => button(card(page, `app/${name}`), 'Check')), [undefined, undefined]);
-  // The queue toggle is on every card but the skeleton's.
+  // Check lives on the planned ticket page, not on the board.
+  assert.equal(page.$('list-waiting').all().some((element) => element.tagName === 'BUTTON' && /^Check/.test(element.textContent)), false);
+  // The queue toggle is on every row but the skeleton's.
   assert.deepEqual(['T-1', 'T-5'].map((name) => button(card(page, `app/${name}`), 'Add to queue') !== undefined), [true, false]);
 
-  button(card(page, 'app/T-1'), 'Check')!.click();
+  // A check under way: the page's Check is off.
+  await openPlan(page, rows[3]!, { ...noCheck, running: true });
+  assert.deepEqual([tkButton(page, 'check')!.textContent, tkButton(page, 'check')!.disabled], ['Checking…', true]);
+  page.key('Escape');
+  await page.flush();
+  await openPlan(page, rows[0]!, noCheck);
+  assert.deepEqual([tkButton(page, 'check')!.textContent, tkButton(page, 'check')!.disabled], ['Check the plan', false]);
+  tkButton(page, 'check')!.click();
   await page.flush();
   assert.deepEqual([posts(page).length, posts(page)[0]!.path, posts(page)[0]!.body], [1, 'api/tickets/app/T-1/check', '{}']);
-  assert.equal(button(card(page, 'app/T-1'), 'Check')!.disabled, true);
-  button(card(page, 'app/T-1'), 'Check')!.click();
+  assert.equal(tkButton(page, 'check')!.disabled, true);
+  tkButton(page, 'check')!.click();
   await page.flush();
   assert.equal(posts(page).length, 1);
   posts(page)[0]!.respond(200, { ok: true, result: { started: true, sha256: 'a'.repeat(64) } });
   await page.flush();
   assert.match(page.$('toast-text').textContent, /^Checking app\/T-1: .* It only advises: Start stays yours\.$/);
   // Start is never off for the check.
-  assert.deepEqual(['T-1', 'T-2', 'T-3', 'T-4'].map((name) => button(card(page, `app/${name}`), 'Start')!.disabled), [false, false, false, false]);
+  assert.equal(tkButton(page, 'start')!.disabled, false);
 });
 
-test('check client: Start\'s confirmation says not checked, stale or not ready: N blocker, M major; nothing for a ready check', async () => {
+test('check client: Start now…\'s confirmation says not checked, stale or not ready: N blocker, M major; nothing for a ready check', async () => {
   const page = await openBoard([
-    ticket('T-1', { check: summary() }),
-    ticket('T-2', { check: summary({ state: 'not_ready', blockers: 2, majors: 1, start_note: 'not ready: 2 blocker, 1 major' }) }),
-    ticket('T-3', { check: summary({ state: 'ready', stale: true, start_note: 'stale' }) }),
-    ticket('T-4', { check: summary({ state: 'ready', start_note: null }) }),
-    ticket('T-5'),
+    ticket('T-1', { queue_position: 1, check: summary() }),
+    ticket('T-2', { queue_position: 2, check: summary({ state: 'not_ready', blockers: 2, majors: 1, start_note: 'not ready: 2 blocker, 1 major' }) }),
+    ticket('T-3', { queue_position: 3, check: summary({ state: 'ready', stale: true, start_note: 'stale' }) }),
+    ticket('T-4', { queue_position: 4, check: summary({ state: 'ready', start_note: null }) }),
+    ticket('T-5', { queue_position: 5 }),
   ]);
+  // A click expands each queued row: Start now… is among its buttons, on whatever the check says.
+  for (const name of ['T-1', 'T-2', 'T-3', 'T-4', 'T-5']) {
+    card(page, `app/${name}`).click();
+  }
+  await page.flush();
+  assert.deepEqual(['T-1', 'T-2', 'T-3', 'T-4', 'T-5'].map((name) => button(card(page, `app/${name}`), 'Start now…')!.disabled), [false, false, false, false, false]);
   const confirmText = async (name: string): Promise<string> => {
-    button(card(page, `app/${name}`), 'Start')!.click();
+    button(card(page, `app/${name}`), 'Start now…')!.click();
     await page.flush();
     const text = page.$('ticket-confirm-text').textContent;
     assert.equal(page.$('ticket-ok').textContent, 'Start the job');
@@ -106,13 +145,13 @@ test('check client: Start\'s confirmation says not checked, stale or not ready: 
     await page.flush();
     return text;
   };
-  assert.match(await confirmText('T-1'), /comes back to you to approve\. Task check: not checked\.$/);
-  assert.match(await confirmText('T-2'), /Task check: not ready: 2 blocker, 1 major\.$/);
-  assert.match(await confirmText('T-3'), /Task check: stale\.$/);
-  assert.match(await confirmText('T-4'), /comes back to you to approve\.$/);
-  assert.match(await confirmText('T-5'), /comes back to you to approve\.$/);
+  assert.match(await confirmText('T-1'), /comes back to you to approve\. Task check: not checked\. It starts now/);
+  assert.match(await confirmText('T-2'), /approve\. Task check: not ready: 2 blocker, 1 major\. It starts now/);
+  assert.match(await confirmText('T-3'), /approve\. Task check: stale\. It starts now/);
+  assert.match(await confirmText('T-4'), /comes back to you to approve\. It starts now/);
+  assert.match(await confirmText('T-5'), /comes back to you to approve\. It starts now/);
   // Confirmed despite the note: the start goes out.
-  button(card(page, 'app/T-2'), 'Start')!.click();
+  button(card(page, 'app/T-2'), 'Start now…')!.click();
   page.$('ticket-ok').click();
   await page.flush();
   assert.equal(posts(page).at(-1)!.path, 'api/tickets/app/T-2/start');
@@ -160,18 +199,22 @@ test('check client: the planned ticket page shows the check in its Plan check ca
   assert.equal(checkCard(page).querySelector('h3')!.textContent, 'Plan check ready');
 });
 
-test('check client (SF-130): a Task that needs no check: the card\'s note "check not needed" with the reason as its title, Check still there; Start\'s confirmation has no note', async () => {
+test('check client (SF-130): a Task that needs no check: the row\'s note "check not needed" with the reason as its title; the plan page\'s Check still there; Start\'s confirmation has no note', async () => {
   const reason = 'small: 3 scope entries, 640 words';
-  const page = await openBoard([ticket('T-1', { check: summary({ state: 'not_needed', check_reason: reason, start_note: null }) })]);
+  const row = ticket('T-1', { check: summary({ state: 'not_needed', check_reason: reason, start_note: null }) });
+  const page = await openBoard([row]);
   const chip = card(page, 'app/T-1').all().find((element) => element.className === 'tag cnote')!;
-  assert.deepEqual([chip.textContent, chip.getAttribute('title')], ['check not needed', reason]);
+  // The row sets the title property (the fake page does not reflect it to the attribute).
+  assert.deepEqual([chip.textContent, (chip as unknown as { title?: string }).title], ['check not needed', reason]);
   assert.equal(card(page, 'app/T-1').textContent.includes('not checked'), false);
   // A manual Check always runs.
-  button(card(page, 'app/T-1'), 'Check')!.click();
+  await openPlan(page, row, noCheck);
+  tkButton(page, 'check')!.click();
   await page.flush();
   assert.deepEqual(posts(page).map((request) => request.path), ['api/tickets/app/T-1/check']);
-  button(card(page, 'app/T-1'), 'Start')!.click();
+  tkButton(page, 'start')!.click();
   await page.flush();
+  assert.equal(page.$('ticket-ok').textContent, 'Start the job');
   assert.match(page.$('ticket-confirm-text').textContent, /comes back to you to approve\.$/);
 });
 

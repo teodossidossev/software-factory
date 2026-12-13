@@ -208,3 +208,30 @@ test('PW-5: invalid stdin is an event with no fields, a failed channel and a fai
   };
   assert.deepEqual(await stderrOf(() => plannerWaiting('app', true, throwing.deps)), ['sf planner waiting: the send broke']);
 });
+
+test('a Stop that is not silent and a permission prompt mark the session waiting before the notify setting and the channels decide; background and live Stops do not', async () => {
+  const stale = await transcript('mark-stale', [prompt(120), answer(1)]);
+  const quick = await transcript('mark-quick', [prompt(10), answer(1)]);
+  const configDir = join(temp, 'mark-config');
+  await saveRegistry({ workspaces: { app: { read_checkout: temp, notify: 'off' } } }, configDir);
+  const marked = async (event: Record<string, unknown>, permission: boolean, options: { configDir?: string } = {}): Promise<{ marks: number; sent: number }> => {
+    const waiting = run(event, options);
+    let marks = 0;
+    waiting.deps.markWaiting = async () => {
+      // The mark comes before anything is sent.
+      assert.equal(waiting.sent.length, 0);
+      marks += 1;
+    };
+    await plannerWaiting('app', permission, waiting.deps);
+    return { marks, sent: waiting.sent.length };
+  };
+  assert.deepEqual(await marked({ transcript_path: stale }, false), { marks: 1, sent: 1 });
+  assert.deepEqual(await marked({ transcript_path: quick }, true), { marks: 1, sent: 1 });
+  // Notifications off for the workspace: marked all the same, nothing sent.
+  assert.deepEqual(await marked({ transcript_path: stale }, false, { configDir }), { marks: 1, sent: 0 });
+  assert.deepEqual(await marked({ transcript_path: quick }, true, { configDir }), { marks: 1, sent: 0 });
+  // A live exchange's Stop and a Stop while sub-agents or crons run: neither marked nor sent.
+  assert.deepEqual(await marked({ transcript_path: quick }, false), { marks: 0, sent: 0 });
+  assert.deepEqual(await marked({ transcript_path: stale, background_tasks: [{ id: 'agent-1' }] }, false), { marks: 0, sent: 0 });
+  assert.deepEqual(await marked({ transcript_path: stale, session_crons: [{ id: 'cron-1' }] }, false), { marks: 0, sent: 0 });
+});

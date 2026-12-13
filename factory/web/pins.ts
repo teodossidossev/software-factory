@@ -1,5 +1,5 @@
 // pins.js, the dashboard's point mode, built from web/pins.ts into dist/web/. The user points at
-// what they mean: the top bar's Point button or Shift+P (on every page, not in a text field)
+// what they mean: Shift+P (on every page, not in a text field)
 // turns the mode on, Escape leaves it. While it is on, the element under the pointer gets an
 // outline (#pin-outline, a box over it; the element itself is not touched), and every pointer and
 // mouse press, release and click outside the pins' own elements is stopped on window in the
@@ -21,7 +21,7 @@
 'use strict';
 
 // The pins' own elements: a pointer event on them is never stopped, a click on them places nothing.
-const PIN_OWN = '#point-toggle, #pins, #pin-note, #pins-open';
+const PIN_OWN = '#pins, #pin-note, #pins-open';
 // The elements the pins draw into: their DOM changes do not draw the markers again.
 const PIN_DRAWN = '#pin-layer, #pin-outline, #pins, #pin-note, #pins-open';
 // The events stopped while the mode is on; the click also places the pin. dragstart too: a queued
@@ -165,7 +165,6 @@ function setPointing(on: boolean): void {
   pinPage.opened = false;
   pinPage.closed = false;
   document.body.classList.toggle('pointing', on);
-  byId('point-toggle').setAttribute('aria-pressed', String(on));
   if (!on) {
     pinPage.hover = null;
     closePinNote();
@@ -479,7 +478,6 @@ function initPins(): void {
       schedulePinDraw();
     }
   }).observe(document.body, { childList: true, subtree: true });
-  byId('point-toggle').addEventListener('click', () => setPointing(!pinPage.on));
   byId('pins-open').addEventListener('click', () => {
     pinPage.opened = true;
     renderPinsPanel();

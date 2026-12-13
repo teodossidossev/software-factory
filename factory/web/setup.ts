@@ -19,7 +19,7 @@ interface TicketKey {
 // The job opens as its page (#job), a planned ticket as its page (#ticket); the drawer stays
 // for the setup panels and an archived ticket's Task.
 type DrawerKind = NonNullable<PageState['drawer']>;
-const PANELS: Readonly<Record<DrawerKind, string>> = { task: 'task-panel', workspaces: 'workspaces-panel', ticket: 'ticket-panel', archived: 'archived-panel' };
+const PANELS: Readonly<Record<DrawerKind, string>> = { task: 'task-panel', workspaces: 'workspaces-panel', ticket: 'ticket-panel' };
 
 function showDrawer(kind: DrawerKind, kicker: string, title: string): void {
   state.drawer = kind;
@@ -73,12 +73,13 @@ function openWantedConfirm(): void {
 }
 
 // An archived ticket's Task text in the drawer, as text: headings bold by a line rule, never HTML
-// from the file. A planned ticket opens as its page.
+// from the file; above it Restore and Delete… (its confirmation). A planned ticket opens as its page.
 async function openTask(row: ArchivedRow): Promise<void> {
   const key = `${row.workspace}/${row.ticket}`;
-  const task = { key };
+  const task = { key, row };
   showDrawer('task', `${row.workspace} · .software-factory/archive/${row.ticket}.md`, `${row.ticket} · ${row.title}`);
   state.task = task;
+  renderTaskActions();
   byId('task-body').replaceChildren(document.createTextNode('Loading the Task file…'));
   let text: string;
   try {
@@ -91,8 +92,51 @@ async function openTask(row: ArchivedRow): Promise<void> {
   }
 }
 
+// The archived Task's Restore and Delete… in the drawer: shown while it shows an archived Task, off
+// while a request for the ticket is out or a confirmation is open.
+function renderTaskActions(): void {
+  const task = state.drawer === 'task' ? state.task : null;
+  byId('task-actions').hidden = task === null;
+  if (task === null) {
+    return;
+  }
+  const busy = state.setupPending.has(`ticket:${task.key}`) || state.ticketConfirm !== null;
+  byIdAs('task-restore', 'button').disabled = busy;
+  byIdAs('task-delete', 'button').disabled = busy;
+}
+
+// Restore of the archived Task shown: one request (ticketAction), the drawer closes once it is back.
+async function restoreShownTask(): Promise<void> {
+  const task = state.task;
+  if (task === null) {
+    return;
+  }
+  const done = await ticketAction('restore', task.row);
+  if (done && state.task === task) {
+    closeDrawer();
+  }
+}
+
+// Delete… of the archived Task shown: the existing confirmation (openTicketConfirm).
+function deleteShownTask(): void {
+  const task = state.task;
+  if (task !== null) {
+    openTicketConfirm('delete', { ...task.row, archivedRow: true });
+  }
+}
+
+// A landed or archived row's click on the board: the archived Task of that key, from the archive
+// list or the search's answer; nothing when neither has it.
+function openArchivedTask(key: string): void {
+  const row = state.archived.find((entry) => keyOf(entry) === key) ?? state.found?.data.archived.find((entry) => keyOf(entry) === key);
+  if (row !== undefined) {
+    void openTask(row);
+  }
+}
+
+// Settings: the Workspaces drawer, which also links to the Workflow and Skills pages.
 function openWorkspaces(): void {
-  showDrawer('workspaces', 'Setup', 'Workspaces');
+  showDrawer('workspaces', 'Settings', 'Workspaces');
   renderWorkspaces();
 }
 
@@ -101,16 +145,11 @@ function openNewTicket(): void {
   renderWorkspaces();
 }
 
-function openArchived(): void {
-  showDrawer('archived', 'Setup', 'Archived tickets');
-  renderArchived();
-}
-
-// ---------- Setup: workspaces, new ticket, archived, ticket actions ----------
+// ---------- Setup: workspaces, new ticket, ticket actions ----------
 
 function renderSetup(): void {
   renderWorkspaces();
-  renderArchived();
+  renderTaskActions();
   renderBoard();
   renderTicket();
 }
@@ -207,32 +246,6 @@ function renderWorkspaces(): void {
   byIdAs('ticket-create', 'button').disabled = rows.length === 0 || state.setupPending.has('ticket') || state.setupPending.has('ticket-images') || state.setupPending.has('ticket-fill');
   byIdAs('ticket-plan', 'button').disabled = byIdAs('ticket-create', 'button').disabled;
   byIdAs('ticket-fill', 'button').disabled = rows.length === 0 || state.setupPending.has('ticket-fill') || state.setupPending.has('ticket') || state.setupPending.has('ticket-images');
-}
-
-function renderArchived(): void {
-  const rows = state.archived ?? [];
-  byId('no-archived').hidden = rows.length > 0;
-  byId('archived-list').replaceChildren(...rows.map((row) => {
-    const key = `${row.workspace}/${row.ticket}`;
-    const item = el('li');
-    item.append(el('div', 'ticket-name', `${key} · ${row.title}`));
-    const buttons = el('div', 'row');
-    const busy = state.setupPending.has(`ticket:${key}`) || state.ticketConfirm !== null;
-    const task = el('button', 'btn btn-sm', 'Task');
-    task.type = 'button';
-    task.addEventListener('click', () => void openTask(row));
-    const restore = el('button', 'btn btn-sm', 'Restore');
-    restore.type = 'button';
-    restore.disabled = busy;
-    restore.addEventListener('click', () => void ticketAction('restore', row));
-    const remove = el('button', 'btn btn-sm btn-ghost-danger', 'Delete…');
-    remove.type = 'button';
-    remove.disabled = busy;
-    remove.addEventListener('click', () => openTicketConfirm('delete', { ...row, archivedRow: true }));
-    buttons.append(task, restore, remove);
-    item.append(buttons);
-    return item;
-  }));
 }
 
 // A status line of a form in the drawer, or the board's message ('toast').
@@ -613,12 +626,12 @@ async function submitTicket(plan = false): Promise<void> {
 }
 
 // Archive, restore or delete one ticket; one request per ticket at a time, the outcome in the
-// board's status line.
-async function ticketAction(action: 'archive' | 'restore' | 'delete', row: TicketKey): Promise<void> {
+// board's status line; true once the server did it.
+async function ticketAction(action: 'archive' | 'restore' | 'delete', row: TicketKey): Promise<boolean> {
   const key = `${row.workspace}/${row.ticket}`;
   const id = `ticket:${key}`;
   if (state.setupPending.has(id)) {
-    return;
+    return false;
   }
   const deletedOf = (data: unknown): string => {
     const deleted = fieldOf(data, 'deleted');
@@ -629,13 +642,15 @@ async function ticketAction(action: 'archive' | 'restore' | 'delete', row: Ticke
     restore: (data) => `Restored ${key}: ${fieldOf(data, 'path')}.`,
     delete: (data) => `Deleted ${key}: ${deletedOf(data)}.${fieldOf(data, 'jobArchived') ? ' Its finished job left the board.' : ''}`,
   };
-  await setupRequest(id, `api/tickets/${jobPath(key)}/${action}`, {}, 'toast', (data) => ({ level: 'ok', text: texts[action](data ?? {}) }));
+  return (await setupRequest(id, `api/tickets/${jobPath(key)}/${action}`, {}, 'toast', (data) => ({ level: 'ok', text: texts[action](data ?? {}) }))) !== undefined;
 }
 
-// Start, Delete and End (a ticket's planner session) ask first: Start names the workspace, the
-// ticket and the base branch; Delete cannot be undone; End stops Claude Code even in the middle of
-// an answer. extra: what the planned ticket page adds to Start's text (what it waits for).
-function openTicketConfirm(action: 'start' | 'delete' | 'planner-stop', row: ConfirmedTicket, extra = ''): void {
+// Start, Delete, Remove from queue and End (a ticket's planner session) ask first: Start names the
+// Task, the workspace and the base branch, with the Task check's note; Delete cannot be undone;
+// Remove from queue names the Task; End stops Claude Code even in the middle of an answer. extra:
+// what the caller adds to Start's text (what it waits for, the queued tickets it passes). The
+// focus goes to Cancel; Cancel sends nothing.
+function openTicketConfirm(action: 'start' | 'delete' | 'planner-stop' | 'queue-remove', row: ConfirmedTicket, extra = ''): void {
   const key = `${row.workspace}/${row.ticket}`;
   if (state.ticketConfirm !== null) {
     return;
@@ -645,9 +660,14 @@ function openTicketConfirm(action: 'start' | 'delete' | 'planner-stop', row: Con
     byId('ticket-confirm-title').textContent = `Start ${row.ticket} in ${row.workspace}?`;
     // The Task check only advises: its note is part of the text, Start stays on.
     const note = typeof row.check?.start_note === 'string' ? ` Task check: ${row.check.start_note}.` : '';
-    byId('ticket-confirm-text').textContent = `Starts a job on .software-factory/${row.ticket}.md of workspace ${row.workspace}: a new branch from ${row.base} in its own worktree, where the Implementer runs iteration 1. Claude reviews it, the Codex gate checks it, and the branch comes back to you to approve.${note}${extra}`;
+    byId('ticket-confirm-text').textContent = `Starts a job on the Task “${row.title}” (.software-factory/${row.ticket}.md) of workspace ${row.workspace}: a new branch from ${row.base} in its own worktree, where the Implementer runs iteration 1. Claude reviews it, the Codex gate checks it, and the branch comes back to you to approve.${note}${extra}`;
     byId('ticket-ok').textContent = 'Start the job';
     byId('ticket-ok').className = 'btn btn-primary';
+  } else if (action === 'queue-remove') {
+    byId('ticket-confirm-title').textContent = `Remove ${row.ticket} from the queue?`;
+    byId('ticket-confirm-text').textContent = `The Task “${row.title}” of workspace ${row.workspace} leaves the run queue: the factory does not start it by itself. Its Task file stays; Add to queue puts it back at the end.`;
+    byId('ticket-ok').textContent = 'Remove from queue';
+    byId('ticket-ok').className = 'btn btn-danger';
   } else if (action === 'planner-stop') {
     byId('ticket-confirm-title').textContent = `End the planner of ${row.ticket}?`;
     byId('ticket-confirm-text').textContent = `Ends the Claude Code session that plans ${row.ticket} in the planning copy of ${row.workspace}, even in the middle of an answer. What it already wrote, such as the Task file, stays; Start the planner then begins a new session.`;
@@ -661,7 +681,7 @@ function openTicketConfirm(action: 'start' | 'delete' | 'planner-stop', row: Con
   }
   byId('ticket-confirm').hidden = false;
   renderBoard();
-  renderArchived();
+  renderTaskActions();
   renderTicket();
   byId('ticket-cancel').focus();
 }
@@ -670,7 +690,7 @@ function closeTicketConfirm(): void {
   state.ticketConfirm = null;
   byId('ticket-confirm').hidden = true;
   renderBoard();
-  renderArchived();
+  renderTaskActions();
   renderTicket();
 }
 
@@ -684,9 +704,21 @@ async function submitTicketConfirm(): Promise<void> {
     await startTicket(confirm.row);
   } else if (confirm.action === 'planner-stop') {
     await tkPlannerStop(confirm.key);
+  } else if (confirm.action === 'queue-remove') {
+    removeFromQueue(confirm.row);
   } else {
-    await ticketAction('delete', confirm.row);
+    const deleted = await ticketAction('delete', confirm.row);
+    // The archived Task deleted from its drawer: the drawer closes.
+    if (deleted && state.task?.key === confirm.key) {
+      closeDrawer();
+    }
   }
+}
+
+// The confirmed Remove from queue: one POST api/queue/remove with the workspace and the ticket.
+function removeFromQueue(row: TicketKey): void {
+  const key = `${row.workspace}/${row.ticket}`;
+  void setupRequest(`queue:${key}`, 'api/queue/remove', { workspace: row.workspace, ticket: row.ticket }, 'toast', () => ({ level: 'ok', text: `${key} is out of the queue.` }));
 }
 
 // One start per confirmation, never re-sent. A refusal is shown as it comes; an answer that does

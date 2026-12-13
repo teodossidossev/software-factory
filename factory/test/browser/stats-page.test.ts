@@ -1,5 +1,6 @@
 // The Stats page in a real browser (SF-117) over the shared fixture: it opens from the header's
-// Stats button; at 1200 px the boxes "Cost per day" and "Codex gate tokens per day" sit side by side,
+// More menu (the page select below 1100 px); at 1200 px the boxes "Cost per day" and "Codex gate
+// tokens per day" sit side by side,
 // at 390 x 844 they stack and the page has no horizontal scroll; its text has a contrast of at
 // least 4.5:1 in the light and the dark scheme. The fixture's records are dated around 2026-11-01
 // and the server runs on the real clock, so nothing here depends on the data being in the period:
@@ -10,9 +11,15 @@ import { browserTest, contrast, type Fixture } from './support.js';
 
 const box = (fx: Fixture, title: string) => fx.page.locator('#stats div.st-chart').filter({ has: fx.page.locator('h4', { hasText: title }) });
 
+// From 1100 px the top bar's More menu opens it, below the page select.
 async function openStats(fx: Fixture): Promise<void> {
   await fx.open();
-  await fx.page.getByRole('button', { name: 'Stats', exact: true }).click();
+  if ((fx.page.viewportSize()?.width ?? 0) >= 1100) {
+    await fx.page.locator('#open-more').click();
+    await fx.page.getByRole('menuitem', { name: /^Stats/ }).click();
+  } else {
+    await fx.page.locator('#page-select').selectOption('stats');
+  }
   await box(fx, 'Cost per day').waitFor();
   assert.equal(new URL(fx.page.url()).hash, '#stats');
 }
@@ -41,7 +48,7 @@ async function coloursOf(page: Page, selector: string): Promise<Array<{ color: s
   }));
 }
 
-browserTest('stats page: the Stats button opens it; at 1200 px the two day charts sit side by side', async (fx) => {
+browserTest('stats page: More, Stats opens it; at 1200 px the two day charts sit side by side', async (fx) => {
   await fx.page.setViewportSize({ width: 1200, height: 900 });
   await openStats(fx);
   assert.equal(await fx.page.locator('#stats .jhead .title').innerText(), 'Stats');

@@ -99,6 +99,12 @@ interface JobRow extends JobSummary {
   tool_calls?: number;
   stop?: JobStop | null;
   last_review?: { comments: number } | null;
+  // Whether the pushed job's run is merged: src/dashboard-payloads.ts jobMerged.
+  merged?: boolean;
+  // The last review's comments neither sent nor dismissed: src/last-review-choices.ts pendingReviewComments.
+  pending_review_comments?: number;
+  // The status of the automatic landing that owns the run: src/dashboard-payloads.ts landingOf.
+  landing?: string | null;
 }
 
 // The merge request on the Git host: src/jobs.ts JobMr.
@@ -123,7 +129,24 @@ interface ShownAction {
 // remote.
 interface JobsPayload {
   jobs: JobRow[];
+  landings: LandingRow[];
   remote?: boolean;
+}
+
+// A landed Task: src/dashboard-landings.ts LandingRow.
+interface LandingRow {
+  workspace: string;
+  ticket: string;
+  title: string;
+  created_at: string;
+  merged_at: string | null;
+  landing: string | null;
+}
+
+// GET api/landings: src/dashboard-landings.ts LandingSearch.
+interface LandingSearch {
+  landings: LandingRow[];
+  archived: ArchivedRow[];
 }
 
 // The result of a job's action (POST api/jobs/<ws>/<ticket>/<action>): the fields describeOutcome
@@ -531,6 +554,8 @@ interface TicketRow extends TicketEntry {
   queue_force: boolean;
   // src/queue.ts QueueRow.retry: the next try, while ahead, of a start that could not fetch.
   queue_retry: { code: 'fetch_failed'; at: string; retries: number } | null;
+  // ISO 8601: since when the plan's planner session waits for the user's answer; null otherwise.
+  planner_waiting_since: string | null;
 }
 // A ticket in the run queue: its position, 1-based.
 type QueuedRow = TicketRow & { queue_position: number };

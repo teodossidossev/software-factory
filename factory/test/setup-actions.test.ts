@@ -1,6 +1,6 @@
 // Archive, restore and delete of a ticket (SF-027): the files move or go, a live job refuses, a
 // finished job leaves the Jobs list through the lock's retireFinished; the HTTP routes with the
-// action checks; the page's buttons, the delete confirmation and the archived list.
+// action checks; the archived Task's drawer with Restore and Delete… and the delete confirmation.
 import assert from 'node:assert/strict';
 import { mkdir, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -11,7 +11,7 @@ import { saveRegistry } from '../src/registry.js';
 import { Setup } from '../src/setup.js';
 import { act, fakeActions, fakeSetup, fetchRaw, openStream, type Reply, served, ticketRow, workspaceRow } from './support/dashboard-client.js';
 import { withDashboard } from './support/dashboard-state.js';
-import { type FakeElement, loadPage } from './support/fake-dom.js';
+import { loadPage } from './support/fake-dom.js';
 import { newEnv, newRepo, putTask, temp } from './support/harness.js';
 
 const job = (ticket: string, state: Job['state']): Job => ({
@@ -240,7 +240,7 @@ test('dashboard (SF-103): workspace-edit and digest-settings are POST only with 
   }, setup);
 });
 
-test('client: a Queue card has Archive and Delete…; delete asks first; the archived list restores and deletes; an open job that leaves the board closes its page', async () => {
+test('client: an archived Task opens in the drawer from the search with Restore and Delete… (delete asks first); an open job that leaves the board closes its page', async () => {
   const STATIC_DIR = new URL('../../static/', import.meta.url);
   // A failed job: its ticket is in the Queue (a pushed one is only on Done, SF-057).
   const finished = {
@@ -262,41 +262,36 @@ test('client: a Queue card has Archive and Delete…; delete asks first; the arc
     archived: [{ workspace: 'app', ticket: 'T-0', title: 'Zero' }], queue,
   });
   await page.flush();
-  const queueCard = (): FakeElement => page.$('qlist').children.find((child) => (child as FakeElement).dataset?.ticket === 'app/T-1') as FakeElement;
-  const buttons = queueCard().all().filter((element) => element.tagName === 'BUTTON');
-  // SF-084: the check chip (twice: first line, or under the title when narrow), Task, and the ⋯ menu;
-  // SF-071: the queue toggle after Start.
-  assert.deepEqual(buttons.map((button) => button.textContent), ['last job failed', 'not checked', 'not checked', 'Start', 'Add to queue', 'Task', '⋯', 'Archive', 'Delete…']);
-  // Archive: one request, the outcome in the toast.
-  buttons.find((button) => button.textContent === 'Archive')!.click();
-  queueCard().all().find((element) => element.textContent === 'Archive')!.click();
-  await page.flush();
   const posts = (): typeof page.requests => page.requests.filter((request) => request.method === 'POST');
-  assert.deepEqual([posts().length, posts()[0]!.path, posts()[0]!.body], [1, 'api/tickets/app/T-1/archive', '{}']);
-  posts()[0]!.respond(200, { ok: true, result: { workspace: 'app', ticket: 'T-1', path: '.software-factory/archive/T-1.md', jobArchived: true } });
-  await page.flush();
-  assert.equal(page.$('toast-text').textContent, 'Archived app/T-1: .software-factory/archive/T-1.md. Its finished job left the board.');
-  // Delete… asks first; Cancel sends nothing; Confirm deletes.
-  queueCard().all().find((element) => element.textContent === 'Delete…')!.click();
-  assert.equal(page.$('ticket-confirm').hidden, false);
-  assert.equal(page.$('ticket-confirm-title').textContent, 'Delete app/T-1?');
-  assert.match(page.$('ticket-confirm-text').textContent, /Cannot be undone; Archive keeps the file instead\./);
-  assert.deepEqual([page.$('ticket-ok').textContent, page.$('ticket-ok').className], ['Delete the ticket', 'btn btn-danger']);
-  page.$('ticket-cancel').click();
-  assert.equal(posts().length, 1);
-  queueCard().all().find((element) => element.textContent === 'Delete…')!.click();
-  page.$('ticket-ok').click();
-  await page.flush();
-  assert.deepEqual([posts().length, posts()[1]!.path], [2, 'api/tickets/app/T-1/delete']);
-  // The archived list, behind the header's Archived link: Task, Restore and Delete….
-  assert.equal(page.$('archived-count').textContent, '(1)');
-  const archivedButtons = (page.$('archived-list').children[0] as FakeElement).all().filter((element) => element.tagName === 'BUTTON');
-  assert.deepEqual(archivedButtons.map((button) => button.textContent), ['Task', 'Restore', 'Delete…']);
-  archivedButtons[1]!.click();
-  await page.flush();
-  assert.equal(posts()[2]!.path, 'api/tickets/app/T-0/restore');
-  // The open job leaves the board: its page closes, the board shows, and the stream follows no job.
+  // The board: a search for T-0 finds it in the archive (GET api/landings); its row opens the Task.
   page.$('drawer-close').click();
+  page.location.hash = '#board?q=T-0';
+  page.window.dispatch('hashchange');
+  await page.flush();
+  const search = page.requests.find((request) => request.method === 'GET' && request.path.startsWith('api/landings?'));
+  assert.equal(search?.path, 'api/landings?ws=&q=T-0');
+  search!.respond(200, { landings: [], archived: [{ workspace: 'app', ticket: 'T-0', title: 'Zero' }] });
+  await page.flush();
+  page.$('list-landed').all().find((element) => element.tagName === 'BUTTON' && element.dataset.group === 'landed:archive')!.click();
+  const row = page.$('list-landed').all().find((element) => element.dataset.task === 'app/T-0')!;
+  row.click();
+  await page.flush();
+  assert.deepEqual([page.$('drawer').hidden, page.$('task-actions').hidden, page.$('drawer-title').textContent], [false, false, 'T-0 · Zero']);
+  // Delete… asks first; Cancel sends nothing.
+  page.$('task-delete').click();
+  assert.equal(page.$('ticket-confirm').hidden, false);
+  assert.equal(page.$('ticket-confirm-title').textContent, 'Delete app/T-0?');
+  assert.match(page.$('ticket-confirm-text').textContent, /from the archive\. Cannot be undone/);
+  page.$('ticket-cancel').click();
+  assert.equal(posts().length, 0);
+  // Restore: one request.
+  page.$('task-restore').click();
+  await page.flush();
+  assert.deepEqual([posts().length, posts()[0]!.path, posts()[0]!.body], [1, 'api/tickets/app/T-0/restore', '{}']);
+  posts()[0]!.respond(200, { ok: true, result: { workspace: 'app', ticket: 'T-0', path: '.software-factory/T-0.md' } });
+  await page.flush();
+  assert.equal(page.$('drawer').hidden, true);
+  // The open job leaves the board: its page closes, the board shows, and the stream follows no job.
   page.location.hash = '#app/T-1';
   page.window.dispatch('hashchange');
   await page.flush();

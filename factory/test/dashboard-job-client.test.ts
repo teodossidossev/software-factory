@@ -270,8 +270,11 @@ test('job client (SF-073): a handed-over job says "In your checkout on <branch>"
   // Only the bold sentence stays above the panel; the bar's row is empty.
   assert.deepEqual(texts(page.$('composer-sentence')), ['In your checkout on T-1-demo.']);
   assert.deepEqual([acts().length, page.$('msg').disabled, panelOf(page).contains(page.$('msg'))], [0, false, true]);
-  // The card on the board says where the job is.
-  assert.notEqual(page.$('list-you').all().find((node) => node.className === 'reason ready' && node.textContent === 'In your checkout on T-1-demo'), undefined);
+  // The card on the board says where the job is, with one button to its hand-over panel.
+  const card = page.$('list-you').querySelectorAll('.card').find((node) => node.dataset.key === 'app/T-1')!;
+  assert.equal(card.querySelector('.say')!.className, 'say ready');
+  assert.equal(card.querySelector('.say')!.textContent, 'In your checkout. Review it there and push when you are ready.');
+  assert.deepEqual(card.querySelectorAll('button').map((node) => [node.textContent, node.dataset.focus]), [['Open the hand-over', 'handover']]);
 
   // Take it back (in More) goes at once.
   inPanel(page, 'More ▾').click();
@@ -1119,19 +1122,23 @@ test('job client (SF-286): a ready job ChatGPT plans: More ▾ ends with Discuss
   assert.deepEqual(links(page.$('planner')).map(([text, href]) => [text, href]), [['Open the planning chat ↗', 'https://chatgpt.com/c/abc']]);
 });
 
-test('job client (SF-286): a card\'s Review the suggestion of a ready job opens Ask for a change, the focus in the box, once the job\'s detail is shown', async () => {
+test('job client (SF-286, SF-421): a ready job\'s card says the planner\'s suggestion as a notice, the whole note in its title, and holds one button, Review, which opens the job\'s Merge request screen', async () => {
   const ready = planned('ready_for_human_review', { suggestion: SUGGESTION, discuss: DISCUSS });
   const page = await openJob(detail(ready));
   assert.equal(crowOf(page).hidden, true);
   (page.$('jhead').children[0] as FakeElement).click();
   await page.flush();
-  const review = page.$('board').all().find((node) => node.dataset.open === 'app/T-1' && node.dataset.focus === 'composer')!;
-  assert.equal(review.textContent, 'Review the suggestion');
-  review.click();
+  const card = page.$('list-you').querySelectorAll('.card').find((node) => node.dataset.key === 'app/T-1')!;
+  const note = card.querySelector('.planner-clip')!;
+  assert.deepEqual([note.textContent, note.getAttribute('title')], [`The planner suggests changes: ${SUGGESTION.note}`, SUGGESTION.note]);
+  const buttons = card.querySelectorAll('button');
+  assert.deepEqual(buttons.map((node) => [node.textContent, node.dataset.open, node.dataset.screen]), [['Review', 'app/T-1', 'mr']]);
+  assert.equal(card.all().some((node) => node.textContent === 'Review the suggestion'), false);
+  buttons[0]!.click();
   await page.flush();
   page.streams.at(-1)!.emit('job', detail(ready));
   await page.flush();
-  assert.deepEqual([crowOf(page).hidden, page.$('ask-button').getAttribute('aria-expanded'), page.document.activeElement], [false, 'true', page.$('msg')]);
+  assert.deepEqual([page.$('job').hidden, shownScreens(page)], [false, ['scrMr']]);
 });
 
 // Discuss the result for a ticket Claude Code plans (SF-308-3): the job page reads the ticket's

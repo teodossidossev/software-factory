@@ -2,7 +2,9 @@
 // and its Notification event for a permission prompt), which tells the user through the factory's
 // notifications that the planner waits for them. A Stop stays silent while the planner's own
 // sub-agents or crons run, and when the user's last message is younger than QUICK_SECONDS (a quick
-// answer in a live exchange); a permission prompt is always notified. The notification names the
+// answer in a live exchange); a permission prompt is always notified. A Stop or permission prompt
+// that is not silent first marks the session waiting (markWaiting, so the board shows it), before
+// the workspace's notify setting and the channels decide what is sent. The notification names the
 // workspace, and in its title the ticket of a session sf planner start started (SF_PLANNER_TICKET,
 // when it is a ticket key), with the session's page as its link, as the workspace's notify setting
 // has it. A hook never fails the session: every failure is one line on stderr, never a rejection.
@@ -102,7 +104,11 @@ const say = (message: string): void => console.error(`sf planner waiting: ${mess
 
 export async function plannerWaiting(
   name: string, permission: boolean,
-  deps: { env: NodeJS.ProcessEnv; configDir: string; stdin: AsyncIterable<Buffer>; now?: () => Date; send?: typeof sendNotification },
+  deps: {
+    env: NodeJS.ProcessEnv; configDir: string; stdin: AsyncIterable<Buffer>; now?: () => Date; send?: typeof sendNotification;
+    // Marks the session waiting; never rejects.
+    markWaiting?: () => Promise<void>;
+  },
 ): Promise<void> {
   try {
     const event = await readEvent(deps.stdin);
@@ -113,6 +119,7 @@ export async function plannerWaiting(
         return;
       }
     }
+    await deps.markWaiting?.();
     const mode = await workspaceNotifyMode(name, deps.configDir);
     const ticket = deps.env.SF_PLANNER_TICKET;
     const notification = withNotifyMode(

@@ -64,14 +64,48 @@ const ui: UiState = {
   cx: { view: 'all', sel: null, cursor: null, rows: [], q: '', flat: false, collapsed: new Set(), mode: 'side', collapse: true, unfolded: new Set(), check: null, tree: true, line: null },
 };
 
-// The URL hash of the view: none for FIRST_VIEW, #home or #board for the other main view,
-// #<ws>/<ticket> (the Stream), #<ws>/<ticket>/changes, /mr, /ticket; a new one is a new history
-// entry, so Back and Forward move between them.
-function setHash(): void {
-  const h = ui.screen === FIRST_VIEW ? '' : ['home', 'board', 'stats', 'goals', 'workflow', 'merge-requests', 'skills', 'worklog'].includes(ui.screen) ? ui.screen : ui.screen === 'digest' ? (dg.id === null ? 'digest' : `digest/${dg.id}`) : ui.screen === 'ticket' ? `${ui.ticket}/ticket` : ui.screen === 'stream' ? ui.job : `${ui.job}/${ui.screen}`;
-  if (decodeURIComponent(location.hash.slice(1)) !== h) {
-    history.pushState(null, '', `#${h}`);
+// The board's query in its hash: the workspace filter (ws) and the search (q), each left out when
+// empty; '' when both are.
+function boardQuery(): string {
+  const params = new URLSearchParams();
+  if (state.filter !== '') {
+    params.set('ws', state.filter);
   }
+  if (state.search !== '') {
+    params.set('q', state.search);
+  }
+  const text = params.toString();
+  return text === '' ? '' : `?${text}`;
+}
+
+// The URL hash of the view: none for the board without a filter or a search, #board?ws=<name>&q=
+// <text> with them (the board only), #home, #<ws>/<ticket> (the Stream), #<ws>/<ticket>/changes,
+// /mr, /ticket and the pages' own; a new one is a new history entry, so Back and Forward move
+// between them; replace (the search's typing) changes the current entry instead.
+function setHash(replace = false): void {
+  let h: string;
+  if (ui.screen === 'board') {
+    const query = boardQuery();
+    h = query === '' ? '' : `board${query}`;
+  } else {
+    const page = ['home', 'stats', 'goals', 'workflow', 'merge-requests', 'skills', 'worklog'].includes(ui.screen) ? ui.screen : ui.screen === 'digest' ? (dg.id === null ? 'digest' : `digest/${dg.id}`) : ui.screen === 'ticket' ? `${ui.ticket}/ticket` : ui.screen === 'stream' ? ui.job : `${ui.job}/${ui.screen}`;
+    h = (page ?? '').split('/').map(encodeURIComponent).join('/');
+  }
+  if (location.hash.slice(1) !== h) {
+    if (replace) {
+      history.replaceState(null, '', `#${h}`);
+    } else {
+      history.pushState(null, '', `#${h}`);
+    }
+  }
+}
+
+// The board's filter and search from a #board?… hash's query: each read as URLSearchParams gives
+// it, an unknown workspace dropped by the next filter render, missing ones empty.
+function readBoardQuery(query: string): void {
+  const params = new URLSearchParams(query);
+  state.filter = params.get('ws') ?? '';
+  state.search = params.get('q') ?? '';
 }
 
 // The job page's screen (the prototype's renderJobScreen): the header, and the Stream, the Changes
@@ -91,10 +125,11 @@ function renderJobScreen(): void {
   }
 }
 
-// Opens a job's page on a screen; focus 'stop' or 'composer' is where its card's action points;
-// confirm ('approve', 'mr-create', 'mr-merge', 'archive') opens that confirmation once its detail is shown.
-// The Merge request screen waits for the MR text (written at Clean).
-function go(key: string, screen = 'stream', focus: 'composer' | 'stop' | undefined = undefined, confirm: string | undefined = undefined): void {
+// Opens a job's page on a screen; focus ('composer', 'stop', 'handover' or 'planner') is where its
+// card's action points; confirm ('approve', 'mr-create', 'mr-merge', 'archive') opens that
+// confirmation once its detail is shown. The Merge request screen waits for the MR text (written at
+// Clean).
+function go(key: string, screen = 'stream', focus: WantedFocus | undefined = undefined, confirm: string | undefined = undefined): void {
   if (jobByKey(key) === null) {
     return;
   }
@@ -144,13 +179,29 @@ function go(key: string, screen = 'stream', focus: 'composer' | 'stop' | undefin
 }
 
 // Where a card's button points once the job's detail is shown: the message box, or the primary
-// action when the box takes nothing now ('composer'), or the stop block ('stop').
+// action when the box takes nothing now ('composer'); the stop block ('stop'); the hand-over panel
+// (#handover-panel, 'handover') or the planner block (#planner, 'planner'), scrolled to and focused
+// once the composer draws them (else the message box, as 'composer').
 function applyWantedFocus(): void {
   const focus = state.wantFocus;
   if (focus === null || state.detail === null || keyOf(state.detail.job) !== ui.job) {
     return;
   }
   state.wantFocus = null;
+  if (focus === 'handover' || focus === 'planner') {
+    const panel = $(focus === 'handover' ? 'handover-panel' : 'planner');
+    if (panel !== null && !panel.hidden) {
+      if (!panel.hasAttribute('tabindex')) {
+        panel.setAttribute('tabindex', '-1');
+      }
+      panel.scrollIntoView({ block: 'center' });
+      (panel.querySelector<HTMLElement>('button:not([disabled]), a[href]') ?? panel).focus();
+      return;
+    }
+    state.wantFocus = 'composer';
+    applyWantedFocus();
+    return;
+  }
   if (focus === 'composer') {
     const box = byIdAs('msg', 'textarea');
     if (!box.disabled && !box.hidden) {
@@ -173,10 +224,31 @@ function applyWantedFocus(): void {
 // hash of a job or ticket the board does not have, or an unknown one, shows FIRST_VIEW; a job or
 // ticket is tried again when the jobs and tickets first arrive.
 function route(): void {
-  const hash = decodeURIComponent(location.hash.slice(1));
+  const raw = location.hash.slice(1);
+  // The board with its filter and search (#board?ws=…&q=…), read before the hash is decoded.
+  const boardHash = /^board(?:\?(.*))?$/.exec(raw);
+  if (boardHash !== null || raw === '') {
+    byId('merge-requests').hidden = true;
+    ui.pending = false;
+    const filter = state.filter;
+    const search = state.search;
+    readBoardQuery(boardHash?.[1] ?? '');
+    if (ui.screen !== 'board') {
+      showMain('board');
+    } else if (filter !== state.filter || search !== state.search) {
+      renderBoard();
+    }
+    return;
+  }
+  let hash: string;
+  try {
+    hash = decodeURIComponent(raw);
+  } catch { // a malformed escape: the hash names nothing, the first view shows
+    hash = '';
+  }
   // The Merge requests page hides on any other hash (the other pages' openers do not know it).
   byId('merge-requests').hidden = hash !== 'merge-requests';
-  if (hash === 'home' || hash === 'board') {
+  if (hash === 'home') {
     ui.pending = false;
     if (ui.screen !== hash) {
       showMain(hash);
@@ -276,15 +348,14 @@ function onClick(event: MouseEvent): void {
   }
   const clicked = targetOf(event.target);
   const target = clicked !== null
-    ? clicked.closest<HTMLElement>('[data-colfold],[data-cxtree],[data-tk],[data-tkimg],[data-tktab],[data-dep],[data-menu],[data-qact],[data-qtoggle],[data-qforce],#limUp,#limDown,[data-run],[data-open],[data-ticket],[data-back],[data-goto],[data-cfile],[data-changes],[data-fstep],[data-trow],[data-fold],[data-mode],[data-flat],[data-toggle],[data-act],[data-homenu],[data-dismiss],[data-settle],[data-lr],[data-lrpick],[data-copy-branch],[data-mr],[data-mrtab],[data-mrdiff],#stream li.e,#done-all,#toast-close,#open-workspaces,#open-new-ticket,#open-archived,#open-digest,#open-stats,#open-goals')
+    ? clicked.closest<HTMLElement>('[data-group],[data-cxtree],[data-tk],[data-tkimg],[data-tktab],[data-dep],[data-qact],[data-qtoggle],#limUp,#limDown,[data-run],[data-open],[data-ticket],[data-task],[data-expand],[data-back],[data-goto],[data-cfile],[data-changes],[data-fstep],[data-trow],[data-fold],[data-mode],[data-flat],[data-toggle],[data-act],[data-homenu],[data-dismiss],[data-settle],[data-lr],[data-lrpick],[data-copy-branch],[data-mr],[data-mrtab],[data-mrdiff],#stream li.e,#toast-close,#open-new-ticket,#open-digest,#open-stats,#open-goals')
     : null;
-  // An open ⋯ menu closes on any click but its own toggle (its items act, then it is closed).
-  if (state.openMenu !== null && (target === null || target.dataset.menu === undefined)) {
-    setCardMenu(null);
-  }
-  // The factory pill's popover closes on a click outside it.
+  // The health details close on a click outside them, the More menu on a click outside it.
   if (clicked !== null && clicked.closest('#health-wrap') === null) {
     closeHealth(false);
+  }
+  if (clicked !== null && clicked.closest('#more-wrap') === null) {
+    closeMoreNav(false);
   }
   // The composer's More menu closes on a choice and on a click outside it.
   if (state.moreMenu && clicked !== null && clicked.closest('[data-homenu]') === null
@@ -337,12 +408,8 @@ function onClick(event: MouseEvent): void {
     showCard(target.dataset.dep);
     return;
   }
-  if (target.dataset.menu !== undefined) {
-    setCardMenu(state.openMenu === target.dataset.menu ? null : target.dataset.menu);
-    return;
-  }
-  if (target.dataset.colfold !== undefined) {
-    toggleFold(target.dataset.colfold);
+  if (target.dataset.group !== undefined) {
+    toggleGroup(target.dataset.group);
     return;
   }
   if (target.dataset.cxtree !== undefined) {
@@ -350,28 +417,23 @@ function onClick(event: MouseEvent): void {
     renderChanges();
     return;
   }
-  if (target.id === 'done-all') {
-    state.doneAll = !state.doneAll;
-    renderBoard();
-  } else if (target.id === 'toast-close') {
+  if (target.id === 'toast-close') {
     toast(null);
-  } else if (target.id === 'open-workspaces') {
-    openWorkspaces();
   } else if (target.id === 'open-new-ticket') {
     openNewTicket();
-  } else if (target.id === 'open-archived') {
-    openArchived();
   } else if (target.id === 'open-digest' || target.id === 'open-stats' || target.id === 'open-goals') {
-    // The tabs open their page without a hashchange: the Merge requests page hides here.
+    // The More menu's pages open without a hashchange: the Merge requests page hides here.
     byId('merge-requests').hidden = true;
     (target.id === 'open-digest' ? () => openDigest(null) : target.id === 'open-stats' ? openStats : openGoals)();
   } else if (target.dataset.qact !== undefined) {
-    // The Queue card's buttons carry data-key (board.js queueCard); no ticket has the key ''.
+    // A Waiting row's buttons carry data-key (board.js waitingRow); no ticket has the key ''.
     queueAction(target.dataset.qact, target.dataset.key ?? '');
   } else if (target.dataset.qtoggle !== undefined) {
     queueToggle(target.dataset.qtoggle);
-  } else if (target.dataset.qforce !== undefined) {
-    queueForce(target.dataset.qforce);
+  } else if (target.dataset.task !== undefined) {
+    openArchivedTask(target.dataset.task);
+  } else if (target.dataset.expand !== undefined) {
+    toggleExpanded(target.dataset.expand);
   } else if (target.id === 'limUp' || target.id === 'limDown') {
     setLimit(target.id === 'limUp' ? 1 : -1);
   } else if (target.dataset.run !== undefined) {
@@ -449,8 +511,9 @@ function onClick(event: MouseEvent): void {
 }
 
 // A card's data-focus (board.js): where its button points on the job page; a value other than
-// 'composer' is the stop block's, as applyWantedFocus reads it.
-const focusOf = (value: string | undefined): 'composer' | 'stop' | undefined => (value === undefined ? undefined : value === 'composer' ? 'composer' : 'stop');
+// 'composer', 'handover' and 'planner' is the stop block's, as applyWantedFocus reads it.
+const focusOf = (value: string | undefined): WantedFocus | undefined => (value === undefined ? undefined
+  : value === 'composer' || value === 'handover' || value === 'planner' ? value : 'stop');
 
 // The Merge request screen's fields and the draft's field each one types into.
 const MR_INPUTS: ReadonlyMap<string, MrField> = new Map([['mrTitle', 'title'], ['mrBranch', 'branch'], ['mrBase', 'base'], ['mrBody', 'body']]);
@@ -460,6 +523,11 @@ const MR_INPUTS: ReadonlyMap<string, MrField> = new Map([['mrTitle', 'title'], [
 function onInput(event: Event): void {
   const node = targetOf(event.target);
   const target = isField(node) ? node : null;
+  // The board's search: the cards and the landings follow each change.
+  if (target?.id === 'board-search') {
+    setSearch(target.value);
+    return;
+  }
   if (target?.id === 'tkText' && ui.screen === 'ticket') {
     // The planned ticket page's editor: Unsaved changes and Save follow it (the page has its ticket).
     if (ui.ticket !== null) {
@@ -534,9 +602,12 @@ function onKey(event: KeyboardEvent): void {
     return;
   }
   const target = targetOf(event.target);
-  // Escape closes the factory pill's open popover first.
-  if (event.key === 'Escape' && closeHealth(true)) {
+  // Escape closes the open health details or More menu first; Arrow Down and Up move in the menu.
+  if (event.key === 'Escape' && (closeHealth(true) || closeMoreNav(true))) {
     event.preventDefault();
+    return;
+  }
+  if (moreNavKey(event)) {
     return;
   }
   // The composer's More menu: Escape closes it only (the page stays), the focus back
@@ -569,8 +640,11 @@ function onKey(event: KeyboardEvent): void {
     tkAction('save');
     return;
   }
-  if (target !== null && target.closest('textarea, input, select') !== null) {
-    if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && target.id === 'msg') {
+  if (target !== null && target.closest('textarea, input, select, [contenteditable="true"]') !== null) {
+    if (target.id === 'board-search' && event.key === 'Escape' && state.search !== '') {
+      event.preventDefault();
+      setSearch('');
+    } else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && target.id === 'msg') {
       event.preventDefault();
       act('say');
     } else if (event.key === 'Escape' && ui.screen !== 'board' && ui.screen !== 'home') {
@@ -597,35 +671,34 @@ function onKey(event: KeyboardEvent): void {
   if (state.drawer !== null || state.ticketConfirm !== null) {
     return;
   }
-  // Alt+Up / Alt+Down move the focused queued card one place.
+  // Alt+Up / Alt+Down move the focused queued row one place among the queued rows shown.
   if (ui.screen === 'board' && event.altKey && !event.ctrlKey && !event.metaKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
-    const item = closestOf(document.activeElement, '#qlist .card[data-q]');
+    const item = closestOf(document.activeElement, '#list-waiting .card[data-q]');
     const row = item ? ticketByKey(item.dataset.ticket ?? null) : null;
     if (row !== null && isQueued(row)) {
       event.preventDefault();
-      moveQueued(keyOf(row), row.queue_position + (event.key === 'ArrowUp' ? -1 : 1));
+      moveQueuedBy(keyOf(row), event.key === 'ArrowUp' ? -1 : 1);
     }
     return;
   }
   if (event.altKey || event.ctrlKey || event.metaKey) {
     return;
   }
-  if ((ui.screen === 'board' || ui.screen === 'home') && event.key === 'Escape' && (state.openMenu !== null || ui.related !== null)) {
-    // Escape closes a card's ⋯ menu (the focus back on its toggle), else clears the highlight.
+  // / puts the focus in the board's search, outside the fields (handled above).
+  if (ui.screen === 'board' && event.key === '/') {
     event.preventDefault();
-    const menu = state.openMenu;
-    if (menu !== null) {
-      setCardMenu(null);
-      cardOf(menu)?.querySelector<HTMLElement>('[data-menu]')?.focus();
-    } else {
-      relate(null);
-    }
+    byId('board-search').focus();
+    return;
+  }
+  if ((ui.screen === 'board' || ui.screen === 'home') && event.key === 'Escape' && ui.related !== null) {
+    // Escape clears the highlight.
+    event.preventDefault();
+    relate(null);
     return;
   }
   if (ui.screen === 'board' || ui.screen === 'home') {
-    // The home's cards; on the board a folded column's cards are passed over. Escape on a main
-    // view goes nowhere.
-    const cards = [...document.querySelectorAll<HTMLElement>(ui.screen === 'home' ? '#home .card' : '#cols .col:not(.folded) .card')];
+    // The home's cards, or the board's. Escape on a main view goes nowhere.
+    const cards = [...document.querySelectorAll<HTMLElement>(ui.screen === 'home' ? '#home .card' : '#cols .card:not(.static)')];
     const at = cards.findIndex((card) => card === document.activeElement);
     if (event.key === 'j' || event.key === 'k') {
       event.preventDefault();
@@ -637,6 +710,10 @@ function onKey(event: KeyboardEvent): void {
       }
       if (card.dataset.open !== undefined) {
         go(card.dataset.open, 'stream');
+      } else if (card.dataset.expand !== undefined) {
+        toggleExpanded(card.dataset.expand);
+      } else if (card.dataset.task !== undefined) {
+        openArchivedTask(card.dataset.task);
       } else if (card.dataset.ticket !== undefined) {
         openTicket(card.dataset.ticket);
       }
@@ -717,20 +794,22 @@ function onKey(event: KeyboardEvent): void {
   }
 }
 
-// The buttons of a Queue card.
+// The buttons of an expanded Waiting row: Start now… asks first, naming the Task, the workspace
+// and the base, the Task check's note, what it waits for and how many queued tickets it passes;
+// Remove from queue… and Delete… ask first too; Archive goes at once.
 function queueAction(action: string, key: string): void {
   const row = ticketByKey(key);
   if (row === null) {
     return;
   }
-  if (action === 'start' || action === 'delete') {
-    openTicketConfirm(action, row);
-  } else if (action === 'check') {
-    void checkTicket(row);
+  if (action === 'start') {
+    openTicketConfirm('start', row, startNowText(row));
+  } else if (action === 'remove' && isQueued(row)) {
+    openTicketConfirm('queue-remove', row);
   } else if (action === 'archive') {
     void ticketAction('archive', row);
-  } else if ((action === 'up' || action === 'down') && isQueued(row)) {
-    moveQueued(key, row.queue_position + (action === 'up' ? -1 : 1));
+  } else if (action === 'delete') {
+    openTicketConfirm('delete', row);
   }
 }
 

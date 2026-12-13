@@ -96,6 +96,7 @@ browserTest('digest page: no digest yet; Generate now posts once, polls every 10
 browserTest('digest page: Repositories: one ticket across the app, then a card per followed workspace', async (fx) => {
   fx.digests.records.push(record('20261106T070000Z-scheduled'));
   await fx.open();
+  await fx.page.locator('#open-more').click();
   await fx.page.locator('#open-digest').click();
   await repositories(fx);
   await card(fx, 'api').waitFor();

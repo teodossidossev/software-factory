@@ -435,7 +435,7 @@ test('stats client: opening #stats from a job page leaves the job (its stream cl
   assert.equal(page.$('job').hidden, false);
   const jobStream = page.streams.at(-1)!;
   assert.match(jobStream.url, /job=app%2FT-1/);
-  page.$('open-workspaces').click();
+  page.$('open-settings').click();
   await page.flush();
   assert.equal(page.$('drawer').hidden, false);
   page.location.hash = '#stats';

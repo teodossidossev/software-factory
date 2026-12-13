@@ -1,9 +1,9 @@
 // home.js, a dashboard script (DASHBOARD_SCRIPTS in src/dashboard.ts) right after routing.js,
 // built from web/home.ts into dist/web/: the two main views under the top bar, the home
 // (#home) and the board (#cols), and the home itself. The home shows what needs the user, the
-// jobs of Your turn of the workspaces the filter shows, the oldest wait first, each card with the
-// board's own buttons (board.js yourTurn) and the job page's sentence (board.js sentence); the
-// Coordinator card (coordinator.js) moves under it while the home is shown. It decides no rule of
+// waiting jobs (header.js waitingJobs) of the workspaces the filter shows, the oldest wait first,
+// each card with the board's own buttons (board.js yourTurn) and the job page's sentence (board.js
+// sentence), and beside them the Coordinator feed (coordinator.js, #coord). It decides no rule of
 // a stop and reads nothing from the server: renderBoard draws it, so it follows the stream, the
 // 15 s refresh and the one-minute tick as the board does. Every value goes in through
 // textContent. A classic script, loaded in order with defer, sharing the page's globals with the
@@ -12,8 +12,7 @@
 'use strict';
 
 // Shows a main view (the home or the board) under the shared top bar: leaves a job page and closes
-// the drawer, hides the job and ticket pages and the other pages, places the Coordinator card,
-// draws, and puts the focus on the card that opened the page left, when the view shows it.
+// the drawer, hides the job and ticket pages and the other pages, draws, and puts the focus on the card that opened the page left, when the view shows it.
 function showMain(view: MainView): void {
   if (ui.job !== null) {
     leaveJob();
@@ -30,7 +29,6 @@ function showMain(view: MainView): void {
   byId('board').hidden = false;
   byId('home').hidden = view !== 'home';
   byId('cols').hidden = view !== 'board';
-  placeCoordinator();
   renderBoard();
   setHash();
   if (ui.opener !== null) {
@@ -47,20 +45,6 @@ function back(): void {
 // The Home tab, the page select's Home and #home.
 function openHome(): void {
   showMain('home');
-}
-
-// The one Coordinator card on the main view shown: right after Needs you on the home, right before
-// the columns on the board (its place in dashboard.html). Only placeCoordinator moves it, so a card
-// already inside the view's parent is in place and stays.
-function placeCoordinator(): void {
-  const card = byId('coord');
-  if (ui.screen === 'home') {
-    if (card.parentElement !== byId('home')) {
-      byId('home-needs').after(card);
-    }
-  } else if (card.parentElement !== byId('board')) {
-    byId('cols').before(card);
-  }
 }
 
 // The class of a card's sentence: an error stop, another stop (a question), a branch ready, or
@@ -112,7 +96,7 @@ function renderHome(): void {
   const jobs = waitingJobs().filter((job) => visible(job.workspace))
     .sort((a, b) => a.updated_at.localeCompare(b.updated_at) || keyOf(a).localeCompare(keyOf(b)));
   byId('home-needs-count').textContent = String(jobs.length);
-  byId('home-needs-list').replaceChildren(...(jobs.length > 0 ? jobs.map(homeNeedCard) : [el('li', 'empty', EMPTY_TEXT.you)]));
+  byId('home-needs-list').replaceChildren(...(jobs.length > 0 ? jobs.map(homeNeedCard) : [el('li', 'empty', 'Nothing waits for you.')]));
   if (focused !== null) {
     document.querySelector<HTMLElement>(`#home .card[data-key="${focused}"]`)?.focus();
   }

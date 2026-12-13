@@ -4,12 +4,15 @@
 // with its iterations and history). Read-only: every function reads the job store, the start
 // screen's data, the Task checks and the run queue it is given, and changes nothing.
 import { open, readFile } from 'node:fs/promises';
+import { dirname } from 'node:path';
 import { conversationUrl, MAX_CONVERSATION_URL, resultConversation, ticketConversation } from './conversation.js';
-import type { DashboardActions, DashboardChecks, DashboardQueue, DashboardSetup } from './dashboard.js';
+import type { DashboardActions, DashboardChecks, DashboardPlanner, DashboardQueue, DashboardSetup } from './dashboard.js';
+import { type Landings, landingsOf } from './dashboard-landings.js';
 import { CONFIRM_ACTIONS } from './dashboard-routes.js';
 import { currentExplanation, ledgerStopEntries } from './explain.js';
 import { claudeReviews, type Job, type JobStore } from './jobs.js';
-import { lastReviewCount, shownLastReview } from './last-review-choices.js';
+import { mergedOnTarget } from './digest-jobs.js';
+import { lastReviewCount, pendingReviewComments, shownLastReview } from './last-review-choices.js';
 import { jobLead } from './lead-time.js';
 import { shownSuggestion, waits } from './planner.js';
 import { historyOf, phaseOf, type Progress, progressOf, readSteps } from './progress.js';
@@ -23,6 +26,7 @@ import { turnLimitLine } from './turn-limit.js';
 import { mayTouch, parseFrontMatter, taskScope, taskSha256 } from './task-file.js';
 import { type JobFacts, jobActions, NO_FACTS, settleEntries, stopFields } from './stops.js';
 import { jobEngine, runEngine } from './execution/workflow-dispatch.js';
+import { type LandingRecord, type LandingStatus, listLandings, OWNING_STATUSES } from './execution/auto-land.js';
 import { visionPages } from './vision.js';
 import { shortInput } from './watch.js';
 
@@ -363,14 +367,35 @@ async function stopOf(jobs: JobStore, job: Job): Promise<{ items: unknown[]; sav
   return { items: [], saves_lines: null };
 }
 
+// Whether the job's run is merged: a pushed job whose merge request the Git host answered merged,
+// or whose log records its pushed commit found on its target (merged_on_target, src/digest-jobs.ts).
+export async function jobMerged(jobs: Pick<JobStore, 'eventsPath'>, job: Job): Promise<boolean> {
+  return job.state === 'pushed' && (job.mr?.state === 'merged' || (await mergedOnTarget(jobs.eventsPath(job.workspace, job.ticket))));
+}
+
+// Whether the planner can discuss the job's result (plannerOf's discuss, POST .../planner/discuss):
+// while the job waits for the User, and while a pushed job waits for its merge.
+export async function discussable(jobs: Pick<JobStore, 'eventsPath'>, job: Job): Promise<boolean> {
+  return waits(job.state) || (job.state === 'pushed' && !(await jobMerged(jobs, job)));
+}
+
+// The status of the automatic landing that owns the job's run at its revision (src/execution/auto-land.ts):
+// the owning record whose key is the job's workspace, ticket, created_at, iteration and prepared
+// commit; null without one. records: listLandings's, read once per payload.
+export function landingOf(records: ReadonlyArray<{ record: LandingRecord }>, job: Job): LandingStatus | null {
+  const found = records.find(({ record: { key, status } }) => OWNING_STATUSES.includes(status) && key.workspace === job.workspace && key.ticket === job.ticket
+    && key.created_at === job.created_at && key.iteration === job.iteration && key.sha === job.prepared_commit);
+  return found === undefined ? null : found.record.status;
+}
+
 // A job's planner block: who plans the ticket (owner), the ticket's planning chat link; while the
-// job waits for the User, the message that opens the conversation about its result (a ChatGPT
+// planner can discuss the job's result (discussable), the message that opens the conversation about its result (a ChatGPT
 // link when ChatGPT plans the ticket and it fits, else the message to copy); and the planner's
 // suggestion while it is shown (src/planner.ts).
 export async function plannerOf(jobs: JobStore, setup: DashboardSetup, job: Job) {
   const { owner, planning_chat } = await setup.planningOf(job.workspace, job.ticket);
   let discuss: { message: string; url: string | null } | null = null;
-  if (waits(job.state)) {
+  if (await discussable(jobs, job)) {
     const message = resultConversation(job.workspace, job.ticket, owner);
     const url = owner === 'chatgpt' ? conversationUrl(message) : null;
     discuss = { message, url: url !== null && url.length <= MAX_CONVERSATION_URL ? url : null };
@@ -380,11 +405,15 @@ export async function plannerOf(jobs: JobStore, setup: DashboardSetup, job: Job)
 
 // now: nowOf; tool_calls: the Implementer's tool calls in the job (ToolCallCounter); stop: stopOf;
 // planner: plannerOf; last_review: the count of the last review's comments shown while the job waits
-// at its iteration (src/last-review-choices.ts), null otherwise.
-export async function jobsPayload(jobs: JobStore, setup: DashboardSetup, actions: DashboardActions, toolCalls: ToolCallCounter) {
+// at its iteration (src/last-review-choices.ts), null otherwise; merged: jobMerged;
+// pending_review_comments: pendingReviewComments; landing: landingOf, the landing records read
+// once for the whole list. landings: the Tasks landed within
+// LANDINGS_RECENT_MS (src/dashboard-landings.ts), by the job store's Landings unless one is given.
+export async function jobsPayload(jobs: JobStore, setup: DashboardSetup, actions: DashboardActions, toolCalls: ToolCallCounter, landings: Landings = landingsOf(jobs)) {
   const list = [];
   const hosts = new Map<string, MrHost>();
   const handsOverBy = new Map<string, boolean>();
+  const { records: landingRecords } = await listLandings(dirname(jobs.root));
   for (const job of await jobs.list()) {
     if (!hosts.has(job.workspace)) {
       hosts.set(job.workspace, await mrHostOf(actions, job.workspace));
@@ -399,9 +428,10 @@ export async function jobsPayload(jobs: JobStore, setup: DashboardSetup, actions
       now: await nowOf(jobs, job, facts), tool_calls: await toolCalls.count(jobs.eventsPath(job.workspace, job.ticket)), stop: await stopOf(jobs, job),
       planner: await plannerOf(jobs, setup, job),
       last_review: lastReviewCount(await shownLastReview(jobs, job)),
+      merged: await jobMerged(jobs, job), pending_review_comments: await pendingReviewComments(jobs, job), landing: landingOf(landingRecords, job),
     });
   }
-  return { jobs: list };
+  return { jobs: list, landings: await landings.recent(setup) };
 }
 
 // The workspaces, the hand-over default and the morning digest's settings. A workspace with a
@@ -422,6 +452,15 @@ async function checkOf(checks: DashboardChecks, workspace: string, ticket: strin
   }
 }
 
+// The waiting mark of the ticket's planner session as it runs now (DashboardPlanner.session, which
+// removes the record of one that ended): its waiting_since for a session on the plan, null for one
+// on a job's result (result_of), for none, without the planner, and when the record cannot be read.
+async function plannerWaitingSince(planner: DashboardPlanner | undefined, row: TicketRow): Promise<string | null> {
+  // An unreadable record must not cost the board its tickets: no mark.
+  const session = await planner?.session(row.workspace, row.ticket).catch(() => undefined);
+  return session === undefined || session.result_of !== undefined ? null : session.waiting_since ?? null;
+}
+
 // The tickets without a live job, each with the ChatGPT conversation that plans it (the message
 // and the prefilled URL), the tickets it lands after with their states, with the Task
 // checks its last check, and its place in the run queue (queue_position, 1-based or
@@ -431,8 +470,9 @@ async function checkOf(checks: DashboardChecks, workspace: string, ticket: strin
 // tickets with a live job, for the job page's Waits for and the board's Needed by; chains: each
 // chain of parts with an active Task file (src/chains.ts), for the board's line; queue: the run
 // queue's limit, running count, hold and next ticket, with next_text when the resource gate has
-// words for it (null without a queue).
-export async function ticketsPayload(setup: DashboardSetup, checks: DashboardChecks | undefined, queue: DashboardQueue | undefined) {
+// words for it (null without a queue). planner_waiting_since: since when the ticket's planner
+// session waits for the user's answer (plannerWaitingSince), else null.
+export async function ticketsPayload(setup: DashboardSetup, checks: DashboardChecks | undefined, queue: DashboardQueue | undefined, planner?: DashboardPlanner) {
   const view = queue === undefined ? undefined : await queue.view();
   const same = (row: TicketRow) => (other: { workspace: string; ticket: string }): boolean => other.workspace === row.workspace && other.ticket === row.ticket;
   // One lookup of the workspaces for this build's lists: each checkout verified once, then dropped.
@@ -448,6 +488,7 @@ export async function ticketsPayload(setup: DashboardSetup, checks: DashboardChe
       queue_reason: entry?.plan_reason ?? null,
       queue_force: entry?.force ?? false,
       queue_retry: entry?.retry ?? null,
+      planner_waiting_since: await plannerWaitingSince(planner, row),
     });
   }
   return {

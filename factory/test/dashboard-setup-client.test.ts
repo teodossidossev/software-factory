@@ -1,8 +1,9 @@
 // Behaviour of the setup in static/setup.js (SF-025, SF-046), run under node:vm against the fake
-// page of test/support/fake-dom.ts: Workspaces and New ticket in the drawer from the header, the
-// workspace form and list, the new-ticket form, on the planned ticket page (SF-081) the
-// conversation link (a click, never automatic) and the first message's Copy, an archived Task in
-// the drawer, and the Start of a ticket whose Task file is written, on its Queue card (SF-040);
+// page of test/support/fake-dom.ts: Settings (the Workspaces drawer) and New ticket in the drawer
+// from the header, the workspace form and list, the new-ticket form, on the planned ticket page
+// (SF-081) the conversation link (a click, never automatic) and the first message's Copy, an
+// archived Task in the drawer from the board search with its Restore and Delete… (SF-421), and
+// Start now… of a queued ticket on its expanded Waiting row (SF-040, SF-421);
 // New ticket's images (SF-064): paste and drop, the thumbnails and ×, the uploads after Create and
 // a failed one; the planner session of a ticket Claude Code plans (planner.js): Create & plan's
 // start, Start the planner, its lines and link, its read every 10 s, End; New ticket's Fill from
@@ -33,6 +34,7 @@ function ticket(key: string, extra: Record<string, unknown> = {}) {
   const message = `Use the Software Factory connector for ${name}.`;
   return {
     workspace: workspaceName, ticket: name, title: `Ticket ${name}`, base: 'main', draft: true, owner: 'chatgpt', job: null,
+    lands_after: [], attachments: [], planning_chat: null, queue_position: null, queue_error: null, queue_reason: null, queue_force: false, queue_retry: null, planner_waiting_since: null,
     conversation: { message, url: `${PREFIX}${encodeURIComponent(message)}` }, ...extra,
   };
 }
@@ -66,17 +68,31 @@ const items = (page: Page, id: string): FakeElement[] => page.$(id).children.fil
 const buttons = (item: FakeElement): FakeElement[] => item.all().filter((element) => element.tagName === 'BUTTON');
 const named = (item: FakeElement, text: string): FakeElement => buttons(item).find((button) => button.textContent === text)!;
 const link = (item: FakeElement): FakeElement | undefined => item.all().find((element) => element.tagName === 'A');
+// A Waiting card of the board by its key, its folded groups (Not in the queue, Drafts) opened first
+// (each click redraws the board).
+function waitingCard(page: Page, key: string): FakeElement | undefined {
+  for (let round = 0; round < 5; round += 1) {
+    const head = page.$('list-waiting').querySelector('.grphead[aria-expanded="false"]');
+    if (head === null) {
+      break;
+    }
+    head.click();
+  }
+  return page.$('list-waiting').querySelectorAll('.card').find((card) => card.dataset.ticket === key);
+}
 
 test('setup client: Workspaces and New ticket open in the drawer from the header; the lists, the forms and the board hint follow the stream', async () => {
   const empty = await openPage([], [], []);
   assert.equal(empty.$('drawer').hidden, true);
-  assert.equal(empty.$('board-hint').textContent, 'No workspace yet: Workspaces adds the local checkout of a repository to work in.');
+  assert.equal(empty.$('board-hint').textContent, 'No workspace yet: Settings adds the local checkout of a repository to work in.');
   assert.equal(empty.$('ticket-create').disabled, true);
   assert.equal(empty.$('ticket-workspace').disabled, true);
-  // Workspaces: the drawer shows its panel only.
-  empty.$('open-workspaces').click();
-  assert.deepEqual([empty.$('drawer').hidden, empty.$('scrim').hidden, empty.$('drawer-title').textContent], [false, false, 'Workspaces']);
-  assert.deepEqual(['workspaces-panel', 'ticket-panel', 'archived-panel', 'task-panel'].map((id) => empty.$(id).hidden), [false, true, true, true]);
+  // Settings: the Workspaces drawer shows its panel only, with the links to Workflow and Skills.
+  empty.$('open-settings').click();
+  assert.deepEqual([empty.$('drawer').hidden, empty.$('scrim').hidden, empty.$('drawer-kicker').textContent, empty.$('drawer-title').textContent], [false, false, 'Settings', 'Workspaces']);
+  assert.deepEqual(['workspaces-panel', 'ticket-panel', 'task-panel'].map((id) => empty.$(id).hidden), [false, true, true]);
+  assert.deepEqual(['open-workflow', 'open-skills'].map((id) => empty.$(id).closest('#workspaces-panel') !== null), [true, true]);
+  assert.equal(empty.document.querySelectorAll('#archived-panel').length, 0);
   assert.equal(empty.$('no-workspaces').hidden, false);
   assert.equal(empty.document.activeElement, empty.$('drawer-close'));
 
@@ -94,10 +110,10 @@ test('setup client: Workspaces and New ticket open in the drawer from the header
   // Close, the scrim and Escape close the drawer.
   empty.$('drawer-close').click();
   assert.deepEqual([empty.$('drawer').hidden, empty.$('scrim').hidden], [true, true]);
-  empty.$('open-workspaces').click();
+  empty.$('open-settings').click();
   empty.$('scrim').click();
   assert.equal(empty.$('drawer').hidden, true);
-  empty.$('open-workspaces').click();
+  empty.$('open-settings').click();
   empty.$('drawer').dispatch('keydown', { key: 'Escape' });
   assert.equal(empty.$('drawer').hidden, true);
 
@@ -325,7 +341,7 @@ test('setup client (SF-103): the Morning digest section saves the times, weekday
 
 test('setup client: a workspace with a vision has a Vision ↗ link before Edit, in a new tab without the opener; it follows the workspaces event', async () => {
   const page = await openPage([], [{ ...workspace('bookshop'), vision: true }, workspace('web')], []);
-  page.$('open-workspaces').click();
+  page.$('open-settings').click();
   const [bookshop, web] = items(page, 'workspace-list');
   const links = bookshop!.all().filter((element) => element.tagName === 'A');
   assert.equal(links.length, 1);
@@ -376,8 +392,9 @@ test('setup client: the new-ticket form posts the exact fields, clears on succes
   assert.equal(page.$('toast-text').textContent, 'Ticket created: .software-factory/W-7.md in web (base develop), an empty skeleton in the Queue. Next: a click on its card opens the conversation; your words are its first message.');
   assert.deepEqual([page.$('ticket-key').value, page.$('ticket-title').value, page.$('ticket-request').value, page.$('ticket-workspace').value], ['', '', '', 'web']);
   page.streams.at(-1)!.emit('tickets', { tickets: [ticket('web/W-7')], archived: [] });
-  const card = items(page, 'qlist').find((item) => item.dataset.ticket === 'web/W-7')!;
-  assert.deepEqual([card.className, card.scrolledIntoView, page.document.activeElement === card], ['card hl', 1, true]);
+  // The new ticket is a draft: its folded Drafts group opens to show it.
+  const card = page.$('list-waiting').querySelectorAll('.card').find((item) => item.dataset.ticket === 'web/W-7')!;
+  assert.deepEqual([card.classList.contains('hl'), card.scrolledIntoView, page.document.activeElement === card], [true, 1, true]);
   assert.equal(page.location.hash, '');
   assert.deepEqual(page.requests.filter((request) => request.path.startsWith('http')), []);
   // Claude Code, in a planner session: the choice goes with the request; Create alone starts no
@@ -631,10 +648,10 @@ function pagePayload(row: ReturnType<typeof ticket>, session: SessionView | null
   };
 }
 
-// The planned ticket page of a Queue card (SF-081): a click on the card, its page answered from
+// The planned ticket page of a Waiting card (SF-081): a click on the card, its page answered from
 // the card's row (and the planner session and the prototypes, none by default).
 async function openTaskOf(page: Page, key: string, row: ReturnType<typeof ticket>, session: SessionView | null = null, prototypes: unknown[] | undefined = []): Promise<void> {
-  items(page, 'qlist').find((item) => item.dataset.ticket === key)!.click();
+  waitingCard(page, key)!.click();
   await page.flush();
   page.requests.find((request) => request.path === `api/tickets/${key}/page`)!.respond(200, pagePayload(row, session, prototypes));
   await page.flush();
@@ -648,7 +665,8 @@ test('setup client: the planned ticket page offers the ticket\'s conversation, a
   const rows = [ticket('app/T-5'), ticket('app/T-7', { conversation: { message: 'x', url: 'javascript:alert(1)' } })];
   const page = await openPage([], [workspace('app')], rows, { writeText: async (text) => void written.push(text) });
   // No reviewer line anywhere on the board (SF-040 removes the ChatGPT reviewer).
-  assert.doesNotMatch(page.$('qlist').textContent, /Reviewer/);
+  assert.ok(waitingCard(page, 'app/T-5') !== undefined);
+  assert.doesNotMatch(page.$('cols').textContent, /Reviewer/);
   await openTaskOf(page, 'app/T-5', rows[0]!);
   const url = `${PREFIX}${encodeURIComponent('Use the Software Factory connector for T-5.')}`;
   const card = conversationCard(page);
@@ -671,7 +689,7 @@ test('setup client: the planned ticket page offers the ticket\'s conversation, a
   assert.equal(conversationCard(page).querySelector('pre.cm')!.textContent, 'x');
 });
 
-test('setup client: a message too long for a link is offered to copy; an archived Task opens in the drawer, without a conversation', async () => {
+test('setup client: a message too long for a link is offered to copy, without a conversation link', async () => {
   const long = 'x'.repeat(9000);
   const row = ticket('app/T-8', { conversation: { message: long, url: null } });
   const page = await openPage([], [workspace('app')], [row]);
@@ -680,33 +698,104 @@ test('setup client: a message too long for a link is offered to copy; an archive
   assert.equal(link(card), undefined);
   assert.match(card.textContent, /too long for a link: copy it into a new ChatGPT conversation of this project/);
   assert.equal(card.querySelector('pre.cm')!.textContent, long);
-  page.$('ticket').querySelector('[data-back]')!.click();
-  page.streams.at(-1)!.emit('tickets', { tickets: [], archived: [{ workspace: 'app', ticket: 'T-4', title: 'Four' }] });
-  page.$('open-archived').click();
-  const [entry] = items(page, 'archived-list');
-  buttons(entry!).find((button) => button.textContent === 'Task')!.click();
-  await page.flush();
-  assert.equal(page.requests.at(-1)!.path, 'api/tickets/app/T-4/task?archived=1');
-  assert.deepEqual([page.$('task-panel').hidden, page.$('drawer-kicker').textContent], [false, 'app · .software-factory/archive/T-4.md']);
-  assert.equal(page.$('task-panel').all().some((element) => element.tagName === 'A' || element.tagName === 'TEXTAREA'), false);
   assert.equal(posts(page).length, 0);
 });
 
-test('setup client: Start posts {} once for its ticket after the confirmation, keeps only that ticket\'s buttons off while out, and reports the job or the refusal', async () => {
-  const rows = [ticket('app/T-6', { draft: false }), ticket('app/T-7', { draft: false, job: 'aborted' })];
+// The board's search for an archived ticket: GET api/landings answered with it, the folded From
+// the archive group opened, its card clicked: the archived Task in the drawer.
+async function openArchived(page: Page, row: { workspace: string; ticket: string; title: string }): Promise<void> {
+  const search = page.$('board-search');
+  if (search.value !== row.ticket) {
+    search.value = row.ticket;
+    search.dispatch('input');
+    await page.flush();
+    const read = page.requests.filter((request) => request.path.startsWith('api/landings?')).at(-1)!;
+    assert.equal(read.path, `api/landings?ws=&q=${row.ticket}`);
+    read.respond(200, { landings: [], archived: [row] });
+    await page.flush();
+  }
+  page.$('list-landed').querySelector('.grphead[aria-expanded="false"]')?.click();
+  page.$('list-landed').querySelectorAll('.card').find((card) => card.dataset.task === `${row.workspace}/${row.ticket}`)!.click();
+  await page.flush();
+}
+
+test('setup client: an archived Task opens from the board search in the drawer, without a conversation; Restore posts once and closes the drawer; Delete… asks, then posts once and closes it; both off while out', async () => {
+  const archived = { workspace: 'app', ticket: 'T-4', title: 'Four' };
+  const page = await openPage([], [workspace('app')], []);
+  assert.equal(page.document.querySelectorAll('#open-archived').length, 0);
+  await openArchived(page, archived);
+  assert.ok(page.requests.some((request) => request.path === 'api/tickets/app/T-4/task?archived=1'));
+  assert.deepEqual([page.$('drawer').hidden, page.$('task-panel').hidden, page.$('drawer-kicker').textContent, page.$('drawer-title').textContent], [false, false, 'app · .software-factory/archive/T-4.md', 'T-4 · Four']);
+  assert.equal(page.$('task-panel').all().some((element) => element.tagName === 'A' || element.tagName === 'TEXTAREA'), false);
+  assert.deepEqual([page.$('task-actions').hidden, page.$('task-restore').disabled, page.$('task-delete').disabled], [false, false, false]);
+  assert.equal(posts(page).length, 0);
+
+  // Restore: one POST; both buttons off while it is out; the drawer closes once it is back.
+  page.$('task-restore').click();
+  page.$('task-restore').click();
+  await page.flush();
+  assert.deepEqual(posts(page).map((request) => [request.path, request.body]), [['api/tickets/app/T-4/restore', '{}']]);
+  assert.deepEqual([page.$('task-restore').disabled, page.$('task-delete').disabled], [true, true]);
+  posts(page)[0]!.respond(200, { ok: true, result: { workspace: 'app', ticket: 'T-4', path: '.software-factory/T-4.md' } });
+  await page.flush();
+  assert.equal(page.$('toast-text').textContent, 'Restored app/T-4: .software-factory/T-4.md.');
+  assert.equal(page.$('drawer').hidden, true);
+
+  // A refused Restore keeps the drawer open, the buttons on again.
+  await openArchived(page, archived);
+  page.$('task-restore').click();
+  await page.flush();
+  posts(page)[1]!.respond(409, { ok: false, error: { code: 'ticket_exists', message: '.software-factory/T-4.md exists.' } });
+  await page.flush();
+  assert.equal(page.$('toast-text').textContent, 'ticket_exists: .software-factory/T-4.md exists.');
+  assert.deepEqual([page.$('drawer').hidden, page.$('task-restore').disabled, page.$('task-delete').disabled], [false, false, false]);
+
+  // Delete…: the confirmation first, nothing sent; both buttons off while it is open.
+  page.$('task-delete').click();
+  assert.equal(page.$('ticket-confirm').hidden, false);
+  assert.deepEqual([page.$('ticket-confirm-title').textContent, page.$('ticket-ok').textContent], ['Delete app/T-4?', 'Delete the ticket']);
+  assert.match(page.$('ticket-confirm-text').textContent, /^Deletes \.software-factory\/T-4\.md and its MR text from the archive\. Cannot be undone;/);
+  assert.deepEqual([page.$('task-restore').disabled, page.$('task-delete').disabled], [true, true]);
+  assert.equal(posts(page).length, 2);
+  page.$('ticket-ok').click();
+  page.$('ticket-ok').click();
+  await page.flush();
+  assert.deepEqual(posts(page).slice(2).map((request) => [request.path, request.body]), [['api/tickets/app/T-4/delete', '{}']]);
+  assert.deepEqual([page.$('task-restore').disabled, page.$('task-delete').disabled], [true, true]);
+  posts(page)[2]!.respond(200, { ok: true, result: { deleted: ['.software-factory/archive/T-4.md'] } });
+  await page.flush();
+  assert.equal(page.$('toast-text').textContent, 'Deleted app/T-4: .software-factory/archive/T-4.md.');
+  assert.deepEqual([page.$('drawer').hidden, page.$('ticket-confirm').hidden], [true, true]);
+  assert.equal(posts(page).length, 3);
+});
+
+// The tickets payload's run queue, two slots and nothing running.
+const QUEUE = { max_running: 2, running: 0, held: false, hold_reason: null, next: null, on_limit: 'resume-then-queue', limit_hold: null };
+
+test('setup client: a queued ticket\'s Start now… posts {} once for its ticket after the confirmation naming its Task, keeps only that ticket\'s buttons off while out, and reports the job or the refusal', async () => {
+  const rows = [ticket('app/T-6', { draft: false, queue_position: 1 }), ticket('app/T-7', { draft: false, job: 'aborted', queue_position: 2 })];
   const page = await openPage([], [workspace('app')], rows);
-  const card = (key: string): FakeElement => items(page, 'qlist').find((item) => item.dataset.ticket === key)!;
-  const start = (key: string): FakeElement => buttons(card(key)).find((button) => button.textContent === 'Start')!;
+  page.streams.at(-1)!.emit('tickets', { tickets: rows, archived: [], queue: QUEUE });
+  await page.flush();
+  const card = (key: string): FakeElement => page.$('list-waiting').querySelectorAll('.card').find((item) => item.dataset.ticket === key)!;
+  // A click expands a queued row: its Start now… and Remove from queue….
+  card('app/T-6').click();
+  card('app/T-7').click();
+  const start = (key: string): FakeElement => buttons(card(key)).find((button) => button.textContent === 'Start now…')!;
   start('app/T-6').click();
+  assert.equal(page.$('ticket-confirm').hidden, false);
+  assert.equal(page.$('ticket-confirm-title').textContent, 'Start T-6 in app?');
+  assert.match(page.$('ticket-confirm-text').textContent, /^Starts a job on the Task “Ticket T-6” \(\.software-factory\/T-6\.md\) of workspace app: a new branch from main .* It starts now instead of waiting in the queue, where it is first\.$/);
+  assert.equal(posts(page).length, 0);
   page.$('ticket-ok').click();
   page.$('ticket-ok').click();
   await page.flush();
   assert.equal(posts(page).length, 1);
   assert.deepEqual([posts(page)[0]!.path, posts(page)[0]!.body, posts(page)[0]!.headers['content-type']], ['api/tickets/app/T-6/start', '{}', 'application/json']);
   assert.match(page.$('toast-text').textContent, /^Starting app\/T-6/);
-  // The ticket's action buttons are off while its request is out (a click on the card, the check
-  // chip and Task, reads, still open its Task; ⋯ still opens the menu); another ticket's are not.
-  assert.deepEqual(buttons(card('app/T-6')).filter((button) => !button.disabled).map((button) => button.textContent), ['not checked', 'not checked', 'Task', '⋯']);
+  // The ticket's action buttons are off while its request is out (Open the plan, a read, still
+  // opens its page); another ticket's are not.
+  assert.deepEqual(buttons(card('app/T-6')).filter((button) => !button.disabled).map((button) => button.textContent), ['Open the plan']);
   assert.equal(start('app/T-7').disabled, false);
   posts(page)[0]!.respond(200, { ok: true, result: { workspace: 'app', ticket: 'T-6', branch: 'T-6-demo', state: 'starting' } });
   await page.flush();
@@ -927,7 +1016,7 @@ test('setup client: a read of a ticket\'s session sent before its End answered, 
   assert.equal(page.$('toast-text').textContent, 'Ended the planner of app/T-5.');
   // T-5 opened again: its payload has no session; then the old read answers with the session before End.
   page.$('ticket').querySelector('[data-back]')!.click();
-  items(page, 'qlist').find((item) => item.dataset.ticket === 'app/T-5')!.click();
+  waitingCard(page, 'app/T-5')!.click();
   await page.flush();
   page.requests.filter((request) => request.path === 'api/tickets/app/T-5/page').at(-1)!.respond(200, pagePayload(row));
   await page.flush();
@@ -1157,7 +1246,7 @@ test('setup client: an image upload that fails after the ticket was created keep
     'Ticket created: .software-factory/T-2.md in app. Not attached: 1.png (attachment_type: Only PNG, JPEG, WebP and GIF images can be attached.). Add it on the ticket\'s page: paste or drop on its Images card.');
   assert.deepEqual([page.$('ticket-key').value, page.$('ticket-images').hidden, page.$('ticket-create').disabled], ['', true, false]);
   page.streams.at(-1)!.emit('tickets', { tickets: [ticket('app/T-2')], archived: [] });
-  assert.equal(items(page, 'qlist').find((item) => item.dataset.ticket === 'app/T-2')!.className, 'card hl');
+  assert.equal(waitingCard(page, 'app/T-2')!.classList.contains('hl'), true);
   // A refused ticket uploads nothing.
   page.$('ticket-form').dispatch('paste', { clipboardData: files(new File([PNG], 'c.png')) });
   await page.flush();
@@ -1751,7 +1840,7 @@ const NEWER_DIGEST = 'b'.repeat(64);
 
 test('setup client: a workspace\'s Engine… shows its mode and revision; Preview reads the typed tickets as canaries with their references, evidence, outcomes and advisory gaps; a mixed selection offers no switch; editing the tickets or a new Preview takes the yes away and an older answer is ignored; Switch to workflow posts the shown references and digest only after the explicit yes; Roll back to classic is one action', async () => {
   const page = await openPage([], [workspace('software-factory')], []);
-  page.$('open-workspaces').click();
+  page.$('open-settings').click();
   named(items(page, 'workspace-list')[0]!, 'Engine…').click();
   await page.flush();
   const gets = (): FetchRequest[] => page.requests.filter((request) => request.method === 'GET' && request.path.startsWith('api/workspaces/software-factory/engine'));

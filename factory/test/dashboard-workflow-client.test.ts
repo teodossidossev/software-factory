@@ -1,6 +1,6 @@
 // The Workflow page in workflow-planning.js and workflow-view.js, run under node:vm against the fake
-// page of test/support/fake-dom.ts: #workflow, the Workflow tab right after Goals and the page
-// select's option open it and read api/workflows; Back and Escape; a workspace change reads again,
+// page of test/support/fake-dom.ts: #workflow and the Settings drawer's Workflow link (SF-421) open
+// it and read api/workflows; Back and Escape; a workspace change reads again,
 // clearing the rail and the details, and an older answer or one to a page left is dropped; an
 // explicit choice is remembered (sf-workflow-workspace), a remembered one the server no longer knows
 // is removed and the default read silently; the loading, empty, error and invalid states with Retry.
@@ -179,7 +179,7 @@ async function classic(workspace = 'app', env: NodeJS.ProcessEnv = {}) {
   }
 }
 
-test('workflow client: #workflow, the Workflow tab after Goals and the page select open the page and read api/workflows; Back and Escape go to the board', async () => {
+test('workflow client: #workflow and the Settings drawer\'s Workflow link open the page and read api/workflows; Back and Escape go to the board', async () => {
   const page = await openPage('#workflow');
   assert.deepEqual([root(page).hidden, page.$('board').hidden, page.$('goals').hidden], [false, true, true]);
   assert.deepEqual(reads(page).map((request) => request.path), ['api/workflows']);
@@ -187,22 +187,19 @@ test('workflow client: #workflow, the Workflow tab after Goals and the page sele
   assert.equal(root(page).querySelector('.jhead .title')!.textContent, 'How a ticket reaches main');
   assert.equal(root(page).getAttribute('aria-label'), 'How a ticket reaches main');
 
+  // SF-421: no tab and no page select entry; Settings (the Workspaces drawer) links to it, the
+  // drawer closes and the page opens.
   const tabs = page.document.querySelectorAll('.topbar .tabs button').map((tab) => tab.id);
-  assert.equal(tabs.indexOf('open-workflow'), tabs.indexOf('open-goals') + 1);
+  assert.equal(tabs.includes('open-workflow'), false);
   const board = await openPage('');
   assert.equal(root(board).hidden, true);
+  board.$('open-settings').click();
+  assert.ok(board.$('open-workflow').closest('#workspaces-panel') !== null);
   board.$('open-workflow').click();
   await board.flush();
-  assert.deepEqual([root(board).hidden, board.location.hash, reads(board).map((request) => request.path)], [false, '#workflow', ['api/workflows']]);
-  const phone = await openPage('');
-  phone.window.innerWidth = 390;
-  const pages = phone.$('page-select');
-  const options = (pages.children as FakeElement[]).map((option) => option.getAttribute('value'));
-  assert.equal(options.indexOf('workflow'), options.indexOf('goals') + 1);
-  pages.value = 'workflow';
-  pages.dispatch('change');
-  await phone.flush();
-  assert.deepEqual([root(phone).hidden, phone.location.hash, pages.value, reads(phone).length], [false, '#workflow', 'board', 1]);
+  assert.deepEqual([root(board).hidden, board.$('drawer').hidden, board.location.hash, reads(board).map((request) => request.path)], [false, true, '#workflow', ['api/workflows']]);
+  const options = (board.$('page-select').children as FakeElement[]).map((option) => option.getAttribute('value'));
+  assert.equal(options.includes('workflow'), false);
 
   // Back goes to the board; so does Escape on the page (the select only blurs).
   root(board).querySelector('[data-back]')!.click();

@@ -29,9 +29,12 @@ async function threeOpenDays(fx: Fixture): Promise<string[]> {
 browserTest('worklog page: edit a row, approve the day, and the day moves to History', async (fx) => {
   const [oldest = '', next = ''] = await threeOpenDays(fx);
   await fx.open();
+  // The More menu lists Worklog with its open days while the worklog is on.
+  await fx.page.locator('#open-more').click();
   await fx.page.locator('#open-worklog').waitFor();
   assert.equal(await fx.page.locator('#worklog-count').innerText(), '(3)');
   await fx.page.locator('#open-worklog').click();
+  assert.equal(await fx.page.locator('#more-menu').isHidden(), true);
   const page = fx.page.locator('#worklog');
   await page.locator('.wl-table').waitFor();
   assert.equal(new URL(fx.page.url()).hash, '#worklog');

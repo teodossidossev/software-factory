@@ -1,47 +1,76 @@
-// The board in a real browser (SF-091): the columns and their cards by state, the stop decisions,
-// the dependency chip, the run queue's controls and their keys.
+// The board in a real browser (SF-091, SF-421): the four columns (Waiting, Working, Needs you,
+// Landed today) and their cards by state, a card's one next step, the dependency chip, the run
+// queue in Waiting's header and the queue's keys, drag and confirmations; the top bar's More menu
+// and Settings with their pages; the search kept in the URL across typing, a reload, Back and
+// Forward.
 import assert from 'node:assert/strict';
 import { browserTest, eventually, type Fixture, JOBS, PLANNED, WS } from './support.js';
 
-const keysIn = (fx: Fixture, list: string): Promise<string[]> => fx.page.locator(`#${list} .card .key`).allTextContents();
-const queued = (fx: Fixture): Promise<string[]> => fx.page.locator('#qlist .card[data-q] .key').allTextContents();
+const keysIn = (fx: Fixture, selector: string): Promise<string[]> => fx.page.locator(`${selector} .card .key`).allTextContents();
 const card = (fx: Fixture, ticket: string) => fx.page.locator(`#cols .card[data-key="${WS}/${ticket}"]`);
-// The Queue column as the user reads it: the queued cards with their positions, "Not queued", the rest.
-const queueColumn = (fx: Fixture): Promise<string[]> => fx.page.locator('#qlist > li').evaluateAll((items) => items.map((item) =>
-  item.classList.contains('qdiv') ? `— ${item.textContent}` : `${item.querySelector('.pos')?.textContent ?? '·'} ${item.querySelector('.key')?.textContent ?? item.textContent}`));
+// The queued rows' keys in their global order (a group of Waiting may show a later one first).
+const queued = (fx: Fixture): Promise<string[]> => fx.page.locator('#list-waiting .card[data-q]').evaluateAll((items) => items
+  .map((item) => ({ q: Number(item.getAttribute('data-q')), key: item.querySelector('.key')?.textContent ?? '' }))
+  .sort((a, b) => a.q - b.q).map((item) => item.key));
+// Waiting as the user reads it: each group's heading with its count, then its rows shown, a queued
+// one with its position ("1 SF-T1"), another with "·".
+const waitingColumn = (fx: Fixture): Promise<string[]> => fx.page.locator('#list-waiting > .grp').evaluateAll((groups) => groups.flatMap((group) => {
+  const head = group.querySelector('.grplabel, .grphead');
+  const label = head === null ? [] : [`${[...head.childNodes].filter((node) => !(node instanceof Element && node.classList.contains('n'))).map((node) => node.textContent).join('').trim()} ${head.querySelector('.n')?.textContent ?? ''}`];
+  const rows = [...group.querySelectorAll('.card')].map((item) => `${item.querySelector('.pos')?.textContent ?? '·'} ${item.querySelector('.key')?.textContent ?? ''}`);
+  return [...label, ...rows];
+}));
+const hash = (fx: Fixture): string => new URL(fx.page.url()).hash;
 
-browserTest('board: the columns show the cards by state, with no console error and no failed request during load', async (fx) => {
+browserTest('board: the four columns show the cards by state, each job card with at most one button, with no console error and no failed request during load', async (fx) => {
   await fx.open();
-  await eventually(() => queueColumn(fx), [`1 ${PLANNED.first}`, `2 ${PLANNED.second}`, '— Not queued', `· ${PLANNED.unqueued}`, `· ${PLANNED.skeleton}`]);
-  assert.deepEqual(await keysIn(fx, 'list-implementing'), [JOBS.working]);
-  assert.deepEqual(await keysIn(fx, 'list-reviewing'), [JOBS.reviewing]);
-  assert.deepEqual((await keysIn(fx, 'list-you')).sort(), [JOBS.gate, JOBS.ready, JOBS.simplify].sort());
-  assert.deepEqual(await keysIn(fx, 'list-done'), [JOBS.pushed]);
-  const headings = await fx.page.locator('#cols h2').allInnerTexts();
-  assert.deepEqual(headings.map((text) => text.replace(/\s+/g, ' ').trim().toLowerCase()), ['queue 2', 'implementing 1', 'reviewing 1', 'your turn 3', 'done 1']);
-  assert.equal(await card(fx, JOBS.working).locator('.now b').innerText(), 'Now: Implementer');
+  await eventually(() => waitingColumn(fx), ['Next 1', `1 ${PLANNED.first}`, 'After other Tasks land 1', `2 ${PLANNED.second}`, 'Not in the queue 1', 'Drafts 1']);
+  assert.deepEqual((await keysIn(fx, '#list-working')).sort(), [JOBS.reviewing, JOBS.working].sort());
+  assert.deepEqual((await keysIn(fx, '#list-you')).sort(), [JOBS.gate, JOBS.ready, JOBS.simplify].sort());
+  // The pushed job, not merged yet, waits folded in Needs you; nothing landed today.
+  assert.equal(await fx.page.locator('#list-you [data-group="you:pushed"]').innerText().then((text) => text.replace(/\s+/g, ' ').trim()), 'Pushed, waiting for merge 1');
+  assert.equal(await fx.page.locator('#col-landed').evaluate((node) => node.classList.contains('empty')), true);
+  const headings = await fx.page.locator('#cols h2').allTextContents();
+  assert.deepEqual(headings.map((text) => text.replace(/\s+/g, ' ').trim()), ['Waiting 4', 'Working 2', 'Needs you 3', 'Landed today 0']);
+  // Zen at the right end of Landed today's header spells today's count.
+  assert.equal(await fx.page.locator('#col-landed .colhead #zen-slot .coord-zen').getAttribute('aria-label'), 'Zen: 0 landed today');
+  const working = card(fx, JOBS.working);
+  assert.equal(await working.locator('.step b').innerText(), 'Implementing');
+  assert.equal(await working.locator('.now b').innerText(), 'Implementer');
+  assert.equal(await card(fx, JOBS.reviewing).locator('.step b').innerText(), 'Reviewing');
+  const buttons = await fx.page.locator('#list-working .card, #list-you .card').evaluateAll((items) => items.map((item) => [item.querySelector('.key')?.textContent, item.querySelectorAll('.btn').length]));
+  assert.deepEqual(buttons.filter(([, count]) => (count as number) > 1), [], JSON.stringify(buttons));
+  assert.equal(await card(fx, JOBS.ready).getByRole('button', { name: 'Review' }).isVisible(), true);
   // The page settles: the stream is live and nothing failed while it loaded.
   await fx.page.waitForLoadState('networkidle').catch(() => undefined);
   assert.deepEqual(fx.problems, []);
 });
 
-browserTest('board: a simplify_offered card is a decision, not an error, with "Simplify or skip"', async (fx) => {
+browserTest('board: a simplify_offered card is a decision, not an error: Open the decision opens the job at its stop', async (fx) => {
   await fx.open();
   const simplify = card(fx, JOBS.simplify);
   await simplify.waitFor();
-  const reason = simplify.locator('.reason');
-  assert.equal(await reason.innerText(), 'Simplification offered');
-  assert.equal(await reason.evaluate((node) => node.classList.contains('err')), false, 'the reason is not shown as an error');
-  assert.equal(await simplify.getByRole('button', { name: 'Simplify or skip' }).isVisible(), true);
+  const say = simplify.locator('.say');
+  assert.equal(await say.innerText(), 'Simplification offered');
+  assert.equal(await say.evaluate((node) => node.classList.contains('err')), false, 'the reason is not shown as an error');
+  const open = simplify.getByRole('button', { name: 'Open the decision' });
+  assert.equal(await open.isVisible(), true);
+  await open.click();
+  await fx.page.locator('#job').waitFor();
+  assert.equal(hash(fx), `#${WS}/${JOBS.simplify}`);
+  await fx.page.locator('#stopblock').waitFor();
 });
 
-browserTest('board: the gate_rounds card with 2 findings reads "Decide 2 findings"', async (fx) => {
+browserTest('board: the gate_rounds card says the round limit and Open the decision points at its two findings', async (fx) => {
   await fx.open();
   const gate = card(fx, JOBS.gate);
   await gate.waitFor();
-  assert.equal(await gate.locator('.reason').innerText(), 'Codex round limit reached');
-  assert.equal(await gate.locator('.meta').first().innerText(), 'Iteration 1 · 2 findings to decide');
-  assert.equal(await gate.getByRole('button', { name: 'Decide 2 findings' }).isVisible(), true);
+  assert.equal(await gate.locator('.say').innerText(), 'Codex round limit reached');
+  const open = gate.getByRole('button', { name: 'Open the decision' });
+  assert.equal(await open.getAttribute('data-focus'), 'stop');
+  await open.click();
+  assert.equal(hash(fx), `#${WS}/${JOBS.gate}`);
+  await fx.page.locator('#stopblock').waitFor();
 });
 
 browserTest('board: SF-T2 waits for SF-T9, pushed and not merged yet', async (fx) => {
@@ -53,39 +82,63 @@ browserTest('board: SF-T2 waits for SF-T9, pushed and not merged yet', async (fx
   assert.equal(await card(fx, PLANNED.second).locator('.deps.waits .lbl').innerText(), 'Waits for');
 });
 
-browserTest('queue: the "Run up to N" stepper posts api/queue/limit and shows the new limit', async (fx) => {
+browserTest('queue: Waiting\'s "2 of 2 running" opens the run queue; its stepper posts api/queue/limit and shows the new limit', async (fx) => {
   await fx.open();
-  // The run limit is in the factory pill's popover (SF-160).
-  await fx.page.locator('#health-light').click();
+  const toggle = fx.page.locator('#col-waiting .colhead #queue-toggle');
+  await eventually(() => toggle.innerText(), '2 of 2 running');
+  assert.equal(await fx.page.locator('#qctl').isVisible(), false);
+  await toggle.click();
   await fx.page.locator('#qctl').waitFor();
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
   // Two jobs run at the limit of 2; one fewer starts nothing, as the real queue would.
   assert.equal(await fx.page.locator('#limVal').innerText(), '2');
   const request = fx.posted('api/queue/limit');
   await fx.page.getByRole('button', { name: 'One job fewer' }).click();
   assert.deepEqual((await request).postDataJSON(), { max_running: 1 });
   await eventually(() => fx.page.locator('#limVal').innerText(), '1');
+  await eventually(() => toggle.innerText(), '2 of 1 running');
   assert.deepEqual(fx.queue.calls, [{ method: 'limit', args: [1] }]);
 });
 
-browserTest('queue: Add to queue on SF-T3 posts api/queue/add and the card is queued at 3', async (fx) => {
+browserTest('queue: Not in the queue opens; Add to queue on SF-T3 posts api/queue/add and the row is queued at 3', async (fx) => {
   await fx.open();
+  const group = fx.page.locator('[data-group="waiting:unqueued"]');
+  await group.waitFor();
+  assert.equal(await group.getAttribute('aria-expanded'), 'false');
+  await group.click();
+  assert.equal(await group.getAttribute('aria-expanded'), 'true');
   const request = fx.posted('api/queue/add');
   await card(fx, PLANNED.unqueued).getByRole('button', { name: 'Add to queue' }).click();
   assert.deepEqual((await request).postDataJSON(), { workspace: WS, ticket: PLANNED.unqueued });
-  await eventually(() => queueColumn(fx), [`1 ${PLANNED.first}`, `2 ${PLANNED.second}`, `3 ${PLANNED.unqueued}`, '— Not queued', `· ${PLANNED.skeleton}`]);
+  await eventually(() => waitingColumn(fx), ['Next 2', `1 ${PLANNED.first}`, `3 ${PLANNED.unqueued}`, 'After other Tasks land 1', `2 ${PLANNED.second}`, 'Drafts 1']);
   assert.deepEqual(fx.queue.calls, [{ method: 'add', args: [WS, PLANNED.unqueued, undefined] }]);
 });
 
-browserTest('queue: Remove from queue on SF-T1 posts api/queue/remove and the card leaves the queue', async (fx) => {
+browserTest('queue: a click expands SF-T1; Remove from queue… asks first, Cancel sends nothing, Remove from queue posts api/queue/remove once and the row leaves the queue', async (fx) => {
   await fx.open();
+  const row = card(fx, PLANNED.first);
+  await row.locator('.title').click();
+  assert.equal(await row.getAttribute('aria-expanded'), 'true');
+  const remove = row.getByRole('button', { name: 'Remove from queue…' });
+  const dialog = fx.page.locator('#ticket-confirm');
+  await remove.click();
+  await dialog.waitFor();
+  assert.equal(await fx.page.locator('#ticket-confirm-title').innerText(), `Remove ${PLANNED.first} from the queue?`);
+  assert.match(await fx.page.locator('#ticket-confirm-text').innerText(), new RegExp(`^The Task “Add the login form” of workspace ${WS} leaves the run queue`));
+  assert.equal(await fx.page.evaluate(() => document.activeElement?.id), 'ticket-cancel');
+  await fx.page.locator('#ticket-cancel').click();
+  await dialog.waitFor({ state: 'hidden' });
+  assert.deepEqual(fx.queue.calls, []);
+
+  await remove.click();
   const request = fx.posted('api/queue/remove');
-  await card(fx, PLANNED.first).getByRole('button', { name: 'Remove from queue' }).click();
+  await fx.page.locator('#ticket-ok').click();
   assert.deepEqual((await request).postDataJSON(), { workspace: WS, ticket: PLANNED.first });
-  await eventually(() => queueColumn(fx), [`1 ${PLANNED.second}`, '— Not queued', `· ${PLANNED.first}`, `· ${PLANNED.unqueued}`, `· ${PLANNED.skeleton}`]);
+  await eventually(() => waitingColumn(fx), ['After other Tasks land 1', `1 ${PLANNED.second}`, 'Not in the queue 2', 'Drafts 1']);
   assert.deepEqual(fx.queue.calls, [{ method: 'remove', args: [WS, PLANNED.first] }]);
 });
 
-browserTest('Alt+Down on a focused queued card posts api/queue/move', async (fx) => {
+browserTest('Alt+Down on a focused queued row posts api/queue/move', async (fx) => {
   await fx.open();
   await eventually(() => queued(fx), [PLANNED.first, PLANNED.second]);
   await card(fx, PLANNED.first).focus();
@@ -96,10 +149,10 @@ browserTest('Alt+Down on a focused queued card posts api/queue/move', async (fx)
   assert.deepEqual(fx.queue.calls, [{ method: 'move', args: [WS, PLANNED.first, 2] }]);
 });
 
-browserTest('Alt+Up on a focused queued card posts api/queue/move', async (fx) => {
+browserTest('Alt+Up on a focused queued row posts api/queue/move', async (fx) => {
   await fx.open();
   await eventually(() => queued(fx), [PLANNED.first, PLANNED.second]);
-  // SF-T1 down to 2 first, then Alt+Up on the card at position 2 moves it back.
+  // SF-T1 down to 2 first, then Alt+Up on the row at position 2 moves it back.
   await card(fx, PLANNED.first).focus();
   await fx.page.keyboard.press('Alt+ArrowDown');
   await eventually(() => queued(fx), [PLANNED.second, PLANNED.first]);
@@ -119,4 +172,101 @@ browserTest('queue: a drag of SF-T2 above SF-T1 posts api/queue/move to position
   assert.deepEqual((await request).postDataJSON(), { workspace: WS, ticket: PLANNED.second, to: 1 });
   await eventually(() => queued(fx), [PLANNED.second, PLANNED.first]);
   assert.deepEqual(fx.queue.calls, [{ method: 'move', args: [WS, PLANNED.second, 1] }]);
+});
+
+browserTest('top bar: More opens its menu and each item its page; Settings opens Workspaces, whose Workflow and Skills links open those pages; Home shows Needs you', async (fx) => {
+  await fx.open();
+  await card(fx, JOBS.working).waitFor();
+  const more = fx.page.locator('#open-more');
+  const menu = fx.page.locator('#more-menu');
+  assert.deepEqual(await fx.page.locator('.topbar .tabs > button, .topbar .tabs > .navwrap > button').allTextContents().then((texts) => texts.map((text) => text.replace(/\s+/g, ' ').trim())),
+    ['Home 3', 'Board', 'Settings', 'More']);
+  // The menu: its items with what each shows, the first focused; Escape closes it, the focus back on More.
+  await more.click();
+  await menu.waitFor();
+  assert.equal(await more.getAttribute('aria-expanded'), 'true');
+  assert.deepEqual(await menu.locator('[role="menuitem"]:visible b').allTextContents(), ['Goals', 'Stats', 'Digest']);
+  assert.equal(await fx.page.evaluate(() => document.activeElement?.id), 'open-goals');
+  await fx.page.keyboard.press('Escape');
+  await menu.waitFor({ state: 'hidden' });
+  assert.equal(await fx.page.evaluate(() => document.activeElement?.id), 'open-more');
+  for (const [item, page] of [['open-goals', 'goals'], ['open-stats', 'stats'], ['open-digest', 'digest']] as const) {
+    await more.click();
+    await fx.page.locator(`#${item}`).click();
+    await fx.page.locator(`#${page}`).waitFor();
+    assert.equal(await menu.isHidden(), true, `${item} closes the menu`);
+    assert.equal(hash(fx), `#${page}`);
+    // The page's own ← Board goes back.
+    await fx.page.locator(`#${page} [data-back]`).click();
+    await fx.page.locator('#cols').waitFor();
+    assert.equal(await fx.page.locator(`#${page}`).isHidden(), true);
+  }
+  // Settings: the Workspaces drawer, with its links to Workflow and Skills.
+  for (const [link, page] of [['open-workflow', 'workflow'], ['open-skills', 'skills']] as const) {
+    await fx.page.locator('#open-settings').click();
+    await fx.page.locator('#workspaces-panel').waitFor();
+    assert.equal(await fx.page.locator('#drawer-title').innerText(), 'Workspaces');
+    await fx.page.locator(`#${link}`).click();
+    await fx.page.locator(`#${page}`).waitFor();
+    assert.equal(await fx.page.locator('#drawer').isHidden(), true);
+    assert.equal(hash(fx), `#${page}`);
+    await fx.page.locator(`#${page} [data-back]`).click();
+    await fx.page.locator('#cols').waitFor();
+  }
+  // Home: marked as the page shown, its Needs you counts the three waiting jobs.
+  await fx.page.locator('#open-home').click();
+  await fx.page.locator('#home').waitFor();
+  assert.equal(hash(fx), '#home');
+  assert.deepEqual([await fx.page.locator('#open-home').getAttribute('aria-current'), await fx.page.locator('#open-board').getAttribute('aria-current')], ['page', null]);
+  assert.equal(await fx.page.locator('#home-needs-count').innerText(), '3');
+  assert.equal(await fx.page.locator('#cols').isHidden(), true);
+  assert.deepEqual(fx.problems, []);
+});
+
+browserTest('search: typing keeps #board?ws=…&q=… in the URL without new history entries; a reload restores the search and the filter; Back and Forward between a job page and the searched board restore it', async (fx) => {
+  await fx.open();
+  await card(fx, JOBS.working).waitFor();
+  await fx.page.locator('#workspace-filter').selectOption(WS);
+  await eventually(async () => hash(fx), `#board?ws=${WS}`);
+  const entries = await fx.page.evaluate(() => history.length);
+  // / puts the focus in the search; the keys and titles match in any case.
+  await fx.page.keyboard.press('/');
+  assert.equal(await fx.page.evaluate(() => document.activeElement?.id), 'board-search');
+  await fx.page.keyboard.type('Greeting');
+  await eventually(async () => hash(fx), `#board?ws=${WS}&q=Greeting`);
+  assert.equal(await fx.page.evaluate(() => history.length), entries, 'typing replaces the entry');
+  const shown = async (): Promise<string[]> => (await keysIn(fx, '#cols')).sort();
+  await eventually(shown, [JOBS.ready, JOBS.working].sort());
+  // With a search, Landed today lists Earlier landings and, once the archive answered, From the archive.
+  await fx.page.locator('#list-landed [data-group="landed:archive"]').waitFor();
+  assert.equal(await fx.page.locator('#list-landed .grp-earlier .grplabel').innerText().then((text) => text.replace(/\s+/g, ' ').trim()), 'Earlier landings 0');
+
+  await fx.page.reload();
+  await fx.page.waitForFunction(() => document.getElementById('health-light')?.dataset.stream === 'live');
+  await eventually(shown, [JOBS.ready, JOBS.working].sort());
+  // The select lists the workspace once the stream's workspaces event arrived, which may come after the cards.
+  await eventually(async () => [await fx.page.locator('#board-search').inputValue(), await fx.page.locator('#workspace-filter').inputValue()], ['Greeting', WS]);
+
+  await card(fx, JOBS.working).click();
+  await fx.page.locator('#job').waitFor();
+  assert.equal(hash(fx), `#${WS}/${JOBS.working}`);
+  await fx.page.goBack();
+  await fx.page.locator('#cols').waitFor();
+  assert.equal(hash(fx), `#board?ws=${WS}&q=Greeting`);
+  await eventually(shown, [JOBS.ready, JOBS.working].sort());
+  assert.equal(await fx.page.locator('#board-search').inputValue(), 'Greeting');
+  await fx.page.goForward();
+  await fx.page.locator('#job').waitFor();
+  assert.equal(hash(fx), `#${WS}/${JOBS.working}`);
+  await fx.page.goBack();
+  await eventually(() => fx.page.locator('#board-search').inputValue(), 'Greeting');
+  assert.deepEqual([await fx.page.locator('#workspace-filter').inputValue(), await fx.page.locator('#job').isHidden()], [WS, true]);
+  await eventually(shown, [JOBS.ready, JOBS.working].sort());
+
+  // Escape in the search clears it; the URL keeps the filter alone.
+  await fx.page.locator('#board-search').press('Escape');
+  await eventually(async () => hash(fx), `#board?ws=${WS}`);
+  await eventually(async () => (await keysIn(fx, '#list-working')).sort(), [JOBS.reviewing, JOBS.working].sort());
+  // The reload and the job page end their streams; nothing else failed.
+  assert.deepEqual(fx.problems.filter((problem) => !/^request failed: GET \S+\/api\/stream\?\S* net::ERR_ABORTED$/.test(problem)), []);
 });

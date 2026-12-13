@@ -55,7 +55,7 @@ test('dashboard setup: the reads, the method rules per path and the token; nothi
     const tickets = await fetchRaw(new URL('api/tickets', base));
     assert.equal(tickets.status, 200);
     const rows = JSON.parse(tickets.body).tickets;
-    assert.deepEqual(Object.keys(rows[0]).sort(), ['attachments', 'base', 'conversation', 'draft', 'job', 'lands_after', 'owner', 'planning_chat', 'queue_error', 'queue_force', 'queue_position', 'queue_reason', 'queue_retry', 'request', 'ticket', 'title', 'workspace']);
+    assert.deepEqual(Object.keys(rows[0]).sort(), ['attachments', 'base', 'conversation', 'draft', 'job', 'lands_after', 'owner', 'planner_waiting_since', 'planning_chat', 'queue_error', 'queue_force', 'queue_position', 'queue_reason', 'queue_retry', 'request', 'ticket', 'title', 'workspace']);
     // SF-071: without a run queue, no ticket is queued and the payload's queue is null.
     assert.deepEqual([rows[0].queue_position, rows[0].queue_error, JSON.parse(tickets.body).queue], [null, null, null]);
     assert.deepEqual([rows[1].draft, rows[1].job], [false, 'pushed']);
@@ -382,6 +382,8 @@ test('dashboard ticket planner: GET reads the ticket\'s planner session, POST st
   const setup = fakeSetup([workspaceRow('app')], [ticketRow('app', 'T-5')]);
   setup.texts.set('app/T-5', draftContent('T-5', 'Five', 'main'));
   const calls: Array<[string, string, string]> = [];
+  // The starts and stops: each tickets event reads the session too (its planner_waiting_since).
+  const acts = (): Array<[string, string, string]> => calls.filter(([kind]) => kind !== 'session');
   const sessions = new Map<string, PlannerSession>();
   let refusal: FactoryError | undefined;
   const planner: DashboardPlanner = {
@@ -457,7 +459,7 @@ test('dashboard ticket planner: GET reads the ticket\'s planner session, POST st
     await stream.next('tickets');
     assert.deepEqual(result(await act(base, path, {})), { started: false, session: view });
     await stream.next('tickets');
-    assert.deepEqual(calls, [['start', 'app', 'T-5'], ['start', 'app', 'T-5']]);
+    assert.deepEqual(acts(), [['start', 'app', 'T-5'], ['start', 'app', 'T-5']]);
     assert.deepEqual(JSON.parse((await read()).body), { session: view, prototypes: [] });
     sessions.get('app/T-5')!.link = 'https://claude.ai/code/session_01Ab';
     const linked = { ...view, link: 'https://claude.ai/code/session_01Ab' };
@@ -486,7 +488,7 @@ test('dashboard ticket planner: GET reads the ticket\'s planner session, POST st
     await stream.next('tickets');
     assert.deepEqual(result(await act(base, 'api/tickets/app/T-9/planner/stop', {})), { stopped: null });
     await stream.next('tickets');
-    assert.deepEqual(calls, [['stop', 'app', 'T-5'], ['stop', 'app', 'T-5'], ['stop', 'app', 'T-9']]);
+    assert.deepEqual(acts(), [['stop', 'app', 'T-5'], ['stop', 'app', 'T-5'], ['stop', 'app', 'T-9']]);
     assert.deepEqual(JSON.parse((await read()).body), { session: null, prototypes: [] });
     assert.equal(JSON.parse((await fetchRaw(new URL('api/tickets/app/T-5/page', base))).body).planner_session, null);
     stream.close();
@@ -541,7 +543,7 @@ test('dashboard ticket planner on a job\'s result: POST .../planner/discuss star
     // A job that does not wait for the user: awaiting_review, and failed.
     const notWaiting = await act(base, path, {});
     assert.deepEqual([notWaiting.status, JSON.parse(notWaiting.body).error], [409, {
-      code: 'invalid_state', message: 'The job is awaiting_review; Discuss the result needs a job that waits for the user: needs_human, ready_for_human_review or handed_over.',
+      code: 'invalid_state', message: 'The job is awaiting_review; Discuss the result needs a job that waits for the user (needs_human, ready_for_human_review or handed_over) or a pushed job that waits for its merge.',
     }]);
     assert.deepEqual(error(await act(base, 'api/tickets/app/T-0/planner/discuss', {})), { status: 409, code: 'invalid_state' });
     assert.deepEqual(calls, []);

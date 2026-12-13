@@ -15,6 +15,7 @@ import type * as Changes from '../../src/changes.js';
 import type * as Coordinator from '../../src/coordinator.js';
 import type * as CoordinatorSkills from '../../src/coordinator-skills.js';
 import type * as Dashboard from '../../src/dashboard.js';
+import type * as DashboardLandings from '../../src/dashboard-landings.js';
 import type * as DashboardReads from '../../src/dashboard-reads.js';
 import type * as DashboardWorkflow from '../../src/dashboard-workflow.js';
 import type * as Goals from '../../src/goals.js';
@@ -157,7 +158,7 @@ type ServerWorkflowOk = Extract<ServerWorkflowSelection, { state: 'ok' }>;
 // the stream's jobs events add remote to jobsPayload (jobsOf, sendChange); the stream's tickets
 // event adds changed to ticketsPayload (sendChange); a page of the Stream (streamPage), the
 // entries event (its line and lineEntries) and the planned ticket page (ticketPage).
-type ServerJobsPayload = { jobs: ServerJobRow[]; remote: boolean };
+type ServerJobsPayload = { jobs: ServerJobRow[]; landings: ServerJobs['landings']; remote: boolean };
 type ServerTicketsPayload = ServerTickets & { changed?: Array<{ workspace: string; ticket: string }> };
 type ServerStreamPage = { entries: ServerStreamEntry[]; next: number; end: boolean };
 type ServerStreamLine = { line: number; entries: Awaited<ReturnType<typeof JobStream.lineEntries>> };
@@ -234,6 +235,8 @@ export interface Checks {
   ChainPart: Copy<ChainPart, ServerTickets['chains'][number]['parts'][number]>;
   ChainRow: Copy<ChainRow, ServerTickets['chains'][number]>;
   ArchivedRow: Copy<ArchivedRow, ServerTickets['archived'][number]>;
+  LandingRow: Copy<LandingRow, ServerJobs['landings'][number]>;
+  LandingSearch: Copy<LandingSearch, Awaited<ReturnType<DashboardLandings.Landings['search']>>>;
   WorkspaceRow: Copy<WorkspaceRow, ServerWorkspaces['workspaces'][number]>;
   WorkspaceEngineMode: Same<WorkspaceEngineMode, WorkspaceEngine.WorkspaceEngine>;
   CanaryEvidence: Same<CanaryEvidence, WorkspaceEngine.CanaryEvidence>;

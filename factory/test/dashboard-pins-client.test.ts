@@ -1,6 +1,6 @@
 // Point mode in web/pins.ts (SF-211), run under node:vm against the fake page of
-// test/support/fake-dom.ts: the Point button and Shift+P turn the mode on and off (aria-pressed, the
-// body's class), not from a text field; Escape leaves the mode before it goes Back; the pins are
+// test/support/fake-dom.ts: Shift+P turns the mode on and off (the body's class; SF-421: the top bar
+// has no Point button), not from a text field; Escape leaves the mode before it goes Back; the pins are
 // read at the start, on a hashchange and when the mode is turned on; the panel lists the open pins
 // (the current route's first, the board as Board) with Resolve and Delete, which post and redraw
 // from the answer; a marker per pin found, element gone and element hidden for the others; every
@@ -40,40 +40,40 @@ async function openPage(pins: { list: TestPin[] }, hash = '', before?: (page: Pa
 
 const pinReads = (page: Page): number => page.requests.filter((request) => request.method === 'GET' && request.path === 'api/pins').length;
 const posts = (page: Page): FetchRequest[] => page.requests.filter((request) => request.method === 'POST');
-const pointing = (page: Page): [string | null, boolean] => [page.$('point-toggle').getAttribute('aria-pressed'), page.document.body.classList.contains('pointing')];
+// Point mode on: the body's class (the top bar has no Point button; Shift+P turns it on and off).
+const pointing = (page: Page): boolean => page.document.body.classList.contains('pointing');
+const shiftP = (page: Page) => page.key('P', { shiftKey: true });
 const rows = (page: Page): FakeElement[] => page.$('pins-list').querySelectorAll('li.pin-row');
 const rowText = (row: FakeElement): string[] => ['.pin-id', '.pin-route', '.pin-place', '.pin-text', '.pin-note'].map((selector) => row.querySelector(selector)?.textContent ?? '-');
 const markers = (page: Page): Array<[string, string, string, string]> => page.$('pin-layer').querySelectorAll('.pin-marker').map((marker) => [
   marker.textContent, (marker as unknown as { title: string }).title, marker.style.getPropertyValue('left'), marker.style.getPropertyValue('top'),
 ]);
 
-test('the Point button and Shift+P turn the mode on and off (aria-pressed, body.pointing), on every page; Shift+P in a text field types; Escape leaves the mode before it goes Back', async () => {
+test('Shift+P turns the mode on and off (body.pointing), on every page, without a Point button in the top bar; Shift+P in a text field types; Escape leaves the mode before it goes Back', async () => {
   const page = await openPage({ list: [] }, '#stats');
-  const toggle = page.$('point-toggle');
-  assert.deepEqual([toggle.closest('.topbar') !== null, toggle.getAttribute('title'), toggle.textContent], [true, 'Point at something on the page (Shift+P)', 'Point']);
-  assert.ok(toggle.parentNode!.children.indexOf(toggle) + 1 === toggle.parentNode!.children.indexOf(page.$('open-new-ticket')), 'before New ticket');
-  assert.deepEqual(pointing(page), ['false', false]);
-  toggle.click();
-  assert.deepEqual(pointing(page), ['true', true]);
-  toggle.click();
-  assert.deepEqual(pointing(page), ['false', false]);
-  const shiftP = page.key('P', { shiftKey: true });
-  assert.deepEqual([pointing(page), shiftP.defaultPrevented], [['true', true], true]);
+  assert.equal(page.document.querySelectorAll('#point-toggle').length, 0, 'no Point button');
+  assert.equal(pointing(page), false);
+  const on = shiftP(page);
+  assert.deepEqual([pointing(page), on.defaultPrevented], [true, true]);
+  const off = shiftP(page);
+  assert.deepEqual([pointing(page), off.defaultPrevented], [false, true]);
+  const again = shiftP(page);
+  assert.deepEqual([pointing(page), again.defaultPrevented], [true, true]);
   // With Ctrl, Alt or Meta it is not point mode's key.
   for (const modifier of ['ctrlKey', 'altKey', 'metaKey']) {
     page.key('P', { shiftKey: true, [modifier]: true });
-    assert.deepEqual(pointing(page), ['true', true], modifier);
+    assert.equal(pointing(page), true, modifier);
   }
   // Escape leaves the mode and does nothing else: the Stats page stays.
   const escape = page.key('Escape');
-  assert.deepEqual([pointing(page), escape.defaultPrevented, page.location.hash, page.$('stats').hidden], [['false', false], true, '#stats', false]);
+  assert.deepEqual([pointing(page), escape.defaultPrevented, page.location.hash, page.$('stats').hidden], [false, true, '#stats', false]);
   // The next Escape goes Back to the board (whose hash the fake page keeps as '#').
   page.key('Escape');
   assert.deepEqual([page.location.hash, page.$('board').hidden], ['#', false]);
   // In a text field Shift+P is a P.
   page.$('workspace-description').focus();
   const typed = page.key('P', { shiftKey: true });
-  assert.deepEqual([pointing(page), typed.defaultPrevented], [['false', false], false]);
+  assert.deepEqual([pointing(page), typed.defaultPrevented], [false, false]);
 });
 
 test('a pin of another page (with url) is listed after the current route\'s pins, its address a link to a new tab, an http(s) one only; it has no marker and is never gone or hidden; one whose url is not a string is not listed', async () => {
@@ -140,14 +140,14 @@ test('the pins are read at the start, on every hashchange and when the mode is t
     ['📍1', 'stats', 'element hidden'], ['📍7', 'stats', 'element hidden'], ['📍2', 'Board', '-'], ['📍3', 'Board', '-'], ['📍4', 'Board', '-'], ['📍5', 'Board', '-'],
   ]);
   // The mode turned on reads them again and shows the panel with Stop pointing.
-  page.$('point-toggle').click();
+  shiftP(page);
   await page.flush();
   assert.deepEqual([pinReads(page), page.$('pins').hidden, page.$('pins-stop').hidden, page.$('pins-open').hidden], [3, false, false, true]);
   page.$('pins-refresh').click();
   await page.flush();
   assert.equal(pinReads(page), 4, 'Refresh');
   page.$('pins-stop').click();
-  assert.deepEqual([pointing(page), page.$('pins').hidden], [['false', false], true]);
+  assert.deepEqual([pointing(page), page.$('pins').hidden], [false, true]);
 });
 
 test('Resolve and Delete post at once and the panel is drawn from the answer; a refusal shows the server\'s message as text', async () => {
@@ -216,7 +216,7 @@ test('in point mode a click (on window, in the capture phase) is stopped and pla
   }
   assert.equal(posts(page).length, 0, 'only the click places');
   // The pins' own elements get their clicks; html and body place nothing.
-  for (const own of [page.$('point-toggle'), page.$('pins-refresh'), page.$('pins-open')]) {
+  for (const own of [page.$('pins-refresh'), page.$('pins-open')]) {
     assert.equal(click(own).defaultPrevented, false, own.id);
   }
   assert.deepEqual([click(page.document.body).defaultPrevented, posts(page).length], [true, 0]);
@@ -277,14 +277,14 @@ test('in point mode a click (on window, in the capture phase) is stopped and pla
   // The window's Escape in the capture phase leaves the open note field to its own Escape.
   const early = keyEvent('Escape');
   page.window.dispatch('keydown', early);
-  assert.deepEqual([early.stopped, pointing(page)], [false, ['true', true]]);
+  assert.deepEqual([early.stopped, pointing(page)], [false, true]);
   const skip = page.key('Escape');
-  assert.deepEqual([skip.defaultPrevented, note.hidden, pointing(page), posts(page).length], [true, true, ['true', true], 4]);
+  assert.deepEqual([skip.defaultPrevented, note.hidden, pointing(page), posts(page).length], [true, true, true, 4]);
   // Escape reaches the window first (capture): the mode is left and no element's own Escape (a
   // confirmation's) runs after it.
   const escape = keyEvent('Escape');
   page.window.dispatch('keydown', escape);
-  assert.deepEqual([escape.defaultPrevented, escape.stopped, pointing(page)], [true, true, ['false', false]]);
+  assert.deepEqual([escape.defaultPrevented, escape.stopped, pointing(page)], [true, true, false]);
 });
 
 test('a note refused with pin_holds_token shows the server\'s message as text in the panel\'s status line and the note field stays open with what was typed; the note changed and saved closes it', async () => {
@@ -382,7 +382,7 @@ test('on 127.0.0.1 the panel reads pin-selector.js and point-page.js once and it
   const page = await openPanel('127.0.0.1', (path) => (path === 'pin-selector.js' ? selector : path === 'point-page.js' ? script : undefined));
   const line = page.$('pins-elsewhere');
   assert.deepEqual([line.hidden, scriptReads(page).length], [true, 0], 'the panel is closed: nothing read');
-  page.$('point-toggle').click();
+  shiftP(page);
   await page.flush();
   const reads = scriptReads(page);
   assert.deepEqual(reads.map(({ path, method }) => [path, method]), [['pin-selector.js', 'GET'], ['point-page.js', 'GET']]);
@@ -396,25 +396,25 @@ test('on 127.0.0.1 the panel reads pin-selector.js and point-page.js once and it
   assert.equal(link.dispatch('click').defaultPrevented, true);
   // The panel shown again reads nothing again.
   page.$('pins-stop').click();
-  page.$('point-toggle').click();
+  shiftP(page);
   await page.flush();
   assert.equal(scriptReads(page).length, 2);
 
   // Another host: nothing read, the line hidden.
   const remote = await openPanel('pc.tail1234.ts.net', (path) => (path === 'pin-selector.js' ? selector : path === 'point-page.js' ? script : undefined));
-  remote.$('point-toggle').click();
+  shiftP(remote);
   await remote.flush();
   assert.deepEqual([scriptReads(remote).length, remote.$('pins-elsewhere').hidden, remote.$('pins').hidden], [0, true, false]);
 
   // A 404: the line stays hidden, and the panel shown again does not ask again.
   const failed = await openPanel('127.0.0.1', (path) => (path === 'pin-selector.js' ? selector : undefined));
-  failed.$('point-toggle').click();
+  shiftP(failed);
   await failed.flush();
   scriptReads(failed).find(({ path }) => path === 'point-page.js')!.respond(404, '');
   await failed.flush();
   assert.deepEqual([failed.$('pins-elsewhere').hidden, failed.$('pins-bookmarklet').href], [true, '#']);
   failed.$('pins-stop').click();
-  failed.$('point-toggle').click();
+  shiftP(failed);
   await failed.flush();
   assert.equal(scriptReads(failed).length, 2);
 });
@@ -538,7 +538,7 @@ function runOnPage(code: string, location: { href: string; origin: string }, blo
 async function decodedBookmarklet(): Promise<string> {
   const { selector, page: script } = await bookmarkletScripts();
   const page = await openPanel('127.0.0.1', (path) => (path === 'pin-selector.js' ? selector : path === 'point-page.js' ? script : undefined));
-  page.$('point-toggle').click();
+  shiftP(page);
   await page.flush();
   return decodeURIComponent(page.$('pins-bookmarklet').href.slice('javascript:'.length));
 }

@@ -624,13 +624,13 @@ export class ControlPart {
   // state is checked first, so a request the runner would refuse starts no runner, and the request
   // is queued; then the runner's reply, outside the lock, is the result. The runner checks again
   // when it applies the request. A pending workflow decision refuses every request but its answer
-  // first (the job-scoped lock).
+  // first (the job-scoped lock); an unreconciled stock continuation does not: its runner reconciles it, then checks (reconciling).
   async request(workspaceName: string, ticket: string, request: Exclude<RunnerRequest, { kind: 'turn' }>): Promise<unknown> {
     const scope = { workspace: workspaceName, ticket };
-    const lock = <T>(work: () => Promise<T>): Promise<T> => (request.kind === 'resolve_decision' ? this.#locks.locked(work) : lockedJob(this.#locks, scope, work));
-    const id = await lock(async () => {
+    const lock = <T>(work: (reconciling: boolean) => Promise<T>): Promise<T> => (request.kind === 'resolve_decision' ? this.#locks.locked(() => work(false)) : lockedJob(this.#locks, scope, work, true));
+    const id = await lock(async (reconciling) => {
       const job = await this.#store.job(workspaceName, ticket);
-      this.#check(job, request);
+      if (!reconciling) this.#check(job, request);
       // Ask for changes and every other answer of the user is not a new start: the run queue's
       // limit does not apply.
       return this.#runner.serveRunners().queue(workspaceName, ticket, request);

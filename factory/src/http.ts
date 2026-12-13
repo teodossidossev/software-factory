@@ -55,6 +55,8 @@ export const ERROR_STATUS: Readonly<Record<string, number>> = {
   // Save of the planned ticket page: the Task file is another version than the one read.
   // Not the job view's task_changed field.
   task_changed: 409,
+  // A new claim without the plan approval its workspace requires (Start, Restart, Start anyway).
+  plan_approval_required: 409,
   // The Task check: one at a time per ticket.
   check_running: 409,
   // A Restart that would delete a branch with commits or a pushed one.

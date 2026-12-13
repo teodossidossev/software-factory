@@ -251,6 +251,71 @@ test('exit 127 stops the job as tests_unavailable; Retry runs the command again'
   }
 });
 
+test('on the workflow engine, Retry after tests_unavailable runs the command again (its stock continuation applied before the preparation gate), and only the new run\'s result is bound as the tests check', async () => {
+  const { env, repo } = await testsEnv('tests-retry-workflow', 'exit 127', { SF_REVIEW: 'on', SF_TEST_ENGINE: 'workflow' });
+  await script(env, [{ write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { '.software-factory/T-1.mr.md': mrText() }, text: 'prepared' }]);
+  await reviewScript(env, [{ output: { verdict: 'clean', summary: 'Right.', items: [], accepted_sensitive: [] } }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    assert.equal((await waitFor(served, 'T-1', 'needs_human', 1)).error.code, 'tests_unavailable');
+    const first = (await testsRecord(env, 1)).workflow_result.attempt as string;
+    const again = await runCli(env, ['retry', 'app', 'T-1']);
+    assert.equal(again.code, 0, again.stdout + again.stderr);
+    assert.equal((await waitFor(served, 'T-1', 'needs_human', 1)).error.code, 'tests_unavailable');
+    assert.equal((await events(env)).filter((event) => event.type === 'tests_started').length, 2);
+    await setCommand(env, repo, 'exit 0');
+    const fixed = await runCli(env, ['retry', 'app', 'T-1']);
+    assert.equal(fixed.code, 0, fixed.stdout + fixed.stderr);
+    await waitFor(served, 'T-1', 'ready_for_human_review', 1);
+    const record = await testsRecord(env, 1);
+    assert.equal(record.outcome, 'passed');
+    assert.equal((await events(env)).filter((event) => event.type === 'tests_started').length, 3);
+    // The tests check of the last preparation attempt binds the new run's result, never the first.
+    const checkpoint = JSON.parse(await readFile(join(jobDir(env), 'workflow.checkpoint.json'), 'utf8')) as { attempts: Record<string, { stepId: string; resultRef?: { attempt: string } }>; superseded?: string };
+    const bound = Object.values(checkpoint.attempts).filter((attempt) => attempt.stepId === 'tests' && attempt.resultRef !== undefined).map((attempt) => attempt.resultRef!.attempt);
+    assert.equal(bound.at(-1), record.workflow_result.attempt);
+    assert.notEqual(bound.at(-1), first);
+    assert.equal(checkpoint.superseded, undefined, 'never pinned');
+  } finally {
+    await stop(served);
+  }
+});
+
+test('on the workflow engine, a Retry\'s preparation cut off while its check ran is replayed by sf serve\'s recovery with that check run again; only the new run\'s result is bound', async () => {
+  const { env, repo } = await testsEnv('tests-retry-workflow-cut', 'exit 127', { SF_REVIEW: 'on', SF_TEST_ENGINE: 'workflow' });
+  await script(env, [{ write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { '.software-factory/T-1.mr.md': mrText() }, text: 'prepared' }]);
+  await reviewScript(env, [{ output: { verdict: 'clean', summary: 'Right.', items: [], accepted_sensitive: [] } }]);
+  const served = await serve(env);
+  let first = '';
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    assert.equal((await waitFor(served, 'T-1', 'needs_human', 1)).error.code, 'tests_unavailable');
+    first = (await testsRecord(env, 1)).workflow_result.attempt as string;
+    await setCommand(env, repo, 'sleep 30');
+    const retried = await runCli(env, ['retry', 'app', 'T-1']);
+    assert.equal(retried.code, 0, retried.stdout + retried.stderr);
+    await until(async () => (await events(env)).filter((event) => event.type === 'tests_started').length === 2, 'the Retry\'s run started');
+    // The runner dies while the Retry's check runs.
+    process.kill(Number((await readFile(join(jobDir(env), 'runner.pid'), 'utf8')).split(/\s/)[0]), 'SIGKILL');
+  } finally {
+    await stop(served);
+  }
+  await setCommand(env, repo, 'exit 0');
+  const restarted = await serve(env);
+  try {
+    await waitFor(restarted, 'T-1', 'ready_for_human_review', 1);
+    const record = await testsRecord(env, 1);
+    assert.equal(record.outcome, 'passed');
+    assert.equal((await events(env)).filter((event) => event.type === 'tests_started').length, 3);
+    const checkpoint = JSON.parse(await readFile(join(jobDir(env), 'workflow.checkpoint.json'), 'utf8')) as { attempts: Record<string, { stepId: string; resultRef?: { attempt: string } }>; superseded?: string };
+    const bound = Object.values(checkpoint.attempts).filter((attempt) => attempt.stepId === 'tests' && attempt.resultRef !== undefined).map((attempt) => attempt.resultRef!.attempt);
+    assert.deepEqual([bound.at(-1), bound.includes(first) && bound.at(-1) === first, checkpoint.superseded], [record.workflow_result.attempt, false, undefined]);
+  } finally {
+    await stop(restarted);
+  }
+});
+
 test('Accept over tests_unavailable prepares the MR, but for the workflow the check stays unavailable: a new run, not the Accept, earns credit', async () => {
   const { env } = await testsEnv('tests-accept-unavailable', 'exit 127', { SF_REVIEW: 'on' });
   await script(env, [{ write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { '.software-factory/T-1.mr.md': mrText() }, text: 'prepared' }]);

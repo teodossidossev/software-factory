@@ -38,6 +38,8 @@ export interface HistoryEvent {
   sha256: string;
   // fix_added: the N of "## Fix N".
   fix?: number;
+  // fix_added by a workflow continuation (src/execution/workflow-dispatch.ts's continuationScope): its key.
+  continuation?: string;
 }
 
 export type TimelineKind = RecordedKind | 'checked' | 'started' | 'changed_outside' | 'note';
@@ -121,7 +123,7 @@ function isEvent(value: unknown): value is HistoryEvent {
   const event = value as Record<string, unknown>;
   return typeof event.ts === 'string' && !Number.isNaN(Date.parse(event.ts)) && RECORDED_KINDS.includes(event.kind as RecordedKind)
     && ACTORS.includes(event.by as Actor) && typeof event.sha256 === 'string' && SHA256.test(event.sha256)
-    && (event.fix === undefined || (Number.isInteger(event.fix) && (event.fix as number) > 0));
+    && (event.fix === undefined || (Number.isInteger(event.fix) && (event.fix as number) > 0)) && (event.continuation === undefined || typeof event.continuation === 'string');
 }
 
 // A JSON object file (a check record, a job.json), or undefined when it is missing or not one.
@@ -171,7 +173,9 @@ export class TicketHistory {
   // append, answering the line written (its time: an approval's approved_at), dated at (now by default).
   async appendLine(workspace: string, ticket: string, event: Omit<HistoryEvent, 'ts'>, at: Date = this.#now()): Promise<HistoryEvent> {
     const path = this.path(workspace, ticket);
-    const line: HistoryEvent = { ts: at.toISOString(), kind: event.kind, by: event.by, sha256: event.sha256, ...(event.fix !== undefined ? { fix: event.fix } : {}) };
+    const line: HistoryEvent = {
+      ts: at.toISOString(), kind: event.kind, by: event.by, sha256: event.sha256, ...(event.fix !== undefined ? { fix: event.fix } : {}), ...(event.continuation !== undefined ? { continuation: event.continuation } : {}),
+    };
     await mkdir(join(path, '..'), { recursive: true, mode: 0o700 });
     await appendFile(path, `${JSON.stringify(line)}\n`, { encoding: 'utf8', mode: 0o600 });
     return line;

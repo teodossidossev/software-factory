@@ -27,7 +27,9 @@ import { factoryTokens } from '../secrets.js';
 import { jobSkills } from '../skills.js';
 import { guardSuggestions, offerMessage, runSimplify, SIMPLIFY_CODE, SIMPLIFY_TITLE, simplifyFix, type SimplifyOutput, simplifyPrompt } from '../simplify.js';
 import { checkAcceptable } from './test-step.js';
-import { jobEngine, runEngine } from './workflow-dispatch.js';
+import { continuationScope, jobEngine, runEngine } from './workflow-dispatch.js';
+import { hasContinuationFix } from './continuation-effects.js';
+import { settleSimplifyOffer } from './workflow-dispatch-adapters.js';
 import { simplifyInput } from './workflow-dispatch-adapters.js';
 import { requestHold } from './workflow-decisions.js';
 import { codesWith, codesWithAction, settleCodes, withoutDropped } from '../stops.js';
@@ -43,7 +45,7 @@ import { LastReviewStep } from './last-review-step.js';
 import { markedGroups } from './prompts.js';
 import { QuickFixStep } from './quick-fix-step.js';
 import { exists, type FixOptions, type RunningReview } from './shared.js';
-import { recordClaudeReview, recordGate, recordSimplify, recordSimplifyInterrupted } from './review-result-hooks.js';
+import { hasEvent, recordClaudeReview, recordGate, recordSimplify, recordSimplifyInterrupted, writeGateOverride, writeSkip } from './review-result-hooks.js';
 import { prepareRound, recordBudgetHold, recordReviewRound, type RoundDeps, writeDropped } from './review-round.js';
 import type { ParkEvidence } from './control.js';
 import type { ResultAttemptRef } from '../review-result-store.js';
@@ -162,7 +164,7 @@ export class ReviewsPart {
     const place = gatePlace({ claudeReview: claudeReviews(job), levelRuns, stored: stored.gate, tokens: countedTokens(job), maxTokens: budget });
     if (place === 'only' && !stored.gate && countedTokens(job) >= budget) {
       // from: awaiting_review (every caller); the held round is captured first (no attempt).
-      // The error requestHold publishes for the stop: gate_budget is deferred, so its native error.
+      // The prelaunch hold has no fresh reviewer result, so requestHold publishes its native error.
       const held = await recordBudgetHold(this.#roundDeps, job, limit);
       await this.#store.transition(job, 'needs_human', 'verdict', await requestHold({ store: this.#store, locks: this.#locks, settings: this.#settings }, job, { code: 'gate_budget', message: budgetMessage(countedTokens(job), budget, lines) }), undefined, held);
       return;
@@ -350,16 +352,7 @@ export class ReviewsPart {
         // (src/mr-notes.ts).
         // No gate override: the gate was clean.
         const record = await this.#store.jobs.readSimplify(workspaceName, ticket, job.iteration);
-        const sensitive = [...new Set([...accepted, ...gateAccepted])];
-        return this.#prepare(job, sensitive, { onAccepted: async () => {
-          const at = now();
-          if (record !== undefined && 'suggestions' in record) {
-            await this.#store.jobs.writeSimplify(workspaceName, ticket, job.iteration, { ...record, skipped_at: at });
-          }
-          await this.#store.jobs.appendEvent(workspaceName, ticket, {
-            ts: at, iteration: job.iteration, type: 'simplify_chosen', choice: 'skip', suggestions: record !== undefined && 'suggestions' in record ? record.suggestions.length : 0,
-          });
-        } });
+        return this.#prepare(job, [...new Set([...accepted, ...gateAccepted])], { onAccepted: () => writeSkip(this.#store.jobs, job, record) });
       }
       const at = now();
       const override: GateOverride = { at, code, unapplied: code === 'iteration_limit' ? await this.#ledgerUnapplied(job, gate, code, at) : gate === undefined ? [] : 'verdict' in gate ? gate.items : gate.error };
@@ -367,13 +360,7 @@ export class ReviewsPart {
       const beforeGuard = LEDGER_ACCEPT_CODES.includes(code) ? async (): Promise<void> => {
         override.unapplied = await this.#ledgerUnapplied(job, gate, code, at);
       } : undefined;
-      return this.#peers.mr.prepareMr(job, accepted, { beforeGuard, onAccepted: async () => {
-        await this.#store.jobs.writeGateOverride(workspaceName, ticket, job.iteration, override);
-        await this.#store.jobs.appendEvent(workspaceName, ticket, {
-          ts: override.at, iteration: job.iteration, type: 'gate_overridden', code: override.code,
-          unapplied: Array.isArray(override.unapplied) ? override.unapplied.length : 0,
-        });
-      } });
+      return this.#peers.mr.prepareMr(job, accepted, { beforeGuard, onAccepted: () => writeGateOverride(this.#store.jobs, job, override) });
     });
   }
 
@@ -901,7 +888,7 @@ export class ReviewsPart {
     }
     const current = job.state === 'awaiting_review' && job.iteration === iteration;
     const guarded = outcome.ok ? guardSuggestions(outcome.output.suggestions, await this.#store.jobs.readLedger(workspace, ticket)) : undefined;
-    await recordSimplify(this.#store.jobs, job, iteration, outcome, guarded?.kept, this.#settings.config);
+    const published = await recordSimplify(this.#store.jobs, job, iteration, outcome, guarded?.kept, this.#settings.config);
     if (current && limit !== undefined) {
       await this.#peers.control.park(job, 'simplify', limit);
       return;
@@ -914,7 +901,8 @@ export class ReviewsPart {
       return;
     }
     const record: SimplifyRecord = outcome.ok
-      ? { reviewer: SIMPLIFIER, summary: outcome.output.summary, suggestions: guarded!.kept, dropped: guarded!.dropped, cost_usd: outcome.costUsd, model: outcome.model, started_at: outcome.startedAt, ended_at: outcome.endedAt }
+      ? { reviewer: SIMPLIFIER, summary: outcome.output.summary, suggestions: guarded!.kept, dropped: guarded!.dropped, cost_usd: outcome.costUsd, model: outcome.model, started_at: outcome.startedAt, ended_at: outcome.endedAt,
+        ...(published !== undefined ? { result_attempt: published } : {}) }
       : { reviewer: SIMPLIFIER, error: outcome.message, started_at: outcome.startedAt, ended_at: outcome.endedAt };
     await this.#store.jobs.writeSimplify(workspace, ticket, iteration, record);
     if (stop !== undefined && !outcome.ok) {
@@ -933,8 +921,11 @@ export class ReviewsPart {
       await this.#prepare(job, sensitive, offered ? { note: { by: 'rule', note: 'auto_land: simplify_skip' } } : undefined);
       return;
     }
+    // A workflow job's verified offer is settled first (the simplify step at needs_human, bound to its result).
+    const ports = { store: this.#store, locks: this.#locks, settings: this.#settings };
+    await settleSimplifyOffer(ports, job, record.result_attempt);
     // from: awaiting_review (afterClean from afterClaude, #gated and #pickUp; #simplifyEnded current)
-    await this.#store.transition(job, 'needs_human', 'verdict', await requestHold({ store: this.#store, locks: this.#locks, settings: this.#settings }, job, { code: SIMPLIFY_CODE, message: offerMessage(record.suggestions) }));
+    await this.#store.transition(job, 'needs_human', 'verdict', await requestHold(ports, job, { code: SIMPLIFY_CODE, message: offerMessage(record.suggestions) }));
   }
 
   // The user's Simplify on the offer (sf simplify, the dashboard's Simplify): one Fix section "Simplify" with the suggestions, each recorded
@@ -956,7 +947,11 @@ export class ReviewsPart {
       const job = await this.#store.job(workspaceName, ticket);
       this.checkSimplify(job);
       const ledger = await this.#store.jobs.readLedger(workspaceName, ticket);
-      if (ledger.some(isSimplification)) {
+      // A continuation replayed (continuationScope) whose own Fix section is written (its marker) goes on
+      // with what is missing; any other simplification already applied refuses.
+      const continuation = continuationScope.getStore();
+      const ours = await hasContinuationFix(await this.#settings.resolve(workspaceName), ticket, continuation);
+      if (ledger.some(isSimplification) && !ours) {
         throw new FactoryError('invalid_state', 'The simplification was applied on this job already; it runs once per job.');
       }
       const record = await this.#store.jobs.readSimplify(workspaceName, ticket, job.iteration);
@@ -967,8 +962,10 @@ export class ReviewsPart {
         throw new FactoryError('worktree_missing', `The worktree of ${workspaceName}/${ticket} is missing; sf reset the ticket and start again.`);
       }
       const fix = simplifyFix(ledger, record.summary, record.suggestions, job.iteration, now());
-      const result = await this.#peers.turns.fix(job, fix.content, { ledger: fix.ledger, fromStop: true, title: SIMPLIFY_TITLE, overLimit: true }, { by: { command: 'simplify', actor: 'unknown' } });
-      await this.#store.jobs.appendEvent(workspaceName, ticket, { ts: now(), iteration: job.iteration, type: 'simplify_chosen', choice: 'simplify', suggestions: record.suggestions.length });
+      const result = await this.#peers.turns.fix(job, fix.content, { ...(ledger.some(isSimplification) ? {} : { ledger: fix.ledger }), fromStop: true, title: SIMPLIFY_TITLE, overLimit: true }, { by: { command: 'simplify', actor: 'unknown' } });
+      if (continuation === undefined || !(await hasEvent(this.#store.jobs, job, 'simplify_chosen', continuation))) {
+        await this.#store.jobs.appendEvent(workspaceName, ticket, { ts: now(), iteration: job.iteration, type: 'simplify_chosen', choice: 'simplify', suggestions: record.suggestions.length, ...(continuation === undefined ? {} : { continuation }) });
+      }
       return { state: 'working', ...result };
     });
   }

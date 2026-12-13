@@ -234,13 +234,15 @@ function commanded(): EffectiveWorkflow {
   ], COMMANDS);
 }
 
-test('commands: an undeclared command falls back to the classic one; the classic template declares none', async () => {
+test('commands: an undeclared command falls back to the classic one; the classic template declares Accept, Simplify, Retry and Say at its stops alone', async () => {
   assert.deepEqual(evaluateCommand(commanded(), at('b'), 'review', context({ results: { b: result('b', 'pass') } })), { kind: 'fallback' });
-  // say is read under the not of fix_back's when: declared, and no edge of its own matches.
-  assert.deepEqual(evaluateCommand(commanded(), at('b'), 'say', context({ results: { b: result('b', 'findings', [finding('major')]) } })), { kind: 'hold' });
+  // say is read under the not of fix_back's when: declared, and no edge of its own matches: the classic Say.
+  assert.deepEqual(evaluateCommand(commanded(), at('b'), 'say', context({ results: { b: result('b', 'findings', [finding('major')]) } })), { kind: 'fallback' });
   assert.deepEqual(evaluateCommand(commanded(), at('b'), 'retry', context({ results: { b: result('b', 'pass') } })), { kind: 'fallback' });
   const workflow = await classic();
+  assert.deepEqual(COMMAND_KINDS.filter((kind) => (workflow.transitions ?? []).some((transition) => isCommandEdge(transition, kind))), ['say', 'accept', 'simplify', 'retry']);
   for (const kind of COMMAND_KINDS) {
+    // No stop fact holds after a passing turn: every command is the classic one's.
     assert.deepEqual(evaluateCommand(workflow, at('implement'), kind, context({ results: { implement: result('implement', 'pass') } })), { kind: 'fallback' });
   }
   assert.deepEqual(COMMAND_FACTS, {
@@ -257,26 +259,25 @@ test('commands: a declared command takes its edge from the cursor on the current
   });
   // The other command facts are cleared even when the caller's facts set them.
   const blocking = context({ facts: { command_say: true, command_clean: true }, results: { b: result('b', 'findings', [finding('major')]) } });
+  // A command edge is the user's: uncharged, and past its cap too (ADR 0005's 2026-11-16 amendment).
   assert.deepEqual(evaluateCommand(workflow, at('b'), 'fix', blocking), {
-    kind: 'decision',
-    decision: { source: at('b'), findings: [finding('major')], iterationDelta: 1, incrementEdgeIndex: 1, kind: 'back', to: 'a', rule: { kind: 'edge', edgeId: 'fix_back', edgeIndex: 1 } },
+    kind: 'decision', decision: { source: at('b'), findings: [finding('major')], iterationDelta: 0, kind: 'back', to: 'a', rule: { kind: 'edge', edgeId: 'fix_back', edgeIndex: 1 } },
   });
-  // The cap of a command edge applies as any edge's.
   const used = at('b', 'a1', { edgeUses: { 1: 1 } });
   assert.deepEqual(evaluateCommand(workflow, used, 'fix', blocking), {
-    kind: 'decision', decision: { source: used, findings: [finding('major')], iterationDelta: 0, kind: 'needs_human', at: 'b', reason: { code: 'edge_cap', edgeId: 'fix_back', edgeIndex: 1, cap: 1 } },
+    kind: 'decision', decision: { source: used, findings: [finding('major')], iterationDelta: 0, kind: 'back', to: 'a', rule: { kind: 'edge', edgeId: 'fix_back', edgeIndex: 1 } },
   });
 });
 
-test('commands: a declared miss holds: another status, no result, another attempt\'s result, another node, an attempt not begun', () => {
+test('commands: a declared miss falls back to the classic command: another status, no result, another attempt\'s result, another node, an attempt not begun', () => {
   const workflow = commanded();
-  assert.deepEqual(evaluateCommand(workflow, at('b'), 'clean', context({ results: { b: result('b', 'findings', [finding('blocker')]) } })), { kind: 'hold' });
-  assert.deepEqual(evaluateCommand(workflow, at('b'), 'clean', context()), { kind: 'hold' });
-  assert.deepEqual(evaluateCommand(workflow, at('b'), 'clean', context({ results: { b: result('b', 'pass', [], 'a0') } })), { kind: 'hold' });
-  assert.deepEqual(evaluateCommand(workflow, at('c'), 'clean', context({ results: { c: result('c', 'pass'), b: result('b', 'pass') } })), { kind: 'hold' });
-  assert.deepEqual(evaluateCommand(workflow, at('b', null), 'clean', context({ results: { b: result('b', 'pass') } })), { kind: 'hold' });
-  // A pass takes no backward command edge: fix is declared, so it holds.
-  assert.deepEqual(evaluateCommand(workflow, at('b'), 'fix', context({ results: { b: result('b', 'pass') } })), { kind: 'hold' });
+  assert.deepEqual(evaluateCommand(workflow, at('b'), 'clean', context({ results: { b: result('b', 'findings', [finding('blocker')]) } })), { kind: 'fallback' });
+  assert.deepEqual(evaluateCommand(workflow, at('b'), 'clean', context()), { kind: 'fallback' });
+  assert.deepEqual(evaluateCommand(workflow, at('b'), 'clean', context({ results: { b: result('b', 'pass', [], 'a0') } })), { kind: 'fallback' });
+  assert.deepEqual(evaluateCommand(workflow, at('c'), 'clean', context({ results: { c: result('c', 'pass'), b: result('b', 'pass') } })), { kind: 'fallback' });
+  assert.deepEqual(evaluateCommand(workflow, at('b', null), 'clean', context({ results: { b: result('b', 'pass') } })), { kind: 'fallback' });
+  // fix_back reads a findings result: a pass misses it, so fix falls back.
+  assert.deepEqual(evaluateCommand(workflow, at('b'), 'fix', context({ results: { b: result('b', 'pass') } })), { kind: 'fallback' });
 });
 
 test('commands: the result routing never takes a command edge, whatever the facts say', () => {

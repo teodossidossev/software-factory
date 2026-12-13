@@ -30,7 +30,7 @@ import { type Job, JobStore, now } from '../src/jobs.js';
 import { liveOwner, startTime, tryLock, withLock } from '../src/pid-lock.js';
 import { Redactor } from '../src/redact.js';
 import { saveRegistry } from '../src/registry.js';
-import { enqueue, hasRequests, lockPath, runJob, type RunnerRequest, Runners, takeRequest } from '../src/runner.js';
+import { enqueue, hasRequests, heldSay, heldSays, lockPath, requeueSay, retireSay, runJob, type RunnerRequest, Runners, sayDelivered, sayMarker, sayScope, takeRequest } from '../src/runner.js';
 import { buildWorkflow } from '../src/workflow.js';
 import { readBoundResult, WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
 import { jobActions, stopFields } from '../src/stops.js';
@@ -653,13 +653,70 @@ test('the queue: requests in order, a second runJob refused while one holds the 
   });
   assert.equal(await inner, 'runner_running');
   assert.equal(resumed, 1);
-  assert.deepEqual(applied, [{ kind: 'say', message: 'hello' }, { kind: 'say', message: 'refused' }, { kind: 'review' }]);
+  // The Say taken above and never applied (a runner that stopped before it ran) is put back and
+  // applied first, once; the refused one is retired with its reply.
+  assert.deepEqual(applied, [{ kind: 'say', message: 'one' }, { kind: 'say', message: 'hello' }, { kind: 'say', message: 'refused' }, { kind: 'review' }]);
   // The lock taken twice: a recovery after each, before the first request each takes.
-  assert.deepEqual(order, ['recover', 'say', 'say', 'recover', 'review']);
-  assert.deepEqual(JSON.parse(await readFile(join(dir, 'replies', `${first}.json`), 'utf8')), { ok: true, result: { applied: 1 } });
+  assert.deepEqual(order, ['recover', 'say', 'say', 'say', 'recover', 'review']);
+  assert.deepEqual(JSON.parse(await readFile(join(dir, 'replies', `${first}.json`), 'utf8')), { ok: true, result: { applied: 2 } });
   assert.deepEqual(JSON.parse(await readFile(join(dir, 'replies', `${refused}.json`), 'utf8')), { ok: false, error: { code: 'invalid_state', message: 'not now' } });
   assert.equal(await hasRequests(dir), false);
   assert.equal(await exists(join(dir, 'runner.pid')), false);
+});
+
+test('a Say taken off the queue is held (mode 0600, never taken twice) with its bytes\' SHA-256 until retired; put back, it is taken once more under its own ID', async () => {
+  const env = await newEnv('runner-held-say');
+  const dir = join(env.state, 'jobs', 'app', 'H-1');
+  await mkdir(dir, { recursive: true });
+  const id = await enqueue(dir, { kind: 'say', message: 'Tell it.' });
+  const other = await enqueue(dir, { kind: 'review' });
+  assert.deepEqual(await takeRequest(dir), { id, request: { kind: 'say', message: 'Tell it.' } });
+  const held = await heldSay(dir, id);
+  assert.deepEqual(held, { request_id: id, sha256: createHash('sha256').update(JSON.stringify({ kind: 'say', message: 'Tell it.' })).digest('hex'), message: 'Tell it.' });
+  assert.equal((await stat(join(dir, 'queue', `.say-${id}.json`))).mode & 0o777, 0o600);
+  // Held, it is not taken again: the next request is the review, removed as it is taken.
+  assert.deepEqual(await takeRequest(dir), { id: other, request: { kind: 'review' } });
+  assert.equal(await takeRequest(dir), undefined);
+  assert.deepEqual(await heldSays(dir), [id]);
+  await requeueSay(dir, id);
+  assert.deepEqual([await heldSays(dir), (await takeRequest(dir))?.id], [[], id]);
+  await retireSay(dir, id);
+  assert.deepEqual([await heldSays(dir), await heldSay(dir, id), await hasRequests(dir)], [[], undefined, false]);
+});
+
+test('a held Say counts as delivered only by its own marker (its request\'s ID, a continuation\'s ID too when bound) in a user prompt the session ran, never by its text; an earlier runner\'s undelivered Say goes back on the queue and is applied once under its own ID, a delivered one is retired', async () => {
+  const env = await newEnv('runner-say-delivered');
+  const dir = join(env.state, 'jobs', 'app', 'D-1');
+  await mkdir(dir, { recursive: true });
+  const id = await enqueue(dir, { kind: 'say', message: 'Fix the parser.' });
+  await takeRequest(dir);
+  const sha256 = (await heldSay(dir, id))!.sha256;
+  const queuedAt = Number(id.slice(0, 15));
+  const prompt = (text: string, say?: string, by = 'user'): string => `${JSON.stringify({ ts: new Date(queuedAt + 5).toISOString(), iteration: 2, prompt: `${text}\n\nThe factory's rules.`, by, ...(say !== undefined ? { say } : {}) })}\n`;
+  const ran = `${JSON.stringify({ ts: new Date(queuedAt + 20).toISOString(), iteration: 2, message: { type: 'system', subtype: 'init' } })}\n`;
+  // Its very text without its marker, its marker written in the text, another request's marker, its
+  // marker on a factory prompt, a cut-off line: none, even with the session's message after them.
+  await writeFile(join(dir, 'events.jsonl'), prompt('Fix the parser.') + prompt(`Fix the parser.\n\n${sayMarker(id, undefined)}`) + prompt('Fix the parser.', sayMarker('000000000000001-000000001-00000000', undefined))
+    + prompt('Fix the parser.', sayMarker(id, undefined), 'factory') + `{"by":"user","prompt":"Fix the parser.","say":"${sayMarker(id, undefined)}\n` + ran);
+  assert.equal(await sayDelivered(dir, id), false);
+  // An earlier runner left it held and undelivered: this runner puts it back and applies it once,
+  // under its own ID (the marker the prompt it hands on carries).
+  const taken: Array<[RunnerRequest, string | undefined]> = [];
+  const work = { idle: true, apply: async (request: RunnerRequest) => void taken.push([request, sayScope.getStore()]), resume: async () => undefined, recover: async () => undefined, stop: async () => undefined };
+  await runJob(dir, work);
+  assert.deepEqual(taken, [[{ kind: 'say', message: 'Fix the parser.' }, id]]);
+  // This runner handed it on, undelivered: still held, never put back twice.
+  assert.deepEqual(await heldSays(dir), [id]);
+  // Its own marker, but the session never ran the turn (a cut right after the prompt record): not yet.
+  await writeFile(join(dir, 'events.jsonl'), prompt('Fix the parser.', sayMarker(id, 'command:say:A')), { flag: 'a' });
+  assert.equal(await sayDelivered(dir, id), false);
+  await writeFile(join(dir, 'events.jsonl'), ran, { flag: 'a' });
+  // Sent by continuation A: its evidence for A (and for the request), never for another continuation or changed bytes.
+  assert.deepEqual([await sayDelivered(dir, id), await sayDelivered(dir, id, { sha256, continuation: 'command:say:A' }), await sayDelivered(dir, id, { sha256, continuation: 'command:say:B' }),
+    await sayDelivered(dir, id, { sha256: '0'.repeat(64), continuation: 'command:say:A' })], [true, true, false, false]);
+  // Delivered: the next runner retires it (its bytes kept as the proof) and takes nothing.
+  await runJob(dir, work);
+  assert.deepEqual([taken.length, await heldSays(dir), await sayDelivered(dir, id, { sha256, continuation: 'command:say:A' })], [1, [], true]);
 });
 
 test('a recovery that throws is logged and the loop goes on: the queued request is answered and the lock released', async (t) => {
@@ -1160,6 +1217,106 @@ test('the workflow engine over IPC: Retry at tests_unavailable, once a test comm
   const job = (await jobs.read('app', 'B-1'))!;
   assert.deepEqual([job.state, job.error, job.workflow_superseded], ['ready_for_human_review', undefined, 'command']);
   assert.equal((await checkpointIn(dir)).superseded, 'command');
+});
+
+test('the workflow engine over IPC: Accept at tests_failed takes the stock edge accept_tests_failed (never pinned, nothing charged): the tests child rebound to the accepted failure, the MR text runs, the floor met, ready', async () => {
+  const env = await newEnv('runner-workflow-accept', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
+  const repo = await newRepo(env, 'runner-workflow-accept-repo', false);
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo two tests failed; exit 1' } } }, env.config);
+  await putTask(env, repo, 'A-1', 'Accept');
+  const mr = [
+    'feat(A-1): Accept', '',
+    '## What', 'x', '## Why', 'The ticket asks for it.', '## How', 'x', '## Why the change', 'x', '## Special things to note', '- None.',
+    '## Change outline', 'x', '## Testing', 'x', '## Screenshots', 'N/A', '## Checklist', '- [x] Branch name', '',
+  ].join('\n');
+  await script(env, [{ write: { 'a.txt': '1\n' } }, { write: { 'a.txt': '2\n' }, text: 'fix 1' }, { write: { 'a.txt': '3\n' }, text: 'fix 2' }, { write: { '.software-factory/A-1.mr.md': mr }, text: 'prepared' }]);
+  const clean = { output: { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] } };
+  await codexScript(env, [clean, clean, clean]);
+  const jobs = new JobStore(env.state);
+  const dir = jobs.dir('app', 'A-1');
+  const served = await serve(env);
+  let stopped: WorkflowCheckpointV1;
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'A-1' });
+    await until('the stop at the cap', async () => (await jobs.read('app', 'A-1'))?.state === 'needs_human');
+    assert.equal((await jobs.read('app', 'A-1'))!.error?.code, 'tests_failed');
+    stopped = await checkpointIn(dir);
+    const accepted = await runCli(env, ['accept', 'app', 'A-1']);
+    assert.equal(accepted.code, 0, accepted.stdout + accepted.stderr);
+    await until('ready', async () => ['ready_for_human_review', 'needs_human'].includes((await jobs.read('app', 'A-1'))?.state ?? '') && (await jobs.read('app', 'A-1'))!.error?.code !== 'tests_failed');
+  } finally {
+    await stop(served);
+  }
+  const job = (await jobs.read('app', 'A-1'))!;
+  assert.deepEqual([job.state, job.error, job.workflow_superseded], ['ready_for_human_review', undefined, undefined]);
+  const checkpoint = await checkpointIn(dir);
+  const key = `command:accept:${stopped.position.attempt}`;
+  const continuation = checkpoint.continuations?.[key];
+  assert.ok(continuation?.route === 'workflow', JSON.stringify(checkpoint.continuations));
+  assert.deepEqual([continuation.action, continuation.original_stop.code, typeof continuation.continued_at, continuation.decision.kind, continuation.decision.iterationDelta],
+    ['accept', 'tests_failed', 'string', 'retry', 0]);
+  assert.partialDeepStrictEqual(continuation.decision, { rule: { kind: 'edge', edgeId: 'accept_tests_failed' } });
+  // Nothing charged: the counters are those of the stop.
+  assert.deepEqual(checkpoint.counters, stopped.counters);
+  // The new preparation's tests child is bound to the failed run the user accepted; the Accept is recorded on the stop's attempt.
+  const destination = continuation.destination_attempt!;
+  const failed = Object.values(stopped.attempts).findLast((attempt) => attempt.stepId === 'tests')!;
+  const rebound = checkpoint.attempts[checkpoint.joins![destination]!.childAttempts.tests!]!;
+  assert.deepEqual([rebound.adapterAttempt, rebound.resultRef?.sha256, rebound.disposition], [failed.adapterAttempt, failed.resultRef?.sha256, 'completed']);
+  assert.deepEqual(checkpoint.attempts[stopped.position.attempt!]!.accept?.targetAttempt, failed.adapterAttempt);
+  assert.equal(checkpoint.results.evidence?.status, 'pass');
+  // The review join took the captured round: its gate child is bound to the attempt the capture cites.
+  const iterationDir = join(dir, 'iterations', String(job.iteration).padStart(3, '0'));
+  const capture = (await readdir(iterationDir)).filter((name) => name.startsWith('review-round-')).sort().at(-1)!;
+  const round = JSON.parse(await readFile(join(iterationDir, capture), 'utf8')) as { children: { codex_gate: { result_attempt: { id: string } } } };
+  assert.equal(Object.values(checkpoint.attempts).findLast((attempt) => attempt.stepId === 'codex_gate')?.adapterAttempt, round.children.codex_gate.result_attempt.id);
+});
+
+test('the workflow engine over IPC: Say at tests_failed takes say_tests_failed_fix (the newest Implementer attempt is a Fix): the held request bound once, its message delivered by the classic Say, uncharged, never pinned', async () => {
+  const env = await newEnv('runner-workflow-say', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
+  const repo = await newRepo(env, 'runner-workflow-say-repo', false);
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo two tests failed; exit 1' } } }, env.config);
+  await putTask(env, repo, 'S-1', 'Say');
+  await script(env, [{ write: { 'a.txt': '1\n' } }, { write: { 'a.txt': '2\n' }, text: 'fix 1' }, { write: { 'a.txt': '3\n' }, text: 'fix 2' }, { write: { 'a.txt': '4\n' }, text: 'told' }]);
+  const clean = { output: { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] } };
+  await codexScript(env, [clean, clean, clean, clean]);
+  const jobs = new JobStore(env.state);
+  const dir = jobs.dir('app', 'S-1');
+  const served = await serve(env);
+  let stopped: WorkflowCheckpointV1;
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'S-1' });
+    await until('the stop at the cap', async () => (await jobs.read('app', 'S-1'))?.state === 'needs_human');
+    stopped = await checkpointIn(dir);
+    assert.equal(stopped.counters.edgeUses[2], 2);
+    const said = await runCli(env, ['say', 'app', 'S-1', 'Make the tests pass.']);
+    assert.equal(said.code, 0, said.stdout + said.stderr);
+    assert.match(said.stdout, /state: working/);
+    // The told turn runs (iteration 4), its round is clean and the tests fail again: tests_fix is at its
+    // cap already, so the job stops there once more.
+    await until('the next stop', async () => (await jobs.read('app', 'S-1'))?.iteration === 4 && (await jobs.read('app', 'S-1'))?.state === 'needs_human');
+  } finally {
+    await stop(served);
+  }
+  const job = (await jobs.read('app', 'S-1'))!;
+  assert.equal(job.workflow_superseded, undefined);
+  const checkpoint = await checkpointIn(dir);
+  const key = `command:say:${stopped.position.attempt}`;
+  const continuation = checkpoint.continuations?.[key];
+  assert.ok(continuation?.route === 'workflow', JSON.stringify(checkpoint.continuations));
+  assert.deepEqual([continuation.action, continuation.original_stop.code, typeof continuation.continued_at, continuation.decision.kind, continuation.decision.iterationDelta],
+    ['say', 'tests_failed', 'string', 'back', 0]);
+  assert.partialDeepStrictEqual(continuation.decision, { to: 'fix', rule: { kind: 'edge', edgeId: 'say_tests_failed_fix' } });
+  assert.match(continuation.input?.request_id ?? '', /^\d{15}-/);
+  assert.match(continuation.input?.sha256 ?? '', /^[0-9a-f]{64}$/);
+  // The Say charged no counter: the edges' uses are the stop's (tests_fix stopped at its cap again).
+  assert.deepEqual(checkpoint.counters, stopped.counters);
+  assert.equal(job.error?.code, 'tests_failed');
+  assert.equal(checkpoint.attempts[continuation.destination_attempt!]?.stepId, 'fix');
+  // The message was delivered once (the user's turn event), and no held request is left.
+  const events = (await readFile(join(dir, 'events.jsonl'), 'utf8')).split('\n').filter((line) => line.includes('Make the tests pass.'));
+  assert.ok(events.length >= 1);
+  assert.deepEqual((await readdir(join(dir, 'queue')).catch(() => [])).filter((name) => name.startsWith('.say-')), []);
 });
 
 test('the workflow engine over IPC: Pause mid-turn stops the runner before anything is published (the cut-off turn never completes its attempt); Resume validates, the turn goes on and its end goes through the gate', async () => {

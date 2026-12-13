@@ -19,7 +19,7 @@
 // that counts for it. A transition whose `when` the facts make false is no route, nor is one from a
 // step that never runs.
 import { FLOORS, type Group, isGroup, type Node, type Predicate, type Step, type Template } from './workflow-schema.js';
-import type { Path } from './workflow-graph.js';
+import { isStockTransition, type Path } from './workflow-graph.js';
 
 export type Floor = (typeof FLOORS)[number];
 const DELIVERY_HANDLERS: ReadonlySet<string> = new Set(['commit', 'handover', 'push']);
@@ -111,12 +111,17 @@ export function validateQualityFloor(workflow: Template, facts: ReadonlyMap<stri
   const live = (step: Step): boolean => step.enabled !== false && (step.when === undefined || evaluate(step.when, facts) !== false);
   const sure = (step: Step): boolean => step.enabled !== false && (step.when === undefined || evaluate(step.when, facts) === true);
   // Every jump that may happen: none whose `when` the facts rule out, nor from a step that never
-  // runs (disabled, or its `when` ruled out).
+  // runs (disabled, or its `when` ruled out). A stock command edge (classic.yaml's, isStockTransition)
+  // is no route of its own: the user's command reaches it only through its classic handler, whose
+  // guarded MR preparation (MrPart.prepareMr) and evidence check keep the floor.
   const jumps = new Map<number, number[]>();
   for (const transition of workflow.transitions ?? []) {
     const from = byId.get(transition.from.node);
     const to = byId.get(transition.to);
     const sourceRuns = from !== undefined && (isGroup(from.node) || live(from.node));
+    if (isStockTransition(workflow.id, transition)) {
+      continue;
+    }
     if (sourceRuns && to !== undefined && (transition.when === undefined || evaluate(transition.when, facts) !== false)) {
       jumps.set(from.exit, [...(jumps.get(from.exit) ?? []), to.entry]);
     }

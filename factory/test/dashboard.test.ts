@@ -37,6 +37,7 @@ import type { DashboardDigests, DashboardPlanner } from '../src/dashboard.js';
 import type { PlannerSession } from '../src/planner-session.js';
 import { type Config, loadConfig, loadEnvFile } from '../src/config.js';
 import type { HealthCheck } from '../src/health.js';
+import { STOCK_EDGES } from '../src/workflow-graph.js';
 import { fixture, withDashboard } from './support/dashboard-state.js';
 import { call, git, newEnv, newRepo, putTask, runCli, script, serve, stop, temp, waitFor } from './support/harness.js';
 
@@ -663,7 +664,12 @@ test('dashboard (SF-403): GET api/workflows: the registered workspaces sorted an
       assert.deepEqual(classic.selection.transitions.map((edge: { id: string; from: string; status: string; to: string; cap: unknown; direction: string }) => [edge.id, edge.from, edge.status, edge.to, edge.cap, edge.direction]), [
         ['review_fix', 'review_round', 'findings', 'fix', { setting: 'SF_MAX_ITERATIONS' }, 'backward'], ['simplify_failed', 'simplify', 'fail', 'delivery', null, 'forward'],
         ['tests_fix', 'tests', 'fail', 'fix', 2, 'backward'], ['e2e_fix', 'e2e', 'fail', 'fix', 2, 'backward'],
+        // The command edges, uncapped: an Accept forward to MR preparation (onto it again from it), a Say
+        // or the Simplify back to the Implementer step (onto it again at its own escalation).
+        ...STOCK_EDGES.map((edge) => [edge.id, edge.from.node, edge.from.status, edge.to, null, edge.from.node === edge.to ? 'self' : edge.to === 'mr_prep' ? 'forward' : 'backward']),
       ]);
+      assert.deepEqual(classic.selection.transitions.filter((edge: { cap: unknown }) => edge.cap === null).length, 37);
+      assert.deepEqual(classic.selection.transitions.find((edge: { id: string }) => edge.id === 'say_gate_rounds_fix').when, '(command_say = true and gate_rounds = true and owns_fix = true)');
       assert.deepEqual([classic.selection.limits.iterations, classic.selection.limits.stalled_gate_rounds, classic.selection.limits.gate_token_budget], [null, 5, { tokens_per_block: 5_000_000, changed_lines_per_block: 2000 }]);
       const joinOf = (id: string) => classic.selection.nodes.find((node: { id: string }) => node.id === id).join;
       assert.deepEqual([joinOf('job'), joinOf('review_round'), joinOf('delivery'), joinOf('mr_prep')], [null, 'all_pass', null, 'all_pass']);

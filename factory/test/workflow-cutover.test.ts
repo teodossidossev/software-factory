@@ -9,6 +9,7 @@
 // the real Core.transition; and the classic engine's proof (src/classic-proof.ts).
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -38,7 +39,8 @@ import { SNAPSHOT_FILE, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWo
 import {
   canaryReference, type EngineSettings, inspectWorkspaceEngine, readEngineSettings, readWorkspaceEngine, setWorkspaceEngine, withClaimEngine, WORKSPACE_ENGINES_DIR,
 } from '../src/workspace-engine.js';
-import { FAKE, newEnv, newRepo, processEnv, runCli, script, serve, stop, task } from './support/harness.js';
+import { call, FAKE, newEnv, newRepo, processEnv, putTask as putRepoTask, reviewScript, runCli, script, serve, stop, task } from './support/harness.js';
+import type { WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
 
 const TIMEOUT = { timeout: 120_000 };
 const roots: string[] = [];
@@ -1004,4 +1006,276 @@ test('Core.transition: a proof that cannot be written is reported and leaves the
   assert.equal(ready.state, 'ready_for_human_review');
   assert.equal((await new JobStore(dir).read('app', 'T-1'))!.state, 'ready_for_human_review');
   assert.ok(errors.some((line) => line.startsWith('app/T-1: the classic proof could not be recorded: ') && line.includes('not a regular file')), errors.join('\n'));
+});
+
+// ------------------------------------------------------------------ continuations replayed after a fault
+
+// The fault preload (test/support/fault.ts) for the sf processes of a run, firing times times, and its marker.
+async function faulted(writer: string, times = 1): Promise<{ extra: Record<string, string>; mark: string }> {
+  const mark = join(await mkdtemp(join(tmpdir(), 'sf-fault-')), 'fired');
+  const preload = new URL('./support/fault.js', import.meta.url).href;
+  return { mark, extra: { NODE_OPTIONS: `--import=${preload}`, SF_TEST_FAULT: writer, SF_TEST_FAULT_MARK: mark, SF_TEST_FAULT_TIMES: String(times) } };
+}
+
+const MR_TEXT = (ticket: string): string => [
+  `feat(${ticket}): Greet the reader`, '',
+  '## What', 'x', '## Why', 'The ticket asks for it.', '## How', 'x', '## Why the change', 'x', '## Special things to note', '- None.',
+  '## Change outline', 'x', '## Testing', 'x', '## Screenshots', 'N/A', '## Checklist', '- [x] Branch name', '',
+].join('\n');
+const ITEM = { path: 'README.md', problem: 'It greets anyone.', expected: 'Check the reader first.', severity: 'blocker' };
+const FIX = { verdict: 'fix', summary: 'Unchecked.', items: [ITEM], accepted_sensitive: [] };
+const CLEAN = { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] };
+const SUGGESTION = { path: 'guard.txt', what: 'The second guard.', why: 'The first one covers it.', saves_lines: 3, ledger_ids: [] };
+
+// A workflow job stopped at simplify_offered by the real flow (sf serve, the fake Claude): implemented,
+// fixed once (R1), its simplification offering one suggestion; extra turns and reviews follow it.
+async function simplifyOffered(name: string, writer: string, extraTurns: unknown[], extraReviews: unknown[], times = 1): Promise<{ env: Awaited<ReturnType<typeof newEnv>>; repo: string; jobs: JobStore; mark: string; served: Awaited<ReturnType<typeof serve>> }> {
+  const { extra, mark } = await faulted(writer, times);
+  const env = await newEnv(name, { SF_TEST_ENGINE: 'workflow', SF_REVIEW: 'on', SF_SIMPLIFY: 'on', ...extra });
+  const repo = await newRepo(env, `${name}-repo`, false);
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed' } } }, env.config);
+  await putRepoTask(env, repo, 'K-1', 'Greet the reader');
+  await script(env, [
+    { write: { 'README.md': 'hello world\n' }, text: 'Report of iteration 1' },
+    { write: { 'README.md': 'hello reader\n', 'guard.txt': 'guard\nguard again\n' }, text: '| R1 | fixed | Checked now. |' },
+    ...extraTurns,
+    { write: { '.software-factory/K-1.mr.md': MR_TEXT('K-1') }, text: 'prepared' },
+  ]);
+  await reviewScript(env, [{ output: FIX }, { output: CLEAN }, { output: { summary: 'One guard too many.', suggestions: [SUGGESTION] } }, ...extraReviews]);
+  const jobs = new JobStore(env.state);
+  const served = await serve(env);
+  await call(served, 'start', { workspace: 'app', ticket: 'K-1' });
+  await settled(jobs, 'K-1', (job) => job.state === 'needs_human' && job.error?.code === 'simplify_offered');
+  return { env, repo, jobs, mark, served };
+}
+
+// Waits (polling) until the job meets the condition; fails after 60 s with the job as it is.
+async function settled(jobs: JobStore, ticket: string, done: (job: Job) => boolean): Promise<Job> {
+  const deadline = Date.now() + 60_000;
+  for (;;) {
+    const job = await jobs.read('app', ticket);
+    if (job !== undefined && done(job)) {
+      return job;
+    }
+    if (Date.now() > deadline) {
+      const kinds = (await readFile(jobs.eventsPath('app', ticket), 'utf8').catch(() => '')).split('\n').filter((line) => line !== '').map((line) => {
+        const event = JSON.parse(line) as { type?: string; state?: { to?: string }; reviewer?: string; error?: string };
+        return event.type ?? (event.state === undefined ? '' : `>${event.state.to}`);
+      }).filter((kind) => kind !== '' && kind !== 'gate_event').slice(-25);
+      assert.fail(`timed out: ${JSON.stringify({ state: job?.state, error: job?.error, kinds })}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
+const checkpointOf = async (jobs: JobStore, ticket: string): Promise<WorkflowCheckpointV1> => JSON.parse(await readFile(join(jobs.dir('app', ticket), CHECKPOINT_FILE), 'utf8')) as WorkflowCheckpointV1;
+const eventsOf = async (jobs: JobStore, ticket: string): Promise<Array<Record<string, unknown>>> =>
+  (await readFile(jobs.eventsPath('app', ticket), 'utf8')).split('\n').filter((line) => line !== '').map((line) => JSON.parse(line) as Record<string, unknown>);
+
+// Whether the guard of an unreconciled continuation holds: the real job-scoped entry of the operation
+// lock (Core.lockedJob, as the runner takes it for a mutation of the job; a Core in runner mode, so no
+// runner is started) refuses another command (invalid_state, not carried out yet) before it runs.
+async function guardHeld(env: Awaited<ReturnType<typeof newEnv>>, ticket: string): Promise<boolean> {
+  const core = new Core({ stateDir: env.state } as Config, async () => {
+    throw new Error('not resolved here');
+  }, () => undefined, '', { engine: () => 'workflow', runner: { workspace: 'app', ticket } });
+  return core.lockedJob({ workspace: 'app', ticket }, async () => false).catch((error: unknown) => {
+    assert.ok(error instanceof FactoryError && error.code === 'invalid_state' && error.message.includes('not carried out yet'), String(error));
+    return true;
+  });
+}
+
+// The continuation the fault left unreconciled: applied, not carried out (the job at the stop it
+// answers, when given), and the guard held: no other command is admitted (guarded false: a Say
+// whose delivery is proved, only its record missing, guards nothing). Its key.
+async function unreconciledAt(env: Awaited<ReturnType<typeof newEnv>>, jobs: JobStore, ticket: string, action: string, stop?: string, guarded = true): Promise<string> {
+  const open = Object.entries((await checkpointOf(jobs, ticket)).continuations ?? {}).find(([, record]) => record.action === action && record.continued_at === null);
+  assert.ok(open !== undefined, `the fault left the continuation open: ${JSON.stringify({ continuations: (await checkpointOf(jobs, ticket)).continuations, job: await jobs.read('app', ticket) })}`);
+  assert.equal((await checkpointOf(jobs, ticket)).decisions.applied.includes(open[0]), true);
+  if (stop !== undefined) {
+    const held = (await jobs.read('app', ticket))!;
+    assert.deepEqual([held.state, held.error?.code], ['needs_human', stop]);
+  }
+  assert.equal(await guardHeld(env, ticket), guarded, guarded ? 'no other command is admitted while the continuation is unreconciled' : 'a delivered Say guards nothing');
+  return open[0];
+}
+
+// Waits (polling) until the runner sf serve started has reconciled the continuation (carried out);
+// then the guard is released and the run never pinned. Fails after 60 s.
+async function reconciled(env: Awaited<ReturnType<typeof newEnv>>, jobs: JobStore, ticket: string, key: string): Promise<WorkflowCheckpointV1> {
+  const deadline = Date.now() + 60_000;
+  let checkpoint = await checkpointOf(jobs, ticket);
+  while (checkpoint.continuations?.[key]?.continued_at === null) {
+    assert.ok(Date.now() < deadline, `not reconciled: ${JSON.stringify({ continuation: checkpoint.continuations?.[key], job: await jobs.read('app', ticket) })}`);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    checkpoint = await checkpointOf(jobs, ticket);
+  }
+  assert.equal(typeof checkpoint.continuations![key]!.continued_at, 'string');
+  assert.equal(await guardHeld(env, ticket), false, 'reconciled, the continuation guards nothing');
+  assert.deepEqual([checkpoint.superseded, (await jobs.read('app', ticket))!.workflow_superseded], [undefined, undefined]);
+  return checkpoint;
+}
+
+// The first state change out of working recorded at or after the given time (the job's next state
+// once the turn the time falls in ended).
+const nextMove = async (jobs: JobStore, ticket: string, after: string): Promise<Record<string, unknown> | undefined> =>
+  (await eventsOf(jobs, ticket)).find((event) => (event.state as { from?: string } | undefined)?.from === 'working' && typeof event.ts === 'string' && event.ts >= after);
+
+
+test('a Skip cut after its record, before its simplify_chosen event: at its stop no other command is admitted; the next command through sf serve starts the runner, which reconciles the Skip once (its event, its publication), and only then handles the command; never pinned', TIMEOUT, async () => {
+  const { env, jobs, mark, served } = await simplifyOffered('replay-skip-event', 'event:simplify_chosen', [], [{ output: CLEAN }]);
+  try {
+    const accepted = await runCli(env, ['accept', 'app', 'K-1']);
+    assert.notEqual(accepted.code, 0, 'the injected fault refused the Skip');
+    assert.ok((await stat(mark)).isFile());
+    const key = await unreconciledAt(env, jobs, 'K-1', 'skip', 'simplify_offered');
+    // The same command again, through sf serve: handled once its runner reconciled the Skip, on the job
+    // the Skip published (refused by its state), never by the guard.
+    const again = await runCli(env, ['accept', 'app', 'K-1']);
+    assert.notEqual(again.code, 0);
+    assert.doesNotMatch(again.stdout + again.stderr, /not carried out yet/);
+    await reconciled(env, jobs, 'K-1', key);
+    const skips = (await eventsOf(jobs, 'K-1')).filter((event) => event.type === 'simplify_chosen');
+    assert.deepEqual(skips.map((event) => [event.choice, event.continuation]), [['skip', key]]);
+    const record = JSON.parse(await readFile(join(jobs.iterationDir('app', 'K-1', 2), 'simplify.json'), 'utf8')) as { skipped_at?: string; continuation?: string };
+    assert.deepEqual([typeof record.skipped_at, record.continuation], ['string', key]);
+    assert.equal((await eventsOf(jobs, 'K-1')).filter((event) => (event.state as { to?: string } | undefined)?.to === 'preparing_mr').length, 1);
+    await settled(jobs, 'K-1', (job) => job.state === 'ready_for_human_review');
+  } finally {
+    await stop(served);
+  }
+});
+
+test('a Skip cut after its event, before its publication (the job never written as preparing_mr): sf serve\'s startup recovery starts the runner, which publishes it once; the record and the event written once', TIMEOUT, async () => {
+  const { env, jobs, mark, served } = await simplifyOffered('replay-skip-publish', 'write:preparing_mr', [], [{ output: CLEAN }]);
+  try {
+    const accepted = await runCli(env, ['accept', 'app', 'K-1']);
+    assert.notEqual(accepted.code, 0, 'the injected fault refused the publication');
+  } finally {
+    await stop(served);
+  }
+  assert.ok((await stat(mark)).isFile());
+  const key = await unreconciledAt(env, jobs, 'K-1', 'skip', 'simplify_offered');
+  const restarted = await serve(env);
+  try {
+    await reconciled(env, jobs, 'K-1', key);
+    await settled(jobs, 'K-1', (job) => job.state === 'ready_for_human_review');
+  } finally {
+    await stop(restarted);
+  }
+  const skips = (await eventsOf(jobs, 'K-1')).filter((event) => event.type === 'simplify_chosen');
+  assert.deepEqual(skips.map((event) => event.continuation), [key]);
+  const moves = (await eventsOf(jobs, 'K-1')).filter((event) => (event.state as { to?: string } | undefined)?.to === 'preparing_mr');
+  assert.equal(moves.length, 1);
+});
+
+test('a Simplify cut after its Fix section was written, before fix_added (the best-effort write and the settlement\'s repair both failed): published, it stays unreconciled; the next command waits for its reconciliation, the gate barrier writes fix_added before the job\'s next state; one Fix section (one marker), one event', TIMEOUT, async () => {
+  const fixTurn = { write: { 'guard.txt': 'guard\n' }, text: 'Simplified.' };
+  const { env, repo, jobs, mark, served } = await simplifyOffered('replay-simplify', 'history:fix_added', [fixTurn], [{ output: CLEAN }], 2);
+  let key = '';
+  try {
+    const simplified = await runCli(env, ['simplify', 'app', 'K-1']);
+    assert.equal(simplified.code, 0, simplified.stdout + simplified.stderr);
+    key = Object.entries((await checkpointOf(jobs, 'K-1')).continuations ?? {}).find(([, record]) => record.action === 'simplify')![0];
+    // Another command now is handled only once the continuation is reconciled (by the gate barrier
+    // or the runner's pickup before it): refused by the job's state, never by the guard.
+    const other = await runCli(env, ['simplify', 'app', 'K-1']);
+    assert.notEqual(other.code, 0);
+    assert.doesNotMatch(other.stdout + other.stderr, /not carried out yet/);
+    assert.equal(typeof (await checkpointOf(jobs, 'K-1')).continuations![key]!.continued_at, 'string', 'reconciled before the command was handled');
+    await settled(jobs, 'K-1', (job) => ['ready_for_human_review', 'needs_human'].includes(job.state) && job.error?.code !== 'simplify_offered');
+  } finally {
+    await stop(served);
+  }
+  assert.equal((await readFile(mark, 'utf8')).split('\n').length - 1, 2, 'the write failed twice');
+  const after = await reconciled(env, jobs, 'K-1', key);
+  // Reconciled before the job's next state (the end of the Fix turn the Simplify sent).
+  const published = (await eventsOf(jobs, 'K-1')).find((event) => event.type === 'simplify_chosen')!.ts as string;
+  const next = await nextMove(jobs, 'K-1', published);
+  assert.ok(next === undefined || after.continuations![key]!.continued_at! <= (next.ts as string), JSON.stringify({ continued: after.continuations![key], next }));
+  const taskText = await readFile(join(repo, '.software-factory', 'K-1.md'), 'utf8');
+  assert.equal(taskText.split('\n').filter((line) => line === `<!-- continuation: ${key} -->`).length, 1);
+  assert.equal(taskText.split('\n').filter((line) => /^## Fix \d+: Simplify$/.test(line)).length, 1);
+  const history = (await readFile(join(env.state, 'tickets', 'app', 'K-1', 'history.jsonl'), 'utf8')).split('\n').filter((line) => line !== '').map((line) => JSON.parse(line) as Record<string, unknown>);
+  assert.deepEqual(history.filter((event) => event.kind === 'fix_added' && event.continuation === key).length, 1);
+  const chosen = (await eventsOf(jobs, 'K-1')).filter((event) => event.type === 'simplify_chosen');
+  assert.deepEqual(chosen.map((event) => [event.choice, event.continuation]), [['simplify', key]]);
+  // The Fix turn the Simplify sends ran once: its prompt names the Simplify Fix section once.
+  assert.equal((await eventsOf(jobs, 'K-1')).filter((event) => event.by === 'factory' && typeof event.prompt === 'string' && event.iteration === 3).length >= 1, true);
+});
+
+// A workflow job stopped at tests_failed by the real flow (its tests always fail, sf serve, the fake
+// Claude), the fault preload set; then sf say with the user's message.
+async function saidAtTestsFailed(name: string, writer: string): Promise<{ env: Awaited<ReturnType<typeof newEnv>>; jobs: JobStore; mark: string; served: Awaited<ReturnType<typeof serve>>; said: { code: number | null; stdout: string; stderr: string } }> {
+  const { extra, mark } = await faulted(writer);
+  const env = await newEnv(name, { SF_TEST_ENGINE: 'workflow', SF_REVIEW: 'on', ...extra });
+  const repo = await newRepo(env, `${name}-repo`, false);
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo two tests failed; exit 1' } } }, env.config);
+  await putRepoTask(env, repo, 'K-1', 'Say');
+  await script(env, [{ write: { 'a.txt': '1\n' } }, { write: { 'a.txt': '2\n' }, text: 'fix 1' }, { write: { 'a.txt': '3\n' }, text: 'fix 2' }, { write: { 'a.txt': '4\n' }, text: 'told' }]);
+  await reviewScript(env, [{ output: CLEAN }, { output: CLEAN }, { output: CLEAN }, { output: CLEAN }]);
+  const jobs = new JobStore(env.state);
+  const served = await serve(env);
+  await call(served, 'start', { workspace: 'app', ticket: 'K-1' });
+  await settled(jobs, 'K-1', (job) => job.state === 'needs_human' && job.error?.code === 'tests_failed');
+  return { env, jobs, mark, served, said: await runCli(env, ['say', 'app', 'K-1', 'Make the tests pass.']) };
+}
+
+// The prompts of the user that carried the Say's message.
+const delivered = async (jobs: JobStore): Promise<Array<Record<string, unknown>>> =>
+  (await eventsOf(jobs, 'K-1')).filter((event) => event.by === 'user' && typeof event.prompt === 'string' && event.prompt.includes('Make the tests pass.'));
+
+// The Say continuation reconciled by the runner sf serve's startup recovery starts: its message in one
+// prompt of the user (delivered by the replay: carried out before the job's next state); its request
+// retired; never pinned.
+async function sayReconciled(env: Awaited<ReturnType<typeof newEnv>>, jobs: JobStore, key: string, replayed: boolean): Promise<void> {
+  const restarted = await serve(env);
+  try {
+    const after = await reconciled(env, jobs, 'K-1', key);
+    const prompts = await delivered(jobs);
+    assert.equal(prompts.length, 1);
+    const next = await nextMove(jobs, 'K-1', prompts[0]!.ts as string);
+    assert.ok(!replayed || next === undefined || after.continuations![key]!.continued_at! <= (next.ts as string), JSON.stringify({ continued: after.continuations![key], next }));
+    await settled(jobs, 'K-1', (job) => job.state !== 'working' && job.state !== 'awaiting_review');
+  } finally {
+    await stop(restarted);
+  }
+  // Nothing held or queued; the retired request's bytes (.said-) stay as the proof of what was delivered.
+  const queue = await readdir(join(jobs.dir('app', 'K-1'), 'queue')).catch(() => [] as string[]);
+  assert.deepEqual(queue.filter((name) => name.startsWith('.say-') || (name.endsWith('.json') && !name.startsWith('.said-'))), []);
+  assert.equal(queue.some((name) => name.startsWith('.said-')), true);
+}
+
+test('a Say cut after its message was delivered, before its continuation was carried out: delivered once before any later state, so it guards nothing more; sf serve\'s startup recovery starts the runner, which carries it out once; never pinned', TIMEOUT, async () => {
+  const { env, jobs, mark, served, said } = await saidAtTestsFailed('replay-say', 'mark:say');
+  try {
+    assert.equal(said.code, 0, said.stdout + said.stderr);
+    // The message is delivered; carrying the continuation out is what the fault refuses.
+    await settled(jobs, 'K-1', () => existsSync(mark));
+    await settled(jobs, 'K-1', (job) => job.state !== 'working' && job.state !== 'awaiting_review');
+  } finally {
+    await stop(served);
+  }
+  const key = await unreconciledAt(env, jobs, 'K-1', 'say', undefined, false);
+  const prompts = await delivered(jobs);
+  assert.equal(prompts.length, 1);
+  const next = await nextMove(jobs, 'K-1', prompts[0]!.ts as string);
+  assert.ok(next !== undefined && (next.ts as string) >= (prompts[0]!.ts as string), 'delivered before the job\'s next state');
+  await sayReconciled(env, jobs, key, false);
+});
+
+test('a Say cut after its state change, before its turn (job.json written as working, its state event refused): its request stays held and no other command is admitted; sf serve\'s startup recovery starts the runner, which replays it under its continuation; delivered once, never pinned', TIMEOUT, async () => {
+  const { env, jobs, mark, served, said } = await saidAtTestsFailed('replay-say-turn', 'state:needs_human>working');
+  try {
+    assert.notEqual(said.code, 0, 'the injected fault refused the Say');
+    assert.ok((await stat(mark)).isFile());
+  } finally {
+    await stop(served);
+  }
+  assert.equal((await jobs.read('app', 'K-1'))!.state, 'working');
+  const key = await unreconciledAt(env, jobs, 'K-1', 'say');
+  const request = (await checkpointOf(jobs, 'K-1')).continuations![key]!.input!.request_id;
+  assert.equal(existsSync(join(jobs.dir('app', 'K-1'), 'queue', `.say-${request}.json`)), true, 'the unreconciled continuation keeps its request held');
+  assert.equal((await delivered(jobs)).length, 0);
+  await sayReconciled(env, jobs, key, true);
 });

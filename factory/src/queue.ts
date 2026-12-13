@@ -15,7 +15,8 @@
 // With planCheck the scheduler starts a queued ticket only when the Task check of its current
 // Task file is ready or not needed, or its entry is forced (Start anyway);
 // otherwise the entry stays in place and its row says why. A pass asks for the check of an entry
-// that nothing else holds and whose plan has none (onUnchecked).
+// that nothing else holds and whose plan has none (onUnchecked). With planApproval, an entry whose
+// workspace requires plan approval also waits, forced or not, for the approval of its saved Task file.
 // A queued ticket with builds_on (src/builds-on.ts) also waits for the ticket it builds on: until
 // that ticket's job has a prepared commit to build on, or the ticket is merged.
 // A start that cannot fetch its base (fetch_failed: the network is gone) leaves no job (the start
@@ -35,13 +36,16 @@ import { type QueueResourceCheck, QueueResourceGate } from './machine-resources.
 import { limitResetNotification, type Notification, type NotifyModeOf } from './notify.js';
 import { type ByItself, type ByItselfDeps, lookByItself, RemovedStore, sameTicket } from './queue-by-itself.js';
 import { dependenciesMerged, type DependencyLookup } from './queue-dependencies.js';
-import { type PlanCheck, PLAN_NOT_CHECKED, planHold } from './queue-plan.js';
+import { PLAN_APPROVAL_REQUIRED } from './plan-approval.js';
+import { type PlanApprovalCheck, type PlanCheck, PLAN_NOT_CHECKED, planHold, startHold } from './queue-plan.js';
 import { fetchRetryNotification, RETRY_CODE, retryDelayMs, retryPending } from './queue-retry.js';
-import { MAX_RUNNING, MIN_RUNNING, ON_LIMIT_RULES, type OnLimitRule, type QueueEntry, type QueueError, type QueueFile, type QueueStore } from './queue-store.js';
-import { resolveWorkspace, type Workspace, WORKSPACE_NAME_DESCRIPTION, WORKSPACE_NAME_PATTERN, workspaceNotifyMode } from './registry.js';
+import {
+  checkPosition, checkRef, insert, MAX_RUNNING, MIN_RUNNING, ON_LIMIT_RULES, type OnLimitRule, type QueueEntry, type QueueError, type QueueFile, type QueueStore, queuedIndex,
+} from './queue-store.js';
+import { resolveWorkspace, type Workspace, workspaceNotifyMode } from './registry.js';
 import type { DependencyRow, Setup } from './setup.js';
 import { taskSha256 } from './task-check.js';
-import { isDraft, landsAfter, parseFrontMatter, readTask, TASK_DIR, taskBuildsOn, TICKET_DESCRIPTION, TICKET_PATTERN, type TicketRef } from './task-file.js';
+import { isDraft, landsAfter, parseFrontMatter, readTask, TASK_DIR, taskBuildsOn, type TicketRef } from './task-file.js';
 import type { TicketHistory } from './ticket-history.js';
 
 // queue.json's format and store live in src/queue-store.ts, the plan check of an entry in
@@ -77,8 +81,9 @@ function timedJobs(jobs: Job[]): Job[] {
 
 // A queued ticket as the queue shows it: its 1-based position, the tickets it lands after that are
 // not merged yet and the ticket it builds on while it cannot build on it yet (with their dependency
-// states, each ticket once), whether it is forced by hand, why its plan holds it or why the plan
-// revision forced it (null when ready, forced by hand, or no plan check) and, after a start that could not fetch,
+// states, each ticket once), whether it is forced by hand, why its plan holds it (its approval first,
+// forced or not: startHold) or why the plan revision forced it (null when approved or not required, and
+// ready, forced by hand, or no plan check) and, after a start that could not fetch,
 // its next try while it is ahead (passed over until at; null otherwise: once due, the entry waits
 // as any other).
 export interface QueueRow {
@@ -133,6 +138,10 @@ export interface RunQueueOptions {
   notifyMode?: NotifyModeOf;
   // The Task check of a queued ticket, given its entry; without it every plan counts as ready.
   planCheck?: (workspace: string, ticket: string, entry?: QueueEntry) => Promise<PlanCheck>;
+  // The plan approval of a queued ticket's saved Task file, before its plan check, forced or not
+  // (sf serve, sf health: checkPlanApproval); rejects with plan_approval_required where it is missing.
+  // Without it no entry is held for its approval.
+  planApproval?: PlanApprovalCheck;
   // Called after every change of the queue and its pass (sf serve: the plan revision); never throws.
   onQueueChanged?: () => void;
   // Called after a ticket was added (the dashboard, the CLI and MCP alike; sf serve: the automatic
@@ -176,6 +185,7 @@ export class RunQueue {
   readonly #notify: (notification: Notification) => Promise<unknown>;
   readonly #notifyMode: NotifyModeOf;
   readonly #planCheck: ((workspace: string, ticket: string, entry?: QueueEntry) => Promise<PlanCheck>) | undefined;
+  readonly #planApproval: PlanApprovalCheck | undefined;
   readonly #onQueueChanged: () => void;
   readonly #onAdded: (workspace: string, ticket: string) => void;
   readonly #onUnchecked: ((workspace: string, ticket: string) => void) | undefined;
@@ -208,6 +218,7 @@ export class RunQueue {
     this.#notify = options.notify ?? (() => Promise.resolve());
     this.#notifyMode = options.notifyMode ?? ((name) => workspaceNotifyMode(name));
     this.#planCheck = options.planCheck;
+    this.#planApproval = options.planApproval;
     this.#onQueueChanged = options.onQueueChanged ?? (() => {});
     this.#onAdded = options.onAdded ?? (() => {});
     this.#onUnchecked = options.onUnchecked;
@@ -384,13 +395,18 @@ export class RunQueue {
   }
 
   // Start anyway: the queued ticket starts whatever its plan check says, for any version
-  // of its Task file, until it leaves the queue (not_queued otherwise).
+  // of its Task file, until it leaves the queue (not_queued otherwise). It skips only the check: where
+  // the workspace requires plan approval, the saved Task file must be approved (planApproval:
+  // plan_approval_required, nothing written), and an edited one is held again until approved. The
+  // look and the write hold the queue's chain, then the ticket's lock, as an approval and a Save.
   async force(workspace: string, ticket: string): Promise<{ force: true }> {
     checkRef(workspace, ticket);
-    return this.#change((queue) => {
-      queue.entries[queuedIndex(queue, workspace, ticket)]!.force = true;
+    return this.#change((queue) => this.withTicket(workspace, ticket, async () => {
+      const index = queuedIndex(queue, workspace, ticket);
+      await this.#planApproval?.(workspace, ticket);
+      queue.entries[index]!.force = true;
       return { force: true as const };
-    });
+    }));
   }
 
   // Takes a queued ticket out (not_queued otherwise): the user's "not now". The removal is recorded
@@ -486,7 +502,7 @@ export class RunQueue {
     for (const [index, entry] of queue.entries.entries()) {
       const info = await this.#taskInfo(entry);
       const waits = info === 'gone' ? [] : await this.#waits(info);
-      const plan = info === 'gone' ? { eligible: true, reason: null } : await planHold(this.#planCheck, entry);
+      const plan = info === 'gone' ? { eligible: true, reason: null } : await startHold(this.#planApproval, this.#planCheck, entry);
       if (next === null && info !== 'gone' && waits.length === 0 && plan.eligible && !retryPending(entry, this.#clock())) {
         next = { workspace: entry.workspace, ticket: entry.ticket };
       }
@@ -603,7 +619,7 @@ export class RunQueue {
       waiting = false;
       for (const entry of queue.entries) {
         const info = infos.get(`${entry.workspace}/${entry.ticket}`);
-        if (info === undefined || info === 'gone' || heldNow.has(entry) || retryPending(entry, this.#clock()) || !(await planHold(this.#planCheck, entry)).eligible) {
+        if (info === undefined || info === 'gone' || heldNow.has(entry) || retryPending(entry, this.#clock()) || !(await startHold(this.#planApproval, this.#planCheck, entry)).eligible) {
           continue;
         }
         if (await this.#dependenciesDone(info, fetched)) {
@@ -624,7 +640,7 @@ export class RunQueue {
         if (this.#updating()) {
           return 'updating';
         }
-        if (!(await planHold(this.#planCheck, entry)).eligible) {
+        if (!(await startHold(this.#planApproval, this.#planCheck, entry)).eligible) {
           return 'held';
         }
         // The machine, last: a breach, a close or the marker during the sample claims nothing.
@@ -634,7 +650,8 @@ export class RunQueue {
         }
         const index = queue.entries.indexOf(entry);
         queue.entries.splice(index, 1);
-        // The start's time, for the health check queue, in the same write.
+        // The start's time, for the health check queue, in the same write; the one before, for a start refused for its approval.
+        const lastStart = queue.last_start;
         queue.last_start = now();
         // Out of queue.json before the start: a restart in between never starts it twice.
         await this.#store.write(queue);
@@ -651,6 +668,18 @@ export class RunQueue {
           if (error instanceof FactoryError && error.code === 'job_exists') {
             // Started by hand since the pass read the jobs: out of the queue without an error.
             return 'next';
+          }
+          if (error instanceof FactoryError && error.code === PLAN_APPROVAL_REQUIRED) {
+            // The Task file changed since the look, unapproved: the entry goes back as it was, with the last start
+            // as it was (absent too), without an error, held for this pass.
+            queue.entries.splice(index, 0, entry);
+            if (lastStart === undefined) {
+              delete queue.last_start;
+            } else {
+              queue.last_start = lastStart;
+            }
+            await this.#store.write(queue);
+            return 'held';
           }
           if (error instanceof FactoryError && error.code === RETRY_CODE) {
             // The base could not be fetched (the start left no job): the entry goes back where it
@@ -780,40 +809,4 @@ export class RunQueue {
     this.#resetTimer = setTimeout(() => void this.schedule(), Math.min(...waits, 2 ** 31 - 1));
     this.#resetTimer.unref();
   }
-}
-
-// The names of a queue change: invalid_name, invalid_ticket.
-function checkRef(workspace: string, ticket: string): void {
-  if (!WORKSPACE_NAME_PATTERN.test(workspace)) {
-    throw new FactoryError('invalid_name', `workspace name must be ${WORKSPACE_NAME_DESCRIPTION}.`);
-  }
-  if (!TICKET_PATTERN.test(ticket)) {
-    throw new FactoryError('invalid_ticket', `ticket must be ${TICKET_DESCRIPTION}.`);
-  }
-}
-
-// A 1-based position, as a 0-based index; invalid_position otherwise.
-function checkPosition(value: number, name: string): number {
-  if (!Number.isInteger(value) || value < 1) {
-    throw new FactoryError('invalid_position', `${name} must be a whole number from 1.`);
-  }
-  return value - 1;
-}
-
-// Puts the ticket in the queue at index (0-based; beyond the end: the end) and clears its last start
-// error; returns its 1-based position.
-function insert(queue: QueueFile, ref: TicketRef, index: number): number {
-  const position = Math.min(index, queue.entries.length);
-  queue.entries.splice(position, 0, { workspace: ref.workspace, ticket: ref.ticket, queued_at: now() });
-  queue.errors = queue.errors.filter((error) => !sameTicket(error, ref));
-  return position + 1;
-}
-
-// The 0-based index of a queued ticket; not_queued otherwise.
-function queuedIndex(queue: QueueFile, workspace: string, ticket: string): number {
-  const index = queue.entries.findIndex((entry) => sameTicket(entry, { workspace, ticket }));
-  if (index < 0) {
-    throw new FactoryError('not_queued', `${workspace}/${ticket} is not in the queue.`);
-  }
-  return index;
 }

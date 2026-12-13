@@ -602,6 +602,15 @@ test('dashboard ticket start (SF-040): POST only, the action checks, Execution.s
     assert.deepEqual(error(await act(base, path, {})), { status: 409, code: 'task_draft' });
     fake.answer = new FactoryError('job_exists', 'The job for app/T-5 is working.');
     assert.deepEqual(error(await act(base, path, {})), { status: 409, code: 'job_exists' });
+    // Without the plan approval its workspace requires: a conflict, its code and message kept; Restart, with or without the kept files, alike.
+    const approval = 'app requires plan approval: the saved revision of .software-factory/T-5.md is not approved. Review it, then run: sf plan approve app T-5 --sha256 ' + 'a'.repeat(64);
+    fake.answer = new FactoryError('plan_approval_required', approval);
+    for (const [route, body] of [[path, {}], ['api/jobs/app/T-1/restart', { keep_files: true }], ['api/jobs/app/T-1/restart', {}]] as const) {
+      const reply = await act(base, route, body);
+      assert.deepEqual([reply.status, JSON.parse(reply.body)], [409, { ok: false, error: { code: 'plan_approval_required', message: approval } }], route);
+    }
+    assert.deepEqual(fake.calls.slice(3), [['start', 'app', 'T-5'], ['restart', 'app', 'T-1', true], ['restart', 'app', 'T-1', false]]);
+    fake.calls.splice(3);
     assert.equal(fake.calls.length, 3);
 
     // The reviewer routes of the MCP Events era answer like any unknown path.
@@ -613,11 +622,14 @@ test('dashboard ticket start (SF-040): POST only, the action checks, Execution.s
   });
 });
 
-// A run queue that records each change and answers with answer (thrown when it is an Error).
-function fakeQueue(view: QueueView): DashboardQueue & { calls: unknown[][]; answer: unknown } {
+// A run queue that records each change and answers with answer (thrown when it is an Error); the
+// passes asked for are counted apart (scheduled).
+function fakeQueue(view: QueueView): DashboardQueue & { calls: unknown[][]; answer: unknown; scheduled: number } {
   const fake = {
     calls: [] as unknown[][],
     answer: undefined as unknown,
+    scheduled: 0,
+    schedule: async (): Promise<void> => void (fake.scheduled += 1),
     view: async () => view,
     change: async (name: string, ...args: unknown[]): Promise<any> => {
       fake.calls.push([name, ...args]);
@@ -648,20 +660,25 @@ test('dashboard queue (SF-071, SF-072, SF-086): the eight POST routes with stric
         retry: { code: 'fetch_failed', at: '2026-11-05T09:10:00.000Z', retries: 2 },
       },
       { workspace: 'app', ticket: 'T-6', position: 2, queued_at: '2026-11-05T09:01:00.000Z', waits_for: [], force: true, plan_reason: null, retry: null },
+      // Forced, and held again for the approval its workspace requires.
+      { workspace: 'app', ticket: 'T-7', position: 3, queued_at: '2026-11-05T09:02:00.000Z', waits_for: [], force: true, plan_reason: 'plan approval required', retry: null },
     ], next: { workspace: 'app', ticket: 'T-6' },
   };
   const queue = fakeQueue(view);
-  const setup = fakeSetup([workspaceRow('app'), workspaceRow('web')], [ticketRow('app', 'T-5', 'Five', false), ticketRow('app', 'T-6', 'Six', false), ticketRow('web', 'W-1', 'Web', false, 'failed')]);
+  const setup = fakeSetup([workspaceRow('app'), workspaceRow('web')], [
+    ticketRow('app', 'T-5', 'Five', false), ticketRow('app', 'T-6', 'Six', false), ticketRow('app', 'T-7', 'Seven', false), ticketRow('web', 'W-1', 'Web', false, 'failed'),
+  ]);
   await withDashboard('dash-act-queue', fakeActions(), async (dashboard) => {
     const base = dashboard.url;
     // The tickets payload: the queue's state, each row's position and failed start.
     const payload = JSON.parse((await fetchRaw(new URL('api/tickets', base))).body);
     assert.deepEqual(payload.queue, { max_running: 2, running: 1, held: true, hold_reason: 'usage limit', next: { workspace: 'app', ticket: 'T-6' }, on_limit: 'resume-then-queue', limit_hold: null });
     assert.deepEqual(payload.tickets.map((row: Record<string, unknown>) => [row.ticket, row.queue_position, row.queue_error, row.queue_reason, row.queue_force]), [
-      ['T-5', 1, null, 'plan not ready: 1 blocker, 0 major', false], ['T-6', 2, null, null, true], ['W-1', null, { code: 'branch_exists', message: 'The branch exists.' }, null, false],
+      ['T-5', 1, null, 'plan not ready: 1 blocker, 0 major', false], ['T-6', 2, null, null, true], ['T-7', 3, null, 'plan approval required', true],
+      ['W-1', null, { code: 'branch_exists', message: 'The branch exists.' }, null, false],
     ]);
     // SF-236: the next try of a start that could not fetch.
-    assert.deepEqual(payload.tickets.map((row: Record<string, unknown>) => row.queue_retry), [{ code: 'fetch_failed', at: '2026-11-05T09:10:00.000Z', retries: 2 }, null, null]);
+    assert.deepEqual(payload.tickets.map((row: Record<string, unknown>) => row.queue_retry), [{ code: 'fetch_failed', at: '2026-11-05T09:10:00.000Z', retries: 2 }, null, null, null]);
     // POST only; an unknown action is no route.
     for (const method of ['GET', 'PUT']) {
       const reply = await act(base, 'api/queue/add', {}, { method });
@@ -708,6 +725,11 @@ test('dashboard queue (SF-071, SF-072, SF-086): the eight POST routes with stric
       const refused = await act(base, 'api/queue/limit', { max_running: 30 });
       assert.deepEqual([refused.status, JSON.parse(refused.body)], [status, { ok: false, error: { code, message: `The ${code} message.` } }], code);
     }
+    // Start anyway without the plan approval the workspace requires: a conflict, its code kept.
+    queue.answer = new FactoryError('plan_approval_required', 'app requires plan approval: T-5 is not approved.');
+    const force = await act(base, 'api/queue/force', { workspace: 'app', ticket: 'T-5' });
+    assert.deepEqual([force.status, JSON.parse(force.body)], [409, { ok: false, error: { code: 'plan_approval_required', message: 'app requires plan approval: T-5 is not approved.' } }]);
+    assert.equal(queue.scheduled, 0);
   }, setup, { queue });
   // Without a run queue the routes are not there.
   await withDashboard('dash-act-no-queue', fakeActions(), async (dashboard) => {

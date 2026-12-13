@@ -723,10 +723,16 @@ function waitingRow(row: TicketRow): HTMLLIElement {
     line.title = `The queue tries again by itself (failure ${retry.retries}); Remove from queue stops it`;
     item.append(line);
   }
-  if (queued && typeof row.queue_reason === 'string' && row.queue_reason !== '') {
+  const approvalHeld = row.queue_reason === 'plan approval required';
+  const unavailable = row.queue_reason === 'plan unavailable';
+  if (queued && typeof row.queue_reason === 'string' && row.queue_reason !== '' && (row.queue_force !== true || approvalHeld || unavailable)) {
     const reason = el('div', 'waits qreason', row.queue_reason);
-    reason.title = 'The queue starts a ticket once the Task check of its current Task file is ready';
+    reason.title = approvalHeld ? 'Approve the saved Task revision to start.' : unavailable ? 'The queue could not read the saved Task file or its workflow; open the ticket to see why'
+      : 'The queue starts a ticket once the Task check of its current Task file is ready';
     item.append(reason);
+    if (approvalHeld && row.queue_force === true) {
+      item.append(el('div', 'waits qreason', 'plan check forced'));
+    }
   }
   const act = el('div', 'act');
   const busy = state.setupPending.has(`ticket:${key}`) || state.ticketConfirm !== null;

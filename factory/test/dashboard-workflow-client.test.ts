@@ -167,6 +167,11 @@ async function openWorkflow(selection: unknown = appSelection()): Promise<Page> 
 
 // The classic projection of a registry (app with two revision rounds, web without), with
 // SF_MODEL and SF_MAX_ITERATIONS set in the environment, and env's settings beside them.
+// The classic selection without its stock command edges (the user's commands answered at a stop):
+// the routes the flow takes on its own, whose layout the route tests below pin.
+const withoutCommands = (selection: Awaited<ReturnType<typeof classic>>): Awaited<ReturnType<typeof classic>> =>
+  ({ ...selection, transitions: selection.transitions.filter((edge) => edge.when?.includes('command_') !== true) });
+
 async function classic(workspace = 'app', env: NodeJS.ProcessEnv = {}) {
   const config = await mkdtemp(join(tmpdir(), 'sf-workflow-view-'));
   try {
@@ -313,7 +318,7 @@ test('workflow client (SF-416): the classic workflow on one rail: the title, the
   assert.deepEqual([dot('implement'), dot('review_stop'), dot('simplify'), dot('request')], ['wp-dot wp-fill wp-a-impl', 'wp-dot wp-ring wp-a-you', 'wp-dot wp-optional wp-a-claude', 'wp-dot wp-ring wp-a-you']);
   // One short settings line at most: Implement's model, the plan check's Claude model, the queue's wait.
   const line = (id: string) => own(rowOf(page, id), 'wp-facts')[0]?.textContent ?? null;
-  assert.deepEqual([line('implement'), line('task_check'), line('queue'), line('fix'), line('plan_revision')], ['Model Opus 5.5', 'Claude Claude Code default', 'Waits for dependencies, plan, slot, machine', null, null]);
+  assert.deepEqual([line('implement'), line('task_check'), line('queue'), line('fix'), line('plan_revision')], ['Model Opus 5.5', 'Claude Claude Code default', 'Waits for dependencies, plan, approval where required, slot, machine', null, null]);
   // No setting named on the canvas; no IDs shown.
   assert.doesNotMatch(shownText(rail), /SF_|plan_revision\.|workspaces\.json/);
   assert.deepEqual(rail.querySelectorAll('.wp-id').filter((node) => !node.hidden), []);
@@ -324,7 +329,9 @@ test('workflow client (SF-416): the classic workflow on one rail: the title, the
 });
 
 test('workflow client (SF-416): the classic routes: a bracket each, tests_fix and e2e_fix sharing one, on lanes apart where they overlap, the planning loop with the workspace\'s rounds; their words in the row they leave', async () => {
-  const selection = await classic();
+  // The stock command edges are drawn too, one bracket per command and destination.
+  assert.ok(labels(await openWorkflow(await classic())).some(([ids]) => ids === 'accept_tests_failed accept_e2e_failed retry_tests_unavailable retry_e2e_unavailable'));
+  const selection = withoutCommands(await classic());
   const page = await openWorkflow(selection);
   assert.deepEqual(labels(page), [
     ['plan_revision', '↺ Back to Plan check, up to 2 rounds'],
@@ -353,7 +360,7 @@ test('workflow client (SF-416): the classic routes: a bracket each, tests_fix an
   assert.deepEqual(labels(other).slice(-2), [['tests_fix', '↺ Back to Fix, up to 2 rounds'], ['e2e_fix', '↺ Back to Fix, up to 3 rounds']]);
   assert.deepEqual([pieces(other, 'tests_fix')[0]![2], pieces(other, 'e2e_fix')[0]![2]], ['1', '2']);
   // Without plan_revision in the registry the loop is off in this workspace.
-  const web = await openWorkflow(await classic('web'));
+  const web = await openWorkflow(withoutCommands(await classic('web')));
   assert.equal(labels(web)[0]![1], '↺ Back to Plan check; off in this workspace');
 });
 
@@ -546,10 +553,12 @@ test('workflow client (SF-416): a step\'s details in order: what it does with it
     'Time limit': '30 min (SF_TEST_TIMEOUT_MS, default)', 'Test lane': 'on (SF_TEST_LANE, default)', 'Tests on the merged change': 'no (test_merged, default)',
     'Quality floor': 'the tests must pass', Command: 'tests', Lock: 'none', Ports: 'none',
   });
-  // Its own route, and the one into delivery, the group around it.
-  assert.deepEqual(inspector(page).querySelectorAll('.wf-routes li').map((node) => node.textContent), [
+  // Its own route, and the one into delivery, the group around it; then the stock command edges of its group (the user's commands at its stops).
+  const routes = inspector(page).querySelectorAll('.wf-routes li').map((node) => node.textContent);
+  assert.deepEqual(routes.filter((text) => !text.includes('command_')), [
     'Simplify, on failure: go to Tests and end-to-end.', 'Tests, on failure: back to Fix, up to 2 rounds.',
   ]);
+  assert.ok(routes.includes('Tests and end-to-end, when it needs you and (command_retry = true and tests_unavailable = true): repeat Tests and end-to-end, no round limit.'));
   assert.equal(inspector(page).querySelectorAll('.wf-paths li')[2]!.textContent, 'steps.tests.model (null only)');
   assert.equal(inspector(page).querySelector('.wf-origin')!.textContent, 'Template step');
   assert.equal(inspector(page).querySelector('.wf-stepid'), null);
@@ -560,9 +569,11 @@ test('workflow client (SF-416): a step\'s details in order: what it does with it
   stepButton(page, 'implement').click();
   assert.deepEqual([settingRows(page).Model, settingRows(page)['Turn limit'], settingRows(page).Session], ['Opus 5.5 (SF_MODEL, environment)', '150 (SF_MAX_TURNS, default)', 'a fresh session']);
   stepButton(page, 'fix').click();
-  assert.deepEqual(inspector(page).querySelectorAll('.wf-routes li').map((node) => node.textContent), [
+  const fixRoutes = inspector(page).querySelectorAll('.wf-routes li').map((node) => node.textContent);
+  assert.deepEqual(fixRoutes.filter((text) => !text.includes('command_')), [
     'Reviews, on findings: back to Fix, up to 8 rounds.', 'Tests, on failure: back to Fix, up to 2 rounds.', 'End-to-end, on failure: back to Fix, up to 2 rounds.',
   ]);
+  assert.ok(fixRoutes.includes('Fix, when it needs you and (command_say = true and escalated = true): repeat Fix, no round limit.'));
   assert.equal(settingRows(page).Session, 'resumes Implement\'s session');
   // The plan check: its policy, the check-needed and story point rules and the revision, then its overlay paths.
   stepButton(page, 'plan:task_check').click();
@@ -793,8 +804,9 @@ test('workflow client: the Planning band keeps stage order, names, IDs, actors, 
   assert.doesNotMatch(shownText(band), /SF_|plan_revision\.|auto_queue|auto_planner|issue_import|factory\/src|CheckStore/);
   stepButton(page, 'plan:plan_revision').click();
   assert.equal(settingRows(page).Rounds, '2 (workspaces.json: plan_revision.rounds)');
+  // The approval's only setting is its mode with its source; it records the approval in the History.
   stepButton(page, 'plan:approval').click();
-  assert.match(inspector(page).textContent, /It has no settings of its own/);
+  assert.equal(settingRows(page)['Approval mode'], 'advisory (inherited from the default)');
   assert.match(inspector(page).textContent, /recorded in the ticket's History/);
   assert.match(selection.planning!.stages.find((stage) => stage.id === 'approval')!.records[0]!.writers.join(), /approvePlan/);
 });
@@ -901,6 +913,54 @@ test('workflow client: the plan revision\'s loop and detail follow the workspace
     for (const { canvas } of [inherited, overlay, off]) {
       for (const name of ['SF_', 'plan_revision.', 'workspaces.json', 'Workspace overlay']) {
         assert.ok(!canvas.includes(name), name);
+      }
+    }
+  } finally {
+    await rm(config, { recursive: true, force: true });
+  }
+});
+
+test('workflow client: the plan approval\'s details show its mode and where it comes from: advisory by default without an overlay or a mode, the overlay\'s mode otherwise; no other stage shows it and the canvas names no source', async () => {
+  const config = await mkdtemp(join(tmpdir(), 'sf-workflow-approval-'));
+  try {
+    await saveRegistry({ workspaces: { app: { read_checkout: '/srv/app' } } }, config);
+    await mkdir(join(config, 'workflows'));
+    const settings = loadConfig({ HOME: config, SF_STATE_DIR: join(config, 'state') });
+    // The approval stage's details rows (name: value), the projection's approval_mode, the other stages'
+    // Approval mode rows, and the canvas.
+    const shown = async (text: string | null): Promise<{ rows: Record<string, string>; mode: unknown; others: string[]; canvas: string }> => {
+      if (text === null) {
+        await rm(join(config, 'workflows', 'app.yaml'), { force: true });
+      } else {
+        await writeFile(join(config, 'workflows', 'app.yaml'), text);
+      }
+      const data = await readWorkflowView('app', config, false, settings);
+      assert.ok(data?.selection?.state === 'ok');
+      const stages = data.selection.planning!.stages;
+      const page = await openWorkflow(data.selection);
+      const canvas = shownText(root(page).querySelector('.wp-band')!);
+      // Every other stage the rail offers to select.
+      const others = stages.filter((stage) => stage.id !== 'approval' && railKeys(page).includes(`plan:${stage.id}`)).filter((stage) => {
+        stepButton(page, `plan:${stage.id}`).click();
+        return Object.hasOwn(settingRows(page), 'Approval mode');
+      }).map((stage) => stage.id);
+      stepButton(page, 'plan:approval').click();
+      return { rows: settingRows(page), mode: stages.find((stage) => stage.id === 'approval')!.approval_mode, others, canvas };
+    };
+    const overlay = (body: string): string => `schema_version: 1\nextends: classic\nplanning:\n${body}`;
+    const cases: Array<[string | null, string, unknown]> = [
+      [null, 'advisory (inherited from the default)', { value: 'advisory', from: 'default', setting: null }],
+      [overlay('  approval: {}\n'), 'advisory (inherited from the default)', { value: 'advisory', from: 'default', setting: null }],
+      [overlay('  approval: {mode: advisory}\n'), 'advisory (Workspace overlay)', { value: 'advisory', from: 'overlay', setting: null }],
+      [overlay('  approval: {mode: required}\n'), 'required (Workspace overlay)', { value: 'required', from: 'overlay', setting: null }],
+    ];
+    for (const [text, label, mode] of cases) {
+      const view = await shown(text);
+      assert.equal(view.rows['Approval mode'], label, String(text));
+      assert.deepEqual(view.mode, mode, String(text));
+      assert.deepEqual(view.others, [], String(text));
+      for (const name of ['Workspace overlay', 'planning.approval', 'Approval mode', 'inherited from the default']) {
+        assert.ok(!view.canvas.includes(name), `${name}: ${String(text)}`);
       }
     }
   } finally {

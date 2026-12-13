@@ -15,6 +15,27 @@ facts:
   - last_review_configured
   - handover_due
   - dashboard_screenshots_required
+  # The user's commands and what they answer (src/execution/workflow-dispatch-adapters.ts's
+  # commandFacts derives them under the runner lock): the command, the original stop, and the
+  # Implementer step whose bound attempt owns the change.
+  - command_accept
+  - command_simplify
+  - command_retry
+  - command_say
+  - gate_rounds
+  - gate_budget
+  - gate_failed
+  - review_churn
+  - review_disputed
+  - iteration_limit
+  - simplify_offered
+  - tests_failed
+  - e2e_failed
+  - tests_unavailable
+  - e2e_unavailable
+  - escalated
+  - owns_implement
+  - owns_fix
 bindings:
   executors:
     claude:
@@ -299,8 +320,13 @@ planning:
       executors:
         - kind: human
           handler: user
-      when: "advisory here: the queue does not wait for it"
-      does: You approve the exact saved version of the plan, recorded in the ticket's History. A later automatic revision never rewrites an approved version.
+      when: "advisory by default: Start and the queue do not wait for it; required where the workspace sets it: Start, Restart and the queue wait for it"
+      does: You approve the exact saved version of the plan, recorded in the ticket's History. A later automatic revision never rewrites an approved version. Where approval is required, a new job starts only from an approved version; an edit needs a new approval.
+      facts:
+        - label: Advisory
+          value: the default, and always in the factory's own workspace
+        - label: Required
+          value: Start, Restart and the queue wait for it; Start anyway skips only the plan check
       records:
         - name: the approval of the saved revision, with its sha256, in the ticket's History
           writers:
@@ -311,13 +337,13 @@ planning:
       executors:
         - kind: builtin
           handler: queue
-      when: when the plan check is ready, not needed or forced
-      does: Starts the job once what it lands after is merged, what it builds on is merged or prepared, its plan check is ready, not needed or forced, a slot is free and the machine is quiet.
+      when: when the plan check is ready, not needed or forced, and the plan is approved where approval is required
+      does: Starts the job once what it lands after is merged, what it builds on is merged or prepared, its plan check is ready, not needed or forced, its saved plan is approved where the workspace requires approval, a slot is free and the machine is quiet. A ticket joins the queue without an approval, so its checks and revisions go on.
       facts:
         - label: Waits for
-          value: dependencies, plan, slot, machine
+          value: dependencies, plan, approval where required, slot, machine
         - label: Forced
-          value: by hand with Force, or by a revision whose last round left only majors
+          value: by hand with Force, or by a revision whose last round left only majors; Force never skips a required approval
       settings:
         - name: auto_queue
           readers:
@@ -492,3 +518,188 @@ transitions:
       status: fail
     to: fix
     cap: 2
+  # The user's commands at the classic stops (src/execution/workflow-dispatch-adapters.ts's
+  # STOCK_EDGES holds the same edges): Accept (Skip at the simplification's offer), Simplify, Retry,
+  # and Say (Go on too) back to the Implementer step that owns the change. A command edge is neither
+  # capped nor counted (cap: null, src/workflow-evaluator.ts); a command no edge takes goes to its
+  # classic handler.
+  - id: accept_gate_rounds
+    from: { node: review_round, status: needs_human }
+    to: mr_prep
+    when: { all: [{ fact: command_accept, equals: true }, { fact: gate_rounds, equals: true }] }
+    cap: null
+  - id: accept_gate_budget
+    from: { node: review_round, status: needs_human }
+    to: mr_prep
+    when: { all: [{ fact: command_accept, equals: true }, { fact: gate_budget, equals: true }] }
+    cap: null
+  - id: accept_gate_failed
+    from: { node: review_round, status: needs_human }
+    to: mr_prep
+    when: { all: [{ fact: command_accept, equals: true }, { fact: gate_failed, equals: true }] }
+    cap: null
+  - id: accept_review_churn
+    from: { node: review_round, status: needs_human }
+    to: mr_prep
+    when: { all: [{ fact: command_accept, equals: true }, { fact: review_churn, equals: true }] }
+    cap: null
+  - id: accept_review_disputed
+    from: { node: review_round, status: needs_human }
+    to: mr_prep
+    when: { all: [{ fact: command_accept, equals: true }, { fact: review_disputed, equals: true }] }
+    cap: null
+  - id: accept_iteration_limit
+    from: { node: review_round, status: findings }
+    to: mr_prep
+    when: { all: [{ fact: command_accept, equals: true }, { fact: iteration_limit, equals: true }] }
+    cap: null
+  - id: skip_simplify
+    from: { node: simplify, status: needs_human }
+    to: mr_prep
+    when: { all: [{ fact: command_accept, equals: true }, { fact: simplify_offered, equals: true }] }
+    cap: null
+  - id: apply_simplify
+    from: { node: simplify, status: needs_human }
+    to: fix
+    when: { all: [{ fact: command_simplify, equals: true }, { fact: simplify_offered, equals: true }] }
+    cap: null
+  - id: accept_tests_failed
+    from: { node: mr_prep, status: fail }
+    to: mr_prep
+    when: { all: [{ fact: command_accept, equals: true }, { fact: tests_failed, equals: true }] }
+    cap: null
+  - id: accept_e2e_failed
+    from: { node: mr_prep, status: fail }
+    to: mr_prep
+    when: { all: [{ fact: command_accept, equals: true }, { fact: e2e_failed, equals: true }] }
+    cap: null
+  - id: retry_tests_unavailable
+    from: { node: mr_prep, status: needs_human }
+    to: mr_prep
+    when: { all: [{ fact: command_retry, equals: true }, { fact: tests_unavailable, equals: true }] }
+    cap: null
+  - id: retry_e2e_unavailable
+    from: { node: mr_prep, status: needs_human }
+    to: mr_prep
+    when: { all: [{ fact: command_retry, equals: true }, { fact: e2e_unavailable, equals: true }] }
+    cap: null
+  - id: say_gate_rounds_implement
+    from: { node: review_round, status: needs_human }
+    to: implement
+    when: { all: [{ fact: command_say, equals: true }, { fact: gate_rounds, equals: true }, { fact: owns_implement, equals: true }] }
+    cap: null
+  - id: say_gate_rounds_fix
+    from: { node: review_round, status: needs_human }
+    to: fix
+    when: { all: [{ fact: command_say, equals: true }, { fact: gate_rounds, equals: true }, { fact: owns_fix, equals: true }] }
+    cap: null
+  - id: say_gate_budget_implement
+    from: { node: review_round, status: needs_human }
+    to: implement
+    when: { all: [{ fact: command_say, equals: true }, { fact: gate_budget, equals: true }, { fact: owns_implement, equals: true }] }
+    cap: null
+  - id: say_gate_budget_fix
+    from: { node: review_round, status: needs_human }
+    to: fix
+    when: { all: [{ fact: command_say, equals: true }, { fact: gate_budget, equals: true }, { fact: owns_fix, equals: true }] }
+    cap: null
+  - id: say_gate_failed_implement
+    from: { node: review_round, status: needs_human }
+    to: implement
+    when: { all: [{ fact: command_say, equals: true }, { fact: gate_failed, equals: true }, { fact: owns_implement, equals: true }] }
+    cap: null
+  - id: say_gate_failed_fix
+    from: { node: review_round, status: needs_human }
+    to: fix
+    when: { all: [{ fact: command_say, equals: true }, { fact: gate_failed, equals: true }, { fact: owns_fix, equals: true }] }
+    cap: null
+  - id: say_review_churn_implement
+    from: { node: review_round, status: needs_human }
+    to: implement
+    when: { all: [{ fact: command_say, equals: true }, { fact: review_churn, equals: true }, { fact: owns_implement, equals: true }] }
+    cap: null
+  - id: say_review_churn_fix
+    from: { node: review_round, status: needs_human }
+    to: fix
+    when: { all: [{ fact: command_say, equals: true }, { fact: review_churn, equals: true }, { fact: owns_fix, equals: true }] }
+    cap: null
+  - id: say_review_disputed_implement
+    from: { node: review_round, status: needs_human }
+    to: implement
+    when: { all: [{ fact: command_say, equals: true }, { fact: review_disputed, equals: true }, { fact: owns_implement, equals: true }] }
+    cap: null
+  - id: say_review_disputed_fix
+    from: { node: review_round, status: needs_human }
+    to: fix
+    when: { all: [{ fact: command_say, equals: true }, { fact: review_disputed, equals: true }, { fact: owns_fix, equals: true }] }
+    cap: null
+  - id: say_iteration_limit_implement
+    from: { node: review_round, status: findings }
+    to: implement
+    when: { all: [{ fact: command_say, equals: true }, { fact: iteration_limit, equals: true }, { fact: owns_implement, equals: true }] }
+    cap: null
+  - id: say_iteration_limit_fix
+    from: { node: review_round, status: findings }
+    to: fix
+    when: { all: [{ fact: command_say, equals: true }, { fact: iteration_limit, equals: true }, { fact: owns_fix, equals: true }] }
+    cap: null
+  - id: say_simplify_implement
+    from: { node: simplify, status: needs_human }
+    to: implement
+    when: { all: [{ fact: command_say, equals: true }, { fact: simplify_offered, equals: true }, { fact: owns_implement, equals: true }] }
+    cap: null
+  - id: say_simplify_fix
+    from: { node: simplify, status: needs_human }
+    to: fix
+    when: { all: [{ fact: command_say, equals: true }, { fact: simplify_offered, equals: true }, { fact: owns_fix, equals: true }] }
+    cap: null
+  - id: say_escalated_implement
+    from: { node: implement, status: needs_human }
+    to: implement
+    when: { all: [{ fact: command_say, equals: true }, { fact: escalated, equals: true }] }
+    cap: null
+  - id: say_escalated_fix
+    from: { node: fix, status: needs_human }
+    to: fix
+    when: { all: [{ fact: command_say, equals: true }, { fact: escalated, equals: true }] }
+    cap: null
+  - id: say_tests_failed_implement
+    from: { node: mr_prep, status: fail }
+    to: implement
+    when: { all: [{ fact: command_say, equals: true }, { fact: tests_failed, equals: true }, { fact: owns_implement, equals: true }] }
+    cap: null
+  - id: say_tests_failed_fix
+    from: { node: mr_prep, status: fail }
+    to: fix
+    when: { all: [{ fact: command_say, equals: true }, { fact: tests_failed, equals: true }, { fact: owns_fix, equals: true }] }
+    cap: null
+  - id: say_e2e_failed_implement
+    from: { node: mr_prep, status: fail }
+    to: implement
+    when: { all: [{ fact: command_say, equals: true }, { fact: e2e_failed, equals: true }, { fact: owns_implement, equals: true }] }
+    cap: null
+  - id: say_e2e_failed_fix
+    from: { node: mr_prep, status: fail }
+    to: fix
+    when: { all: [{ fact: command_say, equals: true }, { fact: e2e_failed, equals: true }, { fact: owns_fix, equals: true }] }
+    cap: null
+  - id: say_tests_unavailable_implement
+    from: { node: mr_prep, status: needs_human }
+    to: implement
+    when: { all: [{ fact: command_say, equals: true }, { fact: tests_unavailable, equals: true }, { fact: owns_implement, equals: true }] }
+    cap: null
+  - id: say_tests_unavailable_fix
+    from: { node: mr_prep, status: needs_human }
+    to: fix
+    when: { all: [{ fact: command_say, equals: true }, { fact: tests_unavailable, equals: true }, { fact: owns_fix, equals: true }] }
+    cap: null
+  - id: say_e2e_unavailable_implement
+    from: { node: mr_prep, status: needs_human }
+    to: implement
+    when: { all: [{ fact: command_say, equals: true }, { fact: e2e_unavailable, equals: true }, { fact: owns_implement, equals: true }] }
+    cap: null
+  - id: say_e2e_unavailable_fix
+    from: { node: mr_prep, status: needs_human }
+    to: fix
+    when: { all: [{ fact: command_say, equals: true }, { fact: e2e_unavailable, equals: true }, { fact: owns_fix, equals: true }] }
+    cap: null

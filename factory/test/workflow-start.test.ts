@@ -5,24 +5,29 @@
 // replaces the bytes a failed claim left; the tests slot stays without a test command, the e2e
 // step only with an e2e command; an overlay saved by the dashboard's editor is what the next manual
 // and queued claims freeze; the frozen reviewer flags match the classic engine's choice at the
-// claim. Those tests run a real Execution in this process (the fake Claude Code as the
+// claim; where the workspace requires plan approval, every new claim (manual, queued, canary,
+// Restart with or without kept files) needs the approval of the exact text it read, and an edit after
+// it reaches none of the first copies. Those tests run a real Execution in this process (the fake Claude Code as the
 // Implementer, its turn held so no review starts) and abort their live jobs at the end. The last
 // runs sf serve with the fake Claude and the fake Codex through each setting's first review round
 // and checks the reviewers that ran against the frozen flags.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { Config } from '../src/config.js';
 import { Execution } from '../src/execution.js';
 import { type Job, JobStore, TERMINAL_STATES } from '../src/jobs.js';
+import { approvePlan } from '../src/plan-approval.js';
 import { resolveWorkspace, saveRegistry } from '../src/registry.js';
+import { TicketHistory } from '../src/ticket-history.js';
 import { runnerLauncher } from '../src/runner.js';
 import { writeTask } from '../src/task-file.js';
 import { prepareWorkflowSnapshot, workflowSnapshotDigest, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
 import { saveWorkflowOverlay } from '../src/workflow-overlay.js';
 import { isGroup, type Node, type Step } from '../src/workflow-schema.js';
+import { STOCK_EDGES } from '../src/workflow-graph.js';
 import { call, codexScript, type Env, FAKE, fakeCodex, git, newEnv, newRepo, processEnv, reviewScript, script, serve, stop, task, waitFor } from './support/harness.js';
 
 const TIMEOUT = { timeout: 90_000 };
@@ -206,7 +211,10 @@ test('with a test and an e2e command: the tests and e2e IDs and the fingerprints
     assert.deepEqual(payload.command_fingerprints, { e2e: sha('npm run e2e -- --spec "a b"'), tests: sha('npm test') });
     assert.deepEqual(payload.required_check_ids, ['e2e', 'evidence', 'tests']);
     assert.ok(stepIds(payload.workflow.flow).includes('e2e'));
-    assert.deepEqual(payload.workflow.transitions!.map((transition) => transition.id), ['review_fix', 'simplify_failed', 'tests_fix', 'e2e_fix']);
+    // The four result edges, then the 36 command edges in classic.yaml's order, frozen as they are.
+    assert.deepEqual(payload.workflow.transitions!.map((transition) => transition.id), ['review_fix', 'simplify_failed', 'tests_fix', 'e2e_fix', ...STOCK_EDGES.map((edge) => edge.id)]);
+    assert.deepEqual(payload.workflow.transitions!.slice(4), STOCK_EDGES);
+    assert.equal(payload.template_id, 'classic');
   } finally {
     await shutdown(w);
   }
@@ -252,6 +260,163 @@ test('the frozen reviewer flags match the classic engine\'s choice at the claim:
       assert.deepEqual(payload.required_check_ids[0], { any_of: claude ? ['claude_review', 'codex_gate'] : ['codex_gate'] });
       assert.deepEqual(payload.floor_gaps, []);
     }
+  } finally {
+    await shutdown(w);
+  }
+});
+
+// The workspace's overlay requiring plan approval, in the settings folder this process reads.
+async function requireApproval(world: World): Promise<void> {
+  await mkdir(join(world.env.config, 'workflows'), { recursive: true });
+  await writeFile(join(world.env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\nplanning:\n  approval: {mode: required}\n');
+}
+
+// The user's approval of the ticket's saved Task file, as sf plan approve records it.
+async function approve(world: World, ticket: string): Promise<string> {
+  const workspace = await resolveWorkspace('app', world.env.config);
+  return (await approvePlan(workspace, ticket, new TicketHistory(world.env.state), world.jobs)).sha256;
+}
+
+// The refusal of a claim without the approval of the text of sha256.
+const unapproved = (ticket: string, sha256: string): { code: string; message: string } => ({
+  code: 'plan_approval_required', message: `app requires plan approval: the saved revision of .software-factory/${ticket}.md is not approved. Review it, then run: sf plan approve app ${ticket} --sha256 ${sha256}`,
+});
+
+// A finished job record of the ticket, as a refused claim must leave it.
+function failedJob(ticket: string): Job {
+  const at = new Date().toISOString();
+  return {
+    workspace: 'app', ticket, branch: `${ticket}-old`, base: 'main', continues: null, builds_on: null, builds_on_commit: null, base_commit: null, state: 'failed', worktree: null, prepared_commit: null,
+    iteration: 0, fixes: 0, gate_fixes: 0, gate_tokens: 0, session_id: null, mr: null, target_commit: null, mr_attempts: 0, mr_conflict_turn: false, created_at: at, updated_at: at,
+  };
+}
+
+// The job's first copies of its Task (the worktree's file, task.md, review-task.md) and job.task_sha256.
+async function firstCopies(world: World, ticket: string): Promise<[string, string | undefined, string, string | undefined]> {
+  const job = (await world.jobs.read('app', ticket))!;
+  return [
+    await readFile(join(job.worktree!, '.software-factory', `${ticket}.md`), 'utf8'), await world.jobs.readTaskCopy('app', ticket),
+    await readFile(join(world.jobs.dir('app', ticket), 'review-task.md'), 'utf8'), job.task_sha256,
+  ];
+}
+
+// The Task file edited in the checkout behind the factory's back (no write of its own), the first time the claim writes its job record.
+function editAtClaim(world: World, ticket: string, edited: string): void {
+  const original = world.execution.jobs.write.bind(world.execution.jobs);
+  let done = false;
+  world.execution.jobs.write = async (job: Job) => {
+    if (!done && job.ticket === ticket && job.state === 'starting') {
+      done = true;
+      await writeFile(join(world.repo, '.software-factory', `${ticket}.md`), edited);
+    }
+    return original(job);
+  };
+}
+
+test('plan approval (advisory): a Start needs none, without an overlay and with mode advisory', TIMEOUT, async () => {
+  const w = await world('wf-approval-advisory');
+  try {
+    await putTask(w, 'P-1');
+    await w.execution.start('app', 'P-1');
+    await mkdir(join(w.env.config, 'workflows'));
+    await writeFile(join(w.env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\nplanning:\n  approval: {mode: advisory}\n');
+    await putTask(w, 'P-2');
+    await w.execution.start('app', 'P-2', { queued: true });
+    assert.deepEqual([(await w.jobs.read('app', 'P-1'))?.state, (await w.jobs.read('app', 'P-2'))?.state], ['working', 'working']);
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('plan approval (required): manual, queued and canary claims without an approval, with a stale one or with an unreadable History are refused before anything is created or a finished job archived; the approved revision starts', TIMEOUT, async () => {
+  const w = await world('wf-approval-required');
+  try {
+    await requireApproval(w);
+    const content = await putTask(w, 'P-3');
+    await w.jobs.write(failedJob('P-3'));
+    const refusedEverywhere = async (expected: { code: string; message: string | RegExp }): Promise<void> => {
+      for (const options of [{}, { queued: true }, { canary: true }]) {
+        await assert.rejects(w.execution.start('app', 'P-3', options), expected, JSON.stringify(options));
+      }
+      assert.equal((await w.jobs.read('app', 'P-3'))?.state, 'failed');
+      assert.equal((await w.jobs.read('app', 'P-3'))?.branch, 'P-3-old');
+      assert.equal(await exists(snapshotPath(w, 'P-3')), false);
+      assert.equal(git(w.repo, 'branch', '--list', 'P-3-*').trim(), '');
+      assert.equal(await exists(join(w.env.state, 'worktrees', 'app', 'P-3')), false);
+    };
+    // Missing.
+    await refusedEverywhere(unapproved('P-3', sha(content)));
+    // Stale: an earlier revision approved.
+    await approve(w, 'P-3');
+    const edited = await putTask(w, 'P-3', 'points: 2');
+    await refusedEverywhere(unapproved('P-3', sha(edited)));
+    // An unreadable History: the same code, naming the History.
+    const history = join(w.env.state, 'tickets', 'app', 'P-3', 'history.jsonl');
+    const kept = await readFile(history);
+    await rm(history);
+    await mkdir(history);
+    await refusedEverywhere({ code: 'plan_approval_required', message: /^app\/P-3's History could not be read \(EISDIR\), so the approval the workspace requires is unknown\. .*sf plan approve app P-3 --sha256 [0-9a-f]{64}$/ });
+    await rm(history, { recursive: true });
+    await writeFile(history, kept);
+    // Approved: the manual and the queued claims start.
+    await approve(w, 'P-3');
+    await w.execution.start('app', 'P-3');
+    assert.equal((await w.jobs.read('app', 'P-3'))?.state, 'working');
+    const content4 = await putTask(w, 'P-4');
+    await assert.rejects(w.execution.start('app', 'P-4', { queued: true }), unapproved('P-4', sha(content4)));
+    await approve(w, 'P-4');
+    await w.execution.start('app', 'P-4', { queued: true });
+    assert.equal((await w.jobs.read('app', 'P-4'))?.task_sha256, sha(content4));
+    // A canary claim, approved, on the workflow engine.
+    const content6 = await putTask(w, 'P-6');
+    await assert.rejects(w.execution.start('app', 'P-6', { canary: true }), unapproved('P-6', sha(content6)));
+    await nothingOf(w, 'P-6');
+    await approve(w, 'P-6');
+    await w.execution.start('app', 'P-6', { canary: true });
+    const canary = (await w.jobs.read('app', 'P-6'))!;
+    assert.deepEqual([canary.engine, canary.task_sha256], ['workflow', sha(content6)]);
+  } finally {
+    await shutdown(w);
+  }
+});
+
+test('plan approval (required): Restart and Restart --keep-files refused without the approval of the current text keep the old job, its branch and its worktree; Start and Restart claims edited after the approval copy the approved text', TIMEOUT, async () => {
+  const w = await world('wf-approval-restart');
+  try {
+    await requireApproval(w);
+    const approved = await putTask(w, 'P-5');
+    await approve(w, 'P-5');
+    // An edit between the claim and the first turn reaches no first copy, nor the snapshot.
+    const late = approved.replace('# P-5', '# P-5 edited late');
+    assert.notEqual(late, approved);
+    editAtClaim(w, 'P-5', late);
+    await w.execution.start('app', 'P-5');
+    assert.deepEqual(await firstCopies(w, 'P-5'), [approved, approved, approved, sha(approved)]);
+    const workspace = await resolveWorkspace('app', w.env.config);
+    assert.deepEqual((await readSnapshot(w, 'P-5')).bytes, await prepareWorkflowSnapshot(workspace, w.config, approved, undefined, w.env.config));
+    assert.equal(await readFile(join(w.repo, '.software-factory', 'P-5.md'), 'utf8'), late);
+    // The job ends; its text was edited after the approval.
+    await w.execution.abort('app', 'P-5', false);
+    const old = (await w.jobs.read('app', 'P-5'))!;
+    assert.equal(old.state, 'aborted');
+    const worktree = old.worktree ?? join(w.env.state, 'worktrees', 'app', 'P-5');
+    await writeFile(join(worktree, 'kept.txt'), 'kept\n');
+    for (const keepFiles of [false, true]) {
+      await assert.rejects(w.execution.restart('app', 'P-5', keepFiles), unapproved('P-5', sha(late)), String(keepFiles));
+      const after = (await w.jobs.read('app', 'P-5'))!;
+      assert.deepEqual([after.state, after.created_at, after.branch], ['aborted', old.created_at, old.branch]);
+      assert.equal(git(w.repo, 'branch', '--list', old.branch).trim(), `+ ${old.branch}`); // still checked out in the old worktree
+      assert.equal(await readFile(join(worktree, 'kept.txt'), 'utf8'), 'kept\n');
+      assert.deepEqual(await readdir(join(w.env.state, 'jobs', 'app')).then((names) => names.filter((name) => name !== 'P-5')), []);
+    }
+    // Approved now, Restart --keep-files claims, and an edit at its claim reaches no first copy either.
+    await approve(w, 'P-5');
+    const later = late.replace('edited late', 'edited at the restart');
+    editAtClaim(w, 'P-5', later);
+    const restarted = await w.execution.restart('app', 'P-5', true);
+    assert.deepEqual(restarted.kept, ['kept.txt']);
+    assert.deepEqual(await firstCopies(w, 'P-5'), [late, late, late, sha(late)]);
+    assert.deepEqual((await readSnapshot(w, 'P-5')).bytes, await prepareWorkflowSnapshot(workspace, w.config, late, undefined, w.env.config));
   } finally {
     await shutdown(w);
   }

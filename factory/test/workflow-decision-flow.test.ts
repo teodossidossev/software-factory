@@ -10,7 +10,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -22,21 +22,26 @@ import { FactoryError } from '../src/errors.js';
 import { Execution } from '../src/execution.js';
 import { Core } from '../src/execution/core.js';
 import {
-  acceptWaivedIds, DECISION_REQUESTED, decisionRequestFor, evidenceFor, gateItemId, holdDecisionLock, issueDecisionAuthority, listDecisions, requestHold, resolveDecision, restoreDecisionHold,
+  acceptWaivedIds, classicRouteEnded, DECISION_REQUESTED, decisionMessage, decisionRequestFor, evidenceFor, gateItemId, holdDecisionLock, issueDecisionAuthority, listDecisions, refusePendingDecision, requestHold, resolveDecision,
+  restoreDecisionHold,
 } from '../src/execution/workflow-decisions.js';
 import { checkpointStore, pinClassic, servePickup, WorkflowRecovery, type WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
 import { questionResult, recordImplementerResult } from '../src/implementer-results.js';
 import { dismissShownComments } from '../src/last-review-choices.js';
 import { removeSuggestion, storeSuggestion } from '../src/planner.js';
 import type { GateRecord, Job } from '../src/jobs.js';
+import { writeGateOverride, writeSkip } from '../src/execution/review-result-hooks.js';
 import type { LedgerEntry } from '../src/ledger.js';
 import { type HeldLock, tryLock } from '../src/pid-lock.js';
 import { Redactor } from '../src/redact.js';
 import type { Workspace } from '../src/registry.js';
 import { canonicalResultPath, commandClassic, recordDeliveryResult, writeResultAt } from '../src/review-result-store.js';
 import { attemptId, commandResult, deliveryResult, metricsOf, simplifyResult, verdictResult } from '../src/review-results.js';
-import { lockPath } from '../src/runner.js';
+import { enqueue, heldSay, lockPath, sayDelivered, sayMarker, sayScope, takeRequest } from '../src/runner.js';
+import { continuationScope } from '../src/execution/workflow-dispatch.js';
+import { pickUpContinuations } from '../src/execution/workflow-dispatch-adapters.js';
 import type { BoundResultRef, WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
+import { positionOf } from '../src/workflow-checkpoint.js';
 import { offersFor } from '../src/workflow-decision-policy.js';
 import type { DecisionBinding } from '../src/workflow-schema.js';
 import { type DecisionCause, requestId, type WorkflowDecisionRequestV1 } from '../src/workflow-decision-records.js';
@@ -158,6 +163,13 @@ const entry = (id: string, status: LedgerEntry['status']): LedgerEntry => ({
 const continuations = { goOn: async () => undefined, publish: async (job: Job) => job };
 const checkpointBytes = (current: World): Promise<Buffer> => readFile(join(current.dir, 'workflow.checkpoint.json'));
 
+// The session's record of a Say handed on: a user prompt with the message, recorded with its marker
+// (runner.ts's sayMarker: the request's ID, and the continuation's that sent it), then the session's message.
+async function sessionGot(current: World, id: string, key: string | undefined, message = 'Look again.'): Promise<void> {
+  const queuedAt = Number(id.slice(0, 15));
+  await writeFile(current.core.jobs.eventsPath('app', 'T-1'), `${JSON.stringify({ ts: new Date(queuedAt + 5).toISOString(), iteration: 2, prompt: `${message}\n\nRules.`, by: 'user', say: sayMarker(id, key) })}\n${JSON.stringify({ ts: new Date(queuedAt + 6).toISOString(), iteration: 2, message: { type: 'system' } })}\n`, { flag: 'a' });
+}
+
 // The decision_requested events of the job's log.
 async function requestEvents(current: World): Promise<Array<Record<string, unknown>>> {
   const text = await readFile(current.core.jobs.eventsPath('app', 'T-1'), 'utf8').catch(() => '');
@@ -219,10 +231,10 @@ test('an evaluator-counted cap bound to cap_reached stages exactly one durable r
   }
 });
 
-test('deferred, classic after a rollback, unbound and unproved stops keep their native stop and stage nothing', async () => {
-  // Fully proved fixtures of every deferred stop: still native.
-  const deferred: Array<[ProofStep, string]> = [['claude_review', 'review_churn'], ['claude_review', 'iteration_limit'], ['claude_review', 'gate_rounds'], ['claude_review', 'gate_budget'],
-    ['simplify', 'simplify_offered'], ['implementer', 'escalated'], ['claude_review', 'review_disputed'], ['tests', 'tests_unavailable'], ['tests', 'e2e_unavailable']];
+test('a native stop without its own proof, classic after a rollback, unbound and unproved stops keep their native stop and stage nothing', async () => {
+  // The pre-review gate budget (never a request); a simplification offer whose suggestions bind no
+  // published result; a dispute with no contested entry; a check stop proved by another check's run.
+  const deferred: Array<[ProofStep, string]> = [['claude_review', 'gate_budget'], ['simplify', 'simplify_offered'], ['claude_review', 'review_disputed'], ['tests', 'e2e_unavailable']];
   for (const [step, code] of deferred) {
     const current = await world();
     await current.core.jobs.writeLedger('app', 'T-1', [entry('R1', 'escalated'), entry('R2', 'open')]);
@@ -231,6 +243,15 @@ test('deferred, classic after a rollback, unbound and unproved stops keep their 
     assert.deepEqual(await asRunner(current.dir, () => requestHold(current.ports, current.job, { code, message: 'native' })), { code, message: 'native' }, code);
     assert.deepEqual([await listDecisions(current.ports, current.job), await requestEvents(current)], [[], []], code);
   }
+  // An escalation proved by the owned Implementer result, its escalated ledger entry exactly: staged as
+  // a dispute offering Settle (of R1 alone) and Rerun, through requestHold too.
+  const escalated = await world();
+  await escalated.core.jobs.writeLedger('app', 'T-1', [entry('R1', 'escalated'), entry('R2', 'open')]);
+  await proved(escalated, 'implementer');
+  assert.deepEqual(await asRunner(escalated.dir, () => requestHold(escalated.ports, escalated.job, { code: 'escalated', message: 'native' })), { code: DECISION_REQUESTED, message: decisionMessage(escalated.job) });
+  const [dispute] = await listDecisions(escalated.ports, escalated.job);
+  assert.deepEqual([dispute?.category, dispute?.offers.map((offer) => offer.action), dispute?.offers[0]?.payload], ['reviewer_dispute', ['settle_findings', 'rerun_review'], { type: 'array', required_ids: ['R1'], choices: ['accept_risk', 'must_fix'] }]);
+  assert.equal((await requestEvents(escalated)).length, 1);
   const rolled = await world();
   assert.equal(await asRunner(rolled.dir, () => decisionRequestFor(rolled.ports, { ...rolled.job, engine: 'classic' } as Job, capStop, { code: 'iteration_limit', message: 'm' })), undefined);
   assert.deepEqual(await listDecisions(rolled.ports, rolled.job), []);
@@ -364,7 +385,10 @@ test('resolution: only the trusted user, only at the stop, only an offered actio
     await assert.rejects(resolveDecision(ports, continuations, stopped, { ...answer, payload: [] }), refusedWith('decision_payload_invalid'));
     assert.deepEqual(await checkpointBytes(current), before);
     const resolved = await resolveDecision(ports, continuations, stopped, answer);
-    assert.deepEqual([resolved.result.request_id, resolved.result.state, resolved.deferred], [pending!.id, 'aborted', undefined]);
+    assert.deepEqual([resolved.result.request_id, resolved.result.state, resolved.classic], [pending!.id, 'aborted', undefined]);
+    // The stop route: a decision:<resolution> continuation, carried out with the abort.
+    const stoppedRecord = (await (await checkpointStore(ports, current.job)).load())!.continuations![`decision:${resolved.result.resolution_id}`]!;
+    assert.deepEqual([stoppedRecord.route, stoppedRecord.action, stoppedRecord.original_stop.code, typeof stoppedRecord.continued_at], ['stop', 'stop', 'iteration_limit', 'string']);
     const aborted = (await core.jobs.read('app', 'T-1'))!;
     assert.deepEqual([aborted.state, aborted.worktree], ['aborted', current.job.worktree]);
     assert.deepEqual(await listDecisions(ports, current.job), []);
@@ -464,37 +488,42 @@ test('a declared Settle is staged as decision:<resolution> with the consumption,
       let checkpoint = (await store.load())!;
       const resolution = checkpoint.decision_requests![request.id]!.consumed!;
       assert.deepEqual([checkpoint.decisions.pending, checkpoint.decisions.last?.id, checkpoint.decision_requests![request.id]!.continued], [null, `decision:${resolution}`, false], action);
+      // The cut left a durable workflow-route continuation, its decision applied, not yet carried out;
+      // the hold keeps every gate from routing meanwhile.
+      const open = checkpoint.continuations![`decision:${resolution}`]!;
+      assert.deepEqual([open.route, open.action, open.continued_at], ['workflow', action, null], action);
+      assert.equal((await current.core.steps.gate({ ...job, state: 'awaiting_review' }, 'review', { status: 'pass' })).go, false);
       await resolveDecision(current.ports, flaky, job, answer);
       checkpoint = (await store.load())!;
       assert.deepEqual(published, [`decision:${resolution}`, `decision:${resolution}`], action);
       assert.equal(checkpoint.decisions.applied.filter((id) => id === `decision:${resolution}`).length, 1);
-      assert.deepEqual([checkpoint.decision_requests![request.id]!.continued, checkpoint.superseded], [true, undefined]);
+      assert.deepEqual([checkpoint.decision_requests![request.id]!.continued, checkpoint.superseded, typeof checkpoint.continuations![`decision:${resolution}`]!.continued_at], [true, undefined, 'string']);
     });
     assert.equal((await current.core.jobs.readLedger('app', 'T-1'))[0]!.status, action === 'settle_findings' ? 'user_fix' : 'escalated', action);
   }
 });
 
-test('a settlement or rerun the workflow holds is refused before anything is recorded, and the run is never pinned', async () => {
-  const transitions = [{ id: 'settled', from: { node: 'a', status: 'pass' }, to: 'a', when: { fact: 'command_settle', equals: true }, cap: 1 }, { id: 'reviewed', from: { node: 'a', status: 'pass' }, to: 'a', when: { fact: 'command_review', equals: true }, cap: 1 }];
-  const current = await world(BINDINGS, { facts: ['command_settle', 'command_review'], transitions });
-  await current.core.jobs.writeLedger('app', 'T-1', [entry('R1', 'escalated')]);
-  await proved(current, 'implementer');
-  const { request, job } = await fixtureRequest(current, 'reviewer_dispute', 'disputes', { kind: 'dispute', code: 'escalated', ledger_ids: ['R1'] }, ['settle_findings', 'rerun_review'], ['R1']);
-  const pins: string[] = [];
-  const watching = { goOn: async () => void pins.push('goOn'), publish: async (j: Job) => j };
-  await asRunner(current.dir, async () => {
-    const before = await checkpointBytes(current);
-    for (const answer of [{ action: 'settle_findings', payload: [{ id: 'R1', choice: 'accept_risk' }] }, { action: 'rerun_review', payload: null }]) {
-      await assert.rejects(resolveDecision(current.ports, watching, job, { request: request.id, head: null, reason: 'r', actor: 'user', ...answer }),
-        (error: unknown) => error instanceof FactoryError && error.code === 'invalid_state' && /^The workflow holds (settle|review) at this step\.$/.test(error.message));
-    }
-    assert.deepEqual(await checkpointBytes(current), before);
-    // A pending request blocks the pin itself.
-    await assert.rejects(pinClassic(current.ports, job, 'command'), refusedWith('invalid_state', PENDING));
-  });
-  assert.deepEqual(pins, []);
-  const after = (await current.core.jobs.read('app', 'T-1'))!;
-  assert.deepEqual([after.error?.code, after.workflow_superseded], [DECISION_REQUESTED, undefined]);
+test('a settlement or rerun no declared edge takes goes the classic way, pinned at the going on; a pending request blocks the pin before', async () => {
+  for (const action of ['settle_findings', 'rerun_review'] as const) {
+    // The edges read the commands but only on a pass: the stop's findings result misses them (evaluateCommand's fallback).
+    const transitions = [{ id: 'settled', from: { node: 'a', status: 'pass' }, to: 'a', when: { fact: 'command_settle', equals: true }, cap: 1 }, { id: 'reviewed', from: { node: 'a', status: 'pass' }, to: 'a', when: { fact: 'command_review', equals: true }, cap: 1 }];
+    const current = await world(BINDINGS, { facts: ['command_settle', 'command_review'], transitions });
+    await current.core.jobs.writeLedger('app', 'T-1', [entry('R1', 'escalated')]);
+    await proved(current, 'implementer');
+    const { request, job } = await fixtureRequest(current, 'reviewer_dispute', 'disputes', { kind: 'dispute', code: 'escalated', ledger_ids: ['R1'] }, ['settle_findings', 'rerun_review'], ['R1']);
+    const goOns: string[] = [];
+    const watching = { goOn: async (j: Job) => void goOns.push(`${j.workflow_superseded}`), publish: async () => assert.fail('no declared edge is taken') };
+    await asRunner(current.dir, async () => {
+      // A pending request blocks the pin itself.
+      await assert.rejects(pinClassic(current.ports, job, 'command'), refusedWith('invalid_state', PENDING));
+      await resolveDecision(current.ports, watching, job, { request: request.id, head: null, reason: 'r', actor: 'user', action, payload: action === 'settle_findings' ? [{ id: 'R1', choice: 'accept_risk' }] : null });
+      const checkpoint = (await (await checkpointStore(current.ports, job)).load())!;
+      assert.deepEqual([checkpoint.superseded, checkpoint.decision_requests![request.id]!.continued], ['command', true], action);
+    });
+    assert.deepEqual(goOns, ['command'], action);
+    const after = (await current.core.jobs.read('app', 'T-1'))!;
+    assert.deepEqual([after.workflow_superseded, (await current.core.jobs.readLedger('app', 'T-1'))[0]!.status], ['command', action === 'settle_findings' ? 'accepted_risk' : 'escalated'], action);
+  }
 });
 
 test('pickup: a staged hold cut off before its stop is published with exactly one event before any replay; a consumed settlement left at the stop\'s own code is held again; one its continuation moved on is marked continued', async () => {
@@ -707,7 +736,7 @@ test('a pause whose check passed before the runner staged a hold (another proces
   assert.equal(listed?.head, null);
 });
 
-test('an unfinished record of a deferred action holds the job at pickup; its answer is refused before any write', async () => {
+test('an unfinished record of a classic-route action holds the job at pickup; its answer again goes the classic route, the job back at the saved stop', async () => {
   const current = await world();
   await current.core.jobs.writeLedger('app', 'T-1', [entry('R1', 'open')]);
   await proved(current, 'claude_review');
@@ -724,10 +753,384 @@ test('an unfinished record of a deferred action holds the job at pickup; its ans
   assert.deepEqual([picked?.state, picked?.error?.code], ['needs_human', DECISION_REQUESTED]);
   assert.equal(await asRunner(current.dir, async () => restoreDecisionHold(current.ports, picked!, (await store.load())!)), true);
   assert.equal((await requestEvents(current)).length, 1);
-  const before = await checkpointBytes(current);
-  await asRunner(current.dir, () => assert.rejects(resolveDecision(current.ports, continuations, picked!, { request: request.id, head: null, action: 'accept', payload: null, reason: 'r', actor: 'user' }), refusedWith('decision_action_unknown')));
-  assert.deepEqual(await checkpointBytes(current), before);
   assert.equal((await listDecisions(current.ports, picked!)).length, 1);
+  // The native Accept admits review_churn: the answer again is handed to the dispatch as the classic
+  // Accept under decision:<resolution>, the job back at review_churn with no state event.
+  const events = (await readFile(current.core.jobs.eventsPath('app', 'T-1'), 'utf8')).split('\n').length;
+  const resolved = await asRunner(current.dir, () => resolveDecision(current.ports, continuations, picked!, { request: request.id, head: null, action: 'accept', payload: null, reason: 'r', actor: 'user' }));
+  const consumed = (await store.load())!.decision_requests![request.id]!.consumed!;
+  assert.deepEqual(resolved.classic, { key: `decision:${consumed}`, kind: 'accept' });
+  assert.equal((await current.core.jobs.read('app', 'T-1'))!.error?.code, 'review_churn');
+  assert.equal((await readFile(current.core.jobs.eventsPath('app', 'T-1'), 'utf8')).split('\n').length, events);
+});
+
+test('a native review cap binds the frozen limit with the counter that reached it; below it, without a frozen limit, or a dispute without its disputed round, the stop stays native', async () => {
+  const limited = { limits: { iterations: null, cost_usd: null, codex_tokens: null, stalled_review_rounds: 3 } };
+  for (const [stalled, staged] of [[2, false], [3, true]] as const) {
+    const current = await world(BINDINGS, limited);
+    await current.core.jobs.writeLedger('app', 'T-1', [entry('R1', 'open')]);
+    await current.core.jobs.write({ ...current.job, stalled_fixes: stalled });
+    await proved(current, 'claude_review');
+    const job = { ...current.job, stalled_fixes: stalled };
+    const published = await asRunner(current.dir, () => requestHold(current.ports, job, { code: 'iteration_limit', message: 'The Fix round limit.' }));
+    assert.equal(published.code, staged ? DECISION_REQUESTED : 'iteration_limit', String(stalled));
+    const [request] = await listDecisions(current.ports, job);
+    if (staged) {
+      const kept = (await (await checkpointStore(current.ports, job)).load())!.decision_requests![request!.id]!.request;
+      assert.deepEqual([kept.cause, kept.stop_message], [{ kind: 'cap', code: 'iteration_limit', limit: 3, used: 3, waived_ids: ['R1'] }, 'The Fix round limit.']);
+    } else {
+      assert.equal(request, undefined);
+    }
+  }
+  // No frozen stalled_review_rounds: native whatever the counter.
+  const unlimited = await world();
+  await proved(unlimited, 'claude_review');
+  assert.deepEqual(await asRunner(unlimited.dir, () => requestHold(unlimited.ports, { ...unlimited.job, stalled_fixes: 9 }, { code: 'gate_rounds', message: 'm' })), { code: 'gate_rounds', message: 'm' });
+  // Contested entries but no captured round that stopped as review_disputed: native.
+  const disputed = await world();
+  await disputed.core.jobs.writeLedger('app', 'T-1', [entry('R1', 'contested')]);
+  await proved(disputed, 'claude_review');
+  assert.deepEqual(await asRunner(disputed.dir, () => requestHold(disputed.ports, disputed.job, { code: 'review_disputed', message: 'm' })), { code: 'review_disputed', message: 'm' });
+  assert.deepEqual(await listDecisions(disputed.ports, disputed.job), []);
+});
+
+test('the gate override and the Skip, with their events, are written once: a replayed continuation writes neither again', async () => {
+  const current = await world();
+  const job = current.job;
+  await mkdir(current.core.jobs.iterationDir('app', 'T-1', job.iteration), { recursive: true });
+  const override = { at: STARTED, code: 'gate_rounds', unapplied: [] };
+  await writeGateOverride(current.core.jobs, job, override);
+  await writeGateOverride(current.core.jobs, job, { ...override, at: '2026-12-12T11:00:00.000Z' });
+  const record = { reviewer: 'simplify', summary: 's', suggestions: [SUGGESTION], dropped: [], cost_usd: null, model: null, started_at: STARTED, ended_at: STARTED };
+  await current.core.jobs.writeSimplify('app', 'T-1', job.iteration, record);
+  await writeSkip(current.core.jobs, job, record);
+  await writeSkip(current.core.jobs, job, record);
+  const events = (await readFile(current.core.jobs.eventsPath('app', 'T-1'), 'utf8')).split('\n').filter((line) => line !== '').map((line) => JSON.parse(line) as { type?: string });
+  assert.deepEqual([events.filter((event) => event.type === 'gate_overridden').length, events.filter((event) => event.type === 'simplify_chosen').length], [1, 1]);
+  assert.equal((await current.core.jobs.readGateOverride('app', 'T-1', job.iteration))?.at, STARTED);
+});
+
+test('a classic-route answer whose native command refuses goes back to the hold and is repeatable; once a native command moved the job on, a pickup reconciles it instead of holding the job again', async () => {
+  const current = await world();
+  await current.core.jobs.writeLedger('app', 'T-1', [entry('R1', 'open')]);
+  await proved(current, 'claude_review');
+  const { request, job } = await fixtureRequest(current, 'cap_reached', 'caps', { kind: 'cap', code: 'iteration_limit', limit: 3, used: 3, waived_ids: ['R1'] }, ['stop', 'accept']);
+  const answer = { request: request.id, head: null, action: 'accept', payload: null, reason: 'Ship it.', actor: 'user' };
+  const resolved = await asRunner(current.dir, () => resolveDecision(current.ports, continuations, job, answer));
+  assert.equal((await current.core.jobs.read('app', 'T-1'))!.error?.code, 'iteration_limit');
+  // The native Accept refused before any change: back at the hold, nothing carried out.
+  await asRunner(current.dir, () => classicRouteEnded(current.ports, job, request.id));
+  const held = (await current.core.jobs.read('app', 'T-1'))!;
+  assert.deepEqual([held.state, held.error?.code, held.workflow_superseded], ['needs_human', DECISION_REQUESTED, undefined]);
+  const store = await checkpointStore(current.ports, job);
+  assert.deepEqual([(await store.load())!.decision_requests![request.id]!.continued, (await store.load())!.continuations![resolved.classic!.key]!.continued_at], [false, null]);
+  // Repeated: the same continuation goes the classic route again, the job back at the saved stop.
+  const again = await asRunner(current.dir, () => resolveDecision(current.ports, continuations, held, { ...answer, head: resolved.result.resolution_id }));
+  assert.deepEqual([again.classic?.key, (await current.core.jobs.read('app', 'T-1'))!.error?.code], [resolved.classic!.key, 'iteration_limit']);
+  // A native command the user gave at that stop moved the job on: the pickup marks the answer carried
+  // out and never transitions the running job back to the hold.
+  const moved = { ...(await current.core.jobs.read('app', 'T-1'))!, state: 'working' as const, error: undefined };
+  await current.core.jobs.write(moved);
+  assert.equal(await asRunner(current.dir, async () => restoreDecisionHold(current.ports, moved, (await store.load())!)), false);
+  const after = (await store.load())!;
+  assert.deepEqual([after.decision_requests![request.id]!.continued, typeof after.continuations![resolved.classic!.key]!.continued_at, (await current.core.jobs.read('app', 'T-1'))!.state], [true, 'string', 'working']);
+});
+
+test('interrupted before the waiver\'s or the Skip\'s event: the replay under the same continuation appends each event once, never writes the record twice, and another continuation or none adds nothing', async () => {
+  const current = await world();
+  const job = current.job;
+  await mkdir(current.core.jobs.iterationDir('app', 'T-1', job.iteration), { recursive: true });
+  const key = 'command:accept:20261212T100000000Z-0000000a';
+  const override = { at: STARTED, code: 'gate_rounds', unapplied: [] };
+  // The cut: the override written under the continuation, its event never appended.
+  await current.core.jobs.writeGateOverride('app', 'T-1', job.iteration, { ...override, continuation: key } as never);
+  const record = { reviewer: 'simplify', summary: 's', suggestions: [SUGGESTION], dropped: [], cost_usd: null, model: null, started_at: STARTED, ended_at: STARTED };
+  await current.core.jobs.writeSimplify('app', 'T-1', job.iteration, { ...record, skipped_at: STARTED, continuation: key } as never);
+  const count = async (type: string): Promise<number> => (await readFile(current.core.jobs.eventsPath('app', 'T-1'), 'utf8').catch(() => '')).split('\n').filter((line) => line.includes(`"type":"${type}"`)).length;
+  // Another continuation, or none, finds the records and adds nothing.
+  await continuationScope.run('command:accept:20261212T100000000Z-0000000b', () => writeGateOverride(current.core.jobs, job, override));
+  await writeSkip(current.core.jobs, job, record);
+  assert.deepEqual([await count('gate_overridden'), await count('simplify_chosen')], [0, 0]);
+  // The same continuation replayed (twice): each event once, the records untouched.
+  for (let pickup = 0; pickup < 2; pickup += 1) {
+    await continuationScope.run(key, async () => {
+      await writeGateOverride(current.core.jobs, job, { ...override, at: '2026-12-12T11:00:00.000Z' });
+      await writeSkip(current.core.jobs, job, record);
+    });
+  }
+  assert.deepEqual([await count('gate_overridden'), await count('simplify_chosen')], [1, 1]);
+  assert.deepEqual([(await current.core.jobs.readGateOverride('app', 'T-1', job.iteration))?.at, ((await current.core.jobs.readSimplify('app', 'T-1', job.iteration)) as { skipped_at?: string }).skipped_at], [STARTED, STARTED]);
+});
+
+test('Stop interrupted after the abort was written, before its continuation was carried out: the answer again aborts nothing more, carries it out once, and leaves the worktree', async () => {
+  const current = await world();
+  await proved(current, 'claude_review');
+  const { request, job } = await fixtureRequest(current, 'cap_reached', 'caps', { kind: 'cap', code: 'review_churn', limit: 3, used: 3, waived_ids: [] }, ['stop', 'accept']);
+  const store = await checkpointStore(current.ports, job);
+  const answer = { request: request.id, head: null, action: 'stop', payload: null, reason: 'Enough.', actor: 'user' };
+  // The cut: consumed with its stop-route continuation, the abort written, nothing marked.
+  const resolution = await asRunner(current.dir, async () => {
+    const { resolution: made } = await store.resolveDecisionRequest({ requestId: request.id, priorHead: null, action: 'stop', payload: null, actor: 'user', at: STARTED, reason: 'Enough.' });
+    await store.consumeDecisionResolution(request.id, made.id, undefined, { action: 'stop', original_stop: { code: 'review_churn', message: 'm' }, continued_at: null, route: 'stop' });
+    return made;
+  });
+  const aborted = await current.core.transition(job, 'aborted', 'abort');
+  const transitions = async (): Promise<number> => (await readFile(current.core.jobs.eventsPath('app', 'T-1'), 'utf8')).split('\n').filter((line) => line.includes('"to":"aborted"')).length;
+  assert.equal(await transitions(), 1);
+  for (let pickup = 0; pickup < 2; pickup += 1) {
+    await asRunner(current.dir, () => resolveDecision(current.ports, continuations, aborted, { ...answer, at: undefined } as never).catch((error: unknown) => error));
+  }
+  const after = (await store.load())!;
+  assert.deepEqual([await transitions(), after.decision_requests![request.id]!.continued, typeof after.continuations![`decision:${resolution.id}`]!.continued_at], [1, true, 'string']);
+  assert.equal((await current.core.jobs.read('app', 'T-1'))!.worktree, job.worktree);
+});
+
+test('a Say continuation picked up again and again: undelivered, its held request goes back on the queue once; once delivered, it is carried out once and the request retired; no pin', async () => {
+  const current = await world();
+  const store = await checkpointStore(current.ports, current.job);
+  await proved(current, 'implementer');
+  const id = await enqueue(current.dir, { kind: 'say', message: 'Look again.' });
+  await takeRequest(current.dir);
+  const held = (await heldSay(current.dir, id))!;
+  const job = { ...current.job, state: 'working' as const };
+  await current.core.jobs.write(job);
+  const key = await asRunner(current.dir, async () => {
+    const checkpoint = (await store.load())!;
+    const at = `command:say:${checkpoint.position.attempt}`;
+    const decision = { source: { stepId: 'a', attempt: checkpoint.position.attempt, iterations: 2, edgeUses: {} }, findings: [], iterationDelta: 0 as const, kind: 'retry' as const, to: 'a', rule: { kind: 'edge' as const, edgeId: 'told', edgeIndex: 0 } };
+    await store.stageContinuation(at, { action: 'say', original_stop: { code: 'escalated', message: 'm' }, continued_at: null, route: 'workflow', decision, destination_attempt: null, input: { request_id: id, sha256: held.sha256 } });
+    await store.applyDecision(at);
+    return at;
+  });
+  // Moved on (working), undelivered: the first pickup puts the request back, the second finds none held.
+  for (let pickup = 0; pickup < 2; pickup += 1) {
+    await asRunner(current.dir, async () => pickUpContinuations(current.ports, job, (await store.load())!));
+  }
+  assert.deepEqual([(await readdir(join(current.dir, 'queue'))).filter((name) => name.endsWith('.json')), (await store.load())!.continuations![key]!.continued_at], [[`${id}.json`], null]);
+  // Taken again and delivered (its prompt, then the session's message): carried out once, retired.
+  await takeRequest(current.dir);
+  await sessionGot(current, id, key);
+  for (let pickup = 0; pickup < 2; pickup += 1) {
+    await asRunner(current.dir, async () => pickUpContinuations(current.ports, job, (await store.load())!));
+  }
+  const after = (await store.load())!;
+  assert.deepEqual([typeof after.continuations![key]!.continued_at, await heldSay(current.dir, id), after.superseded, (await current.core.jobs.read('app', 'T-1'))!.workflow_superseded], ['string', undefined, undefined, undefined]);
+});
+
+test('a Say continuation\'s delivery is proved only by its own request (ID and bound SHA-256): a changed or missing request leaves it open whatever the log says; a matching delivery carries it out once and the retired request keeps its bytes as the proof', async () => {
+  for (const variant of ['changed', 'missing', 'matching'] as const) {
+    const current = await world();
+    const store = await checkpointStore(current.ports, current.job);
+    await proved(current, 'implementer');
+    const id = await enqueue(current.dir, { kind: 'say', message: 'Look again.' });
+    await takeRequest(current.dir);
+    const held = (await heldSay(current.dir, id))!;
+    const job = { ...current.job, state: 'working' as const };
+    await current.core.jobs.write(job);
+    const key = await asRunner(current.dir, async () => {
+      const checkpoint = (await store.load())!;
+      const at = `command:say:${checkpoint.position.attempt}`;
+      const decision = { source: { stepId: 'a', attempt: checkpoint.position.attempt, iterations: 2, edgeUses: {} }, findings: [], iterationDelta: 0 as const, kind: 'retry' as const, to: 'a', rule: { kind: 'edge' as const, edgeId: 'told', edgeIndex: 0 } };
+      await store.stageContinuation(at, { action: 'say', original_stop: { code: 'escalated', message: 'm' }, continued_at: null, route: 'workflow', decision, destination_attempt: null, input: { request_id: id, sha256: held.sha256 } });
+      await store.applyDecision(at);
+      return at;
+    });
+    const message = variant === 'changed' ? 'Something else.' : 'Look again.';
+    if (variant === 'changed') {
+      await writeFile(join(current.dir, 'queue', `.say-${id}.json`), JSON.stringify({ kind: 'say', message }));
+    } else if (variant === 'missing') {
+      await rm(join(current.dir, 'queue', `.say-${id}.json`));
+    }
+    // The log shows the request's own marker delivered (with the changed request's own message for the changed variant).
+    await sessionGot(current, id, key, message);
+    for (let pickup = 0; pickup < 2; pickup += 1) {
+      await asRunner(current.dir, async () => pickUpContinuations(current.ports, job, (await store.load())!));
+    }
+    const continued = (await store.load())!.continuations![key]!.continued_at;
+    if (variant !== 'matching') {
+      assert.equal(continued, null, variant);
+      await assert.rejects(refusePendingDecision(current.ports, job), refusedWith('invalid_state'), variant);
+      continue;
+    }
+    assert.equal(typeof continued, 'string');
+    assert.deepEqual([await heldSay(current.dir, id), (await heldSay(current.dir, id, true))?.sha256, await sayDelivered(current.dir, id, { sha256: held.sha256, continuation: key })], [undefined, held.sha256, true]);
+  }
+});
+
+test('two identical Says queued before the first prompt is logged, cut off before the second delivery: the first is carried out on its own marker; the pickup delivers the second exactly once, under its own request and continuation, and retires each request only on its own evidence', async () => {
+  const current = await world();
+  const store = await checkpointStore(current.ports, current.job);
+  await proved(current, 'implementer');
+  const first = await enqueue(current.dir, { kind: 'say', message: 'Look again.' });
+  const second = await enqueue(current.dir, { kind: 'say', message: 'Look again.' });
+  await takeRequest(current.dir);
+  await takeRequest(current.dir);
+  const job = { ...current.job, state: 'working' as const };
+  await current.core.jobs.write(job);
+  // Each Say a continuation of its own completed attempt's stop.
+  const keys: string[] = [];
+  for (const id of [first, second]) {
+    if (keys.length > 0) {
+      await proved(current, 'implementer');
+    }
+    await asRunner(current.dir, async () => {
+      const checkpoint = (await store.load())!;
+      const key = `command:say:${checkpoint.position.attempt}`;
+      keys.push(key);
+      const decision = { source: positionOf(checkpoint), findings: [], iterationDelta: 0 as const, kind: 'retry' as const, to: 'a', rule: { kind: 'edge' as const, edgeId: 'told', edgeIndex: 0 } };
+      await store.stageContinuation(key, { action: 'say', original_stop: { code: 'escalated', message: 'm' }, continued_at: null, route: 'workflow', decision, destination_attempt: null, input: { request_id: id, sha256: (await heldSay(current.dir, id))!.sha256 } });
+      await store.applyDecision(key);
+    });
+  }
+  const [a, b] = keys as [string, string];
+  // The first Say's prompt is logged (its marker); the runner is cut off before the second's.
+  await sessionGot(current, first, a);
+  // The replay: the classic Say again, the session getting the prompt with the marker of the request
+  // and continuation it runs under (what TurnsPart's Say writes from sayScope and continuationScope).
+  const replays: Array<[string, string | undefined]> = [];
+  const replay = async (_job: Job, key: string): Promise<void> => {
+    replays.push([key, sayScope.getStore()]);
+    await sessionGot(current, sayScope.getStore()!, key);
+  };
+  await asRunner(current.dir, async () => pickUpContinuations(current.ports, job, (await store.load())!, replay));
+  // After the first pickup: the first carried out and retired on its own marker; the second, whose
+  // text the log already holds, replayed once under its own IDs, still held until its own evidence is seen.
+  let after = (await store.load())!;
+  assert.deepEqual([typeof after.continuations![a]!.continued_at, await heldSay(current.dir, first), (await heldSay(current.dir, first, true)) !== undefined], ['string', undefined, true]);
+  assert.deepEqual([after.continuations![b]!.continued_at, (await heldSay(current.dir, second)) !== undefined, replays], [null, true, [[b, second]]]);
+  await asRunner(current.dir, async () => pickUpContinuations(current.ports, job, (await store.load())!, replay));
+  after = (await store.load())!;
+  assert.deepEqual([typeof after.continuations![b]!.continued_at, await heldSay(current.dir, second), (await heldSay(current.dir, second, true)) !== undefined, replays.length], ['string', undefined, true, 1]);
+  const prompts = (await readFile(current.core.jobs.eventsPath('app', 'T-1'), 'utf8')).split('\n').filter((line) => line.includes('"by":"user"'));
+  assert.deepEqual([prompts.filter((line) => line.includes(second)).length, prompts.filter((line) => line.includes(first)).length], [1, 1]);
+});
+
+test('a stock command\'s continuation not reconciled holds the job-scoped guard and the gate barrier wherever the cursor went: no gate routes and the checkpoint keeps its bytes; the gate reconciles it once it can (a Say once delivered), and the guard is released', async () => {
+  const current = await world();
+  const store = await checkpointStore(current.ports, current.job);
+  await proved(current, 'implementer');
+  const id = await enqueue(current.dir, { kind: 'say', message: 'Look again.' });
+  await takeRequest(current.dir);
+  const held = (await heldSay(current.dir, id))!;
+  // The Say published (the job working, the cursor moved past its stop), its turn not run yet.
+  const job = { ...current.job, state: 'working' as const };
+  await current.core.jobs.write(job);
+  const key = await asRunner(current.dir, async () => {
+    const checkpoint = (await store.load())!;
+    const at = `command:say:${checkpoint.position.attempt}`;
+    const decision = { source: { stepId: 'a', attempt: checkpoint.position.attempt, iterations: 2, edgeUses: {} }, findings: [], iterationDelta: 0 as const, kind: 'retry' as const, to: 'a', rule: { kind: 'edge' as const, edgeId: 'told', edgeIndex: 0 } };
+    await store.stageContinuation(at, { action: 'say', original_stop: { code: 'escalated', message: 'm' }, continued_at: null, route: 'workflow', decision, destination_attempt: null, input: { request_id: id, sha256: held.sha256 } });
+    await store.applyDecision(at);
+    return at;
+  });
+  await assert.rejects(refusePendingDecision(current.ports, job), refusedWith('invalid_state'));
+  const before = await checkpointBytes(current);
+  await asRunner(current.dir, async () => {
+    for (const boundary of ['turn', 'review', 'prepare', 'tests', 'e2e', 'mr_text'] as const) {
+      assert.equal((await current.core.steps.gate({ ...job, state: 'awaiting_review' }, boundary, { status: 'pass' })).go, false, boundary);
+    }
+  });
+  assert.deepEqual(await checkpointBytes(current), before);
+  // Its message reached the Implementer (its prompt, then the session's message), the turn still
+  // running: a mutation sf serve makes itself (Pause's job-scoped entry) is admitted, before any gate.
+  await sessionGot(current, id, key);
+  assert.equal(await current.core.lockedJob({ workspace: 'app', ticket: 'T-1' }, async () => 'admitted'), 'admitted');
+  assert.equal((await store.load())!.continuations![key]!.continued_at, null);
+  // The turn's gate carries it out (its record), its request retired.
+  await asRunner(current.dir, () => current.core.steps.gate(job, 'turn', { status: 'pass' }));
+  assert.deepEqual([typeof (await store.load())!.continuations![key]!.continued_at, await heldSay(current.dir, id)], ['string', undefined]);
+  await refusePendingDecision(current.ports, job);
+});
+
+test('a gate_budget stop after a review binds cap_reached to the snapshot\'s frozen gate budget (not the setting the round recorded), the round\'s gate tokens that reached it and the fresh reviewer result it cites; a prelaunch hold, a round of another stop, no frozen budget, tokens below it or an eligible reviewer without its result keep the native stop', async () => {
+  const idle = { eligibility: 'budget_held', origin: null, result_attempt: null, status: null, gap: null, findings: [], dropped: [] };
+  // The frozen budget: 600 tokens per started 1000 changed lines (1800 for 2001 lines); the round's
+  // policy records SF_GATE_MAX_TOKENS 1000 (gateBudget would make it 2000).
+  const frozen = { limits: { iterations: null, cost_usd: null, codex_tokens: null, gate_token_budget: { tokens_per_block: 600, changed_lines_per_block: 1000 } } };
+  const cases = [
+    { name: 'post-review', claude: 'fresh', gate: 'idle', stopped: 'gate_budget', limits: frozen, tokens: 2500, staged: true },
+    { name: 'prelaunch', claude: 'held', gate: 'idle', stopped: 'gate_budget', limits: frozen, tokens: 2500, staged: false },
+    { name: 'another stop', claude: 'fresh', gate: 'idle', stopped: 'gate_rounds', limits: frozen, tokens: 2500, staged: false },
+    { name: 'no frozen budget', claude: 'fresh', gate: 'idle', stopped: 'gate_budget', limits: {}, tokens: 2500, staged: false },
+    { name: 'below the budget', claude: 'fresh', gate: 'idle', stopped: 'gate_budget', limits: frozen, tokens: 1500, staged: false },
+    { name: 'gate result missing', claude: 'fresh', gate: 'missing', stopped: 'gate_budget', limits: frozen, tokens: 2500, staged: false },
+  ] as const;
+  for (const each of cases) {
+    const current = await world(BINDINGS, each.limits);
+    const decision = await proved(current, 'claude_review');
+    const { attempt, path } = (await (await checkpointStore(current.ports, current.job)).load())!.attempts[decision.source.attempt!]!.resultRef!;
+    const status = (JSON.parse(await readFile(join(current.dir, path), 'utf8')) as { status: string }).status;
+    const claude = each.claude === 'fresh' ? { ...idle, eligibility: 'eligible', origin: 'fresh', result_attempt: { id: attempt, path }, status } : { ...idle, eligibility: 'skipped' };
+    const gate = each.gate === 'idle' ? idle : { ...idle, eligibility: 'eligible', origin: 'fresh', gap: 'missing_attempt' };
+    const capture = `iterations/001/review-round-${attempt}.json`;
+    const policy = { gate_fixes: 0, gate_stalled: 0, stalled_fixes: 0, gate_budget_from: 0, least_open: null, gate_tokens: each.tokens, changed_lines: 2001, gate_max_tokens: 1000, gate_max_rounds: 3, max_iterations: 10, provider_limit: null };
+    await writeFile(join(current.dir, capture), JSON.stringify({ schema_version: 1, job_created_at: current.job.created_at, iteration: 1, children: { claude_review: claude, codex_gate: gate }, policy, classic: { kind: 'stop', code: each.stopped, step: null } }));
+    const published = await asRunner(current.dir, () => requestHold(current.ports, current.job, { code: 'gate_budget', message: 'Over the budget.' }));
+    assert.equal(published.code, each.staged ? DECISION_REQUESTED : 'gate_budget', each.name);
+    const [request] = await listDecisions(current.ports, current.job);
+    if (!each.staged) {
+      assert.equal(request, undefined, each.name);
+      continue;
+    }
+    const kept = (await (await checkpointStore(current.ports, current.job)).load())!.decision_requests![request!.id]!.request;
+    assert.deepEqual([kept.category, kept.cause, kept.offers.map((offer) => offer.action), kept.stop_code], ['cap_reached', { kind: 'cap', code: 'gate_budget', limit: 1800, used: 2500, waived_ids: [] }, ['stop', 'accept'], 'gate_budget']);
+    assert.deepEqual([capture, path].map((item) => kept.evidence.some((evidence) => evidence.path === item)), [true, true]);
+  }
+});
+
+test('a review_disputed round binds a dispute only when every eligible reviewer\'s result is cited and verified: one whose eligible gate left no result keeps the native stop', async () => {
+  const idle = { eligibility: 'budget_held', origin: null, result_attempt: null, status: null, gap: null, findings: [], dropped: [] };
+  for (const [gateLeft, staged] of [['idle', true], ['missing', false]] as const) {
+    const current = await world();
+    await current.core.jobs.writeLedger('app', 'T-1', [entry('R1', 'contested')]);
+    const decision = await proved(current, 'claude_review');
+    const { attempt, path } = (await (await checkpointStore(current.ports, current.job)).load())!.attempts[decision.source.attempt!]!.resultRef!;
+    const status = (JSON.parse(await readFile(join(current.dir, path), 'utf8')) as { status: string }).status;
+    const claude = { ...idle, eligibility: 'eligible', origin: 'fresh', result_attempt: { id: attempt, path }, status };
+    const gate = gateLeft === 'idle' ? idle : { ...idle, eligibility: 'eligible', origin: 'fresh', gap: 'missing_attempt' };
+    await writeFile(join(current.dir, `iterations/001/review-round-${attempt}.json`), JSON.stringify({
+      schema_version: 1, job_created_at: current.job.created_at, iteration: 1, children: { claude_review: claude, codex_gate: gate }, ledger: { before: [entry('R1', 'contested')], proposed: null }, classic: { kind: 'stop', code: 'review_disputed', step: null },
+    }));
+    const published = await asRunner(current.dir, () => requestHold(current.ports, current.job, { code: 'review_disputed', message: 'Disputed.' }));
+    assert.equal(published.code, staged ? DECISION_REQUESTED : 'review_disputed', gateLeft);
+    assert.deepEqual((await listDecisions(current.ports, current.job)).map((item) => item.category), staged ? ['reviewer_dispute'] : [], gateLeft);
+  }
+});
+
+test('while a request is unanswered no gate routes or starts anything: every boundary answers go false and the checkpoint keeps its bytes; once answered the gate is free again', async () => {
+  const current = await world();
+  await proved(current, 'claude_review');
+  const { request, job } = await fixtureRequest(current, 'cap_reached', 'caps', { kind: 'cap', code: 'review_churn', limit: 3, used: 3, waived_ids: [] }, ['stop', 'accept']);
+  const before = await checkpointBytes(current);
+  await asRunner(current.dir, async () => {
+    for (const boundary of ['turn', 'review', 'prepare', 'tests', 'e2e', 'mr_text'] as const) {
+      const answer = await current.core.steps.gate({ ...job, state: 'awaiting_review' }, boundary, { status: 'pass' });
+      assert.equal(answer.go, false, boundary);
+    }
+  });
+  assert.deepEqual(await checkpointBytes(current), before);
+  // Answered (Stop): the request is consumed, and the hold no longer blocks a gate.
+  await asRunner(current.dir, () => resolveDecision(current.ports, continuations, job, { request: request.id, head: null, action: 'stop', payload: null, reason: 'Enough.', actor: 'user' }));
+  assert.equal((await (await checkpointStore(current.ports, job)).load())!.decision_requests![request.id]!.consumed !== null, true);
+});
+
+test('an Accept of a review stop the native handler admits is consumed with a classic-route continuation in one write, the job back at the saved stop', async () => {
+  const current = await world();
+  await current.core.jobs.writeLedger('app', 'T-1', [entry('R1', 'open')]);
+  await proved(current, 'claude_review');
+  const { request, job } = await fixtureRequest(current, 'cap_reached', 'caps', { kind: 'cap', code: 'iteration_limit', limit: 3, used: 3, waived_ids: ['R1'] }, ['stop', 'accept']);
+  const resolved = await asRunner(current.dir, () => resolveDecision(current.ports, continuations, job, { request: request.id, head: null, action: 'accept', payload: null, reason: 'Ship it.', actor: 'user' }));
+  const checkpoint = (await (await checkpointStore(current.ports, job)).load())!;
+  const record = checkpoint.continuations![resolved.classic!.key]!;
+  assert.deepEqual([record.route, record.action, record.original_stop.code, record.continued_at, checkpoint.decision_requests![request.id]!.consumed !== null], ['classic', 'accept', request.stop_code, null, true]);
+  assert.equal((await current.core.jobs.read('app', 'T-1'))!.error?.code, request.stop_code);
+  // While its native handler carries it out, the request no longer refuses the job's mutations.
+  assert.deepEqual(await listDecisions(current.ports, (await current.core.jobs.read('app', 'T-1'))!), []);
+  await current.core.lockedJob({ workspace: 'app', ticket: 'T-1' }, async () => 'ran');
+  // Answered again with the same Accept: the same continuation, staged once.
+  const again = await asRunner(current.dir, () => resolveDecision(current.ports, continuations, job, { request: request.id, head: resolved.result.resolution_id, action: 'accept', payload: null, reason: 'Ship it.', actor: 'user' }).catch((error: unknown) => error));
+  assert.ok(!(again instanceof Error) || (again as FactoryError).code === 'invalid_state', String(again));
+  assert.equal(Object.keys((await (await checkpointStore(current.ports, job)).load())!.continuations!).length, 1);
 });
 
 test('the job-scoped lock refuses every mutation while a decision of the current run is pending: a staged hold, the published stop; never a finished job, a pinned run or a classic one', async () => {

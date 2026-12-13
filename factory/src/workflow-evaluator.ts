@@ -34,8 +34,11 @@
 // a transition's when reads its fact; undeclared, the caller falls back to the classic command. A
 // declared command sets its fact true and every other command fact false in a copy of the facts,
 // then takes the first of the edges reading its fact, from the position's node, whose source result
-// is the current attempt's and has the edge's status, by the rules of 3 (caps, iterations, human
-// steps and cost stops included); a declared command no edge matches holds, and writes nothing.
+// is the current attempt's and has the edge's status and whose when holds. A command edge is the
+// user's (ADR 0005's 2026-11-16 amendment exempts user messages from the iteration limit): it takes
+// a backward or self move on any result, passes no edge or iteration cap and charges neither counter;
+// human steps and the cost stops apply as in 3. Every miss (undeclared, no current result, no edge
+// that matches) falls back to the classic command, and writes nothing.
 //
 // Within a branch (the branch ID: a direct child of a parallel group, which the position's node
 // lies in or is): only the edges whose destination lies in the branch, the branch itself
@@ -48,8 +51,8 @@ import type { ResultFinding, ReviewResult } from './review-results.js';
 import type { LimitProvider } from './usage-limit.js';
 import type { EffectiveWorkflow } from './workflow.js';
 import { type Conditions, effectiveStatus, evaluatePredicate, isBlocking, own, type ResultStatus, SKIPPED, stepEligible } from './workflow-conditions.js';
-import { isBackward, place, type Placed } from './workflow-graph.js';
-import { type CapSetting, isGroup, type Node, type Predicate } from './workflow-schema.js';
+import { COMMAND_FACT_SET, COMMAND_FACTS, type CommandKind, isBackward, isCommandTransition, place, type Placed } from './workflow-graph.js';
+import { type CapSetting, isGroup, type Node } from './workflow-schema.js';
 
 // The job's place: the node, the attempt there (null before its first), the accepted backward
 // and self traversals so far, and each edge's uses by its zero-based index in the workflow's
@@ -134,36 +137,15 @@ export interface EdgeCandidate {
   result: WorkflowResult;
 }
 
-// The user's commands a workflow may route, each with the template fact its edges read.
-export const COMMAND_KINDS = ['say', 'fix', 'clean', 'review', 'accept', 'settle', 'simplify', 'retry'] as const;
-export type CommandKind = (typeof COMMAND_KINDS)[number];
-export const COMMAND_FACTS: Readonly<Record<CommandKind, string>> = Object.freeze(Object.fromEntries(COMMAND_KINDS.map((kind) => [kind, `command_${kind}`])) as Record<CommandKind, string>);
-const COMMAND_FACT_SET: ReadonlySet<string> = new Set(Object.values(COMMAND_FACTS));
+// The user's commands a workflow may route and their facts live with the graph's checks.
+export { COMMAND_FACTS, COMMAND_KINDS, type CommandKind, readsFact } from './workflow-graph.js';
 
-// What a command comes to: a decision of a command edge, a hold (declared, no edge matches), or the
-// classic command (undeclared).
-export type CommandEvaluation = { kind: 'decision'; decision: WorkflowDecision } | { kind: 'hold' } | { kind: 'fallback' };
-
-// Whether a predicate reads one of the facts, at any depth.
-export function readsFact(predicate: Predicate, facts: ReadonlySet<string>): boolean {
-  if ('fact' in predicate) {
-    return facts.has(predicate.fact);
-  }
-  if ('result' in predicate) {
-    return false;
-  }
-  if ('all' in predicate) {
-    return predicate.all.some((inner) => readsFact(inner, facts));
-  }
-  if ('any' in predicate) {
-    return predicate.any.some((inner) => readsFact(inner, facts));
-  }
-  return readsFact(predicate.not, facts);
-}
+// What a command comes to: a decision of a command edge, or the classic command (fallback: undeclared,
+// or declared with no edge that matches).
+export type CommandEvaluation = { kind: 'decision'; decision: WorkflowDecision } | { kind: 'fallback' };
 
 // Whether a transition is a command edge (any command fact), or reads the given command's fact.
-export const isCommandEdge = (transition: Transition, kind?: CommandKind): boolean =>
-  transition.when !== undefined && readsFact(transition.when, kind === undefined ? COMMAND_FACT_SET : new Set([COMMAND_FACTS[kind]]));
+export const isCommandEdge = (transition: Transition, kind?: CommandKind): boolean => isCommandTransition(transition, kind);
 
 const isPositiveInteger = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 
@@ -254,12 +236,13 @@ export class WorkflowRouter {
   // router was built for a command.
   selectEdge(candidates: Iterable<EdgeCandidate>): WorkflowDecision | undefined {
     for (const { transition, edgeIndex, from, result } of candidates) {
-      if ((!this.#commands && isCommandEdge(transition)) || effectiveStatus(result) !== transition.from.status) {
+      const command = isCommandEdge(transition);
+      if ((!this.#commands && command) || effectiveStatus(result) !== transition.from.status) {
         continue;
       }
       const to = this.placed(transition.to);
       const backward = isBackward(from, to);
-      if ((backward && !isBlocking(result)) || (transition.when !== undefined && evaluatePredicate(transition.when, this.#conditions) !== true)) {
+      if ((backward && !command && !isBlocking(result)) || (transition.when !== undefined && evaluatePredicate(transition.when, this.#conditions) !== true)) {
         continue;
       }
       const destination = this.resolve(to.node);
@@ -267,6 +250,16 @@ export class WorkflowRouter {
         continue;
       }
       const edge: EdgeRef = { edgeId: transition.id, edgeIndex };
+      if (command) {
+        // The user's command (ADR 0005's 2026-11-16 amendment): no cap, no counter; the cost caps stay.
+        if (!backward) {
+          return this.arrive(destination, { kind: 'edge', ...edge });
+        }
+        if (this.#isHumanStep(destination)) {
+          return this.stop({ code: 'human_step', ...edge }, destination.id);
+        }
+        return this.dispatch({ ...this.base, kind: transition.to === transition.from.node ? 'retry' : 'back', to: destination.id, rule: { kind: 'edge', ...edge } });
+      }
       const cap = this.capStop(transition, edgeIndex, backward);
       if (cap !== undefined) {
         return this.stop(cap);
@@ -289,13 +282,14 @@ export class WorkflowRouter {
 
   // The cap stop of an edge about to be traversed: every capped edge, and every backward or self
   // one (which a valid workflow caps), stops when its cap's setting is not resolved or its uses
-  // reached the cap; undefined when it may be traversed.
+  // reached the cap; undefined when it may be traversed. A null cap (a command edge's alone, which
+  // never comes here) counts as unresolved.
   capStop(transition: Transition, edgeIndex: number, backward: boolean): StopReason | undefined {
-    if (!backward && transition.cap === undefined) {
+    if (!backward && (transition.cap === undefined || transition.cap === null)) {
       return undefined;
     }
     const edge: EdgeRef = { edgeId: transition.id, edgeIndex };
-    const cap = transition.cap === undefined ? undefined : typeof transition.cap === 'number' ? transition.cap : own(this.#context.edgeCapSettings, transition.cap.setting);
+    const cap = transition.cap === undefined || transition.cap === null ? undefined : typeof transition.cap === 'number' ? transition.cap : own(this.#context.edgeCapSettings, transition.cap.setting);
     if (!isPositiveInteger(cap)) {
       return { code: 'unresolved_edge_cap', ...edge };
     }
@@ -464,9 +458,10 @@ export function evaluateSequential(workflow: EffectiveWorkflow, position: Workfl
   return new Evaluation(workflow, position, result, context, branchId).decide();
 }
 
-// The user's command at the position (the file's header): fallback when no transition's when reads
-// its fact; else the decision of the first command edge of it from the position's node whose
-// source result (context.results, the current attempt's only) has the edge's status, or a hold.
+// The user's command at the position (the file's header): the decision of the first command edge of
+// it from the position's node whose source result (context.results, the current attempt's only) has
+// the edge's status and whose when holds; fallback for every miss (no transition reads its fact, no
+// current result, no edge matches), which the caller hands to the classic command.
 export function evaluateCommand(workflow: EffectiveWorkflow, position: WorkflowPosition, kind: CommandKind, context: WorkflowContext): CommandEvaluation {
   if (!Object.hasOwn(COMMAND_FACTS, kind)) {
     throw new Error(`The command ${JSON.stringify(kind)} is not one a workflow routes.`);
@@ -483,7 +478,7 @@ export function evaluateCommand(workflow: EffectiveWorkflow, position: WorkflowP
   const stored = own(context.results, position.stepId);
   const current = stored !== undefined && position.attempt !== null && stored.attempt === position.attempt ? stored : undefined;
   if (current === undefined) {
-    return { kind: 'hold' };
+    return { kind: 'fallback' };
   }
   const router = new WorkflowRouter(workflow, position, { ...context, facts }, { facts, results: context.results }, current.findings, undefined, true);
   const here = router.placed(position.stepId);
@@ -494,5 +489,5 @@ export function evaluateCommand(workflow: EffectiveWorkflow, position: WorkflowP
     }
   }
   const decision = router.selectEdge(candidates);
-  return decision === undefined ? { kind: 'hold' } : { kind: 'decision', decision };
+  return decision === undefined ? { kind: 'fallback' } : { kind: 'decision', decision };
 }

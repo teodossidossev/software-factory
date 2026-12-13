@@ -18,7 +18,7 @@ import { recordDeliveryResult } from '../src/review-result-store.js';
 import { deliveryResult, type ResultFinding, type Scrub } from '../src/review-results.js';
 import { lockPath } from '../src/runner.js';
 import { buildWorkflow, type EffectiveWorkflow, validateEffectiveWorkflow, WorkflowError } from '../src/workflow.js';
-import { checkpointRedactor, readBoundResult, WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
+import { checkpointRedactor, positionOf, readBoundResult, WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
 import { CHECKPOINT_FILE, effectKey, type EffectIntent } from '../src/workflow-checkpoint-schema.js';
 import { pendingRequests, requestId } from '../src/workflow-decision-records.js';
 import { evaluateSequential, type WorkflowContext, type WorkflowPosition } from '../src/workflow-evaluator.js';
@@ -517,6 +517,73 @@ test('decision requests: a checkpoint without them reads as none and keeps no fi
   });
 });
 
+test('continuations: absent reads as none; a workflow route is staged with its decision in one write, applied, given its destination once, carried out once; a drop removes both; strict and coherent on read', async () => {
+  const { dir, store, attempt } = await begun();
+  const stop = { code: 'tests_failed', message: 'The tests still fail in /work/app/x.ts.' };
+  const key = `command:accept:${attempt}`;
+  await asRunner(dir, async () => {
+    const done = await store.completeAttempt({ stepId: 'a', attempt, status: 'needs_human', findings: [] }, { claude: 0 });
+    assert.equal('continuations' in done, false);
+    const decision = { source: at('a', attempt), findings: [], iterationDelta: 0 as const, kind: 'advance' as const, to: 'b', rule: { kind: 'edge' as const, edgeId: 'accept', edgeIndex: 0 } };
+    const record = { action: 'accept' as const, original_stop: stop, continued_at: null, route: 'workflow' as const, decision, destination_attempt: null };
+    // A failed replacement writes neither the decision nor the record.
+    const before = await readFile(join(dir, CHECKPOINT_FILE));
+    await chmod(dir, 0o500);
+    try {
+      await assert.rejects(store.stageContinuation(key, record), { code: 'EACCES' });
+    } finally {
+      await chmod(dir, 0o700);
+    }
+    assert.deepEqual(await readFile(join(dir, CHECKPOINT_FILE)), before);
+    const staged = await store.stageContinuation(key, record);
+    // One write: the decision staged under the key, the record beside it, the stop kept (through the store's redaction).
+    assert.deepEqual([staged.decisions.pending?.id, staged.continuations?.[key]?.continued_at, staged.continuations?.[key]?.original_stop], [key, null, stop]);
+    const same = await readFile(join(dir, CHECKPOINT_FILE));
+    await store.stageContinuation(key, record);
+    assert.deepEqual(await readFile(join(dir, CHECKPOINT_FILE)), same);
+    await refuses(store.stageContinuation(key, { ...record, action: 'retry' }), 'checkpoint_conflict', 'The checkpoint has changed.');
+    // A drop before the decision applies removes both; a drop of a missing key is inert.
+    const dropped = await store.dropContinuation(key);
+    assert.deepEqual([dropped.decisions.pending, dropped.continuations?.[key]], [null, undefined]);
+    await store.dropContinuation(key);
+    await store.stageContinuation(key, record);
+    await refuses(store.setContinuationDestination(key, attempt), 'checkpoint_conflict', 'The checkpoint has changed.');
+    const applied = await store.applyDecision(key);
+    // A command edge charges nothing.
+    assert.deepEqual([applied.position, applied.counters], [{ stepId: 'b', attempt: null }, { iterations: 0, edgeUses: {} }]);
+    await refuses(store.dropContinuation(key), 'checkpoint_conflict', 'The checkpoint has changed.');
+    const destination = (await store.beginAttempt(positionOf(applied), STARTED, [])).position.attempt!;
+    const set = (await store.setContinuationDestination(key, destination)).continuations![key]!;
+    assert.equal(set.route === 'workflow' ? set.destination_attempt : undefined, destination);
+    await store.setContinuationDestination(key, destination);
+    const marked = await store.markContinuation(key, '2026-12-12T10:05:00.000Z');
+    await store.markContinuation(key, '2026-12-12T11:00:00.000Z');
+    assert.deepEqual([(await store.load())!.continuations![key]!.continued_at, marked.continuations![key]!.continued_at], ['2026-12-12T10:05:00.000Z', '2026-12-12T10:05:00.000Z']);
+    await refuses(store.dropContinuation(key), 'checkpoint_conflict', 'The checkpoint has changed.');
+  });
+  // Strict on read: an unknown field, a bad key, a Say without its request, another route's decision,
+  // a workflow route whose decision is neither staged nor applied, a local time.
+  const good = await readFile(join(dir, CHECKPOINT_FILE), 'utf8');
+  const broken: Array<(value: Record<string, any>) => void> = [
+    (value) => void (value.continuations[key].extra = 1),
+    (value) => void (value.continuations[`command:push:${attempt}`] = value.continuations[key]),
+    (value) => void (value.continuations[`command:accept:20261212T100000000Z-00000000`] = value.continuations[key]),
+    (value) => void (value.continuations[key].action = 'say'),
+    (value) => void (value.continuations[key].route = 'classic'),
+    (value) => void (value.continuations[key].route = 'stop'),
+    (value) => void (value.decisions.applied = []),
+    (value) => void (value.continuations[key].continued_at = '2026-12-12T10:05:00'),
+    (value) => void (value.continuations[key].destination_attempt = attempt),
+  ];
+  for (const edit of broken) {
+    await writeFile(join(dir, CHECKPOINT_FILE), good);
+    await editCheckpoint(dir, edit);
+    await refuses(store.load(), 'checkpoint_malformed', MESSAGES.malformed);
+  }
+  await writeFile(join(dir, CHECKPOINT_FILE), good);
+  assert.equal((await store.load())!.continuations![key]!.action, 'accept');
+});
+
 test('a bound result: only on an active attempt, at its canonical path, once; read back only with its bytes\' SHA-256, through no link', async () => {
   const dir = await jobDir();
   const store = new WorkflowCheckpointStore(dir, JOB, plain);
@@ -582,6 +649,38 @@ test('an Accept binds to the cursor\'s completed attempt and its own adapter res
       value.attempts[attempt].accept = { ...accept, targetAttempt: adapter, at: '2026-12-12T11:00:00+02:00' };
     });
     await refuses(store.load(), 'checkpoint_malformed', MESSAGES.malformed);
+  });
+});
+
+test('a withdrawn continuation leaves no credit: a drop removes its staged Accept; an abandon interrupts the destination, puts the cursor back at the source and un-applies it, so the next command stages afresh', async () => {
+  const dir = await jobDir();
+  const store = new WorkflowCheckpointStore(dir, JOB, plain);
+  await asRunner(dir, async () => {
+    await store.initialize(at('a'), context());
+    const attempt = (await store.beginAttempt(at('a'), STARTED, ['claude'])).position.attempt!;
+    const adapter = '20261212T100001000Z-0000000a';
+    await store.bindResult(attempt, { adapterAttempt: adapter });
+    await store.completeAttempt({ stepId: 'a', attempt, status: 'fail', findings: [] }, { claude: 0.1 });
+    const key = `command:accept:${attempt}`;
+    const accept = { at: '2026-12-12T11:00:00.000Z', code: 'tests_failed', targetAttempt: adapter };
+    const decision = { source: at('a', attempt), findings: [], iterationDelta: 0 as const, kind: 'advance' as const, to: 'b', rule: { kind: 'edge' as const, edgeId: 'accept', edgeIndex: 0 } };
+    const record = { action: 'accept' as const, original_stop: { code: 'tests_failed', message: 'm' }, continued_at: null, route: 'workflow' as const, decision, destination_attempt: null };
+    assert.deepEqual((await store.stageContinuation(key, record, accept)).attempts[attempt]!.accept, accept);
+    const dropped = await store.dropContinuation(key);
+    assert.deepEqual([dropped.attempts[attempt]!.accept, dropped.decisions.pending, dropped.continuations], [undefined, null, {}]);
+    // Staged again with a later Accept: no stale record conflicts with it.
+    await store.stageContinuation(key, record, { ...accept, at: '2026-12-12T11:05:00.000Z' });
+    await refuses(store.dropContinuation(key, true), 'checkpoint_conflict', 'The checkpoint has changed.');
+    const applied = await store.applyDecision(key);
+    const destination = (await store.beginAttempt(positionOf(applied), STARTED, [])).position.attempt!;
+    await store.setContinuationDestination(key, destination);
+    await refuses(store.dropContinuation(key), 'checkpoint_conflict', 'The checkpoint has changed.');
+    const back = await store.dropContinuation(key, true);
+    assert.deepEqual([back.position, back.attempts[destination]!.disposition, back.decisions.applied.includes(key), back.attempts[attempt]!.accept, back.continuations], [{ stepId: 'a', attempt }, 'interrupted', false, undefined, {}]);
+    assert.deepEqual(back.counters, { iterations: 0, edgeUses: {} });
+    // The same command again stages and applies its decision afresh from the source.
+    await store.stageContinuation(key, record, accept);
+    assert.deepEqual((await store.applyDecision(key)).position, { stepId: 'b', attempt: null });
   });
 });
 

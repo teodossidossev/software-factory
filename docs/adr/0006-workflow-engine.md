@@ -172,6 +172,13 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 
 > Amendment 2026-12-13 (SF-411): Planning is part of the workflow. Workflow definitions describe the stages before `implement`, and the Workflow page draws them above it. The first release describes existing behaviour and its settings. Later releases let workspaces configure the planning stages (SF-412 to SF-414) and choose a planner session or a Jira issue as the plan source (SF-415).
 
+> Amendment 2026-12-13 (SF-414): A workspace can require plan approval before Start.
+>
+> - **Overlay.** A workspace overlay sets `planning.approval.mode` to `advisory` or `required`. It is merged onto the template's `approval` stage by stage ID. An overlay for a template without that stage is refused at `planning.approval`. An omitted mode is advisory, also in a workflow without an approval stage. The factory's own workspace (`software-factory`) keeps approval advisory: `required` is refused there at `planning.approval.mode`, in a saved overlay and in one supplied by the dashboard's editor. A template's own stages declare no mode, and a Task's overrides cannot set it.
+> - **Exact revision.** In required mode, a new claim needs the user's approval, recorded in the ticket's History, of the exact text of the saved Task file, by its sha256. A missing or stale approval refuses the claim with `plan_approval_required`. The refusal names the command that approves that revision: `sf plan approve <workspace> <ticket> --sha256 <sha256>`. A History that cannot be read refuses the claim with the same code.
+> - **Launch rules.** Both engines enforce the approval on every new claim: manual Start, the queue's Start, a canary and Restart, with or without `--keep-files`. The check runs before anything is archived or claimed. On Restart, it also runs before the runner stops and before the kept files, the branch or the worktree are touched. The job's first copies of the Task (the worktree's file, `task.md`, `review-task.md` and `job.task_sha256`) use the approved text the claim read, even if the file was edited since. Resume continues an existing claim and needs no approval.
+> - **Force and the queue.** Force (Start anyway) skips only the plan check, never a required approval. It is refused without the approval of the saved Task file, and a forced entry whose Task is edited waits again for a new approval. Queue admission stays open: a ticket joins the queue without an approval, so its checks and revisions go on. Only its start waits, and the queue shows why (`plan approval required`). An approval wakes the queue.
+
 ## Consequences
 
 - Part 2's tickets (workflow files, overrides and snapshot, the evaluator, parallel groups and

@@ -30,10 +30,11 @@ import { CHECK_NEED_MAX_SCOPE, CHECK_NEED_MAX_WORDS, type TaskReview } from '../
 import { taskWorkflow } from '../src/task-workflow.js';
 import { buildWorkflow, formatDiagnostic, loadWorkflow, validateEffectiveWorkflow, WorkflowError, workflowYaml } from '../src/workflow.js';
 import { type FloorReport, validateQualityFloor } from '../src/workflow-quality.js';
-import { type Group, isGroup, type Step, type Template, workflowJsonSchema } from '../src/workflow-schema.js';
+import { approvalMode, type Group, isGroup, type Step, type Template, workflowJsonSchema } from '../src/workflow-schema.js';
 import { prepareWorkflowSnapshot, workflowSnapshotBytes, workflowSnapshotDigest, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
 import { E2E_FIX_ROUNDS } from '../src/e2e-command.js';
 import { TEST_FIX_ROUNDS } from '../src/test-command.js';
+import { STOCK_EDGES } from '../src/execution/workflow-dispatch-adapters.js';
 
 // The tests run from dist/test: the package is two levels up, the built CLI in dist/src.
 const PACKAGE = fileURLToPath(new URL('../../', import.meta.url));
@@ -159,7 +160,12 @@ test('classic: the tree in order, every step\'s fields, the parallel joins fille
       { id: 'handover', executor: 'builtin', action: 'handover', when: when('handover_due'), optional: true },
     ],
   });
-  assert.deepEqual(workflow.facts, ['fix_due', 'claude_review_eligible', 'gate_eligible', 'review_enabled', 'simplify_due', 'tests_configured', 'e2e_configured', 'last_review_configured', 'handover_due', 'dashboard_screenshots_required']);
+  assert.deepEqual(workflow.facts, [
+    'fix_due', 'claude_review_eligible', 'gate_eligible', 'review_enabled', 'simplify_due', 'tests_configured', 'e2e_configured', 'last_review_configured', 'handover_due',
+    'dashboard_screenshots_required',
+    'command_accept', 'command_simplify', 'command_retry', 'command_say', 'gate_rounds', 'gate_budget', 'gate_failed', 'review_churn', 'review_disputed', 'iteration_limit',
+    'simplify_offered', 'tests_failed', 'e2e_failed', 'tests_unavailable', 'e2e_unavailable', 'escalated', 'owns_implement', 'owns_fix',
+  ]);
 });
 
 test('classic: the Workflow page draws the dashboard screenshots after the checks and before the MR text, a builtin step under its fact', async () => {
@@ -206,12 +212,54 @@ test('classic: executors, actions with their settings by source name, commands, 
   });
   assert.deepEqual(workflow.bindings.commands, { tests: { setting: 'test_command' }, e2e: { setting: 'e2e_command' } });
   assert.deepEqual({ iterations: workflow.limits.iterations, cost_usd: workflow.limits.cost_usd, codex_tokens: workflow.limits.codex_tokens }, { iterations: null, cost_usd: null, codex_tokens: null });
+  // The Task's table, row by row: id, from node, from status, the facts its when's all reads, to.
+  const table: [string, string, string, string, string][] = [
+    ['accept_gate_rounds', 'review_round', 'needs_human', 'command_accept+gate_rounds', 'mr_prep'],
+    ['accept_gate_budget', 'review_round', 'needs_human', 'command_accept+gate_budget', 'mr_prep'],
+    ['accept_gate_failed', 'review_round', 'needs_human', 'command_accept+gate_failed', 'mr_prep'],
+    ['accept_review_churn', 'review_round', 'needs_human', 'command_accept+review_churn', 'mr_prep'],
+    ['accept_review_disputed', 'review_round', 'needs_human', 'command_accept+review_disputed', 'mr_prep'],
+    ['accept_iteration_limit', 'review_round', 'findings', 'command_accept+iteration_limit', 'mr_prep'],
+    ['skip_simplify', 'simplify', 'needs_human', 'command_accept+simplify_offered', 'mr_prep'],
+    ['apply_simplify', 'simplify', 'needs_human', 'command_simplify+simplify_offered', 'fix'],
+    ['accept_tests_failed', 'mr_prep', 'fail', 'command_accept+tests_failed', 'mr_prep'],
+    ['accept_e2e_failed', 'mr_prep', 'fail', 'command_accept+e2e_failed', 'mr_prep'],
+    ['retry_tests_unavailable', 'mr_prep', 'needs_human', 'command_retry+tests_unavailable', 'mr_prep'],
+    ['retry_e2e_unavailable', 'mr_prep', 'needs_human', 'command_retry+e2e_unavailable', 'mr_prep'],
+    ['say_gate_rounds_implement', 'review_round', 'needs_human', 'command_say+gate_rounds+owns_implement', 'implement'],
+    ['say_gate_rounds_fix', 'review_round', 'needs_human', 'command_say+gate_rounds+owns_fix', 'fix'],
+    ['say_gate_budget_implement', 'review_round', 'needs_human', 'command_say+gate_budget+owns_implement', 'implement'],
+    ['say_gate_budget_fix', 'review_round', 'needs_human', 'command_say+gate_budget+owns_fix', 'fix'],
+    ['say_gate_failed_implement', 'review_round', 'needs_human', 'command_say+gate_failed+owns_implement', 'implement'],
+    ['say_gate_failed_fix', 'review_round', 'needs_human', 'command_say+gate_failed+owns_fix', 'fix'],
+    ['say_review_churn_implement', 'review_round', 'needs_human', 'command_say+review_churn+owns_implement', 'implement'],
+    ['say_review_churn_fix', 'review_round', 'needs_human', 'command_say+review_churn+owns_fix', 'fix'],
+    ['say_review_disputed_implement', 'review_round', 'needs_human', 'command_say+review_disputed+owns_implement', 'implement'],
+    ['say_review_disputed_fix', 'review_round', 'needs_human', 'command_say+review_disputed+owns_fix', 'fix'],
+    ['say_iteration_limit_implement', 'review_round', 'findings', 'command_say+iteration_limit+owns_implement', 'implement'],
+    ['say_iteration_limit_fix', 'review_round', 'findings', 'command_say+iteration_limit+owns_fix', 'fix'],
+    ['say_simplify_implement', 'simplify', 'needs_human', 'command_say+simplify_offered+owns_implement', 'implement'],
+    ['say_simplify_fix', 'simplify', 'needs_human', 'command_say+simplify_offered+owns_fix', 'fix'],
+    ['say_escalated_implement', 'implement', 'needs_human', 'command_say+escalated', 'implement'],
+    ['say_escalated_fix', 'fix', 'needs_human', 'command_say+escalated', 'fix'],
+    ['say_tests_failed_implement', 'mr_prep', 'fail', 'command_say+tests_failed+owns_implement', 'implement'],
+    ['say_tests_failed_fix', 'mr_prep', 'fail', 'command_say+tests_failed+owns_fix', 'fix'],
+    ['say_e2e_failed_implement', 'mr_prep', 'fail', 'command_say+e2e_failed+owns_implement', 'implement'],
+    ['say_e2e_failed_fix', 'mr_prep', 'fail', 'command_say+e2e_failed+owns_fix', 'fix'],
+    ['say_tests_unavailable_implement', 'mr_prep', 'needs_human', 'command_say+tests_unavailable+owns_implement', 'implement'],
+    ['say_tests_unavailable_fix', 'mr_prep', 'needs_human', 'command_say+tests_unavailable+owns_fix', 'fix'],
+    ['say_e2e_unavailable_implement', 'mr_prep', 'needs_human', 'command_say+e2e_unavailable+owns_implement', 'implement'],
+    ['say_e2e_unavailable_fix', 'mr_prep', 'needs_human', 'command_say+e2e_unavailable+owns_fix', 'fix'],
+  ];
   assert.deepEqual(workflow.transitions, [
     { id: 'review_fix', from: { node: 'review_round', status: 'findings' }, to: 'fix', cap: { setting: 'SF_MAX_ITERATIONS' } },
     { id: 'simplify_failed', from: { node: 'simplify', status: 'fail' }, to: 'delivery' },
     { id: 'tests_fix', from: { node: 'tests', status: 'fail' }, to: 'fix', cap: TEST_FIX_ROUNDS },
     { id: 'e2e_fix', from: { node: 'e2e', status: 'fail' }, to: 'fix', cap: E2E_FIX_ROUNDS },
+    ...table.map(([id, node, status, when, to]) => ({ id, from: { node, status }, to, when: { all: when.split('+').map((fact) => ({ fact, equals: true })) }, cap: null })),
   ]);
+  // The code's table of stock edges is the file's.
+  assert.deepEqual((workflow.transitions ?? []).slice(4), STOCK_EDGES);
   assert.deepEqual([TEST_FIX_ROUNDS, E2E_FIX_ROUNDS], [2, 2]);
 });
 
@@ -743,6 +791,11 @@ test('sf workflow validate: the effective workflow as YAML, exit 0, before the e
 
 const PLANNING_STAGES = ['request', 'planner_session', 'grill', 'prototype', 'write_task', 'task_check', 'points', 'plan_revision', 'approval', 'queue'];
 
+// The effective workflow as sf workflow validate prints it: the approval stage states its effective mode.
+const printed = (workflow: Template, mode = 'advisory'): Template => ({
+  ...workflow, planning: { ...workflow.planning!, stages: workflow.planning!.stages.map((stage) => (stage.id === 'approval' ? { ...stage, mode: mode as 'advisory' | 'required' } : stage)) },
+});
+
 test('planning: classic describes the ten stages before the job, in order, with their executors, nesting, loop and settings by name', async () => {
   const { workflow } = await loadWorkflow('demo', await settings());
   const planning = workflow.planning!;
@@ -777,9 +830,13 @@ test('planning: classic describes the ten stages before the job, in order, with 
     ['approval', ['approvePlan (factory/src/plan-approval.ts), run by sf plan approve (planApprove, factory/src/commands.ts)', 'TicketHistory (factory/src/ticket-history.ts)']],
   ]);
   assert.match(stage('approval').does, /recorded in the ticket's History/);
-  // The queue starts on a ready, not needed or forced check.
-  assert.equal(stage('queue').when, 'when the plan check is ready, not needed or forced');
-  assert.equal(fact('queue', 'Forced'), 'by hand with Force, or by a revision whose last round left only majors');
+  // The queue starts on a ready, not needed or forced check, and an approved plan where approval is required.
+  assert.equal(stage('queue').when, 'when the plan check is ready, not needed or forced, and the plan is approved where approval is required');
+  assert.equal(fact('queue', 'Forced'), 'by hand with Force, or by a revision whose last round left only majors; Force never skips a required approval');
+  // The approval in both modes.
+  assert.match(stage('approval').when, /^advisory by default: Start and the queue do not wait for it; required where the workspace sets it/);
+  assert.equal(fact('approval', 'Advisory'), 'the default, and always in the factory\'s own workspace');
+  assert.equal(fact('approval', 'Required'), 'Start, Restart and the queue wait for it; Start anyway skips only the plan check');
   // Every setting names the code that reads it, as a repository path, never a host's.
   for (const setting of planning.stages.flatMap((entry) => entry.settings ?? [])) {
     assert.ok(setting.readers.length > 0 && setting.readers.every((reader) => /(^|\()factory\/src\/[a-z-]+\.ts\)?$/.test(reader)), setting.name);
@@ -796,7 +853,8 @@ test('planning: sf workflow validate prints it right before flow, its ten stages
   const stages = PLANNING_STAGES.map((id) => at(`      id: ${id}`));
   assert.ok(stages.every((index, position) => index > at('planning:') && (position === 0 || index > stages[position - 1]!)), stages.join(','));
   assert.ok(stages.at(-1)! < at('flow:') && at('flow:') < at('      id: implement'));
-  assert.deepEqual(buildWorkflow('classic', result.stdout).workflow, (await loadWorkflow('demo', await settings())).workflow);
+  // Read back as an effective workflow: the template's, its approval stage stating the default mode.
+  assert.deepEqual(validateEffectiveWorkflow(parseYaml(result.stdout)), printed((await loadWorkflow('demo', await settings())).workflow));
   // A workflow without planning prints as before: keys sorted.
   const bare = workflowYaml(buildWorkflow('mini', mini([A])).workflow).split('\n').filter((line) => /^\S/.test(line));
   assert.deepEqual(bare, ['bindings:', 'facts:', 'flow:', 'id: mini', 'limits:', 'schema_version: 1']);
@@ -943,7 +1001,7 @@ test('the plan check\'s policy: sf workflow validate prints the merged stage bef
   assert.match(own, /(^|\n) {4}- codex:\n {8}effort: low\n/);
   assert.match(own, /\n {6}executor: codex\n/);
   const loaded = (await loadWorkflow('demo', await settings(text))).workflow;
-  assert.deepEqual(validateEffectiveWorkflow(parseYaml(result.stdout)), loaded);
+  assert.deepEqual(validateEffectiveWorkflow(parseYaml(result.stdout)), printed(loaded));
   const plain = await prepare();
   const policed = await prepare({ overlay: policyOverlay(['enabled: false', 'executor: codex', 'claude: {model: opus}']) });
   assert.deepEqual([policed.bytes, policed.digest], [plain.bytes, plain.digest]);
@@ -988,16 +1046,17 @@ test('planning on the Workflow page: the stages copied in order, the user\'s mar
   assert.deepEqual(view.stages.find((stage) => stage.id === 'prototype')!, {
     id: 'prototype', label: 'Prototype', executors: [{ kind: 'agent', handler: 'claude' }], user: false, within: 'planner_session', optional: true,
     when: 'when needed, in a Claude planner session', does: 'Only when a decision needs to be seen: a throwaway page or state model.', facts: [], settings: [], records: [], loop: null, policy: null,
-    overlay_paths: [], revision_policy: null,
+    overlay_paths: [], revision_policy: null, approval_mode: null,
   });
   assert.deepEqual(view.stages.filter((stage) => stage.policy !== null).map((stage) => stage.id), ['task_check']);
   assert.deepEqual(view.stages.filter((stage) => stage.revision_policy !== null).map((stage) => stage.id), ['plan_revision']);
-  // The plan check and revision stages expose the policy fields an overlay may set.
+  assert.deepEqual(view.stages.filter((stage) => stage.approval_mode !== null).map((stage) => [stage.id, stage.approval_mode]), [['approval', { value: 'advisory', from: 'default', setting: null }]]);
+  // The plan check, revision and approval stages expose the policy fields an overlay may set.
   assert.deepEqual(view.stages.filter((stage) => stage.overlay_paths.length > 0).map((stage) => [stage.id, stage.overlay_paths]), [['task_check', [
     'planning.task_check.enabled', 'planning.task_check.executor', 'planning.task_check.claude.model', 'planning.task_check.claude.effort', 'planning.task_check.codex.model', 'planning.task_check.codex.effort',
   ]], ['plan_revision', [
     'planning.plan_revision.enabled', 'planning.plan_revision.executor', 'planning.plan_revision.model', 'planning.plan_revision.effort', 'planning.plan_revision.rounds',
-  ]]]);
+  ]], ['approval', ['planning.approval.mode']]]);
   // Without plan_revision in the registry the cap is null.
   const rounds = (entry: WorkspaceEntry): number | null | undefined => projectWorkflowView('demo', loaded, entry, VIEW_CONFIG).planning!.stages.find((stage) => stage.id === 'plan_revision')!.loop?.rounds;
   assert.equal(rounds(ENTRY), null);
@@ -1040,7 +1099,9 @@ test('the Workflow page\'s steps (SF-416): what an overlay may set by the execut
   assert.deepEqual([step('implement').model, step('simplify').enabled], ['claude-opus-5-5', false]);
   assert.deepEqual(step('implement').action_settings, [{ field: 'model', setting: 'SF_MODEL' }, { field: 'max_turns', setting: 'SF_MAX_TURNS' }, { field: 'turn_limit_continues', setting: 'SF_TURN_LIMIT_CONTINUES' }]);
   // Each cap resolved: review_fix's SF_MAX_ITERATIONS from the Config, the numbers as they are.
-  assert.deepEqual(view.transitions.map((edge) => [edge.id, edge.resolved_cap]), [['review_fix', 3], ['simplify_failed', null], ['tests_fix', 2], ['e2e_fix', 2]]);
+  assert.deepEqual(view.transitions.slice(0, 4).map((edge) => [edge.id, edge.resolved_cap]), [['review_fix', 3], ['simplify_failed', null], ['tests_fix', 2], ['e2e_fix', 2]]);
+  // The 36 stock command edges after them, uncapped (cap: null).
+  assert.deepEqual(view.transitions.slice(4).map((edge) => [edge.cap, edge.resolved_cap]), Array.from({ length: 36 }, () => [null, null]));
   assert.equal(projectWorkflowView('demo', await loadWorkflow('demo', await settings(overlay)), ENTRY, { ...VIEW_CONFIG, maxIterations: 8 }).transitions[0]!.resolved_cap, 8);
   // A workflow loaded without its template layer: every step counts as the template's.
   const flat = projectWorkflowView('demo', { workflow: (await loadWorkflow('demo', await settings())).workflow, template: 'classic.yaml', layers: () => [] }, ENTRY, VIEW_CONFIG);
@@ -1107,7 +1168,7 @@ test('the plan revision\'s patch: an overlay patches the plan_revision stage fie
   for (const line of ['effort: high', 'enabled: true', 'executor: codex', 'model: gpt-5.1-codex', 'rounds: 3']) {
     assert.match(own, new RegExp(`\\n {6}${line}\\n`), line);
   }
-  assert.deepEqual(validateEffectiveWorkflow(parseYaml(result.stdout)), loaded);
+  assert.deepEqual(validateEffectiveWorkflow(parseYaml(result.stdout)), printed(loaded));
   // The job's snapshot leaves planning out: the same bytes and digest.
   const plain = await prepare();
   const revised = await prepare({ overlay: text });
@@ -1207,6 +1268,97 @@ test('the plan revision\'s cap (loadWorkflow\'s caps): an explicit enabled witho
   const plain = await prepare();
   const without = await prepare({ overlay: enabledOnly });
   assert.deepEqual([without.bytes, without.digest], [plain.bytes, plain.digest]);
+});
+
+const approvalOverlay = (lines: string[], template = 'classic'): string => ['schema_version: 1', `extends: ${template}`, 'planning:', '  approval:', ...lines.map((line) => `    ${line}`), ''].join('\n');
+const approvalStage = (workflow: Template) => workflow.planning!.stages.find((stage) => stage.id === 'approval')!;
+// The fields sf workflow validate prints at the approval stage's own level, between its item and the next stage's.
+function approvalLines(stdout: string): string[] {
+  const lines = stdout.split('\n');
+  const stage = lines.indexOf('      id: approval');
+  const first = lines.flatMap((line, index) => (line.startsWith('    - ') && index <= stage ? [index] : [])).at(-1)!;
+  return lines.slice(first, lines.indexOf('      id: queue')).filter((line) => /^( {4}- | {6})mode: /.test(line)).map((line) => line.trim().replace(/^- /, ''));
+}
+
+test('the plan approval\'s mode: omitted it is advisory, stated by no field (the default\'s source) and printed by sf workflow validate; advisory and required are merged onto the approval stage alone; a workflow without the stage is advisory; the job snapshot\'s bytes and digest stay; a Task cannot override it', async () => {
+  const plain = (await loadWorkflow('demo', await settings())).workflow;
+  const empty = (await loadWorkflow('demo', await settings(approvalOverlay([]).replace('  approval:\n', '  approval: {}\n')))).workflow;
+  for (const workflow of [plain, empty]) {
+    assert.equal(Object.hasOwn(approvalStage(workflow), 'mode'), false);
+    assert.equal(approvalMode(workflow), 'advisory');
+  }
+  assert.deepEqual(empty, plain);
+  for (const [overlay, mode] of [[undefined, 'advisory'], [approvalOverlay(['mode: advisory']), 'advisory'], [approvalOverlay(['mode: required']), 'required']] as const) {
+    const loaded = (await loadWorkflow('demo', await settings(overlay))).workflow;
+    assert.equal(approvalMode(loaded), mode);
+    if (overlay !== undefined) {
+      const { mode: stated, ...rest } = approvalStage(loaded);
+      assert.equal(stated, mode);
+      assert.deepEqual(rest, approvalStage(plain));
+      const others = (workflow: Template) => workflow.planning!.stages.filter((stage) => stage.id !== 'approval');
+      assert.deepEqual(others(loaded), others(plain));
+      assert.deepEqual([loaded.flow, loaded.bindings, loaded.limits], [plain.flow, plain.bindings, plain.limits]);
+    }
+    // sf workflow validate prints the effective mode in the stage, the default too, and reads back.
+    const result = sf(['workflow', 'validate', 'demo'], await registered(overlay));
+    assert.deepEqual([result.status, result.stderr, approvalLines(result.stdout)], [0, '', [`mode: ${mode}`]], mode);
+    assert.deepEqual(validateEffectiveWorkflow(parseYaml(result.stdout)), printed(loaded, mode));
+    // The job's snapshot leaves planning out: the same bytes and digest in every mode.
+    const snapshot = await prepare(overlay === undefined ? {} : { overlay });
+    const base = await prepare();
+    assert.deepEqual([snapshot.bytes, snapshot.digest], [base.bytes, base.digest]);
+  }
+  assert.equal(approvalMode(buildWorkflow('mini', mini([A])).workflow), 'advisory');
+  assert.equal(approvalMode(buildWorkflow('mini', planned([stageLine('task_check')])).workflow), 'advisory');
+  assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(approvalOverlay(['mode: required'])), taskWorkflow(taskText('overrides: approval:enabled=false'), TASK))), [`${TASK}: overrides entry 1: Unknown step.`]);
+  assert.throws(() => taskWorkflow(taskText('overrides: approval:mode=advisory'), TASK), /The field must be one of model, effort, executor, enabled\./);
+});
+
+test('the plan approval\'s mode: an invalid mode, an unknown key and a template without the stage refused at their overlay fields, no value quoted; a template cannot declare it; required is refused for the factory\'s own workspace, saved, supplied and by sf workflow validate, advisory taken', async () => {
+  const text = approvalOverlay(['mode: always', 'label: Mine']);
+  const refused = await failure(async () => loadWorkflow('demo', await settings(text)));
+  assert.deepEqual(refused, [
+    `workflows/demo.yaml:${at(text, 'mode')}: planning.approval.mode: Expected "advisory" or "required".`,
+    `workflows/demo.yaml:${at(text, 'label')}: planning.approval.label: Unknown field.`,
+  ]);
+  assert.ok(refused.every((line) => !line.includes('always') && !line.includes('Mine')));
+  for (const value of ['true', '"Required"', 'null']) {
+    const bad = approvalOverlay([`mode: ${value}`]);
+    assert.equal((await failure(async () => loadWorkflow('demo', await settings(bad)))).length, 1, value);
+  }
+  // A template without an approval stage refuses the mode at the overlay's planning.approval.
+  const overlay = approvalOverlay(['mode: required'], 'mini');
+  const message = `workflows/demo.yaml:${at(overlay, 'approval')}: planning.approval: The template has no approval planning stage.`;
+  assert.deepEqual(failureSync(() => buildWorkflow('mini', mini([A]), { workspace: 'demo', text: overlay })), [message]);
+  assert.deepEqual(failureSync(() => buildWorkflow('mini', planned([stageLine('task_check')]), { workspace: 'demo', text: overlay })), [message]);
+  assert.equal(approvalStage(buildWorkflow('mini', planned([stageLine('approval')]), { workspace: 'demo', text: overlay }).workflow).mode, 'required');
+  // A template's own declarations stay strict: mode on its approval stage is an unknown field.
+  const classic = await readFile(join(PACKAGE, 'workflows', 'classic.yaml'), 'utf8');
+  const declaring = classic.replace('    - id: approval\n', '    - id: approval\n      mode: required\n');
+  assert.notEqual(declaring, classic);
+  const index = PLANNING_STAGES.indexOf('approval');
+  assert.deepEqual(failureSync(() => buildWorkflow('classic', declaring)), [`classic.yaml:${at(declaring, 'mode: required')}: planning.stages.${index}.mode: Unknown field.`]);
+  // An effective workflow read back: the mode on the approval stage alone, of the two values.
+  const value = JSON.parse(JSON.stringify((await loadWorkflow('demo', await settings())).workflow)) as Template;
+  (value.planning!.stages[PLANNING_STAGES.indexOf('queue')] as { mode?: string }).mode = 'required';
+  (value.planning!.stages[index] as { mode?: string }).mode = 'always';
+  assert.deepEqual(failureSync(() => validateEffectiveWorkflow(value)), [
+    `workflow: planning.stages.${index}.mode: Expected "advisory" or "required".`,
+    `workflow: planning.stages.${PLANNING_STAGES.indexOf('queue')}.mode: Unknown field.`,
+  ]);
+  // The factory's own workspace keeps approval advisory: required is refused at planning.approval.mode, saved or supplied.
+  const required = approvalOverlay(['mode: required']);
+  const factory = [`workflows/software-factory.yaml:${at(required, 'mode')}: planning.approval.mode: The software-factory workspace keeps plan approval advisory.`];
+  const factoryRoot = await settings(required, 'software-factory');
+  assert.deepEqual(await failure(() => loadWorkflow('software-factory', factoryRoot)), factory);
+  assert.deepEqual(await failure(async () => loadWorkflow('software-factory', await settings(), undefined, { text: required })), factory);
+  assert.deepEqual(failureSync(() => buildWorkflow('classic', classic, { workspace: 'software-factory', text: required })), factory);
+  await writeFile(join(factoryRoot, 'workspaces.json'), '{"workspaces":{"software-factory":{"read_checkout":"/nonexistent"}}}');
+  const cli = sf(['workflow', 'validate', 'software-factory'], factoryRoot);
+  assert.deepEqual([cli.status, cli.stdout, cli.stderr.trim().split('\n')], [1, '', factory]);
+  // Advisory is taken there, and required in any other workspace.
+  assert.equal(approvalMode((await loadWorkflow('software-factory', await settings(approvalOverlay(['mode: advisory']), 'software-factory'))).workflow), 'advisory');
+  assert.equal(approvalMode((await loadWorkflow('other', await settings(required, 'other'))).workflow), 'required');
 });
 
 test('the plan revision\'s policy (src/plan-revision-settings.ts): the overlay\'s rounds win and an explicit disablement keeps them; enablement inherits the entry\'s plan_revision, rounds alone too; force_majors from the entry alone; model and effort each the overlay\'s, else their setting\'s', () => {
@@ -1645,7 +1797,8 @@ test('the snapshot\'s payload: the classic excerpts, e2e and tests slots, comman
   assert.equal(plain.template_id, 'classic');
   assert.deepEqual(plain.command_fingerprints, { tests: sha('npm test') });
   assert.equal(JSON.stringify(plain.workflow).includes('"id":"e2e"'), false);
-  assert.deepEqual(plain.workflow.transitions!.map((transition) => transition.id), ['review_fix', 'simplify_failed', 'tests_fix']);
+  // Without an e2e step its Fix edge goes; the command edges (from mr_prep, never from e2e) all stay.
+  assert.deepEqual(plain.workflow.transitions!.map((transition) => transition.id), ['review_fix', 'simplify_failed', 'tests_fix', ...STOCK_EDGES.map((edge) => edge.id)]);
   // No test command: the tests slot stays, required, its fingerprint null.
   const { name, readCheckout, workCheckout } = WORKSPACE;
   const untested = (await prepare({ workspace: { name, readCheckout, workCheckout } })).payload;

@@ -197,6 +197,9 @@ interface Queued {
   // The user's own words in a 'user' prompt the factory wrapped in text of its own before them (a
   // Resume's message after the job's rule blocks); absent otherwise, and on a continuation or resend.
   said?: string | undefined;
+  // A held Say's delivery evidence (runner.ts's sayMarker: its request's ID, and the continuation's that
+  // sent it), recorded with the prompt as its turn starts; absent otherwise.
+  say?: string | undefined;
   // The image blocks sent after the prompt text; a continuation has none.
   images?: ImageRef[] | undefined;
   // Continuations sent before this prompt in its chain: 0 for a prompt sent, n for the nth continuation.
@@ -264,7 +267,7 @@ export interface SessionHooks {
   message(message: SDKMessage): Promise<void>;
   // A prompt is about to be sent as a turn; continued: as in Queued (0 starts a chain); images: the
   // image blocks that go with it, if any; by and said: who it is from and the user's own words, as in Queued.
-  prompt(prompt: string, continued: number, images: ImageRef[] | undefined, by: PromptSender, said?: string): Promise<void>;
+  prompt(prompt: string, continued: number, images: ImageRef[] | undefined, by: PromptSender, said?: string, say?: string): Promise<void>;
   // A turn ended at maxTurns; without this hook it fails with max_turns as any failed turn.
   turnLimit?(turn: LimitedTurn): Promise<LimitAnswer>;
   // A turn's stream stayed open the grace time after its result (waitedS: that time in seconds); the
@@ -396,12 +399,13 @@ export class ImplementerSession {
   // images: sent after the prompt text in the same user message; without any, the prompt
   // goes to query() as the string. by: who the prompt is from; 'user' only for the user's own words
   // or a note or comments they chose to send, so anything else is never read as theirs. said: with
-  // 'user', the user's own words when the prompt puts text of the factory's before them.
-  send(prompt: string, disallowedTools: string[], images?: ImageRef[], by: PromptSender = 'factory', said?: string): void {
+  // 'user', the user's own words when the prompt puts text of the factory's before them. say: a held
+  // Say's delivery evidence, recorded with the prompt (Queued's).
+  send(prompt: string, disallowedTools: string[], images?: ImageRef[], by: PromptSender = 'factory', said?: string, say?: string): void {
     if (this.#closed) {
       throw new Error('The session is closed.');
     }
-    this.#queue.push({ prompt, disallowedTools, by, ...(by === 'user' && said !== undefined ? { said } : {}), continued: 0, stalls: 0, ...(images !== undefined && images.length > 0 ? { images } : {}) });
+    this.#queue.push({ prompt, disallowedTools, by, ...(by === 'user' && said !== undefined ? { said } : {}), ...(say !== undefined ? { say } : {}), continued: 0, stalls: 0, ...(images !== undefined && images.length > 0 ? { images } : {}) });
     if (!this.#running) {
       this.#running = true;
       this.#drained = this.#drain();
@@ -602,7 +606,7 @@ export class ImplementerSession {
   async #turn(next: Queued): Promise<TurnResult> {
     const { prompt, disallowedTools, images } = next;
     this.#calls = [];
-    await this.#hooks.prompt(prompt, next.continued, images, next.by, next.said);
+    await this.#hooks.prompt(prompt, next.continued, images, next.by, next.said, next.say);
     // Claude's query(), loaded once by the first turn (later ones reuse it); a failed load fails the turn.
     const { query } = await import('@anthropic-ai/claude-agent-sdk');
     // Closed while the hook ran (it reads the worktree) or the SDK loaded: no turn starts.

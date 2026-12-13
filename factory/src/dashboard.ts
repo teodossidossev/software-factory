@@ -179,8 +179,8 @@ export type DashboardChecks = Pick<TaskChecks, 'start' | 'view' | 'summary' | 's
 
 // The run queue: its view for the tickets payload and the board's changes.
 // rule: the rule at a usage limit's reset. force: the card's Start anyway;
-// withTicket: Save writes under the queue's lock of the ticket.
-export type DashboardQueue = Pick<RunQueue, 'view' | 'add' | 'remove' | 'move' | 'limit' | 'hold' | 'release' | 'rule' | 'force' | 'withTicket'>;
+// withTicket: Save writes under the queue's lock of the ticket; schedule: a pass after Approve plan.
+export type DashboardQueue = Pick<RunQueue, 'view' | 'add' | 'remove' | 'move' | 'limit' | 'hold' | 'release' | 'rule' | 'force' | 'withTicket' | 'schedule'>;
 
 // The issue read of New ticket (src/issue-import.ts importIssue): one Jira issue by the
 // workspace and its key, as the ticket's title, request and images.

@@ -7,6 +7,7 @@
 // or other approval in between. A plan-only approval changes nothing in the Task file; a combined
 // one (a proposal id: the Task check's numeric points proposal, src/task-check-output.ts) first
 // writes the proposed `points:` line through the Task file writer, then approves that revision.
+// checkPlanApproval reads it back for a new claim where the workspace's workflow requires approval.
 import { dirname } from 'node:path';
 import { FactoryError } from './errors.js';
 import type { JobStore } from './jobs.js';
@@ -15,6 +16,8 @@ import { CheckStore, currentCheckSha256 } from './task-check.js';
 import { proposalFor, proposalSource } from './task-check-output.js';
 import { isDraft, readTask, serialized, TASK_DIR, taskSha256, withPointsLine, writeTaskSerialized } from './task-file.js';
 import type { TicketHistory } from './ticket-history.js';
+import { loadWorkflow, WorkflowError } from './workflow.js';
+import { approvalMode, type ApprovalMode } from './workflow-schema.js';
 
 // A full sha256 as the page and sf plan approve send it: 64 lowercase hexadecimal digits.
 export const SHA256 = /^[0-9a-f]{64}$/;
@@ -77,6 +80,39 @@ export function approvePlan(workspace: Workspace, ticket: string, history: Ticke
       throw new FactoryError('plan_approval_receipt_failed', RECEIPT_FAILED_MESSAGE);
     }
   });
+}
+
+// The refusal of a new claim without the approval its workspace requires.
+export const PLAN_APPROVAL_REQUIRED = 'plan_approval_required';
+
+// The approval a new claim needs (Start, Restart, the queue's start, a canary), on both engines: the
+// workspace's effective approval mode, read from its workflow without the Task's overrides (a
+// workflow the loader refuses is invalid_content with its diagnostic). Advisory needs nothing. Required
+// needs a recorded approval in the ticket's History of the exact Task text: content when given (the
+// text the claim read), else the saved Task file (readTask, with its refusals). Without one, or with an
+// older revision approved, plan_approval_required naming the command that approves this revision; a
+// History that cannot be read is plan_approval_required too, saying so. Returns the mode.
+export async function checkPlanApproval(workspace: Workspace, ticket: string, configRoot: string, history: Pick<TicketHistory, 'approvedAt'>, content?: string): Promise<ApprovalMode> {
+  const loaded = await loadWorkflow(workspace.name, configRoot).catch((error: unknown) => {
+    throw error instanceof WorkflowError ? new FactoryError('invalid_content', error.message) : error;
+  });
+  const mode = approvalMode(loaded.workflow);
+  if (mode !== 'required') {
+    return mode;
+  }
+  const sha256 = taskSha256(content ?? (await readTask(workspace, ticket)));
+  const command = `sf plan approve ${workspace.name} ${ticket} --sha256 ${sha256}`;
+  let approvedAt: string | undefined;
+  try {
+    approvedAt = await history.approvedAt(workspace.name, ticket, sha256);
+  } catch (error) {
+    const code = error instanceof FactoryError ? error.code : (error as NodeJS.ErrnoException).code ?? 'unknown error';
+    throw new FactoryError(PLAN_APPROVAL_REQUIRED, `${workspace.name}/${ticket}'s History could not be read (${code}), so the approval the workspace requires is unknown. Once it reads, approve the saved revision if needed: ${command}`);
+  }
+  if (approvedAt === undefined) {
+    throw new FactoryError(PLAN_APPROVAL_REQUIRED, `${workspace.name} requires plan approval: the saved revision of ${TASK_DIR}/${ticket}.md is not approved. Review it, then run: ${command}`);
+  }
+  return mode;
 }
 
 // The combined approval's write, inside serialized: the proposal that counts for text now must be

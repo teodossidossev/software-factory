@@ -1598,6 +1598,51 @@ test('board client: the job page numbers the iteration from 1', async () => {
   }
 });
 
+test('board client: Waiting rows show check, approval and unavailable-plan holds with their help; only approval holds say when the check is forced', async () => {
+  const tickets = [
+    ticket('app/T-3', { queue_position: 1, queue_reason: 'plan not ready: 2 blocker, 1 major' }),
+    ticket('app/T-2', { queue_position: 2, queue_reason: 'plan being checked' }),
+    ticket('app/T-6', { queue_position: 3 }),
+    ticket('app/T-7', { queue_position: 4, queue_force: true }),
+    ticket('app/T-4', { queue_reason: 'plan being checked' }),
+  ];
+  const page = await openBoard([], tickets, { queue: QUEUE });
+  const lines = (key: string): Array<[string, string | undefined]> => card(page, key).all()
+    .filter((element) => element.classList.contains('qreason'))
+    .map((element) => [element.textContent, titleOf(element)]);
+  const checkHelp = 'The queue starts a ticket once the Task check of its current Task file is ready';
+  groupHead(page, 'waiting:unqueued').click();
+  assert.deepEqual(tickets.map((row) => lines(`app/${row.ticket}`)), [
+    [['plan not ready: 2 blocker, 1 major', checkHelp]], [['plan being checked', checkHelp]], [], [], [],
+  ]);
+  card(page, 'app/T-3').click();
+  assert.equal(button(card(page, 'app/T-3'), 'Start anyway'), undefined);
+
+  const held = [
+    ticket('app/A-1', { queue_position: 1, queue_reason: 'plan approval required' }),
+    ticket('app/A-2', { queue_position: 2, queue_reason: 'plan approval required', queue_force: true }),
+    ticket('app/A-3', { queue_position: 3, queue_reason: 'plan unavailable' }),
+    ticket('app/A-4', { queue_position: 4, queue_reason: 'plan unavailable', queue_force: true }),
+    ticket('app/A-5', { queue_position: 5, queue_reason: 'plan not ready: 1 blocker, 0 major', queue_force: true }),
+    ticket('app/A-6', { queue_position: 6, queue_reason: 'plan approved' }),
+  ];
+  page.streams.at(-1)!.emit('tickets', ticketsEvent(held, { queue: QUEUE }));
+  await page.flush();
+  const help = 'Approve the saved Task revision to start.';
+  const unreadable = 'The queue could not read the saved Task file or its workflow; open the ticket to see why';
+  const keys = held.map((row) => `app/${row.ticket}`);
+  assert.deepEqual(keys.map(lines), [
+    [['plan approval required', help]], [['plan approval required', help], ['plan check forced', undefined]],
+    [['plan unavailable', unreadable]], [['plan unavailable', unreadable]], [], [['plan approved', checkHelp]],
+  ]);
+  for (const key of keys) {
+    card(page, key).click();
+    assert.ok(button(card(page, key), 'Start now…'));
+    assert.equal(button(card(page, key), 'Start anyway'), undefined);
+  }
+  assert.deepEqual(posts(page), []);
+});
+
 test('board client: no element of the page has an inline style and no prototype-only part exists; values go in as text', async () => {
   const html = await readFile(new URL('dashboard.html', STATIC_DIR), 'utf8');
   assert.doesNotMatch(html, /\sstyle=/);

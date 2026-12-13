@@ -24,9 +24,10 @@ import type { Retired, StateListener } from './dto.js';
 import type { JobScope, JobStorePort, LivePort, LockPort, NoticePort, RunnerPort, SettingsPort, StopPort } from './ports.js';
 import type { ExecutionOptions, Live, RunningReview } from './shared.js';
 import type { Superseded } from '../workflow-checkpoint-schema.js';
-import { type EngineSelector, jobEngine } from './workflow-dispatch.js';
+import { continuationScope, type EngineSelector, jobEngine } from './workflow-dispatch.js';
 import { pinClassic } from './workflow-dispatch-recovery.js';
 import { refusePendingDecision } from './workflow-decisions.js';
+import { applyContinuation, settleContinuation, unreconciled } from './workflow-dispatch-adapters.js';
 import { WorkflowSteps } from './workflow-dispatch-steps.js';
 
 // The hand-over part's check of the sandbox's leftover config lock after a session (clearAfter).
@@ -65,6 +66,8 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
   #stopping = false;
   // The pins to classic waiting for a job's first change (pinOnFirstChange), by "<workspace>/<ticket>".
   readonly #pendingPins = new Map<string, { kind: Superseded; createdAt: string }>();
+  // The stock continuations waiting for their classic handler's first change (continueOnFirstChange).
+  readonly #pendingContinuations = new Map<string, { key: string; createdAt: string; applied: boolean }>();
   // The hand-over part's clearAfter, set by src/execution.ts once it has built the part (the
   // Core↔handover pair); afterSession throws before.
   #clearAfter: ClearAfter | undefined;
@@ -110,10 +113,36 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
     }
   }
 
+  // Runs work (the classic handler of a stock command edge) as the staged continuation's adapter: its
+  // decision applied just before work's first change to the job's files (applyContinuation); once
+  // work ends, carried out when it was applied, dropped when work refused before any change
+  // (settleContinuation). The continuation's gate guards stay until then.
+  async continueOnFirstChange<T>(job: Job, key: string, work: () => Promise<T>): Promise<T> {
+    const id = `${job.workspace}/${job.ticket}`;
+    const pending = { key, createdAt: job.created_at, applied: false };
+    this.#pendingContinuations.set(id, pending);
+    const ports = { store: this, locks: this, settings: this };
+    try {
+      // The handler's effects are recorded against the continuation (continuationScope).
+      const result = await continuationScope.run(key, work);
+      await settleContinuation(ports, job, key, true);
+      return result;
+    } catch (error) {
+      // The handler's own failure is the reply; a settlement that fails too is logged beside it.
+      await settleContinuation(ports, job, key, false).catch((failure: unknown) => console.error(failure));
+      throw error;
+    } finally {
+      if (this.#pendingContinuations.get(id) === pending) {
+        this.#pendingContinuations.delete(id);
+      }
+    }
+  }
+
   // The job's pending pin, recorded once before its first change (JobStore's beforeChange); only
-  // for the run it was set for.
+  // for the run it was set for. A pending continuation is applied the same way.
   async #applyPendingPin(workspace: string, ticket: string): Promise<void> {
     const key = `${workspace}/${ticket}`;
+    await this.applyInFlight({ workspace, ticket });
     const pending = this.#pendingPins.get(key);
     if (pending === undefined) {
       return;
@@ -159,21 +188,49 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
   // the dashboard's or MCP's, a queued request where sf serve queues it and where the runner applies
   // it): in the same turn of the lock, before work's action checks, enqueue or effects, it is refused
   // while a workflow decision of the job's current run is pending (#refusePending). The answer, Abort
-  // and Reset take locked instead.
-  lockedJob<T>(scope: JobScope, work: () => Promise<T>): Promise<T> {
-    return this.locked(async () => {
-      await this.#refusePending(scope);
-      return work();
-    });
+  // and Reset take locked instead. queued and work's reconciling: LockPort.lockedJob's.
+  lockedJob<T>(scope: JobScope, work: (reconciling: boolean) => Promise<T>, queued = false): Promise<T> {
+    return this.locked(async () => work(await this.#refusePending(scope, queued)));
+  }
+
+  // The stock continuation whose classic handler runs here for the job (continueOnFirstChange's).
+  inFlight(scope: JobScope): string | undefined {
+    return this.#pendingContinuations.get(`${scope.workspace}/${scope.ticket}`)?.key;
+  }
+
+  // That continuation applied now, once, for the run it was staged for: before its handler's first
+  // change, to the job's files (JobStore's beforeChange) or the workflow's gate (a Retry's preparation
+  // reaches the gate before it writes any of the job's files).
+  async applyInFlight(scope: JobScope): Promise<void> {
+    const continuation = this.#pendingContinuations.get(`${scope.workspace}/${scope.ticket}`);
+    if (continuation !== undefined && !continuation.applied) {
+      continuation.applied = true;
+      const job = await this.jobs.read(scope.workspace, scope.ticket);
+      if (job !== undefined && job.created_at === continuation.createdAt) {
+        await applyContinuation({ store: this, locks: this, settings: this }, job, continuation.key);
+      }
+    }
   }
 
   // A pending workflow decision refuses the job's mutation (workflow-decisions.ts's
-  // refusePendingDecision); a missing job is work's to refuse.
-  async #refusePending(scope: JobScope): Promise<void> {
+  // refusePendingDecision); a missing job is work's to refuse. A stock command's continuation not
+  // reconciled yet never blocks its own pickup: in sf serve the job's runner is started, which
+  // reconciles it first; a request queued for that runner goes (true: the runner checks it once it
+  // reconciled), any other mutation is refused meanwhile. Its own handler goes on past it.
+  async #refusePending(scope: JobScope, queued: boolean): Promise<boolean> {
     const job = await this.jobs.read(scope.workspace, scope.ticket);
-    if (job !== undefined) {
-      await refusePendingDecision({ store: this, locks: this, settings: this }, job);
+    if (job === undefined) {
+      return false;
     }
+    const ports = { store: this, locks: this, settings: this };
+    const continuing = this.#pendingContinuations.get(`${scope.workspace}/${scope.ticket}`)?.createdAt === job.created_at;
+    // Recovery data that fails its checks proves no continuation: refusePendingDecision reports it.
+    const open = !continuing && this.runners !== undefined && (await unreconciled(ports, job).catch(() => [] as string[])).length > 0;
+    if (open) {
+      await this.runners!.ensure(scope.workspace, scope.ticket);
+    }
+    await refusePendingDecision(ports, job, continuing || (open && queued));
+    return open && queued;
   }
 
   // The checkout's Git operations of one workspace (fetch, worktree add and remove, branch

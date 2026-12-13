@@ -14,10 +14,11 @@ import { after, test } from 'node:test';
 import { FactoryError } from '../src/errors.js';
 import { type HeldLock, tryLock } from '../src/pid-lock.js';
 import { Redactor } from '../src/redact.js';
-import type { ResultFinding, Scrub } from '../src/review-results.js';
+import { recordDeliveryResult } from '../src/review-result-store.js';
+import { deliveryResult, type ResultFinding, type Scrub } from '../src/review-results.js';
 import { lockPath } from '../src/runner.js';
 import { buildWorkflow, type EffectiveWorkflow, validateEffectiveWorkflow, WorkflowError } from '../src/workflow.js';
-import { checkpointRedactor, WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
+import { checkpointRedactor, readBoundResult, WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
 import { CHECKPOINT_FILE, effectKey, type EffectIntent } from '../src/workflow-checkpoint-schema.js';
 import { evaluateSequential, type WorkflowContext, type WorkflowPosition } from '../src/workflow-evaluator.js';
 import { readWorkflowSnapshot, SNAPSHOT_FILE, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
@@ -443,6 +444,170 @@ test('a recorded absence is final: no receipt and no other proof after it, activ
       await refuses(store.load(), 'checkpoint_malformed', MESSAGES.malformed);
     }).catch((error: unknown) => assert.fail(`${disposition}: ${String(error)}`));
   }
+});
+
+// A workflow with a parallel group of two steps between a and b.
+function grouped(): EffectiveWorkflow {
+  const template = {
+    schema_version: 1, id: 'grouped', bindings: BINDINGS, limits: { iterations: null, cost_usd: null, codex_tokens: null },
+    flow: {
+      id: 'root', kind: 'sequential', children: [
+        { id: 'a', executor: 'claude', action: 'think' },
+        { id: 'grp', kind: 'parallel', join: 'all_pass', children: [{ id: 'c1', executor: 'claude', action: 'think' }, { id: 'c2', executor: 'claude', action: 'think' }] },
+        { id: 'b', executor: 'command', action: 'run', command: 'tests', lock: null, ports: [] },
+      ],
+    },
+  };
+  return buildWorkflow('grouped', JSON.stringify(template)).workflow;
+}
+
+const editCheckpoint = async (dir: string, edit: (value: Record<string, any>) => void): Promise<void> => {
+  const value = JSON.parse(await readFile(join(dir, CHECKPOINT_FILE), 'utf8')) as Record<string, any>;
+  edit(value);
+  await writeFile(join(dir, CHECKPOINT_FILE), JSON.stringify(value));
+};
+
+test('v1 compatibility: a checkpoint without the bound fields, joins or superseded loads; supersede is kept once and mirrors nothing else', async () => {
+  const dir = await jobDir();
+  const store = new WorkflowCheckpointStore(dir, JOB, plain);
+  await asRunner(dir, async () => {
+    await store.initialize(at('a'), context());
+    const plainFile = JSON.parse(await readFile(join(dir, CHECKPOINT_FILE), 'utf8')) as Record<string, unknown>;
+    assert.equal('joins' in plainFile || 'superseded' in plainFile, false);
+    assert.equal((await store.supersede('quick_fix')).superseded, 'quick_fix');
+    assert.equal((await store.supersede('move')).superseded, 'quick_fix');
+    assert.equal((await store.load())!.superseded, 'quick_fix');
+  });
+  await editCheckpoint(dir, (value) => {
+    value.superseded = 'other';
+  });
+  await refuses(store.load(), 'checkpoint_malformed', MESSAGES.malformed);
+});
+
+test('a bound result: only on an active attempt, at its canonical path, once; read back only with its bytes\' SHA-256, through no link', async () => {
+  const dir = await jobDir();
+  const store = new WorkflowCheckpointStore(dir, JOB, plain);
+  await asRunner(dir, async () => {
+    await store.initialize(at('a'), context());
+    const begun = await store.beginAttempt(at('a'), STARTED, ['claude']);
+    const attempt = begun.position.attempt!;
+    const adapter = '20261212T100001000Z-0000000a';
+    const result = deliveryResult('commit', 1, { status: 'pass', reason: null }, { startedAt: STARTED, endedAt: STARTED }, adapter);
+    const written = await recordDeliveryResult(dir, result);
+    assert.ok(written !== undefined);
+    const bytes = await readFile(join(dir, written.path));
+    const ref = { ...written, step: 'commit' as const, iteration: 1, sha256: createHash('sha256').update(bytes).digest('hex') };
+    await refuses(store.bindResult(attempt, { adapterAttempt: adapter, resultRef: { ...ref, path: 'job.result-x.json' } }), 'checkpoint_malformed', MESSAGES.malformed);
+    await refuses(store.bindResult('20261212T100009000Z-00000009', { adapterAttempt: adapter }), 'checkpoint_conflict', 'The checkpoint has changed.');
+    const bound = await store.bindResult(attempt, { adapterAttempt: adapter, resultRef: ref, sourceRef: { iteration: 1, attempt: adapter } });
+    assert.deepEqual(bound.attempts[attempt]!.resultRef, ref);
+    assert.deepEqual(await store.bindResult(attempt, { adapterAttempt: adapter, resultRef: ref, sourceRef: { iteration: 1, attempt: adapter } }), bound);
+    await refuses(store.bindResult(attempt, { adapterAttempt: adapter }), 'checkpoint_conflict', 'The checkpoint has changed.');
+    assert.deepEqual(await readBoundResult(dir, ref), result);
+    assert.equal(await readBoundResult(dir, { ...ref, sha256: ref.sha256.toUpperCase() }), undefined);
+    assert.equal(await readBoundResult(dir, { ...ref, iteration: 2 }), undefined);
+    assert.equal(await readBoundResult(dir, { ...ref, step: 'push' }), undefined);
+    await writeFile(join(dir, written.path), Buffer.concat([bytes, Buffer.from(' ')]));
+    assert.equal(await readBoundResult(dir, ref), undefined);
+    await rm(join(dir, written.path));
+    await writeFile(join(dir, 'elsewhere.json'), bytes);
+    await symlink('elsewhere.json', join(dir, written.path));
+    assert.equal(await readBoundResult(dir, ref), undefined);
+    // A hand-edited reference off its canonical path, or naming another attempt, is malformed.
+    await editCheckpoint(dir, (value) => {
+      value.attempts[attempt].resultRef.path = 'iterations/001/review.result-x.json';
+    });
+    await refuses(store.load(), 'checkpoint_malformed', MESSAGES.malformed);
+    await editCheckpoint(dir, (value) => {
+      value.attempts[attempt].resultRef = { ...ref, attempt: '20261212T100002000Z-0000000b' };
+    });
+    await refuses(store.load(), 'checkpoint_malformed', MESSAGES.malformed);
+  });
+});
+
+test('an Accept binds to the cursor\'s completed attempt and its own adapter result; any other target conflicts; a file with a foreign target is malformed', async () => {
+  const dir = await jobDir();
+  const store = new WorkflowCheckpointStore(dir, JOB, plain);
+  await asRunner(dir, async () => {
+    await store.initialize(at('a'), context());
+    const begun = await store.beginAttempt(at('a'), STARTED, ['claude']);
+    const attempt = begun.position.attempt!;
+    const adapter = '20261212T100001000Z-0000000a';
+    await store.bindResult(attempt, { adapterAttempt: adapter });
+    const accept = { at: '2026-12-12T11:00:00.000Z', code: 'tests_failed', targetAttempt: adapter };
+    await refuses(store.recordAccept(accept), 'checkpoint_conflict', 'The checkpoint has changed.');
+    await store.completeAttempt({ stepId: 'a', attempt, status: 'fail', findings: [] }, { claude: 0.1 });
+    await refuses(store.recordAccept({ ...accept, targetAttempt: attempt }), 'checkpoint_conflict', 'The checkpoint has changed.');
+    assert.deepEqual((await store.recordAccept(accept)).attempts[attempt]!.accept, accept);
+    assert.deepEqual((await store.recordAccept(accept)).attempts[attempt]!.accept, accept);
+    await refuses(store.recordAccept({ ...accept, code: 'e2e_failed' }), 'checkpoint_conflict', 'The checkpoint has changed.');
+    await editCheckpoint(dir, (value) => {
+      value.attempts[attempt].accept.targetAttempt = '20261212T100002000Z-0000000b';
+    });
+    await refuses(store.load(), 'checkpoint_malformed', MESSAGES.malformed);
+    await editCheckpoint(dir, (value) => {
+      value.attempts[attempt].accept = { ...accept, targetAttempt: adapter, at: '2026-12-12T11:00:00+02:00' };
+    });
+    await refuses(store.load(), 'checkpoint_malformed', MESSAGES.malformed);
+  });
+});
+
+test('joins: children begun in plan order as active attempts within the active group attempt; a partial join reads back; a replaced child keeps no failure; malformed joins are refused', async () => {
+  const workflow = grouped();
+  const dir = await jobDir({ ...payloadOf(workflow), required_check_ids: ['b'] });
+  const store = new WorkflowCheckpointStore(dir, JOB, plain);
+  await asRunner(dir, async () => {
+    await store.initialize(at('grp'), context());
+    const group = (await store.beginAttempt(at('grp'), STARTED, [])).position.attempt!;
+    const plan = { groupId: 'grp', groupAttempt: group, childIds: ['c1', 'c2'] };
+    await refuses(store.beginJoin({ ...plan, childIds: ['c2', 'c1'] }, STARTED, () => ['claude']), 'checkpoint_mismatch', MESSAGES.mismatch);
+    await refuses(store.beginJoin({ ...plan, groupAttempt: '20261212T100009000Z-00000009' }, STARTED, () => ['claude']), 'checkpoint_conflict', 'The checkpoint has changed.');
+    const joined = await store.beginJoin(plan, STARTED, () => ['claude']);
+    assert.deepEqual(await store.beginJoin(plan, STARTED, () => ['claude']), joined);
+    const children = joined.joins![group]!.childAttempts;
+    assert.deepEqual(Object.keys(children), ['c1', 'c2']);
+    assert.equal(joined.attempts[children.c1!]!.disposition, 'active');
+    const first = { stepId: 'c1', attempt: children.c1!, status: 'pass' as const, findings: [] };
+    await refuses(store.completeChild(group, { ...first, attempt: children.c2! }, [], {}), 'checkpoint_conflict', 'The checkpoint has changed.');
+    const partial = await store.completeChild(group, first, [], { claude: 0.5 });
+    assert.deepEqual(partial.joins![group]!.completions, [{ groupAttempt: group, result: first, descendantResults: [] }]);
+    assert.equal(partial.usage.claude_usd.total, 0.5);
+    assert.deepEqual(await store.load(), partial);
+    // The interrupted child is replaced: interrupted, its usage settled once, a new active attempt; no result.
+    const replaced = await store.replaceChild(group, 'c2', '2026-12-12T10:05:00.000Z', { claude: 0.25 }, ['claude']);
+    const next = replaced.joins![group]!.childAttempts.c2!;
+    assert.notEqual(next, children.c2);
+    assert.equal(replaced.attempts[children.c2!]!.disposition, 'interrupted');
+    assert.equal(replaced.usage.claude_usd.total, 0.75);
+    assert.equal(replaced.results.c2, undefined);
+    await refuses(store.replaceChild(group, 'c1', STARTED, {}, ['claude']), 'checkpoint_conflict', 'The checkpoint has changed.');
+    const good = await readFile(join(dir, CHECKPOINT_FILE));
+    const cases: Array<[string, (value: Record<string, any>) => void, keyof typeof MESSAGES]> = [
+      ['a child attempt that is not recorded', (value) => { value.joins[group].childAttempts.c1 = '20261212T100009000Z-00000009'; }, 'malformed'],
+      ['a completion repeated', (value) => { value.joins[group].completions.push(value.joins[group].completions[0]); }, 'malformed'],
+      ['a completion of another group attempt', (value) => { value.joins[group].completions[0].groupAttempt = next; }, 'malformed'],
+      ['a completion of an unplanned child', (value) => { value.joins[group].plan.childIds = ['c2']; delete value.joins[group].childAttempts.c1; }, 'malformed'],
+      ['a join keyed by another attempt', (value) => { value.joins[next] = value.joins[group]; delete value.joins[group]; }, 'malformed'],
+      ['an active attempt outside every active join', (value) => { value.attempts[children.c2!].disposition = 'active'; }, 'malformed'],
+      ['a plan out of declaration order', (value) => { value.joins[group].plan.childIds = ['c2', 'c1']; }, 'mismatch'],
+      ['a completion of a child attempt no longer current', (value) => { value.joins[group].completions.push({ groupAttempt: group, result: { stepId: 'c2', attempt: children.c2, status: 'pass', findings: [] }, descendantResults: [] }); }, 'malformed'],
+      ['a descendant result outside its child\'s subtree', (value) => { value.joins[group].completions[0].descendantResults = [{ stepId: 'c2', attempt: next, status: 'pass', findings: [] }]; }, 'mismatch'],
+      ['a child id the group does not have', (value) => { value.joins[group].plan.childIds = ['c1', 'a']; value.joins[group].childAttempts = { c1: children.c1, a: next }; value.attempts[next].stepId = 'a'; }, 'mismatch'],
+    ];
+    for (const [name, edit, problem] of cases) {
+      await writeFile(join(dir, CHECKPOINT_FILE), good);
+      await editCheckpoint(dir, edit);
+      await refuses(store.load(), `checkpoint_${problem}`, MESSAGES[problem]).catch((error: unknown) => assert.fail(`${name}: ${String(error)}`));
+    }
+    await writeFile(join(dir, CHECKPOINT_FILE), good);
+    // A completion carrying a result outside its child's subtree is refused before anything is written.
+    await refuses(store.completeChild(group, { stepId: 'c2', attempt: next, status: 'pass', findings: [] }, [{ stepId: 'c1', attempt: children.c1!, status: 'pass', findings: [] }], {}), 'checkpoint_mismatch', MESSAGES.mismatch);
+    assert.deepEqual(await readFile(join(dir, CHECKPOINT_FILE)), good);
+    // The group completes with the joined result once both children did.
+    await store.completeChild(group, { stepId: 'c2', attempt: next, status: 'pass', findings: [] }, [], {});
+    const done = await store.completeAttempt({ stepId: 'grp', attempt: group, status: 'pass', findings: [] }, {});
+    assert.equal(done.attempts[group]!.disposition, 'completed');
+  });
 });
 
 test('a conflicting or unavailable stop takes no late receipt, only an explicit present proof; a file with a receipt beside it is malformed', async () => {

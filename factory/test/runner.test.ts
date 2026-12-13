@@ -8,24 +8,33 @@
 // alone: two allocations in one resume commit one, another runner or a process without the lock
 // changes no byte, and the classic routing neither makes nor reads one.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, readdir, readFile, rename, stat, symlink, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { chmod, mkdir, readdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { basename, join } from 'node:path';
 import { test } from 'node:test';
+import { DECISIONS_FILE } from '../src/decision-records.js';
+import { commandClassic, writeResult } from '../src/review-result-store.js';
+import { commandResult } from '../src/review-results.js';
 import { FactoryError } from '../src/errors.js';
 import { ACTIVE_RECEIPT, type ImplementerResult, parseImplementerResult } from '../src/implementer-results.js';
-import { JobStore } from '../src/jobs.js';
-import { liveOwner, tryLock, withLock } from '../src/pid-lock.js';
+import { JobStore, now } from '../src/jobs.js';
+import { liveOwner, startTime, tryLock, withLock } from '../src/pid-lock.js';
 import { Redactor } from '../src/redact.js';
+import { saveRegistry } from '../src/registry.js';
 import { enqueue, hasRequests, lockPath, runJob, type RunnerRequest, Runners, takeRequest } from '../src/runner.js';
 import { buildWorkflow } from '../src/workflow.js';
-import { WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
+import { readBoundResult, WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
+import { jobActions, stopFields } from '../src/stops.js';
+import { markerPath, writeMarker } from '../src/update.js';
+import { authorizedAccept } from '../src/execution/workflow-dispatch-recovery.js';
 import { CHECKPOINT_FILE, type WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
-import { SNAPSHOT_FILE, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
+import { readVerifiedSnapshot, SNAPSHOT_FILE, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import {
-  call, codexLog, codexScript, fakeCodex, fakeLog, newEnv, newRepo, putTask, runCli, script, serve, stop, temp, turnsStarted, waitFor, jobPrompt,
+  call, codexLog, codexScript, type Env, fakeCodex, fakeLog, git, newEnv, newRepo, putTask, runCli, script, serve, stop, temp, turnsStarted, waitFor, jobPrompt,
 } from './support/harness.js';
+import { startFakeForge } from './support/fake-forge.js';
+import { mrTurn, worktreeOf } from './support/handoff.js';
 
 function alive(pid: number): boolean {
   try {
@@ -422,10 +431,16 @@ test('the queue: requests in order, a second runJob refused while one holds the 
   let resumed = 0;
   let late = false;
   let inner: Promise<unknown> | undefined;
+  // What ran, in order: each recovery after a lock, before the requests that lock takes.
+  const order: string[] = [];
   const work = {
     idle: true,
+    async recover(): Promise<void> {
+      order.push('recover');
+    },
     async apply(request: RunnerRequest): Promise<unknown> {
       applied.push(request);
+      order.push(request.kind);
       if (request.kind === 'say' && request.message === 'refused') {
         const { FactoryError } = await import('../src/errors.js');
         throw new FactoryError('invalid_state', 'not now');
@@ -454,9 +469,32 @@ test('the queue: requests in order, a second runJob refused while one holds the 
   assert.equal(await inner, 'runner_running');
   assert.equal(resumed, 1);
   assert.deepEqual(applied, [{ kind: 'say', message: 'hello' }, { kind: 'say', message: 'refused' }, { kind: 'review' }]);
+  // The lock taken twice: a recovery after each, before the first request each takes.
+  assert.deepEqual(order, ['recover', 'say', 'say', 'recover', 'review']);
   assert.deepEqual(JSON.parse(await readFile(join(dir, 'replies', `${first}.json`), 'utf8')), { ok: true, result: { applied: 1 } });
   assert.deepEqual(JSON.parse(await readFile(join(dir, 'replies', `${refused}.json`), 'utf8')), { ok: false, error: { code: 'invalid_state', message: 'not now' } });
   assert.equal(await hasRequests(dir), false);
+  assert.equal(await exists(join(dir, 'runner.pid')), false);
+});
+
+test('a recovery that throws is logged and the loop goes on: the queued request is answered and the lock released', async (t) => {
+  const dir = join(temp, 'recover-throws');
+  await mkdir(dir, { recursive: true });
+  const logged: unknown[] = [];
+  t.mock.method(console, 'error', (error: unknown) => void logged.push(error));
+  const id = await enqueue(dir, { kind: 'say', message: 'still answered' });
+  const work = {
+    idle: true,
+    recover: async (): Promise<void> => {
+      throw new FactoryError('checkpoint_conflict', 'The checkpoint has changed.');
+    },
+    apply: async (request: RunnerRequest): Promise<unknown> => ({ applied: request.kind }),
+    resume: async (): Promise<void> => undefined,
+    stop: async (): Promise<void> => undefined,
+  };
+  await runJob(dir, work, { pollMs: 10 });
+  assert.deepEqual(JSON.parse(await readFile(join(dir, 'replies', `${id}.json`), 'utf8')), { ok: true, result: { applied: 'say' } });
+  assert.ok(logged.some((error) => error instanceof FactoryError && error.code === 'checkpoint_conflict'));
   assert.equal(await exists(join(dir, 'runner.pid')), false);
 });
 
@@ -507,6 +545,7 @@ test('the checkpoint is the runner\'s: two allocations of one position in one re
   const work = {
     idle: true,
     apply: async (): Promise<unknown> => ({}),
+    recover: async (): Promise<void> => undefined,
     async resume(): Promise<void> {
       await one.initialize(position, { facts: {}, results: {}, usage: { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } }, now: 0, edgeCapSettings: {} });
       settled = await Promise.allSettled([one.beginAttempt(position, '2026-12-12T10:00:00.000Z', ['claude']), two.beginAttempt(position, '2026-12-12T10:00:00.000Z', ['claude'])]);
@@ -577,4 +616,750 @@ test('the classic routing: Start makes no checkpoint; sf run picks up the review
   assert.equal((await jobs.read('app', 'K-1'))!.state, 'ready_for_human_review');
   assert.equal((await codexLog(env)).length, 2);
   assert.deepEqual(await readFile(join(dir, CHECKPOINT_FILE)), malformed);
+});
+
+// The same selector in sf serve and in every sf run it starts: the test hook SF_TEST_ENGINE.
+const WORKFLOW = { SF_TEST_ENGINE: 'workflow' };
+const checkpointIn = async (dir: string): Promise<WorkflowCheckpointV1> => JSON.parse(await readFile(join(dir, CHECKPOINT_FILE), 'utf8')) as WorkflowCheckpointV1;
+const stepsOf = (checkpoint: WorkflowCheckpointV1): string[] => Object.values(checkpoint.attempts).map((attempt) => `${attempt.stepId}/${attempt.disposition}`);
+
+test('the workflow engine over IPC: implement, the review round (the gate its planned reviewer), Clean, MR preparation\'s children in order (the tests, the MR text), the quality floor, the commit with its attempt: ready, never pinned', async () => {
+  const env = await newEnv('runner-workflow-loop', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
+  const repo = await newRepo(env, 'runner-workflow-loop-repo', false);
+  // A test command with output: its log is the evidence the quality floor cites.
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed' } } }, env.config);
+  await putTask(env, repo, 'W-1', 'Workflow');
+  const mr = [
+    'feat(W-1): Workflow', '',
+    '## What', 'x', '## Why', 'The ticket asks for it.', '## How', 'x', '## Why the change', 'x', '## Special things to note', '- None.',
+    '## Change outline', 'x', '## Testing', 'x', '## Screenshots', 'N/A', '## Checklist', '- [x] Branch name', '',
+  ].join('\n');
+  await script(env, [{ write: { 'a.txt': '1\n' } }, { write: { '.software-factory/W-1.mr.md': mr }, text: 'prepared' }]);
+  await codexScript(env, [{ output: { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] } }]);
+  const jobs = new JobStore(env.state);
+  const dir = jobs.dir('app', 'W-1');
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'W-1' });
+    await until('the job to wait for the user', async () => ['ready_for_human_review', 'needs_human'].includes((await jobs.read('app', 'W-1'))?.state ?? ''));
+  } finally {
+    await stop(served);
+  }
+  const ended = (await jobs.read('app', 'W-1'))!;
+  assert.equal(ended.state, 'ready_for_human_review', `${JSON.stringify(ended.error)} ${stepsOf(await checkpointIn(dir)).join(' ')}`);
+  const checkpoint = await checkpointIn(dir);
+  assert.deepEqual(stepsOf(checkpoint), [
+    'implement/completed', 'review_round/completed', 'codex_gate/completed', 'clean/completed', 'mr_prep/completed', 'tests/completed', 'mr_text/completed', 'evidence/completed', 'commit/completed',
+  ]);
+  assert.equal(checkpoint.decisions.applied[0], 'entry:start');
+  assert.deepEqual(checkpoint.position.stepId, 'commit');
+  assert.equal(checkpoint.superseded, undefined);
+  assert.deepEqual(checkpoint.results.evidence?.status, 'pass');
+  // The commit's delivery result carries the checkpoint's commit attempt.
+  const commit = Object.entries(checkpoint.attempts).find(([, attempt]) => attempt.stepId === 'commit')![0];
+  assert.equal(await exists(join(dir, `mr.result-${commit}.json`)), true);
+  const job = (await jobs.read('app', 'W-1'))!;
+  assert.deepEqual([job.workflow_superseded, job.error, job.workflow_decision?.startsWith('result:')], [undefined, undefined, true]);
+  // The Implementer's turn and the gate's run settled their usage.
+  assert.equal(checkpoint.usage.codex_tokens.complete, true);
+  assert.equal((await codexLog(env)).length, 1);
+  // Each step that publishes a unified result is bound to it by the dispatch, and it reads back verified.
+  const bound = Object.values(checkpoint.attempts).filter((attempt) => attempt.resultRef !== undefined);
+  assert.deepEqual(bound.map((attempt) => `${attempt.stepId}:${attempt.resultRef!.step}`).sort(), ['codex_gate:codex_gate', 'commit:commit', 'implement:implementer', 'mr_text:mr_text', 'tests:tests']);
+  for (const attempt of bound) {
+    const read = await readBoundResult(dir, attempt.resultRef!);
+    assert.equal(read?.attempt, attempt.adapterAttempt, attempt.stepId);
+  }
+  // Nothing was pushed before the user's approval: no push result, no merge request.
+  assert.equal((await readdir(dir)).some((name) => name.startsWith('job.result-')), false);
+  assert.equal(job.mr, null);
+});
+
+test('the workflow engine over IPC: a test command failing three times takes tests_fix twice, then stops at its cap with tests_failed and the test step\'s message; an Accept is authorized over the bound failure', async () => {
+  const env = await newEnv('runner-workflow-tests-cap', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
+  const repo = await newRepo(env, 'runner-workflow-tests-cap-repo', false);
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo two tests failed; exit 1' } } }, env.config);
+  await putTask(env, repo, 'T-1', 'Tests cap');
+  await script(env, [{ write: { 'a.txt': '1\n' } }, { write: { 'a.txt': '2\n' }, text: 'fix 1' }, { write: { 'a.txt': '3\n' }, text: 'fix 2' }]);
+  const clean = { output: { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] } };
+  await codexScript(env, [clean, clean, clean]);
+  const jobs = new JobStore(env.state);
+  const dir = jobs.dir('app', 'T-1');
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    await until('the stop at the cap', async () => (await jobs.read('app', 'T-1'))?.state === 'needs_human');
+  } finally {
+    await stop(served);
+  }
+  const job = (await jobs.read('app', 'T-1'))!;
+  assert.equal(job.error?.code, 'tests_failed', JSON.stringify(job.error));
+  assert.match(job.error!.message, /still fail after 2 Tests Fix rounds/);
+  const checkpoint = await checkpointIn(dir);
+  // tests_fix is the classic template's third transition (index 2): used twice.
+  assert.equal(checkpoint.counters.edgeUses[2], 2);
+  assert.equal(checkpoint.results.mr_text?.status, 'skipped');
+  const workflow = (await readVerifiedSnapshot(dir))!.payload.workflow;
+  const ports = { store: { jobs }, locks: { gitLocked: <T>(_workspace: string, work: () => Promise<T>): Promise<T> => work() } };
+  const accept = await authorizedAccept(ports, job, checkpoint, workflow);
+  const tests = Object.values(checkpoint.attempts).findLast((attempt) => attempt.stepId === 'tests')!;
+  assert.deepEqual([accept.code, accept.targetAttempt], ['tests_failed', tests.adapterAttempt]);
+  // Not the stop's check (an e2e stop over the tests' failure), or not the delivered tree (the
+  // worktree changed since the run): refused.
+  const refusal = { code: 'invalid_state', message: /^An Accept counts only over a proved failure/u };
+  await assert.rejects(authorizedAccept(ports, { ...job, error: { code: 'e2e_failed', message: 'm' } }, checkpoint, workflow), refusal);
+  // The tests child bound to a failing e2e result of the same iteration and tree: refused.
+  const proved = (await readBoundResult(dir, tests.resultRef!))!;
+  const failed = { status: 'fail' as const, reason: 'failed', classicReason: null, reusedFrom: null };
+  const e2ePath = await writeResult(commandClassic(dir, 'e2e', job.iteration), new Date().toISOString(), (attempt) => commandResult('e2e', job.iteration, failed, { evidence: [], omissions: [] }, { startedAt: new Date().toISOString(), endedAt: new Date().toISOString() }, undefined, attempt, 'command_proof' in proved ? proved.command_proof : undefined));
+  const e2eId = basename(e2ePath).replace(/^e2e-\d+\.result-|\.json$/g, '');
+  const e2eRef = { attempt: e2eId, path: basename(e2ePath), step: 'e2e' as const, iteration: job.iteration, sha256: createHash('sha256').update(await readFile(e2ePath)).digest('hex') };
+  assert.equal((await readBoundResult(dir, e2eRef))?.status, 'fail');
+  const testsChild = Object.entries(checkpoint.attempts).findLast(([, attempt]) => attempt.stepId === 'tests')![0];
+  const crossBound = { ...checkpoint, attempts: { ...checkpoint.attempts, [testsChild]: { ...checkpoint.attempts[testsChild]!, resultRef: e2eRef, adapterAttempt: e2eId } } };
+  await assert.rejects(authorizedAccept(ports, job, crossBound, workflow), refusal);
+  // The converse: an e2e child of the same preparation bound to the failing tests result, at an
+  // e2e_failed stop: refused.
+  const group = checkpoint.position.attempt!;
+  const prep = checkpoint.joins![group]!;
+  const e2eChild = `${testsChild.slice(0, -8)}0000e2e0`;
+  const testsCompletion = prep.completions.find((done) => done.result.attempt === testsChild)!;
+  const crossE2e = {
+    ...checkpoint,
+    attempts: { ...checkpoint.attempts, [e2eChild]: { ...checkpoint.attempts[testsChild]!, stepId: 'e2e' } },
+    joins: { ...checkpoint.joins, [group]: { ...prep, childAttempts: { ...prep.childAttempts, e2e: e2eChild }, completions: [...prep.completions, { ...testsCompletion, result: { ...testsCompletion.result, stepId: 'e2e', attempt: e2eChild } }] } },
+  };
+  await assert.rejects(authorizedAccept(ports, { ...job, error: { code: 'e2e_failed', message: 'm' } }, crossE2e, workflow), refusal);
+  await writeFile(join(job.worktree!, 'a.txt'), 'changed since the run\n');
+  await assert.rejects(authorizedAccept(ports, job, checkpoint, workflow), refusal);
+});
+
+test('the workflow engine over IPC: a workspace without a test command stops at MR preparation (the required tests check is unavailable, never met): tests_unavailable, its stop row without Accept', async () => {
+  const env = await newEnv('runner-workflow-no-tests', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
+  const repo = await newRepo(env, 'runner-workflow-no-tests-repo', false);
+  await putTask(env, repo, 'N-1', 'No tests');
+  await script(env, [{ write: { 'a.txt': '1\n' } }]);
+  await codexScript(env, [{ output: { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] } }]);
+  const jobs = new JobStore(env.state);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'N-1' });
+    await until('the stop', async () => (await jobs.read('app', 'N-1'))?.state === 'needs_human');
+    // The stop's row and actions (src/stops.ts) for the job the run left: the tests stop's actions,
+    // Accept hidden on the workflow engine with its reason.
+    const stopped = (await jobs.read('app', 'N-1'))!;
+    const shown = jobActions(stopped, { ledger: [], review: undefined, gate: undefined, mrHost: null, engine: 'workflow' }, new Date());
+    assert.equal(stopFields(stopped, new Date()).stop_code, 'tests_unavailable');
+    assert.deepEqual(shown.actions.map((action) => action.action), ['retry', 'say', 'abort']);
+    assert.match(shown.availability.accept, /^on the workflow engine an Accept counts only over a failed run/);
+  } finally {
+    await stop(served);
+  }
+  const job = (await jobs.read('app', 'N-1'))!;
+  assert.equal(job.error?.code, 'tests_unavailable');
+  assert.match(job.error!.message, /^The workspace has no test command/);
+  const checkpoint = await checkpointIn(jobs.dir('app', 'N-1'));
+  assert.deepEqual(stepsOf(checkpoint).slice(3), ['clean/completed', 'mr_prep/completed', 'tests/completed', 'mr_text/completed']);
+  assert.equal(checkpoint.results.tests?.status, 'needs_human');
+  // The MR text never ran: not run, never a pass.
+  assert.equal(checkpoint.results.mr_text?.status, 'skipped');
+});
+
+test('the workflow engine over IPC: a round asking for a Fix goes back to the fix step under review_fix (counters charged once), the Fix turn\'s end starts the next round, a clean one hands over to classic', async () => {
+  const env = await newEnv('runner-workflow-fix', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
+  const repo = await newRepo(env, 'runner-workflow-fix-repo', false);
+  await putTask(env, repo, 'F-1', 'Fix');
+  await script(env, [{ write: { 'a.txt': '1\n' } }, { write: { 'a.txt': '2\n' }, text: 'fixed' }, { delayMs: 30_000 }]);
+  const item = { path: 'a.txt', problem: 'Wrong value.', expected: 'The right one.', severity: 'major' };
+  await codexScript(env, [
+    { output: { verdict: 'fix', summary: 'Not quite.', items: [item], accepted_sensitive: [] } },
+    { output: { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] } },
+  ]);
+  const jobs = new JobStore(env.state);
+  const dir = jobs.dir('app', 'F-1');
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'F-1' });
+    await until('the stop at MR preparation after the second round', async () => (await jobs.read('app', 'F-1'))?.state === 'needs_human');
+  } finally {
+    await stop(served);
+  }
+  const checkpoint = await checkpointIn(dir);
+  assert.deepEqual(stepsOf(checkpoint).slice(0, 6), ['implement/completed', 'review_round/completed', 'codex_gate/completed', 'fix/completed', 'review_round/completed', 'codex_gate/completed']);
+  // review_fix (the first transition, index 0) used once; one backward traversal charged.
+  assert.deepEqual([checkpoint.counters.iterations, checkpoint.counters.edgeUses], [1, { 0: 1 }]);
+  // The first round's finding is the gate's own item, attributed to the gate.
+  assert.deepEqual(Object.values(checkpoint.joins!)[0]!.completions[0]!.result.findings.map((finding) => [finding.severity, finding.path, finding.source]), [['major', 'a.txt', 'codex']]);
+  assert.equal((await jobs.read('app', 'F-1'))!.error?.code, 'tests_unavailable');
+  assert.equal((await codexLog(env)).length, 2);
+});
+
+test('the workflow engine over IPC: a workspace workflow\'s own settings reach the launches: the gate runs the codex_gate step\'s effort, the Fix round starts the fresh session its step asks for (the job\'s fix rounds resume)', async () => {
+  const env = await newEnv('runner-workflow-overrides', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
+  const repo = await newRepo(env, 'runner-workflow-overrides-repo', false);
+  await mkdir(join(env.config, 'workflows'), { recursive: true });
+  await writeFile(join(env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\nsteps:\n  codex_gate:\n    effort: low\n  fix:\n    session: fresh\n');
+  await putTask(env, repo, 'O-1', 'Overrides');
+  await script(env, [{ write: { 'a.txt': '1\n' } }, { write: { 'a.txt': '2\n' }, text: 'fixed' }]);
+  const item = { path: 'a.txt', problem: 'Wrong value.', expected: 'The right one.', severity: 'major' };
+  await codexScript(env, [
+    { output: { verdict: 'fix', summary: 'Not quite.', items: [item], accepted_sensitive: [] } },
+    { output: { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] } },
+  ]);
+  const jobs = new JobStore(env.state);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'O-1' });
+    await until('the stop at MR preparation after the second round', async () => (await jobs.read('app', 'O-1'))?.state === 'needs_human');
+  } finally {
+    await stop(served);
+  }
+  assert.equal((await jobs.read('app', 'O-1'))!.fix_session ?? 'resume', 'resume');
+  // SF_CODEX_EFFORT is unset: without the step's effort the gate passes none.
+  const runs = await codexLog(env);
+  assert.equal(runs.length, 2);
+  for (const run of runs) {
+    assert.ok(run.argv.includes('model_reasoning_effort=low'), run.argv.join(' '));
+  }
+  // The Fix turn runs in a new session, not the first turn's.
+  const turns = await fakeLog(env);
+  assert.equal(turns.length, 2);
+  assert.notEqual(turns[1]!.sessionId, turns[0]!.sessionId);
+});
+
+test('the workflow engine over IPC: a Fix round stopped at the round limit through the gate keeps the round\'s ledger and its decision row with the round\'s result files', async () => {
+  const env = await newEnv('runner-workflow-limit', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket', SF_MAX_ITERATIONS: '1' });
+  const repo = await newRepo(env, 'runner-workflow-limit-repo', false);
+  await putTask(env, repo, 'L-1', 'Limit');
+  await script(env, [{ write: { 'a.txt': '1\n' } }, { write: { 'a.txt': '2\n' }, text: 'fixed' }]);
+  const item = { path: 'a.txt', problem: 'Wrong value.', expected: 'The right one.', severity: 'major' };
+  const fix = { output: { verdict: 'fix', summary: 'Not quite.', items: [item], accepted_sensitive: [] } };
+  await codexScript(env, [fix, fix]);
+  const jobs = new JobStore(env.state);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'L-1' });
+    await until('the stop at the limit', async () => (await jobs.read('app', 'L-1'))?.state === 'needs_human');
+  } finally {
+    await stop(served);
+  }
+  const job = (await jobs.read('app', 'L-1'))!;
+  assert.equal(job.error?.code, 'iteration_limit');
+  assert.ok((await jobs.readLedger('app', 'L-1')).length > 0);
+  const rows = (await readFile(join(jobs.dir('app', 'L-1'), DECISIONS_FILE), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as { to: string; results?: unknown[] });
+  const stopRow = rows.findLast((row) => row.to === 'needs_human');
+  assert.ok(stopRow !== undefined && (stopRow.results ?? []).length > 0, JSON.stringify(stopRow));
+  assert.equal(job.workflow_decision?.startsWith('join:'), true);
+  // The classic round asked for a Fix; the workflow stopped it at review_fix's cap (used once).
+  const checkpoint = await checkpointIn(jobs.dir('app', 'L-1'));
+  const last = checkpoint.decisions.last!.decision;
+  assert.deepEqual([last.kind, last.kind === 'needs_human' ? last.reason.code : undefined, checkpoint.counters.edgeUses[0]], ['needs_human', 'edge_cap', 1]);
+  assert.equal(job.error!.message, 'Workflow edge review_fix reached limit 1.');
+});
+
+test('the workflow engine over IPC: a classic round stop (the gate failed) is the join\'s result: every planned reviewer settles needs_human, the stop keeps its classic code, review_fix untouched', async () => {
+  const env = await newEnv('runner-workflow-round-stop', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
+  const repo = await newRepo(env, 'runner-workflow-round-stop-repo', false);
+  await putTask(env, repo, 'G-1', 'Gate stop');
+  await script(env, [{ write: { 'a.txt': '1\n' } }]);
+  await codexScript(env, [{ exitCode: 1 }, { exitCode: 1 }, { exitCode: 1 }]);
+  const jobs = new JobStore(env.state);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'G-1' });
+    await until('the stop', async () => (await jobs.read('app', 'G-1'))?.state === 'needs_human');
+  } finally {
+    await stop(served);
+  }
+  const job = (await jobs.read('app', 'G-1'))!;
+  assert.equal(job.error?.code, 'gate_failed', JSON.stringify(job.error));
+  const checkpoint = await checkpointIn(jobs.dir('app', 'G-1'));
+  const last = checkpoint.decisions.last!.decision;
+  assert.deepEqual([last.kind, last.kind === 'needs_human' ? last.reason.code : undefined, checkpoint.counters.edgeUses[0]], ['needs_human', 'result_needs_human', undefined]);
+  assert.equal(checkpoint.results.codex_gate?.status, 'needs_human');
+});
+
+test('a workflow job whose runner died during MR preparation\'s tests: sf serve does not pin it or stop it; its runner replaces the interrupted children and runs the preparation again to ready', async () => {
+  const env = await newEnv('runner-workflow-replay-tests', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
+  const repo = await newRepo(env, 'runner-workflow-replay-tests-repo', false);
+  // The first run hangs (the runner is killed during it); the second passes.
+  const marker = join(env.home, 'tests-ran');
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: `test -f '${marker}' && echo all tests passed || { touch '${marker}'; sleep 60; }` } } }, env.config);
+  await putTask(env, repo, 'P-1', 'Replay preparation');
+  const mr = [
+    'feat(P-1): Replay preparation', '',
+    '## What', 'x', '## Why', 'The ticket asks for it.', '## How', 'x', '## Why the change', 'x', '## Special things to note', '- None.',
+    '## Change outline', 'x', '## Testing', 'x', '## Screenshots', 'N/A', '## Checklist', '- [x] Branch name', '',
+  ].join('\n');
+  await script(env, [{ write: { 'a.txt': '1\n' } }, { write: { '.software-factory/P-1.mr.md': mr }, text: 'prepared' }]);
+  await codexScript(env, [{ output: { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] } }]);
+  const jobs = new JobStore(env.state);
+  const dir = jobs.dir('app', 'P-1');
+  let served = await serve(env);
+  await call(served, 'start', { workspace: 'app', ticket: 'P-1' });
+  await until('the tests to run', async () => exists(marker));
+  const pid = Number((await readFile(lockOf(env.state, 'P-1'), 'utf8')).trim().split(' ')[0]);
+  await stop(served, 'SIGKILL');
+  process.kill(-pid, 'SIGKILL');
+  await until('the runner to die', async () => !alive(pid));
+  assert.equal((await jobs.read('app', 'P-1'))!.state, 'preparing_mr');
+  served = await serve(env);
+  try {
+    await until('the replayed preparation to be ready', async () => ['ready_for_human_review', 'needs_human'].includes((await jobs.read('app', 'P-1'))?.state ?? ''));
+  } finally {
+    await stop(served);
+  }
+  const job = (await jobs.read('app', 'P-1'))!;
+  assert.deepEqual([job.state, job.error, job.workflow_superseded], ['ready_for_human_review', undefined, undefined]);
+  const checkpoint = await checkpointIn(dir);
+  const tests = Object.values(checkpoint.attempts).filter((attempt) => attempt.stepId === 'tests').map((attempt) => attempt.disposition);
+  assert.deepEqual(tests, ['interrupted', 'completed']);
+  assert.equal(checkpoint.superseded, undefined);
+});
+
+test('the workflow engine over IPC: a Quick fix on a ready workflow job pins the run (quick_fix) before its turn, and the classic quick fix goes on', async () => {
+  const env = await newEnv('runner-workflow-quickfix', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
+  const repo = await newRepo(env, 'runner-workflow-quickfix-repo', false);
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed' } } }, env.config);
+  await putTask(env, repo, 'Q-1', 'Quick fix');
+  const mr = [
+    'feat(Q-1): Quick fix', '',
+    '## What', 'x', '## Why', 'The ticket asks for it.', '## How', 'x', '## Why the change', 'x', '## Special things to note', '- None.',
+    '## Change outline', 'x', '## Testing', 'x', '## Screenshots', 'N/A', '## Checklist', '- [x] Branch name', '',
+  ].join('\n');
+  await script(env, [{ write: { 'a.txt': '1\n' } }, { write: { '.software-factory/Q-1.mr.md': mr }, text: 'prepared' }, { delayMs: 30_000 }]);
+  await codexScript(env, [{ output: { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] } }]);
+  const jobs = new JobStore(env.state);
+  const dir = jobs.dir('app', 'Q-1');
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'Q-1' });
+    await until('the job to be ready', async () => (await jobs.read('app', 'Q-1'))?.state === 'ready_for_human_review');
+    assert.equal((await checkpointIn(dir)).superseded, undefined);
+    const asked = await runCli(env, ['quickfix', 'app', 'Q-1', 'Rename', 'it']);
+    assert.equal(asked.code, 0, asked.stdout + asked.stderr);
+    const job = (await jobs.read('app', 'Q-1'))!;
+    assert.deepEqual([job.state, job.workflow_superseded], ['working', 'quick_fix']);
+    assert.equal((await checkpointIn(dir)).superseded, 'quick_fix');
+  } finally {
+    await stop(served);
+  }
+});
+
+test('the workflow engine over IPC: Retry at tests_unavailable, once a test command is added, runs MR preparation again on the classic engine, pinned (command) at its first change', async () => {
+  const env = await newEnv('runner-workflow-retry', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
+  const repo = await newRepo(env, 'runner-workflow-retry-repo', false);
+  await putTask(env, repo, 'B-1', 'Retry');
+  const mr = [
+    'feat(B-1): Retry', '',
+    '## What', 'x', '## Why', 'The ticket asks for it.', '## How', 'x', '## Why the change', 'x', '## Special things to note', '- None.',
+    '## Change outline', 'x', '## Testing', 'x', '## Screenshots', 'N/A', '## Checklist', '- [x] Branch name', '',
+  ].join('\n');
+  await script(env, [{ write: { 'a.txt': '1\n' } }, { write: { '.software-factory/B-1.mr.md': mr }, text: 'prepared' }]);
+  await codexScript(env, [{ output: { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] } }]);
+  const jobs = new JobStore(env.state);
+  const dir = jobs.dir('app', 'B-1');
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'B-1' });
+    await until('the stop at MR preparation', async () => (await jobs.read('app', 'B-1'))?.state === 'needs_human');
+    assert.equal((await jobs.read('app', 'B-1'))!.error?.code, 'tests_unavailable');
+    await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed' } } }, env.config);
+    const retried = await runCli(env, ['retry', 'app', 'B-1']);
+    assert.equal(retried.code, 0, retried.stdout + retried.stderr);
+    await until('the classic preparation to be ready', async () => ['ready_for_human_review', 'needs_human'].includes((await jobs.read('app', 'B-1'))?.state ?? '') && (await jobs.read('app', 'B-1'))!.error?.code !== 'tests_unavailable');
+  } finally {
+    await stop(served);
+  }
+  const job = (await jobs.read('app', 'B-1'))!;
+  assert.deepEqual([job.state, job.error, job.workflow_superseded], ['ready_for_human_review', undefined, 'command']);
+  assert.equal((await checkpointIn(dir)).superseded, 'command');
+});
+
+test('the workflow engine over IPC: Pause mid-turn stops the runner before anything is published (the cut-off turn never completes its attempt); Resume validates, the turn goes on and its end goes through the gate', async () => {
+  const env = await newEnv('runner-workflow-pause', WORKFLOW);
+  const repo = await newRepo(env, 'runner-workflow-pause-repo', false);
+  await putTask(env, repo, 'Z-1', 'Pause');
+  await script(env, [{ delayMs: 15_000, write: { 'late.txt': 'never\n' } }, { write: { 'b.txt': 'b\n' }, text: 'resumed' }]);
+  const jobs = new JobStore(env.state);
+  const dir = jobs.dir('app', 'Z-1');
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'Z-1' });
+    await turnsStarted(env, 1);
+    assert.equal((await runCli(env, ['pause', 'app', 'Z-1'])).code, 0);
+    const paused = await checkpointIn(dir);
+    // Nothing of the cut-off turn was published or completed.
+    assert.deepEqual([(await jobs.read('app', 'Z-1'))!.state, stepsOf(paused)], ['paused', ['implement/active']]);
+    assert.equal((await runCli(env, ['resume', 'app', 'Z-1'])).code, 0);
+    await until('the resumed turn to publish', async () => (await jobs.read('app', 'Z-1'))?.state === 'awaiting_review');
+  } finally {
+    await stop(served);
+  }
+  assert.match((await jobs.readIteration('app', 'Z-1', 1)).report, /^resumed\n/);
+  const checkpoint = await checkpointIn(dir);
+  assert.deepEqual(stepsOf(checkpoint).slice(0, 1), ['implement/completed']);
+  assert.equal(checkpoint.position.stepId, 'review_round');
+});
+
+test('the workflow engine over IPC: Restart retires the run (its checkpoint archived with it) and the new run starts its own checkpoint', async () => {
+  const env = await newEnv('runner-workflow-restart', WORKFLOW);
+  const repo = await newRepo(env, 'runner-workflow-restart-repo', false);
+  await putTask(env, repo, 'Y-1', 'Restart');
+  await script(env, [{ write: { 'a.txt': '1\n' } }, { write: { 'a.txt': '2\n' } }]);
+  const jobs = new JobStore(env.state);
+  const dir = jobs.dir('app', 'Y-1');
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'Y-1' });
+    await until('the first run to wait', async () => (await jobs.read('app', 'Y-1'))?.state === 'awaiting_review');
+    await until('its runner to end', async () => !(await exists(lockOf(env.state, 'Y-1'))));
+    const first = await checkpointIn(dir);
+    assert.equal((await runCli(env, ['abort', 'app', 'Y-1'])).code, 0);
+    const restarted = await runCli(env, ['restart', 'app', 'Y-1']);
+    assert.equal(restarted.code, 0, restarted.stdout + restarted.stderr);
+    await until('the new run to wait', async () => (await jobs.read('app', 'Y-1'))?.state === 'awaiting_review');
+    const second = await checkpointIn(dir);
+    assert.notEqual(second.created_at, first.created_at);
+    assert.equal(second.created_at, (await jobs.read('app', 'Y-1'))!.created_at);
+    assert.deepEqual(stepsOf(second).slice(0, 1), ['implement/completed']);
+    const archived = (await readdir(join(env.state, 'jobs', 'app'))).filter((name) => name.startsWith('Y-1.'));
+    assert.equal(archived.length, 1);
+    assert.equal(await exists(join(env.state, 'jobs', 'app', archived[0]!, CHECKPOINT_FILE)), true);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('a workflow job whose runner died mid-turn: the restarted sf serve hands it to a runner, which replaces the attempt (no failure) and sends the turn again (its session not available: fresh, with the turn\'s prompt); no serve_restarted', async () => {
+  const env = await newEnv('runner-workflow-replay', WORKFLOW);
+  const repo = await newRepo(env, 'runner-workflow-replay-repo', false);
+  await putTask(env, repo, 'R-1', 'Replay');
+  await script(env, [{ delayMs: 15_000, write: { 'late.txt': 'never\n' } }, { write: { 'b.txt': 'b\n' }, text: 'replayed' }]);
+  const jobs = new JobStore(env.state);
+  const dir = jobs.dir('app', 'R-1');
+  let served = await serve(env);
+  await call(served, 'start', { workspace: 'app', ticket: 'R-1' });
+  await turnsStarted(env, 1);
+  const pid = Number((await readFile(lockOf(env.state, 'R-1'), 'utf8')).trim().split(' ')[0]);
+  await stop(served, 'SIGKILL');
+  process.kill(-pid, 'SIGKILL');
+  await until('the runner to die', async () => !alive(pid));
+  served = await serve(env);
+  try {
+    await until('the replayed turn to publish', async () => (await jobs.read('app', 'R-1'))?.state === 'awaiting_review');
+  } finally {
+    await stop(served);
+  }
+  const job = (await jobs.read('app', 'R-1'))!;
+  assert.equal(job.error, undefined);
+  assert.match((await jobs.readIteration('app', 'R-1', 1)).report, /^replayed\n/);
+  // The cut-off first turn left no session the job can resume (no session_id, none recorded): as
+  // classic Go on does, a fresh session gets the turn's prompt (the job's first), not a bare
+  // "Continue where you stopped.", and resumes nothing.
+  const runs = await fakeLog(env);
+  assert.match(runs.at(-1)!.prompt, /^\/implement \.software-factory\/R-1\.md/);
+  assert.ok(!runs.at(-1)!.argv.some((arg) => arg.startsWith('--resume')), runs.at(-1)!.argv.join(' '));
+  const checkpoint = await checkpointIn(dir);
+  assert.deepEqual(stepsOf(checkpoint).slice(0, 2), ['implement/interrupted', 'implement/completed']);
+  assert.deepEqual([checkpoint.counters.iterations, checkpoint.position.stepId], [0, 'review_round']);
+});
+
+test('the workflow engine over IPC, the hand-over: a refused one (the checkout has changes) pins the run (delivery) and leaves it ready, and the Hand-over action retries it; one cut off midway is pinned by the restarted sf serve before its repair', async () => {
+  const env = await newEnv('runner-workflow-handover', { ...WORKFLOW, SF_HANDOFF: 'checkout', SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
+  const repo = await newRepo(env, 'runner-workflow-handover-repo', true);
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed', handoff: 'checkout' } } }, env.config);
+  await script(env, [{ write: { 'a.txt': '1\n' } }, mrTurn('K-1'), { write: { 'b.txt': '1\n' } }, mrTurn('K-2')]);
+  const clean = { output: { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] } };
+  await codexScript(env, [clean, clean]);
+  const jobs = new JobStore(env.state);
+  let served = await serve(env);
+  try {
+    // K-1: the user's checkout has an edit, so the hand-over is refused.
+    await writeFile(join(repo, 'README.md'), 'the user\'s edit\n');
+    await putTask(env, repo, 'K-1', 'Refused');
+    await call(served, 'start', { workspace: 'app', ticket: 'K-1' });
+    await until('K-1 to wait for the user', async () => ['ready_for_human_review', 'needs_human', 'handed_over'].includes((await jobs.read('app', 'K-1'))?.state ?? ''));
+    const refused = (await jobs.read('app', 'K-1'))!;
+    assert.deepEqual([refused.state, refused.handoff_skipped?.code, refused.workflow_superseded], ['ready_for_human_review', 'checkout_dirty', 'delivery']);
+    const pinned = await checkpointIn(jobs.dir('app', 'K-1'));
+    assert.deepEqual([pinned.superseded, stepsOf(pinned).slice(-2)], ['delivery', ['commit/completed', 'handover/completed']]);
+    assert.equal(pinned.results.handover?.status, 'needs_human');
+    // The edit goes; the Hand-over action hands it over (classic, still pinned).
+    git(repo, 'checkout', '--', 'README.md');
+    const handed = await runCli(env, ['handover', 'app', 'K-1']);
+    assert.equal(handed.code, 0, handed.stdout + handed.stderr);
+    await until('K-1 in the checkout', async () => (await jobs.read('app', 'K-1'))?.state === 'handed_over');
+    assert.equal((await jobs.read('app', 'K-1'))!.workflow_superseded, 'delivery');
+    assert.equal((await runCli(env, ['takeback', 'app', 'K-1'])).code, 0);
+    // K-2: handed over by the workflow, never pinned.
+    await putTask(env, repo, 'K-2', 'Cut off');
+    await call(served, 'start', { workspace: 'app', ticket: 'K-2' });
+    await until('K-2 in the checkout', async () => ['handed_over', 'needs_human', 'ready_for_human_review'].includes((await jobs.read('app', 'K-2'))?.state ?? ''));
+    const k2 = (await jobs.read('app', 'K-2'))!;
+    assert.deepEqual([k2.state, k2.workflow_superseded], ['handed_over', undefined]);
+    assert.equal((await checkpointIn(jobs.dir('app', 'K-2'))).results.handover?.status, 'pass');
+  } finally {
+    await stop(served);
+  }
+  // As if sf serve stopped during the hand-over: the record with its step, the state it started in.
+  const cut = (await jobs.read('app', 'K-2'))!;
+  await jobs.write({ ...cut, state: 'preparing_mr', worktree: worktreeOf(env, 'K-2'), handover: { ...cut.handover!, step: 'handing_over' } });
+  served = await serve(env);
+  try {
+    await until('the repair', async () => ['ready_for_human_review', 'needs_human'].includes((await jobs.read('app', 'K-2'))?.state ?? ''));
+  } finally {
+    await stop(served);
+  }
+  const repaired = (await jobs.read('app', 'K-2'))!;
+  assert.deepEqual([repaired.state, repaired.handoff_skipped?.code, repaired.handover, repaired.workflow_superseded], ['ready_for_human_review', 'handover_interrupted', undefined, 'delivery']);
+  assert.equal((await checkpointIn(jobs.dir('app', 'K-2'))).superseded, 'delivery');
+});
+
+test('the workflow engine over IPC, the push: the full-OID and as-is guards refuse before anything is sent; a failed push stops (mr_push_failed) and Retry pushes; the combined create publishes in order (the push result, pushed with the MR, then its event); never pinned', async () => {
+  const fake = await startFakeForge('github', 'acme/app');
+  const env = await newEnv('runner-workflow-push', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
+  await mkdir(env.config, { recursive: true });
+  await writeFile(join(env.config, 'auth.env'), `SF_GITHUB_TOKEN=ghp_${'x'.repeat(36)}\nSF_GITHUB_API=${fake.url}\n`);
+  const repo = await newRepo(env, 'runner-workflow-push-repo', true);
+  const origin = join(temp, 'runner-workflow-push-repo-origin.git');
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed' } } }, env.config);
+  await putTask(env, repo, 'D-1', 'Deliver');
+  await script(env, [{ write: { 'a.txt': '1\n' } }, mrTurn('D-1'), { write: { 'b.txt': '1\n' } }, mrTurn('D-2')]);
+  const clean = { output: { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] } };
+  await codexScript(env, [clean, clean]);
+  const jobs = new JobStore(env.state);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'D-1' });
+    await until('the job to be ready', async () => ['ready_for_human_review', 'needs_human'].includes((await jobs.read('app', 'D-1'))?.state ?? ''));
+    const ready = (await jobs.read('app', 'D-1'))!;
+    assert.deepEqual([ready.state, ready.workflow_superseded], ['ready_for_human_review', undefined]);
+    git(repo, 'remote', 'set-url', 'origin', 'https://github.com/acme/app.git');
+    git(repo, 'remote', 'set-url', '--push', 'origin', origin);
+    const remoteBranch = (): string => execFileSync('git', ['--git-dir', origin, 'branch', '--list', ready.branch], { encoding: 'utf8' });
+    // A recorded commit that is no full object id (41 digits: job.json takes 40 to 64): refused, nothing sent.
+    await jobs.write({ ...ready, prepared_commit: `${ready.prepared_commit!}a` });
+    const short = await runCli(env, ['approve', 'app', 'D-1']);
+    assert.equal(short.code, 1, short.stdout + short.stderr);
+    assert.match(short.stderr, /The recorded commit is not a full object id\./);
+    await jobs.write(ready);
+    // The branch edited by hand: Approve refuses and names --as-is; nothing sent.
+    const prepared = ready.prepared_commit!;
+    const edited = git(repo, 'commit-tree', `${prepared}^{tree}`, '-p', prepared, '-m', 'feat(D-1): Edited by hand').trim();
+    git(repo, 'update-ref', `refs/heads/${ready.branch}`, edited);
+    const changed = await runCli(env, ['approve', 'app', 'D-1']);
+    assert.equal(changed.code, 1);
+    assert.match(changed.stderr, /it was edited by hand\. Approve with --as-is to push it as it is\./);
+    git(repo, 'update-ref', `refs/heads/${ready.branch}`, prepared);
+    assert.deepEqual([remoteBranch(), fake.requests.length], ['', 0]);
+    // The origin refuses the push: mr_push_failed, the worktree kept.
+    const hook = join(origin, 'hooks', 'pre-receive');
+    await writeFile(hook, '#!/bin/sh\nexit 1\n');
+    await chmod(hook, 0o755);
+    assert.equal((await runCli(env, ['approve', 'app', 'D-1'])).code, 1);
+    const failed = (await jobs.read('app', 'D-1'))!;
+    assert.deepEqual([failed.state, failed.error?.code, failed.worktree !== null], ['needs_human', 'mr_push_failed', true]);
+    // Retry, the origin open again: pushed.
+    await rm(hook);
+    const retried = await runCli(env, ['retry', 'app', 'D-1']);
+    assert.equal(retried.code, 0, retried.stdout + retried.stderr);
+    assert.equal((await jobs.read('app', 'D-1'))!.state, 'pushed');
+    // D-2: the combined create from ready (the push, then the pull request).
+    // (Its start fetches: the bare repository again, the GitHub URL for the merge request.)
+    git(repo, 'remote', 'set-url', 'origin', origin);
+    await putTask(env, repo, 'D-2', 'Combined');
+    await call(served, 'start', { workspace: 'app', ticket: 'D-2' });
+    await until('D-2 to be ready', async () => ['ready_for_human_review', 'needs_human'].includes((await jobs.read('app', 'D-2'))?.state ?? ''));
+    git(repo, 'remote', 'set-url', 'origin', 'https://github.com/acme/app.git');
+    const created = await runCli(env, ['mr', 'create', 'app', 'D-2']);
+    assert.equal(created.code, 0, created.stdout + created.stderr);
+  } finally {
+    await stop(served);
+    await fake.close();
+  }
+  const rows = async (ticket: string): Promise<string[]> => {
+    const at = jobs.dir('app', ticket);
+    const read = await Promise.all((await readdir(at)).filter((name) => /^(mr|job)\.result-.+\.json$/.test(name)).map(async (name) => JSON.parse(await readFile(join(at, name), 'utf8')) as { step: string; status: string; attempt: string }));
+    return read.sort((a, b) => (a.attempt < b.attempt ? -1 : 1)).map((result) => `${result.step}/${result.status}`);
+  };
+  assert.deepEqual(await rows('D-1'), ['mr_text/pass', 'commit/pass', 'push/fail', 'push/pass']);
+  assert.deepEqual(await rows('D-2'), ['mr_text/pass', 'commit/pass', 'push/pass']);
+  const combined = (await jobs.read('app', 'D-2'))!;
+  assert.deepEqual([combined.state, combined.mr], ['pushed', { host: 'github', number: 1, url: 'https://github.com/acme/app/pull/1', state: 'open' }]);
+  // The order the user sees: pushed (the merge request in the same write), then its event.
+  const events = (await readFile(jobs.eventsPath('app', 'D-2'), 'utf8')).trim().split('\n').map((line) => JSON.parse(line) as { type?: string; action?: string; state?: { to: string } });
+  const toPushed = events.findIndex((event) => event.state?.to === 'pushed');
+  const opened = events.findIndex((event) => event.type === 'merge_request' && event.action === 'created');
+  assert.ok(toPushed >= 0 && opened > toPushed, `${toPushed} ${opened}`);
+  // Neither run was pinned: the push is no step of the flow.
+  for (const ticket of ['D-1', 'D-2']) {
+    assert.equal((await jobs.read('app', ticket))!.workflow_superseded, undefined);
+    assert.equal((await checkpointIn(jobs.dir('app', ticket))).superseded, undefined);
+  }
+});
+
+test('a workflow job whose runner died during the commit: the restarted sf serve pins it (delivery, the attempt interrupted) before the classic recovery (mr_serve_restarted); Retry prepares it again on the classic engine', async () => {
+  const env = await newEnv('runner-workflow-commit-cut', { ...WORKFLOW, SF_REVIEW: 'on', SF_GATE: 'codex', SF_GATE_LEVEL: 'auto', SF_CODEX: fakeCodex, SF_CLAUDE_REVIEW: 'ticket' });
+  const repo = await newRepo(env, 'runner-workflow-commit-cut-repo', false);
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed' } } }, env.config);
+  await putTask(env, repo, 'C-1', 'Commit cut');
+  await script(env, [{ write: { 'a.txt': '1\n' } }, mrTurn('C-1'), mrTurn('C-1')]);
+  await codexScript(env, [{ output: { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] } }]);
+  const jobs = new JobStore(env.state);
+  const dir = jobs.dir('app', 'C-1');
+  let served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'C-1' });
+    await until('the job to be ready', async () => ['ready_for_human_review', 'needs_human'].includes((await jobs.read('app', 'C-1'))?.state ?? ''));
+    await until('its runner to end', async () => !(await exists(lockOf(env.state, 'C-1'))));
+  } finally {
+    await stop(served);
+  }
+  // As if the runner died in the commit: its attempt active with no result bound, the job preparing.
+  const ready = await checkpointIn(dir);
+  const commit = ready.position.attempt!;
+  assert.equal(ready.attempts[commit]?.stepId, 'commit');
+  const { adapterAttempt: _adapter, resultRef: _ref, ...open } = ready.attempts[commit]!;
+  const { commit: _result, ...results } = ready.results;
+  const cut = { ...ready, attempts: { ...ready.attempts, [commit]: { ...open, disposition: 'active' } }, results, decisions: { ...ready.decisions, applied: ready.decisions.applied.filter((id) => !id.endsWith(commit)) } };
+  await writeFile(join(dir, CHECKPOINT_FILE), JSON.stringify(cut), { mode: 0o600 });
+  await jobs.write({ ...(await jobs.read('app', 'C-1'))!, state: 'preparing_mr', prepared_commit: null });
+  served = await serve(env);
+  try {
+    await until('the classic recovery', async () => (await jobs.read('app', 'C-1'))?.state === 'needs_human');
+    const stopped = (await jobs.read('app', 'C-1'))!;
+    assert.deepEqual([stopped.error?.code, stopped.workflow_superseded], ['mr_serve_restarted', 'delivery']);
+    const pinned = await checkpointIn(dir);
+    assert.deepEqual([pinned.superseded, pinned.attempts[commit]!.disposition], ['delivery', 'interrupted']);
+    const retried = await runCli(env, ['retry', 'app', 'C-1']);
+    assert.equal(retried.code, 0, retried.stdout + retried.stderr);
+    await until('the classic preparation', async () => ['ready_for_human_review', 'needs_human'].includes((await jobs.read('app', 'C-1'))?.state ?? ''));
+  } finally {
+    await stop(served);
+  }
+  const again = (await jobs.read('app', 'C-1'))!;
+  assert.deepEqual([again.state, again.error, again.workflow_superseded], ['ready_for_human_review', undefined, 'delivery']);
+});
+
+test('the workflow engine over IPC, usage-limit resets: under the wait rule the reset reaches the job\'s runner, which marks it seen and holds (manual); a duplicate and a stale reset are skipped by the runner; Resume goes on through the gate', async () => {
+  const env = await newEnv('runner-workflow-resets', WORKFLOW);
+  const repo = await newRepo(env, 'runner-workflow-resets-repo', false);
+  await putTask(env, repo, 'U-1', 'Resets');
+  await script(env, [{ subtype: 'error_during_execution', errors: ["You've hit your limit · try again in 2s"] }, { write: { 'a.txt': 'a\n' }, text: 'went on' }]);
+  const jobs = new JobStore(env.state);
+  const dir = jobs.dir('app', 'U-1');
+  let served = await serve(env);
+  let parked: import('../src/jobs.js').Job;
+  try {
+    assert.equal((await runCli(env, ['queue', 'on-limit', 'wait'])).code, 0);
+    await call(served, 'start', { workspace: 'app', ticket: 'U-1' });
+    await until('the park', async () => (await jobs.read('app', 'U-1'))?.state === 'waiting_limit');
+    // The reset passes: the runner marks it seen; the job waits for the user.
+    await until('the reset to be seen', async () => (await jobs.read('app', 'U-1'))?.limit?.reset_seen === true);
+    parked = (await jobs.read('app', 'U-1'))!;
+    assert.equal(parked.state, 'waiting_limit');
+    assert.equal(typeof parked.limit!.notified_at, 'string');
+    assert.deepEqual(stepsOf(await checkpointIn(dir)), ['implement/active']);
+  } finally {
+    await stop(served);
+  }
+  // The same reset again, and one for an older park: the runner (sf run) answers both skipped.
+  const duplicate = await enqueue(dir, { kind: 'limit_reset', parkedAt: parked.paused!.at, resume: true });
+  const stale = await enqueue(dir, { kind: 'limit_reset', parkedAt: '2026-01-01T00:00:00.000Z', resume: true });
+  const ran = await runCli(env, ['run', 'app', 'U-1']);
+  assert.equal(ran.code, 0, ran.stdout + ran.stderr);
+  for (const id of [duplicate, stale]) {
+    assert.deepEqual(JSON.parse(await readFile(join(dir, 'replies', `${id}.json`), 'utf8')), { ok: true, result: 'skipped' });
+  }
+  assert.deepEqual((await jobs.read('app', 'U-1'))!, parked);
+  // Resume by hand: validated, the turn goes on and its end goes through the gate.
+  served = await serve(env);
+  try {
+    assert.equal((await runCli(env, ['resume', 'app', 'U-1'])).code, 0);
+    await until('the resumed turn to publish', async () => (await jobs.read('app', 'U-1'))?.state === 'awaiting_review');
+  } finally {
+    await stop(served);
+  }
+  const checkpoint = await checkpointIn(dir);
+  assert.deepEqual([stepsOf(checkpoint)[0], checkpoint.position.stepId], ['implement/completed', 'review_round']);
+});
+
+// A workflow job of env whose runner and sf serve were killed mid-turn (its first turn waits 15 s);
+// the second turn writes b.txt and reports "replayed".
+async function killedMidTurn(env: Env, ticket: string): Promise<void> {
+  const repo = await newRepo(env, `runner-killed-${ticket}-repo`, false);
+  await putTask(env, repo, ticket, 'Killed');
+  await script(env, [{ delayMs: 15_000, write: { 'late.txt': 'never\n' } }, { write: { 'b.txt': 'b\n' }, text: 'replayed' }]);
+  const served = await serve(env);
+  await call(served, 'start', { workspace: 'app', ticket });
+  await turnsStarted(env, 1);
+  const pid = Number((await readFile(lockOf(env.state, ticket), 'utf8')).trim().split(' ')[0]);
+  await stop(served, 'SIGKILL');
+  process.kill(-pid, 'SIGKILL');
+  await until('the runner to die', async () => !alive(pid));
+}
+
+test('a legacy job (made before the workflow engine: no snapshot, no checkpoint) under the workflow selector: sf serve\'s pickup leaves it to the classic recovery (serve_restarted) and makes no checkpoint', async () => {
+  const env = await newEnv('runner-workflow-legacy', WORKFLOW);
+  await killedMidTurn(env, 'G-1');
+  const jobs = new JobStore(env.state);
+  const dir = jobs.dir('app', 'G-1');
+  await rm(join(dir, SNAPSHOT_FILE));
+  await rm(join(dir, CHECKPOINT_FILE));
+  const served = await serve(env);
+  try {
+    await until('the classic recovery', async () => (await jobs.read('app', 'G-1'))?.state === 'needs_human');
+  } finally {
+    await stop(served);
+  }
+  const job = (await jobs.read('app', 'G-1'))!;
+  assert.deepEqual([job.error?.code, job.workflow_superseded], ['serve_restarted', undefined]);
+  assert.equal(await exists(join(dir, CHECKPOINT_FILE)), false);
+  // No turn was sent again: the cut-off turn is the only one the fake ever started (none ended).
+  assert.equal(await exists(join(env.home, 'fake-claude.log')), false);
+});
+
+test('a workflow job cut off mid-turn, picked up by an sf serve that starts under an update (startRunners false): left working with no runner and no stop; the catch-up once the marker goes hands it to a runner, which sends the turn again', async () => {
+  const env = await newEnv('runner-workflow-deferred', { ...WORKFLOW, SF_TEST_MARKER_POLL_MS: '200' });
+  await killedMidTurn(env, 'H-1');
+  const jobs = new JobStore(env.state);
+  await writeMarker(env.state, { phase: 'draining', pid: process.pid, pid_start: startTime(process.pid) ?? null, start_commit: 'b'.repeat(40), paused: [], at: now() });
+  const served = await serve(env);
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    const held = (await jobs.read('app', 'H-1'))!;
+    assert.deepEqual([held.state, held.error, held.workflow_superseded], ['working', undefined, undefined]);
+    // The killed runner's lock file stays; no runner owns it.
+    assert.equal(await liveOwner(lockOf(env.state, 'H-1')), undefined);
+    await rm(markerPath(env.state));
+    await until('the replayed turn to publish', async () => (await jobs.read('app', 'H-1'))?.state === 'awaiting_review');
+  } finally {
+    await stop(served);
+  }
+  assert.match((await jobs.readIteration('app', 'H-1', 1)).report, /^replayed\n/);
+  assert.deepEqual(stepsOf(await checkpointIn(jobs.dir('app', 'H-1'))).slice(0, 2), ['implement/interrupted', 'implement/completed']);
+});
+
+test('invalid recovery data over IPC: the runner\'s pickup stops the workflow job (workflow_recovery_invalid) and Send is refused with that error', async () => {
+  const env = await newEnv('runner-workflow-invalid', WORKFLOW);
+  const repo = await newRepo(env, 'runner-workflow-invalid-repo', false);
+  await putTask(env, repo, 'V-1', 'Invalid');
+  await script(env, [{ write: { 'a.txt': '1\n' } }]);
+  const jobs = new JobStore(env.state);
+  const dir = jobs.dir('app', 'V-1');
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'V-1' });
+    await until('the iteration to be published', async () => (await jobs.read('app', 'V-1'))?.state === 'awaiting_review');
+    await until('the runner to end', async () => !(await exists(lockOf(env.state, 'V-1'))));
+    await writeFile(join(dir, CHECKPOINT_FILE), '{"schema_version": 1}', { mode: 0o600 });
+    const said = await runCli(env, ['say', 'app', 'V-1', 'go', 'on']);
+    assert.equal(said.code, 1, said.stdout + said.stderr);
+    assert.match(said.stderr, /Workflow recovery data is missing or invalid\./);
+    const job = (await jobs.read('app', 'V-1'))!;
+    assert.deepEqual([job.state, job.error?.code], ['needs_human', 'workflow_recovery_invalid']);
+  } finally {
+    await stop(served);
+  }
 });

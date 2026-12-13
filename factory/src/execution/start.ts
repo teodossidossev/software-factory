@@ -35,6 +35,7 @@ import { archiveWithFindings } from './archive.js';
 import { checkNotInCheckout } from './errors.js';
 import { findingsBlock, firstPrompt, writeJobFindings } from './prompts.js';
 import { branchName, exists } from './shared.js';
+import { servePickup, workflowReplay } from './workflow-dispatch-recovery.js';
 
 // A job record claimed by start or restart, before its worktree exists.
 interface Claimed {
@@ -178,9 +179,12 @@ export class StartPart {
     return this.#locks.locked(async () => {
       const runners = this.#runner.serveRunners();
       for (const job of await this.#store.jobs.list()) {
-        if (job.state === 'awaiting_review' && (job.handover === undefined || job.handover.step === null) && (await runners.owner(job.workspace, job.ticket)) === undefined) {
+        if (['awaiting_review', 'working', 'preparing_mr'].includes(job.state) && (job.handover === undefined || job.handover.step === null) && (await runners.owner(job.workspace, job.ticket)) === undefined) {
           await (async () => {
-            if (await this.resumable(job)) {
+            const ports = { store: this.#store, locks: this.#locks, settings: this.#settings };
+            // The workflow's pickup first (invalid data stops the job), then what each state resumes.
+            const picked = await servePickup(ports, job, false);
+            if (picked !== undefined && (job.state !== 'awaiting_review' ? await workflowReplay(ports, picked) : await this.resumable(picked))) {
               await runners.ensure(job.workspace, job.ticket);
             }
           })().catch((error: unknown) => console.error(error));
@@ -190,16 +194,23 @@ export class StartPart {
   }
 
   // recover() for one job. Only under the lock.
-  async #recoverJob(runners: Runners, job: Job, startRunners: boolean): Promise<void> {
+  async #recoverJob(runners: Runners, found: Job, startRunners: boolean): Promise<void> {
+    const owned = (await runners.owner(found.workspace, found.ticket)) !== undefined;
+    // A workflow job's pickup first (workflow-dispatch-recovery.ts): stopped when its data is invalid,
+    // pinned to classic before a classic recovery of its delivery.
+    const job = await servePickup({ store: this.#store, locks: this.#locks, settings: this.#settings }, found, owned);
+    if (job === undefined) {
+      return;
+    }
     // A step of the hand-over cut off, before the job's generic handling; left alone
     // while its runner still runs it.
     if (job.handover !== undefined && job.handover.step !== null) {
-      if ((await runners.owner(job.workspace, job.ticket)) === undefined) {
+      if (!owned) {
         await this.#peers.handover.repairHandover(job, job.handover).catch((error: unknown) => console.error(error));
       }
       return;
     }
-    if (['working', 'preparing_mr', 'awaiting_review'].includes(job.state) && (await runners.owner(job.workspace, job.ticket)) !== undefined) {
+    if (['working', 'preparing_mr', 'awaiting_review'].includes(job.state) && owned) {
       return;
     }
     // A turn whose runner ended without settling it: recorded as interrupted (no runner owns the job).
@@ -210,6 +221,9 @@ export class StartPart {
       if (startRunners && (await this.resumable(job))) {
         await runners.ensure(job.workspace, job.ticket);
       }
+    } else if ((job.state === 'working' || job.state === 'preparing_mr') && (await workflowReplay({ store: this.#store, locks: this.#locks, settings: this.#settings }, job))) {
+      // A workflow job's interrupted step (a turn, a check, the MR text): its runner replays it (startRunners false: the catch-up).
+      await (startRunners ? runners.ensure(job.workspace, job.ticket) : undefined);
     } else if (job.state === 'working') {
       // from: working (the branch above)
       await this.#store.transition(job, 'needs_human', 'recover', { code: 'serve_restarted', message: 'sf serve restarted and the runner of the job had ended while the iteration ran; use sf say to continue.' });

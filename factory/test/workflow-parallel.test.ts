@@ -14,7 +14,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import type { ResultFinding, ResultSeverity } from '../src/review-results.js';
 import { buildWorkflow, type EffectiveWorkflow, loadWorkflow } from '../src/workflow.js';
-import { evaluateSequential, type WorkflowContext, type WorkflowDecision, type WorkflowPosition, type WorkflowResult } from '../src/workflow-evaluator.js';
+import { evaluatePredicate } from '../src/workflow-conditions.js';
+import { evaluateCommand, evaluateSequential, type WorkflowContext, type WorkflowDecision, type WorkflowPosition, type WorkflowResult } from '../src/workflow-evaluator.js';
 import {
   type ChildAttempts, evaluateParallel, type ParallelCompletion, type ParallelJoined, type ParallelPlan, type ParallelPosition, planParallel, settleBranch,
 } from '../src/workflow-parallel.js';
@@ -96,6 +97,36 @@ test('membership is frozen at entry: a planned child stays outstanding when its 
     kind: 'joined', result: { stepId: 'grp', attempt: 'g1', status: 'pass', findings: [] }, descendantResults: [],
     decision: decided(pos('grp'), [], { kind: 'advance', to: 'after', rule: { kind: 'sequential' } }),
   });
+});
+
+test('join: command edges of the group and its subtree are passed over at the join, whatever the facts; a command at the group\'s attempt takes them', () => {
+  const facts = ['go', 'command_retry', 'command_clean'];
+  const workflow = mini([step('fix'), par('grp', [step('a'), step('b')]), step('after'), step('end')], [
+    edge('retry_group', 'grp', 'findings', 'fix', { when: when('command_retry'), cap: 2 }),
+    edge('clean_child', 'a', 'pass', 'end', { when: when('command_clean') }),
+  ], NO_CAPS, facts);
+  const ctx = context({ facts: { command_retry: true, command_clean: true } });
+  const blocking = joinOf(workflow, 'grp', [done(result('a', 'pass')), done(result('b', 'findings', [finding('major', 'b')]))], ctx);
+  assert.deepEqual(reasonOf(blocking.decision), { code: 'unhandled_result' });
+  const passing = joinOf(workflow, 'grp', [done(result('a', 'pass')), done(result('b', 'pass'))], ctx);
+  assert.deepEqual(ruleOf(passing.decision), { kind: 'sequential' });
+  assert.equal(passing.decision.kind === 'advance' ? passing.decision.to : undefined, 'after');
+  // The command at the group's attempt, on the joined result the caller keeps, takes its edge.
+  const command = evaluateCommand(workflow, pos('grp'), 'retry', context({ results: { grp: blocking.result } }));
+  assert.equal(command.kind === 'decision' ? command.decision.kind : command.kind, 'back');
+});
+
+test('join: a skipped child (never ran) is never a pass: with ran passes the join needs a human; a failure before it decides the join; a predicate on it never matches', () => {
+  const workflow = mini([step('fix'), par('grp', [step('a'), step('b')]), step('after')], [edge('a_fix', 'a', 'fail', 'fix', { cap: 2 })]);
+  const skipped = (stepId: string): WorkflowResult => ({ ...result(stepId, 'pass'), status: 'skipped' });
+  const withPass = joinOf(workflow, 'grp', [done(result('a', 'pass')), done(skipped('b'))]);
+  assert.deepEqual([withPass.result.status, reasonOf(withPass.decision)], ['needs_human', { code: 'result_needs_human' }]);
+  const afterFail = joinOf(workflow, 'grp', [done(result('a', 'fail')), done(skipped('b'))], context({ facts: {} }));
+  assert.deepEqual([afterFail.result.status, afterFail.decision.kind, ruleOf(afterFail.decision)], ['fail', 'back', { kind: 'edge', edgeId: 'a_fix', edgeIndex: 0 }]);
+  assert.equal(evaluatePredicate({ result: 'b', status: 'pass' }, { facts: {}, results: { b: skipped('b') } }), false);
+  assert.equal(evaluatePredicate({ not: { result: 'b', status: 'pass' } }, { facts: {}, results: { b: skipped('b') } }), true);
+  // A skipped result at a sequential position neither advances nor takes an edge.
+  assert.deepEqual(reasonOf(evaluateSequential(workflow, at('after'), skipped('after'), context())), { code: 'unhandled_result' });
 });
 
 test('join: an omitted join is all_pass, and joins as the explicit one does', () => {

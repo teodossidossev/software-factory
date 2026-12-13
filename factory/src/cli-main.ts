@@ -597,6 +597,8 @@ async function viaServer(command: Command, args: string[]): Promise<void> {
 function executionOptions(config: Config, hooks: TestHooks): ExecutionOptions {
   return {
     ...(hooks.procDir !== undefined ? { lockProc: hooks.procDir } : {}),
+    // The test hook's selector, the same in sf serve and in every sf run (test-hooks.ts).
+    ...(hooks.engine !== undefined ? { engine: () => hooks.engine! } : {}),
     maxRunning: async () => (await new QueueStore(config.stateDir, config.maxJobs).read()).max_running,
   };
 }

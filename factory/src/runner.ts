@@ -43,7 +43,10 @@ export type RunnerRequest =
   | { kind: 'retry' }
   // The pass of merged jobs (and Merged — archive): the move of a part onto its base once the
   // ticket it builds on is merged (MrPart.moveInRunner).
-  | { kind: 'move' };
+  | { kind: 'move' }
+  // The run queue's reset of a workflow job parked on a usage limit (ControlPart.limitReset):
+  // parkedAt its paused.at; resume: the queue's policy resumes it (else the reset is only marked).
+  | { kind: 'limit_reset'; parkedAt: string; resume: boolean };
 
 export type RunnerReply = { ok: true; result: unknown } | { ok: false; error: { code: string; message: string } };
 
@@ -368,6 +371,9 @@ export interface RunnerWork {
   apply(request: RunnerRequest): Promise<unknown>;
   // Picks up what the job was doing when its last runner ended (a review or gate to run).
   resume(): Promise<void>;
+  // The workflow's recovery of the job (src/execution/workflow-dispatch.ts), after each lock the
+  // runner takes and before it takes a request; nothing for a classic job.
+  recover(): Promise<void>;
   // Nothing runs: no turn, no review or gate, no state change in progress.
   readonly idle: boolean;
   // Ends the turn, the review and the gate without applying their outcome.
@@ -380,8 +386,10 @@ export interface RunOptions {
   pollMs?: number;
 }
 
-// The runner's loop: takes the lock (runner_running when another runner holds it), applies the
-// queued requests in order, resumes the job, and returns when nothing runs and nothing is queued.
+// The runner's loop: takes the lock (runner_running when another runner holds it), recovers the
+// workflow (work.recover; a failure is logged and the loop goes on) after each lock it takes,
+// before any request, applies the queued
+// requests in order, resumes the job, and returns when nothing runs and nothing is queued.
 // A request queued while it releases the lock is taken by taking the lock again. SIGTERM (and
 // SIGINT) stop the work and end the loop without applying any outcome.
 export async function runJob(jobDir: string, work: RunnerWork, options: RunOptions = {}): Promise<void> {
@@ -402,6 +410,11 @@ export async function runJob(jobDir: string, work: RunnerWork, options: RunOptio
   try {
     let resumed = false;
     for (;;) {
+      if (stopped === undefined) {
+        // A recovery that fails is logged with its own reason and the loop goes on: the queued
+        // requests are answered all the same (the work stops the job itself when it can).
+        await work.recover().catch((error: unknown) => console.error(error));
+      }
       while (stopped === undefined) {
         const next = await takeRequest(jobDir);
         if (next !== undefined) {

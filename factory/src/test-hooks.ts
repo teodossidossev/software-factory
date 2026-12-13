@@ -15,6 +15,10 @@ export interface TestHooks {
   // scans instead of the real one, so that the machine's other processes cannot keep a test's
   // lock; sf run inherits it with the environment. undefined: the real /proc.
   readonly procDir: string | undefined;
+  // SF_TEST_ENGINE=workflow: every job runs on the workflow engine (ExecutionOptions.engine), in sf
+  // serve and in each sf run it starts, which inherits it with the environment; undefined: the
+  // factory's own selector (classic).
+  readonly engine: 'workflow' | undefined;
 }
 
 const wholeNumber = (raw: string | undefined): number | undefined => (raw !== undefined && /^\d+$/.test(raw) ? Number(raw) : undefined);
@@ -29,6 +33,7 @@ export function readTestHooks(env: NodeJS.ProcessEnv): TestHooks {
     taskCheckDelayMs: on ? wholeNumber(env.SF_TEST_TASK_CHECK_DELAY_MS) : undefined,
     markerPollMs: on ? wholeNumber(env.SF_TEST_MARKER_POLL_MS) : undefined,
     procDir: on && procDir !== undefined && procDir !== '' ? procDir : undefined,
+    engine: on && env.SF_TEST_ENGINE === 'workflow' ? 'workflow' : undefined,
   });
 }
 

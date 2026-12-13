@@ -170,6 +170,18 @@ export interface JobFacts {
   // Whether the job's workspace hands a job ready for review over to its checkout (its handoff in
   // workspaces.json, else SF_HANDOFF, is checkout); absent, it does not.
   handsOver?: boolean;
+  // The engine the job's run is on (src/execution/workflow-dispatch.ts's runEngine); absent: classic.
+  engine?: 'classic' | 'workflow';
+}
+
+// The rows of a check that could not run: on the workflow engine an Accept counts only over a proved
+// failure, so these rows offer no Accept there (sf accept refuses it with invalid_state); Retry,
+// Send, Abort, a quick fix (which pins the run to classic) or the workspace's rollback remain.
+export const UNAVAILABLE_CHECKS: readonly StopCode[] = ['tests_unavailable', 'e2e_unavailable'];
+
+// A row's actions as the job's engine offers them: without Accept on a workflow job's unavailable check.
+export function engineActions(code: StopCode, actions: readonly StopAction[], engine: JobFacts['engine']): readonly StopAction[] {
+  return engine === 'workflow' && UNAVAILABLE_CHECKS.includes(code) ? actions.filter((candidate) => candidate.id !== 'accept') : actions;
 }
 
 export const NO_FACTS: JobFacts = { ledger: [], review: undefined, gate: undefined, mrHost: null };
@@ -221,7 +233,7 @@ const actedClean = (review: ReviewRecord | undefined): boolean => review !== und
 // with a clean Claude review of the last iteration.
 function acceptable(job: Job, facts: JobFacts, now: Date): boolean {
   const stop = stopRowOf(job, now);
-  if (stop === null || !stop.row.actions.some((candidate) => candidate.id === 'accept')) {
+  if (stop === null || !engineActions(stop.code, stop.row.actions, facts.engine).some((candidate) => candidate.id === 'accept')) {
     return false;
   }
   return stop.row.group === 'limit' || !claudeReviews(job) || actedClean(facts.review);
@@ -324,6 +336,9 @@ function availabilityOf(id: ActionId, job: Job, facts: JobFacts, now: Date): str
     case 'simplify':
       return stopRowOf(job, now)?.row.group === 'simplify' ? '' : 'only when the simplification pass offers suggestions (simplify_offered).';
     case 'accept':
+      if (facts.engine === 'workflow' && UNAVAILABLE_CHECKS.includes(stopRowOf(job, now)?.code ?? 'other')) {
+        return 'on the workflow engine an Accept counts only over a failed run: Retry runs the check again.';
+      }
       return acceptable(job, facts, now)
         ? '' : 'only at the Fix round limit, or after the gate or the ledger stopped the job or when the simplification pass offered suggestions, with a clean Claude review (or none on the job).';
     case 'settle':
@@ -379,7 +394,7 @@ function shownActions(job: Job, facts: JobFacts, now: Date): { list: Listed[]; p
       return { list: [], primary: false };
     case 'needs_human': {
       const stop = stopRowOf(job, now)!;
-      return { list: stop.row.actions.filter((candidate) => holds(candidate.precondition, job, facts, now)).map(toListed), primary: true };
+      return { list: engineActions(stop.code, stop.row.actions, facts.engine).filter((candidate) => holds(candidate.precondition, job, facts, now)).map(toListed), primary: true };
     }
     case 'pushed':
       return {

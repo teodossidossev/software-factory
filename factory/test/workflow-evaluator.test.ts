@@ -12,7 +12,9 @@ import { test } from 'node:test';
 import type { ResultFinding, ResultSeverity } from '../src/review-results.js';
 import { buildWorkflow, type EffectiveWorkflow, loadWorkflow } from '../src/workflow.js';
 import { evaluatePredicate, highestBlocking } from '../src/workflow-conditions.js';
-import { evaluateSequential, type WorkflowContext, type WorkflowPosition, type WorkflowResult } from '../src/workflow-evaluator.js';
+import {
+  COMMAND_FACTS, COMMAND_KINDS, evaluateCommand, evaluateSequential, isCommandEdge, type WorkflowContext, type WorkflowPosition, type WorkflowResult,
+} from '../src/workflow-evaluator.js';
 import type { Predicate } from '../src/workflow-schema.js';
 
 const BINDINGS = {
@@ -220,4 +222,71 @@ test('evaluation is deterministic and changes none of its inputs; the decision s
   assert.notEqual(first.source, position);
   assert.notEqual(first.source.edgeUses, position.edgeUses);
   assert.notEqual(first.findings, current.findings);
+});
+
+// A workflow whose commands clean and fix are declared by edges from b: clean a forward edge on a
+// pass, fix a capped backward edge on blocking findings reading another command fact too.
+const COMMANDS = ['go', 'other', 'command_clean', 'command_fix', 'command_say'];
+function commanded(): EffectiveWorkflow {
+  return mini([step('a'), step('b'), step('c'), step('d')], [
+    edge('clean_jump', 'b', 'pass', 'd', { when: when('command_clean') }),
+    edge('fix_back', 'b', 'findings', 'a', { when: { all: [when('command_fix'), { not: when('command_say') }] }, cap: 1 }),
+  ], COMMANDS);
+}
+
+test('commands: an undeclared command falls back to the classic one; the classic template declares none', async () => {
+  assert.deepEqual(evaluateCommand(commanded(), at('b'), 'review', context({ results: { b: result('b', 'pass') } })), { kind: 'fallback' });
+  // say is read under the not of fix_back's when: declared, and no edge of its own matches.
+  assert.deepEqual(evaluateCommand(commanded(), at('b'), 'say', context({ results: { b: result('b', 'findings', [finding('major')]) } })), { kind: 'hold' });
+  assert.deepEqual(evaluateCommand(commanded(), at('b'), 'retry', context({ results: { b: result('b', 'pass') } })), { kind: 'fallback' });
+  const workflow = await classic();
+  for (const kind of COMMAND_KINDS) {
+    assert.deepEqual(evaluateCommand(workflow, at('implement'), kind, context({ results: { implement: result('implement', 'pass') } })), { kind: 'fallback' });
+  }
+  assert.deepEqual(COMMAND_FACTS, {
+    say: 'command_say', fix: 'command_fix', clean: 'command_clean', review: 'command_review', accept: 'command_accept', settle: 'command_settle', simplify: 'command_simplify', retry: 'command_retry',
+  });
+  assert.throws(() => evaluateCommand(commanded(), at('b'), 'toString' as never, context()), /not one a workflow routes/);
+});
+
+test('commands: a declared command takes its edge from the cursor on the current attempt\'s result; its fact alone is true in the copied facts', () => {
+  const workflow = commanded();
+  const pass = context({ results: { b: result('b', 'pass') } });
+  assert.deepEqual(evaluateCommand(workflow, at('b'), 'clean', pass), {
+    kind: 'decision', decision: { source: at('b'), findings: [], iterationDelta: 0, kind: 'advance', to: 'd', rule: { kind: 'edge', edgeId: 'clean_jump', edgeIndex: 0 } },
+  });
+  // The other command facts are cleared even when the caller's facts set them.
+  const blocking = context({ facts: { command_say: true, command_clean: true }, results: { b: result('b', 'findings', [finding('major')]) } });
+  assert.deepEqual(evaluateCommand(workflow, at('b'), 'fix', blocking), {
+    kind: 'decision',
+    decision: { source: at('b'), findings: [finding('major')], iterationDelta: 1, incrementEdgeIndex: 1, kind: 'back', to: 'a', rule: { kind: 'edge', edgeId: 'fix_back', edgeIndex: 1 } },
+  });
+  // The cap of a command edge applies as any edge's.
+  const used = at('b', 'a1', { edgeUses: { 1: 1 } });
+  assert.deepEqual(evaluateCommand(workflow, used, 'fix', blocking), {
+    kind: 'decision', decision: { source: used, findings: [finding('major')], iterationDelta: 0, kind: 'needs_human', at: 'b', reason: { code: 'edge_cap', edgeId: 'fix_back', edgeIndex: 1, cap: 1 } },
+  });
+});
+
+test('commands: a declared miss holds: another status, no result, another attempt\'s result, another node, an attempt not begun', () => {
+  const workflow = commanded();
+  assert.deepEqual(evaluateCommand(workflow, at('b'), 'clean', context({ results: { b: result('b', 'findings', [finding('blocker')]) } })), { kind: 'hold' });
+  assert.deepEqual(evaluateCommand(workflow, at('b'), 'clean', context()), { kind: 'hold' });
+  assert.deepEqual(evaluateCommand(workflow, at('b'), 'clean', context({ results: { b: result('b', 'pass', [], 'a0') } })), { kind: 'hold' });
+  assert.deepEqual(evaluateCommand(workflow, at('c'), 'clean', context({ results: { c: result('c', 'pass'), b: result('b', 'pass') } })), { kind: 'hold' });
+  assert.deepEqual(evaluateCommand(workflow, at('b', null), 'clean', context({ results: { b: result('b', 'pass') } })), { kind: 'hold' });
+  // A pass takes no backward command edge: fix is declared, so it holds.
+  assert.deepEqual(evaluateCommand(workflow, at('b'), 'fix', context({ results: { b: result('b', 'pass') } })), { kind: 'hold' });
+});
+
+test('commands: the result routing never takes a command edge, whatever the facts say', () => {
+  const workflow = commanded();
+  const facts = { command_clean: true, command_fix: true, command_say: false };
+  assert.deepEqual(evaluateSequential(workflow, at('b'), result('b', 'pass'), context({ facts })), { source: at('b'), findings: [], iterationDelta: 0, kind: 'advance', to: 'c', rule: { kind: 'sequential' } });
+  assert.deepEqual(evaluateSequential(workflow, at('b'), result('b', 'findings', [finding('blocker')]), context({ facts })), {
+    source: at('b'), findings: [finding('blocker')], iterationDelta: 0, kind: 'needs_human', at: 'b', reason: { code: 'unhandled_result' },
+  });
+  assert.equal(isCommandEdge(workflow.transitions![1]!), true);
+  assert.equal(isCommandEdge(workflow.transitions![1]!, 'say'), true);
+  assert.equal(isCommandEdge(workflow.transitions![1]!, 'clean'), false);
 });

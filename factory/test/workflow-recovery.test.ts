@@ -566,3 +566,105 @@ test('a session report of an earlier attempt of the step is refused; the newer a
   // The latest attempt may report a newer handle.
   assert.deepEqual((await store.recordSession(second, { provider: 'claude', sourceStepId: 'a', reference: 'session-2b' })).sessions.claude?.a, { attempt: second, reference: 'session-2b' });
 });
+
+// a, then a parallel group of c1 (Claude) and c2 (Codex), then z.
+function grouped(): EffectiveWorkflow {
+  const template = {
+    schema_version: 1, id: 'grouped', bindings: BINDINGS, limits: OPEN,
+    flow: {
+      id: 'root', kind: 'sequential', children: [
+        { id: 'a', executor: 'claude', action: 'think' },
+        { id: 'grp', kind: 'parallel', join: 'all_pass', children: [{ id: 'c1', executor: 'claude', action: 'think' }, { id: 'c2', executor: 'codex', action: 'gate' }] },
+        { id: 'z', executor: 'claude', action: 'think' },
+      ],
+    },
+  };
+  return buildWorkflow('grouped', JSON.stringify(template)).workflow;
+}
+
+test('a partial join replayed: the settled child kept, the interrupted one replaced once without a failure, its usage settled once; the join decided once', async () => {
+  const store = await job(grouped());
+  const a = readyAt(await recover(store), 'a');
+  await store.completeAttempt({ stepId: 'a', attempt: a, status: 'pass', findings: [] }, { claude: 0.1 });
+  const group = readyAt(await recover(store), 'grp');
+  const begun = await store.beginJoin({ groupId: 'grp', groupAttempt: group, childIds: ['c1', 'c2'] }, '2026-12-12T12:00:01.000Z', (id) => (id === 'c2' ? ['codex'] : ['claude']));
+  const { c1, c2 } = begun.joins![group]!.childAttempts as { c1: string; c2: string };
+  await store.completeChild(group, { stepId: 'c1', attempt: c1, status: 'pass', findings: [] }, [], { claude: 0.2 });
+  // The runner died while c2 ran: replayed, c1 kept, c2 replaced, its reported usage counted once.
+  const replayed = await recover(store, { interruptedUsage: { attempt: c2, usage: { codex: 100 } } });
+  assert.equal(replayed.kind, 'children', JSON.stringify(replayed));
+  const { children } = replayed as { children: { childId: string; attempt: string }[] };
+  assert.equal(children.length, 1);
+  assert.equal(children[0]!.childId, 'c2');
+  const next = children[0]!.attempt;
+  assert.notEqual(next, c2);
+  let checkpoint = checkpointOf(replayed);
+  assert.equal(checkpoint.attempts[c2]!.disposition, 'interrupted');
+  assert.equal(checkpoint.attempts[c1]!.disposition, 'completed');
+  assert.deepEqual(checkpoint.usage, { claude_usd: { total: 0.30000000000000004, complete: true }, codex_tokens: { total: 100, complete: true } });
+  assert.deepEqual([checkpoint.counters, checkpoint.decisions.applied.filter((id) => id.startsWith('join:'))], [{ iterations: 0, edgeUses: {} }, []]);
+  // The same usage offered again for the old attempt is not counted again.
+  const again = await recover(store, { interruptedUsage: { attempt: c2, usage: { codex: 100 } } });
+  const newest = (again as { children: { attempt: string }[] }).children[0]!.attempt;
+  assert.equal(checkpointOf(again).usage.codex_tokens.total, 100);
+  await store.completeChild(group, { stepId: 'c2', attempt: newest, status: 'pass', findings: [] }, [], { codex: 50 });
+  const joined = await recover(store);
+  const z = readyAt(joined, 'z');
+  checkpoint = checkpointOf(joined);
+  assert.equal(checkpoint.attempts[group]!.disposition, 'completed');
+  assert.deepEqual(checkpoint.decisions.applied.filter((id) => id.startsWith('join:')), [`join:${group}`]);
+  assert.equal(checkpoint.usage.codex_tokens.total, 150);
+  assert.equal(checkpoint.attempts[z]!.disposition, 'active');
+});
+
+test('steps owned elsewhere: an active attempt, a join with an unsettled child, is left (running) with no byte changed; a position without an attempt is allocated none (dispatch); a settled join still decides', async () => {
+  const store = await job(grouped());
+  const elsewhere = { ownedElsewhere: true };
+  const dispatched = await recover(store, elsewhere);
+  assert.deepEqual([dispatched.kind, (dispatched as { stepId: string }).stepId], ['dispatch', 'a']);
+  assert.deepEqual(checkpointOf(dispatched).attempts, {});
+  const a = readyAt(await recover(store), 'a');
+  const bytes = await bytesOf(store);
+  const running = await recover(store, { ...elsewhere, interruptedUsage: { attempt: a, usage: { claude: 1 } } });
+  assert.deepEqual([running.kind, (running as { attempt: string }).attempt], ['running', a]);
+  assert.equal(await bytesOf(store), bytes);
+  await store.completeAttempt({ stepId: 'a', attempt: a, status: 'pass', findings: [] }, {});
+  assert.deepEqual([(await recover(store, elsewhere)).kind], ['dispatch']);
+  const group = readyAt(await recover(store), 'grp');
+  const begun = await store.beginJoin({ groupId: 'grp', groupAttempt: group, childIds: ['c1', 'c2'] }, '2026-12-12T12:00:01.000Z', () => ['claude']);
+  const { c1, c2 } = begun.joins![group]!.childAttempts as { c1: string; c2: string };
+  await store.completeChild(group, { stepId: 'c1', attempt: c1, status: 'pass', findings: [] }, [], {});
+  const joinBytes = await bytesOf(store);
+  assert.equal((await recover(store, elsewhere)).kind, 'running');
+  assert.equal(await bytesOf(store), joinBytes);
+  await store.completeChild(group, { stepId: 'c2', attempt: c2, status: 'pass', findings: [] }, [], {});
+  const joined = await recover(store, elsewhere);
+  assert.deepEqual([joined.kind, (joined as { stepId: string }).stepId], ['dispatch', 'z']);
+  assert.deepEqual(checkpointOf(joined).decisions.applied.filter((id) => id.startsWith('join:')), [`join:${group}`]);
+});
+
+test('a delivery step that did not complete, alone or as a group\'s child, owned elsewhere or not, is never retried: marked interrupted once, the run pinned (delivery)', async () => {
+  for (const ownedElsewhere of [false, true]) {
+    const store = await job(grouped());
+    const a = readyAt(await recover(store), 'a');
+    const outcome = await recover(store, { isDelivery: (stepId) => stepId === 'a', ownedElsewhere, interruptedUsage: { attempt: a, usage: { claude: 0.5 } } });
+    assert.deepEqual([outcome.kind, (outcome as { stepId: string }).stepId, (outcome as { attempt: string }).attempt], ['delivery_interrupted', 'a', a]);
+    const pinned = checkpointOf(outcome);
+    assert.deepEqual([pinned.attempts[a]!.disposition, pinned.superseded, pinned.usage.claude_usd.total, Object.keys(pinned.attempts).length], ['interrupted', 'delivery', 0.5, 1]);
+    // Again: the same outcome, no new attempt, usage counted once.
+    const bytes = await bytesOf(store);
+    const again = await recover(store, { isDelivery: (stepId) => stepId === 'a', ownedElsewhere, interruptedUsage: { attempt: a, usage: { claude: 0.5 } } });
+    assert.equal(again.kind, 'delivery_interrupted');
+    assert.equal(await bytesOf(store), bytes);
+  }
+  const store = await job(grouped());
+  const a = readyAt(await recover(store), 'a');
+  await store.completeAttempt({ stepId: 'a', attempt: a, status: 'pass', findings: [] }, {});
+  const group = readyAt(await recover(store), 'grp');
+  const begun = await store.beginJoin({ groupId: 'grp', groupAttempt: group, childIds: ['c1', 'c2'] }, '2026-12-12T12:00:01.000Z', () => ['claude']);
+  const c2 = begun.joins![group]!.childAttempts.c2!;
+  const child = await recover(store, { isDelivery: (stepId) => stepId === 'c2', ownedElsewhere: true });
+  assert.deepEqual([child.kind, (child as { stepId: string }).stepId, (child as { attempt: string }).attempt], ['delivery_interrupted', 'c2', c2]);
+  const after = checkpointOf(child);
+  assert.deepEqual([after.attempts[c2]!.disposition, after.attempts[group]!.disposition, after.joins![group]!.childAttempts.c2, after.superseded], ['interrupted', 'active', c2, 'delivery']);
+});

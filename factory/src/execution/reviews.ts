@@ -25,7 +25,10 @@ import { acceptedBefore, actedVerdict, decide, eachRecord, type Verdict, REVIEWE
 import { type DenialScope, gateWrapperFor, type PathDenials, pathDenials, USER_SETTINGS_WEAKEN_SANDBOX } from '../sandbox-denials.js';
 import { factoryTokens } from '../secrets.js';
 import { jobSkills } from '../skills.js';
-import { changedBetween, type FixFiles, fixNumbers, guardSuggestions, offerMessage, runSimplify, SIMPLIFY_CODE, SIMPLIFY_TITLE, simplifyFix, type SimplifyInput, type SimplifyOutput, simplifyPrompt } from '../simplify.js';
+import { guardSuggestions, offerMessage, runSimplify, SIMPLIFY_CODE, SIMPLIFY_TITLE, simplifyFix, type SimplifyOutput, simplifyPrompt } from '../simplify.js';
+import { checkAcceptable } from './test-step.js';
+import { jobEngine, runEngine } from './workflow-dispatch.js';
+import { simplifyInput } from './workflow-dispatch-adapters.js';
 import { codesWith, codesWithAction, settleCodes, withoutDropped } from '../stops.js';
 import { mayTouch, parseFrontMatter, readTask, TASK_DIR } from '../task-file.js';
 import { TEST_CODES, type TestsRecord } from '../test-command.js';
@@ -206,6 +209,15 @@ export class ReviewsPart {
       return;
     }
     const note = { results: await recordReviewRound(this.#roundDeps, job, round, outcome), iterationResults };
+    // A workflow job's gate (workflow-dispatch-steps.ts): the round's join decides; false: it stopped the job.
+    const gate = async (status: 'pass' | 'findings' | 'needs_human', classic?: { code: string; message: string }): Promise<boolean> => (await this.#settings.steps?.gate(job, 'review', { status }, {
+      ...(classic !== undefined ? { classic } : {}), note, expect: status === 'findings' ? ['fix'] : ['clean'],
+      // A workflow stop of a Fix round keeps the round's ledger, as a classic stop does.
+      ...(outcome.kind === 'fix' ? { beforeStop: () => this.#store.jobs.writeLedger(job.workspace, job.ticket, outcome.ledger) } : {}),
+    }))?.go !== false;
+    if (outcome.kind === 'fix' && !(await gate('findings'))) {
+      return;
+    }
     if (outcome.kind === 'fix') {
       // A gate fix counts in gate_fixes and, after the gate's first, in gate_stalled when its round
       // made no progress; a gate_rounds stop writes no count.
@@ -214,6 +226,9 @@ export class ReviewsPart {
     } else {
       if (outcome.ledger !== undefined) {
         await this.#store.jobs.writeLedger(job.workspace, job.ticket, outcome.ledger);
+      }
+      if (!(await gate(outcome.kind === 'stop' ? 'needs_human' : 'pass', outcome.kind === 'stop' ? { code: outcome.code, message: outcome.message } : undefined))) {
+        return;
       }
       // from: awaiting_review (#round, startReview)
       await (outcome.kind === 'stop' ? this.#store.transition(job, 'needs_human', 'verdict', { code: outcome.code, message: outcome.message }, undefined, note) : this.afterClean(job, outcome.accepted, note));
@@ -366,9 +381,8 @@ export class ReviewsPart {
   async #acceptTests(job: Job, accepted: string[], gate: GateRecord | undefined, kind: 'tests' | 'e2e'): Promise<{ state: JobState; iteration: number; branch: string }> {
     const { workspace: workspaceName, ticket, iteration } = job;
     const record = await this.#store.jobs.readTests(workspaceName, ticket, iteration, kind);
-    if (record === undefined || (record.outcome !== 'failed' && record.outcome !== 'unavailable')) {
-      throw new FactoryError('invalid_state', `sf accept needs a failed run of the ${kind === 'e2e' ? 'e2e command' : 'test command'} on the last iteration (${iteration}); ${record === undefined ? 'it has none' : `its run says ${record.outcome}`}.`);
-    }
+    // On the workflow engine only a proved failure is accepted (test-step.ts).
+    checkAcceptable(record, kind, iteration, runEngine(this.#settings.engine ?? jobEngine, job) === 'workflow');
     const overridden = (await this.#store.jobs.readGateOverride(workspaceName, ticket, iteration)) !== undefined;
     const gateAccepted = claudeReviews(job) && !overridden && gate !== undefined && 'verdict' in gate && actedVerdict(withoutDropped(gate)) === 'clean' ? gate.accepted_sensitive : [];
     const from = record.outcome;
@@ -489,8 +503,9 @@ export class ReviewsPart {
       const worktree = job.worktree;
       const input = await this.#reviewInput(job, worktree, 'claude_review');
       method = input.recorded;
+      const effort = (await this.#settings.steps?.override(job, 'claude_review'))?.effort ?? this.#settings.config.reviewEffort;
       outcome = await runReview(reviewPrompt(input), {
-        cwd: worktree, claudePath: this.#settings.config.claudePath, sandbox: this.#settings.config.sandbox, model: this.#settings.config.reviewModel, effort: this.#settings.config.reviewEffort,
+        cwd: worktree, claudePath: this.#settings.config.claudePath, sandbox: this.#settings.config.sandbox, model: this.#settings.config.reviewModel, effort,
         pathDenials: (sessionTmp) => this.#pathDenials(job, worktree, sessionTmp),
         maxTurns: this.#settings.config.reviewMaxTurns, signal: running.controller.signal, images: this.imageRefs(job, input.task),
         // The session live in events.jsonl.
@@ -673,7 +688,8 @@ export class ReviewsPart {
   // prompt: the only reviewer without the Claude review, else one of the joint round's two.
   async #gate(job: Job, running: RunningReview): Promise<SessionEnd> {
     const { workspace: name, ticket, iteration } = job;
-    const { gate, codexModel, codexEffort } = this.#settings.config;
+    const { gate, codexModel } = this.#settings.config;
+    const codexEffort = (await this.#settings.steps?.override(job, 'codex_gate'))?.effort ?? this.#settings.config.codexEffort;
     const settings = await codexRunSettings({ model: codexModel, effort: codexEffort });
     let outcome: GateOutcome;
     let method: RecordedSkills = { review_method: 'none' };
@@ -823,30 +839,6 @@ export class ReviewsPart {
     this.#runSimplifyPass(job, running, sensitive).catch((error: unknown) => console.error(error));
   }
 
-  // The material of the pass: the factory's copy of the Task file, the final Patch, the ledger and, per
-  // Fix section N, the files iteration N+1 changed against iteration N (their Patches compared).
-  async #simplifyInput(job: Job): Promise<SimplifyInput> {
-    const { workspace, ticket, iteration } = job;
-    const { patch } = await this.#store.jobs.readIteration(workspace, ticket, iteration);
-    const meta = await this.#store.jobs.readMeta(workspace, ticket, iteration);
-    const task = await this.#reviewTask(job);
-    const fixes: FixFiles[] = [];
-    for (const fix of fixNumbers(task)) {
-      let files: string[] | undefined;
-      if (fix >= 1 && fix + 1 <= iteration) {
-        try {
-          const before = (await this.#store.jobs.readIteration(workspace, ticket, fix)).patch.toString('utf8');
-          const after = (await this.#store.jobs.readIteration(workspace, ticket, fix + 1)).patch.toString('utf8');
-          files = changedBetween(before, after);
-        } catch { // an iteration that cannot be read: its files are unknown
-          files = undefined;
-        }
-      }
-      fixes.push({ fix, files });
-    }
-    return { ticket, iteration, task, patch, patchTruncated: meta.patch_truncated, ledger: await this.#store.jobs.readLedger(workspace, ticket), fixes };
-  }
-
   // Runs the pass (the review's session settings: SF_REVIEW_MODEL, SF_REVIEW_MAX_TURNS, the
   // sandbox), then applies its outcome under the lock. Its messages go to events.jsonl redacted, as
   // the review's; a failure message is redacted before it is recorded.
@@ -859,9 +851,11 @@ export class ReviewsPart {
         throw new Error('the job has no worktree');
       }
       const worktree = job.worktree;
-      const input = await this.#simplifyInput(job);
+      // The pass's material (execution/workflow-dispatch-adapters.ts).
+      const input = await simplifyInput(this.#store.jobs, job);
+      const effort = (await this.#settings.steps?.override(job, 'simplify'))?.effort ?? this.#settings.config.reviewEffort;
       outcome = await runSimplify(simplifyPrompt(input), {
-        cwd: worktree, claudePath: this.#settings.config.claudePath, sandbox: this.#settings.config.sandbox, model: this.#settings.config.reviewModel, effort: this.#settings.config.reviewEffort,
+        cwd: worktree, claudePath: this.#settings.config.claudePath, sandbox: this.#settings.config.sandbox, model: this.#settings.config.reviewModel, effort,
         pathDenials: (sessionTmp) => this.#pathDenials(job, worktree, sessionTmp),
         maxTurns: this.#settings.config.reviewMaxTurns, signal: running.controller.signal, images: this.imageRefs(job, input.task),
         onMessage: (message) => this.#sessions.appendLive(job, 'review_message', redactor.reviewMessage(message), SIMPLIFIER),

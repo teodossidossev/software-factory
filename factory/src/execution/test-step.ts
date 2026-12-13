@@ -53,7 +53,7 @@ export interface TestStepPorts {
 }
 
 // The title of the Fix section of a failed test run: ## Fix N: Tests.
-const TESTS_TITLE = 'Tests';
+export const TESTS_TITLE = 'Tests';
 
 // A command in a stop's message: inline code, cut to 200 characters.
 function commandInMessage(command: string): string {
@@ -116,6 +116,21 @@ async function changeCommit(options: CheckWorktreeOptions, tree: string, parent:
 // The stop at the bound of the Tests Fix rounds (tests_failed): the command and how it ended.
 function failedMessage(record: TestsRecord, iteration: number): string {
   return `The workspace's tests still fail after ${TEST_FIX_ROUNDS} Tests Fix rounds: ${commandInMessage(record.command)} (${failureText(record)}) on iteration ${iteration}. Accept the iteration without passing tests (sf accept), or tell the Implementer what to do (sf say).`;
+}
+
+// The Accept of a stop of the test or e2e step needs a failed run of its command on the iteration
+// (invalid_state otherwise). On the classic engine a run that could not happen may be accepted too;
+// on the workflow engine an Accept counts only over a proved failure: an unavailable run (an e2e
+// timeout the port probe reclassified as unavailable included) earns credit only from a new run,
+// so its Accept is refused (sf retry runs it again).
+export function checkAcceptable(record: TestsRecord | undefined, kind: 'tests' | 'e2e', iteration: number, workflow: boolean): asserts record is TestsRecord & { outcome: 'failed' | 'unavailable' } {
+  const what = kind === 'e2e' ? 'e2e command' : 'test command';
+  if (record === undefined || (record.outcome !== 'failed' && record.outcome !== 'unavailable')) {
+    throw new FactoryError('invalid_state', `sf accept needs a failed run of the ${what} on the last iteration (${iteration}); ${record === undefined ? 'it has none' : `its run says ${record.outcome}`}.`);
+  }
+  if (workflow && record.outcome === 'unavailable') {
+    throw new FactoryError('invalid_state', `The ${what} could not run on iteration ${iteration}${record.timed_out === true ? ' (its timeout was found to be the environment\'s)' : ''}; an Accept counts only over a failed run. Run it again with sf retry.`);
+  }
 }
 
 export class TestStep {
@@ -417,6 +432,15 @@ export class TestStep {
       await this.#store.jobs.appendEvent(name, ticket, record.outcome === 'passed' && reused !== undefined && tree !== undefined
         ? { ts: now(), iteration, type: 'tests_reused', run, command: record.command, tree, reused }
         : testsEvent(iteration, run, record));
+      const failed = record.outcome === 'failed' ? await this.#store.jobs.failedTests(name, ticket) : 0;
+      // A workflow job's gate (workflow-dispatch-steps.ts): the tests' child settled; false: it stopped the job.
+      const classic = record.outcome === 'unavailable' ? { code: TESTS_UNAVAILABLE, message: unavailableMessage(record, iteration) }
+        : failed > TEST_FIX_ROUNDS ? { code: TESTS_FAILED, message: failedMessage(record, iteration) } : undefined;
+      const status = record.outcome === 'passed' ? 'pass' : record.outcome === 'unavailable' ? 'needs_human' : 'fail';
+      const failure = record.outcome === 'failed' ? { failedMessage: failedMessage(record, iteration), expect: ['fix'] } : {};
+      if ((await settings.steps?.gate(back, 'tests', { status }, { ...(classic !== undefined ? { classic } : {}), ...failure, note: { results: [`tests-${iteration}.json`] } }))?.go === false) {
+        return;
+      }
       if (record.outcome === 'passed') {
         await context.passed(current, sessions.live.get(key)?.workspace ?? (await settings.resolve(name)));
         return;
@@ -426,7 +450,6 @@ export class TestStep {
         await this.#store.transition(back, 'needs_human', 'tests', { code: TESTS_UNAVAILABLE, message: unavailableMessage(record, iteration) }, undefined, { results: [`tests-${iteration}.json`] });
         return;
       }
-      const failed = await this.#store.jobs.failedTests(name, ticket);
       if (failed > TEST_FIX_ROUNDS) {
         // from: preparing_mr (the test step)
         await this.#store.transition(back, 'needs_human', 'tests', { code: TESTS_FAILED, message: failedMessage(record, iteration) }, undefined, { results: [`tests-${iteration}.json`] });

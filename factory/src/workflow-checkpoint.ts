@@ -26,20 +26,28 @@
 // to its provider's total (Claude in SDK USD, Codex in input plus output tokens), and an expected
 // provider without a reading leaves its total incomplete. A provider no attempt used stays at zero,
 // complete.
-import { resolve, join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { lstat } from 'node:fs/promises';
+import { basename, resolve, join } from 'node:path';
 import { writeFileAtomic } from './atomic.js';
+import { iterationPath } from './decision-records.js';
+import { readOwnBytes } from './decision-settings.js';
 import { FactoryError } from './errors.js';
 import type { Job } from './jobs.js';
 import { liveOwner } from './pid-lock.js';
 import { Redactor } from './redact.js';
-import { attemptId, type ResultFinding, safeLine, safePath, safeText, type Scrub } from './review-results.js';
+import { commandClassic, deliveryResultRef, readDeliveryResult, resultPath, reviewerResultPath } from './review-result-store.js';
+import { attemptId, DELIVERY_STEPS, type DeliveryResult, type DeliveryStep, parseResult, type ResultFinding, type ReviewResult, safeLine, safePath, safeText, type Scrub } from './review-results.js';
 import { lockPath } from './runner.js';
 import { factoryTokens } from './secrets.js';
+import type { CommandSource } from './test-command.js';
 import type { ProviderLimit, WorkflowContext, WorkflowDecision, WorkflowPosition, WorkflowResult } from './workflow-evaluator.js';
 import { place } from './workflow-graph.js';
+import type { ParallelPlan } from './workflow-parallel.js';
+import { isGroup } from './workflow-schema.js';
 import {
-  type AttemptRecord, CHECKPOINT_FILE, type EffectIntent, effectKey, type EffectProof, type EffectReceipt, type EffectRecord, effectSettled, parseCheckpoint, parseDecision, PROVIDERS, receiptMatches, safeArtifactPath,
-  type SessionReference, type Usage, type UsageKey, type WorkflowCheckpointV1,
+  type AcceptRecord, acceptTargets, activeAttempts, type AttemptRecord, type BoundResultRef, CHECKPOINT_FILE, type EffectIntent, effectKey, type EffectProof, type EffectReceipt, type EffectRecord, effectSettled,
+  type JoinRecord, parseCheckpoint, parseDecision, PROVIDERS, receiptMatches, safeArtifactPath, type SessionReference, type Superseded, type Usage, type UsageKey, type WorkflowCheckpointV1,
 } from './workflow-checkpoint-schema.js';
 import { canonical, parseStateJson, readStateBytes, readVerifiedSnapshot, stateError, type VerifiedSnapshot } from './workflow-snapshot.js';
 
@@ -181,23 +189,24 @@ export class WorkflowCheckpointStore {
       if (!samePosition(positionOf(next), expectedPosition) || current?.disposition === 'active' || current?.disposition === 'completed' || next.decisions.pending !== null) {
         throw conflict();
       }
-      let id = attemptId(startedAt);
-      while (Object.hasOwn(next.attempts, id)) {
-        id = attemptId(startedAt);
-      }
+      const id = freshAttempt(next, startedAt);
       next.attempts[id] = { stepId: next.position.stepId, startedAt, usageKeys: [...new Set(usageKeys)], disposition: 'active', artifacts: [] };
       next.position.attempt = id;
       return next;
     });
   }
 
-  // The cursor's active attempt ended without a result: interrupted, its usage settled. Only once
-  // every effect it intended is proven absent (else checkpoint_conflict): an effect that ran, or may
-  // have, is the recovery's to settle first.
+  // An active attempt that may run (the cursor's, or a current child of an active join) ended
+  // without a result: interrupted, its usage settled. Only once every effect it intended is proven
+  // absent (else checkpoint_conflict): an effect that ran, or may have, is the recovery's to settle
+  // first. A group's attempt whose children still run cannot be (malformed).
   interruptAttempt(attempt: string, usage: Usage): Promise<WorkflowCheckpointV1> {
     return this.#change((checkpoint) => {
       const next = existing(checkpoint);
-      const record = activeAttempt(next, attempt);
+      const record = Object.hasOwn(next.attempts, attempt) && activeAttempts(next).has(attempt) ? next.attempts[attempt]! : undefined;
+      if (record === undefined || record.disposition !== 'active') {
+        throw conflict();
+      }
       requireSettled(next, attempt, 'interrupted');
       record.disposition = 'interrupted';
       settle(next, record, usage);
@@ -259,8 +268,10 @@ export class WorkflowCheckpointStore {
   // A decision staged under its stable ID, decided from the current position (else
   // checkpoint_conflict) with no other staged; its findings scrubbed. A wait is never staged: it
   // is decided again until the reset. Staging an applied ID again, or the staged ID with the same
-  // decision, is inert; the staged ID with another decision is checkpoint_conflict.
-  stageDecision(id: string, decision: WorkflowDecision): Promise<WorkflowCheckpointV1> {
+  // decision, is inert; the staged ID with another decision is checkpoint_conflict. accept: the
+  // user's Accept the decision routes, set on the cursor's attempt in the same replacement
+  // (recordAccept's rules).
+  stageDecision(id: string, decision: WorkflowDecision, accept?: AcceptRecord): Promise<WorkflowCheckpointV1> {
     return this.#change((checkpoint, snapshot) => {
       const next = existing(checkpoint);
       if (next.decisions.applied.includes(id)) {
@@ -279,6 +290,9 @@ export class WorkflowCheckpointStore {
       const target = kept.kind === 'needs_human' ? kept.at : kept.to;
       if (target !== null && !nodeIds(snapshot!).has(target)) {
         throw mismatch();
+      }
+      if (accept !== undefined) {
+        applyAccept(next, accept);
       }
       next.decisions.pending = { id, decision: kept };
       return next;
@@ -381,6 +395,144 @@ export class WorkflowCheckpointStore {
     });
   }
 
+  // The run left the workflow for the classic engine (a quick fix, a move): kept once; a later
+  // supersede of either kind is inert.
+  supersede(kind: Superseded): Promise<WorkflowCheckpointV1> {
+    return this.#change((checkpoint) => {
+      const next = existing(checkpoint);
+      if (next.superseded !== undefined) {
+        return undefined;
+      }
+      next.superseded = kind;
+      return next;
+    });
+  }
+
+  // The unified result an active attempt's adapter published, bound to it: the adapter's attempt,
+  // the result's reference (its canonical path for the step, iteration and attempt) and, for a
+  // reused check, its source. The same binding again is inert; another is checkpoint_conflict.
+  bindResult(attempt: string, binding: { adapterAttempt: string; resultRef?: BoundResultRef; sourceRef?: CommandSource }): Promise<WorkflowCheckpointV1> {
+    return this.#change((checkpoint) => {
+      const next = existing(checkpoint);
+      const record = Object.hasOwn(next.attempts, attempt) ? next.attempts[attempt]! : undefined;
+      if (record === undefined || record.disposition !== 'active' || !activeAttempts(next).has(attempt)) {
+        throw conflict();
+      }
+      const { adapterAttempt, resultRef, sourceRef } = binding;
+      if (resultRef !== undefined && resultRef.path !== canonicalResultPath(resultRef.step, resultRef.iteration, resultRef.attempt)) {
+        throw malformed();
+      }
+      const wanted = { adapterAttempt, ...(resultRef !== undefined ? { resultRef: { ...resultRef } } : {}), ...(sourceRef !== undefined ? { sourceRef: { ...sourceRef } } : {}) };
+      const had = { adapterAttempt: record.adapterAttempt, resultRef: record.resultRef, sourceRef: record.sourceRef };
+      if (record.adapterAttempt !== undefined) {
+        if (canonical(had) === canonical({ adapterAttempt, resultRef, sourceRef })) {
+          return undefined;
+        }
+        throw conflict();
+      }
+      Object.assign(record, wanted);
+      return next;
+    });
+  }
+
+  // The user's Accept over the cursor's completed attempt, recorded with the routing it authorizes:
+  // its target is the attempt's own adapter result or a joined child's (acceptTargets), else
+  // checkpoint_conflict. The same Accept again is inert; another is checkpoint_conflict.
+  recordAccept(accept: AcceptRecord): Promise<WorkflowCheckpointV1> {
+    return this.#change((checkpoint) => {
+      const next = existing(checkpoint);
+      return applyAccept(next, accept) ? next : undefined;
+    });
+  }
+
+  // The children of the cursor's active parallel group attempt begun: the planned children (the
+  // group's direct children eligible at entry, in declaration order, as src/workflow-parallel.ts
+  // planned them) each given a fresh active attempt. Once per group attempt: a plan already
+  // recorded is returned unchanged when it is the same, else checkpoint_conflict.
+  beginJoin(plan: ParallelPlan, startedAt: string, usageKeys: (childId: string) => readonly UsageKey[]): Promise<WorkflowCheckpointV1> {
+    return this.#change((checkpoint, snapshot) => {
+      const next = existing(checkpoint);
+      const group = next.position.attempt;
+      if (group === null || plan.groupAttempt !== group || plan.groupId !== next.position.stepId || next.attempts[group]?.disposition !== 'active') {
+        throw conflict();
+      }
+      const joins = next.joins ?? {};
+      if (Object.hasOwn(joins, group)) {
+        if (canonical(joins[group]!.plan) === canonical(plan)) {
+          return undefined;
+        }
+        throw conflict();
+      }
+      if (!planFits(snapshot!, plan)) {
+        throw mismatch();
+      }
+      const childAttempts: Record<string, string> = {};
+      for (const childId of plan.childIds) {
+        const id = freshAttempt(next, startedAt);
+        next.attempts[id] = { stepId: childId, startedAt, usageKeys: [...new Set(usageKeys(childId))], disposition: 'active', artifacts: [] };
+        childAttempts[childId] = id;
+      }
+      next.joins = { ...joins, [group]: { plan: { groupId: plan.groupId, groupAttempt: group, childIds: [...plan.childIds] }, childAttempts, completions: [] } };
+      return next;
+    });
+  }
+
+  // A child of an active join completed with its result (of the child's current attempt, else
+  // checkpoint_conflict) and its descendants' latest results: the child attempt completed, its
+  // usage settled, its result kept scrubbed and its completion added, in one replacement.
+  completeChild(groupAttempt: string, result: WorkflowResult, descendantResults: readonly WorkflowResult[], usage: Usage, metadata: CompletionMetadata = {}): Promise<WorkflowCheckpointV1> {
+    return this.#change((checkpoint, snapshot) => {
+      const next = existing(checkpoint);
+      const join = activeJoin(next, groupAttempt);
+      const record = next.attempts[result.attempt];
+      if (join.childAttempts[result.stepId] !== result.attempt || record === undefined || record.disposition !== 'active') {
+        throw conflict();
+      }
+      if (!joinFits(snapshot!, { plan: join.plan, completions: [{ groupAttempt, result, descendantResults }] })) {
+        throw mismatch();
+      }
+      requireSettled(next, result.attempt, 'completed');
+      const artifacts = [...(metadata.artifacts ?? [])];
+      if (!artifacts.every(safeArtifactPath)) {
+        throw malformed();
+      }
+      record.disposition = 'completed';
+      record.artifacts = [...new Set([...record.artifacts, ...artifacts])];
+      settle(next, record, usage);
+      const kept = scrubResult(result, this.#scrub);
+      next.results[result.stepId] = kept;
+      join.completions.push({ groupAttempt, result: kept, descendantResults: descendantResults.map((each) => scrubResult(each, this.#scrub)) });
+      if (metadata.facts !== undefined) {
+        next.context.facts = { ...next.context.facts, ...metadata.facts };
+      }
+      return next;
+    });
+  }
+
+  // A child of an active join that ended without a result: interrupted with its usage settled
+  // (only once every effect it intended is proven absent), and given a new active attempt in its
+  // place, no failure recorded and nothing charged. An interrupted child is only replaced.
+  replaceChild(groupAttempt: string, childId: string, startedAt: string, usage: Usage, usageKeys: readonly UsageKey[]): Promise<WorkflowCheckpointV1> {
+    return this.#change((checkpoint) => {
+      const next = existing(checkpoint);
+      const join = activeJoin(next, groupAttempt);
+      const current = Object.hasOwn(join.childAttempts, childId) ? join.childAttempts[childId]! : undefined;
+      const record = current === undefined ? undefined : next.attempts[current];
+      if (current === undefined || record === undefined || record.disposition === 'completed') {
+        throw conflict();
+      }
+      if (record.disposition === 'active') {
+        requireSettled(next, current, 'interrupted');
+        record.disposition = 'interrupted';
+        settle(next, record, usage);
+      }
+      const id = freshAttempt(next, startedAt);
+      next.attempts[id] = { stepId: childId, startedAt, usageKeys: [...new Set(usageKeys)], disposition: 'active', artifacts: [] };
+      join.childAttempts = { ...join.childAttempts, [childId]: id };
+      return next;
+    });
+  }
+
   // The state: the verified snapshot, and the checkpoint verified against it with the bytes read.
   async #read(): Promise<State> {
     const snapshot = await readVerifiedSnapshot(this.jobDir);
@@ -394,8 +546,12 @@ export class WorkflowCheckpointStore {
     const checkpoint = parseCheckpoint(parseStateJson(bytes, 'checkpoint'));
     const nodes = nodeIds(snapshot);
     if (checkpoint.workspace !== this.#job.workspace || checkpoint.ticket !== this.#job.ticket || checkpoint.created_at !== this.#job.created_at || checkpoint.snapshot_digest !== snapshot.digest
-      || !nodes.has(checkpoint.position.stepId) || !Object.values(checkpoint.attempts).every((record) => nodes.has(record.stepId)) || !Object.keys(checkpoint.results).every((stepId) => nodes.has(stepId))) {
+      || !nodes.has(checkpoint.position.stepId) || !Object.values(checkpoint.attempts).every((record) => nodes.has(record.stepId)) || !Object.keys(checkpoint.results).every((stepId) => nodes.has(stepId))
+      || !Object.values(checkpoint.joins ?? {}).every((join) => joinFits(snapshot, join))) {
       throw mismatch();
+    }
+    if (!Object.values(checkpoint.attempts).every((record) => record.resultRef === undefined || record.resultRef.path === canonicalResultPath(record.resultRef.step, record.resultRef.iteration, record.resultRef.attempt))) {
+      throw malformed();
     }
     return { snapshot, checkpoint, bytes };
   }
@@ -426,6 +582,142 @@ export class WorkflowCheckpointStore {
 // Every node ID of the snapshot's workflow.
 function nodeIds(snapshot: VerifiedSnapshot): Set<string> {
   return new Set(place(snapshot.payload.workflow.flow).map((placed) => placed.node.id));
+}
+
+// The Accept set on the cursor's completed attempt (recordAccept's rules): true when set, false when
+// the same one is there already; checkpoint_conflict for another target or another Accept.
+function applyAccept(checkpoint: WorkflowCheckpointV1, accept: AcceptRecord): boolean {
+  const attempt = checkpoint.position.attempt;
+  const record = attempt === null ? undefined : checkpoint.attempts[attempt];
+  if (attempt === null || record === undefined || record.disposition !== 'completed' || !acceptTargets(checkpoint, attempt).has(accept.targetAttempt)) {
+    throw conflict();
+  }
+  if (record.accept !== undefined) {
+    if (canonical(record.accept) === canonical(accept)) {
+      return false;
+    }
+    throw conflict();
+  }
+  record.accept = { at: accept.at, code: accept.code, targetAttempt: accept.targetAttempt };
+  return true;
+}
+
+// A fresh attempt id of the start, one the checkpoint has not allocated.
+function freshAttempt(checkpoint: WorkflowCheckpointV1, startedAt: string): string {
+  let id = attemptId(startedAt);
+  while (Object.hasOwn(checkpoint.attempts, id)) {
+    id = attemptId(startedAt);
+  }
+  return id;
+}
+
+// The join of a group attempt that may run (activeAttempts); checkpoint_conflict otherwise.
+function activeJoin(checkpoint: WorkflowCheckpointV1, groupAttempt: string): JoinRecord {
+  const join = checkpoint.joins !== undefined && Object.hasOwn(checkpoint.joins, groupAttempt) ? checkpoint.joins[groupAttempt] : undefined;
+  if (join === undefined || checkpoint.attempts[groupAttempt]?.disposition !== 'active' || !activeAttempts(checkpoint).has(groupAttempt)) {
+    throw conflict();
+  }
+  return join;
+}
+
+// Whether a join is its group's in the snapshot: a parallel group whose direct children the plan
+// names, each once, in declaration order, and each completion's descendant results of proper
+// descendants of its child.
+function joinFits(snapshot: VerifiedSnapshot, join: Pick<JoinRecord, 'plan' | 'completions'>): boolean {
+  const placed = place(snapshot.payload.workflow.flow);
+  const byId = new Map(placed.map((each) => [each.node.id, each]));
+  const inSubtree = (id: string, ancestor: string): boolean => {
+    const node = byId.get(id);
+    const root = byId.get(ancestor);
+    return node !== undefined && root !== undefined && node !== root && node.entry >= root.entry && node.exit <= root.exit;
+  };
+  return planFits(snapshot, join.plan)
+    && join.completions.every((completion) => completion.descendantResults.every((descendant) => inSubtree(descendant.stepId, completion.result.stepId)));
+}
+
+// Whether a plan is its group's in the snapshot: a parallel group whose direct children the plan
+// names, each once, in declaration order.
+function planFits(snapshot: VerifiedSnapshot, plan: ParallelPlan): boolean {
+  const node = place(snapshot.payload.workflow.flow).find((placed) => placed.node.id === plan.groupId)?.node;
+  if (node === undefined || !isGroup(node) || node.kind !== 'parallel') {
+    return false;
+  }
+  const order = node.children.map((child) => child.id);
+  let previous = -1;
+  for (const childId of plan.childIds) {
+    const index = order.indexOf(childId);
+    if (index <= previous) {
+      return false;
+    }
+    previous = index;
+  }
+  return true;
+}
+
+// The canonical path, relative to the job's folder, of a step's unified result at an iteration and
+// attempt (src/review-result-store.ts's helpers); undefined for a step whose results are not the
+// job's (a Task check).
+export function canonicalResultPath(step: BoundResultRef['step'], iteration: number, attempt: string): string | undefined {
+  switch (step) {
+    case 'claude_review':
+    case 'codex_gate':
+      return reviewerResultPath(step, iteration, attempt);
+    case 'last_review':
+      return iterationPath(iteration, basename(resultPath('last-review.json', attempt)));
+    case 'simplify':
+      return iterationPath(iteration, basename(resultPath('simplify.json', attempt)));
+    case 'tests':
+    case 'e2e':
+    case 'merge_check':
+      return basename(resultPath(commandClassic('', step, iteration), attempt));
+    case 'implementer':
+      return `implementer.result-${attempt}.json`;
+    case 'mr_text':
+    case 'commit':
+    case 'handover':
+    case 'push':
+      return deliveryResultRef(step, attempt).path;
+    case 'task_check':
+      return undefined;
+  }
+}
+
+// The unified result a bound reference names, read back: only at its canonical path, through
+// directories of their own from the job's folder (no symbolic link), from a regular file opened
+// without following one, whose bytes' lowercase SHA-256 is the reference's, and which parses as a
+// result of the reference's step, iteration and attempt (a delivery step's through
+// readDeliveryResult too). Undefined otherwise; never throws.
+export async function readBoundResult(jobDir: string, ref: BoundResultRef): Promise<ReviewResult | DeliveryResult | undefined> {
+  try {
+    if (ref.path !== canonicalResultPath(ref.step, ref.iteration, ref.attempt) || !/^[0-9a-f]{64}$/.test(ref.sha256)) {
+      return undefined;
+    }
+    const parts = ref.path.split('/');
+    let dir = jobDir;
+    for (const part of [undefined, ...parts.slice(0, -1)]) {
+      dir = part === undefined ? dir : join(dir, part);
+      const found = await lstat(dir);
+      if (found.isSymbolicLink() || !found.isDirectory()) {
+        return undefined;
+      }
+    }
+    const bytes = await readOwnBytes(join(jobDir, ref.path));
+    if (bytes === undefined || createHash('sha256').update(bytes).digest('hex') !== ref.sha256) {
+      return undefined;
+    }
+    const value: unknown = JSON.parse(bytes.toString('utf8'));
+    const delivery = (DELIVERY_STEPS as readonly string[]).includes(ref.step) ? ref.step as DeliveryStep : undefined;
+    const result = delivery === undefined ? parseResult(value) : parseResult(value, [delivery]);
+    if (result === undefined || result.step !== ref.step || result.iteration !== ref.iteration || result.attempt !== ref.attempt) {
+      return undefined;
+    }
+    if (delivery !== undefined) {
+      return (await readDeliveryResult(jobDir, { attempt: ref.attempt, path: ref.path }, delivery, ref.iteration)) === undefined ? undefined : result;
+    }
+    return result;
+  } catch { // a missing, linked or malformed sidecar binds nothing: the caller treats it as invalid
+    return undefined;
+  }
 }
 
 // The checkpoint a change other than initialize needs; checkpoint_conflict without one.

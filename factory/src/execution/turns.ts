@@ -39,6 +39,7 @@ import { evidenceLines } from './evidence-lines.js';
 import { createImplementerSession } from './implementer-adapter.js';
 import { changeNote, type FixPack, freshFixPrompt, implementCommand, readJobFindings } from './prompts.js';
 import { exists, type FixOptions, type Live } from './shared.js';
+import { pinClassic } from './workflow-dispatch-recovery.js';
 import { recordSay } from '../user-actions.js';
 
 type Success = Extract<IdleOutcome, { ok: true }>;
@@ -206,9 +207,16 @@ export class TurnsPart {
         const { job: published, changes } = await this.publish(based, live, outcome, await buildPatch(live.cwd, based.base_commit!), []);
         // The Report's answers to the last Fix go into the ledger; an escalation stops the job.
         const escalated = await this.#answerFix(published, live.cwd, outcome.text);
-        if (escalated.length > 0) {
+        // A workflow job's gate (execution/workflow-dispatch-steps.ts): the turn's step settled and the
+        // next decided; false when the workflow stopped the job (its stop, or the escalation's).
+        const escalation = escalated.length > 0 ? { code: 'escalated', message: escalationMessage(escalated) } : undefined;
+        const stop = { ...(escalation !== undefined ? { classic: escalation } : {}), lines: [notificationLine(changes)], note, expect: ['claude_review', 'codex_gate'] };
+        if ((await this.#settings.steps?.gate(published, 'turn', { status: escalation === undefined ? 'pass' : 'needs_human' }, stop))?.go === false) {
+          return;
+        }
+        if (escalation !== undefined) {
           // from: working (#idle: preparing_mr went to mrIdle)
-          await this.#store.transition(published, 'needs_human', 'publish', { code: 'escalated', message: escalationMessage(escalated) }, [notificationLine(changes)], note);
+          await this.#store.transition(published, 'needs_human', 'publish', escalation, [notificationLine(changes)], note);
           return;
         }
         // from: working (#idle: preparing_mr went to mrIdle)
@@ -421,15 +429,17 @@ export class TurnsPart {
     const free = job;
     await this.#locks.gitLocked(workspaceName, () => checkBranchFree(workspace.workCheckout, free.worktree, free.branch, ticket));
     // A fresh fix round gives the images the Task file refers to now, read as a Resume reads them:
-    // one that cannot be used refuses the Fix (attachment_invalid) before anything is written.
-    const images = job.fix_session === 'fresh' ? await resolveTaskImages(workspace.workCheckout, ticket, await readTask(workspace, ticket)) : undefined;
+    // one that cannot be used refuses the Fix (attachment_invalid) before anything is written. Fresh:
+    // the workflow Fix step's session (workflow-dispatch-steps.ts), else fix_session.
+    const fresh = (await this.#settings.steps?.override(job, 'fix'))?.fresh ?? job.fix_session === 'fresh';
+    const images = fresh ? await resolveTaskImages(workspace.workCheckout, ticket, await readTask(workspace, ticket)) : undefined;
     if (job.state === 'ready_for_human_review') {
       job = await this.#reopen(job, workspace);
     }
     const fix = job.iteration;
     // A change made while the job was paused, before the factory's own Fix section; a fresh fix
     // round gives none.
-    const change = job.task_sha256 === undefined || job.worktree === null || job.fix_session === 'fresh' ? undefined : await this.#peers.control.taskChange(workspace, job);
+    const change = job.task_sha256 === undefined || job.worktree === null || fresh ? undefined : await this.#peers.control.taskChange(workspace, job);
     await appendFix(workspace, ticket, fix, content, title, { record: (sha256) => this.#history.append(workspaceName, ticket, { kind: 'fix_added', by: byUser ? 'you' : 'factory', sha256, fix }) });
     if (ledger !== undefined) {
       await this.#store.jobs.writeLedger(workspaceName, ticket, ledger);
@@ -444,7 +454,7 @@ export class TurnsPart {
     const command = implementCommand(ticket, (await jobSkills(this.#settings.config.stateDir, this.#store.jobs.eventsPath(workspaceName, ticket))).roles.implementer, fix);
     let first = this.withChange(command, ticket, change);
     let blocks: ImageRef[] | undefined;
-    if (job.fix_session === 'fresh') {
+    if (fresh) {
       // A new session reads the Task file as it is now: no change note; its images, as it refers to
       // them now, go as blocks.
       job = await this.#currentImages(await this.#endSessionForFix(job), images ?? []);
@@ -615,16 +625,19 @@ export class TurnsPart {
       const restart: Pick<Job, 'stalled_fixes' | 'gate_stalled' | 'gate_budget_from'> = restarts ? { stalled_fixes: 0, gate_stalled: 0, gate_budget_from: job.gate_tokens } : {};
       const workspace = this.#sessions.live.get(`${workspaceName}/${ticket}`)?.workspace ?? (await this.#settings.resolve(workspaceName));
       const record = quick ? await quickFixRecord(job, workspace.workCheckout, await this.#store.jobs.readMeta(workspaceName, ticket, job.iteration)) : undefined;
+      // A quick fix's run is the classic engine's from its first change on: pinned after the runner
+      // guards before it, just before Ask for changes or the worktree attached again.
+      const pin = (current: Job): Promise<Job> => (quick ? pinClassic({ store: this.#store, locks: this.#locks, settings: this.#settings }, current, 'quick_fix') : Promise.resolve(current));
       if (job.state === 'handed_over') {
         // Ask for changes: the checkout's state back into the job; by hand, so the run queue's
         // limit does not apply.
-        job = await this.#peers.handover.askForChanges(job, workspace);
+        job = await this.#peers.handover.askForChanges(await pin(job), workspace);
       }
       // No turn while the user's checkout holds the branch, before anything else is written.
       const free = job;
       await this.#locks.gitLocked(workspaceName, () => checkBranchFree(workspace.workCheckout, free.worktree, free.branch, ticket));
       if (job.state === 'ready_for_human_review') {
-        job = await this.#reopen(job, workspace);
+        job = await this.#reopen(await pin(job), workspace);
       }
       // A commit prepared before this turn is never pushed.
       if (job.prepared_commit !== null) {

@@ -13,7 +13,9 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import type { Config } from '../src/config.js';
 import type { RunningReview } from '../src/execution/shared.js';
-import { TestStep } from '../src/execution/test-step.js';
+import { checkAcceptable, TestStep } from '../src/execution/test-step.js';
+import { checkCommandEvidence, readCommandCheck } from '../src/execution/workflow-command-adapters.js';
+import { FactoryError } from '../src/errors.js';
 import { type IterationMeta, type Job, JobStore } from '../src/jobs.js';
 import type { Workspace } from '../src/registry.js';
 import { jobReviewResults } from '../src/review-result-store.js';
@@ -30,7 +32,8 @@ const BASE = 'b'.repeat(40);
 // superseded: the job read at the run's end is another one (same ticket, created later): the run
 // ends there, no record, no event, no result. results: the unified results written to the job's
 // directory (jobs-state/jobs/app/T-1).
-async function unbuildable(jobBase: string, metaBase: string, superseded = false): Promise<{ error: { code: string; message: string } | undefined; written: TestsRecord[]; events: Array<Record<string, unknown>>; reviews: number; results: ReviewResult[] }> {
+// inspect: run before the folder goes, with the real job store, the job and the records written.
+async function unbuildable(jobBase: string, metaBase: string, superseded = false, inspect?: (store: JobStore, job: Job, written: TestsRecord[]) => Promise<void>): Promise<{ error: { code: string; message: string } | undefined; written: TestsRecord[]; events: Array<Record<string, unknown>>; reviews: number; results: ReviewResult[] }> {
   const root = await mkdtemp(join(tmpdir(), 'sf-test-step-'));
   try {
     await writeFile(join(root, 'file'), '');
@@ -71,6 +74,7 @@ async function unbuildable(jobBase: string, metaBase: string, superseded = false
     const error = await transition;
     // Past the end: anything the run still wrote is on disk.
     await new Promise((resolve) => setTimeout(resolve, 100));
+    await inspect?.(store, job, written);
     return { error, written, events, reviews: reviews.size, results: await jobReviewResults(store, { workspace: 'app', ticket: 'T-1', iteration: 1 }) };
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -107,6 +111,51 @@ test('a run whose sandbox cannot be built after its tree is known is unavailable
 test('a run whose job was replaced by the time it ended (superseded) leaves no record, no event and no unified result', async () => {
   const { error, written, events, results } = await unbuildable(BASE, BASE, true);
   assert.deepEqual([error, written, events, results], [undefined, [], [], []]);
+});
+
+test('an Accept needs a failed run; the classic engine accepts an unavailable one, the workflow engine refuses it (invalid_state), a reclassified e2e timeout too', () => {
+  const failed = { command: 'npm test', started_at: '2026-12-04T00:00:00.000Z', ended_at: '2026-12-04T00:01:00.000Z', outcome: 'failed' } as TestsRecord;
+  const unavailable = { ...failed, outcome: 'unavailable', reason: 'the backend is down' } as TestsRecord;
+  const refused = (record: TestsRecord | undefined, kind: 'tests' | 'e2e', workflow: boolean, message: RegExp): void => assert.throws(
+    () => checkAcceptable(record, kind, 3, workflow),
+    (error: unknown) => error instanceof FactoryError && error.code === 'invalid_state' && message.test(error.message),
+  );
+  for (const workflow of [false, true]) {
+    assert.doesNotThrow(() => checkAcceptable(failed, 'tests', 3, workflow));
+    assert.doesNotThrow(() => checkAcceptable(failed, 'e2e', 3, workflow));
+    refused(undefined, 'tests', workflow, /^sf accept needs a failed run of the test command on the last iteration \(3\); it has none\.$/u);
+    refused({ ...failed, outcome: 'passed' }, 'e2e', workflow, /e2e command .* its run says passed\.$/u);
+    refused({ ...failed, outcome: 'accepted_failing', accepted_from: 'failed' } as TestsRecord, 'tests', workflow, /its run says accepted_failing\.$/u);
+  }
+  assert.doesNotThrow(() => checkAcceptable(unavailable, 'tests', 3, false));
+  assert.doesNotThrow(() => checkAcceptable({ ...unavailable, timed_out: true }, 'e2e', 3, false));
+  refused(unavailable, 'tests', true, /^The test command could not run on iteration 3; an Accept counts only over a failed run\. Run it again with sf retry\.$/u);
+  refused({ ...unavailable, timed_out: true }, 'e2e', true, /^The e2e command could not run on iteration 3 \(its timeout was found to be the environment's\); an Accept counts only over a failed run/u);
+});
+
+test('the unavailable run\'s proof: its own command and tree read it as unavailable, never floor-eligible; another command or tree is a proof gap; an Accept over it earns no credit and cites no evidence', async () => {
+  const checks: unknown[] = [];
+  await unbuildable(BASE, BASE, false, async (store, job, written) => {
+    const attachment = written[1]!;
+    await store.writeTests('app', 'T-1', 1, attachment);
+    const attempt = (attachment.workflow_result as { attempt: string }).attempt;
+    const real = { ...job, base_commit: BASE } as Job;
+    const own = await readCommandCheck(store, real, 'tests', TREE, 'exit 0', 'completion', attempt);
+    checks.push([own.disposition, own.result?.status, typeof own.reason, own.floorEligible]);
+    checks.push((await readCommandCheck(store, real, 'tests', TREE, 'exit 1', 'completion', attempt)).reason);
+    checks.push((await readCommandCheck(store, real, 'tests', 'd'.repeat(40), 'exit 0', 'completion', attempt)).reason);
+    checks.push((await readCommandCheck(store, real, 'tests', TREE, 'exit 0', 'completion', '20261204T000000000Z-00000000')).reason);
+    await store.writeTests('app', 'T-1', 1, { ...attachment, outcome: 'accepted_failing', accepted_at: '2026-12-04T01:00:00.000Z', accepted_from: 'unavailable' });
+    const accepted = await readCommandCheck(store, real, 'tests', TREE, 'exit 0', 'completion', attempt);
+    checks.push([accepted.disposition, accepted.result?.status, accepted.floorEligible]);
+    checks.push(await checkCommandEvidence(store, real, [accepted]));
+  });
+  assert.deepEqual(checks, [
+    ['unavailable', 'needs_human', 'string', false],
+    'proof_gap', 'proof_gap', 'proof_gap',
+    ['accepted_unavailable', 'needs_human', false],
+    { status: 'needs_human', reason: 'no_readable_evidence' },
+  ]);
 });
 
 test('on the worktree of a job whose base_commit moved since the iteration (a move onto origin/<base>), the commit_tree is not its tree: the record names none', async () => {

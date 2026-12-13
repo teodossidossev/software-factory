@@ -33,7 +33,7 @@ export interface E2eRunSettings {
 }
 
 // The title of the Fix section of a failed e2e run: ## Fix N: E2E.
-const E2E_TITLE = 'E2E';
+export const E2E_TITLE = 'E2E';
 
 // A command in a stop's message: inline code, cut to 200 characters (as the test step's).
 function commandInMessage(command: string): string {
@@ -245,6 +245,15 @@ export class E2eStep {
         await attachCommandResult(this.#store.jobs, current, 'e2e', shadow, record, published);
       }
       await this.#store.jobs.appendEvent(name, ticket, e2eEvent(iteration, run, record));
+      const failed = record.outcome === 'failed' ? await this.#store.jobs.failedTests(name, ticket, 'e2e') : 0;
+      // A workflow job's gate (workflow-dispatch-steps.ts): the e2e specs' child settled; false: it stopped the job.
+      const classic = record.outcome === 'unavailable' ? { code: E2E_UNAVAILABLE, message: unavailableMessage(record, iteration) }
+        : failed > E2E_FIX_ROUNDS ? { code: E2E_FAILED, message: failedMessage(record, iteration) } : undefined;
+      const status = record.outcome === 'passed' ? 'pass' : record.outcome === 'unavailable' ? 'needs_human' : 'fail';
+      const failure = record.outcome === 'failed' ? { failedMessage: failedMessage(record, iteration), expect: ['fix'] } : {};
+      if ((await settings.steps?.gate(back, 'e2e', { status }, { ...(classic !== undefined ? { classic } : {}), ...failure, note: { results: [`e2e-${iteration}.json`] } }))?.go === false) {
+        return;
+      }
       if (record.outcome === 'passed') {
         await context.passed(current, sessions.live.get(key)?.workspace ?? (await settings.resolve(name)));
         return;
@@ -254,7 +263,6 @@ export class E2eStep {
         await this.#store.transition(back, 'needs_human', 'tests', { code: E2E_UNAVAILABLE, message: unavailableMessage(record, iteration) }, undefined, { results: [`e2e-${iteration}.json`] });
         return;
       }
-      const failed = await this.#store.jobs.failedTests(name, ticket, 'e2e');
       if (failed > E2E_FIX_ROUNDS) {
         // from: preparing_mr (the e2e step)
         await this.#store.transition(back, 'needs_human', 'tests', { code: E2E_FAILED, message: failedMessage(record, iteration) }, undefined, { results: [`e2e-${iteration}.json`] });

@@ -11,6 +11,7 @@ import { type CoordinatorQuestion, type CoordinatorState, readCoordinator } from
 import { type DashboardContext, iterationParam, jobKey, matchPath, noQuery, plannerSessionView } from './dashboard-context.js';
 import { jobDetail, planOf, ticketEntry, ticketsPayload, workspacesPayload } from './dashboard-payloads.js';
 import { readWorkflowView } from './dashboard-workflow.js';
+import { workflowOverlayRead } from './dashboard-workflow-editor.js';
 import { mergeRequestOverviewRead, mergeRequestThreadsRead, openMergeRequestsRead } from './dashboard-routes.js';
 import { landedToday } from './digest-jobs.js';
 import { FactoryError } from './errors.js';
@@ -92,7 +93,8 @@ export async function coordinatorView(stateDir: string, jobs: JobStore): Promise
 // route: a GET through the route table, an empty 404 when no route matches; checkView: GET
 // api/tickets/<ws>/<ticket>/check.
 export function readHandlers(ctx: DashboardContext) {
-  const { jobs, actions, setup, checks, queue, digests, worklog, health, planner, prototypes, gateOn, files, changes, history, stats, goals, empty, body, refuseRead, jobsOf } = ctx;
+  const { jobs, actions, setup, checks, queue, digests, worklog, health, planner, prototypes, workflowEditor, gateOn, files, changes, history, stats, goals, empty, body, refuseRead, jobsOf } = ctx;
+  const overlayRead = workflowEditor === undefined ? undefined : workflowOverlayRead(workflowEditor);
 
   // The GET routes, matched in order against the path: a pattern's segments must equal the path's,
   // "*" stands for any one segment and hands it to the handler; when, if given, must hold too. A
@@ -106,7 +108,11 @@ export function readHandlers(ctx: DashboardContext) {
     { pattern: 'api/stats', handler: ({ res, query }) => statsView(res, query) },
     { pattern: 'api/goals', handler: ({ res, query }) => goalsView(res, query) },
     // The Workflow page: the registered workspaces and one's effective workflow (src/dashboard-workflow.ts).
-    { pattern: 'api/workflows', handler: ({ res, query }) => workflowsView(res, query) },
+    { pattern: 'api/workflows', handler: ({ res, query, remote }) => workflowsView(res, query, remote) },
+    // The editor's read of a workspace's overlay (src/dashboard-workflow-editor.ts): the local
+    // listener only, with the editor configured and no query (startDashboard's handle answers the
+    // rest with an empty 404 before it gets here).
+    { pattern: 'api/workspaces/*/workflow-overlay', when: (query) => overlayRead !== undefined && noQuery(query), handler: ({ res, remote, params: [workspace] }) => (remote ? empty(res, 404) : overlayRead!(res, workspace!)) },
     // The health checks' last result.
     { pattern: 'api/health', when: (query) => health !== undefined && noQuery(query), handler: ({ res }) => sendJson(res, 200, health!.list()) },
     // The coordinator's state (src/coordinator.ts), which sf coordinator writes; POST api/coordinator/request writes its status_requested_at;
@@ -369,16 +375,18 @@ export function readHandlers(ctx: DashboardContext) {
     sendJson(res, 200, await goals.compute({ workspace }));
   }
 
-  // GET api/workflows[?workspace=<name>]: the Workflow page's payload (readWorkflowView). Any other
-  // key, a repeated key, a bad name or a workspace not registered is an empty 404.
-  async function workflowsView(res: ServerResponse, query: URLSearchParams): Promise<void> {
+  // GET api/workflows[?workspace=<name>]: the Workflow page's payload (readWorkflowView), from the
+  // editor's settings folder when the editor is configured; can_edit_overlay true only then and on
+  // the local listener. Any other key, a repeated key, a bad name or a workspace not registered is
+  // an empty 404.
+  async function workflowsView(res: ServerResponse, query: URLSearchParams, remote: boolean): Promise<void> {
     const keys = [...query.keys()];
     const workspace = query.get('workspace');
     if (keys.some((key) => key !== 'workspace') || keys.length > 1 || (workspace !== null && !WORKSPACE_NAME_PATTERN.test(workspace))) {
       empty(res, 404);
       return;
     }
-    await hostRead(res, readWorkflowView(workspace ?? undefined));
+    await hostRead(res, readWorkflowView(workspace ?? undefined, workflowEditor?.configRoot, workflowEditor !== undefined && !remote));
   }
 
   // GET api/jobs/<ws>/<ticket>/changes: the base and the published iterations; with

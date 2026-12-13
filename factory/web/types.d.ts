@@ -1289,10 +1289,39 @@ type WorkflowViewSelection =
   }
   | { workspace: string; state: 'invalid'; diagnostic: WorkflowViewDiagnostic };
 
-// The payload: src/dashboard-workflow.ts WorkflowViewPayload.
+// The payload: src/dashboard-workflow.ts WorkflowViewPayload (can_edit_overlay: the editor's routes
+// answer on this listener).
 interface WorkflowViewPayload {
   workspaces: string[];
   selection: WorkflowViewSelection | null;
+  can_edit_overlay: boolean;
+}
+
+// The editor's read of a workspace's overlay, GET api/workspaces/<ws>/workflow-overlay:
+// src/workflow-overlay.ts OverlaySource (both null without a file).
+interface WorkflowOverlaySource {
+  content: string | null;
+  sha256: string | null;
+}
+
+// A draft refused by its checks: src/workflow-overlay.ts OverlayDiagnostic (line and column only
+// where the first problem is in the draft).
+interface WorkflowOverlayDiagnostic {
+  code: 'overlay_invalid';
+  message: string;
+  line?: number;
+  column?: number;
+}
+
+// Preview's result, POST .../workflow-overlay/validate: src/workflow-overlay.ts OverlayPreview.
+type WorkflowOverlayPreview =
+  | { valid: true; projection: Extract<WorkflowViewSelection, { state: 'ok' }> }
+  | { valid: false; diagnostic: WorkflowOverlayDiagnostic };
+
+// Save's result, POST .../workflow-overlay: src/workflow-overlay.ts OverlaySaved.
+interface WorkflowOverlaySaved {
+  sha256: string;
+  projection: Extract<WorkflowViewSelection, { state: 'ok' }>;
 }
 
 // A health check's status: src/health.ts HEALTH_STATUSES. off is "not configured" and counts as

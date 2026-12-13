@@ -15,6 +15,7 @@ import { copyEntry, copyKept, saveKept } from '../src/execution/kept-files.js';
 import { resolveWorkspace } from '../src/registry.js';
 import { runnerLauncher } from '../src/runner.js';
 import { taskSha256, writeTask } from '../src/task-file.js';
+import { type OverlayService, readWorkflowOverlay, saveWorkflowOverlay } from '../src/workflow-overlay.js';
 import { call, FAKE, fakeLog, git, newEnv, newRepo, processEnv, putRules, putTask, runCli, script, serve, stop, task, turnsStarted, waitFor, jobPrompt } from './support/harness.js';
 import { exists, LONG, worktreeOf } from './support/pause.js';
 
@@ -447,6 +448,17 @@ test('Restart and points: a job without points (a legacy job) restarts with the 
 });
 
 const SNAPSHOT = 'workflow.snapshot.json';
+// The dashboard editor's settings for Save (src/workflow-overlay.ts) in the test's settings folder.
+function editorService(env: { config: string; state: string }): OverlayService {
+  const config: Config = {
+    stateDir: env.state, checkAfterStartMin: 15, checkAfterFixMin: 5, maxTurns: 10, turnLimitContinues: 1, maxIterations: 5, quickFixMaxLines: 30, quickFixMaxFiles: 2, claudePath: FAKE,
+    sandbox: undefined, model: undefined, worktreeRoot: join(env.state, 'worktrees'), maxJobs: 3, sensitivePaths: [],
+    review: false, reviewModel: undefined, reviewMaxTurns: 60, simplify: false, taskCheckMaxTurns: 30, taskCheckAuto: false, taskCheckParallel: 1, rulesMaxBytes: 49152,
+    gate: { on: false, reason: 'SF_GATE=off' }, codexModel: undefined, gateMaxRounds: 3, gateMaxTokens: 5_000_000, gateTimeoutMs: 900_000, gateLevel: 'auto', gateFullPaths: [],
+    forge: { githubToken: undefined, githubApi: 'https://api.github.com', gitlabToken: undefined, gitlabUrl: undefined }, handoff: 'off', smokeProbeAllow: undefined,
+  };
+  return { config, configRoot: env.config };
+}
 // The step with an ID in a snapshot's workflow, as parsed JSON.
 function snapshotStep(bytes: Buffer, id: string): Record<string, unknown> {
   const find = (node: Record<string, unknown>): Record<string, unknown>[] => (Array.isArray(node.children) ? (node.children as Record<string, unknown>[]).flatMap(find) : node.id === id ? [node] : []);
@@ -491,7 +503,9 @@ test('Restart and the workflow snapshot: an invalid Task or overlay keeps the jo
     assert.match(badOverlay.stderr, /workflows\/app\.yaml:4:\d+: steps\.tests\.enabled: Only an optional step can be disabled\./);
     await unchanged();
 
-    await overlay('schema_version: 1\nextends: classic\nsteps:\n  implement: {model: claude-opus-4-1}\n');
+    // The edit the Restart freezes is the dashboard editor's Save, over the version it read.
+    const read = await readWorkflowOverlay('app', env.config);
+    await saveWorkflowOverlay('app', 'schema_version: 1\nextends: classic\nsteps:\n  implement: {model: claude-opus-4-1}\n', read.sha256, editorService(env));
     const restarted = await runCli(env, ['restart', 'app', 'R-7']);
     assert.equal(restarted.code, 0, restarted.stderr);
     await waitFor(served, 'R-7', 'awaiting_review', 1);
@@ -580,8 +594,8 @@ test('Resume keeps the snapshot frozen at the claim through Task and overlay edi
     await turnsStarted(env, 2);
     assert.equal((await runCli(env, ['pause', 'app', 'R-9'])).code, 0);
     await writeTask({ name: 'app', readCheckout: repo, workCheckout: repo }, 'R-9', task('R-9', 'Resume').replace('---\n', '---\noverrides: simplify:enabled=false\n'), jobs);
-    await mkdir(join(env.config, 'workflows'), { recursive: true });
-    await writeFile(join(env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\nsteps:\n  implement: {model: claude-opus-4-1}\n');
+    // The overlay changed through the dashboard editor's Save.
+    await saveWorkflowOverlay('app', 'schema_version: 1\nextends: classic\nsteps:\n  implement: {model: claude-opus-4-1}\n', null, editorService(env));
     const resumed = await runCli(env, ['resume', 'app', 'R-9']);
     assert.equal(resumed.code, 0, resumed.stderr);
     await waitFor(served, 'R-9', 'awaiting_review', 2);

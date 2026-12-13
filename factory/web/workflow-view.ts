@@ -11,8 +11,10 @@
 // step selected, is kept while the dashboard is open, the page left and opened again included; a
 // chosen workspace the server no longer knows (an empty 404) gives way to the first on Retry. Each
 // open, change of workspace and Retry reads again, clearing the graph, the inspector and the
-// definition until the answer, and an answer to an older read or to a page left is dropped. Read-only: editing is not here. Every string of the
-// answer is set as text. A classic script, loaded in order with defer, sharing the page's globals
+// definition until the answer, and an answer to an older read or to a page left is dropped. Where
+// the answer says can_edit_overlay, Edit opens the workspace's overlay in the editor
+// (workflow-editor.js), which draws its draft's graph, inspector and definition with these same
+// functions (wfShown is then the draft's projection). Every string of the answer is set as text. A classic script, loaded in order with defer, sharing the page's globals
 // with the others. This file has no import or export on purpose: the compiler keeps it a script,
 // so its top-level names stay the page's globals.
 'use strict';
@@ -30,7 +32,8 @@ const wf: {
   step: string | null;
   inspector: boolean;
   definition: boolean;
-} = { workspace: null, workspaces: [], selection: null, loading: false, error: null, load: 0, step: null, inspector: false, definition: false };
+  canEdit: boolean;
+} = { workspace: null, workspaces: [], selection: null, loading: false, error: null, load: 0, step: null, inspector: false, definition: false, canEdit: false };
 
 type WfShown = Extract<WorkflowViewSelection, { state: 'ok' }>;
 
@@ -59,6 +62,7 @@ function openWorkflow(): void {
 function leaveWorkflow(): void {
   wf.load += 1;
   wf.loading = false;
+  leaveWorkflowEditor();
 }
 
 // One read of the chosen workspace (the first registered one before any is chosen); its answer is
@@ -78,6 +82,7 @@ async function loadWorkflowView(): Promise<void> {
     }
     wf.workspaces = data.workspaces;
     wf.selection = data.selection;
+    wf.canEdit = data.can_edit_overlay;
     wf.workspace = data.selection?.workspace ?? null;
     const shown = wfShown();
     if (shown === null || wf.step === null || wfFind(shown, wf.step) === undefined) {
@@ -100,7 +105,9 @@ async function loadWorkflowView(): Promise<void> {
   renderWorkflow();
 }
 
-const wfShown = (): WfShown | null => (wf.selection !== null && wf.selection.state === 'ok' ? wf.selection : null);
+// The workflow drawn: the editor's draft's projection while the editor is open (null while its
+// draft is checked or refused), else the selection read when it is valid.
+const wfShown = (): WfShown | null => (workflowEditorOpen() ? workflowEditorProjection() : wf.selection !== null && wf.selection.state === 'ok' ? wf.selection : null);
 
 // The steps of a flow in their order, each with the groups around it (outermost first).
 function wfSteps(tree: WgTree, around: WorkflowViewGroup[] = []): Array<{ step: WorkflowViewStep; groups: WorkflowViewGroup[] }> {
@@ -320,10 +327,36 @@ function wfRetryCard(...lines: HTMLElement[]): HTMLElement {
   return card;
 }
 
+// A valid workflow's panes: the graph, the inspector, the definition and the steps, then the
+// transitions' and the limits' tables.
+function wfPanes(shown: WfShown): HTMLElement[] {
+  // The server sends the flow's own group first; without it the graph and the step list stay empty.
+  const tree = wgTree(shown.nodes);
+  const main = el('div', 'wf-main');
+  const graph = el('div', 'wf-graph');
+  graph.setAttribute('aria-label', 'Graph');
+  const outline = el('nav', 'wf-outline');
+  outline.setAttribute('aria-label', 'Steps');
+  const list = el('ol');
+  if (tree !== null) {
+    graph.append(wgGraph(tree, shown.transitions, (id) => selectWorkflowStep(id)));
+    list.append(...tree.children.map(wfOutline));
+  }
+  outline.append(list);
+  outline.addEventListener('keydown', wfOutlineKey);
+  const inspector = el('aside', 'wf-inspector');
+  inspector.setAttribute('aria-label', 'Step');
+  inspector.hidden = true;
+  main.append(graph, inspector, wfDefinition(shown), outline);
+  return [main, ...wfTables(shown)];
+}
+
 function wfBody(): HTMLElement {
   const body = el('div', 'st-body wf-body');
   const selection = wf.selection;
-  if (wf.loading) {
+  if (workflowEditorOpen()) {
+    body.append(workflowEditorBody());
+  } else if (wf.loading) {
     body.append(el('p', 'muted fs13', 'Loading the workflow…'));
   } else if (wf.error !== null) {
     body.append(wfRetryCard(el('p', 'err-text fs13', `The workflow could not be read (${wf.error}).`)));
@@ -339,25 +372,7 @@ function wfBody(): HTMLElement {
       el('p', 'muted fs12', `${at === '' ? '' : `First problem at ${at}. `}${diagnostic.problems} problem${diagnostic.problems === 1 ? '' : 's'}.`),
     ));
   } else {
-    // The server sends the flow's own group first; without it the graph and the step list stay empty.
-    const tree = wgTree(selection.nodes);
-    const main = el('div', 'wf-main');
-    const graph = el('div', 'wf-graph');
-    graph.setAttribute('aria-label', 'Graph');
-    const outline = el('nav', 'wf-outline');
-    outline.setAttribute('aria-label', 'Steps');
-    const list = el('ol');
-    if (tree !== null) {
-      graph.append(wgGraph(tree, selection.transitions, (id) => selectWorkflowStep(id)));
-      list.append(...tree.children.map(wfOutline));
-    }
-    outline.append(list);
-    outline.addEventListener('keydown', wfOutlineKey);
-    const inspector = el('aside', 'wf-inspector');
-    inspector.setAttribute('aria-label', 'Step');
-    inspector.hidden = true;
-    main.append(graph, inspector, wfDefinition(selection), outline);
-    body.append(main, ...wfTables(selection));
+    body.append(...wfPanes(selection));
   }
   return body;
 }
@@ -387,12 +402,24 @@ function renderWorkflow(): void {
     wf.workspace = pick.value;
     wf.step = null;
     wf.inspector = false;
+    // An open editor follows the choice: the draft of the workspace left stays in memory.
+    switchWorkflowEditor(pick.value);
     void loadWorkflowView();
   });
   const tools = el('div', 'tools');
   tools.append(pick);
   const shown = wfShown();
-  if (shown !== null) {
+  const editing = workflowEditorOpen();
+  // Edit: the editor's routes answer here and a registered workspace is chosen, its workflow valid
+  // or not.
+  if (!editing && wf.canEdit && !wf.loading && wf.error === null && wf.selection !== null) {
+    const edit = button('btn', 'Edit', { wf: 'edit' });
+    edit.setAttribute('title', `Edit workflows/${wf.selection.workspace}.yaml, the workspace's overlay`);
+    const name = wf.selection.workspace;
+    edit.addEventListener('click', () => openWorkflowEditor(name));
+    tools.append(edit);
+  }
+  if (shown !== null || editing) {
     const toggle = button('btn', 'Definition', { wf: 'definition' });
     toggle.setAttribute('aria-pressed', String(wf.definition));
     toggle.addEventListener('click', () => {
@@ -407,7 +434,9 @@ function renderWorkflow(): void {
     tools.append(toggle);
   }
   const t2 = el('div', 't2');
-  if (shown !== null) {
+  if (editing) {
+    t2.append(el('span', '', workflowEditorTitle()));
+  } else if (shown !== null) {
     t2.append(el('span', '', `${shown.workspace} · template ${shown.template_id} · schema version ${shown.schema_version} · ${shown.overlay ? 'with the workspace overlay' : 'no workspace overlay'}`));
   }
   const head = el('header', 'jhead');

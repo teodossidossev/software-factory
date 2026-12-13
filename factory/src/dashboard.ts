@@ -38,6 +38,7 @@ import { type DashboardContext, hasCookie, jobKey, matchPath, type Post, type St
 import { jobsPayload, ToolCallCounter } from './dashboard-payloads.js';
 import { postHandlers } from './dashboard-posts.js';
 import { readHandlers } from './dashboard-reads.js';
+import { type WorkflowEditor, workflowOverlayPost } from './dashboard-workflow-editor.js';
 import { FactoryError } from './errors.js';
 import type { Digests } from './digest-run.js';
 import type { Worklog } from './worklog.js';
@@ -90,7 +91,7 @@ const SECURITY_HEADERS = {
 // The dashboard's script: classic scripts that share the page's globals, in load order.
 // dashboard.html has one deferred <script> per entry, in this order; nothing at the top level of a
 // file uses a name defined in a later one.
-export const DASHBOARD_SCRIPTS = ['core.js', 'pin-selector.js', 'job-screens.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'board.js', 'coordinator.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'goals.js', 'workflow-graph.js', 'workflow-view.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'engine.js', 'skills.js', 'health.js', 'pins.js', 'main.js'] as const;
+export const DASHBOARD_SCRIPTS = ['core.js', 'pin-selector.js', 'job-screens.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'board.js', 'coordinator.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'goals.js', 'workflow-graph.js', 'workflow-view.js', 'workflow-editor.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'engine.js', 'skills.js', 'health.js', 'pins.js', 'main.js'] as const;
 export type DashboardScript = (typeof DASHBOARD_SCRIPTS)[number];
 // The files of each entry of DASHBOARD_SCRIPTS, in load order: url, the file
 // served, is the build output dist/web/<name>.js; source, the file written by hand, is
@@ -349,12 +350,14 @@ function printableLogin(login: string): string {
 // prototypes folder (src/prototypes.ts prototypesRoot), none without (the prototype routes answer
 // an empty 404 and a ticket's lists are empty); issues: the issue read of New ticket, none without
 // (POST api/tickets/<ws>/<ticket>/import answers an empty 404); worklog: the daily worklog, none
-// without (the api/worklog routes answer an empty 404).
+// without (the api/worklog routes answer an empty 404); workflowEditor: the Workflow page's editor
+// (src/dashboard-workflow-editor.ts) on the local listener, none without (its routes answer an
+// empty 404, and api/workflows reads configDir() with can_edit_overlay false).
 export async function startDashboard(
   port: number, stateDir: string, jobs: JobStore, actions: DashboardActions, setup: DashboardSetup = NO_SETUP,
-  { gate: gateOn = true, checks, queue, onWorkspacesChanged, digests, health, planner, prototypes, issues, worklog, remoteOrigins = [], remoteLogins = [], remotePort = DEFAULT_DASHBOARD_REMOTE_PORT }: {
+  { gate: gateOn = true, checks, queue, onWorkspacesChanged, digests, health, planner, prototypes, issues, worklog, workflowEditor, remoteOrigins = [], remoteLogins = [], remotePort = DEFAULT_DASHBOARD_REMOTE_PORT }: {
     gate?: boolean; checks?: DashboardChecks; queue?: DashboardQueue; onWorkspacesChanged?: () => void; digests?: DashboardDigests; health?: DashboardHealth; planner?: DashboardPlanner;
-    prototypes?: string; issues?: DashboardIssues; worklog?: DashboardWorklog;
+    prototypes?: string; issues?: DashboardIssues; worklog?: DashboardWorklog; workflowEditor?: WorkflowEditor;
     remoteOrigins?: readonly string[]; remoteLogins?: readonly string[]; remotePort?: number;
   } = {},
 ): Promise<RunningDashboard> {
@@ -457,7 +460,7 @@ export async function startDashboard(
 
   // origin, the exact origin of the page, is known once the listener has its port.
   const ctx: DashboardContext = {
-    stateDir, gateOn, remoteOrigins, onWorkspacesChanged, jobs, actions, setup, checks, queue, digests, health, planner, issues, worklog, prototypes, tokenText, cookies, files, streams,
+    stateDir, gateOn, remoteOrigins, onWorkspacesChanged, jobs, actions, setup, checks, queue, digests, health, planner, issues, worklog, prototypes, workflowEditor, tokenText, cookies, files, streams,
     toolCalls, changes, history, stats, goals, send, empty, body, refuseRead, jobsOf, origin: '',
   };
   const feed = changeFeed(ctx);
@@ -517,6 +520,21 @@ export async function startDashboard(
       }
     };
     const what = targetOf(path);
+    if (what.kind === 'workflow-overlay') {
+      // The workflow editor: on the local listener only, configured, without a query; anything else
+      // is an empty 404 whatever the method.
+      if (remote || workflowEditor === undefined || (req.url ?? '').includes('?')) {
+        empty(res, 404);
+        return;
+      }
+      const methods = what.validate ? ['POST'] : ['GET', 'POST'];
+      if (!methods.includes(req.method ?? '')) {
+        empty(res, 405, { allow: methods.join(', ') });
+        return;
+      }
+      (req.method === 'GET' ? reads.route(req, res, path, target.searchParams, remote) : posts.handlePost(req, res, workflowOverlayPost(workflowEditor, what.name ?? '', what.validate), remote)).catch(failed);
+      return;
+    }
     if (what.kind === 'action' || what.kind === 'workspace-remove' || what.kind === 'ticket-action' || what.kind === 'ticket-owner' || what.kind === 'ticket-chat' || what.kind === 'workspace-edit' || what.kind === 'digest-settings' || what.kind === 'digest-run' || what.kind === 'mr-job' || what.kind === 'pin' || what.kind === 'coordinator-request' || what.kind === 'ticket-import' || what.kind === 'worklog') {
       if (req.method !== 'POST') {
         empty(res, 405, { allow: 'POST' });

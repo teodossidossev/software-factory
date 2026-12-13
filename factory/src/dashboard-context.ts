@@ -9,6 +9,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Changes } from './changes.js';
 import type { DashboardActions, DashboardChecks, DashboardDigests, DashboardHealth, DashboardIssues, DashboardPlanner, DashboardQueue, DashboardSetup, DashboardWorklog } from './dashboard.js';
 import type { jobsPayload, ToolCallCounter } from './dashboard-payloads.js';
+import type { WorkflowEditor } from './dashboard-workflow-editor.js';
 import { type JobKey, type JobRoute, postRoute, type QueueRoute } from './dashboard-routes.js';
 import { sameSecret } from './http.js';
 import type { JobStore } from './jobs.js';
@@ -28,8 +29,8 @@ export interface DashboardCookie {
 
 // Everything the dashboard's modules share for as long as it runs, built once by startDashboard.
 // The options: stateDir, gateOn (SF_GATE), remoteOrigins and onWorkspacesChanged; jobs, actions,
-// setup, checks, queue, digests, health, planner, issues, worklog and prototypes as startDashboard
-// got them (the last eight undefined without). tokenText and cookies: the token and the cookie of a token
+// setup, checks, queue, digests, health, planner, issues, worklog, prototypes and workflowEditor as
+// startDashboard got them (the last nine undefined without). tokenText and cookies: the token and the cookie of a token
 // visit on each side (the local name set once the listener has its port). files: the page's static files and
 // scripts by path. streams: the open event streams. toolCalls, changes, history, stats and goals: the
 // readers with their caches. send, empty, body and refuseRead: the answers every module writes. jobsOf: the
@@ -51,6 +52,7 @@ export interface DashboardContext {
   readonly issues: DashboardIssues | undefined;
   readonly worklog: DashboardWorklog | undefined;
   readonly prototypes: string | undefined;
+  readonly workflowEditor: WorkflowEditor | undefined;
   readonly tokenText: string;
   readonly cookies: { local: DashboardCookie; remote: DashboardCookie };
   readonly files: ReadonlyMap<string, { body: Buffer; type: string }>;
@@ -121,6 +123,10 @@ export type Target =
   // A workspace's engine (src/workspace-engine.ts): GET api/workspaces/<ws>/engine inspects it
   // (repeated canary=<ticket> previews runs), POST switches it.
   | { kind: 'workspace-engine'; name: string | undefined }
+  // A workspace's workflow overlay (src/dashboard-workflow-editor.ts): GET
+  // api/workspaces/<ws>/workflow-overlay reads it and POST saves it; POST .../validate (validate)
+  // checks a draft, POST only.
+  | { kind: 'workflow-overlay'; name: string | undefined; validate: boolean }
   | { kind: 'digest-settings' }
   // Generate now: POST api/digests/run.
   | { kind: 'digest-run' }
@@ -186,6 +192,9 @@ export function targetOf(path: string[]): Target {
   }
   if (kind === 'workspaces' && path.length === 4 && b === 'engine') {
     return { kind: 'workspace-engine', name: a };
+  }
+  if (kind === 'workspaces' && b === 'workflow-overlay' && (path.length === 4 || (path.length === 5 && c === 'validate'))) {
+    return { kind: 'workflow-overlay', name: a, validate: path.length === 5 };
   }
   if (kind === 'workspaces' && path.length === 6 && b === 'merge-requests' && path[5] === 'job') {
     return { kind: 'mr-job', workspace: a, number: c };
@@ -385,6 +394,9 @@ export interface Post {
   confirmWhat?: string;
   // remote: the request came on the remote port.
   call: (data: unknown, remote: boolean) => (() => Promise<unknown>) | undefined;
+  // invalid_body's message when call refuses the body; by default "<route> expects <shape>; no
+  // other keys, no null."
+  invalidBodyMessage?: string;
   // The raw body's bound in bytes; MAX_ACTION_BODY_BYTES by default.
   bodyLimit?: number;
   // The body is the raw bytes of an image, not JSON: Content-Type

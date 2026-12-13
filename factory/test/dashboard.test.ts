@@ -6,7 +6,9 @@
 // iterations, the file lists of a view and one side of a file, with their guards.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { appendFile, chmod, mkdir, readdir, readFile, readlink, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { mock, test } from 'node:test';
@@ -30,6 +32,7 @@ import { putVision, VISION_PAGE_CSP } from '../src/vision.js';
 import { PROTOTYPE_FRAME_CSP, PROTOTYPE_PAGE_CSP, prototypePage } from '../src/prototypes.js';
 import { act, CSP, fakeActions, fakeSetup, fetchRaw, openStream, type Stream, ticketRow, workspaceRow } from './support/dashboard-client.js';
 import type { DashboardDigests } from '../src/dashboard.js';
+import type { Config } from '../src/config.js';
 import type { HealthCheck } from '../src/health.js';
 import { fixture, withDashboard } from './support/dashboard-state.js';
 import { call, git, newEnv, newRepo, putTask, runCli, script, serve, stop, temp, waitFor } from './support/harness.js';
@@ -106,8 +109,9 @@ test('dashboard: token, static files with the security headers, 404 and 405 with
     // worklog.js and its day editor worklog-day.js, right after reports.js; SF-359: the job page's
     // Review results section, review-results.js, right after last-review.js; SF-363: the Goals
     // page, goals.js, right after reports.js; SF-403: the Workflow page, workflow-graph.js and
-    // workflow-view.js, right after goals.js).
-    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'pin-selector.js', 'job-screens.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'board.js', 'coordinator.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'goals.js', 'workflow-graph.js', 'workflow-view.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'engine.js', 'skills.js', 'health.js', 'pins.js', 'main.js']);
+    // workflow-view.js, right after goals.js; SF-404: the workflow editor, workflow-editor.js, right
+    // after workflow-view.js).
+    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'pin-selector.js', 'job-screens.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'board.js', 'coordinator.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'goals.js', 'workflow-graph.js', 'workflow-view.js', 'workflow-editor.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'engine.js', 'skills.js', 'health.js', 'pins.js', 'main.js']);
     // SF-136: every script of DASHBOARD_SCRIPTS is served as JavaScript, each with its own text (its
     // header names it); SF-137: none is longer than 2,500 lines.
     for (const file of DASHBOARD_SCRIPTS) {
@@ -708,6 +712,8 @@ test('dashboard (SF-403): GET api/workflows: the registered workspaces sorted an
       assert.deepEqual(bad, {
         workspaces: ['app', 'bad', 'web'],
         selection: { workspace: 'bad', state: 'invalid', diagnostic: { message: 'The workflow does not pass its checks. Run sf workflow validate with the workspace for the details.', file: 'workflows/bad.yaml', line: 5, column: 5, problems: 2 } },
+        // Without the editor configured, it says no editing.
+        can_edit_overlay: false,
       });
       for (const secret of [...WORKFLOW_SECRETS, temp, 'Expected boolean', 'Unknown field', 'escalate']) {
         assert.ok(!badReply.body.includes(secret), secret);
@@ -741,7 +747,7 @@ test('dashboard (SF-403): GET api/workflows with an empty registry has no select
   await withConfigDir('dash-workflows-empty', async () => {
     await withDashboard('dash-workflows-empty-state', fakeActions(), async (dashboard) => {
       const reply = await fetchRaw(new URL('api/workflows', dashboard.url));
-      assert.deepEqual([reply.status, JSON.parse(reply.body)], [200, { workspaces: [], selection: null }]);
+      assert.deepEqual([reply.status, JSON.parse(reply.body)], [200, { workspaces: [], selection: null, can_edit_overlay: false }]);
       assert.deepEqual((await fetchRaw(new URL('api/workflows?workspace=app', dashboard.url))).status, 404);
     });
   });
@@ -761,6 +767,254 @@ test('dashboard (SF-403): GET api/workflows with an empty registry has no select
       }
     });
   });
+});
+
+// SF-404: the workflow editor's routes, with the service's settings as sf serve passes them.
+const EDITOR_CONFIG: Config = {
+  stateDir: '', checkAfterStartMin: 15, checkAfterFixMin: 5, maxTurns: 10, turnLimitContinues: 1, maxIterations: 5, quickFixMaxLines: 30, quickFixMaxFiles: 2, claudePath: 'claude',
+  sandbox: undefined, model: undefined, worktreeRoot: '', maxJobs: 3, sensitivePaths: [],
+  review: true, reviewModel: undefined, reviewMaxTurns: 60, simplify: false, taskCheckMaxTurns: 30, taskCheckAuto: false, taskCheckParallel: 1, rulesMaxBytes: 49152,
+  gate: { on: false, reason: 'SF_GATE=off' }, codexModel: undefined, gateMaxRounds: 3, gateMaxTokens: 5_000_000, gateTimeoutMs: 900_000, gateLevel: 'auto', gateFullPaths: [],
+  forge: { githubToken: undefined, githubApi: 'https://api.github.com', gitlabToken: undefined, gitlabUrl: undefined }, handoff: 'off', smokeProbeAllow: undefined,
+};
+const STARTER = 'schema_version: 1\nextends: classic\n';
+
+// A settings folder of its own (not process.env's) with app, web and bad registered, and a
+// dashboard with the editor on it and a remote listener.
+async function editorDashboard(name: string) {
+  const env = await newEnv(name);
+  const repo = await newRepo(env, `${name}-repo`, false);
+  const configRoot = env.config;
+  await saveRegistry({ workspaces: { app: { read_checkout: repo }, web: { read_checkout: repo }, bad: { read_checkout: repo } } }, configRoot);
+  await mkdir(join(configRoot, 'workflows'));
+  await writeFile(join(configRoot, 'workflows', 'bad.yaml'), 'schema_version: 1\nextends: classic\nsteps:\n  implement:\n    escalate: SENTINEL_VALUE\n');
+  const store = await fixture(`${name}-state`);
+  const dashboard = await startDashboard(0, store.state, store.jobs, fakeActions(), undefined, {
+    workflowEditor: { config: EDITOR_CONFIG, configRoot }, remoteOrigins: [REMOTE], remoteLogins: ['alice@github'], remotePort: 0,
+  });
+  const token = dashboard.url.pathname.split('/')[2]!;
+  return { env, repo, configRoot, store, dashboard, token, remote: new URL(`http://127.0.0.1:${dashboard.remotePort}/d/${token}/`) };
+}
+
+test('dashboard (SF-404): the editor\'s routes answer only on the local listener with the token or the cookie; remote, unconfigured and queried requests are an empty 404 before any 405; api/workflows says can_edit_overlay only there, with every kind of selection', async () => {
+  const { configRoot, dashboard, token, remote } = await editorDashboard('dash-editor-boundary');
+  try {
+    const base = dashboard.url;
+    const far = { host: 'pc.tail1234.ts.net', headers: LOGIN };
+    // api/workflows: true on the local listener, for a valid and a diagnostic selection; false on
+    // the remote one, with the same projection.
+    const local = JSON.parse((await fetchRaw(new URL('api/workflows?workspace=app', base))).body);
+    const farView = JSON.parse((await fetchRaw(new URL('api/workflows?workspace=app', remote), far)).body);
+    assert.deepEqual([local.can_edit_overlay, farView.can_edit_overlay, local.selection.state], [true, false, 'ok']);
+    assert.deepEqual(farView.selection, local.selection);
+    const bad = JSON.parse((await fetchRaw(new URL('api/workflows?workspace=bad', base))).body);
+    assert.deepEqual([bad.selection.state, bad.can_edit_overlay], ['invalid', true]);
+    // The editor's settings folder is the one read: an empty registry there has no selection.
+    const registry = await readFile(join(configRoot, 'workspaces.json'));
+    await writeFile(join(configRoot, 'workspaces.json'), '{"workspaces": {}}\n');
+    assert.deepEqual(JSON.parse((await fetchRaw(new URL('api/workflows', base))).body), { workspaces: [], selection: null, can_edit_overlay: true });
+    assert.deepEqual(JSON.parse((await fetchRaw(new URL('api/workflows', remote), far)).body), { workspaces: [], selection: null, can_edit_overlay: false });
+    await writeFile(join(configRoot, 'workspaces.json'), registry);
+
+    // The read, with the token and with the local cookie; none without either or with the remote cookie.
+    const read = await fetchRaw(new URL('api/workspaces/app/workflow-overlay', base));
+    assert.deepEqual([read.status, read.headers['content-type'], read.headers['cache-control'], JSON.parse(read.body)], [200, 'application/json; charset=utf-8', 'no-store', { content: null, sha256: null }]);
+    const cookieRead = await fetchRaw(new URL('/api/workspaces/app/workflow-overlay', base), { headers: { cookie: `sf_dashboard_${base.port}=${cookieValue(token, 'local')}` } });
+    assert.deepEqual([cookieRead.status, JSON.parse(cookieRead.body)], [200, { content: null, sha256: null }]);
+    const cookiePost = await act(base, `/api/workspaces/app/workflow-overlay/validate`, { content: STARTER }, { headers: { cookie: `sf_dashboard_${base.port}=${cookieValue(token, 'local')}` } });
+    assert.equal(cookiePost.status, 200, cookiePost.body);
+    for (const [path, options] of [
+      ['/api/workspaces/app/workflow-overlay', {}],
+      ['/api/workspaces/app/workflow-overlay', { headers: { cookie: `sf_dashboard_${base.port}=${cookieValue(token, 'remote')}` } }],
+      ['/d/wrong/api/workspaces/app/workflow-overlay', {}],
+    ] as const) {
+      const reply = await fetchRaw(new URL(path, base), options);
+      assert.deepEqual([reply.status, reply.body], [404, ''], path);
+    }
+
+    // The remote listener: an empty 404 for every method, the token's path and the remote cookie alike.
+    const remoteCookie = { ...LOGIN, cookie: `__Host-sf_dashboard=${cookieValue(token, 'remote')}` };
+    for (const path of ['api/workspaces/app/workflow-overlay', 'api/workspaces/app/workflow-overlay/validate']) {
+      for (const method of ['GET', 'POST', 'PUT', 'DELETE']) {
+        const reply = await fetchRaw(new URL(path, remote), { method, host: 'pc.tail1234.ts.net', headers: { ...LOGIN, origin: REMOTE, 'content-type': 'application/json' }, ...(method === 'GET' ? {} : { body: JSON.stringify({ content: STARTER, sha256: null }) }) });
+        assert.deepEqual([reply.status, reply.body, reply.headers.allow, reply.headers['cache-control']], [404, '', undefined, 'no-store'], `${method} ${path}`);
+      }
+      const byCookie = await fetchRaw(`http://127.0.0.1:${dashboard.remotePort}/${path}`, { host: 'pc.tail1234.ts.net', headers: remoteCookie });
+      assert.deepEqual([byCookie.status, byCookie.body], [404, ''], path);
+    }
+    // A query, of any key or none, is an empty 404 before the method's rule.
+    for (const path of ['api/workspaces/app/workflow-overlay?x=1', 'api/workspaces/app/workflow-overlay?x', 'api/workspaces/app/workflow-overlay/validate?workspace=app']) {
+      for (const method of ['GET', 'POST', 'PATCH']) {
+        const reply = await fetchRaw(new URL(path, base), { method, headers: { origin: `http://127.0.0.1:${base.port}`, 'content-type': 'application/json' }, ...(method === 'GET' ? {} : { body: '{"content":""}' }) });
+        assert.deepEqual([reply.status, reply.body], [404, ''], `${method} ${path}`);
+      }
+    }
+    // Otherwise the method's rule: GET and POST on the overlay, POST only on validate.
+    for (const method of ['PUT', 'DELETE', 'PATCH', 'HEAD']) {
+      const reply = await fetchRaw(new URL('api/workspaces/app/workflow-overlay', base), { method });
+      assert.deepEqual([reply.status, reply.headers.allow, reply.headers['cache-control']], [405, 'GET, POST', 'no-store'], method);
+    }
+    for (const method of ['GET', 'PUT', 'HEAD']) {
+      const reply = await fetchRaw(new URL('api/workspaces/app/workflow-overlay/validate', base), { method });
+      assert.deepEqual([reply.status, reply.headers.allow], [405, 'POST'], method);
+    }
+    // A longer or another path is no editor route.
+    for (const path of ['api/workspaces/app/workflow-overlay/x', 'api/workspaces/app/workflow-overlay/validate/x']) {
+      assert.deepEqual((await fetchRaw(new URL(path, base))).status, 404, path);
+    }
+  } finally {
+    await dashboard.close();
+  }
+  // Without the editor: every method on both routes is an empty 404, and api/workflows says false.
+  await withDashboard('dash-editor-off', fakeActions(), async (off) => {
+    for (const path of ['api/workspaces/app/workflow-overlay', 'api/workspaces/app/workflow-overlay/validate']) {
+      for (const method of ['GET', 'POST', 'PUT']) {
+        const reply = await act(off.url, path, { content: STARTER, sha256: null }, { method });
+        assert.deepEqual([reply.status, reply.body], [404, ''], `${method} ${path}`);
+      }
+    }
+  });
+});
+
+test('dashboard (SF-404): the editor\'s Preview and Save: the guards of every action, strict bodies, both byte bounds, the envelopes, the first of two diagnostics with coordinates only in the draft, coordinate-free floor and Save refusals, one projection, no change event, no sentinel in any answer or log', async () => {
+  const { configRoot, store, dashboard } = await editorDashboard('dash-editor-posts');
+  const errors = mock.method(console, 'error', () => undefined);
+  const overlayFile = join(configRoot, 'workflows', 'app.yaml');
+  const replies: string[] = [];
+  const sent = async (path: string, body: unknown, overrides: Parameters<typeof act>[3] = {}) => {
+    const reply = await act(dashboard.url, path, body, overrides);
+    replies.push(reply.body);
+    return reply;
+  };
+  try {
+    const base = dashboard.url;
+    const validate = 'api/workspaces/app/workflow-overlay/validate';
+    const save = 'api/workspaces/app/workflow-overlay';
+    // The guards: the exact Origin, JSON, its media type, the updating marker.
+    const wrongOrigin = await sent(validate, { content: STARTER }, { headers: { origin: 'http://localhost:3000' } });
+    assert.deepEqual([wrongOrigin.status, JSON.parse(wrongOrigin.body).error.code], [403, 'invalid_origin']);
+    const noOrigin = await fetchRaw(new URL(save, base), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ content: STARTER, sha256: null }) });
+    assert.deepEqual([noOrigin.status, JSON.parse(noOrigin.body).error.code], [403, 'invalid_origin']);
+    const wrongType = await sent(save, { content: STARTER, sha256: null }, { headers: { 'content-type': 'text/plain' } });
+    assert.deepEqual([wrongType.status, JSON.parse(wrongType.body).error.code], [415, 'unsupported_media_type']);
+    const notJson = await sent(validate, undefined, { body: '{"content":' });
+    assert.deepEqual([notJson.status, JSON.parse(notJson.body).error.code], [400, 'invalid_json']);
+    await writeFile(markerPath(store.state), '{}');
+    const updating = await sent(save, { content: STARTER, sha256: null });
+    assert.deepEqual([updating.status, JSON.parse(updating.body).error.code], [409, 'update_in_progress']);
+    await rm(markerPath(store.state));
+    assert.equal(await stat(overlayFile).then(() => true, () => false), false, 'no guard lets a write through');
+
+    // Strict bodies: validate takes {content}, Save {content, sha256} with a lowercase digest or null;
+    // strings that do not encode to UTF-8 as they are (a lone surrogate) are refused too.
+    for (const body of ['{}', '{"content":1}', '{"content":null}', '{"content":"x","sha256":null}', '[]', 'null', '"x"', '{"content":"\\ud800"}']) {
+      const reply = await sent(validate, undefined, { body });
+      assert.deepEqual([reply.status, JSON.parse(reply.body).error], [400, { code: 'invalid_body', message: 'workflow-overlay-validate expects {"content": string}; no other keys, no null.' }], body);
+    }
+    for (const body of ['{"content":"x"}', '{"content":"x","sha256":"ABC"}', `{"content":"x","sha256":"${'A'.repeat(64)}"}`, `{"content":"x","sha256":"${'a'.repeat(63)}"}`, '{"content":null,"sha256":null}',
+      '{"content":"x","sha256":null,"extra":1}', '{"content":"\\udfff","sha256":null}']) {
+      const reply = await sent(save, undefined, { body });
+      assert.deepEqual([reply.status, JSON.parse(reply.body).error], [400, {
+        code: 'invalid_body', message: 'workflow-overlay expects {"content": string, "sha256": <64 lowercase hexadecimal digits> | null}; no other keys, and the content\'s text must be well-formed.',
+      }], body);
+    }
+    // A valid surrogate pair is a character like any other.
+    const pair = await sent(validate, { content: `${STARTER}# 𝄞\n` });
+    assert.equal(JSON.parse(pair.body).result.valid, true);
+
+    // Both bounds: the raw body (body_too_large) and the source (overlay_too_large).
+    const rawOver = await sent(save, undefined, { body: `{"content":"${'a'.repeat(394_240)}","sha256":null}` });
+    assert.deepEqual([rawOver.status, JSON.parse(rawOver.body).error.code], [413, 'body_too_large']);
+    // The largest raw body: the bound itself, every character a six-byte escape.
+    const escaped = `{"content":"${'\\u0041'.repeat(65_536)}"}`;
+    assert.ok(Buffer.byteLength(escaped) <= 394_240);
+    assert.equal(JSON.parse((await sent(validate, undefined, { body: escaped })).body).result.valid, false);
+    const sourceOver = `${STARTER}#${'a'.repeat(65_536 - STARTER.length)}`;
+    for (const [path, body] of [[validate, { content: sourceOver }], [save, { content: sourceOver, sha256: null }]] as const) {
+      const reply = await sent(path, body);
+      assert.deepEqual([reply.status, JSON.parse(reply.body)], [413, { ok: false, error: { code: 'overlay_too_large', message: 'The workflow file must be at most 65536 bytes.' } }], path);
+    }
+
+    // Preview's envelope: valid with the projection; refused with the first of two problems and
+    // its place in the draft; a floor refusal without coordinates.
+    const valid = JSON.parse((await sent(validate, { content: `${STARTER}steps:\n  simplify: {enabled: false}\n# SENTINEL_COMMENT\n` })).body);
+    assert.deepEqual([valid.ok, valid.result.valid, Object.keys(valid.result).sort()], [true, true, ['projection', 'valid']]);
+    const twoProblems = JSON.parse((await sent(validate, { content: `${STARTER}steps:\n  implement:\n    escalate: SENTINEL_VALUE\n    sentinel_key: 1\n` })).body);
+    assert.deepEqual(twoProblems, { ok: true, result: { valid: false, diagnostic: { code: 'overlay_invalid', message: 'Expected boolean.', line: 5, column: 5 } } });
+    const floor = JSON.parse((await sent(validate, { content: `${STARTER}bindings:\n  commands:\n    own: {shell: echo SENTINEL_SHELL}\nsteps:\n  tests: {command: own}\n` })).body);
+    assert.deepEqual(floor, { ok: true, result: { valid: false, diagnostic: { code: 'overlay_invalid', message: 'Every route to a delivery step must run the tests; one does not.' } } });
+    const unknown = JSON.parse((await sent('api/workspaces/nope/workflow-overlay/validate', { content: STARTER })).body);
+    assert.deepEqual(unknown, { ok: false, error: { code: 'workspace_invalid', message: 'The workspace is not a registered workspace.' } });
+    for (const name of ['App', 'a%2Fb', 'constructor']) {
+      const reply = await sent(`api/workspaces/${name}/workflow-overlay`, { content: STARTER, sha256: null });
+      assert.deepEqual([reply.status, JSON.parse(reply.body).error.code], [400, 'workspace_invalid'], name);
+      assert.deepEqual((await fetchRaw(new URL(`api/workspaces/${name}/workflow-overlay`, base))).status, 400, name);
+    }
+
+    // Save: no change event; the answer's projection is Preview's and the Workflow page's.
+    const stream = await openStream(new URL('api/stream', base));
+    let savedBody: { ok: true; result: { sha256: string; projection: unknown } };
+    try {
+      await stream.next('tickets');
+      const opening = stream.events.length;
+      const draft = `${STARTER}steps:\n  simplify: {enabled: false}\n# SENTINEL_COMMENT\n`;
+      const saved = await sent(save, { content: draft, sha256: null });
+      assert.equal(saved.status, 200, saved.body);
+      savedBody = JSON.parse(saved.body);
+      assert.deepEqual([savedBody.ok, Object.keys(savedBody.result).sort(), savedBody.result.sha256], [true, ['projection', 'sha256'], createHash('sha256').update(draft, 'utf8').digest('hex')]);
+      assert.deepEqual(savedBody.result.projection, valid.result.projection);
+      assert.deepEqual(JSON.parse((await fetchRaw(new URL('api/workflows?workspace=app', base))).body).selection, savedBody.result.projection);
+      assert.deepEqual(JSON.parse((await fetchRaw(new URL(save, base))).body), { content: draft, sha256: savedBody.result.sha256 });
+      await new Promise((done) => setTimeout(done, 100));
+      assert.deepEqual(stream.events.slice(opening).map((event) => event.event), [], 'Save tells no page');
+    } finally {
+      stream.close();
+    }
+    // A stale digest: the conflict's envelope, the file kept.
+    const stale = await sent(save, { content: STARTER, sha256: null });
+    assert.deepEqual([stale.status, JSON.parse(stale.body)], [409, { ok: false, error: { code: 'overlay_changed', message: 'The workflow file changed since it was read: Reload it.' } }]);
+    // An invalid Save: the message without coordinates, the file kept.
+    const invalid = await sent(save, { content: `${STARTER}steps:\n  implement:\n    escalate: SENTINEL_VALUE\n`, sha256: savedBody.result.sha256 });
+    assert.deepEqual([invalid.status, JSON.parse(invalid.body)], [400, { ok: false, error: { code: 'overlay_invalid', message: 'Expected boolean.' } }]);
+    assert.ok((await readFile(overlayFile, 'utf8')).includes('simplify'));
+    // An unsafe file: the refusal's envelope on the read and on Save.
+    await writeFile(join(configRoot, 'workflows', 'web.yaml'), Buffer.from([0xff, 0xfe]));
+    const undecodable = await fetchRaw(new URL('api/workspaces/web/workflow-overlay', base));
+    assert.deepEqual([undecodable.status, JSON.parse(undecodable.body)], [400, { ok: false, error: { code: 'overlay_invalid', message: 'The workflow file is not valid UTF-8.' } }]);
+    replies.push(undecodable.body);
+    await rm(join(configRoot, 'workflows', 'web.yaml'));
+    await symlink(join(configRoot, 'workflows', 'app.yaml'), join(configRoot, 'workflows', 'web.yaml'));
+    const linked = await fetchRaw(new URL('api/workspaces/web/workflow-overlay', base));
+    replies.push(linked.body);
+    assert.deepEqual([linked.status, JSON.parse(linked.body).error.code], [409, 'overlay_unsafe']);
+    const linkedSave = await sent('api/workspaces/web/workflow-overlay', { content: STARTER, sha256: null });
+    assert.deepEqual([linkedSave.status, JSON.parse(linkedSave.body).error.code], [409, 'overlay_unsafe']);
+
+    // An unexpected failure: internal_error, one fixed log line, nothing of the exception.
+    const rename = fs.promises.rename;
+    fs.promises.rename = async () => {
+      throw Object.assign(new Error(`SENTINEL_EXCEPTION at ${configRoot}`), { code: 'EIO' });
+    };
+    syncBuiltinESMExports();
+    let failed;
+    try {
+      failed = await sent(save, { content: STARTER, sha256: savedBody.result.sha256 });
+    } finally {
+      fs.promises.rename = rename;
+      syncBuiltinESMExports();
+    }
+    assert.deepEqual([failed.status, JSON.parse(failed.body)], [500, { ok: false, error: { code: 'internal_error', message: 'The request failed inside the factory.' } }]);
+    const logged = errors.mock.calls.map((entry) => entry.arguments.map(String).join(' '));
+    assert.deepEqual(logged, ['dashboard: the workflow editor\'s save failed inside the factory.']);
+    for (const body of replies) {
+      for (const secret of ['SENTINEL', configRoot, temp, 'sentinel_key', 'make check']) {
+        assert.ok(!body.includes(secret), `${secret} in ${body.slice(0, 200)}`);
+      }
+    }
+  } finally {
+    errors.mock.restore();
+    await dashboard.close();
+  }
 });
 
 test('dashboard (SF-129): api/jobs and the detail carry the stop\'s canonical row, the actions in order and every availability; the detail its settle_ids', async () => {

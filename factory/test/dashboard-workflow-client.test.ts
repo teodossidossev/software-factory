@@ -601,3 +601,356 @@ test('workflow client: the classic workflow as the server projects it: tests_fix
     await rm(config, { recursive: true, force: true });
   }
 });
+
+// ---------- SF-404: the overlay's editor (workflow-editor.js) ----------
+
+const STARTER = 'schema_version: 1\nextends: classic\n';
+const DIGEST = 'a'.repeat(64);
+const editable = (selection: unknown = appSelection()) => ({ workspaces: ['app', 'web'], selection, can_edit_overlay: true });
+const control = (page: Page, name: string): FakeElement | undefined => root(page).querySelectorAll('button, select, textarea').find((node) => node.dataset.wf === name);
+const overlayReads = (page: Page, workspace = 'app'): FetchRequest[] => page.requests.filter((request) => request.method === 'GET' && request.path === `api/workspaces/${workspace}/workflow-overlay`);
+const checksOf = (page: Page, workspace = 'app'): FetchRequest[] => page.requests.filter((request) => request.method === 'POST' && request.path === `api/workspaces/${workspace}/workflow-overlay/validate`);
+const savesOf = (page: Page, workspace = 'app'): FetchRequest[] => page.requests.filter((request) => request.method === 'POST' && request.path === `api/workspaces/${workspace}/workflow-overlay`);
+const source = (page: Page): FakeElement => root(page).querySelector('textarea')!;
+const status = (page: Page): string => root(page).querySelector('.we-status')!.textContent;
+const diffRows = (page: Page): string[] => root(page).querySelectorAll('.we-diff .r').map((row) => `${row.className === 'r' ? ' ' : row.className === 'r add' ? '+' : '-'}${row.querySelector('.c')!.textContent}`);
+const graphSteps = (page: Page): string[] => root(page).querySelectorAll('g[data-wfstep]').map((node) => node.dataset.wfstep!);
+// The three panes the draft's projection fills: the graph, the inspector and the definition.
+const panes = (page: Page) => [root(page).querySelector('svg'), root(page).querySelector('.wf-inspector'), root(page).querySelector('.wf-def')];
+const valid = (projection: unknown = appSelection()) => ({ ok: true, result: { valid: true, projection } });
+const refused = (message: string, at: { line?: number; column?: number } = {}) => ({ ok: true, result: { valid: false, diagnostic: { code: 'overlay_invalid', message, ...at } } });
+
+async function typeInto(page: Page, text: string): Promise<void> {
+  const area = source(page);
+  area.value = text;
+  area.dispatch('input');
+  await page.flush();
+}
+
+// The Workflow page with can_edit_overlay, Edit pressed and the overlay's read answered.
+async function openEditor(content: string | null = null, sha256: string | null = null, selection: unknown = appSelection()): Promise<Page> {
+  const page = await openPage('#workflow');
+  reads(page).at(-1)!.respond(200, editable(selection));
+  await page.flush();
+  control(page, 'edit')!.click();
+  await page.flush();
+  overlayReads(page).at(-1)!.respond(200, { content, sha256 });
+  await page.flush();
+  return page;
+}
+
+test('workflow editor: Edit shows only with can_edit_overlay, for a valid and a diagnostic selection; it is a button the keyboard reaches; the read starts from the starter without a file, diffed against nothing, the focus in the source', async () => {
+  const off = await openWorkflow();
+  assert.equal(control(off, 'edit'), undefined, 'no Edit without can_edit_overlay');
+  const invalid = await openPage('#workflow');
+  reads(invalid).at(-1)!.respond(200, editable({ workspace: 'app', state: 'invalid', diagnostic: { message: 'The workflow does not pass its checks.', file: 'workflows/app.yaml', line: 3, column: 1, problems: 1 } }));
+  await invalid.flush();
+  assert.equal(control(invalid, 'edit')?.tagName, 'BUTTON');
+
+  const page = await openPage('#workflow');
+  reads(page).at(-1)!.respond(200, editable());
+  await page.flush();
+  const edit = control(page, 'edit')!;
+  assert.deepEqual([edit.tagName, edit.getAttribute('type'), edit.getAttribute('title')], ['BUTTON', 'button', 'Edit workflows/app.yaml, the workspace\'s overlay']);
+  edit.focus();
+  edit.click();
+  await page.flush();
+  assert.deepEqual(overlayReads(page).length, 1);
+  assert.match(body(page).textContent, /Reading the workflow file…/);
+  overlayReads(page)[0]!.respond(200, { content: null, sha256: null });
+  await page.flush();
+  // The starter, diffed against nothing; the focus in the source, which its label names.
+  assert.equal(source(page).value, STARTER);
+  assert.equal(page.document.activeElement, source(page));
+  assert.equal(root(page).querySelector('label')!.getAttribute('for'), source(page).id);
+  assert.deepEqual(diffRows(page).filter((row) => row !== ' '), ['+schema_version: 1', '+extends: classic']);
+  assert.match(root(page).querySelector('.jhead .t2')!.textContent, /^app · editing workflows\/app\.yaml · no saved file yet$/);
+  // Checked at once: the panes empty, Save off, until the answer.
+  assert.deepEqual(checksOf(page).map((request) => JSON.parse(request.body!)), [{ content: STARTER }]);
+  assert.deepEqual(panes(page), [null, null, null]);
+  assert.equal(control(page, 'save')!.disabled, true);
+  assert.match(status(page), /^Checking the draft…$/);
+  assert.equal(root(page).querySelector('.we-status')!.getAttribute('role'), 'status');
+  checksOf(page)[0]!.respond(200, valid());
+  await page.flush();
+  assert.deepEqual(graphSteps(page), ['implement', 'fix', 'claude_review', 'lint', 'tests', 'simplify', 'commit']);
+  // A starter without a file can be saved; the buttons are buttons.
+  assert.equal(control(page, 'save')!.disabled, false);
+  assert.deepEqual(['save', 'reload', 'cancel'].map((name) => control(page, name)!.tagName), ['BUTTON', 'BUTTON', 'BUTTON']);
+  assert.equal(page.document.activeElement, source(page), 'the check\'s answer leaves the focus in the source');
+});
+
+test('workflow editor: the source and the diff are set as text, never as markup', async () => {
+  const saved = `${STARTER}# <b>bold</b> &amp; <img src=x onerror=alert(1)>\n`;
+  const page = await openEditor(saved, DIGEST);
+  assert.equal(source(page).value, saved);
+  await typeInto(page, `${saved}# <script>alert(2)</script>\n`);
+  assert.deepEqual(diffRows(page).filter((row) => row.startsWith('+')), ['+# <script>alert(2)</script>']);
+  assert.ok(diffRows(page).includes(' # <b>bold</b> &amp; <img src=x onerror=alert(1)>'));
+  assert.deepEqual([root(page).querySelectorAll('b').length, root(page).querySelectorAll('img').length, root(page).querySelectorAll('script').length], [0, 0, 0]);
+  checksOf(page)[0]!.respond(200, refused('Unknown field <i>x</i>.', { line: 3, column: 1 }));
+  page.tick(300);
+  await page.flush();
+  checksOf(page)[1]!.respond(200, refused('Unknown field <i>x</i>.', { line: 3, column: 1 }));
+  await page.flush();
+  assert.equal(status(page), 'The draft does not pass its checks (line 3, column 1): Unknown field <i>x</i>.');
+  assert.equal(root(page).querySelectorAll('i').length, 0);
+});
+
+test('workflow editor: an edit clears the three panes and turns Save off until its check, sent 300 ms after the last edit; one projection fills the graph, the inspector and the definition; answers to an older draft, another workspace or an older editor are dropped', async () => {
+  const page = await openEditor(STARTER, DIGEST);
+  checksOf(page)[0]!.respond(200, valid());
+  await page.flush();
+  assert.equal(control(page, 'save')!.disabled, true, 'nothing to save in an unchanged file');
+  await typeInto(page, `${STARTER}# a\n`);
+  assert.deepEqual(panes(page), [null, null, null]);
+  assert.equal(control(page, 'save')!.disabled, true);
+  assert.equal(page.document.activeElement, source(page));
+  await typeInto(page, `${STARTER}# ab\n`);
+  // One timer per quiet time: the first edit's was cleared.
+  assert.deepEqual(page.timers.filter((timer) => timer.ms === 300).map((timer) => timer.cleared), [true, false]);
+  assert.equal(page.tick(300), 1);
+  await page.flush();
+  assert.deepEqual(checksOf(page).map((request) => JSON.parse(request.body!).content), [STARTER, `${STARTER}# ab\n`]);
+  // An edit while the check runs: its answer is dropped.
+  await typeInto(page, `${STARTER}# abc\n`);
+  checksOf(page)[1]!.respond(200, valid(webSelection()));
+  await page.flush();
+  assert.deepEqual(panes(page), [null, null, null]);
+  page.tick(300);
+  await page.flush();
+  // A refusal: no panes, Save off, the message and its place.
+  checksOf(page)[2]!.respond(200, refused('Expected boolean.', { line: 5, column: 5 }));
+  await page.flush();
+  assert.deepEqual([panes(page), control(page, 'save')!.disabled, status(page)], [[null, null, null], true, 'The draft does not pass its checks (line 5, column 5): Expected boolean.']);
+  await typeInto(page, `${STARTER}# abcd\n`);
+  page.tick(300);
+  await page.flush();
+  // A floor refusal has no place.
+  checksOf(page)[3]!.respond(200, refused('Every route to a delivery step must run the tests; one does not.'));
+  await page.flush();
+  assert.equal(status(page), 'The draft does not pass its checks: Every route to a delivery step must run the tests; one does not.');
+  await typeInto(page, `${STARTER}# abcde\n`);
+  page.tick(300);
+  await page.flush();
+  checksOf(page)[4]!.respond(200, valid());
+  await page.flush();
+  // The graph, the inspector and the definition of the one projection, the selection shared.
+  assert.equal(control(page, 'save')!.disabled, false);
+  box(page, 'tests').click();
+  control(page, 'definition')!.click();
+  assert.deepEqual([inspector(page).hidden, inspectorRows(page).Step, marked(page)], [false, 'tests', ['  - id: tests', '    executor: claude', '    action: tests']]);
+  stepButton(page, 'lint').click();
+  assert.deepEqual([inspectorRows(page).Step, marked(page)[0], root(page).querySelectorAll('g.wg-sel').map((node) => node.dataset.wfstep)], ['lint', '  - id: lint', ['lint']]);
+  // A failed check: its reason, the panes empty.
+  await typeInto(page, `${STARTER}# x\n`);
+  page.tick(300);
+  await page.flush();
+  checksOf(page)[5]!.fail();
+  await page.flush();
+  assert.match(status(page), /^The draft could not be checked \(Failed to fetch\)\.$/);
+  assert.deepEqual(panes(page), [null, null, null]);
+
+  // Another workspace chosen while app's check runs: app's answer is dropped there.
+  page.tick(300);
+  await typeInto(page, `${STARTER}# y\n`);
+  page.tick(300);
+  await page.flush();
+  const pending = checksOf(page).at(-1)!;
+  const pick = control(page, 'workspace')!;
+  pick.value = 'web';
+  pick.dispatch('change');
+  await page.flush();
+  overlayReads(page, 'web')[0]!.respond(200, { content: null, sha256: null });
+  await page.flush();
+  pending.respond(200, valid());
+  await page.flush();
+  assert.deepEqual([source(page).value, panes(page)], [STARTER, [null, null, null]]);
+  // An older editor's answer: Cancel, Edit again, then the old check answers.
+  const oldCheck = checksOf(page, 'web')[0]!;
+  control(page, 'cancel')!.click();
+  await page.flush();
+  reads(page).at(-1)!.respond(200, editable(webSelection()));
+  await page.flush();
+  control(page, 'edit')!.click();
+  await page.flush();
+  overlayReads(page, 'web')[1]!.respond(200, { content: null, sha256: null });
+  await page.flush();
+  oldCheck.respond(200, valid(appSelection()));
+  await page.flush();
+  assert.deepEqual(panes(page), [null, null, null]);
+  checksOf(page, 'web')[1]!.respond(200, valid(webSelection()));
+  await page.flush();
+  assert.deepEqual(graphSteps(page), ['build', 'ship']);
+});
+
+test('workflow editor: each workspace keeps its draft in memory; the picker switches the draft shown, reading only a workspace without one', async () => {
+  const page = await openEditor(STARTER, DIGEST);
+  await typeInto(page, `${STARTER}# app draft\n`);
+  const pick = control(page, 'workspace')!;
+  pick.value = 'web';
+  pick.dispatch('change');
+  await page.flush();
+  assert.equal(overlayReads(page, 'web').length, 1);
+  overlayReads(page, 'web')[0]!.respond(200, { content: `${STARTER}# web saved\n`, sha256: DIGEST });
+  await page.flush();
+  assert.equal(source(page).value, `${STARTER}# web saved\n`);
+  await typeInto(page, `${STARTER}# web draft\n`);
+  const back = control(page, 'workspace')!;
+  back.value = 'app';
+  back.dispatch('change');
+  await page.flush();
+  assert.deepEqual([overlayReads(page, 'app').length, source(page).value], [1, `${STARTER}# app draft\n`]);
+  assert.match(root(page).querySelector('.jhead .t2')!.textContent, /^app · editing workflows\/app\.yaml · unsaved changes$/);
+  // The page left and opened again: Edit shows the draft kept, checked again.
+  root(page).querySelector('[data-back]')!.click();
+  await page.flush();
+  page.$('open-workflow').click();
+  await page.flush();
+  reads(page).at(-1)!.respond(200, editable());
+  await page.flush();
+  control(page, 'edit')!.click();
+  await page.flush();
+  assert.deepEqual([overlayReads(page, 'app').length, source(page).value, JSON.parse(checksOf(page).at(-1)!.body!).content], [1, `${STARTER}# app draft\n`, `${STARTER}# app draft\n`]);
+});
+
+test('workflow editor: Save sends the text over the digest read and adopts the text, the new digest and the projection it answers; a conflict keeps the draft and offers Reload; an answer that does not arrive leaves Save off until Reload', async () => {
+  const page = await openEditor(STARTER, DIGEST);
+  checksOf(page)[0]!.respond(200, valid());
+  const draft = `${STARTER}steps:\n  simplify: {enabled: false}\n`;
+  await typeInto(page, draft);
+  page.tick(300);
+  await page.flush();
+  checksOf(page)[1]!.respond(200, valid());
+  await page.flush();
+  control(page, 'save')!.click();
+  await page.flush();
+  assert.deepEqual(savesOf(page).map((request) => JSON.parse(request.body!)), [{ content: draft, sha256: DIGEST }]);
+  assert.deepEqual([control(page, 'save')!.disabled, control(page, 'save')!.textContent, status(page)], [true, 'Saving…', 'Saving…']);
+  // While the Save is unresolved, Reload and Cancel can neither drop the draft nor read the file
+  // again: both are off, and a click does nothing.
+  assert.deepEqual([control(page, 'reload')!.disabled, control(page, 'cancel')!.disabled], [true, true]);
+  for (const name of ['reload', 'reload', 'cancel', 'cancel']) {
+    control(page, name)!.click();
+    await page.flush();
+  }
+  assert.deepEqual([overlayReads(page).length, source(page).value, reads(page).length], [1, draft, 1]);
+  const next = 'b'.repeat(64);
+  savesOf(page)[0]!.respond(200, { ok: true, result: { sha256: next, projection: webSelection() } });
+  await page.flush();
+  assert.deepEqual([control(page, 'reload')!.disabled, control(page, 'cancel')!.disabled], [false, false]);
+  assert.deepEqual([status(page), graphSteps(page), diffRows(page)], ['Saved workflows/app.yaml.', ['build', 'ship'], []]);
+  assert.equal(root(page).querySelector('.we-diff')!.textContent, 'No difference.');
+  assert.equal(control(page, 'save')!.disabled, true, 'nothing left to save');
+  assert.equal(page.requests.filter((request) => request.path.startsWith('api/workflows')).length, 1, 'Save reads no other page data');
+
+  // A conflict: the draft kept, the refusal shown, Reload offered.
+  await typeInto(page, `${draft}# mine\n`);
+  page.tick(300);
+  await page.flush();
+  checksOf(page).at(-1)!.respond(200, valid());
+  await page.flush();
+  control(page, 'save')!.click();
+  await page.flush();
+  assert.equal(JSON.parse(savesOf(page)[1]!.body!).sha256, next, 'the digest Save answered');
+  savesOf(page)[1]!.respond(409, { ok: false, error: { code: 'overlay_changed', message: 'The workflow file changed since it was read: Reload it.' } });
+  await page.flush();
+  assert.equal(source(page).value, `${draft}# mine\n`);
+  assert.match(status(page), /^The file changed since it was read; your draft is kept\./);
+  assert.match(control(page, 'reload')!.className, /primary/);
+  // Save waits for Reload: a retry over the same digest would only conflict again.
+  assert.equal(control(page, 'save')!.disabled, true);
+  control(page, 'reload')!.click();
+  control(page, 'reload')!.click();
+  await page.flush();
+  overlayReads(page).at(-1)!.respond(200, { content: draft, sha256: next });
+  await page.flush();
+  await typeInto(page, `${draft}# mine\n`);
+  page.tick(300);
+  await page.flush();
+  checksOf(page).at(-1)!.respond(200, valid());
+  await page.flush();
+  assert.equal(control(page, 'save')!.disabled, false);
+  // Another refusal: its message.
+  control(page, 'save')!.click();
+  await page.flush();
+  savesOf(page)[2]!.respond(400, { ok: false, error: { code: 'overlay_invalid', message: 'Expected boolean.' } });
+  await page.flush();
+  assert.equal(status(page), 'Not saved: Expected boolean.');
+
+  // No answer: the save may have happened; Save stays off, even after a new valid check.
+  control(page, 'save')!.click();
+  await page.flush();
+  savesOf(page)[3]!.fail();
+  await page.flush();
+  assert.match(status(page), /^The answer did not arrive \(Failed to fetch\): the file may or may not be saved\. Reload to read it before saving again\.$/);
+  assert.equal(control(page, 'save')!.disabled, true);
+  await typeInto(page, `${draft}# mine again\n`);
+  page.tick(300);
+  await page.flush();
+  checksOf(page).at(-1)!.respond(200, valid());
+  await page.flush();
+  assert.equal(control(page, 'save')!.disabled, true);
+  // Reload (armed, the draft has changes) reads the file again; Save works again.
+  control(page, 'reload')!.click();
+  control(page, 'reload')!.click();
+  await page.flush();
+  overlayReads(page).at(-1)!.respond(200, { content: draft, sha256: next });
+  await page.flush();
+  assert.equal(source(page).value, draft);
+  await typeInto(page, `${draft}# after reload\n`);
+  page.tick(300);
+  await page.flush();
+  checksOf(page).at(-1)!.respond(200, valid());
+  await page.flush();
+  assert.equal(control(page, 'save')!.disabled, false);
+});
+
+test('workflow editor: Reload and Cancel of a draft with changes arm in place (no confirm()), a second click within ARM_MS discards it, ARM_MS later they disarm; with no change they act at once', async () => {
+  const page = await openEditor(STARTER, DIGEST);
+  checksOf(page)[0]!.respond(200, valid());
+  await page.flush();
+  // Clean: Reload reads again at once.
+  control(page, 'reload')!.click();
+  await page.flush();
+  assert.equal(overlayReads(page).length, 2);
+  overlayReads(page)[1]!.respond(200, { content: STARTER, sha256: DIGEST });
+  await page.flush();
+  // Dirty: the first click arms, with its title; ARM_MS later it disarms.
+  await typeInto(page, `${STARTER}# change\n`);
+  const reload = control(page, 'reload')!;
+  assert.equal(reload.getAttribute('title'), 'Discards your changes and reads the saved file again. Click twice.');
+  reload.click();
+  await page.flush();
+  assert.deepEqual([control(page, 'reload')!.textContent, /primary/.test(control(page, 'reload')!.className), overlayReads(page).length], ['Click again to discard', true, 2]);
+  assert.equal(page.tick(4000), 1);
+  assert.equal(control(page, 'reload')!.textContent, 'Reload');
+  // Armed then clicked again: the draft is discarded and the file read.
+  control(page, 'reload')!.click();
+  control(page, 'reload')!.click();
+  await page.flush();
+  assert.equal(overlayReads(page).length, 3);
+  overlayReads(page)[2]!.respond(200, { content: `${STARTER}# saved\n`, sha256: DIGEST });
+  await page.flush();
+  assert.equal(source(page).value, `${STARTER}# saved\n`);
+  // Cancel of a draft with changes arms; a second click closes the editor and drops the draft.
+  await typeInto(page, `${STARTER}# change\n`);
+  control(page, 'cancel')!.click();
+  await page.flush();
+  assert.deepEqual([control(page, 'cancel')!.textContent, control(page, 'cancel')!.getAttribute('title')], ['Click again to discard', 'Discards your changes and closes the editor. Click twice.']);
+  control(page, 'cancel')!.click();
+  await page.flush();
+  assert.equal(root(page).querySelector('textarea'), null);
+  // The page reads the workflow again; Edit then reads the file again (no draft kept).
+  reads(page).at(-1)!.respond(200, editable());
+  await page.flush();
+  control(page, 'edit')!.click();
+  await page.flush();
+  assert.equal(overlayReads(page).length, 4);
+  overlayReads(page)[3]!.respond(200, { content: STARTER, sha256: DIGEST });
+  await page.flush();
+  // Clean: Cancel closes at once.
+  control(page, 'cancel')!.click();
+  await page.flush();
+  assert.equal(root(page).querySelector('textarea'), null);
+});

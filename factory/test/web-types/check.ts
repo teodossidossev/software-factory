@@ -27,6 +27,7 @@ import type * as SkillRoles from '../../src/skill-roles.js';
 import type * as Skills from '../../src/skills.js';
 import type * as Stats from '../../src/stats.js';
 import type * as TicketHistory from '../../src/ticket-history.js';
+import type * as WorkflowOverlay from '../../src/workflow-overlay.js';
 import type * as Worklog from '../../src/worklog.js';
 import type * as WorklogStore from '../../src/worklog-store.js';
 import type * as WorkspaceEngine from '../../src/workspace-engine.js';
@@ -305,6 +306,10 @@ export interface Checks {
   WorkflowViewDiagnostic: Copy<WorkflowViewDiagnostic, Extract<ServerWorkflowSelection, { state: 'invalid' }>['diagnostic']>;
   WorkflowViewSelection: Copy<WorkflowViewSelection, ServerWorkflowSelection>;
   WorkflowViewPayload: Copy<WorkflowViewPayload, ServerWorkflowView>;
+  WorkflowOverlaySource: Copy<WorkflowOverlaySource, Awaited<ReturnType<typeof WorkflowOverlay.readWorkflowOverlay>>>;
+  WorkflowOverlayDiagnostic: Copy<WorkflowOverlayDiagnostic, WorkflowOverlay.OverlayDiagnostic>;
+  WorkflowOverlayPreview: Copy<WorkflowOverlayPreview, Awaited<ReturnType<typeof WorkflowOverlay.previewWorkflowOverlay>>>;
+  WorkflowOverlaySaved: Copy<WorkflowOverlaySaved, Awaited<ReturnType<typeof WorkflowOverlay.saveWorkflowOverlay>>>;
   HealthStatus: Same<HealthStatus, ReturnType<Dashboard.DashboardHealth['list']>[number]['status']>;
   HealthCheck: Copy<HealthCheck, ReturnType<Dashboard.DashboardHealth['list']>[number]>;
   OpenMergeRequest: Copy<OpenMergeRequest, Awaited<ReturnType<ServerActions['openMergeRequests']>>[number]>;

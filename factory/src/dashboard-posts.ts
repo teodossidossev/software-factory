@@ -381,7 +381,7 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
     };
   }
 
-  function setupPost(target: Exclude<Target, { kind: 'read' | 'action' | 'ticket-check' | 'ticket-task' | 'queue' | 'ticket-attachment-add' | 'ticket-attachment-remove' | 'skill-roles' | 'ticket-planner' }>): Post | undefined {
+  function setupPost(target: Exclude<Target, { kind: 'read' | 'action' | 'ticket-check' | 'ticket-task' | 'queue' | 'ticket-attachment-add' | 'ticket-attachment-remove' | 'skill-roles' | 'ticket-planner' | 'workflow-overlay' }>): Post | undefined {
     if (target.kind === 'worklog') {
       return worklogPost(target);
     }
@@ -615,7 +615,7 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
     }
     const run = post.call(data, remote);
     if (run === undefined) {
-      fail(400, 'invalid_body', `${post.route} expects ${post.shape}; no other keys, no null.`);
+      fail(400, 'invalid_body', post.invalidBodyMessage ?? `${post.route} expects ${post.shape}; no other keys, no null.`);
       return;
     }
     // The second confirmation from another device: the job's ticket (or the route's confirmWhat), typed by the user.

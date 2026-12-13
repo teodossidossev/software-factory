@@ -622,15 +622,22 @@ export function buildWorkflow(templateId: string, templateText: string, overlay?
   return build(templateId, templateText, overlay === undefined ? undefined : parseSource(`workflows/${overlay.workspace}.yaml`, overlay.text), task);
 }
 
+// The workspace's overlay file in the settings folder: <configRoot>/workflows/<workspace>.yaml.
+export function workflowOverlayPath(configRoot: string, workspace: string): string {
+  return join(configRoot, 'workflows', `${workspace}.yaml`);
+}
+
 // The workspace's effective workflow, checked, with the Task's workflow and overrides when given:
 // the template is the overlay's, which a Task's workflow must name too, else the Task's, else
-// classic. A WorkflowError carries the diagnostics.
-export async function loadWorkflow(workspace: string, configRoot: string = configDir(), task?: TaskWorkflow): Promise<LoadedWorkflow> {
+// classic. supplied: the overlay's text to check instead of the file's (the dashboard's editor), read
+// as the file would be, whatever the settings folder holds at the overlay's path. A WorkflowError
+// carries the diagnostics.
+export async function loadWorkflow(workspace: string, configRoot: string = configDir(), task?: TaskWorkflow, supplied?: { text: string }): Promise<LoadedWorkflow> {
   if (!WORKSPACE_NAME_PATTERN.test(workspace)) {
     throw new FactoryError('bad_request', 'The workspace name is not valid.');
   }
   const label = `workflows/${workspace}.yaml`;
-  const text = await readOverlay(configRoot, label, workspace);
+  const text = supplied !== undefined ? supplied.text : await readOverlay(configRoot, label, workspace);
   const overlay = text === undefined ? undefined : parseSource(label, text);
   const selected = task?.workflow;
   const extended = overlay === undefined ? undefined : checkInput(overlay, overlaySchema).extends;

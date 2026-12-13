@@ -111,6 +111,9 @@ test('statusOf maps each code as the dashboard did before SF-139; any other code
     worklog_off: 409, day_not_open: 409, run_busy: 409, worklog_command_missing: 409, invalid_worklog_settings: 400, worklog_unreadable: 409,
     // Approve's writes to Jira: the site or the hook not set, and a day whose writes run.
     worklog_jira_unset: 409, day_busy: 409,
+    // The workflow editor: a refused draft or an overlay that is not UTF-8, an overlay or its folder
+    // that is a link or not regular, an overlay changed since it was read, a source over its bound.
+    overlay_invalid: 400, overlay_unsafe: 409, overlay_changed: 409, overlay_too_large: 413,
   };
   assert.deepEqual({ ...ERROR_STATUS }, before);
   for (const [code, status] of Object.entries(before)) {

@@ -179,7 +179,7 @@ export function sessionUsable(job: Pick<Job, 'session_id'>, reference: string | 
 // round (republishTurn). Each only under the operation lock, in the runner.
 export interface ReplayAdapters {
   resend?: Resend;
-  replayPreparation?: (job: Job) => Promise<void>;
+  replayPreparation?: (job: Job, captureSince?: string) => Promise<void>; // captureSince: the preparation's or the capture's attempt began then
   republishTurn?: (job: Job) => Promise<void>;
   // A check's Fix decision applied, its Fix turn never sent: the classic Tests or E2E Fix.
   replayCheckFix?: (job: Job) => Promise<void>;
@@ -190,8 +190,8 @@ export interface ReplayAdapters {
 // The steps whose recorded session the Implementer's turns resume.
 const IMPLEMENTER_SESSIONS: readonly string[] = ['implement', 'fix'];
 
-// The steps a gate completes in passing, by their action's handler.
-const PASSING_HANDLERS: readonly string[] = ['last_review', 'evidence'];
+// The steps MR preparation goes on from, by their action's handler: a gate's in passing, the capture, the MR text outside mr_prep.
+const PASSING_HANDLERS: readonly string[] = ['last_review', 'evidence', 'dashboard_screenshots', 'mr_text'];
 
 // A step's action handler ('' for a group or an unknown node).
 function actionHandler(workflow: EffectiveWorkflow, stepId: string): string {
@@ -374,19 +374,19 @@ export class WorkflowRecovery implements WorkflowSide {
         await recovery.store.beginAttempt(positionOf(interrupted), new Date(now).toISOString(), usageKeysOf(workflow, outcome.stepId));
       }, session);
     } else if (outcome.kind === 'running' && current.state === 'preparing_mr' && join !== undefined && this.#adapters.replayPreparation !== undefined) {
-      // MR preparation's runner ended during a check or the MR text turn: each child not completed is
-      // replaced (no failure, no counter), and the preparation goes on from its first step not settled.
+      // MR preparation's runner ended during a check or a frozen join's MR text turn: each child not completed is replaced (no failure,
+      // no counter), and the preparation goes on from its first step not settled; a capture older than the preparation runs afresh.
       for (const childId of join.plan.childIds) {
         const child = join.childAttempts[childId]!;
         if (outcome.checkpoint.attempts[child]?.disposition !== 'completed') {
           await recovery.store.replaceChild(outcome.attempt, childId, new Date(now).toISOString(), {}, usageKeysOf(workflow, childId));
         }
       }
-      await this.#adapters.replayPreparation(current);
+      await this.#adapters.replayPreparation(current, outcome.checkpoint.attempts[outcome.attempt]!.startedAt);
     } else if (outcome.kind === 'running' && current.state === 'preparing_mr' && PASSING_HANDLERS.includes(actionHandler(workflow, outcome.stepId)) && this.#adapters.replayPreparation !== undefined) {
-      // A gate cut off while it completed the last review or the evidence check: MR preparation goes on
-      // (its settled checks skipped), and the MR text's gate completes the step where it stands.
-      await this.#adapters.replayPreparation(current);
+      // A gate cut off in passing (the last review, the evidence check), or a runner that ended in the capture (its attempt's start given) or
+      // the MR text turn: MR preparation goes on (settled checks skipped), and the next gate completes the step where it stands, no failure charged.
+      await this.#adapters.replayPreparation(current, actionHandler(workflow, outcome.stepId) === 'dashboard_screenshots' ? outcome.checkpoint.attempts[outcome.attempt]!.startedAt : undefined);
     } else if (outcome.kind === 'running' && current.state === 'preparing_mr' && implementerStep(workflow, outcome.stepId) && this.#adapters.replayCheckFix !== undefined) {
       // A check's Fix decision (tests_fix, e2e_fix) applied, its Fix turn never sent: sent now.
       await this.#adapters.replayCheckFix(current);

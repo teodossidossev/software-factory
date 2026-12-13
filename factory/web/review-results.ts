@@ -5,7 +5,8 @@
 // src/review-results.ts), grouped by step in the pipeline's order, the Task check's as
 // ticket-level; each attempt with its iteration, its status, its findings by severity and its
 // measurements; a command step's with its duration, reason, omitted files and a link to each kept
-// file (output log; an e2e attempt's summary and failed-spec screenshots), and an e2e attempt's
+// file (output log; an e2e attempt's summary and failed-spec screenshots; the dashboard capture's
+// screenshots, under "Dashboard screenshots", each by its page and theme), and an e2e attempt's
 // excluded known failures. Hidden while the job has none; drawn again
 // only when what it shows changed. Also the Merge request screen's ready-to-test card, which
 // renderMrChecks puts first in its side panel (readyToTestCards). Also the words of who made a Task
@@ -37,10 +38,11 @@ type ReviewResultMetricsRow = NonNullable<ReviewResultRow['metrics']['codex']>;
 // The steps in the pipeline's order, with their headings.
 const RR_STEPS: ReadonlyArray<readonly [ReviewResultRow['step'], string]> = [
   ['task_check', 'Task check (ticket-level)'], ['claude_review', 'Claude review'], ['codex_gate', 'Codex gate'], ['simplify', 'Simplification pass'], ['last_review', 'Last review'],
-  ['tests', 'Workspace tests'], ['e2e', 'E2E specs'], ['merge_check', 'Merge check'],
+  ['tests', 'Workspace tests'], ['e2e', 'E2E specs'], ['dashboard_screenshots', 'Dashboard screenshots'], ['merge_check', 'Merge check'],
 ];
-// The steps that run a command: their attempts show a reason and their output log, no findings.
-const RR_COMMAND_STEPS: ReadonlySet<ReviewResultRow['step']> = new Set(['tests', 'e2e', 'merge_check']);
+// The steps that run a command: their attempts show a reason and their files, no findings (the
+// dashboard's capture: its screenshots).
+const RR_COMMAND_STEPS: ReadonlySet<ReviewResultRow['step']> = new Set(['tests', 'e2e', 'dashboard_screenshots', 'merge_check']);
 // The severities in their fixed order.
 const RR_SEVERITIES: ReadonlyArray<ReviewResultFindingRow['severity']> = ['blocker', 'major', 'nit', 'advice'];
 // Each status's words and its verdict chip's class.
@@ -130,13 +132,16 @@ function rrEvidenceLink(result: ReviewResultRow, file: ReviewResultRow['evidence
 }
 
 // One kept file of an attempt on a line of its own: an output log by its name with its note after
-// it, an e2e summary as "Summary", a failed spec's screenshot by its spec's label (its note), or by
-// its file's name when the label is empty or blank, so every screenshot has a link to click.
+// it, an e2e summary as "Summary", a dashboard screenshot by its page and theme (its note, as
+// "#board [light]"), a failed spec's screenshot by its spec's label (its note), or by its file's name
+// when the label is empty or blank, so every screenshot has a link to click.
 function rrEvidenceLine(result: ReviewResultRow, file: ReviewResultRow['evidence'][number]): HTMLElement {
   const line = el('div', 'expected');
   const name = file.path.slice(file.path.lastIndexOf('/') + 1);
   if (file.kind === 'summary') {
     line.append(rrEvidenceLink(result, file, 'Summary'));
+  } else if (file.kind === 'screenshot' && result.step === 'dashboard_screenshots') {
+    line.append(rrEvidenceLink(result, file, file.note.trim() === '' ? name : file.note));
   } else if (file.kind === 'screenshot') {
     line.append(el('span', 'muted', 'Failed: '), rrEvidenceLink(result, file, file.note.trim() === '' ? name : file.note));
   } else {

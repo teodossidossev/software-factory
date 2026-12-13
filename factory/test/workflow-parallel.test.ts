@@ -380,17 +380,21 @@ test('tests_fix is deferred through mr_prep to the delivery join, which takes it
 test('classic: tests_fix leaves mr_prep for fix at mr_prep\'s join, the earlier of two failing exits charged alone; review_fix from the review round\'s findings', async () => {
   const workflow = await classic();
   const ctx = context({ facts: { fix_due: true, tests_configured: true, e2e_configured: true }, edgeCapSettings: { SF_MAX_ITERATIONS: 3 } });
-  const failing = [done(result('tests', 'fail')), done(result('e2e', 'fail')), done(result('mr_text', 'pass'))];
+  const failing = [done(result('tests', 'fail')), done(result('e2e', 'fail'))];
   const mrPrep = joinOf(workflow, 'mr_prep', failing, ctx);
   assert.deepEqual(mrPrep.decision, decided(pos('mr_prep'), [], { kind: 'back', to: 'fix', rule: { kind: 'edge', edgeId: 'tests_fix', edgeIndex: 2 }, iterationDelta: 1, incrementEdgeIndex: 2 }));
   // tests_fix at its cap stops there; e2e_fix is not tried in its place.
   const capped = joinOf(workflow, 'mr_prep', failing, ctx, pos('mr_prep', 'g1', { edgeUses: { 2: 2 } }));
   assert.deepEqual(capped.decision.kind === 'needs_human' && capped.decision.reason, { code: 'edge_cap', edgeId: 'tests_fix', edgeIndex: 2, cap: 2 });
-  const e2eOnly = joinOf(workflow, 'mr_prep', [done(result('tests', 'pass')), done(result('e2e', 'fail')), done(result('mr_text', 'pass'))], ctx, pos('mr_prep', 'g1', { edgeUses: { 2: 2 } }));
+  const e2eOnly = joinOf(workflow, 'mr_prep', [done(result('tests', 'pass')), done(result('e2e', 'fail'))], ctx, pos('mr_prep', 'g1', { edgeUses: { 2: 2 } }));
   assert.deepEqual(e2eOnly.decision, decided(pos('mr_prep', 'g1', { edgeUses: { 2: 2 } }), [], { kind: 'back', to: 'fix', rule: { kind: 'edge', edgeId: 'e2e_fix', edgeIndex: 3 }, iterationDelta: 1, incrementEdgeIndex: 3 }));
-  // A pass goes on to last_review inside delivery, which is sequential.
-  const passing = joinOf(workflow, 'mr_prep', [done(result('tests', 'pass')), done(result('e2e', 'pass')), done(result('mr_text', 'pass'))], context({ facts: { tests_configured: true, e2e_configured: true, last_review_configured: true } }));
-  assert.deepEqual(passing.decision, decided(pos('mr_prep'), [], { kind: 'advance', to: 'last_review', rule: { kind: 'sequential' } }));
+  // A pass goes on inside delivery, which is sequential: to the dashboard screenshots where the
+  // iteration changes the dashboard, else past them to the MR text.
+  const checked = [done(result('tests', 'pass')), done(result('e2e', 'pass'))];
+  const passing = joinOf(workflow, 'mr_prep', checked, context({ facts: { tests_configured: true, e2e_configured: true, last_review_configured: true, dashboard_screenshots_required: true } }));
+  assert.deepEqual(passing.decision, decided(pos('mr_prep'), [], { kind: 'advance', to: 'dashboard_screenshots', rule: { kind: 'sequential' } }));
+  const plain = joinOf(workflow, 'mr_prep', checked, context({ facts: { tests_configured: true, e2e_configured: true, last_review_configured: true, dashboard_screenshots_required: false } }));
+  assert.deepEqual(plain.decision, decided(pos('mr_prep'), [], { kind: 'advance', to: 'mr_text', rule: { kind: 'sequential' } }));
   const reviewCtx = context({ facts: { fix_due: true, claude_review_eligible: true, gate_eligible: true }, edgeCapSettings: { SF_MAX_ITERATIONS: 3 } });
   const blocker = finding('blocker', 'broken', { path: 'src/x.ts', line: 3, source: 'codex' });
   const review = joinOf(workflow, 'review_round', [done(result('claude_review', 'pass')), done(result('codex_gate', 'findings', [blocker]))], reviewCtx);

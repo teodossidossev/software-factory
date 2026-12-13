@@ -207,6 +207,7 @@ export interface Checks {
   JobDetail: Copy<JobDetail, ServerDetail>;
   LastReviewView: Copy<LastReviewView, NonNullable<ServerDetail['last_review']>>;
   LastReviewComment: Copy<LastReviewComment, NonNullable<ServerDetail['last_review']>['comments'][number]>;
+  ReviewResultStep: Same<ReviewResultStep, NonNullable<ServerDetail['review_results']>[number]['step']>;
   MergeRequestStatus: Copy<MergeRequestStatus, NonNullable<Awaited<ReturnType<ServerActions['mergeRequestStatus']>>['status']>>;
   CheckOutput: Copy<CheckOutput, NonNullable<NonNullable<ServerCheckView['check']>['output']>>;
   CheckView: Copy<CheckView, ServerCheckView>;

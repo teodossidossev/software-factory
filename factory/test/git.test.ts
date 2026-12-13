@@ -49,6 +49,11 @@ const COMPUTED: readonly string[] = [
   // The daily worklog's proposal command (worklog.command, an absolute path the user sets, or the
   // repository's scripts/worklog/propose.sh), run without a shell, never git.
   'worklog-run.ts: command',
+  // The dashboard screenshots (SF-418): the capture's bwrap (bwrap on PATH, or a fake one in the
+  // tests), which runs this Node on the compiler and the capture worker after its "--", never git;
+  // inside it, the worker's Chrome (SF_DASHBOARD_CHROME or the first of CHROME_CANDIDATES).
+  'dashboard-screenshots.ts: bwrap',
+  'dashboard-capture.ts: chrome',
 ];
 
 const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();

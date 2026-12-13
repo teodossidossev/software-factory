@@ -5,7 +5,10 @@ was last checked. The mechanics are in the [trust model](guide/trust-model.md); 
 found the gaps are in [audits/](audits/README.md). Update this file whenever a change moves a line
 between "protected" and "open", and after every audit.
 
-Last checked: 2026-12-13, memory containment (SF-410): on 2026-12-13 two test runs grew past
+Last checked: 2026-12-13, dashboard screenshots: a change of the factory's own dashboard is now
+drawn in Chrome before it is ready, from the worktree's own scripts, in a sandbox of its own
+without network ("Dashboard screenshots are taken offline" below).
+Before it: 2026-12-13, memory containment (SF-410): on 2026-12-13 two test runs grew past
 50 GB, filled the swap and the kernel's OOM killer took `sf serve` down twice. Every test run's
 Node heap is now capped, and the service's `memory.conf` drop-in sets `MemoryMax=` and
 `OOMPolicy=continue`. These limits narrow such a run but do not cap swap and do not guarantee that
@@ -107,6 +110,22 @@ refused), and the factory's test command passed in a sandbox without network on 
   factory's own forwarder and bridge, and no other service, socket or host. One e2e
   run at a time runs on the machine (a host-wide lock, which a script takes too with `flock`), so
   two of the factory's runs never use a backend at the same time.
+- **Dashboard screenshots are taken offline.** In the factory's own workspace, a change of the
+  dashboard is compiled and drawn before its MR text is written. Both steps run in bubblewrap: the
+  whole file system read-only (the worktree too), the job's path denials and `/run` hidden (where
+  a hidden folder holds them, only Node, the factory's `package.json`, `dist`, `node_modules` and
+  `workflows`, with the hidden paths inside them hidden again, and the browser's own program,
+  library and resource files, one file at a time, are shown again, read-only; a resource folder
+  never whole, nothing else of the browser's folder, and no link; a browser or a part of the
+  installation that a denial names itself is refused), a private `/tmp`, a
+  network namespace of its own with only its loopback, an environment of only `PATH`, `LANG` and a
+  private home, and one private scratch folder for the compiled scripts and Chrome's profile, removed when the
+  capture ends. The pages are served on `127.0.0.1` of that namespace from fixture data, with no
+  token, no state of the factory, no credential and no provider. Chrome runs there without its own
+  sandbox: bubblewrap is the boundary. Every child is killed when the capture ends or times out
+  (45 s to compile, 10 s per page and theme, 180 s in all). The screenshots are kept only when
+  every page and theme was captured, each a PNG of at most 2 MiB (8 MiB together), and read back
+  as written; the last review sees them as images.
 - **Memory is limited, not contained.** Node's heap in every test and e2e run is capped
   (`--max-old-space-size`, 4096 MB by default, `SF_TEST_HEAP_MB`), and a Node run that reaches the
   cap fails as `Node heap limit reached`. The cap covers Node's old-space heap only: buffers,

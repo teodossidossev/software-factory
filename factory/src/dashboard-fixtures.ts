@@ -1,0 +1,407 @@
+// The dashboard capture's fixture replies (src/dashboard-screenshots.ts): every read the page makes
+// on the pages a capture takes, answered with synthetic data of fixed dates, typed by the page's own
+// payload types (web/types.d.ts, which test/web-types/check.ts holds to the server's). One
+// workspace, "fixture", with a ready job (one iteration, a Stream message, one modified text file,
+// an MR draft), a working one, a pushed and merged one and a planned ticket; the installed classic
+// workflow's projection; two Goals weeks with points and timings (one Task of them the factory's own
+// workspace's), the Stats of the same costs and
+// runs, and one record on each other data page. No file of the factory's state is read: the data is
+// all here, and the workflow is the installed template's.
+// Also the pages a capture takes, each with what it shows of this data once it is drawn (PAGES).
+/// <reference path="../web/types.d.ts" />
+import { readFileSync } from 'node:fs';
+import { projectWorkflowView } from './dashboard-workflow.js';
+import { PACKAGE_ROOT } from './package-root.js';
+import { buildWorkflow } from './workflow.js';
+import { FACTORY_WORKSPACE } from './workspace-engine.js';
+
+// The fixture's workspace.
+export const FIXTURE_WORKSPACE = 'fixture';
+const WS = FIXTURE_WORKSPACE;
+
+// What a page shows once it is drawn: an element of selector that is visible and has content (text,
+// a value or graphics), at least min of them, one holding text when given; value: an input whose
+// value is not empty.
+export interface Readiness {
+  selector: string;
+  text?: string;
+  min?: number;
+  value?: true;
+}
+
+// A page's readiness: one check, or a list of them when versions of the page draw the same data
+// differently; the page is drawn once any of them holds.
+export type PageReadiness = Readiness | readonly Readiness[];
+
+// Every page a capture may take, by its URL hash, in the order the screenshots keep, and what it
+// shows of the fixture's data: the ready job's card, the workflow's first step, both Goals weeks
+// (on a Goals page with tiles, this week's landings tile beside last week's; on the older one with
+// one weekly table, each week's button of its Tasks), the digest's section, the Stats chart, the
+// review request, the skill, the worklog's day, the planned ticket's Task, and the ready job's
+// Stream message, MR title and added line.
+const J = `#${WS}/SF-1`;
+export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageReadiness>([
+  ['#board', { selector: `#cols .card[data-open="${WS}/SF-1"]` }],
+  ['#home', { selector: `#home .card[data-open="${WS}/SF-1"]` }],
+  ['#workflow', { selector: '[data-wfstep="implement"]' }],
+  ['#goals', [{ selector: '.gl-tiles .st-tile', text: 'last week 2' }, { selector: '[data-gl^="week-"]', min: 2 }]],
+  ['#digest', { selector: '.dg-brief .dg-sec' }],
+  ['#stats', { selector: '[data-chart="cost-day"] svg' }],
+  ['#merge-requests', { selector: '#merge-requests', text: 'Fixture review request' }],
+  ['#skills', { selector: '[data-sk-open="fixture-skill"]' }],
+  ['#worklog', { selector: '.wl-dayitem' }],
+  [`#${WS}/SF-4/ticket`, { selector: '#ticket', text: 'Fixture task body' }],
+  [J, { selector: '#stream', text: 'Fixture stream message' }],
+  [`${J}/mr`, { selector: '#mrTitle', value: true }],
+  [`${J}/changes`, { selector: '#dbody .r .c.add' }],
+]);
+
+// The themes each page is drawn in, light first, and how long one page in one theme may take.
+export const THEMES = ['light', 'dark'] as const;
+export type Theme = (typeof THEMES)[number];
+export const PAGE_TIMEOUT_MS = 10_000;
+
+const DAY = '2026-12-10';
+const at = (time: string, day = DAY): string => `${day}T${time}:00.000Z`;
+const BASE = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
+const MR_TITLE = 'feat(SF-1): Greet the whole world';
+const MR_BODY = '## Summary\n\nThe greeting names the whole world.\n\n## Testing\n\n### Checks\n\n- Workspace tests passed.';
+const TASK_TEXT = '---\nticket: SF-4\ntitle: Fixture planned ticket\nbase: main\n---\n\n# SF-4\n\nFixture task body: the planned ticket the capture opens.\n';
+
+// A job of the board, from its ticket, state and the few fields that differ.
+function jobRow(ticket: string, title: string, state: JobState, extra: Partial<JobRow> = {}): JobRow {
+  return {
+    workspace: WS, ticket, title, branch: `${ticket}-fixture`, base: 'main', continues: null, state, iteration: 1, updated_at: at('11:00'), created_at: at('09:00'),
+    error: null, worktree: null, prepared_commit: null, fixes: 0, gate_fixes: 0, gate_tokens: 0, files: 1, mr: null, mr_host: { host: 'github', reason: null },
+    paused: null, limit: null, task_changed: false, turn_limit: null, handover: null, handoff_skipped: null, claude_review: false, progress: null,
+    stop_code: null, stop_kind: null, stop_group: null, actions: [], availability: {}, planner: { owner: 'claude_code', chat: null, discuss: null, suggestion: null },
+    cost_usd: 1.25, review: 'clean', now: null, tool_calls: 12, stop: null, last_review: null, ...extra,
+  };
+}
+
+const READY = jobRow('SF-1', 'Greet the whole world', 'ready_for_human_review', {
+  prepared_commit: BASE, actions: [{ action: 'approve', label: 'Approve', primary: true, danger: false }, { action: 'abort', label: 'Abort…', primary: false, danger: true }],
+  availability: { approve: '', abort: '', say: '' },
+});
+const WORKING = jobRow('SF-2', 'Show the greeting on the start page', 'working', {
+  review: null, now: { who: 'implementer', what: 'Editing src/greeting.ts', ts: at('11:05') },
+  progress: { steps: [{ text: 'Code', done: false }, { text: 'Review', done: false }], phase: 'code', fix_round: 0, ready_from: at('11:40'), ready_to: at('12:10') },
+});
+const PUSHED = jobRow('SF-3', 'Say goodbye', 'pushed', {
+  updated_at: at('16:00', '2026-12-09'), created_at: at('10:00', '2026-12-09'),
+  mr: { host: 'github', number: 42, url: 'https://example.invalid/fixture/pull/42', state: 'merged', merge_commit: BASE, merged_at: at('16:00', '2026-12-09') },
+});
+const JOBS: JobRow[] = [READY, WORKING, PUSHED];
+
+const WORKSPACES: WorkspacesPayload = {
+  workspaces: [{
+    name: WS, path: '/fixture', liveJobs: 2, problem: null, handoff: null, color: 'teal', app: WS, description: 'The capture\'s fixture workspace.',
+    derived_description: null, digest: { track: true, my_work: true },
+  }],
+  handoff_default: 'off',
+  digest: { times: ['08:00'], weekdays_only: true, language: 'en' },
+};
+
+const PLANNED: TicketRow = {
+  workspace: WS, ticket: 'SF-4', title: 'Fixture planned ticket', base: 'main', draft: false, owner: 'claude_code', planning_chat: null, job: null, lands_after: [],
+  attachments: [], conversation: { message: 'Plan SF-4.', url: null },
+  check: { state: 'ready', check_reason: null, stale: false, running: false, blockers: 0, majors: 0, start_note: null },
+  queue_position: null, queue_error: null, queue_reason: null, queue_force: false, queue_retry: null,
+};
+
+const TICKETS: TicketsPayload = {
+  tickets: [PLANNED], archived: [], job_lands_after: [], chains: [],
+  queue: { max_running: 3, running: 1, held: false, hold_reason: null, next: null, on_limit: 'resume-then-queue', limit_hold: null },
+};
+
+const HEALTH: HealthCheck[] = [{ label: 'Runners', status: 'ok', detail: 'Every runner answers.', since: at('08:00') }];
+
+const COORDINATOR: CoordinatorState = { status: { text: 'Fixture status: one ticket ready for review.', at: at('10:30') }, questions: [], link: null, status_requested_at: null, landed_today: 1 };
+
+// The ready job's one iteration: a clean review and gate.
+const ITERATION: IterationRow = {
+  number: 1, files: [{ additions: 1, deletions: 1 }], review: { verdict: 'clean', summary: 'The change does what the Task asks.', items: [] },
+  gate: { verdict: 'clean', summary: 'No findings.', items: [], model: null }, gate_override: null, simplify: null,
+};
+
+type ResultRow = NonNullable<JobDetail['review_results']>[number];
+const METRICS: ResultRow['metrics'] = { seconds: 42, cost_usd: null, tokens: null, model: null, model_version: null, effort: null, role: 'only' };
+const TESTS_ATTEMPT = '20261210T101000000Z-0a1b2c3d';
+const SHOTS_ATTEMPT = '20261210T101500000Z-1a2b3c4d';
+const RESULTS: ResultRow[] = [
+  {
+    schema_version: 1, step: 'tests', attempt: TESTS_ATTEMPT, iteration: 1, status: 'pass', reason: null, classic_reason: null, reused_from: null, omissions: [], findings: [], metrics: METRICS,
+    evidence: [{ kind: 'log', path: `evidence/tests/${TESTS_ATTEMPT}/output.log`, note: "the command's combined stdout and stderr, redacted", producer: 'tests', created_at: at('10:11') }],
+  },
+  {
+    schema_version: 1, step: 'dashboard_screenshots', attempt: SHOTS_ATTEMPT, iteration: 1, status: 'pass', reason: null, classic_reason: null, reused_from: null, omissions: [], findings: [], metrics: METRICS,
+    evidence: (['light', 'dark'] as const).map((theme, index) => ({ kind: 'screenshot' as const, path: `evidence/dashboard_screenshots/${SHOTS_ATTEMPT}/dashboard-${index + 1}.png`, note: `#board [${theme}]`, producer: 'dashboard_screenshots', created_at: at('10:16') })),
+  },
+];
+
+// A job's detail: the ready one's with its iteration and MR draft; the others' with none.
+function detail(row: JobRow): JobDetail {
+  const ready = row.ticket === READY.ticket;
+  return {
+    job: row, iterations: ready ? [ITERATION] : [], mr: ready, mr_title: ready ? MR_TITLE : null, confirm_actions: [], ledger: [], settle_ids: [], explanation: null, last_review: null,
+    ...(ready ? { review_results: RESULTS } : {}),
+  };
+}
+
+const STREAM: StreamEntry[] = [
+  { k: '0', ts: at('09:01'), it: 0, who: 'factory', t: 'prompt', kind: 'implement', text: 'Implement SF-1.', first: 'Implement SF-1.', task_changed: false },
+  { k: '1', ts: at('09:20'), it: 0, who: 'implementer', t: 'text', text: 'Fixture stream message: the greeting now names the whole world.' },
+  { k: '2', ts: at('09:30'), it: 1, who: 'factory', t: 'changes', files: 1, paths: ['src/greeting.ts'] },
+  { k: '3', ts: at('09:45'), it: 1, who: 'codex', t: 'verdict', verdict: 'clean', effective: null, summary: 'No findings.', items: [] },
+  { k: '4', ts: at('10:20'), it: 1, who: 'factory', t: 'state', from: 'preparing_mr', to: 'ready_for_human_review', code: null, msg: null },
+];
+
+const MR_VIEW: MrView = {
+  title: MR_TITLE, body: MR_BODY, factory: { title: MR_TITLE, body: MR_BODY }, edited: false, factory_new_at: null, branch: READY.branch, base: 'main',
+  branch_editable: true, branch_reason: null, base_editable: true, base_reason: null, problems: [], pushed: false, pushed_at: null, editable: true, readonly_reason: null,
+  target: { host: 'github', repository: 'fixture/fixture' },
+  rules: { commit_types: ['feat', 'fix', 'refactor', 'docs', 'test', 'chore'], max_header_chars: 72, required_headings: ['## Summary', '## Testing'], manual_claim: { source: '^$', flags: '' } },
+  commit: { title: MR_TITLE, body: MR_BODY }, commit_differs: false, notes: '',
+};
+
+const CHANGES_INDEX: ChangesIndex = { base: { ref: 'main', commit: BASE }, iterations: [{ n: 1, base_commit: BASE }] };
+const CHANGES_LIST: ChangesList = { files: [{ path: 'src/greeting.ts', status: 'modified', additions: 1, deletions: 1, binary: false, unavailable: false }], more: false };
+const FILE_BEFORE: FileVersion = { kind: 'text', text: '// The greeting.\nexport const greeting = "hello";\n' };
+const FILE_AFTER: FileVersion = { kind: 'text', text: '// The greeting.\nexport const greeting = "hello, whole world";\n' };
+
+const TICKET_PAGE: TicketPage = {
+  ticket: PLANNED, task: { text: TASK_TEXT, sha256: 'f'.repeat(64) },
+  plan: { starts_from: 'main', files: [{ path: 'src/greeting.ts', sensitive: false }], scoped: true, waits_for: [] },
+  check: { check: { status: 'checked', output: { paraphrase: 'The planned ticket of the fixture.', findings: [], files: [{ path: 'src/greeting.ts', action: 'modify' }], verdict: 'ready' }, error: null, model: null, cost_usd: 0.4, ended_at: at('08:30') }, stale: false, running: false, check_reason: null },
+  check_rounds: 1, check_usd: 0.4, check_usd_complete: true, check_round_list: [{ ended_at: at('08:30'), mode: 'full', verdict: 'ready', cost_usd: 0.4 }],
+  history: [{ ts: at('08:00'), text: 'Task file written.' }], plan_approved_at: null, planner_session: null, prototypes: [],
+};
+
+// ---------- Goals and Stats: two weeks of the same tickets, costs and runs ----------
+
+const measure = (value: number): GoalsMeasure => ({ value, known: 1, unknown: 0 });
+const series = (sum: number, points: number, tasks: number): GoalsSeries => ({ sum, points, tasks, per_point: points === 0 ? null : sum / points, covered: 1, partial: 0, unknown: 0, unpointed: 0 });
+// An elapsed time's series: none of its Tasks timed from an estimated first write.
+const interval = (sum: number, points: number, tasks: number) => ({ ...series(sum, points, tasks), estimated: 0 });
+const ACTIONS: GoalsActions = { say: 1, settle: 0, accept: 0, quick_fix: 0 };
+// Every fixture Task's first write is recorded, not estimated from a Task check.
+const RECORDED_WRITE = { first_write_estimated: false };
+
+function goalsTicket(ticket: string, points: number, day: string, usd: number, hours: number, workspace = WS): GoalsTicket {
+  return {
+    ...RECORDED_WRITE, workspace, ticket, points, engine: 'classic', runs: 1, first_write: at('08:00', day), first_start: at('09:00', day), first_ready: at(`${String(9 + hours).padStart(2, '0')}:00`, day),
+    landed_at: at('18:00', day), landing: 'merge_request', merged_at: at('18:00', day), to_merge_s: 9 * 3600, to_ready_s: hours * 3600,
+    claude_usd: measure(usd), claude_tokens: measure(usd * 100_000), codex_tokens: measure(40_000), actions: ACTIONS, actions_partial: false, findings_at_accept: 0, findings_unknown: 0,
+    question_responses: { implementer: { answered: 0, duration: measure(0) }, coordinator: { answered: 0, duration: measure(0) } }, plan_approval_count: 1, plan_approval_times: [at('08:30', day)],
+  };
+}
+
+function goalsWeek(week: string, tickets: GoalsTicket[]): GoalsWeek {
+  const points = tickets.reduce((sum, ticket) => sum + (ticket.points ?? 0), 0);
+  const total = (pick: (ticket: GoalsTicket) => number): number => tickets.reduce((sum, ticket) => sum + pick(ticket), 0);
+  const responses: GoalsWeekResponseSource = { answered: 0, duration: series(0, points, tickets.length), mean_s: null };
+  return {
+    week, completed: tickets.length, pointed: tickets.length, points,
+    to_merge: interval(total((ticket) => ticket.to_merge_s ?? 0), points, tickets.length), to_ready: interval(total((ticket) => ticket.to_ready_s ?? 0), points, tickets.length),
+    claude_usd: series(total((ticket) => ticket.claude_usd.value ?? 0), points, tickets.length), claude_tokens: series(total((ticket) => ticket.claude_tokens.value ?? 0), points, tickets.length),
+    codex_tokens: series(total((ticket) => ticket.codex_tokens.value ?? 0), points, tickets.length),
+    actions: { say: tickets.length, settle: 0, accept: 0, quick_fix: 0 }, actions_partial: 0, findings_at_accept: 0, findings_unknown: 0,
+    question_responses: { implementer: responses, coordinator: responses }, plan_approval_count: tickets.length,
+    human_mr_findings: { findings: 1, covered: 1, pending: 0, gaps: 0 }, recorded_linked_bugs: { known: 0, merge_time_known: 0, link_gaps: 0, maturity: 'immature' }, tickets,
+  };
+}
+
+// The weeks by their Monday, newest first: this one (of DAY) and the one before, whose first Task is
+// the factory's own workspace's (the Goals page's factory group).
+const WEEKS: GoalsWeek[] = [
+  goalsWeek('2026-12-07', [goalsTicket('SF-3', 3, '2026-12-09', 4.5, 3)]),
+  goalsWeek('2026-11-30', [goalsTicket('SF-90', 5, '2026-12-02', 7.25, 5, FACTORY_WORKSPACE), goalsTicket('SF-91', 2, '2026-12-03', 2.1, 2)]),
+];
+
+// A group's Tasks with their median hours from the first Start to ready and to landed.
+function goalsGroup(tickets: readonly GoalsTicket[]) {
+  const median = (end: (ticket: GoalsTicket) => string | null): number | null => {
+    const hours = tickets.flatMap((ticket) => {
+      const ts = end(ticket);
+      return ts === null ? [] : [(Date.parse(ts) - Date.parse(ticket.first_start)) / 3_600_000];
+    }).sort((a, b) => a - b);
+    const middle = Math.floor(hours.length / 2);
+    return hours.length === 0 ? null : hours.length % 2 === 1 ? hours[middle]! : (hours[middle - 1]! + hours[middle]!) / 2;
+  };
+  return { completed: tickets.length, median_start_to_ready_h: median((ticket) => ticket.first_ready), median_start_to_landed_h: median((ticket) => ticket.landed_at) };
+}
+
+// The overview's 12 Mondays up to this week's, newest first, each week's Tasks split into the
+// factory's own workspace's and the product workspaces'; the two weeks above hold the landings.
+const GOALS_OVERVIEW = {
+  overview: {
+    first_pointed_week: WEEKS.at(-1)!.week,
+    weeks: Array.from({ length: 12 }, (_, index) => {
+      const monday = new Date(Date.parse(`${WEEKS[0]!.week}T00:00:00.000Z`) - index * 7 * 86_400_000).toISOString().slice(0, 10);
+      const week = WEEKS.find((row) => row.week === monday);
+      const tickets = week?.tickets ?? [];
+      const actions = week?.actions ?? { say: 0, settle: 0, accept: 0, quick_fix: 0 };
+      const done = actions.say + actions.settle + actions.accept + actions.quick_fix;
+      return {
+        week: monday, factory: goalsGroup(tickets.filter((ticket) => ticket.workspace === FACTORY_WORKSPACE)),
+        product: goalsGroup(tickets.filter((ticket) => ticket.workspace !== FACTORY_WORKSPACE)), actions, actions_partial: week?.actions_partial ?? 0,
+        actions_per_task: tickets.length === 0 ? null : done / tickets.length,
+        claude_usd: week?.claude_usd ?? series(0, 0, 0), to_ready: week?.to_ready ?? interval(0, 0, 0), to_merge: week?.to_merge ?? interval(0, 0, 0),
+      };
+    }),
+  },
+};
+
+const GOALS: GoalsPayload = {
+  ...GOALS_OVERVIEW, generated_at: at('11:00'), workspace: null, workspaces: [WS, FACTORY_WORKSPACE], weeks: WEEKS, engines: { classic: WEEKS, workflow: [] },
+  coverage: { completed: 3, pointed: 3, undated: [] }, notes: { truncated: 0, unreadable: 0, events_skipped: 0 }, budget_calibration: null,
+};
+
+const COST_ROLES: readonly StatsCostRole[] = ['implementer', 'claude_review', 'simplify', 'last_review', 'task_check', 'digest', 'explanation'];
+const cost = (implementer: number, review: number): Record<StatsCostRole, number> => ({ ...Object.fromEntries(COST_ROLES.map((role) => [role, 0])), implementer, claude_review: review }) as Record<StatsCostRole, number>;
+const TOKENS: StatsGateTokens = { input: 30_000, cached_input: 10_000, output: 4_000 };
+const STATS_DAYS: StatsDayRow[] = ['2026-12-02', '2026-12-03', '2026-12-04', '2026-12-07', '2026-12-08', '2026-12-09', '2026-12-10'].map((day, index) => ({
+  day, cost: cost([6.1, 1.6, 0.8, 2.4, 1.2, 3.9, 1.1][index]!, [1.15, 0.5, 0.2, 0.6, 0.3, 0.6, 0.15][index]!), codex_tokens: TOKENS, started: index % 3 === 0 ? 2 : 1,
+}));
+const findings = (blocker: number, major: number, nit: number): StatsFindings => ({ blocker, major, nit });
+const arm = (name: 'on' | 'off'): StatsArmRow => ({ arm: name, jobs: 2, delivered: 2, aborted: 0, cost_usd: 8, cost_complete: true, usd_per_delivered: 4, median_iterations: 2, codex_findings: 3, codex_findings_per_job: 1.5 });
+const opinion: StatsSecondOpinion = { iterations: 4, caught: 1, findings: 2, fixed: 2, cases: [] };
+
+const STATS: StatsPayload = {
+  generated_at: at('11:00'), period: { from: '2026-12-04', to: DAY }, workspaces: [WS], now: { running: 1, waiting_for_you: 1, paused: 0, queued: 0 },
+  totals: { cost_usd: 20.6, codex_tokens: { input: 210_000, cached_input: 70_000, output: 28_000 }, jobs_started: 10, jobs_finished: { total: 3, pushed: 3, aborted: 0, failed: 0 }, median_time_to_ready_s: 3 * 3600, median_iterations: 2 },
+  days_rows: STATS_DAYS,
+  roles: [
+    { role: 'implementer', cost_usd: 17.1, complete: true, tokens: { input: 900_000, output: 60_000 }, runs: 14 },
+    { role: 'claude_review', cost_usd: 3.5, complete: true, tokens: { input: 300_000, output: 20_000 }, runs: 6 },
+    { role: 'codex_gate', cost_usd: null, complete: true, tokens: TOKENS, runs: 7 },
+  ],
+  by_workspace: [{ workspace: WS, cost: { implementer: 17.1, claude_review: 3.5, simplify: 0, last_review: 0, task_check: 0, explanation: 0 }, total_usd: 20.6, codex_tokens: 308_000, jobs_started: 10, median_time_to_ready_s: 3 * 3600 }],
+  stages: [
+    { stage: 'claude_review', runs: 6, failed: 0, findings: findings(0, 2, 3), fixed: 2, tickets: 3, cost_usd: 3.5, tokens: { input: 300_000, output: 20_000 } },
+    { stage: 'codex_gate', runs: 7, failed: 0, findings: findings(1, 3, 4), fixed: 4, tickets: 3, cost_usd: null, tokens: TOKENS },
+  ],
+  task_check_modes: [{ mode: 'full', runs: 3, failed: 0, cost_usd: 1.2, cost_complete: true, usd_per_run: 0.4, started: 3, over_two: 0, over_two_share: 0 }],
+  second_opinion: { codex_after_claude: opinion, claude_after_codex: opinion },
+  arms: [arm('on'), arm('off')],
+  arms_fix_session: [{ ...arm('on'), arm: 'fresh', mean_iterations: 2, fix_round_usd: 1.5, fix_round_complete: true }],
+  arms_findings_checklist: [{ ...arm('on'), arm: 'with', codex_fix_verdicts: 2, codex_fix_verdicts_per_job: 1, mean_iterations: 2, implementer_usd: 6, implementer_complete: true, implementer_usd_per_delivered: 3 }],
+  simplify: { offered: 1, taken: 1, skipped: 0 },
+  jobs: [{
+    workspace: WS, ticket: 'SF-3', archived: false, title: 'Say goodbye', state: 'pushed', created_at: at('10:00', '2026-12-09'), iterations: 2, cost_usd: 4.5, cost_complete: true,
+    codex_tokens: 40_000, claude: findings(0, 1, 1), codex: findings(0, 1, 2), time_to_ready_s: 3 * 3600, plan_checks: 1, plan_check_usd: 0.4, plan_check_usd_complete: true,
+  }],
+  warnings: [], notes: { truncated: 0, unreadable: 0, events_skipped: 0, digest_excluded: false },
+};
+
+// ---------- The other data pages: one record each ----------
+
+const DIGEST: DigestRecord = {
+  id: '20261210T080000Z', started_at: at('08:00'), ended_at: at('08:02'), period: { from: at('08:00', '2026-12-09'), to: at('08:00') }, language: 'en',
+  workspaces: [{
+    name: WS, app: WS, track: true, fetch: { message: null, notes: [] }, error: null,
+    git: {
+      main: 'main', notes: [], branches: [],
+      landed: [{ sha: BASE.slice(0, 8), full_sha: BASE, author: 'Fixture', mine: true, date: at('16:00', '2026-12-09'), subject: 'feat(SF-3): Say goodbye', ticket: 'SF-3', dirs: ['src'], stat: '1 file, +3 −1' }],
+    },
+  }],
+  daily_sources: [],
+  output: {
+    repos: [{ name: WS, headline: 'The fixture says goodbye.', merged: [{ sha: BASE.slice(0, 8), problem: 'There was no way to say goodbye.' }], branches: [], impact_on_me: ['Nothing to do.'] }],
+    cross_repo: [], dailies: [{ app: WS, workspaces: [WS], yesterday: ['Merged SF-3.'], problems: [], plan: ['Review SF-1.'], next: [] }],
+  },
+  cost_usd: 0.12, error: null, notes: [],
+};
+const DIGESTS: DigestList = { running: false, digests: [{ id: DIGEST.id, trigger: 'scheduled', ended_at: DIGEST.ended_at }] };
+
+const MERGE_REQUESTS: OpenMergeRequest[] = [{ number: 7, title: 'Fixture review request', author: 'colleague', source: 'feature/fixture', target: 'main', url: 'https://example.invalid/fixture/pull/7', updated_at: at('10:00'), draft: false }];
+const OVERVIEW: MergeRequestOverview = { number: 7, ready: true, reasons: [], behind: 0, pipeline: { state: 'passed', text: 'Pipeline passed', url: null }, sonar: null, comments: { human: 1, bot: 0 } };
+const THREADS: ReviewThread[] = [{ id: 't1', resolved: false, path: 'src/greeting.ts', line: 2, comments: [{ author: 'colleague', body: 'Fixture comment.', created_at: at('10:05'), bot: false }] }];
+
+const SKILLS: SkillsPayload = {
+  skills: [{ name: 'fixture-skill', source: null, updated: at('08:00'), description: 'The capture\'s fixture skill.' }],
+  roles: { implementer: ['fixture-skill'], claude_review: [], codex_gate: [], task_check: [], planner: [] }, missing: [], coordinator: { workspace: WS, skills: {} },
+};
+const SKILL_TEXT: SkillText = { name: 'fixture-skill', text: '# Fixture skill\n\nWhat the fixture skill says.\n', truncated: false };
+
+const WORKLOG_DAY_SUMMARY: WorklogDaySummary = { date: '2026-12-09', state: 'pending', total_minutes: 480, rows: 2, dismiss_reason: null, failure_reason: null };
+const WORKLOG: WorklogList = {
+  settings: { on: true, command: 'propose.sh', command_default: true, day_minutes: 480, site: null, hook: null, jira_account_id: null, command_ok: true, command_problem: null },
+  open: [WORKLOG_DAY_SUMMARY], history: [], running: null,
+};
+const WORKLOG_DAY: WorklogDay = {
+  date: '2026-12-09', state: 'pending', proposal: { meetings: [{ start: at('10:00', '2026-12-09'), end: at('10:30', '2026-12-09'), title: 'Stand-up', issue: 'FIX-2', status: 'not_logged' }], note: null },
+  rows: [
+    { id: 'r1', issue: 'FIX-1', minutes: 450, comment: 'Fixture work.', kind: 'task', jira: null, deleted: false, action: 'add', start: null },
+    { id: 'r2', issue: 'FIX-2', minutes: 30, comment: 'Stand-up.', kind: 'meeting', jira: null, deleted: false, action: 'add', start: at('10:00', '2026-12-09') },
+  ],
+  left_out: [], dismiss_reason: null, failure: null, corrections: [], total_minutes: 480,
+};
+
+const PINS: PinsView = { pins: [] };
+
+// The installed classic workflow, as the Workflow page shows it for the fixture's workspace.
+function workflowView(): WorkflowViewPayload {
+  const text = readFileSync(new URL('workflows/classic.yaml', PACKAGE_ROOT), 'utf8');
+  return { workspaces: [WS], selection: projectWorkflowView(WS, buildWorkflow('classic', text)), can_edit_overlay: false };
+}
+
+// ---------- The replies ----------
+
+// One event of the change feed (GET api/stream): its name and its data, sent as JSON.
+export interface FixtureEvent {
+  event: string;
+  data: unknown;
+}
+
+// The feed's events on connect: the health checks, the coordinator, the jobs, the workspaces and the
+// tickets; for a page that follows a job (job: "<ws>/<ticket>"), its detail too.
+export function streamEvents(job: string | null): FixtureEvent[] {
+  const events: FixtureEvent[] = [
+    { event: 'health', data: HEALTH }, { event: 'coordinator', data: {} }, { event: 'jobs', data: { jobs: JOBS, remote: false } satisfies JobsPayload },
+    { event: 'workspaces', data: WORKSPACES }, { event: 'tickets', data: TICKETS },
+  ];
+  const row = JOBS.find((each) => `${each.workspace}/${each.ticket}` === job);
+  return row === undefined ? events : [...events, { event: 'job', data: detail(row) }];
+}
+
+// The reply to a GET of the page (path: after the origin, without its query), or undefined for a
+// path it does not read: a 404.
+export function fixtureReply(path: string, query: URLSearchParams): unknown {
+  const job = /^\/api\/jobs\/([^/]+)\/([^/]+)(?:\/(stream|changes|file|mr-view))?$/u.exec(path);
+  if (job !== null) {
+    const row = JOBS.find((each) => each.workspace === decodeURIComponent(job[1]!) && each.ticket === decodeURIComponent(job[2]!));
+    if (row === undefined) {
+      return undefined;
+    }
+    const ready = row.ticket === READY.ticket;
+    switch (job[3]) {
+      case undefined: return detail(row);
+      case 'stream': return { entries: ready && query.get('from') === '0' ? STREAM : [], next: ready ? STREAM.length : 0, end: true } satisfies StreamPage;
+      case 'changes': return query.has('from') ? (ready ? CHANGES_LIST : { files: [], more: false }) : CHANGES_INDEX;
+      case 'file': return query.get('at') === 'base' ? FILE_BEFORE : FILE_AFTER;
+      default: return ready ? MR_VIEW : undefined;
+    }
+  }
+  const replies: Readonly<Record<string, () => unknown>> = {
+    '/api/jobs': () => ({ jobs: JOBS, remote: false } satisfies JobsPayload),
+    '/api/health': () => HEALTH,
+    '/api/coordinator': () => COORDINATOR,
+    '/api/pins': () => PINS,
+    '/api/goals': () => GOALS,
+    '/api/stats': () => STATS,
+    '/api/workflows': () => workflowView(),
+    '/api/digests': () => DIGESTS,
+    [`/api/digests/${DIGEST.id}`]: () => DIGEST,
+    '/api/skills': () => SKILLS,
+    '/api/skills/fixture-skill': () => SKILL_TEXT,
+    '/api/worklog': () => WORKLOG,
+    [`/api/worklog/${WORKLOG_DAY.date}`]: () => WORKLOG_DAY,
+    [`/api/workspaces/${WS}/merge-requests`]: () => MERGE_REQUESTS,
+    [`/api/workspaces/${WS}/merge-requests/7/overview`]: () => OVERVIEW,
+    [`/api/workspaces/${WS}/merge-requests/7/threads`]: () => THREADS,
+    [`/api/tickets/${WS}/SF-4/page`]: () => TICKET_PAGE,
+    [`/api/tickets/${WS}/SF-4/planner`]: () => ({ session: null, prototypes: [] }),
+  };
+  return Object.hasOwn(replies, path) ? replies[path]!() : undefined;
+}

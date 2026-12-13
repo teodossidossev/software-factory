@@ -16,8 +16,9 @@ import { describeEvent, followLines } from './watch.js';
 export const MAX_STREAMS = 8;
 const KEEP_ALIVE_MS = 15_000;
 // The events of a followed job after which its page gets the job's detail again: the end of a
-// command step, whose result the detail shows (its sidecar is written before the event).
-const DETAIL_EVENTS: ReadonlySet<string> = new Set(['tests', 'tests_reused', 'e2e', 'merge_checked']);
+// command step, whose result the detail shows (its sidecar is written before the event), the
+// dashboard's capture among them.
+const DETAIL_EVENTS: ReadonlySet<string> = new Set(['tests', 'tests_reused', 'e2e', 'merge_checked', 'dashboard_screenshots']);
 
 // A change with one more kind than Change's: coordinator, the coordinator's state changed (an sf
 // coordinator write, or a request for a status that POST api/coordinator/request opened;

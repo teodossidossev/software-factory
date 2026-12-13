@@ -14,11 +14,13 @@ import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { isAbsolute, join, relative, sep } from 'node:path';
 
 // The options of the gate's wrapper (src/sandbox-denials.ts) and of the test command's sandbox
-// (bwrapArgs, src/test-command.ts). --unshare-net, --remount-ro, --chdir and --seccomp change no
-// denial: the bwrap script runs the command from --chdir's folder.
+// (bwrapArgs, src/test-command.ts), and the dashboard capture's --symlink (captureSandboxArgs,
+// src/dashboard-screenshots.ts). --unshare-net, --remount-ro, --chdir and --seccomp change no
+// denial: the bwrap script runs the command from --chdir's folder. --symlink makes a link whose
+// target the other mounts show or hide; it shows nothing itself.
 const ARITY: Record<string, number> = {
   '--die-with-parent': 0, '--unshare-pid': 0, '--unshare-net': 0, '--unshare-user': 0, '--new-session': 0,
-  '--seccomp': 1, '--tmpfs': 1, '--remount-ro': 1, '--chdir': 1, '--dev': 1, '--proc': 1, '--ro-bind': 2, '--ro-bind-try': 2, '--bind': 2,
+  '--seccomp': 1, '--tmpfs': 1, '--remount-ro': 1, '--chdir': 1, '--dev': 1, '--proc': 1, '--ro-bind': 2, '--ro-bind-try': 2, '--bind': 2, '--symlink': 2,
 };
 
 const argv = process.argv.slice(2);
@@ -49,7 +51,7 @@ for (; index < argv.length && argv[index] !== '--'; index += 1) {
     mounts.push({ target: argv[index + 1]!, shows: false });
   } else if (option === '--dev' || option === '--proc') {
     mounts.push({ target: argv[index + 1]!, shows: true });
-  } else if (arity === 2) {
+  } else if (arity === 2 && option !== '--symlink') {
     mounts.push({ target: argv[index + 2]!, shows: argv[index + 1] !== '/dev/null' });
   }
   index += arity;

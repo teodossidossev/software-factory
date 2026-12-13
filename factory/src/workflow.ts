@@ -19,7 +19,8 @@
 // to null); each insert_after entry puts a step after a step of a sequential group, a template
 // step or an earlier insert, inserts after the same anchor in declaration order, each followed at
 // once by the inserts anchored on it; planning.task_check sets the plan check's policy on the
-// template's task_check planning stage, field by field (a provider's model and effort each).
+// template's task_check planning stage, field by field (a provider's model and effort each), and
+// planning.plan_revision the plan revision's patch on its plan_revision stage, field by field.
 //
 // A Task's overrides (src/task-workflow.ts) patch the result as a third layer: each sets one field
 // of a step of the effective flow, an inserted one too, and is cited by its one-based entry. Every
@@ -32,12 +33,13 @@ import { fileURLToPath } from 'node:url';
 import { Document, isAlias, isMap, isScalar, isSeq, LineCounter, type Node as YamlNode, parseDocument } from 'yaml';
 import type { z } from 'zod';
 import { FactoryError } from './errors.js';
-import { configDir, WORKSPACE_NAME_PATTERN } from './registry.js';
+import { configDir, loadRegistry, WORKSPACE_NAME_PATTERN } from './registry.js';
 import type { TaskOverride, TaskWorkflow } from './task-workflow.js';
 import { checkDecisionBindings } from './workflow-decision-policy.js';
 import { checkWorkflow, type Path, type Problem } from './workflow-graph.js';
 import {
-  effectiveWorkflowSchema, type Group, isGroup, type Node, overlaySchema, PATCH_FIELDS, type Step, TASK_CHECK_STAGE, type Template, TEMPLATE_ONLY_FIELDS, templateSchema,
+  effectiveWorkflowSchema, type Group, isGroup, type Node, overlaySchema, PATCH_FIELDS, PLAN_REVISION_POLICY_FIELDS, PLAN_REVISION_STAGE, type Step, TASK_CHECK_STAGE, type Template, TEMPLATE_ONLY_FIELDS,
+  templateSchema,
 } from './workflow-schema.js';
 
 const CLASSIC = 'classic';
@@ -434,6 +436,21 @@ function merge(root: Template, overlay: Source, provenance: WeakMap<object, Prov
       }
     }
   }
+  // The plan revision's patch onto the template's plan_revision stage, by stage ID, field by field,
+  // each cited at its overlay field; no such stage is refused at planning.plan_revision.
+  const revision = value.planning?.plan_revision;
+  if (revision !== undefined) {
+    const stage = root.planning?.stages.find((item) => item.id === PLAN_REVISION_STAGE);
+    if (stage === undefined) {
+      problems.push(diagnostic({ source: overlay, path: ['planning', PLAN_REVISION_STAGE] }, 'The template has no plan_revision planning stage.'));
+    } else {
+      for (const field of PLAN_REVISION_POLICY_FIELDS) {
+        if (revision[field] !== undefined) {
+          record(stage, field, revision[field], ['planning', PLAN_REVISION_STAGE, field]);
+        }
+      }
+    }
+  }
   // The template's steps by ID, and those of sequential groups with their group's children.
   const steps = new Map<string, Step>();
   const anchors = new Map<string, { step: Step; siblings: Node[] }>();
@@ -673,12 +690,49 @@ export function workflowOverlayPath(configRoot: string, workspace: string): stri
   return join(configRoot, 'workflows', `${workspace}.yaml`);
 }
 
+// How loadWorkflow checks the plan revision's cap (checkRevisionCap): 'registry' reads the
+// workspace's own entry in workspaces.json, only when the cap is needed; { rounds } is that entry's
+// plan_revision.rounds as the caller read it (undefined: none).
+export type CapCheck = 'registry' | { rounds: number | undefined };
+
+// checkRevisionCap's refusals: no cap known, and a registry that cannot be read.
+export const CAP_MISSING ='Set planning.plan_revision.rounds here or plan_revision.rounds in workspaces.json.';
+export const CAP_REGISTRY_INVALID = 'Workspace registry is unreadable or invalid.';
+
+// The overlay's plan revision turned on explicitly (enabled: true) without its rounds needs the
+// workspace's plan_revision.rounds in workspaces.json as its cap; without it, or with a registry that
+// cannot be read, the overlay is refused at planning.plan_revision.rounds (the position of
+// plan_revision, as the field is omitted). Any other overlay needs nothing: rounds alone, an
+// inherited enablement (the entry's plan_revision brings its rounds) or a disablement.
+async function checkRevisionCap(overlay: Source | undefined, workspace: string, configRoot: string, caps: CapCheck): Promise<void> {
+  const revision = overlay === undefined ? undefined : overlaySchema.parse(overlay.value).planning?.plan_revision;
+  if (overlay === undefined || revision?.enabled !== true || revision.rounds !== undefined) {
+    return;
+  }
+  const refuse = (message: string): WorkflowError => new WorkflowError([diagnostic({ source: overlay, path: ['planning', PLAN_REVISION_STAGE, 'rounds'] }, message)]);
+  let rounds: number | undefined;
+  if (caps === 'registry') {
+    try {
+      const { workspaces } = await loadRegistry(configRoot);
+      rounds = Object.hasOwn(workspaces, workspace) ? workspaces[workspace]!.plan_revision?.rounds : undefined;
+    } catch (error) {
+      throw error instanceof FactoryError && error.code === 'registry_invalid' ? refuse(CAP_REGISTRY_INVALID) : error;
+    }
+  } else {
+    rounds = caps.rounds;
+  }
+  if (rounds === undefined) {
+    throw refuse(CAP_MISSING);
+  }
+}
+
 // The workspace's effective workflow, checked, with the Task's workflow and overrides when given:
 // the template is the overlay's, which a Task's workflow must name too, else the Task's, else
 // classic. supplied: the overlay's text to check instead of the file's (the dashboard's editor), read
-// as the file would be, whatever the settings folder holds at the overlay's path. A WorkflowError
-// carries the diagnostics.
-export async function loadWorkflow(workspace: string, configRoot: string = configDir(), task?: TaskWorkflow, supplied?: { text: string }): Promise<LoadedWorkflow> {
+// as the file would be, whatever the settings folder holds at the overlay's path. caps: the plan
+// revision's cap checked too (checkRevisionCap); without it the checks are structural only (a job's
+// snapshot, the engine's routing). A WorkflowError carries the diagnostics.
+export async function loadWorkflow(workspace: string, configRoot: string = configDir(), task?: TaskWorkflow, supplied?: { text: string }, caps?: CapCheck): Promise<LoadedWorkflow> {
   if (!WORKSPACE_NAME_PATTERN.test(workspace)) {
     throw new FactoryError('bad_request', 'The workspace name is not valid.');
   }
@@ -697,7 +751,11 @@ export async function loadWorkflow(workspace: string, configRoot: string = confi
       ? diagnostic({ source: overlay, path: ['extends'] }, 'Unknown template.')
       : selected !== undefined ? { file: task!.label, path: 'workflow', message: 'Unknown template.' } : { file: `${CLASSIC}.yaml`, path: '(root)', message: 'The classic template is missing.' }]);
   }
-  return build(templateId, templateText, overlay, task);
+  const loaded = build(templateId, templateText, overlay, task);
+  if (caps !== undefined) {
+    await checkRevisionCap(overlay, workspace, configRoot, caps);
+  }
+  return loaded;
 }
 
 // The workflow as YAML: two-space indents, no line wrapping, mapping keys sorted, except that

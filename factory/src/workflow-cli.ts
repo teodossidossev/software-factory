@@ -1,5 +1,6 @@
 // sf workflow validate <workspace>: the registered workspace's effective workflow (src/workflow.ts)
-// checked and printed as YAML on stdout, exit 0; each diagnostic on its own stderr line, exit 1.
+// checked, its plan revision's cap against its workspaces.json entry too, and printed as YAML on
+// stdout, exit 0; each diagnostic on its own stderr line, exit 1.
 // A wrong argument or a name that cannot be a workspace's is a usage error (exit 2, with the help).
 // The registry's own failures name workspaces.json only: unreadable or invalid, or the workspace
 // is not in it. sf workflow skill-sources ... is src/skill-source-cli.ts's, given the same io.
@@ -60,7 +61,8 @@ export async function workflowCommand(args: readonly string[], io: WorkflowIo = 
     return 1;
   }
   try {
-    io.stdout(workflowYaml((await loadWorkflow(workspace, configRoot)).workflow));
+    // The plan revision's cap from the entry read above.
+    io.stdout(workflowYaml((await loadWorkflow(workspace, configRoot, undefined, undefined, { rounds: registry.workspaces[workspace]!.plan_revision?.rounds })).workflow));
     return 0;
   } catch (error) {
     if (!(error instanceof WorkflowError)) {

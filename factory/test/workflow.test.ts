@@ -25,6 +25,7 @@ import type { Config } from '../src/config.js';
 import { NOT_SHOWN, projectWorkflowView, workflowCheckSettings } from '../src/dashboard-workflow.js';
 import type { Workspace, WorkspaceEntry } from '../src/registry.js';
 import { TASK_POINTS } from '../src/jobs.js';
+import { revisionCodexSettings, revisionPolicy, sourcedRevisionPolicy } from '../src/plan-revision-settings.js';
 import { CHECK_NEED_MAX_SCOPE, CHECK_NEED_MAX_WORDS, type TaskReview } from '../src/task-file.js';
 import { taskWorkflow } from '../src/task-workflow.js';
 import { buildWorkflow, formatDiagnostic, loadWorkflow, validateEffectiveWorkflow, WorkflowError, workflowYaml } from '../src/workflow.js';
@@ -881,11 +882,11 @@ test('the plan check\'s policy: wrong types, unknown fields, a model\'s form and
     `workflows/demo.yaml:${at(text, 'temperature')}: planning.task_check.claude.temperature: Unknown field.`,
     `workflows/demo.yaml:${at(text, 'effort', 2)}: planning.task_check.codex.effort: Expected "low" or "medium" or "high" or "xhigh".`,
   ]);
-  // planning.task_check of the wrong type, and a stage other than task_check: unknown.
-  const typed = 'schema_version: 1\nextends: classic\nplanning:\n  task_check: on\n  plan_revision: {enabled: false}\n';
+  // planning.task_check of the wrong type, and a stage other than task_check and plan_revision: unknown.
+  const typed = 'schema_version: 1\nextends: classic\nplanning:\n  task_check: on\n  points: {enabled: false}\n';
   assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(typed))), [
     `workflows/demo.yaml:${at(typed, 'task_check')}: planning.task_check: Expected object.`,
-    `workflows/demo.yaml:${at(typed, 'plan_revision')}: planning.plan_revision: Unknown field.`,
+    `workflows/demo.yaml:${at(typed, 'points')}: planning.points: Unknown field.`,
   ]);
 });
 
@@ -956,12 +957,14 @@ test('planning on the Workflow page: the stages copied in order, the user\'s mar
   assert.equal(view.note, 'before Start, nothing touches the code yet');
   assert.deepEqual(view.stages.map((stage) => stage.id), PLANNING_STAGES);
   assert.deepEqual(view.stages.filter((stage) => stage.user).map((stage) => stage.id), ['request', 'grill', 'approval']);
-  assert.deepEqual(view.stages.find((stage) => stage.id === 'plan_revision')!.loop, { to: 'task_check', cap: 'plan_revision.rounds', rounds: 3 });
+  assert.deepEqual(view.stages.find((stage) => stage.id === 'plan_revision')!.loop, { to: 'task_check', cap: 'plan_revision.rounds', rounds: 3, enabled: true });
   assert.deepEqual(view.stages.find((stage) => stage.id === 'prototype')!, {
     id: 'prototype', label: 'Prototype', executors: [{ kind: 'agent', handler: 'claude' }], user: false, within: 'planner_session', optional: true,
     when: 'when needed, in a Claude planner session', does: 'Only when a decision needs to be seen: a throwaway page or state model.', facts: [], settings: [], records: [], loop: null, policy: null,
+    revision_policy: null,
   });
   assert.deepEqual(view.stages.filter((stage) => stage.policy !== null).map((stage) => stage.id), ['task_check']);
+  assert.deepEqual(view.stages.filter((stage) => stage.revision_policy !== null).map((stage) => stage.id), ['plan_revision']);
   // Without plan_revision in the registry, or without the entry (the editor's preview), the cap is null.
   const rounds = (entry?: WorkspaceEntry): number | null | undefined => projectWorkflowView('demo', loaded, entry).planning!.stages.find((stage) => stage.id === 'plan_revision')!.loop?.rounds;
   assert.deepEqual([rounds({ read_checkout: '/repo' } as WorkspaceEntry), rounds()], [null, null]);
@@ -1001,6 +1004,164 @@ test('the plan check\'s policy on the Workflow page (SF-412): each value the ove
   assert.match(yaml, /\nplanning:\n {2}task_check:\n {4}enabled: false\n {4}executor: codex\n {4}claude:\n {6}effort: low\n {4}codex:\n {6}model: "<may be a path: not shown>"\n {6}effort: xhigh\n/);
   assert.ok(!yaml.includes('org/team'));
   assert.ok(!projectWorkflowView('demo', { workflow: inherited, template: 'classic.yaml', layers: () => [] }).yaml.includes('planning'));
+});
+
+// A workspace overlay's plan revision patch, its lines under planning.plan_revision.
+const revisionOverlay = (lines: string[], template = 'classic'): string => ['schema_version: 1', `extends: ${template}`, 'planning:', '  plan_revision:', ...lines.map((line) => `    ${line}`), ''].join('\n');
+const revisionStage = (workflow: Template) => workflow.planning!.stages.find((stage) => stage.id === 'plan_revision')!;
+
+test('the plan revision\'s patch: an overlay patches the plan_revision stage field by field; sf workflow validate prints them in the stage, read back the same; the other stages, the job and its snapshot stay; a Task cannot override it', async () => {
+  const declared = (await loadWorkflow('demo', await settings())).workflow;
+  const text = revisionOverlay(['enabled: true', 'executor: codex', 'model: gpt-5.1-codex', 'effort: high', 'rounds: 3']);
+  const loaded = (await loadWorkflow('demo', await settings(text))).workflow;
+  const { enabled, executor, model, effort, rounds, ...rest } = revisionStage(loaded);
+  assert.deepEqual([enabled, executor, model, effort, rounds], [true, 'codex', 'gpt-5.1-codex', 'high', 3]);
+  assert.deepEqual(rest, revisionStage(declared));
+  const others = (workflow: Template) => workflow.planning!.stages.filter((stage) => stage.id !== 'plan_revision');
+  assert.deepEqual(others(loaded), others(declared));
+  assert.deepEqual([loaded.flow, loaded.bindings, loaded.limits], [declared.flow, declared.bindings, declared.limits]);
+  // Rounds alone: only that field is set.
+  const partial = revisionStage((await loadWorkflow('demo', await settings(revisionOverlay(['rounds: 1'])))).workflow);
+  assert.deepEqual([partial.enabled, partial.executor, partial.model, partial.effort, partial.rounds], [undefined, undefined, undefined, undefined, 1]);
+  // sf workflow validate: the stage's own lines, keys sorted, between its item and the next stage's.
+  const result = sf(['workflow', 'validate', 'demo'], await registered(text));
+  assert.deepEqual([result.status, result.stderr], [0, '']);
+  const lines = result.stdout.split('\n');
+  const stage = lines.indexOf('      id: plan_revision');
+  const next = lines.indexOf('      id: approval');
+  assert.ok(lines.indexOf('planning:') < stage && stage < next && next < lines.indexOf('flow:'));
+  const own = lines.slice(lines.flatMap((line, index) => (line.startsWith('    - ') && index <= stage ? [index] : [])).at(-1)!, next).join('\n');
+  for (const line of ['effort: high', 'enabled: true', 'executor: codex', 'model: gpt-5.1-codex', 'rounds: 3']) {
+    assert.match(own, new RegExp(`\\n {6}${line}\\n`), line);
+  }
+  assert.deepEqual(validateEffectiveWorkflow(parseYaml(result.stdout)), loaded);
+  // The job's snapshot leaves planning out: the same bytes and digest.
+  const plain = await prepare();
+  const revised = await prepare({ overlay: text });
+  assert.deepEqual([revised.bytes, revised.digest], [plain.bytes, plain.digest]);
+  assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(text), taskWorkflow(taskText('overrides: plan_revision:model=opus'), TASK))), [`${TASK}: overrides entry 1: Unknown step.`]);
+});
+
+test('the plan revision\'s patch: wrong types, unknown fields, an executor other than Codex, a model\'s form, Codex\'s effort ladder and rounds of 0, 6 and 1.5 refused at their overlay fields, no value quoted; a template without the stage is refused at planning.plan_revision; a template cannot declare the patch', async () => {
+  const text = revisionOverlay(['enabled: "yes"', 'executor: claude', 'model: "two words"', 'effort: max', 'rounds: 0', 'force_majors: true', 'label: Mine']);
+  const refused = await failure(async () => loadWorkflow('demo', await settings(text)));
+  assert.deepEqual(refused, [
+    `workflows/demo.yaml:${at(text, 'enabled')}: planning.plan_revision.enabled: Expected boolean.`,
+    `workflows/demo.yaml:${at(text, 'executor')}: planning.plan_revision.executor: Expected "codex".`,
+    `workflows/demo.yaml:${at(text, 'model')}: planning.plan_revision.model: Must match ^[A-Za-z0-9][A-Za-z0-9._:/-]*$.`,
+    `workflows/demo.yaml:${at(text, 'effort')}: planning.plan_revision.effort: Expected "low" or "medium" or "high" or "xhigh".`,
+    `workflows/demo.yaml:${at(text, 'rounds')}: planning.plan_revision.rounds: Must be at least 1.`,
+    `workflows/demo.yaml:${at(text, 'force_majors')}: planning.plan_revision.force_majors: Unknown field.`,
+    `workflows/demo.yaml:${at(text, 'label')}: planning.plan_revision.label: Unknown field.`,
+  ]);
+  assert.ok(refused.every((line) => !line.includes('two words') && !line.includes('Mine') && !line.includes('yes')));
+  for (const [value, message] of [['6', 'Must be at most 5.'], ['1.5', 'Expected int.'], ['"2"', 'Expected number.']] as const) {
+    const bad = revisionOverlay([`rounds: ${value}`]);
+    assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(bad))), [`workflows/demo.yaml:${at(bad, 'rounds')}: planning.plan_revision.rounds: ${message}`], value);
+  }
+  for (const value of ['1', '5']) {
+    assert.equal(revisionStage((await loadWorkflow('demo', await settings(revisionOverlay([`rounds: ${value}`])))).workflow).rounds, Number(value));
+  }
+  const typed = 'schema_version: 1\nextends: classic\nplanning:\n  plan_revision: [rounds]\n';
+  assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(typed))), [`workflows/demo.yaml:${at(typed, 'plan_revision')}: planning.plan_revision: Expected object.`]);
+  // A template without a plan_revision stage refuses the patch at the overlay's planning.plan_revision.
+  const overlay = revisionOverlay(['rounds: 2'], 'mini');
+  const message = `workflows/demo.yaml:${at(overlay, 'plan_revision')}: planning.plan_revision: The template has no plan_revision planning stage.`;
+  assert.deepEqual(failureSync(() => buildWorkflow('mini', mini([A]), { workspace: 'demo', text: overlay })), [message]);
+  assert.deepEqual(failureSync(() => buildWorkflow('mini', planned([stageLine('task_check')]), { workspace: 'demo', text: overlay })), [message]);
+  assert.equal(revisionStage(buildWorkflow('mini', planned([stageLine('plan_revision')]), { workspace: 'demo', text: overlay }).workflow).rounds, 2);
+  // A template's own declarations stay strict: rounds on its plan_revision stage is an unknown field.
+  const classic = await readFile(join(PACKAGE, 'workflows', 'classic.yaml'), 'utf8');
+  const declaring = classic.replace('    - id: plan_revision\n', '    - id: plan_revision\n      rounds: 2\n');
+  assert.notEqual(declaring, classic);
+  const index = PLANNING_STAGES.indexOf('plan_revision');
+  assert.deepEqual(failureSync(() => buildWorkflow('classic', declaring)), [`classic.yaml:${at(declaring, 'rounds: 2')}: planning.stages.${index}.rounds: Unknown field.`]);
+  // An effective workflow read back: the patch on plan_revision alone, its executor Codex only.
+  const value = JSON.parse(JSON.stringify((await loadWorkflow('demo', await settings())).workflow)) as Template;
+  value.planning!.stages[PLANNING_STAGES.indexOf('task_check')]!.rounds = 2;
+  value.planning!.stages[index]!.executor = 'claude';
+  value.planning!.stages[index]!.claude = { model: 'opus' };
+  assert.deepEqual(failureSync(() => validateEffectiveWorkflow(value)), [
+    `workflow: planning.stages.${PLANNING_STAGES.indexOf('task_check')}.rounds: Unknown field.`,
+    `workflow: planning.stages.${index}.claude: Unknown field.`,
+    `workflow: planning.stages.${index}.executor: Expected "codex".`,
+  ]);
+});
+
+test('the plan revision\'s cap (loadWorkflow\'s caps): an explicit enabled without rounds takes workspaces.json\'s plan_revision.rounds, read only then; without one, or with a registry that cannot be read, refused at planning.plan_revision.rounds where plan_revision stands; structural loads and job snapshots never look', async () => {
+  const enabledOnly = revisionOverlay(['enabled: true']);
+  const where = at(enabledOnly, 'plan_revision');
+  const missing = [`workflows/demo.yaml:${where}: planning.plan_revision.rounds: Set planning.plan_revision.rounds here or plan_revision.rounds in workspaces.json.`];
+  const unreadable = [`workflows/demo.yaml:${where}: planning.plan_revision.rounds: Workspace registry is unreadable or invalid.`];
+  const root = await settings(enabledOnly);
+  const load = (caps: Parameters<typeof loadWorkflow>[4], supplied?: { text: string }, folder = root) => loadWorkflow('demo', folder, undefined, supplied, caps);
+  // Structural only (no caps): it loads.
+  assert.equal(revisionStage((await load(undefined)).workflow).enabled, true);
+  // The caller's rounds.
+  assert.deepEqual(await failure(() => load({ rounds: undefined })), missing);
+  assert.equal(revisionStage((await load({ rounds: 2 })).workflow).enabled, true);
+  // The registry: none, an entry without plan_revision, another workspace's, then the workspace's own.
+  const registry = async (text: string): Promise<void> => writeFile(join(root, 'workspaces.json'), text);
+  assert.deepEqual(await failure(() => load('registry')), missing);
+  await registry('{"workspaces":{"demo":{"read_checkout":"/nonexistent"},"other":{"read_checkout":"/nonexistent","plan_revision":{"rounds":2}}}}');
+  assert.deepEqual(await failure(() => load('registry')), missing);
+  await registry('{"workspaces":{"demo":{"read_checkout":"/nonexistent","plan_revision":{"rounds":2}}}}');
+  assert.equal(revisionStage((await load('registry')).workflow).enabled, true);
+  // Unreadable or invalid: not JSON, an unknown key, a folder in its place.
+  for (const bad of ['not json', '{"workspaces":{},"colour":1}']) {
+    await registry(bad);
+    assert.deepEqual(await failure(() => load('registry')), unreadable, bad);
+  }
+  const folder = await settings(enabledOnly);
+  await mkdir(join(folder, 'workspaces.json'));
+  assert.deepEqual(await failure(() => load('registry', undefined, folder)), unreadable);
+  // Read only when needed: with the invalid registry, an overlay that needs no cap loads (rounds of
+  // its own, rounds alone, a disablement, a model alone, none).
+  await registry('not json');
+  for (const text of [revisionOverlay(['enabled: true', 'rounds: 1']), revisionOverlay(['rounds: 4']), revisionOverlay(['enabled: false']), revisionOverlay(['model: gpt-5.1-codex'])]) {
+    assert.ok((await load('registry', { text })).workflow.planning, text);
+  }
+  assert.ok((await loadWorkflow('demo', await settings(), undefined, undefined, 'registry')).workflow.planning);
+  // The supplied text is the one checked, whatever the file holds.
+  const fine = await settings(revisionOverlay(['rounds: 2']));
+  assert.deepEqual(await failure(() => load({ rounds: undefined }, { text: enabledOnly }, fine)), missing);
+  // sf workflow validate checks it against the entry it read: refused without the entry's plan_revision, exit 1; printed with it.
+  const refused = sf(['workflow', 'validate', 'demo'], await registered(enabledOnly));
+  assert.deepEqual([refused.status, refused.stdout, refused.stderr], [1, '', `${missing[0]}\n`]);
+  const printed = sf(['workflow', 'validate', 'demo'], await registered(enabledOnly, '{"workspaces":{"demo":{"read_checkout":"/nonexistent","plan_revision":{"rounds":3}}}}'));
+  assert.deepEqual([printed.status, printed.stderr], [0, '']);
+  // A job's snapshot checks the structure alone: with the registry's fallback gone, the same bytes and digest.
+  const plain = await prepare();
+  const without = await prepare({ overlay: enabledOnly });
+  assert.deepEqual([without.bytes, without.digest], [plain.bytes, plain.digest]);
+});
+
+test('the plan revision\'s policy (src/plan-revision-settings.ts): the overlay\'s rounds win and an explicit disablement keeps them; enablement inherits the entry\'s plan_revision, rounds alone too; force_majors from the entry alone; model and effort each the overlay\'s, else their setting\'s', () => {
+  const entry = { rounds: 4, forceMajors: true };
+  const policy = (enabled: boolean, rounds: number | undefined, forceMajors = false, model?: string, effort?: string) => ({ enabled, rounds, forceMajors, model, effort });
+  assert.deepEqual(revisionPolicy(undefined, undefined), policy(false, undefined));
+  assert.deepEqual(revisionPolicy(undefined, entry), policy(true, 4, true));
+  assert.deepEqual(revisionPolicy({ rounds: 2 }, undefined), policy(false, 2));
+  assert.deepEqual(revisionPolicy({ rounds: 2 }, entry), policy(true, 2, true));
+  assert.deepEqual(revisionPolicy({ enabled: false }, entry), policy(false, 4, true));
+  assert.deepEqual(revisionPolicy({ enabled: true }, { rounds: 1, forceMajors: false }), policy(true, 1));
+  assert.deepEqual(revisionPolicy({ enabled: true, rounds: 5, model: 'gpt-5.1-codex', effort: 'low' }, undefined), policy(true, 5, false, 'gpt-5.1-codex', 'low'));
+  const sourced = (value: unknown, source: string) => ({ value, source });
+  assert.deepEqual(sourcedRevisionPolicy({}, undefined, { model: undefined, effort: undefined }), {
+    enabled: sourced(false, 'default'), executor: sourced('codex', 'default'), rounds: sourced(null, 'default'), model: sourced(null, 'default'), effort: sourced(null, 'default'), force_majors: sourced(false, 'default'),
+  });
+  assert.deepEqual(sourcedRevisionPolicy({ rounds: 2 }, { rounds: 4 }, { model: 'gate-model', effort: 'medium' }), {
+    enabled: sourced(true, 'workspaces.json'), executor: sourced('codex', 'default'), rounds: sourced(2, 'overlay'), model: sourced('gate-model', 'SF_CODEX_MODEL'),
+    effort: sourced('medium', 'SF_CODEX_EFFORT'), force_majors: sourced(false, 'default'),
+  });
+  assert.deepEqual(sourcedRevisionPolicy({ enabled: false, executor: 'codex', effort: 'xhigh' }, { rounds: 3, forceMajors: true }, { model: 'gate-model', effort: undefined }), {
+    enabled: sourced(false, 'overlay'), executor: sourced('codex', 'overlay'), rounds: sourced(3, 'workspaces.json'), model: sourced('gate-model', 'SF_CODEX_MODEL'),
+    effort: sourced('xhigh', 'overlay'), force_majors: sourced(true, 'workspaces.json'),
+  });
+  // The Codex settings of one revision: the gate's, each of model and effort the overlay's when stated.
+  const base = { gate: GATE_ON, model: 'gate-model', effort: 'medium' as const, timeoutMs: 1000, maxTokens: 50, overlay: { model: true as const } };
+  assert.deepEqual(revisionCodexSettings(base, { model: 'gpt-5.1-codex', effort: undefined }), { gate: GATE_ON, model: 'gpt-5.1-codex', effort: 'medium', timeoutMs: 1000, maxTokens: 50 });
+  assert.deepEqual(revisionCodexSettings(base, { model: undefined, effort: 'high' }), { gate: GATE_ON, model: 'gate-model', effort: 'high', timeoutMs: 1000, maxTokens: 50 });
 });
 
 test('sf workflow validate: each diagnostic on stderr with its file, line, column and field, exit 1', async () => {

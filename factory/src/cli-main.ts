@@ -37,7 +37,7 @@ import { Execution, type ExecutionOptions, MERGED_EVERY_MS, MERGED_FIRST_MS, typ
 import { startFindingsRefresh } from './findings-checklist.js';
 import { checkForgeToken, chooseForge, forgeSettings } from './forge.js';
 import { findBwrap, gateInfoRow, warnCodexUpgrade } from './gate.js';
-import { PlanRevisions, prepareRevision } from './plan-revision.js';
+import { holdable, PlanRevisions, prepareRevision } from './plan-revision.js';
 import { checkTerms, commitsToCheck, type CommitSpec, type GuardHit, hitReport, installHook, scanBranch, scanChange, scanCommits, scanMrText, worktreeTree } from './guard.js';
 import { existsSync } from 'node:fs';
 import { writeFileAtomic } from './atomic.js';
@@ -239,14 +239,15 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
       void revisions.wake();
     },
   });
-  // The factory's plan revision of queued Tasks from their checks' findings (src/plan-revision.ts), with the automatic checks.
+  // The factory's plan revision of queued Tasks from their checks' findings (src/plan-revision.ts), with the automatic checks: each
+  // workspace's policy read afresh (its gate with the overlay's patch, its workspaces.json plan_revision), the gate's Codex settings under it.
   const revisions = new PlanRevisions({
     stateDir: config.stateDir, enabled: config.taskCheckAuto, gate: gateReader(configDir()), resolve: (name) => resolveWorkspace(name), entries: async () => (await queueStore.read()).entries,
-    queue: runQueue, checks, auto: () => autoChecks, jobs, history, questions: coordinatorQuestions(config.stateDir),
+    queue: runQueue, checks, auto: () => autoChecks, jobs, history, questions: coordinatorQuestions(config.stateDir), codex: codexSettings(config),
     sandboxMissing: () => (config.sandbox === undefined ? 'SF_SANDBOX is off.' : findBwrap() === undefined ? 'there is no bwrap on PATH.' : undefined),
-    revise: (target, signal) => runRevision({
+    revise: (target, settings, signal) => runRevision({
       ...target, stateDir: config.stateDir, worktreeRoot: config.worktreeRoot, configDir: configDir(), sandbox: config.sandbox !== undefined, signal, prepare: () => prepareRevision(target),
-    }, codexSettings(config)),
+    }, settings),
     onChange: () => {
       dashboard?.refreshSetup();
       dashboard?.coordinatorChanged();
@@ -989,7 +990,7 @@ async function localQueueFacts(config: Config): Promise<QueueFacts> {
   const setup = new Setup({ configDir: configDir(), jobs, exclusive: refused });
   const checks = new TaskChecks({ ...checkSettings(config, configDir()), resolve: (name) => resolveWorkspace(name) });
   const queue = new RunQueue(store, { start: refused, fetchBase: refused, limitReset: refused }, setup, jobs, {
-    planCheck: readOnlyPlanCheck(config.stateDir, checks.store, (name) => resolveWorkspace(name), gateReader(configDir()), (workspace, ticket) => planCheck(checks, undefined, workspace, ticket, gateReader(configDir()))),
+    planCheck: readOnlyPlanCheck(config.stateDir, checks.store, (name) => resolveWorkspace(name).then(holdable), gateReader(configDir()), (workspace, ticket) => planCheck(checks, undefined, workspace, ticket, gateReader(configDir()))),
   });
   return { view: await queue.view(), lastStart: (await store.read()).last_start, newestJob: newestJob(await jobs.list()) };
 }

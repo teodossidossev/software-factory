@@ -14,7 +14,8 @@
 //
 // Preview and Save check the draft as a job's claim would (src/workflow-snapshot.ts
 // validateWorkflowLayers: every layer settled under the service's Config, an empty Task without a
-// review key, the quality floor at each layer, the registry's commands for the floor's facts) and
+// review key, the quality floor at each layer, the registry's commands for the floor's facts), with
+// the plan revision's cap checked against the registered entry (loadWorkflow's caps), and
 // answer the declared effective workflow's projection (src/dashboard-workflow.ts
 // projectWorkflowView), the one the Workflow page reads. Preview reads no file of the workspace's.
 // A refused draft is overlay_invalid with the first diagnostic's message only (Preview adds its
@@ -186,12 +187,16 @@ export async function readWorkflowOverlay(workspace: string, configRoot: string)
 }
 
 // The draft checked as the workspace's overlay; the declared effective workflow's projection.
+// The registered entry checks the plan revision's cap and projects with the same Config as the
+// page's read (readWorkflowView), so the revision's limits and the inherited values project alike.
 async function checkDraft(workspace: string, content: string, { config, configRoot }: OverlayService): Promise<WorkflowViewProjection> {
   const resolved = await floorWorkspace(workspace, configRoot);
-  const { loaded } = await validateWorkflowLayers(resolved, config, '', undefined, { configRoot, overlay: { text: content } });
-  // The same registry entry and Config as the page's read (readWorkflowView): the revision's limits and
-  // the plan check's inherited values project alike.
-  const entry = (await loadRegistry(configRoot)).workspaces[workspace];
+  const { workspaces } = await loadRegistry(configRoot);
+  if (!Object.hasOwn(workspaces, workspace)) {
+    throw refusal('workspace_invalid');
+  }
+  const entry = workspaces[workspace]!;
+  const { loaded } = await validateWorkflowLayers(resolved, config, '', undefined, { configRoot, overlay: { text: content }, caps: { rounds: entry.plan_revision?.rounds } });
   return projectWorkflowView(workspace, loaded, entry, workflowCheckSettings(config));
 }
 

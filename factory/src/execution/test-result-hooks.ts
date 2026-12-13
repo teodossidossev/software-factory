@@ -79,10 +79,11 @@ const siteOf = (jobs: JobStore, job: Job, cwd: string): ResultSite => ({ workspa
 
 // Records one attempt, never thrown: a site or a directory that cannot even be named is a gap too.
 // Returns the attempt's id once its result is written; undefined after a logged gap.
-async function record(jobs: JobStore, job: Job, step: CommandStep, cwd: string, attempt: Omit<CommandAttempt, 'step' | 'jobDir'>, outcome: CommandOutcome, endedAt: string, proof?: CommandProof): Promise<string | undefined> {
+// failedTests: a fresh e2e run's failed spec names (commandResult keeps them on a failed proof only).
+async function record(jobs: JobStore, job: Job, step: CommandStep, cwd: string, attempt: Omit<CommandAttempt, 'step' | 'jobDir'>, outcome: CommandOutcome, endedAt: string, proof?: CommandProof, failedTests?: readonly string[]): Promise<string | undefined> {
   try {
     return await recordCommandResult(siteOf(jobs, job, cwd), { step, jobDir: jobs.dir(job.workspace, job.ticket), ...attempt }, (scrub, id, files) =>
-      commandResult(step, attempt.iteration, outcome, files, { startedAt: attempt.startedAt, endedAt }, scrub, id, proof));
+      commandResult(step, attempt.iteration, outcome, files, { startedAt: attempt.startedAt, endedAt }, scrub, id, proof, failedTests));
   } catch { // the shadow record only: the gap is logged, the classic outcome is untouched
     console.error(resultGapLine(job, step));
     return undefined;
@@ -121,13 +122,14 @@ const proofOutcome = (classic: TestsRecord): ProofOutcome => (classic.outcome ==
 // its iteration, with its classic record. A reuse keeps no output and no report. Its result carries
 // the command's proof: the SHA-256 of the exact command, the classic times and outcome, and the
 // run's binding (tree, source). Returns the result's attempt id once written; undefined after a
-// logged gap.
-export async function recordCommandRun(jobs: JobStore, job: Job, step: 'tests' | 'e2e', run: CommandRun, classic: TestsRecord): Promise<string | undefined> {
+// logged gap. A fresh e2e run's record (E2eRecord) gives its failed spec names too, which its result
+// keeps when its proof failed (commandResult); a reuse and a tests run give none.
+export async function recordCommandRun(jobs: JobStore, job: Job, step: 'tests' | 'e2e', run: CommandRun, classic: TestsRecord & { failed_tests?: readonly string[] }): Promise<string | undefined> {
   const fresh = classic.reused === undefined;
   const proof: CommandProof = { command_sha256: commandSha256(classic.command), started_at: classic.started_at, ended_at: classic.ended_at, outcome: proofOutcome(classic), ...binding(run, classic) };
   return record(jobs, job, step, run.cwd, {
     iteration: job.iteration, startedAt: classic.started_at, output: fresh ? run.output : undefined, artifacts: fresh ? run.artifacts : undefined,
-  }, commandOutcome(classic), classic.ended_at, proof);
+  }, commandOutcome(classic), classic.ended_at, proof, step === 'e2e' && fresh ? classic.failed_tests : undefined);
 }
 
 // The one line a failed attachment logs: the job's identity, the step and a fixed sentence.

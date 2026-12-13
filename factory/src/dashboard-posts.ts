@@ -72,10 +72,13 @@ const BODIES = {
   'digest-run': { shape: '{}', schema: z.strictObject({}) },
   'workspace-remove': { shape: '{}', schema: z.strictObject({}) },
   // The engine's switch: the rollback, or the switch to workflow with the user's yes and the exact
-  // canary references the drawer showed.
+  // canary references and the preview's digest (inspection_sha256) the drawer showed.
   'workspace-engine': {
-    shape: '{"mode": "classic"} | {"mode": "workflow", "yes": true, "canaries": string[]}',
-    schema: z.union([z.strictObject({ mode: z.literal('classic') }), z.strictObject({ mode: z.literal('workflow'), yes: z.literal(true), canaries: z.array(z.string()) })]),
+    shape: '{"mode": "classic"} | {"mode": "workflow", "yes": true, "canaries": string[], "inspection_sha256": <64 lowercase hexadecimal digits>}',
+    schema: z.union([
+      z.strictObject({ mode: z.literal('classic') }),
+      z.strictObject({ mode: z.literal('workflow'), yes: z.literal(true), canaries: z.array(z.string()), inspection_sha256: z.string().regex(SHA256) }),
+    ]),
   },
   'ticket-archive': { shape: '{}', schema: z.strictObject({}) },
   'ticket-restore': { shape: '{}', schema: z.strictObject({}) },

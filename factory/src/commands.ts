@@ -88,12 +88,15 @@ export const COMMANDS = {
     run: (s, [w = '', t = ''], flags) => s.execution.start(w, t, { canary: flags['workflow-canary'] === true }),
   },
   // sf workflow engine's switch on the socket (src/workflow-cli.ts sends it; no CLI command of its
-  // own): classic, or workflow with --yes and the canaries' exact references, under
-  // Execution.exclusive and the engines' file lock (src/workspace-engine.ts).
+  // own): classic, or workflow with --yes, the canaries' exact references and the preview's
+  // --inspection-sha256, under Execution.exclusive and the engines' file lock (src/workspace-engine.ts).
   workflowEngine: {
-    name: 'workflow-engine', args: ['<workspace>', 'classic|workflow', '[canaries...]'], flags: ['--yes'],
-    refuse: ([, mode, ...canaries], { yes }) => (mode === 'classic' && (canaries.length > 0 || yes !== undefined) ? 'workflow-engine classic takes no canaries and no --yes.' : undefined),
-    run: (s, [w = '', mode, ...canaries], { yes }) => s.execution.exclusive(() => setWorkspaceEngine(w, mode === 'classic' ? { mode } : { mode: 'workflow', yes: yes === true, canaries }, 'cli')),
+    name: 'workflow-engine', args: ['<workspace>', 'classic|workflow', '[canaries...]'], flags: ['--yes', '--inspection-sha256 <sha256>'],
+    refuse: ([, mode, ...canaries], { yes, 'inspection-sha256': digest }) => (mode === 'classic'
+      ? (canaries.length > 0 || yes !== undefined || digest !== undefined ? 'workflow-engine classic takes no canaries, no --yes and no --inspection-sha256.' : undefined)
+      : (digest === undefined ? 'workflow-engine workflow needs --inspection-sha256, as the preview prints it.' : undefined)),
+    run: (s, [w = '', mode, ...canaries], { yes, 'inspection-sha256': digest }) => s.execution.exclusive(() => setWorkspaceEngine(w, mode === 'classic' ? { mode }
+      : { mode: 'workflow', yes: yes === true, canaries, inspection_sha256: typeof digest === 'string' ? digest : '' }, 'cli')),
   },
   // sf queue: the run queue of sf serve.
   queueList: {

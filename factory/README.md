@@ -48,8 +48,8 @@ bin/sf rules <workspace> [ticket] # the coding rules the agents would be given (
 bin/sf attach <workspace> <ticket> <file> [name]   # attach an image to the ticket (section Ticket images): .software-factory/<ticket>/<name>, name by default the next number; works without sf serve
 bin/sf attach <workspace> <ticket> --remove <name>  # remove one; refused while a job of the ticket runs (paused aside)
 bin/sf start <workspace> <ticket> [--workflow-canary]  # start the job in a worktree of its own (same as the dashboard's Start) on the workspace's engine; --workflow-canary: on the workflow engine as a canary of a classic workspace (section Workflow engine switch); a start by hand is never held by the run limit; needs sf serve
-bin/sf workflow engine <workspace> [--canary <ticket>]...   # the workspace's engine, its revision and each ticket's run as a canary (section Workflow engine switch); read-only, no sf serve needed
-bin/sf workflow engine <workspace> workflow --yes --canary <ticket>@<created_at>...   # switch new claims to the workflow engine on 2 or 3 canaries; needs sf serve
+bin/sf workflow engine <workspace> [--canary <ticket>]...   # the workspace's engine, its revision, each ticket's run as a canary and, for 2 or 3 that can switch, their inspection_sha256 (section Workflow engine switch); read-only, no sf serve needed
+bin/sf workflow engine <workspace> workflow --yes --inspection-sha256 <sha256> --canary <ticket>@<created_at>...   # switch new claims to the workflow engine on the 2 or 3 canaries the preview showed, with the digest it printed; needs sf serve
 bin/sf workflow engine <workspace> classic   # roll back at once; runs without sf serve too
 bin/sf skills                     # the installed skills and which agent role uses each (section The agents' skills); needs sf serve
 bin/sf skills set <role> <skill> on|off  # switch an installed skill on or off for an agent role; jobs started afterwards use it; needs sf serve
@@ -801,17 +801,27 @@ the switch decides the engine of jobs claimed after it, and a job keeps the engi
   activation; each `--canary <ticket>` adds the ticket's run: its exact reference
   `<ticket>@<created_at>`, its state, whether it can be a canary (and why not), whether it shows a
   review Fix (the checkpoint's applied uses of the frozen `review_fix` edge) and, with an e2e
-  command, a failed e2e spec (a failed e2e result with a screenshot or the `failed_tests` its
-  iteration's e2e record binds to that attempt; a later pass keeps it), each `seen`, `none` or
-  `unavailable`; then the coverage gaps. The shapes are advisory. Read-only, no `sf serve` needed.
-- **Switch.** `sf workflow engine <ws> workflow --yes --canary <ref> --canary <ref> [--canary
-  <ref>]`, through `sf serve`: under its operation lock and `<state dir>/workspace-engines.lock`,
-  each reference must name the ticket's current job, a canary claimed at the current revision, not
-  superseded (its run never left the workflow), in `ready_for_human_review`, `handed_over` or
-  `pushed`; two or three distinct tickets. Refusals: `confirmation_required`, `canary_invalid`,
-  `canary_count`, `canary_not_eligible`, `workspace_not_classic`. A workspace other than
-  `software-factory` needs a recorded first activation of the registered `software-factory`
-  workspace (`factory_first_required`).
+  command, a failed e2e spec (a failed e2e result that names its failed specs, or, for an older
+  result, has a named screenshot or the `failed_tests` its iteration's e2e record binds to that
+  attempt; a later pass keeps it), each `seen`, `none` or `unavailable`, and each attempt's outcome
+  as `step#attempt=status` (`outcomes: none` without any); then the coverage gaps. The shapes are
+  advisory. When the workspace is classic and the selection is two or three tickets whose runs can
+  all be canaries, the last line is `inspection_sha256: <64 hex digits>`: the digest of what the
+  preview read (the runs' references, states, iterations, prepared commits, results, review Fix
+  uses, the older e2e records' failed spec names it used, and coverage). Read-only, no `sf serve`
+  needed.
+- **Switch.** `sf workflow engine <ws> workflow --yes --inspection-sha256 <sha256> --canary <ref>
+  --canary <ref> [--canary <ref>]`, through `sf serve`, with the references and the
+  `inspection_sha256` line the preview of those tickets printed: under its operation lock and
+  `<state dir>/workspace-engines.lock`, each reference must name the ticket's current job, a canary
+  claimed at the current revision, not superseded (its run never left the workflow), in
+  `ready_for_human_review`, `handed_over` or `pushed`; two or three distinct tickets; and the digest
+  computed again from the runs as they are then must be the one given, else nothing is written
+  (`canary_inspection_changed`: preview again and give a fresh yes). Refusals:
+  `confirmation_required`, `bad_request` (no or a malformed digest), `canary_invalid`,
+  `canary_count`, `canary_not_eligible`, `canary_inspection_changed`, `workspace_not_classic`. A
+  workspace other than `software-factory` needs a recorded first activation of the registered
+  `software-factory` workspace (`factory_first_required`).
 - **Rollback.** `sf workflow engine <ws> classic` switches new claims to classic at once, whatever
   runs and whatever the workflow's files hold; again it writes nothing. A job running on the
   workflow engine finishes there, or is reset and started again on classic. With `sf serve` down it
@@ -819,9 +829,11 @@ the switch decides the engine of jobs claimed after it, and a job keeps the engi
   and the state version check (`state_too_new`). A switch back to workflow needs fresh canaries
   and the yes.
 - **Dashboard.** Workspaces → **Engine…** on a workspace shows its mode and revision; Preview reads
-  the typed tickets as canaries (`GET api/workspaces/<ws>/engine?canary=<ticket>...`); with two or
-  three eligible runs a checkbox names their exact references, and **Switch to workflow** posts
-  them once it is ticked. On a workflow workspace **Roll back to classic** is one click.
+  the typed tickets as canaries (`GET api/workspaces/<ws>/engine?canary=<ticket>...`) with each
+  attempt's outcome; when the preview has a digest (two or three tickets, all eligible) a checkbox
+  names their exact references, and **Switch to workflow** posts them with the digest once it is
+  ticked. Editing the tickets or a new Preview clears the yes until the new preview is shown.
+  On a workflow workspace **Roll back to classic** is one click.
 - Every write prints `workspace:`, `mode:` and `revision:`. A wrong command line exits 2 with the
   help; a refusal prints `sf: <code>: <message>` and exits 1.
 

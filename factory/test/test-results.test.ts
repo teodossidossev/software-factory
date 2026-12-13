@@ -1055,6 +1055,24 @@ test('a proof that disagrees with its record proves nothing: another tree in the
   });
 });
 
+test('recordCommandRun keeps a fresh failed e2e run\'s failed spec names on its result, redacted and without blank ones; a pass, a reuse and a tests run keep none', async () => {
+  await withState(async ({ jobs, job }) => {
+    const e2e = (extra: Partial<TestsRecord>, failed: string[]) => ({ ...record({ command: 'npx cypress run', ...extra }), ports: [], failed_tests: failed });
+    const names = ['cypress/e2e/forms.cy.ts', '  ', '../up/x.cy.ts'];
+    const failedId = await ended(jobs, job, 'e2e', e2e({ outcome: 'failed', exit_code: 1 }, names), { tree: TREE }, 'failing\n');
+    const passedId = await ended(jobs, job, 'e2e', e2e({ started_at: LATER, ended_at: LATER }, names), { tree: TREE }, 'ok\n');
+    const reusedId = await ended(jobs, job, 'e2e', e2e({ outcome: 'failed', exit_code: 1, reused: { iteration: 1 } } as Partial<TestsRecord>, names), { tree: TREE });
+    const testsId = await ended(jobs, job, 'tests', { ...record({ outcome: 'failed', exit_code: 1 }), failed_tests: names } as TestsRecord, { tree: TREE }, 'failing\n');
+    const results = new Map((await jobReviewResults(jobs, job)).map((result) => [`${result.step} ${result.attempt}`, result]));
+    assert.deepEqual(results.get(`e2e ${failedId}`)?.failed_tests, ['cypress/e2e/forms.cy.ts', '[path withheld]']);
+    for (const key of [`e2e ${passedId}`, `e2e ${reusedId}`, `tests ${testsId}`]) {
+      const result = results.get(key);
+      assert.ok(result !== undefined, key);
+      assert.equal('failed_tests' in result, false, key);
+    }
+  });
+});
+
 test('a result that cannot be published gives no id and nothing is attached; an attachment that cannot be written logs its own gap line, the classic record and the result as they were', async () => {
   const lines: string[] = [];
   const logged = console.error;

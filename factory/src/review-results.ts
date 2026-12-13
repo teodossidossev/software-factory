@@ -10,8 +10,9 @@
 // workspace's tests, the merge check, the e2e command) have no findings but an outcome reason, with
 // host paths withheld (safeReason), and their output log as evidence (src/result-evidence.ts), a
 // file the result names but never holds; an e2e attempt also its runner's summary and failed-spec
-// screenshots as evidence and its exclusions (src/e2e-artifacts.ts). A tests or e2e attempt may
-// also carry its command's proof (CommandProof): what ran, when, on which tree, how it ended.
+// screenshots as evidence and its exclusions (src/e2e-artifacts.ts), and a fresh failed one the
+// redacted names of its failed specs. A tests or e2e attempt may also carry its command's proof
+// (CommandProof): what ran, when, on which tree, how it ended.
 // An Implementer turn's or question's result has the same shape with an extension of its own
 // (src/implementer-results.ts).
 import { createHash, randomBytes } from 'node:crypto';
@@ -144,6 +145,9 @@ export interface ReviewResult {
   exclusions?: string[];
   // A tests or e2e attempt's proof of its command; absent on older results and every other step.
   command_proof?: CommandProof;
+  // A fresh e2e attempt's failed specs as its run named them, each redacted (safeReason), blank
+  // names left out; only on an e2e attempt whose command proof failed, absent when none was kept.
+  failed_tests?: string[];
   metrics: ResultMetrics;
 }
 
@@ -401,17 +405,21 @@ export function metricsOf(measured: Measured, scrub: Scrub): ResultMetrics {
 // What a result holds beyond its findings: a command step's outcome reasons, reuse, omissions and
 // evidence, an e2e attempt's exclusions and a tests or e2e attempt's command proof; none for a
 // review step.
-type Beyond = Pick<ReviewResult, 'reason' | 'classic_reason' | 'reused_from' | 'omissions' | 'evidence' | 'exclusions' | 'command_proof'>;
+type Beyond = Pick<ReviewResult, 'reason' | 'classic_reason' | 'reused_from' | 'omissions' | 'evidence' | 'exclusions' | 'command_proof' | 'failed_tests'>;
 const NONE_BEYOND: Beyond = { reason: null, classic_reason: null, reused_from: null, omissions: [], evidence: [] };
 
-// A result; exclusions only on an e2e attempt, a command proof only on a tests or e2e attempt, each
-// only when given.
+// Whether a step's result may carry failed spec names: an e2e attempt whose command proof failed.
+const namesFailures = (step: ResultStep | DeliveryStep, proof: CommandProof | undefined): boolean => step === 'e2e' && proof?.outcome === 'failed';
+
+// A result; exclusions only on an e2e attempt, a command proof only on a tests or e2e attempt,
+// failed spec names only on an e2e attempt whose proof failed, each only when given.
 function result(step: ResultStep, iteration: number | null, status: ResultStatus, findings: ResultFinding[], metrics: ResultMetrics, attempt: string, beyond: Beyond = NONE_BEYOND): ReviewResult {
-  const { reason, classic_reason, reused_from, omissions, evidence, exclusions, command_proof: proof } = beyond;
+  const { reason, classic_reason, reused_from, omissions, evidence, exclusions, command_proof: proof, failed_tests: failed } = beyond;
   return {
     schema_version: RESULT_SCHEMA_VERSION, step, attempt, iteration, status, reason, classic_reason, reused_from, findings, omissions: [...omissions], evidence: [...evidence],
     ...(step === 'e2e' && exclusions !== undefined ? { exclusions: [...exclusions] } : {}),
-    ...(provesCommand(step) && proof !== undefined ? { command_proof: { ...proof, ...(proof.source !== undefined ? { source: { ...proof.source } } : {}) } } : {}), metrics,
+    ...(provesCommand(step) && proof !== undefined ? { command_proof: { ...proof, ...(proof.source !== undefined ? { source: { ...proof.source } } : {}) } } : {}),
+    ...(namesFailures(step, proof) && failed !== undefined ? { failed_tests: [...failed] } : {}), metrics,
   };
 }
 
@@ -430,15 +438,21 @@ export interface CommandOutcome {
 // given (already redacted), and its seconds from its own start and end, every other measurement
 // null. The files never change its status. A tests or e2e attempt keeps proof as its command proof
 // when it reads back as one (readProof); a proof that would not (times out of order among them) is
-// left out, so the result itself still reads back.
-export function commandResult(step: CommandStep, iteration: number, outcome: CommandOutcome, files: Pick<ReviewResult, 'evidence' | 'omissions' | 'exclusions'>, times: { startedAt: string; endedAt: string }, scrub: Scrub | undefined, attempt: string, proof?: CommandProof): ReviewResult {
+// left out, so the result itself still reads back. A fresh e2e attempt (no reuse) whose kept proof
+// failed keeps failedTests, the names its run gave, each redacted (safeReason), a blank name left
+// out before and after; none without a redaction, and none when no name is left.
+export function commandResult(step: CommandStep, iteration: number, outcome: CommandOutcome, files: Pick<ReviewResult, 'evidence' | 'omissions' | 'exclusions'>, times: { startedAt: string; endedAt: string }, scrub: Scrub | undefined, attempt: string, proof?: CommandProof, failedTests?: readonly string[]): ReviewResult {
   const scrubbed = (text: string | null): string | null => (text === null || scrub === undefined ? null : safeReason(text, scrub));
   // No name or setting is measured: the scrub is never asked.
   const metrics = metricsOf({ ...times, role: 'only' }, { freeText: (text) => text });
   const proved = proof === undefined ? undefined : readProof(proof);
+  const fresh = outcome.reusedFrom === null && proved?.source === undefined;
+  const names = failedTests === undefined || scrub === undefined || !fresh || !namesFailures(step, proved) ? []
+    : failedTests.filter((name) => name.trim() !== '').map((name) => safeReason(name, scrub)).filter((name) => name.trim() !== '');
   return result(step, iteration, outcome.status, [], metrics, attempt, {
     reason: scrubbed(outcome.reason), classic_reason: scrubbed(outcome.classicReason), reused_from: outcome.reusedFrom, omissions: files.omissions, evidence: files.evidence,
     ...(files.exclusions !== undefined ? { exclusions: files.exclusions } : {}), ...(proved !== undefined ? { command_proof: proved } : {}),
+    ...(names.length > 0 ? { failed_tests: names } : {}),
   });
 }
 
@@ -593,9 +607,11 @@ function readOmission(value: unknown): ResultOmission | undefined {
 // attempt's exclusions are an array of strings when present; absent (older results, runs without
 // them) stays absent, and on any other step they are left out. A tests or e2e attempt's command
 // proof reads back whole (readProof) or the result does not; absent stays absent, and on any other
-// step it is left out.
+// step it is left out. An e2e attempt's failed spec names, on a failed command proof, are an array
+// of strings when present (else the result does not read back); on any other step or proof outcome
+// they are left out.
 function readBeyond(value: Record<string, unknown>, step: ResultStep | DeliveryStep, attempt: string): Beyond | undefined {
-  const { reason = null, classic_reason: classic = null, reused_from: reused = null, omissions = [], evidence, exclusions, command_proof: rawProof } = value;
+  const { reason = null, classic_reason: classic = null, reused_from: reused = null, omissions = [], evidence, exclusions, command_proof: rawProof, failed_tests: rawFailed } = value;
   const proof = rawProof === undefined || !provesCommand(step) ? undefined : readProof(rawProof);
   if (proof === undefined && rawProof !== undefined && provesCommand(step)) {
     return undefined;
@@ -611,6 +627,10 @@ function readBeyond(value: Record<string, unknown>, step: ResultStep | DeliveryS
   if (own !== undefined && !(Array.isArray(own) && own.every((entry) => typeof entry === 'string'))) {
     return undefined;
   }
+  const failed = namesFailures(step, proof) ? rawFailed : undefined;
+  if (failed !== undefined && !(Array.isArray(failed) && failed.every((entry) => typeof entry === 'string'))) {
+    return undefined;
+  }
   const kept = omissions.map(readOmission);
   const files = evidence.map((entry) => readEvidence(entry, step, attempt));
   if (kept.some((entry) => entry === undefined) || files.some((entry) => entry === undefined)) {
@@ -619,6 +639,7 @@ function readBeyond(value: Record<string, unknown>, step: ResultStep | DeliveryS
   return {
     reason, classic_reason: classic, reused_from: reused as number | null, omissions: kept as ResultOmission[], evidence: files as ResultEvidence[],
     ...(own !== undefined ? { exclusions: own as string[] } : {}), ...(proof !== undefined ? { command_proof: proof } : {}),
+    ...(failed !== undefined ? { failed_tests: failed as string[] } : {}),
   };
 }
 

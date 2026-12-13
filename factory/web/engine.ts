@@ -7,12 +7,18 @@
 'use strict';
 
 // The open engine panel of the Workspaces drawer: its workspace, the inspection last read, the
-// tickets typed for the preview, the explicit confirmation of the shown references, its status
-// line, and its element (kept across redraws).
+// tickets typed for the preview and the tickets that inspection previewed (null while a newer
+// preview is asked for, after it failed, or once the tickets are edited), the number of the last
+// preview asked for (an older answer is ignored), the number of ticket edits (an answer asked for
+// before the last edit previews nothing), the explicit confirmation of the shown references, its
+// status line, and its element (kept across redraws).
 interface EnginePanel {
   workspace: string;
   view: WorkspaceEngineView | null;
   tickets: string;
+  previewed: string | null;
+  request: number;
+  edits: number;
   confirmed: boolean;
   status: Outcome | null;
   node: HTMLElement;
@@ -20,7 +26,9 @@ interface EnginePanel {
 let enginePanel: EnginePanel | null = null;
 
 function openEngine(workspace: string): void {
-  enginePanel = { workspace, view: null, tickets: '', confirmed: false, status: { level: 'pending', text: 'Loading…' }, node: el('div', 'ws-engine') };
+  enginePanel = {
+    workspace, view: null, tickets: '', previewed: null, request: 0, edits: 0, confirmed: false, status: { level: 'pending', text: 'Loading…' }, node: el('div', 'ws-engine'),
+  };
   renderEnginePanel();
   renderWorkspaces();
   void loadEngine();
@@ -34,28 +42,49 @@ function closeEngine(): void {
 // The typed tickets: words split at spaces and commas.
 const engineTickets = (text: string): string[] => text.split(/[\s,]+/u).filter((word) => word !== '');
 
-// GET api/workspaces/<ws>/engine with each typed ticket as canary=<ticket>; the confirmation starts over.
+// GET api/workspaces/<ws>/engine with each typed ticket as canary=<ticket> (the authenticated read,
+// its digest kept in the view); the confirmation starts over and the switch is off until this
+// preview's answer is shown. An answer to an older request, or to a closed panel, is ignored. An
+// answer that comes after the tickets were edited (even back to the same text) shows the engine
+// and its lines but previews nothing: no yes and no switch until a new Preview is answered.
 async function loadEngine(): Promise<void> {
   const panel = enginePanel;
   if (panel === null) {
     return;
   }
-  const query = engineTickets(panel.tickets).map((ticket) => `canary=${encodeURIComponent(ticket)}`).join('&');
+  panel.request += 1;
+  const request = panel.request;
+  const edits = panel.edits;
+  const tickets = panel.tickets;
+  panel.previewed = null;
+  panel.confirmed = false;
+  renderEnginePanel();
+  const query = engineTickets(tickets).map((ticket) => `canary=${encodeURIComponent(ticket)}`).join('&');
+  let view: WorkspaceEngineView | undefined;
+  let status: Outcome | null = null;
   try {
-    panel.view = await getJson(`api/workspaces/${encodeURIComponent(panel.workspace)}/engine${query === '' ? '' : `?${query}`}`) as WorkspaceEngineView;
-    panel.status = null;
+    view = await getJson(`api/workspaces/${encodeURIComponent(panel.workspace)}/engine${query === '' ? '' : `?${query}`}`) as WorkspaceEngineView;
   } catch (error) {
-    panel.status = { level: 'error', text: `The engine could not be read: ${errorMessage(error)}` };
+    status = { level: 'error', text: `The engine could not be read: ${errorMessage(error)}` };
   }
+  if (panel.request !== request) {
+    return;
+  }
+  if (view !== undefined) {
+    panel.view = view;
+    panel.previewed = panel.edits === edits ? tickets : null;
+  }
+  panel.status = status;
   panel.confirmed = false;
   if (enginePanel === panel) {
     renderEnginePanel();
   }
 }
 
-// POST api/workspaces/<ws>/engine: the rollback, or the switch with the yes and the shown references;
-// one at a time. The panel reads the engine again after the answer and keeps the answer's line.
-async function switchEngine(body: { mode: 'classic' } | { mode: 'workflow'; yes: true; canaries: string[] }): Promise<void> {
+// POST api/workspaces/<ws>/engine: the rollback, or the switch with the yes, the shown references
+// and the shown preview's digest; one at a time. The panel reads the engine again after the answer
+// and keeps the answer's line.
+async function switchEngine(body: { mode: 'classic' } | { mode: 'workflow'; yes: true; canaries: string[]; inspection_sha256: string }): Promise<void> {
   const panel = enginePanel;
   if (panel === null || state.setupPending.has('engine')) {
     return;
@@ -76,19 +105,23 @@ async function switchEngine(body: { mode: 'classic' } | { mode: 'workflow'; yes:
   renderEnginePanel();
 }
 
-// One canary's line: its reference, state, eligibility and the evidence of a review Fix and a failed e2e spec.
+// One canary's line: its reference, state, eligibility, the evidence of a review Fix and a failed
+// e2e spec, and each attempt's outcome (step#attempt=status).
 function canaryLine(canary: EngineCanary): HTMLElement {
   const parts = [
     canary.reference ?? `${canary.ticket}: no job`, ...(canary.state === null ? [] : [canary.state]),
     canary.eligible ? 'eligible' : `not eligible: ${canary.problem ?? ''}`,
     `review Fix: ${canary.review_fix}`, ...(canary.e2e_failure === null ? [] : [`failed e2e: ${canary.e2e_failure}`]),
+    canary.outcomes.length === 0 ? 'outcomes: none' : `outcomes: ${canary.outcomes.map(({ step, attempt, status }) => `${step}#${attempt}=${status}`).join(' ')}`,
   ];
   return el('li', canary.eligible ? 'ws-engine-canary' : 'ws-engine-canary hint', parts.join(' · '));
 }
 
 // The panel's content from its state: the mode line; on workflow the rollback; on classic the
-// tickets, Preview, the canaries, the advisory gaps and, with two or three eligible runs, the yes
-// naming their references and Switch to workflow (off until the yes is ticked); the status and Close.
+// tickets, Preview, the canaries, the advisory gaps and, only for the preview of the tickets as
+// typed when it has a digest (two or three tickets, all eligible), the yes naming their references
+// and Switch to workflow (off until the yes is ticked); editing the tickets takes both away and
+// clears the yes. Then the status and Close.
 function renderEnginePanel(): void {
   const panel = enginePanel;
   if (panel === null) {
@@ -111,8 +144,18 @@ function renderEnginePanel(): void {
     const input = el('input', 'ws-engine-tickets');
     input.value = panel.tickets;
     input.placeholder = 'Canary tickets: 2 or 3, started with sf start --workflow-canary';
+    // The yes and the switch go with the preview they name: kept in this redraw's list, taken out
+    // (not redrawn: the input keeps its focus) once the tickets change. Any edit ends that preview,
+    // and one asked for and not yet answered, even when the text is typed back.
+    const activation: HTMLElement[] = [];
     input.addEventListener('input', () => {
       panel.tickets = input.value;
+      panel.edits += 1;
+      panel.previewed = null;
+      panel.confirmed = false;
+      for (const node of activation) {
+        node.remove();
+      }
     });
     const preview = el('button', 'btn btn-sm', 'Preview');
     preview.type = 'button';
@@ -130,20 +173,28 @@ function renderEnginePanel(): void {
       children.push(el('div', 'ws-engine-gap hint', `Advisory: ${gap}`));
     }
     const refs = view.canaries.filter((canary) => canary.eligible && canary.reference !== null).map((canary) => canary.reference!);
-    if (refs.length >= 2 && refs.length <= 3) {
+    const digest = view.inspection_sha256;
+    const current = panel.previewed !== null && panel.previewed === panel.tickets;
+    if (current && digest !== null && refs.length === view.canaries.length && refs.length >= 2 && refs.length <= 3) {
       const confirm = el('label', 'ws-engine-confirm');
       const box = el('input');
       box.type = 'checkbox';
       box.checked = panel.confirmed;
       box.addEventListener('change', () => {
-        panel.confirmed = box.checked;
+        panel.confirmed = box.checked && panel.view === view && panel.previewed === panel.tickets;
         renderEnginePanel();
       });
       confirm.append(box, document.createTextNode(` Yes: switch new claims of ${panel.workspace} to the workflow engine on these runs: ${refs.join(', ')}`));
       const go = el('button', 'btn btn-sm btn-primary', 'Switch to workflow');
       go.type = 'button';
       go.disabled = busy || !panel.confirmed;
-      go.addEventListener('click', () => void switchEngine({ mode: 'workflow', yes: true, canaries: refs }));
+      go.addEventListener('click', () => {
+        // Only the preview still shown, with its yes: the references and the digest it showed.
+        if (panel.confirmed && panel.view === view && panel.previewed === panel.tickets) {
+          void switchEngine({ mode: 'workflow', yes: true, canaries: refs, inspection_sha256: digest });
+        }
+      });
+      activation.push(confirm, go);
       children.push(confirm, go);
     }
   }

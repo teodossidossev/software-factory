@@ -236,6 +236,7 @@ export interface Checks {
   WorkspaceEngineMode: Same<WorkspaceEngineMode, WorkspaceEngine.WorkspaceEngine>;
   CanaryEvidence: Same<CanaryEvidence, WorkspaceEngine.CanaryEvidence>;
   EngineHistoryEntry: Copy<EngineHistoryEntry, WorkspaceEngine.EngineHistoryEntry>;
+  EngineCanaryOutcome: Copy<EngineCanaryOutcome, WorkspaceEngine.CanaryOutcome>;
   EngineCanary: Copy<EngineCanary, WorkspaceEngine.CanaryPreview>;
   WorkspaceEngineView: Copy<WorkspaceEngineView, Awaited<ReturnType<typeof WorkspaceEngine.inspectWorkspaceEngine>>>;
   EngineWriteResult: Copy<EngineWriteResult, Awaited<ReturnType<typeof WorkspaceEngine.setWorkspaceEngine>>>;

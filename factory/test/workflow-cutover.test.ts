@@ -27,7 +27,7 @@ import { type Job, JobStore, TERMINAL_STATES } from '../src/jobs.js';
 import { tryLock } from '../src/pid-lock.js';
 import { resolveWorkspace, saveRegistry, type Workspace } from '../src/registry.js';
 import { recordDeliveryResult, writeResult } from '../src/review-result-store.js';
-import { commandResult, deliveryResult } from '../src/review-results.js';
+import { commandResult, deliveryResult, metricsOf, verdictResult } from '../src/review-results.js';
 import { lockPath, runnerLauncher } from '../src/runner.js';
 import { STATE_VERSION, STATE_VERSION_FILE } from '../src/state-version.js';
 import { writeTask } from '../src/task-file.js';
@@ -87,6 +87,22 @@ const codeOf = (code: string) => (error: unknown): boolean => {
   return true;
 };
 
+// A well-formed digest no preview gives: for the refusals decided before the digest is compared.
+const ANY_DIGEST = 'f'.repeat(64);
+
+// The preview's digest of the references' tickets, in the order given (inspectWorkspaceEngine), as
+// the user approves it.
+async function previewed(ws: string, refs: readonly string[], options: { root: string; configRoot: string }): Promise<string> {
+  const found = await inspectWorkspaceEngine(ws, refs.map((ref) => ref.slice(0, ref.indexOf('@'))), options);
+  assert.ok(found.inspection_sha256 !== null, `no digest for ${refs.join(', ')}`);
+  return found.inspection_sha256;
+}
+
+// The switch to workflow on the references with the yes and the digest of their preview.
+async function activate(ws: string, refs: string[], via: 'cli' | 'dashboard', options: { root: string; configRoot: string }) {
+  return setWorkspaceEngine(ws, { mode: 'workflow', yes: true, canaries: refs, inspection_sha256: await previewed(ws, refs, options) }, via, options);
+}
+
 test('the settings: a missing file is classic at revision 0; a file not of its own, not JSON, not the schema (the old {"mode"} shape included) or inconsistent is refused (engine_settings_invalid), and the advisory read answers classic for it', async () => {
   const { root } = await site('settings');
   assert.deepEqual(await readEngineSettings('app', root), { schema_version: 1, workspace: 'app', mode: 'classic', revision: 0, history: [] });
@@ -144,7 +160,7 @@ test('the switch: two and then three canaries at the current classic revision ac
   };
   const two = [await make('C-1', 0), await make('C-2', 0, { state: 'handed_over' })];
   const before = Date.now();
-  const written = await setWorkspaceEngine(ws, { mode: 'workflow', yes: true, canaries: two }, 'dashboard', options);
+  const written = await activate(ws, two, 'dashboard', options);
   assert.deepEqual(written, { workspace: ws, mode: 'workflow', revision: 1, changed: true });
   const settings = await readEngineSettings(ws, root);
   assert.equal(settings.history.length, 1);
@@ -159,14 +175,17 @@ test('the switch: two and then three canaries at the current classic revision ac
   assert.deepEqual(await setWorkspaceEngine(ws, { mode: 'classic' }, 'cli', options), { workspace: ws, mode: 'classic', revision: 2, changed: false });
   assert.equal((await readEngineSettings(ws, root)).history.length, 2);
   // The old canaries were claimed at revision 0: stale now.
-  await assert.rejects(setWorkspaceEngine(ws, { mode: 'workflow', yes: true, canaries: two }, 'cli', options), codeOf('canary_not_eligible'));
+  await assert.rejects(setWorkspaceEngine(ws, { mode: 'workflow', yes: true, canaries: two, inspection_sha256: ANY_DIGEST }, 'cli', options), codeOf('canary_not_eligible'));
+  assert.equal((await inspectWorkspaceEngine(ws, ['C-1', 'C-2'], options)).inspection_sha256, null);
   // Three fresh canaries at revision 2, one pushed.
   const three = [await make('C-3', 2), await make('C-4', 2, { state: 'pushed' }), await make('C-5', 2)];
-  assert.deepEqual(await setWorkspaceEngine(ws, { mode: 'workflow', yes: true, canaries: three }, 'cli', options), { workspace: ws, mode: 'workflow', revision: 3, changed: true });
+  assert.deepEqual(await activate(ws, three, 'cli', options), { workspace: ws, mode: 'workflow', revision: 3, changed: true });
   const inspected = await inspectWorkspaceEngine(ws, [], options);
   assert.deepEqual([inspected.mode, inspected.revision, inspected.first_activation?.revision, inspected.history.map((item) => item.mode)], ['workflow', 3, 1, ['workflow', 'classic', 'workflow']]);
   // Already on workflow: refused.
-  await assert.rejects(setWorkspaceEngine(ws, { mode: 'workflow', yes: true, canaries: three }, 'cli', options), codeOf('workspace_not_classic'));
+  await assert.rejects(setWorkspaceEngine(ws, { mode: 'workflow', yes: true, canaries: three, inspection_sha256: ANY_DIGEST }, 'cli', options), codeOf('workspace_not_classic'));
+  // No digest on a workflow workspace, whatever the selection.
+  assert.equal((await inspectWorkspaceEngine(ws, ['C-3', 'C-4'], options)).inspection_sha256, null);
 });
 
 test('the switch\'s refusals, each by its code, with nothing written: the yes, the count, duplicates, a malformed reference, a stale, replaced, superseded, unready or non-canary run, a workspace not registered', async () => {
@@ -182,7 +201,7 @@ test('the switch\'s refusals, each by its code, with nothing written: the yes, t
   const b = await make('R-2');
   const c = await make('R-3');
   const d = await make('R-4');
-  const attempt = (canaries: string[], yes = true) => setWorkspaceEngine(ws, { mode: 'workflow', yes, canaries }, 'cli', options);
+  const attempt = (canaries: string[], yes = true) => setWorkspaceEngine(ws, { mode: 'workflow', yes, canaries, inspection_sha256: ANY_DIGEST }, 'cli', options);
   await assert.rejects(attempt([a, b], false), codeOf('confirmation_required'));
   await assert.rejects(attempt([a]), codeOf('canary_count'));
   await assert.rejects(attempt([a, b, c, d]), codeOf('canary_count'));
@@ -215,10 +234,12 @@ test('software-factory switches first: another workspace is refused (factory_fir
     return canaryReference(job);
   };
   const app = [await make('app', 'A-1', 0), await make('app', 'A-2', 0)];
-  await assert.rejects(setWorkspaceEngine('app', { mode: 'workflow', yes: true, canaries: app }, 'cli', options), codeOf('factory_first_required'));
-  await setWorkspaceEngine('software-factory', { mode: 'workflow', yes: true, canaries: [await make('software-factory', 'F-1', 0), await make('software-factory', 'F-2', 0)] }, 'cli', options);
+  const appDigest = await previewed('app', app, options);
+  await assert.rejects(setWorkspaceEngine('app', { mode: 'workflow', yes: true, canaries: app, inspection_sha256: appDigest }, 'cli', options), codeOf('factory_first_required'));
+  await activate('software-factory', [await make('software-factory', 'F-1', 0), await make('software-factory', 'F-2', 0)], 'cli', options);
   await setWorkspaceEngine('software-factory', { mode: 'classic' }, 'cli', options);
-  assert.deepEqual(await setWorkspaceEngine('app', { mode: 'workflow', yes: true, canaries: app }, 'cli', options), { workspace: 'app', mode: 'workflow', revision: 1, changed: true });
+  // The approval of the earlier preview still stands: the runs did not change.
+  assert.deepEqual(await setWorkspaceEngine('app', { mode: 'workflow', yes: true, canaries: app, inspection_sha256: appDigest }, 'cli', options), { workspace: 'app', mode: 'workflow', revision: 1, changed: true });
   // Without software-factory in the registry, its file does not count.
   const other = await site('factory-first-unregistered', ['app']);
   await mkdir(join(other.root, WORKSPACE_ENGINES_DIR), { recursive: true });
@@ -229,7 +250,7 @@ test('software-factory switches first: another workspace is refused (factory_fir
     await other.jobs.write(job);
     refs.push(canaryReference(job));
   }
-  await assert.rejects(setWorkspaceEngine('app', { mode: 'workflow', yes: true, canaries: refs }, 'cli', { root: other.root, configRoot: other.configRoot }), codeOf('factory_first_required'));
+  await assert.rejects(setWorkspaceEngine('app', { mode: 'workflow', yes: true, canaries: refs, inspection_sha256: ANY_DIGEST }, 'cli', { root: other.root, configRoot: other.configRoot }), codeOf('factory_first_required'));
 });
 
 test('the inspection: each selected run with its exact reference, state and eligibility; review Fix and failed e2e evidence, unavailable when unreadable; the advisory gaps; read-only', async () => {
@@ -313,6 +334,181 @@ test('the inspection reads a review Fix from the checkpoint\'s applied review_fi
   assert.deepEqual(unreadable.canaries.map((item) => [item.ticket, item.e2e_failure]), [['E-3', 'unavailable'], ['E-4', 'none']]);
 });
 
+// ------------------------------------------------------------------ the approval's digest
+
+const PLAIN = { freeText: (text: string) => text };
+const PASSED = { status: 'pass' as const, reason: null, classicReason: null, reusedFrom: null };
+const FAILED = { status: 'fail' as const, reason: 'failed', classicReason: null, reusedFrom: null };
+
+// The attempt id of a result path (review-result-store.ts's resultPath).
+const attemptOf = (path: string): string => /result-(.+)\.json$/.exec(path)![1]!;
+
+// A tests attempt of the job's folder, passed, started at startedAt.
+const testsAttempt = async (jobs: JobStore, ws: string, ticket: string, startedAt: string): Promise<string> => attemptOf(await writeResult(join(jobs.dir(ws, ticket), 'tests-1.json'), startedAt,
+  (attempt) => commandResult('tests', 1, PASSED, { evidence: [], omissions: [] }, { startedAt, endedAt: startedAt }, undefined, attempt)));
+
+// An e2e attempt of the iteration, its proof failed or passed, with the failed spec names given
+// (kept with a redaction only: names without one are not).
+const e2eAttempt = async (jobs: JobStore, ws: string, ticket: string, iteration: number, startedAt: string, outcome: 'failed' | 'passed', names?: string[]): Promise<string> =>
+  attemptOf(await writeResult(join(jobs.dir(ws, ticket), `e2e-${iteration}.json`), startedAt, (attempt) => commandResult(
+    'e2e', iteration, outcome === 'failed' ? FAILED : PASSED, { evidence: [], omissions: [] }, { startedAt, endedAt: startedAt }, names === undefined ? undefined : PLAIN, attempt,
+    { command_sha256: 'a'.repeat(64), started_at: startedAt, ended_at: startedAt, outcome }, names,
+  )));
+
+test('the approval\'s digest: set for two or three canaries of a classic workspace, whatever their order or a repeat; null for one, four, none or a mixed selection; each run\'s outcomes in attempt order, Task checks left out; the advisory gaps stay', async () => {
+  const { root, configRoot, jobs } = await site('digest', ['software-factory']);
+  const ws = 'software-factory';
+  const options = { root, configRoot };
+  for (const ticket of ['D-1', 'D-2', 'D-3', 'D-4']) {
+    await jobs.write({ ...canary(ticket), workspace: ws });
+  }
+  await jobs.write({ ...record('D-5', { state: 'working' }), workspace: ws });
+  // D-1: a Claude review of iteration 1, a tests pass and an e2e failure, one after the other (in
+  // attempt order on the line), then a Task check of the ticket.
+  const at = '2026-12-12T10:05:00.000Z';
+  const tests = await testsAttempt(jobs, ws, 'D-1', at);
+  await mkdir(jobs.iterationDir(ws, 'D-1', 1), { recursive: true });
+  const review = attemptOf(await writeResult(join(jobs.iterationDir(ws, 'D-1', 1), 'review.json'), '2026-12-12T10:04:00.000Z',
+    (attempt) => verdictResult('claude_review', 1, { items: [] }, 'claude', metricsOf({ startedAt: at, endedAt: at, role: 'only' }, PLAIN), PLAIN, attempt)));
+  const e2e = await e2eAttempt(jobs, ws, 'D-1', 1, '2026-12-12T10:06:00.000Z', 'failed', ['forms.cy.ts']);
+  const found = await inspectWorkspaceEngine(ws, ['D-1', 'D-2'], options);
+  assert.deepEqual(found.canaries.map((item) => item.outcomes), [
+    [{ step: 'claude_review', attempt: review, status: 'pass' }, { step: 'tests', attempt: tests, status: 'pass' }, { step: 'e2e', attempt: e2e, status: 'fail' }],
+    [],
+  ]);
+  assert.match(found.inspection_sha256 ?? '', /^[0-9a-f]{64}$/);
+  // The advisory gaps stay beside the digest.
+  assert.ok(found.gaps.includes('No eligible canary shows a review Fix.'), found.gaps.join('\n'));
+  // The order of the selection and a ticket given twice do not change it; three canaries have one too.
+  assert.equal((await inspectWorkspaceEngine(ws, ['D-2', 'D-1', 'D-2'], options)).inspection_sha256, found.inspection_sha256);
+  const three = await inspectWorkspaceEngine(ws, ['D-1', 'D-2', 'D-3'], options);
+  assert.match(three.inspection_sha256 ?? '', /^[0-9a-f]{64}$/);
+  assert.notEqual(three.inspection_sha256, found.inspection_sha256);
+  // None for one, four, an empty selection, or a selection with a run that cannot be a canary (D-5)
+  // or no job (D-9).
+  for (const tickets of [['D-1'], ['D-1', 'D-2', 'D-3', 'D-4'], [], ['D-1', 'D-5'], ['D-1', 'D-2', 'D-5'], ['D-1', 'D-9']]) {
+    assert.equal((await inspectWorkspaceEngine(ws, tickets, options)).inspection_sha256, null, tickets.join(' '));
+  }
+  // A Task check of the ticket is neither shown nor in the digest.
+  const checks = join(root, 'checks', ws, 'D-1');
+  await mkdir(checks, { recursive: true });
+  await writeResult(join(checks, `${'b'.repeat(16)}.json`), '2026-12-12T10:07:00.000Z', (attempt) => ({ ...commandResult('tests', 1, PASSED, { evidence: [], omissions: [] }, { startedAt: at, endedAt: at }, undefined, attempt), step: 'task_check', iteration: null }));
+  const checked = await inspectWorkspaceEngine(ws, ['D-1', 'D-2'], options);
+  assert.deepEqual(checked.canaries[0]!.outcomes.map((item) => item.step), ['claude_review', 'tests', 'e2e']);
+  assert.equal(checked.inspection_sha256, found.inspection_sha256);
+  // Activation takes the digest of exactly the posted runs.
+  assert.deepEqual(await setWorkspaceEngine(ws, { mode: 'workflow', yes: true, canaries: [canaryReference(record('D-2')), canaryReference(record('D-1'))], inspection_sha256: found.inspection_sha256! }, 'cli', options),
+    { workspace: ws, mode: 'workflow', revision: 1, changed: true });
+});
+
+test('the approval stands for what the preview read: changed evidence under the same references (a new attempt, a state, a prepared commit, legacy e2e names) refuses the activation (canary_inspection_changed) with nothing written; a fresh preview and yes go; a missing or malformed digest is bad_request', async () => {
+  const { root, configRoot, jobs } = await site('stale', ['software-factory']);
+  const registry = JSON.parse(await readFile(join(configRoot, 'workspaces.json'), 'utf8')) as { workspaces: Record<string, Record<string, unknown>> };
+  registry.workspaces['software-factory']!.e2e_command = 'npx cypress run';
+  await writeFile(join(configRoot, 'workspaces.json'), JSON.stringify(registry));
+  const ws = 'software-factory';
+  const options = { root, configRoot };
+  const refs: string[] = [];
+  for (const ticket of ['G-1', 'G-2']) {
+    const job = { ...canary(ticket), workspace: ws };
+    await jobs.write(job);
+    refs.push(canaryReference(job));
+  }
+  // An older e2e failure without retained names: the legacy record's nonblank names count.
+  const failed = await e2eAttempt(jobs, ws, 'G-1', 1, '2026-12-12T10:10:00.000Z', 'failed');
+  await jobs.writeTests(ws, 'G-1', 1, { failed_tests: ['a.cy.ts', '  '], workflow_result: { attempt: failed } } as never, 'e2e');
+  const switchWith = (digest: unknown) => setWorkspaceEngine(ws, { mode: 'workflow', yes: true, canaries: refs, inspection_sha256: digest as string }, 'cli', options);
+  const changes: Array<[string, () => Promise<unknown>]> = [
+    ['a new attempt', () => testsAttempt(jobs, ws, 'G-2', '2026-12-12T10:20:00.000Z')],
+    ['a state', async () => jobs.write({ ...(await jobs.read(ws, 'G-1'))!, state: 'handed_over' })],
+    ['a prepared commit', async () => jobs.write({ ...(await jobs.read(ws, 'G-2'))!, prepared_commit: 'b'.repeat(40) })],
+    ['legacy names', () => jobs.writeTests(ws, 'G-1', 1, { failed_tests: ['a.cy.ts', 'b.cy.ts'], workflow_result: { attempt: failed } } as never, 'e2e')],
+  ];
+  for (const [what, change] of changes) {
+    const digest = await previewed(ws, refs, options);
+    await change();
+    await assert.rejects(switchWith(digest), codeOf('canary_inspection_changed'), what);
+    assert.deepEqual(await readEngineSettings(ws, root), { schema_version: 1, workspace: ws, mode: 'classic', revision: 0, history: [] }, what);
+  }
+  // Blank legacy names name no spec: the failure is unavailable evidence, and they change no digest.
+  const before = await inspectWorkspaceEngine(ws, ['G-1', 'G-2'], options);
+  assert.equal(before.canaries[0]!.e2e_failure, 'seen');
+  await jobs.writeTests(ws, 'G-1', 1, { failed_tests: ['  ', '', 7], workflow_result: { attempt: failed } } as never, 'e2e');
+  const blank = await inspectWorkspaceEngine(ws, ['G-1', 'G-2'], options);
+  assert.equal(blank.canaries[0]!.e2e_failure, 'unavailable');
+  assert.ok(blank.gaps.includes('The evidence of a failed e2e spec is unavailable for G-1.'), blank.gaps.join('\n'));
+  await jobs.writeTests(ws, 'G-1', 1, { failed_tests: [], workflow_result: { attempt: failed } } as never, 'e2e');
+  assert.equal((await inspectWorkspaceEngine(ws, ['G-1', 'G-2'], options)).inspection_sha256, blank.inspection_sha256);
+  // A missing or malformed digest: bad_request, before any digest is compared; nothing written.
+  // A trailing line terminator is malformed too: 64 hex digits and nothing else.
+  for (const digest of [undefined, '', 'F'.repeat(64), 'f'.repeat(63), 'f'.repeat(65), ` ${'f'.repeat(64)}`, `${'f'.repeat(64)}\n`, `${'f'.repeat(64)}\r\n`, `${'f'.repeat(64)}\r`, `${'f'.repeat(64)} `, 42]) {
+    await assert.rejects(switchWith(digest), codeOf('bad_request'), JSON.stringify(digest));
+  }
+  assert.equal((await readEngineSettings(ws, root)).revision, 0);
+  // A fresh preview and yes: the switch goes.
+  assert.deepEqual(await switchWith(await previewed(ws, refs, options)), { workspace: ws, mode: 'workflow', revision: 1, changed: true });
+});
+
+test('a named e2e failure followed by a pass of the same iteration keeps its coverage: the retained names stand once the classic record is the pass\'s; a failure without names or legacy record stays unavailable', async () => {
+  const { root, configRoot, jobs } = await site('retained', ['software-factory']);
+  const registry = JSON.parse(await readFile(join(configRoot, 'workspaces.json'), 'utf8')) as { workspaces: Record<string, Record<string, unknown>> };
+  registry.workspaces['software-factory']!.e2e_command = 'npx cypress run';
+  await writeFile(join(configRoot, 'workspaces.json'), JSON.stringify(registry));
+  const ws = 'software-factory';
+  for (const ticket of ['N-1', 'N-2']) {
+    await jobs.write({ ...canary(ticket), workspace: ws });
+  }
+  await e2eAttempt(jobs, ws, 'N-1', 1, '2026-12-12T10:10:00.000Z', 'failed', ['cypress/e2e/forms.cy.ts']);
+  const pass = await e2eAttempt(jobs, ws, 'N-1', 1, '2026-12-12T10:20:00.000Z', 'passed');
+  await jobs.writeTests(ws, 'N-1', 1, { failed_tests: [], workflow_result: { attempt: pass } } as never, 'e2e');
+  // N-2: a failure whose names were all blank (none kept) and no classic record.
+  await e2eAttempt(jobs, ws, 'N-2', 1, '2026-12-12T10:30:00.000Z', 'failed', ['   ']);
+  const found = await inspectWorkspaceEngine(ws, ['N-1', 'N-2'], { root, configRoot });
+  assert.deepEqual(found.canaries.map((item) => [item.ticket, item.e2e_failure]), [['N-1', 'seen'], ['N-2', 'unavailable']]);
+  assert.ok(!found.gaps.includes('No eligible canary shows a failed e2e spec.'));
+});
+
+test('competing confirmations of one preview: the first switches, the other is refused (workspace_not_classic) under the lock, one history entry', async () => {
+  const { root, configRoot, jobs } = await site('competing', ['software-factory']);
+  const ws = 'software-factory';
+  const options = { root, configRoot };
+  const refs: string[] = [];
+  for (const ticket of ['Q-1', 'Q-2']) {
+    const job = { ...canary(ticket), workspace: ws };
+    await jobs.write(job);
+    refs.push(canaryReference(job));
+  }
+  const digest = await previewed(ws, refs, options);
+  const request = { mode: 'workflow' as const, yes: true, canaries: refs, inspection_sha256: digest };
+  const outcomes = await Promise.allSettled([setWorkspaceEngine(ws, request, 'cli', options), setWorkspaceEngine(ws, request, 'dashboard', options)]);
+  const won = outcomes.filter((outcome) => outcome.status === 'fulfilled');
+  const lost = outcomes.filter((outcome): outcome is PromiseRejectedResult => outcome.status === 'rejected');
+  assert.equal(won.length, 1);
+  assert.equal(lost.length, 1);
+  codeOf('workspace_not_classic')(lost[0]!.reason);
+  assert.equal((await readEngineSettings(ws, root)).history.length, 1);
+});
+
+test('each workspace keeps its own engine: a product workspace\'s mode and revision survive the factory\'s rollback and reactivation, and its own rollback leaves the factory on workflow', async () => {
+  const { root, configRoot, jobs } = await site('independent', ['app', 'software-factory']);
+  const options = { root, configRoot };
+  const make = async (workspace: string, ticket: string, revision: number): Promise<string> => {
+    const job = { ...canary(ticket, revision), workspace };
+    await jobs.write(job);
+    return canaryReference(job);
+  };
+  await activate('software-factory', [await make('software-factory', 'F-1', 0), await make('software-factory', 'F-2', 0)], 'cli', options);
+  await activate('app', [await make('app', 'A-1', 0), await make('app', 'A-2', 0)], 'dashboard', options);
+  const product = await readEngineSettings('app', root);
+  await setWorkspaceEngine('software-factory', { mode: 'classic' }, 'cli', options);
+  assert.deepEqual(await readEngineSettings('app', root), product);
+  await activate('software-factory', [await make('software-factory', 'F-3', 2), await make('software-factory', 'F-4', 2)], 'cli', options);
+  assert.deepEqual(await readEngineSettings('app', root), product);
+  assert.deepEqual([product.mode, product.revision], ['workflow', 1]);
+  assert.deepEqual(await setWorkspaceEngine('app', { mode: 'classic' }, 'cli', options), { workspace: 'app', mode: 'classic', revision: 2, changed: true });
+  assert.deepEqual(await setWorkspaceEngine('software-factory', { mode: 'classic' }, 'cli', options), { workspace: 'software-factory', mode: 'classic', revision: 4, changed: true });
+});
+
 test('competing claims: a claim holding the engines\' lock delays a switch until its job is published, and a claim after the switch takes the new mode; a canary on a workflow workspace and a routing variant are refused', async () => {
   const { root, configRoot, jobs } = await site('claims', ['software-factory']);
   const ws = 'software-factory';
@@ -336,7 +532,8 @@ test('competing claims: a claim holding the engines\' lock delays a switch until
     refs.push(canaryReference(job));
   }
   await new Promise((resolve) => setTimeout(resolve, 100));
-  const switched = setWorkspaceEngine(ws, { mode: 'workflow', yes: true, canaries: refs }, 'cli', { root, configRoot }).then((written) => {
+  const digest = await previewed(ws, refs, { root, configRoot });
+  const switched = setWorkspaceEngine(ws, { mode: 'workflow', yes: true, canaries: refs, inspection_sha256: digest }, 'cli', { root, configRoot }).then((written) => {
     order.push(`switch ${written.revision}`);
     return written;
   });
@@ -364,12 +561,19 @@ test('competing claims: a claim holding the engines\' lock delays a switch until
   await assert.rejects(withClaimEngine({ root, workspace: ws, canary: false, content, configRoot }, async () => assert.fail('no claim')), codeOf('engine_settings_invalid'));
 });
 
-test('the workflow-engine socket command: only classic or workflow; classic without canaries or --yes; a wrong command line is a UsageError (bad_request)', () => {
+test('the workflow-engine socket command: only classic or workflow; classic without canaries, --yes or a digest; workflow with a well-formed --inspection-sha256; a wrong command line is a UsageError (bad_request)', () => {
   const ref = 'C-1@2026-12-12T10:00:00.000Z';
-  assert.deepEqual(checkArgs(COMMANDS.workflowEngine, ['app', 'workflow', ref, 'C-2@2026-12-12T10:00:00.000Z', '--yes']).args, ['app', 'workflow', ref, 'C-2@2026-12-12T10:00:00.000Z']);
+  const digest = '0123456789abcdef'.repeat(4);
+  const checked = checkArgs(COMMANDS.workflowEngine, ['app', 'workflow', ref, 'C-2@2026-12-12T10:00:00.000Z', '--yes', '--inspection-sha256', digest]);
+  assert.deepEqual([checked.args, checked.flags['inspection-sha256'], checked.flags.yes], [['app', 'workflow', ref, 'C-2@2026-12-12T10:00:00.000Z'], digest, true]);
   assert.deepEqual(checkArgs(COMMANDS.workflowEngine, ['app', 'classic']).args, ['app', 'classic']);
-  for (const argv of [['app', 'other', ref, '--yes'], ['app'], ['app', 'classic', ref], ['app', 'classic', '--yes'], ['app', 'workflow', '--now']]) {
-    assert.throws(() => checkArgs(COMMANDS.workflowEngine, argv), (error: unknown) => error instanceof UsageError && error.code === 'bad_request', argv.join(' '));
+  for (const argv of [
+    ['app', 'other', ref, '--yes', '--inspection-sha256', digest], ['app'], ['app', 'classic', ref], ['app', 'classic', '--yes'], ['app', 'workflow', '--now'],
+    ['app', 'classic', '--inspection-sha256', digest], ['app', 'workflow', ref, '--yes'], ['app', 'workflow', ref, '--yes', '--inspection-sha256', digest.toUpperCase()],
+    ['app', 'workflow', ref, '--yes', '--inspection-sha256', digest.slice(1)], ['app', 'workflow', ref, '--yes', '--inspection-sha256', `${digest}0`], ['app', 'workflow', ref, '--yes', '--inspection-sha256', ''],
+    ['app', 'workflow', ref, '--yes', '--inspection-sha256', `${digest}\n`], ['app', 'workflow', ref, '--yes', '--inspection-sha256', `${digest}\r\n`],
+  ]) {
+    assert.throws(() => checkArgs(COMMANDS.workflowEngine, argv), (error: unknown) => error instanceof UsageError && error.code === 'bad_request', JSON.stringify(argv));
   }
 });
 
@@ -567,17 +771,37 @@ test('sf workflow engine offline: the inspection prints workspace, mode, revisio
   const shown = await runCli(env, ['workflow', 'engine', 'app', '--canary', 'C-1', '--canary', 'C-9']);
   assert.equal(shown.code, 0, shown.stderr);
   assert.match(shown.stdout, /^workspace: app\nmode: classic\nrevision: 0\nfirst activation: none\n/);
-  assert.match(shown.stdout, /canary C-1: C-1@2026-12-12T10:00:00\.000Z {2}ready_for_human_review {2}eligible {2}review Fix: unavailable/);
-  assert.match(shown.stdout, /canary C-9: no job {2}not eligible \(there is no job of the ticket\)/);
+  assert.match(shown.stdout, /canary C-1: C-1@2026-12-12T10:00:00\.000Z {2}ready_for_human_review {2}eligible {2}review Fix: unavailable {2}outcomes: none\n/);
+  assert.match(shown.stdout, /canary C-9: no job {2}not eligible \(there is no job of the ticket\) {2}review Fix: unavailable {2}outcomes: none\n/);
   assert.match(shown.stdout, /gap: 1 of the selected runs can be canaries/);
+  assert.doesNotMatch(shown.stdout, /inspection_sha256/);
+  // Two runs that can both switch: their attempts' outcomes and the digest, the inspection's own.
+  await jobs.write(canary('C-2'));
+  const attempt = await writeResult(join(jobs.dir('app', 'C-2'), 'tests-1.json'), '2026-12-12T10:05:00.000Z', (id) => commandResult(
+    'tests', 1, { status: 'pass', reason: null, classicReason: null, reusedFrom: null }, { evidence: [], omissions: [] }, { startedAt: '2026-12-12T10:05:00.000Z', endedAt: '2026-12-12T10:06:00.000Z' }, undefined, id,
+  ));
+  const id = /result-(.+)\.json$/.exec(attempt)![1]!;
+  const pair = await runCli(env, ['workflow', 'engine', 'app', '--canary', 'C-2', '--canary', 'C-1']);
+  assert.equal(pair.code, 0, pair.stderr);
+  assert.match(pair.stdout, new RegExp(`canary C-2: C-2@2026-12-12T10:00:00\\.000Z {2}ready_for_human_review {2}eligible {2}review Fix: unavailable {2}outcomes: tests#${id}=pass\\n`));
+  const digest = (await inspectWorkspaceEngine('app', ['C-1', 'C-2'], { root: env.state, configRoot: env.config })).inspection_sha256;
+  assert.match(digest ?? '', /^[0-9a-f]{64}$/);
+  assert.ok(pair.stdout.endsWith(`gap: The evidence of a review Fix is unavailable for C-2, C-1.\ninspection_sha256: ${digest}\n`), pair.stdout);
+  const ref = (ticket: string): string => `${ticket}@2026-12-12T10:00:00.000Z`;
   for (const args of [['engine'], ['engine', 'app', 'other'], ['engine', 'app', 'classic', '--yes'], ['engine', 'app', 'classic', '--canary', 'C-1'], ['engine', 'app', 'workflow', '--canary', 'C-1@2026-12-12T10:00:00.000Z'],
-    ['engine', 'app', 'workflow', '--yes', '--canary', 'C-1'], ['engine', 'app', '--yes'], ['engine', '../app'], ['engine', 'app', '--bogus']]) {
+    ['engine', 'app', 'workflow', '--yes', '--canary', 'C-1'], ['engine', 'app', '--yes'], ['engine', '../app'], ['engine', 'app', '--bogus'],
+    // The digest: required by a switch to workflow and well-formed there; no other form takes one.
+    ['engine', 'app', 'workflow', '--yes', '--canary', ref('C-1'), '--canary', ref('C-2')], ['engine', 'app', 'workflow', '--yes', '--inspection-sha256', digest!.toUpperCase(), '--canary', ref('C-1'), '--canary', ref('C-2')],
+    ['engine', 'app', 'workflow', '--yes', '--inspection-sha256', digest!.slice(2), '--canary', ref('C-1'), '--canary', ref('C-2')], ['engine', 'app', 'workflow', '--yes', '--inspection-sha256', '', '--canary', ref('C-1'), '--canary', ref('C-2')],
+    ['engine', 'app', 'workflow', '--yes', '--inspection-sha256', `${digest!}\n`, '--canary', ref('C-1'), '--canary', ref('C-2')],
+    ['engine', 'app', 'workflow', '--yes', '--inspection-sha256', `${digest!}\r\n`, '--canary', ref('C-1'), '--canary', ref('C-2')],
+    ['engine', 'app', '--inspection-sha256', digest!, '--canary', 'C-1'], ['engine', 'app', 'classic', '--inspection-sha256', digest!]]) {
     const refused = await runCli(env, ['workflow', ...args]);
-    assert.equal(refused.code, 2, `${args.join(' ')}: ${refused.stderr}`);
+    assert.equal(refused.code, 2, `${JSON.stringify(args)}: ${refused.stderr}`);
   }
   const unregistered = await runCli(env, ['workflow', 'engine', 'web']);
   assert.deepEqual([unregistered.code, unregistered.stderr.trim()], [1, 'sf: workspace_not_found: workspace "web" is not registered.']);
-  const offline = await runCli(env, ['workflow', 'engine', 'app', 'workflow', '--yes', '--canary', 'C-1@2026-12-12T10:00:00.000Z', '--canary', 'C-2@2026-12-12T10:00:00.000Z']);
+  const offline = await runCli(env, ['workflow', 'engine', 'app', 'workflow', '--yes', '--inspection-sha256', digest!, '--canary', ref('C-1'), '--canary', ref('C-2')]);
   assert.deepEqual([offline.code, offline.stderr.trim()], [1, 'sf: serve_not_running: sf serve is not running.']);
   // The standalone rollback of a workflow workspace.
   const at = '2026-12-12T10:00:00.000Z';
@@ -609,7 +833,7 @@ test('sf workflow engine offline: the inspection prints workspace, mode, revisio
   assert.match(corrupt.stderr, /^sf: engine_settings_invalid: /);
 });
 
-test('sf workflow engine through sf serve: the switch with --yes and two exact canaries, printed; a stale reference refused with its code; the rollback', TIMEOUT, async () => {
+test('sf workflow engine through sf serve: the switch with --yes, two exact canaries and the digest their preview printed, forwarded and compared; a stale reference and another digest refused with their codes; the rollback', TIMEOUT, async () => {
   const env = await newEnv('cutover-serve');
   const repo = await newRepo(env, 'cutover-serve-repo', false);
   await saveRegistry({ workspaces: { 'software-factory': { read_checkout: repo, work_checkout: repo } } }, env.config);
@@ -622,10 +846,17 @@ test('sf workflow engine through sf serve: the switch with --yes and two exact c
   }
   const served = await serve(env);
   try {
-    const stale = await runCli(env, ['workflow', 'engine', 'software-factory', 'workflow', '--yes', '--canary', refs[0]!, '--canary', 'V-2@2026-12-12T09:00:00.000Z']);
+    const preview = await runCli(env, ['workflow', 'engine', 'software-factory', '--canary', 'V-1', '--canary', 'V-2']);
+    const digest = /^inspection_sha256: ([0-9a-f]{64})$/m.exec(preview.stdout)?.[1];
+    assert.ok(digest !== undefined, preview.stdout);
+    const stale = await runCli(env, ['workflow', 'engine', 'software-factory', 'workflow', '--yes', '--inspection-sha256', digest, '--canary', refs[0]!, '--canary', 'V-2@2026-12-12T09:00:00.000Z']);
     assert.equal(stale.code, 1);
     assert.match(stale.stderr, /^sf: canary_not_eligible: V-2@2026-12-12T09:00:00\.000Z: the ticket's job is now V-2@2026-12-12T10:00:00\.000Z/);
-    const switched = await runCli(env, ['workflow', 'engine', 'software-factory', 'workflow', '--yes', '--canary', refs[0]!, '--canary', refs[1]!]);
+    const other = await runCli(env, ['workflow', 'engine', 'software-factory', 'workflow', '--yes', '--inspection-sha256', ANY_DIGEST, '--canary', refs[0]!, '--canary', refs[1]!]);
+    assert.equal(other.code, 1);
+    assert.match(other.stderr, /^sf: canary_inspection_changed: /);
+    assert.equal((await readEngineSettings('software-factory', env.state)).revision, 0);
+    const switched = await runCli(env, ['workflow', 'engine', 'software-factory', 'workflow', '--yes', '--inspection-sha256', digest, '--canary', refs[0]!, '--canary', refs[1]!]);
     assert.deepEqual([switched.code, switched.stdout], [0, 'workspace: software-factory\nmode: workflow\nrevision: 1\n'], switched.stderr);
     assert.deepEqual((await readEngineSettings('software-factory', env.state)).history[0]!.canaries, refs);
     const back = await runCli(env, ['workflow', 'engine', 'software-factory', 'classic']);

@@ -15,7 +15,9 @@
 // Switching to workflow (setWorkspaceEngine) needs the user's yes and two or three distinct workflow
 // canaries of the workspace, each a job claimed by sf start --workflow-canary at the current classic
 // revision, not replaced by a later run of its ticket (its created_at), not superseded (its run never
-// left the workflow) and in ready_for_human_review, handed_over or pushed. A workspace other than
+// left the workflow) and in ready_for_human_review, handed_over or pushed, and the digest of the
+// preview the user approved (inspection_sha256), computed again under the lock over the runs'
+// evidence as it is then (canary_inspection_changed when it differs). A workspace other than
 // software-factory needs a recorded first activation of the registered software-factory workspace.
 // Switching to classic always goes at once (a no-op when classic already), whatever runs and
 // whatever the workflow's files hold. A switch decides only the engine of later claims: a running
@@ -47,7 +49,7 @@ export const MAX_CANARIES = 3;
 // The HTTP status of each refusal of this module (the dashboard's engine route, Start and Restart).
 export const ENGINE_STATUS: Readonly<Record<string, number>> = {
   engine_settings_invalid: 409, registry_invalid: 409, workspace_not_classic: 409, factory_first_required: 409, canary_not_eligible: 409,
-  workflow_routing_variant: 409, confirmation_required: 400, canary_invalid: 400, canary_count: 400,
+  workflow_routing_variant: 409, canary_inspection_changed: 409, confirmation_required: 400, canary_invalid: 400, canary_count: 400, bad_request: 400,
 };
 
 const timestamp = z.iso.datetime();
@@ -201,52 +203,111 @@ export type CanaryEvidence = 'seen' | 'none' | 'unavailable';
 
 const NO_SCRUB = { freeText: (text: string) => text };
 
-// A review Fix: the frozen workflow's review_fix edge was taken (the checkpoint's applied
-// counters.edgeUses at the edge's index in the snapshot's transitions).
-async function reviewFixOf(jobs: JobStore, job: Job): Promise<CanaryEvidence> {
+// The applied uses of the frozen workflow's review_fix edge (the checkpoint's counters.edgeUses at
+// the edge's index in the snapshot's transitions, WorkflowCheckpointStore.load); null when the
+// snapshot or the checkpoint cannot be read or verified, or the workflow has no such edge.
+async function reviewFixUses(jobs: JobStore, job: Job): Promise<number | null> {
   try {
     const { WorkflowCheckpointStore } = await import('./workflow-checkpoint.js');
     const store = new WorkflowCheckpointStore(jobs.dir(job.workspace, job.ticket), job, NO_SCRUB);
     const snapshot = await store.snapshot();
     const checkpoint = await store.load();
     const index = snapshot?.payload.workflow.transitions?.findIndex((transition) => transition.id === 'review_fix') ?? -1;
-    if (checkpoint === undefined || index < 0) {
-      return 'unavailable';
-    }
-    return (checkpoint.counters.edgeUses[index] ?? 0) > 0 ? 'seen' : 'none';
+    return checkpoint === undefined || index < 0 ? null : checkpoint.counters.edgeUses[index] ?? 0;
   } catch { // a snapshot or checkpoint that cannot be read or verified: the evidence is unavailable
-    return 'unavailable';
+    return null;
   }
 }
 
-// A failed e2e spec: an e2e result whose command proof failed, with a named screenshot, or with
-// failed_tests in the e2e record of its iteration that its workflow_result binds to that attempt.
-// Every result is read, so a later pass keeps an earlier failure's evidence. Without such a failure,
-// an e2e result file of the job's folder that could not be read (a link, not JSON, not a result:
-// jobReviewResults leaves it out) makes the evidence unavailable, not none.
-async function e2eFailureOf(jobs: JobStore, job: Job): Promise<CanaryEvidence> {
-  const { jobReviewResults } = await import('./review-result-store.js');
-  const results = (await jobReviewResults(jobs, job)).filter((result: ReviewResult) => result.step === 'e2e');
-  const failed = results.filter((result) => result.command_proof?.outcome === 'failed');
+// The nonblank strings of a list; none when it is not a list.
+const nonblank = (value: unknown): string[] => (Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && item.trim() !== '') : []);
+
+// A failed e2e spec: an e2e result whose command proof failed and that names one, by its retained
+// failed_tests; without them (an older result), by a named screenshot, or else by the nonblank
+// failed_tests of the classic e2e record of its iteration that its workflow_result binds to that
+// attempt (legacy: those names by attempt, in the record's order, as the fallback read them). Every
+// result is read, so a later pass, of the same iteration too, keeps an earlier failure's evidence.
+// When failures there are but none names a spec (no names, or a record that binds another
+// attempt), the evidence is unavailable. Without a failure, an e2e result file of the job's folder that could not be read (a
+// link, not JSON, not a result: jobReviewResults leaves it out) makes it unavailable, not none.
+async function e2eFailureOf(jobs: JobStore, job: Job, results: readonly ReviewResult[]): Promise<{ evidence: CanaryEvidence; legacy: Record<string, string[]> }> {
+  const e2e = results.filter((result) => result.step === 'e2e');
+  const failed = e2e.filter((result) => result.command_proof?.outcome === 'failed');
+  const legacy: Record<string, string[]> = {};
+  let seen = false;
   for (const result of failed) {
-    if (result.evidence.some((item) => item.kind === 'screenshot' && item.note.trim() !== '')) {
-      return 'seen';
+    if (nonblank(result.failed_tests).length > 0 || result.evidence.some((item) => item.kind === 'screenshot' && item.note.trim() !== '')) {
+      seen = true;
+      continue;
     }
     const record = result.iteration === null ? undefined
       : await jobs.readTests<{ workflow_result?: { attempt?: unknown }; failed_tests?: unknown } & Parameters<JobStore['writeTests']>[3]>(job.workspace, job.ticket, result.iteration, 'e2e').catch(() => undefined);
-    if (record?.workflow_result?.attempt === result.attempt && Array.isArray(record.failed_tests) && record.failed_tests.length > 0) {
-      return 'seen';
+    const names = record?.workflow_result?.attempt === result.attempt ? nonblank(record.failed_tests) : [];
+    if (names.length > 0) {
+      legacy[result.attempt] = names;
+      seen = true;
     }
   }
-  if (failed.length > 0) {
-    return 'unavailable';
+  if (seen || failed.length > 0) {
+    return { evidence: seen ? 'seen' : 'unavailable', legacy };
   }
   const files = await readdir(jobs.dir(job.workspace, job.ticket)).catch(() => [] as string[]);
-  return files.filter((name) => E2E_RESULT.test(name)).length > results.length ? 'unavailable' : 'none';
+  return { evidence: files.filter((name) => E2E_RESULT.test(name)).length > e2e.length ? 'unavailable' : 'none', legacy };
 }
 
 // An e2e attempt's result file in the job's folder (review-result-store.ts's resultPath of e2e-<N>.json).
 const E2E_RESULT = /^e2e-\d+\.result-.+\.json$/;
+
+// One read of a run's evidence, which both its preview line and the approval's digest come from:
+// its parsed results (jobReviewResults) without the ticket's Task checks, by attempt id, then step,
+// then iteration; on a workflow run the review_fix edge's applied uses and the legacy e2e names the
+// fallback read; and the coverage they give (unavailable on any other run).
+interface RunEvidence {
+  results: ReviewResult[];
+  reviewFixUses: number | null;
+  legacy: Record<string, string[]>;
+  reviewFix: CanaryEvidence;
+  // null when the workspace has no e2e command.
+  e2eFailure: CanaryEvidence | null;
+}
+
+const byCodeUnit = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+const byAttempt = (a: ReviewResult, b: ReviewResult): number => byCodeUnit(a.attempt, b.attempt) || byCodeUnit(a.step, b.step) || (a.iteration ?? 0) - (b.iteration ?? 0);
+
+async function readEvidence(jobs: JobStore, job: Job, e2e: boolean): Promise<RunEvidence> {
+  const { jobReviewResults } = await import('./review-result-store.js');
+  const results = (await jobReviewResults(jobs, job)).filter((result) => result.step !== 'task_check').sort(byAttempt);
+  if (job.engine !== 'workflow') {
+    return { results, reviewFixUses: null, legacy: {}, reviewFix: 'unavailable', e2eFailure: e2e ? 'unavailable' : null };
+  }
+  const uses = await reviewFixUses(jobs, job);
+  const failure = e2e ? await e2eFailureOf(jobs, job, results) : undefined;
+  return {
+    results, reviewFixUses: uses, legacy: failure?.legacy ?? {}, reviewFix: uses === null ? 'unavailable' : uses > 0 ? 'seen' : 'none', e2eFailure: failure?.evidence ?? null,
+  };
+}
+
+// The approval's digest (workflow-snapshot.ts's canonicalSha256) of the workspace's view and its
+// canaries' runs, sorted by exact reference so the selection's order does not count: each run's
+// reference, state, iteration, prepared commit, coverage, review_fix uses, results and legacy names.
+async function inspectionSha256(view: EngineView & { e2e_configured: boolean }, runs: ReadonlyArray<{ job: Job; evidence: RunEvidence }>): Promise<string> {
+  const { canonicalSha256 } = await import('./workflow-snapshot.js');
+  const entries = runs.map(({ job, evidence }) => ({
+    reference: canaryReference(job), state: job.state, iteration: job.iteration, prepared_commit: job.prepared_commit,
+    review_fix: evidence.reviewFix, e2e_failure: evidence.e2eFailure, review_fix_uses: evidence.reviewFixUses, results: evidence.results, legacy_failed_tests: evidence.legacy,
+  })).sort((a, b) => byCodeUnit(a.reference, b.reference));
+  return canonicalSha256({ workspace: view.workspace, mode: view.mode, revision: view.revision, e2e_configured: view.e2e_configured, runs: entries });
+}
+
+// The form of the approval's digest: 64 lowercase hexadecimal digits.
+export const INSPECTION_SHA256 = /^[0-9a-f]{64}$/;
+
+// One attempt of a canary's run as the preview shows it.
+export interface CanaryOutcome {
+  step: ReviewResult['step'];
+  attempt: string;
+  status: ReviewResult['status'];
+}
 
 export interface CanaryPreview {
   ticket: string;
@@ -261,6 +322,9 @@ export interface CanaryPreview {
   review_fix: CanaryEvidence;
   // null when the workspace has no e2e command.
   e2e_failure: CanaryEvidence | null;
+  // Each parsed attempt of the run but the Task checks (tests, e2e, reviews and the others), by
+  // attempt id, then step, then iteration; none without a job.
+  outcomes: CanaryOutcome[];
 }
 
 export interface EngineView {
@@ -277,6 +341,9 @@ export interface EngineInspection extends EngineView {
   canaries: CanaryPreview[];
   // The advisory coverage gaps of the selected canaries (none without a selection).
   gaps: string[];
+  // The digest a switch to workflow must bring (inspectionSha256): set only on a classic workspace
+  // whose selection is two or three tickets, each run a canary now; null otherwise.
+  inspection_sha256: string | null;
 }
 
 const firstActivation = (settings: EngineSettings): EngineInspection['first_activation'] => {
@@ -286,7 +353,8 @@ const firstActivation = (settings: EngineSettings): EngineInspection['first_acti
 
 // The workspace's mode and revision and the user's selected tickets as canaries, read-only and
 // without a lock (sf workflow engine, GET api/workspaces/<ws>/engine). tickets: the selection, in
-// order; a ticket given twice is shown once.
+// order; a ticket given twice is shown once. Each run's evidence is read once: its line, the gaps
+// and the digest all come from that read.
 export async function inspectWorkspaceEngine(workspace: string, tickets: readonly string[] = [], options: EngineOptions = {}): Promise<EngineInspection> {
   const root = options.root ?? stateDir();
   const { entry } = await registered(workspace, options.configRoot ?? configDir());
@@ -299,17 +367,23 @@ export async function inspectWorkspaceEngine(workspace: string, tickets: readonl
   const jobs = new JobStore(root);
   const e2e = entry.e2e_command !== undefined;
   const canaries: CanaryPreview[] = [];
+  const runs: Array<{ job: Job; evidence: RunEvidence }> = [];
   for (const ticket of [...new Set(tickets)]) {
     const job = await jobs.read(workspace, ticket).catch(() => undefined);
     const problem = canaryProblem(job, settings);
-    const workflow = job?.engine === 'workflow';
+    const evidence = job === undefined ? undefined : await readEvidence(jobs, job, e2e);
+    if (job !== undefined && evidence !== undefined && problem === undefined) {
+      runs.push({ job, evidence });
+    }
     canaries.push({
       ticket, reference: job === undefined ? null : canaryReference(job), state: job?.state ?? null, engine: job === undefined ? null : job.engine ?? 'classic',
       canary_revision: job?.canary_revision ?? null, eligible: problem === undefined, problem: problem ?? null,
-      review_fix: workflow ? await reviewFixOf(jobs, job) : 'unavailable',
-      e2e_failure: !e2e ? null : workflow ? await e2eFailureOf(jobs, job) : 'unavailable',
+      review_fix: evidence?.reviewFix ?? 'unavailable', e2e_failure: e2e ? evidence?.e2eFailure ?? 'unavailable' : null,
+      outcomes: (evidence?.results ?? []).map(({ step, attempt, status }) => ({ step, attempt, status })),
     });
   }
+  const view = { workspace, mode: settings.mode, revision: settings.revision, e2e_configured: e2e };
+  const approvable = settings.mode === 'classic' && runs.length === canaries.length && runs.length >= MIN_CANARIES && runs.length <= MAX_CANARIES;
   const gaps: string[] = [];
   if (canaries.length > 0) {
     const eligible = canaries.filter((canary) => canary.eligible);
@@ -330,12 +404,17 @@ export async function inspectWorkspaceEngine(workspace: string, tickets: readonl
       shape('e2e_failure', 'a failed e2e spec');
     }
   }
-  return { workspace, mode: settings.mode, revision: settings.revision, first_activation: firstActivation(settings), history: settings.history, e2e_configured: e2e, canaries, gaps };
+  return {
+    workspace, mode: settings.mode, revision: settings.revision, first_activation: firstActivation(settings), history: settings.history, e2e_configured: e2e, canaries, gaps,
+    inspection_sha256: approvable ? await inspectionSha256(view, runs) : null,
+  };
 }
 
 // ------------------------------------------------------------------ the switch
 
-export type EngineRequest = { mode: 'classic' } | { mode: 'workflow'; yes: boolean; canaries: readonly string[] };
+// A switch to workflow brings the preview's digest the user approved (inspection_sha256, 64
+// lowercase hexadecimal digits).
+export type EngineRequest = { mode: 'classic' } | { mode: 'workflow'; yes: boolean; canaries: readonly string[]; inspection_sha256: string };
 
 export interface EngineWrite extends EngineView {
   // Whether this call recorded a switch (false: classic already).
@@ -352,13 +431,17 @@ async function writeSettings(root: string, settings: EngineSettings): Promise<vo
   await writeFileAtomic(join(dir, `${settings.workspace}.json`), Buffer.from(`${JSON.stringify(settings, null, 2)}\n`, 'utf8'), 0o600);
 }
 
-// The checks of a switch to workflow, against the settings and the jobs as they are now (under the lock).
-async function checkActivation(workspace: string, request: Extract<EngineRequest, { mode: 'workflow' }>, settings: EngineSettings, root: string, configRoot: string): Promise<void> {
+// The checks of a switch to workflow, against the settings and the jobs as they are now (under the
+// lock); returns the canaries' jobs as read.
+async function checkActivation(workspace: string, request: Extract<EngineRequest, { mode: 'workflow' }>, settings: EngineSettings, root: string, configRoot: string): Promise<Job[]> {
   if (request.yes !== true) {
     throw new FactoryError('confirmation_required', 'A switch to the workflow engine needs your explicit yes.');
   }
   if (settings.mode !== 'classic') {
     throw new FactoryError('workspace_not_classic', `${workspace} runs the workflow engine already (revision ${settings.revision}).`);
+  }
+  if (typeof request.inspection_sha256 !== 'string' || !INSPECTION_SHA256.test(request.inspection_sha256)) {
+    throw new FactoryError('bad_request', 'A switch to the workflow engine needs the preview\'s inspection_sha256: 64 lowercase hexadecimal digits.');
   }
   const refs = request.canaries.map((text) => ({ text, ref: parseCanaryReference(text) }));
   const bad = refs.find(({ ref }) => ref === undefined);
@@ -377,12 +460,16 @@ async function checkActivation(workspace: string, request: Extract<EngineRequest
     }
   }
   const jobs = new JobStore(root);
+  const read: Job[] = [];
   for (const { text, ref } of refs) {
-    const problem = canaryProblem(await jobs.read(workspace, ref!.ticket), settings, ref!.createdAt);
+    const job = await jobs.read(workspace, ref!.ticket);
+    const problem = canaryProblem(job, settings, ref!.createdAt);
     if (problem !== undefined) {
       throw new FactoryError('canary_not_eligible', `${text}: ${problem}.`);
     }
+    read.push(job!);
   }
+  return read;
 }
 
 // Records a switch of the workspace (the file's header), under the engines' file lock. The caller
@@ -392,7 +479,7 @@ async function checkActivation(workspace: string, request: Extract<EngineRequest
 export async function setWorkspaceEngine(workspace: string, request: EngineRequest, via: EngineVia, options: EngineOptions & { guard?: () => Promise<void> } = {}): Promise<EngineWrite> {
   const root = options.root ?? stateDir();
   const configRoot = options.configRoot ?? configDir();
-  await registered(workspace, configRoot);
+  const { entry: registeredEntry } = await registered(workspace, configRoot);
   return engineLocked(root, async () => {
     await options.guard?.();
     const settings = await readEngineSettings(workspace, root);
@@ -400,7 +487,18 @@ export async function setWorkspaceEngine(workspace: string, request: EngineReque
       return { workspace, mode: settings.mode, revision: settings.revision, changed: false };
     }
     if (request.mode === 'workflow') {
-      await checkActivation(workspace, request, settings, root, configRoot);
+      // The approval stands for what the preview showed: the digest of the posted runs' evidence
+      // as it is now must be the one the user approved, else nothing is written.
+      const canaries = await checkActivation(workspace, request, settings, root, configRoot);
+      const jobs = new JobStore(root);
+      const e2e = registeredEntry.e2e_command !== undefined;
+      const runs = [];
+      for (const job of canaries) {
+        runs.push({ job, evidence: await readEvidence(jobs, job, e2e) });
+      }
+      if (await inspectionSha256({ workspace, mode: settings.mode, revision: settings.revision, e2e_configured: e2e }, runs) !== request.inspection_sha256) {
+        throw new FactoryError('canary_inspection_changed', 'The canaries\' runs changed since the preview you approved; preview them again and give a fresh yes.');
+      }
     }
     const revision = settings.revision + 1;
     const entry: EngineHistoryEntry = {

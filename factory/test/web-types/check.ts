@@ -27,7 +27,6 @@ import type * as WorkflowSchema from '../../src/workflow-schema.js';
 import type * as JobStream from '../../src/job-stream.js';
 import type * as Prototypes from '../../src/prototypes.js';
 import type * as ReadyToTest from '../../src/ready-to-test.js';
-import type * as ReviewJob from '../../src/review-job.js';
 import type * as SkillRoles from '../../src/skill-roles.js';
 import type * as Skills from '../../src/skills.js';
 import type * as Stats from '../../src/stats.js';
@@ -343,10 +342,6 @@ export interface Checks {
   WorkflowOverlaySaved: Copy<WorkflowOverlaySaved, Awaited<ReturnType<typeof WorkflowOverlay.saveWorkflowOverlay>>>;
   HealthStatus: Same<HealthStatus, ReturnType<Dashboard.DashboardHealth['list']>[number]['status']>;
   HealthCheck: Copy<HealthCheck, ReturnType<Dashboard.DashboardHealth['list']>[number]>;
-  OpenMergeRequest: Copy<OpenMergeRequest, Awaited<ReturnType<ServerActions['openMergeRequests']>>[number]>;
-  ReviewThread: Copy<ReviewThread, Awaited<ReturnType<ServerActions['mergeRequestThreads']>>[number]>;
-  MergeRequestOverview: Copy<MergeRequestOverview, Awaited<ReturnType<ServerActions['mergeRequestOverview']>>>;
-  ReviewJobResult: Copy<ReviewJobResult, Awaited<ReturnType<typeof ReviewJob.createReviewJob>>>;
   SkillRole: Same<SkillRole, SkillRoles.Role>;
   SkillRow: Copy<SkillRow, Skills.InstalledSkill>;
   SkillsPayload: Copy<SkillsPayload, ReturnType<typeof Skills.skillsForClients>>;

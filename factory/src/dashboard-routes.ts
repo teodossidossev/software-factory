@@ -6,15 +6,13 @@
 // command it mirrors (src/commands.ts), whose openWhileUpdating is its update gate. The
 // dashboard (src/dashboard.ts) looks a POST up here; the job's detail sends the confirm routes to
 // the page (confirm_actions). The setup, Task check, task and attachment posts have their own
-// handlers there. Last, the two reads of a workspace's merge requests on its Git host (GET).
+// handlers there.
 import * as z from 'zod/v4';
 import { socketCommand } from './commands.js';
 import type { DashboardActions, DashboardQueue } from './dashboard.js';
 import { MAX_COMMENTS } from './last-review.js';
 import { DECISIONS } from './ledger.js';
 import { MAX_MR_TEXT_BYTES } from './mr.js';
-import { WORKSPACE_NAME_PATTERN } from './registry.js';
-import { MR_NUMBER } from './review-job.js';
 
 // mr-save: an MR text of MAX_MR_TEXT_BYTES, every character JSON-escaped at worst.
 export const MAX_MR_BODY_BYTES = 6 * MAX_MR_TEXT_BYTES + 1024;
@@ -244,22 +242,3 @@ export const CONFIRM_ACTIONS: readonly RouteName[] = (Object.keys(POST_ROUTES) a
 // suggestion-dismiss: the planner proposes no change to a job any more):
 // api/jobs/<ws>/<ticket>/<name> is no route, an empty 404 whatever the method, not a 405 of a read path.
 export const RETIRED_JOB_ACTIONS: readonly string[] = ['simplify', 'suggestion-send', 'suggestion-dismiss'];
-
-// GET api/workspaces/<ws>/merge-requests, api/workspaces/<ws>/merge-requests/<number>/threads and
-// .../<number>/overview: the open merge requests of the workspace's origin, the review threads of
-// one (sf mr list and sf mr comments) and its overview (src/mr-overview.ts), read on the host when
-// the page asks. undefined (an empty 404) for a name or a number that is not one; the host's
-// refusals are the Execution's FactoryErrors.
-export type MergeRequestReads = Pick<DashboardActions, 'openMergeRequests' | 'mergeRequestThreads' | 'mergeRequestOverview'>;
-
-export async function openMergeRequestsRead(actions: MergeRequestReads, [workspace = '']: readonly string[]): Promise<unknown> {
-  return WORKSPACE_NAME_PATTERN.test(workspace) ? actions.openMergeRequests(workspace) : undefined;
-}
-
-export async function mergeRequestThreadsRead(actions: MergeRequestReads, [workspace = '', number = '']: readonly string[]): Promise<unknown> {
-  return WORKSPACE_NAME_PATTERN.test(workspace) && MR_NUMBER.test(number) ? actions.mergeRequestThreads(workspace, Number(number)) : undefined;
-}
-
-export async function mergeRequestOverviewRead(actions: MergeRequestReads, [workspace = '', number = '']: readonly string[]): Promise<unknown> {
-  return WORKSPACE_NAME_PATTERN.test(workspace) && MR_NUMBER.test(number) ? actions.mergeRequestOverview(workspace, Number(number)) : undefined;
-}

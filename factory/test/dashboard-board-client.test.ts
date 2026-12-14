@@ -1331,6 +1331,30 @@ test('board client: the hashes: #ws/T the job, /changes and /mr its tab, /ticket
   assert.equal(page.pushed.at(-1), '#app/T-1');
 });
 
+test('board client: the retired #merge-requests shows the Board, #board in its place (no new history entry), on load and on a hashchange; nothing is read for it', async () => {
+  const loaded = await openBoard([job('T-1', 'working')], [], { hash: '#merge-requests' });
+  assert.deepEqual([views(loaded), loaded.location.hash, currentTabs(loaded)], [BOARD_SHOWN, '#board', ['open-board']]);
+  assert.equal(loaded.document.getElementById('merge-requests'), null);
+  const page = await openBoard([job('T-1', 'working')], [], { hash: '#home' });
+  const pushed = page.pushed.length;
+  page.location.hash = '#merge-requests';
+  page.window.dispatch('hashchange');
+  await page.flush();
+  assert.deepEqual([views(page), page.location.hash, page.pushed.length], [BOARD_SHOWN, '#board', pushed]);
+  // The job page too goes to the Board.
+  page.location.hash = '#app/T-1';
+  page.window.dispatch('hashchange');
+  await page.flush();
+  assert.equal(onJobPage(page), true);
+  page.location.hash = '#merge-requests';
+  page.window.dispatch('hashchange');
+  await page.flush();
+  assert.deepEqual([onJobPage(page), views(page), page.location.hash], [false, BOARD_SHOWN, '#board']);
+  for (const opened of [loaded, page]) {
+    assert.deepEqual(opened.requests.filter((request) => request.path.includes('merge-requests')), []);
+  }
+});
+
 test('board client: Escape on a job screen goes to its Stream, from the Stream to the view that opened it (the Home for a direct link); j and k move between the cards across the columns, Enter expands a queued row', async () => {
   const page = await openBoard([job('T-1', 'working'), job('T-3', 'ready_for_human_review')], [ticket('app/T-2', { queue_position: 1 })], { hash: '#app/T-1/changes', queue: QUEUE });
   assert.equal(onJobPage(page), true);
@@ -1583,19 +1607,16 @@ test('board client: the job page header shows the workspace chip in its colour, 
   assert.deepEqual([onJobPage(page), page.document.activeElement!.dataset.key], [false, 'app/Q-1']);
 });
 
-test('board client: on a phone or without hover a dependency chip\'s tap shows its state in the toast and still focuses its card; with a mouse no toast', async () => {
+test('board client: a dependency chip\'s click focuses its card and keeps its state as its title, in a narrow window, without hover and with a mouse alike; no toast', async () => {
   const mediaOf = (narrow: boolean) => (query: string) => ({ matches: narrow, media: query, addEventListener: () => undefined });
-  const setup = async (narrow: boolean) => openBoard([{ ...job('W-1', 'working'), workspace: 'web' }], [ticket('app/Q-1', { queue_position: 1, lands_after: [dep('web/W-1', 'running')] })],
-    { workspaces: [workspace('app'), workspace('web')], queue: QUEUE, globals: { matchMedia: mediaOf(narrow) } });
-  const chipOf = (page: Page) => lineOf(card(page, 'app/Q-1'), 'waits')!.all().find((element) => element.classList.contains('dchip'))!;
-  const phone = await setup(true);
-  chipOf(phone).click();
-  await phone.flush();
-  assert.deepEqual([phone.$('toast').hidden, phone.$('toast-text').textContent, phone.document.activeElement], [false, 'web/W-1: running', card(phone, 'web/W-1')]);
-  const mouse = await setup(false);
-  chipOf(mouse).click();
-  await mouse.flush();
-  assert.deepEqual([mouse.$('toast').hidden, mouse.document.activeElement], [true, card(mouse, 'web/W-1')]);
+  for (const narrow of [true, false]) {
+    const page = await openBoard([{ ...job('W-1', 'working'), workspace: 'web' }], [ticket('app/Q-1', { queue_position: 1, lands_after: [dep('web/W-1', 'running')] })],
+      { workspaces: [workspace('app'), workspace('web')], queue: QUEUE, globals: { matchMedia: mediaOf(narrow) } });
+    const chip = lineOf(card(page, 'app/Q-1'), 'waits')!.all().find((element) => element.classList.contains('dchip'))!;
+    chip.click();
+    await page.flush();
+    assert.deepEqual([page.$('toast').hidden, page.document.activeElement, chip.getAttribute('title')], [true, card(page, 'web/W-1'), 'web/W-1: running'], String(narrow));
+  }
 });
 
 // A running job's header: Ready around, the progress strip; the stop's sentence; the round.

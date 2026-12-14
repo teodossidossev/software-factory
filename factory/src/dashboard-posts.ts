@@ -23,7 +23,6 @@ import type { ResultStart } from './planner-session.js';
 import { WAITING_STATES } from './planner.js';
 import { HANDOFF_MODES, WORKSPACE_COLORS, WORKSPACE_NAME_PATTERN } from './registry.js';
 import { SHA256 } from './plan-approval.js';
-import { REVIEW_JOB_SHAPE, reviewJobCall } from './review-job.js';
 import { setRoleSkills, skillsForClients } from './skills.js';
 import { MAX_TASK_BYTES } from './task-file.js';
 import { refuseWhileUpdating } from './update.js';
@@ -409,11 +408,6 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
         },
         refreshSetup: true,
       };
-    }
-    if (target.kind === 'mr-job') {
-      // src/review-job.ts: the new ticket, queued, reaches every page; nothing without the run queue.
-      const call = queue === undefined ? undefined : reviewJobCall({ reads: actions, jobs, queue }, target.workspace, target.number);
-      return call === undefined ? undefined : { route: 'mr-job', shape: REVIEW_JOB_SHAPE, call, refreshSetup: true };
     }
     if (target.kind === 'digest-run') {
       const run = digests;

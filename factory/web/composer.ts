@@ -51,7 +51,6 @@ function renderComposer(): void {
     renderPlanner(null);
     byId('composer-sentence').replaceChildren(el('span', 'muted', 'Loading the job…'));
     byId('acts').replaceChildren();
-    byId('acts-why').replaceChildren();
     msg.disabled = true;
     return;
   }
@@ -114,8 +113,6 @@ function renderComposer(): void {
     placeHandoverPanel(null);
   }
   composerRow().hidden = job.state === 'handed_over' || (ready && !readyAsk.has(keyOf(job))) || (card && buttons.length === 0);
-  const confirm = byId('confirm');
-  byId('acts-why').replaceChildren(...whyLines([...byId('composer').querySelectorAll('button')].filter((node) => !confirm.contains(node))));
   renderJobTools();
   // The Merge request screen's actions follow the same availability (a request out, an unknown outcome).
   renderMrChecks();
@@ -182,21 +179,6 @@ function renderPlanner(job: JobRow | null): void {
   block.hidden = content.length === 0;
 }
 
-// The reasons of the disabled buttons (their titles), as text for a phone or a device
-// without hover (app.css shows .why only there): one line per reason, in the buttons' order,
-// "Off: <labels> (<reason>)". Only .btn buttons with a title; Send and Quick fix (data-act "say"
-// and "quickfix", the message box's actions) are left out, whatever the reason.
-function whyLines(buttons: readonly HTMLElement[]): HTMLElement[] {
-  const byReason = new Map<string, string[]>();
-  for (const node of buttons) {
-    const reason = node.getAttribute('title') ?? '';
-    if ('disabled' in node && node.disabled === true && reason !== '' && node.classList.contains('btn') && !MESSAGE_ACTIONS.includes(node.dataset.act ?? '')) {
-      byReason.set(reason, [...(byReason.get(reason) ?? []), node.textContent.trim()]);
-    }
-  }
-  return [...byReason].map(([reason, labels]) => el('div', '', `Off: ${labels.join(', ')} (${reason})`));
-}
-
 // The composer's row of the message box and the actions (#msg, #acts).
 function composerRow(): HTMLElement {
   // dashboard.html's composer has its .crow row.
@@ -207,8 +189,8 @@ function composerRow(): HTMLElement {
   return crow;
 }
 
-// The actions that send the message box's text: Send and Quick fix. An empty box disables them, the
-// reasons line leaves them out, and a ready job shows them beside the box, not in More ▾.
+// The actions that send the message box's text: Send and Quick fix. An empty box disables them, and
+// a ready job shows them beside the box, not in More ▾.
 const MESSAGE_ACTIONS: readonly string[] = ['say', 'quickfix'];
 
 // The actions the server lists for the job, in its order.

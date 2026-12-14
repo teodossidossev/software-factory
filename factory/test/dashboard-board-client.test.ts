@@ -329,9 +329,12 @@ test('board client: a Working card says the step, the thin progress, the ready e
 });
 
 test('board client: the job page\'s sentence of a job parked on a usage limit or on the Claude login', async () => {
+  // The header says the state in a word beside its dot; the whole sentence is its title.
   const sentenceOf = async (row: Job): Promise<string> => {
     const jobPage = await openBoard([row], [], { hash: `#app/${row.ticket}` });
-    return jobPage.$('jhead').all().find((element) => element.className === 'sentence')!.textContent;
+    const sentence = jobPage.$('jhead').all().find((element) => element.className === 'sentence')!;
+    assert.equal(sentence.textContent, 'Waiting for limits');
+    return sentence.getAttribute('title')!;
   };
   assert.equal(await sentenceOf(parkedJob('T-1')),
     'Waiting for limits: the Claude usage limit resets at 03:00 (iteration 1). The factory resumes it then; Resume now goes on before the reset (with your message, if you write one below)');
@@ -426,7 +429,7 @@ test('board client: Open the decision opens the job page at the message box, or 
   assert.equal(page.document.activeElement === page.$('msg'), false);
   page.streams.at(-1)!.emit('job', detail(turns));
   assert.equal(page.document.activeElement, page.$('msg'));
-  (page.$('jhead').children[0] as FakeElement).click();
+  page.$('jhead').querySelector('[data-back]')!.click();
   // The stop block comes with the Stream: its needs_human state entry.
   const stop = { k: '0', ts: minutesAgo(1), it: 1, who: 'factory', t: 'state', from: 'awaiting_review', to: 'needs_human', code: 'review_churn', msg: 'x' };
   button(card(page, 'app/C'), 'Open the decision')!.click();
@@ -440,7 +443,7 @@ test('board client: Open the decision opens the job page at the message box, or 
 // The stop codes of factory/src and their cards: kind, reason, the Home card's one primary button;
 // the counts from stop.
 const STOP_CARDS: Array<[string, 'decision' | 'error', string, string, Record<string, unknown>?]> = [
-  ['simplify_offered', 'decision', 'Simplification offered', 'Simplify or skip', { stop: { items: [{}, {}], saves_lines: 15 } }],
+  ['simplify_offered', 'decision', 'Simplification offered', 'Skip', { stop: { items: [{}, {}], saves_lines: 15 } }],
   ['escalated', 'decision', 'Question for you', 'Answer 2 questions', { stop: { items: [{}, {}], saves_lines: null } }],
   ['review_disputed', 'decision', 'A reviewer disputes a contest', 'Settle 1 finding', { stop: { items: [{}], saves_lines: null } }],
   ['review_churn', 'decision', 'Fixes keep making findings', 'Decide 3 findings', { stop: { items: [{}, {}, {}], saves_lines: null } }],
@@ -1230,12 +1233,15 @@ test('board client: a job card opens the job as a full page, following it on the
   assert.equal(page.streams.at(-1)!.url, 'api/stream?job=app%2FT-1&from=0');
   assert.equal(page.location.hash, '#app/T-1');
   const head = page.$('jhead');
-  assert.deepEqual([head.children[0]!.textContent, (head.children[0] as FakeElement).className], ['← Board', 'btn back']);
-  assert.equal(head.children[1]!.textContent, 'T-1appTitle of T-1');
+  // Board › T-1, Board going back; the key and the title.
+  const back = (head.children[0] as FakeElement).querySelector('[data-back]')!;
+  assert.deepEqual([head.children[0]!.textContent, (head.children[0] as FakeElement).className, back.textContent, back.getAttribute('title')], ['Board›T-1', 'crumbs', 'Board', 'Back to the board (Esc)']);
+  assert.equal(head.children[1]!.textContent, 'T-1Title of T-1');
   page.streams.at(-1)!.emit('job', detail(job('T-1', 'working')));
   assert.match(page.$('composer-sentence').textContent, /^The Implementer is working on iteration 2\./);
   assert.equal(page.$('job').className, 'st-working');
-  (head.children[0] as FakeElement).click();
+  // The header was drawn again by the detail: its Board now.
+  page.$('jhead').querySelector('[data-back]')!.click();
   assert.deepEqual([onJobPage(page), page.location.hash, page.streams.at(-1)!.url], [false, '#board', 'api/stream?']);
   assert.equal(page.document.activeElement, card(page, 'app/T-1'));
   page.key('Enter');
@@ -1560,23 +1566,24 @@ test('board client: on a phone or without hover a dependency chip\'s tap shows i
   assert.deepEqual([mouse.$('toast').hidden, mouse.document.activeElement], [true, card(mouse, 'web/W-1')]);
 });
 
-// A running job's progress block on the job page; the stop's sentence; the iteration.
-test('board client: the job page shows the progress block in its head with the steps always open', async () => {
+// A running job's header: Ready around, the progress strip; the stop's sentence; the round.
+test('board client: the job page\'s header says when a running job is ready around and shows the progress strip, the Implement step current', async () => {
   const running = job('W', 'working', { tool_calls: 14, progress: progress() });
   const page = await openBoard([running], [], { hash: '#app/W' });
   page.streams.at(-1)!.emit('job', detail(running));
   await page.flush();
-  const block = part(page.$('jhead'), 'prog')!;
-  assert.equal(part(block, 'cnow')!.textContent, 'NowBoard card');
-  assert.equal(part(block, 'todo')!.hidden, false);
-  assert.equal(part(block, 'more') === undefined, true);
-  assert.equal(part(block, 'eta')!.textContent, 'Ready around 15:04–15:28');
+  const head = page.$('jhead');
+  assert.ok(head.all().some((element) => element.textContent === 'Ready around 15:04–15:28'));
+  assert.equal(part(head, 'prog') === undefined, true);
+  const steps = part(head, 'strip')!.children as FakeElement[];
+  assert.deepEqual(steps.map((step) => (step.children as FakeElement[])[0]!.textContent), ['Plan', 'Implement', "Claude's review", 'Codex check', 'Tests', 'MR text', 'Merge request']);
+  assert.deepEqual([steps[1]!.className, steps[1]!.getAttribute('aria-current')], ['step current', 'step']);
 });
 
 test('board client: the job page says the sentence of the stop with the numbers of the job', async () => {
   const sentences: Array<[Record<string, unknown>, string]> = [
-    [{ error: { code: 'simplify_offered', message: 'x' }, stop: { items: [{}, {}], saves_lines: 15 } }, 'The simplification pass suggests 2 changes (saves about 15 lines). Simplify or skip'],
-    [{ error: { code: 'simplify_offered', message: 'x' } }, 'The simplification pass suggests changes. Simplify or skip'],
+    [{ error: { code: 'simplify_offered', message: 'x' }, stop: { items: [{}, {}], saves_lines: 15 } }, 'The simplification pass suggests 2 changes (saves about 15 lines). Skip here, or run sf simplify'],
+    [{ error: { code: 'simplify_offered', message: 'x' } }, 'The simplification pass suggests changes. Skip here, or run sf simplify'],
     [{ error: { code: 'escalated', message: 'x' }, stop: { items: [{}, {}], saves_lines: null } }, 'The Implementer asks you about 2 findings. Answer each: Accept risk or Must fix'],
     [{ error: { code: 'gate_rounds', message: 'x' }, gate_fixes: 3, stop: { items: [{}, {}], saves_lines: null } }, 'Codex kept asking for fixes that did not bring the open findings down. Tell it to go on (a new count), accept the change without its 2 open findings, or tell the Implementer what to fix'],
     [{ error: { code: 'gate_budget', message: 'x' } }, "The Codex gate used the token budget of this change. Tell it to go on (a new budget), accept the change with Claude's clean review, or tell the Implementer what to do"],
@@ -1592,30 +1599,31 @@ test('board client: the job page says the sentence of the stop with the numbers 
   ];
   for (const [extra, text] of sentences) {
     const page = await openBoard([job('S', 'needs_human', extra)], [], { hash: '#app/S' });
-    assert.equal(page.$('jhead').all().find((element) => element.className === 'sentence')!.textContent, text);
+    const sentence = page.$('jhead').all().find((element) => element.className === 'sentence')!;
+    assert.deepEqual([sentence.textContent, sentence.getAttribute('title')], ['Waiting for you', text]);
   }
 });
 
-test('board client: the job page numbers the iteration from 1', async () => {
+test('board client: the job page numbers the round from 1', async () => {
   const rows: Array<[Job, string]> = [
-    [job('S', 'starting', { iteration: 0 }), 'Iteration 1'],
-    [job('W', 'working', { iteration: 1 }), 'Iteration 2'],
-    [job('A', 'awaiting_review', { iteration: 1 }), 'Iteration 1'],
-    [job('M', 'preparing_mr', { iteration: 2 }), 'Iteration 2'],
-    [job('PT', 'paused', { iteration: 1, paused: { from: 'working', step: 'turn', at: minutesAgo(1) } }), 'Iteration 2'],
-    [job('PR', 'paused', { iteration: 1, paused: { from: 'awaiting_review', step: 'review', at: minutesAgo(1) } }), 'Iteration 1'],
-    [job('R', 'ready_for_human_review', { iteration: 3 }), 'Iteration 3'],
+    [job('S', 'starting', { iteration: 0 }), 'Round 1'],
+    [job('W', 'working', { iteration: 1 }), 'Round 2'],
+    [job('A', 'awaiting_review', { iteration: 1 }), 'Round 1'],
+    [job('M', 'preparing_mr', { iteration: 2 }), 'Round 2'],
+    [job('PT', 'paused', { iteration: 1, paused: { from: 'working', step: 'turn', at: minutesAgo(1) } }), 'Round 2'],
+    [job('PR', 'paused', { iteration: 1, paused: { from: 'awaiting_review', step: 'review', at: minutesAgo(1) } }), 'Round 1'],
+    [job('R', 'ready_for_human_review', { iteration: 3 }), 'Round 3'],
     ...['serve_restarted', 'session_failed', 'turn_failed', 'max_turns', 'sandbox_unavailable', 'permission_mode_mismatch', 'publish_failed'].map((code): [Job, string] =>
-      [job(`H-${code}`, 'needs_human', { iteration: 1, error: { code, message: 'x' } }), 'Iteration 2']),
-    [job('G', 'needs_human', { iteration: 2, error: { code: 'gate_rounds', message: 'x' } }), 'Iteration 2'],
-    [job('Z', 'needs_human', { iteration: 0, error: { code: 'iteration_limit', message: 'x' } }), 'Iteration 1'],
+      [job(`H-${code}`, 'needs_human', { iteration: 1, error: { code, message: 'x' } }), 'Round 2']),
+    [job('G', 'needs_human', { iteration: 2, error: { code: 'gate_rounds', message: 'x' } }), 'Round 2'],
+    [job('Z', 'needs_human', { iteration: 0, error: { code: 'iteration_limit', message: 'x' } }), 'Round 1'],
   ];
   const page = await openBoard(rows.map(([row]) => row), []);
   for (const [row, text] of rows) {
     page.location.hash = `#app/${row.ticket}`;
     page.window.dispatch('hashchange');
     await page.flush();
-    assert.ok(page.$('jhead').all().some((element) => new RegExp(`^${text}(?: \\(running\\))?$`).test(element.textContent)), row.ticket);
+    assert.ok(page.$('jhead').all().some((element) => new RegExp(`^${text}, since \\d\\d:\\d\\d$`).test(element.textContent)), row.ticket);
   }
 });
 
@@ -1797,11 +1805,11 @@ test('board client: the Home groups what waits by the action it needs, oldest fi
   assert.deepEqual(metas('app/R'), ['2 rounds · $1.50', 'Not handed over to your checkout: The checkout has changes.', '2 review comments not sent']);
   // Zero rounds and a zero cost are shown; a cost not known is left out.
   assert.deepEqual([metas('app/P'), metas('app/X')], [['0 rounds · $0.00'], ['1 round']]);
-  // Review opens the Merge request screen; ← Home goes back, the focus on the card.
+  // Review opens the Merge request screen; Home › R, Home goes back, the focus on the card.
   button(r, 'Review')!.click();
   await page.flush();
-  assert.deepEqual([onJobPage(page), page.location.hash, page.$('jhead').children[0]!.textContent], [true, '#app/R/mr', '← Home']);
-  (page.$('jhead').children[0] as FakeElement).click();
+  assert.deepEqual([onJobPage(page), page.location.hash, page.$('jhead').children[0]!.textContent], [true, '#app/R/mr', 'Home›R']);
+  page.$('jhead').querySelector('[data-back]')!.click();
   assert.deepEqual([views(page), page.location.hash, page.document.activeElement], [HOME_SHOWN, '#home', homeCard(page, 'app/R')]);
   // A filter shows its workspace's groups; Home's count stays every workspace's.
   choose(page, 'web');

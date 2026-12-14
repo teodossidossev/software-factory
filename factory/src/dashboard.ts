@@ -33,6 +33,7 @@ import { changeFeed } from './dashboard-changes.js';
 import { type DashboardContext, hasCookie, jobKey, matchPath, type Post, type Stream, type TicketKey, targetOf } from './dashboard-context.js';
 import { jobsPayload, ToolCallCounter } from './dashboard-payloads.js';
 import { postHandlers } from './dashboard-posts.js';
+import { RETIRED_JOB_ACTIONS } from './dashboard-routes.js';
 import { readHandlers } from './dashboard-reads.js';
 import { type WorkflowEditor, workflowOverlayPost } from './dashboard-workflow-editor.js';
 import { FactoryError } from './errors.js';
@@ -87,7 +88,7 @@ const SECURITY_HEADERS = {
 // The dashboard's script: classic scripts that share the page's globals, in load order.
 // dashboard.html has one deferred <script> per entry, in this order; nothing at the top level of a
 // file uses a name defined in a later one.
-export const DASHBOARD_SCRIPTS = ['core.js', 'job-screens.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'goals.js', 'workflow-planning.js', 'workflow-view.js', 'workflow-editor.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'engine.js', 'skills.js', 'health.js', 'main.js'] as const;
+export const DASHBOARD_SCRIPTS = ['core.js', 'job-screens.js', 'job-rounds.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'goals.js', 'workflow-planning.js', 'workflow-view.js', 'workflow-editor.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'engine.js', 'skills.js', 'health.js', 'main.js'] as const;
 export type DashboardScript = (typeof DASHBOARD_SCRIPTS)[number];
 // The files of each entry of DASHBOARD_SCRIPTS, in load order: url, the file
 // served, is the build output dist/web/<name>.js; source, the file written by hand, is
@@ -110,7 +111,7 @@ const WORKLOG_GUIDE = 'docs/guide/worklog.md';
 // results as the socket commands of sf start, sf approve, sf abort, sf say, sf quickfix, sf review and
 // sf retry (retryMr: the Retry of a transient MR preparation failure). A job is started from its ticket on
 // the start screen once the Task file is written, or with sf start. Archive of a job card is
-// archiveFinished (terminal only), never the any-state reset.
+// archiveFinished (terminal only), never the any-state reset. Simplify is sf simplify only.
 // The merge request on the Git host: mr-create, mr-merge and mr-status as sf mr create,
 // merge and status, and mergeRequestHost for whether they are on for a job's workspace; the reads
 // openMergeRequests, mergeRequestThreads and mergeRequestOverview (GET, src/dashboard-routes.ts).
@@ -122,7 +123,7 @@ const WORKLOG_GUIDE = 'docs/guide/worklog.md';
 // and dismissSuggestion, the planner's suggestion (src/planner.ts), and sendLastReview and
 // dismissLastReview, the last review's comments (src/last-review-choices.ts); exclusive, the engine
 // switch's operation lock (src/workspace-engine.ts: without it the switch's POST answers 404).
-export type DashboardActions = Pick<Execution, 'start' | 'approve' | 'abort' | 'say' | 'quickFix' | 'retryReview' | 'retryMr' | 'acceptGate' | 'settle' | 'simplify' | 'archiveFinished'
+export type DashboardActions = Pick<Execution, 'start' | 'approve' | 'abort' | 'say' | 'quickFix' | 'retryReview' | 'retryMr' | 'acceptGate' | 'settle' | 'archiveFinished'
   | 'createMergeRequest' | 'mergeMergeRequest' | 'mergeRequestStatus' | 'mergeRequestHost' | 'pause' | 'resumePaused' | 'restart'
   | 'handover' | 'takeback' | 'handedDone' | 'markMerged' | 'checkHandedOver' | 'mergeRequestView' | 'saveMr' | 'resetMr' | 'openMergeRequests' | 'mergeRequestThreads' | 'mergeRequestOverview'
   | 'sendSuggestion' | 'dismissSuggestion' | 'sendLastReview' | 'dismissLastReview'> & Partial<Pick<Execution, 'exclusive'>>;
@@ -633,6 +634,11 @@ export async function startDashboard(
     }
     if (what.kind === 'both' && req.method === 'POST') {
       posts.handlePost(req, res, posts.setupPost(what)!, remote).catch(failed);
+      return;
+    }
+    // A job action the dashboard no longer has is no route at all.
+    if (path[0] === 'api' && path[1] === 'jobs' && path.length === 5 && RETIRED_JOB_ACTIONS.includes(path[4] ?? '')) {
+      empty(res, 404);
       return;
     }
     if (req.method !== 'GET') {

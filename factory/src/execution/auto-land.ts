@@ -159,8 +159,12 @@ export async function claimLanding(stateDir: string, id: string, record: Landing
 
 // The record that owns the ticket (a status of OWNING_STATUSES), if any; 'unresolved' while a record or the folder cannot be read (it might).
 export async function landingOwner(stateDir: string, workspace: string, ticket: string): Promise<{ id: string; record: LandingRecord } | 'unresolved' | undefined> {
-  const { records, unreadable } = await listLandings(stateDir);
-  return unreadable.length > 0 ? 'unresolved' : records.find(({ record }) => OWNING_STATUSES.includes(record.status) && record.key.workspace === workspace && record.key.ticket === ticket);
+  return ticketLandingOwner(await listLandings(stateDir), workspace, ticket);
+}
+
+// landingOwner's rule over one listLandings result (the dashboard reads it once per payload): an unreadable record or folder first.
+export function ticketLandingOwner(listed: Awaited<ReturnType<typeof listLandings>>, workspace: string, ticket: string): { id: string; record: LandingRecord } | 'unresolved' | undefined {
+  return listed.unreadable.length > 0 ? 'unresolved' : listed.records.find(({ record }) => OWNING_STATUSES.includes(record.status) && record.key.workspace === workspace && record.key.ticket === ticket);
 }
 
 // The fence of an action on the ticket while the automatic landing owns it, failing closed: refused with code (landing_in_progress

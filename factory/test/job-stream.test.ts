@@ -9,7 +9,7 @@ import { findingsBlock, fixSectionBlock, freshFixPrompt, implementCommand, resum
 import { DETAIL_CHARS, jobUserMessages, lineEntries, type StreamContext, streamContext, type StreamEntry } from '../src/job-stream.js';
 import { type GateRecord, type IterationMeta, JobStore, type ReviewRecord, type SimplifyRecord } from '../src/jobs.js';
 import type { LedgerEntry } from '../src/ledger.js';
-import { FACTORY_PROMPT_RULES, factoryPrompt } from '../src/prompts.js';
+import { conflictPrompt, FACTORY_PROMPT_RULES, factoryPrompt, mergeConflictPrompt } from '../src/prompts.js';
 import type { ReviewItem } from '../src/review.js';
 import { STALL_LEAD } from '../src/tool-stall.js';
 import { CONTINUE_PROMPT } from '../src/turn-limit.js';
@@ -87,6 +87,18 @@ test('lineEntries: prompt kinds by the first line; the rules block never in text
   assert.deepEqual([mr.t, mr.who, mr.kind, mr.first], ['prompt', 'mr', 'mr', 'MR preparation for T-1 on branch T-1-x. The user approved the reviewed change.']);
   const conflict = await one({ prompt: "The factory's rebase of T-1 onto main (abc) stopped with conflicts in these files:\n- a.ts" });
   assert.deepEqual([conflict.t, conflict.who, conflict.kind], ['prompt', 'factory', 'conflict']);
+  // Both conflict turns as the factory sends them, with or without its recorded sender: the rebase at
+  // Clean's and the merge of the base into a pushed branch's (the automatic landing's recovery).
+  const input = { ticket: 'T-1', targetRef: 'origin/main', targetCommit: 'abc', files: ['a.ts', 'dir/b c.ts'] };
+  for (const prompt of [conflictPrompt(input), mergeConflictPrompt(input)]) {
+    for (const by of [{}, { by: 'factory' }]) {
+      const entry = await one({ prompt, ...by });
+      assert.deepEqual([entry.t, entry.who, entry.kind, entry.first], ['prompt', 'factory', 'conflict', prompt.split('\n')[0]], `${prompt.slice(0, 30)} ${JSON.stringify(by)}`);
+    }
+  }
+  // A user's message that only quotes the merge turn's words stays the user's.
+  assert.equal((await one({ prompt: mergeConflictPrompt(input), by: 'user' })).t, 'user');
+  assert.equal((await one({ prompt: "Look at the factory's merge of main into the pushed branch of T-1" })).t, 'user');
   const resumed = await one({ prompt: factoryPrompt('Continue where you stopped.', 'T-1', 2) });
   assert.deepEqual([resumed.t, resumed.who, resumed.kind, resumed.text], ['prompt', 'factory', 'continue', 'Continue where you stopped.']);
 

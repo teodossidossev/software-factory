@@ -234,7 +234,8 @@ browserTest('top bar (SF-160): one 48 px row with the tabs from 1100 px; below, 
 
 browserTest('phone (SF-119): at 390 px the composer\'s box is full width with the buttons under it, primary first, each at least 44 x 44; an open confirmation\'s buttons too; the reasons line shows what is off', async (fx) => {
   await fx.page.setViewportSize({ width: 390, height: 844 });
-  await fx.open(`${WS}/${JOBS.working}`);
+  // The gate's stop: Accept and prepare MR, Tell it to go on and Send in the composer (Abort… is Job ▾'s).
+  await fx.open(`${WS}/${JOBS.gate}`);
   await eventually(() => fx.page.locator('#msg').isEnabled(), true);
   const [msg, crow] = await Promise.all([box(fx, '#msg'), box(fx, '#composer .crow')]);
   assert.ok(Math.abs(msg.width - crow.width) <= 1, `${msg.width} and ${crow.width}`);
@@ -244,16 +245,16 @@ browserTest('phone (SF-119): at 390 px the composer\'s box is full width with th
   }));
   assert.ok(acts.length >= 2, JSON.stringify(acts));
   assert.deepEqual(acts.filter((act) => act.height < 44 || act.width < 44 || act.top < msg.y + msg.height), []);
-  assert.deepEqual([acts[0]!.primary, acts[0]!.text], [true, 'Send']);
+  assert.deepEqual([acts[0]!.primary, acts[0]!.text], [true, 'Accept and prepare MR']);
 
-  await fx.page.getByRole('button', { name: 'Abort…' }).click();
+  await fx.page.locator('#acts').getByRole('button', { name: 'Accept and prepare MR' }).click();
   await fx.page.locator('#confirm').waitFor();
   for (const id of ['#confirm-ok', '#confirm-cancel']) {
     const button = await box(fx, id);
     assert.ok(button.height >= 44, `${id}: ${JSON.stringify(button)}`);
   }
   assert.equal(await fx.page.locator('#acts-why').isVisible(), true);
-  assert.equal(await fx.page.locator('#acts-why').innerText(), 'Off: Pause, Abort… (a confirmation is open: confirm or cancel it first.)');
+  assert.equal(await fx.page.locator('#acts-why').innerText(), 'Off: Accept and prepare MR, Tell it to go on (a confirmation is open: confirm or cancel it first.)');
 
   // A wide window: the reasons line only on a device without hover.
   await fx.page.setViewportSize({ width: 1200, height: 900 });
@@ -266,6 +267,8 @@ browserTest('phone (SF-119): at 390 px a Stream row\'s time and actor are above 
   await fx.open(`${WS}/${JOBS.working}`);
   // The Bash row continues the Implementer's turn (its actor is .who.cont, hidden on a phone, rule
   // 14); the turn's first row, the text, shows the actor beside the time.
+  // The tool calls are Show everything's.
+  await fx.page.locator('#rounds-bar [data-everything]').click();
   const tool = fx.page.locator('#stream li.e-tool').filter({ hasText: 'npm test' }).first();
   const text = fx.page.locator('#stream li.e-text').filter({ hasText: 'Reading the Task file first.' }).first();
   await tool.waitFor();
@@ -319,7 +322,7 @@ browserTest('phone (SF-119): Changes is unified below 768 px with no layout swit
 browserTest('phone (SF-119): at 390 px a tap on the job header\'s workspace chip shows "Workspace app" in the toast; Escape closes it and the page stays', async (fx) => {
   await fx.page.setViewportSize({ width: 390, height: 844 });
   await fx.open(`${WS}/${JOBS.working}`);
-  await fx.page.locator('#jhead .t1 .wschip').click();
+  await fx.page.locator('#jhead .t2 .wschip').click();
   await eventually(() => fx.page.locator('#toast-text').innerText(), 'Workspace app');
   await fx.page.keyboard.press('Escape');
   await eventually(() => fx.page.locator('#toast').isHidden(), true);
@@ -367,7 +370,7 @@ for (const width of [360, 390] as const) {
 // across the bottom of a phone's screen and above its toggle from 768 px; Escape closes it.
 for (const width of [360, 390, 768, 1200] as const) {
   for (const handoff of ['off', 'checkout'] as const) {
-    browserTest(`phone (SF-286): at ${width} px with the hand-over ${handoff} the ready panel's row fits the screen, Abort… at the right end of its last line, and More ▾ opens inside the screen`, async (fx) => {
+    browserTest(`phone (SF-286): at ${width} px with the hand-over ${handoff} the ready panel's row fits the screen, More ▾ at the end of its last line (Abort is Job ▾'s), and More ▾ opens inside the screen`, async (fx) => {
       if (handoff === 'checkout') {
         const listed = (await fx.setup.workspaces())[0]!;
         fx.setup.workspace = { path: listed.path, description: listed.description, app: listed.app, handoff: 'checkout', color: null, digest: listed.digest };
@@ -382,12 +385,11 @@ for (const width of [360, 390, 768, 1200] as const) {
           return { text: (node as HTMLElement).innerText.trim(), x: rect.x, y: rect.y, right: rect.right, height: rect.height };
         }));
       const first = handoff === 'checkout' ? 'Hand over to my checkout' : 'Review the MR and push';
-      assert.deepEqual(buttons.map((button) => button.text), [first, 'Ask for a change', 'More ▾', 'Abort…']);
+      assert.deepEqual(buttons.map((button) => button.text), [first, 'Ask for a change', 'More ▾']);
       assert.deepEqual(buttons.filter((button) => button.x < 0 || button.right > width || (width < 768 && button.height < 44)), [], JSON.stringify(buttons));
-      // Abort… on the last line, at its right end.
-      const row = await box(fx, '#ready-panel .rd-row');
-      const abort = buttons.at(-1)!;
-      assert.ok(buttons.every((button) => button.y <= abort.y) && Math.abs(abort.right - (row.x + row.width)) < 1, JSON.stringify({ row, buttons }));
+      // More ▾ on the last line.
+      const last = buttons.at(-1)!;
+      assert.ok(buttons.every((button) => button.y <= last.y), JSON.stringify(buttons));
       assert.deepEqual(await sideScroll(fx, ['#job', '#composer', '#ready-panel']), []);
 
       const more = fx.page.locator('#ready-panel [data-homenu]');

@@ -460,7 +460,9 @@ async function promptEntry(prompt: string, ctx: StreamContext, sent: unknown, by
   if (text.startsWith('MR preparation for ')) {
     return { ...base, who: 'mr', kind: 'mr' };
   }
-  if (text.startsWith("The factory's rebase of ")) {
+  // The conflict turns: the rebase at Clean's (conflictPrompt) and the merge of the base into a pushed
+  // branch's (mergeConflictPrompt, the automatic landing's recovery); the page groups both with MR preparation.
+  if (text.startsWith("The factory's rebase of ") || /^The factory's merge of .+ into the pushed branch of /u.test(first)) {
     return { ...base, who: 'factory', kind: 'conflict' };
   }
   if (text === CONTINUE || text === CONTINUE_PROMPT) {

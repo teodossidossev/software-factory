@@ -138,6 +138,16 @@ test('SF_QUEUE_MAX_LOAD, SF_QUEUE_MIN_MEMORY_GB, SF_QUEUE_MIN_DISK_GB: unset or 
   }
 });
 
+test('SF_SIMPLIFY: the simplification pass is opt-in; unset, empty, off and any other value leave it off; only exactly on turns it on', () => {
+  const base = { HOME: '/home/u', SF_STATE_DIR: '/tmp/sf-config-test-state' };
+  assert.equal(loadConfig(base).simplify, false);
+  assert.equal(loadConfig({ ...base, SF_SIMPLIFY: 'off' }).simplify, false);
+  assert.equal(loadConfig({ ...base, SF_SIMPLIFY: '' }).simplify, false);
+  assert.equal(loadConfig({ ...base, SF_SIMPLIFY: 'ON' }).simplify, false);
+  assert.equal(loadConfig({ ...base, SF_SIMPLIFY: ' on' }).simplify, false);
+  assert.equal(loadConfig({ ...base, SF_SIMPLIFY: 'on' }).simplify, true);
+});
+
 test('SF_TEST_LANE (SF-348): unset or empty is on; off is off; any other value is invalid_config at start', () => {
   const base = { HOME: '/home/u', SF_STATE_DIR: '/tmp/sf-config-test-state' };
   assert.equal(loadConfig(base).testLane, true);

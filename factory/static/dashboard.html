@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="app.css">
   <script src="core.js" defer></script>
   <script src="job-screens.js" defer></script>
+  <script src="job-rounds.js" defer></script>
   <script src="job-page.js" defer></script>
   <script src="composer.js" defer></script>
   <script src="last-review.js" defer></script>
@@ -155,7 +156,6 @@
 
   <section id="job" hidden aria-label="Job">
     <header class="jhead" id="jhead"></header>
-    <textarea id="checkout-text" class="copy-fallback" rows="1" readonly aria-label="The checkout command" hidden></textarea>
     <div class="scr" id="scrStream">
       <div class="lastreview" id="last-review" aria-label="Last review" hidden></div>
       <!-- The unified results of the review steps' attempts (review-results.js), folded by default. -->
@@ -163,7 +163,7 @@
         <summary class="lr-kind" id="review-results-title">Review results</summary>
         <div id="review-results-body"></div>
       </details>
-      <div class="streamwrap" id="streamwrap" tabindex="-1"><ol id="stream" aria-label="Stream"></ol></div>
+      <div class="streamwrap" id="streamwrap" tabindex="-1"><div class="rounds-bar" id="rounds-bar"></div><ol id="stream" aria-label="Stream"></ol></div>
       <div class="composer" id="composer">
         <div class="cs" id="composer-sentence"></div>
         <div class="planner" id="planner" aria-label="Planner" hidden></div>

@@ -4,6 +4,7 @@
 // pages are told after a change
 // (changed, jobChanged), merged within one tick and sent by one flush. Its queue state lives in
 // changeFeed's closure, one per dashboard; the open streams are the context's.
+import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { type Change, type ChangeFeed, type DashboardContext, jobKey, type Marked, mergeChange, type Stream, type TicketKey } from './dashboard-context.js';
 import { jobDetail, jobsPayload, ticketsPayload, workspacesPayload } from './dashboard-payloads.js';
@@ -17,8 +18,10 @@ export const MAX_STREAMS = 8;
 const KEEP_ALIVE_MS = 15_000;
 // The events of a followed job after which its page gets the job's detail again: the end of a
 // command step, whose result the detail shows (its sidecar is written before the event), the
-// dashboard's capture among them.
-const DETAIL_EVENTS: ReadonlySet<string> = new Set(['tests', 'tests_reused', 'e2e', 'merge_checked', 'dashboard_screenshots']);
+// dashboard's capture among them; and what the job page's progress strip reads of the detail's
+// steps_facts without a state change: the gate level, a test or e2e run started, a prompt (the MR
+// text's), the automatic landing's actions.
+export const DETAIL_EVENTS: ReadonlySet<string> = new Set(['tests', 'tests_reused', 'e2e', 'merge_checked', 'dashboard_screenshots', 'gate_level', 'tests_started', 'e2e_started', 'prompt', 'auto_land']);
 
 // A change with one more kind than Change's: coordinator, the coordinator's state changed (an sf
 // coordinator write, or a request for a status that POST api/coordinator/request opened;
@@ -79,6 +82,9 @@ export function changeFeed(ctx: DashboardContext): DashboardFeed {
     if (key === undefined) {
       return;
     }
+    // The complete lines of the log, counted before the detail is built: the detail shows them, so
+    // only a later line's event sends it again.
+    const known = await readFile(jobs.eventsPath(...key), 'utf8').then((text) => text.split('\n').length - 1, () => 0);
     const job = await jobs.read(...key);
     if (job !== undefined) {
       send(stream, 'job', await jobDetail(jobs, job, gateOn, actions, setup));
@@ -96,9 +102,9 @@ export function changeFeed(ctx: DashboardContext): DashboardFeed {
         if (event !== undefined && event.lines.length > 0) {
           send(stream, 'event', { line, ts: event.ts, iteration: event.iteration, type: event.type, text: event.lines.join('\n') });
         }
-        // A command step's end (its result is written before its event): the job's detail again,
-        // once for the lines read together.
-        if (event !== undefined && DETAIL_EVENTS.has(event.type) && !detailQueued) {
+        // A line of DETAIL_EVENTS written after the connect (a command step's end: its result is written
+        // before its event): the job's detail again, once for the lines read together.
+        if (event !== undefined && line >= known && DETAIL_EVENTS.has(event.type) && !detailQueued) {
           detailQueued = true;
           entries = entries.then(async () => {
             detailQueued = false;

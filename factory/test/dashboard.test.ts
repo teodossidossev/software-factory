@@ -29,6 +29,9 @@ import { ACCEPTANCE_FILE, READY_FILE } from '../src/ready-to-test.js';
 import { type EventRecord, type Job, JobStore } from '../src/jobs.js';
 import { buildPatch, fileChanges } from '../src/patch.js';
 import { saveRegistry } from '../src/registry.js';
+import { stepsFacts } from '../src/dashboard-strip.js';
+import type { ReviewResult } from '../src/review-results.js';
+import type { TestsRecord } from '../src/test-command.js';
 import { putVision, VISION_PAGE_CSP } from '../src/vision.js';
 import { PROTOTYPE_FRAME_CSP, PROTOTYPE_PAGE_CSP, prototypePage } from '../src/prototypes.js';
 import { act, CSP, fakeActions, fakeSetup, fetchRaw, openStream, type Stream, ticketRow, workspaceRow } from './support/dashboard-client.js';
@@ -37,6 +40,12 @@ import type { PlannerSession } from '../src/planner-session.js';
 import { type Config, loadConfig, loadEnvFile } from '../src/config.js';
 import type { HealthCheck } from '../src/health.js';
 import { STOCK_EDGES } from '../src/workflow-graph.js';
+import { buildWorkflow } from '../src/workflow.js';
+import { tryLock } from '../src/pid-lock.js';
+import { lockPath } from '../src/runner.js';
+import { WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
+import { CHECKPOINT_FILE } from '../src/workflow-checkpoint-schema.js';
+import { SNAPSHOT_FILE, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import { fixture, withDashboard } from './support/dashboard-state.js';
 import { call, git, newEnv, newRepo, putTask, runCli, script, serve, stop, temp, waitFor } from './support/harness.js';
 
@@ -117,8 +126,9 @@ test('dashboard: token, static files with the security headers, 404 and 405 with
     // after workflow-graph.js; SF-416: the rail replaces the graph, workflow-graph.js gone, so
     // workflow-planning.js comes right after goals.js; SF-421: Zen's lamps, zen.js, right after
     // header.js, and the board's cards, board-cards.js, right after board.js; SF-423: the Coordinator
-    // card goes, coordinator.js with it; SF-431: Point goes, pin-selector.js and pins.js with it).
-    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'goals.js', 'workflow-planning.js', 'workflow-view.js', 'workflow-editor.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'engine.js', 'skills.js', 'health.js', 'main.js']);
+    // card goes, coordinator.js with it; SF-431: Point goes, pin-selector.js and pins.js with it;
+    // SF-424: the job page's Stream by rounds, job-rounds.js, right after job-screens.js and before job-page.js).
+    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'job-rounds.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'goals.js', 'workflow-planning.js', 'workflow-view.js', 'workflow-editor.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'engine.js', 'skills.js', 'health.js', 'main.js']);
     // SF-136: every script of DASHBOARD_SCRIPTS is served as JavaScript, each with its own text (its
     // header names it); SF-137: none is longer than 2,500 lines.
     for (const file of DASHBOARD_SCRIPTS) {
@@ -1520,6 +1530,176 @@ test('dashboard (SF-106): the job\'s detail has the explanation only for its cur
   });
 });
 
+// SF-424: the job page's progress strip reads the detail's steps_facts.
+const STRIP_TEMPLATE = {
+  schema_version: 1, id: 'strip', limits: { iterations: null, cost_usd: null, codex_tokens: null },
+  bindings: {
+    executors: { claude: { kind: 'agent', handler: 'claude' }, codex: { kind: 'agent', handler: 'codex' }, command: { kind: 'command', handler: 'command' } },
+    actions: {
+      claude_review: { executor: 'claude', handler: 'claude_review' }, codex_gate: { executor: 'codex', handler: 'codex_gate' },
+      tests: { executor: 'command', handler: 'tests' }, mr_text: { executor: 'claude', handler: 'mr_text' },
+    },
+    commands: { tests: { setting: 'test_command' } },
+  },
+  flow: {
+    id: 'root', kind: 'sequential', children: [
+      { id: 'review', executor: 'claude', action: 'claude_review' }, { id: 'gate', executor: 'codex', action: 'codex_gate', optional: true, enabled: false },
+      { id: 'tests', executor: 'command', action: 'tests', command: 'tests', lock: null, ports: [] }, { id: 'mr', executor: 'claude', action: 'mr_text' },
+    ],
+  },
+};
+
+test('dashboard: the detail\'s steps_facts on GET and on the stream: the gate level, the steps enabled and running (classic and workflow), the checks, the MR text prompt and the landing of this revision; unreadable data is logged and the detail still answers', async () => {
+  const logged: string[] = [];
+  const spy = mock.method(console, 'error', (...args: unknown[]) => {
+    logged.push(args.map(String).join(' '));
+  });
+  try {
+    await withConfigDir('dash-strip-config', async (config) => {
+      await saveRegistry({ workspaces: { app: { read_checkout: '/srv/app', test_command: 'npm test' } } }, config);
+      await withDashboard('dash-strip', fakeActions(), async (dashboard, { jobs, job, state }) => {
+        const facts = async (): Promise<Record<string, any>> => {
+          const reply = await fetchRaw(new URL('api/jobs/app/T-1', dashboard.url));
+          assert.equal(reply.status, 200);
+          return JSON.parse(reply.body).steps_facts;
+        };
+        const at = (minute: number): string => `2026-11-01T11:${String(minute).padStart(2, '0')}:00.000Z`;
+        const event = (minute: number, record: Record<string, unknown>): Promise<void> => jobs.appendEvent('app', 'T-1', { ts: at(minute), iteration: 1, ...record } as EventRecord);
+        // Classic, awaiting the Claude review: the registry's test_command, no e2e_command, the gate on.
+        assert.deepEqual(await facts(), {
+          gate_level: null, enabled: { claude_review: true, codex_gate: true, tests: true, e2e: false, mr_text: true }, active: ['claude_review'],
+          checks: { tests: null, e2e: null }, mr_prompt: false, landing: { ownership: 'free', outcome: null },
+        });
+        // The gate level of the current iteration; an unreadable one is null and logged.
+        await jobs.writeGateLevel('app', 'T-1', 1, { level: 'none', reasons: ['A small change.'], ran: false, files: 1, lines: 2, at: at(0) });
+        assert.equal((await facts()).gate_level, 'none');
+        await writeFile(join(jobs.iterationDir('app', 'T-1', 1), 'gate-level.json'), 'not json');
+        // Unreadable: the level is null and whether the gate runs is not known (null), the others kept.
+        let unread = await facts();
+        assert.deepEqual([unread.gate_level, unread.enabled], [null, { claude_review: true, codex_gate: null, tests: true, e2e: false, mr_text: true }]);
+        assert.ok(logged.some((line) => line.includes('app/T-1: the job page cannot read the gate level')), logged.join('\n'));
+        await rm(join(jobs.iterationDir('app', 'T-1', 1), 'gate-level.json'));
+        // A workspace without a test command: the tests stay required (docs/adr/0006's quality floor).
+        await saveRegistry({ workspaces: { app: { read_checkout: '/srv/app' } } }, config);
+        unread = await facts();
+        assert.deepEqual([unread.enabled.tests, unread.enabled.e2e], [true, false]);
+        await saveRegistry({ workspaces: { app: { read_checkout: '/srv/app', test_command: 'npm test' } } }, config);
+
+        // MR preparation: a started run is running only while it has no end; the MR text prompt
+        // counts since the latest change to preparing_mr.
+        const sha = 'a'.repeat(40);
+        const preparing: Job = { ...job, state: 'preparing_mr', prepared_commit: sha };
+        await jobs.write(preparing);
+        await event(1, { state: { from: 'awaiting_review', to: 'preparing_mr' } });
+        await event(2, { type: 'tests_started', run: 'r1', command: 'npm test' });
+        await event(3, { type: 'e2e_started', run: 'e1', command: 'npm run e2e', ports: [] });
+        let now = await facts();
+        assert.deepEqual([now.checks, now.active, now.mr_prompt], [{ tests: 'running', e2e: 'running' }, ['tests', 'e2e'], false]);
+        const run = { command: 'npm test', started_at: at(2), ended_at: at(4), duration_ms: 1000, exit_code: 0, timed_out: false, output: '', output_truncated: false };
+        await jobs.writeTests('app', 'T-1', 1, { ...run, outcome: 'passed' });
+        await event(4, { type: 'tests', run: 'r1', command: 'npm test', outcome: 'passed', exit_code: 0, timed_out: false, duration_ms: 1000, tail: '' });
+        await event(5, { prompt: 'MR preparation for T-1 on branch T-1-demo. The user approved the reviewed change.', by: 'factory' });
+        now = await facts();
+        assert.deepEqual([now.checks, now.active, now.mr_prompt], [{ tests: 'passed', e2e: 'running' }, ['e2e', 'mr_text'], true]);
+        // Out of MR preparation an open start is not running; an Accept counts only over a proved failure.
+        await jobs.write({ ...preparing, state: 'ready_for_human_review' });
+        await jobs.writeTests('app', 'T-1', 1, { ...run, outcome: 'accepted_failing', exit_code: 1, accepted_at: at(6), accepted_from: 'failed' }, 'e2e');
+        assert.deepEqual((await facts()).checks, { tests: 'passed', e2e: 'accepted_failing' });
+        await jobs.writeTests('app', 'T-1', 1, { ...run, outcome: 'accepted_failing', exit_code: null, reason: 'not found', accepted_at: at(6), accepted_from: 'unavailable' }, 'e2e');
+        await jobs.writeTests('app', 'T-1', 1, { ...run, outcome: 'failed', exit_code: 1 });
+        assert.deepEqual((await facts()).checks, { tests: 'failed', e2e: 'unavailable' });
+        // An Accept whose record does not prove the failed run it accepted earns no credit: one without
+        // accepted_from (older records, even with a failing exit code), one over a failure without accepted_at.
+        await jobs.writeTests('app', 'T-1', 1, { ...run, outcome: 'accepted_failing', exit_code: 1, accepted_at: at(6) });
+        await jobs.writeTests('app', 'T-1', 1, { ...run, outcome: 'accepted_failing', exit_code: 1, accepted_from: 'failed' }, 'e2e');
+        assert.deepEqual((await facts()).checks, { tests: 'unavailable', e2e: 'unavailable' });
+        // A new change to preparing_mr starts the MR text prompt over.
+        await jobs.write(preparing);
+        await event(7, { state: { from: 'needs_human', to: 'preparing_mr' } });
+        assert.equal((await facts()).mr_prompt, false);
+
+        // The landing of this very revision: a record of another created_at, iteration or commit, or a
+        // finished one, leaves it free; its owning record owns it; an unreadable record leaves it unresolved, logged.
+        const key = { workspace: 'app', ticket: 'T-1', created_at: job.created_at, iteration: 1, sha };
+        const record = (status: LandingStatus, change: Partial<typeof key> = {}): LandingRecord => ({
+          key: { ...key, ...change }, status, ready_at: job.updated_at, retries: 0, check_deadline: null, update_deadline: null, update_started_at: null,
+          request_id: null, merge_commit: null, archive_dir: null, mr: null, updater: null, steps: {}, result: null,
+        });
+        const landingDir = join(state, 'auto-land');
+        for (const stale of [record('pending', { created_at: '2026-10-01T10:00:00.000Z' }), record('pending', { iteration: 2 }), record('pending', { sha: 'c'.repeat(40) }), record('finished')]) {
+          await writeLanding(state, landingId(stale.key), stale);
+          assert.deepEqual((await facts()).landing, { ownership: 'free', outcome: null }, JSON.stringify([stale.key, stale.status]));
+          await rm(landingDir, { recursive: true });
+        }
+        const id = landingId(key);
+        await writeLanding(state, id, record('updating'));
+        assert.deepEqual((await facts()).landing, { ownership: 'owned', outcome: null });
+        await writeFile(join(landingDir, `${'f'.repeat(64)}.json`), '{"broken":');
+        assert.deepEqual((await facts()).landing, { ownership: 'unresolved', outcome: null });
+        assert.ok(logged.some((line) => line.includes('whether the automatic landing owns it')), logged.join('\n'));
+        await rm(landingDir, { recursive: true });
+        // The outcome: the latest held, refused or updated event of this landing's id, a refusal without a record too.
+        await event(8, { type: 'auto_land', action: 'refused', landing_id: id, detail: 'tests_unproved: no pass.' });
+        await event(9, { type: 'auto_land', action: 'retry', landing_id: id, detail: 'once more' });
+        await event(10, { type: 'auto_land', action: 'held', landing_id: landingId({ ...key, iteration: 2 }), detail: 'another revision' });
+        assert.deepEqual((await facts()).landing, { ownership: 'free', outcome: 'refused' });
+        await event(11, { type: 'auto_land', action: 'held', landing_id: id, detail: 'smoke_failed' });
+        assert.deepEqual((await facts()).landing, { ownership: 'free', outcome: 'held' });
+
+        // The stream: a started run sends the detail again.
+        const stream = await openStream(new URL('api/stream?job=app/T-1', dashboard.url));
+        try {
+          await stream.next('job');
+          await event(12, { type: 'tests_started', run: 'r2', command: 'npm test' });
+          assert.equal((await stream.next('job', (detail) => detail.steps_facts.checks.tests === 'running')).steps_facts.checks.tests, 'running');
+          await event(13, { type: 'gate_level', level: 'full', ran: true, reasons: ['Big.'] });
+          await stream.next('job');
+          await event(14, { type: 'auto_land', action: 'updated', landing_id: id, detail: 'Updated.' });
+          assert.equal((await stream.next('job', (detail) => detail.steps_facts.landing.outcome === 'updated')).steps_facts.landing.outcome, 'updated');
+        } finally {
+          stream.close();
+        }
+
+        // The workflow engine: the frozen snapshot's steps (the gate's disabled, no e2e step) and the
+        // checkpoint's active attempt; an unreadable snapshot or checkpoint is logged and leaves them empty.
+        const flow: Job = { ...job, engine: 'workflow' };
+        await jobs.write(flow);
+        const dir = jobs.dir('app', 'T-1');
+        await writeFile(join(dir, SNAPSHOT_FILE), '{"digest": ');
+        now = await facts();
+        assert.deepEqual([now.enabled, now.active], [{ claude_review: null, codex_gate: null, tests: null, e2e: null, mr_text: null }, []]);
+        assert.ok(logged.some((line) => line.includes('the workflow snapshot')), logged.join('\n'));
+        const workflow = buildWorkflow('strip', JSON.stringify(STRIP_TEMPLATE)).workflow;
+        const payload: WorkflowSnapshotV1 = { schema_version: 1, template_id: workflow.id, workflow, required_check_ids: ['tests'], floor_gaps: [], command_fingerprints: { tests: createHash('sha256').update('npm test').digest('hex') } };
+        await rm(join(dir, SNAPSHOT_FILE));
+        await writeWorkflowSnapshot(dir, Buffer.from(`${JSON.stringify({ digest: workflowSnapshotDigest(payload), payload }, null, 2)}\n`));
+        now = await facts();
+        assert.deepEqual([now.enabled, now.active], [{ claude_review: true, codex_gate: false, tests: true, e2e: false, mr_text: true }, []]);
+        await writeFile(join(dir, CHECKPOINT_FILE), 'not json');
+        now = await facts();
+        // Which step runs is not known: every step is unknown, none running.
+        assert.deepEqual([now.enabled, now.active], [{ claude_review: null, codex_gate: null, tests: null, e2e: null, mr_text: null }, []]);
+        assert.ok(logged.some((line) => line.includes('the workflow checkpoint')), logged.join('\n'));
+        await rm(join(dir, CHECKPOINT_FILE));
+        // As the job's runner (it holds runner.pid): the cursor's attempt begun on the review step.
+        const store = new WorkflowCheckpointStore(dir, flow, { freeText: (text: string) => text });
+        const position = { stepId: 'review', attempt: null, iterations: 0, edgeUses: {} };
+        const taken = await tryLock(lockPath(dir));
+        assert.ok('held' in taken);
+        try {
+          await store.initialize(position, { facts: {}, results: {}, usage: { claude_usd: { total: 0, complete: true }, codex_tokens: { total: 0, complete: true } }, now: 0, edgeCapSettings: {} });
+          await store.beginAttempt(position, at(20), []);
+        } finally {
+          await taken.held.release();
+        }
+        assert.deepEqual((await facts()).active, ['claude_review']);
+      });
+    });
+  } finally {
+    spy.mock.restore();
+  }
+});
+
 test('dashboard: the stream sends jobs, the job and the events, follows the file, resumes, is limited and stops on disconnect', async () => {
   await withDashboard('dash-stream', fakeActions(), async (dashboard, { jobs, job }) => {
     const stream = await openStream(new URL('api/stream?job=app/T-1', dashboard.url));
@@ -1544,6 +1724,8 @@ test('dashboard: the stream sends jobs, the job and the events, follows the file
     // A line appended while connected arrives as the next event.
     await jobs.appendEvent('app', 'T-1', { ts: '2026-11-04T10:14:25.668Z', iteration: 1, prompt: 'hello from say' });
     assert.deepEqual(await stream.next('event'), { line: 6, ts: '2026-11-04T10:14:25.668Z', iteration: 1, type: 'prompt', text: '12:14:25 [1] > hello from say' });
+    // A prompt sends the job's detail again (the progress strip's mr_prompt reads it).
+    assert.equal((await stream.next('job')).steps_facts.mr_prompt, false);
 
     // A state change refreshes jobs and the selected job.
     const ready: Job = { ...job, state: 'ready_for_human_review', updated_at: '2026-11-01T10:07:00.000Z' };
@@ -2184,7 +2366,7 @@ test('dashboard (SF-040): no reviewer or subscription in the data; the subscript
   await withDashboard('dash-no-reviewer', fakeActions(), async (dashboard) => {
     const base = dashboard.url;
     const detail = JSON.parse((await fetchRaw(new URL('api/jobs/app/T-1', base))).body);
-    assert.deepEqual(Object.keys(detail).sort(), ['confirm_actions', 'explanation', 'gate', 'history', 'iterations', 'job', 'last_review', 'lead', 'ledger', 'mr', 'mr_title', 'settle_ids']);
+    assert.deepEqual(Object.keys(detail).sort(), ['confirm_actions', 'explanation', 'gate', 'history', 'iterations', 'job', 'last_review', 'lead', 'ledger', 'mr', 'mr_title', 'settle_ids', 'steps_facts']);
     assert.equal(detail.last_review, null);
     const { jobs: all } = JSON.parse((await fetchRaw(new URL('api/jobs', base))).body);
     assert.ok(all.every((job: Record<string, unknown>) => !('reviewer' in job)));
@@ -2742,5 +2924,80 @@ test('dashboard api/landings: older and undated landings and archived Task files
     }
   } finally {
     await dashboard.close();
+  }
+});
+
+test('dashboard: the strip credits a reused pass only when its source is proved: the same command and tree, a pass of its own (no reuse), the start it names; an unproved reuse earns none, unified or classic', async () => {
+  const logged = mock.method(console, 'error', () => undefined);
+  try {
+    const sha = createHash('sha256').update('npm test', 'utf8').digest('hex');
+    const tree = 'e'.repeat(40);
+    const at = (minute: number): string => `2026-11-01T11:${String(minute).padStart(2, '0')}:00.000Z`;
+    const attempt = (minute: number): string => `20261101T11${String(minute).padStart(2, '0')}00000Z-0000000${minute % 10}`;
+    // A unified tests result of the iteration: a pass (reused_from: the iteration it took over) with its proof.
+    const result = (iteration: number, minute: number, extra: { reused_from?: number | null; status?: string; proof?: Record<string, unknown> } = {}) => ({
+      schema_version: 1, step: 'tests', attempt: attempt(minute), iteration, status: extra.status ?? 'pass', reason: null, classic_reason: null, reused_from: extra.reused_from ?? null,
+      findings: [], omissions: [], evidence: [], metrics: { seconds: 1, cost_usd: null, tokens: null, model: null, model_version: null, effort: null, role: 'only' },
+      command_proof: { command_sha256: sha, started_at: at(minute), ended_at: at(minute), outcome: 'passed', tree, ...extra.proof },
+    }) as unknown as ReviewResult;
+    // A classic record of the iteration.
+    const record = (minute: number, extra: Partial<TestsRecord> = {}): TestsRecord => ({
+      command: 'npm test', started_at: at(minute), ended_at: at(minute), duration_ms: 0, exit_code: 0, timed_out: false, outcome: 'passed', output: '', output_truncated: false, tree, ...extra,
+    });
+    const job = { workspace: 'app', ticket: 'T-1', iteration: 2, state: 'ready_for_human_review', created_at: at(0), updated_at: at(0), prepared_commit: null } as unknown as Job;
+    // The classic records each case gives, by iteration (tests only); no gate level.
+    let records = new Map<number, TestsRecord>();
+    const jobs = {
+      readGateLevel: async () => undefined,
+      readTests: async (_workspace: string, _ticket: string, number: number, kind: string) => (kind === 'tests' ? records.get(number) : undefined),
+      dir: () => '/nowhere',
+    } as unknown as JobStore;
+    const tests = async (results: ReviewResult[]): Promise<unknown> => (await stepsFacts(jobs, job, {
+      gate: true, results, events: '', landings: { records: [], unreadable: [] }, progress: null, configRoot: '/nowhere',
+    })).checks.tests;
+
+    // Unified: the source result of iteration 1, then the reuse of iteration 2 naming it.
+    const source = result(1, 1);
+    const reuse = (proof: Record<string, unknown> = {}) => result(2, 5, { reused_from: 1, proof: { source: { iteration: 1, attempt: source.attempt }, ...proof } });
+    assert.equal(await tests([result(2, 5)]), 'passed', 'a fresh pass');
+    assert.equal(await tests([source, reuse()]), 'passed', 'a proved reuse');
+    const unproved: Array<[string, ReviewResult[]]> = [
+      ['no source named', [source, result(2, 5, { reused_from: 1 })]],
+      ['the source of another iteration than reused_from', [source, result(2, 5, { reused_from: 1, proof: { source: { iteration: 2, attempt: source.attempt } } })]],
+      ['the source missing', [reuse()]],
+      ['another tree', [source, reuse({ tree: 'f'.repeat(40) })]],
+      ['no tree', [source, reuse({ tree: undefined })]],
+      ['another command', [result(1, 1, { proof: { command_sha256: 'a'.repeat(64) } }), reuse()]],
+      ['a source that reused in turn', [result(1, 1, { reused_from: 1 }), reuse()]],
+      ['a source that failed', [result(1, 1, { status: 'fail' }), reuse()]],
+    ];
+    for (const [name, results] of unproved) {
+      assert.equal(await tests(results), 'unavailable', name);
+    }
+
+    // Classic: the original run of iteration 1, then the reuse of iteration 2 naming its start.
+    const original = record(1);
+    const reused = (extra: Partial<TestsRecord> = {}): TestsRecord => record(5, { reused: { iteration: 1, started_at: original.started_at, duration_ms: 0 }, ...extra });
+    records = new Map([[2, record(5)]]);
+    assert.equal(await tests([]), 'passed', 'a fresh classic pass');
+    records = new Map([[1, original], [2, reused()]]);
+    assert.equal(await tests([]), 'passed', 'a proved classic reuse');
+    const unprovedRecords: Array<[string, Map<number, TestsRecord>]> = [
+      ['the original missing', new Map([[2, reused()]])],
+      ['another tree', new Map([[1, record(1, { tree: 'f'.repeat(40) })], [2, reused()]])],
+      ['no tree on the reuse', new Map([[1, original], [2, reused({ tree: undefined })]])],
+      ['another command', new Map([[1, record(1, { command: 'npm run test' })], [2, reused()]])],
+      ['another start', new Map([[1, record(2)], [2, reused()]])],
+      ['an original that reused in turn', new Map([[1, record(1, { reused: { iteration: 1, started_at: at(0), duration_ms: 0 } })], [2, reused()]])],
+      ['an original that failed', new Map([[1, record(1, { outcome: 'failed', exit_code: 1 })], [2, reused()]])],
+      ['a later iteration named', new Map([[1, original], [2, reused({ reused: { iteration: 3, started_at: original.started_at, duration_ms: 0 } })]])],
+      ['an Accept carrying a reuse', new Map([[1, original], [2, reused({ outcome: 'accepted_failing', exit_code: 1, accepted_from: 'failed', accepted_at: at(6) })]])],
+    ];
+    for (const [name, map] of unprovedRecords) {
+      records = map;
+      assert.equal(await tests([]), 'unavailable', name);
+    }
+  } finally {
+    logged.mock.restore();
   }
 });

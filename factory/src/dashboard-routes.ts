@@ -122,8 +122,6 @@ export const POST_ROUTES = {
     body: z.strictObject({ id: z.string(), decision: z.enum(DECISIONS), note: z.string().optional() }), command: 'settle',
     call: (actions, _queue, [w, t], body) => actions.settle(w, t, body.id, body.decision, body.note ?? ''),
   }),
-  // sf simplify: the Execution refuses any state but needs_human with simplify_offered.
-  simplify: job({ ...EMPTY, command: 'simplify', call: (actions, _queue, [w, t]) => actions.simplify(w, t) }),
   // The Archive of a Done card or job page: a finished job leaves the board as with sf reset (the
   // history is archived, a kept worktree removed, the branch and its commits untouched), and its Task
   // file goes to the archive while it is active (Setup's ticket archive, through the Execution). A live
@@ -238,6 +236,10 @@ export function openWhileUpdating(route: PostRoute): boolean {
 // The routes that need the job's ticket typed again on the remote port, in the table's order: the
 // job's detail sends them to the page as confirm_actions.
 export const CONFIRM_ACTIONS: readonly RouteName[] = (Object.keys(POST_ROUTES) as RouteName[]).filter((name) => POST_ROUTES[name].confirm === true);
+
+// The job actions the dashboard no longer has (simplify: sf simplify only): api/jobs/<ws>/<ticket>/<name>
+// is no route, an empty 404 whatever the method, not a 405 of a read path.
+export const RETIRED_JOB_ACTIONS: readonly string[] = ['simplify'];
 
 // GET api/workspaces/<ws>/merge-requests, api/workspaces/<ws>/merge-requests/<number>/threads and
 // .../<number>/overview: the open merge requests of the workspace's origin, the review threads of

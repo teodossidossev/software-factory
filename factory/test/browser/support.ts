@@ -569,7 +569,7 @@ export class FakeQueue implements DashboardQueue {
   async schedule(): Promise<void> {}
 }
 
-// The job actions: each call recorded. say, simplify and the Merge request screen's view and Save
+// The job actions: each call recorded. say and the Merge request screen's view and Save
 // answer as the Execution does for the fixture's jobs (the states that take them, the MR text's
 // rules of src/mr.ts); the others are not used by the tests and refuse as an unknown state would.
 export class FakeActions {
@@ -602,7 +602,6 @@ export class FakeActions {
       restart: record('restart'), handover: record('handover'), takeback: record('takeback'), handedDone: record('handedDone'), markMerged: record('markMerged'),
       resetMr: record('resetMr'),
       say: record('say', (workspace: string, ticket: string) => this.#say(workspace, ticket)),
-      simplify: record('simplify', (workspace: string, ticket: string) => this.#simplify(workspace, ticket)),
       saveMr: record('saveMr', (workspace: string, ticket: string, input: { title: string; body: string; branch?: string; base?: string }) => this.#saveMr(workspace, ticket, input)),
       // Read on every payload: not recorded.
       mergeRequestHost: async () => this.mrHost,
@@ -620,14 +619,6 @@ export class FakeActions {
       refuse('invalid_state', `say needs a job that takes a message; the job is ${job.state}.`);
     }
     return { state: job.state, queued: job.state !== 'needs_human' };
-  }
-
-  async #simplify(workspace: string, ticket: string): Promise<{ state: JobState; iteration: number; check_after_minutes: number }> {
-    const job = await this.#job(workspace, ticket);
-    if (job.state !== 'needs_human' || job.error?.code !== 'simplify_offered') {
-      refuse('invalid_state', `simplify needs needs_human with simplify_offered; the job is ${job.state}.`);
-    }
-    return { state: 'working', iteration: job.iteration, check_after_minutes: 5 };
   }
 
   // As the Execution's mergeRequestView (src/execution/mr-steps.ts) for a job without a Git host

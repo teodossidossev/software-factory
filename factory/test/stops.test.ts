@@ -92,8 +92,8 @@ test('jobActions per state: the shown list in order, the first non-dangerous one
     assert.deepEqual(shown(ready, facts), ['*review-mr:Review the MR and push', 'handover:Hand over to my checkout', ...readyTail], JSON.stringify(facts));
   }
   assert.deepEqual(shown(ready, { handsOver: true }), ['*handover:Hand over to my checkout', 'review-mr:Review the MR and push', ...readyTail]);
-  // handed_over: its panel draws Ask for changes and Quick fix itself.
-  assert.deepEqual(shown(job('handed_over')), []);
+  // handed_over: its panel draws Ask for changes and Quick fix itself; Abort is listed for the header's Job menu.
+  assert.deepEqual(shown(job('handed_over')), ['!abort:Abort…']);
   assert.deepEqual(shown(job('aborted')), ['restart:Restart…', 'archive:Archive']);
   assert.deepEqual(shown(job('failed')), ['restart:Restart…', 'archive:Archive']);
   // pushed: Create merge request without an open or merged one, Merge on an open one, Refresh always
@@ -212,6 +212,20 @@ test('availability: every action has an entry, \'\' or its one-line reason, as t
   for (const state of ['starting', 'working', 'awaiting_review', 'preparing_mr', 'needs_human', 'ready_for_human_review', 'paused', 'waiting_limit', 'aborted', 'failed'] as const) {
     assert.equal(reason(job(state), 'merged-archive'), `only for a handed-over or pushed job; it is ${state}.`, state);
   }
+  // The automatic landing's fence of Archive and Merged — archive: free (absent or null) lets them
+  // through; owned and unresolved give the ownership reason; another state keeps its own reason.
+  const owned = 'the automatic landing owns this ticket; wait for it to finish.';
+  const unresolved = 'a record of the automatic landing cannot be read, so whether it owns this ticket is not known.';
+  for (const [subject, action] of [[job('pushed'), 'archive'], [job('aborted'), 'archive'], [job('failed'), 'archive'], [job('pushed'), 'merged-archive'], [job('handed_over'), 'merged-archive']] as const) {
+    assert.equal(reason(subject, action, { landing: null }), '', `${subject.state} ${action} free`);
+    assert.equal(reason(subject, action, { landing: 'owned' }), owned, `${subject.state} ${action} owned`);
+    assert.equal(reason(subject, action, { landing: 'unresolved' }), unresolved, `${subject.state} ${action} unresolved`);
+  }
+  assert.equal(reason(job('working'), 'archive', { landing: 'owned' }), 'only a finished job is archived.');
+  assert.equal(reason(job('working'), 'merged-archive', { landing: 'unresolved' }), 'only for a handed-over or pushed job; it is working.');
+  // The fence touches nothing else: Abort of a handed-over job, Refresh MR status.
+  assert.equal(reason(job('handed_over'), 'abort', { landing: 'owned' }), '');
+  assert.equal(reason(job('pushed'), 'mr-status', { landing: 'unresolved' }), '');
   assert.equal(reason(job('paused', { paused: { from: 'working', step: 'turn', at: T0 } }), 'say'), 'the job is paused: Resume sends the message.');
   assert.equal(reason(job('waiting_limit', { paused: { from: 'awaiting_review', step: 'review', at: T0 } }), 'say'), 'the job waits for limits: Resume now, then send the message.');
   assert.equal(reason(job('pushed'), 'say'), 'messages need working, awaiting_review, needs_human, ready_for_human_review or handed_over; the job is pushed.');

@@ -30,10 +30,10 @@ const STOPS = {
     sentence: (job: JobRow) => `Waiting for a decision: sf decision list ${job.workspace} ${job.ticket}. Answer it with sf decision resolve, or abort the job.`,
   },
   simplify_offered: {
-    reason: 'Simplification offered', button: () => 'Simplify or skip',
+    reason: 'Simplification offered', button: () => 'Skip',
     sentence: (job: JobRow) => (stopCount(job) !== null && typeof job.stop?.saves_lines === 'number'
-      ? `The simplification pass suggests ${counted(stopCount(job) ?? 0, 'change')} (saves about ${counted(job.stop.saves_lines, 'line')}). Simplify or skip.`
-      : 'The simplification pass suggests changes. Simplify or skip.'),
+      ? `The simplification pass suggests ${counted(stopCount(job) ?? 0, 'change')} (saves about ${counted(job.stop.saves_lines, 'line')}). Skip here, or run sf simplify.`
+      : 'The simplification pass suggests changes. Skip here, or run sf simplify.'),
   },
   escalated: {
     reason: 'Question for you',

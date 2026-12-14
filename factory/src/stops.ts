@@ -6,7 +6,6 @@
 // settles ledger entries there, and its actions in order, each shown only while its precondition
 // holds. job.error.code stays a string on disk: canonicalStop resolves it, and an unknown code is
 // `other`. Pure: the caller reads the facts (the ledger, the last review and gate, the Git host).
-import type { DashboardAction } from './dashboard-routes.js';
 import { FactoryError } from './errors.js';
 import { claudeReviews, type GateRecord, type Job, type JobState, PAUSABLE_STATES, RESTARTABLE_STATES, RESUMABLE_STATES, type ReviewRecord, statesWith, TERMINAL_STATES } from './jobs.js';
 import type { Decision, LedgerEntry } from './ledger.js';
@@ -19,9 +18,14 @@ export type StopKind = 'decision' | 'error';
 // round limit; simplify: the simplification pass's offer; tests: the workspace's tests, of its test
 // command and its e2e command.
 export type StopGroup = 'gate' | 'ledger' | 'limit' | 'simplify' | 'tests';
-// The dashboard's actions (POST api/jobs/<ws>/<ticket>/<action>), plus goon (Tell it to go on:
-// say "Go on.") and review-mr (opens the Merge request screen; no command, never in a stop row).
-export type ActionId = DashboardAction | 'goon' | 'review-mr';
+// The actions whose availability is given, every one the page may ask: the job's commands (most
+// of them POST api/jobs/<ws>/<ticket>/<action>; simplify only sf simplify), plus goon (Tell it to
+// go on: say "Go on.") and review-mr (opens the Merge request screen; no command, never in a stop row).
+export const ACTION_IDS = [
+  'approve', 'abort', 'say', 'quickfix', 'goon', 'review', 'retry', 'accept', 'settle', 'simplify', 'archive', 'mr-create', 'mr-merge', 'mr-status',
+  'pause', 'resume', 'restart', 'handover', 'takeback', 'handed-done', 'merged-archive', 'mr-save', 'mr-reset', 'review-mr',
+] as const;
+export type ActionId = (typeof ACTION_IDS)[number];
 // When a stop's action is shown: always; clean_review: Accept applies (acceptable); retryable and
 // not_retryable: Retry applies, or does not (retryable).
 export type Precondition = 'always' | 'clean_review' | 'retryable' | 'not_retryable';
@@ -193,6 +197,16 @@ export interface JobFacts {
   handsOver?: boolean;
   // The engine the job's run is on (src/execution/workflow-dispatch.ts's runEngine); absent: classic.
   engine?: 'classic' | 'workflow';
+  // Whether the automatic landing owns the job's ticket (execution/auto-land.ts ticketLandingOwner):
+  // owned, unresolved while a landing record cannot be read, null or absent when free.
+  landing?: 'owned' | 'unresolved' | null;
+}
+
+// Why Archive and Merged — archive are fenced while the automatic landing owns the ticket, or ''
+// (the actions' own checkLandingFence refuses them again).
+export function landingFence(landing: JobFacts['landing']): string {
+  return landing === 'unresolved' ? 'a record of the automatic landing cannot be read, so whether it owns this ticket is not known.'
+    : landing === 'owned' ? 'the automatic landing owns this ticket; wait for it to finish.' : '';
 }
 
 // The rows of a check that could not run: on the workflow engine an Accept counts only over a proved
@@ -220,12 +234,6 @@ export interface JobActions {
   // Every action's availability: '' when it applies to the job now, else why not, in one line.
   availability: Record<ActionId, string>;
 }
-
-// The actions whose availability is given, every one the page may ask.
-export const ACTION_IDS: readonly ActionId[] = [
-  'approve', 'abort', 'say', 'quickfix', 'goon', 'review', 'retry', 'accept', 'settle', 'simplify', 'archive', 'mr-create', 'mr-merge', 'mr-status',
-  'pause', 'resume', 'restart', 'handover', 'takeback', 'handed-done', 'merged-archive', 'mr-save', 'mr-reset', 'review-mr',
-];
 
 // The states that take a message (sf say), and the hand-over's actions with the state each takes.
 const SAY_STATES: readonly string[] = statesWith('sayable');
@@ -324,14 +332,14 @@ function availabilityOf(id: ActionId, job: Job, facts: JobFacts, now: Date): str
     case 'abort':
       return terminal ? `the job is already ${job.state}.` : '';
     case 'archive':
-      return terminal ? '' : 'only a finished job is archived.';
+      return terminal ? landingFence(facts.landing) : 'only a finished job is archived.';
     case 'quickfix':
       // The state only: a job without the commit to measure the fix against is refused by the
       // action (quick_fix_unavailable).
       return (QUICK_FIX_STATES as readonly string[]).includes(job.state)
         ? '' :`a quick fix needs a job ready for review or handed over; it is ${job.state}.`;
     case 'merged-archive':
-      return job.state === 'handed_over' || job.state === 'pushed' ? '' : `only for a handed-over or pushed job; it is ${job.state}.`;
+      return job.state === 'handed_over' || job.state === 'pushed' ? landingFence(facts.landing) : `only for a handed-over or pushed job; it is ${job.state}.`;
     case 'pause':
       if (job.state === 'preparing_mr') {
         return 'the MR is being prepared (commit, rebase); it cannot be paused now.';
@@ -411,8 +419,8 @@ function shownActions(job: Job, facts: JobFacts, now: Date): { list: Listed[]; p
       };
     }
     case 'handed_over':
-      // Its actions are in the hand-over panel; the composer's row stays empty.
-      return { list: [], primary: false };
+      // Its other actions are in the hand-over panel; Abort is listed for the header's Job menu.
+      return { list: [toListed(ABORT)], primary: false };
     case 'needs_human': {
       const stop = stopRowOf(job, now)!;
       return { list: engineActions(stop.code, stop.row.actions, facts.engine).filter((candidate) => holds(candidate.precondition, job, facts, now)).map(toListed), primary: true };

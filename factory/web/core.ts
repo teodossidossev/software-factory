@@ -19,7 +19,7 @@
 // the file tree and the side-by-side or unified diff of an iteration's files, read from
 // api/jobs/<ws>/<ticket>/changes and /file; the Merge request screen: the branch, the base,
 // the MR title and text to edit, preview, save (api/jobs/<ws>/<ticket>/mr-view, mr-save and
-// mr-reset) and push. The board's messages go to the toast. The job's actions (approve, abort, say, Retry review, Accept and prepare MR, Simplify,
+// mr-reset) and push. The board's messages go to the toast. The job's actions (approve, abort, say, Retry review, Accept and prepare MR, Skip,
 // settle, Pause, Resume, Restart, archive and the merge request on the Git host) go as POSTs
 // to api/jobs/<ws>/<ticket>/<action>, each one a deliberate click, confirmed inline where it pushes,
 // ends, overrides or merges, never retried or replayed by the page. A Queue card starts its job
@@ -38,7 +38,7 @@ const ON_LIMIT_RULES: readonly OnLimitRule[] = ['resume-then-queue', 'resume-onl
 // The labels and pending texts are looked up by the action names the server's payloads carry, so a
 // name without an entry reads as undefined.
 const ACTION_LABELS: Readonly<Record<string, string>> = {
-  approve: 'Approve', abort: 'Abort', say: 'Send', quickfix: 'Quick fix', review: 'Retry review', retry: 'Retry', accept: 'Accept and prepare MR', settle: 'Settle', simplify: 'Simplify', archive: 'Archive',
+  approve: 'Approve', abort: 'Abort', say: 'Send', quickfix: 'Quick fix', review: 'Retry review', retry: 'Retry', accept: 'Accept and prepare MR', settle: 'Settle', archive: 'Archive',
   'mr-create': 'Create merge request', 'mr-merge': 'Merge', 'mr-status': 'Refresh MR status', pause: 'Pause', resume: 'Resume', restart: 'Restart',
   handover: 'Hand over to my checkout', takeback: 'Take it back', 'handed-done': 'I opened the MR myself',
   'merged-archive': 'Merged — archive',
@@ -48,7 +48,6 @@ const ACTION_LABELS: Readonly<Record<string, string>> = {
 const PENDING_REASONS: Readonly<Record<string, string>> = {
   accept: 'the override was requested; waiting for its outcome.',
   settle: 'a settlement was requested; waiting for its outcome.',
-  simplify: 'the simplification was requested; waiting for its outcome.',
   approve: 'the push was requested; waiting for its outcome.',
   abort: 'abort was requested; waiting for its outcome.',
   say: 'the message is being sent.',
@@ -72,7 +71,6 @@ const PENDING_REASONS: Readonly<Record<string, string>> = {
 const PENDING_TEXT: Readonly<Record<string, string>> = {
   accept: 'Accepting over the gate…',
   settle: 'Settling the finding…',
-  simplify: 'Writing the Simplify Fix section…',
   approve: 'Pushing the branch…',
   abort: 'Abort requested; waiting for the job to end.',
   say: 'Sending the message…',
@@ -157,15 +155,15 @@ interface PageState {
   detail: JobDetail | null;
   cache: Map<string, string>;
   cx: CxData;
-  taskView: { stamp: string | null; text: string | null; check: unknown } | null;
+  taskView: { stamp: string | null; text: string | null } | null;
   source: EventSource | null;
   retry: ReturnType<typeof setTimeout> | null;
   lastLine: number;
   entries: Array<Record<string, unknown>>;
   seen: Set<string>;
   streamLoad: object | null;
-  labels: Map<string, string | null>;
-  prevLabel: string | null;
+  streamEnd: boolean;
+  jobMenu: boolean;
   notes: Map<string, string>;
   stopSig: string | null;
   pending: Set<string>;
@@ -225,22 +223,20 @@ const state: PageState = {
   detail: null,
   cache: new Map(), // "<n>/<view>" -> text, for the selected job
   // The Changes screen's data of the selected job (cxData); the implement prompt's Task
-  // (its stamp, the Task text and its check).
+  // (its stamp and the Task text).
   cx: cxData(),
   taskView: null,
   source: null,
   retry: null,
   // The Stream: the next line of events.jsonl to read (the last page's next, then each
   // live entries event's line + 1); the entries shown in order (a tool carries its joined result
-  // as res) and the keys taken; the token of the page load under way; the label before each entry
-  // (a continuation hides its author), the last label; the notes typed on ledger entries; what the
-  // stop block was last drawn from.
+  // as res) and the keys taken; the token of the page load under way; whether its last page came
+  // (StreamPage.end); the notes typed on ledger entries; what the stop block was last drawn from.
   lastLine: 0,
   entries: [],
   seen: new Set(),
   streamLoad: null,
-  labels: new Map(),
-  prevLabel: null,
+  streamEnd: false,
   notes: new Map(),
   stopSig: null,
   // Actions, per job: "<action>\n<key>" while its request is out; the last outcome shown for the
@@ -258,8 +254,9 @@ const state: PageState = {
   // dialog of an action that pushes or merges ({ ticket, resolve }).
   remote: false,
   ticketAsk: null,
-  // The composer's More ▾ menu is open.
+  // The composer's More ▾ menu is open; the header's Job ▾ menu is.
   moreMenu: false,
+  jobMenu: false,
   // The registry, the tickets without a live job and the archived ones (null until the stream
   // sends them), the requests out for the setup forms and the ticket actions, and the open
   // confirmation of a ticket's start or delete.

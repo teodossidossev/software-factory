@@ -331,3 +331,16 @@ merge request rewrites what reviewers and the host already saw; a merge commit a
 keep it.
 
 The rest of this ADR stands.
+
+## Amendment 2026-12-09 (SF-424): Simplification is opt-in
+
+What changes: the simplification pass runs only when `SF_SIMPLIFY` is exactly `on`; unset, empty,
+`off` or any other value leaves it off, and a clean job with fix rounds goes straight to MR
+preparation. The dashboard no longer offers Simplify: at a `simplify_offered` stop its primary
+action is Skip, and `sf simplify` stays the way to apply the suggestions. The pass itself, the
+command and the workflow's simplify step are unchanged.
+
+Why: the dashboard cleanup's decision 21 of 2026-12-09, "remove Simplify and stop the step". The
+pass cost about $11 a week, and the user accepted four of its 45 offers.
+
+The rest of this ADR stands.

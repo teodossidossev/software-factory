@@ -103,9 +103,9 @@ const served = new Map<Page, { detail: unknown }>();
 
 // The job page of row with its Stream: pages answers api/jobs/app/T-1/stream?from=<n> (an empty last
 // page when it has none), get any other GET (undefined leaves it pending); control.held leaves the
-// detail's reads to the test.
+// detail's reads to the test; globals: names added to the page's context (a localStorage).
 async function openJob(row: Row, shown: ReturnType<typeof detail> = detail(row), pages: Record<number, unknown> = {}, get: (path: string) => unknown = () => undefined,
-  control = { held: false }): Promise<Page> {
+  control = { held: false }, globals: Record<string, unknown> = {}): Promise<Page> {
   const current = { detail: shown as unknown };
   const page = await loadPage(STATIC_DIR, (path) => {
     if (path === 'api/jobs') {
@@ -119,7 +119,7 @@ async function openJob(row: Row, shown: ReturnType<typeof detail> = detail(row),
       return pages[Number(from)];
     }
     return get(path);
-  });
+  }, undefined, globals);
   served.set(page, current);
   page.location.hash = '#app/T-1';
   page.document.dispatch('DOMContentLoaded');
@@ -136,15 +136,27 @@ async function openJob(row: Row, shown: ReturnType<typeof detail> = detail(row),
 const withEntries = (row: Row, shown: ReturnType<typeof detail>, entries: Entry[], get?: (path: string) => unknown): Promise<Page> =>
   openJob(row, shown, { 0: { entries, next: entries.length, end: true } }, get);
 
-const nodes = (page: Page): FakeElement[] => (page.$('stream').children as FakeElement[]);
+// The entries shown in the open rounds, in order; one by its key.
+const nodes = (page: Page): FakeElement[] => page.$('stream').querySelectorAll('li.e');
 const entryOf = (page: Page, k: string): FakeElement => nodes(page).find((node) => node.dataset.k === k)!;
+// The rounds, each as its li; one by the name on its row; its row's button.
+const rounds = (page: Page): FakeElement[] => page.$('stream').children as FakeElement[];
+const roundOf = (page: Page, name: string): FakeElement => rounds(page).find((round) => round.querySelector('.rname')!.textContent === name)!;
+const headOf = (page: Page, name: string): FakeElement => roundOf(page, name).querySelector('.rhead')!;
+// The keys of the entries a round shows.
+const keysIn = (page: Page, name: string): string[] => roundOf(page, name).querySelectorAll('li.e').map((node) => node.dataset.k!);
+// Show everything: on with one click of its switch.
+const showEverything = (page: Page): void => page.$('rounds-bar').querySelector('[data-everything]')!.click();
 const sel = (page: Page): string[] => nodes(page).filter((node) => node.classList.contains('sel')).map((node) => node.dataset.k!);
 const acts = (page: Page): FakeElement[] => page.$('acts').children as FakeElement[];
 const labels = (page: Page): string[] => acts(page).map((node) => node.textContent);
 // An action's button: in #acts by its exact text, else in the ready panel by the start of its text
-// (a menu item's text holds its second line).
+// (a menu item's text holds its second line), else in the header (Job ▾'s items, Resume beside it).
 const act = (page: Page, label: string): FakeElement => acts(page).find((node) => node.textContent === label)
-  ?? page.document.getElementById('ready-panel')!.all().find((node) => node.tagName === 'BUTTON' && node.textContent.startsWith(label))!;
+  ?? page.document.getElementById('ready-panel')?.all().find((node) => node.tagName === 'BUTTON' && node.textContent.startsWith(label))
+  ?? page.$('jhead').all().find((node) => node.tagName === 'BUTTON' && node.textContent === label)!;
+// Job ▾'s items.
+const jobItems = (page: Page): string[] => page.$('jhead').querySelectorAll('.job-menu [role="menuitem"]').map((item) => item.textContent);
 // The ready panel's buttons with an action, Ask for a change aside.
 const readyActions = (page: Page): FakeElement[] => page.$('ready-panel').all().filter((node) => node.tagName === 'BUTTON' && node.dataset.act !== undefined && node.dataset.act !== 'ask');
 const posts = (page: Page): FetchRequest[] => page.requests.filter((request) => request.method === 'POST');
@@ -159,26 +171,94 @@ async function update(page: Page, row: Row, shown: ReturnType<typeof detail> = d
   await page.flush();
 }
 
-test('stream client: each entry type in order, with the separators, the local time, who and the continuation of the same author', async () => {
+test('stream client: the entries in rounds, oldest first: each round one row (its summary, verdicts, time), the current one open; a round shows what the user reads, the notes behind Show the notes', async () => {
   const page = await withEntries(job('working', { iteration: 1 }), detail(job('working', { iteration: 1 })), STREAM);
-  assert.deepEqual(nodes(page).map((node) => node.className), [
-    'e e-state who-factory', 'e e-state who-factory', 'sep', 'e e-prompt who-factory', 'e e-text who-implementer', 'e e-tool who-implementer', 'e e-result who-implementer',
-    'e e-state who-factory', 'e e-changes who-factory', 'e e-verdict who-claude', 'e e-text who-codex', 'e e-note who-factory',
-    'sep', 'e e-prompt who-factory', 'e e-user who-you', 'e e-simplify who-claude', 'e e-prompt who-factory', 'sep', 'e e-prompt who-mr',
+  // The implement prompt opens Round 1 (the states before it join it), the first Fix after its
+  // publication Round 2 (the message and the continue prompt stay in it), MR preparation is unnumbered.
+  assert.deepEqual(rounds(page).map((round) => [round.className, round.querySelector('.rname')!.textContent, round.querySelector('.rhead')!.getAttribute('aria-expanded')]), [
+    ['round', 'Round 1', 'false'], ['round', 'Round 2', 'false'], ['round open current', 'MR preparation', 'true'],
   ]);
-  // The separators: the iteration, the Fix N tag (Fix 1 starts iteration 2), MR preparation; a continue prompt has none.
-  assert.deepEqual(nodes(page).filter((node) => node.className === 'sep').map((node) => node.textContent), ['Iteration 1', 'Iteration 2 Fix 1', 'MR preparation']);
+  // The line above: the numbered rounds, the stops and the messages to the job.
+  assert.equal(page.$('rounds-bar').querySelector('.rcount')!.textContent, '2 rounds · 0 stops · 1 message to the job');
+  // A row: the summary (the latest message, plain), each reviewer's verdict, the time and how long.
+  const row = (name: string): string[] => ['.rsum', '.rchips', '.rtime'].map((part) => headOf(page, name).querySelector(part)!.textContent);
+  assert.deepEqual(row('Round 1'), ['Working on it, now.', 'Claude: 1 to fix', '12:00–12:08 · 8 min']);
+  assert.deepEqual(row('Round 2'), ['/implement .software-factory/T-1.md Fix 1', '', '12:09–12:12 · 3 min']);
+  assert.deepEqual(row('MR preparation'), ['MR preparation for T-1 on main.', 'working', 'since 12:13']);
+  // A closed round shows no entry; its row opens it.
+  assert.deepEqual(nodes(page).map((node) => node.dataset.k), ['14']);
+  headOf(page, 'Round 1').click();
+  // The Task, the messages, the changes, the verdict's blocker and major findings, the notes: no
+  // state change, tool call, turn result or reviewer's chatter.
+  assert.deepEqual([headOf(page, 'Round 1').getAttribute('aria-expanded'), keysIn(page, 'Round 1')], ['true', ['2', '3.0', '6.1', '7', '9']]);
+  const parts = (k: string): string[] => (entryOf(page, k).children as FakeElement[]).map((child) => child.textContent);
+  assert.equal(parts('2')[2], 'The Implementer got the Task file /implement .software-factory/T-1.md Task');
+  assert.deepEqual([(entryOf(page, '2').children[1] as FakeElement).className, (entryOf(page, '3.0').children[1] as FakeElement).className], ['who', 'who']);
+  // Text as prose: `code` and **bold** as elements, never HTML.
+  const prose = byClass(entryOf(page, '3.0'), 'prose')[0]!;
+  assert.deepEqual([prose.textContent, prose.all().map((element) => `${element.tagName}:${element.textContent}`)], ['Working on it, now.', ['CODE:it', 'B:now']]);
+  // The changes entry: the files as path links, Open these changes (c) and the Report toggle.
+  const changes = entryOf(page, '6.1');
+  assert.equal(byClass(changes, 'body')[0]!.textContent, 'Round 1 ended: 2 files changedOpen these changes csrc/a.tsREADME.mdReport');
+  assert.deepEqual(byClass(changes, 'pathlink').map((link) => [link.textContent, link.dataset.cfile, link.dataset.cit]), [['src/a.ts', 'src/a.ts', '1'], ['README.md', 'README.md', '1']]);
+  assert.deepEqual(byClass(changes, 'd').map((part) => part.textContent), ['src/']);
+  // The verdict: who and the round, the pill, the count, the summary's first line, the major finding; the nit behind Show the notes.
+  const verdict = (): FakeElement => entryOf(page, '7');
+  assert.deepEqual([byClass(verdict(), 'bh')[0]!.textContent, byClass(verdict(), 'summary')[0]!.textContent], ['Claude review · round 1 asks for fixes2 findings', 'Two things.']);
+  const findings = (): string[][] => byClass(verdict(), 'finding').map((finding) => (finding.children as FakeElement[]).map((child) => `${child.className}:${child.textContent}`));
+  assert.deepEqual(findings(), [['fid:R1', 'sev sev-major:major', 'pathlink:src/a.ts', 'problem:Wrong.', 'expected:Expected: Right.']]);
+  buttonIn(verdict(), 'Show the notes (1)').click();
+  assert.deepEqual(findings()[1], ['fid:#2', 'sev sev-nit:nit', 'pathlink:README.md', 'problem:Typo.']);
+  assert.ok(buttonIn(verdict(), 'Hide the notes') !== undefined);
+  assert.equal(parts('9')[2], 'notify failed: no webhook');
+  // Round 2: the Fix section with its items, the message, the simplification pass; no continue prompt, no raw prompt.
+  headOf(page, 'Round 2').click();
+  assert.deepEqual(keysIn(page, 'Round 2'), ['10', '11', '12']);
+  const fix = byClass(entryOf(page, '10'), 'fixsec')[0]!;
+  assert.match(byClass(fix, 'bh')[0]!.textContent, /^Fix 1 sent to the Implementer 2 items with the Task file's change$/);
+  assert.equal(byClass(fix, 'summary')[0]!.textContent, "## Fix 1\n\nReview by Claude: Two things.");
+  assert.deepEqual(byClass(fix, 'finding').map((finding) => (finding.children as FakeElement[]).map((child) => child.textContent)), [
+    ['R1', 'major', 'src/a.ts', 'Wrong.', 'Expected: Right.'], ['R2', 'nit', 'README.md', 'Typo.', 'Expected: Fixed.'],
+  ]);
+  assert.equal(buttonIn(fix, 'Show the full prompt') === undefined, true);
+  // Its links open the iteration the review was of.
+  assert.equal(byClass(fix, 'finding')[0]!.querySelector('.pathlink')!.dataset.cit, '1');
+  assert.deepEqual([byClass(entryOf(page, '11'), 'block')[0]!.className, parts('11')[2]], ['block you', 'Mind this.']);
+  assert.match(parts('12')[2]!, /^Simplification pass · iteration 2 1 suggestion, saves about 3 lines#1src\/guard\.tsThe second guard\.Why: The first one covers it\.saves about 3 lines$/);
+  assert.equal(parts('14')[2], 'MR preparation started MR preparation for T-1 on main.');
+  // Close all and Open all.
+  const all = (): FakeElement => page.$('rounds-bar').querySelector('[data-rounds]')!;
+  assert.equal(all().textContent, 'Close all rounds');
+  all().click();
+  assert.deepEqual([rounds(page).map((round) => round.classList.contains('open')), all().textContent], [[false, false, false], 'Open all rounds']);
+  all().click();
+  assert.deepEqual(rounds(page).map((round) => round.classList.contains('open')), [true, true, true]);
+  // Nothing on the page is an inline style.
+  assert.ok(page.$('stream').all().every((element) => element.getAttribute('style') === null));
+});
+
+test('stream client: Show everything (off by default, kept in localStorage) shows every entry with the local time, who and the continuation of the same author, the tools, the raw prompts and the state changes', async () => {
+  const kept = new Map<string, string>();
+  const localStorage = { getItem: (name: string) => kept.get(name) ?? null, setItem: (name: string, value: string) => void kept.set(name, value), removeItem: (name: string) => void kept.delete(name) };
+  const shown = detail(job('working', { iteration: 1 }));
+  const page = await openJob(job('working', { iteration: 1 }), shown, { 0: { entries: STREAM, next: STREAM.length, end: true } }, () => undefined, { held: false }, { localStorage });
+  const toggle = page.$('rounds-bar').querySelector('[data-everything]')!;
+  assert.deepEqual([toggle.getAttribute('role'), toggle.getAttribute('aria-checked'), toggle.textContent], ['switch', 'false', 'Show everything']);
+  showEverything(page);
+  assert.deepEqual([page.$('rounds-bar').querySelector('[data-everything]')!.getAttribute('aria-checked'), kept.get('sf-stream-show-everything')], ['true', 'on']);
+  page.$('rounds-bar').querySelector('[data-rounds]')!.click();
+  assert.deepEqual(nodes(page).map((node) => node.className), [
+    'e e-state who-factory', 'e e-state who-factory', 'e e-prompt who-factory', 'e e-text who-implementer', 'e e-tool who-implementer', 'e e-result who-implementer',
+    'e e-state who-factory', 'e e-changes who-factory', 'e e-verdict who-claude', 'e e-text who-codex', 'e e-note who-factory',
+    'e e-prompt who-factory', 'e e-user who-you', 'e e-simplify who-claude', 'e e-prompt who-factory', 'e e-prompt who-mr',
+  ]);
   // Each entry: the local hh:mm, who (hidden for the same author's tool, text and result), the body.
   const parts = (k: string): string[] => (entryOf(page, k).children as FakeElement[]).map((child) => child.textContent);
   assert.deepEqual(parts('0'), ['12:00', 'State', 'Starting– → starting']);
   assert.deepEqual(parts('1'), ['12:00', 'State', 'The Implementer starts' + 'starting → working']);
   assert.deepEqual((entryOf(page, '3.1').children[1] as FakeElement).className, 'who cont');
   assert.deepEqual((entryOf(page, '5').children[1] as FakeElement).className, 'who cont');
-  assert.deepEqual((entryOf(page, '3.0').children[1] as FakeElement).className, 'who');
   assert.equal(parts('2')[2], 'The Implementer got the Task file /implement .software-factory/T-1.md prompt Task');
-  // Text as prose: `code` and **bold** as elements, never HTML.
-  const prose = byClass(entryOf(page, '3.0'), 'prose')[0]!;
-  assert.deepEqual([prose.textContent, prose.all().map((element) => `${element.tagName}:${element.textContent}`)], ['Working on it, now.', ['CODE:it', 'B:now']]);
   // The tool line: its verb, the rest and its joined result.
   const line = entryOf(page, '3.1').querySelector('button.line')!;
   assert.deepEqual([line.textContent, line.querySelector('.verb')!.textContent, line.querySelector('.out')!.className, line.getAttribute('title')], [
@@ -186,36 +266,107 @@ test('stream client: each entry type in order, with the separators, the local ti
   ]);
   assert.equal(parts('5')[2], 'Turn ended · 3 turns · 2 min · session $0.50');
   assert.equal(parts('6.0')[2], 'The Implementer finished; the reviews startworking → awaiting_review');
-  // The changes entry: the files as path links, Open these changes (c) and the Report toggle.
-  const changes = entryOf(page, '6.1');
-  assert.equal(byClass(changes, 'body')[0]!.textContent, 'Iteration 1 ended: 2 files changedOpen these changes csrc/a.tsREADME.mdReport');
-  assert.deepEqual(byClass(changes, 'pathlink').map((link) => [link.textContent, link.dataset.cfile, link.dataset.cit]), [['src/a.ts', 'src/a.ts', '1'], ['README.md', 'README.md', '1']]);
-  assert.deepEqual(byClass(changes, 'd').map((part) => part.textContent), ['src/']);
-  // The verdict: who and the iteration, the pill, the count, the summary (clamped) and the findings.
+  // The verdict as the reviewer wrote it: the summary clamped, every finding.
   const verdict = entryOf(page, '7');
-  assert.deepEqual([byClass(verdict, 'block')[0]!.className, byClass(verdict, 'bh')[0]!.textContent], ['block clamp', 'Claude review · iteration 1 asks for fixes2 notes']);
-  assert.deepEqual([byClass(verdict, 'verdict')[0]!.className, byClass(verdict, 'summary')[0]!.textContent], ['verdict fix', 'Two things.']);
-  assert.deepEqual(byClass(verdict, 'finding').map((finding) => (finding.children as FakeElement[]).map((child) => `${child.className}:${child.textContent}`)), [
-    ['fid:R1', 'sev sev-major:major', 'pathlink:src/a.ts', 'problem:Wrong.', 'expected:Expected: Right.'],
-    ['fid:#2', 'sev sev-nit:nit', 'pathlink:README.md', 'problem:Typo.'],
-  ]);
+  assert.deepEqual([byClass(verdict, 'block')[0]!.className, byClass(verdict, 'bh')[0]!.textContent, byClass(verdict, 'finding').length], ['block clamp', 'Claude review · round 1 asks for fixes2 notes', 2]);
   assert.equal(parts('8')[2], '(message withheld by the factory)');
-  assert.equal(parts('9')[2], 'notify failed: no webhook');
-  // The Fix section: its items as findings with their ledger ids, the full prompt behind a toggle.
-  const fix = byClass(entryOf(page, '10'), 'fixsec')[0]!;
-  assert.match(byClass(fix, 'bh')[0]!.textContent, /^Fix 1 sent to the Implementer 2 items with the Task file's change$/);
-  assert.equal(byClass(fix, 'summary')[0]!.textContent, "## Fix 1\n\nReview by Claude: Two things.");
-  assert.deepEqual(byClass(fix, 'finding').map((finding) => (finding.children as FakeElement[]).map((child) => child.textContent)), [
-    ['R1', 'major', 'src/a.ts', 'Wrong.', 'Expected: Right.'], ['R2', 'nit', 'README.md', 'Typo.', 'Expected: Fixed.'],
-  ]);
-  // Its links open the iteration the review was of.
-  assert.equal(byClass(fix, 'finding')[0]!.querySelector('.pathlink')!.dataset.cit, '1');
-  assert.deepEqual([byClass(entryOf(page, '11'), 'block')[0]!.className, parts('11')[2]], ['block you', 'Mind this.']);
-  assert.match(parts('12')[2]!, /^Simplification pass · iteration 2 1 suggestion, saves about 3 lines#1src\/guard\.tsThe second guard\.Why: The first one covers it\.saves about 3 lines$/);
+  assert.ok(buttonIn(byClass(entryOf(page, '10'), 'fixsec')[0]!, 'Show the full prompt') !== undefined);
   assert.equal(parts('13')[2], 'Continue where you stopped.');
   assert.equal(parts('14')[2], 'MR preparation started MR preparation for T-1 on main. prompt');
-  // Nothing on the page is an inline style.
-  assert.ok(page.$('stream').all().every((element) => element.getAttribute('style') === null));
+  // A page opened later keeps the switch; off again, it shows what the user reads.
+  const again = await openJob(job('working', { iteration: 1 }), shown, { 0: { entries: STREAM, next: STREAM.length, end: true } }, () => undefined, { held: false }, { localStorage });
+  assert.deepEqual(nodes(again).map((node) => node.dataset.k), ['14']);
+  assert.equal(again.$('rounds-bar').querySelector('[data-everything]')!.getAttribute('aria-checked'), 'true');
+  showEverything(again);
+  assert.equal(kept.get('sf-stream-show-everything'), 'off');
+});
+
+test('stream client: a Fix opens the next round once the round is published, whichever round its it names; a Fix sent again, a message before the publication and a continue stay; MR preparation and a conflict turn share one unnumbered group; a late verdict joins the round it read', async () => {
+  const prompt = (k: string, kind: string, extra: Record<string, unknown> = {}): Entry => ({ k, ts: at(Number(k.charCodeAt(0) - 96)), it: 1, who: 'factory', t: 'prompt', kind, text: `${kind} ${k}`, first: `${kind} ${k}`, task_changed: false, ...extra });
+  const changes = (k: string, it: number): Entry => ({ k, ts: at(Number(k.charCodeAt(0) - 96)), it, who: 'factory', t: 'changes', files: 1, paths: ['a.ts'] });
+  const user = (k: string): Entry => ({ k, ts: at(Number(k.charCodeAt(0) - 96)), it: 1, who: 'you', t: 'user', text: `Message ${k}.`, task_changed: false });
+  const entries: Entry[] = [
+    prompt('a', 'implement'), changes('b', 1),
+    // Fix 1 names the round it read (1), Fix 2 the round it opens (3).
+    prompt('c', 'fix', { fix_n: 1, it: 1, fix: '## Fix 1' }), prompt('d', 'fix', { fix_n: 1, it: 1, fix: '## Fix 1' }), user('e'), changes('f', 2),
+    prompt('g', 'fix', { fix_n: 2, it: 3, fix: '## Fix 2' }), prompt('h', 'continue'), changes('i', 3),
+    { k: 'j', ts: at(10), it: 3, who: 'codex', t: 'verdict', verdict: 'clean', effective: 'clean', summary: 'Fine.', items: [] },
+    user('k'),
+    { k: 'l', ts: at(12), it: 3, who: 'claude', t: 'verdict', verdict: 'fix', effective: 'fix', summary: 'One thing.', items: [{ severity: 'major', path: 'a.ts', problem: 'Wrong.', expected: 'Right.', id: 'R1' }] },
+    prompt('m', 'mr'), prompt('n', 'conflict'), prompt('o', 'continue'),
+    prompt('p', 'fix', { fix_n: 3, it: 4, fix: '## Fix 3' }),
+  ];
+  const page = await withEntries(job('working', { iteration: 3 }), detail(job('working', { iteration: 3 })), entries);
+  showEverything(page);
+  page.$('rounds-bar').querySelector('[data-rounds]')!.click();
+  assert.deepEqual(rounds(page).map((round) => [round.querySelector('.rname')!.textContent, round.querySelectorAll('li.e').map((node) => node.dataset.k).join('')]), [
+    ['Round 1', 'ab'], ['Round 2', 'cdef'], ['Round 3', 'ghijl'], ['Round 4', 'k'], ['MR preparation', 'mno'], ['Round 5', 'p'],
+  ]);
+  assert.equal(page.$('rounds-bar').querySelector('.rcount')!.textContent, '5 rounds · 0 stops · 2 messages to the job');
+  // Round 3's row: both verdicts of round 3.
+  assert.equal(headOf(page, 'Round 3').querySelector('.rchips')!.textContent, 'Claude: 1 to fixCodex ✓');
+  // The conflict turn's prompt, as the round shows it.
+  showEverything(page);
+  assert.equal(byClass(entryOf(page, 'n'), 'body')[0]!.textContent, 'The Implementer is asked to resolve the merge conflict conflict n');
+});
+
+test('stream client: a stop in a round marks its row (waiting for you while it is the live one) and counts in the line above; a Report\'s Done section gives a published round its summary', async () => {
+  const report = '# Report: T-1, iteration 1\n\n## Done\n\nThe greeting names the reader. It also says hello.\n\n## Checks\n\nnpm test: pass';
+  const entries: Entry[] = [IMPLEMENT, { k: '3', ts: at(5), it: 1, who: 'factory', t: 'changes', files: 1, paths: ['README.md'] },
+    { k: '4', ts: at(6), it: 1, who: 'factory', t: 'prompt', kind: 'fix', fix_n: 1, task_changed: false, text: 'Fix 1', first: 'Fix 1', fix: '## Fix 1' },
+    state('5', 'working', 'needs_human', 'max_turns', 'Turns.', 9)];
+  const row = stopped('max_turns', { iteration: 1 });
+  const page = await withEntries(row, detail(row), entries, (path) => (path === 'api/jobs/app/T-1/iterations/1/report' ? report : undefined));
+  await page.flush();
+  assert.deepEqual([headOf(page, 'Round 1').querySelector('.rsum')!.textContent, headOf(page, 'Round 2').querySelector('.rchips')!.textContent], ['The greeting names the reader.', 'waiting for you']);
+  assert.equal(page.$('rounds-bar').querySelector('.rcount')!.textContent, '2 rounds · 1 stop · 0 messages to the job');
+  // The Report is read once, and the round shows the Done section's first paragraph under its changes.
+  assert.equal(page.requests.filter((request) => request.path === 'api/jobs/app/T-1/iterations/1/report').length, 1);
+  headOf(page, 'Round 1').click();
+  assert.equal(byClass(entryOf(page, '3'), 'rdone')[0]!.textContent, 'The greeting names the reader. It also says hello.');
+  // The job goes on: the stop is history, the row says stopped; the resolution shows in the round.
+  page.streams.at(-1)!.emit('entries', { line: 4, entries: [state('6', 'needs_human', 'working', null, null, 10)] });
+  await update(page, job('working', { iteration: 1 }));
+  assert.equal(headOf(page, 'Round 2').querySelector('.rchips')!.textContent, 'stoppedworking');
+  assert.equal((entryOf(page, '6').children[2] as FakeElement).textContent, 'After the stop: The Implementer starts');
+});
+
+test('stream client: a job shown again reads its rounds\' Reports again: the page\'s cache is new, the Done summaries come back', async () => {
+  const report = '# Report: T-1, iteration 1\n\n## Done\n\nThe greeting names the reader.\n';
+  const reportPath = 'api/jobs/app/T-1/iterations/1/report';
+  const entries: Entry[] = [IMPLEMENT, { k: '3', ts: at(5), it: 1, who: 'implementer', t: 'text', text: 'Last words.' }, { k: '4', ts: at(6), it: 1, who: 'factory', t: 'changes', files: 1, paths: ['README.md'] }];
+  const row = job('awaiting_review', { iteration: 1 });
+  const page = await withEntries(row, detail(row), entries, (path) => (path === reportPath ? report : undefined));
+  await page.flush();
+  const summary = (): string => headOf(page, 'Round 1').querySelector('.rsum')!.textContent;
+  const asked = (): number => page.requests.filter((request) => request.path === reportPath).length;
+  assert.deepEqual([summary(), asked()], ['The greeting names the reader.', 1]);
+  // Another job, then this one again.
+  const other = { ...row, ticket: 'T-2', branch: 'T-2-demo' };
+  page.streams.at(-1)!.emit('jobs', { jobs: [row, other] });
+  page.location.hash = '#app/T-2';
+  page.window.dispatch('hashchange');
+  await page.flush();
+  page.location.hash = '#app/T-1';
+  page.window.dispatch('hashchange');
+  await page.flush();
+  assert.deepEqual([summary(), asked()], ['The greeting names the reader.', 2]);
+});
+
+test('stream client: a round\'s row is a button with its state in aria-expanded; the focus stays on it, and on Show everything, while new entries draw the Stream again', async () => {
+  const page = await withEntries(job('working', { iteration: 1 }), detail(job('working', { iteration: 1 })), STREAM);
+  const head = (): FakeElement => headOf(page, 'Round 1');
+  assert.deepEqual([head().tagName, head().dataset.round, head().getAttribute('aria-expanded')], ['BUTTON', 'r1', 'false']);
+  head().focus();
+  page.streams.at(-1)!.emit('entries', { line: 15, entries: [{ k: '15', ts: at(14), it: 2, who: 'mr', t: 'text', text: 'Writing it.' }] });
+  assert.deepEqual([page.document.activeElement === head(), headOf(page, 'MR preparation').querySelector('.rsum')!.textContent], [true, 'Writing it.']);
+  // A click (Enter or Space on the focused button) opens it; the focus stays.
+  head().click();
+  assert.deepEqual([head().getAttribute('aria-expanded'), page.document.activeElement === head()], ['true', true]);
+  const toggle = (): FakeElement => page.$('rounds-bar').querySelector('[data-everything]')!;
+  toggle().focus();
+  toggle().click();
+  assert.deepEqual([toggle().getAttribute('aria-checked'), page.document.activeElement === toggle()], ['true', true]);
 });
 
 test('stream client (SF-065): a prompt sent with images shows their names as one muted line under it; a prompt without images shows none', async () => {
@@ -229,7 +380,10 @@ test('stream client (SF-065): a prompt sent with images shows their names as one
   const images = (k: string): string[] => entryOf(page, k).all().filter((element) => element.className === 'muted fs12' && element.textContent.startsWith('Images:')).map((element) => element.textContent);
   assert.deepEqual(images('2'), ['Images: 1.png, form.gif']);
   assert.deepEqual(images('3'), ['Images: 1.png']);
-  assert.deepEqual(images('4'), []);
+  // The continue prompt shows with Show everything only, without images.
+  assert.equal(entryOf(page, '4') === undefined, true);
+  showEverything(page);
+  assert.deepEqual([images('2'), images('4')], [['Images: 1.png, form.gif'], []]);
 });
 
 test('stream client: the pages are read from line 0 until the end, then the live stream from the last next; a tool_result joins its tool by id in the same page, the next page and live', async () => {
@@ -240,18 +394,21 @@ test('stream client: the pages are read from line 0 until the end, then the live
   const page = await openJob(job('working'), detail(job('working')), pages);
   assert.deepEqual(page.requests.filter((request) => request.path.includes('/stream?')).map((request) => request.path), ['api/jobs/app/T-1/stream?from=0', 'api/jobs/app/T-1/stream?from=2']);
   assert.equal(page.streams.at(-1)!.url, 'api/stream?job=app%2FT-1&from=5');
+  // The last page came: the counts are no longer "loaded" ones. The tool calls show with Show everything.
+  assert.equal(page.$('rounds-bar').querySelector('.rcount')!.textContent, '1 round · 0 stops · 0 messages to the job');
+  assert.deepEqual([nodes(page).length, roundOf(page, 'Round 1').querySelector('.rempty')!.textContent], [0, 'Nothing to read in this round yet. Show everything lists each step.']);
+  showEverything(page);
   // No entry of its own for a result; a result without its tool is dropped.
   assert.deepEqual(nodes(page).map((node) => node.dataset.k), ['0.0', '1', '3']);
   const out = (k: string): FakeElement | null => entryOf(page, k).querySelector('.out');
   assert.deepEqual([out('0.0')!.textContent, out('0.0')!.className], ['→ 3 lines', 'out']);
   assert.deepEqual([out('1')!.textContent, out('1')!.className, entryOf(page, '1').className], ['→ failed: exit 2', 'out bad', 'e e-tool who-implementer err']);
   assert.equal(out('3'), null);
-  // Live: a result for a tool of the pages draws that one entry again; new entries append.
+  // Live: a result for a tool of the pages joins it; new entries append.
   const live = page.streams.at(-1)!;
-  const before = entryOf(page, '0.0');
   live.emit('entries', { line: 5, entries: [result('5', 'c', '7 lines')] });
   assert.equal(out('3')!.textContent, '→ 7 lines');
-  assert.equal(entryOf(page, '0.0'), before);
+  assert.deepEqual(nodes(page).map((node) => node.dataset.k), ['0.0', '1', '3']);
   live.emit('entries', { line: 6, entries: [tool('6.0', 'd', 'Edit b.ts'), result('6.1', 'd', '1 line')] });
   assert.deepEqual([nodes(page).map((node) => node.dataset.k), out('6.0')!.textContent], [['0.0', '1', '3', '6.0'], '→ 1 line']);
   // The expanded Output is the joined result.
@@ -271,10 +428,11 @@ test('stream client: the pages are read from line 0 until the end, then the live
   assert.equal(page.streams.at(-1)!.url, 'api/stream?job=app%2FT-1&from=8');
 });
 
-test('stream client: a page that cannot be read leaves the rest to the live stream; the view follows new entries only when it was at the bottom', async () => {
+test('stream client: a page that cannot be read leaves the rest to the live stream, the counts "loaded"; the view follows new entries only when it was at the bottom', async () => {
   const page = await openJob(job('working'), detail(job('working')), {}, (path) => (path.includes('/stream?') ? { not: 'a page' } : undefined));
   // A page without next: the live stream from line 0, every line from there.
   assert.equal(page.streams.at(-1)!.url, 'api/stream?job=app%2FT-1&from=0');
+  showEverything(page);
   const wrap = page.$('streamwrap');
   Object.assign(wrap, { scrollHeight: 1000, clientHeight: 100, scrollTop: 900 });
   page.streams.at(-1)!.emit('entries', { line: 0, entries: [state('0', null, 'starting')] });
@@ -283,12 +441,14 @@ test('stream client: a page that cannot be read leaves the rest to the live stre
   page.streams.at(-1)!.emit('entries', { line: 1, entries: [state('1', 'starting', 'working')] });
   assert.equal(wrap.scrollTop, 200);
   assert.deepEqual(nodes(page).map((node) => node.dataset.k), ['0', '1']);
+  assert.equal(page.$('rounds-bar').querySelector('.rcount')!.textContent, '1 round loaded · 0 stops · 0 messages to the job');
 });
 
 test('stream client: j and k select an entry, G the last; Enter and a click toggle a tool line; a long text is clamped at 8 lines with Show all', async () => {
   const long = Array.from({ length: 12 }, (_, index) => `line ${index + 1}`).join('\n');
   const entries = [state('0', null, 'starting'), tool('1', 't', 'Bash ls'), result('2', 't', '2 lines'), { k: '3', ts: at(4), it: 1, who: 'implementer', t: 'text', text: long }];
   const page = await withEntries(job('working'), detail(job('working')), entries);
+  showEverything(page);
   page.key('j');
   assert.deepEqual(sel(page), ['0']);
   page.key('j');
@@ -340,7 +500,8 @@ test('stream client: a path link opens Changes at its file and iteration; Open t
   };
   const get = (path: string): unknown => lists[path] ?? (path.includes('/file?') ? { kind: 'text', text: 'x\n' } : path.endsWith('/report') ? `# Report of ${path.split('/')[5]}` : undefined);
   const page = await withEntries(job('awaiting_review', { iteration: 2 }), shown, STREAM, get);
-  // The Report of the changes entry, behind its toggle.
+  // Round 1 opened: the Report of its changes entry, behind its toggle.
+  headOf(page, 'Round 1').click();
   buttonIn(entryOf(page, '6.1'), 'Report').click();
   await page.flush();
   assert.equal(byClass(entryOf(page, '6.1'), 'raw')[0]!.textContent, '# Report of 1\n');
@@ -364,19 +525,16 @@ test('stream client: a path link opens Changes at its file and iteration; Open t
   assert.deepEqual([page.$('cxview').value, shownFile()], ['all', 'README.md']);
 });
 
-test("stream client: the implement prompt's Task toggle shows the Task text and the Task check result, read once", async () => {
+test("stream client: the implement prompt's Task toggle shows the Task text, read once, without the Task check", async () => {
   const task = '---\nticket: T-1\n---\n# T-1: Demo\n<script>alert(1)</script>\n';
-  const check = {
-    check: { output: { verdict: 'not_ready', paraphrase: 'It adds a greeting.', findings: [{ severity: 'blocker', kind: 'gap', where: '§Goal', problem: 'Vague.', expected: 'Precise.' }], files: [] }, ended_at: '2026-11-01T09:00:00.000Z', model: null, error: null },
-    stale: false, running: false,
-  };
-  const get = (path: string): unknown => (path === 'api/tickets/app/T-1/task' ? task : path === 'api/tickets/app/T-1/check' ? check : undefined);
+  const get = (path: string): unknown => (path === 'api/tickets/app/T-1/task' ? task : undefined);
   const page = await withEntries(job('working'), detail(job('working')), [IMPLEMENT], get);
   assert.equal(page.requests.filter((request) => request.path.startsWith('api/tickets/')).length, 0);
   buttonIn(entryOf(page, '2'), 'Task').click();
   await page.flush();
   const entry = entryOf(page, '2');
-  assert.match(byClass(entry, 'task-check')[0]!.textContent, /^Task check: not ready: 1 blocker, 0 major · 2026-11-01 11:00:00 · checked by Claude \(default model, effort unknown\)ParaphraseIt adds a greeting\.Findingsblocker \(1\)gap §Goal: Vague\. Expected: Precise\.$/);
+  // The check is the progress strip's Plan step: neither read nor shown here.
+  assert.deepEqual([byClass(entry, 'task-check').length, page.requests.filter((request) => request.path === 'api/tickets/app/T-1/check').length], [0, 0]);
   const text = byClass(entry, 'doc')[0]!;
   assert.equal(text.textContent, `${task}\n`);
   assert.deepEqual(text.all().filter((node) => node.className === 'heading').map((node) => node.textContent), ['# T-1: Demo\n']);
@@ -398,7 +556,7 @@ const E2E_UNAVAILABLE_MESSAGE = "the backend did not answer on port 8080.\nThe w
 
 const STOPS: Array<[string, Record<string, unknown>, Record<string, unknown>, 'Your decision' | 'Stopped', string, RegExp, string[]]> = [
   ['simplify_offered', { iteration: 1, stop: { items: [SUGGESTION], saves_lines: 3 } }, { iterations: [iteration(1, { review: CLEAN, simplify: SIMPLIFY })] }, 'Your decision',
-    'The simplification pass suggests 1 change (saves about 3 lines). Simplify or skip.', /^#1src\/guard\.tsThe second guard\.Why: The first one covers it\.saves about 3 lines$/, ['Simplify', 'Skip', 'Send', 'Abort…']],
+    'The simplification pass suggests 1 change (saves about 3 lines). Skip here, or run sf simplify.', /^#1src\/guard\.tsThe second guard\.Why: The first one covers it\.saves about 3 lines$/, ['Skip', 'Send', 'Abort…']],
   ['escalated', { stop: { items: [{}], saves_lines: null } }, { ledger: [ledgerEntry('R1', 'escalated', { response: 'Which language?' }), ledgerEntry('R2', 'fixed')] }, 'Your decision',
     'The Implementer asks you about 1 finding. Answer each: Accept risk or Must fix.', /^R1majorREADME\.mdProblem of R1\.The Implementer asks: Which language\?Accept riskMust fix$/, ['Send', 'Abort…']],
   ['review_disputed', { stop: { items: [{}], saves_lines: null } }, {
@@ -492,9 +650,12 @@ test('stream client: the stop block of every needs_human code: its label (a deci
     assert.equal((block.children[0] as FakeElement).children.at(-1)!.textContent, code, name);
     assert.equal((block.children[1] as FakeElement).textContent, sentence, name);
     assert.match((block.children as FakeElement[]).slice(2).map((child) => child.textContent).join(''), inline, name);
-    assert.deepEqual(labels(page), buttons, name);
-    assert.equal(acts(page)[0]!.className, buttons[0] === 'Abort…' ? 'btn danger' : 'btn primary', name);
-    assert.equal(act(page, 'Abort…').className, 'btn danger', name);
+    // Restart… and Abort… are the header's Job ▾, in the stop's own words; the composer has the rest, the first primary.
+    const own: string[] = buttons.filter((label) => label === 'Restart…' || label === 'Abort…');
+    assert.deepEqual(labels(page), buttons.filter((label) => !own.includes(label)), name);
+    assert.equal(acts(page)[0]?.className, own.length === buttons.length ? undefined : 'btn primary', name);
+    assert.deepEqual(page.$('jhead').querySelectorAll('.job-menu [role="menuitem"]').map((item) => [item.textContent, item.className]),
+      own.map((label) => [label, label === 'Abort…' ? 'ho-item danger' : 'ho-item']), name);
     // The composer says the sentence too; the header the code beside the title.
     assert.equal(page.$('composer-sentence').children[0]!.textContent, sentence, name);
     // An earlier stop is a plain stop block with its message, never the live one.
@@ -569,18 +730,22 @@ test('stream client (SF-203, Fix 1): under a written explanation the findings of
   }
 });
 
-test('stream client (SF-203): a simplify_offered stop under a written explanation keeps its suggestions (with their file buttons) in sight and Simplify and Skip in the composer; Details holds the sentence and the raw message', async () => {
+test('stream client (SF-203): a simplify_offered stop under a written explanation keeps its suggestions (with their file buttons) in sight and Skip, primary, in the composer (no Simplify: sf simplify only); Details holds the sentence and the raw message', async () => {
   const row = stopped('simplify_offered', { iteration: 1, stop: { items: [SUGGESTION], saves_lines: 3 } });
   const page = await withEntries(row, detail(row, { iterations: [iteration(1, { review: CLEAN, simplify: SIMPLIFY })], explanation: explanationOf(row) }), [state('2', 'working', 'needs_human', 'simplify_offered', 'x', 9)]);
   const block = page.$('stopblock');
   assert.deepEqual(children(block).map((child) => child.className), ['bh', 'explain', 'findings', 'linkish']);
   assert.match(children(block)[2]!.textContent, /^#1src\/guard\.tsThe second guard\.Why: The first one covers it\.saves about 3 lines$/);
   assert.ok(byClass(block, 'pathlink').length === 1);
-  assert.deepEqual(labels(page), ['Simplify', 'Skip', 'Send', 'Abort…']);
-  buttonIn(block, 'Details').click();
+  assert.deepEqual(acts(page).map((node) => [node.textContent, node.className]), [['Skip', 'btn primary'], ['Send', 'btn']]);
+  // Skip asks first, its suggestions listed for a follow-up.
+  act(page, 'Skip').click();
+  assert.deepEqual([page.$('confirm-ok').textContent, page.$('confirm-items-title').textContent], ['Skip and prepare the MR', 'Suggestions of the simplification pass (1):']);
+  page.$('confirm-cancel').click();
+  buttonIn(page.$('stopblock'), 'Details').click();
   await page.flush();
   const more = byClass(page.$('stopblock'), 'stop-details')[0]!;
-  assert.deepEqual(children(more).map((child) => child.textContent), ['The simplification pass suggests 1 change (saves about 3 lines). Simplify or skip.', 'The first line.\nThe second line.']);
+  assert.deepEqual(children(more).map((child) => child.textContent), ['The simplification pass suggests 1 change (saves about 3 lines). Skip here, or run sf simplify.', 'The first line.\nThe second line.']);
 });
 
 test('stream client (SF-128): a test run is one entry, running and then its result joined by run, its output behind the toggle; an Accept shows on its own; the Accept confirmation names the command', async () => {
@@ -596,6 +761,9 @@ test('stream client (SF-128): a test run is one entry, running and then its resu
   live.emit('entries', { line: 1, entries: [ended] });
   assert.deepEqual([nodes(page).map((node) => node.dataset.k), line('0')], [['0'], 'Tests failed (exit 1) after 2 min']);
   assert.equal(byClass(entryOf(page, '0'), 'more').length, 0);
+  // The output's last lines are Show everything's.
+  assert.equal(entryOf(page, '0').querySelector('button.line'), null);
+  showEverything(page);
   entryOf(page, '0').querySelector('button.line')!.click();
   assert.deepEqual(byClass(entryOf(page, '0'), 'more')[0]!.children.map((child) => child.textContent), ['Output, its last lines', 'not ok 2']);
   // Other outcomes, and a result without its run (the Accept) as an entry of its own.
@@ -664,6 +832,48 @@ test('stream client: the stop moves with the job: it is live only while the job 
   assert.equal(entryOf(page, '2').querySelector('#stopblock'), null);
 });
 
+test('stream client: a live redraw keeps the focus on the Stream\'s control it was on: a settle button, a file link, a note\'s box with its text and its selection', async () => {
+  const row = stopped('escalated', { stop: { items: [{}, {}], saves_lines: null } });
+  const ledger = [ledgerEntry('R1', 'escalated', { response: 'Which language?' }), ledgerEntry('R2', 'escalated', { response: 'Which file?' })];
+  const page = await withEntries(row, detail(row, { ledger }), [state('2', 'working', 'needs_human', 'escalated', 'x', 9)]);
+  const finding = (id: string): FakeElement => page.$('stopblock').all().find((element) => element.dataset.id === id)!;
+  // The focus as its finding's id and its text or note, so a failure prints a string.
+  const focused = (): string => {
+    const active = page.document.activeElement;
+    return active === null ? '' : `${active.closest('[data-id]')?.dataset.id ?? '-'} ${active.tagName} ${active.dataset.note ?? active.dataset.cfile ?? active.textContent}`;
+  };
+  let line = 10;
+  const live = async (): Promise<void> => {
+    line += 1;
+    page.streams.at(-1)!.emit('entries', { line, entries: [{ k: String(line), ts: at(line), it: 1, who: 'factory', t: 'note', text: `Line ${line}.` }] });
+    await page.flush();
+  };
+  buttonIn(finding('R2'), 'Must fix').focus();
+  await live();
+  assert.equal(focused(), 'R2 BUTTON Must fix');
+  finding('R2').querySelector('.pathlink')!.focus();
+  await live();
+  assert.equal(focused(), 'R2 BUTTON README.md');
+  // A note's box: its text (kept by the page) and its selection come back with the focus.
+  const proto = Object.getPrototypeOf(finding('R1').querySelector('input')!) as { setSelectionRange?: (start: number, end: number) => void };
+  proto.setSelectionRange = function (this: { selectionStart?: number; selectionEnd?: number }, start: number, end: number) {
+    Object.assign(this, { selectionStart: start, selectionEnd: end });
+  };
+  try {
+    const note = finding('R1').querySelector('input')!;
+    note.value = 'English only.';
+    note.dispatch('input');
+    note.focus();
+    Object.assign(note, { selectionStart: 3, selectionEnd: 7 });
+    await live();
+    const box = finding('R1').querySelector('input')! as FakeElement & { selectionStart?: number; selectionEnd?: number };
+    assert.deepEqual([focused(), box.value, box.selectionStart, box.selectionEnd, page.document.activeElement === note], ['R1 INPUT R1', 'English only.', 3, 7, false]);
+  } finally {
+    delete proto.setSelectionRange;
+  }
+  assert.equal(entryOf(page, String(line)) !== undefined, true);
+});
+
 test('stream client (SF-129): the composer shows the actions it receives, in their order, off with the received reason; the stop block offers settling for settle_ids only; pending and unresolved win over a received \'\'', async () => {
   // A row whose actions no rule of the page would give a working job: the page renders them.
   const fed = (extra: Record<string, unknown> = {}): Row => ({
@@ -677,8 +887,11 @@ test('stream client (SF-129): the composer shows the actions it receives, in the
   const row = fed();
   const page = await openJob(row, plain(row), {}, () => undefined, control);
   assert.deepEqual(acts(page).map((node) => [node.textContent, node.className, node.disabled, node.getAttribute('title')]), [
-    ['Retry', 'btn primary', false, null], ['Send', 'btn', true, 'write a message first.'], ['Abort…', 'btn danger', true, 'the server says no.'],
+    ['Retry', 'btn primary', false, null], ['Send', 'btn', true, 'write a message first.'],
   ]);
+  // Abort is Job ▾'s: off as the server says, so Job ▾ is off with its reason.
+  const jobToggle = page.$('jhead').querySelector('[data-jobmenu]')!;
+  assert.deepEqual([jobItems(page), jobToggle.disabled, jobToggle.getAttribute('title')], [[], true, 'the server says no.']);
   // Pending wins over the received '': Retry waits for its outcome.
   control.held = true;
   act(page, 'Retry').click();
@@ -703,36 +916,38 @@ test('stream client (SF-129): the composer shows the actions it receives, in the
   assert.deepEqual([buttonIn(finding('R2'), 'Accept risk').disabled, buttonIn(finding('R2'), 'Must fix').disabled], [false, false]);
 });
 
-test('stream client: the composer per state: its sentence, its message box and its actions, primary first; a disabled action has its reason as title', async () => {
+test('stream client: the composer per state: its sentence, its message box and its actions, primary first, the job\'s own ones in Job ▾ (available ones only); a disabled action has its reason as title', async () => {
   const mr = (state: string) => ({ number: 7, url: 'https://github.com/o/r/pull/7', state });
-  const cases: Array<[Row, string[], 'shown' | 'hidden' | 'disabled', string]> = [
-    [job('starting', { iteration: 0 }), ['Send', 'Pause', 'Abort…'], 'disabled', 'The worktree is being created and the Implementer starts.'],
-    [job('working'), ['Send', 'Pause', 'Abort…'], 'shown', 'The Implementer is working on iteration 2.'],
-    [job('awaiting_review'), ['Send', 'Pause', 'Abort…'], 'shown', 'Claude and Codex are reviewing iteration 1.'],
-    [job('preparing_mr'), ['Abort…'], 'disabled', 'Writing the MR text.'],
-    [job('paused', { paused: { from: 'working', step: 'turn', at: at(5) }, task_changed: true }), ['Resume', 'Restart…', 'Abort…'], 'shown',
+  const cases: Array<[Row, string[], string[], 'shown' | 'hidden' | 'disabled', string]> = [
+    [job('starting', { iteration: 0 }), ['Send'], ['Stop…'], 'disabled', 'The worktree is being created and the Implementer starts.'],
+    [job('working'), ['Send'], ['Pause', 'Stop…'], 'shown', 'The Implementer is working on iteration 2.'],
+    [job('awaiting_review'), ['Send'], ['Pause', 'Stop…'], 'shown', 'Claude and Codex are reviewing iteration 1.'],
+    [job('preparing_mr'), [], ['Stop…'], 'disabled', 'Writing the MR text.'],
+    [job('paused', { paused: { from: 'working', step: 'turn', at: at(5) }, task_changed: true }), [], ['Resume', 'Restart…', 'Stop…'], 'shown',
       'Paused by you during iteration 2. Resume continues the same session (with your message, if you write one below); Restart starts the ticket again from its current Task file.'],
-    [job('paused', { paused: { from: 'awaiting_review', step: 'review', at: at(5) } }), ['Resume', 'Restart…', 'Abort…'], 'disabled',
+    [job('paused', { paused: { from: 'awaiting_review', step: 'review', at: at(5) } }), [], ['Resume', 'Restart…', 'Stop…'], 'disabled',
       'Paused by you during iteration 1. Resume runs it again; Restart starts the ticket again from its current Task file.'],
-    [job('pushed'), ['Create merge request', 'Refresh MR status', 'Merged — archive', 'Archive'], 'hidden', 'Pushed at 12:05.'],
-    [job('pushed', { mr: mr('closed') }), ['Create merge request', 'Refresh MR status', 'Merged — archive', 'Archive'], 'hidden', 'Pushed at 12:05.'],
-    [job('pushed', { mr: mr('open') }), ['Merge…', 'Refresh MR status', 'Merged — archive', 'Archive'], 'hidden', 'Pushed at 12:05.'],
-    [job('pushed', { mr: mr('merged') }), ['Refresh MR status', 'Merged — archive', 'Archive'], 'hidden', 'Pushed at 12:05.'],
-    [job('aborted'), ['Restart…', 'Archive'], 'hidden', 'Aborted by you. The branch stays.'],
-    [job('failed', { error: { code: 'start_failed', message: 'Git failed.' } }), ['Restart…', 'Archive'], 'hidden', 'Failed.'],
+    [job('pushed'), ['Create merge request', 'Refresh MR status', 'Merged — archive'], ['Archive…'], 'hidden', 'Pushed at 12:05.'],
+    [job('pushed', { mr: mr('closed') }), ['Create merge request', 'Refresh MR status', 'Merged — archive'], ['Archive…'], 'hidden', 'Pushed at 12:05.'],
+    [job('pushed', { mr: mr('open') }), ['Merge…', 'Refresh MR status', 'Merged — archive'], ['Archive…'], 'hidden', 'Pushed at 12:05.'],
+    [job('pushed', { mr: mr('merged') }), ['Refresh MR status', 'Merged — archive'], ['Archive…'], 'hidden', 'Pushed at 12:05.'],
+    [job('aborted'), [], ['Restart…', 'Archive…'], 'hidden', 'Aborted by you. The branch stays.'],
+    [job('failed', { error: { code: 'start_failed', message: 'Git failed.' } }), [], ['Restart…', 'Archive…'], 'hidden', 'Failed.'],
   ];
   const page = await openJob(job('working'));
-  for (const [row, buttons, box, sentence] of cases) {
+  for (const [row, buttons, own, box, sentence] of cases) {
     await update(page, row);
     const name = `${row.state} ${JSON.stringify(row.mr)}`;
-    assert.deepEqual(labels(page), buttons, name);
+    assert.deepEqual([labels(page), jobItems(page)], [buttons, own], name);
     assert.equal(page.$('composer-sentence').children[0]!.textContent, sentence, name);
     const msg = page.$('msg');
     assert.equal(box === 'hidden' ? msg.hidden : box === 'disabled' ? msg.disabled : !msg.hidden && !msg.disabled, true, name);
-    // One primary, first; none on a finished job, nor when Abort is the only action.
-    const primary = !['pushed', 'aborted', 'failed'].includes(row.state) && buttons[0] !== 'Abort…';
+    // One primary, first; none on a finished job.
+    const primary = buttons.length > 0 && !['pushed', 'aborted', 'failed'].includes(row.state);
     assert.equal(acts(page).filter((node) => node.className.includes('primary')).length, primary ? 1 : 0, name);
-    assert.equal(acts(page)[0]!.className, primary ? 'btn primary' : buttons[0] === 'Abort…' ? 'btn danger' : 'btn', name);
+    assert.equal(acts(page)[0]?.className, buttons.length === 0 ? undefined : primary ? 'btn primary' : 'btn', name);
+    // A paused job's Resume beside Job ▾ too.
+    assert.equal(page.document.getElementById('resume-button')?.textContent, row.state === 'paused' ? 'Resume' : undefined, name);
   }
   // A job ready for review: the chip and its line in place of the bold sentence; #acts holds Send
   // and Quick fix only (SF-313-3), in .crow, hidden until Ask for a change; the ready panel's row,
@@ -751,7 +966,8 @@ test('stream client: the composer per state: its sentence, its message box and i
   assert.equal(page.$('composer-sentence').children[0]!.textContent, 'In your checkout on T-1-demo.');
   assert.deepEqual([labels(page), page.$('composer').querySelector('.crow')!.hidden, page.$('msg').disabled], [[], true, false]);
   assert.deepEqual(page.$('handover-panel').querySelectorAll('button').map((node) => node.textContent),
-    ['More ▾', 'Take it backYour checkout returns to how it was; the job stays ready.', 'Refresh MR status', 'Abort the job…', 'I opened the MR', 'Merged — archive', 'Push and open the MR…', 'Ask for changes', 'Quick fix']);
+    ['More ▾', 'Take it backYour checkout returns to how it was; the job stays ready.', 'Refresh MR status', 'I opened the MR', 'Merged — archive', 'Push and open the MR…', 'Ask for changes', 'Quick fix']);
+  assert.deepEqual(jobItems(page), ['Stop…']);
   // The merge request line of a pushed job, a link to its https URL.
   await update(page, job('pushed', { mr: mr('open') }));
   assert.equal(page.$('mr-line').textContent, 'Merge request #7 (open): https://github.com/o/r/pull/7');
@@ -766,7 +982,8 @@ test('stream client: the composer per state: its sentence, its message box and i
   page.$('msg').dispatch('input');
   assert.deepEqual([act(page, 'Send').disabled, act(page, 'Send').getAttribute('title')], [false, null]);
   await update(page, job('starting', { iteration: 0 }));
-  assert.equal(act(page, 'Pause').getAttribute('title'), 'only while the Implementer works or the reviewers review.');
+  // Pause does not apply to a starting job: Job ▾ leaves it out.
+  assert.deepEqual(jobItems(page), ['Stop…']);
   assert.match(act(page, 'Send').getAttribute('title')!, /^messages need working, awaiting_review, needs_human, ready_for_human_review or handed_over; the job is starting\.$/);
   await update(page, job('pushed', { mr_host: { host: 'github', reason: 'SF_GITHUB_TOKEN is not set' } }));
   assert.deepEqual([act(page, 'Create merge request').disabled, act(page, 'Create merge request').getAttribute('title')], [true, 'SF_GITHUB_TOKEN is not set.']);
@@ -785,8 +1002,8 @@ test('stream client: the composer per state: its sentence, its message box and i
 test('stream client: each confirmation opens inline in the composer before it posts; Cancel posts nothing; Confirm posts its body once', async () => {
   const withMr = { mr: { number: 7, url: 'https://github.com/o/r/pull/7', state: 'open' } };
   const cases: Array<[Row, Record<string, unknown>, string, string, string, Array<[string, unknown]>, (page: Page) => void]> = [
-    [job('working'), {}, 'Abort…', 'Abort app/T-1?', 'Abort, keep the worktree', [['abort', { discard: false }]], () => undefined],
-    [job('working'), {}, 'Abort…', 'Abort app/T-1?', 'Abort and discard the branch', [['abort', { discard: true }]], (page) => {
+    [job('working'), {}, 'Stop…', 'Stop app/T-1?', 'Stop, keep the worktree', [['abort', { discard: false }]], () => undefined],
+    [job('working'), {}, 'Stop…', 'Stop app/T-1?', 'Stop and discard the branch', [['abort', { discard: true }]], (page) => {
       assert.equal(page.$('discard-label').hidden, false);
       page.$('discard').checked = true;
       page.$('discard').dispatch('change');
@@ -821,9 +1038,6 @@ test('stream client: each confirmation opens inline in the composer before it po
       assert.match(page.$('confirm-text').textContent, /^Skips the simplification/);
       assert.equal(page.$('confirm-items-list').textContent, 'src/guard.ts: The second guard. Why: The first one covers it. (about 3 lines)');
     }],
-    [stopped('simplify_offered', {}), { iterations: [iteration(1, { review: CLEAN, simplify: SIMPLIFY })] }, 'Simplify', 'Simplify app/T-1?', 'Simplify', [['simplify', {}]], (page) => {
-      assert.equal(page.$('confirm-items-title').textContent, 'Suggestions of the simplification pass (1):');
-    }],
     [job('ready_for_human_review'), { mr_title: 'feat(T-1): Demo' }, 'Create merge request', 'Create merge request app/T-1?', 'Create the merge request', [['mr-create', {}]], (page) => {
       assert.match(page.$('confirm-text').textContent, /^Pushes branch T-1-demo to origin as Approve does, then opens a merge request on GitHub from T-1-demo into main, titled “feat\(T-1\): Demo”/);
     }],
@@ -852,7 +1066,7 @@ test('stream client: each confirmation opens inline in the composer before it po
   }
 });
 
-test('stream client: Send, Tell it to go on ("Go on." for an empty box), Ctrl+Enter, Pause, Resume with the message, Retry review and Refresh MR status post at once, Archive after its confirmation', async () => {
+test('stream client: Send, Tell it to go on ("Go on." for an empty box where the job offers it), Ctrl+Enter, Pause, Resume with the message, Retry review and Refresh MR status post at once, Archive after its confirmation', async () => {
   const page = await openJob(stopped('max_turns', {}));
   act(page, 'Tell it to go on').click();
   await page.flush();
@@ -868,8 +1082,12 @@ test('stream client: Send, Tell it to go on ("Go on." for an empty box), Ctrl+En
   await page.flush();
   assert.equal(page.$('msg').value, '');
 
-  // Ctrl+Enter in the message box sends; Enter alone does not.
+  // Ctrl+Enter in the message box sends; Enter alone does not; an empty box sends nothing where Tell it to go on is not offered.
   await update(page, job('working'));
+  page.$('msg').focus();
+  page.key('Enter', { ctrlKey: true });
+  await page.flush();
+  assert.deepEqual([posts(page).length, act(page, 'Send').disabled], [2, true]);
   page.$('msg').value = 'Look at a.ts.';
   page.$('msg').dispatch('input');
   page.$('msg').focus();
@@ -914,17 +1132,30 @@ test('stream client: Send, Tell it to go on ("Go on." for an empty box), Ctrl+En
   await page.flush();
   assert.equal(page.$('mr-status-line').textContent, 'On the host: #7 open, mergeable, checks: 2 passed.');
   // Archive asks first (SF-192): posted from its confirmation only.
-  act(page, 'Archive').click();
+  act(page, 'Archive…').click();
   await page.flush();
-  assert.deepEqual([page.$('confirm').hidden, page.$('confirm-text').textContent, sent(page)[7]], [false, 'Archive the job: its worktree is removed and it leaves the board. The branch and its commits stay.', undefined]);
+  assert.deepEqual([page.$('confirm').hidden, page.$('confirm-text').textContent, sent(page)[7]], [false, 'Archives the job: its worktree is removed and T-1 leaves the board. The branch T-1-demo and its commits stay.', undefined]);
   page.$('confirm-ok').click();
   await page.flush();
   assert.deepEqual(sent(page)[7], ['archive', {}]);
+
+  // Where the job offers Tell it to go on, Send with an empty box sends "Go on." too, Ctrl+Enter alike.
+  const offered = await openJob(stopped('gate_rounds', { claude_review: false }));
+  assert.deepEqual([act(offered, 'Send').disabled, act(offered, 'Send').getAttribute('title')], [false, null]);
+  act(offered, 'Send').click();
+  await offered.flush();
+  assert.deepEqual(sent(offered), [['say', { message: 'Go on.' }]]);
+  posts(offered)[0]!.respond(200, { ok: true, result: { state: 'working', queued: false } });
+  await offered.flush();
+  offered.$('msg').focus();
+  offered.key('Enter', { ctrlKey: true });
+  await offered.flush();
+  assert.deepEqual(sent(offered)[1], ['say', { message: 'Go on.' }]);
 });
 
 test('stream client: Escape closes an open confirmation, then goes back to the view that opened the job (the Home for its link)', async () => {
   const page = await openJob(job('working'));
-  act(page, 'Abort…').click();
+  act(page, 'Stop…').click();
   assert.equal(page.$('confirm').hidden, false);
   page.key('Escape');
   assert.deepEqual([page.$('confirm').hidden, page.$('job').hidden], [true, false]);
@@ -950,12 +1181,14 @@ test('stream client: an unknown outcome shows its warning; Refresh state shows o
   assert.equal(reads().length, before + 1);
   assert.match(page.$('action-doubt').textContent, /^The request failed \(Failed to fetch\)\. Its outcome is unknown: the state is being refreshed/);
   assert.equal(page.$('refresh-button').hidden, true);
-  assert.deepEqual([act(page, 'Abort…').disabled, act(page, 'Abort…').getAttribute('title')], [true, "the last action's outcome is unknown; waiting for the current state."]);
+  // Job ▾ is off with the reason: none of its actions applies until the state is read.
+  const jobToggle = (): FakeElement => page.$('jhead').querySelector('[data-jobmenu]')!;
+  assert.deepEqual([jobItems(page), jobToggle().disabled, jobToggle().getAttribute('title')], [[], true, "the last action's outcome is unknown; waiting for the current state."]);
   reads().at(-1)!.fail();
   await page.flush();
   assert.match(page.$('action-doubt').textContent, /and the current state could not be loaded \(Failed to fetch\)\. The controls stay off until it is: use Refresh state/);
   assert.equal(page.$('refresh-button').hidden, false);
-  assert.equal(act(page, 'Pause').getAttribute('title'), "the last action's outcome is unknown and the current state could not be loaded.");
+  assert.equal(jobToggle().getAttribute('title'), "the last action's outcome is unknown and the current state could not be loaded.");
   // Refresh state reads it again; its answer lifts the hold, the warning stays.
   page.$('refresh-button').click();
   await page.flush();

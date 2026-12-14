@@ -25,9 +25,10 @@ import type { WorkspaceLookup } from './setup-display.js';
 import type { CheckSummary } from './task-check.js';
 import { turnLimitLine } from './turn-limit.js';
 import { mayTouch, parseFrontMatter, taskScope, taskSha256 } from './task-file.js';
-import { type JobFacts, jobActions, NO_FACTS, settleEntries, type StopCode, stopFields } from './stops.js';
+import { type JobActions, type JobFacts, jobActions, NO_FACTS, settleEntries, type StopCode, stopFields } from './stops.js';
 import { jobEngine, runEngine } from './execution/workflow-dispatch.js';
-import { type LandingRecord, type LandingStatus, listLandings, OWNING_STATUSES } from './execution/auto-land.js';
+import { type LandingRecord, type LandingStatus, listLandings, OWNING_STATUSES, ticketLandingOwner } from './execution/auto-land.js';
+import { stepsFacts } from './dashboard-strip.js';
 import { visionPages } from './vision.js';
 import { shortInput } from './watch.js';
 
@@ -137,7 +138,8 @@ async function taskChangedOf(setup: DashboardSetup, job: Job): Promise<boolean |
 // claude_review: whether the Claude review runs on the job (absent in job.json: true); progress: progressFor.
 // From src/stops.ts: stop_code, stop_kind and stop_group, the canonical row of a needs_human
 // job's stop (null in any other state); actions, the actions the job page shows in order;
-// availability, every action's '' or why it is off. The page renders them and decides no rule.
+// availability, every action's '' or why it is off, without Simplify (sf simplify only: Skip
+// becomes the primary action at the simplification's offer). The page renders them and decides no rule.
 // home_user_only: homeUserOnly.
 function jobSummary(job: Job, counts: { files: number; undeclared: number; deleted: number }, mrHost: MrHost, taskChanged: boolean | null, facts: JobFacts, progress: Progress | null) {
   const now = new Date();
@@ -149,8 +151,17 @@ function jobSummary(job: Job, counts: { files: number; undeclared: number; delet
     fixes: job.fixes, gate_fixes: job.gate_fixes, gate_tokens: job.gate_tokens, ...counts,
     mr: job.mr, mr_host: mrHost, paused: job.paused ?? null, limit: job.limit ?? null, task_changed: taskChanged, turn_limit: turnLimitLine(job) ?? null,
     handover: job.handover ?? null, handoff_skipped: job.handoff_skipped ?? null, claude_review: claudeReviews(job), progress,
-    ...stop, ...jobActions(job, facts, now), home_user_only: homeUserOnly(job, stop.stop_code, facts, now),
+    ...stop, ...withoutSimplify(jobActions(job, facts, now)), home_user_only: homeUserOnly(job, stop.stop_code, facts, now),
   };
+}
+
+// The job's actions without Simplify: dropped from the list (the next one primary when it was) and
+// from the availability. Exported for the tests' served jobs (test/support/dashboard-client.ts).
+export function withoutSimplify({ actions, availability }: JobActions) {
+  const dropped = actions.find((shown) => shown.action === 'simplify');
+  const listed = actions.filter((shown) => shown !== dropped);
+  const { simplify: _simplify, ...kept } = availability;
+  return { actions: listed.map((shown, index) => (dropped?.primary === true && index === 0 && !shown.danger ? { ...shown, primary: true } : shown)), availability: kept };
 }
 
 // The stops a coordinator never answers for the user (docs/adr/0006-workflow-engine.md: accepting
@@ -184,11 +195,15 @@ async function progressFor(jobs: JobStore, job: Job): Promise<Progress | null> {
 // What the rules of a job's actions read (src/stops.ts): for a needs_human job its ledger and the
 // last iteration's Claude review and gate; for every job the workspace's Git host and whether it
 // hands its jobs over (handsOver), and the engine of the job's run as its claim froze it (engine:
-// a workflow job's unavailable check offers no Accept). Only the stopped jobs cost the extra reads.
-async function ruleFacts(jobs: JobStore, job: Job, mrHost: MrHost, handsOver: boolean): Promise<JobFacts> {
+// a workflow job's unavailable check offers no Accept), and whether the automatic landing owns its
+// ticket (landing: the fence of Archive and Merged — archive, from one listLandings read of the
+// payload). Only the stopped jobs cost the extra reads.
+async function ruleFacts(jobs: JobStore, job: Job, mrHost: MrHost, handsOver: boolean, landings: Listed): Promise<JobFacts> {
   const engine = runEngine(jobEngine, job);
+  const owner = ticketLandingOwner(landings, job.workspace, job.ticket);
+  const landing = owner === 'unresolved' ? 'unresolved' : owner === undefined ? null : 'owned';
   if (job.state !== 'needs_human') {
-    return { ...NO_FACTS, mrHost, handsOver, engine };
+    return { ...NO_FACTS, mrHost, handsOver, engine, landing };
   }
   const last = job.iteration >= 1;
   return {
@@ -198,8 +213,12 @@ async function ruleFacts(jobs: JobStore, job: Job, mrHost: MrHost, handsOver: bo
     mrHost,
     handsOver,
     engine,
+    landing,
   };
 }
+
+// The landing records of one listLandings read (src/execution/auto-land.ts).
+type Listed = Awaited<ReturnType<typeof listLandings>>;
 
 // The Now line reads at most this much of the end of events.jsonl; the tool calls are counted in
 // chunks of TOOL_CALL_CHUNK_BYTES.
@@ -429,7 +448,8 @@ export async function jobsPayload(jobs: JobStore, setup: DashboardSetup, actions
   const list = [];
   const hosts = new Map<string, MrHost>();
   const handsOverBy = new Map<string, boolean>();
-  const { records: landingRecords } = await listLandings(dirname(jobs.root));
+  const listed = await listLandings(dirname(jobs.root));
+  const landingRecords = listed.records;
   for (const job of await jobs.list()) {
     if (!hosts.has(job.workspace)) {
       hosts.set(job.workspace, await mrHostOf(actions, job.workspace));
@@ -439,7 +459,7 @@ export async function jobsPayload(jobs: JobStore, setup: DashboardSetup, actions
     const host = hosts.get(job.workspace)!;
     const handsOver = handsOverBy.get(job.workspace)!;
     list.push({
-      ...jobSummary(job, await fileCounts(jobs, job), host, await taskChangedOf(setup, job), await ruleFacts(jobs, job, host, handsOver), await progressFor(jobs, job)),
+      ...jobSummary(job, await fileCounts(jobs, job), host, await taskChangedOf(setup, job), await ruleFacts(jobs, job, host, handsOver, listed), await progressFor(jobs, job)),
       title: await setup.taskTitle(job.workspace, job.ticket), ...facts,
       now: await nowOf(jobs, job, facts), tool_calls: await toolCalls.count(jobs.eventsPath(job.workspace, job.ticket)), stop: await stopOf(jobs, job),
       planner: await plannerOf(jobs, setup, job),
@@ -555,15 +575,19 @@ export function planOf(text: string, row: TicketRow) {
   return { starts_from: fields.get('base') ?? row.base, files, scoped: scope !== undefined, waits_for: waits };
 }
 
-async function stateHistory(jobs: JobStore, workspace: string, ticket: string) {
-  let text = '';
+// A job's events.jsonl, whole; '' before it exists.
+async function eventsText(jobs: JobStore, workspace: string, ticket: string): Promise<string> {
   try {
-    text = await readFile(jobs.eventsPath(workspace, ticket), 'utf8');
+    return await readFile(jobs.eventsPath(workspace, ticket), 'utf8');
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
       throw error;
     }
+    return '';
   }
+}
+
+function stateHistory(text: string) {
   type Entry = { ts: string; from: string | null; to: string; error?: { code: string; message: string } }
     | { ts: string; event: 'gate_overridden'; code: string; unapplied: number }
     | { ts: string; event: 'merge_request'; action: string; number: number; url: string; state: string };
@@ -620,13 +644,16 @@ export async function jobDetail(jobs: JobStore, job: Job, gate: boolean, actions
   }
   const mrText = await jobs.readMrText(job.workspace, job.ticket);
   const mrHost = await mrHostOf(actions, job.workspace);
-  const facts = await ruleFacts(jobs, job, mrHost, await handsOverOf(setup, job.workspace));
+  const landings = await listLandings(dirname(jobs.root));
+  const facts = await ruleFacts(jobs, job, mrHost, await handsOverOf(setup, job.workspace), landings);
   const ledger = job.state === 'needs_human' ? facts.ledger : await jobs.readLedger(job.workspace, job.ticket);
-  const history = await stateHistory(jobs, job.workspace, job.ticket);
+  const events = await eventsText(jobs, job.workspace, job.ticket);
+  const history = stateHistory(events);
   const results = await jobReviewResults(jobs, job);
   const readyToTest = await readReadyToTest(jobs, job);
+  const progress = await progressFor(jobs, job);
   return {
-    job: { ...jobSummary(job, await fileCounts(jobs, job), mrHost, await taskChangedOf(setup, job), facts, await progressFor(jobs, job)), planner: await plannerOf(jobs, setup, job) },
+    job: { ...jobSummary(job, await fileCounts(jobs, job), mrHost, await taskChangedOf(setup, job), facts, progress), planner: await plannerOf(jobs, setup, job) },
     iterations,
     mr: mrText !== undefined,
     // The merge request's title on the Git host: the MR text's first line.
@@ -655,5 +682,7 @@ export async function jobDetail(jobs: JobStore, job: Job, gate: boolean, actions
     ...(results.length > 0 ? { review_results: results } : {}),
     // The ready-to-test hand-over for the Merge request screen (src/ready-to-test.ts); absent in other states.
     ...(readyToTest !== undefined ? { ready_to_test: readyToTest } : {}),
+    // What the job page's progress strip reads of the steps (src/dashboard-strip.ts stepsFacts).
+    steps_facts: await stepsFacts(jobs, job, { gate, results, events, landings, progress, configRoot: normsDir }),
   };
 }

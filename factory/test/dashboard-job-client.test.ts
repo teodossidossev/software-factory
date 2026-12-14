@@ -1,8 +1,8 @@
 // Behaviour of the job page's header and its Changes and Merge request screens in
 // static/job-page.js and static/job-screens.js (SF-078), run under node:vm against the fake page of
-// test/support/fake-dom.ts: the URL hash that opens the page, the header for each state (the
-// sentence, the iteration from shownIteration, the cost, the elapsed time, the branch that copies
-// its checkout command), the screen switch and its keys s, c and m, Merge request off without MR
+// test/support/fake-dom.ts: the URL hash that opens the page, the header for each state (the state's
+// word with the sentence as its title, the round from shownIteration, the cost, the time since the
+// start, the workspace) and its Job ▾ menu, the screen switch and its keys s, c and m, Merge request off without MR
 // text; the old MR view (Copy MR text, the Codex items not applied) inside its screen until SF-080,
 // and that the old Changes view is gone (SF-079: the Changes screen is tested in
 // dashboard-changes-client.test.ts). The Stream, its stop blocks and the composer are tested in
@@ -87,7 +87,7 @@ test('job client: the hash opens the job as its full page on the Stream; a hash 
   const page = await openJob(detail(job('working')), () => undefined, undefined, [other]);
   assert.deepEqual([page.$('job').hidden, page.$('board').hidden, page.$('drawer').hidden], [false, true, true]);
   assert.deepEqual(shownScreens(page), ['scrStream']);
-  assert.deepEqual([t1(page).textContent, page.location.hash], ['T-1appDemo', '#app/T-1']);
+  assert.deepEqual([t1(page).textContent, page.location.hash], ['T-1Demo', '#app/T-1']);
   assert.equal(page.streams.at(-1)!.url, 'api/stream?job=app%2FT-1&from=0');
   // No element of the old job detail is left.
   for (const id of ['detail', 'job-tabs', 'job-stepper', 'next-panel', 'job-facts', 'history', 'events', 'ledger-panel', 'say-form', 'action-reasons', 'job-task']) {
@@ -98,68 +98,281 @@ test('job client: the hash opens the job as its full page on the Stream; a hash 
   page.window.dispatch('hashchange');
   await page.flush();
   assert.equal(page.streams.at(-1)!.url, 'api/stream?job=app%2FT-2&from=0');
-  assert.equal(t1(page).textContent, 'T-2appOther');
+  assert.equal(t1(page).textContent, 'T-2Other');
 
-  // A job opened by its link goes back to the Home, the first view.
-  (page.$('jhead').children[0] as FakeElement).click();
+  // A job opened by its link goes back to the Home, the first view: Home › T-2, Home goes back.
+  const back = (page.$('jhead').children[0] as FakeElement).querySelector('[data-back]')!;
+  assert.deepEqual([page.$('jhead').children[0]!.textContent, back.getAttribute('title')], ['Home›T-2', 'Back to the Home (Esc)']);
+  back.click();
   assert.deepEqual([page.$('job').hidden, page.$('board').hidden, page.$('home').hidden, page.location.hash], [true, false, false, '#home']);
 });
 
-test('job client: the header for each state: the sentence with its dot, the iteration from shownIteration, the cost, the elapsed time and the branch', async () => {
+test('job client: the header for each state: the state in a word beside its dot (the sentence its title), the round and since when, the cost, the time since the start and the workspace; no checkout command', async () => {
   const page = await openJob(detail(job('starting', { iteration: 0 })));
-  const cases: Array<[Job, string[]]> = [
-    [job('starting', { iteration: 0, cost_usd: null, created_at: minutesAgo(3) }),
-      ['The worktree is being created and the Implementer starts', 'Iteration 1 (running)', '— so far (Claude, est.)', '3 min elapsed', 'T-1-demo']],
-    [job('working', { iteration: 1, cost_usd: 1.234, created_at: minutesAgo(65) }),
-      ['The Implementer is working on iteration 2', 'Iteration 2 (running)', '$1.23 so far (Claude, est.)', '1 h 5 min elapsed', 'T-1-demo']],
-    [job('awaiting_review', { iteration: 1, cost_usd: 2, created_at: minutesAgo(10) }),
-      ['Claude and Codex are reviewing iteration 1', 'Iteration 1', '$2.00 so far (Claude, est.)', '10 min elapsed', 'T-1-demo']],
+  const cases: Array<[Job, string, string[]]> = [
+    [job('starting', { iteration: 0, cost_usd: null, created_at: minutesAgo(3) }), 'The worktree is being created and the Implementer starts',
+      ['Starting', 'Round 1, since 12:00', '3 min since the start', 'app']],
+    [job('working', { iteration: 1, cost_usd: 1.234, created_at: minutesAgo(65) }), 'The Implementer is working on iteration 2',
+      ['Working', 'Round 2, since 12:05', '$1.23 so far', '1 h 5 min since the start', 'app']],
+    [job('awaiting_review', { iteration: 1, cost_usd: 2, created_at: minutesAgo(10) }), 'Claude and Codex are reviewing iteration 1',
+      ['In review', 'Round 1, since 12:05', '$2.00 so far', '10 min since the start', 'app']],
     // Without the Claude review (SF-131) the gate alone reviews.
-    [job('awaiting_review', { iteration: 1, cost_usd: 2, created_at: minutesAgo(10), claude_review: false }),
-      ['The Codex gate is reviewing iteration 1', 'Iteration 1', '$2.00 so far (Claude, est.)', '10 min elapsed', 'T-1-demo']],
-    [job('preparing_mr', { iteration: 2, created_at: minutesAgo(10) }), ['Writing the MR text', 'Iteration 2', '— so far (Claude, est.)', '10 min elapsed', 'T-1-demo']],
-    [job('ready_for_human_review', { iteration: 2, cost_usd: 3.5 }), ['Reviews are clean and the MR text is written. Push when you are happy', 'Iteration 2', '$3.50 (Claude, est.)', '5 min elapsed', 'T-1-demo']],
-    [job('pushed', { iteration: 2, cost_usd: 3.5 }), ['Pushed at 12:05', 'Iteration 2', '$3.50 (Claude, est.)', '5 min elapsed', 'T-1-demo']],
-    [job('aborted'), ['Aborted by you. The branch stays', 'Iteration 1', '— (Claude, est.)', '5 min elapsed', 'T-1-demo']],
+    [job('awaiting_review', { iteration: 1, cost_usd: 2, created_at: minutesAgo(10), claude_review: false }), 'The Codex gate is reviewing iteration 1',
+      ['In review', 'Round 1, since 12:05', '$2.00 so far', '10 min since the start', 'app']],
+    [job('preparing_mr', { iteration: 2, created_at: minutesAgo(10) }), 'Writing the MR text', ['Writing the MR', 'Round 2, since 12:05', '10 min since the start', 'app']],
+    [job('ready_for_human_review', { iteration: 2, cost_usd: 3.5 }), 'Reviews are clean and the MR text is written. Push when you are happy',
+      ['Ready for you', 'Round 2, since 12:05', '$3.50', '5 min since the start', 'app']],
+    [job('pushed', { iteration: 2, cost_usd: 3.5 }), 'Pushed at 12:05', ['Pushed', 'Round 2, since 12:05', '$3.50', '5 min since the start', 'app']],
+    [job('aborted'), 'Aborted by you. The branch stays', ['Aborted', 'Round 1, since 12:05', '5 min since the start', 'app']],
     [job('paused', { paused: { from: 'working', step: 'turn', at: '2026-11-01T10:04:00.000Z' } }),
-      ['Paused by you during iteration 2. Resume continues the same session (with your message, if you write one below); Restart starts the ticket again from its current Task file', 'Iteration 2', '— (Claude, est.)', '5 min elapsed', 'T-1-demo']],
+      'Paused by you during iteration 2. Resume continues the same session (with your message, if you write one below); Restart starts the ticket again from its current Task file',
+      ['Paused', 'Round 2, since 12:05', '5 min since the start', 'app']],
     [job('paused', { paused: { from: 'awaiting_review', step: 'gate', at: '2026-11-01T10:04:00.000Z' } }),
-      ['Paused by you during iteration 1. Resume runs it again; Restart starts the ticket again from its current Task file', 'Iteration 1', '— (Claude, est.)', '5 min elapsed', 'T-1-demo']],
-    [job('needs_human', { iteration: 2, error: { code: 'max_turns', message: 'x' } }),
-      ['The Implementer used all its turns on iteration 3. Tell it to go on', 'Iteration 3', '— (Claude, est.)', '5 min elapsed', 'T-1-demo']],
+      'Paused by you during iteration 1. Resume runs it again; Restart starts the ticket again from its current Task file', ['Paused', 'Round 1, since 12:05', '5 min since the start', 'app']],
+    [job('needs_human', { iteration: 2, error: { code: 'max_turns', message: 'x' } }), 'The Implementer used all its turns on iteration 3. Tell it to go on',
+      ['Waiting for you', 'Round 3, since 12:05', '5 min since the start', 'app']],
   ];
-  for (const [row, expected] of cases) {
+  for (const [row, title, expected] of cases) {
     page.streams.at(-1)!.emit('jobs', { jobs: [row] });
     await show(page, detail(row));
     assert.deepEqual(facts(page), expected, row.state);
     assert.equal(page.$('job').className, `st-${row.state}`, row.state);
     const sentence = (page.$('jhead').children[3] as FakeElement).children[0] as FakeElement;
-    assert.deepEqual([sentence.className, (sentence.children[0] as FakeElement).className], ['sentence', 'dot']);
+    assert.deepEqual([sentence.className, (sentence.children[0] as FakeElement).className, sentence.getAttribute('title')], ['sentence', 'dot', title], row.state);
     // The code of a stop as a tag beside the title, only while the job waits.
     assert.deepEqual(t1(page).all().filter((element) => element.className === 'tag').map((element) => element.textContent), row.state === 'needs_human' ? ['max_turns'] : [], row.state);
+    // The checkout command is gone: no branch button, no copy box.
+    assert.deepEqual([page.$('jhead').querySelectorAll('[data-copy-branch]').length, page.document.getElementById('checkout-text') === null], [0, true], row.state);
   }
-  // The branch is a button that copies the checkout command.
-  const branch = (page.$('jhead').children[3] as FakeElement).children[4] as FakeElement;
-  assert.deepEqual([branch.tagName, branch.className], ['BUTTON', 'mono fs12 branch']);
+  // Since when: the job's latest change to its state; a running job with an estimate says when it is ready around.
+  const running = job('working', { iteration: 1, progress: { steps: [], phase: 'code', fix_round: 0, ready_from: '2026-11-01T10:40:00.000Z', ready_to: '2026-11-01T10:40:00.000Z' } });
+  page.streams.at(-1)!.emit('jobs', { jobs: [running] });
+  await show(page, detail(running, { history: [{ ts: '2026-11-01T10:00:00.000Z', from: null, to: 'starting' }, { ts: '2026-11-01T10:20:00.000Z', from: 'awaiting_review', to: 'working' }] }));
+  assert.deepEqual(facts(page).slice(0, 3), ['Working', 'Round 2, since 12:20', 'Ready around 12:40']);
 });
 
-test('job client: the branch copies its checkout command; without the clipboard it is shown, selected', async () => {
-  const written: string[] = [];
-  const page = await openJob(detail(job('working')), () => undefined, { writeText: async (text) => void written.push(text) });
-  ((page.$('jhead').children[3] as FakeElement).children[4] as FakeElement).click();
+// The detail's steps_facts (src/dashboard-payloads.ts stepsFacts), with a test's changes.
+const stepsFacts = (extra: Record<string, unknown> = {}) => ({
+  gate_level: 'full', enabled: { claude_review: true, codex_gate: true, tests: true, e2e: false, mr_text: true }, active: [], checks: { tests: null, e2e: null },
+  mr_prompt: false, landing: { ownership: 'free', outcome: null }, ...extra,
+});
+const CLEAN_REVIEW = { reviewer: 'claude', verdict: 'clean', summary: 'Right.', items: [], accepted_sensitive: [], cost_usd: 0.25, started_at: '2026-11-01T10:05:01.000Z', ended_at: '2026-11-01T10:06:00.000Z' };
+const GATE_FIX = { ...CLEAN_REVIEW, reviewer: 'codex', verdict: 'fix', items: [{ severity: 'major', path: 'a.ts', problem: 'Wrong.', expected: 'Right.' }, { severity: 'nit', path: 'b.ts', problem: 'Word.', expected: 'Other.' }] };
+// The Task check before the start: a result of the ticket (iteration null), its attempt id its start time.
+const TASK_CHECK = { schema_version: 1, step: 'task_check', attempt: '20261101T095000000Z-00000001', iteration: null, status: 'findings', reason: null, classic_reason: null, reused_from: null,
+  findings: [{ severity: 'major', path: null, line: null, text: 'A gap.', source: 'claude' }], omissions: [], evidence: [],
+  metrics: { seconds: 1, cost_usd: null, tokens: null, model: null, model_version: null, effort: null, role: 'only' } };
+// The strip's steps: name, state, note.
+const strip = (page: Page): string[][] => (page.$('jhead').querySelector('.strip')!.children as FakeElement[]).map((step) => [texts(step)[0]!, step.className.replace('step ', ''), texts(step)[1]!]);
+
+test('job client: the progress strip shows the seven steps from the detail: Tests current while running, done once passed; the last step is Merge request, or Landing in a workspace that lands its jobs (its workspaces event redraws it)', async () => {
+  const preparing = job('preparing_mr', { iteration: 1 });
+  const facts = (extra: Record<string, unknown>) => ({ iterations: [iteration(1, { review: CLEAN_REVIEW, gate: { ...CLEAN_REVIEW, reviewer: 'codex' } })], review_results: [TASK_CHECK], steps_facts: stepsFacts(extra) }) as unknown as Partial<Omit<Detail, 'job'>>;
+  const page = await openJob(detail(preparing, facts({ checks: { tests: 'running', e2e: null }, active: ['tests'] })));
+  assert.deepEqual(strip(page), [
+    ['Plan', 'done', 'checked: 1 finding'], ['Implement', 'done', 'round 1'], ["Claude's review", 'done', 'round 1: clean'], ['Codex check', 'done', 'round 1: clean'],
+    ['Tests', 'current', 'tests running'], ['MR text', 'waiting', 'after the tests'], ['Merge request', 'waiting', 'not yet'],
+  ]);
+  assert.equal(page.$('jhead').querySelector('.strip .current')!.getAttribute('aria-current'), 'step');
+  // The tests passed; the MR text's prompt came, then the job is ready with its text.
+  await show(page, detail(preparing, facts({ checks: { tests: 'passed', e2e: null }, mr_prompt: true })));
+  assert.deepEqual(strip(page).slice(4), [['Tests', 'done', 'passed'], ['MR text', 'current', 'being written'], ['Merge request', 'waiting', 'not yet']]);
+  const ready = job('ready_for_human_review', { iteration: 1 });
+  page.streams.at(-1)!.emit('jobs', { jobs: [ready] });
+  await show(page, detail(ready, { ...facts({ checks: { tests: 'passed', e2e: null } }), mr: true }));
+  assert.deepEqual(strip(page).slice(4), [['Tests', 'done', 'passed'], ['MR text', 'done', 'written'], ['Merge request', 'current', 'yours to open']]);
+  // A change asked: the Implementer works on round 2 (and pauses in its turn); round 1's pass is no
+  // credit for it. Published, round 2 waits until its own run passes.
+  for (const next of [job('working', { iteration: 1 }), job('paused', { iteration: 1, paused: { from: 'working', step: 'turn', at: '2026-11-01T10:20:00.000Z' } })]) {
+    page.streams.at(-1)!.emit('jobs', { jobs: [next] });
+    await show(page, detail(next, facts({ checks: { tests: 'passed', e2e: null } })));
+    assert.deepEqual(strip(page)[4], ['Tests', 'waiting', 'after the reviews'], next.state);
+  }
+  const published = job('awaiting_review', { iteration: 2 });
+  page.streams.at(-1)!.emit('jobs', { jobs: [published] });
+  await show(page, detail(published, facts({ checks: { tests: null, e2e: null } })));
+  assert.deepEqual(strip(page)[4], ['Tests', 'waiting', 'after the reviews']);
+  await show(page, detail(published, facts({ checks: { tests: 'passed', e2e: null } })));
+  assert.deepEqual(strip(page)[4], ['Tests', 'done', 'passed']);
+  // The ready job again, for its last step.
+  page.streams.at(-1)!.emit('jobs', { jobs: [ready] });
+  await show(page, detail(ready, { ...facts({ checks: { tests: 'passed', e2e: null } }), mr: true }));
+  // The workspace lands its ready jobs: Landing, here owned by the landing, then held.
+  const row = { name: 'app', path: '/srv/app', liveJobs: 1, problem: null, handoff: null, color: 'ws-red', app: 'app', description: null, derived_description: null, digest: { track: false, my_work: false } };
+  page.streams.at(-1)!.emit('workspaces', { workspaces: [{ ...row, auto_land: true }], handoff_default: 'off', digest: null });
   await page.flush();
-  assert.deepEqual(written, ['git checkout T-1-demo']);
-  assert.deepEqual([page.$('toast').hidden, page.$('toast-text').textContent], [false, 'Copied. git checkout T-1-demo']);
-  const bare = await openJob(detail(job('working')));
-  ((bare.$('jhead').children[3] as FakeElement).children[4] as FakeElement).click();
-  const box = bare.$('checkout-text');
-  assert.deepEqual([box.hidden, box.value, box.selected, bare.document.activeElement], [false, 'git checkout T-1-demo', true, box]);
+  assert.deepEqual(strip(page)[6], ['Landing', 'waiting', 'not yet']);
+  await show(page, detail(ready, { ...facts({ checks: { tests: 'passed', e2e: null }, landing: { ownership: 'owned', outcome: null } }), mr: true }));
+  assert.deepEqual(strip(page)[6], ['Landing', 'current', 'landing']);
+  await show(page, detail(ready, { ...facts({ checks: { tests: 'passed', e2e: null }, landing: { ownership: 'free', outcome: 'held' } }), mr: true }));
+  assert.deepEqual(strip(page)[6], ['Landing', 'stopped', 'Update held']);
+  page.streams.at(-1)!.emit('workspaces', { workspaces: [row], handoff_default: 'off', digest: null });
+  await page.flush();
+  assert.deepEqual(strip(page)[6], ['Merge request', 'current', 'yours to open']);
+});
+
+test('job client: the strip\'s reviewers and tests: a step the job does not run is done "Off", a gate level of none "Skipped"; findings wait for the rework with their count; a reviewer\'s stop or a test stop shows stopped; without the facts the steps wait', async () => {
+  const working = job('working', { iteration: 1 });
+  const withFacts = (row: Job, facts: Record<string, unknown> | null, gate: unknown = GATE_FIX) => detail(row, {
+    iterations: [iteration(1, { review: CLEAN_REVIEW, gate })], ...(facts === null ? {} : { steps_facts: stepsFacts(facts) }) } as unknown as Partial<Omit<Detail, 'job'>>);
+  const page = await openJob(withFacts(working, {}));
+  // Working on round 2: Implement current; round 1's clean review and its gate's 1 blocker or major to fix wait for the rework.
+  assert.deepEqual(strip(page).slice(1, 5), [['Implement', 'current', 'round 2'], ["Claude's review", 'waiting', 'round 1: clean'], ['Codex check', 'waiting', 'round 1: 1 to fix'], ['Tests', 'waiting', 'after the reviews']]);
+  // The tests are never off: without a test command (or a step) they stay required and wait, with no credit.
+  await show(page, withFacts(working, { enabled: { claude_review: false, codex_gate: true, tests: false, e2e: false, mr_text: true }, gate_level: 'none' }));
+  assert.deepEqual(strip(page).slice(2, 5), [["Claude's review", 'done', 'Off'], ['Codex check', 'done', 'Skipped'], ['Tests', 'waiting', 'after the reviews']]);
+  const ready = job('ready_for_human_review', { iteration: 1 });
+  page.streams.at(-1)!.emit('jobs', { jobs: [ready] });
+  await show(page, withFacts(ready, { enabled: { claude_review: true, codex_gate: true, tests: false, e2e: false, mr_text: true }, checks: { tests: 'unavailable', e2e: null } }));
+  assert.deepEqual(strip(page)[4], ['Tests', 'waiting', 'tests could not run']);
+  // Facts that could not be read (the gate level, the workflow's snapshot or checkpoint: null): those
+  // steps wait, whatever an earlier verdict or the progress's phase says.
+  const reviewing = job('awaiting_review', { iteration: 1, progress: { steps: [], phase: 'codex', fix_round: 0, ready_from: '2026-11-01T10:40:00.000Z', ready_to: '2026-11-01T10:40:00.000Z' } });
+  page.streams.at(-1)!.emit('jobs', { jobs: [reviewing] });
+  await show(page, withFacts(reviewing, { enabled: { claude_review: true, codex_gate: null, tests: true, e2e: false, mr_text: true } }, { ...CLEAN_REVIEW, reviewer: 'codex' }));
+  assert.deepEqual(strip(page).slice(2, 4), [["Claude's review", 'done', 'round 1: clean'], ['Codex check', 'waiting', 'not known']]);
+  await show(page, withFacts(reviewing, { enabled: { claude_review: null, codex_gate: null, tests: null, e2e: null, mr_text: null } }, { ...CLEAN_REVIEW, reviewer: 'codex' }));
+  assert.deepEqual(strip(page).slice(2, 6), [["Claude's review", 'waiting', 'not known'], ['Codex check', 'waiting', 'not known'], ['Tests', 'waiting', 'not known'], ['MR text', 'waiting', 'not known']]);
+  // A workflow job whose classic claude_review is false: its unreadable facts still win, not Off.
+  const flagged = { ...reviewing, claude_review: false };
+  page.streams.at(-1)!.emit('jobs', { jobs: [flagged] });
+  await show(page, withFacts(flagged, { enabled: { claude_review: null, codex_gate: null, tests: null, e2e: null, mr_text: null } }));
+  assert.deepEqual(strip(page)[2], ["Claude's review", 'waiting', 'not known']);
+  // Known facts decide Off as before; without any facts the job's claude_review does.
+  await show(page, withFacts(flagged, { enabled: { claude_review: false, codex_gate: true, tests: true, e2e: false, mr_text: true } }));
+  assert.deepEqual(strip(page)[2], ["Claude's review", 'done', 'Off']);
+  await show(page, withFacts(flagged, null));
+  assert.deepEqual(strip(page)[2], ["Claude's review", 'done', 'Off']);
+  // The gate's stop: Codex check stopped; a test stop: Tests stopped; the Implementer's own stop: Implement stopped.
+  const gateStop = job('needs_human', { iteration: 1, error: { code: 'gate_rounds', message: 'x' } });
+  page.streams.at(-1)!.emit('jobs', { jobs: [gateStop] });
+  await show(page, withFacts(gateStop, {}));
+  assert.deepEqual(strip(page)[3], ['Codex check', 'stopped', 'round 1: 1 to fix']);
+  const testStop = job('needs_human', { iteration: 1, error: { code: 'tests_failed', message: 'x' } });
+  page.streams.at(-1)!.emit('jobs', { jobs: [testStop] });
+  await show(page, withFacts(testStop, { checks: { tests: 'failed', e2e: null } }, { ...CLEAN_REVIEW, reviewer: 'codex' }));
+  assert.deepEqual(strip(page).slice(3, 5), [['Codex check', 'done', 'round 1: clean'], ['Tests', 'stopped', 'failed']]);
+  const turnStop = job('needs_human', { iteration: 1, error: { code: 'max_turns', message: 'x' } });
+  page.streams.at(-1)!.emit('jobs', { jobs: [turnStop] });
+  await show(page, withFacts(turnStop, null));
+  assert.deepEqual(strip(page).slice(0, 2), [['Plan', 'done', 'checked'], ['Implement', 'stopped', 'round 2: stopped']]);
+  // Without the facts (an older detail) Tests waits.
+  assert.deepEqual(strip(page)[4], ['Tests', 'waiting', 'after the reviews']);
+  // Round 1 reviewed clean by both, then the Implementer on round 2, stopped or paused in its turn:
+  // round 1's verdicts are no reviews of round 2, both wait; round 1 shown again (a gate stop), both done.
+  const cleanBoth = { ...CLEAN_REVIEW, reviewer: 'codex' };
+  const pausedTurn = job('paused', { iteration: 1, paused: { from: 'working', step: 'turn', at: '2026-11-01T10:20:00.000Z' } });
+  for (const row of [turnStop, pausedTurn]) {
+    page.streams.at(-1)!.emit('jobs', { jobs: [row] });
+    await show(page, withFacts(row, {}, cleanBoth));
+    assert.deepEqual(strip(page).slice(2, 4), [["Claude's review", 'waiting', 'round 1: clean'], ['Codex check', 'waiting', 'round 1: clean']], row.state);
+  }
+  const ledgerStop = job('needs_human', { iteration: 1, error: { code: 'review_churn', message: 'x' } });
+  page.streams.at(-1)!.emit('jobs', { jobs: [ledgerStop] });
+  await show(page, withFacts(ledgerStop, {}, cleanBoth));
+  assert.deepEqual(strip(page).slice(2, 4), [["Claude's review", 'done', 'round 1: clean'], ['Codex check', 'done', 'round 1: clean']]);
+});
+
+// The header's Job ▾ menu and its items.
+const jobMenuOf = (page: Page): FakeElement => page.$('jhead').querySelector('[data-jobmenu]')!;
+const jobItems = (page: Page): FakeElement[] => page.$('jhead').querySelectorAll('.job-menu [role="menuitem"]');
+
+test('job client: Job ▾ holds the job\'s own actions the server lists and allows (Stop… outside a stop); it opens on a click, moves with the arrows, closes on Escape, a click outside and a choice; Pause posts at once', async () => {
+  const page = await openJob(detail(job('working')));
+  const toggle = jobMenuOf(page);
+  assert.deepEqual([toggle.textContent, toggle.getAttribute('aria-haspopup'), toggle.getAttribute('aria-expanded'), page.$('jhead').querySelector('.job-menu')!.hidden], ['Job ▾', 'menu', 'false', true]);
+  // The composer keeps the message actions only.
+  assert.deepEqual(texts(page.$('acts')), ['Send']);
+  toggle.click();
+  assert.deepEqual(jobItems(page).map((item) => [item.textContent, item.className, item.id]), [['Pause', 'ho-item', 'job-pause'], ['Stop…', 'ho-item danger', 'job-abort']]);
+  // The focus as the element's id or text, so a failure prints a string, never the page's elements.
+  const focused = (): string => page.document.activeElement?.id || page.document.activeElement?.textContent || '';
+  assert.deepEqual([page.$('jhead').querySelector('.job-menu')!.hidden, jobMenuOf(page).getAttribute('aria-expanded'), focused()], [false, 'true', 'job-pause']);
+  page.key('ArrowDown');
+  assert.equal(focused(), 'job-abort');
+  page.key('ArrowDown');
+  assert.equal(focused(), 'job-pause');
+  // Escape closes the menu only, the focus back on Job ▾.
+  page.key('Escape');
+  assert.deepEqual([page.$('jhead').querySelector('.job-menu')!.hidden, page.$('job').hidden, focused()], [true, false, 'Job ▾']);
+  // A click outside closes it.
+  jobMenuOf(page).click();
+  page.$('composer-sentence').click();
+  assert.equal(page.$('jhead').querySelector('.job-menu')!.hidden, true);
+  // Pause posts at once and closes the menu.
+  jobMenuOf(page).click();
+  page.$('job-pause').click();
+  await page.flush();
+  assert.deepEqual([posted(page), page.$('jhead').querySelector('.job-menu')!.hidden], [[['api/jobs/app/T-1/pause', {}]], true]);
+});
+
+test('job client: a paused job has Resume beside Job ▾ and in it; Resume from a turn carries the message box\'s text; Pause then Resume as the job moves', async () => {
+  const page = await openJob(detail(job('working')));
+  const paused = job('paused', { paused: { from: 'working', step: 'turn', at: '2026-11-01T10:04:00.000Z' } });
+  page.streams.at(-1)!.emit('jobs', { jobs: [paused] });
+  await show(page, detail(paused));
+  const beside = page.$('resume-button');
+  assert.deepEqual([beside.textContent, beside.className, beside.parentNode === page.$('jhead').querySelector('.tools'), beside.disabled], ['Resume', 'btn small primary', true, false]);
+  jobMenuOf(page).click();
+  assert.deepEqual(jobItems(page).map((item) => item.textContent), ['Resume', 'Restart…', 'Stop…']);
+  page.key('Escape');
+  page.$('msg').value = 'Mind the guard.';
+  page.$('resume-button').click();
+  await page.flush();
+  assert.deepEqual(posted(page), [['api/jobs/app/T-1/resume', { message: 'Mind the guard.' }]]);
+  // Working again: Pause in Job ▾, no Resume beside it.
+  page.streams.at(-1)!.emit('jobs', { jobs: [job('working')] });
+  await show(page, detail(job('working')));
+  assert.equal(page.document.getElementById('resume-button') === null, true);
+  jobMenuOf(page).click();
+  assert.deepEqual(jobItems(page).map((item) => item.textContent), ['Pause', 'Stop…']);
+});
+
+test('job client: Stop…, Restart… and Archive… of Job ▾ ask first with the key and what they do; Cancel sends nothing; the action is checked again before it is posted; from Changes the Stream opens with it', async () => {
+  const page = await openJob(detail(job('working')), (path) => (path === 'api/jobs/app/T-1/changes' ? { base: { ref: 'main', commit: null }, iterations: [] } : undefined), undefined, [], '/changes');
+  assert.deepEqual(shownScreens(page), ['scrChanges']);
+  jobMenuOf(page).click();
+  page.$('job-abort').click();
+  assert.deepEqual(shownScreens(page), ['scrStream']);
+  assert.deepEqual([page.$('confirm').hidden, page.$('confirm-title').textContent, page.$('confirm-ok').textContent], [false, 'Stop app/T-1?', 'Stop, keep the worktree']);
+  assert.match(page.$('confirm-text').textContent, /^Ends the job on branch T-1-demo: the Implementer session stops/);
+  page.$('confirm-cancel').click();
+  assert.deepEqual([page.$('confirm').hidden, posted(page)], [true, []]);
+  // The job ended meanwhile: the confirmed Stop is not posted and the line says why.
+  jobMenuOf(page).click();
+  page.$('job-abort').click();
+  page.streams.at(-1)!.emit('jobs', { jobs: [job('aborted')] });
+  await show(page, detail(job('aborted')));
+  page.$('confirm-ok').click();
+  await page.flush();
+  assert.deepEqual([posted(page), page.$('action-status').textContent], [[], 'Not sent: the job is already aborted.']);
+  // A finished job: Restart… and Archive…, each with its own confirmation.
+  jobMenuOf(page).click();
+  assert.deepEqual(jobItems(page).map((item) => item.textContent), ['Restart…', 'Archive…']);
+  page.$('job-archive').click();
+  assert.deepEqual([page.$('confirm-title').textContent, page.$('confirm-text').textContent, page.$('confirm-ok').textContent],
+    ['Archive app/T-1?', 'Archives the job: its worktree is removed and T-1 leaves the board. The branch T-1-demo and its commits stay.', 'Archive']);
+  page.$('confirm-ok').click();
+  await page.flush();
+  assert.deepEqual(posted(page), [['api/jobs/app/T-1/archive', {}]]);
+  jobMenuOf(page).click();
+  page.$('job-restart').click();
+  assert.deepEqual([page.$('confirm-title').textContent, page.$('confirm-ok').textContent], ['Restart app/T-1?', 'Restart']);
+  // At a stop Abort keeps the stop's own word.
+  const stopped = job('needs_human', { error: { code: 'max_turns', message: 'x' } });
+  page.$('confirm-cancel').click();
+  page.streams.at(-1)!.emit('jobs', { jobs: [stopped] });
+  await show(page, detail(stopped));
+  jobMenuOf(page).click();
+  assert.deepEqual(jobItems(page).map((item) => item.textContent), ['Abort…']);
+  page.$('job-abort').click();
+  assert.deepEqual([page.$('confirm-title').textContent, page.$('confirm-ok').textContent], ['Abort app/T-1?', 'Abort, keep the worktree']);
 });
 
 test('job client: the switch: Stream (s), Changes (N) (c), Merge request (m), aria-selected on the current one; Merge request is off without MR text; Escape goes back', async () => {
   const shown = detail(job('awaiting_review', { files: 3 }), { iterations: [iteration(1)] });
   const page = await openJob(shown, (path) => (path.endsWith('/report') || path.endsWith('/patch') || path.endsWith('/mr') ? 'text' : undefined));
-  assert.deepEqual(tabs(page).map((tab) => [tab.textContent, tab.getAttribute('aria-selected')]), [['Stream s', 'true'], ['Changes (3) c', 'false'], ['Merge request m', 'false']]);
+  assert.deepEqual(tabs(page).map((tab) => [tab.textContent, tab.getAttribute('aria-selected')]), [['Stream s', 'true'], ['Changes 3 c', 'false'], ['Merge request m', 'false']]);
   assert.deepEqual([tabOf(page, 'mr').getAttribute('aria-disabled'), tabOf(page, 'mr').disabled, tabOf(page, 'mr').getAttribute('title')], ['true', true, 'No MR text yet: written at Clean']);
   // c opens Changes; s goes back to the Stream; a click on Changes as well.
   page.key('c');
@@ -201,7 +414,7 @@ test('job client: the old Changes view is gone; Changes (N) counts job.files; th
   for (const id of ['no-iterations', 'changes-body', 'iteration-picker', 'iteration-meta', 'report-box', 'iteration-report', 'files-summary', 'no-files', 'files-list', 'patch-note', 'patch-body']) {
     assert.equal(page.document.getElementById(id), null, id);
   }
-  assert.deepEqual([shownScreens(page), tabOf(page, 'changes').textContent], [['scrChanges'], 'Changes (4) c']);
+  assert.deepEqual([shownScreens(page), tabOf(page, 'changes').textContent], [['scrChanges'], 'Changes 4 c']);
   assert.equal(gets(page, 'api/jobs/app/T-1/changes').length, 1);
   assert.equal(page.requests.filter((request) => /\/iterations\/\d+\/patch$/.test(request.path)).length, 0);
 });
@@ -267,7 +480,7 @@ test('job client (SF-073): a handed-over job says "In your checkout on <branch>"
   const page = await openJob(detail(handed, { mr: true, mr_title: 'feat(T-1): Demo' } as Partial<Omit<Detail, 'job'>>));
   const acts = (): FakeElement[] => page.$('acts').children as FakeElement[];
   const posted = (action: string): FetchRequest[] => page.requests.filter((request) => request.method === 'POST' && request.path === `api/jobs/app/T-1/${action}`);
-  assert.equal(facts(page)[0], 'In your checkout on T-1-demo');
+  assert.deepEqual([facts(page)[0], page.$('jhead').querySelector('.sentence')!.getAttribute('title')], ['In your checkout', 'In your checkout on T-1-demo']);
   // Only the bold sentence stays above the panel; the bar's row is empty.
   assert.deepEqual(texts(page.$('composer-sentence')), ['In your checkout on T-1-demo.']);
   assert.deepEqual([acts().length, page.$('msg').disabled, panelOf(page).contains(page.$('msg'))], [0, false, true]);
@@ -293,7 +506,7 @@ test('job client (SF-073): a handed-over job says "In your checkout on <branch>"
   const note = page.$('composer-sentence').children[1] as FakeElement;
   assert.deepEqual([note.textContent, note.className], ['Not handed over to your checkout: T-1: ready, but your checkout has changes; hand it over when you are ready', 'muted ready-note']);
   // The workspace does not hand over: Review the MR and push leads the ready panel's row, Hand over is in More.
-  assert.deepEqual(rowLabels(page), ['Review the MR and push', 'Ask for a change', 'More ▾', 'Abort…']);
+  assert.deepEqual(rowLabels(page), ['Review the MR and push', 'Ask for a change', 'More ▾']);
   assert.equal(page.$('handover-button').getAttribute('role'), 'menuitem');
   page.$('handover-button').click();
   await page.flush();
@@ -343,7 +556,7 @@ test('job client (SF-107): a handed-over job shows the hand-over panel: the head
   assert.deepEqual(texts(panelOf(page).querySelector('.ho-facts')!), ['T-1-demo', 'In your checkout since 12:06']);
 });
 
-test('job client (SF-107): the panel\'s actions: I opened the MR posts handed-done; Push and open the MR… or Push… opens the existing confirmation; Ask for changes sends say; More holds Take it back and Abort', async () => {
+test('job client (SF-107): the panel\'s actions: I opened the MR posts handed-done; Push and open the MR… or Push… opens the existing confirmation; Ask for changes sends say; More holds Take it back, Job ▾ Stop…', async () => {
   const page = await openJob(detail(handedOver(), { mr: true, mr_title: 'feat(T-1): Demo' } as Partial<Omit<Detail, 'job'>>));
   // I opened the MR posts handed-done at once; while it is out its button is off with the reason.
   inPanel(page, 'I opened the MR').click();
@@ -392,24 +605,23 @@ test('job client (SF-107): the panel\'s actions: I opened the MR posts handed-do
   // More ▾: opens on a click with the focus on Take it back; the arrows move between its items.
   inPanel(page, 'More ▾').click();
   assert.deepEqual([menuOf(page).hidden, inPanel(page, 'More ▾').getAttribute('aria-expanded'), page.document.activeElement?.textContent.startsWith('Take it back')], [false, 'true', true]);
+  // Take it back and Refresh MR status; Abort is the header's Job ▾.
   assert.deepEqual(menuOf(page).children.map((node) => [(node as FakeElement).getAttribute('role'), (node as FakeElement).className]),
-    [['menuitem', 'ho-item'], ['menuitem', 'ho-item'], ['separator', 'ho-sep'], ['menuitem', 'ho-item danger']]);
+    [['menuitem', 'ho-item'], ['menuitem', 'ho-item']]);
   const focused = (): string => page.document.activeElement?.textContent ?? '';
   page.key('ArrowDown');
   assert.equal(focused(), 'Refresh MR status');
   page.key('ArrowDown');
-  assert.equal(focused(), 'Abort the job…');
-  page.key('ArrowDown');
   assert.equal(focused().startsWith('Take it back'), true);
   page.key('ArrowUp');
-  assert.equal(focused(), 'Abort the job…');
+  assert.equal(focused(), 'Refresh MR status');
   // A click outside closes it.
   page.$('composer-sentence').click();
   assert.equal(menuOf(page).hidden, true);
-  // Abort the job… opens Abort's confirmation and closes the menu.
-  inPanel(page, 'More ▾').click();
-  inPanel(page, 'Abort the job…').click();
-  assert.deepEqual([menuOf(page).hidden, page.$('confirm-title').textContent], [true, 'Abort app/T-1?']);
+  // Job ▾'s Stop… opens Abort's confirmation.
+  page.$('jhead').querySelector('[data-jobmenu]')!.click();
+  page.$('job-abort').click();
+  assert.deepEqual([page.$('confirm-title').textContent, page.$('confirm-ok').textContent], ['Stop app/T-1?', 'Stop, keep the worktree']);
   page.$('confirm-ok').click();
   await page.flush();
   assert.deepEqual(posts(page, 'abort').map((request) => request.body), ['{"discard":false}']);
@@ -479,7 +691,9 @@ test('job client: the panel\'s Merged — archive is confirmed in place: a first
 
   const pushed = await openJob(detail(job('pushed', { prepared_commit: 'a'.repeat(40), worktree: null })));
   const row = pushed.$('acts').querySelectorAll('button').map((node) => node.textContent);
-  assert.deepEqual(row.slice(row.indexOf('Merged — archive')), ['Merged — archive', 'Archive']);
+  // Merged — archive ends the row; Archive is the header's Job ▾ (Archive…).
+  assert.deepEqual(row.slice(row.indexOf('Merged — archive')), ['Merged — archive']);
+  assert.equal(pushed.$('job-archive').textContent, 'Archive…');
   pushed.$('merged-archive-button').click();
   await pushed.flush();
   assert.equal(pushed.$('merged-archive-button').textContent, 'Click again to archive');
@@ -582,14 +796,14 @@ test('job client (SF-286): a ready job shows the chip and the ready panel in pla
   const status = page.$('composer-sentence').children[0] as FakeElement;
   assert.deepEqual([status.className, texts(status)], ['ready-status', ['Ready to push', 'Reviews are clean and the MR text is written.']]);
   assert.equal(page.$('composer-sentence').querySelector('.ready-note'), null);
-  // The panel right after #confirm; the row's primary first, Abort… last; .crow hidden with Send and Quick fix alone in #acts.
+  // The panel right after #confirm; the row's primary first; Abort is the header's Job ▾ (Stop…); .crow hidden with Send and Quick fix alone in #acts.
   const composer = page.$('composer');
   const panel = readyOf(page);
   assert.equal(composer.children.indexOf(panel), composer.children.indexOf(page.$('confirm')) + 1);
   assert.deepEqual([panel.getAttribute('role'), panel.getAttribute('aria-label'), panel.dataset.key], ['group', 'Ready to push', 'app/T-1']);
-  assert.deepEqual(rowLabels(page), ['Review the MR and push', 'Ask for a change', 'More ▾', 'Abort…']);
+  assert.deepEqual(rowLabels(page), ['Review the MR and push', 'Ask for a change', 'More ▾']);
   assert.deepEqual(panel.all().filter((node) => node.classList.contains('primary')).map((node) => node.id), ['review-mr-button']);
-  assert.equal(page.$('abort-button').className, 'btn danger rd-abort');
+  assert.deepEqual([page.document.getElementById('abort-button') === null, page.$('job-abort').textContent], [true, 'Stop…']);
   assert.deepEqual([crowOf(page).hidden, texts(page.$('acts'))], [true, ['Send', 'Quick fix']]);
 
   // Ask for a change opens .crow with the focus in the box; Send is off while it is empty.
@@ -628,7 +842,7 @@ test('job client (SF-286): a ready job shows the chip and the ready panel in pla
   await show(page, detail(job('working')));
   assert.equal(page.document.getElementById('ready-panel'), null);
   assert.deepEqual([crowOf(page).hidden, crowOf(page).children.indexOf(page.$('msg')), crowOf(page).children.indexOf(page.$('acts'))], [false, 0, 1]);
-  assert.deepEqual(texts(page.$('acts')), ['Send', 'Pause', 'Abort…']);
+  assert.deepEqual(texts(page.$('acts')), ['Send']);
   assert.equal((page.$('composer-sentence').children[0] as FakeElement).tagName, 'B');
   // Ready again: Ask for a change comes back closed.
   await show(page, detail(readyJob(), { mr: true }));
@@ -639,7 +853,7 @@ test('job client (SF-286): with the hand-over on, Hand over to my checkout leads
   const shown = detail(readyJob(), { mr: true });
   shown.job = served(readyJob(), { handsOver: true });
   const page = await openJob(shown);
-  assert.deepEqual(rowLabels(page), ['Hand over to my checkout', 'Ask for a change', 'More ▾', 'Abort…']);
+  assert.deepEqual(rowLabels(page), ['Hand over to my checkout', 'Ask for a change', 'More ▾']);
   assert.equal(page.$('handover-button').className, 'btn primary');
   const more = moreOf(page);
   assert.deepEqual([more.className, more.getAttribute('aria-haspopup'), more.getAttribute('aria-expanded'), readyMenu(page).hidden], ['btn', 'menu', 'false', true]);
@@ -674,7 +888,7 @@ test('job client (SF-286): with the hand-over on, Hand over to my checkout leads
   assert.deepEqual([readyMenu(page).hidden, page.$('confirm-title').textContent, page.$('confirm-ok').textContent], [true, 'Approve app/T-1?', 'Approve: push the branch']);
   const actions = readyOf(page).all().filter((node) => node.tagName === 'BUTTON' && node.dataset.act !== undefined && node.dataset.act !== 'ask');
   assert.deepEqual([...new Set(actions.map((node) => `${node.disabled} ${node.getAttribute('title')}`))], ['true a confirmation is open: confirm or cancel it first.']);
-  assert.equal(actions.length, 6);
+  assert.equal(actions.length, 5);
   assert.deepEqual([page.$('ask-button').disabled, moreOf(page).disabled], [false, false]);
   // An item that is off says why as its second line.
   moreOf(page).click();
@@ -693,9 +907,10 @@ test('job client (SF-286): with the hand-over on, Hand over to my checkout leads
   page.$('handover-button').click();
   await page.flush();
   assert.deepEqual(posts(page, 'handover').map((request) => request.body), ['{}']);
-  // Abort… its confirmation.
-  page.$('abort-button').click();
-  assert.equal(page.$('confirm-title').textContent, 'Abort app/T-1?');
+  // Job ▾'s Stop… its confirmation.
+  page.$('jhead').querySelector('[data-jobmenu]')!.click();
+  page.$('job-abort').click();
+  assert.equal(page.$('confirm-title').textContent, 'Stop app/T-1?');
   page.$('confirm-cancel').click();
   // Review the MR and push opens the Merge request screen.
   moreOf(page).click();
@@ -755,23 +970,23 @@ test('job client (SF-340): a continues job\'s Approve and Create merge request c
   assert.deepEqual([posts(page, 'approve').length, posts(page, 'mr-create').length, posts(page, 'mr-merge').length], [0, 0, 0]);
 });
 
-test('job client (SF-072): a job waiting for limits offers Resume now and Abort…; from a turn Resume now carries the message box\'s text, from a review round none; after a reset under wait it says so', async () => {
+test('job client (SF-072): a job waiting for limits offers Resume now beside Job ▾ and Stop… in it; from a turn Resume now carries the message box\'s text, from a review round none; after a reset under wait it says so', async () => {
   const limit = { provider: 'claude', resets_at: '2026-11-05T01:00:00.000Z' };
   const turn = job('waiting_limit', { iteration: 1, paused: { from: 'working', step: 'turn', at: '2026-11-01T10:04:00.000Z' }, limit });
   const page = await openJob(detail(turn));
-  const acts = (): FakeElement[] => page.$('acts').children as FakeElement[];
-  const act = (label: string): FakeElement => acts().find((node) => node.textContent === label)!;
   const posted = (): FetchRequest[] => page.requests.filter((request) => request.method === 'POST' && request.path === 'api/jobs/app/T-1/resume');
   const placeholder = (): string => (page.$('msg') as unknown as { placeholder: string }).placeholder;
-  assert.deepEqual(facts(page).slice(0, 2), [
-    'Waiting for limits: the Claude usage limit resets at 03:00 (iteration 2). The factory resumes it then; Resume now goes on before the reset (with your message, if you write one below)', 'Iteration 2',
-  ]);
+  assert.deepEqual([facts(page).slice(0, 2), page.$('jhead').querySelector('.sentence')!.getAttribute('title')], [['Waiting for limits', 'Round 2, since 12:05'],
+    'Waiting for limits: the Claude usage limit resets at 03:00 (iteration 2). The factory resumes it then; Resume now goes on before the reset (with your message, if you write one below)']);
   assert.equal(page.$('job').className, 'st-waiting_limit');
-  assert.deepEqual(acts().map((node) => [node.textContent, node.className]), [['Resume now', 'btn primary'], ['Abort…', 'btn danger']]);
+  assert.deepEqual([page.$('acts').children.length, page.$('resume-button').textContent, page.$('resume-button').className], [0, 'Resume now', 'btn small primary']);
+  page.$('jhead').querySelector('[data-jobmenu]')!.click();
+  assert.deepEqual(page.$('jhead').querySelectorAll('.job-menu [role="menuitem"]').map((item) => item.textContent), ['Resume now', 'Stop…']);
+  page.key('Escape');
   assert.deepEqual([page.$('msg').disabled, placeholder()], [false, 'Resume now sends this to the Implementer, if you write one']);
   page.$('msg').value = 'Go on with the tests.';
   page.$('msg').dispatch('input');
-  act('Resume now').click();
+  page.$('resume-button').click();
   await page.flush();
   assert.deepEqual(posted().map((request) => request.body), ['{"message":"Go on with the tests."}']);
   posted()[0]!.respond(200, { ok: true, result: { state: 'working', iteration: 1, step: 'turn', task_changed: false } });
@@ -782,9 +997,9 @@ test('job client (SF-072): a job waiting for limits offers Resume now and Abort�
   const gate = job('waiting_limit', { iteration: 1, paused: { from: 'awaiting_review', step: 'gate', at: '2026-11-01T10:04:00.000Z' }, limit: { provider: 'codex', resets_at: '2026-11-05T01:00:00.000Z', reset_seen: true, notified_at: '2026-11-05T01:00:01.000Z' } });
   page.streams.at(-1)!.emit('jobs', { jobs: [gate] });
   await show(page, detail(gate));
-  assert.equal(facts(page)[0], 'The Codex usage limit reset during iteration 1; the job waits for you. Resume now goes on');
+  assert.equal(page.$('jhead').querySelector('.sentence')!.getAttribute('title'), 'The Codex usage limit reset during iteration 1; the job waits for you. Resume now goes on');
   assert.deepEqual([page.$('msg').disabled, placeholder()], [true, 'Resume now, then message the Implementer']);
-  act('Resume now').click();
+  page.$('resume-button').click();
   await page.flush();
   assert.equal(posted().at(-1)!.body, '{}');
 });
@@ -795,7 +1010,9 @@ test('job client (SF-087): fetch_failed offers Retry first and posts it once; mr
   const acts = (): FakeElement[] => page.$('acts').children as FakeElement[];
   const labels = (): string[] => acts().map((node) => node.textContent);
   const posted = (): FetchRequest[] => page.requests.filter((request) => request.method === 'POST' && request.path === 'api/jobs/app/T-1/retry');
-  assert.deepEqual(acts().map((node) => [node.textContent, node.className]), [['Retry', 'btn primary'], ['Abort…', 'btn danger']]);
+  // Abort… is Job ▾'s (the stop's own word).
+  assert.deepEqual(acts().map((node) => [node.textContent, node.className]), [['Retry', 'btn primary']]);
+  assert.equal(page.$('job-abort').textContent, 'Abort…');
   acts()[0]!.click();
   acts()[0]!.click();
   await page.flush();
@@ -808,17 +1025,17 @@ test('job client (SF-087): fetch_failed offers Retry first and posts it once; mr
   const rebase = job('needs_human', { error: { code: 'mr_rebase_failed', message: 'git rebase failed.' } });
   page.streams.at(-1)!.emit('jobs', { jobs: [rebase] });
   await show(page, detail(rebase));
-  assert.deepEqual(labels(), ['Retry', 'Tell it to go on', 'Abort…']);
+  assert.deepEqual(labels(), ['Retry', 'Tell it to go on']);
   const conflicted = job('needs_human', { error: { code: 'mr_failed', message: 'MR preparation failed inside the factory: boom' }, mr_conflict_turn: true });
   page.streams.at(-1)!.emit('jobs', { jobs: [conflicted] });
   await show(page, detail(conflicted));
-  assert.deepEqual(labels(), ['Tell it to go on', 'Abort…']);
+  assert.deepEqual(labels(), ['Tell it to go on']);
 
   // A failed push keeps Push again (Approve), with no Retry.
   const push = job('needs_human', { error: { code: 'mr_push_failed', message: 'git push origin T-1-demo failed: offline' }, prepared_commit: 'a'.repeat(40) });
   page.streams.at(-1)!.emit('jobs', { jobs: [push] });
   await show(page, detail(push));
-  assert.deepEqual(labels(), ['Push again', 'Abort…']);
+  assert.deepEqual(labels(), ['Push again']);
 });
 
 // ---------- The plain explanation of the stop (SF-106) ----------
@@ -916,15 +1133,16 @@ const mediaOf = (narrow: boolean) => (query: string) => ({ matches: narrow, medi
 const whyText = (page: Page): string[] => page.$('acts-why').children.map((line) => line.textContent);
 
 test('job client (SF-119): the reasons line names the disabled buttons with their reason, one line per reason, never Send; empty when nothing is off', async () => {
-  const page = await openJob(detail(job('working')));
+  const stopped = job('needs_human', { claude_review: false, error: { code: 'gate_rounds', message: 'x' } });
+  const page = await openJob(detail(stopped));
   const actButtons = () => page.$('acts').children.map((node) => node as FakeElement);
-  assert.deepEqual(actButtons().map((node) => node.textContent), ['Send', 'Pause', 'Abort…']);
-  // Send is off (the box is empty) and has its reason as its title, but is not named.
-  assert.deepEqual([actButtons()[0]!.disabled, whyText(page)], [true, []]);
-  actButtons().find((node) => node.textContent === 'Abort…')!.click();
+  assert.deepEqual(actButtons().map((node) => node.textContent), ['Accept and prepare MR', 'Tell it to go on', 'Send']);
+  // The stop offers Tell it to go on: Send is on with the box empty (it sends "Go on."); nothing is off.
+  assert.deepEqual([actButtons()[2]!.disabled, whyText(page)], [false, []]);
+  actButtons()[0]!.click();
   await page.flush();
   assert.equal(page.$('confirm').hidden, false);
-  assert.deepEqual(whyText(page), ['Off: Pause, Abort… (a confirmation is open: confirm or cancel it first.)']);
+  assert.deepEqual(whyText(page), ['Off: Accept and prepare MR, Tell it to go on (a confirmation is open: confirm or cancel it first.)']);
   page.$('confirm-cancel').click();
   await page.flush();
   assert.deepEqual(whyText(page), []);
@@ -935,7 +1153,7 @@ test('job client (SF-119): the reasons line names the disabled buttons with thei
 
 test('job client (SF-119): on a phone or without hover a tap on the workspace chip shows its title in the toast; a control\'s tap shows none; with a mouse none', async () => {
   const phone = await openJob(detail(job('working')), () => undefined, undefined, [], '', { matchMedia: mediaOf(true) });
-  phone.$('jhead').querySelector('.t1 .wschip')!.click();
+  phone.$('jhead').querySelector('.t2 .wschip')!.click();
   assert.deepEqual([phone.$('toast').hidden, phone.$('toast-text').textContent], [false, 'Workspace app']);
   phone.key('Escape');
   assert.deepEqual([phone.$('toast').hidden, phone.$('job').hidden], [true, false]);
@@ -947,7 +1165,7 @@ test('job client (SF-119): on a phone or without hover a tap on the workspace ch
   phone.$('jhead').querySelector('[data-back]')!.click();
   assert.equal(phone.$('toast').hidden, true);
   const mouse = await openJob(detail(job('working')), () => undefined, undefined, [], '', { matchMedia: mediaOf(false) });
-  mouse.$('jhead').querySelector('.t1 .wschip')!.click();
+  mouse.$('jhead').querySelector('.t2 .wschip')!.click();
   assert.equal(mouse.$('toast').hidden, true);
 });
 
@@ -1127,7 +1345,7 @@ test('job client (SF-286, SF-421): a ready job\'s card says the planner\'s sugge
   const ready = planned('ready_for_human_review', { suggestion: SUGGESTION, discuss: DISCUSS });
   const page = await openJob(detail(ready));
   assert.equal(crowOf(page).hidden, true);
-  (page.$('jhead').children[0] as FakeElement).click();
+  page.$('jhead').querySelector('[data-back]')!.click();
   await page.flush();
   const card = page.$('list-you').querySelectorAll('.card').find((node) => node.dataset.key === 'app/T-1')!;
   const note = card.querySelector('.planner-clip')!;

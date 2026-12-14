@@ -2,8 +2,9 @@
 // test/support/fake-dom.ts: the Waiting row's check note, the planned ticket page's Check (one
 // POST, off while a check runs), the Start confirmation's note (not checked, stale, not ready: N
 // blocker, M major; none for a ready check), the last check in the planned ticket page's Plan check
-// card (SF-081) and behind the job's Task toggle (on the implement prompt of its Stream, SF-078):
-// the stale mark, the paraphrase and the findings. Start stays on whatever the check says.
+// card (SF-081): the stale mark, the paraphrase and the findings; on the job page the last check before
+// the start as the progress strip's Plan step, none behind the Task toggle of its implement prompt.
+// Start stays on whatever the check says.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { type FakeElement, type FetchRequest, loadPage, type Page } from './support/fake-dom.js';
@@ -218,56 +219,54 @@ test('check client (SF-130): a Task that needs no check: the row\'s note "check 
   assert.match(page.$('ticket-confirm-text').textContent, /comes back to you to approve\.$/);
 });
 
-test('check client (SF-130): the Task toggle of a job whose Task needed no check says why', async () => {
-  const job = {
-    workspace: 'app', ticket: 'T-1', branch: 'T-1-demo', base: 'main', state: 'working', iteration: 1, mr_attempts: 0,
-    updated_at: '2026-11-01T10:05:00.000Z', created_at: '2026-11-01T10:00:00.000Z', error: null, prepared_commit: null, worktree: '/wt/T-1',
-    fixes: 0, gate_fixes: 0, gate_tokens: 0, files: 0, undeclared: 0, deleted: 0, title: 'Demo',
-  };
-  const view = { check: null, stale: false, running: false, current_sha256: 'b'.repeat(64), check_reason: 'small: 1 scope entries, 200 words' };
-  const prompt = { k: '2', ts: '2026-11-01T10:00:02.000Z', it: 1, who: 'factory', t: 'prompt', kind: 'implement', text: '/implement .software-factory/T-1.md', first: '/implement .software-factory/T-1.md', task_changed: false };
-  const page = await openBoard([], (path) => {
-    if (path === 'api/jobs/app/T-1') {
-      return { job, iterations: [], mr: false, gate: true, history: [] };
-    }
-    if (path === 'api/jobs/app/T-1/stream?from=0') {
-      return { entries: [prompt], next: 3, end: true };
-    }
-    return path === 'api/tickets/app/T-1/task' ? '---\nticket: T-1\n---\n' : path === 'api/tickets/app/T-1/check' ? view : undefined;
-  }, [job], '#app/T-1');
-  page.streams.at(-1)!.emit('job', { job, iterations: [], mr: false, gate: true, history: [] });
-  await page.flush();
-  const entry = (page.$('stream').children as FakeElement[]).find((child) => child.dataset.k === '2')!;
-  button(entry, 'Task')!.click();
-  await page.flush();
-  const check = page.$('stream').all().find((element) => element.className === 'task-check')!;
-  assert.deepEqual(check.children.map((child) => child.textContent), ['Task check: not needed: small: 1 scope entries, 200 words.']);
+// A working job of the job page's tests, its implement prompt and its Task file.
+const workingJob = {
+  workspace: 'app', ticket: 'T-1', branch: 'T-1-demo', base: 'main', state: 'working', iteration: 1, mr_attempts: 0,
+  updated_at: '2026-11-01T10:05:00.000Z', created_at: '2026-11-01T10:00:00.000Z', error: null, prepared_commit: null, worktree: '/wt/T-1',
+  fixes: 0, gate_fixes: 0, gate_tokens: 0, files: 0, undeclared: 0, deleted: 0, title: 'Demo',
+};
+const implementPrompt = { k: '2', ts: '2026-11-01T10:00:02.000Z', it: 1, who: 'factory', t: 'prompt', kind: 'implement', text: '/implement .software-factory/T-1.md', first: '/implement .software-factory/T-1.md', task_changed: false };
+// A Task check result of the ticket (a unified result, iteration null) that started at the time given.
+const checkResult = (attempt: string, status: string, findings: number) => ({
+  schema_version: 1, step: 'task_check', attempt, iteration: null, status, reason: null, classic_reason: null, reused_from: null, omissions: [], evidence: [],
+  findings: Array.from({ length: findings }, () => ({ severity: 'major', path: null, line: null, text: 'A gap.', source: 'claude' })),
+  metrics: { seconds: 1, cost_usd: null, tokens: null, model: null, model_version: null, effort: null, role: 'only' },
 });
 
-test('check client: the Task toggle of the job\'s implement prompt shows the last check, a failed one with its error', async () => {
-  const job = {
-    workspace: 'app', ticket: 'T-1', branch: 'T-1-demo', base: 'main', state: 'working', iteration: 1, mr_attempts: 0,
-    updated_at: '2026-11-01T10:05:00.000Z', created_at: '2026-11-01T10:00:00.000Z', error: null, prepared_commit: null, worktree: '/wt/T-1',
-    fixes: 0, gate_fixes: 0, gate_tokens: 0, files: 0, undeclared: 0, deleted: 0, title: 'Demo',
-  };
-  const failed = { ...VIEW, stale: false, check: { ...VIEW.check, status: 'failed', output: null, error: 'The check ended with error_max_turns: limit' } };
-  const prompt = { k: '2', ts: '2026-11-01T10:00:02.000Z', it: 1, who: 'factory', t: 'prompt', kind: 'implement', text: '/implement .software-factory/T-1.md', first: '/implement .software-factory/T-1.md', task_changed: false };
+// The job page of the working job, its detail with these results of the review steps.
+async function openJobPage(results: unknown[] = []): Promise<Page> {
+  const detail = { job: workingJob, iterations: [], mr: false, gate: true, history: [], ...(results.length > 0 ? { review_results: results } : {}) };
   const page = await openBoard([], (path) => {
     if (path === 'api/jobs/app/T-1') {
-      return { job, iterations: [], mr: false, gate: true, history: [] };
+      return detail;
     }
     if (path === 'api/jobs/app/T-1/stream?from=0') {
-      return { entries: [prompt], next: 3, end: true };
+      return { entries: [implementPrompt], next: 3, end: true };
     }
-    return path === 'api/tickets/app/T-1/task' ? '---\nticket: T-1\n---\n' : path === 'api/tickets/app/T-1/check' ? failed : undefined;
-  }, [job], '#app/T-1');
-  page.streams.at(-1)!.emit('job', { job, iterations: [], mr: false, gate: true, history: [] });
+    return path === 'api/tickets/app/T-1/task' ? '---\nticket: T-1\n---\n' : path === 'api/tickets/app/T-1/check' ? VIEW : undefined;
+  }, [workingJob], '#app/T-1');
+  page.streams.at(-1)!.emit('job', detail);
   await page.flush();
-  const entry = (page.$('stream').children as FakeElement[]).find((child) => child.dataset.k === '2')!;
+  return page;
+}
+
+test('check client: the Task toggle of the job\'s implement prompt shows the Task file alone; the check is neither read nor shown there', async () => {
+  const page = await openJobPage();
+  const entry = page.$('stream').querySelectorAll('li.e').find((child) => child.dataset.k === '2')!;
   button(entry, 'Task')!.click();
   await page.flush();
-  const check = page.$('stream').all().find((element) => element.className === 'task-check')!;
-  const shown = check.children.map((child) => child.textContent);
-  assert.match(shown[0]!, /^Task check: check failed · /);
-  assert.deepEqual(shown.slice(1), ['The check ended with error_max_turns: limit']);
+  assert.equal(page.$('stream').all().some((element) => element.className === 'task-check'), false);
+  assert.equal(page.requests.filter((request) => request.path === 'api/tickets/app/T-1/check').length, 0);
+  assert.equal(page.$('stream').all().find((element) => element.classList?.contains('doc') === true)!.textContent, '---\nticket: T-1\n---\n\n');
+});
+
+test('check client: the job page\'s progress strip shows the last Task check before the start as its Plan step: checked for a pass or none, the findings counted, a failed one; a later check does not count', async () => {
+  // The job started at 10:00 (UTC); a result's attempt id starts with its start time.
+  const plan = (page: Page): string[] => (page.$('jhead').querySelector('.strip')!.children[0] as FakeElement).children.map((child) => child.textContent);
+  assert.deepEqual(plan(await openJobPage()), ['Plan', 'checked']);
+  assert.deepEqual(plan(await openJobPage([checkResult('20261101T095000000Z-00000001', 'pass', 0)])), ['Plan', 'checked']);
+  assert.deepEqual(plan(await openJobPage([checkResult('20261101T095000000Z-00000001', 'pass', 0), checkResult('20261101T095500000Z-00000002', 'findings', 2)])), ['Plan', 'checked: 2 findings']);
+  assert.deepEqual(plan(await openJobPage([checkResult('20261101T095000000Z-00000001', 'fail', 0)])), ['Plan', 'check failed']);
+  // A check of the Task after the start says nothing of the plan the job started from.
+  assert.deepEqual(plan(await openJobPage([checkResult('20261101T095000000Z-00000001', 'pass', 0), checkResult('20261101T101000000Z-00000003', 'fail', 0)])), ['Plan', 'checked']);
 });

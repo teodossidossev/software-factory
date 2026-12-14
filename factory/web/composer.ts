@@ -89,9 +89,9 @@ function renderComposer(): void {
   const resumeWord = job.state === 'waiting_limit' ? 'Resume now' : 'Resume';
   msg.placeholder = job.availability?.resume === '' ? (pausedTurn(job) ? `${resumeWord} sends this to the Implementer, if you write one` : `${resumeWord}, then message the Implementer`)
     : PLACEHOLDER[job.state] ?? 'Message';
-  // The actions the server lists for the job, in its order; a ready job's are in its panel, Send
-  // and Quick fix aside.
-  const buttons = listedActions(job).filter((shown) => !ready || MESSAGE_ACTIONS.includes(shown.action))
+  // The actions the server lists for the job, in its order, but the job's own ones (the header's
+  // Job ▾); a ready job's are in its panel, Send and Quick fix aside.
+  const buttons = listedActions(job).filter((shown) => !JOB_MENU_ACTIONS.includes(shown.action) && (!ready || MESSAGE_ACTIONS.includes(shown.action)))
     .map((shown) => actionButton(job, shown.action, shown.label, `btn${shown.primary ? ' primary' : ''}${shown.danger ? ' danger' : ''}`));
   keepFocus(byId('acts'), () => byId('acts').replaceChildren(...buttons));
   // The ready panel first: the More ▾ menu of a panel it removes is closed before a hand-over
@@ -105,6 +105,17 @@ function renderComposer(): void {
   composerRow().hidden = job.state === 'handed_over' || (ready && !readyAsk.has(keyOf(job)));
   const confirm = byId('confirm');
   byId('acts-why').replaceChildren(...whyLines([...byId('composer').querySelectorAll('button')].filter((node) => !confirm.contains(node))));
+  renderJobTools();
+}
+
+// The header's Job ▾ (and Resume beside it) drawn again with the composer: its items follow the
+// same job and availability as the composer's (the shown job's detail, a request out, an unknown
+// outcome), off until that detail came. The focus stays on its button.
+function renderJobTools(): void {
+  const tools = byId('jhead').querySelector<HTMLElement>('.tools');
+  if (tools !== null && shownJob() !== null) {
+    keepFocus(tools, () => tools.replaceChildren(...jobMenuControls(shownDetail()?.job ?? null)));
+  }
 }
 
 // Why Send or Dismiss of the planner's suggestion is off, or '': either one's request out keeps both
@@ -235,7 +246,8 @@ function actionButton(job: JobRow, action: string, label: string, className: str
   if (reason === '' && state.confirm !== null) {
     reason = 'a confirmation is open: confirm or cancel it first.';
   }
-  if (reason === '' && MESSAGE_ACTIONS.includes(action) && byIdAs('msg', 'textarea').value.trim() === '') {
+  // An empty box: Send sends "Go on." where the job offers it; else write first.
+  if (reason === '' && MESSAGE_ACTIONS.includes(action) && byIdAs('msg', 'textarea').value.trim() === '' && !(action === 'say' && goOnOffered(job))) {
     reason = 'write a message first.';
   }
   node.disabled = reason !== '';
@@ -387,16 +399,13 @@ function moreMenu(items: readonly HTMLElement[], toggleClass = 'btn small'): HTM
   return wrap;
 }
 
-// The hand-over panel's More ▾ menu: Take it back (with what it does), Refresh MR status, a
-// separator, Abort the job….
+// The hand-over panel's More ▾ menu: Take it back (with what it does) and Refresh MR status; Abort
+// is the header's Job ▾.
 function handoverMenu(job: JobRow): HTMLElement {
   const takeback = actionButton(job, 'takeback', 'Take it back', 'ho-item');
   takeback.append(el('span', 'muted', 'Your checkout returns to how it was; the job stays ready.'));
   const refresh = actionButton(job, 'mr-status', 'Refresh MR status', 'ho-item');
-  const separator = el('div', 'ho-sep');
-  separator.setAttribute('role', 'separator');
-  const abort = actionButton(job, 'abort', 'Abort the job…', 'ho-item danger');
-  return moreMenu([takeback, refresh, separator, abort]);
+  return moreMenu([takeback, refresh]);
 }
 
 // The composer's More ▾ menu's items, made by moreMenu as buttons.
@@ -448,8 +457,8 @@ function chatGptLink(job: JobRow): string | null {
 const takesChatLink = (job: JobRow): boolean => (chatGptLink(job) !== null || job.planner?.owner === 'claude_code') && job.planner?.chat === null;
 
 // The ready panel of a job ready for review, right after #confirm, drawn again on each call (the
-// focus kept): one row with the listed primary action, Ask for a change (which shows .crow), More ▾
-// and the listed dangerous one (Abort…), and under it the planning chat link field while it is
+// focus kept): one row with the listed primary action, Ask for a change (which shows .crow) and
+// More ▾ (Abort is the header's Job ▾), and under it the planning chat link field while it is
 // open. Any other job, or none, has no panel; a job shown in another state leaves readyAsk and
 // readyChat. While a card's button wants the focus in the box (state.wantFocus 'composer'), Ask
 // for a change opens, for the box to take it.
@@ -490,10 +499,6 @@ function renderReadyPanel(job: JobRow | null): void {
   ask.id = 'ask-button';
   ask.setAttribute('aria-expanded', String(readyAsk.has(key)));
   row.append(ask, moreMenu(readyMenuItems(job), 'btn'));
-  const danger = listed.find((shown) => shown.danger);
-  if (danger !== undefined) {
-    row.append(actionButton(job, danger.action, danger.label, 'btn danger rd-abort'));
-  }
   const parts: HTMLElement[] = [row];
   if (readyChat.has(key) && takesChatLink(job)) {
     const chat = el('div', 'rd-chat');
@@ -514,7 +519,7 @@ function renderReadyPanel(job: JobRow | null): void {
 function readyMenuItems(job: JobRow): HTMLElement[] {
   const items: HTMLElement[] = [];
   for (const shown of listedActions(job)) {
-    if (shown.primary || shown.danger || MESSAGE_ACTIONS.includes(shown.action)) {
+    if (shown.primary || shown.danger || MESSAGE_ACTIONS.includes(shown.action) || JOB_MENU_ACTIONS.includes(shown.action)) {
       continue;
     }
     if (shown.action === 'mr-status') {
@@ -541,6 +546,104 @@ function readyMenuItems(job: JobRow): HTMLElement[] {
     items.push(open);
   }
   return items;
+}
+
+// ---------- The header's Job ▾ menu (the job's own actions) ----------
+
+// The actions of the job itself, in the header's Job ▾ menu rather than the composer.
+const JOB_MENU_ACTIONS: readonly string[] = ['pause', 'resume', 'abort', 'restart', 'archive'];
+
+// Job ▾ and its menu: each of JOB_MENU_ACTIONS the server lists for the job and that is available
+// now, in its order (Abort as Stop… outside a stop, where the stop's own words say Abort…; Archive
+// asks first), open while state.jobMenu is; the Resume (Resume now) of a paused job, or one parked
+// on a usage limit, also beside it. Job ▾ is off while the menu would be empty, and while the job's
+// detail (job null) has not come.
+function jobMenuControls(job: JobRow | null): HTMLElement[] {
+  const listed = job === null ? [] : listedActions(job).filter((item) => JOB_MENU_ACTIONS.includes(item.action));
+  const shown = listed.filter((item) => availability(item.action, job) === '');
+  const nodes: HTMLElement[] = [];
+  const resume = shown.find((item) => item.action === 'resume');
+  if (job !== null && (job.state === 'paused' || job.state === 'waiting_limit') && resume !== undefined) {
+    nodes.push(actionButton(job, 'resume', resume.label, 'btn small primary'));
+  }
+  const wrap = el('div', 'job-more');
+  const toggle = button('btn small', 'Job ▾', { jobmenu: '' });
+  toggle.setAttribute('aria-haspopup', 'menu');
+  toggle.setAttribute('aria-expanded', String(state.jobMenu && shown.length > 0));
+  toggle.disabled = shown.length === 0;
+  // Off: why its first listed action is off (a request out, an unknown outcome), else that none applies.
+  if (shown.length === 0) {
+    toggle.setAttribute('title', job === null ? availability('abort', null) : listed[0] === undefined ? 'Nothing to do on the job itself now.' : availability(listed[0].action, job));
+  }
+  const menu = el('div', 'ho-menu job-menu');
+  menu.setAttribute('role', 'menu');
+  menu.setAttribute('aria-label', 'Job');
+  menu.hidden = !state.jobMenu || shown.length === 0;
+  for (const item of shown) {
+    const label = item.action === 'abort' ? (job?.state === 'needs_human' ? item.label : 'Stop…') : item.action === 'archive' ? 'Archive…' : item.label;
+    const entry = button(`ho-item${item.action === 'abort' ? ' danger' : ''}`, label, { act: item.action });
+    entry.id = `job-${item.action}`;
+    entry.setAttribute('role', 'menuitem');
+    // An open confirmation is answered first, as the composer's buttons say: no other action meanwhile.
+    if (state.confirm !== null) {
+      entry.disabled = true;
+      entry.setAttribute('title', 'a confirmation is open: confirm or cancel it first.');
+    }
+    menu.append(entry);
+  }
+  wrap.append(toggle, menu);
+  nodes.push(wrap);
+  return nodes;
+}
+
+// The Job ▾ menu's items.
+const jobMenuItems = (): HTMLButtonElement[] => [...byId('jhead').querySelectorAll<HTMLButtonElement>('.job-menu [role="menuitem"]')];
+
+// Opens or closes the Job ▾ menu; an opened one focuses its first item, a closed one its toggle.
+function setJobMenu(open: boolean, focusToggle = false): void {
+  if (state.jobMenu === open) {
+    return;
+  }
+  state.jobMenu = open;
+  renderHead();
+  if (open) {
+    jobMenuItems()[0]?.focus();
+  } else if (focusToggle) {
+    byId('jhead').querySelector<HTMLElement>('[data-jobmenu]')?.focus();
+  }
+}
+
+// The Job ▾ menu's part of a click (routing.js onClick): a choice or a click outside it closes it;
+// its toggle opens or closes it. True when the click was the toggle's.
+function jobMenuClick(clicked: HTMLElement | null, target: HTMLElement | null): boolean {
+  if (state.jobMenu && clicked !== null && clicked.closest('[data-jobmenu]') === null
+    && (clicked.closest('.job-menu') === null || clicked.closest('[role="menuitem"]') !== null)) {
+    setJobMenu(false);
+  }
+  if (target?.dataset.jobmenu === undefined) {
+    return false;
+  }
+  setJobMenu(!state.jobMenu);
+  return true;
+}
+
+// The open Job ▾ menu's keys (routing.js onKey): Escape closes it, the focus back on Job ▾; Arrow
+// Down and Up move between its items (from its toggle too). True when the key was its.
+function jobMenuKeys(event: KeyboardEvent, target: HTMLElement | null): boolean {
+  const arrow = event.key === 'ArrowDown' || event.key === 'ArrowUp';
+  if (!state.jobMenu || !(event.key === 'Escape' || (arrow && target?.closest('.job-more') !== null && target !== null))) {
+    return false;
+  }
+  event.preventDefault();
+  if (!arrow) {
+    setJobMenu(false, true);
+    return true;
+  }
+  const items = jobMenuItems();
+  const at = items.findIndex((item) => item === document.activeElement);
+  const step = event.key === 'ArrowDown' ? 1 : -1;
+  items[at < 0 ? (step === 1 ? 0 : items.length - 1) : (at + step + items.length) % items.length]?.focus();
+  return true;
 }
 
 // The composer's own buttons, which composerAct handles: the planner block's, the planning chat

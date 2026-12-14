@@ -32,8 +32,6 @@
   <script src="workflow-editor.js" defer></script>
   <script src="worklog.js" defer></script>
   <script src="worklog-day.js" defer></script>
-  <script src="mr-row.js" defer></script>
-  <script src="review-page.js" defer></script>
   <script src="digest-brief.js" defer></script>
   <script src="setup.js" defer></script>
   <script src="engine.js" defer></script>
@@ -202,7 +200,6 @@
           <span id="action-doubt" class="status error" role="status" aria-live="polite"></span>
           <button id="refresh-button" type="button" class="btn small" hidden>Refresh state</button>
         </div>
-        <div id="acts-why" class="why"></div>
       </div>
     </div>
     <!-- The Changes screen: job-screens.js builds the tree, the divider and the diff pane in it. -->
@@ -427,9 +424,6 @@
       </div>
     </div>
   </section>
-
-  <!-- The Merge requests page: a job from an open merge request's review comments (review-page.js). -->
-  <section id="merge-requests" hidden aria-label="Merge requests"></section>
 
   <!-- New ticket (planning-source.js): the top bar while it is shown, the title and Cancel, the form
        on the left, What happens next on the right (the workspace's workflow). A workspace that reads

@@ -90,7 +90,7 @@ function openSettings(section: SettingsSection | null = 'workspaces'): void {
   scrollToSection(section);
 }
 
-// The page hides (review-page.js leavePages): a skill's text closes, nothing is kept in view.
+// The page hides (routing.js leavePages): a skill's text closes, nothing is kept in view.
 function leaveSettings(): void {
   byId('settings').hidden = true;
   stg.anchor = null;

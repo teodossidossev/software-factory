@@ -90,7 +90,7 @@ const SECURITY_HEADERS = {
 // The dashboard's script: classic scripts that share the page's globals, in load order.
 // dashboard.html has one deferred <script> per entry, in this order; nothing at the top level of a
 // file uses a name defined in a later one.
-export const DASHBOARD_SCRIPTS = ['core.js', 'job-screens.js', 'job-delivery.js', 'job-rounds.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'planning-source.js', 'reports.js', 'goals.js', 'workflow-planning.js', 'workflow-view.js', 'workflow-editor.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'engine.js', 'skills.js', 'settings.js', 'health.js', 'main.js'] as const;
+export const DASHBOARD_SCRIPTS = ['core.js', 'job-screens.js', 'job-delivery.js', 'job-rounds.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'planning-source.js', 'reports.js', 'goals.js', 'workflow-planning.js', 'workflow-view.js', 'workflow-editor.js', 'worklog.js', 'worklog-day.js', 'digest-brief.js', 'setup.js', 'engine.js', 'skills.js', 'settings.js', 'health.js', 'main.js'] as const;
 export type DashboardScript = (typeof DASHBOARD_SCRIPTS)[number];
 // The files of each entry of DASHBOARD_SCRIPTS, in load order: url, the file
 // served, is the build output dist/web/<name>.js; source, the file written by hand, is
@@ -115,8 +115,7 @@ const WORKLOG_GUIDE = 'docs/guide/worklog.md';
 // the start screen once the Task file is written, or with sf start. Archive of a job card is
 // archiveFinished (terminal only), never the any-state reset. Simplify is sf simplify only.
 // The merge request on the Git host: mr-create, mr-merge and mr-status as sf mr create,
-// merge and status, and mergeRequestHost for whether they are on for a job's workspace; the reads
-// openMergeRequests, mergeRequestThreads and mergeRequestOverview (GET, src/dashboard-routes.ts).
+// merge and status, and mergeRequestHost for whether they are on for a job's workspace.
 // Pause, Resume and Restart as sf pause, resume and restart.
 // The hand-over to the user's checkout: handover, takeback, handedDone and markMerged (Merged —
 // archive) as sf handover, takeback, handed-done and handed-done --merged, and checkHandedOver, the check for the
@@ -126,7 +125,7 @@ const WORKLOG_GUIDE = 'docs/guide/worklog.md';
 // switch's operation lock (src/workspace-engine.ts: without it the switch's POST answers 404).
 export type DashboardActions = Pick<Execution, 'start' | 'approve' | 'abort' | 'say' | 'quickFix' | 'retryReview' | 'retryMr' | 'acceptGate' | 'settle' | 'archiveFinished'
   | 'createMergeRequest' | 'mergeMergeRequest' | 'mergeRequestStatus' | 'mergeRequestHost' | 'pause' | 'resumePaused' | 'restart'
-  | 'handover' | 'takeback' | 'handedDone' | 'markMerged' | 'checkHandedOver' | 'mergeRequestView' | 'saveMr' | 'resetMr' | 'openMergeRequests' | 'mergeRequestThreads' | 'mergeRequestOverview'
+  | 'handover' | 'takeback' | 'handedDone' | 'markMerged' | 'checkHandedOver' | 'mergeRequestView' | 'saveMr' | 'resetMr'
   | 'sendLastReview' | 'dismissLastReview'> & Partial<Pick<Execution, 'exclusive'>>;
 
 // The start screen's data and changes: the workspace registry and the Task files (src/setup.ts).
@@ -526,7 +525,7 @@ export async function startDashboard(
       (req.method === 'GET' ? reads.route(req, res, path, target.searchParams, remote) : posts.handlePost(req, res, workflowOverlayPost(workflowEditor, what.name ?? '', what.validate), remote)).catch(failed);
       return;
     }
-    if (what.kind === 'action' || what.kind === 'workspace-remove' || what.kind === 'ticket-action' || what.kind === 'ticket-owner' || what.kind === 'ticket-chat' || what.kind === 'workspace-edit' || what.kind === 'digest-settings' || what.kind === 'digest-run' || what.kind === 'mr-job' || what.kind === 'coordinator-request' || what.kind === 'ticket-import' || what.kind === 'worklog') {
+    if (what.kind === 'action' || what.kind === 'workspace-remove' || what.kind === 'ticket-action' || what.kind === 'ticket-owner' || what.kind === 'ticket-chat' || what.kind === 'workspace-edit' || what.kind === 'digest-settings' || what.kind === 'digest-run' || what.kind === 'coordinator-request' || what.kind === 'ticket-import' || what.kind === 'worklog') {
       if (req.method !== 'POST') {
         empty(res, 405, { allow: 'POST' });
         return;

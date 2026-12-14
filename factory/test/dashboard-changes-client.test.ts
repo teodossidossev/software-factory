@@ -447,7 +447,12 @@ function mediaOf(narrow: boolean) {
   });
   return { screen, matchMedia };
 }
-const cxtree = (page: Page): [string, string | null, boolean] => [page.$('cxtree').textContent, page.$('cxtree').getAttribute('aria-expanded'), page.$('scrChanges').querySelector('.tree')!.classList.contains('folded')];
+// SF-432: the tree has no fold: no toggle, the filter and the rows always drawn.
+const treeShown = (page: Page): [boolean, boolean, boolean, boolean] => {
+  const tree = page.$('scrChanges').querySelector('.tree')!;
+  return [page.document.getElementById('cxtree') === null, tree.classList.contains('folded'), tree.querySelector('#cxq') !== null, rows(page).length > 0];
+};
+const OPEN_TREE = [true, false, true, true];
 
 test('changes client (SF-119): below 768 px the diff is unified with no layout switch and no Before / After, the stored side by side kept; a wider window draws side by side again', async () => {
   const stored = new Map<string, string>([['sf-diff-mode', 'side']]);
@@ -465,53 +470,42 @@ test('changes client (SF-119): below 768 px the diff is unified with no layout s
     ['dfile', ['Side-by-side', 'Unified'], 'side']);
 });
 
-test('changes client (SF-119): the tree folds by its toggle; below 768 px a chosen file folds it and focuses the diff, wider it stays open; another job opens it again', async () => {
-  const other = { ...job('awaiting_review'), ticket: 'T-2', branch: 'T-2-demo' };
-  const narrow = mediaOf(true);
-  const get = (path: string) => (path === 'api/jobs/app/T-2' ? detail(other) : api(path.replace('/app/T-2/', '/app/T-1/')));
-  const page = await openChanges(job('awaiting_review'), get, '/changes', { matchMedia: narrow.matchMedia });
-  assert.deepEqual([...cxtree(page), page.$('cxtree').getAttribute('aria-controls')], ['▾ Files', 'true', false, 'tlist']);
-  page.$('cxtree').click();
-  assert.deepEqual(cxtree(page), ['▸ Files', 'false', true]);
-  page.$('cxtree').click();
-  assert.deepEqual(cxtree(page), ['▾ Files', 'true', false]);
-  // A folder's click leaves the tree open; a file's folds it, its diff shown and focused.
-  rowOf(page, 'd:docs').click();
-  assert.deepEqual(cxtree(page), ['▾ Files', 'true', false]);
-  rowOf(page, 'f:src/app/main.ts').click();
-  await page.flush();
-  assert.deepEqual([...cxtree(page), dpath(page), page.document.activeElement], ['▸ Files', 'false', true, 'src/app/main.ts', page.$('dbody')]);
-  // Another job: the tree open again.
-  page.streams.at(-1)!.emit('jobs', { jobs: [job('awaiting_review'), other] });
-  page.location.hash = '#app/T-2/changes';
-  page.window.dispatch('hashchange');
-  await page.flush();
-  page.streams.at(-1)!.emit('job', detail(other));
-  await page.flush();
-  assert.deepEqual(cxtree(page), ['▾ Files', 'true', false]);
-  // Not narrow: a file's click leaves the tree open.
-  const wide = await openChanges(job('awaiting_review'), (path) => api(path), '/changes', { matchMedia: mediaOf(false).matchMedia });
-  rowOf(wide, 'f:src/app/main.ts').click();
-  await wide.flush();
-  assert.deepEqual([...cxtree(wide), dpath(wide)], ['▾ Files', 'true', false, 'src/app/main.ts']);
+test('changes client (SF-432): below 768 px and wider alike the tree has no fold: a file\'s click shows its diff with the tree and the filter still drawn, the row focused; a folder\'s click opens and closes it', async () => {
+  for (const narrow of [true, false]) {
+    const page = await openChanges(job('awaiting_review'), (path) => api(path), '/changes', { matchMedia: mediaOf(narrow).matchMedia });
+    assert.deepEqual(treeShown(page), OPEN_TREE, String(narrow));
+    // A folder under the cursor closes on a click, and opens again.
+    rowOf(page, 'd:docs').click();
+    rowOf(page, 'd:docs').click();
+    assert.equal(rowOf(page, 'd:docs').getAttribute('aria-expanded'), 'false', String(narrow));
+    rowOf(page, 'd:docs').click();
+    assert.equal(rowOf(page, 'd:docs').getAttribute('aria-expanded'), 'true', String(narrow));
+    rowOf(page, 'f:src/app/main.ts').click();
+    await page.flush();
+    assert.deepEqual([...treeShown(page), dpath(page), page.document.activeElement === rowOf(page, 'f:src/app/main.ts'), page.$('toast').hidden],
+      [...OPEN_TREE, 'src/app/main.ts', true, true], String(narrow));
+  }
 });
 
-test('changes client (SF-119): the keys of a folded tree: / opens it and focuses the filter, an arrow opens it and moves in it; Enter on the toggle is left to the button', async () => {
+test('changes client (SF-432): the keys below 768 px: Enter on a file shows its diff and focuses it, the tree and the filter still drawn; / focuses the filter; the arrows move in the tree; Up and Down in the diff stay the diff\'s', async () => {
   const page = await openChanges(job('awaiting_review'), (path) => api(path), '/changes', { matchMedia: mediaOf(true).matchMedia });
-  rowOf(page, 'f:src/app/main.ts').click();
+  rowOf(page, 'f:README.md').click();
   await page.flush();
-  assert.deepEqual([cxtree(page)[2], page.document.activeElement], [true, page.$('dbody')]);
-  page.key('/');
-  assert.deepEqual([...cxtree(page), page.document.activeElement], ['▾ Files', 'true', false, page.$('cxq')]);
+  assert.equal(dpath(page), 'README.md');
+  // The row chosen has the focus: Enter on it.
   rowOf(page, 'f:src/app/main.ts').click();
+  assert.deepEqual([selected(page), page.document.activeElement === rowOf(page, 'f:src/app/main.ts')], [['f:src/app/main.ts'], true]);
+  page.key('Enter');
   await page.flush();
-  assert.deepEqual([cxtree(page)[2], page.document.activeElement], [true, page.$('dbody')]);
-  // Up and Down in the diff scroll it; Left is the tree's.
+  assert.deepEqual([...treeShown(page), dpath(page), page.document.activeElement], [...OPEN_TREE, 'src/app/main.ts', page.$('dbody')]);
+  // Up and Down in the diff scroll it: the tree's selection stays.
   page.key('ArrowDown');
-  assert.equal(cxtree(page)[2], true);
+  assert.deepEqual([selected(page), page.document.activeElement], [['f:src/app/main.ts'], page.$('dbody')]);
+  page.key('/');
+  assert.deepEqual([...treeShown(page), page.document.activeElement], [...OPEN_TREE, page.$('cxq')]);
+  // Left from the file goes to its folder, in the tree.
+  rowOf(page, 'f:src/app/main.ts').click();
+  await page.flush();
   page.key('ArrowLeft');
-  assert.deepEqual([cxtree(page)[2], page.document.activeElement?.classList.contains('trow'), selected(page)], [false, true, ['d:src/app']]);
-  page.$('cxtree').focus();
-  const enter = page.key('Enter');
-  assert.equal(enter.defaultPrevented, false);
+  assert.deepEqual([...treeShown(page), page.document.activeElement?.classList.contains('trow'), selected(page)], [...OPEN_TREE, true, ['d:src/app']]);
 });

@@ -20,7 +20,6 @@ import { landingsOf } from './dashboard-landings.js';
 import { jobDetail, planOf, ticketEntry, ticketsPayload, withPreview, workspacesPayload } from './dashboard-payloads.js';
 import { readWorkflowView } from './dashboard-workflow.js';
 import { workflowOverlayRead } from './dashboard-workflow-editor.js';
-import { mergeRequestOverviewRead, mergeRequestThreadsRead, openMergeRequestsRead } from './dashboard-routes.js';
 import { FactoryError } from './errors.js';
 import { sendJson, statusOf } from './http.js';
 import { ENGINE_STATUS, inspectWorkspaceEngine } from './workspace-engine.js';
@@ -215,10 +214,6 @@ export function readHandlers(ctx: DashboardContext) {
     // A workspace's engine, mode and revision, and the runs of the repeated canary=<ticket> as canaries
     // (src/workspace-engine.ts), read-only; POST switches it (src/dashboard-posts.ts).
     { pattern: 'api/workspaces/*/engine', when: (query) => [...query.keys()].every((key) => key === 'canary'), handler: ({ res, params: [workspace], query }) => engineRead(res, workspace!, query.getAll('canary')) },
-    // A workspace's merge requests on its Git host, read when asked; a refusal as refuseRead says.
-    { pattern: 'api/workspaces/*/merge-requests', when: noQuery, handler: ({ res, params }) => hostRead(res, openMergeRequestsRead(actions, params)) },
-    { pattern: 'api/workspaces/*/merge-requests/*/threads', when: noQuery, handler: ({ res, params }) => hostRead(res, mergeRequestThreadsRead(actions, params)) },
-    { pattern: 'api/workspaces/*/merge-requests/*/overview', when: noQuery, handler: ({ res, params }) => hostRead(res, mergeRequestOverviewRead(actions, params)) },
   ];
 
   async function visionRead(res: ServerResponse, workspace: string): Promise<void> {

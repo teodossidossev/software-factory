@@ -49,7 +49,7 @@ export type PageReadiness = Readiness | readonly Readiness[];
 // shows of the fixture's data: the e2e job's Cypress progress on its card, the workflow's first step, both Goals weeks
 // (on a Goals page with tiles, this week's landings tile beside last week's; on the older one with
 // one weekly table, each week's button of its Tasks), the digest's section, the Stats tiles, the
-// review request, Settings with the workspace's engine read, the worklog's day, the planned ticket's Task, New ticket's plan
+// Settings with the workspace's engine read, the worklog's day, the planned ticket's Task, New ticket's plan
 // checker under its workspace (the classic workflow's: Claude), the ready job's Stream with its
 // last review's comments, its MR title and added line, the stopped job's stop card, the e2e job's
 // strip with its whole Cypress note, and the landing rails of the factory's own job and of its
@@ -70,7 +70,6 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   ['#goals', [{ selector: '.gl-tiles .st-tile', text: 'last week 2' }, { selector: '[data-gl^="week-"]', min: 2 }]],
   ['#digest', { selector: '.dg-brief .dg-sec' }],
   ['#stats', { selector: '#stats .st-tiles .st-tile-value' }],
-  ['#merge-requests', { selector: '#merge-requests', text: 'Fixture review request' }],
   ['#settings', { selector: `#settings [data-workspace="${WS}"] [data-engine-mode]`, text: 'Classic' }],
   ['#worklog', { selector: '.wl-dayitem' }],
   [`#${WS}/SF-4/ticket`, { selector: '#ticket', text: 'Fixture task body' }],
@@ -114,7 +113,6 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'workflow-view.ts': ['#workflow'], 'workflow-graph.ts': ['#workflow'], 'workflow-planning.ts': ['#workflow'], 'workflow-editor.ts': ['#workflow'],
   'goals.ts': ['#goals'],
   'reports.ts': ['#digest', '#stats'], 'digest-brief.ts': ['#digest', '#settings'],
-  'review-page.ts': ['#merge-requests'],
   'setup.ts': ['#new-ticket', '#settings'],
   'settings.ts': ['#settings'], 'engine.ts': ['#settings'], 'skills.ts': ['#settings'],
   'worklog.ts': ['#worklog', '#settings'], 'worklog-day.ts': ['#worklog'],
@@ -550,10 +548,6 @@ const DIGEST: DigestRecord = {
 };
 const DIGESTS: DigestList = { running: false, digests: [{ id: DIGEST.id, trigger: 'scheduled', ended_at: DIGEST.ended_at }] };
 
-const MERGE_REQUESTS: OpenMergeRequest[] = [{ number: 7, title: 'Fixture review request', author: 'colleague', source: 'feature/fixture', target: 'main', url: 'https://example.invalid/fixture/pull/7', updated_at: at('10:00'), draft: false }];
-const OVERVIEW: MergeRequestOverview = { number: 7, ready: true, reasons: [], behind: 0, pipeline: { state: 'passed', text: 'Pipeline passed', url: null }, sonar: null, comments: { human: 1, bot: 0 } };
-const THREADS: ReviewThread[] = [{ id: 't1', resolved: false, path: 'src/greeting.ts', line: 2, comments: [{ author: 'colleague', body: 'Fixture comment.', created_at: at('10:05'), bot: false }] }];
-
 const SKILLS: SkillsPayload = {
   skills: [{ name: 'fixture-skill', source: null, updated: at('08:00'), description: 'The capture\'s fixture skill.' }],
   roles: { implementer: ['fixture-skill'], claude_review: [], codex_gate: [], task_check: [], planner: [] }, missing: [], coordinator: { workspace: WS, skills: {} },
@@ -664,9 +658,6 @@ function jsonReply(path: string, query: URLSearchParams): unknown {
     '/api/skills/fixture-skill': () => SKILL_TEXT,
     '/api/worklog': () => WORKLOG,
     [`/api/worklog/${WORKLOG_DAY.date}`]: () => WORKLOG_DAY,
-    [`/api/workspaces/${WS}/merge-requests`]: () => MERGE_REQUESTS,
-    [`/api/workspaces/${WS}/merge-requests/7/overview`]: () => OVERVIEW,
-    [`/api/workspaces/${WS}/merge-requests/7/threads`]: () => THREADS,
     [`/api/tickets/${WS}/SF-4/page`]: () => TICKET_PAGE,
     [`/api/tickets/${WS}/SF-4/planner`]: () => ({ session: null, prototypes: [] }),
   };

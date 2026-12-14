@@ -71,7 +71,7 @@ test('each file of factory/web/ shows its pages; every other file there and ever
   const cases: Array<[string, string[]]> = [
     ['board.ts', ['#board']], ['board-cards.ts', ['#board', '#home']], ['coordinator.ts', ['#board']], ['home.ts', ['#board', '#home']],
     ['workflow-view.ts', ['#workflow']], ['workflow-graph.ts', ['#workflow']], ['workflow-planning.ts', ['#workflow']], ['workflow-editor.ts', ['#workflow']],
-    ['goals.ts', ['#goals']], ['reports.ts', ['#digest', '#stats']], ['review-page.ts', ['#merge-requests']],
+    ['goals.ts', ['#goals']], ['reports.ts', ['#digest', '#stats']],
     // The Digest page's brief and the Morning digest's controls on Settings share one script.
     ['digest-brief.ts', ['#digest', '#settings']],
     // Settings: its own script, the engine's and the skills'; setup.ts and worklog.ts keep New ticket and Worklog.
@@ -105,7 +105,7 @@ test('each file of factory/web/ shows its pages; every other file there and ever
   assert.deepEqual(dashboardHashesOf(['factory/web/skills.ts', 'factory/static/app.css']), [...shared.slice(0, 4), '#settings', ...shared.slice(4)].filter((hash, index, all) => all.indexOf(hash) === index).sort((a, b) => ALL.indexOf(a) - ALL.indexOf(b)));
   assert.deepEqual(dashboardLabels(['#board', J]), ['#board [light]', '#board [dark]', `${J} [light]`, `${J} [dark]`]);
   // #settings takes the old #skills' place in PAGES, ready once the fixture workspace's engine reads Classic.
-  assert.deepEqual([ALL.includes('#skills'), ALL.indexOf('#settings') === ALL.indexOf('#merge-requests') + 1, PAGES.get('#settings')], [false, true, { selector: '#settings [data-workspace="fixture"] [data-engine-mode]', text: 'Classic' }]);
+  assert.deepEqual([ALL.includes('#skills'), ALL.indexOf('#settings') === ALL.indexOf('#stats') + 1, PAGES.get('#settings')], [false, true, { selector: '#settings [data-workspace="fixture"] [data-engine-mode]', text: 'Classic' }]);
 });
 
 test('the mapping from before Settings (a legacy fixture module, a capture without labels) keeps the old pages and their order: skills.ts shows #skills where #settings is now, setup.ts and worklog.ts their own page only, settings.ts and engine.ts the shared pages', () => {
@@ -948,7 +948,6 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   const reads = [
     '/api/jobs', '/api/health', '/api/coordinator', '/api/goals', '/api/stats', '/api/workflows', '/api/digests', '/api/skills', '/api/skills/fixture-skill', '/api/worklog',
     '/api/workspaces', '/api/workspaces/fixture/engine',
-    '/api/workspaces/fixture/merge-requests', '/api/workspaces/fixture/merge-requests/7/overview', '/api/workspaces/fixture/merge-requests/7/threads',
     '/api/tickets/fixture/SF-4/page', '/api/tickets/fixture/SF-4/planner', '/api/jobs/fixture/SF-1', '/api/jobs/fixture/SF-1/stream', '/api/jobs/fixture/SF-1/changes', '/api/jobs/fixture/SF-1/mr-view',
     '/api/jobs/fixture/SF-6', '/api/jobs/fixture/SF-6/stream',
   ];

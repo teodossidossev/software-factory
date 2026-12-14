@@ -37,7 +37,7 @@ export type PageReadiness = Readiness | readonly Readiness[];
 // Every page a capture may take, by its URL hash, in the order the screenshots keep, and what it
 // shows of the fixture's data: the ready job's card, the workflow's first step, both Goals weeks
 // (on a Goals page with tiles, this week's landings tile beside last week's; on the older one with
-// one weekly table, each week's button of its Tasks), the digest's section, the Stats chart, the
+// one weekly table, each week's button of its Tasks), the digest's section, the Stats tiles, the
 // review request, the skill, the worklog's day, the planned ticket's Task, and the ready job's
 // Stream message, MR title and added line.
 const J = `#${WS}/SF-1`;
@@ -47,7 +47,7 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   ['#workflow', { selector: '[data-wfstep="implement"]' }],
   ['#goals', [{ selector: '.gl-tiles .st-tile', text: 'last week 2' }, { selector: '[data-gl^="week-"]', min: 2 }]],
   ['#digest', { selector: '.dg-brief .dg-sec' }],
-  ['#stats', { selector: '[data-chart="cost-day"] svg' }],
+  ['#stats', { selector: '#stats .st-tiles .st-tile-value' }],
   ['#merge-requests', { selector: '#merge-requests', text: 'Fixture review request' }],
   ['#skills', { selector: '[data-sk-open="fixture-skill"]' }],
   ['#worklog', { selector: '.wl-dayitem' }],

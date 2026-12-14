@@ -1,7 +1,7 @@
 // What MrPart (src/execution/mr-steps.ts) calls of each other part, by just those methods; MrPeers
 // there groups them.
 import type { DecisionNote } from '../decision-records.js';
-import type { FileChange, Handover, Job } from '../jobs.js';
+import type { FileChange, Handover, Job, JobState } from '../jobs.js';
 import type { Patch } from '../patch.js';
 import type { Workspace } from '../registry.js';
 import type { ReviewItem } from '../review.js';
@@ -41,4 +41,6 @@ export interface MrTurns {
   publish(job: Job, live: Live, outcome: Extract<IdleOutcome, { ok: true }>, built: Patch, extraSections: string[]): Promise<{ job: Job; changes: FileChange[] }>;
   session(job: Job, workspace: Workspace): ImplementerSession;
   resumeFix?(job: Job): Promise<boolean>;
+  // The user's message in the runner (Go on runs a guarded launch's held step again: agent-holds.ts).
+  sayInRunner?(workspaceName: string, ticket: string, message: string): Promise<{ state: JobState; queued: boolean }>;
 }

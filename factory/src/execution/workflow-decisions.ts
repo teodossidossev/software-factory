@@ -44,6 +44,8 @@ import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { FactoryError } from '../errors.js';
+import { SANDBOX_UNAVAILABLE } from '../session-wrapper.js';
+import { refusalProved, WORKFLOW_SANDBOX_STOP } from './agent-holds.js';
 import { type Job, now, TERMINAL_STATES } from '../jobs.js';
 import type { LedgerEntry } from '../ledger.js';
 import { type HeldLock, tryLock, withLock } from '../pid-lock.js';
@@ -54,7 +56,7 @@ import { CHECKPOINT_FILE, type ContinuationAction, type ContinuationRecord, type
 import { positionOf } from '../workflow-checkpoint.js';
 import { checkPayload, type DecisionCategory, type DecisionPayload, decisionBinding, type Offer, offersFor, type SettleItem } from '../workflow-decision-policy.js';
 import {
-  type DecisionCause, type DecisionEvidence, type DecisionRequestEntry, evidenceIntact, isUnsettled, REVIEW_CAP_CODES, requestId, type WorkflowDecisionRequestV1,
+  type DecisionCause, type DecisionEvidence, type DecisionOrigin, type DecisionRequestEntry, evidenceIntact, isUnsettled, REVIEW_CAP_CODES, requestId, type WorkflowDecisionRequestV1,
   type WorkflowDecisionResolution,
 } from '../workflow-decision-records.js';
 import { evaluateCommand, type StopReason, type WorkflowDecision } from '../workflow-evaluator.js';
@@ -69,8 +71,8 @@ import { journalOf } from './continuation-journal.js';
 
 export const DECISION_REQUESTED = 'decision_requested';
 
-// The message of a decision_requested stop.
-export const decisionMessage = (job: Pick<Job, 'workspace' | 'ticket'>): string => `Waiting for a decision: sf decision list ${job.workspace} ${job.ticket}`;
+// The message of a decision_requested stop; a workflow agent's sandbox refusal's starts with WORKFLOW_SANDBOX_STOP.
+export const decisionMessage = (job: Pick<Job, 'workspace' | 'ticket'>, request?: Pick<WorkflowDecisionRequestV1, 'stop_code'>): string => `${request?.stop_code === SANDBOX_UNAVAILABLE ? `${WORKFLOW_SANDBOX_STOP}. ` : ''}Waiting for a decision: sf decision list ${job.workspace} ${job.ticket}`;
 
 // The action handlers that go on as a native command (the classic route: the Accept, Skip, Simplify
 // and Retry hand-offs). An answer with one is taken only when the native handler admits the stop the
@@ -81,7 +83,7 @@ export const CLASSIC_ROUTES: Readonly<Record<string, { kind: 'accept' | 'simplif
   accept: { kind: 'accept', stops: ['gate_rounds', 'gate_budget', 'gate_failed', 'review_churn', 'review_disputed', 'iteration_limit', 'tests_failed', 'e2e_failed'] },
   skip: { kind: 'accept', stops: ['simplify_offered'] },
   simplify: { kind: 'simplify', stops: ['simplify_offered'] },
-  retry: { kind: 'retry', stops: ['tests_unavailable', 'e2e_unavailable'] },
+  retry: { kind: 'retry', stops: ['tests_unavailable', 'e2e_unavailable', SANDBOX_UNAVAILABLE] },
 };
 // Whether a request's offer goes the classic route: its handler's native command admits the saved stop.
 const classicAdmits = (request: WorkflowDecisionRequestV1, handler: string): boolean => Object.hasOwn(CLASSIC_ROUTES, handler) && CLASSIC_ROUTES[handler]!.stops.includes(request.stop_code);
@@ -145,8 +147,8 @@ const NATIVE_CODES = ['iteration_limit', 'gate_rounds', 'gate_budget', 'review_c
 //   contested, entries, exactly; none left proves nothing (native).
 // - a configured check that could not run (infrastructure_error: Retry or Stop) and the Implementer's
 //   execution_error (Stop alone, filtered before any offer is made).
-// Undefined for anything else, and where the record it needs is missing (the native stop then).
-type Classified = { category: DecisionCategory; allowed: string[]; cause: DecisionCause; requiredIds?: string[]; extra?: DecisionEvidence[] };
+// Undefined for anything else, and where the record it needs is missing (the native stop then). origin: a given cause's own (a parallel round's refusing child), else the cursor's.
+export type Classified = { category: DecisionCategory; allowed: string[]; cause: DecisionCause; requiredIds?: string[]; extra?: DecisionEvidence[]; origin?: DecisionOrigin };
 
 async function classifyNative(ports: WorkflowPorts, job: Job, workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1, code: string): Promise<Classified | undefined> {
   const { jobs } = ports.store;
@@ -267,11 +269,11 @@ async function appendRequestEvent(ports: WorkflowPorts, job: Job, entry: Pick<De
 
 // The request a workflow stop stages and the stop it publishes instead (decision_requested);
 // undefined for a stop that keeps its native routing (the file's header), and for a stop whose
-// request was consumed already (a republication: the native stop). Only under the operation lock,
-// as the job's runner.
-export async function decisionRequestFor(ports: WorkflowPorts, job: Job, decision: Extract<WorkflowDecision, { kind: 'needs_human' }>, error: ClassicPair): Promise<ClassicPair | undefined> {
+// request was consumed already (a republication: the native stop). Only under the operation lock, as
+// the job's runner. given: a cause its caller proved (a sandbox refusal, agent-holds.ts), its evidence its extra alone.
+export async function decisionRequestFor(ports: WorkflowPorts, job: Job, decision: Extract<WorkflowDecision, { kind: 'needs_human' }>, error: ClassicPair, given?: Classified): Promise<ClassicPair | undefined> {
   const counted = COUNTED_CAPS.includes(decision.reason.code);
-  if ((!counted && !(NATIVE_CODES as readonly string[]).includes(error.code)) || runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow') {
+  if ((!counted && given === undefined && !(NATIVE_CODES as readonly string[]).includes(error.code)) || runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow') {
     return undefined;
   }
   const { snapshot, store, checkpoint } = await validateRecovery(ports, job);
@@ -279,21 +281,21 @@ export async function decisionRequestFor(ports: WorkflowPorts, job: Job, decisio
     return undefined;
   }
   const workflow = snapshot.payload.workflow;
-  const classified: Classified | undefined = counted ? classify(checkpoint, workflow, decision.reason) : await classifyNative(ports, job, workflow, checkpoint, error.code);
+  const classified: Classified | undefined = given ?? (counted ? classify(checkpoint, workflow, decision.reason) : await classifyNative(ports, job, workflow, checkpoint, error.code));
   const bound = classified === undefined ? undefined : decisionBinding(workflow, classified.category);
   // An infrastructure error offers Stop alone in every mode (filtered before the offers are made).
   const allowed = classified?.category === 'infrastructure_error' && classified.cause.kind === 'infrastructure' && classified.cause.code === 'execution_error' ? ['stop'] : classified?.allowed ?? [];
   const offers = bound === undefined ? [] : offersFor(bound.binding, allowed, classified!.requiredIds ?? []);
   // A native stop is proved by its own results (proofSpec), never by counters alone, and by the
   // records its cause binds beside them (a round's capture and cited results, a pass's sidecar).
-  const own = offers.length === 0 ? undefined : await evidenceFor(ports, job, checkpoint, classified!.cause, counted);
+  const own = offers.length === 0 ? undefined : given !== undefined ? [] : await evidenceFor(ports, job, checkpoint, classified!.cause, counted);
   const evidence = own === undefined ? undefined : [...own, ...(classified!.extra ?? []).filter((item) => !own.some((each) => each.path === item.path))];
   if (evidence === undefined) {
     return undefined;
   }
   const fields = {
     workspace: job.workspace, ticket: job.ticket, created_at: job.created_at, snapshot_digest: snapshot.digest,
-    origin: { step_id: checkpoint.position.stepId, attempt: checkpoint.position.attempt, iterations: checkpoint.counters.iterations }, cause: classified!.cause,
+    origin: classified!.origin ?? { step_id: checkpoint.position.stepId, attempt: checkpoint.position.attempt, iterations: checkpoint.counters.iterations }, cause: classified!.cause,
   };
   const request: WorkflowDecisionRequestV1 = {
     schema_version: 1, id: requestId(fields), ...fields, category: classified!.category, binding: bound!.name, mode: bound!.binding.mode, offers, evidence, requested_at: now(), stop_code: error.code, stop_message: error.message,
@@ -309,7 +311,7 @@ export async function decisionRequestFor(ports: WorkflowPorts, job: Job, decisio
     await appendRequestEvent(ports, job, { request, head: null });
   });
   stagedHooks.get(ports.store.jobs.dir(job.workspace, job.ticket))?.();
-  return { code: DECISION_REQUESTED, message: decisionMessage(job) };
+  return { code: DECISION_REQUESTED, message: decisionMessage(job, request) };
 }
 
 // What a staged request starts in this process, by the job's folder (the runner's arbiter: set by
@@ -585,7 +587,7 @@ async function recheck(ports: WorkflowPorts, job: Job, digest: string, workflow:
   if (request.created_at !== job.created_at || request.snapshot_digest !== digest || bound?.name !== request.binding || (handler !== undefined && bound.binding.actions[action] !== handler)) {
     throw refused('The decision request no longer matches the job\'s run or workflow.');
   }
-  if (!(await evidenceIntact(ports.store.jobs.dir(job.workspace, job.ticket), request.evidence))) {
+  if (!(await evidenceIntact(ports.store.jobs.dir(job.workspace, job.ticket), request.evidence)) || !(await refusalProved(ports.store.jobs.dir(job.workspace, job.ticket), request))) {
     throw refused('The evidence the decision request was made on has changed.');
   }
   const cause = request.cause;
@@ -668,7 +670,7 @@ export async function restoreDecisionHold(ports: WorkflowPorts, job: Job, checkp
       return true;
     }
     if (job.state === 'needs_human' && job.error?.code === causeCode(entry.request.cause)) {
-      await ports.store.jobs.write({ ...job, error: { code: DECISION_REQUESTED, message: decisionMessage(job) } });
+      await ports.store.jobs.write({ ...job, error: { code: DECISION_REQUESTED, message: decisionMessage(job, entry.request) } });
       return true;
     }
     if (owner && !journaled(entry)) {
@@ -687,7 +689,7 @@ export async function restoreDecisionHold(ports: WorkflowPorts, job: Job, checkp
   if (atStop) {
     return true;
   }
-  const error = { code: DECISION_REQUESTED, message: decisionMessage(job) };
+  const error = { code: DECISION_REQUESTED, message: decisionMessage(job, held.request) };
   switch (action) {
     case 'publish':
       // from: working (stopAction)

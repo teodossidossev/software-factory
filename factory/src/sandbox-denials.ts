@@ -240,6 +240,9 @@ async function candidates(scope: DenialScope): Promise<{ readWrite: string[]; wr
   }
   readWrite.push(env.TUNNEL_CLIENT_PROFILE_DIR || join(env.XDG_CONFIG_HOME || join(home, '.config'), 'tunnel-client'));
   readWrite.push(...HOME_CREDENTIALS.map((path) => join(home, path)));
+  // The provider logins where the environment relocates them (CLAUDE_CONFIG_DIR's .credentials.json,
+  // CODEX_HOME), outside the home too; a link's real path is denied with it (pathDenials' spellings).
+  readWrite.push(join(claudeConfigDir(env, home), '.credentials.json'), env.CODEX_HOME || join(home, '.codex'));
   readWrite.push(...(await socketLocations(env, scope.systemRoot ?? '/')));
   // Claude Code's backups of its global config, which hold what the global config holds.
   readWrite.push(join(claudeConfigDir(env, home), 'backups'));

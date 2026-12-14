@@ -59,6 +59,9 @@ const COMPUTED: readonly string[] = [
   // The workflow arbiter's probe of the Codex CLI's flags (codexHasFlags: `codex exec --help`, the
   // configured Codex executable, the gate's own codexPath), never git.
   'execution/workflow-agent-launch.ts: codexPath',
+  // A workflow agent's guarded Claude launch (GuardedClaudeSpawn): bwrap (findBwrap), Claude Code after
+  // its "--" through the acknowledging shell, never git.
+  'execution/agent-runs.ts: this.launch.bwrapPath!',
 ];
 
 const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();

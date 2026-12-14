@@ -62,14 +62,15 @@ const dashboardHashesOf = (paths: readonly string[]): string[] => dashboardHashe
 
 test('each file of factory/web/ shows its pages; every other file there and every file of factory/static/ the shared ones; other paths none; each page once, in PAGES order', () => {
   const cases: Array<[string, string[]]> = [
-    ['board.ts', ['#board']], ['coordinator.ts', ['#board']], ['home.ts', ['#board', '#home']],
+    ['board.ts', ['#board']], ['board-cards.ts', ['#board']], ['coordinator.ts', ['#board']], ['home.ts', ['#board', '#home']],
     ['workflow-view.ts', ['#workflow']], ['workflow-graph.ts', ['#workflow']], ['workflow-planning.ts', ['#workflow']], ['workflow-editor.ts', ['#workflow']],
     ['goals.ts', ['#goals']], ['reports.ts', ['#digest', '#stats']], ['digest-brief.ts', ['#digest']], ['review-page.ts', ['#merge-requests']], ['skills.ts', ['#skills']],
     ['worklog.ts', ['#worklog']], ['worklog-day.ts', ['#worklog']], ['ticket-page.ts', ['#fixture/SF-4/ticket']], ['planner.ts', ['#fixture/SF-4/ticket']],
-    // The stop card's files show the stopped job too (SF-5, its gate_rounds stop).
-    ['composer.ts', [J, S5]], ['last-review.ts', [J]], ['stop-words.ts', [J, S5]], ['review-results.ts', [J, `${J}/mr`]],
+    // The stop card's files show the stopped job too (SF-5, its gate_rounds stop); the stop words and
+    // the job's screens also the workflow agents' two stops (SF-9, SF-10) and the board.
+    ['composer.ts', [J, S5]], ['last-review.ts', [J]], ['stop-words.ts', ['#board', J, S5, '#fixture/SF-9', '#fixture/SF-10']], ['review-results.ts', [J, `${J}/mr`]],
     // The preparing job's strip shows the e2e run's Cypress note (SF-6).
-    ['job-page.ts', [J, S5, S6, `${J}/mr`, `${J}/changes`]], ['job-screens.ts', [J, S5, `${J}/mr`, `${J}/changes`]], ['job-rounds.ts', [J, S6, `${J}/mr`, `${J}/changes`]],
+    ['job-page.ts', [J, S5, S6, `${J}/mr`, `${J}/changes`]], ['job-screens.ts', [J, S5, `${J}/mr`, `${J}/changes`, '#fixture/SF-9', '#fixture/SF-10']], ['job-rounds.ts', [J, S6, `${J}/mr`, `${J}/changes`]],
   ];
   for (const [name, hashes] of cases) {
     assert.deepEqual(dashboardHashesOf([`factory/web/${name}`]), hashes, name);

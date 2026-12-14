@@ -25,13 +25,18 @@ import { acceptedBefore, actedVerdict, decide, eachRecord, type Verdict, REVIEWE
 import { type DenialScope, gateWrapperFor, type PathDenials, pathDenials, USER_SETTINGS_WEAKEN_SANDBOX } from '../sandbox-denials.js';
 import { factoryTokens } from '../secrets.js';
 import { jobSkills } from '../skills.js';
-import { guardSuggestions, offerMessage, runSimplify, SIMPLIFY_CODE, SIMPLIFY_TITLE, simplifyFix, type SimplifyOutput, simplifyPrompt } from '../simplify.js';
+import { guardSuggestions, offerMessage, SIMPLIFY_CODE, SIMPLIFY_TITLE, simplifyFix, type SimplifyOutput } from '../simplify.js';
 import { checkAcceptable } from './test-step.js';
 import { continuationScope, jobEngine, runEngine } from './workflow-dispatch.js';
 import { hasContinuationFix } from './continuation-effects.js';
 import { settleSimplifyOffer } from './workflow-dispatch-adapters.js';
-import { simplifyInput } from './workflow-dispatch-adapters.js';
 import { requestHold } from './workflow-decisions.js';
+import type { WorkflowPorts } from './workflow-dispatch-recovery.js';
+import { publishHold, roundHold } from './agent-holds.js';
+import { type AgentHold, type AgentLauncherOption, agentLaunchFor } from './workflow-agent-launch.js';
+import { runSimplifyAttempt } from './simplify-step.js';
+// A reviewer's end in a round, or its guarded launch's hold.
+type HeldEnd = SessionEnd & { hold?: AgentHold };
 import { fixReopened, reopensArbiterRisk } from './workflow-arbiter.js';
 import { codesWith, codesWithAction, settleCodes, withoutDropped } from '../stops.js';
 import { mayTouch, parseFrontMatter, readTask, TASK_DIR } from '../task-file.js';
@@ -197,7 +202,10 @@ export class ReviewsPart {
       const read = await this.#store.jobs.read(job.workspace, job.ticket);
       // Another job of the ticket (after a reset), or one that moved on, is not this round's.
       if (read !== undefined && read.created_at === job.created_at && read.state === 'awaiting_review' && read.iteration === job.iteration) {
-        await this.applying(read, () => this.#applyRound(read, place, { claude, gate }, limit));
+        // A reviewer's hold ends the round before its outcome: no Fix of its sibling's findings, no credit (agent-holds.ts).
+        const hold = roundHold({ claude, gate });
+        await this.applying(read, async () => void (hold !== undefined ? await publishHold(this.#holdPorts, read, { ok: false, hold }, { action: 'verdict' })
+          : await this.#applyRound(read, place, { claude, gate }, limit)));
       }
     });
   }
@@ -457,6 +465,13 @@ export class ReviewsPart {
     return new Redactor({ cwd: job.worktree ?? '', secrets: await factoryTokens(this.#settings.config) });
   }
 
+  // The ports a hold is published with, and the guarded launch of a workflow job's reviewer
+  // (workflow-agent-launch.ts's agentLaunchFor: none on a classic claim).
+  get #holdPorts(): WorkflowPorts {
+    return { store: this.#store, locks: this.#locks, settings: this.#settings };
+  }
+  #launch = (role: 'review' | 'gate' | 'simplify'): ((job: Job) => Promise<AgentLauncherOption>) => (job) => agentLaunchFor(this.#holdPorts, job, role);
+
   // The Task file of the job's reviews (readReviewTask): the factory's copy, never the
   // worktree's. A job with no copy of it fails the round.
   async #reviewTask(job: Job): Promise<string> {
@@ -486,7 +501,7 @@ export class ReviewsPart {
   }
 
   // Runs the review session, then keeps its end under the lock; how it ended, for the round (place: the gate's in it).
-  async #review(job: Job, running: RunningReview, place: GatePlace): Promise<SessionEnd> {
+  async #review(job: Job, running: RunningReview, place: GatePlace): Promise<HeldEnd> {
     let outcome: ReviewOutcome;
     let method: RecordedSkills = { review_method: 'none' };
     // The code a session refused before it started stops the job with (user_settings_weaken_sandbox).
@@ -505,12 +520,17 @@ export class ReviewsPart {
         pathDenials: (sessionTmp) => this.#pathDenials(job, worktree, sessionTmp),
         maxTurns: this.#settings.config.reviewMaxTurns, signal: running.controller.signal, images: this.imageRefs(job, input.task),
         // The session live in events.jsonl.
-        onMessage: (message) => this.#sessions.appendLive(job, 'review_message', redactor.reviewMessage(message)),
+        onMessage: (message) => this.#sessions.appendLive(job, 'review_message', redactor.reviewMessage(message)), ...(await this.#launch('review')(job)),
       });
     } catch (error) {
       const at = now();
       stop = refusalCode(error);
       outcome = { ok: false, message: `The review could not start: ${(error as Error).message}`.slice(0, 1000), startedAt: at, endedAt: at };
+    }
+    // A guarded launch's hold: no record, no event, no credit; the round publishes it (agent-holds.ts).
+    if (!outcome.ok && outcome.hold !== undefined) {
+      await this.#sessions.afterSession(job);
+      return { hold: outcome.hold };
     }
     // A usage limit is read from the message as the session wrote it, before redaction.
     const limit = outcome.ok ? undefined : usageLimit(outcome.message, new Date(), 'claude');
@@ -679,7 +699,7 @@ export class ReviewsPart {
 
   // Runs the gate, then keeps its end under the lock; how it ended, for the round. Its role in the
   // prompt: the only reviewer without the Claude review, else one of the joint round's two.
-  async #gate(job: Job, running: RunningReview): Promise<SessionEnd> {
+  async #gate(job: Job, running: RunningReview): Promise<HeldEnd> {
     const { workspace: name, ticket, iteration } = job;
     const { gate, codexModel } = this.#settings.config;
     const codexEffort = (await this.#settings.steps?.override(job, 'codex_gate'))?.effort ?? this.#settings.config.codexEffort;
@@ -706,11 +726,16 @@ export class ReviewsPart {
         codexPath: gate.codexPath, cwd: job.worktree, dir, model: codexModel, effort: codexEffort, images, wrapper, bwrapPath: findBwrap(),
         timeoutMs: this.#settings.config.gateTimeoutMs, signal: running.controller.signal,
         // The run live in events.jsonl.
-        onEvent: (event) => this.#sessions.appendLive(job, 'gate_event', redactor.codexEvent(event)),
+        onEvent: (event) => this.#sessions.appendLive(job, 'gate_event', redactor.codexEvent(event)), ...(await this.#launch('gate')(job)),
       });
     } catch (error) {
       const at = now();
       outcome = { ok: false, message: `The gate could not start: ${(error as Error).message}`.slice(0, 1000), tokens: noTokens(), startedAt: at, endedAt: at };
+    }
+    // A guarded launch's hold: no gate.json, no tokens, no gate_failed count; the round publishes it.
+    if (!outcome.ok && outcome.hold !== undefined) {
+      await this.#sessions.afterSession(job);
+      return { hold: outcome.hold };
     }
     // A usage limit of the plan, read before redaction.
     const limit = outcome.ok ? undefined : usageLimit(outcome.message, new Date(), 'codex');
@@ -836,40 +861,10 @@ export class ReviewsPart {
   // sandbox), then applies its outcome under the lock. Its messages go to events.jsonl redacted, as
   // the review's; a failure message is redacted before it is recorded.
   async #runSimplifyPass(job: Job, running: RunningReview, sensitive: string[]): Promise<void> {
-    let outcome: StructuredOutcome<SimplifyOutput>;
-    let stop: string | undefined;
-    const redactor = await this.#redactor(job);
-    try {
-      if (job.worktree === null) {
-        throw new Error('the job has no worktree');
-      }
-      const worktree = job.worktree;
-      // The pass's material (execution/workflow-dispatch-adapters.ts).
-      const input = await simplifyInput(this.#store.jobs, job);
-      const effort = (await this.#settings.steps?.override(job, 'simplify'))?.effort ?? this.#settings.config.reviewEffort;
-      outcome = await runSimplify(simplifyPrompt(input), {
-        cwd: worktree, claudePath: this.#settings.config.claudePath, sandbox: this.#settings.config.sandbox, model: this.#settings.config.reviewModel, effort,
-        pathDenials: (sessionTmp) => this.#pathDenials(job, worktree, sessionTmp),
-        maxTurns: this.#settings.config.reviewMaxTurns, signal: running.controller.signal, images: this.imageRefs(job, input.task),
-        onMessage: (message) => this.#sessions.appendLive(job, 'review_message', redactor.reviewMessage(message), SIMPLIFIER),
-      });
-    } catch (error) {
-      const at = now();
-      stop = refusalCode(error);
-      outcome = { ok: false, message: `The simplification pass could not start: ${(error as Error).message}`.slice(0, 1000), model: null, startedAt: at, endedAt: at };
-    }
-    // A usage limit of the plan, read before redaction.
-    const limit = outcome.ok ? undefined : usageLimit(outcome.message, new Date(), 'claude');
-    if (!outcome.ok && stop === undefined) {
-      outcome = { ...outcome, message: redactor.failure(outcome.message) };
-    }
-    // The suggestions redacted before simplify.json, the events and the Simplify Fix.
-    if (outcome.ok) {
-      outcome = { ...outcome, output: redactor.output(outcome.output) };
-    }
-    const ended = outcome;
-    await this.#sessions.afterSession(job);
-    await this.#locks.locked(() => this.#simplifyEnded(job, running, sensitive, ended, limit, stop));
+    const deps = { settings: this.#settings, store: this.#store, sessions: this.#sessions, redactor: (of: Job) => this.#redactor(of), imageRefs: (of: Job, task: string) => this.imageRefs(of, task),
+      pathDenials: (of: Job, worktree: string, tmp: string) => this.#pathDenials(of, worktree, tmp), launch: this.#launch('simplify') };
+    const { outcome, limit, stop } = await runSimplifyAttempt(deps, job, running);
+    await this.#locks.locked(() => this.#simplifyEnded(job, running, sensitive, outcome, limit, stop));
   }
 
   // The end of the pass. A cancelled one leaves no trace; any other records its attempt's unified result first. One the job moved on from leaves only that and its
@@ -888,6 +883,11 @@ export class ReviewsPart {
       return;
     }
     const current = job.state === 'awaiting_review' && job.iteration === iteration;
+    // A guarded launch's hold: no record, no event, no skip; its stop while current, as the pass's other stops, the pass not used up (rerunHeldRound).
+    if (!outcome.ok && outcome.hold !== undefined) {
+      const { simplify_iteration: _used, ...unused } = job;
+      return void (current ? await publishHold(this.#holdPorts, unused, outcome, { action: 'verdict' }) : undefined);
+    }
     const guarded = outcome.ok ? guardSuggestions(outcome.output.suggestions, await this.#store.jobs.readLedger(workspace, ticket)) : undefined;
     const published = await recordSimplify(this.#store.jobs, job, iteration, outcome, guarded?.kept, this.#settings.config);
     if (current && limit !== undefined) {

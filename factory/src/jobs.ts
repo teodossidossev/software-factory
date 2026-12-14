@@ -327,9 +327,11 @@ const jobSchema = z.strictObject({
   // A workflow job's run left the workflow for the classic engine, for good: the checkpoint's superseded, mirrored (a quick
   // fix, a move, the classic recovery of an interrupted delivery step, an undeclared command's classic handler).
   workflow_superseded: z.enum(['quick_fix', 'move', 'delivery', 'command']).optional(),
-  // The engine the job was claimed on at Start or Restart (src/workspace-engine.ts's withClaimEngine), frozen for the run;
-  // absent: classic.
+  // The engine the job was claimed on at Start or Restart (src/workspace-engine.ts's withClaimEngine), frozen for the run; absent: classic.
   engine: z.enum(['classic', 'workflow']).optional(),
+  // A workflow claim of an approved Task (src/execution/start.ts): the approved text's sha256 and the repository-relative files its ## Files section creates or modifies (taskWriteFiles),
+  // frozen for the run (retry and recovery reuse it, Restart recomputes it). Absent: no write grant (classic, unapproved, older).
+  workflow_write_grant: z.strictObject({ task_sha256: z.string().regex(/^[0-9a-f]{64}$/), paths: z.array(z.string().min(1).refine((path) => !path.startsWith('/') && !path.split('/').some((part) => part === '' || part === '.' || part === '..'), 'a repository-relative path')) }).optional(),
   // A workflow canary's claim (sf start --workflow-canary): the workspace's classic engine revision it was claimed at.
   canary_revision: z.number().int().min(0).optional(),
   // The ID of the last workflow decision this job's state change published, written in that change; a decision is published once.
@@ -617,15 +619,13 @@ export class JobStore {
     return text === undefined ? undefined : validJob(jobJson(text, workspace, ticket), workspace, ticket);
   }
 
-  // job.json written. A run pinned to the classic engine stays pinned, a workflow decision once
-  // published stays marked, and the claim's engine stays frozen: a write of the same run (its
-  // created_at) without workflow_superseded, workflow_decision, engine or canary_revision keeps the
-  // one job.json holds.
+  // job.json written. A run pinned to the classic engine stays pinned, a workflow decision once published stays marked, and the claim's engine stays frozen:
+  // a write of the same run (its created_at) without workflow_superseded, workflow_decision, engine, canary_revision or workflow_write_grant keeps the one job.json holds.
   async write(job: Job): Promise<void> {
     await this.#changing(job.workspace, job.ticket);
     const dir = this.dir(job.workspace, job.ticket);
     await mkdir(dir, { recursive: true, mode: 0o700 });
-    const complete = job.workflow_superseded !== undefined && job.workflow_decision !== undefined && job.engine !== undefined && job.canary_revision !== undefined;
+    const complete = job.workflow_superseded !== undefined && job.workflow_decision !== undefined && job.engine !== undefined && job.canary_revision !== undefined && job.workflow_write_grant !== undefined;
     const held = complete ? undefined : await this.read(job.workspace, job.ticket).catch(() => undefined);
     const same = held?.created_at === job.created_at;
     const kept: Job = {
@@ -634,6 +634,7 @@ export class JobStore {
       ...(same && job.workflow_decision === undefined && held.workflow_decision !== undefined ? { workflow_decision: held.workflow_decision } : {}),
       ...(same && job.engine === undefined && held.engine !== undefined ? { engine: held.engine } : {}),
       ...(same && job.canary_revision === undefined && held.canary_revision !== undefined ? { canary_revision: held.canary_revision } : {}),
+      ...(same && job.workflow_write_grant === undefined && held.workflow_write_grant !== undefined ? { workflow_write_grant: held.workflow_write_grant } : {}),
     };
     await writeFileAtomic(join(dir, 'job.json'), Buffer.from(`${JSON.stringify(jobSchema.parse(kept), null, 2)}\n`));
   }

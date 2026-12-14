@@ -47,6 +47,7 @@ import { goOnChoice, journaledChoice, journaledJobWrite, journaledLaunch, journa
 import type { HeldLock } from '../pid-lock.js';
 import { planSay, recordBatchSettles, recordSay } from '../user-actions.js';
 import { applyRecoveryFix, checkRecoveryFix, type LandingRecovery } from './auto-land-recovery.js';
+import { atHeldStep, heldPreparation, holdOf, publishHold, rerunHeldRound } from './agent-holds.js';
 
 type Success = Extract<IdleOutcome, { ok: true }>;
 
@@ -75,10 +76,8 @@ export interface TurnsHandover {
   worktreePath(workspace: string, ticket: string): string;
 }
 
-export interface TurnsMr {
-  conflictIdle(job: Job, live: Live, outcome: IdleOutcome): Promise<void>;
-  mrIdle(job: Job, live: Live, outcome: IdleOutcome): Promise<void>;
-}
+export interface TurnsMr { conflictIdle(job: Job, live: Live, outcome: IdleOutcome): Promise<void>; mrIdle(job: Job, live: Live, outcome: IdleOutcome): Promise<void>;
+  retryMrInRunner?(workspaceName: string, ticket: string): Promise<{ state: JobState; iteration: number; branch: string }> }
 
 export interface TurnsReviews {
   startReview(job: Job): Promise<void>;
@@ -86,18 +85,9 @@ export interface TurnsReviews {
   imageRefs(job: Job, task: string): ImageRef[];
 }
 
-export interface TurnsStart {
-  syncTask(workspace: Workspace, job: Job): Promise<Job>;
-  storeImages(job: Job, images: ResolvedImage[]): Promise<Job>;
-}
+export interface TurnsStart { syncTask(workspace: Workspace, job: Job): Promise<Job>; storeImages(job: Job, images: ResolvedImage[]): Promise<Job> }
 
-export interface TurnsPeers {
-  readonly control: TurnsControl;
-  readonly handover: TurnsHandover;
-  readonly mr: TurnsMr;
-  readonly reviews: TurnsReviews;
-  readonly start: TurnsStart;
-}
+export interface TurnsPeers { readonly control: TurnsControl; readonly handover: TurnsHandover; readonly mr: TurnsMr; readonly reviews: TurnsReviews; readonly start: TurnsStart }
 
 export class TurnsPart {
   readonly #store: JobStorePort;
@@ -187,6 +177,11 @@ export class TurnsPart {
       // The last turn's record, for the decision rows below; none when it could not be recorded.
       const result = outcome.settled?.ref?.path;
       const note: DecisionNote | undefined = result === undefined ? undefined : { results: [result] };
+      // A guarded launch's hold, before any parking (agent-holds.ts): a rebase left in progress ends as its conflict turn.
+      const rebasing = holdOf(outcome) !== undefined && job.target_commit !== null && (await rebaseInProgress(live.cwd));
+      if (rebasing || (await publishHold(this.#holdPorts(), job, outcome, { action: 'publish', note }))) {
+        return rebasing ? this.#peers.mr.conflictIdle(job, live, outcome) : undefined;
+      }
       // A turn that hit the plan's usage limit parks the job; its turn runs again on Resume. The
       // settlement's limit (its time and reset, as the record holds them), else read here.
       const prepared = outcome.settled?.limit;
@@ -701,10 +696,12 @@ export class TurnsPart {
   // fix) to a job ready for review or handed over, starts the limits' counts again (stalled_fixes
   // and gate_stalled to 0, the gate budget from the tokens used so far; least_open stays), written
   // with the turn's transition; after iteration_limit it carries the findings the
-  // refused Fix held back (heldBackNote), which the turn's Report answers as a Fix section's. A
+  // refused Fix held back (heldBackNote), which the turn's Report answers as a Fix section's. Go on at a
+  // guarded launch's hold of MR preparation prepares the MR again (agent-holds.ts's heldPreparation). A
   // message ends a quick fix: its record goes, and the next iteration gets a review round.
-  sayInRunner(workspaceName: string, ticket: string, message: string): Promise<{ state: JobState; queued: boolean }> {
-    return this.#userTurn(workspaceName, ticket, message, false);
+  async sayInRunner(workspaceName: string, ticket: string, message: string): Promise<{ state: JobState; queued: boolean }> {
+    const retry = (await heldPreparation(this.#store.jobs, await this.#store.jobs.read(workspaceName, ticket), message)) ? this.#peers.mr.retryMrInRunner : undefined;
+    return retry === undefined ? this.#userTurn(workspaceName, ticket, message, false) : { ...(await retry.call(this.#peers.mr, workspaceName, ticket)), queued: false };
   }
 
   // The user's turn of sf say or, with quick, of sf quickfix. The quick fix's record is read on the
@@ -722,6 +719,9 @@ export class TurnsPart {
         // have moved it on.
         await checkSuggestionSend(this.#store.jobs, job, message);
         await checkLastReviewSend(this.#store.jobs, job, message);
+        // Go on at a guarded launch's hold of a review round runs that round again (agent-holds.ts).
+        const rerun = atHeldStep(job) ? await rerunHeldRound(this.#holdPorts(), (next) => this.#peers.reviews.startReview(next), job, message) : undefined;
+        if (rerun !== undefined) return rerun;
       }
       // Read on the job as it stopped, before anything below changes it; an unreadable ledger
       // refuses the message with nothing written.

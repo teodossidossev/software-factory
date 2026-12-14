@@ -1244,7 +1244,7 @@ a new `sf serve` and an old runner.
 ## State format version
 
 The state directory holds `state-version` (SF-101, `src/state-version.ts`), a whole number: the
-format of the state files the factory last wrote. This release writes `16`. `sf serve` and every
+format of the state files the factory last wrote. This release writes `18`. `sf serve` and every
 runner (`sf run`) read it at start: a missing file gets the current version; an equal one goes on;
 a lower one runs the migrations from it to the current one in order (`MIGRATIONS`), then
 writes the new number; a higher one refuses to start with `state_too_new` ("the state
@@ -1288,6 +1288,14 @@ pushed job), `simplify.json` `skipped_by` and the event log `simplify_chosen` `b
 events, and the state directory `auto-land/` (the landing records); its migration from 15 changes
 nothing, since a job without `landing_recovery` is not recovering, a Skip without `skipped_by` or
 `by` is the user's, and no `auto-land/` folder means no landing ever ran.
+
+Version 18: `job.json` may hold `workflow_write_grant` (a workflow claim of an approved Task: the
+approved text's `task_sha256` and the repository-relative `paths` its `## Files` section creates or
+modifies), and a job folder may hold `agent-scratch/` (its workflow agents' private run scratch,
+their leases and references) and `agent-refusals/` (the records that prove a workflow agent's
+sandbox refusal); a decision request's infrastructure cause may be `sandbox_unavailable` with its
+`reason`. Its migration from 17 changes nothing, since a job without the grant has no write grant,
+one without `agent-scratch/` has no agent state to resume, and an older request has no such cause.
 
 A new file or event that no older factory reads, and that changes the meaning of nothing it does
 read, is not a change of the format. So SF-128 kept `STATE_VERSION` at 1: its `tests-<N>.json`

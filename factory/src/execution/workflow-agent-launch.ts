@@ -1,4 +1,8 @@
-// The workflow arbiter's isolated session (ADR 0006, "Guards and protected paths"): one fresh
+// Two launches in bubblewrap (ADR 0006, "Guards and protected paths"): the workflow arbiter's below,
+// and the guarded launch of a workflow claim's agent steps with the holds they end with (its own
+// section at the end; the provider runs are src/execution/agent-runs.ts's).
+//
+// The workflow arbiter's isolated session: one fresh
 // session of the vendor src/workflow-arbiter.ts's arbiterSeat chose, in bubblewrap with the gate's
 // socket filter, built from an allowlist with no search of the file system: the system's own folders
 // and files (SYSTEM_PATHS: /usr by its program and library folders and two named /usr/share
@@ -40,21 +44,83 @@ import { randomBytes } from 'node:crypto';
 import { closeSync, existsSync, lstatSync, openSync, readlinkSync, readSync } from 'node:fs';
 import { lstat, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { type AgentScratch, IMPLEMENTER_SESSION, ownedImplementerSession, prepareAgentScratch, scratchKey } from '../agent-scratch.js';
 import type { CodexEffort, ReviewEffort } from '../config.js';
 import { FactoryError } from '../errors.js';
-import { codexHome, type CodexTask, gateArgs, runCodex } from '../gate.js';
+import { codexHome, type CodexTask, findBwrap, gateArgs, runCodex } from '../gate.js';
+import type { Job } from '../jobs.js';
+import { bindableFile, GuardRefusal, type ProtectedPathPolicy, protectedMounts, protectedPaths, type WorkflowWriteGrant } from '../protected-paths.js';
 import { configDir, loadRegistry } from '../registry.js';
 import { runStructuredSession } from '../review.js';
-import { hiding, mountPoint } from '../sandbox-denials.js';
+import { claudeConfigDir, hiding, mountPoint, pathDenials, USER_SETTINGS_WEAKEN_SANDBOX } from '../sandbox-denials.js';
+import { jobSkills } from '../skills.js';
 import { within } from '../test-command.js';
-import { spawnSeccomped } from '../seccomp.js';
+import { filterSupports, spawnSeccomped } from '../seccomp.js';
+import { stepHandler } from './workflow-dispatch-adapters.js';
+import { validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { claudeExecutable, SANDBOX_UNAVAILABLE } from '../session-wrapper.js';
 import { ARBITER_DEADLINE_MS, ARBITER_REPLY_JSON_SCHEMA, arbiterReplySchema, CODEX_PROBE_MS, parseReply } from '../workflow-arbiter.js';
-import type { ArbiterReply, ArbiterUsage, ArbiterVendor } from '../workflow-decision-records.js';
+import { type ArbiterReply, type ArbiterUsage, type ArbiterVendor, SANDBOX_REFUSAL_REASONS } from '../workflow-decision-records.js';
+import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
+import type { EffectiveWorkflow } from '../workflow.js';
 
 export { SANDBOX_UNAVAILABLE };
 export const ARBITER_VENDOR_UNAVAILABLE = 'arbiter_vendor_unavailable';
+
+// ---------- Workflow agent steps: the holds an agent session ends with ----------
+
+// Why a guarded launch refused before its provider started (kept with the decision records, which
+// store it); nothing else (no path, no diagnostic) leaves the launcher with a refusal.
+export { SANDBOX_REFUSAL_REASONS };
+export type SandboxRefusalReason = (typeof SANDBOX_REFUSAL_REASONS)[number];
+
+// The native hold of a workflow agent whose provider login failed (Claude's authentication_failed,
+// Codex's 401 or refresh failure): the host refreshes the login, the user tells the job to go on.
+export const WORKFLOW_AUTH_REFRESH_REQUIRED = 'workflow_auth_refresh_required';
+export const AUTH_REFRESH_REASON = 'Agent sign-in required';
+export const AUTH_REFRESH_BUTTON = 'Tell it to go on';
+export const AUTH_REFRESH_INSTRUCTION = 'Sign in to the agent on this machine, then tell it to go on.';
+// The first words of a workflow agent's sandbox refusal: the request's stop_message, and the
+// prefix of the decision_requested message published or restored for it.
+export const WORKFLOW_SANDBOX_STOP = 'The workflow agent sandbox could not start';
+
+// The roles a workflow agent step runs in. WRITE_ROLES get a writable worktree; every other role
+// a read-only one.
+export const AGENT_ROLES = ['implementer', 'review', 'gate', 'simplify', 'last_review', 'mr_text', 'rebase'] as const;
+export type AgentRole = (typeof AGENT_ROLES)[number];
+export const WRITE_ROLES: readonly AgentRole[] = ['implementer', 'mr_text', 'rebase'];
+
+// Where a guarded agent launch belongs: the run (workspace, ticket, created_at), the frozen
+// snapshot, the step and its attempt (null before the attempt began: the prelaunch position, its
+// iterations counter), and the frozen executor (the step's handler and its vendor).
+export interface AgentLaunchContext {
+  workspace: string;
+  ticket: string;
+  created_at: string;
+  snapshot_digest: string;
+  step_id: string;
+  attempt: string | null;
+  iterations: number;
+  executor: { handler: string; vendor: ArbiterVendor };
+  role: AgentRole;
+}
+
+// A refusal the guarded launcher saw before the provider started: its reason, the launch's own ID
+// (its nonce) and time, and where it belonged.
+export interface SandboxRefusal {
+  reason: SandboxRefusalReason;
+  launch_id: string;
+  refused_at: string;
+  context: AgentLaunchContext;
+}
+
+// The typed hold an agent session ends with in place of a result (IdleOutcome, StructuredOutcome,
+// ReviewOutcome and CodexOutcome carry it on their failure). The executions layer turns it into a
+// decision request (sandbox_unavailable) or the native login hold, before any round or Fix logic.
+export type AgentHold =
+  | { kind: 'needs_human'; code: typeof SANDBOX_UNAVAILABLE; message: string; refusal: SandboxRefusal }
+  | { kind: 'needs_human'; code: typeof WORKFLOW_AUTH_REFRESH_REQUIRED; message: string; vendor: ArbiterVendor };
 // The first stderr line of an acknowledged launch: this, a space and the attempt's nonce.
 export const ACK_PREFIX = 'SF-ARBITER-READY';
 // The flags `codex exec --help` must show.
@@ -282,17 +348,20 @@ export async function prepareWorkflowAgentLaunch(input: LaunchInput): Promise<Pr
 // The acknowledgement of one launch: the first stderr line, judged once. ok when it is the nonce's
 // line and the attempt is still current when it came; refused otherwise (onRefused then stops the
 // session); waiting while no line came (the provider never ran).
+// onAccepted: told once the line is accepted (a guarded launch then approves its exec, guardedCommand).
 export class Acknowledgement {
   readonly #expected: string;
   readonly #current: () => boolean;
   readonly #onRefused: () => void;
+  readonly #onAccepted: () => void;
   #seen = '';
   state: 'waiting' | 'ok' | 'refused' = 'waiting';
 
-  constructor(nonce: string, current: () => boolean, onRefused: () => void) {
+  constructor(nonce: string, current: () => boolean, onRefused: () => void, onAccepted: () => void = () => undefined) {
     this.#expected = `${ACK_PREFIX} ${nonce}`;
     this.#current = current;
     this.#onRefused = onRefused;
+    this.#onAccepted = onAccepted;
   }
 
   // A chunk of the child's stderr; only its first line counts.
@@ -306,10 +375,24 @@ export class Acknowledgement {
       return;
     }
     this.state = end >= 0 && this.#seen.slice(0, end) === this.#expected && this.#current() ? 'ok' : 'refused';
-    if (this.state === 'refused') {
-      this.#onRefused();
-    }
+    (this.state === 'refused' ? this.#onRefused : this.#onAccepted)();
   }
+}
+
+// The file descriptor a guarded launch's wrapper reads the host's approval from (guardedCommand).
+export const APPROVAL_FD = 4;
+
+// The command a guarded workflow agent's wrapper runs: a shell that writes ACK_PREFIX and the nonce
+// as the first line of stderr (after bwrap made every mount and loaded the filter), then waits for the
+// host's approval on APPROVAL_FD: the nonce again, which the host writes only for an acknowledgement
+// it accepted for a current attempt. Anything else (a refused or malformed acknowledgement, a
+// cancelled attempt, the pipe closed, the wrapper killed) ends the shell before the provider is
+// started: the exec comes only after that approval, the approval's descriptor closed first. The
+// provider by the real path the wrapper binds (a node script through node's bound executable).
+export function guardedCommand(nonce: string, executable: string, args: readonly string[]): string[] {
+  const real = mountPoint(executable);
+  const script = `printf '${ACK_PREFIX} %s\\n' "$0" >&2 && IFS= read -r approved <&${APPROVAL_FD} && [ "$approved" = "$0" ] && exec ${APPROVAL_FD}<&- && exec "$@"`;
+  return ['/bin/sh', '-c', script, nonce, ...(nodeScript(real) ? [mountPoint(process.execPath), real] : [real]), ...args];
 }
 
 // What one session gave: a validated reply, or why not (sandbox_unavailable and
@@ -479,3 +562,224 @@ export function codexHasFlags(codexPath: string, env: NodeJS.ProcessEnv): Promis
     child.once('close', (code) => done(code === 0 && CODEX_FLAGS.every((flag) => out.includes(flag))));
   });
 }
+
+// ---------- Workflow agent steps: the guarded launch ----------
+//
+// A workflow claim's agent steps (the Implementer's turns, the Claude review, the Codex gate,
+// Simplify, the last review, the MR text, the rebase's conflict turn) run in the same kind of
+// wrapper, selected by the job's frozen claim (job.engine workflow, a rollback's pinned run
+// included; a classic claim keeps the classic sandbox): the whole system read-only, a private /tmp,
+// the protected path policy of src/protected-paths.ts (the settings, the state and the provider homes
+// hidden, the worktree read-write or read-only by role, protected files read-only, the write grant),
+// the attempt's scratch (src/agent-scratch.ts) with the provider's configuration folder, and the
+// host's credentials and settings bound read-only into it at each spawn (a refresh is the host's).
+// Codex gets the socket filter (--seccomp 3); Claude keeps its own nested Bash sandbox. The same
+// startup acknowledgement as the arbiter's (ACK_PREFIX and the attempt's nonce, first on stderr)
+// must come, and the host approve it (guardedCommand: the nonce again on APPROVAL_FD, only for an
+// accepted acknowledgement of a current attempt), before the provider is started: none within
+// AGENT_ACK_MS, a wrong or malformed one, a cancelled attempt or an early end is a refusal
+// (startup_failed, a cancellation holding nothing), and the attempt's provider never started. Every refusal is the typed
+// sandbox_unavailable hold; a failed provider login is the workflow_auth_refresh_required hold.
+
+// The source step the Implementer's session scratch is kept under (src/agent-scratch.ts).
+export { IMPLEMENTER_SESSION };
+// The vendor each role's provider is (a refusal record's executor is checked against it).
+export const VENDOR_OF: Readonly<Record<AgentRole, ArbiterVendor>> = { implementer: 'claude', review: 'claude', gate: 'codex', simplify: 'claude', last_review: 'claude', mr_text: 'claude', rebase: 'claude' };
+// The step handlers each role runs as (a child of a parallel group is found by them).
+const ROLE_HANDLERS: Readonly<Record<AgentRole, readonly string[]>> = {
+  implementer: ['implement', 'fix'], review: ['claude_review'], gate: ['codex_gate'], simplify: ['simplify'], last_review: ['last_review'], mr_text: ['mr_text'], rebase: [],
+};
+
+// Where a role's launch is in the checkpoint: the cursor's step and attempt, or, while the cursor is a
+// group joining children (a parallel review round, MR preparation's checks and MR text), the active
+// child attempt whose step the role runs, so a refusal names that child's attempt and frozen executor.
+export function launchPosition(checkpoint: WorkflowCheckpointV1, workflow: EffectiveWorkflow, role: AgentRole): { stepId: string; attempt: string | null } {
+  const { stepId, attempt } = checkpoint.position;
+  const children = attempt === null ? [] : Object.values(checkpoint.joins?.[attempt]?.childAttempts ?? {});
+  const child = children.find((each) => checkpoint.attempts[each]?.disposition === 'active' && ROLE_HANDLERS[role].includes(stepHandler(workflow, checkpoint.attempts[each]!.stepId) ?? ''));
+  return child === undefined ? { stepId, attempt } : { stepId: checkpoint.attempts[child]!.stepId, attempt: child };
+}
+
+// Whether a launch's step and attempt are still where the checkpoint is: its cursor, or an active
+// child of the cursor's join (launchPosition).
+export function launchCurrent(checkpoint: WorkflowCheckpointV1, at: { step_id: string; attempt: string | null }): boolean {
+  const { position } = checkpoint;
+  if (at.step_id === position.stepId && at.attempt === position.attempt) {
+    return true;
+  }
+  const children = position.attempt === null ? [] : Object.values(checkpoint.joins?.[position.attempt]?.childAttempts ?? {});
+  return at.attempt !== null && children.includes(at.attempt) && checkpoint.attempts[at.attempt]?.disposition === 'active' && checkpoint.attempts[at.attempt]?.stepId === at.step_id;
+}
+
+// The host files each provider's scratch configuration folder gets read-only, when present.
+const HOST_FILES: Readonly<Record<ArbiterVendor, readonly string[]>> = { claude: ['settings.json', 'settings.local.json', '.credentials.json'], codex: ['auth.json', 'config.toml'] };
+
+// What a guarded launch is built from (agentLaunchFor): where it belongs, the job's folders, the
+// host's environment and bwrap, whether the sandbox is on, the role's skills and every protected
+// skill source, the job's frozen write grant and the sha256 of the Task text the job runs.
+export interface AgentLaunch {
+  context: AgentLaunchContext;
+  jobDir: string;
+  worktree: string;
+  stateDir: string;
+  configDir: string;
+  env: NodeJS.ProcessEnv;
+  bwrapPath: string | undefined;
+  sandboxOn: boolean;
+  platform?: NodeJS.Platform | undefined;
+  arch?: string | undefined;
+  skills: readonly string[];
+  skillSources: readonly string[];
+  grant?: WorkflowWriteGrant | undefined;
+  // The job's path denials (src/sandbox-denials.ts's pathDenials): read denials hidden again, write
+  // denials inside a writable worktree read-only again; undefined: they could not be built, and the
+  // launch refuses.
+  denials?: { denyRead: readonly string[]; denyWrite: readonly string[] } | undefined;
+  // The Implementer's session handle its scratch owns for this run (agent-scratch.ts's
+  // ownedImplementerSession), for the writing roles; null: none owned, the session starts fresh.
+  ownedSession?: string | null | undefined;
+}
+
+// The option SessionOptions, ReviewOptions and GateOptions take; absent: the classic launch.
+export interface AgentLauncherOption {
+  agentLaunch?: AgentLaunch;
+}
+
+// The guarded launch of a job's agent step in a role: none for a classic claim; for a workflow
+// claim, the step the checkpoint's cursor is at (its attempt, or the prelaunch position) with its
+// frozen handler. Recovery data that does not verify still launches guarded: the policy refuses
+// without a verified snapshot (fail closed).
+export async function agentLaunchFor(ports: WorkflowPorts, job: Job, role: AgentRole): Promise<AgentLauncherOption> {
+  if (job.engine !== 'workflow' || job.worktree === null) {
+    return {};
+  }
+  const recovery = await validateRecovery(ports, job).catch((error: unknown) => {
+    if (error instanceof FactoryError) {
+      return undefined;
+    }
+    throw error;
+  });
+  const { config } = ports.settings;
+  const workflow = recovery?.snapshot.payload.workflow;
+  const position = recovery?.checkpoint === undefined || workflow === undefined ? undefined : launchPosition(recovery.checkpoint, workflow, role);
+  const stepId = position?.stepId ?? role;
+  const recorded = await jobSkills(config.stateDir, ports.store.jobs.eventsPath(job.workspace, job.ticket)).catch(() => undefined);
+  const named = (names: readonly string[]): string[] => (recorded === undefined ? [] : names.map((name) => join(recorded.folder, name)));
+  const jobDir = ports.store.jobs.dir(job.workspace, job.ticket);
+  // The job's path denials, as its classic sessions get them (the gate's and the Implementer's). A
+  // refusal of their own (user_settings_weaken_sandbox) stops the step with its code, as there; any
+  // other failure leaves none, and the launch refuses.
+  const checkout = (await ports.settings.resolve?.(job.workspace).catch(() => undefined))?.workCheckout ?? job.worktree;
+  const denials = await pathDenials({ session: 'job', workspace: job.workspace, checkout, worktree: job.worktree, stateDir: config.stateDir, worktreeRoot: config.worktreeRoot })
+    .then((built) => ({ denyRead: built.sandbox.denyRead, denyWrite: built.sandbox.denyWrite }), (error: unknown) => {
+      if (error instanceof FactoryError && error.code === USER_SETTINGS_WEAKEN_SANDBOX) {
+        throw error;
+      }
+      console.error(error);
+    });
+  const context: AgentLaunchContext = {
+    workspace: job.workspace, ticket: job.ticket, created_at: job.created_at, snapshot_digest: recovery?.snapshot.digest ?? '', step_id: stepId,
+    attempt: position?.attempt ?? null, iterations: recovery?.checkpoint?.counters.iterations ?? 0,
+    executor: { handler: (workflow === undefined ? undefined : stepHandler(workflow, stepId)) ?? '', vendor: VENDOR_OF[role] }, role,
+  };
+  return {
+    agentLaunch: {
+      context, jobDir, worktree: job.worktree, stateDir: config.stateDir, configDir: configDir(), env: process.env,
+      // The Implementer's chosen skills that exist, as the classic wrapper binds them (a missing one is
+      // the job's skill_missing, never a refusal).
+      bwrapPath: findBwrap(), sandboxOn: config.sandbox !== undefined, skills: WRITE_ROLES.includes(role) ? named(recorded?.roles.implementer ?? []).filter(existsSync) : [],
+      skillSources: [...new Set([...named(Object.values(recorded?.roles ?? {}).flat()), ...(config.reviewSkill === undefined ? [] : [config.reviewSkill]), ports.store.jobs.lastReviewSkillDir(job.workspace, job.ticket)])],
+      // The grant as the claim froze it for the approved text (the approval is checked at the claim:
+      // the Fix sections the run appends later change the Task's sha256, never the grant).
+      grant: job.workflow_write_grant, denials: denials ?? undefined,
+      ...(WRITE_ROLES.includes(role) ? { ownedSession: (await ownedImplementerSession(jobDir, job).catch(() => undefined)) ?? null } : {}),
+    },
+  };
+}
+
+// A prepared guarded launch: the attempt's scratch, the environment it overrides, its nonce, the
+// private output folder (Codex's schema and answer), the wrapper of an executable and the command
+// that acknowledges and execs it, and the attempt's end (its scratch's lease back).
+export interface GuardedLaunch {
+  scratch: AgentScratch;
+  env: Record<string, string>;
+  nonce: string;
+  out: string;
+  wrapper(executable: string, binds?: readonly string[]): string[];
+  command(executable: string, args: readonly string[]): string[];
+  dispose(): Promise<void>;
+}
+
+// Prepares a guarded launch (the section's header), or the reason it refuses. The job's read
+// denials (launch.denials, the same the classic gate and Implementer get) and the session's own
+// (hidden) are hidden again after every bind but the launch's own folders; its write denials inside
+// a writable worktree are read-only again (protectedPaths). Without denials the launch refuses
+// (mount_unsafe). inputs: files of the job's folder the step reads (the Task's images), restored
+// read-only where they are.
+export async function prepareGuardedLaunch(launch: AgentLaunch, hidden: readonly string[] = [], inputs: readonly string[] = []): Promise<GuardedLaunch | { refusal: SandboxRefusalReason }> {
+  const { context } = launch;
+  const vendor = context.executor.vendor;
+  const preflight: SandboxRefusalReason | undefined = !launch.sandboxOn ? 'sandbox_disabled' : (launch.platform ?? process.platform) !== 'linux' ? 'unsupported_host'
+    : launch.bwrapPath === undefined ? 'bwrap_missing' : vendor === 'codex' && !filterSupports(launch.arch ?? process.arch) ? 'seccomp_missing'
+      : launch.denials === undefined ? 'mount_unsafe' : undefined;
+  if (preflight !== undefined) {
+    return { refusal: preflight };
+  }
+  const home = launch.env.HOME || homedir();
+  const hostConfig = resolve(vendor === 'claude' ? claudeConfigDir(launch.env, home) : codexHome(launch.env));
+  let scratch: AgentScratch;
+  // The Implementer's session (its turns, the MR text's and the rebase's, which resume it) keeps one
+  // scratch across its steps, so its transcripts are there to resume; every other step has its own.
+  const session = WRITE_ROLES.includes(context.role) ? IMPLEMENTER_SESSION : context.step_id;
+  try {
+    scratch = await prepareAgentScratch({ jobDir: launch.jobDir, key: scratchKey(WRITE_ROLES.includes(context.role) ? IMPLEMENTER_SESSION : context.role, session), owner: { workspace: context.workspace, ticket: context.ticket, created_at: context.created_at, vendor, step_id: session } });
+  } catch (error) {
+    return { refusal: error instanceof GuardRefusal ? error.reason : 'scratch_unsafe' };
+  }
+  let policy: ProtectedPathPolicy;
+  let files: string[];
+  const out = join(scratch.tmp, 'out');
+  try {
+    const restore = [...launch.skills.map((skill) => ({ source: skill, target: join(scratch.config, 'skills', basename(skill)) })), ...inputs.map((path) => ({ source: path, target: path }))];
+    policy = await protectedPaths({ ...launch, workspace: context.workspace, home, role: context.role, restore, scratch: scratch.dir, denyWrite: launch.denials!.denyWrite });
+    files = HOST_FILES[vendor].map((name) => join(hostConfig, name)).filter(bindableFile);
+    await mkdir(out, { mode: 0o700 });
+  } catch (error) {
+    await scratch.end();
+    return { refusal: error instanceof GuardRefusal ? error.reason : 'mount_unsafe' };
+  }
+  const nonce = randomBytes(16).toString('hex');
+  return {
+    scratch, nonce, out,
+    env: vendor === 'claude' ? { CLAUDE_CONFIG_DIR: scratch.config, CLAUDE_CODE_TMPDIR: scratch.tmp, TMPDIR: scratch.tmp } : { CODEX_HOME: scratch.config, TMPDIR: scratch.tmp },
+    // binds: the session's own temporary folder (its CLAUDE_CODE_TMPDIR, made by the session), read-write.
+    wrapper: (executable, binds = []) => {
+      const real = mountPoint(executable);
+      if (!isAbsolute(executable) || !existsSync(real)) {
+        throw new GuardRefusal('mount_unsafe', 'The agent\'s executable does not resolve.');
+      }
+      const runtime = [...new Set([real, ...packageFolders(real).root])];
+      const needed = [policy.worktree, scratch.dir, scratch.tmp, ...runtime, ...policy.restore.map((entry) => entry.target)];
+      // Every read denial but those holding a folder the launch needs, and those under the private /tmp
+      // (nothing of the host's /tmp is there).
+      const denied = [...new Set([...launch.denials!.denyRead, ...hidden].map(mountPoint))].filter((path) => path !== '/' && !within(path, '/tmp') && !needed.some((each) => within(each, path)));
+      return [
+        '--die-with-parent', '--unshare-pid', '--new-session', ...(vendor === 'codex' ? ['--seccomp', '3'] : []),
+        '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp',
+        ...protectedMounts(policy), ...[scratch.tmp, ...binds].flatMap((path) => ['--bind', path, path]),
+        ...runtime.flatMap((path) => ['--ro-bind', path, path]), ...denied.flatMap((path) => hiding(path)),
+        ...files.flatMap((path) => ['--ro-bind', path, join(scratch.config, basename(path))]),
+        '--chdir', policy.worktree,
+      ];
+    },
+    command: (executable, args) => guardedCommand(nonce, executable, args),
+    dispose: () => scratch.end(),
+  };
+}
+
+// The typed hold of a refusal: its reason, the launch's ID (the nonce, or a fresh one when nothing
+// was prepared) and time, and the launch's context.
+export function refusalHold(launch: AgentLaunch, reason: SandboxRefusalReason, launchId = randomBytes(16).toString('hex')): AgentHold {
+  return { kind: 'needs_human', code: SANDBOX_UNAVAILABLE, message: `${WORKFLOW_SANDBOX_STOP} (${reason}).`, refusal: { reason, launch_id: launchId, refused_at: new Date().toISOString(), context: launch.context } };
+}
+

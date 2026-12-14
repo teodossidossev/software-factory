@@ -48,8 +48,11 @@ export const DISPUTE_CODES = ['escalated', 'review_disputed'] as const;
 export const UNSETTLED_STATUSES = ['open', 'contested', 'escalated'] as const;
 export const isUnsettled = (entry: Pick<LedgerEntry, 'status'>): boolean => (UNSETTLED_STATUSES as readonly string[]).includes(entry.status);
 // The infrastructure stops: a configured check that could not run, an effect whose outcome is
-// conflicting or unavailable, an execution error.
-export const INFRASTRUCTURE_CODES = ['tests_unavailable', 'e2e_unavailable', 'effect_conflicting', 'effect_unavailable', 'execution_error'] as const;
+// conflicting or unavailable, an execution error, a workflow agent's sandbox that refused to start
+// (with its reason, SANDBOX_REFUSAL_REASONS).
+export const INFRASTRUCTURE_CODES = ['tests_unavailable', 'e2e_unavailable', 'effect_conflicting', 'effect_unavailable', 'execution_error', 'sandbox_unavailable'] as const;
+// Why a guarded workflow agent launch refused before its provider started (src/execution/workflow-agent-launch.ts).
+export const SANDBOX_REFUSAL_REASONS = ['sandbox_disabled', 'unsupported_host', 'bwrap_missing', 'seccomp_missing', 'scratch_unsafe', 'mount_unsafe', 'startup_failed'] as const;
 
 // Why a request was made, by category: a cap's frozen limit and the count or usage that reached
 // it, with the exact findings an Accept waives; the simplification pass's attempt, its saved
@@ -59,7 +62,8 @@ export type DecisionCause =
   | { kind: 'cap'; code: (typeof CAP_CODES)[number]; limit: number; used: number; waived_ids: string[] }
   | { kind: 'simplify'; attempt: string; suggestions: number; suggestions_sha256: string; waived_ids: string[] }
   | { kind: 'dispute'; code: (typeof DISPUTE_CODES)[number]; ledger_ids: string[] }
-  | { kind: 'infrastructure'; code: (typeof INFRASTRUCTURE_CODES)[number] };
+  | { kind: 'infrastructure'; code: Exclude<(typeof INFRASTRUCTURE_CODES)[number], 'sandbox_unavailable'> }
+  | { kind: 'infrastructure'; code: 'sandbox_unavailable'; reason: (typeof SANDBOX_REFUSAL_REASONS)[number] };
 
 // Where the request was made: the step and its attempt, or the prelaunch position (attempt null).
 export interface DecisionOrigin {
@@ -139,7 +143,8 @@ const causeSchema = z.union([
   z.strictObject({ kind: z.literal('cap'), code: z.enum(CAP_CODES), limit: z.number().min(0), used: z.number().min(0), waived_ids: ids }),
   z.strictObject({ kind: z.literal('simplify'), attempt: id, suggestions: count, suggestions_sha256: sha256, waived_ids: ids }),
   z.strictObject({ kind: z.literal('dispute'), code: z.enum(DISPUTE_CODES), ledger_ids: ids.min(1) }),
-  z.strictObject({ kind: z.literal('infrastructure'), code: z.enum(INFRASTRUCTURE_CODES) }),
+  z.strictObject({ kind: z.literal('infrastructure'), code: z.enum(INFRASTRUCTURE_CODES).exclude(['sandbox_unavailable']) }),
+  z.strictObject({ kind: z.literal('infrastructure'), code: z.literal('sandbox_unavailable'), reason: z.enum(SANDBOX_REFUSAL_REASONS) }),
 ]);
 const payloadSpecSchema = z.union([
   z.strictObject({ type: z.literal('null') }),

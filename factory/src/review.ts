@@ -11,6 +11,7 @@ import { type PromptImage, promptInput } from './attachments.js';
 import { type ClaudeAttemptUsage, claudeUsage } from './claude-usage.js';
 import type { ReviewEffort } from './config.js';
 import { type DecisionDocs, reviewDecisionLines } from './decisions.js';
+import type { AgentHold, AgentLaunch } from './execution/workflow-agent-launch.js';
 import { type ClaudeTmp, makeSessionTmp, removeSessionTmp } from './host-tmp.js';
 import type { UserMessage } from './job-stream.js';
 import type { FileChange, GateRecord, ReviewRecord } from './jobs.js';
@@ -338,6 +339,9 @@ export interface ReviewOptions {
   // isolated session gives a guarded one (src/execution/workflow-agent-launch.ts): its sandbox, its
   // environment and its acknowledgement.
   spawnClaudeCodeProcess?: Options['spawnClaudeCodeProcess'];
+  // A workflow claim's guarded launch: src/execution/workflow-agent-launch.ts's runGuardedStructured
+  // takes the session over (its wrapper, scratch, acknowledgement and holds).
+  agentLaunch?: AgentLaunch | undefined;
 }
 
 // The instruction files the CLI loads as project instructions from a directory, with
@@ -428,7 +432,7 @@ export function mergeHooks(first: Options['hooks'], second: Options['hooks']): O
 
 export type ReviewOutcome =
   | { ok: true; output: ReviewOutput; costUsd: number | null; startedAt: string; endedAt: string; model?: string | null }
-  | { ok: false; message: string; startedAt: string; endedAt: string; model?: string | null };
+  | { ok: false; message: string; startedAt: string; endedAt: string; model?: string | null; hold?: AgentHold };
 
 export function issues(error: z.ZodError): string {
   return error.issues.map((issue) => `${issue.path.map(String).join('.') || '(root)'}: ${issue.message}`).join('; ');
@@ -452,7 +456,8 @@ export interface StructuredSession<T> {
 // nothing usable (no result, or one with neither tokens nor USD known).
 export type StructuredOutcome<T> =
   | { ok: true; output: T; costUsd: number | null; usage?: ClaudeAttemptUsage | null; model: string | null; startedAt: string; endedAt: string }
-  | { ok: false; message: string; usage?: ClaudeAttemptUsage | null; model: string | null; startedAt: string; endedAt: string };
+  // hold: a guarded workflow launch's typed hold (src/execution/workflow-agent-launch.ts's AgentHold).
+  | { ok: false; message: string; usage?: ClaudeAttemptUsage | null; model: string | null; startedAt: string; endedAt: string; hold?: AgentHold };
 
 // Runs one read-only session in a temporary folder of its own (makeSessionTmp, its
 // CLAUDE_CODE_TMPDIR), made at its start and removed at its end, whatever the end; the path
@@ -460,6 +465,11 @@ export type StructuredOutcome<T> =
 // any other error, a turn that is not a success, or a missing or invalid structured output is a
 // failed outcome. Nothing is retried.
 export async function runStructuredSession<T>(prompt: string, options: ReviewOptions, session: StructuredSession<T>): Promise<StructuredOutcome<T>> {
+  if (options.agentLaunch !== undefined) {
+    // Loaded here: the guarded launch's module imports this one.
+    const { runGuardedStructured } = await import('./execution/agent-runs.js');
+    return runGuardedStructured(prompt, { ...options, agentLaunch: options.agentLaunch }, session);
+  }
   const startedAt = new Date().toISOString();
   let sessionTmp: string;
   try {
@@ -547,7 +557,7 @@ export async function runReview(prompt: string, options: ReviewOptions): Promise
   const outcome = await runStructuredSession(prompt, options, { schema: REVIEW_SCHEMA, output: reviewOutput, noun: 'review', outputNoun: 'verdict' });
   const { startedAt, endedAt, model } = outcome;
   if (!outcome.ok) {
-    return { ok: false, message: outcome.message, startedAt, endedAt, model };
+    return { ok: false, message: outcome.message, startedAt, endedAt, model, ...(outcome.hold !== undefined ? { hold: outcome.hold } : {}) };
   }
   if (outcome.output.verdict === 'fix' && outcome.output.items.length === 0) {
     return { ok: false, message: 'The review returned fix without items.', startedAt, endedAt, model };

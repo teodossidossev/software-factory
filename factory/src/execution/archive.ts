@@ -12,6 +12,7 @@
 // name goes through archiveWithFindings, which stages the run's MR findings record first; each
 // scheduled pass then starts the drain of those records (src/mr-findings.ts) without awaiting it.
 import { join } from 'node:path';
+import { releaseAllAgentScratch } from '../agent-scratch.js';
 import { MOVE_STATES, sitsOnPart } from '../builds-on.js';
 import { pushedBranch } from '../continues.js';
 import { FactoryError } from '../errors.js';
@@ -86,6 +87,8 @@ export async function archiveWithFindings(store: JobStorePort, job: Job): Promis
   } catch { // the record is optional: the archive goes on, Goals shows the gap
     console.error(`${job.workspace}/${job.ticket}: the MR findings record could not be staged; the job is archived without it.`);
   }
+  // Reset and archive: the agents' scratch released for good, never archived with the job.
+  await releaseAllAgentScratch(store.jobs.dir(job.workspace, job.ticket)).catch((error: unknown) => console.error(error));
   return store.jobs.archive(job.workspace, job.ticket);
 }
 

@@ -2001,7 +2001,7 @@ function stopBlock(entry: StateEntry, live: boolean): HTMLElement {
   const detail = shownDetail();
   const offer = job === null ? null : cardOffer();
   // The live stop's row is the job's, an earlier one the Stream entry's.
-  const stop = stopEntry(job === null ? entry.stop_code : job.stop_code);
+  const stop = job === null ? stopEntry(entry.stop_code, entry.msg) : stopEntry(job.stop_code, job.error?.message);
   // Its kind is the server's too (stop_kind): a decision is never labelled as an error.
   const decision = (job === null ? entry.stop_kind : job.stop_kind) === 'decision';
   const block = el('div', offer === null ? 'block stop' : 'block stop sf-card');

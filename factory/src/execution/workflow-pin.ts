@@ -1,5 +1,6 @@
 // The pins of a workflow job's run to the classic engine (src/execution/workflow-dispatch.ts's header):
 // re-exported by src/execution/workflow-dispatch-recovery.ts, where their callers import them.
+import { releaseAllAgentScratch } from '../agent-scratch.js';
 import { FactoryError } from '../errors.js';
 import type { Job } from '../jobs.js';
 import { pendingDecisionMessage } from '../stops.js';
@@ -34,6 +35,8 @@ export async function pinClassic(ports: WorkflowPorts, job: Job, kind: Supersede
   }
   const pinned: Job = { ...job, workflow_superseded: kind };
   await journaledJobWrite(ports.store.jobs, 'pin', pinned);
+  // The superseded run's agent scratch released for good: a guarded continuation starts fresh (agent-scratch.ts).
+  await releaseAllAgentScratch(ports.store.jobs.dir(job.workspace, job.ticket)).catch((error: unknown) => console.error(error));
   return pinned;
 }
 

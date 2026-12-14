@@ -1,8 +1,8 @@
 // last-review.js, a dashboard script (DASHBOARD_SCRIPTS in src/dashboard.ts) right after composer.js,
 // built from web/last-review.ts into dist/web/: the job page's last review panel, at the top of the
 // Stream screen (#last-review): the review's note, then the comments neither sent nor dismissed by
-// kind (changes, questions, follow-ups), each with its id, its file:line, its text, Send and
-// Dismiss, with Send chosen and Dismiss all for several at once; a failed review its error. It is
+// kind (changes, questions, follow-ups), each with its box, id, file:line and text, with Send chosen
+// (the comments not chosen are dismissed with it) and Dismiss all; a failed review its error. It is
 // drawn again only when what it shows changed. Also the job card's count of the comments and the
 // Stream line's jump to the panel. A classic script, loaded in order with defer,
 // sharing the page's globals with the others. This file has no import or export on purpose: the
@@ -13,6 +13,8 @@
 const LR_PENDING = "the last review's request is out; waiting for its outcome.";
 // Why Send chosen is off while no comment is chosen.
 const LR_NONE_CHOSEN = 'choose a comment first.';
+// The line beside Send chosen: what a Send does to the comments not chosen.
+const LR_REST_DISMISSED = 'Sending dismisses the comments not chosen.';
 // The kinds of comments, in the panel's order, with their headings.
 const LR_KINDS: ReadonlyArray<readonly [LastReviewComment['kind'], string]> = [['change', 'Changes'], ['question', 'Questions'], ['follow_up', 'Follow-ups']];
 
@@ -113,8 +115,8 @@ function lastReviewSendChosen(node: HTMLButtonElement, sendOff: string, chosen: 
   lastReviewOff(node, sendOff !== '' ? sendOff : chosen === 0 ? LR_NONE_CHOSEN : '');
 }
 
-// One comment: its box, id, file:line (opening Changes at that line), text, Send and Dismiss.
-function lastReviewItem(comment: LastReviewComment, chosen: readonly string[], sendOff: string, dismissOff: string): HTMLElement {
+// One comment: its box, id, file:line (opening Changes at that line) and text.
+function lastReviewItem(comment: LastReviewComment, chosen: readonly string[]): HTMLElement {
   const node = el('li', 'finding');
   node.dataset.id = comment.id;
   const pick = el('input');
@@ -126,18 +128,13 @@ function lastReviewItem(comment: LastReviewComment, chosen: readonly string[], s
   path.append(el('span', 'lrline', `:${comment.line}`));
   const problem = el('div', 'problem');
   problem.append(...prose(comment.text));
-  const send = button('btn small', 'Send', { lr: `send:${comment.id}` });
-  lastReviewOff(send, sendOff);
-  const dismiss = button('btn small', 'Dismiss', { lr: `dismiss:${comment.id}` });
-  lastReviewOff(dismiss, dismissOff);
-  const decide = el('div', 'decide');
-  decide.append(send, dismiss);
-  node.append(pick, el('span', 'fid', comment.id), path, problem, decide);
+  node.append(pick, el('span', 'fid', comment.id), path, problem);
   return node;
 }
 
-// The panel's block: a failure's error, or the note, the row of Send chosen and Dismiss all, and the
-// comments by kind (or what became of them).
+// The panel's block: a failure's error, or the note, the row of Send chosen, the line saying a Send
+// dismisses the comments not chosen, and Dismiss all, then the comments by kind (or what became of
+// them).
 function lastReviewBlock(key: string, job: JobRow, view: LastReviewView): HTMLElement {
   const block = el('div', 'block');
   const head = el('div', 'bh');
@@ -171,12 +168,16 @@ function lastReviewBlock(key: string, job: JobRow, view: LastReviewView): HTMLEl
   const dismissAll = button('btn small', 'Dismiss all', { lr: 'dismiss-all' });
   dismissAll.id = 'lr-dismiss-all';
   lastReviewOff(dismissAll, dismissOff);
-  acts.append(sendChosen, dismissAll);
+  // Beside Send chosen, and its description: a Send closes the comments not chosen too.
+  const rest = el('span', 'muted lr-rest', LR_REST_DISMISSED);
+  rest.id = 'lr-rest';
+  sendChosen.setAttribute('aria-describedby', rest.id);
+  acts.append(sendChosen, rest, dismissAll);
   for (const [kind, label] of LR_KINDS) {
     const comments = view.comments.filter((comment) => comment.kind === kind);
     if (comments.length > 0) {
       const list = el('ul', 'findings');
-      list.append(...comments.map((comment) => lastReviewItem(comment, chosen, sendOff, dismissOff)));
+      list.append(...comments.map((comment) => lastReviewItem(comment, chosen)));
       block.append(el('h4', 'lr-kind', `${label} (${comments.length})`), list);
     }
   }
@@ -248,9 +249,10 @@ function lastReviewJump(iteration: string): void {
   panel.focus();
 }
 
-// A click on Send, Send chosen, Dismiss or Dismiss all (data-lr: send:<id>, send-chosen,
-// dismiss:<id>, dismiss-all): posts the ids it names, among those shown, with the iteration of the
-// view shown, when its button is on; or on the Stream's line of a last review (panel:<iteration>).
+// A click on Send chosen or Dismiss all (data-lr: send-chosen, dismiss-all): posts the ids it names,
+// among those shown, with the iteration of the view shown (a Send every shown id too: the ones not
+// chosen are dismissed with it), when its button is on; or on the Stream's line of a last review
+// (panel:<iteration>).
 function lastReviewAct(value: string): void {
   if (value.startsWith('panel:')) {
     lastReviewJump(value.slice('panel:'.length));
@@ -262,28 +264,15 @@ function lastReviewAct(value: string): void {
   }
   const { key, job, view } = shown;
   const ids = view.comments.map((comment) => comment.id);
-  const at = value.indexOf(':');
-  const verb = at < 0 ? value : value.slice(0, at);
-  const named = at < 0 ? '' : value.slice(at + 1);
-  let action: 'last-review-send' | 'last-review-dismiss';
-  let posted: string[];
-  if (value === 'send-chosen') {
-    action = 'last-review-send';
-    posted = lastReviewChosen(key, view);
-  } else if (value === 'dismiss-all') {
-    action = 'last-review-dismiss';
-    posted = ids;
-  } else if ((verb === 'send' || verb === 'dismiss') && ids.includes(named)) {
-    action = verb === 'send' ? 'last-review-send' : 'last-review-dismiss';
-    posted = [named];
-  } else {
+  if (value !== 'send-chosen' && value !== 'dismiss-all') {
     return;
   }
-  const off = action === 'last-review-send' ? lastReviewSendOff(key, job) : lastReviewDismissOff(key);
-  if (off !== '' || posted.length === 0) {
+  const send = value === 'send-chosen';
+  const posted = send ? lastReviewChosen(key, view) : ids;
+  if ((send ? lastReviewSendOff(key, job) : lastReviewDismissOff(key)) !== '' || posted.length === 0) {
     return;
   }
-  void run(action, key, { iteration: view.iteration, ids: posted });
+  void run(send ? 'last-review-send' : 'last-review-dismiss', key, { iteration: view.iteration, ids: posted, ...(send ? { shown_ids: ids } : {}) });
 }
 
 // A comment's box clicked: the choice follows the box (never toggled here), and Send chosen is

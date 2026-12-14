@@ -353,7 +353,7 @@ function onClick(event: MouseEvent): void {
   }
   const clicked = targetOf(event.target);
   const target = clicked !== null
-    ? clicked.closest<HTMLElement>('[data-group],[data-cxtree],[data-tk],[data-tkimg],[data-tktab],[data-dep],[data-qact],[data-qtoggle],#limUp,#limDown,[data-run],[data-open],[data-ticket],[data-task],[data-expand],[data-back],[data-goto],[data-cfile],[data-changes],[data-fstep],[data-trow],[data-fold],[data-mode],[data-flat],[data-toggle],[data-act],[data-homenu],[data-jobmenu],[data-dismiss],[data-settle],[data-lr],[data-lrpick],[data-round],[data-rounds],[data-everything],[data-mr],[data-mrtab],[data-mrdiff],#stream li.e,#toast-close,#open-new-ticket,#open-digest,#open-stats,#open-goals')
+    ? clicked.closest<HTMLElement>('[data-group],[data-cxtree],[data-tk],[data-tkimg],[data-tktab],[data-dep],[data-qact],[data-qtoggle],#limUp,#limDown,[data-run],[data-open],[data-ticket],[data-task],[data-expand],[data-back],[data-goto],[data-cfile],[data-changes],[data-fstep],[data-trow],[data-fold],[data-mode],[data-flat],[data-toggle],[data-act],[data-homenu],[data-jobmenu],[data-dismiss],[data-settle],[data-sf],[data-sfpick],[data-lr],[data-lrpick],[data-round],[data-rounds],[data-everything],[data-mr],[data-mrtab],[data-mrdiff],#stream li.e,#toast-close,#open-new-ticket,#open-digest,#open-stats,#open-goals')
     : null;
   // The health details close on a click outside them, the More menu on a click outside it.
   if (clicked !== null && clicked.closest('#health-wrap') === null) {
@@ -499,9 +499,11 @@ function onClick(event: MouseEvent): void {
   } else if (target.dataset.act !== undefined) {
     act(target.dataset.act);
   } else if (target.dataset.settle !== undefined) {
-    // "<id>:<decision>" (job-screens.js ledgerFinding): both parts are there.
+    // "<id>:<decision>" (composer.js stopCard): both parts are there.
     const [id = '', decision = ''] = target.dataset.settle.split(':');
     settle(id, decision);
+  } else if (target.dataset.sf !== undefined || target.dataset.sfpick !== undefined) {
+    cardAct(target);
   } else if (target.dataset.lr !== undefined) {
     lastReviewAct(target.dataset.lr);
   } else if (target.dataset.lrpick !== undefined) {
@@ -523,8 +525,8 @@ const focusOf = (value: string | undefined): WantedFocus | undefined => (value =
 // The Merge request screen's fields and the draft's field each one types into.
 const MR_INPUTS: ReadonlyMap<string, MrField> = new Map([['mrTitle', 'title'], ['mrBranch', 'branch'], ['mrBase', 'base'], ['mrBody', 'body']]);
 
-// What typing in the job page keeps: the draft of the message box (and Send follows it), a note on
-// a ledger entry.
+// What typing in the job page keeps: the draft of the message box (and Send follows it), the stop
+// card's field (composer.js cardInput).
 function onInput(event: Event): void {
   const node = targetOf(event.target);
   const target = isField(node) ? node : null;
@@ -557,8 +559,8 @@ function onInput(event: Event): void {
       state.drafts.set(state.key, target.value);
     }
     renderComposer();
-  } else if (typeof target?.dataset.note === 'string') {
-    state.notes.set(noteKey(target.dataset.note), target.value);
+  } else if (target?.id === 'sf-note') {
+    cardInput(target.value);
   } else if (target?.id === 'cxq') {
     // The Changes filter: the tree follows; the diff shows the first match when the selected file is filtered out.
     ui.cx.q = target.value;
@@ -648,7 +650,7 @@ function onKey(event: KeyboardEvent): void {
     if (target.id === 'board-search' && event.key === 'Escape' && state.search !== '') {
       event.preventDefault();
       setSearch('');
-    } else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && target.id === 'msg') {
+    } else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && (target.id === 'msg' || target.id === 'sf-note')) {
       event.preventDefault();
       act('say');
     } else if (event.key === 'Escape' && ui.screen !== 'board' && ui.screen !== 'home') {

@@ -55,7 +55,7 @@ const ROUTES: Record<RouteName, { body: unknown; call: unknown[]; refresh?: Post
   'suggestion-send': { body: { sha256: 'a'.repeat(64) }, call: ['sendSuggestion', 'app', 'T-1', 'a'.repeat(64)], refresh: 'job' },
   'suggestion-dismiss': { body: {}, call: ['dismissSuggestion', 'app', 'T-1'], refresh: 'job' },
   // SF-309-3: the last review's comments, on the dashboard only.
-  'last-review-send': { body: { iteration: 3, ids: ['C1', 'C3'] }, call: ['sendLastReview', 'app', 'T-1', 3, ['C1', 'C3']], refresh: 'job' },
+  'last-review-send': { body: { iteration: 3, ids: ['C1', 'C3'], shown_ids: ['C1', 'C2', 'C3'] }, call: ['sendLastReview', 'app', 'T-1', 3, ['C1', 'C3'], ['C1', 'C2', 'C3']], refresh: 'job' },
   'last-review-dismiss': { body: { iteration: 2, ids: ['C2'] }, call: ['dismissLastReview', 'app', 'T-1', 2, ['C2']], refresh: 'job' },
   review: { body: {}, call: ['retryReview', 'app', 'T-1'], command: 'review' },
   retry: { body: {}, call: ['retryMr', 'app', 'T-1'], command: 'retry', confirm: true },
@@ -145,16 +145,26 @@ test('dashboard actions (SF-309-3): last-review-send and last-review-dismiss ref
       { iteration: 1, ids: Array.from({ length: 31 }, (_, index) => `C${index + 1}`) },
     ];
     for (const name of ['last-review-send', 'last-review-dismiss'] as const) {
-      for (const body of bad) {
+      // Send names every comment the page showed (shown_ids, required); Dismiss takes no such key.
+      const send = name === 'last-review-send';
+      const shaped = (body: object): object => (send ? { shown_ids: ['C1'], ...body } : body);
+      const wrong = send
+        ? [{ iteration: 1, ids: ['C1'] }, { iteration: 1, ids: ['C1'], shown_ids: 'C1' }, { iteration: 1, ids: ['C1'], shown_ids: [1] }, { iteration: 1, ids: ['C1'], shown_ids: null },
+          { iteration: 1, ids: ['C1'], shown_ids: Array.from({ length: 31 }, (_, index) => `C${index + 1}`) }]
+        : [{ iteration: 1, ids: ['C1'], shown_ids: ['C1'] }];
+      for (const body of [...bad.map(shaped), ...wrong]) {
         const reply = await act(base, `api/jobs/app/T-1/${name}`, body);
         assert.deepEqual(error(reply), { status: 400, code: 'invalid_body' }, `${name} ${JSON.stringify(body)}`);
-        assert.equal(JSON.parse(reply.body).error.message, `${name} expects {"iteration": number, "ids": string[]}; no other keys, no null.`);
+        assert.equal(JSON.parse(reply.body).error.message, `${name} expects {"iteration": number, "ids": string[]${send ? ', "shown_ids": string[]' : ''}}; no other keys, no null.`);
       }
-      // No ids is a body of the shape: the Execution refuses it (invalid_content).
+      // No ids is a body of the shape: the Execution refuses it (invalid_content); a stale set of
+      // shown comments is its review_changed (409).
       fake.answer = new FactoryError('invalid_content', 'Choose at least one comment.');
-      assert.deepEqual(error(await act(base, `api/jobs/app/T-1/${name}`, { iteration: 1, ids: [] })), { status: 400, code: 'invalid_content' }, name);
+      assert.deepEqual(error(await act(base, `api/jobs/app/T-1/${name}`, shaped({ iteration: 1, ids: [] }))), { status: 400, code: 'invalid_content' }, name);
     }
-    assert.deepEqual(fake.calls, [['sendLastReview', 'app', 'T-1', 1, []], ['dismissLastReview', 'app', 'T-1', 1, []]]);
+    fake.answer = new FactoryError('review_changed', 'The last review of app/T-1 at iteration 1 shows other comments than the page did: reload the page.');
+    assert.deepEqual(error(await act(base, 'api/jobs/app/T-1/last-review-send', { iteration: 1, ids: ['C1'], shown_ids: ['C1'] })), { status: 409, code: 'review_changed' });
+    assert.deepEqual(fake.calls, [['sendLastReview', 'app', 'T-1', 1, [], ['C1']], ['dismissLastReview', 'app', 'T-1', 1, []], ['sendLastReview', 'app', 'T-1', 1, ['C1'], ['C1']]]);
   });
 });
 
@@ -878,6 +888,30 @@ test('dashboard settle (SF-052): POST {id, decision, note?} only, strictly parse
     assert.deepEqual(fake.calls, [['settle', 'app', 'T-1', 'R1', 'accept', ''], ['settle', 'app', 'T-1', 'R2', 'fix', 'Handle null.']]);
     fake.answer = new FactoryError('invalid_state', 'R1 is fixed; only an escalated or contested entry is settled.');
     assert.deepEqual(error(await act(base, path, { id: 'R1', decision: 'accept' })), { status: 409, code: 'invalid_state' });
+  });
+});
+
+test('dashboard settle: the stop card\'s batch {offer_id, selected_ids, note?} beside the legacy form; a mix of the two or a wrong type is invalid_body; the batch\'s reply and refusals pass through', async () => {
+  const fake = fakeActions({ state: 'working' });
+  await withDashboard('dash-act-settle-batch', fake, async (dashboard) => {
+    const base = dashboard.url;
+    const path = 'api/jobs/app/T-1/settle';
+    const shape = '{"id": string, "decision": "accept" | "fix", "note"?: string} | {"offer_id": string, "selected_ids": string[], "note"?: string}';
+    for (const body of [{ offer_id: 'o' }, { selected_ids: [] }, { offer_id: 1, selected_ids: [] }, { offer_id: 'o', selected_ids: 'R1' }, { offer_id: 'o', selected_ids: [1] },
+      { offer_id: 'o', selected_ids: [], note: null }, { offer_id: 'o', selected_ids: [], id: 'R1' }, { offer_id: 'o', selected_ids: [], decision: 'fix' }]) {
+      const reply = await act(base, path, body);
+      assert.deepEqual(error(reply), { status: 400, code: 'invalid_body' }, JSON.stringify(body));
+      assert.equal(JSON.parse(reply.body).error.message, `settle expects ${shape}; no other keys, no null.`);
+    }
+    assert.deepEqual(fake.calls, []);
+    assert.deepEqual(result(await act(base, path, { offer_id: 'o1', selected_ids: ['R1', 'Fab12'], note: 'Keep the lock.' })), { state: 'working' });
+    assert.deepEqual(result(await act(base, path, { offer_id: 'o2', selected_ids: [] })), { state: 'working' });
+    assert.deepEqual(fake.calls, [['settleBatch', 'app', 'T-1', { offer_id: 'o1', selected_ids: ['R1', 'Fab12'], note: 'Keep the lock.' }], ['settleBatch', 'app', 'T-1', { offer_id: 'o2', selected_ids: [] }]]);
+    // A stale offer and an id it does not offer: the Execution's refusals, as they come.
+    fake.answer = new FactoryError('invalid_state', 'The stop changed since the page showed it: reload it and choose again.');
+    assert.deepEqual(error(await act(base, path, { offer_id: 'old', selected_ids: ['R1'] })), { status: 409, code: 'invalid_state' });
+    fake.answer = new FactoryError('invalid_content', 'R9 is not a finding the stop offers.');
+    assert.deepEqual(error(await act(base, path, { offer_id: 'o1', selected_ids: ['R9'] })), { status: 400, code: 'invalid_content' });
   });
 });
 

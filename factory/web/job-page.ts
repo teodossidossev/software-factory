@@ -301,6 +301,10 @@ function describeOutcome(action: string, result: unknown): Outcome {
   if (action === 'accept') {
     return { level: 'ok', text: `Accepted over the gate: the factory prepares the MR of iteration ${data.iteration} (state ${data.state}).` };
   }
+  if (action === 'settle' && data.id === undefined) {
+    // A stop card's batch: one Fix of the ticked findings, or an escalation's go-on.
+    return { level: 'ok', text: data.state === 'working' ? 'Sent: the Implementer works on the fixes you chose; the findings left are accepted risks.' : `Settled: the findings left are accepted risks (state ${data.state}).` };
+  }
   if (action === 'settle') {
     const status = data.status === 'accepted_risk' ? 'accepted as a risk' : data.status === 'user_fix' ? 'to be fixed' : data.status;
     const waiting = Array.isArray(data.waiting) ? data.waiting : [];
@@ -536,8 +540,9 @@ async function run(action: string, key: string, body: Readonly<Record<string, un
         byIdAs('msg', 'textarea').value = '';
       }
     }
-    if (action === 'settle' && typeof body.id === 'string') {
-      state.notes.delete(`${key}/${body.id}`);
+    // The stop card's sent text: a message, or a settlement's note.
+    if (key === state.key && (action === 'say' || action === 'settle')) {
+      cardSent(String(body.message ?? body.note ?? ''));
     }
   } catch (error) {
     if (error instanceof ActionError) {
@@ -674,8 +679,10 @@ function openConfirm(action: string): void {
     return;
   }
   const key = keyOf(job);
-  state.confirm = { action, key };
-  byId('confirm-title').textContent = `${confirmWord(action, job)} ${key}?`;
+  // The stop card's Accept the risk… is bound to the offer it showed: one changed meanwhile posts nothing.
+  const offer = action === 'accept' ? cardOffer() : null;
+  state.confirm = { action, key, ...(offer === null ? {} : { offer: offer.offer_id }) };
+  byId('confirm-title').textContent = offer === null ? `${confirmWord(action, job)} ${key}?` : `Accept the risk on ${key}?`;
   const host = job.mr_host?.host === 'gitlab' ? 'GitLab' : 'GitHub';
   const mrTitle = typeof detail.mr_title === 'string' ? detail.mr_title : '(the MR text\'s first line)';
   // The branch on origin that Approve pushes and the merge request comes from: a job that continues
@@ -713,8 +720,9 @@ function openConfirm(action: string): void {
       ? `Accepts iteration ${job.iteration} over the ledger's stop (${job.error?.code}). The factory commits it and rebases it onto ${job.base}, and the branch comes back to you to approve. The open findings are recorded as accepted risks for the rest of the job; the override is recorded in the job's history.`
       : `Overrides the Codex gate (${job.error?.code}): iteration ${job.iteration} goes on as after a clean gate. The factory commits it and rebases it onto ${job.base}, and the branch comes back to you to approve. The override is recorded in the job's history.`,
   };
-  byId('confirm-text').textContent = texts[action] ?? null;
-  renderConfirmItems(action === 'accept' && job.stop_group === 'simplify' ? offeredSuggestions(detail)
+  byId('confirm-text').textContent = offer !== null
+    ? `Continue with ${counted(offer.accept_unapplied, 'unapplied finding')}? The job will continue to tests and prepare the merge request text.` : texts[action] ?? null;
+  renderConfirmItems(offer !== null ? null : action === 'accept' && job.stop_group === 'simplify' ? offeredSuggestions(detail)
     : action === 'accept' ? gateLeftovers(detail) : null);
   byIdAs('discard', 'input').checked = false;
   byIdAs('as-is', 'input').checked = false;
@@ -725,6 +733,8 @@ function openConfirm(action: string): void {
   byId('confirm').hidden = false;
   renderConfirmButton();
   renderComposer();
+  // The stop card's actions wait while it is open.
+  refreshStop();
   byId('confirm-cancel').focus();
 }
 
@@ -767,7 +777,7 @@ function renderConfirmButton(): void {
   ok.textContent = confirm.action === 'mr-create' ? 'Create the merge request'
     : confirm.action === 'mr-merge' ? `Merge #${job?.mr?.number} into ${job?.base}`
     : confirm.action === 'archive' ? ACTION_LABELS[confirm.action]!
-    : confirm.action === 'accept' ? (job?.stop_group === 'simplify' ? 'Skip and prepare the MR' : 'Accept and prepare the MR')
+    : confirm.action === 'accept' ? (confirm.offer !== undefined ? 'Accept the risk' : job?.stop_group === 'simplify' ? 'Skip and prepare the MR' : 'Accept and prepare the MR')
     : confirm.action === 'restart' ? (byIdAs('keep-files', 'input').checked ? 'Restart, keep the files' : 'Restart')
     : confirm.action === 'approve' ? (byIdAs('as-is', 'input').checked ? 'Approve: push as it is' : 'Approve: push the branch') : discard ? `${word} and discard the branch` : `${word}, keep the worktree`;
   ok.className = confirm.action === 'abort' ? 'btn small danger' : 'btn small primary';
@@ -785,6 +795,7 @@ function closeConfirm(): void {
   byIdAs('as-is', 'input').checked = false;
   byIdAs('keep-files', 'input').checked = false;
   renderComposer();
+  refreshStop();
 }
 
 function submitConfirm(): void {
@@ -802,7 +813,8 @@ function submitConfirm(): void {
   }
   // The job may have moved on while the confirmation was open: its availability now decides.
   const job = state.detail?.job ?? null;
-  const off = job === null || keyOf(job) !== confirm.key ? 'the job is not loaded.' : availability(confirm.action, job);
+  const off = job === null || keyOf(job) !== confirm.key ? 'the job is not loaded.'
+    : confirm.offer !== undefined && cardOffer()?.offer_id !== confirm.offer ? 'the stop changed while the confirmation was open; choose again.' : availability(confirm.action, job);
   if (off !== '') {
     setOutcome(confirm.key, { level: 'warn', text: `Not sent: ${off}` });
     return;
@@ -813,12 +825,12 @@ function submitConfirm(): void {
 // Whether the job offers Tell it to go on (its listed goon): then an empty box sends "Go on.".
 const goOnOffered = (job: JobRow | null): boolean => job !== null && listedActions(job).some((shown) => shown.action === 'goon');
 
-// Send (its button and Ctrl+Enter) and Tell it to go on: the message box's text, once; an empty box
-// sends "Go on." only where the job offers it.
+// Send (its button and Ctrl+Enter) and Tell it to go on: the message box's text (the stop card's
+// field while the card owns the stop), once; an empty box sends "Go on." only where the job offers it.
 function sendSay(): void {
   const key = state.key;
   const job = state.detail?.job ?? null;
-  const text = byIdAs('msg', 'textarea').value;
+  const text = cardOffer() === null ? byIdAs('msg', 'textarea').value : cardText();
   if (key === null || (text.trim() === '' && !goOnOffered(job)) || availability('say', job) !== '') {
     return;
   }
@@ -872,11 +884,3 @@ function act(action: string): void {
   }
 }
 
-// Accept risk or Must fix on a ledger entry of the stop: posted at once, with its note.
-function settle(id: string, decision: string): void {
-  const job = state.detail?.job ?? null;
-  if (job === null || availability('settle', job) !== '') {
-    return;
-  }
-  void run('settle', keyOf(job), { id, decision, note: state.notes.get(noteKey(id)) ?? '' });
-}

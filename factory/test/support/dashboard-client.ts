@@ -15,6 +15,7 @@ import type { MrInput } from '../../src/execution.js';
 import type { Job } from '../../src/jobs.js';
 import type { LedgerEntry } from '../../src/ledger.js';
 import { type JobFacts, jobActions, settleEntries, stopFields } from '../../src/stops.js';
+import { type StopBatch, stopFindings } from '../../src/stop-findings.js';
 import type { AddWorkspaceOptions, ArchivedRow, JobDependencies, TicketInput, TicketRow, WorkspaceRow } from '../../src/setup.js';
 import { type WorkspaceEdit, workspaceColor } from '../../src/registry.js';
 import { taskSha256 } from '../../src/task-file.js';
@@ -195,7 +196,9 @@ export type Call = ['start', string, string] | ['approve', string, string] | ['a
   // The planner's suggestion (SF-208).
   | ['sendSuggestion', string, string, string] | ['dismissSuggestion', string, string]
   // The last review's comments (SF-309-3).
-  | ['sendLastReview', string, string, number, string[]] | ['dismissLastReview', string, string, number, string[]];
+  | ['sendLastReview', string, string, number, string[], string[]] | ['dismissLastReview', string, string, number, string[]]
+  // The stop card's batch of a stop's findings.
+  | ['settleBatch', string, string, StopBatch];
 
 export interface FakeActions extends DashboardActions {
   calls: Call[];
@@ -221,7 +224,8 @@ export function fakeActions(answer: unknown = { state: 'pushed', branch: 'T-1-de
     retryReview: (workspace, ticket) => reply(['retryReview', workspace, ticket]),
     retryMr: (workspace, ticket) => reply(['retryMr', workspace, ticket]),
     acceptGate: (workspace, ticket) => reply(['acceptGate', workspace, ticket]),
-    settle: (workspace, ticket, id, decision, note) => reply(['settle', workspace, ticket, id, decision, note ?? '']),
+    settle: ((workspace: string, ticket: string, first: string | StopBatch, decision?: string, note?: string) => (typeof first === 'string'
+      ? reply(['settle', workspace, ticket, first, decision ?? '', note ?? '']) : reply(['settleBatch', workspace, ticket, first]))) as FakeActions['settle'],
     archiveFinished: (workspace, ticket) => reply(['archiveFinished', workspace, ticket]),
     createMergeRequest: (workspace, ticket) => reply(['createMergeRequest', workspace, ticket]),
     mergeMergeRequest: (workspace, ticket) => reply(['mergeMergeRequest', workspace, ticket]),
@@ -256,7 +260,7 @@ export function fakeActions(answer: unknown = { state: 'pushed', branch: 'T-1-de
     mergeRequestOverview: (workspace, number) => reply(['mergeRequestOverview', workspace, number]),
     sendSuggestion: (workspace, ticket, sha256) => reply(['sendSuggestion', workspace, ticket, sha256]),
     dismissSuggestion: (workspace, ticket) => reply(['dismissSuggestion', workspace, ticket]),
-    sendLastReview: (workspace, ticket, iteration, ids) => reply(['sendLastReview', workspace, ticket, iteration, ids]),
+    sendLastReview: (workspace, ticket, iteration, ids, shownIds) => reply(['sendLastReview', workspace, ticket, iteration, ids, shownIds]),
     dismissLastReview: (workspace, ticket, iteration, ids) => reply(['dismissLastReview', workspace, ticket, iteration, ids]),
   };
   async function reply(call: Call): Promise<any> {
@@ -435,17 +439,21 @@ export function served<T extends object>(job: T, facts: Partial<JobFacts> = {}):
 }
 
 // A job detail of a test as the server sends it (SF-129): its job served with the detail's facts
-// (its ledger, the review and gate of the job's last iteration), and settle_ids, the entries the
-// stop block offers to settle. A detail that already carries settle_ids keeps them.
+// (its ledger, the review and gate of the job's last iteration), settle_ids, the entries the
+// stop block offers to settle, and stop_findings, the stop card's offer (src/stop-findings.ts). A
+// detail that already carries settle_ids or stop_findings keeps them.
 export function servedDetail<T extends { job: object; iterations?: unknown[]; ledger?: unknown[] }>(detail: T): T {
   const job = detail.job as Record<string, unknown>;
   const ledger = (detail.ledger ?? []) as LedgerEntry[];
   const last = (detail.iterations ?? []).find((iteration) => (iteration as { number?: unknown }).number === job.iteration) as { review?: unknown; gate?: unknown } | undefined;
   const facts = { ledger, review: (last?.review ?? undefined) as JobFacts['review'], gate: (last?.gate ?? undefined) as JobFacts['gate'] };
   const real = { mr: null, mr_conflict_turn: false, ...job, error: job.error ?? undefined } as unknown as Job;
+  const shown = served(detail.job, facts);
+  const accept = (shown as { availability?: Record<string, string> }).availability?.accept ?? '';
   return {
     settle_ids: settleEntries(real, ledger, new Date()).map((entry) => entry.id),
+    stop_findings: stopFindings(real, { ...facts, accept, saved_fix: false }, new Date()),
     ...detail,
-    job: served(detail.job, facts),
+    job: shown,
   };
 }

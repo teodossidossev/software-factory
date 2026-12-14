@@ -557,39 +557,14 @@ const E2E_UNAVAILABLE_MESSAGE = "the backend did not answer on port 8080.\nThe w
 const STOPS: Array<[string, Record<string, unknown>, Record<string, unknown>, 'Your decision' | 'Stopped', string, RegExp, string[]]> = [
   ['simplify_offered', { iteration: 1, stop: { items: [SUGGESTION], saves_lines: 3 } }, { iterations: [iteration(1, { review: CLEAN, simplify: SIMPLIFY })] }, 'Your decision',
     'The simplification pass suggests 1 change (saves about 3 lines). Skip here, or run sf simplify.', /^#1src\/guard\.tsThe second guard\.Why: The first one covers it\.saves about 3 lines$/, ['Skip', 'Send', 'Abort…']],
-  ['escalated', { stop: { items: [{}], saves_lines: null } }, { ledger: [ledgerEntry('R1', 'escalated', { response: 'Which language?' }), ledgerEntry('R2', 'fixed')] }, 'Your decision',
-    'The Implementer asks you about 1 finding. Answer each: Accept risk or Must fix.', /^R1majorREADME\.mdProblem of R1\.The Implementer asks: Which language\?Accept riskMust fix$/, ['Send', 'Abort…']],
-  ['review_disputed', { stop: { items: [{}], saves_lines: null } }, {
-    iterations: [iteration(1, { review: CLEAN, gate: GATE_FIX })],
-    ledger: [ledgerEntry('R1', 'contested', { response: 'Done at README.md:1.', evidence: 'README.md:1', dispute: { reviewer: 'codex', iteration: 1, reason: 'Still wrong.' } })],
-  }, 'Your decision', 'A reviewer reopened 1 finding the Implementer contested. Settle each: Accept risk or Must fix.',
-  /^R1majorREADME\.mdProblem of R1\.The Implementer contests it: Done at README\.md:1\.Evidence: README\.md:1Codex reopens it: Still wrong\.Accept riskMust fix$/, ['Accept and prepare MR', 'Send', 'Abort…']],
-  ['review_churn', { stop: { items: [{}], saves_lines: null } }, { iterations: [iteration(1, { review: CLEAN })], ledger: [ledgerEntry('R1', 'open'), ledgerEntry('R2', 'fixed')] }, 'Your decision',
-    'The fixes keep making new findings (1 open). Accept the change as it is, or tell the Implementer what to fix.', /^R1majorREADME\.mdProblem of R1\.Expected: Better\.$/, ['Accept and prepare MR', 'Send', 'Abort…']],
-  ['gate_rounds', { gate_fixes: 3, stop: { items: [{}], saves_lines: null } }, { iterations: [iteration(1, { review: CLEAN, gate: GATE_FIX })] }, 'Your decision',
-    'Codex kept asking for fixes that did not bring the open findings down. Tell it to go on (a new count), accept the change without its 1 open finding, or tell the Implementer what to fix.', /^#1majorREADME\.mdIt greets the world\.Expected: It greets the reader\.$/,
-    ['Accept and prepare MR', 'Tell it to go on', 'Send', 'Abort…']],
-  ['gate_budget', { gate_tokens: 1200345, stop: { items: [], saves_lines: null } }, { iterations: [iteration(1, { review: CLAUDE_FIX })] }, 'Your decision',
-    "The Codex gate used the token budget of this change. Tell it to go on (a new budget), accept the change with Claude's clean review, or tell the Implementer what to do.", /^The Codex gate used 1,200,345 tokens\.$/, ['Tell it to go on', 'Send', 'Abort…']],
-  // SF-131: Accept at the Fix round limit whatever the last verdict; the stop's items (the ledger's
-  // open blocker and major entries) when the payload has them.
-  ['iteration_limit', { fixes: 5 }, { iterations: [iteration(1, { review: CLAUDE_FIX, gate: GATE_FIX })] }, 'Your decision',
-    'The last Fix rounds did not bring the open findings down. Tell it to go on (it gets the held-back findings and a new count), accept the change with its open findings listed on the Merge request screen, or give a direction.', /^#1majorREADME\.md.*#2nita\.txtEmpty\.Expected: A line\.#3majorREADME\.md/, ['Accept and prepare MR', 'Tell it to go on', 'Send', 'Restart…', 'Abort…']],
-  ['iteration_limit', { fixes: 5 }, { iterations: [iteration(1, { review: CLEAN, gate: GATE_FIX })] }, 'Your decision',
-    'The last Fix rounds did not bring the open findings down. Tell it to go on (it gets the held-back findings and a new count), accept the change with its open findings listed on the Merge request screen, or give a direction.', /^#1majorREADME\.mdIt greets the world\.Expected: It greets the reader\.$/, ['Accept and prepare MR', 'Tell it to go on', 'Send', 'Restart…', 'Abort…']],
-  ['iteration_limit', { fixes: 3, stop: { items: [ledgerEntry('R4', 'open')], saves_lines: null } }, { iterations: [iteration(1, { review: CLAUDE_FIX })], ledger: [ledgerEntry('R4', 'open')] }, 'Your decision',
-    'The last Fix rounds did not bring the open findings down. Tell it to go on (it gets the held-back findings and a new count), accept the change with its open findings listed on the Merge request screen, or give a direction.', /^R4majorREADME\.mdProblem of R4\.Expected: Better\.$/, ['Accept and prepare MR', 'Tell it to go on', 'Send', 'Restart…', 'Abort…']],
-  // Without the Claude review (SF-131): Accept over the gate's stop with no review at all.
-  ['gate_budget', { claude_review: false, gate_tokens: 1200345, stop: { items: [], saves_lines: null } }, { iterations: [iteration(1, {})] }, 'Your decision',
-    'The Codex gate used the token budget of this change. Tell it to go on (a new budget), accept the change, which no reviewer passed, or tell the Implementer what to do.', /^The Codex gate used 1,200,345 tokens\.$/, ['Accept and prepare MR', 'Tell it to go on', 'Send', 'Abort…']],
   ['max_turns', {}, {}, 'Your decision', 'The Implementer used all its turns on iteration 2. Tell it to go on.', /^$/, ['Tell it to go on', 'Abort…']],
   ['gate_failed', {}, { iterations: [iteration(1, { review: CLEAN, gate: GATE_FAILED })] }, 'Stopped',
     "The Codex gate stopped without a verdict. Accept with Claude's clean review, or tell the Implementer to go on.", /^Codex wrote no output\.$/, ['Accept and prepare MR', 'Tell it to go on', 'Abort…']],
   ['review_failed', {}, { iterations: [iteration(1, { review: { reviewer: 'claude', error: 'Overloaded.', ...times } })] }, 'Stopped',
-    'The Claude review of iteration 1 could not run. Retry it.', /^Overloaded\.$/, ['Retry review', 'Abort…']],
+    'The Claude review of iteration 1 could not run. Retry it.', /^Overloaded\.$/, ['Try again', 'Abort…']],
   ['serve_restarted', {}, {}, 'Stopped', 'sf serve restarted while iteration 2 ran. Tell the Implementer to go on.', /^$/, ['Tell it to go on', 'Restart…', 'Abort…']],
-  ['mr_serve_restarted', {}, {}, 'Stopped', 'The MR preparation was interrupted. Retry prepares the MR again without a new review; Tell it to go on reviews the iteration again.', /^$/, ['Retry', 'Tell it to go on', 'Abort…']],
-  ['mr_interrupted', {}, {}, 'Stopped', 'The MR preparation was interrupted. Retry prepares the MR again without a new review; Tell it to go on reviews the iteration again.', /^$/, ['Retry', 'Tell it to go on', 'Abort…']],
+  ['mr_serve_restarted', {}, {}, 'Stopped', 'The MR preparation was interrupted. Retry prepares the MR again without a new review; Tell it to go on reviews the iteration again.', /^$/, ['Try again', 'Tell it to go on', 'Abort…']],
+  ['mr_interrupted', {}, {}, 'Stopped', 'The MR preparation was interrupted. Retry prepares the MR again without a new review; Tell it to go on reviews the iteration again.', /^$/, ['Try again', 'Tell it to go on', 'Abort…']],
   ['mr_serve_restarted', { mr_conflict_turn: true }, {}, 'Stopped', 'The MR preparation was interrupted. Tell the Implementer to go on: the iteration is reviewed again and the MR is prepared again.', /^$/, ['Tell it to go on', 'Abort…']],
   ['session_failed', { message: "You've hit your limit · resets 3am (Europe/Sofia)" }, {}, 'Stopped',
     'The Claude usage limit was reached; it resets at 3am (Europe/Sofia). Tell the Implementer to go on after that.', /^You've hit your limit · resets 3am \(Europe\/Sofia\)$/, ['Tell it to go on', 'Abort…']],
@@ -603,11 +578,11 @@ const STOPS: Array<[string, Record<string, unknown>, Record<string, unknown>, 'Y
   ['mr_text_missing', {}, {}, 'Stopped', "The Implementer's MR text is missing or breaks a rule: The first line. Tell it to write it again.", /^The first line\.\nThe second line\.$/, ['Send', 'Abort…']],
   ['mr_text_invalid', {}, {}, 'Stopped', "The Implementer's MR text is missing or breaks a rule: The first line. Tell it to write it again.", /^The first line\./, ['Send', 'Abort…']],
   ['mr_empty', {}, {}, 'Stopped', 'The reviewed change has nothing to commit against main. Tell the Implementer what is missing, or abort.', /^$/, ['Send', 'Abort…']],
-  ['mr_commit_failed', {}, {}, 'Stopped', 'The MR preparation failed: The first line. Retry prepares the MR again without a new review; Tell it to go on reviews the iteration again.', /^The first line\./, ['Retry', 'Tell it to go on', 'Abort…']],
-  ['mr_rebase_failed', {}, {}, 'Stopped', 'The MR preparation failed: The first line. Retry prepares the MR again without a new review; Tell it to go on reviews the iteration again.', /^The first line\./, ['Retry', 'Tell it to go on', 'Abort…']],
-  ['mr_failed', {}, {}, 'Stopped', 'The MR preparation failed: The first line. Retry prepares the MR again without a new review; Tell it to go on reviews the iteration again.', /^The first line\./, ['Retry', 'Tell it to go on', 'Abort…']],
+  ['mr_commit_failed', {}, {}, 'Stopped', 'The MR preparation failed: The first line. Retry prepares the MR again without a new review; Tell it to go on reviews the iteration again.', /^The first line\./, ['Try again', 'Tell it to go on', 'Abort…']],
+  ['mr_rebase_failed', {}, {}, 'Stopped', 'The MR preparation failed: The first line. Retry prepares the MR again without a new review; Tell it to go on reviews the iteration again.', /^The first line\./, ['Try again', 'Tell it to go on', 'Abort…']],
+  ['mr_failed', {}, {}, 'Stopped', 'The MR preparation failed: The first line. Retry prepares the MR again without a new review; Tell it to go on reviews the iteration again.', /^The first line\./, ['Try again', 'Tell it to go on', 'Abort…']],
   ['mr_failed', { mr_conflict_turn: true }, {}, 'Stopped', 'The MR preparation failed: The first line. Tell the Implementer to go on (the iteration is reviewed again), or abort.', /^The first line\./, ['Tell it to go on', 'Abort…']],
-  ['fetch_failed', {}, {}, 'Stopped', 'Git could not fetch main from origin after the clean review. Retry when the network is back.', /^The first line\./, ['Retry', 'Abort…']],
+  ['fetch_failed', {}, {}, 'Stopped', 'Git could not fetch main from origin after the clean review. Retry when the network is back.', /^The first line\./, ['Try again', 'Abort…']],
   ['worktree_remove_failed', { worktree: '/wt/T-1' }, {}, 'Stopped',
     'The branch is prepared, but its worktree could not be removed: The first line. Remove it by hand, then tell the Implementer to go on.', /^\/wt\/T-1$/, ['Tell it to go on', 'Abort…']],
   ['mr_push_failed', { prepared_commit: 'b'.repeat(40), worktree: null }, {}, 'Stopped', 'The push of T-1-demo failed: The first line. Fix the cause, then push again.', /^The first line\.\nThe second line\.$/, ['Push again', 'Abort…']],
@@ -617,7 +592,7 @@ const STOPS: Array<[string, Record<string, unknown>, Record<string, unknown>, 'Y
   ['tests_failed', { message: TESTS_FAILED_MESSAGE.replace('(exit 1)', '(timed out after 30 min)') }, { iterations: [iteration(1, { review: CLAUDE_FIX })] }, 'Your decision',
     "The workspace's tests still fail after the Tests Fix rounds (timed out after 30 min). Accept the change without passing tests, or tell the Implementer what to do.", /^The workspace's tests still fail/, ['Send', 'Abort…']],
   ['tests_unavailable', { message: TESTS_UNAVAILABLE_MESSAGE }, { iterations: [iteration(1, { review: CLEAN })] }, 'Stopped',
-    "The workspace's tests could not run: bwrap is not installed. Fix it on this machine and Retry, or accept without tests.", /^bwrap is not installed\.\nThe workspace's test command/, ['Retry', 'Accept and prepare MR', 'Send', 'Abort…']],
+    "The workspace's tests could not run: bwrap is not installed. Fix it on this machine and Retry, or accept without tests.", /^bwrap is not installed\.\nThe workspace's test command/, ['Try again', 'Accept and prepare MR', 'Send', 'Abort…']],
   ['tests_unavailable', { message: TESTS_UNAVAILABLE_MESSAGE, mr_conflict_turn: true }, {}, 'Stopped',
     "The workspace's tests could not run: bwrap is not installed. Fix it on this machine and Retry, or accept without tests.", /^bwrap is not installed\./, ['Send', 'Abort…']],
   ['e2e_failed', { message: E2E_FAILED_MESSAGE }, { iterations: [iteration(1, { review: CLEAN })] }, 'Your decision',
@@ -625,7 +600,7 @@ const STOPS: Array<[string, Record<string, unknown>, Record<string, unknown>, 'Y
   ['e2e_failed', { message: E2E_FAILED_MESSAGE.replace('(exit 1)', '(timed out after 30 min)') }, { iterations: [iteration(1, { review: CLAUDE_FIX })] }, 'Your decision',
     "The workspace's e2e specs still fail after the E2E Fix rounds (timed out after 30 min). Accept the change without passing e2e specs, or tell the Implementer what to do.", /^The workspace's e2e specs still fail/, ['Send', 'Abort…']],
   ['e2e_unavailable', { message: E2E_UNAVAILABLE_MESSAGE }, { iterations: [iteration(1, { review: CLEAN })] }, 'Stopped',
-    "The workspace's e2e specs could not run: the backend did not answer on port 8080. Fix it on this machine and Retry, or accept without e2e specs.", /^the backend did not answer on port 8080\.\nThe workspace's e2e command/, ['Retry', 'Accept and prepare MR', 'Send', 'Abort…']],
+    "The workspace's e2e specs could not run: the backend did not answer on port 8080. Fix it on this machine and Retry, or accept without e2e specs.", /^the backend did not answer on port 8080\.\nThe workspace's e2e command/, ['Try again', 'Accept and prepare MR', 'Send', 'Abort…']],
   ['e2e_unavailable', { message: E2E_UNAVAILABLE_MESSAGE, mr_conflict_turn: true }, {}, 'Stopped',
     "The workspace's e2e specs could not run: the backend did not answer on port 8080. Fix it on this machine and Retry, or accept without e2e specs.", /^the backend did not answer on port 8080\./, ['Send', 'Abort…']],
   ['odd_code', {}, {}, 'Stopped', 'The job stopped: The first line. Tell the Implementer what to do, or abort.', /^The first line\.\nThe second line\.$/, ['Send', 'Abort…']],
@@ -658,8 +633,8 @@ test('stream client: the stop block of every needs_human code: its label (a deci
       own.map((label) => [label, label === 'Abort…' ? 'ho-item danger' : 'ho-item']), name);
     // The composer says the sentence too; the header the code beside the title.
     assert.equal(page.$('composer-sentence').children[0]!.textContent, sentence, name);
-    // An earlier stop is a plain stop block with its message, never the live one.
-    assert.deepEqual([byClass(entryOf(page, '0'), 'stop')[0]!.textContent, entryOf(page, '0').querySelector('#stopblock')], ['StoppedInterrupted by a restartserve_restartedAn earlier stop.', null], name);
+    // An earlier stop is a plain stop block with its message and what became of it, never the live one.
+    assert.deepEqual([byClass(entryOf(page, '0'), 'stop')[0]!.textContent, entryOf(page, '0').querySelector('#stopblock')], ['StoppedInterrupted by a restartserve_restartedAn earlier stop.Then: The Implementer starts.', null], name);
     // A decision shows no error anywhere on the page.
     if (label === 'Your decision') {
       assert.equal(page.$('stream').all().filter((element) => element.classList.contains('verdict') && element.classList.contains('stop')).length, 1, name);
@@ -675,59 +650,229 @@ const explanationOf = (row: Row) => ({
 });
 const children = (node: FakeElement): FakeElement[] => node.children as FakeElement[];
 
-test('stream client (SF-203): under a written explanation each offered entry stays in sight in one line with its note, Accept risk and Must fix; Details holds the sentence, the full texts and the raw message, without buttons', async () => {
-  const message = 'The Implementer escalated R1: only you know the answer.';
-  const row = stopped('escalated', { stop: { items: [{}], saves_lines: null }, message });
-  const ledger = [ledgerEntry('R1', 'escalated', { problem: 'Problem of R1.\nIts second line.', response: 'Which language?' }), ledgerEntry('R2', 'fixed')];
-  const page = await withEntries(row, detail(row, { ledger, explanation: explanationOf(row) }), [state('2', 'working', 'needs_human', 'escalated', 'x', 9)]);
-  const block = page.$('stopblock');
-  // Details closed: the box, the entry to settle, the toggle.
-  assert.deepEqual(children(block).map((child) => child.className), ['bh', 'explain', 'findings', 'linkish']);
-  assert.equal(byClass(block, 'stop-details').length, 0);
-  const finding = children(children(block)[2]!)[0]!;
-  assert.deepEqual([finding.dataset.id, finding.className, finding.textContent], ['R1', 'finding compact', 'R1majorREADME.mdProblem of R1.Accept riskMust fix']);
-  // The file button stays in sight too.
-  assert.equal(byClass(finding, 'pathlink')[0]!.tagName, 'BUTTON');
-  assert.equal(finding.querySelector('input')!.getAttribute('aria-label'), 'Note on R1');
-  buttonIn(block, 'Must fix').click();
-  await page.flush();
-  assert.deepEqual(sent(page), [['settle', { id: 'R1', decision: 'fix', note: '' }]]);
-  // Opened: the technical text, no settle button in it.
-  buttonIn(page.$('stopblock'), 'Details').click();
-  await page.flush();
-  const more = byClass(page.$('stopblock'), 'stop-details')[0]!;
-  assert.equal(children(more)[0]!.textContent, 'The Implementer asks you about 1 finding. Answer each: Accept risk or Must fix.');
-  assert.match(more.textContent, /Its second line\.The Implementer asks: Which language\?/);
-  assert.deepEqual([children(more).at(-1)!.tagName, children(more).at(-1)!.textContent], ['PRE', message]);
-  assert.equal(more.all().filter((node) => node.tagName === 'BUTTON' && /Accept risk|Must fix/.test(node.textContent)).length, 0);
-  // Without the explanation the block is as before: the sentence and the full entry with its buttons.
-  await update(page, row, detail(row, { ledger }));
-  assert.match(page.$('stopblock').textContent, /Problem of R1\.\nIts second line\.The Implementer asks: Which language\?Accept riskMust fix$/);
+// The six stops whose findings the user settles (SF-425): the card's lead, each finding's text (its
+// severity, reviewers, path, problem, expected change, question or dispute) and whether it is
+// ticked (null: no tick, a churn stop), the card's buttons, and the Job ▾ items.
+const CARDS: Array<[string, Record<string, unknown>, Record<string, unknown>, string, Array<[string, boolean | null]>, string[], string[]]> = [
+  ['escalated', { stop: { items: [{}], saves_lines: null } }, { ledger: [ledgerEntry('R1', 'escalated', { response: 'Which language?' }), ledgerEntry('R2', 'fixed')] },
+    'The Implementer asks you about findings only you can answer. Tick what should still be fixed; the rest is accepted.',
+    [['majorClaude ·README.mdProblem of R1.Expected: Better.The Implementer asks: Which language?', true]], ['Fix ticked (1)', 'Send'], ['Abort…']],
+  ['review_disputed', { stop: { items: [{}], saves_lines: null } }, {
+    iterations: [iteration(1, { review: CLEAN, gate: GATE_FIX })],
+    ledger: [ledgerEntry('R1', 'contested', { response: 'Done at README.md:1.', evidence: 'README.md:1', dispute: { reviewer: 'codex', iteration: 1, reason: 'Still wrong.' } })],
+  }, "A reviewer disputes the Implementer's contest of a finding. Claude's review is clean. Tick what should still be fixed; the rest is accepted.",
+  [['majorClaude ·README.mdProblem of R1.Expected: Better.Codex reopens it: Still wrong.', true], ['majorCodex ·README.mdIt greets the world.Expected: It greets the reader.', true]],
+  ['Fix ticked (2)', 'Accept the risk…', 'Send'], ['Abort…']],
+  ['review_churn', { stop: { items: [{}], saves_lines: null } }, { iterations: [iteration(1, { review: CLEAN })], ledger: [ledgerEntry('R1', 'open'), ledgerEntry('R2', 'fixed')] },
+    "The fixes keep making new findings. Claude's review is clean. Accept the risk or must fix each, or tell the Implementer what to do.",
+    [['majorClaude ·README.mdProblem of R1.Expected: Better.', null]], ['Accept the risk…', 'Send'], ['Abort…']],
+  ['gate_rounds', { gate_fixes: 3, message: "The gate's fix rounds without progress since its first fix reached 5, the limit of SF_GATE_MAX_ROUNDS (5); the fix was not applied." },
+    { iterations: [iteration(1, { review: CLEAN, gate: GATE_FIX })] },
+    "The Codex check reached its limit of 5 fix rounds without progress. Claude's review is clean. Tick what should still be fixed; the rest is accepted.",
+    [['majorCodex ·README.mdIt greets the world.Expected: It greets the reader.', true]], ['Fix ticked (1)', 'Accept the risk…', 'Send', 'Tell it to go on'], ['Abort…']],
+  ['gate_budget', { gate_tokens: 1200345, message: "The gate's tokens counted for this job (1200345) reached its budget of 1200000: SF_GATE_MAX_TOKENS for every started 400 changed lines." },
+    { iterations: [iteration(1, { review: CLAUDE_FIX })] }, 'The Codex check used up its token budget of 1,200,000 tokens. Tick what should still be fixed; the rest is accepted.',
+    [['majorClaude ·README.mdIt greets the world.Expected: It greets the reader.', true], ['nitClaude ·a.txtEmpty.Expected: A line.', false]], ['Fix ticked (1)', 'Send', 'Tell it to go on'], ['Abort…']],
+  ['iteration_limit', { fixes: 3, message: 'Two of the review rounds made no progress (SF_MAX_ITERATIONS is 3).' }, { iterations: [iteration(1, { review: CLAUDE_FIX })], ledger: [ledgerEntry('R4', 'open')] },
+    'The Fix rounds reached their limit of 3 rounds without progress. Tick what should still be fixed; the rest is accepted.',
+    [['majorClaude ·README.mdProblem of R4.Expected: Better.', true], ['majorClaude ·README.mdIt greets the world.Expected: It greets the reader.', true], ['nitClaude ·a.txtEmpty.Expected: A line.', false]],
+    ['Fix ticked (2)', 'Accept the risk…', 'Send', 'Tell it to go on'], ['Restart…', 'Abort…']],
+];
+
+const card = (page: Page): FakeElement => page.$('stopblock');
+const cardButtons = (page: Page): string[] => card(page).querySelector('.sf-acts')!.children.map((node) => node.textContent);
+const findingRows = (page: Page): Array<[string, boolean | null]> => card(page).querySelectorAll('li.sf-finding').map((item) => {
+  const box = item.querySelector('input[type="checkbox"]');
+  return [item.querySelector('.sf-body')!.textContent, box === null ? null : box.checked === true];
 });
 
-test('stream client (SF-203, Fix 1): under a written explanation the findings of gate_rounds, iteration_limit and review_churn stay in sight in one line each with their file button; Details holds their full texts', async () => {
-  const cases: Array<[string, Record<string, unknown>, Record<string, unknown>, string, RegExp]> = [
-    ['gate_rounds', { gate_fixes: 3, stop: { items: [{}], saves_lines: null } }, { iterations: [iteration(1, { review: CLEAN, gate: GATE_FIX })] },
-      '#1majorREADME.mdIt greets the world.', /It greets the world\.Expected: It greets the reader\./],
-    ['iteration_limit', { fixes: 3, stop: { items: [ledgerEntry('R4', 'open')], saves_lines: null } }, { iterations: [iteration(1, { review: CLAUDE_FIX })], ledger: [ledgerEntry('R4', 'open')] },
-      'R4majorREADME.mdProblem of R4.', /Problem of R4\.Expected: Better\./],
-    // An open churn entry is not offered to settle: its row has no settle button, but its file stays in sight.
-    ['review_churn', { stop: { items: [{}], saves_lines: null } }, { iterations: [iteration(1, { review: CLEAN })], ledger: [ledgerEntry('R1', 'open'), ledgerEntry('R2', 'fixed')] },
-      'R1majorREADME.mdProblem of R1.', /Problem of R1\.Expected: Better\./],
-  ];
-  for (const [code, jobExtra, detailExtra, line, full] of cases) {
+test('stop card: each of the six stops ends its round with "Stopped: needs your call", its reason and recorded limit, Claude\'s clean review, each offered finding once, the card\'s actions; the composer\'s field, Send and Accept are the card\'s; Job ▾ keeps Abort and Restart', async () => {
+  for (const [code, jobExtra, detailExtra, lead, findings, buttons, own] of CARDS) {
     const row = stopped(code, jobExtra);
-    const page = await withEntries(row, detail(row, { ...detailExtra, explanation: explanationOf(row) }), [state('2', 'working', 'needs_human', code, 'x', 9)]);
-    const block = page.$('stopblock');
-    assert.deepEqual(children(block).map((child) => child.className), ['bh', 'explain', 'findings', 'linkish'], code);
-    assert.equal(byClass(block, 'stop-details').length, 0, code);
-    const finding = children(children(block)[2]!)[0]!;
-    assert.deepEqual([finding.className, finding.textContent], ['finding compact', line], code);
-    assert.deepEqual(byClass(finding, 'pathlink').map((node) => [node.tagName, node.textContent]), [['BUTTON', 'README.md']], code);
-    buttonIn(block, 'Details').click();
-    await page.flush();
-    assert.match(byClass(page.$('stopblock'), 'stop-details')[0]!.textContent, full, code);
+    const entries = [state('0', 'working', 'needs_human', 'serve_restarted', 'An earlier stop.'), state('1', 'starting', 'working'), state('2', 'working', 'needs_human', code, 'x', 9)];
+    const page = await withEntries(row, detail(row, detailExtra), entries);
+    assert.equal(card(page).parentNode!.parentNode, entryOf(page, '2'), code);
+    assert.equal(card(page).className, 'block stop sf-card', code);
+    assert.equal(card(page).querySelector('.bh')!.textContent, 'Stopped: needs your call', code);
+    assert.equal(card(page).querySelector('.sf-lead')!.textContent, lead, code);
+    assert.deepEqual(findingRows(page), findings, code);
+    assert.deepEqual(cardButtons(page), buttons, code);
+    // Unticked findings become accepted risks: said on the five Fix stops, not on a churn stop.
+    assert.equal(card(page).all().some((node) => node.textContent === 'Unticked findings become accepted risks.'), code !== 'review_churn', code);
+    assert.equal((card(page).querySelector('#sf-note') as unknown as { placeholder: string }).placeholder, code === 'review_churn' ? 'Note (optional)' : 'How to fix them (optional)', code);
+    // The composer: no field, no Send, no Accept; its row hidden; Job ▾ holds the job's own actions.
+    assert.deepEqual([page.$('msg').hidden, labels(page), page.$('composer').querySelector('.crow')!.hidden], [true, [], true], code);
+    assert.deepEqual(jobItems(page), own, code);
+    // An earlier stop shows its reason, its message and what became of it, never the card.
+    assert.deepEqual([byClass(entryOf(page, '0'), 'stop')[0]!.textContent, entryOf(page, '0').querySelector('#stopblock')], ['StoppedInterrupted by a restartserve_restartedAn earlier stop.Then: The Implementer starts.', null], code);
   }
+});
+
+test('stop card: blockers and majors start ticked, nits not; Fix ticked follows each tick in place and is off at none; it posts the batch once with the ticked ids in the offer\'s order and the field as its note; the reply says what happens', async () => {
+  const row = stopped('iteration_limit', { fixes: 3 });
+  const shown = detail(row, { iterations: [iteration(1, { review: CLAUDE_FIX })], ledger: [ledgerEntry('R4', 'open')] });
+  const page = await withEntries(row, shown, [state('2', 'working', 'needs_human', 'iteration_limit', 'x', 9)]);
+  const offer = (shown as unknown as { stop_findings: { offer_id: string; findings: Array<{ id: string }> } }).stop_findings;
+  const boxes = (): FakeElement[] => card(page).querySelectorAll('input[type="checkbox"]');
+  const fix = (): FakeElement => page.$('sf-batch');
+  const setBox = async (box: FakeElement, checked: boolean): Promise<void> => {
+    box.checked = checked;
+    box.click();
+    await page.flush();
+  };
+  await setBox(boxes()[0]!, false);
+  await setBox(boxes()[1]!, false);
+  assert.deepEqual([fix().textContent, fix().disabled, fix().getAttribute('title')], ['Fix ticked (0)', true, 'tick a finding to fix first.']);
+  fix().click();
+  await page.flush();
+  assert.equal(posts(page).length, 0);
+  await setBox(boxes()[2]!, true);
+  await setBox(boxes()[0]!, true);
+  assert.deepEqual([fix().textContent, fix().disabled], ['Fix ticked (2)', false]);
+  page.$('sf-note').value = 'Keep the lock, then rename.';
+  page.$('sf-note').dispatch('input');
+  fix().click();
+  fix().click();
+  await page.flush();
+  assert.deepEqual(sent(page), [['settle', { offer_id: offer.offer_id, selected_ids: [offer.findings[0]!.id, offer.findings[2]!.id], note: 'Keep the lock, then rename.' }]]);
+  // While it is out the card's batch is off.
+  assert.equal(fix().disabled, true);
+  posts(page)[0]!.respond(200, { ok: true, result: { state: 'working' } });
+  await page.flush();
+  assert.equal(page.$('action-status').textContent, 'Sent: the Implementer works on the fixes you chose; the findings left are accepted risks.');
+  // The sent note leaves the field.
+  assert.equal(page.$('sf-note').value, '');
+});
+
+test('stop card: at no tick an escalation accepts them all and reviews again, or applies the earlier fixes; a churn stop settles each offered entry with the field as its note', async () => {
+  const row = stopped('escalated', { stop: { items: [{}], saves_lines: null } });
+  const ledger = [ledgerEntry('R1', 'escalated', { response: 'Which language?' })];
+  const page = await withEntries(row, detail(row, { ledger }), [state('2', 'working', 'needs_human', 'escalated', 'x', 9)]);
+  const box = card(page).querySelector('input[type="checkbox"]')!;
+  box.checked = false;
+  box.click();
+  await page.flush();
+  assert.deepEqual([page.$('sf-batch').textContent, page.$('sf-batch').disabled], ['Accept all and review again', false]);
+  page.$('sf-batch').click();
+  await page.flush();
+  assert.deepEqual(sent(page).map(([action, body]) => [action, (body as { selected_ids: string[] }).selected_ids]), [['settle', []]]);
+  // An earlier fix the user decided still waits: the button says it applies it.
+  const earlier = [...ledger, ledgerEntry('R0', 'user_fix', { asked: 0, settled: { decision: 'fix', note: '', at: at(1) } })];
+  const second = await withEntries(row, detail(row, { ledger: earlier }), [state('2', 'working', 'needs_human', 'escalated', 'x', 9)]);
+  const other = card(second).querySelector('input[type="checkbox"]')!;
+  other.checked = false;
+  other.click();
+  await second.flush();
+  assert.equal(second.$('sf-batch').textContent, 'Accept remaining and apply earlier fixes');
+
+  const churn = stopped('review_churn', { stop: { items: [{}], saves_lines: null } });
+  const contested = ledgerEntry('R1', 'contested', { response: 'Done.', evidence: 'README.md:1' });
+  const third = await withEntries(churn, detail(churn, { iterations: [iteration(1, { review: CLEAN })], ledger: [contested, ledgerEntry('R2', 'open')] }), [state('2', 'working', 'needs_human', 'review_churn', 'x', 9)]);
+  // Only settle_ids (the contested R1) has Accept risk and Must fix; no tick, no Fix ticked.
+  assert.deepEqual(card(third).querySelectorAll('li.sf-finding').map((item) => item.querySelectorAll('[data-settle]').map((node) => node.textContent)), [['Accept risk', 'Must fix'], []]);
+  assert.equal(third.document.getElementById('sf-batch'), null);
+  third.$('sf-note').value = 'Known limit.';
+  third.$('sf-note').dispatch('input');
+  buttonIn(card(third), 'Accept risk').click();
+  await third.flush();
+  assert.deepEqual(sent(third), [['settle', { id: 'R1', decision: 'accept', note: 'Known limit.' }]]);
+});
+
+test('stop card: with a Fix saved and not applied (a batch interrupted after its ledger), the card shows no ticks and Apply the saved fix is on, with nothing left to tick too; it posts the offer once without ids', async () => {
+  const settled = { decision: 'fix', note: '', at: at(1), batch: { stop_id: 's', offer_id: 'o' } };
+  for (const [code, ledger] of [
+    ['gate_budget', [ledgerEntry('R1', 'user_fix', { asked: 1, settled })]],
+    ['gate_rounds', [ledgerEntry('R1', 'open')]],
+    ['iteration_limit', [ledgerEntry('R1', 'open'), ledgerEntry('R2', 'user_fix', { asked: 1, settled })]],
+  ] as const) {
+    const row = stopped(code, {});
+    const base = detail(row, { ledger });
+    const offer = { ...(base as unknown as { stop_findings: { findings: unknown[] } }).stop_findings, saved_fix: true, offer_id: `saved-${code}` };
+    const page = await withEntries(row, detail(row, { ledger, stop_findings: offer }), [state('2', 'working', 'needs_human', code, 'x', 9)]);
+    assert.deepEqual([findingRows(page).map(([, box]) => box), card(page).querySelectorAll('input[type="checkbox"]').length], [offer.findings.map(() => null), 0], code);
+    assert.equal(offer.findings.length, code === 'gate_budget' ? 0 : 1, code);
+    assert.ok(card(page).all().some((node) => node.textContent === 'A fix was saved for this stop and has not started yet: apply it as saved to go on.'), code);
+    assert.deepEqual([page.$('sf-batch').textContent, page.$('sf-batch').disabled], ['Apply the saved fix', false], code);
+    page.$('sf-batch').click();
+    page.$('sf-batch').click();
+    await page.flush();
+    assert.deepEqual(sent(page), [['settle', { offer_id: `saved-${code}`, selected_ids: [] }]], code);
+    posts(page)[0]!.respond(200, { ok: true, result: { state: 'working' } });
+    await page.flush();
+    assert.equal(page.$('action-status').textContent, 'Sent: the Implementer works on the fixes you chose; the findings left are accepted risks.', code);
+  }
+});
+
+test('stop card: Send and Ctrl+Enter send the card\'s field (Enter is a new line); an empty field sends "Go on." where Tell it to go on is offered; the draft and the ticks stay across a redraw of the same stop and start again at a new stop', async () => {
+  const row = stopped('gate_rounds', { gate_fixes: 3 });
+  const shown = detail(row, { iterations: [iteration(1, { review: CLEAN, gate: CLAUDE_FIX })] });
+  const page = await withEntries(row, shown, [state('2', 'working', 'needs_human', 'gate_rounds', 'x', 9)]);
+  const note = (): FakeElement => page.$('sf-note');
+  // The nit unticked, the major ticked; untick the major, tick the nit, type a draft.
+  const boxes = (): FakeElement[] => card(page).querySelectorAll('input[type="checkbox"]');
+  assert.deepEqual(boxes().map((box) => box.checked === true), [true, false]);
+  boxes()[0]!.checked = false;
+  boxes()[0]!.click();
+  boxes()[1]!.checked = true;
+  boxes()[1]!.click();
+  note().value = 'Mind the lock.';
+  note().dispatch('input');
+  note().focus();
+  // A live entry redraws the Stream: the field keeps its draft and the focus, the ticks stay.
+  page.streams.at(-1)!.emit('entries', { line: 3, entries: [{ k: '3', ts: at(10), it: 1, who: 'factory', t: 'note', text: 'A note.' }] });
+  await update(page, row, shown);
+  assert.deepEqual([note().value, page.document.activeElement === note(), boxes().map((box) => box.checked === true)], ['Mind the lock.', true, [false, true]]);
+  page.key('Enter');
+  assert.equal(posts(page).length, 0);
+  page.key('Enter', { ctrlKey: true });
+  await page.flush();
+  assert.deepEqual(sent(page), [['say', { message: 'Mind the lock.' }]]);
+  posts(page)[0]!.respond(200, { ok: true, result: { state: 'working', queued: false } });
+  await page.flush();
+  assert.equal(note().value, '');
+  // An empty field: Send and Tell it to go on send "Go on.".
+  page.$('sf-send').click();
+  await page.flush();
+  assert.deepEqual(sent(page)[1], ['say', { message: 'Go on.' }]);
+  posts(page)[1]!.respond(200, { ok: true, result: { state: 'working', queued: false } });
+  await page.flush();
+  buttonIn(card(page), 'Tell it to go on').click();
+  await page.flush();
+  assert.deepEqual(sent(page)[2], ['say', { message: 'Go on.' }]);
+  // Another stop (a new updated_at): the ticks start again from the offer.
+  const later = stopped('gate_rounds', { gate_fixes: 3, updated_at: '2026-11-01T11:00:00.000Z' });
+  await update(page, later, detail(later, { iterations: [iteration(1, { review: CLEAN, gate: CLAUDE_FIX })] }));
+  assert.deepEqual(boxes().map((box) => box.checked === true), [true, false]);
+});
+
+test('stop card: Accept the risk… asks "Continue with N unapplied findings?" with the server\'s count whatever the ticks; Cancel, a changed offer or a changed availability post nothing; Confirm posts accept once with an empty body', async () => {
+  const row = stopped('gate_rounds', { gate_fixes: 3 });
+  const shown = detail(row, { iterations: [iteration(1, { review: CLEAN, gate: CLAUDE_FIX })] });
+  const page = await withEntries(row, shown, [state('2', 'working', 'needs_human', 'gate_rounds', 'x', 9)]);
+  const accept = (): FakeElement => buttonIn(card(page), 'Accept the risk…');
+  accept().click();
+  await page.flush();
+  assert.deepEqual([page.$('confirm').hidden, page.$('confirm-title').textContent, page.$('confirm-text').textContent, page.$('confirm-ok').textContent],
+    [false, 'Accept the risk on app/T-1?', 'Continue with 2 unapplied findings? The job will continue to tests and prepare the merge request text.', 'Accept the risk']);
+  // While it is open the card's actions are off.
+  assert.equal(page.$('sf-batch').disabled, true);
+  page.$('confirm-cancel').click();
+  await page.flush();
+  assert.equal(posts(page).length, 0);
+  // A changed offer while it is open: Confirm posts nothing and says why.
+  accept().click();
+  await page.flush();
+  await update(page, row, detail(row, { iterations: [iteration(1, { review: CLEAN, gate: GATE_FIX })] }));
+  page.$('confirm-ok').click();
+  await page.flush();
+  assert.deepEqual([posts(page).length, page.$('action-status').textContent], [0, 'Not sent: the stop changed while the confirmation was open; choose again.']);
+  // The same offer: Confirm posts accept once, its body empty.
+  accept().click();
+  await page.flush();
+  page.$('confirm-ok').click();
+  page.$('confirm-ok').click();
+  await page.flush();
+  assert.deepEqual(sent(page), [['accept', {}]]);
 });
 
 test('stream client (SF-203): a simplify_offered stop under a written explanation keeps its suggestions (with their file buttons) in sight and Skip, primary, in the composer (no Simplify: sf simplify only); Details holds the sentence and the raw message', async () => {
@@ -791,16 +936,16 @@ test('stream client (SF-326): an e2e stop\'s Accept confirmation says without pa
   }
 });
 
-test('stream client: the stop moves with the job: it is live only while the job waits and on its last needs_human entry; settled entries show their decision', async () => {
-  const row = stopped('escalated', { stop: { items: [{}, {}], saves_lines: null } });
-  const ledger = [ledgerEntry('R1', 'escalated', { response: 'Which language?' }), ledgerEntry('R2', 'escalated', { response: 'Which file?' })];
-  const page = await withEntries(row, detail(row, { ledger }), [state('2', 'working', 'needs_human', 'escalated', 'x', 9)]);
-  // Settle: posted at once with its note, per entry.
+test('stream client: the stop moves with the job: it is live only while the job waits and on its last needs_human entry; a churn entry settles with the card\'s field as its note; an earlier stop says what became of it', async () => {
+  const row = stopped('review_churn', { stop: { items: [{}, {}], saves_lines: null } });
+  const contested = (id: string) => ledgerEntry(id, 'contested', { response: 'Done.', evidence: 'README.md:1' });
+  const ledger = [contested('R1'), contested('R2')];
+  const reviewed = [iteration(1, { review: CLEAN })];
+  const page = await withEntries(row, detail(row, { iterations: reviewed, ledger }), [state('2', 'working', 'needs_human', 'review_churn', 'x', 9)]);
+  // Settle: posted at once, the card's field its note.
   const finding = (id: string): FakeElement => page.$('stopblock').all().find((element) => element.dataset.id === id)!;
-  const note = finding('R2').querySelector('input')!;
-  assert.deepEqual([note.getAttribute('aria-label'), note.getAttribute('placeholder') ?? (note as unknown as { placeholder: string }).placeholder], ['Note on R2', 'Note (optional)']);
-  note.value = 'English only.';
-  note.dispatch('input');
+  page.$('sf-note').value = 'English only.';
+  page.$('sf-note').dispatch('input');
   buttonIn(finding('R2'), 'Must fix').click();
   await page.flush();
   assert.deepEqual(sent(page), [['settle', { id: 'R2', decision: 'fix', note: 'English only.' }]]);
@@ -809,22 +954,20 @@ test('stream client: the stop moves with the job: it is live only while the job 
   posts(page)[0]!.respond(200, { ok: true, result: { state: 'needs_human', id: 'R2', status: 'user_fix', waiting: ['R1'] } });
   await page.flush();
   assert.equal(page.$('action-status').textContent, 'Settled R2: to be fixed. Still to settle: R1.');
-  assert.deepEqual([page.$('toast').hidden, page.$('toast-text').textContent], [false, 'Settled']);
-  // The settled entry shows its decision, no buttons.
-  const settled = [ledger[0]!, { ...ledger[1]!, status: 'user_fix', response: 'English only.', settled: { decision: 'fix', note: 'English only.', at: '2026-11-01T10:20:00.000Z' } }];
-  await update(page, row, detail(row, { ledger: settled }));
-  assert.equal(byClass(finding('R2'), 'decide')[0]!.textContent, 'Must fixEnglish only.');
-  assert.equal(finding('R2').querySelector('input'), null);
+  assert.deepEqual([page.$('toast').hidden, page.$('toast-text').textContent, page.$('sf-note').value], [false, 'Settled', '']);
+  // The settled entry leaves the card's offer.
+  const settled = [ledger[0]!, { ...ledger[1]!, status: 'user_fix', settled: { decision: 'fix', note: 'English only.', at: '2026-11-01T10:20:00.000Z' } }];
+  await update(page, row, detail(row, { iterations: reviewed, ledger: settled }));
+  assert.deepEqual([finding('R1') !== undefined, finding('R2')], [true, undefined]);
   buttonIn(finding('R1'), 'Accept risk').click();
   await page.flush();
   assert.deepEqual(sent(page)[1], ['settle', { id: 'R1', decision: 'accept', note: '' }]);
-  // A note typed survives a job event that changes nothing of the stop.
-  await update(page, row, detail(row, { ledger: settled }));
-  // The job goes on: the stop is no longer live.
+  // The job goes on: the stop is no longer live, and says what became of it.
   const working = job('working', { iteration: 1 });
-  await update(page, working);
+  await update(page, working, detail(working, { ledger: settled }));
   assert.equal(page.document.getElementById('stopblock'), null);
   assert.equal(byClass(entryOf(page, '2'), 'verdict')[0]!.textContent, 'Your decision');
+  assert.match(byClass(entryOf(page, '2'), 'stop')[0]!.textContent, /You had R2 fixed\.$/);
   // A later stop is the live one; the earlier stays plain.
   page.streams.at(-1)!.emit('entries', { line: 3, entries: [state('3', 'working', 'needs_human', 'max_turns', 'Turns.', 20)] });
   await update(page, stopped('max_turns', {}));
@@ -832,15 +975,15 @@ test('stream client: the stop moves with the job: it is live only while the job 
   assert.equal(entryOf(page, '2').querySelector('#stopblock'), null);
 });
 
-test('stream client: a live redraw keeps the focus on the Stream\'s control it was on: a settle button, a file link, a note\'s box with its text and its selection', async () => {
-  const row = stopped('escalated', { stop: { items: [{}, {}], saves_lines: null } });
-  const ledger = [ledgerEntry('R1', 'escalated', { response: 'Which language?' }), ledgerEntry('R2', 'escalated', { response: 'Which file?' })];
-  const page = await withEntries(row, detail(row, { ledger }), [state('2', 'working', 'needs_human', 'escalated', 'x', 9)]);
+test('stream client: a live redraw keeps the focus on the Stream\'s control it was on: a settle button, a file link, the stop card\'s field with its text and its selection', async () => {
+  const row = stopped('review_churn', { stop: { items: [{}, {}], saves_lines: null } });
+  const ledger = [ledgerEntry('R1', 'contested', { response: 'Done.' }), ledgerEntry('R2', 'contested', { response: 'Done.' })];
+  const page = await withEntries(row, detail(row, { iterations: [iteration(1, { review: CLEAN })], ledger }), [state('2', 'working', 'needs_human', 'review_churn', 'x', 9)]);
   const finding = (id: string): FakeElement => page.$('stopblock').all().find((element) => element.dataset.id === id)!;
-  // The focus as its finding's id and its text or note, so a failure prints a string.
+  // The focus as its finding's id and its text or field, so a failure prints a string.
   const focused = (): string => {
     const active = page.document.activeElement;
-    return active === null ? '' : `${active.closest('[data-id]')?.dataset.id ?? '-'} ${active.tagName} ${active.dataset.note ?? active.dataset.cfile ?? active.textContent}`;
+    return active === null ? '' : `${active.closest('[data-id]')?.dataset.id ?? '-'} ${active.tagName} ${active.id || (active.dataset.cfile ?? active.textContent)}`;
   };
   let line = 10;
   const live = async (): Promise<void> => {
@@ -854,20 +997,20 @@ test('stream client: a live redraw keeps the focus on the Stream\'s control it w
   finding('R2').querySelector('.pathlink')!.focus();
   await live();
   assert.equal(focused(), 'R2 BUTTON README.md');
-  // A note's box: its text (kept by the page) and its selection come back with the focus.
-  const proto = Object.getPrototypeOf(finding('R1').querySelector('input')!) as { setSelectionRange?: (start: number, end: number) => void };
+  // The card's field: its text (kept by the page) and its selection come back with the focus.
+  const proto = Object.getPrototypeOf(page.$('sf-note')) as { setSelectionRange?: (start: number, end: number) => void };
   proto.setSelectionRange = function (this: { selectionStart?: number; selectionEnd?: number }, start: number, end: number) {
     Object.assign(this, { selectionStart: start, selectionEnd: end });
   };
   try {
-    const note = finding('R1').querySelector('input')!;
+    const note = page.$('sf-note');
     note.value = 'English only.';
     note.dispatch('input');
     note.focus();
     Object.assign(note, { selectionStart: 3, selectionEnd: 7 });
     await live();
-    const box = finding('R1').querySelector('input')! as FakeElement & { selectionStart?: number; selectionEnd?: number };
-    assert.deepEqual([focused(), box.value, box.selectionStart, box.selectionEnd, page.document.activeElement === note], ['R1 INPUT R1', 'English only.', 3, 7, false]);
+    const box = page.$('sf-note') as FakeElement & { selectionStart?: number; selectionEnd?: number };
+    assert.deepEqual([focused(), box.value, box.selectionStart, box.selectionEnd, page.document.activeElement === note], ['r1 TEXTAREA sf-note', 'English only.', 3, 7, false]);
   } finally {
     delete proto.setSelectionRange;
   }
@@ -886,34 +1029,41 @@ test('stream client (SF-129): the composer shows the actions it receives, in the
   const control = { held: false };
   const row = fed();
   const page = await openJob(row, plain(row), {}, () => undefined, control);
+  // Retry is Try again, shown while the server says it applies.
   assert.deepEqual(acts(page).map((node) => [node.textContent, node.className, node.disabled, node.getAttribute('title')]), [
-    ['Retry', 'btn primary', false, null], ['Send', 'btn', true, 'write a message first.'],
+    ['Try again', 'btn primary', false, null], ['Send', 'btn', true, 'write a message first.'],
   ]);
   // Abort is Job ▾'s: off as the server says, so Job ▾ is off with its reason.
   const jobToggle = page.$('jhead').querySelector('[data-jobmenu]')!;
   assert.deepEqual([jobItems(page), jobToggle.disabled, jobToggle.getAttribute('title')], [[], true, 'the server says no.']);
   // Pending wins over the received '': Retry waits for its outcome.
   control.held = true;
-  act(page, 'Retry').click();
+  act(page, 'Try again').click();
   await page.flush();
   assert.deepEqual(sent(page), [['retry', {}]]);
-  assert.deepEqual([act(page, 'Retry').disabled, act(page, 'Retry').getAttribute('title')], [true, 'the MR preparation is being started again.']);
+  assert.deepEqual([act(page, 'Try again').disabled, act(page, 'Try again').getAttribute('title')], [true, 'the MR preparation is being started again.']);
   // Unresolved wins too: the outcome is unknown until the state is read again.
   posts(page)[0]!.fail();
   await page.flush();
-  assert.deepEqual([act(page, 'Retry').disabled, act(page, 'Retry').getAttribute('title')], [true, "the last action's outcome is unknown; waiting for the current state."]);
+  assert.deepEqual([act(page, 'Try again').disabled, act(page, 'Try again').getAttribute('title')], [true, "the last action's outcome is unknown; waiting for the current state."]);
   page.requests.filter((request) => request.method === 'GET' && request.path === 'api/jobs/app/T-1').at(-1)!.respond(200, plain(row));
   await page.flush();
-  assert.equal(act(page, 'Retry').disabled, false);
+  assert.equal(act(page, 'Try again').disabled, false);
+  // Not applying by the server: no Try again at all.
+  const off = fed({ availability: { ...row.availability as object, retry: 'only after a transient MR preparation failure.' } });
+  await update(page, off, plain(off));
+  assert.deepEqual(labels(page), ['Send']);
 
-  // settle_ids: the entries the server lists to settle, each with Accept risk and Must fix; an
-  // escalated one it does not list is not the page's to offer.
-  const ledger = [ledgerEntry('R1', 'escalated', { response: 'Which language?' }), ledgerEntry('R2', 'escalated', { response: 'Which file?' })];
-  const stop = stopped('escalated', { stop: { items: [{}, {}], saves_lines: null } });
-  const settling = await withEntries(stop, plain(stop, { ledger, settle_ids: ['R2'] }), [state('2', 'working', 'needs_human', 'escalated', 'x', 9)]);
-  const finding = (id: string): FakeElement => settling.$('stopblock').all().find((element) => element.dataset.id === id)!;
-  assert.equal(finding('R1'), undefined);
-  assert.deepEqual([buttonIn(finding('R2'), 'Accept risk').disabled, buttonIn(finding('R2'), 'Must fix').disabled], [false, false]);
+  // settle_ids at a churn stop: the entries the server lists to settle have Accept risk and Must fix;
+  // another finding of the card's offer has neither.
+  const ledger = [ledgerEntry('R1', 'contested', { response: 'Done.' }), ledgerEntry('R2', 'contested', { response: 'Done.' })];
+  const finding = (id: string) => ({ id, severity: 'major', reviewers: ['claude'], path: 'README.md', problem: `Problem of ${id}.`, expected: 'Better.', question: null, dispute: null, initially_ticked: true });
+  const stop = stopped('review_churn', { stop: { items: [{}, {}], saves_lines: null } });
+  const offer = { stop_id: 's', offer_id: 'o', accept_unapplied: 2, earlier_fixes: false, findings: [finding('R1'), finding('R2')] };
+  const settling = await withEntries(stop, plain(stop, { ledger, settle_ids: ['R2'], stop_findings: offer }), [state('2', 'working', 'needs_human', 'review_churn', 'x', 9)]);
+  const row2 = (id: string): FakeElement => settling.$('stopblock').all().find((element) => element.dataset.id === id)!;
+  assert.deepEqual(row2('R1').querySelectorAll('[data-settle]'), []);
+  assert.deepEqual([buttonIn(row2('R2'), 'Accept risk').disabled, buttonIn(row2('R2'), 'Must fix').disabled], [false, false]);
 });
 
 test('stream client: the composer per state: its sentence, its message box and its actions, primary first, the job\'s own ones in Job ▾ (available ones only); a disabled action has its reason as title', async () => {
@@ -1116,8 +1266,9 @@ test('stream client: Send, Tell it to go on ("Go on." for an empty box where the
   await page.flush();
   assert.equal(page.$('msg').value, '');
 
+  // A failed review: Try again runs the review again.
   await update(page, stopped('review_failed', {}));
-  act(page, 'Retry review').click();
+  act(page, 'Try again').click();
   await page.flush();
   assert.deepEqual(sent(page)[5], ['review', {}]);
   posts(page)[5]!.respond(409, { ok: false, error: { code: 'review_off', message: 'SF_REVIEW is off.' } });

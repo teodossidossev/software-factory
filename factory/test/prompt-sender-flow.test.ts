@@ -161,12 +161,16 @@ test('a quick fix, the planner note\'s Send and the last review\'s Send are reco
 
     const at = new Date().toISOString();
     await jobs.writeLastReview('app', 'S-2', 3, {
-      reviewer: 'last_review', summary: 'One comment.', comments: [{ id: 'C1', path: 'b.txt', line: 1, text: 'Say why b.txt exists.', kind: 'change' }], dropped: 0,
+      reviewer: 'last_review', summary: 'Two comments.', dropped: 0,
+      comments: [{ id: 'C1', path: 'b.txt', line: 1, text: 'Say why b.txt exists.', kind: 'change' }, { id: 'C2', path: 'a.txt', line: 1, text: 'Is A the right case?', kind: 'question' }],
       skill: { path: dirname(repo), sha256: '0'.repeat(64), files: 1 }, cost_usd: null, model: null, started_at: at, ended_at: at,
     });
-    const comments = await act(served.dashboard!, 'api/jobs/app/S-2/last-review-send', { iteration: 3, ids: ['C1'] });
+    // The page names every comment it showed: C1 is sent, C2 is closed with it as dismissed.
+    const comments = await act(served.dashboard!, 'api/jobs/app/S-2/last-review-send', { iteration: 3, ids: ['C1'], shown_ids: ['C1', 'C2'] });
     assert.equal(comments.status, 200, comments.body);
     await waitFor(served, 'S-2', 'awaiting_review', 4);
+    const choices = JSON.parse(await readFile(join(jobs.iterationDir('app', 'S-2', 3), 'last-review-choices.json'), 'utf8')) as Record<'sent' | 'dismissed', Array<{ id: string }>>;
+    assert.deepEqual([choices.sent.map((item) => item.id), choices.dismissed.map((item) => item.id)], [['C1'], ['C2']]);
 
     assert.equal(await senderOf(env, 'S-2', '/implement .software-factory/S-2.md\n'), 'factory');
     assert.equal(await senderOf(env, 'S-2', 'Fix the typo\n'), 'user');

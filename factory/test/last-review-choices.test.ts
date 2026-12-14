@@ -117,10 +117,11 @@ test('LR3-2: the message names the iteration, then one line per comment with its
   assert.equal(lastReviewMessage(1, [C2]), 'From the last review of iteration 1:\n- `src/app.ts:30` (question): Why a second cache?');
 });
 
-test('LR3-3: a Send gives the stored texts of the chosen ids, in the record\'s order, to send, then records them sent; refused Sends send nothing', async () => {
+test('LR3-3: a Send gives the stored texts of the chosen ids, in the record\'s order, to send, then in one write records them sent and the other shown ones dismissed; refused Sends send and record nothing', async () => {
   const { jobs, read } = await world('lr-send', 'L-2');
   await jobs.writeLastReview('app', 'L-2', 3, success());
   const sending = join(jobs.dir('app', 'L-2'), SENDING_FILE);
+  const choices = join(jobs.iterationDir('app', 'L-2', 3), CHOICES_FILE);
   const said: Array<[string, unknown]> = [];
   const say = async (message: string): Promise<string> => {
     said.push([message, JSON.parse(await readFile(sending, 'utf8'))]);
@@ -128,44 +129,51 @@ test('LR3-3: a Send gives the stored texts of the chosen ids, in the record\'s o
     assert.equal((await shownLastReview(jobs, await read()))?.comments.length, 3);
     return 'said';
   };
-  assert.equal(await sendShownComments(jobs, 'app', 'L-2', 3, ['C3', 'C1'], read, say), 'said');
+  const shown = ['C1', 'C2', 'C3'];
+  const send = (ids: string[], shownIds = shown, iteration = 3, give = say): Promise<string> => sendShownComments(jobs, 'app', 'L-2', iteration, { ids, shownIds }, read, give);
+  // No ids, an id given twice: invalid_content.
+  assert.equal(await refusedWith(send([]), 'invalid_content'), 'Choose at least one comment.');
+  await refusedWith(send(['C2', 'C2']), 'invalid_content');
+  // The page's shown ids: fewer, more, one given twice, or without a chosen id: review_changed.
+  for (const [ids, shownIds] of [[['C1'], ['C1', 'C2']], [['C1'], ['C1', 'C2', 'C3', 'C4']], [['C1'], ['C1', 'C2', 'C3', 'C3']], [['C1'], ['C2', 'C3', 'C9']], [['C9'], shown]]) {
+    assert.equal(await refusedWith(send(ids!, shownIds!), 'review_changed'), 'The last review of app/L-2 at iteration 3 shows other comments than the page did: reload the page.');
+  }
+  // Another iteration, a job that stopped waiting: review_changed.
+  assert.equal(await refusedWith(send(['C2'], shown, 2), 'review_changed'), 'The job for app/L-2 shows no comments of a last review at iteration 2: reload the page.');
+  await jobs.write({ ...(await read()), state: 'working' });
+  await refusedWith(send(['C2']), 'review_changed');
+  await jobs.write({ ...(await read()), state: 'needs_human' });
+  // A send that throws records nothing and leaves no sending file.
+  await refusedWith(send(['C2'], shown, 3, async () => {
+    throw new FactoryError('invalid_state', 'refused in the runner');
+  }), 'invalid_state');
+  assert.deepEqual(said, []);
+  await assert.rejects(readFile(sending), { code: 'ENOENT' });
+  await assert.rejects(readFile(choices), { code: 'ENOENT' });
+  assert.deepEqual((await shownLastReview(jobs, await read()))?.comments, COMMENTS);
+
+  assert.equal(await send(['C3', 'C1'], ['C3', 'C2', 'C1']), 'said');
   const message = lastReviewMessage(3, [C1, C3]);
   assert.deepEqual(said, [[message, { sha256: noteSha256(message), iteration: 3 }]]);
   await assert.rejects(readFile(sending), { code: 'ENOENT' });
-  const recorded = JSON.parse(await readFile(join(jobs.iterationDir('app', 'L-2', 3), CHOICES_FILE), 'utf8'));
-  assert.deepEqual(recorded.sent.map((item: { id: string }) => item.id), ['C1', 'C3']);
-  assert.deepEqual(recorded.dismissed, []);
-  assert.deepEqual((await shownLastReview(jobs, await read()))?.comments, [C2]);
-  said.length = 0;
-  // A second Send of one of them, no ids, an unknown id, an id given twice: invalid_content.
-  assert.equal(await refusedWith(sendShownComments(jobs, 'app', 'L-2', 3, ['C1'], read, say), 'invalid_content'),
-    'C1 is not a comment the page can send: it was sent, dismissed or is not of this review.');
-  assert.equal(await refusedWith(sendShownComments(jobs, 'app', 'L-2', 3, [], read, say), 'invalid_content'), 'Choose at least one comment.');
-  await refusedWith(sendShownComments(jobs, 'app', 'L-2', 3, ['C9'], read, say), 'invalid_content');
-  await refusedWith(sendShownComments(jobs, 'app', 'L-2', 3, ['C2', 'C2'], read, say), 'invalid_content');
-  // Another iteration, a job that stopped waiting: review_changed.
-  assert.equal(await refusedWith(sendShownComments(jobs, 'app', 'L-2', 2, ['C2'], read, say), 'review_changed'),
-    'The job for app/L-2 shows no comments of a last review at iteration 2: reload the page.');
-  await jobs.write({ ...(await read()), state: 'working' });
-  await refusedWith(sendShownComments(jobs, 'app', 'L-2', 3, ['C2'], read, say), 'review_changed');
-  await jobs.write({ ...(await read()), state: 'needs_human' });
-  assert.deepEqual(said, []);
-  // A send that throws records nothing and leaves no sending file.
-  await refusedWith(sendShownComments(jobs, 'app', 'L-2', 3, ['C2'], read, async () => {
-    throw new FactoryError('invalid_state', 'refused in the runner');
-  }), 'invalid_state');
-  await assert.rejects(readFile(sending), { code: 'ENOENT' });
-  assert.deepEqual((await shownLastReview(jobs, await read()))?.comments, [C2]);
+  const recorded = JSON.parse(await readFile(choices, 'utf8')) as { sent: Array<{ id: string; at: string }>; dismissed: Array<{ id: string; at: string }> };
+  assert.deepEqual([recorded.sent.map((item) => item.id), recorded.dismissed.map((item) => item.id)], [['C1', 'C3'], ['C2']]);
+  assert.equal(new Set([...recorded.sent, ...recorded.dismissed].map((item) => item.at)).size, 1);
+  const view = await shownLastReview(jobs, await read());
+  assert.deepEqual([view?.comments, view?.sent, view?.dismissed], [[], 2, 1]);
+  // A second Send: the page's comments are no longer shown.
+  await refusedWith(send(['C2']), 'review_changed');
   // A message over 4000 characters is refused.
   const long = (id: string): LastReviewComment => ({ id, path: 'a.ts', line: 1, text: 'x'.repeat(1000), kind: 'change' });
-  await jobs.writeLastReview('app', 'L-2', 4, success(['C1', 'C2', 'C3', 'C4'].map(long)));
+  const four = ['C1', 'C2', 'C3', 'C4'];
+  await jobs.writeLastReview('app', 'L-2', 4, success(four.map(long)));
   await jobs.write({ ...(await read()), iteration: 4 });
-  assert.match(await refusedWith(sendShownComments(jobs, 'app', 'L-2', 4, ['C1', 'C2', 'C3', 'C4'], read, say), 'invalid_content'),
-    /^The chosen comments make a message of \d+ characters, at most 4000: send fewer at once\.$/);
+  said.length = 0;
+  assert.match(await refusedWith(send(four, four, 4), 'invalid_content'), /^The chosen comments make a message of \d+ characters, at most 4000: send fewer at once\.$/);
   assert.deepEqual(said, []);
-  // Three of them fit.
-  assert.equal(await sendShownComments(jobs, 'app', 'L-2', 4, ['C1', 'C2', 'C3'], read, async () => 'said'), 'said');
-  assert.equal((await shownLastReview(jobs, await read()))?.comments.length, 1);
+  // Three of them fit; the fourth is dismissed with them.
+  assert.equal(await send(['C1', 'C2', 'C3'], four, 4, async () => 'said'), 'said');
+  assert.deepEqual((await shownLastReview(jobs, await read()))?.dismissed, 1);
 });
 
 test('LR3-4: a Dismiss records the ids dismissed, which are no longer shown; it removes a sending file an interrupted Send left and takes the Send\'s refusals', async () => {
@@ -191,7 +199,7 @@ test('LR3-5: the runner\'s check refuses the message being sent once the job no 
   const other = 'Something of my own';
   // No Send under way: every message passes.
   await checkLastReviewSend(jobs, { ...(await read()), state: 'working' }, lastReviewMessage(3, [C1]));
-  await sendShownComments(jobs, 'app', 'L-4', 3, ['C1'], read, async (message) => {
+  await sendShownComments(jobs, 'app', 'L-4', 3, { ids: ['C1'], shownIds: ['C1', 'C2', 'C3'] }, read, async (message) => {
     // As sayInRunner makes it: the message passes while the job waits at iteration 3 ...
     await checkLastReviewSend(jobs, await read(), message);
     // ... and not once another message moved the job on, nor at another iteration; another message passes.
@@ -237,11 +245,12 @@ test('LR3-7: Send and Dismiss are refused (review_changed) and write nothing unl
     return 'said';
   };
   // A page showing the older review (iteration 2) while the job shows iteration 3's.
-  await refusedWith(sendShownComments(jobs, 'app', 'L-6', 2, ['C1'], read, say), 'review_changed');
+  const all = { ids: ['C1'], shownIds: ['C1', 'C2', 'C3'] };
+  await refusedWith(sendShownComments(jobs, 'app', 'L-6', 2, all, read, say), 'review_changed');
   await refusedWith(dismissShownComments(jobs, 'app', 'L-6', 2, ['C1'], read), 'review_changed');
   // A job that shows no last review now (pushed): refused at its own iteration too.
   await jobs.write({ ...(await read()), state: 'pushed' });
-  await refusedWith(sendShownComments(jobs, 'app', 'L-6', 3, ['C1'], read, say), 'review_changed');
+  await refusedWith(sendShownComments(jobs, 'app', 'L-6', 3, all, read, say), 'review_changed');
   await refusedWith(dismissShownComments(jobs, 'app', 'L-6', 3, ['C1'], read), 'review_changed');
   assert.equal(said, 0);
   for (const iteration of [2, 3]) {
@@ -258,7 +267,7 @@ test('LR3-7: Send and Dismiss are refused (review_changed) and write nothing unl
   const inSay = new Promise<void>((resolve) => {
     entered = resolve;
   });
-  const sending = sendShownComments(jobs, 'app', 'L-6', 3, ['C1'], read, async () => {
+  const sending = sendShownComments(jobs, 'app', 'L-6', 3, all, read, async () => {
     entered();
     await gate;
     await jobs.write({ ...(await read()), state: 'working', iteration: 4 });
@@ -272,12 +281,13 @@ test('LR3-7: Send and Dismiss are refused (review_changed) and write nothing unl
   assert.equal(await sending, 'said');
   await refusedWith(dismissing, 'review_changed');
   const recorded = JSON.parse(await readFile(choicesOf(3), 'utf8'));
-  assert.deepEqual([recorded.sent.map((item: { id: string }) => item.id), recorded.dismissed], [['C1'], []]);
+  // The Send closed every comment it was shown: C1 sent, the others dismissed.
+  assert.deepEqual([recorded.sent, recorded.dismissed].map((list: Array<{ id: string }>) => list.map((item) => item.id)), [['C1'], ['C2', 'C3']]);
 
   // Two Dismisses of one comment at once: the first records it, the second finds it no longer shown.
-  await jobs.write({ ...(await read()), state: 'needs_human', iteration: 3 });
-  const both = await Promise.allSettled([dismissShownComments(jobs, 'app', 'L-6', 3, ['C2'], read), dismissShownComments(jobs, 'app', 'L-6', 3, ['C2'], read)]);
+  await jobs.write({ ...(await read()), state: 'needs_human', iteration: 2 });
+  const both = await Promise.allSettled([dismissShownComments(jobs, 'app', 'L-6', 2, ['C2'], read), dismissShownComments(jobs, 'app', 'L-6', 2, ['C2'], read)]);
   assert.deepEqual(both[0], { status: 'fulfilled', value: { dismissed: 1 } });
   assert.ok(both[1].status === 'rejected' && both[1].reason instanceof FactoryError && both[1].reason.code === 'invalid_content');
-  assert.deepEqual(JSON.parse(await readFile(choicesOf(3), 'utf8')).dismissed.map((item: { id: string }) => item.id), ['C2']);
+  assert.deepEqual(JSON.parse(await readFile(choicesOf(2), 'utf8')).dismissed.map((item: { id: string }) => item.id), ['C2']);
 });

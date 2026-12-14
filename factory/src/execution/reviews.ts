@@ -14,8 +14,8 @@ import { changedLines } from '../gate-level.js';
 import { codexHome, type CodexRunSettings, codexRunSettings, findBwrap, GATE_REVIEWER, type GateOutcome, gatePrompt, noTokens, redactedGateOutcome, runGate } from '../gate.js';
 import { jobUserMessages } from '../job-stream.js';
 import { claudeReviews, type FileChange, type GateOverride, type GateRecord, type IterationMeta, type Job, type JobState, now, type PauseStep, type ReviewRecord, type SimplifyRecord } from '../jobs.js';
-import { acceptFindings } from '../accepted-findings.js';
-import { entryItem, isSimplification, SIMPLIFIER, type Decision, DECISIONS, LEDGER_ID, type LedgerEntry, type LedgerStop, FACTORY_PROBLEMS, ruleItems, settle, unsettled } from '../ledger.js';
+import { checkBatch, overrideUnapplied, settleBatch, type StopBatch } from '../stop-findings.js';
+import { isSimplification, SIMPLIFIER, type Decision, DECISIONS, LEDGER_ID, type LedgerEntry, FACTORY_PROBLEMS, ruleItems, settle, unsettled } from '../ledger.js';
 import { fileSections, filesOfTree, treeDiff } from '../patch.js';
 import { Redactor } from '../redact.js';
 import { checkedMeta, type DeltaReads, deltaMaterial, dropOutside, judgedChange, roundGateDecision, withClean, withinDelta, withoutEmptyReasons } from '../review-delta.js';
@@ -285,7 +285,7 @@ export class ReviewsPart {
   // clean Claude review, except at the Fix round limit (whatever the last verdict), and the
   // paths are the review's accepted_sensitive; with it off no clean review is needed, and
   // the paths are the last gate.json's. Over a ledger stop the findings it covers become accepted risks for the rest of the job,
-  // written before the guard (#ledgerUnapplied). The override is recorded when MR preparation starts: gate-override.json with what
+  // written before the guard (src/stop-findings.ts overrideUnapplied). The override is recorded when MR preparation starts: gate-override.json with what
   // goes unapplied (the Codex items, the gate's error, or the ledger's findings) and a
   // gate_overridden event; the Merge request screen lists it under the MR text (src/mr-notes.ts).
   acceptGate(workspaceName: string, ticket: string): Promise<{ state: JobState; iteration: number; branch: string }> {
@@ -300,22 +300,6 @@ export class ReviewsPart {
       throw new FactoryError('invalid_state', `sf accept needs needs_human after the gate or the ledger stopped the job or at the Fix round limit, or when the simplification pass offered suggestions (${ACCEPT_CODES.join(', ')}); the job is ${job.state}${code !== undefined ? ` (${code})` : ''}.`);
     }
     return code;
-  }
-
-  // What an Accept over a ledger stop (review_churn, review_disputed) or the Fix round limit
-  // (iteration_limit) goes without. After a ledger stop, the ledger with the findings the Accept
-  // settles as accepted risks (src/accepted-findings.ts: the open entries, the disputed contests and
-  // the iteration's gate items not dropped) is written, and the override lists them with the fixes
-  // the user decided and the gate's nits. At the limit the ledger's open entries alone: the refused
-  // Fix wrote its items there as open; the fixes the user decided and the disputed contests are not taken.
-  async #ledgerUnapplied(job: Job, gate: GateRecord | undefined, code: string, at: string): Promise<Array<ReviewItem & { id?: string }>> {
-    const ledger = await this.#store.jobs.readLedger(job.workspace, job.ticket);
-    if (code === 'iteration_limit') {
-      return ledger.filter((entry) => entry.status === 'open').map((entry) => ({ id: entry.id, ...entryItem(entry) }));
-    }
-    const accepted = acceptFindings({ ledger, code: code as LedgerStop, iteration: job.iteration, gateItems: gate !== undefined && 'verdict' in gate ? withoutDropped(gate).items : [], at });
-    await this.#store.jobs.writeLedger(job.workspace, job.ticket, accepted.ledger);
-    return accepted.unapplied;
   }
 
   // The override in the runner.
@@ -354,10 +338,11 @@ export class ReviewsPart {
         return this.#prepare(job, [...new Set([...accepted, ...gateAccepted])], { onAccepted: () => writeSkip(this.#store.jobs, job, record) });
       }
       const at = now();
-      const override: GateOverride = { at, code, unapplied: code === 'iteration_limit' ? await this.#ledgerUnapplied(job, gate, code, at) : gate === undefined ? [] : 'verdict' in gate ? gate.items : gate.error };
+      // Over a ledger stop the gate's items until the Accept is final.
+      const override: GateOverride = { at, code, unapplied: await overrideUnapplied(this.#store.jobs, job, gate, LEDGER_ACCEPT_CODES.includes(code) ? 'gate' : code, at) };
       // A ledger stop's Accept is final once the marked paths are checked, before the guard and the branch and target checks.
       const beforeGuard = LEDGER_ACCEPT_CODES.includes(code) ? async (): Promise<void> => {
-        override.unapplied = await this.#ledgerUnapplied(job, gate, code, at);
+        override.unapplied = await overrideUnapplied(this.#store.jobs, job, gate, code, at);
       } : undefined;
       return this.#peers.mr.prepareMr(job, accepted, { beforeGuard, onAccepted: () => writeGateOverride(this.#store.jobs, job, override) });
     });
@@ -390,14 +375,23 @@ export class ReviewsPart {
   // review_disputed stop has no escalated entry and no disputed contest left, the job goes on by itself:
   // a Fix section with the fixes the user decided, or else the review that was stopped runs again; after
   // review_churn the settlement is only recorded (sf say goes on). fix of a risk the arbiter accepted,
-  // at needs_human or ready_for_human_review, reopens it: user_fix, and its Fix runs at once.
-  settle(workspaceName: string, ticket: string, id: string, decision: Decision, note = ''): Promise<{ state: JobState; id: string; status: string; waiting: string[] }> {
-    return this.#peers.control.request(workspaceName, ticket, { kind: 'settle', id, decision, note }) as Promise<{ state: JobState; id: string; status: string; waiting: string[] }>;
+  // at needs_human or ready_for_human_review, reopens it: user_fix, and its Fix runs at once. A batch
+  // (the dashboard's stop card) settles the stop's offered findings at once (src/stop-findings.ts
+  // settleBatch).
+  settle(workspaceName: string, ticket: string, id: string, decision: Decision, note?: string): Promise<{ state: JobState; id: string; status: string; waiting: string[] }>;
+  settle(workspaceName: string, ticket: string, batch: StopBatch): Promise<{ state: JobState }>;
+  settle(workspaceName: string, ticket: string, first: string | StopBatch, decision: Decision = 'accept', note = ''): Promise<unknown> {
+    return this.#peers.control.request(workspaceName, ticket, typeof first === 'string' ? { kind: 'settle', id: first, decision, note } : { kind: 'settle', ...first });
   }
 
   // sf settle needs needs_human (ready_for_human_review for a fix: a reopened arbiter's risk; after the
-  // push, a follow-up ticket), a ledger id, accept or fix, a note of plain text; the entry is the runner's to check.
-  checkSettle(job: Job, id: string, decision: string, note: string): void {
+  // push, a follow-up ticket), a ledger id, accept or fix, a note of plain text; the entry is the runner's
+  // to check. A batch: checkBatch.
+  checkSettle(job: Job, request: Extract<RunnerRequest, { kind: 'settle' }>): void {
+    if ('offer_id' in request) {
+      return checkBatch(job, request, new Date());
+    }
+    const { id, decision, note } = request;
     if (job.state !== 'needs_human' && !(job.state === 'ready_for_human_review' && decision === 'fix')) {
       throw new FactoryError('invalid_state', job.state === 'pushed' && decision === 'fix' ? `The change is pushed: open a follow-up ticket to fix ${id}.` : `sf settle needs needs_human; the job is ${job.state}.`);
     }
@@ -413,10 +407,16 @@ export class ReviewsPart {
   }
 
   // The settlement in the runner.
-  settleInRunner(workspaceName: string, ticket: string, id: string, decision: Decision, note: string): Promise<{ state: JobState; id: string; status: string; waiting: string[] }> {
+  settleInRunner(workspaceName: string, ticket: string, request: Extract<RunnerRequest, { kind: 'settle' }>): Promise<unknown> {
+    const read = (): Promise<Job> => this.#store.job(workspaceName, ticket);
+    if ('offer_id' in request) {
+      const engine = (job: Job): 'classic' | 'workflow' => runEngine(this.#settings.engine ?? jobEngine, job);
+      return lockedJob(this.#locks, { workspace: workspaceName, ticket }, () => settleBatch({ jobs: this.#store.jobs, job: read, engine, turns: this.#peers.turns }, request, new Date()));
+    }
+    const { id, decision, note } = request;
     return lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
-      const job = await this.#store.job(workspaceName, ticket);
-      this.checkSettle(job, id, decision, note);
+      const job = await read();
+      this.checkSettle(job, request);
       const before = await this.#store.jobs.readLedger(workspaceName, ticket);
       const reopened = reopensArbiterRisk(before, id, job.state);
       const ledger = settle(before, id, decision, note, now());

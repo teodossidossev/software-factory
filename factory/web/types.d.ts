@@ -264,7 +264,28 @@ interface LedgerEntry {
   response: string;
   evidence: string;
   dispute: { reviewer: string; reason: string } | null;
-  settled: { decision: 'accept' | 'fix'; note: string; at: string } | null;
+  settled: { decision: 'accept' | 'fix'; note: string; at: string; batch?: { stop_id: string; offer_id: string } } | null;
+}
+
+// The findings a stop card offers: src/stop-findings.ts StopFindings.
+interface StopFindings {
+  stop_id: string;
+  offer_id: string;
+  accept_unapplied: number;
+  earlier_fixes: boolean;
+  // A Fix is saved at the stop and not applied yet: any batch applies it as saved.
+  saved_fix: boolean;
+  findings: Array<{
+    id: string;
+    severity: 'blocker' | 'major' | 'nit';
+    reviewers: string[];
+    path: string;
+    problem: string;
+    expected: string;
+    question: string | null;
+    dispute: { reviewer: string; iteration: number; reason: string } | null;
+    initially_ticked: boolean;
+  }>;
 }
 
 // The plain explanation of the current stop: src/explain.ts ExplanationRecord.
@@ -318,6 +339,9 @@ interface JobDetail {
   confirm_actions: string[];
   ledger: LedgerEntry[];
   settle_ids: string[];
+  // The stop card's findings and offer (src/stop-findings.ts StopFindings); null unless the job
+  // waits at a stop whose findings the user settles.
+  stop_findings: StopFindings | null;
   explanation: ExplanationRecord | null;
   // Optional: older fixtures and pages hold details without it.
   last_review?: LastReviewView | null;

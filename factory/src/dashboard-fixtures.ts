@@ -2,7 +2,9 @@
 // on the pages a capture takes, answered with synthetic data of fixed dates, typed by the page's own
 // payload types (web/types.d.ts, which test/web-types/check.ts holds to the server's). One
 // workspace, "fixture", with a ready job (one iteration, a Stream message, one modified text file,
-// an MR draft), a working one, a pushed and merged one and a planned ticket; the installed classic
+// an MR draft, its last review's two comments), a working one, a pushed and merged one, one stopped
+// at the Codex check's round limit (its stop card's three findings of both reviewers) and a planned
+// ticket; the installed classic
 // workflow's projection; two Goals weeks with points and timings (one Task of them the factory's own
 // workspace's), the Stats of the same costs and
 // runs, and one record on each other data page. No file of the factory's state is read: the data is
@@ -43,9 +45,10 @@ export type PageReadiness = Readiness | readonly Readiness[];
 // shows of the fixture's data: the ready job's card, the workflow's first step, both Goals weeks
 // (on a Goals page with tiles, this week's landings tile beside last week's; on the older one with
 // one weekly table, each week's button of its Tasks), the digest's section, the Stats tiles, the
-// review request, the skill, the worklog's day, the planned ticket's Task, and the ready job's
-// Stream message, MR title and added line.
+// review request, the skill, the worklog's day, the planned ticket's Task, the ready job's Stream
+// with its last review's comments, its MR title and added line, and the stopped job's stop card.
 const J = `#${WS}/SF-1`;
+const S5 = `#${WS}/SF-5`;
 export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageReadiness>([
   ['#board', { selector: `#cols .card[data-open="${WS}/SF-1"]` }],
   ['#home', { selector: `#home .card[data-open="${WS}/SF-1"]` }],
@@ -57,14 +60,18 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   ['#skills', { selector: '[data-sk-open="fixture-skill"]' }],
   ['#worklog', { selector: '.wl-dayitem' }],
   [`#${WS}/SF-4/ticket`, { selector: '#ticket', text: 'Fixture task body' }],
-  [J, { selector: '#stream', text: 'Fixture stream message' }],
+  // The Stream drawn, and the last review's two comments shown above it (the text a check asks for
+  // is every counted element's: each comment names its line).
+  [J, { selector: '#scrStream:has(#stream li.e) #last-review .finding', text: 'src/greeting.ts:2', min: 2 }],
+  // The stopped job's stop card with its three findings, the one both reviewers raised among them.
+  [S5, { selector: '#stopblock:has(.sf-finding ~ .sf-finding ~ .sf-finding)', text: 'Claude and Codex' }],
   [`${J}/mr`, { selector: '#mrTitle', value: true }],
   [`${J}/changes`, { selector: '#dbody .r .c.add' }],
 ]);
 
 // The pages a file of factory/web/ shows, by its name; any other file there, and every file of
 // factory/static/, shows the shared ones (SHARED). Each a page of PAGES.
-export const SHARED: readonly string[] = ['#board', '#workflow', '#goals', '#stats', J, `${J}/changes`, `${J}/mr`];
+export const SHARED: readonly string[] = ['#board', '#workflow', '#goals', '#stats', J, S5, `${J}/changes`, `${J}/mr`];
 export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'board.ts': ['#board'], 'coordinator.ts': ['#board'], 'home.ts': ['#board', '#home'],
   'workflow-view.ts': ['#workflow'], 'workflow-graph.ts': ['#workflow'], 'workflow-planning.ts': ['#workflow'], 'workflow-editor.ts': ['#workflow'],
@@ -74,8 +81,8 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'skills.ts': ['#skills'],
   'worklog.ts': ['#worklog'], 'worklog-day.ts': ['#worklog'],
   'ticket-page.ts': [`#${WS}/SF-4/ticket`], 'planner.ts': [`#${WS}/SF-4/ticket`],
-  'composer.ts': [J], 'last-review.ts': [J], 'stop-words.ts': [J],
-  'review-results.ts': [J, `${J}/mr`], 'job-page.ts': [J, `${J}/mr`, `${J}/changes`], 'job-screens.ts': [J, `${J}/mr`, `${J}/changes`],
+  'composer.ts': [J, S5], 'last-review.ts': [J], 'stop-words.ts': [J, S5],
+  'review-results.ts': [J, `${J}/mr`], 'job-page.ts': [J, S5, `${J}/mr`, `${J}/changes`], 'job-screens.ts': [J, S5, `${J}/mr`, `${J}/changes`],
   'job-rounds.ts': [J, `${J}/mr`, `${J}/changes`],
 };
 
@@ -114,7 +121,17 @@ const PUSHED = jobRow('SF-3', 'Say goodbye', 'pushed', {
   updated_at: at('16:00', '2026-12-09'), created_at: at('10:00', '2026-12-09'),
   mr: { host: 'github', number: 42, url: 'https://example.invalid/fixture/pull/42', state: 'merged', merge_commit: BASE, merged_at: at('16:00', '2026-12-09') },
 });
-const JOBS: JobRow[] = [READY, WORKING, PUSHED];
+// A job stopped at the Codex check's round limit, its stop card offering findings of both reviewers.
+const GATE_ROUNDS_MESSAGE = "The gate's fix rounds without progress since its first fix reached 5, the limit of SF_GATE_MAX_ROUNDS (5); the fix was not applied. Open blocker or major findings: 2 (1 raised by the last review, 0 of them reopened; 1 carried from earlier rounds).";
+const STOPPED = jobRow('SF-5', 'Hold the run queue while a landing updates', 'needs_human', {
+  iteration: 3, claude_review: true, review: null, error: { code: 'gate_rounds', message: GATE_ROUNDS_MESSAGE }, stop_code: 'gate_rounds', stop_kind: 'decision', stop_group: 'gate',
+  actions: [
+    { action: 'accept', label: 'Accept and prepare MR', primary: true, danger: false }, { action: 'goon', label: 'Tell it to go on', primary: false, danger: false },
+    { action: 'say', label: 'Send', primary: false, danger: false }, { action: 'abort', label: 'Abort…', primary: false, danger: true },
+  ],
+  availability: { accept: '', goon: '', say: '', settle: '', abort: '' },
+});
+const JOBS: JobRow[] = [READY, WORKING, PUSHED, STOPPED];
 
 const WORKSPACES: WorkspacesPayload = {
   workspaces: [{
@@ -162,11 +179,47 @@ const RESULTS: ResultRow[] = [
   },
 ];
 
-// A job's detail: the ready one's with its iteration and MR draft; the others' with none.
+// The ready job's last review, its two comments shown.
+const LAST_REVIEW: LastReviewView = {
+  iteration: 1, summary: 'Two small things before you push.', sent: 0, dismissed: 0, error: null, timed_out: false, ended_at: at('10:18'),
+  comments: [
+    { id: 'C1', path: 'src/greeting.ts', line: 2, text: 'Fixture last review comment: name the constant for whom it greets.', kind: 'change' },
+    { id: 'C2', path: 'src/greeting.ts', line: 2, text: 'Should the greeting end with an exclamation mark?', kind: 'question' },
+  ],
+};
+
+// The stopped job's iteration: Claude's clean review, the gate's fix; and its stop card's offer:
+// a Codex finding of the ledger, one both reviewers raised and Claude's nit.
+const QUEUE_HOLD = 'src/queue-hold.ts';
+const STOP_ITEMS: ReviewItem[] = [
+  { severity: 'major', path: QUEUE_HOLD, problem: 'A finish that stops between writing the record and releasing the hold leaves the run queue held.', expected: 'Release the hold before the record says finished, so a replay always ends with the release.' },
+];
+const STOPPED_ITERATION: IterationRow = {
+  number: 3, files: [{ additions: 40, deletions: 12 }], review: { verdict: 'clean', summary: 'The change does what the Task asks.', items: [] },
+  gate: { verdict: 'fix', summary: 'Two findings remain.', items: STOP_ITEMS, model: null }, gate_override: null, simplify: null,
+};
+const STOP_LEDGER: LedgerEntry[] = [{
+  id: 'R4', iteration: 2, severity: 'major', path: QUEUE_HOLD, reviewer: 'codex', status: 'open', response: '', evidence: '', dispute: null, settled: null,
+  problem: 'After a restart a failed smoke check releases the landing\'s hold before taking the failure hold, so a queued job can start in the gap.',
+  expected: 'Replace the landing\'s hold with the failure hold in one step under the queue lock.',
+}];
+const STOP_FINDINGS: StopFindings = {
+  stop_id: '5f0c2d9e8a7b6c5d4e3f2a1b', offer_id: '9e8d7c6b5a4f3e2d1c0b9a8f', accept_unapplied: 1, earlier_fixes: false, saved_fix: false,
+  findings: [
+    { id: 'R4', severity: 'major', path: QUEUE_HOLD, problem: STOP_LEDGER[0]!.problem, expected: STOP_LEDGER[0]!.expected, reviewers: ['codex'], question: null, dispute: null, initially_ticked: true },
+    { id: 'F3c1a7b9d2e4f', ...STOP_ITEMS[0]!, reviewers: ['claude', 'codex'], question: null, dispute: null, initially_ticked: true },
+    { id: 'F8b2e6d4a0c1f', severity: 'nit', path: 'test/queue-hold.test.ts', problem: 'The test is named "releases the hold" but checks that the hold stays.', expected: 'Name the test for what it checks.', reviewers: ['claude'], question: null, dispute: null, initially_ticked: false },
+  ],
+};
+
+// A job's detail: the ready one's with its iteration, MR draft and last review; the stopped one's with
+// its iteration, ledger and stop card; the others' with none.
 function detail(row: JobRow): JobDetail {
   const ready = row.ticket === READY.ticket;
+  const stopped = row.ticket === STOPPED.ticket;
   return {
-    job: row, iterations: ready ? [ITERATION] : [], mr: ready, mr_title: ready ? MR_TITLE : null, confirm_actions: [], ledger: [], settle_ids: [], explanation: null, last_review: null,
+    job: row, iterations: ready ? [ITERATION] : stopped ? [STOPPED_ITERATION] : [], mr: ready, mr_title: ready ? MR_TITLE : null, confirm_actions: [],
+    ledger: stopped ? STOP_LEDGER : [], settle_ids: [], stop_findings: stopped ? STOP_FINDINGS : null, explanation: null, last_review: ready ? LAST_REVIEW : null,
     ...(ready ? { review_results: RESULTS } : {}),
   };
 }
@@ -177,6 +230,12 @@ const STREAM: StreamEntry[] = [
   { k: '2', ts: at('09:30'), it: 1, who: 'factory', t: 'changes', files: 1, paths: ['src/greeting.ts'] },
   { k: '3', ts: at('09:45'), it: 1, who: 'codex', t: 'verdict', verdict: 'clean', effective: null, summary: 'No findings.', items: [] },
   { k: '4', ts: at('10:20'), it: 1, who: 'factory', t: 'state', from: 'preparing_mr', to: 'ready_for_human_review', code: null, msg: null },
+];
+// The stopped job's Stream: its last round ends at the live gate_rounds stop.
+const STOP_STREAM: StreamEntry[] = [
+  { k: '0', ts: at('09:01'), it: 0, who: 'factory', t: 'prompt', kind: 'implement', text: 'Implement SF-5.', first: 'Implement SF-5.', task_changed: false },
+  { k: '1', ts: at('10:40'), it: 3, who: 'codex', t: 'verdict', verdict: 'fix', effective: null, summary: 'Two findings remain.', items: [] },
+  { k: '2', ts: at('10:41'), it: 3, who: 'factory', t: 'state', from: 'awaiting_review', to: 'needs_human', code: 'gate_rounds', msg: GATE_ROUNDS_MESSAGE, stop_code: 'gate_rounds', stop_kind: 'decision' },
 ];
 
 const MR_VIEW: MrView = {
@@ -389,6 +448,7 @@ export function streamEvents(job: string | null): FixtureEvent[] {
 
 // The ready job's Report of its iteration: the Stream's round reads its Done section for its row.
 const REPORT = '# Report: SF-1, iteration 1\n\n## Done\n\nThe greeting names the whole world.\n\n## Checks\n\nnpm test: pass\n';
+const STOPPED_REPORT = '# Report: SF-5, iteration 3\n\n## Done\n\nThe landing holds the run queue while it updates.\n\n## Checks\n\nnpm test: pass\n';
 
 // A reply of the fixture, of an explicit kind: JSON (body: the value, sent as
 // application/json; charset=utf-8), or text (body: the text, sent as contentType).
@@ -403,6 +463,9 @@ export function fixtureReply(path: string, query: URLSearchParams): FixtureReply
   if (path === `/api/jobs/${WS}/${READY.ticket}/iterations/1/report`) {
     return text(REPORT, 'text/markdown; charset=utf-8');
   }
+  if (path === `/api/jobs/${WS}/${STOPPED.ticket}/iterations/3/report`) {
+    return text(STOPPED_REPORT, 'text/markdown; charset=utf-8');
+  }
   const found = jsonReply(path, query);
   return found === undefined ? undefined : json(found);
 }
@@ -416,9 +479,10 @@ function jsonReply(path: string, query: URLSearchParams): unknown {
       return undefined;
     }
     const ready = row.ticket === READY.ticket;
+    const stream = ready ? STREAM : row.ticket === STOPPED.ticket ? STOP_STREAM : [];
     switch (job[3]) {
       case undefined: return detail(row);
-      case 'stream': return { entries: ready && query.get('from') === '0' ? STREAM : [], next: ready ? STREAM.length : 0, end: true } satisfies StreamPage;
+      case 'stream': return { entries: query.get('from') === '0' ? stream : [], next: stream.length, end: true } satisfies StreamPage;
       case 'changes': return query.has('from') ? (ready ? CHANGES_LIST : { files: [], more: false }) : CHANGES_INDEX;
       case 'file': return query.get('at') === 'base' ? FILE_BEFORE : FILE_AFTER;
       default: return ready ? MR_VIEW : undefined;

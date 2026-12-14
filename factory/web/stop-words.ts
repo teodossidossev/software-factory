@@ -14,6 +14,48 @@ const resetTime = (job: JobRow): string | null => /resets\s+(.+)$/i.exec(firstLi
 // How the last run of a tests_failed or e2e_failed stop ended: "exit 1" or "timed out after 30 min"
 // of its message.
 const testsEnding = (job: JobRow): string | null => /\((exit -?\d+|timed out after [^)]+)\) on iteration/.exec(firstLine(job.error?.message))?.[1] ?? null;
+// The limit a stop's message records: SF_GATE_MAX_ROUNDS (5), SF_MAX_ITERATIONS is 3, a budget of
+// 120000 tokens; null without one.
+const recordedLimit = (job: JobRow): number | null => {
+  const found = /SF_GATE_MAX_ROUNDS \((\d+)\)|SF_MAX_ITERATIONS is (\d+)|budget of (\d+)/.exec(String(job.error?.message ?? ''));
+  return found === null ? null : Number(found[1] ?? found[2] ?? found[3]);
+};
+
+// The reason a stop card gives (web/composer.ts stopCard), with the limit its message records.
+function cardReason(job: JobRow): string {
+  const limit = recordedLimit(job);
+  switch (job.stop_code) {
+    case 'gate_rounds':
+      return `The Codex check reached its limit${limit === null ? '' : ` of ${counted(limit, 'fix round')}`} without progress`;
+    case 'gate_budget':
+      return `The Codex check used up its token budget${limit === null ? '' : ` of ${limit.toLocaleString('en-US')} tokens`}`;
+    case 'iteration_limit':
+      return `The Fix rounds reached their limit${limit === null ? '' : ` of ${counted(limit, 'round')}`} without progress`;
+    case 'escalated':
+      return 'The Implementer asks you about findings only you can answer';
+    case 'review_disputed':
+      return "A reviewer disputes the Implementer's contest of a finding";
+    default:
+      return 'The fixes keep making new findings';
+  }
+}
+
+// The stop card's lead: its reason, whether Claude's review of the iteration is clean, and what to do.
+const cardLead = (job: JobRow, clean: boolean): string => `${cardReason(job)}.${clean ? " Claude's review is clean." : ''} ${job.stop_code === 'review_churn'
+  ? 'Accept the risk or must fix each, or tell the Implementer what to do.' : 'Tick what should still be fixed; the rest is accepted.'}`;
+
+// The stop card's batch button (web/composer.ts stopCard): with a Fix saved and not applied, the
+// batch that applies it as saved, whatever is ticked; at no tick on an escalation, the batch that
+// accepts them all (and applies the earlier fixes when there are some); else Fix ticked (N).
+const batchLabel = (offer: StopFindings, ticked: number, code: string | null | undefined): string => (offer.saved_fix ? 'Apply the saved fix'
+  : ticked === 0 && code === 'escalated' ? (offer.earlier_fixes ? 'Accept remaining and apply earlier fixes' : 'Accept all and review again') : `Fix ticked (${ticked})`);
+// Why the batch button is off for its ticks: no tick where the batch needs one (not with a saved
+// Fix, not on an escalation); '' otherwise.
+const batchTickOff = (offer: StopFindings, ticked: number, code: string | null | undefined): string => (ticked === 0 && !offer.saved_fix && code !== 'escalated' ? 'tick a finding to fix first.' : '');
+// The line under a batch card's findings: what becomes of the unticked ones, or, with a Fix saved and
+// not applied, that the batch applies it as it was saved.
+const batchNote = (offer: StopFindings): string => (offer.saved_fix ? 'A fix was saved for this stop and has not started yet: apply it as saved to go on.' : 'Unticked findings become accepted risks.');
+
 // The buttons of a ledger entry to settle: the words of src/stops.ts's SETTLE_LABELS, which the
 // explanation's answers name too ("Must fix (R5)").
 const SETTLE_LABELS = { accept: 'Accept risk', fix: 'Must fix' } as const;

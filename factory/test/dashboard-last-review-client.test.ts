@@ -1,7 +1,7 @@
 // Behaviour of the job page's last review panel in web/last-review.ts (SF-309-4), run under node:vm
 // against the fake page of test/support/fake-dom.ts: the panel at the top of the Stream screen
-// with the review's note, the comments by kind with Send and Dismiss, Send chosen and Dismiss all
-// (the ids and the iteration they post), when their buttons are off and why, a failed review and
+// with the review's note, the comments by kind, Send chosen and Dismiss all (the ids, every shown id
+// with a Send, and the iteration they post), when their buttons are off and why, a failed review and
 // one with no comment left, the dismiss outcome, and that a jobs event that changes nothing the
 // panel shows leaves it as it is (its node, its scroll, the focus on a box); and (SF-309-5) the job
 // card's count of the comments and the Stream's one line that leads to the panel; and (SF-309-6) a
@@ -104,7 +104,7 @@ async function tick(page: Page, id: string): Promise<void> {
   await page.flush();
 }
 
-test('last review panel (LR4-1): the note first, then the changes and the questions, each comment with its id, file:line, text, Send and Dismiss', async () => {
+test('last review panel (LR4-1): the note first, then the changes and the questions, each comment with its box, id, file:line and text, no button of its own', async () => {
   const page = await openJob(detail(job(), view()));
   const scr = page.$('scrStream');
   assert.equal(scr.children[0], panel(page));
@@ -119,66 +119,77 @@ test('last review panel (LR4-1): the note first, then the changes and the questi
   assert.equal(parts[1]!.textContent.startsWith('iteration 1 · 3 comments'), true);
   const rows = (list: FakeElement) => list.querySelectorAll('li.finding').map((item) => [
     item.dataset.id, item.querySelector('.fid')!.textContent, item.querySelector('.pathlink')!.textContent, item.querySelector('.pathlink')!.dataset.cfile,
-    item.querySelector('.problem')!.textContent, item.querySelector('.decide')!.querySelectorAll('button').map((node) => node.textContent),
+    item.querySelector('.problem')!.textContent, item.querySelectorAll('button').filter((node) => !node.classList.contains('pathlink')).map((node) => node.textContent),
   ]);
   assert.deepEqual(rows(parts[3]!), [
-    ['C1', 'C1', 'src/a.ts:3', 'src/a.ts', 'Rename it', ['Send', 'Dismiss']],
-    ['C3', 'C3', 'src/deep/b.ts:40', 'src/deep/b.ts', 'Guard null', ['Send', 'Dismiss']],
+    ['C1', 'C1', 'src/a.ts:3', 'src/a.ts', 'Rename it', []],
+    ['C3', 'C3', 'src/deep/b.ts:40', 'src/deep/b.ts', 'Guard null', []],
   ]);
-  assert.deepEqual(rows(parts[5]!), [['C2', 'C2', 'README.md:1', 'README.md', 'Why here?', ['Send', 'Dismiss']]]);
+  assert.deepEqual(rows(parts[5]!), [['C2', 'C2', 'README.md:1', 'README.md', 'Why here?', []]]);
+  // The panel's only buttons: Send chosen and Dismiss all.
+  assert.deepEqual(panel(page).querySelectorAll('[data-lr]').map((node) => node.dataset.lr), ['send-chosen', 'dismiss-all']);
   assert.deepEqual([pick(page, 'C1').type, pick(page, 'C1').getAttribute('aria-label'), pick(page, 'C1').checked], ['checkbox', 'Choose C1', false]);
   assert.deepEqual([lr(page, 'send-chosen').id, lr(page, 'send-chosen').textContent, lr(page, 'dismiss-all').id, lr(page, 'dismiss-all').textContent], ['lr-send-chosen', 'Send chosen (0)', 'lr-dismiss-all', 'Dismiss all']);
+  // Beside Send chosen, and its description: the comments not chosen are dismissed with a Send.
+  const acts = (parts[1]!.children as FakeElement[]).map((node) => node.id || node.className);
+  assert.deepEqual(acts, ['muted', 'lr-send-chosen', 'lr-rest', 'lr-dismiss-all']);
+  const rest = parts[1]!.querySelector('#lr-rest')!;
+  assert.deepEqual([rest.className, rest.textContent, lr(page, 'send-chosen').getAttribute('aria-describedby')],
+    ['muted lr-rest', 'Sending dismisses the comments not chosen.', 'lr-rest']);
   // A summary that is empty reads "No note.".
   await emit(page, 'job', detail(job(), view({ summary: '' })));
   assert.equal(block(page).querySelector('.lr-note')!.textContent, 'No note.');
 });
 
-test('last review panel (LR4-2): Send posts the one id, Send chosen the ticked ids in the panel\'s order, Dismiss all every shown id, each with the view\'s iteration', async () => {
+test('last review panel (LR4-2): Send chosen posts the ticked ids in the panel\'s order with every shown id, Dismiss all every shown id, each with the view\'s iteration', async () => {
   const page = await openJob(detail(job(), view()));
-  lr(page, 'send:C2').click();
+  await tick(page, 'C3');
+  await tick(page, 'C1');
+  assert.equal(lr(page, 'send-chosen').textContent, 'Send chosen (2)');
+  // The line beside it still says what becomes of C2, the one not chosen.
+  assert.equal(panel(page).querySelector('#lr-rest')!.textContent, 'Sending dismisses the comments not chosen.');
+  lr(page, 'send-chosen').click();
   await page.flush();
-  assert.deepEqual(posted(page), [['api/jobs/app/T-1/last-review-send', { iteration: 1, ids: ['C2'] }]]);
+  assert.deepEqual(posted(page), [['api/jobs/app/T-1/last-review-send', { iteration: 1, ids: ['C1', 'C3'], shown_ids: ['C1', 'C2', 'C3'] }]]);
   posts(page)[0]!.respond(200, { ok: true, result: { state: 'working', queued: false } });
   await page.flush();
   assert.match(page.$('action-status').textContent, /Sent: the Implementer is working on it \(state working\)\./);
   assert.equal(page.$('toast-text').textContent, 'Comments sent');
 
-  await tick(page, 'C3');
-  await tick(page, 'C1');
-  assert.equal(lr(page, 'send-chosen').textContent, 'Send chosen (2)');
+  // A stale page: the server's review_changed, as it comes; nothing else is posted.
+  await tick(page, 'C2');
   lr(page, 'send-chosen').click();
   await page.flush();
-  assert.deepEqual(posted(page)[1], ['api/jobs/app/T-1/last-review-send', { iteration: 1, ids: ['C1', 'C3'] }]);
-  posts(page)[1]!.respond(200, { ok: true, result: { state: 'working', queued: true } });
+  assert.deepEqual(posted(page)[1], ['api/jobs/app/T-1/last-review-send', { iteration: 1, ids: ['C1', 'C2', 'C3'], shown_ids: ['C1', 'C2', 'C3'] }]);
+  posts(page)[1]!.respond(409, { ok: false, error: { code: 'review_changed', message: 'The last review of app/T-1 at iteration 1 shows other comments than the page did: reload the page.' } });
   await page.flush();
+  assert.match(page.$('action-status').textContent, /^review_changed: The last review of app\/T-1 at iteration 1 shows other comments/);
 
   lr(page, 'dismiss-all').click();
   await page.flush();
   assert.deepEqual(posted(page)[2], ['api/jobs/app/T-1/last-review-dismiss', { iteration: 1, ids: ['C1', 'C2', 'C3'] }]);
 });
 
-test('last review panel (LR4-3): while a Send is out every Send and Dismiss is off with a title; with say off Send is off with its reason and Dismiss on; with none chosen Send chosen is off', async () => {
+test('last review panel (LR4-3): while a Send is out Send chosen and Dismiss all are off with a title; with say off Send chosen is off with its reason and Dismiss all on; with none chosen Send chosen is off', async () => {
   const page = await openJob(detail(job(), view()));
-  lr(page, 'send:C1').click();
+  await tick(page, 'C1');
+  lr(page, 'send-chosen').click();
   await page.flush();
   const buttons = panel(page).querySelectorAll('[data-lr]');
-  assert.equal(buttons.length, 8);
+  assert.equal(buttons.length, 2);
   assert.deepEqual(buttons.map(offState), buttons.map(() => [true, LR_PENDING]));
   // A second click while it is out posts nothing.
-  lr(page, 'dismiss:C2').click();
+  lr(page, 'dismiss-all').click();
   await page.flush();
   assert.equal(posts(page).length, 1);
   // While it is out the outcome line is empty; the buttons' titles say why.
   assert.equal(page.$('action-status').textContent, '');
   posts(page)[0]!.respond(200, { ok: true, result: { state: 'needs_human', queued: false } });
   await page.flush();
-  assert.deepEqual(offState(lr(page, 'send:C1')), [false, null]);
+  assert.deepEqual(offState(lr(page, 'send-chosen')), [false, null]);
 
   const quiet = await openJob(noMessage(detail(job(), view())));
-  for (const id of ['C1', 'C2', 'C3']) {
-    assert.deepEqual(offState(lr(quiet, `send:${id}`)), [true, 'the job takes no message now.']);
-    assert.deepEqual(offState(lr(quiet, `dismiss:${id}`)), [false, null]);
-  }
+  await tick(quiet, 'C1');
   assert.deepEqual(offState(lr(quiet, 'send-chosen')), [true, 'the job takes no message now.']);
   assert.deepEqual(offState(lr(quiet, 'dismiss-all')), [false, null]);
 
@@ -231,7 +242,7 @@ test('last review panel (LR4-6): a jobs event that changes nothing it shows keep
   const second = block(page);
   assert.notEqual(second, first);
   assert.equal(panel(page).scrollTop, 40);
-  lr(page, 'send:C2').click();
+  lr(page, 'dismiss-all').click();
   await page.flush();
   assert.notEqual(block(page), second);
 });
@@ -268,20 +279,20 @@ test('last review panel (LR4-9): an unknown outcome turns Dismiss off with its r
   const hold = { detail: false };
   const page = await openJob(detail(job(), view()), hold);
   hold.detail = true;
-  lr(page, 'send:C1').click();
+  await tick(page, 'C1');
+  lr(page, 'send-chosen').click();
   await page.flush();
   posts(page)[0]!.fail();
   await page.flush();
   const unknown = "the last action's outcome is unknown; waiting for the current state.";
-  assert.deepEqual(offState(lr(page, 'dismiss:C2')), [true, unknown]);
   assert.deepEqual(offState(lr(page, 'dismiss-all')), [true, unknown]);
-  assert.deepEqual(offState(lr(page, 'send:C2')), [true, unknown]);
+  assert.deepEqual(offState(lr(page, 'send-chosen')), [true, unknown]);
 
   const quiet = await openJob(noMessage(detail(job(), view())));
-  assert.deepEqual(offState(lr(quiet, 'dismiss:C2')), [false, null]);
-  lr(quiet, 'dismiss:C2').click();
+  assert.deepEqual(offState(lr(quiet, 'dismiss-all')), [false, null]);
+  lr(quiet, 'dismiss-all').click();
   await quiet.flush();
-  assert.deepEqual(posted(quiet), [['api/jobs/app/T-1/last-review-dismiss', { iteration: 1, ids: ['C2'] }]]);
+  assert.deepEqual(posted(quiet), [['api/jobs/app/T-1/last-review-dismiss', { iteration: 1, ids: ['C1', 'C2', 'C3'] }]]);
 });
 
 // The board with these jobs (no job open; #board, as an empty hash shows the Home).

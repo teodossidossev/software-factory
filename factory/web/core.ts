@@ -171,14 +171,14 @@ interface PageState {
   streamLoad: object | null;
   streamEnd: boolean;
   jobMenu: boolean;
-  notes: Map<string, string>;
   stopSig: string | null;
   pending: Set<string>;
   outcomes: Map<string, Outcome | null>;
   drafts: Map<string, string>;
   unresolved: Map<string, { reason: string; refreshing: boolean; failed: boolean }>;
   doubts: Map<string, string>;
-  confirm: { action: string; key: string } | null;
+  // offer: the stop card's offer an Accept the risk… was opened on.
+  confirm: { action: string; key: string; offer?: string } | null;
   armed: { action: string; key: string } | null;
   remote: boolean;
   ticketAsk: { ticket: string; resolve: (confirmed: boolean) => void } | null;
@@ -241,13 +241,12 @@ const state: PageState = {
   // The Stream: the next line of events.jsonl to read (the last page's next, then each
   // live entries event's line + 1); the entries shown in order (a tool carries its joined result
   // as res) and the keys taken; the token of the page load under way; whether its last page came
-  // (StreamPage.end); the notes typed on ledger entries; what the stop block was last drawn from.
+  // (StreamPage.end); what the stop block was last drawn from.
   lastLine: 0,
   entries: [],
   seen: new Set(),
   streamLoad: null,
   streamEnd: false,
-  notes: new Map(),
   stopSig: null,
   // Actions, per job: "<action>\n<key>" while its request is out; the last outcome shown for the
   // job; the draft message; the job's unknown outcome until a current state is read after it,

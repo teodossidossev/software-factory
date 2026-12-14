@@ -7,8 +7,9 @@
 //   iteration it showed), in the record's order, as one message through say, the User's own (on a
 //   handed_over job, Ask for changes). While its say runs, <job dir>/last-review-send.json says what
 //   is being sent, and the job's runner refuses it where it takes the message unless the job still
-//   waits for the User at the same iteration (checkLastReviewSend). The ids are recorded sent only
-//   once say answered.
+//   waits for the User at the same iteration (checkLastReviewSend). Only once say answered, the ids
+//   are recorded sent and the page's other shown comments dismissed, in one write; the page names
+//   every comment it showed, and a Send is refused when the job shows other ones (review_changed).
 // - Dismiss (dismissShownComments): the ids recorded dismissed; they are no longer shown.
 // - The choices: iterations/NNN/last-review-choices.json, { sent: [{id, at}], dismissed: [{id, at}] },
 //   replaced atomically.
@@ -190,12 +191,18 @@ export const LAST_REVIEW_STATUS: Readonly<Record<string, number>> = { review_cha
 
 // The view the job shows now at the page's iteration and the comments the page chose, in the
 // record's order. Refused: the job shows no last review now (it moved on or never had one) or shows
-// one of another iteration than the page acted on (review_changed, a page older than the job); no
-// ids, an id given twice or not among the shown comments (invalid_content).
-async function chosen(jobs: ChoicesJobs, workspace: string, ticket: string, iteration: number, ids: string[], job: Job): Promise<LastReviewComment[]> {
+// one of another iteration than the page acted on (review_changed, a page older than the job); with
+// pageIds (a Send: every comment the page showed), those ids given twice, not holding every chosen id,
+// or not the very comments the job shows now (review_changed); no ids, an id given twice or not
+// among the shown comments (invalid_content).
+async function chosen(jobs: ChoicesJobs, workspace: string, ticket: string, iteration: number, ids: string[], job: Job, pageIds?: readonly string[]): Promise<LastReviewComment[]> {
   const view = await shownLastReview(jobs, job);
   if (view === null || view.iteration !== iteration) {
     throw new FactoryError('review_changed', `The job for ${workspace}/${ticket} shows no comments of a last review at iteration ${iteration}: reload the page.`);
+  }
+  const page = new Set(pageIds);
+  if (pageIds !== undefined && (page.size !== pageIds.length || ids.some((id) => !page.has(id)) || page.size !== view.comments.length || view.comments.some((item) => !page.has(item.id)))) {
+    throw new FactoryError('review_changed', `The last review of ${workspace}/${ticket} at iteration ${iteration} shows other comments than the page did: reload the page.`);
   }
   if (ids.length === 0) {
     throw new FactoryError('invalid_content', 'Choose at least one comment.');
@@ -211,25 +218,29 @@ async function chosen(jobs: ChoicesJobs, workspace: string, ticket: string, iter
   return view.comments.filter((item) => seen.has(item.id));
 }
 
-// The ids added to the iteration's choices as sent or dismissed, at the time now.
-async function recordChoices(jobs: ChoicesJobs, workspace: string, ticket: string, iteration: number, choice: keyof Choices, ids: string[]): Promise<void> {
+// The ids added to the iteration's choices as sent or dismissed, at the time now, in one write.
+async function recordChoices(jobs: ChoicesJobs, workspace: string, ticket: string, iteration: number, added: Partial<Record<keyof Choices, string[]>>): Promise<void> {
   const choices = await readChoices(jobs, workspace, ticket, iteration);
   const at = new Date().toISOString();
-  choices[choice] = [...choices[choice], ...ids.map((id) => ({ id, at }))];
+  for (const choice of ['sent', 'dismissed'] as const) {
+    choices[choice] = [...choices[choice], ...(added[choice] ?? []).map((id) => ({ id, at }))];
+  }
   await writeFileAtomic(choicesPath(jobs, workspace, ticket, iteration), Buffer.from(`${JSON.stringify(choices, null, 2)}\n`, 'utf8'));
 }
 
 // Send: in one step under the job's lock, the job read now (job), the page's ids checked against
-// the comments it shows at the page's iteration, their stored texts given to send (say) as one
-// message, and, once send answered, the ids recorded sent. A Dismiss waits for the whole step.
-// Refused without sending: the refusals of chosen, and a message over MAX_USER_MESSAGE_CHARS
+// the comments it shows at the page's iteration (picked.ids, among picked.shownIds: every comment the
+// page showed), their stored texts given to send (say) as one message, and, once send answered, in
+// one write the ids recorded sent and the other shown ones dismissed. A Dismiss waits for the whole
+// step. Refused without sending: the refusals of chosen, and a message over MAX_USER_MESSAGE_CHARS
 // (invalid_content). A refused or failed send records nothing; the sending file goes either way.
 export function sendShownComments<T>(
-  jobs: ChoicesJobs, workspace: string, ticket: string, iteration: number, ids: string[], job: () => Promise<Job>, send: (message: string) => Promise<T>,
+  jobs: ChoicesJobs, workspace: string, ticket: string, iteration: number, picked: { ids: string[]; shownIds: string[] }, job: () => Promise<Job>, send: (message: string) => Promise<T>,
 ): Promise<T> {
   return serialized(jobs.dir(workspace, ticket), async () => {
     const now = await job();
-    const comments = await chosen(jobs, workspace, ticket, iteration, ids, now);
+    const { ids, shownIds } = picked;
+    const comments = await chosen(jobs, workspace, ticket, iteration, ids, now, shownIds);
     const message = lastReviewMessage(iteration, comments);
     if (message.length > MAX_USER_MESSAGE_CHARS) {
       throw new FactoryError('invalid_content', `The chosen comments make a message of ${message.length} characters, at most ${MAX_USER_MESSAGE_CHARS}: send fewer at once.`);
@@ -244,7 +255,7 @@ export function sendShownComments<T>(
     } finally {
       await rm(sending, { force: true });
     }
-    await recordChoices(jobs, workspace, ticket, iteration, 'sent', comments.map((item) => item.id));
+    await recordChoices(jobs, workspace, ticket, iteration, { sent: comments.map((item) => item.id), dismissed: shownIds.filter((id) => !ids.includes(id)) });
     return answer;
   });
 }
@@ -260,7 +271,7 @@ export function dismissShownComments(
     await check();
     await rm(sendingPath(jobs, workspace, ticket), { force: true });
     const comments = await chosen(jobs, workspace, ticket, iteration, ids, await job());
-    await recordChoices(jobs, workspace, ticket, iteration, 'dismissed', comments.map((item) => item.id));
+    await recordChoices(jobs, workspace, ticket, iteration, { dismissed: comments.map((item) => item.id) });
     return { dismissed: comments.length };
   });
 }

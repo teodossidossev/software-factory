@@ -5,7 +5,10 @@ was last checked. The mechanics are in the [trust model](guide/trust-model.md); 
 found the gaps are in [audits/](audits/README.md). Update this file whenever a change moves a line
 between "protected" and "open", and after every audit.
 
-Last checked: 2026-12-14, the workflow arbiter's isolated session (SF-387, "The workflow arbiter
+Last checked: 2026-12-14, remote job confirmation (SF-443). npm test in factory/ passed, including
+the SF-126 remote-confirmation test in dashboard-actions.test.ts and the remote archive client test
+in merge-request-client.test.ts.
+Before it: 2026-12-14, the workflow arbiter's isolated session (SF-387, "The workflow arbiter
 sees only its request" below), on the host: Linux Mint 22.3, kernel 7.0.0-44-generic,
 bubblewrap 0.9.0, codex-cli 0.175.0 (npm under nvm, a node script reached through a link),
 Claude Code 2.1.341 (a native executable reached through a link). `workflow-arbiter-launch.test.ts`
@@ -348,8 +351,7 @@ refused), and the factory's test command passed in a sandbox without network on 
   - It listens on loopback only.
   - From another device it opens only through Tailscale, for the logins in
     `SF_DASHBOARD_REMOTE_LOGINS`.
-  - Approve, Retry, Create merge request, Merge, Archive and Merged — archive from there need the
-    ticket typed again.
+  - Approve, Retry, Create merge request and Merge from there need the ticket typed again.
   - A foreign web page cannot act on it, nor show it inside a frame to trick a click
     (`frame-ancestors 'none'`, `X-Frame-Options: DENY`).
   - No token is written to a log.
@@ -462,7 +464,9 @@ refused), and the factory's test command passed in a sandbox without network on 
   but a browser has channels a page's policy does not close everywhere (a WebRTC connection where
   `webrtc 'block'` is unknown, a DNS lookup). Open a company ticket's prototypes only in a browser
   you trust.
-- **A phone that is lost unlocked** opens the dashboard. The dangerous actions still need the
-  ticket typed. Keep the QR code with the token private.
+- **A phone that is lost unlocked** opens the dashboard. Archive and Merged — archive can run from
+  it without typing the ticket. Archive removes any kept worktree together with its uncommitted
+  changes. Restore brings back only the Task files. Only Approve, Retry, Create merge request and
+  Merge still need the job’s ticket typed. Keep the QR code with the token private.
 
 The full list of limits is in [The trust model: The limits](guide/trust-model.md#the-limits).

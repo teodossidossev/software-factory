@@ -728,7 +728,7 @@ test('mr client (SF-126): from another device (api/jobs remote: true) Merge… a
 
 test('mr client (SF-139): from another device the page asks for the ticket exactly for the detail\'s confirm_actions, the server\'s list; locally never', async () => {
   const opened = job('T-1', 'pushed', { mr: { host: 'github', number: 4, url: URL_1, state: 'open' } });
-  assert.deepEqual(CONFIRM_ACTIONS, ['approve', 'retry', 'archive', 'mr-create', 'mr-merge', 'merged-archive']);
+  assert.deepEqual(CONFIRM_ACTIONS, ['approve', 'retry', 'mr-create', 'mr-merge']);
   const merge = async (page: Page): Promise<void> => {
     page.$('mr-merge-button').click();
     page.$('confirm-ok').click();
@@ -775,5 +775,28 @@ test('mr client (SF-139): from another device the page asks for the ticket exact
   await status(local);
   assert.equal(local.document.getElementById('remote-confirm'), null);
   assert.deepEqual([posts(local, 'mr-merge').map((request) => request.body), posts(local, 'mr-status').map((request) => request.body)], [['{}'], ['{}']]);
+});
+
+test('mr client (SF-443): from another device Archive and Merged — archive submit on their own confirmation, as locally: no ticket typed, one POST with {}', async () => {
+  const pushed = job('T-1', 'pushed');
+  // Archive…: its inline confirmation, then Archive posts.
+  const archive = await open([pushed], '#app/T-1', true);
+  archive.$('job-archive').click();
+  await archive.flush();
+  assert.equal(posts(archive, 'archive').length, 0);
+  archive.$('confirm-ok').click();
+  await archive.flush();
+  assert.deepEqual(posts(archive, 'archive').map((request) => request.body), ['{}']);
+  assert.equal(archive.document.getElementById('remote-confirm'), null);
+
+  // Merged — archive: the first click arms it, the second within four seconds posts.
+  const merged = await open([pushed], '#app/T-1', true);
+  merged.$('merged-archive-button').click();
+  await merged.flush();
+  assert.equal(posts(merged, 'merged-archive').length, 0);
+  merged.$('merged-archive-button').click();
+  await merged.flush();
+  assert.deepEqual(posts(merged, 'merged-archive').map((request) => request.body), ['{}']);
+  assert.equal(merged.document.getElementById('remote-confirm'), null);
 });
 

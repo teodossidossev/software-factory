@@ -78,7 +78,7 @@ It is read when the job is ready, so a change applies to running jobs too.
 | You want to … | Button | Command | What happens |
 | --- | --- | --- | --- |
 | push it yourself | *I opened the MR myself* (after your push) | `sf handed-done my-app APP-12` | Commit (edit the message as you like), push from your IDE, open the merge request on the host. The factory marks the job `pushed` once `origin` has the branch with a commit that descends from the base; the job's page also notices your push by itself (it asks `origin` at most once a minute). Refused with `not_pushed` until then. |
-| say you merged it | **Merged — archive** (on the card and in the job's panel; also on a pushed job's Done card and page) | `sf handed-done my-app APP-12 --merged` | You merged the changes, any way: a merge request on the host, another branch name, straight into the main branch; the branch may already be deleted. Press it twice: the first click arms it ("Click again to archive"), a second click within 4 seconds runs it. The job is marked merged and archived in one step, without the factory asking `origin` or the host: the commit template and the prefilled message go from your checkout as after a push, the worktree goes and the Task file moves to the archive. Your branch, commits and edits stay, and no branch is deleted anywhere. From another device you type the ticket to confirm. |
+| say you merged it | **Merged — archive** (on the card and in the job's panel; also on a pushed job's Done card and page) | `sf handed-done my-app APP-12 --merged` | You merged the changes, any way: a merge request on the host, another branch name, straight into the main branch; the branch may already be deleted. Press it twice: the first click arms it ("Click again to archive"), a second click within 4 seconds runs it. The job is marked merged and archived in one step, without the factory asking `origin` or the host: the commit template and the prefilled message go from your checkout as after a push, the worktree goes and the Task file moves to the archive. Your branch, commits and edits stay, and no branch is deleted anywhere. From another device the same two clicks confirm it; no ticket is typed. |
 | let the factory push | **Approve…** | `sf approve my-app APP-12` | Without a commit of yours, the factory pushes its own commit and moves your branch to it ("Pushed the factory's commit …"); your uncommitted edits stay local and are not pushed. With your own commits on top of the base, it pushes the branch as it is ("Pushed your commit …"). |
 | have the factory push and open the MR | **Create merge request** | `sf mr create my-app APP-12` | The push, then the merge request on GitHub or GitLab (below). |
 | ask the Implementer for changes | **Ask for changes** (the composer's Send) | `sf say my-app APP-12 "<message>"` | Your edits go back into the job (below), and a new turn starts. |
@@ -228,10 +228,12 @@ text"); edit the commit message in your IDE instead. After the push it is read-o
   `git push origin --delete APP-12-…`.
 - **Archive** on every Done card (pushed, aborted or failed) and on the job's page asks first
   ("Archive the job: its worktree is removed and it leaves the board. The branch and its commits
-  stay."), then does what `sf reset` does: it ends the session, removes the worktree and archives
-  the job record. While the ticket's Task file is active it also moves the Task file (and its
-  images) to `.software-factory/archive/`; Restore brings it back from the *Archived* drawer. The
-  branch and its commits are never touched. From another device it asks you to type the ticket.
+  stay."), then does what `sf reset` does: it ends the session, removes a kept worktree together
+  with its uncommitted changes and archives the job record. While the ticket's Task file is active
+  it also moves the Task file (and its MR text and images) to `.software-factory/archive/`;
+  Restore in the *Archived* drawer brings back only those Task files, and the job record stays
+  archived. The branch and its commits are never touched. From another device the same Archive
+  button confirms it; no ticket is typed.
 - **A merged job leaves by itself.** A minute after `sf serve` starts and then every 10 minutes,
   the factory looks at every pushed job and every handed-over job, and archives as Archive does the
   ones it finds merged, after recording `merged_on_target` in the job's history:

@@ -69,8 +69,9 @@ const SETTLE_BODY = z.union([
   z.strictObject({ id: z.string(), decision: z.enum(DECISIONS), note: z.string().optional() }),
   z.strictObject({ offer_id: z.string(), selected_ids: z.array(z.string()), note: z.string().optional() }),
 ]);
-// The routes that can push or merge, Merged — archive and Archive take the ticket beside their
-// other keys; the local port ignores it.
+// An optional string beside a route's other keys. The routes that can push or merge (confirm: true)
+// need it equal to the job's ticket on the remote port; the local port ignores it. Archive and
+// Merged — archive accept and ignore it on both ports (an older page may still send the ticket).
 const CONFIRM = { confirm: z.string().optional() };
 
 export const POST_ROUTES = {
@@ -134,9 +135,9 @@ export const POST_ROUTES = {
   // The Archive of a Done card or job page: a finished job leaves the board as with sf reset (the
   // history is archived, a kept worktree removed, the branch and its commits untouched), and its Task
   // file goes to the archive while it is active (Setup's ticket archive, through the Execution). A live
-  // job is refused (invalid_state). It ends the job without asking origin, so the remote port asks for the ticket.
+  // job is refused (invalid_state).
   archive: job({
-    shape: '{"confirm"?: string}', body: z.strictObject(CONFIRM), confirm: true, refresh: 'jobs',
+    shape: '{"confirm"?: string}', body: z.strictObject(CONFIRM), refresh: 'jobs',
     call: (actions, _queue, [w, t]) => actions.archiveFinished(w, t),
   }),
   // sf mr create, merge and status. The Execution announces an opened or merged merge
@@ -164,13 +165,13 @@ export const POST_ROUTES = {
   }),
   // sf handover, takeback and handed-done: the Execution refuses any state but ready_for_human_review
   // (handover) and handed_over (the others). Merged — archive (sf handed-done --merged) takes a
-  // handed_over or pushed job: it marks the job merged and archives it without asking origin, so
-  // the remote port asks for the ticket; the job leaves every page.
+  // handed_over or pushed job: it marks the job merged and archives it without asking origin; the
+  // job leaves every page.
   handover: job({ ...EMPTY, command: 'handover', call: (actions, _queue, [w, t]) => actions.handover(w, t) }),
   takeback: job({ ...EMPTY, command: 'takeback', call: (actions, _queue, [w, t]) => actions.takeback(w, t) }),
   'handed-done': job({ ...EMPTY, command: 'handed-done', call: (actions, _queue, [w, t]) => actions.handedDone(w, t) }),
   'merged-archive': job({
-    shape: '{"confirm"?: string}', body: z.strictObject(CONFIRM), confirm: true, refresh: 'jobs', command: 'handed-done',
+    shape: '{"confirm"?: string}', body: z.strictObject(CONFIRM), refresh: 'jobs', command: 'handed-done',
     call: (actions, _queue, [w, t]) => actions.markMerged(w, t),
   }),
   // The Merge request screen: the MR title and text, and the branch and the base when they

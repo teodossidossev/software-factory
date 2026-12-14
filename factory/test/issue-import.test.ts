@@ -54,7 +54,7 @@ Use semicolons.
 
 </issue>
 
-The issue has 1 image not attached to this ticket. Ask the user to paste it on the ticket's page (its Images card) before you rely on it:
+The issue has 1 image not attached to this ticket. Ask the user to paste it on the ticket's page (its Screenshots card) before you rely on it:
 - mockup.png: https://example.atlassian.net/rest/api/3/attachment/content/10001
 `;
 
@@ -437,7 +437,7 @@ test('II-8: issueRequest cleans, marks and lists', () => {
   assert.equal(listed.images.length, MAX_LISTED_IMAGES);
   assert.deepEqual(listed.images[0], { name: 'elsewhere', url: null });
   assert.deepEqual(listed.images[1], { name: 'shot-0.PNG', url: `https://${SITE}/rest/api/3/attachment/content/0` });
-  assert.ok(listed.request.includes('The issue has 23 images not attached to this ticket. Ask the user to paste them on the ticket\'s page (its Images card) before you rely on them:\n- elsewhere\n- shot-0.PNG: https://'));
+  assert.ok(listed.request.includes('The issue has 23 images not attached to this ticket. Ask the user to paste them on the ticket\'s page (its Screenshots card) before you rely on them:\n- elsewhere\n- shot-0.PNG: https://'));
   assert.ok(listed.request.endsWith('- shot-18.PNG: https://example.atlassian.net/rest/api/3/attachment/content/18\n- and 3 more\n'));
   assert.ok(!listed.request.includes('spec.pdf'));
   const spaced = issueRequest(KEY, SITE, issue({ attachments: [{ filename: 'a.gif', mime_type: '', url: `https://${SITE}/x y` }, { filename: 'b.gif', mime_type: '', url: `https://${SITE}/${'z'.repeat(500)}` }] }), same);

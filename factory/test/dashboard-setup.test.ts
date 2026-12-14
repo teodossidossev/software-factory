@@ -55,9 +55,9 @@ test('dashboard setup: the reads, the method rules per path and the token; nothi
     const tickets = await fetchRaw(new URL('api/tickets', base));
     assert.equal(tickets.status, 200);
     const rows = JSON.parse(tickets.body).tickets;
-    assert.deepEqual(Object.keys(rows[0]).sort(), ['attachments', 'base', 'conversation', 'draft', 'job', 'lands_after', 'owner', 'planner_waiting_since', 'planning_chat', 'queue_error', 'queue_force', 'queue_position', 'queue_reason', 'queue_retry', 'request', 'ticket', 'title', 'workspace']);
+    assert.deepEqual(Object.keys(rows[0]).sort(), ['attachments', 'base', 'conversation', 'draft', 'job', 'lands_after', 'owner', 'planner_waiting_since', 'planning_chat', 'queue_error', 'queue_force', 'queue_position', 'queue_queued_at', 'queue_reason', 'queue_retry', 'request', 'ticket', 'title', 'workspace']);
     // SF-071: without a run queue, no ticket is queued and the payload's queue is null.
-    assert.deepEqual([rows[0].queue_position, rows[0].queue_error, JSON.parse(tickets.body).queue], [null, null, null]);
+    assert.deepEqual([rows[0].queue_position, rows[0].queue_error, rows[0].queue_queued_at, JSON.parse(tickets.body).queue], [null, null, null, null]);
     assert.deepEqual([rows[1].draft, rows[1].job], [false, 'pushed']);
     // SF-084: each ticket's lands_after as the setup lists it, and the live jobs' as job_lands_after.
     assert.deepEqual(rows[0].lands_after, []);
@@ -323,11 +323,14 @@ test('dashboard ticket page (SF-081): the page payload of a skeleton and of a wr
   await withDashboard('dash-ticket-page', fake, async (dashboard) => {
     const base = dashboard.url;
     const skeleton = JSON.parse((await fetchRaw(new URL('api/tickets/app/T-1/page', base))).body);
-    assert.deepEqual(Object.keys(skeleton), ['ticket', 'task', 'plan', 'check', 'check_rounds', 'check_usd', 'check_usd_complete', 'check_round_list', 'history', 'plan_approved_at', 'queue', 'planner_session', 'prototypes']);
+    assert.deepEqual(Object.keys(skeleton), ['ticket', 'task', 'check_automatic', 'plan', 'check', 'check_rounds', 'check_usd', 'check_usd_complete', 'check_round_list', 'history', 'plan_approved_at', 'queue', 'planner_session', 'prototypes']);
     assert.equal(skeleton.plan_approved_at, null);
     assert.deepEqual([skeleton.ticket.ticket, skeleton.ticket.draft, skeleton.ticket.conversation.message], ['T-1', true, ticketConversation('app', 'T-1')]);
-    assert.deepEqual(skeleton.task, { text: draftContent('T-1', 'Skeleton', 'main'), sha256: taskSha256(draftContent('T-1', 'Skeleton', 'main')), jira_source: null });
-    assert.deepEqual(skeleton.plan, { starts_from: 'main', files: [], scoped: false, waits_for: [] });
+    // SF-427: the file's modification time; without the automatic checks, check_automatic is false.
+    assert.deepEqual(skeleton.task, { text: draftContent('T-1', 'Skeleton', 'main'), sha256: taskSha256(draftContent('T-1', 'Skeleton', 'main')), mtime: setup.mtime, jira_source: null });
+    assert.equal(skeleton.check_automatic, false);
+    // SF-427: size, kind and points (null without the key).
+    assert.deepEqual(skeleton.plan, { starts_from: 'main', files: [], scoped: false, waits_for: [], size: 'medium', kind: 'change', points: null });
     // Without the Task checks there is no check; the queue is SF-071's; nothing recorded, the
     // fixture's job of T-1 read from the state directory. Without the dashboard's planner there is
     // no planner session, and without its prototypes folder no prototypes.
@@ -351,6 +354,7 @@ test('dashboard ticket page (SF-081): the page payload of a skeleton and of a wr
         { ticket: 'T-1', state: 'merged', merged: true }, { ticket: 'T-3', state: 'pushed', merged: false }, { ticket: 'T-4', state: 'running', merged: false },
         { ticket: 'T-5', state: 'planned', merged: false }, { ticket: 'T-6', state: 'missing', merged: false }, { ticket: 'web/W-1', state: 'planned', merged: false },
       ],
+      size: 'medium', kind: 'change', points: null,
     });
 
     // Not in the tickets list (a live job's ticket, an unknown one), bad names, a query, more
@@ -694,7 +698,8 @@ test('dashboard ticket page (SF-081) through the real Setup: the history and the
     assert.equal(result(await act(base, 'api/tickets/app/T-1/task', { content: plan, sha256: skeleton.task.sha256 })).sha256, taskSha256(plan));
     assert.equal(await readFile(join(repo, '.software-factory', 'T-1.md'), 'utf8'), plan);
     const saved = await pageOf();
-    assert.deepEqual(saved.task, { text: plan, sha256: taskSha256(plan), jira_source: null });
+    assert.deepEqual({ ...saved.task, mtime: typeof saved.task.mtime }, { text: plan, sha256: taskSha256(plan), mtime: 'string', jira_source: null });
+    assert.ok(!Number.isNaN(Date.parse(saved.task.mtime)));
     assert.deepEqual(saved.history.map((entry: { text: string }) => entry.text), ['Edited by you', 'Created by you']);
     // A checked plan: the check of this version; a save makes it stale.
     assert.deepEqual(saved.check_round_list, []);
@@ -1378,5 +1383,37 @@ test('dashboard engine: GET api/workspaces/<ws>/engine inspects with repeated ca
     } else {
       process.env.SF_CONFIG_DIR = previous;
     }
+  }
+});
+
+test('dashboard ticket page (SF-427): check_automatic is the workspace\'s AutoChecks answer (false when it fails); the plan carries size, kind and points, invalid points as null', async () => {
+  const setup = fakeSetup([workspaceRow('app'), workspaceRow('web')], [ticketRow('app', 'T-1', 'Sized', false), ticketRow('web', 'W-1', 'Odd', false)]);
+  setup.texts.set('app/T-1', '---\nticket: T-1\ntitle: Sized\nbase: main\nsize: complex\nkind: cleanup\npoints: 8\n---\n\n# T-1\n');
+  setup.texts.set('web/W-1', '---\nticket: W-1\ntitle: Odd\nbase: main\nsize: huge\nkind: other\npoints: 7\n---\n\n# W-1\n');
+  const asked: string[] = [];
+  const autoChecks = {
+    automatic: async (workspace: string): Promise<boolean> => {
+      asked.push(workspace);
+      if (workspace === 'web') {
+        throw new Error('the registry cannot be read');
+      }
+      return true;
+    },
+  };
+  const store = await fixture('dash-ticket-auto');
+  const dashboard = await startDashboard(0, store.state, store.jobs, fakeActions(), setup, { autoChecks });
+  const errors = console.error;
+  const logged: unknown[] = [];
+  console.error = (...args: unknown[]) => void logged.push(args[0]);
+  try {
+    const sized = JSON.parse((await fetchRaw(new URL('api/tickets/app/T-1/page', dashboard.url))).body);
+    assert.deepEqual([sized.check_automatic, sized.plan.size, sized.plan.kind, sized.plan.points], [true, 'complex', 'cleanup', 8]);
+    const odd = JSON.parse((await fetchRaw(new URL('api/tickets/web/W-1/page', dashboard.url))).body);
+    assert.deepEqual([odd.check_automatic, odd.plan.size, odd.plan.kind, odd.plan.points], [false, 'medium', 'change', null]);
+    assert.deepEqual(asked, ['app', 'web']);
+    assert.equal((logged[0] as Error).message, 'the registry cannot be read');
+  } finally {
+    console.error = errors;
+    await dashboard.close();
   }
 });

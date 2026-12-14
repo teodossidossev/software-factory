@@ -124,19 +124,7 @@ function renderJobTools(): void {
   }
 }
 
-// Why Send or Dismiss of the planner's suggestion is off, or '': either one's request out keeps both
-// off; Send takes what say takes (the note goes as the user's message).
-function plannerAvailability(action: 'suggestion-send' | 'suggestion-dismiss', job: JobRow): string {
-  for (const other of ['suggestion-send', 'suggestion-dismiss']) {
-    if (state.pending.has(pendingId(other, keyOf(job)))) {
-      return PENDING_REASONS[other] ?? '';
-    }
-  }
-  return action === 'suggestion-send' ? availability('say', job) : '';
-}
-
-// The planner block, right after the composer's sentence: the planner's suggestion while it
-// is shown, as plain text, with Send (the note as the user's message) and Dismiss; Discuss the result
+// The planner block, right after the composer's sentence: Discuss the result
 // (the ChatGPT link, or the message to copy; for a ticket Claude Code plans, jobPlannerControls'
 // session link or start) while the job waits for the user; Open the planning chat
 // and its field. A ready job's Discuss and field are in its ready panel instead. Every href is
@@ -152,30 +140,6 @@ function renderPlanner(job: JobRow | null): void {
   }
   const key = keyOf(job);
   const content: HTMLElement[] = [];
-  const suggestion = planner.suggestion;
-  if (suggestion !== null && typeof suggestion.note === 'string') {
-    const box = el('div', 'planner-suggestion');
-    box.id = 'planner-suggestion';
-    const note = el('p', 'planner-note', suggestion.note);
-    const send = button('btn primary', 'Send', { act: 'suggestion-send' });
-    send.id = 'suggestion-send-button';
-    const sendOff = plannerAvailability('suggestion-send', job);
-    send.disabled = sendOff !== '';
-    if (sendOff !== '') {
-      send.setAttribute('title', sendOff);
-    }
-    const dismiss = button('btn', 'Dismiss', { act: 'suggestion-dismiss' });
-    dismiss.id = 'suggestion-dismiss-button';
-    const dismissOff = plannerAvailability('suggestion-dismiss', job);
-    dismiss.disabled = dismissOff !== '';
-    if (dismissOff !== '') {
-      dismiss.setAttribute('title', dismissOff);
-    }
-    const buttons = el('div', 'planner-acts');
-    buttons.append(send, dismiss);
-    box.append(el('b', 'planner-title', 'Planner suggests changes'), note, buttons);
-    content.push(box);
-  }
   const links = el('div', 'planner-links');
   const discuss = planner.discuss;
   // A ready job's Discuss and field are in its panel's More ▾.
@@ -758,11 +722,9 @@ function jobMenuKeys(event: KeyboardEvent, target: HTMLElement | null): boolean 
 
 // The composer's own buttons, which composerAct handles: the planner block's, the planning chat
 // link's and the ready panel's toggles.
-const COMPOSER_ACTS: readonly string[] = ['suggestion-send', 'suggestion-dismiss', 'planner-copy', 'planner-discuss', 'chat-save', 'chat-remove', 'ask', 'chat-open'];
+const COMPOSER_ACTS: readonly string[] = ['planner-copy', 'planner-discuss', 'chat-save', 'chat-remove', 'ask', 'chat-open'];
 
-// The planner block's buttons: Send posts the sha256 of the suggestion the page shows (the server
-// sends its stored note only while it is that one), Dismiss removes it; Copy puts the message for
-// the planner on the clipboard; Discuss the result starts the planner on the result
+// The planner block's buttons: Copy puts the message for the planner on the clipboard; Discuss the result starts the planner on the result
 // (jobPlannerDiscuss); Save and Remove of the planning chat link. The ready panel's Ask
 // for a change and Planning chat link… open and close the box and the field, the focus in what
 // opened or back on what opened it.
@@ -779,12 +741,6 @@ function composerAct(action: string, job: JobRow): void {
     const focus = action === 'ask' ? $(opened ? 'msg' : 'ask-button')
       : opened ? $('job-chat-input') : document.querySelector<HTMLElement>('#ready-panel [data-homenu]');
     focus?.focus();
-  } else if (action === 'suggestion-send' || action === 'suggestion-dismiss') {
-    const suggestion = planner?.suggestion ?? null;
-    if (suggestion === null || plannerAvailability(action, job) !== '') {
-      return;
-    }
-    void run(action, key, action === 'suggestion-send' ? { sha256: suggestion.sha256 } : {});
   } else if (action === 'planner-copy') {
     const message = planner?.discuss?.message;
     if (typeof message === 'string') {

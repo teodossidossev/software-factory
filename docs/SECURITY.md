@@ -5,7 +5,12 @@ was last checked. The mechanics are in the [trust model](guide/trust-model.md); 
 found the gaps are in [audits/](audits/README.md). Update this file whenever a change moves a line
 between "protected" and "open", and after every audit.
 
-Last checked: 2026-12-14, the workflow agent guards ("A workflow job's agents run guarded" below):
+Last checked: 2026-12-14, the planner's suggestion removed (SF-427, "The planner cannot change a
+running job through the dashboard" below). The MCP endpoint lists no `suggest_changes`, a call of
+it is refused and writes nothing, and `suggestion-send` and `suggestion-dismiss` answer an empty 404
+whatever the method (planner.test.ts, planner-flow.test.ts, smoke.test.ts and
+dashboard-actions.test.ts).
+Before it: 2026-12-14, the workflow agent guards ("A workflow job's agents run guarded" below):
 the role mounts that hide the settings, the state and the provider homes, the single-file write
 grant of the approved Task, the private scratch with read-only host credentials, and the launch
 that fails closed before any provider starts.
@@ -301,18 +306,19 @@ refused), and the factory's test command passed in a sandbox without network on 
   them. `read_job` returns a job's Report and the reviews' items, read only from the job's own
   directory, with the real paths of its worktree and of the checkout replaced (`<worktree>`,
   `<checkout>`).
-- **The planner can only propose a change.** `suggest_changes` stores one note and starts nothing;
-  only your Send on the dashboard sends it, and only the note the page showed (its SHA-256 is
-  checked, so a note the planner replaced meanwhile is never sent unread). A note is refused unless
-  the job waits for you, and is bounded at 4000 characters. The planning chat link is only ever a
+- **The planner cannot change a running job through the dashboard.** No MCP tool gives the
+  Implementer a message or stores one for it (`suggest_changes` is gone, SF-427), and the dashboard
+  has no route that sends a planner's note: only the messages you write and send reach the
+  Implementer. A `planner-suggestion.json` an older factory left in a job directory is never read.
+  The planning chat link is only ever a
   `https://chatgpt.com/` link or a Claude planner session link in exactly the form the factory
   makes, `https://claude.ai/code/` and one id of 1 to 128 letters, digits, `_` or `-`, nothing
   before or after (no other scheme, case, host, subdomain, port, credentials, path, query or
   fragment; no other claude.ai page, so the field is no open redirect). It is checked when it is
   saved and again before the page links it, and is opened only by your click.
 - **Only the messages you sent count as yours.** Each prompt records who sent it when it is
-  written: your own words (`sf say`, a quick fix, a Resume with a message) and a planner note or
-  last review comments you chose to Send are yours; everything the factory sends by itself is its
+  written: your own words (`sf say`, a quick fix, a Resume with a message) and last review
+  comments you chose to Send are yours; everything the factory sends by itself is its
   own, whatever its text. Only yours reach the reviewers as your decisions, count as evidence for
   a contest and go to the Explainer, so a Report or a repository rule file that imitates the
   factory's prompt is never read as you. Inside the reviewers' `<user_decisions>`, a closing

@@ -120,7 +120,7 @@ function jobRow(ticket: string, title: string, state: JobState, extra: Partial<J
     workspace: WS, ticket, title, branch: `${ticket}-fixture`, base: 'main', continues: null, state, iteration: 1, updated_at: at('11:00'), created_at: at('09:00'),
     error: null, worktree: null, prepared_commit: null, fixes: 0, gate_fixes: 0, gate_tokens: 0, files: 1, mr: null, mr_host: { host: 'github', reason: null },
     paused: null, limit: null, task_changed: false, turn_limit: null, handover: null, handoff_skipped: null, claude_review: false, progress: null,
-    stop_code: null, stop_kind: null, stop_group: null, actions: [], availability: {}, home_user_only: false, planner: { owner: 'claude_code', chat: null, discuss: null, suggestion: null },
+    stop_code: null, stop_kind: null, stop_group: null, actions: [], availability: {}, home_user_only: false, planner: { owner: 'claude_code', chat: null, discuss: null },
     cost_usd: 1.25, review: 'clean', now: null, tool_calls: 12, stop: null, last_review: null, ...extra,
   };
 }
@@ -194,12 +194,12 @@ const PLANNED: TicketRow = {
   workspace: WS, ticket: 'SF-4', title: 'Fixture planned ticket', base: 'main', draft: false, owner: 'claude_code', planning_chat: null, job: null, lands_after: [],
   attachments: [], conversation: { message: 'Plan SF-4.', url: null },
   check: { state: 'ready', check_reason: null, stale: false, running: false, blockers: 0, majors: 0, start_note: null },
-  queue_position: null, queue_error: null, queue_reason: null, queue_force: false, queue_retry: null, planner_waiting_since: null,
+  queue_position: null, queue_error: null, queue_reason: null, queue_force: false, queue_retry: null, planner_waiting_since: null, queue_queued_at: null,
 };
 
 const TICKETS: TicketsPayload = {
   tickets: [PLANNED], archived: [], job_lands_after: [], chains: [],
-  queue: { max_running: 3, running: 1, held: false, hold_reason: null, next: null, on_limit: 'resume-then-queue', limit_hold: null, manual_hold: false },
+  queue: { max_running: 3, running: 1, queued_total: 0, held: false, hold_reason: null, next: null, on_limit: 'resume-then-queue', limit_hold: null, manual_hold: false },
 };
 
 const HEALTH: HealthCheck[] = [{ label: 'Runners', status: 'ok', detail: 'Every runner answers.', since: at('08:00') }];
@@ -301,11 +301,11 @@ const FILE_BEFORE: FileVersion = { kind: 'text', text: '// The greeting.\nexport
 const FILE_AFTER: FileVersion = { kind: 'text', text: '// The greeting.\nexport const greeting = "hello, whole world";\n' };
 
 const TICKET_PAGE: TicketPage = {
-  ticket: PLANNED, task: { text: TASK_TEXT, sha256: 'f'.repeat(64), jira_source: null },
-  plan: { starts_from: 'main', files: [{ path: 'src/greeting.ts', sensitive: false }], scoped: true, waits_for: [] },
+  ticket: PLANNED, task: { text: TASK_TEXT, sha256: 'f'.repeat(64), mtime: at('08:00'), jira_source: null }, check_automatic: true,
+  plan: { starts_from: 'main', files: [{ path: 'src/greeting.ts', sensitive: false }], scoped: true, waits_for: [], size: 'small', kind: 'change', points: 2 },
   check: { check: { status: 'checked', output: { paraphrase: 'The planned ticket of the fixture.', findings: [], files: [{ path: 'src/greeting.ts', action: 'modify' }], verdict: 'ready' }, error: null, model: null, cost_usd: 0.4, ended_at: at('08:30') }, stale: false, running: false, check_reason: null },
   check_rounds: 1, check_usd: 0.4, check_usd_complete: true, check_round_list: [{ ended_at: at('08:30'), mode: 'full', verdict: 'ready', cost_usd: 0.4 }],
-  history: [{ ts: at('08:00'), text: 'Task file written.' }], plan_approved_at: null, planner_session: null, prototypes: [],
+  history: [{ ts: at('08:30'), kind: 'checked', by: 'factory', text: 'Checked: ready' }, { ts: at('08:00'), kind: 'created', by: 'context_owner', text: 'Task file written.' }], plan_approved_at: null, planner_session: null, prototypes: [],
 };
 
 // ---------- Goals and Stats: two weeks of the same tickets, costs and runs ----------

@@ -62,8 +62,8 @@ export function conversationUrl(message: string): string {
 
 // The message that opens the conversation about a job's result while the job waits for the User:
 // the connector (for claude_code, the software-factory MCP server), guide, the Task file with
-// read_file, the latest Report and reviews with read_job, a short summary, the discussion, and the
-// change proposed with suggest_changes, which the User sends or dismisses on the dashboard.
+// read_file, the latest Report and reviews with read_job, a short summary and the discussion; the
+// User gives the Implementer the agreed change on the dashboard (the planner proposes none there).
 export function resultConversation(workspace: string, ticket: string, owner: TicketOwner = 'chatgpt'): string {
   return (
     `${connection(owner)} Call guide. ` +
@@ -71,8 +71,7 @@ export function resultConversation(workspace: string, ticket: string, owner: Tic
     `Read the Task file with read_file (workspace "${workspace}", path ".software-factory/${ticket}.md"), ` +
     `then the job's latest Report and reviews with read_job (workspace "${workspace}", ticket "${ticket}"). ` +
     'Tell me in a few lines what was built, what the reviewers found and what is open, then discuss with me what should change. ' +
-    `When we agree, propose the change with suggest_changes (workspace "${workspace}", ticket "${ticket}", note): ` +
-    'one note to the Implementer, written as I would write it. I read it on the dashboard and send it or dismiss it. ' +
+    'When we agree, I give the Implementer the change myself. ' +
     'The Task file cannot be rewritten while the job is live. You do not start, review or approve jobs.'
   );
 }

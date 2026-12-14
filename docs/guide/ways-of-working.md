@@ -143,8 +143,9 @@ You like to think a ticket through in ChatGPT; the factory runs locally.
 2. Start the factory with `npm start` (`sf up`): `sf serve`, the tunnel and the dashboard. Check
    `sf info`: `tunnel` should say `ready`.
 3. **New ticket** on the dashboard: workspace, key, title, your words, any screenshots.
-4. On the ticket's page press **Open the ChatGPT conversation ↗**. ChatGPT gets the first message
-   with your words and the instructions; press Enter if it is not sent.
+4. On the ticket's page press **Plan ↗** in the Planning block. ChatGPT gets the first message
+   with your words and the instructions; press Enter if it is not sent. (When the message is too
+   long for a link, **Plan** copies it: paste it into a new ChatGPT conversation.)
 5. Discuss. ChatGPT reads the repository and the images through the connector, proposes the plan,
    writes the Task file with `write_task`, waits for the automatic Task check, fixes it, and tells
    you it is ready.

@@ -184,7 +184,6 @@ interface TicketEditor {
   saved: string;
   sha256: string;
   tab: 'edit' | 'preview';
-  showPara: boolean;
   edited: boolean;
   conflict: boolean;
   // An Approve plan refused with task_changed: what the page says of it until a Reload; false without one.
@@ -198,24 +197,24 @@ interface TicketEditor {
 
 // What the page keeps per ticket while the dashboard is open: the editor's text, the text and the
 // sha256 of the version it started from (Save sends it; another version on disk is task_changed),
-// the tab, whether the paraphrase is shown whole, whether this page saved it, and a conflict.
+// the tab, whether this page saved it, and a conflict.
 const TK: Record<string, TicketEditor> = {};
-// The words of a finding's kind and of a dependency's state.
-const KIND_WORD: Readonly<Record<string, string>> = { decision: 'needs a decision', contradiction: 'contradicts itself', missing: 'something is missing', overreach: 'does more than asked', unclear: 'unclear' };
+// The words of a finding's kind and severity, and of a dependency's state.
+const KIND_WORD: Readonly<Record<string, string>> = { decision: 'Needs a decision', contradiction: 'Contradicts itself', missing: 'Something is missing', overreach: 'Does more than asked', unclear: 'Unclear' };
+const SEVERITY_WORD: Readonly<Record<string, string>> = { blocker: 'Blocker', major: 'Major', nit: 'Note' };
 const WAIT_WORD: Readonly<Record<string, string>> = { merged: 'merged', pushed: 'pushed, not merged yet', running: 'running', planned: 'planned, not started', missing: 'unknown ticket' };
 const waitWord = (stateName: string): string => WAIT_WORD[stateName] ?? WAIT_WORD.missing ?? '';
-// The help line of each card of the page.
+// The help lines of the page.
 const TK_HELP = {
   base: 'The job\'s branch is created from this branch. A feature branch when this ticket needs work that is not merged yet.',
-  files: 'The files the job is expected to create, change or delete. A change to a file outside this list needs your OK before it can ship. 🔒 marks a sensitive file (build, CI, packages, credentials) the ticket is allowed to change.',
+  files: 'A change to a file outside this list needs your OK before it can ship.',
   noList: 'No list: the job may change any file, and nothing is checked.',
   lock: '🔒 marks a sensitive file (build, CI, packages, credentials) the ticket is allowed to change.',
-  waits: 'These tickets should be merged before this one starts; Start now still starts it.',
-  noWaits: 'Nothing: it can start now.',
   check: 'A read-only session (Claude, Codex or both, as the workspace\'s Workflow chooses) reads only this plan and the code, and says whether an Implementer could build it without making a design decision of its own. About $0.50 when Claude checks. It only advises.',
-  history: 'What happened to this plan.',
-  images: (ticket: string): string => `Screenshots for the plan: PNG, JPEG, WebP or GIF, at most 5 MB each and 10 per ticket. The Context owner reads them with read_attachment; the Task file refers to one as ![what it shows](${ticket}/<name>).`,
+  images: (ticket: string): string => `PNG, JPEG, WebP or GIF, at most 5 MB each and 10 per ticket. The Context owner reads them with read_attachment; the Task file refers to one as ![what it shows](${ticket}/<name>).`,
 };
+// The history kinds that record a version of the Task file (the Written stage counts them).
+const TK_VERSION_KINDS: readonly string[] = ['created', 'written', 'edited', 'fix_added', 'revised'];
 // "Nov 5, 14:03" of a timestamp, in the browser's time (the prototype's day); empty without one.
 const day = (ts: unknown): string => (typeof ts === 'string' && !Number.isNaN(Date.parse(ts))
   ? new Date(ts).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }) : '');
@@ -230,7 +229,7 @@ function tkState(key: string): TicketEditor {
   let s = TK[key];
   if (s === undefined) {
     const task = tkData()?.task ?? { text: '', sha256: '' };
-    s = { text: task.text, saved: task.text, sha256: task.sha256, tab: 'preview', showPara: false, edited: false, conflict: false, approveConflict: false, refreshed: null, refreshSha: null };
+    s = { text: task.text, saved: task.text, sha256: task.sha256, tab: 'preview', edited: false, conflict: false, approveConflict: false, refreshed: null, refreshSha: null };
     TK[key] = s;
   }
   return s;
@@ -246,8 +245,15 @@ function tkHistory(): TicketPage['history'] {
 const tkRow = (): TicketEntry | null => ticketByKey(ui.ticket) ?? tkData()?.ticket ?? null;
 const tkDirty = (s: TicketEditor): boolean => s.text !== s.saved;
 const tkChecking = (key: string, view: CheckView | null): boolean => state.setupPending.has(`check:${key}`) || view?.running === true;
-// The dependencies not merged yet, from the page's plan.
-const tkUnmerged = (): PlanDependency[] => (tkData()?.plan?.waits_for ?? []).filter((dep) => dep.merged !== true);
+// The tickets it lands after that are not merged yet, from its row (the stream keeps it current).
+const tkOutstanding = (row: TicketEntry): DependencyRow[] => (Array.isArray(row.lands_after) ? row.lands_after : []).filter((dep) => depState(dep) !== 'merged');
+// The ticket's place in the run queue: whether there is a queue, its queued row (null out of it) and
+// the count of queued tickets of every workspace.
+function tkQueue(key: string): { on: boolean; row: QueuedRow | null; total: number } {
+  const queue = state.queue;
+  const row = ticketByKey(key);
+  return { on: queue !== null, row: queue !== null && row !== null && isQueued(row) ? row : null, total: queue?.queued_total ?? 0 };
+}
 // The only link the page makes of the conversation: the server's ChatGPT URL, only when ChatGPT
 // plans the ticket (Claude Code gets the message to copy).
 const tkConversationUrl = (row: TicketEntry): string | null => (row.owner !== 'claude_code' && typeof row?.conversation?.url === 'string' && row.conversation.url.startsWith(CHATGPT_PREFILL_URL) ? row.conversation.url : null);
@@ -266,7 +272,7 @@ function openTicket(key: string): void {
     hideDrawer();
   }
   if (state.tk.key !== key) {
-    state.tk = { key, data: null, check: null, error: null, load: null, textarea: null, copied: null, imageStatus: null, uploading: 0 };
+    state.tk = { key, data: null, check: null, error: null, load: null, textarea: null, copied: null, imageStatus: null, uploading: 0, menu: false, open: new Set(), viewing: null };
   }
   ui.screen = 'ticket';
   ui.ticket = key;
@@ -353,13 +359,6 @@ function refreshTicket(changed: ReadonlyArray<{ workspace: string; ticket: strin
     }
     return;
   }
-  for (const dep of data.plan?.waits_for ?? []) {
-    const fresh = (row.lands_after ?? []).find((other) => (other.workspace === row.workspace ? other.ticket : keyOf(other)) === dep.ticket);
-    if (fresh !== undefined) {
-      dep.state = fresh.state;
-      dep.merged = fresh.state === 'merged';
-    }
-  }
   data.ticket = row;
   renderTicket();
   // The page is open on a ticket: ui.ticket is its key.
@@ -384,89 +383,245 @@ async function tkReadCheck(key: string): Promise<void> {
   }
 }
 
-// The counts of a check's findings by severity (the job's Task toggle counts with it too).
-function tkCounts(output: CheckOutput | null | undefined): { blocker: number; major: number; nit: number } {
+type CheckRecordView = NonNullable<CheckView['check']>;
+type CheckFinding = CheckOutput['findings'][number];
+const TK_SEVERITY_RANK: Readonly<Record<string, number>> = { nit: 0, major: 1, blocker: 2 };
+
+// A record's findings as the factory counts them (src/task-check-codex.ts revisionFindings): the
+// primary check's, then its supplemental Codex part's, a finding with the same kind, where and
+// problem once, at the higher severity, with the checkers that gave it ('Claude', 'Codex').
+function tkFindings(record: CheckRecordView): Array<CheckFinding & { checkers: string[] }> {
+  const result: Array<CheckFinding & { checkers: string[] }> = [];
+  const add = (item: CheckFinding, checker: string): void => {
+    const same = result.find((other) => other.kind === item.kind && other.where === item.where && other.problem === item.problem);
+    if (same === undefined) {
+      result.push({ ...item, checkers: [checker] });
+      return;
+    }
+    if ((TK_SEVERITY_RANK[item.severity] ?? 0) > (TK_SEVERITY_RANK[same.severity] ?? 0)) {
+      same.severity = item.severity;
+    }
+    if (!same.checkers.includes(checker)) {
+      same.checkers.push(checker);
+    }
+  };
+  // A failed primary check holds no findings; its Codex part's still count.
+  (record.status === 'failed' ? [] : record.output?.findings ?? []).forEach((item) => add(item, record.executor === 'codex' ? 'Codex' : 'Claude'));
+  (record.codex?.output?.findings ?? []).forEach((item) => add(item, 'Codex'));
+  return result;
+}
+
+// The counts of a record's findings by severity, both checks' (tkFindings).
+function tkCounts(record: CheckRecordView): { blocker: number; major: number; nit: number } {
   const counts = { blocker: 0, major: 0, nit: 0 };
-  for (const item of output?.findings ?? []) {
+  for (const item of tkFindings(record)) {
     counts[item.severity] = (counts[item.severity] ?? 0) + 1;
   }
   return counts;
 }
 
-// The plan check in words, as the header's line says it; empty without the Task checks.
-function tkCheckWord(row: TicketEntry, view: CheckView | null): string {
-  if (view === null) {
-    return '';
-  }
-  if (row.draft) {
-    return 'Plan not written yet';
-  }
-  if (tkChecking(keyOf(row), view)) {
-    return 'Checking the plan…';
-  }
-  // A Task that needs no check: the board's summary says so, with checkNeed's reason.
-  if (row.check?.state === 'not_needed') {
-    return `Plan check not needed: ${row.check.check_reason ?? ''}`;
-  }
-  const record = view.check;
-  if (record === null) {
-    return 'Plan not checked yet';
-  }
-  const output = record.output;
-  const counts = tkCounts(output);
-  const word = output === null || record.status === 'failed' ? 'Plan check failed'
-    : output.verdict === 'ready' ? 'Plan ready' : `Plan not ready: ${counted(counts.blocker, 'blocker')}, ${counted(counts.major, 'major')}`;
-  return `${word}${view.stale ? ' · the plan changed after this check' : ''}`;
+// What a plan check's findings leave to fix: both checks' blockers and majors.
+function tkToFix(record: CheckRecordView): number {
+  const counts = tkCounts(record);
+  return counts.blocker + counts.major;
 }
 
-// The header (the prototype's renderTicket header): ← Board, the key, the workspace, the title and
-// the draft tag; the ChatGPT conversation's link, or the planner session's and the newest
-// prototype's (planner.js), Check the plan and Start now; the line with what it waits for, where it
-// starts from and the plan check in words.
+// What a record counts as (src/task-check-output.ts recordVerdict): failed when the primary check
+// failed; not ready when its Codex part says so; else the primary check's verdict. A failed Codex part
+// holds nothing.
+const tkVerdict = (record: CheckRecordView): 'failed' | 'ready' | 'not_ready' =>
+  (record.status === 'failed' || record.output === null ? 'failed' : record.codex?.output?.verdict === 'not_ready' ? 'not_ready' : record.output.verdict);
+
+// The plan check in a few words, by its state: draft, checking, not needed, not checked, failed,
+// ready or not ready with the count to fix; stale when the plan changed since. Null without the
+// Task checks.
+function tkCheckState(row: TicketEntry, view: CheckView | null): { state: 'draft' | 'checking' | 'not_needed' | 'none' | 'failed' | 'ready' | 'not_ready'; toFix: number; at: string | null; stale: boolean } | null {
+  if (view === null) {
+    return null;
+  }
+  const record = view.check;
+  const at = record?.ended_at ?? null;
+  const base = { toFix: 0, at, stale: record !== null && view.stale };
+  if (row.draft) {
+    return { ...base, state: 'draft' };
+  }
+  if (tkChecking(keyOf(row), view)) {
+    return { ...base, state: 'checking' };
+  }
+  // A Task that needs no check: the board's summary says so (checkNeed).
+  if (row.check?.state === 'not_needed') {
+    return { ...base, state: 'not_needed' };
+  }
+  if (record === null) {
+    return { ...base, state: 'none' };
+  }
+  const verdict = tkVerdict(record);
+  return verdict === 'not_ready' ? { ...base, state: 'not_ready', toFix: tkToFix(record) } : { ...base, state: verdict };
+}
+
+// The header's readiness: "Plan not ready: N to fix" and the other states in words; '' without the
+// Task checks.
+function tkReadiness(row: TicketEntry, view: CheckView | null): string {
+  const check = tkCheckState(row, view);
+  if (check === null) {
+    return '';
+  }
+  const words = {
+    draft: 'Plan not written yet', checking: 'Checking the plan…', not_needed: 'Plan check not needed', none: 'Plan not checked yet',
+    failed: 'Plan check failed', ready: 'Plan ready', not_ready: `Plan not ready: ${check.toFix} to fix`,
+  };
+  return `${words[check.state]}${check.stale ? ' · the plan changed since' : ''}`;
+}
+
+// A ticket it lands after, where it can be followed: a planned ticket's page, a running or pushed
+// one's Stream; plain text when the board has no such row or job.
+function tkDepTarget(dep: DependencyRow, workspace: string): HTMLElement {
+  const key = keyOf(dep);
+  const label = depLabel(key, workspace);
+  const planned = ticketByKey(key);
+  const href = dep.state === 'planned' && planned !== null && isPlanned(planned) ? `#${key}/ticket`
+    : (dep.state === 'running' || dep.state === 'pushed') && jobByKey(key) !== null ? `#${key}` : null;
+  if (href === null) {
+    return el('span', 'mono', label);
+  }
+  const link = el('a', 'mono', label);
+  link.href = href;
+  link.setAttribute('title', `${key}: ${waitWord(dep.state)}`);
+  return link;
+}
+
+// The status line's dependencies: "Lands after T-2, which is running", or each with its state.
+function tkLandsAfter(row: TicketEntry, open: DependencyRow[]): HTMLElement | null {
+  const [first] = open;
+  if (first === undefined) {
+    return null;
+  }
+  const label = (dep: DependencyRow): string => depLabel(keyOf(dep), row.workspace);
+  return el('span', '', open.length === 1 ? `Lands after ${label(first)}, which is ${waitWord(first.state)}`
+    : `Lands after ${open.map((dep) => `${label(dep)} (${waitWord(dep.state)})`).join(', ')}`);
+}
+
+// The four stages: Written (last edit, versions), Checked (time and verdict; a click goes to the Plan
+// check), Queued (enqueue time and global position) and Job (what it starts after, or its own last
+// job).
+function tkStages(key: string, row: TicketEntry, view: CheckView | null): HTMLElement {
+  const data = tkData();
+  const list = el('ol', 'strip tk-stages');
+  const stage = (name: string, note: string | Node[], className: string): HTMLLIElement => {
+    const item = el('li', `step ${className}`.trim());
+    const text = el('span', 'wrap');
+    text.append(...(typeof note === 'string' ? [document.createTextNode(note)] : note));
+    item.append(el('b', '', name), text);
+    return item;
+  };
+  const versions = tkHistory().filter((entry) => TK_VERSION_KINDS.includes(entry.kind)).length;
+  const edited = day(data?.task.mtime);
+  list.append(stage('Written', row.draft ? 'Not written yet: the Context owner writes the plan.'
+    : `${edited !== '' ? `last edit ${edited}` : 'written'}${versions > 0 ? ` · ${counted(versions, 'version')}` : ''}`, row.draft ? 'current' : 'done'));
+  const check = tkCheckState(row, view);
+  const notes = {
+    draft: 'after the plan is written', checking: 'checking now…', not_needed: 'not needed', none: 'not checked yet',
+    failed: 'failed: Check again', ready: 'ready', not_ready: check === null ? '' : `not ready: ${check.toFix} to fix`,
+  };
+  const checkNote = check === null ? 'Plan checks are off in sf serve.' : `${check.at !== null && check.state !== 'none' && check.state !== 'draft' ? `${day(check.at)} · ` : ''}${notes[check.state]}${check.stale ? ' · the plan changed since' : ''}`;
+  const checked = stage('Checked', checkNote, check?.state === 'ready' ? 'done' : check?.state === 'not_ready' || check?.state === 'failed' ? 'stopped' : check?.state === 'checking' ? 'current' : '');
+  if (check !== null) {
+    // The stage is a button that goes to the Plan check.
+    const jump = button('step-jump', undefined, { tk: 'goto-check' });
+    jump.setAttribute('title', 'Go to the Plan check');
+    jump.append(...Array.from(checked.children));
+    checked.replaceChildren(jump);
+  }
+  list.append(checked);
+  const queue = tkQueue(key);
+  const queuedAt = day(queue.row?.queue_queued_at ?? null);
+  list.append(stage('Queued', !queue.on ? 'No run queue.' : queue.row === null ? 'not in the queue'
+    : `${queuedAt !== '' ? `${queuedAt} · ` : ''}${ordinal(queue.row.queue_position)} of ${queue.total}`, queue.row !== null ? 'done' : ''));
+  const open = tkOutstanding(row);
+  let jobNote: string | Node[];
+  if (open.length > 0) {
+    const nodes: Node[] = [document.createTextNode('starts after ')];
+    open.forEach((dep, index) => nodes.push(...(index > 0 ? [document.createTextNode(', ')] : []), tkDepTarget(dep, row.workspace)));
+    nodes.push(document.createTextNode(open.length === 1 ? ' lands' : ' land'));
+    jobNote = nodes;
+  } else {
+    jobNote = row.job !== null ? `last job ${row.job}` : 'No job yet.';
+  }
+  list.append(stage('Job', jobNote, ''));
+  return list;
+}
+
+// The Ticket ▾ menu: Remove from queue… (queued) or Add to queue (not queued, with a run queue), and
+// Archive…; open while state.tk.menu is.
+function tkMenu(key: string, row: TicketEntry): HTMLElement {
+  const wrap = el('div', 'job-more tk-more');
+  const toggle = button('btn', 'Ticket ▾', { tk: 'menu' });
+  toggle.setAttribute('aria-haspopup', 'menu');
+  toggle.setAttribute('aria-expanded', String(state.tk.menu));
+  const menu = el('div', 'ho-menu job-menu tk-menu');
+  menu.setAttribute('role', 'menu');
+  menu.setAttribute('aria-label', 'Ticket');
+  menu.hidden = !state.tk.menu;
+  const busy = state.ticketConfirm !== null;
+  const item = (text: string, action: string, disabled: boolean, title: string): HTMLButtonElement => {
+    const entry = button('ho-item', text, { tk: action });
+    entry.setAttribute('role', 'menuitem');
+    entry.setAttribute('title', title);
+    entry.disabled = disabled;
+    return entry;
+  };
+  const queue = tkQueue(key);
+  const queuing = state.setupPending.has(`queue:${key}`);
+  if (queue.on && queue.row !== null) {
+    menu.append(item('Remove from queue…', 'queue-remove', busy || queuing, 'The factory no longer starts it by itself (asks first)'));
+  } else if (queue.on) {
+    menu.append(item('Add to queue', 'queue-add', busy || queuing || row.draft,
+      row.draft ? 'The plan is not written yet' : 'The factory starts it by itself when a slot is free, what it lands after is merged and its plan check is ready'));
+  }
+  menu.append(item('Archive…', 'archive', busy || state.setupPending.has(`ticket:${key}`), 'Move the Task file to .software-factory/archive/ (asks first)'));
+  wrap.append(toggle, menu);
+  return wrap;
+}
+
+// The header: Board › key, the key and the title, Start now… and Ticket ▾; the status line with the
+// queue dot (Waiting in the queue, Not in the queue or Draft; none without a run queue), the global position, what it lands
+// after, the plan's readiness and the workspace; then the four stages.
 function tkHead(key: string, row: TicketEntry, view: CheckView | null): HTMLElement {
-  const backButton = button('btn back', '← Board ', { back: '' });
-  backButton.append(el('span', 'kbd', 'Esc'));
+  const crumbs = el('div', 'crumbs');
+  const backButton = button('linkish back', 'Board', { back: '' });
   backButton.setAttribute('title', 'Back to the board (Esc)');
+  crumbs.append(backButton, el('span', '', '›'), el('span', 'mono', row.ticket));
   const t1 = el('div', 't1');
   const title = el('span', 'title', row.title);
   title.setAttribute('title', row.title);
-  t1.append(el('span', 'key', row.ticket), wsChip(row.workspace), title);
-  if (row.draft) {
-    t1.append(el('span', 'tag', 'draft'));
-  }
+  t1.append(el('span', 'key', row.ticket), title);
   const tools = el('div', 'tools');
-  const url = tkConversationUrl(row);
-  if (url !== null) {
-    tools.append(tabLink('btn linkbtn', 'Open the ChatGPT conversation ↗', url));
-  }
-  tools.append(...tkPlannerHeadLinks(key));
-  if (view !== null) {
-    const checking = tkChecking(key, view);
-    const check = button('btn', checking ? 'Checking…' : view.check !== null ? 'Check again' : 'Check the plan', { tk: 'check' });
-    check.disabled = checking || row.draft;
-    check.setAttribute('title', row.draft ? 'The plan is not written yet' : 'A read-only Claude session reads the plan and the code and says whether it is ready; it only advises');
-    tools.append(check);
-  }
-  const open = tkUnmerged();
-  const start = button('btn primary', 'Start now', { tk: 'start' });
+  const start = button('btn primary', 'Start now…', { tk: 'start' });
   start.disabled = row.draft || state.setupPending.has(`ticket:${key}`) || state.startHolds.has(key) || state.ticketConfirm !== null;
-  if (row.draft) {
-    start.setAttribute('title', 'Waiting for the plan: the Context owner has not written the Task file yet');
-  } else if (open.length > 0) {
-    start.setAttribute('title', `Waits for ${open.map((dep) => dep.ticket).join(', ')}`);
-  }
-  tools.append(start);
+  start.setAttribute('title', row.draft ? 'Waiting for the plan: the Context owner has not written the Task file yet' : 'Starts a job now; asks first');
+  tools.append(start, tkMenu(key, row));
   const t2 = el('div', 't2');
-  if (open.length > 0) {
-    t2.append(el('span', 'sentence', `waits for ${open.map((dep) => dep.ticket).join(', ')}`));
+  const queue = tkQueue(key);
+  // The queue dot only with a run queue, a draft's too.
+  if (queue.on) {
+    const status = el('span', `sentence tk-status ${row.draft ? 'draft' : queue.row !== null ? 'queued' : 'unqueued'}`);
+    status.append(el('i', 'dot'), document.createTextNode(row.draft ? 'Draft' : queue.row !== null ? 'Waiting in the queue' : 'Not in the queue'));
+    t2.append(status);
   }
-  t2.append(el('span', '', `Starts from ${tkData()?.plan?.starts_from ?? row.base}`));
-  const word = tkCheckWord(row, view);
+  if (queue.row !== null) {
+    t2.append(el('span', '', `${ordinal(queue.row.queue_position)} of ${queue.total}`));
+  }
+  const lands = tkLandsAfter(row, tkOutstanding(row));
+  if (lands !== null) {
+    t2.append(lands);
+  }
+  const word = tkReadiness(row, view);
   if (word !== '') {
     t2.append(el('span', '', word));
   }
-  const head = el('header', 'jhead');
-  head.append(backButton, t1, tools, t2);
+  t2.append(wsChip(row.workspace));
+  const head = el('header', 'jhead tkhead');
+  head.append(crumbs, t1, tools, t2, tkStages(key, row, view));
   return head;
 }
 
@@ -490,7 +645,7 @@ function tkTextarea(key: string, s: TicketEditor): HTMLTextAreaElement {
 function tkTabs(key: string, s: TicketEditor): HTMLElement {
   const bar = el('div', 'edtabs');
   bar.setAttribute('role', 'tablist');
-  const tabs: ReadonlyArray<[TicketEditor['tab'], string]> = [['edit', 'Edit'], ['preview', 'Preview']];
+  const tabs: ReadonlyArray<[TicketEditor['tab'], string]> = [['preview', 'Preview'], ['edit', 'Edit']];
   for (const [tab, text] of tabs) {
     const node = button(s.tab === tab ? 'on' : '', text, { tktab: tab });
     node.setAttribute('role', 'tab');
@@ -525,15 +680,15 @@ function tkTabs(key: string, s: TicketEditor): HTMLElement {
   return bar;
 }
 
-// The left card: the Task file, previewed (the body, without the front matter) or edited whole.
+// The left card, The Task: its path, then the Task file previewed (the body, without the front
+// matter) or edited whole.
 function tkFileCard(key: string, row: TicketEntry, s: TicketEditor): HTMLElement {
-  const card = el('div', 'card2');
-  const h3 = el('h3', '', 'Task file ');
-  h3.append(el('span', 'mono plain', `.software-factory/${row.ticket}.md`));
+  const card = el('div', 'card2 tk-task');
+  const h3 = el('h3', '', 'The Task');
   if (s.edited) {
     h3.append(el('span', 'edited', 'edited by you'));
   }
-  card.append(h3, tkTabs(key, s));
+  card.append(h3, el('span', 'mono muted fs12', `.software-factory/${row.ticket}.md`), tkTabs(key, s));
   if (s.conflict) {
     const conflict = el('div', 'notline bad');
     conflict.append(el('span', 'err-text fs13', 'Not saved: the Task file changed since this page read it (the Context owner or the factory wrote it). Reload it to edit the current version; your changes here are replaced, so copy them first to keep them. '),
@@ -560,43 +715,71 @@ function tkCard(title: string | HTMLElement, help: string | null, ...content: No
   return card;
 }
 
-// Files it will change: scope and may_touch in one list, one path or pattern per row, 🔒 on a
-// may_touch one.
+// A fold of the page: its summary as a button (▸ closed, ▾ open) and its content, open while
+// state.tk.open has its id, so a redraw keeps it as the user left it.
+function tkFold(id: string, summary: string, ...content: Node[]): HTMLElement {
+  const open = state.tk.open.has(id);
+  const box = el('div', `tk-fold${open ? ' open' : ''}`);
+  const toggle = button('linkish tk-fold-sum', `${open ? '▾' : '▸'} ${summary}`, { tk: `fold:${id}` });
+  toggle.setAttribute('aria-expanded', String(open));
+  const body = el('div', 'tk-fold-body');
+  body.hidden = !open;
+  body.append(...content);
+  box.append(toggle, body);
+  return box;
+}
+
+// Paths grouped by folder ("" for the top level), in their first order: each folder, then its
+// entries as item(path, name) draws them.
+function tkByFolder<T extends { path: string }>(entries: readonly T[], item: (entry: T, name: string) => HTMLElement): HTMLElement {
+  const groups = new Map<string, Array<[T, string]>>();
+  for (const entry of entries) {
+    const slash = entry.path.lastIndexOf('/');
+    const folder = slash < 0 ? '' : entry.path.slice(0, slash + 1);
+    groups.set(folder, [...(groups.get(folder) ?? []), [entry, entry.path.slice(slash + 1)]]);
+  }
+  const list = el('ul', 'tk-folders');
+  for (const [folder, rows] of groups) {
+    const group = el('li');
+    const files = el('ul', 'flist');
+    files.append(...rows.map(([entry, name]) => item(entry, name)));
+    group.append(el('span', 'mono muted fs12', folder === '' ? 'top level' : folder), files);
+    list.append(group);
+  }
+  return list;
+}
+
+// Files it will change: scope and may_touch by folder, 🔒 on a may_touch one; without a scope, the
+// no-list notice.
 function tkFiles(plan: TicketPlan): HTMLElement[] {
   const nodes: HTMLElement[] = [];
   if (plan.files.length > 0) {
-    const list = el('ul', 'flist');
-    for (const file of plan.files) {
-      const item = el('li', 'mono', file.path);
+    nodes.push(tkByFolder(plan.files, (file, name) => {
+      const item = el('li', 'mono', name);
+      item.setAttribute('title', file.path);
       if (file.sensitive) {
         const lock = el('span', 'lock', '🔒');
         lock.setAttribute('title', 'Sensitive file, on the list on purpose');
         lock.setAttribute('aria-label', 'Sensitive file, on the list on purpose');
         item.append(lock);
       }
-      list.append(item);
-    }
-    nodes.push(list);
+      return item;
+    }));
   }
-  if (!plan.scoped) {
-    nodes.push(el('span', 'fs13', TK_HELP.noList));
+  nodes.push(el('span', 'muted fs12', plan.scoped ? TK_HELP.files : TK_HELP.noList));
+  if (plan.files.some((file) => file.sensitive)) {
+    nodes.push(el('span', 'muted fs12', TK_HELP.lock));
   }
   return nodes;
 }
 
-// The Files card's help line: the list's meaning with a scope; without one, only the lock's, when
-// a may_touch row shows it.
-const tkFilesHelp = (plan: TicketPlan): string | null => (plan.scoped ? TK_HELP.files : plan.files.some((file) => file.sensitive) ? TK_HELP.lock : null);
-
-// Waits for: each ticket with its state in words, ✓ once merged.
-function tkWaits(plan: TicketPlan): HTMLElement[] {
-  if (plan.waits_for.length === 0) {
-    return [el('span', 'fs13', TK_HELP.noWaits)];
-  }
-  return plan.waits_for.map((dep) => {
-    const row = el('div', 'dep');
-    row.append(el('span', dep.merged ? 'ok' : 'wait', dep.merged ? '✓' : '◷'), el('span', 'mono', dep.ticket), el('span', 'muted', waitWord(dep.state)));
-    return row;
+// The files the last check expects to change, by folder, each with its action (+ create, ~ modify,
+// − delete).
+function tkExpected(files: CheckOutput['files']): HTMLElement {
+  return tkByFolder(files, (file, name) => {
+    const item = el('li', 'mono', `${file.action === 'create' ? '+' : file.action === 'delete' ? '−' : '~'} ${name}`);
+    item.setAttribute('title', `${file.action}: ${file.path}`);
+    return item;
   });
 }
 
@@ -629,100 +812,162 @@ const TK_ROUND_VERDICTS: Readonly<Record<CheckRound['verdict'], string>> = { rea
 // is unknown; format: the page's money or the Stats page's.
 const roundsText = (rounds: number, usd: number, complete: boolean, format: (value: number) => string): string => `${counted(rounds, 'round')} · ${complete ? format(usd) : `at least ${format(usd)}`}`;
 
-// The Plan check card: the result in words, the findings with their kind in words, what the checker
-// understood (clamped) and the files it expects to change; the date, who checked (checkPrimaryText,
-// review-results.js) and what it spent; the rounds and their cost. A Task that needs no check says why.
-function tkCheckCard(key: string, row: TicketEntry, view: CheckView, s: TicketEditor): HTMLElement {
-  const record = view.check;
-  const output = record?.output ?? null;
-  const failed = record !== null && (output === null || record.status === 'failed');
-  const notNeeded = row.check?.state === 'not_needed';
-  const h3 = el('h3', '', 'Plan check ');
-  if (notNeeded) {
-    h3.append(el('span', 'tag', 'not needed'));
-  } else if (record === null) {
-    h3.append(el('span', 'tag', 'not checked'));
-  } else {
-    // A record without an output is failed.
-    h3.append(failed || output === null ? el('span', 'verdict stop', 'failed') : output.verdict === 'ready' ? el('span', 'verdict clean', 'ready') : el('span', 'verdict fix', 'not ready'));
-    if (view.stale) {
-      const stale = el('span', 'tag', 'stale');
-      stale.setAttribute('title', 'The Task file changed after this check');
-      h3.append(stale);
-    }
+// A finding of the Plan check: its number (blockers and majors only), severity, kind in words (with
+// the checkers that gave it when both Claude and Codex checked), location, problem and expected result.
+function tkFinding(item: CheckFinding & { checkers: string[] }, number: number | null, both: boolean): HTMLElement {
+  const entry = el('li', 'finding');
+  const problem = el('div', 'problem');
+  if (item.where) {
+    problem.append(el('span', 'muted fs12', item.where), el('br'));
   }
-  const content: HTMLElement[] = [];
-  const checking = tkChecking(key, view);
-  if (checking) {
-    content.push(el('p', 'fs13', 'Checking… a read-only session reads the plan and the code.'));
+  problem.append(...prose(item.problem));
+  const kind = `${KIND_WORD[item.kind] ?? item.kind}${both ? ` · ${item.checkers.join(' and ')}` : ''}`;
+  entry.append(el('span', 'fid', number === null ? '' : `#${number}`), el('span', `sev sev-${item.severity}`, SEVERITY_WORD[item.severity] ?? item.severity), el('span', 'muted fs12', kind), problem);
+  if (item.expected) {
+    const expected = el('div', 'expected', 'Expected: ');
+    expected.append(...prose(item.expected));
+    entry.append(expected);
   }
-  if (notNeeded) {
-    if (!checking) {
-      content.push(el('p', 'fs13', `Not needed: ${row.check?.check_reason ?? ''}. It starts from the queue without a check; Check the plan runs one anyway.`));
-    }
-    content.push(tkRounds());
-    return tkCard(h3, TK_HELP.check, ...content);
-  }
-  if (record === null) {
-    if (!checking) {
-      content.push(el('p', 'fs13', row.draft ? 'Not checked yet. The plan is checked once the Context owner has written it.' : 'Not checked yet.'));
-    }
-    content.push(tkRounds());
-    return tkCard(h3, TK_HELP.check, ...content);
-  }
-  if (view.stale) {
-    content.push(el('p', 'fs13 err-text', 'The plan changed after this check: check it again.'));
-  }
-  if (failed || output === null) {
-    content.push(el('p', 'fs13', `The check failed: ${record.error ?? 'unknown error'}`));
-  } else {
-    const counts = tkCounts(output);
-    content.push(el('p', 'fs13', output.verdict === 'ready'
-      ? 'Ready: an Implementer can build this plan without a design decision of its own.'
-      : `Not ready: ${counted(counts.blocker, 'blocker')}, ${counted(counts.major, 'major')}.`));
-    if (output.findings.length > 0) {
-      const list = el('ul', 'findings');
-      output.findings.forEach((item, index) => {
-        const entry = el('li', 'finding');
-        const problem = el('div', 'problem');
-        problem.append(el('span', 'muted mono fs12', item.where ?? ''), el('br'), ...prose(item.problem));
-        entry.append(el('span', 'fid', `#${index + 1}`), el('span', `sev sev-${item.severity}`, item.severity), el('span', 'tag', KIND_WORD[item.kind] ?? item.kind), problem);
-        if (item.expected) {
-          const expected = el('div', 'expected', 'Expected: ');
-          expected.append(...prose(item.expected));
-          entry.append(expected);
-        }
-        list.append(entry);
-      });
-      content.push(list);
-    }
-    const understood = el('div');
-    understood.append(el('b', 'fs12', 'What the checker understood'), el('div', `prose para${s.showPara ? '' : ' clamped'}`, output.paraphrase),
-      button('linkish', s.showPara ? 'Show less' : 'Show all', { tk: 'para' }));
-    content.push(understood);
-    if (output.files.length > 0) {
-      const details = el('details');
-      details.append(el('summary', 'pointer fs13', `Files the checker expects to change (${output.files.length})`));
-      const chips = el('div', 'chipsx mt6');
-      chips.append(...output.files.map((file) => {
-        const chip = el('span', 'chipx', `${file.action === 'create' ? '+' : file.action === 'delete' ? '−' : '~'} ${file.path}`);
-        chip.setAttribute('title', file.action);
-        return chip;
-      }));
-      details.append(chips);
-      content.push(details);
-    }
-  }
-  // The points the current revision's own check proposes, or its split advice, with the reason; said apart when the last check is of another revision.
-  content.push(...[view.points_proposal].filter((p) => p !== undefined).map((p) => el('p', 'fs13', `${view.stale ? 'The current revision\'s own check: ' : ''}${p.points === null ? `Split advised: ${p.reason}` : `Proposed points: ${p.points}. ${p.reason}`}`)));
-  content.push(el('span', 'muted fs12', `${day(record.ended_at)} · ${checkPrimaryText(record)} · ${checkSpentText(record)}`), tkRounds());
-  return tkCard(h3, TK_HELP.check, ...content);
+  return entry;
 }
 
-// History: what the factory recorded and read, newest first.
-function tkHistoryCard(): HTMLElement {
+// The queue's reason for a queued ticket whose required plan approval is missing (src/queue-plan.ts
+// PLAN_APPROVAL_HOLD).
+const TK_APPROVAL_HOLD = 'plan approval required';
+
+// What the start does for this ticket, by its queue place, its approval and its check: applicable
+// guidance only. A required approval comes first: nothing starts it before. A stale check (of an
+// earlier version) says nothing of the current plan: the queue starts the ticket only once a check
+// of the current plan says ready.
+function tkStartGuidance(key: string, check: NonNullable<ReturnType<typeof tkCheckState>>): string | null {
+  const queuedRow = tkQueue(key).row;
+  const queued = queuedRow !== null;
+  // A required approval the queue reports (src/queue-plan.ts PLAN_APPROVAL_HOLD) holds both the
+  // queue's start and Start now (plan_approval_required) until the saved revision is approved.
+  if (queuedRow?.queue_reason === TK_APPROVAL_HOLD && check.state !== 'draft') {
+    const checkToo = check.state === 'ready' || check.state === 'not_needed' ? '' : ' The queue also waits for a ready check of the current plan.';
+    return `Its workspace requires your approval of the saved revision: approve it (Approve plan) before it can start, from the queue or with Start now.${checkToo}`;
+  }
+  if (check.state === 'not_needed' || check.state === 'draft' || check.state === 'checking') {
+    return null;
+  }
+  if (check.stale) {
+    return queued ? 'The plan changed since this check: it starts on its own once a check of the current plan says ready. Start now starts it anyway.'
+      : 'The plan changed since this check: Check again checks the current plan. Start now starts it anyway.';
+  }
+  if (check.state === 'ready') {
+    return queued ? 'It starts on its own when a slot is free and what it lands after is merged.' : null;
+  }
+  return queued ? 'It starts on its own once the check says ready. Start now starts it anyway.' : 'The check only advises: Start now starts it anyway.';
+}
+
+// The supplemental Codex check beside Claude's, in words: its verdict and model; null without one.
+function tkCodexText(record: CheckRecordView): string | null {
+  const codex = record.codex;
+  if (codex === undefined) {
+    return null;
+  }
+  const verdict = codex.status === 'failed' || codex.output === null ? `failed${codex.error === null ? '' : ` (${codex.error})`}` : codex.output.verdict === 'ready' ? 'ready' : 'not ready';
+  return `Codex (${codex.model ?? 'Codex\'s configured model'}): ${verdict}`;
+}
+
+// The Plan check card: the combined verdict of both checks (a not-ready Codex part makes it not
+// ready), their count to fix and notes, who checked and when (the Codex part's verdict beside), the
+// start guidance and Check again (unchecked too); both checks' blockers and majors numbered, each with its kind,
+// location, problem and expected result; what the check understood and the notes folded. Checking,
+// stale, failed and not needed say so; the current revision's points proposal or split advice
+// shows with its reason.
+function tkCheckCard(key: string, row: TicketEntry, view: CheckView): HTMLElement {
+  const check = tkCheckState(row, view);
+  const record = view.check;
+  const output = record !== null && record.status !== 'failed' ? record.output : null;
+  const card = el('div', 'card2 tk-check');
+  card.id = 'tk-check';
+  card.append(el('h3', '', 'Plan check'));
+  const line = el('div', 'tk-verdict');
+  const tags = {
+    draft: ['tag', 'Not written'], checking: ['tag', 'Checking…'], not_needed: ['tag', 'Not needed'], none: ['tag', 'Not checked'],
+    failed: ['verdict stop', 'Failed'], ready: ['verdict clean', 'Ready'], not_ready: ['verdict fix', 'Not ready'],
+  } as const;
+  // Never null: the card is drawn with a check view.
+  const phase = check?.state ?? 'none';
+  line.append(el('span', tags[phase][0], tags[phase][1]));
+  if (view.stale && record !== null) {
+    const stale = el('span', 'tag', 'stale');
+    stale.setAttribute('title', 'The Task file changed after this check');
+    line.append(stale);
+  }
+  // Both checks' findings and counts: a not-ready Codex part makes the plan not ready; with the
+  // primary check failed (the verdict stays Failed) the Codex part's output still shows and counts.
+  const findings = record === null ? [] : tkFindings(record);
+  const understood = output ?? record?.codex?.output ?? null;
+  if (record !== null && understood !== null) {
+    line.append(el('span', 'fs13', `${tkToFix(record)} to fix · ${counted(tkCounts(record).nit, 'note')}`));
+  }
+  if (record !== null) {
+    line.append(el('span', 'muted fs12', `checked ${day(record.ended_at)} · ${checkPrimaryText(record).replace(/^checked /, '')} · ${checkSpentText(record)}`));
+    const codex = tkCodexText(record);
+    if (codex !== null) {
+      line.append(el('span', 'muted fs12', codex));
+    }
+  }
+  card.append(line);
+  if (phase === 'checking') {
+    card.append(el('p', 'fs13', 'Checking… a read-only session reads the plan and the code.'));
+  } else if (phase === 'not_needed') {
+    card.append(el('p', 'fs13', `Not needed: ${row.check?.check_reason ?? ''}. It starts from the queue without a check; Check again runs one anyway.`));
+  } else if (phase === 'none' || phase === 'draft') {
+    card.append(el('p', 'fs13', row.draft ? 'Not checked yet. The plan is checked once the Context owner has written it.' : 'Not checked yet.'));
+  } else if (phase === 'failed' && record !== null) {
+    card.append(el('p', 'fs13', `The check failed: ${record.error ?? 'unknown error'}`));
+  }
+  if (view.stale && record !== null && phase !== 'checking') {
+    card.append(el('p', 'fs13 err-text', 'The plan changed after this check: check it again.'));
+  }
+  const guidance = check === null ? null : tkStartGuidance(key, check);
+  const acts = el('div', 'tk-acts');
+  if (guidance !== null) {
+    acts.append(el('span', 'muted fs12', guidance));
+  }
+  const again = button('btn small', phase === 'checking' ? 'Checking…' : 'Check again', { tk: 'check' });
+  again.disabled = phase === 'checking' || row.draft;
+  again.setAttribute('title', row.draft ? 'The plan is not written yet' : 'A read-only session reads the plan and the code and says whether it is ready; it only advises');
+  acts.append(again);
+  card.append(acts);
+  if (understood !== null) {
+    card.append(tkFold('understood', 'What the check understood', el('div', 'prose para', understood.paraphrase)));
+  }
+  const both = record?.codex !== undefined;
+  const toFix = findings.filter((item) => item.severity !== 'nit');
+  const notes = findings.filter((item) => item.severity === 'nit');
+  if (toFix.length > 0) {
+    const list = el('ul', 'findings');
+    list.append(...toFix.map((item, index) => tkFinding(item, index + 1, both)));
+    card.append(list);
+  }
+  if (notes.length > 0) {
+    const list = el('ul', 'findings');
+    list.append(...notes.map((item) => tkFinding(item, null, both)));
+    card.append(tkFold('notes', `Notes (${notes.length})`, list));
+  }
+  // The points the current revision's own check proposes, or its split advice, with the reason; said apart when the last check is of another revision.
+  card.append(...[view.points_proposal].filter((p) => p !== undefined).map((p) => el('p', 'fs13', `${view.stale ? 'The current revision\'s own check: ' : ''}${p.points === null ? `Split advised: ${p.reason}` : `Proposed points: ${p.points}. ${p.reason}`}`)));
+  card.append(el('span', 'hint', TK_HELP.check));
+  return card;
+}
+
+// History, newest first: what the factory recorded and read (queued_by_itself among them), with the
+// current enqueue time when the ticket is queued and no recorded queueing has that time.
+function tkHistoryList(key: string): HTMLElement {
+  const entries: Array<{ ts: string | null; text: string }> = [...tkHistory()];
+  const queuedAt = tkQueue(key).row?.queue_queued_at ?? null;
+  if (queuedAt !== null && !entries.some((entry) => entry.ts === queuedAt)) {
+    const at = Date.parse(queuedAt);
+    const index = entries.findIndex((entry) => entry.ts === null || Date.parse(entry.ts) < at);
+    entries.splice(index < 0 ? entries.length : index, 0, { ts: queuedAt, text: 'Added to the run queue' });
+  }
   const list = el('ul', 'hist');
-  list.append(...tkHistory().map((entry) => {
+  list.append(...entries.map((entry) => {
     const item = el('li');
     const when = el('span', 't', day(entry.ts));
     if (typeof entry.ts === 'string') {
@@ -731,11 +976,59 @@ function tkHistoryCard(): HTMLElement {
     item.append(when, el('span', '', entry.text));
     return item;
   }));
-  return tkCard('History', TK_HELP.history, list);
+  return list;
 }
 
-// The page (the prototype's renderTicket, with the plain labels): the header, the Task file on the
-// left; on the right the plan in plain words, its check, the conversation and the history.
+// Details, folded: size, kind and points; Starts from; Files it will change and the files the check
+// expects, each by folder; Lands after and Needed by (the board's dependencyGraph); History; the
+// plan-check rounds and their cost.
+function tkDetails(key: string, row: TicketEntry, data: TicketPage, view: CheckView | null): HTMLElement {
+  const plan = data.plan;
+  const section = (title: string, ...content: Node[]): HTMLElement => {
+    const box = el('div', 'tk-sec');
+    box.append(el('b', 'fs12', title), ...content);
+    return box;
+  };
+  const facts = [`Size: ${plan.size}`, `Kind: ${plan.kind}`, ...(typeof plan.points === 'number' ? [counted(plan.points, 'point')] : [])];
+  const content: Node[] = [el('div', 'fs13', facts.join(' · '))];
+  content.push(section('Starts from', el('span', 'mono fs13', plan.starts_from), el('span', 'muted fs12', TK_HELP.base)));
+  content.push(section('Files it will change', ...tkFiles(plan)));
+  const expected = view?.check?.output?.files ?? [];
+  if (expected.length > 0) {
+    content.push(section(`Files the check expects to change (${expected.length})`, tkExpected(expected)));
+  }
+  const graph = dependencyGraph();
+  const deps = graph.deps.get(key) ?? (Array.isArray(row.lands_after) ? row.lands_after : []);
+  const lands = el('div', 'deps');
+  if (deps.length === 0) {
+    lands.append(el('span', 'fs13', 'Nothing: it can start now.'));
+  }
+  for (const dep of deps) {
+    const line = el('div', 'dep');
+    const merged = depState(dep) === 'merged';
+    line.append(el('span', merged ? 'ok' : 'wait', merged ? '✓' : '◷'), tkDepTarget(dep, row.workspace), el('span', 'muted', waitWord(dep.state)));
+    lands.append(line);
+  }
+  content.push(section('Lands after', lands));
+  const needed = graph.needed.get(key) ?? [];
+  if (needed.length > 0) {
+    const list = el('div', 'deps');
+    list.append(...needed.map((other) => {
+      const planned = ticketByKey(other);
+      const href = planned !== null && isPlanned(planned) ? `#${other}/ticket` : jobByKey(other) !== null ? `#${other}` : null;
+      const label = depLabel(other, row.workspace);
+      return href === null ? el('div', 'mono fs13', label) : Object.assign(el('a', 'mono fs13', label), { href });
+    }));
+    content.push(section('Needed by', list));
+  }
+  content.push(section('History', tkHistoryList(key)), section('Plan checks', tkRounds()));
+  const card = el('div', 'card2 tk-details');
+  card.append(tkFold('details', 'Details', ...content));
+  return card;
+}
+
+// The page (the approved prototype): the header with the stages, The Task on the left; on the right
+// the Plan check, Planning (or a Jira plan's source), Screenshots and the folded Details.
 function renderTicket(): void {
   if (ui.screen !== 'ticket') {
     return;
@@ -762,23 +1055,18 @@ function renderTicket(): void {
     grid.append(waiting);
   } else {
     const s = tkState(key);
-    const plan = data.plan;
     const side = el('div', 'stack');
-    side.append(
-      tkCard('Starts from', TK_HELP.base, el('span', 'mono fs13', plan.starts_from)),
-      tkCard('Files it will change', tkFilesHelp(plan), ...tkFiles(plan)),
-      tkCard('Waits for', plan.waits_for.length > 0 ? TK_HELP.waits : null, ...tkWaits(plan)),
-    );
     if (view !== null) {
-      side.append(tkCheckCard(key, row, view, s));
+      side.append(tkCheckCard(key, row, view));
     }
-    side.append(typeof data.task.jira_source === 'string' ? tkSourceCard(key, data.task.jira_source, s) : tkConversation(row), tkImagesCard(key, row), tkHistoryCard());
+    side.append(typeof data.task.jira_source === 'string' ? tkSourceCard(key, data.task.jira_source, s) : tkConversation(row), tkImagesCard(key, row), tkDetails(key, row, data, view));
     grid.append(tkFileCard(key, row, s), side);
   }
   const form = el('div', 'form2');
   form.append(grid);
   const scroll = page.querySelector('.form2')?.scrollTop ?? 0;
-  withChatFocus(() => keepFocus(page, () => page.replaceChildren(tkHead(key, row, view), form)));
+  const viewer = tkImageDialog(key);
+  withChatFocus(() => keepFocus(page, () => page.replaceChildren(tkHead(key, row, view), form, ...(viewer === null ? [] : [viewer]))));
   form.scrollTop = scroll;
   if (typing) {
     box.focus();
@@ -789,9 +1077,75 @@ function renderTicket(): void {
   }
 }
 
-// The page's actions (the prototype's tkAction): save, check, start, para (the paraphrase whole or
-// clamped), reload (the file as it is now), owner-<owner> (Plan with), copy (the first message),
-// refresh (a Jira plan's Refresh), planner-start (Start the planner) and planner-stop (End, asked first).
+// Opens or closes the Ticket ▾ menu; an opened one focuses its first item, a closed one its toggle
+// when focusToggle.
+function setTkMenu(open: boolean, focusToggle = false): void {
+  if (state.tk.menu === open) {
+    return;
+  }
+  state.tk.menu = open;
+  renderTicket();
+  const page = byId('ticket');
+  if (open) {
+    page.querySelector<HTMLElement>('.tk-menu [role="menuitem"]:not([disabled])')?.focus();
+  } else if (focusToggle) {
+    page.querySelector<HTMLElement>('[data-tk="menu"]')?.focus();
+  }
+}
+
+// The Ticket ▾ menu's part of a click (routing.js onClick): a click outside it closes it.
+function tkMenuClick(clicked: HTMLElement | null): void {
+  if (state.tk.menu && clicked !== null && clicked.closest('.tk-more') === null) {
+    setTkMenu(false);
+  }
+}
+
+// The ticket page's own keys (routing.js onKey): Escape closes the screenshot's dialog, else the
+// open Ticket ▾ menu (the focus back on its toggle); Arrow Down and Up move between the menu's items.
+// True when the key was the page's.
+function tkKeys(event: KeyboardEvent, target: HTMLElement | null): boolean {
+  if (ui.screen !== 'ticket') {
+    return false;
+  }
+  if (event.key === 'Escape' && state.tk.viewing !== null) {
+    event.preventDefault();
+    tkViewImage(null);
+    return true;
+  }
+  const arrow = event.key === 'ArrowDown' || event.key === 'ArrowUp';
+  if (!state.tk.menu || !(event.key === 'Escape' || (arrow && target?.closest('.tk-more') !== null && target !== null))) {
+    return false;
+  }
+  event.preventDefault();
+  if (!arrow) {
+    setTkMenu(false, true);
+    return true;
+  }
+  const items = [...byId('ticket').querySelectorAll<HTMLElement>('.tk-menu [role="menuitem"]:not([disabled])')];
+  const at = items.findIndex((item) => item === document.activeElement);
+  const step = event.key === 'ArrowDown' ? 1 : -1;
+  items[at < 0 ? (step === 1 ? 0 : items.length - 1) : (at + step + items.length) % items.length]?.focus();
+  return true;
+}
+
+// Add to queue: one POST api/queue/add with the workspace and the ticket, no confirmation; nothing
+// for a draft, without a run queue, for a queued ticket or while a queue request of it is out.
+function tkQueueAdd(key: string, row: TicketEntry): void {
+  const queue = tkQueue(key);
+  if (row.draft || !queue.on || queue.row !== null || state.setupPending.has(`queue:${key}`)) {
+    return;
+  }
+  void setupRequest(`queue:${key}`, 'api/queue/add', { workspace: row.workspace, ticket: row.ticket }, 'toast', (data) =>
+    ({ level: 'ok', text: `${key} is queued at position ${fieldOf(data, 'position')}.` }));
+  renderTicket();
+}
+
+// The page's actions (the prototype's tkAction): save, approve, check (Check again), start (Start
+// now…, asked first), menu (Ticket ▾), queue-add, queue-remove and archive (its items), goto-check
+// (the Checked stage), fold:<id>, reload (the file as it is now), owner-<owner> (Plan with), copy
+// (the first message), refresh (a Jira plan's Refresh), plan (Plan: ChatGPT's link is an anchor, so
+// this is Claude Code's start or ChatGPT's copy fallback), planner-start, planner-stop (End, asked
+// first), pick (Add a screenshot) and view-close (the screenshot dialog's Close).
 function tkAction(action: string | undefined): void {
   const key = ui.ticket;
   const row = tkRow();
@@ -799,6 +1153,12 @@ function tkAction(action: string | undefined): void {
   if (ui.screen !== 'ticket' || row === null || key === null) {
     return;
   }
+  if (action === 'menu') {
+    setTkMenu(!state.tk.menu);
+    return;
+  }
+  // Any other action closes the menu (its own items included).
+  state.tk.menu = false;
   if (action === 'save') {
     void tkSave(key);
   } else if (action === 'approve' || action?.startsWith('approve:') === true) {
@@ -808,16 +1168,45 @@ function tkAction(action: string | undefined): void {
       void checkTicket(row);
     }
   } else if (action === 'start') {
-    if (!row.draft) {
-      const open = tkUnmerged();
-      // Start stays on: what it waits for is said in its confirmation.
-      const note = open.length === 0 ? '' : ` Waits for ${open.map((dep) => `${dep.ticket} (${waitWord(dep.state)})`).join(', ')}: ${open.length === 1 ? 'it is' : 'they are'} not merged yet.`;
-      openTicketConfirm('start', row, note);
+    // Start stays on whatever it lands after and wherever it is in the queue: its confirmation says
+    // both (board-cards.js startNowText).
+    const fresh = ticketByKey(key);
+    if (!row.draft && state.ticketConfirm === null) {
+      openTicketConfirm('start', row, fresh === null ? '' : startNowText(fresh));
     }
-  } else if (action === 'para') {
-    const s = tkState(key);
-    s.showPara = !s.showPara;
+  } else if (action === 'queue-add') {
+    tkQueueAdd(key, row);
+  } else if (action === 'queue-remove') {
+    if (tkQueue(key).row !== null && state.ticketConfirm === null) {
+      openTicketConfirm('queue-remove', row);
+    } else {
+      renderTicket();
+    }
+  } else if (action === 'archive') {
+    if (state.ticketConfirm === null) {
+      openTicketConfirm('archive', row);
+    }
+  } else if (action === 'goto-check') {
     renderTicket();
+    const card = byId('ticket').querySelector<HTMLElement>('#tk-check');
+    card?.scrollIntoView({ block: 'start' });
+    card?.querySelector<HTMLElement>('[data-tk="check"]')?.focus();
+  } else if (action?.startsWith('fold:') === true) {
+    const id = action.slice('fold:'.length);
+    if (!state.tk.open.delete(id)) {
+      state.tk.open.add(id);
+    }
+    renderTicket();
+  } else if (action === 'plan') {
+    if (row.owner === 'claude_code') {
+      void tkPlannerStart(key);
+    } else {
+      tkCopyMessage(key, row);
+    }
+  } else if (action === 'pick') {
+    byId('ticket').querySelector<HTMLInputElement>('#tkPick')?.click();
+  } else if (action === 'view-close') {
+    tkViewImage(null);
   } else if (action === 'reload') {
     state.tk.error = null;
     renderTicket();
@@ -833,15 +1222,25 @@ function tkAction(action: string | undefined): void {
   } else if (action === 'chat-save' || action === 'chat-remove') {
     void saveChatLink('tk', key, action === 'chat-remove');
   } else if (action === 'copy') {
-    const message = typeof row.conversation?.message === 'string' ? row.conversation.message : '';
-    // The Copy button is drawn with its textarea (tkConversation).
-    copyValue(message, byIdAs('tk-copy-text', 'textarea'), (text) => {
-      state.tk.copied = text;
-      if (ui.screen === 'ticket' && ui.ticket === key) {
-        renderTicket();
-      }
-    });
+    tkCopyMessage(key, row);
+  } else {
+    renderTicket();
   }
+}
+
+// Copy of the first message (Copy, and Plan when ChatGPT's link would be too long): the copy's
+// outcome shows beside the first message, which opens so the fallback box can be reached.
+function tkCopyMessage(key: string, row: TicketEntry): void {
+  const message = typeof row.conversation?.message === 'string' ? row.conversation.message : '';
+  state.tk.open.add('message');
+  renderTicket();
+  // The fallback textarea is drawn with the first message (tkConversation).
+  copyValue(message, byIdAs('tk-copy-text', 'textarea'), (text) => {
+    state.tk.copied = text;
+    if (ui.screen === 'ticket' && ui.ticket === key) {
+      renderTicket();
+    }
+  });
 }
 
 // Edit | Preview: the editor gets the focus.
@@ -997,9 +1396,9 @@ const refusalText = (error: unknown): string => (error instanceof ActionError ? 
 const attachmentPath = (key: string, name: string): string => `api/tickets/${jobPath(key)}/attachments/${encodeURIComponent(name)}`;
 const tkRemoveImage = (key: string, name: string): Promise<void> => tkPost(`image:${key}/${name}`, `${attachmentPath(key, name)}/remove`, {}, () => `Removed ${name}.`, 'The removal failed');
 
-// Images: the ticket's images from its row (the stream keeps it current), each opening whole in a
-// new tab, with Copy image and ×, then the drop area; a paste anywhere on the page lands there too.
-// No file picker (the user's decision).
+// Screenshots: the ticket's images from its row (the stream keeps it current), each opening whole in
+// the page's dialog, with Copy image and ×; then Add a screenshot (a file picker) and the drop area. A
+// paste anywhere on the page lands there too; the three go through tkAddImages.
 function tkImagesCard(key: string, row: TicketEntry): HTMLElement {
   const images = Array.isArray(row.attachments) ? row.attachments : [];
   const content: HTMLElement[] = [];
@@ -1007,11 +1406,11 @@ function tkImagesCard(key: string, row: TicketEntry): HTMLElement {
     const thumbs = el('div', 'thumbs');
     for (const image of images) {
       const url = attachmentPath(key, image.name);
-      const link = tabLink('thumb-open', undefined, url);
-      link.setAttribute('title', `Open ${image.name} in a new tab`);
+      const link = button('thumb-open', undefined, { tkimg: 'view', name: image.name });
+      link.setAttribute('title', `Show ${image.name}`);
       const img = el('img');
       img.src = url;
-      img.alt = `Image ${image.name}`;
+      img.alt = `Screenshot ${image.name}`;
       link.append(img);
       const copy = button('btn small', 'Copy image', { tkimg: 'copy', name: image.name });
       const remove = button('btn small', '×', { tkimg: 'remove', name: image.name });
@@ -1026,20 +1425,47 @@ function tkImagesCard(key: string, row: TicketEntry): HTMLElement {
     }
     content.push(thumbs);
   } else {
-    content.push(el('span', 'muted fs13', 'No image yet.'));
+    content.push(el('span', 'muted fs13', 'No screenshot yet.'));
   }
   const uploading = state.tk.uploading;
-  const drop = el('div', 'drop', uploading > 0 ? `Attaching ${counted(uploading, 'image')}…` : 'Paste an image here (Ctrl+V) or drop one.');
+  const pick = tkPicker();
+  const add = button('btn small', 'Add a screenshot', { tk: 'pick' });
+  const drop = el('div', 'drop', uploading > 0 ? `Attaching ${counted(uploading, 'image')}…` : 'Paste a screenshot here (Ctrl+V) or drop one.');
   drop.id = 'tkDrop';
   const status = el('span', 'muted fs12', state.tk.imageStatus ?? '');
   status.setAttribute('role', 'status');
-  content.push(drop, status);
-  return tkCard('Images', TK_HELP.images(row.ticket), ...content);
+  content.push(add, pick, drop, status);
+  return tkCard('Screenshots', TK_HELP.images(row.ticket), ...content);
+}
+
+// Add a screenshot's file picker: one hidden input kept across redraws (a redraw while the browser's
+// picker is open must not lose its choice); what it chooses goes to the ticket the page shows then.
+let tkPickInput: HTMLInputElement | null = null;
+function tkPicker(): HTMLInputElement {
+  if (tkPickInput !== null) {
+    return tkPickInput;
+  }
+  const pick = el('input');
+  pick.type = 'file';
+  pick.id = 'tkPick';
+  pick.multiple = true;
+  pick.accept = 'image/png,image/jpeg,image/webp,image/gif';
+  pick.hidden = true;
+  pick.setAttribute('aria-label', 'Choose screenshots');
+  pick.addEventListener('change', () => {
+    const files = Array.from(pick.files ?? []);
+    pick.value = '';
+    if (ui.screen === 'ticket' && ui.ticket !== null && tkData() !== null) {
+      void tkAddImages(ui.ticket, files);
+    }
+  });
+  tkPickInput = pick;
+  return pick;
 }
 
 function tkImageAction(action: string | undefined, name: string | undefined): void {
   const key = ui.ticket;
-  // The Images card is drawn on the page of a ticket: ui.ticket is its key.
+  // The Screenshots card is drawn on the page of a ticket: ui.ticket is its key.
   if (ui.screen !== 'ticket' || typeof name !== 'string' || key === null) {
     return;
   }
@@ -1047,7 +1473,48 @@ function tkImageAction(action: string | undefined, name: string | undefined): vo
     void tkRemoveImage(key, name);
   } else if (action === 'copy') {
     void tkCopyImage(key, name);
+  } else if (action === 'view') {
+    tkViewImage(name);
   }
+}
+
+// Shows a screenshot whole in the page's dialog (null closes it); the focus goes to its Close, and
+// back to its thumbnail once closed.
+function tkViewImage(name: string | null): void {
+  const was = state.tk.viewing;
+  state.tk.viewing = name;
+  renderTicket();
+  const page = byId('ticket');
+  if (name !== null) {
+    page.querySelector<HTMLElement>('[data-tk="view-close"]')?.focus();
+  } else if (was !== null) {
+    page.querySelectorAll<HTMLElement>('[data-tkimg="view"]').forEach((node) => {
+      if (node.dataset.name === was) {
+        node.focus();
+      }
+    });
+  }
+}
+
+// The dialog of the screenshot shown whole, with Close (Escape too); null without one, or once the
+// screenshot left the ticket.
+function tkImageDialog(key: string): HTMLElement | null {
+  const name = state.tk.viewing;
+  const images = tkRow()?.attachments ?? [];
+  if (name === null || !images.some((image) => image.name === name)) {
+    return null;
+  }
+  const dialog = el('div', 'tk-viewer');
+  dialog.setAttribute('role', 'dialog');
+  dialog.setAttribute('aria-modal', 'true');
+  dialog.setAttribute('aria-label', `Screenshot ${name}`);
+  const img = el('img');
+  img.src = attachmentPath(key, name);
+  img.alt = `Screenshot ${name}`;
+  const bar = el('div', 'row');
+  bar.append(el('span', 'mono fs12 grow', name), button('btn', 'Close', { tk: 'view-close' }));
+  dialog.append(img, bar);
+  return dialog;
 }
 
 // Each image goes up at once, in order and without a name: the server tells its type and numbers
@@ -1063,12 +1530,20 @@ function tkAddImages(key: string, files: File[]): Promise<void> {
   return tkUploads;
 }
 
+// Each file is checked as New ticket's are (addNewImages): at most MAX_IMAGES per ticket (those it
+// has, then those attached here), at most 5 MB, and a PNG, JPEG, WebP or GIF by its first bytes; the
+// server checks every upload again.
 async function tkUpload(key: string, files: File[]): Promise<void> {
   const done: string[] = [];
   const failed: string[] = [];
+  const had = ticketByKey(key)?.attachments.length ?? tkRow()?.attachments.length ?? 0;
   for (const file of files) {
-    if (file.size > MAX_IMAGE_BYTES) {
+    if (had + done.length >= MAX_IMAGES) {
+      failed.push(`${fileLabel(file)} (at most ${MAX_IMAGES} images per ticket)`);
+    } else if (file.size > MAX_IMAGE_BYTES) {
       failed.push(`${fileLabel(file)} (larger than 5 MB)`);
+    } else if (await imageExtension(file).catch(() => null) === null) {
+      failed.push(`${fileLabel(file)} (not a PNG, JPEG, WebP or GIF image)`);
     } else {
       try {
         const result = await postBytes(`api/tickets/${jobPath(key)}/attachments`, file);

@@ -134,7 +134,7 @@ function waitingAge(since: string): HTMLElement {
 }
 
 // The notices of a waiting job that apply: a refused hand-over, a changed Task file, the turn
-// limit, the planner's suggestion, the last review's comments.
+// limit, the last review's comments.
 function noticesOf(job: JobRow): HTMLElement[] {
   const notes: HTMLElement[] = [];
   const skipped = skippedNote(job).trim();
@@ -146,12 +146,6 @@ function noticesOf(job: JobRow): HTMLElement[] {
   }
   if (typeof job.turn_limit === 'string') {
     notes.push(el('div', 'meta note', job.turn_limit));
-  }
-  const suggestion = job.planner?.suggestion;
-  if (suggestion !== null && suggestion !== undefined && typeof suggestion.note === 'string') {
-    const note = el('div', 'meta note planner-clip', `The planner suggests changes: ${suggestion.note}`);
-    note.setAttribute('title', suggestion.note);
-    notes.push(note);
   }
   return [...notes, ...lastReviewCardLine(job)];
 }

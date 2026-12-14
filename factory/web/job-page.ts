@@ -292,9 +292,6 @@ function describeOutcome(action: string, result: unknown): Outcome {
   if (action === 'review') {
     return { level: 'ok', text: `The review of iteration ${data.iteration} runs again (state ${data.state}).` };
   }
-  if (action === 'suggestion-dismiss') {
-    return data.dismissed === true ? { level: 'ok', text: 'Dismissed the planner\'s suggestion.' } : { level: 'info', text: 'There was no suggestion of the planner to dismiss.' };
-  }
   if (action === 'last-review-dismiss' && typeof data.dismissed === 'number') {
     return { level: 'ok', text: `Dismissed ${counted(data.dismissed, 'comment')} of the last review.` };
   }
@@ -350,7 +347,6 @@ const DONE_TEXT: Readonly<Record<string, string>> = {
   archive: 'Archived', 'mr-create': 'Merge request opened', 'mr-merge': 'Merged', 'mr-status': 'MR status read',
   pause: 'Paused', resume: 'Resumed', restart: 'Restarted', handover: 'Handed over to your checkout', takeback: 'Taken back', 'handed-done': 'Your push is recorded',
   'merged-archive': 'Merged and archived',
-  'suggestion-send': 'Suggestion sent', 'suggestion-dismiss': 'Suggestion dismissed',
   'last-review-send': 'Comments sent', 'last-review-dismiss': 'Comments dismissed',
 };
 

@@ -83,13 +83,11 @@ interface JobSummary {
 
 // A job's planner block: src/dashboard-payloads.ts plannerOf. owner: who plans the ticket; chat:
 // the ticket's planning chat link; discuss: the message about the result and its ChatGPT link
-// (null: copy it), only while the job waits for the user; suggestion: the planner's note while it
-// is shown (src/planner.ts).
+// (null: copy it), only while the job waits for the user.
 interface JobPlanner {
   owner: TicketOwner;
   chat: string | null;
   discuss: { message: string; url: string | null } | null;
-  suggestion: { note: string; sha256: string; at: string } | null;
 }
 
 // A job of api/jobs and of the stream's jobs events: src/dashboard.ts jobsPayload, jobSummary with
@@ -185,8 +183,8 @@ interface ActionResult {
   discarded?: boolean;
   worktree?: string | null;
   queued?: boolean;
-  // Dismiss of the planner's suggestion: whether there was one; of the last review's comments: how many were dismissed.
-  dismissed?: boolean | number;
+  // Dismiss of the last review's comments: how many were dismissed.
+  dismissed?: number;
 }
 
 // A running job's progress: src/progress.ts Progress, its phase src/progress.ts PHASES.
@@ -452,11 +450,14 @@ interface CheckOutput {
   verdict: 'ready' | 'not_ready';
 }
 // check.executor: who made the primary check (absent: Claude, an older record);
-// effort: the primary's effort (null: none; absent: not known); codex_tokens: a Codex primary's tokens.
+// effort: the primary's effort (null: none; absent: not known); codex_tokens: a Codex primary's tokens;
+// codex: the supplemental Codex check of the same run beside Claude's (src/task-check-codex.ts
+// CodexCheck), absent without one.
 interface CheckView {
   check: {
     status: 'checked' | 'failed'; output: CheckOutput | null; error: string | null; model: string | null; cost_usd: number | null; ended_at: string;
     executor?: 'claude' | 'codex'; effort?: string | null; codex_tokens?: { input: number; cached_input: number; output: number };
+    codex?: { status: 'checked' | 'failed'; output: CheckOutput | null; error: string | null; model: string | null };
   } | null;
   stale: boolean;
   running: boolean;
@@ -607,6 +608,8 @@ interface TicketRow extends TicketEntry {
   queue_retry: { code: 'fetch_failed'; at: string; retries: number } | null;
   // ISO 8601: since when the plan's planner session waits for the user's answer; null otherwise.
   planner_waiting_since: string | null;
+  // ISO 8601: when it entered the run queue (src/queue.ts QueueRow.queued_at); null out of the queue.
+  queue_queued_at: string | null;
 }
 // A ticket in the run queue: its position, 1-based.
 type QueuedRow = TicketRow & { queue_position: number };
@@ -774,6 +777,8 @@ interface EngineWriteResult {
 interface QueueView {
   max_running: number;
   running: number;
+  // The count of the queue's entries, every workspace's.
+  queued_total: number;
   held: boolean;
   hold_reason: string | null;
   next: { workspace: string; ticket: string } | null;
@@ -827,7 +832,10 @@ interface CheckRound {
 interface TicketPage {
   ticket: TicketEntry;
   // jira_source: the Jira plan's saved source (https://<site>/browse/<key>); null for a planner Task.
-  task: { text: string; sha256: string; jira_source: string | null };
+  // mtime: when the file was last written (ISO 8601).
+  task: { text: string; sha256: string; mtime: string; jira_source: string | null };
+  // Whether the workspace's automatic Task checks run (src/task-check-auto.ts AutoChecks.automatic).
+  check_automatic: boolean;
   plan: TicketPlan;
   check: CheckView | null;
   check_rounds: number;
@@ -835,7 +843,7 @@ interface TicketPage {
   check_usd_complete: boolean;
   // Each round, newest first.
   check_round_list: CheckRound[];
-  history: Array<{ ts: string | null; text: string }>;
+  history: TimelineEntry[];
   // When you approved the revision shown (task.sha256); null when you did not.
   plan_approved_at: string | null;
   // The ticket's planner session while one runs, else null.
@@ -850,6 +858,18 @@ interface TicketPlan {
   files: Array<{ path: string; sensitive: boolean }>;
   scoped: boolean;
   waits_for: PlanDependency[];
+  // src/task-file.ts taskSize, taskSlice's kind and taskPoints (null without valid points).
+  size: 'small' | 'medium' | 'complex';
+  kind: 'mechanical' | 'preparation' | 'change' | 'switch' | 'cleanup';
+  points: number | null;
+}
+// What happened to a plan: src/ticket-history.ts TimelineKind and TimelineEntry.
+type TimelineKind = 'created' | 'written' | 'edited' | 'fix_added' | 'queued_by_itself' | 'plan_approved' | 'revised' | 'checked' | 'started' | 'changed_outside' | 'note';
+interface TimelineEntry {
+  ts: string | null;
+  kind: TimelineKind;
+  by: 'you' | 'context_owner' | 'factory' | 'file' | null;
+  text: string;
 }
 // A ticket the plan waits for (of another workspace as <workspace>/<ticket>): src/dashboard.ts planOf.
 interface PlanDependency {

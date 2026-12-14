@@ -95,13 +95,6 @@ export const POST_ROUTES = {
     shape: '{"message": string}', body: z.strictObject({ message: z.string() }), command: 'quickfix',
     call: (actions, _queue, [w, t], body) => actions.quickFix(w, t, body.message),
   }),
-  // The planner's suggestion (src/planner.ts), on the dashboard only: Send gives the note the page
-  // showed (its sha256) to say, as the User's own message; Dismiss removes it.
-  'suggestion-send': job({
-    shape: '{"sha256": string}', body: z.strictObject({ sha256: z.string() }), refresh: 'job',
-    call: (actions, _queue, [w, t], body) => actions.sendSuggestion(w, t, body.sha256),
-  }),
-  'suggestion-dismiss': job({ ...EMPTY, refresh: 'job', call: (actions, _queue, [w, t]) => actions.dismissSuggestion(w, t) }),
   // The last review's comments (src/last-review-choices.ts), on the dashboard only: Send gives the
   // chosen comments (their ids, at the iteration the page showed) to say, as the User's own
   // message; Dismiss records them dismissed.
@@ -247,9 +240,10 @@ export function openWhileUpdating(route: PostRoute): boolean {
 // job's detail sends them to the page as confirm_actions.
 export const CONFIRM_ACTIONS: readonly RouteName[] = (Object.keys(POST_ROUTES) as RouteName[]).filter((name) => POST_ROUTES[name].confirm === true);
 
-// The job actions the dashboard no longer has (simplify: sf simplify only): api/jobs/<ws>/<ticket>/<name>
-// is no route, an empty 404 whatever the method, not a 405 of a read path.
-export const RETIRED_JOB_ACTIONS: readonly string[] = ['simplify'];
+// The job actions the dashboard no longer has (simplify: sf simplify only; suggestion-send and
+// suggestion-dismiss: the planner proposes no change to a job any more):
+// api/jobs/<ws>/<ticket>/<name> is no route, an empty 404 whatever the method, not a 405 of a read path.
+export const RETIRED_JOB_ACTIONS: readonly string[] = ['simplify', 'suggestion-send', 'suggestion-dismiss'];
 
 // GET api/workspaces/<ws>/merge-requests, api/workspaces/<ws>/merge-requests/<number>/threads and
 // .../<number>/overview: the open merge requests of the workspace's origin, the review threads of

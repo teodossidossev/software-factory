@@ -63,7 +63,7 @@ for (const width of [360, 390, 768] as const) {
     assert.deepEqual(await sideScroll(fx, ['#job', '#jhead', '#scrMr .form2', '#scrMr .mrbar']), []);
 
     await fx.open(`${WS}/${PLANNED.unqueued}/ticket`);
-    await fx.page.locator('#ticket .card2').filter({ has: fx.page.locator('h3', { hasText: 'Task file' }) }).getByRole('tab', { name: 'Edit' }).waitFor();
+    await fx.page.locator('#ticket .card2').filter({ has: fx.page.locator('h3', { hasText: 'The Task' }) }).getByRole('tab', { name: 'Edit' }).waitFor();
     assert.deepEqual(await sideScroll(fx, ['#ticket', '#ticket .jhead', '#ticket .form2']), []);
   });
 }

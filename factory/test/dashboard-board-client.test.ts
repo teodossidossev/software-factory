@@ -372,14 +372,15 @@ test('board client: the job page\'s sentence of a job parked on a usage limit or
 
 test('board client: a Needs you card: the ring dot, how long it waits, what it waits for, the notices, and one button pointing where the next step is', async () => {
   const note = 'Keep the button,\nrename it.';
-  const planner = (owner: string, discuss: Record<string, unknown> | null, suggestion: unknown = null) => ({ planner: { owner, chat: null, discuss, suggestion } });
+  const planner = (owner: string, discuss: Record<string, unknown> | null, extra: Record<string, unknown> = {}) => ({ planner: { owner, chat: null, discuss, ...extra } });
   const turnLine = 'The Implementer reached the turn limit while making progress; the factory went on by itself (1 of 1).';
   const jobs = [
     job('C', 'needs_human', { error: { code: 'review_churn', message: 'x' }, stop: { items: [{}], saves_lines: null } }),
     job('M', 'needs_human', { error: { code: 'max_turns', message: 'x' }, turn_limit: turnLine }),
     job('E', 'needs_human', { error: { code: 'gate_failed', message: 'x' } }),
     job('Q', 'needs_human', { error: { code: 'implementer_question', message: 'x' } }),
-    job('S', 'needs_human', { error: { code: 'max_turns', message: 'x' }, ...planner('chatgpt', null, { note, sha256: 'a'.repeat(64), at: minutesAgo(2) }) }),
+    // A suggestion an older server still sent: the card draws nothing of it (SF-427).
+    job('S', 'needs_human', { error: { code: 'max_turns', message: 'x' }, ...planner('chatgpt', null, { suggestion: { note, sha256: 'a'.repeat(64), at: minutesAgo(2) } }) }),
     job('R', 'ready_for_human_review', { handoff_skipped: { message: 'The checkout has changes.' } }),
     job('H', 'handed_over', { prepared_commit: 'a'.repeat(40) }),
     job('F', 'failed', { error: { code: 'boom', message: 'it broke' } }),
@@ -417,7 +418,7 @@ test('board client: a Needs you card: the ring dot, how long it waits, what it w
   const notes = (key: string): string[] => card(page, key).all().filter((element) => element.classList.contains('note')).map((element) => element.textContent);
   assert.deepEqual(notes('app/M'), [turnLine]);
   assert.deepEqual(notes('app/R'), ['Not handed over to your checkout: The checkout has changes.']);
-  assert.deepEqual([notes('app/S'), part(card(page, 'app/S'), 'planner-clip')!.getAttribute('title')], [[`The planner suggests changes: ${note}`], note]);
+  assert.deepEqual([notes('app/S'), part(card(page, 'app/S'), 'planner-clip'), card(page, 'app/S').textContent.includes(note)], [[], undefined, false]);
   assert.deepEqual([notes('app/PC'), notes('app/PK'), notes('app/C')], [['2 review comments not sent'], [], []]);
   // Pushed: the merge request's link and the ChatGPT link go where they point, not to the job.
   const pl = card(page, 'app/PL');

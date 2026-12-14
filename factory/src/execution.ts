@@ -316,21 +316,6 @@ export class Execution implements RunnerWork {
     return this.#parts.turns.quickFix(workspaceName, ticket, message);
   }
 
-  // The dashboard's Send and Dismiss of the planner's suggestion (src/planner.ts): Send gives the
-  // shown note, by its sha256, to say.
-  sendSuggestion(workspaceName: string, ticket: string, sha256: string): Promise<{ state: JobState; queued: boolean }> {
-    return this.#parts.turns.sendSuggestion(workspaceName, ticket, sha256);
-  }
-
-  dismissSuggestion(workspaceName: string, ticket: string): Promise<{ dismissed: boolean }> {
-    return this.#parts.turns.dismissSuggestion(workspaceName, ticket);
-  }
-
-  // MCP's suggest_changes: the planner's note to the job's Implementer stored (src/planner.ts).
-  suggestChanges(workspaceName: string, ticket: string, note: string): Promise<{ stored: true; sha256: string }> {
-    return this.#parts.turns.suggestChanges(workspaceName, ticket, note);
-  }
-
   // The dashboard's Send and Dismiss of the last review's comments (src/last-review-choices.ts):
   // Send gives the stored texts of the shown comments the page chose, by id, to say; shownIds: every
   // comment the page showed, the ones not chosen dismissed with the Send.

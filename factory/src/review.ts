@@ -19,7 +19,7 @@ import { handbookSection, userDecisionLines } from './prompts.js';
 import { acceptedLines, type DeltaMaterial, deltaLines, OUTSIDE_DELTA, OUTSIDE_DELTA_DESCRIPTION } from './review-delta.js';
 import { ENV_FILE_RULES } from './rules.js';
 import { type PathDenials, type SandboxDenials, withSandboxDenials } from './sandbox-denials.js';
-import { JOB_SESSION_SETTINGS, sessionEnvironment, withSandboxEnvDenials } from './session.js';
+import { jobSessionSettings, sessionEnvironment, withSandboxEnvDenials } from './session.js';
 import { SKILL_BLOCKS_LINE, skillBlocksOf, type SkillNames } from './skills.js';
 import { TASK_DIR } from './task-file.js';
 
@@ -360,7 +360,7 @@ export function outsideInstructionFiles(cwd: string): string[] {
 // repository's own settings and instructions only. settingSources ['project'] leaves out the user's
 // settings and ~/.claude/CLAUDE.md; CLAUDE_CODE_DISABLE_AUTO_MEMORY leaves out the user's
 // auto-memory of the project, which the CLI loads whatever the setting sources; claudeMdExcludes
-// leaves out the instruction files above the worktree; JOB_SESSION_SETTINGS runs no settings hook.
+// leaves out the instruction files above the worktree; jobSessionSettings runs no settings hook.
 export function reviewSessionOptions(options: Omit<ReviewOptions, 'onMessage' | 'signal' | 'pathDenials'>, abortController: AbortController): Options {
   return readOnlySessionOptions(options, abortController, REVIEW_SCHEMA);
 }
@@ -387,7 +387,7 @@ export function readOnlySessionOptions(
     cwd: options.cwd,
     permissionMode: options.mcp !== undefined ? 'dontAsk' : 'auto',
     settingSources: options.settingSources ?? ['project'],
-    settings: { claudeMdExcludes: outsideInstructionFiles(options.cwd), ...JOB_SESSION_SETTINGS },
+    settings: { claudeMdExcludes: outsideInstructionFiles(options.cwd), ...jobSessionSettings(environment) },
     tools: options.tools ?? REVIEW_TOOLS,
     disallowedTools: [...(options.mcp !== undefined ? REVIEW_DENIED_TOOLS.filter((rule) => rule !== 'mcp__*') : REVIEW_DENIED_TOOLS), ...deny, ...(options.deny ?? [])],
     strictMcpConfig: true,

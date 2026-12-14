@@ -103,6 +103,25 @@ test('parseRegistry, resolveWorkspace and editedEntry (SF-349-1): test_merged tr
   assert.deepEqual(editedEntry({ read_checkout: '/srv/a', test_merged: true }, edit), { read_checkout: '/srv/b', test_merged: true });
 });
 
+test('parseRegistry, saveRegistry and editedEntry: job_node_heap_mb is absent or a positive whole number of MB, the largest safe one included; zero, negative, fractional and non-numeric values are refused naming the key; the Edit keeps it', async () => {
+  assert.deepEqual(parseRegistry(JSON.stringify({ workspaces: { app: { read_checkout: '/srv/app' } } })).workspaces.app, { read_checkout: '/srv/app' });
+  for (const mb of [1, 4096, 100000, Number.MAX_SAFE_INTEGER]) {
+    assert.deepEqual(parseRegistry(JSON.stringify({ workspaces: { app: { read_checkout: '/srv/app', job_node_heap_mb: mb } } })).workspaces.app, { read_checkout: '/srv/app', job_node_heap_mb: mb });
+  }
+  for (const mb of [0, -1, -4096, 0.5, 4096.5, '4096', '', true, null, [4096], { mb: 4096 }]) {
+    const text = JSON.stringify({ workspaces: { app: { read_checkout: '/srv/app', job_node_heap_mb: mb } } });
+    assert.throws(() => parseRegistry(text), (error: unknown) => error instanceof FactoryError && error.code === 'registry_invalid' && /workspaces\.app\.job_node_heap_mb/.test(error.message), text);
+  }
+  // The runner mode leaves out unknown keys only: a wrong value of the known key is refused there too.
+  assert.throws(() => parseRegistry(JSON.stringify({ workspaces: { app: { read_checkout: '/srv/app', job_node_heap_mb: 0 } } }), { runner: () => assert.fail('logged') }), { code: 'registry_invalid' });
+  const dir = join(temp, 'job-node-heap');
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, job_node_heap_mb: 2048 } } }, dir);
+  assert.equal((await loadRegistry(dir)).workspaces.app!.job_node_heap_mb, 2048);
+  assert.deepEqual(await resolveWorkspace('app', dir), { name: 'app', readCheckout: repo, workCheckout: repo });
+  const edit = { read_checkout: '/srv/b', description: '', app: '', handoff: 'default', color: 'auto', digest: { track: false, my_work: false } } as const;
+  assert.deepEqual(editedEntry({ read_checkout: '/srv/a', job_node_heap_mb: 2048 }, edit), { read_checkout: '/srv/b', job_node_heap_mb: 2048 });
+});
+
 test('parseRegistry, resolveWorkspace and editedEntry (LR1-10): last_review_skill is an absolute path, a relative one or a non-string refused; lastReviewSkill when set; the Edit keeps it', async () => {
   assert.deepEqual(parseRegistry(JSON.stringify({ workspaces: { app: { read_checkout: '/srv/app', last_review_skill: '/srv/skills/review' } } })).workspaces.app, { read_checkout: '/srv/app', last_review_skill: '/srv/skills/review' });
   for (const skill of ['skills/review', './review', '', true, 1, null]) {

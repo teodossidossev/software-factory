@@ -18,6 +18,7 @@ import { delimiter, isAbsolute, join } from 'node:path';
 import type { CodexEffort } from './config.js';
 import type { GateTokens } from './jobs.js';
 import type { Redactor } from './redact.js';
+import { jobNodeOptions } from './runner-memory.js';
 import { filterSupports, spawnSeccomped } from './seccomp.js';
 import { issues, oneLine, REVIEW_SCHEMA, reviewBody, type ReviewInput, reviewOutput, type ReviewOutput } from './review.js';
 
@@ -191,14 +192,17 @@ export function gateArgs(options: Pick<GateOptions, 'cwd' | 'dir' | 'model' | 'e
 
 // The variables of the factory's environment the gate gets: the shell's and the locale's,
 // the proxy's, and Codex's and OpenAI's own. Nothing else: no SF_* setting, no SSH agent,
-// no other tool's key.
+// no other tool's key. NODE_OPTIONS only as a job runner's heap cap (src/runner-memory.ts), never
+// the given environment's.
 const GATE_NAMES = new Set(['PATH', 'HOME', 'LANG', 'LANGUAGE', 'TERM', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'TZ']);
 const GATE_PREFIX = /^(?:LC_|XDG_|OPENAI_|CODEX_)/;
 const PROXY_NAMES = new Set(['http_proxy', 'https_proxy', 'all_proxy', 'no_proxy']);
 
 export function gateEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const kept = (name: string): boolean => GATE_NAMES.has(name) || GATE_PREFIX.test(name) || PROXY_NAMES.has(name.toLowerCase());
-  return Object.fromEntries(Object.entries(env).filter(([name, value]) => value !== undefined && kept(name)));
+  const result = Object.fromEntries(Object.entries(env).filter(([name, value]) => value !== undefined && kept(name)));
+  const nodeOptions = jobNodeOptions();
+  return nodeOptions === undefined ? result : { ...result, NODE_OPTIONS: nodeOptions };
 }
 
 // Codex's own directory, as the launched Codex finds it in its environment (gateEnvironment):

@@ -85,7 +85,16 @@ process.stdin.on('end', () => {
       return { path, sha256: 'missing' };
     }
   });
-  appendFileSync(join(home, 'fake-codex.log'), `${JSON.stringify({ argv, cwd: process.cwd(), prompt, env: Object.keys(process.env).sort(), pid: process.pid, images })}\n`);
+  // The run's NODE_OPTIONS and its own OOM score adjustment (null when /proc cannot be read): what
+  // the job's runner gave its agents (src/runner-memory.ts).
+  let oomScoreAdj: string | null;
+  try {
+    oomScoreAdj = readFileSync('/proc/self/oom_score_adj', 'utf8').trim();
+  } catch {
+    oomScoreAdj = null;
+  }
+  const memory = { nodeOptions: process.env.NODE_OPTIONS ?? null, oomScoreAdj };
+  appendFileSync(join(home, 'fake-codex.log'), `${JSON.stringify({ argv, cwd: process.cwd(), prompt, env: Object.keys(process.env).sort(), pid: process.pid, images, memory })}\n`);
   if (run.startFile !== undefined) {
     writeFileSync(join(home, run.startFile), String(process.pid));
   }

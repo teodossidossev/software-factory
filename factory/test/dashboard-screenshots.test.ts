@@ -65,7 +65,7 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     ['board.ts', ['#board']], ['board-cards.ts', ['#board']], ['coordinator.ts', ['#board']], ['home.ts', ['#board', '#home']],
     ['workflow-view.ts', ['#workflow']], ['workflow-graph.ts', ['#workflow']], ['workflow-planning.ts', ['#workflow']], ['workflow-editor.ts', ['#workflow']],
     ['goals.ts', ['#goals']], ['reports.ts', ['#digest', '#stats']], ['digest-brief.ts', ['#digest']], ['review-page.ts', ['#merge-requests']], ['skills.ts', ['#skills']],
-    ['worklog.ts', ['#worklog']], ['worklog-day.ts', ['#worklog']], ['ticket-page.ts', ['#fixture/SF-4/ticket']], ['planner.ts', ['#fixture/SF-4/ticket']],
+    ['worklog.ts', ['#worklog']], ['worklog-day.ts', ['#worklog']], ['ticket-page.ts', ['#fixture/SF-4/ticket']], ['planner.ts', ['#fixture/SF-4/ticket']], ['setup.ts', ['#new-ticket']],
     // The stop card's files show the stopped job too (SF-5, its gate_rounds stop); the stop words and
     // the job's screens also the workflow agents' two stops (SF-9, SF-10) and the board.
     ['composer.ts', [J, S5]], ['last-review.ts', [J]], ['stop-words.ts', ['#board', J, S5, '#fixture/SF-9', '#fixture/SF-10']], ['review-results.ts', [J, `${J}/mr`]],
@@ -567,6 +567,12 @@ test('the Goals readiness holds on both versions of the page once both weeks are
   assert.equal(holds(goals, [week('2026-12-07', 1), week('2026-11-30', 2)]), true);
   assert.equal(holds(goals, [week('2026-12-07', 1)]), false);
   assert.equal(holds(goals, []), false);
+  // New ticket: drawn once the plan checker under its workspace names Claude (the fixture's classic workflow).
+  assert.deepEqual(PAGES.get('#new-ticket'), { selector: '#new-ticket form #new-ticket-checker', text: 'Claude' });
+  const checker = (text: string, drawn = true): Modelled => ({ selectors: ['#new-ticket form #new-ticket-checker'], text, drawn });
+  assert.equal(holds(PAGES.get('#new-ticket')!, [checker('Claude checks its plans. Automatic checks are off. You can check manually. Automatic plan revision is off. Approval is optional. The queue can start without it.')]), true);
+  assert.equal(holds(PAGES.get('#new-ticket')!, [checker('Reading the workspace\'s workflow…')]), false);
+  assert.equal(holds(PAGES.get('#new-ticket')!, [checker('Claude checks its plans.', false)]), false);
   // A page of one check.
   const board = PAGES.get('#board')!;
   const card: Modelled = { selectors: ['#cols .card[data-open="fixture/SF-6"] .meta.progress'], text: 'Cypress: 34 of 81 specs, about 34 min left' };

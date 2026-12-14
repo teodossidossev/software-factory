@@ -2,7 +2,8 @@
 // Landed today) and their cards by state, a card's one next step, the dependency chip, the run
 // queue in Waiting's header and the queue's keys, drag and confirmations; the top bar's More menu
 // and Settings with their pages; the search kept in the URL across typing, a reload, Back and
-// Forward.
+// Forward; New ticket as its own page (SF-422): its return to the filtered board, a draft held over
+// Back and Forward and a closing tab, and its fit at 1280 px.
 import assert from 'node:assert/strict';
 import { browserTest, eventually, type Fixture, JOBS, PLANNED, WS } from './support.js';
 
@@ -269,4 +270,67 @@ browserTest('search: typing keeps #board?ws=…&q=… in the URL without new his
   await eventually(async () => (await keysIn(fx, '#list-working')).sort(), [JOBS.reviewing, JOBS.working].sort());
   // The reload and the job page end their streams; nothing else failed.
   assert.deepEqual(fx.problems.filter((problem) => !/^request failed: GET \S+\/api\/stream\?\S* net::ERR_ABORTED$/.test(problem)), []);
+});
+
+browserTest('board: New ticket opens as its page from the filtered board and fits 1280 px; a draft holds Back and Forward (Keep editing puts the page\'s entry back, Discard follows), and a closing tab asks; Cancel goes back with the filter', async (fx) => {
+  await fx.page.setViewportSize({ width: 1280, height: 900 });
+  await fx.open(`board?ws=${WS}`);
+  await eventually(async () => hash(fx), `#board?ws=${WS}`);
+  const openPage = async (): Promise<void> => {
+    await fx.page.locator('#open-new-ticket').click();
+    await fx.page.locator('#new-ticket').waitFor();
+  };
+  const held = (): Promise<boolean> => fx.page.locator('#nt-discard').isVisible();
+  await openPage();
+  assert.equal(hash(fx), '#new-ticket');
+  // The suggested key, the plan checker under the workspace, What happens next; no horizontal overflow.
+  assert.equal(await fx.page.locator('#ticket-key').inputValue(), 'SF-10');
+  await fx.page.locator('#nt-rail li').first().waitFor();
+  assert.deepEqual(await fx.page.evaluate(() => [document.documentElement.scrollWidth, document.getElementById('new-ticket')!.scrollWidth, window.innerWidth]), [1280, 1280, 1280]);
+  // A clean form: Back goes at once.
+  await fx.page.goBack();
+  await fx.page.locator('#cols').waitFor();
+  assert.equal(hash(fx), `#board?ws=${WS}`);
+  await fx.page.goForward();
+  await fx.page.locator('#new-ticket').waitFor();
+  // A draft: Back is held; Keep editing puts the page's entry back without a new one, the focus on Title.
+  await fx.page.locator('#ticket-title').fill('Half a thought');
+  const entries = await fx.page.evaluate(() => history.length);
+  await fx.page.goBack();
+  await eventually(held, true);
+  await fx.page.locator('#nt-keep').click();
+  await eventually(async () => hash(fx), '#new-ticket');
+  assert.deepEqual([await fx.page.evaluate(() => history.length), await fx.page.evaluate(() => document.activeElement?.id), await fx.page.locator('#ticket-title').inputValue()], [entries, 'ticket-title', 'Half a thought']);
+  // Back again and Discard: the filtered board, and Forward opens a fresh form.
+  await fx.page.goBack();
+  await eventually(held, true);
+  await fx.page.locator('#nt-discard-ok').click();
+  await fx.page.locator('#cols').waitFor();
+  assert.deepEqual([hash(fx), await fx.page.locator('#workspace-filter').inputValue()], [`#board?ws=${WS}`, WS]);
+  await fx.page.goForward();
+  await fx.page.locator('#new-ticket').waitFor();
+  assert.equal(await fx.page.locator('#ticket-title').inputValue(), '');
+  // Cancel of a clean form: back to the filtered board.
+  await fx.page.locator('#nt-cancel').click();
+  await fx.page.locator('#cols').waitFor();
+  assert.equal(hash(fx), `#board?ws=${WS}`);
+  // Forward onto a later entry with a draft: held, and Keep editing steps back to the page.
+  await fx.page.goBack();
+  await fx.page.locator('#new-ticket').waitFor();
+  await fx.page.locator('#ticket-request').fill('Words');
+  const later = await fx.page.evaluate(() => history.length);
+  await fx.page.goForward();
+  await eventually(held, true);
+  await fx.page.locator('#nt-keep').click();
+  await eventually(async () => hash(fx), '#new-ticket');
+  assert.equal(await fx.page.evaluate(() => history.length), later);
+  // A closing tab with the draft asks first; dismissed, the page and the draft stay.
+  const dialogs: string[] = [];
+  fx.page.once('dialog', (dialog) => {
+    dialogs.push(dialog.type());
+    void dialog.dismiss();
+  });
+  await fx.page.close({ runBeforeUnload: true });
+  await eventually(async () => dialogs, ['beforeunload']);
+  assert.equal(await fx.page.locator('#ticket-request').inputValue(), 'Words');
 });

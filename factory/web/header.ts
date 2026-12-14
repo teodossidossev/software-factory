@@ -89,15 +89,16 @@ const pageShown = (): MainView | 'stats' => (ui.screen === 'stats' ? 'stats' : m
 function renderHeader(): void {
   renderHomeCount();
   renderFilter();
-  const view = pageShown();
-  for (const [id, tab] of [['open-home', 'home'], ['open-board', 'board'], ['open-more', 'stats'], ['open-stats', 'stats']] as const) {
+  // The New ticket page marks New ticket, no tab.
+  const view = ui.screen === 'new-ticket' ? 'new-ticket' : pageShown();
+  for (const [id, tab] of [['open-home', 'home'], ['open-board', 'board'], ['open-more', 'stats'], ['open-stats', 'stats'], ['open-new-ticket', 'new-ticket']] as const) {
     if (tab === view) {
       byId(id).setAttribute('aria-current', 'page');
     } else {
       byId(id).removeAttribute('aria-current');
     }
   }
-  byIdAs('page-select', 'select').value = view;
+  byIdAs('page-select', 'select').value = pageShown();
   renderPill();
   renderRunQueue();
 }
@@ -231,13 +232,15 @@ function setLimit(delta: number): void {
     ({ level: 'ok', text: `Run up to ${fieldOf(data, 'max_running')} job${fieldOf(data, 'max_running') === 1 ? '' : 's'} at once.` }));
 }
 
+// Each destination of the bar and the page select goes through ntGuard (planning-source.js): from
+// the New ticket page with a draft, only after the discard question.
 function initHeader(): void {
-  byId('open-home').addEventListener('click', openHome);
-  byId('open-board').addEventListener('click', () => showMain('board'));
-  byId('open-settings').addEventListener('click', openSettings);
+  byId('open-home').addEventListener('click', () => ntGuard(openHome));
+  byId('open-board').addEventListener('click', () => ntGuard(() => showMain('board')));
+  byId('open-settings').addEventListener('click', () => ntGuard(openSettings));
   byId('open-more').addEventListener('click', () => setMoreNav(!moreOpen));
   // The Worklog item, shown with its count of open days while the worklog is on (worklog.js).
-  byId('open-worklog').addEventListener('click', openWorklog);
+  byId('open-worklog').addEventListener('click', () => ntGuard(openWorklog));
   // The Workspaces drawer's links: the drawer closes, the page opens.
   for (const [id, open] of [['open-workflow', openWorkflow], ['open-skills', openSkills]] as const) {
     byId(id).addEventListener('click', () => {
@@ -255,9 +258,12 @@ function initHeader(): void {
   pages.value = pageShown();
   pages.addEventListener('change', () => {
     const open = PAGE_OPEN[pages.value];
-    byId('merge-requests').hidden = true;
-    open?.();
     pages.value = pageShown();
+    ntGuard(() => {
+      byId('merge-requests').hidden = true;
+      open?.();
+      pages.value = pageShown();
+    });
   });
   const filter = byIdAs('workspace-filter', 'select');
   filter.addEventListener('change', () => {

@@ -46,9 +46,10 @@ export type PageReadiness = Readiness | readonly Readiness[];
 // shows of the fixture's data: the e2e job's Cypress progress on its card, the workflow's first step, both Goals weeks
 // (on a Goals page with tiles, this week's landings tile beside last week's; on the older one with
 // one weekly table, each week's button of its Tasks), the digest's section, the Stats tiles, the
-// review request, the skill, the worklog's day, the planned ticket's Task, the ready job's Stream
-// with its last review's comments, its MR title and added line, the stopped job's stop card and the
-// e2e job's strip with its whole Cypress note.
+// review request, the skill, the worklog's day, the planned ticket's Task, New ticket's plan
+// checker under its workspace (the classic workflow's: Claude), the ready job's Stream with its
+// last review's comments, its MR title and added line, the stopped job's stop card and the e2e
+// job's strip with its whole Cypress note.
 const J = `#${WS}/SF-1`;
 const S5 = `#${WS}/SF-5`;
 const S6 = `#${WS}/SF-6`;
@@ -67,6 +68,7 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   ['#skills', { selector: '[data-sk-open="fixture-skill"]' }],
   ['#worklog', { selector: '.wl-dayitem' }],
   [`#${WS}/SF-4/ticket`, { selector: '#ticket', text: 'Fixture task body' }],
+  ['#new-ticket', { selector: '#new-ticket form #new-ticket-checker', text: 'Claude' }],
   // The Stream drawn, and the last review's two comments shown above it (the text a check asks for
   // is every counted element's: each comment names its line).
   [J, { selector: '#scrStream:has(#stream li.e) #last-review .finding', text: 'src/greeting.ts:2', min: 2 }],
@@ -91,6 +93,7 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'goals.ts': ['#goals'],
   'reports.ts': ['#digest', '#stats'], 'digest-brief.ts': ['#digest'],
   'review-page.ts': ['#merge-requests'],
+  'setup.ts': ['#new-ticket'],
   'skills.ts': ['#skills'],
   'worklog.ts': ['#worklog'], 'worklog-day.ts': ['#worklog'],
   'ticket-page.ts': [`#${WS}/SF-4/ticket`], 'planner.ts': [`#${WS}/SF-4/ticket`],
@@ -181,6 +184,7 @@ const WORKSPACES: WorkspacesPayload = {
   workspaces: [{
     name: WS, path: '/fixture', liveJobs: 5, problem: null, handoff: null, color: 'teal', app: WS, description: 'The capture\'s fixture workspace.',
     derived_description: null, digest: { track: true, my_work: true }, planning_source: 'planner', planning_problem: null,
+    jira_available: false, suggested_key: 'SF-5', auto_planner: true,
   }],
   handoff_default: 'off',
   digest: { times: ['08:00'], weekdays_only: true, language: 'en' },

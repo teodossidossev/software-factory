@@ -174,7 +174,7 @@ function select(key: string): void {
   void loadStream(key);
 }
 
-// ---------- What opens after Start (the job's Stream) and Create & plan (the conversation, the ticket's page) ----------
+// ---------- What opens after Start (the job's Stream) and Create and plan (the conversation, the ticket's page) ----------
 
 // The page of a ticket started from it moves to the job's Stream once the new job is on the board
 // (the stream's jobs event may come before or after Start's answer); an earlier failed or aborted
@@ -234,37 +234,47 @@ function newTicketSubmission(): number {
   return state.ticketSubmits;
 }
 
-// A ticket created with every image attached: the form's status clears and the drawer closes; for
-// Create & plan (planned: its key) its page opens at once when the board lists it, else once the
-// stream's tickets event does (openAwaitedTicket). Unless a newer submission has the form by now
-// (Create & plan's read is a wait): then the form stays as that one left it, and nothing opens.
+// A ticket created with every image attached: the form's status clears. Create only leaves the New
+// ticket page for where it was opened from (ntReturn), unless images pasted meanwhile wait there
+// for the next ticket; Create and plan, Create and check and Create
+// with auto_planner (planned: the key) open the ticket's page at once when the board lists it, else
+// once the stream's tickets event does (openAwaitedTicket). Unless a newer submission or a discard
+// has the form by now (Create and plan's read is a wait), or the user left the page meanwhile: then
+// nothing moves, and nothing opens. A new draft begun meanwhile (typed words, images) keeps Create
+// only on the page and has the ticket's page ask first (ntOpenCreated).
 function finishTicketForm(submission: number, planned: string | null): void {
-  if (submission !== state.ticketSubmits) {
+  if (submission !== state.ticketSubmits || ui.screen !== 'new-ticket') {
     return;
   }
   setSetupStatus('ticket-status', null);
-  closeDrawer();
-  if (planned !== null && ticketByKey(planned) !== null) {
-    openTicket(planned);
+  if (planned === null) {
+    if (!ntHasDraft()) {
+      ntReturn();
+    }
+  } else if (ticketByKey(planned) !== null) {
+    ntOpenCreated(planned);
   } else {
     state.openWhenListed = planned;
+    setSetupStatus('ticket-status', { level: 'pending', text: `Created ${planned}: its page opens once the board lists it.` });
   }
 }
 
 // The ticket waiting for its row, once listed: its page opens only when the user is still where
-// the create left them (a main view, the home or the board, no drawer); else it is dropped.
+// the create left them (the New ticket page, or a main view, no drawer), and from the page with a
+// new draft only after the discard question (ntOpenCreated); else it is dropped.
 function openAwaitedTicket(): void {
   const key = state.openWhenListed;
   if (key === null || ticketByKey(key) === null) {
     return;
   }
   state.openWhenListed = null;
-  if ((ui.screen === 'board' || ui.screen === 'home') && state.drawer === null) {
-    openTicket(key);
+  if ((ui.screen === 'board' || ui.screen === 'home' || ui.screen === 'new-ticket') && state.drawer === null) {
+    setSetupStatus('ticket-status', null);
+    ntOpenCreated(key);
   }
 }
 
-// ---------- New ticket's Fill from the issue ----------
+// ---------- New ticket's Fill from Jira ----------
 
 // The Jira estimate of a Fill, with the form's pair and generation it was read for.
 interface FillEstimate {
@@ -275,15 +285,17 @@ interface FillEstimate {
   raw: number;
 }
 
-// The New ticket form's pair as last seen (its workspace and its trimmed key), its generation (one
-// more on every change of the pair, a change back included) and the estimate of the last Fill.
-const ticketFill: { workspace: string; key: string; generation: number; estimate: FillEstimate | null } = { workspace: '', key: '', generation: 0, estimate: null };
-const FILL_STALE = 'The workspace or issue key changed. Fill from the issue again.';
+// The New ticket form's pair as last seen (its workspace and its trimmed Jira issue), its generation
+// (one more on every change of the pair, a change back included, and on a discarded draft), the
+// estimate of the last Fill and the number of the Fill under way (one more on each Fill and on each
+// discard, so a discarded Fill's answer touches no later draft).
+const ticketFill: { workspace: string; key: string; generation: number; estimate: FillEstimate | null; run: number } = { workspace: '', key: '', generation: 0, estimate: null, run: 0 };
+const FILL_STALE = 'The workspace or the Jira issue changed while it was read: Fill from Jira again.';
 
 // Reads the form's pair; a change advances the generation and drops the estimate.
 function noteTicketPair(): void {
   const workspace = byIdAs('ticket-workspace', 'select').value;
-  const key = byIdAs('ticket-key', 'input').value.trim();
+  const key = byIdAs('ticket-issue', 'input').value.trim();
   if (workspace !== ticketFill.workspace || key !== ticketFill.key) {
     ticketFill.workspace = workspace;
     ticketFill.key = key;
@@ -305,19 +317,29 @@ function dropFillEstimate(): void {
   ticketFill.estimate = null;
 }
 
-// Fill from the issue: the issue read of the typed key (POST api/tickets/<ws>/<key>/import,
-// once at a time, never while a create runs). An empty title gets the issue's; the request gets
-// the issue's text, after the words already typed with a blank line between. Only Create creates
-// the ticket. A workflow workspace's answer has jira_points (null without an estimate): it fills
-// nothing when the form's pair changed while it was read (FILL_STALE), else its estimate is the
-// one Create sends, said after the status; a Fill drops the previous estimate when it starts. In a
-// Jira workspace every answer, with or without jira_points, is checked so: the preview never shows
-// an earlier pair's issue.
+// A discarded draft (planning-source.js ntDiscard): its estimate goes, and a Fill still out is
+// detached: the next draft may Fill and create at once, and the old answer fills, says and frees
+// nothing.
+function dropTicketFill(): void {
+  ticketFill.run += 1;
+  ticketFill.generation += 1;
+  ticketFill.estimate = null;
+  state.setupPending.delete('ticket-fill');
+}
+
+// Fill from Jira: the read of the typed Jira issue (POST {} to api/tickets/<ws>/<issue>/import,
+// once at a time, never while a create runs), "Reading the issue…" meanwhile. An empty title gets
+// the issue's; the issue's text goes after the words already typed, with a blank line between. Only
+// a Create creates the ticket. An answer read for a pair the form no longer has (another workspace
+// or issue, a change back included), a refusal or a failure too, fills nothing and says FILL_STALE;
+// one for a discarded draft does nothing at all (dropTicketFill). An answer's jira_points (null
+// without an estimate) is the estimate the Create of the same workspace and issue sends, said after
+// the status; a Fill drops the previous one when it starts.
 async function fillTicketFromIssue(): Promise<void> {
   const workspace = byIdAs('ticket-workspace', 'select').value;
-  const key = byIdAs('ticket-key', 'input').value.trim();
+  const key = byIdAs('ticket-issue', 'input').value.trim();
   if (workspace === '' || key === '') {
-    setSetupStatus('ticket-status', { level: 'error', text: 'Type the issue key first (such as ABC-123), then press Fill from the issue.' });
+    ntFieldError('ticket-issue', 'Type the Jira issue first, such as ABC-123, then press Fill from Jira.');
     return;
   }
   if (['ticket-fill', 'ticket', 'ticket-images'].some((what) => state.setupPending.has(what))) {
@@ -326,42 +348,31 @@ async function fillTicketFromIssue(): Promise<void> {
   noteTicketPair();
   ticketFill.estimate = null;
   const generation = ticketFill.generation;
-  // Whether the form's pair or generation is no longer the one this Fill read for.
-  const stale = (): boolean => {
-    noteTicketPair();
-    return ticketFill.workspace !== workspace || ticketFill.key !== key || ticketFill.generation !== generation;
-  };
-  let estimate: FillEstimate | null = null;
-  const result = await setupRequest('ticket-fill', `api/tickets/${jobPath(`${workspace}/${key}`)}/import`, {}, 'ticket-status', (data): Outcome => {
-    const images = fieldOf(data, 'images');
-    const count = Array.isArray(images) ? images.length : 0;
-    const them = count === 1 ? 'it' : 'them';
-    const note = count > 0 ? ` The issue has ${counted(count, 'image')} the factory cannot attach: the request lists ${them}; paste ${them} into this form or on the ticket's page.` : '';
-    const text = `Filled from ${key}: read the title and the request, then create the ticket.${note}`;
-    if (!isRecord(data) || (!Object.hasOwn(data, 'jira_points') && !ticketFormJira())) {
-      return { level: 'ok', text };
-    }
-    if (stale()) {
-      return { level: 'error', text: FILL_STALE };
-    }
-    const [issue, raw, points] = ['issue', 'raw', 'points'].map((name) => fieldOf(data.jira_points, name));
-    if (typeof issue !== 'string' || typeof raw !== 'number') {
-      return { level: 'ok', text };
-    }
-    estimate = { workspace, key, generation, issue, raw };
-    return { level: 'ok', text: `${text} ${typeof points === 'number' ? `Jira estimate ${issue}: ${raw} → ${points} points.` : `Jira estimate ${issue}: ${raw} points. Split this ticket.`}` };
-  });
-  if (result === undefined) {
+  ticketFill.run += 1;
+  const run = ticketFill.run;
+  state.setupPending.add('ticket-fill');
+  setSetupStatus('ticket-status', { level: 'pending', text: 'Reading the issue…' });
+  renderSetup();
+  let result: unknown;
+  let failure: Outcome | null = null;
+  try {
+    result = await post(`api/tickets/${jobPath(`${workspace}/${key}`)}/import`, {});
+  } catch (error) {
+    failure = { level: 'error', text: error instanceof ActionError ? `${error.code}: ${error.message}` : `The issue could not be read (${errorMessage(error)}). Try Fill from Jira again.` };
+  }
+  if (run !== ticketFill.run) {
+    return; // discarded meanwhile: the pending state is the next draft's
+  }
+  state.setupPending.delete('ticket-fill');
+  noteTicketPair();
+  const stale = ticketFill.workspace !== workspace || ticketFill.key !== key || ticketFill.generation !== generation;
+  setSetupStatus('ticket-status', stale ? { level: 'error', text: FILL_STALE } : failure ?? fillOutcome(key, result, (estimate) => {
+    ticketFill.estimate = { workspace, key, generation, ...estimate };
+  }));
+  renderSetup();
+  if (failure !== null || stale) {
     return;
   }
-  // A Jira workspace's Fill is a read-only preview: Create reads the issue again (planning-source.js).
-  if (ticketFormJira()) {
-    if (!stale()) {
-      previewJiraFill(result);
-    }
-    return;
-  }
-  ticketFill.estimate = estimate;
   // The fields as they are now: words typed while the issue was read stay.
   const title = byIdAs('ticket-title', 'input');
   const request = byIdAs('ticket-request', 'textarea');
@@ -373,6 +384,23 @@ async function fillTicketFromIssue(): Promise<void> {
   if (typeof issueRequest === 'string') {
     request.value = request.value.trim() === '' ? issueRequest : `${request.value.trimEnd()}\n\n${issueRequest}`;
   }
+  ntFieldError('ticket-title', null);
+}
+
+// What a Fill's answer says: what was read, the issue's images the factory cannot attach, and its
+// Jira estimate (keep: called with it).
+function fillOutcome(key: string, data: unknown, keep: (estimate: { issue: string; raw: number }) => void): Outcome {
+  const images = fieldOf(data, 'images');
+  const count = Array.isArray(images) ? images.length : 0;
+  const them = count === 1 ? 'it' : 'them';
+  const note = count > 0 ? ` The issue has ${counted(count, 'image')} the factory cannot attach: the request lists ${them}; paste ${them} into this form or on the ticket's page.` : '';
+  const text = `Filled from ${key}: read the title and your words, then create the ticket.${note}`;
+  const [issue, raw, points] = ['issue', 'raw', 'points'].map((name) => fieldOf(fieldOf(data, 'jira_points'), name));
+  if (typeof issue !== 'string' || typeof raw !== 'number') {
+    return { level: 'ok', text };
+  }
+  keep({ issue, raw });
+  return { level: 'ok', text: `${text} ${typeof points === 'number' ? `Jira estimate ${issue}: ${raw} → ${points} points.` : `Jira estimate ${issue}: ${raw} points. Split this ticket.`}` };
 }
 
 function init(): void {
@@ -457,20 +485,9 @@ function init(): void {
     event.preventDefault();
     void submitWorkspace();
   });
-  byId('ticket-form').addEventListener('submit', (event) => {
-    event.preventDefault();
-    void submitTicket();
-  });
-  // Create & plan: the same create, then the planning conversation; Enter stays Create.
-  byId('ticket-plan').addEventListener('click', () => void submitTicket(true));
-  // Fill from the issue: the typed key's issue fills the title and the request; a change of the
-  // form's workspace or key drops the estimate of an earlier Fill.
-  byId('ticket-fill').addEventListener('click', () => void fillTicketFromIssue());
-  byId('ticket-workspace').addEventListener('change', () => {
-    noteTicketPair();
-    renderTicketSource();
-  });
-  byId('ticket-key').addEventListener('input', noteTicketPair);
+  // The New ticket page (planning-source.js): its fields, Cancel, the actions, Fill from Jira and
+  // the discard question.
+  initNewTicket();
   // The Morning digest section: typed values stay until saved.
   byId('digest-form').addEventListener('submit', (event) => {
     event.preventDefault();
@@ -489,8 +506,10 @@ function init(): void {
     byId(id).addEventListener('input', () => (wl.settingsDirty = true));
     byId(id).addEventListener('change', () => (wl.settingsDirty = true));
   }
-  // A ticket's images: New ticket's paste, drop and ×; the planned ticket page's paste and
-  // drop.
+  // A ticket's images: New ticket's paste, drop, Choose files and ×; the planned ticket page's paste
+  // and drop.
+  byId('ticket-files').addEventListener('change', onChosenFiles);
+  byId('ticket-choose').addEventListener('click', () => byIdAs('ticket-files', 'input').click());
   byId('ticket-form').addEventListener('paste', onFormPaste);
   byId('ticket-form').addEventListener('dragover', onFormDrag);
   byId('ticket-form').addEventListener('dragleave', onFormDrag);

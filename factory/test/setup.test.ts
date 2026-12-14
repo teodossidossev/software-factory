@@ -17,7 +17,7 @@ import { type Job, JobStore } from '../src/jobs.js';
 import { loadRegistry, saveRegistry } from '../src/registry.js';
 import { defaultBranch, draftContent, DRAFT_MARKER, DRAFT_NOTE, isDraft, MAX_REQUEST_BYTES, MERGE_CHECK_TTL_MS, Setup } from '../src/setup.js';
 import { taskDisplay } from '../src/setup-display.js';
-import { MAX_TASK_BYTES, parseFrontMatter, taskSha256 } from '../src/task-file.js';
+import { MAX_TASK_BYTES, parseFrontMatter, taskSha256, withTaskWriteLock } from '../src/task-file.js';
 import { TicketHistory } from '../src/ticket-history.js';
 import { git, newEnv, newRepo, putTask, temp } from './support/harness.js';
 
@@ -71,7 +71,7 @@ test('setup: workspaces, add with the CLI rules, remove and its live-job guard',
   const repo = await newRepo(env, 'setup-ws-repo', true);
   const jobs = new JobStore(env.state);
   const setup = setupOf(env.config, jobs);
-  assert.deepEqual(await setup.workspaces(), [{ name: 'app', path: repo, liveJobs: 0, problem: null, handoff: null, color: 'teal', app: 'app', description: null, derived_description: 'hello', digest: { track: false, my_work: false }, planning_source: 'planner', planning_problem: null }]);
+  assert.deepEqual(await setup.workspaces(), [{ name: 'app', path: repo, liveJobs: 0, problem: null, handoff: null, color: 'teal', app: 'app', description: null, derived_description: 'hello', digest: { track: false, my_work: false }, planning_source: 'planner', planning_problem: null, jira_available: false, suggested_key: null }]);
 
   // The CLI's rules: the name pattern, an absolute path, an existing Git work tree root, no duplicate.
   assert.match(await refused(setup.addWorkspace('Bad', repo), 'invalid_name'), /workspace name must be/);
@@ -87,12 +87,12 @@ test('setup: workspaces, add with the CLI rules, remove and its live-job guard',
   // Added: the real path, read and work alike, and the CLI's registry sees it.
   const second = await newRepo({ ...env, config: join(temp, 'setup-ws-other') }, 'setup-ws-second', false);
   const added = await setup.addWorkspace('second', `${second}/`);
-  assert.deepEqual(added, { name: 'second', path: second, liveJobs: 0, problem: null, handoff: null, color: 'orange', app: 'second', description: null, derived_description: 'hello', digest: { track: false, my_work: false }, planning_source: 'planner', planning_problem: null });
+  assert.deepEqual(added, { name: 'second', path: second, liveJobs: 0, problem: null, handoff: null, color: 'orange', app: 'second', description: null, derived_description: 'hello', digest: { track: false, my_work: false }, planning_source: 'planner', planning_problem: null, jira_available: false, suggested_key: null });
   assert.deepEqual((await loadRegistry(env.config)).workspaces.second, { read_checkout: second });
   assert.deepEqual((await setup.workspaces()).map((row) => row.name), ['app', 'second']);
   // The workspace's own hand-over setting (SF-083): stored in the registry and shown in the row.
   const third = await newRepo({ ...env, config: join(temp, 'setup-ws-third-config') }, 'setup-ws-third', false);
-  assert.deepEqual(await setup.addWorkspace('third', third, { handoff: 'off' }), { name: 'third', path: third, liveJobs: 0, problem: null, handoff: 'off', color: 'olive', app: 'third', description: null, derived_description: 'hello', digest: { track: false, my_work: false }, planning_source: 'planner', planning_problem: null });
+  assert.deepEqual(await setup.addWorkspace('third', third, { handoff: 'off' }), { name: 'third', path: third, liveJobs: 0, problem: null, handoff: 'off', color: 'olive', app: 'third', description: null, derived_description: 'hello', digest: { track: false, my_work: false }, planning_source: 'planner', planning_problem: null, jira_available: false, suggested_key: null });
   assert.deepEqual((await loadRegistry(env.config)).workspaces.third, { read_checkout: third, handoff: 'off' });
   assert.deepEqual((await setup.workspaces()).map((row) => [row.name, row.handoff]), [['app', null], ['second', null], ['third', 'off']]);
   await setup.removeWorkspace('third');
@@ -150,7 +150,7 @@ test('setup (SF-103): add with the digest fields; edit keeps the name and the ke
   await saveRegistry(registry, env.config);
   const edit = { path: repo, description: 'The shop\'s backend.', app: 'shop', handoff: 'default' as const, color: 'auto' as const, digest: { track: true, my_work: true } };
   const row = await setup.editWorkspace('app', edit);
-  assert.deepEqual(row, { name: 'app', path: repo, liveJobs: 0, problem: null, handoff: null, color: 'teal', app: 'shop', description: 'The shop\'s backend.', derived_description: 'hello', digest: { track: true, my_work: true }, planning_source: 'planner', planning_problem: null });
+  assert.deepEqual(row, { name: 'app', path: repo, liveJobs: 0, problem: null, handoff: null, color: 'teal', app: 'shop', description: 'The shop\'s backend.', derived_description: 'hello', digest: { track: true, my_work: true }, planning_source: 'planner', planning_problem: null, jira_available: false, suggested_key: null });
   assert.deepEqual((await loadRegistry(env.config)).workspaces.app, { read_checkout: repo, work_checkout: repo, rules_skip: ['docs/**'], description: 'The shop\'s backend.', app: 'shop', digest: { track: true, my_work: true } });
   // The label: a text sets it trimmed, an absent label keeps it, too long is refused with nothing
   // written, "" removes it.
@@ -248,7 +248,7 @@ test('setup: tickets lists the Task files without a live job; createTicket write
   assert.deepEqual(await setup.tickets(), [{ workspace: 'app', ticket: 'T-1', title: 'Add a thing', base: 'main', draft: true, request: 'Please add\nthe thing.', owner: 'chatgpt', planning_chat: null, job: null, lands_after: [], attachments: [] }]);
 
   // Refused: an existing ticket (never replaced), bad names, an empty or oversized title or request, an unknown workspace.
-  assert.match(await refused(setup.createTicket({ workspace: 'app', ticket: 'T-1', title: 'Again', request: 'x' }), 'ticket_exists'), /already exists in workspace "app"/);
+  assert.equal(await refused(setup.createTicket({ workspace: 'app', ticket: 'T-1', title: 'Again', request: 'x' }), 'ticket_exists'), 'T-1 exists: choose another key.');
   assert.equal(await readFile(join(repo, '.software-factory', 'T-1.md'), 'utf8'), draftContent('T-1', 'Add a thing', 'main'));
   await refused(setup.createTicket({ workspace: 'App', ticket: 'T-2', title: 't', request: 'r' }), 'invalid_name');
   await refused(setup.createTicket({ workspace: 'app', ticket: '.T-2', title: 't', request: 'r' }), 'invalid_ticket');
@@ -256,8 +256,8 @@ test('setup: tickets lists the Task files without a live job; createTicket write
   for (const title of ['', '  ', 'two\nlines', 'x'.repeat(201)]) {
     assert.match(await refused(setup.createTicket({ workspace: 'app', ticket: 'T-2', title, request: 'r' }), 'invalid_content'), /title must be one line/);
   }
-  for (const request of ['', ' \n ', 'a\0b', 'x'.repeat(MAX_REQUEST_BYTES + 1)]) {
-    assert.match(await refused(setup.createTicket({ workspace: 'app', ticket: 'T-2', title: 't', request }), 'invalid_content'), /request must be/);
+  for (const request of ['a\0b', 'x'.repeat(MAX_REQUEST_BYTES + 1), 'é'.repeat(MAX_REQUEST_BYTES / 2) + 'x', 'lone \uD800 high', 'lone \uDC00 low']) {
+    assert.equal(await refused(setup.createTicket({ workspace: 'app', ticket: 'T-2', title: 't', request }), 'invalid_content'), 'The request must be at most 65536 UTF-8 bytes and contain no NUL or unpaired surrogate.');
   }
   await refused(setup.createTicket({ workspace: 'other', ticket: 'T-2', title: 't', request: 'r' }), 'workspace_not_found');
   assert.deepEqual((await setup.tickets()).map((row) => row.ticket), ['T-1']);
@@ -290,6 +290,163 @@ test('setup: tickets lists the Task files without a live job; createTicket write
   const gone = join(temp, 'setup-gone');
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo }, gone: { read_checkout: gone, work_checkout: gone } } }, env.config);
   assert.deepEqual((await setup.tickets()).map((row) => `${row.workspace}/${row.ticket}`), ['app/T-1', 'app/T-3', 'app/T-7']);
+});
+
+test('setup: New ticket\'s suggested key counts active and archived Task files and current, archived and unreadable job directories of one prefix; review keys and MR texts do not count; two prefixes or a folder that is not plain suggest none', async () => {
+  const env = await newEnv('setup-suggest');
+  const repo = await newRepo(env, 'setup-suggest-repo', true);
+  const jobs = new JobStore(env.state);
+  const setup = setupOf(env.config, jobs);
+  const keyOf = async (): Promise<string | null> => (await setup.workspaces())[0]!.suggested_key;
+  const dir = join(repo, '.software-factory');
+  assert.equal(await keyOf(), null);
+  await putTask(env, repo, 'SF-420', 'Active');
+  await mkdir(join(dir, 'archive'), { recursive: true });
+  await writeFile(join(dir, 'archive', 'SF-421.md'), '---\nticket: SF-421\ntitle: Archived\nbase: main\n---\n');
+  await jobs.write(jobOf('app', 'SF-422', 'pushed'));
+  await jobs.archive('app', 'SF-422');
+  // A review job's key and an MR text are not numbered keys; another workspace's job does not count.
+  await jobs.write(jobOf('app', 'MR-900-review-1', 'pushed'));
+  await writeFile(join(dir, 'ABC-900.mr.md'), 'feat(ABC-900): x\n');
+  await jobs.write(jobOf('other', 'SF-999', 'pushed'));
+  assert.equal(await keyOf(), 'SF-423');
+  // A job directory whose record cannot be read counts by its name, its archive suffix stripped.
+  await mkdir(join(jobs.root, 'app', 'SF-430.20261201T100000Z'), { recursive: true });
+  await writeFile(join(jobs.root, 'app', 'SF-430.20261201T100000Z', 'job.json'), '{ not json');
+  assert.equal(await keyOf(), 'SF-431');
+  // The largest numbers count exactly, with their width kept.
+  await writeFile(join(dir, 'SF-99999999999999999999.md'), 'x\n');
+  assert.equal(await keyOf(), 'SF-100000000000000000000');
+  await rm(join(dir, 'SF-99999999999999999999.md'));
+  await writeFile(join(dir, 'SF-0999.md'), 'x\n');
+  assert.equal(await keyOf(), 'SF-1000');
+  // A second prefix suggests nothing.
+  await writeFile(join(dir, 'ABC-1.md'), 'x\n');
+  assert.equal(await keyOf(), null);
+  await rm(join(dir, 'ABC-1.md'));
+  assert.equal(await keyOf(), 'SF-1000');
+  // A key past the ticket name's 64 characters is no suggestion.
+  const long = `A${'B'.repeat(60)}`;
+  const other = await newRepo({ ...env, config: join(temp, 'setup-suggest-long-config') }, 'setup-suggest-long', false);
+  await mkdir(join(other, '.software-factory'));
+  await writeFile(join(other, '.software-factory', `${long}-99.md`), 'x\n');
+  await setup.addWorkspace('long', other);
+  assert.equal((await setup.workspaces()).find((row) => row.name === 'long')!.suggested_key, null);
+  await writeFile(join(other, '.software-factory', `${long}-99.md`.replace('-99', '-9')), 'x\n');
+  await rm(join(other, '.software-factory', `${long}-99.md`));
+  assert.equal((await setup.workspaces()).find((row) => row.name === 'long')!.suggested_key, `${long}-10`);
+  // A Task folder that is a link suggests nothing; the row stays without a problem.
+  await rename(dir, `${dir}-real`);
+  execFileSync('ln', ['-s', `${dir}-real`, dir]);
+  const linked = (await setup.workspaces()).find((row) => row.name === 'app')!;
+  assert.deepEqual([linked.suggested_key, linked.problem], [null, null]);
+  await rm(dir);
+  await rename(`${dir}-real`, dir);
+  // jira_available follows issue_import's on, auto_planner the registry's switch.
+  const registry = await loadRegistry(env.config);
+  await saveRegistry({ ...registry, workspaces: { ...registry.workspaces, app: { ...registry.workspaces.app!, auto_planner: true, issue_import: { on: true, prefixes: ['ABC'], site: 'example.atlassian.net', hook: '/srv/hook' } } } }, env.config);
+  const app = (await setup.workspaces()).find((row) => row.name === 'app')!;
+  assert.deepEqual([app.jira_available, app.auto_planner, app.suggested_key], [true, true, 'SF-1000']);
+  await saveRegistry({ ...registry, workspaces: { ...registry.workspaces, app: { ...registry.workspaces.app!, issue_import: { on: false, prefixes: ['ABC'], site: 'example.atlassian.net', hook: '/srv/hook' } } } }, env.config);
+  const off = (await setup.workspaces()).find((row) => row.name === 'app')!;
+  assert.deepEqual([off.jira_available, 'auto_planner' in off], [false, false]);
+});
+
+test('setup: Create accepts a blank request: the sidecar is empty and the first message has no words paragraph', async () => {
+  const env = await newEnv('setup-blank');
+  await newRepo(env, 'setup-blank-repo', true);
+  const setup = setupOf(env.config, new JobStore(env.state));
+  for (const [ticket, request] of [['B-1', ''], ['B-2', ' \n\t ']] as const) {
+    await setup.createTicket({ workspace: 'app', ticket, title: 'Blank', request });
+    assert.equal(await readFile(join(env.state, 'requests', 'app', `${ticket}.md`), 'utf8'), '');
+  }
+  const row = (await setup.tickets()).find((each) => each.ticket === 'B-1')!;
+  assert.equal(row.request, '');
+  const message = ticketConversation('app', 'B-1', row.request ?? undefined, [], 'chatgpt');
+  assert.doesNotMatch(message, /Here is what I want/);
+  assert.match(message, /^Use the Software Factory connector\. Call guide\. This conversation is for ticket B-1 in workspace app\.\n\nInvestigate it:/);
+});
+
+test('setup: Create refuses a key any record holds (Task file, archived Task file, current, archived or unreadable job, a link at the path) with ticket_exists, and leaves the Task, its images, its sidecars and its history as they were', async () => {
+  const env = await newEnv('setup-taken');
+  const repo = await newRepo(env, 'setup-taken-repo', true);
+  const jobs = new JobStore(env.state);
+  const history = new TicketHistory(env.state);
+  const setup = setupOf(env.config, jobs, undefined, history);
+  const dir = join(repo, '.software-factory');
+  const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1]);
+  const create = (ticket: string): Promise<unknown> => setup.createTicket({ workspace: 'app', ticket, title: 'Again', request: 'new words', owner: 'claude_code' });
+  const takenBy = async (ticket: string): Promise<void> => {
+    assert.equal(await refused(create(ticket), 'ticket_exists'), `${ticket} exists: choose another key.`);
+  };
+  // An active Task with an image, its words, its owner and its history: all kept.
+  await setup.createTicket({ workspace: 'app', ticket: 'T-1', title: 'One', request: 'my words' });
+  await setup.addAttachment('app', 'T-1', PNG);
+  const before = { task: await readFile(join(dir, 'T-1.md'), 'utf8'), history: await history.read('app', 'T-1') };
+  await takenBy('T-1');
+  assert.equal(await readFile(join(dir, 'T-1.md'), 'utf8'), before.task);
+  assert.deepEqual(await readdir(join(dir, 'T-1')), ['1.png']);
+  assert.equal(await readFile(join(env.state, 'requests', 'app', 'T-1.md'), 'utf8'), 'my words');
+  assert.equal(await readFile(join(env.state, 'requests', 'app', 'T-1.owner'), 'utf8'), 'chatgpt');
+  assert.deepEqual(await history.read('app', 'T-1'), before.history);
+  // An archived Task file, with its images.
+  await setup.archiveTicket('app', 'T-1');
+  await takenBy('T-1');
+  assert.deepEqual(await readdir(join(dir, 'archive', 'T-1')), ['1.png']);
+  await assert.rejects(readFile(join(dir, 'T-1.md')), { code: 'ENOENT' });
+  // A current job without a Task file, and the archived job of a deleted ticket.
+  await jobs.write(jobOf('app', 'J-1', 'failed'));
+  await takenBy('J-1');
+  await setup.createTicket({ workspace: 'app', ticket: 'J-2', title: 'Two', request: 'r' });
+  await jobs.write(jobOf('app', 'J-2', 'pushed'));
+  await jobs.archive('app', 'J-2');
+  await setup.deleteTicket('app', 'J-2');
+  await takenBy('J-2');
+  // A job directory whose record cannot be read, current or archived.
+  await mkdir(join(jobs.root, 'app', 'U-1'), { recursive: true });
+  await writeFile(join(jobs.root, 'app', 'U-1', 'job.json'), '{ broken');
+  await takenBy('U-1');
+  await mkdir(join(jobs.root, 'app', 'U-2.20261201T100000Z'), { recursive: true });
+  await takenBy('U-2');
+  // A link at the Task path, even a dangling one; a Task folder that is a link is forbidden_path.
+  execFileSync('ln', ['-s', join(temp, 'setup-taken-nowhere'), join(dir, 'L-1.md')]);
+  await takenBy('L-1');
+  // Another workspace's job does not hold the key here.
+  await jobs.write(jobOf('other', 'F-1', 'working'));
+  await create('F-1');
+  assert.equal(await readFile(join(env.state, 'requests', 'app', 'F-1.md'), 'utf8'), 'new words');
+  await rename(dir, `${dir}-real`);
+  execFileSync('ln', ['-s', `${dir}-real`, dir]);
+  await refused(create('F-2'), 'forbidden_path');
+});
+
+test('setup: a key claimed while Create waits for the Task write lock is refused under the lock: ticket_exists, the claimant\'s Task and images kept', async () => {
+  const env = await newEnv('setup-claim');
+  const repo = await newRepo(env, 'setup-claim-repo', true);
+  const jobs = new JobStore(env.state);
+  const history = new TicketHistory(env.state);
+  const setup = setupOf(env.config, jobs, undefined, history);
+  await setup.createTicket({ workspace: 'app', ticket: 'C-1', title: 'First', request: 'r' });
+  assert.equal((await setup.workspaces())[0]!.suggested_key, 'C-2');
+  const claimant = '---\nticket: C-2\ntitle: Claimed\nbase: main\n---\n\n# C-2: Claimed\n';
+  let outcome: Promise<unknown> | undefined;
+  await withTaskWriteLock(env.state, 'app', 'C-2', async () => {
+    // Create of the prefilled key starts and waits for the lock; the key is claimed meanwhile.
+    outcome = setup.createTicket({ workspace: 'app', ticket: 'C-2', title: 'Mine', request: 'mine' }).then(() => 'created', (error: unknown) => error);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await writeFile(join(repo, '.software-factory', 'C-2.md'), claimant);
+    await mkdir(join(repo, '.software-factory', 'C-2'));
+    await writeFile(join(repo, '.software-factory', 'C-2', '1.png'), 'png');
+  });
+  const error = await outcome;
+  assert.ok(error instanceof FactoryError && error.code === 'ticket_exists', String(error));
+  assert.equal(error.message, 'C-2 exists: choose another key.');
+  assert.equal(await readFile(join(repo, '.software-factory', 'C-2.md'), 'utf8'), claimant);
+  assert.deepEqual(await readdir(join(repo, '.software-factory', 'C-2')), ['1.png']);
+  assert.deepEqual(await history.read('app', 'C-2'), []);
+  await assert.rejects(readFile(join(env.state, 'requests', 'app', 'C-2.md')), { code: 'ENOENT' });
+  // The claim moves the suggestion on.
+  assert.equal((await setup.workspaces())[0]!.suggested_key, 'C-3');
 });
 
 test('setup: JobStore.list skips an archived job directory unread, its job.json broken; listAll reports it', async () => {

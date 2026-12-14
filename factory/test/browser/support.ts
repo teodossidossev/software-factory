@@ -217,12 +217,16 @@ export class FakeSetup implements DashboardSetup {
   // The fixture's one workspace as the Setup's Edit leaves it (SF-103).
   workspace: { path: string; description: string | null; app: string; handoff: 'checkout' | 'off' | null; color: WorkspaceColor | null; digest: { track: boolean; my_work: boolean } } | undefined;
 
+  // The key New ticket suggests in the fixture's workspace.
+  suggestedKey: string | null = 'SF-10';
+
   async workspaces(): Promise<WorkspaceRow[]> {
     const live = (await this.#jobs.list()).filter(isLive).length;
     const own = this.workspace ?? { path: this.#repo, description: null, app: WS, handoff: null, color: null, digest: { track: false, my_work: false } };
     return [{
       name: WS, path: own.path, liveJobs: live, problem: null, handoff: own.handoff, color: workspaceColor(WS, own.color ?? undefined), app: own.app, description: own.description,
       derived_description: 'The app of the browser tests.', digest: own.digest, planning_source: 'planner', planning_problem: null,
+      jira_available: false, suggested_key: this.suggestedKey,
     }];
   }
 

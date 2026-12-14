@@ -20,6 +20,7 @@ import {
   AUTO_LAND_WORKSPACE, checkWorkspaceText, type DigestSettings, digestSettings, digestTimesSchema, editedEntry, type HandoffMode, loadRegistry, MAX_DIGEST_TIMES, MAX_LANGUAGE_CHARS, type Registry, resolveWorkspace, saveRegistry, verifyCheckout,
   type Workspace, workspaceApp, type WorkspaceColor, workspaceColor, workspaceDigest, type WorkspaceEdit, type WorkspaceEntry, WORKSPACE_NAME_DESCRIPTION, WORKSPACE_NAME_PATTERN,
 } from './registry.js';
+import { jobDirsByWorkspace, liveJobCount, type NewTicketFields, newTicketFields } from './setup-ticket-keys.js';
 import { approvePlan, type PlanApproval } from './plan-approval.js';
 import { type IssueImporter, type PlanningSourceState, readPlanningSource } from './planning-source.js';
 import { FileCache, taskDisplay } from './setup-display.js';
@@ -35,7 +36,7 @@ export const MAX_REQUEST_BYTES = 64 * 1024;
 // Context owner.
 export { DRAFT_MARKER, DRAFT_NOTE, draftContent, isDraft } from './task-file.js';
 
-export interface WorkspaceRow {
+export interface WorkspaceRow extends NewTicketFields {
   name: string;
   // The registered checkout, as registered (the page shows what the User typed).
   path: string;
@@ -318,12 +319,12 @@ export async function defaultBranch(checkout: string): Promise<string> {
   return result.code === 0 && match !== null ? match[1]! : 'main';
 }
 
-// A workspace's row of the Setup (the page shows the path as registered).
-function rowOf(name: string, entry: WorkspaceEntry, liveJobs: number, problem: string | null, derived: string | null, source: PlanningSourceState): WorkspaceRow {
+// A workspace's row of the Setup (the page shows the path as registered), with New ticket's fields.
+function rowOf(name: string, entry: WorkspaceEntry, liveJobs: number, problem: string | null, derived: string | null, source: PlanningSourceState, ticket: NewTicketFields): WorkspaceRow {
   return {
     name, path: entry.read_checkout, liveJobs, problem, handoff: entry.handoff ?? null, color: workspaceColor(name, entry.color),
     ...(entry.label !== undefined ? { label: entry.label } : {}), ...(entry.auto_land === true && name === AUTO_LAND_WORKSPACE && entry.product !== true ? { auto_land: true as const } : {}),
-    app: workspaceApp(name, entry), description: entry.description ?? null, derived_description: derived, digest: workspaceDigest(entry), ...source,
+    app: workspaceApp(name, entry), description: entry.description ?? null, derived_description: derived, digest: workspaceDigest(entry), ...source, ...ticket,
   };
 }
 
@@ -369,30 +370,25 @@ export class Setup {
     return history === undefined ? undefined : (sha256) => history.append(name, ticket, { kind, by: 'you', sha256 });
   }
 
-  async #liveJobs(): Promise<Map<string, number>> {
-    const counts = new Map<string, number>();
-    for (const job of await this.#jobs.list()) {
-      if (!TERMINAL_STATES.includes(job.state)) {
-        counts.set(job.workspace, (counts.get(job.workspace) ?? 0) + 1);
-      }
-    }
-    return counts;
-  }
-
+  // The registry's workspaces, sorted, from one read of every job directory, by workspace: its live
+  // jobs (liveJobCount) and New ticket's fields.
   async workspaces(): Promise<WorkspaceRow[]> {
     const { workspaces } = await loadRegistry(this.#configDir);
-    const live = await this.#liveJobs();
+    const dirs = await jobDirsByWorkspace(this.#jobs);
     const rows: WorkspaceRow[] = [];
     for (const name of Object.keys(workspaces).sort()) {
       const entry = workspaces[name]!;
+      const own = dirs.get(name) ?? [];
       let problem: string | null = null;
       let derived: string | null = null;
+      let checkout: string | null = null;
       try {
-        derived = await derivedDescription(await verifyCheckout(entry.read_checkout, 'checkout'));
+        checkout = await verifyCheckout(entry.read_checkout, 'checkout');
+        derived = await derivedDescription(checkout);
       } catch (error) {
         problem = error instanceof FactoryError ? error.message : 'The checkout could not be verified.';
       }
-      rows.push(rowOf(name, entry, live.get(name) ?? 0, problem, derived, await rowSource(name, this.#configDir)));
+      rows.push(rowOf(name, entry, liveJobCount(own), problem, derived, await rowSource(name, this.#configDir), await newTicketFields(entry, problem === null ? checkout : null, own)));
     }
     return rows;
   }
@@ -436,7 +432,7 @@ export class Setup {
       });
       registry.workspaces[name] = entry;
       await saveRegistry(registry, this.#configDir);
-      return rowOf(name, entry, 0, null, await derivedDescription(real), await rowSource(name, this.#configDir));
+      return rowOf(name, entry, 0, null, await derivedDescription(real), await rowSource(name, this.#configDir), await newTicketFields(entry, real, (await jobDirsByWorkspace(this.#jobs)).get(name) ?? []));
     });
   }
 
@@ -468,8 +464,8 @@ export class Setup {
       const edited = editedEntry(entry, { ...fields, read_checkout: real === current ? entry.read_checkout : real });
       registry.workspaces[name] = edited;
       await saveRegistry(registry, this.#configDir);
-      const live = (await this.#liveJobs()).get(name) ?? 0;
-      return rowOf(name, edited, live, null, await derivedDescription(real), await rowSource(name, this.#configDir));
+      const dirs = (await jobDirsByWorkspace(this.#jobs)).get(name) ?? [];
+      return rowOf(name, edited, liveJobCount(dirs), null, await derivedDescription(real), await rowSource(name, this.#configDir), await newTicketFields(edited, real, dirs));
     });
   }
 

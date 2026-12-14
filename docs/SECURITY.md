@@ -5,7 +5,12 @@ was last checked. The mechanics are in the [trust model](guide/trust-model.md); 
 found the gaps are in [audits/](audits/README.md). Update this file whenever a change moves a line
 between "protected" and "open", and after every audit.
 
-Last checked: 2026-12-14, Point removed (SF-431). The unauthenticated /point window, /api/pins
+Last checked: 2026-12-14, dashboard screenshots from the change's own fixtures (SF-438). The
+capture now compiles and runs the reviewed worktree's fixture module (its pages, readiness checks
+and replies) in a sandbox of its own, beside the browser's and with no network. Only the
+installed factory touches Chrome, the time limits and the checks of what the module answers
+("Dashboard screenshots are taken offline" below).
+Before it: 2026-12-14, Point removed (SF-431). The unauthenticated /point window, /api/pins
 and sf pins are gone. The factory leaves existing pins.json files untouched and never reads them.
 Before it: 2026-12-13, dashboard screenshots: a change of the factory's own dashboard is now
 drawn in Chrome before it is ready, from the worktree's own scripts, in a sandbox of its own
@@ -113,21 +118,35 @@ refused), and the factory's test command passed in a sandbox without network on 
   run at a time runs on the machine (a host-wide lock, which a script takes too with `flock`), so
   two of the factory's runs never use a backend at the same time.
 - **Dashboard screenshots are taken offline.** In the factory's own workspace, a change of the
-  dashboard is compiled and drawn before its MR text is written. Both steps run in bubblewrap: the
+  dashboard is compiled and drawn before its MR text is written. The data side is the change's
+  own: its fixture module (`factory/src/dashboard-fixtures.ts` of the worktree, with the pages, their
+  readiness checks and the replies) is compiled with the installed TypeScript and run in a
+  sandbox of its own. The installed factory chooses the browser, drives Chrome, sets the time
+  limits, fails on logged page errors, sets the sandboxes and checks every answer of the module.
+  Each of the three steps (the compile, the fixture worker and the browser's driver) runs in
+  bubblewrap, in a PID and network namespace of its own with only its loopback: the
   whole file system read-only (the worktree too), the job's path denials and `/run` hidden (where
   a hidden folder holds them, only Node, the factory's `package.json`, `dist`, `node_modules` and
-  `workflows`, with the hidden paths inside them hidden again, and the browser's own program,
-  library and resource files, one file at a time, are shown again, read-only; a resource folder
-  never whole, nothing else of the browser's folder, and no link; a browser or a part of the
-  installation that a denial names itself is refused), a private `/tmp`, a
-  network namespace of its own with only its loopback, an environment of only `PATH`, `LANG` and a
-  private home, and one private scratch folder for the compiled scripts and Chrome's profile, removed when the
-  capture ends. The pages are served on `127.0.0.1` of that namespace from fixture data, with no
-  token, no state of the factory, no credential and no provider. Chrome runs there without its own
-  sandbox: bubblewrap is the boundary. Every child is killed when the capture ends or times out
-  (45 s to compile, 10 s per page and theme, 180 s in all). The screenshots are kept only when
-  every page and theme was captured, each a PNG of at most 2 MiB (8 MiB together), and read back
-  as written; the last review sees them as images.
+  `workflows`, with the hidden paths inside them hidden again, and, for the driver only, the
+  browser's own program, library and resource files, one file at a time, are shown again,
+  read-only; a resource folder never whole, nothing else of the browser's folder, and no link; a
+  browser or a part of the installation that a denial names itself is refused), a private `/tmp`,
+  an environment of only `PATH`, `LANG` and a private home, and only its own part of a private
+  scratch folder writable, removed when the capture ends. The fixture worker sees the compiled
+  module read-only and its own scratch, never the driver's (Chrome's profile, its DevTools pipes,
+  the compiled scripts) or the browser. The driver sees neither the compiled module nor the
+  fixture worker's scratch. The two talk only through the factory, one JSON line at a time: at
+  most 1 MiB a line and 12 MiB each way, one request open at a time, 5 s for the module's
+  metadata and for each reply. A module that exits, sends too much, sends an invalid message or an
+  error, or does not answer in time fails the whole capture, naming why. The pages are served on
+  `127.0.0.1` of the driver's namespace, with no token, no state of the factory, no credential and
+  no provider. Chrome runs there without its own sandbox: bubblewrap is the boundary. Every child
+  is killed when the capture ends or times out (45 s to compile, 10 s per page and theme, 180 s in
+  all), and no host path of the scratch folder, the worktree or the installation is shown in a
+  reason. The screenshots are kept only when every page and theme was captured, each a PNG of at
+  most 2 MiB (8 MiB together), and read back as written. The labels the capture took are
+  published in the same result, and every read checks the screenshots against them. The last
+  review sees them as images.
 - **Memory is limited, not contained.** Node's heap in every test and e2e run is capped
   (`--max-old-space-size`, 4096 MB by default, `SF_TEST_HEAP_MB`), and a Node run that reaches the
   cap fails as `Node heap limit reached`. The cap covers Node's old-space heap only: buffers,

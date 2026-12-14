@@ -23,7 +23,7 @@ import { saveRegistry, type Workspace } from '../src/registry.js';
 import { REVIEW_DENIED_TOOLS } from '../src/review.js';
 import { parseResult, type ReviewResult } from '../src/review-results.js';
 import { writeTask } from '../src/task-file.js';
-import { type FakeChromeMode, ONE_PIXEL_PNG, writeFakeChrome } from './support/fake-chrome.js';
+import { type FakeChromeMode, ONE_PIXEL_PNG, seedFixturePackage, writeFakeChrome } from './support/fake-chrome.js';
 import { gateEnv } from './support/gate.js';
 import { assertPathDenials, call, codexScript, type Env, fakeLog, git, newEnv, newRepo, putTask, reviewLog, reviewScript, runCli, script, serve, stop, task, temp, waitFor } from './support/harness.js';
 
@@ -538,11 +538,15 @@ const dashboardTurns = (ticket: string): unknown[] => [
 const BOARD_LABELS = ['#board [light]', '#board [dark]'];
 
 // Workspace software-factory (no origin, no test or e2e command) with a fake Chrome of mode, and a
-// last review when skill.
+// last review when skill; its repository holds the capture's fixture package on main, before any
+// job checks it out.
 async function dashboardEnv(name: string, options: { skill?: boolean; mode?: FakeChromeMode } = {}): Promise<{ env: Env; repo: string; chrome: Awaited<ReturnType<typeof writeFakeChrome>> }> {
   const chrome = await writeFakeChrome(join(temp, name), options.mode ?? 'ok');
   const env = await newEnv(name, { ...ENV, SF_DASHBOARD_CHROME: chrome.path });
   const repo = await newRepo(env, `${name}-repo`, false);
+  await seedFixturePackage(repo);
+  git(repo, 'add', 'factory');
+  git(repo, 'commit', '-q', '-m', 'the fixture package');
   const skill = options.skill === true ? await skillFolder(env, 'team-review') : undefined;
   await saveRegistry({ workspaces: { [FACTORY_WS]: { read_checkout: repo, work_checkout: repo, ...(skill !== undefined ? { last_review_skill: skill } : {}) } } }, env.config);
   return { env, repo, chrome };
@@ -575,8 +579,9 @@ test('a dashboard change of the factory\'s own workspace, without e2e specs and 
     const job = await waitingJob(env, 'D-1');
     assert.equal(job.state, 'ready_for_human_review', JSON.stringify(job.error));
     const jobs = new JobStore(env.state);
-    const capture = await verifiedScreenshots(jobs, job, BOARD_LABELS);
+    const capture = await verifiedScreenshots(jobs, job);
     assert.deepEqual(capture?.shots.map((shot) => [shot.label, shot.png.equals(ONE_PIXEL_PNG)]), BOARD_LABELS.map((label) => [label, true]));
+    assert.deepEqual(capture?.result.dashboard_expected_labels, BOARD_LABELS);
     assert.equal(await screenshotCalls(chrome.log), 2);
     const events = await factoryEvents(env, 'D-1');
     const shot = events.findIndex((event) => event.type === 'dashboard_screenshots');
@@ -627,7 +632,7 @@ test('a capture that fails stops the job before its MR text (dashboard_screensho
     assert.match(stopped.error!.message, /Retry captures them again/);
     assert.equal(stopped.prepared_commit, null);
     const jobs = new JobStore(env.state);
-    assert.equal(await verifiedScreenshots(jobs, stopped, BOARD_LABELS), undefined);
+    assert.equal(await verifiedScreenshots(jobs, stopped), undefined);
     assert.equal((await fakeLog(env)).length, 1);
     const before = await screenshotCalls(chrome.log);
     await chrome.setMode('ok');
@@ -636,7 +641,7 @@ test('a capture that fails stops the job before its MR text (dashboard_screensho
     const ready = await waitingJob(env, 'D-3');
     assert.equal(ready.state, 'ready_for_human_review', JSON.stringify(ready.error));
     // A fresh capture: both pages' themes again.
-    assert.notEqual(await verifiedScreenshots(jobs, ready, BOARD_LABELS), undefined);
+    assert.notEqual(await verifiedScreenshots(jobs, ready), undefined);
     assert.equal(await screenshotCalls(chrome.log), before + 2);
     const prompts = (await fakeLog(env)).map((run) => run.prompt);
     assert.equal(prompts.length, 2);

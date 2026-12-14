@@ -49,10 +49,12 @@ const COMPUTED: readonly string[] = [
   // The daily worklog's proposal command (worklog.command, an absolute path the user sets, or the
   // repository's scripts/worklog/propose.sh), run without a shell, never git.
   'worklog-run.ts: command',
-  // The dashboard screenshots (SF-418): the capture's bwrap (bwrap on PATH, or a fake one in the
-  // tests), which runs this Node on the compiler and the capture worker after its "--", never git;
-  // inside it, the worker's Chrome (SF_DASHBOARD_CHROME or the first of CHROME_CANDIDATES).
-  'dashboard-screenshots.ts: bwrap',
+  // The dashboard screenshots (SF-418, SF-438): the capture's bwrap (bwrap on PATH, or a fake one in
+  // the tests), which runs this Node on the stage, the fixture worker and the driver after its "--",
+  // never git; inside the stage, this Node on the installed tsc; inside the driver, its Chrome
+  // (SF_DASHBOARD_CHROME or the first of CHROME_CANDIDATES).
+  'dashboard-capture-host.ts: bwrap',
+  'dashboard-capture-host.ts: process.execPath',
   'dashboard-capture.ts: chrome',
 ];
 

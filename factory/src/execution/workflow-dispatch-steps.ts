@@ -46,7 +46,7 @@
 // through (Clean, the simplification pass, the last review, the evidence check) left active by a
 // cut-off gate is completed where it stands. Any other cursor that is not at the step that ended
 // stops the job (workflow_recovery_invalid).
-import { dashboardSelection } from '../dashboard-screenshots.js';
+import { dashboardEligiblePaths } from '../dashboard-screenshots.js';
 import type { DecisionNote } from '../decision-records.js';
 import { PROVIDERS } from '../workflow-checkpoint-schema.js';
 import { resolveWorkflowEffort, resolveWorkflowSession } from '../workflow-agent.js';
@@ -215,11 +215,11 @@ export class WorkflowSteps {
   // asked for one; the reviewers by the job's frozen choice and the config; the simplification pass
   // when the classic one ran on the iteration; the commands and the last review the workspace has;
   // the hand-over as readyStep decided it; the dashboard screenshots when the iteration's files show
-  // pages of the factory's own dashboard (dashboardSelection; required when its files cannot be read).
+  // files of the factory's own dashboard (dashboardEligiblePaths; required when its files cannot be read).
   async #facts(job: Job, outcome: StepOutcome, boundary: Boundary, stop: ClassicStop): Promise<Record<string, boolean>> {
     const { config } = this.#ports.settings;
     const workspace: Partial<Workspace> = (await this.#ports.settings.resolve?.(job.workspace).catch(() => undefined)) ?? {};
-    const screenshots = await dashboardSelection(this.#ports.store.jobs, job, { name: job.workspace, product: workspace.product }).then((hashes) => hashes.length > 0, () => true);
+    const screenshots = await dashboardEligiblePaths(this.#ports.store.jobs, job, { name: job.workspace, product: workspace.product }).then((paths) => paths.length > 0, () => true);
     return {
       dashboard_screenshots_required: screenshots,
       fix_due: (boundary === 'review' && outcome.status === 'findings') || ((boundary === 'tests' || boundary === 'e2e') && outcome.status === 'fail'),

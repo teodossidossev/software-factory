@@ -514,6 +514,31 @@ test('a dashboard capture\'s result reads back with its screenshots only: each n
   assert.deepEqual(parseResult(JSON.parse(JSON.stringify(tests)))?.command_proof, proof);
 });
 
+test('a dashboard capture\'s expected labels: absent on a legacy capture and when none are given; present, a nonempty list of unique page labels paired light then dark by page; empty, duplicate, malformed or mispaired labels make the result unsupported; on another step they are left out', () => {
+  const evidence = [shot(1, '#board [light]'), shot(2, '#board [dark]')];
+  // Without labels: none written, a legacy result reads back without them.
+  const legacy = dashboardScreenshotsResult(2, [], { startedAt: START, endedAt: END }, SHOTS_ATTEMPT);
+  assert.equal(Object.hasOwn(legacy, 'dashboard_expected_labels'), false);
+  assert.equal(Object.hasOwn(parseResult(shotsResult(evidence))!, 'dashboard_expected_labels'), false);
+  // Valid pairs, as given and as read back.
+  const pairs = ['#board [light]', '#board [dark]', '#fixture/SF-1/mr [light]', '#fixture/SF-1/mr [dark]'];
+  assert.deepEqual(dashboardScreenshotsResult(2, [], { startedAt: START, endedAt: END }, SHOTS_ATTEMPT, pairs).dashboard_expected_labels, pairs);
+  assert.deepEqual(parseResult(shotsResult(evidence, { dashboard_expected_labels: pairs }))?.dashboard_expected_labels, pairs);
+  assert.deepEqual(parseResult(shotsResult(evidence, { dashboard_expected_labels: ['#a [light]', '#a [dark]'] }))?.dashboard_expected_labels, ['#a [light]', '#a [dark]']);
+  const refused: Array<[string, unknown]> = [
+    ['empty', []], ['not a list', '#board [light]'], ['null', null], ['one label', ['#board [light]']], ['a duplicate', ['#board [light]', '#board [dark]', '#board [light]', '#board [dark]']],
+    ['dark first', ['#board [dark]', '#board [light]']], ['two pages', ['#board [light]', '#goals [dark]']], ['two lights', ['#board [light]', '#goals [light]']],
+    ['no hash', ['board [light]', 'board [dark]']], ['another theme', ['#board [light]', '#board [sepia]']], ['a space', ['#board x [light]', '#board x [dark]']], ['a number', [1, 2]],
+    ['an odd count', ['#board [light]', '#board [dark]', '#goals [light]']],
+  ];
+  for (const [what, labels] of refused) {
+    assert.equal(parseResult(shotsResult(evidence, { dashboard_expected_labels: labels })), undefined, what);
+  }
+  // On another step: left out.
+  const tests = commandResult('tests', 2, { status: 'pass', reason: null, classicReason: null, reusedFrom: null }, { evidence: [], omissions: [] }, { startedAt: START, endedAt: END }, scrub, ATTEMPT);
+  assert.equal(Object.hasOwn(parseResult({ ...JSON.parse(JSON.stringify(tests)) as object, dashboard_expected_labels: ['x'] })!, 'dashboard_expected_labels'), false);
+});
+
 test('a dashboard capture\'s result is found by the job\'s page (jobReviewResults), by its attempt (readCommandAttempt, jobCommandResult) and at its canonical path; another iteration\'s stem or a later iteration\'s is not', async () => {
   const dir = await stateDir();
   try {
@@ -527,6 +552,8 @@ test('a dashboard capture\'s result is found by the job\'s page (jobReviewResult
     assert.equal((await readdir(jobDir)).includes(`dashboard-screenshots-2.result-${saved.attempt}.json`), true);
     assert.deepEqual((await jobReviewResults(jobs, job)).map((result) => [result.step, result.attempt]), [['dashboard_screenshots', saved.attempt]]);
     assert.deepEqual(await readCommandAttempt(jobs, job, 'dashboard_screenshots', 2, saved.attempt), saved);
+    // The labels the capture took, published in the same result.
+    assert.deepEqual(saved.dashboard_expected_labels, labels);
     assert.deepEqual(await jobCommandResult(jobs, job, saved.attempt, saved.evidence[1]!.path), saved);
     assert.equal(await jobCommandResult(jobs, job, saved.attempt, `evidence/dashboard_screenshots/${saved.attempt}/dashboard-3.png`), undefined);
     // Not as another step, iteration or attempt; not past the job's iteration.

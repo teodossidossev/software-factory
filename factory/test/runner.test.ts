@@ -20,7 +20,7 @@ import type { WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.
 import type { EngineSelector } from '../src/execution/workflow-dispatch.js';
 import { WorkflowSteps } from '../src/execution/workflow-dispatch-steps.js';
 import type { Workspace } from '../src/registry.js';
-import { type FakeChromeMode, ONE_PIXEL_PNG, writeFakeChrome } from './support/fake-chrome.js';
+import { type FakeChromeMode, ONE_PIXEL_PNG, seedFixturePackage, writeFakeChrome } from './support/fake-chrome.js';
 import { saveDashboardScreenshots } from '../src/result-evidence.js';
 import { commandClassic, writeResult } from '../src/review-result-store.js';
 import { commandResult } from '../src/review-results.js';
@@ -1789,11 +1789,15 @@ const shotTurns = (ticket: string, mrTurnExtra: Record<string, unknown> = {}): u
 ];
 const BOARD = ['#board [light]', '#board [dark]'];
 
-// The factory's own workspace with a test command, a fake Chrome of mode and the given settings.
+// The factory's own workspace with a test command, a fake Chrome of mode and the given settings; its
+// repository holds the capture's fixture package on main, before any job checks it out.
 async function shotEnv(name: string, mode: FakeChromeMode, settings: Record<string, string>, testCommand = (_env: Env) => 'echo all tests passed'): Promise<{ env: Env; repo: string; jobs: JobStore; chrome: Awaited<ReturnType<typeof writeFakeChrome>> }> {
   const chrome = await writeFakeChrome(join(temp, name), mode);
   const env = await newEnv(name, { ...settings, SF_DASHBOARD_CHROME: chrome.path });
   const repo = await newRepo(env, `${name}-repo`, false);
+  await seedFixturePackage(repo);
+  git(repo, 'add', 'factory');
+  git(repo, 'commit', '-q', '-m', 'the fixture package');
   await saveRegistry({ workspaces: { [FACTORY_WORKSPACE]: { read_checkout: repo, work_checkout: repo, test_command: testCommand(env) } } }, env.config);
   return { env, repo, jobs: new JobStore(env.state), chrome };
 }
@@ -1822,8 +1826,10 @@ test('the workflow engine over IPC, a dashboard change: the checks first (mr_pre
     'implement/completed', 'review_round/completed', 'codex_gate/completed', 'clean/completed', 'mr_prep/completed', 'tests/completed', 'dashboard_screenshots/completed', 'mr_text/completed',
     'evidence/completed', 'commit/completed',
   ]);
-  const capture = await verifiedScreenshots(jobs, ended, BOARD);
+  const capture = await verifiedScreenshots(jobs, ended);
   assert.ok(capture !== undefined);
+  // The labels the capture took, published with its result.
+  assert.deepEqual(capture.result.dashboard_expected_labels, BOARD);
   const step = Object.values(checkpoint.attempts).find((attempt) => attempt.stepId === 'dashboard_screenshots')!;
   assert.deepEqual([step.adapterAttempt, step.resultRef?.step, step.resultRef?.path], [capture.result.attempt, 'dashboard_screenshots', `dashboard-screenshots-1.result-${capture.result.attempt}.json`]);
   assert.equal((await readBoundResult(dir, step.resultRef!))?.attempt, capture.result.attempt);
@@ -1850,7 +1856,7 @@ test('a workflow job whose runner died during the dashboard capture: its runner 
   process.kill(-pid, 'SIGKILL');
   await until('the runner to die', async () => !alive(pid));
   assert.equal((await jobs.read(FACTORY_WORKSPACE, 'W-3'))!.state, 'preparing_mr');
-  assert.equal(await verifiedScreenshots(jobs, (await jobs.read(FACTORY_WORKSPACE, 'W-3'))!, BOARD), undefined);
+  assert.equal(await verifiedScreenshots(jobs, (await jobs.read(FACTORY_WORKSPACE, 'W-3'))!), undefined);
   await chrome.setMode('ok');
   served = await serve(env);
   try {
@@ -1862,7 +1868,7 @@ test('a workflow job whose runner died during the dashboard capture: its runner 
   assert.deepEqual([job.state, job.error, job.workflow_superseded], ['ready_for_human_review', undefined, undefined]);
   const checkpoint = await checkpointIn(dir);
   // One attempt of the capture, completed with the fresh capture's result; no failure, no counter.
-  const capture = await verifiedScreenshots(jobs, job, BOARD);
+  const capture = await verifiedScreenshots(jobs, job);
   const attempts = Object.values(checkpoint.attempts).filter((attempt) => attempt.stepId === 'dashboard_screenshots');
   assert.deepEqual(attempts.map((attempt) => [attempt.disposition, attempt.adapterAttempt]), [['completed', capture?.result.attempt]]);
   assert.equal(checkpoint.results.dashboard_screenshots?.status, 'pass');
@@ -1897,7 +1903,7 @@ test('a workflow job whose runner died during its preparation\'s checks, with a 
   }
   const job = (await jobs.read(FACTORY_WORKSPACE, 'W-4'))!;
   assert.deepEqual([job.state, job.error, job.workflow_superseded], ['ready_for_human_review', undefined, undefined]);
-  const capture = await verifiedScreenshots(jobs, job, BOARD);
+  const capture = await verifiedScreenshots(jobs, job);
   assert.ok(capture !== undefined && capture.result.attempt !== older.attempt);
   const checkpoint = await checkpointIn(dir);
   const attempts = Object.values(checkpoint.attempts).filter((attempt) => attempt.stepId === 'dashboard_screenshots');
@@ -1975,8 +1981,8 @@ test('a workflow frozen before the dashboard screenshots (the MR text a child of
   }
 });
 
-test('the commit is refused without a complete, readable capture: screenshots broken while the MR text turn runs stop the job (dashboard_screenshots_missing) before its commit, with Retry offered', async () => {
-  const { env, repo, jobs } = await shotEnv('runner-shots-precommit', 'ok', { SF_REVIEW: 'on', SF_GATE: 'off', SF_SIMPLIFY: 'off' });
+for (const broken of ['unreadable', 'missing', 'partial'] as const) test(`the commit is refused without a complete, readable capture: screenshots ${broken} while the MR text turn runs stop the job (dashboard_screenshots_missing) before its commit, with Retry offered`, async () => {
+  const { env, repo, jobs } = await shotEnv(`runner-shots-precommit-${broken}`, 'ok', { SF_REVIEW: 'on', SF_GATE: 'off', SF_SIMPLIFY: 'off' });
   await writeTask({ name: FACTORY_WORKSPACE, readCheckout: repo, workCheckout: repo }, 'C-9', task('C-9', 'Draw the board'), jobs);
   await script(env, shotTurns('C-9', { startFile: 'mr-started', waitFile: 'mr-go' }));
   await reviewScript(env, [{ output: { verdict: 'clean', summary: 'Looks right.', items: [], accepted_sensitive: [] } }]);
@@ -1985,10 +1991,21 @@ test('the commit is refused without a complete, readable capture: screenshots br
     await call(served, 'start', { workspace: FACTORY_WORKSPACE, ticket: 'C-9' });
     await until('the MR text turn to start', () => exists(join(env.home, 'mr-started')));
     const running = (await jobs.read(FACTORY_WORKSPACE, 'C-9'))!;
-    const capture = await verifiedScreenshots(jobs, running, BOARD);
+    const capture = await verifiedScreenshots(jobs, running);
     assert.ok(capture !== undefined);
-    // One screenshot replaced by bytes that are no PNG.
-    await writeFile(join(jobs.dir(FACTORY_WORKSPACE, 'C-9'), capture.result.evidence[1]!.path), 'not a png');
+    const dir = jobs.dir(FACTORY_WORKSPACE, 'C-9');
+    if (broken === 'unreadable') {
+      // One screenshot replaced by bytes that are no PNG.
+      await writeFile(join(dir, capture.result.evidence[1]!.path), 'not a png');
+    } else if (broken === 'missing') {
+      await rm(join(dir, capture.result.evidence[1]!.path));
+    } else {
+      // The result's recorded labels name a page its evidence lacks.
+      const file = join(dir, `dashboard-screenshots-${running.iteration}.result-${capture.result.attempt}.json`);
+      const value = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>;
+      await writeFile(file, JSON.stringify({ ...value, dashboard_expected_labels: [...BOARD, '#goals [light]', '#goals [dark]'] }));
+    }
+    assert.equal(await verifiedScreenshots(jobs, running), undefined);
     await writeFile(join(env.home, 'mr-go'), '');
     await until('the job to stop', () => waiting(jobs, 'C-9'));
     const stopped = (await jobs.read(FACTORY_WORKSPACE, 'C-9'))!;

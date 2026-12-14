@@ -1,26 +1,19 @@
 // The dashboard screenshots a dashboard change carries before it is ready (factory/web/DESIGN.md,
-// Process): which pages a change of the factory's own workspace shows (dashboardHashes, from the
-// reviewed iteration's files), their capture in both themes, offline, on fixture data (the fixture
-// replies of src/dashboard-fixtures.ts, served and drawn by src/dashboard-capture.ts), and the check
-// that the iteration's published capture is complete and readable (verifiedScreenshots).
+// Process): which files of a change of the factory's own workspace call for them
+// (dashboardEligiblePaths, from the reviewed iteration's files) and which pages those show
+// (dashboardHashes, by a fixture's mapping), their capture in both themes, offline, on the change's
+// own fixture data (captureDashboard of src/dashboard-capture-host.ts, which builds on the sandbox
+// helpers here), and the check that the iteration's published capture is complete and readable
+// against the labels it recorded (verifiedScreenshots). This module imports neither the host nor
+// its children (src/dashboard-capture.ts): they import it.
 //
-// The capture runs on the host in two sandboxed steps, each in bubblewrap with the job's path
-// denials hidden, the whole file system read-only (the worktree too), /run hidden, a private /tmp,
-// a network namespace of its own (loopback only), a clean environment and one private scratch
-// folder writable: the worktree's tsconfig.web.json compiled with the installed TypeScript into the
-// scratch folder (as scripts/build.mjs compiles it), then this module run again as the worker
-// (--fixture-server), which serves the compiled scripts, the worktree's static files and the fixture
-// replies on 127.0.0.1 and drives Chrome in the same namespace. Both run from the factory's
-// installation; where the denials hide it, or the browser, only Node, the package's package.json,
-// dist, node_modules and workflows (a linked one made again as a link), and the browser's own files
-// (one by one) are shown again, read-only. The worker gets the pages on its
-// stdin and answers one JSON line on its stdout: the screenshots, or why there are none. Nothing of
-// the factory's state, credentials or providers is reachable inside. Every child is killed and the
-// scratch folder removed however the capture ends.
-import { type ChildProcess, spawn } from 'node:child_process';
-import { constants, realpathSync } from 'node:fs';
-import { access, lstat, mkdir, mkdtemp, readdir, realpath, rm, stat } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+// The capture's children run in bubblewrap (captureSandboxArgs) from the factory's installation:
+// where the job's denials hide it, or the browser, only Node, the package's package.json, dist,
+// node_modules and workflows (a linked one made again as a link), and the browser's own files (one
+// by one) are shown again, read-only (installMount, browserMount). Nothing of the factory's state,
+// credentials or providers is reachable inside.
+import { constants } from 'node:fs';
+import { access, lstat, readdir, realpath, rm, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { FactoryError } from './errors.js';
@@ -32,31 +25,17 @@ import { readCommandAttempt } from './review-result-store.js';
 import { DASHBOARD_STEP, type ReviewResult } from './review-results.js';
 import { type HiddenMount, hiddenMounts, within } from './test-command.js';
 import { PNG_SIGNATURE } from './e2e-artifacts.js';
-import { FIXTURE_WORKSPACE, PAGES, THEMES } from './dashboard-fixtures.js';
+import { PAGES, SHARED, THEMES, WEB_PAGES } from './dashboard-fixtures.js';
+import type { FixtureMapping } from './dashboard-capture.js';
 import { FACTORY_WORKSPACE } from './workspace-engine.js';
 
 // The stop of a capture that did not give every screenshot (an alias of mr_failed, src/stops.ts).
 export const DASHBOARD_SCREENSHOTS_MISSING = 'dashboard_screenshots_missing';
-// The fixture's ready job's Stream (J).
-const J = `#${FIXTURE_WORKSPACE}/SF-1`;
 
 export { PAGE_TIMEOUT_MS, type PageReadiness, PAGES, type Readiness, THEMES, type Theme } from './dashboard-fixtures.js';
 
-// The pages a file of factory/web/ shows, by its name; any other file there, and every file of
-// factory/static/, is shared: SHARED.
-const SHARED = ['#board', '#workflow', '#goals', '#stats', J, `${J}/changes`, `${J}/mr`];
-const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
-  'board.ts': ['#board'], 'coordinator.ts': ['#board'], 'home.ts': ['#board', '#home'],
-  'workflow-view.ts': ['#workflow'], 'workflow-graph.ts': ['#workflow'], 'workflow-planning.ts': ['#workflow'], 'workflow-editor.ts': ['#workflow'],
-  'goals.ts': ['#goals'],
-  'reports.ts': ['#digest', '#stats'], 'digest-brief.ts': ['#digest'],
-  'review-page.ts': ['#merge-requests'],
-  'skills.ts': ['#skills'],
-  'worklog.ts': ['#worklog'], 'worklog-day.ts': ['#worklog'],
-  'ticket-page.ts': [`#${FIXTURE_WORKSPACE}/SF-4/ticket`], 'planner.ts': [`#${FIXTURE_WORKSPACE}/SF-4/ticket`],
-  'composer.ts': [J], 'last-review.ts': [J], 'stop-words.ts': [J],
-  'review-results.ts': [J, `${J}/mr`], 'job-page.ts': [J, `${J}/mr`, `${J}/changes`], 'job-screens.ts': [J, `${J}/mr`, `${J}/changes`],
-};
+// The installed fixture's mapping: the labels of a published capture that recorded none.
+export const INSTALLED_MAPPING: FixtureMapping = { WEB_PAGES, SHARED, PAGES };
 const WEB_DIR = 'factory/web/';
 const STATIC_DIR = 'factory/static/';
 
@@ -69,19 +48,28 @@ export function changedPathsOf(meta: Pick<IterationMeta, 'files' | 'changed_file
   return meta.changed_files.map((change) => change.path);
 }
 
-// The pages a set of changed paths shows, each once, in the order of PAGES; none when no path is in
-// factory/web/ or factory/static/.
-export function dashboardHashes(paths: readonly string[]): string[] {
+// Whether a changed path is a dashboard file: in factory/web/ or factory/static/.
+const isDashboardPath = (path: string): boolean => path.startsWith(WEB_DIR) || path.startsWith(STATIC_DIR);
+
+// The pages a set of changed paths shows by a fixture's mapping, each once, in the order of its
+// PAGES: a file of factory/web/ its WEB_PAGES entry by name, any other file there and every file of
+// factory/static/ the SHARED pages; none when no path is in either. Throws when a page chosen is not
+// one of its PAGES.
+export function dashboardHashes(paths: readonly string[], mapping: FixtureMapping): string[] {
   const chosen = new Set<string>();
   for (const path of paths) {
     if (path.startsWith(STATIC_DIR)) {
-      SHARED.forEach((hash) => chosen.add(hash));
+      mapping.SHARED.forEach((hash) => chosen.add(hash));
     } else if (path.startsWith(WEB_DIR)) {
       const name = path.slice(WEB_DIR.length);
-      (Object.hasOwn(WEB_PAGES, name) ? WEB_PAGES[name]! : SHARED).forEach((hash) => chosen.add(hash));
+      (Object.hasOwn(mapping.WEB_PAGES, name) ? mapping.WEB_PAGES[name]! : mapping.SHARED).forEach((hash) => chosen.add(hash));
     }
   }
-  return [...PAGES.keys()].filter((hash) => chosen.has(hash));
+  const unknown = [...chosen].find((hash) => !mapping.PAGES.has(hash));
+  if (unknown !== undefined) {
+    throw new FactoryError(DASHBOARD_SCREENSHOTS_MISSING, `the page ${unknown} a changed file shows is not one the fixture's PAGES knows.`);
+  }
+  return [...mapping.PAGES.keys()].filter((hash) => chosen.has(hash));
 }
 
 // The labels of the screenshots of the pages, each page in each theme: "#board [light]".
@@ -95,13 +83,14 @@ export function screenshotsApply(workspace: Pick<Workspace, 'name' | 'product'>)
   return workspace.name === FACTORY_WORKSPACE && workspace.product !== true;
 }
 
-// The pages the job's iteration must carry screenshots of (dashboardHashes of its meta.json's
-// paths); none for a workspace they do not apply to. Throws when the meta cannot be read.
-export async function dashboardSelection(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket' | 'iteration'>, workspace: Pick<Workspace, 'name' | 'product'>): Promise<string[]> {
+// The changed paths of the job's iteration that call for screenshots: those of its meta.json
+// (changedPathsOf) in factory/web/ or factory/static/, in order; none for a workspace they do not
+// apply to or an iteration not published yet. Throws when the meta cannot be read.
+export async function dashboardEligiblePaths(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket' | 'iteration'>, workspace: Pick<Workspace, 'name' | 'product'>): Promise<string[]> {
   if (!screenshotsApply(workspace) || job.iteration < 1) {
     return [];
   }
-  return dashboardHashes(changedPathsOf(await jobs.readMeta(job.workspace, job.ticket, job.iteration)));
+  return changedPathsOf(await jobs.readMeta(job.workspace, job.ticket, job.iteration)).filter(isDashboardPath);
 }
 
 // ---------- The published capture, verified ----------
@@ -135,13 +124,25 @@ async function completeCapture(jobs: JobStore, job: Pick<Job, 'workspace' | 'tic
   return { result, shots };
 }
 
+// The labels a legacy capture (one that recorded none) is checked against: the pages of its
+// iteration's changed paths by the installed mapping, in each theme; undefined when its meta.json
+// cannot be read.
+async function legacyLabels(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket' | 'iteration'>): Promise<string[] | undefined> {
+  try {
+    return dashboardLabels(dashboardHashes(changedPathsOf(await jobs.readMeta(job.workspace, job.ticket, job.iteration)), INSTALLED_MAPPING));
+  } catch { // an unreadable meta.json: no labels, so no capture
+    return undefined;
+  }
+}
+
 // The newest capture published for the job's iteration (each capture of a preparation is newer
 // than every earlier one: the one the preparation selected, and its workflow attempt bound), or the
-// one of attempt when given, when it is complete for labels (completeCapture); undefined otherwise.
-// An older capture never stands in for a newer one that is not complete or no longer readable.
-// Never throws.
-export async function verifiedScreenshots(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket' | 'iteration'>, labels: readonly string[], attempt?: string): Promise<VerifiedCapture | undefined> {
-  if (labels.length === 0 || job.iteration < 1) {
+// one of attempt when given, chosen by its file name before it is read, when it is complete for the
+// labels it recorded (dashboard_expected_labels; for a legacy one without them, legacyLabels):
+// completeCapture. Undefined otherwise. An older capture never stands in for a newer one that is
+// malformed, not complete or no longer readable. Never throws.
+export async function verifiedScreenshots(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket' | 'iteration'>, attempt?: string): Promise<VerifiedCapture | undefined> {
+  if (job.iteration < 1) {
     return undefined;
   }
   const names = await readdir(jobs.dir(job.workspace, job.ticket)).catch(() => [] as string[]);
@@ -149,14 +150,20 @@ export async function verifiedScreenshots(jobs: JobStore, job: Pick<Job, 'worksp
     const match = RESULT_NAME.exec(name);
     return match !== null && Number(match[1]) === job.iteration && (attempt === undefined || match[2] === attempt) ? [match[2]!] : [];
   }).sort().at(-1);
-  return newest === undefined ? undefined : completeCapture(jobs, job, await readCommandAttempt(jobs, job, DASHBOARD_STEP, job.iteration, newest), labels);
+  const result = newest === undefined ? undefined : await readCommandAttempt(jobs, job, DASHBOARD_STEP, job.iteration, newest);
+  if (result === undefined) {
+    return undefined;
+  }
+  const labels = result.dashboard_expected_labels ?? await legacyLabels(jobs, job);
+  return labels === undefined || labels.length === 0 ? undefined : completeCapture(jobs, job, result, labels);
 }
 
-// Whether the job's iteration is ready as far as screenshots go: nothing to capture, or a complete
-// published capture (verifiedScreenshots). The pages, read from the iteration (dashboardSelection).
-export async function screenshotsReady(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket' | 'iteration'>, workspace: Pick<Workspace, 'name' | 'product'>): Promise<{ hashes: string[]; capture: VerifiedCapture | undefined }> {
-  const hashes = await dashboardSelection(jobs, job, workspace);
-  return { hashes, capture: hashes.length === 0 ? undefined : await verifiedScreenshots(jobs, job, dashboardLabels(hashes)) };
+// Whether the job's iteration is ready as far as screenshots go: eligible when its changed paths
+// call for screenshots (dashboardEligiblePaths), and then its newest complete published capture
+// (verifiedScreenshots). Throws when the iteration's meta.json cannot be read.
+export async function screenshotsReady(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket' | 'iteration'>, workspace: Pick<Workspace, 'name' | 'product'>): Promise<{ eligible: boolean; capture: VerifiedCapture | undefined }> {
+  const eligible = (await dashboardEligiblePaths(jobs, job, workspace)).length > 0;
+  return { eligible, capture: eligible ? await verifiedScreenshots(jobs, job) : undefined };
 }
 
 // Whether a capture was published at or after since (an ISO time: a workflow attempt's start), by
@@ -165,12 +172,12 @@ export function publishedSince(capture: VerifiedCapture | undefined, since: stri
   return capture !== undefined && capture.result.attempt.slice(0, 19) >= since.replace(/[-:.]/g, '').slice(0, 19);
 }
 
-// Whether the job's iteration has a complete capture published at or after since (publishedSince),
-// for a workflow attempt of the capture, begun only for a selection of pages; none when its files
-// cannot be read.
-export async function capturedSince(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket' | 'iteration'>, since: string): Promise<boolean> {
-  const hashes = await dashboardSelection(jobs, job, { name: job.workspace }).catch(() => [] as string[]);
-  return hashes.length > 0 && publishedSince(await verifiedScreenshots(jobs, job, dashboardLabels(hashes)), since);
+// Whether the job's iteration, eligible for screenshots in workspace (screenshotsReady), has its
+// newest complete capture published at or after since (publishedSince), for a workflow attempt of
+// the capture; none when its files cannot be read.
+export async function capturedSince(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket' | 'iteration'>, workspace: Pick<Workspace, 'name' | 'product'>, since: string): Promise<boolean> {
+  const ready = await screenshotsReady(jobs, job, workspace).catch(() => undefined);
+  return ready !== undefined && ready.eligible && publishedSince(ready.capture, since);
 }
 
 // The words of a stop for a capture that is missing: its reason, then what Retry does.
@@ -178,19 +185,14 @@ export function missingMessage(iteration: number, reason: string): string {
   return `The dashboard screenshots of iteration ${iteration} are missing: ${reason} Retry captures them again; Chrome or Chromium is found at SF_DASHBOARD_CHROME or in /usr/bin.`.slice(0, 1000);
 }
 
-// ---------- The capture on the host ----------
+// ---------- The capture's sandboxes ----------
 
-// The limits: compiling the dashboard's scripts, all of it (each page in each theme: PAGE_TIMEOUT_MS).
+// The limits: staging and compiling the change's scripts and fixtures, all of the rest (each page
+// in each theme: PAGE_TIMEOUT_MS).
 export const COMPILE_TIMEOUT_MS = 45_000;
 export const CAPTURE_TIMEOUT_MS = 180_000;
 // The browsers tried, in order, when SF_DASHBOARD_CHROME is not set.
 export const CHROME_CANDIDATES = ['/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium'] as const;
-// The most of the worker's answer read: every screenshot in base64, with room for the rest.
-const MAX_ANSWER_BYTES = 12 * 1024 * 1024;
-// The most of a child's error output kept, for its last line.
-const MAX_STDERR_BYTES = 16 * 1024;
-// The runtime directories hidden whatever the path denials say (their sockets reach past any mount).
-const RUNTIME_DIRS = ['/run'];
 // The child's own /tmp: an empty tmpfs over the host's.
 const PRIVATE_TMP = '/tmp';
 
@@ -379,90 +381,9 @@ export function captureEnvironment(scratch: string, env: NodeJS.ProcessEnv = pro
   };
 }
 
-// How a child ended: its exit, its stdout (bounded), the last of its stderr, and whether its time ran
-// out, it was aborted or its answer was too long.
-interface Ended {
-  code: number | null;
-  stdout: Buffer;
-  stderr: string;
-  timedOut: boolean;
-  aborted: boolean;
-  overflow: boolean;
-}
-
-// Runs one child in bwrap (detached: its process group is killed whole) until it ends, its time
-// runs out (timeoutMs), the signal aborts it or its stdout passes MAX_ANSWER_BYTES; input goes to its
-// stdin. Never throws for the child's own failure: a spawn error ends it with code null.
-function runChild(bwrap: string, args: readonly string[], env: NodeJS.ProcessEnv, input: string, timeoutMs: number, signal: AbortSignal): Promise<Ended> {
-  return new Promise((resolve) => {
-    const ended: Ended = { code: null, stdout: Buffer.alloc(0), stderr: '', timedOut: false, aborted: false, overflow: false };
-    const out: Buffer[] = [];
-    let size = 0;
-    let child: ChildProcess;
-    try {
-      child = spawn(bwrap, args, { env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
-    } catch (error) {
-      resolve({ ...ended, stderr: (error as Error).message });
-      return;
-    }
-    const kill = (): void => {
-      if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
-        try {
-          process.kill(-child.pid, 'SIGKILL');
-        } catch { // the group is gone already
-        }
-      }
-    };
-    const timer = setTimeout(() => {
-      ended.timedOut = true;
-      kill();
-    }, Math.max(0, timeoutMs));
-    const onAbort = (): void => {
-      ended.aborted = true;
-      kill();
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    if (signal.aborted) {
-      onAbort();
-    }
-    process.once('exit', kill);
-    child.stdout!.on('data', (chunk: Buffer) => {
-      size += chunk.length;
-      if (size > MAX_ANSWER_BYTES) {
-        ended.overflow = true;
-        kill();
-        return;
-      }
-      out.push(chunk);
-    });
-    child.stderr!.on('data', (chunk: Buffer) => {
-      ended.stderr = (ended.stderr + chunk.toString('utf8')).slice(-MAX_STDERR_BYTES);
-    });
-    child.stdin!.on('error', () => undefined);
-    child.stdin!.end(input);
-    const done = (code: number | null): void => {
-      clearTimeout(timer);
-      signal.removeEventListener('abort', onAbort);
-      process.off('exit', kill);
-      kill();
-      resolve({ ...ended, code, stdout: Buffer.concat(out) });
-    };
-    child.once('error', (error) => {
-      ended.stderr = error.message;
-      done(null);
-    });
-    child.once('close', (code) => done(code));
-  });
-}
-
-// The last non-empty line of a child's error output, on one line, at most 300 characters.
-function lastLine(text: string): string {
-  return (text.split('\n').map((line) => line.trim()).filter((line) => line !== '').at(-1) ?? '').slice(0, 300);
-}
-
 // The scratch folders of captures, and how old one is when no capture can still use it (a runner
 // killed during a capture leaves its folder: the next capture removes it).
-const SCRATCH_PREFIX = 'sf-dashboard-';
+export const SCRATCH_PREFIX = 'sf-dashboard-';
 const STALE_SCRATCH_MS = 4 * CAPTURE_TIMEOUT_MS;
 
 // Removes the scratch folders in tmp older than STALE_SCRATCH_MS (a folder of its own, by its
@@ -486,11 +407,13 @@ export class CaptureAborted extends Error {
   }
 }
 
-// What a capture is given: the job's worktree (the repository, factory/ in it), the pages, the paths
-// the job's sandbox hides (pathDenials' denyRead), what cancels it, and where its scratch folder goes.
+// What a capture is given: the job's worktree (the repository, factory/ in it), the iteration's
+// eligible changed paths (dashboardEligiblePaths; the change's own fixture selects the pages), the
+// paths the job's sandbox hides (pathDenials' denyRead), what cancels it, and where its scratch
+// folder goes.
 export interface CaptureOptions {
   worktree: string;
-  hashes: readonly string[];
+  paths: readonly string[];
   hidden: readonly string[];
   signal: AbortSignal;
   env?: NodeJS.ProcessEnv;
@@ -498,100 +421,3 @@ export interface CaptureOptions {
   bwrap?: string;
 }
 
-// The capture (the file's header): the browser found, the scratch folder made, the worktree's
-// dashboard scripts compiled, then the worker run; its screenshots, in the order of their labels.
-// Throws CaptureAborted on the signal, and dashboard_screenshots_missing with the reason otherwise.
-export async function captureDashboard(options: CaptureOptions): Promise<DashboardShot[]> {
-  const started = Date.now();
-  const left = (): number => CAPTURE_TIMEOUT_MS - (Date.now() - started);
-  const fail = (reason: string): FactoryError => new FactoryError(DASHBOARD_SCREENSHOTS_MISSING, reason);
-  const unknown = options.hashes.find((hash) => !PAGES.has(hash));
-  if (options.hashes.length === 0 || unknown !== undefined) {
-    throw fail(unknown === undefined ? 'no page to capture.' : `the page ${unknown} is not one the capture knows.`);
-  }
-  const chrome = await chromePath(options.env);
-  const worktree = realpathSync(options.worktree);
-  const tmp = options.tmp ?? tmpdir();
-  await sweepScratch(tmp);
-  const scratch = realpathSync(await mkdtemp(join(tmp, SCRATCH_PREFIX)));
-  try {
-    await Promise.all(['home', 'tmp', 'web'].map((name) => mkdir(join(scratch, name), { recursive: true, mode: 0o700 })));
-    const paths = [...RUNTIME_DIRS, ...options.hidden];
-    const hidden = await hiddenMounts(paths, worktree);
-    const env = captureEnvironment(scratch);
-    const bwrap = options.bwrap ?? 'bwrap';
-    const factory = join(worktree, 'factory');
-    // The compiler and the worker by their real paths: the installation is bound back by those (installMount).
-    const tsc = realpathSync(fileURLToPath(new URL('node_modules/typescript/bin/tsc', PACKAGE_ROOT)));
-    const node = realpathSync(process.execPath);
-    const install = await installMount(paths, hidden);
-    const withInstall = [...hidden, ...install.inside.filter((entry) => !hidden.some((each) => each.path === entry.path))];
-    const compiled = await runChild(bwrap, [...captureSandboxArgs({ worktree, scratch, hidden: withInstall, cwd: factory, shown: install.shown, links: install.links }), '--', node, tsc, '-p', join(factory, 'tsconfig.web.json'), '--outDir', join(scratch, 'web')],
-      env, '', Math.min(COMPILE_TIMEOUT_MS, left()), options.signal);
-    if (compiled.aborted) {
-      throw new CaptureAborted();
-    }
-    if (compiled.code !== 0) {
-      const why = compiled.timedOut ? `took longer than ${COMPILE_TIMEOUT_MS / 1000} s` : `failed (${lastLine(compiled.stdout.toString('utf8')) || lastLine(compiled.stderr) || `exit ${compiled.code}`})`;
-      throw fail(`compiling the dashboard's scripts ${why}.`);
-    }
-    const worker = realpathSync(fileURLToPath(import.meta.url));
-    const browser = await browserMount(chrome, paths, hidden);
-    const withBrowser = [...withInstall, ...browser.inside.filter((entry) => !withInstall.some((each) => each.path === entry.path))];
-    const shown = [...install.shown, ...browser.shown.filter((path) => !install.shown.includes(path))];
-    const ran = await runChild(bwrap, [...captureSandboxArgs({ worktree, scratch, hidden: withBrowser, cwd: scratch, shown, links: install.links }), '--', node, worker, '--fixture-server', '--root', join(scratch, 'web'), '--static', join(factory, 'static'), '--chrome', realpathSync(chrome)],
-      env, JSON.stringify({ hashes: options.hashes }), left(), options.signal);
-    if (ran.aborted) {
-      throw new CaptureAborted();
-    }
-    if (ran.timedOut || ran.overflow) {
-      throw fail(ran.timedOut ? `the capture took longer than ${CAPTURE_TIMEOUT_MS / 1000} s.` : 'the capture answered more than the screenshots can hold.');
-    }
-    return workerShots(ran, options.hashes);
-  } finally {
-    await rm(scratch, { recursive: true, force: true }).catch((error: unknown) => console.error(error));
-  }
-}
-
-// The worker's answer read: its screenshots, one per expected label in order, each a PNG; or the
-// worker's own reason, or why its answer cannot be used.
-function workerShots(ran: Ended, hashes: readonly string[]): DashboardShot[] {
-  const fail = (reason: string): FactoryError => new FactoryError(DASHBOARD_SCREENSHOTS_MISSING, reason);
-  let answer: unknown;
-  try {
-    answer = JSON.parse(ran.stdout.toString('utf8'));
-  } catch { // no JSON: the worker died before it answered; its error output says why
-    throw fail(`the capture ended without an answer (${lastLine(ran.stderr) || `exit ${ran.code}`}).`);
-  }
-  const record = answer as { error?: unknown; shots?: unknown } | null;
-  if (record !== null && typeof record === 'object' && typeof record.error === 'string') {
-    throw fail(record.error.slice(0, 500));
-  }
-  const labels = dashboardLabels(hashes);
-  const shots = record !== null && typeof record === 'object' && Array.isArray(record.shots) ? record.shots as unknown[] : undefined;
-  if (ran.code !== 0 || shots === undefined || shots.length !== labels.length) {
-    throw fail(`the capture gave ${shots?.length ?? 0} of ${labels.length} screenshots (exit ${ran.code}).`);
-  }
-  return shots.map((shot, index) => {
-    const entry = shot as { label?: unknown; png?: unknown } | null;
-    if (entry === null || typeof entry !== 'object' || entry.label !== labels[index] || typeof entry.png !== 'string') {
-      throw fail(`the capture's screenshot ${index + 1} is not ${labels[index]}.`);
-    }
-    return { label: labels[index]!, png: Buffer.from(entry.png, 'base64') };
-  });
-}
-
-// ---------- The worker ----------
-
-// Run as `node dashboard-screenshots.js --fixture-server --root <compiled scripts> --static <static
-// files> --chrome <browser>` (captureDashboard, inside its sandbox): the capture of the pages its
-// stdin names, answered on its stdout (src/dashboard-capture.ts).
-async function workerMain(argv: readonly string[]): Promise<void> {
-  const { runWorker } = await import('./dashboard-capture.js');
-  process.exitCode = await runWorker(argv);
-}
-
-const entry = process.argv[1];
-if (process.argv[2] === '--fixture-server' && entry !== undefined && realpathSync(entry) === fileURLToPath(import.meta.url)) {
-  void workerMain(process.argv.slice(3));
-}

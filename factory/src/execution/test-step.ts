@@ -203,6 +203,8 @@ export class TestStep {
     // frozen claim (a Move's test stays classic); its prelaunch refusal comes before any reuse, lane or spawn.
     const guard = context.classic === true ? undefined : await commandGuardFor(this.#workflowPorts(), job, 'tests');
     const refused = guard !== undefined && launchRefusal(guard.launch) !== undefined;
+    // Set just before runTestCommand is entered: past it, a failure is never a prelaunch refusal.
+    let launched = false;
     try {
       // A refused launch builds no merge either: it runs nothing.
       place = refused ? { kind: 'run', cwd: job.worktree! } : await this.#place(job, workspace, run, signal);
@@ -238,14 +240,18 @@ export class TestStep {
           const denials = await pathDenials({ session: 'job', workspace: job.workspace, checkout: workspace.workCheckout, worktree: place.cwd, stateDir: settings.config.stateDir, worktreeRoot: settings.config.worktreeRoot });
           // On the worktree the proof's tree is captured in the lane, before the command's clock.
           const capture = place.merge === undefined ? () => worktreeProofTree(locks, job, tree) : undefined;
-          result = await this.#inLane(job, command, run, denials.sandbox.denyRead, place.cwd, signal, shadow, capture, guard);
+          result = await this.#inLane(job, command, run, denials.sandbox.denyRead, place.cwd, signal, shadow, capture, guard, () => (launched = true));
           reached = true;
         }
       }
     } catch (error) {
       // The path denials could not be built (or an event written, tests_merge included): no run
-      // without them.
-      result = unavailableResult(command, run, `the sandbox could not be built: ${error instanceof FactoryError ? error.message : (error as Error).message}`.slice(0, 300));
+      // without them. A guarded run that was not launched yet stops at its sanitized prelaunch refusal
+      // (sandbox_unavailable, held as every guarded refusal), never with the failure's diagnostics; one
+      // launched already is never turned into a refusal (proof that nothing started).
+      result = guard !== undefined && !launched
+        ? await guard.refuse({ command, cwd: place?.kind === 'run' ? place.cwd : job.worktree!, hidden: [], timeoutMs: 0, signal })
+        : unavailableResult(command, run, `the sandbox could not be built: ${error instanceof FactoryError ? error.message : (error as Error).message}`.slice(0, 300));
     }
     // The merge's worktree goes however the run ended, before its end applies (stop() and Abort
     // wait for it); the record of a run whose command ran there says where it ran (one whose sandbox
@@ -371,7 +377,9 @@ export class TestStep {
   // its output also kept in shadow.output, and the lane let go however the run ends. capture (a run
   // on the worktree): the proof's tree, taken once the lane is held, before the grant's clock.
   // guard: a workflow claim's guarded launch, which runs the command (runTestCommand's guard).
-  async #inLane(job: Job, command: string, run: string, hidden: readonly string[], cwd: string, signal: AbortSignal, shadow: CommandRun, capture?: () => Promise<string | undefined>, guard?: GuardedCommand): Promise<TestsResult> {
+  // launched: called just before runTestCommand is entered. Once the command ran, its result stands: a
+  // lane that cannot be released then is logged, never thrown (the run is not a prelaunch failure).
+  async #inLane(job: Job, command: string, run: string, hidden: readonly string[], cwd: string, signal: AbortSignal, shadow: CommandRun, capture?: () => Promise<string | undefined>, guard?: GuardedCommand, launched?: () => void): Promise<TestsResult> {
     const { config } = this.#ports.settings;
     const { workspace: name, ticket, iteration } = job;
     let lane: TestLane | undefined;
@@ -403,6 +411,7 @@ export class TestStep {
         await this.#store.jobs.appendEvent(name, ticket, { ts: now(), iteration, type: 'tests_lane_skipped', run, reason: error instanceof Error ? error.message : String(error) });
       }
     }
+    let ran: TestsResult | undefined;
     try {
       if (capture !== undefined) {
         const tree = await capture();
@@ -412,9 +421,16 @@ export class TestStep {
       await this.#store.jobs.appendEvent(name, ticket, { ts: new Date(granted).toISOString(), iteration, type: 'tests_started', run, command });
       const output = new OutputTail();
       shadow.output = output;
-      return await runTestCommand({ command, cwd, hidden, timeoutMs: config.testTimeoutMs ?? DEFAULT_TEST_TIMEOUT_MS, since: granted, signal, onOutput: (chunk) => output.push(chunk), ...(guard !== undefined ? { guard } : {}) });
+      launched?.();
+      ran = await runTestCommand({ command, cwd, hidden, timeoutMs: config.testTimeoutMs ?? DEFAULT_TEST_TIMEOUT_MS, since: granted, signal, onOutput: (chunk) => output.push(chunk), ...(guard !== undefined ? { guard } : {}) });
+      return ran;
     } finally {
-      await lane?.release();
+      await lane?.release().catch((error: unknown) => {
+        if (ran === undefined) {
+          throw error;
+        }
+        console.error(`${name}/${ticket}: the test lane could not be released after the run of iteration ${iteration}; its result stands: ${messageOf(error)}`);
+      });
     }
   }
 

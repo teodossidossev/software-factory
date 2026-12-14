@@ -197,6 +197,12 @@ export class E2eStep {
       const denials = await pathDenials({ session: 'job', workspace: name, checkout: workspace.workCheckout, worktree: job.worktree!, stateDir: config.stateDir, worktreeRoot: config.worktreeRoot });
       hidden = denials.sandbox.denyRead;
     } catch (error) {
+      if (guard !== undefined) {
+        // A guarded run stops at its sanitized prelaunch refusal (sandbox_unavailable, held as every
+        // guarded refusal), never with the failure's diagnostics.
+        const refused = await guard.refuse({ command: settings.command, cwd: job.worktree!, hidden: [], timeoutMs: 0, signal });
+        return refused.aborted ? refused : { aborted: false, record: { ...refused.record, ports: [...settings.ports], failed_tests: [] } };
+      }
       return this.#unavailable(settings, run, `the sandbox could not be built: ${errorMessage(error)}`.slice(0, 300));
     }
     let lock: E2eLock | undefined;

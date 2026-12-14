@@ -224,6 +224,13 @@ export class GuardedCommand implements CommandGuard {
   run(run: TestRun): Promise<TestsResult> {
     return runGuardedCommand(this.launch, run, (refusal) => (this.refusal = refusal));
   }
+
+  // A run whose preparation failed before the guard got to it (the job's path denials could not be
+  // built): the guard's own prelaunch refusal (preparation_failed, or the launch's earlier one), its
+  // typed record without the failure's diagnostics, and its refusal kept for the guarded hold.
+  refuse(run: TestRun): Promise<TestsResult> {
+    return runGuardedCommand({ ...this.launch, refused: launchRefusal(this.launch) ?? 'preparation_failed' }, run, (refusal) => (this.refusal = refusal));
+  }
 }
 
 // What a prepared guarded sandbox is: the run's real folder, the classic hidden mounts, the policy,
@@ -288,9 +295,11 @@ function exists(path: string): boolean {
 // scratch folder writable at its own path (the run's /tmp stays the classic private tmpfs, mounted
 // before the worktree, so a worktree or an e2e folder under the host's /tmp stays reachable); every
 // hidden root of the policy that holds none of the run's folders hidden and made read-only (hiding;
-// one under the host's /tmp is already under the private tmpfs); the worktree read-only for a hook,
-// with the classic hidden paths inside it hidden again; the worktree's protected folders and files,
-// shallowest first, and its watched paths read-only.
+// one under the host's /tmp is already under the private tmpfs); the worktree read-only for a hook;
+// the worktree's protected folders and files, shallowest first, and its watched paths read-only; then
+// the classic hidden paths inside the worktree hidden again over all of those binds, for a command and
+// a hook alike (a bind of a protected folder brings back what an earlier mount hid inside it: its
+// .env, a selected skill's secret), so a read denial always wins.
 export function guardMounts(prepared: Pick<Prepared, 'cwd' | 'hidden' | 'policy' | 'scratch'>, writable: boolean): string[] {
   const { cwd, policy, scratch } = prepared;
   const args = ['--bind', scratch, scratch];
@@ -302,13 +311,13 @@ export function guardMounts(prepared: Pick<Prepared, 'cwd' | 'hidden' | 'policy'
   }
   if (!writable) {
     args.push('--ro-bind', cwd, cwd);
-    for (const entry of prepared.hidden.filter((each) => each.path !== cwd && within(each.path, cwd))) {
-      args.push(...(entry.directory ? ['--tmpfs', entry.path, '--remount-ro', entry.path] : ['--ro-bind', '/dev/null', entry.path]));
-    }
   }
   const shallowFirst = [...policy.protectedInWorktree].sort((a, b) => a.split('/').length - b.split('/').length);
   const watched = WATCHED_PATHS.map((name) => join(cwd, name)).filter(exists);
   args.push(...[...shallowFirst, ...watched].flatMap((path) => ['--ro-bind', path, path]));
+  for (const entry of prepared.hidden.filter((each) => each.path !== cwd && within(each.path, cwd))) {
+    args.push(...(entry.directory ? ['--tmpfs', entry.path, '--remount-ro', entry.path] : ['--ro-bind', '/dev/null', entry.path]));
+  }
   return args;
 }
 

@@ -135,6 +135,17 @@ test('prelaunch refusals: sandbox_unavailable records, unavailable and not timed
     assert.equal(existsSync(join(f.worktree, 'ran.txt')), false, name);
     assert.deepEqual(await readdir(f.tmpRoot), [], `${name}: no scratch left`);
   }
+  // A run whose preparation failed before the guard (the job's path denials could not be built):
+  // the guard's own prelaunch refusal, preparation_failed, its record the typed stop without the
+  // failure's diagnostics; nothing starts. A launch refused already keeps its own reason.
+  const unprepared = await fixture();
+  const guard = new GuardedCommand(unprepared.launch);
+  const stopped = recordOf(await guard.refuse({ command: 'echo ran > ran.txt', cwd: unprepared.worktree, hidden: [], timeoutMs: 0, signal: new AbortController().signal }));
+  assert.deepEqual([stopped.outcome, stopped.reason, stopped.stop_code, stopped.output, guard.refusal?.reason], ['unavailable', 'sandbox_unavailable', 'sandbox_unavailable', '', 'preparation_failed']);
+  assert.deepEqual([existsSync(unprepared.marker), existsSync(join(unprepared.worktree, 'ran.txt'))], [false, false]);
+  const pending = new GuardedCommand({ ...unprepared.launch, credentials: ['TOKEN'] });
+  await pending.refuse({ command: 'true', cwd: unprepared.worktree, hidden: [], timeoutMs: 0, signal: new AbortController().signal });
+  assert.equal(pending.refusal?.reason, 'credentials_pending');
   // Without a verified snapshot the policy refuses (fail closed).
   const bare = await fixture({}, false);
   const { result, refusal } = await guarded(bare, 'true');
@@ -273,7 +284,19 @@ test('guardMounts: the scratch as /tmp first; the worktree\'s protected folders 
   assert.ok(!command.join(' ').includes(`--ro-bind ${cwd} ${cwd}`), 'a command writes its worktree');
   const secret = join(cwd, '.env');
   const hook = guardMounts({ cwd, hidden: [{ path: secret, directory: false }], policy, scratch: policy.scratch }, false);
-  assert.ok(hook.join(' ').includes(`--ro-bind ${cwd} ${cwd} --ro-bind /dev/null ${secret}`));
+  assert.ok(hook.join(' ').includes(`--ro-bind ${cwd} ${cwd}`), 'a hook reads its worktree');
+  assert.ok(hook.indexOf(secret) > hook.indexOf(cwd), 'its denials hidden again over its read-only worktree');
+  // A denied file inside a protected folder (its .env): hidden again after that folder's bind, for a
+  // command and a hook alike, so the bind never brings it back.
+  const workflows = join(cwd, 'factory', 'workflows');
+  const inside = join(workflows, '.env');
+  const deniedDir = join(workflows, 'secrets');
+  for (const writable of [true, false]) {
+    const mounts = guardMounts({ cwd, hidden: [{ path: inside, directory: false }, { path: deniedDir, directory: true }], policy, scratch: policy.scratch }, writable);
+    const bound = mounts.lastIndexOf(workflows);
+    assert.ok(mounts.join(' ').includes(`--ro-bind /dev/null ${inside}`) && mounts.lastIndexOf(inside) > bound, `${writable ? 'command' : 'hook'}: the denied file after the protected bind`);
+    assert.ok(mounts.join(' ').includes(`--tmpfs ${deniedDir} --remount-ro ${deniedDir}`) && mounts.indexOf(deniedDir) > bound, `${writable ? 'command' : 'hook'}: the denied folder after the protected bind`);
+  }
 });
 
 test('runGuardedHook: /bin/sh with the verified script and its stdin, raw output buffers on exit; changed script bytes stop it; a cancellation before the start runs nothing', async () => {
@@ -348,8 +371,12 @@ test('the real bubblewrap: a detached merge worktree and an e2e artifact folder 
 test('the real bubblewrap: the command writes its worktree and its private /tmp, never .git, its agent configuration or a protected workflow file; the job folder and the settings stay hidden', { skip: !bubblewrapStarts() && BWRAP_CANNOT_START }, async () => {
   const f = await fixture({ bwrapPath: spawnSync('sh', ['-c', 'command -v bwrap'], { encoding: 'utf8' }).stdout.trim() });
   await mkdir(join(f.worktree, '.git'));
+  // A denied file inside a protected folder: the folder's read-only bind must not bring it back.
+  const denied = join(f.worktree, 'factory', 'workflows', '.env');
+  await writeFile(denied, 'SECRET=1\n');
   const script = [
     'echo ok > src/written.txt', 'echo t > /tmp/scratch.txt',
+    'if grep -q SECRET factory/workflows/.env 2>/dev/null; then echo denied-read; fi',
     // Each refused write's own shell message silenced with it (a redirection after a failed one never applies).
     'if { echo x > .claude/settings.json; } 2>/dev/null; then echo claude-written; fi',
     'if { echo x > .git/HEAD; } 2>/dev/null; then echo git-written; fi',
@@ -357,8 +384,15 @@ test('the real bubblewrap: the command writes its worktree and its private /tmp,
     `if [ -e '${join(f.launch.jobDir, 'workflow.snapshot.json')}' ]; then echo snapshot-seen; fi`,
   ].join('; ');
   // The job's path denials as the classic sandbox gets them: the state and settings folders.
-  const record = recordOf((await guarded(f, script, { hidden: [f.launch.stateDir, f.launch.configDir] })).result);
+  const record = recordOf((await guarded(f, script, { hidden: [f.launch.stateDir, f.launch.configDir, denied] })).result);
   assert.deepEqual([record.outcome, record.stop_code, record.output], ['passed', undefined, '']);
   assert.equal(await readFile(join(f.worktree, 'src', 'written.txt'), 'utf8'), 'ok\n');
   assert.equal(await readFile(join(f.worktree, '.claude', 'settings.json'), 'utf8'), '{}\n');
+  // A hook (its worktree read-only) never reads that denied file either.
+  const hookScript = Buffer.from('if grep -q SECRET factory/workflows/.env 2>/dev/null; then echo denied-read; else echo hidden; fi\n');
+  const hook = await runGuardedHook(f.launch, {
+    script: hookScript, scriptSha256: createHash('sha256').update(hookScript).digest('hex'), stdin: Buffer.from(''), cwd: f.worktree,
+    hidden: [f.launch.stateDir, f.launch.configDir, denied], timeoutMs: 30_000, signal: new AbortController().signal,
+  });
+  assert.deepEqual(hook.kind === 'exited' ? [hook.exit_code, hook.stdout.toString()] : hook, [0, 'hidden\n']);
 });

@@ -53,15 +53,19 @@ const BODIES = {
       description: z.string().optional(), app: z.string().optional(), digest: z.strictObject({ track: z.boolean(), my_work: z.boolean() }).optional(),
     }),
   },
-  // Edit of a workspace: every field of the form; "" removes description, app and label,
-  // "default" the handoff, "auto" the color; an absent label keeps the label.
+  // Edit of a workspace: the fields that change, each one left out keeping its stored value (the
+  // Edit form sends the ones changed, the Morning digest app and digest); "" removes description,
+  // app and label, "default" the handoff, "auto" the color; auto_land true sets it (this machine
+  // only: auto_land_local_only), false removes it.
   'workspace-edit': {
-    shape: `{"path": string, "description": string, "app": string, "handoff": "default" | "checkout" | "off", "color": "auto" | ${WORKSPACE_COLORS.map((color) => `"${color}"`).join(' | ')}, "label"?: string, "digest": {"track": boolean, "my_work": boolean}}`,
+    shape: `{"path"?: string, "description"?: string, "app"?: string, "handoff"?: "default" | "checkout" | "off", "color"?: "auto" | ${WORKSPACE_COLORS.map((color) => `"${color}"`).join(' | ')}, "label"?: string, "digest"?: {"track": boolean, "my_work": boolean}, "auto_land"?: boolean} with at least one key`,
     schema: z.strictObject({
-      path: z.string(), description: z.string(), app: z.string(), handoff: z.enum(['default', ...HANDOFF_MODES]), color: z.enum(['auto', ...WORKSPACE_COLORS]),
+      path: z.string().optional(), description: z.string().optional(), app: z.string().optional(), handoff: z.enum(['default', ...HANDOFF_MODES]).optional(),
+      color: z.enum(['auto', ...WORKSPACE_COLORS]).optional(),
       label: z.string().optional(),
-      digest: z.strictObject({ track: z.boolean(), my_work: z.boolean() }),
-    }),
+      digest: z.strictObject({ track: z.boolean(), my_work: z.boolean() }).optional(),
+      auto_land: z.boolean().optional(),
+    }).refine((body) => Object.keys(body).length > 0),
   },
   // The Morning digest section of the Setup and the Digest page's schedule: the keys given change.
   'digest-settings': {
@@ -363,12 +367,20 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
       if (name === undefined || !WORKSPACE_NAME_PATTERN.test(name)) {
         return undefined;
       }
+      // auto_land true only from this machine: refused before anything is read or written.
       return {
         ...setupBody('workspace-edit'),
-        call: (data) => {
+        call: (data, remote) => {
           const parsed = BODIES['workspace-edit'].schema.safeParse(data);
-          return parsed.success ? () => setup.editWorkspace(name, parsed.data).then(workspacesChanged) : undefined;
+          if (!parsed.success) {
+            return undefined;
+          }
+          if (remote && parsed.data.auto_land === true) {
+            return () => Promise.reject(new FactoryError('auto_land_local_only', 'Landing on its own can only be switched on from this machine\'s dashboard, not from another device.'));
+          }
+          return () => setup.editWorkspace(name, parsed.data).then(workspacesChanged);
         },
+        statuses: { auto_land_local_only: 403 },
         refreshSetup: true,
       };
     }

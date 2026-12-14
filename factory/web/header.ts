@@ -1,10 +1,10 @@
 // header.js, the dashboard's fourth script (DASHBOARD_SCRIPTS in src/dashboard.ts), built from
 // web/header.ts into dist/web/: the top bar of the two main views, the Home and the Board
-// (home.js), which the Stats page carries while it is shown (reports.js openStats; leavePages puts
-// it back), and the run queue's controls in the board's Waiting header. One row from 1100 px:
-// the name, Home with the count of what waits for the user (every workspace, whatever the filter),
-// Board (each marked while its view is shown), Settings (the Workspaces drawer, which links to the
-// Workflow and Skills pages), More (a menu of Goals, Stats, Digest and Worklog, each with what it
+// (home.js), which the Stats and Settings pages carry while shown (reports.js openStats,
+// settings.js openSettings; leavePages puts it back), and the run queue's controls in the board's
+// Waiting header. One row from 1100 px: the name, Home with the count of what waits for the user
+// (every workspace, whatever the filter), Board and Settings (each marked while its page is shown;
+// Settings holds the workspaces, the digest, the worklog, the skills and the Workflow link), More (a menu of Goals, Stats, Digest and Worklog, each with what it
 // shows), the health dot (health.js), the workspace select and New ticket; below 1100 px a second
 // row holds a page select with those seven destinations and the workspace select (app.css). The
 // Waiting header's "N of M running" opens the run queue: the run limit's stepper, Hold or Release,
@@ -18,18 +18,13 @@
 const LIMIT_MIN = 1;
 const LIMIT_MAX = 20;
 
-// Settings: the Workspaces drawer, titled Settings.
-function openSettings(): void {
-  openWorkspaces();
-}
-
 // The pages of the page select (below 1100 px) and what each opens: the same as the tabs and the
 // More menu. A page opened here comes without a hashchange: the Merge requests page, reached by its
 // hash alone, hides first.
 const PAGE_OPEN: Readonly<Record<string, () => void>> = {
   home: () => openHome(),
   board: () => showMain('board'),
-  settings: () => openSettings(),
+  settings: () => openSettings(null),
   goals: () => openGoals(),
   stats: () => openStats(),
   digest: () => openDigest(null),
@@ -80,9 +75,9 @@ function renderFilter(): void {
 // The main view shown, as the tabs and the page select name it: the home while it is shown, else
 // the board.
 const mainShown = (): MainView => (ui.screen === 'home' ? 'home' : 'board');
-// The page the bar marks current: Stats while it is shown (its page carries the bar), else the
-// main view.
-const pageShown = (): MainView | 'stats' => (ui.screen === 'stats' ? 'stats' : mainShown());
+// The page the bar marks current: Stats or Settings while it is shown (its page carries the bar),
+// else the main view.
+const pageShown = (): MainView | 'stats' | 'settings' => (ui.screen === 'stats' || ui.screen === 'settings' ? ui.screen : mainShown());
 
 // The top bar: Home's count, the filter, the current page's tab (More and its Stats item for
 // Stats) and page, the health dot, and the Waiting header's run queue.
@@ -91,7 +86,7 @@ function renderHeader(): void {
   renderFilter();
   // The New ticket page marks New ticket, no tab.
   const view = ui.screen === 'new-ticket' ? 'new-ticket' : pageShown();
-  for (const [id, tab] of [['open-home', 'home'], ['open-board', 'board'], ['open-more', 'stats'], ['open-stats', 'stats'], ['open-new-ticket', 'new-ticket']] as const) {
+  for (const [id, tab] of [['open-home', 'home'], ['open-board', 'board'], ['open-settings', 'settings'], ['open-more', 'stats'], ['open-stats', 'stats'], ['open-new-ticket', 'new-ticket']] as const) {
     if (tab === view) {
       byId(id).setAttribute('aria-current', 'page');
     } else {
@@ -237,17 +232,10 @@ function setLimit(delta: number): void {
 function initHeader(): void {
   byId('open-home').addEventListener('click', () => ntGuard(openHome));
   byId('open-board').addEventListener('click', () => ntGuard(() => showMain('board')));
-  byId('open-settings').addEventListener('click', () => ntGuard(openSettings));
+  byId('open-settings').addEventListener('click', () => ntGuard(() => openSettings(null)));
   byId('open-more').addEventListener('click', () => setMoreNav(!moreOpen));
   // The Worklog item, shown with its count of open days while the worklog is on (worklog.js).
   byId('open-worklog').addEventListener('click', () => ntGuard(openWorklog));
-  // The Workspaces drawer's links: the drawer closes, the page opens.
-  for (const [id, open] of [['open-workflow', openWorkflow], ['open-skills', openSkills]] as const) {
-    byId(id).addEventListener('click', () => {
-      hideDrawer();
-      open();
-    });
-  }
   // A choice in the More menu closes it.
   byId('more-menu').addEventListener('click', () => setMoreNav(false));
   byId('queue-toggle').addEventListener('click', toggleRunQueue);

@@ -92,7 +92,7 @@ function setHash(replace = false): void {
   if (ui.screen === 'board') {
     h = `board${boardQuery()}`;
   } else {
-    const page = ['home', 'stats', 'goals', 'workflow', 'merge-requests', 'skills', 'worklog', 'new-ticket'].includes(ui.screen) ? ui.screen : ui.screen === 'digest' ? (dg.id === null ? 'digest' : `digest/${dg.id}`) : ui.screen === 'ticket' ? `${ui.ticket}/ticket` : ui.screen === 'stream' ? ui.job : `${ui.job}/${ui.screen}`;
+    const page = ['home', 'stats', 'goals', 'workflow', 'merge-requests', 'worklog', 'new-ticket'].includes(ui.screen) ? ui.screen : ui.screen === 'digest' ? (dg.id === null ? 'digest' : `digest/${dg.id}`) : ui.screen === 'settings' ? settingsHash() : ui.screen === 'ticket' ? `${ui.ticket}/ticket` : ui.screen === 'stream' ? ui.job : `${ui.job}/${ui.screen}`;
     h = (page ?? '').split('/').map(encodeURIComponent).join('/');
   }
   // An archived run's merge request has its own hash, its parts encoded by job-delivery.js.
@@ -225,9 +225,8 @@ function applyWantedFocus(): void {
   }
 }
 
-// The view of the URL hash (on load and on every hashchange): an empty hash and #home the Home,
-// #board the Board; a hash of a job or ticket the board does not have, or an unknown one, shows
-// FIRST_VIEW (the Home); a job or ticket is tried again when the jobs and tickets first arrive; a New ticket draft holds another hash (ntRoute).
+// The view of the URL hash (on load and on every hashchange): an empty hash and #home the Home, #board the Board; a hash of a job or ticket the board does not
+// have, or an unknown one, shows FIRST_VIEW (the Home); a job or ticket is tried again when the jobs and tickets first arrive; a New ticket draft holds another hash (ntRoute).
 function route(): void {
   const raw = location.hash.slice(1);
   if (ntRoute(raw)) return;
@@ -276,10 +275,11 @@ function route(): void {
     }
     return;
   }
-  // The Stats, the Goals, the Workflow, the Merge requests, the Skills, the Worklog and the New ticket pages.
-  if (hash === 'stats' || hash === 'goals' || hash === 'workflow' || hash === 'merge-requests' || hash === 'skills' || hash === 'worklog' || hash === 'new-ticket') {
+  if (routeSettings(hash)) return; // #settings, #settings/<section>, the old #skills (settings.js)
+  // The Stats, the Goals, the Workflow, the Merge requests, the Worklog and the New ticket pages.
+  if (hash === 'stats' || hash === 'goals' || hash === 'workflow' || hash === 'merge-requests' || hash === 'worklog' || hash === 'new-ticket') {
     if (ui.screen !== hash) {
-      ({ stats: openStats, goals: openGoals, workflow: openWorkflow, 'merge-requests': openMergeRequests, skills: openSkills, worklog: openWorklog, 'new-ticket': openNewTicket })[hash]();
+      ({ stats: openStats, goals: openGoals, workflow: openWorkflow, 'merge-requests': openMergeRequests, worklog: openWorklog, 'new-ticket': openNewTicket })[hash]();
     }
     return;
   }

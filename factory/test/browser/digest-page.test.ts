@@ -1,4 +1,5 @@
-// The Digest page in a real browser (SF-103) over stored records: the empty state and Generate now
+// The Digest page in a real browser (SF-103) over stored records: the empty state (its link to
+// Settings → Morning digest, where the schedule moved: SF-429) and Generate now
 // (polled until the new digest appears), the Repositories tab (one ticket across the app, a card per
 // followed workspace: the headline, the effect on my work, what landed with the earlier entries
 // folded, the live branches), the Brief tab (the default: its sections in order, one line per item,
@@ -76,6 +77,8 @@ browserTest('digest page: no digest yet; Generate now posts once, polls every 10
   await fx.open('digest');
   await fx.page.getByText('No digest yet').waitFor();
   assert.equal(await fx.page.locator('#digest .jhead .title').innerText(), 'Morning digest');
+  // The schedule is set in Settings: the empty state links there.
+  assert.equal(await fx.page.locator('#digest .dg-empty a').getAttribute('href'), '#settings/digest');
   const request = fx.posted('api/digests/run');
   await fx.page.getByRole('button', { name: 'Generate now' }).click();
   assert.deepEqual((await request).postDataJSON(), {});
@@ -135,7 +138,7 @@ browserTest('digest page: Repositories: one ticket across the app, then a card p
   assert.deepEqual(fx.problems, []);
 });
 
-browserTest('digest page: the Brief (the default tab): its sections in order of one-line items, the schedule line, the commits folded, and Copy for the stand-up as plain text', async (fx) => {
+browserTest('digest page: the Brief (the default tab): its sections in order of one-line items, no schedule line (it moved to Settings), the commits folded, and Copy for the stand-up as plain text', async (fx) => {
   fx.digests.records.push(record('20261106T070000Z-scheduled'));
   await fx.page.context().grantPermissions(['clipboard-read', 'clipboard-write'], { origin: new URL(fx.url).origin });
   await fx.open('digest');
@@ -143,7 +146,8 @@ browserTest('digest page: the Brief (the default tab): its sections in order of 
   await brief.waitFor();
   assert.deepEqual(await fx.page.locator('#digest [role="tab"]').allInnerTexts(), ['Brief', 'Repositories']);
   assert.equal(await fx.page.locator('#digest [role="tab"][aria-selected="true"]').innerText(), 'Brief');
-  assert.equal(await fx.page.locator('#digest .dg-sched span').first().innerText(), 'Updates at 08:00 (weekdays)');
+  assert.equal(await fx.page.locator('#digest .dg-sched').count(), 0);
+  assert.doesNotMatch(await fx.page.locator('#digest').innerText(), /Updates at/);
   // An English record: no language switch.
   assert.equal(await fx.page.locator('#digest .dg-lang').count(), 0);
   assert.deepEqual(await brief.locator('.dg-sec > h4').allInnerTexts(), ['Yesterday', 'In progress now', 'Today', 'Merged by colleagues', 'Waiting on me']);

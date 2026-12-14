@@ -48,7 +48,7 @@ export type PageReadiness = Readiness | readonly Readiness[];
 // shows of the fixture's data: the e2e job's Cypress progress on its card, the workflow's first step, both Goals weeks
 // (on a Goals page with tiles, this week's landings tile beside last week's; on the older one with
 // one weekly table, each week's button of its Tasks), the digest's section, the Stats tiles, the
-// review request, the skill, the worklog's day, the planned ticket's Task, New ticket's plan
+// review request, Settings with the workspace's engine read, the worklog's day, the planned ticket's Task, New ticket's plan
 // checker under its workspace (the classic workflow's: Claude), the ready job's Stream with its
 // last review's comments, its MR title and added line, the stopped job's stop card, the e2e job's
 // strip with its whole Cypress note, and the landing rails of the factory's own job and of its
@@ -70,7 +70,7 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   ['#digest', { selector: '.dg-brief .dg-sec' }],
   ['#stats', { selector: '#stats .st-tiles .st-tile-value' }],
   ['#merge-requests', { selector: '#merge-requests', text: 'Fixture review request' }],
-  ['#skills', { selector: '[data-sk-open="fixture-skill"]' }],
+  ['#settings', { selector: `#settings [data-workspace="${WS}"] [data-engine-mode]`, text: 'Classic' }],
   ['#worklog', { selector: '.wl-dayitem' }],
   [`#${WS}/SF-4/ticket`, { selector: '#ticket', text: 'Fixture task body' }],
   ['#new-ticket', { selector: '#new-ticket form #new-ticket-checker', text: 'Claude' }],
@@ -104,11 +104,11 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'board.ts': ['#board'], 'board-cards.ts': ['#board', '#home'], 'coordinator.ts': ['#board'], 'home.ts': ['#board', '#home'],
   'workflow-view.ts': ['#workflow'], 'workflow-graph.ts': ['#workflow'], 'workflow-planning.ts': ['#workflow'], 'workflow-editor.ts': ['#workflow'],
   'goals.ts': ['#goals'],
-  'reports.ts': ['#digest', '#stats'], 'digest-brief.ts': ['#digest'],
+  'reports.ts': ['#digest', '#stats'], 'digest-brief.ts': ['#digest', '#settings'],
   'review-page.ts': ['#merge-requests'],
-  'setup.ts': ['#new-ticket'],
-  'skills.ts': ['#skills'],
-  'worklog.ts': ['#worklog'], 'worklog-day.ts': ['#worklog'],
+  'setup.ts': ['#new-ticket', '#settings'],
+  'settings.ts': ['#settings'], 'engine.ts': ['#settings'], 'skills.ts': ['#settings'],
+  'worklog.ts': ['#worklog', '#settings'], 'worklog-day.ts': ['#worklog'],
   'ticket-page.ts': [`#${WS}/SF-4/ticket`], 'planner.ts': [`#${WS}/SF-4/ticket`],
   'composer.ts': [J, S5, ...MR_PAGES], 'last-review.ts': [J], 'stop-words.ts': [J, S5, '#board', ...HELD_PAGES],
   'review-results.ts': [J, `${J}/mr`], 'job-page.ts': [J, S5, S6, `${J}/changes`, ...MR_PAGES], 'job-screens.ts': [J, S5, `${J}/changes`, ...MR_PAGES, ...HELD_PAGES],
@@ -525,7 +525,10 @@ const SKILLS: SkillsPayload = {
   skills: [{ name: 'fixture-skill', source: null, updated: at('08:00'), description: 'The capture\'s fixture skill.' }],
   roles: { implementer: ['fixture-skill'], claude_review: [], codex_gate: [], task_check: [], planner: [] }, missing: [], coordinator: { workspace: WS, skills: {} },
 };
-const SKILL_TEXT: SkillText = { name: 'fixture-skill', text: '# Fixture skill\n\nWhat the fixture skill says.\n', truncated: false };
+// The fixture workspace's engine, as Settings reads it per row: classic, never switched; the
+// software-factory row's is the same.
+const ENGINE: WorkspaceEngineView = { workspace: WS, mode: 'classic', revision: 0, first_activation: null, history: [], e2e_configured: false, canaries: [], gaps: [], inspection_sha256: null };
+const SKILL_TEXT: SkillText ={ name: 'fixture-skill', text: '# Fixture skill\n\nWhat the fixture skill says.\n', truncated: false };
 
 const WORKLOG_DAY_SUMMARY: WorklogDaySummary = { date: '2026-12-09', state: 'pending', total_minutes: 480, rows: 2, dismiss_reason: null, failure_reason: null };
 const WORKLOG: WorklogList = {
@@ -621,6 +624,9 @@ function jsonReply(path: string, query: URLSearchParams): unknown {
     '/api/workflows': () => workflowView(),
     '/api/digests': () => DIGESTS,
     [`/api/digests/${DIGEST.id}`]: () => DIGEST,
+    '/api/workspaces': () => WORKSPACES,
+    [`/api/workspaces/${WS}/engine`]: () => ENGINE,
+    [`/api/workspaces/${FACTORY_WORKSPACE}/engine`]: () => ({ ...ENGINE, workspace: FACTORY_WORKSPACE } satisfies WorkspaceEngineView),
     '/api/skills': () => SKILLS,
     '/api/skills/fixture-skill': () => SKILL_TEXT,
     '/api/worklog': () => WORKLOG,

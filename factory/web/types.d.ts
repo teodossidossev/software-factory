@@ -717,7 +717,7 @@ interface ArchivedRow {
   title: string;
 }
 
-// A registered workspace: src/setup.ts WorkspaceRow.
+// A registered workspace: src/setup-display.ts WorkspaceRow.
 interface WorkspaceRow {
   name: string;
   path: string;
@@ -726,7 +726,7 @@ interface WorkspaceRow {
   handoff: HandoffMode | null;
   // src/registry.ts WorkspaceColor.
   color: string;
-  // src/setup.ts WorkspaceRow.label: absent when the workspace has none.
+  // src/setup-display.ts WorkspaceRow.label: absent when the workspace has none.
   label?: string;
   app: string;
   description: string | null;
@@ -734,9 +734,12 @@ interface WorkspaceRow {
   digest: { track: boolean; my_work: boolean };
   // A vision page is stored (src/vision.ts): the card links vision/<name>.
   vision?: true;
-  // sf serve lands the workspace's ready jobs by itself (src/setup.ts WorkspaceRow.auto_land): the
+  // sf serve lands the workspace's ready jobs by itself (src/setup-display.ts WorkspaceRow.auto_land): the
   // job page's last step is Landing, else Merge request.
   auto_land?: true;
+  // The workspace may land on its own (src/setup-display.ts WorkspaceRow.auto_land_eligible): its
+  // Edit offers "Land it on its own".
+  auto_land_eligible?: true;
   // Where New ticket's plan comes from (src/planning-source.ts), and why the workspace's workflow
   // does not load (planner then), else null.
   planning_source: PlanningSource;

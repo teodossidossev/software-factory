@@ -24,7 +24,7 @@ import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { PACKAGE_ROOT } from '../src/package-root.js';
 import {
-  browserMount, CaptureAborted, captureSandboxArgs, changedPathsOf, chromePath, dashboardEligiblePaths, dashboardHashes, dashboardLabels, INSTALLED_MAPPING, PAGE_TIMEOUT_MS, type PageReadiness, PAGES,
+  browserMount, CaptureAborted, captureSandboxArgs, changedPathsOf, chromePath, dashboardEligiblePaths, dashboardHashes, dashboardLabels, INSTALLED_MAPPING, LEGACY_MAPPING, PAGE_TIMEOUT_MS, type PageReadiness, PAGES,
   publishedSince, screenshotsApply, installMount, screenshotsReady, sweepScratch, verifiedScreenshots,
 } from '../src/dashboard-screenshots.js';
 import { captureDashboard } from '../src/dashboard-capture-host.js';
@@ -69,8 +69,12 @@ test('each file of factory/web/ shows its pages; every other file there and ever
   const cases: Array<[string, string[]]> = [
     ['board.ts', ['#board']], ['board-cards.ts', ['#board', '#home']], ['coordinator.ts', ['#board']], ['home.ts', ['#board', '#home']],
     ['workflow-view.ts', ['#workflow']], ['workflow-graph.ts', ['#workflow']], ['workflow-planning.ts', ['#workflow']], ['workflow-editor.ts', ['#workflow']],
-    ['goals.ts', ['#goals']], ['reports.ts', ['#digest', '#stats']], ['digest-brief.ts', ['#digest']], ['review-page.ts', ['#merge-requests']], ['skills.ts', ['#skills']],
-    ['worklog.ts', ['#worklog']], ['worklog-day.ts', ['#worklog']], ['ticket-page.ts', ['#fixture/SF-4/ticket']], ['planner.ts', ['#fixture/SF-4/ticket']], ['setup.ts', ['#new-ticket']],
+    ['goals.ts', ['#goals']], ['reports.ts', ['#digest', '#stats']], ['review-page.ts', ['#merge-requests']],
+    // The Digest page's brief and the Morning digest's controls on Settings share one script.
+    ['digest-brief.ts', ['#digest', '#settings']],
+    // Settings: its own script, the engine's and the skills'; setup.ts and worklog.ts keep New ticket and Worklog.
+    ['settings.ts', ['#settings']], ['engine.ts', ['#settings']], ['skills.ts', ['#settings']],
+    ['worklog.ts', ['#settings', '#worklog']], ['worklog-day.ts', ['#worklog']], ['ticket-page.ts', ['#fixture/SF-4/ticket']], ['planner.ts', ['#fixture/SF-4/ticket']], ['setup.ts', ['#settings', '#new-ticket']],
     // The stop card's files show the stopped job too (SF-5, its gate_rounds stop); the stop words and
     // the job's screens also the workflow agents' two stops (SF-9, SF-10) and the board; the Merge request
     // screen's files every Merge request screen: the ready job's, the landing job's and the archived run's.
@@ -93,8 +97,21 @@ test('each file of factory/web/ shows its pages; every other file there and ever
   }
   // Each page once, in PAGES order, whatever the order of the files.
   assert.deepEqual(dashboardHashesOf(['factory/web/job-page.ts', 'factory/web/goals.ts', 'factory/web/board.ts', 'factory/web/home.ts', 'factory/web/board.ts']), ['#board', '#home', '#goals', J, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR]);
-  assert.deepEqual(dashboardHashesOf(['factory/web/skills.ts', 'factory/static/app.css']), [...shared.slice(0, 4), '#skills', ...shared.slice(4)].filter((hash, index, all) => all.indexOf(hash) === index).sort((a, b) => ALL.indexOf(a) - ALL.indexOf(b)));
+  assert.deepEqual(dashboardHashesOf(['factory/web/skills.ts', 'factory/static/app.css']), [...shared.slice(0, 4), '#settings', ...shared.slice(4)].filter((hash, index, all) => all.indexOf(hash) === index).sort((a, b) => ALL.indexOf(a) - ALL.indexOf(b)));
   assert.deepEqual(dashboardLabels(['#board', J]), ['#board [light]', '#board [dark]', `${J} [light]`, `${J} [dark]`]);
+  // #settings takes the old #skills' place in PAGES, ready once the fixture workspace's engine reads Classic.
+  assert.deepEqual([ALL.includes('#skills'), ALL.indexOf('#settings') === ALL.indexOf('#merge-requests') + 1, PAGES.get('#settings')], [false, true, { selector: '#settings [data-workspace="fixture"] [data-engine-mode]', text: 'Classic' }]);
+});
+
+test('the mapping from before Settings (a legacy fixture module, a capture without labels) keeps the old pages and their order: skills.ts shows #skills where #settings is now, setup.ts and worklog.ts their own page only, settings.ts and engine.ts the shared pages', () => {
+  const legacyOf = (paths: readonly string[]): string[] => dashboardHashes(paths, LEGACY_MAPPING);
+  assert.deepEqual(legacyOf(['factory/web/skills.ts']), ['#skills']);
+  assert.deepEqual([legacyOf(['factory/web/setup.ts']), legacyOf(['factory/web/worklog.ts'])], [['#new-ticket'], ['#worklog']]);
+  assert.deepEqual(legacyOf(['factory/web/settings.ts']), ALL.filter((hash) => SHARED.includes(hash)));
+  const order = [...LEGACY_MAPPING.PAGES.keys()];
+  assert.deepEqual(order, ALL.map((hash) => (hash === '#settings' ? '#skills' : hash)));
+  assert.deepEqual(LEGACY_MAPPING.PAGES.get('#skills'), { selector: '[data-sk-open="fixture-skill"]' });
+  assert.deepEqual(legacyOf(['factory/web/skills.ts', 'factory/web/goals.ts']), ['#goals', '#skills']);
 });
 
 test('a fixture\'s own mapping selects: its pages in its PAGES order, a worktree-only page included; a page it chooses that its PAGES lacks is refused, naming the page', () => {
@@ -237,6 +254,20 @@ test('the published capture is verified on each read: a partial set, a linked, h
 
 // The result file of a capture, in its job's directory.
 const resultFile = (dir: string, iteration: number, attempt: string): string => join(dir, `dashboard-screenshots-${iteration}.result-${attempt}.json`);
+
+test('a legacy capture (no recorded labels) of digest-brief.ts is checked against #digest alone, its mapping from before Settings: it verifies, and selecting its labels does not throw', async () => {
+  assert.deepEqual(dashboardHashes(['factory/web/digest-brief.ts'], LEGACY_MAPPING), ['#digest']);
+  assert.deepEqual(dashboardHashesOf(['factory/web/digest-brief.ts']), ['#digest', '#settings']);
+  const { jobs, job } = await jobWith('legacy-digest', 1, ['factory/web/digest-brief.ts']);
+  const dir = jobs.dir(job.workspace, job.ticket);
+  const labels = dashboardLabels(['#digest']);
+  const saved = await saveDashboardScreenshots(dir, 1, '2026-12-13T09:00:00.000Z', labels, shotsOf(labels));
+  const legacy = JSON.parse(await readFile(resultFile(dir, 1, saved.attempt), 'utf8')) as Record<string, unknown>;
+  delete legacy.dashboard_expected_labels;
+  await writeFile(resultFile(dir, 1, saved.attempt), JSON.stringify(legacy));
+  const verified = await verifiedScreenshots(jobs, job);
+  assert.deepEqual([verified?.result.attempt, verified?.shots.map((shot) => shot.label)], [saved.attempt, ['#digest [light]', '#digest [dark]']]);
+});
 
 test('a legacy capture (no recorded labels) is checked against its iteration\'s files by the installed mapping, and is none when its meta.json cannot be read; a malformed newer result is none, and an older complete one is never taken instead; evidence out of its recorded order is none', async () => {
   const { jobs, job } = await jobWith('legacy-verify', 1, ['factory/web/board.ts']);
@@ -911,6 +942,7 @@ test('a scratch folder left by a killed runner goes once it is stale; a fresh on
 test('the fixture replies: every page\'s reads answered, the ready job\'s detail on its stream; an unknown path or job none', () => {
   const reads = [
     '/api/jobs', '/api/health', '/api/coordinator', '/api/goals', '/api/stats', '/api/workflows', '/api/digests', '/api/skills', '/api/skills/fixture-skill', '/api/worklog',
+    '/api/workspaces', '/api/workspaces/fixture/engine',
     '/api/workspaces/fixture/merge-requests', '/api/workspaces/fixture/merge-requests/7/overview', '/api/workspaces/fixture/merge-requests/7/threads',
     '/api/tickets/fixture/SF-4/page', '/api/tickets/fixture/SF-4/planner', '/api/jobs/fixture/SF-1', '/api/jobs/fixture/SF-1/stream', '/api/jobs/fixture/SF-1/changes', '/api/jobs/fixture/SF-1/mr-view',
     '/api/jobs/fixture/SF-6', '/api/jobs/fixture/SF-6/stream',
@@ -928,6 +960,10 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   // Point is gone (SF-431): the fixture answers no pins read.
   assert.equal(fixtureReply('/api/pins', new URLSearchParams()), undefined);
   assert.equal(fixtureReply('/api/jobs/fixture/SF-77', new URLSearchParams()), undefined);
+  // Settings: the fixture workspace's row and the software-factory one, each engine classic.
+  assert.deepEqual([(jsonOf('/api/workspaces') as WorkspacesPayload).workspaces.map((row) => row.name), (jsonOf('/api/workspaces/fixture/engine') as WorkspaceEngineView).mode], [['fixture', 'software-factory'], 'classic']);
+  assert.deepEqual([(jsonOf('/api/workspaces/software-factory/engine') as WorkspaceEngineView).workspace, (jsonOf('/api/workspaces/software-factory/engine') as WorkspaceEngineView).mode], ['software-factory', 'classic']);
+  assert.equal(fixtureReply('/api/workspaces/other/engine', new URLSearchParams()), undefined);
   // The preparing jobs on the board: the Factory running the e2e specs with its progress, the
   // Implementer's conflicts, the MR writer; SF-6's detail with its label and the strip's whole note.
   const rows = (jsonOf('/api/jobs') as { jobs: JobRow[] }).jobs.filter((row) => row.state === 'preparing_mr');

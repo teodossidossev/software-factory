@@ -34,8 +34,21 @@ export const DASHBOARD_SCREENSHOTS_MISSING = 'dashboard_screenshots_missing';
 
 export { PAGE_TIMEOUT_MS, type PageReadiness, PAGES, type Readiness, THEMES, type Theme } from './dashboard-fixtures.js';
 
-// The installed fixture's mapping: the labels of a published capture that recorded none.
+// The installed fixture's mapping.
 export const INSTALLED_MAPPING: FixtureMapping = { WEB_PAGES, SHARED, PAGES };
+
+// The mapping from before Settings replaced the Skills page, kept as it was: the one a legacy
+// fixture module (without WEB_PAGES and SHARED, src/dashboard-capture.ts) is captured by, and the
+// labels of a published capture that recorded none (legacyLabels). Its pages are the installed
+// ones in their order, #skills where #settings is now.
+const LEGACY_WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
+  ...Object.fromEntries(Object.entries(WEB_PAGES).filter(([name]) => !['settings.ts', 'engine.ts'].includes(name))),
+  'setup.ts': ['#new-ticket'], 'skills.ts': ['#skills'], 'worklog.ts': ['#worklog'], 'digest-brief.ts': ['#digest'],
+};
+export const LEGACY_MAPPING: FixtureMapping = {
+  WEB_PAGES: LEGACY_WEB_PAGES, SHARED,
+  PAGES: new Map([...PAGES].map(([hash, ready]) => (hash === '#settings' ? ['#skills', { selector: '[data-sk-open="fixture-skill"]' }] : [hash, ready]))),
+};
 const WEB_DIR = 'factory/web/';
 const STATIC_DIR = 'factory/static/';
 
@@ -129,7 +142,7 @@ async function completeCapture(jobs: JobStore, job: Pick<Job, 'workspace' | 'tic
 // cannot be read.
 async function legacyLabels(jobs: JobStore, job: Pick<Job, 'workspace' | 'ticket' | 'iteration'>): Promise<string[] | undefined> {
   try {
-    return dashboardLabels(dashboardHashes(changedPathsOf(await jobs.readMeta(job.workspace, job.ticket, job.iteration)), INSTALLED_MAPPING));
+    return dashboardLabels(dashboardHashes(changedPathsOf(await jobs.readMeta(job.workspace, job.ticket, job.iteration)), LEGACY_MAPPING));
   } catch { // an unreadable meta.json: no labels, so no capture
     return undefined;
   }

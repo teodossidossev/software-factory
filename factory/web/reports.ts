@@ -10,9 +10,9 @@
 // The Digest page (#digest, #digest/<id>): the list as last read ({running, digests}, newest first),
 // the digest shown (its id; null: the newest) and its record, a read's error, the tab ('brief' or
 // 'repos'), the poll's timer while a run goes, the ids known when a run was seen starting (the new
-// one opens when it appears), Generate now's request, the Copy outcome per app, the read under way,
-// and the schedule line's Edit while open (the typed times, a refusal, a Save going). The Brief, the
-// languages and the schedule line are in web/digest-brief.ts.
+// one opens when it appears), Generate now's request, the Copy outcome per app and the read under
+// way. The Brief and the languages are in web/digest-brief.ts; the schedule is set in Settings →
+// Morning digest (web/settings.ts).
 const DIGEST_POLL_MS = 10000;
 const dg: {
   list: DigestList | null;
@@ -25,8 +25,7 @@ const dg: {
   starting: boolean;
   copied: Map<string, { ok: boolean; text: string }>;
   load: number;
-  edit: { text: string; error: string | null; saving: boolean } | null;
-} = { list: null, id: null, record: null, error: null, tab: 'brief', poll: null, known: null, starting: false, copied: new Map(), load: 0, edit: null };
+} = { list: null, id: null, record: null, error: null, tab: 'brief', poll: null, known: null, starting: false, copied: new Map(), load: 0 };
 
 function openDigest(id: string | null): void {
   if (ui.job !== null) {
@@ -202,7 +201,12 @@ function renderDigest(): void {
     body.append(el('p', 'muted fs13', dg.error === null ? 'Loading the digests…' : ''));
   } else if (list.digests.length === 0) {
     const empty = el('div', 'card2 dg-empty');
-    empty.append(el('h3', '', 'No digest yet'), el('p', 'fs13', 'Generate now makes one from the followed workspaces. sf serve makes one at each time set on this page or in Workspaces → Morning digest, when a workspace is followed or has My daily on.'));
+    const times = el('a', 'linkish', 'Settings → Morning digest');
+    times.href = '#settings/digest';
+    times.dataset.dg = 'settings';
+    const words = el('p', 'fs13');
+    words.append('Generate now makes one from the followed workspaces. sf serve makes one at each time set in ', times, ', when a workspace is followed or has My daily on.');
+    empty.append(el('h3', '', 'No digest yet'), words);
     body.append(empty);
   } else if (record === null) {
     body.append(el('p', 'muted fs13', dg.error === null ? 'Loading the digest…' : ''));
@@ -233,13 +237,7 @@ function renderDigest(): void {
   const scroll = page.querySelector('.form2')?.scrollTop ?? 0;
   const wrap = el('div', 'form2');
   wrap.append(body);
-  // The times typed in the schedule line keep their focus over a redraw.
-  const active = document.activeElement;
-  const typing = active !== null && active !== undefined && page.contains(active) && hasDataset(active) && active.dataset.dg === 'times';
   keepFocus(page, () => page.replaceChildren(head, wrap));
-  if (typing) {
-    page.querySelector<HTMLElement>('[data-dg="times"]')?.focus();
-  }
   wrap.scrollTop = scroll;
 }
 

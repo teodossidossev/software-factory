@@ -29,8 +29,8 @@ import { isAbsolute, join } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { realpathSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { PAGE_TIMEOUT_MS, type PageReadiness, type Readiness, SHARED as INSTALLED_SHARED, THEMES, WEB_PAGES as INSTALLED_WEB_PAGES } from './dashboard-fixtures.js';
-import { dashboardHashes } from './dashboard-screenshots.js';
+import { PAGE_TIMEOUT_MS, type PageReadiness, type Readiness, THEMES } from './dashboard-fixtures.js';
+import { dashboardHashes, LEGACY_MAPPING } from './dashboard-screenshots.js';
 
 // ---------- The protocol ----------
 
@@ -643,8 +643,8 @@ interface LoadedFixtures extends FixtureMapping {
 const firstLine = (error: unknown): string => (error instanceof Error ? error.message : String(error)).split('\n')[0]!.slice(0, 300);
 
 // The compiled fixture module at path, imported and checked: WEB_PAGES a record of file names to
-// lists of page hashes, SHARED a list of page hashes (both the installed ones for a legacy module
-// that has neither), PAGES a Map of page hashes to readiness checks in order, fixtureReply and
+// lists of page hashes, SHARED a list of page hashes (for a legacy module that has neither, both
+// of the mapping from before Settings, src/dashboard-screenshots.ts LEGACY_MAPPING), PAGES a Map of page hashes to readiness checks in order, fixtureReply and
 // streamEvents functions. Throws naming the module and the export that is missing or invalid.
 async function loadFixtures(path: string): Promise<LoadedFixtures> {
   if (!isAbsolute(path)) {
@@ -674,7 +674,7 @@ async function loadFixtures(path: string): Promise<LoadedFixtures> {
   check('fixtureReply', (value) => typeof value === 'function', 'a function');
   check('streamEvents', (value) => typeof value === 'function', 'a function');
   return {
-    legacy, WEB_PAGES: legacy ? INSTALLED_WEB_PAGES : exports.WEB_PAGES as Record<string, string[]>, SHARED: legacy ? INSTALLED_SHARED : exports.SHARED as string[],
+    legacy, WEB_PAGES: legacy ? LEGACY_MAPPING.WEB_PAGES : exports.WEB_PAGES as Record<string, string[]>, SHARED: legacy ? LEGACY_MAPPING.SHARED : exports.SHARED as string[],
     PAGES: exports.PAGES as Map<string, PageReadiness>, fixtureReply: exports.fixtureReply as LoadedFixtures['fixtureReply'], streamEvents: exports.streamEvents as LoadedFixtures['streamEvents'],
   };
 }

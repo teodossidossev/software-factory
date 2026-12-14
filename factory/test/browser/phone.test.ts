@@ -156,13 +156,23 @@ browserTest('phone (SF-421): at 390 px the page select lists the seven destinati
       assert.equal(new URL(fx.page.url()).hash, hash, value);
       assert.deepEqual(await sideScroll(fx, [page]), [], value);
     }
-    // Settings: the Workspaces drawer over the board, inside the screen.
+    // Settings: #settings under the top bar, selected, inside the screen with nothing scrolling
+    // sideways, its index a row above the sections.
     await select.selectOption('settings');
-    await fx.page.locator('#workspaces-panel').waitFor();
-    const drawer = await box(fx, '#drawer');
-    assert.ok(drawer.x >= 0 && drawer.x + drawer.width <= 390, JSON.stringify(drawer));
-    assert.deepEqual(await sideScroll(fx, ['#drawer']), []);
-    assert.equal(await select.inputValue(), 'board');
+    await fx.page.locator('#settings').waitFor();
+    assert.equal(new URL(fx.page.url()).hash, '#settings');
+    assert.equal(await select.inputValue(), 'settings');
+    await fx.page.locator('#workspace-list .set-ws-item').first().waitFor();
+    const settings = await box(fx, '#settings .set-wrap');
+    assert.ok(settings.x >= 0 && settings.x + settings.width <= 390, JSON.stringify(settings));
+    assert.deepEqual(await sideScroll(fx, ['#settings', '#settings-scroll', '#settings .set-wrap', '#settings .set-sec', '#workspace-list', '#digest-follows']), []);
+    // What it follows has no column headings here: each switch shows its name beside it.
+    assert.deepEqual(await fx.page.locator('#digest-follows .set-follow-row').first().locator('.set-follow-switch').evaluateAll((labels) =>
+      labels.map((label) => [label.textContent, (label.querySelector('.set-follow-word') as HTMLElement).getBoundingClientRect().width > 0])), [['Its main branch', true], ['My daily', true]]);
+    await fx.page.locator('#settings .set-ws-item button', { hasText: 'Edit' }).first().click();
+    await fx.page.locator('#settings form.ws-edit').waitFor();
+    assert.deepEqual(await sideScroll(fx, ['#settings', '#settings-scroll', '#settings form.ws-edit']), []);
+    assert.equal(await select.inputValue(), 'settings');
   } finally {
     await saveRegistry(registry, configDir);
   }

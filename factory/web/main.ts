@@ -57,6 +57,8 @@ function openStream(): void {
     // The hand-over default and the morning digest's settings.
     state.wsSettings = { handoff_default: data.handoff_default ?? null, digest: data.digest ?? null };
     renderSetup();
+    // Settings, while shown, reads each workspace's engine again (settings.js).
+    settingsWorkspacesChanged();
     // The job page's last step: Landing or Merge request, by the workspace's auto_land.
     if (ui.job !== null) {
       renderHead();
@@ -483,24 +485,13 @@ function init(): void {
     }
   });
 
-  // Setup and the ticket actions.
-  byId('workspace-form').addEventListener('submit', (event) => {
-    event.preventDefault();
-    void submitWorkspace();
-  });
+  // Settings (settings.js): its index, the workspaces' forms, the Morning digest section, Skills'
+  // Refresh and the Workflow link.
+  initSettings();
   // The New ticket page (planning-source.js): its fields, Cancel, the actions, Fill from Jira and
   // the discard question.
   initNewTicket();
-  // The Morning digest section: typed values stay until saved.
-  byId('digest-form').addEventListener('submit', (event) => {
-    event.preventDefault();
-    void submitDigestSettings();
-  });
-  for (const id of ['digest-at', 'digest-weekdays', 'digest-language']) {
-    byId(id).addEventListener('input', () => (state.digestDirty = true));
-    byId(id).addEventListener('change', () => (state.digestDirty = true));
-  }
-  // The Worklog section: the same, its values from the worklog's list (worklog.js).
+  // The Worklog section of Settings: typed values stay until saved, its values from the worklog's list (worklog.js).
   byId('worklog-form').addEventListener('submit', (event) => {
     event.preventDefault();
     void submitWorklogSettings();

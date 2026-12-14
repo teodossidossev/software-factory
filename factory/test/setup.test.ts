@@ -14,7 +14,7 @@ import { targetMarks } from '../src/digest-jobs.js';
 import { FactoryError } from '../src/errors.js';
 import type { ExclusiveScope } from '../src/execution.js';
 import { type Job, JobStore } from '../src/jobs.js';
-import { loadRegistry, saveRegistry } from '../src/registry.js';
+import { loadRegistry, saveRegistry, workspaceColor } from '../src/registry.js';
 import { defaultBranch, draftContent, DRAFT_MARKER, DRAFT_NOTE, isDraft, MAX_REQUEST_BYTES, MERGE_CHECK_TTL_MS, Setup } from '../src/setup.js';
 import { taskDisplay } from '../src/setup-display.js';
 import { MAX_TASK_BYTES, parseFrontMatter, taskSha256, withTaskWriteLock } from '../src/task-file.js';
@@ -189,6 +189,80 @@ test('setup (SF-103): add with the digest fields; edit keeps the name and the ke
   assert.equal((await loadRegistry(env.config)).workspaces.app!.read_checkout, repo);
   await jobs.write(jobOf('app', 'A-1', 'aborted'));
   assert.equal((await setup.editWorkspace('app', { ...edit, path: web })).path, web);
+});
+
+test('setup (SF-429): Edit switches auto_land on the eligible workspace with handoff off; absent keeps it, false removes it; an ineligible workspace or another handoff is workspace_invalid with nothing written', async () => {
+  const env = await newEnv('setup-auto-land');
+  const repo = await newRepo(env, 'setup-auto-land-repo', false);
+  const setup = setupOf(env.config, new JobStore(env.state));
+  const file = join(env.config, 'workspaces.json');
+  await saveRegistry({ workspaces: { 'software-factory': { read_checkout: repo }, app: { read_checkout: repo } } }, env.config);
+  // The row says which workspace may land on its own.
+  assert.deepEqual((await setup.workspaces()).map((row) => [row.name, row.auto_land_eligible, 'auto_land' in row]), [['app', undefined, false], ['software-factory', true, false]]);
+  const edit = { path: repo, description: '', app: '', handoff: 'off' as const, color: 'auto' as const, digest: { track: false, my_work: false } };
+  const entry = async (name: string): Promise<unknown> => (await loadRegistry(env.config)).workspaces[name];
+
+  // Enabling: auto_land true with handoff off.
+  const on = await setup.editWorkspace('software-factory', { ...edit, auto_land: true });
+  assert.deepEqual([on.auto_land, on.auto_land_eligible, on.handoff], [true, true, 'off']);
+  assert.deepEqual(await entry('software-factory'), { read_checkout: repo, handoff: 'off', auto_land: true });
+  // Another edit without the flag (an older page's body) keeps it, and an enabled result saves handoff off whatever the body says.
+  assert.equal((await setup.editWorkspace('software-factory', { ...edit, description: 'The factory.' })).auto_land, true);
+  assert.deepEqual(await entry('software-factory'), { read_checkout: repo, handoff: 'off', auto_land: true, description: 'The factory.' });
+  await setup.editWorkspace('software-factory', { ...edit, handoff: 'checkout' });
+  assert.deepEqual(await entry('software-factory'), { read_checkout: repo, handoff: 'off', auto_land: true });
+  await setup.editWorkspace('software-factory', { ...edit, handoff: 'default' });
+  assert.deepEqual(await entry('software-factory'), { read_checkout: repo, handoff: 'off', auto_land: true });
+
+  // true with another handoff than off is refused, nothing written.
+  const enabled = await readFile(file, 'utf8');
+  for (const handoff of ['checkout', 'default'] as const) {
+    assert.equal(await refused(setup.editWorkspace('software-factory', { ...edit, handoff, auto_land: true }), 'workspace_invalid'), 'Landing on its own needs "handoff": "off".');
+  }
+  assert.equal(await readFile(file, 'utf8'), enabled);
+
+  // Clearing: false removes the key; the chosen handoff is saved.
+  const off = await setup.editWorkspace('software-factory', { ...edit, handoff: 'checkout', auto_land: false });
+  assert.deepEqual(['auto_land' in off, off.auto_land_eligible, off.handoff], [false, true, 'checkout']);
+  assert.deepEqual(await entry('software-factory'), { read_checkout: repo, handoff: 'checkout' });
+  // A stored false stays when the body has no flag.
+  await saveRegistry({ workspaces: { 'software-factory': { read_checkout: repo, auto_land: false }, app: { read_checkout: repo } } }, env.config);
+  await setup.editWorkspace('software-factory', { ...edit, handoff: 'default' });
+  assert.deepEqual(await entry('software-factory'), { read_checkout: repo, auto_land: false });
+
+  // Ineligible: another workspace, or the factory's own with product; nothing written. false is accepted there.
+  await saveRegistry({ workspaces: { 'software-factory': { read_checkout: repo, product: true }, app: { read_checkout: repo } } }, env.config);
+  assert.deepEqual((await setup.workspaces()).map((row) => [row.name, row.auto_land_eligible]), [['app', undefined], ['software-factory', undefined]]);
+  const ineligible = await readFile(file, 'utf8');
+  for (const name of ['app', 'software-factory']) {
+    assert.equal(await refused(setup.editWorkspace(name, { ...edit, auto_land: true }), 'workspace_invalid'), 'Landing on its own is only for the workspace software-factory without product.');
+  }
+  assert.equal(await readFile(file, 'utf8'), ineligible);
+  assert.equal('auto_land' in await setup.editWorkspace('app', { ...edit, auto_land: false }), false);
+  assert.deepEqual(await entry('app'), { read_checkout: repo, handoff: 'off' });
+});
+
+test('setup (SF-429): an Edit of some fields keeps the others as stored: a colour equal to the name\'s, the checkout, the hand-over, auto_land, the label and the description; a field given still replaces or removes its key', async () => {
+  const env = await newEnv('setup-partial-edit');
+  const repo = await newRepo(env, 'setup-partial-edit-repo', false);
+  const setup = setupOf(env.config, new JobStore(env.state));
+  const own = workspaceColor('software-factory');
+  const stored = { read_checkout: repo, handoff: 'off' as const, auto_land: true, color: own, label: 'exp', description: 'The factory.', app: 'factory', digest: { track: true, my_work: false } };
+  await saveRegistry({ workspaces: { 'software-factory': stored } }, env.config);
+  const entry = async (): Promise<unknown> => (await loadRegistry(env.config)).workspaces['software-factory'];
+
+  // The Morning digest's Edit: App and the switches only; the colour equal to the name's stays stored.
+  const row = await setup.editWorkspace('software-factory', { app: 'shop', digest: { track: false, my_work: true } });
+  assert.deepEqual([row.path, row.color, row.handoff, row.auto_land, row.label, row.description], [repo, own, 'off', true, 'exp', 'The factory.']);
+  assert.deepEqual(await entry(), { ...stored, app: 'shop', digest: { track: false, my_work: true } });
+  // The Edit form's: the description only; App and the switches saved above stay.
+  await setup.editWorkspace('software-factory', { description: 'The factory itself.' });
+  assert.deepEqual(await entry(), { ...stored, description: 'The factory itself.', app: 'shop', digest: { track: false, my_work: true } });
+  // Given fields still remove their keys: "" , 'auto', both switches off.
+  await setup.editWorkspace('software-factory', { description: '', app: '', color: 'auto', digest: { track: false, my_work: false } });
+  assert.deepEqual(await entry(), { read_checkout: repo, handoff: 'off', auto_land: true, label: 'exp' });
+  // A path given is still checked.
+  assert.equal(await refused(setup.editWorkspace('software-factory', { path: 'relative' }), 'workspace_invalid'), 'The path must be absolute.');
 });
 
 test('setup (SF-103): the payload\'s settings and saveDigestSettings: validated, the model kept', async () => {

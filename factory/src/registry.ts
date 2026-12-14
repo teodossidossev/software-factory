@@ -32,7 +32,8 @@
 // check's findings up to rounds times, and with force_majors starts a plan held only by majors after
 // the last check; absent: no revision) and an optional `auto_land` (src/execution/auto-land.ts: sf
 // serve lands the workspace's ready jobs by itself; only the workspace software-factory without
-// product may set it, by editing the file; absent: false).
+// product may set it (autoLandEligible), by editing the file or with the dashboard's Edit of the
+// workspace, which saves handoff "off" with it; absent: false).
 // The registry's optional top-level `worklog` sets the daily worklog (worklogSettings; absent or
 // off: no runs).
 import { mkdir, readFile, realpath } from 'node:fs/promises';
@@ -237,7 +238,7 @@ const registrySchema = z.strictObject({
   worklog: worklogSettingsSchema.optional(),
 }).superRefine((registry, context) => {
   for (const [name, entry] of Object.entries(registry.workspaces)) {
-    if (entry.auto_land === true && (name !== AUTO_LAND_WORKSPACE || entry.product === true)) {
+    if (entry.auto_land === true && !autoLandEligible(name, entry)) {
       context.addIssue({ code: 'custom', message: `auto_land is only for the workspace ${AUTO_LAND_WORKSPACE} without product`, path: ['workspaces', name, 'auto_land'] });
     }
   }
@@ -245,6 +246,13 @@ const registrySchema = z.strictObject({
 
 // The one workspace whose ready jobs sf serve may land by itself (auto_land), the factory's own.
 export const AUTO_LAND_WORKSPACE = 'software-factory';
+
+// Whether a workspace may set auto_land: the factory's own (AUTO_LAND_WORKSPACE) without product.
+// The one rule of registrySchema, the Setup's rows (src/setup-display.ts rowOf), its Edit
+// (src/setup.ts editWorkspace) and resolveWorkspace.
+export function autoLandEligible(name: string, entry: { product?: boolean | undefined }): boolean {
+  return name === AUTO_LAND_WORKSPACE && entry.product !== true;
+}
 
 export type Registry = z.infer<typeof registrySchema>;
 export type WorkspaceEntry = Registry['workspaces'][string];
@@ -370,18 +378,23 @@ export async function setWorkspaceAutoPlanner(name: string, on: boolean, dir = c
 }
 
 // What the Setup's Edit replaces; "" removes description, app and label, 'default' the handoff
-// key, 'auto' the color key, and digest with both false the digest key; an absent label keeps the
-// label. work_checkout, rules_skip, guard, product, test_command, test_merged, e2e_command,
-// e2e_ports, notify, auto_queue, auto_planner, last_review_skill and issue_import stay as they are.
+// key, 'auto' the color key, and digest with both false the digest key; each field left out keeps
+// the entry's own value, so an edit of some fields leaves the others as stored. work_checkout,
+// rules_skip, guard, product, test_command, test_merged, e2e_command, e2e_ports, notify,
+// auto_queue, auto_planner, last_review_skill and issue_import stay as they are.
 export interface WorkspaceEdit {
   read_checkout: string;
-  description: string;
-  app: string;
-  handoff: HandoffMode | 'default';
-  color: WorkspaceColor | 'auto';
+  description?: string;
+  app?: string;
+  handoff?: HandoffMode | 'default';
+  color?: WorkspaceColor | 'auto';
   // "" removes the label, a text sets it (through checkLabel), absent keeps it.
   label?: string;
-  digest: { track: boolean; my_work: boolean };
+  digest?: { track: boolean; my_work: boolean };
+  // true sets auto_land, false removes it, absent keeps it; an entry that ends up with auto_land
+  // saves handoff "off" (src/setup.ts editWorkspace refuses true for an entry that may not set it,
+  // or with another handoff than "off").
+  auto_land?: boolean;
 }
 
 // A label as sf workspace add --label and the Edit take it: trimmed, "" (also after trimming) is
@@ -398,19 +411,28 @@ export function checkLabel(text: string): string | undefined {
 }
 
 export function editedEntry(entry: WorkspaceEntry, edit: WorkspaceEdit): WorkspaceEntry {
-  const { read_checkout: _read, description: _description, app: _app, handoff: _handoff, color: _color, label: _label, digest: _digest, ...kept } = entry;
-  const description = edit.description.trim();
-  const app = edit.app.trim();
+  const { read_checkout: _read, description: _description, app: _app, handoff: _handoff, color: _color, label: _label, digest: _digest, auto_land: _autoLand, ...kept } = entry;
+  // Each field: absent, the entry's own value; else the edit's, its "none" ("", 'default', 'auto',
+  // both switches off) dropping the key.
+  const description = edit.description === undefined ? entry.description : edit.description.trim() || undefined;
+  const app = edit.app === undefined ? entry.app : edit.app.trim() || undefined;
   const label = typeof edit.label === 'string' ? checkLabel(edit.label) : entry.label;
+  // Absent: the entry's own value (a stored false too); false: no key; true: the key.
+  const autoLand = edit.auto_land === undefined ? entry.auto_land : edit.auto_land || undefined;
+  const handoff = autoLand === true ? 'off' : edit.handoff === undefined ? entry.handoff : edit.handoff === 'default' ? undefined : edit.handoff;
+  const color = edit.color === undefined ? entry.color : edit.color === 'auto' ? undefined : edit.color;
+  const digest = edit.digest === undefined ? entry.digest
+    : edit.digest.track || edit.digest.my_work ? { track: edit.digest.track, my_work: edit.digest.my_work } : undefined;
   return {
     ...kept,
     read_checkout: edit.read_checkout,
-    ...(edit.handoff !== 'default' ? { handoff: edit.handoff } : {}),
-    ...(edit.color !== 'auto' ? { color: edit.color } : {}),
+    ...(handoff !== undefined ? { handoff } : {}),
+    ...(autoLand !== undefined ? { auto_land: autoLand } : {}),
+    ...(color !== undefined ? { color } : {}),
     ...(label !== undefined ? { label } : {}),
-    ...(description !== '' ? { description } : {}),
-    ...(app !== '' ? { app } : {}),
-    ...(edit.digest.track || edit.digest.my_work ? { digest: { track: edit.digest.track, my_work: edit.digest.my_work } } : {}),
+    ...(description !== undefined ? { description } : {}),
+    ...(app !== undefined ? { app } : {}),
+    ...(digest !== undefined ? { digest } : {}),
   };
 }
 
@@ -613,7 +635,7 @@ export async function resolveWorkspace(name: string, dir = configDir()): Promise
       ...(entry.auto_planner === true ? { autoPlanner: true } : {}),
       ...(entry.last_review_skill !== undefined ? { lastReviewSkill: entry.last_review_skill } : {}),
       ...(entry.plan_revision !== undefined ? { planRevision: { rounds: entry.plan_revision.rounds, forceMajors: entry.plan_revision.force_majors === true } } : {}),
-      ...(entry.auto_land === true && name === AUTO_LAND_WORKSPACE && entry.product !== true ? { autoLand: true } : {}),
+      ...(entry.auto_land === true && autoLandEligible(name, entry) ? { autoLand: true } : {}),
     };
   } catch (error) {
     if (error instanceof FactoryError) {

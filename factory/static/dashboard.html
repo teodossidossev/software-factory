@@ -38,6 +38,7 @@
   <script src="setup.js" defer></script>
   <script src="engine.js" defer></script>
   <script src="skills.js" defer></script>
+  <script src="settings.js" defer></script>
   <script src="health.js" defer></script>
   <script src="main.js" defer></script>
 </head>
@@ -46,7 +47,7 @@
     <!-- A card's Copy the message for the planner, where the clipboard cannot be written: the text to select. -->
     <textarea id="card-copy-text" class="copy-fallback" rows="1" readonly aria-label="The message for the planner" hidden></textarea>
     <!-- The top bar of the two main views, the home (#home) and the board (#cols) (web/header.ts):
-         Home with what waits for you, Board, Settings (the Workspaces drawer), More (the other pages),
+         Home with what waits for you, Board, Settings (#settings, settings.js), More (the other pages),
          the health dot (web/health.ts), the workspace filter and New ticket; one row from 1100 px,
          a second row with the page and workspace selects below. The Stats page carries it while
          it is shown. -->
@@ -236,8 +237,196 @@
        draft shows on the same rail (workflow-editor.js). -->
   <section id="workflow" hidden aria-label="How a ticket reaches main"></section>
 
-  <!-- The Skills page: each agent role's skills, switched by a click (skills.js). -->
-  <section id="skills" hidden aria-label="Skills"></section>
+  <!-- Settings (#settings, #settings/<section>; settings.js): the top bar while it is shown, the
+       title, a sticky index of the five sections and the sections themselves: Workspaces (the rows,
+       Add and Edit), Morning digest, Worklog (worklog.js), Skills (skills.js) and Workflow. -->
+  <section id="settings" hidden aria-labelledby="settings-title">
+    <div id="settings-scroll" class="form2 set-scroll">
+      <div class="set-wrap">
+        <div class="set-head">
+          <h2 id="settings-title" tabindex="-1">Settings</h2>
+          <p class="set-lede">Manage workspaces, the morning digest, worklog, skills and workflow.</p>
+        </div>
+        <nav id="settings-index" class="set-index" aria-label="Settings sections">
+          <a href="#settings/workspaces" data-set-index="workspaces"><span>Workspaces</span><span class="set-n" id="set-n-workspaces"></span></a>
+          <a href="#settings/digest" data-set-index="digest"><span>Morning digest</span><span class="set-n" id="set-n-digest"></span></a>
+          <a href="#settings/worklog" data-set-index="worklog"><span>Worklog</span><span class="set-n" id="set-n-worklog"></span></a>
+          <a href="#settings/skills" data-set-index="skills"><span>Skills</span><span class="set-n" id="set-n-skills"></span></a>
+          <a href="#settings/workflow" data-set-index="workflow"><span>Workflow</span><span class="set-n" id="set-n-workflow"></span></a>
+        </nav>
+        <div class="set-main">
+          <section id="set-workspaces" class="set-sec" aria-labelledby="set-workspaces-title">
+            <div class="set-sec-head">
+              <h3 id="set-workspaces-title">Workspaces</h3>
+              <button id="workspace-add-open" type="button" class="btn" aria-expanded="false" aria-controls="workspace-form">Add a workspace</button>
+            </div>
+            <p class="set-sec-lede">The repositories the factory works in. Each job works in its own worktree, created from the checkout named here.</p>
+            <div id="workspace-status" class="status" role="status" aria-live="polite"></div>
+            <form id="workspace-form" class="form set-form" hidden>
+              <h4 class="set-form-title">Add a workspace</h4>
+              <div class="set-grid">
+                <div class="field">
+                  <label for="workspace-name">Name</label>
+                  <input id="workspace-name" type="text" autocomplete="off" spellcheck="false" placeholder="my-app">
+                  <p class="hint">1-64 characters of a-z, 0-9 and "-". It cannot change later.</p>
+                </div>
+                <div class="field">
+                  <label for="workspace-path">Path of the local checkout</label>
+                  <input id="workspace-path" type="text" autocomplete="off" spellcheck="false" placeholder="/home/me/projects/my-app">
+                  <p class="hint">Typed or pasted: the page cannot browse this machine's disk.</p>
+                </div>
+                <div class="field">
+                  <label for="workspace-handoff">When a job is ready</label>
+                  <select id="workspace-handoff">
+                    <option value="checkout">Hand it over to my checkout</option>
+                    <option value="off">Leave it in Needs you</option>
+                  </select>
+                  <p id="workspace-handoff-hint" class="hint"></p>
+                </div>
+                <div class="field">
+                  <label for="workspace-color">Colour of its cards</label>
+                  <select id="workspace-color">
+                    <option value="" selected>Automatic (from the name)</option>
+                    <option value="blue">Blue</option>
+                    <option value="teal">Teal</option>
+                    <option value="green">Green</option>
+                    <option value="olive">Olive</option>
+                    <option value="orange">Orange</option>
+                    <option value="red">Red</option>
+                    <option value="purple">Purple</option>
+                    <option value="grey">Grey</option>
+                  </select>
+                  <p class="hint">The stripe and the dot of its cards on the Board.</p>
+                </div>
+                <div class="field set-wide">
+                  <label for="workspace-description">Description <span class="muted">optional</span></label>
+                  <textarea id="workspace-description" rows="2"></textarea>
+                  <p class="hint">For the morning digest. Empty: the digest reads the first paragraph of the repository's README.md.</p>
+                </div>
+                <div class="field">
+                  <label for="workspace-app">App</label>
+                  <input id="workspace-app" type="text" autocomplete="off" spellcheck="false" list="workspace-apps" placeholder="Its own">
+                  <datalist id="workspace-apps"></datalist>
+                  <p class="hint">Workspaces with the same app share one daily, such as a backend and its frontend.</p>
+                </div>
+                <div class="field">
+                  <span class="set-label">Morning digest</span>
+                  <label class="choice"><input id="workspace-track" type="checkbox"> Its main branch</label>
+                  <p class="hint">What landed and its live branches.</p>
+                  <label class="choice"><input id="workspace-mywork" type="checkbox"> My daily</label>
+                  <p class="hint">Your commits and open branches here.</p>
+                </div>
+              </div>
+              <div class="row">
+                <button id="workspace-add" type="submit" class="btn btn-primary">Add workspace</button>
+                <button id="workspace-add-cancel" type="button" class="btn">Cancel</button>
+              </div>
+            </form>
+            <p id="no-workspaces" class="hint" hidden>No workspace yet. Add the local checkout of the repository to work in.</p>
+            <div class="set-ws" role="table" aria-label="Workspaces">
+              <div class="set-ws-row set-ws-head" role="row">
+                <span role="columnheader">Workspace</span><span role="columnheader">Checkout</span><span role="columnheader">When a job is ready</span><span role="columnheader">Engine</span><span role="columnheader">Live jobs</span><span role="columnheader"><span class="sr-only">Actions</span></span>
+              </div>
+              <div id="workspace-list" role="rowgroup"></div>
+            </div>
+          </section>
+
+          <!-- The morning digest's schedule, language and what it follows; its model only in workspaces.json. -->
+          <section id="set-digest" class="set-sec" aria-labelledby="set-digest-title">
+            <div class="set-sec-head">
+              <h3 id="set-digest-title">Morning digest</h3>
+              <a id="settings-open-digest" class="linkish" href="#digest">Open the Digest</a>
+            </div>
+            <p class="set-sec-lede">Yesterday, now and today, for the daily. It is made after each time below, for the workspaces it follows and those with My daily on.</p>
+            <form id="digest-form" class="form set-form">
+              <div class="set-grid">
+                <div class="field">
+                  <label for="digest-at">Times</label>
+                  <input id="digest-at" type="text" autocomplete="off" spellcheck="false" placeholder="08:00, 12:30" required>
+                  <p class="hint">Up to 4 a day, as HH:MM, local time, separated by commas. A machine that slept through one makes the digest when it wakes.</p>
+                </div>
+                <div class="field">
+                  <label for="digest-language">Language</label>
+                  <input id="digest-language" type="text" autocomplete="off" placeholder="English">
+                  <p class="hint">The language of the digest's text. The Digest page can switch it too.</p>
+                </div>
+              </div>
+              <div class="field">
+                <label class="choice"><input id="digest-weekdays" type="checkbox"> Weekdays only</label>
+                <p class="hint">No digest on Saturday and Sunday; Monday's covers the weekend.</p>
+              </div>
+              <h4 class="set-form-title">What it follows</h4>
+              <div class="set-follows" role="table" aria-label="What the digest follows">
+                <div class="set-follow-row set-follow-head" role="row">
+                  <span role="columnheader">Workspace</span>
+                  <span role="columnheader">App<span class="set-col-note">Workspaces with the same app share one daily, such as a backend and its frontend.</span></span>
+                  <span role="columnheader">Its main branch<span class="set-col-note">What landed and its live branches</span></span>
+                  <span role="columnheader">My daily<span class="set-col-note">Your commits and open branches</span></span>
+                </div>
+                <div id="digest-follows" role="rowgroup"></div>
+              </div>
+              <div class="row">
+                <button id="digest-save" type="submit" class="btn btn-primary">Save</button>
+              </div>
+              <div id="digest-status" class="status" role="status" aria-live="polite"></div>
+            </form>
+          </section>
+
+          <!-- The daily worklog's settings (worklog.js), shown on or off. -->
+          <section id="set-worklog" class="set-sec" aria-labelledby="set-worklog-title">
+            <div class="set-sec-head">
+              <h3 id="set-worklog-title">Worklog</h3>
+              <a id="settings-open-worklog" class="linkish" href="#worklog">Open the Worklog</a>
+            </div>
+            <p class="set-sec-lede">Optional. The factory proposes each working day's Jira worklog from your day's work and calendar; you correct and approve it on the Worklog page. How it works: <a id="worklog-guide" href="docs/guide/worklog.md" target="_blank" rel="noopener">the worklog guide</a>.</p>
+            <form id="worklog-form" class="form set-form">
+              <div class="field">
+                <label class="choice"><input id="worklog-on" type="checkbox" disabled> On: propose a worklog for each working day</label>
+                <p id="worklog-problem" class="hint err-text" role="status" hidden></p>
+              </div>
+              <div class="set-grid">
+                <div class="field">
+                  <label for="worklog-command">Proposal command</label>
+                  <input id="worklog-command" type="text" autocomplete="off" spellcheck="false" disabled>
+                  <p class="hint">The absolute path of the executable that prints a day's proposal; the default is scripts/worklog/propose.sh of the factory's repository.</p>
+                  <p id="worklog-command-remote" class="hint" hidden>The command can only be changed on this machine's dashboard.</p>
+                </div>
+                <div class="field">
+                  <label for="worklog-hours">Hours a day</label>
+                  <input id="worklog-hours" type="text" autocomplete="off" spellcheck="false" placeholder="8h" disabled>
+                  <p class="hint">The daily target each day's total is shown against, such as 8h or 7h 30m.</p>
+                </div>
+              </div>
+              <div class="row">
+                <button id="worklog-save" type="submit" class="btn btn-primary" disabled>Save</button>
+              </div>
+              <div id="worklog-status" class="status" role="status" aria-live="polite"></div>
+            </form>
+          </section>
+
+          <!-- Each agent role's skills, switched by a click (skills.js). -->
+          <section id="set-skills" class="set-sec" aria-labelledby="set-skills-title">
+            <div class="set-sec-head">
+              <h3 id="set-skills-title">Skills</h3>
+              <button id="skills-refresh" type="button" class="btn">Refresh</button>
+            </div>
+            <p class="set-sec-lede">The skills each agent loads. A tick applies to the jobs started after it; running jobs keep theirs.</p>
+            <div id="set-skills-body"></div>
+          </section>
+
+          <section id="set-workflow" class="set-sec" aria-labelledby="set-workflow-title">
+            <div class="set-sec-head">
+              <h3 id="set-workflow-title">Workflow</h3>
+            </div>
+            <p class="set-sec-lede">A workflow describes the steps a job goes through.</p>
+            <div class="row">
+              <button id="settings-open-workflow" type="button" class="btn">Open the Workflow</button>
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+  </section>
 
   <!-- The Merge requests page: a job from an open merge request's review comments (review-page.js). -->
   <section id="merge-requests" hidden aria-label="Merge requests"></section>
@@ -363,117 +552,6 @@
         <button id="task-delete" type="button" class="btn btn-sm btn-ghost-danger">Delete…</button>
       </div>
       <pre id="task-body" class="document"></pre>
-    </section>
-
-    <section id="workspaces-panel" class="panel" hidden>
-      <p class="settings-links">Also in Settings: <button id="open-workflow" type="button" class="linkish">Workflow</button>, how a job runs step by step, and <button id="open-skills" type="button" class="linkish">Skills</button>, the skills each agent uses.</p>
-      <p id="no-workspaces" class="hint" hidden>No workspace yet. Add the local checkout of the repository to work in.</p>
-      <ul id="workspace-list" class="cards"></ul>
-      <form id="workspace-form" class="form">
-        <h3 class="section-title">Add a workspace</h3>
-        <div class="field">
-          <label for="workspace-name">Name</label>
-          <input id="workspace-name" type="text" autocomplete="off" spellcheck="false" placeholder="my-app">
-        </div>
-        <div class="field">
-          <label for="workspace-path">Path of the local checkout</label>
-          <input id="workspace-path" type="text" autocomplete="off" spellcheck="false" placeholder="/home/me/projects/my-app">
-          <p class="hint">Typed or pasted: the page cannot browse this machine's disk. Every job works in a worktree created from this checkout.</p>
-        </div>
-        <div class="field">
-          <label for="workspace-description">Description</label>
-          <textarea id="workspace-description" rows="2"></textarea>
-          <p class="hint">Optional: what the repository is, for the morning digest. Without it, the digest reads the first paragraph of the repository's README.md; the Git data wins where they disagree.</p>
-        </div>
-        <div class="field">
-          <label for="workspace-app">App</label>
-          <input id="workspace-app" type="text" autocomplete="off" spellcheck="false" list="workspace-apps">
-          <datalist id="workspace-apps"></datalist>
-          <p class="hint">Workspaces with the same app share one daily, such as a backend and its frontend. Empty: the workspace is its own project.</p>
-        </div>
-        <div class="field">
-          <label class="choice"><input id="workspace-track" type="checkbox"> Morning digest: follow this repository</label>
-          <p class="hint">What landed on its main branch and its live branches go into the morning digest. The digest fetches into a mirror of its own; your checkout is never changed.</p>
-        </div>
-        <div class="field">
-          <label class="choice"><input id="workspace-mywork" type="checkbox"> My daily: my commits here go into the daily of its app</label>
-          <p class="hint">Your commits of yesterday and today and your open branches here make the stand-up draft of its app.</p>
-        </div>
-        <div class="field">
-          <label for="workspace-handoff">When a job is ready, hand it over to my checkout</label>
-          <select id="workspace-handoff">
-            <option value="" selected>Default</option>
-            <option value="checkout">Yes</option>
-            <option value="off">No</option>
-          </select>
-          <p class="hint">Yes: a finished job's branch and changes are put into this checkout for your review. No: it waits in Ready for review. Default follows SF_HANDOFF.</p>
-        </div>
-        <div class="field">
-          <label for="workspace-color">Colour of its cards on the board</label>
-          <select id="workspace-color">
-            <option value="" selected>Automatic (from the name)</option>
-            <option value="blue">blue</option>
-            <option value="teal">teal</option>
-            <option value="green">green</option>
-            <option value="olive">olive</option>
-            <option value="orange">orange</option>
-            <option value="red">red</option>
-            <option value="purple">purple</option>
-            <option value="grey">grey</option>
-          </select>
-          <p class="hint">The stripe and the dot of its cards.</p>
-        </div>
-        <div class="row">
-          <button id="workspace-add" type="submit" class="btn">Add workspace</button>
-        </div>
-        <div id="workspace-status" class="status" role="status" aria-live="polite"></div>
-      </form>
-      <!-- The morning digest's schedule and language; its model only in workspaces.json. -->
-      <form id="digest-form" class="form">
-        <h3 class="section-title">Morning digest</h3>
-        <div class="field">
-          <label for="digest-at">Times</label>
-          <input id="digest-at" type="text" autocomplete="off" spellcheck="false" placeholder="08:00, 12:30" required>
-          <p class="hint">Up to 4 times a day (HH:MM, local time), comma-separated. sf serve makes a digest after each for the workspaces above that are followed or have My daily on; a machine that slept through them makes one on waking.</p>
-        </div>
-        <div class="field">
-          <label class="choice"><input id="digest-weekdays" type="checkbox"> Weekdays only</label>
-          <p class="hint">No digest on Saturday and Sunday; Monday's covers the weekend.</p>
-        </div>
-        <div class="field">
-          <label for="digest-language">Language</label>
-          <input id="digest-language" type="text" autocomplete="off" placeholder="English">
-          <p class="hint">The language of the digest's text. The model is set in workspaces.json (digest.model).</p>
-        </div>
-        <div class="row">
-          <button id="digest-save" type="submit" class="btn">Save</button>
-        </div>
-        <div id="digest-status" class="status" role="status" aria-live="polite"></div>
-      </form>
-      <!-- The daily worklog's settings (worklog.js), shown on or off. -->
-      <form id="worklog-form" class="form">
-        <h3 class="section-title">Worklog</h3>
-        <p class="hint">The factory proposes each working day's Jira worklog from your day's work and calendar; you correct it and approve it on the Worklog page. How it works: <a id="worklog-guide" href="docs/guide/worklog.md" target="_blank" rel="noopener">the worklog guide</a> (docs/guide/worklog.md in the factory's repository).</p>
-        <div class="field">
-          <label class="choice"><input id="worklog-on" type="checkbox" disabled> On: propose a worklog for each working day</label>
-          <p id="worklog-problem" class="hint err-text" role="status" hidden></p>
-        </div>
-        <div class="field">
-          <label for="worklog-command">Proposal command</label>
-          <input id="worklog-command" type="text" autocomplete="off" spellcheck="false" disabled>
-          <p class="hint">The absolute path of the executable that prints a day's proposal; the default is scripts/worklog/propose.sh of the factory's repository.</p>
-          <p id="worklog-command-remote" class="hint" hidden>The command can only be changed on this machine's dashboard.</p>
-        </div>
-        <div class="field">
-          <label for="worklog-hours">Hours a day</label>
-          <input id="worklog-hours" type="text" autocomplete="off" spellcheck="false" placeholder="8h" disabled>
-          <p class="hint">The daily target each day's total is shown against, such as 8h or 7h 30m.</p>
-        </div>
-        <div class="row">
-          <button id="worklog-save" type="submit" class="btn" disabled>Save</button>
-        </div>
-        <div id="worklog-status" class="status" role="status" aria-live="polite"></div>
-      </form>
     </section>
 
   </aside>

@@ -71,7 +71,7 @@ export interface Config {
   // reviewers' roles whatever its value, the snapshot's own path included (src/review.ts, reviewerSkills).
   reviewSkillSet?: boolean;
   // The simplification pass after the deciding clean verdict of a job with review fixes;
-  // false with SF_SIMPLIFY=off. Its model and maxTurns are the review's.
+  // opt-in: true only with SF_SIMPLIFY=on exactly. Its model and maxTurns are the review's.
   simplify: boolean;
   // maxTurns of the Task check (SF_TASK_CHECK_MAX_TURNS); its model is reviewModel.
   taskCheckMaxTurns: number;
@@ -687,7 +687,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     reviewMaxTurns: positiveInteger(env, 'SF_REVIEW_MAX_TURNS', 60),
     reviewSkill: reviewSkillPath(env),
     reviewSkillSet: env.SF_REVIEW_SKILL !== undefined,
-    simplify: env.SF_SIMPLIFY !== 'off',
+    simplify: env.SF_SIMPLIFY === 'on',
     taskCheckMaxTurns: positiveInteger(env, 'SF_TASK_CHECK_MAX_TURNS', 30),
     taskCheckAuto: taskCheckAutoSetting(env),
     taskCheckParallel: positiveInteger(env, 'SF_TASK_CHECK_PARALLEL', 1, MAX_TASK_CHECK_PARALLEL),

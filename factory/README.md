@@ -739,7 +739,7 @@ relative one is one warning at start, and the dashboard then shows none.
 | `SF_COORDINATOR_WORKSPACE` | `software-factory` | The workspace whose checkout is the coordinator's, the Claude Code session whose skills the Skills page's Coordinator column and `sf skills set coordinator` switch through its `.claude/settings.local.json` (section The agents' skills). Not registered: no column, `no_coordinator_workspace`. Read by `sf serve` on each read and change. |
 | `SF_SKILLS_DIR` | `~/.agents/skills` | The folder of the user's installed skills the factory lists (`sf skills`) and copies into its skills snapshot, the skills some agent role chose (section The agents' skills); its lock file is `.skill-lock.json` next to it. |
 | `SF_HANDOFF` | `checkout` | The hand-over at ready for review (SF-073, section Hand-over to your checkout): `checkout` checks the job's branch out in the workspace's checkout with its changes as Local Changes; `off` leaves the job in `ready_for_human_review` with its worktree. A workspace's own `handoff` in `workspaces.json` wins over it (SF-083). Anything else refuses to start (`invalid_config`). |
-| `SF_SIMPLIFY` | on | The simplification pass (SF-055) after the clean round of a job with at least one Fix section; `off` goes straight to MR preparation. It uses `SF_REVIEW_MODEL` and `SF_REVIEW_MAX_TURNS`. |
+| `SF_SIMPLIFY` | off | The simplification pass (SF-055) after the clean round of a job with at least one Fix section, opt-in: only exactly `on` runs it; otherwise the job goes straight to MR preparation. It uses `SF_REVIEW_MODEL` and `SF_REVIEW_MAX_TURNS`. |
 | `SF_TASK_CHECK_MAX_TURNS` | `30` | `maxTurns` of the Task check (SF-054); its model is `SF_REVIEW_MODEL`. |
 | `SF_TASK_CHECK_AUTO` | `on` | The automatic Task check of `sf serve` (SF-086, section Task check): `on` checks a written Task file 60 s after its last change; `off` keeps the check manual (Check the plan on the planned ticket page, `sf check-task`). Empty is the default; anything else refuses to start (`invalid_config`). |
 | `SF_TASK_CHECK_PARALLEL` | `1` | The automatic Task checks that run at once over every workspace, 1 to 4 (SF-086); a manual Check counts toward it but never waits. Anything else refuses to start (`invalid_config`). |
@@ -2594,7 +2594,7 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   a fresh read-only Agent SDK
   `query()` runs like the Claude review (its tools, the isolation of SF-050, the sandbox,
   `SF_REVIEW_MODEL`, `SF_REVIEW_MAX_TURNS`; its messages go to `events.jsonl` as `review_message`
-  of reviewer `simplify`, redacted). `SF_SIMPLIFY=off` skips it. Its prompt holds the Task file
+  of reviewer `simplify`, redacted). It runs only with `SF_SIMPLIFY=on`. Its prompt holds the Task file
   without its Fix sections (cut at the first `## Fix N` heading), the whole ledger, per Fix section
   N the files iteration N+1 changed (its Patch compared file by file with iteration N's), and the
   final Patch; it asks what in the change exists only to satisfy a review item and is not needed

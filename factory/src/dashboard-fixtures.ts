@@ -76,6 +76,7 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'ticket-page.ts': [`#${WS}/SF-4/ticket`], 'planner.ts': [`#${WS}/SF-4/ticket`],
   'composer.ts': [J], 'last-review.ts': [J], 'stop-words.ts': [J],
   'review-results.ts': [J, `${J}/mr`], 'job-page.ts': [J, `${J}/mr`, `${J}/changes`], 'job-screens.ts': [J, `${J}/mr`, `${J}/changes`],
+  'job-rounds.ts': [J, `${J}/mr`, `${J}/changes`],
 };
 
 // The themes each page is drawn in, light first, and how long one page in one theme may take.

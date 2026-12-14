@@ -9,6 +9,7 @@ import { get, request, type IncomingMessage } from 'node:http';
 import type { ChainRow } from '../../src/chains.js';
 import type { TicketOwner } from '../../src/conversation.js';
 import type { DashboardActions, DashboardSetup } from '../../src/dashboard.js';
+import { withoutSimplify } from '../../src/dashboard-payloads.js';
 import { FactoryError } from '../../src/errors.js';
 import type { MrInput } from '../../src/execution.js';
 import type { Job } from '../../src/jobs.js';
@@ -174,7 +175,7 @@ export function openStream(url: URL): Promise<Stream> {
 }
 
 export type Call = ['start', string, string] | ['approve', string, string] | ['abort', string, string, boolean] | ['say', string, string, string] | ['quickFix', string, string, string] | ['retryReview', string, string] | ['retryMr', string, string] | ['acceptGate', string, string] | ['settle', string, string, string, string, string] | ['archiveFinished', string, string]
-  | ['createMergeRequest', string, string] | ['mergeMergeRequest', string, string] | ['mergeRequestStatus', string, string] | ['simplify', string, string]
+  | ['createMergeRequest', string, string] | ['mergeMergeRequest', string, string] | ['mergeRequestStatus', string, string]
   | ['pause', string, string] | ['resumePaused', string, string, string] | ['restart', string, string, boolean]
   | ['handover', string, string] | ['takeback', string, string] | ['handedDone', string, string] | ['markMerged', string, string] | ['checkHandedOver', string, string, number]
   | ['mergeRequestView', string, string] | ['saveMr', string, string, MrInput] | ['resetMr', string, string]
@@ -209,7 +210,6 @@ export function fakeActions(answer: unknown = { state: 'pushed', branch: 'T-1-de
     retryMr: (workspace, ticket) => reply(['retryMr', workspace, ticket]),
     acceptGate: (workspace, ticket) => reply(['acceptGate', workspace, ticket]),
     settle: (workspace, ticket, id, decision, note) => reply(['settle', workspace, ticket, id, decision, note ?? '']),
-    simplify: (workspace, ticket) => reply(['simplify', workspace, ticket]),
     archiveFinished: (workspace, ticket) => reply(['archiveFinished', workspace, ticket]),
     createMergeRequest: (workspace, ticket) => reply(['createMergeRequest', workspace, ticket]),
     mergeMergeRequest: (workspace, ticket) => reply(['mergeMergeRequest', workspace, ticket]),
@@ -403,14 +403,14 @@ export function fakeSetup(workspaces: WorkspaceRow[] = [], tickets: TicketRow[] 
 // A job of a test's payload as the server sends it (SF-129): with its stop's canonical row
 // (stop_code, stop_kind, stop_group), its actions and every action's availability, computed by
 // src/stops.ts from the job and the facts (the ledger, the last iteration's review and gate; the
-// Git host is the job's mr_host), over whatever the job carried. A test that feeds its own
-// actions and availability builds the job without it.
+// Git host is the job's mr_host), without Simplify as the payloads send them (withoutSimplify), over
+// whatever the job carried. A test that feeds its own actions and availability builds the job without it.
 export function served<T extends object>(job: T, facts: Partial<JobFacts> = {}): T {
   const shape = job as Record<string, unknown>;
   const real = { mr: null, mr_conflict_turn: false, ...shape, error: shape.error ?? undefined, paused: shape.paused ?? undefined } as unknown as Job;
   const now = new Date();
   const host = shape.mr_host;
-  return { ...job, ...stopFields(real, now), ...jobActions(real, { ledger: [], review: undefined, mrHost: host === undefined ? null : (host as JobFacts['mrHost']), ...facts }, now) };
+  return { ...job, ...stopFields(real, now), ...withoutSimplify(jobActions(real, { ledger: [], review: undefined, mrHost: host === undefined ? null : (host as JobFacts['mrHost']), ...facts }, now)) };
 }
 
 // A job detail of a test as the server sends it (SF-129): its job served with the detail's facts

@@ -103,7 +103,7 @@ async function sendDraft(page: Page, text: string): Promise<void> {
 }
 
 function assertControls(page: Page, label: string, approve: boolean, abort: boolean, sendOn: boolean): void {
-  assert.deepEqual([!control(page, 'approve-button').disabled, !control(page, 'abort-button').disabled, !control(page, 'say-button').disabled], [approve, abort, sendOn], label);
+  assert.deepEqual([!control(page, 'approve-button').disabled, !control(page, 'job-abort').disabled, !control(page, 'say-button').disabled], [approve, abort, sendOn], label);
 }
 
 // The card of a job on the board: a click opens the job's page.
@@ -144,12 +144,12 @@ test('client: the controls follow the state matrix and the pending action', asyn
     page.$('msg').dispatch('input');
     const label = `${state}/${attempts}/${JSON.stringify(extra ?? {})}`;
     assert.equal(!control(page, 'approve-button').disabled, approve, `approve ${label}`);
-    assert.equal(!control(page, 'abort-button').disabled, abort, `abort ${label}`);
+    assert.equal(!control(page, 'job-abort').disabled, abort, `abort ${label}`);
     assert.equal(!page.$('msg').disabled, box, `message box ${label}`);
     assert.equal(!control(page, 'say-button').disabled, say, `say button ${label}`);
     // An action off has its reason as its title, or is not shown.
     assert.equal(reasonOf(page, 'approve-button') !== '', !approve, label);
-    assert.equal(reasonOf(page, 'abort-button') !== '', !abort, label);
+    assert.equal(reasonOf(page, 'job-abort') !== '', !abort, label);
     assert.equal(reasonOf(page, 'say-button') !== '', !say, label);
   }
   // Send is off with an empty or blank draft.
@@ -174,13 +174,13 @@ test('client: the controls follow the state matrix and the pending action', asyn
   assert.equal(posts(page).length, 1);
   assert.equal(control(page, 'approve-button').disabled, true);
   assert.match(reasonOf(page, 'approve-button'), /^the push was requested/);
-  assert.equal(control(page, 'abort-button').disabled, false);
+  assert.equal(control(page, 'job-abort').disabled, false);
   assert.match(status(page), /^Pushing the branch…/);
   assert.equal(page.$('action-status').className, 'status pending');
   // A state change meanwhile keeps the pending rule.
   stream.emit('job', detail({ ...A, state: 'preparing_mr', mr_attempts: 1 }));
   assert.equal(control(page, 'approve-button').disabled, true);
-  assert.equal(control(page, 'abort-button').disabled, false);
+  assert.equal(control(page, 'job-abort').disabled, false);
   assert.equal(page.$('msg').disabled, true);
 });
 
@@ -198,7 +198,7 @@ test('client: approve and abort need a confirmation that names the job; cancel s
   assert.equal(page.document.activeElement, page.$('confirm-cancel'));
   // Both action buttons are off while the confirmation is open: no retargeting.
   assert.equal(control(page, 'approve-button').disabled, true);
-  assert.equal(control(page, 'abort-button').disabled, true);
+  assert.equal(control(page, 'job-abort').disabled, true);
   page.$('confirm-cancel').click();
   assert.equal(page.$('confirm').hidden, true);
   assert.equal(posts(page).length, 0);
@@ -273,22 +273,23 @@ test('client: approve and abort need a confirmation that names the job; cancel s
 
 test('client: abort keeps the files unless discard is explicitly checked; the choice resets on every confirmation', async () => {
   const page = await openPage();
-  control(page, 'abort-button').click();
-  assert.equal(page.$('confirm-title').textContent, 'Abort app/T-1?');
+  // Job ▾'s Stop… (the job is not at a stop).
+  control(page, 'job-abort').click();
+  assert.equal(page.$('confirm-title').textContent, 'Stop app/T-1?');
   assert.match(page.$('confirm-text').textContent, /branch T-1-demo.*The branch and its worktree stay as they are\./);
   assert.equal(page.$('as-is-label').hidden, true);
   assert.equal(page.$('discard-label').hidden, false);
   assert.equal(page.$('discard').checked, false);
-  assert.equal(page.$('confirm-ok').textContent, 'Abort, keep the worktree');
+  assert.equal(page.$('confirm-ok').textContent, 'Stop, keep the worktree');
   page.$('discard').checked = true;
   page.$('discard').dispatch('change');
-  assert.equal(page.$('confirm-ok').textContent, 'Abort and discard the branch');
+  assert.equal(page.$('confirm-ok').textContent, 'Stop and discard the branch');
   assert.equal(page.$('confirm-ok').className, 'btn small danger');
   page.$('confirm-cancel').click();
   assert.equal(posts(page).length, 0);
 
   // Opened again: unchecked; the plain abort sends discard false.
-  control(page, 'abort-button').click();
+  control(page, 'job-abort').click();
   assert.equal(page.$('discard').checked, false);
   assert.equal(page.$('confirm-ok').className, 'btn small danger');
   page.$('confirm-ok').click();
@@ -300,7 +301,7 @@ test('client: abort keeps the files unless discard is explicitly checked; the ch
 
   // The explicit discard sends true; its outcomes.
   page.streams.at(-1)!.emit('job', detail(A));
-  control(page, 'abort-button').click();
+  control(page, 'job-abort').click();
   page.$('discard').checked = true;
   page.$('discard').dispatch('change');
   page.$('confirm-ok').click();
@@ -310,7 +311,7 @@ test('client: abort keeps the files unless discard is explicitly checked; the ch
   await page.flush();
   assert.equal(status(page), 'Aborted; the branch T-1-demo, its worktree and its changes were removed.');
   page.streams.at(-1)!.emit('job', detail(A));
-  control(page, 'abort-button').click();
+  control(page, 'job-abort').click();
   page.$('discard').checked = true;
   page.$('confirm-ok').click();
   await page.flush();
@@ -321,7 +322,7 @@ test('client: abort keeps the files unless discard is explicitly checked; the ch
   assert.equal(page.$('action-status').className, 'status error');
   // A refusal of discard keeps the job and the draft choice visible as an error.
   page.streams.at(-1)!.emit('job', detail(A));
-  control(page, 'abort-button').click();
+  control(page, 'job-abort').click();
   page.$('discard').checked = true;
   page.$('confirm-ok').click();
   await page.flush();
@@ -399,7 +400,7 @@ test('client: switching jobs keeps drafts and outcomes per job, closes a confirm
   const input = page.$('msg');
   input.value = 'for T-1';
   input.dispatch('input');
-  control(page, 'abort-button').click();
+  control(page, 'job-abort').click();
   assert.equal(page.$('confirm').hidden, false);
 
   // Select B: the confirmation closes with no request, the controls go off until B's detail
@@ -409,7 +410,7 @@ test('client: switching jobs keeps drafts and outcomes per job, closes a confirm
   assert.equal(posts(page).length, 0);
   assert.equal(input.value, '');
   assert.equal(control(page, 'approve-button').disabled, true);
-  assert.equal(control(page, 'abort-button').disabled, true);
+  assert.equal(control(page, 'job-abort').disabled, true);
   assert.equal(input.disabled, true);
   assert.deepEqual([page.$('acts').children.length, page.$('composer-sentence').textContent], [0, 'Loading the job…']);
   const streamB = page.streams.at(-1)!;
@@ -417,16 +418,16 @@ test('client: switching jobs keeps drafts and outcomes per job, closes a confirm
   streamB.emit('job', detail(B));
   assert.equal(headKey(page), 'T-2');
   assert.equal(control(page, 'approve-button').disabled, true);
-  assert.equal(control(page, 'abort-button').disabled, false);
+  assert.equal(control(page, 'job-abort').disabled, false);
   assert.equal(input.disabled, false);
   // A late detail on A's old stream changes nothing.
   page.streams[0]!.emit('job', detail({ ...A, state: 'pushed' }));
   assert.equal(headKey(page), 'T-2');
-  assert.equal(control(page, 'abort-button').disabled, false);
+  assert.equal(control(page, 'job-abort').disabled, false);
 
   // Confirm abort on B, switch to A before confirming: nothing is sent.
-  control(page, 'abort-button').click();
-  assert.equal(page.$('confirm-title').textContent, 'Abort app/T-2?');
+  control(page, 'job-abort').click();
+  assert.equal(page.$('confirm-title').textContent, 'Stop app/T-2?');
   await selectJob(page, 'app/T-1');
   assert.equal(page.$('confirm').hidden, true);
   assert.equal(input.value, 'for T-1');
@@ -462,7 +463,7 @@ test('client: switching jobs keeps drafts and outcomes per job, closes a confirm
   posts(page)[1]!.respond(200, { ok: true, result: { state: 'needs_human', branch: 'T-1-demo', error: { code: 'mr_push_failed', message: 'rejected' } } });
   await page.flush();
   assert.equal(status(page), '');
-  assert.equal(control(page, 'abort-button').disabled, false);
+  assert.equal(control(page, 'job-abort').disabled, false);
   assert.equal(control(page, 'approve-button').disabled, true);
   await selectJob(page, 'app/T-1');
   assert.match(status(page), /^Not pushed: the push failed \(mr_push_failed: rejected\)/);
@@ -538,7 +539,9 @@ test('client: after an unknown outcome the controls wait for a current state; a 
   assert.equal(posts(page).length, 1);
   assert.equal(page.$('confirm').hidden, true);
   assert.equal(page.$('msg').value, 'once');
-  assert.match(reasonOf(page, 'abort-button'), /outcome is unknown/);
+  // Job ▾ leaves Stop… out and says why on its toggle.
+  assert.equal(reasonOf(page, 'job-abort'), 'not shown');
+  assert.match(page.$('jhead').querySelector('[data-jobmenu]')!.getAttribute('title') ?? '', /outcome is unknown/);
   // The stream alone does not resolve it: a queued message changes no state.
   stream.emit('job', detail(A));
   assertControls(page, 'stream while refreshing', false, false, false);
@@ -554,7 +557,7 @@ test('client: after an unknown outcome the controls wait for a current state; a 
   await selectJob(page, 'app/T-2');
   assert.equal(page.$('refresh-button').hidden, true);
   page.streams.at(-1)!.emit('job', detail(B));
-  assert.equal(control(page, 'abort-button').disabled, false);
+  assert.equal(control(page, 'job-abort').disabled, false);
   assert.equal(status(page), '');
   await selectJob(page, 'app/T-1');
   assert.equal(page.$('refresh-button').hidden, false);
@@ -609,7 +612,7 @@ test('client: an unknown outcome keeps abort for a known preparation, closes a s
   await page.flush();
   assert.equal(refreshes(page).length, 1);
   await sendDraft(page, 'x');
-  control(page, 'abort-button').click();
+  control(page, 'job-abort').click();
   assert.equal(page.$('confirm').hidden, false);
   posts(page)[1]!.fail();
   await page.flush();
@@ -630,7 +633,7 @@ test('client: an unknown outcome keeps abort for a known preparation, closes a s
   await page.flush();
   send(page);
   await page.flush();
-  control(page, 'abort-button').click();
+  control(page, 'job-abort').click();
   const approve = posts(page)[2]!;
   posts(page)[3]!.fail();
   await page.flush();
@@ -665,7 +668,7 @@ test('client: an unknown outcome keeps abort for a known preparation, closes a s
   assert.equal(refreshes(page).length, before + 1);
   assertControls(page, 'approve lost', false, false, false);
   stream.emit('job', detail({ ...A, state: 'preparing_mr', mr_attempts: 1 }));
-  assert.equal(control(page, 'abort-button').disabled, false);
+  assert.equal(control(page, 'job-abort').disabled, false);
   assert.equal(control(page, 'approve-button').disabled, true);
 });
 
@@ -677,7 +680,7 @@ test('client: the hold has no way around it: an open confirmation closes when it
   page.$('confirm-ok').click();
   await page.flush();
   await sendDraft(page, 'x');
-  control(page, 'abort-button').click();
+  control(page, 'job-abort').click();
   posts(page)[1]!.fail();
   await page.flush();
   assert.equal(page.$('confirm').hidden, false);
@@ -701,7 +704,7 @@ test('client: the hold has no way around it: an open confirmation closes when it
   await page.flush();
   posts(page)[3]!.fail();
   await page.flush();
-  control(page, 'abort-button').click();
+  control(page, 'job-abort').click();
   page.$('confirm-ok').click();
   await page.flush();
   posts(page)[4]!.fail();
@@ -741,7 +744,7 @@ test('client: a read that never answers becomes a failed refresh; the warning st
 
   // The warning of the lifted hold stays; a new deliberate action starts clean.
   assert.match(status(page), /outcome is unknown/);
-  control(page, 'abort-button').click();
+  control(page, 'job-abort').click();
   page.$('discard').checked = true;
   page.$('confirm-ok').click();
   await page.flush();

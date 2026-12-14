@@ -86,16 +86,17 @@ browserTest('narrow width: at 390 x 844 the board has no horizontal scroll', asy
   assert.ok(scrollWidth <= innerWidth, `scrollWidth ${scrollWidth} > innerWidth ${innerWidth}`);
 });
 
-browserTest('narrow width: at 390 x 844 the job page has no horizontal scroll and the stopped job\'s Simplify is in view', async (fx) => {
+browserTest('narrow width: at 390 x 844 the job page has no horizontal scroll and the stopped job\'s Skip is in view, with no Simplify', async (fx) => {
   await fx.page.setViewportSize({ width: 390, height: 844 });
   await fx.open(`${WS}/${JOBS.simplify}`);
-  const simplify = fx.page.locator('#acts').getByRole('button', { name: 'Simplify', exact: true });
-  await simplify.waitFor();
-  await eventually(() => simplify.isVisible(), true);
-  const box = await simplify.boundingBox();
+  const skip = fx.page.locator('#acts').getByRole('button', { name: 'Skip', exact: true });
+  await skip.waitFor();
+  await eventually(() => skip.isVisible(), true);
+  assert.equal(await fx.page.locator('#acts').getByRole('button', { name: 'Simplify', exact: true }).count(), 0);
+  const box = await skip.boundingBox();
   assert.ok(box !== null);
-  assert.ok(box.x >= 0 && box.x + box.width <= 390, `Simplify spans x ${box.x}-${box.x + box.width}`);
-  assert.ok(box.y >= 0 && box.y + box.height <= 844, `Simplify spans y ${box.y}-${box.y + box.height}`);
+  assert.ok(box.x >= 0 && box.x + box.width <= 390, `Skip spans x ${box.x}-${box.x + box.width}`);
+  assert.ok(box.y >= 0 && box.y + box.height <= 844, `Skip spans y ${box.y}-${box.y + box.height}`);
   const { scrollWidth, innerWidth } = await horizontalScroll(fx.page);
   assert.ok(scrollWidth <= innerWidth, `scrollWidth ${scrollWidth} > innerWidth ${innerWidth}`);
 });
@@ -130,6 +131,8 @@ for (const width of [600, 1200, 2000] as const) {
     }
     await fx.page.setViewportSize({ width, height: 900 });
     await fx.open(`${WS}/${JOBS.reviewing}`);
+    // The tool calls are Show everything's.
+    await fx.page.locator('#rounds-bar [data-everything]').click();
     const rows = fx.page.locator('#stream li.e-tool');
     const implementer = rows.filter({ has: fx.page.locator('.line', { hasText: IMPLEMENTER_LINE }) });
     const codex = rows.filter({ has: fx.page.locator('.line', { hasText: CODEX_LINE }) });

@@ -278,43 +278,39 @@ async function emit(page: Page, data: unknown): Promise<void> {
 
 const section = (page: Page): FakeElement => page.$('review-results');
 
-test('the Review results section: folded by default, the steps in the pipeline\'s order, each attempt with its iteration, status, counts by severity, findings and measurements', async () => {
+test('the Review results section: folded by default, the steps in the pipeline\'s order, each attempt with its iteration, status, counts by severity, findings and measurements; the ticket\'s Task check is left out', async () => {
   const page = await openJob(detail(RESULTS));
   const panel = section(page);
   assert.deepEqual([panel.tagName, panel.hidden, panel.hasAttribute('open'), panel.className], ['DETAILS', false, false, 'lastreview']);
-  assert.equal(page.$('review-results-title').textContent, 'Review results (4 attempts)');
+  // The Task check of the ticket is the progress strip's Plan step, not a result of the job.
+  assert.equal(page.$('review-results-title').textContent, 'Review results (3 attempts)');
   const blocks = page.$('review-results-body').children as FakeElement[];
   assert.deepEqual(blocks.map((block) => [block.dataset.step, block.querySelector('.bh')!.textContent]), [
-    ['task_check', 'Task check (ticket-level)1 attempt'], ['claude_review', 'Claude review2 attempts'], ['codex_gate', 'Codex gate1 attempt'],
+    ['claude_review', 'Claude review2 attempts'], ['codex_gate', 'Codex gate1 attempt'],
   ]);
   const attempts = (block: FakeElement) => (block.querySelector('ul.findings')!.children as FakeElement[]).map((item) => [
     item.dataset.attempt, item.querySelector('.verdict')!.className, item.querySelector('.verdict')!.textContent, item.querySelector('.fid')!.textContent,
     (item.children as FakeElement[])[2]!.textContent, item.querySelectorAll('.expected').map((line) => line.textContent),
   ]);
-  assert.deepEqual(attempts(blocks[0]!), [[
-    '20261210T090000000Z-00000001', 'verdict fix', 'findings', 'ticket-level', '1 blocker · 1 major',
-    ['Claude: 1 min 31 s · $0.42 (est.) · opus → claude-opus-x · primary', 'Codex: 1 min 31 s · 10 in, 4 cached, 2 out tokens · gpt-x · effort high · supplemental'],
-  ]]);
-  assert.deepEqual(attempts(blocks[1]!), [
+  assert.deepEqual(attempts(blocks[0]!), [
     ['20261211T101500123Z-00000002', 'verdict stop', 'failed', 'iteration 1', 'no findings', ['1 min 31 s · default model · only']],
     ['20261211T102000000Z-00000004', 'verdict fix', 'findings', 'iteration 2', '1 blocker · 1 nit', ['1 min 31 s · $0.05 (est.) · opus → claude-opus-x · effort high · joint']],
   ]);
-  assert.deepEqual(attempts(blocks[2]!), [['20261211T101500200Z-00000003', 'verdict clean', 'pass', 'iteration 1', '1 nit', ['1 min 31 s · 1,200 in, 800 cached, 90 out tokens · gpt-x · effort high · joint']]]);
+  assert.deepEqual(attempts(blocks[1]!), [['20261211T101500200Z-00000003', 'verdict clean', 'pass', 'iteration 1', '1 nit', ['1 min 31 s · 1,200 in, 800 cached, 90 out tokens · gpt-x · effort high · joint']]]);
   // The findings of an attempt by severity, blocker first: a file of the change opens in Changes at
-  // its line; the Task check's are of the repository, as text; one without a location says so.
+  // its line.
   const findings = (block: FakeElement, index: number) => ((block.querySelector('ul.findings')!.children as FakeElement[])[index]!.querySelector('.problem ul.findings')!.children as FakeElement[]).map((item) => [
     item.querySelector('.sev')!.className, item.querySelector('.sev')!.textContent, item.querySelector('.pathlink')?.dataset.cfile ?? null, item.querySelector('.pathlink')?.dataset.cline ?? null,
     (item.children as FakeElement[])[1]!.textContent, item.querySelector('.problem')!.textContent,
   ]);
-  assert.deepEqual(findings(blocks[1]!, 1), [
+  assert.deepEqual(findings(blocks[0]!, 1), [
     ['sev sev-blocker', 'blocker', 'src/c.ts', '40', 'src/c.ts', 'Guard null. (claude)'],
     ['sev sev-nit', 'nit', 'src/b.ts', '3', 'src/b.ts', 'Rename. (claude)'],
   ]);
-  assert.deepEqual(findings(blocks[0]!, 0), [
-    ['sev sev-blocker', 'blocker', null, null, 'src/a.ts:12', '[contradiction] It differs. (codex)'],
-    ['sev sev-major', 'major', null, null, '—', '[missing] Goal: A gap. Expected: Name it. (claude)'],
-  ]);
-  assert.equal((blocks[1]!.querySelector('ul.findings')!.children as FakeElement[])[0]!.querySelector('.problem'), null);
+  assert.equal((blocks[0]!.querySelector('ul.findings')!.children as FakeElement[])[0]!.querySelector('.problem'), null);
+  // A job whose only result is the Task check has no section at all.
+  await emit(page, detail([RESULTS[0]]));
+  assert.equal(section(page).hidden, true);
 });
 
 test('a last-review finding at "./src/b.ts" is shown as stored, and its link opens Changes at "src/b.ts" and its line', async () => {

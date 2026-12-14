@@ -59,6 +59,10 @@ function openStream(): void {
     // The hand-over default and the morning digest's settings.
     state.wsSettings = { handoff_default: data.handoff_default ?? null, digest: data.digest ?? null };
     renderSetup();
+    // The job page's last step: Landing or Merge request, by the workspace's auto_land.
+    if (ui.job !== null) {
+      renderHead();
+    }
     // The Merge requests page's workspace select.
     renderMergeRequests();
     // The worklog's list (the server sends this event after every worklog change too): the tab,
@@ -126,11 +130,12 @@ function select(key: string): void {
   state.lastLine = 0;
   state.entries = [];
   state.seen = new Set();
+  state.streamEnd = false;
   state.stopSig = null;
+  state.jobMenu = false;
   renderStream();
   byId('scrChanges').replaceChildren();
   byId('scrMr').replaceChildren();
-  byId('checkout-text').hidden = true;
   // The controls go off until this job's detail arrives; its draft and last outcome come back.
   closeConfirm();
   byIdAs('msg', 'textarea').value = state.drafts.get(key) ?? '';

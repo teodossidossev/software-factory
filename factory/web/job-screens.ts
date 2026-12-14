@@ -15,9 +15,6 @@ function payload<T>(text: string): T {
   return JSON.parse(text) as T;
 }
 
-// The child elements of a list the page fills with el() and button(): HTML elements, read as such
-// (an Element's type has no dataset). No instanceof: the tests' fake page has no element classes.
-const htmlChildren = (node: HTMLElement): HTMLElement[] => [...node.children] as HTMLElement[];
 
 // Whether an element is the page's element of a tag (by its tag name, which the tests' fake page
 // gives too).
@@ -147,66 +144,6 @@ function mrStatusText(status: MergeRequestStatus): string {
 }
 
 // ---------- Task check ----------
-
-// The last check of a ticket, as the implement prompt's Task toggle shows it (the planned ticket
-// page has its own Plan check card): the stale mark and the verdict with who made the primary check
-// (checkPrimaryText, review-results.js), the paraphrase above the findings (by severity), then the expected files.
-function renderCheck(view: CheckView): HTMLElement[] {
-  const box: HTMLElement[] = [];
-  const record = view.check;
-  // A Task that needs no check: the view says why.
-  if (typeof view.check_reason === 'string' && !view.running) {
-    box.push(el('p', 'check-head', `Task check: not needed: ${view.check_reason}.`));
-    return box;
-  }
-  if (record === null) {
-    box.push(el('p', 'check-head', view.running ? 'Task check: running…' : 'Task check: not checked yet. Check on the ticket\'s card runs it; it only advises.'));
-    return box;
-  }
-  const output = record.output;
-  const counts = tkCounts(output);
-  const verdict = output === null ? 'check failed' : output.verdict === 'ready' ? 'ready' : `not ready: ${counts.blocker} blocker, ${counts.major} major`;
-  const head = el('p', 'check-head');
-  head.append(document.createTextNode(`Task check: ${verdict} · `), timeEl(record.ended_at), document.createTextNode(` · ${checkPrimaryText(record)}${view.running ? ' · a new check is running…' : ''}`));
-  box.push(head);
-  if (view.stale) {
-    box.push(el('p', 'check-stale', 'Stale: the Task file changed since this check.'));
-  }
-  if (output === null) {
-    box.push(el('p', 'check-error', record.error ?? 'The check failed.'));
-    return box;
-  }
-  box.push(el('h4', 'check-title', 'Paraphrase'), el('p', 'check-paraphrase', output.paraphrase));
-  box.push(el('h4', 'check-title', 'Findings'));
-  for (const severity of ['blocker', 'major', 'nit']) {
-    const items = output.findings.filter((item) => item.severity === severity);
-    if (items.length === 0) {
-      continue;
-    }
-    box.push(el('p', `check-severity s-${severity}`, `${severity} (${items.length})`));
-    const list = el('ul', 'check-findings');
-    list.append(...items.map((item) => {
-      const entry = el('li');
-      entry.append(el('span', 'check-kind', item.kind), document.createTextNode(' '), el('code', '', item.where), document.createTextNode(`: ${item.problem} Expected: ${item.expected}`));
-      return entry;
-    }));
-    box.push(list);
-  }
-  if (output.findings.length === 0) {
-    box.push(el('p', 'hint', 'None.'));
-  }
-  if (output.files.length > 0) {
-    box.push(el('h4', 'check-title', 'Files'));
-    const files = el('ul', 'check-files');
-    files.append(...output.files.map((file) => {
-      const entry = el('li');
-      entry.append(document.createTextNode(`${file.action} `), el('code', '', file.path));
-      return entry;
-    }));
-    box.push(files);
-  }
-  return box;
-}
 
 // A ticket's last check as the factory has it; null when it has none to show (no Task checks, no
 // Task file).
@@ -1550,7 +1487,7 @@ type StateEntry = Extract<ShownEntry, { t: 'state' }>;
 type PromptEntry = Extract<ShownEntry, { t: 'prompt' }>;
 
 // Who an entry is of, as the prototype names them.
-const WHO: Readonly<Record<StreamWho, string>> = { implementer: 'Implementer', claude: 'Claude review', codex: 'Codex gate', mr: 'MR writer', factory: 'Factory', you: 'You' };
+const WHO: Readonly<Record<StreamWho, string>> = { implementer: 'Implementer', claude: 'Claude review', codex: 'Codex check', mr: 'MR writer', factory: 'Factory', you: 'You' };
 const STATE_WORD: Readonly<Record<string, string>> = {
   starting: 'Starting', working: 'Implementing', awaiting_review: 'In review', preparing_mr: 'Writing the MR', needs_human: 'Waiting for you',
   ready_for_human_review: 'Ready for you', handed_over: 'Handed over to your checkout', paused: 'Paused by you', waiting_limit: 'Waiting for limits', pushed: 'Pushed', aborted: 'Aborted', failed: 'Failed',
@@ -1748,7 +1685,7 @@ function testsCommand(key: string): string {
 function changesEntry(entry: Extract<ShownEntry, { t: 'changes' }>): HTMLElement {
   const block = el('div', 'block');
   const paths = Array.isArray(entry.paths) ? entry.paths : [];
-  const head = el('div', 'bh', `Iteration ${entry.it} ended: ${counted(typeof entry.files === 'number' ? entry.files : paths.length, 'file')} changed`);
+  const head = el('div', 'bh', `Round ${entry.it} ended: ${counted(typeof entry.files === 'number' ? entry.files : paths.length, 'file')} changed`);
   const open = button('btn small', 'Open these changes ', { changes: String(entry.it) });
   open.append(el('span', 'kbd', 'c'));
   head.append(el('span', 'grow'), open);
@@ -1772,7 +1709,7 @@ function changesEntry(entry: Extract<ShownEntry, { t: 'changes' }>): HTMLElement
 }
 
 // The implement prompt's Task: the Task file (api/tickets/<ws>/<ticket>/task, the archived one as a
-// fallback) and its last check, once per job and Fix section.
+// fallback), once per job and Fix section.
 async function loadTaskView(): Promise<void> {
   const key = state.key;
   const job = state.detail?.job ?? jobByKey(key);
@@ -1780,7 +1717,7 @@ async function loadTaskView(): Promise<void> {
   if (key === null || state.taskView?.stamp === stamp) {
     return;
   }
-  const view: { stamp: string | null; text: string | null; check: CheckView | null } = { stamp, text: null, check: null };
+  const view: { stamp: string | null; text: string | null } = { stamp, text: null };
   state.taskView = view;
   let text: string;
   try {
@@ -1795,7 +1732,6 @@ async function loadTaskView(): Promise<void> {
       view.stamp = null;
     }
   }
-  view.check = await readCheck(key);
   view.text = text;
   if (state.key === key && state.taskView === view) {
     redrawWhere((entry) => entry.t === 'prompt' && entry.kind === 'implement');
@@ -1814,8 +1750,9 @@ function promptBody(entry: PromptEntry, open: boolean): HTMLElement[] {
   return [...promptNodes(entry, open), ...imagesLine(entry)];
 }
 
-// The prompt itself, without the images line.
-function promptNodes(entry: PromptEntry, open: boolean): HTMLElement[] {
+// The prompt itself, without the images line; raw: with the toggle of the whole prompt's text
+// (Show everything), else without it.
+function promptNodes(entry: PromptEntry, open: boolean, raw = true): HTMLElement[] {
   const changed = entry.task_changed === true ? [document.createTextNode(' '), el('span', 'muted fs12', "with the Task file's change")] : [];
   if (entry.kind === 'continue') {
     const line = el('div', '', 'Continue where you stopped.');
@@ -1832,22 +1769,28 @@ function promptNodes(entry: PromptEntry, open: boolean): HTMLElement[] {
     intro.append(...prose((String(entry.fix ?? '').split(/\n\d+\. \[R/)[0] ?? '').trim()));
     const list = el('ul', 'findings');
     list.append(...items.map((item, index) => findingHtml(item, index, entry.it)));
-    block.append(head, intro, list, toggleButton(entry.k, open ? 'Hide the full prompt' : 'Show the full prompt'));
-    if (open) {
+    block.append(head, intro, list);
+    if (raw) {
+      block.append(toggleButton(entry.k, open ? 'Hide the full prompt' : 'Show the full prompt'));
+    }
+    if (raw && open) {
       block.append(el('pre', 'raw', entry.text));
     }
     return [block];
   }
-  const what = { implement: 'The Implementer got the Task file', mr: 'MR preparation started', conflict: 'The Implementer is asked to resolve the rebase conflict' }[entry.kind] ?? 'Prompt';
+  const what = { implement: 'The Implementer got the Task file', mr: 'MR preparation started', conflict: 'The Implementer is asked to resolve the merge conflict' }[entry.kind] ?? 'Prompt';
   const line = el('div');
-  line.append(el('b', '', what), ' ', el('span', 'mono muted fs12', entry.first ?? ''), ' ', toggleButton(entry.k, open ? 'hide prompt' : 'prompt'));
+  line.append(el('b', '', what), ' ', el('span', 'mono muted fs12', entry.first ?? ''));
+  if (raw) {
+    line.append(' ', toggleButton(entry.k, open ? 'hide prompt' : 'prompt'));
+  }
   const task = `${entry.k}/task`;
   if (entry.kind === 'implement') {
     line.append(' ', toggleButton(task, ui.open.has(task) ? 'hide Task' : 'Task'));
   }
   line.append(...changed);
   const nodes: HTMLElement[] = [line];
-  if (open) {
+  if (raw && open) {
     nodes.push(el('pre', 'raw', entry.text));
   }
   if (entry.kind === 'implement' && ui.open.has(task)) {
@@ -1855,12 +1798,6 @@ function promptNodes(entry: PromptEntry, open: boolean): HTMLElement[] {
     if (view === null || view.text === null) {
       nodes.push(el('div', 'muted', 'Loading the Task file…'));
     } else {
-      if (view.check !== null) {
-        const check = el('div', 'task-check');
-        // The check this file stored there (loadTaskView: readCheck).
-        check.append(...renderCheck(view.check as CheckView));
-        nodes.push(check);
-      }
       const text = el('pre', 'raw doc');
       text.append(...renderReport(view.text));
       nodes.push(text);
@@ -1875,7 +1812,7 @@ function verdictBody(entry: Extract<ShownEntry, { t: 'verdict' }>, open: boolean
   const items = Array.isArray(entry.items) ? entry.items : [];
   const effective = entry.effective ?? entry.verdict;
   const block = el('div', open ? 'block' : 'block clamp');
-  const head = el('div', 'bh', `${entry.who === 'codex' ? 'Codex gate' : 'Claude review'} · iteration ${entry.it} `);
+  const head = el('div', 'bh', `${entry.who === 'codex' ? 'Codex check' : 'Claude review'} · round ${entry.it} `);
   head.append(el('span', `verdict ${effective === 'clean' ? 'clean' : 'fix'}`, effective === 'clean' ? 'clean' : 'asks for fixes'),
     el('span', 'muted light', items.length > 0 ? counted(items.length, entry.who === 'codex' ? 'finding' : 'note') : 'no findings'));
   block.append(head);
@@ -2238,55 +2175,17 @@ function entryHtml(entry: ShownEntry, prevWho: string | null): { node: HTMLEleme
   return { node, label };
 }
 
-// The separator before a prompt: "Iteration N" (with the Fix N tag) or "MR preparation". A Fix
-// section's it is the iterations published when it was sent, so its work is iteration it + 1. A
-// continue prompt goes on in its iteration, without one.
-function sepFor(entry: PromptEntry): HTMLElement {
-  const sep = el('li', 'sep', entry.kind === 'mr' || entry.kind === 'conflict' ? 'MR preparation' : `Iteration ${entry.kind === 'fix' ? entry.it + 1 : entry.it}`);
-  if (entry.kind === 'fix') {
-    sep.append(' ', el('span', 'tag', `Fix ${entry.fix_n}`));
-  }
-  return sep;
-}
-
-// The nodes of the next entry of the Stream: its separator, if any, and its li.
-function streamItems(entry: ShownEntry): HTMLElement[] {
-  const nodes: HTMLElement[] = [];
-  if (entry.t === 'prompt' && entry.kind !== 'continue') {
-    nodes.push(sepFor(entry));
-    state.prevLabel = null;
-  }
-  state.labels.set(entry.k, state.prevLabel);
-  const { node, label } = entryHtml(entry, state.prevLabel);
-  state.prevLabel = label;
-  nodes.push(node);
-  return nodes;
-}
-
-// The whole Stream of the open job.
+// The whole Stream of the open job, as rounds (job-rounds.js renderRounds).
 function renderStream(): void {
-  state.prevLabel = null;
-  state.labels.clear();
-  byId('stream').replaceChildren(...shownEntries().flatMap(streamItems));
-  state.stopSig = stopSignature();
-  markSel(false);
+  renderRounds();
 }
 
-// The li of an entry in the Stream, by its key.
-const entryNode = (k: string): HTMLElement | null => htmlChildren(byId('stream')).find((node) => node.nodeType === 1 && node.dataset.k === k) ?? null;
-
-// One entry drawn again in place (a joined result, a toggle, the stop).
-function redrawEntry(entry: ShownEntry): void {
-  const old = entryNode(entry.k);
-  if (old !== null) {
-    old.replaceWith(entryHtml(entry, state.labels.get(entry.k) ?? null).node);
-  }
-}
-
-// The entries that pass test drawn again, the scroll and the selection kept.
+// The Stream drawn again when an entry that passes test is shown (a joined result, a toggle, the
+// stop): the rounds are drawn whole, the scroll, the focus and the selection kept.
 function redrawWhere(test: (entry: ShownEntry) => boolean): void {
-  keepScroll(() => shownEntries().filter(test).forEach(redrawEntry));
-  markSel(false);
+  if (shownEntries().some(test)) {
+    renderRounds();
+  }
 }
 
 // The open job's own job object: the jobs payload's (it has the stop's numbers), else the detail's.
@@ -2399,25 +2298,14 @@ function takeEntries(list: unknown): { added: ShownEntry[]; joined: ShownEntry[]
   return { added, joined };
 }
 
-// The Stream after new entries: appended, the joined tools drawn again, the stop moved; the view
-// stays at the bottom only when it was at the bottom.
+// The Stream after new entries or joined results: the rounds drawn again (renderRounds keeps the
+// view at the bottom only when it was at the bottom).
 function showEntries(list: unknown): void {
   const { added, joined } = takeEntries(list);
   if (added.length === 0 && joined.length === 0) {
     return;
   }
-  const wrap = byId('streamwrap');
-  const bottom = wrap.scrollTop + wrap.clientHeight >= wrap.scrollHeight - 8;
-  byId('stream').append(...added.flatMap(streamItems));
-  joined.forEach(redrawEntry);
-  if (added.some((entry) => entry.t === 'state')) {
-    state.stopSig = null;
-  }
-  refreshStop();
-  markSel(false);
-  if (bottom) {
-    wrap.scrollTop = wrap.scrollHeight;
-  }
+  renderRounds();
   // A card's button that points at the stop waits for its block.
   applyWantedFocus();
 }
@@ -2440,7 +2328,13 @@ async function loadStream(key: string): Promise<void> {
     if (page === null) {
       break;
     }
+    // The last page: the Stream's counts are no longer "loaded" ones.
+    const ended = page.end === true && !state.streamEnd;
+    state.streamEnd = page.end === true;
     showEntries(page.entries);
+    if (ended) {
+      renderRounds();
+    }
     const next = Number(page.next);
     const moved = Number.isInteger(next) && next > state.lastLine;
     if (moved) {
@@ -2458,8 +2352,8 @@ async function loadStream(key: string): Promise<void> {
   }
 }
 
-// The entries of the Stream, in order (the prototype's entries()).
-const entries = (): HTMLElement[] => htmlChildren(byId('stream')).filter((node) => node.nodeType === 1 && node.classList.contains('e'));
+// The entries of the Stream shown in its open rounds, in order (the prototype's entries()).
+const entries = (): HTMLElement[] => [...byId('stream').querySelectorAll<HTMLElement>('li.e')];
 
 // The selected entry (j, k, G, a click) marked .sel.
 function markSel(scroll: boolean): void {
@@ -2472,14 +2366,6 @@ function markSel(scroll: boolean): void {
       selected.scrollIntoView({ block: 'nearest' });
     }
   }
-}
-
-// Runs work (a redraw) with the Stream's scroll position kept.
-function keepScroll(work: () => void): void {
-  const wrap = byId('streamwrap');
-  const top = wrap.scrollTop;
-  work();
-  wrap.scrollTop = top;
 }
 
 // A toggle of an entry: its Input and Output, all its lines, the whole summary, the full prompt, the

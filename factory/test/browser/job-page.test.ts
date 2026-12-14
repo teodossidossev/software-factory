@@ -4,14 +4,13 @@ import assert from 'node:assert/strict';
 import { resultConversation } from '../../src/conversation.js';
 import { browserTest, eventually, type Fixture, FILES, JOBS, MR_BODY, MR_TITLE, WS } from './support.js';
 
-// The Stream as the user reads it: each line's kind and its text, without the time.
-const streamLines = (fx: Fixture): Promise<string[]> => fx.page.locator('#stream > li').evaluateAll((items) => items.map((item) => {
-  if (item.classList.contains('sep')) {
-    return `sep: ${item.textContent}`;
-  }
+// The Stream as the user reads it: each line of its open rounds, its kind and its text, without the time.
+const streamLines = (fx: Fixture): Promise<string[]> => fx.page.locator('#stream li.e').evaluateAll((items) => items.map((item) => {
   const kind = [...item.classList].find((name) => name.startsWith('e-'))?.slice(2) ?? '?';
   return `${kind}: ${(item.querySelector('.body') as HTMLElement | null)?.innerText.replace(/\s+/g, ' ').trim() ?? ''}`;
 }));
+// The names on the rounds' rows, in order.
+const roundNames = (fx: Fixture): Promise<string[]> => fx.page.locator('#stream > li.round .rname').allTextContents();
 // The rows of the Changes tree: the name of each, the folder's ▾ or ▸ before it.
 const treeRows = (fx: Fixture): Promise<string[]> => fx.page.locator('#tlist .trow').evaluateAll((rows) => rows.map((row) =>
   `${row.querySelector('.tw')?.textContent ?? ''}${row.querySelector('.nm')?.textContent ?? ''}`));
@@ -31,7 +30,7 @@ async function openChanges(fx: Fixture): Promise<void> {
   await fx.page.locator('#tlist .trow.sel').focus();
 }
 
-browserTest('job page: the Stream shows its entries in order, a tool call joined with its result, and new lines as they are appended', async (fx) => {
+browserTest('job page: the Stream shows the job round by round, the current round open without its tool calls; Show everything shows its entries in order, a tool call joined with its result, and new lines as they are appended', async (fx) => {
   await fx.open(`${WS}/${JOBS.working}`);
   // Each line of the Stream (the state lines aside) by its kind and the text it shows.
   const shown = async (): Promise<string[]> => (await streamLines(fx)).filter((line) => !line.startsWith('state:'));
@@ -41,8 +40,12 @@ browserTest('job page: the Stream shows its entries in order, a tool call joined
     return line.startsWith(`${kind}: `) && line.includes(text) ? `${kind}: ${text}` : line;
   });
   const lines = (expected: Array<[string, string]>): string[] => expected.map(([kind, text]) => `${kind}: ${text}`);
+  // By default: Round 1, open, with the Task and the Implementer's message, no tool call.
+  const read: Array<[string, string]> = [['prompt', 'The Implementer got the Task file'], ['text', 'Reading the Task file first.']];
+  await eventually(normalised(read), lines(read));
+  assert.deepEqual(await roundNames(fx), ['Round 1']);
+  await fx.page.locator('#rounds-bar [data-everything]').click();
   const before: Array<[string, string]> = [
-    ['sep', 'Iteration 1'],
     ['prompt', `/implement .software-factory/${JOBS.working}.md`],
     ['text', 'Reading the Task file first.'],
     ['tool', 'Bash npm test → 2 lines'],

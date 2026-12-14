@@ -61,7 +61,6 @@ const ROUTES: Record<RouteName, { body: unknown; call: unknown[]; refresh?: Post
   retry: { body: {}, call: ['retryMr', 'app', 'T-1'], command: 'retry', confirm: true },
   accept: { body: {}, call: ['acceptGate', 'app', 'T-1'], command: 'accept' },
   settle: { body: { id: 'R1', decision: 'fix', note: 'n' }, call: ['settle', 'app', 'T-1', 'R1', 'fix', 'n'], command: 'settle' },
-  simplify: { body: {}, call: ['simplify', 'app', 'T-1'], command: 'simplify' },
   archive: { body: {}, call: ['archiveFinished', 'app', 'T-1'], refresh: 'jobs', confirm: true },
   'mr-create': { body: {}, call: ['createMergeRequest', 'app', 'T-1'], command: 'mr-create', confirm: true },
   'mr-merge': { body: {}, call: ['mergeMergeRequest', 'app', 'T-1'], command: 'mr-merge', confirm: true },
@@ -92,7 +91,7 @@ const routePath = (name: RouteName): string => (POST_ROUTES[name].kind === 'job'
 test('POST_ROUTES (SF-139): every route as before: its kind, what the pages get again, its body bound, its socket command (an entry of commands.ts), the update gate (pause and mr-status open) and the confirm routes', () => {
   assert.deepEqual(ROUTE_NAMES, Object.keys(ROUTES));
   assert.deepEqual(JOB_ROUTES, [
-    'approve', 'abort', 'say', 'quickfix', 'suggestion-send', 'suggestion-dismiss', 'last-review-send', 'last-review-dismiss', 'review', 'retry', 'accept', 'settle', 'simplify', 'archive', 'mr-create', 'mr-merge', 'mr-status', 'pause', 'resume', 'restart', 'handover', 'takeback', 'handed-done',
+    'approve', 'abort', 'say', 'quickfix', 'suggestion-send', 'suggestion-dismiss', 'last-review-send', 'last-review-dismiss', 'review', 'retry', 'accept', 'settle', 'archive', 'mr-create', 'mr-merge', 'mr-status', 'pause', 'resume', 'restart', 'handover', 'takeback', 'handed-done',
     'merged-archive', 'mr-save', 'mr-reset',
   ]);
   for (const name of ROUTE_NAMES) {
@@ -882,20 +881,21 @@ test('dashboard settle (SF-052): POST {id, decision, note?} only, strictly parse
   });
 });
 
-test('dashboard simplify (SF-055): POST {} only; Execution.simplify once per request, its refusals mapped', async () => {
-  const fake = fakeActions({ state: 'working', iteration: 3, check_after_minutes: 5 });
+test('dashboard simplify: no action any more (sf simplify only): a POST and a GET are an empty 404, nothing is dispatched', async () => {
+  const fake = fakeActions({ state: 'needs_human', iteration: 3 });
   await withDashboard('dash-act-simplify', fake, async (dashboard) => {
     const base = dashboard.url;
     const path = 'api/jobs/app/T-1/simplify';
-    assert.deepEqual([(await act(base, path, {}, { method: 'GET' })).status], [405]);
-    for (const body of ['{"all":true}', 'null', '[]']) {
-      assert.deepEqual(error(await act(base, path, undefined, { body })), { status: 400, code: 'invalid_body' }, body);
+    assert.equal(Object.hasOwn(POST_ROUTES, 'simplify'), false);
+    const read = await fetchRaw(new URL(path, base));
+    assert.deepEqual([read.status, read.body], [404, '']);
+    for (const body of ['{}', '{"all":true}', 'null']) {
+      const posted = await act(base, path, undefined, { body });
+      assert.deepEqual([posted.status, posted.headers.allow, posted.body], [404, undefined, ''], body);
     }
+    // Another name that is no route keeps the read paths' answer.
+    assert.equal((await act(base, 'api/jobs/app/T-1/simplified', {})).status, 405);
     assert.deepEqual(fake.calls, []);
-    assert.deepEqual(result(await act(base, path, {})), { state: 'working', iteration: 3, check_after_minutes: 5 });
-    assert.deepEqual(fake.calls, [['simplify', 'app', 'T-1']]);
-    fake.answer = new FactoryError('invalid_state', 'sf simplify needs needs_human with simplify_offered; the job is working.');
-    assert.deepEqual(error(await act(base, path, {})), { status: 409, code: 'invalid_state' });
   });
 });
 

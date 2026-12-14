@@ -332,11 +332,13 @@ test('dashboard: a finished job is archived from its card; a live one is refused
   await page.flush();
   const stream = page.streams.at(-1)!;
   stream.emit('job', { job: shape('aborted'), iterations: [], mr: false, history: [] });
-  // The composer of a finished job: Restart… and Archive, no Approve or Abort. Archive asks first.
+  // A finished job: the header's Job ▾ holds Restart… and Archive…, no Approve or Stop…; the composer
+  // has none of them. Archive asks first.
   const shown = (id: string): boolean => page.document.getElementById(id) !== null;
-  assert.deepEqual([shown('archive-button'), shown('approve-button'), shown('abort-button')], [true, false, false]);
-  assert.deepEqual(page.$('acts').children.map((button) => button.textContent), ['Restart…', 'Archive']);
-  page.$('archive-button').click();
+  assert.deepEqual([shown('job-archive'), shown('approve-button'), shown('job-abort')], [true, false, false]);
+  assert.deepEqual(page.$('jhead').querySelectorAll('.job-menu [role="menuitem"]').map((item) => item.textContent), ['Restart…', 'Archive…']);
+  assert.deepEqual(page.$('acts').children.map((button) => button.textContent), []);
+  page.$('job-archive').click();
   await page.flush();
   assert.deepEqual([page.$('confirm').hidden, page.$('confirm-title').textContent, page.$('confirm-ok').textContent], [false, 'Archive app/T-1?', 'Archive']);
   assert.equal(page.requests.filter((request) => request.method === 'POST').length, 0);
@@ -347,6 +349,8 @@ test('dashboard: a finished job is archived from its card; a live one is refused
   post[0]!.respond(200, { ok: true, result: { archived: 'jobs/app/T-1.20261103T100000Z', branch: 'T-1-x' } });
   await page.flush();
   assert.equal(page.$('action-status').textContent, 'Archived: the job left the list (its history is in jobs/app/T-1.20261103T100000Z); the branch T-1-x is untouched.');
+  // A live job: Job ▾ offers Stop…, not Archive.
+  stream.emit('jobs', { jobs: [shape('working')] });
   stream.emit('job', { job: shape('working'), iterations: [], mr: false, history: [] });
-  assert.deepEqual([shown('archive-button'), shown('abort-button')], [false, true]);
+  assert.deepEqual([shown('job-archive'), shown('job-abort')], [false, true]);
 });

@@ -107,6 +107,14 @@ test('setup: workspaces, add with the CLI rules, remove and its live-job guard',
   const labelled = await setup.workspaces();
   assert.equal(labelled.find((row) => row.name === 'second')?.label, 'second');
   assert.deepEqual(labelled.filter((row) => row.name !== 'second').map((row) => 'label' in row), [false]);
+  // auto_land: true only for the registry's explicit auto_land on the factory's own workspace
+  // (registrySchema refuses it elsewhere and on a product); absent otherwise.
+  const withLanding = await loadRegistry(env.config);
+  await saveRegistry({ ...withLanding, workspaces: { ...withLanding.workspaces, 'software-factory': { read_checkout: repo, auto_land: true } } }, env.config);
+  assert.deepEqual((await setup.workspaces()).map((row) => [row.name, 'auto_land' in row, row.auto_land]), [['app', false, undefined], ['second', false, undefined], ['software-factory', true, true]]);
+  await saveRegistry({ ...withLanding, workspaces: { ...withLanding.workspaces, 'software-factory': { read_checkout: repo, auto_land: false } } }, env.config);
+  assert.equal('auto_land' in (await setup.workspaces()).find((row) => row.name === 'software-factory')!, false);
+  await saveRegistry(withLanding, env.config);
 
   // Live jobs are counted; a workspace with a live job cannot be removed; a missing checkout is a problem, not a failure.
   await jobs.write(jobOf('second', 'S-1', 'working'));

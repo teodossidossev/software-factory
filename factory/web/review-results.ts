@@ -53,10 +53,11 @@ const RR_STATUS: Readonly<Record<ReviewResultRow['status'], readonly [string, st
 // The signature of the section as drawn ('' while hidden).
 let rrDrawn = '';
 
-// The shown job's results; none while its detail has not arrived or has none.
+// The shown job's results, its ticket's Task checks aside (the progress strip's Plan step shows the
+// last one before the start); none while its detail has not arrived or has none.
 function reviewResultsShown(): ReviewResultRow[] {
   const results = shownDetail()?.review_results;
-  return Array.isArray(results) ? results : [];
+  return Array.isArray(results) ? results.filter((result) => result.step !== 'task_check') : [];
 }
 
 // A duration in seconds as "42 s", "3 min 5 s" or "1 h 2 min".

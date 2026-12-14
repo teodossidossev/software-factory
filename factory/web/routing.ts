@@ -352,7 +352,7 @@ function onClick(event: MouseEvent): void {
   }
   const clicked = targetOf(event.target);
   const target = clicked !== null
-    ? clicked.closest<HTMLElement>('[data-group],[data-cxtree],[data-tk],[data-tkimg],[data-tktab],[data-dep],[data-qact],[data-qtoggle],#limUp,#limDown,[data-run],[data-open],[data-ticket],[data-task],[data-expand],[data-back],[data-goto],[data-cfile],[data-changes],[data-fstep],[data-trow],[data-fold],[data-mode],[data-flat],[data-toggle],[data-act],[data-homenu],[data-dismiss],[data-settle],[data-lr],[data-lrpick],[data-copy-branch],[data-mr],[data-mrtab],[data-mrdiff],#stream li.e,#toast-close,#open-new-ticket,#open-digest,#open-stats,#open-goals')
+    ? clicked.closest<HTMLElement>('[data-group],[data-cxtree],[data-tk],[data-tkimg],[data-tktab],[data-dep],[data-qact],[data-qtoggle],#limUp,#limDown,[data-run],[data-open],[data-ticket],[data-task],[data-expand],[data-back],[data-goto],[data-cfile],[data-changes],[data-fstep],[data-trow],[data-fold],[data-mode],[data-flat],[data-toggle],[data-act],[data-homenu],[data-jobmenu],[data-dismiss],[data-settle],[data-lr],[data-lrpick],[data-round],[data-rounds],[data-everything],[data-mr],[data-mrtab],[data-mrdiff],#stream li.e,#toast-close,#open-new-ticket,#open-digest,#open-stats,#open-goals')
     : null;
   // The health details close on a click outside them, the More menu on a click outside it.
   if (clicked !== null && clicked.closest('#health-wrap') === null) {
@@ -368,6 +368,9 @@ function onClick(event: MouseEvent): void {
   }
   if (target?.dataset.homenu !== undefined) {
     setMoreMenu(!state.moreMenu);
+    return;
+  }
+  if (jobMenuClick(clicked, target)) {
     return;
   }
   if (target?.dataset.dismiss !== undefined) {
@@ -503,11 +506,8 @@ function onClick(event: MouseEvent): void {
   } else if (target.dataset.lrpick !== undefined) {
     // A comment's box: its native toggle stays; the choice follows what it shows.
     lastReviewPick(target.dataset.lrpick, target);
-  } else if (target.hasAttribute('data-copy-branch')) {
-    const job = shownJob();
-    if (job !== null) {
-      copyValue(`git checkout ${job.branch}`, byIdAs('checkout-text', 'textarea'), (text) => toast({ level: 'info', text: `${text} git checkout ${job.branch}` }));
-    }
+  } else if (target.dataset.round !== undefined || target.dataset.rounds !== undefined || target.dataset.everything !== undefined) {
+    roundsAct(target.dataset);
   } else if (target.matches('#stream li.e')) {
     ui.sel = entries().indexOf(target);
     markSel(false);
@@ -621,6 +621,9 @@ function onKey(event: KeyboardEvent): void {
   if (state.moreMenu && (event.key === 'ArrowDown' || event.key === 'ArrowUp') && target !== null && target.closest('.ho-more') !== null) {
     event.preventDefault();
     moreMenuKey(event);
+    return;
+  }
+  if (jobMenuKeys(event, target)) {
     return;
   }
   if (target?.id === 'vdiv' && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {

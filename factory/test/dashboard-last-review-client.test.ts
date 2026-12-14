@@ -320,7 +320,8 @@ test('job card (LR5-1): a waiting job counts the last review\'s comments shown, 
 
 // A Stream entry of the last review of iteration it.
 const lastReviewEntry = (k: string, it: number, comments: number, error: string | null = null) => ({ k, ts: '2026-11-01T10:06:00.000Z', it, who: 'claude', t: 'last_review', comments, error });
-const streamLine = (page: Page, k: string): FakeElement => page.$('stream').children.find((node) => (node as FakeElement).dataset.k === k) as FakeElement;
+// The entry's line in its round of the Stream (the round is open: the current one).
+const streamLine = (page: Page, k: string): FakeElement => page.$('stream').querySelectorAll('li.e').find((node) => node.dataset.k === k)!;
 
 test('Stream (LR5-3): a last review is one line, "Last review: N comments", without its comments; a click brings the panel of its iteration into view and focuses it, else a toast', async () => {
   const page = await openJob(detail(job(), view()), { detail: false }, [lastReviewEntry('4', 1, 2)]);

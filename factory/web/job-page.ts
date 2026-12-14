@@ -27,7 +27,7 @@ const hasDataset = (node: Element): node is HTMLElement => 'dataset' in node;
 function keepFocus(container: HTMLElement, work: () => void): void {
   const active = document.activeElement;
   const data: Readonly<DOMStringMap> = active !== null && active !== undefined && container.contains(active) && hasDataset(active) ? active.dataset ?? {} : {};
-  const name = ['act', 'goto', 'back', 'copyBranch', 'tk', 'tktab', 'homenu'].find((key) => data[key] !== undefined);
+  const name = ['act', 'goto', 'back', 'tk', 'tktab', 'homenu', 'jobmenu'].find((key) => data[key] !== undefined);
   work();
   if (name !== undefined) {
     const attribute = name.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
@@ -35,9 +35,24 @@ function keepFocus(container: HTMLElement, work: () => void): void {
   }
 }
 
-// ← Home or ← Board (Esc), the key, the title and the code of a stop; the switch Stream (s), Changes (N) (c)
-// and Merge request (m); the sentence with the state's dot, the iteration, the cost, the time and
-// the branch, which copies its checkout command.
+// The state in one or two words, beside the header's dot (its title has the whole sentence).
+const STATE_HEAD: Readonly<Record<JobState, string>> = {
+  starting: 'Starting', working: 'Working', awaiting_review: 'In review', needs_human: 'Waiting for you', paused: 'Paused', waiting_limit: 'Waiting for limits',
+  ready_for_human_review: 'Ready for you', handed_over: 'In your checkout', preparing_mr: 'Writing the MR', pushed: 'Pushed', aborted: 'Aborted', failed: 'Failed',
+};
+
+// The header's round and since when the job is in its state (its latest change to it, else its update).
+function roundLine(job: JobRow): string {
+  const change = [...(shownDetail()?.history ?? [])].reverse().find((entry) => 'to' in entry && entry.to === job.state);
+  const since = clock(change?.ts ?? job.updated_at);
+  return `Round ${shownIteration(job)}${since === '' ? '' : `, since ${since}`}`;
+}
+
+// Home › key or Board › key (back to the main view that opened the job, Esc too); the key and the
+// title with the code of a stop, and Job ▾ (Resume beside it while paused); the state's dot and word,
+// the round and since when, Ready around (while the job runs with an estimate), the cost, the time
+// since the start and the workspace, then what the ticket waits for; the progress strip; the switch
+// Stream (s), Changes N (c) and Merge request (m).
 function renderHead(): void {
   // The Review results section follows the shown job too: hidden at once for another job.
   renderReviewResults();
@@ -47,20 +62,23 @@ function renderHead(): void {
   }
   byId('job').className = `st-${job.state}`;
   // Back goes to the main view that opened the job (home.js back).
-  const backButton = button('btn back', ui.main === 'home' ? '← Home' : '← Board', { back: '' });
+  const crumbs = el('nav', 'crumbs');
+  crumbs.setAttribute('aria-label', 'Breadcrumb');
+  const backButton = button('linkish back', ui.main === 'home' ? 'Home' : 'Board', { back: '' });
   backButton.setAttribute('title', `Back to the ${ui.main === 'home' ? 'Home' : 'board'} (Esc)`);
+  crumbs.append(backButton, el('span', 'muted', '›'), el('span', '', job.ticket));
   const t1 = el('div', 't1');
   const title = el('span', 'title', titleOf(job));
   title.setAttribute('title', titleOf(job));
-  t1.append(el('span', 'key', job.ticket), wsChip(job.workspace), title);
+  t1.append(el('span', 'key', job.ticket), title);
   if (job.state === 'needs_human' && typeof job.error?.code === 'string') {
     t1.append(el('span', 'tag', job.error.code));
   }
-  const switcher = el('div', 'switch');
+  const switcher = el('div', 'switch tabs');
   switcher.setAttribute('role', 'tablist');
   switcher.setAttribute('aria-label', 'Job screens');
   const mrOk = mrAvailable();
-  for (const [screen, text, key] of [['stream', 'Stream', 's'], ['changes', typeof job.files === 'number' ? `Changes (${job.files})` : 'Changes', 'c'], ['mr', 'Merge request', 'm']] as const) {
+  for (const [screen, text, key] of [['stream', 'Stream', 's'], ['changes', typeof job.files === 'number' ? `Changes ${job.files}` : 'Changes', 'c'], ['mr', 'Merge request', 'm']] as const) {
     const tab = button(ui.screen === screen ? 'on' : '', `${text} `, { goto: screen });
     tab.setAttribute('role', 'tab');
     tab.setAttribute('aria-selected', String(ui.screen === screen));
@@ -75,19 +93,25 @@ function renderHead(): void {
     switcher.append(tab);
   }
   const tools = el('div', 'tools');
-  tools.append(switcher);
+  tools.append(...jobMenuControls(shownDetail()?.job ?? null));
   const running = RUNNING.includes(job.state);
   const t2 = el('div', 't2');
   const line = el('span', 'sentence');
-  line.append(el('span', 'dot'), document.createTextNode(headSentence(job)));
-  const branch = button('mono fs12 branch', job.branch, { copyBranch: '' });
-  branch.setAttribute('title', `Copy the checkout command: git checkout ${job.branch}`);
+  line.setAttribute('title', headSentence(job));
+  line.append(el('span', 'dot'), el('b', '', STATE_HEAD[job.state] ?? job.state));
+  t2.append(line, el('span', '', roundLine(job)));
+  const [from, to] = [clock(job.progress?.ready_from), clock(job.progress?.ready_to)];
+  if (running && from !== '' && to !== '') {
+    t2.append(el('span', '', `Ready around ${from === to ? from : `${from}–${to}`}`));
+  }
+  if (typeof job.cost_usd === 'number') {
+    t2.append(el('span', '', `${money(job.cost_usd)}${running ? ' so far' : ''}`));
+  }
   const end = running ? Date.now() : Date.parse(job.updated_at);
-  t2.append(line, el('span', '', `Iteration ${shownIteration(job)}${job.state === 'working' || job.state === 'starting' ? ' (running)' : ''}`),
-    el('span', '', `${money(job.cost_usd)}${running ? ' so far' : ''} (Claude, est.)`), el('span', '', `${dur(end - Date.parse(job.created_at))} elapsed`), branch);
+  t2.append(el('span', '', `${dur(end - Date.parse(job.created_at))} since the start`), wsChip(job.workspace));
   // What the ticket waits for, who waits for it, and a cycle it is part of.
   t2.append(...dependencyLines(keyOf(job), dependencyGraph(), 'span').lines);
-  keepFocus(byId('jhead'), () => byId('jhead').replaceChildren(backButton, t1, tools, t2, ...progressBlock(job, nowLine(job).what, false)));
+  keepFocus(byId('jhead'), () => byId('jhead').replaceChildren(crumbs, t1, tools, t2, progressStrip(job, shownDetail()), switcher));
 }
 
 // The job has its MR text (written at Clean): the Merge request screen applies.
@@ -277,9 +301,6 @@ function describeOutcome(action: string, result: unknown): Outcome {
   if (action === 'accept') {
     return { level: 'ok', text: `Accepted over the gate: the factory prepares the MR of iteration ${data.iteration} (state ${data.state}).` };
   }
-  if (action === 'simplify') {
-    return { level: 'ok', text: `Simplify: the Implementer applies the suggestions in iteration ${data.iteration} (state ${data.state}).` };
-  }
   if (action === 'settle') {
     const status = data.status === 'accepted_risk' ? 'accepted as a risk' : data.status === 'user_fix' ? 'to be fixed' : data.status;
     const waiting = Array.isArray(data.waiting) ? data.waiting : [];
@@ -319,7 +340,7 @@ function describeOutcome(action: string, result: unknown): Outcome {
 // The short words of a success, for the toast of the job page.
 const DONE_TEXT: Readonly<Record<string, string>> = {
   say: 'Message sent', quickfix: 'Quick fix sent', approve: 'Pushed', abort: 'Aborted', review: 'The review runs again', accept: 'The MR is being prepared', settle: 'Settled',
-  simplify: 'Simplify sent to the Implementer', archive: 'Archived', 'mr-create': 'Merge request opened', 'mr-merge': 'Merged', 'mr-status': 'MR status read',
+  archive: 'Archived', 'mr-create': 'Merge request opened', 'mr-merge': 'Merged', 'mr-status': 'MR status read',
   pause: 'Paused', resume: 'Resumed', restart: 'Restarted', handover: 'Handed over to your checkout', takeback: 'Taken back', 'handed-done': 'Your push is recorded',
   'merged-archive': 'Merged and archived',
   'suggestion-send': 'Suggestion sent', 'suggestion-dismiss': 'Suggestion dismissed',
@@ -654,7 +675,7 @@ function openConfirm(action: string): void {
   }
   const key = keyOf(job);
   state.confirm = { action, key };
-  byId('confirm-title').textContent = `${ACTION_LABELS[action]} ${key}?`;
+  byId('confirm-title').textContent = `${confirmWord(action, job)} ${key}?`;
   const host = job.mr_host?.host === 'gitlab' ? 'GitLab' : 'GitHub';
   const mrTitle = typeof detail.mr_title === 'string' ? detail.mr_title : '(the MR text\'s first line)';
   // The branch on origin that Approve pushes and the merge request comes from: a job that continues
@@ -676,9 +697,8 @@ function openConfirm(action: string): void {
       ? `Pushes branch ${pushed} to origin from your checkout: the factory's commit when you did not commit on the branch, else your commits on the job's base. Your uncommitted changes stay in your checkout and are not pushed.`
       : `Pushes branch ${pushed} to origin: the one commit the factory prepared at Clean, rebased onto ${onto}. Nothing is committed or rebased now; a tip edited by hand is refused unless pushed as it is.`,
     abort: `Ends the job on branch ${job.branch}: the Implementer session stops and queued messages are dropped. The branch and its worktree stay as they are.`,
-    archive: 'Archive the job: its worktree is removed and it leaves the board. The branch and its commits stay.',
+    archive: `Archives the job: its worktree is removed and ${job.ticket} leaves the board. The branch ${job.branch} and its commits stay.`,
     restart: `Starts ${job.ticket} again from its current Task file, as a new job on a fresh worktree and branch from ${job.base}. Thrown away: the Implementer session${job.state === 'paused' || job.state === 'needs_human' ? ' and its queued messages' : ''}, the worktree${typeof job.worktree === 'string' ? ` ${job.worktree}` : ''} with its uncommitted changes (unless kept below) and the branch ${job.branch}, deleted only when it has no commit beyond the base and was never pushed: otherwise nothing is touched and the restart is refused. The job's history is archived as sf reset does.`,
-    simplify: `Writes one Fix section “Simplify” with the suggestions below into the Task file; the Implementer applies them and the Claude review and the gate review the result as usual. The suggestions are recorded in the ledger as your choice, so a reviewer cannot ask for them back. It runs once per job.`,
     accept: job.stop_code === 'e2e_failed' || job.stop_code === 'e2e_unavailable'
       ? `Accepts iteration ${job.iteration} without passing e2e specs; the MR text records it under ### Checks.`
       : job.stop_group === 'tests'
@@ -694,7 +714,7 @@ function openConfirm(action: string): void {
       : `Overrides the Codex gate (${job.error?.code}): iteration ${job.iteration} goes on as after a clean gate. The factory commits it and rebases it onto ${job.base}, and the branch comes back to you to approve. The override is recorded in the job's history.`,
   };
   byId('confirm-text').textContent = texts[action] ?? null;
-  renderConfirmItems(action === 'simplify' || (action === 'accept' && job.stop_group === 'simplify') ? offeredSuggestions(detail)
+  renderConfirmItems(action === 'accept' && job.stop_group === 'simplify' ? offeredSuggestions(detail)
     : action === 'accept' ? gateLeftovers(detail) : null);
   byIdAs('discard', 'input').checked = false;
   byIdAs('as-is', 'input').checked = false;
@@ -743,14 +763,19 @@ function renderConfirmButton(): void {
   const discard = confirm.action === 'abort' && byIdAs('discard', 'input').checked;
   const ok = byId('confirm-ok');
   const job = state.detail?.job;
+  const word = job === undefined ? 'Abort' : confirmWord('abort', job);
   ok.textContent = confirm.action === 'mr-create' ? 'Create the merge request'
     : confirm.action === 'mr-merge' ? `Merge #${job?.mr?.number} into ${job?.base}`
-    : confirm.action === 'simplify' || confirm.action === 'archive' ? ACTION_LABELS[confirm.action]!
+    : confirm.action === 'archive' ? ACTION_LABELS[confirm.action]!
     : confirm.action === 'accept' ? (job?.stop_group === 'simplify' ? 'Skip and prepare the MR' : 'Accept and prepare the MR')
     : confirm.action === 'restart' ? (byIdAs('keep-files', 'input').checked ? 'Restart, keep the files' : 'Restart')
-    : confirm.action === 'approve' ? (byIdAs('as-is', 'input').checked ? 'Approve: push as it is' : 'Approve: push the branch') : discard ? 'Abort and discard the branch' : 'Abort, keep the worktree';
+    : confirm.action === 'approve' ? (byIdAs('as-is', 'input').checked ? 'Approve: push as it is' : 'Approve: push the branch') : discard ? `${word} and discard the branch` : `${word}, keep the worktree`;
   ok.className = confirm.action === 'abort' ? 'btn small danger' : 'btn small primary';
 }
+
+// The verb of a confirmation's title: Abort is Stop outside a stop (where the stop's own words say
+// Abort), every other action its label.
+const confirmWord = (action: string, job: JobRow): string => (action === 'abort' ? (job.state === 'needs_human' ? 'Abort' : 'Stop') : ACTION_LABELS[action] ?? action);
 
 function closeConfirm(): void {
   state.confirm = null;
@@ -775,14 +800,26 @@ function submitConfirm(): void {
   if (confirm.key !== state.key) {
     return;
   }
+  // The job may have moved on while the confirmation was open: its availability now decides.
+  const job = state.detail?.job ?? null;
+  const off = job === null || keyOf(job) !== confirm.key ? 'the job is not loaded.' : availability(confirm.action, job);
+  if (off !== '') {
+    setOutcome(confirm.key, { level: 'warn', text: `Not sent: ${off}` });
+    return;
+  }
   void run(confirm.action, confirm.key, confirm.action === 'abort' ? { discard } : confirm.action === 'restart' ? { keep_files: keepFiles } : asIs ? { as_is: true } : {});
 }
 
-// Send, and Tell it to go on ("Go on." for an empty box): the message box's text, once.
-function sendSay(goOn = false): void {
+// Whether the job offers Tell it to go on (its listed goon): then an empty box sends "Go on.".
+const goOnOffered = (job: JobRow | null): boolean => job !== null && listedActions(job).some((shown) => shown.action === 'goon');
+
+// Send (its button and Ctrl+Enter) and Tell it to go on: the message box's text, once; an empty box
+// sends "Go on." only where the job offers it.
+function sendSay(): void {
   const key = state.key;
+  const job = state.detail?.job ?? null;
   const text = byIdAs('msg', 'textarea').value;
-  if (key === null || (text.trim() === '' && !goOn) || availability('say', state.detail?.job ?? null) !== '') {
+  if (key === null || (text.trim() === '' && !goOnOffered(job)) || availability('say', job) !== '') {
     return;
   }
   void run('say', key, { message: text.trim() === '' ? 'Go on.' : text });
@@ -811,7 +848,7 @@ function act(action: string): void {
   }
   const key = keyOf(job);
   if (action === 'say' || action === 'goon') {
-    sendSay(action === 'goon');
+    sendSay();
   } else if (action === 'quickfix') {
     sendQuickFix();
   } else if (COMPOSER_ACTS.includes(action)) {
@@ -819,7 +856,11 @@ function act(action: string): void {
     composerAct(action, job);
   } else if (action === 'review-mr') {
     go(key, 'mr');
-  } else if (['abort', 'restart', 'approve', 'accept', 'simplify', 'mr-create', 'mr-merge', 'archive'].includes(action)) {
+  } else if (['abort', 'restart', 'approve', 'accept', 'mr-create', 'mr-merge', 'archive'].includes(action)) {
+    // The confirmation is the Stream's (the composer's): Job ▾ opens it from any screen.
+    if (ui.screen !== 'stream') {
+      go(key, 'stream');
+    }
     openConfirm(action);
   } else if (action === 'resume') {
     const message = byIdAs('msg', 'textarea').value;

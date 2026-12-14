@@ -321,6 +321,22 @@ interface JobDetail {
   explanation: ExplanationRecord | null;
   // Optional: older fixtures and pages hold details without it.
   last_review?: LastReviewView | null;
+  // The job's state changes (src/dashboard-payloads.ts stateHistory), only what the header reads: when
+  // the job entered its state. Optional: older fixtures hold details without it.
+  history?: Array<{ ts: string; to?: string }>;
+  // What the header's progress strip reads (src/dashboard-payloads.ts stepsFacts): the current
+  // iteration's gate level; per step handler whether it runs (null: not known) and the handlers running
+  // now; the current iteration's tests and e2e; whether the MR text's prompt came in this MR
+  // preparation; the automatic landing's ownership of this revision and its latest outcome.
+  // Optional: older fixtures hold details without it.
+  steps_facts?: {
+    gate_level: 'none' | 'light' | 'full' | null;
+    enabled: Record<'claude_review' | 'codex_gate' | 'tests' | 'e2e' | 'mr_text', boolean | null>;
+    active: string[];
+    checks: Record<'tests' | 'e2e', 'running' | 'passed' | 'failed' | 'unavailable' | 'accepted_failing' | null>;
+    mr_prompt: boolean;
+    landing: { ownership: 'owned' | 'free' | 'unresolved'; outcome: 'held' | 'refused' | 'updated' | null };
+  };
   // The unified results of the review steps' and the command steps' attempts
   // (src/review-results.ts ReviewResult), the ticket's Task checks too, in the order they started.
   // A command step's evidence opens through GET api/jobs/<ws>/<ticket>/evidence. Absent for a job
@@ -635,7 +651,8 @@ interface WorkspaceRow {
   digest: { track: boolean; my_work: boolean };
   // A vision page is stored (src/vision.ts): the card links vision/<name>.
   vision?: true;
-  // sf serve lands the workspace's ready jobs by itself (src/setup.ts WorkspaceRow.auto_land).
+  // sf serve lands the workspace's ready jobs by itself (src/setup.ts WorkspaceRow.auto_land): the
+  // job page's last step is Landing, else Merge request.
   auto_land?: true;
 }
 

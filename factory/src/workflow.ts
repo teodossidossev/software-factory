@@ -20,9 +20,10 @@
 // step or an earlier insert, inserts after the same anchor in declaration order, each followed at
 // once by the inserts anchored on it; planning.task_check sets the plan check's policy on the
 // template's task_check planning stage, field by field (a provider's model and effort each),
-// planning.plan_revision the plan revision's patch on its plan_revision stage, field by field, and
+// planning.plan_revision the plan revision's patch on its plan_revision stage, field by field,
 // planning.approval the plan approval's mode on its approval stage (required is refused for the
-// factory's own workspace, FACTORY_WORKSPACE, whose approval stays advisory).
+// factory's own workspace, FACTORY_WORKSPACE, whose approval stays advisory) and planning.request
+// the plan source on its request stage.
 //
 // A Task's overrides (src/task-workflow.ts) patch the result as a third layer: each sets one field
 // of a step of the effective flow, an inserted one too, and is cited by its one-based entry. Every
@@ -41,7 +42,7 @@ import { checkDecisionBindings } from './workflow-decision-policy.js';
 import { checkWorkflow, type Path, type Problem } from './workflow-graph.js';
 import {
   APPROVAL_POLICY_FIELDS, APPROVAL_STAGE, approvalMode, effectiveWorkflowSchema, type Group, isGroup, type Node, overlaySchema, PATCH_FIELDS, PLAN_REVISION_POLICY_FIELDS,
-  PLAN_REVISION_STAGE, type Step, TASK_CHECK_STAGE, type Template, TEMPLATE_ONLY_FIELDS, templateSchema,
+  PLAN_REVISION_STAGE, planningSource, REQUEST_POLICY_FIELDS, REQUEST_STAGE, type Step, TASK_CHECK_STAGE, type Template, TEMPLATE_ONLY_FIELDS, templateSchema,
 } from './workflow-schema.js';
 import { FACTORY_WORKSPACE } from './workspace-engine.js';
 
@@ -439,11 +440,12 @@ function merge(root: Template, overlay: Source, provenance: WeakMap<object, Prov
       }
     }
   }
-  // The plan revision's patch onto the template's plan_revision stage and the plan approval's mode onto
-  // its approval stage, by stage ID, field by field, each cited at its overlay field; no such stage is
-  // refused at planning.plan_revision or planning.approval.
+  // The plan revision's patch onto the template's plan_revision stage, the plan approval's mode onto
+  // its approval stage and the plan source onto its request stage, by stage ID, field by field, each
+  // cited at its overlay field; no such stage is refused at planning.plan_revision, .approval or .request.
   const stagePatches: Array<[string, Record<string, unknown> | undefined, readonly string[]]> = [
     [PLAN_REVISION_STAGE, value.planning?.plan_revision, PLAN_REVISION_POLICY_FIELDS], [APPROVAL_STAGE, value.planning?.approval, APPROVAL_POLICY_FIELDS],
+    [REQUEST_STAGE, value.planning?.request, REQUEST_POLICY_FIELDS],
   ];
   for (const [id, patch, fields] of stagePatches) {
     const stage = patch === undefined ? undefined : root.planning?.stages.find((item) => item.id === id);
@@ -770,11 +772,11 @@ export async function loadWorkflow(workspace: string, configRoot: string = confi
 
 // The workflow as YAML: two-space indents, no line wrapping, mapping keys sorted, except that
 // planning, the stages before the job, comes right before flow. The approval stage states its
-// effective mode (approvalMode), the default included.
+// effective mode (approvalMode) and the request stage its plan source (planningSource), defaults included.
 export function workflowYaml(workflow: Template): string {
-  const planning = workflow.planning === undefined ? undefined : {
-    ...workflow.planning, stages: workflow.planning.stages.map((stage) => (stage.id === APPROVAL_STAGE ? { ...stage, mode: approvalMode(workflow) } : stage)),
-  };
+  const effective = (stage: NonNullable<Template['planning']>['stages'][number]): typeof stage => (stage.id === APPROVAL_STAGE ? { ...stage, mode: approvalMode(workflow) }
+    : stage.id === REQUEST_STAGE ? { ...stage, planning_source: planningSource(workflow) } : stage);
+  const planning = workflow.planning === undefined ? undefined : { ...workflow.planning, stages: workflow.planning.stages.map(effective) };
   const doc = new Document(planning === undefined ? workflow : { ...workflow, planning }, { sortMapEntries: true });
   const root = doc.contents;
   if (isMap(root)) {

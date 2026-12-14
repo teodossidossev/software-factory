@@ -21,6 +21,8 @@ import { sessionFile } from '../src/planner-session.js';
 import { CheckStore } from '../src/task-check.js';
 import { proposalId } from '../src/task-check-output.js';
 import { taskSha256, writeTask } from '../src/task-file.js';
+import { renderJiraPlan } from '../src/jira-plan.js';
+import { saveRegistry } from '../src/registry.js';
 import { TicketHistory } from '../src/ticket-history.js';
 import { markerPath, writeMarker } from '../src/update.js';
 import { act, fetchRaw, openStream } from './support/dashboard-client.js';
@@ -180,8 +182,14 @@ test('checkArgs: string flag values; <workspace> and <ticket> checked as names, 
   assert.throws(() => checkArgs(COMMANDS.planApprove, ['app', 'T-1', '--proposal', proposal]), usage('--proposal needs --sha256.'));
   assert.throws(() => checkArgs(COMMANDS.planApprove, ['app']), usage('plan approve needs <workspace> <ticket> [--sha256 <sha256>] [--proposal <sha256>].'));
   assert.throws(() => checkArgs(COMMANDS.coordinatorWaitRequest, ['--timeout', 'soon']), usage('--timeout must be a whole number.'));
-  // A one-word group says its one word.
-  assert.throws(() => cliCommand(['plan']), usage('plan needs approve.'));
+  // A group says its words.
+  assert.throws(() => cliCommand(['plan']), usage('plan needs approve or refresh.'));
+  assert.equal(cliCommand(['plan', 'refresh', 'app', 'T-1'])?.command, COMMANDS.planRefresh);
+  assert.deepEqual(checkArgs(COMMANDS.planRefresh, ['app', 'ABC-1']).args, ['app', 'ABC-1']);
+  assert.throws(() => checkArgs(COMMANDS.planRefresh, ['app']), usage('plan refresh needs <workspace> <ticket>.'));
+  assert.throws(() => checkArgs(COMMANDS.planRefresh, ['app', 'ABC-1', '--sha256', 'a'.repeat(64)]), usage('plan refresh needs <workspace> <ticket>.'));
+  assert.throws(() => checkArgs(COMMANDS.planRefresh, ['app!', 'ABC-1']), { code: 'invalid_name' });
+  assert.throws(() => checkArgs(COMMANDS.planRefresh, ['app', 'ABC 1']), { code: 'invalid_ticket' });
   assert.throws(() => cliCommand(['plan', 'reject']), usage('unknown plan command "reject".'));
   assert.equal(cliCommand(['plan', 'approve', 'app', 'T-1'])?.command, COMMANDS.planApprove);
 });
@@ -362,7 +370,70 @@ test('sf plan approve: the saved revision, once per sha256 (a repeat keeps the f
     // sf plan alone: its one word.
     const group = await runCli(env, ['plan']);
     assert.equal(group.code, 2);
-    assert.match(group.stderr, /^sf: plan needs approve\./);
+    assert.match(group.stderr, /^sf: plan needs approve or refresh\./);
+  } finally {
+    stream.close();
+    await stop(served);
+  }
+});
+
+test('sf plan refresh: the saved Jira source read again over the version it starts from; changed and unchanged; A to B to A leaves an approval of A stale; refusals; only a change tells the pages', E2E, async () => {
+  const env = await newEnv('commands-plan-refresh');
+  const repo = await newRepo(env, 'commands-plan-refresh-repo', false);
+  const site = 'example.atlassian.net';
+  const hook = join(env.home, 'allow.sh');
+  await writeFile(hook, '#!/bin/sh\ncat > /dev/null\n', { mode: 0o755 });
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, issue_import: { on: true, prefixes: ['ABC'], site, hook } } } }, env.config);
+  const workspace = { name: 'app', readCheckout: repo, workCheckout: repo };
+  await writeTask(workspace, 'ABC-1', renderJiraPlan('ABC-1', site, 'main', { title: 'Old', request: 'Old.\n' }), new JobStore(env.state), { createOnly: true, refreshJira: true });
+  await putTask(env, repo, 'P-1', 'A planner Task');
+  const path = join(repo, '.software-factory', 'ABC-1.md');
+  const get = { tool: 'mcp__atlassian__getJiraIssue', input: { cloudId: site, issueIdOrKey: 'ABC-1', fields: ['*all'], expand: 'names' }, result: JSON.stringify({ key: 'ABC-1', fields: { summary: 'Export' }, names: { summary: 'Summary' } }) };
+  const issue = (description: string) => ({ output: { found: true, problem: '', title: 'Export', description, comments: [], attachments: [] }, probes: [get] });
+  await writeFile(join(env.home, 'fake-issue.json'), JSON.stringify({ issues: [issue('A.'), issue('A.'), issue('B.'), issue('A.')] }));
+  const served = await serve(env);
+  const stream = await openStream(new URL('api/stream', served.dashboard!));
+  try {
+    await stream.next('tickets');
+    const ticketEvents = (): number => stream.events.filter((event) => event.event === 'tickets').length;
+    const refresh = async (): Promise<{ stdout: string; text: string }> => {
+      const result = await runCli(env, ['plan', 'refresh', 'app', 'ABC-1']);
+      assert.equal(result.code, 0, result.stderr);
+      return { stdout: result.stdout, text: await readFile(path, 'utf8') };
+    };
+    // Old to A: changed, the pages told.
+    let before = ticketEvents();
+    const first = await refresh();
+    assert.equal(first.stdout, `changed: true\nsha256: ${taskSha256(first.text)}\njira_points: null\nJira plan refreshed.\n`);
+    assert.ok(first.text.includes('A.') && !first.text.includes('Old.'), first.text);
+    await stream.seen('tickets', () => ticketEvents() > before);
+    const approved = await runCli(env, ['plan', 'approve', 'app', 'ABC-1', '--sha256', taskSha256(first.text)]);
+    assert.equal(approved.code, 0, approved.stderr);
+    // A again: unchanged, the same bytes, no page told.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    before = ticketEvents();
+    const same = await refresh();
+    assert.equal(same.stdout, `changed: false\nsha256: ${taskSha256(first.text)}\njira_points: null\nJira plan unchanged.\n`);
+    assert.equal(same.text, first.text);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(ticketEvents(), before, 'an unchanged refresh tells no page');
+    // B, then A again: a new revision, so the approval of the first A is stale.
+    const b = await refresh();
+    const again = await refresh();
+    assert.notEqual(b.text, first.text);
+    assert.equal(again.text.replace(/jira_(revision|snapshot_sha256): .*\n/g, ''), first.text.replace(/jira_(revision|snapshot_sha256): .*\n/g, ''));
+    assert.notEqual(taskSha256(again.text), taskSha256(first.text));
+    const stale = await runCli(env, ['plan', 'approve', 'app', 'ABC-1', '--sha256', taskSha256(first.text)]);
+    assert.equal(stale.code, 1);
+    assert.match(stale.stderr, /changed since the revision you reviewed/);
+    // Refused: a planner Task, a missing Task, an unregistered workspace (exit 1), a wrong count (exit 2); no further read.
+    for (const [args, message] of [[['app', 'P-1'], /This Task has no saved Jira source\./], [['app', 'ABC-404'], /does not exist/], [['other', 'ABC-1'], /not registered/]] as const) {
+      const refused = await runCli(env, ['plan', 'refresh', ...args]);
+      assert.equal(refused.code, 1, args.join(' '));
+      assert.match(refused.stderr, message, args.join(' '));
+    }
+    assert.equal((await runCli(env, ['plan', 'refresh', 'app'])).code, 2);
+    assert.equal((await readFile(join(env.home, 'fake-issue.log'), 'utf8')).trim().split('\n').length, 4);
   } finally {
     stream.close();
     await stop(served);

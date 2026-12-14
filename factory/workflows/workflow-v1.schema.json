@@ -967,6 +967,19 @@
                 }
               },
               "additionalProperties": false
+            },
+            "request": {
+              "type": "object",
+              "properties": {
+                "planning_source": {
+                  "type": "string",
+                  "enum": [
+                    "planner",
+                    "jira"
+                  ]
+                }
+              },
+              "additionalProperties": false
             }
           },
           "additionalProperties": false

@@ -71,7 +71,7 @@ test('setup: workspaces, add with the CLI rules, remove and its live-job guard',
   const repo = await newRepo(env, 'setup-ws-repo', true);
   const jobs = new JobStore(env.state);
   const setup = setupOf(env.config, jobs);
-  assert.deepEqual(await setup.workspaces(), [{ name: 'app', path: repo, liveJobs: 0, problem: null, handoff: null, color: 'teal', app: 'app', description: null, derived_description: 'hello', digest: { track: false, my_work: false } }]);
+  assert.deepEqual(await setup.workspaces(), [{ name: 'app', path: repo, liveJobs: 0, problem: null, handoff: null, color: 'teal', app: 'app', description: null, derived_description: 'hello', digest: { track: false, my_work: false }, planning_source: 'planner', planning_problem: null }]);
 
   // The CLI's rules: the name pattern, an absolute path, an existing Git work tree root, no duplicate.
   assert.match(await refused(setup.addWorkspace('Bad', repo), 'invalid_name'), /workspace name must be/);
@@ -87,12 +87,12 @@ test('setup: workspaces, add with the CLI rules, remove and its live-job guard',
   // Added: the real path, read and work alike, and the CLI's registry sees it.
   const second = await newRepo({ ...env, config: join(temp, 'setup-ws-other') }, 'setup-ws-second', false);
   const added = await setup.addWorkspace('second', `${second}/`);
-  assert.deepEqual(added, { name: 'second', path: second, liveJobs: 0, problem: null, handoff: null, color: 'orange', app: 'second', description: null, derived_description: 'hello', digest: { track: false, my_work: false } });
+  assert.deepEqual(added, { name: 'second', path: second, liveJobs: 0, problem: null, handoff: null, color: 'orange', app: 'second', description: null, derived_description: 'hello', digest: { track: false, my_work: false }, planning_source: 'planner', planning_problem: null });
   assert.deepEqual((await loadRegistry(env.config)).workspaces.second, { read_checkout: second });
   assert.deepEqual((await setup.workspaces()).map((row) => row.name), ['app', 'second']);
   // The workspace's own hand-over setting (SF-083): stored in the registry and shown in the row.
   const third = await newRepo({ ...env, config: join(temp, 'setup-ws-third-config') }, 'setup-ws-third', false);
-  assert.deepEqual(await setup.addWorkspace('third', third, { handoff: 'off' }), { name: 'third', path: third, liveJobs: 0, problem: null, handoff: 'off', color: 'olive', app: 'third', description: null, derived_description: 'hello', digest: { track: false, my_work: false } });
+  assert.deepEqual(await setup.addWorkspace('third', third, { handoff: 'off' }), { name: 'third', path: third, liveJobs: 0, problem: null, handoff: 'off', color: 'olive', app: 'third', description: null, derived_description: 'hello', digest: { track: false, my_work: false }, planning_source: 'planner', planning_problem: null });
   assert.deepEqual((await loadRegistry(env.config)).workspaces.third, { read_checkout: third, handoff: 'off' });
   assert.deepEqual((await setup.workspaces()).map((row) => [row.name, row.handoff]), [['app', null], ['second', null], ['third', 'off']]);
   await setup.removeWorkspace('third');
@@ -150,7 +150,7 @@ test('setup (SF-103): add with the digest fields; edit keeps the name and the ke
   await saveRegistry(registry, env.config);
   const edit = { path: repo, description: 'The shop\'s backend.', app: 'shop', handoff: 'default' as const, color: 'auto' as const, digest: { track: true, my_work: true } };
   const row = await setup.editWorkspace('app', edit);
-  assert.deepEqual(row, { name: 'app', path: repo, liveJobs: 0, problem: null, handoff: null, color: 'teal', app: 'shop', description: 'The shop\'s backend.', derived_description: 'hello', digest: { track: true, my_work: true } });
+  assert.deepEqual(row, { name: 'app', path: repo, liveJobs: 0, problem: null, handoff: null, color: 'teal', app: 'shop', description: 'The shop\'s backend.', derived_description: 'hello', digest: { track: true, my_work: true }, planning_source: 'planner', planning_problem: null });
   assert.deepEqual((await loadRegistry(env.config)).workspaces.app, { read_checkout: repo, work_checkout: repo, rules_skip: ['docs/**'], description: 'The shop\'s backend.', app: 'shop', digest: { track: true, my_work: true } });
   // The label: a text sets it trimmed, an absent label keeps it, too long is refused with nothing
   // written, "" removes it.
@@ -236,7 +236,7 @@ test('setup: tickets lists the Task files without a live job; createTicket write
   assert.equal(await defaultBranch(repo), 'main');
 
   const created = await setup.createTicket({ workspace: 'app', ticket: 'T-1', title: '  Add a thing  ', request: 'Please add\nthe thing.' });
-  assert.deepEqual(created, { workspace: 'app', ticket: 'T-1', path: '.software-factory/T-1.md', base: 'main' });
+  assert.deepEqual(created, { workspace: 'app', ticket: 'T-1', path: '.software-factory/T-1.md', base: 'main', planning_source: 'planner' });
   assert.equal(await readFile(join(repo, '.software-factory', 'T-1.md'), 'utf8'), draftContent('T-1', 'Add a thing', 'main'));
   // The user's words are kept for the conversation in the state directory, not in the repository.
   assert.equal(await readFile(join(env.state, 'requests', 'app', 'T-1.md'), 'utf8'), 'Please add\nthe thing.');

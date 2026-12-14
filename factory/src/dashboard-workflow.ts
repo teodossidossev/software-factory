@@ -28,8 +28,9 @@ import { configDir, loadRegistry, WORKSPACE_NAME_PATTERN, type WorkspaceEntry } 
 import { type LoadedWorkflow, loadWorkflow, WorkflowError } from './workflow.js';
 import { isBackward, place } from './workflow-graph.js';
 import {
-  APPROVAL_POLICY_FIELDS, APPROVAL_STAGE, type Cap, type CapSetting, DEFAULT_APPROVAL_MODE, type EffectivePlanningStage, type FLOORS, isGroup, type Limits, type Node, PATCH_FIELDS,
-  PLAN_REVISION_POLICY_FIELDS, PLAN_REVISION_STAGE, type PlanRevisionPatch, type Planning, type Predicate, type Status, type Step, TASK_CHECK_POLICY_FIELDS, TASK_CHECK_STAGE, type Template,
+  APPROVAL_POLICY_FIELDS, APPROVAL_STAGE, type Cap, type CapSetting, DEFAULT_APPROVAL_MODE, DEFAULT_PLANNING_SOURCE, type EffectivePlanningStage, type FLOORS, isGroup, type Limits, type Node, PATCH_FIELDS,
+  PLAN_REVISION_POLICY_FIELDS, PLAN_REVISION_STAGE, type PlanRevisionPatch, type Planning, type Predicate, REQUEST_POLICY_FIELDS, REQUEST_STAGE, type Status, type Step, TASK_CHECK_POLICY_FIELDS,
+  TASK_CHECK_STAGE, type Template,
 } from './workflow-schema.js';
 
 // A group: its kind, a parallel group's join rule (null for a sequential one) and the group it is
@@ -146,6 +147,9 @@ export type WorkflowViewPlanningStage = {
   // The plan approval's mode for the workspace, advisory or required, from the overlay or the default
   // (the approval stage only, null elsewhere; setting always null).
   approval_mode: WorkflowViewPolicyValue | null;
+  // The plan source for the workspace, planner or jira, from the overlay or the default (the request
+  // stage only, null elsewhere; setting always null).
+  planning_source: WorkflowViewPolicyValue | null;
 };
 
 // One value of the plan revision's policy and where it comes from (src/plan-revision-settings.ts's
@@ -507,14 +511,16 @@ function nodeDefinition(value: Node): Definition {
 }
 
 // The Definition pane's document: the limits, the plan check's declared policy, the plan
-// revision's declared patch and the plan approval's declared mode (declaredPolicy, declaredRevision,
-// as planning.task_check, planning.plan_revision and planning.approval, when the overlay sets them), the flow (stepDefinition), the transitions, and
+// revision's declared patch, the plan approval's declared mode and the plan source (declaredPolicy, declaredRevision,
+// as planning.task_check, planning.plan_revision, planning.approval and planning.request, when the overlay sets them), the flow (stepDefinition), the transitions, and
 // the bindings as their names, kinds and handlers (no action settings, no command bodies or credentials).
 function definition(workflow: Template, edges: WorkflowViewTransition[], shownLimits: WorkflowViewLimits): Definition {
   const { executors = {}, actions = {}, commands = {} } = workflow.bindings;
   const approvalMode = workflow.planning?.stages.find((stage) => stage.id === APPROVAL_STAGE)?.mode;
+  const source = workflow.planning?.stages.find((stage) => stage.id === REQUEST_STAGE)?.planning_source;
   const declared = Object.entries({
     [TASK_CHECK_STAGE]: declaredPolicy(workflow.planning), [PLAN_REVISION_STAGE]: declaredRevision(workflow.planning), [APPROVAL_STAGE]: approvalMode === undefined ? undefined : { mode: approvalMode },
+    [REQUEST_STAGE]: source === undefined ? undefined : { planning_source: source },
   }).filter(([, value]) => value !== undefined);
   return {
     schema_version: workflow.schema_version,
@@ -629,6 +635,10 @@ const TASK_CHECK_PATHS: readonly string[] = TASK_CHECK_POLICY_FIELDS.flatMap((fi
   .map((field) => `planning.${TASK_CHECK_STAGE}.${field}`);
 const PLAN_REVISION_PATHS = PLAN_REVISION_POLICY_FIELDS.map((field) => `planning.${PLAN_REVISION_STAGE}.${field}`);
 const APPROVAL_PATHS = APPROVAL_POLICY_FIELDS.map((field) => `planning.${APPROVAL_STAGE}.${field}`);
+const REQUEST_PATHS = REQUEST_POLICY_FIELDS.map((field) => `planning.${REQUEST_STAGE}.${field}`);
+const OVERLAY_PATHS: Readonly<Record<string, readonly string[]>> = {
+  [TASK_CHECK_STAGE]: TASK_CHECK_PATHS, [PLAN_REVISION_STAGE]: PLAN_REVISION_PATHS, [APPROVAL_STAGE]: APPROVAL_PATHS, [REQUEST_STAGE]: REQUEST_PATHS,
+};
 
 // The plan revision's patch the plan_revision stage declares (the overlay merged it), as the
 // Definition pane shows it under planning.plan_revision: a model through modelOrNull, an effort
@@ -657,7 +667,8 @@ function revisionPolicyOf(stage: EffectivePlanningStage, entry: WorkspaceEntry, 
 // registry entry's), kept when the revision is off, its loop enabled as the revision is; any other
 // cap, or no value, gives null and a loop that is off. The task_check stage carries the plan check's
 // policy for the workspace (policyOf), the plan_revision stage the revision's (revisionPolicyOf), the
-// approval stage the plan approval's mode (the overlay's, else the default), each with its overlay paths.
+// approval stage the plan approval's mode and the request stage the plan source (each the overlay's,
+// else the default), each with its overlay paths.
 // The planning is described only: nothing here runs it.
 function planningOf(planning: Planning, entry: WorkspaceEntry, settings: WorkflowCheckSettings): WorkflowViewPlanning {
   const revisionStage = planning.stages.find((stage) => stage.id === PLAN_REVISION_STAGE);
@@ -677,9 +688,10 @@ function planningOf(planning: Planning, entry: WorkspaceEntry, settings: Workflo
       records: (stage.records ?? []).map(({ name, writers }) => ({ name, writers: [...writers] })),
       loop: stage.loop === undefined ? null : loopOf(stage.loop),
       policy: stage.id === TASK_CHECK_STAGE ? policyOf(stage, settings) : null,
-      overlay_paths: stage.id === TASK_CHECK_STAGE ? [...TASK_CHECK_PATHS] : stage.id === PLAN_REVISION_STAGE ? [...PLAN_REVISION_PATHS] : stage.id === APPROVAL_STAGE ? [...APPROVAL_PATHS] : [],
+      overlay_paths: Object.hasOwn(OVERLAY_PATHS, stage.id) ? [...OVERLAY_PATHS[stage.id]!] : [],
       revision_policy: stage.id === PLAN_REVISION_STAGE ? revision! : null,
       approval_mode: stage.id === APPROVAL_STAGE ? { value: stage.mode ?? DEFAULT_APPROVAL_MODE, from: stage.mode !== undefined ? 'overlay' : 'default', setting: null } : null,
+      planning_source: stage.id === REQUEST_STAGE ? { value: stage.planning_source ?? DEFAULT_PLANNING_SOURCE, from: stage.planning_source !== undefined ? 'overlay' : 'default', setting: null } : null,
     })),
   };
 }

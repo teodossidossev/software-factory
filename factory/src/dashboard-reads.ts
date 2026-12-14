@@ -27,6 +27,7 @@ import { WORKSPACE_NAME_PATTERN } from './registry.js';
 import { skillsForClients, skillsView, skillText } from './skills.js';
 import { STATS_DAYS, type StatsDays } from './stats.js';
 import { type CheckMode, type CheckRecord, type CheckVerdict, recordMode, recordVerdict } from './task-check.js';
+import { jiraSourceOf } from './jira-plan.js';
 import { readVisionPage, VISION_PAGE_CSP } from './vision.js';
 import { followLines } from './watch.js';
 
@@ -502,7 +503,8 @@ export function readHandlers(ctx: DashboardContext) {
     }
     sendJson(res, 200, {
       ticket: await ticketEntry(row, checks),
-      task: { text: file.text, sha256: file.sha256 },
+      // jira_source: the Jira plan's saved source (src/jira-plan.ts), null for a planner Task.
+      task: { text: file.text, sha256: file.sha256, jira_source: jiraSourceOf(file.text) },
       plan: planOf(file.text, row),
       check,
       check_rounds: records.length,

@@ -32,7 +32,7 @@ import {
 } from './dashboard.js';
 import { FactoryError } from './errors.js';
 import { currentExplanation, Explainer, explanationLines } from './explain.js';
-import { importIssue } from './issue-import.js';
+import { issueImporter } from './planning-source.js';
 import { Execution, type ExecutionOptions, MERGED_EVERY_MS, MERGED_FIRST_MS, type Retired, type StateListener } from './execution.js';
 import { startFindingsRefresh } from './findings-checklist.js';
 import { checkForgeToken, chooseForge, forgeSettings } from './forge.js';
@@ -182,9 +182,9 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
   const execution = new Execution(config, (name) => resolveWorkspace(name), onStateChange, handbook.text, { ...executionOptions(config, tests), archiveTicket });
   // The tickets' history: New ticket and Save (Setup) and write_task (the MCP server) record the Task file's writes.
   const history = new TicketHistory(config.stateDir);
-  // The start screen of the dashboard: the registry and the Task files, under the Execution's lock. A finished
-  // job leaves with its Task file through the lock's scope, in the ticket action's acquisition.
-  const setup = new Setup({ configDir: configDir(), jobs, exclusive: (work) => execution.exclusive(work), history, handoffDefault: config.handoff });
+  // The start screen: the registry and the Task files under the Execution's lock (a finished job leaves with its Task file in the action's acquisition); one issue read for Fill, Jira Create and Refresh.
+  const importer = issueImporter({ configDir: configDir(), claudePath: config.claudePath, model: config.reviewModel });
+  const setup = new Setup({ configDir: configDir(), jobs, exclusive: (work) => execution.exclusive(work), history, handoffDefault: config.handoff, importer, withTicket: (w, t, work) => runQueue.withTicket(w, t, work) });
   // The morning digest (Generate now, sf digest --now; a scheduled one is notified with its counts), then
   // its timer and the daily worklog's, with the Worklog service (src/serve-timers.ts).
   const digests = new Digests({
@@ -345,7 +345,7 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
       dashboard = await startDashboard(dashboardPort, config.stateDir, jobs, execution, setup, {
         gate: config.gate.on, checks, queue: runQueue, onWorkspacesChanged: () => void autoChecks?.rereadWorkspaces(), digests, worklog: timers.worklog, remoteOrigins, remoteLogins, remotePort, workflowEditor: { config, configRoot: configDir() },
         planner: { start: (w, t, result) => startPlanner(w, t, sessionDeps, result), session: (w, t) => plannerSession(w, t, sessionDeps), stop: (w, t) => stopPlanner(w, t, sessionDeps) },
-        issues: { import: (w, t) => importIssue(w, t, { configDir: configDir(), claudePath: config.claudePath, model: config.reviewModel }) },
+        issues: importer,
         ...(healthMonitor !== undefined ? { health: healthMonitor } : {}),
         ...(prototypes !== undefined ? { prototypes } : {}),
       });

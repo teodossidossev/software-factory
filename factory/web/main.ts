@@ -281,7 +281,9 @@ function dropFillEstimate(): void {
 // the issue's text, after the words already typed with a blank line between. Only Create creates
 // the ticket. A workflow workspace's answer has jira_points (null without an estimate): it fills
 // nothing when the form's pair changed while it was read (FILL_STALE), else its estimate is the
-// one Create sends, said after the status; a Fill drops the previous estimate when it starts.
+// one Create sends, said after the status; a Fill drops the previous estimate when it starts. In a
+// Jira workspace every answer, with or without jira_points, is checked so: the preview never shows
+// an earlier pair's issue.
 async function fillTicketFromIssue(): Promise<void> {
   const workspace = byIdAs('ticket-workspace', 'select').value;
   const key = byIdAs('ticket-key', 'input').value.trim();
@@ -295,6 +297,11 @@ async function fillTicketFromIssue(): Promise<void> {
   noteTicketPair();
   ticketFill.estimate = null;
   const generation = ticketFill.generation;
+  // Whether the form's pair or generation is no longer the one this Fill read for.
+  const stale = (): boolean => {
+    noteTicketPair();
+    return ticketFill.workspace !== workspace || ticketFill.key !== key || ticketFill.generation !== generation;
+  };
   let estimate: FillEstimate | null = null;
   const result = await setupRequest('ticket-fill', `api/tickets/${jobPath(`${workspace}/${key}`)}/import`, {}, 'ticket-status', (data): Outcome => {
     const images = fieldOf(data, 'images');
@@ -302,11 +309,10 @@ async function fillTicketFromIssue(): Promise<void> {
     const them = count === 1 ? 'it' : 'them';
     const note = count > 0 ? ` The issue has ${counted(count, 'image')} the factory cannot attach: the request lists ${them}; paste ${them} into this form or on the ticket's page.` : '';
     const text = `Filled from ${key}: read the title and the request, then create the ticket.${note}`;
-    if (!isRecord(data) || !Object.hasOwn(data, 'jira_points')) {
+    if (!isRecord(data) || (!Object.hasOwn(data, 'jira_points') && !ticketFormJira())) {
       return { level: 'ok', text };
     }
-    noteTicketPair();
-    if (ticketFill.workspace !== workspace || ticketFill.key !== key || ticketFill.generation !== generation) {
+    if (stale()) {
       return { level: 'error', text: FILL_STALE };
     }
     const [issue, raw, points] = ['issue', 'raw', 'points'].map((name) => fieldOf(data.jira_points, name));
@@ -317,6 +323,13 @@ async function fillTicketFromIssue(): Promise<void> {
     return { level: 'ok', text: `${text} ${typeof points === 'number' ? `Jira estimate ${issue}: ${raw} → ${points} points.` : `Jira estimate ${issue}: ${raw} points. Split this ticket.`}` };
   });
   if (result === undefined) {
+    return;
+  }
+  // A Jira workspace's Fill is a read-only preview: Create reads the issue again (planning-source.js).
+  if (ticketFormJira()) {
+    if (!stale()) {
+      previewJiraFill(result);
+    }
     return;
   }
   ticketFill.estimate = estimate;
@@ -424,7 +437,10 @@ function init(): void {
   // Fill from the issue: the typed key's issue fills the title and the request; a change of the
   // form's workspace or key drops the estimate of an earlier Fill.
   byId('ticket-fill').addEventListener('click', () => void fillTicketFromIssue());
-  byId('ticket-workspace').addEventListener('change', noteTicketPair);
+  byId('ticket-workspace').addEventListener('change', () => {
+    noteTicketPair();
+    renderTicketSource();
+  });
   byId('ticket-key').addEventListener('input', noteTicketPair);
   // The Morning digest section: typed values stay until saved.
   byId('digest-form').addEventListener('submit', (event) => {

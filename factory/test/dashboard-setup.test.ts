@@ -48,7 +48,7 @@ test('dashboard setup: the reads, the method rules per path and the token; nothi
     assert.equal(workspaces.headers['content-security-policy'], CSP);
     // SF-103: the hand-over default and the morning digest's settings at the top level; each row its app, description, derived description and switches.
     assert.deepEqual(JSON.parse(workspaces.body), {
-      workspaces: [{ name: 'app', path: '/srv/app', liveJobs: 1, problem: null, handoff: null, color: 'teal', app: 'app', description: null, derived_description: null, digest: { track: false, my_work: false } }, { name: 'web', path: '/srv/web', liveJobs: 0, problem: null, handoff: null, color: 'purple', app: 'web', description: null, derived_description: null, digest: { track: false, my_work: false } }],
+      workspaces: [{ name: 'app', path: '/srv/app', liveJobs: 1, problem: null, handoff: null, color: 'teal', app: 'app', description: null, derived_description: null, digest: { track: false, my_work: false }, planning_source: 'planner', planning_problem: null }, { name: 'web', path: '/srv/web', liveJobs: 0, problem: null, handoff: null, color: 'purple', app: 'web', description: null, derived_description: null, digest: { track: false, my_work: false }, planning_source: 'planner', planning_problem: null }],
       handoff_default: 'checkout', digest: { times: ['08:00'], weekdays_only: true, language: 'English' },
     });
 
@@ -199,17 +199,17 @@ test('dashboard setup: the action checks apply to the setup POSTs; exact argumen
     const stream = await openStream(new URL('api/stream', base));
     assert.deepEqual((await stream.next('workspaces')).workspaces.map((row: { name: string }) => row.name), ['app']);
     assert.equal((await stream.next('tickets')).tickets[0].ticket, 'T-5');
-    assert.deepEqual(result(await act(base, 'api/workspaces', { name: 'web', path: '/srv/web' })), { name: 'web', path: '/srv/web', liveJobs: 0, problem: null, handoff: null, color: 'purple', app: 'web', description: null, derived_description: null, digest: { track: false, my_work: false } });
+    assert.deepEqual(result(await act(base, 'api/workspaces', { name: 'web', path: '/srv/web' })), { name: 'web', path: '/srv/web', liveJobs: 0, problem: null, handoff: null, color: 'purple', app: 'web', description: null, derived_description: null, digest: { track: false, my_work: false }, planning_source: 'planner', planning_problem: null });
     assert.deepEqual(setup.calls.at(-1), ['addWorkspace', 'web', '/srv/web']);
     await stream.next('workspaces');
     await stream.next('tickets');
     // The workspace's own hand-over setting (SF-083).
-    assert.deepEqual(result(await act(base, 'api/workspaces', { name: 'web', path: '/srv/web', handoff: 'off' })), { name: 'web', path: '/srv/web', liveJobs: 0, problem: null, handoff: 'off', color: 'purple', app: 'web', description: null, derived_description: null, digest: { track: false, my_work: false } });
+    assert.deepEqual(result(await act(base, 'api/workspaces', { name: 'web', path: '/srv/web', handoff: 'off' })), { name: 'web', path: '/srv/web', liveJobs: 0, problem: null, handoff: 'off', color: 'purple', app: 'web', description: null, derived_description: null, digest: { track: false, my_work: false }, planning_source: 'planner', planning_problem: null });
     assert.deepEqual(setup.calls.at(-1), ['addWorkspace', 'web', '/srv/web', { handoff: 'off' }]);
     await stream.next('workspaces');
     await stream.next('tickets');
     // The workspace's colour on the board (SF-084): one of the palette; anything else is a 400.
-    assert.deepEqual(result(await act(base, 'api/workspaces', { name: 'web', path: '/srv/web', color: 'olive' })), { name: 'web', path: '/srv/web', liveJobs: 0, problem: null, handoff: null, color: 'olive', app: 'web', description: null, derived_description: null, digest: { track: false, my_work: false } });
+    assert.deepEqual(result(await act(base, 'api/workspaces', { name: 'web', path: '/srv/web', color: 'olive' })), { name: 'web', path: '/srv/web', liveJobs: 0, problem: null, handoff: null, color: 'olive', app: 'web', description: null, derived_description: null, digest: { track: false, my_work: false }, planning_source: 'planner', planning_problem: null });
     assert.deepEqual(setup.calls.at(-1), ['addWorkspace', 'web', '/srv/web', { color: 'olive' }]);
     const pink = await act(base, 'api/workspaces', { name: 'web', path: '/srv/web', color: 'pink' });
     assert.equal(pink.status, 400);
@@ -326,7 +326,7 @@ test('dashboard ticket page (SF-081): the page payload of a skeleton and of a wr
     assert.deepEqual(Object.keys(skeleton), ['ticket', 'task', 'plan', 'check', 'check_rounds', 'check_usd', 'check_usd_complete', 'check_round_list', 'history', 'plan_approved_at', 'queue', 'planner_session', 'prototypes']);
     assert.equal(skeleton.plan_approved_at, null);
     assert.deepEqual([skeleton.ticket.ticket, skeleton.ticket.draft, skeleton.ticket.conversation.message], ['T-1', true, ticketConversation('app', 'T-1')]);
-    assert.deepEqual(skeleton.task, { text: draftContent('T-1', 'Skeleton', 'main'), sha256: taskSha256(draftContent('T-1', 'Skeleton', 'main')) });
+    assert.deepEqual(skeleton.task, { text: draftContent('T-1', 'Skeleton', 'main'), sha256: taskSha256(draftContent('T-1', 'Skeleton', 'main')), jira_source: null });
     assert.deepEqual(skeleton.plan, { starts_from: 'main', files: [], scoped: false, waits_for: [] });
     // Without the Task checks there is no check; the queue is SF-071's; nothing recorded, the
     // fixture's job of T-1 read from the state directory. Without the dashboard's planner there is
@@ -694,7 +694,7 @@ test('dashboard ticket page (SF-081) through the real Setup: the history and the
     assert.equal(result(await act(base, 'api/tickets/app/T-1/task', { content: plan, sha256: skeleton.task.sha256 })).sha256, taskSha256(plan));
     assert.equal(await readFile(join(repo, '.software-factory', 'T-1.md'), 'utf8'), plan);
     const saved = await pageOf();
-    assert.deepEqual(saved.task, { text: plan, sha256: taskSha256(plan) });
+    assert.deepEqual(saved.task, { text: plan, sha256: taskSha256(plan), jira_source: null });
     assert.deepEqual(saved.history.map((entry: { text: string }) => entry.text), ['Edited by you', 'Created by you']);
     // A checked plan: the check of this version; a save makes it stale.
     assert.deepEqual(saved.check_round_list, []);
@@ -1171,7 +1171,7 @@ test('dashboard setup end to end: a workspace from the page, a ticket draft, the
     // Add: the CLI's rules and texts, then the registry the CLI reads.
     const missing = await act(base, 'api/workspaces', { name: 'app', path: join(temp, 'nowhere') });
     assert.deepEqual(JSON.parse(missing.body), { ok: false, error: { code: 'workspace_invalid', message: 'The path does not exist.' } });
-    const row = { name: 'app', path: repo, liveJobs: 0, problem: null, handoff: 'off', color: 'teal', app: 'app', description: null, derived_description: 'hello', digest: { track: false, my_work: false } };
+    const row = { name: 'app', path: repo, liveJobs: 0, problem: null, handoff: 'off', color: 'teal', app: 'app', description: null, derived_description: 'hello', digest: { track: false, my_work: false }, planning_source: 'planner', planning_problem: null };
     assert.deepEqual(result(await act(base, 'api/workspaces', { name: 'app', path: repo, handoff: 'off' })), row);
     assert.deepEqual((await stream.next('workspaces')).workspaces, [row]);
     assert.deepEqual((await loadRegistry(env.config)).workspaces, { app: { read_checkout: repo, handoff: 'off' } });
@@ -1193,7 +1193,7 @@ test('dashboard setup end to end: a workspace from the page, a ticket draft, the
     // conversation's first message; a second ticket is refused.
     const words = 'Say hello world in the README.';
     const created = result(await act(base, 'api/tickets', { workspace: 'app', ticket: 'T-1', title: 'Change README', request: words }));
-    assert.deepEqual(created, { workspace: 'app', ticket: 'T-1', path: '.software-factory/T-1.md', base: 'main' });
+    assert.deepEqual(created, { workspace: 'app', ticket: 'T-1', path: '.software-factory/T-1.md', base: 'main', planning_source: 'planner' });
     assert.equal(await readFile(join(repo, '.software-factory', 'T-1.md'), 'utf8'), draftContent('T-1', 'Change README', 'main'));
     assert.doesNotMatch(await readFile(join(repo, '.software-factory', 'T-1.md'), 'utf8'), /hello world/);
     const tickets = (await stream.next('tickets', (data) => data.tickets.length === 1)).tickets;
@@ -1268,11 +1268,11 @@ test('dashboard setup end to end: sf workspace auto-planner switches it, and the
     // The create answers the setting as it read it, for either owner (the page decides by the
     // owner); the server starts no planner.
     const claude = result(await act(base, 'api/tickets', { workspace: 'app', ticket: 'T-1', title: 'One', request: 'Plan it.', owner: 'claude_code' }));
-    assert.deepEqual(claude, { workspace: 'app', ticket: 'T-1', path: '.software-factory/T-1.md', base: 'main', auto_planner: true });
+    assert.deepEqual(claude, { workspace: 'app', ticket: 'T-1', path: '.software-factory/T-1.md', base: 'main', planning_source: 'planner', auto_planner: true });
     const session = await fetchRaw(new URL('api/tickets/app/T-1/planner', base));
     assert.deepEqual([session.status, JSON.parse(session.body)], [200, { session: null, prototypes: [] }]);
     const chatgpt = result(await act(base, 'api/tickets', { workspace: 'app', ticket: 'T-2', title: 'Two', request: 'Plan it.', owner: 'chatgpt' }));
-    assert.deepEqual(chatgpt, { workspace: 'app', ticket: 'T-2', path: '.software-factory/T-2.md', base: 'main', auto_planner: true });
+    assert.deepEqual(chatgpt, { workspace: 'app', ticket: 'T-2', path: '.software-factory/T-2.md', base: 'main', planning_source: 'planner', auto_planner: true });
 
     // off: the key and the line go; the next create, with no restart, answers without it.
     const off = await runCli(env, ['workspace', 'auto-planner', 'app', 'off']);
@@ -1281,7 +1281,7 @@ test('dashboard setup end to end: sf workspace auto-planner switches it, and the
     assert.deepEqual(await entry(), plain);
     assert.doesNotMatch(await listed(), /auto-planner:/);
     const after = result(await act(base, 'api/tickets', { workspace: 'app', ticket: 'T-3', title: 'Three', request: 'Plan it.', owner: 'claude_code' }));
-    assert.deepEqual(after, { workspace: 'app', ticket: 'T-3', path: '.software-factory/T-3.md', base: 'main' });
+    assert.deepEqual(after, { workspace: 'app', ticket: 'T-3', path: '.software-factory/T-3.md', base: 'main', planning_source: 'planner' });
     assert.deepEqual(JSON.parse((await fetchRaw(new URL('api/tickets/app/T-3/planner', base))).body), { session: null, prototypes: [] });
   } finally {
     await stop(served);

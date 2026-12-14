@@ -189,6 +189,11 @@ interface TicketEditor {
   conflict: boolean;
   // An Approve plan refused with task_changed: what the page says of it until a Reload; false without one.
   approveConflict: false | string;
+  // A Refresh that changed the file under unsaved edits: the refreshed text, which Preview shows and
+  // which blocks Save until a Reload (planning-source.js); null without one.
+  refreshed: string | null;
+  // The sha256 a changed Refresh saved, until a page read showing it arrives (loadTicket); null without one.
+  refreshSha: string | null;
 }
 
 // What the page keeps per ticket while the dashboard is open: the editor's text, the text and the
@@ -225,7 +230,7 @@ function tkState(key: string): TicketEditor {
   let s = TK[key];
   if (s === undefined) {
     const task = tkData()?.task ?? { text: '', sha256: '' };
-    s = { text: task.text, saved: task.text, sha256: task.sha256, tab: 'preview', showPara: false, edited: false, conflict: false, approveConflict: false };
+    s = { text: task.text, saved: task.text, sha256: task.sha256, tab: 'preview', showPara: false, edited: false, conflict: false, approveConflict: false, refreshed: null, refreshSha: null };
     TK[key] = s;
   }
   return s;
@@ -320,7 +325,11 @@ async function loadTicket(key: string, reset: boolean): Promise<void> {
   tkProtosSeen(key, data.prototypes);
   const s = tkState(key);
   if (reset || !tkDirty(s)) {
-    Object.assign(s, { text: data.task.text, saved: data.task.text, sha256: data.task.sha256, conflict: false, approveConflict: false });
+    Object.assign(s, { text: data.task.text, saved: data.task.text, sha256: data.task.sha256, conflict: false, approveConflict: false, refreshed: null, refreshSha: null });
+  } else if (s.refreshSha !== null && data.task.sha256 === s.refreshSha) {
+    // A Refresh's file arrived under unsaved edits (also ones typed while it was read): they stay with
+    // their version, Preview shows it and Save waits for a Reload (planning-source.js tkRefresh).
+    Object.assign(s, { refreshed: data.task.text, refreshSha: null, tab: 'preview' });
   }
   renderTicket();
 }
@@ -494,7 +503,7 @@ function tkTabs(key: string, s: TicketEditor): HTMLElement {
   }
   const saving = state.setupPending.has(`save:${key}`);
   const save = button('btn small', saving ? 'Saving…' : 'Save', { tk: 'save' });
-  save.disabled = !tkDirty(s) || saving;
+  save.disabled = !tkDirty(s) || saving || s.refreshed !== null;
   save.setAttribute('title', 'Write the Task file (Ctrl+S while editing)');
   bar.append(save);
   // Approve plan: the saved revision shown, with its approval time; off for a draft, during a
@@ -530,12 +539,14 @@ function tkFileCard(key: string, row: TicketEntry, s: TicketEditor): HTMLElement
     conflict.append(el('span', 'err-text fs13', 'Not saved: the Task file changed since this page read it (the Context owner or the factory wrote it). Reload it to edit the current version; your changes here are replaced, so copy them first to keep them. '),
       button('btn small', 'Reload', { tk: 'reload' }));
     card.append(conflict);
+  } else if (s.refreshed !== null) {
+    card.append(tkRefreshedNotice());
   } else if (s.approveConflict) {
     const conflict = el('div', 'notline bad');
     conflict.append(el('span', 'err-text fs13', `${s.approveConflict} `), button('btn small', 'Reload', { tk: 'reload' }));
     card.append(conflict);
   }
-  card.append(s.tab === 'edit' ? tkTextarea(key, s) : md(fmParse(s.text).body));
+  card.append(s.tab === 'edit' ? tkTextarea(key, s) : md(fmParse(s.refreshed ?? s.text).body));
   return card;
 }
 
@@ -708,46 +719,6 @@ function tkCheckCard(key: string, row: TicketEntry, view: CheckView, s: TicketEd
   return tkCard(h3, TK_HELP.check, ...content);
 }
 
-// Planning conversation: "Plan with: ChatGPT · Claude Code" (the one in use pressed, the other
-// switches), then the planner session's lines (planner.js: for Claude Code, or a session that runs
-// or starts), for ChatGPT its link, for Claude Code where to paste; the first message and its Copy;
-// then the ticket's planning chat link, opened and saved here.
-function tkConversation(row: TicketEntry): HTMLElement {
-  const url = tkConversationUrl(row);
-  const message = typeof row.conversation?.message === 'string' ? row.conversation.message : '';
-  const choice = (owner: TicketEntry['owner'], label: string): HTMLButtonElement => {
-    const node = button(row.owner === owner ? 'btn small on' : 'btn small', label, { tk: `owner-${owner}` });
-    node.disabled = row.owner === owner || state.setupPending.has(`owner:${keyOf(row)}`);
-    node.setAttribute('aria-pressed', String(row.owner === owner));
-    return node;
-  };
-  const owners = el('div', 'tk-owner');
-  owners.append(el('span', 'muted fs12', 'Plan with:'), choice('chatgpt', 'ChatGPT'), el('span', 'muted', '·'), choice('claude_code', 'Claude Code'));
-  const content: HTMLElement[] = [owners, ...tkPlannerLines(keyOf(row), row)];
-  if (row.owner === 'claude_code') {
-    content.push(el('span', 'fs13', 'Paste it into a Claude Code session that has the software-factory MCP server (see the planning guide)'));
-  } else if (url !== null) {
-    content.push(tabLink('fs13', 'Open the ChatGPT conversation ↗', url));
-  } else {
-    content.push(el('span', 'fs13', 'The first message is too long for a link: copy it into a new ChatGPT conversation of this project.'));
-  }
-  const head = el('div', 'cmhead');
-  const status = el('span', 'muted fs12', state.tk.copied ?? '');
-  status.setAttribute('role', 'status');
-  head.append(el('b', 'fs12', 'First message'), button('btn small', 'Copy', { tk: 'copy' }), status);
-  const fallback = Object.assign(el('textarea', 'copy-fallback'), { id: 'tk-copy-text', readOnly: true, hidden: true });
-  fallback.setAttribute('aria-label', 'The first message');
-  content.push(head, el('pre', 'cm', message), fallback);
-  // The ticket's planning chat: the stored link, only a https://chatgpt.com/ one or a Claude planner
-  // session link https://claude.ai/code/<session> (planningChatHref), and its field.
-  const chat = planningChatHref(row.planning_chat);
-  if (chat !== null) {
-    content.push(tabLink('fs13', 'Open the planning chat ↗', chat));
-  }
-  content.push(chatLinkField('tk', keyOf(row), typeof row.planning_chat === 'string' ? row.planning_chat : null, (what) => ({ tk: `chat-${what}` })));
-  return tkCard('Planning conversation', null, ...content);
-}
-
 // History: what the factory recorded and read, newest first.
 function tkHistoryCard(): HTMLElement {
   const list = el('ul', 'hist');
@@ -801,7 +772,7 @@ function renderTicket(): void {
     if (view !== null) {
       side.append(tkCheckCard(key, row, view, s));
     }
-    side.append(tkConversation(row), tkImagesCard(key, row), tkHistoryCard());
+    side.append(typeof data.task.jira_source === 'string' ? tkSourceCard(key, data.task.jira_source, s) : tkConversation(row), tkImagesCard(key, row), tkHistoryCard());
     grid.append(tkFileCard(key, row, s), side);
   }
   const form = el('div', 'form2');
@@ -820,7 +791,7 @@ function renderTicket(): void {
 
 // The page's actions (the prototype's tkAction): save, check, start, para (the paraphrase whole or
 // clamped), reload (the file as it is now), owner-<owner> (Plan with), copy (the first message),
-// planner-start (Start the planner) and planner-stop (End, asked first).
+// refresh (a Jira plan's Refresh), planner-start (Start the planner) and planner-stop (End, asked first).
 function tkAction(action: string | undefined): void {
   const key = ui.ticket;
   const row = tkRow();
@@ -851,6 +822,8 @@ function tkAction(action: string | undefined): void {
     state.tk.error = null;
     renderTicket();
     void loadTicket(key, true);
+  } else if (action === 'refresh') {
+    void tkRefresh(key);
   } else if (action === 'planner-start') {
     void tkPlannerStart(key);
   } else if (action === 'planner-stop') {
@@ -891,7 +864,7 @@ function tkTab(tab: string | undefined): void {
 async function tkSave(key: string): Promise<void> {
   const s = tkState(key);
   const id = `save:${key}`;
-  if (!tkDirty(s) || state.setupPending.has(id)) {
+  if (!tkDirty(s) || state.setupPending.has(id) || s.refreshed !== null) {
     return;
   }
   state.setupPending.add(id);

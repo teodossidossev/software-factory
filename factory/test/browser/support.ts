@@ -222,7 +222,7 @@ export class FakeSetup implements DashboardSetup {
     const own = this.workspace ?? { path: this.#repo, description: null, app: WS, handoff: null, color: null, digest: { track: false, my_work: false } };
     return [{
       name: WS, path: own.path, liveJobs: live, problem: null, handoff: own.handoff, color: workspaceColor(WS, own.color ?? undefined), app: own.app, description: own.description,
-      derived_description: 'The app of the browser tests.', digest: own.digest,
+      derived_description: 'The app of the browser tests.', digest: own.digest, planning_source: 'planner', planning_problem: null,
     }];
   }
 
@@ -329,6 +329,10 @@ export class FakeSetup implements DashboardSetup {
     const before = this.approvals.get(key);
     this.approvals.set(key, before ?? new Date().toISOString());
     return { sha256, approved_at: this.approvals.get(key)!, recorded: before === undefined };
+  }
+
+  async refreshPlan(): Promise<never> {
+    return refuse('setup_unavailable', 'Not in the browser fixture.');
   }
 
   async addWorkspace(): Promise<never> {

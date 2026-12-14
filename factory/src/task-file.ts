@@ -11,6 +11,7 @@ import { validContinues } from './continues.js';
 import { FactoryError } from './errors.js';
 import { runGit } from './git.js';
 import { earlierFixes, fixPath, fixSections, type FixStage, type FixVisibility, footerLine, migrateLegacyFixes, renderFixTask } from './fix-history.js';
+import { carriedEstimate, checkFactoryPlan, guardJiraWrite, hasJiraMarks, jiraPrefix, jiraTaskPoints, splitAdvice } from './jira-plan.js';
 import { type Job, TASK_POINTS, type TaskPoints, TERMINAL_STATES, type JobStore } from './jobs.js';
 import { withLock } from './pid-lock.js';
 import { type Workspace, WORKSPACE_NAME_DESCRIPTION, WORKSPACE_NAME_PATTERN } from './registry.js';
@@ -27,7 +28,8 @@ const EXCLUDE_EQUIVALENTS = new Set([TASK_DIR, `/${TASK_DIR}`, EXCLUDE_ENTRY, `/
 
 export interface WriteTaskResult {
   path: string;
-  status: 'created' | 'replaced';
+  // unchanged: a refreshed Jira plan equal to the saved file, not written (WriteTaskOptions.refreshJira).
+  status: 'created' | 'replaced' | 'unchanged';
   bytes: number;
   sha256: string;
 }
@@ -126,27 +128,12 @@ export function taskPoints(fields: Map<string, string>): TaskPoints | undefined 
   return points;
 }
 
-// The largest of TASK_POINTS: a Jira estimate above it leaves the Task unpointed, to be split.
-export const MAX_TASK_POINTS = TASK_POINTS[TASK_POINTS.length - 1];
-
-// The points of a Jira estimate (a finite positive number): the smallest of TASK_POINTS at or
-// above it, so an off-scale value or a fraction rounds up; undefined above MAX_TASK_POINTS.
-export function jiraTaskPoints(raw: number): TaskPoints | undefined {
-  return TASK_POINTS.find((points) => raw <= points);
-}
-
-// The advice of a Jira estimate above MAX_TASK_POINTS, the last paragraph of its skeleton.
-export function splitAdvice(raw: number): string {
-  return `Split this ticket because its Jira estimate of ${String(raw)} points exceeds ${MAX_TASK_POINTS}.`;
-}
-
-// The provenance of a Task's points in its front matter: `# Jira estimate <issue>: <raw>`.
-const JIRA_COMMENT = /^# Jira estimate (\S+): ((?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)[ \t]*$/;
-const jiraPrefix = (ticket: string): string => `# Jira estimate ${ticket}:`;
+// The Jira estimate's helpers live with the Jira plan (src/jira-plan.ts).
+export { carriedEstimate, jiraDraftRaw, jiraTaskPoints, MAX_TASK_POINTS, readJiraEstimate, splitAdvice } from './jira-plan.js';
 
 // The text split into lines and their line ends ([line, end, line, end, ..., last line]) with the
 // index of the line that closes the leading front matter, as parseFrontMatter finds it.
-function frontMatterParts(content: string): { parts: string[]; end: number } | undefined {
+export function frontMatterParts(content: string): { parts: string[]; end: number } | undefined {
   const parts = content.split(/(\r?\n)/);
   if (parts[0] !== '---') {
     return undefined;
@@ -157,53 +144,6 @@ function frontMatterParts(content: string): { parts: string[]; end: number } | u
     }
   }
   return undefined;
-}
-
-// The ticket's Jira estimate in the leading front matter: its one `# Jira estimate <ticket>:`
-// line (none, or more than one, is no estimate) when its raw is a finite positive decimal, with the
-// front matter's last `points:` line (the one parseFrontMatter keeps), when there is one.
-function savedEstimate(content: string, ticket: string): { line: string; raw: number; points: string | undefined } | undefined {
-  const front = frontMatterParts(content);
-  if (front === undefined) {
-    return undefined;
-  }
-  const lines = front.parts.slice(2, front.end).filter((_, index) => index % 2 === 0);
-  const comments = lines.filter((line) => line.startsWith(jiraPrefix(ticket)));
-  const match = comments.length === 1 ? JIRA_COMMENT.exec(comments[0]!) : null;
-  const raw = match !== null && match[1] === ticket ? Number(match[2]) : NaN;
-  if (!Number.isFinite(raw) || raw <= 0) {
-    return undefined;
-  }
-  return { line: comments[0]!, raw, points: lines.filter((line) => /^points:/.test(line)).at(-1) };
-}
-
-// The Jira estimate a Task file records for ticket (savedEstimate); undefined without one.
-export function readJiraEstimate(content: string, ticket: string): number | undefined {
-  return savedEstimate(content, ticket)?.raw;
-}
-
-// A plan written over a Task file with the ticket's Jira estimate keeps it: the incoming text's own
-// `# Jira estimate <ticket>:` lines go, the saved one goes right before the closing `---`, followed
-// by the saved points line when the incoming front matter has no points key (a points key of its
-// own, an empty one included, stays as written). The inserted lines end as the line before the
-// closing `---` does; every other byte stays. Without a saved estimate the text is as given.
-function carriedEstimate(incoming: string, saved: string, ticket: string): string {
-  const estimate = savedEstimate(saved, ticket);
-  const front = frontMatterParts(incoming);
-  if (estimate === undefined || front === undefined) {
-    return incoming;
-  }
-  const { parts, end } = front;
-  const lineEnd = parts[end - 1]!;
-  const head: string[] = [];
-  for (let index = 0; index < end; index += 2) {
-    if (index === 0 || !parts[index]!.startsWith(jiraPrefix(ticket))) {
-      head.push(parts[index]!, parts[index + 1]!);
-    }
-  }
-  const points = parseFrontMatter(incoming)?.has('points') === true ? undefined : estimate.points;
-  const added = [estimate.line, ...(points !== undefined ? [points] : [])].flatMap((line) => [line, lineEnd]);
-  return [...head, ...added, ...parts.slice(end)].join('');
 }
 
 // Which slice of a task a Task is (Handbook: Slicing a solution): `part_of: <ticket>`,
@@ -331,26 +271,10 @@ export function checkNeed(content: string, workspace: string): { needed: boolean
 // The skeleton of a ticket created from the dashboard, and Task files written with the older
 // "## Status: draft" marker: the Context owner has not written the Task yet, so no job may start on it.
 export const DRAFT_MARKER = '## Status: waiting for the Context owner';
-const OLD_DRAFT_MARKER = '## Status: draft';
+export const OLD_DRAFT_MARKER = '## Status: draft';
 
 export function isDraft(content: string): boolean {
   return content.split(/\r?\n/).some((line) => line.trim() === DRAFT_MARKER || line.trim() === OLD_DRAFT_MARKER);
-}
-
-// The Jira raw a new ticket's skeleton takes (Setup.createTicket): none without jira; else refused
-// with invalid_content, before anything is written, unless its issue is the ticket, its raw a
-// finite positive number and the workspace's engine (read under the state directory root) workflow.
-export async function jiraDraftRaw(jira: { issue: string; raw: number } | undefined, ticket: string, workspace: string, root: string): Promise<number | undefined> {
-  if (jira === undefined) {
-    return undefined;
-  }
-  if (jira.issue !== ticket || !Number.isFinite(jira.raw) || jira.raw <= 0) {
-    throw new FactoryError('invalid_content', `The Jira estimate must be a positive number read from ${ticket} itself.`);
-  }
-  if ((await readWorkspaceEngine(workspace, root)) === 'classic') {
-    throw new FactoryError('invalid_content', `Workspace "${workspace}" runs the classic engine, which takes no Jira estimate.`);
-  }
-  return jira.raw;
 }
 
 export const DRAFT_NOTE ='Created from the dashboard. The Context owner writes the Task here with write_task after discussing the ticket with the User; the User starts the job on the dashboard.';
@@ -511,10 +435,16 @@ async function recordWrite(record: RecordWrite | undefined, sha256: string): Pro
 // saved file's leading front matter, byte for byte (its line ends included), followed by what comes
 // after the incoming text's own front matter (withFrontMatterOf); a missing file is task_not_found,
 // and carriedEstimate does not apply (the saved front matter already holds the estimate).
+// createOnly (Create): an existing Task file is ticket_exists. refreshJira (Create and Refresh of a
+// Jira plan, src/setup-ticket.ts): the text is the factory's Jira plan (src/jira-plan.ts
+// checkFactoryPlan, over the saved plan of the same source), and one equal to the saved file is not
+// written nor recorded (status unchanged). Every other write passes the Jira guard (guardJiraWrite).
 export interface WriteTaskOptions {
   expectedSha256?: string;
   record?: RecordWrite;
   preserveFrontMatter?: boolean;
+  createOnly?: boolean;
+  refreshJira?: boolean;
 }
 
 // The incoming text with its leading front matter replaced by the saved text's, byte for byte (from
@@ -544,8 +474,8 @@ export async function writeTask(workspace: Workspace, ticket: string, content: s
 }
 
 // writeTask, answering the text written too. In a workspace whose engine is workflow (read from
-// the state directory of jobs), a write that is not a skeleton keeps the saved file's Jira
-// estimate (carriedEstimate); the file is read within the write's serialized section, so no other
+// the state directory of jobs), a write over a planner Task that is not a skeleton keeps the saved
+// file's Jira estimate (carriedEstimate); the file is read within the write's serialized section, so no other
 // write of this process comes between the read and the write. The content checks, the attachment
 // check and the sha256 apply to the text written.
 export function writeTaskWithText(workspace: Workspace, ticket: string, content: string, jobs: JobStore, options: WriteTaskOptions = {}): Promise<{ result: WriteTaskResult; text: string }> {
@@ -565,19 +495,31 @@ export async function writeTaskSerialized(workspace: Workspace, ticket: string, 
 
 async function writeTaskLocked(workspace: Workspace, ticket: string, content: string, jobs: JobStore, options: WriteTaskOptions): Promise<{ result: WriteTaskResult; text: string }> {
   // The text written first (a missing file is created as given), so every check below is the
-  // written text's: an incoming text is never refused for comments the rewrite removes.
+  // written text's: an incoming text is never refused for comments the rewrite removes. A Jira
+  // plan's managed data is guarded before carriedEstimate, which applies to planner Tasks alone.
+  const saved = await readTaskOrMissing(workspace, ticket);
+  if (options.createOnly === true && saved !== undefined) {
+    throw new FactoryError('ticket_exists', `${TASK_DIR}/${ticket}.md already exists in workspace "${workspace.name}"; the ticket is listed below.`);
+  }
   let text: string;
-  if (options.preserveFrontMatter === true) {
-    text = withFrontMatterOf(content, await readTaskRaw(workspace, ticket));
+  if (options.refreshJira === true) {
+    checkFactoryPlan(saved, content, ticket);
+    text = content;
+  } else if (options.preserveFrontMatter === true) {
+    text = withFrontMatterOf(content, saved ?? await readTaskRaw(workspace, ticket));
+    guardJiraWrite(saved, text, ticket);
   } else {
-    const workflow = (await readWorkspaceEngine(workspace.name, dirname(jobs.root))) === 'workflow';
-    const saved = workflow ? await readTaskOrMissing(workspace, ticket) : undefined;
-    text = workflow && saved !== undefined && !isDraft(content) ? carriedEstimate(content, saved, ticket) : content;
+    guardJiraWrite(saved, content, ticket);
+    const planner = saved !== undefined && !hasJiraMarks(saved) && !isDraft(content);
+    text = planner && (await readWorkspaceEngine(workspace.name, dirname(jobs.root))) === 'workflow' ? carriedEstimate(content, saved, ticket) : content;
   }
   const buffer = checkTaskContent(ticket, text);
   await refuseWhileJobRunning(workspace, ticket, jobs);
-  if (options.expectedSha256 !== undefined && taskSha256(await readTaskRaw(workspace, ticket)) !== options.expectedSha256) {
+  if (options.expectedSha256 !== undefined && taskSha256(saved ?? await readTaskRaw(workspace, ticket)) !== options.expectedSha256) {
     throw new FactoryError('task_changed', `${TASK_DIR}/${ticket}.md changed since this version was read; reload it before saving.`);
+  }
+  if (options.refreshJira === true && saved === text) {
+    return { result: { path: `${TASK_DIR}/${ticket}.md`, status: 'unchanged', bytes: buffer.byteLength, sha256: taskSha256(text) }, text };
   }
   // Every image the Task file refers to in the ticket's folder must be there.
   const missing = await missingAttachments(workspace, ticket, text);

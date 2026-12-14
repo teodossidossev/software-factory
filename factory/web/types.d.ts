@@ -654,6 +654,27 @@ interface WorkspaceRow {
   // sf serve lands the workspace's ready jobs by itself (src/setup.ts WorkspaceRow.auto_land): the
   // job page's last step is Landing, else Merge request.
   auto_land?: true;
+  // Where New ticket's plan comes from (src/planning-source.ts), and why the workspace's workflow
+  // does not load (planner then), else null.
+  planning_source: PlanningSource;
+  planning_problem: string | null;
+}
+
+// A workspace's plan source: src/workflow-schema.ts PlanningSource.
+type PlanningSource = 'planner' | 'jira';
+
+// The Jira estimate of an issue read: src/issue-import.ts JiraPoints.
+interface JiraPoints {
+  issue: string;
+  raw: number;
+  points?: number;
+}
+
+// Refresh of a Jira plan: src/setup-ticket.ts RefreshedPlan.
+interface RefreshedPlan {
+  changed: boolean;
+  sha256: string;
+  jira_points: JiraPoints | null;
 }
 
 // A workspace's engine: src/workspace-engine.ts.
@@ -768,7 +789,8 @@ interface CheckRound {
 // null without the Task checks; the history is src/ticket-history.ts TimelineEntry, newest first.
 interface TicketPage {
   ticket: TicketEntry;
-  task: { text: string; sha256: string };
+  // jira_source: the Jira plan's saved source (https://<site>/browse/<key>); null for a planner Task.
+  task: { text: string; sha256: string; jira_source: string | null };
   plan: TicketPlan;
   check: CheckView | null;
   check_rounds: number;
@@ -1429,6 +1451,9 @@ interface WorkflowViewPlanningStage {
   // The plan approval's mode (advisory or required, from overlay or default, setting null): the
   // approval stage's, null on every other stage.
   approval_mode: WorkflowViewPolicyValue | null;
+  // The plan source (planner or jira, from overlay or default, setting null): the request stage's,
+  // null on every other stage.
+  planning_source: WorkflowViewPolicyValue | null;
 }
 
 // Where a value of the plan revision's policy comes from: src/dashboard-workflow.ts WorkflowViewRevisionSource.

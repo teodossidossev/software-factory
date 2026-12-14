@@ -9,7 +9,10 @@ import { FactoryError } from '../src/errors.js';
 import type { FixStage } from '../src/fix-history.js';
 import { type Job, JobStore } from '../src/jobs.js';
 import type { Workspace } from '../src/registry.js';
-import { appendFix, checkNeed, checkTaskContent, landsAfter, MAX_TASK_BYTES, mayTouch, parseFrontMatter, taskAgreedFiles, taskFixSession, taskImportant, taskReview, taskScope, taskSha256, taskSize, taskSlice, withFrontMatterOf, writeTask } from '../src/task-file.js';
+import { appendFix, checkNeed, checkTaskContent, isDraft, jiraTaskPoints, landsAfter, MAX_TASK_BYTES, mayTouch, parseFrontMatter, splitAdvice, taskAgreedFiles, taskFixSession, taskImportant, taskReview, taskScope, taskSha256, taskSize, taskSlice, withFrontMatterOf, withPointsLine, writeTask, writeTaskWithText } from '../src/task-file.js';
+import { attachmentReferences } from '../src/attachments.js';
+import { createHash } from 'node:crypto';
+import { JIRA_PLAN_CONFLICT, jiraSourceOf, jiraTitle, readJiraPlan, refreshedJiraPlan, renderJiraPlan, SNAPSHOT_CLOSE, SNAPSHOT_OPEN } from '../src/jira-plan.js';
 
 const VALID = '---\nticket: PROJ-1\ntitle: Export as CSV\nbase: master\n---\n\n# PROJ-1: Export as CSV\n';
 // appendFix's job and staged inputs (src/fix-history.ts has the Fix history's own tests).
@@ -391,4 +394,196 @@ test('checkNeed (SF-130): check: skip wins over every condition', () => {
   const eleven = Array.from({ length: 11 }, (_, index) => `src/f${index}/**`).join(', ');
   assert.deepEqual(checkNeed(taskWith(`check: skip\nscope: [${eleven}]\nlands_after: [api/API-7]\n`, big), 'web'), { needed: false, reason: 'check: skip' });
   assert.deepEqual(checkNeed(taskWith('check: skip\n'), 'web'), { needed: false, reason: 'check: skip' });
+});
+
+// ---------- Jira plans (src/jira-plan.ts) ----------
+
+const SITE = 'example.atlassian.net';
+const KEY = 'ABC-1';
+const SOURCE = `https://${SITE}/browse/${KEY}`;
+const jiraIssue = (request: string, raw?: number, title = 'Export the report') => {
+  const points = raw === undefined ? undefined : jiraTaskPoints(raw);
+  return { title, request, jira_points: raw === undefined ? null : { issue: KEY, raw, ...(points !== undefined ? { points } : {}) } };
+};
+const frontLines = (text: string): string[] => text.split('\n').slice(0, text.split('\n').indexOf('---', 1) + 1);
+const sha = (value: unknown[]): string => createHash('sha256').update(JSON.stringify(value), 'utf8').digest('hex');
+const revisionOf = (text: string): string => parseFrontMatter(text)!.get('jira_revision')!;
+const isConflict = (error: unknown): boolean => error instanceof FactoryError && error.code === 'jira_plan_conflict' && error.message === JIRA_PLAN_CONFLICT;
+
+// The engine state file of a workspace on the workflow engine, under the test's JobStore root.
+async function onWorkflowEngine(workspace: string): Promise<void> {
+  await mkdir(join(temp, 'state', 'workspace-engines'), { recursive: true });
+  await writeFile(join(temp, 'state', 'workspace-engines', `${workspace}.json`), JSON.stringify({
+    schema_version: 1, workspace, mode: 'workflow', revision: 1,
+    history: [{ mode: 'workflow', revision: 1, at: '2026-12-12T10:00:00.000Z', actor: 'user', via: 'cli', canaries: ['C-1@2026-12-12T09:00:00.000Z', 'C-2@2026-12-12T09:00:00.000Z'] }],
+  }));
+}
+
+test('a Jira plan: the LF front matter in its order, the title JSON-quoted with every escape and read back as it is, the key without a title', () => {
+  const text = renderJiraPlan(KEY, SITE, 'main', jiraIssue('Imported.\n', 4, '  A "quoted" \\back #tag line\tx\u0007 C#   '));
+  const title = 'A ”quoted” ＼back ＃tag line x  C#';
+  const lines = frontLines(text);
+  assert.deepEqual(lines, ['---', `ticket: ${KEY}`, `title: ${JSON.stringify(title)}`, 'base: main', `jira_source: ${SOURCE}`, lines[5], lines[6], `# Jira estimate ${KEY}: 4`, 'points: 5', '---']);
+  assert.match(lines[5]!, /^jira_revision: [0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  assert.match(lines[6]!, /^jira_snapshot_sha256: [0-9a-f]{64}$/);
+  assert.equal(text.includes('\r'), false);
+  assert.equal(parseFrontMatter(text)!.get('title'), title);
+  checkTaskContent(KEY, text);
+  // The page's saved source: only one of the form https://<site>/browse/<key>.
+  assert.equal(jiraSourceOf(text), SOURCE);
+  for (const bad of ['javascript:alert(1)', 'http://example.atlassian.net/browse/ABC-1', `${SOURCE}/x`, '']) {
+    assert.equal(jiraSourceOf(text.replace(`jira_source: ${SOURCE}`, `jira_source: ${bad}`)), null, bad);
+  }
+  assert.equal(jiraSourceOf(VALID), null);
+  // A # that no whitespace precedes stays; quotes become ”; an empty or blank title is the key.
+  assert.equal(parseFrontMatter(renderJiraPlan(KEY, SITE, 'main', jiraIssue('x\n', undefined, '#1 is "it"')))!.get('title'), '#1 is ”it”');
+  for (const blank of ['', ' \u0000\t  ']) {
+    assert.equal(jiraTitle(blank, KEY), KEY);
+    assert.equal(parseFrontMatter(renderJiraPlan(KEY, SITE, 'main', jiraIssue('x\n', undefined, blank)))!.get('title'), KEY);
+  }
+  // Either snapshot delimiter in the title, also one a control character makes: its < as &lt;, read back as it is.
+  const delimited = renderJiraPlan(KEY, SITE, 'main', jiraIssue('x\n', undefined, `${SNAPSHOT_OPEN} a ${SNAPSHOT_CLOSE} <!--\tsf:jira-snapshot -->`));
+  assert.equal(parseFrontMatter(delimited)!.get('title'), '&lt;!-- sf:jira-snapshot --> a &lt;!-- /sf:jira-snapshot --> &lt;!-- sf:jira-snapshot -->');
+  assert.equal(readJiraPlan(delimited, KEY)!.title, `title: ${JSON.stringify('&lt;!-- sf:jira-snapshot --> a &lt;!-- /sf:jira-snapshot --> &lt;!-- sf:jira-snapshot -->')}`);
+  assert.equal(jiraTitle(SNAPSHOT_CLOSE, KEY), '&lt;!-- /sf:jira-snapshot -->');
+  // Two renders of one issue differ by their revision alone (and the sha256 that binds it).
+  const again = renderJiraPlan(KEY, SITE, 'main', jiraIssue('Imported.\n', 4, '  A "quoted" \\back #tag line\tx\u0007 C#   '));
+  assert.notEqual(revisionOf(again), revisionOf(text));
+});
+
+test('a Jira plan: the snapshot block after a blank line, each delimiter escaped, draft markers and Fix headings defused, attachment images escaped outside fenced code only; the sha256 of exactly the managed data; split advice outside it', () => {
+  const request = [
+    `${SNAPSHOT_OPEN} and ${SNAPSHOT_CLOSE}`, '  ## Status: waiting for the Context owner', '## Status: draft', '## Fix 3: again', '## Fixes',
+    `![shot](${KEY}/shot.png) and ![other](OTHER-1/a.png) and ![x](${KEY}/sub/a.png)`, '```', `![fenced](${KEY}/f.png)`, '```', '',
+  ].join('\n');
+  const text = renderJiraPlan(KEY, SITE, 'main', jiraIssue(request));
+  const body = text.slice(text.indexOf('\n---\n') + 5);
+  const block = [
+    SNAPSHOT_OPEN, '&lt;!-- sf:jira-snapshot --> and &lt;!-- /sf:jira-snapshot -->', '  &#35;# Status: waiting for the Context owner', '&#35;# Status: draft', '&#35;# Fix 3: again', '## Fixes',
+    `&#33;[shot](${KEY}/shot.png) and ![other](OTHER-1/a.png) and ![x](${KEY}/sub/a.png)`, '```', `![fenced](${KEY}/f.png)`, '```', SNAPSHOT_CLOSE, '',
+  ].join('\n');
+  assert.equal(body, `\n${block}`);
+  assert.equal(isDraft(text), false);
+  assert.deepEqual(attachmentReferences(KEY, text), []);
+  // The hash input: source, revision, the literal title line, the block through its closing LF, no estimate, no points.
+  const fields = parseFrontMatter(text)!;
+  assert.equal(fields.get('jira_snapshot_sha256'), sha([SOURCE, fields.get('jira_revision'), 'title: "Export the report"', block, null, null]));
+  assert.equal(readJiraPlan(text, KEY)!.sha256, fields.get('jira_snapshot_sha256'));
+  // Within the scale the estimate and its points are hashed; above it the estimate alone, the advice after the block, unhashed.
+  const small = renderJiraPlan(KEY, SITE, 'main', jiraIssue('Imported.\n', 2.5));
+  const smallBlock = `${SNAPSHOT_OPEN}\nImported.\n${SNAPSHOT_CLOSE}\n`;
+  assert.equal(parseFrontMatter(small)!.get('jira_snapshot_sha256'), sha([SOURCE, revisionOf(small), 'title: "Export the report"', smallBlock, `# Jira estimate ${KEY}: 2.5`, 'points: 3']));
+  const big = renderJiraPlan(KEY, SITE, 'main', jiraIssue('Imported.\n', 21));
+  assert.ok(big.endsWith(`\n\n${smallBlock}\n${splitAdvice(21)}\n`), big);
+  assert.equal(parseFrontMatter(big)!.has('points'), false);
+  assert.equal(parseFrontMatter(big)!.get('jira_snapshot_sha256'), sha([SOURCE, revisionOf(big), 'title: "Export the report"', smallBlock, `# Jira estimate ${KEY}: 21`, null]));
+  assert.equal(readJiraPlan(big.replace(splitAdvice(21), 'My own words.'), KEY)!.sha256, parseFrontMatter(big)!.get('jira_snapshot_sha256'));
+});
+
+test('the Jira guard: Save, write_task and the plan revision refuse an added, missing, repeated or altered managed field on both engines, before carriedEstimate; local notes, other front matter and attachments stay editable; Create never replaces a file', async () => {
+  for (const engine of ['classic', 'workflow'] as const) {
+    const workspace = await newWorkspace(`jira-guard-${engine}`);
+    if (engine === 'workflow') {
+      await onWorkflowEngine(workspace.name);
+    }
+    const text = renderJiraPlan(KEY, SITE, 'main', jiraIssue('Imported.\n', 4));
+    assert.equal((await writeTask(workspace, KEY, text, jobs, { createOnly: true, refreshJira: true })).status, 'created');
+    await assert.rejects(writeTask(workspace, KEY, text, jobs, { createOnly: true, refreshJira: true }), (error: unknown) => error instanceof FactoryError && error.code === 'ticket_exists');
+    const path = join(workspace.workCheckout, '.software-factory', `${KEY}.md`);
+    const edits = [
+      text.replace('title: "Export the report"', 'title: "Mine"'), text.replace('points: 5\n', ''), text.replace('points: 5\n', 'points: 8\n'),
+      text.replace('points: 5\n', 'points: 5\npoints: 5\n'), text.replace(`# Jira estimate ${KEY}: 4\n`, ''), text.replace(`# Jira estimate ${KEY}: 4\n`, `# Jira estimate ${KEY}: 4\n# Jira estimate ${KEY}: 4\n`),
+      text.replace('Imported.', 'Imported!'), text.replace(`${SNAPSHOT_CLOSE}\n`, ''), text.replace(`${SNAPSHOT_CLOSE}\n`, `${SNAPSHOT_CLOSE}\n${SNAPSHOT_CLOSE}\n`),
+      text.replace(/jira_revision: .*\n/, ''), text.replace(/jira_snapshot_sha256: .*\n/, 'jira_snapshot_sha256: 0000\n'), text.replace('base: main\n', `base: main\njira_source: ${SOURCE}\n`),
+      text.replace(`${SNAPSHOT_OPEN}\n`, ''), text.replace(/\n$/, '\r\n'),
+    ];
+    for (const edit of edits) {
+      assert.notEqual(edit, text);
+      await assert.rejects(writeTask(workspace, KEY, edit, jobs), isConflict, `${engine}: ${edit}`);
+    }
+    // The plan revision's write: the saved front matter kept, a changed snapshot refused.
+    await assert.rejects(writeTask(workspace, KEY, text.replace('Imported.', 'Revised.'), jobs, { preserveFrontMatter: true }), isConflict);
+    assert.equal(await readFile(path, 'utf8'), text);
+    // A snapshot altered outside the writer, its metadata intact: every write is refused, the earlier intact text too, until the file is restored.
+    for (const corrupt of [text.replace('Imported.', 'Altered by hand.'), text.replace('points: 5\n', 'points: 8\n'), text.replace(`${SNAPSHOT_CLOSE}\n`, '')]) {
+      await writeFile(path, corrupt);
+      await assert.rejects(writeTask(workspace, KEY, text, jobs), isConflict, `${engine}: ${corrupt}`);
+      await assert.rejects(writeTask(workspace, KEY, text, jobs, { preserveFrontMatter: true }), isConflict, `${engine}: ${corrupt}`);
+      assert.equal(await readFile(path, 'utf8'), corrupt);
+    }
+    await writeFile(path, text);
+    // Local edits: another front matter key and a note after the block; the revision may edit the note.
+    const local = `${text.replace('base: main\n', 'base: main\nscope: [src/a.ts]\n')}\n## Notes\n\nMy note.\n`;
+    assert.equal((await writeTask(workspace, KEY, local, jobs)).status, 'replaced');
+    const revised = local.replace('My note.', 'My revised note.');
+    assert.equal((await writeTaskWithText(workspace, KEY, revised.replace(/^---[\s\S]*?\n---\n/, '---\nticket: ABC-1\ntitle: x\nbase: y\n---\n'), jobs, { preserveFrontMatter: true })).text, revised);
+    // A planner Task cannot gain managed data.
+    const planner = '---\nticket: P-1\ntitle: Plan\nbase: main\n---\n\nThe plan.\n';
+    await writeTask(workspace, 'P-1', planner, jobs);
+    for (const added of [planner.replace('base: main\n', `base: main\njira_source: ${SOURCE}\n`), planner.replace('base: main\n', 'base: main\njira_revision: x\n'), `${planner}${SNAPSHOT_OPEN}\n`]) {
+      await assert.rejects(writeTask(workspace, 'P-1', added, jobs), isConflict, added);
+    }
+  }
+});
+
+test('points approval on a Jira plan: local points over an estimate above 13 are written and stay outside the hash; a points line over the estimate\'s own is refused', async () => {
+  const workspace = await newWorkspace('jira-points-approval');
+  await onWorkflowEngine(workspace.name);
+  const big = renderJiraPlan(KEY, SITE, 'main', jiraIssue('Imported.\n', 21));
+  await writeTask(workspace, KEY, big, jobs, { createOnly: true, refreshJira: true });
+  const approved = withPointsLine(big, 13);
+  assert.equal((await writeTask(workspace, KEY, approved, jobs)).status, 'replaced');
+  assert.equal(readJiraPlan(approved, KEY)!.points, null);
+  const other = await newWorkspace('jira-points-owned');
+  const small = renderJiraPlan(KEY, SITE, 'main', jiraIssue('Imported.\n', 4));
+  await writeTask(other, KEY, small, jobs, { createOnly: true, refreshJira: true });
+  await assert.rejects(writeTask(other, KEY, withPointsLine(small, 8), jobs), isConflict);
+});
+
+test('Refresh of a Jira plan: equal data and advice keep the text; a change gets a new revision and keeps every local byte; estimate transitions with split advice; A to B to A is a new revision', () => {
+  const first = renderJiraPlan(KEY, SITE, 'main', jiraIssue('One.\n'));
+  assert.equal(refreshedJiraPlan(first, KEY, jiraIssue('One.\n')), first);
+  // Local points, another key and a note: local points survive while no estimate is given.
+  const local = `${first.replace('base: main\n', 'base: main\npoints: 3\nscope: [src/a.ts]\n')}\nMy note.\n`;
+  assert.equal(readJiraPlan(local, KEY)!.points, null);
+  const two = refreshedJiraPlan(local, KEY, jiraIssue('Two.\n', undefined, 'New title'));
+  assert.notEqual(revisionOf(two), revisionOf(local));
+  assert.deepEqual(frontLines(two).filter((line) => !/^jira_(revision|snapshot)/.test(line)), ['---', `ticket: ${KEY}`, 'title: "New title"', 'base: main', 'points: 3', 'scope: [src/a.ts]', `jira_source: ${SOURCE}`, '---']);
+  assert.ok(two.endsWith(`${SNAPSHOT_OPEN}\nTwo.\n${SNAPSHOT_CLOSE}\n\nMy note.\n`), two);
+  // A new estimate supersedes the local points.
+  const four = refreshedJiraPlan(two, KEY, jiraIssue('Two.\n', 4, 'New title'));
+  assert.deepEqual(frontLines(four).filter((line) => /^points:|^# Jira/.test(line)), [`# Jira estimate ${KEY}: 4`, 'points: 5']);
+  // Above 13: the points go, the advice follows the block.
+  const big = refreshedJiraPlan(four, KEY, jiraIssue('Two.\n', 21, 'New title'));
+  assert.deepEqual(frontLines(big).filter((line) => /^points:|^# Jira/.test(line)), [`# Jira estimate ${KEY}: 21`]);
+  assert.ok(big.endsWith(`${SNAPSHOT_CLOSE}\n\n${splitAdvice(21)}\n\nMy note.\n`), big);
+  assert.equal(refreshedJiraPlan(big, KEY, jiraIssue('Two.\n', 21, 'New title')), big);
+  // The same estimate above 13 owns no points: local points approved over it survive a changed issue text.
+  const approved = withPointsLine(big, 13);
+  const described = refreshedJiraPlan(approved, KEY, jiraIssue('Three.\n', 21, 'New title'));
+  assert.notEqual(revisionOf(described), revisionOf(approved));
+  assert.deepEqual(frontLines(described).filter((line) => /^points:|^# Jira/.test(line)), frontLines(approved).filter((line) => /^points:|^# Jira/.test(line)));
+  assert.ok(/^points: 13$/m.test(described) && described.endsWith(`${SNAPSHOT_OPEN}\nThree.\n${SNAPSHOT_CLOSE}\n\n${splitAdvice(21)}\n\nMy note.\n`), described);
+  assert.equal(readJiraPlan(described, KEY)!.points, null);
+  const eight = refreshedJiraPlan(described, KEY, jiraIssue('Three.\n', 8, 'New title'));
+  assert.deepEqual(frontLines(eight).filter((line) => /^points:|^# Jira/.test(line)), [`# Jira estimate ${KEY}: 8`, 'points: 8']);
+  assert.ok(eight.endsWith(`${SNAPSHOT_CLOSE}\n\nMy note.\n`), eight);
+  // A changed estimate supersedes the local points and regenerates the advice; a vanished one takes the estimate and the advice away.
+  const bigger = refreshedJiraPlan(described, KEY, jiraIssue('Two.\n', 30, 'New title'));
+  assert.deepEqual(frontLines(bigger).filter((line) => /^points:|^# Jira/.test(line)), [`# Jira estimate ${KEY}: 30`]);
+  assert.ok(bigger.endsWith(`${SNAPSHOT_CLOSE}\n\n${splitAdvice(30)}\n\nMy note.\n`) && !bigger.includes(splitAdvice(21)), bigger);
+  const none = refreshedJiraPlan(bigger, KEY, jiraIssue('Two.\n', undefined, 'New title'));
+  assert.equal(/^# Jira estimate|^points:/m.test(none), false);
+  assert.ok(none.endsWith(`${SNAPSHOT_CLOSE}\n\nMy note.\n`), none);
+  // Every refreshed text is an intact plan.
+  for (const text of [two, four, big, described, eight, bigger, none]) {
+    assert.equal(readJiraPlan(text, KEY)!.source, SOURCE);
+  }
+  // A to B to A: the content of A again, under a new revision and sha256.
+  const back = refreshedJiraPlan(refreshedJiraPlan(first, KEY, jiraIssue('B.\n')), KEY, jiraIssue('One.\n'));
+  assert.notEqual(revisionOf(back), revisionOf(first));
+  assert.notEqual(taskSha256(back), taskSha256(first));
+  // No saved source, or one altered: refused.
+  assert.throws(() => refreshedJiraPlan(VALID.replace(/PROJ-1/g, KEY), KEY, jiraIssue('x\n')), (error: unknown) => error instanceof FactoryError && error.code === 'jira_plan_missing' && error.message === 'This Task has no saved Jira source.');
+  assert.throws(() => refreshedJiraPlan(first.replace('One.', 'Mine.'), KEY, jiraIssue('x\n')), isConflict);
 });

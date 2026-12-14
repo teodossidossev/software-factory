@@ -30,6 +30,7 @@ import { issues, SEVERITIES, type Severity } from './review.js';
 import { gateWrapper, type PathDenials, pathDenials } from './sandbox-denials.js';
 import { factoryTokens } from './secrets.js';
 import { requestFile } from './setup.js';
+import { guardJiraWrite } from './jira-plan.js';
 import { checkTaskContent, TASK_DIR, taskSha256, type TicketRef, withFrontMatterOf } from './task-file.js';
 import type { CheckFinding, CheckOutput, CheckRecord } from './task-check.js';
 import { type RecordedKind, TicketHistory } from './ticket-history.js';
@@ -535,6 +536,8 @@ export async function runRevision(run: RevisionRun, settings: CodexCheckSettings
     let text: string;
     try {
       text = withFrontMatterOf(redactor.freeText(outcome.output.task), run.task);
+      // A Jira plan's snapshot stays as imported: a revision that touches it is not staged.
+      guardJiraWrite(run.task, text, run.ticket);
       checkTaskContent(run.ticket, text);
     } catch (error) {
       return fail('failed', `The revision is not a usable Task file: ${errorText(error)}`, outcome.tokens);

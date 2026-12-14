@@ -9,7 +9,8 @@
 // The factory, not the model, writes the ticket's request text from the session's output: the
 // issue's texts redacted, marked as other people's words, and cut to the request's bound. Nothing
 // is stored: the caller gets the title and the request text. In a workspace on the workflow engine
-// (src/workspace-engine.ts) the read asks for every field with their names, and the factory takes
+// (src/workspace-engine.ts), and in a plan read of either engine (estimates, src/planning-source.ts),
+// the read asks for every field with their names, and the factory takes
 // the issue's estimate from the results of the approved reads alone (readResults, issueEstimate),
 // never from the model's answer: jira_points, or null without one.
 import { execFile, type ExecFileException } from 'node:child_process';
@@ -20,7 +21,7 @@ import type { HookCallback, HookJSONOutput, SDKMessage } from '@anthropic-ai/cla
 import * as z from 'zod/v4';
 import { FactoryError } from './errors.js';
 import { Redactor } from './redact.js';
-import { loadRegistry, WORKSPACE_NAME_PATTERN, workspaceIssueImport } from './registry.js';
+import { type IssueImportSettings, loadRegistry, WORKSPACE_NAME_PATTERN, workspaceIssueImport } from './registry.js';
 import { oneLine, type ReviewOptions, runStructuredSession, type StructuredOutcome, type StructuredSession } from './review.js';
 import { sandboxEnvDenials, sessionEnvironment } from './session.js';
 import { MAX_REQUEST_BYTES, MAX_TITLE_CHARS } from './setup.js';
@@ -368,6 +369,25 @@ export interface IssueImportOptions {
   // The whole read's time; ISSUE_IMPORT_TIMEOUT_MS by default.
   timeoutMs?: number;
   signal?: AbortSignal;
+  // A plan read (src/planning-source.ts): the estimate is read on either engine.
+  estimates?: boolean;
+  // A Refresh's saved site: a workspace whose issue_import site is another one is refused
+  // (issue_import_refused) before any session.
+  expectedSite?: string;
+  // A plan read's settings as its caller read them (src/planning-source.ts planSettings): a
+  // workspace whose issue_import settings are now other ones is refused (issue_import_refused,
+  // SETTINGS_CHANGED) before any session.
+  expectedSettings?: IssueImportSettings;
+}
+
+// The refusal of a plan read whose saved source names another site than the workspace's.
+export const SITE_DIFFERS = 'The configured Jira site differs from the saved source.';
+// The refusal of a plan read whose issue_import settings changed since its caller read them.
+export const SETTINGS_CHANGED = 'The issue_import settings in workspaces.json changed while the issue was read; try again.';
+
+// Whether two issue_import settings are the same: prefixes (in order), site, hook and points_field.
+export function sameIssueImport(a: IssueImportSettings, b: IssueImportSettings): boolean {
+  return a.site === b.site && a.hook === b.hook && a.points_field === b.points_field && a.prefixes.length === b.prefixes.length && a.prefixes.every((prefix, at) => prefix === b.prefixes[at]);
 }
 
 const deny = (reason: string): HookJSONOutput => ({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } });
@@ -538,8 +558,9 @@ export function jiraPointsOf(key: string, estimates: readonly ReadEstimate[]): J
 }
 
 // Reads one issue of a workspace by its key (see the header). Throws FactoryError: the workspace
-// (workspace_not_found, issue_import_off), the key (issue_key_invalid, issue_key_not_allowed) and the
-// hook (issue_import_unavailable) before any session; then the timeout (issue_import_failed), the
+// (workspace_not_found, issue_import_off), the key (issue_key_invalid, issue_key_not_allowed), a plan
+// read's expected site and settings (issue_import_refused) and the hook (issue_import_unavailable)
+// before any session; then the timeout (issue_import_failed), the
 // server's sign-in (issue_import_unavailable), the hook's refusal (issue_import_refused), the
 // session's failure (issue_import_failed), the issue not found (issue_not_found) and an answer
 // without a read of the issue (issue_import_failed).
@@ -562,6 +583,12 @@ export async function importIssue(workspace: string, key: string, options: Issue
     throw new FactoryError('issue_key_not_allowed', `${key} is not an issue of workspace "${workspace}": its issue_import prefixes are ${settings.prefixes.join(', ')}.`);
   }
   const { site, hook } = settings;
+  if (options.expectedSite !== undefined && options.expectedSite !== site) {
+    throw new FactoryError('issue_import_refused', SITE_DIFFERS);
+  }
+  if (options.expectedSettings !== undefined && !sameIssueImport(options.expectedSettings, settings)) {
+    throw new FactoryError('issue_import_refused', SETTINGS_CHANGED);
+  }
   try {
     if (!(await stat(hook)).isFile()) {
       throw new Error('not a file');
@@ -570,7 +597,7 @@ export async function importIssue(workspace: string, key: string, options: Issue
   } catch { // missing, not a file or not executable: the read never runs without the hook
     throw new FactoryError('issue_import_unavailable', `The issue_import hook of workspace "${workspace}" is not an executable file; the factory reads no issue without it.`);
   }
-  const workflow = (await readWorkspaceEngine(workspace)) === 'workflow';
+  const workflow = options.estimates === true || (await readWorkspaceEngine(workspace)) === 'workflow';
   const timeoutMs = options.timeoutMs ?? ISSUE_IMPORT_TIMEOUT_MS;
   const timeout = AbortSignal.timeout(timeoutMs);
   const signal = options.signal !== undefined ? AbortSignal.any([timeout, options.signal]) : timeout;

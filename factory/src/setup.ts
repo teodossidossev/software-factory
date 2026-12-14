@@ -21,9 +21,12 @@ import {
   type Workspace, workspaceApp, type WorkspaceColor, workspaceColor, workspaceDigest, type WorkspaceEdit, type WorkspaceEntry, WORKSPACE_NAME_DESCRIPTION, WORKSPACE_NAME_PATTERN,
 } from './registry.js';
 import { approvePlan, type PlanApproval } from './plan-approval.js';
+import { type IssueImporter, type PlanningSourceState, readPlanningSource } from './planning-source.js';
 import { FileCache, taskDisplay, usableWorkspaces, type WorkspaceLookup } from './setup-display.js';
-import { ARCHIVE_DIR, checkTaskFolders, draftContent, jiraDraftRaw, landsAfter, MAX_TASK_BYTES, parseFrontMatter, readTask, TASK_DIR, taskSha256, TICKET_DESCRIPTION, TICKET_PATTERN, type TicketRef, writeTask, type WriteTaskResult } from './task-file.js';
+import { type CreatedTicket, createTicket, type RefreshedPlan, refreshPlan, type TicketDeps } from './setup-ticket.js';
+import { ARCHIVE_DIR, checkTaskFolders, landsAfter, MAX_TASK_BYTES, parseFrontMatter, readTask, TASK_DIR, taskSha256, TICKET_DESCRIPTION, TICKET_PATTERN, type TicketRef, writeTask, type WriteTaskResult } from './task-file.js';
 import type { TicketHistory } from './ticket-history.js';
+import type { PlanningSource } from './workflow-schema.js';
 
 export const MAX_TITLE_CHARS = 200;
 export const MAX_REQUEST_BYTES = 64 * 1024;
@@ -53,6 +56,9 @@ export interface WorkspaceRow {
   digest: { track: boolean; my_work: boolean };
   // auto_land of workspaces.json, read at each call, as resolveWorkspace's autoLand; else absent.
   auto_land?: true;
+  // Its workflow's plan source, and why that workflow does not load (planner then) or null (src/planning-source.ts).
+  planning_source: PlanningSource;
+  planning_problem: string | null;
 }
 
 // The workspaces payload's settings: the hand-over default (SF_HANDOFF) and the morning
@@ -137,8 +143,10 @@ export interface TicketInput {
   title: string;
   request: string;
   owner?: TicketOwner;
-  // The Jira estimate that Fill from the issue read for this ticket (a workflow workspace only).
+  // The Jira estimate that Fill from the issue read for this ticket (a planner skeleton of a workflow workspace only).
   jira_points?: { issue: string; raw: number };
+  // The source the form shows (src/planning-source.ts createSource); absent: the workspace's.
+  planning_source?: PlanningSource;
 }
 
 export interface SetupOptions {
@@ -157,6 +165,10 @@ export interface SetupOptions {
   history?: TicketHistory;
   // SF_HANDOFF (the workspaces payload's handoff_default); checkout by default.
   handoffDefault?: HandoffMode;
+  // The issue read of a Jira Create and Refresh (none: both refused), and the run queue's lock of a
+  // ticket Refresh commits under (none: no queue lock).
+  importer?: IssueImporter;
+  withTicket?: <T>(workspace: string, ticket: string, work: () => Promise<T>) => Promise<T>;
 }
 
 // What the dependency rule reads of a job, current or archived; eventsPath: its events.jsonl.
@@ -258,7 +270,7 @@ async function isFile(path: string): Promise<boolean> {
 }
 
 // The names of an action: invalid_name, then (with a ticket) invalid_ticket.
-function checkNames(name: string, ticket?: string): void {
+export function checkNames(name: string, ticket?: string): void {
   if (!WORKSPACE_NAME_PATTERN.test(name)) {
     throw new FactoryError('invalid_name', `workspace name must be ${WORKSPACE_NAME_DESCRIPTION}.`);
   }
@@ -306,13 +318,17 @@ export async function defaultBranch(checkout: string): Promise<string> {
 }
 
 // A workspace's row of the Setup (the page shows the path as registered).
-function rowOf(name: string, entry: WorkspaceEntry, liveJobs: number, problem: string | null, derived: string | null): WorkspaceRow {
+function rowOf(name: string, entry: WorkspaceEntry, liveJobs: number, problem: string | null, derived: string | null, source: PlanningSourceState): WorkspaceRow {
   return {
     name, path: entry.read_checkout, liveJobs, problem, handoff: entry.handoff ?? null, color: workspaceColor(name, entry.color),
     ...(entry.label !== undefined ? { label: entry.label } : {}), ...(entry.auto_land === true && name === AUTO_LAND_WORKSPACE && entry.product !== true ? { auto_land: true as const } : {}),
-    app: workspaceApp(name, entry), description: entry.description ?? null, derived_description: derived, digest: workspaceDigest(entry),
+    app: workspaceApp(name, entry), description: entry.description ?? null, derived_description: derived, digest: workspaceDigest(entry), ...source,
   };
 }
+
+// A row's plan source; another failure than the workflow's is logged and shown as planner with a problem.
+const rowSource = (name: string, configRoot: string): Promise<PlanningSourceState> => readPlanningSource(name, configRoot).catch((error: unknown) => (
+  console.error(error), { planning_source: 'planner' as const, planning_problem: 'The workspace\'s workflow could not be read.' }));
 
 // The User's words of New ticket for a ticket: <state dir>/requests/<workspace>/<ticket>.<ext>.
 export function requestFile(stateDir: string, workspace: string, ticket: string, ext = 'md'): string {
@@ -326,6 +342,8 @@ export class Setup {
   readonly #now: () => number;
   readonly #history: TicketHistory | undefined;
   readonly #handoffDefault: HandoffMode;
+  readonly #importer: IssueImporter | undefined;
+  readonly #withTicket: SetupOptions['withTicket'];
   // "<workspace>/<ticket>" -> the Git answer of branchMerged for the job's branch, and when.
   readonly #mergeChecks = new Map<string, { at: number; branch: string; merged: boolean }>();
   // The lists' reads of Task files (tickets, jobDependencies, chains, archivedTickets, taskTitle),
@@ -340,6 +358,8 @@ export class Setup {
     this.#now = options.now ?? Date.now;
     this.#history = options.history;
     this.#handoffDefault = options.handoffDefault ?? 'checkout';
+    this.#importer = options.importer;
+    this.#withTicket = options.withTicket;
   }
 
   // The history record of a write by the User, or none without a history.
@@ -371,7 +391,7 @@ export class Setup {
       } catch (error) {
         problem = error instanceof FactoryError ? error.message : 'The checkout could not be verified.';
       }
-      rows.push(rowOf(name, entry, live.get(name) ?? 0, problem, derived));
+      rows.push(rowOf(name, entry, live.get(name) ?? 0, problem, derived, await rowSource(name, this.#configDir)));
     }
     return rows;
   }
@@ -415,7 +435,7 @@ export class Setup {
       });
       registry.workspaces[name] = entry;
       await saveRegistry(registry, this.#configDir);
-      return rowOf(name, entry, 0, null, await derivedDescription(real));
+      return rowOf(name, entry, 0, null, await derivedDescription(real), await rowSource(name, this.#configDir));
     });
   }
 
@@ -448,7 +468,7 @@ export class Setup {
       registry.workspaces[name] = edited;
       await saveRegistry(registry, this.#configDir);
       const live = (await this.#liveJobs()).get(name) ?? 0;
-      return rowOf(name, edited, live, null, await derivedDescription(real));
+      return rowOf(name, edited, live, null, await derivedDescription(real), await rowSource(name, this.#configDir));
     });
   }
 
@@ -943,41 +963,19 @@ export class Setup {
     return rows;
   }
 
-  // Writes the ticket skeleton through the Task file writer (the exclude entry, the job guard) and
-  // keeps the User's words for the conversation and its owner (chatgpt by default) in the state
-  // directory; an existing Task file for the ticket is never replaced from here. It answers with
-  // the ticket's place and the workspace's auto_planner as this create read it, for the page's
-  // planner start. A Jira estimate (jira_points) goes into the skeleton as jiraDraftRaw allows it.
-  createTicket(input: TicketInput): Promise<{ workspace: string; ticket: string; path: string; base: string; auto_planner?: true }> {
-    return this.#exclusive(async () => {
-      const { workspace: name, ticket } = input;
-      checkNames(name, ticket);
-      const title = input.title.trim();
-      if (title === '' || /[\r\n\0]/.test(title) || title.length > MAX_TITLE_CHARS) {
-        throw new FactoryError('invalid_content', `The title must be one line of 1 to ${MAX_TITLE_CHARS} characters.`);
-      }
-      const request = input.request;
-      if (request.trim() === '' || request.includes('\0') || /\p{Surrogate}/u.test(request) || Buffer.byteLength(request, 'utf8') > MAX_REQUEST_BYTES) {
-        throw new FactoryError('invalid_content', `The request must be 1 to ${MAX_REQUEST_BYTES} bytes of text.`);
-      }
-      const workspace = await resolveWorkspace(name, this.#configDir);
-      const jiraRaw = await jiraDraftRaw(input.jira_points, ticket, name, dirname(this.#jobs.root));
-      const path = `${TASK_DIR}/${ticket}.md`;
-      // Only a missing file is no Task file; any other failure is thrown.
-      const exists = await readFile(join(workspace.workCheckout, path)).then(() => true, (error: NodeJS.ErrnoException) => (error.code === 'ENOENT' ? false : Promise.reject(error)));
-      if (exists) {
-        throw new FactoryError('ticket_exists', `${path} already exists in workspace "${name}"; the ticket is listed below.`);
-      }
-      const base = await defaultBranch(workspace.workCheckout);
-      await writeTask(workspace, ticket, draftContent(ticket, title, base, jiraRaw), this.#jobs, { record: this.#record(name, ticket, 'created') });
-      // A new ticket starts without images: a folder left behind by a Task file removed by
-      // hand goes, once the skeleton is written (the writer's guard has passed).
-      if (canHaveAttachments(ticket)) {
-        await rm(join(workspace.workCheckout, TASK_DIR, ticket), { recursive: true, force: true });
-      }
-      await this.#writeOwner(name, ticket, input.owner ?? 'chatgpt');
-      await writeFileAtomic(this.#requestPath(name, ticket), Buffer.from(request.replace(/\r\n/g, '\n'), 'utf8'));
-      return { workspace: name, ticket, path, base, ...(workspace.autoPlanner === true ? { auto_planner: true as const } : {}) };
-    });
+  // What New ticket and Refresh need of the Setup (src/setup-ticket.ts).
+  #ticketDeps(): TicketDeps {
+    return { configDir: this.#configDir, jobs: this.#jobs, exclusive: this.#exclusive, withTicket: this.#withTicket, importer: this.#importer, record: (name, ticket, kind) => this.#record(name, ticket, kind),
+      writeOwner: (name, ticket, owner) => this.#writeOwner(name, ticket, owner), requestPath: (name, ticket) => this.#requestPath(name, ticket) };
+  }
+
+  // New ticket: the planner skeleton or the Jira plan, by the workspace's plan source (src/setup-ticket.ts).
+  createTicket(input: TicketInput): Promise<CreatedTicket> {
+    return createTicket(this.#ticketDeps(), input);
+  }
+
+  // Refresh of a Jira plan (sf plan refresh, the ticket page), over the version expectedSha256 when given.
+  refreshPlan(name: string, ticket: string, expectedSha256?: string): Promise<RefreshedPlan> {
+    return refreshPlan(this.#ticketDeps(), name, ticket, expectedSha256);
   }
 }

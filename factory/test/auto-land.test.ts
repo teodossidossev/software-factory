@@ -27,7 +27,7 @@ import type { IdleOutcome, ImplementerSession } from '../src/session.js';
 import { runLandingUpdate, smokeAfterRestart, type UpdateOptions } from '../src/update.js';
 import { describeEvent } from '../src/watch.js';
 import {
-  AutoLand, type AutoLandPorts, checkLandingFence, claimLanding, CONTINUES_REFUSAL, landingId, landingPath, type LandingRecord, listLandings, readLanding,
+  AutoLand, type AutoLandPorts, CANARY_REFUSAL, checkLandingFence, claimLanding, CONTINUES_REFUSAL, landingId, landingPath, type LandingRecord, listLandings, readLanding,
   writeLanding, PLANNER_QUIET_MS, UPDATE_CAP_MS, CHECK_RETRY_CAP_MS, UPDATER_START_MS,
 } from '../src/execution/auto-land.js';
 import { ownHold, serveStartHolds } from '../src/execution/auto-land-holds.js';
@@ -361,6 +361,113 @@ test('a job that continues another ticket\'s merge request is not landed: report
   await land.pass();
   assert.deepEqual((await autoLandEvents(r.jobs)).map(([action]) => action), ['refused', 'refused']);
   assert.deepEqual((await listLandings(r.state)).records, []);
+});
+
+// The workspace's engine file (src/workspace-engine.ts) in the rig's state directory: switched to workflow by default.
+const ENGINE_FILE = (state: string): string => join(state, 'workspace-engines', `${WS}.json`);
+const WORKFLOW_ENGINE = JSON.stringify({
+  schema_version: 1, workspace: WS, mode: 'workflow', revision: 1,
+  history: [{ mode: 'workflow', revision: 1, at: '2026-12-13T08:00:00.000Z', actor: 'user', via: 'dashboard', canaries: ['SF-8@2026-12-13T07:00:00.000Z', 'SF-9@2026-12-13T07:00:00.000Z'] }],
+});
+async function putEngine(state: string, text = WORKFLOW_ENGINE): Promise<void> {
+  await mkdir(join(state, 'workspace-engines'), { recursive: true });
+  await writeFile(ENGINE_FILE(state), text);
+}
+
+test('a workflow canary of a classic workspace is not landed: reported once per revision; once the engine file says workflow, the next pass lands it', async () => {
+  const r = await rig();
+  await putTask(r.state, 'SF-1');
+  await putJob(r.jobs, jobOf({ canary_revision: 0 }), READY);
+  const land = new Evidenced(r.ports());
+  // No engine file: classic at revision 0.
+  await land.pass();
+  await land.pass();
+  assert.deepEqual(await autoLandEvents(r.jobs), [['refused', CANARY_REFUSAL]]);
+  assert.deepEqual(r.notes, [['refused', CANARY_REFUSAL]]);
+  assert.deepEqual(r.calls, []);
+  assert.deepEqual((await listLandings(r.state)).records, []);
+  assert.equal((await r.jobs.read(WS, 'SF-1'))!.state, 'ready_for_human_review');
+  // The switch, read at the next pass by the same AutoLand (never cached).
+  await putEngine(r.state);
+  await land.pass();
+  const id = landingId({ workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: SHA });
+  assert.deepEqual(r.calls, [`create ${id.slice(0, 8)}`, `merge ${SHA.slice(0, 8)}`, 'mark', 'archive']);
+  assert.equal((await readLanding(r.state, id))!.status, 'planner_wait');
+  assert.deepEqual(r.notes.map(([action]) => action), ['refused', 'archived']);
+});
+
+test('a ready job without canary_revision lands beside a waiting canary of its classic workspace', async () => {
+  const r = await rig();
+  await putTask(r.state, 'SF-1');
+  await putJob(r.jobs, jobOf({ canary_revision: 0 }), READY);
+  await putTask(r.state, 'SF-2');
+  // SF-2 is ready later than the canary, so the canary comes first in the order and is passed over.
+  await putJob(r.jobs, jobOf({ ticket: 'SF-2', branch: 'SF-2-x' }), [[null, 'starting', 0, T0], ['preparing_mr', 'ready_for_human_review', 1, '2026-12-13T09:50:00.000Z']]);
+  const land = new Evidenced(r.ports());
+  assert.deepEqual((await land.candidates()).map((candidate) => candidate.job.ticket), ['SF-2']);
+  await land.pass();
+  const id = landingId({ workspace: WS, ticket: 'SF-2', created_at: T0, iteration: 1, sha: SHA });
+  assert.deepEqual(r.calls, [`create ${id.slice(0, 8)}`, `merge ${SHA.slice(0, 8)}`, 'mark', 'archive']);
+  assert.equal((await readLanding(r.state, id))!.key.ticket, 'SF-2');
+  assert.deepEqual(await autoLandEvents(r.jobs), [['refused', CANARY_REFUSAL]]);
+  assert.equal((await r.jobs.read(WS, 'SF-1'))!.state, 'ready_for_human_review');
+});
+
+test('an engine file the reader cannot read keeps the canary waiting: not JSON, inconsistent, a link, a folder, unreadable', async () => {
+  const r = await rig();
+  await putTask(r.state, 'SF-1');
+  await putJob(r.jobs, jobOf({ canary_revision: 0 }), READY);
+  const land = new Evidenced(r.ports());
+  const elsewhere = join(await fresh('engine'), 'workflow.json');
+  await writeFile(elsewhere, WORKFLOW_ENGINE);
+  const layouts: Array<[string, () => Promise<void>]> = [
+    ['not JSON', () => putEngine(r.state, '{"mode": "workflow"')],
+    ['inconsistent', () => putEngine(r.state, WORKFLOW_ENGINE.replace('"revision":1,"history"', '"revision":2,"history"'))],
+    ['a link', async () => {
+      await rm(ENGINE_FILE(r.state), { force: true });
+      await symlink(elsewhere, ENGINE_FILE(r.state));
+    }],
+    ['a folder', async () => {
+      await rm(ENGINE_FILE(r.state), { force: true });
+      await mkdir(ENGINE_FILE(r.state));
+    }],
+    ['unreadable', async () => {
+      await rm(ENGINE_FILE(r.state), { recursive: true, force: true });
+      await putEngine(r.state);
+      await chmod(ENGINE_FILE(r.state), 0o000);
+    }],
+  ];
+  for (const [layout, put] of layouts) {
+    await put();
+    await land.pass();
+    assert.deepEqual([layout, r.calls], [layout, []]);
+    assert.deepEqual([layout, (await listLandings(r.state)).records], [layout, []]);
+  }
+  assert.deepEqual(await autoLandEvents(r.jobs), [['refused', CANARY_REFUSAL]]);
+  await chmod(ENGINE_FILE(r.state), 0o600);
+});
+
+test('the claim refuses a canary whose workspace went back to classic between the eligibility and the claim', async () => {
+  const r = await rig();
+  await putTask(r.state, 'SF-1');
+  await putJob(r.jobs, jobOf({ canary_revision: 0 }), READY);
+  await putEngine(r.state);
+  const land = new Evidenced(r.ports({
+    locks: {
+      locked: async (work) => {
+        // A rollback to classic lands between the eligibility and the lock.
+        await rm(ENGINE_FILE(r.state), { force: true });
+        return work();
+      },
+      gitLocked: (_name, work) => work(),
+    },
+  }));
+  await land.pass();
+  assert.deepEqual((await listLandings(r.state)).records, []);
+  assert.deepEqual(r.calls, []);
+  // The next pass finds it waiting and reports it once.
+  await land.pass();
+  assert.deepEqual(await autoLandEvents(r.jobs), [['refused', CANARY_REFUSAL]]);
 });
 
 test('evidence: a job whose iteration lacks the reviewed tree stays with the user, logged once, with no refusal reported', async () => {

@@ -207,7 +207,7 @@ test('a sandbox that ends before its handshake is refused (startup_failed), its 
   assert.ok(!JSON.stringify(record).includes(f.worktree));
   // The classic runner's delegation.
   const seen: TestRun[] = [];
-  const stub = { run: async (run: TestRun): Promise<TestsResult> => (seen.push(run), { aborted: true }) };
+  const stub = { run: async (run: TestRun): Promise<TestsResult> => (seen.push(run), { aborted: true }), refuse: async (): Promise<TestsResult> => assert.fail('no refusal') };
   assert.deepEqual(await runTestCommand({ command: 'true', cwd: f.worktree, hidden: [], timeoutMs: 1000, signal: new AbortController().signal, guard: stub }), { aborted: true });
   assert.equal(seen.length, 1);
   const guard = new GuardedCommand({ ...f.launch, credentials: ['TOKEN'] });

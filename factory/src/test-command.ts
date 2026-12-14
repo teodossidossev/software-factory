@@ -165,6 +165,9 @@ export type Ending = Pick<TestsRecord, 'exit_code' | 'timed_out' | 'outcome' | '
 // the run in place of runTestCommand's classic sandbox and returns its result.
 export interface CommandGuard {
   run(run: TestRun): Promise<TestsResult>;
+  // The run's preparation failed before its sandbox's handshake: the guard's sanitized prelaunch
+  // refusal (sandbox_unavailable, no details), its refusal kept for the guarded hold.
+  refuse(run: TestRun): Promise<TestsResult>;
 }
 
 // One run of runTestCommand: the command, where, what is hidden, how long, and what cancels it.

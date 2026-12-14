@@ -21,6 +21,7 @@ import {
   E2E_FAILED_PREFIX, E2E_PORT_PROBE_MS, type E2eRecord, e2eChecksLine, e2eFixContent, FailedTests, MAX_FAILED_TESTS, runE2eCommand,
 } from '../src/e2e-command.js';
 import type { E2eArtifacts } from '../src/e2e-artifacts.js';
+import { GuardedCommand } from '../src/execution/workflow-command-launch.js';
 import { E2E_RUNNER, e2eEvent } from '../src/execution/events.js';
 import { bwrapArgs, cleanOutput, configChangedReason, NODE_HEAP_REASON, type TestsRecord } from '../src/test-command.js';
 import { BWRAP_CANNOT_START, bubblewrapStarts, fakeBwrapBin } from './support/harness.js';
@@ -693,4 +694,32 @@ test("EC-10 the texts: e2eFixContent with and without ports and failing tests, e
   const short = e2eEvent(1, 'run-2', plain);
   assert.deepEqual([short.failed_tests, short.tail, 'tail_truncated' in short, 'reason' in short], [0, 'ok 1\nnot ok 2', false, false]);
   assert.equal(E2E_RUNNER, 'e2e');
+});
+
+test('a guarded run whose preparation fails before its sandbox\'s handshake (its run directory not made, its limit used up before the start) ends as the guard\'s sanitized sandbox_unavailable refusal; a classic run keeps its record', async () => {
+  // A workflow claim's guard (src/execution/workflow-command-launch.ts) whose launch would be allowed.
+  const guarded = (): GuardedCommand => new GuardedCommand({
+    context: { workspace: 'app', ticket: 'T-1', created_at: '2026-12-15T09:00:00.000Z', snapshot_digest: 'd'.repeat(64), step_id: 'run_e2e', attempt: null, iterations: 0, executor: { kind: 'command', handler: 'e2e' } },
+    jobDir: root, stateDir: root, configDir: root, env: {}, bwrapPath: '/bin/false', platform: 'linux', skillSources: [], credentials: [], lock: undefined, ports: undefined, resolvedPorts: [],
+  });
+  const run = { command: 'touch ran.txt', cwd: worktree, hidden: [], ports: [], changed: [], baseCommit: 'b'.repeat(40), timeoutMs: 60_000, signal: new AbortController().signal };
+  const sanitized = (record: E2eRecord, guard: GuardedCommand, name: string): void => {
+    assert.deepEqual([record.outcome, record.reason, record.stop_code, record.timed_out, record.output, record.ports, record.failed_tests, guard.refusal?.reason],
+      ['unavailable', 'sandbox_unavailable', 'sandbox_unavailable', false, '', [], [], 'preparation_failed'], name);
+  };
+  // The run directory cannot be made (its temporary folder is gone).
+  const missing = join(tmp, 'gone');
+  const noDir = guarded();
+  const dirless = await runE2eCommand({ ...run, tmp: missing, guard: noDir });
+  assert.equal(dirless.aborted, false);
+  sanitized((dirless as Extract<typeof dirless, { aborted: false }>).record, noDir, 'no run directory');
+  const classicDir = await runE2eCommand({ ...run, tmp: missing });
+  assert.match((classicDir as Extract<typeof classicDir, { aborted: false }>).record.reason!, /^the run directory could not be made \(ENOENT\)$/u);
+  // The limit used up before the start.
+  const late = guarded();
+  const timed = await runE2eCommand({ ...run, tmp, timeoutMs: 0, guard: late });
+  sanitized((timed as Extract<typeof timed, { aborted: false }>).record, late, 'limit used up');
+  const classicLate = (await runE2eCommand({ ...run, tmp, timeoutMs: 0 })) as Extract<Awaited<ReturnType<typeof runE2eCommand>>, { aborted: false }>;
+  assert.deepEqual([classicLate.record.outcome, classicLate.record.timed_out, classicLate.record.stop_code], ['failed', true, undefined]);
+  assert.equal(existsSync(join(worktree, 'ran.txt')), false, 'nothing started');
 });

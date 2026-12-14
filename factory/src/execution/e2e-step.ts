@@ -223,6 +223,9 @@ export class E2eStep {
     if (lock === undefined) {
       return { aborted: true };
     }
+    // A guarded run's result once runE2eCommand returned (completed or cancelled): a lock that cannot be
+    // released then is logged, and the result stands, a sandbox_integrity_changed stop included.
+    let ran: E2eResult | undefined;
     try {
       const classicTree = meta.base_commit !== undefined && meta.base_commit === job.base_commit ? meta.commit_tree : undefined;
       const tree = await worktreeProofTree(this.#ports.locks, job, classicTree);
@@ -234,7 +237,7 @@ export class E2eStep {
       const ports = [...settings.ports];
       const timeoutMs = config.e2eTimeoutMs ?? DEFAULT_E2E_TIMEOUT_MS;
       await this.#store.jobs.appendEvent(name, ticket, { ts: now(), iteration, type: 'e2e_started', run, command: settings.command, ports, timeout_ms: timeoutMs });
-      return await runE2eCommand({
+      ran = await runE2eCommand({
         command: settings.command, cwd: job.worktree!, hidden, ports, changed: changedPaths(meta), baseCommit, timeoutMs, since: granted, signal,
         onOutput: (chunk, stream) => {
           shadow.output?.push(chunk);
@@ -246,8 +249,14 @@ export class E2eStep {
         },
         onArtifacts: (artifacts) => (shadow.artifacts = artifacts), ...(guard !== undefined ? { guard } : {}),
       });
+      return ran;
     } finally {
-      await lock.release();
+      await lock.release().catch((error: unknown) => {
+        if (guard === undefined || ran === undefined) {
+          throw error;
+        }
+        console.error(`${name}/${ticket}: the e2e lock could not be released after the run of iteration ${iteration}; its result stands: ${errorMessage(error)}`);
+      });
     }
   }
 

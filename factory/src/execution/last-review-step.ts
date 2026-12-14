@@ -133,7 +133,7 @@ export class LastReviewStep {
     // replaced): the run starts only when the MR text turn ends (holds, afterText), which follows the capture,
     // and only with a complete one. An iteration whose files cannot be read waits too.
     const shots = await screenshotsReady(this.#store.jobs, job, workspace).catch((error: unknown) => (console.error(error), undefined));
-    if (shots === undefined || (shots.hashes.length > 0 && (!afterText || shots.capture === undefined))) {
+    if (shots === undefined || (shots.eligible && (!afterText || shots.capture === undefined))) {
       return;
     }
     // The run of an earlier iteration is replaced: cancelled, it leaves no classic trace.
@@ -257,7 +257,7 @@ export class LastReviewStep {
   async #screenshots(job: Job): Promise<VerifiedImage[]> {
     const registry = await this.#ports.settings.resolve(job.workspace).catch(() => undefined);
     const shots = await screenshotsReady(this.#store.jobs, job, { name: job.workspace, product: registry?.product });
-    if (shots.hashes.length > 0 && shots.capture === undefined) {
+    if (shots.eligible && shots.capture === undefined) {
       throw new Error(`the dashboard screenshots of iteration ${job.iteration} are missing`);
     }
     return (shots.capture?.shots ?? []).map((shot, index) => ({ name: dashboardEvidence(index + 1), alt: shot.label, type: 'image/png', data: shot.png }));

@@ -6,8 +6,13 @@
 // workflow's projection; two Goals weeks with points and timings (one Task of them the factory's own
 // workspace's), the Stats of the same costs and
 // runs, and one record on each other data page. No file of the factory's state is read: the data is
-// all here, and the workflow is the installed template's.
-// Also the pages a capture takes, each with what it shows of this data once it is drawn (PAGES).
+// all here, and the workflow is the package's own classic template's.
+// Also the pages a capture takes, each with what it shows of this data once it is drawn (PAGES),
+// and which pages a change of a dashboard file shows (WEB_PAGES, SHARED).
+// A capture compiles this module from the reviewed worktree and runs it in a sandbox of its own
+// (src/dashboard-capture-host.ts): the data side of the capture is the change's; only
+// runFixtureWorker (src/dashboard-capture.ts) imports it there, and reads its exports as they are
+// here: WEB_PAGES, SHARED, PAGES, fixtureReply and streamEvents.
 /// <reference path="../web/types.d.ts" />
 import { readFileSync } from 'node:fs';
 import { loadConfig } from './config.js';
@@ -56,6 +61,22 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   [`${J}/mr`, { selector: '#mrTitle', value: true }],
   [`${J}/changes`, { selector: '#dbody .r .c.add' }],
 ]);
+
+// The pages a file of factory/web/ shows, by its name; any other file there, and every file of
+// factory/static/, shows the shared ones (SHARED). Each a page of PAGES.
+export const SHARED: readonly string[] = ['#board', '#workflow', '#goals', '#stats', J, `${J}/changes`, `${J}/mr`];
+export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
+  'board.ts': ['#board'], 'coordinator.ts': ['#board'], 'home.ts': ['#board', '#home'],
+  'workflow-view.ts': ['#workflow'], 'workflow-graph.ts': ['#workflow'], 'workflow-planning.ts': ['#workflow'], 'workflow-editor.ts': ['#workflow'],
+  'goals.ts': ['#goals'],
+  'reports.ts': ['#digest', '#stats'], 'digest-brief.ts': ['#digest'],
+  'review-page.ts': ['#merge-requests'],
+  'skills.ts': ['#skills'],
+  'worklog.ts': ['#worklog'], 'worklog-day.ts': ['#worklog'],
+  'ticket-page.ts': [`#${WS}/SF-4/ticket`], 'planner.ts': [`#${WS}/SF-4/ticket`],
+  'composer.ts': [J], 'last-review.ts': [J], 'stop-words.ts': [J],
+  'review-results.ts': [J, `${J}/mr`], 'job-page.ts': [J, `${J}/mr`, `${J}/changes`], 'job-screens.ts': [J, `${J}/mr`, `${J}/changes`],
+};
 
 // The themes each page is drawn in, light first, and how long one page in one theme may take.
 export const THEMES = ['light', 'dark'] as const;
@@ -339,7 +360,8 @@ const WORKLOG_DAY: WorklogDay = {
   left_out: [], dismiss_reason: null, failure: null, corrections: [], total_minutes: 480,
 };
 
-// The installed classic workflow, as the Workflow page shows it for the fixture's workspace.
+// The package's classic workflow (in a capture, the worktree's workflows/classic.yaml), as the
+// Workflow page shows it for the fixture's workspace.
 function workflowView(): WorkflowViewPayload {
   const text = readFileSync(new URL('workflows/classic.yaml', PACKAGE_ROOT), 'utf8');
   return { workspaces: [WS], selection: projectWorkflowView(WS, buildWorkflow('classic', text), { read_checkout: '/fixture' }, loadConfig({})), can_edit_overlay: false };
@@ -367,12 +389,25 @@ export function streamEvents(job: string | null): FixtureEvent[] {
 // The ready job's Report of its iteration: the Stream's round reads its Done section for its row.
 const REPORT = '# Report: SF-1, iteration 1\n\n## Done\n\nThe greeting names the whole world.\n\n## Checks\n\nnpm test: pass\n';
 
+// A reply of the fixture, of an explicit kind: JSON (body: the value, sent as
+// application/json; charset=utf-8), or text (body: the text, sent as contentType).
+export type FixtureReply = { kind: 'json'; body: unknown } | { kind: 'text'; body: string; contentType: string };
+export const json = (body: unknown): FixtureReply => ({ kind: 'json', body });
+export const text = (body: string, contentType: string): FixtureReply => ({ kind: 'text', body, contentType });
+
 // The reply to a GET of the page (path: after the origin, without its query), or undefined for a
-// path it does not read: a 404. A string is a text reply (the Report), anything else JSON.
-export function fixtureReply(path: string, query: URLSearchParams): unknown {
+// path it does not read: a 404. The Report as Markdown text, as the real route sends it; every
+// other reply JSON.
+export function fixtureReply(path: string, query: URLSearchParams): FixtureReply | undefined {
   if (path === `/api/jobs/${WS}/${READY.ticket}/iterations/1/report`) {
-    return REPORT;
+    return text(REPORT, 'text/markdown; charset=utf-8');
   }
+  const found = jsonReply(path, query);
+  return found === undefined ? undefined : json(found);
+}
+
+// The JSON value of a reply (fixtureReply), or undefined for a path the page does not read.
+function jsonReply(path: string, query: URLSearchParams): unknown {
   const job = /^\/api\/jobs\/([^/]+)\/([^/]+)(?:\/(stream|changes|file|mr-view))?$/u.exec(path);
   if (job !== null) {
     const row = JOBS.find((each) => each.workspace === decodeURIComponent(job[1]!) && each.ticket === decodeURIComponent(job[2]!));

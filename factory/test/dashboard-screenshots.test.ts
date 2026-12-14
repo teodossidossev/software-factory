@@ -3,9 +3,12 @@
 // files), the factory's own workspace only; the capture kept as one attempt only when every page and
 // theme is there as a PNG within its bounds (src/result-evidence.ts saveDashboardScreenshots); the
 // published capture verified on every read (a partial set, a linked, hard-linked or corrupt PNG, an
-// older iteration's capture count as none); the host's capture through bwrap (a pass-through bwrap
-// here: a nested one cannot run where the tests do) with the worker and a fake Chrome
-// (test/support/fake-chrome.ts), its failures and its cancel, the scratch folder gone after each;
+// older iteration's capture count as none; checked against the labels it recorded, a legacy one
+// against the installed mapping); the host's capture through bwrap (a pass-through bwrap here: a
+// nested one cannot run where the tests do) with the change's own fixture worker, the driver and a
+// fake Chrome (test/support/fake-chrome.ts), the worktree's pages, readiness checks and replies
+// used, a legacy fixture's too, its failures (compile, exports, selection, the fixture worker's
+// exit, overflow, invalid messages, errors and time) and its cancel, the scratch folder gone after each;
 // the Goals readiness on both versions of the page (with tiles, and with one weekly table); where a
 // Chrome is installed, every page of this checkout's dashboard captured with it through the
 // pass-through bwrap (and #workflow on an older api/workflows answer without action_settings), and where the real bubblewrap starts too, one capture in both for real, with a
@@ -21,9 +24,10 @@ import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { PACKAGE_ROOT } from '../src/package-root.js';
 import {
-  browserMount, captureDashboard, CaptureAborted, captureSandboxArgs, changedPathsOf, chromePath, dashboardHashes, dashboardLabels, dashboardSelection, PAGE_TIMEOUT_MS, type PageReadiness, PAGES, publishedSince, screenshotsApply,
-  installMount, screenshotsReady, sweepScratch, verifiedScreenshots,
+  browserMount, CaptureAborted, captureSandboxArgs, changedPathsOf, chromePath, dashboardEligiblePaths, dashboardHashes, dashboardLabels, INSTALLED_MAPPING, PAGE_TIMEOUT_MS, type PageReadiness, PAGES,
+  publishedSince, screenshotsApply, installMount, screenshotsReady, sweepScratch, verifiedScreenshots,
 } from '../src/dashboard-screenshots.js';
+import { captureDashboard } from '../src/dashboard-capture-host.js';
 import { pageScripts, readinessScript } from '../src/dashboard-capture.js';
 import { DASHBOARD_SCRIPTS } from '../src/dashboard.js';
 import { fixtureReply, streamEvents } from '../src/dashboard-fixtures.js';
@@ -32,7 +36,7 @@ import { type DashboardShot, MAX_DASHBOARD_ATTEMPT_BYTES, saveDashboardScreensho
 import { MAX_SCREENSHOT_BYTES, PNG_SIGNATURE } from '../src/e2e-artifacts.js';
 import { readCommandAttempt } from '../src/review-result-store.js';
 import { hiddenMounts } from '../src/test-command.js';
-import { ONE_PIXEL_PNG, writeFakeChrome } from './support/fake-chrome.js';
+import { fetchesIn, ONE_PIXEL_PNG, seedFixturePackage, writeFakeChrome } from './support/fake-chrome.js';
 import { BWRAP_CANNOT_START, bubblewrapStarts } from './support/harness.js';
 
 const root = await mkdtemp(join(tmpdir(), 'sf-dashboard-shots-'));
@@ -43,13 +47,15 @@ after(() => rm(root, { recursive: true, force: true }));
 const realChrome = await chromePath({}).catch(() => undefined);
 // Whether Chrome's socket fits under this host's temporary folder: the tests' scratch parent, the
 // capture's scratch folder and its tmp, then Chrome's own folder (a Unix socket's path: 107 bytes).
-const socketFits = join(realpathSync(tmpdir()), 'sfd-XXXXXX', 'sf-dashboard-XXXXXX', 'tmp', 'com.google.Chrome.XXXXXX', 'SingletonSocket').length <= 107;
+const socketFits = join(realpathSync(tmpdir()), 'sfd-XXXXXX', 'sf-dashboard-XXXXXX', 'driver', 'tmp', 'com.google.Chrome.XXXXXX', 'SingletonSocket').length <= 107;
 const browserSkip = (): string | false => (realChrome === undefined ? 'no Chrome or Chromium is installed here'
   : !socketFits ? 'the temporary folder\'s path is too long for Chrome\'s socket (set a shorter TMPDIR)' : false);
 const J = '#fixture/SF-1';
 const ALL = [...PAGES.keys()];
 const SHARED = ['#board', '#workflow', '#goals', '#stats', J, `${J}/mr`, `${J}/changes`];
 const FACTORY = { name: 'software-factory' };
+// The installed mapping, for the selections below.
+const dashboardHashesOf = (paths: readonly string[]): string[] => dashboardHashes(paths, INSTALLED_MAPPING);
 
 test('each file of factory/web/ shows its pages; every other file there and every file of factory/static/ the shared ones; other paths none; each page once, in PAGES order', () => {
   const cases: Array<[string, string[]]> = [
@@ -61,26 +67,34 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     ['job-page.ts', [J, `${J}/mr`, `${J}/changes`]], ['job-screens.ts', [J, `${J}/mr`, `${J}/changes`]],
   ];
   for (const [name, hashes] of cases) {
-    assert.deepEqual(dashboardHashes([`factory/web/${name}`]), hashes, name);
+    assert.deepEqual(dashboardHashesOf([`factory/web/${name}`]), hashes, name);
   }
   const shared = ALL.filter((hash) => SHARED.includes(hash));
   for (const path of ['factory/web/core.ts', 'factory/web/types.d.ts', 'factory/web/DESIGN.md', 'factory/web/nested/board.ts', 'factory/static/app.css', 'factory/static/dashboard.html']) {
-    assert.deepEqual(dashboardHashes([path]), shared, path);
+    assert.deepEqual(dashboardHashesOf([path]), shared, path);
   }
   for (const path of ['factory/src/dashboard.ts', 'web/board.ts', 'factory/webx/board.ts', 'factory/staticx.css', 'README.md']) {
-    assert.deepEqual(dashboardHashes([path]), [], path);
+    assert.deepEqual(dashboardHashesOf([path]), [], path);
   }
   // Each page once, in PAGES order, whatever the order of the files.
-  assert.deepEqual(dashboardHashes(['factory/web/job-page.ts', 'factory/web/goals.ts', 'factory/web/board.ts', 'factory/web/home.ts', 'factory/web/board.ts']), ['#board', '#home', '#goals', J, `${J}/mr`, `${J}/changes`]);
-  assert.deepEqual(dashboardHashes(['factory/web/skills.ts', 'factory/static/app.css']), [...shared.slice(0, 4), '#skills', ...shared.slice(4)].filter((hash, index, all) => all.indexOf(hash) === index).sort((a, b) => ALL.indexOf(a) - ALL.indexOf(b)));
+  assert.deepEqual(dashboardHashesOf(['factory/web/job-page.ts', 'factory/web/goals.ts', 'factory/web/board.ts', 'factory/web/home.ts', 'factory/web/board.ts']), ['#board', '#home', '#goals', J, `${J}/mr`, `${J}/changes`]);
+  assert.deepEqual(dashboardHashesOf(['factory/web/skills.ts', 'factory/static/app.css']), [...shared.slice(0, 4), '#skills', ...shared.slice(4)].filter((hash, index, all) => all.indexOf(hash) === index).sort((a, b) => ALL.indexOf(a) - ALL.indexOf(b)));
   assert.deepEqual(dashboardLabels(['#board', J]), ['#board [light]', '#board [dark]', `${J} [light]`, `${J} [dark]`]);
+});
+
+test('a fixture\'s own mapping selects: its pages in its PAGES order, a worktree-only page included; a page it chooses that its PAGES lacks is refused, naming the page', () => {
+  const mapping = { WEB_PAGES: { 'core.ts': ['#zeta', '#alpha'], 'gone.ts': ['#nowhere'] }, SHARED: ['#alpha'], PAGES: new Map([['#alpha', { selector: '.a' }], ['#zeta', { selector: '.z' }]]) };
+  assert.deepEqual(dashboardHashes(['factory/web/core.ts'], mapping), ['#alpha', '#zeta']);
+  assert.deepEqual(dashboardHashes(['factory/static/app.css', 'factory/src/x.ts'], mapping), ['#alpha']);
+  assert.deepEqual(dashboardHashes([], mapping), []);
+  assert.throws(() => dashboardHashes(['factory/web/gone.ts'], mapping), (error: Error & { code?: string }) => error.code === 'dashboard_screenshots_missing' && error.message === 'the page #nowhere a changed file shows is not one the fixture\'s PAGES knows.');
 });
 
 test('the changed paths: the files with a rename\'s old path; the older changed_files only when the meta has no files, even an empty files list wins', () => {
   const file = (path: string, from?: string) => ({ path, status: from === undefined ? 'modified' as const : 'renamed' as const, ...(from !== undefined ? { from } : {}), sensitive: 'no' as const, scope: 'none' as const, additions: 1, deletions: 0 });
   const renamed = changedPathsOf({ files: [file('factory/src/old-goals.ts', 'factory/web/goals.ts')], changed_files: [{ path: 'factory/web/board.ts', added: 1, removed: 0 }] });
   assert.deepEqual(renamed, ['factory/src/old-goals.ts', 'factory/web/goals.ts']);
-  assert.deepEqual(dashboardHashes(renamed), ['#goals']);
+  assert.deepEqual(dashboardHashesOf(renamed), ['#goals']);
   assert.deepEqual(changedPathsOf({ changed_files: [{ path: 'factory/web/board.ts', added: 1, removed: 0 }] }), ['factory/web/board.ts']);
   assert.deepEqual(changedPathsOf({ files: [], changed_files: [{ path: 'factory/web/board.ts', added: 1, removed: 0 }] }), []);
 });
@@ -100,20 +114,30 @@ async function jobWith(name: string, iteration: number, paths: string[], legacy 
   return { jobs, job };
 }
 
-test('the factory\'s own workspace only, unless a product; an iteration not published yet or without a dashboard file selects nothing', async () => {
+test('the factory\'s own workspace only, unless a product; the eligible paths are the iteration\'s files in factory/web/ and factory/static/ (a rename\'s old path, legacy changed_files); an iteration not published yet or without a dashboard file has none', async () => {
   assert.equal(screenshotsApply(FACTORY), true);
   assert.equal(screenshotsApply({ name: 'software-factory', product: true }), false);
   assert.equal(screenshotsApply({ name: 'app' }), false);
-  const { jobs, job } = await jobWith('select', 1, ['factory/web/goals.ts']);
-  assert.deepEqual(await dashboardSelection(jobs, job, FACTORY), ['#goals']);
-  assert.deepEqual(await dashboardSelection(jobs, job, { name: 'app' }), []);
-  assert.deepEqual(await dashboardSelection(jobs, { ...job, iteration: 0 }, FACTORY), []);
+  const { jobs, job } = await jobWith('select', 1, ['factory/web/goals.ts', 'factory/src/a.ts', 'factory/static/app.css']);
+  assert.deepEqual(await dashboardEligiblePaths(jobs, job, FACTORY), ['factory/web/goals.ts', 'factory/static/app.css']);
+  assert.deepEqual(await dashboardEligiblePaths(jobs, job, { name: 'app' }), []);
+  assert.deepEqual(await dashboardEligiblePaths(jobs, job, { name: 'software-factory', product: true }), []);
+  assert.deepEqual(await dashboardEligiblePaths(jobs, { ...job, iteration: 0 }, FACTORY), []);
   const legacy = await jobWith('legacy', 1, ['factory/web/skills.ts'], true);
-  assert.deepEqual(await dashboardSelection(legacy.jobs, legacy.job, FACTORY), ['#skills']);
+  assert.deepEqual(await dashboardEligiblePaths(legacy.jobs, legacy.job, FACTORY), ['factory/web/skills.ts']);
+  const renamed = new JobStore(join(root, 'renamed'));
+  const moved = { workspace: 'software-factory', ticket: 'SF-9', iteration: 1 };
+  await mkdir(renamed.iterationDir(moved.workspace, moved.ticket, 1), { recursive: true });
+  await writeFile(join(renamed.iterationDir(moved.workspace, moved.ticket, 1), 'meta.json'), JSON.stringify({
+    iteration: 1, changed_files: [], files: [{ path: 'factory/src/old-board.ts', from: 'factory/web/board.ts', status: 'renamed', sensitive: 'no', scope: 'none', additions: 0, deletions: 0 }],
+  }));
+  assert.deepEqual(await dashboardEligiblePaths(renamed, moved, FACTORY), ['factory/web/board.ts']);
   const none = await jobWith('none', 1, ['factory/src/a.ts']);
-  assert.deepEqual(await screenshotsReady(none.jobs, none.job, FACTORY), { hashes: [], capture: undefined });
+  assert.deepEqual(await screenshotsReady(none.jobs, none.job, FACTORY), { eligible: false, capture: undefined });
+  assert.deepEqual(await screenshotsReady(jobs, job, FACTORY), { eligible: true, capture: undefined });
   // An iteration whose meta.json cannot be read throws: the caller stops, it never skips the capture.
-  await assert.rejects(dashboardSelection(jobs, { ...job, iteration: 2 }, FACTORY));
+  await assert.rejects(dashboardEligiblePaths(jobs, { ...job, iteration: 2 }, FACTORY));
+  await assert.rejects(screenshotsReady(jobs, { ...job, iteration: 2 }, FACTORY));
 });
 
 // A PNG of size bytes (its signature, then filler).
@@ -136,15 +160,18 @@ test('a capture is kept only whole: every page and theme once, each a PNG of at 
   await refused(shotsOf(many, MAX_SCREENSHOT_BYTES - 1), many, /over 8 MiB together/);
   await refused(shotsOf(['#board [sepia]']), ['#board [sepia]'], /not a set of page and theme labels/);
   await refused([], [], /not a set/);
+  // Labels that are not pairs of one page, light then dark, are no capture's.
+  await refused(shotsOf(['#board [dark]', '#board [light]']), ['#board [dark]', '#board [light]'], /not a set/);
+  await refused(shotsOf(['#board [light]', '#goals [dark]']), ['#board [light]', '#goals [dark]'], /not a set/);
   assert.equal(5 * (MAX_SCREENSHOT_BYTES - 1) > MAX_DASHBOARD_ATTEMPT_BYTES, true);
   // Nothing of a refusal stays.
   assert.deepEqual(await readdir(dir).catch(() => []), ['iterations']);
   // At the bounds: kept, in the order of the labels, whatever the order of the shots.
   const result = await saveDashboardScreenshots(dir, 1, '2026-12-13T10:00:00.000Z', labels, shotsOf(labels, MAX_SCREENSHOT_BYTES).reverse());
   assert.deepEqual(result.evidence.map((entry) => [entry.path.split('/').at(-1), entry.note, entry.producer, entry.kind]), labels.map((label, index) => [`dashboard-${index + 1}.png`, label, 'dashboard_screenshots', 'screenshot']));
-  assert.deepEqual([result.step, result.status, result.iteration, result.findings, result.omissions], ['dashboard_screenshots', 'pass', 1, [], []]);
+  assert.deepEqual([result.step, result.status, result.iteration, result.findings, result.omissions, result.dashboard_expected_labels], ['dashboard_screenshots', 'pass', 1, [], [], labels]);
   assert.deepEqual(await readCommandAttempt(jobs, job, 'dashboard_screenshots', 1, result.attempt), result);
-  const verified = await verifiedScreenshots(jobs, job, labels);
+  const verified = await verifiedScreenshots(jobs, job);
   assert.deepEqual(verified?.shots.map((shot) => shot.label), labels);
   assert.deepEqual(verified?.shots.map((shot) => shot.png.equals(png(MAX_SCREENSHOT_BYTES, labels.indexOf(shot.label) + 1))), [true, true, true, true]);
 });
@@ -155,42 +182,83 @@ test('the published capture is verified on each read: a partial set, a linked, h
   const labels = dashboardLabels(['#board']);
   // An older iteration's capture does not count for the job's iteration.
   await saveDashboardScreenshots(dir, 1, '2026-12-13T09:00:00.000Z', labels, shotsOf(labels));
-  assert.equal(await verifiedScreenshots(jobs, job, labels), undefined);
-  assert.notEqual(await verifiedScreenshots(jobs, { ...job, iteration: 1 }, labels), undefined);
-  // A capture of other pages (a partial set for these labels) is none.
-  await saveDashboardScreenshots(dir, 2, '2026-12-13T09:10:00.000Z', ['#board [light]'].concat('#goals [dark]'), shotsOf(['#board [light]', '#goals [dark]']));
-  assert.equal(await verifiedScreenshots(jobs, job, labels), undefined);
+  assert.equal(await verifiedScreenshots(jobs, job), undefined);
+  assert.notEqual(await verifiedScreenshots(jobs, { ...job, iteration: 1 }), undefined);
+  // A capture is checked against the labels it recorded: one of other pages (a worktree-only page) is complete as it is.
+  const other = dashboardLabels(['#only-here']);
+  assert.deepEqual((await verifiedScreenshots(jobs, job, (await saveDashboardScreenshots(dir, 2, '2026-12-13T09:10:00.000Z', other, shotsOf(other))).attempt))?.shots.map((shot) => shot.label), other);
   const first = await saveDashboardScreenshots(dir, 2, '2026-12-13T09:20:00.000Z', labels, shotsOf(labels));
   const second = await saveDashboardScreenshots(dir, 2, '2026-12-13T09:30:00.000Z', labels, shotsOf(labels).map((shot) => ({ ...shot, png: png(80) })));
-  assert.equal((await verifiedScreenshots(jobs, job, labels))?.result.attempt, second.attempt);
-  assert.equal((await verifiedScreenshots(jobs, job, labels, first.attempt))?.result.attempt, first.attempt);
-  assert.equal(publishedSince(await verifiedScreenshots(jobs, job, labels), '2026-12-13T09:25:00.000Z'), true);
-  assert.equal(publishedSince(await verifiedScreenshots(jobs, job, labels), '2026-12-13T09:35:00.000Z'), false);
+  assert.equal((await verifiedScreenshots(jobs, job))?.result.attempt, second.attempt);
+  assert.equal((await verifiedScreenshots(jobs, job, first.attempt))?.result.attempt, first.attempt);
+  assert.equal(publishedSince(await verifiedScreenshots(jobs, job), '2026-12-13T09:25:00.000Z'), true);
+  assert.equal(publishedSince(await verifiedScreenshots(jobs, job), '2026-12-13T09:35:00.000Z'), false);
   const fileOf = (attempt: string, n: number): string => join(dir, 'evidence', 'dashboard_screenshots', attempt, `dashboard-${n}.png`);
   // The newest one's second file a link: it is none, and the complete older one never stands in for it.
   await rm(fileOf(second.attempt, 2));
   await writeFile(join(root, 'elsewhere.png'), png(80));
   await symlink(join(root, 'elsewhere.png'), fileOf(second.attempt, 2));
-  assert.equal(await verifiedScreenshots(jobs, job, labels), undefined);
-  assert.equal((await verifiedScreenshots(jobs, job, labels, first.attempt))?.result.attempt, first.attempt);
+  assert.equal(await verifiedScreenshots(jobs, job), undefined);
+  assert.equal((await verifiedScreenshots(jobs, job, first.attempt))?.result.attempt, first.attempt);
   await rm(fileOf(second.attempt, 2));
   await writeFile(fileOf(second.attempt, 2), png(80));
-  assert.equal((await verifiedScreenshots(jobs, job, labels))?.result.attempt, second.attempt);
+  assert.equal((await verifiedScreenshots(jobs, job))?.result.attempt, second.attempt);
   // A hard link and corrupt bytes: none.
   await rm(fileOf(second.attempt, 1));
   await writeFile(join(root, 'hard.png'), png(64, 1));
   await link(join(root, 'hard.png'), fileOf(second.attempt, 1));
-  assert.equal(await verifiedScreenshots(jobs, job, labels), undefined);
+  assert.equal(await verifiedScreenshots(jobs, job), undefined);
   await rm(fileOf(second.attempt, 1));
   await writeFile(fileOf(second.attempt, 1), Buffer.from('not a png at all'));
-  assert.equal(await verifiedScreenshots(jobs, job, labels), undefined);
+  assert.equal(await verifiedScreenshots(jobs, job), undefined);
   await writeFile(fileOf(second.attempt, 1), png(64, 1));
-  assert.equal((await verifiedScreenshots(jobs, job, labels))?.result.attempt, second.attempt);
+  assert.equal((await verifiedScreenshots(jobs, job))?.result.attempt, second.attempt);
   // A linked evidence folder: none.
   await rm(join(dir, 'evidence', 'dashboard_screenshots', second.attempt), { recursive: true });
   await symlink(join(dir, 'evidence', 'dashboard_screenshots', first.attempt), join(dir, 'evidence', 'dashboard_screenshots', second.attempt));
-  assert.equal(await verifiedScreenshots(jobs, job, labels), undefined);
-  assert.equal(await verifiedScreenshots(jobs, job, []), undefined);
+  assert.equal(await verifiedScreenshots(jobs, job), undefined);
+  assert.equal(await verifiedScreenshots(jobs, { ...job, iteration: 0 }), undefined);
+});
+
+// The result file of a capture, in its job's directory.
+const resultFile = (dir: string, iteration: number, attempt: string): string => join(dir, `dashboard-screenshots-${iteration}.result-${attempt}.json`);
+
+test('a legacy capture (no recorded labels) is checked against its iteration\'s files by the installed mapping, and is none when its meta.json cannot be read; a malformed newer result is none, and an older complete one is never taken instead; evidence out of its recorded order is none', async () => {
+  const { jobs, job } = await jobWith('legacy-verify', 1, ['factory/web/board.ts']);
+  const dir = jobs.dir(job.workspace, job.ticket);
+  const labels = dashboardLabels(['#board']);
+  const older = await saveDashboardScreenshots(dir, 1, '2026-12-13T09:00:00.000Z', labels, shotsOf(labels));
+  // The older one made legacy: its labels taken out; it still verifies by the installed mapping of board.ts.
+  const legacy = JSON.parse(await readFile(resultFile(dir, 1, older.attempt), 'utf8')) as Record<string, unknown>;
+  delete legacy.dashboard_expected_labels;
+  await writeFile(resultFile(dir, 1, older.attempt), JSON.stringify(legacy));
+  assert.equal((await verifiedScreenshots(jobs, job))?.result.attempt, older.attempt);
+  assert.equal((await verifiedScreenshots(jobs, job))?.result.dashboard_expected_labels, undefined);
+  // Its iteration's meta.json unreadable: no labels, no capture.
+  const meta = join(jobs.iterationDir(job.workspace, job.ticket, 1), 'meta.json');
+  const kept = await readFile(meta, 'utf8');
+  await writeFile(meta, '{not json');
+  assert.equal(await verifiedScreenshots(jobs, job), undefined);
+  await writeFile(meta, kept);
+  // A legacy capture of other pages than its files show is none.
+  await writeFile(meta, JSON.stringify({ ...JSON.parse(kept) as object, files: [{ path: 'factory/web/goals.ts', status: 'modified', sensitive: 'no', scope: 'none', additions: 1, deletions: 0 }] }));
+  assert.equal(await verifiedScreenshots(jobs, job), undefined);
+  await writeFile(meta, kept);
+  // A newer result whose labels are malformed: none, and the older complete one is not taken instead.
+  const newer = await saveDashboardScreenshots(dir, 1, '2026-12-13T09:10:00.000Z', labels, shotsOf(labels));
+  for (const broken of [[], ['#board [light]'], ['#board [light]', '#board [light]'], ['#board [dark]', '#board [light]'], ['#board [light]', '#goals [dark]'], ['board [light]', 'board [dark]'], 'x']) {
+    const value = JSON.parse(await readFile(resultFile(dir, 1, newer.attempt), 'utf8')) as Record<string, unknown>;
+    await writeFile(resultFile(dir, 1, newer.attempt), JSON.stringify({ ...value, dashboard_expected_labels: broken }));
+    assert.equal(await verifiedScreenshots(jobs, job), undefined, JSON.stringify(broken));
+  }
+  // Recorded labels in another order than its evidence: none.
+  const two = dashboardLabels(['#board', '#goals']);
+  const swapped = await saveDashboardScreenshots(dir, 1, '2026-12-13T09:20:00.000Z', two, shotsOf(two));
+  const value = JSON.parse(await readFile(resultFile(dir, 1, swapped.attempt), 'utf8')) as Record<string, unknown>;
+  await writeFile(resultFile(dir, 1, swapped.attempt), JSON.stringify({ ...value, dashboard_expected_labels: dashboardLabels(['#goals', '#board']) }));
+  assert.equal(await verifiedScreenshots(jobs, job), undefined);
+  await writeFile(resultFile(dir, 1, swapped.attempt), JSON.stringify(value));
+  assert.deepEqual((await verifiedScreenshots(jobs, job))?.shots.map((shot) => shot.label), two);
 });
 
 // A pass-through bwrap (a nested real one cannot run here): runs the command after "--" from --chdir's folder.
@@ -201,16 +269,42 @@ async function passThroughBwrap(): Promise<string> {
   return path;
 }
 
-// A worktree with factory/web and factory/static, its web scripts compiling (or, broken, not).
-async function worktree(name: string, broken = false): Promise<string> {
+// A worktree with factory/web and factory/static, its web scripts compiling (or, broken, not), and
+// its fixture package: this checkout's (seedFixturePackage), or with fixtures, a module of its own.
+async function worktree(name: string, broken = false, fixtures?: string): Promise<string> {
   const dir = join(root, name);
   await mkdir(join(dir, 'factory', 'web'), { recursive: true });
   await mkdir(join(dir, 'factory', 'static'), { recursive: true });
   await writeFile(join(dir, 'factory', 'tsconfig.web.json'), JSON.stringify({ compilerOptions: { target: 'es2023', strict: true, types: [], lib: ['es2023', 'dom'], rootDir: 'web' }, include: ['web'] }));
   await writeFile(join(dir, 'factory', 'web', 'core.ts'), broken ? 'const x: number = "no";\n' : '"use strict";\nconst shown: number = 1;\nvoid shown;\n');
   await writeFile(join(dir, 'factory', 'static', 'dashboard.html'), '<!doctype html><title>fixture</title>');
+  if (fixtures === undefined) {
+    await seedFixturePackage(dir);
+  } else {
+    await mkdir(join(dir, 'factory', 'src'), { recursive: true });
+    await mkdir(join(dir, 'factory', 'workflows'), { recursive: true });
+    await writeFile(join(dir, 'factory', 'package.json'), JSON.stringify({ name: 'fixture-package', type: 'module' }));
+    await writeFile(join(dir, 'factory', 'src', 'dashboard-fixtures.ts'), fixtures);
+  }
   return dir;
 }
+
+// A fixture module of a worktree's own: its exports as given (each a TypeScript expression, or
+// omitted), and the body of its fixtureReply before its undefined.
+function fixtureModule(parts: { webPages?: string; shared?: string; pages?: string; reply?: string; events?: string }): string {
+  return [
+    parts.webPages !== undefined ? `export const WEB_PAGES: Record<string, string[]> = ${parts.webPages};` : '',
+    parts.shared !== undefined ? `export const SHARED: string[] = ${parts.shared};` : '',
+    parts.pages !== undefined ? `export const PAGES = ${parts.pages};` : '',
+    `export function fixtureReply(path: string, query: URLSearchParams): unknown {\n  void query;\n  ${parts.reply ?? ''}\n  return undefined;\n}`,
+    `export function streamEvents(job: string | null): unknown {\n  return ${parts.events ?? '[{ event: \'jobs\', data: { job } }]'};\n}`,
+  ].join('\n');
+}
+
+// A fixture of today's form: core.ts shows the worktree-only page #only-here, drawn once
+// #only-here-ready holds; reply: the body of its fixtureReply.
+const OWN_PAGES = 'new Map<string, unknown>([[\'#only-here\', { selector: \'#only-here-ready\', min: 1 }]])';
+const ownFixture = (reply = ''): string => fixtureModule({ webPages: '{ \'core.ts\': [\'#only-here\'] }', shared: '[\'#only-here\']', pages: OWN_PAGES, reply });
 
 const scratchLeft = async (tmp: string): Promise<string[]> => (await readdir(tmp)).filter((name) => name.startsWith('sf-dashboard-'));
 
@@ -219,25 +313,26 @@ test('the capture: the worktree\'s scripts compiled, then each page in each them
   const tmp = join(root, 'capture-tmp');
   await mkdir(tmp);
   const ok = await writeFakeChrome(root, 'ok');
+  const paths = ['factory/web/board.ts', 'factory/web/composer.ts', 'factory/src/a.ts'];
   const hashes = ['#board', J];
-  const shots = await captureDashboard({ worktree: await worktree('wt-ok'), hashes, hidden: [], signal: new AbortController().signal, env: { SF_DASHBOARD_CHROME: ok.path }, tmp, bwrap });
-  assert.deepEqual(shots.map((shot) => shot.label), dashboardLabels(hashes));
-  assert.equal(shots.every((shot) => shot.png.equals(ONE_PIXEL_PNG)), true);
+  const captured = await captureDashboard({ worktree: await worktree('wt-ok'), paths, hidden: [], signal: new AbortController().signal, env: { SF_DASHBOARD_CHROME: ok.path }, tmp, bwrap });
+  assert.deepEqual(captured.expectedLabels, dashboardLabels(hashes));
+  assert.deepEqual(captured.shots.map((shot) => shot.label), dashboardLabels(hashes));
+  assert.equal(captured.shots.every((shot) => shot.png.equals(ONE_PIXEL_PNG)), true);
   assert.deepEqual(await scratchLeft(tmp), []);
   const failing = async (options: Partial<Parameters<typeof captureDashboard>[0]>, reason: RegExp): Promise<void> => {
-    await assert.rejects(captureDashboard({ worktree: await worktree('wt-ok'), hashes, hidden: [], signal: new AbortController().signal, env: { SF_DASHBOARD_CHROME: ok.path }, tmp, bwrap, ...options }),
+    await assert.rejects(captureDashboard({ worktree: await worktree('wt-ok'), paths, hidden: [], signal: new AbortController().signal, env: { SF_DASHBOARD_CHROME: ok.path }, tmp, bwrap, ...options }),
       (error: Error & { code?: string }) => error.code === 'dashboard_screenshots_missing' && reason.test(error.message));
     assert.deepEqual(await scratchLeft(tmp), []);
   };
   await failing({ env: { SF_DASHBOARD_CHROME: (await writeFakeChrome(root, 'error')).path } }, /the page #board \[light\] logged an error: uncaught Error: fixture boom/);
   await failing({ worktree: await worktree('wt-broken', true) }, /^compiling the dashboard's scripts failed \(web\/core\.ts\(1,7\): error TS2322/);
   await failing({ env: { SF_DASHBOARD_CHROME: 'chrome' } }, /SF_DASHBOARD_CHROME is not the absolute path/);
-  await failing({ hashes: ['#nowhere'] }, /the page #nowhere is not one the capture knows/);
-  await failing({ hashes: [] }, /no page to capture/);
-  // A cancel kills the worker (here waiting on a screenshot that never comes): no stop's error.
+  await failing({ paths: [] }, /^no changed dashboard file to capture\.$/);
+  // A cancel kills both children (here the driver waiting on a screenshot that never comes): no stop's error.
   const controller = new AbortController();
   const hang = await writeFakeChrome(root, 'hang');
-  const cancelled = captureDashboard({ worktree: await worktree('wt-ok'), hashes, hidden: [], signal: controller.signal, env: { SF_DASHBOARD_CHROME: hang.path }, tmp, bwrap });
+  const cancelled = captureDashboard({ worktree: await worktree('wt-ok'), paths, hidden: [], signal: controller.signal, env: { SF_DASHBOARD_CHROME: hang.path }, tmp, bwrap });
   setTimeout(() => controller.abort(), 3000);
   await assert.rejects(cancelled, (error: unknown) => error instanceof CaptureAborted);
   assert.deepEqual(await scratchLeft(tmp), []);
@@ -250,12 +345,132 @@ test('a page\'s time covers all of its capture: a protocol command that never an
   for (const [mode, command] of [['stall', 'Target.attachToTarget'], ['hang', 'Page.captureScreenshot']] as const) {
     const chrome = await writeFakeChrome(join(root, `stalled-${mode}`), mode);
     const started = Date.now();
-    await assert.rejects(captureDashboard({ worktree: await worktree('wt-stall'), hashes: ['#board'], hidden: [], signal: new AbortController().signal, env: { SF_DASHBOARD_CHROME: chrome.path }, tmp, bwrap }),
+    await assert.rejects(captureDashboard({ worktree: await worktree('wt-stall'), paths: ['factory/web/board.ts'], hidden: [], signal: new AbortController().signal, env: { SF_DASHBOARD_CHROME: chrome.path }, tmp, bwrap }),
       (error: Error & { code?: string }) => error.code === 'dashboard_screenshots_missing' && error.message === `the page #board [light] did not finish within 10 s (waiting on ${command})`);
     const took = Date.now() - started;
     assert.ok(took >= PAGE_TIMEOUT_MS && took < PAGE_TIMEOUT_MS + 20_000, `${mode}: ${took} ms`);
     assert.deepEqual(await scratchLeft(tmp), []);
   }
+});
+
+// A capture of worktree name (fixtures: its own module) through a pass-through bwrap and a fake
+// Chrome that GETs fetch after each navigation: the capture or its error, and the fake's log.
+async function captureOf(name: string, options: { fixtures?: string; paths?: string[]; fetch?: string[]; mode?: 'ok' | 'hang'; signal?: AbortSignal } = {}): Promise<{ captured?: Awaited<ReturnType<typeof captureDashboard>>; error?: Error & { code?: string }; log: string; tmp: string }> {
+  const tmp = join(root, `${name}-tmp`);
+  await mkdir(tmp, { recursive: true });
+  const chrome = await writeFakeChrome(join(root, `${name}-chrome`), options.mode ?? 'ok');
+  await chrome.setFetch(options.fetch ?? []);
+  try {
+    const captured = await captureDashboard({ worktree: await worktree(name, false, options.fixtures), paths: options.paths ?? ['factory/web/core.ts'], hidden: [], signal: options.signal ?? new AbortController().signal, env: { SF_DASHBOARD_CHROME: chrome.path }, tmp, bwrap: await passThroughBwrap() });
+    return { captured, log: await readFile(chrome.log, 'utf8').catch(() => ''), tmp };
+  } catch (error) {
+    return { error: error as Error & { code?: string }, log: await readFile(chrome.log, 'utf8').catch(() => ''), tmp };
+  }
+}
+
+const body = (fetch: { body: string }): string => Buffer.from(fetch.body, 'base64').toString('utf8');
+
+test('the data side comes from the change: a worktree-only page, its readiness selector and its reply are used in both themes; the labels are the worktree\'s pages in the installed themes', { timeout: 120_000 }, async () => {
+  const { captured, error, log, tmp } = await captureOf('wt-own', { fixtures: ownFixture('if (path === \'/api/only\') { return { kind: \'json\', body: { only: \'here\', query } }; }'), fetch: ['/api/only?x=1', '/api/nowhere'] });
+  assert.equal(error, undefined, error?.message);
+  assert.deepEqual(captured!.expectedLabels, ['#only-here [light]', '#only-here [dark]']);
+  assert.deepEqual(captured!.shots.map((shot) => shot.label), captured!.expectedLabels);
+  assert.equal(log.split('\n').filter((line) => line.startsWith('navigate ') && line.endsWith('#only-here')).length, 2);
+  assert.equal(log.split('\n').filter((line) => line.startsWith('evaluate ') && line.includes('#only-here-ready')).length >= 2, true);
+  const fetches = fetchesIn(log);
+  assert.equal(fetches.length, 4);
+  for (const theme of [0, 1]) {
+    const [only, missing] = [fetches[theme * 2]!, fetches[theme * 2 + 1]!];
+    assert.deepEqual([only.status, only.type], [200, 'application/json; charset=utf-8']);
+    assert.deepEqual(JSON.parse(body(only)), { only: 'here', query: {} });
+    assert.deepEqual([missing.path, missing.status], ['/api/nowhere', 404]);
+  }
+  assert.deepEqual(await scratchLeft(tmp), []);
+});
+
+test('this checkout\'s fixtures through the capture: the round\'s Report as its exact Markdown bytes, a file version as JSON, the change feed\'s events on connect with the job\'s detail, and no pins read (404)', { timeout: 120_000 }, async () => {
+  const report = '/api/jobs/fixture/SF-1/iterations/1/report';
+  const file = '/api/jobs/fixture/SF-1/file?at=base&of=1&path=src%2Fgreeting.ts';
+  const { error, log } = await captureOf('wt-real-fixtures', { paths: ['factory/web/board.ts'], fetch: [report, file, '/api/stream?job=fixture%2FSF-1', '/api/pins'] });
+  assert.equal(error, undefined, error?.message);
+  const [reportShot, fileShot, stream, pins] = fetchesIn(log).slice(0, 4);
+  const expected = fixtureReply(report, new URLSearchParams());
+  assert.equal(expected?.kind, 'text');
+  assert.deepEqual([reportShot!.status, reportShot!.type, body(reportShot!)], [200, 'text/markdown; charset=utf-8', expected!.kind === 'text' ? expected!.body : '']);
+  assert.deepEqual([fileShot!.status, fileShot!.type, JSON.parse(body(fileShot!))], [200, 'application/json; charset=utf-8', { kind: 'text', text: '// The greeting.\nexport const greeting = "hello";\n' }]);
+  assert.deepEqual([stream!.status, stream!.type], [200, 'text/event-stream']);
+  const events = [...body(stream!).matchAll(/^event: (.+)$/gmu)].map((match) => match[1]);
+  assert.deepEqual(events, streamEvents('fixture/SF-1').map((event) => event.event));
+  assert.equal(pins!.status, 404);
+});
+
+test('a legacy worktree fixture (no mapping exports, plain replies): the installed mapping with the worktree\'s PAGES, and its replies served as it gives them, /api/pins included; a string is plain text', { timeout: 120_000 }, async () => {
+  const legacy = fixtureModule({
+    pages: 'new Map<string, unknown>([[\'#board\', { selector: \'#cols .card\' }]])',
+    reply: 'if (path === \'/api/pins\') { return { pins: [{ id: 1 }] }; }\n  if (path === \'/api/report\') { return \'# Report\\n\'; }',
+  });
+  const { captured, error, log } = await captureOf('wt-legacy', { fixtures: legacy, paths: ['factory/web/board.ts'], fetch: ['/api/pins', '/api/report'] });
+  assert.equal(error, undefined, error?.message);
+  assert.deepEqual(captured!.expectedLabels, ['#board [light]', '#board [dark]']);
+  const [pins, report] = fetchesIn(log);
+  assert.deepEqual([pins!.status, pins!.type, JSON.parse(body(pins!))], [200, 'application/json; charset=utf-8', { pins: [{ id: 1 }] }]);
+  assert.deepEqual([report!.status, report!.type, body(report!)], [200, 'text/plain; charset=utf-8', '# Report\n']);
+  assert.ok(log.split('\n').some((line) => line.startsWith('evaluate ') && line.includes('#cols .card')));
+});
+
+test('compile, export and selection failures stop the capture before Chrome starts, each naming why; no scratch folder stays', { timeout: 180_000 }, async () => {
+  const cases: Array<[string, string, string[], RegExp]> = [
+    ['compile', ownFixture().replace('void query;', 'const wrong: number = \'no\';\n  void wrong;'), ['factory/web/core.ts'], /^compiling factory\/src\/dashboard-fixtures\.ts failed \(src\/dashboard-fixtures\.ts\(\d+,\d+\): error TS2322/],
+    ['missing', fixtureModule({ webPages: '{}', shared: '[]' }), ['factory/web/core.ts'], /^the fixture worker failed: the fixture module factory\/src\/dashboard-fixtures\.ts has no export PAGES\.$/],
+    ['one-mapping', fixtureModule({ webPages: '{}', pages: OWN_PAGES }), ['factory/web/core.ts'], /^the fixture worker failed: the fixture module factory\/src\/dashboard-fixtures\.ts has no export SHARED\.$/],
+    ['shared', fixtureModule({ webPages: '{}', shared: '[\'no hash\'] as string[]', pages: OWN_PAGES }), ['factory/web/core.ts'], /exports SHARED, but not as a list of page hashes\.$/],
+    ['pages', fixtureModule({ webPages: '{}', shared: '[]', pages: '[[\'#a\', { selector: \'.a\' }]]' }), ['factory/web/core.ts'], /exports PAGES, but not as a Map of page hashes to their readiness checks\.$/],
+    ['readiness', fixtureModule({ webPages: '{}', shared: '[]', pages: 'new Map<string, unknown>([[\'#a\', { selector: \'\' }]])' }), ['factory/web/core.ts'], /exports PAGES, but not as a Map/],
+    ['empty-checks', fixtureModule({ webPages: '{}', shared: '[]', pages: 'new Map<string, unknown>([[\'#a\', []]])' }), ['factory/web/core.ts'], /exports PAGES, but not as a Map/],
+    ['min', fixtureModule({ webPages: '{}', shared: '[]', pages: 'new Map<string, unknown>([[\'#a\', { selector: \'.a\', min: 0 }]])' }), ['factory/web/core.ts'], /exports PAGES, but not as a Map/],
+    ['unknown', fixtureModule({ webPages: '{ \'core.ts\': [\'#nowhere\'] }', shared: '[]', pages: OWN_PAGES }), ['factory/web/core.ts'], /^the page #nowhere a changed file shows is not one the fixture's PAGES knows\.$/],
+    ['empty', fixtureModule({ webPages: '{ \'core.ts\': [] }', shared: '[]', pages: OWN_PAGES }), ['factory/web/core.ts'], /^the changed files show no page the fixture knows$/],
+    ['throws', 'throw new Error(\'boom at load\');\nexport {};\n', ['factory/web/core.ts'], /^the fixture worker failed: the fixture module factory\/src\/dashboard-fixtures\.ts could not be loaded: boom at load\.$/],
+  ];
+  for (const [name, fixtures, paths, reason] of cases) {
+    const { error, log, tmp } = await captureOf(`wt-fail-${name}`, { fixtures, paths });
+    assert.equal(error?.code, 'dashboard_screenshots_missing', name);
+    assert.match(error!.message, reason, name);
+    assert.equal(log, '', `${name}: Chrome started`);
+    assert.equal(error!.message.includes(root), false, name);
+    assert.deepEqual(await scratchLeft(tmp), [], name);
+  }
+});
+
+test('a fixture worker that exits mid-capture, overflows a line, sends an invalid message or an error, or does not answer within 5 s fails the whole capture with that reason; a cancel stops both children; no scratch folder stays', { timeout: 180_000 }, async () => {
+  const reply = (path: string, code: string): string => `if (path === '${path}') { ${code} }`;
+  const cases: Array<[string, string, RegExp]> = [
+    ['exit', reply('/api/x', 'process.stderr.write(\'going away\\n\'); process.exit(3);'), /^the fixture worker exited \(exit 3: going away\)\.$/],
+    ['overflow', reply('/api/x', 'return { kind: \'json\', body: \'x\'.repeat(1024 * 1024) };'), /^the fixture worker's answers held a line over 1 MiB\.$/],
+    ['not-json', reply('/api/x', 'process.stdout.write(\'not json\\n\'); return new Promise(() => undefined);'), /^the fixture worker's answers held a line that is not JSON in UTF-8\.$/],
+    ['wrong-id', reply('/api/x', 'process.stdout.write(JSON.stringify({ type: \'reply\', id: 999, reply: null }) + \'\\n\'); return new Promise(() => undefined);'), /^the fixture worker sent an invalid message \(an answer that is not to \/api\/x\)\.$/],
+    ['bad-kind', reply('/api/x', 'return { kind: \'xml\', body: \'<x/>\' };'), /^the fixture worker failed answering \/api\/x: the reply to \/api\/x is not a json or text reply\.$/],
+    ['throws', reply('/api/x', 'throw new Error(\'reply boom\');'), /^the fixture worker failed answering \/api\/x: reply boom\.$/],
+    ['slow', reply('/api/x', 'return new Promise(() => undefined);'), /^the fixture worker did not answer \/api\/x within 5 s\.$/],
+  ];
+  for (const [name, code, reason] of cases) {
+    const started = Date.now();
+    const { error, log, tmp } = await captureOf(`wt-worker-${name}`, { fixtures: ownFixture(code), fetch: ['/api/x'] });
+    assert.equal(error?.code, 'dashboard_screenshots_missing', name);
+    assert.match(error!.message, reason, name);
+    assert.ok(log.includes('Page.navigate'), `${name}: the capture had started`);
+    assert.equal(error!.message.includes(root), false, name);
+    assert.deepEqual(await scratchLeft(tmp), [], name);
+    if (name === 'slow') {
+      assert.ok(Date.now() - started >= 5_000, `${name}: ${Date.now() - started} ms`);
+    }
+  }
+  // A cancel while the fixture worker holds a reply: no stop's error, both children gone.
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), 2500);
+  const { error, tmp } = await captureOf('wt-worker-cancel', { fixtures: ownFixture(reply('/api/x', 'return new Promise(() => undefined);')), fetch: ['/api/x'], signal: controller.signal });
+  assert.ok(error instanceof CaptureAborted, error?.message);
+  assert.deepEqual(await scratchLeft(tmp), []);
 });
 
 // A pass-through bwrap that first writes each call's arguments, one per line, then an end line, to log.
@@ -280,15 +495,18 @@ test('a capture with the factory\'s installation and the browser under hidden pa
   // The installation (factory/ of this checkout) under a hidden parent: the checkout's own folder.
   const factory = realpathSync(fileURLToPath(PACKAGE_ROOT));
   const hashes = ['#workflow'];
-  const shots = await captureDashboard({ worktree: await worktree('wt-hidden'), hashes, hidden: [dirname(factory), chromeHome], signal: new AbortController().signal, env: { SF_DASHBOARD_CHROME: chrome.path }, tmp, bwrap });
-  assert.deepEqual(shots.map((shot) => shot.label), dashboardLabels(hashes));
+  const captured = await captureDashboard({ worktree: await worktree('wt-hidden'), paths: ['factory/web/workflow-view.ts'], hidden: [dirname(factory), chromeHome], signal: new AbortController().signal, env: { SF_DASHBOARD_CHROME: chrome.path }, tmp, bwrap });
+  assert.deepEqual(captured.shots.map((shot) => shot.label), dashboardLabels(hashes));
   assert.deepEqual(await scratchLeft(tmp), []);
   const calls = (await readFile(log, 'utf8')).split('--call-end--\n').filter((call) => call !== '').map((call) => call.split('\n').filter((line) => line !== ''));
-  assert.equal(calls.length, 2);
+  // The stage, then the fixture worker and the driver, siblings.
+  assert.equal(calls.length, 3);
   const bound = (args: string[], path: string): boolean => args.some((arg, index) => arg === '--ro-bind' && args[index + 1] === path && args[index + 2] === path);
+  const writable = (args: string[], path: string): boolean => args.some((arg, index) => arg === '--bind' && args[index + 1] === path && args[index + 2] === path);
   const linked = (args: string[], path: string, target: string): boolean => args.some((arg, index) => arg === '--symlink' && args[index + 1] === target && args[index + 2] === path);
   for (const args of calls) {
     assert.equal(args[args.indexOf(dirname(factory)) - 1], '--tmpfs');
+    assert.deepEqual(args.slice(0, 4), ['--die-with-parent', '--unshare-pid', '--unshare-net', '--new-session']);
     for (const name of ['package.json', 'dist', 'node_modules', 'workflows']) {
       // One that is a link (a worktree's node_modules, as the factory's test run links it) made again as a link, never bound at its own path.
       const path = join(factory, name);
@@ -296,11 +514,24 @@ test('a capture with the factory\'s installation and the browser under hidden pa
       assert.ok(real === path ? bound(args, path) : linked(args, path, real) && !bound(args, path), name);
     }
   }
-  const worker = calls[1]!;
-  assert.equal(worker[worker.indexOf(chromeHome) - 1], '--tmpfs');
-  assert.ok(bound(worker, join(folder, 'chrome')) && bound(worker, join(folder, 'locales', 'en-US.pak')));
-  for (const path of [folder, join(folder, 'locales'), join(folder, 'locales', 'credentials.txt'), join(folder, 'mode'), join(folder, 'calls.log'), factory]) {
-    assert.equal(worker.includes(path), false, path);
+  const [stage, fixture, driver] = calls as [string[], string[], string[]];
+  const scratch = stage[stage.indexOf('--bind') + 1]!;
+  assert.deepEqual(stage.slice(stage.indexOf('--') + 3, stage.indexOf('--') + 4), ['--stage']);
+  // The fixture worker: pkg read-only, its own scratch writable, the rest of the scratch folder (the driver's) hidden; no browser file.
+  assert.equal(fixture[fixture.indexOf(scratch) - 1], '--tmpfs');
+  assert.ok(bound(fixture, join(scratch, 'pkg')) && writable(fixture, join(scratch, 'fixture')));
+  assert.deepEqual(fixture.slice(fixture.indexOf('--') + 3), ['--fixture-worker', join(scratch, 'pkg', 'dist', 'src', 'dashboard-fixtures.js')]);
+  assert.equal(fixture[fixture.indexOf(chromeHome) - 1], '--tmpfs');
+  for (const path of [join(scratch, 'driver'), join(scratch, 'web'), join(folder, 'chrome'), join(folder, 'locales', 'en-US.pak')]) {
+    assert.equal(fixture.includes(path), false, path);
+  }
+  // The driver: the compiled scripts read-only, its own scratch writable, pkg and the fixture's scratch hidden; the browser's own files one by one.
+  assert.equal(driver[driver.indexOf(scratch) - 1], '--tmpfs');
+  assert.ok(bound(driver, join(scratch, 'web')) && writable(driver, join(scratch, 'driver')));
+  assert.equal(driver[driver.indexOf(chromeHome) - 1], '--tmpfs');
+  assert.ok(bound(driver, join(folder, 'chrome')) && bound(driver, join(folder, 'locales', 'en-US.pak')));
+  for (const path of [folder, join(folder, 'locales'), join(folder, 'locales', 'credentials.txt'), join(folder, 'mode'), join(folder, 'calls.log'), factory, join(scratch, 'pkg'), join(scratch, 'fixture')]) {
+    assert.equal(driver.includes(path), false, path);
   }
 });
 
@@ -346,10 +577,13 @@ test('with the real browser (through a pass-through bwrap): every page of this c
   for (const name of ['web', 'static', 'tsconfig.web.json']) {
     await cp(join(factory, name), join(tree, 'factory', name), { recursive: true });
   }
+  await seedFixturePackage(tree);
   // A short scratch parent: Chrome refuses a profile socket path longer than a Unix socket's.
   const tmp = realpathSync(await mkdtemp(join(tmpdir(), 'sfd-')));
   t.after(() => rm(tmp, { recursive: true, force: true }));
-  const shots = await captureDashboard({ worktree: tree, hashes: ALL, hidden: [], signal: new AbortController().signal, env: { SF_DASHBOARD_CHROME: realChrome! }, tmp, bwrap: await passThroughBwrap() });
+  // Every file WEB_PAGES names: every page.
+  const paths = Object.keys(INSTALLED_MAPPING.WEB_PAGES).map((name) => `factory/web/${name}`);
+  const { shots } = await captureDashboard({ worktree: tree, paths, hidden: [], signal: new AbortController().signal, env: { SF_DASHBOARD_CHROME: realChrome! }, tmp, bwrap: await passThroughBwrap() });
   assert.deepEqual(shots.map((shot) => shot.label), dashboardLabels(ALL));
   for (const shot of shots) {
     assert.ok(shot.png.length > 10_000 && shot.png.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE), `${shot.label}: ${shot.png.length} bytes`);
@@ -389,11 +623,12 @@ test('with the real browser (through a pass-through bwrap): an older api/workflo
   const page = await readFile(html, 'utf8');
   assert.ok(page.includes('<script src="core.js" defer></script>'));
   await writeFile(html, page.replace('<script src="core.js" defer></script>', '<script src="older-workflows.js"></script>\n  <script src="core.js" defer></script>'));
+  await seedFixturePackage(tree);
   // A short scratch parent: Chrome refuses a profile socket path longer than a Unix socket's.
   const tmp = realpathSync(await mkdtemp(join(tmpdir(), 'sfd-')));
   t.after(() => rm(tmp, { recursive: true, force: true }));
   const hashes = ['#workflow'];
-  const shots = await captureDashboard({ worktree: tree, hashes, hidden: [], signal: new AbortController().signal, env: { SF_DASHBOARD_CHROME: realChrome! }, tmp, bwrap: await passThroughBwrap() });
+  const { shots } = await captureDashboard({ worktree: tree, paths: ['factory/web/workflow-view.ts'], hidden: [], signal: new AbortController().signal, env: { SF_DASHBOARD_CHROME: realChrome! }, tmp, bwrap: await passThroughBwrap() });
   assert.deepEqual(shots.map((shot) => shot.label), dashboardLabels(hashes));
   for (const shot of shots) {
     assert.ok(shot.png.length > 10_000 && shot.png.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE), `${shot.label}: ${shot.png.length} bytes`);
@@ -428,28 +663,41 @@ test('in the real bubblewrap with the real browser: #workflow is captured in bot
   for (const name of ['web', 'static', 'tsconfig.web.json']) {
     await cp(join(factory, name), join(tree, 'factory', name), { recursive: true });
   }
+  await seedFixturePackage(tree);
   await writeFile(join(tree, 'probe.mjs'), 'import { readFileSync } from \'node:fs\';\nconst seen = {};\nfor (const path of process.argv.slice(2)) {\n  try {\n    readFileSync(path);\n    seen[path] = \'read\';\n  } catch (error) {\n    seen[path] = error.code;\n  }\n}\nprocess.stdout.write(JSON.stringify(seen));\n');
   const hashes = ['#workflow'];
-  const shots = await captureDashboard({ worktree: tree, hashes, hidden: [checkout, home], signal: new AbortController().signal, env: { SF_DASHBOARD_CHROME: join(folder, basename(real)) }, tmp, bwrap });
+  const { shots } = await captureDashboard({ worktree: tree, paths: ['factory/web/workflow-view.ts'], hidden: [checkout, home], signal: new AbortController().signal, env: { SF_DASHBOARD_CHROME: join(folder, basename(real)) }, tmp, bwrap });
   assert.deepEqual(shots.map((shot) => shot.label), dashboardLabels(hashes));
   for (const shot of shots) {
     assert.ok(shot.png.length > 10_000 && shot.png.subarray(0, PNG_SIGNATURE.length).equals(PNG_SIGNATURE), `${shot.label}: ${shot.png.length} bytes`);
   }
   assert.equal(shots[0]!.png.equals(shots[1]!.png), false);
   assert.deepEqual(await scratchLeft(tmp), []);
-  // The worker's sandbox as the capture ran it (its scratch folder made again), the worktree's script in it.
+  // The siblings' sandboxes as the capture ran them (the scratch folder made again, a file in each part), the worktree's script in each.
   const calls = (await readFile(log, 'utf8')).split('--call-end--\n').filter((call) => call !== '').map((call) => call.split('\n').filter((line) => line !== ''));
-  assert.equal(calls.length, 2);
-  const sandbox = calls[1]!.slice(0, calls[1]!.indexOf('--'));
-  const scratch = sandbox[sandbox.indexOf('--bind') + 1]!;
+  assert.equal(calls.length, 3);
+  const sandboxOf = (call: string[]): string[] => call.slice(0, call.indexOf('--'));
+  const [fixtureBox, driverBox] = [sandboxOf(calls[1]!), sandboxOf(calls[2]!)];
+  const scratch = dirname(driverBox[driverBox.indexOf('--bind') + 1]!);
+  const part = (name: string): string => join(scratch, name, `${name}.txt`);
   const hiddenPaths = [join(folder, 'locales', 'credentials.txt'), join(home, 'notes.txt'), join(checkout, 'AGENTS.md'), join(factory, 'src', 'dashboard-screenshots.ts')];
-  const shownPaths = [join(folder, basename(real)), join(folder, 'locales', locale), join(factory, 'package.json'), join(factory, 'workflows', 'classic.yaml')];
-  assert.equal([...hiddenPaths, ...shownPaths].every((path) => existsSync(path)), true);
-  await mkdir(scratch, { recursive: true });
+  const shownPaths = [join(factory, 'package.json'), join(factory, 'workflows', 'classic.yaml')];
+  const browserPaths = [join(folder, basename(real)), join(folder, 'locales', locale)];
+  assert.equal([...hiddenPaths, ...shownPaths, ...browserPaths].every((path) => existsSync(path)), true);
+  for (const name of ['web', 'pkg', 'driver', 'fixture']) {
+    await mkdir(join(scratch, name), { recursive: true });
+    await writeFile(part(name), name);
+  }
+  const probe = (sandbox: string[], hidden: string[], shown: string[]): void => {
+    const ran = spawnSync('bwrap', [...sandbox, '--', realpathSync(process.execPath), join(tree, 'probe.mjs'), ...hidden, ...shown], { encoding: 'utf8', env: { PATH: process.env.PATH }, timeout: 30_000 });
+    assert.equal(ran.status, 0, ran.stderr);
+    assert.deepEqual(JSON.parse(ran.stdout), Object.fromEntries([...hidden.map((path) => [path, 'ENOENT']), ...shown.map((path) => [path, 'read'])]));
+  };
   try {
-    const probe = spawnSync('bwrap', [...sandbox, '--', realpathSync(process.execPath), join(tree, 'probe.mjs'), ...hiddenPaths, ...shownPaths], { encoding: 'utf8', env: { PATH: process.env.PATH }, timeout: 30_000 });
-    assert.equal(probe.status, 0, probe.stderr);
-    assert.deepEqual(JSON.parse(probe.stdout), Object.fromEntries([...hiddenPaths.map((path) => [path, 'ENOENT']), ...shownPaths.map((path) => [path, 'read'])]));
+    // The driver: the browser's files and its own parts; never the staged package or the fixture worker's scratch.
+    probe(driverBox, [...hiddenPaths, part('pkg'), part('fixture')], [...shownPaths, ...browserPaths, part('web'), part('driver')]);
+    // The fixture worker: the staged package and its own scratch; never the driver's scratch, the compiled scripts or the browser.
+    probe(fixtureBox, [...hiddenPaths, ...browserPaths, part('driver'), part('web')], [...shownPaths, part('pkg'), part('fixture')]);
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }
@@ -640,17 +888,26 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
     '/api/tickets/fixture/SF-4/page', '/api/tickets/fixture/SF-4/planner', '/api/jobs/fixture/SF-1', '/api/jobs/fixture/SF-1/stream', '/api/jobs/fixture/SF-1/changes', '/api/jobs/fixture/SF-1/mr-view',
   ];
   for (const path of reads) {
-    assert.notEqual(fixtureReply(path, new URLSearchParams()), undefined, path);
+    assert.equal(fixtureReply(path, new URLSearchParams())?.kind, 'json', path);
   }
+  // A JSON reply's body.
+  const jsonOf = (path: string, query = ''): unknown => {
+    const reply = fixtureReply(path, new URLSearchParams(query));
+    assert.equal(reply?.kind, 'json', path);
+    return reply!.body;
+  };
   assert.equal(fixtureReply('/api/nowhere', new URLSearchParams()), undefined);
   // Point is gone (SF-431): the fixture answers no pins read.
   assert.equal(fixtureReply('/api/pins', new URLSearchParams()), undefined);
   assert.equal(fixtureReply('/api/jobs/fixture/SF-77', new URLSearchParams()), undefined);
-  assert.deepEqual(fixtureReply('/api/jobs/fixture/SF-1/file', new URLSearchParams('at=base&of=1&path=src%2Fgreeting.ts')), { kind: 'text', text: '// The greeting.\nexport const greeting = "hello";\n' });
-  const stream = fixtureReply('/api/jobs/fixture/SF-1/stream', new URLSearchParams('from=0')) as { entries: Array<{ text?: string }> };
+  assert.deepEqual(jsonOf('/api/jobs/fixture/SF-1/file', 'at=base&of=1&path=src%2Fgreeting.ts'), { kind: 'text', text: '// The greeting.\nexport const greeting = "hello";\n' });
+  // The round's Report: Markdown text, as the real route sends it.
+  const report = fixtureReply('/api/jobs/fixture/SF-1/iterations/1/report', new URLSearchParams());
+  assert.deepEqual(report?.kind === 'text' ? [report.contentType, report.body.split('\n')[0]] : [], ['text/markdown; charset=utf-8', '# Report: SF-1, iteration 1']);
+  const stream = jsonOf('/api/jobs/fixture/SF-1/stream', 'from=0') as { entries: Array<{ text?: string }> };
   assert.equal(stream.entries.some((entry) => entry.text?.startsWith('Fixture stream message') === true), true);
   type Group = { completed: number; median_start_to_ready_h: number | null; median_start_to_landed_h: number | null };
-  const goals = fixtureReply('/api/goals', new URLSearchParams()) as {
+  const goals = jsonOf('/api/goals') as {
     weeks: Array<{ week: string; points: number; tickets: unknown[] }>;
     overview: { first_pointed_week: string | null; weeks: Array<{ week: string; factory: Group; product: Group; actions_per_task: number | null }> };
   };
@@ -667,7 +924,7 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
     [none, none, null],
   ]);
   assert.equal(goals.overview.weeks.slice(2).every((week) => week.factory.completed + week.product.completed === 0), true);
-  const workflow = fixtureReply('/api/workflows', new URLSearchParams()) as { selection: { nodes: Array<{ id: string }> } };
+  const workflow = jsonOf('/api/workflows') as { selection: { nodes: Array<{ id: string }> } };
   assert.equal(workflow.selection.nodes.some((node) => node.id === 'implement'), true);
   assert.deepEqual(streamEvents(null).map((event) => event.event), ['health', 'coordinator', 'jobs', 'workspaces', 'tickets']);
   assert.deepEqual(streamEvents('fixture/SF-1').map((event) => event.event).at(-1), 'job');

@@ -173,7 +173,7 @@ export class MrPart {
       }
       // No last review's check, MR text gate or commit without a complete, readable capture of a dashboard change.
       const shots = await screenshotsReady(this.#store.jobs, job, await this.#settings.resolve(job.workspace).catch(() => live.workspace));
-      if (shots.hashes.length > 0 && shots.capture === undefined) {
+      if (shots.eligible && shots.capture === undefined) {
         await this.#mrText.settle(job, HUMAN_STOP);
         await needsHuman(DASHBOARD_SCREENSHOTS_MISSING, missingMessage(job.iteration, 'no complete, readable set of them is published.'));
         return;
@@ -623,7 +623,7 @@ export class MrPart {
     if (await this.#stagedChecksFix(job)) {
       return;
     }
-    const reuse = captureSince === undefined || (await capturedSince(this.#store.jobs, job, captureSince));
+    const reuse = captureSince === undefined || (await capturedSince(this.#store.jobs, job, workspace, captureSince));
     await continueCommandChecks(this.#tests, this.#e2e, job, workspace, workspace, {
       attempts: job.mr_attempts, passed: (current, at) => this.#screens.continue(current, at, reuse, (shown, from) => this.#mrText.launch(shown, from, turn)), ...(retried !== undefined ? { retried } : {}),
     });

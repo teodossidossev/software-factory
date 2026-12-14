@@ -156,6 +156,9 @@ export interface ReviewResult {
   // A fresh e2e attempt's failed specs as its run named them, each redacted (safeReason), blank
   // names left out; only on an e2e attempt whose command proof failed, absent when none was kept.
   failed_tests?: string[];
+  // The dashboard capture's labels as it took them: each page in light, then dark, in order; its
+  // evidence is checked against them. Absent on older captures (and on every other step).
+  dashboard_expected_labels?: string[];
   metrics: ResultMetrics;
 }
 
@@ -413,21 +416,23 @@ export function metricsOf(measured: Measured, scrub: Scrub): ResultMetrics {
 // What a result holds beyond its findings: a command step's outcome reasons, reuse, omissions and
 // evidence, an e2e attempt's exclusions and a tests or e2e attempt's command proof; none for a
 // review step.
-type Beyond = Pick<ReviewResult, 'reason' | 'classic_reason' | 'reused_from' | 'omissions' | 'evidence' | 'exclusions' | 'command_proof' | 'failed_tests'>;
+type Beyond = Pick<ReviewResult, 'reason' | 'classic_reason' | 'reused_from' | 'omissions' | 'evidence' | 'exclusions' | 'command_proof' | 'failed_tests' | 'dashboard_expected_labels'>;
 const NONE_BEYOND: Beyond = { reason: null, classic_reason: null, reused_from: null, omissions: [], evidence: [] };
 
 // Whether a step's result may carry failed spec names: an e2e attempt whose command proof failed.
 const namesFailures = (step: ResultStep | DeliveryStep, proof: CommandProof | undefined): boolean => step === 'e2e' && proof?.outcome === 'failed';
 
 // A result; exclusions only on an e2e attempt, a command proof only on a tests or e2e attempt,
-// failed spec names only on an e2e attempt whose proof failed, each only when given.
+// failed spec names only on an e2e attempt whose proof failed, the expected labels only on a
+// dashboard capture, each only when given.
 function result(step: ResultStep, iteration: number | null, status: ResultStatus, findings: ResultFinding[], metrics: ResultMetrics, attempt: string, beyond: Beyond = NONE_BEYOND): ReviewResult {
-  const { reason, classic_reason, reused_from, omissions, evidence, exclusions, command_proof: proof, failed_tests: failed } = beyond;
+  const { reason, classic_reason, reused_from, omissions, evidence, exclusions, command_proof: proof, failed_tests: failed, dashboard_expected_labels: labels } = beyond;
   return {
     schema_version: RESULT_SCHEMA_VERSION, step, attempt, iteration, status, reason, classic_reason, reused_from, findings, omissions: [...omissions], evidence: [...evidence],
     ...(step === 'e2e' && exclusions !== undefined ? { exclusions: [...exclusions] } : {}),
     ...(provesCommand(step) && proof !== undefined ? { command_proof: { ...proof, ...(proof.source !== undefined ? { source: { ...proof.source } } : {}) } } : {}),
-    ...(namesFailures(step, proof) && failed !== undefined ? { failed_tests: [...failed] } : {}), metrics,
+    ...(namesFailures(step, proof) && failed !== undefined ? { failed_tests: [...failed] } : {}),
+    ...(step === DASHBOARD_STEP && labels !== undefined ? { dashboard_expected_labels: [...labels] } : {}), metrics,
   };
 }
 
@@ -466,10 +471,21 @@ export function commandResult(step: CommandStep, iteration: number, outcome: Com
 
 // The dashboard's capture of the job's iteration (src/result-evidence.ts saveDashboardScreenshots):
 // a pass whose evidence is its screenshots, its seconds from its own start and end, every other
-// measurement null.
-export function dashboardScreenshotsResult(iteration: number, evidence: readonly ResultEvidence[], times: { startedAt: string; endedAt: string }, attempt: string): ReviewResult {
+// measurement null; with expectedLabels (the labels the capture took), those recorded; without,
+// none.
+export function dashboardScreenshotsResult(iteration: number, evidence: readonly ResultEvidence[], times: { startedAt: string; endedAt: string }, attempt: string, expectedLabels?: readonly string[]): ReviewResult {
   const metrics = metricsOf({ ...times, role: 'only' }, { freeText: (text) => text });
-  return result(DASHBOARD_STEP, iteration, 'pass', [], metrics, attempt, { ...NONE_BEYOND, evidence: [...evidence] });
+  return result(DASHBOARD_STEP, iteration, 'pass', [], metrics, attempt, { ...NONE_BEYOND, evidence: [...evidence], ...(expectedLabels !== undefined ? { dashboard_expected_labels: [...expectedLabels] } : {}) });
+}
+
+// Whether labels are a capture's expected labels: a nonempty list, each label once (DASHBOARD_NOTE),
+// in pairs of one page, light then dark.
+export function pairedDashboardLabels(labels: unknown): labels is string[] {
+  if (!Array.isArray(labels) || labels.length === 0 || labels.length % 2 !== 0 || new Set(labels).size !== labels.length) {
+    return false;
+  }
+  return labels.every((label, index) => typeof label === 'string' && DASHBOARD_NOTE.test(label)
+    && label.endsWith(index % 2 === 0 ? ' [light]' : ' [dark]') && (index % 2 === 0 || label.slice(0, -' [dark]'.length) === (labels[index - 1] as string).slice(0, -' [light]'.length)));
 }
 
 // One item of a Claude review or gate verdict: its severity (major when missing), its path (an
@@ -647,7 +663,12 @@ function readOmission(value: unknown): ResultOmission | undefined {
 // of strings when present (else the result does not read back); on any other step or proof outcome
 // they are left out.
 function readBeyond(value: Record<string, unknown>, step: ResultStep | DeliveryStep, attempt: string): Beyond | undefined {
-  const { reason = null, classic_reason: classic = null, reused_from: reused = null, omissions = [], evidence, exclusions, command_proof: rawProof, failed_tests: rawFailed } = value;
+  const { reason = null, classic_reason: classic = null, reused_from: reused = null, omissions = [], evidence, exclusions, command_proof: rawProof, failed_tests: rawFailed, dashboard_expected_labels: rawLabels } = value;
+  // A dashboard capture's labels: absent (an older capture), or paired labels; on any other step left out.
+  const labels = step === DASHBOARD_STEP ? rawLabels : undefined;
+  if (labels !== undefined && !pairedDashboardLabels(labels)) {
+    return undefined;
+  }
   const proof = rawProof === undefined || !provesCommand(step) ? undefined : readProof(rawProof);
   if (proof === undefined && rawProof !== undefined && provesCommand(step)) {
     return undefined;
@@ -680,16 +701,17 @@ function readBeyond(value: Record<string, unknown>, step: ResultStep | DeliveryS
   return {
     reason, classic_reason: classic, reused_from: reused as number | null, omissions: kept as ResultOmission[], evidence: files as ResultEvidence[],
     ...(own !== undefined ? { exclusions: own as string[] } : {}), ...(proof !== undefined ? { command_proof: proof } : {}),
-    ...(failed !== undefined ? { failed_tests: failed as string[] } : {}),
+    ...(failed !== undefined ? { failed_tests: failed as string[] } : {}), ...(labels !== undefined ? { dashboard_expected_labels: labels } : {}),
   };
 }
 
 // A result as read back: the fields of schema version 1 only, each of its type (reason,
 // classic_reason, reused_from and omissions may be missing, from before the command steps; an e2e
 // attempt's exclusions are optional, and left out on any other step; so is a tests or e2e attempt's
-// command proof); undefined for anything else (another version, a missing or mistyped field, an
-// evidence file outside the attempt's own folder or not named as its kind is, evidence of a review
-// step, a malformed command proof), which the reader leaves out.
+// command proof, and a dashboard capture's expected labels, which when present are paired labels:
+// pairedDashboardLabels); undefined for anything else (another version, a missing or mistyped
+// field, an evidence file outside the attempt's own folder or not named as its kind is, evidence of
+// a review step, a malformed command proof or labels), which the reader leaves out.
 // With delivery (the delivery steps allowed), a delivery attempt's result instead: one of those
 // steps, an iteration, no findings, omissions or evidence, and details only as a successful
 // repair's (a hand-over pass with no reason).

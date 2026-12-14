@@ -30,8 +30,8 @@ import { FactoryError } from './errors.js';
 import { Redactor } from './redact.js';
 import { commandClassic, resultGapLine, type ResultSite, writeResultAt } from './review-result-store.js';
 import {
-  attemptId, type CommandStep, DASHBOARD_NOTE, DASHBOARD_STEP, dashboardEvidence, dashboardScreenshotsResult, evidenceFolder, type ResultEvidence, type ResultOmission, type ReviewResult, type Scrub,
-  screenshotEvidence, SUMMARY_EVIDENCE,
+  attemptId, type CommandStep, DASHBOARD_STEP, dashboardEvidence, dashboardScreenshotsResult, evidenceFolder, pairedDashboardLabels, type ResultEvidence, type ResultOmission, type ReviewResult,
+  type Scrub, screenshotEvidence, SUMMARY_EVIDENCE,
 } from './review-results.js';
 import { factoryTokens } from './secrets.js';
 import { cleanOutput } from './test-command.js';
@@ -344,11 +344,12 @@ export interface DashboardShot {
 }
 
 // Why a set of screenshots cannot be kept as the capture of expected (the labels in their order),
-// or undefined: every expected label once, a page and a theme each (DASHBOARD_NOTE), exactly one
-// screenshot of each and none else, each a PNG (PNG_SIGNATURE) of at most MAX_SCREENSHOT_BYTES,
-// all of them together at most MAX_DASHBOARD_ATTEMPT_BYTES.
+// or undefined: every expected label once, a page and a theme each (DASHBOARD_NOTE), in pairs of
+// one page light then dark (pairedDashboardLabels), exactly one screenshot of each and none else,
+// each a PNG (PNG_SIGNATURE) of at most MAX_SCREENSHOT_BYTES, all of them together at most
+// MAX_DASHBOARD_ATTEMPT_BYTES.
 function unkeptShots(expected: readonly string[], shots: readonly DashboardShot[]): string | undefined {
-  if (expected.length === 0 || new Set(expected).size !== expected.length || expected.some((label) => !DASHBOARD_NOTE.test(label))) {
+  if (!pairedDashboardLabels(expected)) {
     return 'the expected pages and themes are not a set of page and theme labels';
   }
   const labels = shots.map((shot) => shot.label);
@@ -374,7 +375,8 @@ function unkeptShots(expected: readonly string[], shots: readonly DashboardShot[
 // (unkeptShots), the attempt's folder claimed (claim), each shot written as dashboard-<N>.png in the
 // order of expected (writeEvidence, the note its label), every file read back through evidenceBytes
 // and compared byte for byte with the folder holding exactly those files, and only then the result
-// published (writeResultAt, linked into place once: nothing replaces it). Throws
+// published with expected as its dashboard_expected_labels, in the same file (writeResultAt, linked
+// into place once: nothing replaces it). Throws
 // dashboard_screenshots_missing with the reason when the shots cannot be kept, and whatever the
 // claim, a write or the publication threw otherwise; after the claim, the folder goes with it.
 export async function saveDashboardScreenshots(jobDir: string, iteration: number, startedAt: string, expected: readonly string[], shots: readonly DashboardShot[]): Promise<ReviewResult> {
@@ -391,7 +393,7 @@ export async function saveDashboardScreenshots(jobDir: string, iteration: number
       await writeEvidence(own.folder, name, byLabel.get(label)!);
       evidence.push({ kind: 'screenshot', path: `${evidenceFolder(DASHBOARD_STEP, own.attempt)}${name}`, note: label, producer: DASHBOARD_STEP, created_at: new Date().toISOString() });
     }
-    const result = dashboardScreenshotsResult(iteration, evidence, { startedAt, endedAt: new Date().toISOString() }, own.attempt);
+    const result = dashboardScreenshotsResult(iteration, evidence, { startedAt, endedAt: new Date().toISOString() }, own.attempt, expected);
     const names = (await readdir(own.folder)).sort();
     const listed = evidence.map((entry) => entry.path.slice(entry.path.lastIndexOf('/') + 1)).sort();
     if (names.join('\n') !== listed.join('\n')) {

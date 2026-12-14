@@ -686,6 +686,19 @@ async function drafts(raw: string, record: Record<string, unknown>, it: number, 
     const detail = typeof record.detail === 'string' ? scrubText(record.detail).replace(/\s+/gu, ' ').trim() : '';
     return [{ t: 'note', who: 'factory', text: `${AUTO_LAND_TITLES[action]}${detail !== '' ? `: ${detail}` : '.'}` }];
   }
+  // The arbiter's resolution: its action, the category, every finding it waived and its reason
+  // (scrubbed again), once per resolution.
+  if (record.type === 'workflow_arbitration') {
+    if (typeof record.resolution_id !== 'string' || ctx.seen?.(`workflow_arbitration ${record.resolution_id}`) === true) {
+      return typeof record.resolution_id === 'string' ? [] : noteEntry(raw, 'factory');
+    }
+    // A gate item's ID with the ledger entry it became (gate:2:… as R7), which sf settle takes.
+    const ledgerIds = typeof record.ledger_ids === 'object' && record.ledger_ids !== null ? record.ledger_ids as Record<string, unknown> : {};
+    const waived = (Array.isArray(record.waived_ids) ? record.waived_ids.map(String) : []).map((id) => (typeof ledgerIds[id] === 'string' && ledgerIds[id] !== id ? `${id} as ${ledgerIds[id]}` : id));
+    const reason = typeof record.reason === 'string' ? scrubText(record.reason).replace(/\s+/gu, ' ').trim() : '';
+    const text = `Workflow arbitration: ${String(record.action)} at ${String(record.category)}${waived.length > 0 ? `, waiving ${waived.join(', ')}` : ''}${reason !== '' ? `. ${reason}` : '.'}`;
+    return [{ t: 'note', who: 'factory', text }];
+  }
   // The MR text: the user's save or reset; a new Clean that kept the user's text.
   if (record.type === 'mr_edited') {
     return noteEntry(raw, record.action === 'factory_new' ? 'factory' : 'you');

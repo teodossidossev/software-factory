@@ -38,6 +38,7 @@ import { checkNotInCheckout } from './errors.js';
 import { findingsBlock, firstPrompt, writeJobFindings } from './prompts.js';
 import { branchName, exists, restartableBranch } from './shared.js';
 import { servePickup, workflowReplay } from './workflow-dispatch-recovery.js';
+import { arbitrationOutstanding, recoverArbitrationNotices } from './workflow-arbiter.js';
 import { checkLandingFence } from './auto-land.js';
 import type { LandingRecovery } from './auto-land-recovery.js';
 import { unreconciled } from './workflow-dispatch-adapters.js';
@@ -220,6 +221,13 @@ export class StartPart {
     // A turn whose runner ended without settling it: recorded as interrupted (no runner owns the job).
     if ((await runners.owner(job.workspace, job.ticket)) === undefined) {
       await recoverInterrupted(this.#store.jobs.dir(job.workspace, job.ticket), job, job.created_at);
+      // The arbiter's notices a runner left after their continuation, finished; a decision the
+      // arbiter may still take (a saved candidate, an attempt cut off, room for one) gets a runner.
+      const ports = { store: this.#store, locks: this.#locks, settings: this.#settings };
+      await recoverArbitrationNotices(ports, job);
+      if (startRunners && (await arbitrationOutstanding(ports, job))) {
+        await runners.ensure(job.workspace, job.ticket);
+      }
     }
     if (job.state === 'awaiting_review') {
       if (startRunners && (await this.resumable(job))) {

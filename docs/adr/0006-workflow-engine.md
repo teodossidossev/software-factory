@@ -120,13 +120,14 @@ On 2026-12-12, the user approved the Part 3 and Parts 4–5 splits and their rec
 
 - Each category uses `human` for user decisions, `propose` for recommendations the user confirms, or `arbiter` for automatic decisions with user notification.
 - A fresh arbiter follows written rules, records reasons and handles only allowlisted actions backed by verified evidence from a single other vendor, otherwise deferring to the user.
-- Only the user can accept risk or a proved quality-floor failure, approve pushes, raise hard caps or supersede decisions.
+- Only the user can accept risk (except the arbiter's delegated software-factory Accept below) or a proved quality-floor failure, approve pushes, raise hard caps or supersede decisions.
 - Each run can freeze one immutable ordinary batch for dashboard, chat or CLI confirmation, with Yes approving all and No returning all for manual resolution.
 - Urgent cap and infrastructure proposals go individually before batching.
 - Incompatible proposals go to manual resolution together (coordinator default).
 - Arbitration allows two attempts including interruptions and refusals, with unknown usage barring another (coordinator default).
-- Factory Part 3 arbitrates blocker-or-major versus nit disputes and safe infrastructure retries, with cap decisions in `human` (coordinator default).
-- Standing delegation (user, 2026-12-13, SF-405): in the workspace `software-factory` with `auto_land` on, the user's approval covers the push, the merge request's creation and merge, and the simplification Skip; the factory takes them by rule (`decided_by: rule`, note `auto_land: <action>`) on both engines, reading `auto_land` from the registry live. Accepting risk, a proved quality-floor failure without the user's recorded Accept, and every other workspace stay the user's.
+- Factory Part 3 arbitrates blocker-or-major versus nit disputes and safe infrastructure retries, with cap decisions in `human` (coordinator default) except the arbiter's delegated cap Accept below.
+- Standing delegation (user, 2026-12-13, SF-405): in the workspace `software-factory` with `auto_land` on, the user's approval covers the push, the merge request's creation and merge, and the simplification Skip; the factory takes them by rule (`decided_by: rule`, note `auto_land: <action>`) on both engines, reading `auto_land` from the registry live. Accepting risk (except the arbiter's delegated software-factory Accept), a proved quality-floor failure without the user's recorded Accept, and every other workspace stay the user's.
+- Standing delegation (user, 2026-12-13 06:29, coordinator's decision log, SF-387): in the workspace `software-factory` only, never in a product workspace, the arbiter may apply the user's standing yes. It may Accept at the four eligible caps (`review_churn`, `iteration_limit`, `gate_rounds`, `gate_budget`) when only nits or narrowing findings remain, and Accept at `simplify_offered` through Skip's `skip` handler. A failed build or test vetoes it: the latest tests or configured e2e run failed, or was accepted failing over a failed run. Each waived finding gets its own risk record (`accepted_risk` settled by the arbiter, with its reason and resolution), the user is notified, and `sf settle <workspace> <ticket> <id> fix` reopens it. The user keeps the quality floor, pushes subject to SF-405, cap raises, supersession, the last review's dismissal and the acceptance of screenshots.
 
 ### Budgets per point (Part 3 budget calibration)
 

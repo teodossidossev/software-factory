@@ -32,7 +32,7 @@ import { canonicalStop } from '../stops.js';
 import type { CommandSource, TestsRecord } from '../test-command.js';
 import { type AcceptRecord, type AttemptRecord, type BoundResultRef, CHECKPOINT_FILE, type ContinuationAction, type ContinuationRecord, type WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
 import { existsSync } from 'node:fs';
-import { type CommandKind, evaluateSequential, type Transition, type WorkflowDecision, type WorkflowResult } from '../workflow-evaluator.js';
+import { type CommandKind, evaluateCommand, evaluateSequential, isCommandEdge, type Transition, type WorkflowContext, type WorkflowDecision, type WorkflowResult } from '../workflow-evaluator.js';
 import { jobEngine, runEngine } from './workflow-dispatch.js';
 import { isStockTransition, OWNERSHIP_FACTS, place, STOCK_EDGES } from '../workflow-graph.js';
 import { isGroup } from '../workflow-schema.js';
@@ -351,6 +351,16 @@ export { OWNERSHIP_FACTS, STOCK_EDGES };
 // The stock edge a decision takes: its rule's edge, in a run frozen from the classic template, exactly
 // one of STOCK_EDGES (src/workflow-graph.ts's isStockTransition); undefined for any other (a custom
 // workflow's declared command).
+// Whether the workflow routes a command at the checkpoint's position by an edge it declares, as
+// WorkflowRecovery.command evaluates it (the original stop's facts), with nothing written: a miss is
+// its fallback, which the dispatch refuses for the arbiter's classic-route answer, checked before
+// that answer is consumed.
+export function commandRouted(snapshot: Pick<VerifiedSnapshot['payload'], 'template_id' | 'workflow'>, checkpoint: WorkflowCheckpointV1, kind: CommandKind, stopCode: string, context: WorkflowContext): boolean {
+  const facts = snapshot.template_id === 'classic' ? commandFacts(checkpoint, snapshot.workflow, stopCode) : {};
+  return (snapshot.workflow.transitions ?? []).some((transition) => isCommandEdge(transition, kind))
+    && evaluateCommand(snapshot.workflow, positionOf(checkpoint), kind, { ...context, facts: { ...context.facts, ...facts } }).kind === 'decision';
+}
+
 export function stockEdge(snapshot: Pick<VerifiedSnapshot['payload'], 'template_id' | 'workflow'>, decision: WorkflowDecision): Transition | undefined {
   const rule = decision.kind === 'advance' || decision.kind === 'back' || decision.kind === 'retry' ? decision.rule : undefined;
   const edge = rule?.kind === 'edge' ? snapshot.workflow.transitions?.[rule.edgeIndex] : undefined;

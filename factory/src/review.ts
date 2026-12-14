@@ -334,6 +334,10 @@ export interface ReviewOptions {
   // permission mode dontAsk (every call not allowed is denied, no classifier), and 'mcp__*' is
   // left out of the denied tools. Without it no MCP server loads.
   mcp?: { servers: Record<string, McpServerConfig>; allowedTools: string[] } | undefined;
+  // How the SDK starts the CLI's process; the SDK's own spawn by default. The workflow arbiter's
+  // isolated session gives a guarded one (src/execution/workflow-agent-launch.ts): its sandbox, its
+  // environment and its acknowledgement.
+  spawnClaudeCodeProcess?: Options['spawnClaudeCodeProcess'];
 }
 
 // The instruction files the CLI loads as project instructions from a directory, with
@@ -405,6 +409,7 @@ export function readOnlySessionOptions(
     ...(options.effort !== undefined ? { effort: options.effort } : {}),
     ...(options.claudePath !== undefined ? { pathToClaudeCodeExecutable: options.claudePath } : {}),
     ...(hooks !== undefined ? { hooks } : {}),
+    ...(options.spawnClaudeCodeProcess !== undefined ? { spawnClaudeCodeProcess: options.spawnClaudeCodeProcess } : {}),
   };
 }
 

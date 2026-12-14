@@ -18,8 +18,10 @@
 // descendants verified by SHA-256, one of them the cause's own (proofSpec). An Accept waives exactly
 // what the classic Accept leaves unapplied (acceptWaivedIds).
 //
-// The resolution, in the job's runner (resolveDecision): only the trusted user (sf serve sets the
-// actor; Execution.resolveDecision takes the local CLI's authority alone). An action the request
+// The resolution, in the job's runner (resolveDecision): the trusted user (sf serve sets the actor;
+// Execution.resolveDecision takes the local CLI's authority alone), or the arbiter with the grant only
+// the runner's own arbitration holds (ArbiterGrant: its recheck under the lock first, its records
+// written with the resolution). An action the request
 // does not offer, or a classic-route one (accept, skip, simplify, retry) whose native handler does
 // not admit the saved stop (CLASSIC_ROUTES), is refused before anything is written
 // (decision_action_unknown), as is a payload that does not fit (decision_payload_invalid).
@@ -42,11 +44,11 @@ import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { FactoryError } from '../errors.js';
-import { acceptFindings } from '../accepted-findings.js';
-import { type GateRecord, type Job, now, TERMINAL_STATES } from '../jobs.js';
+import { type Job, now, TERMINAL_STATES } from '../jobs.js';
 import type { LedgerEntry } from '../ledger.js';
 import { type HeldLock, tryLock, withLock } from '../pid-lock.js';
-import { checkNoPendingDecision, withoutDropped } from '../stops.js';
+import { checkNoPendingDecision } from '../stops.js';
+import { acceptWaivedIds, gateItemId } from '../workflow-arbiter.js';
 import { readBoundResult } from '../review-result-store.js';
 import { recordSettle } from '../user-actions.js';
 import { CHECKPOINT_FILE, type ContinuationAction, type ContinuationRecord, type WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
@@ -54,7 +56,7 @@ import { positionOf } from '../workflow-checkpoint.js';
 import { checkPayload, type DecisionCategory, type DecisionPayload, decisionBinding, type Offer, offersFor, type SettleItem } from '../workflow-decision-policy.js';
 import {
   type DecisionCause, type DecisionEvidence, type DecisionRequestEntry, evidenceIntact, isUnsettled, REVIEW_CAP_CODES, requestId, settleItems, type WorkflowDecisionRequestV1,
-  type WorkflowDecisionResolutionV1,
+  type WorkflowDecisionResolution,
 } from '../workflow-decision-records.js';
 import { evaluateCommand, type StopReason, type WorkflowDecision } from '../workflow-evaluator.js';
 import { canonicalSha256 } from '../workflow-snapshot.js';
@@ -305,8 +307,13 @@ export async function decisionRequestFor(ports: WorkflowPorts, job: Job, decisio
     await store.stageDecisionRequest(request);
     await appendRequestEvent(ports, job, { request, head: null });
   });
+  stagedHooks.get(ports.store.jobs.dir(job.workspace, job.ticket))?.();
   return { code: DECISION_REQUESTED, message: decisionMessage(job) };
 }
+
+// What a staged request starts in this process, by the job's folder (the runner's arbiter: set by
+// src/execution/workflow-dispatch.ts); it runs once the stop is published, under the lock the caller holds.
+export const stagedHooks = new Map<string, () => void>();
 
 // The lock that serializes a decision request's staging (the job's runner) with a change sf serve
 // makes to the job's files outside the runner (the planner's note, the last review's Dismiss):
@@ -428,26 +435,16 @@ export interface DecisionContinuations {
   publish(job: Job, workflow: EffectiveWorkflow, id: string, decision: WorkflowDecision): Promise<Job>;
 }
 
-// A gate item's stable ID among the waived findings: gate:<iteration>:<the first 16 hex of the
-// canonical SHA-256 of the item>.
-export const gateItemId = (iteration: number, item: unknown): string => `gate:${iteration}:${canonicalSha256(item).slice(0, 16)}`;
+// The waived findings' IDs (gateItemId) and the classic Accept's list of them (acceptWaivedIds) are
+// the arbiter's rules' too (src/workflow-arbiter.ts).
+export { acceptWaivedIds, gateItemId };
 
-// The findings the classic Accept of a review stop leaves unapplied (its gate override's unapplied
-// list, ReviewsPart.acceptGateInRunner), by the stop's code, each by its ledger ID or, for a gate
-// item, its gateItemId, in the override's order: at iteration_limit the open entries; at
-// review_churn what acceptFindings settles and adds (src/accepted-findings.ts: the open entries,
-// the disputed contests, the fixes the user decided and the gate's items the ledger did not drop);
-// at the gate's stops every item of the gate's verdict.
-export function acceptWaivedIds(ledger: readonly LedgerEntry[], code: string, gate: GateRecord | undefined, iteration: number): string[] {
-  if (code === 'iteration_limit') {
-    return ledger.filter((entry) => entry.status === 'open').map((entry) => entry.id);
-  }
-  const verdict = gate !== undefined && 'verdict' in gate ? gate : undefined;
-  if (code === 'review_churn') {
-    const accepted = acceptFindings({ ledger, code, iteration, gateItems: verdict === undefined ? [] : withoutDropped(verdict).items, at: '1970-01-01T00:00:00.000Z' });
-    return accepted.unapplied.map((item) => item.id ?? gateItemId(iteration, item));
-  }
-  return verdict === undefined ? [] : verdict.items.map((item) => gateItemId(iteration, item));
+// What the arbiter's resolution brings beside its answer (src/execution/workflow-arbiter.ts, in the
+// runner's own process; a queued request never carries one): its checks of the request under the
+// lock, before anything is written, and its records written in the same replacement as the resolution.
+export interface ArbiterGrant {
+  recheck(job: Job, entry: DecisionRequestEntry): Promise<void>;
+  alongside(next: WorkflowCheckpointV1, resolution: WorkflowDecisionResolution): void;
 }
 
 // The job's ledger (none when it cannot be read: nothing to settle or waive).
@@ -491,8 +488,8 @@ export function checkAnswer(checkpoint: WorkflowCheckpointV1 | undefined, answer
 }
 
 // The user's answer resolved in the job's runner (the file's header). Only under the operation lock.
-export async function resolveDecision(ports: WorkflowPorts, continuations: DecisionContinuations, given: Job, answer: DecisionAnswer): Promise<Resolved> {
-  if (answer.actor !== 'user') {
+export async function resolveDecision(ports: WorkflowPorts, continuations: DecisionContinuations, given: Job, answer: DecisionAnswer, arbiter?: ArbiterGrant): Promise<Resolved> {
+  if (answer.actor !== 'user' && (answer.actor !== 'arbiter' || arbiter === undefined)) {
     throw new FactoryError('decision_authority_required', 'Only the user resolves a decision request, with sf decision resolve.');
   }
   const job = await ports.store.job(given.workspace, given.ticket);
@@ -501,6 +498,7 @@ export async function resolveDecision(ports: WorkflowPorts, continuations: Decis
   const { entry, offer, payload } = checkAnswer(recovery.checkpoint, answer);
   // checkAnswer found the request in it.
   const checkpoint = recovery.checkpoint!;
+  await arbiter?.recheck(job, entry);
   const answerInput = { requestId: answer.request, priorHead: answer.head, action: answer.action, payload: answer.payload, actor: answer.actor, at: now(), reason: answer.reason };
   if (entry.continued) {
     // Carried out already: a receipt, or a correction kept as history only.
@@ -530,7 +528,7 @@ export async function resolveDecision(ports: WorkflowPorts, continuations: Decis
   // request open and the job at its decision stop.
   await recheck(ports, job, snapshot.digest, workflow, entry.request, answer.action);
   await checkContinuation(ports, job, offer.handler, payload);
-  const { resolution } = await store.resolveDecisionRequest(answerInput);
+  const { resolution } = await store.resolveDecisionRequest(answerInput, arbiter?.alongside);
   const result = { request_id: answer.request, resolution_id: resolution.id, state: job.state };
   const current = (await store.load())!.decision_requests![answer.request]!;
   if (current.head !== resolution.id) {
@@ -594,7 +592,7 @@ async function recheck(ports: WorkflowPorts, job: Job, digest: string, workflow:
 type Store = Awaited<ReturnType<typeof validateRecovery>>['store'];
 
 // The consumed resolution's continuation (the file's header), marked continued once it ran.
-async function continueWith(ports: WorkflowPorts, continuations: DecisionContinuations, job: Job, store: Store, request: WorkflowDecisionRequestV1, resolution: WorkflowDecisionResolutionV1, result: Resolved['result']): Promise<Resolved> {
+async function continueWith(ports: WorkflowPorts, continuations: DecisionContinuations, job: Job, store: Store, request: WorkflowDecisionRequestV1, resolution: WorkflowDecisionResolution, result: Resolved['result']): Promise<Resolved> {
   const handler = handlerOf(request, resolution.action)!;
   const key = `decision:${resolution.id}`;
   const staged = (await store.load())?.continuations?.[key];

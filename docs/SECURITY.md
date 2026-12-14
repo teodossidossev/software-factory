@@ -5,7 +5,15 @@ was last checked. The mechanics are in the [trust model](guide/trust-model.md); 
 found the gaps are in [audits/](audits/README.md). Update this file whenever a change moves a line
 between "protected" and "open", and after every audit.
 
-Last checked: 2026-12-14, dashboard screenshots from the change's own fixtures (SF-438). The
+Last checked: 2026-12-14, the workflow arbiter's isolated session (SF-387, "The workflow arbiter
+sees only its request" below), on the host: Linux Mint 22.3, kernel 7.0.0-44-generic,
+bubblewrap 0.9.0, codex-cli 0.175.0 (npm under nvm, a node script reached through a link),
+Claude Code 2.1.341 (a native executable reached through a link). `workflow-arbiter-launch.test.ts`
+passed 9 of 9, none skipped, both capable-Linux tests included: the fixture Codex ran in the
+wrapper, acknowledged, and saw neither the worktree, the home, an unlisted `/usr/share` folder nor
+a checkout planted outside the registered paths; both providers started with `--version` through
+the wrapper, acknowledged first, without credentials.
+Before it: 2026-12-14, dashboard screenshots from the change's own fixtures (SF-438). The
 capture now compiles and runs the reviewed worktree's fixture module (its pages, readiness checks
 and replies) in a sandbox of its own, beside the browser's and with no network. Only the
 installed factory touches Chrome, the time limits and the checks of what the module answers
@@ -192,6 +200,44 @@ refused), and the factory's test command passed in a sandbox without network on 
   repository, read-only, in the gate's wrapper, which also hides the checkout's
   `.software-factory/` folder (the other Task files and MR texts); the Task file and the
   repository's code go to OpenAI, as the gate's material does.
+- **The workflow arbiter sees only its request.** The arbiter that answers a workflow decision for
+  you runs one fresh session in bubblewrap, behind the gate's socket filter. It can read exactly
+  this, all read-only except the scratch folder:
+  - the provider's runtime: its executable, the folder of its package (with that package's
+    platform companion when present) and node's executable, each bound at its real path, wherever
+    it is installed; the provider is started from those paths (a package script as that node
+    executable followed by the script's real path), never through a link, a shebang or PATH;
+  - the program and library folders of `/usr`: `/usr/bin`, `/usr/sbin`, `/usr/lib`, `/usr/lib32`,
+    `/usr/lib64`, `/usr/libx32` and `/usr/libexec`, without `/usr/lib/node_modules` (the globally
+    installed packages);
+  - the six top-level folders `/bin`, `/sbin`, `/lib`, `/lib32`, `/lib64` and `/libx32`: each
+    either a link into `/usr` (made again as that link), or, where it is a real folder, bound
+    read-only as it is, with `/lib/node_modules` hidden;
+  - of `/usr/share`, only `ca-certificates` and `zoneinfo`;
+  - of `/etc`, only `resolv.conf`, `hosts`, `nsswitch.conf`, `host.conf`, `gai.conf`, `passwd`,
+    `group`, `localtime`, `ssl`, `ca-certificates`, `pki`, `alternatives`, `ld.so.cache`,
+    `ld.so.conf` and `ld.so.conf.d`;
+  - the provider's login;
+  - a private empty scratch folder.
+
+  Nothing else of the host is there: not `/usr` whole, `/usr/src` or any other `/usr/share`
+  folder; `/opt` and `/usr/local` are absent but for the provider runtime and node bound there
+  explicitly at their real paths; no home folder, worktree, checkout, state folder, `/srv` or `/mnt`. Your
+  home folder, the job's worktree, the state folder and every registered workspace's checkout are
+  also hidden again should one lie inside a mounted folder; a registry that cannot be read launches
+  nothing. The files inside the bound program and library folders are not filtered: they hold the
+  system's programs and libraries, not checkouts or the factory's instruction files. The prompt carries only the
+  request, the waived findings and the facts the factory verified. Claude gets no tools and no
+  setting sources. Codex keeps its read-only shell, which can read only what the sandbox shows,
+  including its own login. The environment is an allow list: the runtime, the locale, the timezone,
+  the proxies and the provider's own login. A launch whose sandbox does not acknowledge its mounts and filter, as the
+  first line of its output, is stopped and refused (`sandbox_unavailable`). Codex runs only when its
+  `exec` offers `--skip-git-repo-check`, `--ignore-user-config` and `--ignore-rules`
+  (`arbiter_vendor_unavailable` otherwise). Only the runner's own arbitration can resolve as the
+  arbiter; an answer queued through sf serve, the CLI or the dashboard is always yours. Outside the
+  `software-factory` workspace it only proposes. In that workspace it may accept a risk only under
+  your standing delegation (ADR 0006), never over a failing build or test. Each waived finding is
+  recorded and you are notified; `sf settle <workspace> <ticket> <id> fix` reopens it.
 - **The reviewers read the factory's copy of the Task file.** The Claude review, the Codex gate,
   the simplification pass and the last review get the Task file, with the factory's Fix sections,
   from the factory's own copy in the job's directory, written each time the factory puts the Task

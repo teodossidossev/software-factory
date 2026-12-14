@@ -37,7 +37,7 @@ function resultText(content: unknown): string {
 export interface DescribedEvent {
   ts: string | null;
   iteration: number | null;
-  // "prompt", "state", "notify_failed", "placeholders_removed", "review", "review_failed" (Claude's or the gate's), "gate_overridden" (the user accepted over the stopped gate), "gate_level", "simplify" and "simplify_chosen", "interrupted" and "task_changed", "attachments", "turn_limit_continued", "turn_stream_stuck", "tool_stalled", "sandbox_lock_removed", "mr_edited", "auto_land" (the automatic landing's action), "gate_event" (a Codex event of the gate), "review_message" (a message of the Claude review), or the SDK message type ("assistant", "user", "result", "system", ...).
+  // "prompt", "state", "notify_failed", "placeholders_removed", "review", "review_failed" (Claude's or the gate's), "gate_overridden" (the user accepted over the stopped gate), "gate_level", "simplify" and "simplify_chosen", "interrupted" and "task_changed", "attachments", "turn_limit_continued", "turn_stream_stuck", "tool_stalled", "sandbox_lock_removed", "mr_edited", "auto_land" (the automatic landing's action), "workflow_arbitration" (the arbiter's resolution), "gate_event" (a Codex event of the gate), "review_message" (a message of the Claude review), or the SDK message type ("assistant", "user", "result", "system", ...).
   type: string;
   lines: string[];
 }
@@ -253,6 +253,12 @@ function recordLines(record: Record<string, unknown>): string[] {
     const count = typeof record.suggestions === 'number' ? record.suggestions : 0;
     const by = record.by === 'rule' ? 'by the automatic landing\'s rule' : 'by the user';
     return [`${prefix} simplification ${record.choice === 'skip' ? 'skipped' : 'chosen'} ${by}: ${count} ${count === 1 ? 'suggestion' : 'suggestions'}`];
+  }
+  // The arbiter's resolution (src/execution/workflow-arbiter.ts): its action, category and every
+  // finding it waived.
+  if (record.type === 'workflow_arbitration') {
+    const waived = Array.isArray(record.waived_ids) && record.waived_ids.length > 0 ? `, waiving ${record.waived_ids.map(String).join(', ')}` : '';
+    return [`${prefix} workflow arbitration: ${String(record.action ?? 'an action')} at ${String(record.category ?? 'a decision')}${waived}`];
   }
   // The automatic landing's action (src/execution/auto-land.ts): its title and its detail.
   if (record.type === 'auto_land') {

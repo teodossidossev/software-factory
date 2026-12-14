@@ -15,11 +15,14 @@
 // An entry holds the request, its head (the resolution that answers it now; null before any),
 // consumed (the resolution its continuation was staged under; null before), the resolutions in the
 // order they were recorded, and continued (the continuation was published). A resolution records
-// the request, the head the user saw (prior_head), the action and its payload, the actor (only the
-// trusted user), the UTC time, the redacted reason and the resolution it superseded; its ID is the
-// canonicalSha256 of those fields. One answer wins per head: an answer naming a head that is no
-// longer the head is a conflict and changes nothing. An exact repeat (same head, action, payload and
-// reason) returns the recorded resolution as its receipt. A correction before consumption replaces
+// the request, the head the answer saw (prior_head), the action and its payload, the actor, the UTC
+// time, the redacted reason and the resolution it superseded; its ID is the canonicalSha256 of those
+// fields. Version 1's records are untagged and the user's alone; every new record is version 2
+// (schema_version 2, its ID's fields carrying that marker), its actor the user or the arbiter (the
+// runner's arbitration, src/execution/workflow-arbiter.ts, after it rechecked its authority). One
+// answer wins per head: an answer naming a head that is no longer the head is a conflict and changes
+// nothing. An exact repeat (same actor, head, action, payload and reason) returns the recorded
+// resolution as its receipt. A correction before consumption replaces
 // the head; after consumption it is kept as history only, the head and the continuation unchanged.
 import { lstat } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -105,11 +108,22 @@ export interface WorkflowDecisionResolutionV1 {
   superseded: string | null;
 }
 
+// Who resolves a request: the trusted user, or the arbiter under the workflow's delegation.
+export const RESOLUTION_ACTORS = ['user', 'arbiter'] as const;
+export type ResolutionActor = (typeof RESOLUTION_ACTORS)[number];
+
+export interface WorkflowDecisionResolutionV2 extends Omit<WorkflowDecisionResolutionV1, 'actor'> {
+  schema_version: 2;
+  actor: ResolutionActor;
+}
+
+export type WorkflowDecisionResolution = WorkflowDecisionResolutionV1 | WorkflowDecisionResolutionV2;
+
 export interface DecisionRequestEntry {
   request: WorkflowDecisionRequestV1;
   head: string | null;
   consumed: string | null;
-  resolutions: WorkflowDecisionResolutionV1[];
+  resolutions: WorkflowDecisionResolution[];
   continued: boolean;
 }
 
@@ -139,9 +153,10 @@ export const requestSchema = z.strictObject({
   origin: originSchema, cause: causeSchema, offers: z.array(offerSchema).min(1), evidence: z.array(z.strictObject({ path: id, sha256 })), requested_at: time, stop_code: id, stop_message: z.string().optional(),
 });
 const payloadSchema = z.union([z.null(), z.array(z.strictObject({ id, choice: z.enum(SETTLE_CHOICES) })).min(1)]);
-export const resolutionSchema = z.strictObject({
-  id: sha256, request_id: sha256, prior_head: sha256.nullable(), action: id, payload: payloadSchema, actor: z.literal('user'), at: time, reason: z.string(), superseded: sha256.nullable(),
-});
+const resolutionFields = { id: sha256, request_id: sha256, prior_head: sha256.nullable(), action: id, payload: payloadSchema, at: time, reason: z.string(), superseded: sha256.nullable() };
+export const resolutionSchemaV1 = z.strictObject({ ...resolutionFields, actor: z.literal('user') });
+export const resolutionSchemaV2 = z.strictObject({ schema_version: z.literal(2), ...resolutionFields, actor: z.enum(RESOLUTION_ACTORS) });
+export const resolutionSchema = z.union([resolutionSchemaV2, resolutionSchemaV1]);
 export const entrySchema = z.strictObject({ request: requestSchema, head: sha256.nullable(), consumed: sha256.nullable(), resolutions: z.array(resolutionSchema), continued: z.boolean() });
 
 // A request's ID (the file's header).
@@ -149,10 +164,12 @@ export function requestId(request: Pick<WorkflowDecisionRequestV1, 'workspace' |
   return canonicalSha256([request.workspace, request.ticket, request.created_at, request.snapshot_digest, request.origin, request.cause]);
 }
 
-// A resolution's ID: the canonicalSha256 of every field but the ID.
-export function resolutionId(resolution: Omit<WorkflowDecisionResolutionV1, 'id'>): string {
+// A resolution's ID: the canonicalSha256 of every field but the ID; a version 2 record's fields
+// carry its schema_version, so no version 1 digest names one.
+export function resolutionId(resolution: Omit<WorkflowDecisionResolutionV1, 'id'> | Omit<WorkflowDecisionResolutionV2, 'id'>): string {
   const { request_id, prior_head, action, payload, actor, at, reason, superseded } = resolution;
-  return canonicalSha256({ request_id, prior_head, action, payload, actor, at, reason, superseded });
+  const fields = { request_id, prior_head, action, payload, actor, at, reason, superseded };
+  return canonicalSha256('schema_version' in resolution ? { schema_version: resolution.schema_version, ...fields } : fields);
 }
 
 // A path relative to the job's folder that stays in it (src/workflow-checkpoint-schema.ts's
@@ -213,12 +230,14 @@ export interface ResolutionInput {
   reason: string;
 }
 
-// The user's answer recorded in the entry (the file's header): the resolution and whether it is a
-// receipt of one recorded already. decision_authority_required for any actor but the trusted user;
-// decision_request_unknown, decision_action_unknown and decision_payload_invalid for an answer that
-// does not fit the request; decision_head_conflict when the head moved.
-export function resolveRequest(requests: DecisionRequests, input: ResolutionInput): { resolution: WorkflowDecisionResolutionV1; receipt: boolean } {
-  if (input.actor !== 'user') {
+// An answer recorded in the entry (the file's header): the resolution and whether it is a receipt of
+// one recorded already (the same actor's). decision_authority_required for any actor but the user and
+// the arbiter (the callers decide who may act as which); decision_request_unknown,
+// decision_action_unknown and decision_payload_invalid for an answer that does not fit the request;
+// decision_head_conflict when the head moved.
+export function resolveRequest(requests: DecisionRequests, input: ResolutionInput): { resolution: WorkflowDecisionResolution; receipt: boolean } {
+  const actor = (RESOLUTION_ACTORS as readonly string[]).includes(input.actor) ? input.actor as ResolutionActor : undefined;
+  if (actor === undefined) {
     throw new FactoryError('decision_authority_required', 'Only the user resolves a decision request.');
   }
   const entry = Object.hasOwn(requests, input.requestId) ? requests[input.requestId]! : undefined;
@@ -233,7 +252,7 @@ export function resolveRequest(requests: DecisionRequests, input: ResolutionInpu
   if (!checked.ok) {
     throw new FactoryError('decision_payload_invalid', checked.reason);
   }
-  const repeat = entry.resolutions.find((each) => each.prior_head === input.priorHead && each.action === input.action && canonical(each.payload) === canonical(checked.payload) && each.reason === input.reason);
+  const repeat = entry.resolutions.find((each) => each.actor === actor && each.prior_head === input.priorHead && each.action === input.action && canonical(each.payload) === canonical(checked.payload) && each.reason === input.reason);
   if (repeat !== undefined) {
     return { resolution: repeat, receipt: true };
   }
@@ -241,11 +260,11 @@ export function resolveRequest(requests: DecisionRequests, input: ResolutionInpu
     throw new FactoryError('decision_head_conflict', 'The decision request was answered meanwhile; list it again and answer its current head.');
   }
   const historyOnly = entry.consumed !== null;
-  const fields: Omit<WorkflowDecisionResolutionV1, 'id'> = {
-    request_id: input.requestId, prior_head: input.priorHead, action: input.action, payload: checked.payload, actor: 'user', at: input.at, reason: input.reason,
+  const fields: Omit<WorkflowDecisionResolutionV2, 'id'> = {
+    schema_version: 2, request_id: input.requestId, prior_head: input.priorHead, action: input.action, payload: checked.payload, actor, at: input.at, reason: input.reason,
     superseded: historyOnly ? null : entry.head,
   };
-  const resolution = resolutionSchema.parse({ id: resolutionId(fields), ...fields }) as WorkflowDecisionResolutionV1;
+  const resolution = resolutionSchemaV2.parse({ ...fields, id: resolutionId(fields) }) as WorkflowDecisionResolutionV2;
   entry.resolutions.push(resolution);
   if (!historyOnly) {
     entry.head = resolution.id;
@@ -325,3 +344,127 @@ async function intact(jobDir: string, item: DecisionEvidence): Promise<boolean> 
     return false;
   }
 }
+
+// The arbiter's records, kept in the checkpoint beside the requests (the rules that fill them:
+// src/workflow-arbiter.ts). What a waived finding is about, as the arbiter assesses it.
+export const CONCERNS = ['review', 'floor', 'tests', 'build', 'security', 'data_loss', 'push', 'unknown'] as const;
+// A reason of the arbiter (its reply's and each assessment's), at most, in UTF-16 code units.
+export const MAX_ARBITER_REASON = 1000;
+// Attempts per request, interruptions, timeouts and refusals included.
+export const MAX_ARBITRATION_ATTEMPTS = 2;
+export const ARBITER_VENDORS = ['claude', 'codex'] as const;
+export type ArbiterVendor = (typeof ARBITER_VENDORS)[number];
+
+// One assessment of a waived finding, as the arbiter's reply gives it.
+export interface WaiverAssessment {
+  id: string;
+  narrowing: boolean;
+  reason: string;
+  concern: (typeof CONCERNS)[number];
+}
+
+// The arbiter's reply: one exact offered action with its payload, or a decline; its reason; one
+// assessment per waived finding (none when nothing is waived).
+export interface ArbiterReply {
+  decision: 'resolve' | 'decline';
+  action: string | null;
+  payload: DecisionPayload;
+  reason: string;
+  assessments: WaiverAssessment[];
+}
+
+// The outcome of one attempt: running while the provider works; candidate (a reply the rules took,
+// saved, to be published as the arbiter's resolution: resolved once it is, in the same write), proposed
+// (a proposal the user confirms), declined, held (the rules refused the reply, or the facts changed
+// before it was published), invalid (no valid reply), refused (the launch refused:
+// sandbox_unavailable, arbiter_vendor_unavailable), timeout, interrupted (cancelled, or the runner
+// ended), stale (the head, run or evidence changed meanwhile, or the user answered).
+export const ATTEMPT_OUTCOMES = ['running', 'candidate', 'resolved', 'proposed', 'declined', 'held', 'invalid', 'refused', 'timeout', 'interrupted', 'stale'] as const;
+export type AttemptOutcome = (typeof ATTEMPT_OUTCOMES)[number];
+
+// What an attempt cost: Claude's USD or Codex's input plus output tokens; null when unknown.
+export type ArbiterUsage = { claude_usd: number } | { codex_tokens: number } | null;
+
+// An attempt's receipt: the run, request, snapshot, head and vendor it was launched for.
+export interface ArbitrationReceipt {
+  created_at: string;
+  request_id: string;
+  snapshot_digest: string;
+  head: string | null;
+  vendor: ArbiterVendor;
+}
+
+export interface ArbitrationAttemptV1 {
+  n: number;
+  version: number;
+  receipt: ArbitrationReceipt;
+  model: string | null;
+  effort: string | null;
+  started_at: string;
+  ended_at: string | null;
+  outcome: AttemptOutcome;
+  // The validated reply (its reasons redacted), kept to be published once; null without one.
+  candidate: ArbiterReply | null;
+  // Why it ended so (redacted, at most MAX_ARBITER_REASON characters).
+  reason: string;
+  usage: ArbiterUsage;
+  // The resolution the candidate became (resolved), else null.
+  resolution: string | null;
+}
+
+export interface ArbitrationRecordV1 {
+  schema_version: 1;
+  request_id: string;
+  attempts: ArbitrationAttemptV1[];
+}
+
+// The channels of a notice and their status: pending until sent, failed, sent, or off (the
+// workspace's notify setting is off).
+export const NOTICE_CHANNELS = ['desktop', 'ntfy'] as const;
+export type NoticeChannel = (typeof NOTICE_CHANNELS)[number];
+export const CHANNEL_STATUSES = ['pending', 'sent', 'failed', 'off'] as const;
+export type ChannelStatus = (typeof CHANNEL_STATUSES)[number];
+
+// The arbiter's notice of a resolution, committed with it: what it decided and waived, the job's
+// iteration it was made in, and the status of its event (appended once the waived findings are in
+// the ledger and the event in the log) and its notification's channels.
+export interface WorkflowArbitrationNoticeV1 {
+  schema_version: 1;
+  resolution_id: string;
+  request_id: string;
+  workspace: string;
+  ticket: string;
+  category: string;
+  action: string;
+  waived_ids: string[];
+  reason: string;
+  at: string;
+  iteration: number;
+  // Each waived ID's ledger entry, once the ledger records it (a gate item's new or settled entry: what
+  // sf settle names); absent before.
+  ledger_ids?: Record<string, string>;
+  event: 'pending' | 'appended';
+  channels: Record<NoticeChannel, ChannelStatus>;
+}
+
+const settleItemSchema = z.strictObject({ id, choice: z.enum(SETTLE_CHOICES) });
+// Each assessment gives its own reason (the waived finding's risk record carries it): never blank.
+const assessmentSchema = z.strictObject({ id, narrowing: z.boolean(), reason: z.string().max(MAX_ARBITER_REASON).refine((reason) => reason.trim() !== '', 'Each assessment gives a reason.'), concern: z.enum(CONCERNS) });
+export const arbiterReplyShape = z.strictObject({
+  decision: z.enum(['resolve', 'decline']), action: id.nullable(), payload: z.array(settleItemSchema).nullable(), reason: z.string().max(MAX_ARBITER_REASON), assessments: z.array(assessmentSchema),
+});
+const usageSchema = z.union([z.strictObject({ claude_usd: z.number().min(0) }), z.strictObject({ codex_tokens: z.int().min(0) }), z.null()]);
+export const arbitrationRecordSchema = z.strictObject({
+  schema_version: z.literal(1), request_id: sha256,
+  attempts: z.array(z.strictObject({
+    n: z.int().min(1).max(MAX_ARBITRATION_ATTEMPTS), version: z.int().min(1),
+    receipt: z.strictObject({ created_at: time, request_id: sha256, snapshot_digest: sha256, head: sha256.nullable(), vendor: z.enum(ARBITER_VENDORS) }),
+    model: z.string().nullable(), effort: z.string().nullable(), started_at: time, ended_at: time.nullable(), outcome: z.enum(ATTEMPT_OUTCOMES),
+    candidate: arbiterReplyShape.nullable(), reason: z.string().max(MAX_ARBITER_REASON), usage: usageSchema, resolution: sha256.nullable(),
+  })).max(MAX_ARBITRATION_ATTEMPTS),
+});
+export const arbitrationNoticeSchema = z.strictObject({
+  schema_version: z.literal(1), resolution_id: sha256, request_id: sha256, workspace: id, ticket: id, category: z.enum(DECISION_CATEGORIES), action: id,
+  waived_ids: ids, reason: z.string().max(MAX_ARBITER_REASON), at: time, iteration: count, ledger_ids: z.record(id, z.string().regex(/^R[1-9]\d{0,5}$/)).optional(), event: z.enum(['pending', 'appended']),
+  channels: z.strictObject({ desktop: z.enum(CHANNEL_STATUSES), ntfy: z.enum(CHANNEL_STATUSES) }),
+});

@@ -32,6 +32,7 @@ import { hasContinuationFix } from './continuation-effects.js';
 import { settleSimplifyOffer } from './workflow-dispatch-adapters.js';
 import { simplifyInput } from './workflow-dispatch-adapters.js';
 import { requestHold } from './workflow-decisions.js';
+import { fixReopened, reopensArbiterRisk } from './workflow-arbiter.js';
 import { codesWith, codesWithAction, settleCodes, withoutDropped } from '../stops.js';
 import { mayTouch, parseFrontMatter, readTask, TASK_DIR } from '../task-file.js';
 import { TEST_CODES, type TestsRecord } from '../test-command.js';
@@ -347,10 +348,8 @@ export class ReviewsPart {
         return this.#acceptTests(job, accepted, gate, TEST_CODES.includes(code) ? 'tests' : 'e2e');
       }
       if (code === SIMPLIFY_CODE) {
-        // Skip: MR preparation as after the clean gate, with the paths both reviewers accepted;
-        // simplify.json is marked skipped, so the Merge request screen lists the suggestions
-        // (src/mr-notes.ts).
-        // No gate override: the gate was clean.
+        // Skip: MR preparation as after the clean gate (no gate override), with the paths both reviewers
+        // accepted; simplify.json is marked skipped, so the Merge request screen lists the suggestions (src/mr-notes.ts).
         const record = await this.#store.jobs.readSimplify(workspaceName, ticket, job.iteration);
         return this.#prepare(job, [...new Set([...accepted, ...gateAccepted])], { onAccepted: () => writeSkip(this.#store.jobs, job, record) });
       }
@@ -386,21 +385,21 @@ export class ReviewsPart {
     } });
   }
 
-  // The user's settlement of an escalated or contested ledger entry (sf settle, the
-  // dashboard's Accept risk and Must fix) while the job is needs_human: accept makes it
-  // accepted_risk, fix user_fix. Once an escalated or review_disputed stop has no escalated entry
-  // and no disputed contest left, the job goes on by itself: a Fix section with the fixes the user
-  // decided, or else the review that was stopped runs again. After review_churn the settlement is
-  // only recorded; sf say goes on.
+  // The user's settlement of an escalated or contested ledger entry (sf settle, the dashboard's Accept
+  // risk and Must fix) at needs_human: accept makes it accepted_risk, fix user_fix. Once an escalated or
+  // review_disputed stop has no escalated entry and no disputed contest left, the job goes on by itself:
+  // a Fix section with the fixes the user decided, or else the review that was stopped runs again; after
+  // review_churn the settlement is only recorded (sf say goes on). fix of a risk the arbiter accepted,
+  // at needs_human or ready_for_human_review, reopens it: user_fix, and its Fix runs at once.
   settle(workspaceName: string, ticket: string, id: string, decision: Decision, note = ''): Promise<{ state: JobState; id: string; status: string; waiting: string[] }> {
     return this.#peers.control.request(workspaceName, ticket, { kind: 'settle', id, decision, note }) as Promise<{ state: JobState; id: string; status: string; waiting: string[] }>;
   }
 
-  // sf settle needs needs_human, a ledger id, accept or fix, and a note of plain text; the entry
-  // itself is checked against the ledger in the runner.
+  // sf settle needs needs_human (ready_for_human_review for a fix: a reopened arbiter's risk; after the
+  // push, a follow-up ticket), a ledger id, accept or fix, a note of plain text; the entry is the runner's to check.
   checkSettle(job: Job, id: string, decision: string, note: string): void {
-    if (job.state !== 'needs_human') {
-      throw new FactoryError('invalid_state', `sf settle needs needs_human; the job is ${job.state}.`);
+    if (job.state !== 'needs_human' && !(job.state === 'ready_for_human_review' && decision === 'fix')) {
+      throw new FactoryError('invalid_state', job.state === 'pushed' && decision === 'fix' ? `The change is pushed: open a follow-up ticket to fix ${id}.` : `sf settle needs needs_human; the job is ${job.state}.`);
     }
     if (!LEDGER_ID.test(id)) {
       throw new FactoryError('invalid_content', 'id must be a ledger id such as R7.');
@@ -418,7 +417,9 @@ export class ReviewsPart {
     return lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       const job = await this.#store.job(workspaceName, ticket);
       this.checkSettle(job, id, decision, note);
-      const ledger = settle(await this.#store.jobs.readLedger(workspaceName, ticket), id, decision, note, now());
+      const before = await this.#store.jobs.readLedger(workspaceName, ticket);
+      const reopened = reopensArbiterRisk(before, id, job.state);
+      const ledger = settle(before, id, decision, note, now());
       if (typeof ledger === 'string') {
         throw new FactoryError('invalid_state', ledger);
       }
@@ -427,6 +428,9 @@ export class ReviewsPart {
       const status = ledger.find((entry) => entry.id === id)!.status;
       const waiting = unsettled(ledger).map((entry) => entry.id);
       const code = job.error?.code;
+      if (reopened) {
+        return { state: await fixReopened(this.#peers.turns, { store: this.#store }, job, ledger, id), id, status, waiting };
+      }
       if (waiting.length > 0 || code === undefined || !SETTLE_CODES.includes(code)) {
         return { state: job.state, id, status, waiting };
       }

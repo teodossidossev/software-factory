@@ -117,6 +117,13 @@ export interface GateOptions {
   // Called once Codex's process has spawned (a Task check's caller: the attempt was launched); a
   // failing call changes nothing of the outcome.
   onSpawn?: () => void;
+  // The argv after the executable (default gateArgs for the task) and the environment (default
+  // gateEnvironment()): the workflow arbiter's isolated session gives its own
+  // (src/execution/workflow-agent-launch.ts).
+  argv?: string[];
+  env?: NodeJS.ProcessEnv;
+  // Every chunk of stderr as it arrives (the arbiter reads its sandbox's acknowledgement there).
+  onStderr?: (chunk: string) => void;
 }
 
 // What one codex exec run is for: its noun in the messages ("gate", "Codex check"), the schema
@@ -504,10 +511,11 @@ export async function runCodex<T>(prompt: string, options: GateOptions, task: Co
     }
   };
   const ended = await new Promise<{ code: number | null; signal: NodeJS.Signals | null } | { spawnError: Error }>((resolve) => {
-    const spawnOptions: SpawnOptions = { cwd: options.cwd, env: gateEnvironment(), stdio: ['pipe', 'pipe', 'pipe'] };
+    const spawnOptions: SpawnOptions = { cwd: options.cwd, env: options.env ?? gateEnvironment(), stdio: ['pipe', 'pipe', 'pipe'] };
+    const argv = options.argv ?? gateArgs(options, task);
     const child = options.wrapper === undefined
-      ? spawn(options.codexPath, gateArgs(options, task), spawnOptions)
-      : spawnSeccomped(options.bwrapPath!, options.wrapper, [options.codexPath, ...gateArgs(options, task)], spawnOptions);
+      ? spawn(options.codexPath, argv, spawnOptions)
+      : spawnSeccomped(options.bwrapPath!, options.wrapper, [options.codexPath, ...argv], spawnOptions);
     let killTimer: NodeJS.Timeout | undefined;
     const kill = (): void => {
       if (child.exitCode !== null || child.signalCode !== null) {
@@ -537,6 +545,7 @@ export async function runCodex<T>(prompt: string, options: GateOptions, task: Co
     });
     child.stderr!.on('data', (chunk: Buffer) => {
       stderr = (stderr + chunk.toString('utf8')).slice(-MAX_STDERR_BYTES);
+      options.onStderr?.(chunk.toString('utf8'));
     });
     // Codex may exit before it reads the whole prompt; that shows in its exit.
     child.stdin!.on('error', () => {});

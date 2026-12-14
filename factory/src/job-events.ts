@@ -55,6 +55,11 @@ export type EventRecord = { ts: string; iteration: number } & (
   // (src/execution/workflow-decisions.ts): its ID, category, head (null until answered) and the
   // stop code the request replaces.
   | { type: 'decision_requested'; request_id: string; category: string; head: string | null; stop_code: string }
+  // The arbiter resolved a workflow decision request under the user's delegation
+  // (src/execution/workflow-arbiter.ts): the resolution and request, the category and action, every
+  // finding it waived (ledger IDs, gate:<iteration>:<hash> for a gate item), each waived ID's ledger
+  // entry (what sf settle names) and its reason (redacted). Once per resolution.
+  | { type: 'workflow_arbitration'; resolution_id: string; request_id: string; category: string; action: string; waived_ids: string[]; ledger_ids?: Record<string, string>; reason: string }
   // sf serve's automatic landing (src/execution/auto-land.ts): the landing's ID, what it did and its
   // detail (one line, scrubbed). The titles: AUTO_LAND_TITLES.
   | { type: 'auto_land'; action: AutoLandAction; landing_id: string; detail: string }

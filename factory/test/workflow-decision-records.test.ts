@@ -16,7 +16,7 @@ import { lockPath } from '../src/runner.js';
 import { buildWorkflow, type EffectiveWorkflow } from '../src/workflow.js';
 import { WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
 import { CHECKPOINT_FILE, type WorkflowCheckpointV1 } from '../src/workflow-checkpoint-schema.js';
-import { evidenceIntact, pendingRequests, requestId, resolutionId, type WorkflowDecisionRequestV1 } from '../src/workflow-decision-records.js';
+import { evidenceIntact, pendingRequests, requestId, resolutionId, type WorkflowDecisionRequestV1, type WorkflowDecisionResolutionV2 } from '../src/workflow-decision-records.js';
 import { workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 
 const root = await mkdtemp(join(tmpdir(), 'sf-decision-records-'));
@@ -109,13 +109,15 @@ test('a request is staged once under its derived ID; the same again is inert; it
   });
 });
 
-test('resolution: only the trusted user; the reason redacted; the payload normalized; refused answers leave the bytes', async () => {
+test('resolution: only the user or the arbiter as actors; the reason redacted; the payload normalized; refused answers leave the bytes', async () => {
   const { dir, store, checkpoint } = await job();
   const made = request(checkpoint);
   await asRunner(dir, async () => {
     await store.stageDecisionRequest(made);
     const bytes = await readFile(join(dir, CHECKPOINT_FILE));
-    await refuses(store.resolveDecisionRequest(answer(made.id, null, { actor: 'arbiter' })), 'decision_authority_required');
+    for (const actor of ['robot', 'User', '', 'codex']) {
+      await refuses(store.resolveDecisionRequest(answer(made.id, null, { actor })), 'decision_authority_required');
+    }
     await refuses(store.resolveDecisionRequest(answer('f'.repeat(64), null)), 'decision_request_unknown');
     await refuses(store.resolveDecisionRequest(answer(made.id, null, { action: 'accept' })), 'decision_action_unknown');
     for (const payload of [null, [], [{ id: 'R1', choice: 'accept_risk' }], [...SETTLE, { id: 'R1', choice: 'must_fix' }], [{ id: 'R1', choice: 'maybe' }, { id: 'R2', choice: 'must_fix' }],
@@ -224,6 +226,115 @@ test('a checkpoint whose request breaks its rules is malformed: a foreign run, a
     const value = JSON.parse(original) as Record<string, any>;
     edit(value);
     await writeFile(join(dir, CHECKPOINT_FILE), JSON.stringify(value));
+    await refuses(store.load(), 'checkpoint_malformed');
+  }
+});
+
+test('version 2: every new resolution is tagged with its actor and the version in its ID; a receipt is the same actor\'s only', async () => {
+  const { dir, store, checkpoint } = await job();
+  const made = request(checkpoint);
+  await asRunner(dir, async () => {
+    await store.stageDecisionRequest(made);
+    const arbiter = await store.resolveDecisionRequest(answer(made.id, null, { action: 'rerun_review', payload: null, actor: 'arbiter' }));
+    assert.deepEqual([arbiter.resolution.actor, (arbiter.resolution as WorkflowDecisionResolutionV2).schema_version, arbiter.receipt], ['arbiter', 2, false]);
+    assert.equal(arbiter.resolution.id, resolutionId(arbiter.resolution));
+    // The same fields untagged (version 1's digest) give another ID: the version is in the ID.
+    const { id: _id, schema_version: _version, ...fields } = arbiter.resolution as WorkflowDecisionResolutionV2;
+    assert.notEqual(resolutionId({ ...fields, actor: 'user' }), resolutionId({ ...fields, actor: 'user', schema_version: 2 }));
+    // The arbiter's exact repeat is its receipt; the user's same words on the same head are no
+    // receipt of it: a stale head.
+    const bytes = await readFile(join(dir, CHECKPOINT_FILE));
+    assert.equal((await store.resolveDecisionRequest(answer(made.id, null, { action: 'rerun_review', payload: null, actor: 'arbiter', at: '2026-12-12T12:00:00.000Z' }))).receipt, true);
+    assert.equal(await store.findReceipt(answer(made.id, null, { action: 'rerun_review', payload: null })), undefined);
+    await refuses(store.resolveDecisionRequest(answer(made.id, null, { action: 'rerun_review', payload: null })), 'decision_head_conflict');
+    assert.deepEqual(await readFile(join(dir, CHECKPOINT_FILE)), bytes);
+    // The user answers the head the arbiter left: a version 2 record of the user's, superseding it.
+    const user = await store.resolveDecisionRequest(answer(made.id, arbiter.resolution.id));
+    assert.deepEqual([user.resolution.actor, (user.resolution as WorkflowDecisionResolutionV2).schema_version, user.resolution.superseded], ['user', 2, arbiter.resolution.id]);
+  });
+});
+
+test('a version 1 history stays as written: its untagged record and ID load, its exact repeat is a receipt, a version 2 answer follows it, and a forged one is malformed', async () => {
+  const { dir, store, checkpoint } = await job();
+  const made = request(checkpoint);
+  await asRunner(dir, () => store.stageDecisionRequest(made));
+  // A version 1 record: no schema_version, the user's, its ID the untagged digest.
+  const fields = { request_id: made.id, prior_head: null, action: 'rerun_review', payload: null, actor: 'user' as const, at: '2026-12-12T10:05:00.000Z', reason: 'Look again.', superseded: null };
+  const v1 = { id: resolutionId(fields), ...fields };
+  const value = JSON.parse(await readFile(join(dir, CHECKPOINT_FILE), 'utf8')) as Record<string, any>;
+  value.decision_requests[made.id].resolutions = [v1];
+  value.decision_requests[made.id].head = v1.id;
+  await writeFile(join(dir, CHECKPOINT_FILE), JSON.stringify(value));
+  const loaded = (await store.load())!.decision_requests![made.id]!;
+  assert.deepEqual(loaded.resolutions, [v1]);
+  await asRunner(dir, async () => {
+    const repeat = await store.resolveDecisionRequest(answer(made.id, null, { action: 'rerun_review', payload: null, reason: 'Look again.' }));
+    assert.deepEqual([repeat.receipt, repeat.resolution], [true, v1]);
+    // The arbiter's same words are not the user's record's receipt.
+    await refuses(store.resolveDecisionRequest(answer(made.id, null, { action: 'rerun_review', payload: null, reason: 'Look again.', actor: 'arbiter' })), 'decision_head_conflict');
+    const next = await store.resolveDecisionRequest(answer(made.id, v1.id, { reason: 'Settle instead.' }));
+    const entry = next.checkpoint.decision_requests![made.id]!;
+    assert.deepEqual(entry.resolutions[0], v1);
+    assert.equal('schema_version' in entry.resolutions[0]!, false);
+    assert.equal((entry.resolutions[1] as WorkflowDecisionResolutionV2).schema_version, 2);
+  });
+  // Mixed history read back from the file; a version 1 record claiming the arbiter, or a version 2
+  // record of an unknown version or actor, is malformed.
+  const mixed = await readFile(join(dir, CHECKPOINT_FILE), 'utf8');
+  assert.equal((await store.load())!.decision_requests![made.id]!.resolutions.length, 2);
+  const forgeries: Array<(entry: Record<string, any>) => void> = [
+    (entry) => { entry.resolutions[0].actor = 'arbiter'; },
+    (entry) => { entry.resolutions[1].schema_version = 3; },
+    (entry) => { entry.resolutions[1].actor = 'codex'; },
+    (entry) => { delete entry.resolutions[1].schema_version; },
+  ];
+  for (const forge of forgeries) {
+    const edited = JSON.parse(mixed) as Record<string, any>;
+    forge(edited.decision_requests[made.id]);
+    await writeFile(join(dir, CHECKPOINT_FILE), JSON.stringify(edited));
+    await refuses(store.load(), 'checkpoint_malformed');
+  }
+  await writeFile(join(dir, CHECKPOINT_FILE), mixed);
+});
+
+test('the arbiter\'s notice is written in the same replacement as its resolution; notices and arbitrations hold together or the checkpoint is malformed', async () => {
+  const { dir, store, checkpoint } = await job();
+  const made = request(checkpoint);
+  const notice = (resolution: string) => ({
+    schema_version: 1 as const, resolution_id: resolution, request_id: made.id, workspace: 'app', ticket: 'T-1', category: 'reviewer_dispute' as const, action: 'rerun_review', waived_ids: [],
+    reason: 'A fresh review settles the contest.', at: '2026-12-12T10:05:00.000Z', iteration: 1, event: 'pending' as const, channels: { desktop: 'pending' as const, ntfy: 'pending' as const },
+  });
+  const resolved = await asRunner(dir, async () => {
+    await store.stageDecisionRequest(made);
+    return store.resolveDecisionRequest(answer(made.id, null, { action: 'rerun_review', payload: null, actor: 'arbiter' }), (next, resolution) => {
+      next.arbitration_notices = { [resolution.id]: notice(resolution.id) };
+    });
+  });
+  assert.deepEqual((await store.load())!.arbitration_notices, { [resolved.resolution.id]: notice(resolved.resolution.id) });
+  const original = await readFile(join(dir, CHECKPOINT_FILE), 'utf8');
+  const attempt = {
+    n: 1, version: 1, receipt: { created_at: JOB.created_at, request_id: made.id, snapshot_digest: checkpoint.snapshot_digest, head: null, vendor: 'codex' },
+    model: null, effort: null, started_at: '2026-12-12T10:01:00.000Z', ended_at: '2026-12-12T10:02:00.000Z', outcome: 'resolved', candidate: null, reason: '', usage: { codex_tokens: 10 }, resolution: resolved.resolution.id,
+  };
+  const value = JSON.parse(original) as Record<string, any>;
+  value.arbitrations = { [made.id]: { schema_version: 1, request_id: made.id, attempts: [attempt] } };
+  await writeFile(join(dir, CHECKPOINT_FILE), JSON.stringify(value));
+  assert.equal((await store.load())!.arbitrations![made.id]!.attempts[0]!.outcome, 'resolved');
+  const edits: Array<(value: Record<string, any>) => void> = [
+    // A notice of no arbiter resolution, under another key, or of another request.
+    (edited) => { edited.arbitration_notices = { ['3'.repeat(64)]: notice('3'.repeat(64)) }; },
+    (edited) => { edited.arbitration_notices[resolved.resolution.id].request_id = '4'.repeat(64); },
+    // An arbitration of an unknown request, of another run, numbered out of order, or naming a resolution the arbiter did not record.
+    (edited) => { edited.arbitrations = { ['5'.repeat(64)]: { ...edited.arbitrations[made.id], request_id: '5'.repeat(64) } }; },
+    (edited) => { edited.arbitrations[made.id].attempts[0].receipt.created_at = '2026-12-12T09:00:01.000Z'; },
+    (edited) => { edited.arbitrations[made.id].attempts[0].n = 2; },
+    (edited) => { edited.arbitrations[made.id].attempts[0].resolution = '6'.repeat(64); },
+    (edited) => { edited.arbitrations[made.id].attempts.push(attempt, attempt); },
+  ];
+  for (const edit of edits) {
+    const edited = JSON.parse(JSON.stringify(value)) as Record<string, any>;
+    edit(edited);
+    await writeFile(join(dir, CHECKPOINT_FILE), JSON.stringify(edited));
     await refuses(store.load(), 'checkpoint_malformed');
   }
 });

@@ -174,6 +174,8 @@ class ImplementerAdapter {
         toolStalled: (stall, action) => jobs.appendEvent(name, ticket, {
           ts: now(), iteration: this.#iteration, type: 'tool_stalled', tool: stall.tool, command: stall.command, open_s: stall.openS, reason: stall.reason, action,
         }),
+        // A turn's sandbox failed to start on a denied entry gone since and starts again: one event each.
+        sandboxRestarted: (restart) => jobs.appendEvent(name, ticket, { ts: now(), iteration: this.#iteration, type: 'sandbox_restarted', ...restart }),
         message: (message, attempt) => this.#message(message, attempt),
         idle,
       },

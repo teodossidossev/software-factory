@@ -189,6 +189,20 @@ export async function makeSessionTmp(tmp = tmpdir()): Promise<string> {
   return dir;
 }
 
+// Whether nothing is at path (ENOENT): a session's temporary folder removed between two turns; any
+// other failure to look throws: a folder that cannot be looked at is not taken for a missing one.
+export async function missing(path: string): Promise<boolean> {
+  try {
+    await lstat(path);
+    return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return true;
+    }
+    throw error;
+  }
+}
+
 // Takes a session's temporary folder off the folders removed at exit, without removing anything at
 // its path: for a folder already gone, whose path another process or account may have taken since.
 export function forgetSessionTmp(dir: string): void {

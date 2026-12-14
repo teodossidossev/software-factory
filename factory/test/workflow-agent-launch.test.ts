@@ -20,6 +20,7 @@ import type { Job } from '../src/jobs.js';
 import { STOPS } from '../src/stops.js';
 import { GATE_TASK, MAX_PRIVATE_OUTPUT_BYTES, runCodex } from '../src/gate.js';
 import { GuardRefusal } from '../src/protected-paths.js';
+import { SANDBOX_RESTARTS, type SandboxRestart, sandboxRestartLine } from '../src/sandbox-restart.js';
 import { runGate } from '../src/gate.js';
 import { runLastReview } from '../src/last-review.js';
 import { runReview } from '../src/review.js';
@@ -96,7 +97,7 @@ async function fakes(bwrapBody: string): Promise<{ bwrap: string; provider: stri
 // A prepared launch whose wrapper is fixed and whose command is the real acknowledging one.
 function preparedWith(nonce: string): GuardedLaunch & { disposed: number } {
   const prepared = {
-    disposed: 0, scratch: {} as never, env: { CLAUDE_CONFIG_DIR: '/scratch/config' }, nonce, out: '/scratch/out',
+    disposed: 0, scratch: {} as never, env: { CLAUDE_CONFIG_DIR: '/scratch/config' }, nonce, out: '/scratch/out', listed: [] as string[],
     wrapper: () => ['--wrapper'],
     command: (executable: string, args: readonly string[]) => guardedCommand(nonce, executable, args),
     dispose: async () => {
@@ -357,4 +358,112 @@ test('an Implementer session runs its turns through the guarded launch in each w
   const refused = await turn(await e2eLaunch(env.home, 'implementer', undefined));
   assert.ok(!refused.ok && refused.code === 'sandbox_unavailable' && refused.hold?.code === 'sandbox_unavailable' && refused.hold.refusal.reason === 'bwrap_missing');
   assert.equal((await fakeLog(env)).length, 3, 'no provider started');
+});
+
+// SF-448: a bwrap whose first `fails` starts fail as bwrap does on a hidden entry gone since (the
+// path in <dir>/current, which the test's denials write), then runs the command; and the denials,
+// each build listing a new gone entry (<dir>/gone <n>, a space in its name) and naming it current.
+async function vanishing(fails: number): Promise<{ bwrap: string; denials: () => Promise<{ denyRead: string[]; denyWrite: string[] }>; built: () => number; gone: (n: number) => string }> {
+  const dir = await tempDir();
+  const counter = join(dir, 'fails');
+  const current = join(dir, 'current');
+  await writeFile(counter, `${fails}\n`);
+  const bwrap = join(dir, 'bwrap');
+  await writeFile(bwrap, [
+    '#!/bin/sh',
+    `left=$(cat '${counter}')`,
+    'if [ "$left" -gt 0 ]; then',
+    `  echo $((left - 1)) > '${counter}'`,
+    `  printf "bwrap: Can't mkdir %s: Read-only file system\\n" "$(cat '${current}')" >&2`,
+    '  exit 1',
+    'fi',
+    PASS_THROUGH,
+    '',
+  ].join('\n'));
+  await chmod(bwrap, 0o755);
+  const gone = (n: number): string => join(dir, `gone ${n}`);
+  let built = 0;
+  const denials = async (): Promise<{ denyRead: string[]; denyWrite: string[] }> => {
+    const entry = gone(built);
+    built += 1;
+    await writeFile(current, entry);
+    return { denyRead: [entry], denyWrite: [] };
+  };
+  return { bwrap, denials, built: () => built, gone };
+}
+
+const restartLines = (calls: ReadonlyArray<{ arguments: unknown[] }>): string[] => calls.map((call) => String(call.arguments[0])).filter((line) => line.includes('vanished'));
+const logOf = async <T>(read: () => Promise<T[]>): Promise<T[]> => read().catch(() => []);
+
+test('SF-448: a guarded gate whose wrapper fails on a listed entry gone since starts its own guarded launch again with denials built anew, never the classic wrapper; at most twice; a started Codex is never started again', async (t) => {
+  const env = await newEnv('guarded-gate-vanished');
+  await codexScript(env, [{}, {}]);
+  const signal = new AbortController().signal;
+  let rewraps = 0;
+  // The classic wrapper's restart, as the review pipeline passes it: a guarded run never takes it.
+  const classic = { listed: ['/never'], rewrap: async () => ((rewraps += 1), { wrapper: ['--classic'], listed: ['/never'] }) };
+  // lines: the restarts written to onRestart (the job's log), as lines; stderr: those on stderr.
+  const gate = async (fails: number): Promise<{ outcome: Awaited<ReturnType<typeof runGate>>; built: number; lines: string[]; stderr: string[]; gone: (n: number) => string }> => {
+    const { bwrap, denials, built, gone } = await vanishing(fails);
+    const launch = { ...(await e2eLaunch(env.home, 'gate', bwrap)), denials: await denials(), denialsAgain: denials };
+    const logged = t.mock.method(console, 'error', () => undefined);
+    const restarts: SandboxRestart[] = [];
+    const onRestart = async (restart: SandboxRestart): Promise<void> => void restarts.push(restart);
+    const outcome = await runGate('Gate this.', { codexPath: fakeCodex, cwd: launch.worktree, dir: launch.jobDir, model: undefined, timeoutMs: 30_000, signal, wrapper: ['--classic'], bwrapPath: bwrap, agentLaunch: launch, onRestart, ...classic });
+    logged.mock.restore();
+    return { outcome, built: built(), lines: restarts.map(sandboxRestartLine), stderr: restartLines(logged.mock.calls), gone };
+  };
+  const once = await gate(1);
+  assert.ok(once.outcome.ok, once.outcome.ok ? '' : once.outcome.message);
+  assert.equal(once.built, 2, 'the denials built anew for the second attempt');
+  assert.deepEqual(once.stderr, []);
+  assert.deepEqual(once.lines, [`The gate's sandbox did not start: ${JSON.stringify(once.gone(0))}, a denied entry, vanished before bwrap could hide it; its denials are built again and it starts again (restart 1 of ${SANDBOX_RESTARTS}).`]);
+  const [run] = await codexLog(env);
+  assert.ok(run !== undefined && run.env.includes('CODEX_HOME'), 'Codex ran in the guarded launch');
+  const always = await gate(3);
+  assert.ok(!always.outcome.ok && always.outcome.hold?.code === 'sandbox_unavailable' && always.outcome.hold.refusal.reason === 'startup_failed', JSON.stringify(always.outcome));
+  assert.equal(always.built, 1 + SANDBOX_RESTARTS);
+  assert.equal(always.lines.length, SANDBOX_RESTARTS);
+  assert.equal((await codexLog(env)).length, 1, 'Codex never started under the failing wrappers');
+  assert.equal(rewraps, 0, 'the classic wrapper never replaced the guarded one');
+  // A Codex that started (its acknowledgement accepted) and fails writing bwrap's very line: no restart.
+  const started = await vanishing(0);
+  const bwrapLine = join(await tempDir(), 'codex');
+  await writeFile(bwrapLine, `#!/bin/sh\nprintf "bwrap: Can't mkdir %s: Read-only file system\\n" '${started.gone(0)}' >&2\nexit 1\n`);
+  await chmod(bwrapLine, 0o755);
+  const launch = { ...(await e2eLaunch(env.home, 'gate', started.bwrap)), denials: await started.denials(), denialsAgain: started.denials };
+  const failed = await runGate('Gate this.', { codexPath: bwrapLine, cwd: launch.worktree, dir: launch.jobDir, model: undefined, timeoutMs: 30_000, signal, wrapper: undefined, bwrapPath: started.bwrap, agentLaunch: launch });
+  assert.ok(!failed.ok && failed.hold === undefined, JSON.stringify(failed));
+  assert.equal(started.built(), 1, 'no denials built again');
+});
+
+test('SF-448: a guarded Implementer turn whose wrapper fails on a listed entry gone since starts again with its launch and denials built anew; three failures in a row end on the hold as today', async (t) => {
+  const env = await newEnv('guarded-implementer-vanished');
+  await script(env, [{}]);
+  // lines: the restarts the session's sandboxRestarted hook got (the job's log), as lines; stderr: those on stderr.
+  const turn = async (fails: number): Promise<{ outcome: IdleOutcome; launches: number; lines: string[]; stderr: string[]; gone: (n: number) => string }> => {
+    const { bwrap, denials, gone } = await vanishing(fails);
+    const base = await e2eLaunch(env.home, 'implementer', bwrap);
+    let launches = 0;
+    const logged = t.mock.method(console, 'error', () => undefined);
+    const restarts: SandboxRestart[] = [];
+    const outcome = await withHome(env.home, () => new Promise<IdleOutcome>((resolve) => {
+      new ImplementerSession({ cwd: base.worktree, maxTurns: 3, claudePath: FAKE, sandbox: undefined, agentLaunch: async () => ((launches += 1), { ...base, denials: await denials() }) }, {
+        message: async () => undefined, prompt: async () => undefined, idle: async (idle) => resolve(idle), sandboxRestarted: async (restart) => void restarts.push(restart),
+      }).send('Implement it.', []);
+    }));
+    logged.mock.restore();
+    return { outcome, launches, lines: restarts.map(sandboxRestartLine), stderr: restartLines(logged.mock.calls), gone };
+  };
+  const once = await turn(1);
+  assert.equal(once.outcome.ok, true, once.outcome.ok ? '' : once.outcome.message);
+  assert.equal(once.launches, 2, 'the launch and its denials built anew for the second start');
+  assert.deepEqual(once.stderr, []);
+  assert.deepEqual(once.lines, [`The Implementer's sandbox did not start: ${JSON.stringify(once.gone(0))}, a denied entry, vanished before bwrap could hide it; its denials are built again and it starts again (restart 1 of ${SANDBOX_RESTARTS}).`]);
+  assert.equal((await logOf(() => fakeLog(env))).length, 1);
+  const always = await turn(3);
+  assert.ok(!always.outcome.ok && always.outcome.code === 'sandbox_unavailable' && always.outcome.hold?.code === 'sandbox_unavailable' && always.outcome.hold.refusal.reason === 'startup_failed', JSON.stringify(always.outcome));
+  assert.equal(always.launches, 1 + SANDBOX_RESTARTS);
+  assert.equal(always.lines.length, SANDBOX_RESTARTS);
+  assert.equal((await logOf(() => fakeLog(env))).length, 1, 'Claude Code never started under the failing wrappers');
 });

@@ -22,7 +22,8 @@ import { checkedMeta, type DeltaReads, deltaMaterial, dropOutside, judgedChange,
 import { budgetMessage, type GateBudget, gateBudget, type GatePlace, gatePlace, roundOutcome, roundRuns, type SessionEnd } from '../round.js';
 import { readJobRules } from '../rules-docs.js';
 import { acceptedBefore, actedVerdict, decide, eachRecord, type Verdict, REVIEWER, type ReviewInput, type ReviewItem, type RecordedSkills, reviewerSkills, type ReviewOutcome, type ReviewOutput, reviewPrompt, runReview, type StructuredOutcome, unacceptedItems } from '../review.js';
-import { type DenialScope, gateWrapperFor, type PathDenials, pathDenials, USER_SETTINGS_WEAKEN_SANDBOX } from '../sandbox-denials.js';
+import { type DenialScope, type PathDenials, pathDenials, USER_SETTINGS_WEAKEN_SANDBOX } from '../sandbox-denials.js';
+import { gateSandboxFor, type GateSandbox } from '../sandbox-restart.js';
 import { factoryTokens } from '../secrets.js';
 import { jobSkills } from '../skills.js';
 import { guardSuggestions, offerMessage, SIMPLIFY_CODE, SIMPLIFY_TITLE, simplifyFix, type SimplifyOutput } from '../simplify.js';
@@ -718,15 +719,15 @@ export class ReviewsPart {
       method = input.recorded;
       const dir = this.#store.jobs.iterationDir(name, ticket, iteration);
       const images = this.imageRefs(job, input.task).map((image) => image.path);
-      // Codex inside bubblewrap under the sessions' read denials; unwrapped with SF_SANDBOX=off.
-      const wrapper = this.#settings.config.sandbox === undefined ? undefined : await gateWrapperFor(await this.#denialScope(job, job.worktree), {
-        worktree: job.worktree, codexPath: gate.codexPath, codexHome: codexHome(), iterationDir: dir, images, tmp: tmpdir(),
-      });
+      // Codex inside bubblewrap under the sessions' read denials, built anew for a start that failed on a denied entry gone since (rewrap); unwrapped with SF_SANDBOX=off.
+      const worktree = job.worktree;
+      const build = async (): Promise<GateSandbox> => gateSandboxFor(await this.#denialScope(job, worktree), { worktree, codexPath: gate.codexPath, codexHome: codexHome(), iterationDir: dir, images, tmp: tmpdir() });
+      const sandbox = this.#settings.config.sandbox === undefined ? undefined : await build();
       outcome = await runGate(gatePrompt({ ...input, baseCommit: job.base_commit, onlyReviewer: !claudeReviews(job) }), {
-        codexPath: gate.codexPath, cwd: job.worktree, dir, model: codexModel, effort: codexEffort, images, wrapper, bwrapPath: findBwrap(),
+        codexPath: gate.codexPath, cwd: job.worktree, dir, model: codexModel, effort: codexEffort, images, wrapper: sandbox?.wrapper, ...(sandbox === undefined ? {} : { listed: sandbox.listed, rewrap: build }), bwrapPath: findBwrap(),
         timeoutMs: this.#settings.config.gateTimeoutMs, signal: running.controller.signal,
-        // The run live in events.jsonl.
-        onEvent: (event) => this.#sessions.appendLive(job, 'gate_event', redactor.codexEvent(event)), ...(await this.#launch('gate')(job)),
+        // The run live in events.jsonl, and each restart of its sandbox (sandbox_restarted).
+        onEvent: (event) => this.#sessions.appendLive(job, 'gate_event', redactor.codexEvent(event)), onRestart: (restart) => this.#store.jobs.appendEvent(name, ticket, { ts: now(), iteration, type: 'sandbox_restarted', ...restart }), ...(await this.#launch('gate')(job)),
       });
     } catch (error) {
       const at = now();

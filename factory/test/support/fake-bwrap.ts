@@ -10,6 +10,11 @@
 // program it does not read), a command whose argument holds the smoke's abstract socket probe
 // (\0sf-smoke-) fails as the filter would: EPERM on stdout, exit 1; without it the probe runs. With
 // $HOME/fake-bwrap.json {"unfiltered": true} the fake takes the wrapper as one without --seccomp.
+// With {"vanish": [{"entry": <path>, "command": <arg>}]}, a run whose command (after "--") holds arg
+// and whose mounts hide entry (as the mounts decide above: a mount on it or on a folder above, the
+// private /tmp of a home under /tmp too), while entry exists, fails as bwrap does on a denied entry
+// deleted since its denials were listed: entry is removed, bwrap's "Can't create file at <its real
+// path>: Read-only file system" line, exit 1; later runs find it gone and go on.
 // The checker runs only when this file is executed directly; an import gets the probe of the real
 // bubblewrap (bubblewrapStarts) and its skip reason (BWRAP_CANNOT_START), nothing else.
 import { spawnSync } from 'node:child_process';
@@ -63,7 +68,7 @@ function fakeBwrap(): void {
   const home = process.env.HOME ?? '.';
   appendFileSync(join(home, 'fake-bwrap.log'), `${JSON.stringify({ argv })}\n`);
   const control = join(home, 'fake-bwrap.json');
-  const settings = existsSync(control) ? (JSON.parse(readFileSync(control, 'utf8')) as { open?: boolean; unfiltered?: boolean }) : {};
+  const settings = existsSync(control) ? (JSON.parse(readFileSync(control, 'utf8')) as { open?: boolean; unfiltered?: boolean; vanish?: Array<{ entry: string; command: string }> }) : {};
   const open = settings.open === true;
   const mounts: Array<{ target: string; shows: boolean }> = [];
   let seccomp = false;
@@ -90,6 +95,14 @@ function fakeBwrap(): void {
   if (command.length === 0) {
     process.stderr.write('fake bwrap: no command after --\n');
     process.exit(2);
+  }
+  for (const vanish of settings.vanish ?? []) {
+    const real = existsSync(vanish.entry) && command.includes(vanish.command) ? realpathSync(vanish.entry) : undefined;
+    if (real !== undefined && mounts.filter((mount) => within(real, mount.target)).at(-1)?.shows === false) {
+      rmSync(vanish.entry, { recursive: true, force: true });
+      process.stderr.write(`bwrap: Can't create file at ${real}: Read-only file system\n`);
+      process.exit(1);
+    }
   }
   if (seccomp && command.some((arg) => arg.includes('\\0sf-smoke-') && arg.includes('connect('))) {
     process.stdout.write('EPERM\n');

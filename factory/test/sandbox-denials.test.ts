@@ -4,7 +4,7 @@
 // parent directory, and no SSH agent in the sessions' and the gate's environment. SF-125: the Codex
 // gate's bubblewrap wrapper of the same denyRead list.
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
 import { chmod, lstat, mkdir, mkdtemp, readdir, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -20,6 +20,7 @@ import {
   absoluteRule, BACKGROUND_REFUSAL, claudeProjectName, claudeUserSettings, cliRuleList, type DenialScope, FACTORY_MCP_SERVER, FILE_GUARD, gateWrapper, gateWrapperFor, HOME_CREDENTIALS, installDir,
   DENIED_FOLDER_MISSING, PATH_DENIAL_UNREPRESENTABLE, type PathDenials, pathDenials, prepareTaskChecksDir, STATE_REFUSAL, taskChecksDir, USER_SETTINGS_WEAKEN_SANDBOX, userSettingsWeakening, withSandboxDenials,
 } from '../src/sandbox-denials.js';
+import { gateSandboxFor, listedEntries, logSandboxRestart, restartOnVanished, SANDBOX_RESTARTS, type SandboxRestart, sandboxRestart, sandboxRestartLine, StartLine, STARTED_PREFIX, startedCommand, vanishedEntry } from '../src/sandbox-restart.js';
 import { spawnSeccomped } from '../src/seccomp.js';
 import { type IdleOutcome, ImplementerSession, sessionEnvironment, withSandboxEnvDenials } from '../src/session.js';
 import { implementerWrapper, prepareClaudeState, type WrapperPaths } from '../src/session-wrapper.js';
@@ -306,6 +307,144 @@ test('withSandboxDenials: merged into the sandbox\'s filesystem lists; no sandbo
   assert.deepEqual(withSandboxDenials({ ...base, filesystem: { denyRead: ['/x'] } }, denials)!.filesystem!.denyRead, ['/x', l.sibling]);
   await rm(l.sibling, { recursive: true });
   assert.deepEqual(withSandboxDenials(base, denials)!.filesystem, { disabled: false, denyRead: [], denyWrite: [l.install] });
+});
+
+test('vanishedEntry (SF-448): both bwrap wordings for a listed entry that is gone, a name with spaces, a colon or a newline included; refused for a path that exists, an unlisted gone path, other bwrap errors and another error on a listed entry', async () => {
+  const root = await realpath(await mkdtemp(join(temp, 'vanished-')));
+  const kept = join(root, 'kept');
+  await writeFile(kept, 'x');
+  const goneFile = join(root, 'watch-held.since');
+  const goneDir = join(root, '.sf-smoke-nmHs60');
+  const odd = join(root, 'a b: c\nd');
+  const unlisted = join(root, 'unlisted');
+  const listed = [kept, goneFile, goneDir, odd];
+  const ro = (wording: string, path: string): string => `bwrap: ${wording} ${path}: Read-only file system\n`;
+  assert.equal(vanishedEntry(ro("Can't create file at", goneFile), listed), goneFile);
+  assert.equal(vanishedEntry(ro("Can't mkdir", goneDir), listed), goneDir);
+  assert.equal(vanishedEntry(ro("Can't mkdir", goneDir).trimEnd(), listed), goneDir);
+  assert.equal(vanishedEntry(ro("Can't create file at", odd), listed), odd);
+  // bwrap's line must be all the start wrote: output of anything else (a provider that started, a
+  // shell, a second line) before or after it makes it another failure.
+  assert.equal(vanishedEntry(`warning\n${ro("Can't create file at", odd)}`, listed), undefined);
+  assert.equal(vanishedEntry(`${ro("Can't mkdir", goneDir)}Error: the provider failed\n`, listed), undefined);
+  assert.equal(vanishedEntry(`${ro("Can't mkdir", goneDir)}\n`, listed), undefined);
+  assert.equal(vanishedEntry(` ${ro("Can't mkdir", goneDir)}`, listed), undefined);
+  assert.equal(vanishedEntry(ro("Can't create file at", kept), listed), undefined);
+  assert.equal(vanishedEntry(ro("Can't mkdir", unlisted), listed), undefined);
+  assert.equal(vanishedEntry(`bwrap: Can't mount tmpfs on ${goneDir}: Operation not permitted\n`, listed), undefined);
+  assert.equal(vanishedEntry(`bwrap: Can't mkdir ${goneDir}: Permission denied\n`, listed), undefined);
+  assert.equal(vanishedEntry(`bwrap: Can't find source path ${goneFile}: No such file or directory\n`, listed), undefined);
+  // Only a whole line counts: a listed path that is a prefix of the one bwrap names is not it.
+  assert.equal(vanishedEntry(ro("Can't mkdir", `${goneDir}x`), listed), undefined);
+  assert.equal(vanishedEntry(ro("Can't mkdir", goneDir), []), undefined);
+  assert.equal(vanishedEntry('', listed), undefined);
+});
+
+test('listedEntries and gateSandboxFor (SF-448): the denials\' entries as listed and as mounted; the gate\'s listed entries are its denials\', never its temporary folders', async () => {
+  const root = await realpath(await mkdtemp(join(temp, 'listed-')));
+  await mkdir(join(root, 'real'));
+  await symlink(join(root, 'real'), join(root, 'link'));
+  assert.deepEqual(listedEntries([join(root, 'a'), join(root, 'link')]), [join(root, 'a'), join(root, 'link'), join(root, 'real')]);
+  assert.deepEqual(listedEntries([]), []);
+  const l = await layout('sandbox-for');
+  const codex = await codexInstall('sandbox-for-codex');
+  const options = { worktree: l.own, codexPath: codex.linked, codexHome: join(l.home, '.codex'), iterationDir: join(l.state, 'jobs', 'app', 'A-1'), images: [], tmp: l.tmp };
+  const denials = await pathDenials(scope(l, 'job'));
+  const sandbox = await gateSandboxFor(scope(l, 'job'), options);
+  assert.deepEqual(sandbox, { wrapper: gateWrapper(denials, options), listed: listedEntries(denials.sandbox.denyRead) });
+  // The wrapper mounts a tmpfs on /tmp (and on its temporary folder outside /tmp); none is a listed entry.
+  const temporary = ['/tmp', resolve(l.tmp)].filter((dir) => sandbox.wrapper.some((arg, index) => arg === '--tmpfs' && sandbox.wrapper[index + 1] === dir));
+  assert.ok(temporary.includes('/tmp'), JSON.stringify(sandbox.wrapper));
+  assert.deepEqual(temporary.filter((dir) => sandbox.listed.includes(dir)), []);
+  assert.ok(sandbox.listed.length > 0);
+});
+
+test('sandboxRestart and its line (SF-448): the record names the entry, the home spelled ~; its line is one line', () => {
+  assert.deepEqual(sandboxRestart('The gate', '/h/.local/x\ny', 1, '/h'), { what: 'The gate', entry: '~/.local/x\ny', restart: 1, of: SANDBOX_RESTARTS });
+  assert.equal(sandboxRestartLine(sandboxRestart('The gate', '/h/.local/x\ny', 1, '/h')), `The gate did not start: "~/.local/x\\ny", a denied entry, vanished before bwrap could hide it; its denials are built again and it starts again (restart 1 of ${SANDBOX_RESTARTS}).`);
+  assert.equal(sandboxRestart('The gate', '/other/x', 2, '/h').entry, '/other/x');
+  assert.equal(sandboxRestart('The gate', '/hx/y', 2, '/h').entry, '/hx/y');
+  assert.equal(sandboxRestart('The gate', '/x', 2, '/').entry, '/x');
+  assert.equal(SANDBOX_RESTARTS, 2);
+});
+
+test('logSandboxRestart (SF-448): to the log when there is one, awaited, nothing on stderr; to stderr without one; a log that fails leaves the line and why on stderr', async (t) => {
+  const restart = sandboxRestart('The x', '/h/gone', 1, '/h');
+  const logged = t.mock.method(console, 'error', () => undefined);
+  const written: SandboxRestart[] = [];
+  await logSandboxRestart(restart, async (entry) => {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    written.push(entry);
+  });
+  assert.deepEqual([written, logged.mock.callCount()], [[restart], 0]);
+  await logSandboxRestart(restart, undefined);
+  await logSandboxRestart(restart, async () => Promise.reject(new Error('disk full')));
+  logged.mock.restore();
+  assert.deepEqual(logged.mock.calls.map((call) => call.arguments[0]), [sandboxRestartLine(restart), `${sandboxRestartLine(restart)} Not written to the job's log: disk full`]);
+});
+
+test('startedCommand and StartLine (SF-448): the shell writes the start line before it runs the command; the line is told and cut out whole or in pieces, and anything else, a wrong nonce or a line cut short, is no start line and is handed on as it came', () => {
+  const line = new StartLine();
+  const command = startedCommand(line.nonce, ['/bin/sh', '-c', 'echo ran; echo "$0 its arg" >&2', 'with space']);
+  const ran = spawnSync(command[0]!, command.slice(1), { encoding: 'utf8' });
+  assert.equal(ran.stdout, 'ran\n');
+  assert.equal(ran.stderr, `${STARTED_PREFIX} ${line.nonce}\nwith space its arg\n`);
+  assert.equal(line.chunk(ran.stderr), 'with space its arg\n');
+  assert.equal(line.started, true);
+  assert.equal(line.chunk('later\n'), 'later\n');
+  assert.equal(line.end(), '');
+  // In pieces, and alone (nothing after it).
+  const pieces = new StartLine();
+  assert.equal(pieces.chunk(STARTED_PREFIX), '');
+  assert.equal(pieces.chunk(` ${pieces.nonce}`), '');
+  assert.equal(pieces.started, false);
+  assert.equal(pieces.chunk('\n'), '');
+  assert.equal(pieces.started, true);
+  assert.equal(pieces.end(), '');
+  // bwrap's line, at once: no start line, handed on at once.
+  const bwrap = new StartLine();
+  assert.equal(bwrap.chunk("bwrap: Can't mkdir /h/x: Read-only file system\n"), "bwrap: Can't mkdir /h/x: Read-only file system\n");
+  assert.equal(bwrap.started, false);
+  // Another nonce, or the line cut short at the end.
+  const other = new StartLine();
+  const forged = `${STARTED_PREFIX} ${new StartLine().nonce}\nbwrap: x\n`;
+  assert.equal(`${other.chunk(forged)}${other.end()}`, forged);
+  assert.equal(other.started, false);
+  const short = new StartLine();
+  assert.equal(short.chunk(`${STARTED_PREFIX} ${short.nonce.slice(0, 4)}`), '');
+  assert.equal(short.end(), `${STARTED_PREFIX} ${short.nonce.slice(0, 4)}`);
+  assert.equal(short.started, false);
+});
+
+test('restartOnVanished (SF-448): a failure naming a vanished entry starts again after again(), at most twice, each restart written to the log before the next start; any other failure, a refused restart or the third failure is thrown as it is', async (t) => {
+  const vanishing = (n: number): Error & { vanished: string } => Object.assign(new Error(`failed ${n}`), { vanished: `/h/gone ${n}` });
+  const logged = t.mock.method(console, 'error', () => undefined);
+  // The log, and what each start saw written before it began.
+  const written: SandboxRestart[] = [];
+  const log = async (restart: SandboxRestart): Promise<void> => void written.push(restart);
+  const seen: number[] = [];
+  let starts = 0;
+  let agains = 0;
+  assert.equal(await restartOnVanished('The x', async () => (seen.push(written.length), (starts += 1) === 1 ? Promise.reject(vanishing(starts)) : 'ran'), () => ((agains += 1), true), log, '/h'), 'ran');
+  assert.deepEqual([starts, agains, seen], [2, 1, [0, 1]]);
+  starts = 0;
+  agains = 0;
+  await assert.rejects(restartOnVanished('The x', async () => Promise.reject(vanishing((starts += 1))), () => ((agains += 1), true), log, '/h'), { message: 'failed 3' });
+  assert.deepEqual([starts, agains], [1 + SANDBOX_RESTARTS, SANDBOX_RESTARTS]);
+  starts = 0;
+  await assert.rejects(restartOnVanished('The x', async () => Promise.reject(vanishing((starts += 1))), () => false, log, '/h'), { message: 'failed 1' });
+  assert.equal(starts, 1);
+  starts = 0;
+  await assert.rejects(restartOnVanished('The x', async () => Promise.reject(Object.assign(new Error('other'), { vanished: 7 }, { n: (starts += 1) })), () => true, log, '/h'), { message: 'other' });
+  await assert.rejects(restartOnVanished('The x', async () => Promise.reject(new Error('plain')), () => true, log, '/h'), { message: 'plain' });
+  assert.equal(starts, 1);
+  assert.deepEqual(written, [sandboxRestart('The x', '/h/gone 1', 1, '/h'), sandboxRestart('The x', '/h/gone 1', 1, '/h'), sandboxRestart('The x', '/h/gone 2', 2, '/h')]);
+  assert.equal(logged.mock.callCount(), 0);
+  // Without a log, the line goes to stderr.
+  starts = 0;
+  assert.equal(await restartOnVanished('The x', async () => ((starts += 1) === 1 ? Promise.reject(vanishing(starts)) : 'ran'), () => true, undefined, '/h'), 'ran');
+  logged.mock.restore();
+  assert.deepEqual(logged.mock.calls.map((call) => call.arguments[0]), [sandboxRestartLine(sandboxRestart('The x', '/h/gone 1', 1, '/h'))]);
 });
 
 test('the Task checks\' parent: made 0700, a wider mode narrowed, a link or a file refused with task_check_dir_unsafe', async () => {

@@ -7,7 +7,7 @@
 // context.
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Changes } from './changes.js';
-import type { DashboardActions, DashboardAutoChecks, DashboardChecks,DashboardDigests, DashboardHealth, DashboardIssues, DashboardPlanner, DashboardQueue, DashboardSetup, DashboardWorklog } from './dashboard.js';
+import type { DashboardActions, DashboardAutoChecks, DashboardChecks, DashboardDigests, DashboardHealth, DashboardIssues, DashboardPlanner, DashboardPreview, DashboardQueue, DashboardSetup, DashboardWorklog } from './dashboard.js';
 import type { jobsPayload, ToolCallCounter } from './dashboard-payloads.js';
 import type { WorkflowEditor } from './dashboard-workflow-editor.js';
 import { type JobKey, type JobRoute, postRoute, type QueueRoute } from './dashboard-routes.js';
@@ -29,8 +29,8 @@ export interface DashboardCookie {
 
 // Everything the dashboard's modules share for as long as it runs, built once by startDashboard.
 // The options: stateDir, gateOn (SF_GATE), remoteOrigins and onWorkspacesChanged; jobs, actions,
-// setup, checks, autoChecks, queue, digests, health, planner, issues, worklog, prototypes and
-// workflowEditor as startDashboard got them (the last eleven undefined without). cookies: the cookie of a token
+// setup, checks, autoChecks, queue, digests, health, planner, issues, worklog, prototypes,
+// workflowEditor and preview as startDashboard got them (the last eleven undefined without). cookies: the cookie of a token
 // visit on each side (the local name set once the listener has its port). files: the page's static files and
 // scripts by path. streams: the open event streams. toolCalls, changes, history, stats and goals: the
 // readers with their caches. send, empty, body and refuseRead: the answers every module writes. jobsOf: the
@@ -54,6 +54,7 @@ export interface DashboardContext {
   readonly worklog: DashboardWorklog | undefined;
   readonly prototypes: string | undefined;
   readonly workflowEditor: WorkflowEditor | undefined;
+  readonly preview: DashboardPreview | undefined;
   readonly cookies: { local: DashboardCookie; remote: DashboardCookie };
   readonly files: ReadonlyMap<string, { body: Buffer; type: string }>;
   readonly streams: Set<Stream>;

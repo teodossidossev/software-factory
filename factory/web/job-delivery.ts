@@ -76,7 +76,7 @@ function noMrYet(): HTMLElement {
 
 // The screen (the prototype's renderMr): the text on the left (the form, or the read-only text of
 // an automatic landing), the ready-to-test hand-over and the factory's notes under it; the side
-// panel drawn by renderMrChecks.
+// panel and the Preview card drawn by renderMrChecks.
 function renderMr(): void {
   const key = state.key;
   const detail = state.detail;
@@ -143,8 +143,8 @@ function readOnlyText(title: string, body: string, branch: string, base: string)
   return card;
 }
 
-// What follows the draft as it is typed: the .bad lines, "edited by you", the row of Save and the
-// side panel; the confirmation in its place.
+// What follows the draft as it is typed or the job refreshed: the Preview card, the .bad lines,
+// "edited by you", the row of Save and the side panel; the confirmation in its place.
 function renderMrChecks(): void {
   const key = state.key;
   const detail = state.detail;
@@ -152,9 +152,9 @@ function renderMrChecks(): void {
   if (key === null || m === undefined || !mrLoaded(m) || detail === null || keyOf(detail.job) !== key || $('mrSide') === null) {
     return;
   }
-  const j = detail.job;
   const delivery = deliveryOf(detail);
-  const probs = mrShownProblems(j, m);
+  placePreview(detail, delivery.mode !== 'automatic');
+  const probs = mrShownProblems(detail.job, m);
   document.querySelectorAll<HTMLElement>('#scrMr [data-err]').forEach((s) => {
     s.textContent = probs.filter((p) => p.field === s.dataset.err).map((p) => p.message).join(' ');
   });

@@ -433,6 +433,14 @@ interface JobDetail {
   // How the job reaches its target (src/dashboard-delivery.ts DeliveryView). Optional: older
   // fixtures hold details without it.
   delivery?: DeliveryView;
+  // The managed preview of the handed-over checkout (src/dashboard-payloads.ts PreviewDetail): the
+  // hand-over it belongs to (the run's created_at, at and saved) and its status; ready has the port
+  // and url on the local port only. Absent when the job has none.
+  preview?: { created_at: string; at: string; saved: string } & (
+    | { status: 'starting' }
+    | { status: 'unavailable'; reason: 'snapshot_unavailable' | 'checkout_unverified' | 'port_busy' | 'sandbox_unavailable' | 'startup_failed' | 'readiness_timeout' | 'process_exited' }
+    | { status: 'ready'; port?: number; url?: string }
+  );
 }
 
 // What proves a check of the delivered revision (src/dashboard-delivery.ts CheckProof): a pass, a

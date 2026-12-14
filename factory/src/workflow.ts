@@ -16,7 +16,8 @@
 // The merge: a binding entry of the overlay (an executor, an action, a command or a decision) adds a
 // name or replaces the template's entry whole; a
 // patch under steps replaces the named fields of a template step whole (null sets a nullable field
-// to null); each insert_after entry puts a step after a step of a sequential group, a template
+// to null), and its preview only on the template's builtin handover step, as the template declares
+// it before the overlay changes anything; each insert_after entry puts a step after a step of a sequential group, a template
 // step or an earlier insert, inserts after the same anchor in declaration order, each followed at
 // once by the inserts anchored on it; planning.task_check sets the plan check's policy on the
 // template's task_check planning stage, field by field (a provider's model and effort each),
@@ -42,7 +43,8 @@ import { checkDecisionBindings } from './workflow-decision-policy.js';
 import { checkWorkflow, type Path, type Problem } from './workflow-graph.js';
 import {
   APPROVAL_POLICY_FIELDS, APPROVAL_STAGE, approvalMode, effectiveWorkflowSchema, type Group, isGroup, type Node, overlaySchema, PATCH_FIELDS, PLAN_REVISION_POLICY_FIELDS,
-  PLAN_REVISION_STAGE, planningSource, REQUEST_POLICY_FIELDS, REQUEST_STAGE, type Step, TASK_CHECK_STAGE, type Template, TEMPLATE_ONLY_FIELDS, templateSchema,
+  PLAN_REVISION_STAGE, planningSource, PREVIEW_TARGET_ONLY, previewTargets, REQUEST_POLICY_FIELDS, REQUEST_STAGE, type Step, TASK_CHECK_STAGE, type Template, TEMPLATE_ONLY_FIELDS,
+  templateSchema,
 } from './workflow-schema.js';
 import { FACTORY_WORKSPACE } from './workspace-engine.js';
 
@@ -396,6 +398,7 @@ function merge(root: Template, overlay: Source, provenance: WeakMap<object, Prov
     (target as Record<string, Json>)[field] = adopt(item, origin, provenance);
     provenance.get(target)!.fields.set(field, origin);
   };
+  const problems: Diagnostic[] = previewTargets(root, value.steps ?? {}).map((id) => diagnostic({ source: overlay, path: ['steps', id, 'preview'] }, PREVIEW_TARGET_ONLY));
   for (const map of ['executors', 'actions', 'commands', 'decisions'] as const) {
     const entries = value.bindings?.[map];
     if (entries === undefined) {
@@ -408,7 +411,6 @@ function merge(root: Template, overlay: Source, provenance: WeakMap<object, Prov
       record(root.bindings[map]!, name, entry, ['bindings', map, name]);
     }
   }
-  const problems: Diagnostic[] = [];
   // The plan check's policy onto the template's task_check stage, by stage ID: enabled and executor
   // each, a provider's model and effort each on its own (an omitted one stays the template's, which
   // declares none), each cited at its overlay field; no such stage is refused at planning.task_check.
@@ -481,7 +483,7 @@ function merge(root: Template, overlay: Source, provenance: WeakMap<object, Prov
       problems.push(diagnostic({ source: overlay, path: ['steps', id] }, groups.has(id) ? 'Only steps can be patched, not groups.' : 'Unknown template step.'));
       continue;
     }
-    for (const field of PATCH_FIELDS) {
+    for (const field of [...PATCH_FIELDS, 'preview'] as const) {
       if (Object.hasOwn(patch, field)) {
         record(step, field, patch[field], ['steps', id, field]);
       }

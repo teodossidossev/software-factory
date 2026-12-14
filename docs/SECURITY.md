@@ -5,7 +5,15 @@ was last checked. The mechanics are in the [trust model](guide/trust-model.md); 
 found the gaps are in [audits/](audits/README.md). Update this file whenever a change moves a line
 between "protected" and "open", and after every audit.
 
-Last checked: 2026-12-14, the planner's suggestion removed (SF-427, "The planner cannot change a
+Last checked: 2026-12-14, the managed preview ("A handed-over checkout's preview runs without
+network" below): the sandbox's arguments as built (the checkout read-only, the settings, the state,
+the provider homes, the credentials, `/run`, the other home entries by their real paths, the other
+workspaces' checkouts and the checkout's `.env` files hidden, no network, its own PID namespace,
+death with `sf serve`), the refusal of a replaced overlay or a missing snapshot before anything starts, the
+relay's Host, target, upgrade, hop-by-hop, credential and cookie rules, and the checkout's proof
+held by a finished hand-over only, all in `managed-preview.test.ts` and `handoff-recover.test.ts`.
+The cases that start the real sandbox skip where bubblewrap cannot start.
+Before it: 2026-12-14, the planner's suggestion removed (SF-427, "The planner cannot change a
 running job through the dashboard" below). The MCP endpoint lists no `suggest_changes`, a call of
 it is refused and writes nothing, and `suggestion-send` and `suggestion-dismiss` answer an empty 404
 whatever the method (planner.test.ts, planner-flow.test.ts, smoke.test.ts and
@@ -283,6 +291,24 @@ refused), and the factory's test command passed in a sandbox without network on 
   (`sandbox_disabled`). The only writes outside the worktree are its write grant: a workflow
   claim of the exact approved Task text may write the existing workflow or selected skill files
   its `## Files` section names, one file each, never their siblings.
+- **A handed-over checkout's preview runs without network.** A workspace turns it on in its own
+  overlay in the settings folder (a workflow job's `steps.handover.preview`, frozen with the job);
+  the command is a shell binding of that overlay with no credentials. `sf serve` starts it once per
+  hand-over, only for a workflow job whose hand-over finished, and only while the checkout still
+  proves it: the receipt the hand-over wrote under the Git lock (the checkout's digest, the
+  hand-over's time and commit), the branch checked out and `refs/factory/<ticket>` at its commit.
+  A branch switch, a lost receipt, Take back, Ask for changes, the push, Abort or the job's removal
+  stops it. The command runs in bubblewrap: the system and the checkout read-only, a private
+  `/tmp`, no network but its own loopback, and it dies with `sf serve`. Hidden, each also by the
+  real path its links lead to: the settings and state folders, the provider homes, `/run`, and
+  everything a job's test command is denied reading: every home entry but the toolchain and Git
+  settings a job keeps (`.gitconfig`, `.npm`, `.nvm` and the like, and `SF_SANDBOX_ALLOW_READ`),
+  the other workspaces' checkouts, the worktree root, the system's sockets and the checkout's
+  `.env` and `.env.*` files as they are when the preview starts. Only the factory's relay listens on `127.0.0.1:<port>`: it takes one Host of
+  that address and path targets only, refuses CONNECT and upgrades, and passes no Cookie,
+  Authorization, Set-Cookie or Clear-Site-Data either way. Isolation that is off (`SF_SANDBOX=off`),
+  missing or refused starts nothing. The command's output and the probe's answers are not kept;
+  the remote dashboard shows the status without the port or the link.
 - **The reviewers read the factory's copy of the Task file.** The Claude review, the Codex gate,
   the simplification pass and the last review get the Task file, with the factory's Fix sections,
   from the factory's own copy in the job's directory, written each time the factory puts the Task
@@ -489,6 +515,11 @@ refused), and the factory's test command passed in a sandbox without network on 
   data a test may change.
 - **Outside the home directory** a sandboxed command still reads what the system lets any user
   read (`/etc`, `/opt`).
+- **A preview's pages run in your browser.** They are the handed-over change's own code, served
+  on `127.0.0.1:<port>`. The preview still reads the rest of the checkout (its `.git`, `.git/config`
+  included, and any secret file not named `.env` or `.env.*`, or made after it started), the kept
+  home entries and what the system lets any user read (`/etc`, `/opt`); what it serves from them
+  reaches whoever opens that port on this machine.
 - **A planner's shell can open Unix sockets** on Linux unless Claude Code's seccomp filter is
   installed (`npm install -g @anthropic-ai/sandbox-runtime`). The factory's own socket is hidden
   from it, with the state folder.

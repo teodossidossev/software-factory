@@ -18,7 +18,7 @@
 import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { type Change, type ChangeFeed, type DashboardContext, jobKey, type Marked, mergeChange, type Stream, type TicketKey } from './dashboard-context.js';
-import { jobDetail, jobsPayload, ticketsPayload, workspacesPayload } from './dashboard-payloads.js';
+import { jobDetail, jobsPayload, ticketsPayload, withPreview, workspacesPayload } from './dashboard-payloads.js';
 import { FactoryError } from './errors.js';
 import { lineEntries, streamContext } from './job-stream.js';
 import { describeEvent, followLines } from './watch.js';
@@ -91,7 +91,7 @@ function unionKeys(a: Keys, b: Keys): Keys {
 }
 
 export function changeFeed(ctx: DashboardContext): DashboardFeed {
-  const { jobs, actions, setup, checks, queue, health, gateOn, toolCalls, streams, send, empty } = ctx;
+  const { jobs, actions, setup, checks, queue, health, gateOn, toolCalls, streams, send, empty, preview } = ctx;
   const states = Object.fromEntries(KINDS.map((kind) => [kind, { seq: 0, latest: undefined, building: undefined, pending: undefined, retry: undefined }])) as Record<PayloadKind, KindState>;
   // The number of the last build of each kind each stream got.
   const seen = new WeakMap<Stream, Record<PayloadKind, number>>();
@@ -278,7 +278,7 @@ export function changeFeed(ctx: DashboardContext): DashboardFeed {
     const known = await readFile(jobs.eventsPath(...key), 'utf8').then((text) => text.split('\n').length - 1, () => 0);
     const job = await jobs.read(...key);
     if (job !== undefined) {
-      send(stream, 'job', await jobDetail(jobs, job, gateOn, actions, setup));
+      send(stream, 'job', withPreview(await jobDetail(jobs, job, gateOn, actions, setup), preview?.statusFor(job), stream.remote));
     }
     const start = Number(from);
     const [workspaceName, ticketName] = key;
@@ -301,7 +301,7 @@ export function changeFeed(ctx: DashboardContext): DashboardFeed {
             detailQueued = false;
             const current = stream.abort.signal.aborted ? undefined : await jobs.read(...key);
             if (current !== undefined && !stream.abort.signal.aborted) {
-              send(stream, 'job', await jobDetail(jobs, current, gateOn, actions, setup));
+              send(stream, 'job', withPreview(await jobDetail(jobs, current, gateOn, actions, setup), preview?.statusFor(current), stream.remote));
             }
           }).catch((error: unknown) => console.error(error));
         }
@@ -382,7 +382,8 @@ export function changeFeed(ctx: DashboardContext): DashboardFeed {
     }
   }
 
-  // Each changed job's detail, built once, to the pages that follow it (one job event per job).
+  // Each changed job's detail, built once, to the pages that follow it (one job event per job), its
+  // preview projected for each page's port without changing the shared detail.
   async function sendDetails(keys: TicketKey[]): Promise<void> {
     for (const [workspace, ticket] of keys) {
       const followers = [...streams].filter((stream) => stream.job?.[0] === workspace && stream.job[1] === ticket);
@@ -391,8 +392,9 @@ export function changeFeed(ctx: DashboardContext): DashboardFeed {
         continue;
       }
       const detail = await jobDetail(jobs, job, gateOn, actions, setup);
+      const view = preview?.statusFor(job);
       for (const stream of followers) {
-        send(stream, 'job', detail);
+        send(stream, 'job', withPreview(detail, view, stream.remote));
       }
     }
   }

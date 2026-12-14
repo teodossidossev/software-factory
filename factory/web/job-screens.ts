@@ -1111,6 +1111,54 @@ function textCard(j: JobRow, m: LoadedMr): HTMLElement {
   return card;
 }
 
+// Why a managed preview is unavailable, in words.
+type PreviewShown = NonNullable<JobDetail['preview']>;
+const PREVIEW_REASON_TEXT: Record<Extract<PreviewShown, { status: 'unavailable' }>['reason'], string> = {
+  snapshot_unavailable: 'The saved workflow is unavailable.',
+  checkout_unverified: 'The handed-over checkout could not be verified.',
+  port_busy: 'The preview port is already in use.',
+  sandbox_unavailable: 'The preview sandbox is unavailable.',
+  startup_failed: 'The preview could not start.',
+  readiness_timeout: 'The preview timed out while starting.',
+  process_exited: 'The preview process exited.',
+};
+
+// The Preview card after the ready-to-test one, whatever its checklist says: none without a preview
+// or for another run or hand-over of the job; starting; ready with the local link in a new tab (or,
+// from another device, where it runs); unavailable with its reason.
+function previewCards(job: { created_at: string; state: string; handover: { at: string } | null }, preview: PreviewShown | undefined): HTMLElement[] {
+  if (preview === undefined || preview.created_at !== job.created_at || preview.at !== job.handover?.at || job.state !== 'handed_over') {
+    return [];
+  }
+  const card = mrCard('Preview');
+  card.dataset.preview = preview.status;
+  if (preview.status === 'starting') {
+    card.append(el('span', 'hint', 'Starting preview…'));
+  } else if (preview.status === 'unavailable') {
+    card.append(el('span', 'hint', PREVIEW_REASON_TEXT[preview.reason]));
+  } else if (typeof preview.port === 'number') {
+    const link = el('a', '', 'Open preview');
+    link.href = `http://127.0.0.1:${preview.port}/`;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    card.append(link);
+  } else {
+    card.append(el('span', 'hint', 'Available on the factory machine'));
+  }
+  return [card];
+}
+
+// The Preview card on the open Merge request screen, drawn again at each refresh of the job
+// (renderMrChecks) while the form stays: the old card out, the new one after the ready-to-test card
+// (after the text without one); none on an automatic landing's screen.
+function placePreview(detail: JobDetail, shown: boolean): void {
+  document.querySelector('#mrMain > [data-preview]')?.remove();
+  const anchor = document.querySelector('#mrMain > [data-ready-to-test]') ?? $('mrText');
+  if (shown && anchor !== null) {
+    anchor.after(...previewCards(detail.job, detail.preview));
+  }
+}
+
 // The row under the description: Save, Use the factory's text, and beside them the save's outcome,
 // the problems to fix, a prepared commit whose message is not this text, and why it is read-only.
 function saveRowNodes(m: LoadedMr, probs: readonly MrProblem[]): HTMLElement[] {

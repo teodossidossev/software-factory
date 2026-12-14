@@ -13,6 +13,7 @@ import { type FileChange, type Handover, type Job, type JobState, now, statesWit
 import { mrMessage } from '../mr.js';
 import { SILENT_LINES } from '../notify.js';
 import { notificationLine } from '../patch.js';
+import { recordPreviewCheckout } from '../preview-checkout.js';
 import { recordDeliveryEvidence } from '../ready-to-test.js';
 import { checkoutGitDir, type LockScan, removeStaleSandboxLock, staleSandboxLock } from '../sandbox-lock.js';
 import type { Workspace } from '../registry.js';
@@ -230,6 +231,10 @@ export class HandoverPart {
         };
         // The delivery evidence of this transfer, for exactly its commit and time (src/ready-to-test.ts); never refuses it.
         await recordDeliveryEvidence(this.#store.jobs, job, workspace.e2eCommand !== undefined, input);
+        // A workflow job's proof of this checkout for its managed preview (src/preview-checkout.ts), for the same time and commit; never refuses it.
+        if (job.engine === 'workflow') {
+          await recordPreviewCheckout(this.#store.jobs.dir(job.workspace, job.ticket), job, input);
+        }
         return handOver(input);
       });
       const { handoff_skipped: _skipped, ...rest } = current;

@@ -4,11 +4,16 @@
 // here; the shared helpers are test/support/handoff.ts's.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, link, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { JobStore } from '../src/jobs.js';
+import type { Config } from '../src/config.js';
+import { Core } from '../src/execution/core.js';
+import { HandoverPart } from '../src/execution/handover-steps.js';
+import { type Job, JobStore } from '../src/jobs.js';
+import { checkoutDigest, PREVIEW_CHECKOUT_FILE, readPreviewCheckout, verifyPreviewCheckout } from '../src/preview-checkout.js';
+import { resolveWorkspace } from '../src/registry.js';
 import { call, fakeLog, git, holdOpen, newEnv, newRepo, putTask, refused, runCli, script, serve, stop, task, turnsStarted, waitFor } from './support/harness.js';
 import { config, exists, gitCode, head, job, mrTurn, refusedSocket, remoteTip, rev, type Setup, setup, status, toClean, waitState, worktreeOf } from './support/handoff.js';
 import { READY_FILE, readReadyToTest, type ReadyToTestRecord } from '../src/ready-to-test.js';
@@ -506,4 +511,168 @@ test('the delivery package never holds up a hand-over: with ready-to-test.json b
   assert.equal(await exists(join(jobs.dir('product-frontend', 'R-1'), READY_FILE)), false);
   assert.equal(await viewOf(jobs, 'R-1', 'product-frontend'), undefined);
   await stop(served);
+});
+
+// ---------- The managed preview's checkout receipt (src/preview-checkout.ts) ----------
+
+const RECEIPT_CREATED = '2026-12-14T10:00:00.000Z';
+const previewConfig = (state: string): Config => ({
+  stateDir: state, checkAfterStartMin: 15, checkAfterFixMin: 5, maxTurns: 10, turnLimitContinues: 1, maxIterations: 5, quickFixMaxLines: 30, quickFixMaxFiles: 2, claudePath: 'claude',
+  sandbox: undefined, model: undefined, worktreeRoot: join(state, 'worktrees'), maxJobs: 3, sensitivePaths: [],
+  review: false, reviewModel: undefined, reviewMaxTurns: 60, simplify: false, taskCheckMaxTurns: 30, taskCheckAuto: false, taskCheckParallel: 1, rulesMaxBytes: 49152,
+  gate: { on: false, reason: 'SF_GATE=off' }, codexModel: undefined, gateMaxRounds: 3, gateMaxTokens: 5_000_000, gateTimeoutMs: 900_000, gateLevel: 'auto', gateFullPaths: [],
+  forge: { githubToken: undefined, githubApi: 'https://api.github.com', gitlabToken: undefined, gitlabUrl: undefined }, handoff: 'checkout', smokeProbeAllow: undefined,
+});
+
+// A prepared job of ticket on its own worktree (one commit), with HandoverPart on a Core of its own.
+async function receiptWorld(name: string, engine: 'workflow' | 'legacy' = 'workflow') {
+  const env = await newEnv(name);
+  const repo = await newRepo(env, `${name}-repo`, false);
+  const core = new Core(previewConfig(env.state), (workspace) => resolveWorkspace(workspace, env.config), () => {}, '', {});
+  const handover = new HandoverPart(core, core, core, { mr: { mrContent: async () => ({ title: 'feat(P-1): Preview', body: 'Body' }), settled: async () => undefined }, status: { lastFiles: async () => [] } });
+  const prepare = async (ticket: string): Promise<Job> => {
+    const worktree = join(env.state, 'worktrees', 'app', ticket);
+    await mkdir(join(env.state, 'worktrees', 'app'), { recursive: true });
+    git(repo, 'worktree', 'add', '-q', '-b', `${ticket}-branch`, worktree, 'main');
+    await writeFile(join(worktree, `${ticket}.txt`), `${ticket}\n`);
+    git(worktree, 'add', '.');
+    git(worktree, 'commit', '-q', '-m', `feat(${ticket}): Preview`);
+    const base = git(repo, 'rev-parse', 'main').trim();
+    const job: Job = {
+      workspace: 'app', ticket, branch: `${ticket}-branch`, base: 'main', continues: null, builds_on: null, builds_on_commit: null, base_commit: base, target_commit: base, worktree,
+      prepared_commit: git(worktree, 'rev-parse', 'HEAD').trim(), mr_attempts: 1, mr_conflict_turn: false, fixes: 0, gate_fixes: 0, gate_tokens: 0, state: 'ready_for_human_review',
+      iteration: 1, session_id: null, mr: null, created_at: RECEIPT_CREATED, updated_at: RECEIPT_CREATED, ...(engine === 'workflow' ? { engine } : {}),
+    };
+    await core.jobs.write(job);
+    return job;
+  };
+  const workspace = await resolveWorkspace('app', env.config);
+  // The hand-over as every caller makes it (the automatic one at ready, sf handover, the retry after config_locked): HandoverPart.handOver.
+  const handOver = async (job: Job) => handover.handOver(job, workspace, { title: 'feat(P-1): Preview', body: 'Body' });
+  const handedOver = async (ticket: string): Promise<Job> => {
+    const job = (await core.jobs.read('app', ticket))!;
+    const next = { ...job, state: 'handed_over' as const };
+    await core.jobs.write(next);
+    return next;
+  };
+  const verified = async (ticket: string): Promise<boolean> => verifyPreviewCheckout((await core.jobs.read('app', ticket))!, core.jobs.dir('app', ticket), repo);
+  return { env, repo, jobs: core.jobs, prepare, handOver, handedOver, verified, dir: (ticket: string) => core.jobs.dir('app', ticket) };
+}
+
+test('a workflow job\'s hand-over writes its checkout receipt (0600, the hand-over\'s own time and commit, the checkout only as a digest); a classic one writes none; a config_locked refusal writes none and its retry does', async () => {
+  const w = await receiptWorld('receipt-write');
+  const job = await w.prepare('P-1');
+  // A stale sandbox lock while another job of the workspace works: config_locked before any receipt.
+  await writeFile(join(w.repo, '.git', 'config.lock'), '', { mode: 0o444 });
+  await w.jobs.write({ ...job, ticket: 'P-9', branch: 'P-9-branch', state: 'working', prepared_commit: null, worktree: null });
+  const locked = await w.handOver(job);
+  assert.deepEqual([locked.ok, !locked.ok && locked.error.code], [false, 'config_locked']);
+  assert.equal(await exists(join(w.dir('P-1'), PREVIEW_CHECKOUT_FILE)), false);
+  // The other job ends: the retry hands over and writes the receipt.
+  await w.jobs.write({ ...(await w.jobs.read('app', 'P-9'))!, state: 'aborted' });
+  const done = await w.handOver((await w.jobs.read('app', 'P-1'))!);
+  assert.equal(done.ok, true);
+  const handover = (await w.jobs.read('app', 'P-1'))!.handover!;
+  const receipt = await readPreviewCheckout(w.dir('P-1'));
+  assert.deepEqual(receipt, { version: 1, workspace: 'app', ticket: 'P-1', created_at: RECEIPT_CREATED, handover: { at: handover.at, saved: handover.saved }, checkout_sha256: await checkoutDigest(w.repo) });
+  assert.equal((await stat(join(w.dir('P-1'), PREVIEW_CHECKOUT_FILE))).mode & 0o777, 0o600);
+  assert.doesNotMatch(await readFile(join(w.dir('P-1'), PREVIEW_CHECKOUT_FILE), 'utf8'), new RegExp(w.repo.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')));
+  await w.handedOver('P-1');
+  assert.equal(await w.verified('P-1'), true);
+
+  const classic = await receiptWorld('receipt-classic', 'legacy');
+  const plain = await classic.prepare('P-2');
+  assert.equal((await classic.handOver(plain)).ok, true);
+  assert.equal(await exists(join(classic.dir('P-2'), PREVIEW_CHECKOUT_FILE)), false);
+});
+
+test('the receipt is advisory: a write that fails is logged without detail and the hand-over goes on; a refused hand-over\'s receipt never verifies, and a fresh hand-over replaces it', async () => {
+  const w = await receiptWorld('receipt-advisory');
+  const job = await w.prepare('P-1');
+  await mkdir(join(w.dir('P-1'), PREVIEW_CHECKOUT_FILE));
+  const logged: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => void logged.push(args.map(String).join(' '));
+  try {
+    assert.equal((await w.handOver(job)).ok, true);
+  } finally {
+    console.error = original;
+  }
+  assert.ok(logged.includes('Could not save the preview\'s checkout receipt.'), logged.join('\n'));
+  await w.handedOver('P-1');
+  assert.equal(await w.verified('P-1'), false);
+
+  // Refused (a tracked change in the checkout): the receipt written before the refusal names a hand-over that never was.
+  const r = await receiptWorld('receipt-refused');
+  const second = await r.prepare('P-2');
+  await writeFile(join(r.repo, 'README.md'), 'dirty\n');
+  const refusedOnce = await r.handOver(second);
+  assert.deepEqual([refusedOnce.ok, !refusedOnce.ok && refusedOnce.error.code], [false, 'checkout_dirty']);
+  const stale = await readPreviewCheckout(r.dir('P-2'));
+  assert.notEqual(stale, undefined);
+  assert.equal((await r.jobs.read('app', 'P-2'))!.handover, undefined);
+  await r.jobs.write({ ...(await r.jobs.read('app', 'P-2'))!, state: 'handed_over', handover: { ...((await w.jobs.read('app', 'P-1'))!.handover!), branch: 'P-2-branch' } });
+  assert.equal(await r.verified('P-2'), false);
+  // A fresh hand-over replaces it.
+  git(r.repo, 'checkout', '-q', '--', 'README.md');
+  await r.jobs.write(second);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal((await r.handOver((await r.jobs.read('app', 'P-2'))!)).ok, true);
+  const fresh = await readPreviewCheckout(r.dir('P-2'));
+  assert.notDeepEqual(fresh, stale);
+  await r.handedOver('P-2');
+  assert.equal(await r.verified('P-2'), true);
+});
+
+test('the receipt verifies only a finished hand-over in the same checkout: interrupted, stale, lost, linked, another checkout, a branch switch or a moved saved ref do not; edits and commits on the branch and a restart with the same proof do', async () => {
+  const w = await receiptWorld('receipt-verify');
+  assert.equal((await w.handOver(await w.prepare('P-1'))).ok, true);
+  const job = await w.handedOver('P-1');
+  const path = join(w.dir('P-1'), PREVIEW_CHECKOUT_FILE);
+  assert.equal(await w.verified('P-1'), true);
+  // Interrupted: the step is still recorded.
+  await w.jobs.write({ ...job, handover: { ...job.handover!, step: 'handing_over' } });
+  assert.equal(await w.verified('P-1'), false);
+  await w.jobs.write(job);
+  // Edits and a commit on the branch keep it; a later process (sf serve's restart) reads the same proof.
+  await writeFile(join(w.repo, 'edit.txt'), 'edit\n');
+  git(w.repo, 'add', 'edit.txt');
+  git(w.repo, 'commit', '-q', '-m', 'mine');
+  assert.equal(await verifyPreviewCheckout((await new JobStore(w.env.state).read('app', 'P-1'))!, w.dir('P-1'), w.repo), true);
+  // Not workflow, not handed over: never.
+  const { engine: _engine, ...classic } = job;
+  assert.equal(await verifyPreviewCheckout(classic as Job, w.dir('P-1'), w.repo), false);
+  assert.equal(await verifyPreviewCheckout({ ...job, state: 'pushed' }, w.dir('P-1'), w.repo), false);
+  // A branch switch.
+  git(w.repo, 'switch', '-q', 'main');
+  assert.equal(await w.verified('P-1'), false);
+  git(w.repo, 'switch', '-q', job.branch);
+  assert.equal(await w.verified('P-1'), true);
+  // The saved ref moved.
+  git(w.repo, 'update-ref', `refs/factory/P-1`, 'main');
+  assert.equal(await w.verified('P-1'), false);
+  git(w.repo, 'update-ref', `refs/factory/P-1`, job.handover!.saved);
+  // Stale proof: another hand-over time, another run.
+  const good = await readFile(path, 'utf8');
+  for (const edit of [(text: string) => text.replace(job.handover!.at, '2026-12-14T11:00:00.000Z'), (text: string) => text.replace(RECEIPT_CREATED, '2026-12-14T09:00:00.000Z'), (text: string) => text.replace('"version": 1', '"version": 2'), (text: string) => text.replace('}\n', ', "extra": 1}\n')]) {
+    await writeFile(path, edit(good));
+    assert.equal(await w.verified('P-1'), false);
+  }
+  await writeFile(path, good, { mode: 0o600 });
+  assert.equal(await w.verified('P-1'), true);
+  // Another checkout at the same path (a new folder): the digest changes.
+  const other = await mkdtemp(join(tmpdir(), 'receipt-other-'));
+  assert.equal(await verifyPreviewCheckout(job, w.dir('P-1'), other), false);
+  // A linked or hard-linked receipt, and a lost one.
+  const elsewhere = join(other, 'receipt.json');
+  await writeFile(elsewhere, good);
+  await rm(path);
+  await symlink(elsewhere, path);
+  assert.equal(await readPreviewCheckout(w.dir('P-1')), undefined);
+  await rm(path);
+  await link(elsewhere, path);
+  assert.equal(await readPreviewCheckout(w.dir('P-1')), undefined);
+  await rm(path);
+  assert.equal(await w.verified('P-1'), false);
+  await rm(other, { recursive: true, force: true });
 });

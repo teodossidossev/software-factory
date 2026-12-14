@@ -1,9 +1,23 @@
 // The sf command's help (sf help, and after every usage error) and the MCP port it names.
 import { usageLines } from './commands.js';
+import { FactoryError } from './errors.js';
 import { DEFAULT_BUDGET_USD, DEFAULT_TIMEOUT_MIN } from './live-smoke.js';
 import { PLANNER_USAGE } from './planning-copy.js';
 
 export const DEFAULT_PORT = 8787;
+
+// A port setting of the environment: fallback when unset or empty, else an integer 0 to 65535.
+export function parsePort(name: 'SF_PORT' | 'SF_DASHBOARD_PORT' | 'SF_DASHBOARD_REMOTE_PORT', fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') {
+    return fallback;
+  }
+  const port = Number(raw);
+  if (!/^\d+$/.test(raw) || port > 65535) {
+    throw new FactoryError('invalid_port', `${name} must be an integer between 0 and 65535, got "${raw}".`);
+  }
+  return port;
+}
 export const USAGE = `Usage:
   sf serve                                              Serve the MCP tools on 127.0.0.1:\${SF_PORT:-${DEFAULT_PORT}}/mcp/<token> and the dashboard; the token (mcp-token in the state directory) is made on the first start; with SF_TUNNEL=auto (the default) and a tunnel profile, the ChatGPT tunnel (scripts/sf-tunnel.sh run) as its child, restarted by the health checks
   sf mcp-url [--header|--rotate|--port]                 Print the MCP URL with its token, for an MCP client (claude mcp add --transport http software-factory <url>); --header: the URL without it and the Authorization header; --rotate: a new token (sf serve takes it at once; restart the tunnel); --port: the port only

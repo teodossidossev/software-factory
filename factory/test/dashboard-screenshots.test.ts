@@ -58,6 +58,8 @@ const S5 = '#fixture/SF-5';
 const S6 = '#fixture/SF-6';
 // The factory's landing job's Merge request screen and its archived run's, in PAGES order.
 const LANDING_MR = ['#software-factory/SF-6/mr', '#archive/software-factory/SF-6/2026-12-09T09%3A00%3A00.000Z/mr'];
+// The Merge request screens of the four managed previews, in PAGES order.
+const PREVIEW_MR = ['SF-11', 'SF-12', 'SF-13', 'SF-14'].map((ticket) => `#fixture/${ticket}/mr`);
 // The shared pages: the preparing job's page (S6) too, as app.css wraps its strip's Cypress note, and
 // every Merge request screen, so a change of factory/static/ shows each.
 const SHARED = ['#board', '#workflow', '#goals', '#stats', J, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR];
@@ -79,9 +81,12 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     // the job's screens also the workflow agents' two stops (SF-9, SF-10) and the board; the Merge request
     // screen's files every Merge request screen: the ready job's, the landing job's and the archived run's.
     ['composer.ts', [J, S5, `${J}/mr`, ...LANDING_MR]], ['last-review.ts', [J]], ['stop-words.ts', ['#board', J, S5, '#fixture/SF-9', '#fixture/SF-10']], ['review-results.ts', [J, `${J}/mr`]],
-    // The preparing job's strip shows the e2e run's Cypress note (SF-6).
-    ['job-page.ts', [J, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR]], ['job-screens.ts', [J, S5, `${J}/mr`, `${J}/changes`, '#fixture/SF-9', '#fixture/SF-10', ...LANDING_MR]],
-    ['job-rounds.ts', [J, S6, `${J}/mr`, `${J}/changes`]], ['job-delivery.ts', [`${J}/mr`, ...LANDING_MR]],
+    // The preparing job's strip shows the e2e run's Cypress note (SF-6); the job's screens and the
+    // Merge request screen's layout also the Merge request screens of the four managed previews
+    // (SF-11 to SF-14).
+    ['job-page.ts', [J, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR]],
+    ['job-screens.ts', [J, S5, `${J}/mr`, `${J}/changes`, '#fixture/SF-9', '#fixture/SF-10', ...LANDING_MR, ...PREVIEW_MR]],
+    ['job-rounds.ts', [J, S6, `${J}/mr`, `${J}/changes`]], ['job-delivery.ts', [`${J}/mr`, ...LANDING_MR, ...PREVIEW_MR]],
     ['routing.ts', ['#board', '#workflow', '#goals', '#stats', J, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR]],
   ];
   for (const [name, hashes] of cases) {

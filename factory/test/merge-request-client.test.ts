@@ -237,6 +237,74 @@ test('mr screen: without a Git host to open it on, Push branch only is the main 
   assert.deepEqual(posts(page, 'approve').map((request) => request.body), ['{}', '{"as_is":true}']);
 });
 
+test('mr screen: the Preview card follows the ready-to-test card under the draft whatever its checklist says: starting, ready with the local link in a new tab, ready from another device, each unavailable reason; none without a preview, for another run or out of handed_over', async () => {
+  const identity = { created_at: RUN, at: '2026-11-01T11:00:00.000Z', saved: 'a'.repeat(40) };
+  const handedRow = job('T-1', 'handed_over', { prepared_commit: 'a'.repeat(40), handover: { at: identity.at } });
+  const readOnly = mrView({ editable: false, readonly_reason: 'The branch is in your checkout.', branch_editable: false, base_editable: false });
+  const readyToTest = (status: string, gaps: unknown[] = []) => ({ status, run: RUN, reason: null, tree: null, criteria: ['One'], gaps, evidence: [] });
+  // The cards of the draft's column: the text (by its id), the ready-to-test card, the preview's.
+  const previewCard = async (preview: Record<string, unknown> | undefined, row: Job = handedRow, ready: Record<string, unknown> = readyToTest('handed_over', [{ code: 'no_approval', step: null }])) => {
+    const { page } = await openMr(row, readOnly, { extra: { ready_to_test: ready, ...(preview !== undefined ? { preview } : {}) } });
+    return page.$('mrMain').children as FakeElement[];
+  };
+  // Starting, after a ready-to-test card that is not ready (its checklist does not matter).
+  const starting = await previewCard({ ...identity, status: 'starting' });
+  assert.deepEqual(starting.map((node) => node.id || node.querySelector('h3')!.textContent), ['mrText', 'Handed over', 'Preview']);
+  assert.deepEqual([starting[2]!.dataset.preview, starting[2]!.querySelector('.hint')!.textContent], ['starting', 'Starting preview…']);
+  // Ready on the local port: the link to the loopback port, in a new tab without the opener or referrer.
+  const local = (await previewCard({ ...identity, status: 'ready', port: 4173, url: 'http://127.0.0.1:4173/' }, handedRow, readyToTest('ready')))[2]!;
+  const links = local.querySelectorAll('a');
+  assert.deepEqual(links.map((link) => [link.textContent, link.href, link.target, link.rel]), [['Open preview', 'http://127.0.0.1:4173/', '_blank', 'noopener noreferrer']]);
+  // Ready from another device: no port, no link.
+  const far = (await previewCard({ ...identity, status: 'ready' }))[2]!;
+  assert.deepEqual([far.dataset.preview, far.querySelectorAll('a').length, far.querySelector('.hint')!.textContent], ['ready', 0, 'Available on the factory machine']);
+  const reasons: Array<[string, string]> = [
+    ['snapshot_unavailable', 'The saved workflow is unavailable.'], ['checkout_unverified', 'The handed-over checkout could not be verified.'],
+    ['port_busy', 'The preview port is already in use.'], ['sandbox_unavailable', 'The preview sandbox is unavailable.'], ['startup_failed', 'The preview could not start.'],
+    ['readiness_timeout', 'The preview timed out while starting.'], ['process_exited', 'The preview process exited.'],
+  ];
+  for (const [reason, text] of reasons) {
+    const card = (await previewCard({ ...identity, status: 'unavailable', reason }))[2]!;
+    assert.deepEqual([card.dataset.preview, card.querySelector('.hint')!.textContent, card.querySelectorAll('a').length], ['unavailable', text, 0], reason);
+  }
+  // None: no preview (an older server, or not configured), another run's, or a job no longer handed over.
+  const titles = async (...args: Parameters<typeof previewCard>): Promise<string[]> => (await previewCard(...args)).map((node) => node.id || node.querySelector('h3')!.textContent);
+  assert.deepEqual(await titles(undefined), ['mrText', 'Handed over']);
+  assert.deepEqual(await titles({ ...identity, created_at: '2026-10-01T10:00:00.000Z', status: 'starting' }), ['mrText', 'Handed over']);
+  assert.deepEqual(await titles({ ...identity, at: '2026-11-01T09:00:00.000Z', status: 'starting' }), ['mrText', 'Handed over']);
+  assert.ok(!(await titles({ ...identity, status: 'starting' }, job('T-1', 'pushed'))).includes('Preview'));
+});
+
+test('mr screen: the Preview card follows each refresh of the job on the open screen, the form kept: starting, then ready with its link, then unavailable; gone when pushed or without a preview, back when one starts', async () => {
+  const identity = { created_at: RUN, at: '2026-11-01T11:00:00.000Z', saved: 'a'.repeat(40) };
+  const handedRow = job('T-1', 'handed_over', { prepared_commit: 'a'.repeat(40), handover: { at: identity.at } });
+  const readOnly = mrView({ editable: false, readonly_reason: 'The branch is in your checkout.', branch_editable: false, base_editable: false });
+  const ready_to_test = { status: 'ready', run: RUN, reason: null, tree: null, criteria: ['One'], gaps: [], evidence: [] };
+  const base = { job: handedRow, iterations: ITERATIONS, mr: true, mr_title: TITLE, gate: true, history: [], ledger: [], confirm_actions: CONFIRM_ACTIONS, delivery: delivery(), ready_to_test, notes: '' };
+  const { page } = await openMr(handedRow, readOnly, { extra: { ready_to_test, preview: { ...identity, status: 'starting' } } });
+  const text = page.$('mrText');
+  const refresh = async (preview: Record<string, unknown> | undefined, row: Job = handedRow): Promise<FakeElement[]> => {
+    page.streams.at(-1)!.emit('job', { ...base, job: row, ...(preview !== undefined ? { preview } : {}) });
+    await page.flush();
+    assert.equal(page.$('mrText'), text, 'the form is kept');
+    return page.$('mrMain').children as FakeElement[];
+  };
+  const titles = (cards: FakeElement[]): string[] => cards.map((node) => node.id || node.querySelector('h3')!.textContent);
+  assert.equal(page.$('mrMain').querySelector('[data-preview]')!.dataset.preview, 'starting');
+  // Ready: the card now links to the local port, in its place after the ready-to-test card.
+  const ready = await refresh({ ...identity, status: 'ready', port: 4173, url: 'http://127.0.0.1:4173/' });
+  assert.deepEqual(titles(ready), ['mrText', 'Ready to test', 'Preview']);
+  assert.deepEqual(ready[2]!.querySelectorAll('a').map((link) => link.href), ['http://127.0.0.1:4173/']);
+  // The process exits: the link is gone, the reason shows.
+  const exited = (await refresh({ ...identity, status: 'unavailable', reason: 'process_exited' }))[2]!;
+  assert.deepEqual([exited.dataset.preview, exited.querySelectorAll('a').length, exited.querySelector('.hint')!.textContent], ['unavailable', 0, 'The preview process exited.']);
+  // Pushed, or no preview any more: no card at all; a new start brings it back, once.
+  assert.deepEqual(titles(await refresh({ ...identity, status: 'ready', port: 4173 }, job('T-1', 'pushed', { handover: { at: identity.at } }))), ['mrText', 'Ready to test']);
+  assert.deepEqual(titles(await refresh(undefined)), ['mrText', 'Ready to test']);
+  assert.deepEqual(titles(await refresh({ ...identity, status: 'starting' })), ['mrText', 'Ready to test', 'Preview']);
+  assert.deepEqual(titles(await refresh({ ...identity, status: 'starting' })), ['mrText', 'Ready to test', 'Preview']);
+});
+
 test('mr screen: the checks run live with the server\'s rules; each problem on its field\'s .bad line; the count beside Save; the main action off with why', async () => {
   const { page } = await openMr(job('T-1', 'ready_for_human_review'), mrView());
   type(page, 'mrTitle', 'Change the README.');

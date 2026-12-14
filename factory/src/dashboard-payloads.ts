@@ -36,6 +36,7 @@ import { type LandingRecord, type LandingStatus, listLandings, OWNING_STATUSES, 
 import { stepsFacts } from './dashboard-strip.js';
 import { type Preparation, preparationFields, preparationOf, readPreparation } from './dashboard-preparation.js';
 import { visionPages } from './vision.js';
+import type { PreviewReason, PreviewView } from './managed-preview.js';
 import { shortInput } from './watch.js';
 
 // The file counts of the last published iteration: every file, the undeclared sensitive
@@ -676,8 +677,38 @@ function stateHistory(text: string) {
   return history;
 }
 
+// A job's managed preview (src/managed-preview.ts) as the page on one port sees it: every view
+// carries the hand-over's identity (created_at, at, saved); unavailable its reason; ready its port
+// and url on the local port only, neither on the remote one.
+export type PreviewDetail = { created_at: string; at: string; saved: string } & (
+  | { status: 'starting' }
+  | { status: 'unavailable'; reason: PreviewReason }
+  | { status: 'ready'; port?: number; url?: string }
+);
+
+export function previewDetail(view: PreviewView | undefined, remote: boolean): PreviewDetail | undefined {
+  if (view === undefined || view.status !== 'ready' || !remote) {
+    return view === undefined ? undefined : { ...view };
+  }
+  const { port: _port, url: _url, ...shown } = view;
+  return shown;
+}
+
+// A job's detail with its preview for one page: a new object (the shared detail is never changed),
+// or the detail itself when there is no preview.
+export function withPreview<T extends object>(detail: T, view: PreviewView | undefined, remote: boolean): T | (T & { preview: PreviewDetail }) {
+  const preview = previewDetail(view, remote);
+  return preview === undefined ? detail : { ...detail, preview };
+}
+
+// A job's detail as every page gets it: jobFields, and the managed preview, which is never built
+// here: withPreview adds it for each page's port.
+export function jobDetail(...args: Parameters<typeof jobFields>): Promise<Awaited<ReturnType<typeof jobFields>> & { preview?: PreviewDetail }> {
+  return jobFields(...args);
+}
+
 // normsDir: where norms.json is read for the lead-time target (src/lead-time.ts).
-export async function jobDetail(jobs: JobStore, job: Job, gate: boolean, actions: DashboardActions, setup: DashboardSetup, normsDir: string = configDir()) {
+async function jobFields(jobs: JobStore, job: Job, gate: boolean, actions: DashboardActions, setup: DashboardSetup, normsDir: string = configDir()) {
   const iterations = [];
   for (let number = 1; number <= job.iteration; number += 1) {
     try {

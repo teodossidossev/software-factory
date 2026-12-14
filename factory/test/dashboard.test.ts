@@ -55,6 +55,8 @@ import { CHECKPOINT_FILE } from '../src/workflow-checkpoint-schema.js';
 import { SNAPSHOT_FILE, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import { fixture, withDashboard } from './support/dashboard-state.js';
 import { call, git, newEnv, newRepo, putTask, runCli, script, serve, stop, temp, waitFor } from './support/harness.js';
+import { request as httpRequest } from 'node:http';
+import type { PreviewView } from '../src/managed-preview.js';
 
 // The live log prints the local time of the sf process (SF-049); Sofia is UTC+2 in November.
 process.env.TZ = 'Europe/Sofia';
@@ -3469,5 +3471,105 @@ test('dashboard: the strip credits a reused pass only when its source is proved:
     }
   } finally {
     logged.mock.restore();
+  }
+});
+
+// ---------- The managed preview on the job's detail ----------
+
+// A job page's event stream with request headers (the remote port's Host and login): the job
+// events as they come.
+function headedStream(url: URL, headers: Record<string, string>): Promise<{ jobs: () => Array<Record<string, unknown>>; next: (count: number) => Promise<Record<string, unknown>>; close: () => void }> {
+  return new Promise((resolve, reject) => {
+    const details: Array<Record<string, unknown>> = [];
+    const req = httpRequest(url, { headers }, (res) => {
+      assert.equal(res.statusCode, 200);
+      let buffer = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk: string) => {
+        buffer += chunk;
+        let end;
+        while ((end = buffer.indexOf('\n\n')) >= 0) {
+          const block = buffer.slice(0, end);
+          buffer = buffer.slice(end + 2);
+          if (/^event: job$/m.test(block)) {
+            details.push(JSON.parse(/^data: (.*)$/m.exec(block)![1]!) as Record<string, unknown>);
+          }
+        }
+      });
+      res.on('error', () => undefined);
+      resolve({
+        jobs: () => details,
+        async next(count) {
+          const deadline = Date.now() + 10_000;
+          while (details.length < count && Date.now() < deadline) {
+            await new Promise((done) => setTimeout(done, 25));
+          }
+          assert.ok(details.length >= count, `only ${details.length} job events`);
+          return details[count - 1]!;
+        },
+        close: () => req.destroy(),
+      });
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+test('dashboard: the job\'s managed preview, local and remote at once: the local port gets its port and link, the remote one the status alone, on GET and on every stream event (initial, a detail event, refreshJob); another hand-over\'s view is dropped; without the token or a listed login nothing is read', async () => {
+  const store = await fixture('dash-preview');
+  const saved = 'c'.repeat(40);
+  const handover = { branch: 'T-1-demo', saved, base: 'b'.repeat(40), previous: { branch: 'main' }, untracked: [], template: null, cleanup: null, at: '2026-11-01T11:00:00.000Z', checked_at: null, step: null };
+  const job = { ...(await store.jobs.read('app', 'T-1'))!, state: 'handed_over' as const, engine: 'workflow' as const, prepared_commit: saved, handover };
+  await store.jobs.write(job);
+  const identity = { created_at: job.created_at, at: handover.at, saved };
+  let view: PreviewView = { ...identity, status: 'starting' };
+  const asked: string[] = [];
+  // As ManagedPreview.statusFor: the view only for its own hand-over.
+  const preview = { statusFor: (current: Job) => (asked.push(current.handover?.at ?? 'none'), current.created_at === view.created_at && current.handover?.at === view.at ? view : undefined) };
+  const dashboard = await startDashboard(0, store.state, store.jobs, fakeActions(), undefined, { remoteOrigins: [REMOTE], remoteLogins: ['alice@github'], remotePort: 0, preview });
+  const token = dashboard.url.pathname.split('/')[2]!;
+  const remote = new URL(`http://127.0.0.1:${dashboard.remotePort}/d/${token}/`);
+  const remoteHeaders = { host: 'pc.tail1234.ts.net', 'tailscale-user-login': 'alice@github' };
+  const readBoth = async (): Promise<[Record<string, unknown>, Record<string, unknown>]> => {
+    const [local, far] = await Promise.all([fetchRaw(new URL('api/jobs/app/T-1', dashboard.url)), fetchRaw(new URL('api/jobs/app/T-1', remote), { headers: remoteHeaders })]);
+    assert.deepEqual([local.status, far.status], [200, 200]);
+    return [JSON.parse(local.body).preview, JSON.parse(far.body).preview];
+  };
+  const local = await headedStream(new URL('api/stream?job=app/T-1', dashboard.url), {});
+  const far = await headedStream(new URL('api/stream?job=app/T-1', remote), remoteHeaders);
+  try {
+    // Starting: the same on both ports.
+    assert.deepEqual(await readBoth(), [{ ...identity, status: 'starting' }, { ...identity, status: 'starting' }]);
+    assert.deepEqual([(await local.next(1)).preview, (await far.next(1)).preview], [{ ...identity, status: 'starting' }, { ...identity, status: 'starting' }]);
+    // Ready, published through refreshJob: the local port's link, the remote's status alone.
+    const port = 4173;
+    view = { ...identity, status: 'ready', port, url: `http://127.0.0.1:${port}/` };
+    dashboard.refreshJob('app', 'T-1');
+    assert.deepEqual([(await local.next(2)).preview, (await far.next(2)).preview], [view, { ...identity, status: 'ready' }]);
+    assert.deepEqual(await readBoth(), [view, { ...identity, status: 'ready' }]);
+    // A detail event of the job's log: each stream's detail projected for its port.
+    await store.jobs.appendEvent('app', 'T-1', { ts: '2026-11-01T11:01:00.000Z', iteration: 1, type: 'auto_land', action: 'checked' } as unknown as EventRecord);
+    assert.deepEqual([(await local.next(3)).preview, (await far.next(3)).preview], [view, { ...identity, status: 'ready' }]);
+    // Unavailable: its reason on both.
+    view = { ...identity, status: 'unavailable', reason: 'process_exited' };
+    dashboard.refreshJob('app', 'T-1');
+    assert.deepEqual([(await local.next(4)).preview, (await far.next(4)).preview], [view, view]);
+    // Another hand-over in job.json: the view of the old one is not shown.
+    await store.jobs.write({ ...job, handover: { ...handover, at: '2026-11-01T12:00:00.000Z' } });
+    dashboard.refreshJob('app', 'T-1');
+    assert.deepEqual([(await local.next(5)).preview, (await far.next(5)).preview], [undefined, undefined]);
+    assert.deepEqual(await readBoth(), [undefined, undefined]);
+    assert.ok(asked.includes('2026-11-01T12:00:00.000Z'));
+    // Without the token, or from an unlisted login: refused, nothing of the job.
+    const bare = await fetchRaw(`http://127.0.0.1:${dashboard.url.port}/api/jobs/app/T-1`);
+    const stranger = await fetchRaw(new URL('api/jobs/app/T-1', remote), { headers: { ...remoteHeaders, 'tailscale-user-login': 'mallory@github' } });
+    for (const refused of [bare, stranger]) {
+      assert.notEqual(refused.status, 200);
+      assert.doesNotMatch(refused.body, /preview|4173/);
+    }
+  } finally {
+    local.close();
+    far.close();
+    await dashboard.close();
   }
 });

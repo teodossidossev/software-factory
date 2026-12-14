@@ -356,7 +356,8 @@ function availabilityOf(id: ActionId, job: Job, facts: JobFacts, now: Date): str
       return (QUICK_FIX_STATES as readonly string[]).includes(job.state)
         ? '' :`a quick fix needs a job ready for review or handed over; it is ${job.state}.`;
     case 'merged-archive':
-      return job.state === 'handed_over' || job.state === 'pushed' ? landingFence(facts.landing) : `only for a handed-over or pushed job; it is ${job.state}.`;
+      return job.state === 'ready_for_human_review' || job.state === 'handed_over' || job.state === 'pushed'
+        ? landingFence(facts.landing) : `only for a job ready for review, handed over or pushed; it is ${job.state}.`;
     case 'pause':
       if (job.state === 'preparing_mr') {
         return 'the MR is being prepared (commit, rebase); it cannot be paused now.';
@@ -431,7 +432,9 @@ function shownActions(job: Job, facts: JobFacts, now: Date): { list: Listed[]; p
       const handover = listed('handover', 'Hand over to my checkout');
       const review = listed('review-mr', 'Review the MR and push');
       return {
-        list: [...(facts.handsOver === true ? [handover, review] : [review, handover]), listed('approve', 'Approve without review…'), ...mrCreate, MR_STATUS, toListed(SEND), listed('quickfix', 'Quick fix'), toListed(ABORT)],
+        // Merged — archive: the user merged the change by hand.
+        list: [...(facts.handsOver === true ? [handover, review] : [review, handover]), listed('approve', 'Approve without review…'), ...mrCreate, MR_STATUS, toListed(SEND), listed('quickfix', 'Quick fix'),
+          listed('merged-archive', 'Merged — archive'), toListed(ABORT)],
         primary: true,
       };
     }

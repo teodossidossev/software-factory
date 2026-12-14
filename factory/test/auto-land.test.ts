@@ -489,6 +489,24 @@ test('the claim is atomic: a job that changed between the eligibility and the cl
   assert.deepEqual(r.calls, []);
 });
 
+test('the claim refuses a job marked merged between the eligibility and the claim (the pass of merged jobs found it merged by hand, before its Archive)', async () => {
+  const r = await rig();
+  await putTask(r.state, 'SF-1');
+  await putJob(r.jobs, jobOf(), READY);
+  const land = new Evidenced(r.ports({
+    locks: {
+      locked: async (work) => {
+        await r.jobs.appendEvent(WS, 'SF-1', { ts: new Date().toISOString(), iteration: 1, type: 'merged_on_target', commit: 'c'.repeat(40), target: 'main', how: 'hand', subject: 'SF-1 by hand' });
+        return work();
+      },
+      gitLocked: (_name, work) => work(),
+    },
+  }));
+  await land.pass();
+  assert.deepEqual((await listLandings(r.state)).records, []);
+  assert.deepEqual(r.calls, []);
+});
+
 test('a failed check waits for a calm machine (or 30 minutes) and retries once; a second failure sends the recovery with its diagnostic and 60-line tail', async () => {
   const r = await rig();
   await putTask(r.state, 'SF-1');

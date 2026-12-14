@@ -44,7 +44,7 @@ export type ParkEvidence = (limit: ResolvedLimit) => Promise<DecisionNote | unde
 // What ControlPart calls of the other parts, by just those methods.
 export interface ControlHandover {
   leaveCheckout(job: Job, workspace: Workspace, pushed: boolean): Promise<Job>;
-  markHandedDone(workspaceName: string, ticket: string): Promise<{ state: JobState; branch: string }>;
+  markHandedDone(workspaceName: string, ticket: string, silent?: boolean, still?: (job: Job) => boolean): Promise<{ state: JobState; branch: string }>;
   worktreePath(workspace: string, ticket: string): string;
 }
 
@@ -113,7 +113,7 @@ export class ControlPart {
   readonly #peers: ControlPeers;
   // The pass of merged jobs (its logged failures, its run under way) and Merged — archive, with this part's ports.
   readonly #mergedPass = new MergedPass(() => ({ store: this.#store, locks: this.#locks, settings: this.#settings,
-    archive: (w, t) => this.archiveFinished(w, t), markHandedDone: (w, t) => this.#peers.handover.markHandedDone(w, t),
+    archive: (w, t) => this.archiveFinished(w, t), markHandedDone: (w, t, silent, still) => this.#peers.handover.markHandedDone(w, t, silent, still),
     move: (w, t) => this.request(w, t, { kind: 'move' }), drainFindings: () => void this.drainFindings() }));
   // The drain of the MR findings records the pass starts (src/mr-findings.ts).
   readonly #findings = new MrFindings(() => ({ jobs: this.#store.jobs, resolve: this.#settings.resolve, forge: this.#settings.config.forge }));

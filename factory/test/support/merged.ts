@@ -8,7 +8,7 @@ import { execFileSync } from 'node:child_process';
 import { chmod, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { delimiter, join } from 'node:path';
 import type { Config } from '../../src/config.js';
-import { Execution } from '../../src/execution.js';
+import { Execution, type StateListener } from '../../src/execution.js';
 import type { ForgeSettings } from '../../src/forge.js';
 import { type Job, JobStore } from '../../src/jobs.js';
 import { resolveWorkspace } from '../../src/registry.js';
@@ -38,8 +38,9 @@ export function config(env: Env, forge: ForgeSettings = NO_FORGE): Config {
 }
 
 // sf serve's composition: Setup bound to the Execution, and the Execution's ticket archive bound to
-// Setup. forge: the hosts' settings (default: no token, so merge requests are off).
-export async function world(name: string, forge?: ForgeSettings): Promise<World> {
+// Setup. forge: the hosts' settings (default: no token, so merge requests are off); listener: the
+// Execution's state listener (default: none).
+export async function world(name: string, forge?: ForgeSettings, listener: StateListener = () => {}): Promise<World> {
   const env = await newEnv(name);
   process.env.HOME = env.home;
   const repo = await newRepo(env, `${name}-repo`, true);
@@ -47,7 +48,7 @@ export async function world(name: string, forge?: ForgeSettings): Promise<World>
   execFileSync('git', ['clone', '-q', git(repo, 'remote', 'get-url', 'origin').trim(), other]);
   const jobs = new JobStore(env.state);
   let setup: Setup | undefined;
-  const execution = new Execution(config(env, forge), (workspace) => resolveWorkspace(workspace, env.config), () => {}, '', {
+  const execution = new Execution(config(env, forge), (workspace) => resolveWorkspace(workspace, env.config), listener, '', {
     archiveTicket: async (workspace, ticket) => (await setup!.archiveTicket(workspace, ticket)).retired,
   });
   setup = new Setup({ configDir: env.config, jobs, exclusive: (work) => execution.exclusive(work) });

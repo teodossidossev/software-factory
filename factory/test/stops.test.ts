@@ -87,7 +87,7 @@ test('jobActions per state: the shown list in order, the first non-dangerous one
   assert.deepEqual(shown(job('waiting_limit')), ['*resume:Resume now', '!abort:Abort…']);
   // ready_for_human_review: the workspace's way to finish first (its hand-over setting).
   const ready = job('ready_for_human_review', { prepared_commit: 'a'.repeat(40) });
-  const readyTail = ['approve:Approve without review…', 'mr-create:Create merge request', 'mr-status:Refresh MR status', 'say:Send', 'quickfix:Quick fix', '!abort:Abort…'];
+  const readyTail = ['approve:Approve without review…', 'mr-create:Create merge request', 'mr-status:Refresh MR status', 'say:Send', 'quickfix:Quick fix', 'merged-archive:Merged — archive', '!abort:Abort…'];
   for (const facts of [{}, { handsOver: false }]) {
     assert.deepEqual(shown(ready, facts), ['*review-mr:Review the MR and push', 'handover:Hand over to my checkout', ...readyTail], JSON.stringify(facts));
   }
@@ -205,24 +205,24 @@ test('availability: every action has an entry, \'\' or its one-line reason, as t
   assert.notEqual(reason(stopped('simplify_offered'), 'accept', { review: FIX }), '');
   assert.equal(reason(job('working'), 'handover'), 'only when the job is ready_for_human_review; it is working.');
   assert.equal(reason(job('working'), 'takeback'), 'only when the job is handed_over; it is working.');
-  // Merged — archive: a handed-over or a pushed job only.
-  for (const state of ['handed_over', 'pushed'] as const) {
+  // Merged — archive: a job ready for review, handed over or pushed only.
+  for (const state of ['ready_for_human_review', 'handed_over', 'pushed'] as const) {
     assert.equal(reason(job(state), 'merged-archive'), '', state);
   }
-  for (const state of ['starting', 'working', 'awaiting_review', 'preparing_mr', 'needs_human', 'ready_for_human_review', 'paused', 'waiting_limit', 'aborted', 'failed'] as const) {
-    assert.equal(reason(job(state), 'merged-archive'), `only for a handed-over or pushed job; it is ${state}.`, state);
+  for (const state of ['starting', 'working', 'awaiting_review', 'preparing_mr', 'needs_human', 'paused', 'waiting_limit', 'aborted', 'failed'] as const) {
+    assert.equal(reason(job(state), 'merged-archive'), `only for a job ready for review, handed over or pushed; it is ${state}.`, state);
   }
   // The automatic landing's fence of Archive and Merged — archive: free (absent or null) lets them
   // through; owned and unresolved give the ownership reason; another state keeps its own reason.
   const owned = 'the automatic landing owns this ticket; wait for it to finish.';
   const unresolved = 'a record of the automatic landing cannot be read, so whether it owns this ticket is not known.';
-  for (const [subject, action] of [[job('pushed'), 'archive'], [job('aborted'), 'archive'], [job('failed'), 'archive'], [job('pushed'), 'merged-archive'], [job('handed_over'), 'merged-archive']] as const) {
+  for (const [subject, action] of [[job('pushed'), 'archive'], [job('aborted'), 'archive'], [job('failed'), 'archive'], [job('pushed'), 'merged-archive'], [job('handed_over'), 'merged-archive'], [job('ready_for_human_review'), 'merged-archive']] as const) {
     assert.equal(reason(subject, action, { landing: null }), '', `${subject.state} ${action} free`);
     assert.equal(reason(subject, action, { landing: 'owned' }), owned, `${subject.state} ${action} owned`);
     assert.equal(reason(subject, action, { landing: 'unresolved' }), unresolved, `${subject.state} ${action} unresolved`);
   }
   assert.equal(reason(job('working'), 'archive', { landing: 'owned' }), 'only a finished job is archived.');
-  assert.equal(reason(job('working'), 'merged-archive', { landing: 'unresolved' }), 'only for a handed-over or pushed job; it is working.');
+  assert.equal(reason(job('working'), 'merged-archive', { landing: 'unresolved' }), 'only for a job ready for review, handed over or pushed; it is working.');
   // The fence touches nothing else: Abort of a handed-over job, Refresh MR status.
   assert.equal(reason(job('handed_over'), 'abort', { landing: 'owned' }), '');
   assert.equal(reason(job('pushed'), 'mr-status', { landing: 'unresolved' }), '');

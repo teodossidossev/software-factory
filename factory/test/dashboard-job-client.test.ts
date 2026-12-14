@@ -866,13 +866,14 @@ test('job client (SF-286): with the hand-over on, Hand over to my checkout leads
     ['menuitem', 'Create merge request'],
     ['separator', ''],
     ['menuitem', 'Refresh MR status'],
+    ['menuitem', 'Merged — archive'],
   ]);
   assert.equal(page.document.activeElement, items()[0]);
   page.key('ArrowDown');
   assert.equal(page.document.activeElement, items()[1]);
   page.key('ArrowUp');
   page.key('ArrowUp');
-  assert.equal(page.document.activeElement, items()[4]);
+  assert.equal(page.document.activeElement, items()[5]);
   // Escape closes the menu only: the page stays, the focus on More ▾.
   page.key('Escape');
   assert.deepEqual([readyMenu(page).hidden, page.$('job').hidden, page.document.activeElement, moreOf(page).getAttribute('aria-expanded')], [true, false, moreOf(page), 'false']);
@@ -888,7 +889,7 @@ test('job client (SF-286): with the hand-over on, Hand over to my checkout leads
   assert.deepEqual([readyMenu(page).hidden, page.$('confirm-title').textContent, page.$('confirm-ok').textContent], [true, 'Approve app/T-1?', 'Approve: push the branch']);
   const actions = readyOf(page).all().filter((node) => node.tagName === 'BUTTON' && node.dataset.act !== undefined && node.dataset.act !== 'ask');
   assert.deepEqual([...new Set(actions.map((node) => `${node.disabled} ${node.getAttribute('title')}`))], ['true a confirmation is open: confirm or cancel it first.']);
-  assert.equal(actions.length, 5);
+  assert.equal(actions.length, 6);
   assert.deepEqual([page.$('ask-button').disabled, moreOf(page).disabled], [false, false]);
   // An item that is off says why as its second line.
   moreOf(page).click();
@@ -1307,6 +1308,7 @@ test('job client (SF-286): a ready job ChatGPT plans: More ▾ ends with Discuss
     ['menuitem', 'Create merge request'],
     ['separator', ''],
     ['menuitem', 'Refresh MR status'],
+    ['menuitem', 'Merged — archive'],
     ['menuitem', 'Discuss the result ↗'],
     ['menuitem', 'Planning chat link…'],
   ]);

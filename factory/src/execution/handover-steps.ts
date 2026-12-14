@@ -11,6 +11,7 @@ import { runGit } from '../git.js';
 import { askForChanges, commitMessagePath, finishAsk, handOver, remoteBranch, type RemoteBranch, restoreConfig, takeBack, undoHandover } from '../handoff.js';
 import { type FileChange, type Handover, type Job, type JobState, now, statesWith } from '../jobs.js';
 import { mrMessage } from '../mr.js';
+import { SILENT_LINES } from '../notify.js';
 import { notificationLine } from '../patch.js';
 import { recordDeliveryEvidence } from '../ready-to-test.js';
 import { checkoutGitDir, type LockScan, removeStaleSandboxLock, staleSandboxLock } from '../sandbox-lock.js';
@@ -473,17 +474,24 @@ export class HandoverPart {
 
   // The first step of Merged — archive (sf handed-done --merged) and of the pass of merged jobs on a
   // handed-over job: its changes are merged (any way). Origin is not asked; the checkout is left as on
-  // a push; prepared_commit stays. ControlPart then marks the job merged and archives it.
-  markHandedDone(workspaceName: string, ticket: string): Promise<{ state: JobState; branch: string }> {
+  // a push; prepared_commit stays. ControlPart then marks the job merged and archives it. silent: the
+  // step to pushed sends no notification (the pass's archive of a job merged by hand, SILENT_LINES).
+  // still: whether the job read under the lock is still the one the caller's evidence is of; when it
+  // is not, invalid_state and nothing changes.
+  markHandedDone(workspaceName: string, ticket: string, silent = false, still?: (job: Job) => boolean): Promise<{ state: JobState; branch: string }> {
     return this.#tracked(workspaceName, ticket, 'handed_done', () => lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       this.checkHandedOverJob(await this.#store.job(workspaceName, ticket), 'sf handed-done --merged');
       await this.#peers.mr.settled(workspaceName, ticket);
       const job = await this.#store.job(workspaceName, ticket);
       this.checkHandedOverJob(job, 'sf handed-done --merged');
+      if (still !== undefined && !still(job)) {
+        throw new FactoryError('invalid_state', `The job for ${workspaceName}/${ticket} changed since it was found merged; nothing was marked.`);
+      }
       await this.#store.jobs.appendEvent(workspaceName, ticket, { ts: now(), iteration: job.iteration, type: 'handover_marked_done' });
       const ended = await this.leaveCheckout(job, await this.#settings.resolve(workspaceName), true);
       // from: handed_over (checkHandedOverJob)
-      const next = await this.#store.transition(ended, 'pushed', 'marked_done', undefined, [mrMessage((await this.#store.jobs.readMrText(job.workspace, job.ticket)) ?? '').title]);
+      const lines = silent ? SILENT_LINES : [mrMessage((await this.#store.jobs.readMrText(job.workspace, job.ticket)) ?? '').title];
+      const next = await this.#store.transition(ended, 'pushed', 'marked_done', undefined, lines);
       return { state: next.state, branch: next.branch };
     }));
   }

@@ -113,6 +113,18 @@ browserTest('pins: in point mode a click on a card\'s button and on a link runs 
   assert.deepEqual(fx.problems, []);
 });
 
+browserTest('pins (SF-423): in point mode a click on the Home\'s Open the Board link places a pin on it and does not navigate', async (fx) => {
+  await fx.open('');
+  const link = fx.page.locator('#home-open-board');
+  await link.waitFor();
+  const before = fx.page.url();
+  await fx.page.keyboard.press('Shift+P');
+  assert.equal(await pressed(fx), 'true');
+  const pin = await pointAt(fx, link);
+  assert.deepEqual([pin.text, pin.selector, fx.page.url(), await fx.page.locator('#home').isVisible(), await fx.page.locator('#cols').isHidden()], ['Open the Board', '#home-open-board', before, true, true]);
+  assert.deepEqual(fx.problems, []);
+});
+
 browserTest('pins: the outline follows the pointer; the selector of an element with an id, with a data- attribute and with neither finds the same element after the board redraws', async (fx) => {
   await fx.open();
   const newTicket = fx.page.locator('#open-new-ticket');
@@ -201,7 +213,7 @@ browserTest('pins: a marker sits at its element\'s corner and moves with a scrol
 
 browserTest('pins: a marker wider than 44 px (a long id) on an element at the right edge stays inside the viewport', async (fx) => {
   const id = 123_456_789_012_345;
-  const pin = { id, route: '', selector: '#open-new-ticket', text: 'New ticket', rect: { x: 0, y: 0, w: 1, h: 1, vw: 1, vh: 1 }, note: '', at: '2026-11-14T09:00:00.000Z', resolved: false };
+  const pin = { id, route: 'board', selector: '#open-new-ticket', text: 'New ticket', rect: { x: 0, y: 0, w: 1, h: 1, vw: 1, vh: 1 }, note: '', at: '2026-11-14T09:00:00.000Z', resolved: false };
   await writeFile(pinsFile(fx.state), JSON.stringify({ version: 1, next: id + 1, pins: [pin] }));
   await fx.open();
   const marker = fx.page.locator('#pin-layer .pin-marker', { hasText: `📍${id}` });

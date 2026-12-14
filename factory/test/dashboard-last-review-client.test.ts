@@ -284,9 +284,10 @@ test('last review panel (LR4-9): an unknown outcome turns Dismiss off with its r
   assert.deepEqual(posted(quiet), [['api/jobs/app/T-1/last-review-dismiss', { iteration: 1, ids: ['C2'] }]]);
 });
 
-// The board with these jobs (no job open).
+// The board with these jobs (no job open; #board, as an empty hash shows the Home).
 async function openBoard(rows: Job[]): Promise<Page> {
   const page = await loadPage(STATIC_DIR, (path) => (path === 'api/jobs' ? { jobs: rows } : undefined));
+  page.location.hash = '#board';
   page.document.dispatch('DOMContentLoaded');
   await page.flush();
   const stream = page.streams.at(-1)!;
@@ -296,7 +297,7 @@ async function openBoard(rows: Job[]): Promise<Page> {
   return page;
 }
 
-const cardOf = (page: Page, key: string): FakeElement => page.document.querySelectorAll('li.card').find((item) => item.dataset.open === key)!;
+const cardOf = (page: Page, key: string): FakeElement => page.$('cols').all().find((item) => item.tagName === 'LI' && item.classList.contains('card') && item.dataset.open === key)!;
 const reviewLines = (item: FakeElement): string[] => item.all().filter((node) => node.className === 'meta note' && node.textContent.startsWith('Review:')).map((node) => node.textContent);
 
 test('job card (LR5-1): a waiting job counts the last review\'s comments shown, "Review: N comment(s)"; none at 0, without a review, or while it runs; a click opens the job', async () => {

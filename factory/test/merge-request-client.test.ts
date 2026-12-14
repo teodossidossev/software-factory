@@ -77,8 +77,8 @@ const state = (page: Page, id: string): [boolean, boolean] => {
   return node === null ? [true, true] : [false, node.disabled];
 };
 const missing = (page: Page, id: string): boolean => page.document.getElementById(id) === null;
-// A Needs you card of the Home (#open-home shows it).
-const homeCard = (page: Page, key: string): FakeElement => (page.$('home-needs-list').children as FakeElement[])
+// A card of the Home's groups (#open-home shows it).
+const homeCard = (page: Page, key: string): FakeElement => page.$('home').all()
   .find((item) => item.classList?.contains('card') && item.dataset.open === key)!;
 const cardButtons = (item: FakeElement): string[] => item.all().filter((element) => element.tagName === 'BUTTON' && element.className.startsWith('btn')).map((element) => element.textContent);
 const cardButton = (item: FakeElement, label: string): FakeElement => item.all().find((element) => element.tagName === 'BUTTON' && element.textContent === label)!;
@@ -195,38 +195,32 @@ test('mr client: the actions off name the missing variable; from ready_for_human
   assert.equal(page.$('mr-line').textContent, 'Merge request #2 (open): javascript:alert(1)');
 });
 
-test('mr client: the board\'s job cards carry no merge request action; the Home\'s Needs you cards offer Create merge request… on a branch ready to approve and Merged — archive on a handed-over one; Create opens its confirmation on the job page', async () => {
+test('mr client: the board\'s and the Home\'s job cards carry no merge request action, one button at most; the Home\'s Review opens the Merge request screen and posts nothing', async () => {
   const jobs = [
     job('T-1', 'pushed', { mr: { host: 'github', number: 1, url: URL_1, state: 'open' } }),
     job('T-2', 'ready_for_human_review'),
     job('T-3', 'ready_for_human_review', { mr_host: { host: null, reason: 'the origin URL of the checkout names no GitHub or GitLab repository' } }),
     job('T-4', 'handed_over', { prepared_commit: 'a'.repeat(40) }),
   ];
-  const page = await open(jobs, '');
-  // On the board a job card holds at most one button, and never Create merge request… or Merge….
-  const boardCards = page.$('cols').all().filter((element) => element.classList?.contains('card') && element.dataset.open !== undefined);
-  assert.ok(boardCards.length > 0);
-  for (const item of boardCards) {
-    assert.ok(cardButtons(item).length <= 1, item.dataset.open);
-    assert.deepEqual(cardButtons(item).filter((label) => /^(Create merge request|Merge)…$/.test(label)), [], item.dataset.open);
+  const page = await open(jobs, '#board');
+  // On the board and on the Home a job card holds at most one button, and never Create merge request… or Merge….
+  for (const root of ['cols', 'home']) {
+    const cards = page.$(root).all().filter((element) => element.classList?.contains('card') && element.dataset.open !== undefined);
+    assert.ok(cards.length > 0, root);
+    for (const item of cards) {
+      assert.ok(cardButtons(item).length <= 1, item.dataset.open);
+      assert.deepEqual(cardButtons(item).filter((label) => /^(Create merge request|Merge)…$/.test(label)), [], item.dataset.open);
+    }
   }
 
   page.$('open-home').click();
   await page.flush();
   // A pushed job does not wait for the user: no Home card.
   assert.equal(homeCard(page, 'app/T-1'), undefined);
-  assert.deepEqual(cardButtons(homeCard(page, 'app/T-2')), ['Review the MR and push', 'Create merge request…']);
-  const off = cardButton(homeCard(page, 'app/T-3'), 'Create merge request…');
-  assert.deepEqual([off.disabled, off.getAttribute('title')], [true, 'the origin URL of the checkout names no GitHub or GitLab repository.']);
-  assert.deepEqual(cardButtons(homeCard(page, 'app/T-4')), ['Review the MR and push', 'Create merge request…', 'Merged — archive']);
-
-  cardButton(homeCard(page, 'app/T-2'), 'Create merge request…').click();
+  assert.deepEqual(['app/T-2', 'app/T-3', 'app/T-4'].map((key) => cardButtons(homeCard(page, key))), [['Review'], ['Review'], ['Open the hand-over']]);
+  cardButton(homeCard(page, 'app/T-2'), 'Review').click();
   await page.flush();
-  page.streams.at(-1)!.emit('job', detail(jobs[1]!));
-  await page.flush();
-  assert.deepEqual([page.$('confirm').hidden, page.$('confirm-title').textContent], [false, 'Create merge request app/T-2?']);
-  assert.match(page.$('confirm-text').textContent, /^Pushes branch T-2-demo to origin as Approve does, then opens a merge request on GitHub/);
-  assert.deepEqual([page.$('job').hidden, page.$('drawer').hidden, page.$('confirm').closest('#job') !== null], [false, true, true]);
+  assert.deepEqual([page.$('job').hidden, page.location.hash, page.$('confirm').hidden], [false, '#app/T-2/mr', true]);
   assert.equal(page.requests.filter((request) => request.method === 'POST').length, 0);
 });
 
@@ -779,20 +773,3 @@ test('mr client (SF-139): from another device the page asks for the ticket exact
   assert.deepEqual([posts(local, 'mr-merge').map((request) => request.body), posts(local, 'mr-status').map((request) => request.body)], [['{}'], ['{}']]);
 });
 
-test('mr client (SF-139): a Home card\'s Retry from another device reads confirm_actions from the job\'s detail when the page has none, then asks for the ticket', async () => {
-  const failed = job('T-1', 'needs_human', { error: { code: 'mr_rebase_failed', message: 'Git failed.' } });
-  const page = await open([failed], '', true);
-  page.$('open-home').click();
-  await page.flush();
-  const reads = (): number => page.requests.filter((request) => request.method === 'GET' && request.path === 'api/jobs/app/T-1').length;
-  const before = reads();
-  cardButton(homeCard(page, 'app/T-1'), 'Retry').click();
-  await page.flush();
-  assert.equal(reads(), before + 1);
-  assert.equal(page.$('remote-confirm').hidden, false);
-  assert.equal(posts(page, 'retry').length, 0);
-  type(page, 'remote-confirm-input', 'T-1');
-  page.$('remote-confirm-ok').click();
-  await page.flush();
-  assert.deepEqual(posts(page, 'retry').map((request) => request.body), ['{"confirm":"T-1"}']);
-});

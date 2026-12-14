@@ -16,6 +16,7 @@ import { lastReviewCount, pendingReviewComments, shownLastReview } from './last-
 import { jobLead } from './lead-time.js';
 import { shownSuggestion, waits } from './planner.js';
 import { historyOf, phaseOf, type Progress, progressOf, readSteps } from './progress.js';
+import { LIMIT_RESET_HOLD_REASON } from './queue.js';
 import { readReadyToTest } from './ready-to-test.js';
 import { configDir } from './registry.js';
 import { jobReviewResults } from './review-result-store.js';
@@ -24,7 +25,7 @@ import type { WorkspaceLookup } from './setup-display.js';
 import type { CheckSummary } from './task-check.js';
 import { turnLimitLine } from './turn-limit.js';
 import { mayTouch, parseFrontMatter, taskScope, taskSha256 } from './task-file.js';
-import { type JobFacts, jobActions, NO_FACTS, settleEntries, stopFields } from './stops.js';
+import { type JobFacts, jobActions, NO_FACTS, settleEntries, type StopCode, stopFields } from './stops.js';
 import { jobEngine, runEngine } from './execution/workflow-dispatch.js';
 import { type LandingRecord, type LandingStatus, listLandings, OWNING_STATUSES } from './execution/auto-land.js';
 import { visionPages } from './vision.js';
@@ -137,8 +138,10 @@ async function taskChangedOf(setup: DashboardSetup, job: Job): Promise<boolean |
 // From src/stops.ts: stop_code, stop_kind and stop_group, the canonical row of a needs_human
 // job's stop (null in any other state); actions, the actions the job page shows in order;
 // availability, every action's '' or why it is off. The page renders them and decides no rule.
+// home_user_only: homeUserOnly.
 function jobSummary(job: Job, counts: { files: number; undeclared: number; deleted: number }, mrHost: MrHost, taskChanged: boolean | null, facts: JobFacts, progress: Progress | null) {
   const now = new Date();
+  const stop = stopFields(job, now);
   return {
     workspace: job.workspace, ticket: job.ticket, branch: job.branch, base: job.base, continues: job.continues ?? null, state: job.state,
     iteration: job.iteration, mr_attempts: job.mr_attempts, mr_conflict_turn: job.mr_conflict_turn, updated_at: job.updated_at, created_at: job.created_at,
@@ -146,8 +149,21 @@ function jobSummary(job: Job, counts: { files: number; undeclared: number; delet
     fixes: job.fixes, gate_fixes: job.gate_fixes, gate_tokens: job.gate_tokens, ...counts,
     mr: job.mr, mr_host: mrHost, paused: job.paused ?? null, limit: job.limit ?? null, task_changed: taskChanged, turn_limit: turnLimitLine(job) ?? null,
     handover: job.handover ?? null, handoff_skipped: job.handoff_skipped ?? null, claude_review: claudeReviews(job), progress,
-    ...stopFields(job, now), ...jobActions(job, facts, now),
+    ...stop, ...jobActions(job, facts, now), home_user_only: homeUserOnly(job, stop.stop_code, facts, now),
   };
+}
+
+// The stops a coordinator never answers for the user (docs/adr/0006-workflow-engine.md: accepting
+// risk and a proved quality-floor failure stay the user's): a waiting workflow decision, failed
+// tests or e2e, the workflow's unmet quality floor, and a stop with ledger entries to settle. Home
+// keeps such a needs_human job in Decide even while a connected coordinator owns the workspace's
+// stops; any other stop, or another state, is false. A display rule: sf's commands check their own.
+const USER_ONLY_STOPS: readonly StopCode[] = ['decision_requested', 'tests_failed', 'e2e_failed'];
+function homeUserOnly(job: Job, code: StopCode | null, facts: JobFacts, now: Date): boolean {
+  if (job.state !== 'needs_human') {
+    return false;
+  }
+  return (code !== null && USER_ONLY_STOPS.includes(code)) || job.error?.code === 'workflow_floor_unmet' || settleEntries(job, facts.ledger, now).length > 0;
 }
 
 // A running job's progress (src/progress.ts): the steps file of its worktree, whether the iteration under
@@ -461,6 +477,13 @@ async function plannerWaitingSince(planner: DashboardPlanner | undefined, row: T
   return session === undefined || session.result_of !== undefined ? null : session.waiting_since ?? null;
 }
 
+// Whether the user holds the run queue: held, with a reason that is not the usage limit reset's
+// (queue.ts LIMIT_RESET_HOLD_REASON) nor an automatic landing's ("auto_land:", its own hold or a
+// failure's: src/execution/auto-land-holds.ts). Home's lede says the queue is on hold only then.
+function manualHold(view: { held: boolean; hold_reason: string | null }): boolean {
+  return view.held && view.hold_reason !== LIMIT_RESET_HOLD_REASON && !(view.hold_reason ?? '').startsWith('auto_land:');
+}
+
 // The tickets without a live job, each with the ChatGPT conversation that plans it (the message
 // and the prefilled URL), the tickets it lands after with their states, with the Task
 // checks its last check, and its place in the run queue (queue_position, 1-based or
@@ -469,9 +492,9 @@ async function plannerWaitingSince(planner: DashboardPlanner | undefined, row: T
 // of a start that could not fetch or null); job_lands_after: the same for the
 // tickets with a live job, for the job page's Waits for and the board's Needed by; chains: each
 // chain of parts with an active Task file (src/chains.ts), for the board's line; queue: the run
-// queue's limit, running count, hold and next ticket, with next_text when the resource gate has
-// words for it (null without a queue). planner_waiting_since: since when the ticket's planner
-// session waits for the user's answer (plannerWaitingSince), else null.
+// queue's limit, running count, hold (manual_hold: manualHold) and next ticket, with next_text when
+// the resource gate has words for it (null without a queue). planner_waiting_since: since when the
+// ticket's planner session waits for the user's answer (plannerWaitingSince), else null.
 export async function ticketsPayload(setup: DashboardSetup, checks: DashboardChecks | undefined, queue: DashboardQueue | undefined, planner?: DashboardPlanner) {
   const view = queue === undefined ? undefined : await queue.view();
   const same = (row: TicketRow) => (other: { workspace: string; ticket: string }): boolean => other.workspace === row.workspace && other.ticket === row.ticket;
@@ -495,6 +518,7 @@ export async function ticketsPayload(setup: DashboardSetup, checks: DashboardChe
     tickets, archived: await setup.archivedTickets(lookup), job_lands_after: await setup.jobDependencies(lookup), chains: await setup.chains(lookup),
     queue: view === undefined ? null : {
       max_running: view.max_running, running: view.running, held: view.held, hold_reason: view.hold_reason, next: view.next, on_limit: view.on_limit, limit_hold: view.limit_hold,
+      manual_hold: manualHold(view),
       ...(view.next_text !== undefined ? { next_text: view.next_text } : {}),
     },
   };

@@ -31,8 +31,9 @@ function openStream(): void {
   source.addEventListener('open', healthStreamUp);
   // The health checks: the first event on connect, then one on every status change.
   source.addEventListener('health', (message: MessageEvent<string>) => onHealthEvent(message.data));
-  // The coordinator's state changed (one event on connect too): the board's card reads it (coordinator.js).
-  source.addEventListener('coordinator', () => void readCoordinatorCard());
+  // The coordinator's state changed (one event on every connect too, a reconnect's included): the
+  // Home reads it to tell whether the coordinator is connected (home.js).
+  source.addEventListener('coordinator', () => void readHomeCoordinator());
   source.addEventListener('jobs', (message: MessageEvent<string>) => {
     state.jobs = jobsOf(message.data);
     state.landings = landingsOf(message.data);
@@ -53,6 +54,8 @@ function openStream(): void {
   source.addEventListener('workspaces', (message: MessageEvent<string>) => {
     const data = payload<WorkspacesPayload>(message.data);
     state.workspaces = data.workspaces;
+    // A minute tick's read of api/workspaces that is out now is older than this (home.js).
+    noteWorkspacesEvent();
     // The hand-over default and the morning digest's settings.
     state.wsSettings = { handoff_default: data.handoff_default ?? null, digest: data.digest ?? null };
     renderSetup();
@@ -473,12 +476,16 @@ function init(): void {
   // The worklog's first read: the tab and the settings section show it once it answers.
   void refreshWorklog();
   // "Since when" on the cards moves on by itself, unless the focus is on the board (a redraw
-  // would take it away). The test stand-in has no interval.
+  // would take it away); while the page is visible the workspaces are read again, so the Home
+  // follows auto_land in the registry (home.js). The test stand-in has no interval.
   if (typeof setInterval === 'function') {
     setInterval(() => {
       // The Merge requests page's read age: its text only, whatever has the focus.
       if (ui.screen === 'merge-requests') {
         tickMergeRequestAge();
+      }
+      if (document.visibilityState !== 'hidden') {
+        void refreshWorkspaces();
       }
       if (!byId('board').contains(document.activeElement)) {
         renderBoard();

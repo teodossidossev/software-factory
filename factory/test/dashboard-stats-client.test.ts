@@ -182,7 +182,7 @@ test('stats client: More and the page select open #stats; the top bar moves into
   assert.equal(board.document.activeElement, periodButton(board, 30));
   board.key('Escape');
   await board.flush();
-  assert.deepEqual([root(board).hidden, board.$('board').hidden, board.location.hash], [true, false, '#']);
+  assert.deepEqual([root(board).hidden, board.$('board').hidden, board.location.hash], [true, false, '#board']);
   assert.equal(bar.parentElement, board.$('board'));
   assert.equal(board.$('board').children.indexOf(bar) + 1, board.$('board').children.indexOf(board.$('board-hint')));
   assert.deepEqual(['open-board', 'open-more', 'open-stats'].map((id) => board.$(id).getAttribute('aria-current')), ['page', null, null]);
@@ -233,7 +233,7 @@ test('stats client: #stats opens directly with 30 days focused; the period and t
   assert.doesNotMatch(view(page).textContent, /anonymi/);
 });
 
-test('stats client: loading, a failed read with Retry, "No jobs yet"; Escape on the page goes back; the job, ticket, digest and board pages hide #stats', async () => {
+test('stats client: loading, a failed read with Retry, "No jobs yet"; Escape goes back to the Board; the job, ticket, digest, Board and Home pages hide #stats', async () => {
   const page = await openPage('#stats');
   statsReads(page)[0]!.respond(500, '');
   await page.flush();
@@ -252,9 +252,9 @@ test('stats client: loading, a failed read with Retry, "No jobs yet"; Escape on 
   assert.equal(root(page).hidden, false);
   periodButton(page, 30).focus();
   page.key('Escape');
-  assert.deepEqual([root(page).hidden, page.$('board').hidden, page.location.hash], [true, false, '#']);
+  assert.deepEqual([root(page).hidden, page.$('board').hidden, page.location.hash], [true, false, '#board']);
 
-  for (const [hash, shown] of [['#app/T-1', 'job'], ['#app/P-1/ticket', 'ticket'], ['#digest', 'digest'], ['', 'board']] as const) {
+  for (const [hash, shown] of [['#app/T-1', 'job'], ['#app/P-1/ticket', 'ticket'], ['#digest', 'digest'], ['#board', 'cols'], ['', 'home']] as const) {
     page.location.hash = '#stats';
     page.window.dispatch('hashchange');
     await page.flush();

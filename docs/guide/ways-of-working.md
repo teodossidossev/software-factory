@@ -116,8 +116,12 @@ tokens and `auth.env` values are never printed, and the dashboard URL is shown a
 
 ### Zen: what landed today
 
-The coordinator's status shows on the Home, beside Needs you. Zen's lamps sit at the right end of
-the board's Landed today heading and show how many Tasks landed today.
+The Home opens first and shows what waits for you, grouped by what it needs: Decide, Review, In
+your checkout and Parked, with Today in the factory beside them. While the coordinator is
+connected (its status at most 2 hours old), the Home leaves the stops of the `auto_land` workspace
+to it; a stop only you decide stays. Zen's lamps sit at the right end of the board's Landed today
+heading and show how many Tasks landed today, counted from the same landing rows as the Home's
+Today in the factory.
 
 <img src="img/zen-rest.svg" alt="Zen with nothing landed today" width="120"> <img src="img/zen-speaking-6.svg" alt="Zen, the lamps spelling 6" width="120"> <img src="img/zen-speaking-9.svg" alt="Zen, the lamps spelling 9" width="120">
 

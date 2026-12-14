@@ -117,8 +117,9 @@ test('dashboard: token, static files with the security headers, 404 and 405 with
     // after workflow-view.js; SF-411: the Workflow page's Planning band, workflow-planning.js, right
     // after workflow-graph.js; SF-416: the rail replaces the graph, workflow-graph.js gone, so
     // workflow-planning.js comes right after goals.js; SF-421: Zen's lamps, zen.js, right after
-    // header.js, and the board's cards, board-cards.js, right after board.js).
-    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'pin-selector.js', 'job-screens.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'coordinator.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'goals.js', 'workflow-planning.js', 'workflow-view.js', 'workflow-editor.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'engine.js', 'skills.js', 'health.js', 'pins.js', 'main.js']);
+    // header.js, and the board's cards, board-cards.js, right after board.js; SF-423: the Coordinator
+    // card goes, coordinator.js with it).
+    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'pin-selector.js', 'job-screens.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'goals.js', 'workflow-planning.js', 'workflow-view.js', 'workflow-editor.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'engine.js', 'skills.js', 'health.js', 'pins.js', 'main.js']);
     // SF-136: every script of DASHBOARD_SCRIPTS is served as JavaScript, each with its own text (its
     // header names it); SF-137: none is longer than 2,500 lines.
     for (const file of DASHBOARD_SCRIPTS) {
@@ -246,7 +247,7 @@ test('dashboard (SF-153): GET api/health is the checks\' last result; the stream
   });
 });
 
-test('dashboard: GET api/coordinator answers the coordinator\'s file (empty without) and the jobs landed today; no write route but POST api/coordinator/request; the stream sends coordinator on connect and on coordinatorChanged', async () => {
+test('dashboard: GET api/coordinator answers the coordinator\'s file (empty without), never a count of landed jobs; no write route but POST api/coordinator/request; the stream sends coordinator on connect and on coordinatorChanged', async () => {
   await withDashboard('dash-coordinator', fakeActions(), async (dashboard, { state, jobs, job }) => {
     const base = dashboard.url;
     const read = async (): Promise<unknown> => {
@@ -254,7 +255,7 @@ test('dashboard: GET api/coordinator answers the coordinator\'s file (empty with
       assert.deepEqual([reply.status, reply.headers['content-type'], reply.headers['content-security-policy']], [200, 'application/json; charset=utf-8', CSP]);
       return JSON.parse(reply.body);
     };
-    assert.deepEqual(await read(), { version: 1, status: null, questions: [], link: null, next_question: 1, status_requested_at: null, landed_today: 0 });
+    assert.deepEqual(await read(), { version: 1, status: null, questions: [], link: null, next_question: 1, status_requested_at: null });
     await setStatus(state, 'Planning SF-210', new Date('2026-11-13T09:00:00.000Z'));
     await askQuestion(state, 'Merge <b>SF-204</b> first?', new Date('2026-11-13T09:01:00.000Z'));
     await setLink(state, 'https://claude.ai/chat/abc');
@@ -263,13 +264,13 @@ test('dashboard: GET api/coordinator answers the coordinator\'s file (empty with
       questions: [{ id: 'q1', text: 'Merge <b>SF-204</b> first?', at: '2026-11-13T09:01:00.000Z' }], link: 'https://claude.ai/chat/abc', next_question: 2,
       status_requested_at: null,
     };
-    assert.deepEqual(await read(), { ...filled, landed_today: 0 });
-    // A job merged a minute ago (not before local midnight, so the test holds just after it).
-    const now = new Date();
-    const merged = new Date(Math.max(now.getTime() - 60_000, new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime())).toISOString();
+    assert.deepEqual(await read(), filled);
+    // A job merged a minute ago: the answer stays the state alone (Home and Zen count the landings
+    // from the jobs payload).
+    const merged = new Date(Date.now() - 60_000).toISOString();
     await jobs.write({ ...job, ticket: 'T-2', branch: 'T-2', state: 'pushed', updated_at: merged, mr: { host: 'github', number: 2, url: 'https://example.invalid/pull/2', state: 'merged' } });
     await jobs.appendEvent('app', 'T-2', { ts: merged, iteration: 1, type: 'merge_request', action: 'merged', host: 'github', number: 2, url: 'https://example.invalid/pull/2', mr_state: 'merged' });
-    assert.deepEqual(await read(), { ...filled, landed_today: 1 });
+    assert.deepEqual(await read(), filled);
     // No route but POST api/coordinator/request writes it (its test follows).
     for (const path of ['api/coordinator', 'api/coordinator/status', 'api/coordinator/ask', 'api/coordinator/link']) {
       for (const method of ['POST', 'PUT', 'DELETE'] as const) {
@@ -279,21 +280,16 @@ test('dashboard: GET api/coordinator answers the coordinator\'s file (empty with
     }
     assert.equal((await readCoordinator(state)).questions.length, 1);
     // A question about a ticket, and an answered one: the card holds the open questions as
-    // {id, text, at} only, never their ticket, and no receipt, with or without landed_today.
+    // {id, text, at} only, never their ticket, and no receipt.
     await saveRegistry({ workspaces: { app: { read_checkout: '/srv/app' } } }, join(state, 'config'));
     await askQuestion(state, 'Split SF-9?', new Date('2026-11-13T09:02:00.000Z'), { workspace: 'app', ticket: 'SF-9', configDir: join(state, 'config') });
     await askQuestion(state, 'Answered soon?', new Date('2026-11-13T09:03:00.000Z'), { workspace: 'app', ticket: 'SF-8', configDir: join(state, 'config') });
     await answerQuestion(state, 'q3', new Date('2026-11-13T09:04:00.000Z'));
     assert.equal((await readCoordinator(state)).answered_questions.length, 1);
     const card = { ...filled, questions: [...filled.questions, { id: 'q2', text: 'Split SF-9?', at: '2026-11-13T09:02:00.000Z' }], next_question: 4 };
-    assert.deepEqual(await read(), { ...card, landed_today: 1 });
-    const failing = { listAll: async () => { throw new Error('unreadable'); } } as unknown as JobStore;
-    const errorMock = mock.method(console, 'error', () => undefined);
-    try {
-      assert.deepEqual(await coordinatorView(state, failing), card);
-    } finally {
-      errorMock.mock.restore();
-    }
+    assert.deepEqual(await read(), card);
+    // The view reads the state directory alone.
+    assert.deepEqual(await coordinatorView(state), card);
     await answerQuestion(state, 'q2');
     assert.deepEqual([(await fetchRaw(new URL('api/coordinator?x=1', base))).status, (await fetchRaw(new URL('api/coordinator/x', base))).status], [404, 404]);
     const stream = await openStream(new URL('api/stream', base));
@@ -1153,6 +1149,8 @@ test('dashboard (SF-129): api/jobs and the detail carry the stop\'s canonical ro
     const detail = JSON.parse((await fetchRaw(new URL('api/jobs/app/T-1', base))).body);
     assert.deepEqual([detail.job.stop_code, detail.job.actions, detail.job.availability], [row.stop_code, row.actions, row.availability]);
     assert.deepEqual(detail.settle_ids, ['R2', 'R3']);
+    // Entries to settle make the stop the user's alone (the Home keeps it in Decide).
+    assert.deepEqual([row.home_user_only, detail.job.home_user_only], [true, true]);
 
     // An alias resolves to its row; the failed job has no stop and Restart and Archive, no primary.
     await jobs.write({ ...job, state: 'needs_human', updated_at: at, error: { code: 'mr_rebase_failed', message: 'Git failed.' } });
@@ -1164,7 +1162,72 @@ test('dashboard (SF-129): api/jobs and the detail carry the stop\'s canonical ro
       { action: 'restart', label: 'Restart…', primary: false, danger: false }, { action: 'archive', label: 'Archive', primary: false, danger: false },
     ]]);
     assert.deepEqual(JSON.parse((await fetchRaw(new URL('api/jobs/app/T-1', base))).body).settle_ids, []);
+    assert.deepEqual([stopped.home_user_only, failed.home_user_only], [false, false]);
   });
+});
+
+test('dashboard (SF-423): home_user_only marks the stops only the user decides, on both engines: a waiting decision, failed tests or e2e, the unmet quality floor, ledger entries to settle; no other stop or state', async () => {
+  await withDashboard('dash-home-user-only', fakeActions(), async (dashboard, { jobs, job }) => {
+    const base = dashboard.url;
+    const at = '2026-11-01T10:06:00.000Z';
+    const entry = (id: string, status: string) => ({
+      id, iteration: 1, reviewer: 'claude', severity: 'major' as const, path: 'README.md', problem: 'P.', expected: 'E.', status: status as 'open',
+      response: '', evidence: '', reopened: 0, asked: 1, caused_by: '', dispute: null, settled: null,
+    });
+    const row = async (): Promise<Record<string, unknown>> => JSON.parse((await fetchRaw(new URL('api/jobs', base))).body).jobs.find((candidate: Job) => candidate.ticket === 'T-1');
+    const cases: Array<[string, boolean]> = [
+      ['decision_requested', true], ['tests_failed', true], ['e2e_failed', true], ['workflow_floor_unmet', true],
+      // A review cap with a Fix or Say path, an error and an unknown code follow the ordinary ownership.
+      ['gate_rounds', false], ['iteration_limit', false], ['max_turns', false], ['mr_failed', false], ['tests_unavailable', false], ['odd_code', false],
+    ];
+    for (const engine of ['classic', 'workflow'] as const) {
+      for (const [code, userOnly] of cases) {
+        await jobs.write({ ...job, state: 'needs_human', updated_at: at, engine, error: { code, message: 'Stopped.' } });
+        assert.equal((await row()).home_user_only, userOnly, `${engine} ${code}`);
+      }
+      // Ledger entries to settle on a row the user settles in: the user's; none to settle: not.
+      await jobs.write({ ...job, state: 'needs_human', updated_at: at, engine, error: { code: 'review_disputed', message: 'Disputed.' } });
+      await jobs.writeLedger('app', 'T-1', [entry('R1', 'open'), entry('R2', 'fixed')]);
+      assert.equal((await row()).home_user_only, false, engine);
+      await jobs.writeLedger('app', 'T-1', [entry('R1', 'contested')]);
+      assert.equal((await row()).home_user_only, true, engine);
+      // The same code outside a stop: never.
+      await jobs.write({ ...job, state: 'aborted', updated_at: at, engine, error: { code: 'tests_failed', message: 'Stopped.' } });
+      assert.equal((await row()).home_user_only, false, engine);
+      await jobs.writeLedger('app', 'T-1', []);
+    }
+  });
+});
+
+test('dashboard (SF-423): the workspaces payload carries auto_land only for the opted-in factory workspace, read from the registry at each call; the tickets payload\'s manual_hold is true only for the user\'s hold, limit_hold apart', async () => {
+  const { Setup } = await import('../src/setup.js');
+  const { ownHold } = await import('../src/execution/auto-land-holds.js');
+  const { LIMIT_RESET_HOLD_REASON } = await import('../src/queue.js');
+  const { ticketsPayload, workspacesPayload } = await import('../src/dashboard-payloads.js');
+  await withConfigDir('dash-auto-land-row', async (config) => {
+    const state = join(temp, 'dash-auto-land-state');
+    await mkdir(state, { recursive: true });
+    const setup = new Setup({ configDir: config, jobs: new JobStore(join(state, 'jobs')), exclusive: (work) => work({} as never), handoffDefault: 'off' });
+    const flags = async (): Promise<Array<[string, unknown]>> => (await workspacesPayload(setup, state)).workspaces.map((row) => [row.name, 'auto_land' in row ? row.auto_land : 'absent']);
+    await saveRegistry({ workspaces: { 'software-factory': { read_checkout: join(temp, 's'), auto_land: true }, app: { read_checkout: join(temp, 'a') } } }, config);
+    assert.deepEqual(await flags(), [['app', 'absent'], ['software-factory', true]]);
+    await saveRegistry({ workspaces: { 'software-factory': { read_checkout: join(temp, 's') }, app: { read_checkout: join(temp, 'a') } } }, config);
+    assert.deepEqual(await flags(), [['app', 'absent'], ['software-factory', 'absent']]);
+    await saveRegistry({ workspaces: { 'software-factory': { read_checkout: join(temp, 's'), auto_land: false }, app: { read_checkout: join(temp, 'a') } } }, config);
+    assert.deepEqual(await flags(), [['app', 'absent'], ['software-factory', 'absent']]);
+  });
+  const view = { max_running: 2, running: 0, on_limit: 'resume-then-queue' as const, entries: [], errors: [], next: null };
+  const own = ownHold({ key: { workspace: 'software-factory', ticket: 'SF-1', iteration: 1, created_at: '2026-12-01T10:00:00.000Z' } } as never, 'a'.repeat(40));
+  const cases: Array<[boolean, string | null, boolean]> = [
+    [false, null, false], [true, null, true], [true, 'Wait for the release', true], [true, LIMIT_RESET_HOLD_REASON, false],
+    [true, own, false], [true, 'auto_land:software-factory/SF-1 The update failed: smoke_failed', false], [true, 'auto_landing later', true],
+  ];
+  const limit = { parked: 2, resets_at: '2026-12-01T12:00:00.000Z' };
+  for (const [held, reason, manual] of cases) {
+    const queue = { view: async () => ({ ...view, held, hold_reason: reason, limit_hold: limit }) } as never;
+    const payload = await ticketsPayload(fakeSetup(), undefined, queue);
+    assert.deepEqual([payload.queue?.manual_hold, payload.queue?.limit_hold, payload.queue?.hold_reason], [manual, limit, reason], String(reason));
+  }
 });
 
 test('dashboard: jobs, job detail, report, patch and mr endpoints; bad names are 404', async () => {
@@ -1174,7 +1237,7 @@ test('dashboard: jobs, job detail, report, patch and mr endpoints; bad names are
     assert.equal(list.headers['content-type'], 'application/json; charset=utf-8');
     const { jobs: all } = JSON.parse(list.body);
     assert.deepEqual(all.map((job: Job) => [job.ticket, job.state]), [['T-0', 'failed'], ['T-1', 'awaiting_review']]);
-    assert.deepEqual(Object.keys(all[1]).sort(), ['actions', 'availability', 'base', 'branch', 'claude_review', 'continues', 'cost_usd', 'created_at', 'deleted', 'error', 'files', 'fixes', 'gate', 'gate_fixes', 'gate_tokens', 'handoff_skipped', 'handover', 'iteration', 'landing', 'last_review', 'limit', 'merged', 'mr', 'mr_attempts', 'mr_conflict_turn', 'mr_host', 'now', 'paused', 'pending_review_comments', 'planner', 'prepared_commit', 'progress', 'review', 'review_ended_at', 'state', 'stop', 'stop_code', 'stop_group', 'stop_kind', 'task_changed', 'ticket', 'title', 'tool_calls', 'turn_limit', 'undeclared', 'updated_at', 'workspace', 'worktree']);
+    assert.deepEqual(Object.keys(all[1]).sort(), ['actions', 'availability', 'base', 'branch', 'claude_review', 'continues', 'cost_usd', 'created_at', 'deleted', 'error', 'files', 'fixes', 'gate', 'gate_fixes', 'gate_tokens', 'handoff_skipped', 'handover', 'home_user_only', 'iteration', 'landing', 'last_review', 'limit', 'merged', 'mr', 'mr_attempts', 'mr_conflict_turn', 'mr_host', 'now', 'paused', 'pending_review_comments', 'planner', 'prepared_commit', 'progress', 'review', 'review_ended_at', 'state', 'stop', 'stop_code', 'stop_group', 'stop_kind', 'task_changed', 'ticket', 'title', 'tool_calls', 'turn_limit', 'undeclared', 'updated_at', 'workspace', 'worktree']);
     // No last review: none in either row (SF-309-3).
     assert.deepEqual(all.map((job: Record<string, unknown>) => job.last_review), [null, null]);
     assert.deepEqual(all.map((job: Record<string, unknown>) => [job.merged, job.pending_review_comments, job.landing]), [[false, 0, null], [false, 0, null]]);

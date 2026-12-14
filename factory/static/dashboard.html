@@ -19,7 +19,6 @@
   <script src="zen.js" defer></script>
   <script src="board.js" defer></script>
   <script src="board-cards.js" defer></script>
-  <script src="coordinator.js" defer></script>
   <script src="routing.js" defer></script>
   <script src="home.js" defer></script>
   <script src="ticket-page.js" defer></script>
@@ -46,15 +45,15 @@
     <!-- A card's Copy the message for the planner, where the clipboard cannot be written: the text to select. -->
     <textarea id="card-copy-text" class="copy-fallback" rows="1" readonly aria-label="The message for the planner" hidden></textarea>
     <!-- The top bar of the two main views, the home (#home) and the board (#cols) (web/header.ts):
-         Home with what needs you, Board, Settings (the Workspaces drawer), More (the other pages),
+         Home with what waits for you, Board, Settings (the Workspaces drawer), More (the other pages),
          the health dot (web/health.ts), the workspace filter and New ticket; one row from 1100 px,
          a second row with the page and workspace selects below. The Stats page carries it while
          it is shown. -->
     <header class="topbar" id="topbar">
       <h1 class="brand"><img src="favicon.svg" alt="" width="20" height="20"><span class="bname">Software Factory</span></h1>
       <nav class="tabs" aria-label="Pages">
-        <button id="open-home" type="button" class="tab">Home <span id="home-count" class="count you" hidden></span></button>
-        <button id="open-board" type="button" class="tab" aria-current="page">Board</button>
+        <button id="open-home" type="button" class="tab" aria-current="page">Home <span id="home-count" class="count you" hidden></span></button>
+        <button id="open-board" type="button" class="tab">Board</button>
         <button id="open-settings" type="button" class="tab">Settings</button>
         <span class="navwrap" id="more-wrap">
           <button id="open-more" type="button" class="tab" aria-haspopup="menu" aria-expanded="false" aria-controls="more-menu">More</button>
@@ -90,16 +89,40 @@
       <button id="open-new-ticket" type="button" class="btn primary">New ticket</button>
     </header>
     <p id="board-hint" class="bhint" hidden></p>
-    <!-- The home (home.js): what needs you, oldest first, and the Coordinator feed (coordinator.js). -->
-    <div id="home" hidden>
-      <section id="home-needs" class="hm-needs" aria-labelledby="home-needs-title">
-        <h2 id="home-needs-title">Needs you <span class="n" id="home-needs-count"></span> <span class="hm-sub">oldest first</span></h2>
-        <ul id="home-needs-list" class="hm-list"></ul>
-      </section>
-      <section id="coord" class="coord" aria-label="Coordinator" hidden></section>
+    <!-- The Home (home.js), the view of an empty hash: what waits for you, grouped by the action it
+         needs (Decide, Review, In your checkout, Parked), each oldest first, and Today in the factory. -->
+    <div id="home">
+      <div class="hm-head">
+        <h2 id="home-title" tabindex="-1">Nothing waits for you</h2>
+        <p id="home-lede" class="hm-lede"></p>
+      </div>
+      <div class="hm-groups">
+        <section id="home-decide" class="hm-group" aria-labelledby="home-decide-title">
+          <h3 id="home-decide-title">Decide <span class="n" id="home-decide-count"></span></h3>
+          <ul id="home-decide-list" class="hm-list"></ul>
+        </section>
+        <section id="home-review" class="hm-group" aria-labelledby="home-review-title" hidden>
+          <h3 id="home-review-title">Review <span class="n" id="home-review-count"></span></h3>
+          <ul id="home-review-list" class="hm-list"></ul>
+        </section>
+        <section id="home-checkout" class="hm-group" aria-labelledby="home-checkout-title" hidden>
+          <h3 id="home-checkout-title">In your checkout <span class="n" id="home-checkout-count"></span></h3>
+          <ul id="home-checkout-list" class="hm-list"></ul>
+        </section>
+        <section id="home-parked" class="hm-group" aria-labelledby="home-parked-title" hidden>
+          <h3 id="home-parked-title">Parked <span class="n" id="home-parked-count"></span></h3>
+          <ul id="home-parked-list" class="hm-list"></ul>
+        </section>
+      </div>
+      <aside id="home-today" class="hm-today" aria-labelledby="home-today-title">
+        <h3 id="home-today-title">Today in the factory</h3>
+        <ul id="home-today-list"></ul>
+        <a id="home-open-board" href="#board">Open the Board</a>
+      </aside>
     </div>
     <!-- The board (board.js): the search, then Waiting, Working, Needs you and Landed today. -->
-    <div id="cols">
+    <div id="cols" hidden>
+      <h2 id="board-title" class="sr-only" tabindex="-1">Board</h2>
       <div class="bbar">
         <input id="board-search" type="search" class="bsearch" placeholder="Search keys and titles" aria-label="Search the board by key or title (/)" autocomplete="off" spellcheck="false">
       </div>

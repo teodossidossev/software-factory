@@ -100,8 +100,9 @@ test('job client: the hash opens the job as its full page on the Stream; a hash 
   assert.equal(page.streams.at(-1)!.url, 'api/stream?job=app%2FT-2&from=0');
   assert.equal(t1(page).textContent, 'T-2appOther');
 
+  // A job opened by its link goes back to the Home, the first view.
   (page.$('jhead').children[0] as FakeElement).click();
-  assert.deepEqual([page.$('job').hidden, page.$('board').hidden, page.location.hash], [true, false, '#']);
+  assert.deepEqual([page.$('job').hidden, page.$('board').hidden, page.$('home').hidden, page.location.hash], [true, false, false, '#home']);
 });
 
 test('job client: the header for each state: the sentence with its dot, the iteration from shownIteration, the cost, the elapsed time and the branch', async () => {
@@ -189,7 +190,7 @@ test('job client: the switch: Stream (s), Changes (N) (c), Merge request (m), ar
   page.key('Escape');
   assert.deepEqual(shownScreens(page), ['scrStream']);
   page.key('Escape');
-  assert.deepEqual([page.$('job').hidden, page.location.hash], [true, '#']);
+  assert.deepEqual([page.$('job').hidden, page.location.hash], [true, '#home']);
 });
 
 // SF-079: the Changes screen replaced the old Changes view: none of its elements is left, and the

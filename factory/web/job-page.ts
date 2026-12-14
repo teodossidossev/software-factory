@@ -35,7 +35,7 @@ function keepFocus(container: HTMLElement, work: () => void): void {
   }
 }
 
-// ← Board (Esc), the key, the title and the code of a stop; the switch Stream (s), Changes (N) (c)
+// ← Home or ← Board (Esc), the key, the title and the code of a stop; the switch Stream (s), Changes (N) (c)
 // and Merge request (m); the sentence with the state's dot, the iteration, the cost, the time and
 // the branch, which copies its checkout command.
 function renderHead(): void {
@@ -46,8 +46,9 @@ function renderHead(): void {
     return;
   }
   byId('job').className = `st-${job.state}`;
-  const backButton = button('btn back', '← Board', { back: '' });
-  backButton.setAttribute('title', 'Back to the board (Esc)');
+  // Back goes to the main view that opened the job (home.js back).
+  const backButton = button('btn back', ui.main === 'home' ? '← Home' : '← Board', { back: '' });
+  backButton.setAttribute('title', `Back to the ${ui.main === 'home' ? 'Home' : 'board'} (Esc)`);
   const t1 = el('div', 't1');
   const title = el('span', 'title', titleOf(job));
   title.setAttribute('title', titleOf(job));

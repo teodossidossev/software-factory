@@ -54,7 +54,7 @@ bin/sf workflow engine <workspace> workflow --yes --inspection-sha256 <sha256> -
 bin/sf workflow engine <workspace> classic   # roll back at once; runs without sf serve too
 bin/sf skills                     # the installed skills and which agent role uses each (section The agents' skills); needs sf serve
 bin/sf skills set <role> <skill> on|off  # switch an installed skill on or off for an agent role; jobs started afterwards use it; needs sf serve
-bin/sf coordinator                # the coordinator's state on the Home's Coordinator card (section Coordinator card): status, open questions with their ids, the chat's link; needs sf serve
+bin/sf coordinator                # the coordinator's state (section Coordinator state; the Home reads it to tell whether the coordinator is connected): status, open questions with their ids, the chat's link; needs sf serve
 bin/sf coordinator status [text...] [--clear]  # what the coordinator does now (at most 2,000 characters, too_long beyond), with the time: several lines in one quoted argument, "- " lines a list; -- before a text that starts with "-"; --clear removes it; needs sf serve
 bin/sf coordinator ask <text...>  # a question that waits for the user's answer (at most 1,000 characters, 10 open: too_many_questions); prints its id, q1, q2, ...; needs sf serve
 bin/sf coordinator answered <id>  # take the answered question off the card (unknown_question for an id not open); needs sf serve
@@ -4718,9 +4718,8 @@ file). The result is `{state, branch, archived}` (`state` `pushed`). Any other s
 `invalid_state` ("Merged — archive needs a handed-over or pushed job; it is <state>."). The user's
 branch, commits and edits in the checkout are not touched, nor any branch or commit, local or on
 origin. When the Archive fails after the mark, the job stays `pushed` with its `merged_on_target`,
-the error is the answer, and a second Merged — archive archives it. The Home's card of a
-handed-over job shows **Merged — archive**, the job page's hand-over panel and a pushed job's
-action row too; the button is confirmed in place: a first click arms it
+the error is the answer, and a second Merged — archive archives it. The job page's hand-over
+panel shows **Merged — archive**, and a pushed job's action row too; the button is confirmed in place: a first click arms it
 ("Click again to archive", primary), a second click on it posts; 4 s after the first click it is
 disarmed. One button is armed at a time. On the remote port the second click asks for the ticket.
 
@@ -5195,10 +5194,11 @@ steps:
 (`docs/design/dashboard-v3/`, ported from its prototype: the same CSS, light and dark by the system,
 the same markup and keys), with four columns and one next step on each card (`web/DESIGN.md`). The
 top bar (`web/header.ts`, SF-160) is one 48 px row from 1100 px: the favicon and "Software
-Factory"; *Home* (the home, section Home, SF-226) with the count of what needs the user, hidden at
-0: the jobs in `needs_human`, `ready_for_human_review` or `handed_over` (not one the factory lands by
-itself) and the plans whose planner waits for an answer, of every workspace whatever the filter (the
-page title is `(N) Software Factory` while N is not 0); *Board* (the tab of the main view shown is
+Factory"; *Home* (the Home, section Home, SF-226, SF-423) with the count of what waits for the
+user, hidden at 0: what the Home's Decide, Review and In your checkout hold in every workspace
+whatever the filter; the page title is `(N) Software Factory` while N, the board's count of Needs
+you, is not 0 (the jobs in `needs_human`, `ready_for_human_review` or `handed_over`, not one the
+factory lands by itself, and the plans whose planner waits for an answer); *Board* (the tab of the main view shown is
 current); *Settings*, which opens the Workspaces drawer, whose panel links the Workflow and Skills
 pages; *More*, a menu of *Goals*, *Stats*, *Digest* and, while the worklog is on, *Worklog*, each
 with a line on what it shows (Arrow Down and Up move in it; Escape or a click outside closes it);
@@ -5411,8 +5411,8 @@ search sits above one list, Needs you first, then Working, Waiting and Landed to
 
 **The stop table.** A stop is a **decision** (the factory needs the user's choice; nothing failed:
 never red, never "Stopped") or an **error** (its reason in red). The board's Needs you card shows
-the reason with *Open the decision* or *Restart or archive*; the Home's card the sentence and the
-button of the table below; the job's page (SF-078) says the sentence in its header, its stop block
+the reason with *Open the decision* or *Restart or archive*, and the Home's Decide card the same;
+the job's page (SF-078) says the sentence in its header, its stop block
 and its composer.
 One table on the server decides each stop (SF-129, `STOPS` in `src/stops.ts`, section Jobs): its
 kind, the codes that share it, its group, its settlement and its actions; the page renders what
@@ -5502,16 +5502,16 @@ entries with *Accept risk* / *Must fix* are the detail's `settle_ids`: the escal
 ones (those `sf settle` takes) at a stop whose row has a settlement (`escalated`,
 `review_disputed`, `review_churn`).
 
-**Full pages.** One view shows at a time: a main view under the top bar, the home (`#home`,
-section Home) or the board (the empty hash, or `#board?ws=<name>&q=<text>` with a filter or a
+**Full pages.** One view shows at a time: a main view under the top bar, the Home (the empty hash
+or `#home`, section Home) or the board (`#board`, or `#board?ws=<name>&q=<text>` with a filter or a
 search), a job's page or a planned ticket's page; the
 URL hash says which, and the browser's Back and Forward move between them: `#<workspace>/<ticket>`
 is the job's page on its Stream (today's job links keep working), `#<workspace>/<ticket>/changes`
 and `/mr` the same page on its Changes or Merge request screen, and `#<workspace>/<ticket>/ticket`
 the planned ticket's page (SF-081, below). A hash for a job or
-ticket the board does not have shows the board. A click on a job card opens its page (below); the
+ticket the board does not have shows the Home. A click on a job card opens its page (below); the
 stream follows that job. A job that leaves the board (its ticket archived or deleted) goes back to
-the board. **Keys** on the board: `j` and `k` move between the cards, Enter opens the focused card
+the main view that opened it. **Keys** on the board: `j` and `k` move between the cards, Enter opens the focused card
 (a queued row expands or folds), `/` puts the focus in the search (on the home `j`, `k` and Enter
 the same between its cards; Escape there goes nowhere);
 on a job's page `s`, `c` and `m` switch to the Stream, Changes and Merge request, and on the Stream
@@ -5838,8 +5838,7 @@ error, so the user accepts them knowingly). The merge request (SF-048) has Creat
 (`sf mr create`; its confirmation shows the title, the host and the target branch, and from
 `ready_for_human_review` says the branch is pushed first), Merge (`sf mr merge`; its confirmation
 names the number and the target branch) and Refresh MR status (`sf mr status`) in the composer,
-with the merge request's link; the Home's cards offer Create merge request… next to their primary
-button (it opens the job's page with its confirmation). Without the
+with the merge request's link. Without the
 token for the workspace's host the buttons stay off and the reason names the missing variable.
 Approve stays for users who open merge requests themselves. Each is one deliberate click;
 approve (and Push again), abort, restart, accept (and Skip), Simplify, Create merge request, Merge
@@ -5916,18 +5915,18 @@ naming the type, when a type of `web/types.d.ts` has neither.
   comments by kind, Send, Send chosen, Dismiss and Dismiss all), drawn again only when what it shows
   changed.
 - `stop-words.js`: the words of each stop for the cards and the job page (`STOPS`), and their helpers.
-- `header.js`: the top bar of the home and the board: Home with what needs you, the pages, Settings,
+- `header.js`: the top bar of the Home and the board: Home with what waits for you, the pages, Settings,
   the More menu, the workspace filter, and the run queue's controls in Waiting's heading (the run
   limit, Hold or Release, the reset rule).
 - `zen.js`: Zen's lamps in Landed today's heading, which spell the count of today's landings; it
-  reads nothing, board.js passes the count.
+  reads nothing, board.js passes the count of the landing rows.
 - `board.js`: the board's columns and groups, the search and the landings, workspaces and
-  dependencies, the Waiting rows and the queue's moves, the Home's cards, the toast.
+  dependencies, the Waiting rows and the queue's moves, the toast.
 - `board-cards.js`: the board's job cards and plan cards (Working, Needs you, Stopped, Pushed) and
   Start now…'s words.
-- `coordinator.js`: the Coordinator card on the Home (section Coordinator card), read-only.
 - `routing.js`: the view shown, routing, the delegated click, input, change and key handlers.
-- `home.js`: the two main views (`showMain`, `back`) and the home (section Home): Needs you.
+- `home.js`: the two main views (`showMain`, `back`) and the Home (section Home): its groups, the
+  coordinator's connection, Today in the factory.
 - `ticket-page.js`: Markdown preview, the planned ticket page, a ticket's images.
 - `planner.js`: the planned ticket page's planner session: its lines in the Planning conversation
   card and its link in the header, Start the planner, End, and its read every 10 s while it runs.
@@ -5963,7 +5962,7 @@ POST (anything else `405` with `Allow: GET, POST`):
 | `api/digests` | `{running, digests: [{id, trigger, period, ended_at, counts: {landed, live_branches, impact}, cost_usd, error}]}`, newest first (SF-103); the counts from the Git data, never from the model; 404 without the digest (in-process dashboards) |
 | `api/digests/<id>` | the stored record `digest/<id>.json` (SF-103); an unknown id or any query is an empty 404 |
 | `api/pins` | the dashboard's pins (section Pins), `pins.json` read as `sf pins` reads it: `{pins: [{id, route, selector, text, rect: {x, y, w, h, vw, vh}, note, url?, at, resolved}]}` (`url`, with `route` `""`, only on a pin of another page), every stored pin in id order, open and resolved; any query is an empty 404; `409 pins_unreadable` for a file that is not JSON or not this shape |
-| `api/coordinator` | the coordinator's state, `coordinator.json` read as `sf coordinator` reads it (section Coordinator card): `{version, status: {text, at} \| null, questions: [{id, text, at}], link, next_question, status_requested_at, landed_today}`; any query is an empty 404; written by `sf coordinator` and, for `status_requested_at` only, by `POST api/coordinator/request`; `landed_today` is not stored but counted at each read (`src/digest-jobs.ts` `landedToday`): the jobs of every workspace, current and archived, pushed with their merge request merged or found merged on their target (`merged_on_target`), each once, whose last such event (else `updated_at`) lies from midnight of `sf serve`'s local day to now; when the job directories cannot be listed `sf serve` logs "warning: the jobs landed today could not be counted: <message>" and the field is left out |
+| `api/coordinator` | the coordinator's state, `coordinator.json` read as `sf coordinator` reads it (section Coordinator state): `{version, status: {text, at} \| null, questions: [{id, text, at}], link, next_question, status_requested_at}`; any query is an empty 404; written by `sf coordinator` and, for `status_requested_at` only, by `POST api/coordinator/request`; the Home reads it to tell whether the coordinator is connected |
 | `vision/<workspace>` | the workspace's vision page (section Vision), `page.html` as `sf vision` stored it, `text/html; charset=utf-8` under its own `content-security-policy` (`VISION_PAGE_CSP`: a sandbox with scripts only, an opaque origin that loads nothing), with `cache-control: no-store`, `nosniff`, `no-referrer` and `x-frame-options: DENY` kept; a name without a page, any query or a longer path is an empty 404; another method `405`; written only by `sf vision` |
 | `prototypes/<ws>/<ticket>/<name>` | the factory's page for one of the ticket's prototypes (section MCP endpoint, The planning copy): its title and the file in a sandboxed frame that fills the screen, under `PROTOTYPE_PAGE_CSP` (no script, one frame from the dashboard's origin); an empty 404 for a name that is not a workspace's, a ticket's or a prototype's (`[a-z0-9][a-z0-9-]*.html`, at most 64 characters), a missing file, a link anywhere on the way, a file over 4 MiB, any query, and without the dashboard's prototypes folder (`startDashboard`'s `prototypes` option) |
 | `prototype-frames/<ws>/<ticket>/<name>` | the prototype's file, `text/html`, under `PROTOTYPE_FRAME_CSP` (a sandbox with scripts only: an opaque origin that reaches neither the dashboard's cookie, storage nor API, loads nothing and runs only in a frame of the dashboard's origin); only for a frame's request (`Sec-Fetch-Dest: iframe`) with no query, else an empty 404; the page above asks for it at the root, through the cookie, so its address never holds the token |
@@ -5979,7 +5978,7 @@ POST (anything else `405` with `Allow: GET, POST`):
 | `api/tickets/<ws>/<ticket>/task` | the ticket's Task file, `text/markdown`, read through the Task file reader (a regular file of valid Task content); `?archived=1` reads `.software-factory/archive/<ticket>.md` instead (any other `archived` value is 404); an unknown workspace or a missing file is an empty 404, a file the reader refuses its refusal (`400 invalid_content`) |
 | `api/tickets/<ws>/<ticket>/attachments/<name>` | one image of the ticket (SF-064), with the content type its bytes tell and `x-content-type-options: nosniff`; a missing workspace, Task file or image (or any query) is an empty 404, a bad name `400 invalid_name`, a file that is not the image its name says `400 attachment_type` |
 | `api/tickets/<ws>/<ticket>/planner` | the ticket's planner session as it runs now (section MCP endpoint, The planner session): `{session, prototypes}`, `session` `{name, started_at, link, result_of}` (its name in Claude Code, when it started, its `https://claude.ai/code/<id>` link once the session's hook recorded it, else `null`, and the job's iteration it was started on by `.../planner/discuss`, else `null`) or `null` when none runs; `prototypes` as in the page payload; read through `plannerSession`, which removes the record of a session that ended; `POST` on it starts the session (below; `Allow: GET, POST`); a name that is not a workspace's and a ticket's, or any query, is an empty 404, and so is every planner path without the dashboard's planner (`startDashboard`'s `planner` option) |
-| `api/stream?job=<ws>/<ticket>&from=<line>` | server-sent events: `jobs` (the `api/jobs` payload, its `landings` included; on connect and on every state change), `coordinator` (`{}`, on connect, after each `sf coordinator` write and after a `POST api/coordinator/request` that opened a request: the Coordinator card reads `api/coordinator` again), `workspaces` and `tickets` (as the two endpoints, at the same times and after every setup action from a page), `job` (the job's detail, on connect and when it changes state), `event` (`{line, ts, iteration, type, text}` for every visible line of `events.jsonl` from the 0-based `from`, as `sf watch` formats it; the page reads `entries` since SF-078), `entries` (`{line, entries}`, the line's entries as `api/jobs/<ws>/<ticket>/stream` gives them, for every line from `from` that has entries, strictly in line order; a line whose build fails is logged and skipped); a comment every 15 s; at most 8 streams, then 503 |
+| `api/stream?job=<ws>/<ticket>&from=<line>` | server-sent events: `jobs` (the `api/jobs` payload, its `landings` included; on connect and on every state change), `coordinator` (`{}`, on connect, after each `sf coordinator` write and after a `POST api/coordinator/request` that opened a request: the Home reads `api/coordinator` again), `workspaces` and `tickets` (as the two endpoints, at the same times and after every setup action from a page), `job` (the job's detail, on connect and when it changes state), `event` (`{line, ts, iteration, type, text}` for every visible line of `events.jsonl` from the 0-based `from`, as `sf watch` formats it; the page reads `entries` since SF-078), `entries` (`{line, entries}`, the line's entries as `api/jobs/<ws>/<ticket>/stream` gives them, for every line from `from` that has entries, strictly in line order; a line whose build fails is logged and skipped); a comment every 15 s; at most 8 streams, then 503 |
 
 The reads above are one route table in `src/dashboard-reads.ts` (SF-140), matched in order; a path
 no route matches is an empty 404 (`api/stream` is the change feed's, sent there first by
@@ -6055,7 +6054,7 @@ shares; the setup, Task check, task and attachment posts have their own handlers
 | `POST api/pins` | `{"route": string, "selector": string, "text": string, "rect": {"x", "y", "w", "h", "vw", "vh": number}, "note": string, "url"?: string}` (`"route"` is `""` with `"url"`) | `src/pins.ts` `addPin` (section Pins): a new open pin with the next id; `url` is another page's address, `http:` or `https:` as `URL` writes it, without user name or password, at most 2,000 characters; result `{pin, pins}`; `400 invalid_body` beyond a bound, with a control character, with any other `url` or with a `url` beside a route, `400 pin_holds_token` when its route, selector, text, note or `url` contains the dashboard's token, `409 too_many_pins` with 50 open, `409 pins_unreadable` |
 | `POST api/pins/<id>` | `{"note"?: string, "resolved"?: boolean}`, at least one | `changePin`: the pin's note, resolved or open again (which counts toward the 50 open); result `{pins}`; `400 pin_holds_token` for a note that contains the dashboard's token, before the id is looked up; an id that is not a whole number from 1 without a leading zero is an empty 404, an unknown one `404 pin_not_found`; there is no PATCH method |
 | `POST api/pins/<id>/remove` | `{}` | `removePin`: result `{pins}`; its id is not given again; `404 pin_not_found`; there is no DELETE method |
-| `POST api/coordinator/request` | `{}` | `src/coordinator.ts` `requestStatus` (a request for a status, section Coordinator card, Asking for a status; the page sends none): result `{requested_at, opened}`; while a request younger than 2 minutes is open nothing is written and no page is told (`opened: false`, its time); otherwise `status_requested_at` is set to now, every page gets a `coordinator` event and every `sf coordinator wait-request` wakes (`opened: true`); allowed from another device without `confirm`; `409 update_in_progress` while `sf update` drains or builds; POST only |
+| `POST api/coordinator/request` | `{}` | `src/coordinator.ts` `requestStatus` (a request for a status, section Coordinator state, Asking for a status; the page sends none): result `{requested_at, opened}`; while a request younger than 2 minutes is open nothing is written and no page is told (`opened: false`, its time); otherwise `status_requested_at` is set to now, every page gets a `coordinator` event and every `sf coordinator wait-request` wakes (`opened: true`); allowed from another device without `confirm`; `409 update_in_progress` while `sf update` drains or builds; POST only |
 | `POST api/workspaces/<ws>/merge-requests/<number>/job` | `{"threads": string[], "instructions": string}` | `src/review-job.ts` (the Merge requests page): the merge request and its threads read on the host again (the comment text never comes from the page), the Task file `<key>-review-<n>` written with `writeTask` and added to the run queue; result `{workspace, ticket, path, position}`; `400 invalid_request` for no thread and blank instructions, instructions over 4,000 characters or a thread id the host does not list; `409 mr_not_open` when the merge request is not among the open ones; the host's reads' refusals; `400 invalid_content` from the Task file writer (a source branch `continues:` refuses); nothing is written to the host; an empty 404 for a bad workspace name or number, or without the run queue; every page gets the tickets again |
 | `POST api/queue/add` | `{"workspace": string, "ticket": string, "at"?: integer >= 1}` | `RunQueue.add` (`sf queue add`, SF-071): result `{position}`; `404 task_not_found`, `409 task_draft`, `409 job_exists`, `409 already_queued` |
 | `POST api/queue/remove` | `{"workspace": string, "ticket": string}` | `RunQueue.remove` (`sf queue remove`); `409 not_queued` |
@@ -6475,15 +6474,16 @@ choice is one for all workspaces, and every skill may be switched off.
   note when the file was cut at 256 KiB; Close or Esc closes it, the focus back on the name. The
   next Esc goes back to the board.
 
-### Coordinator card
+### Coordinator state
 
 The coordinator (the user's Claude Code session in the factory's checkout, `docs/runbooks/coordinator.md`)
-works out of the dashboard's sight; its chat stays on claude.ai. A compact card **Coordinator**,
-the Coordinator feed beside Needs you on the home (`#coord`, `web/coordinator.ts`, SF-226), shows
-what it does now, the questions that wait for the user's answer, and one click to the chat. The
-card is read-only: nothing on the dashboard writes the state, answers go to the chat, and a request
-for a status comes from `POST api/coordinator/request` (**Asking for a status**, below), never from
-the page.
+works out of the dashboard's sight; its chat stays on claude.ai. It keeps what it does now, the
+questions that wait for the user's answer and its chat's link in a state that `sf serve` holds and
+answers at `GET api/coordinator`. The dashboard shows no card of it (SF-423 took the Coordinator
+card away): the Home reads the state only to tell whether the coordinator is connected
+(**Connected**, below). Nothing on the dashboard writes the state, answers go to the chat, and a
+request for a status comes from `POST api/coordinator/request` (**Asking for a status**, below),
+never from the page.
 
 - **The state**: `${SF_STATE_DIR}/coordinator.json`, mode 0600, written atomically: `{ version: 1,
   status: { text, at } | null, questions: [{ id, text, at }], link: string | null, next_question,
@@ -6506,54 +6506,21 @@ the page.
   taken only when it parses with `URL` as `https:`, host exactly `claude.ai`, the default port and
   no user or password (`bad_link` otherwise: `http:`, `claude.ai.evil.com`, `user@claude.ai`,
   `javascript:`, ...).
-- **Reading it**: `GET api/coordinator` answers the state as JSON, with the jobs landed today
-  counted at the read (`landed_today`, its row in section Dashboard) (any query or longer path is an
-  empty 404 but `POST api/coordinator/request`; no other method or route touches it). After each
+- **Reading it**: `GET api/coordinator` answers the state as JSON (any query or longer path is an
+  empty 404 but `POST api/coordinator/request`; no other method or route touches it). It counts no
+  landings: the Home's Today in the factory and Zen read the jobs payload's landing rows. After each
   write of `sf coordinator`, and after a `POST api/coordinator/request` that opened a request, `sf serve` marks the change
-  feed's `coordinator` kind: every open page gets a `coordinator` event (no data), and the card
-  reads `GET api/coordinator` again; the stream sends one on connect too, so the card reads once
-  when the page opens. There is no timer of its own: each board render renders the card again,
-  so its ages follow the board's refresh. `sf coordinator` prints a status's further lines under
-  its first, indented by 8 spaces (the width of `status: `).
-- **The card**: hidden until its first read. With no state at all one muted line, "The
-  coordinator has not reported (sf coordinator)". Otherwise the title *Coordinator* and a box with,
-  in order: the status, *Show all* / *Show less* when it folds, the muted line "The coordinator is
-  not answering (no status in 2 minutes)" when a request for a status went unanswered (section
-  Asking for a status), a footer, and the questions. The title stands above the box, as Needs
-  you's heading above its cards, so from 1100 px the two columns' headings and first boxes line up.
-  - *The status* reads as the coordinator's answer to "status?". A blank line ends a block; a line
-    that starts with "- " (after any spaces) is a list item, items in a row one list, and a line
-    that starts with two or more spaces right after an item continues it (joined with one space);
-    other lines make a paragraph that keeps its line breaks. No other Markdown: `**bold**`, links
-    and headings stay text. Without a status, a muted "No status".
-  - *Ticket links*: a word (a longest run of letters, digits, `.`, `_`, `-` and `/`, less its dots
-    at the end, case-sensitive) `<workspace>/<ticket>` of a known ticket, or a bare `<ticket>` that
-    exactly one workspace's known tickets have, is a link in the same tab: a planned ticket (in
-    Waiting) to its ticket page (`#<ws>/<ticket>/ticket`), else a job to its job page
-    (`#<ws>/<ticket>`). A bare key two workspaces have and an unknown key stay text; the workspace
-    filter does not narrow them; before the jobs and tickets arrive no word links (the next board
-    render draws the links). The ticket's title follows its first mention, in parentheses and
-    muted (a tooltip alone does not show on a phone), and every link has the title as its tooltip.
-  - *Folding*: the preview is the first block, at most 3 of its lines (a paragraph's lines or a
-    list's items); when those, joined with a line break each, hold more than 200 characters, the
-    first 200 are cut before their last space (kept whole without one), the end trimmed and "…"
-    added. *Show all* (`aria-expanded`, `aria-controls="coord-text"`) shows only when the preview
-    leaves something out (a second block, a fourth line, or a cut); the choice is the page's, not
-    stored.
-  - *The footer*: the status's age at the left ("3 min ago": `ago` of `web/core.ts`, as the health
-    panel's "checked ..."; older than 2 hours the status is muted with "quiet since <time>", HH:MM
-    today, else the date and time, as the health panel's since), and *Open the chat* at the right
-    when a link is set (`target="_blank" rel="noopener noreferrer"`, the URL checked again on the
-    page by the same rules, so a link that is not claude.ai's is never shown).
-  - *The questions*, not folded (they wait for an answer, at most 10), in the order asked (newest
-    last), each with its age; with any open question the card (the home: its box) has the accent
-    border.
-
-  Every text is set as text or a text node, never HTML. Every board render draws the card again;
-  the toggle, a ticket link or *Open the chat* that had the focus has it again after.
+  feed's `coordinator` kind: every open page gets a `coordinator` event (no data), and the Home
+  reads `GET api/coordinator` again; the stream sends one on every connect too (a reconnect's
+  included), so the Home reads once when the page opens. `sf coordinator` prints a status's further
+  lines under its first, indented by 8 spaces (the width of `status: `).
+- **Connected**: the Home counts the coordinator as connected while its status's time parses and is
+  at most 2 hours old, and no request for a status newer than that status has waited 2 minutes or
+  more. A missing state, no status, a time that does not parse, a status more than 2 hours old, or
+  an unanswered request 2 minutes old means disconnected. The Home decides again on each
+  `coordinator` event, on every draw, and with one timer at the next cutoff (section Home).
 - **Asking for a status**: `POST api/coordinator/request` with `{}` asks the coordinator for a
-  status; the dashboard's page sends none (Zen's lamps on the board only count the day's landings,
-  section Dashboard). The POST is strict (anything else is `400 invalid_body`), with the transport checks of every action (the
+  status; the dashboard's page sends none. The POST is strict (anything else is `400 invalid_body`), with the transport checks of every action (the
   cookie or the `/d/<token>/` path, the exact Origin, `application/json`), allowed from another
   device without `confirm` (it changes only a time) and refused while `sf update` drains or builds
   (`409 update_in_progress`). One request is open at a time: open while `status_requested_at` is
@@ -6564,12 +6531,9 @@ the page.
   command running in the background and answers with `sf coordinator status <text>`, which sets
   `status_requested_at` back to null when the request is not after the status
   (`sf coordinator status --clear` leaves it: it answers nothing). The page learns of a request only
-  from `api/coordinator`: while one is open and younger than 2 minutes by the page's clock the card
-  shows nothing more; one timer per page ends it at the request's time + 2 minutes, after which the
-  card shows the muted line "The coordinator is not answering (no status in 2 minutes)" (a
-  `div.coord-late`, not on the card that shows only "has not reported") until the next status or
-  request. A page whose clock is skewed from `sf serve`'s shows the line early or late; `sf
-  serve`'s own 2 minutes decide whether a new request opens.
+  from `api/coordinator`; a request unanswered 2 minutes by the page's clock makes the coordinator
+  disconnected for the Home (**Connected**) until the next status. A page whose clock is skewed from
+  `sf serve`'s decides early or late; `sf serve`'s own 2 minutes decide whether a new request opens.
 
 ### Pins
 
@@ -6772,47 +6736,63 @@ runs, and only the browser's console says why.
 
 ### Home
 
-The home (SF-226, `web/home.ts`) puts what the user must do on top: what needs them, then the
-coordinator. It is a view beside the board, under the same top bar; the board stays the first
-screen (the empty hash).
+The Home (SF-226, SF-423, `web/home.ts`) is the first screen (the empty hash): what waits for the
+user, grouped by the action it needs. It is a view beside the board, under the same top bar.
 
-- **Two main views.** `#board` holds the top bar, the hint, the home (`#home`, with the
-  Coordinator card) and the columns (`#cols`, with the search); the home shows `#home` and hides
-  `#cols`, the board the opposite.
-  `showMain` shows one (it leaves a job page and closes the drawer, hides the other pages, draws,
-  and focuses the card that opened the page left); `back()` shows the board, as every Back did
-  before, and `openHome()` the home.
-- **Addresses.** `#home` is the home and `#board` the board. The board, the first view, is written
-  as the empty hash, or `#board?ws=<name>&q=<text>` with a filter or a search; an empty or unknown
-  hash shows it.
+- **Two main views.** `#board` holds the top bar, the hint, the Home (`#home`) and the columns
+  (`#cols`, with the search); the Home shows `#home` and hides `#cols`, the board the opposite.
+  `showMain` shows one (it leaves a job page and closes the drawer, hides the other pages and
+  draws); `openHome()` shows the Home. Back from a job's page (its ← Home or ← Board, Escape out of
+  its Stream, or the job leaving the board) returns to the main view that opened it, the Home for a
+  direct link; Back from another page returns to the board. The focus goes back on the card that
+  opened the page, else on the view's heading (the Home's headline, the board's hidden heading).
+- **Addresses.** An empty hash and `#home` are the Home; `#board` is the board, or
+  `#board?ws=<name>&q=<text>` with a filter or a search. A hash of a job or ticket the board does
+  not have, or an unknown one, shows the Home. The browser's Back and Forward move between them.
 - **The tabs.** *Home* comes before *Board* in the top bar and in the page select below 1100 px;
   the tab of the view shown is current, and the select shows it after any choice. Home's count is
-  what needs the user in every workspace: the jobs below but the paused ones, whatever the filter,
-  and the plans whose planner waits for an answer (those show on the board's Needs you).
-- **The Coordinator card** sits beside Needs you on the home only; the board has none. It is
-  bare: its title stands above its box, as Needs you's heading stands above its cards.
-- **Needs you**, oldest first: the jobs that wait for the user (`needs_human`,
-  `ready_for_human_review`, `handed_over`, and `paused` with its *Resume*; not one the factory
-  lands by itself) of the workspaces
-  the filter shows, by the time of their last state change, the earliest first (a tie by key), with
-  their count; none: "Nothing waits for you.".
+  what Decide, Review and In your checkout hold in every workspace, whatever the filter; the
+  board's Needs you and the page's title keep the board's own count.
+- **The headline and the lede.** "N things wait for you" (or "Nothing waits for you") counts Decide,
+  Review and In your checkout in the workspaces the filter shows. The lede under it names the
+  oldest of those waits, then one sentence: "N jobs are stopped until you decide." while Decide
+  holds any, else "The queue is on hold." while the user holds the run queue (the tickets payload's
+  `queue.manual_hold`: not the usage limit reset's hold nor an automatic landing's), else "Nothing
+  waits on you to go on.".
+- **The groups**, each the oldest wait first (by the time of the last state change, a tie by key):
+  - *Decide*: every stop (`needs_human`) and every job aborted at most 7 days ago; empty, "Nothing
+    to decide.". A card's button is the board's: *Open the decision* at the stop or the message
+    box, *Restart or archive* at the composer.
+  - *Review*: the branches ready for review; *Review* opens the Merge request screen.
+  - *In your checkout*: the handed-over branches; *Open the hand-over* opens the hand-over panel.
+  - *Parked*: the paused jobs and the jobs aborted more than 7 days ago; *Resume* opens the
+    composer (off, with the reason, while Resume is not offered).
+  The groups other than Decide show only with cards. A job the factory lands by itself is in none.
   A card is the board's card (the workspace's stripe, a click opens the job's Stream) with the key,
-  the workspace chip, a stop's code, how long it waits ("30 min ago", "Waiting since <time>" as its
-  title), the title, the job page's sentence with a full stop (the colour of its kind: an error,
-  a question or ready), the note of a refused hand-over, and its buttons and last outcome: the
-  stop table's button (*Retry review* and *Retry* are sent at once; *Push again* and a
-  handed-over job's *Review the MR and push* open the Approve confirmation), *Review the MR and
-  push* (the Merge request screen) on a branch ready for review, *Create merge request…* beside it
-  when the branch is prepared, and *Merged — archive* on a handed-over job. The buttons go through the
-  page's one delegated click listener; the home decides no rule of a stop and reads nothing from
-  the server: the board's drawing draws it, so it follows the stream, the 15 s refresh and the
-  one-minute tick, and a focused card keeps the focus.
-- **Keys.** `j` and `k` move between the home's cards and Enter opens the focused one; Escape on
-  the home goes nowhere. Alt+Up and Alt+Down stay the board's.
+  the workspace chip, how long it waits, the title, the next step, the rounds and the cost so far,
+  the note of a refused hand-over, the review comments not sent, its one button and its last
+  outcome.
+- **The coordinator's stops.** In a workspace with `auto_land` on (the workspaces payload's
+  `auto_land`, read from the registry at each call; the page reads `api/workspaces` again on the
+  visible page's minute tick), a stop or a recent abort is the coordinator's while the coordinator
+  is connected (section Coordinator state, Connected): the Home leaves it out of every group and
+  both counts. A stop only the user decides stays in Decide whatever the connection (the jobs
+  payload's `home_user_only`: a waiting workflow decision, failed tests or e2e, the workflow's
+  unmet quality floor, ledger entries to settle). The rule is the Home's display only; the board
+  shows every stop.
+- **Today in the factory**, beside the groups: the Tasks landed today by the browser's clock (the
+  board's Landed today rows, the ones Zen counts), the running jobs, the queued tickets and the
+  earliest ready estimate of a running job, in the workspaces the filter shows; each line says
+  nothing happened rather than a zero. *Open the Board* keeps the filter (`#board?ws=<name>`).
+- **When it changes.** The board's drawing draws the Home, so it follows the stream, the reads of
+  `api/jobs` (every 60 s on a main view, every 15 s while a job runs) and the one-minute tick; one
+  timer draws it again at the next age cutoff (the coordinator's status turning 2 hours old, its
+  request 2 minutes old, an abort 7 days old), and the board's timer at local midnight.
+- **Keys.** `j` and `k` move between the Home's cards and Enter opens the focused one; Escape on
+  the Home goes nowhere. Alt+Up and Alt+Down stay the board's.
 - **Layout.** One column, at most 960 px, centred, with the board's side padding. From 1100 px two
-  columns (3 : 2, at most 1440 px): Needs you and the Coordinator card side by side in the first
-  row, so both things that wait for the user are on top on a desktop, their headings and first
-  boxes on one line; a phone keeps one column in the user's order.
+  columns (3 : 1, at most 1280 px): the headline across, the groups at the left and Today in the
+  factory at the right; a phone keeps one column.
 
 ### Phone and tablet
 
@@ -6901,12 +6881,12 @@ it, the shop sends nothing to the factory's origin, the bar is fixed, Escape unp
 a second run closes the bar and the window; in a browser without a dashboard session the window
 keeps its static text and the bar says it does not answer; on the dashboard at its token address
 the bar alone with the factory's message, no window, Shift+P still the dashboard's, *×* removes the
-bar), and the Coordinator card (`test/browser/coordinator.test.ts`, a status of 1,500 to
-2,000 characters as the coordinator writes it and the chat's link: at 1280 px on the home its title
-and box line up with Needs you's heading and first card within 1 px, the footer's age and *Open the
-chat* share a row within 2 px with the button at the right, and Enter on the focused *Show all*
-opens and closes the status and keeps the focus; at 360 and 390 px neither the home, open or not,
-nor the board scrolls sideways, and the footer keeps its row). A failing
+bar), and the Home (`test/browser/home.test.ts`: the empty hash opens it with its headline,
+Decide and Review; Review opens the Merge request screen and ← Home returns with the focus on the
+card, Escape from a stop's job too, and a job without a Home card returns the focus to the
+heading; *Open the hand-over* opens the hand-over panel, Parked holds a paused job and an abort
+older than 7 days; *Open the Board* keeps the filter, and Back and Forward move between the Home and the
+filtered board). A failing
 test saves a screenshot to `dist/test-results/<file>-<test name>.png` and prints its path. They
 run headless; `SF_BROWSER_HEADED=1 npm run test:browser` shows the window. A check that fails
 because of a defect in the factory's own code is kept and marked as a node:test todo until the
@@ -6992,11 +6972,11 @@ end), in a browser:
    unchecked again. Confirm a plain abort on a job you can lose: "Aborted; the branch … stays";
    the card moves to Needs you, folded under Stopped.
 8. Approve: on the board's Needs you card of a job in `ready_for_human_review` click *Review* (or
-   *Review the MR and push* on the Home's card): the job's Merge request screen opens (no dialog);
+   *Review* on the Home's Review card): the job's Merge request screen opens (no dialog);
    *Push branch only*: "Pushed …" with the title and the merge request link (or the note to open it
    by hand); the card moves to Pushed, waiting for merge, and once merged to Landed today. In the
-   ready panel's More ▾ *Approve without review…* still opens the approve dialog; on the Home's card
-   of a `handed_over` job *Review the MR and push* opens the job's page with it.
+   ready panel's More ▾ *Approve without review…* still opens the approve dialog; on the Home's In
+   your checkout card of a `handed_over` job *Open the hand-over* opens the job's hand-over panel.
 9. Retry review (a fake review scripted to fail): the job is under Needs you with "Claude review
    could not run" in red and *Restart or archive* on its board card, *Retry review* on its Home
    card; click *Retry review*: the card moves to Working, Reviewing.
@@ -7070,7 +7050,7 @@ end), in a browser:
    line; More ▾ opens as a sheet and Esc closes it.
 18. Accept and prepare MR (a fake Codex scripted to ask for fixes past `SF_GATE_MAX_ROUNDS=1`): the
    job is under Needs you with "Codex round limit reached", `gate_rounds` and *Open the decision*
-   (*Decide N findings* on the Home);
+   (the same on the Home's Decide card);
    its page's stop block says "Your decision" (never red) with the last gate's findings, and the
    composer offers *Accept and prepare MR* first; its confirmation lists the Codex items; Cancel
    sends nothing; confirm: the job goes to MR preparation and Needs you, the Stream shows the state

@@ -71,6 +71,9 @@ interface JobSummary {
   // availability ('' or why it is off).
   actions: ShownAction[];
   availability: Readonly<Record<string, string>>;
+  // A stop only the user decides (src/dashboard-payloads.ts homeUserOnly): Home keeps it in Decide
+  // even while a connected coordinator owns the workspace's stops.
+  home_user_only: boolean;
   // Back to the planner (src/dashboard-payloads.ts plannerOf).
   planner: JobPlanner;
 }
@@ -632,6 +635,8 @@ interface WorkspaceRow {
   digest: { track: boolean; my_work: boolean };
   // A vision page is stored (src/vision.ts): the card links vision/<name>.
   vision?: true;
+  // sf serve lands the workspace's ready jobs by itself (src/setup.ts WorkspaceRow.auto_land).
+  auto_land?: true;
 }
 
 // A workspace's engine: src/workspace-engine.ts.
@@ -701,6 +706,9 @@ interface QueueView {
   next_text?: string;
   on_limit: OnLimitRule;
   limit_hold: { parked: number; resets_at: string | null } | null;
+  // The user holds the queue: neither the usage limit reset's hold nor an automatic landing's
+  // (src/dashboard-payloads.ts manualHold).
+  manual_hold: boolean;
 }
 
 // The morning digest's settings, as the workspaces payload carries them: src/registry.ts
@@ -1571,9 +1579,9 @@ interface SkillText {
   truncated: boolean;
 }
 
-// GET api/coordinator: the coordinator's state for the board's Coordinator card (src/coordinator.ts
-// CoordinatorState, which sf coordinator writes, and POST api/coordinator/request its status_requested_at; with landed_today,
-// counted at the read: src/dashboard-reads.ts coordinatorView); the card reads only these fields.
+// GET api/coordinator: the coordinator's state (src/coordinator.ts CoordinatorState, which sf
+// coordinator writes, and POST api/coordinator/request its status_requested_at; src/dashboard-reads.ts
+// coordinatorView). Home reads status and status_requested_at to tell whether it is connected.
 interface CoordinatorQuestion {
   id: string;
   text: string;
@@ -1585,10 +1593,6 @@ interface CoordinatorState {
   link: string | null;
   // The time of the dashboard's last request for a status, until a status answers it.
   status_requested_at: string | null;
-  // The jobs landed today, which sf serve counts at the read; absent from an answer that has none
-  // (an older sf serve, or one that could not count); null in the page's state when the answer has
-  // none or not a whole number from 0.
-  landed_today?: number | null;
 }
 
 // The job created from review comments: src/review-job.ts ReviewJobResult.

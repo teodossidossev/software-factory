@@ -219,11 +219,13 @@ test('review client: the overviews are read after the list, at most 4 at a time,
   assert.equal(control(page, 'refresh')!.disabled, false);
   assert.ok(rows(page).every((row) => row.querySelector('.mq-status')!.textContent === 'passedReady to merge'));
 
-  // The board's interval sets the age's text only: the same element, no request.
+  // The board's interval sets the age's text only: the same element, no request of its own (the
+  // interval's read of api/workspaces is the Home's, home.js).
   assert.equal(clock.intervals.length, 1);
   const shown = root(page).querySelector('[data-mq-age]')!;
   const firstRow = rows(page)[0]!;
-  const sent = page.requests.length;
+  const ownRequests = (): number => page.requests.filter((request) => request.path !== 'api/workspaces').length;
+  const sent = ownRequests();
   const readAt = clock.now;
   clock.now = readAt + 59_000;
   clock.intervals[0]!();
@@ -236,7 +238,7 @@ test('review client: the overviews are read after the list, at most 4 at a time,
   assert.equal(shown.textContent, 'Read 1 h 4 min ago');
   assert.equal(root(page).querySelector('[data-mq-age]'), shown);
   assert.equal(rows(page)[0], firstRow);
-  assert.equal(page.requests.length, sent);
+  assert.equal(ownRequests(), sent);
 
   // Refresh: the list and every overview again; the age from the new answer.
   control(page, 'refresh')!.click();
@@ -458,7 +460,7 @@ test('review client: Escape goes back to the board; the board, job, ticket, dige
   const page = await openPage('#merge-requests');
   root(page).querySelector('[data-back]')!.focus();
   page.key('Escape');
-  assert.deepEqual([root(page).hidden, page.$('board').hidden, page.location.hash], [true, false, '#']);
+  assert.deepEqual([root(page).hidden, page.$('board').hidden, page.location.hash], [true, false, '#board']);
 
   for (const [hash, shown] of [['#app/T-1', 'job'], ['#app/P-1/ticket', 'ticket'], ['#digest', 'digest'], ['#stats', 'stats'], ['', 'board']] as const) {
     page.location.hash = '#merge-requests';

@@ -8,7 +8,6 @@
 // in the toast; the viewport meta; the hand-over panel.
 import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
-import { setStatus } from '../../src/coordinator.js';
 import { explanationPath } from '../../src/explain.js';
 import { loadRegistry, saveRegistry } from '../../src/registry.js';
 import { browserTest, eventually, type Fixture, JOBS, MR_TITLE, PLANNED, WS } from './support.js';
@@ -47,7 +46,7 @@ for (const width of [360, 390, 768] as const) {
     };
     await writeFile(explanationPath(fx.jobs, WS, JOBS.gate), JSON.stringify(record));
 
-    await fx.open('');
+    await fx.open('board');
     await fx.page.locator('#cols .card').first().waitFor();
     assert.deepEqual(await sideScroll(fx, ['#board', '.topbar', '#cols', '#cols .col']), []);
 
@@ -71,7 +70,7 @@ for (const width of [360, 390, 768] as const) {
 
 browserTest('phone (SF-119, SF-421): at 390 px the board is the search above one list (Needs you, Working, Waiting, Landed today), a folded group\'s heading opens it; at 768 px two columns', async (fx) => {
   await fx.page.setViewportSize({ width: 390, height: 800 });
-  await fx.open('');
+  await fx.open('board');
   await fx.page.locator('#cols .card').first().waitFor();
   const columns = await fx.page.locator('#cols .col').evaluateAll((nodes) => nodes.map((node) => {
     const rect = node.getBoundingClientRect();
@@ -100,7 +99,7 @@ browserTest('phone (SF-119, SF-421): at 390 px the board is the search above one
 
 browserTest('phone (SF-119, SF-160, SF-421): at 390 px every top-bar button and select is inside the screen and at least 44 px high; the health popover opens inside the screen; Waiting\'s run queue opens with the stepper\'s buttons 44 x 44', async (fx) => {
   await fx.page.setViewportSize({ width: 390, height: 800 });
-  await fx.open('');
+  await fx.open('board');
   await fx.page.locator('#cols .card').first().waitFor();
   await fx.page.locator('#workspace-filter').waitFor();
   const controls = await fx.page.locator('.topbar button, .topbar select').evaluateAll((nodes) => nodes
@@ -136,13 +135,13 @@ browserTest('phone (SF-421): at 390 px the page select lists the seven destinati
   await saveRegistry({ ...registry, worklog: { on: true } }, configDir);
   try {
     await fx.page.setViewportSize({ width: 390, height: 844 });
-    await fx.open('');
+    await fx.open('board');
     await fx.page.locator('#cols .card').first().waitFor();
     const select = fx.page.locator('#page-select');
     // Worklog with its count of open days.
     await eventually(() => select.locator('option:not([disabled])').evaluateAll((options) => options.map((option) => [(option as HTMLOptionElement).value, option.textContent?.trim()])),
       [['home', 'Home'], ['board', 'Board'], ['settings', 'Settings'], ['goals', 'Goals'], ['stats', 'Stats'], ['digest', 'Digest'], ['worklog', 'Worklog (0)']]);
-    for (const [value, page, hash] of [['home', '#home', '#home'], ['goals', '#goals', '#goals'], ['stats', '#stats', '#stats'], ['digest', '#digest', '#digest'], ['worklog', '#worklog', '#worklog'], ['board', '#cols', '']] as const) {
+    for (const [value, page, hash] of [['home', '#home', '#home'], ['goals', '#goals', '#goals'], ['stats', '#stats', '#stats'], ['digest', '#digest', '#digest'], ['worklog', '#worklog', '#worklog'], ['board', '#cols', '#board']] as const) {
       if (await select.isHidden()) {
         // The other pages have no top bar: their ← Board goes back to it.
         await fx.page.locator('section:not([hidden]) [data-back]').first().click();
@@ -169,10 +168,9 @@ browserTest('phone (SF-421): at 390 px the page select lists the seven destinati
 // open, and the Home with the coordinator's status: nothing scrolls sideways at 1280 px and on a
 // phone; at 1280 px the four columns stand in one row.
 for (const [width, height] of [[1280, 900], [390, 844], [360, 800]] as const) {
-  browserTest(`layout (SF-421): at ${width} px neither the board with a search and every group open nor the Home with the feed scrolls sideways`, async (fx) => {
-    await setStatus(fx.state, `Waiting for you on ${JOBS.gate}: a-status-line-with-a-very-long-word-that-does-not-break-anywhere-at-all-in-the-feed.\n\n- ${JOBS.working} implementing\n- ${JOBS.ready} ready`);
+  browserTest(`layout (SF-421, SF-423): at ${width} px neither the board with a search and every group open nor the Home with its groups and Today in the factory scrolls sideways`, async (fx) => {
     await fx.page.setViewportSize({ width, height });
-    await fx.open('');
+    await fx.open('board');
     await fx.page.locator('#cols .card').first().waitFor();
     const columns = ['#cols', '#cols .cols', '#cols .col', '#cols .colbody', '.topbar'];
     if (width >= 1100) {
@@ -196,14 +194,14 @@ for (const [width, height] of [[1280, 900], [390, 844], [360, 800]] as const) {
     assert.deepEqual(await sideScroll(fx, [...columns, '#list-landed']), [], 'the board with a search');
 
     await fx.open('home');
-    await fx.page.locator('#coord .coord-box').waitFor();
-    assert.deepEqual(await sideScroll(fx, ['#home', '#home-needs', '#coord', '.topbar']), [], 'the Home');
+    await fx.page.locator('#home .card').first().waitFor();
+    assert.deepEqual(await sideScroll(fx, ['#home', '.hm-head', '.hm-groups', '#home-today', '.topbar']), [], 'the Home');
   });
 }
 
 browserTest('top bar (SF-160): one 48 px row with the tabs from 1100 px; below, a second row with the page and workspace selects half the width each; at 420 px nothing scrolls sideways and below it the name keeps its icon only', async (fx) => {
   await fx.page.setViewportSize({ width: 1100, height: 800 });
-  await fx.open('');
+  await fx.open('board');
   await fx.page.locator('#cols .card').first().waitFor();
   await fx.page.locator('#workspace-filter').waitFor();
   const bar = await box(fx, '.topbar');

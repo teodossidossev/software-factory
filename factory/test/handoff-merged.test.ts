@@ -15,9 +15,12 @@ import { archivedDirs, handedOver, localConfig, loggedCommands, mergedEvents, pu
 const TIMEOUT = { timeout: 60_000 };
 const USER_MARK = { commit: null, target: 'main', how: 'user' };
 
-test('the transition of Merged — archive\'s first step: handed_over to pushed, by marked_done only', () => {
-  assert.deepEqual(JOB_TRANSITIONS.filter((row) => row.action === 'marked_done'), [{ from: 'handed_over', to: 'pushed', action: 'marked_done' }]);
+test('the transition of Merged — archive\'s first step: handed_over or ready_for_human_review to pushed, by marked_done only', () => {
+  assert.deepEqual(JOB_TRANSITIONS.filter((row) => row.action === 'marked_done'), [
+    { from: 'handed_over', to: 'pushed', action: 'marked_done' }, { from: 'ready_for_human_review', to: 'pushed', action: 'marked_done' },
+  ]);
   checkTransition('handed_over', 'pushed', 'marked_done');
+  checkTransition('ready_for_human_review', 'pushed', 'marked_done');
 });
 
 test('sf handed-done --merged: a handed-over job is marked merged and archived without asking origin, with handover_marked_done and the commit template gone; the checkout\'s branch, commits and edits stay; a job of another state is invalid_state', async () => {
@@ -70,7 +73,7 @@ test('sf handed-done --merged: a handed-over job is marked merged and archived w
   await call(s.served, 'start', { workspace: 'app', ticket: 'M-2' });
   await waitFor(s.served, 'M-2', 'awaiting_review');
   assert.deepEqual(await refusedSocket(s, 'handed-done', ['app', 'M-2', '--merged']), {
-    code: 'invalid_state', message: 'Merged — archive needs a handed-over or pushed job; it is awaiting_review.',
+    code: 'invalid_state', message: 'Merged — archive needs a job ready for review, handed over or pushed; it is awaiting_review.',
   });
   assert.equal((await job(s, 'M-2')).state, 'awaiting_review');
   await stop(s.served);
@@ -112,7 +115,7 @@ test('markMerged in process: a handed-over job sends no Git command to origin; a
   assert.equal(git(w.repo, 'symbolic-ref', 'HEAD').trim(), 'refs/heads/H-1-hand');
   // Any other state: invalid_state, nothing written.
   await w.jobs.write({ ...pushedJob('P-3', 'P-3-three', commit), state: 'failed' });
-  await assert.rejects(w.execution.markMerged('app', 'P-3'), (error: Error & { code?: string }) => error.code === 'invalid_state' && error.message === 'Merged — archive needs a handed-over or pushed job; it is failed.');
+  await assert.rejects(w.execution.markMerged('app', 'P-3'), (error: Error & { code?: string }) => error.code === 'invalid_state' && error.message === 'Merged — archive needs a job ready for review, handed over or pushed; it is failed.');
   assert.equal((await w.jobs.read('app', 'P-3'))?.state, 'failed');
   assert.equal((await readFile(w.jobs.eventsPath('app', 'P-3'), 'utf8').catch(() => '')).includes('merged_on_target'), false);
 });

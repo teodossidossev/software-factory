@@ -9,13 +9,24 @@
 // only GET requests (a fake GitHub on loopback). The MR findings record of each archived run: staged
 // by the pass's automatic discovery, Merged — archive, a Reset after sf mr merge, and Start and
 // Restart over a finished job; the drain the pass starts completes it, and the Archive and the
-// next passes complete while its reads stall.
+// next passes complete while its reads stall. Hand merges: a job ready for review, handed over or
+// pushed whose ticket a commit of origin/main names exactly and whose path it changes is archived
+// (how hand) silently, dated by the commit's committer date; a workspace is checked at most once
+// every 10 minutes, with one fetch of main.
 import assert from 'node:assert/strict';
-import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { chmod, mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import type { EventRecord, Job } from '../src/jobs.js';
+import { jobsOf } from '../src/digest-jobs.js';
+import { MERGED_EVERY_MS, type StateListener } from '../src/execution.js';
+import { namesTicket } from '../src/hand-merge.js';
+import { type EventRecord, type Job, JobStore } from '../src/jobs.js';
+import { readLandings } from '../src/landings.js';
 import { type FindingsRecord, readFindings } from '../src/mr-findings.js';
+import { type Notification, SILENT_LINES, stateNotifier } from '../src/notify.js';
+import { describeEvent } from '../src/watch.js';
 import { startFakeForge } from './support/fake-forge.js';
 import { git, putTask } from './support/harness.js';
 import {
@@ -595,4 +606,393 @@ test('MR findings: Start over a finished job and Restart archive it with its rec
   assert.deepEqual([(started as FindingsRecord).status, (started as FindingsRecord).mr_key, (started as FindingsRecord).cutoff], ['pending', 'github:github.com/acme/app#5', '2026-11-04T15:00:00Z']);
   const [restarted] = await findingsOf(w, 'T-6');
   assert.deepEqual([(restarted as FindingsRecord).status, (restarted as FindingsRecord).mr_key, (restarted as FindingsRecord).observed_at], ['pending', 'github:github.com/acme/app#6', '2026-11-04T16:00:00.000Z']);
+});
+
+// ---------- Hand merges ----------
+
+// Commits files on origin's main from the other clone (main pulled first), with the message; the
+// committer date given (Git's date format), else now. Its sha.
+async function commitOnOrigin(w: World, files: Record<string, string>, message: string, committed?: string): Promise<string> {
+  git(w.other, 'pull', '-q', '--ff-only', 'origin', 'main');
+  for (const [file, text] of Object.entries(files)) {
+    await writeFile(join(w.other, file), text);
+  }
+  git(w.other, 'add', '-A');
+  execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '-m', message], {
+    cwd: w.other, stdio: 'ignore', env: { ...process.env, ...(committed !== undefined ? { GIT_COMMITTER_DATE: committed } : {}) },
+  });
+  git(w.other, 'push', '-q', 'origin', 'main');
+  return git(w.other, 'rev-parse', 'HEAD').trim();
+}
+
+// Merges a side branch of origin's main with files into main on origin (a merge commit with the
+// message), from the other clone. The merge commit's sha.
+async function mergeSideOnOrigin(w: World, files: Record<string, string>, message: string): Promise<string> {
+  git(w.other, 'pull', '-q', '--ff-only', 'origin', 'main');
+  git(w.other, 'checkout', '-q', '-b', `side-${Date.now()}`);
+  for (const [file, text] of Object.entries(files)) {
+    await writeFile(join(w.other, file), text);
+  }
+  git(w.other, 'add', '-A');
+  git(w.other, 'commit', '-q', '-m', 'side work');
+  const side = git(w.other, 'rev-parse', 'HEAD').trim();
+  git(w.other, 'checkout', '-q', 'main');
+  git(w.other, 'merge', '-q', '--no-ff', '-m', message, side);
+  git(w.other, 'push', '-q', 'origin', 'main');
+  return git(w.other, 'rev-parse', 'HEAD').trim();
+}
+
+// A job of the ticket in the state, on its branch <ticket>-b from main with one commit of file:
+// base_commit main's tip, prepared_commit that commit. A ready_for_human_review job has its worktree.
+function handJob(w: World, ticket: string, state: 'ready_for_human_review' | 'pushed', file: string): Job {
+  const base = git(w.repo, 'rev-parse', 'main').trim();
+  const tip = pushedBranch(w, `${ticket}-b`, file);
+  const worktree = join(w.env.state, 'worktrees', ticket);
+  if (state === 'ready_for_human_review') {
+    git(w.repo, 'worktree', 'add', '-q', worktree, `${ticket}-b`);
+  }
+  return { ...pushedJob(ticket, `${ticket}-b`, tip), state, base_commit: base, worktree: state === 'ready_for_human_review' ? worktree : null };
+}
+
+// A handed-over job (handedOver) with one commit of file on its branch in the checkout: base_commit
+// main's tip, prepared_commit that commit.
+async function handedJob(w: World, ticket: string, file: string): Promise<Job> {
+  const base = git(w.repo, 'rev-parse', 'main').trim();
+  const job = await handedOver(w, ticket, `${ticket}-b`);
+  await writeFile(join(w.repo, file), `${ticket}\n`);
+  git(w.repo, 'add', file);
+  git(w.repo, 'commit', '-q', '-m', `feat(${ticket}): the factory's change`);
+  return { ...job, base_commit: base, prepared_commit: git(w.repo, 'rev-parse', 'HEAD').trim() };
+}
+
+// The world's state listener: stateNotifier with a recording send (every notification it sends),
+// and the lines of each step to pushed.
+function notified(): { listener: StateListener; sent: Notification[]; pushedLines: Array<string[] | undefined>; settled: () => Promise<unknown> } {
+  const sent: Notification[] = [];
+  const pushedLines: Array<string[] | undefined> = [];
+  const pending: Array<Promise<void>> = [];
+  const jobs = { appendEvent: async () => {}, readLastReview: async () => undefined } as unknown as Pick<JobStore, 'appendEvent' | 'readLastReview'>;
+  const notify = stateNotifier({ desktop: true, iterations: false, ntfyUrl: undefined, ntfyToken: undefined }, jobs, async () => 'full', async (notification) => {
+    sent.push(notification);
+    return [];
+  });
+  const listener: StateListener = (job, from, lines) => {
+    if (job.state === 'pushed') {
+      pushedLines.push(lines);
+    }
+    pending.push(notify(job, from, lines));
+  };
+  return { listener, sent, pushedLines, settled: () => Promise.all(pending) };
+}
+
+// The committer date of a commit of the work checkout, as the event records it.
+const committedAt = (w: World, sha: string): string => new Date(Number(git(w.repo, 'log', '-1', '--format=%ct', sha).trim()) * 1000).toISOString();
+
+test('namesTicket: the key exactly, case and all; a longer key or a part key does not name it', () => {
+  for (const message of ['ABC-12', 'feat(ABC-12): x', 'Fixes ABC-12.', 'x ABC-12\n', '[ABC-12] y', 'ABC-12-', 'body\n\nRefs: ABC-12, ABC-13']) {
+    assert.equal(namesTicket(message, 'ABC-12'), true, message);
+  }
+  for (const message of ['ABC-120', 'ABC-12-2', 'ABC-12.1', 'XABC-12', 'X-ABC-12', 'abc-12', 'ABC-12_x', 'ABC-1', 'ABC-123 and ABC-12-3']) {
+    assert.equal(namesTicket(message, 'ABC-12'), false, message);
+  }
+  assert.equal(namesTicket('feat(ABC-12-2): part', 'ABC-12-2'), true);
+  assert.equal(namesTicket('feat(ABC-12): whole', 'ABC-12-2'), false);
+  // A key with regular expression characters is taken literally.
+  assert.equal(namesTicket('v1.2 done', 'v1.2'), true);
+  assert.equal(namesTicket('v152 done', 'v1.2'), false);
+});
+
+test('merged pass, hand merges: a job ready for review, handed over or pushed whose ticket a commit of origin/main names and whose path it changes is archived (how hand) with one event naming main, the short sha and the subject, without a notification; the ready job\'s worktree goes and its branch stays; main is fetched once', TIMEOUT, async () => {
+  const sink = notified();
+  const w = await world('merged-hand', undefined, sink.listener);
+  await putTask(w.env, w.repo, 'R-1', 'One');
+  const ready = handJob(w, 'R-1', 'ready_for_human_review', 'r1.txt');
+  const pushed = handJob(w, 'P-1', 'pushed', 'p1.txt');
+  const user = handJob(w, 'U-1', 'ready_for_human_review', 'u1.txt');
+  const handed = await handedJob(w, 'H-1', 'h1.txt');
+  for (const job of [ready, pushed, user, handed]) {
+    await w.jobs.write(job);
+  }
+  // The user's merges, after small edits: a squash commit, a merge commit of another branch, a commit with the key in its body.
+  const squash = await commitOnOrigin(w, { 'r1.txt': 'R-1, edited\n' }, 'feat(R-1): one, edited by hand (#3)\n\nSquashed.');
+  const merge = await mergeSideOnOrigin(w, { 'p1.txt': 'P-1, edited\n', 'notes.txt': 'n\n' }, 'Merge branch \'mine\' (P-1)');
+  const body = await commitOnOrigin(w, { 'h1.txt': 'H-1, edited\n' }, 'Hand merge\n\nRefs: H-1');
+  const recorder = await recordingGit(w.env);
+  let archived: Job[];
+  try {
+    archived = await w.execution.archiveMergedJobs();
+  } finally {
+    recorder.restore();
+  }
+  await sink.settled();
+
+  assert.deepEqual(archived.map((job) => job.ticket).sort(), ['H-1', 'P-1', 'R-1']);
+  for (const [ticket, commit, subject] of [['R-1', squash, 'feat(R-1): one, edited by hand (#3)'], ['P-1', merge, 'Merge branch \'mine\' (P-1)'], ['H-1', body, 'Hand merge']] as const) {
+    assert.equal(await w.jobs.read('app', ticket), undefined, ticket);
+    const dirs = await archivedDirs(w, ticket);
+    assert.equal(dirs.length, 1, ticket);
+    const marks = dirs[0]!.events.filter((event) => event.type === 'merged_on_target');
+    assert.equal(marks.length, 1, ticket);
+    const { ts: _ts, iteration: _iteration, ...mark } = marks[0]!;
+    assert.deepEqual(mark, { type: 'merged_on_target', commit, target: 'main', how: 'hand', merged_at: committedAt(w, commit), subject }, ticket);
+    assert.equal(describeEvent(JSON.stringify(marks[0]))?.lines[0]?.endsWith(` Merged by hand in main: ${commit.slice(0, 7)} ${subject}`), true, ticket);
+    assert.equal(dirs[0]!.job.state, 'pushed', ticket);
+  }
+  // The ready job: its worktree removed, its branch kept; its active Task file archived.
+  assert.equal(existsSync(ready.worktree!), false);
+  assert.equal(git(w.repo, 'rev-parse', 'refs/heads/R-1-b').trim(), ready.prepared_commit);
+  assert.deepEqual(await readdir(join(w.repo, '.software-factory', 'archive')), ['R-1.md']);
+  // The handed-over job went through Merged — archive's first step.
+  assert.equal((await archivedDirs(w, 'H-1'))[0]!.events.filter((event) => event.type === 'handover_marked_done').length, 1);
+  // U-1: no commit names it; untouched.
+  assert.equal((await w.jobs.read('app', 'U-1'))?.state, 'ready_for_human_review');
+  // One fetch of main for the three jobs, nothing written to the checkout or origin.
+  const commands = await loggedCommands(recorder.log);
+  assert.equal(commands.filter(({ command }) => command.startsWith('fetch')).length, 1, JSON.stringify(commands));
+  assert.ok(commands.some(({ command }) => command === 'fetch --no-tags origin main'));
+  for (const { command } of commands) {
+    assert.doesNotMatch(command, WRITES, command);
+  }
+  // No notification: each step to pushed (R-1's and H-1's; P-1 was pushed) carried the silent lines.
+  assert.equal(sink.pushedLines.length, 2);
+  assert.ok(sink.pushedLines.every((lines) => lines === SILENT_LINES));
+  assert.equal(sink.sent.length, 0);
+
+  // The user's Merged — archive on a job ready for review: marked (how user) and archived, its
+  // worktree removed and its branch kept; its step to pushed notifies as usual.
+  const done = await w.execution.markMerged('app', 'U-1');
+  await sink.settled();
+  assert.equal(done.state, 'pushed');
+  assert.deepEqual(mergedEvents((await archivedDirs(w, 'U-1'))[0]), [{ commit: null, target: 'main', how: 'user' }]);
+  assert.equal(existsSync(user.worktree!), false);
+  assert.equal(git(w.repo, 'rev-parse', 'refs/heads/U-1-b').trim(), user.prepared_commit);
+  assert.deepEqual(sink.sent.map((notification) => notification.title), ['U-1: pushed']);
+});
+
+test('merged pass, hand merges: a commit that changes none of the job\'s paths, one already in its base commit, a revert, a longer or part key and a merge commit whose own change misses the paths leave the job; a merge request the factory tracks as merged keeps its own mark', TIMEOUT, async () => {
+  const w = await world('merged-hand-not');
+  // N-2's base already has a commit that names it and changes its path.
+  await writeFile(join(w.repo, 'n2.txt'), 'early\n');
+  git(w.repo, 'add', 'n2.txt');
+  git(w.repo, 'commit', '-q', '-m', 'feat(N-2): early');
+  git(w.repo, 'push', '-q', 'origin', 'main');
+  const jobs = [
+    handJob(w, 'N-1', 'ready_for_human_review', 'n1.txt'), handJob(w, 'N-2', 'ready_for_human_review', 'n2.txt'),
+    handJob(w, 'N-3', 'ready_for_human_review', 'n3.txt'), handJob(w, 'N-4', 'pushed', 'n4.txt'), handJob(w, 'N-5', 'ready_for_human_review', 'n5.txt'),
+  ];
+  const tracked = handJob(w, 'T-7', 'pushed', 't7.txt');
+  for (const job of jobs) {
+    await w.jobs.write(job);
+  }
+  await w.jobs.write({ ...tracked, mr: mr(7, 'merged', 'e'.repeat(40), '2026-11-04T12:00:00Z') });
+  await commitOnOrigin(w, { 'other.txt': 'x\n' }, 'feat(N-1): somewhere else');
+  await commitOnOrigin(w, { 'n3.txt': 'three\n' }, 'Revert "feat(N-3): three"\n\nThis reverts N-3.');
+  await commitOnOrigin(w, { 'n4.txt': 'four\n' }, 'N-40 and N-4-2: their own');
+  // First parent: a change of n5.txt that does not name N-5; the merge naming N-5 brings side.txt only.
+  await commitOnOrigin(w, { 'n5.txt': 'five\n' }, 'chore: touch');
+  await mergeSideOnOrigin(w, { 'side.txt': 'side\n' }, 'Merge side for N-5');
+  await commitOnOrigin(w, { 't7.txt': 'seven\n' }, 'feat(T-7): by hand too');
+
+  let archived: Job[] = [];
+  // Every check ran: nothing failed and was logged.
+  assert.deepEqual(await logged(async () => void (archived = await w.execution.archiveMergedJobs())), []);
+  assert.deepEqual(archived.map((job) => job.ticket), ['T-7']);
+  for (const job of jobs) {
+    assert.equal((await w.jobs.read('app', job.ticket))?.state, job.state, job.ticket);
+  }
+  assert.equal(existsSync(jobs[0]!.worktree!), true);
+  assert.deepEqual(mergedEvents((await archivedDirs(w, 'T-7'))[0]), [{ commit: 'e'.repeat(40), target: 'main', how: 'host', mr: 7 }]);
+});
+
+test('merged pass, hand merges: a workspace is checked at most once every 10 minutes; a check fetches nothing for a ready job before it is due', TIMEOUT, async (t) => {
+  const w = await world('merged-hand-cadence');
+  await w.jobs.write(handJob(w, 'C-1', 'ready_for_human_review', 'c1.txt'));
+  const t0 = Date.now();
+  assert.deepEqual(await w.execution.archiveMergedJobs(), []);
+  const t1 = Date.now();
+  const commit = await commitOnOrigin(w, { 'c1.txt': 'C-1 by hand\n' }, 'C-1: by hand');
+  const recorder = await recordingGit(w.env);
+  try {
+    assert.deepEqual(await w.execution.archiveMergedJobs(), []);
+    t.mock.timers.enable({ apis: ['Date'], now: t0 + MERGED_EVERY_MS - 1 });
+    assert.deepEqual(await w.execution.archiveMergedJobs(), []);
+    assert.deepEqual((await loggedCommands(recorder.log)).filter(({ command }) => command.startsWith('fetch')), []);
+    assert.equal((await w.jobs.read('app', 'C-1'))?.state, 'ready_for_human_review');
+    t.mock.timers.setTime(t1 + MERGED_EVERY_MS);
+    assert.deepEqual((await w.execution.archiveMergedJobs()).map((job) => job.ticket), ['C-1']);
+  } finally {
+    t.mock.timers.reset();
+    recorder.restore();
+  }
+  assert.deepEqual(mergedEvents((await archivedDirs(w, 'C-1'))[0]), [{ commit, target: 'main', how: 'hand' }]);
+  assert.equal((await loggedCommands(recorder.log)).filter(({ command }) => command.startsWith('fetch')).length, 1);
+});
+
+test('merged pass, hand merges: a ready job\'s recorded merge request goes first: merged in the record, or open in it and merged on the host, it archives the job (how host) with one mark and no hand merge besides', TIMEOUT, async () => {
+  const fake = await startFakeForge('github', 'acme/app');
+  try {
+    const w = await world('merged-hand-mr', fakeGithub(fake.url));
+    await githubOrigin(w);
+    const recorded = handJob(w, 'M-1', 'ready_for_human_review', 'm1.txt');
+    const open = handJob(w, 'M-2', 'ready_for_human_review', 'm2.txt');
+    await w.jobs.write({ ...recorded, mr: mr(11, 'merged', 'a'.repeat(40), '2026-11-04T12:00:00Z') });
+    await w.jobs.write({ ...open, mr: mr(12, 'open') });
+    fake.mrs.push({ number: 12, branch: 'M-2-b', base: 'main', title: 'M-2', body: '', state: 'merged', draft: false, mergeable: true, mergeableState: 'clean', detailed: 'mergeable', merge_commit: 'b'.repeat(40), merged_at: '2026-11-05T12:00:00Z', author_id: 5 });
+    fake.mrs.push({ number: 11, branch: 'M-1-b', base: 'main', title: 'M-1', body: '', state: 'merged', draft: false, mergeable: true, mergeableState: 'clean', detailed: 'mergeable', merge_commit: 'a'.repeat(40), merged_at: '2026-11-04T12:00:00Z', author_id: 5 });
+    for (const number of [11, 12]) {
+      for (const path of [`/repos/acme/app/pulls/${number}/comments`, `/repos/acme/app/issues/${number}/comments`, `/repos/acme/app/pulls/${number}/reviews`]) {
+        fake.lists[path] = [];
+      }
+    }
+    // Commits that would count as hand merges of both.
+    await commitOnOrigin(w, { 'm1.txt': 'M-1 squashed\n', 'm2.txt': 'M-2 squashed\n' }, 'feat(M-1, M-2): squashed by the host');
+
+    assert.deepEqual((await w.execution.archiveMergedJobs()).map((job) => job.ticket), ['M-1', 'M-2']);
+    assert.deepEqual(mergedEvents((await archivedDirs(w, 'M-1'))[0]), [{ commit: 'a'.repeat(40), target: 'main', how: 'host', mr: 11 }]);
+    assert.deepEqual(mergedEvents((await archivedDirs(w, 'M-2'))[0]), [{ commit: 'b'.repeat(40), target: 'main', how: 'host', mr: 12 }]);
+    // The ready jobs' worktrees went, their branches stayed.
+    assert.deepEqual([existsSync(recorded.worktree!), existsSync(open.worktree!)], [false, false]);
+    assert.equal(git(w.repo, 'rev-parse', 'refs/heads/M-2-b').trim(), open.prepared_commit);
+    await w.execution.drainFindings();
+    assert.deepEqual([...new Set(fake.requests.map((r) => r.method))], ['GET']);
+  } finally {
+    await fake.close();
+  }
+});
+
+test('merged pass, hand merges: a pushed job whose prepared commit is on main and whose ticket a later commit names is marked with that commit (how hand), its subject and committer date, not the base\'s tip', TIMEOUT, async () => {
+  const w = await world('merged-hand-before-base');
+  const job = handJob(w, 'Q-1', 'pushed', 'q1.txt');
+  await w.jobs.write(job);
+  // The branch merged as it is (its tip on main, a merge commit naming no ticket), then the user's follow-up.
+  mergeOnHost(w, 'Q-1-b');
+  const later = await commitOnOrigin(w, { 'q1.txt': 'Q-1, edited after the merge\n' }, 'fix(Q-1): edited by hand', '2026-11-02T09:30:00Z');
+  assert.deepEqual((await w.execution.archiveMergedJobs()).map((done) => done.ticket), ['Q-1']);
+  const marks = (await archivedDirs(w, 'Q-1'))[0]!.events.filter((event) => event.type === 'merged_on_target');
+  assert.deepEqual(marks.map(({ ts: _ts, iteration: _iteration, ...mark }) => mark), [
+    { type: 'merged_on_target', commit: later, target: 'main', how: 'hand', merged_at: '2026-11-02T09:30:00.000Z', subject: 'fix(Q-1): edited by hand' },
+  ]);
+});
+
+test('merged pass, hand merges: a pushed job merged by hand between two checks waits for the next due check (no base mark before it), then is marked how hand', TIMEOUT, async (t) => {
+  const w = await world('merged-hand-between');
+  const job = handJob(w, 'B-1', 'pushed', 'b1.txt');
+  await w.jobs.write(job);
+  const checked = Date.now();
+  assert.deepEqual(await w.execution.archiveMergedJobs(), []);
+  // Between the checks: the branch merged as it is, then the user's follow-up naming the ticket.
+  mergeOnHost(w, 'B-1-b');
+  const later = await commitOnOrigin(w, { 'b1.txt': 'B-1, edited\n' }, 'fix(B-1): by hand');
+  try {
+    // A run before the workspace is due: the job's tip is on main, but nothing marks it.
+    assert.deepEqual(await w.execution.archiveMergedJobs(), []);
+    assert.equal((await w.jobs.read('app', 'B-1'))?.state, 'pushed');
+    assert.doesNotMatch(await readFile(w.jobs.eventsPath('app', 'B-1'), 'utf8').catch(() => ''), /merged_on_target/);
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() + MERGED_EVERY_MS });
+    assert.ok(Date.now() - checked >= MERGED_EVERY_MS);
+    assert.deepEqual((await w.execution.archiveMergedJobs()).map((done) => done.ticket), ['B-1']);
+  } finally {
+    t.mock.timers.reset();
+  }
+  assert.deepEqual(mergedEvents((await archivedDirs(w, 'B-1'))[0]), [{ commit: later, target: 'main', how: 'hand' }]);
+});
+
+test('merged pass, hand merges: the job\'s paths are base_commit..prepared_commit, whatever its target commit', TIMEOUT, async () => {
+  const w = await world('merged-hand-range');
+  const job = handJob(w, 'G-1', 'ready_for_human_review', 'g1.txt');
+  // A target commit that differs from the base commit: from it, the job's change has no path at all.
+  await w.jobs.write({ ...job, target_commit: job.prepared_commit });
+  const commit = await commitOnOrigin(w, { 'g1.txt': 'G-1 by hand\n' }, 'feat(G-1): by hand');
+  assert.deepEqual((await w.execution.archiveMergedJobs()).map((done) => done.ticket), ['G-1']);
+  assert.deepEqual(mergedEvents((await archivedDirs(w, 'G-1'))[0]), [{ commit, target: 'main', how: 'hand' }]);
+});
+
+test('merged pass, hand merges: a job revised, or whose tracked merge request was recorded merged, while the check ran is not marked or moved; the stale finding is dropped', TIMEOUT, async () => {
+  const w = await world('merged-hand-stale');
+  const ready = handJob(w, 'S-1', 'ready_for_human_review', 's1.txt');
+  const pushed = handJob(w, 'S-2', 'pushed', 's2.txt');
+  const handed = await handedJob(w, 'S-3', 's3.txt');
+  for (const job of [ready, pushed, handed]) {
+    await w.jobs.write(job);
+  }
+  await commitOnOrigin(w, { 's1.txt': 'a\n', 's2.txt': 'b\n', 's3.txt': 'c\n' }, 'S-1, S-2 and S-3 by hand');
+  // A git first on PATH: at the check's first rev-list, S-1 and S-3 get a new iteration and S-2's
+  // merge request is recorded merged, as a Fix or sf mr status would leave them.
+  const bin = join(w.env.home, 'stale-bin');
+  await mkdir(bin, { recursive: true });
+  const real = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  const edit = join(w.env.home, 'edit.mjs');
+  await writeFile(edit, [
+    "import { readFileSync, writeFileSync } from 'node:fs';",
+    'const [, , s1, s2, s3] = process.argv;',
+    'for (const file of [s1, s3]) { const job = JSON.parse(readFileSync(file, "utf8")); job.iteration = 2; writeFileSync(file, JSON.stringify(job)); }',
+    'const two = JSON.parse(readFileSync(s2, "utf8")); two.mr = { host: "github", number: 4, url: "https://github.com/acme/app/pull/4", state: "merged", merge_commit: null }; writeFileSync(s2, JSON.stringify(two));',
+  ].join('\n'));
+  const files = ['S-1', 'S-2', 'S-3'].map((ticket) => `'${join(w.jobs.dir('app', ticket), 'job.json')}'`).join(' ');
+  const flag = join(w.env.home, 'edited');
+  await writeFile(join(bin, 'git'), `#!/bin/sh\ncase "$*" in *rev-list*) if [ ! -e '${flag}' ]; then : > '${flag}'; '${process.execPath}' '${edit}' ${files}; fi;; esac\nexec '${real}' "$@"\n`);
+  await chmod(join(bin, 'git'), 0o755);
+  const path = process.env.PATH;
+  process.env.PATH = `${bin}:${path ?? ''}`;
+  let archived: Job[] = [];
+  try {
+    await logged(async () => void (archived = await w.execution.archiveMergedJobs()));
+  } finally {
+    process.env.PATH = path;
+  }
+  assert.equal(existsSync(flag), true);
+  assert.deepEqual([(await w.jobs.read('app', 'S-1'))?.iteration, (await w.jobs.read('app', 'S-2'))?.mr?.state, (await w.jobs.read('app', 'S-3'))?.iteration], [2, 'merged', 2]);
+  assert.deepEqual(archived, []);
+  for (const [ticket, state] of [['S-1', 'ready_for_human_review'], ['S-2', 'pushed'], ['S-3', 'handed_over']] as const) {
+    assert.equal((await w.jobs.read('app', ticket))?.state, state, ticket);
+    assert.doesNotMatch(await readFile(w.jobs.eventsPath('app', ticket), 'utf8').catch(() => ''), /merged_on_target|handover_marked_done/, ticket);
+  }
+  assert.equal(existsSync(ready.worktree!), true);
+});
+
+test('merged pass, hand merges: a check Git fails leaves the job and is logged once with Git\'s reason until a check works; a pushed job on main is not marked by the base meanwhile', TIMEOUT, async (t) => {
+  const w = await world('merged-hand-fails');
+  const job = handJob(w, 'F-1', 'ready_for_human_review', 'f1.txt');
+  // A base commit the checkout does not have.
+  await w.jobs.write({ ...job, base_commit: 'f'.repeat(40) });
+  // F-2: pushed, its tip merged on main, a follow-up that names it; its check fails the same way.
+  const pushed = handJob(w, 'F-2', 'pushed', 'f2.txt');
+  await w.jobs.write({ ...pushed, base_commit: 'e'.repeat(40) });
+  mergeOnHost(w, 'F-2-b');
+  await commitOnOrigin(w, { 'f2.txt': 'F-2, edited\n' }, 'fix(F-2): by hand');
+  const lines = await logged(async () => {
+    assert.deepEqual(await w.execution.archiveMergedJobs(), []);
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() + MERGED_EVERY_MS });
+    try {
+      assert.deepEqual(await w.execution.archiveMergedJobs(), []);
+    } finally {
+      t.mock.timers.reset();
+    }
+  });
+  assert.equal(lines.length, 2, lines.join('\n'));
+  assert.match(lines[0]!, /^app\/F-1: the check for a merge by hand on main failed: git rev-list failed: .+/);
+  assert.match(lines[1]!, /^app\/F-2: the check for a merge by hand on main failed: git rev-list failed: .+/);
+  assert.equal((await w.jobs.read('app', 'F-1'))?.state, 'ready_for_human_review');
+  assert.equal((await w.jobs.read('app', 'F-2'))?.state, 'pushed');
+  assert.doesNotMatch(await readFile(w.jobs.eventsPath('app', 'F-2'), 'utf8').catch(() => ''), /merged_on_target/);
+});
+
+test('merged pass, hand merges: the merge time is the commit\'s committer date, so a merge from an earlier day is not landed today', TIMEOUT, async () => {
+  const w = await world('merged-hand-date');
+  await w.jobs.write(handJob(w, 'D-1', 'ready_for_human_review', 'd1.txt'));
+  const commit = await commitOnOrigin(w, { 'd1.txt': 'D-1 by hand\n' }, 'feat(D-1): days ago', '2026-11-01T10:00:00Z');
+  assert.deepEqual((await w.execution.archiveMergedJobs()).map((job) => job.ticket), ['D-1']);
+  const [dir] = await archivedDirs(w, 'D-1');
+  const name = (await readdir(join(w.env.state, 'jobs', 'app'))).find((entry) => entry.startsWith('D-1.'))!;
+  // The landing the board and Goals read: dated by the commit.
+  const { landings } = await readLandings(join(w.env.state, 'jobs', 'app', name, 'events.jsonl'));
+  assert.deepEqual(landings.map((landing) => [landing.how, landing.merged_at]), [['merged_on_target', '2026-11-01T10:00:00.000Z']]);
+  assert.equal(dir!.events.find((event) => event.type === 'merged_on_target')?.commit, commit);
+  // The daily: not in today's span; merged on the commit's day.
+  const day = (from: string, to: string) => ({ from, to });
+  const today = new Date();
+  const start = new Date(today.getTime() - 24 * 60 * 60_000).toISOString();
+  assert.deepEqual((await jobsOf(w.jobs, ['app'], { yesterday: day(start, start), today: day(start, today.toISOString()) })).done, []);
+  const then = await jobsOf(w.jobs, ['app'], { yesterday: day('2026-10-31T00:00:00.000Z', '2026-10-31T23:59:59.999Z'), today: day('2026-11-01T00:00:00.000Z', '2026-11-01T23:59:59.999Z') });
+  assert.deepEqual(then.done.map((row) => [row.ticket, row.state, row.at]), [['D-1', 'merged', '2026-11-01T10:00:00.000Z']]);
 });

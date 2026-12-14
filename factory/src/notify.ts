@@ -432,12 +432,17 @@ export function landingNotifier(config: NotifyConfig, notifyModeOf: NotifyModeOf
   };
 }
 
+// The lines of a state change that sends no notification, told apart by identity: the step to
+// pushed of a job sf serve's pass of merged jobs found merged by hand (src/execution/archive.ts),
+// whose only trace is the merged_on_target event in its stream.
+export const SILENT_LINES: string[] = Object.freeze([]) as unknown as string[];
+
 // The states whose notification carries the last review's note.
 const LAST_REVIEW_STATES: readonly JobState[] = ['handed_over', 'ready_for_human_review'];
 
 // The listener behind Execution's onStateChange: notifies for the user's states and records each
 // failed channel in the job's events.jsonl. Iterations (awaiting_review) are silent unless
-// SF_NOTIFY_ITERATIONS=on. A job reaching handed_over or ready_for_human_review has its iteration's
+// SF_NOTIFY_ITERATIONS=on; a state change with SILENT_LINES sends nothing. A job reaching handed_over or ready_for_human_review has its iteration's
 // last review counted on the body's first line (lastReviewNote; a record that cannot be read counts
 // as none, as the notification is best-effort). The workspace's notify setting is asked for each
 // notification: off sends nothing, brief sends ntfy one line (briefJobBody). The promise settles
@@ -447,7 +452,7 @@ export function stateNotifier(
 ): (job: Job, from: JobState | null, lines?: string[]) => Promise<void> {
   const states = notifiedStates(config);
   return (job, _from, lines) => {
-    if (!states.includes(job.state)) {
+    if (!states.includes(job.state) || lines === SILENT_LINES) {
       return Promise.resolve();
     }
     return (async () => {

@@ -144,8 +144,8 @@ export const JOB_TRANSITIONS: readonly JobTransition[] = Object.freeze([
   ...rows('push', ['needs_human', 'ready_for_human_review', 'handed_over'], ['pushed']),
   ...rows('push', ['needs_human', 'ready_for_human_review'], ['needs_human']),
   ...rows('pushed_by_user', ['handed_over'], ['pushed']),
-  // Merged — archive (or the pass of merged jobs) on a handed-over job: the user merged the changes; origin is not asked.
-  ...rows('marked_done', ['handed_over'], ['pushed']),
+  // Merged — archive (or the pass of merged jobs) on a handed-over or ready job: the user merged the changes.
+  ...rows('marked_done', ['handed_over', 'ready_for_human_review'], ['pushed']),
   ...rows('abort', JOB_STATES.filter((state) => !TERMINAL_STATES.includes(state)), ['aborted']),
   ...rows('pause', ['working', 'awaiting_review'], ['paused']),
   ...rows('pause', ['preparing_mr'], ['needs_human']),

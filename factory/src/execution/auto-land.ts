@@ -26,6 +26,7 @@ import * as z from 'zod/v4';
 import { writeFileAtomic } from '../atomic.js';
 import { sitsOnPart } from '../builds-on.js';
 import { pushedBranch } from '../continues.js';
+import { mergedOnTarget } from '../digest-jobs.js';
 import { FactoryError } from '../errors.js';
 import { runGit } from '../git.js';
 import type { AutoLandAction } from '../job-events.js';
@@ -467,8 +468,8 @@ export class AutoLand {
   }
 
   // The claim: under the operation lock, with the job read again and still the candidate (state,
-  // created_at, iteration, prepared commit) and no record owning the ticket, the record created
-  // exclusively. undefined when it was not claimed.
+  // created_at, iteration, prepared commit), not marked merged (merged_on_target: the pass of merged jobs or Merged — archive,
+  // before its Archive), and no record owning the ticket, the record created exclusively. undefined when it was not claimed.
   async #claim(candidate: Candidate): Promise<{ id: string; record: LandingRecord } | undefined> {
     const { jobs, locks, stateDir } = this.#ports;
     const { job, sha } = candidate;
@@ -476,7 +477,8 @@ export class AutoLand {
     const id = landingId(key);
     return locks.locked(async () => {
       const current = await jobs.read(job.workspace, job.ticket).catch(() => undefined);
-      if (current === undefined || current.created_at !== job.created_at || current.iteration !== job.iteration || current.state !== job.state || current.prepared_commit !== sha) {
+      if (current === undefined || current.created_at !== job.created_at || current.iteration !== job.iteration || current.state !== job.state || current.prepared_commit !== sha
+        || (await mergedOnTarget(jobs.eventsPath(job.workspace, job.ticket)))) {
         return undefined;
       }
       if ((await landingOwner(stateDir, job.workspace, job.ticket)) !== undefined) {

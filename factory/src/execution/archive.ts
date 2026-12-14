@@ -4,7 +4,9 @@
 // is Setup's ticket archive (SettingsPort.archiveTicket), which moves the Task file to the archive
 // too. Merged — archive and the pass mark a job merged (merged_on_target) before its Archive; neither
 // deletes a branch or a commit, and the pass sends only GET requests to the Git host and only
-// `git fetch --no-tags origin <base>` to origin. Then the parts phase (moveParts): every part waiting
+// `git fetch --no-tags origin <base>` to origin. The pass also finds a job the user merged by hand
+// (handMerge): a commit of origin's base that names the job's ticket and changes one of its paths;
+// such a job is archived without a notification. Then the parts phase (moveParts): every part waiting
 // for review whose change sits on a ticket now merged is asked to move onto its base, in its runner;
 // the move fetches and rebases as MR preparation does. Every move of a job directory to its archive
 // name goes through archiveWithFindings, which stages the run's MR findings record first; each
@@ -16,18 +18,21 @@ import { FactoryError } from '../errors.js';
 import { chooseForge, type Forge, type ForgeKind, forgeFor } from '../forge.js';
 import { mergedOnTarget } from '../digest-jobs.js';
 import { runGit } from '../git.js';
+import { handMergeCommit } from '../hand-merge.js';
 import { type Job, type JobMr, type JobState, now, sameMr } from '../jobs.js';
 import { firstLanding, landingIdentity, landingMergeTime, readLandings } from '../landings.js';
 import { originUrl } from '../mr.js';
 import { readFindings, recordOfLanding, writeFindings } from '../mr-findings.js';
+import { SILENT_LINES } from '../notify.js';
 import type { Workspace } from '../registry.js';
 import { branchMerged, ticketMerged } from '../setup.js';
 import { TASK_DIR } from '../task-file.js';
 import { updateMarked } from '../update.js';
 import { checkLandingFence, landingOwner } from './auto-land.js';
 import type { Retired } from './dto.js';
+import { cutOffError } from './errors.js';
 import { sameRequest } from './mr-landing.js';
-import type { JobStorePort, LockPort, SettingsPort } from './ports.js';
+import { type JobStorePort, type LockPort, lockedJob, type SettingsPort } from './ports.js';
 import { exists } from './shared.js';
 
 // How long the pass waits for the fetch of one target.
@@ -108,25 +113,26 @@ async function stageFindings(store: JobStorePort, job: Job): Promise<void> {
 }
 
 // What the pass and Merged — archive use of ControlPart: its stores, locks and settings, the Archive
-// (archiveFinished), the hand-over's step to pushed (markHandedDone, with its refusals) and the
-// drain of the MR findings records (MrFindings.drain: started, never awaited).
+// (archiveFinished), the hand-over's step to pushed (markHandedDone, with its refusals; silent: no
+// notification) and the drain of the MR findings records (MrFindings.drain: started, never awaited).
 export interface MergedPorts {
   store: JobStorePort;
   locks: LockPort;
   settings: SettingsPort;
   archive(workspace: string, ticket: string): Promise<Retired>;
-  markHandedDone(workspace: string, ticket: string): Promise<unknown>;
+  markHandedDone(workspace: string, ticket: string, silent?: boolean, still?: (job: Job) => boolean): Promise<unknown>;
   // The move of a part onto its base, asked of its runner (ControlPart.request, kind move).
   move(workspace: string, ticket: string): Promise<unknown>;
   drainFindings(): void;
 }
 
-// How a merge was found (merged_on_target's how, mr, mr_host, mr_url, merged_at and commit);
-// recorded: the job's merge request record the host's merge is of (absent for a merge request found
-// by the job's branch, and for base and user).
+// How a merge was found (merged_on_target's how, mr, mr_host, mr_url, merged_at, commit and
+// subject); recorded: the job's merge request record the host's merge is of (absent for a merge
+// request found by the job's branch, and for base, user and hand). A hand merge has its commit's
+// subject and committer date (merged_at).
 type Found = {
-  how: 'base' | 'host' | 'user'; commit: string | null; mr?: number; mr_host?: ForgeKind; mr_url?: string; merged_at?: string;
-  recorded?: JobMr;
+  how: 'base' | 'host' | 'user' | 'hand'; commit: string | null; mr?: number; mr_host?: ForgeKind; mr_url?: string; merged_at?: string;
+  subject?: string; recorded?: JobMr;
 };
 
 // The host mark of the recorded merge request, with the host's merge time and merge commit when known.
@@ -135,10 +141,13 @@ const recordedMerge = (mr: JobMr, commit: string | null, mergedAt: string | unde
 });
 
 // The state of sf serve's pass of merged jobs across its runs (ControlPart holds one), and Merged —
-// archive: the fetch targets and host reads whose failure was logged, and whether a run is under
-// way; a run started meanwhile does nothing and returns no job. ports: ControlPart's, read at each call.
+// archive: the fetch targets and host reads whose failure was logged, when each workspace was last
+// checked for hand merges, and whether a run is under way; a run started meanwhile does nothing and
+// returns no job. ports: ControlPart's, read at each call.
 export class MergedPass {
   readonly #failures = new Set<string>();
+  // Per workspace, the start (Date.now()) of the last run that checked it for hand merges.
+  readonly #handChecked = new Map<string, number>();
   readonly #ports: () => MergedPorts;
   #running = false;
 
@@ -153,9 +162,25 @@ export class MergedPass {
     this.#running = true;
     try {
       const ports = this.#ports();
+      const started = Date.now();
+      // A workspace is checked for hand merges at most once every MERGED_EVERY_MS: decided at its
+      // first job of the run, and the same for all its jobs in the run.
+      const decided = new Map<string, boolean>();
+      const handDue = (workspace: string): boolean => {
+        let due = decided.get(workspace);
+        if (due === undefined) {
+          const last = this.#handChecked.get(workspace);
+          due = last === undefined || started - last >= MERGED_EVERY_MS;
+          if (due) {
+            this.#handChecked.set(workspace, started);
+          }
+          decided.set(workspace, due);
+        }
+        return due;
+      };
       let archived: Job[];
       try {
-        archived = await archiveMerged(ports, this.#failures);
+        archived = await archiveMerged(ports, this.#failures, handDue);
       } finally {
         // After every archive phase, an empty or failed one too: the drain runs on its own, outside the locks.
         ports.drainFindings();
@@ -168,18 +193,24 @@ export class MergedPass {
   }
 
   // Merged — archive: the user says the job's change is merged (any way; the branch may be gone).
-  // A handed_over job first goes to pushed through markHandedDone (its refusals too); then the
-  // pushed job gets merged_on_target (how user, once) and the Archive. Neither origin nor the host
-  // is asked. When the Archive fails, the job stays pushed and marked: a second call archives it.
-  // After the Archive, the parts phase (moveParts), unless a run is under way: the run asks them.
+  // A handed_over job first goes to pushed through markHandedDone (its refusals too); a
+  // ready_for_human_review job goes to pushed in logMerged, in the lock acquisition of its mark; then
+  // the pushed job gets merged_on_target (how user, once) and the Archive, which removes a worktree
+  // and keeps the branch, as sf reset does. Neither origin nor the host is asked. When the Archive
+  // fails, the job stays pushed and marked: a second call archives it. After the Archive, the parts
+  // phase (moveParts), unless a run is under way: the run asks them.
   async markMerged(workspaceName: string, ticket: string): Promise<Retired & { state: JobState }> {
     const ports = this.#ports();
     const job = await ports.store.job(workspaceName, ticket);
     await checkLandingFence(ports.settings.config.stateDir, workspaceName, ticket);
     if (job.state === 'handed_over') {
       await ports.markHandedDone(workspaceName, ticket);
+    } else if (job.state === 'ready_for_human_review') {
+      if ((job.handover?.step ?? null) !== null) {
+        throw cutOffError(job, job.handover!.step!);
+      }
     } else if (job.state !== 'pushed') {
-      throw new FactoryError('invalid_state', `Merged — archive needs a handed-over or pushed job; it is ${job.state}.`);
+      throw new FactoryError('invalid_state', `Merged — archive needs a job ready for review, handed over or pushed; it is ${job.state}.`);
     }
     const marked = await logMerged(ports, job, { how: 'user', commit: null });
     if (marked === undefined) {
@@ -232,25 +263,30 @@ export async function moveParts(ports: MergedPorts, failures: Set<string>): Prom
   }
 }
 
-// What one run of the pass reads once: the fetch of each target, the Forge of each workspace.
+// What one run of the pass reads once: the fetch of each target, the Forge of each workspace; and
+// whether a workspace is due for the check for hand merges (MergedPass.run).
 interface Run {
   fetched: Map<string, Promise<boolean>>;
   forges: Map<string, Promise<Forge | undefined>>;
+  handDue(workspace: string): boolean;
 }
 
-// The jobs the pass looks at: every pushed job, and every handed_over job with no step of the
-// hand-over in progress and without continues (a continued branch's merge request was open before
-// the job and may be merged without its change); with a base that is no option.
+// The jobs the pass looks at, with a base that is no option: every pushed job; every handed_over
+// job with no step of the hand-over in progress (one with continues for a hand merge only: a
+// continued branch's merge request was open before the job and may be merged without its change);
+// every ready_for_human_review job with no cut-off step of the hand-over, for its recorded merge
+// request (signals 1 and 2) and a hand merge.
 const candidate = (job: Job): boolean => !job.base.startsWith('-')
-  && (job.state === 'pushed' || (job.state === 'handed_over' && job.handover?.step === null && job.continues === null));
+  && (job.state === 'pushed' || ((job.state === 'handed_over' || job.state === 'ready_for_human_review') && (job.handover?.step ?? null) === null));
 
 // sf serve's pass of merged jobs. The signals of each candidate, in order; the first that says
 // merged decides (signal). A merged handed_over job first goes to pushed through markHandedDone (a
-// refusal leaves it for the next run, logged); then merged_on_target in its event log and the
-// Archive (its Task file too). A workspace that cannot be resolved is skipped. Returns the jobs
-// archived, as they were when archived (pushed).
-async function archiveMerged(ports: MergedPorts, failures: Set<string>): Promise<Job[]> {
-  const run: Run = { fetched: new Map(), forges: new Map() };
+// refusal leaves it for the next run, logged; silent for a hand merge); a ready_for_human_review
+// one in logMerged; then merged_on_target in its event log and the Archive (its Task file too). A
+// workspace that cannot be resolved is skipped. Returns the jobs archived, as they were when
+// archived (pushed).
+async function archiveMerged(ports: MergedPorts, failures: Set<string>, handDue: (workspace: string) => boolean): Promise<Job[]> {
+  const run: Run = { fetched: new Map(), forges: new Map(), handDue };
   const archived: Job[] = [];
   for (const job of await ports.store.jobs.list()) {
     if (!candidate(job)) {
@@ -267,7 +303,7 @@ async function archiveMerged(ports: MergedPorts, failures: Set<string>): Promise
         continue;
       }
       if (job.state === 'handed_over') {
-        await ports.markHandedDone(job.workspace, job.ticket);
+        await ports.markHandedDone(job.workspace, job.ticket, found.how === 'hand', found.how === 'hand' ? (current) => sameHandEvidence(job, current) : undefined);
       }
       const marked = await logMerged(ports, job, found);
       if (marked !== undefined) {
@@ -290,14 +326,20 @@ async function archiveMerged(ports: MergedPorts, failures: Set<string>): Promise
 //    host reports merged; without a record, the latest merged merge request of the job's branch
 //    into its base merged at or after the job's created_at (an older job's branch of the same name
 //    does not count). A host error is logged once per workspace until a host read of it works.
-// Both are skipped for a job with continues.
-// 3. base, for a pushed job only: one `git fetch --no-tags origin <base>` per workspace and target
-//    in the work checkout under its Git lock (it moves refs/remotes/origin/<base> and FETCH_HEAD only),
-//    then branchMerged (src/setup.ts): the job's tip is an ancestor of origin/<base>. A squash or
-//    rebase merge is not: only the host or Merged — archive finds it. For a handed_over job no ref is
-//    read and nothing fetched: its commits are the user's, and no ref shows its change on the base.
+// Both are skipped for a job with continues, and for a ready_for_human_review job without a recorded
+// merge request (its branch is not looked up).
+// 3. hand, for each of the three states (handMerge), when the workspace is due (Run.handDue): one
+//    `git fetch --no-tags origin <base>` per workspace and target in the work checkout under its Git
+//    lock (it moves refs/remotes/origin/<base> and FETCH_HEAD only), then a commit of origin/<base>
+//    that names the ticket and changes a path of the job's change. Before the base signal, so a
+//    pushed job merged by hand is marked with that commit, its subject and its committer date.
+// 4. base, for a pushed job only, when it can have a hand-merge check after one in the same run that
+//    worked and found none: the same fetch, then branchMerged (src/setup.ts): the job's tip is an
+//    ancestor of origin/<base>. A squash or rebase merge is not: only the host, a hand merge or
+//    Merged — archive finds it. For a handed_over job no ancestor is read: its commits are the
+//    user's, and no ref shows its change on the base.
 async function signal(ports: MergedPorts, failures: Set<string>, run: Run, job: Job, workspace: Workspace): Promise<Found | undefined> {
-  if (job.continues === null) {
+  if (job.continues === null && (job.state !== 'ready_for_human_review' || job.mr !== null)) {
     const forgeOfRun = (): Promise<Forge | undefined> => {
       if (!run.forges.has(workspace.name)) {
         run.forges.set(workspace.name, forgeOf(ports.settings, workspace));
@@ -320,18 +362,56 @@ async function signal(ports: MergedPorts, failures: Set<string>, run: Run, job: 
       return found;
     }
   }
-  if (job.state !== 'pushed') {
-    return undefined;
+  // The fetch of the job's target, once per run.
+  const fetched = (): Promise<boolean> => {
+    const target = `${job.workspace}/${job.base}`;
+    if (!run.fetched.has(target)) {
+      run.fetched.set(target, fetchTarget(ports.locks, workspace, job.base, failures));
+    }
+    return run.fetched.get(target)!;
+  };
+  // A merge request the factory tracks as merged is that path's to mark (signal 1, or none for a
+  // job with continues): never a hand merge besides. A job without a base or prepared commit is not
+  // checked for one, and fetches nothing for it. A job that can be checked waits for a run its
+  // workspace is due in: the base signal never decides before its hand merge was looked for.
+  if (job.mr?.state !== 'merged' && job.base_commit !== null && job.prepared_commit !== null) {
+    if (!run.handDue(job.workspace) || !(await fetched())) {
+      return undefined;
+    }
+    // A check that failed could not tell: the base signal waits for one that works.
+    const hand = await handMerge(ports, failures, job, workspace);
+    if (hand !== undefined) {
+      return hand === 'failed' ? undefined : hand;
+    }
   }
-  const target = `${job.workspace}/${job.base}`;
-  if (!run.fetched.has(target)) {
-    run.fetched.set(target, fetchTarget(ports.locks, workspace, job.base, failures));
-  }
-  if (!(await run.fetched.get(target))) {
+  if (job.state !== 'pushed' || !(await fetched())) {
     return undefined;
   }
   const commit = await ports.locks.gitLocked(job.workspace, () => branchMerged(workspace.workCheckout, job));
   return commit === undefined ? undefined : { how: 'base', commit };
+}
+
+// Signal 3 (no fetch of its own; the caller fetched the target): handMergeCommit (src/hand-merge.ts)
+// under the workspace's Git lock, read only: the merge found, undefined when the check found none,
+// 'failed' when it could not tell (a Git failure, logged once per job until a check of it works).
+// A job without a base or prepared commit is not checked: undefined.
+async function handMerge(ports: MergedPorts, failures: Set<string>, job: Job, workspace: Workspace): Promise<Found | 'failed' | undefined> {
+  const { base_commit: baseCommit, prepared_commit: prepared } = job;
+  if (baseCommit === null || prepared === null) {
+    return undefined;
+  }
+  const key = `${job.workspace}/${job.ticket} hand`;
+  try {
+    const found = await ports.locks.gitLocked(job.workspace, () => handMergeCommit(workspace.workCheckout, { ...job, base_commit: baseCommit, prepared_commit: prepared }, FETCH_TIMEOUT_MS));
+    failures.delete(key);
+    return found === undefined ? undefined : { how: 'hand', commit: found.commit, subject: found.subject, merged_at: found.committed_at };
+  } catch (error) {
+    if (!failures.has(key)) {
+      failures.add(key);
+      console.error(`${job.workspace}/${job.ticket}: the check for a merge by hand on ${job.base} failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    return 'failed';
+  }
 }
 
 // The workspace's Forge when its merge requests are on (its origin's host and token), else undefined.
@@ -392,10 +472,17 @@ async function fetchTarget(locks: LockPort, workspace: Workspace, base: string, 
   if (!failures.has(key)) {
     failures.add(key);
     const why = fetch.code === null ? 'did not finish in time' : `failed: ${fetch.stderr.trim().slice(0, 500)}`;
-    console.error(`${key}: git fetch --no-tags origin ${base} ${why}. Its pushed jobs are not checked for a merge on their base until a fetch works.`);
+    console.error(`${key}: git fetch --no-tags origin ${base} ${why}. Its jobs are not checked for a merge on their base until a fetch works.`);
   }
   return false;
 }
+
+// Whether the job read now (current) is still the one a hand merge was found for (found): the same
+// run and iteration, base, base and prepared commits (the range and the paths the check read), and
+// no merge request the factory tracks as merged (that path's to mark). A stale finding is dropped;
+// the next due check looks again.
+const sameHandEvidence = (found: Job, current: Job): boolean => current.created_at === found.created_at && current.iteration === found.iteration
+  && current.base === found.base && current.base_commit === found.base_commit && current.prepared_commit === found.prepared_commit && current.mr?.state !== 'merged';
 
 // merged_on_target in the job's event log, under the lock and only while the ticket's job is still
 // this one and pushed (no new job since it was read); written once: a log that has one gets no
@@ -405,15 +492,22 @@ async function fetchTarget(locks: LockPort, workspace: Workspace, base: string, 
 // first, with the merge commit (a null one counts as missing) and the host's merge time it lacked;
 // the mark then carries the record's commit and time as written, so a time recorded meanwhile (the
 // first one) is the mark's too. A ticket the automatic landing owns is marked only by that landing
-// (landingId). The current job when it is marked, else undefined.
+// (landingId). A job read ready_for_human_review (its recorded merge request merged, a hand merge, or
+// the user's Merged — archive) that still is, with no cut-off step of the hand-over, goes to pushed
+// (marked_done) in the same lock acquisition (its job-scoped entry) once the checks of its finding
+// hold (a host merge's merge request, a hand merge's evidence: sameHandEvidence), silent for a hand
+// merge (SILENT_LINES), so it is never pushed without its mark. The current job when it is marked,
+// else undefined.
 function logMerged(ports: Pick<MergedPorts, 'store' | 'locks' | 'settings'>, job: Job, found: Found, landingId?: string): Promise<Job | undefined> {
   const { store, locks } = ports;
-  return locks.locked(async () => {
+  const fromReady = job.state === 'ready_for_human_review';
+  const lock = <T>(work: () => Promise<T>): Promise<T> => (fromReady ? lockedJob(locks, { workspace: job.workspace, ticket: job.ticket }, work) : locks.locked(work));
+  return lock(async () => {
     let current = await store.jobs.read(job.workspace, job.ticket).catch(() => undefined);
-    if (current?.state !== 'pushed' || current.created_at !== job.created_at || (await owned(ports.settings, job, landingId))) {
+    if (current === undefined || current.created_at !== job.created_at || (await owned(ports.settings, job, landingId))
+      || (found.how === 'hand' && !sameHandEvidence(job, current))) {
       return undefined;
     }
-    let mark = found;
     if (found.how === 'host') {
       const recorded = found.recorded;
       const same = recorded === undefined
@@ -422,6 +516,16 @@ function logMerged(ports: Pick<MergedPorts, 'store' | 'locks' | 'settings'>, job
       if (!same || current.continues !== null) {
         return undefined;
       }
+    }
+    if (fromReady && current.state === 'ready_for_human_review' && (current.handover?.step ?? null) === null) {
+      // from: ready_for_human_review (checked above)
+      current = await store.transition(current, 'pushed', 'marked_done', undefined, found.how === 'hand' ? SILENT_LINES : undefined);
+    }
+    if (current.state !== 'pushed') {
+      return undefined;
+    }
+    let mark = found;
+    if (found.how === 'host') {
       if (current.mr !== null) {
         const mr = mergedRecord(current.mr, found);
         if (mr !== current.mr) {
@@ -435,7 +539,7 @@ function logMerged(ports: Pick<MergedPorts, 'store' | 'locks' | 'settings'>, job
       await store.jobs.appendEvent(job.workspace, job.ticket, {
         ts: now(), iteration: current.iteration, type: 'merged_on_target', commit: mark.commit, target: current.base, how: mark.how, ...(mark.mr !== undefined ? { mr: mark.mr } : {}),
         ...(mark.mr_host !== undefined ? { mr_host: mark.mr_host } : {}), ...(mark.mr_url !== undefined ? { mr_url: mark.mr_url } : {}),
-        ...(mark.merged_at !== undefined ? { merged_at: mark.merged_at } : {}),
+        ...(mark.merged_at !== undefined ? { merged_at: mark.merged_at } : {}), ...(mark.subject !== undefined ? { subject: mark.subject } : {}),
       });
     }
     return current;

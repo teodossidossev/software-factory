@@ -121,9 +121,10 @@ export type EventRecord = { ts: string; iteration: number; continuation?: string
   | { type: 'merge_checked'; base_commit: string | null; outcome: 'passed' | 'failed' | 'conflict' | 'timed_out' | 'aborted'; duration_ms: number; tree?: string; command?: string; reused?: import('./test-command.js').ReusedRun }
   | { type: 'merge_check_waiting'; holder: string }
   | { type: 'merge_check_lane_skipped'; reason: string }
-  // Landed on the target, then archived; how (absent: base): the pass found commit on the target, the host said merge request mr merged, or the user's Merged — archive.
-  // With how host: mr_host and mr_url name the merge request, merged_at is the host's merge time when known.
-  | { type: 'merged_on_target'; commit: string | null; target: string; how?: 'base' | 'host' | 'user'; mr?: number; mr_host?: JobMr['host']; mr_url?: string; merged_at?: string }
+  // Landed on the target, then archived; how (absent: base): the pass found commit on the target, the host said merge request mr merged, the user's Merged — archive,
+  // or the pass found the user's hand merge (hand: commit is a commit of the target that names the ticket and changes a path of the job's change, subject its subject).
+  // With how host: mr_host and mr_url name the merge request, merged_at is the host's merge time when known. With how hand: merged_at is the commit's committer date.
+  | { type: 'merged_on_target'; commit: string | null; target: string; how?: 'base' | 'host' | 'user' | 'hand'; mr?: number; mr_host?: JobMr['host']; mr_url?: string; merged_at?: string; subject?: string }
   // The user's own action, never its text (src/user-actions.ts): a Say (sf say, a suggestion's or
   // the last review's Send, a Resume with a message), written after its prompt was sent; a Settle
   // of a ledger entry, written after the ledger, with the entry's id and the user's decision, at

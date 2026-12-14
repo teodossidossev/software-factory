@@ -3432,6 +3432,7 @@ any other is refused with `illegal_transition`.
 | `ready_for_human_review` | `handed_over` | `hand_over` |
 | `ready_for_human_review` | `preparing_mr` | `move` |
 | `ready_for_human_review` | `pushed` | `push` |
+| `ready_for_human_review` | `pushed` | `marked_done` |
 | `ready_for_human_review` | `aborted` | `abort` |
 | `handed_over` | `working` | `say` |
 | `handed_over` | `working` | `quick_fix` |

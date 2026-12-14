@@ -7,6 +7,7 @@ import { readFile, stat } from 'node:fs/promises';
 import type { Span } from './digest-run.js';
 import type { LiveBranch, MyCommit } from './digest.js';
 import { type Job, type JobState, type JobStore, TERMINAL_STATES } from './jobs.js';
+import { mergeTime } from './merge-time.js';
 import { FileCache } from './setup-display.js';
 import { parseFrontMatter } from './task-file.js';
 
@@ -88,6 +89,8 @@ interface EventLine {
   type?: unknown;
   mr_state?: unknown;
   state?: { to?: unknown };
+  how?: unknown;
+  merged_at?: unknown;
 }
 
 // The events.jsonl lines of a state change, a merge request or merged_on_target; [] when the file is
@@ -134,12 +137,14 @@ export async function mergedOnTarget(path: string): Promise<boolean> {
   return targetMarks.get(path).catch(() => false);
 }
 
-// The ts of the last event that matches, or undefined.
+// The ts of the last event that matches, or undefined; for a merge found by hand (merged_on_target,
+// how hand), its commit's committer date (merged_at) when valid, so a merge found days later is
+// dated when it happened.
 function lastTs(lines: EventLine[], matches: (line: EventLine) => boolean): string | undefined {
   for (let index = lines.length - 1; index >= 0; index -= 1) {
     const line = lines[index]!;
     if (matches(line) && typeof line.ts === 'string') {
-      return line.ts;
+      return (onTarget(line) && line.how === 'hand' ? mergeTime(line.merged_at) : undefined) ?? line.ts;
     }
   }
   return undefined;

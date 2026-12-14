@@ -338,6 +338,11 @@ function recordLines(record: Record<string, unknown>): string[] {
     const what = Array.isArray(record.paths) ? `${record.paths.map(String).join(', ')}${more}` : 'the worktree';
     return [`${prefix} nothing committed: ${oneLine(what)} changed since iteration ${String(record.iteration)} was reviewed; back to review`];
   }
+  // sf serve's pass of merged jobs found the user's merge by hand: the base, the commit's short sha and subject.
+  if (record.type === 'merged_on_target' && record.how === 'hand') {
+    const commit = typeof record.commit === 'string' ? record.commit.slice(0, 7) : '?';
+    return [`${prefix} Merged by hand in ${String(record.target)}: ${commit} ${oneLine(typeof record.subject === 'string' ? record.subject : '')}`.trimEnd()];
+  }
   if (record.type === 'merge_request') {
     const verb = { created: 'opened', reused: 'already open, reused', merged: 'merged', updated: `found ${String(record.mr_state)} on the host`, found: 'found open for the branch' }[String(record.action)] ?? String(record.action);
     return [`${prefix} merge request #${String(record.number)} ${verb}: ${String(record.url)}`];

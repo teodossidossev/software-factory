@@ -2,13 +2,13 @@
 // the user's standing approval of 2026-12-13 (the push, the merge request's creation and merge, the simplification Skip; that workspace alone; autoLand read live
 // by both engines). Passes run after sf serve's recovery, on every ready or pushed state change and every five seconds, never overlapping: the records are
 // reconciled, then, unless a record owns the slot or cannot be read, sf update runs or the run queue is held, at most one job is claimed.
-// Eligible: an opted-in workspace's job without continues (reported once per revision), ready_for_human_review or pushed in its current iteration, not pushed
-// from handed_over, no cut-off hand-over step; every lands_after ticket merged (Setup.dependencyStates, fresh), a builds_on ticket merged and moved off; its
-// prepared commit's tree the reviewed commit_tree, or its change from the target it was prepared on exactly the reviewed change (auto-land-evidence.ts);
-// the review proved by the iteration's unified results (a gate's Accept waives the findings it named, no other); the test and e2e commands, when configured,
-// proved passed with the command configured now: on classic by the iteration's record and its embedded output, on the reviewed tree or the prepared commit's
-// (the record and its attachment on one tree), else (and on the workflow engine) on the reviewed tree by the unified results (a pass, a reuse on the same tree
-// and command, or a failure the user accepted) and a readable evidence file.
+// Eligible: an opted-in workspace's job without continues, not a workflow canary (canary_revision) while its workspace is classic (readWorkspaceEngine at each pass
+// and claim; each reported once per revision), ready_for_human_review or pushed in its current iteration, not pushed from handed_over, no cut-off hand-over step;
+// every lands_after ticket merged (Setup.dependencyStates, fresh), a builds_on ticket merged and moved off; its prepared commit's tree the reviewed commit_tree, or
+// its change from the target it was prepared on exactly the reviewed change (auto-land-evidence.ts); the review proved by the iteration's unified results (a gate's
+// Accept waives the findings it named, no other); the test and e2e commands, when configured, proved passed with the command configured now: on classic by the
+// iteration's record and its embedded output, on the reviewed tree or the prepared commit's (the record and its attachment on one tree), else (and on the workflow
+// engine) on the reviewed tree by the unified results (a pass, a reuse on the same tree and command, or a failure the user accepted) and a readable evidence file.
 // Anything missing stays with the user. Order: the latest readiness, oldest first (else the push's time, else updated_at), then workspace and ticket.
 // The claim, under the operation lock with the job read again, creates <stateDir>/auto-land/<id>.json exclusively before any effect (id: the SHA-256 hex of
 // [workspace, ticket, created_at, iteration, sha]); a record not finished owns the slot and its ticket (Start, Reset, the Archive, Merged — archive, the pass of
@@ -38,6 +38,7 @@ import type { ReviewResult } from '../review-results.js';
 import type { MergeCheckObservation } from '../merge-check.js';
 import { type DependencyRow, ticketMerged } from '../setup.js';
 import { landsAfter, parseFrontMatter, readTask, type TicketRef } from '../task-file.js';
+import { readWorkspaceEngine } from '../workspace-engine.js';
 import { openAttempt, type DeliveryAttempt } from './delivery-effects.js';
 import type { MrOutcome, Retired } from './dto.js';
 import type { JobStorePort, LockPort } from './ports.js';
@@ -54,8 +55,8 @@ export const OWNING_STATUSES: readonly LandingStatus[] = LANDING_STATUSES.filter
 
 // The pass's timer, the retry's waits, the update's waits; a spawned updater that has not taken its record after UPDATER_START_MS is interrupted.
 export const PASS_EVERY_MS = 5_000, CHECK_RETRY_CAP_MS = 30 * 60_000, LOAD_SAMPLE_MS = 30_000, PLANNER_QUIET_MS = 10 * 60_000, UPDATE_CAP_MS = 2 * 60 * 60_000, UPDATER_START_MS = 60_000;
-// What a report of a job that continues another ticket's merge request says (once per revision).
-export const CONTINUES_REFUSAL = "continues another ticket's MR: lands by hand";
+// What the reports (once per revision) of a job that continues another ticket's merge request and of a workflow canary of a classic workspace say.
+export const CONTINUES_REFUSAL = "continues another ticket's MR: lands by hand", CANARY_REFUSAL = 'a workflow canary of a classic workspace: waits for the switch to the workflow engine, or lands by hand';
 // The updater's outcomes that hold the queue and finish the landing: a failed build, rollback or smoke, a restart not come back, an interruption.
 const HOLD_CODES: readonly string[] = ['update_failed', 'rollback_failed', 'smoke_failed', 'serve_not_started', 'update_interrupted'];
 
@@ -343,10 +344,7 @@ export class AutoLand {
 
   async #eligible(job: Job, workspace: Workspace): Promise<Candidate | undefined> {
     const { jobs, stateDir } = this.#ports;
-    if (job.mr !== null && job.mr.state !== 'open') {
-      return undefined;
-    }
-    if ((job.handover?.step ?? null) !== null) {
+    if ((job.mr !== null && job.mr.state !== 'open') || (job.handover?.step ?? null) !== null) {
       return undefined;
     }
     const sha = job.prepared_commit;
@@ -360,9 +358,9 @@ export class AutoLand {
     }
     const key: LandingKey = { workspace: job.workspace, ticket: job.ticket, created_at: job.created_at, iteration: job.iteration, sha };
     const id = landingId(key);
-    if (job.continues !== null) {
-      await this.#reportOnce(job, id, CONTINUES_REFUSAL);
-      return undefined;
+    const refusal = job.continues !== null ? CONTINUES_REFUSAL : (await this.#waitingCanary(job)) ? CANARY_REFUSAL : undefined;
+    if (refusal !== undefined) {
+      return void (await this.#reportOnce(job, id, refusal));
     }
     // Every ticket it lands after merged, asked now.
     const refs = landsAfter(parseFrontMatter(await readTask(workspace, job.ticket)) ?? new Map<string, string>(), job.workspace);
@@ -469,7 +467,7 @@ export class AutoLand {
 
   // The claim: under the operation lock, with the job read again and still the candidate (state,
   // created_at, iteration, prepared commit), not marked merged (merged_on_target: the pass of merged jobs or Merged — archive,
-  // before its Archive), and no record owning the ticket, the record created exclusively. undefined when it was not claimed.
+  // before its Archive), not a canary whose workspace went back to classic, and no record owning the ticket, the record created exclusively. undefined when it was not claimed.
   async #claim(candidate: Candidate): Promise<{ id: string; record: LandingRecord } | undefined> {
     const { jobs, locks, stateDir } = this.#ports;
     const { job, sha } = candidate;
@@ -478,7 +476,7 @@ export class AutoLand {
     return locks.locked(async () => {
       const current = await jobs.read(job.workspace, job.ticket).catch(() => undefined);
       if (current === undefined || current.created_at !== job.created_at || current.iteration !== job.iteration || current.state !== job.state || current.prepared_commit !== sha
-        || (await mergedOnTarget(jobs.eventsPath(job.workspace, job.ticket)))) {
+        || (await mergedOnTarget(jobs.eventsPath(job.workspace, job.ticket))) || (await this.#waitingCanary(current))) {
         return undefined;
       }
       if ((await landingOwner(stateDir, job.workspace, job.ticket)) !== undefined) {
@@ -494,6 +492,8 @@ export class AutoLand {
   }
 
   #write = async (id: string, record: LandingRecord): Promise<LandingRecord> => (await writeLanding(this.#ports.stateDir, id, record), record);
+  // A workflow canary whose workspace's engine is not workflow now: the advisory reader (a file it cannot read is classic) on this state directory, never cached.
+  #waitingCanary = async (job: Job): Promise<boolean> => job.canary_revision !== undefined && (await readWorkspaceEngine(job.workspace, this.#ports.stateDir)) !== 'workflow';
 
   // The record's next step, by its status.
   async #advance(id: string, start: LandingRecord): Promise<void> {

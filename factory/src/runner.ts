@@ -19,6 +19,7 @@ import { internalError } from './http.js';
 import type { Job, JobState, JobStore } from './jobs.js';
 import type { Decision } from './ledger.js';
 import { isAlive, liveOwner, staleOwner, tryLock } from './pid-lock.js';
+import { PreparationLogs } from './preparation-log.js';
 
 // What sf serve asks of a job's runner. turn: the first turn of a started job (its prompt, and the
 // image blocks that go with it), sent without a reply being awaited; the others are the
@@ -658,20 +659,40 @@ export async function runJob(jobDir: string, work: RunnerWork, options: RunOptio
   }
 }
 
+// What followJobs tells besides the state changes: onPreparationEvent, once per look for a job in
+// MR preparation whose events.jsonl got a complete line of PREPARATION_EVENTS (src/preparation-log.ts)
+// of its current iteration since the last look; watch: whether fs.watch starts looks too (default:
+// true; false: the interval alone).
+export interface FollowOptions {
+  onPreparationEvent?: (workspace: string, ticket: string) => void;
+  watch?: boolean;
+}
+
 // sf serve's view of the state the runners write: the jobs whose job.json changed since the last
-// look go to the listener with their previous state. A look follows each change under the jobs
-// directory to a job.json or an events.jsonl (fs.watch; every state change appends its line to
-// events.jsonl after job.json is written, so the look after it sees the new state), at most every
-// 100 ms, and runs every interval regardless.
-export function followJobs(jobs: JobStore, listener: (job: Job, from: JobState | null) => void, intervalMs = 1_000): { close(): void } {
+// look go to the listener with their previous state; for each job in MR preparation, its log is read
+// on from where the last look left it (src/preparation-log.ts: also when its job.json did not change),
+// and a run's event there goes to options.onPreparationEvent once per look; a job that left MR
+// preparation or the list loses its offset. A look follows each change under the jobs directory to
+// a job.json or an events.jsonl (fs.watch, unless options.watch is false; every state change
+// appends its line to events.jsonl after job.json is written, so the look after it sees the new
+// state), at most every 100 ms, and runs every interval regardless.
+export function followJobs(jobs: JobStore, listener: (job: Job, from: JobState | null) => void, intervalMs = 1_000, options: FollowOptions = {}): { close(): void } {
   const seen = new Map<string, { text: string; state: JobState }>();
+  const logs = new PreparationLogs();
   let first = true;
   let busy = false;
   let again = false;
   let closed = false;
   const look = async (): Promise<void> => {
+    const preparing = new Set<string>();
     for (const job of await jobs.list()) {
       const key = `${job.workspace}/${job.ticket}`;
+      if (job.state === 'preparing_mr' && options.onPreparationEvent !== undefined) {
+        preparing.add(key);
+        if (await logs.appended(jobs.eventsPath(job.workspace, job.ticket), key, job.iteration)) {
+          options.onPreparationEvent(job.workspace, job.ticket);
+        }
+      }
       const text = JSON.stringify(job);
       const before = seen.get(key);
       if (before?.text === text) {
@@ -682,6 +703,7 @@ export function followJobs(jobs: JobStore, listener: (job: Job, from: JobState |
         listener(job, before?.state ?? null);
       }
     }
+    logs.keep(preparing);
     first = false;
   };
   const tick = (): void => {
@@ -709,13 +731,13 @@ export function followJobs(jobs: JobStore, listener: (job: Job, from: JobState |
   let watcher: FSWatcher | undefined;
   try {
     mkdirSync(jobs.root, { recursive: true, mode: 0o700 });
-    watcher = watch(jobs.root, { recursive: true }, (_event, name) => {
+    watcher = options.watch === false ? undefined : watch(jobs.root, { recursive: true }, (_event, name) => {
       if (name === null || ['job.json', 'events.jsonl'].includes(basename(name))) {
         tick();
       }
     });
-    watcher.on('error', () => watcher?.close());
-    watcher.unref();
+    watcher?.on('error', () => watcher?.close());
+    watcher?.unref();
   } catch { // no fs.watch here: the interval alone follows the jobs
   }
   tick();

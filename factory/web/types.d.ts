@@ -76,6 +76,9 @@ interface JobSummary {
   home_user_only: boolean;
   // Back to the planner (src/dashboard-payloads.ts plannerOf).
   planner: JobPlanner;
+  // What MR preparation does now, as the header says it ("Running the end-to-end tests"): only
+  // while the job is in preparing_mr (src/dashboard-preparation.ts).
+  preparation_label?: string;
 }
 
 // A job's planner block: src/dashboard-payloads.ts plannerOf. owner: who plans the ticket; chat:
@@ -108,6 +111,9 @@ interface JobRow extends JobSummary {
   pending_review_comments?: number;
   // The status of the automatic landing that owns the run: src/dashboard-payloads.ts landingOf.
   landing?: string | null;
+  // The running e2e run's Cypress progress ("Cypress: 34 of 81 specs, about 34 min left"): only
+  // while MR preparation runs it and Cypress named a spec (src/dashboard-preparation.ts).
+  cypress_progress?: string;
 }
 
 // The merge request on the Git host: src/jobs.ts JobMr.
@@ -360,6 +366,8 @@ interface JobDetail {
     checks: Record<'tests' | 'e2e', 'running' | 'passed' | 'failed' | 'unavailable' | 'accepted_failing' | null>;
     mr_prompt: boolean;
     landing: { ownership: 'owned' | 'free' | 'unresolved'; outcome: 'held' | 'refused' | 'updated' | null };
+    // The running e2e run's Cypress progress with the minutes so far and its limit; absent otherwise.
+    cypress_progress?: string;
   };
   // The unified results of the review steps' and the command steps' attempts
   // (src/review-results.ts ReviewResult), the ticket's Task checks too, in the order they started.

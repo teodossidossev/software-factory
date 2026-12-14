@@ -10,6 +10,7 @@
 // factory/README.md.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { preparationOf } from '../src/dashboard-preparation.js';
 import { served, servedDetail } from './support/dashboard-client.js';
 import { type FakeElement, type FetchRequest, loadPage, type Page } from './support/fake-dom.js';
 
@@ -209,6 +210,58 @@ test('job client: the progress strip shows the seven steps from the detail: Test
   page.streams.at(-1)!.emit('workspaces', { workspaces: [row], handoff_default: 'off', digest: null });
   await page.flush();
   assert.deepEqual(strip(page)[6], ['Merge request', 'current', 'yours to open']);
+});
+
+test('job client: in MR preparation the chip and the title say what runs, the followed detail\'s label first; the Tests step shows the Cypress note whole, rounded, with its limit; all clear after the e2e run', async () => {
+  // The notes as the server builds them (src/dashboard-preparation.ts) from a log: the run started
+  // 30.9 minutes ago and reached spec 34 of 81 after 23 minutes.
+  const at = Date.parse('2026-11-01T11:00:00.000Z');
+  const ago = (minutes: number): string => new Date(at - minutes * 60_000).toISOString();
+  const prepared = { iteration: 1, updated_at: ago(40), mr_conflict_turn: false, base: 'main', continues: null, builds_on: null, builds_on_commit: null };
+  const note = (timeout?: number): { label: string; cypress?: string } => {
+    const lines = [
+      { ts: ago(40), iteration: 1, state: { from: 'awaiting_review', to: 'preparing_mr' } },
+      { ts: ago(30.9), iteration: 1, type: 'e2e_started', run: 'e1', command: 'e2e', ports: [], ...(timeout !== undefined ? { timeout_ms: timeout } : {}) },
+      { ts: ago(7.9), iteration: 1, type: 'e2e_progress', run: 'e1', n: 34, m: 81, spec: 'a.cy.ts' },
+    ];
+    const found = preparationOf(prepared, lines.map((line) => `${JSON.stringify(line)}\n`).join(''), at);
+    return { label: found.label, ...(found.cypress !== undefined ? { cypress: found.cypress.detail } : {}) };
+  };
+  const running = { enabled: { claude_review: true, codex_gate: true, tests: true, e2e: true, mr_text: true }, checks: { tests: 'passed', e2e: 'running' }, active: ['e2e'] };
+  const shown = (label: string | undefined, extra: Record<string, unknown>): Detail => detail(job('preparing_mr', label === undefined ? {} : { preparation_label: label }), {
+    iterations: [iteration(1, { review: CLEAN_REVIEW, gate: { ...CLEAN_REVIEW, reviewer: 'codex' } })], steps_facts: stepsFacts(extra),
+  } as unknown as Partial<Omit<Detail, 'job'>>);
+  const chip = (page: Page): FakeElement => (page.$('jhead').children[3] as FakeElement).children[0] as FakeElement;
+  const chipText = (page: Page): string[] => [(chip(page).children[1] as FakeElement).textContent, chip(page).getAttribute('title')!];
+  // The board's row still says the MR writer; the followed detail is newer and wins.
+  const board = job('preparing_mr', { preparation_label: 'Writing the MR text' });
+  const first = note(75 * 60_000);
+  assert.deepEqual(first, { label: 'Running the end-to-end tests', cypress: 'Cypress: 34 of 81 specs, 30 min so far, about 34 min left (limit 75 min)' });
+  const page = await openJob(shown(first.label, { ...running, cypress_progress: first.cypress }));
+  page.streams.at(-1)!.emit('jobs', { jobs: [board] });
+  await page.flush();
+  assert.deepEqual(chipText(page), ['Running the end-to-end tests', 'Running the end-to-end tests']);
+  const tests = (page.$('jhead').querySelector('.strip')!.children as FakeElement[])[4]!;
+  assert.deepEqual([texts(tests)[1], tests.className, (tests.children[1] as FakeElement).className], [first.cypress, 'step current', 'wrap']);
+  assert.equal(page.$('jhead').querySelector('.strip .step.current')!.textContent, `Tests${first.cypress!}`);
+  // The limit in seconds, in milliseconds, or none when the run's start has none.
+  for (const [timeout, words] of [[90_000, ' (limit 90 s)'], [1500, ' (limit 1500 ms)'], [undefined, '']] as const) {
+    const next = note(timeout);
+    await show(page, shown(next.label, { ...running, cypress_progress: next.cypress }));
+    assert.equal(strip(page)[4]![2], `Cypress: 34 of 81 specs, 30 min so far, about 34 min left${words}`);
+  }
+  // A detail of another state does not lend its label: the board's.
+  await show(page, detail(job('needs_human', { preparation_label: 'Running the end-to-end tests' })));
+  assert.deepEqual(chipText(page), ['Writing the MR text', 'Writing the MR text']);
+  // The run ended: the MR writer, the plain Tests note; without any label the state's word and sentence.
+  await show(page, shown('Writing the MR text', { ...running, checks: { tests: 'passed', e2e: 'passed' }, active: [] }));
+  assert.deepEqual(chipText(page), ['Writing the MR text', 'Writing the MR text']);
+  assert.deepEqual(strip(page)[4], ['Tests', 'done', 'passed']);
+  assert.equal(((page.$('jhead').querySelector('.strip')!.children[4] as FakeElement).children[1] as FakeElement).className, '');
+  page.streams.at(-1)!.emit('jobs', { jobs: [job('preparing_mr')] });
+  await show(page, shown(undefined, { ...running, checks: { tests: 'running', e2e: null }, active: ['tests'] }));
+  assert.deepEqual(chipText(page), ['Writing the MR', 'Writing the MR text']);
+  assert.deepEqual(strip(page)[4], ['Tests', 'current', 'tests running']);
 });
 
 test('job client: the strip\'s reviewers and tests: a step the job does not run is done "Off", a gate level of none "Skipped"; findings wait for the rework with their count; a reviewer\'s stop or a test stop shows stopped; without the facts the steps wait', async () => {

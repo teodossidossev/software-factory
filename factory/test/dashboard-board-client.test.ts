@@ -328,6 +328,34 @@ test('board client: a Working card says the step, the thin progress, the ready e
   assert.deepEqual(actions(card(page, 'app/P')), []);
 });
 
+test('board client: a preparing card keeps "Preparing merge request", names who acts in its colour and shows the Cypress progress below, redrawn by a jobs event', async () => {
+  const e2eNow = { who: 'Factory', what: 'running the end-to-end tests', ts: minutesAgo(23) };
+  const jobs = [
+    job('E', 'preparing_mr', { now: e2eNow, preparation_label: 'Running the end-to-end tests', cypress_progress: 'Cypress: 3 of 81 specs' }),
+    job('C', 'preparing_mr', { now: { who: 'Implementer', what: 'resolving conflicts with main', ts: minutesAgo(1) }, preparation_label: 'Resolving conflicts with main' }),
+    job('M', 'preparing_mr', { now: { who: 'MR writer', what: 'writing the MR text', ts: minutesAgo(1) }, preparation_label: 'Writing the MR text' }),
+    // A progress on another state is not shown.
+    job('R', 'awaiting_review', { now: { who: 'Claude review', what: 'reviewing iteration 1', ts: minutesAgo(1) }, cypress_progress: 'Cypress: 1 of 2 specs' }),
+  ];
+  const page = await openBoard(jobs, []);
+  const whoOf = (key: string): FakeElement => part(card(page, key), 'now')!.all().find((element) => element.tagName === 'B')!;
+  const e = card(page, 'app/E');
+  assert.deepEqual([part(e, 'step')!.textContent, part(e, 'now')!.textContent, part(e, 'progress')!.textContent], [
+    'Preparing merge request', 'Factory running the end-to-end tests', 'Cypress: 3 of 81 specs',
+  ]);
+  // The progress line comes right below the Now line.
+  const metas = e.all().filter((element) => element.classList.contains('meta'));
+  assert.deepEqual(metas.map((element) => element.className), ['meta now', 'meta progress']);
+  assert.deepEqual(['app/E', 'app/C', 'app/M', 'app/R'].map((key) => whoOf(key).className), ['factory', '', 'factory', '']);
+  assert.deepEqual(['app/C', 'app/M', 'app/R'].map((key) => part(card(page, key), 'progress')), [undefined, undefined, undefined]);
+  // A jobs event redraws it: the estimate from spec 4 on, then none once the run ended.
+  page.streams.at(-1)!.emit('jobs', { jobs: [{ ...jobs[0], cypress_progress: 'Cypress: 34 of 81 specs, about 34 min left' }, ...jobs.slice(1)], landings: [] });
+  assert.equal(part(card(page, 'app/E'), 'progress')!.textContent, 'Cypress: 34 of 81 specs, about 34 min left');
+  const { cypress_progress: _gone, ...ended } = jobs[0]! as typeof jobs[0] & { cypress_progress?: string };
+  page.streams.at(-1)!.emit('jobs', { jobs: [{ ...ended, now: { who: 'MR writer', what: 'writing the MR text', ts: minutesAgo(0) }, preparation_label: 'Writing the MR text' }, ...jobs.slice(1)], landings: [] });
+  assert.deepEqual([part(card(page, 'app/E'), 'progress'), part(card(page, 'app/E'), 'step')!.textContent, part(card(page, 'app/E'), 'now')!.textContent], [undefined, 'Preparing merge request', 'MR writer writing the MR text']);
+});
+
 test('board client: the job page\'s sentence of a job parked on a usage limit or on the Claude login', async () => {
   // The header says the state in a word beside its dot; the whole sentence is its title.
   const sentenceOf = async (row: Job): Promise<string> => {

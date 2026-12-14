@@ -34,10 +34,13 @@ export const RETRY_MS = 3_000;
 export const LOAD_ERROR_EVENT = 'dashboard-load-error';
 // The events of a followed job after which its page gets the job's detail again: the end of a
 // command step, whose result the detail shows (its sidecar is written before the event), the
-// dashboard's capture among them; and what the job page's progress strip reads of the detail's
-// steps_facts without a state change: the gate level, a test or e2e run started, a prompt (the MR
-// text's), the automatic landing's actions.
-export const DETAIL_EVENTS: ReadonlySet<string> = new Set(['tests', 'tests_reused', 'e2e', 'merge_checked', 'dashboard_screenshots', 'gate_level', 'tests_started', 'e2e_started', 'prompt', 'auto_land']);
+// dashboard's capture among them; and what the job page's progress strip and header read of the
+// detail without a state change: the gate level, a test or e2e run waiting or started, a Cypress
+// spec of the e2e run (src/dashboard-preparation.ts), a prompt (the MR text's), the automatic
+// landing's actions.
+export const DETAIL_EVENTS: ReadonlySet<string> = new Set([
+  'tests', 'tests_reused', 'e2e', 'merge_checked', 'dashboard_screenshots', 'gate_level', 'tests_waiting', 'tests_started', 'e2e_waiting', 'e2e_started', 'e2e_progress', 'prompt', 'auto_land',
+]);
 
 // A change with one more kind than Change's: coordinator, the coordinator's state changed (an sf
 // coordinator write, or a request for a status that POST api/coordinator/request opened;

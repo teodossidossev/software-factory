@@ -68,6 +68,9 @@ function jobHead(job: JobRow, extra: HTMLElement | null): HTMLElement {
   return row;
 }
 
+// The actors of a Now line drawn in the factory's colour.
+const FACTORY_ACTORS: readonly string[] = ['Factory', 'MR writer'];
+
 // A Working card: the step, the thin progress, the ready estimate and the cost so far (only a
 // positive one); a parked job's limit in words; Paused's Resume, the one button, while the job's
 // actions offer it.
@@ -108,9 +111,14 @@ function workingCard(job: JobRow): HTMLLIElement {
   } else {
     const now = nowLine(job);
     const line = el('div', 'meta now');
-    line.append(el('b', '', now.who), document.createTextNode(` ${now.what}`));
+    // The actor in its colour: the factory's for the Factory and the MR writer, else the Implementer's.
+    line.append(el('b', FACTORY_ACTORS.includes(now.who) ? 'factory' : '', now.who), document.createTextNode(` ${now.what}`));
     line.setAttribute('title', now.what);
     item.append(line);
+    // MR preparation's running e2e run: its Cypress progress below.
+    if (job.state === 'preparing_mr' && typeof job.cypress_progress === 'string' && job.cypress_progress !== '') {
+      item.append(el('div', 'meta progress', job.cypress_progress));
+    }
   }
   item.append(...cardOutcome(key, false));
   return item;

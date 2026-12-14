@@ -83,6 +83,8 @@ code, pre, .mono { font-family: var(--mono); }
 .card .title { font-weight: 600; line-height: 1.35; text-wrap: balance; }
 .card .now { font-size: 12px; display: flex; gap: 6px; align-items: baseline; min-width: 0; }
 .card .now b { color: var(--a-impl); white-space: nowrap; }
+.card .now b.factory { color: var(--a-factory); }
+.card .meta.progress { overflow-wrap: anywhere; min-width: 0; }
 .card .now span { font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .card .reason { font-size: 13px; font-weight: 600; color: var(--s-human); display: flex; gap: 6px; flex-wrap: wrap; align-items: baseline; }
 .card .reason.ready { color: var(--s-ready); }
@@ -151,6 +153,7 @@ code, pre, .mono { font-family: var(--mono); }
 .strip .step { display: grid; gap: 1px; padding: 6px 10px 8px; margin-top: -3px; border-top: 3px solid var(--border); font-size: 12px; color: var(--muted); min-width: 0; }
 .strip .step b { color: var(--fg); font-weight: 600; font-size: 13px; }
 .strip .step b, .strip .step span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.strip .step span.wrap { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
 .strip .step.done { border-top-color: var(--s-ready); }
 .strip .step.current { border-top-color: var(--s-working); background: var(--selected); }
 .strip .step.stopped { border-top-color: var(--s-human); }

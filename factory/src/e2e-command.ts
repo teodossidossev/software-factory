@@ -86,11 +86,13 @@ export type E2eRecord = TestsRecord & { ports: number[]; failed_tests: string[] 
 export type E2eResult = { aborted: false; record: E2eRecord } | { aborted: true; changed?: string };
 
 // The e2e events of a job: waiting for the host-wide lock (holder: its holder), the run started
-// (ports: [] without any), and how it ended (failed_tests: how many it named; tail: the output's
-// last lines for the Stream, as the tests event's).
+// (ports: [] without any; timeout_ms: the run's limit, absent in older logs), a Cypress spec started
+// (src/cypress-progress.ts: spec n of m, its first header only), and how it ended (failed_tests:
+// how many it named; tail: the output's last lines for the Stream, as the tests event's).
 export type E2eEvent =
   | { type: 'e2e_waiting'; run: string; holder: string }
-  | { type: 'e2e_started'; run: string; command: string; ports: number[] }
+  | { type: 'e2e_started'; run: string; command: string; ports: number[]; timeout_ms?: number }
+  | { type: 'e2e_progress'; run: string; n: number; m: number; spec: string }
   | {
     type: 'e2e'; run: string; command: string; outcome: TestsOutcome; exit_code: number | null; timed_out: boolean; duration_ms: number; reason?: string;
     failed_tests: number; tail: string; tail_truncated?: true;

@@ -364,9 +364,15 @@ export function streamEvents(job: string | null): FixtureEvent[] {
   return row === undefined ? events : [...events, { event: 'job', data: detail(row) }];
 }
 
+// The ready job's Report of its iteration: the Stream's round reads its Done section for its row.
+const REPORT = '# Report: SF-1, iteration 1\n\n## Done\n\nThe greeting names the whole world.\n\n## Checks\n\nnpm test: pass\n';
+
 // The reply to a GET of the page (path: after the origin, without its query), or undefined for a
-// path it does not read: a 404.
+// path it does not read: a 404. A string is a text reply (the Report), anything else JSON.
 export function fixtureReply(path: string, query: URLSearchParams): unknown {
+  if (path === `/api/jobs/${WS}/${READY.ticket}/iterations/1/report`) {
+    return REPORT;
+  }
   const job = /^\/api\/jobs\/([^/]+)\/([^/]+)(?:\/(stream|changes|file|mr-view))?$/u.exec(path);
   if (job !== null) {
     const row = JOBS.find((each) => each.workspace === decodeURIComponent(job[1]!) && each.ticket === decodeURIComponent(job[2]!));

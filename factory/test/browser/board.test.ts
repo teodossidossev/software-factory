@@ -196,8 +196,8 @@ browserTest('top bar: More opens its menu and each item its page; Settings opens
     await fx.page.locator(`#${page}`).waitFor();
     assert.equal(await menu.isHidden(), true, `${item} closes the menu`);
     assert.equal(hash(fx), `#${page}`);
-    // The page's own ← Board goes back.
-    await fx.page.locator(`#${page} [data-back]`).click();
+    // The page's own ← Board goes back; Stats, which carries the top bar, goes back by its Board tab.
+    await fx.page.locator(page === 'stats' ? '#stats #open-board' : `#${page} [data-back]`).click();
     await fx.page.locator('#cols').waitFor();
     assert.equal(await fx.page.locator(`#${page}`).isHidden(), true);
   }

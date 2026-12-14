@@ -861,12 +861,12 @@ pre.raw.doc .heading { font-weight: 700; }
   .dg-body { gap: 10px; }
 }
 
-/* Stats: a full page like the digest's, up to 1440 px wide; tiles in a grid, the charts two
+/* Stats, Goals, Workflow and Skills: full pages like the digest's; tiles in a grid, the charts two
    per row from 900 px and one below, tables that scroll in their own box. The charts are inline SVG
    whose colours are classes over the theme tokens (no style attribute: the CSP has no unsafe-inline). */
 #stats, #goals, #workflow, #skills { position: fixed; inset: 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6; padding-top: env(safe-area-inset-top, 0px); padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }
-#stats .jhead .t1 .title, #goals .jhead .t1 .title, #workflow .jhead .t1 .title, #skills .jhead .t1 .title { font-size: 16px; font-weight: 600; }
-#stats .jhead .tools, #goals .jhead .tools, #workflow .jhead .tools { flex-wrap: wrap; }
+#goals .jhead .t1 .title, #workflow .jhead .t1 .title, #skills .jhead .t1 .title { font-size: 16px; font-weight: 600; }
+#goals .jhead .tools, #workflow .jhead .tools { flex-wrap: wrap; }
 /* Goals: the title and controls, four tiles, the 2×2 charts (Factory beneath Product, the user's
    actions in --a-you, dashed readiness and solid landing lines with ringed markers), the lists, the
    closed tables, and a week's Tasks in a side panel that scrolls inside. */
@@ -1044,51 +1044,90 @@ pre.raw.doc .heading { font-weight: 700; }
 .st-body { max-width: 1440px; margin: 0 auto; display: grid; gap: 18px; min-width: 0; }
 .st-sec { display: grid; gap: 10px; min-width: 0; }
 .st-sec > h3 { margin: 0; font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
-.st-sub { margin: 4px 0 0; font-size: 13px; font-weight: 600; }
 .st-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 10px; }
 .st-tile { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; min-width: 0; }
 .st-tile-label, .st-tile-sub { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .st-tile-value { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
-.st-charts, .st-pair { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
-@media (min-width: 900px) { .st-charts, .st-pair { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.st-charts { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+@media (min-width: 900px) { .st-charts { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .st-chart { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; display: grid; gap: 8px; min-width: 0; align-content: start; }
-.st-chart-head { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
-.st-chart-head h4, .st-opinion h4 { margin: 0; font-size: 13px; font-weight: 600; }
 .st-svg { display: block; height: auto; }
-.st-grid { stroke: var(--border); stroke-width: 1; }
 .st-axis { fill: var(--muted); font: 11px var(--sans); }
-.st-label { fill: var(--fg); }
 .st-legend { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; color: var(--muted); }
 .st-key { display: inline-flex; gap: 5px; align-items: center; }
-.st-swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
-.st-c-implementer, .st-c-started { fill: var(--a-impl); background: var(--a-impl); }
-.st-c-claude_review { fill: var(--a-claude); background: var(--a-claude); }
-.st-c-codex_gate, .st-c-codex_out { fill: var(--a-codex); background: var(--a-codex); }
-.st-c-codex_out { opacity: .55; }
-.st-c-simplify { fill: var(--ws-olive); background: var(--ws-olive); }
-.st-c-last_review { fill: var(--st-last-review); background: var(--st-last-review); }
-.st-c-task_check { fill: var(--ws-teal); background: var(--ws-teal); }
-.st-c-digest { fill: var(--ws-grey); background: var(--ws-grey); }
-.st-c-explanation { fill: var(--ws-orange); background: var(--ws-orange); }
-.st-c-blocker { fill: var(--del); background: var(--del); }
-.st-c-major { fill: var(--s-human); background: var(--s-human); }
-.st-c-nit { fill: var(--s-ended); background: var(--s-ended); }
 .st-scroll { overflow-x: auto; min-width: 0; }
 .st-table { border-collapse: collapse; width: 100%; font-size: 13px; font-variant-numeric: tabular-nums; }
 .st-table th, .st-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; }
 .st-table th { font-size: 12px; color: var(--muted); font-weight: 600; }
-.st-warn { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
-.st-warn li { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; background: var(--warn-bg); border-left: 3px solid var(--warn); border-radius: var(--radius-sm); padding: 6px 10px; font-size: 13px; }
-.st-warn-text { overflow-wrap: anywhere; min-width: 0; }
-.st-how summary { cursor: pointer; font-size: 12.5px; color: var(--accent); }
-.st-opinion p, .st-none, .st-notes p { margin: 0; }
-.st-big { font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; }
-.st-cases { margin: 0; padding-left: 18px; display: grid; gap: 2px; }
-.st-cases li > span { margin-left: 8px; }
+.st-table .num { text-align: right; }
+.st-notes p { margin: 0; }
 .st-link { color: var(--accent); }
+/* The Stats page: the bar, then the title with the period and the read's time, four tiles (one row
+   from 1000 px, two below, one under 520 px; the Warnings tile amber while one is open), the
+   warnings and the jobs in cards. Only the jobs table scrolls sideways, inside its .st-scroll. */
+.st-view { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+#stats .form2 { overflow-x: hidden; }
+#stats .st-body { max-width: 1240px; gap: 16px; }
+.st-head { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; }
+.st-title { margin: 0; font-size: 20px; font-weight: 700; }
+.st-period button { line-height: 30px; padding: 0 12px; font-size: 14px; }
+.st-period button.on { background: var(--selected); color: var(--accent); font-weight: 600; }
+.st-asof { font-size: 13px; color: var(--muted); }
+#stats .st-tiles { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+@media (max-width: 999px) { #stats .st-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 519px) { #stats .st-tiles { grid-template-columns: minmax(0, 1fr); } }
+#stats .st-tile { padding: 12px 16px; display: grid; gap: 2px; align-content: start; }
+#stats .st-tile > span { display: block; }
+#stats .st-tile-label { font-size: 13px; font-weight: 600; }
+#stats .st-tile-value { font-size: 28px; line-height: 1.3; font-weight: 700; color: var(--fg); }
+#stats .st-tile-sub { font-size: 13px; }
+.st-tile-go { margin: 0; font: inherit; color: inherit; text-align: left; cursor: pointer; }
+.st-tile-go:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#stats .st-tile-warn { border-color: var(--warn); background: var(--warn-bg); }
+#stats .st-tile-warn :is(.st-tile-label, .st-tile-sub) { color: var(--fg); }
+.st-card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 20px; display: grid; gap: 10px; min-width: 0; }
+.st-card-head { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
+.st-card-head h3 { margin: 0; font-size: 17px; font-weight: 700; }
+.st-card-head h3:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.st-count { margin-left: 2px; font-size: 14px; font-weight: 400; color: var(--muted); }
+.st-card > p { margin: 0; }
+.st-warn { list-style: none; margin: 0; padding: 0; display: grid; }
+.st-warn li { display: grid; grid-template-columns: 120px minmax(0, 1fr) auto 8em; gap: 4px 14px; align-items: baseline; padding: 8px 0; border-bottom: 1px solid var(--border); font-size: 14px; }
+.st-warn li:last-child { border-bottom: 0; }
+.st-wlabel { justify-self: start; padding: 0 8px; border: 1px solid var(--warn); border-radius: 999px; background: var(--warn-bg); color: var(--fg); font-size: 12px; font-weight: 600; line-height: 20px; white-space: nowrap; }
+.st-warn-text { overflow-wrap: anywhere; min-width: 0; }
+.st-when { font-size: 12.5px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.st-warn .st-link { justify-self: end; font-size: 13px; white-space: nowrap; }
+@media (max-width: 760px) {
+  .st-warn li { grid-template-columns: minmax(0, 1fr) auto; }
+  .st-warn li .st-warn-text { grid-column: 1 / -1; }
+}
+.st-more summary { cursor: pointer; font-size: 13px; color: var(--accent); padding: 2px 0; }
+.st-more[open] > summary { margin-bottom: 6px; }
+.st-sort { all: unset; cursor: pointer; font-weight: 600; white-space: nowrap; }
+.st-sort:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.st-jobtable th[aria-sort] { color: var(--fg); }
+.st-jobtable td { padding-block: 8px; vertical-align: top; }
+.st-tk { white-space: normal; min-width: 260px; max-width: 560px; }
+.st-tk-line { display: flex; gap: 8px; align-items: baseline; min-width: 0; }
+.st-tkey { flex: none; font-weight: 700; color: var(--fg); }
+a.st-tkey { text-decoration: none; }
+a.st-tkey:hover, .st-tkey-task:hover { color: var(--accent); text-decoration: underline; }
+.st-tkey-task { all: unset; flex: none; font-weight: 700; cursor: pointer; color: var(--fg); }
+:is(a.st-tkey, .st-tkey-task):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.st-jtitle { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.st-ws { font-size: 12px; color: var(--muted); }
+.st-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--warn); align-self: center; }
+.st-chip { display: inline-block; padding: 0 8px; border: 1px solid; border-radius: 999px; font-size: 12px; line-height: 20px; white-space: nowrap; }
+.st-chip-run { color: var(--accent); background: var(--selected); }
+.st-chip-you { color: var(--warn); background: var(--panel); }
+.st-chip-off { color: var(--muted); background: var(--panel-2); }
+.st-chip-ok { color: var(--add); background: var(--panel); }
+.st-chip-bad { color: var(--del); background: var(--del-bg); }
 @media (max-width: 760px) {
   .st-body { gap: 12px; }
   .st-tile-value { font-size: 18px; }
+  .st-card { padding: 12px 14px; }
 }
 
 /* Merge requests: a full page like the Stats', up to 960 px wide; each merge request one compact

@@ -30,7 +30,7 @@ export interface DashboardCookie {
 // Everything the dashboard's modules share for as long as it runs, built once by startDashboard.
 // The options: stateDir, gateOn (SF_GATE), remoteOrigins and onWorkspacesChanged; jobs, actions,
 // setup, checks, queue, digests, health, planner, issues, worklog, prototypes and workflowEditor as
-// startDashboard got them (the last nine undefined without). tokenText and cookies: the token and the cookie of a token
+// startDashboard got them (the last nine undefined without). cookies: the cookie of a token
 // visit on each side (the local name set once the listener has its port). files: the page's static files and
 // scripts by path. streams: the open event streams. toolCalls, changes, history, stats and goals: the
 // readers with their caches. send, empty, body and refuseRead: the answers every module writes. jobsOf: the
@@ -53,7 +53,6 @@ export interface DashboardContext {
   readonly worklog: DashboardWorklog | undefined;
   readonly prototypes: string | undefined;
   readonly workflowEditor: WorkflowEditor | undefined;
-  readonly tokenText: string;
   readonly cookies: { local: DashboardCookie; remote: DashboardCookie };
   readonly files: ReadonlyMap<string, { body: Buffer; type: string }>;
   readonly streams: Set<Stream>;
@@ -145,17 +144,14 @@ export type Target =
   // .../attachments/<name> is a read.
   | { kind: 'ticket-attachment-add'; workspace: string | undefined; ticket: string | undefined }
   | { kind: 'ticket-attachment-remove'; workspace: string | undefined; ticket: string | undefined; name: string | undefined }
-  // GET lists, POST adds: api/workspaces, api/tickets and api/pins (the dashboard's pins).
-  | { kind: 'both'; route: 'workspace-add' | 'ticket-new' | 'pin-add' }
+  // GET lists, POST adds: api/workspaces and api/tickets.
+  | { kind: 'both'; route: 'workspace-add' | 'ticket-new' }
   // The run queue: api/queue/<action>, POST only; name is its POST_ROUTES name.
   | { kind: 'queue'; name: string; route: QueueRoute }
   // A job from a merge request's review comments: api/workspaces/<ws>/merge-requests/<number>/job, POST only.
   | { kind: 'mr-job'; workspace: string | undefined; number: string | undefined }
   // An agent role's skills: PUT api/skills/roles/<role>, PUT only.
   | { kind: 'skill-roles'; role: string }
-  // One of the dashboard's pins: POST api/pins/<id> changes it and POST api/pins/<id>/remove
-  // removes it (id as the path has it, checked by the post), POST only.
-  | { kind: 'pin'; id: string; remove: boolean }
   // The ticket's planner session: GET api/tickets/<ws>/<ticket>/planner reads it, POST starts it
   // (start); POST .../planner/stop (stop) ends it and POST .../planner/discuss (discuss) starts it
   // on the result of the ticket's job, both POST only.
@@ -249,12 +245,6 @@ export function targetOf(path: string[]): Target {
   }
   if (kind === 'coordinator' && path.length === 3 && a === 'request') {
     return { kind: 'coordinator-request' };
-  }
-  if (kind === 'pins' && path.length === 2) {
-    return { kind: 'both', route: 'pin-add' };
-  }
-  if (kind === 'pins' && a !== undefined && (path.length === 3 || (path.length === 4 && b === 'remove'))) {
-    return { kind: 'pin', id: a, remove: path.length === 4 };
   }
   const change = kind === 'queue' && path.length === 3 ? postRoute(`queue-${a}`, 'queue') : undefined;
   if (change !== undefined) {

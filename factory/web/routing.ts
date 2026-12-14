@@ -588,7 +588,7 @@ function onChange(event: Event): void {
   }
 }
 
-// The delegated keys, after point mode's (pins.js pinKey): on a main view j and k move between its
+// The delegated keys: on a main view j and k move between its
 // cards (the home's, or the board's unfolded columns'), Enter opens the focused one. On a
 // job page: Escape closes an open confirmation, then goes back one level (a screen of the job to
 // its Stream, the Stream to the main view back() shows, home.js); c, m and s switch the screens; on the Stream j and k select
@@ -598,10 +598,6 @@ function onChange(event: Event): void {
 // (treeKey), F7 / Shift+F7 and n / p the next and previous file, Arrow Left and Right on the
 // divider its width.
 function onKey(event: KeyboardEvent): void {
-  // Point mode's keys first (pins.js): Shift+P, and Escape while pointing.
-  if (pinKey(event)) {
-    return;
-  }
   if (event.defaultPrevented) {
     return;
   }

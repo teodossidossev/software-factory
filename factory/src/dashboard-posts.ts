@@ -2,7 +2,7 @@
 // the one call it stands for: the job and queue actions of POST_ROUTES (src/dashboard-routes.ts,
 // routePost), the setup actions (setupPost), the Task check's start (checkPost), the planned
 // ticket page's Save (taskPost), a ticket's images (attachmentAddPost, attachmentRemovePost), a
-// ticket's planner session (plannerPost), the pins, a request for the coordinator's status, New
+// ticket's planner session (plannerPost), a request for the coordinator's status, New
 // ticket's issue read and the daily worklog's actions (through setupPost) and an agent role's skills (skillRolesPost, the one
 // PUT); handlePost runs the transport checks, the call, and tells the open pages through the
 // change feed. Nothing here changes a job by itself.
@@ -19,7 +19,6 @@ import { type JobKey, type JobRoute, openWhileUpdating, type PostRoute, type Que
 import { FactoryError } from './errors.js';
 import { internalError, sendJson, statusOf } from './http.js';
 import { LAST_REVIEW_STATUS } from './last-review-choices.js';
-import { addPin, changePin, PIN_CHANGE, PIN_CHANGE_SHAPE, PIN_ID, PIN_INPUT, PIN_INPUT_SHAPE, PIN_REMOVE, pinIdOf, refusePinToken, removePin } from './pins.js';
 import type { ResultStart } from './planner-session.js';
 import { WAITING_STATES } from './planner.js';
 import { HANDOFF_MODES, WORKSPACE_COLORS, WORKSPACE_NAME_PATTERN } from './registry.js';
@@ -118,10 +117,6 @@ const BODIES = {
   'ticket-planner-discuss': { shape: '{}', schema: z.strictObject({}) },
   // New ticket's issue read of the key in the path: {}.
   'ticket-import': { shape: '{}', schema: z.strictObject({}) },
-  // The dashboard's pins (src/pins.ts, with their bounds): a new one, a change of one, a removal.
-  'pin-add': { shape: PIN_INPUT_SHAPE, schema: PIN_INPUT },
-  'pin-change': { shape: PIN_CHANGE_SHAPE, schema: PIN_CHANGE },
-  'pin-remove': { shape: '{}', schema: PIN_REMOVE },
   // A request for the coordinator's status (POST api/coordinator/request).
   'coordinator-request': { shape: '{}', schema: z.strictObject({}) },
   // The daily worklog (src/worklog.ts checks the values; a row's, of any type, as invalid_row naming the row and the
@@ -146,7 +141,7 @@ const setupBody = (route: SetupRoute): { route: SetupRoute; shape: string } => (
 
 // The posts' handlers, each a Post for handle in startDashboard or undefined (an empty 404).
 export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'changed' | 'jobChanged'>) {
-  const { stateDir, remoteOrigins, onWorkspacesChanged, jobs, actions, setup, checks, queue, digests, planner, issues, worklog, empty, tokenText } = ctx;
+  const { stateDir, remoteOrigins, onWorkspacesChanged, jobs, actions, setup, checks, queue, digests, planner, issues, worklog, empty } = ctx;
   // The workspace change succeeded: the hook hears of it (a failing hook is logged).
   const workspacesChanged = <T>(result: T): T => {
     try {
@@ -311,49 +306,6 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
     };
   }
 
-  // POST api/pins: a new open pin (pin_holds_token for one with the dashboard's token in any of its
-  // strings, before the store is read; too_many_pins past the open ones' bound); the answer is the
-  // pin and every pin.
-  function pinAddPost(): Post {
-    return {
-      ...setupBody('pin-add'),
-      call: (data) => {
-        const parsed = BODIES['pin-add'].schema.safeParse(data);
-        return parsed.success
-          ? () => {
-            refusePinToken(parsed.data, tokenText);
-            return addPin(stateDir, parsed.data);
-          }
-          : undefined;
-      },
-    };
-  }
-
-  // POST api/pins/<id> (its note, resolved or open again) and POST api/pins/<id>/remove; an id that
-  // is not a whole number from 1 without a leading zero is an empty 404, an unknown one pin_not_found.
-  // A note with the dashboard's token is pin_holds_token, before the id is looked up. The answer is
-  // every pin.
-  function pinPost(id: string, remove: boolean): Post | undefined {
-    if (!PIN_ID.test(id)) {
-      return undefined;
-    }
-    if (remove) {
-      return { ...setupBody('pin-remove'), call: (data) => (BODIES['pin-remove'].schema.safeParse(data).success ? () => removePin(stateDir, pinIdOf(id)) : undefined) };
-    }
-    return {
-      ...setupBody('pin-change'),
-      call: (data) => {
-        const parsed = BODIES['pin-change'].schema.safeParse(data);
-        return parsed.success
-          ? async () => {
-            refusePinToken(parsed.data, tokenText);
-            return changePin(stateDir, pinIdOf(id), parsed.data);
-          }
-          : undefined;
-      },
-    };
-  }
-
   // POST api/coordinator/request with {}: a request for the coordinator's status (requestStatus,
   // src/coordinator.ts), answered {requested_at, opened}. Only a request it opened marks the feed's
   // coordinator kind, so every page reads api/coordinator again; one open already writes nothing.
@@ -398,12 +350,6 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
     }
     if (target.kind === 'coordinator-request') {
       return coordinatorRequestPost();
-    }
-    if (target.kind === 'pin') {
-      return pinPost(target.id, target.remove);
-    }
-    if (target.kind === 'both' && target.route === 'pin-add') {
-      return pinAddPost();
     }
     if (target.kind === 'workspace-edit') {
       const name = target.name;

@@ -466,8 +466,6 @@ function init(): void {
   // The top bar and its health dot.
   initHeader();
   initHealth();
-  // Point mode: Shift+P, the pins' markers and panel (pins.js).
-  initPins();
   renderSetup();
   // The worklog's first read: the tab and the settings section show it once it answers.
   void refreshWorklog();

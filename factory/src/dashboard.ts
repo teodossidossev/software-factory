@@ -2,11 +2,8 @@
 // server-sent event stream per open page and the User's actions as POST endpoints (approve, abort,
 // say, the retry of a failed review, the override of a stopped gate, the merge request on the Git
 // host and the other routes of src/dashboard-routes.ts). Every path starts with /d/<token>/, or
-// goes with the cookie of a token visit; anything else is an empty 404, but for GET and HEAD of
-// /point on the local listener: the factory window, static/point.html, which saves the pins of the
-// page that opened it (web/point.ts) and holds no data, served without the token or the cookie.
-// Reads JobStore and events.jsonl; job state changes arrive through onStateChange, which
-// `sf serve` composes with the notifier. The actions validate the HTTP request and delegate once
+// goes with the cookie of a token visit; anything else is an empty 404. Reads JobStore and
+// events.jsonl; job state changes arrive through onStateChange, which `sf serve` composes with the notifier. The actions validate the HTTP request and delegate once
 // to the Execution of `sf serve` (DashboardActions); nothing here changes a job by itself. The
 // start screen adds the workspaces and the tickets (DashboardSetup: the registry and the Task
 // files), the ChatGPT conversation that plans a ticket, and the User's start of a ticket whose Task
@@ -19,8 +16,7 @@
 // it read); the planner session is read, started and ended through DashboardPlanner; a ticket's
 // prototypes are listed there and shown read-only, each in a sandboxed frame of a page of the
 // factory's (src/prototypes.ts). A ticket's images are uploaded as raw bytes, served and removed
-// through the attachments module's rules (src/attachments.ts). The pins of the page's point mode
-// are read and written through the pins store (src/pins.ts), the same as sf pins.
+// through the attachments module's rules (src/attachments.ts).
 // This module keeps the listeners (ports, origins, logins, token and cookies, the request's
 // method and target rule in handle) and builds one DashboardContext (src/dashboard-context.ts)
 // for the rest: the payloads (src/dashboard-payloads.ts), the change feed
@@ -91,30 +87,15 @@ const SECURITY_HEADERS = {
 // The dashboard's script: classic scripts that share the page's globals, in load order.
 // dashboard.html has one deferred <script> per entry, in this order; nothing at the top level of a
 // file uses a name defined in a later one.
-export const DASHBOARD_SCRIPTS = ['core.js', 'pin-selector.js', 'job-screens.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'goals.js', 'workflow-planning.js', 'workflow-view.js', 'workflow-editor.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'engine.js', 'skills.js', 'health.js', 'pins.js', 'main.js'] as const;
+export const DASHBOARD_SCRIPTS = ['core.js', 'job-screens.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'goals.js', 'workflow-planning.js', 'workflow-view.js', 'workflow-editor.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'engine.js', 'skills.js', 'health.js', 'main.js'] as const;
 export type DashboardScript = (typeof DASHBOARD_SCRIPTS)[number];
 // The files of each entry of DASHBOARD_SCRIPTS, in load order: url, the file
 // served, is the build output dist/web/<name>.js; source, the file written by hand, is
 // web/<name>.ts. The dashboard reads url once at start, and the tests read the same files through
 // this function.
 export function dashboardScriptFiles(): Array<{ file: DashboardScript; url: URL; source: URL }> {
-  return scriptFiles(DASHBOARD_SCRIPTS);
+  return DASHBOARD_SCRIPTS.map((file) => ({ file, url: new URL(file, WEB_BUILD_DIR), source: new URL(file.replace(/\.js$/, '.ts'), WEB_SOURCE_DIR) }));
 }
-function scriptFiles<T extends string>(names: readonly T[]): Array<{ file: T; url: URL; source: URL }> {
-  return names.map((file) => ({ file, url: new URL(file, WEB_BUILD_DIR), source: new URL(file.replace(/\.js$/, '.ts'), WEB_SOURCE_DIR) }));
-}
-// The scripts beside the dashboard's, built from web/ into dist/web/ and served like the
-// dashboard's own (with the token or the cookie), never loaded by dashboard.html: point.js, the
-// factory window of /point, which that page loads alone; point-page.js, the Point bookmarklet's
-// point mode, which the pins panel reads with pin-selector.js to write the bookmarklet.
-export const POINT_SCRIPTS = ['point.js', 'point-page.js'] as const;
-export type PointScript = (typeof POINT_SCRIPTS)[number];
-// The files of each entry of POINT_SCRIPTS, as dashboardScriptFiles gives the dashboard's.
-export function pointScriptFiles(): Array<{ file: PointScript; url: URL; source: URL }> {
-  return scriptFiles(POINT_SCRIPTS);
-}
-// The factory window's page, in static/: served at /point without the token or the cookie.
-const POINT_PAGE = 'point.html';
 // The page's other files, all in static/.
 const STATIC_FILES: Record<string, { file: string; type: string }> = {
   '': { file: 'dashboard.html', type: 'text/html; charset=utf-8' },
@@ -370,7 +351,7 @@ export async function startDashboard(
   for (const [path, { file, type }] of Object.entries(STATIC_FILES)) {
     files.set(path, { body: await readFile(new URL(file, STATIC_DIR)), type });
   }
-  for (const { file, url } of [...dashboardScriptFiles(), ...pointScriptFiles()]) {
+  for (const { file, url } of dashboardScriptFiles()) {
     files.set(file, { body: await readFile(url), type: 'text/javascript; charset=utf-8' });
   }
   // A copy of the factory without the repository's docs serves no guide (its link is a 404), and says so.
@@ -378,8 +359,6 @@ export async function startDashboard(
     (guide) => files.set(WORKLOG_GUIDE, { body: guide, type: 'text/plain; charset=utf-8' }),
     (error: NodeJS.ErrnoException) => console.error(`warning: the dashboard serves no ${WORKLOG_GUIDE} (${error.code ?? 'unreadable'}).`),
   );
-  // The factory window's page: outside files, so no path with the token or the cookie serves it.
-  const pointPage = await readFile(new URL(POINT_PAGE, STATIC_DIR));
   // The token persists across starts, so a bookmark keeps working; a missing or unusable file
   // gets a new one (sf dashboard --rotate removes the file on purpose).
   let tokenText = await readToken(stateDir).catch(() => undefined);
@@ -460,7 +439,7 @@ export async function startDashboard(
 
   // origin, the exact origin of the page, is known once the listener has its port.
   const ctx: DashboardContext = {
-    stateDir, gateOn, remoteOrigins, onWorkspacesChanged, jobs, actions, setup, checks, queue, digests, health, planner, issues, worklog, prototypes, workflowEditor, tokenText, cookies, files, streams,
+    stateDir, gateOn, remoteOrigins, onWorkspacesChanged, jobs, actions, setup, checks, queue, digests, health, planner, issues, worklog, prototypes, workflowEditor, cookies, files, streams,
     toolCalls, changes, history, stats, goals, send, empty, body, refuseRead, jobsOf, origin: '',
   };
   const feed = changeFeed(ctx);
@@ -483,20 +462,13 @@ export async function startDashboard(
       empty(res, 404);
       return;
     }
-    // The factory window: GET or HEAD of exactly /point (a query ignored), on the local listener,
-    // with the headers every answer gets and no cookie set. It is static and holds no data; its
-    // script and app.css load with the cookie.
-    if (!remote && target.pathname === '/point' && (req.method === 'GET' || req.method === 'HEAD')) {
-      body(res, 'text/html; charset=utf-8', pointPage);
-      return;
-    }
     const segments = target.pathname.split('/').slice(1);
     const [first, given, ...rest] = segments;
     const cookie = remote ? cookies.remote : cookies.local;
     let path: string[];
     // /d/<token>/...: the token segment must be followed by a slash, so path has at least one
     // entry. Without the token, the cookie of a token visit opens every path at the root. Without
-    // either, only GET or HEAD /point on the local listener is answered (above).
+    // either, every request is an empty 404.
     if (first === 'd' && given !== undefined && rest.length > 0 && sameSecret(given, tokenText)) {
       path = rest;
       if (path.length === 1 && path[0] === '' && (req.method === 'GET' || req.method === 'HEAD')) {
@@ -535,7 +507,7 @@ export async function startDashboard(
       (req.method === 'GET' ? reads.route(req, res, path, target.searchParams, remote) : posts.handlePost(req, res, workflowOverlayPost(workflowEditor, what.name ?? '', what.validate), remote)).catch(failed);
       return;
     }
-    if (what.kind === 'action' || what.kind === 'workspace-remove' || what.kind === 'ticket-action' || what.kind === 'ticket-owner' || what.kind === 'ticket-chat' || what.kind === 'workspace-edit' || what.kind === 'digest-settings' || what.kind === 'digest-run' || what.kind === 'mr-job' || what.kind === 'pin' || what.kind === 'coordinator-request' || what.kind === 'ticket-import' || what.kind === 'worklog') {
+    if (what.kind === 'action' || what.kind === 'workspace-remove' || what.kind === 'ticket-action' || what.kind === 'ticket-owner' || what.kind === 'ticket-chat' || what.kind === 'workspace-edit' || what.kind === 'digest-settings' || what.kind === 'digest-run' || what.kind === 'mr-job' || what.kind === 'coordinator-request' || what.kind === 'ticket-import' || what.kind === 'worklog') {
       if (req.method !== 'POST') {
         empty(res, 405, { allow: 'POST' });
         return;

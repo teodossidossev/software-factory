@@ -20,7 +20,6 @@ import type * as DashboardReads from '../../src/dashboard-reads.js';
 import type * as DashboardWorkflow from '../../src/dashboard-workflow.js';
 import type * as Goals from '../../src/goals.js';
 import type * as JobStream from '../../src/job-stream.js';
-import type * as Pins from '../../src/pins.js';
 import type * as Prototypes from '../../src/prototypes.js';
 import type * as ReadyToTest from '../../src/ready-to-test.js';
 import type * as ReviewJob from '../../src/review-job.js';
@@ -340,8 +339,6 @@ export interface Checks {
   SkillText: Copy<SkillText, Awaited<ReturnType<typeof Skills.skillText>>>;
   CoordinatorQuestion: Copy<CoordinatorQuestion, Coordinator.CoordinatorQuestion>;
   CoordinatorState: Copy<CoordinatorState, Awaited<ReturnType<typeof DashboardReads.coordinatorView>>>;
-  Pin: Copy<Pin, Pins.Pin>;
-  PinsView: Copy<PinsView, Awaited<ReturnType<typeof Pins.readPins>>>;
   WorklogDayState: Same<WorklogDayState, WorklogStore.DayState>;
   WorklogDismissReason: Same<WorklogDismissReason, WorklogStore.DismissReason>;
   WorklogRowAction: Same<WorklogRowAction, WorklogStore.RowAction>;

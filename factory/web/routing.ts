@@ -83,23 +83,22 @@ function boardQuery(): string {
 // The URL hash of the view: #board for the board, #board?ws=<name>&q=<text> with a filter or a
 // search (the board only), #home, #<ws>/<ticket> (the Stream), #<ws>/<ticket>/changes, /mr,
 // /ticket and the pages' own; a new one is a new history entry, so Back and Forward move between
-// them; replace (the search's typing) changes the current entry instead. An empty hash shows the
-// Home and is left as it is while the Home shows.
+// them, each pushed one with the next history mark (planning-source.js navMark); replace (the search's typing) changes the current entry
+// instead, its mark kept. An empty hash shows the Home and is left as it is while the Home shows. Each call records the view's hash (planning-source.js shownHash).
 function setHash(replace = false): void {
   let h: string;
   if (ui.screen === 'board') {
     h = `board${boardQuery()}`;
-  } else if (ui.screen === 'home' && location.hash.slice(1) === '') {
-    return;
   } else {
-    const page = ['home', 'stats', 'goals', 'workflow', 'merge-requests', 'skills', 'worklog'].includes(ui.screen) ? ui.screen : ui.screen === 'digest' ? (dg.id === null ? 'digest' : `digest/${dg.id}`) : ui.screen === 'ticket' ? `${ui.ticket}/ticket` : ui.screen === 'stream' ? ui.job : `${ui.job}/${ui.screen}`;
+    const page = ['home', 'stats', 'goals', 'workflow', 'merge-requests', 'skills', 'worklog', 'new-ticket'].includes(ui.screen) ? ui.screen : ui.screen === 'digest' ? (dg.id === null ? 'digest' : `digest/${dg.id}`) : ui.screen === 'ticket' ? `${ui.ticket}/ticket` : ui.screen === 'stream' ? ui.job : `${ui.job}/${ui.screen}`;
     h = (page ?? '').split('/').map(encodeURIComponent).join('/');
   }
-  if (location.hash.slice(1) !== h) {
+  shownHash = `#${h}`;
+  if (location.hash.slice(1) !== h && !(ui.screen === 'home' && location.hash.slice(1) === '')) {
     if (replace) {
-      history.replaceState(null, '', `#${h}`);
+      history.replaceState(history.state, '', `#${h}`);
     } else {
-      history.pushState(null, '', `#${h}`);
+      history.pushState(navMark(), '', `#${h}`);
     }
   }
 }
@@ -226,9 +225,10 @@ function applyWantedFocus(): void {
 
 // The view of the URL hash (on load and on every hashchange): an empty hash and #home the Home,
 // #board the Board; a hash of a job or ticket the board does not have, or an unknown one, shows
-// FIRST_VIEW (the Home); a job or ticket is tried again when the jobs and tickets first arrive.
+// FIRST_VIEW (the Home); a job or ticket is tried again when the jobs and tickets first arrive; a New ticket draft holds another hash (ntRoute).
 function route(): void {
   const raw = location.hash.slice(1);
+  if (ntRoute(raw)) return;
   // The board with its filter and search (#board?ws=…&q=…), read before the hash is decoded.
   const boardHash = /^board(?:\?(.*))?$/.exec(raw);
   if (boardHash !== null) {
@@ -268,10 +268,10 @@ function route(): void {
     }
     return;
   }
-  // The Stats, the Goals, the Workflow, the Merge requests, the Skills and the Worklog pages.
-  if (hash === 'stats' || hash === 'goals' || hash === 'workflow' || hash === 'merge-requests' || hash === 'skills' || hash === 'worklog') {
+  // The Stats, the Goals, the Workflow, the Merge requests, the Skills, the Worklog and the New ticket pages.
+  if (hash === 'stats' || hash === 'goals' || hash === 'workflow' || hash === 'merge-requests' || hash === 'skills' || hash === 'worklog' || hash === 'new-ticket') {
     if (ui.screen !== hash) {
-      ({ stats: openStats, goals: openGoals, workflow: openWorkflow, 'merge-requests': openMergeRequests, skills: openSkills, worklog: openWorklog })[hash]();
+      ({ stats: openStats, goals: openGoals, workflow: openWorkflow, 'merge-requests': openMergeRequests, skills: openSkills, worklog: openWorklog, 'new-ticket': openNewTicket })[hash]();
     }
     return;
   }
@@ -432,7 +432,7 @@ function onClick(event: MouseEvent): void {
   } else if (target.id === 'open-digest' || target.id === 'open-stats' || target.id === 'open-goals') {
     // The More menu's pages open without a hashchange: the Merge requests page hides here.
     byId('merge-requests').hidden = true;
-    (target.id === 'open-digest' ? () => openDigest(null) : target.id === 'open-stats' ? openStats : openGoals)();
+    ntGuard(target.id === 'open-digest' ? () => openDigest(null) : target.id === 'open-stats' ? openStats : openGoals);
   } else if (target.dataset.qact !== undefined) {
     // A Waiting row's buttons carry data-key (board.js waitingRow); no ticket has the key ''.
     queueAction(target.dataset.qact, target.dataset.key ?? '');
@@ -626,7 +626,7 @@ function onKey(event: KeyboardEvent): void {
     moreMenuKey(event);
     return;
   }
-  if (jobMenuKeys(event, target)) {
+  if (jobMenuKeys(event, target) || ntKey(event, target)) {
     return;
   }
   if (target?.id === 'vdiv' && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {

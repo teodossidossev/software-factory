@@ -690,6 +690,11 @@ interface WorkspaceRow {
   // does not load (planner then), else null.
   planning_source: PlanningSource;
   planning_problem: string | null;
+  // New ticket's (src/setup.ts NewTicketFields): whether Fill from Jira can read its issues, the key
+  // it suggests (null: none), and auto_planner (absent when off).
+  jira_available: boolean;
+  suggested_key: string | null;
+  auto_planner?: true;
 }
 
 // A workspace's plan source: src/workflow-schema.ts PlanningSource.

@@ -48,7 +48,7 @@ test('dashboard setup: the reads, the method rules per path and the token; nothi
     assert.equal(workspaces.headers['content-security-policy'], CSP);
     // SF-103: the hand-over default and the morning digest's settings at the top level; each row its app, description, derived description and switches.
     assert.deepEqual(JSON.parse(workspaces.body), {
-      workspaces: [{ name: 'app', path: '/srv/app', liveJobs: 1, problem: null, handoff: null, color: 'teal', app: 'app', description: null, derived_description: null, digest: { track: false, my_work: false }, planning_source: 'planner', planning_problem: null }, { name: 'web', path: '/srv/web', liveJobs: 0, problem: null, handoff: null, color: 'purple', app: 'web', description: null, derived_description: null, digest: { track: false, my_work: false }, planning_source: 'planner', planning_problem: null }],
+      workspaces: [{ name: 'app', path: '/srv/app', liveJobs: 1, problem: null, handoff: null, color: 'teal', app: 'app', description: null, derived_description: null, digest: { track: false, my_work: false }, planning_source: 'planner', planning_problem: null, jira_available: false, suggested_key: null }, { name: 'web', path: '/srv/web', liveJobs: 0, problem: null, handoff: null, color: 'purple', app: 'web', description: null, derived_description: null, digest: { track: false, my_work: false }, planning_source: 'planner', planning_problem: null, jira_available: false, suggested_key: null }],
       handoff_default: 'checkout', digest: { times: ['08:00'], weekdays_only: true, language: 'English' },
     });
 
@@ -199,17 +199,17 @@ test('dashboard setup: the action checks apply to the setup POSTs; exact argumen
     const stream = await openStream(new URL('api/stream', base));
     assert.deepEqual((await stream.next('workspaces')).workspaces.map((row: { name: string }) => row.name), ['app']);
     assert.equal((await stream.next('tickets')).tickets[0].ticket, 'T-5');
-    assert.deepEqual(result(await act(base, 'api/workspaces', { name: 'web', path: '/srv/web' })), { name: 'web', path: '/srv/web', liveJobs: 0, problem: null, handoff: null, color: 'purple', app: 'web', description: null, derived_description: null, digest: { track: false, my_work: false }, planning_source: 'planner', planning_problem: null });
+    assert.deepEqual(result(await act(base, 'api/workspaces', { name: 'web', path: '/srv/web' })), { name: 'web', path: '/srv/web', liveJobs: 0, problem: null, handoff: null, color: 'purple', app: 'web', description: null, derived_description: null, digest: { track: false, my_work: false }, planning_source: 'planner', planning_problem: null, jira_available: false, suggested_key: null });
     assert.deepEqual(setup.calls.at(-1), ['addWorkspace', 'web', '/srv/web']);
     await stream.next('workspaces');
     await stream.next('tickets');
     // The workspace's own hand-over setting (SF-083).
-    assert.deepEqual(result(await act(base, 'api/workspaces', { name: 'web', path: '/srv/web', handoff: 'off' })), { name: 'web', path: '/srv/web', liveJobs: 0, problem: null, handoff: 'off', color: 'purple', app: 'web', description: null, derived_description: null, digest: { track: false, my_work: false }, planning_source: 'planner', planning_problem: null });
+    assert.deepEqual(result(await act(base, 'api/workspaces', { name: 'web', path: '/srv/web', handoff: 'off' })), { name: 'web', path: '/srv/web', liveJobs: 0, problem: null, handoff: 'off', color: 'purple', app: 'web', description: null, derived_description: null, digest: { track: false, my_work: false }, planning_source: 'planner', planning_problem: null, jira_available: false, suggested_key: null });
     assert.deepEqual(setup.calls.at(-1), ['addWorkspace', 'web', '/srv/web', { handoff: 'off' }]);
     await stream.next('workspaces');
     await stream.next('tickets');
     // The workspace's colour on the board (SF-084): one of the palette; anything else is a 400.
-    assert.deepEqual(result(await act(base, 'api/workspaces', { name: 'web', path: '/srv/web', color: 'olive' })), { name: 'web', path: '/srv/web', liveJobs: 0, problem: null, handoff: null, color: 'olive', app: 'web', description: null, derived_description: null, digest: { track: false, my_work: false }, planning_source: 'planner', planning_problem: null });
+    assert.deepEqual(result(await act(base, 'api/workspaces', { name: 'web', path: '/srv/web', color: 'olive' })), { name: 'web', path: '/srv/web', liveJobs: 0, problem: null, handoff: null, color: 'olive', app: 'web', description: null, derived_description: null, digest: { track: false, my_work: false }, planning_source: 'planner', planning_problem: null, jira_available: false, suggested_key: null });
     assert.deepEqual(setup.calls.at(-1), ['addWorkspace', 'web', '/srv/web', { color: 'olive' }]);
     const pink = await act(base, 'api/workspaces', { name: 'web', path: '/srv/web', color: 'pink' });
     assert.equal(pink.status, 400);
@@ -1171,7 +1171,7 @@ test('dashboard setup end to end: a workspace from the page, a ticket draft, the
     // Add: the CLI's rules and texts, then the registry the CLI reads.
     const missing = await act(base, 'api/workspaces', { name: 'app', path: join(temp, 'nowhere') });
     assert.deepEqual(JSON.parse(missing.body), { ok: false, error: { code: 'workspace_invalid', message: 'The path does not exist.' } });
-    const row = { name: 'app', path: repo, liveJobs: 0, problem: null, handoff: 'off', color: 'teal', app: 'app', description: null, derived_description: 'hello', digest: { track: false, my_work: false }, planning_source: 'planner', planning_problem: null };
+    const row = { name: 'app', path: repo, liveJobs: 0, problem: null, handoff: 'off', color: 'teal', app: 'app', description: null, derived_description: 'hello', digest: { track: false, my_work: false }, planning_source: 'planner', planning_problem: null, jira_available: false, suggested_key: null };
     assert.deepEqual(result(await act(base, 'api/workspaces', { name: 'app', path: repo, handoff: 'off' })), row);
     assert.deepEqual((await stream.next('workspaces')).workspaces, [row]);
     assert.deepEqual((await loadRegistry(env.config)).workspaces, { app: { read_checkout: repo, handoff: 'off' } });
@@ -1200,7 +1200,20 @@ test('dashboard setup end to end: a workspace from the page, a ticket draft, the
     assert.deepEqual([tickets[0].ticket, tickets[0].draft, tickets[0].request, tickets[0].job], ['T-1', true, words, null]);
     assert.equal(tickets[0].conversation.url, conversationUrl(ticketConversation('app', 'T-1', words)));
     assert.match(tickets[0].conversation.message, /Here is what I want, in my words:\n\nSay hello world in the README\./);
-    assert.deepEqual(error(await act(base, 'api/tickets', { workspace: 'app', ticket: 'T-1', title: 'Again', request: 'x' })), { status: 409, code: 'ticket_exists' });
+    const taken = await act(base, 'api/tickets', { workspace: 'app', ticket: 'T-1', title: 'Again', request: 'x' });
+    assert.deepEqual(JSON.parse(taken.body), { ok: false, error: { code: 'ticket_exists', message: 'T-1 exists: choose another key.' } });
+    assert.deepEqual(error(taken), { status: 409, code: 'ticket_exists' });
+    // The workspaces suggest the key after T-1.
+    assert.equal(JSON.parse((await fetchRaw(new URL('api/workspaces', base))).body).workspaces[0].suggested_key, 'T-2');
+    // A blank request is accepted: an empty file of words, and a first message without them.
+    assert.equal(result(await act(base, 'api/tickets', { workspace: 'app', ticket: 'T-2', title: 'Blank', request: '' })).ticket, 'T-2');
+    assert.equal(await readFile(join(env.state, 'requests', 'app', 'T-2.md'), 'utf8'), '');
+    const blank = (await stream.next('tickets', (data) => data.tickets.length === 2)).tickets.find((each: { ticket: string }) => each.ticket === 'T-2');
+    assert.equal(blank.request, '');
+    assert.doesNotMatch(blank.conversation.message, /Here is what I want/);
+    assert.deepEqual(error(await act(base, 'api/tickets', { workspace: 'app', ticket: 'T-3', title: 'Bad', request: 'a\0b' })), { status: 400, code: 'invalid_content' });
+    assert.deepEqual(result(await act(base, 'api/tickets/app/T-2/delete', {})).deleted.length > 0, true);
+    await stream.next('tickets', (data) => data.tickets.length === 1);
 
     // The User cannot start the skeleton; the planner writes the Task file over MCP (no token),
     // then the User starts it from the page. The ticket leaves the list, the workspace counts a

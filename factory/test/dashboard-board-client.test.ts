@@ -2055,11 +2055,16 @@ test('board client: on the home j and k move between its cards, a redraw keeps t
   assert.deepEqual([views(page), page.document.activeElement], [HOME_SHOWN, homeCard(page, 'app/A')]);
 });
 
-test('board client: a ticket Create & plan made while the home is shown opens its page once listed', async () => {
+test('board client: a ticket Create and plan made from the home opens its page once listed; Cancel of a clean form goes back to the board with its filter', async () => {
   const page = await openBoard([], [], { hash: '#home' });
   page.$('open-new-ticket').click();
+  assert.deepEqual([page.location.hash, page.$('new-ticket').hidden, page.$('board').hidden], ['#new-ticket', false, true]);
+  // The top bar keeps its place above the page, New ticket marked as the page shown, no tab.
+  assert.equal(page.$('topbar').parentNode, page.$('new-ticket'));
+  assert.deepEqual(['open-new-ticket', 'open-home', 'open-board'].map((id) => page.$(id).getAttribute('aria-current')), ['page', null, null]);
   page.$('ticket-workspace').value = 'app';
   page.$('ticket-key').value = 'N-1';
+  page.$('ticket-key').dispatch('input');
   page.$('ticket-title').value = 'Ticket N-1';
   page.$('ticket-request').value = 'Make it so.';
   page.$('owner-chatgpt').checked = false;
@@ -2068,10 +2073,20 @@ test('board client: a ticket Create & plan made while the home is shown opens it
   await page.flush();
   posts(page)[0]!.respond(200, { ok: true, result: { workspace: 'app', ticket: 'N-1', path: '.software-factory/N-1.md', base: 'main' } });
   await page.flush();
-  assert.deepEqual([page.$('drawer').hidden, page.location.hash], [true, '#home']);
+  // Created and cleared: the page waits for the ticket's row, then opens its page.
+  assert.deepEqual([page.$('new-ticket').hidden, page.location.hash, page.$('ticket-title').value], [false, '#new-ticket', '']);
   page.streams.at(-1)!.emit('tickets', ticketsEvent([ticket('app/N-1')]));
   await page.flush();
-  assert.deepEqual([page.location.hash, page.$('ticket').hidden], ['#app/N-1/ticket', false]);
+  assert.deepEqual([page.location.hash, page.$('ticket').hidden, page.$('new-ticket').hidden], ['#app/N-1/ticket', false, true]);
+  assert.equal(page.$('topbar').parentNode, page.$('board'));
+
+  // From the board filtered to app and searched: Cancel of a clean form goes back there.
+  page.location.hash = '#board?ws=app&q=fix';
+  page.window.dispatch('hashchange');
+  page.$('open-new-ticket').click();
+  assert.equal(page.location.hash, '#new-ticket');
+  page.$('nt-cancel').click();
+  assert.deepEqual([page.location.hash, page.$('new-ticket').hidden, page.$('cols').hidden, page.$('board-search').value], ['#board?ws=app&q=fix', true, false, 'fix']);
 });
 
 // The page's start (SF-439): the page opened on hash with its stream open and its first read of

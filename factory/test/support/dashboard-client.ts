@@ -311,7 +311,7 @@ export interface FakeSetup extends DashboardSetup {
 export function workspaceRow(name: string, path = `/srv/${name}`, liveJobs = 0, handoff: WorkspaceRow['handoff'] = null): WorkspaceRow {
   return {
     name, path, liveJobs, problem: null, handoff, color: workspaceColor(name), app: name, description: null, derived_description: null, digest: { track: false, my_work: false },
-    planning_source: 'planner', planning_problem: null,
+    planning_source: 'planner', planning_problem: null, jira_available: false, suggested_key: null,
   };
 }
 

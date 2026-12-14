@@ -283,7 +283,7 @@ test('skills client: a skill\'s name opens its SKILL.md in the side panel as tex
   assert.match(panel()!.textContent, /only its first 256 KB are shown/);
   page.key('Escape');
   page.key('Escape');
-  assert.deepEqual([root(page).hidden, page.$('board').hidden, page.location.hash], [true, false, '#']);
+  assert.deepEqual([root(page).hidden, page.$('board').hidden, page.location.hash], [true, false, '#board']);
 });
 
 test('skills client: a failed read with Retry; the board, job, ticket, digest and stats pages hide #skills; no element has a style attribute', async () => {

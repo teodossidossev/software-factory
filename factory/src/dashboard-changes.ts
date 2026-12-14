@@ -22,8 +22,8 @@ const DETAIL_EVENTS: ReadonlySet<string> = new Set(['tests', 'tests_reused', 'e2
 
 // A change with one more kind than Change's: coordinator, the coordinator's state changed (an sf
 // coordinator write, or a request for a status that POST api/coordinator/request opened;
-// src/coordinator.ts); every page gets a coordinator event, on which its Coordinator card reads
-// GET api/coordinator again. The event carries no state of its own.
+// src/coordinator.ts); every page gets a coordinator event, on which its Home reads GET
+// api/coordinator again. The event carries no state of its own.
 export type FeedChange = Change & { coordinator?: true };
 export interface DashboardFeed extends ChangeFeed {
   changed(change: FeedChange): void;
@@ -71,7 +71,7 @@ export function changeFeed(ctx: DashboardContext): DashboardFeed {
       send(stream, 'health', health.list());
     }
     send(stream, 'jobs', await jobsOf(remote));
-    // The Coordinator card reads its state once on connect, then after each change.
+    // The Home reads the coordinator's state once on every connect (a reconnect's too), then after each change.
     send(stream, 'coordinator', {});
     // The start screen's data: on connect whole, later after each change (changed).
     send(stream, 'workspaces', await workspacesPayload(setup, ctx.stateDir));

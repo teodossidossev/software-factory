@@ -1,7 +1,7 @@
 // header.js, the dashboard's fourth script (DASHBOARD_SCRIPTS in src/dashboard.ts), built from
-// web/header.ts into dist/web/: the top bar of the two main views, the home and the board
+// web/header.ts into dist/web/: the top bar of the two main views, the Home and the Board
 // (home.js), and the run queue's controls in the board's Waiting header. One row from 1100 px:
-// the name, Home with the count of what needs the user (every workspace, whatever the filter),
+// the name, Home with the count of what waits for the user (every workspace, whatever the filter),
 // Board (each marked while its view is shown), Settings (the Workspaces drawer, which links to the
 // Workflow and Skills pages), More (a menu of Goals, Stats, Digest and Worklog, each with what it
 // shows), the health dot (health.js), the workspace select and New ticket; below 1100 px a second
@@ -35,29 +35,28 @@ const PAGE_OPEN: Readonly<Record<string, () => void>> = {
   worklog: () => openWorklog(),
 };
 
-// The states of a job that waits for the user and counts on Home's tab, the board's Needs you
-// header and the page's title: a stop, a branch ready for review, a branch in the user's checkout
-// (src/jobs.ts, the waiting trait). A job the factory lands by itself waits for nobody.
+// The states of a job that waits for the user and counts on the board's Needs you header and the
+// page's title: a stop, a branch ready for review, a branch in the user's checkout (src/jobs.ts,
+// the waiting trait). A job the factory lands by itself waits for nobody. Home's tab counts by the
+// Home's own groups (home.js homeCount).
 const WAITING_STATES: readonly JobState[] = ['needs_human', 'ready_for_human_review', 'handed_over'];
 const isLanding = (job: JobRow): boolean => typeof job.landing === 'string' && job.landing !== '';
-// The jobs of Home's Needs you list, in every workspace whatever the filter: the waiting states and
-// the jobs paused by the user (with Resume); the count below leaves the paused ones out.
-const waitingJobs = (): JobRow[] => state.jobs.filter((job) => (WAITING_STATES.includes(job.state) || job.state === 'paused') && !isLanding(job));
-// The jobs that count as needing the user: the waiting states only.
-const actionableJobs = (): JobRow[] => waitingJobs().filter((job) => WAITING_STATES.includes(job.state));
+// The jobs that count as needing the user, in every workspace whatever the filter.
+const actionableJobs = (): JobRow[] => state.jobs.filter((job) => WAITING_STATES.includes(job.state) && !isLanding(job));
 // The plans whose planner session waits for the user's answer, every workspace's: a ticket without
 // a live job (or after a failed or aborted one) whose tickets row carries planner_waiting_since.
 const waitingPlans = (): TicketRow[] => (state.tickets ?? []).filter((row) => typeof row.planner_waiting_since === 'string' && row.planner_waiting_since !== '' && isPlanned(row));
 // What needs the user, counted globally: the three waiting job states and the waiting plans.
 const actionableCount = (): number => actionableJobs().length + waitingPlans().length;
 
-// Home's count: hidden at 0.
+// Home's count: what the Home's Decide, Review and In your checkout hold in every workspace (home.js
+// homeCount, the Home's own classifier); hidden at 0.
 function renderHomeCount(): void {
   const node = byId('home-count');
-  const n = actionableCount();
+  const n = homeCount();
   node.hidden = n === 0;
   node.textContent = String(n);
-  byId('open-home').setAttribute('title', n === 0 ? 'Nothing needs you' : `${counted(n, 'thing')} need${n === 1 ? 's' : ''} you, in every workspace`);
+  byId('open-home').setAttribute('title', n === 0 ? 'Nothing waits for you' : `${counted(n, 'thing')} wait${n === 1 ? 's' : ''} for you, in every workspace`);
 }
 
 // The workspace filter: a select with every workspace, its full name and its count of jobs.
@@ -166,8 +165,10 @@ function renderRunQueue(): void {
   const free = Math.max(0, queue.max_running - queue.running);
   const status = byId('qstatus');
   status.className = queue.held ? 'qstatus held' : 'qstatus';
+  // A hold that is not the user's (the usage limit reset's, an automatic landing's or its failure's)
+  // says so; its reason and Release stay.
   status.textContent = queue.held
-    ? `Held by you${queue.hold_reason ? `: ${queue.hold_reason}` : ''}`
+    ? `${queue.manual_hold === false ? 'Held' : 'Held by you'}${queue.hold_reason ? `: ${queue.hold_reason}` : ''}`
     : `${free} slot${free === 1 ? '' : 's'} free · next: ${queue.next?.ticket ?? 'nothing ready'}`;
   const limit = byId('qlimit');
   limit.hidden = limitHold === null;

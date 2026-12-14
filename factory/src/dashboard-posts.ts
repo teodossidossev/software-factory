@@ -122,7 +122,7 @@ const BODIES = {
   'pin-add': { shape: PIN_INPUT_SHAPE, schema: PIN_INPUT },
   'pin-change': { shape: PIN_CHANGE_SHAPE, schema: PIN_CHANGE },
   'pin-remove': { shape: '{}', schema: PIN_REMOVE },
-  // A click on Zen's screen on the Coordinator card: a request for the coordinator's status.
+  // A request for the coordinator's status (POST api/coordinator/request).
   'coordinator-request': { shape: '{}', schema: z.strictObject({}) },
   // The daily worklog (src/worklog.ts checks the values; a row's, of any type, as invalid_row naming the row and the
   // field): settings, a run, a day's rows (only their keys here), approve and dismiss.

@@ -564,50 +564,7 @@ function landedCard(row: LandedRow | (LandingRow & { job?: JobRow | null }) | Ar
   return item;
 }
 
-// ---------- Home cards (the board's job cards are board-cards.js's) ----------
-
-// The one primary action of a waiting job on the Home, and the job's last outcome. It opens the
-// job's page at the stop or the message box (a handed-over branch with the Approve confirmation, a
-// branch ready for review on its Merge request screen), except Retry review, Retry and Resume,
-// which go at once; a prepared branch also offers Create merge request…, and a handed-over one
-// Merged another way….
-function yourTurn(job: JobRow): HTMLElement[] {
-  const key = keyOf(job);
-  const act = el('div', 'act');
-  let primary: HTMLButtonElement;
-  if (job.state === 'ready_for_human_review') {
-    primary = button('btn primary small', 'Review the MR and push', { open: key, screen: 'mr' });
-  } else if (job.state === 'handed_over') {
-    primary = button('btn primary small', 'Review the MR and push', { open: key, confirm: 'approve' });
-    primary.disabled = availability('approve', job) !== '';
-  } else if (job.state === 'paused') {
-    primary = button('btn primary small', ACTION_LABELS.resume, { run: 'resume', key });
-    primary.disabled = availability('resume', job) !== '';
-  } else if (reviewFailed(job)) {
-    primary = button('btn primary small', ACTION_LABELS.review, { run: 'review', key });
-    primary.disabled = availability('review', job) !== '';
-  } else if (retryOn(job)) {
-    primary = button('btn primary small', ACTION_LABELS.retry, { run: 'retry', key });
-    primary.disabled = availability('retry', job) !== '';
-  } else {
-    const stop = stopEntry(job.stop_code);
-    const data: Record<string, string> = { open: key };
-    if (job.stop_code === 'mr_push_failed' && canApprove(job)) {
-      data.confirm = 'approve';
-    } else {
-      data.focus = job.stop_kind === 'decision' && stopCount(job) ? 'stop' : 'composer';
-    }
-    primary = button('btn primary small', stop.button(job), data);
-  }
-  act.append(primary);
-  if (canApprove(job)) {
-    act.append(cardConfirmButton(job, 'mr-create'));
-  }
-  if (job.state === 'handed_over') {
-    act.append(cardArmButton(job, 'merged-archive'));
-  }
-  return [act, ...cardOutcome(key, true)];
-}
+// ---------- A card's last outcome (the job cards are board-cards.js's and home.js's) ----------
 
 // The job's last outcome on its card, and the warning of an unknown one.
 function cardOutcome(key: string, doubts: boolean): HTMLElement[] {
@@ -622,22 +579,6 @@ function cardOutcome(key: string, doubts: boolean): HTMLElement[] {
   }
   return parts;
 }
-
-// A Home card's Create merge request…: opens the job's page with that confirmation (data); off with
-// the reason as its title while the action is unavailable.
-function cardConfirmButton(job: JobRow, action: string, label = `${ACTION_LABELS[action]}…`, data: Record<string, string> = { open: keyOf(job), confirm: action }): HTMLButtonElement {
-  const node = button('btn small', label, data);
-  const reason = availability(action, job);
-  node.disabled = reason !== '';
-  if (reason !== '') {
-    node.setAttribute('title', reason);
-  }
-  return node;
-}
-
-// A Home card's Merged — archive: confirmed in place on the card, where cardRun arms it, then runs it.
-const cardArmButton = (job: JobRow, action: string): HTMLButtonElement =>
-  armable(cardConfirmButton(job, action, ACTION_LABELS[action], { run: action, key: keyOf(job) }), action, keyOf(job));
 
 // The Task check of a Waiting row in words: checking…, check: ready, not ready: N blocker, M major,
 // check failed (each with " · stale" once the Task file changed after the check), check not
@@ -1007,8 +948,8 @@ function setSearch(text: string): void {
   setHash(true);
 }
 
-// The board: the top bar (header.js), the four columns, the Coordinator feed (coordinator.js)
-// and the home (home.js), whichever main view is shown. The focus stays on the card it was on.
+// The board: the top bar (header.js), the four columns and the Home (home.js), whichever main view
+// is shown. The focus stays on the card it was on.
 function renderBoard(): void {
   renderHeader();
   const active = document.activeElement;
@@ -1066,7 +1007,6 @@ function renderBoard(): void {
   }
   byId('board-hint').textContent = hint;
   byId('board-hint').hidden = hint === '';
-  renderCoordinator();
   renderHome();
   if (focused !== null) {
     cardOf(focused)?.focus();
@@ -1100,10 +1040,10 @@ function showHighlight(): void {
 }
 
 // While a card runs and the page is visible, api/jobs is read again every REFRESH_MS, so the steps
-// and the cost move; while the board is shown and nothing runs, every IDLE_REFRESH_MS, so the
-// landings follow. One timer, one read at a time; nothing else is polled.
+// and the cost move; while a main view (the Board, or the Home's Today in the factory) is shown and
+// nothing runs, every IDLE_REFRESH_MS, so the landings follow. One timer, one read at a time.
 const anyRunning = (): boolean => state.jobs.some((job) => visible(job.workspace) && RUNNING.includes(job.state));
-const refreshDue = (): number | null => (document.visibilityState === 'hidden' ? null : anyRunning() ? REFRESH_MS : ui.screen === 'board' ? IDLE_REFRESH_MS : null);
+const refreshDue = (): number | null => (document.visibilityState === 'hidden' ? null : anyRunning() ? REFRESH_MS : ui.screen === 'board' || ui.screen === 'home' ? IDLE_REFRESH_MS : null);
 function scheduleRefresh(): void {
   const due = refreshDue();
   if (state.refresh !== null || due === null) {
@@ -1128,7 +1068,8 @@ function scheduleRefresh(): void {
   }, due);
 }
 
-// At the browser's local midnight the board draws again: Landed today starts empty for the new day.
+// At the browser's local midnight the board draws again: Landed today, Zen and the Home's Today in
+// the factory start empty for the new day.
 let midnightTimer: ReturnType<typeof setTimeout> | null = null;
 function scheduleMidnight(): void {
   if (midnightTimer !== null) {

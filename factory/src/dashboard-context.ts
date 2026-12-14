@@ -162,8 +162,8 @@ export type Target =
   | { kind: 'ticket-planner'; workspace: string | undefined; ticket: string | undefined; action: 'start' | 'stop' | 'discuss' }
   // The issue read of New ticket: POST api/tickets/<ws>/<ticket>/import, POST only.
   | { kind: 'ticket-import'; workspace: string | undefined; ticket: string | undefined }
-  // A request for the coordinator's status (a click on Zen's screen): POST
-  // api/coordinator/request, POST only.
+  // A request for the coordinator's status (sf coordinator's own, or any client of sf serve's API):
+  // POST api/coordinator/request, POST only.
   | { kind: 'coordinator-request' }
   // The daily worklog's actions, POST only: api/worklog/settings and api/worklog/run, and
   // api/worklog/<date>/rows, approve and dismiss (date as the path has it, checked by the service).

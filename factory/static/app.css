@@ -514,14 +514,8 @@ textarea.mdedit.fld { font: 12.5px/1.5 var(--mono); padding: 8px; border: 1px so
    lines, a ledger entry's note field in the stop block, and the Task and Report of an entry. */
 [hidden]:not([hidden=until-found i]) { display: none !important; }
 .bhint { margin: 12px 0 0; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); color: var(--muted); font-size: 13px; }
-/* The Coordinator feed (coordinator.js) on the Home: its title, then a box with the status
-   (paragraphs keep their line breaks, "- " lines a list, ticket keys links with their title
-   muted), Show all / Show less when it folds, the footer (the age at the left, Open the chat at the
-   right) and the questions; an accent border while a question is open. On the Home (below) the
-   feed is bare and the title stands above the box, as Needs you's heading above its cards. */
-.coord { margin: 12px max(16px, env(safe-area-inset-right, 0px)) 0 max(16px, env(safe-area-inset-left, 0px)); padding: 10px 12px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); display: grid; gap: 6px; font-size: 13px; min-width: 0; }
-.coord.asks { border-color: var(--accent); box-shadow: inset 3px 0 var(--accent); }
-.coord-title { margin: 0; font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+/* A heading for screen readers and the focus only (the Board's): kept out of sight. */
+.sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
 /* Zen's lamps (zen.js), Zen's screen, the ship's computer of Blake's 7, at the right end of Landed
    today's header: a small regular octagon of dark brown (a 30 px square, its corners cut at 29.29%
    and 70.71%), with ten amber lamps behind it, each slightly rounded with a very thin dark outline:
@@ -542,21 +536,6 @@ textarea.mdedit.fld { font: 12.5px/1.5 var(--mono); padding: 8px; border: 1px so
 .coord-zen i:nth-child(8) { left: 19%; top: 61%; width: 11%; height: 12%; }
 .coord-zen i:nth-child(9) { left: 35%; top: 73%; width: 14%; height: 10%; }
 .coord-zen i:nth-child(10) { left: 53%; top: 60%; width: 10%; height: 11%; }
-.coord-box { display: grid; gap: 6px; min-width: 0; }
-.coord-status { display: grid; gap: 6px; line-height: 1.5; overflow-wrap: anywhere; }
-.coord-status p { margin: 0; white-space: pre-line; }
-.coord-status ul { margin: 0; padding-left: 18px; display: grid; gap: 2px; }
-.coord-tk { color: var(--accent); }
-.coord-ttl { color: var(--muted); }
-.coord-more { justify-self: start; }
-.coord-more:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.coord-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
-.coord-age { color: var(--muted); font-size: 12px; white-space: nowrap; }
-.coord-chat { margin-left: auto; color: var(--fg); }
-.coord-none { margin: 0; }
-.coord-qs { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
-.coord-q { display: flex; gap: 10px; align-items: baseline; }
-.coord-qtext { white-space: pre-wrap; overflow-wrap: anywhere; flex: 1; }
 #toast { z-index: 60; display: flex; gap: 10px; align-items: baseline; }
 #toast.err { background: var(--del); color: var(--bg); border-radius: var(--radius); }
 .toast-x { all: unset; cursor: pointer; opacity: .8; }
@@ -573,34 +552,36 @@ button.tag:hover { border-color: var(--accent); }
 .card .act { flex-wrap: wrap; align-items: center; }
 .jhead .t1 .tag { font-weight: 400; }
 
-/* The home (web/home.ts), beside the board under the same top bar: one column, at most 960 px and
-   centred, with the board's side padding; Needs you's heading as a column's, its list and empty line
-   as a column's, its cards the board's .card with how long each waits at the right of the first line
-   and the job page's sentence in its kind's colour; the Coordinator card under it, bare: its title
-   stands above its box as Needs you's heading above its cards, and the box has the card's panel,
-   border and accent while a question is open. From 1100 px (the top bar's one row) two columns, at most
-   1440 px: Needs you and the Coordinator card side by side in the first row. */
+/* The Home (web/home.ts), beside the board under the same top bar: one column, at most 960 px and
+   centred, with the board's side padding. The headline and its one-line lede; then the groups,
+   Decide, Review, In your checkout and Parked, each heading as a board column's (Decide in the
+   user's colour), its list and empty line as a column's, its cards the board's .card; then Today in
+   the factory, a panel of short lines and Open the Board. From 1100 px (the top bar's one row) two
+   columns, at most 1280 px: the groups at the left, Today in the factory at the right. */
 #home { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-items: start; max-width: 960px; margin-inline: auto; padding-block: 16px;
   padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
-#home .hm-needs { min-width: 0; }
-#home .hm-needs h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 8px; display: flex; gap: 6px; align-items: baseline; }
-#home .hm-needs h2 .n { font-variant-numeric: tabular-nums; }
-#home .hm-sub { color: var(--muted); font-weight: 400; text-transform: none; letter-spacing: normal; }
+#home .hm-head { min-width: 0; }
+#home .hm-head h2 { margin: 0; font-size: 20px; line-height: 1.3; }
+#home .hm-head h2:focus { outline: none; }
+#home .hm-head h2:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#home .hm-lede { margin: 4px 0 0; color: var(--muted); font-size: 14px; overflow-wrap: anywhere; }
+#home .hm-groups { display: grid; gap: 16px; min-width: 0; }
+#home .hm-group { min-width: 0; }
+#home .hm-group h3 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 8px; display: flex; gap: 6px; align-items: baseline; }
+#home .hm-group h3 .n { font-variant-numeric: tabular-nums; }
+#home #home-decide h3 { color: var(--a-you); }
 #home .hm-list { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 #home .hm-list > li { min-width: 0; }
 #home .hm-list .empty { color: var(--muted); font-size: 13px; padding: 8px 0; }
-#home .hm-age { margin-left: auto; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
-#home .hm-say { font-size: 13px; color: var(--fg); overflow-wrap: anywhere; }
-#home .hm-say.ask { color: var(--s-human); }
-#home .hm-say.err { color: var(--del); }
-#home .hm-say.ready { color: var(--s-ready); }
-#home .coord { margin: 0; padding: 0; background: none; border: 0; box-shadow: none; gap: 8px; }
-#home .coord-box { padding: 10px 12px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); }
-#home .coord.asks .coord-box { border-color: var(--accent); box-shadow: inset 3px 0 var(--accent); }
+#home .hm-today { min-width: 0; padding: 12px 14px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); display: grid; gap: 8px; font-size: 13px; }
+#home .hm-today h3 { margin: 0; font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+#home .hm-today ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+#home .hm-today a { justify-self: start; color: var(--accent); }
 @media (min-width: 1100px) {
-  #home { max-width: 1440px; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }
-  #home .hm-needs { grid-column: 1; grid-row: 1; }
-  #home .coord { grid-column: 2; grid-row: 1; }
+  #home { max-width: 1280px; grid-template-columns: minmax(0, 3fr) minmax(0, 1fr); }
+  #home .hm-head { grid-column: 1 / -1; }
+  #home .hm-groups { grid-column: 1; }
+  #home .hm-today { grid-column: 2; grid-row: 2; position: sticky; top: 64px; }
 }
 
 /* Workspaces and dependencies on the board, and the cards that fit their column (the
@@ -1292,7 +1273,6 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
   .grphead, .qsum, .trow, :is(.handover, .ready) .ho-item, .navmenu [role="menuitem"] { min-height: 44px; }
   .handover .ho-x, .toast-x { width: 44px; height: 44px; line-height: 44px; text-align: center; }
   .ffq, .dtool select, .dg-pick, .finding .decide input.note, .hselect, .hlight, .bsearch { min-height: 44px; }
-  .coord-more { min-height: 44px; }
   /* iOS zooms into a field whose text is smaller than 16 px. */
   :is(input, select, textarea) { font-size: 16px !important; }
   .why:not(:empty) { display: grid; }

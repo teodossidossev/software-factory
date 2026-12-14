@@ -78,13 +78,14 @@ rule changes, change it here, through a pull request like any other change.
   for a person.
 - Wait for jobs with a background watcher; do not poll. Read job results with short summaries
   (states, verdicts, counts), never whole logs or diffs.
-- **Show the user on the dashboard what you do** (the Coordinator card on the Home; the user
-  follows the chat on another device):
+- **Keep your status current** (the user follows the chat on another device). The dashboard's
+  Home counts you as connected while your status is at most 2 hours old and no request for a
+  status has waited 2 minutes; while you are connected, the Home leaves the stops of the
+  `auto_land` workspace to you (a stop only the user decides stays on the Home):
   - Once per session, set the chat's link: `sf coordinator link https://claude.ai/chat/<id>`.
   - When you start a step that takes minutes, set your status, written as your answer to
     "status?": a first paragraph of one or two lines, then one "- " line per ticket in play, by its
-    key alone (the card adds the title and links it); at most 2,000 characters, in one quoted
-    argument after `--`:
+    key alone; at most 2,000 characters, in one quoted argument after `--`:
 
     ```
     sf coordinator status -- "$(cat <<'EOF'
@@ -96,8 +97,7 @@ rule changes, change it here, through a pull request like any other change.
     )"
     ```
 
-    The card folds a long status to its first lines behind *Show all*.
-    `sf coordinator status --clear` when you are idle.
+    `sf coordinator status --clear` when you are idle: the Home then shows the user every stop.
   - Each question you put to the user: `sf coordinator ask "<the question>"` (it prints the id,
     `q1`, `q2`, ...). When the answer comes, `sf coordinator answered <id>`. A question about one
     ticket names it: `sf coordinator ask --workspace <ws> --ticket <ticket> "<the question>"` (the
@@ -117,9 +117,11 @@ rule changes, change it here, through a pull request like any other change.
     `points: N` into the Task file and approves that revision. A yes to the plan alone is
     `--sha256` without `--proposal`. On `task_changed`, the Task file or the estimate changed: read
     `task_check` again, show the new proposal and ask for a fresh yes.
-  - `sf coordinator` shows what the card shows. The answers to your questions come in the chat.
+  - `sf coordinator` shows your state as the dashboard reads it. The answers to your questions
+    come in the chat.
   - A request for a status (`POST api/coordinator/request`; the dashboard has no button for it)
-    asks you for a status. Keep
+    asks you for a status; left unanswered for 2 minutes, the Home counts you as disconnected and
+    shows the user every stop again. Keep
     `sf coordinator wait-request` running in the background: start it once per session, after
     `sf coordinator link`. When it exits 0 (a request), write the status with
     `sf coordinator status`, in the same plain, short form as a status in the chat (what landed,
@@ -165,8 +167,8 @@ rule changes, change it here, through a pull request like any other change.
   `~/.local/share/sf-coordinator/follow-job.sh -w <ws> <ticket> -- '<verification>'`. It waits for
   the job's next stop, runs the verification in the checkout when the job is handed over (for a
   product repository: the e2e specs of the changed area against the local backend, as "Product
-  tickets" below says, a flaky one three times), and tells the user on the Coordinator card and
-  the desktop. Never leave a job waiting
+  tickets" below says, a flaky one three times), and tells the user in your status and on the
+  desktop. Never leave a job waiting
   for the user's next message: a nightly fix sent back at 22:00 sat unverified all night
   (2026-11-18). Say in the reply that the follower runs and what it will check.
 - Stop the queue when the user says so; start nothing new until the user says to go on.

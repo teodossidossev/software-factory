@@ -628,7 +628,7 @@ test('ticket client: #ws/T/ticket opens the page and Escape goes back to the boa
   const page = await openTicketPage([row, ticket('T-2')], payload(row));
   assert.equal(page.location.hash, '#app/T-1/ticket');
   page.key('Escape');
-  assert.deepEqual([root(page).hidden, page.$('board').hidden, page.location.hash], [true, false, '#']);
+  assert.deepEqual([root(page).hidden, page.$('board').hidden, page.location.hash], [true, false, '#board']);
   // Escape in the editor leaves the editor first, then the page.
   page.location.hash = '#app/T-1/ticket';
   page.window.dispatch('hashchange');
@@ -648,14 +648,14 @@ test('ticket client: #ws/T/ticket opens the page and Escape goes back to the boa
   await page.flush();
   page.streams.at(-1)!.emit('tickets', { tickets: [ticket('T-2')], archived: [] });
   await page.flush();
-  assert.deepEqual([root(page).hidden, page.location.hash], [true, '#']);
+  assert.deepEqual([root(page).hidden, page.location.hash], [true, '#board']);
   // The page route answers 404: back to the board, with a word.
   page.location.hash = '#app/T-2/ticket';
   page.window.dispatch('hashchange');
   await page.flush();
   page.requests.filter((request) => request.path === 'api/tickets/app/T-2/page').at(-1)!.respond(404, '');
   await page.flush();
-  assert.deepEqual([root(page).hidden, page.location.hash, page.$('toast-text').textContent], [true, '#', 'app/T-2 is not a planned ticket any more.']);
+  assert.deepEqual([root(page).hidden, page.location.hash, page.$('toast-text').textContent], [true, '#board', 'app/T-2 is not a planned ticket any more.']);
 });
 
 test('ticket client: no element of the page has an inline style, no prototype-only part exists, and values go in as text', async () => {

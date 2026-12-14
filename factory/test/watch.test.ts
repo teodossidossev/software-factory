@@ -127,7 +127,7 @@ test('the MR text (SF-080): the user\'s save and reset, with a branch or base th
   assert.deepEqual(formatEvent(edited({ action: 'saved', branch: 'T-1-other' })), ['10:11:12 [2] You edited the MR text (branch T-1-other)']);
   assert.deepEqual(formatEvent(edited({ action: 'saved', base: 'release' })), ['10:11:12 [2] You edited the MR text (base release)']);
   assert.deepEqual(formatEvent(edited({ action: 'reset' })), ["10:11:12 [2] You reset the MR text to the factory's"]);
-  assert.deepEqual(formatEvent(edited({ action: 'factory_new' })), ['10:11:12 [2] Clean wrote a new MR text; yours is kept. Compare or reset on the Merge request screen.']);
+  assert.deepEqual(formatEvent(edited({ action: 'factory_new' })), ["10:11:12 [2] Clean wrote a new MR text; yours is kept. Use the factory's text on the Merge request screen."]);
 });
 
 test('the gate level (SF-092): Codex gate: <level>, runs or skipped, with its reasons', () => {

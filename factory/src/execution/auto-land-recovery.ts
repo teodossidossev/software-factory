@@ -20,7 +20,9 @@
 // and the merge request. The Fix is sent once per landing (a second request of the same id is
 // refused). MR preparation then prepares against that base (MrPart's #target), commits one Clean
 // commit on fix_parent_sha (recoveryCommitEffect), is ready without a hand-over (readyStep), and the
-// push (checkRecoveryPush, before the plain push) checks the chain again.
+// push (checkRecoveryPush, before the plain push) checks the chain again. The merge and the end of its
+// conflict turn are recorded as base_preparation events of the landing (base-preparation.ts):
+// unchanged current, merged or resolved done, a conflict or a failure failed with its files.
 import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { writeFileAtomic } from '../atomic.js';
@@ -31,13 +33,14 @@ import { runGit } from '../git.js';
 import { attachWorktree } from '../handoff.js';
 import { type Job, type JobState, sameMr } from '../jobs.js';
 import type { MergeCheckObservation } from '../merge-check.js';
-import { filesWithMarkers, gitFailure, type MrFailure, originUrl, resolveTarget, unmergedPaths } from '../mr.js';
+import { type BaseOutcome, filesWithMarkers, gitFailure, type MrFailure, originUrl, resolveTarget, unmergedPaths } from '../mr.js';
 import { mergeConflictPrompt } from '../prompts.js';
 import { DENIED_TOOLS } from '../rules.js';
 import type { Workspace } from '../registry.js';
 import type { IdleOutcome, ImplementerSession } from '../session.js';
 import type { DecisionNote } from '../decision-records.js';
 import { readLanding, scrubText } from './auto-land.js';
+import { recordBasePreparation } from './base-preparation.js';
 import { sameRequest } from './mr-landing.js';
 import type { JobStorePort, LockPort, SettingsPort } from './ports.js';
 import type { FixOptions, Live } from './shared.js';
@@ -97,6 +100,21 @@ export async function mergeBase(cwd: string, base: string, baseCommit: string): 
   }
   await abortMerge(cwd);
   return { kind: 'failed', failure: { code: 'mr_merge_failed', message: `${gitFailure(args, merged)}.` } };
+}
+
+// A merge of the base as its base_preparation event records it: unchanged is current, merged done, a conflict (its files) or a
+// failure failed.
+export function baseMergeOutcome(merged: BaseMerge): BaseOutcome {
+  switch (merged.kind) {
+    case 'unchanged':
+      return { state: 'current', files: [] };
+    case 'merged':
+      return { state: 'done', files: [] };
+    case 'conflict':
+      return { state: 'failed', files: merged.files };
+    case 'failed':
+      return { state: 'failed', files: [] };
+  }
 }
 
 // Whether a merge is in progress in cwd (MERGE_HEAD exists).
@@ -303,6 +321,7 @@ export class LandingRecovery {
       job = await pinClassic({ store: this.#store, settings: this.#settings, locks: { locked: (work) => work(), gitLocked: (_workspace, work) => work() } }, job, 'delivery');
       const before = job;
       const merged = await this.#locks.gitLocked(workspaceName, () => mergeBase(worktree, targetBranch(job), target.commit));
+      await recordBasePreparation(this.#store.jobs, job, 'merge', baseMergeOutcome(merged), request.landing_id);
       if (merged.kind === 'failed') {
         throw new FactoryError(merged.failure.code, merged.failure.message);
       }
@@ -347,7 +366,8 @@ export class LandingRecovery {
   async mergeConflictIdle(job: Job, live: Live, outcome: IdleOutcome): Promise<void> {
     const cwd = live.cwd;
     const recovery = job.landing_recovery!;
-    const stop = async (message: string): Promise<void> => {
+    const stop = async (message: string, files: string[] = []): Promise<void> => {
+      await recordBasePreparation(this.#store.jobs, job, 'merge', { state: 'failed', files }, recovery.landing_id);
       // from: working (TurnsPart's #idle)
       await this.#store.transition(await this.#aborted(job, cwd), 'needs_human', 'mr_turn_end', { code: 'mr_conflict', message: message.slice(0, 1000) }, undefined, RECOVERY_NOTE);
     };
@@ -358,14 +378,15 @@ export class LandingRecovery {
     }
     const files = await unmergedPaths(cwd);
     if (!outcome.ok) {
-      await stop(`Merging main had conflicts in ${files.join(', ')}; the conflict turn failed (${outcome.code}: ${outcome.message}). The merge was aborted.`);
+      await stop(`Merging main had conflicts in ${files.join(', ')}; the conflict turn failed (${outcome.code}: ${outcome.message}). The merge was aborted.`, files);
       return;
     }
     const committed = await this.#locks.gitLocked(job.workspace, () => commitMerge(cwd, files));
     if ('failure' in committed) {
-      await stop(committed.failure.message);
+      await stop(committed.failure.message, files);
       return;
     }
+    await recordBasePreparation(this.#store.jobs, job, 'merge', { state: 'done', files }, recovery.landing_id);
     const fix = await readFile(this.#fixPath(job), 'utf8').catch(() => recoveryFix({ outcome: 'conflict', diagnostic: undefined, outputTail: [] }));
     const next: Job = { ...job, landing_recovery: { ...recovery, fix_parent_sha: committed.commit } };
     await this.#store.jobs.write(next);

@@ -6,8 +6,8 @@ vocabulary is in [../CONTEXT.md](../CONTEXT.md).
 
 The MCP endpoint serves only the planning tools (`guide`, `read_file`, `search`, `write_task`,
 `task_check`, `read_attachment` (a ticket's image, section Ticket images), the run queue's
-`queue_list` and `queue_add`, section Run queue, and, while a job waits for the user, `read_job`
-and `suggest_changes`, section MCP endpoint, Back to the planner): the Context owner reads the repository, grills the user on the ticket (section MCP endpoint, The instructions) and
+`queue_list` and `queue_add`, section Run queue, and, while a job waits for the user, `read_job`,
+section MCP endpoint, Back to the planner): the Context owner reads the repository, grills the user on the ticket (section MCP endpoint, The instructions) and
 writes the Task file with its `## Review brief`. Before Start, the Task check (section Task check)
 reads the Task file and the repository and says whether it is ready to build; `sf serve` runs it by
 itself after each write (SF-086). The user starts the job, with the Start button of the ticket on the
@@ -363,7 +363,8 @@ started by the run queue as before.
 - **Back to the planner** (SF-208): while a job waits for the user (`needs_human`,
   `ready_for_human_review`, `handed_over`: the `waiting` trait), the user can talk the result over
   with the planner (the job page's and card's Discuss the result) and send the Implementer the
-  change they agree on.
+  change they agree on as their own message (section Dashboard, Composer). The planner cannot
+  propose a change to a running job through the dashboard (SF-427).
   - `read_job(workspace, ticket, iteration?)`, read-only, starts nothing: `{ state, iteration,
     shown_iteration, stop, report, report_truncated, review, gate }`. `shown_iteration` is the
     argument, else the job's last iteration (0 before the first: `report`, `review` and `gate` are
@@ -373,19 +374,11 @@ started by the run queue as before.
     `{ verdict, summary, items: [{ path, problem, expected, severity }] }` or `{ error }`. Every text
     has the job's worktree as `<worktree>` and the checkout as `<checkout>`; only the job's own
     directory is read. Refused: `workspace_not_found`, `job_not_found`, `invalid_iteration`.
-  - `suggest_changes(workspace, ticket, note)` starts nothing: it stores one note in
-    `<job dir>/planner-suggestion.json` (`{ note, sha256, at, iteration }`, written atomically),
-    replacing any earlier one, and answers `{ stored: true, sha256 }`; the open pages get the job
-    again. Refused: `job_not_found`, `invalid_state` (the job does not wait for the user),
-    `invalid_content` (empty after trimming, NUL, over 4000 characters, the cap of one user message
-    for the reviewers). The note is shown only while the job waits for the user at the iteration it
-    was stored at; a stale file stays until the next store. Only the user's Send on the job page
-    gives it to the Implementer, through `say` (section Dashboard, Composer).
   - The job payload's `planner` block (`api/jobs`, `api/jobs/<ws>/<ticket>`) is `{ owner, chat,
-    discuss, suggestion }`: `owner` who plans the ticket (`chatgpt` or `claude_code`, as the
+    discuss }`: `owner` who plans the ticket (`chatgpt` or `claude_code`, as the
     ticket's *Plan with* chose), `chat` its planning chat link, `discuss` while the job waits for
     the user, or is pushed and waits for its merge, the message about the result (`{ message, url }`, `url` the prefilled ChatGPT link
-    when ChatGPT plans and it fits, else `null`), and `suggestion` the note while it is shown. For
+    when ChatGPT plans and it fits, else `null`). For
     a ticket Claude Code plans, `POST api/tickets/<ws>/<ticket>/planner/discuss` starts the
     ticket's planner session on the result with that message (section Dashboard).
 
@@ -741,7 +734,7 @@ relative one is one warning at start, and the dashboard then shows none.
 | `SF_HANDOFF` | `checkout` | The hand-over at ready for review (SF-073, section Hand-over to your checkout): `checkout` checks the job's branch out in the workspace's checkout with its changes as Local Changes; `off` leaves the job in `ready_for_human_review` with its worktree. A workspace's own `handoff` in `workspaces.json` wins over it (SF-083). Anything else refuses to start (`invalid_config`). |
 | `SF_SIMPLIFY` | off | The simplification pass (SF-055) after the clean round of a job with at least one Fix section, opt-in: only exactly `on` runs it; otherwise the job goes straight to MR preparation. It uses `SF_REVIEW_MODEL` and `SF_REVIEW_MAX_TURNS`. |
 | `SF_TASK_CHECK_MAX_TURNS` | `30` | `maxTurns` of the Task check (SF-054); its model is `SF_REVIEW_MODEL`. |
-| `SF_TASK_CHECK_AUTO` | `on` | The automatic Task check of `sf serve` (SF-086, section Task check): `on` checks a written Task file 60 s after its last change; `off` keeps the check manual (Check the plan on the planned ticket page, `sf check-task`). Empty is the default; anything else refuses to start (`invalid_config`). |
+| `SF_TASK_CHECK_AUTO` | `on` | The automatic Task check of `sf serve` (SF-086, section Task check): `on` checks a written Task file 60 s after its last change; `off` keeps the check manual (Check again on the planned ticket page, `sf check-task`; the page's Planning block says so). Empty is the default; anything else refuses to start (`invalid_config`). |
 | `SF_TASK_CHECK_PARALLEL` | `1` | The automatic Task checks that run at once over every workspace, 1 to 4 (SF-086); a manual Check counts toward it but never waits. Anything else refuses to start (`invalid_config`). |
 | `SF_TASK_CHECK_CODEX` | `off` | The Codex check of a Task not written by ChatGPT's `write_task` (section Task check): `auto` runs it beside the Claude check, `off` never. Empty is the default; anything else refuses to start (`invalid_config`). |
 | `SF_HEALTH` | `on` | `sf serve`'s health checks (SF-153, section Health checks): `on` runs them every 30 s for the dashboard's light and the notifications; `off` runs none (the tests' own `sf serve`s), the light stays grey. `sf health` runs its checks whatever it says. Empty is the default; anything else refuses to start (`invalid_config`). |
@@ -1571,7 +1564,7 @@ runs it by itself after each change of a Task file (below); the user can always 
   as ready.
 - **Where it runs and shows**: `sf check-task <workspace> <ticket>` runs one in its own process
   (no `sf serve` needed) and prints the paraphrase, the findings by severity, the files and the
-  verdict, and where it stored the record (an open dashboard shows it at its next refresh). On the dashboard the planned ticket page has **Check the plan** (`POST
+  verdict, and where it stored the record (an open dashboard shows it at its next refresh). On the dashboard the planned ticket page's Plan check has **Check again** (also before the first check; `POST
   api/tickets/<ws>/<ticket>/check`: answers at once, refused with `check_running` while one runs
   or is being set up for the ticket (the ticket is reserved before anything else, so two requests
   at once start one check) and with `task_draft` for a skeleton), and a Waiting row of the board a note with the last check (`not
@@ -1773,13 +1766,15 @@ dropped on it, shows each as a thumbnail (`blob:` URLs, so the CSP's `img-src` i
 named `1.png`, `2.png`, … in paste order with its real type's extension, with ×; "Create the ticket"
 posts `api/tickets` as before, then uploads each image in order under that name. When an upload
 fails the ticket stays created, and the form says which images failed and why, to be added on the
-ticket's page. The planned ticket page's **Images** card shows each image (a click opens it whole
-in a new tab), × to remove it and **Copy image** (`navigator.clipboard.write` with an `image/png`
-item; JPEG, WebP and GIF are drawn on a canvas and copied as PNG), and the area "Paste an image
-here (Ctrl+V) or drop one.": a paste anywhere on the page while it is shown, or a drop of one or
-more files on the area, uploads each at once without a name. A text paste (into the Task file
-editor, the request) goes on as usual: only clipboard files are taken. There is no file picker
-(the prototype's "choose a file" is left out: the user said none is needed).
+ticket's page. The planned ticket page's **Screenshots** card shows each image (a click on its
+thumbnail opens it whole in the page's dialog, closed by Close or Escape), × to remove it and
+**Copy image** (`navigator.clipboard.write` with an `image/png` item; JPEG, WebP and GIF are drawn
+on a canvas and copied as PNG), **Add a screenshot** (a file picker) and the area "Paste a
+screenshot here (Ctrl+V) or drop one.": a pick, a paste anywhere on the page while it is shown, or
+a drop of one or more files on the area, uploads each at once without a name, after the page's own
+check of each file (a PNG, JPEG, WebP or GIF by its first bytes, at most 5 MB, at most 10 per
+ticket counting those it has; the server checks again). A text paste (into the Task file editor,
+the request) goes on as usual: only clipboard files are taken.
 
 ### The job's images
 
@@ -2550,9 +2545,9 @@ ended. A restart of `sf serve` therefore leaves a working job working.
   the stop panel lists them (`ledgerStopEntries`). The stop can be accepted whatever the last verdict
   (`sf accept`, SF-115, SF-131). An `sf say` turn publishes an iteration but writes no Fix section,
   so it does not count. A message at a limit stop (`iteration_limit`, `gate_rounds`, `gate_budget`;
-  Send, Tell it to go on, a planner suggestion's Send), and a new request to a job in
-  `ready_for_human_review` or `handed_over` (`sf say`, Ask for changes, the dashboard's Send, a
-  planner suggestion's Send, the last review's comments sent, `sf quickfix`; SF-328-4; not `sf fix`),
+  Send, Tell it to go on), and a new request to a job in
+  `ready_for_human_review` or `handed_over` (`sf say`, Ask for changes, the dashboard's Send, the
+  last review's comments sent, `sf quickfix`; SF-328-4; not `sf fix`),
   starts the counts again: `stalled_fixes` and
   `gate_stalled` to 0, and the gate budget counts from the tokens used so far (`gate_budget_from`);
   `least_open` stays. After `iteration_limit` the message carries the findings the refused Fix held
@@ -2695,8 +2690,7 @@ ended. A restart of `sf serve` therefore leaves a working job working.
     (`mr_serve_restarted`) and the run to nothing: its comments are lost, and the Retry of that
     stop runs it, if the iteration has no record of a last review run.
   - Its comments are stored with the iteration only; no MR text reads them.
-  - Shown, sent and dismissed (SF-309-3, `src/last-review-choices.ts`), as the planner's
-    suggestion: while the job waits for the user (`needs_human`, `ready_for_human_review`,
+  - Shown, sent and dismissed (SF-309-3, `src/last-review-choices.ts`): while the job waits for the user (`needs_human`, `ready_for_human_review`,
     `handed_over`) at the iteration the last review read, the job's detail has `last_review`
     (`{iteration, summary, comments, sent, dismissed, error, timed_out, ended_at}`: the comments
     neither sent nor dismissed, in order, and the counts of the others; a failed run's `error` and
@@ -5336,8 +5330,7 @@ focus is on it, so the times move.
   hand-over* (the job's page at the hand-over panel); for a plan whose planner waits, "The planner
   waits for your answer" and *Open the plan* (the planned ticket's page). The notices that apply go
   under it: why the automatic hand-over was refused (SF-073), "Task file changed since the job
-  started", SF-069's line about a turn that went on by itself after the turn limit, "The planner
-  suggests changes: <note>" (clamped to three lines, the whole note as its title) and the last
+  started", SF-069's line about a turn that went on by itself after the turn limit and the last
   review's "Review: N comments" (section Jobs, The last review).
 - A **Stopped** card says "Failed: <message>" or "Aborted by you. The branch stays." in red, with
   *Restart or archive* (an outline button) at the job page's message box, where Restart… and
@@ -5540,45 +5533,66 @@ to the place of the queued row shown above or below it (SF-071).
 
 **The planned ticket page** (SF-081). A planned ticket opens as a full page with everything about
 its planning, read from `GET api/tickets/<ws>/<ticket>/page` (the tickets row with its
-conversation, `task: {text, sha256}`, `plan: {starts_from, files: [{path, sensitive}], scoped,
-waits_for: [{ticket, state, merged}]}`, `check` (the Task check's view, `null` without the Task
-checks), `history: [{ts, kind, by, text}]` and `queue: null` (SF-071 leaves the queue out of this page) and `planner_session`,
+conversation, `task: {text, sha256, mtime, jira_source}` (`mtime`: when the file was last written),
+`check_automatic` (whether the workspace's automatic Task checks run, `AutoChecks.automatic`;
+`false` without them), `plan: {starts_from, files: [{path, sensitive}], scoped, waits_for: [{ticket,
+state, merged}], size, kind, points}` (`taskSize`, `taskSlice`'s kind, `points` `null` without the
+key or with a value `taskPoints` refuses), `check` (the Task check's view, `null` without the Task
+checks), `history: [{ts, kind, by, text}]` and `queue: null` (the page reads its queue facts from
+the tickets payload) and `planner_session`,
 the ticket's planner session as `GET api/tickets/<ws>/<ticket>/planner` gives it (`null` when none runs, and without the
 dashboard's planner), and `prototypes`, the ticket's prototypes, `[{name, modified}]` newest first (at most 50; `[]`
 without the dashboard's prototypes folder); a ticket that is not in
-the tickets list is an empty 404, and the page goes back to the board). The header has *← Board*
-(Escape), the key, the workspace, the title and `draft` for a skeleton; *Open the ChatGPT
-conversation ↗* (the server's link only, and only when ChatGPT plans the ticket), *Open the planner
-session ↗* (while the ticket's planner session runs and its hook has recorded its
-`https://claude.ai/code/` link; only such a link), and the ticket's newest prototype, `<name> ↗`,
-when it has one (section MCP endpoint, The planning copy), **Check the plan** (*Check again* after a check,
-*Checking…* while one runs; today's `POST api/tickets/<ws>/<ticket>/check`) and **Start now**; its
-line says "waits for …" while a dependency is not merged, "Starts from <branch>" and the plan check
-in words. On the left the **Task file** (`.software-factory/<ticket>.md`): *Preview* (the default)
+the tickets list, a live job's included, is an empty 404, and the page goes back to the board).
+
+The **header** says where the ticket is. *Board › <key>* (Board, or Escape, goes back), the key and
+the title; on the right **Start now…** and **Ticket ▾**. Its line: the queue dot with *Waiting in
+the queue*, *Not in the queue* or *Draft*, the place in the global queue ("20th of 22", from the
+row's `queue_position` and the queue's `queued_total`), what it lands after and is not merged yet
+("Lands after SF-418, which is running"), the plan's readiness ("Plan not ready: N to fix", the
+blockers and majors; "Plan ready", "Plan not checked yet", "Checking the plan…", "Plan check
+failed", "Plan check not needed", "Plan not written yet") and the workspace. Without a run queue
+(`queue: null` in the tickets payload) neither the dot nor the place shows. Under it four stages:
+**Written** (the file's last edit and its versions: the History's `created`, `written`, `edited`,
+`fix_added` and `revised`), **Checked** (the check's time and verdict, in the warning colour while
+not ready or failed; a click goes to the Plan check), **Queued** (the enqueue time,
+`queue_queued_at`, and the global place; "No run queue." without one) and **Job** (what it starts
+after: a planned ticket links its page `#<ws>/<ticket>/ticket`, a running or pushed one its Stream
+`#<ws>/<ticket>`, any other is plain text; with nothing outstanding the ticket's own last job state,
+or "No job yet.").
+
+**Start now…** asks with the board's Start now… confirmation (the ticket, the workspace, the base,
+the check's note, what it lands after that is not merged, and for a queued ticket how many tickets
+of the global queue it passes), queued or not, then posts `api/tickets/<ws>/<ticket>/start` once
+and the page moves to the new job's Stream (whether the job or the answer comes first). Forcing a
+queued ticket past its plan check stays `sf queue force`. **Ticket ▾** has **Remove from queue…**
+for a queued ticket (asks first; Cancel, which has the focus, sends nothing; the confirmation checks
+again that there is a queue and the ticket is in it before it posts `api/queue/remove` once) or
+**Add to queue** otherwise (one post to `api/queue/add`, no question; off for a draft and while a
+queue request of the ticket is out), and **Archive…** ("Archive {ticket}?", "The Task moves to the
+archive. Board search can still find it.", **Archive**). Escape closes the menu.
+
+On the left **The Task** (`.software-factory/<ticket>.md`): *Preview* (the default)
 renders the body without the front matter as Markdown (headings, lists and task lists, code
 fences, tables, `code`, bold, italic; DOM nodes, never HTML from the file, links only to http(s)
 URLs), *Edit* is the whole file, front matter included, with *Unsaved changes* and **Save**
-(Ctrl+S while editing). "edited by you" marks a file saved from the page.
+(Ctrl+S while editing; on only with unsaved changes), and the approval of the saved revision
+(*Approve plan*, *Approve plan and N points*) with its time. "edited by you" marks a file saved
+from the page; a background refresh keeps unsaved text.
 
-On the right the plan in plain words, read-only (the front matter is changed in the Task file
-itself), each card with a short help line:
+On the right, one under the other:
 
-| Card | Front-matter key | What it means |
-| --- | --- | --- |
-| **Starts from** | `base` | The branch the job's branch is created from; a feature branch when the ticket needs work that is not merged yet. |
-| **Files it will change** | `scope` and `may_touch`, in one list | The files the job is expected to create, change or delete (one path or pattern per row). A change outside the list needs your OK before it can ship. 🔒 marks a `may_touch` entry: a sensitive file (build, CI, packages, credentials) the ticket may change on purpose. Without `scope`: "No list: the job may change any file, and nothing is checked." |
-| **Waits for** | `lands_after` | Each ticket with SF-084's state in words: ✓ merged, pushed, not merged yet, running, planned, not started, unknown ticket (another workspace's as `<workspace>/<ticket>`). Start now still starts it. |
-| **Plan check** | (the Task check) | "Ready: …", "Not ready: N blockers, M majors." with the findings (their kind in words: needs a decision, contradicts itself, something is missing, does more than asked, unclear), what the checker understood and the files it expects to change; "Not checked yet.", "Checking…", "The plan changed after this check: check it again."; the date, the model and the cost. It only advises. |
-| **Planning conversation** | | *Plan with: ChatGPT · Claude Code* (the Context owner, switchable); for ChatGPT the link, for Claude Code its planner session (below) and where to paste; the first message and its Copy (below); the ticket's planning chat link (SF-208): *Open the planning chat ↗* when one is stored, and the field *Planning chat link* with Save and Remove; then the ticket's prototypes, newest first, each its time and `<name> ↗`, which opens it full-screen in a new tab (`/prototypes/<ws>/<ticket>/<name>`, at the root, through the cookie), for any owner, when it has any. |
-| **Images** | | The ticket's images (SF-064, section Ticket images): each opens whole in a new tab, with **Copy image** and ×; "Paste an image here (Ctrl+V) or drop one." |
-| **History** | | What happened to the plan (below). |
+| Block | What it shows |
+| --- | --- |
+| **Plan check** | The verdict (Ready, Not ready, Failed, Not checked, Checking…, Not needed, and *stale* when the plan changed since), "N to fix · M notes", who checked and when, what it spent; the start guidance that applies ("It starts on its own once the check says ready. Start now starts it anyway."); **Check again** (also before the first check; `POST api/tickets/<ws>/<ticket>/check`). The blockers and majors numbered, each with its severity, its kind in words (Needs a decision, Contradicts itself, Something is missing, Does more than asked, Unclear), where, the problem and the expected result; *What the check understood* and *Notes (N)* folded. The current revision's points proposal or split advice with its reason. It only advises. |
+| **Planning** | *Plan with: ChatGPT · Claude Code*; **Plan** (below) and one *Open the conversation ↗*; "The planner's new version replaces this Task. The factory checks it automatically when a check is due." (with the automatic checks off: "… Use Check again to check it."); the planner session's line and **End**; the prototypes, newest first, each its time and `<name> ↗`, which opens it full-screen in a new tab (`/prototypes/<ws>/<ticket>/<name>`, at the root, through the cookie); *First message* folded, with Copy and the field *Planning chat link* (SF-208) with Save and Remove. A Jira plan shows its **Jira source** card here instead (section A Jira issue as the plan). |
+| **Screenshots** | The ticket's images (SF-064, section Ticket images): a thumbnail opens the image whole in the page's dialog (Close or Escape closes it), with **Copy image** and ×; **Add a screenshot** (a file picker), and "Paste a screenshot here (Ctrl+V) or drop one.". |
+| **Details** (folded) | Size, kind and points; Starts from (`base`); Files it will change (`scope` and `may_touch`, by folder, 🔒 on a `may_touch` entry, or "No list: the job may change any file, and nothing is checked."); the files the check expects to change, by folder, with + create, ~ modify, − delete; Lands after (`lands_after`, each with its state in words and the Job stage's link) and Needed by; History (below, with the current enqueue time); the plan checks and their cost. |
 
 The check is read again (`GET api/tickets/<ws>/<ticket>/check`) on every tickets refresh of the
 stream that may concern the ticket (SF-140: one without `changed`, or one that names it), so a
-check that ends while the page is open shows at once. **Start now** asks with the start's
-confirmation of the board's Start now… (the check's note too) and adds the dependencies not merged yet
-("Waits for SF-071 (running), SF-072 (planned, not started): they are not merged yet."); it still
-starts once confirmed, and the page moves to the new job's Stream.
+check that ends while the page is open shows at once. The folds stay as you left them while the
+page redraws.
 
 **Save** posts `{"content": string, "sha256": string}` to `POST api/tickets/<ws>/<ticket>/task`:
 the whole file and the sha256 of the version the edit started from. It goes through the Task file
@@ -5668,27 +5682,31 @@ confirmation is open; the drawer closes once either is done. Archive, Restore an
 described under SF-027 (a finished job of the ticket leaves the board with them). With no workspace, or no ticket
 and no job, a line above the board says where to begin.
 
-The ticket's **conversation** on its page, per Context owner. The card starts with the switch
+The ticket's **Planning** block on its page, per Context owner. It starts with the switch
 *Plan with: ChatGPT · Claude Code*: the owner in use is pressed, the other posts `POST
-api/tickets/<ws>/<ticket>/owner`, which rewrites the `.owner` file, and the card and the header are
-redrawn from the answer (every other page gets the tickets again); a ticket whose Task file is
-already written keeps the switch. For **ChatGPT**: *Open the ChatGPT conversation ↗*, a link
-(`target=_blank`, opened only by the user's click) to `https://chatgpt.com/?q=` plus the message of
-`ticketConversation` URL-encoded, and the first message with Copy. For **Claude Code** the payload
-has no link (`conversation.url` is `null`) and neither the header nor the card shows a ChatGPT link: the line
-"Paste it into a Claude Code session that has the software-factory MCP server (see the planning
-guide)" (text, not a link), then the first message with Copy; the session is set up as section 2
-of `docs/guide/planning.md` says.
+api/tickets/<ws>/<ticket>/owner`, which rewrites the `.owner` file, and the block is redrawn from
+the answer (every other page gets the tickets again); a ticket whose Task file is already written
+keeps the switch. For **ChatGPT**, **Plan ↗** is a link (`target=_blank`, opened only by the user's
+click) to `https://chatgpt.com/?q=` plus the message of `ticketConversation` URL-encoded; when the
+message is too long for a link, **Plan** copies it (the first message opens with its copy box) to
+paste into a new ChatGPT conversation. For **Claude Code** the payload has no link
+(`conversation.url` is `null`) and no ChatGPT link shows: **Plan** posts `{}` to `POST
+api/tickets/<ws>/<ticket>/planner` (a running session is reused, not started twice); the folded
+first message adds "Or paste it into a Claude Code session that has the software-factory MCP
+server (see the planning guide)." for a session of your own, set up as section 2 of
+`docs/guide/planning.md` says. The one *Open the conversation ↗* is the running planner session's
+`https://claude.ai/code/` link when its hook recorded one, else the stored planning chat link (a
+`https://chatgpt.com/` conversation or a Claude session link, never a `?q=` prefill URL); none
+without either. Nothing of the planning is in the header.
 
 **The planner session** of a ticket Claude Code plans (`planner.js`; section MCP endpoint, The
-planner session) comes in the card right after *Plan with*. None running: "No planner session
-runs." and **Start the planner** (`POST api/tickets/<ws>/<ticket>/planner`), with "Starting the
-planner in the planning copy of <workspace>…" while it is out. Running: "Planner session "Planner
-<workspace> <ticket>" runs since <day, time>.", until its hook recorded its link followed by "Its
-link shows here once it first waits for you; until then find it under that name in the Claude app
-or on claude.ai/code."; then *Open the planner session ↗* (in the header too) once the link is
-known, and **End**, which asks first (*End the session*) and posts `.../planner/stop`. A session
-the page showed and a later read finds gone: "The planner session ended." and Start the planner.
+planner session) comes in the block under Plan. None running: "No planner session runs.", with
+"Starting the planner in the planning copy of <workspace>…" while Plan's start is out. Running:
+"Planner session "Planner <workspace> <ticket>" runs since <day, time>.", until its hook recorded
+its link followed by "Its link shows here once it first waits for you; until then find it under
+that name in the Claude app or on claude.ai/code."; then *Open the conversation ↗* links it, and
+**End** asks first (*End the session*) and posts `.../planner/stop`. A session the page showed and
+a later read finds gone: "The planner session ended.".
 The page reads the session with its payload (`planner_session`), again on each tickets refresh
 that may concern the ticket, and with `GET api/tickets/<ws>/<ticket>/planner` every 10 s while one
 runs and the page shows the ticket and is visible; a read sent before the last answer of Start or
@@ -5802,17 +5820,11 @@ a header, then the Stream with the composer pinned at the bottom.
   `failed`: no message box, Restart… and Archive. A confirmation opens inline in the composer, before anything is sent;
   under it the outcome line and the warning of an unknown outcome, with *Refresh state* when the
   read after it failed.
-- **Planner block** (SF-208), in the composer right after its sentence: while the job waits for
-  the user and the planner's suggestion is shown (section MCP endpoint, Back to the planner), the
-  heading *Planner suggests changes*, the note as plain text and **Send** (primary; off with the
-  reason when the job takes no message) and **Dismiss**. Send posts the `sha256` of the note the
-  page shows (`suggestion-send`): the server sends its stored note through `say`, exactly as the
-  user's own message (on a handed-over job, Ask for changes), only while it is still that one
-  (`409 suggestion_changed` when the planner replaced it, `409 no_suggestion` when none is shown);
-  Dismiss removes it. Their outcomes show in the status line as the other actions'. Then, while
-  the job waits for the user, *Discuss the result ↗*: a new ChatGPT conversation prefilled with
-  the message of `resultConversation` (read the Task file and the Report with `read_job`, sum up,
-  discuss, propose with `suggest_changes`), or *Copy the message for the planner* when the link
+- **Planner block** (SF-208), in the composer right after its sentence (the planner proposes no
+  change to the job here: SF-427): while the job waits for the user, *Discuss the result ↗*: a new
+  ChatGPT conversation prefilled with the message of `resultConversation` (read the Task file and
+  the Report with `read_job`, sum up, discuss; the user then gives the Implementer the agreed
+  change with the message box), or *Copy the message for the planner* when the link
   would be too long. When Claude Code plans the ticket (SF-308-3), the page reads the ticket's
   planner session (`GET api/tickets/<ws>/<ticket>/planner`) at once and every 10 s while it shows
   the waiting job (none while the tab is hidden), and Discuss is: with a session whose link is a
@@ -5820,14 +5832,13 @@ a header, then the Stream with the composer pinned at the bottom.
   message to paste there unless the session was started on this result; with no session,
   *Discuss the result*, which posts `api/tickets/<ws>/<ticket>/planner/discuss` and starts the
   planner in the planning copy with the message as its first message (the planner reads the job
-  with `read_job` and proposes with `suggest_changes`), its outcome in the toast; with a session
+  with `read_job`), its outcome in the toast; with a session
   whose link is not recorded yet, the line "Planner session "…" runs; its link shows here once it
   first waits for you, …" and *Copy the message for the planner* unless it was started on this
   result. Then *Open the planning chat ↗* with a stored link, and the field *Planning chat link*.
-  On a ready job, Discuss and the field are in the ready panel's More ▾; the block keeps the
-  suggestion and *Open the planning chat ↗*. The job's board card shows, in a waiting state, "The
-  planner suggests changes: <note>" clamped to three lines (the whole note in its title; no Send on
-  the card); a pushed job's card offers *Discuss the result* (section Dashboard, the board).
+  On a ready job, Discuss and the field are in the ready panel's More ▾; the block keeps
+  *Open the planning chat ↗*. A pushed job's card offers *Discuss the result* (section Dashboard,
+  the board).
 - **Changes** (SF-079): the file tree on the left and the diff of the selected file on the right,
   as IntelliJ shows them; see Changes below.
 - **Merge request** (SF-080): the branch, the base, the MR title and text, editable before the
@@ -5938,8 +5949,8 @@ naming the type, when a type of `web/types.d.ts` has neither.
 - `home.js`: the two main views (`showMain`, `back`) and the Home (section Home): its groups, the
   coordinator's connection, Today in the factory.
 - `ticket-page.js`: Markdown preview, the planned ticket page, a ticket's images.
-- `planner.js`: the planned ticket page's planner session: its lines in the Planning conversation
-  card and its link in the header, Start the planner, End, and its read every 10 s while it runs.
+- `planner.js`: the planned ticket page's Planning block: Plan, Open the conversation, the planner
+  session's line, End, the prototypes, the folded first message, and the session's read every 10 s while it runs.
 - `reports.js`: the morning digest (its page and Repositories tab) and the Stats page.
 - `mr-row.js`: `mrRow`, one compact row of an open merge request (its pipeline, readiness, rebase
   need, SonarQube's problem, its comments button); it reads no page state, so any page can draw it.
@@ -6023,8 +6034,6 @@ shares; the setup, Task check, task and attachment posts have their own handlers
 | `POST api/jobs/<ws>/<ticket>/abort` | `{"discard": false}`; `discard` optional, default false | `Execution.abort(ws, ticket, discard)` |
 | `POST api/jobs/<ws>/<ticket>/say` | `{"message": "<text>"}` | `Execution.say(ws, ticket, message)`; the text goes as it is (nothing trimmed or split); answered by the job's runner (SF-042), so `500 runner_failed` or `500 runner_timeout` can come back |
 | `POST api/jobs/<ws>/<ticket>/quickfix` | `{"message": "<text>"}` | `Execution.quickFix(ws, ticket, message)` (`sf quickfix`); the text goes as it is (nothing trimmed or split), as `say`'s; `409 invalid_state` on any state but `ready_for_human_review` and `handed_over`, `400 invalid_content` for an empty message, `409 quick_fix_unavailable` when the job has no commit to measure the fix against |
-| `POST api/jobs/<ws>/<ticket>/suggestion-send` | `{"sha256": "<hex>"}` | `Execution.sendSuggestion(ws, ticket, sha256)` (SF-208, dashboard only): `409 no_suggestion` when the job shows no planner suggestion (none, a job that does not wait for the user, an older iteration's), `409 suggestion_changed` when the shown one has another sha256 (nothing is sent); else `say` with the stored note and its result and refusals; the check, the `say` and the removal of the file are one step that a store or a Dismiss waits for, and while the `say` runs `planner-send.json` in the job directory names the note, so the job's runner refuses it with `409 no_suggestion` when another message moved the job out of its waiting state or to another iteration first; the pages get the job again |
-| `POST api/jobs/<ws>/<ticket>/suggestion-dismiss` | `{}` | `Execution.dismissSuggestion(ws, ticket)` (SF-208, dashboard only): removes the planner's suggestion; result `{dismissed}` (false when there was none); the pages get the job again |
 | `POST api/jobs/<ws>/<ticket>/last-review-send` | `{"iteration": <n ≥ 1>, "ids": ["C1", …]}` (at most 30 ids) | `Execution.sendLastReview(ws, ticket, iteration, ids)` (SF-309-3, dashboard only): `409 review_changed` when the job shows no comments of a last review at that iteration (it moved on or never had one, or shows another iteration's: the page is older than the job and is to be reloaded); `400 invalid_content` for no ids, an id not shown now (sent, dismissed, unknown, any id of a failed run, which shows none) or given twice, and for a message over 4,000 characters; else `say` with the stored texts of those comments as one message (section Jobs, **The last review**) and its result and refusals; the ids are recorded sent once `say` answered, and while it runs `last-review-send.json` in the job directory names the message, so the job's runner refuses it with `409 invalid_state` when another message moved the job out of its waiting state or to another iteration first; the pages get the job again |
 | `POST api/jobs/<ws>/<ticket>/last-review-dismiss` | `{"iteration": <n ≥ 1>, "ids": ["C1", …]}` (at most 30 ids) | `Execution.dismissLastReview(ws, ticket, iteration, ids)` (SF-309-3, dashboard only): the refusals of `last-review-send` but the length; records the ids dismissed, so they are no longer shown; result `{dismissed}` (the number of ids recorded); the pages get the job again |
 | `POST api/jobs/<ws>/<ticket>/retry` | `{}` | `Execution.retryMr(ws, ticket)` (`sf retry`, SF-087): MR preparation runs again without a new review; result `{state, iteration, branch}`; on `mr_push_failed` it is `approve` without `as_is` and its result; `409 invalid_state` unless the job is `needs_human` with one of `MR_RETRY_CODES`, its worktree, no prepared commit and no conflict turn; answered by the job's runner, so `500 runner_failed` or `500 runner_timeout` can come back |
@@ -6096,7 +6105,7 @@ under `409` for `invalid_state`, `turn_running`, `rebase_in_progress`, `review_o
 `worktree_exists`, `worktree_missing`, `sensitive_unacknowledged`, `ticket_exists`,
 `workspace_exists`, `workspace_busy`, `branch_locked` and `base_unrelated` (SF-080),
 `already_queued` and `not_queued` (SF-071), `attachment_limit` (SF-064), `digest_running` (SF-103),
-`no_suggestion` and `suggestion_changed` (SF-208), `review_changed` (the last review's Send and
+`review_changed` (the last review's Send and
 Dismiss) and `job_merged` (Discuss the result of a merged job),
 `413` for `attachment_too_large` (SF-064),
 `404` for `job_not_found`, `workspace_not_found` and `task_not_found`, `400` for `invalid_content`, `invalid_ticket`, `invalid_name`,
@@ -6717,30 +6726,41 @@ end), in a browser:
    above another queued row, or Alt+Up on it: its position changes after the server's answer;
    *Hold the queue* and *Release the queue* act at once; once the first job is ready for review the
    second starts by itself.
-3. Planned ticket page: click a Waiting row not in the queue (or *Open the plan*): the page opens full width, the URL ends in `/ticket`;
-   compare it with the prototype's planned ticket (`prototype-full.html`; its queue part is not
-   here, and its Images card has no "choose a file", SF-064), in light and dark. Preview shows the Task body as Markdown without the
-   front matter; a line `<script>alert(1)</script>` shows as that text, nothing runs; a link
-   `[x](javascript:alert(1))` is not a link. The right cards read in plain words (Starts from,
-   Files it will change with 🔒 on `may_touch` entries, Waits for, Plan check, Planning
-   conversation, History). Edit, change a line: "Unsaved changes", Ctrl+S saves, "edited by you"
-   and "Edited by you" in History. Edit again, then rewrite the file with `write_task` (or by
-   hand) and Save: "Not saved: the Task file changed…", Reload shows the new file; History says
-   "Changed outside the factory" for a change by hand. Escape goes back to the board, the focus on
-   the card. Search for an archived ticket: its row under From the archive shows the archived file
-   in the drawer, with Restore and Delete….
-   Images (SF-064): take a screenshot and press Ctrl+V on the page (not in a text field): it
-   uploads, the toast says "Attached 1.png.", and the Images card shows it; a click opens it whole
-   in a new tab. Drop a JPEG and a text file renamed `.png` on the area: the JPEG is attached, the
-   text file refused with `attachment_type`. Paste text into the Task file editor: it goes in as
-   text. Copy image, then paste into a ChatGPT conversation: the image arrives (a JPEG as PNG). ×
-   removes one. In New ticket paste two screenshots into "What you want": two thumbnails `1.png`,
-   `2.png` with ×; Create: `.software-factory/<ticket>/1.png` and `2.png` exist, and the ticket's
-   first message names them.
-   Check: on the page click Check the plan: "Checking…", then the
-   verdict a few minutes later without a reload. Save a change: the check says "The plan changed
-   after this check", and Start now's dialog says "Task check: stale" (and what the ticket waits
-   for) and starts once confirmed; the page moves to the job's Stream.
+3. Planned ticket page: click a Waiting row (or *Open the plan*): the page opens full width, the URL ends in `/ticket`;
+   compare it with the approved ticket page prototype (`.software-factory/SF-427/ticket-page.png`
+   in the SF-427 change), in light and dark, at 1280 px with no sideways scroll. The header: *Board
+   › key*, the key and title, **Start now…** and **Ticket ▾**; the line with the queue dot
+   (*Waiting in the queue* with "Nth of M" for a queued ticket, *Not in the queue*, *Draft*), what
+   it lands after, "Plan not ready: N to fix" (or the other readiness words) and the workspace; the
+   stages Written, Checked, Queued and Job. Click Checked: the page goes to the Plan check. A
+   ticket that lands after a planned ticket links that ticket's page in Job; after a running one,
+   its Stream. Ticket ▾: *Add to queue* on a ticket out of the queue queues it at once; on a queued
+   one *Remove from queue…* asks, Cancel sends nothing, Confirm removes it; *Archive…* asks, then
+   the ticket leaves the board and the page goes back to it. Escape closes the menu.
+   Preview shows the Task body as Markdown without the front matter; a line
+   `<script>alert(1)</script>` shows as that text, nothing runs; a link `[x](javascript:alert(1))`
+   is not a link. On the right: Plan check (verdict, "N to fix · M notes", the numbered blockers
+   and majors, *What the check understood* and *Notes* folded, **Check again**), Planning,
+   Screenshots and the folded **Details** (size, kind, points; Starts from; files by folder with 🔒
+   on `may_touch` entries; Lands after; Needed by; History; the plan checks). Edit, change a line:
+   "Unsaved changes", Ctrl+S saves, "edited by you" and "Edited by you" in History. Edit again,
+   then rewrite the file with `write_task` (or by hand) and Save: "Not saved: the Task file
+   changed…", Reload shows the new file; History says "Changed outside the factory" for a change by
+   hand. Escape goes back to the board, the focus on the card. Search for an archived ticket: its
+   row under From the archive shows the archived file in the drawer, with Restore and Delete….
+   Screenshots (SF-064): take a screenshot and press Ctrl+V on the page (not in a text field): it
+   uploads, the toast says "Attached 1.png.", and the Screenshots card shows it; a click opens it
+   whole in the page's dialog, Close or Escape closes it. **Add a screenshot** picks a file the
+   same way. Drop a JPEG and a text file renamed `.png` on the area: the JPEG is attached, the text
+   file refused ("not a PNG, JPEG, WebP or GIF image"). Paste text into the Task file editor: it
+   goes in as text. Copy image, then paste into a ChatGPT conversation: the image arrives (a JPEG
+   as PNG). × removes one. In New ticket paste two screenshots into "What you want": two thumbnails
+   `1.png`, `2.png` with ×; Create: `.software-factory/<ticket>/1.png` and `2.png` exist, and the
+   ticket's first message names them.
+   Check: on the page click Check again: "Checking…", then the verdict a few minutes later without
+   a reload. Save a change: the check says "The plan changed after this check", and Start now…'s
+   dialog says "Task check: stale" (and what the ticket lands after) and starts once confirmed;
+   the page moves to the job's Stream.
 4. Job page: click a job card: the job opens as a full page next to the prototype's job page
    (`prototype-full.html`, SF-053, SF-054 and SF-040 there), in light and dark: the header (*←
    Board*, the key, the title, the switch, the sentence with its dot, the iteration, the cost, the
@@ -6784,22 +6804,24 @@ end), in a browser:
    its path (a wrong path shows the refusal in place). New ticket with a key, a title and two lines
    of request writes `.software-factory/<key>.md` as a skeleton (`## Status: waiting for the
    Context owner`, no request text): the dialog closes and the board scrolls to the new row under
-   Drafts, highlighted, marked `draft`. Its page has *Open the ChatGPT conversation ↗*: a new
-   tab on chatgpt.com with your words in the first message (press Enter if it stays there); Copy
-   puts the first message on the clipboard; History says "Created by you". Once ChatGPT wrote the
-   Task file, the row leaves Drafts. *Plan with: Claude Code* on the page: the ChatGPT link goes from the header
-   and the card, the card says where to paste, and the first message starts "Use the
-   software-factory MCP server."; a new ticket created with *Claude Code, in a planner session*
+   Drafts, highlighted, marked `draft`. Its page's Planning block has **Plan ↗**: a new
+   tab on chatgpt.com with your words in the first message (press Enter if it stays there); the
+   folded First message's Copy puts it on the clipboard; History (in Details) says "Created by
+   you". Once ChatGPT wrote the Task file, the row leaves Drafts. *Plan with: Claude Code* on the
+   page: Plan becomes a button, the folded first message says where to paste, and it starts "Use
+   the software-factory MCP server."; a new ticket created with *Claude Code, in a planner session*
    opens that way; with the workspace's planning copy set up and trusted (`sf planner setup app`,
    `sf planner trust app`), its Create & plan shows "Starting the planner…", then the running
-   session with End, and once the planner first waits for you *Open the planner session ↗* (card
-   and header) opens it on claude.ai, from the phone too, and the plan is under the board's Needs
-   you with "The planner waits for your answer" until you write to the planner; End asks, then the
-   card says "The planner session ended.". Remove on a workspace with a live job is off with the reason. Nowhere on
+   session with End, and once the planner first waits for you *Open the conversation ↗* in the
+   Planning block opens it on claude.ai, from the phone too (nothing of it in the header), and the
+   plan is under the board's Needs you with "The planner waits for your answer" until you write to
+   the planner; End asks, then the block says "The planner session ended.". Under Plan the block
+   says the planner's new version replaces the Task and how it is checked (automatically, or
+   "Use Check again to check it." with the workspace's automatic checks off). Remove on a workspace with a live job is off with the reason. Nowhere on
    the page is there a Reviewer line, a reviewer setup, Nudge, Send test event or Subscriptions.
 14. With a prototype in `<planning folder>/prototypes/<ws>/<ticket>/` (any single HTML file named
-   like `try-it.html`), open the ticket's page on the desktop and at 390 px on the phone: the card
-   lists it and the header links it; it opens full-screen in a new tab and its buttons work. Its
+   like `try-it.html`), open the ticket's page on the desktop and at 390 px on the phone: the
+   Planning block lists it (the header links nothing); it opens full-screen in a new tab and its buttons work. Its
    frame's address (`prototype-frames/…`) opened in a tab of its own answers 404. A test prototype
    that tries `fetch('/api/jobs')`, `localStorage`, `location = 'https://example.com'` and
    `window.open('https://example.com')` gets none of them (the console names each refusal).
@@ -7207,7 +7229,7 @@ Use semicolons.
 
 </issue>
 
-The issue has 1 image not attached to this ticket. Ask the user to paste it on the ticket's page (its Images card) before you rely on it:
+The issue has 1 image not attached to this ticket. Ask the user to paste it on the ticket's page (its Screenshots card) before you rely on it:
 - mockup.png: https://example.atlassian.net/rest/api/3/attachment/content/10001
 ```
 

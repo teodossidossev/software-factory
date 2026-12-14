@@ -1,6 +1,6 @@
 // job-screens.js, the dashboard's second script (DASHBOARD_SCRIPTS in src/dashboard.ts), built from
 // web/job-screens.ts into dist/web/: what the job page reads, the Task check, the Changes
-// screen, the Merge request screen and the Stream. A classic script, loaded in order with defer,
+// screen, the Merge request screen's draft (job-delivery.js draws the screen) and the Stream. A classic script, loaded in order with defer,
 // sharing the page's globals with the others. This file has no import or export on purpose: the
 // compiler keeps it a script, so its top-level names stay the page's globals.
 'use strict';
@@ -816,13 +816,12 @@ function itemEntry(item: { id?: string | null; path: string; problem: string; ex
   return entry;
 }
 
-// ---------- The Merge request screen (the prototype's renderMr, renderMrChecks and mrAction) ----------
+// ---------- The Merge request screen's draft (job-delivery.js draws the screen) ----------
 
 // Per job ("<ws>/<ticket>"): the mr-view last read (the server's) and its signature, the draft
 // (title, body, branch, base; kept across screens), the saved values the draft is compared with,
 // the factory's text, the tab (Edit or Preview), whether the diff against the factory's text is
-// shown, the bar's outcome, the action under way, whether "Push it as it is" is offered, the read
-// under way and its error.
+// shown, the save's outcome, the action under way, the read under way and its error.
 // The fields of the draft the factory saves.
 type MrField = 'title' | 'body' | 'branch' | 'base';
 interface MrDraft {
@@ -838,7 +837,6 @@ interface MrDraft {
   showChanges: boolean;
   outcome: { level: Outcome['level'] | 'pending'; text: string } | null;
   busy: 'save' | 'reset' | null;
-  offerAsIs: boolean;
   load: object | null;
   error: string | null;
 }
@@ -851,7 +849,7 @@ function mrState(key: string): MrDraft {
   if (m === undefined) {
     m = {
       view: null, sig: null, title: '', body: '', branch: '', base: '', saved: { title: '', body: '', branch: '', base: '' }, factory: { title: '', body: '' },
-      tab: 'edit', showChanges: false, outcome: null, busy: null, offerAsIs: false, load: null, error: null,
+      tab: 'edit', showChanges: false, outcome: null, busy: null, load: null, error: null,
     };
     MR.set(key, m);
   }
@@ -958,7 +956,8 @@ const messageOf = (message: { title: string; body: string }): string => (message
 // Reads the job's mr-view. adopt: 'all' puts the saved values in the draft (after a save), 'text'
 // the title and the text only (after a reset); without it the draft follows the view only while it
 // has no unsaved change. An answer that an even later read overtook is dropped.
-async function loadMr(key: string, adopt: 'all' | 'text' | null = null): Promise<void> {
+// sent: with 'all', the draft a save sent; a field typed into since then keeps the typing.
+async function loadMr(key: string, adopt: 'all' | 'text' | null = null, sent?: Record<MrField, string>): Promise<void> {
   const m = mrState(key);
   const token = {};
   m.load = token;
@@ -988,7 +987,7 @@ async function loadMr(key: string, adopt: 'all' | 'text' | null = null): Promise
   m.saved = { title: view.title, body: view.body, branch: view.branch, base: view.base };
   m.factory = view.factory;
   for (const k of MR_FIELDS) {
-    if (adopt === 'all' || !dirty || (adopt === 'text' && (k === 'title' || k === 'body'))) {
+    if ((adopt === 'all' && (sent === undefined || m[k] === sent[k])) || !dirty || (adopt === 'text' && (k === 'title' || k === 'body'))) {
       m[k] = m.saved[k];
     }
   }
@@ -1003,23 +1002,6 @@ async function loadMr(key: string, adopt: 'all' | 'text' | null = null): Promise
   } else {
     renderMrChecks();
   }
-}
-
-// The screen of the selected job: the empty line without MR text, else its last view at once (the
-// form kept when it is already drawn, so a refresh of the job does not take the typing away) and a
-// fresh read.
-function showMr(): void {
-  const key = state.key;
-  if (key === null || !mrAvailable()) {
-    byId('scrMr').replaceChildren(el('div', 'dempty', 'No MR text yet: written at Clean, after a clean review or your Accept.'));
-    return;
-  }
-  if ($('mrBar') !== null && byId('scrMr').dataset.key === key) {
-    renderMrChecks();
-  } else {
-    renderMr();
-  }
-  void loadMr(key);
 }
 
 // The field that had the focus keeps it (and its selection) across a redraw.
@@ -1050,7 +1032,7 @@ function mrField(label: string, control: HTMLElement, hint: string, err: MrField
   return field;
 }
 // A one-line field of the form, monospaced, without spell checking.
-function mrInput(id: string, value: string, disabled: boolean): HTMLInputElement {
+function mrTextInput(id: string, value: string, disabled: boolean): HTMLInputElement {
   const input = el('input', 'mono');
   input.id = id;
   input.type = 'text';
@@ -1060,29 +1042,15 @@ function mrInput(id: string, value: string, disabled: boolean): HTMLInputElement
   return input;
 }
 
-// The screen (the prototype's renderMr): the form on the left, the side panel and the bar drawn by
-// renderMrChecks; the empty line without MR text, a reading line until mr-view answers.
-function renderMr(): void {
-  const key = state.key;
-  const detail = state.detail;
-  const node = byId('scrMr');
-  if (key === null || detail === null || keyOf(detail.job) !== key) {
-    return;
-  }
-  if (!mrAvailable()) {
-    node.replaceChildren(el('div', 'dempty', 'No MR text yet: written at Clean, after a clean review or your Accept.'));
-    return;
-  }
-  const j = detail.job;
-  const m = mrState(key);
-  if (m.view === null) {
-    node.replaceChildren(el('div', 'dempty', m.error !== null ? `Could not read the MR text: ${m.error}` : 'Reading the MR text…'));
-    return;
-  }
+// The form of the Merge request screen (job-delivery.js renderMr): the branch and the base, the
+// title, the tall description with Edit | Preview and the diff against the factory's text, and the
+// row of Save (saveRowNodes, drawn by renderMrChecks).
+function textCard(j: JobRow, m: LoadedMr): HTMLElement {
   const v = m.view;
   const ro = !v.editable;
   const card = el('div', 'card2');
-  const h3 = el('h3', '', 'Merge request');
+  card.id = 'mrText';
+  const h3 = el('h3', '', 'The merge request text');
   if (v.pushed) {
     h3.append(el('span', 'tag', 'read-only: pushed'));
   }
@@ -1093,19 +1061,16 @@ function renderMr(): void {
   if (typeof v.factory_new_at === 'string') {
     const line = el('div', 'notline');
     line.id = 'mrFactoryNew';
-    line.append(document.createTextNode(`The factory wrote a new text (${clock(v.factory_new_at)}). `), button('linkish', 'Compare', { mrdiff: 'on' }), document.createTextNode(' · '));
-    const reset = button('linkish', 'Reset to factory text', { mr: 'reset' });
-    reset.disabled = ro;
-    line.append(reset);
+    line.textContent = `The factory wrote a new text (${clock(v.factory_new_at)}): "Show changes against the factory's text" shows it, "Use the factory's text" takes it.`;
     card.append(line);
   }
   const row = el('div', 'row2');
   row.append(
     // branch_editable and base_editable come from the job only; a read-only screen disables them too.
-    mrField('Branch', mrInput('mrBranch', m.branch, ro || !v.branch_editable), v.branch_editable ? 'Editable until the first push.' : v.branch_reason ?? 'Fixed after the first push.', 'branch'),
-    mrField('Base branch', mrInput('mrBase', m.base, ro || !v.base_editable), `The MR targets this branch, e.g. main or master.${v.base_editable || v.base_reason === null ? '' : ` ${v.base_reason}`}`, 'base'),
+    mrField('Branch', mrTextInput('mrBranch', m.branch, ro || !v.branch_editable), v.branch_editable ? 'Editable until the first push.' : v.branch_reason ?? 'Fixed after the first push.', 'branch'),
+    mrField('Base branch', mrTextInput('mrBase', m.base, ro || !v.base_editable), `The MR targets this branch, e.g. main or master.${v.base_editable || v.base_reason === null ? '' : ` ${v.base_reason}`}`, 'base'),
   );
-  card.append(row, mrField('MR title', mrInput('mrTitle', m.title, ro), `One line, the commit header too: <type>(${j.ticket}): <summary>, at most ${v.rules.max_header_chars} characters.`, 'title'));
+  card.append(row, mrField('Title', mrTextInput('mrTitle', m.title, ro), `One line, the commit header too: <type>(${j.ticket}): <summary>, at most ${v.rules.max_header_chars} characters.`, 'title'));
   const desc = el('div', 'fld');
   const tabs = el('div', 'edtabs');
   tabs.setAttribute('role', 'tablist');
@@ -1115,13 +1080,14 @@ function renderMr(): void {
     t.setAttribute('aria-selected', String(m.tab === tab && !m.showChanges));
     tabs.append(t);
   }
-  if (mrEdited(m)) {
+  const differs = mrEdited(m) || typeof v.factory_new_at === 'string';
+  if (differs) {
     const diff = button(m.showChanges ? 'on' : '', "Show changes against the factory's text", { mrdiff: 'toggle' });
     diff.setAttribute('aria-pressed', String(m.showChanges));
     tabs.append(diff);
   }
   let content: HTMLElement;
-  if (m.showChanges && mrEdited(m)) {
+  if (m.showChanges && differs) {
     content = textDiffHtml(messageOf(m.factory), messageOf(m.saved));
   } else if (m.tab === 'edit') {
     const area = el('textarea', 'mdedit');
@@ -1129,6 +1095,7 @@ function renderMr(): void {
     area.value = m.body;
     area.disabled = ro;
     area.setAttribute('aria-label', 'Description');
+    area.setAttribute('spellcheck', 'false');
     content = area;
   } else {
     content = el('div', 'card2');
@@ -1138,209 +1105,121 @@ function renderMr(): void {
   const bad = el('span', 'bad');
   bad.dataset.err = 'body';
   desc.append(el('label', '', 'Description'), tabs, content, bad);
-  card.append(desc);
-  const left = el('div', 'stack');
-  left.append(card);
-  // The factory's notes (the nits not applied, the skipped simplifications, the review findings not
-  // fixed, an Accept over a stop): under the text, never in it.
-  if (v.notes !== '') {
-    const notes = el('div', 'card2');
-    notes.id = 'mrNotes';
-    notes.append(el('h3', '', 'Not in the MR text'), el('span', 'hint', 'The factory\'s notes for you: they stay on this page and are never committed or pushed.'), md(v.notes));
-    left.append(notes);
-  }
-  const side = el('div', 'stack');
-  side.id = 'mrSide';
-  const grid = el('div', 'grid');
-  grid.append(left, side);
-  const form = el('div', 'form2');
-  form.append(grid);
-  const bar = el('div', 'mrbar');
-  bar.id = 'mrBar';
-  node.dataset.key = key;
-  keepField(() => node.replaceChildren(form, bar));
-  renderMrChecks();
-}
-
-// The last verdict of a reviewer ('review': Claude, 'gate': Codex) over the job's iterations, the gate's with its run's model (null: unknown; none in older records).
-function lastVerdict(detail: JobDetail, kind: 'review' | 'gate'): string {
-  for (const iteration of [...detail.iterations].reverse()) {
-    const verdict = verdictOf(iteration[kind]);
-    if (verdict === 'clean' || verdict === 'fix') {
-      const model = kind === 'gate' ? iteration.gate?.model : undefined;
-      return `${verdict === 'clean' ? 'clean' : 'asked for fixes'} at iteration ${iteration.number}${model === undefined ? '' : ` · model ${model ?? 'unknown'}`}`;
-    }
-  }
-  return '—';
-}
-
-// A card of the side panel: its title and content.
-function mrCard(title: string | HTMLElement, ...content: HTMLElement[]): HTMLElement {
-  const card = el('div', 'card2');
-  card.append(typeof title === 'string' ? el('h3', '', title) : title, ...content);
+  const save = el('div', 'mr-save');
+  save.id = 'mrSaveRow';
+  card.append(desc, save);
   return card;
 }
 
-// What follows the draft as it is typed: the .bad lines, "edited by you", the side panel and the bar.
-function renderMrChecks(): void {
-  const key = state.key;
-  const detail = state.detail;
-  const m = key === null ? undefined : MR.get(key);
-  if (m === undefined || !mrLoaded(m) || detail === null || keyOf(detail.job) !== key || $('mrBar') === null) {
-    return;
-  }
-  const j = detail.job;
+// The row under the description: Save, Use the factory's text, and beside them the save's outcome,
+// the problems to fix, a prepared commit whose message is not this text, and why it is read-only.
+function saveRowNodes(m: LoadedMr, probs: readonly MrProblem[]): HTMLElement[] {
   const v = m.view;
-  const probs = mrShownProblems(j, m);
-  document.querySelectorAll<HTMLElement>('#scrMr [data-err]').forEach((s) => {
-    s.textContent = probs.filter((p) => p.field === s.dataset.err).map((p) => p.message).join(' ');
-  });
-  byId('mrEdited').replaceChildren(...(mrEdited(m) ? [el('span', 'edited', 'edited by you')] : []));
-
-  // Commit message: the title, a blank line and the whole body; the prepared commit's own while it
-  // is not the MR text (a new Clean committed the factory's).
-  const commitTitle = el('h3', '', 'Commit message ');
-  commitTitle.append(el('span', 'muted plain', 'read-only'));
-  const commit = mrCard(commitTitle);
-  if (v.commit_differs && v.commit !== null) {
-    commit.append(el('pre', 'cm', messageOf(v.commit)), el('span', 'err-text fs12', 'differs from the MR text: save or reset'));
-  } else {
-    commit.append(el('pre', 'cm', messageOf({ title: m.title, body: m.body })));
-  }
-  commit.append(el('span', 'hint', 'The commit message is the MR title and text. The factory amends the commit before the push when you change the text.'));
-
-  const kv = el('dl', 'kv');
-  const files = el('dd', '', `${typeof j.files === 'number' ? j.files : 0} changed · `);
-  const open = button('linkish', 'Open Changes ', { goto: 'changes' });
-  open.append(el('span', 'kbd', 'c'));
-  files.append(open);
-  const host = v.target.host === 'github' ? 'GitHub' : v.target.host === 'gitlab' ? 'GitLab' : v.target.host;
-  const target = el('dd', '', [host, v.target.repository].filter((part) => typeof part === 'string' && part !== '').join(' ') || 'origin on no known Git host');
-  target.append(el('br'), el('span', 'mono fs12', `${m.base} ← ${m.branch}`));
-  kv.append(el('dt', '', 'Files'), files, el('dt', '', 'Claude'), el('dd', '', claudeOn(j) ? lastVerdict(detail, 'review') : 'off'),
-    el('dt', '', 'Codex'), el('dd', '', `${lastVerdict(detail, 'gate')} · ${typeof j.gate_tokens === 'number' ? j.gate_tokens.toLocaleString('en-US') : 0} tokens`),
-    el('dt', '', 'Fix rounds'), el('dd', '', String(j.fixes ?? 0)), el('dt', '', 'Target'), target);
-
-  const testing = section(m.body, '## Testing');
-  const claim = manualClaim(v.rules);
-  const notChecked = testing.filter((line) => NOT_CHECKED.test(line));
-  const flagged = testing.filter((line) => claim.test(line) && !/not/i.test(line));
-  const notCard = mrCard('Not checked');
-  if (notChecked.length === 0) {
-    notCard.append(el('span', 'muted fs13', 'No "Not checked:" line in ## Testing.'));
-  }
-  for (const line of notChecked) {
-    const n = el('div', 'notline');
-    n.append(...inl(line.replace(/^\s*[-*+]\s+/, '')));
-    notCard.append(n);
-  }
-  for (const line of flagged) {
-    const n = el('div', 'notline bad');
-    n.append(el('b', '', 'Testing claim:'), document.createTextNode(' '), ...inl(line.replace(/^\s*[-*+]\s+/, '')));
-    notCard.append(n);
-  }
-
-  const checks = el('ul', 'checks');
-  for (const [label, ok] of [
-    ['Title follows the commit header rule', !probs.some((p) => p.field === 'title')],
-    ['Branch and base are set', !probs.some((p) => p.field === 'branch' || p.field === 'base')],
-    ['All required headings are present', !probs.some((p) => p.message.startsWith('Missing heading'))],
-    ['## Testing claims no manual check as run', !probs.some((p) => p.message.startsWith('Testing claim:'))],
-  ] as const) {
-    const item = el('li');
-    item.append(el('span', ok ? 'ok' : 'no', ok ? '✓' : '✕'), document.createTextNode(label));
-    checks.append(item);
-  }
-  const cards = [...readyToTestCards(j, detail.ready_to_test), commit, mrCard('Carries', kv), notCard, mrCard('Checks', checks)];
-  // The Codex items the user accepted the change without, for a follow-up ticket.
-  const override = standingOverride(detail);
-  if (override !== null) {
-    const items = Array.isArray(override.unapplied) ? override.unapplied : [];
-    const list = el('ol', 'review-items');
-    list.append(...items.map((item) => itemEntry(item)));
-    cards.push(mrCard('Codex items not applied', el('span', 'hint', typeof override.unapplied === 'string'
-      ? `You accepted the change over the gate (${override.code}); the gate failed: ${override.unapplied}`
-      : `You accepted the change over the gate (${override.code}); ${items.length === 0 ? 'the gate left no item.' : 'these could go into a follow-up ticket:'}`), list));
-  }
-  byId('mrSide').replaceChildren(...cards);
-  keepField(() => byId('mrBar').replaceChildren(...mrBar(j, m, probs)));
-}
-
-// The bar: the state text, the problem count and the buttons; pushed: when, and Back to the stream;
-// read-only: why, and the push buttons of a handed-over job; last, when a button is off with a
-// reason, those reasons (shown on a phone or a device without hover).
-function mrBar(j: JobRow, m: LoadedMr, probs: MrProblem[]): HTMLElement[] {
-  const nodes = mrBarNodes(j, m, probs);
-  const lines = whyLines(nodes.filter((node) => node.classList?.contains('btn')));
-  if (lines.length === 0) {
-    return nodes;
-  }
-  const why = el('div', 'why');
-  why.append(...lines);
-  return [...nodes, why];
-}
-
-// The bar's nodes before the reasons: the state text, the problem count and the buttons.
-function mrBarNodes(j: JobRow, m: LoadedMr, probs: MrProblem[]): HTMLElement[] {
-  const v = m.view;
-  const back = button('btn', 'Back to the stream', { goto: 'stream' });
-  if (v.pushed) {
-    return [el('b', '', `Pushed at ${clock(v.pushed_at) || '—'}.`), el('span', 'muted', 'The MR text is read-only now.'), el('span', 'sp'), back];
-  }
-  const handed = j.state === 'handed_over';
-  if (!v.editable && !handed) {
-    return [el('span', 'muted', v.readonly_reason ?? ''), el('span', 'sp'), back];
-  }
-  const dirty = mrDirty(m);
-  const busy = m.busy !== null;
   const nodes: HTMLElement[] = [];
+  const busy = m.busy !== null;
+  if (v.editable) {
+    const save = button('btn', 'Save', { mr: 'save' });
+    save.setAttribute('title', 'Ctrl+S');
+    save.disabled = !mrDirty(m) || busy;
+    nodes.push(save);
+    if (m.title !== m.factory.title || m.body !== m.factory.body) {
+      const use = button('linkish', "Use the factory's text", { mr: 'reset' });
+      use.disabled = busy;
+      nodes.push(use);
+    }
+  }
+  const notes = el('span', 'mr-feedback');
   if (m.outcome !== null) {
-    nodes.push(el('span', m.outcome.level === 'error' ? 'err-text' : 'muted', m.outcome.text));
-  } else if (!v.editable) {
-    nodes.push(el('span', 'muted', v.readonly_reason ?? ''));
-  } else {
-    nodes.push(dirty ? el('b', '', 'Unsaved changes') : mrEdited(m) ? el('span', 'muted', 'Saved, edited by you') : el('span', 'muted', "The factory's text"));
+    notes.append(el('span', m.outcome.level === 'error' ? 'err-text' : 'muted', m.outcome.text));
+  } else if (v.editable && mrDirty(m)) {
+    notes.append(el('b', '', 'Unsaved changes'));
   }
   if (probs.length > 0) {
-    nodes.push(el('span', 'err-text', `${counted(probs.length, 'problem')} to fix before pushing`));
+    notes.append(el('span', 'err-text', `${counted(probs.length, 'problem')} to fix before pushing`));
   }
-  nodes.push(el('span', 'sp'));
-  if (v.editable) {
-    const save = button('btn', 'Save ', { mr: 'save' });
-    save.append(el('span', 'kbd', 'Ctrl+S'));
-    save.disabled = !dirty || busy;
-    const reset = button('btn', 'Reset to factory text', { mr: 'reset' });
-    reset.disabled = !(mrEdited(m) || m.title !== m.saved.title || m.body !== m.saved.body) || busy;
-    nodes.push(save, reset);
+  if (v.commit_differs && v.commit !== null) {
+    notes.append(el('span', 'err-text', "The prepared commit's message differs from this text: save it, or use the factory's text."));
   }
-  const why = (action: string): string => (probs.length > 0 ? 'Fix the problems first' : busy ? 'Wait for the save to end' : availability(action, j));
-  const push = button('btn', 'Push branch only', { mr: 'push' });
-  push.disabled = why('approve') !== '';
-  if (push.disabled) {
-    push.setAttribute('title', why('approve'));
+  if (v.pushed) {
+    notes.append(el('span', 'muted', `Pushed at ${clock(v.pushed_at) || '—'}: the text is read-only now.`));
+  } else if (!v.editable && v.readonly_reason !== null) {
+    notes.append(el('span', 'muted', v.readonly_reason));
   }
-  nodes.push(push);
-  if (m.offerAsIs) {
-    const asIs = button('btn', 'Push it as it is', { mr: 'push-as-is' });
-    asIs.disabled = busy || availability('approve', j) !== '';
-    nodes.push(asIs);
-  }
-  const off = mrOff(j);
-  if (off !== '') {
-    nodes.push(el('span', 'muted fs12', `Push and open MR is off: ${off}`));
-  } else {
-    const open = button('btn primary', 'Push and open MR ↗', { mr: 'push-mr' });
-    open.disabled = why('mr-create') !== '';
-    if (open.disabled) {
-      open.setAttribute('title', why('mr-create'));
-    }
-    nodes.push(open);
-  }
+  nodes.push(notes);
   return nodes;
 }
 
+// A card of the Merge request screen: its title and content.
+function mrCard(title: string, ...content: HTMLElement[]): HTMLElement {
+  const card = el('div', 'card2');
+  card.append(el('h3', '', title), ...content);
+  return card;
+}
+
+// "Branch <branch> into <base>": the line under the read-only text's title.
+function branchLine(branch: string, base: string): HTMLElement {
+  const line = el('div', 'mr-branch');
+  line.append(document.createTextNode('Branch '), el('code', '', branch), document.createTextNode(` into ${base}`));
+  return line;
+}
+
+// What the host said of a merge request in words (the Merge request screen): its state, its checks
+// and whether it merges.
+function hostWords(status: MergeRequestStatus | undefined, mr: JobMr): string[] {
+  const words = [`Merge request #${mr.number} is ${mr.state === 'open' ? 'Open' : mr.state === 'closed' ? 'Closed' : mr.state === 'merged' ? 'Merged' : mr.state}.`];
+  if (status !== undefined && status.number === mr.number) {
+    const pipeline = status.pipeline;
+    if (pipeline !== undefined) {
+      words.push(`Checks: ${pipeline.state === 'passed' ? 'passed' : pipeline.state === 'failed' ? 'failed' : pipeline.state === 'running' ? 'running' : pipeline.text}.`);
+    }
+    if (status.mergeable === false) {
+      words.push(`It cannot be merged${typeof status.reason === 'string' ? `: ${status.reason}` : ''}.`);
+    }
+  }
+  return words;
+}
+
+// What a check's proof means for the user ("Before you push"); '' when nothing is to say.
+const PROOF_WORDS: Readonly<Record<'tests' | 'e2e', Readonly<Record<CheckProof, string>>>> = {
+  tests: { passed: '', not_required: '', missing: 'No passing test run proves the change as it is now.', accepted_failure: 'Tests failed; you accepted the failure.' },
+  e2e: { passed: '', not_required: '', missing: 'No passing e2e run proves the change as it is now.', accepted_failure: 'E2E specs failed; you accepted the failure.' },
+};
+
+// Whether the job's last reviews are clean: Claude's (when it reviews the job) and the gate's (when it ran).
+function reviewsClean(detail: JobDetail): boolean {
+  const last = [...detail.iterations].sort((a, b) => a.number - b.number).at(-1);
+  const review = verdictOf(last?.review);
+  const gate = verdictOf(last?.gate);
+  return last !== undefined && (!claudeOn(detail.job) || review === 'clean') && (gate === 'clean' || gate === null);
+}
+
+// The accepted findings of the job, once each (by trimmed path and problem): the ledger's accepted
+// risks (simplifications aside) and the Codex items an Accept over the gate left unapplied.
+function acceptedFindings(detail: JobDetail): Array<{ id: string | null; path: string; problem: string }> {
+  const found: Array<{ id: string | null; path: string; problem: string }> = [];
+  const seen = new Set<string>();
+  const add = (id: string | null, path: unknown, problem: unknown): void => {
+    const item = { id, path: String(path ?? '').trim(), problem: String(problem ?? '').trim() };
+    const sign = JSON.stringify([item.path, item.problem]);
+    if (!seen.has(sign)) {
+      seen.add(sign);
+      found.push(item);
+    }
+  };
+  for (const entry of detail.ledger ?? []) {
+    if (entry.status === 'accepted_risk' && entry.reviewer !== 'simplify') {
+      add(entry.id, entry.path, entry.problem);
+    }
+  }
+  const unapplied = standingOverride(detail)?.unapplied;
+  for (const item of Array.isArray(unapplied) ? unapplied : []) {
+    add(typeof item.id === 'string' ? item.id : null, item.path, item.problem);
+  }
+  return found;
+}
+
 // Save: the draft (with the branch and the base when they changed); true when the factory saved
-// it. A refusal is the bar's state text; the view is read again either way.
+// it. A refusal is the save row's text; the view is read again either way.
 async function mrSave(key: string): Promise<boolean> {
   const m = mrState(key);
   if (m.view === null || !m.view.editable || m.busy !== null || !mrDirty(m)) {
@@ -1349,6 +1228,8 @@ async function mrSave(key: string): Promise<boolean> {
   m.busy = 'save';
   m.outcome = { level: 'pending', text: 'Saving…' };
   renderMrChecks();
+  // What is sent: the fields stay editable meanwhile, and typing in them then is kept (loadMr's sent).
+  const sent: Record<MrField, string> = { title: m.title, body: m.body, branch: m.branch, base: m.base };
   const body = {
     title: m.title, body: m.body,
     ...(m.branch !== m.saved.branch ? { branch: m.branch } : {}), ...(m.base !== m.saved.base ? { base: m.base } : {}),
@@ -1367,12 +1248,16 @@ async function mrSave(key: string): Promise<boolean> {
   if (saved && key === ui.job) {
     toast({ level: 'ok', text: 'MR text saved' });
   }
-  await loadMr(key, saved ? 'all' : null);
+  await loadMr(key, saved ? 'all' : null, sent);
+  // Typed into while it was saved: that typing is not saved yet, and nothing is pushed with it (mrDeliver).
+  if (saved && mrDirty(m)) {
+    m.outcome = { level: 'warn', text: 'You changed the text while it was saved: save again before you push.' };
+  }
   renderMrChecks();
   return saved;
 }
 
-// Reset to factory text: the factory's title and text back (branch and base stay as saved); a draft
+// Use the factory's text: the factory's title and text back (branch and base stay as saved); a draft
 // that only differs from the saved text goes back to it without a request.
 async function mrReset(key: string): Promise<void> {
   const m = mrState(key);
@@ -1404,49 +1289,6 @@ async function mrReset(key: string): Promise<void> {
   }
   await loadMr(key, done ? 'text' : null);
   renderMrChecks();
-}
-
-// Push branch only (approve) and Push and open MR (one mr-create: the push, then the merge request;
-// the factory never opens one after a failed push). With unsaved changes the save goes first, and
-// the push only once it succeeded. A tip edited by hand (branch_changed) offers Push it as it is.
-async function mrPush(key: string, action: 'approve' | 'mr-create', asIs = false): Promise<void> {
-  const m = mrState(key);
-  const job = state.detail?.job ?? null;
-  if (job === null || keyOf(job) !== key || !mrLoaded(m) || m.busy !== null || mrShownProblems(job, m).length > 0) {
-    return;
-  }
-  if (m.view.editable && mrDirty(m) && !(await mrSave(key))) {
-    return;
-  }
-  if (availability(action, state.detail?.job ?? job) !== '') {
-    return;
-  }
-  m.offerAsIs = false;
-  // Both actions have a pending text (core.ts PENDING_TEXT).
-  m.outcome = { level: 'pending', text: PENDING_TEXT[action] ?? '' };
-  renderMrChecks();
-  await run(action, key, asIs ? { as_is: true } : {});
-  const outcome = state.outcomes.get(key) ?? null;
-  m.outcome = outcome === null ? null : { level: outcome.level, text: typeof outcome.link === 'string' ? `${outcome.text} ${outcome.link}` : outcome.text };
-  m.offerAsIs = !asIs && outcome?.level === 'error' && outcome.text.startsWith('branch_changed:');
-  renderMrChecks();
-}
-
-// A button of the bar (and Ctrl+S): save, reset, push, push-as-is or push-mr.
-function mrAction(a: string | undefined): void {
-  const key = state.key;
-  if (key === null || ui.screen !== 'mr') {
-    return;
-  }
-  if (a === 'save') {
-    void mrSave(key);
-  } else if (a === 'reset') {
-    void mrReset(key);
-  } else if (a === 'push' || a === 'push-as-is') {
-    void mrPush(key, 'approve', a === 'push-as-is');
-  } else if (a === 'push-mr') {
-    void mrPush(key, 'mr-create');
-  }
 }
 
 // Leaving the page with an unsaved MR text, or with a draft on the New ticket page

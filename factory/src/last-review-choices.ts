@@ -1,6 +1,5 @@
 // The last review's comments (iterations/NNN/last-review.json, src/last-review.ts) while a job waits
-// for the User, and the User's choice of which go back to the Implementer, as the planner's
-// suggestion (src/planner.ts) is offered and sent.
+// for the User, and the User's choice of which go back to the Implementer.
 // - Shown only while the job waits for the User at the iteration the last review read
 //   (shownLastReview); a job that moves on shows none, and the record stays as the session wrote it.
 // - Send (sendShownComments): the stored texts of the comments the page named (by id, at the

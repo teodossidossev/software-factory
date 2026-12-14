@@ -251,7 +251,7 @@ function settingsWorkspacesChanged(): void {
 // The hand-over the workspace has when it sets none: SF_HANDOFF's (checkout when unknown).
 const defaultHandoff = (): HandoffMode => (state.wsSettings.handoff_default === 'off' ? 'off' : 'checkout');
 // What happens to the row's ready job: it lands, or its own hand-over, else the default's.
-const deliveryOf = (row: WorkspaceRow): Delivery => (row.auto_land === true ? 'land' : row.handoff ?? defaultHandoff());
+const workspaceDelivery = (row: WorkspaceRow): Delivery => (row.auto_land === true ? 'land' : row.handoff ?? defaultHandoff());
 
 // The local time as HH:MM.
 function clockNow(): string {
@@ -281,7 +281,7 @@ function renderWorkspaceRows(): void {
     if (row.problem) {
       path.append(el('span', 'ws-problem', row.problem));
     }
-    const delivery = el('span', 'set-ws-delivery', DELIVERY_ROW[deliveryOf(row)]);
+    const delivery = el('span', 'set-ws-delivery', DELIVERY_ROW[workspaceDelivery(row)]);
     delivery.setAttribute('role', 'cell');
     const engine = el('span', 'set-ws-engine');
     engine.setAttribute('role', 'cell');
@@ -495,7 +495,7 @@ function openWorkspaceEdit(name: string): void {
   path.value = row.path;
   path.setAttribute('autocomplete', 'off');
   path.setAttribute('spellcheck', 'false');
-  const delivery = deliveryOf(row);
+  const delivery = workspaceDelivery(row);
   const choices: Delivery[] = ['checkout', 'off', ...(row.auto_land_eligible === true || row.auto_land === true ? ['land' as const] : [])];
   const select = wsSelect('delivery', choices.map((choice) => [choice, DELIVERY_CHOICE[choice]] as const), delivery);
   const description = el('textarea');
@@ -678,7 +678,7 @@ async function submitWorkspaceEdit(edit: WorkspaceForm): Promise<void> {
     // The answer is the saved row: the next Save compares with it, before the stream's event. The
     // new baseline is what was sent, not the form now: a field typed during the Save stays unsaved.
     replaceRow(saved);
-    edit.delivery = deliveryOf(currentRow(edit.name) ?? row);
+    edit.delivery = workspaceDelivery(currentRow(edit.name) ?? row);
     edit.initial = values;
   }
   renderSetup();

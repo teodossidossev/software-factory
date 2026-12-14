@@ -2,9 +2,7 @@
 // iterations/NNN/{report.md,patch.diff,meta.json,review.json,gate.json,gate-level.json,gate-override.json,simplify.json,last-review.json,fix.md,fix-ledger.json} (plus the
 // gate's schema and output files, and tree), legacy-fixes/ (src/fix-history.ts), ledger.json (the findings ledger) from the first Fix section on, task.md
 // (the Task file as the Implementer was last given it), from MR preparation on mr.md (and mr-factory.md once the user
-// edited it), tests-<N>.json (a run of the workspace's test command on iteration N), e2e-<N>.json (a run of its e2e command), planner-suggestion.json (the
-// planner's pending note while the job waits for the user, src/planner.ts), planner-send.json (while
-// a Send of that note runs), last-review-skill/ and last-review-skill.json (the last review's copy of its skill,
+// edited it), tests-<N>.json (a run of the workspace's test command on iteration N), e2e-<N>.json (a run of its e2e command), last-review-skill/ and last-review-skill.json (the last review's copy of its skill,
 // src/last-review.ts), and objects/. Strictly parsed;
 // every file but the event log is replaced atomically. Knows nothing about the Implementer session, nor about Git:
 // tree and objects/ are only named here, src/changes.ts writes them.

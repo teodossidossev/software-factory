@@ -1,10 +1,9 @@
 // planner.js, a dashboard script (DASHBOARD_SCRIPTS in src/dashboard.ts) right after
 // ticket-page.js, built from web/planner.ts into dist/web/: the planner session of a planned
-// ticket (src/planner-session.ts, through api/tickets/<ws>/<ticket>/planner): its lines in the
-// ticket page's Planning conversation card and its link in the page's header, Start the planner,
-// End (asked first in setup.js's ticket confirmation), the ticket's prototypes in that card and the
-// newest in the header, and its read again every
-// TK_PLANNER_POLL_MS while it runs; on the job page of a waiting job Claude Code plans, the
+// ticket (src/planner-session.ts, through api/tickets/<ws>/<ticket>/planner): the ticket page's
+// Planning block (Plan, Open the conversation, the session's line, End asked first in setup.js's
+// ticket confirmation, the ticket's prototypes, the folded first message), and the session read
+// again every TK_PLANNER_POLL_MS while it runs; on the job page of a waiting job Claude Code plans, the
 // session read every TK_PLANNER_POLL_MS and the controls of Discuss the result. A classic script, loaded in order with defer, sharing the
 // page's globals with the others. This file has no import or export on purpose: the compiler
 // keeps it a script, so its top-level names stay the page's globals.
@@ -65,23 +64,6 @@ function tkProtoLines(key: string): HTMLElement[] {
     return item;
   }));
   return [el('div', 'fs13', 'Prototypes the planner made, newest first:'), items];
-}
-
-// The header's links of the ticket's planning: the planner session's, once its hook recorded it, and
-// the newest prototype's; none without either.
-function tkPlannerHeadLinks(key: string): HTMLAnchorElement[] {
-  const links: HTMLAnchorElement[] = [];
-  const href = tkPlannerHref(tkPlanner.key === key ? tkPlanner.session : null);
-  if (href !== null) {
-    links.push(tabLink('btn linkbtn', 'Open the planner session ↗', href));
-  }
-  const newest = tkProtos.key === key ? tkProtos.list[0] : undefined;
-  if (newest !== undefined) {
-    const link = tabLink('btn linkbtn', `${newest.name} ↗`, tkProtoHref(key, newest.name));
-    link.setAttribute('title', `The newest prototype of ${key}`);
-    links.push(link);
-  }
-  return links;
 }
 
 // The count of the answers of Start the planner and End for ticket key so far: a read records it
@@ -172,41 +154,65 @@ async function tkPlannerRead(key: string): Promise<void> {
   }
 }
 
-// The session's lines in the Planning conversation card: for a ticket Claude Code plans, and for any
-// ticket whose session runs or starts (so a running one can always be ended). A line, then a row
-// with Open the planner session ↗ and End, or Start the planner; the line alone while it starts;
-// then the ticket's prototypes (any owner).
+// The session's line in the Planning block: for a ticket Claude Code plans, and for any ticket whose
+// session runs or starts (so a running one can always be ended): that it starts, that it runs (with
+// End, asked first), that it ended, or that none runs.
 function tkPlannerLines(key: string, row: TicketEntry): HTMLElement[] {
   const session = tkPlanner.key === key ? tkPlanner.session : null;
   const starting = state.setupPending.has(`planner:${key}`);
   if (row.owner !== 'claude_code' && session === null && !starting) {
-    return tkProtoLines(key);
+    return [];
   }
   const line = el('p', 'fs13');
   line.setAttribute('role', 'status');
   if (starting) {
     line.textContent = `Starting the planner in the planning copy of ${row.workspace}…`;
-    return [line, ...tkProtoLines(key)];
+    return [line];
   }
-  const acts = el('div', 'planner-acts');
-  if (session !== null) {
-    const href = tkPlannerHref(session);
-    line.textContent = `Planner session "${session.name}" runs since ${day(session.started_at)}.${href === null ? ' Its link shows here once it first waits for you; until then find it under that name in the Claude app or on claude.ai/code.' : ''}`;
-    if (href !== null) {
-      acts.append(tabLink('btn small linkbtn', 'Open the planner session ↗', href));
-    }
-    const stopping = state.setupPending.has(`planner-stop:${key}`);
-    const end = button('btn small', stopping ? 'Ending…' : 'End', { tk: 'planner-stop' });
-    end.disabled = stopping;
-    end.setAttribute('title', 'End this Claude Code session (asks first)');
-    acts.append(end);
-  } else {
+  if (session === null) {
     line.textContent = tkPlanner.key === key && tkPlanner.ended ? 'The planner session ended.' : 'No planner session runs.';
-    const start = button('btn small', 'Start the planner', { tk: 'planner-start' });
-    start.setAttribute('title', `Starts Claude Code with Remote Control in the planning copy of ${row.workspace}, with /planning-tasks workspace ${row.workspace}, ticket ${row.ticket}`);
-    acts.append(start);
+    return [line];
   }
-  return [line, acts, ...tkProtoLines(key)];
+  const href = tkPlannerHref(session);
+  line.textContent = `Planner session "${session.name}" runs since ${day(session.started_at)}.${href === null ? ' Its link shows here once it first waits for you; until then find it under that name in the Claude app or on claude.ai/code.' : ''}`;
+  const acts = el('div', 'planner-acts');
+  const stopping = state.setupPending.has(`planner-stop:${key}`);
+  const end = button('btn small', stopping ? 'Ending…' : 'End', { tk: 'planner-stop' });
+  end.disabled = stopping;
+  end.setAttribute('title', 'End this Claude Code session (asks first)');
+  acts.append(end);
+  return [line, acts];
+}
+
+// The one Open the conversation link: the running planner session's valid link (tkPlannerHref),
+// else the ticket's stored planning chat (planningChatHref) unless it is a ChatGPT prefill URL;
+// null without either.
+function tkConversationHref(key: string, row: TicketEntry): string | null {
+  const session = tkPlannerHref(tkPlanner.key === key ? tkPlanner.session : null);
+  if (session !== null) {
+    return session;
+  }
+  const chat = planningChatHref(row.planning_chat);
+  return chat !== null && !chat.startsWith(CHATGPT_PREFILL_URL) ? chat : null;
+}
+
+// Plan: for ChatGPT a new conversation with the first message (its prefilled link), or, when the
+// link would be too long, the message copied to paste; for Claude Code Start the planner (a running
+// session is reused).
+function tkPlanButton(key: string, row: TicketEntry): HTMLElement {
+  const url = tkConversationUrl(row);
+  if (row.owner !== 'claude_code' && url !== null) {
+    const link = tabLink('btn primary small linkbtn', 'Plan ↗', url);
+    link.setAttribute('title', 'Opens a new ChatGPT conversation with the first message');
+    return link;
+  }
+  const starting = state.setupPending.has(`planner:${key}`);
+  const plan = button('btn primary small', starting ? 'Starting…' : 'Plan', { tk: 'plan' });
+  plan.disabled = starting;
+  plan.setAttribute('title', row.owner === 'claude_code'
+    ? `Starts Claude Code with Remote Control in the planning copy of ${row.workspace}, with /planning-tasks workspace ${row.workspace}, ticket ${row.ticket}; a running session is reused`
+    : 'The first message is too long for a link: copies it, to paste into a new ChatGPT conversation of this project');
+  return plan;
 }
 
 // Start the planner, and Create & plan with Claude Code (setup.js): POST
@@ -395,12 +401,14 @@ function jobPlannerControls(job: JobRow, inMenu: boolean): HTMLElement[] {
   return [line, ...copy];
 }
 
-// The ticket page's Planning conversation (a planner Task's; a Jira plan shows planning-source.js's
-// Jira source card instead): "Plan with: ChatGPT · Claude Code" (the one in use pressed, the other
-// switches), then the planner session's lines (for Claude Code, or a session that runs or starts),
-// for ChatGPT its link, for Claude Code where to paste; the first message and its Copy; then the
-// ticket's planning chat link, opened and saved here.
+// The ticket page's Planning block (a planner Task's; a Jira plan shows planning-source.js's Jira
+// source card instead): "Plan with: ChatGPT · Claude Code" (the one in use pressed, the other
+// switches); Plan and the one Open the conversation link; what the planner's new version does (by
+// the workspace's automatic checks); the planner session's line (for Claude Code, or a session that
+// runs or starts); the prototypes, newest first; then, folded, the first message with Copy and the
+// ticket's planning chat link with Save and Remove.
 function tkConversation(row: TicketEntry): HTMLElement {
+  const key = keyOf(row);
   const url = tkConversationUrl(row);
   const message = typeof row.conversation?.message === 'string' ? row.conversation.message : '';
   const choice = (owner: TicketEntry['owner'], label: string): HTMLButtonElement => {
@@ -411,27 +419,32 @@ function tkConversation(row: TicketEntry): HTMLElement {
   };
   const owners = el('div', 'tk-owner');
   owners.append(el('span', 'muted fs12', 'Plan with:'), choice('chatgpt', 'ChatGPT'), el('span', 'muted', '·'), choice('claude_code', 'Claude Code'));
-  const content: HTMLElement[] = [owners, ...tkPlannerLines(keyOf(row), row)];
-  if (row.owner === 'claude_code') {
-    content.push(el('span', 'fs13', 'Paste it into a Claude Code session that has the software-factory MCP server (see the planning guide)'));
-  } else if (url !== null) {
-    content.push(tabLink('fs13', 'Open the ChatGPT conversation ↗', url));
-  } else {
-    content.push(el('span', 'fs13', 'The first message is too long for a link: copy it into a new ChatGPT conversation of this project.'));
+  const acts = el('div', 'planner-acts');
+  acts.append(tkPlanButton(key, row));
+  const href = tkConversationHref(key, row);
+  if (href !== null) {
+    acts.append(tabLink('btn small linkbtn', 'Open the conversation ↗', href));
+  }
+  const automatic = tkData()?.check_automatic === true;
+  const content: HTMLElement[] = [owners, acts,
+    el('p', 'muted fs12', `The planner's new version replaces this Task. ${automatic ? 'The factory checks it automatically when a check is due.' : 'Use Check again to check it.'}`),
+    ...tkPlannerLines(key, row), ...tkProtoLines(key)];
+  if (row.owner !== 'claude_code' && url === null) {
+    content.push(el('span', 'fs13', 'The first message is too long for a link: Plan copies it; paste it into a new ChatGPT conversation of this project.'));
   }
   const head = el('div', 'cmhead');
   const status = el('span', 'muted fs12', state.tk.copied ?? '');
   status.setAttribute('role', 'status');
-  head.append(el('b', 'fs12', 'First message'), button('btn small', 'Copy', { tk: 'copy' }), status);
+  head.append(button('btn small', 'Copy', { tk: 'copy' }), status);
   const fallback = Object.assign(el('textarea', 'copy-fallback'), { id: 'tk-copy-text', readOnly: true, hidden: true });
   fallback.setAttribute('aria-label', 'The first message');
-  content.push(head, el('pre', 'cm', message), fallback);
-  // The ticket's planning chat: the stored link, only a https://chatgpt.com/ one or a Claude planner
-  // session link https://claude.ai/code/<session> (planningChatHref), and its field.
-  const chat = planningChatHref(row.planning_chat);
-  if (chat !== null) {
-    content.push(tabLink('fs13', 'Open the planning chat ↗', chat));
+  const folded: HTMLElement[] = [head, el('pre', 'cm', message), fallback];
+  if (row.owner === 'claude_code') {
+    folded.push(el('span', 'fs12 muted', 'Or paste it into a Claude Code session that has the software-factory MCP server (see the planning guide).'));
   }
-  content.push(chatLinkField('tk', keyOf(row), typeof row.planning_chat === 'string' ? row.planning_chat : null, (what) => ({ tk: `chat-${what}` })));
-  return tkCard('Planning conversation', null, ...content);
+  // The ticket's planning chat link, saved or removed here (the stored one opens through Open the conversation).
+  folded.push(chatLinkField('tk', key, typeof row.planning_chat === 'string' ? row.planning_chat : null, (what) => ({ tk: `chat-${what}` })));
+  // The copy-fallback textarea must exist while a copy runs: the fold keeps it drawn, hidden.
+  content.push(tkFold('message', 'First message', ...folded));
+  return tkCard('Planning', null, ...content);
 }

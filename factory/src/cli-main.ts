@@ -304,8 +304,7 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
     atStart = await markerAtServeStart(config.stateDir);
     await execution.recover({ startRunners: !atStart.gated });
     landingHolds = (await settleLandingHolds({ stateDir: config.stateDir, queueStore, runQueue }), true); // before any start of the run queue
-    // A note suggest_changes stored reaches the open pages of its job, as the Explainer's onWritten does.
-    server = await startServer(port, config.stateDir, handbook, await packageVersion(), execution, checks, history, runQueue, autoChecks, (workspace, ticket) => dashboard?.refreshJob(workspace, ticket));
+    server = await startServer(port, config.stateDir, handbook, await packageVersion(), execution, checks, history, runQueue, autoChecks);
     boundMcpPort = server.port;
   } catch (error) {
     await putMarkerBack(config.stateDir, atStart?.taken).catch((putError: unknown) => console.error(putError));
@@ -343,7 +342,7 @@ async function serve(options: { tunnel?: 'off' } = {}): Promise<{ dashboard: URL
       // The dashboard's actions (DashboardActions: start, approve, abort, say, retryReview,
       // acceptGate and archiveFinished) run on the same Execution as the socket commands.
       dashboard = await startDashboard(dashboardPort, config.stateDir, jobs, execution, setup, {
-        gate: config.gate.on, checks, queue: runQueue, onWorkspacesChanged: () => void autoChecks?.rereadWorkspaces(), digests, worklog: timers.worklog, remoteOrigins, remoteLogins, remotePort, workflowEditor: { config, configRoot: configDir() },
+        gate: config.gate.on, checks, ...(autoChecks !== undefined ? { autoChecks } : {}), queue: runQueue, onWorkspacesChanged: () => void autoChecks?.rereadWorkspaces(), digests, worklog: timers.worklog, remoteOrigins, remoteLogins, remotePort, workflowEditor: { config, configRoot: configDir() },
         planner: { start: (w, t, result) => startPlanner(w, t, sessionDeps, result), session: (w, t) => plannerSession(w, t, sessionDeps), stop: (w, t) => stopPlanner(w, t, sessionDeps) },
         issues: importer,
         ...(healthMonitor !== undefined ? { health: healthMonitor } : {}),

@@ -99,9 +99,8 @@ export const ERROR_STATUS: Readonly<Record<string, number>> = {
   attachment_type: 400, attachment_too_large: 413, attachment_limit: 409, attachment_missing: 400, attachment_invalid: 409,
   // A Start or Restart whose rule files do not fit SF_RULES_MAX_BYTES.
   rules_over_budget: 409,
-  // Back to the planner: no suggestion shown, or not the one the page showed; a planning chat link
-  // that is neither a https://chatgpt.com/ one nor a https://claude.ai/code/<session> one.
-  no_suggestion: 409, suggestion_changed: 409, invalid_chat_link: 400,
+  // A planning chat link that is neither a https://chatgpt.com/ one nor a https://claude.ai/code/<session> one.
+  invalid_chat_link: 400,
   // The ticket's planner session (src/planner-session.ts): a start of it under way, and a planning
   // copy that is not set up, holds the repository's Claude Code configuration or is not trusted by
   // Claude Code.

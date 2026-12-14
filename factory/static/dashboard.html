@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="app.css">
   <script src="core.js" defer></script>
   <script src="job-screens.js" defer></script>
+  <script src="job-delivery.js" defer></script>
   <script src="job-rounds.js" defer></script>
   <script src="job-page.js" defer></script>
   <script src="composer.js" defer></script>
@@ -206,9 +207,13 @@
     </div>
     <!-- The Changes screen: job-screens.js builds the tree, the divider and the diff pane in it. -->
     <div class="scr" id="scrChanges" hidden></div>
-    <!-- The Merge request screen: job-screens.js builds the form, the side panel and the bar in it. -->
+    <!-- The Merge request screen: job-delivery.js builds the text, "Before you push" and the actions,
+         or the automatic landing's rail, in it. -->
     <div class="scr" id="scrMr" hidden></div>
   </section>
+
+  <!-- An archived run's merge request (#archive/<ws>/<ticket>/<run>/mr): job-delivery.js builds it. -->
+  <section id="archived-mr" hidden aria-label="Archived merge request"></section>
 
   <!-- The planned ticket's page: ticket-page.js builds its header, the Task file and the plan in it. -->
   <section id="ticket" hidden aria-label="Planned ticket"></section>

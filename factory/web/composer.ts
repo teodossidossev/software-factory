@@ -27,8 +27,7 @@ const readyChat = new Set<string>();
 
 // The second line of a ready panel's menu item, by action, while it is on.
 const READY_NOTES: Readonly<Record<string, string>> = {
-  'review-mr': 'Push from here instead of your checkout.',
-  approve: 'Push the prepared branch, without the Merge request screen.',
+  handover: "Puts the branch in your IDE's checkout; you push from there.",
 };
 
 // The composer: the sentence in bold (and the merge request of a pushed job), the inline
@@ -96,9 +95,15 @@ function renderComposer(): void {
   // The actions the server lists for the job, in its order, but the job's own ones (the header's
   // Job ▾) and the stop card's; a ready job's are in its panel, Send and Quick fix aside. Retry review
   // and Retry are Try again, shown while the server says it applies.
-  const buttons = listedActions(job).filter((shown) => !JOB_MENU_ACTIONS.includes(shown.action) && (!ready || MESSAGE_ACTIONS.includes(shown.action))
-    && !(card && CARD_ACTIONS.includes(shown.action)) && !(TRY_AGAIN.includes(shown.action) && job.availability?.[shown.action] !== ''))
+  // The delivery actions are the Merge request screen's: one button leads there in their place.
+  const shownHere = listedActions(job).filter((shown) => !JOB_MENU_ACTIONS.includes(shown.action) && (!ready || MESSAGE_ACTIONS.includes(shown.action))
+    && !(card && CARD_ACTIONS.includes(shown.action)) && !(TRY_AGAIN.includes(shown.action) && job.availability?.[shown.action] !== ''));
+  const delivery = shownHere.find((shown) => MR_SCREEN_ACTIONS.includes(shown.action));
+  const buttons: HTMLButtonElement[] = shownHere.filter((shown) => !MR_SCREEN_ACTIONS.includes(shown.action))
     .map((shown) => actionButton(job, shown.action, TRY_AGAIN.includes(shown.action) ? 'Try again' : shown.label, `btn${shown.primary ? ' primary' : ''}${shown.danger ? ' danger' : ''}`));
+  if (delivery !== undefined) {
+    buttons.unshift(mrLinkButton(job, `btn${delivery.primary ? ' primary' : ''}`));
+  }
   keepFocus(byId('acts'), () => byId('acts').replaceChildren(...buttons));
   // The ready panel first: the More ▾ menu of a panel it removes is closed before a hand-over
   // panel draws its own.
@@ -112,6 +117,8 @@ function renderComposer(): void {
   const confirm = byId('confirm');
   byId('acts-why').replaceChildren(...whyLines([...byId('composer').querySelectorAll('button')].filter((node) => !confirm.contains(node))));
   renderJobTools();
+  // The Merge request screen's actions follow the same availability (a request out, an unknown outcome).
+  renderMrChecks();
 }
 
 // The header's Job ▾ (and Resume beside it) drawn again with the composer: its items follow the
@@ -124,19 +131,7 @@ function renderJobTools(): void {
   }
 }
 
-// Why Send or Dismiss of the planner's suggestion is off, or '': either one's request out keeps both
-// off; Send takes what say takes (the note goes as the user's message).
-function plannerAvailability(action: 'suggestion-send' | 'suggestion-dismiss', job: JobRow): string {
-  for (const other of ['suggestion-send', 'suggestion-dismiss']) {
-    if (state.pending.has(pendingId(other, keyOf(job)))) {
-      return PENDING_REASONS[other] ?? '';
-    }
-  }
-  return action === 'suggestion-send' ? availability('say', job) : '';
-}
-
-// The planner block, right after the composer's sentence: the planner's suggestion while it
-// is shown, as plain text, with Send (the note as the user's message) and Dismiss; Discuss the result
+// The planner block, right after the composer's sentence: Discuss the result
 // (the ChatGPT link, or the message to copy; for a ticket Claude Code plans, jobPlannerControls'
 // session link or start) while the job waits for the user; Open the planning chat
 // and its field. A ready job's Discuss and field are in its ready panel instead. Every href is
@@ -152,30 +147,6 @@ function renderPlanner(job: JobRow | null): void {
   }
   const key = keyOf(job);
   const content: HTMLElement[] = [];
-  const suggestion = planner.suggestion;
-  if (suggestion !== null && typeof suggestion.note === 'string') {
-    const box = el('div', 'planner-suggestion');
-    box.id = 'planner-suggestion';
-    const note = el('p', 'planner-note', suggestion.note);
-    const send = button('btn primary', 'Send', { act: 'suggestion-send' });
-    send.id = 'suggestion-send-button';
-    const sendOff = plannerAvailability('suggestion-send', job);
-    send.disabled = sendOff !== '';
-    if (sendOff !== '') {
-      send.setAttribute('title', sendOff);
-    }
-    const dismiss = button('btn', 'Dismiss', { act: 'suggestion-dismiss' });
-    dismiss.id = 'suggestion-dismiss-button';
-    const dismissOff = plannerAvailability('suggestion-dismiss', job);
-    dismiss.disabled = dismissOff !== '';
-    if (dismissOff !== '') {
-      dismiss.setAttribute('title', dismissOff);
-    }
-    const buttons = el('div', 'planner-acts');
-    buttons.append(send, dismiss);
-    box.append(el('b', 'planner-title', 'Planner suggests changes'), note, buttons);
-    content.push(box);
-  }
   const links = el('div', 'planner-links');
   const discuss = planner.discuss;
   // A ready job's Discuss and field are in its panel's More ▾.
@@ -243,6 +214,20 @@ const MESSAGE_ACTIONS: readonly string[] = ['say', 'quickfix'];
 // The actions the server lists for the job, in its order.
 const listedActions = (job: JobRow): readonly ShownAction[] => (Array.isArray(job.actions) ? job.actions : []);
 
+// The actions the Merge request screen holds (job-delivery.js): the push, the merge request's
+// creation, merge and status, Merged — archive and I opened the MR; the composer and the panels lead
+// there instead.
+const MR_SCREEN_ACTIONS: readonly string[] = ['review-mr', 'approve', 'mr-create', 'mr-merge', 'mr-status', 'merged-archive', 'handed-done'];
+
+// The button that opens the job's Merge request screen, named by what waits there: a ready job's
+// review, a failed push's next try, else the merge request.
+function mrLinkButton(job: JobRow, className: string): HTMLButtonElement {
+  const label = job.state === 'ready_for_human_review' ? 'Review the merge request' : job.state === 'needs_human' ? 'Push again on the Merge request screen' : 'View merge request';
+  const node = button(className, label, { goto: 'mr' });
+  node.id = 'mr-screen-button';
+  return node;
+}
+
 // One action's button of the composer, disabled with its reason as its title: the action's
 // availability, an open confirmation, an empty message box for a message.
 function actionButton(job: JobRow, action: string, label: string, className: string): HTMLButtonElement {
@@ -300,7 +285,7 @@ function placeHandoverPanel(key: string | null): HTMLElement | null {
   const ask = el('div', 'ho-ask');
   ask.append(msg, el('div', 'ho-askrow'));
   panel.append(el('div', 'ho-top'), ask, status);
-  byId('confirm').after(panel);
+  composerRow().before(panel);
   crow.hidden = true;
   renderOutcome(outcomeOf(state.key));
   return panel;
@@ -313,8 +298,8 @@ const outcomeOf = (key: string | null): Outcome | null => (key === null ? null :
 const lastIteration = (detail: JobDetail | null): IterationRow | null => (detail?.iterations ?? []).reduce<IterationRow | null>((last, iteration) => (last === null || iteration.number > last.number ? iteration : last), null);
 
 // The panel of a handed-over job, drawn again on each call (the focus kept): its stop, if any; the
-// heading with the composer's More ▾ menu; the facts; the two paths (I push it myself, The factory
-// pushes it); Ask for changes with the moved #msg.
+// heading with the composer's More ▾ menu; the facts; the way to the Merge request screen (the push,
+// the merge request, I opened the MR, Merged — archive); Ask for changes with the moved #msg.
 function renderHandoverPanel(job: JobRow, detail: JobDetail | null): void {
   const panel = placeHandoverPanel(keyOf(job));
   // placeHandoverPanel made the panel with its .ho-top and .ho-askrow.
@@ -332,28 +317,13 @@ function renderHandoverPanel(job: JobRow, detail: JobDetail | null): void {
   title.id = 'handover-title';
   head.append(title, handoverMenu(job));
   parts.push(head, handoverFacts(job, detail));
-  const viaMr = mrOff(job) === '';
-  const paths = el('div', 'ho-paths');
-  paths.append(
-    handoverPath('I push it myself', ['Review and run it in the IDE.', 'Commit (the message is prefilled with the MR text) and push.', 'Open the MR on the forge.'],
-      actionButton(job, 'handed-done', 'I opened the MR', 'btn primary'), actionButton(job, 'merged-archive', ACTION_LABELS['merged-archive']!, 'btn')),
-    handoverPath('The factory pushes it', ['Review it in the IDE.', 'The factory pushes its commit (or your own commits, if you committed); your uncommitted edits stay in your checkout and are not pushed.',
-      ...(viaMr ? ['Then it opens the MR.'] : [])],
-    viaMr ? actionButton(job, 'mr-create', 'Push and open the MR…', 'btn primary') : actionButton(job, 'approve', 'Push…', 'btn primary')),
-  );
-  parts.push(paths);
+  // The push, the merge request and I opened the MR are the Merge request screen's.
+  const next = el('div', 'ho-next');
+  next.append(mrLinkButton(job, 'btn primary'), el('span', 'muted', 'Review and run it in the IDE, then push it from there or have the factory push it from the Merge request screen.'));
+  parts.push(next);
   keepFocus(top, () => top.replaceChildren(...parts));
   keepFocus(row, () => row.replaceChildren(actionButton(job, 'say', 'Ask for changes', 'btn'), actionButton(job, 'quickfix', 'Quick fix', 'btn'),
     el('span', 'muted', 'Ask for changes: the full loop. Quick fix: one turn and the checks, no review while the change stays small.')));
-}
-
-// One path of the panel: its title, its steps and its buttons.
-function handoverPath(title: string, steps: readonly string[], ...actions: HTMLElement[]): HTMLElement {
-  const box = el('section', 'ho-path');
-  const list = el('ol');
-  list.append(...steps.map((step) => el('li', '', step)));
-  box.append(el('b', '', title), list, ...actions);
-  return box;
 }
 
 // The facts line: the branch, since when it is in the checkout, the last iteration's files and
@@ -405,13 +375,12 @@ function moreMenu(items: readonly HTMLElement[], toggleClass = 'btn small'): HTM
   return wrap;
 }
 
-// The hand-over panel's More ▾ menu: Take it back (with what it does) and Refresh MR status; Abort
-// is the header's Job ▾.
+// The hand-over panel's More ▾ menu: Take it back (with what it does); Abort is the header's Job ▾,
+// Refresh MR status the Merge request screen's.
 function handoverMenu(job: JobRow): HTMLElement {
   const takeback = actionButton(job, 'takeback', 'Take it back', 'ho-item');
   takeback.append(el('span', 'muted', 'Your checkout returns to how it was; the job stays ready.'));
-  const refresh = actionButton(job, 'mr-status', 'Refresh MR status', 'ho-item');
-  return moreMenu([takeback, refresh]);
+  return moreMenu([takeback]);
 }
 
 // The composer's More ▾ menu's items, made by moreMenu as buttons.
@@ -463,7 +432,8 @@ function chatGptLink(job: JobRow): string | null {
 const takesChatLink = (job: JobRow): boolean => (chatGptLink(job) !== null || job.planner?.owner === 'claude_code') && job.planner?.chat === null;
 
 // The ready panel of a job ready for review, right after #confirm, drawn again on each call (the
-// focus kept): one row with the listed primary action, Ask for a change (which shows .crow) and
+// focus kept): one row with Review the merge request (the Merge request screen holds the push and
+// the hand-over to the IDE), Ask for a change (which shows .crow) and
 // More ▾ (Abort is the header's Job ▾), and under it the planning chat link field while it is
 // open. Any other job, or none, has no panel; a job shown in another state leaves readyAsk and
 // readyChat. While a card's button wants the focus in the box (state.wantFocus 'composer'), Ask
@@ -490,17 +460,13 @@ function renderReadyPanel(job: JobRow | null): void {
     panel.dataset.key = key;
     panel.setAttribute('role', 'group');
     panel.setAttribute('aria-label', 'Ready to push');
-    byId('confirm').after(panel);
+    composerRow().before(panel);
   }
   if (state.wantFocus === 'composer') {
     readyAsk.add(key);
   }
-  const listed = listedActions(job);
   const row = el('div', 'rd-row');
-  const primary = listed.find((shown) => shown.primary);
-  if (primary !== undefined) {
-    row.append(actionButton(job, primary.action, primary.label, 'btn primary'));
-  }
+  row.append(mrLinkButton(job, 'btn primary'));
   const ask = button('btn', 'Ask for a change', { act: 'ask' });
   ask.id = 'ask-button';
   ask.setAttribute('aria-expanded', String(readyAsk.has(key)));
@@ -517,21 +483,16 @@ function renderReadyPanel(job: JobRow | null): void {
   withChatFocus(() => keepFocus(drawn, () => drawn.replaceChildren(...parts)));
 }
 
-// The ready panel's More ▾ items: each listed action but the primary, Send, Quick fix and the dangerous one,
-// in the server's order, with its second line (why it is off, else READY_NOTES'), a separator
-// before Refresh MR status; then Discuss the result ↗ (the ChatGPT link, else Copy the message for
+// The ready panel's More ▾ items: each listed action but Send, Quick fix, the dangerous one, the Job ▾'s
+// and the Merge request screen's (the push and the merge request), in the server's order, with its
+// second line (why it is off, else READY_NOTES'); then Discuss the result ↗ (the ChatGPT link, else Copy the message for
 // the planner; for a ticket Claude Code plans, jobPlannerControls' items) while the job has a
 // message for the planner, and Planning chat link… while takesChatLink.
 function readyMenuItems(job: JobRow): HTMLElement[] {
   const items: HTMLElement[] = [];
   for (const shown of listedActions(job)) {
-    if (shown.primary || shown.danger || MESSAGE_ACTIONS.includes(shown.action) || JOB_MENU_ACTIONS.includes(shown.action)) {
+    if (shown.danger || MESSAGE_ACTIONS.includes(shown.action) || JOB_MENU_ACTIONS.includes(shown.action) || MR_SCREEN_ACTIONS.includes(shown.action)) {
       continue;
-    }
-    if (shown.action === 'mr-status') {
-      const separator = el('div', 'ho-sep');
-      separator.setAttribute('role', 'separator');
-      items.push(separator);
     }
     const item = actionButton(job, shown.action, shown.label, 'ho-item');
     const note = item.disabled ? item.getAttribute('title') ?? '' : READY_NOTES[shown.action] ?? '';
@@ -758,11 +719,9 @@ function jobMenuKeys(event: KeyboardEvent, target: HTMLElement | null): boolean 
 
 // The composer's own buttons, which composerAct handles: the planner block's, the planning chat
 // link's and the ready panel's toggles.
-const COMPOSER_ACTS: readonly string[] = ['suggestion-send', 'suggestion-dismiss', 'planner-copy', 'planner-discuss', 'chat-save', 'chat-remove', 'ask', 'chat-open'];
+const COMPOSER_ACTS: readonly string[] = ['planner-copy', 'planner-discuss', 'chat-save', 'chat-remove', 'ask', 'chat-open'];
 
-// The planner block's buttons: Send posts the sha256 of the suggestion the page shows (the server
-// sends its stored note only while it is that one), Dismiss removes it; Copy puts the message for
-// the planner on the clipboard; Discuss the result starts the planner on the result
+// The planner block's buttons: Copy puts the message for the planner on the clipboard; Discuss the result starts the planner on the result
 // (jobPlannerDiscuss); Save and Remove of the planning chat link. The ready panel's Ask
 // for a change and Planning chat link… open and close the box and the field, the focus in what
 // opened or back on what opened it.
@@ -779,12 +738,6 @@ function composerAct(action: string, job: JobRow): void {
     const focus = action === 'ask' ? $(opened ? 'msg' : 'ask-button')
       : opened ? $('job-chat-input') : document.querySelector<HTMLElement>('#ready-panel [data-homenu]');
     focus?.focus();
-  } else if (action === 'suggestion-send' || action === 'suggestion-dismiss') {
-    const suggestion = planner?.suggestion ?? null;
-    if (suggestion === null || plannerAvailability(action, job) !== '') {
-      return;
-    }
-    void run(action, key, action === 'suggestion-send' ? { sha256: suggestion.sha256 } : {});
   } else if (action === 'planner-copy') {
     const message = planner?.discuss?.message;
     if (typeof message === 'string') {

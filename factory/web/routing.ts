@@ -85,13 +85,19 @@ function boardQuery(): string {
 // /ticket and the pages' own; a new one is a new history entry, so Back and Forward move between
 // them, each pushed one with the next history mark (planning-source.js navMark); replace (the search's typing) changes the current entry
 // instead, its mark kept. An empty hash shows the Home and is left as it is while the Home shows. Each call records the view's hash (planning-source.js shownHash).
+// Every view change comes here, so the archived run's page (job-delivery.js) shows only on its own view.
 function setHash(replace = false): void {
+  syncArchivedPage();
   let h: string;
   if (ui.screen === 'board') {
     h = `board${boardQuery()}`;
   } else {
     const page = ['home', 'stats', 'goals', 'workflow', 'merge-requests', 'worklog', 'new-ticket'].includes(ui.screen) ? ui.screen : ui.screen === 'digest' ? (dg.id === null ? 'digest' : `digest/${dg.id}`) : ui.screen === 'settings' ? settingsHash() : ui.screen === 'ticket' ? `${ui.ticket}/ticket` : ui.screen === 'stream' ? ui.job : `${ui.job}/${ui.screen}`;
     h = (page ?? '').split('/').map(encodeURIComponent).join('/');
+  }
+  // An archived run's merge request has its own hash, its parts encoded by job-delivery.js.
+  if (ui.screen === 'archive-mr' && archived !== null) {
+    h = archivedHash(archived);
   }
   shownHash = `#${h}`;
   if (location.hash.slice(1) !== h && !(ui.screen === 'home' && location.hash.slice(1) === '')) {
@@ -126,22 +132,18 @@ function renderJobScreen(): void {
   } else if (ui.screen === 'mr') {
     showMr();
   }
+  // A confirmation follows the screen it shows on; the delivery timers follow the screen.
+  placeConfirm();
+  syncDeliveryTimers();
 }
 
 // Opens a job's page on a screen; focus ('composer', 'stop', 'handover' or 'planner') is where its
 // card's action points; confirm ('approve', 'mr-create', 'mr-merge', 'archive') opens that
-// confirmation once its detail is shown. The Merge request screen waits for the MR text (written at
-// Clean).
+// confirmation once its detail is shown. The Merge request screen opens before Clean too: it says
+// when the factory writes the text.
 function go(key: string, screen = 'stream', focus: WantedFocus | undefined = undefined, confirm: string | undefined = undefined): void {
   if (jobByKey(key) === null) {
     return;
-  }
-  if (screen === 'mr' && state.detail !== null && keyOf(state.detail.job) === key && state.detail.mr !== true) {
-    toast({ level: 'info', text: 'No MR text yet: written at Clean' });
-    if (ui.job === key && ui.screen !== 'board' && ui.screen !== 'home') {
-      return;
-    }
-    screen = 'stream';
   }
   if (state.drawer !== null) {
     hideDrawer();
@@ -241,6 +243,12 @@ function route(): void {
     } else if (filter !== state.filter || search !== state.search) {
       renderBoard();
     }
+    return;
+  }
+  // An archived run's merge request (#archive/<ws>/<ticket>/<encoded run>/mr), read before the hash
+  // is decoded: the run's own escapes stay in its part (job-delivery.js).
+  if (archiveRoute(raw)) {
+    byId('merge-requests').hidden = true;
     return;
   }
   let hash: string;
@@ -343,9 +351,8 @@ function tipOf(target: EventTarget | null | undefined): string {
   return holder.getAttribute('title') ?? '';
 }
 
-// The delegated click listener of the top bar, the board, the cards, the job page (its header, the
-// Stream and the composer), the planned ticket page and the toast (the drawer keeps its own
-// listeners).
+// The delegated click listener of the top bar, the board, the cards, the job page (its header, the Stream
+// and the composer), the planned ticket page and the toast (the drawer keeps its own listeners).
 function onClick(event: MouseEvent): void {
   const tip = tipOf(event.target);
   if (tip !== '') {
@@ -353,7 +360,7 @@ function onClick(event: MouseEvent): void {
   }
   const clicked = targetOf(event.target);
   const target = clicked !== null
-    ? clicked.closest<HTMLElement>('[data-group],[data-cxtree],[data-tk],[data-tkimg],[data-tktab],[data-dep],[data-qact],[data-qtoggle],#limUp,#limDown,[data-run],[data-open],[data-ticket],[data-task],[data-expand],[data-back],[data-goto],[data-cfile],[data-changes],[data-fstep],[data-trow],[data-fold],[data-mode],[data-flat],[data-toggle],[data-act],[data-homenu],[data-jobmenu],[data-dismiss],[data-settle],[data-sf],[data-sfpick],[data-lr],[data-lrpick],[data-round],[data-rounds],[data-everything],[data-mr],[data-mrtab],[data-mrdiff],#stream li.e,#toast-close,#open-new-ticket,#open-digest,#open-stats,#open-goals')
+    ? clicked.closest<HTMLElement>('[data-group],[data-cxtree],[data-tk],[data-tkimg],[data-tktab],[data-dep],[data-qact],[data-qtoggle],#limUp,#limDown,[data-run],[data-open],[data-ticket],[data-task],[data-archive],[data-expand],[data-back],[data-goto],[data-cfile],[data-changes],[data-fstep],[data-trow],[data-fold],[data-mode],[data-flat],[data-toggle],[data-act],[data-homenu],[data-jobmenu],[data-dismiss],[data-settle],[data-sf],[data-sfpick],[data-lr],[data-lrpick],[data-round],[data-rounds],[data-everything],[data-mr],[data-mrtab],[data-mrdiff],#stream li.e,#toast-close,#open-new-ticket,#open-digest,#open-stats,#open-goals')
     : null;
   // The health details close on a click outside them, the More menu on a click outside it.
   if (clicked !== null && clicked.closest('#health-wrap') === null) {
@@ -374,6 +381,7 @@ function onClick(event: MouseEvent): void {
   if (jobMenuClick(clicked, target)) {
     return;
   }
+  tkMenuClick(clicked);
   if (target?.dataset.dismiss !== undefined) {
     dismissOutcome();
     return;
@@ -390,22 +398,19 @@ function onClick(event: MouseEvent): void {
     tkImageAction(target.dataset.tkimg, target.dataset.name);
     return;
   }
-  // The Merge request screen: its bar, Edit | Preview, and the diff against the factory's text.
+  // The Merge request screen (job-delivery.js): its buttons, Edit | Preview, and the diff against the
+  // factory's text; a landed card's archived run opens its merge request.
   if (target.dataset.mr !== undefined) {
     mrAction(target.dataset.mr);
     return;
   }
   if (target.dataset.mrtab !== undefined || target.dataset.mrdiff !== undefined) {
-    const m = state.key === null ? undefined : MR.get(state.key);
-    if (m?.view) {
-      if (target.dataset.mrtab !== undefined) {
-        m.tab = target.dataset.mrtab === 'preview' ? 'preview' : 'edit';
-        m.showChanges = false;
-      } else {
-        m.showChanges = target.dataset.mrdiff === 'on' ? true : !m.showChanges;
-      }
-      renderMr();
-    }
+    mrTab(target);
+    return;
+  }
+  if (target.dataset.archive !== undefined && target.dataset.archiveRun !== undefined) {
+    const at = target.dataset.archive.indexOf('/');
+    openArchivedMr(target.dataset.archive.slice(0, at), target.dataset.archive.slice(at + 1), target.dataset.archiveRun);
     return;
   }
   if (target.dataset.tktab !== undefined) {
@@ -522,9 +527,6 @@ function onClick(event: MouseEvent): void {
 const focusOf = (value: string | undefined): WantedFocus | undefined => (value === undefined ? undefined
   : value === 'composer' || value === 'handover' || value === 'planner' ? value : 'stop');
 
-// The Merge request screen's fields and the draft's field each one types into.
-const MR_INPUTS: ReadonlyMap<string, MrField> = new Map([['mrTitle', 'title'], ['mrBranch', 'branch'], ['mrBase', 'base'], ['mrBody', 'body']]);
-
 // What typing in the job page keeps: the draft of the message box (and Send follows it), the stop
 // card's field (composer.js cardInput).
 function onInput(event: Event): void {
@@ -545,13 +547,8 @@ function onInput(event: Event): void {
     }
     return;
   }
-  const mrField = target === null ? undefined : MR_INPUTS.get(target.id);
-  if (target !== null && mrField !== undefined && ui.screen === 'mr' && state.key !== null) {
-    // The Merge request screen: the draft, and the checks, the side panel and the bar after it.
-    const m = mrState(state.key);
-    m[mrField] = target.value;
-    m.outcome = null;
-    renderMrChecks();
+  // The Merge request screen (job-delivery.js): the draft, and the checks and the side panel after it.
+  if (target !== null && mrTyped(target)) {
     return;
   }
   if (target?.id === 'msg') {
@@ -626,7 +623,7 @@ function onKey(event: KeyboardEvent): void {
     moreMenuKey(event);
     return;
   }
-  if (jobMenuKeys(event, target) || ntKey(event, target)) {
+  if (jobMenuKeys(event, target) || tkKeys(event, target) || ntKey(event, target)) {
     return;
   }
   if (target?.id === 'vdiv' && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
@@ -718,6 +715,9 @@ function onKey(event: KeyboardEvent): void {
         go(card.dataset.open, 'stream');
       } else if (card.dataset.expand !== undefined) {
         toggleExpanded(card.dataset.expand);
+      } else if (card.dataset.archive !== undefined && card.dataset.archiveRun !== undefined) {
+        const at = card.dataset.archive.indexOf('/');
+        openArchivedMr(card.dataset.archive.slice(0, at), card.dataset.archive.slice(at + 1), card.dataset.archiveRun);
       } else if (card.dataset.task !== undefined) {
         openArchivedTask(card.dataset.task);
       } else if (card.dataset.ticket !== undefined) {

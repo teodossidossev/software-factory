@@ -83,13 +83,11 @@ interface JobSummary {
 
 // A job's planner block: src/dashboard-payloads.ts plannerOf. owner: who plans the ticket; chat:
 // the ticket's planning chat link; discuss: the message about the result and its ChatGPT link
-// (null: copy it), only while the job waits for the user; suggestion: the planner's note while it
-// is shown (src/planner.ts).
+// (null: copy it), only while the job waits for the user.
 interface JobPlanner {
   owner: TicketOwner;
   chat: string | null;
   discuss: { message: string; url: string | null } | null;
-  suggestion: { note: string; sha256: string; at: string } | null;
 }
 
 // A job of api/jobs and of the stream's jobs events: src/dashboard.ts jobsPayload, jobSummary with
@@ -150,6 +148,9 @@ interface LandingRow {
   created_at: string;
   merged_at: string | null;
   landing: string | null;
+  // Whether the run shown is archived (its directory matched the archive), so its merge request opens
+  // at #archive/<ws>/<ticket>/<run>/mr.
+  archived_run: boolean;
 }
 
 // GET api/landings: src/dashboard-landings.ts LandingSearch.
@@ -185,8 +186,8 @@ interface ActionResult {
   discarded?: boolean;
   worktree?: string | null;
   queued?: boolean;
-  // Dismiss of the planner's suggestion: whether there was one; of the last review's comments: how many were dismissed.
-  dismissed?: boolean | number;
+  // Dismiss of the last review's comments: how many were dismissed.
+  dismissed?: number;
 }
 
 // A running job's progress: src/progress.ts Progress, its phase src/progress.ts PHASES.
@@ -429,6 +430,49 @@ interface JobDetail {
     }>;
     evidence: Array<{ step: 'tests' | 'e2e'; iteration: number; attempt: string; path: string; label: string; accepted_failure: boolean; available: boolean }>;
   };
+  // How the job reaches its target (src/dashboard-delivery.ts DeliveryView). Optional: older
+  // fixtures hold details without it.
+  delivery?: DeliveryView;
+}
+
+// What proves a check of the delivered revision (src/dashboard-delivery.ts CheckProof): a pass, a
+// failure the user accepted, nothing that proves it, or no such check configured.
+type CheckProof = 'passed' | 'accepted_failure' | 'missing' | 'not_required';
+// One step of the automatic landing's rail (src/dashboard-delivery.ts LandingStep).
+interface LandingStep {
+  label: string;
+  state: 'done' | 'current' | 'waiting' | 'failed';
+  detail: string | null;
+}
+// How a job reaches its target (src/dashboard-delivery.ts DeliveryView): whether its workspace lands
+// its own jobs (auto_land) and an update of the install is still to come; manual (the user pushes)
+// or automatic (the factory lands it); the one reason it stays manual (an exclusion, a refusal or a
+// fallback), null without one; when the tests last passed on the delivered tree; the files that were
+// in conflict while the branch was brought onto its target; the landing's steps; and the proof of
+// each check.
+interface DeliveryView {
+  auto_land: boolean;
+  update_pending: boolean;
+  mode: 'manual' | 'automatic';
+  reason: string | null;
+  test_passed_at: string | null;
+  conflict_files: string[];
+  steps: LandingStep[];
+  evidence: { tests: CheckProof; e2e: CheckProof };
+}
+// An archived run's merge request, GET api/jobs/<ws>/<ticket>/archived-mr?run=<created_at>
+// (src/dashboard-reads.ts ArchivedMrView): its run, branch and target, the factory's notes, the MR
+// text (null when the run kept none), its merge request and how it landed.
+interface ArchivedMrView {
+  workspace: string;
+  ticket: string;
+  created_at: string;
+  branch: string;
+  base: string;
+  notes: string;
+  text: string | null;
+  mr: JobMr | null;
+  delivery: DeliveryView;
 }
 
 // What the host said of a merge request: src/forge.ts MergeRequestStatus.
@@ -441,6 +485,8 @@ interface MergeRequestStatus {
   checks?: string;
   merged_at?: string;
   author_id?: string;
+  // The pipeline or the checks: src/mr-overview.ts PipelineSummary.
+  pipeline?: { state: 'passed' | 'failed' | 'running' | 'other'; text: string; url: string | null };
 }
 
 // A ticket's last Task check, api/tickets/<ws>/<ticket>/check: src/task-check.ts CheckView, its
@@ -452,11 +498,14 @@ interface CheckOutput {
   verdict: 'ready' | 'not_ready';
 }
 // check.executor: who made the primary check (absent: Claude, an older record);
-// effort: the primary's effort (null: none; absent: not known); codex_tokens: a Codex primary's tokens.
+// effort: the primary's effort (null: none; absent: not known); codex_tokens: a Codex primary's tokens;
+// codex: the supplemental Codex check of the same run beside Claude's (src/task-check-codex.ts
+// CodexCheck), absent without one.
 interface CheckView {
   check: {
     status: 'checked' | 'failed'; output: CheckOutput | null; error: string | null; model: string | null; cost_usd: number | null; ended_at: string;
     executor?: 'claude' | 'codex'; effort?: string | null; codex_tokens?: { input: number; cached_input: number; output: number };
+    codex?: { status: 'checked' | 'failed'; output: CheckOutput | null; error: string | null; model: string | null };
   } | null;
   stale: boolean;
   running: boolean;
@@ -607,6 +656,8 @@ interface TicketRow extends TicketEntry {
   queue_retry: { code: 'fetch_failed'; at: string; retries: number } | null;
   // ISO 8601: since when the plan's planner session waits for the user's answer; null otherwise.
   planner_waiting_since: string | null;
+  // ISO 8601: when it entered the run queue (src/queue.ts QueueRow.queued_at); null out of the queue.
+  queue_queued_at: string | null;
 }
 // A ticket in the run queue: its position, 1-based.
 type QueuedRow = TicketRow & { queue_position: number };
@@ -777,6 +828,8 @@ interface EngineWriteResult {
 interface QueueView {
   max_running: number;
   running: number;
+  // The count of the queue's entries, every workspace's.
+  queued_total: number;
   held: boolean;
   hold_reason: string | null;
   next: { workspace: string; ticket: string } | null;
@@ -830,7 +883,10 @@ interface CheckRound {
 interface TicketPage {
   ticket: TicketEntry;
   // jira_source: the Jira plan's saved source (https://<site>/browse/<key>); null for a planner Task.
-  task: { text: string; sha256: string; jira_source: string | null };
+  // mtime: when the file was last written (ISO 8601).
+  task: { text: string; sha256: string; mtime: string; jira_source: string | null };
+  // Whether the workspace's automatic Task checks run (src/task-check-auto.ts AutoChecks.automatic).
+  check_automatic: boolean;
   plan: TicketPlan;
   check: CheckView | null;
   check_rounds: number;
@@ -838,7 +894,7 @@ interface TicketPage {
   check_usd_complete: boolean;
   // Each round, newest first.
   check_round_list: CheckRound[];
-  history: Array<{ ts: string | null; text: string }>;
+  history: TimelineEntry[];
   // When you approved the revision shown (task.sha256); null when you did not.
   plan_approved_at: string | null;
   // The ticket's planner session while one runs, else null.
@@ -853,6 +909,18 @@ interface TicketPlan {
   files: Array<{ path: string; sensitive: boolean }>;
   scoped: boolean;
   waits_for: PlanDependency[];
+  // src/task-file.ts taskSize, taskSlice's kind and taskPoints (null without valid points).
+  size: 'small' | 'medium' | 'complex';
+  kind: 'mechanical' | 'preparation' | 'change' | 'switch' | 'cleanup';
+  points: number | null;
+}
+// What happened to a plan: src/ticket-history.ts TimelineKind and TimelineEntry.
+type TimelineKind = 'created' | 'written' | 'edited' | 'fix_added' | 'queued_by_itself' | 'plan_approved' | 'revised' | 'checked' | 'started' | 'changed_outside' | 'note';
+interface TimelineEntry {
+  ts: string | null;
+  kind: TimelineKind;
+  by: 'you' | 'context_owner' | 'factory' | 'file' | null;
+  text: string;
 }
 // A ticket the plan waits for (of another workspace as <workspace>/<ticket>): src/dashboard.ts planOf.
 interface PlanDependency {

@@ -36,37 +36,32 @@ file, and an empty value turns the section off. A missing file leaves the Quick 
 | `queue_list()` | Reads the run queue. |
 | `queue_add(workspace, ticket, at?)` | Adds a written ticket to the queue. |
 | `read_job(workspace, ticket, iteration?)` | Reads a job's state, its stop, and one iteration's Report and reviews, with the real paths replaced by `<worktree>` and `<checkout>`. |
-| `suggest_changes(workspace, ticket, note)` | While the job waits for you, stores one note to the Implementer for you to send or dismiss on the dashboard. |
 
-None of them starts, reviews, approves or pushes a job: those stay yours. `suggest_changes` only
-proposes: the note reaches the Implementer only when you press Send.
+None of them starts, reviews, approves or pushes a job: those stay yours. None of them gives the
+Implementer a message either: the planner cannot change a running job through the dashboard.
 
 ## Back to the planner
 
 When a job waits for you (`needs_human`, `ready_for_human_review`, `handed_over`), you can talk its
-result over with the planner and send the Implementer the change you agree on.
+result over with the planner, then send the Implementer the change you agree on yourself, with the
+job page's message box.
 
 - **Discuss the result ↗** on the job's page (in the composer) and on its card opens a new ChatGPT
   conversation prefilled with a message that has the planner read the Task file and the job's
-  latest Report and reviews (`read_job`), sum them up, discuss what should change with you and
-  propose it with `suggest_changes`. When the link would be too long, the page offers the message
+  latest Report and reviews (`read_job`), sum them up and discuss what should change with you.
+  When the link would be too long, the page offers the message
   to copy instead. When the Claude planner plans the ticket, the planner reads the job with
-  `read_job` and proposes with `suggest_changes` too: while the ticket's planner session runs,
+  `read_job` too: while the ticket's planner session runs,
   *Discuss the result ↗* on the job's page opens it, the message copied for you to paste unless
   the session was started on this result; else *Discuss the result* starts one in the planning
   copy with the message as its first message, and its link shows once it first waits for you.
   The card's *Discuss the result* opens the job's page at the composer.
 - **The planning chat link**: paste the link of the conversation the ticket was planned in into the
-  field *Planning chat link* (the ticket's page, Planning conversation; or the job's page) and
-  Save. Two kinds of link are kept: a `https://chatgpt.com/` conversation, and a Claude planner
-  session `https://claude.ai/code/<session>` (the link *Open the planner session ↗* opens, and
-  the one its notification carries). Then *Open the planning chat ↗* on the ticket's
-  page, the job's card and its page takes you back to it.
-- **Planner suggests changes**: the note `suggest_changes` stored shows on the job's page with
-  **Send** and **Dismiss**, and on its card clamped, with *Review the suggestion*. Send gives the
-  note to the Implementer as your own message (on a handed-over job, as Ask for changes), only the
-  note the page showed: if the planner replaced it meanwhile, nothing is sent and the page shows the
-  new one. A note stops showing once the job moves to another iteration or stops waiting for you.
+  field *Planning chat link* (the ticket's page, under Planning's folded *First message*; or the
+  job's page) and Save. Two kinds of link are kept: a `https://chatgpt.com/` conversation, and a
+  Claude planner session `https://claude.ai/code/<session>` (the one its notification carries).
+  Then *Open the conversation ↗* on the ticket's page (the running planner session's link first,
+  else this one), and *Open the planning chat ↗* on the job's card and its page, take you back to it.
 
 ## 1. With ChatGPT, through the tunnel
 
@@ -129,10 +124,11 @@ Then, for every ticket:
    `## Status: waiting for the Context owner`. Your words are kept apart (in the state directory)
    for the conversation, not written into the file. Its row appears in the board's Waiting column,
    under Drafts.
-4. Open Drafts and press its **Open the plan**: the planned ticket's page. Press **Open the ChatGPT conversation ↗**: a new tab
-   opens ChatGPT with the first message filled in (the connector, `guide`, the ticket, the
-   workspace, your words, the names of the images, and what to do). Press Enter if it is not sent
-   by itself. (A message too long for a link is offered to copy.)
+4. Open Drafts and press its **Open the plan**: the planned ticket's page. Press **Plan ↗** in its
+   Planning block: a new tab opens ChatGPT with the first message filled in (the connector,
+   `guide`, the ticket, the workspace, your words, the names of the images, and what to do). Press
+   Enter if it is not sent by itself. (When the message is too long for a link, **Plan** copies it
+   instead: paste it into a new ChatGPT conversation of the project.)
 5. ChatGPT grills you on the ticket, by your installed grilling skill (the server's
    instructions carry it). It looks facts up itself in the repository (`read_file`, `search`) and
    the images (`read_attachment`), and asks you in rounds: numbered questions, each with its
@@ -202,21 +198,24 @@ Then, with `sf serve` running, start from the dashboard:
    ticket's page. The workspace's planning copy must be set up and trusted first (`sf planner
    setup my-app`, then `sf planner trust my-app`); it plans on the base of its last `sf planner
    setup`, so run that again for a newer one. A ticket made with ChatGPT switches on its page:
-   *Plan with: ChatGPT · Claude Code* in the Planning conversation card (you can switch back the
+   *Plan with: ChatGPT · Claude Code* in the Planning block (you can switch back the
    same way, even after the Task file is written). In a workspace switched on with `sf workspace
    auto-planner my-app on`, *Create the ticket* does the same, so you can create the ticket from
    your phone and wait for its "planner waits for you" notification; keep the page open until the
    toast says the planner started.
-2. The Planning conversation card shows the session: "Starting the planner in the planning copy
-   of my-app…", then since when it runs, with **End**. Once the planner first waits for you,
-   **Open the planner session ↗**, in the card and in the page's header, opens it on claude.ai;
-   until then find it as "Planner my-app APP-12" in the Claude app. A refused start says why in
-   the message at the top of the page, with the command to run, for example `sf planner trust
-   my-app`. **Start the planner** on the card starts it for a ticket made with *Create the
-   ticket*, after a refusal or after the session ended; **End** asks first, then ends it.
-3. Or plan in a Claude Code session of your own: the card still says "Paste it into a Claude Code
-   session that has the software-factory MCP server (see the planning guide)" over the first
-   message and its **Copy**. Paste it into a session (any directory). The message starts "Use the
+2. The Planning block shows the session: "Starting the planner in the planning copy of my-app…",
+   then since when it runs, with **End**. Once the planner first waits for you, **Open the
+   conversation ↗** in the block opens it on claude.ai; until then find it as "Planner my-app
+   APP-12" in the Claude app. A refused start says why in the message at the top of the page, with
+   the command to run, for example `sf planner trust my-app`. **Plan** in the block starts it for a
+   ticket made with *Create the ticket*, after a refusal or after the session ended (a running
+   session is kept, not started twice); **End** asks first, then ends it. Under Plan the block says
+   what happens next: the planner's new version replaces the Task, and the factory checks it
+   automatically when a check is due (with the workspace's automatic checks off: use **Check
+   again**).
+3. Or plan in a Claude Code session of your own: open the block's folded **First message**, which
+   says "Or paste it into a Claude Code session that has the software-factory MCP server (see the
+   planning guide)." under the message and its **Copy**. Paste it into a session (any directory). The message starts "Use the
    software-factory MCP server. Call guide." and names the ticket, the workspace and your words,
    as ChatGPT's does; it also lets Claude Code build a throwaway prototype (the prototype skill)
    outside the factory's worktrees when a design question is best settled by seeing it. The
@@ -273,21 +272,32 @@ its planning tools need `sf serve`.
 
 ## 3. New ticket on the dashboard, then plan on its page
 
-New ticket (above, step 2 and 3) always writes the skeleton first. From the planned ticket's page
-you can then:
+New ticket (above, step 2 and 3) always writes the skeleton first. The planned ticket's page then
+shows where the ticket is: its header has the ticket's state (Waiting in the queue with its place
+in the global queue, Not in the queue, or Draft), what it lands after, the plan's readiness ("Plan
+not ready: N to fix") and four stages, Written, Checked, Queued and Job. From the page you can:
 
-- **paste images**: Ctrl+V anywhere on the page, or drop files on the Images card ("Paste an image
-  here (Ctrl+V) or drop one."): PNG, JPEG, WebP or GIF, at most 5 MB each and 10 per ticket, named
-  `1.png`, `2.png`, … They live in `.software-factory/APP-12/`. `sf attach my-app APP-12 shot.png`
-  does the same from a terminal (`--remove 1.png` removes one);
+- **add screenshots**: **Add a screenshot** on the Screenshots card picks files, Ctrl+V anywhere
+  on the page pastes one, or drop files on the card ("Paste a screenshot here (Ctrl+V) or drop
+  one."): PNG, JPEG, WebP or GIF, at most 5 MB each and 10 per ticket, named `1.png`, `2.png`, …
+  A thumbnail opens the screenshot whole (Close or Esc closes it). They live in
+  `.software-factory/APP-12/`. `sf attach my-app APP-12 shot.png` does the same from a terminal
+  (`--remove 1.png` removes one);
 - **write the Task file yourself**: *Edit*, replace the skeleton with the whole Task file (front
   matter included), *Save* (Ctrl+S). A save that would overwrite a newer version (ChatGPT wrote
   meanwhile) is refused with `task_changed` and your text is kept; *Reload* loads the file;
-- **check the plan**: *Check the plan* (the Task check, below);
-- **start it**: *Start now*;
-- **open the planner's prototypes**: the Planning conversation card lists them, newest first, and
-  the header links the newest; each opens full-screen in a new tab, on the phone too. A prototype
-  runs in a sandbox: it can use nothing of the dashboard and loads nothing from the network.
+- **check the plan**: **Check again** on the Plan check card (the Task check, below), also before
+  the first check;
+- **start it**: **Start now…** in the header asks first, then starts a job at once, in the queue or
+  not;
+- **queue or archive it**: the header's **Ticket ▾** menu has **Add to queue** (no question asked)
+  or **Remove from queue…**, and **Archive…** (both ask first);
+- **open the planner's prototypes**: the Planning block lists them, newest first; each opens
+  full-screen in a new tab, on the phone too. A prototype runs in a sandbox: it can use nothing of
+  the dashboard and loads nothing from the network;
+- **look at the details**: the folded **Details** has the size, kind and points, the branch it
+  starts from, the files it will change and the files the check expects (both by folder), what it
+  lands after and what needs it, its History and the plan checks with their cost.
 
 Refer to an image the Task needs with plain Markdown, the path relative to the Task file:
 `![the export dialog after the error](APP-12/1.png)`. Only the images the Task file refers to go to
@@ -444,8 +454,8 @@ from `base` and must not be `main` or `master`.
 
 ## The Task check
 
-The Task check (`sf check-task`; on the dashboard *Check*, *Check the plan* and the **Plan check**
-card) reads the Task file before Start with a fresh, read-only Claude session that sees only the
+The Task check (`sf check-task`; on the dashboard *Check*, and *Check again* on the ticket page's
+**Plan check** card) reads the Task file before Start with a fresh, read-only Claude session that sees only the
 Task file, its images, the Task files of the tickets it builds on (`builds_on`) and the repository
 at the Task's `base` (once the ticket it builds on has a prepared commit: at that commit, in place
 of those Task files), in a temporary checkout of its own: never your conversation, the jobs or any
@@ -532,7 +542,7 @@ press Check to run a failed one again. `SF_TASK_CHECK_PARALLEL` (default 1) chec
 sf check-task my-app APP-12   # prints the paraphrase, the findings by severity, the files, the verdict
 ```
 
-or press *Check* in the card's ⋯ menu or *Check the plan* on the page. A check that ends
+or press *Check* in the card's ⋯ menu or *Check again* on the page. A check that ends
 `not_ready` or `failed` by itself is notified ("APP-12: plan not ready"). It uses
 `SF_REVIEW_MODEL` and at most `SF_TASK_CHECK_MAX_TURNS` steps; the page says "About $0.50".
 `sf check-task` exits 0 when the check ran (ready or not) and 1 when it failed.

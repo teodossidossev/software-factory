@@ -1,7 +1,7 @@
 // The Implementer's turns: the session of each job (its options, hooks, turn limit and turn records
 // in implementer-adapter.ts), the end of a turn (#idle: the Report, the Patch and the published
 // iteration, each decision row naming the last turn's record), the answers to the Fix items, say (a user
-// message; the Send of the planner's suggestion takes it too), requestFix and the Fix section the
+// message; the Send of the last review's comments takes it too), requestFix and the Fix section the
 // factory appends, and goOn (the path after a verdict).
 import { join, resolve as resolvePath, sep } from 'node:path';
 import { type ImageRef, jobAttachment, type ResolvedImage, resolveTaskImages, sameImages } from '../attachments.js';
@@ -18,7 +18,6 @@ import { claudeReviews, type FileChange, type Handover, type Job, type JobState,
 import { checkLastReviewSend, dismissShownComments, sendShownComments } from '../last-review-choices.js';
 import { answerFix, escalationMessage, headings, heldBackNote, type LedgerEntry, roundProgress, type RoundProgress, userFixItems } from '../ledger.js';
 import { rebaseInProgress } from '../mr.js';
-import { checkSuggestionSend, removeSuggestion, sendShownSuggestion, storeSuggestion } from '../planner.js';
 import { buildPatch, changedFilesSection, fileChanges, iterationDelta, notificationLine, type Patch, treeChanges } from '../patch.js';
 import { factoryPrompt, iterationCost, quickFixNote, roundUsd } from '../prompts.js';
 import { quickFixBaseline, quickFixRecord, withoutQuickFix } from '../quick-fix.js';
@@ -577,31 +576,6 @@ export class TurnsPart {
     return this.#peers.control.request(workspaceName, ticket, { kind: 'say', message }) as Promise<{ state: JobState; queued: boolean }>;
   }
 
-  // Send of the planner's suggestion on the dashboard: the note the page showed (sha256), sent
-  // verbatim through say as the User's own message (on a handed_over job, Ask for changes). The check,
-  // the say and the file's removal are one step under the suggestion's lock (sendShownSuggestion), so
-  // a note the planner replaces or the User dismisses meanwhile is never sent. Refused without sending
-  // when no suggestion is shown (no_suggestion: none, a job that does not wait for the User, an older
-  // iteration's) and when the shown one is not the page's (suggestion_changed).
-  sendSuggestion(workspaceName: string, ticket: string, sha256: string): Promise<{ state: JobState; queued: boolean }> {
-    return sendShownSuggestion(this.#store.jobs, workspaceName, ticket, sha256, () => this.#store.job(workspaceName, ticket), (note) => this.say(workspaceName, ticket, note));
-  }
-
-  // Dismiss of the planner's suggestion: its file removed; whether there was one. Its check runs under
-  // the decision lock first in the file's section, before anything is removed (#guarded).
-  dismissSuggestion(workspaceName: string, ticket: string): Promise<{ dismissed: boolean }> {
-    return this.#guarded(workspaceName, ticket, async (read) => {
-      await this.#store.job(workspaceName, ticket);
-      return { dismissed: await removeSuggestion(this.#store.jobs, workspaceName, ticket, async () => void (await read())) };
-    });
-  }
-
-  // The planner's suggestion stored (MCP's suggest_changes, src/planner.ts's storeSuggestion), its
-  // job read under the decision lock (#guarded): check and write serialized with a staging.
-  suggestChanges(workspaceName: string, ticket: string, note: string): Promise<{ stored: true; sha256: string }> {
-    return this.#guarded(workspaceName, ticket, (read) => storeSuggestion({ dir: (workspace, id) => this.#store.jobs.dir(workspace, id), read: () => read() }, workspaceName, ticket, note));
-  }
-
   // A change sf serve makes to the job's files outside its runner, which the operation lock cannot
   // hold (the file's serialized section is held by a Send while it takes that lock and waits for the
   // runner). Refused first, before any effect, while a workflow decision of the job's run is pending
@@ -714,10 +688,8 @@ export class TurnsPart {
         this.checkQuickFix(job, message);
       } else {
         this.checkSay(job, message);
-        // The planner's note or the last review's comments a Send is sending go only while the job
-        // still waits for the User at the iteration the Send checked: a message that came first may
-        // have moved it on.
-        await checkSuggestionSend(this.#store.jobs, job, message);
+        // The last review's comments a Send is sending go only while the job still waits for the
+        // User at the iteration the Send checked: a message that came first may have moved it on.
         await checkLastReviewSend(this.#store.jobs, job, message);
         // Go on at a guarded launch's hold of a review round runs that round again (agent-holds.ts).
         const rerun = atHeldStep(job) ? await rerunHeldRound(this.#holdPorts(), (next) => this.#peers.reviews.startReview(next), job, message) : undefined;

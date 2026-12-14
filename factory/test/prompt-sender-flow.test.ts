@@ -1,6 +1,6 @@
 // End-to-end tests of the prompt's sender through sf serve and the fake Claude Code: every prompt
 // event of events.jsonl records who sent it (by), as it is written. The user's own words and what
-// the user chose to send (sf say, a quick fix, the planner note's Send, the last review's Send, a
+// the user chose to send (sf say, a quick fix, a message from the job page, the last review's Send, a
 // Resume with a message) are 'user', and only they are the user's messages (jobUserMessages); every
 // prompt the factory builds on its own (the first prompt, a turn-limit continuation, a Resume
 // without a message, a fresh fix round, the MR prompt, a conflict prompt) is 'factory'.
@@ -132,7 +132,7 @@ test('a Resume with a message into a new session, after rule blocks from an AGEN
   }
 });
 
-test('a quick fix, the planner note\'s Send and the last review\'s Send are recorded by: user, and are the user\'s messages', TIMEOUT, async () => {
+test('a quick fix, a message from the job page and the last review\'s Send are recorded by: user, and are the user\'s messages', TIMEOUT, async () => {
   const env = await newEnv('sender-user');
   const repo = await newRepo(env, 'sender-user-repo', false);
   await putTask(env, repo, 'S-2', 'Senders');
@@ -153,8 +153,8 @@ test('a quick fix, the planner note\'s Send and the last review\'s Send are reco
     await waitFor(served, 'S-2', 'ready_for_human_review', 2);
 
     const note = 'Keep the README line.';
-    const suggested = await call(served, 'suggest_changes', { workspace: 'app', ticket: 'S-2', note });
-    const sent = await act(served.dashboard!, 'api/jobs/app/S-2/suggestion-send', { sha256: suggested.sha256 });
+    // The user's message from the job page's composer (the planner's note and its Send are gone: SF-427).
+    const sent = await act(served.dashboard!, 'api/jobs/app/S-2/say', { message: note });
     assert.equal(sent.status, 200, sent.body);
     await waitFor(served, 'S-2', 'awaiting_review', 3);
     await clean(served, 'S-2', 3);

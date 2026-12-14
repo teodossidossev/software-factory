@@ -50,7 +50,6 @@ const ACTION_LABELS: Readonly<Record<string, string>> = {
   handover: 'Hand over to my checkout', takeback: 'Take it back', 'handed-done': 'I opened the MR myself',
   'merged-archive': 'Merged — archive',
   'review-mr': 'Review the MR and push',
-  'suggestion-send': 'Send', 'suggestion-dismiss': 'Dismiss',
 };
 const PENDING_REASONS: Readonly<Record<string, string>> = {
   accept: 'the override was requested; waiting for its outcome.',
@@ -72,8 +71,6 @@ const PENDING_REASONS: Readonly<Record<string, string>> = {
   takeback: 'Take it back was requested; waiting for its outcome.',
   'handed-done': 'origin is being asked for your push.',
   'merged-archive': 'marking it merged and archiving; waiting for its outcome.',
-  'suggestion-send': 'the planner\'s suggestion is being sent.',
-  'suggestion-dismiss': 'the planner\'s suggestion is being dismissed.',
 };
 const PENDING_TEXT: Readonly<Record<string, string>> = {
   accept: 'Accepting over the gate…',
@@ -95,8 +92,6 @@ const PENDING_TEXT: Readonly<Record<string, string>> = {
   takeback: 'Taking the branch back from your checkout…',
   'handed-done': 'Asking origin for your push…',
   'merged-archive': 'Marking it merged and archiving…',
-  'suggestion-send': 'Sending the planner\'s suggestion…',
-  'suggestion-dismiss': 'Dismissing the planner\'s suggestion…',
 };
 // The actions whose button confirms in place, with its title: the first click arms it (state.armed),
 // a second click runs it; ARM_MS after the first click it is disarmed. No browser confirm().
@@ -155,6 +150,11 @@ interface TicketPageState {
   copied: string | null;
   imageStatus: string | null;
   uploading: number;
+  // Whether the Ticket ▾ menu is open, the folds opened by the user (Details, the first message, …)
+  // and the screenshot shown whole in its dialog (its name), null without one.
+  menu: boolean;
+  open: Set<string>;
+  viewing: string | null;
 }
 interface PageState {
   jobs: JobRow[];
@@ -187,7 +187,7 @@ interface PageState {
   tickets: TicketRow[] | null;
   archived: ArchivedRow[];
   setupPending: Set<string>;
-  ticketConfirm: { action: string; key: string; row: ConfirmedTicket } | null;
+  ticketConfirm: { action: TicketConfirmAction; key: string; row: ConfirmedTicket } | null;
   filter: string;
   search: string;
   found: { workspace: string; q: string; data: LandingSearch } | null;
@@ -330,7 +330,7 @@ const state: PageState = {
   // The planned ticket page: the ticket shown, its page payload, its check as last read,
   // a read's error, the read under way, the editor (kept across redraws) and the Copy's outcome;
   // the ticket whose Start answered before its job reached the board (the page moves to the job).
-  tk: { key: null, data: null, check: null, error: null, load: null, textarea: null, copied: null, imageStatus: null, uploading: 0 },
+  tk: { key: null, data: null, check: null, error: null, load: null, textarea: null, copied: null, imageStatus: null, uploading: 0, menu: false, open: new Set(), viewing: null },
   goAfterStart: null,
   // New ticket's images, in paste order: each file, the extension of its real type and its
   // blob: URL for the thumbnail.
@@ -562,12 +562,12 @@ function mrFoundText(result: ActionResult): string {
     : `Found by branch ${String(result.branch)}${count > 1 ? ` (newest of ${count} open)` : ''}.`;
 }
 
-// Keeps what a Refresh MR status answered for the job: the host's status, and the merge request a
-// lookup by the branch found (null: none) with its line.
-function noteMrRead(key: string, read: ActionResult): void {
-  state.mrFound.set(key, { number: read.mr?.number ?? null, line: mrFoundText(read) });
+// Keeps what a Refresh MR status answered for the job's run that asked (by "<key>@<created_at>": a
+// later run never reads it): the host's status, and the merge request the branch lookup found (null: none) with its line.
+function noteMrRead(key: string, run: string, read: ActionResult): void {
+  state.mrFound.set(`${key}@${run}`, { number: read.mr?.number ?? null, line: mrFoundText(read) });
   if (read.status !== null && typeof read.status === 'object') {
-    state.mrStatus.set(key, read.status);
+    state.mrStatus.set(`${key}@${run}`, read.status);
   }
 }
 
@@ -575,8 +575,8 @@ function noteMrRead(key: string, read: ActionResult): void {
 // the job shows now (the same number and state: after a merge, a close or a new merge request it
 // stays hidden), after the line of the lookup that found it; a lookup that found none, alone.
 function mrReadLines(job: JobRow): string[] {
-  const read = state.mrStatus.get(keyOf(job));
-  const found = state.mrFound.get(keyOf(job));
+  const read = state.mrStatus.get(`${keyOf(job)}@${job.created_at}`);
+  const found = state.mrFound.get(`${keyOf(job)}@${job.created_at}`);
   if (job.mr === null || job.mr === undefined || typeof job.mr !== 'object') {
     return found?.number === null ? [found.line] : [];
   }

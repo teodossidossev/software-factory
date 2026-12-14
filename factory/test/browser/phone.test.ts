@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import { explanationPath } from '../../src/explain.js';
 import { loadRegistry, saveRegistry } from '../../src/registry.js';
-import { browserTest, eventually, type Fixture, JOBS, MR_TITLE, PLANNED, WS } from './support.js';
+import { browserTest, eventually, type Fixture, JOBS, MR_TEXT, MR_TITLE, PLANNED, WS } from './support.js';
 
 // The document and each element the selectors match that scrolls sideways, and each selector that
 // matches nothing: [] when nothing does.
@@ -60,10 +60,14 @@ for (const width of [360, 390, 768] as const) {
 
     await fx.open(`${WS}/${JOBS.ready}/mr`);
     await eventually(() => fx.page.locator('#mrTitle').inputValue(), MR_TITLE);
-    assert.deepEqual(await sideScroll(fx, ['#job', '#jhead', '#scrMr .form2', '#scrMr .mrbar']), []);
+    assert.deepEqual(await sideScroll(fx, ['#job', '#jhead', '#scrMr .form2', '#mrMain', '#mrSide', '#mrActions']), []);
+    // One column: the side panel under the text, as wide.
+    const [text, side] = [await box(fx, '#mrMain'), await box(fx, '#mrSide')];
+    assert.ok(side.y >= text.y + text.height, `side under the text: ${text.y}+${text.height} and ${side.y}`);
+    assert.ok(Math.abs(side.x - text.x) < 1, `same left: ${text.x} and ${side.x}`);
 
     await fx.open(`${WS}/${PLANNED.unqueued}/ticket`);
-    await fx.page.locator('#ticket .card2').filter({ has: fx.page.locator('h3', { hasText: 'Task file' }) }).getByRole('tab', { name: 'Edit' }).waitFor();
+    await fx.page.locator('#ticket .card2').filter({ has: fx.page.locator('h3', { hasText: 'The Task' }) }).getByRole('tab', { name: 'Edit' }).waitFor();
     assert.deepEqual(await sideScroll(fx, ['#ticket', '#ticket .jhead', '#ticket .form2']), []);
   });
 }
@@ -350,7 +354,7 @@ browserTest('phone (SF-119): the viewport meta lets the page use the whole scree
 });
 
 for (const width of [360, 390] as const) {
-  browserTest(`phone (SF-119): at ${width} px the hand-over panel fits the screen with 44 px buttons`, async (fx) => {
+  browserTest(`phone (SF-119): at ${width} px the hand-over panel and the handed-over job's Merge request screen fit the screen with 44 px buttons, its hand-over actions kept`, async (fx) => {
     // The handed-over job as SF-107's test in job-page.test.ts creates it.
     const ticket = 'SF-H1';
     const ready = (await fx.jobs.read(WS, JOBS.ready))!;
@@ -362,16 +366,25 @@ for (const width of [360, 390] as const) {
         at: '2026-11-01T10:40:00.000Z', checked_at: null, step: null,
       },
     });
+    await fx.jobs.writeMrText(WS, ticket, `${MR_TEXT}\n`);
     fx.actions.mrHost = { host: 'github', reason: null } as typeof fx.actions.mrHost;
     await fx.page.setViewportSize({ width, height: 800 });
     await fx.open(`${WS}/${ticket}`);
-    await eventually(() => fx.page.locator('#handover-panel .ho-path').count(), 2);
-    const low = await fx.page.locator('#handover-panel .btn').evaluateAll((nodes) => nodes
+    await fx.page.locator('#handover-panel .ho-next').waitFor();
+    const low = (selector: string) => fx.page.locator(selector).evaluateAll((nodes) => nodes
       .filter((node) => (node as HTMLElement).offsetParent !== null)
       .map((node) => ({ text: (node as HTMLElement).innerText.trim(), height: node.getBoundingClientRect().height }))
       .filter((button) => button.height < 44));
-    assert.deepEqual(low, []);
+    assert.deepEqual(await low('#handover-panel .btn'), []);
     assert.deepEqual(await sideScroll(fx, ['#job', '#jhead', '#composer', '#handover-panel']), []);
+
+    // The panel leads to the Merge request screen, which keeps the hand-over's actions.
+    await fx.page.locator('#handover-panel').getByRole('button', { name: 'View merge request' }).click();
+    await fx.page.locator('#mrActions').waitFor();
+    assert.equal(new URL(fx.page.url()).hash, `#${WS}/${ticket}/mr`);
+    assert.deepEqual(await fx.page.locator('#mrActions .mr-act .btn').allInnerTexts(), ['Open merge request', 'I opened the MR', 'Refresh MR status', 'Merged — archive']);
+    assert.deepEqual(await low('#mrActions .btn'), []);
+    assert.deepEqual(await sideScroll(fx, ['#job', '#jhead', '#scrMr .form2', '#mrMain', '#mrSide', '#mrActions']), []);
   });
 }
 

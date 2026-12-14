@@ -2,7 +2,8 @@
 // test/support/fake-dom.ts: the action matrix per state, the confirmations (cancel, discard, double
 // submission), the say draft rules, the outcome texts and what happens when the selection changes
 // while a request is out. The job opens as its full page (the URL's #<ws>/<ticket> or its card,
-// SF-077) and its actions are the composer's buttons (SF-078); the board itself is tested in
+// SF-077) and its actions are the composer's buttons (SF-078), approve the Merge request screen's
+// Push branch only (the screen is in job-delivery.js); the board itself is tested in
 // dashboard-board-client.test.ts, the job page's header and screens in
 // dashboard-job-client.test.ts, its Stream and composer in dashboard-stream-client.test.ts. These
 // are script checks, not browser acceptance: the manual steps are in factory/README.md.
@@ -39,9 +40,18 @@ function job(shape: JobShape) {
   });
 }
 
+// The job has its MR text: approve (Push branch only) is the Merge request screen's.
 function detail(shape: JobShape) {
-  return servedDetail({ job: job(shape), iterations: [], mr: false, history: [{ ts: '2026-11-01T10:00:00.000Z', from: null, to: 'starting' }] });
+  return servedDetail({ job: job(shape), iterations: [], mr: true, history: [{ ts: '2026-11-01T10:00:00.000Z', from: null, to: 'starting' }] });
 }
+
+// The MR text as mr-view answers it (src/execution/shared.ts MrView): valid, editable, no problem.
+const MR_VIEW = {
+  title: 'feat(T-1): Demo', body: '## What\nIt.', factory: { title: 'feat(T-1): Demo', body: '## What\nIt.' }, edited: false, factory_new_at: null, branch: 'T-1-demo', base: 'main',
+  branch_editable: true, branch_reason: null, base_editable: true, base_reason: null, problems: [], pushed: false, pushed_at: null, editable: true, readonly_reason: null,
+  target: { host: null, repository: null }, rules: { commit_types: ['feat'], max_header_chars: 72, required_headings: [], manual_claim: { source: '^$', flags: '' } },
+  commit: null, commit_differs: false, notes: '',
+};
 
 // A is the job the user acts on: ready_for_human_review, the branch prepared at Clean.
 const A = { workspace: 'app', ticket: 'T-1', state: 'ready_for_human_review', updated_at: '2026-11-01T10:05:00.000Z' };
@@ -54,11 +64,14 @@ async function openPage(states: Record<string, JobShape> = { 'app/T-1': A, 'app/
     if (path === 'api/jobs') {
       return { jobs: Object.values(states).map(job) };
     }
+    if (/^api\/jobs\/[^/]+\/[^/]+\/mr-view$/.test(path)) {
+      return MR_VIEW;
+    }
     const match = /^api\/jobs\/([^/]+)\/([^/]+)$/.exec(path);
     return match && !hold.on ? detail(states[`${match[1]}/${match[2]}`]!) : undefined;
   });
-  // The job in the URL opens as its page once the jobs are loaded.
-  page.location.hash = '#app/T-1';
+  // The job in the URL opens as its page, on its Merge request screen (approve's), once the jobs are loaded.
+  page.location.hash = '#app/T-1/mr';
   page.document.dispatch('DOMContentLoaded');
   await page.flush();
   const stream = page.streams.at(-1)!;
@@ -92,6 +105,16 @@ const reasonOf = (page: Page, id: string): string => {
   return node === null ? 'not shown' : (node.getAttribute('title') ?? '');
 };
 const send = (page: Page): void => control(page, 'say-button').click();
+// Approve: the Merge request screen's Push branch only (the jobs have no Git host to open a merge
+// request on); its button, the screen shown first when another one shows (its tab).
+const APPROVE = 'mr-push-button';
+function approveOf(page: Page): FakeElement {
+  const tab = page.$('jhead').querySelectorAll('button').find((node) => node.dataset.goto === 'mr');
+  if (tab !== undefined && page.$('scrMr').hidden) {
+    tab.click();
+  }
+  return control(page, APPROVE);
+}
 // The key in the job page's header.
 const headKey = (page: Page): string => ((page.$('jhead').children[1] as FakeElement).children[0] as FakeElement).textContent;
 
@@ -103,7 +126,7 @@ async function sendDraft(page: Page, text: string): Promise<void> {
 }
 
 function assertControls(page: Page, label: string, approve: boolean, abort: boolean, sendOn: boolean): void {
-  assert.deepEqual([!control(page, 'approve-button').disabled, !control(page, 'job-abort').disabled, !control(page, 'say-button').disabled], [approve, abort, sendOn], label);
+  assert.deepEqual([!approveOf(page).disabled, !control(page, 'job-abort').disabled, !control(page, 'say-button').disabled], [approve, abort, sendOn], label);
 }
 
 // The card of a job on the board: a click opens the job's page.
@@ -143,12 +166,12 @@ test('client: the controls follow the state matrix and the pending action', asyn
     page.$('msg').value = 'draft';
     page.$('msg').dispatch('input');
     const label = `${state}/${attempts}/${JSON.stringify(extra ?? {})}`;
-    assert.equal(!control(page, 'approve-button').disabled, approve, `approve ${label}`);
+    assert.equal(!approveOf(page).disabled, approve, `approve ${label}`);
     assert.equal(!control(page, 'job-abort').disabled, abort, `abort ${label}`);
     assert.equal(!page.$('msg').disabled, box, `message box ${label}`);
     assert.equal(!control(page, 'say-button').disabled, say, `say button ${label}`);
     // An action off has its reason as its title, or is not shown.
-    assert.equal(reasonOf(page, 'approve-button') !== '', !approve, label);
+    assert.equal(reasonOf(page, APPROVE) !== '', !approve, label);
     assert.equal(reasonOf(page, 'job-abort') !== '', !abort, label);
     assert.equal(reasonOf(page, 'say-button') !== '', !say, label);
   }
@@ -161,25 +184,25 @@ test('client: the controls follow the state matrix and the pending action', asyn
   }
   // The reason names the rule for a failed push without a prepared branch; Send off says why.
   stream.emit('job', detail({ ...A, state: 'needs_human', error: { code: 'mr_push_failed', message: 'rejected' } }));
-  assert.equal(reasonOf(page, 'approve-button'), 'approve pushes a branch prepared at Clean; this job has none yet.');
+  assert.equal(reasonOf(page, APPROVE), 'approve pushes a branch prepared at Clean; this job has none yet.');
   stream.emit('job', detail(A));
   page.$('msg').value = '';
   page.$('msg').dispatch('input');
   assert.equal(reasonOf(page, 'say-button'), 'write a message first.');
   // While approve is pending, approve is off with its own reason and abort stays on.
   stream.emit('job', detail(A));
-  control(page, 'approve-button').click();
+  approveOf(page).click();
   page.$('confirm-ok').click();
   await page.flush();
   assert.equal(posts(page).length, 1);
-  assert.equal(control(page, 'approve-button').disabled, true);
-  assert.match(reasonOf(page, 'approve-button'), /^the push was requested/);
+  assert.equal(approveOf(page).disabled, true);
+  assert.match(reasonOf(page, APPROVE), /^the push was requested/);
   assert.equal(control(page, 'job-abort').disabled, false);
   assert.match(status(page), /^Pushing the branch…/);
   assert.equal(page.$('action-status').className, 'status pending');
   // A state change meanwhile keeps the pending rule.
   stream.emit('job', detail({ ...A, state: 'preparing_mr', mr_attempts: 1 }));
-  assert.equal(control(page, 'approve-button').disabled, true);
+  assert.equal(approveOf(page).disabled, true);
   assert.equal(control(page, 'job-abort').disabled, false);
   assert.equal(page.$('msg').disabled, true);
 });
@@ -187,7 +210,7 @@ test('client: the controls follow the state matrix and the pending action', asyn
 test('client: approve and abort need a confirmation that names the job; cancel sends nothing; one request per confirmation', async () => {
   const page = await openPage();
   assert.equal(page.$('confirm').hidden, true);
-  control(page, 'approve-button').click();
+  approveOf(page).click();
   assert.equal(page.$('confirm').hidden, false);
   assert.equal(page.$('confirm-title').textContent, 'Approve app/T-1?');
   assert.match(page.$('confirm-text').textContent, /Pushes branch T-1-demo to origin.*prepared at Clean, rebased onto main/);
@@ -197,18 +220,18 @@ test('client: approve and abort need a confirmation that names the job; cancel s
   assert.equal(page.$('confirm-ok').textContent, 'Approve: push the branch');
   assert.equal(page.document.activeElement, page.$('confirm-cancel'));
   // Both action buttons are off while the confirmation is open: no retargeting.
-  assert.equal(control(page, 'approve-button').disabled, true);
+  assert.equal(approveOf(page).disabled, true);
   assert.equal(control(page, 'job-abort').disabled, true);
   page.$('confirm-cancel').click();
   assert.equal(page.$('confirm').hidden, true);
   assert.equal(posts(page).length, 0);
-  assert.equal(control(page, 'approve-button').disabled, false);
-  control(page, 'approve-button').click();
+  assert.equal(approveOf(page).disabled, false);
+  approveOf(page).click();
   page.$('confirm').dispatch('keydown', { key: 'Escape' });
   assert.equal(page.$('confirm').hidden, true);
   assert.equal(posts(page).length, 0);
 
-  control(page, 'approve-button').click();
+  approveOf(page).click();
   page.$('confirm-ok').click();
   page.$('confirm-ok').click();
   await page.flush();
@@ -217,7 +240,7 @@ test('client: approve and abort need a confirmation that names the job; cancel s
   assert.deepEqual([request!.path, request!.body, request!.headers['content-type']], ['api/jobs/app/T-1/approve', '{}', 'application/json']);
   assert.equal(page.$('confirm').hidden, true);
   // A second click while pending opens nothing and sends nothing.
-  control(page, 'approve-button').click();
+  approveOf(page).click();
   assert.equal(page.$('confirm').hidden, true);
   assert.equal(posts(page).length, 1);
 
@@ -229,7 +252,7 @@ test('client: approve and abort need a confirmation that names the job; cancel s
   assert.equal(status(page), 'Pushed T-1-demo. feat(T-1): Demo Merge request: https://example.invalid/compare/main...T-1-demo');
   assert.equal(page.$('action-status').all().length, 0);
   assert.ok(page.requests.slice(before).some((entry) => entry.method === 'GET' && entry.path === 'api/jobs/app/T-1'));
-  assert.equal(control(page, 'approve-button').disabled, false);
+  assert.equal(approveOf(page).disabled, false);
 
   // Every other outcome is reported as what it is, never as a success; nothing becomes an element.
   const outcomes: Array<[Record<string, unknown>, RegExp, string]> = [
@@ -239,7 +262,7 @@ test('client: approve and abort need a confirmation that names the job; cancel s
     [{ state: 'aborted', branch: 'T-1-demo' }, /^Not pushed: the job is aborted\./, 'warn'],
   ];
   for (const [result, expected, level] of outcomes) {
-    control(page, 'approve-button').click();
+    approveOf(page).click();
     page.$('confirm-ok').click();
     await page.flush();
     posts(page).at(-1)!.respond(200, { ok: true, result });
@@ -249,21 +272,22 @@ test('client: approve and abort need a confirmation that names the job; cancel s
     assert.equal(page.$('action-status').all().length, 0, JSON.stringify(result));
   }
   // A refusal shows its code and message; a network failure says the outcome is unknown.
-  control(page, 'approve-button').click();
+  approveOf(page).click();
   page.$('confirm-ok').click();
   await page.flush();
   posts(page).at(-1)!.respond(409, { ok: false, error: { code: 'turn_running', message: 'A turn of the Implementer is running; wait for it to end.' } });
   await page.flush();
   assert.equal(status(page), 'turn_running: A turn of the Implementer is running; wait for it to end.');
-  control(page, 'approve-button').click();
+  approveOf(page).click();
   page.$('confirm-ok').click();
   await page.flush();
   posts(page).at(-1)!.fail();
   await page.flush();
   assert.match(status(page), /^The request failed \(Failed to fetch\)\. Its outcome is unknown: it may have taken effect\. The state shown is current/);
-  assert.equal(page.requests.at(-1)!.path, 'api/jobs/app/T-1');
+  // The state is read again (the Merge request screen then reads its text as well).
+  assert.equal(page.requests.filter((request) => !request.path.endsWith('/mr-view')).at(-1)!.path, 'api/jobs/app/T-1');
   // An answer that is not the factory's JSON (a rotated token's empty 404) is a definite refusal.
-  control(page, 'approve-button').click();
+  approveOf(page).click();
   page.$('confirm-ok').click();
   await page.flush();
   posts(page).at(-1)!.respond(404, '');
@@ -409,7 +433,7 @@ test('client: switching jobs keeps drafts and outcomes per job, closes a confirm
   assert.equal(page.$('confirm').hidden, true);
   assert.equal(posts(page).length, 0);
   assert.equal(input.value, '');
-  assert.equal(control(page, 'approve-button').disabled, true);
+  assert.equal(approveOf(page).disabled, true);
   assert.equal(control(page, 'job-abort').disabled, true);
   assert.equal(input.disabled, true);
   assert.deepEqual([page.$('acts').children.length, page.$('composer-sentence').textContent], [0, 'Loading the job…']);
@@ -417,7 +441,7 @@ test('client: switching jobs keeps drafts and outcomes per job, closes a confirm
   assert.ok(streamB.url.includes('job=app%2FT-2'));
   streamB.emit('job', detail(B));
   assert.equal(headKey(page), 'T-2');
-  assert.equal(control(page, 'approve-button').disabled, true);
+  assert.equal(approveOf(page).disabled, true);
   assert.equal(control(page, 'job-abort').disabled, false);
   assert.equal(input.disabled, false);
   // A late detail on A's old stream changes nothing.
@@ -455,7 +479,7 @@ test('client: switching jobs keeps drafts and outcomes per job, closes a confirm
   assert.equal(control(page, 'say-button').disabled, true);
 
   // An approve for A answered after switching to B leaves B's controls and status alone.
-  control(page, 'approve-button').click();
+  approveOf(page).click();
   page.$('confirm-ok').click();
   await page.flush();
   await selectJob(page, 'app/T-2');
@@ -464,7 +488,7 @@ test('client: switching jobs keeps drafts and outcomes per job, closes a confirm
   await page.flush();
   assert.equal(status(page), '');
   assert.equal(control(page, 'job-abort').disabled, false);
-  assert.equal(control(page, 'approve-button').disabled, true);
+  assert.equal(approveOf(page).disabled, true);
   await selectJob(page, 'app/T-1');
   assert.match(status(page), /^Not pushed: the push failed \(mr_push_failed: rejected\)/);
   // The refresh after the answer was for A; it never rendered into B.
@@ -534,7 +558,7 @@ test('client: after an unknown outcome the controls wait for a current state; a 
   assert.equal(refreshes(page).length, 1);
   assertControls(page, 'refreshing', false, false, false);
   send(page);
-  control(page, 'approve-button').click();
+  approveOf(page).click();
   await page.flush();
   assert.equal(posts(page).length, 1);
   assert.equal(page.$('confirm').hidden, true);
@@ -605,7 +629,7 @@ test('client: an unknown outcome keeps abort for a known preparation, closes a s
   const stream = page.streams.at(-1)!;
 
   // A plain refresh is out when the unknown outcome arrives; its late answer proves nothing.
-  control(page, 'approve-button').click();
+  approveOf(page).click();
   page.$('confirm-ok').click();
   await page.flush();
   posts(page)[0]!.respond(409, { ok: false, error: { code: 'turn_running', message: 'busy' } });
@@ -628,7 +652,7 @@ test('client: an unknown outcome keeps abort for a known preparation, closes a s
 
   // An approve is out and a say fails: approve stays pending, abort stays on, an open abort
   // confirmation stays, and it can be sent.
-  control(page, 'approve-button').click();
+  approveOf(page).click();
   page.$('confirm-ok').click();
   await page.flush();
   send(page);
@@ -660,7 +684,7 @@ test('client: an unknown outcome keeps abort for a known preparation, closes a s
   }
   await page.flush();
   const before = refreshes(page).length;
-  control(page, 'approve-button').click();
+  approveOf(page).click();
   page.$('confirm-ok').click();
   await page.flush();
   posts(page).at(-1)!.fail();
@@ -669,14 +693,14 @@ test('client: an unknown outcome keeps abort for a known preparation, closes a s
   assertControls(page, 'approve lost', false, false, false);
   stream.emit('job', detail({ ...A, state: 'preparing_mr', mr_attempts: 1 }));
   assert.equal(control(page, 'job-abort').disabled, false);
-  assert.equal(control(page, 'approve-button').disabled, true);
+  assert.equal(approveOf(page).disabled, true);
 });
 
 test('client: the hold has no way around it: an open confirmation closes when it stops being allowed, a later unknown outcome keeps it, a hung read ends', async () => {
   const hold = { on: true };
   const page = await openPage(undefined, hold);
   // Approve out, abort confirmation open, a say fails: abort is kept for the preparation...
-  control(page, 'approve-button').click();
+  approveOf(page).click();
   page.$('confirm-ok').click();
   await page.flush();
   await sendDraft(page, 'x');
@@ -697,7 +721,7 @@ test('client: the hold has no way around it: an open confirmation closes when it
   await page.flush();
 
   // A later unknown outcome overtakes the read of an earlier one.
-  control(page, 'approve-button').click();
+  approveOf(page).click();
   page.$('confirm-ok').click();
   await page.flush();
   send(page);

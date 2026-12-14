@@ -102,8 +102,8 @@ test('statusOf maps each code as the dashboard did before SF-139; any other code
     attachment_type: 400, attachment_too_large: 413, attachment_limit: 409, attachment_missing: 400, attachment_invalid: 409,
     // A Start or Restart whose rule files do not fit SF_RULES_MAX_BYTES.
     rules_over_budget: 409,
-    // SF-208: the planner's suggestion and the planning chat link.
-    no_suggestion: 409, suggestion_changed: 409, invalid_chat_link: 400,
+    // The planning chat link (SF-208; the planner's suggestion and its codes are gone: SF-427).
+    invalid_chat_link: 400,
     // The ticket's planner session: a start under way and the planning copy's refusals.
     planner_starting: 409, planning_copy_missing: 409, planning_copy_unsafe: 409, planning_copy_untrusted: 409,
     // New ticket's issue read: its refusals.
@@ -122,6 +122,8 @@ test('statusOf maps each code as the dashboard did before SF-139; any other code
     assert.equal(statusOf(code), status, code);
     assert.equal(statusOf(code, 409), status, code);
   }
+  // SF-427: the planner's suggestion codes are gone, so they take the fallback.
+  assert.deepEqual([statusOf('no_suggestion'), statusOf('suggestion_changed')], [500, 500]);
   // The update gate's code is update.ts's.
   assert.equal(statusOf(UPDATE_IN_PROGRESS), 409);
   // A quick fix without a commit to measure against is a conflict, not the fallback's 500.

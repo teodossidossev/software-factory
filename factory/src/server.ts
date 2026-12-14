@@ -3,13 +3,12 @@
 // guide, read_file, search, write_task, task_check (the last Task check of the current Task
 // file; checked automatically after write_task), queue_list and queue_add (the
 // run queue), read_attachment (a ticket's image as MCP image content), and, while a job waits for
-// the user, read_job (its Report and reviews, real paths replaced) and suggest_changes (one note
-// the user sends or dismisses on the dashboard; src/planner.ts). It
+// the user, read_job (its Report and reviews, real paths replaced; src/planner.ts). It
 // listens on loopback only and answers only a request with the MCP token of the state directory:
 // in the path, /mcp/<token>, or as Authorization: Bearer <token> on /mcp, read from the
 // token file on every request. Jobs are started, reviewed and approved by the user (the
-// dashboard, the CLI) and the reviewers, never through this endpoint: suggest_changes only writes
-// its file, and only the user's Send gives the note to the Implementer.
+// dashboard, the CLI) and the reviewers, never through this endpoint: no tool of it gives the
+// Implementer a message.
 import { constants } from 'node:fs';
 import { lstat, mkdir, open, readFile, stat } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -28,7 +27,7 @@ import type { RunQueue } from './queue.js';
 import { DEPENDENCY_STATES } from './setup.js';
 import { stateDir, worktreeRoot } from './config.js';
 import { JOB_STATES } from './jobs.js';
-import { MAX_NOTE_CHARS, MAX_REPORT_BYTES, readJob, storeSuggestion } from './planner.js';
+import { MAX_REPORT_BYTES, readJob } from './planner.js';
 import { SEVERITIES } from './review.js';
 import { handbookSection } from './prompts.js';
 import { resolveWorkspace, WORKSPACE_NAME_DESCRIPTION, WORKSPACE_NAME_PATTERN } from './registry.js';
@@ -451,19 +450,15 @@ function jobWorktreeRoot(): string | undefined {
 }
 
 // execution: only its JobStore, for write_task's guard against replacing the Task file of a live job,
-// read_job's reads and suggest_changes' file.
-// onSuggested: called after suggest_changes stored a note, so the open pages get the job again.
+// and read_job's reads.
 // history: the tickets' history, where write_task records "written"; none records nothing.
 // queue: the run queue; without it queue_list and queue_add answer queue_unavailable.
 // auto: the automatic Task checks; without it write_task triggers none (check: off), task_check's pending is false. Server: the SDK's McpServer, loaded by startServer.
-// What the endpoint uses of sf serve's Execution: the job store, and suggest_changes' store, which
-// a pending workflow decision refuses (Execution.suggestChanges; absent in an Execution made by hand,
-// a test's: the note is stored directly).
-export type ServerExecution = Pick<Execution, 'jobs'> & Partial<Pick<Execution, 'suggestChanges'>>;
+// What the endpoint uses of sf serve's Execution: the job store.
+export type ServerExecution = Pick<Execution, 'jobs'>;
 
 function createMcpServer(
   Server: typeof McpServer, handbook: Handbook, version: string, execution: ServerExecution, checks: ServerChecks | undefined, history?: TicketHistory, queue?: ServerQueue, auto?: ServerAutoChecks,
-  onSuggested?: (workspace: string, ticket: string) => void,
 ): McpServer {
   const served = servedHandbook(handbook);
   const server = new Server({ name: SERVER_NAME, version }, { instructions: served.instructions });
@@ -783,40 +778,6 @@ function createMcpServer(
     },
   );
 
-  server.registerTool(
-    'suggest_changes',
-    {
-      title: 'Propose a change to the Implementer',
-      description:
-        'Stores one note to the Implementer for the ticket\'s job while the job waits for the user (needs_human, ready_for_human_review or handed_over), replacing any earlier one. ' +
-        'It starts nothing: the user reads the note on the dashboard and sends it (as their own message to the Implementer) or dismisses it; nothing runs until then. Write the note as ' +
-        `the user would, after you agreed on it with them; at most ${MAX_NOTE_CHARS} characters. Refused: no job (job_not_found), a job that does not wait for the user (invalid_state), ` +
-        'an empty note (invalid_content).',
-      inputSchema: z.strictObject({
-        workspace: workspaceName,
-        ticket: ticketKey,
-        // maxLength is published only: checkNote refuses an over-long note with invalid_content.
-        note: z.string().meta({ description: `The note to the Implementer, 1-${MAX_NOTE_CHARS} characters.`, maxLength: MAX_NOTE_CHARS }),
-      }),
-      outputSchema: z.object({ stored: z.literal(true), sha256: z.string() }),
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    },
-    async ({ workspace, ticket, note }) => {
-      try {
-        await resolveWorkspace(workspace);
-        const stored = execution.suggestChanges === undefined ? await storeSuggestion(execution.jobs, workspace, ticket, note) : await execution.suggestChanges(workspace, ticket, note);
-        try {
-          onSuggested?.(workspace, ticket);
-        } catch (error) {
-          console.error(error);
-        }
-        return toolResult({ ...stored });
-      } catch (error) {
-        return toolError(error);
-      }
-    },
-  );
-
   return server;
 }
 
@@ -854,15 +815,13 @@ function unauthorized(res: ServerResponse): void {
 
 // stateDir: where the MCP token is read, on every request (no cache: a rotated token counts at once); a file that cannot be
 // used refuses every request (fail closed). The planning method is read again before a request when skill-roles.json's mtime changed.
-// onSuggested: called once after each note suggest_changes stored (sf serve: the open pages get the job again).
 export async function startServer(
   port: number, stateDir: string, handbook: Handbook, version: string, execution: ServerExecution, checks?: ServerChecks, history?: TicketHistory, queue?: ServerQueue, auto?: ServerAutoChecks,
-  onSuggested?: (workspace: string, ticket: string) => void,
 ): Promise<RunningServer> {
   const [{ localhostHostValidation, localhostOriginValidation, toNodeHandler }, { createMcpHandler, McpServer }] = await Promise.all([import('@modelcontextprotocol/node'), import('@modelcontextprotocol/server')]);
   const rolesTime = async (): Promise<number | undefined> => (await stat(rolesFile(stateDir)).catch(() => undefined))?.mtimeMs;
   let [served, readAt] = [handbook, await rolesTime()];
-  const mcpHandler = createMcpHandler(() => createMcpServer(McpServer, served, version, execution, checks, history, queue, auto, onSuggested));
+  const mcpHandler = createMcpHandler(() => createMcpServer(McpServer, served, version, execution, checks, history, queue, auto));
   const nodeHandler = toNodeHandler(mcpHandler);
   const validateHost = localhostHostValidation();
   const validateOrigin = localhostOriginValidation();

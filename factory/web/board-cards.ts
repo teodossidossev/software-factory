@@ -134,7 +134,7 @@ function waitingAge(since: string): HTMLElement {
 }
 
 // The notices of a waiting job that apply: a refused hand-over, a changed Task file, the turn
-// limit, the planner's suggestion, the last review's comments.
+// limit, the last review's comments.
 function noticesOf(job: JobRow): HTMLElement[] {
   const notes: HTMLElement[] = [];
   const skipped = skippedNote(job).trim();
@@ -147,12 +147,6 @@ function noticesOf(job: JobRow): HTMLElement[] {
   if (typeof job.turn_limit === 'string') {
     notes.push(el('div', 'meta note', job.turn_limit));
   }
-  const suggestion = job.planner?.suggestion;
-  if (suggestion !== null && suggestion !== undefined && typeof suggestion.note === 'string') {
-    const note = el('div', 'meta note planner-clip', `The planner suggests changes: ${suggestion.note}`);
-    note.setAttribute('title', suggestion.note);
-    notes.push(note);
-  }
   return [...notes, ...lastReviewCardLine(job)];
 }
 
@@ -163,7 +157,7 @@ function nextStep(job: JobRow): { say: string; sayClass: string; action: HTMLEle
     return { say: 'Reviews are clean and the MR text is written.', sayClass: 'ready', action: button('btn primary small', 'Review', { open: key, screen: 'mr' }) };
   }
   if (job.state === 'handed_over') {
-    return { say: 'In your checkout. Review it there and push when you are ready.', sayClass: 'ready', action: button('btn primary small', 'Open the hand-over', { open: key, focus: 'handover' }) };
+    return { say: 'In your checkout. Review it there and push when you are ready.', sayClass: 'ready', action: button('btn primary small', 'View merge request', { open: key, screen: 'mr' }) };
   }
   if (RESTARTABLE.includes(job.state)) {
     const say = job.state === 'aborted' ? 'Aborted by you. The branch stays.' : `Failed${typeof job.error?.message === 'string' ? `: ${job.error.message}` : '.'}`;
@@ -172,8 +166,12 @@ function nextStep(job: JobRow): { say: string; sayClass: string; action: HTMLEle
   if (job.state === 'pushed') {
     return { say: 'Pushed and waiting for merge', sayClass: '', action: discussAction(job) };
   }
-  // A stop: a decision with findings to decide points at the stop block, any other at the box.
+  // A stop: a failed push points at the Merge request screen, which pushes again; a decision with
+  // findings to decide at the stop block, any other at the box.
   const stop = stopEntry(job.stop_code, job.error?.message);
+  if (job.stop_code === 'mr_push_failed' || job.stop_code === 'mr_push_protected') {
+    return { say: stop.reason, sayClass: 'err', action: button('btn primary small', 'View merge request', { open: key, screen: 'mr' }) };
+  }
   if (job.stop_kind === 'error') {
     return { say: stop.reason, sayClass: 'err', action: button('btn primary small', 'Restart or archive', { open: key, focus: 'composer' }) };
   }

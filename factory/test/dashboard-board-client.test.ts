@@ -372,14 +372,15 @@ test('board client: the job page\'s sentence of a job parked on a usage limit or
 
 test('board client: a Needs you card: the ring dot, how long it waits, what it waits for, the notices, and one button pointing where the next step is', async () => {
   const note = 'Keep the button,\nrename it.';
-  const planner = (owner: string, discuss: Record<string, unknown> | null, suggestion: unknown = null) => ({ planner: { owner, chat: null, discuss, suggestion } });
+  const planner = (owner: string, discuss: Record<string, unknown> | null, extra: Record<string, unknown> = {}) => ({ planner: { owner, chat: null, discuss, ...extra } });
   const turnLine = 'The Implementer reached the turn limit while making progress; the factory went on by itself (1 of 1).';
   const jobs = [
     job('C', 'needs_human', { error: { code: 'review_churn', message: 'x' }, stop: { items: [{}], saves_lines: null } }),
     job('M', 'needs_human', { error: { code: 'max_turns', message: 'x' }, turn_limit: turnLine }),
     job('E', 'needs_human', { error: { code: 'gate_failed', message: 'x' } }),
     job('Q', 'needs_human', { error: { code: 'implementer_question', message: 'x' } }),
-    job('S', 'needs_human', { error: { code: 'max_turns', message: 'x' }, ...planner('chatgpt', null, { note, sha256: 'a'.repeat(64), at: minutesAgo(2) }) }),
+    // A suggestion an older server still sent: the card draws nothing of it (SF-427).
+    job('S', 'needs_human', { error: { code: 'max_turns', message: 'x' }, ...planner('chatgpt', null, { suggestion: { note, sha256: 'a'.repeat(64), at: minutesAgo(2) } }) }),
     job('R', 'ready_for_human_review', { handoff_skipped: { message: 'The checkout has changes.' } }),
     job('H', 'handed_over', { prepared_commit: 'a'.repeat(40) }),
     job('F', 'failed', { error: { code: 'boom', message: 'it broke' } }),
@@ -404,7 +405,7 @@ test('board client: a Needs you card: the ring dot, how long it waits, what it w
   assert.deepEqual(next('app/E'), ['say err', 'Codex gate gave no verdict', ['Restart or archive'], { open: 'app/E', focus: 'composer', screen: undefined }]);
   assert.deepEqual(next('app/Q').slice(0, 3), ['say ask', 'The Implementer waits for your answer.', ['Open the decision']]);
   assert.deepEqual(next('app/R'), ['say ready', 'Reviews are clean and the MR text is written.', ['Review'], { open: 'app/R', focus: undefined, screen: 'mr' }]);
-  assert.deepEqual(next('app/H'), ['say ready', 'In your checkout. Review it there and push when you are ready.', ['Open the hand-over'], { open: 'app/H', focus: 'handover', screen: undefined }]);
+  assert.deepEqual(next('app/H'), ['say ready', 'In your checkout. Review it there and push when you are ready.', ['View merge request'], { open: 'app/H', focus: undefined, screen: 'mr' }]);
   assert.deepEqual(next('app/F'), ['say err', 'Failed: it broke', ['Restart or archive'], { open: 'app/F', focus: 'composer', screen: undefined }]);
   assert.deepEqual(next('app/X'), ['say err', 'Aborted by you. The branch stays.', ['Restart or archive'], { open: 'app/X', focus: 'composer', screen: undefined }]);
   assert.deepEqual(next('app/PC'), ['say', 'Pushed and waiting for merge', ['Discuss the result'], { open: 'app/PC', focus: 'planner', screen: undefined }]);
@@ -417,7 +418,7 @@ test('board client: a Needs you card: the ring dot, how long it waits, what it w
   const notes = (key: string): string[] => card(page, key).all().filter((element) => element.classList.contains('note')).map((element) => element.textContent);
   assert.deepEqual(notes('app/M'), [turnLine]);
   assert.deepEqual(notes('app/R'), ['Not handed over to your checkout: The checkout has changes.']);
-  assert.deepEqual([notes('app/S'), part(card(page, 'app/S'), 'planner-clip')!.getAttribute('title')], [[`The planner suggests changes: ${note}`], note]);
+  assert.deepEqual([notes('app/S'), part(card(page, 'app/S'), 'planner-clip'), card(page, 'app/S').textContent.includes(note)], [[], undefined, false]);
   assert.deepEqual([notes('app/PC'), notes('app/PK'), notes('app/C')], [['2 review comments not sent'], [], []]);
   // Pushed: the merge request's link and the ChatGPT link go where they point, not to the job.
   const pl = card(page, 'app/PL');
@@ -433,15 +434,15 @@ test('board client: a Needs you card: the ring dot, how long it waits, what it w
   await page.flush();
   assert.deepEqual([written, onJobPage(page)], [['copy me'], false]);
   assert.deepEqual(posts(page), []);
-  // Review opens the Merge request screen; the hand-over and Discuss the job page.
+  // Review and the hand-over's View merge request open the Merge request screen; Discuss the job page.
   button(card(page, 'app/R'), 'Review')!.click();
   await page.flush();
   assert.deepEqual([onJobPage(page), page.location.hash, page.$('scrMr').hidden], [true, '#app/R/mr', false]);
   page.key('Escape');
   page.key('Escape');
-  button(card(page, 'app/H'), 'Open the hand-over')!.click();
+  button(card(page, 'app/H'), 'View merge request')!.click();
   await page.flush();
-  assert.deepEqual([onJobPage(page), page.location.hash], [true, '#app/H']);
+  assert.deepEqual([onJobPage(page), page.location.hash, page.$('scrMr').hidden], [true, '#app/H/mr', false]);
   page.key('Escape');
   button(card(page, 'app/PC'), 'Discuss the result')!.click();
   await page.flush();
@@ -508,7 +509,7 @@ const STOP_CARDS: Array<[string, 'decision' | 'error', string, string, Record<st
   ['something_new', 'error', 'Stopped', 'Open the job'],
 ];
 
-test('board client: a stop for every stop code: on the board its reason, red only for an error, the code as a tag and Open the decision or Restart or archive; the Home\'s Decide card the same one button', async () => {
+test('board client: a stop for every stop code: on the board its reason, red only for an error, the code as a tag and Open the decision, Restart or archive, or View merge request after a push stop; the Home\'s Decide card the same one button', async () => {
   const jobs = STOP_CARDS.map(([code, , , , extra], index) => job(`N-${index}`, 'needs_human', { error: { code, message: `The ${code} message.\nMore.` }, ...(extra ?? {}) }));
   const page = await openBoard(jobs, []);
   STOP_CARDS.forEach(([code, kind, reason, , extra], index) => {
@@ -518,8 +519,11 @@ test('board client: a stop for every stop code: on the board its reason, red onl
     assert.deepEqual([say.textContent, say.className], [words, kind === 'decision' ? 'say ask' : 'say err'], code);
     assert.deepEqual(item.all().filter((element) => element.className === 'tag').map((element) => [element.textContent, element.getAttribute('title')]), [[code, 'error code']], code);
     const n = Array.isArray((extra?.stop as { items?: unknown[] } | undefined)?.items) ? (extra!.stop as { items: unknown[] }).items.length : 0;
-    const primary = buttons(item).filter((element) => element.classList.contains('btn')).map((element) => [element.textContent, element.className, element.dataset.focus]);
-    assert.deepEqual(primary, [kind === 'decision' ? ['Open the decision', 'btn primary small', n > 0 ? 'stop' : 'composer'] : ['Restart or archive', 'btn primary small', 'composer']], code);
+    const primary = buttons(item).filter((element) => element.classList.contains('btn')).map((element) => [element.textContent, element.className, element.dataset.focus, element.dataset.screen]);
+    // A failed or refused push points at the Merge request screen, which pushes again.
+    const pushStop = code === 'mr_push_failed' || code === 'mr_push_protected';
+    assert.deepEqual(primary, [pushStop ? ['View merge request', 'btn primary small', undefined, 'mr'] : kind === 'decision' ? ['Open the decision', 'btn primary small', n > 0 ? 'stop' : 'composer', undefined]
+      : ['Restart or archive', 'btn primary small', 'composer', undefined]], code);
     // A decision never shows red, "!" or "Stopped".
     if (kind === 'decision') {
       assert.doesNotMatch(item.textContent, /!|Stopped/, code);
@@ -1828,7 +1832,7 @@ test('board client: the Home groups what waits by the action it needs, oldest fi
   // One button each, where the next step is; the facts and notes of a card.
   const act = (key: string) => buttons(homeCard(page, key)).map((element) => [element.textContent, element.dataset.open, element.dataset.screen, element.dataset.focus]);
   assert.deepEqual(['app/R', 'web/H', 'app/X', 'app/N', 'app/P'].map(act), [
-    [['Review', 'app/R', 'mr', undefined]], [['Open the hand-over', 'web/H', undefined, 'handover']], [['Restart or archive', 'app/X', undefined, 'composer']],
+    [['Review', 'app/R', 'mr', undefined]], [['View merge request', 'web/H', 'mr', undefined]], [['Restart or archive', 'app/X', undefined, 'composer']],
     [['Open the decision', 'app/N', undefined, 'composer']], [['Resume', 'app/P', undefined, 'composer']],
   ]);
   const r = homeCard(page, 'app/R');

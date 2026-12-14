@@ -487,6 +487,8 @@ interface LandedRow {
   created_at: string;
   merged_at: string | null;
   landing: string | null;
+  // Whether the run's job directory is archived (LandingRow's); false for a run the board holds.
+  archived_run: boolean;
   job: JobRow | null;
 }
 
@@ -507,7 +509,7 @@ function landedRows(older: readonly LandingRow[] = []): LandedRow[] {
   for (const job of state.jobs.filter((entry) => isMerged(entry) && !landing.has(keyOf(entry)))) {
     const found = landings.find((row) => keyOf(row) === keyOf(job) && row.created_at === job.created_at);
     const merged = found?.merged_at ?? (hasMr(job) && job.mr.state === 'merged' && typeof job.mr.merged_at === 'string' ? job.mr.merged_at : null);
-    runs.push({ workspace: job.workspace, ticket: job.ticket, title: titleOf(job), created_at: job.created_at, merged_at: merged, landing: found?.landing ?? null, job });
+    runs.push({ workspace: job.workspace, ticket: job.ticket, title: titleOf(job), created_at: job.created_at, merged_at: merged, landing: found?.landing ?? null, archived_run: false, job });
   }
   for (const row of landings) {
     const live = jobByKey(keyOf(row));
@@ -533,7 +535,9 @@ const landedToday = (row: LandedRow): boolean => localDay(row.merged_at) === tod
 const newestFirst = (a: LandedRow, b: LandedRow): number => (b.merged_at ?? '').localeCompare(a.merged_at ?? '');
 
 // What a landed row opens: the job's Stream when the board has that run (data-open), else the
-// archived Task (data-task) when the archive has the ticket, else nothing (a plain row).
+// archived run's merge request when its job directory is archived (data-archive, by the run's
+// created_at), else the archived Task (data-task) when the archive has the ticket, else nothing (a
+// plain row).
 function landedCard(row: LandedRow | (LandingRow & { job?: JobRow | null }) | ArchivedRow, archived: boolean): HTMLLIElement {
   const key = keyOf(row);
   const item = boardCard(key, row.workspace);
@@ -542,6 +546,9 @@ function landedCard(row: LandedRow | (LandingRow & { job?: JobRow | null }) | Ar
   const inArchive = state.archived.find((entry) => keyOf(entry) === key) ?? (archived ? row : undefined);
   if (job !== null) {
     item.dataset.open = key;
+  } else if ('archived_run' in row && row.archived_run === true) {
+    item.dataset.archive = key;
+    item.dataset.archiveRun = row.created_at;
   } else if (inArchive !== undefined) {
     item.dataset.task = key;
   } else {

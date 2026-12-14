@@ -9,6 +9,8 @@
 // The ticket Start or Delete asks about (openTicketConfirm): a ticket of the board or of the planned
 // ticket page, or an archived one (the drawer's Delete…, archivedRow), which has no check and no base.
 type ConfirmedTicket = (TicketEntry & { archivedRow?: false }) | (ArchivedRow & { archivedRow: true; check?: undefined; base?: undefined });
+// What a ticket confirmation asks about.
+type TicketConfirmAction = 'start' | 'delete' | 'planner-stop' | 'queue-remove' | 'archive';
 // A ticket an action names: its workspace and key.
 interface TicketKey {
   workspace: string;
@@ -307,40 +309,32 @@ async function ticketAction(action: 'archive' | 'restore' | 'delete', row: Ticke
   return (await setupRequest(id, `api/tickets/${jobPath(key)}/${action}`, {}, 'toast', (data) => ({ level: 'ok', text: texts[action](data ?? {}) }))) !== undefined;
 }
 
-// Start, Delete, Remove from queue and End (a ticket's planner session) ask first: Start names the
-// Task, the workspace and the base branch, with the Task check's note; Delete cannot be undone;
-// Remove from queue names the Task; End stops Claude Code even in the middle of an answer. extra:
-// what the caller adds to Start's text (what it waits for, the queued tickets it passes). The
-// focus goes to Cancel; Cancel sends nothing.
-function openTicketConfirm(action: 'start' | 'delete' | 'planner-stop' | 'queue-remove', row: ConfirmedTicket, extra = ''): void {
+// Start, Delete, Remove from queue, Archive (the ticket page's) and End (a ticket's planner session)
+// ask first: Start names the Task, the workspace and the base branch, with the Task check's note;
+// Delete cannot be undone; Remove from queue names the Task; Archive says the board's search still
+// finds it; End stops Claude Code even in the middle of an answer. extra: what the caller adds to
+// Start's text (what it waits for, the queued tickets it passes). The focus goes to Cancel, which sends nothing.
+function openTicketConfirm(action: TicketConfirmAction, row: ConfirmedTicket, extra = ''): void {
   const key = `${row.workspace}/${row.ticket}`;
   if (state.ticketConfirm !== null) {
     return;
   }
   state.ticketConfirm = { action, key, row };
-  if (action === 'start') {
-    byId('ticket-confirm-title').textContent = `Start ${row.ticket} in ${row.workspace}?`;
-    // The Task check only advises: its note is part of the text, Start stays on.
-    const note = typeof row.check?.start_note === 'string' ? ` Task check: ${row.check.start_note}.` : '';
-    byId('ticket-confirm-text').textContent = `Starts a job on the Task “${row.title}” (.software-factory/${row.ticket}.md) of workspace ${row.workspace}: a new branch from ${row.base} in its own worktree, where the Implementer runs iteration 1. Claude reviews it, the Codex gate checks it, and the branch comes back to you to approve.${note}${extra}`;
-    byId('ticket-ok').textContent = 'Start the job';
-    byId('ticket-ok').className = 'btn btn-primary';
-  } else if (action === 'queue-remove') {
-    byId('ticket-confirm-title').textContent = `Remove ${row.ticket} from the queue?`;
-    byId('ticket-confirm-text').textContent = `The Task “${row.title}” of workspace ${row.workspace} leaves the run queue: the factory does not start it by itself. Its Task file stays; Add to queue puts it back at the end.`;
-    byId('ticket-ok').textContent = 'Remove from queue';
-    byId('ticket-ok').className = 'btn btn-danger';
-  } else if (action === 'planner-stop') {
-    byId('ticket-confirm-title').textContent = `End the planner of ${row.ticket}?`;
-    byId('ticket-confirm-text').textContent = `Ends the Claude Code session that plans ${row.ticket} in the planning copy of ${row.workspace}, even in the middle of an answer. What it already wrote, such as the Task file, stays; Start the planner then begins a new session.`;
-    byId('ticket-ok').textContent = 'End the session';
-    byId('ticket-ok').className = 'btn btn-danger';
-  } else {
-    byId('ticket-confirm-title').textContent = `Delete ${key}?`;
-    byId('ticket-confirm-text').textContent = `Deletes .software-factory/${row.ticket}.md and its MR text${row.archivedRow ? ' from the archive' : ''}. Cannot be undone; Archive keeps the file instead. A finished job of the ticket leaves the board (its history stays in the state directory).`;
-    byId('ticket-ok').textContent = 'Delete the ticket';
-    byId('ticket-ok').className = 'btn btn-danger';
-  }
+  // The Task check only advises: its note is part of Start's text, Start stays on.
+  const note = typeof row.check?.start_note === 'string' ? ` Task check: ${row.check.start_note}.` : '';
+  // Each confirmation's title, text, confirming button and its look.
+  const asks: Readonly<Record<TicketConfirmAction, readonly [string, string, string, string]>> = {
+    start: [`Start ${row.ticket} in ${row.workspace}?`, `Starts a job on the Task “${row.title}” (.software-factory/${row.ticket}.md) of workspace ${row.workspace}: a new branch from ${row.base} in its own worktree, where the Implementer runs iteration 1. Claude reviews it, the Codex gate checks it, and the branch comes back to you to approve.${note}${extra}`, 'Start the job', 'btn btn-primary'],
+    'queue-remove': [`Remove ${row.ticket} from the queue?`, `The Task “${row.title}” of workspace ${row.workspace} leaves the run queue: the factory does not start it by itself. Its Task file stays; Add to queue puts it back at the end.`, 'Remove from queue', 'btn btn-danger'],
+    archive: [`Archive ${row.ticket}?`, 'The Task moves to the archive. Board search can still find it.', 'Archive', 'btn btn-primary'],
+    'planner-stop': [`End the planner of ${row.ticket}?`, `Ends the Claude Code session that plans ${row.ticket} in the planning copy of ${row.workspace}, even in the middle of an answer. What it already wrote, such as the Task file, stays; Plan then begins a new session.`, 'End the session', 'btn btn-danger'],
+    delete: [`Delete ${key}?`, `Deletes .software-factory/${row.ticket}.md and its MR text${row.archivedRow ? ' from the archive' : ''}. Cannot be undone; Archive keeps the file instead. A finished job of the ticket leaves the board (its history stays in the state directory).`, 'Delete the ticket', 'btn btn-danger'],
+  };
+  const [title, text, ok, look] = asks[action];
+  byId('ticket-confirm-title').textContent = title;
+  byId('ticket-confirm-text').textContent = text;
+  byId('ticket-ok').textContent = ok;
+  byId('ticket-ok').className = look;
   byId('ticket-confirm').hidden = false;
   renderBoard();
   renderTaskActions();
@@ -369,17 +363,23 @@ async function submitTicketConfirm(): Promise<void> {
   } else if (confirm.action === 'queue-remove') {
     removeFromQueue(confirm.row);
   } else {
-    const deleted = await ticketAction('delete', confirm.row);
+    const done = await ticketAction(confirm.action, confirm.row);
     // The archived Task deleted from its drawer: the drawer closes.
-    if (deleted && state.task?.key === confirm.key) {
+    if (done && confirm.action === 'delete' && state.task?.key === confirm.key) {
       closeDrawer();
     }
   }
 }
 
-// The confirmed Remove from queue: one POST api/queue/remove with the workspace and the ticket.
+// The confirmed Remove from queue: one POST api/queue/remove with the workspace and the ticket;
+// nothing, said in the toast, when the queue went or the ticket left it while the confirmation was open.
 function removeFromQueue(row: TicketKey): void {
   const key = `${row.workspace}/${row.ticket}`;
+  const fresh = ticketByKey(key);
+  if (state.queue === null || fresh === null || !isQueued(fresh)) {
+    toast({ level: 'info', text: `${key} is not in the queue any more.` });
+    return;
+  }
   void setupRequest(`queue:${key}`, 'api/queue/remove', { workspace: row.workspace, ticket: row.ticket }, 'toast', () => ({ level: 'ok', text: `${key} is out of the queue.` }));
 }
 

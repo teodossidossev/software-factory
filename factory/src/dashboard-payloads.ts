@@ -7,14 +7,16 @@ import { open, readFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { conversationUrl, MAX_CONVERSATION_URL, resultConversation, ticketConversation } from './conversation.js';
 import type { DashboardActions, DashboardChecks, DashboardPlanner, DashboardQueue, DashboardSetup } from './dashboard.js';
+import { deliveryView } from './dashboard-delivery.js';
 import { type Landings, landingsOf } from './dashboard-landings.js';
 import { CONFIRM_ACTIONS } from './dashboard-routes.js';
+import { FactoryError } from './errors.js';
 import { currentExplanation, ledgerStopEntries } from './explain.js';
 import { claudeReviews, type Job, type JobStore } from './jobs.js';
 import { mergedOnTarget } from './digest-jobs.js';
 import { lastReviewCount, pendingReviewComments, shownLastReview } from './last-review-choices.js';
 import { jobLead } from './lead-time.js';
-import { shownSuggestion, waits } from './planner.js';
+import { waits } from './planner.js';
 import { historyOf, type HistoryReads, phaseOf, type Progress, progressOf, readSteps } from './progress.js';
 import { LIMIT_RESET_HOLD_REASON } from './queue.js';
 import { readReadyToTest } from './ready-to-test.js';
@@ -25,7 +27,7 @@ import { QueueReads } from './queue-reads.js';
 import { buildStore, SetupReads, shared } from './setup-reads.js';
 import type { CheckSummary } from './task-check.js';
 import { turnLimitLine } from './turn-limit.js';
-import { mayTouch, parseFrontMatter, taskScope, taskSha256 } from './task-file.js';
+import { mayTouch, parseFrontMatter, taskPoints, taskScope, taskSha256, taskSize, taskSlice } from './task-file.js';
 import { type JobActions, type JobFacts, jobActions, NO_FACTS, settleEntries, type StopCode, stopFields } from './stops.js';
 import { hasStagedFix } from './fix-history.js';
 import { stopFindings } from './stop-findings.js';
@@ -439,8 +441,8 @@ export function landingOf(records: ReadonlyArray<{ record: LandingRecord }>, job
 
 // A job's planner block: who plans the ticket (owner), the ticket's planning chat link; while the
 // planner can discuss the job's result (discussable), the message that opens the conversation about its result (a ChatGPT
-// link when ChatGPT plans the ticket and it fits, else the message to copy); and the planner's
-// suggestion while it is shown (src/planner.ts). reads: the jobs payload's shared reads (Setup.planningOf).
+// link when ChatGPT plans the ticket and it fits, else the message to copy). reads: the jobs
+// payload's shared reads (Setup.planningOf).
 export async function plannerOf(jobs: JobStore, setup: DashboardSetup, job: Job, reads?: SetupReads) {
   const { owner, planning_chat } = await setup.planningOf(job.workspace, job.ticket, reads);
   let discuss: { message: string; url: string | null } | null = null;
@@ -449,7 +451,7 @@ export async function plannerOf(jobs: JobStore, setup: DashboardSetup, job: Job,
     const url = owner === 'chatgpt' ? conversationUrl(message) : null;
     discuss = { message, url: url !== null && url.length <= MAX_CONVERSATION_URL ? url : null };
   }
-  return { owner, chat: planning_chat, discuss, suggestion: await shownSuggestion(jobs, job) };
+  return { owner, chat: planning_chat, discuss };
 }
 
 // now: nowOf; tool_calls: the Implementer's tool calls in the job (ToolCallCounter); stop: stopOf;
@@ -545,10 +547,11 @@ function manualHold(view: { held: boolean; hold_reason: string | null }): boolea
 // checks its last check, and its place in the run queue (queue_position, 1-based or
 // null, and queue_error, the queue's failed start or null; queue_reason, why its plan holds
 // it in the queue or null, queue_force, whether Start anyway was given, and queue_retry, the next try
-// of a start that could not fetch or null); job_lands_after: the same for the
+// of a start that could not fetch or null; queue_queued_at, when it entered the queue, or null);
+// job_lands_after: the same for the
 // tickets with a live job, for the job page's Waits for and the board's Needed by; chains: each
 // chain of parts with an active Task file (src/chains.ts), for the board's line; queue: the run
-// queue's limit, running count, hold (manual_hold: manualHold) and next ticket, with next_text when
+// queue's limit, running count, the count of its entries (queued_total, every workspace), hold (manual_hold: manualHold) and next ticket, with next_text when
 // the resource gate has words for it (null without a queue). planner_waiting_since: since when the
 // ticket's planner session waits for the user's answer (plannerWaitingSince), else null.
 // One build's reads are shared (src/queue-reads.ts): the queue view, the lists and the check summaries
@@ -569,13 +572,14 @@ export async function ticketsPayload(setup: DashboardSetup, checks: DashboardChe
       queue_reason: entry?.plan_reason ?? null,
       queue_force: entry?.force ?? false,
       queue_retry: entry?.retry ?? null,
+      queue_queued_at: entry?.queued_at ?? null,
       planner_waiting_since: await plannerWaitingSince(planner, row),
     };
   }));
   return {
     tickets, archived, job_lands_after: jobLandsAfter, chains,
     queue: view === undefined ? null : {
-      max_running: view.max_running, running: view.running, held: view.held, hold_reason: view.hold_reason, next: view.next, on_limit: view.on_limit, limit_hold: view.limit_hold,
+      max_running: view.max_running, running: view.running, queued_total: view.entries.length, held: view.held, hold_reason: view.hold_reason, next: view.next, on_limit: view.on_limit, limit_hold: view.limit_hold,
       manual_hold: manualHold(view),
       ...(view.next_text !== undefined ? { next_text: view.next_text } : {}),
     },
@@ -599,7 +603,8 @@ export async function ticketEntry(row: TicketRow, checks: DashboardChecks | unde
 // jobs read it: the branch it starts from, the files it will change (scope, then may_touch, each
 // path once, a may_touch one marked sensitive), whether there is a scope, and the tickets it waits
 // for with the state of each, from the tickets row (a ticket of another workspace as
-// <workspace>/<ticket>).
+// <workspace>/<ticket>); its size and kind (taskSize, taskSlice's kind) and its points (null
+// without the key or with a value taskPoints refuses).
 export function planOf(text: string, row: TicketRow) {
   const fields = parseFrontMatter(text) ?? new Map<string, string>();
   const scope = taskScope(fields);
@@ -611,7 +616,23 @@ export function planOf(text: string, row: TicketRow) {
     }
   }
   const waits = row.lands_after.map((dep) => ({ ticket: dep.workspace === row.workspace ? dep.ticket : `${dep.workspace}/${dep.ticket}`, state: dep.state, merged: dep.state === 'merged' }));
-  return { starts_from: fields.get('base') ?? row.base, files, scoped: scope !== undefined, waits_for: waits };
+  return {
+    starts_from: fields.get('base') ?? row.base, files, scoped: scope !== undefined, waits_for: waits,
+    size: taskSize(fields), kind: taskSlice(fields).kind, points: pointsOf(fields),
+  };
+}
+
+// The Task's points for the page: null without the key or with a value taskPoints refuses (the
+// page shows no points then).
+function pointsOf(fields: Map<string, string>): number | null {
+  try {
+    return taskPoints(fields) ?? null;
+  } catch (error) {
+    if (error instanceof FactoryError) {
+      return null;
+    }
+    throw error;
+  }
 }
 
 // A job's events.jsonl, whole; '' before it exists.
@@ -729,5 +750,7 @@ export async function jobDetail(jobs: JobStore, job: Job, gate: boolean, actions
     ...(readyToTest !== undefined ? { ready_to_test: readyToTest } : {}),
     // What the job page's progress strip reads of the steps (src/dashboard-strip.ts stepsFacts).
     steps_facts: await stepsFacts(jobs, job, { gate, results, events, landings, progress, configRoot: normsDir, cypress: preparation?.cypress?.detail }),
+    // How the job reaches its target: manual or the automatic landing, with its rail (src/dashboard-delivery.ts).
+    delivery: await deliveryView(jobs, job, setup, { events, landings, mrText: mrText !== undefined }),
   };
 }

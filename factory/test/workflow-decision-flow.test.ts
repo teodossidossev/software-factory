@@ -37,7 +37,6 @@ import type { ContinuationRecord } from '../src/workflow-checkpoint-schema.js';
 import { checkpointStore, pinClassic, servePickup, WorkflowRecovery, type WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
 import { questionResult, recordImplementerResult } from '../src/implementer-results.js';
 import { dismissShownComments } from '../src/last-review-choices.js';
-import { removeSuggestion, storeSuggestion } from '../src/planner.js';
 import type { GateRecord, Job, JobStore } from '../src/jobs.js';
 import { writeGateOverride, writeSkip } from '../src/execution/review-result-hooks.js';
 import type { LedgerEntry } from '../src/ledger.js';
@@ -613,26 +612,6 @@ test('after the consumption, before its continuation ran: another answer is hist
   });
 });
 
-test('suggest_changes checks for a pending decision where it writes: a store queued behind another in the file\'s section is refused once a hold was staged meanwhile', async () => {
-  const current = await world();
-  await current.core.transition(current.job, 'needs_human', 'verdict', { code: 'escalated', message: 'm' });
-  const execution = new Execution(current.config, async () => assert.fail('no registry'), () => undefined, '', {});
-  // A store in the suggestion file's section, held at its read of the job.
-  let release: () => void = () => undefined;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const holding = storeSuggestion({ dir: (w, t) => current.core.jobs.dir(w, t), read: async (w, t) => (await gate, current.core.jobs.read(w, t)) }, 'app', 'T-1', 'First note.');
-  const queued = execution.suggestChanges('app', 'T-1', 'Second note.');
-  // The hold is staged after the second store was asked for, before it reached the file.
-  await asRunner(current.dir, () => decisionRequestFor(current.ports, current.job, capStop, { code: 'iteration_limit', message: 'm' }));
-  release();
-  assert.equal((await holding).stored, true);
-  await assert.rejects(queued, refusedWith('invalid_state', PENDING));
-  assert.equal(JSON.parse(await readFile(join(current.dir, 'planner-suggestion.json'), 'utf8')).note, 'First note.');
-  await assert.rejects(execution.dismissLastReview('app', 'T-1', 1, []), refusedWith('invalid_state', PENDING));
-});
-
 test('the decision lock serializes a staging with a change sf serve makes to the job\'s files: a staging waits while a change holds it, a change waits while a staging holds it', async () => {
   const current = await world();
   await current.core.transition(current.job, 'needs_human', 'verdict', { code: 'escalated', message: 'm' });
@@ -644,12 +623,12 @@ test('the decision lock serializes a staging with a change sf serve makes to the
   assert.deepEqual(await listDecisions(current.ports, current.job), []);
   await change.release();
   assert.deepEqual(await staging, { code: DECISION_REQUESTED, message: WAITING });
-  // A staging holds it: the store waits, then finds the hold and writes nothing.
+  // A staging holds it: the last review's Dismiss waits, then finds the hold and writes nothing.
   const other = await world();
   await other.core.transition(other.job, 'needs_human', 'verdict', { code: 'escalated', message: 'm' });
   const execution = new Execution(other.config, async () => assert.fail('no registry'), () => undefined, '', {});
   const stagingLock = await holdDecisionLock(other.root, other.job);
-  const store = execution.suggestChanges('app', 'T-1', 'A note.');
+  const store = execution.dismissLastReview('app', 'T-1', 1, ['C1']);
   assert.equal(await settledWithin(store, 300), false);
   await asRunner(other.dir, async () => {
     const checkpointStoreOf = await checkpointStore(other.ports, other.job);
@@ -660,34 +639,29 @@ test('the decision lock serializes a staging with a change sf serve makes to the
   });
   await stagingLock.release();
   await assert.rejects(store, refusedWith('invalid_state', PENDING));
-  await assert.rejects(readFile(join(other.dir, 'planner-suggestion.json')), { code: 'ENOENT' });
+  await assert.rejects(readFile(join(other.core.jobs.iterationDir('app', 'T-1', 1), 'last-review-choices.json')), { code: 'ENOENT' });
 });
 
-test('an already pending decision refuses every dismissal and store before any effect: the suggestion and both sending files stay', async () => {
+test('an already pending decision refuses the last review\'s dismissal before any effect: its sending file stays', async () => {
   const current = await world();
   await current.core.transition(current.job, 'needs_human', 'verdict', { code: 'escalated', message: 'm' });
   const execution = new Execution(current.config, async () => assert.fail('no registry'), () => undefined, '', {});
-  await execution.suggestChanges('app', 'T-1', 'Kept note.');
-  const files = ['planner-suggestion.json', 'planner-send.json', 'last-review-send.json'];
-  await writeFile(join(current.dir, 'planner-send.json'), '{"sha256":"x","iteration":1}\n');
+  const files = ['last-review-send.json'];
   await writeFile(join(current.dir, 'last-review-send.json'), '{}\n');
   const before = await Promise.all(files.map((file) => readFile(join(current.dir, file))));
   await asRunner(current.dir, () => decisionRequestFor(current.ports, current.job, capStop, { code: 'iteration_limit', message: 'm' }));
-  for (const attempt of [() => execution.dismissSuggestion('app', 'T-1'), () => execution.dismissLastReview('app', 'T-1', 1, ['C1']), () => execution.suggestChanges('app', 'T-1', 'Another.')]) {
-    await assert.rejects(attempt(), refusedWith('invalid_state', PENDING));
-  }
+  await assert.rejects(execution.dismissLastReview('app', 'T-1', 1, ['C1']), refusedWith('invalid_state', PENDING));
   assert.deepEqual(await Promise.all(files.map((file) => readFile(join(current.dir, file)))), before);
 });
 
-// A world whose job waits at escalated with the suggestion, both sending markers and the last review's
-// choices on disk; the files' bytes, and an Execution of sf serve on it.
+// A world whose job waits at escalated with the last review's sending marker and choices on disk;
+// the files' bytes, and an Execution of sf serve on it.
 async function dismissible(): Promise<{ current: World; execution: Execution; files: string[]; bytes: () => Promise<Buffer[]> }> {
   const current = await world();
   await current.core.transition(current.job, 'needs_human', 'verdict', { code: 'escalated', message: 'm' });
   const execution = new Execution(current.config, async () => assert.fail('no registry'), () => undefined, '', {});
-  await execution.suggestChanges('app', 'T-1', 'Kept note.');
-  const files = ['planner-suggestion.json', 'planner-send.json', 'last-review-send.json', 'last-review-choices.json'];
-  for (const file of files.slice(1)) {
+  const files = ['last-review-send.json', 'last-review-choices.json'];
+  for (const file of files) {
     await writeFile(join(current.dir, file), `{"file":"${file}"}\n`);
   }
   return { current, execution, files, bytes: () => Promise.all(files.map((file) => readFile(join(current.dir, file)))) };
@@ -709,17 +683,6 @@ async function stagedWhileWaiting(current: World, holder: (gate: Promise<void>) 
   await holding;
   await assert.rejects(dismissing, refusedWith('invalid_state', PENDING));
 }
-
-test('the suggestion\'s Dismiss checks first in its section: a decision pending by then leaves the note and the planner\'s sending marker on disk', async () => {
-  const { current, execution, bytes } = await dismissible();
-  const before = await bytes();
-  const held = new Error('held');
-  await stagedWhileWaiting(current, (gate) => removeSuggestion(current.core.jobs, 'app', 'T-1', async () => {
-    await gate;
-    throw held;
-  }), () => execution.dismissSuggestion('app', 'T-1'));
-  assert.deepEqual(await bytes(), before);
-});
 
 test('the last review\'s Dismiss checks first in its section: a decision pending by then leaves the sending marker and the choices on disk', async () => {
   const { current, execution, bytes } = await dismissible();
@@ -1412,7 +1375,7 @@ test('the job-scoped lock refuses every mutation while a decision of the current
   assert.deepEqual(await listDecisions(classic.ports, { ...classic.job, workflow_superseded: 'command' }), []);
 });
 
-test('across the transports (the CLI\'s command, the dashboard\'s job POST, MCP\'s suggest_changes, a queued request) a pending decision refuses the mutation before any check; Abort and Reset stay; only the local CLI authorizes an answer', async () => {
+test('across the transports (the CLI\'s command, the dashboard\'s job POST and the last review\'s Dismiss, a queued request) a pending decision refuses the mutation before any check; Abort and Reset stay; only the local CLI authorizes an answer', async () => {
   const run = async (): Promise<{ current: World; execution: Execution }> => {
     const current = await world();
     await asRunner(current.dir, () => decisionRequestFor(current.ports, current.job, capStop, { code: 'iteration_limit', message: 'm' }));
@@ -1431,8 +1394,7 @@ test('across the transports (the CLI\'s command, the dashboard\'s job POST, MCP\
   await assert.rejects(POST_ROUTES.accept.call(execution as unknown as DashboardActions, undefined, ['app', 'T-1'], {}), pending);
   await assert.rejects(POST_ROUTES.pause.call(execution as unknown as DashboardActions, undefined, ['app', 'T-1'], {}), pending);
   await assert.rejects(execution.settle('app', 'T-1', 'R1', 'accept', 'n'), pending);
-  await assert.rejects(execution.dismissSuggestion('app', 'T-1'), pending);
-  await assert.rejects(execution.suggestChanges('app', 'T-1', 'A note.'), pending);
+  await assert.rejects(execution.dismissLastReview('app', 'T-1', 1, ['C1']), pending);
   // An answer without the local CLI's authority (the dashboard, MCP, a forged token) is refused first.
   const [listed] = await listDecisions(current.ports, (await current.core.jobs.read('app', 'T-1'))!);
   const answer = { request: listed!.id, head: null, action: 'stop', payload: null, reason: 'r' };

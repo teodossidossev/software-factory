@@ -50,6 +50,7 @@ import { DIGEST_DEFAULTS } from './registry.js';
 import { DASHBOARD_TOKEN_FILE as TOKEN_FILE, readTokenFile } from './secrets.js';
 import type { Setup } from './setup.js';
 import type { TaskChecks } from './task-check.js';
+import type { AutoChecks } from './task-check-auto.js';
 import { TicketHistory } from './ticket-history.js';
 import { Goals } from './goals.js';
 import { Stats } from './stats.js';
@@ -88,7 +89,7 @@ const SECURITY_HEADERS = {
 // The dashboard's script: classic scripts that share the page's globals, in load order.
 // dashboard.html has one deferred <script> per entry, in this order; nothing at the top level of a
 // file uses a name defined in a later one.
-export const DASHBOARD_SCRIPTS = ['core.js', 'job-screens.js', 'job-rounds.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'planning-source.js', 'reports.js', 'goals.js', 'workflow-planning.js', 'workflow-view.js', 'workflow-editor.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'engine.js', 'skills.js', 'settings.js', 'health.js', 'main.js'] as const;
+export const DASHBOARD_SCRIPTS = ['core.js', 'job-screens.js', 'job-delivery.js', 'job-rounds.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'planning-source.js', 'reports.js', 'goals.js', 'workflow-planning.js', 'workflow-view.js', 'workflow-editor.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'engine.js', 'skills.js', 'settings.js', 'health.js', 'main.js'] as const;
 export type DashboardScript = (typeof DASHBOARD_SCRIPTS)[number];
 // The files of each entry of DASHBOARD_SCRIPTS, in load order: url, the file
 // served, is the build output dist/web/<name>.js; source, the file written by hand, is
@@ -119,14 +120,13 @@ const WORKLOG_GUIDE = 'docs/guide/worklog.md';
 // The hand-over to the user's checkout: handover, takeback, handedDone and markMerged (Merged —
 // archive) as sf handover, takeback, handed-done and handed-done --merged, and checkHandedOver, the check for the
 // user's own push that the job's detail starts. The Merge request screen: mergeRequestView (GET
-// mr-view), saveMr and resetMr (POST mr-save and mr-reset). On the dashboard only: sendSuggestion
-// and dismissSuggestion, the planner's suggestion (src/planner.ts), and sendLastReview and
+// mr-view), saveMr and resetMr (POST mr-save and mr-reset). On the dashboard only: sendLastReview and
 // dismissLastReview, the last review's comments (src/last-review-choices.ts); exclusive, the engine
 // switch's operation lock (src/workspace-engine.ts: without it the switch's POST answers 404).
 export type DashboardActions = Pick<Execution, 'start' | 'approve' | 'abort' | 'say' | 'quickFix' | 'retryReview' | 'retryMr' | 'acceptGate' | 'settle' | 'archiveFinished'
   | 'createMergeRequest' | 'mergeMergeRequest' | 'mergeRequestStatus' | 'mergeRequestHost' | 'pause' | 'resumePaused' | 'restart'
   | 'handover' | 'takeback' | 'handedDone' | 'markMerged' | 'checkHandedOver' | 'mergeRequestView' | 'saveMr' | 'resetMr' | 'openMergeRequests' | 'mergeRequestThreads' | 'mergeRequestOverview'
-  | 'sendSuggestion' | 'dismissSuggestion' | 'sendLastReview' | 'dismissLastReview'> & Partial<Pick<Execution, 'exclusive'>>;
+  | 'sendLastReview' | 'dismissLastReview'> & Partial<Pick<Execution, 'exclusive'>>;
 
 // The start screen's data and changes: the workspace registry and the Task files (src/setup.ts).
 // jobDependencies: the tickets a live job's Task file lands after. chains: the chains of parts
@@ -135,9 +135,12 @@ export type DashboardActions = Pick<Execution, 'start' | 'approve' | 'abort' | '
 // setPlanningChat and planningOf: a ticket's planning chat link, and the job payloads' planner block.
 // editWorkspace, workspaceSettings and saveDigestSettings: the Workspaces dialog's Edit, the
 // payload's settings and the Morning digest section. handoffOf: a workspace's hand-over setting,
-// for the rules of a job's actions.
+// for the rules of a job's actions. deliveryWorkspace and dependencyStates: the Merge request
+// screen's delivery (src/dashboard-delivery.ts): the workspace as the registry holds it now, and the
+// states of the tickets a job lands after.
 export type DashboardSetup = Pick<Setup, 'workspaces' | 'addWorkspace' | 'editWorkspace' | 'workspaceSettings' | 'handoffOf' | 'saveDigestSettings' | 'removeWorkspace' | 'tickets' | 'jobDependencies' | 'chains' | 'createTicket' | 'archiveTicket' | 'restoreTicket' | 'deleteTicket' | 'setTicketOwner' | 'archivedTickets' | 'taskText' | 'taskTitle'
-  | 'taskFile' | 'saveTask' | 'addAttachment' | 'removeAttachment' | 'readAttachment' | 'setPlanningChat' | 'planningOf' | 'approvePlan' | 'refreshPlan'>;
+  | 'taskFile' | 'saveTask' | 'addAttachment' | 'removeAttachment' | 'readAttachment' | 'setPlanningChat' | 'planningOf' | 'approvePlan' | 'refreshPlan'
+  | 'deliveryWorkspace' | 'dependencyStates'>;
 
 // The morning digest: the list, one record, a manual run.
 export type DashboardDigests = Pick<Digests, 'list' | 'read' | 'start'>;
@@ -158,6 +161,8 @@ export interface DashboardPlanner {
 // The Task checks: start one, a ticket's view and its board summary.
 // store: the records of a ticket's checks, its plan-check rounds and cost.
 export type DashboardChecks = Pick<TaskChecks, 'start' | 'view' | 'summary' | 'store'>;
+// The automatic Task checks (src/task-check-auto.ts AutoChecks): whether a workspace's run.
+export type DashboardAutoChecks = Pick<AutoChecks, 'automatic'>;
 
 // The run queue: its view for the tickets payload and the board's changes.
 // rule: the rule at a usage limit's reset. force: the card's Start anyway;
@@ -203,6 +208,8 @@ const NO_SETUP: DashboardSetup = {
   addAttachment: unavailable,
   removeAttachment: unavailable,
   readAttachment: unavailable,
+  deliveryWorkspace: unavailable,
+  dependencyStates: async () => [],
 };
 
 export interface RunningDashboard {
@@ -321,7 +328,8 @@ function printableLogin(login: string): string {
 }
 
 // gate: whether the Codex gate is on (SF_GATE), shown in the job's pipeline; checks: the Task
-// checks, none without (the check routes answer 404, the tickets have no check); queue:
+// checks, none without (the check routes answer 404, the tickets have no check); autoChecks: the
+// automatic Task checks, none without (the ticket page's check_automatic is false); queue:
 // the run queue, none without (the queue routes answer 404, the tickets payload's queue is
 // null); onWorkspacesChanged: called after a workspace was added, edited or removed (the
 // automatic checks read the registry again); digests: the morning digest, none without (the
@@ -341,8 +349,8 @@ function printableLogin(login: string): string {
 // empty 404, and api/workflows reads configDir() with can_edit_overlay false).
 export async function startDashboard(
   port: number, stateDir: string, jobs: JobStore, actions: DashboardActions, setup: DashboardSetup = NO_SETUP,
-  { gate: gateOn = true, checks, queue, onWorkspacesChanged, digests, health, planner, prototypes, issues, worklog, workflowEditor, remoteOrigins = [], remoteLogins = [], remotePort = DEFAULT_DASHBOARD_REMOTE_PORT }: {
-    gate?: boolean; checks?: DashboardChecks; queue?: DashboardQueue; onWorkspacesChanged?: () => void; digests?: DashboardDigests; health?: DashboardHealth; planner?: DashboardPlanner;
+  { gate: gateOn = true, checks, autoChecks, queue, onWorkspacesChanged, digests, health, planner, prototypes, issues, worklog, workflowEditor, remoteOrigins = [], remoteLogins = [], remotePort = DEFAULT_DASHBOARD_REMOTE_PORT }: {
+    gate?: boolean; checks?: DashboardChecks; autoChecks?: DashboardAutoChecks; queue?: DashboardQueue; onWorkspacesChanged?: () => void; digests?: DashboardDigests; health?: DashboardHealth; planner?: DashboardPlanner;
     prototypes?: string; issues?: DashboardIssues; worklog?: DashboardWorklog; workflowEditor?: WorkflowEditor;
     remoteOrigins?: readonly string[]; remoteLogins?: readonly string[]; remotePort?: number;
   } = {},
@@ -445,7 +453,7 @@ export async function startDashboard(
 
   // origin, the exact origin of the page, is known once the listener has its port.
   const ctx: DashboardContext = {
-    stateDir, gateOn, remoteOrigins, onWorkspacesChanged, jobs, actions, setup, checks, queue, digests, health, planner, issues, worklog, prototypes, workflowEditor, cookies, files, streams,
+    stateDir, gateOn, remoteOrigins, onWorkspacesChanged, jobs, actions, setup, checks, autoChecks, queue, digests, health, planner, issues, worklog, prototypes, workflowEditor, cookies, files, streams,
     toolCalls, changes, history, stats, goals, send, empty, body, refuseRead, jobsOf, origin: '',
   };
   const feed = changeFeed(ctx);

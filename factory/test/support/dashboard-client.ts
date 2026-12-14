@@ -193,8 +193,6 @@ export type Call = ['start', string, string] | ['approve', string, string] | ['a
   | ['handover', string, string] | ['takeback', string, string] | ['handedDone', string, string] | ['markMerged', string, string] | ['checkHandedOver', string, string, number]
   | ['mergeRequestView', string, string] | ['saveMr', string, string, MrInput] | ['resetMr', string, string]
   | ['openMergeRequests', string] | ['mergeRequestThreads', string, number] | ['mergeRequestOverview', string, number]
-  // The planner's suggestion (SF-208).
-  | ['sendSuggestion', string, string, string] | ['dismissSuggestion', string, string]
   // The last review's comments (SF-309-3).
   | ['sendLastReview', string, string, number, string[], string[]] | ['dismissLastReview', string, string, number, string[]]
   // The stop card's batch of a stop's findings.
@@ -258,8 +256,6 @@ export function fakeActions(answer: unknown = { state: 'pushed', branch: 'T-1-de
     openMergeRequests: (workspace) => reply(['openMergeRequests', workspace]),
     mergeRequestThreads: (workspace, number) => reply(['mergeRequestThreads', workspace, number]),
     mergeRequestOverview: (workspace, number) => reply(['mergeRequestOverview', workspace, number]),
-    sendSuggestion: (workspace, ticket, sha256) => reply(['sendSuggestion', workspace, ticket, sha256]),
-    dismissSuggestion: (workspace, ticket) => reply(['dismissSuggestion', workspace, ticket]),
     sendLastReview: (workspace, ticket, iteration, ids, shownIds) => reply(['sendLastReview', workspace, ticket, iteration, ids, shownIds]),
     dismissLastReview: (workspace, ticket, iteration, ids) => reply(['dismissLastReview', workspace, ticket, iteration, ids]),
   };
@@ -422,6 +418,11 @@ export function fakeSetup(workspaces: WorkspaceRow[] = [], tickets: TicketRow[] 
     saveDigestSettings: (input) => reply(['saveDigestSettings', input], { ...fake.settings.digest, ...input }),
     removeWorkspace: (name) => reply(['removeWorkspace', name], { removed: name }),
     createTicket: (input) => reply(['createTicket', input], { workspace: input.workspace, ticket: input.ticket, path: `.software-factory/${input.ticket}.md`, base: 'main' }),
+    // No registry behind the fake: the delivery reads no workspace (its landing is off).
+    deliveryWorkspace: async (name) => {
+      throw new FactoryError('workspace_not_found', `Workspace "${name}" is not registered.`);
+    },
+    dependencyStates: async () => [],
   };
   async function reply(call: SetupCall, fallback: unknown): Promise<any> {
     fake.calls.push(call);

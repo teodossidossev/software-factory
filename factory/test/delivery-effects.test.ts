@@ -272,6 +272,36 @@ test('commitEffect: ready with an id opened at entry or the supplied one; an emp
   assert.equal((await delivered(w.jobs)).length, count);
 });
 
+test('commitEffect records how Clean brought the change onto the target (base_preparation, a rebase without a landing): current, done, failed with the conflict\'s files; nothing when nothing was committed', async () => {
+  const w = await world('delivery-base');
+  const locks = { gitLocked: <T>(_ws: string, work: () => Promise<T>) => work() };
+  const input = { baseCommit: w.target, targetCommit: w.target, mrText: mrText() };
+  const preparations = async (): Promise<unknown[]> => (await readFile(w.jobs.eventsPath('app', 'T-1'), 'utf8').catch(() => '')).split('\n').filter((line) => line.includes('"base_preparation"'))
+    .map((line) => JSON.parse(line) as Record<string, unknown>).map((event) => [event.method, event.state, event.landing_id, event.conflict_files, event.iteration]);
+  // The target already under the commit: current.
+  assert.deepEqual(await commitEffect(w.jobs, locks, w.job, w.worktree, input), { kind: 'ready' });
+  assert.deepEqual(await preparations(), [['rebase', 'current', null, [], 1]]);
+  // An unreviewed change commits nothing and records nothing.
+  await w.jobs.writeIteration('app', 'T-1', { report: '# Report\n', patch: Buffer.from(''), meta: { iteration: 1 } as IterationMeta });
+  assert.equal((await commitEffect(w.jobs, locks, w.job, w.worktree, { ...input, reviewedTree: 'f'.repeat(40) })).kind, 'unreviewed');
+  assert.equal((await preparations()).length, 1);
+  // The target moved without a conflict: rebased, done.
+  await writeFile(join(w.repo, 'OTHER.md'), 'other\n');
+  git(w.repo, 'add', 'OTHER.md');
+  git(w.repo, 'commit', '-q', '-m', 'main moves');
+  const other = git(w.repo, 'rev-parse', 'HEAD').trim();
+  assert.deepEqual(await commitEffect(w.jobs, locks, w.job, w.worktree, { ...input, targetCommit: other }), { kind: 'ready' });
+  assert.deepEqual((await preparations()).at(-1), ['rebase', 'done', null, [], 1]);
+  // A conflict: failed, with its files.
+  await writeFile(join(w.repo, 'README.md'), 'hello from main\n');
+  git(w.repo, 'commit', '-q', '-am', 'main moves again');
+  const moved = git(w.repo, 'rev-parse', 'HEAD').trim();
+  assert.equal((await commitEffect(w.jobs, locks, w.job, w.worktree, { ...input, targetCommit: moved })).kind, 'conflict');
+  git(w.worktree, 'rebase', '--abort');
+  assert.deepEqual((await preparations()).at(-1), ['rebase', 'failed', null, ['README.md'], 1]);
+  assert.equal((await preparations()).length, 3);
+});
+
 test('handOver: one result per attempt, under the supplied id or one opened at entry; a refusal for the user is needs_human handover refused; a completed hand-over passes', async () => {
   const w = await world('delivery-handover');
   const workspace = await resolveWorkspace('app', w.env.config);

@@ -2,8 +2,8 @@
 // static/job-page.js and static/job-screens.js (SF-078), run under node:vm against the fake page of
 // test/support/fake-dom.ts: the URL hash that opens the page, the header for each state (the state's
 // word with the sentence as its title, the round from shownIteration, the cost, the time since the
-// start, the workspace) and its Job ▾ menu, the screen switch and its keys s, c and m, Merge request off without MR
-// text; the old MR view (Copy MR text, the Codex items not applied) inside its screen until SF-080,
+// start, the workspace) and its Job ▾ menu, the screen switch and its keys s, c and m, Merge request open before Clean
+// (it says when the text comes); the old MR view (Copy MR text, the Codex items not applied) inside its screen until SF-080,
 // and that the old Changes view is gone (SF-079: the Changes screen is tested in
 // dashboard-changes-client.test.ts). The Stream, its stop blocks and the composer are tested in
 // dashboard-stream-client.test.ts. Script checks, not browser acceptance: the manual steps are in
@@ -11,6 +11,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { preparationOf } from '../src/dashboard-preparation.js';
+import { COMMIT_TYPES, MANUAL_CLAIM, MAX_HEADER_CHARS, MR_REQUIRED_HEADINGS } from '../src/rules.js';
 import { served, servedDetail } from './support/dashboard-client.js';
 import { type FakeElement, type FetchRequest, loadPage, type Page } from './support/fake-dom.js';
 
@@ -422,11 +423,11 @@ test('job client: Stop…, Restart… and Archive… of Job ▾ ask first with t
   assert.deepEqual([page.$('confirm-title').textContent, page.$('confirm-ok').textContent], ['Abort app/T-1?', 'Abort, keep the worktree']);
 });
 
-test('job client: the switch: Stream (s), Changes (N) (c), Merge request (m), aria-selected on the current one; Merge request is off without MR text; Escape goes back', async () => {
+test('job client: the switch: Stream (s), Changes (N) (c), Merge request (m), aria-selected on the current one; before Clean Merge request opens and says when the text comes; Escape goes back', async () => {
   const shown = detail(job('awaiting_review', { files: 3 }), { iterations: [iteration(1)] });
   const page = await openJob(shown, (path) => (path.endsWith('/report') || path.endsWith('/patch') || path.endsWith('/mr') ? 'text' : undefined));
   assert.deepEqual(tabs(page).map((tab) => [tab.textContent, tab.getAttribute('aria-selected')]), [['Stream s', 'true'], ['Changes 3 c', 'false'], ['Merge request m', 'false']]);
-  assert.deepEqual([tabOf(page, 'mr').getAttribute('aria-disabled'), tabOf(page, 'mr').disabled, tabOf(page, 'mr').getAttribute('title')], ['true', true, 'No MR text yet: written at Clean']);
+  assert.deepEqual([tabOf(page, 'mr').getAttribute('aria-disabled'), tabOf(page, 'mr').disabled, tabOf(page, 'mr').getAttribute('title')], [null, false, 'No merge request yet: the text is written at Clean']);
   // c opens Changes; s goes back to the Stream; a click on Changes as well.
   page.key('c');
   await page.flush();
@@ -435,19 +436,22 @@ test('job client: the switch: Stream (s), Changes (N) (c), Merge request (m), ar
   assert.deepEqual([shownScreens(page), page.location.hash], [['scrStream'], '#app/T-1']);
   tabOf(page, 'changes').click();
   assert.deepEqual(shownScreens(page), ['scrChanges']);
-  // Without MR text, m and a click say so and stay.
+  // Without MR text, m opens the screen, which says when the factory writes the text; nothing is read.
   page.key('m');
-  assert.deepEqual([shownScreens(page), page.$('toast-text').textContent], [['scrChanges'], 'No MR text yet: written at Clean']);
+  await page.flush();
+  assert.deepEqual([shownScreens(page), page.location.hash], [['scrMr'], '#app/T-1/mr']);
+  assert.equal(page.$('scrMr').querySelector('.mr-none')!.querySelector('b')!.textContent, 'No merge request yet');
+  assert.equal(gets(page, 'api/jobs/app/T-1/mr-view').length, 0);
+  tabOf(page, 'changes').click();
   tabOf(page, 'mr').click();
-  assert.deepEqual(shownScreens(page), ['scrChanges']);
-  // Escape: a screen of the job to its Stream, the Stream to the board.
-  page.key('Escape');
+  assert.deepEqual(shownScreens(page), ['scrMr']);
+  // Escape: a screen of the job to its Stream (the Stream to the board, below).
   page.key('Escape');
   assert.deepEqual([shownScreens(page), page.location.hash], [['scrStream'], '#app/T-1']);
   // With MR text: m opens it, the count is left out when it is not a number.
   page.streams.at(-1)!.emit('jobs', { jobs: [job('ready_for_human_review', { files: null })] });
   await show(page, detail(job('ready_for_human_review', { files: null }), { mr: true, iterations: [iteration(1)] }));
-  assert.deepEqual([tabOf(page, 'mr').getAttribute('aria-disabled'), tabOf(page, 'mr').disabled, tabOf(page, 'changes').textContent], ['false', false, 'Changes c']);
+  assert.deepEqual([tabOf(page, 'mr').getAttribute('aria-disabled'), tabOf(page, 'mr').disabled, tabOf(page, 'mr').getAttribute('title'), tabOf(page, 'changes').textContent], [null, false, 'The merge request text', 'Changes c']);
   page.key('m');
   await page.flush();
   assert.deepEqual([shownScreens(page), page.location.hash], [['scrMr'], '#app/T-1/mr']);
@@ -481,7 +485,8 @@ test('job client: the old MR view is gone; the Merge request screen reads mr-vie
     assert.equal(page.document.getElementById(id), null, id);
   }
   assert.deepEqual(shownScreens(page), ['scrMr']);
-  assert.equal(page.$('scrMr').textContent, 'No MR text yet: written at Clean, after a clean review or your Accept.');
+  assert.equal(page.$('scrMr').textContent, 'No merge request yetThe factory writes the merge request text at Clean, once the reviews are clean or you accept the iteration. It shows here then.');
+  assert.equal(gets(page, 'api/jobs/app/T-1/mr-view').length, 0);
   await show(page, detail(job('ready_for_human_review'), { mr: true }));
   assert.deepEqual([gets(page, 'api/jobs/app/T-1/mr-view').length, gets(page, 'api/jobs/app/T-1/mr').length], [1, 0]);
 });
@@ -491,6 +496,17 @@ test('job client: the old MR view is gone; the Merge request screen reads mr-vie
 const HANDOVER = {
   branch: 'T-1-demo', saved: 'a'.repeat(40), base: 'b'.repeat(40), previous: { branch: 'main' }, untracked: [], template: null, cleanup: null,
   at: '2026-11-01T10:06:00.000Z', checked_at: null, step: null,
+};
+
+// The Merge request screen's mr-view of a valid text (src/execution/shared.ts MrView), read only.
+const MR_TITLE = 'feat(T-1): Demo';
+const MR_BODY = [...MR_REQUIRED_HEADINGS.flatMap((heading) => [heading, 'Text.'])].join('\n');
+const MR_VIEW = {
+  title: MR_TITLE, body: MR_BODY, factory: { title: MR_TITLE, body: MR_BODY }, edited: false, factory_new_at: null, branch: 'T-1-demo', base: 'main',
+  branch_editable: false, branch_reason: 'The branch is in your checkout.', base_editable: false, base_reason: null, problems: [], pushed: false, pushed_at: null,
+  editable: false, readonly_reason: 'The branch is in your checkout.', target: { host: 'github', repository: 'acme/app' },
+  rules: { commit_types: COMMIT_TYPES, max_header_chars: MAX_HEADER_CHARS, required_headings: MR_REQUIRED_HEADINGS, manual_claim: { source: MANUAL_CLAIM.source, flags: MANUAL_CLAIM.flags } },
+  commit: { title: MR_TITLE, body: MR_BODY }, commit_differs: false, notes: '',
 };
 
 function handedOver(extra: Record<string, unknown> = {}): Job {
@@ -537,11 +553,11 @@ test('job client (SF-073): a handed-over job says "In your checkout on <branch>"
   // Only the bold sentence stays above the panel; the bar's row is empty.
   assert.deepEqual(texts(page.$('composer-sentence')), ['In your checkout on T-1-demo.']);
   assert.deepEqual([acts().length, page.$('msg').disabled, panelOf(page).contains(page.$('msg'))], [0, false, true]);
-  // The card on the board says where the job is, with one button to its hand-over panel.
+  // The card on the board says where the job is, with one button to its Merge request screen.
   const card = page.$('list-you').querySelectorAll('.card').find((node) => node.dataset.key === 'app/T-1')!;
   assert.equal(card.querySelector('.say')!.className, 'say ready');
   assert.equal(card.querySelector('.say')!.textContent, 'In your checkout. Review it there and push when you are ready.');
-  assert.deepEqual(card.querySelectorAll('button').map((node) => [node.textContent, node.dataset.focus]), [['Open the hand-over', 'handover']]);
+  assert.deepEqual(card.querySelectorAll('button').map((node) => [node.textContent, node.dataset.screen, node.dataset.focus]), [['View merge request', 'mr', undefined]]);
 
   // Take it back (in More) goes at once.
   inPanel(page, 'More ▾').click();
@@ -558,15 +574,15 @@ test('job client (SF-073): a handed-over job says "In your checkout on <branch>"
   await show(page, detail(skipped));
   const note = page.$('composer-sentence').children[1] as FakeElement;
   assert.deepEqual([note.textContent, note.className], ['Not handed over to your checkout: T-1: ready, but your checkout has changes; hand it over when you are ready', 'muted ready-note']);
-  // The workspace does not hand over: Review the MR and push leads the ready panel's row, Hand over is in More.
-  assert.deepEqual(rowLabels(page), ['Review the MR and push', 'Ask for a change', 'More ▾']);
+  // Review the merge request leads the ready panel's row, Hand over is in More.
+  assert.deepEqual(rowLabels(page), ['Review the merge request', 'Ask for a change', 'More ▾']);
   assert.equal(page.$('handover-button').getAttribute('role'), 'menuitem');
   page.$('handover-button').click();
   await page.flush();
   assert.deepEqual(posted('handover').map((request) => request.body), ['{}']);
 });
 
-test('job client (SF-107): a handed-over job shows the hand-over panel: the heading with More, the facts, the two paths and Ask for changes, in place of the button row', async () => {
+test('job client (SF-107): a handed-over job shows the hand-over panel: the heading with More, the facts, the way to the Merge request screen and Ask for changes, in place of the button row', async () => {
   const ledger = [entry('R4', 'accepted_risk'), entry('S1', 'accepted_risk', 'simplify'), entry('R5', 'open')];
   const page = await openJob({ ...detail(handedOver(), { iterations: [iteration(1, { files: FILE_CHANGES })] }), ledger } as unknown as Detail);
   const composer = page.$('composer');
@@ -583,13 +599,11 @@ test('job client (SF-107): a handed-over job shows the hand-over panel: the head
   assert.deepEqual(texts(top.querySelector('.ho-facts')!), ['T-1-demo', 'In your checkout since 12:06', '2 files, +5 −1 as Local Changes', 'Accepted risks:R4']);
   const chips = top.querySelectorAll('.ho-chip');
   assert.deepEqual(chips.map((chip) => [chip.textContent, chip.getAttribute('title'), chip.tagName]), [['R4', 'Problem of R4.', 'SPAN']]);
-  // The two paths, each with its steps and its primary button.
-  const paths = top.querySelectorAll('.ho-path');
-  assert.deepEqual(paths.map((path) => [path.children[0]!.textContent, texts(path.children[1] as FakeElement), path.children[2]!.textContent, (path.children[2] as FakeElement).className]), [
-    ['I push it myself', ['Review and run it in the IDE.', 'Commit (the message is prefilled with the MR text) and push.', 'Open the MR on the forge.'], 'I opened the MR', 'btn primary'],
-    ['The factory pushes it', ['Review it in the IDE.', 'The factory pushes its commit (or your own commits, if you committed); your uncommitted edits stay in your checkout and are not pushed.', 'Then it opens the MR.'],
-      'Push and open the MR…', 'btn primary'],
-  ]);
+  // No two paths: one button to the Merge request screen (the push, the merge request, I opened the MR) and its line.
+  assert.equal(top.querySelectorAll('.ho-path').length, 0);
+  const next = top.querySelector('.ho-next')!;
+  assert.deepEqual(texts(next), ['View merge request', 'Review and run it in the IDE, then push it from there or have the factory push it from the Merge request screen.']);
+  assert.deepEqual([(next.children[0] as FakeElement).className, (next.children[0] as FakeElement).dataset.goto], ['btn primary', 'mr']);
   // Ask for changes: the moved #msg with its placeholder, the button and its line.
   const ask = panel.querySelector('.ho-ask')!;
   assert.equal(ask.children[0], page.$('msg'));
@@ -597,7 +611,7 @@ test('job client (SF-107): a handed-over job shows the hand-over panel: the head
   assert.deepEqual(texts(ask.querySelector('.ho-askrow')!), ['Ask for changes', 'Quick fix', 'Ask for changes: the full loop. Quick fix: one turn and the checks, no review while the change stays small.']);
   // No muted SF-073 sentence and none of the old row's buttons.
   assert.deepEqual(texts(page.$('composer-sentence')), ['In your checkout on T-1-demo.']);
-  for (const label of ['Approve…', 'I opened the MR myself', 'Create merge request', 'Abort…']) {
+  for (const label of ['Approve…', 'I opened the MR', 'I opened the MR myself', 'Create merge request', 'Push and open the MR…', 'Push…', 'Merged — archive', 'Refresh MR status', 'Abort…']) {
     assert.equal(page.$('composer').all().some((node) => node.tagName === 'BUTTON' && node.textContent === label), false, label);
   }
 
@@ -609,39 +623,18 @@ test('job client (SF-107): a handed-over job shows the hand-over panel: the head
   assert.deepEqual(texts(panelOf(page).querySelector('.ho-facts')!), ['T-1-demo', 'In your checkout since 12:06']);
 });
 
-test('job client (SF-107): the panel\'s actions: I opened the MR posts handed-done; Push and open the MR… or Push… opens the existing confirmation; Ask for changes sends say; More holds Take it back, Job ▾ Stop…', async () => {
+test('job client (SF-107): the panel\'s actions: View merge request opens the Merge request screen and posts no delivery action; Ask for changes sends say; More holds Take it back only, Job ▾ Stop…', async () => {
   const page = await openJob(detail(handedOver(), { mr: true, mr_title: 'feat(T-1): Demo' } as Partial<Omit<Detail, 'job'>>));
-  // I opened the MR posts handed-done at once; while it is out its button is off with the reason.
-  inPanel(page, 'I opened the MR').click();
+  // The delivery actions are the Merge request screen's: its button opens it; nothing is pushed, opened or marked from the panel.
+  inPanel(page, 'View merge request').click();
   await page.flush();
-  assert.deepEqual(posts(page, 'handed-done').map((request) => request.body), ['{}']);
-  assert.deepEqual([inPanel(page, 'I opened the MR').disabled, inPanel(page, 'I opened the MR').getAttribute('title')], [true, 'origin is being asked for your push.']);
-  posts(page, 'handed-done')[0]!.respond(200, { ok: true, result: { state: 'handed_over', branch: 'T-1-demo', error: { code: 'branch_not_pushed', message: 'origin has no T-1-demo.' } } });
+  assert.deepEqual([page.location.hash, shownScreens(page)], ['#app/T-1/mr', ['scrMr']]);
+  for (const action of ['approve', 'mr-create', 'handed-done', 'merged-archive']) {
+    assert.equal(posts(page, action).length, 0, action);
+  }
+  page.key('s');
   await page.flush();
-
-  // With an MR host: Push and open the MR… opens mr-create's confirmation; nothing is posted before Confirm.
-  inPanel(page, 'Push and open the MR…').click();
-  assert.deepEqual([page.$('confirm').hidden, page.$('confirm-title').textContent, page.$('confirm-ok').textContent], [false, 'Create merge request app/T-1?', 'Create the merge request']);
-  assert.match(page.$('confirm-text').textContent, /^Pushes branch T-1-demo to origin as Approve does, then opens a merge request on GitHub/);
-  // An open confirmation turns the panel's buttons off, as the bar's.
-  assert.deepEqual([inPanel(page, 'I opened the MR').disabled, inPanel(page, 'I opened the MR').getAttribute('title')], [true, 'a confirmation is open: confirm or cancel it first.']);
-  page.$('confirm-ok').click();
-  await page.flush();
-  assert.deepEqual(posts(page, 'mr-create').map((request) => request.body), ['{}']);
-  posts(page, 'mr-create')[0]!.respond(200, { ok: true, result: { state: 'handed_over', branch: 'T-1-demo', error: { code: 'push_failed', message: 'offline' } } });
-  await page.flush();
-
-  // Without one: Push… opens approve's confirmation; path B does not open an MR.
-  const off = handedOver({ mr_host: { host: 'github', reason: 'SF_GITHUB_TOKEN is not set' } });
-  page.streams.at(-1)!.emit('jobs', { jobs: [off] });
-  await show(page, detail(off));
-  const pathB = panelOf(page).querySelectorAll('.ho-path')[1]!;
-  assert.deepEqual([texts(pathB.children[1] as FakeElement).length, pathB.children[2]!.textContent], [2, 'Push…']);
-  inPanel(page, 'Push…').click();
-  assert.deepEqual([page.$('confirm-title').textContent, page.$('confirm-ok').textContent], ['Approve app/T-1?', 'Approve: push the branch']);
-  assert.match(page.$('confirm-text').textContent, /^Pushes branch T-1-demo to origin from your checkout/);
-  page.$('confirm-cancel').click();
-  assert.equal(posts(page, 'approve').length, 0);
+  assert.deepEqual(shownScreens(page), ['scrStream']);
 
   // Ask for changes: off for an empty or blank box; it sends say with the text.
   assert.deepEqual([inPanel(page, 'Ask for changes').disabled, inPanel(page, 'Ask for changes').getAttribute('title')], [true, 'write a message first.']);
@@ -658,16 +651,14 @@ test('job client (SF-107): the panel\'s actions: I opened the MR posts handed-do
   // More ▾: opens on a click with the focus on Take it back; the arrows move between its items.
   inPanel(page, 'More ▾').click();
   assert.deepEqual([menuOf(page).hidden, inPanel(page, 'More ▾').getAttribute('aria-expanded'), page.document.activeElement?.textContent.startsWith('Take it back')], [false, 'true', true]);
-  // Take it back and Refresh MR status; Abort is the header's Job ▾.
+  // Take it back only: Abort is the header's Job ▾, Refresh MR status the Merge request screen's.
   assert.deepEqual(menuOf(page).children.map((node) => [(node as FakeElement).getAttribute('role'), (node as FakeElement).className]),
-    [['menuitem', 'ho-item'], ['menuitem', 'ho-item']]);
+    [['menuitem', 'ho-item']]);
   const focused = (): string => page.document.activeElement?.textContent ?? '';
-  page.key('ArrowDown');
-  assert.equal(focused(), 'Refresh MR status');
   page.key('ArrowDown');
   assert.equal(focused().startsWith('Take it back'), true);
   page.key('ArrowUp');
-  assert.equal(focused(), 'Refresh MR status');
+  assert.equal(focused().startsWith('Take it back'), true);
   // A click outside closes it.
   page.$('composer-sentence').click();
   assert.equal(menuOf(page).hidden, true);
@@ -687,11 +678,14 @@ test('job client (SF-107): the panel\'s actions: I opened the MR posts handed-do
   assert.deepEqual([menuOf(page).hidden, posts(page, 'takeback').map((request) => request.body)], [true, ['{}']]);
 });
 
-test('job client (SF-200): More\'s Refresh MR status on a handed-over job without a record posts mr-status; none found says so alone; one found by the branch shows its line and the host\'s status; a later read by number shows the status only', async () => {
+test('job client (SF-200): the Merge request screen reads a handed-over job\'s merge request at once and every 30 s; the composer says what it found: none alone; one found by the branch its line and the host\'s status; a later read by number the status only', async () => {
   const page = await openJob(detail(handedOver(), { mr: true, mr_title: 'feat(T-1): Demo' } as Partial<Omit<Detail, 'job'>>));
   assert.equal(page.document.getElementById('mr-status-line'), null);
+  // The hand-over panel has no Refresh MR status of its own.
   inPanel(page, 'More ▾').click();
-  inPanel(page, 'Refresh MR status').click();
+  assert.equal(inPanel(page, 'Refresh MR status'), undefined);
+  page.$('composer-sentence').click();
+  inPanel(page, 'View merge request').click();
   await page.flush();
   assert.deepEqual(posts(page, 'mr-status').map((request) => request.body), ['{}']);
   posts(page, 'mr-status')[0]!.respond(200, { ok: true, result: { state: 'handed_over', branch: 'T-1-demo', mr: null, found: { count: 0 } } });
@@ -699,8 +693,7 @@ test('job client (SF-200): More\'s Refresh MR status on a handed-over job withou
   assert.equal(page.$('mr-status-line').textContent, 'No open merge request for branch T-1-demo.');
   assert.equal(page.document.getElementById('mr-line'), null);
 
-  inPanel(page, 'More ▾').click();
-  inPanel(page, 'Refresh MR status').click();
+  assert.equal(page.tick(30_000), 1);
   await page.flush();
   const mr = { host: 'github', number: 7, url: 'https://github.com/o/r/pull/7', state: 'open' };
   const status = { number: 7, url: mr.url, state: 'open', draft: false, mergeable: false, reason: 'its pipeline is still running', checks: 'pipeline running' };
@@ -714,8 +707,7 @@ test('job client (SF-200): More\'s Refresh MR status on a handed-over job withou
   assert.equal(page.$('mr-status-line').textContent,
     'Found by branch T-1-demo (newest of 2 open). On the host: #7 open, not mergeable: its pipeline is still running, checks: pipeline running.');
 
-  inPanel(page, 'More ▾').click();
-  inPanel(page, 'Refresh MR status').click();
+  assert.equal(page.tick(30_000), 1);
   await page.flush();
   posts(page, 'mr-status')[2]!.respond(200, { ok: true, result: { state: 'handed_over', branch: 'T-1-demo', mr, status: { ...status, mergeable: true, reason: undefined, checks: 'pipeline success' } } });
   await page.flush();
@@ -724,10 +716,13 @@ test('job client (SF-200): More\'s Refresh MR status on a handed-over job withou
   assert.equal(page.$('mr-status-line').textContent, 'On the host: #7 open, mergeable, checks: pipeline success.');
 });
 
-test('job client: the panel\'s Merged — archive is confirmed in place: a first click arms it (no dialog, nothing posted), a second posts merged-archive once and the outcome says the job left the board; a pushed job\'s row has it before Archive', async () => {
-  const page = await openJob(detail(handedOver(), { mr: true, mr_title: 'feat(T-1): Demo' } as Partial<Omit<Detail, 'job'>>));
-  const path = panelOf(page).querySelectorAll('.ho-path')[0]!;
-  assert.deepEqual(path.querySelectorAll('button').map((node) => node.textContent), ['I opened the MR', 'Merged — archive']);
+test('job client: Merged — archive is the Merge request screen\'s, confirmed in place: a first click arms it (no dialog, nothing posted), a second posts merged-archive once and the outcome says the job left the board; a pushed job\'s row leads there, Archive is Job ▾\'s', async () => {
+  // The hand-over panel has none; the screen of the handed-over job holds it beside I opened the MR.
+  const handedPage = await openJob(detail(handedOver(), { mr: true, mr_title: 'feat(T-1): Demo' } as Partial<Omit<Detail, 'job'>>));
+  assert.equal(handedPage.document.getElementById('merged-archive-button'), null);
+  const page = await openJob(detail(handedOver(), { mr: true, mr_title: 'feat(T-1): Demo' } as Partial<Omit<Detail, 'job'>>),
+    (path) => (path === 'api/jobs/app/T-1/mr-view' ? MR_VIEW : undefined), undefined, [], '/mr');
+  assert.deepEqual(page.$('mrActions').querySelectorAll('button').map((node) => node.textContent), ['Open merge request', 'I opened the MR', 'Refresh MR status', 'Merged — archive']);
   const merged = page.$('merged-archive-button');
   assert.deepEqual([merged.className, merged.getAttribute('title')], ['btn', 'Marks the job merged and archives it: the worktree is removed and the Task file archived; no branch is checked or deleted. Click twice.']);
   merged.click();
@@ -742,11 +737,14 @@ test('job client: the panel\'s Merged — archive is confirmed in place: a first
   await page.flush();
   assert.match(page.document.body.textContent, /Merged and archived: the job left the board \(its history is in jobs\/app\/T-1\.20261113T100000Z\); the branch T-1-demo is untouched\./);
 
-  const pushed = await openJob(detail(job('pushed', { prepared_commit: 'a'.repeat(40), worktree: null })));
-  const row = pushed.$('acts').querySelectorAll('button').map((node) => node.textContent);
-  // Merged — archive ends the row; Archive is the header's Job ▾ (Archive…).
-  assert.deepEqual(row.slice(row.indexOf('Merged — archive')), ['Merged — archive']);
+  const pushedRow = job('pushed', { prepared_commit: 'a'.repeat(40), worktree: null, mr_host: { host: 'github', reason: null } });
+  const pushed = await openJob(detail(pushedRow, { mr: true }), (path) => (path === 'api/jobs/app/T-1/mr-view' ? MR_VIEW : undefined));
+  // The composer's row leads to the Merge request screen; Archive is the header's Job ▾ (Archive…).
+  assert.deepEqual(pushed.$('acts').querySelectorAll('button').map((node) => [node.textContent, node.dataset.goto]), [['View merge request', 'mr']]);
   assert.equal(pushed.$('job-archive').textContent, 'Archive…');
+  pushed.$('mr-screen-button').click();
+  await pushed.flush();
+  assert.equal(pushed.location.hash, '#app/T-1/mr');
   pushed.$('merged-archive-button').click();
   await pushed.flush();
   assert.equal(pushed.$('merged-archive-button').textContent, 'Click again to archive');
@@ -784,13 +782,14 @@ test('job client (SF-107): an outcome from before the hand-over is the "Earlier,
   assert.equal(page.$('action-status').textContent, '');
 
   // An action taken on the panel: its outcome is current, with a × that dismisses it.
-  inPanel(page, 'I opened the MR').click();
+  inPanel(page, 'More ▾').click();
+  inPanel(page, 'Take it back').click();
   await page.flush();
   assert.equal(page.$('action-status').className, 'status pending dismissable');
-  posts(page, 'handed-done')[0]!.respond(200, { ok: true, result: { state: 'handed_over', branch: 'T-1-demo', error: { code: 'branch_not_pushed', message: 'origin has no T-1-demo.' } } });
+  posts(page, 'takeback')[0]!.respond(200, { ok: true, result: { state: 'ready_for_human_review', branch: 'T-1-demo' } });
   await page.flush();
   assert.equal(page.$('action-status').className, 'status ok dismissable');
-  assert.match(page.$('action-status').textContent, /^Pushed by you: T-1-demo is on origin; the job is handed_over\.×$/);
+  assert.match(page.$('action-status').textContent, /^Taken back: your checkout is back where it was; T-1-demo waits for you to approve \(state ready_for_human_review\)\.×$/);
   const close = page.$('action-status').querySelector('button')!;
   assert.deepEqual([close.textContent, close.getAttribute('aria-label')], ['×', 'Dismiss']);
   close.click();
@@ -854,8 +853,8 @@ test('job client (SF-286): a ready job shows the chip and the ready panel in pla
   const panel = readyOf(page);
   assert.equal(composer.children.indexOf(panel), composer.children.indexOf(page.$('confirm')) + 1);
   assert.deepEqual([panel.getAttribute('role'), panel.getAttribute('aria-label'), panel.dataset.key], ['group', 'Ready to push', 'app/T-1']);
-  assert.deepEqual(rowLabels(page), ['Review the MR and push', 'Ask for a change', 'More ▾']);
-  assert.deepEqual(panel.all().filter((node) => node.classList.contains('primary')).map((node) => node.id), ['review-mr-button']);
+  assert.deepEqual(rowLabels(page), ['Review the merge request', 'Ask for a change', 'More ▾']);
+  assert.deepEqual(panel.all().filter((node) => node.classList.contains('primary')).map((node) => [node.id, node.dataset.goto]), [['mr-screen-button', 'mr']]);
   assert.deepEqual([page.document.getElementById('abort-button') === null, page.$('job-abort').textContent], [true, 'Stop…']);
   assert.deepEqual([crowOf(page).hidden, texts(page.$('acts'))], [true, ['Send', 'Quick fix']]);
 
@@ -902,31 +901,29 @@ test('job client (SF-286): a ready job shows the chip and the ready panel in pla
   assert.deepEqual([crowOf(page).hidden, page.$('ask-button').getAttribute('aria-expanded')], [true, 'false']);
 });
 
-test('job client (SF-286): with the hand-over on, Hand over to my checkout leads the row; More ▾ holds the rest with their second lines, moves with the arrows, closes on Escape, a click outside and a choice; each item runs its action as before', async () => {
+test('job client (SF-286): with the hand-over on or off, Review the merge request leads the row; More ▾ holds Hand over with its second line and none of the Merge request screen\'s actions, moves with the arrows, closes on Escape, a click outside and a choice; its item runs its action as before', async () => {
   const shown = detail(readyJob(), { mr: true });
   shown.job = served(readyJob(), { handsOver: true });
   const page = await openJob(shown);
-  assert.deepEqual(rowLabels(page), ['Hand over to my checkout', 'Ask for a change', 'More ▾']);
-  assert.equal(page.$('handover-button').className, 'btn primary');
+  assert.deepEqual(rowLabels(page), ['Review the merge request', 'Ask for a change', 'More ▾']);
+  assert.equal(page.$('mr-screen-button').className, 'btn primary');
   const more = moreOf(page);
   assert.deepEqual([more.className, more.getAttribute('aria-haspopup'), more.getAttribute('aria-expanded'), readyMenu(page).hidden], ['btn', 'menu', 'false', true]);
   more.click();
   assert.deepEqual([readyMenu(page).hidden, moreOf(page).getAttribute('aria-expanded')], [false, 'true']);
   const items = (): FakeElement[] => readyMenu(page).children as FakeElement[];
+  // The push, the merge request and its status are the Merge request screen's: none of them here, no separator.
   assert.deepEqual(items().map((node) => [node.getAttribute('role'), node.textContent]), [
-    ['menuitem', 'Review the MR and pushPush from here instead of your checkout.'],
-    ['menuitem', 'Approve without review…Push the prepared branch, without the Merge request screen.'],
-    ['menuitem', 'Create merge request'],
-    ['separator', ''],
-    ['menuitem', 'Refresh MR status'],
-    ['menuitem', 'Merged — archive'],
+    ['menuitem', "Hand over to my checkoutPuts the branch in your IDE's checkout; you push from there."],
   ]);
+  for (const id of ['review-mr-button', 'approve-button', 'mr-create-button', 'mr-status-button', 'merged-archive-button']) {
+    assert.equal(page.document.getElementById(id), null, id);
+  }
   assert.equal(page.document.activeElement, items()[0]);
   page.key('ArrowDown');
-  assert.equal(page.document.activeElement, items()[1]);
+  assert.equal(page.document.activeElement, items()[0]);
   page.key('ArrowUp');
-  page.key('ArrowUp');
-  assert.equal(page.document.activeElement, items()[5]);
+  assert.equal(page.document.activeElement, items()[0]);
   // Escape closes the menu only: the page stays, the focus on More ▾.
   page.key('Escape');
   assert.deepEqual([readyMenu(page).hidden, page.$('job').hidden, page.document.activeElement, moreOf(page).getAttribute('aria-expanded')], [true, false, moreOf(page), 'false']);
@@ -935,81 +932,83 @@ test('job client (SF-286): with the hand-over on, Hand over to my checkout leads
   page.$('composer-sentence').click();
   assert.equal(readyMenu(page).hidden, true);
 
-  // Approve without review… opens the approve confirmation and closes the menu; while it is open the
-  // row's and the menu's actions are off with the reason, Ask for a change and More ▾ aside.
-  moreOf(page).click();
-  page.$('approve-button').click();
-  assert.deepEqual([readyMenu(page).hidden, page.$('confirm-title').textContent, page.$('confirm-ok').textContent], [true, 'Approve app/T-1?', 'Approve: push the branch']);
-  const actions = readyOf(page).all().filter((node) => node.tagName === 'BUTTON' && node.dataset.act !== undefined && node.dataset.act !== 'ask');
-  assert.deepEqual([...new Set(actions.map((node) => `${node.disabled} ${node.getAttribute('title')}`))], ['true a confirmation is open: confirm or cancel it first.']);
-  assert.equal(actions.length, 6);
-  assert.deepEqual([page.$('ask-button').disabled, moreOf(page).disabled], [false, false]);
-  // An item that is off says why as its second line.
-  moreOf(page).click();
-  assert.equal(page.$('mr-create-button').textContent, 'Create merge requesta confirmation is open: confirm or cancel it first.');
-  page.key('Escape');
-  page.$('confirm-cancel').click();
-  // Create merge request opens its confirmation.
-  page.$('mr-create-button').click();
-  assert.equal(page.$('confirm-title').textContent, 'Create merge request app/T-1?');
-  page.$('confirm-cancel').click();
-  // Refresh MR status and Hand over post at once.
-  moreOf(page).click();
-  page.$('mr-status-button').click();
-  await page.flush();
-  assert.deepEqual([readyMenu(page).hidden, posts(page, 'mr-status').length], [true, 1]);
-  page.$('handover-button').click();
-  await page.flush();
-  assert.deepEqual(posts(page, 'handover').map((request) => request.body), ['{}']);
-  // Job ▾'s Stop… its confirmation.
+  // While a confirmation (Job ▾'s Stop…) is open the menu's action is off with the reason, as its second line; Ask for a change and More ▾ aside.
   page.$('jhead').querySelector('[data-jobmenu]')!.click();
   page.$('job-abort').click();
   assert.equal(page.$('confirm-title').textContent, 'Stop app/T-1?');
-  page.$('confirm-cancel').click();
-  // Review the MR and push opens the Merge request screen.
+  const actions = readyOf(page).all().filter((node) => node.tagName === 'BUTTON' && node.dataset.act !== undefined && node.dataset.act !== 'ask');
+  assert.deepEqual(actions.map((node) => [node.id, node.disabled, node.getAttribute('title')]), [['handover-button', true, 'a confirmation is open: confirm or cancel it first.']]);
+  assert.deepEqual([page.$('ask-button').disabled, moreOf(page).disabled], [false, false]);
   moreOf(page).click();
-  page.$('review-mr-button').click();
+  assert.equal(page.$('handover-button').textContent, 'Hand over to my checkouta confirmation is open: confirm or cancel it first.');
+  page.key('Escape');
+  page.$('confirm-cancel').click();
+  // Hand over posts at once and closes the menu.
+  moreOf(page).click();
+  page.$('handover-button').click();
   await page.flush();
-  assert.deepEqual([readyMenu(page).hidden, page.location.hash], [true, '#app/T-1/mr']);
+  assert.deepEqual([readyMenu(page).hidden, posts(page, 'handover').map((request) => request.body)], [true, ['{}']]);
+  // Review the merge request opens the Merge request screen and posts nothing more.
+  page.$('mr-screen-button').click();
+  await page.flush();
+  assert.deepEqual([page.location.hash, shownScreens(page)], ['#app/T-1/mr', ['scrMr']]);
+  assert.equal(page.requests.filter((request) => request.method === 'POST').length, 1);
 });
 
-test('job client (SF-286): a ready panel\'s item that is off says why under its label: Create merge request without a token', async () => {
+test('job client (SF-286): the ready panel\'s primary leads to the Merge request screen in every case: without a token and without the MR text too (the screen says why)', async () => {
   const page = await openJob(detail(readyJob({ mr_host: { host: 'github', reason: 'SF_GITHUB_TOKEN is not set' } })));
-  const create = page.$('mr-create-button');
-  assert.deepEqual([create.disabled, create.textContent, create.querySelector('.muted')!.textContent], [true, 'Create merge requestSF_GITHUB_TOKEN is not set.', 'SF_GITHUB_TOKEN is not set.']);
-  // Without the MR text, Review the MR and push (the primary here) is off with its reason as its title.
-  assert.deepEqual([page.$('review-mr-button').disabled, page.$('review-mr-button').getAttribute('title')], [true, 'no MR text yet: written at Clean.']);
+  assert.equal(page.document.getElementById('mr-create-button'), null);
+  const primary = page.$('mr-screen-button');
+  assert.deepEqual([primary.disabled, primary.textContent, primary.dataset.goto], [false, 'Review the merge request', 'mr']);
+  primary.click();
+  await page.flush();
+  assert.deepEqual([page.location.hash, page.$('scrMr').querySelector('.mr-none')!.querySelector('b')!.textContent], ['#app/T-1/mr', 'No merge request yet']);
 });
 
-test('job client (SF-340): a continues job\'s Approve and Create merge request confirmations name the continued branch it pushes; the merge request\'s target stays the base', async () => {
-  const page = await openJob(detail(readyJob({ continues: 'release' }), { mr: true, mr_title: 'feat(T-1): Demo' } as Partial<Omit<Detail, 'job'>>));
-  page.$('approve-button').click();
+test('job client (SF-340): a continues job\'s Push branch only and Open merge request confirmations on the Merge request screen name the continued branch it pushes; the merge request\'s target stays the base', async () => {
+  const withMr = { mr: true, mr_title: 'feat(T-1): Demo' } as Partial<Omit<Detail, 'job'>>;
+  const off = { mr_host: { host: 'github', reason: 'SF_GITHUB_TOKEN is not set' } };
+  // The detail api/jobs/app/T-1 answers: the first job's, then the merging one's.
+  const answered = detail(readyJob({ continues: 'release', ...off }), withMr);
+  const page = await openJob(answered,(path) => (path === 'api/jobs/app/T-1/mr-view' ? MR_VIEW : undefined), undefined, [], '/mr');
+  const mrButton = (label: string): FakeElement => page.$('mrActions').querySelectorAll('button').find((node) => node.textContent === label)!;
+  // The confirmation opens in its place on the screen.
+  const open = async (label: string): Promise<void> => {
+    mrButton(label).click();
+    await page.flush();
+    assert.equal(page.$('mrConfirmSlot').contains(page.$('confirm')), true, label);
+  };
+  // Without a token Push branch only is the main action: approve's confirmation.
+  await open('Push branch only');
   assert.equal(page.$('confirm-text').textContent,
     'Pushes branch release to origin: the one commit the factory prepared at Clean, rebased onto release. Nothing is committed or rebased now; a tip edited by hand is refused unless pushed as it is.');
   page.$('confirm-cancel').click();
-  page.$('mr-create-button').click();
+  const ready = readyJob({ continues: 'release' });
+  page.streams.at(-1)!.emit('jobs', { jobs: [ready] });
+  await show(page, detail(ready, withMr));
+  await open('Open merge request');
   assert.equal(page.$('confirm-text').textContent, 'Pushes branch release to origin as Approve does, then reuses the open merge request on GitHub from release into main.');
   page.$('confirm-cancel').click();
 
   // Handed over: pushed from the user's checkout, still onto release.
   const handed = handedOver({ continues: 'release' });
   page.streams.at(-1)!.emit('jobs', { jobs: [handed] });
-  await show(page, detail(handed, { mr: true, mr_title: 'feat(T-1): Demo' } as Partial<Omit<Detail, 'job'>>));
-  inPanel(page, 'Push and open the MR…').click();
+  await show(page, detail(handed, withMr));
+  await open('Open merge request');
   assert.equal(page.$('confirm-text').textContent, 'Pushes branch release to origin as Approve does, then reuses the open merge request on GitHub from release into main.');
   page.$('confirm-cancel').click();
-  const off = handedOver({ continues: 'release', mr_host: { host: 'github', reason: 'SF_GITHUB_TOKEN is not set' } });
-  page.streams.at(-1)!.emit('jobs', { jobs: [off] });
-  await show(page, detail(off));
-  inPanel(page, 'Push…').click();
+  const handedOff = handedOver({ continues: 'release', ...off });
+  page.streams.at(-1)!.emit('jobs', { jobs: [handedOff] });
+  await show(page, detail(handedOff, withMr));
+  await open('Push branch only');
   assert.match(page.$('confirm-text').textContent, /^Pushes branch release to origin from your checkout: /);
   page.$('confirm-cancel').click();
 
   // Pushed: the merge request comes from release into main.
   const pushed = job('pushed', { continues: 'release', prepared_commit: 'a'.repeat(40), worktree: null, mr_host: { host: 'github', reason: null } });
   page.streams.at(-1)!.emit('jobs', { jobs: [pushed] });
-  await show(page, detail(pushed, { mr: true, mr_title: 'feat(T-1): Demo' } as Partial<Omit<Detail, 'job'>>));
-  page.$('mr-create-button').click();
+  await show(page, detail(pushed, withMr));
+  await open('Open merge request');
   assert.equal(page.$('confirm-text').textContent,
     'Opens a merge request on GitHub from release into main, titled “feat(T-1): Demo”, with the rest of the MR text as its description. One already open for the branch is reused.');
   page.$('confirm-cancel').click();
@@ -1017,8 +1016,14 @@ test('job client (SF-340): a continues job\'s Approve and Create merge request c
   const opened = { ...pushed, mr: { host: 'github', number: 7, url: 'https://github.com/acme/app/pull/7', state: 'open' } };
   const merging = served(opened);
   page.streams.at(-1)!.emit('jobs', { jobs: [merging] });
-  await show(page, detail(merging, { mr: true, mr_title: 'feat(T-1): Demo' } as Partial<Omit<Detail, 'job'>>));
-  page.$('mr-merge-button').click();
+  Object.assign(answered, detail(merging, withMr));
+  await show(page, detail(merging, withMr));
+  // Merge… waits for the host's yes: the screen's status reads answer that it can be merged.
+  for (const read of posts(page, 'mr-status')) {
+    read.respond(200, { ok: true, result: { state: 'pushed', branch: 'release', mr: opened.mr, status: { number: 7, url: opened.mr.url, state: 'open', draft: false, mergeable: true } } });
+  }
+  await page.flush();
+  await open('Merge…');
   assert.match(page.$('confirm-text').textContent, /^Merges merge request #7 \(release\) into main on GitHub /);
   page.$('confirm-cancel').click();
   assert.deepEqual([posts(page, 'approve').length, posts(page, 'mr-create').length, posts(page, 'mr-merge').length], [0, 0, 0]);
@@ -1058,7 +1063,7 @@ test('job client (SF-072): a job waiting for limits offers Resume now beside Job
   assert.equal(posted().at(-1)!.body, '{}');
 });
 
-test('job client (SF-087): fetch_failed offers Retry first and posts it once; mr_failed offers Retry before Tell it to go on, not after a conflict turn; mr_push_failed keeps Push again', async () => {
+test('job client (SF-087): fetch_failed offers Retry first and posts it once; mr_failed offers Retry before Tell it to go on, not after a conflict turn; mr_push_failed leads to the Merge request screen', async () => {
   const fetchFailed = job('needs_human', { error: { code: 'fetch_failed', message: 'git fetch origin main failed.' } });
   const page = await openJob(detail(fetchFailed));
   const acts = (): FakeElement[] => page.$('acts').children as FakeElement[];
@@ -1085,11 +1090,14 @@ test('job client (SF-087): fetch_failed offers Retry first and posts it once; mr
   await show(page, detail(conflicted));
   assert.deepEqual(labels(), ['Tell it to go on']);
 
-  // A failed push keeps Push again (Approve), with no Retry.
+  // A failed push leads to the Merge request screen, which pushes again; no Retry, and nothing posted from here.
   const push = job('needs_human', { error: { code: 'mr_push_failed', message: 'git push origin T-1-demo failed: offline' }, prepared_commit: 'a'.repeat(40) });
   page.streams.at(-1)!.emit('jobs', { jobs: [push] });
-  await show(page, detail(push));
-  assert.deepEqual(labels(), ['Push again']);
+  await show(page, detail(push, { mr: true }));
+  assert.deepEqual(acts().map((node) => [node.textContent, node.className, node.dataset.goto]), [['Push again on the Merge request screen', 'btn primary', 'mr']]);
+  acts()[0]!.click();
+  await page.flush();
+  assert.deepEqual([page.location.hash, page.requests.filter((request) => request.method === 'POST' && request.path === 'api/jobs/app/T-1/approve').length], ['#app/T-1/mr', 0]);
 });
 
 // ---------- The plain explanation of the stop (SF-106) ----------
@@ -1227,27 +1235,28 @@ test('job client (SF-119): on a phone or without hover a tap on the workspace ch
   assert.equal(mouse.$('toast').hidden, true);
 });
 
-test('job client (SF-119): on a phone or without hover the Merge request tab without MR text stays tappable, aria-disabled, and its tap says why and stays on the Stream', async () => {
-  const page = await openJob(detail(job('working')), () => undefined, undefined, [], '', { matchMedia: mediaOf(true) });
-  const tab = () => page.$('jhead').querySelector('[data-goto="mr"]')!;
-  assert.deepEqual([tab().getAttribute('aria-disabled'), tab().disabled, tab().getAttribute('title')], ['true', false, 'No MR text yet: written at Clean']);
-  tab().click();
-  await page.flush();
-  assert.deepEqual([page.$('toast-text').textContent, page.location.hash, page.$('scrStream').hidden, page.$('scrMr').hidden], ['No MR text yet: written at Clean', '#app/T-1', false, true]);
-  // With a mouse: disabled, as the switch test says.
-  const mouse = await openJob(detail(job('working')), () => undefined, undefined, [], '', { matchMedia: mediaOf(false) });
-  assert.equal(mouse.$('jhead').querySelector('[data-goto="mr"]')!.disabled, true);
+test('job client (SF-119): on a phone, without hover and with a mouse alike, the Merge request tab without MR text is on; its tap opens the screen, which says when the text comes', async () => {
+  for (const touch of [true, false]) {
+    const page = await openJob(detail(job('working')), () => undefined, undefined, [], '', { matchMedia: mediaOf(touch) });
+    const tab = () => page.$('jhead').querySelector('[data-goto="mr"]')!;
+    assert.deepEqual([tab().getAttribute('aria-disabled'), tab().disabled, tab().getAttribute('title')], [null, false, 'No merge request yet: the text is written at Clean'], String(touch));
+    tab().click();
+    await page.flush();
+    assert.deepEqual([page.location.hash, page.$('scrStream').hidden, page.$('scrMr').hidden], ['#app/T-1/mr', true, false], String(touch));
+    assert.equal(page.$('scrMr').querySelector('.mr-none')!.querySelector('b')!.textContent, 'No merge request yet');
+  }
 });
 
-// Back to the planner (SF-208): a job's planner block as plannerOf sends it.
+// Back to the planner (SF-208): a job's planner block as plannerOf sends it. SUGGESTION: what an
+// older server sent as the planner's suggestion; the page draws nothing of it (SF-427).
 const SUGGESTION = { note: '<b>Keep</b> the button,\nrename it', sha256: 'a'.repeat(64), at: '2026-11-01T10:06:00.000Z' };
 const DISCUSS = { message: 'Use the Software Factory connector. Call guide.', url: 'https://chatgpt.com/?q=Use%20the' };
 const planned = (state: string, planner: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
-  job(state, { planner: { owner: 'chatgpt', chat: null, discuss: null, suggestion: null, ...planner }, ...extra });
+  job(state, { planner: { owner: 'chatgpt', chat: null, discuss: null, ...planner }, ...extra });
 const posted = (page: Page): Array<[string, unknown]> => page.requests.filter((request) => request.method === 'POST').map((request) => [request.path, JSON.parse(request.body!)]);
 const links = (node: FakeElement): Array<[string, string, string, string]> => node.querySelectorAll('a').map((link) => [link.textContent, link.href, link.target, link.rel]);
 
-test('job client: the planner block shows the planner\'s note as plain text with Send (the shown sha256) and Dismiss, their outcomes in the status line; Discuss the result and Open the planning chat open new tabs', async () => {
+test('job client: the planner block of a waiting job shows Discuss the result and Open the planning chat in new tabs, and no planner suggestion (SF-427)', async () => {
   const shown = planned('needs_human', { chat: 'https://chatgpt.com/c/abc', discuss: DISCUSS, suggestion: SUGGESTION }, { error: { code: 'iteration_limit', message: 'Three Fix sections.' } });
   const page = await openJob(detail(shown));
   const block = page.$('planner');
@@ -1255,47 +1264,18 @@ test('job client: the planner block shows the planner\'s note as plain text with
   // Right after the composer's sentence.
   const composer = page.$('composer').children as FakeElement[];
   assert.equal(composer[composer.indexOf(page.$('composer-sentence')) + 1], block);
-  const box = page.$('planner-suggestion');
-  assert.equal((box.children[0] as FakeElement).textContent, 'Planner suggests changes');
-  const note = box.querySelector('.planner-note')!;
-  // The note as text: no element of it, never HTML.
-  assert.deepEqual([note.textContent, note.children.every((child) => (child as FakeElement).tagName === undefined)], [SUGGESTION.note, true]);
+  // SF-427: no planner suggestion any more, even when an older server still sends one: no note, no
+  // Send, no Dismiss, nothing posted.
+  assert.deepEqual(['planner-suggestion', 'suggestion-send-button', 'suggestion-dismiss-button'].map((id) => page.document.getElementById(id)), [null, null, null]);
+  assert.equal(block.textContent.includes('rename it'), false);
   assert.deepEqual(links(block), [
     ['Discuss the result ↗', DISCUSS.url, '_blank', 'noopener noreferrer'],
     ['Open the planning chat ↗', 'https://chatgpt.com/c/abc', '_blank', 'noopener noreferrer'],
   ]);
-  const send = page.$('suggestion-send-button');
-  assert.deepEqual([send.textContent, send.disabled, send.className], ['Send', false, 'btn primary']);
-  send.click();
-  await page.flush();
-  assert.deepEqual(posted(page), [['api/jobs/app/T-1/suggestion-send', { sha256: SUGGESTION.sha256 }]]);
-  // While it is out, Send and Dismiss are off with the reason.
-  assert.deepEqual([page.$('suggestion-send-button').disabled, page.$('suggestion-send-button').getAttribute('title')], [true, 'the planner\'s suggestion is being sent.']);
-  assert.equal(page.$('suggestion-dismiss-button').disabled, true);
-  assert.equal(page.$('action-status').textContent.includes('Sending the planner\'s suggestion…'), true);
-  page.requests.filter((request) => request.method === 'POST')[0]!.respond(200, { ok: true, result: { state: 'working', queued: false } });
-  await page.flush();
-  assert.match(page.$('action-status').textContent, /Sent: the Implementer is working on it \(state working\)\./);
-
-  page.$('suggestion-dismiss-button').click();
-  await page.flush();
-  assert.deepEqual(posted(page)[1], ['api/jobs/app/T-1/suggestion-dismiss', {}]);
-  page.requests.filter((request) => request.method === 'POST')[1]!.respond(200, { ok: true, result: { dismissed: true } });
-  await page.flush();
-  assert.match(page.$('action-status').textContent, /Dismissed the planner's suggestion\./);
+  assert.deepEqual(posted(page), []);
 });
 
-test('job client: Send is off when the job takes no message; no suggestion, no Send; without a link Discuss is a Copy of the message; a stored link that is not a https://chatgpt.com/ one is never linked', async () => {
-  // The server says say is off (as for a cut-off step of the hand-over): so is Send, with its reason.
-  const reason = 'the hand-over was cut off; it is repaired first.';
-  const base = detail(planned('handed_over', { suggestion: SUGGESTION, discuss: DISCUSS }));
-  const row = base.job as unknown as { availability: Record<string, string> };
-  const off = await openJob({ ...base, job: { ...row, availability: { ...row.availability, say: reason } } as unknown as Job });
-  assert.deepEqual([off.$('suggestion-send-button').disabled, off.$('suggestion-send-button').getAttribute('title')], [true, reason]);
-  off.$('suggestion-send-button').click();
-  await off.flush();
-  assert.deepEqual(posted(off), []);
-
+test('job client: without a link Discuss is a Copy of the message; a stored link that is not a https://chatgpt.com/ one is never linked', async () => {
   const written: string[] = [];
   const page = await openJob(detail(planned('ready_for_human_review', { chat: 'https://evil.example/c/abc', discuss: { message: 'Use the software-factory MCP server.', url: null } })), () => undefined, { writeText: async (text) => void written.push(text) });
   const block = page.$('planner');
@@ -1356,12 +1336,7 @@ test('job client (SF-286): a ready job ChatGPT plans: More ▾ ends with Discuss
   assert.deepEqual([links(page.$('planner')), page.$('planner').querySelector('.chat-field')], [[], null]);
   moreOf(page).click();
   assert.deepEqual(readyMenu(page).children.map((node) => [(node as FakeElement).getAttribute('role'), (node as FakeElement).textContent]), [
-    ['menuitem', 'Review the MR and pushPush from here instead of your checkout.'],
-    ['menuitem', 'Approve without review…Push the prepared branch, without the Merge request screen.'],
-    ['menuitem', 'Create merge request'],
-    ['separator', ''],
-    ['menuitem', 'Refresh MR status'],
-    ['menuitem', 'Merged — archive'],
+    ['menuitem', "Hand over to my checkoutPuts the branch in your IDE's checkout; you push from there."],
     ['menuitem', 'Discuss the result ↗'],
     ['menuitem', 'Planning chat link…'],
   ]);
@@ -1400,15 +1375,14 @@ test('job client (SF-286): a ready job ChatGPT plans: More ▾ ends with Discuss
   assert.deepEqual(links(page.$('planner')).map(([text, href]) => [text, href]), [['Open the planning chat ↗', 'https://chatgpt.com/c/abc']]);
 });
 
-test('job client (SF-286, SF-421): a ready job\'s card says the planner\'s suggestion as a notice, the whole note in its title, and holds one button, Review, which opens the job\'s Merge request screen', async () => {
+test('job client (SF-286, SF-421, SF-427): a ready job\'s card says no planner suggestion, and holds one button, Review, which opens the job\'s Merge request screen', async () => {
   const ready = planned('ready_for_human_review', { suggestion: SUGGESTION, discuss: DISCUSS });
   const page = await openJob(detail(ready));
   assert.equal(crowOf(page).hidden, true);
   page.$('jhead').querySelector('[data-back]')!.click();
   await page.flush();
   const card = page.$('list-you').querySelectorAll('.card').find((node) => node.dataset.key === 'app/T-1')!;
-  const note = card.querySelector('.planner-clip')!;
-  assert.deepEqual([note.textContent, note.getAttribute('title')], [`The planner suggests changes: ${SUGGESTION.note}`, SUGGESTION.note]);
+  assert.deepEqual([card.querySelector('.planner-clip'), card.textContent.includes('rename it')], [null, false]);
   const buttons = card.querySelectorAll('button');
   assert.deepEqual(buttons.map((node) => [node.textContent, node.dataset.open, node.dataset.screen]), [['Review', 'app/T-1', 'mr']]);
   assert.equal(card.all().some((node) => node.textContent === 'Review the suggestion'), false);
@@ -1665,13 +1639,13 @@ test('job client (SF-313-3, QF3-1): a ready job with Ask for a change open shows
   page.$('quickfix-button').click();
   await page.flush();
   assert.deepEqual([posts(page, 'quickfix').length, posts(page, 'say').length], [0, 0]);
-  // Whatever the reason: with a confirmation open it is off and still not named.
-  moreOf(page).click();
-  page.$('approve-button').click();
+  // Whatever the reason: with a confirmation open (Job ▾'s Stop…) it is off and still not named.
+  page.$('jhead').querySelector('[data-jobmenu]')!.click();
+  page.$('job-abort').click();
   typeMessage(page, 'Rename the helper.');
   assert.deepEqual([page.$('quickfix-button').disabled, page.$('quickfix-button').getAttribute('title')], [true, 'a confirmation is open: confirm or cancel it first.']);
-  assert.equal(whyText(page).length > 0, true);
-  assert.equal(whyText(page).some((line) => line.includes('Quick fix') || line.includes('Send')), false);
+  // The row's other button (Review the merge request) only opens a screen and stays on: the line names nothing.
+  assert.deepEqual(whyText(page), []);
   page.$('confirm-cancel').click();
 
   // With a message: on; a click posts the box's text to quickfix, never to say.

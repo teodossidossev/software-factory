@@ -15,6 +15,7 @@ import type * as Changes from '../../src/changes.js';
 import type * as Coordinator from '../../src/coordinator.js';
 import type * as CoordinatorSkills from '../../src/coordinator-skills.js';
 import type * as Dashboard from '../../src/dashboard.js';
+import type * as DashboardDelivery from '../../src/dashboard-delivery.js';
 import type * as DashboardLandings from '../../src/dashboard-landings.js';
 import type * as DashboardReads from '../../src/dashboard-reads.js';
 import type * as DashboardWorkflow from '../../src/dashboard-workflow.js';
@@ -167,7 +168,8 @@ type ServerStreamPage = { entries: ServerStreamEntry[]; next: number; end: boole
 type ServerStreamLine = { line: number; entries: Awaited<ReturnType<typeof JobStream.lineEntries>> };
 type ServerTicketPage = {
   ticket: ServerTicketEntry;
-  task: Pick<Awaited<ReturnType<Dashboard.DashboardSetup['taskFile']>>, 'text' | 'sha256'> & { jira_source: ReturnType<typeof JiraPlan.jiraSourceOf> };
+  task: Pick<Awaited<ReturnType<Dashboard.DashboardSetup['taskFile']>>, 'text' | 'sha256' | 'mtime'> & { jira_source: ReturnType<typeof JiraPlan.jiraSourceOf> };
+  check_automatic: Awaited<ReturnType<Dashboard.DashboardAutoChecks['automatic']>>;
   plan: ServerPlan;
   check: ServerCheckView | null;
   check_rounds: number;
@@ -243,6 +245,10 @@ export interface Checks {
   ChainRow: Copy<ChainRow, ServerTickets['chains'][number]>;
   ArchivedRow: Copy<ArchivedRow, ServerTickets['archived'][number]>;
   LandingRow: Copy<LandingRow, ServerJobs['landings'][number]>;
+  CheckProof: Same<CheckProof, DashboardDelivery.CheckProof>;
+  LandingStep: Copy<LandingStep, DashboardDelivery.LandingStep>;
+  DeliveryView: Copy<DeliveryView, ServerDetail['delivery']>;
+  ArchivedMrView: Copy<ArchivedMrView, NonNullable<Awaited<ReturnType<typeof DashboardReads.archivedMrView>>>>;
   LandingSearch: Copy<LandingSearch, Awaited<ReturnType<DashboardLandings.Landings['search']>>>;
   WorkspaceRow: Copy<WorkspaceRow, ServerWorkspaces['workspaces'][number]>;
   WorkspaceEngineMode: Same<WorkspaceEngineMode, WorkspaceEngine.WorkspaceEngine>;
@@ -260,6 +266,8 @@ export interface Checks {
   CheckRound: Copy<CheckRound, DashboardReads.CheckRound>;
   TicketPlan: Copy<TicketPlan, ServerPlan>;
   PlanDependency: Copy<PlanDependency, ServerPlan['waits_for'][number]>;
+  TimelineKind: Same<TimelineKind, TicketHistory.TimelineKind>;
+  TimelineEntry: Copy<TimelineEntry, TicketHistory.TimelineEntry>;
   PlannerSessionView: Copy<PlannerSessionView, NonNullable<ReturnType<typeof Dashboard.plannerSessionView>>>;
   PrototypeEntry: Copy<PrototypeEntry, Prototypes.PrototypeEntry>;
   DigestList: Copy<DigestList, ServerDigests>;

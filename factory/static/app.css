@@ -428,8 +428,44 @@ pre.cm { margin: 0; background: var(--panel-2); border: 1px solid var(--border);
 /* The planning conversation's first message: long, so it scrolls inside its card. */
 #ticket pre.cm { max-height: 22em; overflow: auto; }
 .notline { background: var(--warn-bg); color: var(--fg); border-left: 3px solid var(--warn); padding: 3px 8px; font-size: 12.5px; border-radius: 3px; }
-.mrbar { flex: none; background: var(--panel); border-top: 1px solid var(--border); padding-block: 10px; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-.mrbar .sp { flex: 1; }
+/* The Merge request screen (job-delivery.js): the text, Save's row, "Before you push", the actions
+   with their hints and reasons, the automatic landing's rail; the archived run's page. */
+.mr-branch { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.mr-branch code { font: 11.5px var(--mono); background: var(--panel-2); border: 1px solid var(--border); border-radius: 3px; padding: 0 4px; }
+.mr-title { font-weight: 600; font-size: 15px; overflow-wrap: anywhere; }
+.mr-none { display: grid; gap: 6px; max-width: 640px; margin: 24px auto; }
+.mr-none p { margin: 0; }
+.mr-save { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.mr-feedback { display: flex; gap: 10px; flex-wrap: wrap; font-size: 12.5px; min-width: 0; overflow-wrap: anywhere; }
+.mr-actions hr { border: 0; border-top: 1px solid var(--border); margin: 4px 0; width: 100%; }
+.mr-act { display: grid; gap: 4px; justify-items: start; min-width: 0; }
+.mr-act .hint { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.mr-act .hint code { font: 11.5px var(--mono); background: var(--panel-2); border: 1px solid var(--border); border-radius: 3px; padding: 0 4px; }
+.mr-off { font-size: 12px; color: var(--del); overflow-wrap: anywhere; }
+.btn.wide { width: 100%; justify-content: center; }
+.mr-confirm:empty { display: none; }
+.mr-confirm .confirm { margin: 0; }
+.mr-host { display: grid; gap: 2px; font-size: 13px; overflow-wrap: anywhere; }
+ul.attention { margin: 0; padding-left: 18px; display: grid; gap: 6px; font-size: 13px; overflow-wrap: anywhere; }
+ul.attention .proof { color: var(--del); }
+ul.attention .proof.accepted { color: var(--fg); }
+.calm { margin: 0; font-size: 13px; }
+.rail { list-style: none; margin: 0; padding: 0; display: grid; }
+.rstep { display: grid; grid-template-columns: 20px minmax(0, 1fr); gap: 10px; padding: 8px 0; border-top: 1px solid var(--border); }
+.rstep:first-child { border-top: 0; }
+.rdot { width: 14px; height: 14px; margin-top: 2px; border-radius: 50%; border: 2px solid var(--border-strong); background: var(--bg); box-sizing: border-box; }
+.rstep.done .rdot { background: var(--add); border-color: var(--add); }
+.rstep.current .rdot { border-color: var(--accent); box-shadow: inset 0 0 0 3px var(--bg); background: var(--accent); }
+.rstep.failed .rdot { background: var(--del); border-color: var(--del); }
+.rbody { display: grid; gap: 2px; min-width: 0; font-size: 13px; overflow-wrap: anywhere; }
+.rdetail { font-size: 12px; color: var(--muted); }
+.rconflicts { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.handover .ho-next { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+#archived-mr { position: fixed; inset: 0; display: flex; flex-direction: column; background: var(--bg); z-index: 6; padding-top: env(safe-area-inset-top, 0px); padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }
+#archived-mr .arc-head { max-width: 1280px; margin: 0 auto 12px; display: grid; gap: 4px; }
+#archived-mr .arc-head h2 { margin: 0; font-size: 18px; }
+#archived-mr .lede { margin: 0; color: var(--muted); font-size: 13px; }
+@media (max-width: 980px) { .mr-save, .mr-feedback { align-items: flex-start; } }
 .edited { font: 600 11px var(--sans); color: var(--a-you); border: 1px solid var(--a-you); border-radius: 999px; padding: 0 7px; }
 .chipx { font: 12px var(--mono); border: 1px solid var(--border-strong); border-radius: 999px; padding: 0 8px; background: var(--panel-2); }
 .chipsx { display: flex; flex-wrap: wrap; gap: 4px; }
@@ -551,15 +587,11 @@ textarea.mdedit.fld { font: 12.5px/1.5 var(--mono); padding: 8px; border: 1px so
 /* Plan with: ChatGPT · Claude Code; the owner in use is pressed, not faded as a disabled button. */
 .tk-owner { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .tk-owner .btn.on { border-color: var(--accent); color: var(--accent); font-weight: 600; opacity: 1; cursor: default; }
-/* Back to the planner: the job page's planner block in the composer (the planner's note as plain
-   text, Send and Dismiss, the links), a card's suggestion clamped to three lines, and the planning
+/* Back to the planner: the job page's planner block in the composer (the links), and the planning
    chat link's field on the job page and the ticket page. */
 .composer .planner { display: grid; gap: 6px; font-size: 13px; }
-.planner-suggestion { display: grid; gap: 6px; border: 1px solid var(--border-strong); border-left: 3px solid var(--accent); border-radius: var(--radius-sm); padding: 8px 10px; background: var(--panel-2); }
-.planner-note { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; overflow: auto; }
 .planner-acts, .planner-links { display: flex; gap: 8px 12px; align-items: center; flex-wrap: wrap; }
 .planner-card { display: grid; gap: 4px; margin-top: 6px; }
-.planner-clip { font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3; overflow: hidden; }
 .card .planner-links { margin-top: 4px; font-size: 12px; }
 .chat-field { display: grid; gap: 4px; }
 .chat-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
@@ -703,23 +735,18 @@ button.tag:hover { border-color: var(--accent); }
 .handover .ho-facts .mono { color: var(--fg); overflow-wrap: anywhere; }
 .handover .ho-risks { display: inline-flex; flex-wrap: wrap; gap: 4px; align-items: center; }
 .handover .ho-chip { font: 11px var(--mono); color: var(--warn); background: var(--warn-bg); border: 1px solid var(--warn); border-radius: 999px; padding: 0 6px; }
-.handover .ho-paths { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-@media (max-width: 720px) { .handover .ho-paths { grid-template-columns: minmax(0, 1fr); } }
-.handover .ho-path { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; min-width: 0; padding: 10px 12px; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--panel); }
-.handover .ho-path ol { margin: 0 0 4px; padding-left: 20px; flex: 1; overflow-wrap: anywhere; }
-.handover .ho-path .btn { margin-top: auto; }
 .handover .ho-ask { display: grid; gap: 6px; }
 .handover .ho-ask textarea { width: 100%; }
 .handover .ho-askrow { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .handover .ho-askrow .muted { font-size: 12px; }
 :is(.handover, .ready) .ho-more { position: relative; flex: none; }
 :is(.handover, .ready) .ho-menu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 12; width: min(300px, calc(100vw - 32px)); display: grid; gap: 2px; padding: 6px; background: var(--panel); border: 1px solid var(--border-strong); border-radius: var(--radius); box-shadow: 0 12px 40px rgba(0,0,0,.2); }
-:is(.handover, .ready) .ho-item { all: unset; box-sizing: border-box; display: grid; gap: 2px; padding: 6px 8px; border-radius: var(--radius-sm); cursor: pointer; font-size: 13px; color: var(--fg); }
-:is(.handover, .ready) .ho-item .muted { font-size: 12px; }
-:is(.handover, .ready) .ho-item:hover, :is(.handover, .ready) .ho-item:focus-visible { background: var(--selected); }
-:is(.handover, .ready) .ho-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-:is(.handover, .ready) .ho-item.danger { color: var(--del); }
-:is(.handover, .ready) .ho-item[disabled] { opacity: .5; cursor: not-allowed; }
+:is(.handover, .ready, .tk-menu) .ho-item { all: unset; box-sizing: border-box; display: grid; gap: 2px; padding: 6px 8px; border-radius: var(--radius-sm); cursor: pointer; font-size: 13px; color: var(--fg); }
+:is(.handover, .ready, .tk-menu) .ho-item .muted { font-size: 12px; }
+:is(.handover, .ready, .tk-menu) .ho-item:hover, :is(.handover, .ready, .tk-menu) .ho-item:focus-visible { background: var(--selected); }
+:is(.handover, .ready, .tk-menu) .ho-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+:is(.handover, .ready, .tk-menu) .ho-item.danger { color: var(--del); }
+:is(.handover, .ready, .tk-menu) .ho-item[disabled] { opacity: .5; cursor: not-allowed; }
 :is(.handover, .ready) .ho-sep { height: 1px; margin: 4px 0; background: var(--border); }
 .handover .status.dismissable, .handover .status.earlier { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
 .handover .status.earlier { background: var(--panel); border: 1px dashed var(--border-strong); }
@@ -1417,7 +1444,6 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
 /* Every width: the reasons of the disabled buttons, shown only by the touch block; the tree's
    fold, shown only on a phone. */
 .why { display: none; font-size: 12px; color: var(--muted); gap: 2px; overflow-wrap: anywhere; }
-.mrbar .why { flex-basis: 100%; }
 #cxtree { display: none; }
 /* A tablet: the board's columns two by two, Needs you and Working first. */
 @media (max-width: 1023px) {
@@ -1586,3 +1612,33 @@ textarea.wl-input { resize: vertical; min-height: 28px; }
 #new-ticket .linkbtn { border: 0; padding: 0; background: none; color: var(--accent); font: inherit; text-decoration: underline; cursor: pointer; }
 @media (max-width: 899px) { .nt-body { grid-template-columns: minmax(0, 1fr); } }
 @media (max-width: 560px) { .nt-row, .nt-planner { grid-template-columns: minmax(0, 1fr); } .nt-drop { flex-wrap: wrap; } }
+
+/* The planned ticket page: the status line's queue dot, the four stages (Checked a button
+   to the Plan check, in the warning colour while the plan is not ready), the folds, the files by
+   folder, the Plan check's verdict line and the screenshot's dialog. */
+.tkhead .crumbs .back { color: var(--accent); }
+.tk-status .dot { background: var(--s-ended); }
+.tk-status.queued .dot { background: var(--accent); }
+.tk-status.draft .dot { background: var(--warn); }
+.strip.tk-stages { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.tk-stages .step.stopped { border-top-color: var(--warn); background: var(--warn-bg); }
+.tk-stages .step.stopped span { color: var(--fg); }
+.tk-stages .step a { color: var(--accent); }
+.step-jump { all: unset; display: grid; gap: 1px; cursor: pointer; min-width: 0; }
+.step-jump:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.tk-verdict { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
+.tk-acts { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; justify-content: space-between; }
+.tk-fold { display: grid; gap: 6px; }
+.tk-fold-sum { font-size: 13px; font-weight: 600; color: var(--fg); }
+.tk-fold-body { display: grid; gap: 8px; min-width: 0; }
+.tk-fold-body[hidden] { display: none; }
+.tk-sec { display: grid; gap: 4px; padding-top: 8px; border-top: 1px solid var(--border); min-width: 0; }
+.tk-folders { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.tk-folders .flist { padding-left: 12px; }
+.tk-details .deps { display: grid; gap: 2px; }
+.thumb-open { all: unset; cursor: zoom-in; display: block; line-height: 0; }
+.thumb-open:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.tk-viewer { position: fixed; inset: 5vh 5vw; z-index: 20; display: grid; grid-template-rows: minmax(0, 1fr) auto; gap: 8px; padding: 12px; background: var(--panel); border: 1px solid var(--border-strong); border-radius: var(--radius); box-shadow: 0 12px 40px rgba(0,0,0,.25); }
+.tk-viewer img { max-width: 100%; max-height: 100%; object-fit: contain; justify-self: center; min-height: 0; }
+.tk-viewer .row { display: flex; gap: 8px; align-items: center; }
+@media (max-width: 700px) { .strip.tk-stages { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

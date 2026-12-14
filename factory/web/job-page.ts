@@ -77,18 +77,14 @@ function renderHead(): void {
   const switcher = el('div', 'switch tabs');
   switcher.setAttribute('role', 'tablist');
   switcher.setAttribute('aria-label', 'Job screens');
-  const mrOk = mrAvailable();
   for (const [screen, text, key] of [['stream', 'Stream', 's'], ['changes', typeof job.files === 'number' ? `Changes ${job.files}` : 'Changes', 'c'], ['mr', 'Merge request', 'm']] as const) {
     const tab = button(ui.screen === screen ? 'on' : '', `${text} `, { goto: screen });
     tab.setAttribute('role', 'tab');
     tab.setAttribute('aria-selected', String(ui.screen === screen));
     tab.append(el('span', 'kbd', key));
+    // Before Clean the screen says when the factory writes the text.
     if (screen === 'mr') {
-      tab.setAttribute('aria-disabled', String(!mrOk));
-      // On a phone or a device without hover the tab stays tappable, and its tap says why
-      // (go's toast); with a mouse its title does.
-      tab.disabled = !mrOk && !media(TOUCH_QUERY);
-      tab.setAttribute('title', mrOk ? 'The merge request text' : 'No MR text yet: written at Clean');
+      tab.setAttribute('title', mrAvailable() ? 'The merge request text' : 'No merge request yet: the text is written at Clean');
     }
     switcher.append(tab);
   }
@@ -230,6 +226,8 @@ function setOutcome(key: string, outcome: Outcome | null): void {
   state.outcomes.set(key, outcome);
   if (key === state.key) {
     renderOutcome(outcome);
+    // The Merge request screen shows the outcome by its actions (job-delivery.js).
+    renderMrChecks();
   }
 }
 
@@ -292,9 +290,6 @@ function describeOutcome(action: string, result: unknown): Outcome {
   if (action === 'review') {
     return { level: 'ok', text: `The review of iteration ${data.iteration} runs again (state ${data.state}).` };
   }
-  if (action === 'suggestion-dismiss') {
-    return data.dismissed === true ? { level: 'ok', text: 'Dismissed the planner\'s suggestion.' } : { level: 'info', text: 'There was no suggestion of the planner to dismiss.' };
-  }
   if (action === 'last-review-dismiss' && typeof data.dismissed === 'number') {
     return { level: 'ok', text: `Dismissed ${counted(data.dismissed, 'comment')} of the last review.` };
   }
@@ -350,7 +345,6 @@ const DONE_TEXT: Readonly<Record<string, string>> = {
   archive: 'Archived', 'mr-create': 'Merge request opened', 'mr-merge': 'Merged', 'mr-status': 'MR status read',
   pause: 'Paused', resume: 'Resumed', restart: 'Restarted', handover: 'Handed over to your checkout', takeback: 'Taken back', 'handed-done': 'Your push is recorded',
   'merged-archive': 'Merged and archived',
-  'suggestion-send': 'Suggestion sent', 'suggestion-dismiss': 'Suggestion dismissed',
   'last-review-send': 'Comments sent', 'last-review-dismiss': 'Comments dismissed',
 };
 
@@ -528,11 +522,13 @@ async function run(action: string, key: string, body: Readonly<Record<string, un
   renderBoard();
   let outcome: Outcome | undefined;
   let unknownReason: string | undefined;
+  // The run a merge request read is of: its answer, or its failure, is that run's only.
+  const runAt = jobByKey(key)?.created_at ?? '';
   try {
     const result = await post(`api/jobs/${jobPath(key)}/${action}`, body);
     outcome = describeOutcome(action, result);
     if (action === 'mr-status') {
-      noteMrRead(key, actionResult(result));
+      noteMrRead(key, runAt, actionResult(result));
     }
     // The sent draft goes; text edited meanwhile stays.
     if ((MESSAGE_ACTIONS.includes(action) || action === 'resume') && typeof body.message === 'string' && state.drafts.get(key) === body.message) {
@@ -546,6 +542,10 @@ async function run(action: string, key: string, body: Readonly<Record<string, un
       cardSent(String(body.message ?? body.note ?? ''));
     }
   } catch (error) {
+    // A failed read of the merge request leaves its run no status that could still let Merge… through.
+    if (action === 'mr-status') {
+      state.mrStatus.delete(`${key}@${runAt}`);
+    }
     if (error instanceof ActionError) {
       outcome = { level: 'error', text: `${error.code}: ${error.message}` };
     } else {
@@ -734,8 +734,11 @@ function openConfirm(action: string): void {
   byId('confirm').hidden = false;
   renderConfirmButton();
   renderComposer();
-  // The stop card's actions wait while it is open.
+  // The stop card's actions wait while it is open; the Merge request screen's actions too, and it
+  // shows there when asked for there (job-delivery.js placeConfirm).
   refreshStop();
+  renderMrChecks();
+  placeConfirm();
   byId('confirm-cancel').focus();
 }
 
@@ -795,8 +798,10 @@ function closeConfirm(): void {
   byIdAs('discard', 'input').checked = false;
   byIdAs('as-is', 'input').checked = false;
   byIdAs('keep-files', 'input').checked = false;
+  placeConfirm();
   renderComposer();
   refreshStop();
+  renderMrChecks();
 }
 
 function submitConfirm(): void {
@@ -815,7 +820,10 @@ function submitConfirm(): void {
   // The job may have moved on while the confirmation was open: its availability now decides.
   const job = state.detail?.job ?? null;
   const off = job === null || keyOf(job) !== confirm.key ? 'the job is not loaded.'
-    : confirm.offer !== undefined && cardOffer()?.offer_id !== confirm.offer ? 'the stop changed while the confirmation was open; choose again.' : availability(confirm.action, job);
+    : confirm.offer !== undefined && cardOffer()?.offer_id !== confirm.offer ? 'the stop changed while the confirmation was open; choose again.'
+      // A push or a merge request carries the saved MR text only (job-delivery.js mrDeliver saves first).
+      : (confirm.action === 'approve' || confirm.action === 'mr-create') && mrUnsaved(confirm.key) ? 'the MR text has unsaved changes: save them first.'
+        : availability(confirm.action, job);
   if (off !== '') {
     setOutcome(confirm.key, { level: 'warn', text: `Not sent: ${off}` });
     return;
@@ -870,8 +878,9 @@ function act(action: string): void {
   } else if (action === 'review-mr') {
     go(key, 'mr');
   } else if (['abort', 'restart', 'approve', 'accept', 'mr-create', 'mr-merge', 'archive'].includes(action)) {
-    // The confirmation is the Stream's (the composer's): Job ▾ opens it from any screen.
-    if (ui.screen !== 'stream') {
+    // The confirmation is the Stream's (the composer's): Job ▾ opens it from any screen; the
+    // delivery actions of the Merge request screen open it there.
+    if (ui.screen !== 'stream' && !(ui.screen === 'mr' && MR_CONFIRMS.includes(action) && $('mrConfirmSlot') !== null)) {
       go(key, 'stream');
     }
     openConfirm(action);

@@ -32,6 +32,8 @@ import {
 } from '../src/execution/auto-land.js';
 import { ownHold, serveStartHolds } from '../src/execution/auto-land-holds.js';
 import { claimStart } from '../src/execution/auto-land-start.js';
+import { EXCLUSIONS, landingEligibility, proofExclusion } from '../src/execution/auto-land-eligibility.js';
+import { commandProved } from '../src/execution/auto-land-evidence.js';
 import { checkRecoveryPush, commitMerge, LANDING_FIX_FILE, LandingRecovery, mergeBase, recoveryFix } from '../src/execution/auto-land-recovery.js';
 import type { JobStorePort, LockPort, SettingsPort } from '../src/execution/ports.js';
 import type { Live } from '../src/execution/shared.js';
@@ -136,6 +138,10 @@ async function events(jobs: JobStore, ticket = 'SF-1'): Promise<Array<Record<str
   const text = await readFile(jobs.eventsPath(WS, ticket), 'utf8').catch(() => '');
   return text.trim().split('\n').filter((line) => line !== '').map((line) => JSON.parse(line) as Record<string, unknown>);
 }
+
+// The job's base_preparation events: [method, state, landing_id, conflict_files].
+const basePreparations = async (jobs: JobStore, ticket = 'SF-1'): Promise<unknown[]> =>
+  (await events(jobs, ticket)).filter((event) => event.type === 'base_preparation').map((event) => [event.method, event.state, event.landing_id, event.conflict_files]);
 
 const autoLandEvents = async (jobs: JobStore, ticket = 'SF-1'): Promise<Array<[unknown, unknown]>> =>
   (await events(jobs, ticket)).filter((event) => event.type === 'auto_land').map((event) => [event.action, event.detail]);
@@ -468,6 +474,108 @@ test('the claim refuses a canary whose workspace went back to classic between th
   // The next pass finds it waiting and reports it once.
   await land.pass();
   assert.deepEqual(await autoLandEvents(r.jobs), [['refused', CANARY_REFUSAL]]);
+});
+
+test('landingEligibility: each exclusion in the user\'s words (the landing id when the prepared commit is valid), none for a closed MR or an existing record, refused for continues, eligible with its readiness; read only', async () => {
+  const r = await rig();
+  const ports = { ...r.ports(), evidence: async () => undefined };
+  const handover = { branch: 'SF-1-x', saved: SHA, base: 'b'.repeat(40), previous: { branch: 'main' }, untracked: [], template: null, cleanup: null, at: T0, checked_at: null };
+  const id = landingId({ workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: SHA });
+  const answer = async (job: Job, events: Array<[JobState | null, JobState, number, string]> = READY, task = '', over: Partial<typeof ports> = {}): Promise<unknown> => {
+    await rm(r.jobs.dir(WS, 'SF-1'), { recursive: true, force: true });
+    await putTask(r.state, 'SF-1', task);
+    await putJob(r.jobs, job, events);
+    return landingEligibility({ ...ports, ...over }, job, r.workspace);
+  };
+  assert.deepEqual(await answer(jobOf({ state: 'pushed', mr: { ...MR, state: 'closed' } })), { kind: 'none' });
+  assert.deepEqual(await answer(jobOf({ handover: { ...handover, step: 'handing_over' } })), { kind: 'excluded', id, reason: 'The IDE hand-over needs attention.' });
+  assert.deepEqual(await answer(jobOf({ prepared_commit: null })), { kind: 'excluded', id: null, reason: 'The job has no valid prepared commit.' });
+  assert.deepEqual(await answer(jobOf({ prepared_commit: 'a'.repeat(50) })), { kind: 'excluded', id: null, reason: EXCLUSIONS.sha });
+  assert.deepEqual(await answer(jobOf(), []), { kind: 'excluded', id, reason: 'The current iteration has no matching readiness or push record.' });
+  assert.deepEqual(await answer(jobOf({ iteration: 2 }), READY), { kind: 'excluded', id: landingId({ workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 2, sha: SHA }), reason: EXCLUSIONS.state });
+  assert.deepEqual(await answer(jobOf({ state: 'pushed', mr: MR }), [['handed_over', 'pushed', 1, T0]]), { kind: 'excluded', id, reason: 'This branch was pushed from your IDE checkout.' });
+  assert.deepEqual(await answer(jobOf({ continues: 'release' })), { kind: 'refused', id, reason: CONTINUES_REFUSAL });
+  assert.deepEqual(await answer(jobOf(), READY, 'lands_after: [SF-9]\n', { dependencyStates: async (refs) => refs.map((ref) => ({ ...ref, state: 'pushed' as const })) }),
+    { kind: 'excluded', id, reason: 'A required earlier ticket has yet to merge.' });
+  assert.deepEqual(await answer(jobOf({ builds_on: 'SF-0' })), { kind: 'excluded', id, reason: 'The earlier part must merge and this branch must move onto the target.' });
+  // The evaluator's own reason after the user's words (the real evidence: no recorded tree).
+  assert.deepEqual(await answer(jobOf(), READY, '', { evidence: undefined }), {
+    kind: 'excluded', id, reason: 'Automatic landing needs more proof: the reviewed iteration has no recorded tree.', missing: 'the reviewed iteration has no recorded tree',
+  });
+  assert.equal(proofExclusion('x'), 'Automatic landing needs more proof: x.');
+  assert.deepEqual(await answer(jobOf()), { kind: 'eligible', id, sha: SHA, readyAt: '2026-12-13T09:30:00.000Z' });
+  assert.deepEqual(await answer(jobOf({ state: 'pushed', mr: MR }), [['ready_for_human_review', 'pushed', 1, '2026-12-13T09:40:00.000Z']]), { kind: 'eligible', id, sha: SHA, readyAt: '2026-12-13T09:40:00.000Z' });
+  assert.equal(await claimLanding(r.state, id, {
+    key: { workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: SHA }, status: 'finished', ready_at: T0, retries: 0, check_deadline: null, update_deadline: null,
+    update_started_at: null, request_id: null, merge_commit: null, archive_dir: null, mr: null, updater: null, steps: {}, result: { code: 'cancelled', reason: 'x' },
+  }), true);
+  assert.deepEqual(await answer(jobOf()), { kind: 'none' });
+  // The record is found first: a revision it landed or released says nothing, though a check would fail now.
+  const unmerged = { dependencyStates: async (refs: Array<{ workspace: string; ticket: string }>) => refs.map((ref) => ({ ...ref, state: 'pushed' as const })) };
+  assert.deepEqual(await answer(jobOf(), READY, 'lands_after: [SF-9]\n', unmerged), { kind: 'none' });
+  assert.deepEqual(await answer(jobOf(), READY, '', { evidence: undefined }), { kind: 'none' });
+  assert.deepEqual(await answer(jobOf({ continues: 'release' })), { kind: 'none' });
+  assert.deepEqual(await answer(jobOf({ handover: { ...handover, step: 'handing_over' } })), { kind: 'none' });
+  assert.deepEqual(await answer(jobOf(), []), { kind: 'none' });
+  // Read only: no event besides the state events written here, no notification.
+  assert.deepEqual((await events(r.jobs)).filter((event) => event.type !== undefined), []);
+  assert.deepEqual(r.notes, []);
+  // A pass over that revision with its dependency unmerged records no exclusion either.
+  await answer(jobOf(), READY, 'lands_after: [SF-9]\n');
+  await new AutoLand(r.ports(unmerged)).pass();
+  assert.deepEqual((await events(r.jobs)).filter((event) => event.type === 'landing_exclusion' || event.type === 'auto_land'), []);
+  assert.deepEqual(r.notes, []);
+});
+
+test('exclusions: recorded once per run, iteration, landing id and reason (scrubbed), never notified; a new reason or iteration is recorded again; a job changed under the lock records nothing; continues stays a notified refusal', async () => {
+  const r = await rig();
+  await putTask(r.state, 'SF-1');
+  await putJob(r.jobs, jobOf(), READY);
+  const exclusions = async (): Promise<unknown[]> => (await events(r.jobs)).filter((event) => event.type === 'landing_exclusion').map(({ iteration, created_at, landing_id, detail }) => [iteration, created_at, landing_id, detail]);
+  const id = landingId({ workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 1, sha: SHA });
+  const proof = 'Automatic landing needs more proof: the reviewed iteration has no recorded tree.';
+  const land = new AutoLand(r.ports());
+  await land.pass();
+  await land.pass();
+  assert.deepEqual(await exclusions(), [[1, T0, id, proof]]);
+  // Another reason for the same revision: recorded once more.
+  await putTask(r.state, 'SF-1', 'lands_after: [SF-9]\n');
+  const waiting = new AutoLand(r.ports({ dependencyStates: async (refs) => refs.map((ref) => ({ ...ref, state: 'running' as const })) }));
+  await waiting.pass();
+  await waiting.pass();
+  assert.deepEqual(await exclusions(), [[1, T0, id, proof], [1, T0, id, 'A required earlier ticket has yet to merge.']]);
+  // The job changed between the eligibility and the lock: nothing recorded.
+  await putTask(r.state, 'SF-1');
+  const job = (await r.jobs.read(WS, 'SF-1'))!;
+  const handover = { branch: 'SF-1-x', saved: SHA, base: 'b'.repeat(40), previous: { branch: 'main' }, untracked: [], template: null, cleanup: null, at: T0, checked_at: null, step: 'asking' as const };
+  await r.jobs.write({ ...job, handover });
+  const moving = new AutoLand(r.ports({
+    locks: { locked: async (work) => (await r.jobs.write({ ...job, handover, prepared_commit: 'b'.repeat(40) }), work()), gitLocked: (_name, work) => work() },
+  }));
+  await moving.pass();
+  assert.equal((await exclusions()).length, 2);
+  // Unchanged under the lock: the hand-over's exclusion is recorded.
+  await r.jobs.write({ ...job, handover });
+  await land.pass();
+  assert.deepEqual((await exclusions()).at(-1), [1, T0, id, 'The IDE hand-over needs attention.']);
+  await r.jobs.write(job);
+  // A new iteration: its own exclusion; an eligible revision then lands without one.
+  await putJob(r.jobs, { ...job, iteration: 2 }, [['preparing_mr', 'ready_for_human_review', 2, '2026-12-13T09:50:00.000Z']]);
+  await land.pass();
+  assert.deepEqual((await exclusions()).at(-1), [2, T0, landingId({ workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 2, sha: SHA }), proof]);
+  await new Evidenced(r.ports()).pass();
+  const archived = (await r.jobs.listAll()).find((dir) => dir.archived && dir.job?.ticket === 'SF-1')!.name;
+  assert.equal((await events(r.jobs, archived)).filter((event) => event.type === 'landing_exclusion').length, 4);
+  assert.deepEqual(r.calls.slice(0, 2), ['create ' + landingId({ workspace: WS, ticket: 'SF-1', created_at: T0, iteration: 2, sha: SHA }).slice(0, 8), `merge ${SHA.slice(0, 8)}`]);
+  // Never notified: only the landing's own actions are.
+  assert.equal(r.notes.some(([action]) => action === 'refused'), false);
+  // continues: a notified refusal, never an exclusion.
+  const c = await rig();
+  await putTask(c.state, 'SF-1');
+  await putJob(c.jobs, jobOf({ continues: 'release' }), READY);
+  await new Evidenced(c.ports()).pass();
+  assert.deepEqual(c.notes, [['refused', CONTINUES_REFUSAL]]);
+  assert.deepEqual((await events(c.jobs)).filter((event) => event.type === 'landing_exclusion'), []);
 });
 
 test('evidence: a job whose iteration lacks the reviewed tree stays with the user, logged once, with no refusal reported', async () => {
@@ -991,6 +1099,7 @@ test('recovery with an unchanged base: the worktree back on the pushed commit, t
   assert.equal(git(x.worktree, 'rev-parse', 'HEAD').trim(), x.w.sha);
   assert.deepEqual(x.fixes, [{ content: 'Make it pass.', state: 'pushed' }]);
   assert.deepEqual(x.notes, ['auto_land: recovery']);
+  assert.deepEqual(await basePreparations(x.jobs), [['merge', 'current', x.id, []]]);
   // A second request of the same landing, once dispatched (the job left pushed), is refused; another landing's on a working job too.
   await assert.rejects(x.recovery.recoverInRunner(WS, 'SF-1', { landing_id: x.id, fix: 'again' }), (error: unknown) => error instanceof FactoryError && error.code === 'landing_recovered');
   assert.throws(() => x.recovery.check(job, 'f'.repeat(64)), (error: unknown) => error instanceof FactoryError && error.code === 'invalid_state');
@@ -1006,6 +1115,7 @@ test('recovery with a moved base merges main in with a merge commit (no rebase);
   const merge = git(x.worktree, 'rev-parse', 'HEAD').trim();
   assert.deepEqual(git(x.worktree, 'rev-list', '--parents', '-n', '1', 'HEAD').trim().split(' ').slice(1), [x.w.sha, main]);
   assert.deepEqual([job.landing_recovery?.fix_parent_sha, job.landing_recovery?.base_sha, job.base_commit], [merge, main, main]);
+  assert.deepEqual(await basePreparations(x.jobs), [['merge', 'done', x.id, []]]);
   // The Fix's change, its reviewed tree, and the one Clean commit on the merge.
   await writeFile(join(x.worktree, 'feature.txt'), 'feature, fixed\n');
   git(x.worktree, 'add', '-A');
@@ -1046,10 +1156,14 @@ test('recovery with a conflict: the merge conflict turn, then the merge committe
     assert.deepEqual(x.fixes, []);
     assert.equal(await readFile(join(x.jobs.dir(WS, 'SF-1'), LANDING_FIX_FILE), 'utf8'), 'The Fix after the merge.');
     assert.equal(await x.recovery.inMergeConflict(job, x.worktree), true);
+    // The conflict is recorded with its files, under the landing's id.
+    assert.deepEqual(await basePreparations(x.jobs), [['merge', 'failed', x.id, ['README.md']]]);
     await writeFile(join(x.worktree, 'README.md'), resolved ? 'hello from both\n' : '<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> main\n');
     const live = { cwd: x.worktree } as Live;
     await x.recovery.mergeConflictIdle(job, live, { ok: true } as IdleOutcome);
     job = (await x.jobs.read(WS, 'SF-1'))!;
+    // Resolved: done, the files kept; markers left: failed again.
+    assert.deepEqual((await basePreparations(x.jobs)).at(-1), ['merge', resolved ? 'done' : 'failed', x.id, ['README.md']]);
     if (resolved) {
       const head = git(x.worktree, 'rev-parse', 'HEAD').trim();
       assert.equal(git(x.worktree, 'rev-list', '--parents', '-n', '1', 'HEAD').trim().split(' ').length, 3);
@@ -1384,6 +1498,28 @@ test('evidence on real records: a proved pass and a recorded Accept of a proved 
     await putTests(jobs, job, testsRecord(tree, { outcome: 'failed', exit_code: 1 }));
     await jobs.writeTests(WS, 'SF-1', 1, { ...(await jobs.readTests(WS, 'SF-1', 1))!, outcome: 'accepted_failing', accepted_at: '2026-12-13T09:12:00.000Z', accepted_from: 'failed' });
   }), undefined);
+  // What proved the tests (the Merge request screen's fallback reads it): a pass, or the Accept of a
+  // proved failure, said by the unified result that proves it even with no classic record to read.
+  const provedOf = async (setup: (jobs: JobStore, job: Job) => Promise<void>, engine?: 'workflow'): Promise<unknown> => {
+    const r = await rig(w.repo);
+    const job = jobOf({ prepared_commit: w.sha, worktree: '/wt/SF-1', ...(engine === undefined ? {} : { engine }) });
+    await r.jobs.write(job);
+    await putIteration(r.jobs, 'SF-1', 1, tree);
+    await setup(r.jobs, job);
+    return commandProved(r.jobs, job, 'tests', tree, COMMAND, tree);
+  };
+  const acceptedFailure = async (jobs: JobStore, job: Job): Promise<void> => {
+    await putTests(jobs, job, testsRecord(tree, { outcome: 'failed', exit_code: 1 }));
+    await jobs.writeTests(WS, 'SF-1', 1, { ...(await jobs.readTests(WS, 'SF-1', 1))!, outcome: 'accepted_failing', accepted_at: '2026-12-13T09:12:00.000Z', accepted_from: 'failed' });
+  };
+  // Each with the end of the run that proves it: the classic record's, or the unified result's (the
+  // workflow engine reads no classic record for it).
+  const END = '2026-12-13T09:11:00.000Z';
+  assert.deepEqual(await provedOf((jobs, job) => putTests(jobs, job, testsRecord(tree))), { accepted: false, ended_at: END });
+  assert.deepEqual(await provedOf((jobs, job) => putTests(jobs, job, testsRecord(tree)), 'workflow'), { accepted: false, ended_at: END });
+  assert.deepEqual(await provedOf(acceptedFailure), { accepted: true, ended_at: END });
+  assert.deepEqual(await provedOf(acceptedFailure, 'workflow'), { accepted: true, ended_at: END });
+  assert.match(((await provedOf(async () => undefined)) as { gap: string }).gap, /^the test command has no proved pass/);
   const unavailable = { outcome: 'unavailable' as const, exit_code: 127, reason: 'the command was not found (exit 127)' };
   assert.match((await evidenceOf(async (jobs, job) => {
     await claudePass(jobs);

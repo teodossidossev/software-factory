@@ -856,7 +856,7 @@ test('SF-080 a new Clean after an edit keeps the user\'s text as mr.md and in th
     assert.deepEqual(await actions(), ['saved', 'factory_new']);
     let shown = await view();
     assert.deepEqual([shown.edited, typeof shown.factory_new_at, shown.factory.title, shown.commit_differs, shown.editable], [true, 'string', 'feat(T-1): Change the README, take 2', false, false]);
-    assert.match(describeEvent(JSON.stringify({ ts: 'x', iteration: 2, type: 'mr_edited', action: 'factory_new' }))!.lines[0]!, /Clean wrote a new MR text; yours is kept\. Compare or reset on the Merge request screen\.$/);
+    assert.match(describeEvent(JSON.stringify({ ts: 'x', iteration: 2, type: 'mr_edited', action: 'factory_new' }))!.lines[0]!, /Clean wrote a new MR text; yours is kept\. Use the factory's text on the Merge request screen\.$/);
     const back = await runCli(env, ['takeback', 'app', 'T-1']);
     assert.equal(back.code, 0, back.stderr);
     await handoff(env, repo, 'off');
@@ -1223,6 +1223,15 @@ test('SF-378 MR preparation e2e: a conflict at the commit is one needs_human res
       ['mr_text', 1, 'pass', null], ['commit', 1, 'needs_human', 'rebase conflict'],
       ['mr_text', 2, 'pass', null], ['commit', 2, 'fail', 'unreviewed change'],
       ['mr_text', 3, 'pass', null], ['commit', 3, 'pass', null],
+    ]);
+    // How the branch came onto the target, as base_preparation events (a rebase, no landing): each conflict at Clean, the conflict
+    // turn's continuation (failed with markers left, then done), nothing for the unreviewed change, current at the last Clean.
+    const preparations = (await readFile(jobs.eventsPath('app', 'T-1'), 'utf8')).split('\n').filter((line) => line.includes('"base_preparation"'))
+      .map((line) => JSON.parse(line) as Record<string, unknown>).map((event) => [event.iteration, event.method, event.state, event.landing_id, event.conflict_files]);
+    assert.deepEqual(preparations, [
+      [1, 'rebase', 'failed', null, ['README.md']], [1, 'rebase', 'failed', null, ['README.md']],
+      [1, 'rebase', 'failed', null, ['README.md']], [1, 'rebase', 'done', null, ['README.md']],
+      [3, 'rebase', 'current', null, []],
     ]);
     assert.equal(execFileSync('git', ['--git-dir', origin, 'branch', '--list', BRANCH], { encoding: 'utf8' }), '');
   } finally {

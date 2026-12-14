@@ -67,6 +67,14 @@ export type EventRecord = { ts: string; iteration: number; continuation?: string
   // sf serve's automatic landing (src/execution/auto-land.ts): the landing's ID, what it did and its
   // detail (one line, scrubbed). The titles: AUTO_LAND_TITLES.
   | { type: 'auto_land'; action: AutoLandAction; landing_id: string; detail: string }
+  // Why the automatic landing leaves the run's revision to the user (src/execution/auto-land-eligibility.ts): the run (its
+  // created_at), the landing's ID when the revision has a valid prepared commit (else null) and the reason (one line,
+  // scrubbed). Never notified; written once per run, iteration, ID and reason.
+  | { type: 'landing_exclusion'; created_at: string; landing_id: string | null; detail: string }
+  // How the job's branch was brought onto its target: rebased at Clean or in its conflict turn, merged by a landing's
+  // recovery; already on it (current), brought onto it (done) or stopped (failed), the landing's ID (null outside a
+  // landing) and the files in conflict (scrubbed; [] without a conflict).
+  | { type: 'base_preparation'; method: 'rebase' | 'merge'; state: 'current' | 'done' | 'failed'; landing_id: string | null; conflict_files: string[] }
   // The last review of the iteration: its comments, or its error (timed_out: it reached its time
   // limit); ignored when the job had moved on before it ended.
   | { type: 'last_review'; comments: number; error?: string; timed_out?: true; ignored?: true }
@@ -125,8 +133,8 @@ export type EventRecord = { ts: string; iteration: number; continuation?: string
   // or the pass found the user's hand merge (hand: commit is a commit of the target that names the ticket and changes a path of the job's change, subject its subject).
   // With how host: mr_host and mr_url name the merge request, merged_at is the host's merge time when known. With how hand: merged_at is the commit's committer date.
   | { type: 'merged_on_target'; commit: string | null; target: string; how?: 'base' | 'host' | 'user' | 'hand'; mr?: number; mr_host?: JobMr['host']; mr_url?: string; merged_at?: string; subject?: string }
-  // The user's own action, never its text (src/user-actions.ts): a Say (sf say, a suggestion's or
-  // the last review's Send, a Resume with a message), written after its prompt was sent; a Settle
+  // The user's own action, never its text (src/user-actions.ts): a Say (sf say, the last review's
+  // Send, a Resume with a message), written after its prompt was sent; a Settle
   // of a ledger entry, written after the ledger, with the entry's id and the user's decision, at
   // the settlement's own time (the entry's settled.at); id and decision only for a Settle.
   // question_stop, only on a Say: the Say answered the Implementer's question, the stop's state

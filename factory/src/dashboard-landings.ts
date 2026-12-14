@@ -13,6 +13,7 @@ import { constants } from 'node:fs';
 import { type FileHandle, lstat, open } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { DashboardSetup } from './dashboard.js';
+import { archivedRunDir } from './dashboard-delivery.js';
 import { listLandings, OWNING_STATUSES } from './execution/auto-land.js';
 import type { Job, JobStore } from './jobs.js';
 import { firstLanding, type Landing, landingMergeTime, readLandings } from './landings.js';
@@ -37,6 +38,9 @@ export interface LandingRow {
   created_at: string;
   merged_at: string | null;
   landing: string | null;
+  // Whether the run shown is an archived one (its directory <ticket>.<YYYYMMDDTHHMMSSZ>), whose
+  // merge request the page opens by its created_at (GET api/jobs/<ws>/<ticket>/archived-mr).
+  archived_run: boolean;
 }
 
 // GET api/landings: the landed Tasks outside the jobs payload's window that match the search, and
@@ -51,6 +55,8 @@ interface LandedRun {
   workspace: string;
   ticket: string;
   dir: string;
+  // Whether dir is the run's archived directory (archivedRunDir).
+  archived: boolean;
   created_at: string;
   merged_at: string | null;
   // The run's revision, as an automatic landing's record keys it: its iteration and prepared commit.
@@ -199,7 +205,7 @@ export class Landings {
         continue;
       }
       const run: LandedRun = {
-        workspace: dir.workspace, ticket: dir.job.ticket, dir: dir.name, created_at: dir.job.created_at, merged_at: mergedAt(marks.first, dir.job.mr),
+        workspace: dir.workspace, ticket: dir.job.ticket, dir: dir.name, archived: dir.archived && archivedRunDir(dir.name, dir.job.ticket), created_at: dir.job.created_at, merged_at: mergedAt(marks.first, dir.job.mr),
         iteration: dir.job.iteration, sha: typeof dir.job.prepared_commit === 'string' ? dir.job.prepared_commit : null,
       };
       const key = `${run.workspace}/${run.ticket}`;
@@ -263,6 +269,7 @@ export class Landings {
       merged_at: run.merged_at,
       landing: owning.find(({ record: { key } }) => key.workspace === run.workspace && key.ticket === run.ticket && key.created_at === run.created_at
         && key.iteration === run.iteration && key.sha === run.sha)?.record.status ?? null,
+      archived_run: run.archived,
     })));
   }
 

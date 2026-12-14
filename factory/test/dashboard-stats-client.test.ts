@@ -467,7 +467,7 @@ test('stats client: loading, a failed read with Retry, "No jobs yet"; Escape goe
   assert.equal(root(page).hidden, false);
   root(page).querySelector('[data-back]')!.focus();
   page.key('Escape');
-  assert.deepEqual([root(page).hidden, page.$('board').hidden, page.location.hash], [true, false, '#']);
+  assert.deepEqual([root(page).hidden, page.$('board').hidden, page.location.hash], [true, false, '#board']);
 
   for (const [hash, shown] of [['#app/T-1', 'job'], ['#app/P-1/ticket', 'ticket'], ['#digest', 'digest'], ['', 'board']] as const) {
     page.location.hash = '#stats';

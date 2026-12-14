@@ -218,7 +218,7 @@ test('workflow client: #workflow and the Settings drawer\'s Workflow link open t
   assert.equal(root(page).hidden, false);
   root(page).querySelector('[data-back]')!.focus();
   page.key('Escape');
-  assert.deepEqual([root(page).hidden, page.$('board').hidden, page.location.hash], [true, false, '#']);
+  assert.deepEqual([root(page).hidden, page.$('board').hidden, page.location.hash], [true, false, '#board']);
   // The other pages hide it.
   for (const [hash, shown] of [['#app/T-1', 'job'], ['#goals', 'goals'], ['#stats', 'stats'], ['', 'board']] as const) {
     page.location.hash = '#workflow';

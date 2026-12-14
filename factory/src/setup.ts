@@ -17,7 +17,7 @@ import { type Job, type JobState, type JobStore, TERMINAL_STATES } from './jobs.
 import { derivedDescription } from './digest.js';
 import { mergedOnTarget } from './digest-jobs.js';
 import {
-  checkWorkspaceText, type DigestSettings, digestSettings, digestTimesSchema, editedEntry, type HandoffMode, loadRegistry, MAX_DIGEST_TIMES, MAX_LANGUAGE_CHARS, type Registry, resolveWorkspace, saveRegistry, verifyCheckout,
+  AUTO_LAND_WORKSPACE, checkWorkspaceText, type DigestSettings, digestSettings, digestTimesSchema, editedEntry, type HandoffMode, loadRegistry, MAX_DIGEST_TIMES, MAX_LANGUAGE_CHARS, type Registry, resolveWorkspace, saveRegistry, verifyCheckout,
   type Workspace, workspaceApp, type WorkspaceColor, workspaceColor, workspaceDigest, type WorkspaceEdit, type WorkspaceEntry, WORKSPACE_NAME_DESCRIPTION, WORKSPACE_NAME_PATTERN,
 } from './registry.js';
 import { approvePlan, type PlanApproval } from './plan-approval.js';
@@ -51,6 +51,8 @@ export interface WorkspaceRow {
   description: string | null;
   derived_description: string | null;
   digest: { track: boolean; my_work: boolean };
+  // auto_land of workspaces.json, read at each call, as resolveWorkspace's autoLand; else absent.
+  auto_land?: true;
 }
 
 // The workspaces payload's settings: the hand-over default (SF_HANDOFF) and the morning
@@ -295,8 +297,6 @@ async function exists(path: string): Promise<boolean> {
   }
 }
 
-
-
 // The checkout's default branch: the branch origin/HEAD points at, else "main".
 export async function defaultBranch(checkout: string): Promise<string> {
   const result = await runGit(checkout, ['symbolic-ref', '--short', '--quiet', 'refs/remotes/origin/HEAD']);
@@ -309,7 +309,7 @@ export async function defaultBranch(checkout: string): Promise<string> {
 function rowOf(name: string, entry: WorkspaceEntry, liveJobs: number, problem: string | null, derived: string | null): WorkspaceRow {
   return {
     name, path: entry.read_checkout, liveJobs, problem, handoff: entry.handoff ?? null, color: workspaceColor(name, entry.color),
-    ...(entry.label !== undefined ? { label: entry.label } : {}),
+    ...(entry.label !== undefined ? { label: entry.label } : {}), ...(entry.auto_land === true && name === AUTO_LAND_WORKSPACE && entry.product !== true ? { auto_land: true as const } : {}),
     app: workspaceApp(name, entry), description: entry.description ?? null, derived_description: derived, digest: workspaceDigest(entry),
   };
 }

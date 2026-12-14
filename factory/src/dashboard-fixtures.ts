@@ -75,7 +75,7 @@ function jobRow(ticket: string, title: string, state: JobState, extra: Partial<J
     workspace: WS, ticket, title, branch: `${ticket}-fixture`, base: 'main', continues: null, state, iteration: 1, updated_at: at('11:00'), created_at: at('09:00'),
     error: null, worktree: null, prepared_commit: null, fixes: 0, gate_fixes: 0, gate_tokens: 0, files: 1, mr: null, mr_host: { host: 'github', reason: null },
     paused: null, limit: null, task_changed: false, turn_limit: null, handover: null, handoff_skipped: null, claude_review: false, progress: null,
-    stop_code: null, stop_kind: null, stop_group: null, actions: [], availability: {}, planner: { owner: 'claude_code', chat: null, discuss: null, suggestion: null },
+    stop_code: null, stop_kind: null, stop_group: null, actions: [], availability: {}, home_user_only: false, planner: { owner: 'claude_code', chat: null, discuss: null, suggestion: null },
     cost_usd: 1.25, review: 'clean', now: null, tool_calls: 12, stop: null, last_review: null, ...extra,
   };
 }
@@ -112,12 +112,12 @@ const PLANNED: TicketRow = {
 
 const TICKETS: TicketsPayload = {
   tickets: [PLANNED], archived: [], job_lands_after: [], chains: [],
-  queue: { max_running: 3, running: 1, held: false, hold_reason: null, next: null, on_limit: 'resume-then-queue', limit_hold: null },
+  queue: { max_running: 3, running: 1, held: false, hold_reason: null, next: null, on_limit: 'resume-then-queue', limit_hold: null, manual_hold: false },
 };
 
 const HEALTH: HealthCheck[] = [{ label: 'Runners', status: 'ok', detail: 'Every runner answers.', since: at('08:00') }];
 
-const COORDINATOR: CoordinatorState = { status: { text: 'Fixture status: one ticket ready for review.', at: at('10:30') }, questions: [], link: null, status_requested_at: null, landed_today: 1 };
+const COORDINATOR: CoordinatorState = { status: { text: 'Fixture status: one ticket ready for review.', at: at('10:30') }, questions: [], link: null, status_requested_at: null };
 
 // The ready job's one iteration: a clean review and gate.
 const ITERATION: IterationRow = {

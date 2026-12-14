@@ -30,7 +30,7 @@ browserTest('board: the four columns show the cards by state, each job card with
   // The pushed job, not merged yet, waits folded in Needs you; nothing landed today.
   assert.equal(await fx.page.locator('#list-you [data-group="you:pushed"]').innerText().then((text) => text.replace(/\s+/g, ' ').trim()), 'Pushed, waiting for merge 1');
   assert.equal(await fx.page.locator('#col-landed').evaluate((node) => node.classList.contains('empty')), true);
-  const headings = await fx.page.locator('#cols h2').allTextContents();
+  const headings = await fx.page.locator('#cols .col h2').allTextContents();
   assert.deepEqual(headings.map((text) => text.replace(/\s+/g, ' ').trim()), ['Waiting 4', 'Working 2', 'Needs you 3', 'Landed today 0']);
   // Zen at the right end of Landed today's header spells today's count.
   assert.equal(await fx.page.locator('#col-landed .colhead #zen-slot .coord-zen').getAttribute('aria-label'), 'Zen: 0 landed today');
@@ -213,12 +213,12 @@ browserTest('top bar: More opens its menu and each item its page; Settings opens
     await fx.page.locator(`#${page} [data-back]`).click();
     await fx.page.locator('#cols').waitFor();
   }
-  // Home: marked as the page shown, its Needs you counts the three waiting jobs.
+  // Home: marked as the page shown, its headline counts the three waiting jobs.
   await fx.page.locator('#open-home').click();
   await fx.page.locator('#home').waitFor();
   assert.equal(hash(fx), '#home');
   assert.deepEqual([await fx.page.locator('#open-home').getAttribute('aria-current'), await fx.page.locator('#open-board').getAttribute('aria-current')], ['page', null]);
-  assert.equal(await fx.page.locator('#home-needs-count').innerText(), '3');
+  assert.equal(await fx.page.locator('#home-title').innerText(), '3 things wait for you');
   assert.equal(await fx.page.locator('#cols').isHidden(), true);
   assert.deepEqual(fx.problems, []);
 });

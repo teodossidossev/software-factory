@@ -91,7 +91,7 @@ const SECURITY_HEADERS = {
 // The dashboard's script: classic scripts that share the page's globals, in load order.
 // dashboard.html has one deferred <script> per entry, in this order; nothing at the top level of a
 // file uses a name defined in a later one.
-export const DASHBOARD_SCRIPTS = ['core.js', 'pin-selector.js', 'job-screens.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'coordinator.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'goals.js', 'workflow-planning.js', 'workflow-view.js', 'workflow-editor.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'engine.js', 'skills.js', 'health.js', 'pins.js', 'main.js'] as const;
+export const DASHBOARD_SCRIPTS = ['core.js', 'pin-selector.js', 'job-screens.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'reports.js', 'goals.js', 'workflow-planning.js', 'workflow-view.js', 'workflow-editor.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'engine.js', 'skills.js', 'health.js', 'pins.js', 'main.js'] as const;
 export type DashboardScript = (typeof DASHBOARD_SCRIPTS)[number];
 // The files of each entry of DASHBOARD_SCRIPTS, in load order: url, the file
 // served, is the build output dist/web/<name>.js; source, the file written by hand, is
@@ -243,7 +243,7 @@ export interface RunningDashboard {
   // A health check's status changed: every open page gets the checks again.
   healthChanged(): void;
   // The coordinator's state changed (an sf coordinator write): every open page is told, and its
-  // Coordinator card reads GET api/coordinator again.
+  // Home reads GET api/coordinator again to tell whether the coordinator is connected.
   coordinatorChanged(): void;
   close(): Promise<void>;
 }

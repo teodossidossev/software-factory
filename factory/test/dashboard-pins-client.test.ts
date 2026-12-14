@@ -67,9 +67,9 @@ test('Shift+P turns the mode on and off (body.pointing), on every page, without 
   // Escape leaves the mode and does nothing else: the Stats page stays.
   const escape = page.key('Escape');
   assert.deepEqual([pointing(page), escape.defaultPrevented, page.location.hash, page.$('stats').hidden], [false, true, '#stats', false]);
-  // The next Escape goes Back to the board (whose hash the fake page keeps as '#').
+  // The next Escape goes Back to the board (#board: an empty hash is the Home).
   page.key('Escape');
-  assert.deepEqual([page.location.hash, page.$('board').hidden], ['#', false]);
+  assert.deepEqual([page.location.hash, page.$('board').hidden], ['#board', false]);
   // In a text field Shift+P is a P.
   page.$('workspace-description').focus();
   const typed = page.key('P', { shiftKey: true });

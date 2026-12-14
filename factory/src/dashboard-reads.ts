@@ -15,12 +15,11 @@ import { jobDetail, planOf, ticketEntry, ticketsPayload, workspacesPayload } fro
 import { readWorkflowView } from './dashboard-workflow.js';
 import { workflowOverlayRead } from './dashboard-workflow-editor.js';
 import { mergeRequestOverviewRead, mergeRequestThreadsRead, openMergeRequestsRead } from './dashboard-routes.js';
-import { landedToday } from './digest-jobs.js';
 import { FactoryError } from './errors.js';
 import { sendJson, statusOf } from './http.js';
 import { ENGINE_STATUS, inspectWorkspaceEngine } from './workspace-engine.js';
 import { lineEntries, type StreamEntry, streamContext } from './job-stream.js';
-import type { Job, JobStore } from './jobs.js';
+import type { Job } from './jobs.js';
 import { readPins } from './pins.js';
 import { evidenceBytes } from './result-evidence.js';
 import { jobCommandResult } from './review-result-store.js';
@@ -72,24 +71,17 @@ export function checkRoundList(records: readonly CheckRecord[]): CheckRound[] {
   })).sort((a, b) => b.ended_at.localeCompare(a.ended_at));
 }
 
-// The Coordinator card's state: the open questions as {id, text, at} only, without the ticket they
-// are about, and no receipts of answered ones.
+// The coordinator's state as GET api/coordinator answers it: the open questions as {id, text, at}
+// only, without the ticket they are about, and no receipts of answered ones.
 export type CoordinatorCard = Omit<CoordinatorState, 'questions' | 'answered_questions'> & { questions: Array<Pick<CoordinatorQuestion, 'id' | 'text' | 'at'>> };
 function coordinatorCard({ answered_questions: _receipts, questions, ...state }: CoordinatorState): CoordinatorCard {
   return { ...state, questions: questions.map(({ id, text, at }) => ({ id, text, at })) };
 }
 
-// GET api/coordinator: the coordinator's card (coordinatorCard) and landed_today, the jobs landed
-// today (landedToday, counted at each read, never stored). When they cannot be counted, a warning
-// line and no landed_today: the card still answers.
-export async function coordinatorView(stateDir: string, jobs: JobStore): Promise<CoordinatorCard & { landed_today?: number }> {
-  const card = coordinatorCard(await readCoordinator(stateDir));
-  try {
-    return { ...card, landed_today: await landedToday(jobs) };
-  } catch (error) {
-    console.error(`warning: the jobs landed today could not be counted: ${error instanceof Error ? error.message : String(error)}`);
-    return card;
-  }
+// GET api/coordinator: the coordinator's state as the dashboard reads it (coordinatorCard). Home
+// tells from its status and status_requested_at whether the coordinator is connected.
+export async function coordinatorView(stateDir: string): Promise<CoordinatorCard> {
+  return coordinatorCard(await readCoordinator(stateDir));
 }
 
 // route: a GET through the route table, an empty 404 when no route matches; checkView: GET
@@ -118,9 +110,8 @@ export function readHandlers(ctx: DashboardContext) {
     { pattern: 'api/workspaces/*/workflow-overlay', when: (query) => overlayRead !== undefined && noQuery(query), handler: ({ res, remote, params: [workspace] }) => (remote ? empty(res, 404) : overlayRead!(res, workspace!)) },
     // The health checks' last result.
     { pattern: 'api/health', when: (query) => health !== undefined && noQuery(query), handler: ({ res }) => sendJson(res, 200, health!.list()) },
-    // The coordinator's state (src/coordinator.ts), which sf coordinator writes; POST api/coordinator/request writes its status_requested_at;
-    // and landed_today, counted at the read (src/digest-jobs.ts).
-    { pattern: 'api/coordinator', when: noQuery, handler: async ({ res }) => sendJson(res, 200, await coordinatorView(ctx.stateDir, jobs)) },
+    // The coordinator's state (src/coordinator.ts), which sf coordinator writes; POST api/coordinator/request writes its status_requested_at.
+    { pattern: 'api/coordinator', when: noQuery, handler: async ({ res }) => sendJson(res, 200, await coordinatorView(ctx.stateDir)) },
     // A workspace's vision page (src/vision.ts), which only sf vision writes: user content, under
     // its own policy (an opaque origin that loads nothing); the security headers set before stay.
     { pattern: 'vision/*', when: noQuery, handler: ({ res, params: [workspace] }) => visionRead(res, workspace!) },

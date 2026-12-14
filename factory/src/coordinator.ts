@@ -1,6 +1,8 @@
-// The coordinator's state, the dashboard's Coordinator card: what the coordinator (the user's
-// Claude Code session in the factory's checkout) does now, the questions it put to the user that
-// wait for an answer, and the link to its chat on claude.ai. In <state dir>/coordinator.json
+// The coordinator's state: what the coordinator (the user's Claude Code session in the factory's
+// checkout) does now, the questions it put to the user that wait for an answer, and the link to its
+// chat on claude.ai. sf serve answers it at GET api/coordinator; the dashboard's Home reads it to
+// tell whether the coordinator is connected (a status at most 2 hours old, no request for a status
+// unanswered for STATUS_REQUEST_MS). In <state dir>/coordinator.json
 // ({ version: 1, status: { text, at } | null, questions: [{ id, text, at, workspace?, ticket? }],
 // answered_questions: [{ id, workspace, ticket, asked_at, answered_at }], link, next_question,
 // status_requested_at }), written atomically with mode 0600 by sf serve only (one write at a time):
@@ -373,17 +375,17 @@ function textOrClear(words: readonly string[], flags: Flags, what: string): stri
 export const COORDINATOR_COMMANDS = {
   coordinator: {
     name: 'coordinator', args: [], openWhileUpdating: true,
-    description: 'The coordinator\'s state on the dashboard\'s Coordinator card: its status, the open questions with their ids, the chat\'s link',
+    description: 'The coordinator\'s state (GET api/coordinator; the dashboard\'s Home reads it): its status, the open questions with their ids, the chat\'s link',
     run: () => readCoordinator(serveStateDir()),
   },
   coordinatorStatus: {
     name: 'coordinator status', args: ['[text...]'], flags: ['--clear'],
-    description: `What the coordinator does now, on the dashboard's Coordinator card with its time: at most ${MAX_STATUS_CHARS} characters, several lines in one quoted argument (lines starting with "- " are a list; put -- before a text that starts with "-"); --clear removes it`,
+    description: `What the coordinator does now, with its time; while it is at most 2 hours old the dashboard's Home counts the coordinator as connected and leaves the stops of an auto_land workspace to it: at most ${MAX_STATUS_CHARS} characters, several lines in one quoted argument (lines starting with "- " are a list; put -- before a text that starts with "-"); --clear removes it`,
     run: (_s, words, flags) => setStatus(serveStateDir(), textOrClear(words, flags, 'status')),
   },
   coordinatorAsk: {
     name: 'coordinator ask', args: ['<text...>'], flags: ['--workspace <workspace>', '--ticket <ticket>'],
-    description: `Put a question that waits for the user's answer on the card (at most ${MAX_QUESTION_CHARS} characters, ${MAX_QUESTIONS} open; put -- before a text that starts with "-"); prints its id (q1, q2, ...); --workspace and --ticket, together: the ticket it is about (a registered workspace; the Task file may come later), counted on the Goals page once answered`,
+    description: `Put a question that waits for the user's answer in the coordinator's state (at most ${MAX_QUESTION_CHARS} characters, ${MAX_QUESTIONS} open; put -- before a text that starts with "-"); prints its id (q1, q2, ...); --workspace and --ticket, together: the ticket it is about (a registered workspace; the Task file may come later), counted on the Goals page once answered`,
     run: (_s, words, { workspace, ticket }) => {
       if ((typeof workspace === 'string') !== (typeof ticket === 'string')) {
         throw new FactoryError('bad_request', 'coordinator ask takes --workspace and --ticket together, or neither.');
@@ -393,18 +395,18 @@ export const COORDINATOR_COMMANDS = {
   },
   coordinatorAnswered: {
     name: 'coordinator answered', args: ['<id>'],
-    description: 'Take an answered question off the card; a receipt without its text stays (its ticket, when it was asked and answered) for the Goals page',
+    description: 'Take an answered question off the open ones; a receipt without its text stays (its ticket, when it was asked and answered) for the Goals page',
     run: (_s, [id = '']) => answerQuestion(serveStateDir(), id),
   },
   coordinatorLink: {
     name: 'coordinator link', args: ['[url]'], flags: ['--clear'],
-    description: 'The chat\'s link for the card\'s Open the chat: an https://claude.ai/ URL only; --clear removes it',
+    description: 'The chat\'s link, kept in the coordinator\'s state: an https://claude.ai/ URL only; --clear removes it',
     run: (_s, words, flags) => setLink(serveStateDir(), textOrClear(words, flags, 'link')),
   },
   // It writes nothing: no change event follows it (src/ipc-handlers.ts).
   coordinatorWaitRequest: {
     name: 'coordinator wait-request', args: [], flags: ['--timeout N'],
-    description: 'Wait until the dashboard asks for a status (a click on Zen\'s screen on the Coordinator card) and print the request\'s time; a request open already answers at once; --timeout N gives up after N seconds (exit 3). For a background task of the coordinator\'s session',
+    description: 'Wait until a status is asked for (POST api/coordinator/request; unanswered for 2 minutes, the dashboard\'s Home counts the coordinator as disconnected) and print the request\'s time; a request open already answers at once; --timeout N gives up after N seconds (exit 3). For a background task of the coordinator\'s session',
     run: (_s, _words, { timeout }) => waitRequest(serveStateDir(), typeof timeout === 'string' ? Number(timeout) * 1000 : null),
   },
 } satisfies Record<string, Command>;

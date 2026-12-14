@@ -49,6 +49,8 @@ async function openPage(jobs: ReturnType<typeof job>[], workspaces: ReturnType<t
     const match = /^api\/jobs\/([^/]+)\/([^/]+)$/.exec(path);
     return match ? detail(match[2]!) : undefined;
   }, clipboard, globals);
+  // The Board (an empty hash shows the Home).
+  page.location.hash = '#board';
   page.document.dispatch('DOMContentLoaded');
   await page.flush();
   const stream = page.streams.at(-1)!;
@@ -395,7 +397,7 @@ test('setup client: the new-ticket form posts the exact fields, clears on succes
   // The new ticket is a draft: its folded Drafts group opens to show it.
   const card = page.$('list-waiting').querySelectorAll('.card').find((item) => item.dataset.ticket === 'web/W-7')!;
   assert.deepEqual([card.classList.contains('hl'), card.scrolledIntoView, page.document.activeElement === card], [true, 1, true]);
-  assert.equal(page.location.hash, '');
+  assert.equal(page.location.hash, '#board');
   assert.deepEqual(page.requests.filter((request) => request.path.startsWith('http')), []);
   // Claude Code, in a planner session: the choice goes with the request; Create alone starts no
   // planner session.
@@ -1460,7 +1462,7 @@ test('setup client: Create & plan with ChatGPT opens the tab in the click itself
   await page.flush();
   const tab = page.opened[1]!.tab!;
   assert.deepEqual([tab.location.href, tab.opener, tab.closed], [row.conversation.url, null, false]);
-  assert.deepEqual([page.$('drawer').hidden, page.$('toast-text').textContent, page.location.hash], [true, createdText('web', 'W-7'), '']);
+  assert.deepEqual([page.$('drawer').hidden, page.$('toast-text').textContent, page.location.hash], [true, createdText('web', 'W-7'), '#board']);
   // The ticket's page opens once the stream lists the ticket.
   page.streams.at(-1)!.emit('tickets', { tickets: [row], archived: [] });
   await page.flush();
@@ -1615,7 +1617,7 @@ test('setup client: Create with Claude Code, answered with auto_planner, is Crea
   assert.equal(page.$('toast-text').textContent, 'The planner of web/W-9 started.');
   page.streams.at(-1)!.emit('tickets', { tickets: [row, ticket('web/W-9', { owner: 'claude_code' })], archived: [] });
   await page.flush();
-  assert.deepEqual([page.location.hash, page.$('drawer').hidden, posts(page).length, page.opened.length], ['#', false, 6, 0]);
+  assert.deepEqual([page.location.hash, page.$('drawer').hidden, posts(page).length, page.opened.length], ['#board', false, 6, 0]);
 });
 
 test('setup client: Create starts no planner when the answer has no auto_planner, nor for ChatGPT when it has; no page opens', async () => {
@@ -1632,7 +1634,7 @@ test('setup client: Create starts no planner when the answer has no auto_planner
   assert.deepEqual([posts(page).length, page.$('drawer').hidden, page.$('toast-text').textContent], [1, true, createdText('web', 'W-8')]);
   page.streams.at(-1)!.emit('tickets', { tickets: [ticket('web/W-8', { owner: 'claude_code' })], archived: [] });
   await page.flush();
-  assert.equal(page.location.hash, '');
+  assert.equal(page.location.hash, '#board');
 
   // ChatGPT, the answer with auto_planner: no start, no tab, no page.
   page.$('open-new-ticket').click();
@@ -1646,7 +1648,7 @@ test('setup client: Create starts no planner when the answer has no auto_planner
   assert.deepEqual([posts(page).length, page.opened.length, page.$('drawer').hidden, page.$('toast-text').textContent], [2, 0, true, createdText('web', 'W-9')]);
   page.streams.at(-1)!.emit('tickets', { tickets: [ticket('web/W-8', { owner: 'claude_code' }), ticket('web/W-9')], archived: [] });
   await page.flush();
-  assert.equal(page.location.hash, '');
+  assert.equal(page.location.hash, '#board');
   assert.equal(pageReads(page, 'web/W-9').length, 0);
 });
 
@@ -1664,11 +1666,11 @@ test('setup client: a ticket Create & plan made opens only where the create left
   page.$('open-new-ticket').click();
   page.streams.at(-1)!.emit('tickets', { tickets: [ticket('web/W-7')], archived: [] });
   await page.flush();
-  assert.deepEqual([page.location.hash, page.$('drawer').hidden], ['', false]);
+  assert.deepEqual([page.location.hash, page.$('drawer').hidden], ['#board', false]);
   page.$('drawer-close').click();
   page.streams.at(-1)!.emit('tickets', { tickets: [ticket('web/W-7')], archived: [] });
   await page.flush();
-  assert.equal(page.location.hash, '');
+  assert.equal(page.location.hash, '#board');
 
   // Create & plan answered, then Create: the plain create drops the earlier wait; nothing opens.
   page.$('open-new-ticket').click();
@@ -1687,7 +1689,7 @@ test('setup client: a ticket Create & plan made opens only where the create left
   await page.flush();
   page.streams.at(-1)!.emit('tickets', { tickets: [ticket('web/W-7'), ticket('web/W-8'), ticket('web/W-9')], archived: [] });
   await page.flush();
-  assert.equal(page.location.hash, '');
+  assert.equal(page.location.hash, '#board');
   assert.equal(page.opened.length, 2);
 });
 
@@ -1715,7 +1717,7 @@ test('setup client: a create sent while an earlier Create & plan still reads its
   assert.equal(page.opened[0]!.tab!.location.href, ticket('web/W-1').conversation.url);
   page.streams.at(-1)!.emit('tickets', { tickets: [ticket('web/W-1'), ticket('web/W-2')], archived: [] });
   await page.flush();
-  assert.equal(page.location.hash, '');
+  assert.equal(page.location.hash, '#board');
 
   // Create & plan W-3 waits for its read; Create & plan W-4 goes in and completes; W-3's late read opens nothing.
   page.$('open-new-ticket').click();
@@ -1729,7 +1731,7 @@ test('setup client: a create sent while an earlier Create & plan still reads its
   assert.deepEqual([page.opened[1]!.tab!.location.href, page.opened[2]!.tab!.location.href], [ticket('web/W-3').conversation.url, ticket('web/W-4').conversation.url]);
   page.streams.at(-1)!.emit('tickets', { tickets: [ticket('web/W-1'), ticket('web/W-2'), ticket('web/W-3')], archived: [] });
   await page.flush();
-  assert.equal(page.location.hash, '');
+  assert.equal(page.location.hash, '#board');
   page.streams.at(-1)!.emit('tickets', { tickets: [ticket('web/W-1'), ticket('web/W-2'), ticket('web/W-3'), ticket('web/W-4')], archived: [] });
   await page.flush();
   assert.equal(page.location.hash, '#web/W-4/ticket');
@@ -1806,7 +1808,7 @@ test('setup client: Create & plan uploads the images before it reads the link; a
   assert.deepEqual([page.opened[1]!.tab!.location.href, page.$('drawer').hidden, page.$('ticket-status').textContent], [ticket('web/W-2').conversation.url, false, failText('W-2')]);
   page.streams.at(-1)!.emit('tickets', { tickets: [ticket('web/W-1'), ticket('web/W-2')], archived: [] });
   await page.flush();
-  assert.deepEqual([page.location.hash, page.$('drawer').hidden], ['#', false]);
+  assert.deepEqual([page.location.hash, page.$('drawer').hidden], ['#board', false]);
 
   // Without a link, the status line ends with where the conversation is.
   const third = await plan('W-3');

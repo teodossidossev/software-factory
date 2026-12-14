@@ -922,7 +922,7 @@ test('stream client: Send, Tell it to go on ("Go on." for an empty box), Ctrl+En
   assert.deepEqual(sent(page)[7], ['archive', {}]);
 });
 
-test('stream client: Escape closes an open confirmation, then goes back to the board', async () => {
+test('stream client: Escape closes an open confirmation, then goes back to the view that opened the job (the Home for its link)', async () => {
   const page = await openJob(job('working'));
   act(page, 'Abort…').click();
   assert.equal(page.$('confirm').hidden, false);
@@ -930,7 +930,7 @@ test('stream client: Escape closes an open confirmation, then goes back to the b
   assert.deepEqual([page.$('confirm').hidden, page.$('job').hidden], [true, false]);
   page.$('streamwrap').focus();
   page.key('Escape');
-  assert.deepEqual([page.$('job').hidden, page.location.hash, posts(page).length], [true, '#', 0]);
+  assert.deepEqual([page.$('job').hidden, page.location.hash, posts(page).length], [true, '#home', 0]);
 });
 
 test('stream client: an unknown outcome shows its warning; Refresh state shows only when the state read after it failed, and reads it again', async () => {

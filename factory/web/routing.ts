@@ -17,13 +17,14 @@ const isField = (node: Element | null): node is Field => isTag(node, 'input') ||
 
 // ---------- The job page and the routing (the prototype's go, openTicket, route, setHash) ----------
 
-// The two main views under the top bar (home.js showMain): the home and the board. FIRST_VIEW is
-// the view of an empty hash.
+// The two main views under the top bar (home.js showMain): the Home and the Board. FIRST_VIEW is
+// the view of an empty hash, and of a hash that names nothing the page has.
 type MainView = 'home' | 'board';
-const FIRST_VIEW: MainView = 'board';
+const FIRST_VIEW: MainView = 'home';
 
 // The view shown: a main view, 'home' or 'board', a job's 'stream', 'changes' or 'mr' (ui.job is
-// its key "<ws>/<ticket>"), or a planned ticket's page 'ticket' (ui.ticket); ui.opener is the key
+// its key "<ws>/<ticket>"), or a planned ticket's page 'ticket' (ui.ticket); main: the main view
+// shown last, the one back() returns to (home.js); ui.opener is the key
 // of the card that opened it, focused again by the main view back() shows (home.js);
 // pending: the hash names a job or ticket not loaded yet. On the Stream: sel, the selected
 // entry (j, k, G), and open, the toggles open.
@@ -36,6 +37,7 @@ const FIRST_VIEW: MainView = 'board';
 // opened, used by that file's next draw only.
 interface UiState {
   screen: string;
+  main: MainView;
   job: string | null;
   ticket: string | null;
   opener: string | null;
@@ -60,7 +62,7 @@ interface UiState {
   };
 }
 const ui: UiState = {
-  screen: FIRST_VIEW, job: null, ticket: null, opener: null, pending: false, sel: -1, open: new Set(), related: null,
+  screen: FIRST_VIEW, main: FIRST_VIEW, job: null, ticket: null, opener: null, pending: false, sel: -1, open: new Set(), related: null,
   cx: { view: 'all', sel: null, cursor: null, rows: [], q: '', flat: false, collapsed: new Set(), mode: 'side', collapse: true, unfolded: new Set(), check: null, tree: true, line: null },
 };
 
@@ -78,15 +80,17 @@ function boardQuery(): string {
   return text === '' ? '' : `?${text}`;
 }
 
-// The URL hash of the view: none for the board without a filter or a search, #board?ws=<name>&q=
-// <text> with them (the board only), #home, #<ws>/<ticket> (the Stream), #<ws>/<ticket>/changes,
-// /mr, /ticket and the pages' own; a new one is a new history entry, so Back and Forward move
-// between them; replace (the search's typing) changes the current entry instead.
+// The URL hash of the view: #board for the board, #board?ws=<name>&q=<text> with a filter or a
+// search (the board only), #home, #<ws>/<ticket> (the Stream), #<ws>/<ticket>/changes, /mr,
+// /ticket and the pages' own; a new one is a new history entry, so Back and Forward move between
+// them; replace (the search's typing) changes the current entry instead. An empty hash shows the
+// Home and is left as it is while the Home shows.
 function setHash(replace = false): void {
   let h: string;
   if (ui.screen === 'board') {
-    const query = boardQuery();
-    h = query === '' ? '' : `board${query}`;
+    h = `board${boardQuery()}`;
+  } else if (ui.screen === 'home' && location.hash.slice(1) === '') {
+    return;
   } else {
     const page = ['home', 'stats', 'goals', 'workflow', 'merge-requests', 'skills', 'worklog'].includes(ui.screen) ? ui.screen : ui.screen === 'digest' ? (dg.id === null ? 'digest' : `digest/${dg.id}`) : ui.screen === 'ticket' ? `${ui.ticket}/ticket` : ui.screen === 'stream' ? ui.job : `${ui.job}/${ui.screen}`;
     h = (page ?? '').split('/').map(encodeURIComponent).join('/');
@@ -220,19 +224,19 @@ function applyWantedFocus(): void {
   }
 }
 
-// The view of the URL hash (on load and on every hashchange): #home and #board their main view; a
-// hash of a job or ticket the board does not have, or an unknown one, shows FIRST_VIEW; a job or
-// ticket is tried again when the jobs and tickets first arrive.
+// The view of the URL hash (on load and on every hashchange): an empty hash and #home the Home,
+// #board the Board; a hash of a job or ticket the board does not have, or an unknown one, shows
+// FIRST_VIEW (the Home); a job or ticket is tried again when the jobs and tickets first arrive.
 function route(): void {
   const raw = location.hash.slice(1);
   // The board with its filter and search (#board?ws=…&q=…), read before the hash is decoded.
   const boardHash = /^board(?:\?(.*))?$/.exec(raw);
-  if (boardHash !== null || raw === '') {
+  if (boardHash !== null) {
     byId('merge-requests').hidden = true;
     ui.pending = false;
     const filter = state.filter;
     const search = state.search;
-    readBoardQuery(boardHash?.[1] ?? '');
+    readBoardQuery(boardHash[1] ?? '');
     if (ui.screen !== 'board') {
       showMain('board');
     } else if (filter !== state.filter || search !== state.search) {

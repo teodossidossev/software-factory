@@ -528,7 +528,7 @@ test('goals client: "Show N Tasks" opens a labelled side panel of the week\'s Ta
   await page.flush();
   assert.deepEqual([root(page).querySelector('.gl-panel'), root(page).hidden, page.document.activeElement?.dataset.gl], [null, false, 'week-2026-11-02']);
   page.key('Escape');
-  assert.deepEqual([root(page).hidden, page.$('board').hidden, page.location.hash], [true, false, '#']);
+  assert.deepEqual([root(page).hidden, page.$('board').hidden, page.location.hash], [true, false, '#board']);
 });
 
 test('goals client: the coverage with the merges without a landing time and the scan\'s omissions; nothing but identifiers, counts and times', async () => {
@@ -643,7 +643,7 @@ test('goals client: loading, a failed read with Retry; an empty selection says n
   assert.equal(root(page).hidden, false);
   root(page).querySelector('[data-back]')!.focus();
   page.key('Escape');
-  assert.deepEqual([root(page).hidden, page.$('board').hidden, page.location.hash], [true, false, '#']);
+  assert.deepEqual([root(page).hidden, page.$('board').hidden, page.location.hash], [true, false, '#board']);
 
   for (const [hash, shown] of [['#app/T-1', 'job'], ['#app/P-1/ticket', 'ticket'], ['#digest', 'digest'], ['#stats', 'stats'], ['', 'board']] as const) {
     page.location.hash = '#goals';

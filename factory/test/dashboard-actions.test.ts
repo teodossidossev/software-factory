@@ -670,9 +670,10 @@ test('dashboard queue (SF-071, SF-072, SF-086): the eight POST routes with stric
   ]);
   await withDashboard('dash-act-queue', fakeActions(), async (dashboard) => {
     const base = dashboard.url;
-    // The tickets payload: the queue's state, each row's position and failed start.
+    // The tickets payload: the queue's state, each row's position and failed start. SF-423: a hold
+    // whose reason is neither the usage limit reset's nor an automatic landing's is the user's.
     const payload = JSON.parse((await fetchRaw(new URL('api/tickets', base))).body);
-    assert.deepEqual(payload.queue, { max_running: 2, running: 1, held: true, hold_reason: 'usage limit', next: { workspace: 'app', ticket: 'T-6' }, on_limit: 'resume-then-queue', limit_hold: null });
+    assert.deepEqual(payload.queue, { max_running: 2, running: 1, held: true, hold_reason: 'usage limit', next: { workspace: 'app', ticket: 'T-6' }, on_limit: 'resume-then-queue', limit_hold: null, manual_hold: true });
     assert.deepEqual(payload.tickets.map((row: Record<string, unknown>) => [row.ticket, row.queue_position, row.queue_error, row.queue_reason, row.queue_force]), [
       ['T-5', 1, null, 'plan not ready: 1 blocker, 0 major', false], ['T-6', 2, null, null, true], ['T-7', 3, null, 'plan approval required', true],
       ['W-1', null, { code: 'branch_exists', message: 'The branch exists.' }, null, false],

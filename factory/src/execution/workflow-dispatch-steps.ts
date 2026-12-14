@@ -72,6 +72,7 @@ import { contextOf, pinClassic, RECOVERY_INVALID, stopInvalidRecovery, validateR
 import { carryProvedChecks, checkCommandEvidence, readCommandCheck } from './workflow-command-adapters.js';
 import { discoverResult, journalPublishes, reconcileAtGate, roundJoin, stepHandler } from './workflow-dispatch-adapters.js';
 import { decisionRequestFor } from './workflow-decisions.js';
+import { ownedImplementerSession } from '../agent-scratch.js';
 
 // The classic boundaries a gate stands at.
 export type Boundary = 'turn' | 'review' | 'prepare' | 'tests' | 'e2e' | 'dashboard_screenshots' | 'mr_text' | 'commit' | 'handover';
@@ -112,9 +113,7 @@ export interface ClassicStop {
 // A gate's answer: whether the classic continuation runs, the job as the gate left it (carry it into
 // the classic step's state change), and the attempt a delivery effect records.
 export interface GateAnswer {
-  go: boolean;
-  job: Job;
-  attempt?: DeliveryAttempt;
+  go: boolean; job: Job; attempt?: DeliveryAttempt;
   // A Retry continuation's check (#continued): it runs whatever the iteration's record says (an Accept
   // over its unavailable run included) and takes over no earlier pass: only its own new result earns credit.
   fresh?: 'tests' | 'e2e';
@@ -425,8 +424,8 @@ export class WorkflowSteps {
   // of its own) as the launch applies them (override): a review session's effort; a Fix round fresh or
   // resuming the job's session. unsupported: why a launch cannot take it (an Implementer turn's
   // effort, a resume of another session than the job's, a fresh MR text turn, a review session that
-  // resumes); undefined for a step that is no agent's.
-  #resolveAgent(job: Job, workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1, stepId: string): { effort: string | undefined; fresh: boolean; unsupported?: string } | undefined {
+  // resumes); undefined for a step that is no agent's. owned: the Implementer session this run's scratch owns (null: none), whose reference alone is available; undefined: not asked.
+  #resolveAgent(job: Job, workflow: EffectiveWorkflow, checkpoint: WorkflowCheckpointV1, stepId: string, owned?: string | null): { effort: string | undefined; fresh: boolean; unsupported?: string } | undefined {
     const node = place(workflow.flow).find((placed) => placed.node.id === stepId)?.node;
     const executors = workflow.bindings.executors ?? {};
     const actions = workflow.bindings.actions ?? {};
@@ -439,9 +438,9 @@ export class WorkflowSteps {
       const source = place(workflow.flow).find((placed) => placed.node.id === id)?.node;
       return source === undefined || isGroup(source) ? '' : source.executor;
     };
-    const references = PROVIDERS.flatMap((provider) => Object.entries(checkpoint.sessions[provider] ?? {}))
+    const references = PROVIDERS.flatMap((provider) => Object.entries(checkpoint.sessions[provider] ?? {}).map(([id, saved]) => [id, saved, provider] as const))
       .sort(([, a], [, b]) => a.attempt.localeCompare(b.attempt))
-      .map(([sourceStepId, saved]) => ({ sourceStepId, executorId: executorOf(sourceStepId), reference: saved.reference, available: true }));
+      .map(([sourceStepId, saved, provider]) => ({ sourceStepId, executorId: executorOf(sourceStepId), reference: saved.reference, available: owned === undefined || (provider === 'claude' && saved.reference === owned) }));
     const session = resolveWorkflowSession(node, executor, action, job.fix_session, references);
     if (session === undefined) {
       return undefined;
@@ -495,7 +494,8 @@ export class WorkflowSteps {
     const join = cursor === null ? undefined : checkpoint.joins?.[cursor];
     const running = [cursor, ...Object.values(join?.childAttempts ?? {})].filter((attempt): attempt is string => attempt !== null && checkpoint.attempts[attempt]?.disposition === 'active');
     const stepId = running.map((attempt) => checkpoint.attempts[attempt]!.stepId).find((id) => handlerOf(workflow, id) === handler);
-    const resolved = stepId === undefined ? undefined : this.#resolveAgent(job, workflow, checkpoint, stepId);
+    const owned = (await ownedImplementerSession(this.#ports.store.jobs.dir(job.workspace, job.ticket), job).catch(() => undefined)) ?? null;
+    const resolved = stepId === undefined ? undefined : this.#resolveAgent(job, workflow, checkpoint, stepId, owned);
     // #resolveAgent checked the effort against its launch's list (CODEX_EFFORTS for the gate).
     type Effort = H extends 'codex_gate' ? CodexEffort : ReviewEffort;
     return resolved === undefined || resolved.unsupported !== undefined ? undefined : { ...(resolved.effort !== undefined ? { effort: resolved.effort as Effort } : {}), fresh: resolved.fresh };

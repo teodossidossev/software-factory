@@ -160,6 +160,10 @@ const STOPS = {
     reason: 'Sandbox unavailable', button: () => 'Tell it to go on',
     sentence: (job: JobRow) => `The Implementer's sandbox could not start${said(job)}. Fix it on this machine, then tell it to go on.`,
   },
+  workflow_auth_refresh_required: {
+    reason: 'Agent sign-in required', button: () => 'Tell it to go on',
+    sentence: () => 'Sign in to the agent on this machine, then tell it to go on.',
+  },
   publish_failed: {
     reason: 'Iteration not published', button: () => 'Tell it to go on',
     sentence: (job: JobRow) => `The factory could not publish the Report and Patch of iteration ${shownIteration(job)}. Tell it to go on to try again.`,
@@ -229,7 +233,27 @@ interface StopWords {
 }
 // A code with an entry of STOPS.
 const isStopCode = (code: unknown): code is keyof typeof STOPS => typeof code === 'string' && Object.hasOwn(STOPS, code);
-// The entry of STOPS for a stop's canonical code (the server's stop_code).
-function stopEntry(code: unknown): StopWords {
+// The first words of a workflow agent's sandbox refusal (src/execution/workflow-agent-launch.ts's
+// WORKFLOW_SANDBOX_STOP): the native stop's message and its decision request's both start with them.
+const WORKFLOW_SANDBOX_STOP = 'The workflow agent sandbox could not start';
+// The words of a workflow agent's sandbox refusal: its native stop (Go on once fixed) and its
+// decision request (answered in the CLI with Retry or Stop).
+const WORKFLOW_SANDBOX: Readonly<Record<'native' | 'request', StopWords>> = {
+  native: {
+    reason: 'Workflow agent sandbox could not start', button: () => 'Tell it to go on',
+    // The message names what failed after the first words (the reason's words, never a path).
+    sentence: (job: JobRow) => `${firstLine(job.error?.message).replace(/\.$/, '')}. Fix it on this machine, then tell it to go on.`,
+  },
+  request: {
+    reason: 'Workflow agent sandbox could not start', button: () => 'Decide in the CLI',
+    sentence: (job: JobRow) => `${WORKFLOW_SANDBOX_STOP}. Answer the decision with sf decision resolve (Retry or Stop): sf decision list ${job.workspace} ${job.ticket}. Or abort the job.`,
+  },
+};
+// The entry of STOPS for a stop's canonical code (the server's stop_code); message: the stop's
+// message, which tells a workflow agent's sandbox refusal from the Implementer's classic one.
+function stopEntry(code: unknown, message?: unknown): StopWords {
+  if (typeof message === 'string' && message.startsWith(WORKFLOW_SANDBOX_STOP) && (code === 'sandbox_unavailable' || code === 'decision_requested')) {
+    return code === 'sandbox_unavailable' ? WORKFLOW_SANDBOX.native : WORKFLOW_SANDBOX.request;
+  }
   return isStopCode(code) ? STOPS[code] : STOPS.other;
 }

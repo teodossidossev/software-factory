@@ -57,6 +57,13 @@ import { type DecisionCause, requestId, type WorkflowDecisionRequestV1 } from '.
 import type { WorkflowDecision } from '../src/workflow-evaluator.js';
 import { canonicalSha256, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import { buildWorkflow } from '../src/workflow.js';
+import { atHeldStep, heldFrom, heldPreparation, publishHold, refusalProved, REFUSALS_DIR, rerunHeldRound, roundHold, sandboxHold, sandboxStopMessage } from '../src/execution/agent-holds.js';
+import { gatherFacts } from '../src/execution/workflow-arbiter.js';
+import { agentLaunchFor } from '../src/execution/workflow-agent-launch.js';
+import { type AgentHold, AUTH_REFRESH_INSTRUCTION, type SandboxRefusal, WORKFLOW_AUTH_REFRESH_REQUIRED, WORKFLOW_SANDBOX_STOP } from '../src/execution/workflow-agent-launch.js';
+import { stepHandler } from '../src/execution/workflow-dispatch-adapters.js';
+import { evidenceIntact } from '../src/workflow-decision-records.js';
+import { STOPS } from '../src/stops.js';
 
 const roots: string[] = [];
 after(() => Promise.all(roots.map((root) => rm(root, { recursive: true, force: true }))));
@@ -1519,4 +1526,186 @@ test('a needs_human decision published on a job already at needs_human writes de
   const broken = await world();
   await rm(join(broken.dir, 'workflow.checkpoint.json'));
   assert.deepEqual(await asRunner(broken.dir, () => requestHold(broken.ports, broken.job, { code: 'gate_budget', message: 'Budget.' })), { code: 'gate_budget', message: 'Budget.' });
+});
+
+// A guarded workflow agent's sandbox refusal at the world's prelaunch position (step a, no attempt,
+// iterations 2), as the launcher hands it over.
+async function refusalAt(current: World, overrides: Partial<SandboxRefusal['context']> = {}, launchId = 'a'.repeat(32)): Promise<Extract<AgentHold, { code: 'sandbox_unavailable' }>> {
+  const snapshot = (await (await checkpointStore(current.ports, current.job)).snapshot())!;
+  const context = {
+    workspace: 'app', ticket: 'T-1', created_at: STARTED, snapshot_digest: snapshot.digest, step_id: 'a', attempt: null, iterations: 2,
+    executor: { handler: stepHandler(snapshot.payload.workflow, 'a') ?? '', vendor: 'claude' as const }, role: 'review' as const, ...overrides,
+  };
+  return { kind: 'needs_human', code: 'sandbox_unavailable', message: 'refused', refusal: { reason: 'bwrap_missing', launch_id: launchId, refused_at: STARTED, context } };
+}
+
+test('a sandbox refusal of the current prelaunch position stages an infrastructure_error request with Retry and Stop, proved by its refusal record; the published and restored stops start with the sandbox words', async () => {
+  const current = await world();
+  const hold = await refusalAt(current);
+  const published = await asRunner(current.dir, () => sandboxHold(current.ports, current.job, hold));
+  assert.deepEqual(published, { code: DECISION_REQUESTED, message: `${WORKFLOW_SANDBOX_STOP}. ${WAITING}` });
+  const [pending] = await listDecisions(current.ports, current.job);
+  assert.ok(pending !== undefined);
+  const request = (await (await checkpointStore(current.ports, current.job)).load())!.decision_requests![pending.id]!.request;
+  assert.deepEqual(request.cause, { kind: 'infrastructure', code: 'sandbox_unavailable', reason: 'bwrap_missing' });
+  assert.deepEqual(request.offers.map((offer) => offer.handler), ['retry', 'stop']);
+  assert.deepEqual([request.stop_code, request.stop_message], ['sandbox_unavailable', sandboxStopMessage('bwrap_missing')]);
+  assert.ok(request.stop_message!.startsWith(WORKFLOW_SANDBOX_STOP));
+  assert.deepEqual(request.evidence.map((item) => item.path), [`${REFUSALS_DIR}/${'a'.repeat(32)}.json`]);
+  assert.equal(await evidenceIntact(current.dir, request.evidence), true);
+  // The record names the run, the snapshot, the position and the executor; no path, no diagnostic.
+  const record = JSON.parse(await readFile(join(current.dir, request.evidence[0]!.path), 'utf8')) as Record<string, unknown>;
+  assert.deepEqual(Object.keys(record).sort(), ['attempt', 'created_at', 'executor', 'iterations', 'launch_id', 'reason', 'refused_at', 'role', 'schema_version', 'snapshot_digest', 'step_id', 'ticket', 'workspace']);
+  // A changed record no longer proves the request.
+  await writeFile(join(current.dir, request.evidence[0]!.path), '{}\n');
+  assert.equal(await evidenceIntact(current.dir, request.evidence), false);
+  assert.equal(decisionMessage(current.job, request), `${WORKFLOW_SANDBOX_STOP}. ${WAITING}`);
+  assert.equal(decisionMessage(current.job), WAITING);
+});
+
+test('a sandbox refusal keeps its native stop without an infrastructure binding, and is dropped when it is another run\'s, snapshot\'s, position\'s or executor\'s', async () => {
+  const unbound = await world({ caps: BINDINGS.caps });
+  const native = await asRunner(unbound.dir, async () => sandboxHold(unbound.ports, unbound.job, await refusalAt(unbound)));
+  assert.deepEqual(native, { code: 'sandbox_unavailable', message: sandboxStopMessage('bwrap_missing') });
+  assert.deepEqual(await listDecisions(unbound.ports, unbound.job), []);
+  const current = await world();
+  for (const stale of [{ created_at: '2026-12-12T11:00:00.000Z' }, { snapshot_digest: 'f'.repeat(64) }, { iterations: 3 }, { attempt: attemptId(STARTED) }, { step_id: 'b' }, { executor: { handler: 'other', vendor: 'claude' as const } }]) {
+    const dropped = await asRunner(current.dir, async () => sandboxHold(current.ports, current.job, await refusalAt(current, stale)));
+    assert.equal(dropped, undefined, JSON.stringify(stale));
+  }
+  // A launch ID that is not the nonce's form proves nothing either.
+  assert.equal(await asRunner(current.dir, async () => sandboxHold(current.ports, current.job, await refusalAt(current, {}, '../x'))), undefined);
+  assert.deepEqual(await listDecisions(current.ports, current.job), []);
+});
+
+test('a step\'s sandbox refusal is published at decision_requested, its attempt still the checkpoint\'s cursor', async () => {
+  const current = await world();
+  const hold = await refusalAt(current);
+  const before = (await (await checkpointStore(current.ports, current.job)).load())!.position;
+  assert.equal(await asRunner(current.dir, () => publishHold(current.ports, current.job, { ok: false, hold }, { action: 'verdict' })), true);
+  const job = (await current.core.jobs.read('app', 'T-1'))!;
+  assert.deepEqual([job.state, job.error], ['needs_human', { code: DECISION_REQUESTED, message: `${WORKFLOW_SANDBOX_STOP}. ${WAITING}` }]);
+  assert.deepEqual((await (await checkpointStore(current.ports, current.job)).load())!.position, before);
+});
+
+test('a sandbox request is proved by its own refusal record: one record naming the request\'s run, snapshot, position and reason; a prelaunch one is admitted for arbitration on it', async () => {
+  const current = await world();
+  await asRunner(current.dir, async () => sandboxHold(current.ports, current.job, await refusalAt(current)));
+  const [pending] = await listDecisions(current.ports, current.job);
+  const request = (await (await checkpointStore(current.ports, current.job)).load())!.decision_requests![pending!.id]!.request;
+  assert.equal(await refusalProved(current.dir, request), true);
+  assert.equal(request.origin.attempt, null, 'a prelaunch refusal');
+  for (const stale of [{ origin: { ...request.origin, iterations: 3 } }, { snapshot_digest: 'e'.repeat(64) }, { created_at: '2026-12-12T11:00:00.000Z' }, { cause: { ...request.cause, reason: 'scratch_unsafe' } }, { evidence: [] }]) {
+    assert.equal(await refusalProved(current.dir, { ...request, ...stale } as WorkflowDecisionRequestV1), false, JSON.stringify(stale));
+  }
+  // Another cause is proved by its evidence alone.
+  assert.equal(await refusalProved(current.dir, { ...request, cause: { kind: 'infrastructure', code: 'tests_unavailable' } }), true);
+  // A changed record fails both the digest and the record's own check.
+  await writeFile(join(current.dir, request.evidence[0]!.path), '{}\n');
+  assert.equal(await refusalProved(current.dir, request), false);
+});
+
+test('Go on at a hold runs its held step again: a review round runs its reviewers again; MR preparation is prepared again; any other message is the Implementer\'s', async () => {
+  const current = await world();
+  const ports = current.ports;
+  // A login hold published from the review round.
+  await publishHold(ports, current.job, { ok: false, hold: { kind: 'needs_human', code: WORKFLOW_AUTH_REFRESH_REQUIRED, message: AUTH_REFRESH_INSTRUCTION, vendor: 'claude' } }, { action: 'verdict' });
+  const held = (await current.core.jobs.read('app', 'T-1'))!;
+  assert.deepEqual([held.state, held.error?.code, atHeldStep(held)], ['needs_human', WORKFLOW_AUTH_REFRESH_REQUIRED, true]);
+  assert.equal(await heldPreparation(current.core.jobs, held, 'Go on.'), false);
+  assert.equal(await rerunHeldRound(ports, async () => assert.fail('no review for another message'), held, 'Look at x.'), undefined);
+  const started: Job[] = [];
+  const rerun = await rerunHeldRound(ports, async (job) => void started.push(job), { ...held, worktree: '/work/app' }, 'Go on.');
+  assert.deepEqual([rerun?.state, started.map((job) => job.state)], ['awaiting_review', ['awaiting_review']]);
+  // A hold published from MR preparation is prepared again.
+  const preparing = await world();
+  const atPrep: Job = { ...preparing.job, state: 'preparing_mr' };
+  await preparing.core.jobs.write(atPrep);
+  await publishHold(preparing.ports, atPrep, { ok: false, hold: { kind: 'needs_human', code: WORKFLOW_AUTH_REFRESH_REQUIRED, message: AUTH_REFRESH_INSTRUCTION, vendor: 'claude' } }, { action: 'mr_turn_end' });
+  const heldPrep = (await preparing.core.jobs.read('app', 'T-1'))!;
+  assert.equal(await heldPreparation(preparing.core.jobs, heldPrep, 'Go on.'), true);
+  assert.equal(await heldPreparation(preparing.core.jobs, { ...heldPrep, mr_conflict_turn: true }, 'Go on.'), false, 'a conflict turn goes on as the Implementer\'s');
+});
+
+// A review round's sandbox refusal staged and published as decision_requested; the request as staged.
+async function sandboxRequestOfRound(current: World): Promise<{ request: WorkflowDecisionRequestV1; job: Job }> {
+  const hold = await refusalAt(current);
+  await asRunner(current.dir, () => publishHold(current.ports, current.job, { ok: false, hold }, { action: 'verdict' }));
+  const [pending] = await listDecisions(current.ports, current.job);
+  const request = (await (await checkpointStore(current.ports, current.job)).load())!.decision_requests![pending!.id]!.request;
+  return { request, job: (await current.core.jobs.read('app', 'T-1'))! };
+}
+
+test('a stale refusal record is refused at arbiter admission and at the settlement of an answer', async () => {
+  const current = await world();
+  const { request, job } = await sandboxRequestOfRound(current);
+  const checkpoint = (await (await checkpointStore(current.ports, job)).load())!;
+  const snapshot = (await (await checkpointStore(current.ports, job)).snapshot())!;
+  const entry = checkpoint.decision_requests![request.id]!;
+  const proved = await gatherFacts(current.ports, job, checkpoint, snapshot.payload, entry);
+  assert.ok(!('hold' in proved) || proved.hold !== 'The evidence the request was made on has changed.', 'a proved prelaunch refusal is admitted on its record');
+  // A record naming another executor, rewritten with its digest updated in the request: still refused.
+  const path = join(current.dir, request.evidence[0]!.path);
+  const record = JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown>;
+  await writeFile(path, `${JSON.stringify({ ...record, executor: { handler: 'other', vendor: 'codex' } })}\n`);
+  const resealed = { ...entry, request: { ...request, evidence: [{ path: request.evidence[0]!.path, sha256: createHash('sha256').update(await readFile(path)).digest('hex') }] } };
+  assert.deepEqual(await gatherFacts(current.ports, job, checkpoint, snapshot.payload, resealed), { hold: 'The evidence the request was made on has changed.' });
+  await writeFile(path, '{}\n');
+  assert.deepEqual(await gatherFacts(current.ports, job, checkpoint, snapshot.payload, entry), { hold: 'The evidence the request was made on has changed.' });
+  await asRunner(current.dir, () => assert.rejects(resolveDecision(current.ports, continuations, job, { request: request.id, head: null, action: 'stop', payload: null, reason: 'r', actor: 'user' }),
+    refusedWith('invalid_state', 'The evidence the decision request was made on has changed.')));
+});
+
+test('Retry of a review round\'s sandbox request goes the classic route back to the saved stop, where the held round is found and runs again', async () => {
+  const current = await world();
+  const { request, job } = await sandboxRequestOfRound(current);
+  assert.deepEqual(request.offers.map((offer) => offer.handler), ['retry', 'stop']);
+  const resolved = await asRunner(current.dir, () => resolveDecision(current.ports, continuations, job, { request: request.id, head: null, action: 'retry', payload: null, reason: 'r', actor: 'user' }));
+  assert.equal(resolved.classic?.kind, 'retry');
+  const atStop = (await current.core.jobs.read('app', 'T-1'))!;
+  assert.deepEqual([atStop.state, atStop.error?.code, atHeldStep(atStop)], ['needs_human', 'sandbox_unavailable', true]);
+  assert.equal(await heldFrom(current.core.jobs, atStop), 'awaiting_review', 'the decision_requested publication is the held phase');
+  assert.equal(await heldPreparation(current.core.jobs, atStop, 'Go on.'), false);
+  const started: Job[] = [];
+  const rerun = await rerunHeldRound(current.ports, async (next) => void started.push(next), { ...atStop, worktree: '/work/app' }, 'Go on.');
+  assert.deepEqual([rerun?.state, started.length], ['awaiting_review', 1]);
+});
+
+test('the launch by the frozen claim: a workflow claim and its rollback run guarded; a classic claim, with or without a snapshot, keeps the classic launch', async () => {
+  const current = await world();
+  const job = { ...current.job, worktree: join(current.root, 'worktree') };
+  // A home of the test's own: the job's path denials read the user settings there.
+  const home = process.env.HOME;
+  process.env.HOME = join(current.root, 'home');
+  after(() => {
+    process.env.HOME = home;
+  });
+  const guarded = (await agentLaunchFor(current.ports, job, 'review')).agentLaunch;
+  assert.ok(guarded?.denials !== undefined, 'the job\'s path denials built');
+  assert.ok(guarded !== undefined);
+  assert.deepEqual([guarded.context.step_id, guarded.context.attempt, guarded.context.executor.vendor, guarded.context.role], ['a', null, 'claude', 'review']);
+  assert.equal(guarded.ownedSession, undefined, 'a reviewer resumes nothing');
+  assert.equal((await agentLaunchFor(current.ports, job, 'implementer')).agentLaunch?.ownedSession, null, 'nothing owned: the Implementer starts fresh');
+  assert.equal((await agentLaunchFor(current.ports, job, 'gate')).agentLaunch?.context.executor.vendor, 'codex');
+  assert.ok((await agentLaunchFor(current.ports, { ...job, workflow_superseded: 'quick_fix' }, 'implementer')).agentLaunch !== undefined, 'a rollback goes on guarded');
+  assert.deepEqual(await agentLaunchFor(current.ports, { ...job, engine: 'classic' }, 'implementer'), {}, 'classic with a snapshot');
+  const { engine: _engine, ...unclaimed } = job;
+  assert.deepEqual(await agentLaunchFor(current.ports, unclaimed as Job, 'implementer'), {}, 'a claim from before the switch');
+  await rm(join(current.dir, 'workflow.snapshot.json'), { force: true });
+  assert.equal((await agentLaunchFor(current.ports, job, 'review')).agentLaunch?.context.snapshot_digest, '', 'no verified snapshot: the launch refuses (mount_unsafe)');
+});
+
+test('a review round with a reviewer\'s hold ends on that hold: its sibling\'s findings make no Fix', () => {
+  const hold = { kind: 'needs_human', code: WORKFLOW_AUTH_REFRESH_REQUIRED, message: AUTH_REFRESH_INSTRUCTION, vendor: 'codex' } as const;
+  assert.equal(roundHold({ claude: { result_attempt: undefined } as never, gate: { hold } }), hold);
+  assert.equal(roundHold({ claude: { hold }, gate: undefined }), hold);
+  assert.equal(roundHold({ claude: {}, gate: {} }), undefined, 'no hold: the round\'s outcome applies');
+});
+
+test('the login hold is never a decision request, and its stop offers Go on and Abort', async () => {
+  const current = await world();
+  const error = { code: WORKFLOW_AUTH_REFRESH_REQUIRED, message: AUTH_REFRESH_INSTRUCTION };
+  assert.equal(await asRunner(current.dir, () => decisionRequestFor(current.ports, current.job, { ...capStop, reason: { code: 'result_needs_human' } }, error)), undefined);
+  assert.deepEqual(STOPS.workflow_auth_refresh_required.actions.map((action) => action.id), ['goon', 'abort']);
+  assert.deepEqual(await listDecisions(current.ports, current.job), []);
 });

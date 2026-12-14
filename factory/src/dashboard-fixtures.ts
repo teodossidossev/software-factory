@@ -78,13 +78,17 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   [S6, { selector: '#jhead .strip .step.current', text: E2E_NOTE }],
   [`${J}/mr`, { selector: '#mrTitle', value: true }],
   [`${J}/changes`, { selector: '#dbody .r .c.add' }],
+  [`#${WS}/SF-9`, { selector: '#stopblock', text: 'Agent sign-in required' }],
+  [`#${WS}/SF-10`, { selector: '#stopblock', text: 'Workflow agent sandbox could not start' }],
 ]);
+// The job pages of the two stops of a workflow job's agents (the login hold, the sandbox refusal).
+const HELD_PAGES = [`#${WS}/SF-9`, `#${WS}/SF-10`];
 
 // The pages a file of factory/web/ shows, by its name; any other file there, and every file of
 // factory/static/, shows the shared ones (SHARED). Each a page of PAGES.
 export const SHARED: readonly string[] = ['#board', '#workflow', '#goals', '#stats', J, S5, S6, `${J}/changes`, `${J}/mr`];
 export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
-  'board.ts': ['#board'], 'coordinator.ts': ['#board'], 'home.ts': ['#board', '#home'],
+  'board.ts': ['#board'], 'board-cards.ts': ['#board'], 'coordinator.ts': ['#board'], 'home.ts': ['#board', '#home'],
   'workflow-view.ts': ['#workflow'], 'workflow-graph.ts': ['#workflow'], 'workflow-planning.ts': ['#workflow'], 'workflow-editor.ts': ['#workflow'],
   'goals.ts': ['#goals'],
   'reports.ts': ['#digest', '#stats'], 'digest-brief.ts': ['#digest'],
@@ -93,8 +97,8 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'skills.ts': ['#skills'],
   'worklog.ts': ['#worklog'], 'worklog-day.ts': ['#worklog'],
   'ticket-page.ts': [`#${WS}/SF-4/ticket`], 'planner.ts': [`#${WS}/SF-4/ticket`],
-  'composer.ts': [J, S5], 'last-review.ts': [J], 'stop-words.ts': [J, S5],
-  'review-results.ts': [J, `${J}/mr`], 'job-page.ts': [J, S5, S6, `${J}/mr`, `${J}/changes`], 'job-screens.ts': [J, S5, `${J}/mr`, `${J}/changes`],
+  'composer.ts': [J, S5], 'last-review.ts': [J], 'stop-words.ts': [J, S5, '#board', ...HELD_PAGES],
+  'review-results.ts': [J, `${J}/mr`], 'job-page.ts': [J, S5, S6, `${J}/mr`, `${J}/changes`], 'job-screens.ts': [J, S5, `${J}/mr`, `${J}/changes`, ...HELD_PAGES],
   'job-rounds.ts': [J, S6, `${J}/mr`, `${J}/changes`],
 };
 
@@ -149,16 +153,32 @@ const preparing = (ticket: string, title: string, now: { who: string; what: stri
   review: 'clean', now: { ...now, ts: at('10:37') }, preparation_label: `${now.what.charAt(0).toUpperCase()}${now.what.slice(1)}`, ...extra,
 });
 const E2E_RUNNING = preparing('SF-6', 'Count the Cypress specs on the board', { who: 'Factory', what: 'running the end-to-end tests' }, { cypress_progress: E2E_BOARD });
-const JOBS: JobRow[] = [
-  READY, WORKING, PUSHED, STOPPED, E2E_RUNNING,
-  preparing('SF-7', 'Rebase the greeting on main', { who: 'Implementer', what: 'resolving conflicts with main' }),
-  preparing('SF-8', 'Describe the greeting change', { who: 'MR writer', what: 'writing the MR text' }),
-];
 // The e2e job's strip: the reviews clean, the tests passed, the e2e run with its whole Cypress note.
 const E2E_FACTS: NonNullable<JobDetail['steps_facts']> = {
   gate_level: 'full', enabled: { claude_review: false, codex_gate: true, tests: true, e2e: true, mr_text: true }, active: ['e2e'], checks: { tests: 'passed', e2e: 'running' },
   mr_prompt: false, landing: { ownership: 'free', outcome: null }, cypress_progress: E2E_NOTE,
 };
+// The two stops of a workflow job's agents: its login hold, and its sandbox refusal's decision request.
+const SIGN_IN = 'Sign in to the agent on this machine, then tell it to go on.';
+const SANDBOX_REQUEST = 'The workflow agent sandbox could not start. Waiting for a decision: sf decision list fixture SF-10';
+const LOGIN_HOLD = jobRow('SF-9', 'Count the greetings', 'needs_human', {
+  review: null, error: { code: 'workflow_auth_refresh_required', message: SIGN_IN }, stop_code: 'workflow_auth_refresh_required', stop_kind: 'error',
+  actions: [{ action: 'goon', label: 'Tell it to go on', primary: true, danger: false }, { action: 'abort', label: 'Abort…', primary: false, danger: true }], availability: { goon: '', abort: '', say: '' },
+});
+const SANDBOX_HOLD = jobRow('SF-10', 'Translate the greeting', 'needs_human', {
+  review: null, error: { code: 'decision_requested', message: SANDBOX_REQUEST }, stop_code: 'decision_requested', stop_kind: 'decision',
+  actions: [{ action: 'abort', label: 'Abort…', primary: false, danger: true }], availability: { abort: '' },
+});
+const JOBS: JobRow[] = [
+  READY, WORKING, PUSHED, STOPPED, E2E_RUNNING,
+  preparing('SF-7', 'Rebase the greeting on main', { who: 'Implementer', what: 'resolving conflicts with main' }),
+  preparing('SF-8', 'Describe the greeting change', { who: 'MR writer', what: 'writing the MR text' }),
+  LOGIN_HOLD, SANDBOX_HOLD,
+];
+// The stop each held job's Stream ends with.
+const HELD_STREAMS: Readonly<Record<string, StreamEntry[]>> = Object.fromEntries([LOGIN_HOLD, SANDBOX_HOLD].map((row) => [row.ticket, [
+  { k: '0', ts: at('10:40'), it: 1, who: 'factory', t: 'state', from: 'awaiting_review', to: 'needs_human', code: row.error!.code, msg: row.error!.message, stop_code: row.stop_code!, stop_kind: row.stop_kind! },
+]]));
 
 const WORKSPACES: WorkspacesPayload = {
   workspaces: [{
@@ -508,7 +528,7 @@ function jsonReply(path: string, query: URLSearchParams): unknown {
       return undefined;
     }
     const ready = row.ticket === READY.ticket;
-    const stream = ready ? STREAM : row.ticket === STOPPED.ticket ? STOP_STREAM : [];
+    const stream = ready ? STREAM : row.ticket === STOPPED.ticket ? STOP_STREAM : HELD_STREAMS[row.ticket] ?? [];
     switch (job[3]) {
       case undefined: return detail(row);
       case 'stream': return { entries: query.get('from') === '0' ? stream : [], next: stream.length, end: true } satisfies StreamPage;

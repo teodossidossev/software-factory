@@ -52,6 +52,7 @@ import { commitEffect, type DeliveryAttempt, openAttempt, type PushDelivery, pus
 import { checkLandingFence, landingStore } from './auto-land.js';
 import { checkLandingHead, checkRecoveryPush } from './auto-land-hooks.js';
 import { editedText, HUMAN_STOP, MrTextStep, type MrTurn } from './mr-text-step.js';
+import { atHeldStep, GO_ON_MESSAGE, heldError, heldPreparation } from './agent-holds.js';
 import { pinClassic } from './workflow-dispatch-recovery.js';
 import { checkPushOids, readyStep } from './workflow-dispatch-adapters.js';
 
@@ -161,10 +162,11 @@ export class MrPart {
         await this.conflictIdle(job, live, outcome);
         return;
       }
-      // Each stop before the draft's validation settles its send first.
+      // Each stop before the draft's validation settles its send first. A guarded launch's hold settles as a human stop (no failure counted) with its own pair; a stale one publishes nothing.
       if (!outcome.ok) {
-        await this.#mrText.settle(job, { status: 'fail', reason: 'provider failed' });
-        await needsHuman(outcome.code, outcome.message);
+        const held = outcome.hold === undefined ? undefined : await heldError({ store: this.#store, locks: this.#locks, settings: this.#settings }, job, outcome.hold);
+        await this.#mrText.settle(job, outcome.hold === undefined ? { status: 'fail', reason: 'provider failed' } : HUMAN_STOP);
+        await (outcome.hold !== undefined && held === undefined ? undefined : needsHuman(held?.code ?? outcome.code, held?.message ?? outcome.message));
         return;
       }
       const question = await implementerQuestion(this.#store.jobs, job, cwd);
@@ -265,17 +267,14 @@ export class MrPart {
     }
   }
 
-  // The job's MR text send not settled yet ends as a human stop (the session retires: abort, pause,
-  // reset, the runner's stop). Only under the operation lock.
+  // The job's MR text send not settled yet ends as a human stop (the session retires: abort, pause, reset, the runner's stop). Only under the operation lock.
   cancelMrText(workspaceName: string, ticket: string): Promise<void> {
     return this.#mrText.cancel(workspaceName, ticket);
   }
 
-  // The end of the conflict turn: a failed turn, a file still holding a conflict marker or a
-  // failing continue aborts the rebase (mr_conflict); a failing continue first saves the resolved
-  // worktree as conflict-resolution.diff of the last published iteration. After a continue the
-  // change is no longer the reviewed one: it goes back to review against the target, same worktree.
-  // Also the end of a working turn (from #idle) after a stop left the rebase in progress.
+  // The end of the conflict turn: a failed turn, a file still holding a conflict marker or a failing continue aborts the rebase (mr_conflict); a failing continue
+  // first saves the resolved worktree as conflict-resolution.diff of the last published iteration. After a continue the change is no longer the reviewed one: it
+  // goes back to review against the target, same worktree. Also the end of a working turn (from #idle) after a stop left the rebase in progress.
   async conflictIdle(job: Job, live: Live, outcome: IdleOutcome): Promise<void> {
     const cwd = live.cwd;
     const files = live.mr?.conflicts ?? (await unmergedPaths(cwd));
@@ -285,8 +284,10 @@ export class MrPart {
     if (!outcome.ok) {
       await this.#locks.gitLocked(job.workspace, () => abortRebase(cwd));
       const message = `The rebase had conflicts in ${files.join(', ')}; the conflict turn failed (${outcome.code}: ${outcome.message}). The rebase was aborted.`;
+      // A guarded launch's hold keeps its own pair once the rebase is aborted, its changes gone, so its Go on or Retry prepares the MR (rebase and conflict turn) again (agent-holds.ts); a stale one publishes nothing.
+      const held = outcome.hold === undefined ? { code: 'mr_conflict', message: message.slice(0, 1000) } : await heldError({ store: this.#store, locks: this.#locks, settings: this.#settings }, job, outcome.hold);
       // from: preparing_mr (mrIdle, from #idle), working (#idle)
-      await this.#store.transition(job, 'needs_human', 'mr_turn_end', { code: 'mr_conflict', message: message.slice(0, 1000) });
+      await (held === undefined ? undefined : this.#store.transition(outcome.hold === undefined ? job : { ...job, mr_conflict_turn: false }, 'needs_human', 'mr_turn_end', held));
       return;
     }
     // A continue that fails keeps the resolution next to the iteration being rebased.
@@ -366,15 +367,14 @@ export class MrPart {
     return this.#peers.control.request(workspaceName, ticket, { kind: 'retry' }) as Promise<{ state: JobState; iteration: number; branch: string }>;
   }
 
-  // sf retry needs needs_human with one of MR_RETRY_CODES, the worktree, no prepared commit and no
-  // conflict turn since MR preparation began. No turn ran since: any turn leaves needs_human.
+  // sf retry needs needs_human with one of MR_RETRY_CODES (or a guarded launch's hold), the worktree, no prepared commit and no conflict turn since MR preparation began. No turn ran since: any turn leaves needs_human.
   checkRetryMr(job: Job): void {
     if (job.handover !== undefined && job.handover.step !== null) {
       throw cutOffError(job, job.handover.step);
     }
     const code = job.error?.code;
-    const what = `the job is ${job.state}${code !== undefined ? ` (${code})` : ''}`;
-    if (job.state !== 'needs_human' || code === undefined || !MR_RETRY_CODES.includes(code)) {
+    const what = `the job is ${job.state}${code !== undefined ? ` (${code})` : ''}`; // A guarded launch's hold (agent-holds.ts's atHeldStep) takes a Retry too: its held step runs again (retryMrInRunner).
+    if (!atHeldStep(job) && (job.state !== 'needs_human' || code === undefined || !MR_RETRY_CODES.includes(code))) {
       throw new FactoryError('invalid_state', `sf retry needs needs_human after a transient MR preparation failure (${MR_RETRY_CODES.join(', ')}) or a failed push (mr_push_failed); ${what}.`);
     }
     if (job.mr_conflict_turn) {
@@ -385,12 +385,13 @@ export class MrPart {
     }
   }
 
-  // The Retry in the runner: MR preparation with the paths the clean path accepted. Those of the
-  // last iteration's Claude review, and of its gate when the gate's verdict was clean (as #pickUp
-  // builds them); after a gate override, the review's alone (as acceptGate passes them), whatever
-  // its verdict. Without the Claude review the last gate.json's: a clean one, or any after
-  // an override. On last_review_failed the iteration's last-review.json goes first: it runs again.
-  retryMrInRunner(workspaceName: string, ticket: string): Promise<{ state: JobState; iteration: number; branch: string }> {
+  // The Retry in the runner: MR preparation with the paths the clean path accepted. Those of the last iteration's Claude review, and of its gate when the gate's
+  // verdict was clean (as #pickUp builds them); after a gate override, the review's alone (as acceptGate passes them), whatever its verdict. Without the Claude review
+  // the last gate.json's: a clean one, or any after an override. On last_review_failed the iteration's last-review.json goes first: it runs again. At a guarded
+  // launch's hold: one of MR preparation is prepared again here, any other goes on as Go on.
+  async retryMrInRunner(workspaceName: string, ticket: string): Promise<{ state: JobState; iteration: number; branch: string }> {
+    const held = await this.#store.jobs.read(workspaceName, ticket);
+    if (held !== undefined && atHeldStep(held) && this.#peers.turns.sayInRunner !== undefined && !(await heldPreparation(this.#store.jobs, held, GO_ON_MESSAGE))) return { ...(await this.#peers.turns.sayInRunner(workspaceName, ticket, GO_ON_MESSAGE)), iteration: held.iteration, branch: held.branch };
     return lockedJob(this.#locks, { workspace: workspaceName, ticket }, async () => {
       const job = await this.#store.job(workspaceName, ticket);
       this.checkRetryMr(job);

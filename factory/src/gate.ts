@@ -12,10 +12,12 @@
 // Codex's config.toml), and sf health reads Codex's model cache for an upgrade (codexModelUpgrade).
 import { spawn, type SpawnOptions } from 'node:child_process';
 import { accessSync, constants } from 'node:fs';
-import { readFile, rm, writeFile } from 'node:fs/promises';
+import { open, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { delimiter, isAbsolute, join } from 'node:path';
+import { Writable } from 'node:stream';
 import type { CodexEffort } from './config.js';
+import type { AgentHold, AgentLaunch } from './execution/workflow-agent-launch.js';
 import type { GateTokens } from './jobs.js';
 import type { Redactor } from './redact.js';
 import { jobNodeOptions } from './runner-memory.js';
@@ -124,6 +126,40 @@ export interface GateOptions {
   env?: NodeJS.ProcessEnv;
   // Every chunk of stderr as it arrives (the arbiter reads its sandbox's acknowledgement there).
   onStderr?: (chunk: string) => void;
+  // A workflow claim's guarded launch (src/execution/workflow-agent-launch.ts's runGuardedCodex
+  // takes the run over); its output is private: read back only as a regular file of a single link,
+  // through no link, of at most MAX_PRIVATE_OUTPUT_BYTES.
+  agentLaunch?: AgentLaunch | undefined;
+  privateOutput?: boolean;
+  // A guarded run's approval pipe (its wrapper's descriptor 4, which the guarded launch writes its
+  // approval to before the provider may start), handed over as the process spawns.
+  approval?: ((stream: Writable) => void) | undefined;
+}
+
+// The largest answer a guarded run's output file may hold.
+export const MAX_PRIVATE_OUTPUT_BYTES = 4 * 1024 * 1024;
+
+// A private output file's text: opened without following a link, a regular file of a single link
+// within MAX_PRIVATE_OUTPUT_BYTES; undefined when there is none; anything else throws.
+async function readPrivateOutput(path: string): Promise<string | undefined> {
+  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') {
+      return undefined;
+    }
+    throw error;
+  });
+  if (handle === undefined) {
+    return undefined;
+  }
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > MAX_PRIVATE_OUTPUT_BYTES) {
+      throw new Error(`the output is not a regular file of a single link within ${MAX_PRIVATE_OUTPUT_BYTES} bytes`);
+    }
+    return await handle.readFile('utf8');
+  } finally {
+    await handle.close();
+  }
 }
 
 // What one codex exec run is for: its noun in the messages ("gate", "Codex check"), the schema
@@ -139,8 +175,9 @@ export interface CodexTask<T> {
 
 export type CodexOutcome<T> = { tokens: GateTokens; startedAt: string; endedAt: string } & (
   | { ok: true; output: T }
-  // code: the job's error code when it is not gate_failed (gate_sandbox_unavailable).
-  | { ok: false; message: string; code?: string }
+  // code: the job's error code when it is not gate_failed (gate_sandbox_unavailable); hold: a
+  // guarded workflow launch's typed hold (src/execution/workflow-agent-launch.ts's AgentHold).
+  | { ok: false; message: string; code?: string; hold?: AgentHold }
 );
 
 export type GateOutcome = CodexOutcome<ReviewOutput>;
@@ -476,6 +513,11 @@ export function runGate(prompt: string, options: GateOptions): Promise<GateOutco
 // Runs one codex exec for task. Never throws: a non-zero exit, a timeout, a Codex error event, or a
 // missing or invalid output (task.parse) is a failed outcome. Nothing is retried.
 export async function runCodex<T>(prompt: string, options: GateOptions, task: CodexTask<T>): Promise<CodexOutcome<T>> {
+  if (options.agentLaunch !== undefined) {
+    // Loaded here: the guarded launch's module imports this one.
+    const { runGuardedCodex } = await import('./execution/agent-runs.js');
+    return runGuardedCodex(prompt, { ...options, agentLaunch: options.agentLaunch }, task);
+  }
   const startedAt = new Date().toISOString();
   const tokens = noTokens();
   const failed = (message: string, code?: string): CodexOutcome<T> => ({ ok: false, message: message.slice(0, 1000), ...(code !== undefined ? { code } : {}), tokens, startedAt, endedAt: new Date().toISOString() });
@@ -511,11 +553,16 @@ export async function runCodex<T>(prompt: string, options: GateOptions, task: Co
     }
   };
   const ended = await new Promise<{ code: number | null; signal: NodeJS.Signals | null } | { spawnError: Error }>((resolve) => {
-    const spawnOptions: SpawnOptions = { cwd: options.cwd, env: options.env ?? gateEnvironment(), stdio: ['pipe', 'pipe', 'pipe'] };
+    // With an approval: nothing of ours on 3 (the filter's, spawnSeccomped), the approval pipe on 4.
+    const spawnOptions: SpawnOptions = { cwd: options.cwd, env: options.env ?? gateEnvironment(), stdio: options.approval === undefined ? ['pipe', 'pipe', 'pipe'] : ['pipe', 'pipe', 'pipe', 'ignore', 'pipe'] };
     const argv = options.argv ?? gateArgs(options, task);
     const child = options.wrapper === undefined
       ? spawn(options.codexPath, argv, spawnOptions)
       : spawnSeccomped(options.bwrapPath!, options.wrapper, [options.codexPath, ...argv], spawnOptions);
+    const approvalPipe = child.stdio[4];
+    if (options.approval !== undefined && approvalPipe instanceof Writable) {
+      options.approval(approvalPipe);
+    }
     let killTimer: NodeJS.Timeout | undefined;
     const kill = (): void => {
       if (child.exitCode !== null || child.signalCode !== null) {
@@ -591,10 +638,13 @@ export async function runCodex<T>(prompt: string, options: GateOptions, task: Co
     if (errors.length > 0) {
       return failed(`Codex reported an error: ${errors.at(-1)}`);
     }
-    let text: string;
+    let text: string | undefined;
     try {
-      text = await readFile(outputPath, 'utf8');
-    } catch { // no output file: the run fails, saying so
+      text = options.privateOutput === true ? await readPrivateOutput(outputPath) : await readFile(outputPath, 'utf8');
+    } catch (error) { // no output file: the run fails, saying so; a private one that is not a plain file says why
+      return failed(options.privateOutput === true && (error as NodeJS.ErrnoException).code !== 'ENOENT' ? `Codex's output was refused: ${(error as Error).message}.` : 'Codex wrote no output.');
+    }
+    if (text === undefined) {
       return failed('Codex wrote no output.');
     }
     let json: unknown;

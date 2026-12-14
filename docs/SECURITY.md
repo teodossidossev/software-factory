@@ -5,7 +5,11 @@ was last checked. The mechanics are in the [trust model](guide/trust-model.md); 
 found the gaps are in [audits/](audits/README.md). Update this file whenever a change moves a line
 between "protected" and "open", and after every audit.
 
-Last checked: 2026-12-14, remote job confirmation (SF-443). npm test in factory/ passed, including
+Last checked: 2026-12-14, the workflow agent guards ("A workflow job's agents run guarded" below):
+the role mounts that hide the settings, the state and the provider homes, the single-file write
+grant of the approved Task, the private scratch with read-only host credentials, and the launch
+that fails closed before any provider starts.
+Before it: 2026-12-14, remote job confirmation (SF-443). npm test in factory/ passed, including
 the SF-126 remote-confirmation test in dashboard-actions.test.ts and the remote archive client test
 in merge-request-client.test.ts.
 Before it: 2026-12-14, the workflow arbiter's isolated session (SF-387, "The workflow arbiter
@@ -70,7 +74,9 @@ refused), and the factory's test command passed in a sandbox without network on 
   - It cannot run a command outside the sandbox.
   - The agent's Claude Code itself runs in a bubblewrap wrapper: only its worktree, its temporary
     folder and Claude Code's own state (`~/.claude/projects` and its other session folders, its
-    login and `~/.claude.json`) are writable, and the worktree's `.git` is not. `/tmp` is an empty
+    login and `~/.claude.json`) are writable, and the worktree's `.git` is not. That host state is
+    writable on a classic claim only; a workflow claim's agents get a private scratch instead
+    ("A workflow job's agents run guarded" below). `/tmp` is an empty
     folder of the wrapper's own: writable, but nothing of the host's `/tmp` is seen there and
     nothing written there reaches the host. So a link swapped in between the file guard's check and
     the write cannot send the write out of the worktree.
@@ -98,7 +104,8 @@ refused), and the factory's test command passed in a sandbox without network on 
     guard lets only this session read that folder, by the path given; every other session, and a
     write by any session, is refused there.
     Without `bwrap` a job's turn stops; it never runs unwrapped. `SF_SANDBOX=off` turns the
-    wrapper off with the rest of the sandbox, which opens the link swap again.
+    wrapper off with the rest of the sandbox, which opens the link swap again, on a classic claim
+    only: a workflow claim's agents refuse to start without it.
 - **The coordinator's skills change one key of one file.** The Skills page's Coordinator column
   and `sf skills set coordinator` switch the skills of your own Claude Code session in the checkout
   of the workspace `SF_COORDINATOR_WORKSPACE` (`software-factory` by default) through Claude Code's
@@ -197,7 +204,8 @@ refused), and the factory's test command passed in a sandbox without network on 
   change of the target, or one made outside the job), the round is reviewed and gated whole.
 - **The Codex gate runs in a read-denying wrapper.** It sees no secrets and no other jobs. Secrets
   in its findings are masked. The wrapper refuses new Unix sockets, so the gate cannot reach your
-  X server, session bus or other local services through one.
+  X server, session bus or other local services through one. On a classic claim it shares your
+  `CODEX_HOME`, writable; on a workflow claim it runs in the guarded wrapper below.
 - **The Codex check of a plan runs in the same wrapper.** With `SF_TASK_CHECK_CODEX=auto`, Codex
   reads the Task file (in its prompt), its images and the check's own checkout of the
   repository, read-only, in the gate's wrapper, which also hides the checkout's
@@ -241,6 +249,35 @@ refused), and the factory's test command passed in a sandbox without network on 
   `software-factory` workspace it only proposes. In that workspace it may accept a risk only under
   your standing delegation (ADR 0006), never over a failing build or test. Each waived finding is
   recorded and you are notified; `sf settle <workspace> <ticket> <id> fix` reopens it.
+- **A workflow job's agents run guarded, or not at all.** On a workflow claim (and its rollback to
+  the classic engine), every agent step (the Implementer's turns, the MR text, the rebase's
+  conflict turn, the Claude review, the Codex gate, Simplify and the last review) runs in its own
+  bubblewrap wrapper, built by role:
+  - the system read-only and a private `/tmp`; the factory's settings folder (with `auth.env`), its
+    state folder (job records, snapshots, other jobs) and the provider homes (`~/.claude`,
+    `~/.codex`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, and the real folders their links lead to)
+    hidden, and every path the job's classic sessions are denied reading (your other credentials,
+    other checkouts, the worktree's `.env` files) hidden too;
+  - the worktree writable for the Implementer, the MR text and the rebase, read-only for the
+    review, the gate, Simplify and the last review; its `factory/workflows/`, every selected skill
+    inside it, its `.git`, its agent configuration and the job's write denials read-only again;
+  - the selected skills restored read-only, pinned by their real path when the launch is built;
+  - a private scratch of the job (mode 0700, one writer per session, released on completion,
+    Abort, Reset, Restart or supersession) as the provider's configuration folder, with an
+    empty-object `.claude.json`; the host's `.credentials.json`, `settings.json` and
+    `settings.local.json` (Codex: `auth.json` and `config.toml`) bound read-only into it at each
+    spawn, each a regular file of one link reached without a link. A login refresh is the host's:
+    a failed login stops the job at "Agent sign-in required" (`workflow_auth_refresh_required`);
+    you sign in on this machine and tell it to go on.
+
+  Codex also gets the socket filter, runs ephemeral, and its schema and answer stay in the
+  attempt's private folder, read back only as a bounded regular file of one link. A launch that
+  cannot be built safely, or whose wrapper does not acknowledge its mounts first, starts no
+  provider and fails closed: a `sandbox_unavailable` decision request (Retry or Stop) proved by its
+  refusal record, or the native stop. `SF_SANDBOX=off` does not open it: a workflow agent refuses
+  (`sandbox_disabled`). The only writes outside the worktree are its write grant: a workflow
+  claim of the exact approved Task text may write the existing workflow or selected skill files
+  its `## Files` section names, one file each, never their siblings.
 - **The reviewers read the factory's copy of the Task file.** The Claude review, the Codex gate,
   the simplification pass and the last review get the Task file, with the factory's Fix sections,
   from the factory's own copy in the job's directory, written each time the factory puts the Task

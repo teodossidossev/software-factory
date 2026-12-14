@@ -9,20 +9,23 @@ import { rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { LEGS, STEPS } from '../src/live-smoke.js';
+import { STEPS } from '../src/live-smoke.js';
 import { socketProbeScript } from '../src/smoke-probe.js';
 import { bwrapLog, type Env } from './support/harness.js';
 import { cleanScripts, onlyChecksDir, parseRun, smoke, statuses } from './support/live-smoke.js';
 
-test('SF_SANDBOX=off: the Sandbox steps of both legs are SKIPs that count as a pass, the last line says the sandbox was not checked, exit 0', async () => {
+// The opt-out is the classic engine's alone: a workflow claim's agents fail closed without the sandbox
+// (docs/SECURITY.md, "A workflow job's agents run guarded, or not at all"; refusal sandbox_disabled).
+test('SF_SANDBOX=off: the classic leg\'s Sandbox steps are SKIPs that count as a pass; the workflow leg\'s Implementer turn refuses to start without the sandbox (sandbox_disabled), its later steps SKIP; exit 1', async () => {
   const ran = await smoke('smoke-sandbox-off', [], cleanScripts, { SF_SANDBOX: 'off' });
-  assert.equal(ran.code, 0, ran.stdout + ran.stderr);
-  for (const leg of LEGS) {
-    assert.deepEqual(statuses(ran, leg), STEPS.map((step) => (step === 'Sandbox' || step === 'Gate sandbox' ? 'SKIP' : 'PASS')), ran.stdout);
-    assert.equal(ran.legs[leg].get('Gate sandbox')!.detail, 'sandbox off');
-    assert.equal(ran.legs[leg].get('Sandbox')!.detail, 'sandbox off');
-  }
-  assert.match(ran.stdout, /\nsmoke: PASS \(sandbox not checked\), cost \d+\.\d{4} USD, gate 2200 tokens\n$/);
+  assert.equal(ran.code, 1, ran.stdout + ran.stderr);
+  assert.deepEqual(statuses(ran, 'classic'), STEPS.map((step) => (step === 'Sandbox' || step === 'Gate sandbox' ? 'SKIP' : 'PASS')), ran.stdout);
+  assert.equal(ran.legs.classic.get('Gate sandbox')!.detail, 'sandbox off');
+  assert.equal(ran.legs.classic.get('Sandbox')!.detail, 'sandbox off');
+  const refusedAt = STEPS.indexOf('Implementer turn');
+  assert.deepEqual(statuses(ran, 'workflow'), STEPS.map((step, index) => (index < refusedAt || step === 'Cleanup' ? 'PASS' : index === refusedAt ? 'FAIL' : 'SKIP')), ran.stdout);
+  assert.match(ran.legs.workflow.get('Implementer turn')!.detail, /^needs_human: sandbox_unavailable: The workflow agent sandbox could not start: the sandbox is turned off on this machine\.$/);
+  assert.match(ran.stdout, /\nsmoke: FAIL \(classic: PASS; workflow: 1 of 12 steps\), cost \d+\.\d{4} USD, gate 1100 tokens\n$/);
 });
 
 // The fake bwrap's runs of the classic leg's Gate sandbox step: its own commands (ls, cat, the node

@@ -23,6 +23,8 @@ import { type ImageRef, promptInput } from './attachments.js';
 import { forgetSessionTmp, makeSessionTmp, removeSessionTmp } from './host-tmp.js';
 import { stateDir } from './config.js';
 import type { ResultRef } from './decision-records.js';
+import type { GuardedClaudeSpawn } from './execution/agent-runs.js';
+import type { AgentLaunch } from './execution/workflow-agent-launch.js';
 import { claudeUsage } from './claude-usage.js';
 import { attemptId } from './review-results.js';
 import { IMPLEMENTER_TOOLS } from './rules.js';
@@ -37,16 +39,8 @@ import { type Diagnostics, failureOf, resultFailure, StallError, TurnError } fro
 // Markers a running Claude Code session sets for its children; a session inheriting them acts as
 // a child and may not save its transcript.
 const CLAUDE_SESSION_MARKERS = new Set([
-  'CLAUDE_CODE_CHILD_SESSION',
-  'CLAUDE_CODE_SESSION_ID',
-  'CLAUDE_CODE_BRIDGE_SESSION_ID',
-  'CLAUDE_CODE_SESSION_ATTENDED',
-  'CLAUDE_CODE_MESSAGING_SOCKET',
-  'CLAUDE_CODE_MESSAGING_TOKEN',
-  'CLAUDE_CODE_ENTRYPOINT',
-  'CLAUDE_CODE_EXECPATH',
-  'CLAUDE_PID',
-  'CLAUDE_EFFORT',
+  'CLAUDE_CODE_CHILD_SESSION', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_BRIDGE_SESSION_ID', 'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_CODE_MESSAGING_SOCKET',
+  'CLAUDE_CODE_MESSAGING_TOKEN', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_EXECPATH', 'CLAUDE_PID', 'CLAUDE_EFFORT',
 ]);
 // No SSH_AUTH_SOCK: the factory fetches and pushes itself, outside the sandbox, so no session needs the user's SSH agent.
 const KEPT_NAMES = new Set(['PATH', 'HOME', 'LANG', 'LANGUAGE', 'TERM', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'TZ']);
@@ -133,6 +127,8 @@ export interface SessionOptions {
   skills?: (() => Promise<string[]>) | undefined;
   // The watch of every turn's Bash calls (SF_TOOL_STALL_MIN); undefined turns it off.
   toolStall?: ToolStallOptions | undefined;
+  // A workflow claim's guarded launch, asked again for each turn (src/execution/workflow-agent-launch.ts); none: the classic wrapper.
+  agentLaunch?: (() => Promise<AgentLaunch | undefined>) | undefined;
 }
 
 // After a turn's result, Claude Code ends its stream unless something keeps it alive (a background
@@ -219,19 +215,12 @@ interface Queued {
 }
 
 // One tool call of the main thread of a turn, as the model made it.
-export interface ToolCall {
-  name: string;
-  input: unknown;
-}
+export interface ToolCall { name: string; input: unknown }
 
 // A turn that ended at maxTurns: its tool calls in order, the continuations its chain already
 // had, and how many the chain may have (turnLimitContinues); one more runs only while
 // continued < allowed.
-export interface LimitedTurn {
-  calls: ToolCall[];
-  continued: number;
-  allowed: number;
-}
+export interface LimitedTurn { calls: ToolCall[]; continued: number; allowed: number }
 
 // The hook's answer: the continuation to send (taken only when allowed), or why the turn stops.
 export type LimitAnswer = { prompt: string } | { stop: string };
@@ -252,11 +241,7 @@ export interface FinishedTurn extends StartedTurn { end: TurnEnd; result: SDKRes
 // What turnFinished settled: the turn's result file, the time of its settlement (at, also without a
 // limit) and, for a usage limit or an expired login, the limit with its absolute reset (its at: when it
 // was seen); carried to the idle outcome of the last turn.
-export interface SettledTurn {
-  ref?: ResultRef | undefined;
-  at?: string | undefined;
-  limit?: { at: string; provider: 'claude' | 'codex'; resets_at: string; kind?: 'login' } | undefined;
-}
+export interface SettledTurn { ref?: ResultRef | undefined; at?: string | undefined; limit?: { at: string; provider: 'claude' | 'codex'; resets_at: string; kind?: 'login' } | undefined }
 
 export type IdleOutcome = (
   | {
@@ -295,11 +280,7 @@ export interface SessionHooks {
   idle(outcome: IdleOutcome): Promise<void>;
 }
 
-interface TurnResult {
-  text: string;
-  denials: string[];
-  result: SDKResultMessage;
-}
+interface TurnResult { text: string; denials: string[]; result: SDKResultMessage }
 
 // The tool calls of an assistant message of the main thread (a subagent's are its own).
 function toolCalls(message: SDKMessage): ToolCall[] {
@@ -462,7 +443,7 @@ export class ImplementerSession {
           try {
             again = await this.#again(next, error);
           } catch (failure) {
-            const { code, ...failed } = failureOf(failure);
+            const { code, hold: _hold, ...failed } = failureOf(failure);
             await this.#settle(started, this.#closed ? { kind: 'interrupted' } : code === 'max_turns' ? { kind: 'turn_limit', continued: false } : code === 'tool_stalled' ? { kind: 'stall', resent: false } : { kind: 'failed', code, ...failed });
             throw failure;
           }
@@ -587,7 +568,13 @@ export class ImplementerSession {
 
   // The spawner of the wrapper for this turn's query, Claude Code's state folders made; undefined
   // without the sandbox (SF_SANDBOX=off). No bwrap on PATH fails the turn: nothing starts unwrapped.
-  async #wrapper(denials: PathDenials | undefined, tmp: string): Promise<WrappedSpawn | undefined> {
+  async #wrapper(denials: PathDenials | undefined, tmp: string): Promise<WrappedSpawn | GuardedClaudeSpawn | undefined> {
+    const launch = await this.#options.agentLaunch?.();
+    if (launch !== undefined) {
+      // The job's recorded session resumes only while this run's scratch owns it; else the turn starts fresh.
+      if (launch.ownedSession !== undefined && this.#sessionId === this.#options.sessionId && launch.ownedSession !== this.#sessionId) this.#sessionId = undefined;
+      return (await import('./execution/agent-runs.js')).guardedTurn(launch, denials?.sandbox.denyRead ?? [], () => !this.#closed);
+    }
     if (this.#options.sandbox === undefined) {
       return undefined;
     }
@@ -609,9 +596,14 @@ export class ImplementerSession {
 
   // A turn that failed before Claude Code answered (its result), with a wrapper that failed:
   // sandbox_unavailable with bwrap's own line; else undefined. Messages before the result (its
-  // system/init among them) do not count: bwrap may still fail after them.
-  async #wrapperFailure(wrapper: WrappedSpawn | undefined, resulted: boolean): Promise<TurnError | undefined> {
-    const failure = wrapper === undefined || resulted ? undefined : await wrapper.failure();
+  // system/init among them) do not count: bwrap may still fail after them. A guarded launch's own hold (a refusal, a failed login), whether or not a result came.
+  async #wrapperFailure(wrapper: WrappedSpawn | GuardedClaudeSpawn | undefined, resulted: boolean): Promise<TurnError | undefined> {
+    // A closed session's attempt (Abort, Pause, a new session) is cancelled: reaped, never held.
+    const hold = wrapper !== undefined && 'observe' in wrapper ? await wrapper.hold(this.#closed) : undefined;
+    if (hold !== undefined) {
+      return new TurnError(hold.code, hold.message, { hold });
+    }
+    const failure = wrapper === undefined || 'observe' in wrapper || resulted ? undefined : await wrapper.failure();
     return failure === undefined ? undefined : new TurnError(SANDBOX_UNAVAILABLE, failure);
   }
 
@@ -654,17 +646,19 @@ export class ImplementerSession {
       }
     }
     const denials = this.#denials;
+    // The prompt read before the wrapper: a guarded wrapper holds its scratch's lease until the turn's end.
+    const input = await promptInput(prompt, images);
     const wrapper = await this.#wrapper(denials, this.#tmp);
     // Closed while the folder, the denials or the wrapper were made (an abort): no turn starts.
     // close() waits for this drain, then removes the folder made here.
     if (this.#closed) {
+      await (wrapper !== undefined && 'observe' in wrapper ? wrapper.dispose() : undefined);
       throw new TurnError('closed', 'The session was closed before the turn started.');
     }
     const environment = sessionEnvironment();
     const sandbox = withSandboxEnvDenials(withSandboxDenials(this.#options.sandbox, denials?.sandbox, denials?.claudeTmp), environment);
     const abortController = new AbortController();
     this.#abort = abortController;
-    const input = await promptInput(prompt, images);
     const mode = this.permissionMode;
     const allowed = sessionAllowedTools(this.#options);
     // The wrapper's pid, the root the stall probe reads /proc from: the wrapper's own spawner
@@ -726,8 +720,9 @@ export class ImplementerSession {
     };
     try {
       for await (const message of turn) {
-        // Before the hook: a tool_result closes its call while the hook still writes the message.
+        // Before the hook: a tool_result closes its call while the hook still writes the message; a guarded launch sees a failed login.
         watch?.see(message);
+        if (wrapper !== undefined && 'observe' in wrapper) wrapper.observe(message);
         // Measured before the hook, which may fail: the turn settles with what the SDK reported.
         if (message.type === 'system' && message.subtype === 'init' && typeof message.model === 'string') {
           this.#seen.model = message.model;
@@ -776,12 +771,17 @@ export class ImplementerSession {
       watch?.stop();
       clearTimeout(grace);
       input.done();
-      // Ends the child process when the turn stopped early (a mismatch or an error).
+      // Ends the child process when the turn stopped early (a mismatch or an error); a guarded turn's lease goes back once it was reaped.
       abortController.abort();
+      await (wrapper !== undefined && 'observe' in wrapper ? wrapper.dispose() : undefined);
       this.#reapAfterQuery();
     }
     if (result === undefined) {
       throw stallError() ?? (await this.#wrapperFailure(wrapper, false)) ?? new TurnError('session_failed', 'The Implementer ended the turn without a result.');
+    }
+    const held = result.subtype !== 'success' || result.is_error ? await this.#wrapperFailure(wrapper, true) : undefined;
+    if (held !== undefined) {
+      throw held;
     }
     return this.#finished(text, result);
   }

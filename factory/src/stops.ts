@@ -106,6 +106,9 @@ export const STOPS = {
   usage_limit: row('error', [GO_ON, ABORT]),
   session_failed: row('error', [GO_ON, RESTART, ABORT], { aliases: ['turn_failed', 'permission_mode_mismatch'] }),
   sandbox_unavailable: row('error', [GO_ON, ABORT]),
+  // A workflow agent's provider login failed (src/execution/agent-holds.ts): the host signs in again,
+  // and Go on runs the held step again; no decision request.
+  workflow_auth_refresh_required: row('error', [GO_ON, ABORT]),
   publish_failed: row('error', [GO_ON, ABORT]),
   mr_conflict: row('error', [action('say', 'Tell it how'), ABORT]),
   // A Bash call of the Implementer hung again after the factory sent the turn's instruction once more (src/tool-stall.ts).

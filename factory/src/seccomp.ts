@@ -94,13 +94,15 @@ export function filterProgram(arch: string = process.arch): Buffer {
 
 // Spawns bwrap with the wrapper (which holds --seccomp 3) and the command after "--", the filter
 // program written to its fd 3 and that pipe closed, so bwrap reads to its end and goes on. The
-// options' stdio give fds 0 to 2 (default pipes); fd 3 is always a pipe. A write error on fd 3 is
-// ignored: bwrap's exit tells.
+// options' stdio give fds 0 to 2 (default pipes); fd 3 is always a pipe; the options' entries after
+// fd 3 (a guarded launch's approval pipe on fd 4) are kept. A write error on fd 3 is ignored: bwrap's
+// exit tells.
 export function spawnSeccomped(bwrap: string, wrapper: string[], command: string[], options: SpawnOptions): ChildProcess {
   const program = filterProgram();
   const given: StdioOptions = options.stdio ?? 'pipe';
   const stdio = Array.isArray(given) ? [given[0] ?? 'pipe', given[1] ?? 'pipe', given[2] ?? 'pipe'] : [given, given, given];
-  const child = spawn(bwrap, [...wrapper, '--', ...command], { ...options, stdio: [...stdio, 'pipe'] });
+  const after = Array.isArray(given) ? given.slice(4) : [];
+  const child = spawn(bwrap, [...wrapper, '--', ...command], { ...options, stdio: [...stdio, 'pipe', ...after] });
   const fd3 = child.stdio[3] as Writable | null | undefined;
   fd3?.on('error', () => {});
   fd3?.end(program);

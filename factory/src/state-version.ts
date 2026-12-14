@@ -12,7 +12,7 @@ import { FactoryError } from './errors.js';
 
 export const STATE_VERSION_FILE = 'state-version';
 // The format this release reads and writes.
-export const STATE_VERSION = 17;
+export const STATE_VERSION = 18;
 
 // One step of the format: the state written at version from becomes the state of version from + 1.
 export interface Migration {
@@ -89,6 +89,13 @@ export const MIGRATIONS: readonly Migration[] = [
   // the user's, their IDs unchanged; a checkpoint without arbitrations had none, and a settlement
   // without by is the user's, so nothing is rewritten.
   { from: 16, run: async () => undefined },
+  // 17 → 18: job.json may hold workflow_write_grant (a workflow claim's approved Files), and a job's
+  // folder may hold agent-scratch/ (its workflow agents' private run scratch and their references)
+  // and agent-refusals/ (the records proving a sandbox refusal), and a decision request's
+  // infrastructure cause may be sandbox_unavailable with its reason, which an older factory's strict
+  // schema refuses or ignores. A job without the grant has no write grant, one without agent-scratch/
+  // has no agent state to resume, and an older request has no such cause, so nothing is rewritten.
+  { from: 17, run: async () => undefined },
 ];
 
 export interface StateVersionOptions {

@@ -1,0 +1,270 @@
+// The holds a guarded workflow agent session ends with in place of a result
+// (src/execution/workflow-agent-launch.ts's AgentHold), seen by every step that runs an agent before
+// anything reads the session's end as a result: before the review round's outcome, a Fix section, a
+// retry of the last review, the Simplify offer or its skip, the MR text's validation and the commit.
+// A hold earns no credit and counts as no failure: no review.json, gate.json, simplify.json or
+// last-review.json, no review_failed event, no tokens charged.
+//
+// - sandbox_unavailable: the launch refused before its provider started. Its refusal is checked
+//   against the job as it is now (the run: workspace, ticket, created_at; the verified snapshot's
+//   digest; the checkpoint's cursor: its step and attempt, an active child of its join (a parallel
+//   round's refusing reviewer), or the prelaunch position's iterations; the step's frozen executor):
+//   a refusal of another attempt, run or snapshot is stale and dropped. The request's origin is the
+//   refusal's own step and attempt.
+//   A current one is recorded (agent-refusals/<launch ID>.json: those fields, its reason and time,
+//   no path and no diagnostic) and its SHA-256 is the evidence of the infrastructure_error request
+//   decisionRequestFor stages (Retry and Stop, as the binding offers them; stop_message
+//   WORKFLOW_SANDBOX_STOP and the reason's words). Without a binding, or on a run whose recovery data
+//   proves nothing (a classic or pinned run, a checkpoint that fails its checks), the native
+//   sandbox_unavailable stop with the same message.
+// - workflow_auth_refresh_required: the provider's login failed. The native stop, with no decision
+//   request, decided before the usage limit's and the expired login's parking.
+//
+// Go on at the login hold, and the Retry of a sandbox refusal (its request's classic route, or the
+// native stop's Go on), run the held step again: the phase the stop was published from (the state
+// change's from in events.jsonl, heldFrom) tells which. A review round (awaiting_review) runs its
+// reviewers again (rerunHeldRound); any other phase (an Implementer turn, MR preparation) takes the
+// message as the Implementer's turn, after which the iteration is reviewed and prepared again.
+import { createHash } from 'node:crypto';
+import { lstat, mkdir, readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { writeFileAtomic } from '../atomic.js';
+import { FactoryError } from '../errors.js';
+import type { DecisionNote } from '../decision-records.js';
+import type { Job, JobState, JobStore } from '../jobs.js';
+import { canonical, readVerifiedSnapshot } from '../workflow-snapshot.js';
+import { readOwnEvidence } from '../decision-settings.js';
+import type { WorkflowDecisionRequestV1 } from '../workflow-decision-records.js';
+import type { WorkflowDecision } from '../workflow-evaluator.js';
+import type { ClassicPair } from './workflow-dispatch.js';
+import { stepHandler } from './workflow-dispatch-adapters.js';
+import { RECOVERY_INVALID, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
+import { DECISION_REQUESTED, decisionRequestFor } from './workflow-decisions.js';
+import {
+  AGENT_ROLES, type AgentHold, type AgentRole, AUTH_REFRESH_INSTRUCTION, launchCurrent, SANDBOX_UNAVAILABLE, type SandboxRefusal, type SandboxRefusalReason, VENDOR_OF, WORKFLOW_AUTH_REFRESH_REQUIRED,
+  WORKFLOW_SANDBOX_STOP,
+} from './workflow-agent-launch.js';
+
+export { WORKFLOW_SANDBOX_STOP };
+
+// Where the refusal records are kept, in the job's folder.
+export const REFUSALS_DIR = 'agent-refusals';
+const LAUNCH_ID = /^[0-9a-f]{32}$/;
+
+// The words of each reason in a stop's message: what failed, never a path or a diagnostic.
+export const REASON_WORDS: Readonly<Record<SandboxRefusalReason, string>> = {
+  sandbox_disabled: 'the sandbox is turned off on this machine',
+  unsupported_host: 'this host cannot run it (Linux only)',
+  bwrap_missing: 'bubblewrap (bwrap) is not installed',
+  seccomp_missing: 'its socket filter does not support this machine',
+  scratch_unsafe: 'its private scratch folder is not safe',
+  mount_unsafe: 'a protected or required path is missing or unsafe',
+  startup_failed: 'it did not confirm its mounts before the agent started',
+};
+
+// The message of a sandbox refusal's stop and of its request's stop_message.
+export const sandboxStopMessage = (reason: SandboxRefusalReason): string => `${WORKFLOW_SANDBOX_STOP}: ${REASON_WORDS[reason]}.`;
+
+// Whether a stop is a workflow agent's sandbox refusal (its native stop, or its request's restored code).
+export const workflowSandboxStop = (error: { code: string; message: string } | undefined): boolean => error?.code === SANDBOX_UNAVAILABLE && error.message.startsWith(WORKFLOW_SANDBOX_STOP);
+
+// The hold that ends a review round before its outcome (src/execution/reviews.ts's #round): a
+// reviewer's hold, the Claude review's first, whatever its sibling ended with: the sibling's findings
+// make no Fix and earn no credit.
+export const roundHold = (ends: { claude?: { hold?: AgentHold | undefined } | undefined; gate?: { hold?: AgentHold | undefined } | undefined }): AgentHold | undefined => ends.claude?.hold ?? ends.gate?.hold;
+
+// The hold of a session's end: only on a failure that carries one.
+export function holdOf(outcome: { ok: boolean; hold?: AgentHold | undefined }): AgentHold | undefined {
+  return outcome.ok ? undefined : outcome.hold;
+}
+
+// The error a hold publishes: the login's native stop, or the sandbox refusal's (sandboxHold);
+// undefined for a sandbox refusal that is stale: its end is dropped.
+export async function heldError(ports: WorkflowPorts, job: Job, hold: AgentHold): Promise<ClassicPair | undefined> {
+  if (hold.code === WORKFLOW_AUTH_REFRESH_REQUIRED) {
+    return { code: WORKFLOW_AUTH_REFRESH_REQUIRED, message: AUTH_REFRESH_INSTRUCTION };
+  }
+  return sandboxHold(ports, job, hold);
+}
+
+// Where a hold is published: the step's action (publish: an Implementer turn, verdict: a review round,
+// mr_turn_end: MR preparation) and the decision row's note.
+export interface HoldSite {
+  action: 'publish' | 'verdict' | 'mr_turn_end';
+  note?: DecisionNote | undefined;
+}
+
+// Publishes a hold at a step's end (the file's header): needs_human with heldError's pair; true when
+// the hold was the step's end (published, or stale and dropped), false when the outcome carries none.
+// Never through the workflow's gate: a hold ends its step before any result (none is bound), as the
+// prelaunch gate_budget hold does (src/execution/reviews.ts) and as a staged request is published
+// (the gate holds every step while one is pending); the step's attempt stays the checkpoint's cursor,
+// which a refusal record names and the held step's Go on or Retry runs again.
+export async function publishHold(ports: WorkflowPorts, job: Job, outcome: { ok: boolean; hold?: AgentHold | undefined }, site: HoldSite): Promise<boolean> {
+  const hold = holdOf(outcome);
+  if (hold === undefined) {
+    return false;
+  }
+  const error = await heldError(ports, job, hold);
+  if (error !== undefined) {
+    // from: working (publish), awaiting_review (verdict), preparing_mr (mr_turn_end)
+    await ports.store.transition(job, 'needs_human', site.action, error, undefined, site.note);
+  }
+  return true;
+}
+
+// The stop of a sandbox refusal (the file's header): the decision_requested pair of its staged
+// request, the native pair, or undefined for a stale refusal. Only under the operation lock.
+export async function sandboxHold(ports: WorkflowPorts, job: Job, hold: Extract<AgentHold, { code: typeof SANDBOX_UNAVAILABLE }>): Promise<ClassicPair | undefined> {
+  const { refusal } = hold;
+  const native: ClassicPair = { code: SANDBOX_UNAVAILABLE, message: sandboxStopMessage(refusal.reason) };
+  const run = refusal.context;
+  if (run.workspace !== job.workspace || run.ticket !== job.ticket || run.created_at !== job.created_at) {
+    return undefined;
+  }
+  let recovery;
+  try {
+    recovery = await validateRecovery(ports, job);
+  } catch (error) {
+    if (error instanceof FactoryError && error.code === RECOVERY_INVALID) {
+      return native;
+    }
+    throw error;
+  }
+  const { snapshot, checkpoint } = recovery;
+  if (checkpoint === undefined || checkpoint.superseded !== undefined || job.workflow_superseded !== undefined) {
+    return native;
+  }
+  // The cursor's own attempt, or an active child of its join (a parallel round's refusing reviewer: launchPosition).
+  const current = run.snapshot_digest === snapshot.digest && launchCurrent(checkpoint, run)
+    && (run.attempt !== null || run.iterations === checkpoint.counters.iterations) && (stepHandler(snapshot.payload.workflow, run.step_id) ?? '') === run.executor.handler
+    && (AGENT_ROLES as readonly string[]).includes(run.role) && run.executor.vendor === VENDOR_OF[run.role];
+  if (!current || !LAUNCH_ID.test(refusal.launch_id)) {
+    return undefined;
+  }
+  const proof = await recordSandboxRefusal(ports.store.jobs.dir(job.workspace, job.ticket), refusal);
+  const decision: Extract<WorkflowDecision, { kind: 'needs_human' }> = { source: { stepId: '', attempt: null, iterations: 0, edgeUses: {} }, findings: [], iterationDelta: 0, kind: 'needs_human', at: '', reason: { code: 'result_needs_human' } };
+  // The request's origin is the refusal's own step and attempt (a child of a parallel round included).
+  const origin = { step_id: run.step_id, attempt: run.attempt, iterations: checkpoint.counters.iterations };
+  const given = { category: 'infrastructure_error' as const, allowed: ['retry', 'stop'], cause: { kind: 'infrastructure' as const, code: 'sandbox_unavailable' as const, reason: refusal.reason }, extra: [proof], origin };
+  return (await decisionRequestFor(ports, job, decision, native, given)) ?? native;
+}
+
+// Whether a request's sandbox refusal is proved by its own record: for a sandbox_unavailable cause,
+// exactly one refusal record among its evidence, read back with its SHA-256 (no link, one link), naming
+// the request's run, snapshot, position (step, attempt, iterations) and reason. Any other cause: true
+// (its proof is the evidence's own, evidenceIntact). Arbiter admission and settlement both ask it.
+export async function refusalProved(jobDir: string, request: WorkflowDecisionRequestV1): Promise<boolean> {
+  const { cause } = request;
+  if (cause.kind !== 'infrastructure' || cause.code !== SANDBOX_UNAVAILABLE) {
+    return true;
+  }
+  const records = request.evidence.filter((item) => item.path.startsWith(`${REFUSALS_DIR}/`));
+  const item = records.length === 1 ? records[0]! : undefined;
+  const launchId = item === undefined ? undefined : /^agent-refusals\/([0-9a-f]{32})\.json$/.exec(item.path)?.[1];
+  const read = launchId === undefined ? undefined : await readOwnEvidence(join(jobDir, item!.path)).catch(() => undefined);
+  if (read === undefined || read.sha256 !== item!.sha256) {
+    return false;
+  }
+  let record: Record<string, unknown>;
+  try {
+    record = JSON.parse(read.bytes.toString('utf8')) as Record<string, unknown>;
+  } catch { // a record that does not parse proves nothing
+    return false;
+  }
+  // The frozen step's executor: the record's handler is the step's, its vendor its role's, and the
+  // snapshot is the request's (verified).
+  const snapshot = await readVerifiedSnapshot(jobDir).catch(() => undefined);
+  const executor = record.executor as { handler?: unknown; vendor?: unknown } | undefined;
+  const role = record.role as AgentRole;
+  const frozen = snapshot !== undefined && snapshot.digest === request.snapshot_digest && (AGENT_ROLES as readonly unknown[]).includes(role)
+    && executor?.handler === (stepHandler(snapshot.payload.workflow, request.origin.step_id) ?? '') && executor.vendor === VENDOR_OF[role];
+  const { origin } = request;
+  return frozen && record.schema_version === 1 && record.launch_id === launchId && record.workspace === request.workspace && record.ticket === request.ticket && record.created_at === request.created_at
+    && record.snapshot_digest === request.snapshot_digest && record.step_id === origin.step_id && record.attempt === origin.attempt && record.iterations === origin.iterations && record.reason === cause.reason;
+}
+
+// The refusal record of a launch, written once (atomically, no symbolic link on the way) in the job's
+// folder: its job-relative path and the SHA-256 of its bytes. The same refusal writes the same bytes.
+export async function recordSandboxRefusal(jobDir: string, refusal: SandboxRefusal): Promise<{ path: string; sha256: string }> {
+  if (!LAUNCH_ID.test(refusal.launch_id)) {
+    throw new FactoryError('invalid_input', 'A refusal record needs its launch ID.');
+  }
+  const dir = join(jobDir, REFUSALS_DIR);
+  await mkdir(dir, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'EEXIST') {
+      throw error;
+    }
+  });
+  const stat = await lstat(dir);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new FactoryError('job_invalid', 'The refusal records folder is not a plain folder.');
+  }
+  const { context } = refusal;
+  const record = {
+    schema_version: 1, workspace: context.workspace, ticket: context.ticket, created_at: context.created_at, snapshot_digest: context.snapshot_digest,
+    step_id: context.step_id, attempt: context.attempt, iterations: context.iterations, executor: context.executor, role: context.role,
+    reason: refusal.reason, launch_id: refusal.launch_id, refused_at: refusal.refused_at,
+  };
+  const bytes = Buffer.from(`${canonical(record)}\n`);
+  await writeFileAtomic(join(dir, `${refusal.launch_id}.json`), bytes);
+  // The SHA-256 of the bytes, as readOwnEvidence measures them when the request is checked.
+  return { path: `${REFUSALS_DIR}/${refusal.launch_id}.json`, sha256: createHash('sha256').update(bytes).digest('hex') };
+}
+
+// Whether the job stopped at a hold whose Go on (or Retry) runs the held step again: the login hold,
+// or a workflow agent's native sandbox refusal.
+export const atHeldStep = (job: Pick<Job, 'state' | 'error'>): boolean => job.state === 'needs_human' && (job.error?.code === WORKFLOW_AUTH_REFRESH_REQUIRED || workflowSandboxStop(job.error));
+
+// The message Tell it to go on sends (the dashboard's goon, sf say "Go on.").
+export const GO_ON_MESSAGE = 'Go on.';
+
+// Go on at a hold whose held step was a review round (heldFrom: awaiting_review): the round runs
+// again, its review record of the iteration removed first as sf review's retry does; undefined for
+// any other job or message (the Implementer's turn takes it). Only under the job's lock.
+export async function rerunHeldRound(ports: WorkflowPorts, startReview: (job: Job) => Promise<void>, job: Job, message: string): Promise<{ state: JobState; queued: boolean } | undefined> {
+  if (message.trim() !== GO_ON_MESSAGE || !atHeldStep(job) || job.worktree === null || (await heldFrom(ports.store.jobs, job)) !== 'awaiting_review') {
+    return undefined;
+  }
+  await ports.store.jobs.removeReview(job.workspace, job.ticket, job.iteration);
+  // from: needs_human (atHeldStep)
+  await startReview(await ports.store.transition(job, 'awaiting_review', 'review_retry'));
+  return { state: (await ports.store.job(job.workspace, job.ticket)).state, queued: false };
+}
+
+// Whether Go on (or a Retry) at a job's hold runs MR preparation again (sf retry's preparation: the MR
+// text, the last review, the commit): the hold's held step was MR preparation's (heldFrom:
+// preparing_mr) and no conflict turn ran in it (a rebase's conflict turn goes on as the Implementer's).
+export async function heldPreparation(jobs: Pick<JobStore, 'eventsPath'>, job: Job | undefined, message: string): Promise<boolean> {
+  return job !== undefined && message.trim() === GO_ON_MESSAGE && atHeldStep(job) && job.mr_conflict_turn !== true && (await heldFrom(jobs, job)) === 'preparing_mr';
+}
+
+// The phase the job's latest hold of its code was published from (its state change's from, the last
+// one in events.jsonl into needs_human with that code); undefined when the log holds none or cannot
+// be read.
+// A sandbox refusal answered through its decision request (its Retry restores the job's error to
+// sandbox_unavailable without a state change) was published as decision_requested with the sandbox
+// words first: that publication counts too.
+export async function heldFrom(jobs: Pick<JobStore, 'eventsPath'>, job: Pick<Job, 'workspace' | 'ticket' | 'error'>): Promise<JobState | undefined> {
+  const code = job.error?.code;
+  const text = code === undefined ? '' : await readFile(jobs.eventsPath(job.workspace, job.ticket), 'utf8').catch(() => '');
+  const requested = workflowSandboxStop(job.error);
+  const matches = (error: { code?: string; message?: string } | undefined): boolean => error?.code === code
+    || (requested && error?.code === DECISION_REQUESTED && typeof error.message === 'string' && error.message.startsWith(WORKFLOW_SANDBOX_STOP));
+  const lines = text.split('\n');
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index]!;
+    if (!line.includes(`"${code}"`) && !(requested && line.includes(`"${DECISION_REQUESTED}"`))) {
+      continue;
+    }
+    try {
+      const state = (JSON.parse(line) as { state?: { from?: JobState | null; to?: string; error?: { code?: string; message?: string } } }).state;
+      if (state?.to === 'needs_human' && matches(state.error)) {
+        return state.from ?? undefined;
+      }
+    } catch { // a torn line is no state change: the search goes on
+      continue;
+    }
+  }
+  return undefined;
+}

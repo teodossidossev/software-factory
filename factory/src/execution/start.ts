@@ -27,6 +27,8 @@ import { configDir, type Workspace } from '../registry.js';
 import { collectStartRules, writeJobRules } from '../rules-docs.js';
 import { Runners } from '../runner.js';
 import { jobSkills, recordSkills } from '../skills.js';
+import { pickUpAgentScratch, releaseAllAgentScratch } from '../agent-scratch.js';
+import { claimWriteGrant } from '../protected-paths.js';
 import { isDraft, parseFrontMatter, readTask, TASK_DIR, taskBuildsOn, type TaskFixSession, taskFixSession, taskImportant, taskPoints, type TaskReview, taskReview, taskSha256, TICKET_DESCRIPTION, TICKET_PATTERN } from '../task-file.js';
 import { WorkflowError } from '../workflow.js';
 import { prepareWorkflowSnapshot, writeWorkflowSnapshot } from '../workflow-snapshot.js';
@@ -188,8 +190,8 @@ export class StartPart {
         if (['awaiting_review', 'working', 'preparing_mr'].includes(job.state) && (job.handover === undefined || job.handover.step === null) && (await runners.owner(job.workspace, job.ticket)) === undefined) {
           await (async () => {
             const ports = { store: this.#store, locks: this.#locks, settings: this.#settings };
-            // The workflow's pickup first (invalid data stops the job), then what each state resumes.
-            const picked = await servePickup(ports, job, false);
+            // The workflow's pickup first (invalid data stops the job; its agents' scratch reconciled), then what each state resumes.
+            const picked = await pickUpAgentScratch(this.#store.jobs.dir(job.workspace, job.ticket), job).then(() => servePickup(ports, job, false));
             if (picked !== undefined && (job.state !== 'awaiting_review' ? await workflowReplay(ports, picked) : await this.resumable(picked))) {
               await runners.ensure(job.workspace, job.ticket);
             }
@@ -212,7 +214,8 @@ export class StartPart {
         return;
       }
     }
-    // A workflow job's pickup first (workflow-dispatch-recovery.ts): stopped on invalid data, pinned before a classic delivery recovery.
+    // A workflow job's pickup first (workflow-dispatch-recovery.ts): stopped on invalid data, pinned before a classic delivery recovery; the agents' scratch of a job no runner holds reconciled for its run (agent-scratch.ts).
+    await (owned ? undefined : pickUpAgentScratch(this.#store.jobs.dir(found.workspace, found.ticket), found));
     const job = await servePickup({ store: this.#store, locks: this.#locks, settings: this.#settings }, found, owned);
     if (job === undefined) {
       return;
@@ -366,7 +369,7 @@ export class StartPart {
     });
   }
 
-  // Writes the record of a new job in starting (the ticket's directory must be free); under the lock. Decided here, once: the job's Claude review (claude_review, its review_setup event), the session of its fix rounds (fix_session, its fix_session_setup event), its skills (synced, its skills event), whether it is important (important) and its points (points, frozen); its Say and Settle are recorded as user_action events (user_actions). The plan's workflow snapshot is published in the job's directory before anything else, and archived with it.
+  // Writes the record of a new job in starting (the ticket's directory must be free); under the lock. Decided here, once: the job's Claude review (claude_review, its review_setup event), the session of its fix rounds (fix_session, its fix_session_setup event), its skills (synced, its skills event), whether it is important (important), its points (points, frozen) and a workflow claim's write grant of the approved text (workflow_write_grant: taskWriteFiles; Restart claims again, so it recomputes); its Say and Settle are recorded as user_action events (user_actions). The plan's workflow snapshot is published in the job's directory before anything else, and archived with it.
   // by: who started it (the run queue, sf start, sf restart); engine: the claim's, frozen in job.json.
   async #claim(workspace: Workspace, ticket: string, plan: Plan, images: ResolvedImage[], by: Decider, engine: ClaimEngine): Promise<Claimed> {
     const { base, continues, buildsOn, branch } = plan;
@@ -374,10 +377,14 @@ export class StartPart {
     const worktree = this.#peers.handover.worktreePath(workspace.name, ticket);
     const setup = claudeReviewDecision(this.#settings.config, plan.review);
     const fixSession = fixSessionDecision(this.#settings.config, plan.fixSession, workspace.name, ticket);
+    // A Restart's claim releases the earlier run's agent scratch for good (agent-scratch.ts). A workflow claim of the approved text freezes its write grant (the approved ## Files); a classic or unapproved claim has none.
+    await releaseAllAgentScratch(this.#store.jobs.dir(workspace.name, ticket)).catch((error: unknown) => console.error(error));
+    const history = new TicketHistory(this.#settings.config.stateDir);
+    const grant = await claimWriteGrant(engine.engine, plan.content, (sha256) => history.approvedAt(workspace.name, ticket, sha256)).then((frozen) => (frozen === undefined ? {} : { workflow_write_grant: frozen }));
     const job: Job = {
       workspace: workspace.name, ticket, branch, base, continues, builds_on: buildsOn.ticket, builds_on_commit: buildsOn.commit, base_commit: null, state: 'starting', worktree, prepared_commit: null,
       iteration: 0, fixes: 0, gate_fixes: 0, gate_tokens: 0, session_id: null, mr: null, target_commit: null, mr_attempts: 0, mr_conflict_turn: false, created_at: created, updated_at: created, claude_review: setup.claude_review,
-      fix_session: fixSession.fix_session, findings_checklist: null, user_actions: true, ...engine,
+      fix_session: fixSession.fix_session, findings_checklist: null, user_actions: true, ...engine, ...grant,
       ...(plan.important ? { important: true as const } : {}), ...(plan.points !== undefined ? { points: plan.points } : {}),
     };
     checkTransition(null, 'starting', 'create');

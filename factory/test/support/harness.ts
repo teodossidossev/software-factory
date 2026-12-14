@@ -8,9 +8,8 @@
 // that create and remove the temp dir, and stop every sf process the tests started
 // (test/support/children.ts, SF-114).
 import assert from 'node:assert/strict';
-import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
@@ -28,7 +27,6 @@ import { jobSkills } from '../../src/skills.js';
 import { rulesBlock } from '../../src/rules-docs.js';
 import { CheckStore, taskSha256 } from '../../src/task-check.js';
 import { writeTask } from '../../src/task-file.js';
-import { bwrapArgs } from '../../src/test-command.js';
 import { checkChildren, isServe, killGroup, REFUSAL_MS, removeOnExit, stopChild, trackChild } from './children.js';
 
 export const CLI = fileURLToPath(new URL('../../src/cli.js', import.meta.url));
@@ -86,28 +84,8 @@ export interface Served {
   state: string;
 }
 
-// Why a test that needs the real bubblewrap skips (bubblewrapStarts).
-export const BWRAP_CANNOT_START = 'bubblewrap cannot start here';
-let bwrapStarted: boolean | undefined;
-
-// Whether the real bwrap starts the sandbox of a workspace's test command (SF-128) here: the exact
-// arguments bwrapArgs gives a run in a temporary worktree, /run hidden as in every run, and its start
-// script reports the start. It cannot inside another sandbox (no new namespace, or no mount over /run
-// there); the tests that need it skip with BWRAP_CANNOT_START. Probed once per process.
-export function bubblewrapStarts(): boolean {
-  if (bwrapStarted === undefined) {
-    const cwd = mkdtempSync(join(tmpdir(), 'sf-bwrap-probe-'));
-    try {
-      const probe = spawnSync('bwrap', bwrapArgs({ command: 'true', cwd, hidden: [{ path: '/run', directory: true }] }), {
-        cwd, encoding: 'utf8', stdio: ['ignore', 'ignore', 'ignore', 'pipe'], timeout: 30_000,
-      });
-      bwrapStarted = probe.status === 0 && probe.output[3] === 'started';
-    } finally {
-      rmSync(cwd, { recursive: true, force: true });
-    }
-  }
-  return bwrapStarted;
-}
+// The probe of the real bubblewrap and its skip reason live with the fake (test/support/fake-bwrap.ts).
+export { BWRAP_CANNOT_START, bubblewrapStarts } from './fake-bwrap.js';
 
 export function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });

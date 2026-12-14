@@ -14,7 +14,8 @@ import { type DecisionNote, DecisionRecorder } from '../decision-records.js';
 import { observeSettings } from '../decision-settings.js';
 import { FactoryError } from '../errors.js';
 import { GATE_REVIEWER } from '../gate.js';
-import { checkTransition, cutEvent, type Job, type JobAction, type JobState, JobStore, now, RESUMABLE_STATES } from '../jobs.js';
+import { checkTransition, cutEvent, type Job, type JobAction, type JobState, JobStore, now, RESUMABLE_STATES, TERMINAL_STATES } from '../jobs.js';
+import { releaseAllAgentScratch } from '../agent-scratch.js';
 import type { Workspace } from '../registry.js';
 import { REVIEWER } from '../review.js';
 import { withLock } from '../pid-lock.js';
@@ -277,6 +278,12 @@ export class Core implements JobStorePort, LockPort, LivePort, RunnerPort, Notic
       this.#onStateChange(next, from, lines);
     } catch (listenerError) {
       console.error(listenerError);
+    }
+    // A finished workflow run (completed, aborted, failed) releases its agents' scratch for good
+    // (src/agent-scratch.ts); a release that fails is reported and leaves the folder in the job's.
+    if (TERMINAL_STATES.includes(to) && next.engine === 'workflow') {
+      await releaseAllAgentScratch(this.jobs.dir(next.workspace, next.ticket))
+        .catch((scratchError: unknown) => console.error(`${next.workspace}/${next.ticket}: the agents' scratch could not be released: ${scratchError instanceof Error ? scratchError.message : String(scratchError)}`));
     }
     // A classic job ready for the user (src/classic-proof.ts): the classic engine's proof. A write
     // that fails is reported and leaves the job ready.

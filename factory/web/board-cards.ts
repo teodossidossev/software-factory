@@ -173,7 +173,7 @@ function nextStep(job: JobRow): { say: string; sayClass: string; action: HTMLEle
     return { say: 'Pushed and waiting for merge', sayClass: '', action: discussAction(job) };
   }
   // A stop: a decision with findings to decide points at the stop block, any other at the box.
-  const stop = stopEntry(job.stop_code);
+  const stop = stopEntry(job.stop_code, job.error?.message);
   if (job.stop_kind === 'error') {
     return { say: stop.reason, sayClass: 'err', action: button('btn primary small', 'Restart or archive', { open: key, focus: 'composer' }) };
   }

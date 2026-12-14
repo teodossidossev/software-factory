@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { type BigIntStats, constants } from 'node:fs';
 import { lstat, mkdir, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, posix, resolve } from 'node:path';
 import { missingAttachments } from './attachments.js';
 import { writeFileAtomic } from './atomic.js';
 import { validContinues } from './continues.js';
@@ -26,13 +26,8 @@ export const ARCHIVE_DIR = 'archive';
 const EXCLUDE_ENTRY = `${TASK_DIR}/`;
 const EXCLUDE_EQUIVALENTS = new Set([TASK_DIR, `/${TASK_DIR}`, EXCLUDE_ENTRY, `/${EXCLUDE_ENTRY}`]);
 
-export interface WriteTaskResult {
-  path: string;
-  // unchanged: a refreshed Jira plan equal to the saved file, not written (WriteTaskOptions.refreshJira).
-  status: 'created' | 'replaced' | 'unchanged';
-  bytes: number;
-  sha256: string;
-}
+// status unchanged: a refreshed Jira plan equal to the saved file, not written (WriteTaskOptions.refreshJira).
+export interface WriteTaskResult { path: string; status: 'created' | 'replaced' | 'unchanged'; bytes: number; sha256: string }
 
 // Reads the leading `---` block as `key: value` lines; a trailing ` # comment` and one pair
 // of surrounding quotes are dropped from values.
@@ -185,10 +180,7 @@ export function taskScope(fields: Map<string, string>): string[] | undefined {
 }
 
 // A ticket this one lands after: its workspace and its name.
-export interface TicketRef {
-  workspace: string;
-  ticket: string;
-}
+export interface TicketRef { workspace: string; ticket: string }
 
 // The tickets the Task waits for: `lands_after:` in the front matter, in the forms of
 // may_touch, each entry `<ticket>` (in workspace, this Task's own) or `<workspace>/<ticket>`.
@@ -601,6 +593,30 @@ export function taskSha256(content: string): string {
   return createHash('sha256').update(content, 'utf8').digest('hex');
 }
 
+// The repository-relative files a Task's body creates or modifies (a workflow claim's write grant):
+// the backticked path of each Create or Modify bullet of its single top-level ## Files section,
+// outside code fences, normalized; Delete bullets, globs, absolute paths and paths that leave the
+// repository are left out. None without exactly one such section.
+export function taskWriteFiles(content: string): string[] {
+  let fence: string | undefined;
+  const outside = content.split(/\r?\n/).filter((line) => {
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if (marker !== undefined && (fence === undefined || (marker[0] === fence[0] && marker.length >= fence.length))) {
+      fence = fence === undefined ? marker : undefined;
+      return false;
+    }
+    return fence === undefined;
+  });
+  const heads = outside.flatMap((line, index) => (/^#{1,2}\s/.test(line) ? [index] : []));
+  const files = heads.filter((index) => /^##\s+Files\s*$/.test(outside[index]!));
+  const end = files.length === 1 ? heads.find((index) => index > files[0]!) ?? outside.length : 0;
+  return [...new Set(outside.slice(files.length === 1 ? files[0]! + 1 : 0, end).flatMap((line) => {
+    const raw = /^\s*[-*+]\s+(?:Create|Modify)\b[^`]*`([^`]+)`/.exec(line)?.[1]?.trim() ?? '';
+    const path = posix.normalize(raw).replace(/\/+$/, '');
+    return raw === '' || /[*?[\]{}\\]/.test(raw) || raw.startsWith('/') || raw.startsWith('~') || raw.split('/').includes('..') || path === '.' ? [] : [path];
+  }))];
+}
+
 // The bound of a Task file diff in bytes; a longer one is not sent.
 export const MAX_TASK_DIFF_BYTES = 64 * 1024;
 
@@ -610,10 +626,10 @@ export const MAX_TASK_DIFF_BYTES = 64 * 1024;
 export async function taskDiff(ticket: string, before: string, after: string): Promise<string | undefined> {
   const dir = await mkdtemp(join(tmpdir(), 'sf-task-diff-'));
   try {
-    await mkdir(join(dir, 'a'));
-    await mkdir(join(dir, 'b'));
-    await writeFile(join(dir, 'a', `${ticket}.md`), before, 'utf8');
-    await writeFile(join(dir, 'b', `${ticket}.md`), after, 'utf8');
+    for (const [side, text] of [['a', before], ['b', after]] as const) {
+      await mkdir(join(dir, side));
+      await writeFile(join(dir, side, `${ticket}.md`), text, 'utf8');
+    }
     // Exit code 1: the files differ.
     const result = await runGit(dir, ['diff', '--no-index', '--no-color', '--no-ext-diff', '-U3', '--', `a/${ticket}.md`, `b/${ticket}.md`], MAX_TASK_DIFF_BYTES + 4096);
     if (result.code !== 1 || result.truncated) {
@@ -661,15 +677,8 @@ export async function observedTaskVersion(workspace: Workspace, ticket: string):
 // What appendFix is asked to append at iteration fix of the job: the body, the title after the
 // number ("## Fix N: <title>", Simplify), the inputs its transition applies (stage) and the record
 // of the Task text it leaves (record: see RecordWrite, given the stage the Fix holds too).
-export interface FixRequest {
-  fix: number;
-  content: string;
-  title?: string;
-  stage: FixStage;
-  record?: (sha256: string, stage: FixStage) => Promise<unknown>;
-  // A journal's repair of a Fix applied already (src/execution/continuation-effects.ts): its saved parts made again.
-  repair?: true;
-}
+// repair: a journal's repair of a Fix applied already (src/execution/continuation-effects.ts), its saved parts made again.
+export interface FixRequest { fix: number; content: string; title?: string; stage: FixStage; record?: (sha256: string, stage: FixStage) => Promise<unknown>; repair?: true }
 
 // Appends the job's Fix at iteration fix: "## Fix N[: title]", a blank line and the body, saved
 // whole as iterations/NNN/fix.md in the job directory after its staged inputs (fix-ledger.json),
@@ -737,10 +746,5 @@ async function writeTaskFile(workspace: Workspace, ticket: string, buffer: Buffe
     throw new FactoryError('forbidden_path', `${path} is not a regular file.`);
   }
   await writeFileAtomic(target, buffer);
-  return {
-    path,
-    status: fileStats === undefined ? 'created' : 'replaced',
-    bytes: buffer.byteLength,
-    sha256: createHash('sha256').update(buffer).digest('hex'),
-  };
+  return { path, status: fileStats === undefined ? 'created' : 'replaced', bytes: buffer.byteLength, sha256: createHash('sha256').update(buffer).digest('hex') };
 }

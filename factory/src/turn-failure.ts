@@ -1,6 +1,7 @@
 // How an Implementer turn failed (src/session.ts): the session's own refusals (TurnError, StallError
 // for a hung Bash call), and the code, message and diagnostics of any failure as the idle outcome and
 // the turn's settlement give them (failureOf, resultFailure).
+import type { AgentHold } from './execution/workflow-agent-launch.js';
 import { scrubCredentials } from './redact.js';
 import { SANDBOX_UNAVAILABLE } from './session-wrapper.js';
 import { type Stall, stallStopMessage } from './tool-stall.js';
@@ -8,8 +9,9 @@ import { type Stall, stallStopMessage } from './tool-stall.js';
 // What Claude Code or the SDK itself said of a failed turn, without the factory's lead-in and with
 // its login's secrets scrubbed (scrubCredentials): diagnostics, its lines (a failed result's text, each
 // error of error_during_execution, a thrown error's message), and status, the HTTP status the SDK gave
-// (a failed result's api_error_status, a thrown error's status); each absent when it gave none.
-export interface Diagnostics { diagnostics?: string[]; status?: number | null }
+// (a failed result's api_error_status, a thrown error's status); each absent when it gave none. hold:
+// a guarded workflow launch's typed hold (src/execution/workflow-agent-launch.ts), on its own failure.
+export interface Diagnostics { diagnostics?: string[]; status?: number | null; hold?: AgentHold }
 
 export class TurnError extends Error {
   constructor(

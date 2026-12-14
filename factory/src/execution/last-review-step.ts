@@ -28,6 +28,8 @@ import { factoryTokens } from '../secrets.js';
 import { TASK_DIR } from '../task-file.js';
 import type { JobStorePort, LivePort, LockPort, RunnerPort, SettingsPort, StopPort } from './ports.js';
 import { recordLastReview } from './review-result-hooks.js';
+import { publishHold } from './agent-holds.js';
+import { agentLaunchFor } from './workflow-agent-launch.js';
 import { exists } from './shared.js';
 
 // What LastReviewStep uses: ReviewsPart's ports.
@@ -203,7 +205,8 @@ export class LastReviewStep {
   async #run(job: Job, run: LastReviewRun, source: string, checkout: string): Promise<void> {
     const redactor = new Redactor({ cwd: job.worktree!, secrets: await factoryTokens(this.#ports.settings.config) });
     let ended = await this.#session(job, run, source, checkout, redactor);
-    if (!ended.outcome.ok && !run.controller.signal.aborted) {
+    // A guarded launch's hold is never retried: it waits for the user.
+    if (!ended.outcome.ok && !run.controller.signal.aborted && ended.outcome.hold === undefined) {
       const first = ended;
       await this.#ports.locks.locked(() => this.#recordSession(job, run, first.outcome));
       console.error(`${job.workspace}/${job.ticket}: the last review of iteration ${job.iteration} failed; it runs once more: ${ended.outcome.message}`);
@@ -239,6 +242,8 @@ export class LastReviewStep {
       outcome = await runLastReview(lastReviewPrompt({ ticket, iteration, task, patch, patchTruncated: meta.patch_truncated, method }), {
         cwd: worktree, claudePath: config.claudePath, sandbox: config.sandbox, model: config.reviewModel, effort, maxTurns: config.reviewMaxTurns, signal: run.controller.signal, images,
         pathDenials: (sessionTmp) => pathDenials({ session: 'job', workspace, checkout, worktree, stateDir: config.stateDir, worktreeRoot: config.worktreeRoot, sessionTmp }),
+        // A workflow claim's guarded launch (workflow-agent-launch.ts); none on a classic claim.
+        ...(await agentLaunchFor({ store: this.#store, locks: this.#ports.locks, settings }, job, 'last_review')),
       });
     } catch (error) {
       const at = now();
@@ -294,6 +299,14 @@ export class LastReviewStep {
     this.#runs.delete(key);
     const job = await this.#store.jobs.read(workspace, ticket);
     if (job === undefined || job.created_at !== started.created_at) {
+      return;
+    }
+    // A guarded launch's hold: no record, no last-review.json, no event; MR preparation at the run's
+    // iteration stops with the hold instead of going on (agent-holds.ts).
+    if (!outcome.ok && outcome.hold !== undefined) {
+      const preparing = job.state === 'preparing_mr' && job.iteration === run.iteration;
+      const site = { action: 'mr_turn_end' as const };
+      await (preparing ? publishHold({ store: this.#store, locks: this.#ports.locks, settings: this.#ports.settings }, job, outcome, site) : undefined);
       return;
     }
     await recordLastReview(this.#store.jobs, job, run.iteration, outcome, this.#ports.settings.config);

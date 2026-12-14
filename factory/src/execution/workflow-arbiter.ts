@@ -65,6 +65,7 @@ import { commandRouted, latestRound } from './workflow-dispatch-adapters.js';
 import { jobEngine, runEngine } from './workflow-dispatch.js';
 import { checkpointStore, contextOf, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { type ArbiterGrant, CLASSIC_ROUTES, DECISION_REQUESTED, type DecisionAnswer } from './workflow-decisions.js';
+import { refusalProved } from './agent-holds.js';
 
 // How the arbiter's resolution is carried out: the dispatch's resolution with the grant, then the
 // continuation (a classic route's native command among them).
@@ -142,10 +143,13 @@ export async function gatherFacts(ports: WorkflowPorts, job: Job, checkpoint: Wo
   const { request } = entry;
   const { workflow } = payload;
   const { jobs } = ports.store;
-  if (request.origin.attempt === null) {
+  // A workflow agent's prelaunch sandbox refusal has no attempt: its own refusal record proves it
+  // (refusalProved, here at admission and at each settlement's recheck alike).
+  const sandbox = request.cause.kind === 'infrastructure' && request.cause.code === 'sandbox_unavailable';
+  if (request.origin.attempt === null && !sandbox) {
     return { hold: 'The request has no recorded attempt.' };
   }
-  if (!(await evidenceIntact(jobs.dir(job.workspace, job.ticket), request.evidence))) {
+  if (!(await evidenceIntact(jobs.dir(job.workspace, job.ticket), request.evidence)) || !(await refusalProved(jobs.dir(job.workspace, job.ticket), request))) {
     return { hold: 'The evidence the request was made on has changed.' };
   }
   const seat = arbiterSeat(workflow, request.category, await implementerVendor(ports, job, checkpoint, workflow));

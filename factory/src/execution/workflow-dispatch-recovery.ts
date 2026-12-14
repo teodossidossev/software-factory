@@ -34,6 +34,7 @@ import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { FactoryError } from '../errors.js';
 import { type Job, type JobState, now } from '../jobs.js';
+import { ownedImplementerSession } from '../agent-scratch.js';
 import { retireSay, type RunnerRequest } from '../runner.js';
 import { checkpointRedactor, positionOf, readBoundResult, WorkflowCheckpointStore } from '../workflow-checkpoint.js';
 import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
@@ -80,11 +81,7 @@ export interface WorkflowPorts {
 
 // A job's recovery data as validated: its snapshot, its store and its checkpoint (none on the
 // initial working run).
-export interface Recovery {
-  snapshot: VerifiedSnapshot;
-  store: WorkflowCheckpointStore;
-  checkpoint: WorkflowCheckpointV1 | undefined;
-}
+export interface Recovery { snapshot: VerifiedSnapshot; store: WorkflowCheckpointStore; checkpoint: WorkflowCheckpointV1 | undefined }
 
 // The ids of the requests queued for the job's runner, oldest first.
 async function queueHead(jobDir: string): Promise<RunnerRequest | undefined> {
@@ -308,11 +305,14 @@ export class WorkflowRecovery implements WorkflowSide {
   async #replay(job: Job, recovery: Recovery, manualReset = false): Promise<void> {
     const workflow = recovery.snapshot.payload.workflow;
     const now = Date.now();
+    // A recorded session is usable while the job's own (sessionUsable) and, on a workflow claim, this run's scratch owns it (ownedImplementerSession).
+    const owned = job.engine === 'workflow' ? await ownedImplementerSession(this.#store.jobs.dir(job.workspace, job.ticket), job) : undefined;
+    const usable = (of: Job, reference: string | null): boolean => sessionUsable(of, reference) && (of.engine !== 'workflow' || reference === owned);
     const outcome = await recoverWorkflow(recovery.store, {
       now, worktree: job.worktree ?? '', usageKeys: (stepId) => usageKeysOf(workflow, stepId), ownedElsewhere: true,
-      // The recorded session probed by the classic Go on's check (sessionUsable); the replay below sends
-      // the turn on it, or fresh, by the same check.
-      probeSession: async (_worktree, saved) => (sessionUsable(job, saved.reference) ? 'usable' : 'unavailable'),
+      // The recorded session probed by the classic Go on's check and the owned state (usable); the replay
+      // below sends the turn on it, or fresh, by the same check.
+      probeSession: async (_worktree, saved) => (usable(job, saved.reference) ? 'usable' : 'unavailable'),
       // Delivery writes no intents: there is never an effect to probe.
       probeEffect: async () => ({ kind: 'unavailable' }),
       isDelivery: (stepId) => isDeliveryStep(workflow, stepId),
@@ -346,7 +346,7 @@ export class WorkflowRecovery implements WorkflowSide {
       // Implementer session when it is usable (the newest of implement's and fix's; none recorded yet:
       // the session the turn ran in, job.session_id), else fresh.
       const recorded = IMPLEMENTER_SESSIONS.map((id) => outcome.checkpoint.sessions.claude?.[id]).filter((saved) => saved !== undefined).sort((a, b) => a.attempt.localeCompare(b.attempt)).at(-1);
-      const session = sessionUsable(current, recorded === undefined ? current.session_id : recorded.reference) ? 'resume' : 'fresh';
+      const session = usable(current, recorded === undefined ? current.session_id : recorded.reference) ? 'resume' : 'fresh';
       await this.#adapters.resend(current, async () => {
         const interrupted = await recovery.store.interruptAttempt(outcome.attempt, {});
         await recovery.store.beginAttempt(positionOf(interrupted), new Date(now).toISOString(), usageKeysOf(workflow, outcome.stepId));

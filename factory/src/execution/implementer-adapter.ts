@@ -26,6 +26,8 @@ import { loginExpired, resolveParkLimit, type UsageLimit, usageLimit } from '../
 import type { Diagnostics } from '../turn-failure.js';
 import { FACTORY_WORKSPACE } from '../workspace-engine.js';
 import type { JobStorePort, LockPort, SettingsPort } from './ports.js';
+import { recordScratchSession, scratchKey } from '../agent-scratch.js';
+import { type AgentLaunch, agentLaunchFor, IMPLEMENTER_SESSION } from './workflow-agent-launch.js';
 
 // The skill the Implementer's first prompt runs (/implement, firstPrompt) when chosen, and the event of its absence.
 const IMPLEMENT_SKILL = 'implement';
@@ -157,6 +159,9 @@ class ImplementerAdapter {
           session: 'job', workspace: name, checkout: workspace.workCheckout, worktree: cwd, sessionTmp, stateDir: config.stateDir, worktreeRoot: config.worktreeRoot,
           wrappedSkills: config.sandbox !== undefined,
         }),
+        // A workflow claim's guarded launch of each turn, in the turn's role (turnKind), from the job as
+        // it is then (the claim's job when it can no longer be read: never the classic wrapper).
+        ...(job.engine === 'workflow' ? { agentLaunch: () => this.#agentLaunch(job) } : {}),
       },
       {
         turnStarted: (turn) => this.#turnStarted(turn),
@@ -335,6 +340,18 @@ class ImplementerAdapter {
       if (job !== undefined && job.session_id !== sessionId) {
         await jobs.write({ ...job, session_id: sessionId });
       }
+      // A workflow claim's verified session: its opaque handle saved with its scratch's reference.
+      if (job?.engine === 'workflow' && job.created_at === this.#createdAt) {
+        const owner = { workspace: job.workspace, ticket: job.ticket, created_at: job.created_at, vendor: 'claude' as const, step_id: IMPLEMENTER_SESSION };
+        await recordScratchSession(this.#dir, scratchKey(IMPLEMENTER_SESSION, IMPLEMENTER_SESSION), owner, sessionId).catch((error: unknown) => console.error(error));
+      }
     });
+  }
+
+  // The guarded launch of the turn about to start (the job as it is now, else the claim's), in its role.
+  async #agentLaunch(claimed: Job): Promise<AgentLaunch | undefined> {
+    const job = (await this.#ownJob()) ?? claimed;
+    const kind = await turnKind(job, this.#cwd);
+    return (await agentLaunchFor(this.#ports, job, kind === 'implementation' ? 'implementer' : kind)).agentLaunch;
   }
 }

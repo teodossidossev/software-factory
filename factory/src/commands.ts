@@ -68,10 +68,14 @@ function decisionRefusal(request: string, head: string, action: string, payload:
   return reason.length > MAX_REASON ? `The reason must be at most ${MAX_REASON} characters.` : undefined;
 }
 
-// sf decision list: one line per pending request, or that there is none.
+// sf decision list: one line per pending request, followed by the arbiter's proposal of its current
+// head when it made one (proposal <request> <head> <action> <payload-json> <reason-json>), or that
+// there is none.
 function decisionLines(result: Result): string[] {
-  const decisions = (result.decisions ?? []) as Array<{ id: string; category: string; head: string | null; offers: unknown[] }>;
-  return decisions.length === 0 ? ['No pending decisions.'] : decisions.map((entry) => `request ${entry.id} ${entry.category} ${entry.head ?? 'none'} ${JSON.stringify(entry.offers)}`);
+  const decisions = (result.decisions ?? []) as Array<{ id: string; category: string; head: string | null; offers: unknown[]; proposal?: string }>;
+  return decisions.length === 0 ? ['No pending decisions.'] : decisions.flatMap((entry) => [
+    `request ${entry.id} ${entry.category} ${entry.head ?? 'none'} ${JSON.stringify(entry.offers)}`, ...(typeof entry.proposal === 'string' ? [entry.proposal] : []),
+  ]);
 }
 
 // What a command reaches in sf serve.
@@ -221,7 +225,7 @@ export const COMMANDS = {
   // sf decision: a workflow job's decision requests (src/execution/workflow-decisions.ts).
   decisionList: {
     name: 'decision list', args: ['<workspace>', '<ticket>'], openWhileUpdating: true,
-    description: 'List the workflow job\'s pending decision requests: request <id> <category> <head> <offers-json>, each offer its action and the payload it takes',
+    description: 'List the workflow job\'s pending decision requests: request <id> <category> <head> <offers-json>, each offer its action and the payload it takes, then the arbiter\'s proposal for that head when it made one: proposal <id> <head> <action> <payload-json> <reason-json>',
     run: async (s, [w = '', t = '']) => ({ decisions: await s.execution.listDecisions(w, t) }),
   },
   decisionResolve: {

@@ -12,7 +12,7 @@ import { FactoryError } from './errors.js';
 
 export const STATE_VERSION_FILE = 'state-version';
 // The format this release reads and writes.
-export const STATE_VERSION = 16;
+export const STATE_VERSION = 17;
 
 // One step of the format: the state written at version from becomes the state of version from + 1.
 export interface Migration {
@@ -82,6 +82,13 @@ export const MIGRATIONS: readonly Migration[] = [
   // ignore. A job without landing_recovery is not recovering, a Skip without skipped_by or by is the
   // user's, and no auto-land/ folder means no landing ever ran, so nothing is rewritten.
   { from: 15, run: async () => undefined },
+  // 16 → 17: a workflow checkpoint may hold version 2 resolutions (schema_version 2, actor user or
+  // arbiter), arbitrations and arbitration_notices, a ledger entry's settlement by, reason and
+  // resolution (an arbiter's accepted risk), and the event log workflow_arbitration events, which an
+  // older factory's strict schemas refuse or ignore. Version 1 resolutions stay as they are: untagged,
+  // the user's, their IDs unchanged; a checkpoint without arbitrations had none, and a settlement
+  // without by is the user's, so nothing is rewritten.
+  { from: 16, run: async () => undefined },
 ];
 
 export interface StateVersionOptions {

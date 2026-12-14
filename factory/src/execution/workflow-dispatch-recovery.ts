@@ -53,7 +53,7 @@ import {
   attemptProved, authorizedAccept, commandFacts, continuationAction, isDeliveryStep, openContinuation, originalStop, ownedRequest, pickUpContinuations, type ReplayContinuation, stepHandler, stockEdge, usageKeysOf,
   verifiedUnavailable,
 } from './workflow-dispatch-adapters.js';
-import { classicRouteEnded, decisionRequestFor, pickUpHeld, type Resolved, resolveDecision, restoreDecisionHold } from './workflow-decisions.js';
+import { type ArbiterGrant, classicRouteEnded, type DecisionAnswer, decisionRequestFor, pickUpHeld, type Resolved, resolveDecision, restoreDecisionHold } from './workflow-decisions.js';
 import type { LedgerEntry } from '../ledger.js';
 
 export const RECOVERY_INVALID = 'workflow_recovery_invalid';
@@ -509,11 +509,11 @@ export class WorkflowRecovery implements WorkflowSide {
     });
   }
 
-  // The user's answer to a decision request (src/execution/workflow-decisions.ts), under the lock.
-  resolveDecision(job: Job, request: Extract<RunnerRequest, { kind: 'resolve_decision' }>): Promise<Resolved> {
+  // An answer to a decision request, the user's or the arbiter's with its grant (src/execution/workflow-decisions.ts), under the lock.
+  resolveDecision(job: Job, request: DecisionAnswer, grant?: ArbiterGrant): Promise<Resolved> {
     const goOn = this.#adapters.goOn ?? (() => Promise.reject(new FactoryError('invalid_state', 'The classic going on after a decision is not available here.')));
     const continuations = { goOn, publish: (current: Job, workflow: EffectiveWorkflow, id: string, decision: WorkflowDecision) => this.publish(current, workflow, id, decision) };
-    return this.#ports.locks.locked(() => resolveDecision(this.#ports, continuations, job, request));
+    return this.#ports.locks.locked(() => resolveDecision(this.#ports, continuations, job, request, grant));
   }
 
   // A classic-route continuation whose native command ran: it and its request carried out, under the lock.

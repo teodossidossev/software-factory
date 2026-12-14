@@ -18,6 +18,7 @@ import { localTime } from './local-time.js';
 import { HANDOFF_OFF_CODE, type NotifyMode } from './registry.js';
 import { type CheckRecord, recordCounts, recordVerdict } from './task-check.js';
 import { turnLimitLine } from './turn-limit.js';
+import type { WorkflowArbitrationNoticeV1 } from './workflow-decision-records.js';
 
 const DESKTOP_TIMEOUT_MS = 5_000;
 const NTFY_TIMEOUT_MS = 10_000;
@@ -342,8 +343,49 @@ async function ntfy(notification: Notification, config: NotifyConfig): Promise<C
   return { channel: 'ntfy', status: 'sent', message: `HTTP ${attempt.status}${retried ? ', after a retry' : ''}` };
 }
 
-export async function sendNotification(notification: Notification, config: NotifyConfig): Promise<ChannelResult[]> {
-  return Promise.all([desktop(notification, config), ntfy(notification, config)]);
+// channels: those to send on (both by default), each result in that order.
+export async function sendNotification(notification: Notification, config: NotifyConfig, channels: readonly ChannelResult['channel'][] = ['desktop', 'ntfy']): Promise<ChannelResult[]> {
+  return Promise.all(channels.map((channel) => (channel === 'desktop' ? desktop(notification, config) : ntfy(notification, config))));
+}
+
+// The notification of a decision the workflow arbiter took under the user's delegation
+// (src/execution/workflow-arbiter.ts): low (nothing to do; sf settle reopens a waived finding), its
+// ticket, category, action and waived findings in full (by their ledger IDs); ntfy of a brief workspace sends the
+// workspace's name alone.
+export function arbitrationNotification(notice: Pick<WorkflowArbitrationNoticeV1, 'workspace' | 'ticket' | 'category' | 'action' | 'waived_ids' | 'ledger_ids'>): Notification {
+  // Each waived finding by the ledger entry sf settle names, when the ledger records it.
+  const named = notice.waived_ids.map((id) => notice.ledger_ids?.[id] ?? id);
+  const waived = named.length === 0 ? [] : [`Waived: ${named.join(', ')}`];
+  return { title: 'Workflow arbitration', body: [`${notice.ticket}: ${notice.action} at ${notice.category}`, ...waived, notice.workspace].join('\n'), priority: 'low', tags: 'eyes' };
+}
+
+// The arbiter's notice sent on its channels still pending or failed, as the workspace's notify setting
+// has it (off: every such channel off; brief: ntfy gets the workspace's name), and each channel's
+// status after it: sent, failed, or off (the setting, or the channel not configured here). A channel
+// sent before is not sent again; one interrupted mid-send may be. Never rejects.
+export async function sendArbitrationNotice(notice: WorkflowArbitrationNoticeV1, config: NotifyConfig, notifyModeOf: NotifyModeOf, send: typeof sendNotification = sendNotification): Promise<WorkflowArbitrationNoticeV1['channels']> {
+  const channels = { ...notice.channels };
+  const due = (['desktop', 'ntfy'] as const).filter((channel) => channels[channel] === 'pending' || channels[channel] === 'failed');
+  if (due.length === 0) {
+    return channels;
+  }
+  try {
+    const notification = withNotifyMode(arbitrationNotification(notice), await notifyModeOf(notice.workspace), notice.workspace);
+    if (notification === undefined) {
+      due.forEach((channel) => (channels[channel] = 'off'));
+      return channels;
+    }
+    for (const result of await send(notification, config, due)) {
+      channels[result.channel] = result.status === 'sent' ? 'sent' : result.status === 'skipped' ? 'off' : 'failed';
+      if (result.status === 'failed') {
+        console.error(`${notice.workspace}/${notice.ticket}: the arbiter's notification via ${result.channel} failed: ${result.message}`);
+      }
+    }
+  } catch (error) {
+    console.error(error);
+    due.forEach((channel) => (channels[channel] = 'failed'));
+  }
+  return channels;
 }
 
 // The notification's note of a last review (iterations/NNN/last-review.json): its count of

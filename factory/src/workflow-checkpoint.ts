@@ -1,5 +1,4 @@
-// The store of a job's workflow checkpoint (src/workflow-checkpoint-schema.ts) in its folder
-// (JobStore.dir). Nothing in production calls it yet; the classic routing drives every job.
+// The store of a job's workflow checkpoint (src/workflow-checkpoint-schema.ts) in its folder (JobStore.dir).
 //
 // Reading (load) verifies the checkpoint against the job's verified snapshot: no checkpoint
 // without a snapshot, the job's workspace and ticket, the snapshot's digest, and steps the frozen
@@ -38,7 +37,7 @@ import { lockPath } from './runner.js';
 import { factoryTokens } from './secrets.js';
 import type { CommandSource } from './test-command.js';
 import type { ProviderLimit, WorkflowContext, WorkflowDecision, WorkflowPosition, WorkflowResult } from './workflow-evaluator.js';
-import { consumeResolution, type ResolutionInput, resolveRequest, stageRequest, type WorkflowDecisionRequestV1, type WorkflowDecisionResolutionV1 } from './workflow-decision-records.js';
+import { consumeResolution, type ResolutionInput, resolveRequest, stageRequest, type WorkflowDecisionRequestV1, type WorkflowDecisionResolution } from './workflow-decision-records.js';
 import type { ParallelPlan } from './workflow-parallel.js';
 import {
   type AcceptRecord, acceptTargets, activeAttempts, type AttemptRecord, type BoundResultRef, CHECKPOINT_FILE, type ContinuationRecord, type EffectIntent, effectKey, type EffectProof, type EffectReceipt, type EffectRecord, effectSettled,
@@ -413,23 +412,23 @@ export class WorkflowCheckpointStore {
     });
   }
 
-  // The user's answer to a request (resolveRequest's rules), its reason redacted: the resolution and
-  // whether it is the receipt of one recorded already (nothing written then). A refusal changes no
-  // byte of the file.
-  async resolveDecisionRequest(input: ResolutionInput): Promise<{ checkpoint: WorkflowCheckpointV1; resolution: WorkflowDecisionResolutionV1; receipt: boolean }> {
-    let answer: { resolution: WorkflowDecisionResolutionV1; receipt: boolean } | undefined;
+  // An answer to a request (resolveRequest's rules), its reason redacted: the resolution and whether
+  // it is the receipt of one recorded already (nothing written then). alongside: what goes into the
+  // same replacement with a new resolution (the arbiter's notice). A refusal changes no byte of the file.
+  async resolveDecisionRequest(input: ResolutionInput, alongside?: (next: WorkflowCheckpointV1, resolution: WorkflowDecisionResolution) => void): Promise<{ checkpoint: WorkflowCheckpointV1; resolution: WorkflowDecisionResolution; receipt: boolean }> {
+    let answer: { resolution: WorkflowDecisionResolution; receipt: boolean } | undefined;
     const checkpoint = await this.#change((current) => {
       const next = existing(current);
       next.decision_requests = { ...next.decision_requests };
       answer = resolveRequest(next.decision_requests, { ...input, reason: safeText(input.reason, this.#scrub) });
+      alongside?.(next, answer.resolution);
       return answer.receipt ? undefined : next;
     });
     return { checkpoint, ...answer! };
   }
 
-  // The recorded resolution an answer exactly repeats (resolveRequest's receipt), read without any
-  // change and without the runner's lock; undefined for any other answer.
-  async findReceipt(input: ResolutionInput): Promise<WorkflowDecisionResolutionV1 | undefined> {
+  // The resolution an answer exactly repeats (resolveRequest's receipt), read without a change or the runner's lock; else undefined.
+  async findReceipt(input: ResolutionInput): Promise<WorkflowDecisionResolution | undefined> {
     const requests = structuredClone((await this.load())?.decision_requests ?? {});
     try {
       const answer = resolveRequest(requests, { ...input, reason: safeText(input.reason, this.#scrub) });
@@ -474,17 +473,21 @@ export class WorkflowCheckpointStore {
 
   // A consumed request's continuation published: marked continued (once; inert again).
   markDecisionContinued(requestIdValue: string): Promise<WorkflowCheckpointV1> {
-    return this.#change((checkpoint) => {
-      const next = existing(checkpoint);
+    return this.amend((next) => {
       const entry = next.decision_requests?.[requestIdValue];
       if (entry === undefined || entry.consumed === null) {
         throw conflict();
       }
-      if (entry.continued) {
-        return undefined;
-      }
-      entry.continued = true;
-      return next;
+      return entry.continued ? false : (entry.continued = true);
+    });
+  }
+
+  // A change apply makes to the checkpoint read (the arbitration's, src/execution/workflow-arbiter.ts):
+  // false when there is nothing to write; validated and published as every change.
+  amend(apply: (next: WorkflowCheckpointV1) => boolean): Promise<WorkflowCheckpointV1> {
+    return this.#change((checkpoint) => {
+      const next = existing(checkpoint);
+      return apply(next) ? next : undefined;
     });
   }
 
@@ -598,10 +601,7 @@ export class WorkflowCheckpointStore {
   // its target is the attempt's own adapter result or a joined child's (acceptTargets), else
   // checkpoint_conflict. The same Accept again is inert; another is checkpoint_conflict.
   recordAccept(accept: AcceptRecord): Promise<WorkflowCheckpointV1> {
-    return this.#change((checkpoint) => {
-      const next = existing(checkpoint);
-      return applyAccept(next, accept) ? next : undefined;
-    });
+    return this.amend((next) => applyAccept(next, accept));
   }
 
   // The children of the cursor's active parallel group attempt begun: the planned children (the

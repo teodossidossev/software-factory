@@ -24,14 +24,15 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { FactoryError } from '../errors.js';
 import type { Job, JobAction, JobState } from '../jobs.js';
-import type { RunnerRequest, RunnerWork } from '../runner.js';
+import { type RunnerRequest, type RunnerWork, sayScope } from '../runner.js';
 import { canonicalStop, engineActions, type StopAction, type StopCode, STOPS } from '../stops.js';
 import { type CommandKind, COMMAND_KINDS, type StopReason } from '../workflow-evaluator.js';
 import type { EffectiveWorkflow } from '../workflow.js';
 import type { Superseded } from '../workflow-checkpoint-schema.js';
 import { isGroup } from '../workflow-schema.js';
 import { place } from '../workflow-graph.js';
-import type { Resolved } from './workflow-decisions.js';
+import { type ArbiterGrant, type DecisionAnswer, type Resolved, stagedHooks } from './workflow-decisions.js';
+import type { WorkflowArbiter } from './workflow-arbiter.js';
 
 export type Engine = 'classic' | 'workflow';
 // Runs work with the job's run pinned to classic (kind) just before work's first change (Core's).
@@ -195,8 +196,9 @@ export interface WorkflowSide {
   // The validation on Resume of a paused or parked job; the workflow's own reset request.
   checkResume(job: Job): Promise<void>;
   limitReset(job: Job, request: Extract<RunnerRequest, { kind: 'limit_reset' }>): Promise<unknown>;
-  // The user's answer to a decision request (src/execution/workflow-decisions.ts's resolveDecision).
-  resolveDecision(job: Job, request: Extract<RunnerRequest, { kind: 'resolve_decision' }>): Promise<Resolved>;
+  // An answer to a decision request (src/execution/workflow-decisions.ts's resolveDecision): the
+  // user's, or the arbiter's with the grant only the runner's arbitration holds.
+  resolveDecision(job: Job, request: DecisionAnswer, grant?: ArbiterGrant): Promise<Resolved>;
   // A classic-route continuation whose native command ran: it and its request carried out (once).
   classicContinued(job: Job, requestId: string, key: string): Promise<void>;
   // A classic-route continuation whose native command refused: the job, still at the saved stop on
@@ -213,22 +215,78 @@ export class WorkflowDispatch implements RunnerWork {
   readonly #job: () => Promise<Job | undefined>;
   readonly #pinOnFirstChange: PinOnFirstChange;
   readonly #continueOnFirstChange: ContinueOnFirstChange;
+  readonly #arbiter: WorkflowArbiter | undefined;
 
   // job: runner mode's job as job.json holds it now (undefined when it is gone); pinOnFirstChange:
   // Core's, which records the run's pin to classic just before the first change work makes;
-  // continueOnFirstChange: Core's, which applies a staged continuation's decision there.
+  // continueOnFirstChange: Core's, which applies a staged continuation's decision there; arbiter: the
+  // runner's (src/execution/workflow-arbiter.ts), kicked once a decision request is staged in this
+  // process and after each recovery of a workflow job; none outside a runner.
   constructor(classic: RunnerWork, workflow: WorkflowSide, select: EngineSelector, job: () => Promise<Job | undefined>, pinOnFirstChange: PinOnFirstChange = (_job, _kind, work) => work(),
-    continueOnFirstChange: ContinueOnFirstChange = (_job, _key, work) => work()) {
+    continueOnFirstChange: ContinueOnFirstChange = (_job, _key, work) => work(), arbiter?: WorkflowArbiter) {
     this.#classic = classic;
     this.#workflow = workflow;
     this.#select = select;
     this.#job = job;
     this.#pinOnFirstChange = pinOnFirstChange;
     this.#continueOnFirstChange = continueOnFirstChange;
+    this.#arbiter = arbiter;
+    if (arbiter?.jobDir !== undefined) {
+      stagedHooks.set(arbiter.jobDir, () => this.#arbitrate());
+    }
   }
 
+  // Nothing runs, the arbiter's work included.
   get idle(): boolean {
-    return this.#classic.idle;
+    return this.#classic.idle && this.#arbiter?.busy !== true;
+  }
+
+  // The arbiter kicked for the runner's job (its own checks find whether anything is to decide),
+  // outside the scopes of whatever kicked it: its continuation records no other command's key or Say.
+  #arbitrate(): void {
+    continuationScope.exit(() => sayScope.exit(() => this.#kick()));
+  }
+
+  #kick(): void {
+    this.#arbiter?.kick(() => this.#job(), async (answer, grant) => {
+      const job = await this.#job();
+      if (job === undefined || runEngine(this.#select, job) !== 'workflow') {
+        throw new FactoryError('invalid_state', 'The job is gone or no longer on the workflow engine.');
+      }
+      return this.#carryOut(job, answer.request, await this.#workflow.resolveDecision(job, answer, grant), true);
+    });
+  }
+
+  // A resolution carried out: its reply, or for a classic-route continuation (Accept, Skip, Simplify,
+  // Retry the native handler admits) the native command, then carried out. The user's runs pinned
+  // (command) at its first change. The arbiter's never leaves the workflow: the command's stock edge
+  // (WorkflowRecovery.command) carries it, its native handler the edge's adapter
+  // (continueOnFirstChange), so the frozen workflow's gates and quality floor hold delivery; a command
+  // the workflow does not route there is refused, left to the user. Refused (before any change: the
+  // run unpinned), the job goes back to its decision stop and the refusal is the reply.
+  async #carryOut(job: Job, requestId: string, resolved: Resolved, arbiter = false): Promise<unknown> {
+    if (resolved.classic === undefined) {
+      return resolved.result;
+    }
+    const { key, kind } = resolved.classic;
+    const current = (await this.#job()) ?? job;
+    let answered: unknown;
+    try {
+      if (arbiter) {
+        const routed = await this.#workflow.command(current, { kind }, kind);
+        if (routed.kind === 'fallback') {
+          throw new FactoryError('invalid_state', 'The workflow declares no edge for the arbiter\'s answer at this stop: it is left to the user.');
+        }
+        answered = routed.kind === 'decided' ? routed.result : await this.#continueOnFirstChange(current, routed.key, () => this.#classic.apply({ kind }));
+      } else {
+        answered = await this.#pinOnFirstChange(current, 'command', () => this.#classic.apply({ kind }));
+      }
+    } catch (error) {
+      await this.#workflow.classicRefused(current, requestId);
+      throw error;
+    }
+    await this.#workflow.classicContinued(current, requestId, key);
+    return { ...resolved.result, ...(typeof answered === 'object' && answered !== null && 'state' in answered ? { state: (answered as { state: unknown }).state } : {}) };
   }
 
   // The engine of the runner's job now; classic for a job that is gone.
@@ -249,26 +307,9 @@ export class WorkflowDispatch implements RunnerWork {
       if (engine !== 'workflow' || job === undefined) {
         throw new FactoryError('invalid_state', 'Decision requests are a workflow job\'s; this job runs on the classic engine.');
       }
-      // The answer recorded, consumed and carried out by the workflow's side; a classic-route
-      // continuation (Accept, Skip, Simplify, Retry the native handler admits) is the native command,
-      // run pinned (command) at its first change, then carried out.
-      const resolved = await this.#workflow.resolveDecision(job, request);
-      if (resolved.classic === undefined) {
-        return resolved.result;
-      }
-      const { key, kind } = resolved.classic;
-      const current = (await this.#job()) ?? job;
-      let answered: unknown;
-      try {
-        answered = await this.#pinOnFirstChange(current, 'command', () => this.#classic.apply({ kind }));
-      } catch (error) {
-        // Refused (before any change: the run unpinned): the job back at its decision stop, the
-        // consumed answer repeatable; the refusal is the reply.
-        await this.#workflow.classicRefused(current, request.request);
-        throw error;
-      }
-      await this.#workflow.classicContinued(current, request.request, key);
-      return { ...resolved.result, ...(typeof answered === 'object' && answered !== null && 'state' in answered ? { state: (answered as { state: unknown }).state } : {}) };
+      // The user's answer recorded, consumed and carried out by the workflow's side (#carryOut): a
+      // queued request never carries the arbiter's grant.
+      return this.#carryOut(job, request.request, await this.#workflow.resolveDecision(job, request));
     }
     if (engine !== 'workflow' || job === undefined) {
       return this.#classic.apply(request);
@@ -309,6 +350,8 @@ export class WorkflowDispatch implements RunnerWork {
     const { engine } = await this.#engine();
     if (engine === 'workflow') {
       await this.#workflow.recover();
+      // A request held at the stop, a saved candidate or a notice left: the arbiter looks again.
+      this.#arbitrate();
     }
   }
 
@@ -319,7 +362,13 @@ export class WorkflowDispatch implements RunnerWork {
     }
   }
 
-  stop(): Promise<void> {
-    return this.#classic.stop();
+  // The arbiter's session cancelled (its attempt ends interrupted), then the classic stop.
+  async stop(): Promise<void> {
+    if (this.#arbiter?.jobDir !== undefined) {
+      stagedHooks.delete(this.#arbiter.jobDir);
+    }
+    this.#arbiter?.cancel();
+    await this.#classic.stop();
+    await this.#arbiter?.settled();
   }
 }

@@ -23,7 +23,9 @@ import { ATTEMPT_ID, attemptId as newAttemptId, DELIVERY_STEPS, type DeliverySte
 import type { CommandSource } from './test-command.js';
 import type { LimitProvider } from './usage-limit.js';
 import type { WorkflowContext, WorkflowDecision, WorkflowPosition, WorkflowResult } from './workflow-evaluator.js';
-import { type DecisionRequests, entryCoherent, entrySchema } from './workflow-decision-records.js';
+import {
+  type ArbitrationRecordV1, arbitrationNoticeSchema, arbitrationRecordSchema, type DecisionRequests, entryCoherent, entrySchema, type WorkflowArbitrationNoticeV1,
+} from './workflow-decision-records.js';
 import type { ChildAttempts, ParallelCompletion, ParallelPlan } from './workflow-parallel.js';
 import { COMMAND_KINDS, place } from './workflow-graph.js';
 import { CAP_SETTINGS, isGroup } from './workflow-schema.js';
@@ -149,6 +151,10 @@ export interface WorkflowCheckpointV1 {
   // What carries out a user's answer or command, by decision:<resolution ID> or
   // command:<kind>:<attempt> (ContinuationRecord); absent reads as none.
   continuations?: Record<string, ContinuationRecord>;
+  // The arbiter's attempts at a request, by request ID (src/workflow-arbiter.ts); absent reads as none.
+  arbitrations?: Record<string, ArbitrationRecordV1>;
+  // The notice of each resolution the arbiter made, by resolution ID; absent reads as none.
+  arbitration_notices?: Record<string, WorkflowArbitrationNoticeV1>;
 }
 
 // The actions a continuation carries out, and where it goes: the workflow's decision (its classic
@@ -259,6 +265,8 @@ const checkpointSchema = z.strictObject({
   superseded: z.enum(SUPERSEDED).optional(),
   decision_requests: z.record(z.string().regex(SHA256), entrySchema).optional(),
   continuations: z.record(z.string().regex(CONTINUATION_KEY), continuationSchema).optional(),
+  arbitrations: z.record(z.string().regex(SHA256), arbitrationRecordSchema).optional(),
+  arbitration_notices: z.record(z.string().regex(SHA256), arbitrationNoticeSchema).optional(),
 });
 
 // The key of an effect: the canonical SHA-256 of its intent's fields but key and attempt.
@@ -301,7 +309,19 @@ export function effectSettled({ receipt, proof }: EffectRecord, disposition: Att
 // snapshot (src/workflow-decision-records.ts's entryCoherent).
 function coherent(checkpoint: WorkflowCheckpointV1): boolean {
   return Object.entries(checkpoint.decision_requests ?? {}).every(([key, entry]) => entryCoherent(key, entry, checkpoint)) && coherentRun(checkpoint)
-    && Object.entries(checkpoint.continuations ?? {}).every(([key, record]) => continuationCoherent(checkpoint, key, record));
+    && Object.entries(checkpoint.continuations ?? {}).every(([key, record]) => continuationCoherent(checkpoint, key, record)) && arbitrationCoherent(checkpoint);
+}
+
+// The arbiter's records hold together: each arbitration is of a request of the run, under its ID,
+// its attempts numbered from 1 and bound to that request and the run, a resolution it names one the
+// arbiter recorded on that request; each notice is of a resolution the arbiter recorded, under its ID.
+function arbitrationCoherent(checkpoint: WorkflowCheckpointV1): boolean {
+  const requests = checkpoint.decision_requests ?? {};
+  const byArbiter = (requestId: string, resolution: string): boolean => Object.hasOwn(requests, requestId) && requests[requestId]!.resolutions.some((each) => each.id === resolution && each.actor === 'arbiter');
+  return Object.entries(checkpoint.arbitrations ?? {}).every(([key, record]) => record.request_id === key && Object.hasOwn(requests, key)
+    && record.attempts.every((attempt, index) => attempt.n === index + 1 && attempt.receipt.request_id === key && attempt.receipt.created_at === checkpoint.created_at
+      && attempt.receipt.snapshot_digest === checkpoint.snapshot_digest && (attempt.resolution === null || byArbiter(key, attempt.resolution))))
+    && Object.entries(checkpoint.arbitration_notices ?? {}).every(([key, notice]) => notice.resolution_id === key && byArbiter(notice.request_id, key));
 }
 
 // A continuation holds together: a Say's alone carries its request, and a stop's alone goes the stop

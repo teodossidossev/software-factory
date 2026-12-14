@@ -10,9 +10,10 @@ import { after, before, test } from 'node:test';
 import { type Job, type JobMr, type JobState, statesWith } from '../src/jobs.js';
 import type { LastReviewRecord } from '../src/last-review.js';
 import {
-  briefJobBody, type ChannelResult, digestNotification, healthNotification, jobNotification, jobPriority, lastReviewNote, limitResetNotification, type Notification, type NotifyConfig, NOTIFIED_STATES,
-  NTFY_RETRY_MS, plannerNotification, sendNotification, stateNotifier, taskCheckNotification, testNotification,
+  arbitrationNotification, briefJobBody, type ChannelResult, digestNotification, healthNotification, jobNotification, jobPriority, lastReviewNote, limitResetNotification, type Notification, type NotifyConfig,
+  NOTIFIED_STATES, NTFY_RETRY_MS, plannerNotification, sendArbitrationNotice, sendNotification, stateNotifier, taskCheckNotification, testNotification,
 } from '../src/notify.js';
+import type { WorkflowArbitrationNoticeV1 } from '../src/workflow-decision-records.js';
 import { type NotifyMode, saveRegistry, workspaceNotifyMode } from '../src/registry.js';
 import type { CheckRecord } from '../src/task-check.js';
 
@@ -325,4 +326,44 @@ test('plannerNotification links the session only for an id of letters, digits, _
   for (const id of [undefined, '', 'a'.repeat(129), '../x', 'id?x=1', 'a b', 'a/b']) {
     assert.equal('click' in plannerNotification('app', false, id), false, String(id));
   }
+});
+
+const NOTICE: WorkflowArbitrationNoticeV1 = {
+  schema_version: 1, resolution_id: 'a'.repeat(64), request_id: 'b'.repeat(64), workspace: 'software-factory', ticket: 'SF-1', category: 'cap_reached', action: 'accept',
+  waived_ids: ['R1', 'gate:2:0123456789abcdef'], reason: 'Only nits remain.', at: CREATED, iteration: 2, event: 'appended', channels: { desktop: 'pending', ntfy: 'pending' },
+};
+
+test('arbitrationNotification: "Workflow arbitration", low, eyes, the ticket, category, action and waived findings in full; a brief workspace\'s ntfy gets its name alone', async () => {
+  assert.deepEqual(arbitrationNotification(NOTICE), { title: 'Workflow arbitration', body: 'SF-1: accept at cap_reached\nWaived: R1, gate:2:0123456789abcdef\nsoftware-factory', priority: 'low', tags: 'eyes' });
+  assert.equal(arbitrationNotification({ ...NOTICE, waived_ids: [] }).body, 'SF-1: accept at cap_reached\nsoftware-factory');
+  // Once the ledger records them, each waived finding by the ID sf settle takes.
+  assert.equal(arbitrationNotification({ ...NOTICE, ledger_ids: { R1: 'R1', 'gate:2:0123456789abcdef': 'R5' } }).body, 'SF-1: accept at cap_reached\nWaived: R1, R5\nsoftware-factory');
+  const calls: Array<[Notification, string[]]> = [];
+  const send = async (notification: Notification, _config: NotifyConfig, channels: readonly ChannelResult['channel'][] = ['desktop', 'ntfy']): Promise<ChannelResult[]> => {
+    calls.push([notification, [...channels]]);
+    return channels.map((channel) => ({ channel, status: channel === 'ntfy' ? 'failed' as const : 'sent' as const, message: '' }));
+  };
+  const brief = await sendArbitrationNotice(NOTICE, CONFIG, async () => 'brief', send);
+  assert.deepEqual(brief, { desktop: 'sent', ntfy: 'failed' });
+  assert.deepEqual([calls[0]![0].ntfyBody, calls[0]![0].body.includes('SF-1'), calls[0]![1]], ['software-factory', true, ['desktop', 'ntfy']]);
+  // Only the channels still due are sent again: the failed one alone; none when every one is done.
+  assert.deepEqual(await sendArbitrationNotice({ ...NOTICE, channels: brief }, CONFIG, async () => 'full', send), { desktop: 'sent', ntfy: 'failed' });
+  assert.deepEqual(calls[1]![1], ['ntfy']);
+  assert.equal(calls[1]![0].ntfyBody, undefined);
+  assert.deepEqual(await sendArbitrationNotice({ ...NOTICE, channels: { desktop: 'sent', ntfy: 'off' } }, CONFIG, async () => 'full', send), { desktop: 'sent', ntfy: 'off' });
+  assert.equal(calls.length, 2);
+  // Off: every due channel off, nothing sent; a channel skipped by the configuration is off too.
+  assert.deepEqual(await sendArbitrationNotice(NOTICE, CONFIG, async () => 'off', send), { desktop: 'off', ntfy: 'off' });
+  assert.equal(calls.length, 2);
+  const skipped = async (_notification: Notification, _config: NotifyConfig, channels: readonly ChannelResult['channel'][] = []): Promise<ChannelResult[]> => channels.map((channel) => ({ channel, status: 'skipped' as const, message: '' }));
+  assert.deepEqual(await sendArbitrationNotice(NOTICE, CONFIG, async () => 'full', skipped), { desktop: 'off', ntfy: 'off' });
+  // A sender that throws leaves the due channels failed, to be tried again.
+  assert.deepEqual(await sendArbitrationNotice(NOTICE, CONFIG, async () => 'full', async () => Promise.reject(new Error('down'))), { desktop: 'failed', ntfy: 'failed' });
+});
+
+test('sendNotification sends on the channels given, both by default, each result in that order', async () => {
+  const off = { ...CONFIG, desktop: false };
+  assert.deepEqual((await sendNotification(testNotification(CREATED), off)).map((result) => [result.channel, result.status]), [['desktop', 'skipped'], ['ntfy', 'skipped']]);
+  assert.deepEqual((await sendNotification(testNotification(CREATED), off, ['ntfy'])).map((result) => result.channel), ['ntfy']);
+  assert.deepEqual((await sendNotification(testNotification(CREATED), off, [])).length, 0);
 });

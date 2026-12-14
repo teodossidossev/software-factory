@@ -1234,6 +1234,31 @@ test('a finished job takes a further answer to a consumed request as history onl
   assert.equal((await current.core.jobs.read('app', 'T-1'))!.state, 'aborted');
 });
 
+test('the arbiter actor only with the runner\'s grant: a refused recheck writes nothing; a granted answer is a version 2 record written with its records and carried out as the user\'s; the user\'s same words are no receipt of it', async () => {
+  const current = await world();
+  await asRunner(current.dir, () => decisionRequestFor(current.ports, current.job, capStop, { code: 'iteration_limit', message: 'm' }));
+  const stopped = await current.core.transition(current.job, 'needs_human', 'verdict', { code: DECISION_REQUESTED, message: WAITING });
+  const [pending] = await listDecisions(current.ports, stopped);
+  // A fixture grant: the arbiter's own rules (src/workflow-arbiter.ts) never answer Stop; only the
+  // grant's mechanics are tested here.
+  const answer = { request: pending!.id, head: null, action: 'stop', payload: null, reason: 'Enough.', actor: 'arbiter' };
+  const before = await checkpointBytes(current);
+  const refusing = { recheck: async () => Promise.reject(new FactoryError('decision_authority_required', 'Not the arbiter\'s.')), alongside: () => assert.fail('nothing is written') };
+  await asRunner(current.dir, () => assert.rejects(resolveDecision(current.ports, continuations, stopped, answer, refusing), refusedWith('decision_authority_required', 'Not the arbiter\'s.')));
+  // A forged actor without any grant, as a queued request would carry it.
+  await asRunner(current.dir, () => assert.rejects(resolveDecision(current.ports, continuations, stopped, answer), refusedWith('decision_authority_required')));
+  assert.deepEqual(await checkpointBytes(current), before);
+  const written: string[] = [];
+  const granting = { recheck: async () => undefined, alongside: (_next: WorkflowCheckpointV1, resolution: { id: string; actor: string }) => void written.push(`${resolution.actor} ${resolution.id}`) };
+  const resolved = await asRunner(current.dir, () => resolveDecision(current.ports, continuations, stopped, answer, granting));
+  assert.equal(resolved.result.state, 'aborted');
+  const kept = (await (await checkpointStore(current.ports, stopped)).load())!.decision_requests![pending!.id]!;
+  assert.deepEqual([kept.resolutions.length, kept.resolutions[0]!.actor, (kept.resolutions[0] as { schema_version?: number }).schema_version, kept.consumed, kept.continued], [1, 'arbiter', 2, resolved.result.resolution_id, true]);
+  assert.deepEqual(written, [`arbiter ${resolved.result.resolution_id}`]);
+  // The user's same answer on the same head is not the arbiter's receipt: a stale head.
+  await asRunner(current.dir, () => assert.rejects(resolveDecision(current.ports, continuations, stopped, { ...answer, actor: 'user' }), refusedWith('decision_head_conflict')));
+});
+
 test('a needs_human decision published on a job already at needs_human writes decision_requested with the mark; a direct hold on invalid recovery data keeps its native stop', async () => {
   const current = await world();
   const native = await current.core.transition(current.job, 'needs_human', 'verdict', { code: 'escalated', message: 'm' });

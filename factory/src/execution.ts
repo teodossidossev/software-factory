@@ -82,6 +82,8 @@ import type { ExecutionOptions } from './execution/shared.js';
 import { StartPart } from './execution/start.js';
 import { StatusPart } from './execution/status.js';
 import { TurnsPart } from './execution/turns.js';
+import { type ArbiterOptions, WorkflowArbiter } from './execution/workflow-arbiter.js';
+import { currentProposal, proposalLine } from './workflow-arbiter.js';
 import { WorkflowDispatch } from './execution/workflow-dispatch.js';
 import { checkpointStore, WorkflowRecovery } from './execution/workflow-dispatch-recovery.js';
 import { retriedCheck } from './execution/workflow-command-adapters.js';
@@ -113,7 +115,9 @@ export class Execution implements RunnerWork {
 
   // handbook: the loaded Handbook text; MR preparation sends its Git rules and MR template, the
   // review its review rules.
-  constructor(config: Config, resolve: (name: string) => Promise<Workspace>, onStateChange: StateListener = () => {}, handbook = '', options: ExecutionOptions = {}) {
+  // options.arbiter: the runner's arbiter's session, environment, bwrap and notice sender (tests
+  // give fixtures; src/execution/workflow-arbiter.ts's defaults otherwise).
+  constructor(config: Config, resolve: (name: string) => Promise<Workspace>, onStateChange: StateListener = () => {}, handbook = '', options: ExecutionOptions & { arbiter?: ArbiterOptions } = {}) {
     const core = new Core(config, resolve, onStateChange, handbook, options);
     // Core implements every port; each part takes only the ones it uses.
     const store: JobStorePort = core;
@@ -233,7 +237,9 @@ export class Execution implements RunnerWork {
       },
     };
     const side = new WorkflowRecovery({ store, locks, settings }, () => runner.runnerJob(), () => control.apply({ kind: 'resume', message: '' }), (job, request) => control.checkRequest(job, request), adapters);
-    this.#dispatch = new WorkflowDispatch(classic, side, core.engine, runnerJob, (job, kind, work) => core.pinOnFirstChange(job, kind, work), (job, key, work) => core.continueOnFirstChange(job, key, work));
+    // The arbiter runs in a job's runner only (src/execution/workflow-arbiter.ts).
+    const arbiter = options.runner === undefined ? undefined : new WorkflowArbiter({ store, locks, settings }, { jobDir: core.jobs.dir(options.runner.workspace, options.runner.ticket), ...options.arbiter });
+    this.#dispatch = new WorkflowDispatch(classic, side, core.engine, runnerJob, (job, kind, work) => core.pinOnFirstChange(job, kind, work), (job, key, work) => core.continueOnFirstChange(job, key, work), arbiter);
     this.#core = core;
     this.#config = config;
     this.#resolve = resolve;
@@ -330,10 +336,18 @@ export class Execution implements RunnerWork {
   }
 
   // sf decision list: the job's pending workflow decision requests, as its checkpoint loads (none on
-  // a classic job).
-  async listDecisions(workspaceName: string, ticket: string): Promise<PendingDecision[]> {
+  // a classic job), each with the arbiter's proposal for its current head when it made one.
+  async listDecisions(workspaceName: string, ticket: string): Promise<Array<PendingDecision & { proposal?: string }>> {
     const core = this.#core;
-    return listDecisions({ store: core, locks: core, settings: core }, await core.job(workspaceName, ticket));
+    const ports = { store: core, locks: core, settings: core };
+    const job = await core.job(workspaceName, ticket);
+    const pending = await listDecisions(ports, job);
+    const checkpoint = pending.length === 0 ? undefined : await (await checkpointStore(ports, job)).load();
+    return pending.map((decision) => {
+      const entry = checkpoint?.decision_requests?.[decision.id];
+      const proposal = entry === undefined ? undefined : currentProposal(entry, checkpoint?.arbitrations?.[decision.id]);
+      return proposal === undefined ? decision : { ...decision, proposal: proposalLine(decision.id, decision.head, proposal.action, proposal.payload, proposal.reason) };
+    });
   }
 
   // sf decision resolve: the user's answer, authorized only by sf serve's local CLI socket handler

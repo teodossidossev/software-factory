@@ -674,3 +674,25 @@ test('lineEntries (SF-129): a state entry with a code carries its canonical row\
   assert.deepEqual([decision.t === 'state' && decision.stop_code, decision.t === 'state' && decision.stop_kind], ['escalated', 'decision']);
   assert.equal('stop_code' in (await one({ state: { from: 'working', to: 'awaiting_review' } })), false);
 });
+
+test('lineEntries: the arbiter\'s resolution is one factory note with its action, category, every waived finding and its reason scrubbed; once per resolution, however often its event was appended', async () => {
+  const waived = ['R1', 'R2', 'gate:3:0123456789abcdef', 'R10'];
+  const record = { type: 'workflow_arbitration', resolution_id: 'a'.repeat(64), request_id: 'b'.repeat(64), category: 'cap_reached', action: 'accept', waived_ids: waived, reason: 'Only nits and\n a rare edge remain.' };
+  assert.deepEqual(await one(record), {
+    t: 'note', who: 'factory', text: 'Workflow arbitration: accept at cap_reached, waiving R1, R2, gate:3:0123456789abcdef, R10. Only nits and a rare edge remain.', k: '7', ts: TS, it: 2,
+  });
+  assert.equal((await one({ ...record, waived_ids: [], reason: '' })).text, 'Workflow arbitration: accept at cap_reached.');
+  // With the ledger's entries: a gate item names the entry sf settle takes.
+  assert.equal((await one({ ...record, reason: '', ledger_ids: { R1: 'R1', 'gate:3:0123456789abcdef': 'R11' } })).text, 'Workflow arbitration: accept at cap_reached, waiving R1, R2, gate:3:0123456789abcdef as R11, R10.');
+  // One context (a page's read of the log): the same resolution's event appended again shows once.
+  const context = { ...fakeContext(), ...(() => {
+    const shown = new Set<string>();
+    return { seen: (key: string) => (shown.has(key) ? true : (shown.add(key), false)) };
+  })() };
+  const line = JSON.stringify({ ts: TS, iteration: 2, ...record });
+  assert.equal((await lineEntries(line, 7, context)).length, 1);
+  assert.equal((await lineEntries(line, 8, context)).length, 0);
+  assert.equal((await lineEntries(JSON.stringify({ ts: TS, iteration: 2, ...record, resolution_id: 'c'.repeat(64) }), 9, context)).length, 1);
+  // Without a resolution it is the factory's plain note, as sf watch prints it.
+  assert.deepEqual(await one({ type: 'workflow_arbitration', action: 'accept', category: 'cap_reached' }), { t: 'note', who: 'factory', text: 'workflow arbitration: accept at cap_reached', k: '7', ts: TS, it: 2 });
+});

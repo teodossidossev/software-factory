@@ -56,6 +56,9 @@ const COMPUTED: readonly string[] = [
   'dashboard-capture-host.ts: bwrap',
   'dashboard-capture-host.ts: process.execPath',
   'dashboard-capture.ts: chrome',
+  // The workflow arbiter's probe of the Codex CLI's flags (codexHasFlags: `codex exec --help`, the
+  // configured Codex executable, the gate's own codexPath), never git.
+  'execution/workflow-agent-launch.ts: codexPath',
 ];
 
 const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();

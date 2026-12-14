@@ -48,8 +48,12 @@ const entrySchema = z.strictObject({
   caused_by: z.string(),
   // A reviewer reopened the contested entry (review_disputed): its reason, until the user settles it.
   dispute: z.strictObject({ reviewer: z.string(), iteration: z.number().int().min(0), reason: z.string() }).nullable(),
-  // The user's settlement (sf settle); null before.
-  settled: z.strictObject({ decision: z.enum(DECISIONS), note: z.string(), at: z.iso.datetime() }).nullable(),
+  // The user's settlement (sf settle); null before. by arbiter: an accepted risk the arbiter took under
+  // the user's standing delegation (src/workflow-arbiter.ts), with its reason for this entry and the
+  // workflow resolution that took it; the user's settlement has none of the three.
+  settled: z.strictObject({
+    decision: z.enum(DECISIONS), note: z.string(), at: z.iso.datetime(), by: z.literal('arbiter').optional(), reason: z.string().optional(), resolution: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  }).nullable(),
   // The iteration whose clean deciding verdict settled the open entry as fixed; absent otherwise.
   fixed_by_clean: z.number().int().min(0).optional(),
 });
@@ -642,14 +646,18 @@ export function unsettled(ledger: LedgerEntry[]): LedgerEntry[] {
 }
 
 // The user's settlement of an escalated or contested entry: accept is accepted_risk, fix is
-// user_fix (the next Fix section carries it). invalid_state for any other entry.
+// user_fix (the next Fix section carries it); and fix of a risk the arbiter accepted, user_fix too
+// (the arbiter's settlement replaced; its event stays in the job's History). The reason for any other
+// entry (invalid_state).
 export function settle(ledger: LedgerEntry[], id: string, decision: Decision, note: string, at: string): LedgerEntry[] | string {
   const entry = ledger.find((candidate) => candidate.id === id);
   if (entry === undefined) {
     return `The ledger has no entry ${id}.`;
   }
-  if (entry.status !== 'escalated' && entry.status !== 'contested') {
-    return `${id} is ${entry.status}; only an escalated or contested entry is settled.`;
+  // A risk the arbiter accepted is the user's to reopen: fix makes it user_fix.
+  const reopened = entry.status === 'accepted_risk' && entry.settled?.by === 'arbiter' && decision === 'fix';
+  if (entry.status !== 'escalated' && entry.status !== 'contested' && !reopened) {
+    return `${id} is ${entry.status}; only an escalated or contested entry is settled, or a risk the arbiter accepted reopened with fix.`;
   }
   return ledger.map((candidate) => (candidate.id === id
     ? { ...candidate, status: decision === 'accept' ? 'accepted_risk' : 'user_fix', dispute: null, settled: { decision, note, at } }

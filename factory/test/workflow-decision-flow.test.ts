@@ -54,7 +54,7 @@ import { offersFor } from '../src/workflow-decision-policy.js';
 import type { DecisionBinding } from '../src/workflow-schema.js';
 import { type DecisionCause, requestId, type WorkflowDecisionRequestV1 } from '../src/workflow-decision-records.js';
 import type { WorkflowDecision } from '../src/workflow-evaluator.js';
-import { canonicalSha256, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
+import { canonicalSha256, readWorkflowSnapshot, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
 import { buildWorkflow } from '../src/workflow.js';
 import { atHeldStep, heldFrom, heldPreparation, publishHold, refusalProved, REFUSALS_DIR, rerunHeldRound, roundHold, sandboxHold, sandboxStopMessage } from '../src/execution/agent-holds.js';
 import { gatherFacts } from '../src/execution/workflow-arbiter.js';
@@ -63,6 +63,8 @@ import { type AgentHold, AUTH_REFRESH_INSTRUCTION, type SandboxRefusal, WORKFLOW
 import { stepHandler } from '../src/execution/workflow-dispatch-adapters.js';
 import { evidenceIntact } from '../src/workflow-decision-records.js';
 import { STOPS } from '../src/stops.js';
+import { saveRegistry } from '../src/registry.js';
+import { call, newEnv, newRepo, putTask, reviewScript, runCli, script, serve, stop, waitFor } from './support/harness.js';
 
 const roots: string[] = [];
 after(() => Promise.all(roots.map((root) => rm(root, { recursive: true, force: true }))));
@@ -1670,4 +1672,66 @@ test('the login hold is never a decision request, and its stop offers Go on and 
   assert.equal(await asRunner(current.dir, () => decisionRequestFor(current.ports, current.job, { ...capStop, reason: { code: 'result_needs_human' } }, error)), undefined);
   assert.deepEqual(STOPS.workflow_auth_refresh_required.actions.map((action) => action.id), ['goon', 'abort']);
   assert.deepEqual(await listDecisions(current.ports, current.job), []);
+});
+
+// An MR text the factory takes as valid.
+const FLOOR_MR_TEXT = [
+  'feat(T-1): Change the README', '',
+  '## What', 'Changes the README.', '## Why', 'The ticket asks for it.', '## How', 'One line.', '## Why the change', 'Readers need it.',
+  '## Special things to note', '- None.', '## Change outline', '- README.md', '## Testing', 'Not checked: nothing to run.', '## Screenshots', 'N/A',
+  '## Checklist', '- [x] Branch name', '- [x] Target branch', '',
+].join('\n');
+
+test('Retry at the quality floor\'s stop with the tests\' evidence missing runs the checks again on the workflow through MR preparation\'s stock Retry edge, which a snapshot frozen before has: never pinned, the commit follows; the stop names only Retry', async () => {
+  const env = await newEnv('workflow-floor-retry', { SF_REVIEW: 'on', SF_TEST_ENGINE: 'workflow' });
+  const repo = await newRepo(env, 'workflow-floor-retry-repo', true);
+  // The first run prints an environment dump (its log withheld whole), the run after the marker a clean line.
+  const marker = join(env.home, 'floor-clean');
+  const command = `if [ -e '${marker}' ]; then printf 'ok 1\\n'; else printf 'ALPHA=1\\nBETA=2\\nGAMMA=3\\n'; fi`;
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, test_command: command } } }, env.config);
+  await putTask(env, repo, 'T-1', 'Change README');
+  await script(env, [{ write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { '.software-factory/T-1.mr.md': FLOOR_MR_TEXT }, text: 'prepared' }]);
+  await reviewScript(env, [{ output: { verdict: 'clean', summary: 'Right.', items: [], accepted_sensitive: [] } }]);
+  const jobDir = join(env.state, 'jobs', 'app', 'T-1');
+  const testsStarted = async (): Promise<number> => (await readFile(join(jobDir, 'events.jsonl'), 'utf8')).trim().split('\n').filter((line) => JSON.parse(line).type === 'tests_started').length;
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    const stopped = await waitFor(served, 'T-1', 'needs_human', 1);
+    assert.equal(stopped.error.code, 'workflow_floor_unmet');
+    assert.equal(stopped.error.message, 'The quality floor is not met before the commit (tests: no readable evidence). Run the checks again with sf retry, or abort the job.');
+    assert.equal(await testsStarted(), 1);
+    // The frozen workflow has no edge from the evidence step: the Retry takes MR preparation's own.
+    const frozen = { transitions: (await readWorkflowSnapshot(jobDir))!.workflow.transitions ?? [] };
+    assert.deepEqual(frozen.transitions.filter((edge) => edge.from.node === 'evidence'), []);
+    assert.ok(frozen.transitions.some((edge) => edge.id === 'retry_tests_unavailable' && edge.from.node === 'mr_prep'));
+    // With the check unmet (the workspace's test command changed since its run), Retry is refused before
+    // anything changes: never handed to the classic Retry, which would pin the run.
+    await saveRegistry({ workspaces: { app: { read_checkout: repo, test_command: `${command} # changed` } } }, env.config);
+    const refused = await runCli(env, ['retry', 'app', 'T-1']);
+    assert.notEqual(refused.code, 0);
+    assert.match(refused.stderr + refused.stdout, /sf retry at the quality floor runs the checks again only when a check's evidence is missing; the floor is not met \(tests: /);
+    const held = await waitFor(served, 'T-1', 'needs_human', 1);
+    assert.deepEqual([held.error.code, await testsStarted()], ['workflow_floor_unmet', 1]);
+    assert.equal((JSON.parse(await readFile(join(jobDir, 'workflow.checkpoint.json'), 'utf8')) as WorkflowCheckpointV1).superseded, undefined);
+    await saveRegistry({ workspaces: { app: { read_checkout: repo, test_command: command } } }, env.config);
+    await writeFile(marker, '');
+    const retried = await runCli(env, ['retry', 'app', 'T-1']);
+    assert.equal(retried.code, 0, retried.stdout + retried.stderr);
+    await waitFor(served, 'T-1', 'ready_for_human_review', 1);
+    assert.equal(await testsStarted(), 2);
+    const checkpoint = JSON.parse(await readFile(join(jobDir, 'workflow.checkpoint.json'), 'utf8')) as WorkflowCheckpointV1;
+    assert.equal(checkpoint.superseded, undefined, 'never pinned');
+    assert.equal(JSON.parse(await readFile(join(jobDir, 'job.json'), 'utf8')).workflow_superseded, undefined);
+    const continuation = Object.values(checkpoint.continuations ?? {}).find((record) => record.action === 'retry');
+    assert.equal(continuation?.route, 'workflow');
+    assert.equal(continuation?.original_stop.code, 'workflow_floor_unmet');
+    const decision = continuation?.route === 'workflow' ? continuation.decision : undefined;
+    assert.deepEqual(decision?.kind === 'retry' ? [decision.to, decision.rule] : undefined, ['mr_prep', { kind: 'edge', edgeId: 'retry_tests_unavailable', edgeIndex: frozen.transitions.findIndex((edge) => edge.id === 'retry_tests_unavailable') }]);
+    assert.equal(checkpoint.results.evidence?.status, 'pass');
+    const logs = await readdir(join(jobDir, 'evidence', 'tests'));
+    assert.equal(logs.length, 2);
+  } finally {
+    await stop(served);
+  }
 });

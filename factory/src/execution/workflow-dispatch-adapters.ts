@@ -37,7 +37,7 @@ import { isStockTransition, OWNERSHIP_FACTS, place, STOCK_EDGES } from '../workf
 import { isGroup } from '../workflow-schema.js';
 import type { VerifiedSnapshot } from '../workflow-snapshot.js';
 import type { EffectiveWorkflow } from '../workflow.js';
-import type { Check } from './workflow-command-adapters.js';
+import { type Check, FLOOR_UNMET, floorRetry, floorRetryAsked } from './workflow-command-adapters.js';
 import { handedSays, heldSay, owedSays, requeueSay, retireSay, type RunnerRequest, sayDelivered, sayScope } from '../runner.js';
 import { repairEffects, settleDecisionJournals, settleJournal } from './continuation-effects.js';
 import { journalDone } from './continuation-journal.js';
@@ -343,8 +343,8 @@ export async function verifiedUnavailable(jobs: Pick<JobStore, 'readTests' | 'di
 // own stop), and the check each check fact needs planned in the preparation attempt.
 export const STOP_FACTS = ['gate_rounds', 'gate_budget', 'gate_failed', 'review_churn', 'review_disputed', 'iteration_limit', 'simplify_offered', 'tests_failed', 'e2e_failed', 'tests_unavailable', 'e2e_unavailable', 'escalated'] as const;
 const CHECK_FACTS: Readonly<Record<string, Check>> = { tests_failed: 'tests', e2e_failed: 'e2e', tests_unavailable: 'tests', e2e_unavailable: 'e2e' };
-// The ownership facts, by the handler of the Implementer step whose bound attempt is the newest.
-export { OWNERSHIP_FACTS, STOCK_EDGES };
+// The ownership facts, by the handler of the Implementer step whose bound attempt is the newest; the quality floor's Retry (WorkflowRecovery.command).
+export { floorRetry, floorRetryAsked, OWNERSHIP_FACTS, STOCK_EDGES };
 
 // Whether the workflow routes a command at the checkpoint's position by an edge it declares, as
 // WorkflowRecovery.command evaluates it (the original stop's facts), with nothing written: a miss is its
@@ -364,7 +364,7 @@ export function stockEdge(snapshot: Pick<VerifiedSnapshot['payload'], 'template_
 }
 
 // The stop a command answers, as the job was published: its classic code (canonicalStop, a held
-// decision request's own stop_code) and message; undefined off needs_human.
+// decision request's own stop_code; the quality floor's own code, which has no row) and message; undefined off needs_human.
 export function originalStop(job: Job, checkpoint: WorkflowCheckpointV1): { code: string; message: string } | undefined {
   if (job.state !== 'needs_human' || job.error === undefined) {
     return undefined;
@@ -375,7 +375,7 @@ export function originalStop(job: Job, checkpoint: WorkflowCheckpointV1): { code
     const held = open.find((entry) => entry.consumed === null) ?? open[0];
     return held === undefined ? undefined : { code: held.request.stop_code, message: job.error.message };
   }
-  return { code: canonicalStop(job.error.code, job.error.message, new Date()), message: job.error.message };
+  return { code: job.error.code === FLOOR_UNMET ? FLOOR_UNMET : canonicalStop(job.error.code, job.error.message, new Date()), message: job.error.message };
 }
 
 // The facts a command is evaluated with (src/workflow-evaluator.ts's evaluateCommand), from the

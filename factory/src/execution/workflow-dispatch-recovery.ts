@@ -52,7 +52,7 @@ import { checkAcceptable } from './test-step.js';
 import { type CommandRoute, type EngineSelector, jobEngine, phaseMove, phaseOf, runEngine, stopAction, type WorkflowSide, workflowStop } from './workflow-dispatch.js';
 import {
   attemptProved, authorizedAccept, commandFacts, continuationAction, isDeliveryStep, openContinuation, originalStop, ownedRequest, pickUpContinuations, type ReplayContinuation, stepHandler, stockEdge, usageKeysOf,
-  verifiedUnavailable,
+  verifiedUnavailable, floorRetry, floorRetryAsked,
 } from './workflow-dispatch-adapters.js';
 import {
   type ArbiterGrant, arbiterRoute, classicRouteEnded, type DecisionAnswer, type DecisionContinuations, decisionRequestFor, pickUpHeld, type Resolved, resolveDecision, restoreDecisionHold, resumeDecisions,
@@ -471,14 +471,14 @@ export class WorkflowRecovery implements WorkflowSide {
       const { snapshot, store, checkpoint } = await validateRecovery(this.#ports, current);
       const workflow = snapshot.payload.workflow;
       const declared = checkpoint !== undefined && checkpoint.superseded === undefined && (workflow.transitions ?? []).some((transition) => isCommandEdge(transition, kind));
-      // The owner rechecks the classic command's guards (the stop rows' preconditions with them) on
-      // the job as it is now, before a declared command is evaluated and before a missed one pins
-      // the run: a refused command changes nothing.
+      // The owner rechecks the classic command's guards (the stop rows' preconditions with them) on the job as it is now, before a
+      // declared command is evaluated and before a missed one pins the run: a refused command changes nothing. The Retry at the
+      // quality floor's stop is routed by floorRetry below, or refused: never the classic Retry, which pins the run.
       this.#guard(current, request);
       await this.#checkUnavailableAccept(current, kind);
+      const floor = floorRetryAsked(current, kind, declared && checkpoint !== undefined);
       if (!declared || checkpoint === undefined) {
-        // The classic handler of a command the workflow does not declare: the dispatch runs it with
-        // the run's pin (command) recorded at its first change (Core.pinOnFirstChange).
+        // The classic handler of a command the workflow does not declare: the dispatch runs it with the run's pin (command) recorded at its first change (Core.pinOnFirstChange).
         return { kind: 'fallback' } as const;
       }
       const stop = originalStop(current, checkpoint);
@@ -497,7 +497,7 @@ export class WorkflowRecovery implements WorkflowSide {
       }
       const context = contextOf(checkpoint, Date.now());
       const facts = snapshot.payload.template_id === 'classic' ? commandFacts(checkpoint, workflow, stop?.code) : {};
-      const evaluated = evaluateCommand(workflow, position, kind, { ...context, facts: { ...context.facts, ...facts } });
+      const evaluated = floor ? await floorRetry(this.#store.jobs, current, snapshot.payload, checkpoint, this.#ports.settings, { ...context, facts: { ...context.facts, ...facts } }, (stepId) => stepHandler(workflow, stepId)) : evaluateCommand(workflow, position, kind, { ...context, facts: { ...context.facts, ...facts } });
       if (evaluated.kind !== 'decision') {
         return { kind: 'fallback' } as const;
       }
@@ -509,9 +509,9 @@ export class WorkflowRecovery implements WorkflowSide {
           throw invalid();
         }
         // The proof the edge's command needs, checked before anything is written: a check's Accept
-        // over its proved failure, a Retry over a run that could not happen; a Say's owned request.
+        // over its proved failure, a Retry over a run that could not happen (the quality floor's: floorRetry's); a Say's owned request.
         const accept = kind === 'accept' && (stop.code === 'tests_failed' || stop.code === 'e2e_failed') ? await authorizedAccept(this.#ports, current, checkpoint, workflow, stop.code) : undefined;
-        if (kind === 'retry') {
+        if (kind === 'retry' && !floor) {
           await verifiedUnavailable(this.#store.jobs, current, checkpoint, workflow, stop.code);
         }
         const input = kind === 'say' ? await ownedRequest(dir, requestId) : undefined;

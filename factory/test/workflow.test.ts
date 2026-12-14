@@ -14,7 +14,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -36,6 +36,9 @@ import { prepareWorkflowSnapshot, workflowSnapshotBytes, workflowSnapshotDigest,
 import { E2E_FIX_ROUNDS } from '../src/e2e-command.js';
 import { TEST_FIX_ROUNDS } from '../src/test-command.js';
 import { STOCK_EDGES } from '../src/execution/workflow-dispatch-adapters.js';
+import { WITHHELD_LINE } from '../src/redact.js';
+import { saveRegistry } from '../src/registry.js';
+import { call, newEnv, newRepo, putTask, reviewScript, script, serve, stop, waitFor } from './support/harness.js';
 
 // The tests run from dist/test: the package is two levels up, the built CLI in dist/src.
 const PACKAGE = fileURLToPath(new URL('../../', import.meta.url));
@@ -2021,4 +2024,36 @@ test('a preview\'s readiness path has exactly one leading slash and no backslash
   await loadWorkflow('demo', await settings(previewOverlay('{command: preview, port: 65535, timeout_ms: 1000}')));
   assert.deepEqual((await failure(async () => loadWorkflow('demo', await settings(previewOverlay('{port: 4173}'))))).map((line) => line.replace(/^[^ ]+ /, '')), ['steps.handover.preview.command: Required field is missing.']);
   assert.deepEqual((await failure(async () => loadWorkflow('demo', await settings(previewOverlay('{command: preview, port: 4173, host: 0.0.0.0}'))))).map((line) => line.replace(/^[^ ]+ /, '')), ['steps.handover.preview.host: Unknown field.']);
+});
+
+// An MR text the factory takes as valid.
+const FLOOR_MR_TEXT = [
+  'feat(T-1): Change the README', '',
+  '## What', 'Changes the README.', '## Why', 'The ticket asks for it.', '## How', 'One line.', '## Why the change', 'Readers need it.',
+  '## Special things to note', '- None.', '## Change outline', '- README.md', '## Testing', 'Not checked: nothing to run.', '## Screenshots', 'N/A',
+  '## Checklist', '- [x] Branch name', '- [x] Target branch', '',
+].join('\n');
+
+test('the quality floor before the commit is met by a passing run whose output names home files: its log kept with those lines replaced, cited as the tests\' evidence, the run never pinned', async () => {
+  const env = await newEnv('workflow-floor-masked', { SF_REVIEW: 'on', SF_TEST_ENGINE: 'workflow' });
+  const repo = await newRepo(env, 'workflow-floor-masked-repo', true);
+  // The factory's own test names mention home dotfiles the short way.
+  const command = "printf '%s\\n' '✔ refuses ~/.codex/auth.json' 'ok 2 - reads the worktree' '✔ never reads ~/.ssh/id_rsa' 'ℹ pass 3'";
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, test_command: command } } }, env.config);
+  await putTask(env, repo, 'T-1', 'Change README');
+  await script(env, [{ write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { '.software-factory/T-1.mr.md': FLOOR_MR_TEXT }, text: 'prepared' }]);
+  await reviewScript(env, [{ output: { verdict: 'clean', summary: 'Right.', items: [], accepted_sensitive: [] } }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    await waitFor(served, 'T-1', 'ready_for_human_review', 1);
+    const jobDir = join(env.state, 'jobs', 'app', 'T-1');
+    const attempts = await readdir(join(jobDir, 'evidence', 'tests'));
+    assert.equal(attempts.length, 1);
+    assert.equal(await readFile(join(jobDir, 'evidence', 'tests', attempts[0]!, 'output.log'), 'utf8'), `${WITHHELD_LINE}\nok 2 - reads the worktree\n${WITHHELD_LINE}\nℹ pass 3\n`);
+    const checkpoint = JSON.parse(await readFile(join(jobDir, 'workflow.checkpoint.json'), 'utf8')) as { results: Record<string, { status: string }>; superseded?: string };
+    assert.deepEqual([checkpoint.results.evidence?.status, checkpoint.superseded], ['pass', undefined]);
+  } finally {
+    await stop(served);
+  }
 });

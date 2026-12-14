@@ -13,6 +13,9 @@ import { commitAndRebase, commitOnPushedBranch, isUnreviewedReport, type MrFailu
 import type { Workspace } from '../registry.js';
 import { type DeliveryResultRef, recordDeliveryResult, resultGapLine } from '../review-result-store.js';
 import { attemptId, type DeliveryOutcome, deliveryResult, type DeliveryStep } from '../review-results.js';
+import { cleanRecorder } from './base-preparation.js';
+// The conflict turn's continue records through it too (MrPart.conflictIdle).
+export { recordedContinue } from './base-preparation.js';
 import type { MrContent, MrOutcome } from './dto.js';
 import type { HandoverPart } from './handover-steps.js';
 import type { MrPart } from './mr-steps.js';
@@ -74,12 +77,14 @@ export function commitOutcome(result: CommitEffectResult): DeliveryOutcome {
 // The commit and rebase at Clean (mr.ts's commitAndRebase, as it is) under the workspace's Git
 // lock, as one commit attempt: attempt, or one opened at entry. Settled at once (a conflict at its
 // detection, before the conflict turn; an unreviewed change before its iteration is published); a
-// failure inside is settled as commit failed and thrown as it was. Only under the operation lock.
+// failure inside is settled as commit failed and thrown as it was. How the change was brought onto
+// the target is recorded as the job's base_preparation event (base-preparation.ts: a rebase outside
+// a landing), unless input names its own onBase. Only under the operation lock.
 export async function commitEffect(jobs: JobStore, locks: Pick<LockPort, 'gitLocked'>, job: Job, cwd: string, input: Parameters<typeof commitAndRebase>[1], attempt?: DeliveryAttempt): Promise<CommitEffectResult> {
   const own = attempt ?? openAttempt();
   let result: CommitEffectResult;
   try {
-    const prepared = await locks.gitLocked(job.workspace, () => commitAndRebase(cwd, input));
+    const prepared = await locks.gitLocked(job.workspace, () => commitAndRebase(cwd, { ...input, onBase: input.onBase ?? cleanRecorder(jobs, job) }));
     result = prepared.kind === 'unreviewed' ? { ...prepared, repeated: isUnreviewedReport((await jobs.readIteration(job.workspace, job.ticket, job.iteration)).report) } : prepared;
   } catch (error) {
     await settleDelivery(jobs, job, 'commit', own, { status: 'fail', reason: 'commit failed' });

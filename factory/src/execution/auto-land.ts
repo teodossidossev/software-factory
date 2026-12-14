@@ -2,14 +2,15 @@
 // the user's standing approval of 2026-12-13 (the push, the merge request's creation and merge, the simplification Skip; that workspace alone; autoLand read live
 // by both engines). Passes run after sf serve's recovery, on every ready or pushed state change and every five seconds, never overlapping: the records are
 // reconciled, then, unless a record owns the slot or cannot be read, sf update runs or the run queue is held, at most one job is claimed.
-// Eligible: an opted-in workspace's job without continues, not a workflow canary (canary_revision) while its workspace is classic (readWorkspaceEngine at each pass
-// and claim; each reported once per revision), ready_for_human_review or pushed in its current iteration, not pushed from handed_over, no cut-off hand-over step;
-// every lands_after ticket merged (Setup.dependencyStates, fresh), a builds_on ticket merged and moved off; its prepared commit's tree the reviewed commit_tree, or
-// its change from the target it was prepared on exactly the reviewed change (auto-land-evidence.ts); the review proved by the iteration's unified results (a gate's
-// Accept waives the findings it named, no other); the test and e2e commands, when configured, proved passed with the command configured now: on classic by the
-// iteration's record and its embedded output, on the reviewed tree or the prepared commit's (the record and its attachment on one tree), else (and on the workflow
-// engine) on the reviewed tree by the unified results (a pass, a reuse on the same tree and command, or a failure the user accepted) and a readable evidence file.
-// Anything missing stays with the user. Order: the latest readiness, oldest first (else the push's time, else updated_at), then workspace and ticket.
+// Eligible: an opted-in workspace's job, ready_for_human_review or pushed, that auto-land-eligibility.ts finds eligible: without continues, not a workflow
+// canary (canary_revision) while its workspace is classic (readWorkspaceEngine at each pass and claim; each refusal reported once per revision), in its
+// current iteration, not pushed from handed_over, no cut-off hand-over step; every lands_after ticket merged (Setup.dependencyStates, fresh), a builds_on
+// ticket merged and moved off; its prepared commit's tree the reviewed commit_tree, or its change from the target it was prepared on exactly the reviewed
+// change (auto-land-evidence.ts); the review proved by the iteration's unified results (a gate's Accept waives the findings it named, no other); the test
+// and e2e commands, when configured, proved passed with the command configured now: on classic by the iteration's record and its embedded output, on the
+// reviewed tree or the prepared commit's (the record and its attachment on one tree), else (and on the workflow engine) on the reviewed tree by the unified
+// results (a pass, a reuse on the same tree and command, or a failure the user accepted) and a readable evidence file.
+// Anything missing stays with the user, its reason recorded once as the job's landing_exclusion event (never notified). Order: the latest readiness, oldest first (else the push's time, else updated_at), then workspace and ticket.
 // The claim, under the operation lock with the job read again, creates <stateDir>/auto-land/<id>.json exclusively before any effect (id: the SHA-256 hex of
 // [workspace, ticket, created_at, iteration, sha]); a record not finished owns the slot and its ticket (Start, Reset, the Archive, Merged — archive, the pass of
 // merged jobs and the merge request actions refuse it). Landing: the push and the merge request, origin's branch the attempted commit, the merge check and the
@@ -24,20 +25,17 @@ import { availableParallelism, loadavg } from 'node:os';
 import { join } from 'node:path';
 import * as z from 'zod/v4';
 import { writeFileAtomic } from '../atomic.js';
-import { sitsOnPart } from '../builds-on.js';
 import { pushedBranch } from '../continues.js';
 import { mergedOnTarget } from '../digest-jobs.js';
 import { FactoryError } from '../errors.js';
 import { runGit } from '../git.js';
 import type { AutoLandAction } from '../job-events.js';
-import { claudeReviews, type Job, type JobMr, type JobStore, now } from '../jobs.js';
+import { type Job, type JobMr, type JobStore, now } from '../jobs.js';
 import { Redactor, scrubCredentials } from '../redact.js';
 import type { Workspace } from '../registry.js';
-import { iterationResults } from '../review-result-store.js';
-import type { ReviewResult } from '../review-results.js';
 import type { MergeCheckObservation } from '../merge-check.js';
-import { type DependencyRow, ticketMerged } from '../setup.js';
-import { landsAfter, parseFrontMatter, readTask, type TicketRef } from '../task-file.js';
+import type { DependencyRow } from '../setup.js';
+import type { TicketRef } from '../task-file.js';
 import { readWorkspaceEngine } from '../workspace-engine.js';
 import { openAttempt, type DeliveryAttempt } from './delivery-effects.js';
 import type { MrOutcome, Retired } from './dto.js';
@@ -46,7 +44,7 @@ import type { EventRecord } from '../job-events.js';
 import { recoveryFix } from './auto-land-recovery.js';
 import { ownHold, releaseStaleHold } from './auto-land-holds.js';
 import { claimStart } from './auto-land-start.js';
-import { changeProof, commandProof } from './auto-land-evidence.js';
+import { landingEligibility, landingEvidence } from './auto-land-eligibility.js';
 
 export const AUTO_LAND_DIR = 'auto-land'; // the records' folder in the state directory
 export const LANDING_STATUSES = ['pending', 'retry_wait', 'recovering', 'archiving', 'planner_wait', 'updating', 'finished'] as const; // a record's steps, in order
@@ -61,7 +59,7 @@ export const CONTINUES_REFUSAL = "continues another ticket's MR: lands by hand",
 const HOLD_CODES: readonly string[] = ['update_failed', 'rollback_failed', 'smoke_failed', 'serve_not_started', 'update_interrupted'];
 
 const iso = z.iso.datetime();
-const FULL_OID = /^[0-9a-f]{40}([0-9a-f]{24})?$/u, oid = z.string().regex(FULL_OID);
+export const FULL_OID = /^[0-9a-f]{40}([0-9a-f]{24})?$/u, oid = z.string().regex(FULL_OID);
 const mrSchema = z.strictObject({ host: z.enum(['github', 'gitlab']), number: z.number().int().min(1), url: z.string().min(1) });
 // A landing record: its key; status; ready_at, the readiness it was sorted by; retries of the merge check (0 or 1); the retry's and the update's deadlines and the
 // update's start (and when it asked for a restart by hand: update.ts smokeAfterRestart); request_id (unused: null); merge_commit and archive_dir once known; the merge
@@ -192,26 +190,20 @@ export function scrubDetail(text: string, stateDir: string): string {
   return scrubbed.length > 500 ? `${scrubbed.slice(0, 499)}…` : scrubbed;
 }
 
-// One state event of a job's log.
-interface StateEvent { ts: string; iteration: number; from: string | null; to: string }
-
-// The state events of the job's log, in order; a line that does not parse is skipped. Read whole.
-async function stateEvents(jobs: JobStore, job: Job): Promise<StateEvent[]> {
+// Whether the job's log holds a landing_exclusion of the run and iteration with the landing's ID and detail.
+async function hasExclusion(jobs: JobStore, job: Job, id: string | null, detail: string): Promise<boolean> {
   const text = await readFile(jobs.eventsPath(job.workspace, job.ticket), 'utf8').catch(() => '');
-  const events: StateEvent[] = [];
-  for (const line of text.split('\n')) {
-    if (!line.includes('"state":{')) {
-      continue;
+  return text.split('\n').some((line) => {
+    if (!line.includes('"type":"landing_exclusion"')) {
+      return false;
     }
     try {
-      const record = JSON.parse(line) as { ts?: unknown; iteration?: unknown; state?: { from?: unknown; to?: unknown } };
-      if (typeof record.ts === 'string' && typeof record.iteration === 'number' && typeof record.state?.to === 'string') {
-        events.push({ ts: record.ts, iteration: record.iteration, from: typeof record.state.from === 'string' ? record.state.from : null, to: record.state.to });
-      }
-    } catch { // a line that is not JSON says nothing
+      const record = JSON.parse(line) as { iteration?: unknown; created_at?: unknown; landing_id?: unknown; detail?: unknown };
+      return record.iteration === job.iteration && record.created_at === job.created_at && record.landing_id === id && record.detail === detail;
+    } catch { // a line that is not JSON is no exclusion
+      return false;
     }
-  }
-  return events;
+  });
 }
 
 // Whether the job's log holds an auto_land event of the landing with the action.
@@ -342,115 +334,47 @@ export class AutoLand {
       || a.job.workspace.localeCompare(b.job.workspace) || a.job.ticket.localeCompare(b.job.ticket));
   }
 
+  // The job's eligibility (auto-land-eligibility.ts): an eligible job is a candidate; a continues refusal is reported once (notified);
+  // an exclusion stays with the user, recorded once (#exclude, never notified), a missing proof logged once as well.
   async #eligible(job: Job, workspace: Workspace): Promise<Candidate | undefined> {
-    const { jobs, stateDir } = this.#ports;
-    if ((job.mr !== null && job.mr.state !== 'open') || (job.handover?.step ?? null) !== null) {
-      return undefined;
+    const found = await landingEligibility({ ...this.#ports, evidence: (at, where, sha) => this.evidence(at, where, sha) }, job, workspace);
+    switch (found.kind) {
+      case 'eligible':
+        return { job, workspace, sha: found.sha, readyAt: found.readyAt };
+      case 'refused':
+        await this.#reportOnce(job, found.id, found.reason);
+        return undefined;
+      case 'excluded':
+        if (found.missing !== undefined) {
+          this.#logOnce(`evidence ${found.id}`, `${job.workspace}/${job.ticket}: not landed by itself: ${found.missing}.`);
+        }
+        await this.#exclude(job, found.id, found.reason);
+        return undefined;
+      case 'none':
+        return undefined;
     }
-    const sha = job.prepared_commit;
-    if (sha === null || !FULL_OID.test(sha)) {
-      return undefined;
-    }
-    const events = await stateEvents(jobs, job);
-    const latest = [...events].reverse().find((event) => event.to === job.state);
-    if (latest === undefined || latest.iteration !== job.iteration || (job.state === 'pushed' && latest.from === 'handed_over')) {
-      return undefined;
-    }
-    const key: LandingKey = { workspace: job.workspace, ticket: job.ticket, created_at: job.created_at, iteration: job.iteration, sha };
-    const id = landingId(key);
-    const refusal = job.continues !== null ? CONTINUES_REFUSAL : (await this.#waitingCanary(job)) ? CANARY_REFUSAL : undefined;
-    if (refusal !== undefined) {
-      return void (await this.#reportOnce(job, id, refusal));
-    }
-    // Every ticket it lands after merged, asked now.
-    const refs = landsAfter(parseFrontMatter(await readTask(workspace, job.ticket)) ?? new Map<string, string>(), job.workspace);
-    if (refs.length > 0 && (await this.#ports.dependencyStates(refs, { fresh: true })).some((row) => row.state !== 'merged')) {
-      return undefined;
-    }
-    if (job.builds_on !== null && (sitsOnPart(job) || !(await ticketMerged(jobs, { workspace: job.workspace, ticket: job.builds_on }, workspace.workCheckout)))) {
-      return undefined;
-    }
-    const missing = await this.evidence(job, workspace, sha);
-    if (missing !== undefined) { // stays with the user: logged once, no refusal reported
-      this.#logOnce(`evidence ${id}`, `${job.workspace}/${job.ticket}: not landed by itself: ${missing}.`);
-      return undefined;
-    }
-    if ((await readLanding(stateDir, id)) !== undefined) {
-      return undefined;
-    }
-    const lastReady = [...events].reverse().find((event) => event.to === 'ready_for_human_review');
-    const pushedAt = [...events].reverse().find((event) => event.to === 'pushed');
-    return { job, workspace, sha, readyAt: lastReady?.ts ?? pushedAt?.ts ?? job.updated_at };
+  }
+
+  // An exclusion recorded: under the operation lock, with the job read again and still the same run, iteration, state and prepared
+  // commit, a landing_exclusion event unless the log has one of the run and iteration with the same ID and detail. Never notified.
+  async #exclude(job: Job, id: string | null, reason: string): Promise<void> {
+    const { jobs, locks, stateDir } = this.#ports;
+    const detail = scrubDetail(reason, stateDir);
+    await locks.locked(async () => {
+      const current = await jobs.read(job.workspace, job.ticket).catch(() => undefined);
+      if (current === undefined || current.created_at !== job.created_at || current.iteration !== job.iteration || current.state !== job.state || current.prepared_commit !== job.prepared_commit) {
+        return;
+      }
+      if (await hasExclusion(jobs, current, id, detail)) {
+        return;
+      }
+      await jobs.appendEvent(job.workspace, job.ticket, { ts: now(), iteration: job.iteration, type: 'landing_exclusion', created_at: job.created_at, landing_id: id, detail });
+    });
   }
 
   // Why the job's iteration lacks the evidence a landing needs, or undefined when it has it all.
-  async evidence(job: Job, workspace: Workspace, sha: string): Promise<string | undefined> {
-    const { jobs } = this.#ports;
-    const meta = await jobs.readMeta(job.workspace, job.ticket, job.iteration).catch(() => undefined);
-    const tree = meta?.commit_tree;
-    if (meta === undefined || tree === undefined) {
-      return 'the reviewed iteration has no recorded tree';
-    }
-    // The prepared tree is the tree of sha, the commit the claim names and the landing pushes.
-    const change = await changeProof(workspace.workCheckout, job, meta, sha);
-    if (change.missing !== undefined) {
-      return change.missing;
-    }
-    const review = await this.#reviewProof(job);
-    if (review !== undefined) {
-      return review;
-    }
-    for (const [check, command] of [['tests', workspace.testCommand], ['e2e', workspace.e2eCommand]] as const) {
-      const missing = command === undefined ? undefined : await commandProof(jobs, job, check, tree, command, change.preparedTree);
-      if (missing !== undefined) {
-        return missing;
-      }
-    }
-    return undefined;
-  }
-
-  // The iteration's review by its unified results: the Claude review's latest result passed (or only
-  // nits and advice), and the gate's, when a gate record exists or the Claude review is off, the same;
-  // a gate's Accept (gate-override.json) waives exactly the findings it named.
-  async #reviewProof(job: Job): Promise<string | undefined> {
-    const { jobs } = this.#ports;
-    const { results, failed, unlisted } = await iterationResults(jobs, job.workspace, job.ticket, job.iteration);
-    // A result that cannot be read could be the latest attempt: nothing older stands in for it.
-    if (unlisted || failed.some((entry) => entry.stem === 'review' || entry.stem === 'gate')) {
-      return 'a review or gate result of the iteration cannot be read';
-    }
-    const latest = (stem: string): ReviewResult | undefined => results.filter((entry) => entry.stem === stem).map((entry) => entry.result).sort((a, b) => (a.attempt < b.attempt ? -1 : 1)).at(-1);
-    const blocking = (result: ReviewResult): ReviewResult['findings'] => result.findings.filter((finding) => finding.severity === 'blocker' || finding.severity === 'major');
-    const clean = (result: ReviewResult | undefined): boolean => result !== undefined && (result.status === 'pass' || (result.status === 'findings' && blocking(result).length === 0));
-    if (claudeReviews(job) && !clean(latest('review'))) {
-      return 'the Claude review of the iteration has no clean result';
-    }
-    // No gate.json passes only as a recorded skip: no gate level (the gate off) or one that did not run; an unreadable gate.json or level never does.
-    const gateRecord = await jobs.readGate(job.workspace, job.ticket, job.iteration).catch(() => 'unreadable' as const);
-    const level = await jobs.readGateLevel(job.workspace, job.ticket, job.iteration).catch(() => 'unreadable' as const);
-    if (gateRecord === 'unreadable' || level === 'unreadable') {
-      return 'the gate record of the iteration cannot be read';
-    }
-    if (gateRecord === undefined && claudeReviews(job)) {
-      return level?.ran === true ? 'the gate ran on the iteration but left no record' : undefined;
-    }
-    const gate = latest('gate');
-    if (clean(gate)) {
-      return undefined;
-    }
-    // Only a findings result with blocking findings can be waived: a failed, unavailable or empty one stays with the user.
-    const override = await jobs.readGateOverride(job.workspace, job.ticket, job.iteration).catch(() => undefined);
-    if (override === undefined || gate?.status !== 'findings' || blocking(gate).length === 0 || !Array.isArray(override.unapplied)) {
-      return 'the gate of the iteration has no clean result';
-    }
-    // A finding's text is its item's problem, then "Expected: ..." (scrubbed): an item names it by
-    // its problem's start, on the same path when the finding has one.
-    const names = (finding: ReviewResult['findings'][number], item: (typeof override.unapplied)[number]): boolean => {
-      const problem = String(item.problem ?? '').trim().slice(0, 60);
-      return problem !== '' && finding.text.includes(problem) && (finding.path === null || finding.path === String(item.path ?? ''));
-    };
-    const unapplied = override.unapplied;
-    return blocking(gate).every((finding) => unapplied.some((item) => names(finding, item))) ? undefined : 'the gate\'s Accept does not name every finding';
+  evidence(job: Job, workspace: Workspace, sha: string): Promise<string | undefined> {
+    return landingEvidence(this.#ports.jobs, job, workspace, sha);
   }
 
   // A refusal of a revision reported once: its auto_land event (refused), unless the log has one of

@@ -585,7 +585,7 @@ const STOPS: Array<[string, Record<string, unknown>, Record<string, unknown>, 'Y
   ['fetch_failed', {}, {}, 'Stopped', 'Git could not fetch main from origin after the clean review. Retry when the network is back.', /^The first line\./, ['Try again', 'Abort…']],
   ['worktree_remove_failed', { worktree: '/wt/T-1' }, {}, 'Stopped',
     'The branch is prepared, but its worktree could not be removed: The first line. Remove it by hand, then tell the Implementer to go on.', /^\/wt\/T-1$/, ['Tell it to go on', 'Abort…']],
-  ['mr_push_failed', { prepared_commit: 'b'.repeat(40), worktree: null }, {}, 'Stopped', 'The push of T-1-demo failed: The first line. Fix the cause, then push again.', /^The first line\.\nThe second line\.$/, ['Push again', 'Abort…']],
+  ['mr_push_failed', { prepared_commit: 'b'.repeat(40), worktree: null }, {}, 'Stopped', 'The push of T-1-demo failed: The first line. Fix the cause, then push again.', /^The first line\.\nThe second line\.$/, ['Push again on the Merge request screen', 'Abort…']],
   ['mr_push_protected', {}, {}, 'Stopped', 'The factory never pushes to T-1-demo. Rename the branch on the Merge request screen, or abort.', /^$/, ['Abort…']],
   ['tests_failed', { message: TESTS_FAILED_MESSAGE }, { iterations: [iteration(1, { review: CLEAN })] }, 'Your decision',
     "The workspace's tests still fail after the Tests Fix rounds (exit 1). Accept the change without passing tests, or tell the Implementer what to do.", /^The workspace's tests still fail/, ['Accept and prepare MR', 'Send', 'Abort…']],
@@ -1077,10 +1077,11 @@ test('stream client: the composer per state: its sentence, its message box and i
       'Paused by you during iteration 2. Resume continues the same session (with your message, if you write one below); Restart starts the ticket again from its current Task file.'],
     [job('paused', { paused: { from: 'awaiting_review', step: 'review', at: at(5) } }), [], ['Resume', 'Restart…', 'Stop…'], 'disabled',
       'Paused by you during iteration 1. Resume runs it again; Restart starts the ticket again from its current Task file.'],
-    [job('pushed'), ['Create merge request', 'Refresh MR status', 'Merged — archive'], ['Archive…'], 'hidden', 'Pushed at 12:05.'],
-    [job('pushed', { mr: mr('closed') }), ['Create merge request', 'Refresh MR status', 'Merged — archive'], ['Archive…'], 'hidden', 'Pushed at 12:05.'],
-    [job('pushed', { mr: mr('open') }), ['Merge…', 'Refresh MR status', 'Merged — archive'], ['Archive…'], 'hidden', 'Pushed at 12:05.'],
-    [job('pushed', { mr: mr('merged') }), ['Refresh MR status', 'Merged — archive'], ['Archive…'], 'hidden', 'Pushed at 12:05.'],
+    // A pushed job's merge request actions are the Merge request screen's: one button leads there.
+    [job('pushed'), ['View merge request'], ['Archive…'], 'hidden', 'Pushed at 12:05.'],
+    [job('pushed', { mr: mr('closed') }), ['View merge request'], ['Archive…'], 'hidden', 'Pushed at 12:05.'],
+    [job('pushed', { mr: mr('open') }), ['View merge request'], ['Archive…'], 'hidden', 'Pushed at 12:05.'],
+    [job('pushed', { mr: mr('merged') }), ['View merge request'], ['Archive…'], 'hidden', 'Pushed at 12:05.'],
     [job('aborted'), [], ['Restart…', 'Archive…'], 'hidden', 'Aborted by you. The branch stays.'],
     [job('failed', { error: { code: 'start_failed', message: 'Git failed.' } }), [], ['Restart…', 'Archive…'], 'hidden', 'Failed.'],
   ];
@@ -1117,14 +1118,14 @@ test('stream client: the composer per state: its sentence, its message box and i
     ['ready-status', [['ready-chip', 'Ready to push'], ['', 'Reviews are clean and the MR text is written.']]]);
   assert.deepEqual([page.$('msg').hidden, page.$('msg').disabled, page.$('composer').querySelector('.crow')!.hidden], [false, false, true]);
   const row = page.$('ready-panel').querySelector('.rd-row')!.children as FakeElement[];
-  assert.deepEqual([row[0]!.textContent, row[0]!.className], ['Review the MR and push', 'btn primary']);
+  assert.deepEqual([row[0]!.textContent, row[0]!.className, row[0]!.dataset.goto], ['Review the merge request', 'btn primary', 'mr']);
   assert.equal(page.$('ready-panel').all().filter((node) => node.classList.contains('primary')).length, 1);
   // SF-107: a handed-over job's actions are in its hand-over panel; the bar's row is empty and hidden.
   await update(page, job('handed_over', { prepared_commit: 'a'.repeat(40), worktree: null }));
   assert.equal(page.$('composer-sentence').children[0]!.textContent, 'In your checkout on T-1-demo.');
   assert.deepEqual([labels(page), page.$('composer').querySelector('.crow')!.hidden, page.$('msg').disabled], [[], true, false]);
   assert.deepEqual(page.$('handover-panel').querySelectorAll('button').map((node) => node.textContent),
-    ['More ▾', 'Take it backYour checkout returns to how it was; the job stays ready.', 'Refresh MR status', 'I opened the MR', 'Merged — archive', 'Push and open the MR…', 'Ask for changes', 'Quick fix']);
+    ['More ▾', 'Take it backYour checkout returns to how it was; the job stays ready.', 'View merge request', 'Ask for changes', 'Quick fix']);
   assert.deepEqual(jobItems(page), ['Stop…']);
   // The merge request line of a pushed job, a link to its https URL.
   await update(page, job('pushed', { mr: mr('open') }));
@@ -1143,8 +1144,9 @@ test('stream client: the composer per state: its sentence, its message box and i
   // Pause does not apply to a starting job: Job ▾ leaves it out.
   assert.deepEqual(jobItems(page), ['Stop…']);
   assert.match(act(page, 'Send').getAttribute('title')!, /^messages need working, awaiting_review, needs_human, ready_for_human_review or handed_over; the job is starting\.$/);
+  // Without a host to open the merge request on, the way to the Merge request screen stays open (it says why there).
   await update(page, job('pushed', { mr_host: { host: 'github', reason: 'SF_GITHUB_TOKEN is not set' } }));
-  assert.deepEqual([act(page, 'Create merge request').disabled, act(page, 'Create merge request').getAttribute('title')], [true, 'SF_GITHUB_TOKEN is not set.']);
+  assert.deepEqual([act(page, 'View merge request').disabled, act(page, 'View merge request').dataset.goto], [false, 'mr']);
   // A jobs event draws the header and the actions again; the focus stays on its button.
   await update(page, job('working'));
   act(page, 'Pause').focus();
@@ -1158,7 +1160,6 @@ test('stream client: the composer per state: its sentence, its message box and i
 });
 
 test('stream client: each confirmation opens inline in the composer before it posts; Cancel posts nothing; Confirm posts its body once', async () => {
-  const withMr = { mr: { number: 7, url: 'https://github.com/o/r/pull/7', state: 'open' } };
   const cases: Array<[Row, Record<string, unknown>, string, string, string, Array<[string, unknown]>, (page: Page) => void]> = [
     [job('working'), {}, 'Stop…', 'Stop app/T-1?', 'Stop, keep the worktree', [['abort', { discard: false }]], () => undefined],
     [job('working'), {}, 'Stop…', 'Stop app/T-1?', 'Stop and discard the branch', [['abort', { discard: true }]], (page) => {
@@ -1170,11 +1171,9 @@ test('stream client: each confirmation opens inline in the composer before it po
       page.$('keep-files').checked = true;
       page.$('keep-files').dispatch('change');
     }],
-    [job('ready_for_human_review'), {}, 'Approve without review…', 'Approve app/T-1?', 'Approve: push as it is', [['approve', { as_is: true }]], (page) => {
-      page.$('as-is').checked = true;
-      page.$('as-is').dispatch('change');
-    }],
-    [stopped('mr_push_failed', { prepared_commit: 'b'.repeat(40), worktree: null }), {}, 'Push again', 'Approve app/T-1?', 'Approve: push the branch', [['approve', {}]], () => undefined],
+    // The push, the merge request's creation and its merge confirm on the Merge request screen
+    // (test/merge-request-client.test.ts); a ready job's Stop… still confirms here.
+    [job('ready_for_human_review'), {}, 'Stop…', 'Stop app/T-1?', 'Stop, keep the worktree', [['abort', { discard: false }]], () => undefined],
     [stopped('gate_rounds', {}), { iterations: [iteration(1, { review: CLEAN, gate: GATE_FIX })] }, 'Accept and prepare MR', 'Accept and prepare MR app/T-1?', 'Accept and prepare the MR', [['accept', {}]], (page) => {
       assert.equal(page.$('confirm-items-title').textContent, 'Codex items that will not be applied (1):');
     }],
@@ -1196,10 +1195,6 @@ test('stream client: each confirmation opens inline in the composer before it po
       assert.match(page.$('confirm-text').textContent, /^Skips the simplification/);
       assert.equal(page.$('confirm-items-list').textContent, 'src/guard.ts: The second guard. Why: The first one covers it. (about 3 lines)');
     }],
-    [job('ready_for_human_review'), { mr_title: 'feat(T-1): Demo' }, 'Create merge request', 'Create merge request app/T-1?', 'Create the merge request', [['mr-create', {}]], (page) => {
-      assert.match(page.$('confirm-text').textContent, /^Pushes branch T-1-demo to origin as Approve does, then opens a merge request on GitHub from T-1-demo into main, titled “feat\(T-1\): Demo”/);
-    }],
-    [job('pushed', withMr), {}, 'Merge…', 'Merge app/T-1?', 'Merge #7 into main', [['mr-merge', {}]], () => undefined],
   ];
   for (const [row, extra, button, title, ok, posted, during] of cases) {
     const page = await openJob(row, detail(row, extra));
@@ -1283,20 +1278,17 @@ test('stream client: Send, Tell it to go on ("Go on." for an empty box where the
   await page.flush();
   assert.deepEqual([page.$('action-status').textContent, page.$('action-status').className], ['review_off: SF_REVIEW is off.', 'status error']);
 
+  // A pushed job's Refresh MR status is the Merge request screen's (test/merge-request-client.test.ts):
+  // the composer leads there.
   await update(page, job('pushed', { mr: { number: 7, url: 'https://github.com/o/r/pull/7', state: 'open' } }));
-  act(page, 'Refresh MR status').click();
-  await page.flush();
-  assert.deepEqual(sent(page)[6], ['mr-status', {}]);
-  posts(page)[6]!.respond(200, { ok: true, result: { status: { number: 7, state: 'open', draft: false, mergeable: true, reason: null, checks: '2 passed' } } });
-  await page.flush();
-  assert.equal(page.$('mr-status-line').textContent, 'On the host: #7 open, mergeable, checks: 2 passed.');
+  assert.deepEqual([labels(page), act(page, 'View merge request').dataset.goto], [['View merge request'], 'mr']);
   // Archive asks first (SF-192): posted from its confirmation only.
   act(page, 'Archive…').click();
   await page.flush();
-  assert.deepEqual([page.$('confirm').hidden, page.$('confirm-text').textContent, sent(page)[7]], [false, 'Archives the job: its worktree is removed and T-1 leaves the board. The branch T-1-demo and its commits stay.', undefined]);
+  assert.deepEqual([page.$('confirm').hidden, page.$('confirm-text').textContent, sent(page)[6]], [false, 'Archives the job: its worktree is removed and T-1 leaves the board. The branch T-1-demo and its commits stay.', undefined]);
   page.$('confirm-ok').click();
   await page.flush();
-  assert.deepEqual(sent(page)[7], ['archive', {}]);
+  assert.deepEqual(sent(page)[6], ['archive', {}]);
 
   // Where the job offers Tell it to go on, Send with an empty box sends "Go on." too, Ctrl+Enter alike.
   const offered = await openJob(stopped('gate_rounds', { claude_review: false }));

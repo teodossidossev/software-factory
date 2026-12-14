@@ -22,7 +22,14 @@ import { explanationPath } from '../src/explain.js';
 import { answerQuestion, askQuestion, readCoordinator, setLink, setStatus } from '../src/coordinator.js';
 import { coordinatorView } from '../src/dashboard-reads.js';
 import { Landings, LANDINGS_READ_MS } from '../src/dashboard-landings.js';
-import { landingId, type LandingRecord, type LandingStatus, writeLanding } from '../src/execution/auto-land.js';
+import { landingId, type LandingRecord, type LandingStatus, listLandings, writeLanding } from '../src/execution/auto-land.js';
+import { archivedDelivery, type DeliveryView, deliveryView } from '../src/dashboard-delivery.js';
+import { readCommandAttempt } from '../src/review-result-store.js';
+import type { ArchivedMrView } from '../src/dashboard-reads.js';
+import { attachCommandResult, recordCommandRun } from '../src/execution/test-result-hooks.js';
+import { commandProved } from '../src/execution/auto-land-evidence.js';
+import type { Workspace } from '../src/registry.js';
+import { OutputTail } from '../src/result-evidence.js';
 import { NOT_SHOWN, readWorkflowView } from '../src/dashboard-workflow.js';
 import { markerPath } from '../src/update.js';
 import { ACCEPTANCE_FILE, READY_FILE } from '../src/ready-to-test.js';
@@ -129,7 +136,7 @@ test('dashboard: token, static files with the security headers, 404 and 405 with
     // card goes, coordinator.js with it; SF-431: Point goes, pin-selector.js and pins.js with it;
     // SF-424: the job page's Stream by rounds, job-rounds.js, right after job-screens.js and before job-page.js;
     // SF-415: the plan source, planning-source.js, right after planner.js).
-    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'job-rounds.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'planning-source.js', 'reports.js', 'goals.js', 'workflow-planning.js', 'workflow-view.js', 'workflow-editor.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'engine.js', 'skills.js', 'health.js', 'main.js']);
+    assert.deepEqual([...DASHBOARD_SCRIPTS], ['core.js', 'job-screens.js', 'job-delivery.js', 'job-rounds.js', 'job-page.js', 'composer.js', 'last-review.js', 'review-results.js', 'stop-words.js', 'header.js', 'zen.js', 'board.js', 'board-cards.js', 'routing.js', 'home.js', 'ticket-page.js', 'planner.js', 'planning-source.js', 'reports.js', 'goals.js', 'workflow-planning.js', 'workflow-view.js', 'workflow-editor.js', 'worklog.js', 'worklog-day.js', 'mr-row.js', 'review-page.js', 'digest-brief.js', 'setup.js', 'engine.js', 'skills.js', 'health.js', 'main.js']);
     // SF-136: every script of DASHBOARD_SCRIPTS is served as JavaScript, each with its own text (its
     // header names it); SF-137: none is longer than 2,500 lines.
     for (const file of DASHBOARD_SCRIPTS) {
@@ -2476,7 +2483,7 @@ test('dashboard (SF-040): no reviewer or subscription in the data; the subscript
   await withDashboard('dash-no-reviewer', fakeActions(), async (dashboard) => {
     const base = dashboard.url;
     const detail = JSON.parse((await fetchRaw(new URL('api/jobs/app/T-1', base))).body);
-    assert.deepEqual(Object.keys(detail).sort(), ['confirm_actions', 'explanation', 'gate', 'history', 'iterations', 'job', 'last_review', 'lead', 'ledger', 'mr', 'mr_title', 'settle_ids', 'steps_facts', 'stop_findings']);
+    assert.deepEqual(Object.keys(detail).sort(), ['confirm_actions', 'delivery', 'explanation', 'gate', 'history', 'iterations', 'job', 'last_review', 'lead', 'ledger', 'mr', 'mr_title', 'settle_ids', 'steps_facts', 'stop_findings']);
     assert.equal(detail.last_review, null);
     const { jobs: all } = JSON.parse((await fetchRaw(new URL('api/jobs', base))).body);
     assert.ok(all.every((job: Record<string, unknown>) => !('reviewer' in job)));
@@ -2857,6 +2864,355 @@ async function landingRecord(state: string, workspace: string, ticket: string, c
 
 const mergeMark = (ts: string): EventRecord => ({ ts, type: 'merge_request', action: 'merged', host: 'github', number: 7, url: 'https://github.com/o/r/pull/7', mr_state: 'merged', iteration: 1, merged_at: ts }) as unknown as EventRecord;
 
+// A landing record of the run and revision (landingRecord's), with what differs.
+function landingOfRun(job: Job, status: LandingStatus, extra: Partial<LandingRecord> = {}): LandingRecord {
+  return {
+    key: { workspace: job.workspace, ticket: job.ticket, created_at: job.created_at, iteration: job.iteration, sha: job.prepared_commit ?? 'a'.repeat(40) }, status, ready_at: job.created_at,
+    retries: 0, check_deadline: null, update_deadline: null, update_started_at: null, request_id: null, merge_commit: null, archive_dir: null, mr: null, updater: null, steps: {}, result: null, ...extra,
+  };
+}
+
+// The rail's steps as [label, state, detail].
+const railOf = (view: DeliveryView): Array<[string, string, string | null]> => view.steps.map((step) => [step.label, step.state, step.detail]);
+const UPDATE_DETAIL = 'Pull, build, restart and the smoke test.';
+
+test('dashboard: the detail\'s delivery: manual with the current exclusion over a stale one, or a released landing\'s reason; nothing with auto_land off; automatic with an owning record, its rail through the MR text, the base (the latest event, its conflict files) and the update', async () => {
+  const { state, jobs, job } = await fixture('dash-delivery');
+  const workspace: Workspace = { name: 'app', readCheckout: state, workCheckout: state, autoLand: true };
+  const setup = { deliveryWorkspace: async () => workspace, dependencyStates: async () => [] };
+  const deliveryOf = async (one: Job, mrText = false): Promise<DeliveryView> => deliveryView(jobs, one, setup, {
+    events: await readFile(jobs.eventsPath('app', one.ticket), 'utf8'), landings: await listLandings(state), mrText,
+  });
+  const manual = { auto_land: true, update_pending: false, mode: 'manual', reason: null, test_passed_at: null, conflict_files: [], steps: [], evidence: { tests: 'not_required', e2e: 'not_required' } };
+  // A stale exclusion of an earlier pass is not the reason: the current eligibility is.
+  await jobs.appendEvent('app', 'T-1', { ts: '2026-11-01T10:06:00.000Z', iteration: 1, type: 'landing_exclusion', created_at: job.created_at, landing_id: null, detail: 'This branch was pushed from your IDE checkout.' });
+  const ready = { ...job, state: 'ready_for_human_review' as const, prepared_commit: null };
+  assert.deepEqual(await deliveryOf(ready), { ...manual, reason: 'The job has no valid prepared commit.' });
+  // auto_land off: manual, no reason; a workspace that cannot be read counts as off.
+  workspace.autoLand = false;
+  assert.deepEqual(await deliveryOf(ready), { ...manual, auto_land: false });
+  workspace.autoLand = true;
+  const failing = { ...setup, deliveryWorkspace: async (): Promise<Workspace> => Promise.reject(new Error('no such workspace')) };
+  const logged = mock.method(console, 'error', () => undefined);
+  try {
+    assert.deepEqual(await deliveryView(jobs, ready, failing, { events: '', landings: await listLandings(state), mrText: false }), { ...manual, auto_land: false });
+  } finally {
+    logged.mock.restore();
+  }
+
+  // A released landing of the revision (finished, no archive): its reason, while no eligibility answers.
+  const sha = 'a'.repeat(40);
+  const waiting = { ...job, state: 'awaiting_review' as const, prepared_commit: sha };
+  const released = landingOfRun(waiting, 'finished', { result: { code: 'remote_moved', reason: 'origin\'s T-1-demo moved.' } });
+  await writeLanding(state, landingId(released.key), released);
+  assert.deepEqual(await deliveryOf(waiting), { ...manual, reason: 'origin\'s T-1-demo moved.' });
+  // A dispatched recovery (finished with code recovery) is no released landing.
+  await writeLanding(state, landingId(released.key), { ...released, result: { code: 'recovery', reason: 'The recovery was dispatched.' } });
+  assert.deepEqual(await deliveryOf(waiting), manual);
+  // The job that recovery works on (landing_recovery naming the landing): automatic while it runs, the user's once it stops.
+  const recovery = { landing_id: landingId(released.key), pushed_sha: sha, base_sha: 'b'.repeat(40), fix_parent_sha: null, mr: { host: 'github' as const, number: 7, url: 'https://github.com/o/r/pull/7' } };
+  assert.deepEqual([(await deliveryOf({ ...waiting, state: 'working', landing_recovery: recovery })).mode, (await deliveryOf({ ...waiting, state: 'needs_human', landing_recovery: recovery })).mode], ['automatic', 'manual']);
+  await rm(join(state, 'auto-land'), { recursive: true });
+
+  // An owning record of the revision: automatic, the rail from the job, its log and the record.
+  const landing = { ...job, state: 'ready_for_human_review' as const, prepared_commit: sha };
+  const owning = landingOfRun(landing, 'pending');
+  await writeLanding(state, landingId(owning.key), owning);
+  const later = (...rows: Array<[string, string, string | null]>): Array<[string, string, string | null]> => rows;
+  let view = await deliveryOf(landing, true);
+  assert.deepEqual([view.mode, view.reason, view.update_pending], ['automatic', null, false]);
+  assert.deepEqual(railOf(view), later(
+    ['No tests to run', 'done', 'No test command applies to this run.'], ['The merge request text is written', 'done', null], ['Rebase on main', 'done', null],
+    ['Push the branch and open the merge request', 'current', null], ['Merge when the checks pass', 'waiting', null], ['Archive the job and its Task', 'waiting', null],
+    ['Update the factory', 'waiting', UPDATE_DETAIL],
+  ));
+  // Without the MR text and with the base still to prepare (the rebase in its conflict turn), the text is the current step.
+  await jobs.appendEvent('app', 'T-1', { ts: '2026-11-01T10:06:30.000Z', iteration: 1, type: 'base_preparation', method: 'rebase', state: 'failed', landing_id: null, conflict_files: [] });
+  assert.deepEqual(railOf(await deliveryOf(landing)).slice(1, 3), later(['The merge request text is written', 'current', null], ['Rebase on main', 'waiting', 'main moved on while the job ran. The rebase stopped.']));
+  // The rebase stopped at conflicts: the base step failed with them; conflict_files lists them.
+  await jobs.appendEvent('app', 'T-1', { ts: '2026-11-01T10:07:00.000Z', iteration: 1, type: 'base_preparation', method: 'rebase', state: 'failed', landing_id: null, conflict_files: ['a.ts', 'b c.ts'] });
+  view = await deliveryOf(landing, true);
+  assert.deepEqual(view.conflict_files, ['a.ts', 'b c.ts']);
+  assert.deepEqual(railOf(view)[2], ['Rebase on main', 'failed', 'main moved on while the job ran. The rebase stopped with conflicts in 2 files.']);
+  // The latest base event sets the step: the recovery's merge done (resolving x.ts); then archived and
+  // waiting for the update. The files once in conflict stay listed; another landing's are not this one's.
+  await jobs.appendEvent('app', 'T-1', { ts: '2026-11-01T10:07:30.000Z', iteration: 1, type: 'base_preparation', method: 'merge', state: 'failed', landing_id: 'f'.repeat(64), conflict_files: ['other.ts'] });
+  await jobs.appendEvent('app', 'T-1', { ts: '2026-11-01T10:08:00.000Z', iteration: 1, type: 'base_preparation', method: 'merge', state: 'done', landing_id: landingId(owning.key), conflict_files: ['a.ts', 'x.ts'] });
+  await jobs.appendEvent('app', 'T-1', { ts: '2026-11-01T10:08:30.000Z', iteration: 1, type: 'base_preparation', method: 'merge', state: 'done', landing_id: landingId(owning.key), conflict_files: [] });
+  // A later preparation of another landing sets neither the step nor the files.
+  await jobs.appendEvent('app', 'T-1', { ts: '2026-11-01T10:08:45.000Z', iteration: 1, type: 'base_preparation', method: 'merge', state: 'failed', landing_id: 'e'.repeat(64), conflict_files: ['late.ts'] });
+  await writeLanding(state, landingId(owning.key), { ...owning, status: 'planner_wait', archive_dir: 'jobs/app/T-1.20261101T110000Z' });
+  view = await deliveryOf(landing, true);
+  assert.deepEqual([view.mode, view.update_pending, view.conflict_files], ['automatic', true, ['a.ts', 'b c.ts', 'x.ts']]);
+  assert.deepEqual(railOf(view).slice(2), later(
+    ['Merge main into the branch', 'done', null], ['Push the branch and open the merge request', 'done', null], ['Merge when the checks pass', 'done', null],
+    ['Archive the job and its Task', 'done', null], ['Update the factory', 'current', UPDATE_DETAIL],
+  ));
+});
+
+test('dashboard: the delivery\'s proof: tests and e2e not required without a command or a record, missing without a proved pass; a pass proved on the reviewed tree with its end, on a proved reuse the original pass\'s end', async () => {
+  const { state, jobs, job } = await fixture('dash-delivery-proof');
+  const TREE = 'e'.repeat(40);
+  const START = '2026-11-01T10:10:00.000Z';
+  const END = '2026-11-01T10:11:30.000Z';
+  const LATER = '2026-11-01T11:00:00.000Z';
+  const meta = (iteration: number) => ({
+    iteration, started_at: START, ended_at: END, denials: [], changed_files: [], patch_truncated: false, submodule_changed: [], cost_usd: null, cost_usd_total: null, duration_ms: null, commit_tree: TREE,
+  });
+  await jobs.writeIteration('app', 'T-8', { report: '# Report\n', patch: Buffer.from(''), meta: meta(1) });
+  await jobs.writeIteration('app', 'T-8', { report: '# Report\n', patch: Buffer.from(''), meta: meta(2) });
+  // No test command and no record: neither check is required. The command alone: missing.
+  const workspace: Workspace = { name: 'app', readCheckout: state, workCheckout: state };
+  const setup = { deliveryWorkspace: async () => workspace, dependencyStates: async () => [] };
+  const first = { ...job, ticket: 'T-8', branch: 'T-8-x', state: 'ready_for_human_review' as const, iteration: 1 };
+  const proofOf = async (one: Job) => {
+    const view = await deliveryView(jobs, one, setup, { events: '', landings: { records: [], unreadable: [] }, mrText: true });
+    return [view.evidence, view.test_passed_at];
+  };
+  assert.deepEqual(await proofOf(first), [{ tests: 'not_required', e2e: 'not_required' }, null]);
+  workspace.testCommand = 'npm test';
+  assert.deepEqual(await proofOf(first), [{ tests: 'missing', e2e: 'not_required' }, null]);
+  // The pass of iteration 1 on its reviewed tree: passed at its end.
+  const classic: TestsRecord = { command: 'npm test', started_at: START, ended_at: END, duration_ms: 90_000, exit_code: 0, timed_out: false, outcome: 'passed', output: 'ok\n', output_truncated: false, tree: TREE };
+  await jobs.writeTests('app', 'T-8', 1, classic, 'tests');
+  const output = (text: string): OutputTail => {
+    const tail = new OutputTail();
+    tail.push(Buffer.from(text, 'utf8'));
+    return tail;
+  };
+  const run = { cwd: state, output: output('ok\n'), proof: { tree: TREE } };
+  const original = await recordCommandRun(jobs, first, 'tests', run, classic);
+  await attachCommandResult(jobs, first, 'tests', run, classic, original!);
+  assert.deepEqual(await proofOf(first), [{ tests: 'passed', e2e: 'not_required' }, END]);
+  // The test command changed since that pass on the same tree: the pass proves nothing now.
+  workspace.testCommand = 'npm run test:all';
+  assert.deepEqual(await proofOf(first), [{ tests: 'missing', e2e: 'not_required' }, null]);
+  workspace.testCommand = 'npm test';
+  // Iteration 2 reuses it (the same tree and command): the original pass's end, not the reuse's.
+  const second = { ...first, iteration: 2 };
+  const reuse: TestsRecord = { ...classic, started_at: LATER, ended_at: LATER, duration_ms: 0, output: '', reused: { iteration: 1, started_at: START, duration_ms: 90_000 } };
+  await jobs.writeTests('app', 'T-8', 2, reuse, 'tests');
+  const again = { cwd: state, output: output(''), proof: { tree: TREE, source: { iteration: 1, attempt: original! } } };
+  const own = await recordCommandRun(jobs, second, 'tests', again, reuse);
+  await attachCommandResult(jobs, second, 'tests', again, reuse, own!);
+  assert.deepEqual(await proofOf(second), [{ tests: 'passed', e2e: 'not_required' }, END]);
+  // The landing's own proof (the screen's fallback on the prepared commit) names the same original
+  // pass's end from the unified results, with no classic record read for it (the workflow engine).
+  assert.deepEqual(await commandProved(jobs, { ...second, engine: 'workflow' }, 'tests', TREE, 'npm test', TREE), { accepted: false, ended_at: END });
+  // An e2e record makes the e2e required: without its proof, missing.
+  await jobs.writeTests('app', 'T-8', 2, { ...classic, command: 'npm run e2e', outcome: 'failed', exit_code: 1 }, 'e2e');
+  const logged = mock.method(console, 'error', () => undefined);
+  try {
+    assert.deepEqual((await proofOf(second))[0], { tests: 'passed', e2e: 'missing' });
+  } finally {
+    logged.mock.restore();
+  }
+
+  // The automatic rail's tests step says what proves the tests: "Tests passed" for a proved pass only.
+  const railTests = async (one: Job): Promise<[string, string, string | null] | undefined> => {
+    const landed = { ...one, prepared_commit: 'a'.repeat(40) };
+    const owning = landingOfRun(landed, 'pending');
+    await writeLanding(state, landingId(owning.key), owning);
+    const quiet = mock.method(console, 'error', () => undefined);
+    try {
+      const view = await deliveryView(jobs, landed, { ...setup, deliveryWorkspace: async () => ({ ...workspace, autoLand: true }) }, { events: '', landings: await listLandings(state), mrText: false });
+      return railOf(view)[0];
+    } finally {
+      quiet.mock.restore();
+      await rm(join(state, 'auto-land'), { recursive: true, force: true });
+    }
+  };
+  assert.deepEqual(await railTests(second), ['Tests passed', 'done', null]);
+  // A failure the user accepted: named as one, never a pass.
+  await jobs.writeIteration('app', 'T-8', { report: '# Report\n', patch: Buffer.from(''), meta: meta(3) });
+  const third = { ...first, iteration: 3 };
+  const failing: TestsRecord = { ...classic, started_at: LATER, ended_at: LATER, outcome: 'failed', exit_code: 1, output: 'not ok\n' };
+  await jobs.writeTests('app', 'T-8', 3, failing, 'tests');
+  const failed = { cwd: state, output: output('not ok\n'), proof: { tree: TREE } };
+  const attempt = await recordCommandRun(jobs, third, 'tests', failed, failing);
+  await attachCommandResult(jobs, third, 'tests', failed, failing, attempt!);
+  await jobs.writeTests('app', 'T-8', 3, { ...failing, outcome: 'accepted_failing', accepted_at: LATER, accepted_from: 'failed' }, 'tests');
+  assert.deepEqual((await proofOf(third))[0], { tests: 'accepted_failure', e2e: 'not_required' });
+  assert.deepEqual(await railTests(third), ['Tests failed, accepted by you', 'done', 'The tests failed on this change and you accepted the failure.']);
+  // No proof yet (another command configured now): no pass claimed, though later steps are done.
+  workspace.testCommand = 'npm run test:all';
+  assert.deepEqual(await railTests(third), ['No proved test pass', 'current', 'No passing test run proves the change as it is now.']);
+  // No test command and no record of a run: nothing to prove, said so.
+  delete workspace.testCommand;
+  const fourth = { ...first, ticket: 'T-9', branch: 'T-9-x' };
+  assert.deepEqual(await railTests(fourth), ['No tests to run', 'done', 'No test command applies to this run.']);
+});
+
+test('dashboard: an archived run\'s proof reads its unified results too: a pass there without the classic record is a pass with its end; an unreadable record is missing proof; no trace of a run is nothing to prove', async () => {
+  const { state, jobs, job } = await fixture('dash-delivery-archived-proof');
+  const TREE = 'e'.repeat(40);
+  const END = '2026-11-01T10:11:30.000Z';
+  const archived = { ...job, ticket: 'T-10', branch: 'T-10-x', state: 'pushed' as const, iteration: 1 };
+  await jobs.write(archived);
+  await jobs.writeIteration('app', 'T-10', { report: '# Report\n', patch: Buffer.from(''), meta: {
+    iteration: 1, started_at: END, ended_at: END, denials: [], changed_files: [], patch_truncated: false, submodule_changed: [], cost_usd: null, cost_usd_total: null, duration_ms: null, commit_tree: TREE,
+  } });
+  const proofOf = async () => {
+    const view = await archivedDelivery(jobs, archived, { events: '', record: undefined, mrText: true });
+    return [view.evidence, view.test_passed_at];
+  };
+  assert.deepEqual(await proofOf(), [{ tests: 'not_required', e2e: 'not_required' }, null]);
+  // A run with its unified result and evidence; then its classic record gone: the unified result proves it.
+  const classic: TestsRecord = { command: 'npm test', started_at: END, ended_at: END, duration_ms: 1, exit_code: 0, timed_out: false, outcome: 'passed', output: 'ok\n', output_truncated: false, tree: TREE };
+  await jobs.writeTests('app', 'T-10', 1, classic, 'tests');
+  const tail = new OutputTail();
+  tail.push(Buffer.from('ok\n', 'utf8'));
+  const run = { cwd: state, output: tail, proof: { tree: TREE } };
+  const attempt = await recordCommandRun(jobs, archived, 'tests', run, classic);
+  await attachCommandResult(jobs, archived, 'tests', run, classic, attempt!);
+  assert.deepEqual(await proofOf(), [{ tests: 'passed', e2e: 'not_required' }, END]);
+  const dir = jobs.dir('app', 'T-10');
+  // The classic record kept, its cited evidence file gone: missing proof, then passed again once it is back.
+  const cited = join(dir, (await readCommandAttempt(jobs, archived, 'tests', 1, attempt!))!.evidence[0]!.path);
+  const bytes = await readFile(cited);
+  await rm(cited);
+  assert.deepEqual(await proofOf(), [{ tests: 'missing', e2e: 'not_required' }, null]);
+  await writeFile(cited, bytes);
+  assert.deepEqual(await proofOf(), [{ tests: 'passed', e2e: 'not_required' }, END]);
+  await rm(join(dir, 'tests-1.json'));
+  assert.deepEqual(await proofOf(), [{ tests: 'passed', e2e: 'not_required' }, END]);
+  const missing = [{ tests: 'missing', e2e: 'not_required' }, null];
+  const logged = mock.method(console, 'error', () => undefined);
+  try {
+    // The pass proves the delivered change only on the reviewed tree: no reviewed tree recorded, missing.
+    const meta = (await jobs.readMeta('app', 'T-10', 1))!;
+    const { commit_tree: _tree, ...untreed } = meta;
+    await jobs.writeIteration('app', 'T-10', { report: '# Report\n', patch: Buffer.from(''), meta: untreed });
+    assert.deepEqual(await proofOf(), missing);
+    await jobs.writeIteration('app', 'T-10', { report: '# Report\n', patch: Buffer.from(''), meta });
+    assert.deepEqual(await proofOf(), [{ tests: 'passed', e2e: 'not_required' }, END]);
+    // A newer pass whose proof names no tree, or another tree: missing, whatever the older pass proved.
+    for (const proofTree of [undefined, 'f'.repeat(40)]) {
+      const record: TestsRecord = { ...classic, started_at: '2026-11-01T10:30:00.000Z', ended_at: '2026-11-01T10:30:00.000Z', ...(proofTree === undefined ? { tree: undefined } : { tree: proofTree }) };
+      const newer = { cwd: state, output: tail, proof: proofTree === undefined ? {} : { tree: proofTree } };
+      const id = await recordCommandRun(jobs, archived, 'tests', newer, record);
+      await attachCommandResult(jobs, archived, 'tests', newer, record, id!);
+      await rm(join(dir, 'tests-1.json'), { force: true });
+      assert.deepEqual(await proofOf(), missing, String(proofTree));
+      for (const name of (await readdir(dir)).filter((each) => each.startsWith('tests-1.result-') && each.includes(id!))) {
+        await rm(join(dir, name));
+      }
+      assert.deepEqual(await proofOf(), [{ tests: 'passed', e2e: 'not_required' }, END], String(proofTree));
+    }
+    // A reuse of that pass (same tree and command): the original pass's end.
+    // Each reuse starts later than the one before (an attempt id begins with its start).
+    const reuse = async (source: string, at: string): Promise<string> => {
+      const record: TestsRecord = { ...classic, started_at: at, ended_at: at, output: '', reused: { iteration: 1, started_at: END, duration_ms: 1 } };
+      const again = { cwd: state, output: new OutputTail(), proof: { tree: TREE, source: { iteration: 1, attempt: source } } };
+      const id = await recordCommandRun(jobs, archived, 'tests', again, record);
+      await attachCommandResult(jobs, archived, 'tests', again, record, id!);
+      await rm(join(dir, 'tests-1.json'), { force: true });
+      return id!;
+    };
+    const reused = await reuse(attempt!, '2026-11-01T11:00:00.000Z');
+    assert.deepEqual(await proofOf(), [{ tests: 'passed', e2e: 'not_required' }, END]);
+    // The original's evidence unreadable: the reuse proves nothing.
+    const original = (await readCommandAttempt(jobs, archived, 'tests', 1, attempt!))!;
+    const evidence = join(dir, original.evidence[0]!.path);
+    const kept = await readFile(evidence);
+    await rm(evidence);
+    assert.deepEqual(await proofOf(), missing);
+    await writeFile(evidence, kept);
+    // A reuse whose source is missing proves nothing; an older pass never stands in for it.
+    await reuse('20200101T000000000Z-00000000', '2026-11-01T12:00:00.000Z');
+    assert.deepEqual(await proofOf(), missing);
+    await rm(join(dir, (await readdir(dir)).find((name) => name.startsWith('tests-1.result-') && !name.includes(attempt!) && !name.includes(reused))!));
+    assert.deepEqual(await proofOf(), [{ tests: 'passed', e2e: 'not_required' }, END]);
+    // A result file that cannot be read: missing, whatever older results say; with no other trace, still required.
+    await writeFile(join(dir, 'tests-1.result-29991231T235959999Z-deadbeef.json'), '{not json');
+    assert.deepEqual(await proofOf(), missing);
+    for (const name of (await readdir(dir)).filter((each) => each.startsWith('tests-1.result-') && !each.includes('deadbeef'))) {
+      await rm(join(dir, name));
+    }
+    assert.deepEqual(await proofOf(), missing);
+    await rm(join(dir, 'tests-1.result-29991231T235959999Z-deadbeef.json'));
+    // A record that cannot be read is missing proof, never "no tests to run".
+    await writeFile(join(dir, 'tests-1.json'), '{not json');
+    assert.deepEqual(await proofOf(), missing);
+  } finally {
+    logged.mock.restore();
+  }
+});
+
+test('dashboard: GET api/jobs/<ws>/<ticket>/archived-mr?run=<created_at> answers the archived run\'s text, notes, merge request and landing (manual without a record; the update pending, done or failed), whatever a newer run does; any other key, query or run is an empty 404', async () => {
+  await withDashboard('dash-archived-mr', fakeActions(), async (dashboard, { state, jobs, job }) => {
+    const base = dashboard.url;
+    const run = '2026-11-02T10:00:00.000Z';
+    const sha = 'a'.repeat(40);
+    const mr = { host: 'github' as const, number: 9, url: 'https://github.com/o/r/pull/9', state: 'merged' as const, merge_commit: sha };
+    const landed: Job = { ...job, ticket: 'T-7', branch: 'T-7-landed', state: 'pushed', prepared_commit: sha, mr, created_at: run, updated_at: run };
+    await jobs.write(landed);
+    await jobs.writeMrText('app', 'T-7', 'feat(T-7): Land it\n\n## What\nIt lands.\n');
+    await jobs.appendEvent('app', 'T-7', { ts: run, iteration: 1, type: 'base_preparation', method: 'rebase', state: 'failed', landing_id: null, conflict_files: ['x.ts'] });
+    const name = await jobs.archive('app', 'T-7');
+    const read = async (query: string) => {
+      const reply = await fetchRaw(new URL(`api/jobs/app/T-7/archived-mr${query}`, base));
+      return { status: reply.status, body: reply.status === 200 ? JSON.parse(reply.body) as ArchivedMrView : reply.body };
+    };
+    const ask = `?run=${encodeURIComponent(run)}`;
+    // Landed by hand (no record): manual, no rail.
+    const byHand = await read(ask);
+    assert.equal(byHand.status, 200);
+    const view = byHand.body as ArchivedMrView;
+    assert.deepEqual({ ...view, delivery: { ...view.delivery, evidence: null } }, {
+      workspace: 'app', ticket: 'T-7', created_at: run, branch: 'T-7-landed', base: 'main', notes: '', text: 'feat(T-7): Land it\n\n## What\nIt lands.\n', mr,
+      delivery: { auto_land: false, update_pending: false, mode: 'manual', reason: null, test_passed_at: null, conflict_files: ['x.ts'], steps: [], evidence: null },
+    });
+    // The automatic landing of the run, matched by its archive_dir: the update pending, then done, then failed.
+    const record = landingOfRun(landed, 'updating', { archive_dir: `jobs/app/${name}`, mr: { host: 'github', number: 9, url: mr.url } });
+    await writeLanding(state, landingId(record.key), record);
+    let delivery = ((await read(ask)).body as ArchivedMrView).delivery;
+    assert.deepEqual([delivery.mode, delivery.update_pending, railOf(delivery).at(-1), railOf(delivery).at(-2)],
+      ['automatic', true, ['Update the factory', 'current', 'Pull running, build waiting, restart waiting, smoke test waiting.'], ['Archive the job and its Task', 'done', null]]);
+    // The recorded steps (src/update.ts's names) as the update goes: pulled, built (npm ci, build, typecheck), restarting.
+    const built = { 'git pull --ff-only origin main': 0, 'npm ci': 0, 'npm run build': 0, 'npm run typecheck': 0 };
+    await writeLanding(state, landingId(record.key), { ...record, steps: built });
+    delivery = ((await read(ask)).body as ArchivedMrView).delivery;
+    assert.deepEqual(railOf(delivery).at(-1), ['Update the factory', 'current', 'Pull done, build done, restart running, smoke test waiting.']);
+    await writeLanding(state, landingId(record.key), { ...record, status: 'finished', steps: { ...built, restart: 0, smoke: 0 }, result: { code: 'updated', reason: 'The install is updated, sf serve restarted and its smoke passed.' } });
+    const updated = (await read(ask)).body as ArchivedMrView;
+    assert.deepEqual([updated.delivery.update_pending, railOf(updated.delivery).at(-1)], [false, ['Factory updated', 'done', UPDATE_DETAIL]]);
+    await writeLanding(state, landingId(record.key), { ...record, status: 'finished', result: { code: 'smoke_failed', reason: 'The smoke of the updated install failed.' } });
+    assert.deepEqual(railOf(((await read(ask)).body as ArchivedMrView).delivery).at(-1),
+      ['Update the factory', 'failed', 'The smoke of the updated install failed. Pull failed, build waiting, restart waiting, smoke test waiting.']);
+    // Failures where a step says so: the smoke after a restart, and a typecheck that failed and was rolled back.
+    await writeLanding(state, landingId(record.key), { ...record, status: 'finished', steps: { ...built, restart: 0, smoke: 1 }, result: { code: 'smoke_failed', reason: 'The smoke of the updated install failed.' } });
+    assert.deepEqual(railOf(((await read(ask)).body as ArchivedMrView).delivery).at(-1),
+      ['Update the factory', 'failed', 'The smoke of the updated install failed. Pull done, build done, restart done, smoke test failed.']);
+    await writeLanding(state, landingId(record.key), {
+      ...record, status: 'finished', steps: { ...built, 'npm run typecheck': 2, 'git reset --hard 0123456789ab': 0 }, result: { code: 'update_failed', reason: 'The build failed; the install is back at its start.' },
+    });
+    assert.deepEqual(railOf(((await read(ask)).body as ArchivedMrView).delivery).at(-1),
+      ['Update the factory', 'failed', 'The build failed; the install is back at its start. Pull done, build failed, restart waiting, smoke test waiting, rolled back.']);
+    // A record of another archive or run is not this run's.
+    await writeLanding(state, landingId(record.key), { ...record, archive_dir: 'jobs/app/T-7.20260101T000000Z' });
+    assert.equal(((await read(ask)).body as ArchivedMrView).delivery.mode, 'manual');
+    await writeLanding(state, landingId(record.key), { ...record, status: 'finished', result: { code: 'updated', reason: 'Updated.' } });
+
+    // A newer live run of the ticket changes nothing of the archived answer.
+    const before = await read(ask);
+    await jobs.write({ ...landed, created_at: '2026-11-03T10:00:00.000Z', updated_at: '2026-11-03T10:00:00.000Z', state: 'working', prepared_commit: null, mr: null });
+    await jobs.writeMrText('app', 'T-7', 'feat(T-7): Newer\n');
+    assert.deepEqual(await read(ask), before);
+    // The live run is no archived run; a missing, repeated, invalid or extra query, another ticket or a bad key: an empty 404.
+    for (const query of ['', '?run=2026-11-03T10%3A00%3A00.000Z', `${ask}&run=${encodeURIComponent(run)}`, `${ask}&x=1`, '?run=2026-11-02', '?run=x', `?when=${encodeURIComponent(run)}`, '?run=2026-11-02T10%3A00%3A00.001Z']) {
+      assert.deepEqual(await read(query), { status: 404, body: '' }, query);
+    }
+    for (const path of [`api/jobs/app/T-9/archived-mr${ask}`, `api/jobs/app/${name}/archived-mr${ask}`, `api/jobs/app/T%201/archived-mr${ask}`, `api/jobs/app/T-7/archived-mr/x${ask}`]) {
+      const reply = await fetchRaw(new URL(path, base));
+      assert.deepEqual([reply.status, reply.body], [404, ''], path);
+    }
+    // Not served without the token.
+    const bare = await fetchRaw(new URL(`/api/jobs/app/T-7/archived-mr${ask}`, base));
+    assert.deepEqual([bare.status, bare.body], [404, '']);
+  });
+});
+
 test('dashboard landings: one listing of the job directories per 60 s, shared by concurrent callers; an events.jsonl is read again only when its device, inode, size or modification time changed', async () => {
   const { jobs, job } = await fixture('dash-landings-cache');
   let clock = Date.parse('2026-12-13T12:00:00.000Z');
@@ -2872,7 +3228,7 @@ test('dashboard landings: one listing of the job directories per 60 s, shared by
   const [first, again] = await Promise.all([landings.recent(setup), landings.recent(setup)]);
   assert.equal(listAll.mock.callCount(), 1);
   assert.deepEqual(first, again);
-  assert.deepEqual(first, [{ workspace: 'app', ticket: 'L-1', title: 'L-1', created_at: '2026-12-13T10:00:00.000Z', merged_at: '2026-12-13T11:00:00.000Z', landing: null }]);
+  assert.deepEqual(first, [{ workspace: 'app', ticket: 'L-1', title: 'L-1', created_at: '2026-12-13T10:00:00.000Z', merged_at: '2026-12-13T11:00:00.000Z', landing: null, archived_run: false }]);
 
   // Within 60 s the listing is reused: a new landing is not seen yet; at 60 s it is listed again.
   await landedRun(jobs, job, 'app', 'L-2', { created_at: '2026-12-13T10:30:00.000Z', merged_at: '2026-12-13T11:30:00.000Z' });
@@ -2949,14 +3305,15 @@ test('dashboard landings: one row per Task, the run merged last (the mark\'s mer
   await landedRun(jobs, job, 'app', 'D-4', { created_at: '2026-12-09T00:00:00.000Z', merged_at: '2026-12-10T11:59:59.999Z' });
 
   assert.deepEqual(await landings.recent(setup), [
-    { workspace: 'app', ticket: 'D-5', title: 'D-5', created_at: '2026-12-13T02:00:00.000Z', merged_at: '2026-12-13T10:00:00.000Z', landing: null },
-    { workspace: 'app', ticket: 'D-1', title: 'Active title', created_at: '2026-12-13T05:00:00.000Z', merged_at: '2026-12-13T09:00:00.000Z', landing: 'archiving' },
-    { workspace: 'app', ticket: 'D-2', title: 'Current copy title', created_at: '2026-12-13T00:30:00.000Z', merged_at: '2026-12-13T07:00:00.000Z', landing: null },
-    { workspace: 'app', ticket: 'D-6', title: 'D-6', created_at: '2026-12-10T00:00:00.000Z', merged_at: '2026-12-10T12:00:00.000Z', landing: null },
+    { workspace: 'app', ticket: 'D-5', title: 'D-5', created_at: '2026-12-13T02:00:00.000Z', merged_at: '2026-12-13T10:00:00.000Z', landing: null, archived_run: false },
+    // The archived run shown: archived_run, so the page opens its merge request by its created_at.
+    { workspace: 'app', ticket: 'D-1', title: 'Active title', created_at: '2026-12-13T05:00:00.000Z', merged_at: '2026-12-13T09:00:00.000Z', landing: 'archiving', archived_run: true },
+    { workspace: 'app', ticket: 'D-2', title: 'Current copy title', created_at: '2026-12-13T00:30:00.000Z', merged_at: '2026-12-13T07:00:00.000Z', landing: null, archived_run: false },
+    { workspace: 'app', ticket: 'D-6', title: 'D-6', created_at: '2026-12-10T00:00:00.000Z', merged_at: '2026-12-10T12:00:00.000Z', landing: null, archived_run: false },
   ]);
   assert.deepEqual((await landings.search(setup, null, 'd-')).landings, [
-    { workspace: 'app', ticket: 'D-4', title: 'D-4', created_at: '2026-12-09T00:00:00.000Z', merged_at: '2026-12-10T11:59:59.999Z', landing: null },
-    { workspace: 'app', ticket: 'D-3', title: 'D-3', created_at: '2026-12-11T00:00:00.000Z', merged_at: null, landing: null },
+    { workspace: 'app', ticket: 'D-4', title: 'D-4', created_at: '2026-12-09T00:00:00.000Z', merged_at: '2026-12-10T11:59:59.999Z', landing: null, archived_run: false },
+    { workspace: 'app', ticket: 'D-3', title: 'D-3', created_at: '2026-12-11T00:00:00.000Z', merged_at: null, landing: null, archived_run: false },
   ]);
 });
 
@@ -2971,7 +3328,7 @@ test('dashboard landings: api/jobs and the stream\'s jobs event carry the Tasks 
   setup.texts.set('app/R-1', '---\ntitle: Recent one\n---\n');
   const dashboard = await startDashboard(0, store.state, store.jobs, fakeActions(), setup);
   try {
-    const expected = [{ workspace: 'app', ticket: 'R-1', title: 'Recent one', created_at: created, merged_at: merged, landing: null }];
+    const expected = [{ workspace: 'app', ticket: 'R-1', title: 'Recent one', created_at: created, merged_at: merged, landing: null, archived_run: false }];
     const body = JSON.parse((await fetchRaw(new URL('api/jobs', dashboard.url))).body);
     assert.deepEqual(body.landings, expected);
     const stream = await openStream(new URL('api/stream', dashboard.url));

@@ -413,6 +413,11 @@ export function fakeSetup(workspaces: WorkspaceRow[] = [], tickets: TicketRow[] 
     saveDigestSettings: (input) => reply(['saveDigestSettings', input], { ...fake.settings.digest, ...input }),
     removeWorkspace: (name) => reply(['removeWorkspace', name], { removed: name }),
     createTicket: (input) => reply(['createTicket', input], { workspace: input.workspace, ticket: input.ticket, path: `.software-factory/${input.ticket}.md`, base: 'main' }),
+    // No registry behind the fake: the delivery reads no workspace (its landing is off).
+    deliveryWorkspace: async (name) => {
+      throw new FactoryError('workspace_not_found', `Workspace "${name}" is not registered.`);
+    },
+    dependencyStates: async () => [],
   };
   async function reply(call: SetupCall, fallback: unknown): Promise<any> {
     fake.calls.push(call);

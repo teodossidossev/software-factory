@@ -567,12 +567,12 @@ function mrFoundText(result: ActionResult): string {
     : `Found by branch ${String(result.branch)}${count > 1 ? ` (newest of ${count} open)` : ''}.`;
 }
 
-// Keeps what a Refresh MR status answered for the job: the host's status, and the merge request a
-// lookup by the branch found (null: none) with its line.
-function noteMrRead(key: string, read: ActionResult): void {
-  state.mrFound.set(key, { number: read.mr?.number ?? null, line: mrFoundText(read) });
+// Keeps what a Refresh MR status answered for the job's run that asked (by "<key>@<created_at>": a
+// later run never reads it): the host's status, and the merge request the branch lookup found (null: none) with its line.
+function noteMrRead(key: string, run: string, read: ActionResult): void {
+  state.mrFound.set(`${key}@${run}`, { number: read.mr?.number ?? null, line: mrFoundText(read) });
   if (read.status !== null && typeof read.status === 'object') {
-    state.mrStatus.set(key, read.status);
+    state.mrStatus.set(`${key}@${run}`, read.status);
   }
 }
 
@@ -580,8 +580,8 @@ function noteMrRead(key: string, read: ActionResult): void {
 // the job shows now (the same number and state: after a merge, a close or a new merge request it
 // stays hidden), after the line of the lookup that found it; a lookup that found none, alone.
 function mrReadLines(job: JobRow): string[] {
-  const read = state.mrStatus.get(keyOf(job));
-  const found = state.mrFound.get(keyOf(job));
+  const read = state.mrStatus.get(`${keyOf(job)}@${job.created_at}`);
+  const found = state.mrFound.get(`${keyOf(job)}@${job.created_at}`);
   if (job.mr === null || job.mr === undefined || typeof job.mr !== 'object') {
     return found?.number === null ? [found.line] : [];
   }

@@ -53,7 +53,7 @@ export const FILES = {
 };
 
 // The valid MR text of the ready job.
-const MR_TEXT = [
+export const MR_TEXT = [
   `feat(${JOBS.ready}): Add the greeting`,
   '',
   ...MR_REQUIRED_HEADINGS.flatMap((heading) => [heading, '', `Text of ${heading.slice(3)}.`, '']),
@@ -192,6 +192,15 @@ export class FakeSetup implements DashboardSetup {
       refuse('workspace_not_found', `Workspace "${name}" is not registered.`);
     }
     return this.tasks.get(ticket) ?? refuse('task_not_found', `.software-factory/${ticket}.md does not exist.`);
+  }
+
+  // No registry behind the fixture: the delivery reads no workspace (its landing is off).
+  async deliveryWorkspace(name: string): Promise<never> {
+    return refuse('workspace_not_found', `Workspace "${name}" is not registered.`);
+  }
+
+  async dependencyStates(): Promise<[]> {
+    return [];
   }
 
   async dependencyState(ticket: string): Promise<'merged' | 'pushed' | 'running' | 'planned' | 'missing'> {

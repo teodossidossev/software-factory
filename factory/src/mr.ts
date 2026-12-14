@@ -468,7 +468,14 @@ export async function abortRebase(cwd: string): Promise<boolean> {
 // prepared commit under it, which its new one does not contain, is left behind.
 // With reviewedTree (the commit_tree of the reviewed iteration), a staged tree that is not it is
 // not committed (unreviewed).
-export async function commitAndRebase(cwd: string, input: { baseCommit: string; targetCommit: string; mrText: string; onlyOwn?: boolean; reviewedTree?: string }): Promise<Prepared> {
+// onBase hears how the committed change was brought onto targetCommit: current (targetCommit already
+// under it), done (rebased) or failed (a conflict, with its files, or a failed rebase); it is not
+// called when nothing was committed.
+export type BaseOutcome = { state: 'current' | 'done' | 'failed'; files: string[] };
+export async function commitAndRebase(
+  cwd: string,
+  input: { baseCommit: string; targetCommit: string; mrText: string; onlyOwn?: boolean; reviewedTree?: string; onBase?: (outcome: BaseOutcome) => Promise<void> | void },
+): Promise<Prepared> {
   const { baseCommit, targetCommit, mrText, reviewedTree } = input;
   await factoryGitOk(cwd, ['reset', '-q', '--mixed', baseCommit]);
   for (const chunk of chunks(await commitPaths(cwd, baseCommit))) {
@@ -503,9 +510,12 @@ export async function commitAndRebase(cwd: string, input: { baseCommit: string; 
     return { kind: 'failed', failure: { code: 'mr_commit_failed', message: `${gitFailure(commitArgs, committed)}.` } };
   }
   if ((await factoryGit(cwd, ['merge-base', '--is-ancestor', targetCommit, 'HEAD'])).code === 0) {
+    await input.onBase?.({ state: 'current', files: [] });
     return { kind: 'ready' };
   }
-  return rebaseOnto(cwd, targetCommit, input.onlyOwn === true ? baseCommit : undefined);
+  const rebased = await rebaseOnto(cwd, targetCommit, input.onlyOwn === true ? baseCommit : undefined);
+  await input.onBase?.(rebased.kind === 'ready' ? { state: 'done', files: [] } : { state: 'failed', files: rebased.kind === 'conflict' ? rebased.files : [] });
+  return rebased;
 }
 
 // The branch checked out in cwd rebased onto targetCommit: with baseCommit only its commits after

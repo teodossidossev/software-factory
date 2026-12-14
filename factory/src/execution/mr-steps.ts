@@ -48,7 +48,7 @@ import { E2eStep } from './e2e-step.js';
 import { DashboardScreenshotsStep } from './dashboard-screenshots-step.js';
 import { capturedSince, DASHBOARD_SCREENSHOTS_MISSING, missingMessage, screenshotsReady } from '../dashboard-screenshots.js';
 import { continueCommandChecks } from './workflow-command-adapters.js';
-import { commitEffect, type DeliveryAttempt, openAttempt, type PushDelivery, pushOutcome, recoveryCommitEffect, settleDelivery } from './delivery-effects.js';
+import { commitEffect, type DeliveryAttempt, openAttempt, type PushDelivery, pushOutcome, recordedContinue, recoveryCommitEffect, settleDelivery } from './delivery-effects.js';
 import { checkLandingFence, landingStore } from './auto-land.js';
 import { checkLandingHead, checkRecoveryPush } from './auto-land-hooks.js';
 import { editedText, HUMAN_STOP, MrTextStep, type MrTurn } from './mr-text-step.js';
@@ -274,7 +274,7 @@ export class MrPart {
 
   // The end of the conflict turn: a failed turn, a file still holding a conflict marker or a failing continue aborts the rebase (mr_conflict); a failing continue
   // first saves the resolved worktree as conflict-resolution.diff of the last published iteration. After a continue the change is no longer the reviewed one: it
-  // goes back to review against the target, same worktree. Also the end of a working turn (from #idle) after a stop left the rebase in progress.
+  // goes back to review against the target, same worktree (the continue recorded: recordedContinue). Also the end of a working turn (from #idle) after a stop left the rebase in progress.
   async conflictIdle(job: Job, live: Live, outcome: IdleOutcome): Promise<void> {
     const cwd = live.cwd;
     const files = live.mr?.conflicts ?? (await unmergedPaths(cwd));
@@ -292,7 +292,7 @@ export class MrPart {
     }
     // A continue that fails keeps the resolution next to the iteration being rebased.
     const save = (write: (handle: FileHandle) => Promise<void>): Promise<string> => this.#store.jobs.writeConflictResolution(job.workspace, job.ticket, job.iteration, write);
-    const failure = await this.#locks.gitLocked(job.workspace, () => continueRebase(cwd, { files, targetCommit, save }));
+    const failure = await recordedContinue(this.#store.jobs, job, files, await this.#locks.gitLocked(job.workspace, () => continueRebase(cwd, { files, targetCommit, save })));
     if (failure !== undefined) {
       // from: preparing_mr (mrIdle, from #idle), working (#idle)
       await this.#store.transition(job, 'needs_human', 'mr_turn_end', failure);

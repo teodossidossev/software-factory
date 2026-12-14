@@ -6,6 +6,7 @@
 import { createHash, type Hash } from 'node:crypto';
 import { runGit, runGitToHash } from '../git.js';
 import type { IterationMeta, Job, JobStore } from '../jobs.js';
+import { readCommandAttempt } from '../review-result-store.js';
 import { GIT_OBJECT } from '../review-results.js';
 import type { TestsRecord } from '../test-command.js';
 import { type Check, checkCommandEvidence, readCommandCheck } from './workflow-command-adapters.js';
@@ -158,15 +159,24 @@ function classicGap(record: unknown, check: Check, eligible: readonly string[], 
 
 // The unified results' proof (readCommandCheck as a bypass, checkCommandEvidence): a pass proved on
 // the tree with the command (fresh, or a reuse proved on the same tree and command) or the user's
-// recorded Accept of a failure, each citing a readable evidence file.
-async function resultsGap(jobs: JobStore, job: Job, check: Check, tree: string, command: string): Promise<string | undefined> {
+// recorded Accept of a failure, each citing a readable evidence file; which of the two it is, and
+// the end of the run the evidence is of (the original pass's on a reuse; null when its proof keeps none).
+async function resultsGap(jobs: JobStore, job: Job, check: Check, tree: string, command: string): Promise<Proved> {
   const read = await readCommandCheck(jobs, job, check, tree, command, 'bypass');
   if (!['fresh_pass', 'reused_pass', 'accepted_failure'].includes(read.disposition)) {
-    return `the ${label(check)} has no proved pass (${read.reason ?? read.disposition})`;
+    return { gap: `the ${label(check)} has no proved pass (${read.reason ?? read.disposition})` };
   }
   const proof = await checkCommandEvidence(jobs, job, [read]);
-  return proof.status === 'pass' ? undefined : `the ${label(check)}'s evidence cannot be read`;
+  if (proof.status !== 'pass') {
+    return { gap: `the ${label(check)}'s evidence cannot be read` };
+  }
+  const cited = read.evidenceAttempt ?? read.attempt;
+  const attempt = cited === undefined ? undefined : await readCommandAttempt(jobs, job, check, cited.iteration, cited.attempt);
+  return { accepted: read.disposition === 'accepted_failure', ended_at: attempt?.command_proof?.ended_at ?? null };
 }
+
+// What proved a check: a pass or an Accepted failure, with the end of the run that proves it; or the gap.
+export type Proved = { gap: string } | { accepted: boolean; ended_at: string | null };
 
 // Why the check's command is not proved passed, or undefined when it is. By the job's effective
 // engine (runEngine: a classic claim, an older job without one and a run pinned to classic are
@@ -176,13 +186,24 @@ async function resultsGap(jobs: JobStore, job: Job, check: Check, tree: string, 
 // reviewed tree (an Accept, a proved reuse); on the workflow engine, the unified results alone, on
 // the reviewed tree, with a readable evidence file.
 export async function commandProof(jobs: JobStore, job: Job, check: Check, tree: string, command: string, preparedTree: string): Promise<string | undefined> {
+  const proved = await commandProved(jobs, job, check, tree, command, preparedTree);
+  return 'gap' in proved ? proved.gap : undefined;
+}
+
+// commandProof, saying what proved it when it is proved: a pass (accepted: false; the classic record
+// passed, or the unified results' fresh or reused pass), or the user's Accept of a proved failure
+// (accepted: true, from the unified result that proved it), each with the end of the run that proves
+// it (the classic record's own run, the unified result's, on a reuse the original pass's); else the gap.
+export async function commandProved(jobs: JobStore, job: Job, check: Check, tree: string, command: string, preparedTree: string): Promise<Proved> {
   if (runEngine(jobEngine, job) !== 'classic') {
     return resultsGap(jobs, job, check, tree, command);
   }
   const record: unknown = await jobs.readTests(job.workspace, job.ticket, job.iteration, check).catch(() => null);
   const gap = classicGap(record, check, [tree, preparedTree], command);
-  if (gap === undefined || (await resultsGap(jobs, job, check, tree, command)) === undefined) {
-    return undefined;
+  if (gap === undefined) {
+    // classicGap passed it: a record of a run of its own that passed.
+    return { accepted: false, ended_at: (record as TestsRecord).ended_at };
   }
-  return `the ${label(check)} has no proved pass (${gap})`;
+  const results = await resultsGap(jobs, job, check, tree, command);
+  return 'gap' in results ? { gap: `the ${label(check)} has no proved pass (${gap})` } : results;
 }

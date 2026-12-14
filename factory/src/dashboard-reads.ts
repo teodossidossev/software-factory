@@ -1,13 +1,19 @@
 // The dashboard's reads: the GET route table (the page's files, the JSON payloads, the Board's
 // search of landings, a job's
-// detail, Stream, MR text, Merge request screen, Changes and iteration files, a command step's
+// detail, Stream, MR text, Merge request screen (an archived run's too), Changes and iteration files, a command step's
 // evidence file, the Stats page, the Goals page, the Workflow page, the
 // digests, the daily worklog, the health checks, the coordinator's state, a workspace's vision page, a ticket's
 // prototypes, the planned ticket page, a ticket's planner session, a Task file, a
 // ticket's images, a workspace's merge requests) and the Task check's GET. Nothing here changes
 // anything but the record of a planner session that ended, which its read removes
 // (src/planner-session.ts plannerSession); every answer is written through the context.
+import { lstat } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { archivedDelivery, archivedRunDir, type DeliveryView } from './dashboard-delivery.js';
+import { listLandings } from './execution/auto-land.js';
+import { readJobFile } from './fix-history.js';
+import { mrNotes } from './mr-notes.js';
+import { isIsoUtc } from './review-results.js';
 import { type CoordinatorQuestion, type CoordinatorState, readCoordinator } from './coordinator.js';
 import { type DashboardContext, iterationParam, jobKey, matchPath, noQuery, plannerSessionView } from './dashboard-context.js';
 import { landingsOf } from './dashboard-landings.js';
@@ -19,7 +25,7 @@ import { FactoryError } from './errors.js';
 import { sendJson, statusOf } from './http.js';
 import { ENGINE_STATUS, inspectWorkspaceEngine } from './workspace-engine.js';
 import { lineEntries, type StreamEntry, streamContext } from './job-stream.js';
-import type { Job } from './jobs.js';
+import type { Job, JobStore } from './jobs.js';
 import { evidenceBytes } from './result-evidence.js';
 import { jobCommandResult } from './review-result-store.js';
 import { listPrototypes, PROTOTYPE_FRAME_CSP, PROTOTYPE_PAGE_CSP, type PrototypeEntry, prototypePage, readPrototype } from './prototypes.js';
@@ -76,6 +82,64 @@ export function checkRoundList(records: readonly CheckRecord[]): CheckRound[] {
 export type CoordinatorCard = Omit<CoordinatorState, 'questions' | 'answered_questions'> & { questions: Array<Pick<CoordinatorQuestion, 'id' | 'text' | 'at'>> };
 function coordinatorCard({ answered_questions: _receipts, questions, ...state }: CoordinatorState): CoordinatorCard {
   return { ...state, questions: questions.map(({ id, text, at }) => ({ id, text, at })) };
+}
+
+// GET api/jobs/<ws>/<ticket>/archived-mr?run=<created_at>: an archived run's Merge request screen:
+// the run (its created_at), its branch and target, the factory's notes (src/mr-notes.ts, on the
+// archived records), its MR text (null when the run kept none), its merge request and how it landed
+// (src/dashboard-delivery.ts archivedDelivery).
+export interface ArchivedMrView {
+  workspace: string;
+  ticket: string;
+  created_at: string;
+  branch: string;
+  base: string;
+  notes: string;
+  text: string | null;
+  mr: Job['mr'];
+  delivery: DeliveryView;
+}
+
+// The archived run of the ticket created at run: the job directory JobStore.listAll finds archived
+// under the workspace, named <ticket>.<YYYYMMDDTHHMMSSZ>, a plain directory whose job.json (read as
+// readJobFile reads, no link on the way) is that run's job; its files read the same way, and the
+// landing record whose archive_dir is that directory and whose key is the run's. Nothing of the
+// registry or of a newer run of the ticket is read. undefined without such a run.
+export async function archivedMrView(jobs: JobStore, stateDir: string, workspace: string, ticket: string, run: string): Promise<ArchivedMrView | undefined> {
+  const found = (await jobs.listAll()).find((dir) => dir.workspace === workspace && dir.archived && archivedRunDir(dir.name, ticket)
+    && dir.job?.workspace === workspace && dir.job.ticket === ticket && dir.job.created_at === run);
+  if (found?.job === undefined) {
+    return undefined;
+  }
+  const dir = jobs.dir(workspace, found.name);
+  const info = await lstat(dir).catch(() => undefined);
+  if (info === undefined || !info.isDirectory()) {
+    return undefined;
+  }
+  let own: unknown;
+  let text: string | undefined;
+  let events: string | undefined;
+  try {
+    own = JSON.parse((await readJobFile(dir, 'job.json')) ?? 'null');
+    text = await readJobFile(dir, 'mr.md');
+    events = await readJobFile(dir, 'events.jsonl');
+  } catch (error) {
+    if (error instanceof FactoryError || error instanceof SyntaxError) { // a link or a non-regular file on the way, or a job.json that is no JSON: no such run
+      return undefined;
+    }
+    throw error;
+  }
+  if (typeof own !== 'object' || own === null || (own as Record<string, unknown>).created_at !== run || (own as Record<string, unknown>).ticket !== ticket) {
+    return undefined;
+  }
+  // The archived run as the job store reads its directory: by the directory's name.
+  const archived: Job = { ...found.job, ticket: found.name };
+  const record = (await listLandings(stateDir)).records.find(({ record: { key, archive_dir } }) => key.workspace === workspace && key.ticket === ticket && key.created_at === run
+    && archive_dir !== null && archive_dir.split('/').at(-1) === found.name)?.record;
+  return {
+    workspace, ticket, created_at: run, branch: found.job.branch, base: found.job.base, notes: await mrNotes(jobs, archived), text: text ?? null, mr: found.job.mr,
+    delivery: await archivedDelivery(jobs, archived, { events: events ?? '', record, mrText: text !== undefined }),
+  };
 }
 
 // GET api/coordinator: the coordinator's state as the dashboard reads it (coordinatorCard). Home
@@ -138,6 +202,8 @@ export function readHandlers(ctx: DashboardContext) {
     { pattern: 'api/tickets/*/*/attachments/*', handler: ({ res, params, query }) => attachmentFile(res, params, query) },
     { pattern: 'api/jobs/*/*', handler: jobRead(jobView) },
     { pattern: 'api/jobs/*/*/stream', handler: jobRead(streamView) },
+    // An archived run's Merge request screen, by the run's created_at.
+    { pattern: 'api/jobs/*/*/archived-mr', handler: archivedMrRead },
     { pattern: 'api/jobs/*/*/mr', handler: jobRead(mrText) },
     // The Merge request screen.
     { pattern: 'api/jobs/*/*/mr-view', when: noQuery, handler: jobRead(mrView) },
@@ -261,6 +327,20 @@ export function readHandlers(ctx: DashboardContext) {
       void actions.checkHandedOver(job.workspace, job.ticket, PUSH_CHECK_INTERVAL_MS).catch((error: unknown) => console.error(error));
     }
     sendJson(res, 200, await jobDetail(jobs, job, gateOn, actions, setup));
+  }
+
+  // GET api/jobs/<ws>/<ticket>/archived-mr?run=<created_at> (archivedMrView): a valid job key and
+  // exactly one query key, run, an ISO UTC time; anything else, or no such archived run, an empty 404.
+  async function archivedMrRead({ res, query, params }: GetRequest): Promise<void> {
+    const key = jobKey(params[0], params[1]);
+    const keys = [...query.keys()];
+    const run = query.get('run');
+    const view = key === undefined || keys.length !== 1 || keys[0] !== 'run' || !isIsoUtc(run) ? undefined : await archivedMrView(jobs, ctx.stateDir, ...key, run);
+    if (view === undefined) {
+      empty(res, 404);
+      return;
+    }
+    sendJson(res, 200, view);
   }
 
   // GET api/jobs/<ws>/<ticket>/stream?from=<line>: a page of the job's Stream (streamPage).

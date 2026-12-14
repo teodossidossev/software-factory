@@ -30,7 +30,8 @@ import { CHECK_NEED_MAX_SCOPE, CHECK_NEED_MAX_WORDS, type TaskReview } from '../
 import { taskWorkflow } from '../src/task-workflow.js';
 import { buildWorkflow, formatDiagnostic, loadWorkflow, validateEffectiveWorkflow, WorkflowError, workflowYaml } from '../src/workflow.js';
 import { type FloorReport, validateQualityFloor } from '../src/workflow-quality.js';
-import { approvalMode, type Group, isGroup, type Step, type Template, workflowJsonSchema } from '../src/workflow-schema.js';
+import { approvalMode, type Group, isGroup, planningSource, type Step, type Template, workflowJsonSchema } from '../src/workflow-schema.js';
+import { readPlanningSource } from '../src/planning-source.js';
 import { prepareWorkflowSnapshot, workflowSnapshotBytes, workflowSnapshotDigest, type WorkflowSnapshotV1 } from '../src/workflow-snapshot.js';
 import { E2E_FIX_ROUNDS } from '../src/e2e-command.js';
 import { TEST_FIX_ROUNDS } from '../src/test-command.js';
@@ -791,9 +792,11 @@ test('sf workflow validate: the effective workflow as YAML, exit 0, before the e
 
 const PLANNING_STAGES = ['request', 'planner_session', 'grill', 'prototype', 'write_task', 'task_check', 'points', 'plan_revision', 'approval', 'queue'];
 
-// The effective workflow as sf workflow validate prints it: the approval stage states its effective mode.
-const printed = (workflow: Template, mode = 'advisory'): Template => ({
-  ...workflow, planning: { ...workflow.planning!, stages: workflow.planning!.stages.map((stage) => (stage.id === 'approval' ? { ...stage, mode: mode as 'advisory' | 'required' } : stage)) },
+// The effective workflow as sf workflow validate prints it: the approval stage states its effective
+// mode and the request stage its plan source.
+const printed = (workflow: Template, mode = 'advisory', source: 'planner' | 'jira' = 'planner'): Template => ({
+  ...workflow, planning: { ...workflow.planning!, stages: workflow.planning!.stages.map((stage) => (stage.id === 'approval' ? { ...stage, mode: mode as 'advisory' | 'required' }
+    : stage.id === 'request' ? { ...stage, planning_source: source } : stage)) },
 });
 
 test('planning: classic describes the ten stages before the job, in order, with their executors, nesting, loop and settings by name', async () => {
@@ -1046,13 +1049,14 @@ test('planning on the Workflow page: the stages copied in order, the user\'s mar
   assert.deepEqual(view.stages.find((stage) => stage.id === 'prototype')!, {
     id: 'prototype', label: 'Prototype', executors: [{ kind: 'agent', handler: 'claude' }], user: false, within: 'planner_session', optional: true,
     when: 'when needed, in a Claude planner session', does: 'Only when a decision needs to be seen: a throwaway page or state model.', facts: [], settings: [], records: [], loop: null, policy: null,
-    overlay_paths: [], revision_policy: null, approval_mode: null,
+    overlay_paths: [], revision_policy: null, approval_mode: null, planning_source: null,
   });
   assert.deepEqual(view.stages.filter((stage) => stage.policy !== null).map((stage) => stage.id), ['task_check']);
   assert.deepEqual(view.stages.filter((stage) => stage.revision_policy !== null).map((stage) => stage.id), ['plan_revision']);
   assert.deepEqual(view.stages.filter((stage) => stage.approval_mode !== null).map((stage) => [stage.id, stage.approval_mode]), [['approval', { value: 'advisory', from: 'default', setting: null }]]);
-  // The plan check, revision and approval stages expose the policy fields an overlay may set.
-  assert.deepEqual(view.stages.filter((stage) => stage.overlay_paths.length > 0).map((stage) => [stage.id, stage.overlay_paths]), [['task_check', [
+  assert.deepEqual(view.stages.filter((stage) => stage.planning_source !== null).map((stage) => [stage.id, stage.planning_source]), [['request', { value: 'planner', from: 'default', setting: null }]]);
+  // The request, plan check, revision and approval stages expose the policy fields an overlay may set.
+  assert.deepEqual(view.stages.filter((stage) => stage.overlay_paths.length > 0).map((stage) => [stage.id, stage.overlay_paths]), [['request', ['planning.request.planning_source']], ['task_check', [
     'planning.task_check.enabled', 'planning.task_check.executor', 'planning.task_check.claude.model', 'planning.task_check.claude.effort', 'planning.task_check.codex.model', 'planning.task_check.codex.effort',
   ]], ['plan_revision', [
     'planning.plan_revision.enabled', 'planning.plan_revision.executor', 'planning.plan_revision.model', 'planning.plan_revision.effort', 'planning.plan_revision.rounds',
@@ -1359,6 +1363,72 @@ test('the plan approval\'s mode: an invalid mode, an unknown key and a template 
   // Advisory is taken there, and required in any other workspace.
   assert.equal(approvalMode((await loadWorkflow('software-factory', await settings(approvalOverlay(['mode: advisory']), 'software-factory'))).workflow), 'advisory');
   assert.equal(approvalMode((await loadWorkflow('other', await settings(required, 'other'))).workflow), 'required');
+});
+
+const requestOverlay = (lines: string[], template = 'classic'): string => ['schema_version: 1', `extends: ${template}`, 'planning:', '  request:', ...lines.map((line) => `    ${line}`), ''].join('\n');
+const requestStage = (workflow: Template) => workflow.planning!.stages.find((stage) => stage.id === 'request')!;
+
+test('the plan source: omitted it is planner, stated by no field and printed by sf workflow validate; planner and jira are merged onto the request stage alone; the job snapshot\'s bytes and digest stay; a Task cannot override it', async () => {
+  const plain = (await loadWorkflow('demo', await settings())).workflow;
+  assert.equal(Object.hasOwn(requestStage(plain), 'planning_source'), false);
+  assert.equal(planningSource(plain), 'planner');
+  const base = await prepare();
+  for (const [overlay, source] of [[undefined, 'planner'], [requestOverlay(['planning_source: planner']), 'planner'], [requestOverlay(['planning_source: jira']), 'jira']] as const) {
+    const loaded = (await loadWorkflow('demo', await settings(overlay))).workflow;
+    assert.equal(planningSource(loaded), source);
+    if (overlay !== undefined) {
+      const { planning_source: stated, ...rest } = requestStage(loaded);
+      assert.equal(stated, source);
+      assert.deepEqual(rest, requestStage(plain));
+      const others = (workflow: Template) => workflow.planning!.stages.filter((stage) => stage.id !== 'request');
+      assert.deepEqual(others(loaded), others(plain));
+      assert.deepEqual([loaded.flow, loaded.bindings, loaded.limits], [plain.flow, plain.bindings, plain.limits]);
+    }
+    // sf workflow validate prints the effective source in the request stage, the default too, and reads back.
+    const result = sf(['workflow', 'validate', 'demo'], await registered(overlay));
+    assert.deepEqual([result.status, result.stderr, result.stdout.match(/^ {6}planning_source: .*$/gm)], [0, '', [`      planning_source: ${source}`]], source);
+    assert.deepEqual(validateEffectiveWorkflow(parseYaml(result.stdout)), printed(loaded, 'advisory', source));
+    // The job's snapshot leaves planning out: the same bytes and digest for every source.
+    const snapshot = await prepare(overlay === undefined ? {} : { overlay });
+    assert.deepEqual([snapshot.bytes, snapshot.digest], [base.bytes, base.digest]);
+    // The workspace's rows read the same source, with no problem.
+    assert.deepEqual(await readPlanningSource('demo', await settings(overlay)), { planning_source: source, planning_problem: null });
+  }
+  // A workflow without a request stage is planner.
+  assert.equal(planningSource(buildWorkflow('mini', mini([A])).workflow), 'planner');
+  assert.throws(() => taskWorkflow(taskText('overrides: request:planning_source=jira'), TASK), /The field must be one of model, effort, executor, enabled\./);
+  assert.deepEqual(await failure(async () => loadWorkflow('demo', await settings(requestOverlay(['planning_source: jira'])), taskWorkflow(taskText('overrides: request:enabled=false'), TASK))), [`${TASK}: overrides entry 1: Unknown step.`]);
+});
+
+test('the plan source: an invalid value, an unknown key and a template without the request stage refused at their overlay fields, no value quoted; a template cannot declare it; a workflow that does not load is planner with its diagnostics', async () => {
+  const text = requestOverlay(['planning_source: confluence', 'label: Mine']);
+  const refused = await failure(async () => loadWorkflow('demo', await settings(text)));
+  assert.deepEqual(refused, [
+    `workflows/demo.yaml:${at(text, 'planning_source')}: planning.request.planning_source: Expected "planner" or "jira".`,
+    `workflows/demo.yaml:${at(text, 'label')}: planning.request.label: Unknown field.`,
+  ]);
+  assert.ok(refused.every((line) => !line.includes('confluence') && !line.includes('Mine')));
+  // The workspace's rows: planner, with the diagnostics as the problem.
+  assert.deepEqual(await readPlanningSource('demo', await settings(text)), { planning_source: 'planner', planning_problem: refused.join('\n') });
+  // A template without a request stage refuses the source at the overlay's planning.request.
+  const overlay = requestOverlay(['planning_source: jira'], 'mini');
+  const message = `workflows/demo.yaml:${at(overlay, 'request')}: planning.request: The template has no request planning stage.`;
+  assert.deepEqual(failureSync(() => buildWorkflow('mini', mini([A]), { workspace: 'demo', text: overlay })), [message]);
+  assert.deepEqual(failureSync(() => buildWorkflow('mini', planned([stageLine('task_check')]), { workspace: 'demo', text: overlay })), [message]);
+  assert.equal(requestStage(buildWorkflow('mini', planned([stageLine('request')]), { workspace: 'demo', text: overlay }).workflow).planning_source, 'jira');
+  // A template's own declarations stay strict.
+  const classic = await readFile(join(PACKAGE, 'workflows', 'classic.yaml'), 'utf8');
+  const declaring = classic.replace('    - id: request\n', '    - id: request\n      planning_source: jira\n');
+  assert.notEqual(declaring, classic);
+  assert.deepEqual(failureSync(() => buildWorkflow('classic', declaring)), [`classic.yaml:${at(declaring, 'planning_source: jira')}: planning.stages.0.planning_source: Unknown field.`]);
+  // An effective workflow read back: the source on the request stage alone, of the two values.
+  const value = JSON.parse(JSON.stringify((await loadWorkflow('demo', await settings())).workflow)) as Template;
+  (value.planning!.stages[0] as { planning_source?: string }).planning_source = 'email';
+  (value.planning!.stages[PLANNING_STAGES.indexOf('queue')] as { planning_source?: string }).planning_source = 'jira';
+  assert.deepEqual(failureSync(() => validateEffectiveWorkflow(value)), [
+    'workflow: planning.stages.0.planning_source: Expected "planner" or "jira".',
+    `workflow: planning.stages.${PLANNING_STAGES.indexOf('queue')}.planning_source: Unknown field.`,
+  ]);
 });
 
 test('the plan revision\'s policy (src/plan-revision-settings.ts): the overlay\'s rounds win and an explicit disablement keeps them; enablement inherits the entry\'s plan_revision, rounds alone too; force_majors from the entry alone; model and effort each the overlay\'s, else their setting\'s', () => {

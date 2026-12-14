@@ -29,6 +29,7 @@ import { MAX_TASK_BYTES } from './task-file.js';
 import { refuseWhileUpdating } from './update.js';
 import { DISMISS_REASONS } from './worklog-store.js';
 import { ENGINE_STATUS, setWorkspaceEngine } from './workspace-engine.js';
+import { PLANNING_SOURCES } from './workflow-schema.js';
 
 // The raw body of an action request, in bytes: a transport bound, not a lifecycle rule.
 export const MAX_ACTION_BODY_BYTES = 128 * 1024;
@@ -98,12 +99,14 @@ const BODIES = {
   'ticket-attachment-add': { shape: 'the image\'s bytes', schema: z.instanceof(Buffer) },
   'ticket-attachment-remove': { shape: '{}', schema: z.strictObject({}) },
   // New ticket: owner, who plans it, chatgpt when left out; jira_points, the Jira estimate that Fill
-  // from the issue read (src/setup.ts createTicket), with a positive finite raw.
+  // from the issue read, with a positive finite raw; planning_source, the source the form shows
+  // (src/setup-ticket.ts createTicket; a Jira plan reads the issue afresh and uses neither title,
+  // request nor jira_points).
   'ticket-new': {
-    shape: '{"workspace": string, "ticket": string, "title": string, "request": string, "owner"?: "chatgpt" | "claude_code", "jira_points"?: {"issue": string, "raw": number}}',
+    shape: '{"workspace": string, "ticket": string, "title": string, "request": string, "owner"?: "chatgpt" | "claude_code", "jira_points"?: {"issue": string, "raw": number}, "planning_source"?: "planner" | "jira"}',
     schema: z.strictObject({
       workspace: z.string(), ticket: z.string(), title: z.string(), request: z.string(), owner: z.enum(TICKET_OWNERS).optional(),
-      jira_points: z.strictObject({ issue: z.string(), raw: z.number().positive().finite() }).optional(),
+      jira_points: z.strictObject({ issue: z.string(), raw: z.number().positive().finite() }).optional(), planning_source: z.enum(PLANNING_SOURCES).optional(),
     }),
   },
   // The ticket page's switch of who plans the ticket.
@@ -115,8 +118,12 @@ const BODIES = {
   'ticket-planner': { shape: '{}', schema: z.strictObject({}) },
   'ticket-planner-stop': { shape: '{}', schema: z.strictObject({}) },
   'ticket-planner-discuss': { shape: '{}', schema: z.strictObject({}) },
-  // New ticket's issue read of the key in the path: {}.
-  'ticket-import': { shape: '{}', schema: z.strictObject({}) },
+  // New ticket's issue read of the key in the path: {}; the Refresh of a Jira plan: refresh and the
+  // sha256 of the version the page shows.
+  'ticket-import': {
+    shape: '{} | {"refresh": true, "sha256": <64 lowercase hexadecimal digits>}',
+    schema: z.union([z.strictObject({}), z.strictObject({ refresh: z.literal(true), sha256: z.string().regex(SHA256) })]),
+  },
   // A request for the coordinator's status (POST api/coordinator/request).
   'coordinator-request': { shape: '{}', schema: z.strictObject({}) },
   // The daily worklog (src/worklog.ts checks the values; a row's, of any type, as invalid_row naming the row and the
@@ -443,15 +450,36 @@ export function postHandlers(ctx: DashboardContext, feed: Pick<DashboardFeed, 'c
       return { ...setupBody(route), call: (data) => (BODIES[route].schema.safeParse(data).success ? () => method(workspace, ticket) : undefined), refreshSetup: true, refreshJobs: target.action !== 'restore' };
     }
     if (target.kind === 'ticket-import') {
-      // POST api/tickets/<ws>/<ticket>/import with {}: the issue read of the ticket key
-      // (DashboardIssues.import); its answer {ticket, title, request, images} fills the New
-      // ticket form. Nothing is stored and no page is told; none without the issue read.
+      // POST api/tickets/<ws>/<ticket>/import with {}: Fill, the issue read of the ticket key
+      // (DashboardIssues.import); its answer {ticket, title, request, images} is the New ticket
+      // form's preview. Nothing is stored and no page is told. With {refresh: true, sha256}: the
+      // Refresh of the ticket's Jira plan over that version (Setup.refreshPlan), {changed, sha256,
+      // jira_points}; only a change reaches every page. None without the issue read.
       const key = jobKey(target.workspace, target.ticket);
       const read = issues;
       if (key === undefined || read === undefined) {
         return undefined;
       }
-      return { ...setupBody('ticket-import'), call: (data) => (BODIES['ticket-import'].schema.safeParse(data).success ? () => read.import(...key) : undefined) };
+      return {
+        ...setupBody('ticket-import'),
+        call: (data) => {
+          const parsed = BODIES['ticket-import'].schema.safeParse(data);
+          if (!parsed.success) {
+            return undefined;
+          }
+          if (!('refresh' in parsed.data)) {
+            return () => read.import(...key);
+          }
+          const { sha256 } = parsed.data;
+          return async () => {
+            const result = await setup.refreshPlan(...key, sha256);
+            if (result.changed) {
+              feed.changed({ workspaces: true, tickets: 'all' });
+            }
+            return result;
+          };
+        },
+      };
     }
     if (target.kind === 'ticket-owner') {
       // Setup.setTicketOwner: the names, a live job and a missing Task file refused as the other

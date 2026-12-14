@@ -321,18 +321,31 @@ const approvalPolicyFields = { mode: z.enum(APPROVAL_MODES).optional() };
 export const APPROVAL_POLICY_FIELDS = Object.keys(approvalPolicyFields) as ReadonlyArray<keyof typeof approvalPolicyFields>;
 const approvalPolicySchema = z.strictObject(approvalPolicyFields);
 
+// The plan source, set by a workspace overlay's planning.request and merged onto the template's
+// request stage: planner (the default, also when omitted: a planner session writes the Task) or
+// jira (New ticket saves a local copy of the Jira issue as the Task, src/setup-ticket.ts, and its
+// Refresh reads the issue again). src/planning-source.ts reads it.
+export const REQUEST_STAGE = 'request';
+export const PLANNING_SOURCES = ['planner', 'jira'] as const;
+export type PlanningSource = (typeof PLANNING_SOURCES)[number];
+export const DEFAULT_PLANNING_SOURCE: PlanningSource = 'planner';
+const requestPolicyFields = { planning_source: z.enum(PLANNING_SOURCES).optional() };
+export const REQUEST_POLICY_FIELDS = Object.keys(requestPolicyFields) as ReadonlyArray<keyof typeof requestPolicyFields>;
+const requestPolicySchema = z.strictObject(requestPolicyFields);
+
 // The policy fields each planning stage may carry once an overlay merged them in; any other stage
 // carries none.
 const STAGE_POLICY_FIELDS: Readonly<Record<string, readonly string[]>> = {
-  [TASK_CHECK_STAGE]: TASK_CHECK_POLICY_FIELDS, [PLAN_REVISION_STAGE]: PLAN_REVISION_POLICY_FIELDS, [APPROVAL_STAGE]: APPROVAL_POLICY_FIELDS,
+  [TASK_CHECK_STAGE]: TASK_CHECK_POLICY_FIELDS, [PLAN_REVISION_STAGE]: PLAN_REVISION_POLICY_FIELDS, [APPROVAL_STAGE]: APPROVAL_POLICY_FIELDS, [REQUEST_STAGE]: REQUEST_POLICY_FIELDS,
 };
-const ALL_POLICY_FIELDS = [...new Set([...TASK_CHECK_POLICY_FIELDS, ...PLAN_REVISION_POLICY_FIELDS, ...APPROVAL_POLICY_FIELDS])];
+const ALL_POLICY_FIELDS = [...new Set([...TASK_CHECK_POLICY_FIELDS, ...PLAN_REVISION_POLICY_FIELDS, ...APPROVAL_POLICY_FIELDS, ...REQUEST_POLICY_FIELDS])];
 
-// An effective planning stage: a declared one, and on the task_check, plan_revision and approval
-// stages alone the policy fields the overlay merged in (each elsewhere an unknown field; the plan
-// revision's executor Codex only).
+// An effective planning stage: a declared one, and on the task_check, plan_revision, approval and
+// request stages alone the policy fields the overlay merged in (each elsewhere an unknown field; the
+// plan revision's executor Codex only).
 const effectiveStageSchema = stageSchema.extend({
   ...taskCheckPolicyFields, model: planRevisionPolicyFields.model, effort: planRevisionPolicyFields.effort, rounds: planRevisionPolicyFields.rounds, mode: approvalPolicyFields.mode,
+  planning_source: requestPolicyFields.planning_source,
 })
   .superRefine((value, context) => {
     const allowed = Object.hasOwn(STAGE_POLICY_FIELDS, value.id) ? STAGE_POLICY_FIELDS[value.id]! : [];
@@ -350,7 +363,7 @@ export type Planning = z.output<ReturnType<typeof planningOf<typeof effectiveSta
 
 // The fields only a template may hold, by their path; an overlay's are refused as template-only
 // (src/workflow.ts): planning's own fields, beside the plan check's policy, the plan revision's
-// patch and the plan approval's mode an overlay may set.
+// patch, the plan approval's mode and the plan source an overlay may set.
 export const TEMPLATE_ONLY_FIELDS: readonly string[] = ['planning.note', 'planning.stages'];
 
 export const templateSchema = z.strictObject({
@@ -370,15 +383,17 @@ export const overlaySchema = z.strictObject({
   schema_version: z.literal(1),
   extends: id,
   bindings: bindings.optional(),
-  planning: z.strictObject({ task_check: taskCheckPolicySchema.optional(), plan_revision: planRevisionPolicySchema.optional(), approval: approvalPolicySchema.optional() }).optional(),
+  planning: z.strictObject({
+    task_check: taskCheckPolicySchema.optional(), plan_revision: planRevisionPolicySchema.optional(), approval: approvalPolicySchema.optional(), request: requestPolicySchema.optional(),
+  }).optional(),
   steps: z.record(id, patch).optional(),
   insert_after: z.array(z.strictObject({ after: id, step: stepSchema })).optional(),
 });
 
 // The effective workflow (a template with its overlay and a Task's overrides merged, or a job's
 // snapshot read back): the template's shape, with the plan check's policy allowed on the task_check
-// planning stage alone, the plan revision's patch on the plan_revision stage alone and the plan
-// approval's mode on the approval stage alone.
+// planning stage alone, the plan revision's patch on the plan_revision stage alone, the plan
+// approval's mode on the approval stage alone and the plan source on the request stage alone.
 export const effectiveWorkflowSchema = templateSchema.extend({ planning: planningOf(effectiveStageSchema).optional() });
 
 const workflowFileSchema = z.xor([templateSchema, overlaySchema]);
@@ -390,6 +405,12 @@ export type Template = z.output<typeof effectiveWorkflowSchema>;
 // stage states none or the workflow has no approval stage.
 export function approvalMode(workflow: Template): ApprovalMode {
   return workflow.planning?.stages.find((stage) => stage.id === APPROVAL_STAGE)?.mode ?? DEFAULT_APPROVAL_MODE;
+}
+
+// The plan source in a workflow: its request stage's planning_source; planner when the stage states
+// none or the workflow has no request stage.
+export function planningSource(workflow: Template): PlanningSource {
+  return workflow.planning?.stages.find((stage) => stage.id === REQUEST_STAGE)?.planning_source ?? DEFAULT_PLANNING_SOURCE;
 }
 
 // The JSON Schema (Draft 2020-12) of a workflow file's input, template or overlay.

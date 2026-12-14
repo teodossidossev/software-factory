@@ -24,6 +24,7 @@ import {
   capQuestion, type CodexCheckSettings, combinedCounts, coordinatorQuestions, droppedProtected, protectedLines, REVISION_SCHEMA, revisionQuestion, REVISION_TOOLS_SENTENCE, type RevisionCheckout, revisionFindings, revisionOutput, revisionPrompt, type RevisionRun, runRevision,
 } from '../src/task-check-codex.js';
 import { TASK_DIR } from '../src/task-file.js';
+import { renderJiraPlan, SNAPSHOT_CLOSE, SNAPSHOT_OPEN } from '../src/jira-plan.js';
 
 let temp: string;
 
@@ -279,6 +280,21 @@ test('protected lines: a decisions section, quotations, approvals, waivers and g
   const kept = await runRevision(r.run, r.settings, { findBwrap: bwrap, runCodex: fakeCodex(r, () => answered({ task: added })) });
   assert.deepEqual(kept, { ok: true, task: added, tokens });
   assert.equal(r.removed(), 2);
+});
+
+test('runRevision keeps a Jira plan\'s snapshot intact: a revision that changes the copied issue, drops a delimiter or the estimate\'s points is not staged; one that edits only the local notes is', async () => {
+  const task = `${renderJiraPlan('R-1', 'example.atlassian.net', 'main', { title: 'Revise me', request: 'The issue.\n', jira_points: { issue: 'R-1', raw: 4, points: 5 } })}\n## Notes\n\nChange the README.\n`;
+  const r = await rig('jira-snapshot', { task });
+  const refusal = { ok: false, kind: 'failed', error: 'The revision is not a usable Task file: Restore the last imported Jira fields and try again.', tokens };
+  for (const altered of [task.replace('The issue.', 'The issue, revised.'), task.replace(`${SNAPSHOT_CLOSE}\n`, ''), task.replace(`${SNAPSHOT_OPEN}\nThe issue.`, 'The issue.')]) {
+    assert.notEqual(altered, task);
+    assert.deepEqual(await runRevision(r.run, r.settings, { findBwrap: bwrap, runCodex: fakeCodex(r, () => answered({ task: altered })) }), refusal, altered);
+  }
+  // The answer's own front matter never counts: the saved one, with its estimate and points, is kept.
+  const intact = task.replace('Change the README.', 'Change the README, line 3 of README.md.');
+  const body = intact.replace('points: 5\n', '');
+  assert.deepEqual(await runRevision(r.run, r.settings, { findBwrap: bwrap, runCodex: fakeCodex(r, () => answered({ task: body })) }), { ok: true, task: intact, tokens });
+  assert.equal(r.removed(), 4);
 });
 
 test('codexSettings are the gate\'s whatever SF_TASK_CHECK_CODEX says: with the Codex check off the checks have none, the revision has them (900000 ms by default)', () => {

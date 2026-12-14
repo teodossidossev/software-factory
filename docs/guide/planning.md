@@ -282,6 +282,39 @@ Refer to an image the Task needs with plain Markdown, the path relative to the T
 `![the export dialog after the error](APP-12/1.png)`. Only the images the Task file refers to go to
 the job; every agent of the job (Implementer, reviewers, Task check) sees them.
 
+### A Jira issue as the plan
+
+A workspace can take its plans from Jira instead of a planner session. Opt in with the workspace's
+workflow overlay (`workflows/<workspace>.yaml` in the settings folder) and an `issue_import` that is
+on in `workspaces.json` ([Configuration](configuration.md)):
+
+```yaml
+schema_version: 1
+extends: classic
+planning:
+  request:
+    planning_source: jira   # planner, the default, when omitted
+```
+
+The Workflow page shows the source in the Request stage's details. If the overlay does not load,
+the workspace plans with a planner session and the New ticket form says why.
+
+In such a workspace, **New ticket** needs only the issue key: **Fill from the issue** shows the
+issue as a read-only preview, and **Create the ticket** reads the issue again and saves it as the
+Task file, then opens its page. The Task keeps the issue's text between two
+`<!-- sf:jira-snapshot -->` lines and records its source, its revision and a hash of the copied
+part, with the Jira estimate and its points. You may add notes after the copied part, other front
+matter and images; a Save that changes the copied part, the title, the estimate or its points is
+refused (`jira_plan_conflict`: restore the last imported Jira fields and try again).
+
+To take the issue's changes, press **Refresh** on the ticket's Jira source card, or run
+`sf plan refresh <workspace> <ticket>`. It prints `Jira plan refreshed.` or `Jira plan unchanged.`.
+A change is a new revision: your notes and images stay, and the plan check and your approval start
+over. Refresh refuses while a job of the ticket runs, when the workspace's Jira site is no longer
+the saved one, and on a Task without a saved Jira source. With unsaved edits on the page, Refresh
+keeps your text, shows the refreshed file in Preview and turns Save off: copy your edits, then
+Reload.
+
 ## 4. Writing the Task file by hand
 
 The Task file is a plain Markdown file; write it with any editor, in the checkout:

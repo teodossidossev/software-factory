@@ -267,7 +267,9 @@ export type SetupCall = ['saveTask', string, string, string, string] | ['addWork
   // A ticket's images (SF-064): the upload's bytes as hex and its name (null without one).
   | ['addAttachment', string, string, string, string | null] | ['removeAttachment', string, string, string]
   // Approve plan: the revision's sha256 as the page sent it; with points (SF-379), the proposal id too.
-  | ['approvePlan', string, string, string | undefined] | ['approvePlan', string, string, string | undefined, string];
+  | ['approvePlan', string, string, string | undefined] | ['approvePlan', string, string, string | undefined, string]
+  // Refresh of a Jira plan: the sha256 the page sent.
+  | ['refreshPlan', string, string, string | undefined];
 
 export interface FakeSetup extends DashboardSetup {
   rows: { workspaces: WorkspaceRow[]; tickets: TicketRow[]; archived: ArchivedRow[]; jobDependencies: JobDependencies[]; chains: ChainRow[] };
@@ -291,7 +293,10 @@ export interface FakeSetup extends DashboardSetup {
 }
 
 export function workspaceRow(name: string, path = `/srv/${name}`, liveJobs = 0, handoff: WorkspaceRow['handoff'] = null): WorkspaceRow {
-  return { name, path, liveJobs, problem: null, handoff, color: workspaceColor(name), app: name, description: null, derived_description: null, digest: { track: false, my_work: false } };
+  return {
+    name, path, liveJobs, problem: null, handoff, color: workspaceColor(name), app: name, description: null, derived_description: null, digest: { track: false, my_work: false },
+    planning_source: 'planner', planning_problem: null,
+  };
 }
 
 export function ticketRow(workspace: string, ticket: string, title = `Ticket ${ticket}`, draft = true, job: TicketRow['job'] = null): TicketRow {
@@ -345,6 +350,10 @@ export function fakeSetup(workspaces: WorkspaceRow[] = [], tickets: TicketRow[] 
     // Approve plan: recorded, the proposal id only when given; by default the sha256 given (else the active text's), now, recorded.
     approvePlan: async (workspace, ticket, sha256, proposalId) => reply(proposalId === undefined ? ['approvePlan', workspace, ticket, sha256] : ['approvePlan', workspace, ticket, sha256, proposalId], {
       sha256: sha256 ?? taskSha256(fake.texts.get(`${workspace}/${ticket}`) ?? ''), approved_at: new Date().toISOString(), recorded: true,
+    }),
+    // Refresh: recorded; by default unchanged, over the active text.
+    refreshPlan: async (workspace, ticket, sha256) => reply(['refreshPlan', workspace, ticket, sha256], {
+      changed: false, sha256: sha256 ?? taskSha256(fake.texts.get(`${workspace}/${ticket}`) ?? ''), jira_points: null,
     }),
     taskTitle: async (workspace, ticket) => /^title: (.*)$/m.exec(fake.texts.get(`${workspace}/${ticket}`) ?? '')?.[1] ?? null,
     workspaces: async () => fake.rows.workspaces,

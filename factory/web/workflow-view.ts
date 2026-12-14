@@ -289,7 +289,7 @@ const WF_STAGE_SETTINGS: Readonly<Record<string, string>> = { 'plan_revision.rou
 // A planning stage's settings: the plan check's policy for the workspace and its rules, then each
 // setting the stage reads with its value and source where the page knows it, else the code that
 // reads it; the plan revision's without its policy "off in this workspace"; the plan approval's mode
-// with its source.
+// and the plan source, each with its source.
 function wfStageSettings(shown: WfShown, stage: WorkflowViewPlanningStage): Array<[string, string]> {
   const rows: Array<[string, string]> = stage.policy === null ? [] : [...wpPolicyRows(stage.policy), ...wfCheckRules(stage, shown)];
   if (stage.revision_policy !== null) {
@@ -297,6 +297,9 @@ function wfStageSettings(shown: WfShown, stage: WorkflowViewPlanningStage): Arra
   }
   if (stage.approval_mode !== null) {
     rows.push(['Approval mode', wpPolicyText(stage.approval_mode, 'advisory')]);
+  }
+  if (stage.planning_source !== null) {
+    rows.push(['Plan source', wpPolicyText(stage.planning_source, 'planner', (value) => (value === 'jira' ? 'a Jira issue' : 'a planner session'))]);
   }
   for (const setting of stage.settings) {
     if (stage.policy !== null && (WF_POLICY_SETTINGS.has(setting.name) || setting.name.startsWith('check:'))) {

@@ -968,6 +968,51 @@ test('workflow client: the plan approval\'s details show its mode and where it c
   }
 });
 
+test('workflow client: the Request details show the plan source and where it comes from: a planner session by default, the overlay\'s source otherwise; no other stage shows it and the canvas names no source', async () => {
+  const config = await mkdtemp(join(tmpdir(), 'sf-workflow-source-'));
+  try {
+    await saveRegistry({ workspaces: { app: { read_checkout: '/srv/app' } } }, config);
+    await mkdir(join(config, 'workflows'));
+    const settings = loadConfig({ HOME: config, SF_STATE_DIR: join(config, 'state') });
+    const shown = async (text: string | null): Promise<{ rows: Record<string, string>; source: unknown; others: string[]; canvas: string }> => {
+      if (text === null) {
+        await rm(join(config, 'workflows', 'app.yaml'), { force: true });
+      } else {
+        await writeFile(join(config, 'workflows', 'app.yaml'), text);
+      }
+      const data = await readWorkflowView('app', config, false, settings);
+      assert.ok(data?.selection?.state === 'ok');
+      const stages = data.selection.planning!.stages;
+      const page = await openWorkflow(data.selection);
+      const canvas = shownText(root(page).querySelector('.wp-band')!);
+      const others = stages.filter((stage) => stage.id !== 'request' && railKeys(page).includes(`plan:${stage.id}`)).filter((stage) => {
+        stepButton(page, `plan:${stage.id}`).click();
+        return Object.hasOwn(settingRows(page), 'Plan source');
+      }).map((stage) => stage.id);
+      stepButton(page, 'plan:request').click();
+      return { rows: settingRows(page), source: stages.find((stage) => stage.id === 'request')!.planning_source, others, canvas };
+    };
+    const overlay = (body: string): string => `schema_version: 1\nextends: classic\nplanning:\n${body}`;
+    const cases: Array<[string | null, string, unknown]> = [
+      [null, 'a planner session (inherited from the default)', { value: 'planner', from: 'default', setting: null }],
+      [overlay('  request: {}\n'), 'a planner session (inherited from the default)', { value: 'planner', from: 'default', setting: null }],
+      [overlay('  request: {planning_source: planner}\n'), 'a planner session (Workspace overlay)', { value: 'planner', from: 'overlay', setting: null }],
+      [overlay('  request: {planning_source: jira}\n'), 'a Jira issue (Workspace overlay)', { value: 'jira', from: 'overlay', setting: null }],
+    ];
+    for (const [text, label, source] of cases) {
+      const view = await shown(text);
+      assert.equal(view.rows['Plan source'], label, String(text));
+      assert.deepEqual(view.source, source, String(text));
+      assert.deepEqual(view.others, [], String(text));
+      for (const name of ['Workspace overlay', 'planning.request', 'planning_source', 'Plan source', 'inherited from the default']) {
+        assert.ok(!view.canvas.includes(name), `${name}: ${String(text)}`);
+      }
+    }
+  } finally {
+    await rm(config, { recursive: true, force: true });
+  }
+});
+
 test('workflow client: a workflow without planning has no Planning band and no Start rule', async () => {
   const page = await openWorkflow();
   assert.deepEqual((root(page).querySelector('.wp-railcard')!.children as FakeElement[]).map((node) => node.getAttribute('aria-label')), ['The job']);

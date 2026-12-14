@@ -17,13 +17,16 @@ import type { DashboardIssues } from '../src/dashboard.js';
 import { startDashboard } from '../src/dashboard.js';
 import { FactoryError } from '../src/errors.js';
 import type { ExclusiveScope } from '../src/execution.js';
-import { type ImportedIssue, ISSUE_ALLOWED_TOOLS, issueEstimate, issuePrompt, jiraPointsOf, readResults } from '../src/issue-import.js';
-import { JobStore } from '../src/jobs.js';
+import { type ImportedIssue, importIssue, ISSUE_ALLOWED_TOOLS, issueEstimate, issuePrompt, jiraPointsOf, readResults } from '../src/issue-import.js';
+import { type Job, JobStore } from '../src/jobs.js';
+import { readJiraPlan } from '../src/jira-plan.js';
+import { type IssueImporter, issueImporter, type PlanExpectation } from '../src/planning-source.js';
 import { editedEntry, parseRegistry, resolveWorkspace, saveRegistry, workspaceIssueImport } from '../src/registry.js';
-import { Setup } from '../src/setup.js';
+import { requestFile, Setup } from '../src/setup.js';
+import { TicketHistory } from '../src/ticket-history.js';
 import { DRAFT_MARKER, DRAFT_NOTE, draftContent, jiraTaskPoints, MAX_TASK_BYTES, readJiraEstimate, taskSha256, writeTask, writeTaskWithText } from '../src/task-file.js';
 import { readWorkspaceEngine } from '../src/workspace-engine.js';
-import { act, fakeActions, fetchRaw, type Reply } from './support/dashboard-client.js';
+import { act, fakeActions, fakeSetup, fetchRaw, openStream, type Reply } from './support/dashboard-client.js';
 import { call, type Env, newEnv, newRepo, probeLog, readyCheck, serve, stop } from './support/harness.js';
 
 const SITE = 'example.atlassian.net';
@@ -39,6 +42,7 @@ const REFUSALS: Array<[string, number]> = [
 ];
 
 const parsed = (reply: Reply): any => JSON.parse(reply.body);
+const IMPORT_SHAPE = 'ticket-import expects {} | {"refresh": true, "sha256": <64 lowercase hexadecimal digits>}; no other keys, no null.';
 
 // A DashboardIssues that records its calls and answers IMPORTED, or throws refusal when set.
 function fakeIssues(): DashboardIssues & { calls: Array<[string, string]>; refusal: FactoryError | undefined } {
@@ -70,7 +74,7 @@ test('in process: the route answers the read, refuses a body and a GET, gives ea
       issues.calls.length = 0;
       // A body with a key: refused before any call.
       const body = await act(base, PATH, { x: 1 });
-      assert.deepEqual([body.status, parsed(body)], [400, { ok: false, error: { code: 'invalid_body', message: 'ticket-import expects {}; no other keys, no null.' } }]);
+      assert.deepEqual([body.status, parsed(body)], [400, { ok: false, error: { code: 'invalid_body', message: IMPORT_SHAPE } }]);
       // POST only.
       const get = await fetchRaw(new URL(PATH, base));
       assert.deepEqual([get.status, get.headers.allow], [405, 'POST']);
@@ -513,7 +517,7 @@ test('sf serve: Create writes the estimate into a workflow skeleton; write_task 
     assert.deepEqual([classic.status, parsed(classic).error], [400, { code: 'invalid_content', message: 'Workspace "plain" runs the classic engine, which takes no Jira estimate.' }]);
     const other = await create(ticketBody('app', 'ABC-5', { jira_points: { issue: 'ABC-6', raw: 4 } }));
     assert.deepEqual([other.status, parsed(other).error], [400, { code: 'invalid_content', message: 'The Jira estimate must be a positive number read from ABC-5 itself.' }]);
-    const shape = 'ticket-new expects {"workspace": string, "ticket": string, "title": string, "request": string, "owner"?: "chatgpt" | "claude_code", "jira_points"?: {"issue": string, "raw": number}}; no other keys, no null.';
+    const shape = 'ticket-new expects {"workspace": string, "ticket": string, "title": string, "request": string, "owner"?: "chatgpt" | "claude_code", "jira_points"?: {"issue": string, "raw": number}, "planning_source"?: "planner" | "jira"}; no other keys, no null.';
     const bodies: Array<[unknown, string?]> = [
       [ticketBody('app', 'ABC-7', { jira_points: { issue: 'ABC-7', raw: 4, points: 5 } })],
       [ticketBody('app', 'ABC-7', { jira_points: { issue: 'ABC-7' } })],
@@ -685,5 +689,366 @@ test('readJiraEstimate: one comment of the ticket in the leading front matter wi
   ];
   for (const content of none) {
     assert.equal(readJiraEstimate(content, 'ABC-1'), undefined, content);
+  }
+});
+
+test('the plan read (issueImporter.plan): the estimate on the classic engine too, from the approved reads; a saved site that differs, or settings other than the caller read, are refused before any session; Fill on the classic engine reads none', async () => {
+  const env = await newEnv('plan-read-classic');
+  const repo = await newRepo(env, 'plan-read-classic-app', false);
+  const allow = await hookScript(env, 'allow.sh', 'cat > /dev/null');
+  await saveRegistry({ workspaces: { app: { read_checkout: repo, issue_import: { on: true, prefixes: ['ABC'], site: SITE, hook: allow } } } }, env.config);
+  const prompts: string[] = [];
+  const session = (async (prompt, options, structured) => {
+    prompts.push(prompt);
+    const input = { hook_event_name: 'PreToolUse', tool_name: 'mcp__atlassian__getJiraIssue', tool_input: { cloudId: SITE, issueIdOrKey: KEY, fields: ['*all'], expand: 'names' }, tool_use_id: 't1', session_id: 's', transcript_path: '', cwd: '' };
+    await structured.hooks!.PreToolUse![0]!.hooks[0]!(input as never, 't1', { signal: new AbortController().signal });
+    await options.onMessage?.({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: JSON.stringify(jiraIssue({ [SP]: 4 })) }] } } as never);
+    return { ok: true, output: { found: true, problem: '', title: 'Export', description: 'Do it.', comments: [], attachments: [] }, costUsd: null, model: null, startedAt: 'a', endedAt: 'b' };
+  }) as NonNullable<Parameters<typeof importIssue>[2]['session']>;
+  const read: typeof importIssue = (workspace, key, options) => importIssue(workspace, key, { ...options, session });
+  const importer = issueImporter({ configDir: env.config, claudePath: undefined, model: undefined }, read);
+  const saved = process.env.SF_STATE_DIR;
+  process.env.SF_STATE_DIR = env.state;
+  try {
+    assert.deepEqual((await importer.plan('app', KEY)).jira_points, { issue: KEY, raw: 4, points: 5 });
+    const settings = { prefixes: ['ABC'], site: SITE, hook: allow };
+    assert.deepEqual((await importer.plan('app', KEY, { site: SITE, settings })).jira_points, { issue: KEY, raw: 4, points: 5 });
+    assert.equal(Object.hasOwn(await importer.import('app', KEY), 'jira_points'), false);
+    assert.deepEqual(prompts, [issuePrompt(KEY, SITE, true), issuePrompt(KEY, SITE, true), issuePrompt(KEY, SITE, false)]);
+    await assert.rejects(importer.plan('app', KEY, { site: 'other.atlassian.net' }), (error: unknown) => error instanceof FactoryError && error.code === 'issue_import_refused' && error.message === 'The configured Jira site differs from the saved source.');
+    // Settings other than the ones the caller read (each of prefixes, site, hook and points_field): refused before any session.
+    for (const other of [{ ...settings, prefixes: ['ABC', 'XYZ'] }, { ...settings, site: 'other.atlassian.net' }, { ...settings, hook: '/srv/other-hook' }, { ...settings, points_field: 'customfield_1' }]) {
+      await assert.rejects(importer.plan('app', KEY, { settings: other }), (error: unknown) => error instanceof FactoryError && error.code === 'issue_import_refused' && error.message === 'The issue_import settings in workspaces.json changed while the issue was read; try again.', JSON.stringify(other));
+    }
+    assert.equal(prompts.length, 3);
+  } finally {
+    if (saved === undefined) {
+      delete process.env.SF_STATE_DIR;
+    } else {
+      process.env.SF_STATE_DIR = saved;
+    }
+  }
+});
+
+// ---------- A Jira issue as the plan: Create and Refresh through the real Setup ----------
+
+// A plan importer that answers each key's issue (by default the key's own), records its calls
+// (workspace, key, the expected settings' site) and each call's expectation, and refuses with
+// refusal; gate, when set, holds the read until it resolves.
+function fakePlans(): IssueImporter & {
+  issues: Map<string, ImportedIssue>; calls: Array<[string, string, string | undefined]>; expected: PlanExpectation[]; refusal: FactoryError | undefined; gate: Promise<void> | undefined; reading: (() => void) | undefined;
+} {
+  const fake = {
+    issues: new Map<string, ImportedIssue>(),
+    calls: [] as Array<[string, string, string | undefined]>,
+    expected: [] as PlanExpectation[],
+    refusal: undefined as FactoryError | undefined,
+    gate: undefined as Promise<void> | undefined,
+    import: async (): Promise<ImportedIssue> => assert.fail('Fill is not a plan read'),
+    // Called when a read starts, before the gate.
+    reading: undefined as (() => void) | undefined,
+    async plan(workspace: string, ticket: string, expected: PlanExpectation = {}): Promise<ImportedIssue> {
+      fake.calls.push([workspace, ticket, expected.settings?.site]);
+      fake.expected.push(expected);
+      fake.reading?.();
+      await fake.gate;
+      if (fake.refusal !== undefined) {
+        throw fake.refusal;
+      }
+      return fake.issues.get(ticket) ?? { ticket, title: 'Export the report', request: `The issue ${ticket}.\n`, images: [], jira_points: { issue: ticket, raw: 4, points: 5 } };
+    },
+  };
+  return fake;
+}
+
+const coded = (code: string, message?: string) => (error: unknown): boolean => error instanceof FactoryError && error.code === code && (message === undefined || error.message === message);
+const jiraJob = (workspace: string, ticket: string, state: Job['state']): Job => ({
+  workspace, ticket, branch: `${ticket}-x`, base: 'main', continues: null, builds_on: null, builds_on_commit: null, base_commit: null, target_commit: null, worktree: null, prepared_commit: null,
+  mr_attempts: 0, mr_conflict_turn: false, fixes: 0, gate_fixes: 0, gate_tokens: 0, state, iteration: 0, session_id: null, mr: null, created_at: '2026-12-14T10:00:00.000Z', updated_at: '2026-12-14T10:00:00.000Z',
+});
+
+// Two workspaces whose plans come from Jira, app on the classic engine and flow on the workflow
+// engine, through one real Setup with the fake plan importer, the history and a counted queue lock.
+async function jiraRig(name: string) {
+  const env = await newEnv(name);
+  const repos = { app: await newRepo(env, `${name}-app`, false), flow: await newRepo(env, `${name}-flow`, false) };
+  const issueImport = { on: true, prefixes: ['ABC'], site: SITE, hook: '/srv/hook' };
+  const register = async (extra: Record<string, unknown> = {}): Promise<void> => saveRegistry({
+    workspaces: { app: { read_checkout: repos.app, issue_import: issueImport, ...extra }, flow: { read_checkout: repos.flow, issue_import: issueImport } },
+  }, env.config);
+  await register();
+  await mkdir(join(env.config, 'workflows'), { recursive: true });
+  const source = async (workspace: string, value: string): Promise<void> => writeFile(join(env.config, 'workflows', `${workspace}.yaml`), `schema_version: 1\nextends: classic\nplanning:\n  request:\n    planning_source: ${value}\n`);
+  await source('app', 'jira');
+  await source('flow', 'jira');
+  await putEngine(env.state, 'flow', 'workflow');
+  const jobs = new JobStore(env.state);
+  const history = new TicketHistory(env.state);
+  const importer = fakePlans();
+  const locks: string[] = [];
+  // A Create or Refresh calls gate.entered and waits on gate.exclusive (each when set) before it
+  // takes the Execution's lock.
+  const gate = { exclusive: undefined as Promise<void> | undefined, entered: undefined as (() => void) | undefined };
+  const setup = new Setup({
+    configDir: env.config, jobs, history, importer,
+    exclusive: async (work) => {
+      gate.entered?.();
+      await gate.exclusive;
+      return work(NO_RETIREMENT);
+    },
+    withTicket: async (workspace, ticket, work) => {
+      locks.push(`${workspace}/${ticket}`);
+      return work();
+    },
+  });
+  const path = (workspace: 'app' | 'flow', ticket: string): string => join(repos[workspace], '.software-factory', `${ticket}.md`);
+  return { env, repos, register, source, jobs, history, importer, locks, gate, setup, path };
+}
+
+test('planner Create: a workspace switched to Jira while the Create waits for the Execution\'s lock refuses it (invalid_content), with or without a planner intent, and writes nothing', async () => {
+  const r = await jiraRig('planner-create-switch');
+  await r.source('app', 'planner');
+  for (const intent of [{ planning_source: 'planner' as const }, {}]) {
+    let release!: () => void;
+    r.gate.exclusive = new Promise((resolve) => {
+      release = resolve;
+    });
+    const entered = new Promise<void>((resolve) => {
+      r.gate.entered = resolve;
+    });
+    const waiting = r.setup.createTicket({ workspace: 'app', ticket: 'ABC-7', title: 'Planned', request: 'By hand.', ...intent });
+    // The Create has passed its first source check and waits for the lock when the workspace switches.
+    await entered;
+    r.gate.entered = undefined;
+    await r.source('app', 'jira');
+    release();
+    await assert.rejects(waiting, coded('invalid_content', 'Workspace "app" takes its plans from a Jira issue, not from a planner session; reload the page.'));
+    r.gate.exclusive = undefined;
+    assert.equal(existsSync(r.path('app', 'ABC-7')), false);
+    assert.equal(existsSync(requestFile(r.env.state, 'app', 'ABC-7')), false);
+    assert.equal(existsSync(requestFile(r.env.state, 'app', 'ABC-7', 'owner')), false);
+    assert.deepEqual(await r.history.read('app', 'ABC-7'), []);
+    await r.source('app', 'planner');
+  }
+  // Unswitched, the same Create writes the skeleton.
+  assert.equal((await r.setup.createTicket({ workspace: 'app', ticket: 'ABC-7', title: 'Planned', request: 'By hand.' })).planning_source, 'planner');
+  assert.deepEqual(r.importer.calls, []);
+});
+
+test('Jira Create on both engines: the issue read afresh, the form\'s title, request and estimate ignored, the plan written once with its estimate, the owner kept and no request; key precedence, refusals and an invalid workflow', async () => {
+  const r = await jiraRig('jira-create');
+  for (const workspace of ['app', 'flow'] as const) {
+    const created = await r.setup.createTicket({ workspace, ticket: 'ABC-1', title: 'Form title', request: 'Form words.', owner: 'claude_code', jira_points: { issue: 'ABC-1', raw: 99 }, planning_source: 'jira' });
+    assert.deepEqual(created, { workspace, ticket: 'ABC-1', path: '.software-factory/ABC-1.md', base: 'main', planning_source: 'jira' });
+    const text = await readFile(r.path(workspace, 'ABC-1'), 'utf8');
+    const plan = readJiraPlan(text, 'ABC-1')!;
+    assert.deepEqual([plan.source, plan.title, plan.estimate, plan.points], [`https://${SITE}/browse/ABC-1`, 'title: "Export the report"', '# Jira estimate ABC-1: 4', 'points: 5']);
+    assert.ok(text.includes('The issue ABC-1.') && !text.includes('Form'), text);
+    assert.equal(await readFile(requestFile(r.env.state, workspace, 'ABC-1', 'owner'), 'utf8'), 'claude_code');
+    assert.equal(existsSync(requestFile(r.env.state, workspace, 'ABC-1')), false);
+    assert.deepEqual((await r.history.read(workspace, 'ABC-1')).map((event) => [event.kind, event.by, event.sha256]), [['created', 'you', taskSha256(text)]]);
+    // A second Create of the key reads the issue again, then refuses: the file stays.
+    await assert.rejects(r.setup.createTicket({ workspace, ticket: 'ABC-1', title: '', request: '' }), coded('ticket_exists'));
+    assert.equal(await readFile(r.path(workspace, 'ABC-1'), 'utf8'), text);
+  }
+  assert.deepEqual(r.importer.calls, [['app', 'ABC-1', SITE], ['app', 'ABC-1', SITE], ['flow', 'ABC-1', SITE], ['flow', 'ABC-1', SITE]]);
+  // Without an intent the workspace's source decides; an issue above 13 points gets the split advice, owner chatgpt.
+  r.importer.issues.set('ABC-2', { ticket: 'ABC-2', title: 'Big', request: 'Big.\n', images: [], jira_points: { issue: 'ABC-2', raw: 21 } });
+  await r.setup.createTicket({ workspace: 'app', ticket: 'ABC-2', title: '', request: '' });
+  assert.ok((await readFile(r.path('app', 'ABC-2'), 'utf8')).endsWith(`<!-- /sf:jira-snapshot -->\n\nSplit this ticket because its Jira estimate of 21 points exceeds 13.\n`));
+  assert.equal(await readFile(requestFile(r.env.state, 'app', 'ABC-2', 'owner'), 'utf8'), 'chatgpt');
+  // Key precedence: the workspace name, then the issue key, before any read; a planner intent is refused.
+  r.importer.calls.length = 0;
+  await assert.rejects(r.setup.createTicket({ workspace: 'App!', ticket: 'abc', title: '', request: '' }), coded('invalid_name'));
+  await assert.rejects(r.setup.createTicket({ workspace: 'app', ticket: 'abc-1', title: 'T', request: 'R' }), coded('issue_key_invalid', '"abc-1" is not an issue key such as ABC-123.'));
+  await assert.rejects(r.setup.createTicket({ workspace: 'app', ticket: 'ABC-3', title: 'T', request: 'R', planning_source: 'planner' }), coded('invalid_content'));
+  assert.deepEqual(r.importer.calls, []);
+  // A refusing importer and a disabled issue read: nothing written.
+  r.importer.refusal = new FactoryError('issue_import_refused', 'Not allowed by your Atlassian allowlist: ABC-3.');
+  await assert.rejects(r.setup.createTicket({ workspace: 'app', ticket: 'ABC-3', title: '', request: '' }), coded('issue_import_refused'));
+  r.importer.refusal = undefined;
+  await r.register({ issue_import: { ...{ on: false, prefixes: ['ABC'], site: SITE, hook: '/srv/hook' } } });
+  await assert.rejects(r.setup.createTicket({ workspace: 'app', ticket: 'ABC-3', title: '', request: '' }), coded('issue_import_off'));
+  assert.equal(existsSync(r.path('app', 'ABC-3')), false);
+  await r.register();
+  // An invalid workflow: the rows say planner with the diagnostics; a planner Create works, an explicit Jira Create is refused with them.
+  await writeFile(join(r.env.config, 'workflows', 'app.yaml'), 'schema_version: 1\nextends: classic\nplanning:\n  request:\n    planning_source: email\n');
+  const row = (await r.setup.workspaces()).find((each) => each.name === 'app')!;
+  assert.equal(row.planning_source, 'planner');
+  assert.match(row.planning_problem!, /^workflows\/app\.yaml:5:5: planning\.request\.planning_source: Expected "planner" or "jira"\.$/);
+  assert.equal((await r.setup.workspaces()).find((each) => each.name === 'flow')!.planning_source, 'jira');
+  await assert.rejects(r.setup.createTicket({ workspace: 'app', ticket: 'ABC-4', title: 'T', request: 'R', planning_source: 'jira' }), coded('invalid_content', row.planning_problem!));
+  assert.deepEqual(await r.setup.createTicket({ workspace: 'app', ticket: 'ABC-4', title: 'Planned', request: 'By hand.' }), { workspace: 'app', ticket: 'ABC-4', path: '.software-factory/ABC-4.md', base: 'main', planning_source: 'planner' });
+  assert.equal(readJiraPlan(await readFile(r.path('app', 'ABC-4'), 'utf8'), 'ABC-4'), undefined);
+  // Two Creates of one key at once: one writes, the other is ticket_exists.
+  const raced = await Promise.allSettled([0, 1].map(() => r.setup.createTicket({ workspace: 'flow', ticket: 'ABC-5', title: '', request: '' })));
+  assert.deepEqual(raced.map((outcome) => outcome.status).sort(), ['fulfilled', 'rejected']);
+  assert.ok(raced.some((outcome) => outcome.status === 'rejected' && coded('ticket_exists')(outcome.reason)));
+});
+
+test('Jira Refresh on both engines: unchanged keeps the bytes and the History; a change is a new revision with local bytes and images kept, recorded as edited, under the queue lock; stale, overlapping, running and paused jobs; source switches, site and refusals', async () => {
+  const r = await jiraRig('jira-refresh');
+  for (const workspace of ['app', 'flow'] as const) {
+    r.importer.issues.clear();
+    await r.setup.createTicket({ workspace, ticket: 'ABC-1', title: '', request: '' });
+    const created = await readFile(r.path(workspace, 'ABC-1'), 'utf8');
+    r.importer.calls.length = 0;
+    // Unchanged: the same bytes, no record, the read on the saved site.
+    assert.deepEqual(await r.setup.refreshPlan(workspace, 'ABC-1'), { changed: false, sha256: taskSha256(created), jira_points: { issue: 'ABC-1', raw: 4, points: 5 } });
+    assert.equal(await readFile(r.path(workspace, 'ABC-1'), 'utf8'), created);
+    assert.equal((await r.history.read(workspace, 'ABC-1')).length, 1);
+    assert.deepEqual(r.importer.calls, [[workspace, 'ABC-1', SITE]]);
+    // A local note and an image, then a changed issue: a new revision, the note and the image kept.
+    const noted = `${created}\nMy note.\n`;
+    await r.setup.saveTask(workspace, 'ABC-1', noted, taskSha256(created));
+    await mkdir(join(r.repos[workspace], '.software-factory', 'ABC-1'), { recursive: true });
+    await writeFile(join(r.repos[workspace], '.software-factory', 'ABC-1', '1.png'), 'png');
+    r.importer.issues.set('ABC-1', { ticket: 'ABC-1', title: 'Export the report', request: 'Changed.\n', images: [], jira_points: { issue: 'ABC-1', raw: 8, points: 8 } });
+    const changed = await r.setup.refreshPlan(workspace, 'ABC-1', taskSha256(noted));
+    const text = await readFile(r.path(workspace, 'ABC-1'), 'utf8');
+    assert.deepEqual(changed, { changed: true, sha256: taskSha256(text), jira_points: { issue: 'ABC-1', raw: 8, points: 8 } });
+    assert.ok(text.endsWith('<!-- sf:jira-snapshot -->\nChanged.\n<!-- /sf:jira-snapshot -->\n\nMy note.\n') && /^points: 8$/m.test(text), text);
+    assert.notEqual(readJiraPlan(text, 'ABC-1')!.revision, readJiraPlan(created, 'ABC-1')!.revision);
+    assert.equal(existsSync(join(r.repos[workspace], '.software-factory', 'ABC-1', '1.png')), true);
+    assert.deepEqual((await r.history.read(workspace, 'ABC-1')).map((event) => event.kind), ['created', 'edited', 'edited']);
+    assert.equal(r.locks.at(-1), `${workspace}/ABC-1`);
+    // A stale sha256 is refused before any read.
+    r.importer.calls.length = 0;
+    await assert.rejects(r.setup.refreshPlan(workspace, 'ABC-1', taskSha256(noted)), coded('task_changed'));
+    assert.deepEqual(r.importer.calls, []);
+    // Two Refreshes of one version at once, the issue changed: one writes, the other is task_changed.
+    r.importer.issues.set('ABC-1', { ticket: 'ABC-1', title: 'Export the report', request: 'Again.\n', images: [], jira_points: null });
+    const both = await Promise.allSettled([0, 1].map(() => r.setup.refreshPlan(workspace, 'ABC-1', taskSha256(text))));
+    assert.deepEqual(both.map((outcome) => outcome.status).sort(), ['fulfilled', 'rejected']);
+    assert.ok(both.some((outcome) => outcome.status === 'rejected' && coded('task_changed')(outcome.reason)));
+    // The estimate is gone: its lines go; no points are left.
+    const after = await readFile(r.path(workspace, 'ABC-1'), 'utf8');
+    assert.equal(/^# Jira estimate|^points:/m.test(after), false);
+    // A running job refuses even a Refresh that changes nothing; a paused one takes the change.
+    await r.jobs.write(jiraJob(workspace, 'ABC-1', 'working'));
+    await assert.rejects(r.setup.refreshPlan(workspace, 'ABC-1'), coded('job_active'));
+    await r.jobs.write(jiraJob(workspace, 'ABC-1', 'paused'));
+    r.importer.issues.set('ABC-1', { ticket: 'ABC-1', title: 'Paused', request: 'Again.\n', images: [], jira_points: null });
+    assert.equal((await r.setup.refreshPlan(workspace, 'ABC-1')).changed, true);
+    // A Start that claims while the issue is read: the Refresh is refused and the file stays.
+    let release!: () => void;
+    r.importer.gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    r.importer.issues.set('ABC-1', { ticket: 'ABC-1', title: 'Late', request: 'Late.\n', images: [], jira_points: null });
+    await r.jobs.write(jiraJob(workspace, 'ABC-1', 'aborted'));
+    const before = await readFile(r.path(workspace, 'ABC-1'), 'utf8');
+    const late = r.setup.refreshPlan(workspace, 'ABC-1');
+    await new Promise((resolve) => setImmediate(resolve));
+    await r.jobs.write(jiraJob(workspace, 'ABC-1', 'starting'));
+    release();
+    await assert.rejects(late, coded('job_active'));
+    r.importer.gate = undefined;
+    assert.equal(await readFile(r.path(workspace, 'ABC-1'), 'utf8'), before);
+    await r.jobs.write(jiraJob(workspace, 'ABC-1', 'aborted'));
+  }
+  // The workspace switched to planner: the saved source still refreshes; a planner Task has none.
+  await r.source('app', 'planner');
+  assert.equal(typeof (await r.setup.refreshPlan('app', 'ABC-1')).changed, 'boolean');
+  await r.setup.createTicket({ workspace: 'app', ticket: 'ABC-9', title: 'Planned', request: 'By hand.' });
+  await assert.rejects(r.setup.refreshPlan('app', 'ABC-9'), coded('jira_plan_missing', 'This Task has no saved Jira source.'));
+  // The configured site differs from the saved source, or the issue read is off: refused before any read.
+  r.importer.calls.length = 0;
+  await r.register({ issue_import: { on: true, prefixes: ['ABC'], site: 'other.atlassian.net', hook: '/srv/hook' } });
+  await assert.rejects(r.setup.refreshPlan('app', 'ABC-1'), coded('issue_import_refused', 'The configured Jira site differs from the saved source.'));
+  await r.register({ issue_import: { on: false, prefixes: ['ABC'], site: SITE, hook: '/srv/hook' } });
+  await assert.rejects(r.setup.refreshPlan('app', 'ABC-1'), coded('issue_import_off'));
+  assert.deepEqual(r.importer.calls, []);
+  // An invalid workflow refuses Refresh with its diagnostics; a refusing importer keeps the file.
+  await r.register();
+  await r.source('app', 'email');
+  await assert.rejects(r.setup.refreshPlan('app', 'ABC-1'), coded('invalid_content'));
+  await r.source('app', 'jira');
+  r.importer.refusal = new FactoryError('issue_not_found', 'ABC-1 could not be read: gone.');
+  const kept = await readFile(r.path('app', 'ABC-1'), 'utf8');
+  await assert.rejects(r.setup.refreshPlan('app', 'ABC-1'), coded('issue_not_found'));
+  assert.equal(await readFile(r.path('app', 'ABC-1'), 'utf8'), kept);
+});
+
+test('Jira Create and Refresh: the read gets the issue_import settings read before it; prefixes, hook or points_field changed while it runs refuse the commit (issue_import_refused) and nothing is written; a retry with the settings as they are works', async () => {
+  const r = await jiraRig('jira-settings');
+  const settings = { prefixes: ['ABC'], site: SITE, hook: '/srv/hook' };
+  await r.setup.createTicket({ workspace: 'app', ticket: 'ABC-1', title: '', request: '' });
+  assert.deepEqual(r.importer.expected.at(-1), { settings });
+  await r.setup.refreshPlan('app', 'ABC-1');
+  assert.deepEqual(r.importer.expected.at(-1), { site: SITE, settings });
+  // work with workspaces.json changed by change once its issue read has started, before it answers.
+  const whileRead = async <T>(work: () => Promise<T>, change: Record<string, unknown>): Promise<T> => {
+    let release!: () => void;
+    r.importer.gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const reached = new Promise<void>((resolve) => {
+      r.importer.reading = resolve;
+    });
+    const pending = work();
+    await Promise.race([reached, pending]);
+    await r.register({ issue_import: { on: true, ...settings, ...change } });
+    release();
+    try {
+      return await pending;
+    } finally {
+      r.importer.gate = undefined;
+      r.importer.reading = undefined;
+      await r.register();
+    }
+  };
+  const changed = coded('issue_import_refused', 'The issue_import settings in workspaces.json changed while the issue was read; try again.');
+  const saved = await readFile(r.path('app', 'ABC-1'), 'utf8');
+  r.importer.issues.set('ABC-1', { ticket: 'ABC-1', title: 'Changed', request: 'Changed.\n', images: [], jira_points: null });
+  for (const change of [{ prefixes: ['ABC', 'XYZ'] }, { hook: '/srv/other-hook' }, { points_field: 'customfield_10016' }]) {
+    await assert.rejects(whileRead(() => r.setup.createTicket({ workspace: 'app', ticket: 'ABC-2', title: '', request: '' }), change), changed, JSON.stringify(change));
+    assert.equal(existsSync(r.path('app', 'ABC-2')), false);
+    await assert.rejects(whileRead(() => r.setup.refreshPlan('app', 'ABC-1', taskSha256(saved)), change), changed, JSON.stringify(change));
+    assert.equal(await readFile(r.path('app', 'ABC-1'), 'utf8'), saved);
+  }
+  assert.equal((await r.history.read('app', 'ABC-1')).length, 1);
+  await r.setup.createTicket({ workspace: 'app', ticket: 'ABC-2', title: '', request: '' });
+  assert.equal((await r.setup.refreshPlan('app', 'ABC-1', taskSha256(saved))).changed, true);
+});
+
+test('the import route\'s Refresh: {refresh: true, sha256} calls Setup.refreshPlan with that sha256; the pages hear of a change only; a body of another shape is invalid_body; jira_plan_* answer 409', async () => {
+  const state = await mkdtemp(join(tmpdir(), 'sf-refresh-route-'));
+  try {
+    const setup = fakeSetup();
+    const dashboard = await startDashboard(0, state, new JobStore(state), fakeActions(), setup, { issues: fakeIssues() });
+    try {
+      const base = dashboard.url;
+      const sha256 = 'a'.repeat(64);
+      const stream = await openStream(new URL('api/stream', base));
+      try {
+        await stream.next('tickets');
+        const ticketEvents = (): number => stream.events.filter((event) => event.event === 'tickets').length;
+        const before = ticketEvents();
+        const unchanged = await act(base, PATH, { refresh: true, sha256 });
+        assert.deepEqual([unchanged.status, parsed(unchanged).result], [200, { changed: false, sha256, jira_points: null }]);
+        assert.deepEqual(setup.calls.at(-1), ['refreshPlan', 'app', 'ABC-123', sha256]);
+        setup.answer = { changed: true, sha256: 'b'.repeat(64), jira_points: { issue: 'ABC-123', raw: 3, points: 3 } };
+        const changed = await act(base, PATH, { refresh: true, sha256 });
+        assert.deepEqual(parsed(changed).result, setup.answer);
+        await stream.seen('tickets', () => ticketEvents() > before);
+        assert.equal(ticketEvents(), before + 1, 'only the change tells the pages');
+      } finally {
+        stream.close();
+      }
+      for (const body of [{ refresh: true }, { refresh: false, sha256 }, { refresh: true, sha256: sha256.toUpperCase() }, { refresh: true, sha256, x: 1 }, { sha256 }]) {
+        const reply = await act(base, PATH, body);
+        assert.deepEqual([reply.status, parsed(reply).error.code], [400, 'invalid_body'], JSON.stringify(body));
+      }
+      for (const code of ['jira_plan_conflict', 'jira_plan_missing']) {
+        setup.answer = new FactoryError(code, 'x');
+        const reply = await act(base, PATH, { refresh: true, sha256 });
+        assert.deepEqual([reply.status, parsed(reply).error.code], [409, code]);
+      }
+    } finally {
+      await dashboard.close();
+    }
+  } finally {
+    await rm(state, { recursive: true, force: true });
   }
 });

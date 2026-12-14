@@ -374,7 +374,7 @@ test('setup client: the new-ticket form posts the exact fields, clears on succes
   page.$('ticket-form').dispatch('submit');
   await page.flush();
   assert.equal(posts(page).length, 1);
-  assert.deepEqual([posts(page)[0]!.path, JSON.parse(posts(page)[0]!.body!)], ['api/tickets', { workspace: 'web', ticket: 'W-7', title: 'Seven', request, owner: 'chatgpt' }]);
+  assert.deepEqual([posts(page)[0]!.path, JSON.parse(posts(page)[0]!.body!)], ['api/tickets', { workspace: 'web', ticket: 'W-7', title: 'Seven', request, owner: 'chatgpt', planning_source: 'planner' }]);
   assert.equal(page.$('ticket-create').disabled, true);
   posts(page)[0]!.respond(409, { ok: false, error: { code: 'ticket_exists', message: '.software-factory/W-7.md already exists in workspace "web"; the ticket is listed below.' } });
   await page.flush();
@@ -409,7 +409,7 @@ test('setup client: the new-ticket form posts the exact fields, clears on succes
   page.$('ticket-request').value = 'Prototype it.';
   page.$('ticket-form').dispatch('submit');
   await page.flush();
-  assert.deepEqual(JSON.parse(posts(page)[2]!.body!), { workspace: 'web', ticket: 'W-8', title: 'Eight', request: 'Prototype it.', owner: 'claude_code' });
+  assert.deepEqual(JSON.parse(posts(page)[2]!.body!), { workspace: 'web', ticket: 'W-8', title: 'Eight', request: 'Prototype it.', owner: 'claude_code', planning_source: 'planner' });
   posts(page)[2]!.respond(200, created('web', 'W-8'));
   await page.flush();
   assert.equal(posts(page).length, 3);
@@ -484,7 +484,7 @@ test('setup client (SF-311-3): Fill from the issue posts the key once, keeps Cre
   page.$('ticket-form').dispatch('submit');
   await page.flush();
   assert.equal(posts(page).length, 5);
-  assert.deepEqual([posts(page)[4]!.path, JSON.parse(posts(page)[4]!.body!)], ['api/tickets', { workspace: 'web', ticket: 'ABC-123', title: 'Typed meanwhile', request: `Mine too.\n\n${imported}`, owner: 'chatgpt' }]);
+  assert.deepEqual([posts(page)[4]!.path, JSON.parse(posts(page)[4]!.body!)], ['api/tickets', { workspace: 'web', ticket: 'ABC-123', title: 'Typed meanwhile', request: `Mine too.\n\n${imported}`, owner: 'chatgpt', planning_source: 'planner' }]);
   assert.equal(page.$('ticket-fill').disabled, true);
   posts(page)[4]!.respond(200, created('web', 'ABC-123'));
   await page.flush();
@@ -512,7 +512,7 @@ test('setup client: a workflow Fill shows the Jira estimate and both Create acti
   // Create sends the issue and the raw value only; refused, the estimate stays for the retry.
   page.$('ticket-form').dispatch('submit');
   await page.flush();
-  assert.deepEqual(body(1), { workspace: 'web', ticket: 'ABC-123', title: 'Export', request: 'Imported.\n', owner: 'chatgpt', jira_points: { issue: 'ABC-123', raw: 4 } });
+  assert.deepEqual(body(1), { workspace: 'web', ticket: 'ABC-123', title: 'Export', request: 'Imported.\n', owner: 'chatgpt', planning_source: 'planner', jira_points: { issue: 'ABC-123', raw: 4 } });
   posts(page)[1]!.respond(400, { ok: false, error: { code: 'invalid_content', message: 'Workspace "web" runs the classic engine, which takes no Jira estimate.' } });
   await page.flush();
   // A Fill whose answer has no estimate (null) replaces it: Create sends none.
@@ -615,7 +615,7 @@ test('setup client: a workflow Fill answered after the workspace or key changed 
   page.$('ticket-workspace').value = 'web';
   page.$('ticket-form').dispatch('submit');
   await page.flush();
-  assert.deepEqual(JSON.parse(posts(page)[6]!.body!), { workspace: 'web', ticket: 'ABC-123', title: 'Export', request: 'Imported.\n', owner: 'chatgpt' });
+  assert.deepEqual(JSON.parse(posts(page)[6]!.body!), { workspace: 'web', ticket: 'ABC-123', title: 'Export', request: 'Imported.\n', owner: 'chatgpt', planning_source: 'planner' });
   // While a create runs, a dispatched Fill sends nothing.
   page.$('ticket-fill').dispatch('click');
   await page.flush();
@@ -1199,7 +1199,7 @@ test('setup client: New ticket takes pasted and dropped images, names them by pa
   page.$('ticket-request').value = 'See the screenshots.';
   page.$('ticket-form').dispatch('submit');
   await page.flush();
-  assert.deepEqual([posts(page)[0]!.path, posts(page)[0]!.headers['content-type'], JSON.parse(posts(page)[0]!.body!)], ['api/tickets', 'application/json', { workspace: 'app', ticket: 'T-1', title: 'One', request: 'See the screenshots.', owner: 'chatgpt' }]);
+  assert.deepEqual([posts(page)[0]!.path, posts(page)[0]!.headers['content-type'], JSON.parse(posts(page)[0]!.body!)], ['api/tickets', 'application/json', { workspace: 'app', ticket: 'T-1', title: 'One', request: 'See the screenshots.', owner: 'chatgpt', planning_source: 'planner' }]);
   posts(page)[0]!.respond(200, { ok: true, result: { workspace: 'app', ticket: 'T-1', path: '.software-factory/T-1.md', base: 'main' } });
   await page.flush();
   assert.equal(page.$('ticket-status').textContent, 'Ticket created; attaching 2 images…');
@@ -1959,4 +1959,203 @@ test('setup client: a workspace\'s Engine… shows its mode and revision; Previe
   assert.equal(find('status error')!.textContent, 'engine_settings_invalid: workspace-engines/software-factory.json is not valid; fix or remove it (missing is classic).');
   named(panel(), 'Close').click();
   assert.equal(items(page, 'workspace-list')[0]!.querySelector('.ws-engine'), null);
+});
+
+// ---------- A Jira issue as the plan (planning-source.js) ----------
+
+const sourced = (name: string, source: 'planner' | 'jira', problem: string | null = null) => ({ ...workspace(name), planning_source: source, planning_problem: problem }) as ReturnType<typeof workspace>;
+const PROBLEM = 'workflows/bad.yaml:5:5: planning.request.planning_source: Expected "planner" or "jira".';
+
+test('setup client: a Jira workspace\'s New ticket: Fill is a read-only preview of the issue, Create sends the key with planning_source jira and opens the created Task; a planner workspace gets the editable form back; a workflow that does not load says why', async () => {
+  const page = await openPage([], [sourced('jira', 'jira'), sourced('web', 'planner'), sourced('bad', 'planner', PROBLEM)], []);
+  const choose = async (name: string): Promise<void> => {
+    page.$('ticket-workspace').value = name;
+    page.$('ticket-workspace').dispatch('change');
+    await page.flush();
+  };
+  const note = (): FakeElement => page.document.querySelectorAll('#ticket-source')[0]!;
+  const fields = (): string[] => [page.$('ticket-title').value, page.$('ticket-request').value];
+  const readOnly = (id: string): boolean => (page.$(id) as unknown as { readOnly?: boolean }).readOnly === true;
+  page.$('open-new-ticket').click();
+  await choose('web');
+  page.$('ticket-title').value = 'My title';
+  await choose('jira');
+  // The Jira form: the title and the request read-only and cleared, Create & plan hidden, the line says where the plan comes from.
+  assert.deepEqual([readOnly('ticket-title'), readOnly('ticket-request'), page.$('ticket-plan').hidden, ...fields()], [true, true, true, '', '']);
+  assert.match(note().textContent, /^This workspace takes its plans from Jira: Fill shows the issue/);
+  assert.equal(note().hidden, false);
+  const hints = (): string[] => page.$('ticket-form').querySelectorAll('.hint').map((node) => node.textContent);
+  assert.ok(hints().some((hint) => hint.startsWith('A preview only: Create reads the issue again')), hints().join(' | '));
+  assert.equal(hints().some((hint) => hint.startsWith('Not written into the Task file')), false);
+  page.$('ticket-key').value = 'ABC-1';
+  page.$('ticket-key').dispatch('input');
+  page.$('ticket-fill').click();
+  await page.flush();
+  assert.deepEqual([posts(page)[0]!.path, JSON.parse(posts(page)[0]!.body!)], ['api/tickets/jira/ABC-1/import', {}]);
+  posts(page)[0]!.respond(200, { ok: true, result: { ticket: 'ABC-1', title: 'Export', request: 'Imported.\n', images: [], jira_points: { issue: 'ABC-1', raw: 4, points: 5 } } });
+  await page.flush();
+  assert.deepEqual(fields(), ['Export', 'Imported.\n']);
+  // Create: the key and the intent, no estimate; the created Task opens once listed.
+  page.$('ticket-form').dispatch('submit');
+  await page.flush();
+  assert.deepEqual([posts(page)[1]!.path, JSON.parse(posts(page)[1]!.body!)], ['api/tickets', { workspace: 'jira', ticket: 'ABC-1', title: 'Export', request: 'Imported.\n', owner: 'chatgpt', planning_source: 'jira' }]);
+  posts(page)[1]!.respond(200, { ok: true, result: { workspace: 'jira', ticket: 'ABC-1', path: '.software-factory/ABC-1.md', base: 'main', planning_source: 'jira' } });
+  await page.flush();
+  assert.equal(page.$('toast-text').textContent, 'Saved .software-factory/ABC-1.md in jira (base main) from the Jira issue. Next: read it, check it and approve it on its page.');
+  assert.equal(page.$('drawer').hidden, true);
+  page.streams.at(-1)!.emit('tickets', { tickets: [ticket('jira/ABC-1')], archived: [] });
+  await page.flush();
+  assert.ok(page.requests.some((request) => request.path === 'api/tickets/jira/ABC-1/page'));
+  // Only the key is needed in a Jira workspace; a planner workspace needs every field.
+  page.location.hash = '#board';
+  await page.flush();
+  page.$('open-new-ticket').click();
+  await choose('jira');
+  page.$('ticket-key').value = 'ABC-2';
+  page.$('ticket-form').dispatch('submit');
+  await page.flush();
+  assert.deepEqual(JSON.parse(posts(page)[2]!.body!), { workspace: 'jira', ticket: 'ABC-2', title: '', request: '', owner: 'chatgpt', planning_source: 'jira' });
+  posts(page)[2]!.respond(409, { ok: false, error: { code: 'ticket_exists', message: 'exists' } });
+  await page.flush();
+  // Back to a planner workspace: editable, cleared, Create & plan back, no line.
+  await choose('web');
+  assert.deepEqual([readOnly('ticket-title'), readOnly('ticket-request'), page.$('ticket-plan').hidden, ...fields(), note().hidden], [false, false, false, '', '', true]);
+  assert.ok(hints().some((hint) => hint.startsWith('Not written into the Task file')), hints().join(' | '));
+  page.$('ticket-form').dispatch('submit');
+  await page.flush();
+  assert.equal(posts(page).length, 3);
+  assert.equal(page.$('ticket-status').textContent, 'The workspace, the ticket key, the title and the request are all needed.');
+  // A workflow that does not load: planner, and the line says why.
+  await choose('bad');
+  assert.equal(readOnly('ticket-title'), false);
+  assert.equal(note().textContent, `This workspace's workflow does not load, so New ticket plans with a planner session: ${PROBLEM}`);
+});
+
+test('setup client: a Jira workspace\'s Fill answered after the key or the workspace changed shows no preview, with or without jira_points; the current pair\'s answer does', async () => {
+  const page = await openPage([], [sourced('jira', 'jira'), sourced('other', 'jira')], []);
+  const choose = async (name: string): Promise<void> => {
+    page.$('ticket-workspace').value = name;
+    page.$('ticket-workspace').dispatch('change');
+    await page.flush();
+  };
+  const typeKey = (key: string): void => {
+    page.$('ticket-key').value = key;
+    page.$('ticket-key').dispatch('input');
+  };
+  const fields = (): string[] => [page.$('ticket-title').value, page.$('ticket-request').value];
+  const answer = (title: string, points: boolean) => ({ ok: true, result: { ticket: 'ABC-1', title, request: `${title}.\n`, images: [], ...(points ? { jira_points: null } : {}) } });
+  const stale = 'The workspace or issue key changed. Fill from the issue again.';
+  page.$('open-new-ticket').click();
+  await choose('jira');
+  // The key changed while a classic answer (no jira_points) was read, then a workflow answer.
+  for (const [at, points] of [[0, false], [1, true]] as const) {
+    typeKey('ABC-1');
+    page.$('ticket-fill').click();
+    await page.flush();
+    typeKey('ABC-2');
+    posts(page)[at]!.respond(200, answer('Old', points));
+    await page.flush();
+    assert.deepEqual(fields(), ['', ''], `jira_points: ${String(points)}`);
+    assert.equal(page.$('ticket-status').textContent, stale);
+  }
+  // The workspace changed to another Jira workspace while the read ran.
+  typeKey('ABC-1');
+  page.$('ticket-fill').click();
+  await page.flush();
+  await choose('other');
+  posts(page)[2]!.respond(200, answer('Old', false));
+  await page.flush();
+  assert.deepEqual(fields(), ['', '']);
+  assert.equal(page.$('ticket-status').textContent, stale);
+  // The pair as it was read: the preview.
+  page.$('ticket-fill').click();
+  await page.flush();
+  posts(page)[3]!.respond(200, answer('Current', false));
+  await page.flush();
+  assert.deepEqual(fields(), ['Current', 'Current.\n']);
+});
+
+test('setup client: a Jira plan\'s page shows its source with Refresh instead of the conversation; Refresh posts the sha256 shown; unchanged says so; changed reloads; with unsaved edits it keeps them and their version, previews the refreshed file and blocks Save until Reload', async () => {
+  const row = ticket('app/ABC-9', { draft: false });
+  const source = 'https://example.atlassian.net/browse/ABC-9';
+  const text = (body: string): string => `---\nticket: ABC-9\ntitle: "Export"\nbase: main\njira_source: ${source}\n---\n\n<!-- sf:jira-snapshot -->\n${body}\n<!-- /sf:jira-snapshot -->\n`;
+  const payload = (body: string, sha: string) => ({ ...pagePayload(row), task: { text: text(body), sha256: sha, jira_source: source } });
+  const page = await openPage([], [workspace('app')], [row]);
+  waitingCard(page, 'app/ABC-9')!.click();
+  await page.flush();
+  const reads = (): FetchRequest[] => page.requests.filter((request) => request.path === 'api/tickets/app/ABC-9/page');
+  reads().at(-1)!.respond(200, payload('One.', 'a'.repeat(64)));
+  await page.flush();
+  const cards = (): FakeElement[] => page.$('ticket').querySelectorAll('.card2');
+  const sourceCard = (): FakeElement => cards().find((card) => card.querySelector('h3')?.textContent === 'Jira source')!;
+  const tk = (name: string): FakeElement => page.$('ticket').querySelectorAll('button').find((node) => node.dataset.tk === name)!;
+  assert.equal(cards().some((card) => card.querySelector('h3')?.textContent === 'Planning conversation'), false);
+  assert.equal(link(sourceCard())!.href, source);
+  // Unchanged.
+  tk('refresh').click();
+  await page.flush();
+  assert.equal(tk('refresh').textContent, 'Refreshing…');
+  assert.deepEqual([posts(page)[0]!.path, JSON.parse(posts(page)[0]!.body!)], ['api/tickets/app/ABC-9/import', { refresh: true, sha256: 'a'.repeat(64) }]);
+  posts(page)[0]!.respond(200, { ok: true, result: { changed: false, sha256: 'a'.repeat(64), jira_points: null } });
+  await page.flush();
+  assert.equal(page.$('toast-text').textContent, 'The Jira issue has not changed: the Task file stays as it is.');
+  // Changed, no edits: the page is read again and follows the new revision.
+  tk('refresh').click();
+  await page.flush();
+  posts(page)[1]!.respond(200, { ok: true, result: { changed: true, sha256: 'b'.repeat(64), jira_points: null } });
+  await page.flush();
+  reads().at(-1)!.respond(200, payload('Two.', 'b'.repeat(64)));
+  await page.flush();
+  assert.equal(page.$('toast-text').textContent, 'Refreshed from Jira: a new revision, to be checked and approved again.');
+  assert.match(page.$('ticket').textContent, /Two\./);
+  // Changed under unsaved edits: the edits and their version stay, Preview shows the refreshed file, Save is off until Reload.
+  page.$('ticket').querySelectorAll('.edtabs button').find((node) => node.textContent === 'Edit')!.click();
+  page.$('tkText').value = `${text('Two.')}Mine.\n`;
+  page.$('tkText').dispatch('input');
+  tk('refresh').click();
+  await page.flush();
+  assert.deepEqual(JSON.parse(posts(page)[2]!.body!), { refresh: true, sha256: 'b'.repeat(64) });
+  posts(page)[2]!.respond(200, { ok: true, result: { changed: true, sha256: 'c'.repeat(64), jira_points: null } });
+  await page.flush();
+  reads().at(-1)!.respond(200, payload('Three.', 'c'.repeat(64)));
+  await page.flush();
+  assert.equal(page.$('toast-text').textContent, 'Refreshed from Jira, and your unsaved edits are kept but start from the old version: copy them, then Reload.');
+  assert.match(page.$('ticket').textContent, /Three\./);
+  assert.match(page.$('ticket').textContent, /Copy your edits from Edit first: Reload replaces them\./);
+  assert.equal(tk('save').disabled, true);
+  page.$('ticket').querySelectorAll('.edtabs button').find((node) => node.textContent === 'Edit')!.click();
+  assert.equal(page.$('tkText').value, `${text('Two.')}Mine.\n`);
+  // Reload: the refreshed file in the editor, Save back to its rule.
+  tk('reload').click();
+  await page.flush();
+  reads().at(-1)!.respond(200, payload('Three.', 'c'.repeat(64)));
+  await page.flush();
+  assert.equal(page.$('tkText').value, text('Three.'));
+  assert.doesNotMatch(page.$('ticket').textContent, /Copy your edits from Edit first/);
+  // Changed while clean, then edited while the page is read again: the edits typed meanwhile stay, Preview shows the refreshed file, Save is off until Reload.
+  tk('refresh').click();
+  await page.flush();
+  posts(page)[3]!.respond(200, { ok: true, result: { changed: true, sha256: 'd'.repeat(64), jira_points: null } });
+  await page.flush();
+  page.$('ticket').querySelectorAll('.edtabs button').find((node) => node.textContent === 'Edit')!.click();
+  page.$('tkText').value = `${text('Three.')}Typed meanwhile.\n`;
+  page.$('tkText').dispatch('input');
+  reads().at(-1)!.respond(200, payload('Four.', 'd'.repeat(64)));
+  await page.flush();
+  assert.equal(page.$('toast-text').textContent, 'Refreshed from Jira, and your unsaved edits are kept but start from the old version: copy them, then Reload.');
+  assert.match(page.$('ticket').textContent, /Four\./);
+  assert.equal(tk('save').disabled, true);
+  page.$('ticket').querySelectorAll('.edtabs button').find((node) => node.textContent === 'Edit')!.click();
+  assert.equal(page.$('tkText').value, `${text('Three.')}Typed meanwhile.\n`);
+  tk('reload').click();
+  await page.flush();
+  reads().at(-1)!.respond(200, payload('Four.', 'd'.repeat(64)));
+  await page.flush();
+  assert.equal(page.$('tkText').value, text('Four.'));
+  // A refusal says its code.
+  tk('refresh').click();
+  await page.flush();
+  posts(page)[4]!.respond(409, { ok: false, error: { code: 'jira_plan_conflict', message: 'Restore the last imported Jira fields and try again.' } });
+  await page.flush();
+  assert.equal(page.$('toast-text').textContent, 'jira_plan_conflict: Restore the last imported Jira fields and try again.');
 });

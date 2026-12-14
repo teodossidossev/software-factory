@@ -83,6 +83,8 @@ test('statusOf maps each code as the dashboard did before SF-139; any other code
     task_changed: 409, check_running: 409, restart_refused: 409,
     // A new claim without the plan approval its workspace requires.
     plan_approval_required: 409,
+    // A Jira plan's managed data altered, or a Refresh of a Task without a saved Jira source.
+    jira_plan_conflict: 409, jira_plan_missing: 409,
     checkout_busy: 409, handover_refused: 409, handover_mismatch: 409, checkout_changing: 409, checkout_moved: 409,
     takeback_changed: 409, takeback_switch_failed: 409, branch_in_checkout: 409, not_pushed: 409, handed_over: 409, handover_interrupted: 409, ask_interrupted: 409,
     // SF-313-2: a quick fix on a job without a commit to measure the fix against.
@@ -126,6 +128,9 @@ test('statusOf maps each code as the dashboard did before SF-139; any other code
   assert.equal(statusOf('quick_fix_unavailable'), 409);
   // A Start refused by the rules budget is a conflict the user lifts.
   assert.equal(statusOf('rules_over_budget'), 409);
+  // A Jira plan the user cannot write over, or cannot Refresh, is a conflict, not the fallback's 500.
+  assert.equal(statusOf('jira_plan_conflict'), 409);
+  assert.equal(statusOf('jira_plan_missing'), 409);
   for (const code of ['fetch_failed', 'base_not_found', 'runner_failed', 'internal_error', 'toString', 'constructor', '__proto__']) {
     assert.equal(statusOf(code), 500, code);
     assert.equal(statusOf(code, 409), 409, code);

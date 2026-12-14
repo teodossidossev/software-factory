@@ -394,3 +394,44 @@ function jobPlannerControls(job: JobRow, inMenu: boolean): HTMLElement[] {
   line.setAttribute('role', 'status');
   return [line, ...copy];
 }
+
+// The ticket page's Planning conversation (a planner Task's; a Jira plan shows planning-source.js's
+// Jira source card instead): "Plan with: ChatGPT · Claude Code" (the one in use pressed, the other
+// switches), then the planner session's lines (for Claude Code, or a session that runs or starts),
+// for ChatGPT its link, for Claude Code where to paste; the first message and its Copy; then the
+// ticket's planning chat link, opened and saved here.
+function tkConversation(row: TicketEntry): HTMLElement {
+  const url = tkConversationUrl(row);
+  const message = typeof row.conversation?.message === 'string' ? row.conversation.message : '';
+  const choice = (owner: TicketEntry['owner'], label: string): HTMLButtonElement => {
+    const node = button(row.owner === owner ? 'btn small on' : 'btn small', label, { tk: `owner-${owner}` });
+    node.disabled = row.owner === owner || state.setupPending.has(`owner:${keyOf(row)}`);
+    node.setAttribute('aria-pressed', String(row.owner === owner));
+    return node;
+  };
+  const owners = el('div', 'tk-owner');
+  owners.append(el('span', 'muted fs12', 'Plan with:'), choice('chatgpt', 'ChatGPT'), el('span', 'muted', '·'), choice('claude_code', 'Claude Code'));
+  const content: HTMLElement[] = [owners, ...tkPlannerLines(keyOf(row), row)];
+  if (row.owner === 'claude_code') {
+    content.push(el('span', 'fs13', 'Paste it into a Claude Code session that has the software-factory MCP server (see the planning guide)'));
+  } else if (url !== null) {
+    content.push(tabLink('fs13', 'Open the ChatGPT conversation ↗', url));
+  } else {
+    content.push(el('span', 'fs13', 'The first message is too long for a link: copy it into a new ChatGPT conversation of this project.'));
+  }
+  const head = el('div', 'cmhead');
+  const status = el('span', 'muted fs12', state.tk.copied ?? '');
+  status.setAttribute('role', 'status');
+  head.append(el('b', 'fs12', 'First message'), button('btn small', 'Copy', { tk: 'copy' }), status);
+  const fallback = Object.assign(el('textarea', 'copy-fallback'), { id: 'tk-copy-text', readOnly: true, hidden: true });
+  fallback.setAttribute('aria-label', 'The first message');
+  content.push(head, el('pre', 'cm', message), fallback);
+  // The ticket's planning chat: the stored link, only a https://chatgpt.com/ one or a Claude planner
+  // session link https://claude.ai/code/<session> (planningChatHref), and its field.
+  const chat = planningChatHref(row.planning_chat);
+  if (chat !== null) {
+    content.push(tabLink('fs13', 'Open the planning chat ↗', chat));
+  }
+  content.push(chatLinkField('tk', keyOf(row), typeof row.planning_chat === 'string' ? row.planning_chat : null, (what) => ({ tk: `chat-${what}` })));
+  return tkCard('Planning conversation', null, ...content);
+}

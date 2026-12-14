@@ -256,6 +256,13 @@ export const COMMANDS = {
       return receipt;
     },
   },
+  // sf plan refresh: the Refresh of a Jira plan (src/setup-ticket.ts) over the version saved when it
+  // starts (its sha256 read before the issue), as the page's: {changed, sha256, jira_points}.
+  planRefresh: {
+    name: 'plan refresh', args: ['<workspace>', '<ticket>'],
+    description: 'Refresh a Jira plan: read its saved Jira issue again and save what changed (a new revision, which needs a new plan check and approval); local notes, other front matter and images stay',
+    run: (s, [w = '', t = '']) => s.setup.refreshPlan(w, t),
+  },
   // sf mr create|merge|status, and the reads list and comments.
   mrCreate: {
     name: 'mr create', args: ['<workspace>', '<ticket>'],
@@ -714,6 +721,7 @@ function threadLines(result: Result): string[] {
 const ANSWERS = new Map<Command, (result: Result, flags: Flags) => Answer>([
   [COMMANDS.queueList, (result) => ({ lines: queueLines(result as unknown as QueueView), failed: false })],
   [COMMANDS.approve, approved],
+  [COMMANDS.planRefresh, (result) => ({ lines: [...resultLines(result), result.changed === true ? 'Jira plan refreshed.' : 'Jira plan unchanged.'], failed: false })],
   [COMMANDS.retry, retried],
   [COMMANDS.mrCreate, (result) => mergeRequestShown(COMMANDS.mrCreate, result)],
   [COMMANDS.mrMerge, (result) => mergeRequestShown(COMMANDS.mrMerge, result)],

@@ -119,7 +119,7 @@ const JOBS: JobRow[] = [READY, WORKING, PUSHED];
 const WORKSPACES: WorkspacesPayload = {
   workspaces: [{
     name: WS, path: '/fixture', liveJobs: 2, problem: null, handoff: null, color: 'teal', app: WS, description: 'The capture\'s fixture workspace.',
-    derived_description: null, digest: { track: true, my_work: true },
+    derived_description: null, digest: { track: true, my_work: true }, planning_source: 'planner', planning_problem: null,
   }],
   handoff_default: 'off',
   digest: { times: ['08:00'], weekdays_only: true, language: 'en' },
@@ -193,7 +193,7 @@ const FILE_BEFORE: FileVersion = { kind: 'text', text: '// The greeting.\nexport
 const FILE_AFTER: FileVersion = { kind: 'text', text: '// The greeting.\nexport const greeting = "hello, whole world";\n' };
 
 const TICKET_PAGE: TicketPage = {
-  ticket: PLANNED, task: { text: TASK_TEXT, sha256: 'f'.repeat(64) },
+  ticket: PLANNED, task: { text: TASK_TEXT, sha256: 'f'.repeat(64), jira_source: null },
   plan: { starts_from: 'main', files: [{ path: 'src/greeting.ts', sensitive: false }], scoped: true, waits_for: [] },
   check: { check: { status: 'checked', output: { paraphrase: 'The planned ticket of the fixture.', findings: [], files: [{ path: 'src/greeting.ts', action: 'modify' }], verdict: 'ready' }, error: null, model: null, cost_usd: 0.4, ended_at: at('08:30') }, stale: false, running: false, check_reason: null },
   check_rounds: 1, check_usd: 0.4, check_usd_complete: true, check_round_list: [{ ended_at: at('08:30'), mode: 'full', verdict: 'ready', cost_usd: 0.4 }],

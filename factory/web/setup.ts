@@ -240,8 +240,9 @@ function renderWorkspaces(): void {
     return option;
   }));
   select.value = chosen;
-  // The final choice is the form's workspace now: a Fill's estimate for another pair no longer counts (main.js).
+  // The final choice is the form's workspace now: a Fill's estimate for another pair no longer counts (main.js); the form follows its source.
   noteTicketPair();
+  renderTicketSource();
   select.disabled = rows.length === 0;
   byIdAs('ticket-create', 'button').disabled = rows.length === 0 || state.setupPending.has('ticket') || state.setupPending.has('ticket-images') || state.setupPending.has('ticket-fill');
   byIdAs('ticket-plan', 'button').disabled = byIdAs('ticket-create', 'button').disabled;
@@ -550,8 +551,10 @@ async function submitTicket(plan = false): Promise<void> {
   const ticket = byIdAs('ticket-key', 'input').value.trim();
   const title = byIdAs('ticket-title', 'input').value.trim();
   const request = byIdAs('ticket-request', 'textarea').value;
-  if (workspace === '' || ticket === '' || title === '' || request.trim() === '') {
-    setSetupStatus('ticket-status', { level: 'error', text: 'The workspace, the ticket key, the title and the request are all needed.' });
+  // A Jira workspace's Create reads the issue itself: the key is enough, and the page opens once listed (planning-source.js).
+  const jira = ticketFormJira();
+  if (workspace === '' || ticket === '' || (!jira && (title === '' || request.trim() === ''))) {
+    setSetupStatus('ticket-status', { level: 'error', text: jira ? 'The workspace and the issue key are needed.' : 'The workspace, the ticket key, the title and the request are all needed.' });
     return;
   }
   if (state.setupPending.has('ticket') || state.setupPending.has('ticket-images')) {
@@ -559,19 +562,21 @@ async function submitTicket(plan = false): Promise<void> {
   }
   const submission = newTicketSubmission();
   // Before any wait: a browser blocks a tab opened later. Every failure closes it.
-  const tab = plan ? openPlanningTab() : undefined;
+  const tab = plan && !jira ? openPlanningTab() : undefined;
   if (await newImagesSettled()) {
     tab?.close();
     return;
   }
-  const describe = (data: unknown): Outcome => ({ level: 'ok', text: `Ticket created: ${fieldOf(data, 'path')} in ${fieldOf(data, 'workspace')} (base ${fieldOf(data, 'base')}), an empty skeleton in the Queue. Next: a click on its card opens the conversation; your words are its first message.` });
+  const created = (data: unknown): Outcome => ({ level: 'ok', text: `Ticket created: ${fieldOf(data, 'path')} in ${fieldOf(data, 'workspace')} (base ${fieldOf(data, 'base')}), an empty skeleton in the Queue. Next: a click on its card opens the conversation; your words are its first message.` });
+  const describe = (data: unknown): Outcome => (jira ? jiraCreated(data) : created(data));
   // The images go with this ticket as they are now; one pasted while it is being created stays for
   // the next ticket (Fix 4). The Context owner is the form's choice, kept for the next ticket.
   const sending = snapshotNewImages();
   const owner = byIdAs('owner-claude', 'input').checked ? 'claude_code' : 'chatgpt';
   // The Jira estimate of the last Fill of this workspace and key (main.js): kept on a failure, gone once created.
-  const jira = fillEstimateFor(workspace, ticket);
-  const result = await setupRequest('ticket', 'api/tickets', { workspace, ticket, title, request, owner, ...(jira !== undefined ? { jira_points: jira } : {}) }, 'ticket-status', describe);
+  const estimate = jira ? undefined : fillEstimateFor(workspace, ticket);
+  const body = { workspace, ticket, title, request, owner, planning_source: jira ? 'jira' : 'planner', ...(estimate !== undefined ? { jira_points: estimate } : {}) };
+  const result = await setupRequest('ticket', 'api/tickets', body, 'ticket-status', describe);
   if (result === undefined) {
     releaseNewImages();
     tab?.close();
@@ -580,7 +585,7 @@ async function submitTicket(plan = false): Promise<void> {
   dropFillEstimate();
   // Create with Claude Code in a workspace with auto_planner (the create's answer says so) is
   // Create & plan: the planner starts once the images are up, and the ticket's page opens.
-  const planned = plan || (owner === 'claude_code' && fieldOf(result, 'auto_planner') === true);
+  const planned = jira || plan || (owner === 'claude_code' && fieldOf(result, 'auto_planner') === true);
   // Created: the dialog closes and the new ticket's card is highlighted (a click on it opens its
   // page); a failure keeps the dialog open with the error and the input. Then its images go up; one
   // that fails leaves the ticket created, and the form stays open saying which and why. Its
@@ -612,7 +617,7 @@ async function submitTicket(plan = false): Promise<void> {
   const note = tab === undefined ? '' : await pointPlanningTab(tab, key);
   // Create & plan (or Create with auto_planner) with Claude Code: the ticket's planner session
   // starts now (planner.js); its page shows it.
-  if (planned && owner === 'claude_code') {
+  if (planned && !jira && owner === 'claude_code') {
     void tkPlannerStart(key);
   }
   if (uploaded.failed.length > 0) {

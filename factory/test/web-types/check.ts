@@ -19,6 +19,10 @@ import type * as DashboardLandings from '../../src/dashboard-landings.js';
 import type * as DashboardReads from '../../src/dashboard-reads.js';
 import type * as DashboardWorkflow from '../../src/dashboard-workflow.js';
 import type * as Goals from '../../src/goals.js';
+import type * as IssueImport from '../../src/issue-import.js';
+import type * as JiraPlan from '../../src/jira-plan.js';
+import type * as SetupTicket from '../../src/setup-ticket.js';
+import type * as WorkflowSchema from '../../src/workflow-schema.js';
 import type * as JobStream from '../../src/job-stream.js';
 import type * as Prototypes from '../../src/prototypes.js';
 import type * as ReadyToTest from '../../src/ready-to-test.js';
@@ -163,7 +167,7 @@ type ServerStreamPage = { entries: ServerStreamEntry[]; next: number; end: boole
 type ServerStreamLine = { line: number; entries: Awaited<ReturnType<typeof JobStream.lineEntries>> };
 type ServerTicketPage = {
   ticket: ServerTicketEntry;
-  task: Pick<Awaited<ReturnType<Dashboard.DashboardSetup['taskFile']>>, 'text' | 'sha256'>;
+  task: Pick<Awaited<ReturnType<Dashboard.DashboardSetup['taskFile']>>, 'text' | 'sha256'> & { jira_source: ReturnType<typeof JiraPlan.jiraSourceOf> };
   plan: ServerPlan;
   check: ServerCheckView | null;
   check_rounds: number;
@@ -183,6 +187,9 @@ export interface Checks {
   JobState: Same<JobState, ServerJobRow['state']>;
   OnLimitRule: Same<OnLimitRule, NonNullable<ServerTickets['queue']>['on_limit']>;
   HandoffMode: Same<HandoffMode, ServerWorkspaces['handoff_default']>;
+  PlanningSource: Same<PlanningSource, WorkflowSchema.PlanningSource>;
+  JiraPoints: Copy<JiraPoints, IssueImport.JiraPoints>;
+  RefreshedPlan: Copy<RefreshedPlan, SetupTicket.RefreshedPlan>;
   PauseStep: Same<PauseStep, NonNullable<NonNullable<ServerJobRow['paused']>['step']>>;
   StopKind: Same<StopKind, NonNullable<ServerJobRow['stop_kind']>>;
   StopGroup: Same<StopGroup, NonNullable<ServerJobRow['stop_group']>>;

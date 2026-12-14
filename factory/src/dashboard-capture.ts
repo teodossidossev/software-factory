@@ -94,6 +94,11 @@ function fixtureServer(options: WorkerOptions, scripts: ReadonlySet<string>): Se
       send(res, 404, 'text/plain; charset=utf-8', '', head);
       return;
     }
+    // A text reply (the Report) as text, as the real route sends it; any other as JSON.
+    if (typeof reply === 'string') {
+      send(res, 200, 'text/plain; charset=utf-8', reply, head);
+      return;
+    }
     send(res, 200, 'application/json; charset=utf-8', JSON.stringify(reply), head);
   };
   const server = createServer((req, res) => {

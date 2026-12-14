@@ -6,6 +6,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { FactoryError } from './errors.js';
 import { AUTO_LAND_TITLES, type AutoLandAction } from './job-events.js';
 import { localTime } from './local-time.js';
+import { sandboxRestartLine } from './sandbox-restart.js';
 import { durationText, failureText } from './test-command.js';
 
 const INPUT_CHARS = 120;
@@ -37,7 +38,7 @@ function resultText(content: unknown): string {
 export interface DescribedEvent {
   ts: string | null;
   iteration: number | null;
-  // "prompt", "state", "notify_failed", "placeholders_removed", "review", "review_failed" (Claude's or the gate's), "gate_overridden" (the user accepted over the stopped gate), "gate_level", "simplify" and "simplify_chosen", "interrupted" and "task_changed", "attachments", "turn_limit_continued", "turn_stream_stuck", "tool_stalled", "sandbox_lock_removed", "mr_edited", "auto_land" (the automatic landing's action), "workflow_arbitration" (the arbiter's resolution), "gate_event" (a Codex event of the gate), "review_message" (a message of the Claude review), or the SDK message type ("assistant", "user", "result", "system", ...).
+  // "prompt", "state", "notify_failed", "placeholders_removed", "review", "review_failed" (Claude's or the gate's), "gate_overridden" (the user accepted over the stopped gate), "gate_level", "simplify" and "simplify_chosen", "interrupted" and "task_changed", "attachments", "turn_limit_continued", "turn_stream_stuck", "tool_stalled", "sandbox_lock_removed", "sandbox_restarted", "mr_edited", "auto_land" (the automatic landing's action), "workflow_arbitration" (the arbiter's resolution), "gate_event" (a Codex event of the gate), "review_message" (a message of the Claude review), or the SDK message type ("assistant", "user", "result", "system", ...).
   type: string;
   lines: string[];
 }
@@ -310,6 +311,10 @@ function recordLines(record: Record<string, unknown>): string[] {
   // The sandbox's leftover config lock, removed by the factory.
   if (record.type === 'sandbox_lock_removed') {
     return [`${prefix} removed the config lock the sandbox left: ${String(record.path)}`];
+  }
+  // A sandbox start that failed on a denied entry gone since, started again with its denials built anew.
+  if (record.type === 'sandbox_restarted') {
+    return [`${prefix} ${sandboxRestartLine({ what: String(record.what), entry: String(record.entry), restart: Number(record.restart), of: Number(record.of) })}`];
   }
   // The MR text: the user's save or reset, or a new Clean that kept the user's text.
   if (record.type === 'mr_edited') {

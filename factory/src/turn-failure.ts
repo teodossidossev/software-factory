@@ -23,6 +23,18 @@ export class TurnError extends Error {
   }
 }
 
+// A wrapper that failed to start on a denied entry gone since its denials were built (vanished):
+// the failure as any other wrapper's (sandbox_unavailable with bwrap's line; a guarded launch's
+// refusal with its hold), which the session starts again (restartOnVanished, src/sandbox-restart.ts).
+export class VanishedEntryFailure extends TurnError {
+  constructor(code: string, message: string, readonly vanished: string, diagnostics?: Diagnostics) {
+    super(code, message, diagnostics);
+  }
+}
+
+// A failed wrapper's failure (sandbox_unavailable by default): a VanishedEntryFailure when it names a vanished entry.
+export const sandboxFailure = (message: string, vanished: string | undefined, code = SANDBOX_UNAVAILABLE, diagnostics?: Diagnostics): TurnError => (vanished === undefined ? new TurnError(code, message, diagnostics) : new VanishedEntryFailure(code, message, vanished, diagnostics));
+
 // A turn the session ended because a Bash call of it hung.
 export class StallError extends TurnError {
   constructor(readonly stall: Stall) {

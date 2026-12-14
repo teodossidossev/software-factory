@@ -13,11 +13,12 @@ import { fileURLToPath } from 'node:url';
 import { sandboxSettings } from '../src/config.js';
 import { findBwrap } from '../src/gate.js';
 import { within } from '../src/test-command.js';
-import type { SandboxDenials } from '../src/sandbox-denials.js';
-import { type IdleOutcome, ImplementerSession } from '../src/session.js';
+import type { PathDenials, SandboxDenials } from '../src/sandbox-denials.js';
+import { SANDBOX_RESTARTS, type SandboxRestart, startedCommand } from '../src/sandbox-restart.js';
+import { type IdleOutcome, ImplementerSession, type SessionOptions } from '../src/session.js';
 import { implementerSkills, skillsSnapshot, syncSkills } from '../src/skills.js';
 import { BWRAP_MISSING, CLAUDE_WRITTEN, claudeExecutable, implementerWrapper, prepareClaudeState, type WrapperPaths } from '../src/session-wrapper.js';
-import { bwrapLog, FAKE, fakeLog, newEnv, script, temp, useFakeBwrap } from './support/harness.js';
+import { bwrapLog, FAKE, fakeBwrapBin, fakeLog, newEnv, script, temp, useFakeBwrap } from './support/harness.js';
 
 // A fake home with Claude Code's state, a native install under ~/.local/share/claude, ~/.ssh, the
 // user's own skills (~/.claude/skills/mine, ~/.agents/skills/theirs), a worktree with a .git file, a
@@ -223,7 +224,8 @@ test('claudeExecutable: the script after node, else the command', () => {
 
 // Runs one Implementer turn with the sandbox on, HOME the test's and the skills snapshot of its
 // state directory (synced from the harness's fake source); resolves with its outcome.
-async function oneTurn(env: Awaited<ReturnType<typeof newEnv>>, path: string, seen: string[] = [], configDir?: string): Promise<IdleOutcome> {
+// restarts: the session's sandboxRestarted hook collects into it (else it has none).
+async function oneTurn(env: Awaited<ReturnType<typeof newEnv>>, path: string, seen: string[] = [], configDir?: string, pathDenials?: SessionOptions['pathDenials'], restarts?: SandboxRestart[]): Promise<IdleOutcome> {
   const saved = { HOME: process.env.HOME, PATH: process.env.PATH, CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR };
   Object.assign(process.env, { HOME: env.home, PATH: path });
   if (configDir !== undefined) {
@@ -232,9 +234,10 @@ async function oneTurn(env: Awaited<ReturnType<typeof newEnv>>, path: string, se
   try {
     await syncSkills(env.state);
     return await new Promise<IdleOutcome>((resolve) => {
-      new ImplementerSession({ cwd: join(env.home, 'work'), maxTurns: 3, claudePath: FAKE, sandbox: sandboxSettings({}), skills: () => implementerSkills(env.state) }, {
+      new ImplementerSession({ cwd: join(env.home, 'work'), maxTurns: 3, claudePath: FAKE, sandbox: sandboxSettings({}), skills: () => implementerSkills(env.state), pathDenials }, {
         message: async (message) => void seen.push('subtype' in message ? `${message.type}/${message.subtype}` : message.type),
         prompt: async () => undefined, idle: async (outcome) => resolve(outcome),
+        ...(restarts === undefined ? {} : { sandboxRestarted: async (restart: SandboxRestart) => void restarts.push(restart) }),
       }).send('go', []);
     });
   } finally {
@@ -258,9 +261,9 @@ test('spawnClaudeCodeProcess: the command, its argv, cwd and environment reach C
   const [run] = await bwrapLog(env, { implementer: true });
   const [logged] = await fakeLog(env);
   const cut = run!.argv.indexOf('--');
-  // The SDK starts the fake (a script) with node: its argv after it is the CLI's whole argv.
-  assert.deepEqual(run!.argv.slice(cut + 1, cut + 3), ['node', FAKE]);
-  assert.deepEqual(run!.argv.slice(cut + 3), logged!.argv);
+  // The SDK starts the fake (a script) with node: its argv after it is the CLI's whole argv; SF-448:
+  // all after the shell that writes the start line.
+  assert.deepEqual(run!.argv.slice(cut + 1), startedCommand(run!.argv[cut + 4]!, ['node', FAKE, ...logged!.argv]));
   assert.deepEqual(run!.argv.slice(cut - 2, cut), ['--chdir', join(env.home, 'work')]);
   assert.equal(logged!.cwd, join(env.home, 'work'));
   assert.ok(logged!.env.includes('CLAUDE_CODE_TMPDIR') && logged!.env.includes('HOME'), JSON.stringify(logged!.env));
@@ -351,6 +354,169 @@ test('a bwrap that exits 1 after Claude Code\'s init but before its result: the 
   const outcome = await oneTurn(env, `${bin}:${process.env.PATH ?? ''}`, seen);
   assert.ok(seen.includes('system/init') && !seen.includes('result/success'), JSON.stringify(seen));
   assert.deepEqual(outcome.ok ? outcome : [outcome.code, outcome.message], ['sandbox_unavailable', 'bwrap: the wrapper went away']);
+});
+
+// SF-448: a bwrap (bin/bwrap) that fails its first `fails` starts as bwrap does on a hidden entry
+// gone since the denials listed it, naming the entry the last denials built (the file vanished-entry,
+// which build writes), then runs as the harness's fake bwrap; and the session's path denials, each
+// build listing a new entry that is gone (~/.gone <n>, a space in its name), counted.
+async function vanishingStarts(env: Awaited<ReturnType<typeof newEnv>>, fails: number, wording = "Can't mkdir"): Promise<{ bin: string; builds: () => number; pathDenials: NonNullable<SessionOptions['pathDenials']> }> {
+  const bin = join(env.home, 'vanishing-bin');
+  await mkdir(bin);
+  const counter = join(env.home, 'bwrap-fails');
+  await writeFile(counter, `${fails}\n`);
+  await writeFile(join(bin, 'bwrap'), [
+    '#!/bin/sh',
+    `left=$(cat '${counter}')`,
+    'if [ "$left" -gt 0 ]; then',
+    `  echo $((left - 1)) > '${counter}'`,
+    `  printf "bwrap: ${wording} %s: Read-only file system\\n" "$(cat '${join(env.home, 'vanished-entry')}')" >&2`,
+    '  exit 1',
+    'fi',
+    `exec '${join(fakeBwrapBin, 'bwrap')}' "$@"`,
+    '',
+  ].join('\n'));
+  await chmod(join(bin, 'bwrap'), 0o755);
+  let built = 0;
+  const pathDenials = async (): Promise<PathDenials> => {
+    built += 1;
+    const entry = join(env.home, `.gone ${built}`);
+    await writeFile(join(env.home, 'vanished-entry'), entry);
+    return { tools: [], sandbox: { denyRead: [entry], denyWrite: [] }, claudeTmp: { denyRead: [], allowRead: [], allowWrite: [] }, kept: [], hooks: undefined };
+  };
+  return { bin, builds: () => built, pathDenials };
+}
+
+// The lines of console.error a test caught that name a vanished entry.
+const restartLines = (calls: ReadonlyArray<{ arguments: unknown[] }>): string[] => calls.map((call) => String(call.arguments[0])).filter((line) => line.includes('vanished'));
+
+test('SF-448: a wrapper whose first start fails on a denied entry gone since starts again with its denials built anew and succeeds; one line in the job\'s log names the entry', async (t) => {
+  const env = await newEnv('wrapper-vanished-once');
+  await mkdir(join(env.home, 'work'), { recursive: true });
+  await script(env, [{}]);
+  const { bin, builds, pathDenials } = await vanishingStarts(env, 1, "Can't create file at");
+  const logged = t.mock.method(console, 'error', () => undefined);
+  const restarts: SandboxRestart[] = [];
+  const outcome = await oneTurn(env, `${bin}:${process.env.PATH ?? ''}`, [], undefined, pathDenials, restarts);
+  logged.mock.restore();
+  assert.equal(outcome.ok, true, JSON.stringify(outcome));
+  // Built twice: the second start runs under denials that no longer list the first entry.
+  assert.equal(builds(), 2);
+  assert.equal((await fakeLog(env)).length, 1);
+  // The restart goes to the session's hook (the job's log), not to stderr.
+  assert.deepEqual(restarts, [{ what: "The Implementer's sandbox", entry: '~/.gone 1', restart: 1, of: SANDBOX_RESTARTS }]);
+  assert.deepEqual(restartLines(logged.mock.calls), []);
+  // Without the hook, its line goes to stderr.
+  const bare = await newEnv('wrapper-vanished-once-bare');
+  await mkdir(join(bare.home, 'work'), { recursive: true });
+  await script(bare, [{}]);
+  const again = await vanishingStarts(bare, 1, "Can't create file at");
+  const stderr = t.mock.method(console, 'error', () => undefined);
+  assert.equal((await oneTurn(bare, `${again.bin}:${process.env.PATH ?? ''}`, [], undefined, again.pathDenials)).ok, true);
+  stderr.mock.restore();
+  assert.deepEqual(restartLines(stderr.mock.calls), [`The Implementer's sandbox did not start: "~/.gone 1", a denied entry, vanished before bwrap could hide it; its denials are built again and it starts again (restart 1 of ${SANDBOX_RESTARTS}).`]);
+});
+
+test('SF-448: a wrapper that fails on a vanished entry three times in a row ends with sandbox_unavailable and bwrap\'s line, as today, after two restarts; Claude Code never starts', async (t) => {
+  const env = await newEnv('wrapper-vanished-always');
+  await mkdir(join(env.home, 'work'), { recursive: true });
+  await script(env, [{}]);
+  const { bin, builds, pathDenials } = await vanishingStarts(env, 3);
+  const logged = t.mock.method(console, 'error', () => undefined);
+  const restarts: SandboxRestart[] = [];
+  const outcome = await oneTurn(env, `${bin}:${process.env.PATH ?? ''}`, [], undefined, pathDenials, restarts);
+  logged.mock.restore();
+  assert.deepEqual(restarts.map((restart) => [restart.entry, restart.restart]), [['~/.gone 1', 1], ['~/.gone 2', 2]]);
+  // The message as today: bwrap's line (its temporary root redacted where an environment value names it).
+  assert.ok(!outcome.ok && outcome.code === 'sandbox_unavailable' && outcome.message.startsWith("bwrap: Can't mkdir ") && outcome.message.endsWith('/home/.gone 3: Read-only file system'), JSON.stringify(outcome));
+  assert.equal(builds(), 3);
+  assert.equal(restarts.length, SANDBOX_RESTARTS);
+  assert.deepEqual(restartLines(logged.mock.calls), []);
+  assert.equal(existsSync(join(env.home, 'fake-claude.log')), false);
+});
+
+test('SF-448: a start that fails naming an entry that still exists, or one the denials did not list, is not started again', async (t) => {
+  for (const [name, entry] of [['exists', 'work'], ['unlisted', '.never-listed']] as const) {
+    const env = await newEnv(`wrapper-vanished-${name}`);
+    await mkdir(join(env.home, 'work'), { recursive: true });
+    await script(env, [{}]);
+    const { bin, builds, pathDenials } = await vanishingStarts(env, 1);
+    const named = join(env.home, entry);
+    // Lists ~/.gone 1 (unlisted) or the existing ~/work (exists); bwrap names the latter either way.
+    const listing: SessionOptions['pathDenials'] = async (tmp) => {
+      const denials = await pathDenials(tmp);
+      await writeFile(join(env.home, 'vanished-entry'), named);
+      return name === 'exists' ? { ...denials, sandbox: { denyRead: [named], denyWrite: [] } } : denials;
+    };
+    const logged = t.mock.method(console, 'error', () => undefined);
+    const outcome = await oneTurn(env, `${bin}:${process.env.PATH ?? ''}`, [], undefined, listing);
+    logged.mock.restore();
+    assert.ok(!outcome.ok && outcome.code === 'sandbox_unavailable' && outcome.message.startsWith("bwrap: Can't mkdir ") && outcome.message.endsWith(`/home/${entry}: Read-only file system`), `${name}: ${JSON.stringify(outcome)}`);
+    assert.equal(builds(), 1, name);
+    assert.deepEqual(restartLines(logged.mock.calls), [], name);
+  }
+});
+
+test('SF-448: a wrapper that fails with bwrap\'s very line for a listed entry gone, after Claude Code started (its init came), is not started again', async (t) => {
+  const env = await newEnv('wrapper-vanished-after-init');
+  await mkdir(join(env.home, 'work'), { recursive: true });
+  const { builds, pathDenials } = await vanishingStarts(env, 0);
+  const bin = join(env.home, 'cut-bin');
+  await mkdir(bin);
+  // As the test above: Claude Code's output cut after its system/init line, then bwrap's line for the
+  // entry the denials listed (gone) and an exit 1.
+  await writeFile(join(bin, 'bwrap'), [
+    `#!${process.execPath}`,
+    "import { spawn } from 'node:child_process';",
+    "import { readFileSync } from 'node:fs';",
+    "import { createInterface } from 'node:readline';",
+    "const argv = process.argv.slice(process.argv.indexOf('--') + 1);",
+    "const child = spawn(argv[0], argv.slice(1), { stdio: ['inherit', 'pipe', 'inherit'] });",
+    'for await (const line of createInterface({ input: child.stdout })) {',
+    "  process.stdout.write(`${line}\\n`);",
+    '  if (/"subtype":"init"/.test(line)) {',
+    "    child.kill('SIGKILL');",
+    `    process.stderr.write(\`bwrap: Can't mkdir \${readFileSync(${JSON.stringify(join(env.home, 'vanished-entry'))}, 'utf8')}: Read-only file system\\n\`, () => process.exit(1));`,
+    '    break;',
+    '  }',
+    '}',
+    '',
+  ].join('\n'));
+  await chmod(join(bin, 'bwrap'), 0o755);
+  await script(env, [{}]);
+  const seen: string[] = [];
+  const logged = t.mock.method(console, 'error', () => undefined);
+  const outcome = await oneTurn(env, `${bin}:${process.env.PATH ?? ''}`, seen, undefined, pathDenials);
+  logged.mock.restore();
+  assert.ok(seen.includes('system/init'), JSON.stringify(seen));
+  // bwrap's line as the message (redacted: an environment value of 1 masks the entry's number).
+  assert.ok(!outcome.ok && outcome.code === 'sandbox_unavailable' && outcome.message.startsWith("bwrap: Can't mkdir ") && outcome.message.endsWith(': Read-only file system'), JSON.stringify(outcome));
+  assert.equal(builds(), 1);
+  assert.deepEqual(restartLines(logged.mock.calls), []);
+});
+
+test('SF-448: a Claude Code that started (the start line came) and fails with only bwrap\'s very line for a listed entry gone, before any message, is not started again', async (t) => {
+  const env = await newEnv('wrapper-vanished-started-silent');
+  await mkdir(join(env.home, 'work'), { recursive: true });
+  const { builds, pathDenials } = await vanishingStarts(env, 0);
+  const bin = join(env.home, 'started-bin');
+  await mkdir(bin);
+  // A bwrap that runs the wrapper's shell (it writes the start line), which starts, in Claude Code's
+  // place, a provider that writes only bwrap's line for the listed entry (gone) and exits 1.
+  const provider = join(env.home, 'started-provider');
+  await writeFile(provider, ['#!/bin/sh', `printf "bwrap: Can't mkdir %s: Read-only file system\\n" "$(cat '${join(env.home, 'vanished-entry')}')" >&2`, 'exit 1', ''].join('\n'));
+  await writeFile(join(bin, 'bwrap'), ['#!/bin/sh', 'while [ "$1" != "--" ]; do shift; done', 'shift', `exec "$1" "$2" "$3" "$4" '${provider}'`, ''].join('\n'));
+  await chmod(provider, 0o755);
+  await chmod(join(bin, 'bwrap'), 0o755);
+  await script(env, [{}]);
+  const seen: string[] = [];
+  const logged = t.mock.method(console, 'error', () => undefined);
+  const outcome = await oneTurn(env, `${bin}:${process.env.PATH ?? ''}`, seen, undefined, pathDenials);
+  logged.mock.restore();
+  assert.deepEqual(seen, []);
+  assert.ok(!outcome.ok && outcome.code === 'sandbox_unavailable' && outcome.message.startsWith("bwrap: Can't mkdir ") && outcome.message.endsWith(': Read-only file system'), JSON.stringify(outcome));
+  assert.equal(builds(), 1);
+  assert.deepEqual(restartLines(logged.mock.calls), []);
 });
 
 // Whether the real bwrap starts a wrapper like the Implementer's here (not inside another sandbox).

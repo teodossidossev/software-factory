@@ -10,7 +10,8 @@
 // (<config dir>/skills), so /implement runs the snapshot's copy and no other skill is seen.
 // The host's network namespace (Claude Code reaches the API) and no socket filter (the Bash sandbox,
 // a bwrap nested inside, makes its own sockets). A missing bwrap or a wrapper that does not start
-// fails the turn with sandbox_unavailable; Claude Code is never started unwrapped.
+// fails the turn with sandbox_unavailable; Claude Code is never started unwrapped. A start that failed
+// on a denied entry gone since its denials were built (vanished) is the session's to start again.
 import type { SpawnedProcess, SpawnOptions } from '@anthropic-ai/claude-agent-sdk';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -18,6 +19,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { Redactor } from './redact.js';
 import { codexPackage, fixUp, hiding, mountPoint, type SandboxDenials } from './sandbox-denials.js';
+import { listedEntries, StartLine, startedCommand, vanishedEntry } from './sandbox-restart.js';
 import { WATCHED_PATHS, within } from './test-command.js';
 
 export const SANDBOX_UNAVAILABLE = 'sandbox_unavailable';
@@ -157,12 +159,15 @@ const CLOSE_WAIT_MS = 2_000;
 export class WrappedSpawn {
   readonly #bwrap: string;
   readonly #denials: SandboxDenials;
+  #listed: string[] = [];
   readonly #paths: Omit<WrapperPaths, 'executable'>;
   #stderr = '';
   #failed: string | undefined;
   // Settles once bwrap's output has closed (or it failed to start); none before a spawn.
   #closed: Promise<void> | undefined;
   #exitedCleanly = false;
+  // The start line of the spawn (startedCommand): whether Claude Code may have started.
+  #startLine: StartLine | undefined;
 
   constructor(bwrapPath: string, denials: SandboxDenials, paths: Omit<WrapperPaths, 'executable'>) {
     this.#bwrap = bwrapPath;
@@ -174,22 +179,29 @@ export class WrappedSpawn {
     let wrapper: string[];
     try {
       wrapper = implementerWrapper(this.#denials, { ...this.#paths, executable: claudeExecutable(options) });
+      this.#listed = listedEntries(this.#denials.denyRead);
     } catch (error) {
       this.#failed = `The Implementer's wrapper could not be built: ${error instanceof Error ? error.message : String(error)}`;
       throw error;
     }
     const chdir = options.cwd !== undefined && isAbsolute(options.cwd) ? ['--chdir', options.cwd] : [];
-    const child = spawn(this.#bwrap, [...wrapper, ...chdir, '--', options.command, ...options.args], {
+    const line = (this.#startLine = new StartLine());
+    const child = spawn(this.#bwrap, [...wrapper, ...chdir, '--', ...startedCommand(line.nonce, [options.command, ...options.args])], {
       cwd: options.cwd, env: options.env, signal: options.signal, stdio: ['pipe', 'pipe', 'pipe'],
     });
+    // bwrap's error output, the start line cut out.
+    const kept = (text: string): void => {
+      this.#stderr = (this.#stderr + text).slice(0, STDERR_KEPT);
+    };
     this.#closed = new Promise((settle) => {
-      child.once('close', () => settle());
+      child.once('close', () => {
+        kept(line.end());
+        settle();
+      });
       child.once('error', () => settle());
     });
     child.stderr.setEncoding('utf8');
-    child.stderr.on('data', (chunk: string) => {
-      this.#stderr = (this.#stderr + chunk).slice(0, STDERR_KEPT);
-    });
+    child.stderr.on('data', (chunk: string) => kept(line.chunk(chunk)));
     child.on('error', (error) => {
       this.#failed ??= `bwrap could not be started: ${error.message}`;
     });
@@ -220,5 +232,14 @@ export class WrappedSpawn {
     }
     const line = this.#stderr.split('\n').map((entry) => entry.trim()).find((entry) => entry !== '');
     return new Redactor({ cwd: this.#paths.worktree, home: this.#paths.home }).text((line ?? this.#failed).slice(0, LINE_MAX));
+  }
+
+  // The denyRead entry (or its mount point, listedEntries) the wrapper's start failed on because it
+  // vanished after the denials listed it (vanishedEntry: bwrap's line all the start wrote, from its
+  // own error output, unredacted) and the start line never came (StartLine), so Claude Code never
+  // ran; undefined when bwrap did not fail, failed otherwise or the shell that starts Claude Code
+  // ran. Read after failure(), which waits for that output.
+  vanished(): string | undefined {
+    return this.#failed === undefined || this.#startLine?.started !== false ? undefined : vanishedEntry(this.#stderr, this.#listed);
   }
 }

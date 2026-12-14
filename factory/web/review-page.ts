@@ -56,6 +56,13 @@ function leavePages(): void {
   byId('digest').hidden = true;
   leaveDigest();
   byId('stats').hidden = true;
+  // The top bar Stats carries goes back to the board, above its hint; a read a landing queued
+  // for the end of its 60 seconds is dropped.
+  const bar = byId('topbar');
+  if (bar.parentElement !== byId('board')) {
+    byId('board-hint').before(bar);
+  }
+  stLand.queued.clear();
   byId('goals').hidden = true;
   byId('workflow').hidden = true;
   leaveWorkflow();

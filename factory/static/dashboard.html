@@ -48,8 +48,9 @@
     <!-- The top bar of the two main views, the home (#home) and the board (#cols) (web/header.ts):
          Home with what needs you, Board, Settings (the Workspaces drawer), More (the other pages),
          the health dot (web/health.ts), the workspace filter and New ticket; one row from 1100 px,
-         a second row with the page and workspace selects below. -->
-    <header class="topbar">
+         a second row with the page and workspace selects below. The Stats page carries it while
+         it is shown. -->
+    <header class="topbar" id="topbar">
       <h1 class="brand"><img src="favicon.svg" alt="" width="20" height="20"><span class="bname">Software Factory</span></h1>
       <nav class="tabs" aria-label="Pages">
         <button id="open-home" type="button" class="tab">Home <span id="home-count" class="count you" hidden></span></button>
@@ -59,7 +60,7 @@
           <button id="open-more" type="button" class="tab" aria-haspopup="menu" aria-expanded="false" aria-controls="more-menu">More</button>
           <span id="more-menu" class="navmenu" role="menu" aria-label="More pages" hidden>
             <button id="open-goals" type="button" role="menuitem"><b>Goals</b><span>How the factory is doing at a glance</span></button>
-            <button id="open-stats" type="button" role="menuitem"><b>Stats</b><span>What the reviews found, the spend and the load</span></button>
+            <button id="open-stats" type="button" role="menuitem"><b>Stats</b><span>Cost, jobs, time to ready and warnings</span></button>
             <button id="open-digest" type="button" role="menuitem"><b>Digest</b><span>The morning digest of your repositories</span></button>
             <!-- Shown only while the daily worklog is on (worklog.js), with its open days. -->
             <button id="open-worklog" type="button" role="menuitem" hidden><b>Worklog <span id="worklog-count" class="count"></span></b><span>Each working day's worklog to correct and approve</span></button>
@@ -195,8 +196,9 @@
   <!-- The daily worklog: the open days, History and the selected day (worklog.js, worklog-day.js). -->
   <section id="worklog" hidden aria-label="Worklog"></section>
 
-  <!-- The Stats page: what the reviews found, the spend and load, and the warnings. -->
-  <section id="stats" hidden aria-label="Stats"></section>
+  <!-- The Stats page (reports.js): the top bar while it is shown, then its content: the main numbers,
+       the warnings and the jobs. -->
+  <section id="stats" hidden aria-label="Stats"><div id="stats-view" class="st-view"></div></section>
 
   <!-- The Goals page: the delivered Tasks by week, per point, with the user's actions (goals.js). -->
   <section id="goals" hidden aria-label="Goals"></section>

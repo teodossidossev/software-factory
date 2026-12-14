@@ -1064,8 +1064,8 @@ interface StatsPayload {
   // src/stats.ts SimplifyCounts.
   simplify: { offered: number; taken: number; skipped: number };
   jobs: StatsJobRow[];
-  // src/stats.ts StatsWarning.
-  warnings: Array<{ text: string; target: StatsTarget | null }>;
+  // src/stats.ts StatsWarning: its kind (WarningKind) and the ISO time it concerns.
+  warnings: Array<{ kind: 'job_unusual' | 'review_churn' | 'stage_failing' | 'cost_spike'; text: string; at: string; target: StatsTarget | null }>;
   // src/stats.ts StatsNotes.
   notes: { truncated: number; unreadable: number; events_skipped: number; digest_excluded: boolean };
 }

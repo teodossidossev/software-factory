@@ -1,98 +1,96 @@
-// The Stats page in static/reports.js (SF-117), run under node:vm against the fake page of
-// test/support/fake-dom.ts: #stats and the Stats button, the period and workspace reads (an older
-// answer ignored), the warnings first with their links, the second opinion, the Claude review
-// on/off table (SF-132), the fix session fresh/resume table (SF-316-2), the recurring findings
-// checklist with/without table (SF-318-3), the stage and role
-// tables, the Table toggle, the SVG charts (createElementNS, class attributes, no style attribute), the all-zero chart's box, leaving a job
-// page or the drawer, the loading, error and empty states, Escape, and the other pages hiding #stats. Script checks, not browser acceptance: the layout is
-// test/browser/stats-page.test.ts.
+// The Stats page in static/reports.js (SF-117, rebuilt by SF-430), run under node:vm against the
+// fake page of test/support/fake-dom.ts: the top bar it carries (More and the page select open it,
+// it is marked current, leavePages takes the bar back), the period and the bar's workspace in each
+// read (an older answer ignored), the loading, error and empty states, Escape, the reads a new
+// landing causes (seeded, deduplicated, at most one per 60 seconds with one at their end, dropped on
+// leaving), the four tiles, the warnings (open first, newest first, the ones about archived jobs
+// folded, labels and links), and the jobs table (state chips with the landing proof, redrawn when
+// the landings change, the archive's keys, the warning dots, every sort, 25 rows then all), and the
+// focus kept across redraws. Script checks, not browser acceptance: the
+// layout is test/browser/stats-page.test.ts.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { type FakeElement, type FetchRequest, loadPage, type Page } from './support/fake-dom.js';
 
 const STATIC_DIR = new URL('../../static/', import.meta.url);
 process.env.TZ = 'Europe/Sofia';
-const SVG = 'http://www.w3.org/2000/svg';
+const LANDING_MS = 60_000;
 
 const ZERO_COST = { implementer: 0, claude_review: 0, simplify: 0, last_review: 0, task_check: 0, digest: 0, explanation: 0 };
-const ZERO_TOKENS = { input: 0, cached_input: 0, output: 0 };
-const outcomes = { fixed: 1, contested: 0, accepted: 0, nit: 3, open: 2 };
+
+// A job row of the payload: live in app unless extra says otherwise.
+function statsJob(ticket: string, extra: Record<string, unknown> = {}) {
+  return {
+    workspace: 'app', ticket, dir: ticket, archived: false, title: `Title ${ticket}`, state: 'working', created_at: '2026-11-06T08:00:00.000Z', iterations: 2, cost_usd: 1.5,
+    cost_complete: true, codex_tokens: 1100, claude: { blocker: 0, major: 0, nit: 0 }, codex: { blocker: 0, major: 0, nit: 0 }, time_to_ready_s: null,
+    plan_checks: 3, plan_check_usd: 0.75, plan_check_usd_complete: false, ...extra,
+  };
+}
+
+const jobTarget = (workspace: string, ticket: string, archived: boolean) => ({ kind: 'job', workspace, ticket, archived });
+
+// The warnings: five open (a targetless costly day the newest, two jobs of two workspaces, a plan
+// check's ticket, a digest) and two about archived jobs (one off the table).
+const WARNINGS = [
+  { kind: 'job_unusual', text: 'T-1: cost $12.40 (usual $4.10).', at: '2026-11-07T10:00:00.000Z', target: jobTarget('app', 'T-1', false) },
+  { kind: 'stage_failing', text: 'The plan check failed 3 times in a row, last on P-1.', at: '2026-11-06T12:02:00.000Z', target: { kind: 'ticket', workspace: 'app', ticket: 'P-1' } },
+  { kind: 'review_churn', text: 'C-1: review churn, finding R4 was reopened 3 times.', at: '2026-11-05T10:00:00.000Z', target: jobTarget('app', 'C-1', true) },
+  { kind: 'stage_failing', text: 'The digest failed 3 times in a row.', at: '2026-11-06T06:00:00.000Z', target: { kind: 'digest', id: '20261106T060000Z-scheduled' } },
+  { kind: 'cost_spike', text: '2026-11-08 cost $38.20, more than twice the usual $11.00.', at: '2026-11-08T22:00:00.000Z', target: null },
+  { kind: 'job_unusual', text: 'OLD-9: 12 iterations (usual 2.5).', at: '2026-11-07T11:00:00.000Z', target: jobTarget('app', 'OLD-9', true) },
+  { kind: 'review_churn', text: 'P-2 stopped with review_churn.', at: '2026-11-07T09:00:00.000Z', target: jobTarget('web', 'P-2', false) },
+];
+// The two about archived jobs.
+const FOLDED = [WARNINGS[2]!, WARNINGS[5]!];
+
+// The jobs: two live T-1 of two workspaces (app's warned), web's pushed and warned P-2, and archived
+// runs: C-1 pushed twice (the newer one landed, merged_at unknown), web's merged M-3, app's unmerged
+// U-5, an aborted A-4 and an older T-1.
+const JOBS = [
+  statsJob('T-1', { cost_complete: false }),
+  statsJob('T-1', { workspace: 'web', state: 'pushed', created_at: '2026-11-05T08:00:00.000Z', iterations: 3, cost_usd: 4, time_to_ready_s: 3600 }),
+  statsJob('P-2', { workspace: 'web', state: 'pushed', created_at: '2026-11-04T08:00:00.000Z', iterations: 1, cost_usd: 2, time_to_ready_s: 1800 }),
+  statsJob('C-1', { archived: true, state: 'pushed', created_at: '2026-11-01T10:00:00.000Z' }),
+  statsJob('C-1', { archived: true, state: 'pushed', created_at: '2026-10-30T10:00:00.000Z' }),
+  statsJob('M-3', { workspace: 'web', archived: true, state: 'pushed', created_at: '2026-10-29T10:00:00.000Z' }),
+  statsJob('U-5', { archived: true, state: 'pushed', created_at: '2026-10-28T10:00:00.000Z' }),
+  statsJob('A-4', { archived: true, state: 'aborted', created_at: '2026-10-27T10:00:00.000Z' }),
+  statsJob('T-1', { archived: true, state: 'working', created_at: '2026-10-26T10:00:00.000Z' }),
+];
+
+// The landings of the jobs payload: C-1's newer run (merged_at unknown), web's M-3, and U-5 of
+// another run than the table's.
+const LANDINGS = [
+  { workspace: 'app', ticket: 'C-1', title: 'C-1', created_at: '2026-11-01T10:00:00.000Z', merged_at: null, landing: null },
+  { workspace: 'web', ticket: 'M-3', title: 'M-3', created_at: '2026-10-29T10:00:00.000Z', merged_at: '2026-10-30T10:00:00.000Z', landing: null },
+  { workspace: 'app', ticket: 'U-5', title: 'U-5', created_at: '2026-10-20T10:00:00.000Z', merged_at: '2026-10-21T10:00:00.000Z', landing: null },
+];
 
 function payload(extra: Record<string, unknown> = {}) {
   return {
     generated_at: '2026-11-07T12:05:00.000Z', days: 30, workspace: null, period: { from: '2026-10-09', to: '2026-11-07' }, workspaces: ['app', 'web'],
     now: { running: 2, waiting_for_you: 1, paused: 0, queued: null },
     totals: {
-      cost_usd: 12.5, codex_tokens: { input: 2_100_000, cached_input: 1_000_000, output: 40_000 }, jobs_started: 3,
-      jobs_finished: { total: 2, pushed: 1, aborted: 1, failed: 0 }, median_time_to_ready_s: 5400, median_iterations: 2,
+      cost_usd: 4037.2, codex_tokens: { input: 2_100_000, cached_input: 1_000_000, output: 40_000 }, jobs_started: 242,
+      jobs_finished: { total: 228, pushed: 217, aborted: 4, failed: 7 }, median_time_to_ready_s: 5820, median_iterations: 2,
     },
-    days_rows: [
-      { day: '2026-11-06', cost: { ...ZERO_COST, implementer: 1.2, claude_review: 0.3 }, codex_tokens: { input: 1000, cached_input: 0, output: 100 }, started: 1, finished: 0 },
-      { day: '2026-11-07', cost: ZERO_COST, codex_tokens: ZERO_TOKENS, started: 0, finished: 1 },
-    ],
+    days_rows: [{ day: '2026-11-07', cost: ZERO_COST, codex_tokens: { input: 0, cached_input: 0, output: 0 }, started: 0 }],
     roles: [
-      { role: 'implementer', cost_usd: 1.2, complete: false, tokens: { input: 340_000, output: 950 }, runs: 3 },
-      { role: 'claude_review', cost_usd: 0.3, complete: true, tokens: { input: 1000, output: 10 }, runs: 2 },
-      { role: 'simplify', cost_usd: 0, complete: true, tokens: { input: 0, output: 0 }, runs: 0 },
-      { role: 'last_review', cost_usd: 0, complete: true, tokens: null, runs: 0 },
-      { role: 'codex_gate', cost_usd: null, complete: true, tokens: { input: 1000, cached_input: 0, output: 100 }, runs: 1 },
-      { role: 'task_check', cost_usd: 0.5, complete: true, tokens: null, runs: 1 },
-      { role: 'digest', cost_usd: 0, complete: true, tokens: null, runs: 0 },
-      { role: 'explanation', cost_usd: 0, complete: true, tokens: null, runs: 0 },
+      { role: 'implementer', cost_usd: 1.2, complete: false, tokens: { input: 340_000, output: 950 }, runs: 31 },
+      { role: 'codex_gate', cost_usd: null, complete: true, tokens: { input: 1000, cached_input: 500, output: 100 }, runs: 12 },
     ],
-    by_workspace: [{ workspace: 'app', cost: { implementer: 1.2, claude_review: 0.3, simplify: 0, last_review: 0, task_check: 0.5, explanation: 0 }, total_usd: 2, codex_tokens: 1100, jobs_started: 1, median_time_to_ready_s: 5400 }],
-    stages: [
-      { stage: 'claude_review', runs: 2, failed: 1, findings: { blocker: 1, major: 2, nit: 3 }, outcomes, revised: null, fixed: 1, tickets: null, cost_usd: 0.3, tokens: { input: 1000, output: 10 } },
-      { stage: 'codex_gate', runs: 1, failed: 0, findings: { blocker: 0, major: 1, nit: 0 }, outcomes, revised: null, fixed: 1, tickets: null, cost_usd: null, tokens: { input: 1000, cached_input: 0, output: 100 } },
-      { stage: 'task_check', runs: 4, failed: 1, findings: { blocker: 0, major: 1, nit: 0 }, outcomes: null, revised: 1, fixed: 1, tickets: 2, cost_usd: 0.5, tokens: null },
-    ],
-    task_check_modes: [
-      { mode: 'full', runs: 3, failed: 1, cost_usd: 0.45, cost_complete: false, usd_per_run: 0.15, started: 4, over_two: 1, over_two_share: 0.25 },
-      { mode: 'follow_up', runs: 1, failed: 0, cost_usd: 0.05, cost_complete: true, usd_per_run: 0.05, started: 0, over_two: 0, over_two_share: null },
-    ],
-    second_opinion: {
-      codex_after_claude: { iterations: 4, caught: 1, findings: 2, fixed: 1, cases: [{ workspace: 'app', ticket: 'T-1', dir: 'T-1', archived: false, iteration: 2, findings: 2, fixed: 1 }] },
-      claude_after_codex: { iterations: 3, caught: 2, findings: 2, fixed: 0, cases: [{ workspace: 'app', ticket: 'C-1', dir: 'C-1.20261101T100000Z', archived: true, iteration: 3, findings: 1, fixed: 0 }] },
-    },
-    arms: [
-      { arm: 'on', jobs: 3, delivered: 2, aborted: 1, cost_usd: 5, cost_complete: false, usd_per_delivered: 2.5, median_iterations: 3, codex_findings: 2, codex_findings_per_job: 2 / 3 },
-      { arm: 'off', jobs: 1, delivered: 0, aborted: 0, cost_usd: 3, cost_complete: true, usd_per_delivered: null, median_iterations: null, codex_findings: 1, codex_findings_per_job: 1 },
-    ],
-    arms_fix_session: [
-      { arm: 'fresh', jobs: 2, delivered: 1, aborted: 1, cost_usd: 3.75, cost_complete: true, usd_per_delivered: 3.75, median_iterations: 3, mean_iterations: 2, fix_round_usd: 0.375, fix_round_complete: false, codex_findings: 1, codex_findings_per_job: 0.5 },
-      { arm: 'resume', jobs: 3, delivered: 1, aborted: 0, cost_usd: 3.5, cost_complete: false, usd_per_delivered: 3.5, median_iterations: 2, mean_iterations: 7 / 3, fix_round_usd: null, fix_round_complete: true, codex_findings: 0, codex_findings_per_job: 0 },
-    ],
-    arms_findings_checklist: [
-      {
-        arm: 'with', jobs: 2, delivered: 1, aborted: 1, cost_usd: 1.75, cost_complete: false, usd_per_delivered: 1.75, median_iterations: 2, codex_findings: 1, codex_findings_per_job: 0.5,
-        codex_fix_verdicts: 1, codex_fix_verdicts_per_job: 0.5, mean_iterations: 1.5, implementer_usd: 1.5, implementer_complete: false, implementer_usd_per_delivered: 1.5,
-      },
-      {
-        arm: 'without', jobs: 3, delivered: 0, aborted: 0, cost_usd: 5, cost_complete: true, usd_per_delivered: null, median_iterations: null, codex_findings: 2, codex_findings_per_job: 2 / 3,
-        codex_fix_verdicts: 2, codex_fix_verdicts_per_job: 2 / 3, mean_iterations: 7 / 3, implementer_usd: 5, implementer_complete: true, implementer_usd_per_delivered: null,
-      },
-    ],
-    simplify: { offered: 2, taken: 1, skipped: 1 },
-    jobs: [{
-      workspace: 'app', ticket: 'T-1', dir: 'T-1', archived: false, title: 'Demo', state: 'needs_human', created_at: '2026-11-06T08:00:00.000Z', iterations: 2, cost_usd: 1.5,
-      cost_complete: false, codex_tokens: 1100, claude: { blocker: 1, major: 2, nit: 3 }, codex: { blocker: 0, major: 1, nit: 0 }, time_to_ready_s: null,
-      plan_checks: 3, plan_check_usd: 0.75, plan_check_usd_complete: false,
-    }],
-    warnings: [
-      { kind: 'job_unusual', text: 'T-1: cost $12.40 (usual $4.10) — compared with the last 30 finished jobs of app.', at: '2026-11-07T10:00:00.000Z', target: { kind: 'job', workspace: 'app', ticket: 'T-1', archived: false } },
-      { kind: 'stage_failing', text: 'The plan check failed 3 times in a row, last on P-1 on 2026-11-06 at 14:02.', at: '2026-11-06T12:02:00.000Z', target: { kind: 'ticket', workspace: 'app', ticket: 'P-1' } },
-      { kind: 'stage_failing', text: 'The digest failed 3 times in a row, last the digest of 2026-11-06 at 08:00.', at: '2026-11-06T06:00:00.000Z', target: { kind: 'digest', id: '20261106T060000Z-scheduled' } },
-      { kind: 'review_churn', text: 'C-1: review churn, finding R4 was reopened 3 times.', at: '2026-11-05T10:00:00.000Z', target: { kind: 'job', workspace: 'app', ticket: 'C-1', archived: true } },
-      { kind: 'cost_spike', text: '2026-11-04 cost $38.20, more than twice the usual $11.00 (median of the 30 days before).', at: '2026-11-03T22:00:00.000Z', target: null },
-    ],
+    by_workspace: [], stages: [], task_check_modes: [],
+    second_opinion: { codex_after_claude: { iterations: 4, caught: 1, findings: 2, fixed: 1, cases: [] }, claude_after_codex: { iterations: 0, caught: 0, findings: 0, fixed: 0, cases: [] } },
+    arms: [], arms_fix_session: [], arms_findings_checklist: [], simplify: { offered: 2, taken: 1, skipped: 1 },
+    jobs: JOBS, warnings: WARNINGS,
     notes: { truncated: 0, unreadable: 0, events_skipped: 0, digest_excluded: false },
     ...extra,
   };
 }
 
-function job(ticket: string, state: string) {
+function job(ticket: string, state: string, workspace = 'app') {
   return {
-    workspace: 'app', ticket, branch: `${ticket}-x`, base: 'main', state, iteration: 1, mr_attempts: 0, updated_at: '2026-11-05T10:00:00.000Z', created_at: '2026-11-05T10:00:00.000Z',
+    workspace, ticket, branch: `${ticket}-x`, base: 'main', state, iteration: 1, mr_attempts: 0, updated_at: '2026-11-05T10:00:00.000Z', created_at: '2026-11-05T10:00:00.000Z',
     error: null, prepared_commit: null, worktree: `/wt/${ticket}`, fixes: 0, gate_fixes: 0, gate_tokens: 0, files: 0, undeclared: 0, deleted: 0, title: `Ticket ${ticket}`,
     cost_usd: null, review: null, review_ended_at: null, gate: null, now: null, tool_calls: 0, stop: null,
   };
@@ -106,328 +104,563 @@ function ticketRow(name: string) {
   };
 }
 
-// The page at the hash, with the board's data; GETs of api/stats stay pending for the test.
-async function openPage(hash: string): Promise<Page> {
-  const jobs = [job('T-1', 'working')];
-  const page = await loadPage(STATIC_DIR, (path) => (path === 'api/jobs' ? { jobs } : undefined));
+const LIVE = [job('T-1', 'working'), job('T-1', 'pushed', 'web'), job('P-2', 'pushed', 'web')];
+const workspaceRow = (name: string) => ({ name, path: `/srv/${name}`, liveJobs: 0, problem: null, handoff: null, color: 'teal' });
+const landing = (workspace: string, ticket: string, createdAt = '2026-11-07T10:00:00.000Z') => ({ workspace, ticket, title: ticket, created_at: createdAt, merged_at: null, landing: null });
+
+// The page at the hash, with the board's data: api/jobs answers landings when given (none: the
+// field is absent), and the stream's first jobs event carries streamed (by default the same
+// landings; none: no landings field).
+// GETs of api/stats stay pending for the test.
+async function openPage(hash: string, options: { landings?: unknown[]; streamed?: unknown[]; archived?: unknown[] } = {}): Promise<Page> {
+  const jobs = LIVE;
+  const answer = options.landings === undefined ? { jobs } : { jobs, landings: options.landings };
+  const streamed = options.streamed ?? options.landings;
+  const page = await loadPage(STATIC_DIR, (path) => (path === 'api/jobs' ? answer : undefined));
   page.location.hash = hash;
   page.document.dispatch('DOMContentLoaded');
   await page.flush();
   const stream = page.streams.at(-1)!;
   stream.emit('open');
-  stream.emit('jobs', { jobs });
-  stream.emit('workspaces', { workspaces: [{ name: 'app', path: '/srv/app', liveJobs: 0, problem: null, handoff: null, color: 'teal' }] });
-  stream.emit('tickets', { tickets: [ticketRow('P-1')], archived: [] });
+  stream.emit('jobs', streamed === undefined ? { jobs } : { jobs, landings: streamed });
+  stream.emit('workspaces', { workspaces: [workspaceRow('app'), workspaceRow('web')] });
+  stream.emit('tickets', { tickets: [ticketRow('P-1')], archived: options.archived ?? [{ workspace: 'app', ticket: 'C-1', title: 'C-1' }, { workspace: 'app', ticket: 'T-1', title: 'T-1' }] });
   await page.flush();
   return page;
 }
 
 const statsReads = (page: Page): FetchRequest[] => page.requests.filter((request) => request.path.startsWith('api/stats'));
+const readPaths = (page: Page): string[] => statsReads(page).map((request) => request.path);
 
 // #stats opened and answered with data.
-async function openStats(data: unknown = payload()): Promise<Page> {
-  const page = await openPage('#stats');
+async function openStats(data: unknown = payload(), options: Parameters<typeof openPage>[1] = { landings: LANDINGS }): Promise<Page> {
+  const page = await openPage('#stats', options);
   statsReads(page).at(-1)!.respond(200, data);
   await page.flush();
   return page;
 }
 
 const root = (page: Page): FakeElement => page.$('stats');
-const body = (page: Page): FakeElement => root(page).querySelector('.st-body')!;
-const sections = (page: Page): FakeElement[] => body(page).children.filter((child) => (child as FakeElement).tagName === 'SECTION') as FakeElement[];
-const sectionOf = (page: Page, title: RegExp): FakeElement => sections(page).find((section) => title.test(section.querySelector('h3')!.textContent))!;
-const chart = (page: Page, id: string): FakeElement => root(page).querySelector(`[data-chart="${id}"]`)!;
-const toolButton = (page: Page, text: string): FakeElement => root(page).querySelectorAll('header button').find((node) => node.textContent === text)!;
-const rowTexts = (table: FakeElement): string[][] => table.querySelectorAll('tr').map((row) => (row.children as FakeElement[]).map((cell) => cell.textContent));
-const tableAfter = (section: FakeElement, index = 0): FakeElement => section.querySelectorAll('.st-scroll > table')[index]!;
+const view = (page: Page): FakeElement => page.$('stats-view');
+const body = (page: Page): FakeElement => view(page).querySelector('.st-body')!;
+const periodButton = (page: Page, days: number): FakeElement => view(page).querySelector(`[data-st="days-${days}"]`)!;
+const cards = (page: Page): FakeElement[] => body(page).querySelectorAll('.st-card');
+const card = (page: Page, title: string): FakeElement => cards(page).find((one) => one.querySelector('h3')!.textContent.startsWith(title))!;
+const tiles = (page: Page): string[][] => body(page).querySelectorAll('.st-tile').map((tile) => ['.st-tile-label', '.st-tile-value', '.st-tile-sub'].map((part) => tile.querySelector(part)!.textContent));
+const jobRows = (page: Page): FakeElement[] => card(page, 'Jobs').querySelectorAll('tbody tr');
+const tickets = (page: Page): string[] => jobRows(page).map((row) => row.querySelector('.st-tkey')!.textContent);
+const sortButton = (page: Page, key: string): FakeElement => view(page).querySelector(`[data-st="sort-${key}"]`)!;
+const filterTo = async (page: Page, workspace: string): Promise<void> => {
+  const filter = page.$('workspace-filter');
+  filter.value = workspace;
+  filter.dispatch('change');
+  await page.flush();
+};
+// Runs a step and answers the 60-second timers it started (a landing read's).
+async function started(page: Page, step: () => void): Promise<Page['timers']> {
+  const mark = page.timers.length;
+  step();
+  await page.flush();
+  return page.timers.slice(mark).filter((timer) => timer.ms === LANDING_MS);
+}
+// A jobs event with these landings, and the 60-second timers it started.
+const emitJobs = (page: Page, landings: unknown[]): Promise<Page['timers']> => started(page, () => page.streams.at(-1)!.emit('jobs', { jobs: LIVE, landings }));
 
-test('stats client: #stats and the Stats button open the page and read days=30; 7 days and a workspace read again; an older answer after a newer request is ignored', async () => {
-  const page = await openPage('#stats');
-  assert.deepEqual([root(page).hidden, page.$('board').hidden], [false, true]);
-  assert.deepEqual(statsReads(page).map((request) => request.path), ['api/stats?days=30']);
-  assert.match(body(page).textContent, /Loading the stats…/);
-
+test('stats client: More and the page select open #stats; the top bar moves into the page, marked Stats, and back to the board on Escape', async () => {
   const board = await openPage('');
   assert.equal(root(board).hidden, true);
+  board.$('open-more').click();
   board.$('open-stats').click();
   await board.flush();
-  assert.deepEqual([root(board).hidden, board.location.hash, statsReads(board).map((request) => request.path)], [false, '#stats', ['api/stats?days=30']]);
+  assert.deepEqual([root(board).hidden, board.$('board').hidden, board.location.hash, readPaths(board)], [false, true, '#stats', ['api/stats?days=30']]);
+  const bar = board.$('topbar');
+  assert.equal(bar.parentElement, root(board));
+  assert.deepEqual(root(board).children.map((child) => (child as FakeElement).id), ['topbar', 'stats-view']);
+  assert.deepEqual(['open-home', 'open-board', 'open-more', 'open-stats'].map((id) => board.$(id).getAttribute('aria-current')), [null, null, 'page', 'page']);
+  assert.equal(board.$('page-select').value, 'stats');
+  // The period chosen has the focus; Escape goes back to the board with its bar.
+  assert.equal(board.document.activeElement, periodButton(board, 30));
+  board.key('Escape');
+  await board.flush();
+  assert.deepEqual([root(board).hidden, board.$('board').hidden, board.location.hash], [true, false, '#']);
+  assert.equal(bar.parentElement, board.$('board'));
+  assert.equal(board.$('board').children.indexOf(bar) + 1, board.$('board').children.indexOf(board.$('board-hint')));
+  assert.deepEqual(['open-board', 'open-more', 'open-stats'].map((id) => board.$(id).getAttribute('aria-current')), ['page', null, null]);
+  assert.equal(board.$('page-select').value, 'board');
 
-  const first = statsReads(page)[0]!;
-  first.respond(200, payload());
-  await page.flush();
-  toolButton(page, '7 days').click();
-  await page.flush();
-  assert.equal(statsReads(page).at(-1)!.path, 'api/stats?days=7');
-  assert.equal(toolButton(page, '7 days').getAttribute('aria-pressed'), 'true');
-  assert.equal(toolButton(page, '30 days').getAttribute('aria-pressed'), 'false');
-  const pick = root(page).querySelector('select')!;
-  assert.equal(pick.getAttribute('aria-label'), 'Workspace');
-  assert.deepEqual(pick.querySelectorAll('option').map((option) => option.textContent), ['All workspaces', 'app', 'web']);
-  pick.value = 'app';
-  pick.dispatch('change');
-  await page.flush();
-  const reads = statsReads(page);
-  assert.deepEqual(reads.map((request) => request.path), ['api/stats?days=30', 'api/stats?days=7', 'api/stats?days=7&workspace=app']);
-  // The newer answer first, then the older one: the older is ignored.
-  reads[2]!.respond(200, payload({ days: 7, workspace: 'app', period: { from: '2026-11-01', to: '2026-11-07' } }));
-  await page.flush();
-  reads[1]!.respond(200, payload({ days: 7, period: { from: '2026-10-31', to: '2026-11-06' } }));
-  await page.flush();
-  assert.match(root(page).querySelector('header .t2')!.textContent, /^2026-11-01 to 2026-11-07 · as of 14:05$/);
-  toolButton(page, 'Refresh').click();
-  await page.flush();
-  assert.equal(statsReads(page).at(-1)!.path, 'api/stats?days=7&workspace=app');
+  const select = board.$('page-select');
+  select.value = 'stats';
+  select.dispatch('change');
+  await board.flush();
+  assert.deepEqual([root(board).hidden, board.location.hash, select.value, bar.parentElement === root(board)], [false, '#stats', 'stats', true]);
+  // Another page takes the bar back too.
+  board.location.hash = '#goals';
+  board.window.dispatch('hashchange');
+  await board.flush();
+  assert.equal(bar.parentElement, board.$('board'));
 });
 
-test('stats client: the warnings come first with their links (job, ticket, digest), an archived job without one; no warnings', async () => {
+test('stats client: #stats opens directly with 30 days focused; the period and the bar\'s workspace read at once; an older answer is ignored', async () => {
+  const page = await openPage('#stats');
+  assert.deepEqual([root(page).hidden, page.$('board').hidden, page.$('topbar').parentElement === root(page)], [false, true, true]);
+  assert.deepEqual(readPaths(page), ['api/stats?days=30']);
+  assert.equal(page.document.activeElement, periodButton(page, 30));
+  assert.match(body(page).textContent, /Loading the stats…/);
+  assert.deepEqual([7, 30, 90].map((days) => [periodButton(page, days).textContent, periodButton(page, days).getAttribute('aria-pressed')]),
+    [['7 days', 'false'], ['30 days', 'true'], ['90 days', 'false']]);
+  statsReads(page)[0]!.respond(200, payload());
+  await page.flush();
+  assert.equal(view(page).querySelector('.st-title')!.textContent, 'Stats');
+  assert.equal(view(page).querySelector('.st-asof')!.textContent, '2026-10-09 to 2026-11-07 · as of 14:05');
+
+  periodButton(page, 7).click();
+  await page.flush();
+  assert.deepEqual([periodButton(page, 7).getAttribute('aria-pressed'), periodButton(page, 30).getAttribute('aria-pressed')], ['true', 'false']);
+  await filterTo(page, 'app');
+  await filterTo(page, '');
+  await filterTo(page, 'web');
+  assert.deepEqual(readPaths(page), ['api/stats?days=30', 'api/stats?days=7', 'api/stats?days=7&workspace=app', 'api/stats?days=7', 'api/stats?days=7&workspace=web']);
+  // The newest answer first, then an older one: the older is ignored.
+  const reads = statsReads(page);
+  reads[4]!.respond(200, payload({ period: { from: '2026-11-01', to: '2026-11-07' } }));
+  await page.flush();
+  reads[2]!.respond(200, payload({ period: { from: '2026-10-31', to: '2026-11-06' } }));
+  await page.flush();
+  assert.equal(view(page).querySelector('.st-asof')!.textContent, '2026-11-01 to 2026-11-07 · as of 14:05');
+  // The bar's workspace select is the only one: the page has none of its own, nor Refresh, Back or What changed.
+  assert.deepEqual(view(page).querySelectorAll('select'), []);
+  assert.deepEqual(view(page).querySelectorAll('button').map((node) => node.textContent).filter((text) => /Refresh|Board|What changed|Esc/.test(text)), []);
+  assert.doesNotMatch(view(page).textContent, /anonymi/);
+});
+
+test('stats client: loading, a failed read with Retry, "No jobs yet"; Escape on the page goes back; the job, ticket, digest and board pages hide #stats', async () => {
+  const page = await openPage('#stats');
+  statsReads(page)[0]!.respond(500, '');
+  await page.flush();
+  assert.match(body(page).textContent, /The stats could not be read \(api\/stats\?days=30: HTTP 500\)\.Retry$/);
+  view(page).querySelectorAll('button').find((node) => node.textContent === 'Retry')!.click();
+  await page.flush();
+  assert.equal(statsReads(page).length, 2);
+  statsReads(page)[1]!.respond(200, payload({ workspaces: [], roles: payload().roles.map((row) => ({ ...row, runs: 0 })) }));
+  await page.flush();
+  assert.match(body(page).textContent, /No jobs yet\. The stats fill in once the factory has run a job\.$/);
+  assert.deepEqual(cards(page), []);
+
+  // Escape in the bar's workspace select only blurs it; on the page it goes back to the board.
+  page.$('workspace-filter').focus();
+  page.key('Escape');
+  assert.equal(root(page).hidden, false);
+  periodButton(page, 30).focus();
+  page.key('Escape');
+  assert.deepEqual([root(page).hidden, page.$('board').hidden, page.location.hash], [true, false, '#']);
+
+  for (const [hash, shown] of [['#app/T-1', 'job'], ['#app/P-1/ticket', 'ticket'], ['#digest', 'digest'], ['', 'board']] as const) {
+    page.location.hash = '#stats';
+    page.window.dispatch('hashchange');
+    await page.flush();
+    assert.equal(root(page).hidden, false, hash);
+    page.location.hash = hash;
+    page.window.dispatch('hashchange');
+    await page.flush();
+    assert.deepEqual([root(page).hidden, page.$(shown).hidden, page.$('topbar').parentElement === page.$('board')], [true, false, true], hash);
+  }
+});
+
+test('stats client: the landings seen at start read nothing; a new one reads at once, a reconnect\'s replay does not, another workspace\'s does not', async () => {
+  // Seeded by the api/jobs answer: the stream's first list repeats it.
+  const page = await openStats(payload(), { landings: LANDINGS, streamed: LANDINGS });
+  assert.equal(statsReads(page).length, 1);
+  const [window] = await emitJobs(page, [...LANDINGS, landing('app', 'N-1')]);
+  assert.equal(statsReads(page).length, 2);
+  assert.equal(statsReads(page)[1]!.path, 'api/stats?days=30');
+  // A reconnect replays the list: nothing new, nothing waits for the window's end.
+  const lost = page.streams.at(-1)!;
+  lost.emit('error');
+  await page.flush();
+  page.timers.filter((timer) => !timer.fired && !timer.cleared && timer.ms !== LANDING_MS).forEach((timer) => timer.fire());
+  await page.flush();
+  assert.notEqual(page.streams.at(-1), lost);
+  assert.deepEqual(await emitJobs(page, [...LANDINGS, landing('app', 'N-1')]), []);
+  window!.fire();
+  await page.flush();
+  assert.equal(statsReads(page).length, 2);
+
+  // Seeded by the stream's first list when api/jobs has no landings.
+  const late = await openStats(payload(), { streamed: LANDINGS });
+  assert.equal(statsReads(late).length, 1);
+  await emitJobs(late, LANDINGS);
+  assert.equal(statsReads(late).length, 1);
+  await emitJobs(late, [...LANDINGS, landing('app', 'N-2')]);
+  assert.equal(statsReads(late).length, 2);
+
+  // The same ticket's other run is new; another workspace's landing reads nothing while the bar shows app.
+  const other = await openStats(payload(), { landings: LANDINGS });
+  await filterTo(other, 'app');
+  assert.equal(statsReads(other).length, 2);
+  assert.deepEqual(await emitJobs(other, [...LANDINGS, landing('web', 'W-1')]), []);
+  assert.equal(statsReads(other).length, 2);
+  await emitJobs(other, [...LANDINGS, landing('web', 'W-1'), landing('app', 'C-1', '2026-11-07T11:00:00.000Z')]);
+  assert.deepEqual(readPaths(other).slice(2), ['api/stats?days=30&workspace=app']);
+
+  // A landing while another page is shown reads nothing, and is not new when Stats opens.
+  const away = await openPage('', { landings: LANDINGS });
+  await emitJobs(away, [...LANDINGS, landing('app', 'N-3')]);
+  assert.equal(statsReads(away).length, 0);
+  away.$('open-stats').click();
+  await away.flush();
+  await emitJobs(away, [...LANDINGS, landing('app', 'N-3')]);
+  assert.equal(statsReads(away).length, 1);
+});
+
+test('stats client: a landing read at once, the next ones in 60 seconds wait for their end and read once with the current period and filter; a user read keeps the window', async () => {
+  const page = await openStats(payload(), { landings: LANDINGS });
+  const [first] = await emitJobs(page, [...LANDINGS, landing('app', 'N-1')]);
+  assert.equal(statsReads(page).length, 2);
+  // A user read inside the window keeps it: the next landings wait.
+  periodButton(page, 7).click();
+  await page.flush();
+  assert.equal(statsReads(page).length, 3);
+  await emitJobs(page, [...LANDINGS, landing('app', 'N-1'), landing('app', 'N-2')]);
+  await emitJobs(page, [...LANDINGS, landing('app', 'N-1'), landing('app', 'N-2'), landing('web', 'N-3')]);
+  assert.equal(statsReads(page).length, 3);
+  // The filter moves to web before the end: web's landing still matches; the read has 7 days and web.
+  await filterTo(page, 'web');
+  assert.equal(statsReads(page).length, 4);
+  const [second] = await started(page, () => first!.fire());
+  assert.deepEqual(readPaths(page), ['api/stats?days=30', 'api/stats?days=30', 'api/stats?days=7', 'api/stats?days=7&workspace=web', 'api/stats?days=7&workspace=web']);
+  // That read starts another window: a landing in it waits; at its end nothing else waits.
+  assert.ok(second !== undefined);
+  assert.deepEqual(await emitJobs(page, [...LANDINGS, landing('app', 'N-1'), landing('app', 'N-2'), landing('web', 'N-3'), landing('web', 'N-4')]), []);
+  assert.equal(statsReads(page).length, 5);
+  const [third] = await started(page, () => second.fire());
+  assert.equal(statsReads(page).length, 6);
+  assert.deepEqual(await started(page, () => third!.fire()), []);
+  assert.equal(statsReads(page).length, 6);
+  // The window over, a landing reads at once again.
+  await emitJobs(page, [...LANDINGS, landing('app', 'N-1'), landing('app', 'N-2'), landing('web', 'N-3'), landing('web', 'N-4'), landing('web', 'N-5')]);
+  assert.equal(statsReads(page).length, 7);
+
+  // Waiting landings no longer shown by the filter read nothing at the end.
+  const moved = await openStats(payload(), { landings: LANDINGS });
+  const [movedWindow] = await emitJobs(moved, [...LANDINGS, landing('app', 'N-1')]);
+  await emitJobs(moved, [...LANDINGS, landing('app', 'N-1'), landing('app', 'N-2')]);
+  await filterTo(moved, 'web');
+  assert.equal(statsReads(moved).length, 3);
+  assert.deepEqual(await started(moved, () => movedWindow!.fire()), []);
+  assert.equal(statsReads(moved).length, 3);
+});
+
+test('stats client: leaving the page drops the read waiting for the end of the 60 seconds; the window itself goes on', async () => {
+  const page = await openStats(payload(), { landings: LANDINGS });
+  const [window] = await emitJobs(page, [...LANDINGS, landing('app', 'N-1')]);
+  await emitJobs(page, [...LANDINGS, landing('app', 'N-1'), landing('app', 'N-2')]);
+  assert.equal(statsReads(page).length, 2);
+  page.key('Escape');
+  await page.flush();
+  assert.equal(root(page).hidden, true);
+  // Back on Stats within the window: the open reads; a new landing waits for the window's end.
+  page.$('open-stats').click();
+  await page.flush();
+  assert.equal(statsReads(page).length, 3);
+  await emitJobs(page, [...LANDINGS, landing('app', 'N-1'), landing('app', 'N-2'), landing('app', 'N-3')]);
+  assert.equal(statsReads(page).length, 3);
+  // Left again: at the window's end nothing reads.
+  page.key('Escape');
+  await page.flush();
+  assert.deepEqual(await started(page, () => window!.fire()), []);
+  assert.equal(statsReads(page).length, 3);
+});
+
+test('stats client: the four tiles with their exact lines (the Codex gate in input and output tokens, no run counts); the Warnings tile is amber and focuses the Warnings title', async () => {
   const page = await openStats();
-  const [first] = sections(page);
-  assert.equal(first!.querySelector('h3')!.textContent, 'Warnings (5)');
-  const rows = first!.querySelectorAll('.st-warn li');
-  assert.deepEqual(rows.map((row) => row.querySelector('a')?.href ?? null), ['#app/T-1', '#app/P-1/ticket', '#digest/20261106T060000Z-scheduled', null, null]);
-  assert.equal(rows[0]!.querySelector('a')!.textContent, 'Open');
-  assert.match(rows[3]!.textContent, /reopened 3 times\.\(archived\)$/);
-  assert.equal(rows[4]!.textContent, '2026-11-04 cost $38.20, more than twice the usual $11.00 (median of the 30 days before).');
-  assert.equal(first!.querySelector('details summary')!.textContent, 'How warnings are found');
-  assert.equal(first!.querySelectorAll('details li').length, 8);
-  assert.equal(first!.querySelectorAll('button').some((node) => node.textContent.startsWith('Show all')), false);
-  assert.deepEqual(sections(page).map((section) => section.querySelector('h3')!.textContent),
-    ['Warnings (5)', 'Now', 'Does a second model pay?', 'Claude review on/off', 'Fix session fresh/resume', 'Recurring findings checklist with/without', 'Review stages', 'Spend', 'Load', 'Jobs (1)']);
-  assert.deepEqual(sectionOf(page, /^Now$/).querySelectorAll('.st-tile').map((tile) => tile.textContent), ['Running2', 'Waiting for you1', 'Paused0', 'Queued—']);
+  assert.deepEqual(tiles(page), [
+    ['Cost', '$4037', 'As Claude\'s runs report it; the Codex gate in tokens: 2.1M'],
+    ['Jobs finished', '228', '217 pushed, 4 aborted, 7 failed; 242 started'],
+    ['Time to ready', '1.6h', 'Median from start to ready · 2 median review rounds'],
+    ['Warnings', '5', 'Open warnings · 7 in all'],
+  ]);
+  assert.doesNotMatch(body(page).querySelector('.st-tiles')!.textContent, /runs?\b(?! report)/);
+  const warn = body(page).querySelectorAll('.st-tile')[3]!;
+  assert.deepEqual([warn.tagName, warn.className], ['BUTTON', 'st-tile st-tile-go st-tile-warn']);
+  assert.deepEqual(body(page).querySelectorAll('.st-tile').slice(0, 3).map((tile) => tile.tagName), ['DIV', 'DIV', 'DIV']);
+  warn.click();
+  await page.flush();
+  assert.equal(page.document.activeElement, view(page).querySelector('#st-warnings'));
+  assert.equal(page.location.hash, '#stats');
+
+  const calm = await openStats(payload({ warnings: FOLDED, totals: { ...payload().totals, median_time_to_ready_s: null, median_iterations: null } }));
+  assert.deepEqual(tiles(calm).slice(2), [['Time to ready', '—', 'Median from start to ready · — median review rounds'], ['Warnings', '0', 'Open warnings · 2 in all']]);
+  assert.equal(body(calm).querySelectorAll('.st-tile')[3]!.className, 'st-tile st-tile-go');
+});
+
+test('stats client: open warnings first, newest first, with labels, times and links; the archived jobs\' ones folded; the rules folded; disclosures stay open across a redraw', async () => {
+  const page = await openStats();
+  const warnings = card(page, 'Warnings');
+  assert.equal(warnings.querySelector('h3')!.textContent, 'Warnings 7');
+  assert.equal(warnings.querySelector('h3')!.id, 'st-warnings');
+  assert.equal(warnings.querySelector('.st-card-head')!.textContent, 'Warnings 7Jobs and days far from the usual.');
+  const [open, folded] = warnings.querySelectorAll('.st-warn');
+  const rowOf = (row: FakeElement) => [row.querySelector('.st-wlabel')!.textContent, row.querySelector('.st-warn-text')!.textContent.slice(0, 10), row.querySelector('.st-when')!.textContent,
+    row.querySelector('a')?.textContent ?? null, row.querySelector('a')?.href ?? null];
+  assert.deepEqual(open!.querySelectorAll('li').map(rowOf), [
+    ['Costly day', '2026-11-08', '2026-11-09 00:00', null, null],
+    ['Unusual job', 'T-1: cost ', '2026-11-07 12:00', 'Open the job', '#app/T-1'],
+    ['Review churn', 'P-2 stoppe', '2026-11-07 11:00', 'Open the job', '#web/P-2'],
+    ['Stage failing', 'The plan c', '2026-11-06 14:02', 'Open the ticket', '#app/P-1/ticket'],
+    ['Stage failing', 'The digest', '2026-11-06 08:00', 'Open the Digest', '#digest/20261106T060000Z-scheduled'],
+  ]);
+  const disclosures = warnings.querySelectorAll('details');
+  assert.deepEqual(disclosures.map((one) => [one.querySelector('summary')!.textContent, one.open]), [['Show the 2 about archived jobs', false], ['How warnings are found', false]]);
+  assert.equal(folded!.parentElement, disclosures[0]);
+  assert.deepEqual(folded!.querySelectorAll('li').map(rowOf), [
+    ['Unusual job', 'OLD-9: 12 ', '2026-11-07 13:00', null, null],
+    ['Review churn', 'C-1: revie', '2026-11-05 12:00', null, null],
+  ]);
+  assert.equal(disclosures[1]!.querySelectorAll('li').length, 8);
+  // Opened, both stay open when the page draws again (a sort).
+  for (const one of disclosures) {
+    one.open = true;
+    one.dispatch('toggle');
+  }
+  sortButton(page, 'cost').click();
+  await page.flush();
+  assert.deepEqual(card(page, 'Warnings').querySelectorAll('details').map((one) => one.open), [true, true]);
 
   const none = await openStats(payload({ warnings: [] }));
-  assert.equal(sections(none)[0]!.querySelector('h3')!.textContent, 'Warnings (0)');
-  assert.match(sections(none)[0]!.textContent, /No warnings: nothing is far from the usual\./);
+  assert.equal(card(none, 'Warnings').querySelector('h3')!.textContent, 'Warnings 0');
+  assert.equal(card(none, 'Warnings').querySelector('p')!.textContent, 'No warnings: nothing is far from the usual.');
+  assert.deepEqual(card(none, 'Warnings').querySelectorAll('summary').map((one) => one.textContent), ['How warnings are found']);
+  const onlyArchived = await openStats(payload({ warnings: FOLDED }));
+  assert.equal(card(onlyArchived, 'Warnings').querySelector('p')!.textContent, 'No open warnings.');
 });
 
-test('stats client: 10 of 12 warnings are listed, "Show all 12" shows the other 2 in place; the heading has the full count', async () => {
-  const warnings = Array.from({ length: 12 }, (_, index) => ({
-    kind: 'review_churn', text: `W-${index + 1}: review churn, finding R1 was reopened 3 times.`, at: '2026-11-05T10:00:00.000Z', target: null,
-  }));
-  const page = await openStats(payload({ warnings }));
-  const [first] = sections(page);
-  assert.equal(first!.querySelector('h3')!.textContent, 'Warnings (12)');
-  const texts = () => first!.querySelectorAll('.st-warn li').map((row) => row.textContent.slice(0, 4));
-  assert.deepEqual(texts(), ['W-1:', 'W-2:', 'W-3:', 'W-4:', 'W-5:', 'W-6:', 'W-7:', 'W-8:', 'W-9:', 'W-10']);
-  const more = first!.querySelectorAll('button').find((node) => node.textContent === 'Show all 12')!;
-  assert.ok(more);
+test('stats client: the jobs table: its columns and caption, state chips with the exact-run landing proof, the archive\'s keys, workspace lines and dots per workspace', async () => {
+  const page = await openStats();
+  const jobs = card(page, 'Jobs');
+  assert.equal(jobs.querySelector('.st-card-head')!.textContent, 'Jobs 9Up to 200 jobs with the highest recorded cost.');
+  assert.deepEqual(jobs.querySelectorAll('thead th').map((th) => th.textContent), ['Ticket', 'State', 'Started ↓', 'Rounds', 'Cost', 'Time to ready']);
+  const cells = jobRows(page).map((row) => (row.children as FakeElement[]).map((cell) => cell.textContent));
+  assert.deepEqual(cells, [
+    ['T-1Title T-1app', 'Working', '2026-11-06 10:00', '2', 'at least $1.50', '—'],
+    ['T-1Title T-1web', 'Pushed', '2026-11-05 10:00', '3', '$4.00', '1.0h'],
+    ['P-2Title P-2web', 'Pushed', '2026-11-04 10:00', '1', '$2.00', '30m'],
+    ['C-1Title C-1app', 'Landed', '2026-11-01 12:00', '2', '$1.50', '—'],
+    ['C-1Title C-1app', 'Pushed', '2026-10-30 12:00', '2', '$1.50', '—'],
+    ['M-3Title M-3web', 'Landed', '2026-10-29 12:00', '2', '$1.50', '—'],
+    ['U-5Title U-5app', 'Pushed', '2026-10-28 12:00', '2', '$1.50', '—'],
+    ['A-4Title A-4app', 'Archived', '2026-10-27 12:00', '2', '$1.50', '—'],
+    ['T-1Title T-1app', 'Archived', '2026-10-26 12:00', '2', '$1.50', '—'],
+  ]);
+  assert.deepEqual(jobRows(page).map((row) => row.querySelector('.st-chip')!.className.replace('st-chip st-chip-', '')), ['run', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'off', 'off']);
+  // The dots: app's T-1 and web's P-2 (live, warned); not web's T-1 nor the archived C-1.
+  assert.deepEqual(jobRows(page).map((row) => row.querySelector('.st-dot') !== null), [true, false, true, false, false, false, false, false, false]);
+  assert.equal(jobRows(page)[0]!.querySelector('.st-dot')!.getAttribute('aria-label'), 'Open warning');
+  // Live keys open the Stream; archived ones the archived Task when the archive has it, else plain text.
+  const keyOf = (row: FakeElement) => {
+    const key = row.querySelector('.st-tkey')!;
+    return [key.tagName, key.tagName === 'A' ? key.href : key.dataset.task ?? null];
+  };
+  assert.deepEqual(jobRows(page).map(keyOf), [
+    ['A', '#app/T-1'], ['A', '#web/T-1'], ['A', '#web/P-2'], ['BUTTON', 'app/C-1'], ['BUTTON', 'app/C-1'], ['SPAN', null], ['SPAN', null], ['SPAN', null], ['BUTTON', 'app/T-1'],
+  ]);
+  // The archived T-1, though a newer live T-1 shares its key, opens the archived Task.
+  jobRows(page)[8]!.querySelector('.st-tkey')!.click();
+  await page.flush();
+  assert.equal(page.$('drawer').hidden, false);
+  assert.equal(page.requests.at(-1)!.path, 'api/tickets/app/T-1/task?archived=1');
+  assert.equal(page.location.hash, '#stats');
+
+  // One workspace in the bar: no workspace line.
+  await filterTo(page, 'app');
+  statsReads(page).at(-1)!.respond(200, payload());
+  await page.flush();
+  assert.deepEqual(jobRows(page).map((row) => row.querySelector('.st-ws')), Array(9).fill(null));
+});
+
+test('stats client: the tickets snapshot updates the archived keys; every live state has its label and tone', async () => {
+  const page = await openStats(payload(), { landings: LANDINGS, archived: [] });
+  assert.equal(jobRows(page)[3]!.querySelector('.st-tkey')!.tagName, 'SPAN');
+  page.streams.at(-1)!.emit('tickets', { tickets: [ticketRow('P-1')], archived: [{ workspace: 'web', ticket: 'M-3', title: 'M-3' }, { workspace: 'app', ticket: 'C-1', title: 'C-1' }] });
+  await page.flush();
+  assert.deepEqual(jobRows(page).slice(3, 7).map((row) => row.querySelector('.st-tkey')!.dataset.task ?? null), ['app/C-1', 'app/C-1', 'web/M-3', null]);
+
+  const states = [['starting', 'Starting', 'run'], ['working', 'Working', 'run'], ['awaiting_review', 'In review', 'run'], ['preparing_mr', 'Preparing merge request', 'run'],
+    ['waiting_limit', 'Waiting for limits', 'you'], ['paused', 'Paused', 'off'], ['needs_human', 'Needs you', 'you'], ['ready_for_human_review', 'Ready for you', 'you'],
+    ['handed_over', 'Handed over', 'you'], ['pushed', 'Pushed', 'ok'], ['aborted', 'Aborted', 'bad'], ['failed', 'Failed', 'bad']] as const;
+  const all = await openStats(payload({ jobs: states.map(([state], index) => statsJob(`S-${index}`, { state })) }));
+  assert.deepEqual(jobRows(all).map((row) => [row.querySelector('.st-chip')!.textContent, row.querySelector('.st-chip')!.className]),
+    states.map(([, label, tone]) => [label, `st-chip st-chip-${tone}`]));
+});
+
+test('stats client: the chips follow the landing evidence without a read: seeded by the stream after the answer, replayed, then gone', async () => {
+  // No landings in api/jobs nor in the stream's first list: the archived pushed runs show Pushed.
+  const page = await openStats(payload(), {});
+  const chips = (): string[] => jobRows(page).slice(3, 7).map((row) => row.querySelector('.st-chip')!.textContent);
+  assert.deepEqual(chips(), ['Pushed', 'Pushed', 'Pushed', 'Pushed']);
+  // The first list with landings (only a seed: no read) turns the proven runs Landed at once.
+  assert.deepEqual(await emitJobs(page, LANDINGS), []);
+  assert.deepEqual(chips(), ['Landed', 'Pushed', 'Landed', 'Pushed']);
+  // A replay of the same list draws the same; C-1's landing gone takes its proof away.
+  await emitJobs(page, LANDINGS);
+  assert.deepEqual(chips(), ['Landed', 'Pushed', 'Landed', 'Pushed']);
+  assert.deepEqual(await emitJobs(page, LANDINGS.slice(1)), []);
+  assert.deepEqual(chips(), ['Pushed', 'Pushed', 'Landed', 'Pushed']);
+  // A list with no landings field at all takes every proof away.
+  page.streams.at(-1)!.emit('jobs', { jobs: LIVE });
+  await page.flush();
+  assert.deepEqual(chips(), ['Pushed', 'Pushed', 'Pushed', 'Pushed']);
+  assert.equal(statsReads(page).length, 1);
+});
+
+test('stats client: the focus stays on a job\'s link, an archived Task button, a warning\'s link and the Warnings title across redraws', async () => {
+  const page = await openStats();
+  const key = (index: number): FakeElement => jobRows(page)[index]!.querySelector('.st-tkey')!;
+  const snapshot = async (): Promise<void> => {
+    page.streams.at(-1)!.emit('tickets', { tickets: [ticketRow('P-1')], archived: [{ workspace: 'app', ticket: 'C-1', title: 'C-1' }, { workspace: 'app', ticket: 'T-1', title: 'T-1' }] });
+    await page.flush();
+  };
+  // web's live T-1 (app's live T-1 shares the ticket): its own link keeps the focus.
+  key(1).focus();
+  await snapshot();
+  assert.equal(page.document.activeElement, key(1));
+  assert.equal(key(1).href, '#web/T-1');
+  // The older C-1 run's Task button (the newer run has one too), over a read's answer.
+  key(4).focus();
+  await emitJobs(page, [...LANDINGS, landing('app', 'N-1')]);
+  assert.equal(statsReads(page).length, 2);
+  statsReads(page).at(-1)!.respond(200, payload());
+  await page.flush();
+  assert.equal(page.document.activeElement, key(4));
+  assert.equal(jobRows(page)[4]!.children[2]!.textContent, '2026-10-30 12:00');
+  // The Warnings title the tile focused, and a warning's link.
+  body(page).querySelectorAll('.st-tile')[3]!.click();
+  await snapshot();
+  assert.equal(page.document.activeElement, view(page).querySelector('#st-warnings'));
+  const digest = (): FakeElement => card(page, 'Warnings').querySelectorAll('.st-link').find((link) => link.textContent === 'Open the Digest')!;
+  digest().focus();
+  await snapshot();
+  assert.equal(page.document.activeElement, digest());
+});
+
+test('stats client: the jobs table stays scrolled sideways across a tickets snapshot, a sort and a read\'s answer', async () => {
+  const page = await openStats();
+  // The fake DOM has no scrollLeft of its own; the page reads and sets it like a browser's.
+  const table = (): FakeElement & { scrollLeft?: number } => card(page, 'Jobs').querySelector('.st-scroll')!;
+  const before = table();
+  before.scrollLeft = 137;
+  page.streams.at(-1)!.emit('tickets', { tickets: [ticketRow('P-1')], archived: [] });
+  await page.flush();
+  assert.notEqual(table(), before);
+  assert.equal(table().scrollLeft, 137);
+  table().scrollLeft = 42;
+  sortButton(page, 'cost').click();
+  await page.flush();
+  assert.equal(table().scrollLeft, 42);
+  await emitJobs(page, [...LANDINGS, landing('app', 'N-1')]);
+  statsReads(page).at(-1)!.respond(200, payload());
+  await page.flush();
+  assert.equal(statsReads(page).length, 2);
+  assert.equal(table().scrollLeft, 42);
+});
+
+test('stats client: a redraw with the focus on a control out of the scrolled table\'s view keeps scrollLeft and moves the focus to the new control without scrolling', async () => {
+  const page = await openStats();
+  const table = (): FakeElement & { scrollLeft?: number } => card(page, 'Jobs').querySelector('.st-scroll')!;
+  // The fake DOM's focus does not scroll; record how the page calls it instead.
+  const proto = Object.getPrototypeOf(table()) as { focus: (this: FakeElement, options?: FocusOptions) => void };
+  const original = proto.focus;
+  const calls: Array<{ node: FakeElement; options: FocusOptions | undefined }> = [];
+  proto.focus = function (this: FakeElement, options?: FocusOptions): void {
+    calls.push({ node: this, options });
+    original.call(this);
+  };
+  try {
+    // The Ticket header sits at the table's left edge, out of view once it is scrolled to the right.
+    const before = sortButton(page, 'ticket');
+    before.focus();
+    table().scrollLeft = 480;
+    calls.length = 0;
+    page.streams.at(-1)!.emit('tickets', { tickets: [ticketRow('P-1')], archived: [] });
+    await page.flush();
+    const after = sortButton(page, 'ticket');
+    assert.notEqual(after, before);
+    assert.equal(page.document.activeElement, after);
+    assert.equal(table().scrollLeft, 480);
+    // The options object comes from the page's own realm: compare its flag, not the object.
+    assert.deepEqual(calls.map(({ node, options }) => [node === after, options?.preventScroll]), [[true, true]]);
+  } finally {
+    proto.focus = original;
+  }
+});
+
+test('stats client: every column sorts both ways by its header button, missing times last, ties in the payload\'s order, aria-sort on the column sorted', async () => {
+  const rows = [
+    statsJob('SF-385-2', { created_at: '2026-11-03T08:00:00.000Z', iterations: 4, cost_usd: 65.59, time_to_ready_s: null, state: 'working' }),
+    statsJob('SF-41', { created_at: '2026-11-05T08:00:00.000Z', iterations: 2, cost_usd: 9.53, time_to_ready_s: 3600, state: 'pushed' }),
+    statsJob('SF-100', { created_at: 'not a time', iterations: 2, cost_usd: 12, time_to_ready_s: 1800, state: 'aborted' }),
+    statsJob('SF-9', { created_at: '2026-11-05T08:00:00.000Z', iterations: 7, cost_usd: 9.53, time_to_ready_s: 3600, state: 'needs_human' }),
+  ];
+  const page = await openStats(payload({ jobs: rows, warnings: [] }));
+  const sorts = (): Array<[string, string | null]> => card(page, 'Jobs').querySelectorAll('thead th').map((th) => [th.querySelector('button')!.dataset.st!.slice(5), th.getAttribute('aria-sort')]);
+  assert.deepEqual(tickets(page), ['SF-41', 'SF-9', 'SF-385-2', 'SF-100']);
+  assert.deepEqual(sorts().filter(([, sort]) => sort !== null), [['started', 'descending']]);
+  assert.equal(jobRows(page)[3]!.children[2]!.textContent, '—');
+  const click = async (key: string): Promise<string[]> => {
+    sortButton(page, key).click();
+    await page.flush();
+    return tickets(page);
+  };
+  assert.deepEqual(await click('started'), ['SF-385-2', 'SF-41', 'SF-9', 'SF-100']);
+  assert.deepEqual(sorts().find(([key]) => key === 'started'), ['started', 'ascending']);
+  assert.equal(sortButton(page, 'started').textContent, 'Started ↑');
+  assert.deepEqual(await click('ticket'), ['SF-9', 'SF-41', 'SF-100', 'SF-385-2']);
+  assert.deepEqual(sorts().filter(([, sort]) => sort !== null), [['ticket', 'ascending']]);
+  assert.deepEqual(await click('ticket'), ['SF-385-2', 'SF-100', 'SF-41', 'SF-9']);
+  assert.deepEqual(await click('state'), ['SF-100', 'SF-9', 'SF-41', 'SF-385-2']);
+  assert.deepEqual(await click('state'), ['SF-385-2', 'SF-41', 'SF-9', 'SF-100']);
+  assert.deepEqual(await click('rounds'), ['SF-9', 'SF-385-2', 'SF-41', 'SF-100']);
+  assert.deepEqual(sorts().filter(([, sort]) => sort !== null), [['rounds', 'descending']]);
+  assert.deepEqual(await click('rounds'), ['SF-41', 'SF-100', 'SF-385-2', 'SF-9']);
+  assert.deepEqual(await click('cost'), ['SF-385-2', 'SF-100', 'SF-41', 'SF-9']);
+  assert.deepEqual(await click('cost'), ['SF-41', 'SF-9', 'SF-100', 'SF-385-2']);
+  assert.deepEqual(await click('ready'), ['SF-41', 'SF-9', 'SF-100', 'SF-385-2']);
+  assert.deepEqual(await click('ready'), ['SF-100', 'SF-41', 'SF-9', 'SF-385-2']);
+  // The focus stays on the header button across the redraw.
+  sortButton(page, 'cost').focus();
+  sortButton(page, 'cost').click();
+  await page.flush();
+  assert.equal(page.document.activeElement, sortButton(page, 'cost'));
+});
+
+test('stats client: 25 of 26 jobs, then "Show all 26"; none of the removed sections, columns or charts', async () => {
+  const many = Array.from({ length: 26 }, (_, index) => statsJob(`J-${index + 1}`, { created_at: `2026-11-${String(index + 1).padStart(2, '0')}T08:00:00.000Z` }));
+  const page = await openStats(payload({ jobs: many }));
+  assert.equal(jobRows(page).length, 25);
+  assert.deepEqual(tickets(page).slice(0, 2), ['J-26', 'J-25']);
+  const more = card(page, 'Jobs').querySelectorAll('button').find((node) => node.textContent === 'Show all 26')!;
   more.click();
-  assert.equal(texts().length, 12);
-  assert.deepEqual(texts().slice(10), ['W-11', 'W-12']);
-  assert.equal(first!.querySelectorAll('button').some((node) => node.textContent === 'Show all 12'), false);
-  assert.equal(first!.querySelector('h3')!.textContent, 'Warnings (12)');
-});
-
-test('stats client: the second-opinion numbers and percentages with their cases; no iteration with both reviews', async () => {
-  const page = await openStats();
-  const cards = sectionOf(page, /second model/).querySelectorAll('.st-opinion');
-  assert.equal(cards[0]!.querySelector('h4')!.textContent, 'Codex found a blocker or major after Claude passed');
-  assert.deepEqual(cards[0]!.querySelectorAll('p').map((p) => p.textContent), ['1 of 4 iterations (25%)', '1 of its 2 findings were fixed']);
-  assert.equal(cards[0]!.querySelector('.st-cases a')!.href, '#app/T-1');
-  assert.equal(cards[0]!.querySelector('.st-cases li')!.textContent, 'T-1iteration 2 · 2 findings · 1 fixed');
-  assert.equal(cards[1]!.querySelector('h4')!.textContent, 'Claude found a new blocker or major right after a clean Codex gate');
-  assert.deepEqual(cards[1]!.querySelectorAll('p').map((p) => p.textContent).slice(0, 2), ['2 of 3 iterations (67%)', '0 of its 2 findings were fixed']);
-  assert.match(cards[1]!.textContent, /The next iteration is usually MR preparation or your own request/);
-  assert.equal(cards[1]!.querySelector('.st-cases a'), null);
-  assert.match(cards[1]!.querySelector('.st-cases li')!.textContent, /^C-1 \(archived\)iteration 3/);
-
-  const empty = { iterations: 0, caught: 0, findings: 0, fixed: 0, cases: [] };
-  const none = await openStats(payload({ second_opinion: { codex_after_claude: empty, claude_after_codex: empty } }));
-  assert.deepEqual(sectionOf(none, /second model/).querySelectorAll('.st-opinion p').map((p) => p.textContent),
-    ['No iteration in this period had both reviews.', 'No iteration in this period had both reviews.']);
-});
-
-test('stats client: the Claude review on/off table (SF-132) after the second opinion, an incomplete cost "at least", its note; with no job in either arm the empty text', async () => {
-  const page = await openStats();
-  const arms = sectionOf(page, /^Claude review on\/off$/);
-  assert.deepEqual(rowTexts(tableAfter(arms)), [
-    ['Claude review', 'Jobs', 'Delivered', 'Aborted', 'Cost', 'Per delivered', 'Median iterations', 'Codex findings', 'Per job'],
-    ['On', '3', '2', '1', 'at least $5.00', 'at least $2.50', '3', '2', '0.7'],
-    ['Off', '1', '0', '0', '$3.00', '—', '—', '1', '1'],
-  ]);
-  assert.equal(arms.querySelector('p')!.textContent, 'Jobs started before the experiment are in neither arm.');
-
-  const empty = (arm: string) => ({ arm, jobs: 0, delivered: 0, aborted: 0, cost_usd: 0, cost_complete: true, usd_per_delivered: null, median_iterations: null, codex_findings: 0, codex_findings_per_job: null });
-  const none = await openStats(payload({ arms: [empty('on'), empty('off')] }));
-  const noArms = sectionOf(none, /^Claude review on\/off$/);
-  assert.equal(noArms.querySelector('table'), null);
-  assert.deepEqual(noArms.querySelectorAll('p').map((p) => p.textContent), ['No jobs of the experiment yet.']);
-});
-
-test('stats client: the fix session fresh/resume table (SF-316-2) right under the Claude review one, per fix round and mean iterations, its note; with no job in either arm one line', async () => {
-  const page = await openStats();
-  const titles = sections(page).map((section) => section.querySelector('h3')!.textContent);
-  assert.equal(titles.indexOf('Fix session fresh/resume'), titles.indexOf('Claude review on/off') + 1);
-  const arms = sectionOf(page, /^Fix session fresh\/resume$/);
-  assert.deepEqual(rowTexts(tableAfter(arms)), [
-    ['Fix session', 'Jobs', 'Delivered', 'Aborted', 'Cost', 'Per delivered', 'Per fix round', 'Mean iterations', 'Codex findings', 'Per job'],
-    ['Fresh', '2', '1', '1', '$3.75', '$3.75', 'at least $0.38', '2', '1', '0.5'],
-    ['Resume', '3', '1', '0', 'at least $3.50', 'at least $3.50', '—', '2.3', '0', '0'],
-  ]);
-  assert.match(arms.querySelector('p')!.textContent, /^Per fix round: /);
-
-  const empty = (arm: string) => ({
-    arm, jobs: 0, delivered: 0, aborted: 0, cost_usd: 0, cost_complete: true, usd_per_delivered: null, median_iterations: null, mean_iterations: null, fix_round_usd: null, fix_round_complete: true, codex_findings: 0, codex_findings_per_job: null,
-  });
-  const none = await openStats(payload({ arms_fix_session: [empty('fresh'), empty('resume')] }));
-  const noArms = sectionOf(none, /^Fix session fresh\/resume$/);
-  assert.equal(noArms.querySelector('table'), null);
-  assert.deepEqual(noArms.querySelectorAll('p').map((p) => p.textContent), ['No jobs with a recorded fix session in this period.']);
-});
-
-test('stats client: the recurring findings checklist with/without table (SF-318-3) right under the fix session one, Codex fix verdicts, mean iterations and Implementer per delivered, its note; with no job in either arm one line', async () => {
-  const page = await openStats();
-  const titles = sections(page).map((section) => section.querySelector('h3')!.textContent);
-  assert.equal(titles.indexOf('Recurring findings checklist with/without'), titles.indexOf('Fix session fresh/resume') + 1);
-  const arms = sectionOf(page, /^Recurring findings checklist with\/without$/);
-  assert.deepEqual(rowTexts(tableAfter(arms)), [
-    ['Checklist', 'Jobs', 'Delivered', 'Aborted', 'Codex fix verdicts', 'Per job', 'Mean iterations', 'Implementer per delivered'],
-    ['With', '2', '1', '1', '1', '0.5', '1.5', 'at least $1.50'],
-    ['Without', '3', '0', '0', '2', '0.7', '2.3', '—'],
-  ]);
-  assert.match(arms.querySelector('p')!.textContent, /^Implementer per delivered: .* Jobs started without a recorded checklist are in neither arm\.$/);
-
-  const empty = (arm: string) => ({
-    arm, jobs: 0, delivered: 0, aborted: 0, cost_usd: 0, cost_complete: true, usd_per_delivered: null, median_iterations: null, codex_findings: 0, codex_findings_per_job: null,
-    codex_fix_verdicts: 0, codex_fix_verdicts_per_job: null, mean_iterations: null, implementer_usd: 0, implementer_complete: true, implementer_usd_per_delivered: null,
-  });
-  const none = await openStats(payload({ arms_findings_checklist: [empty('with'), empty('without')] }));
-  const noArms = sectionOf(none, /^Recurring findings checklist with\/without$/);
-  assert.equal(noArms.querySelector('table'), null);
-  assert.deepEqual(noArms.querySelectorAll('p').map((p) => p.textContent), ['No jobs with a recorded findings checklist in this period.']);
-});
-
-test('stats client: the stage table, the by-role table with "not recorded" and "at least"; the Table toggle swaps a chart for its numbers and back', async () => {
-  const page = await openStats();
-  const stages = sectionOf(page, /^Review stages$/);
-  assert.deepEqual(rowTexts(tableAfter(stages)), [
-    ['Stage', 'Runs', 'Failed', 'Blocker', 'Major', 'Nit', 'Led to a fix', 'Cost', 'Tokens', 'Cost per run', 'Rounds per ticket'],
-    ['Claude review', '2', '1', '1', '2', '3', '1', '$0.30', '1k in · 10 out', '$0.15', '—'],
-    ['Codex gate', '1', '0', '0', '1', '0', '1', '—', '1k in (0 cached) · 100 out', '—', '—'],
-    // SF-130: (4 runs + 1 failed) / 2 tickets.
-    ['Plan check', '4', '1', '0', '1', '0', '1 (Task revised)', '$0.50', 'not recorded', '$0.13', '2.5'],
-  ]);
-  // SF-317-2: the plan check by mode, with the tickets started after each and the share over 2 iterations.
-  assert.deepEqual(rowTexts(tableAfter(stages, 1)), [
-    ['Mode', 'Runs', 'Failed', 'Cost', 'Cost per run', 'Tickets started after it', 'More than 2 iterations'],
-    ['Full', '3', '1', 'at least $0.45', 'at least $0.15', '4', '1 (25%)'],
-    ['Follow-up', '1', '0', '$0.05', '$0.05', '0', '—'],
-  ]);
-  const spend = sectionOf(page, /^Spend$/);
-  assert.deepEqual(spend.querySelectorAll('.st-tile').map((tile) => tile.textContent), ['Cost$12.50Codex gate in tokens only', 'Codex gate tokens2.1M2.1M in (1.0M cached) · 40k out']);
-  assert.deepEqual(rowTexts(tableAfter(spend)).slice(0, 6), [
-    ['Role', 'Cost', 'Tokens', 'Runs'],
-    ['Implementer', 'at least $1.20', '340k in · 950 out', '3'],
-    ['Claude review', '$0.30', '1k in · 10 out', '2'],
-    // SF-132: the simplification's offers and the user's choices.
-    ['Simplification', '$0.00', '0 in · 0 out', '0 · offered 2 · taken 1 · skipped 1'],
-    // SF-309-7: the last review, cost only.
-    ['Last review', '$0.00', 'not recorded', '0'],
-    ['Codex gate', 'tokens only', '1k in (0 cached) · 100 out', '1'],
-  ]);
-  assert.deepEqual(rowTexts(tableAfter(spend)).slice(6).map((row) => row[2]), ['not recorded', 'not recorded', 'not recorded']);
-  assert.deepEqual(rowTexts(tableAfter(spend, 1))[1], ['app', '$1.20', '$0.30', '$0.00', '$0.00', '$0.50', '$0.00', '$2.00', '1.1k', '1', '1.5h']);
-  // SF-130: the Plan column, the job's plan-check rounds and cost, one unknown.
-  assert.deepEqual(rowTexts(tableAfter(sectionOf(page, /^Jobs/)))[0], ['Workspace', 'Ticket', 'Title', 'State', 'Started', 'Iterations', 'Cost', 'Plan', 'Codex tokens', 'Claude B/M/N', 'Codex B/M/N', 'Time to ready']);
-  assert.deepEqual(rowTexts(tableAfter(sectionOf(page, /^Jobs/)))[1], ['app', 'T-1', 'Demo', 'needs human', '2026-11-06 10:00', '2', 'at least $1.50', '3 rounds · at least $0.75', '1.1k', '1 / 2 / 3', '0 / 1 / 0', '—']);
-  const complete = await openStats(payload({ jobs: [{ ...payload().jobs[0], plan_check_usd_complete: true }, { ...payload().jobs[0], ticket: 'T-2', plan_checks: 0, plan_check_usd: 0 }] }));
-  assert.deepEqual(rowTexts(tableAfter(sectionOf(complete, /^Jobs/))).slice(1).map((row) => row[7]), ['3 rounds · $0.75', '—']);
-  assert.deepEqual(sectionOf(page, /^Load$/).querySelectorAll('.st-tile').map((tile) => tile.textContent),
-    ['Jobs started3', 'Finished2pushed 1 · aborted 1 · failed 0', 'Time to ready1.5hmedian', 'Iterations2median of pushed jobs']);
-
-  const box = chart(page, 'cost-day');
-  assert.equal(box.querySelector('h4')!.textContent, 'Cost per day');
-  const toggle = box.querySelector('button')!;
-  assert.deepEqual([toggle.textContent, toggle.getAttribute('aria-pressed'), box.querySelector('table')], ['Table', 'false', null]);
-  assert.ok(box.querySelector('svg') !== null);
-  assert.deepEqual(box.querySelectorAll('.st-legend .st-key').map((key) => key.textContent), ['Implementer', 'Claude review', 'Simplification', 'Last review', 'Plan check', 'Digest', 'Explanations']);
-  toggle.click();
   await page.flush();
-  const tabled = chart(page, 'cost-day');
-  assert.equal(tabled.querySelector('svg'), null);
-  assert.deepEqual([tabled.querySelector('button')!.textContent, tabled.querySelector('button')!.getAttribute('aria-pressed')], ['Chart', 'true']);
-  assert.deepEqual(rowTexts(tabled.querySelector('table')!), [
-    ['Day', 'Implementer', 'Claude review', 'Simplification', 'Last review', 'Plan check', 'Digest', 'Explanations', 'Total'],
-    ['2026-11-06', '$1.20', '$0.30', '$0.00', '$0.00', '$0.00', '$0.00', '$0.00', '$1.50'],
-    ['2026-11-07', '$0.00', '$0.00', '$0.00', '$0.00', '$0.00', '$0.00', '$0.00', '$0.00'],
-  ]);
-  tabled.querySelector('button')!.click();
-  await page.flush();
-  assert.ok(chart(page, 'cost-day').querySelector('svg') !== null);
-  assert.equal(chart(page, 'cost-day').querySelector('table'), null);
-});
+  assert.equal(jobRows(page).length, 26);
+  assert.equal(tickets(page).at(-1), 'J-1');
+  assert.equal(card(page, 'Jobs').querySelectorAll('button').some((node) => node.textContent.startsWith('Show all')), false);
 
-test('stats client LR7-3 (SF-309-7): the role row "Last review" with its cost and no tokens, its column in the cost per day and by workspace with its own series class, the stage rule naming it', async () => {
-  const data = payload();
-  const page = await openStats({
-    ...data,
-    days_rows: [{ ...data.days_rows[0], cost: { ...data.days_rows[0]!.cost, last_review: 0.05 } }, data.days_rows[1]],
-    roles: data.roles.map((row) => (row.role === 'last_review' ? { ...row, cost_usd: 0.05, runs: 1 } : row)),
-    by_workspace: [{ ...data.by_workspace[0], cost: { ...data.by_workspace[0]!.cost, last_review: 0.05 }, total_usd: 2.05 }],
-  });
-  const spend = sectionOf(page, /^Spend$/);
-  assert.deepEqual(rowTexts(tableAfter(spend))[4], ['Last review', '$0.05', 'not recorded', '1']);
-  assert.deepEqual(rowTexts(tableAfter(spend, 1)).map((row) => row.slice(0, 6)), [
-    ['Workspace', 'Implementer', 'Claude review', 'Simplification', 'Last review', 'Plan check'],
-    ['app', '$1.20', '$0.30', '$0.00', '$0.05', '$0.50'],
-  ]);
-  assert.ok(chart(page, 'by-workspace').querySelectorAll('rect').some((rect) => rect.getAttribute('class') === 'st-c-last_review'));
-  const columns = chart(page, 'cost-day').querySelector('svg')!;
-  const rect = columns.querySelectorAll('rect').find((one) => one.getAttribute('class') === 'st-c-last_review')!;
-  assert.equal(rect.querySelector('title')!.textContent, '2026-11-06 · Last review: $0.05');
-  chart(page, 'cost-day').querySelector('button')!.click();
-  await page.flush();
-  assert.deepEqual(rowTexts(chart(page, 'cost-day').querySelector('table')!).slice(0, 2).map((row) => row.slice(3, 5)), [['Simplification', 'Last review'], ['$0.00', '$0.05']]);
-  assert.ok(sections(page)[0]!.querySelectorAll('details li').some((rule) =>
-    rule.textContent === 'The last 3 runs of a stage (Claude review, Codex gate, simplification, last review, plan check, digest, explanation) all failed.'));
-});
-
-test('stats client: the charts are SVG made with createElementNS and class attributes, each rect titled; no element of the page has a style attribute', async () => {
-  const page = await openStats();
-  const svgs = root(page).querySelectorAll('svg');
-  assert.ok(svgs.length >= 4);
-  for (const svg of svgs) {
-    assert.equal(svg.namespaceURI, SVG);
-    assert.equal(svg.getAttribute('role'), 'img');
-    assert.equal(svg.getAttribute('width'), '100%');
-    for (const node of svg.all()) {
-      assert.equal(node.namespaceURI, SVG);
-    }
+  const text = body(page).textContent;
+  for (const gone of ['Now', 'Does a second model pay?', 'Claude review on/off', 'Fix session', 'Recurring findings checklist', 'Review stages', 'Spend', 'Load', 'Codex tokens', 'Claude B/M/N', 'Plan check', 'Cost per day']) {
+    assert.equal(text.includes(gone), false, gone);
   }
-  const columns = chart(page, 'cost-day').querySelector('svg')!;
-  assert.deepEqual([columns.getAttribute('viewBox'), columns.getAttribute('aria-label')], ['0 0 720 220', 'Cost per day']);
-  // Gridlines at 0, ¼, ½, ¾ and the top (2, the smallest nice value above $1.50).
-  assert.deepEqual(columns.querySelectorAll('line').map((line) => line.getAttribute('class')), ['st-grid', 'st-grid', 'st-grid', 'st-grid', 'st-grid']);
-  assert.deepEqual(columns.querySelectorAll('text').slice(0, 5).map((text) => text.textContent), ['$0.00', '$0.50', '$1.00', '$1.50', '$2.00']);
-  const rects = columns.querySelectorAll('rect');
-  assert.deepEqual(rects.map((rect) => rect.getAttribute('class')), ['st-c-implementer', 'st-c-claude_review']);
-  assert.equal(rects[0]!.querySelector('title')!.textContent, '2026-11-06 · Implementer: $1.20');
-  const bars = chart(page, 'findings').querySelector('svg')!;
-  assert.equal(bars.getAttribute('viewBox'), '0 0 720 84');
-  assert.deepEqual(bars.querySelectorAll('rect').map((rect) => rect.getAttribute('class')), ['st-c-blocker', 'st-c-major', 'st-c-nit', 'st-c-major', 'st-c-major']);
-  const styled = [page.document.documentElement, ...page.document.documentElement.all()].filter((node) => node.attributes.has('style') || node.style.properties.size > 0);
-  assert.deepEqual(styled.filter((node) => root(page).contains(node)), []);
-  assert.deepEqual(root(page).all().filter((node) => node.attributes.has('style')), []);
+  assert.deepEqual(cards(page).map((one) => one.querySelector('h3')!.textContent.replace(/ \d+$/, '')), ['Warnings', 'Jobs']);
+  assert.deepEqual(view(page).querySelectorAll('svg, [data-chart], .st-chart'), []);
+  assert.deepEqual(view(page).all().filter((node) => node.attributes.has('style')), []);
 });
 
-test('stats client: an all-zero chart keeps its box, title and toggle with the muted line in place of the SVG; its table shows the zeros', async () => {
-  const zero = { day: '2026-11-07', cost: ZERO_COST, codex_tokens: ZERO_TOKENS, started: 0, finished: 0 };
-  const page = await openStats(payload({ days_rows: [{ ...zero, day: '2026-11-06' }, zero], by_workspace: [], stages: payload().stages.map((row) => ({ ...row, findings: { blocker: 0, major: 0, nit: 0 } })) }));
-  for (const [id, title, line] of [
-    ['cost-day', 'Cost per day', 'No cost in this period.'], ['tokens-day', 'Codex gate tokens per day', 'No Codex gate run in this period.'],
-    ['started-day', 'Jobs started per day', 'No job started in this period.'], ['findings', 'Findings per stage', 'No findings in this period.'],
-  ]) {
-    const box = chart(page, id!);
-    assert.equal(box.className, 'st-chart', id);
-    assert.equal(box.querySelector('h4')!.textContent, title);
-    assert.equal(box.querySelector('button')!.textContent, 'Table');
-    assert.equal(box.querySelector('svg'), null);
-    assert.equal(box.querySelector('p.st-none')!.textContent, line);
-  }
-  chart(page, 'started-day').querySelector('button')!.click();
-  await page.flush();
-  assert.deepEqual(rowTexts(chart(page, 'started-day').querySelector('table')!), [['Day', 'Jobs started'], ['2026-11-06', '0'], ['2026-11-07', '0']]);
+test('stats client: the notes of a truncated or partial read stay under the jobs', async () => {
+  const page = await openStats(payload({ notes: { truncated: 4, unreadable: 2, events_skipped: 1, digest_excluded: true } }));
+  const notes = body(page).querySelector('.st-notes')!;
+  assert.equal(body(page).children.at(-1), notes);
+  assert.deepEqual(notes.querySelectorAll('p').map((p) => p.textContent), [
+    'Only the newest 1000 jobs are counted; 4 older ones are left out.', '2 files could not be read and are left out.',
+    '1 event logs are too large to read; their tokens and time to ready are missing.', 'Digests have no workspace and are not counted here.',
+  ]);
 });
 
 test('stats client: opening #stats from a job page leaves the job (its stream closes) and closes an open drawer', async () => {
@@ -444,39 +677,4 @@ test('stats client: opening #stats from a job page leaves the job (its stream cl
   assert.equal(jobStream.closed, true);
   assert.equal(page.streams.at(-1)!.url, 'api/stream?');
   assert.deepEqual([page.$('drawer').hidden, page.$('job').hidden, root(page).hidden], [true, true, false]);
-});
-
-test('stats client: loading, a failed read with Retry, "No jobs yet"; Escape goes back to the board; the board, job, ticket and digest pages hide #stats', async () => {
-  const page = await openPage('#stats');
-  statsReads(page)[0]!.respond(500, '');
-  await page.flush();
-  assert.match(body(page).textContent, /^The stats could not be read \(api\/stats\?days=30: HTTP 500\)\.Retry$/);
-  root(page).querySelectorAll('button').find((node) => node.textContent === 'Retry')!.click();
-  await page.flush();
-  assert.equal(statsReads(page).length, 2);
-  const roles = payload().roles.map((row) => ({ ...row, runs: 0 }));
-  statsReads(page)[1]!.respond(200, payload({ workspaces: [], roles }));
-  await page.flush();
-  assert.equal(body(page).textContent, 'No jobs yet. The stats fill in once the factory has run a job.');
-  assert.deepEqual(sections(page), []);
-
-  // Escape in the select only blurs it; on the page it goes back to the board.
-  const pick = root(page).querySelector('select')!;
-  pick.focus();
-  page.key('Escape');
-  assert.equal(root(page).hidden, false);
-  root(page).querySelector('[data-back]')!.focus();
-  page.key('Escape');
-  assert.deepEqual([root(page).hidden, page.$('board').hidden, page.location.hash], [true, false, '#']);
-
-  for (const [hash, shown] of [['#app/T-1', 'job'], ['#app/P-1/ticket', 'ticket'], ['#digest', 'digest'], ['', 'board']] as const) {
-    page.location.hash = '#stats';
-    page.window.dispatch('hashchange');
-    await page.flush();
-    assert.equal(root(page).hidden, false, hash);
-    page.location.hash = hash;
-    page.window.dispatch('hashchange');
-    await page.flush();
-    assert.deepEqual([root(page).hidden, page.$(shown).hidden], [true, false], hash);
-  }
 });

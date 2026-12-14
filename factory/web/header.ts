@@ -1,6 +1,7 @@
 // header.js, the dashboard's fourth script (DASHBOARD_SCRIPTS in src/dashboard.ts), built from
 // web/header.ts into dist/web/: the top bar of the two main views, the home and the board
-// (home.js), and the run queue's controls in the board's Waiting header. One row from 1100 px:
+// (home.js), which the Stats page carries while it is shown (reports.js openStats; leavePages puts
+// it back), and the run queue's controls in the board's Waiting header. One row from 1100 px:
 // the name, Home with the count of what needs the user (every workspace, whatever the filter),
 // Board (each marked while its view is shown), Settings (the Workspaces drawer, which links to the
 // Workflow and Skills pages), More (a menu of Goals, Stats, Digest and Worklog, each with what it
@@ -80,14 +81,17 @@ function renderFilter(): void {
 // The main view shown, as the tabs and the page select name it: the home while it is shown, else
 // the board.
 const mainShown = (): MainView => (ui.screen === 'home' ? 'home' : 'board');
+// The page the bar marks current: Stats while it is shown (its page carries the bar), else the
+// main view.
+const pageShown = (): MainView | 'stats' => (ui.screen === 'stats' ? 'stats' : mainShown());
 
-// The top bar: Home's count, the filter, the main view's tab and page, the health dot, and the
-// Waiting header's run queue.
+// The top bar: Home's count, the filter, the current page's tab (More and its Stats item for
+// Stats) and page, the health dot, and the Waiting header's run queue.
 function renderHeader(): void {
   renderHomeCount();
   renderFilter();
-  const view = mainShown();
-  for (const [id, tab] of [['open-home', 'home'], ['open-board', 'board']] as const) {
+  const view = pageShown();
+  for (const [id, tab] of [['open-home', 'home'], ['open-board', 'board'], ['open-more', 'stats'], ['open-stats', 'stats']] as const) {
     if (tab === view) {
       byId(id).setAttribute('aria-current', 'page');
     } else {
@@ -244,15 +248,15 @@ function initHeader(): void {
   byId('more-menu').addEventListener('click', () => setMoreNav(false));
   byId('queue-toggle').addEventListener('click', toggleRunQueue);
   byId('queue-hold').addEventListener('click', holdQueue);
-  // The page select opens what the tabs open, then shows the main view shown (the bar is the main
-  // views').
+  // The page select opens what the tabs open, then shows the page shown (the bar is the main
+  // views' and Stats').
   const pages = byIdAs('page-select', 'select');
-  pages.value = mainShown();
+  pages.value = pageShown();
   pages.addEventListener('change', () => {
     const open = PAGE_OPEN[pages.value];
     byId('merge-requests').hidden = true;
     open?.();
-    pages.value = mainShown();
+    pages.value = pageShown();
   });
   const filter = byIdAs('workspace-filter', 'select');
   filter.addEventListener('change', () => {
@@ -260,6 +264,11 @@ function initHeader(): void {
     renderBoard();
     if (ui.screen === 'board') {
       setHash();
+    }
+    // Stats reads the workspace chosen at once.
+    if (ui.screen === 'stats') {
+      renderStats();
+      void loadStats();
     }
   });
 }

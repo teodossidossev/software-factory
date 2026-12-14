@@ -36,6 +36,8 @@ function openStream(): void {
   source.addEventListener('jobs', (message: MessageEvent<string>) => {
     state.jobs = jobsOf(message.data);
     state.landings = landingsOf(message.data);
+    // A new landing reads Stats again (reports.js).
+    stLanded(message.data);
     state.jobsSeen += 1;
     // A start whose board read failed is settled by this one.
     for (const [ticket, hold] of state.startHolds) {
@@ -72,6 +74,8 @@ function openStream(): void {
     if (ui.job !== null) {
       renderHead();
     }
+    // Stats' archived keys open the archived Task while the archive has it.
+    renderStats();
     // Changed names the tickets the event is about; absent, it may be about any.
     refreshTicket(Array.isArray(data.changed) ? data.changed : null);
     if (ui.pending) {
@@ -488,6 +492,8 @@ function load(): void {
   getText('api/jobs').then((text) => {
     state.jobs = jobsOf(text);
     state.landings = landingsOf(text);
+    // The landings seen so far: Stats reads again only on newer ones (reports.js).
+    stLanded(text);
     // The port is known now: the worklog's command field may be editable (worklog.js).
     worklogPortKnown();
     renderBoard();

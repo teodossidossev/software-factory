@@ -442,33 +442,48 @@ function dgBranches(branches: readonly DigestBranch[], repo: DigestRepo | null, 
 
 // ---------- The Stats page ----------
 
-// A series of a chart: its colour key, its name and its value of an item.
-interface StSeries<T> {
-  key: string;
-  name: string;
-  value: (item: T) => number;
-}
-
-// The Stats page (#stats): the period (7, 30 or 90 days) and the workspace chosen (null: all), the
-// payload as last read, a read's error, the read under way, and the charts shown as tables. In page
-// memory only; read on open, on a change and on Refresh, never on a timer.
+// The Stats page (#stats): the period (7, 30 or 90 days), the payload as last read, a read's error,
+// the read under way, the jobs table's sort and whether it shows every row, and the disclosures
+// open (the warnings about archived jobs, the rules). The workspace is the top bar's filter
+// (state.filter). In page memory only; read on open, on a change of the period or the filter, on
+// Retry and on a new landing (stLanded), never on a timer of its own.
+type StSortKey = 'ticket' | 'state' | 'started' | 'rounds' | 'cost' | 'ready';
 const st: {
   days: number;
-  workspace: string | null;
   data: StatsPayload | null;
   error: string | null;
   load: number;
-  tables: Set<string>;
-  warningsAll: boolean;
-} = { days: 30, workspace: null, data: null, error: null, load: 0, tables: new Set(), warningsAll: false };
+  sort: { key: StSortKey; desc: boolean };
+  jobsAll: boolean;
+  open: Set<string>;
+} = { days: 30, data: null, error: null, load: 0, sort: { key: 'started', desc: true }, jobsAll: false, open: new Set() };
+// The landings seen (by workspace, ticket and created_at; null until the first list that has
+// landings), those of the last list (the chips' evidence), the timer of the 60 seconds after a
+// read a landing caused (null: none runs), and the workspaces of the landings that arrived in
+// those seconds.
+const ST_LANDING_MS = 60_000;
+const stLand: { seen: Set<string> | null; drawn: Set<string>; window: ReturnType<typeof setTimeout> | null; queued: Set<string> } = {
+  seen: null, drawn: new Set(), window: null, queued: new Set(),
+};
 const SVG_NS = 'http://www.w3.org/2000/svg';
-const ST_ROLES: Readonly<Record<StatsRole, string>> = { implementer: 'Implementer', claude_review: 'Claude review', simplify: 'Simplification', last_review: 'Last review', codex_gate: 'Codex gate', task_check: 'Plan check', digest: 'Digest', explanation: 'Explanations' };
-const ST_COST_ROLES: readonly StatsCostRole[] = ['implementer', 'claude_review', 'simplify', 'last_review', 'task_check', 'digest', 'explanation'];
-const ST_STAGES: Readonly<Record<string, string>> = { claude_review: 'Claude review', codex_gate: 'Codex gate', task_check: 'Plan check' };
-const ST_SEVERITIES: ReadonlyArray<{ key: keyof StatsFindings; name: string }> = [{ key: 'blocker', name: 'Blocker' }, { key: 'major', name: 'Major' }, { key: 'nit', name: 'Nit' }];
-const ST_DAY_CHARTS: readonly string[] = ['cost-day', 'tokens-day', 'started-day'];
-// The warnings listed before "Show all N".
-const ST_WARNINGS_SHOWN = 10;
+// The jobs listed before "Show all N".
+const ST_JOBS_SHOWN = 25;
+// A warning's label by its kind, and what its link opens by the target's kind.
+const ST_KINDS: Readonly<Record<string, string>> = { job_unusual: 'Unusual job', review_churn: 'Review churn', cost_spike: 'Costly day', stage_failing: 'Stage failing' };
+const ST_OPENS: Readonly<Record<StatsTarget['kind'], string>> = { job: 'Open the job', ticket: 'Open the ticket', digest: 'Open the Digest' };
+// A job's state in the jobs table: its label and its tone (app.css .st-chip-*): run (--accent on
+// --selected), you (--warn on --panel), off (--muted on --panel-2), ok (--add on --panel) and bad
+// (--del on --del-bg).
+const ST_STATES: Readonly<Record<string, readonly [string, string]>> = {
+  starting: ['Starting', 'run'], working: ['Working', 'run'], awaiting_review: ['In review', 'run'], preparing_mr: ['Preparing merge request', 'run'],
+  waiting_limit: ['Waiting for limits', 'you'], paused: ['Paused', 'off'], needs_human: ['Needs you', 'you'], ready_for_human_review: ['Ready for you', 'you'],
+  handed_over: ['Handed over', 'you'], pushed: ['Pushed', 'ok'], aborted: ['Aborted', 'bad'], failed: ['Failed', 'bad'],
+};
+// The columns of the jobs table: their sort key, name, and whether they hold numbers (right-aligned).
+const ST_COLUMNS: ReadonlyArray<{ key: StSortKey; name: string; num: boolean }> = [
+  { key: 'ticket', name: 'Ticket', num: false }, { key: 'state', name: 'State', num: false }, { key: 'started', name: 'Started', num: false },
+  { key: 'rounds', name: 'Rounds', num: true }, { key: 'cost', name: 'Cost', num: true }, { key: 'ready', name: 'Time to ready', num: true },
+];
 // The rules of the warnings (src/stats.ts), one plain sentence each.
 const ST_RULES = [
   'A job costs more than three times the median of the last 30 finished jobs of its workspace, and at least $5 (with at least 5 such jobs).',
@@ -505,16 +520,6 @@ function stDuration(seconds: unknown): string {
   return seconds < 86400 ? `${(seconds / 3600).toFixed(1)}h` : `${(seconds / 86400).toFixed(1)}d`;
 }
 const stCount = (value: unknown): string => (typeof value !== 'number' ? '—' : Number.isInteger(value) ? String(value) : value.toFixed(1));
-const stPercent = (part: number, whole: number): string => `${Math.round((part / whole) * 100)}%`;
-function stTokenLine(tokens: StatsClaudeTokens | StatsGateTokens | null | undefined): string {
-  if (tokens === null || tokens === undefined) {
-    return 'not recorded';
-  }
-  return 'cached_input' in tokens
-    ? `${stTokens(tokens.input)} in (${stTokens(tokens.cached_input)} cached) · ${stTokens(tokens.output)} out`
-    : `${stTokens(tokens.input)} in · ${stTokens(tokens.output)} out`;
-}
-const stFindings = (findings: StatsFindings): string => `${findings.blocker} / ${findings.major} / ${findings.nit}`;
 
 function openStats(): void {
   if (ui.job !== null) {
@@ -533,17 +538,22 @@ function openStats(): void {
   leavePages();
   const page = byId('stats');
   page.hidden = false;
+  // The main views' top bar, above the content renderStats draws; leavePages puts it back.
+  page.prepend(byId('topbar'));
+  st.jobsAll = false;
+  renderHeader();
   renderStats();
   setHash();
-  page.querySelector<HTMLElement>('[data-back]')?.focus();
+  page.querySelector<HTMLElement>(`[data-st="days-${st.days}"]`)?.focus();
   void loadStats();
 }
 
-// One read of the payload; its answer is applied only when it is the last read and the page is shown.
+// One read of the payload, of the period and the top bar's workspace (none: every workspace); its
+// answer is applied only when it is the last read and the page is shown.
 async function loadStats(): Promise<void> {
   st.load += 1;
   const load = st.load;
-  const path = `api/stats?days=${st.days}${st.workspace === null ? '' : `&workspace=${encodeURIComponent(st.workspace)}`}`;
+  const path = `api/stats?days=${st.days}${state.filter === '' ? '' : `&workspace=${encodeURIComponent(state.filter)}`}`;
   try {
     const data = payload<StatsPayload>(await getText(path));
     if (load !== st.load || ui.screen !== 'stats') {
@@ -560,24 +570,56 @@ async function loadStats(): Promise<void> {
   renderStats();
 }
 
-// The top of a chart's axis: the smallest of 1, 2, 2.5, 5, 10 × a power of ten at or above max.
-function stTop(max: number): number {
-  if (!(max > 0)) {
-    return 1;
+const stLandingKey = (row: LandingRow): string => JSON.stringify([row.workspace, row.ticket, row.created_at]);
+// Whether the top bar's filter shows the workspace.
+const stShows = (workspace: string): boolean => state.filter === '' || state.filter === workspace;
+
+// The landings of an api/jobs answer or a jobs event (main.js). The first list that has landings
+// only seeds the ones seen; after it, a landing not seen before (a reconnect's replay is) of a
+// workspace the filter shows reads the Stats again while the page is shown: at once, unless a read
+// a landing caused ran in the last 60 seconds; then its workspace waits for the end of those
+// seconds, which reads once if a waiting workspace still matches the filter. Any change of the
+// list (a landing added, replayed differently or gone, the seed too) redraws the jobs' chips at
+// once, without a read.
+function stLanded(text: string): void {
+  const rows = payload<JobsPayload>(text).landings;
+  const now = new Set((Array.isArray(rows) ? rows : []).map(stLandingKey));
+  const drawn = stLand.drawn;
+  stLand.drawn = now;
+  if (now.size !== drawn.size || [...now].some((key) => !drawn.has(key))) {
+    renderStats();
   }
-  const power = 10 ** Math.floor(Math.log10(max));
-  return [1, 2, 2.5, 5, 10].map((step) => step * power).find((top) => top >= max) ?? 10 * power;
+  if (!Array.isArray(rows)) {
+    return;
+  }
+  const seen = stLand.seen;
+  stLand.seen = new Set([...(seen ?? []), ...rows.map(stLandingKey)]);
+  if (seen === null || ui.screen !== 'stats') {
+    return;
+  }
+  const fresh = rows.filter((row) => !seen.has(stLandingKey(row)) && stShows(row.workspace));
+  if (fresh.length === 0) {
+    return;
+  }
+  if (stLand.window === null) {
+    stLandingRead();
+  } else {
+    fresh.forEach((row) => stLand.queued.add(row.workspace));
+  }
 }
 
-// The colour key above a stacked chart.
-function stLegend(series: ReadonlyArray<{ key: string; name: string }>): HTMLElement {
-  const legend = el('div', 'st-legend');
-  for (const one of series) {
-    const item = el('span', 'st-key');
-    item.append(el('span', `st-swatch st-c-${one.key}`), document.createTextNode(one.name));
-    legend.append(item);
-  }
-  return legend;
+// A read a landing caused, with the current period and filter; the 60 seconds after it start.
+function stLandingRead(): void {
+  stLand.queued.clear();
+  stLand.window = setTimeout(() => {
+    const due = ui.screen === 'stats' && [...stLand.queued].some(stShows);
+    stLand.window = null;
+    stLand.queued.clear();
+    if (due) {
+      stLandingRead();
+    }
+  }, ST_LANDING_MS);
+  void loadStats();
 }
 
 function stScroll(table: HTMLElement): HTMLElement {
@@ -609,118 +651,22 @@ function stTable(head: readonly string[], rows: ReadonlyArray<ReadonlyArray<stri
   return stScroll(table);
 }
 
-// A chart's box, whatever the data: its title and its Table toggle, then the SVG, the same numbers
-// as a table, or the muted line when every value is 0 (the toggle then shows the table of zeros).
-function stChart<T extends { label: string }>(id: string, title: string, items: readonly T[], series: ReadonlyArray<StSeries<T>>, format: (value: number) => string, empty: string, draw: () => SVGElement): HTMLElement {
-  const box = el('div', 'st-chart');
-  box.dataset.chart = id;
-  const head = el('div', 'st-chart-head');
-  const tabled = st.tables.has(id);
-  const toggle = button('btn small', tabled ? 'Chart' : 'Table', { st: `table-${id}` });
-  toggle.setAttribute('aria-pressed', String(tabled));
-  toggle.addEventListener('click', () => {
-    if (st.tables.has(id)) {
-      st.tables.delete(id);
-    } else {
-      st.tables.add(id);
-    }
-    renderStats();
-  });
-  head.append(el('h4', '', title), toggle);
-  box.append(head);
-  if (tabled) {
-    const total = series.length > 1 ? ['Total'] : [];
-    box.append(stTable([ST_DAY_CHARTS.includes(id) ? 'Day' : 'Name', ...series.map((one) => one.name), ...total], items.map((item) => {
-      const values = series.map((one) => one.value(item));
-      return [item.label, ...values.map(format), ...(total.length === 0 ? [] : [format(values.reduce((sum, value) => sum + value, 0))])];
-    })));
-  } else if (items.every((item) => series.every((one) => one.value(item) === 0))) {
-    box.append(el('p', 'muted fs13 st-none', empty));
-  } else {
-    if (series.length > 1) {
-      box.append(stLegend(series));
-    }
-    box.append(draw());
-  }
-  return box;
-}
-
-// Columns over the days: a y axis with gridlines at 0, ¼, ½, ¾ and the top, one column per day with
-// its series stacked in order, at most 12 day labels.
-function stColumns<R extends { day: string }>(id: string, title: string, rows: readonly R[], series: ReadonlyArray<StSeries<R>>, format: (value: number) => string, empty: string): HTMLElement {
-  const items = rows.map((row) => ({ ...row, label: row.day }));
-  return stChart(id, title, items, series, format, empty, () => {
-    const svg = svgEl('svg', { viewBox: '0 0 720 220', width: '100%', role: 'img', 'aria-label': title, class: 'st-svg' });
-    const left = 60;
-    const right = 712;
-    const top = 10;
-    const bottom = 194;
-    const max = stTop(Math.max(0, ...items.map((item) => series.reduce((sum, one) => sum + one.value(item), 0))));
-    const y = (value: number): number => bottom - (value / max) * (bottom - top);
-    for (const part of [0, 0.25, 0.5, 0.75, 1]) {
-      svg.append(svgEl('line', { x1: left, x2: right, y1: y(max * part), y2: y(max * part), class: 'st-grid' }));
-      svg.append(svgEl('text', { x: left - 6, y: y(max * part) + 4, 'text-anchor': 'end', class: 'st-axis' }, format(max * part)));
-    }
-    const slot = (right - left) / Math.max(1, items.length);
-    const width = Math.max(1, slot * 0.7);
-    const every = Math.ceil(items.length / 12);
-    items.forEach((item, index) => {
-      const x = left + index * slot + (slot - width) / 2;
-      let base = 0;
-      for (const one of series) {
-        const value = one.value(item);
-        if (value > 0) {
-          const rect = svgEl('rect', { x: x.toFixed(1), y: y(base + value).toFixed(1), width: width.toFixed(1), height: (y(base) - y(base + value)).toFixed(1), class: `st-c-${one.key}` });
-          rect.append(svgEl('title', {}, `${item.label} · ${one.name}: ${format(value)}`));
-          svg.append(rect);
-          base += value;
-        }
-      }
-      if (index % every === 0) {
-        svg.append(svgEl('text', { x: (x + width / 2).toFixed(1), y: 212, 'text-anchor': 'middle', class: 'st-axis' }, item.label.slice(5)));
-      }
-    });
-    return svg;
-  });
-}
-
-// One horizontal bar per item: its label left, its series stacked, its value right; 28 high each.
-function stBars<T extends { label: string }>(id: string, title: string, items: readonly T[], series: ReadonlyArray<StSeries<T>>, format: (value: number) => string, empty: string): HTMLElement {
-  return stChart(id, title, items, series, format, empty, () => {
-    const svg = svgEl('svg', { viewBox: `0 0 720 ${28 * Math.max(1, items.length)}`, width: '100%', role: 'img', 'aria-label': title, class: 'st-svg' });
-    const left = 150;
-    const span = 470;
-    const max = Math.max(0, ...items.map((item) => series.reduce((sum, one) => sum + one.value(item), 0))) || 1;
-    items.forEach((item, index) => {
-      const y = index * 28;
-      svg.append(svgEl('text', { x: 4, y: y + 18, class: 'st-axis st-label' }, item.label));
-      let base = 0;
-      for (const one of series) {
-        const value = one.value(item);
-        if (value > 0) {
-          const rect = svgEl('rect', { x: (left + (base / max) * span).toFixed(1), y: y + 6, width: Math.max(1, (value / max) * span).toFixed(1), height: 16, class: `st-c-${one.key}` });
-          rect.append(svgEl('title', {}, `${item.label} · ${one.name}: ${format(value)}`));
-          svg.append(rect);
-          base += value;
-        }
-      }
-      svg.append(svgEl('text', { x: 716, y: y + 18, 'text-anchor': 'end', class: 'st-axis' }, format(base)));
-    });
-    return svg;
-  });
-}
-
 function stSection(title: string, className = ''): HTMLElement {
   const section = el('section', className === '' ? 'st-sec' : `st-sec ${className}`);
   section.append(el('h3', '', title));
   return section;
 }
 
-function stTile(label: string, value: string, sub: string | undefined = undefined): HTMLElement {
-  const tile = el('div', 'st-tile');
-  tile.append(el('div', 'st-tile-label', label), el('div', 'st-tile-value', value));
+// A tile: its label, its value and the line under it; with an action, a button that runs it.
+function stTile(label: string, value: string, sub: string | undefined = undefined, action: (() => void) | undefined = undefined): HTMLElement {
+  const part = action === undefined ? 'div' : 'span';
+  const tile = action === undefined ? el('div', 'st-tile') : button('st-tile st-tile-go', undefined, { st: `tile-${label}` });
+  tile.append(el(part, 'st-tile-label', label), el(part, 'st-tile-value', value));
   if (sub !== undefined) {
-    tile.append(el('div', 'st-tile-sub', sub));
+    tile.append(el(part, 'st-tile-sub', sub));
+  }
+  if (action !== undefined) {
+    tile.addEventListener('click', action);
   }
   return tile;
 }
@@ -745,237 +691,245 @@ function stHref(target: StatsTarget | null | undefined): string | null {
   return target.kind === 'digest' ? `#digest/${encodeURIComponent(target.id)}` : null;
 }
 
-// text as a link to the target, or "(archived)" (after the ticket's name) without one.
-function stLink(target: StatsTarget | null | undefined, text: string): HTMLElement {
-  const href = stHref(target);
-  if (href === null) {
-    return el('span', 'muted', text === 'Open' ? '(archived)' : `${text} (archived)`);
+// A card of the page: its title with a count, the line beside it, and an id on the title (focused by
+// the Warnings tile).
+function stCard(title: string, count: number, lede: string, id: string): HTMLElement {
+  const section = el('section', 'st-card');
+  const head = el('div', 'st-card-head');
+  const heading = el('h3', '', `${title} `);
+  heading.id = id;
+  heading.tabIndex = -1;
+  heading.dataset.st = id;
+  heading.append(el('span', 'st-count', String(count)));
+  head.append(heading, el('span', 'muted fs13', lede));
+  section.append(head);
+  return section;
+}
+
+// A closed disclosure that stays as the user left it across redraws (st.open).
+function stDisclosure(id: string, summary: string, ...content: Node[]): HTMLElement {
+  const details = el('details', 'st-more');
+  details.open = st.open.has(id);
+  details.addEventListener('toggle', () => {
+    if (details.open) {
+      st.open.add(id);
+    } else {
+      st.open.delete(id);
+    }
+  });
+  const head = el('summary', '', summary);
+  head.dataset.st = id;
+  details.append(head, ...content);
+  return details;
+}
+
+type StWarning = StatsPayload['warnings'][number];
+// A warning about an archived job: folded; every other warning is open.
+const stFolded = (warning: StWarning): boolean => warning.target?.kind === 'job' && warning.target.archived;
+// Newest first; a warning without a readable time last; ties in the payload's order.
+const stNewest = (warnings: readonly StWarning[]): StWarning[] => {
+  const at = (warning: StWarning): number => {
+    const time = Date.parse(warning.at);
+    return Number.isNaN(time) ? -Infinity : time;
+  };
+  return [...warnings].sort((a, b) => (at(a) === at(b) ? 0 : at(b) > at(a) ? 1 : -1));
+};
+
+// A warning: its label, text and local time, and the link to what it is about (text alone without one).
+function stWarningRow(warning: StWarning): HTMLElement {
+  const row = el('li');
+  row.append(el('span', 'st-wlabel', ST_KINDS[warning.kind] ?? warning.kind), el('span', 'st-warn-text', warning.text), el('span', 'st-when', localTime(warning.at).slice(0, 16)));
+  const href = stHref(warning.target);
+  if (href !== null && warning.target !== null) {
+    const link = el('a', 'st-link', ST_OPENS[warning.target.kind]);
+    link.href = href;
+    link.dataset.st = `warn-${JSON.stringify([warning.kind, warning.at, warning.text])}`;
+    row.append(link);
   }
-  const link = el('a', 'st-link', text);
-  link.href = href;
-  return link;
+  return row;
 }
 
 function stWarnings(data: StatsPayload): HTMLElement {
-  const section = stSection(`Warnings (${data.warnings.length})`, 'st-warnings');
+  const section = stCard('Warnings', data.warnings.length, 'Jobs and days far from the usual.', 'st-warnings');
+  const open = stNewest(data.warnings.filter((warning) => !stFolded(warning)));
+  const folded = stNewest(data.warnings.filter(stFolded));
+  const list = (warnings: readonly StWarning[]): HTMLElement => {
+    const node = el('ul', 'st-warn');
+    node.append(...warnings.map(stWarningRow));
+    return node;
+  };
   if (data.warnings.length === 0) {
     section.append(el('p', 'muted fs13', 'No warnings: nothing is far from the usual.'));
+  } else if (open.length === 0) {
+    section.append(el('p', 'muted fs13', 'No open warnings.'));
   } else {
-    const list = el('ul', 'st-warn');
-    const item = (warning: StatsPayload['warnings'][number]): HTMLElement => {
-      const row = el('li');
-      row.append(el('span', 'st-warn-text', warning.text));
-      if (warning.target !== null) {
-        row.append(stLink(warning.target, 'Open'));
-      }
-      return row;
-    };
-    const shown = st.warningsAll ? data.warnings.length : ST_WARNINGS_SHOWN;
-    list.append(...data.warnings.slice(0, shown).map(item));
-    section.append(list);
-    if (data.warnings.length > shown) {
-      // The rest in place; the page remembers it until it is reloaded.
-      const more = button('btn small', `Show all ${data.warnings.length}`, { st: 'warnings-all' });
-      more.addEventListener('click', () => {
-        st.warningsAll = true;
-        list.append(...data.warnings.slice(shown).map(item));
-        more.remove();
-      });
-      section.append(more);
-    }
+    section.append(list(open));
   }
-  const how = el('details', 'st-how');
-  how.append(el('summary', '', 'How warnings are found'));
+  if (folded.length > 0) {
+    section.append(stDisclosure('archived', `Show the ${folded.length} about archived jobs`, list(folded)));
+  }
   const rules = el('ul', 'fs13');
-  for (const rule of ST_RULES) {
-    rules.append(el('li', '', rule));
-  }
-  how.append(rules);
-  section.append(how);
+  rules.append(...ST_RULES.map((rule) => el('li', '', rule)));
+  section.append(stDisclosure('rules', 'How warnings are found', rules));
   return section;
 }
 
-function stOpinionCard(title: string, opinion: StatsSecondOpinion, note: string | undefined = undefined): HTMLElement {
-  const card = el('div', 'card2 st-opinion');
-  card.append(el('h4', '', title));
-  if (opinion.iterations === 0) {
-    card.append(el('p', 'muted fs13', 'No iteration in this period had both reviews.'));
-    return card;
+// A job's state chip: an archived run that pushed is Landed when a landing of the jobs payload is
+// that very run (workspace, ticket and created_at; merged_at may be null), else Pushed; any other
+// archived run is Archived, whatever its state; a live one shows its state.
+function stChip(row: StatsJobRow): readonly [string, string] {
+  if (!row.archived) {
+    return ST_STATES[row.state] ?? [row.state.replace(/_/g, ' '), 'off'];
   }
-  card.append(el('p', 'st-big', `${opinion.caught} of ${opinion.iterations} iterations (${stPercent(opinion.caught, opinion.iterations)})`));
-  card.append(el('p', 'fs13', `${opinion.fixed} of its ${opinion.findings} findings were fixed`));
-  if (note !== undefined) {
-    card.append(el('p', 'muted fs13', note));
+  if (row.state !== 'pushed') {
+    return ['Archived', 'off'];
   }
-  if (opinion.cases.length > 0) {
-    const list = el('ul', 'st-cases fs13');
-    for (const one of opinion.cases) {
-      const item = el('li');
-      item.append(stLink({ kind: 'job', workspace: one.workspace, ticket: one.ticket, archived: one.archived }, one.ticket),
-        el('span', 'muted', `iteration ${one.iteration} · ${one.findings} findings · ${one.fixed} fixed`));
-      list.append(item);
+  return state.landings.some((one) => one.workspace === row.workspace && one.ticket === row.ticket && one.created_at === row.created_at) ? ['Landed', 'ok'] : ['Pushed', 'ok'];
+}
+
+// A row's value under a column; null (a missing time) sorts last in either direction.
+function stSortValue(row: StatsJobRow, key: StSortKey): string | number | null {
+  switch (key) {
+    case 'ticket':
+      return row.ticket;
+    case 'state':
+      return stChip(row)[0];
+    case 'started': {
+      const time = Date.parse(row.created_at);
+      return Number.isNaN(time) ? null : time;
     }
-    card.append(list);
+    case 'rounds':
+      return row.iterations;
+    case 'cost':
+      return row.cost_usd;
+    default:
+      return typeof row.time_to_ready_s === 'number' ? row.time_to_ready_s : null;
   }
-  return card;
 }
 
-function stSecondOpinion(data: StatsPayload): HTMLElement {
-  const section = stSection('Does a second model pay?');
-  const pair = el('div', 'st-pair');
-  pair.append(
-    stOpinionCard('Codex found a blocker or major after Claude passed', data.second_opinion.codex_after_claude),
-    stOpinionCard('Claude found a new blocker or major right after a clean Codex gate', data.second_opinion.claude_after_codex,
-      'The next iteration is usually MR preparation or your own request, so a finding here can be about new work.'),
-  );
-  section.append(pair);
-  return section;
+// The rows in the sort chosen: texts in natural order (the numbers in them by value: 41 before
+// 385), numbers by value, ties in the payload's order.
+function stSorted(rows: readonly StatsJobRow[]): StatsJobRow[] {
+  const { key, desc } = st.sort;
+  const keyed = rows.map((row) => ({ row, value: stSortValue(row, key) }));
+  keyed.sort((a, b) => {
+    if (a.value === null || b.value === null) {
+      return a.value === b.value ? 0 : a.value === null ? 1 : -1;
+    }
+    const order = typeof a.value === 'number' && typeof b.value === 'number' ? a.value - b.value : String(a.value).localeCompare(String(b.value), undefined, { numeric: true });
+    return desc ? -order : order;
+  });
+  return keyed.map(({ row }) => row);
 }
 
-// An arm's cost: "—" when unknown, "at least" when one of its jobs' costs is incomplete.
-const stArmCost = (value: number | null, complete: boolean): string => (value === null ? '—' : complete ? stMoney(value) : `at least ${stMoney(value)}`);
-
-// The Claude review experiment: one line per arm, on and off, of the jobs that recorded
-// claude_review; the empty text when neither has a job.
-const ST_ARMS: Readonly<Record<string, string>> = { on: 'On', off: 'Off' };
-function stArms(data: StatsPayload): HTMLElement {
-  const section = stSection('Claude review on/off');
-  if (data.arms.every((row) => row.jobs === 0)) {
-    section.append(el('p', 'muted fs13', 'No jobs of the experiment yet.'));
-    return section;
+// A column's head: a button that sorts by it (a new column ascending for Ticket and State,
+// descending for the others; the column sorted reverses), aria-sort on the column sorted.
+function stSortHead(column: (typeof ST_COLUMNS)[number]): HTMLElement {
+  const th = el('th', column.num ? 'num' : '');
+  const on = st.sort.key === column.key;
+  const node = button('st-sort', column.name, { st: `sort-${column.key}` });
+  if (on) {
+    th.setAttribute('aria-sort', st.sort.desc ? 'descending' : 'ascending');
+    const arrow = el('span', 'st-arrow', st.sort.desc ? ' ↓' : ' ↑');
+    arrow.setAttribute('aria-hidden', 'true');
+    node.append(arrow);
   }
-  section.append(stTable(['Claude review', 'Jobs', 'Delivered', 'Aborted', 'Cost', 'Per delivered', 'Median iterations', 'Codex findings', 'Per job'], data.arms.map((row) => [
-    ST_ARMS[row.arm] ?? row.arm, String(row.jobs), String(row.delivered), String(row.aborted), stArmCost(row.cost_usd, row.cost_complete),
-    stArmCost(row.usd_per_delivered, row.cost_complete), stCount(row.median_iterations), String(row.codex_findings), stCount(row.codex_findings_per_job),
-  ])), el('p', 'muted fs13', 'Jobs started before the experiment are in neither arm.'));
-  return section;
+  node.addEventListener('click', () => {
+    st.sort = on ? { key: column.key, desc: !st.sort.desc } : { key: column.key, desc: column.key !== 'ticket' && column.key !== 'state' };
+    renderStats();
+  });
+  th.append(node);
+  return th;
 }
 
-// The fix session comparison: one line per arm, fresh and resume, of the jobs whose job.json
-// has fix_session; the empty text when neither has a job.
-const ST_FIX_SESSIONS: Readonly<Record<string, string>> = { fresh: 'Fresh', resume: 'Resume' };
-function stFixSessionArms(data: StatsPayload): HTMLElement {
-  const section = stSection('Fix session fresh/resume');
-  if (data.arms_fix_session.every((row) => row.jobs === 0)) {
-    section.append(el('p', 'muted fs13', 'No jobs with a recorded fix session in this period.'));
-    return section;
+// The Ticket cell: the key and the title, the workspace beneath while every workspace shows, and the
+// dot of an open warning. A live run's key opens its Stream; an archived run's, the archived Task
+// when the archive has the ticket (the board search's way), else it is plain text.
+function stTicketCell(row: StatsJobRow, warned: boolean): HTMLElement {
+  const cell = el('td', 'st-tk');
+  const line = el('div', 'st-tk-line');
+  const key = `${row.workspace}/${row.ticket}`;
+  // The run's own key for the focus across redraws: the runs of one ticket are different rows.
+  const focus = `run-${JSON.stringify([row.workspace, row.ticket, row.created_at])}`;
+  let name: HTMLElement;
+  if (!row.archived) {
+    const link = el('a', 'st-tkey', row.ticket);
+    link.href = `#${jobPath(key)}`;
+    link.dataset.st = focus;
+    name = link;
+  } else if (state.archived.some((entry) => entry.workspace === row.workspace && entry.ticket === row.ticket)) {
+    name = button('st-tkey st-tkey-task', row.ticket, { task: key, st: focus });
+  } else {
+    name = el('span', 'st-tkey', row.ticket);
   }
-  section.append(stTable(['Fix session', 'Jobs', 'Delivered', 'Aborted', 'Cost', 'Per delivered', 'Per fix round', 'Mean iterations', 'Codex findings', 'Per job'], data.arms_fix_session.map((row) => [
-    ST_FIX_SESSIONS[row.arm] ?? row.arm, String(row.jobs), String(row.delivered), String(row.aborted), stArmCost(row.cost_usd, row.cost_complete),
-    stArmCost(row.usd_per_delivered, row.cost_complete), stArmCost(row.fix_round_usd, row.fix_round_complete), stCount(row.mean_iterations), String(row.codex_findings), stCount(row.codex_findings_per_job),
-  ])), el('p', 'muted fs13', 'Per fix round: the Implementer\'s cost of an iteration after the first, "at least" when a round\'s cost is unknown. Jobs started without a recorded fix session are in neither arm.'));
-  return section;
-}
-
-// The recurring findings checklist comparison: one line per arm, with and without, of the jobs
-// whose job.json has findings_checklist; the empty text when neither has a job.
-const ST_FINDINGS_CHECKLIST: Readonly<Record<string, string>> = { with: 'With', without: 'Without' };
-function stFindingsChecklistArms(data: StatsPayload): HTMLElement {
-  const section = stSection('Recurring findings checklist with/without');
-  if (data.arms_findings_checklist.every((row) => row.jobs === 0)) {
-    section.append(el('p', 'muted fs13', 'No jobs with a recorded findings checklist in this period.'));
-    return section;
+  line.append(name, el('span', 'st-jtitle', row.title ?? ''));
+  if (warned) {
+    const dot = el('span', 'st-dot');
+    dot.setAttribute('role', 'img');
+    dot.setAttribute('aria-label', 'Open warning');
+    dot.title = 'Open warning';
+    line.append(dot);
   }
-  section.append(stTable(['Checklist', 'Jobs', 'Delivered', 'Aborted', 'Codex fix verdicts', 'Per job', 'Mean iterations', 'Implementer per delivered'], data.arms_findings_checklist.map((row) => [
-    ST_FINDINGS_CHECKLIST[row.arm] ?? row.arm, String(row.jobs), String(row.delivered), String(row.aborted), String(row.codex_fix_verdicts), stCount(row.codex_fix_verdicts_per_job),
-    stCount(row.mean_iterations), stArmCost(row.implementer_usd_per_delivered, row.implementer_complete),
-  ])), el('p', 'muted fs13', 'Implementer per delivered: the Implementer\'s cost of all the arm\'s jobs over its delivered ones, "at least" when a cost is unknown. Jobs started without a recorded checklist are in neither arm.'));
-  return section;
-}
-
-function stStages(data: StatsPayload): HTMLElement {
-  const section = stSection('Review stages');
-  const items = data.stages.map((row) => ({ ...row, label: ST_STAGES[row.stage] ?? row.stage }));
-  const charts = el('div', 'st-charts');
-  charts.append(stBars('findings', 'Findings per stage', items, ST_SEVERITIES.map((one) => ({ ...one, value: (row: StatsStageRow) => row.findings[one.key] })), String, 'No findings in this period.'));
-  // Rounds per ticket: the plan check's (runs + failed) / tickets; "—" for the other stages.
-  section.append(charts, stTable(['Stage', 'Runs', 'Failed', 'Blocker', 'Major', 'Nit', 'Led to a fix', 'Cost', 'Tokens', 'Cost per run', 'Rounds per ticket'], items.map((row) => [
-    row.label, String(row.runs), String(row.failed), String(row.findings.blocker), String(row.findings.major), String(row.findings.nit),
-    row.stage === 'task_check' ? `${row.fixed} (Task revised)` : String(row.fixed), stMoney(row.cost_usd), stTokenLine(row.tokens),
-    row.cost_usd === null || row.runs === 0 ? '—' : stMoney(row.cost_usd / row.runs),
-    typeof row.tickets === 'number' && row.tickets > 0 ? ((row.runs + row.failed) / row.tickets).toFixed(1) : '—',
-  ])));
-  const modes = Array.isArray(data.task_check_modes) ? data.task_check_modes : [];
-  if (modes.length > 0) {
-    section.append(el('h4', '', 'Plan check: full and follow-up'), stTable(['Mode', 'Runs', 'Failed', 'Cost', 'Cost per run', 'Tickets started after it', 'More than 2 iterations'], modes.map((row) => {
-      const atLeast = (value: number | null): string => (value === null || row.cost_complete ? stMoney(value) : `at least ${stMoney(value)}`);
-      return [
-        ST_CHECK_MODES[row.mode] ?? row.mode, String(row.runs), String(row.failed), atLeast(row.cost_usd), atLeast(row.usd_per_run), String(row.started),
-        row.started === 0 ? '—' : `${row.over_two} (${stPercent(row.over_two, row.started)})`,
-      ];
-    })), el('p', 'muted fs13', 'A ticket started in this period counts once, by its latest job, under the mode of its last check before that job started, failed or not; a ticket with no check before it, or a check without a recorded mode, counts as full.'));
+  cell.append(line);
+  if (state.filter === '') {
+    cell.append(el('div', 'st-ws', row.workspace));
   }
-  return section;
-}
-const ST_CHECK_MODES: Readonly<Record<StatsTaskCheckModeRow['mode'], string>> = { full: 'Full', follow_up: 'Follow-up' };
-
-function stSpend(data: StatsPayload): HTMLElement {
-  const section = stSection('Spend');
-  const codex = data.totals.codex_tokens;
-  section.append(stTiles(
-    stTile('Cost', stMoney(data.totals.cost_usd), 'Codex gate in tokens only'),
-    stTile('Codex gate tokens', stTokens(codex.input + codex.output), `${stTokens(codex.input)} in (${stTokens(codex.cached_input)} cached) · ${stTokens(codex.output)} out`),
-  ));
-  const charts = el('div', 'st-charts');
-  charts.append(
-    stColumns('cost-day', 'Cost per day', data.days_rows, ST_COST_ROLES.map((key) => ({ key, name: ST_ROLES[key], value: (row: StatsDayRow) => row.cost[key] })), stMoney, 'No cost in this period.'),
-    stColumns('tokens-day', 'Codex gate tokens per day', data.days_rows, [
-      { key: 'codex_gate', name: 'Input', value: (row) => row.codex_tokens.input },
-      { key: 'codex_out', name: 'Output', value: (row) => row.codex_tokens.output },
-    ], stTokens, 'No Codex gate run in this period.'),
-  );
-  // The simplification's line also has its offers and the user's choices.
-  const offers = ({ offered, taken, skipped }: StatsPayload['simplify']): string => ` · offered ${offered} · taken ${taken} · skipped ${skipped}`;
-  section.append(charts, el('h4', 'st-sub', 'By role'), stTable(['Role', 'Cost', 'Tokens', 'Runs'], data.roles.map((row) => [
-    ST_ROLES[row.role] ?? row.role, row.cost_usd === null ? 'tokens only' : row.complete ? stMoney(row.cost_usd) : `at least ${stMoney(row.cost_usd)}`,
-    stTokenLine(row.tokens), row.role === 'simplify' ? `${row.runs}${offers(data.simplify)}` : String(row.runs),
-  ])));
-  const roles = ST_COST_ROLES.filter((key): key is Exclude<StatsCostRole, 'digest'> => key !== 'digest');
-  const items = data.by_workspace.map((row) => ({ ...row, label: row.workspace }));
-  const byWorkspace = el('div', 'st-charts');
-  byWorkspace.append(stBars('by-workspace', 'Cost by workspace', items, roles.map((key) => ({ key, name: ST_ROLES[key], value: (row: StatsWorkspaceRow) => row.cost[key] })), stMoney, 'No cost in this period.'));
-  section.append(el('h4', 'st-sub', 'By workspace'), byWorkspace, stTable(['Workspace', ...roles.map((key) => ST_ROLES[key]), 'Total', 'Codex tokens', 'Jobs started', 'Median time to ready'], data.by_workspace.map((row) => [
-    row.workspace, ...roles.map((key) => stMoney(row.cost[key])), stMoney(row.total_usd), stTokens(row.codex_tokens), String(row.jobs_started), stDuration(row.median_time_to_ready_s),
-  ])));
-  return section;
-}
-
-function stLoad(data: StatsPayload): HTMLElement {
-  const section = stSection('Load');
-  const done = data.totals.jobs_finished;
-  section.append(stTiles(
-    stTile('Jobs started', String(data.totals.jobs_started)),
-    stTile('Finished', String(done.total), `pushed ${done.pushed} · aborted ${done.aborted} · failed ${done.failed}`),
-    stTile('Time to ready', stDuration(data.totals.median_time_to_ready_s), 'median'),
-    stTile('Iterations', stCount(data.totals.median_iterations), 'median of pushed jobs'),
-  ));
-  const charts = el('div', 'st-charts');
-  charts.append(stColumns('started-day', 'Jobs started per day', data.days_rows, [{ key: 'started', name: 'Jobs started', value: (row) => row.started }], stCount, 'No job started in this period.'));
-  section.append(charts);
-  return section;
-}
-
-// A job's plan checks, all-time: "N rounds · $X" ("at least $X" when a cost is unknown),
-// "—" without one.
-function stPlanChecks(row: StatsJobRow): string {
-  if (typeof row.plan_checks !== 'number' || row.plan_checks === 0) {
-    return '—';
-  }
-  return roundsText(row.plan_checks, row.plan_check_usd, row.plan_check_usd_complete !== false, stMoney);
+  return cell;
 }
 
 function stJobs(data: StatsPayload): HTMLElement {
-  const section = stSection(`Jobs (${data.jobs.length})`);
+  const section = stCard('Jobs', data.jobs.length, 'Up to 200 jobs with the highest recorded cost.', 'st-jobs');
   if (data.jobs.length === 0) {
     section.append(el('p', 'muted fs13', 'No job in this period.'));
     return section;
   }
-  section.append(stTable(['Workspace', 'Ticket', 'Title', 'State', 'Started', 'Iterations', 'Cost', 'Plan', 'Codex tokens', 'Claude B/M/N', 'Codex B/M/N', 'Time to ready'], data.jobs.map((row) => [
-    row.workspace, stLink({ kind: 'job', workspace: row.workspace, ticket: row.ticket, archived: row.archived }, row.ticket), row.title ?? '', row.state.replace(/_/g, ' '),
-    localTime(row.created_at).slice(0, 16), String(row.iterations), row.cost_complete ? stMoney(row.cost_usd) : `at least ${stMoney(row.cost_usd)}`, stPlanChecks(row), stTokens(row.codex_tokens),
-    stFindings(row.claude), stFindings(row.codex), stDuration(row.time_to_ready_s),
-  ])));
+  // The live runs with an open warning about them, by workspace and ticket.
+  const warned = new Set(data.warnings.flatMap((warning) => (warning.target?.kind === 'job' && !warning.target.archived ? [`${warning.target.workspace}/${warning.target.ticket}`] : [])));
+  const table = el('table', 'st-table st-jobtable');
+  const head = el('tr');
+  head.append(...ST_COLUMNS.map(stSortHead));
+  const thead = el('thead');
+  thead.append(head);
+  const tbody = el('tbody');
+  const rows = stSorted(data.jobs);
+  for (const row of st.jobsAll ? rows : rows.slice(0, ST_JOBS_SHOWN)) {
+    const [label, tone] = stChip(row);
+    const tr = el('tr');
+    const chip = el('td');
+    chip.append(el('span', `st-chip st-chip-${tone}`, label));
+    const num = (text: string): HTMLElement => el('td', 'num', text);
+    tr.append(stTicketCell(row, !row.archived && warned.has(`${row.workspace}/${row.ticket}`)), chip, el('td', '', localTime(row.created_at).slice(0, 16) || '—'),
+      num(String(row.iterations)), num(row.cost_complete ? stMoney(row.cost_usd) : `at least ${stMoney(row.cost_usd)}`), num(stDuration(row.time_to_ready_s)));
+    tbody.append(tr);
+  }
+  table.append(thead, tbody);
+  section.append(stScroll(table));
+  if (!st.jobsAll && rows.length > ST_JOBS_SHOWN) {
+    const more = button('btn small', `Show all ${rows.length}`, { st: 'jobs-all' });
+    more.addEventListener('click', () => {
+      st.jobsAll = true;
+      renderStats();
+    });
+    section.append(more);
+  }
   return section;
+}
+
+// The four main numbers: cost (Claude's as its runs report it in USD, the Codex gate in its input
+// and output tokens), jobs finished, the median time to ready and the open warnings, whose tile
+// is amber while one is open and takes the focus to the Warnings title.
+function stTilesOf(data: StatsPayload): HTMLElement {
+  const { totals } = data;
+  const done = totals.jobs_finished;
+  const open = data.warnings.filter((warning) => !stFolded(warning)).length;
+  const warnings = stTile('Warnings', String(open), `Open warnings · ${data.warnings.length} in all`, () => document.getElementById('st-warnings')?.focus());
+  warnings.classList.toggle('st-tile-warn', open > 0);
+  return stTiles(
+    stTile('Cost', stMoney(totals.cost_usd), `As Claude's runs report it; the Codex gate in tokens: ${stTokens(totals.codex_tokens.input + totals.codex_tokens.output)}`),
+    stTile('Jobs finished', String(done.total), `${done.pushed} pushed, ${done.aborted} aborted, ${done.failed} failed; ${totals.jobs_started} started`),
+    stTile('Time to ready', stDuration(totals.median_time_to_ready_s), `Median from start to ready · ${stCount(totals.median_iterations)} median review rounds`),
+    warnings,
+  );
 }
 
 function stNotes(data: StatsPayload): HTMLElement[] {
@@ -1000,14 +954,9 @@ function renderStats(): void {
   if (ui.screen !== 'stats') {
     return;
   }
-  const page = byId('stats');
+  const page = byId('stats-view');
   const data = st.data;
-  const backButton = button('btn back', '← Board ', { back: '', st: 'back' });
-  backButton.append(el('span', 'kbd', 'Esc'));
-  backButton.setAttribute('title', 'Back to the board (Esc)');
-  const t1 = el('div', 't1');
-  t1.append(el('span', 'title', 'Stats'));
-  const period = el('span', 'seg2');
+  const period = el('span', 'seg2 st-period');
   period.setAttribute('role', 'group');
   period.setAttribute('aria-label', 'Period');
   for (const days of [7, 30, 90]) {
@@ -1022,33 +971,10 @@ function renderStats(): void {
     });
     period.append(node);
   }
-  const pick = el('select', 'dg-pick');
-  pick.setAttribute('aria-label', 'Workspace');
-  pick.dataset.st = 'workspace';
-  const names = [...new Set([...(data?.workspaces ?? []), ...(st.workspace === null ? [] : [st.workspace])])];
-  const options: Array<[string, string]> = [['', 'All workspaces'], ...names.map((name): [string, string] => [name, name])];
-  for (const [value, text] of options) {
-    const option = el('option', '', text);
-    option.value = value;
-    pick.append(option);
-  }
-  pick.value = st.workspace ?? '';
-  pick.addEventListener('change', () => {
-    st.workspace = pick.value === '' ? null : pick.value;
-    renderStats();
-    void loadStats();
-  });
-  const refresh = button('btn', 'Refresh', { st: 'refresh' });
-  refresh.addEventListener('click', () => void loadStats());
-  const tools = el('div', 'tools');
-  tools.append(period, pick, refresh);
-  const t2 = el('div', 't2');
-  if (data !== null) {
-    t2.append(el('span', '', `${data.period.from} to ${data.period.to} · as of ${localTime(data.generated_at).slice(11, 16)}`));
-  }
-  const head = el('header', 'jhead');
-  head.append(backButton, t1, tools, t2);
+  const head = el('div', 'st-head');
+  head.append(el('h2', 'st-title', 'Stats'), period, el('span', 'st-asof', data === null ? '' : `${data.period.from} to ${data.period.to} · as of ${localTime(data.generated_at).slice(11, 16)}`));
   const body = el('div', 'st-body');
+  body.append(head);
   if (st.error !== null) {
     const card = el('div', 'card2');
     const retry = button('btn', 'Retry', { st: 'retry' });
@@ -1062,22 +988,24 @@ function renderStats(): void {
     card.append(el('p', 'fs13', 'No jobs yet. The stats fill in once the factory has run a job.'));
     body.append(card);
   } else {
-    const now = stSection('Now');
-    now.append(stTiles(
-      stTile('Running', String(data.now.running)), stTile('Waiting for you', String(data.now.waiting_for_you)),
-      stTile('Paused', String(data.now.paused)), stTile('Queued', data.now.queued === null ? '—' : String(data.now.queued)),
-    ));
-    body.append(stWarnings(data), now, stSecondOpinion(data), stArms(data), stFixSessionArms(data), stFindingsChecklistArms(data), stStages(data), stSpend(data), stLoad(data), stJobs(data), ...stNotes(data));
+    body.append(stTilesOf(data), stWarnings(data), stJobs(data), ...stNotes(data));
   }
-  // The focus stays on the control it was on; the scroll where it was.
+  // The focus stays on the control it was on; the page's scroll and the jobs table's sideways
+  // scroll (its .st-scroll, the only one on the page) where they were.
   const active = document.activeElement;
   const focused = active !== null && page.contains(active) && hasDataset(active) ? active.dataset?.st : undefined;
   const scroll = page.querySelector('.form2')?.scrollTop ?? 0;
+  const sideways = page.querySelector('.st-scroll')?.scrollLeft ?? 0;
   const wrap = el('div', 'form2');
   wrap.append(body);
-  page.replaceChildren(head, wrap);
+  page.replaceChildren(wrap);
   wrap.scrollTop = scroll;
+  const table = wrap.querySelector('.st-scroll');
+  if (table !== null) {
+    table.scrollLeft = sideways;
+  }
+  // After both scrolls, and without scrolling: a control out of the table's view keeps both still.
   if (focused !== undefined) {
-    [...page.querySelectorAll<HTMLElement>('[data-st]')].find((node) => node.dataset.st === focused)?.focus();
+    [...page.querySelectorAll<HTMLElement>('[data-st]')].find((node) => node.dataset.st === focused)?.focus({ preventScroll: true });
   }
 }

@@ -21,7 +21,8 @@ import { localTime } from '../src/local-time.js';
 import type { Notification } from '../src/notify.js';
 import { LIMIT_RESET_HOLD_REASON, passWanted, type PlanCheck, QueueStore, RunQueue, type RunQueueOptions } from '../src/queue.js';
 import { QUEUE_REMOVED_FILE, RemovedStore } from '../src/queue-by-itself.js';
-import { loadRegistry, resolveWorkspace, saveRegistry, setWorkspaceNotify, workspaceNotifyMode } from '../src/registry.js';
+import { QueueReads } from '../src/queue-reads.js';
+import { loadRegistry, resolveWorkspace, saveRegistry, setWorkspaceNotify, type Workspace, workspaceNotifyMode } from '../src/registry.js';
 import { followJobs } from '../src/runner.js';
 import { Setup } from '../src/setup.js';
 import { TaskChecks, taskSha256 } from '../src/task-check.js';
@@ -29,6 +30,7 @@ import { planCheck } from '../src/task-check-auto.js';
 import { writeTask } from '../src/task-file.js';
 import { TicketHistory } from '../src/ticket-history.js';
 import { call, type Env, FAKE, git, newEnv, newRepo, putTask, readyCheck, refused, runCli, script, serve, stop, task, temp, turnsStarted, waitFor } from './support/harness.js';
+import { coldest, startupFixture, startupReaders, timed } from './support/dashboard-startup-fixture.js';
 
 const TIMEOUT = { timeout: 60_000 };
 // The end-to-end test below makes some 25 sf CLI calls, three sf serve starts, six turns and four
@@ -2040,4 +2042,76 @@ test('resource gate in sf serve: with a disk threshold no machine meets, a queue
     await runCli(env, ['abort', 'app', 'M-1']);
     await stop(served);
   }
+});
+
+// The startup budget of the queue view: a real RunQueue over a busy box's state (400 jobs, 25 queued
+// tickets in lands_after chains, 400 checks), with the plan checks and approvals sf serve reads.
+const VIEW_BUDGET_MS = 2000;
+test('startup: the queue view over 400 jobs, 25 chained queued tickets and 400 checks is built within the budget, cold and warm, and says the same both times', TIMEOUT, async () => {
+  const fixture = await startupFixture('queue-startup');
+  const { queue } = startupReaders(fixture);
+  // A cold view: readers of its own each time.
+  const cold = await coldest(() => startupReaders(fixture).queue.view());
+  await queue.view();
+  const warm = await timed(() => queue.view());
+  console.log(`queue view: cold ${cold.ms.toFixed(0)} ms, warm ${warm.ms.toFixed(0)} ms`);
+  assert.equal(cold.value.entries.length, 25);
+  assert.equal(cold.value.running, 3);
+  assert.deepEqual(warm.value, cold.value);
+  // Q-1 lands after J-10 (pushed, no recorded merge, not merged by Git) and J-11 (merged): it waits for J-10 only.
+  assert.deepEqual(cold.value.entries[0]!.waits_for, [{ workspace: 'app', ticket: 'J-10', state: 'pushed' }]);
+  assert.deepEqual(cold.value.entries[1]!.waits_for.map((row) => row.ticket), ['Q-1', 'J-20']);
+  assert.equal(cold.value.entries[0]!.plan_reason, null);
+  assert.equal(cold.value.next, null);
+  assert.ok(cold.ms < VIEW_BUDGET_MS, `the cold view took ${cold.ms.toFixed(0)} ms`);
+  assert.ok(warm.ms < VIEW_BUDGET_MS, `the warm view took ${warm.ms.toFixed(0)} ms`);
+});
+
+// A look's reads that count, per key, how often a read was asked for and how often it was made,
+// and how often each workspace was put in the build's lookup.
+class CountingReads extends QueueReads {
+  readonly asked = new Map<string, number>();
+  readonly made = new Map<string, number>();
+  readonly resolved = new Map<string, number>();
+  override readonly lookup = new (class extends Map<string, Promise<Workspace>> {
+    constructor(readonly counts: Map<string, number>) {
+      super();
+    }
+
+    override set(name: string, found: Promise<Workspace>): this {
+      this.counts.set(name, (this.counts.get(name) ?? 0) + 1);
+      return super.set(name, found);
+    }
+  })(this.resolved);
+
+  override value<T>(key: string, make: () => Promise<T>): Promise<T> {
+    this.asked.set(key, (this.asked.get(key) ?? 0) + 1);
+    return super.value(key, () => {
+      this.made.set(key, (this.made.get(key) ?? 0) + 1);
+      return make();
+    });
+  }
+}
+
+test('startup: one look reads each queued Task file once and resolves its workspace once, for the queue view and the ticket list alike; an edit between looks is read again', TIMEOUT, async () => {
+  const fixture = await startupFixture('queue-shared-reads', { jobs: 12, queued: 3, checks: 6 });
+  const { setup, queue } = startupReaders(fixture);
+  const reads = new CountingReads();
+  const [view, rows] = await Promise.all([queue.view(reads), setup.tickets(reads)]);
+  assert.equal(view.entries.length, 3);
+  assert.deepEqual(rows.filter((row) => row.ticket.startsWith('Q-')).map((row) => row.title), ['Work Q-1', 'Work Q-2', 'Work Q-3']);
+  for (const ticket of ['Q-1', 'Q-2', 'Q-3']) {
+    const key = [...reads.asked.keys()].find((name) => name.startsWith('task:') && name.endsWith(`:${ticket}:false`));
+    assert.ok(key !== undefined, `the Task file of ${ticket} is read through the look`);
+    // Asked by the list's display read and by the queue's validated read (its info, plan check and approval), made once.
+    assert.ok(reads.asked.get(key)! >= 2, `${ticket}: asked ${reads.asked.get(key)} times`);
+    assert.equal(reads.made.get(key), 1, ticket);
+  }
+  assert.deepEqual([...reads.resolved], [['app', 1]]);
+  // The display cache keeps what the shared read gave under the identity of the file it read: an edit is seen by the next look.
+  const workspace = await resolveWorkspace('app', fixture.env.config);
+  const path = join(workspace.workCheckout, '.software-factory', 'Q-1.md');
+  await writeFile(path, (await readFile(path, 'utf8')).replace('title: Work Q-1', 'title: Work Q-1 renamed'));
+  const again = await setup.tickets(new CountingReads());
+  assert.equal(again.find((row) => row.ticket === 'Q-1')!.title, 'Work Q-1 renamed');
 });

@@ -94,12 +94,15 @@ export interface Stream {
   status: number;
   headers: IncomingMessage['headers'];
   events: SseEvent[];
-  // The next event of that name after the ones already taken.
+  // The next event of that name (matching) after the ones of that name already taken or passed over:
+  // the kinds are sent each as its build ends, so events of other names, before or after, do not count.
   next(event: string, match?: (data: any) => boolean): Promise<any>;
   // An event of that name received at any time, taken or not, without taking it: for an event whose
   // order against the others is not fixed (a state line of events.jsonl, read by the follower,
   // may come before or after the jobs refresh of the same transition).
   seen(event: string, match?: (data: any) => boolean): Promise<any>;
+  // The connect's first jobs, workspaces and tickets events, in whatever order their builds ended, taken.
+  opened(): Promise<void>;
   close(): void;
 }
 
@@ -107,7 +110,8 @@ export function openStream(url: URL): Promise<Stream> {
   return new Promise((resolve, reject) => {
     const req = get(url, (res) => {
       const events: SseEvent[] = [];
-      let taken = 0;
+      // Per event name: the index after the last event of that name taken or passed over.
+      const taken = new Map<string, number>();
       let wake: (() => void) | undefined;
       let buffer = '';
       res.setEncoding('utf8');
@@ -126,18 +130,20 @@ export function openStream(url: URL): Promise<Stream> {
         }
       });
       res.on('error', () => undefined);
-      resolve({
+      const stream: Stream = {
         status: res.statusCode ?? 0,
         headers: res.headers,
         events,
         async next(event, match = () => true) {
           const deadline = Date.now() + 10_000;
           for (;;) {
-            for (; taken < events.length; taken += 1) {
-              const candidate = events[taken]!;
-              if (candidate.event === event && match(candidate.data)) {
-                taken += 1;
-                return candidate.data;
+            for (let index = taken.get(event) ?? 0; index < events.length; index += 1) {
+              const candidate = events[index]!;
+              if (candidate.event === event) {
+                taken.set(event, index + 1);
+                if (match(candidate.data)) {
+                  return candidate.data;
+                }
               }
             }
             if (Date.now() > deadline) {
@@ -165,10 +171,16 @@ export function openStream(url: URL): Promise<Stream> {
             });
           }
         },
+        async opened() {
+          for (const event of ['jobs', 'workspaces', 'tickets']) {
+            await stream.next(event);
+          }
+        },
         close() {
           req.destroy();
         },
-      });
+      };
+      resolve(stream);
     });
     req.once('error', reject);
   });

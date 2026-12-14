@@ -871,19 +871,21 @@ function blockedGroup(rows: QueuedRow[]): HTMLElement {
   return box;
 }
 
-// One column: its count, its body, and the empty class (the column shrinks to its name and 0).
-function fillColumn(column: BoardColumn, count: number, parts: HTMLElement[]): void {
-  byId(`count-${column}`).textContent = String(count);
+// One column: its count, its body, and the empty class (the column shrinks to its name and 0). known:
+// whether the column's data has arrived; until then the count is blank and the column keeps its size.
+function fillColumn(column: BoardColumn, count: number, parts: HTMLElement[], known = true): void {
+  byId(`count-${column}`).textContent = known ? String(count) : '';
   byId(`list-${column}`).replaceChildren(...parts);
-  byId(`col-${column}`).classList.toggle('empty', count === 0 && parts.length === 0);
+  byId(`col-${column}`).classList.toggle('empty', known && count === 0 && parts.length === 0);
 }
 
 // Landed today, and with a search Earlier landings and From the archive: Zen spells every
-// workspace's count of today, before the filter and the search.
+// workspace's count of today, before the filter and the search, from the first landings on (an
+// empty list too); before them Zen's screen and the count stay empty, so the lamps never flash a 0.
 function renderLanded(): void {
   const rows = landedRows();
   const todays = rows.filter(landedToday);
-  byId('zen-slot').replaceChildren(coordZen(todays.length));
+  byId('zen-slot').replaceChildren(...(state.landingsLoaded ? [coordZen(todays.length)] : []));
   const shown = todays.filter((row) => visible(row.workspace) && searched(row.workspace, row.ticket, row.title)).sort(newestFirst);
   const parts: HTMLElement[] = [];
   if (shown.length > 0) {
@@ -911,7 +913,7 @@ function renderLanded(): void {
       parts.push(groupOf('landed', 'archive', 'From the archive', archived.map((row) => landedCard(row, true)), true));
     }
   }
-  fillColumn('landed', shown.length, parts);
+  fillColumn('landed', shown.length, parts, state.landingsLoaded);
 }
 
 // The search's answer for the workspace and the text shown: GET api/landings once per change; an
@@ -973,7 +975,9 @@ function renderBoard(): void {
   if (placed.drafts.length > 0) {
     waiting.push(groupOf('waiting', 'drafts', 'Drafts', placed.drafts.map(waitingRow), true));
   }
-  fillColumn('waiting', placed.next.length + placed.blocked.length + placed.unqueued.length + placed.drafts.length, waiting);
+  // A count shows once its column's data has arrived: the jobs, and for Waiting and Needs you the tickets too.
+  const ticketsKnown = state.jobsLoaded && state.tickets !== null;
+  fillColumn('waiting', placed.next.length + placed.blocked.length + placed.unqueued.length + placed.drafts.length, waiting, ticketsKnown);
   const working: HTMLElement[] = [];
   if (placed.working.length > 0) {
     working.push(groupOf('working', 'main', null, placed.working.map(workingCard), false));
@@ -981,7 +985,7 @@ function renderBoard(): void {
   if (placed.paused.length > 0) {
     working.push(groupOf('working', 'paused', 'Paused', placed.paused.map(workingCard), true));
   }
-  fillColumn('working', placed.working.length + placed.paused.length, working);
+  fillColumn('working', placed.working.length + placed.paused.length, working, state.jobsLoaded);
   const you: HTMLElement[] = [];
   // The oldest wait first.
   const since = (entry: JobRow | TicketRow): string => ('state' in entry ? entry.updated_at : entry.planner_waiting_since ?? '');
@@ -996,13 +1000,16 @@ function renderBoard(): void {
     you.push(groupOf('you', 'pushed', 'Pushed, waiting for merge', placed.pushed.map(needsCard), true));
   }
   const actionable = actionableCount();
-  fillColumn('you', actionable, you);
+  fillColumn('you', actionable, you, ticketsKnown);
   renderLanded();
   document.title = `${actionable > 0 ? `(${actionable}) ` : ''}Software Factory`;
-  let hint = '';
-  if (state.workspaces !== null && state.workspaces.length === 0) {
+  // The loading or the failure line above the Board's columns (which stay in place) while the data
+  // is missing (the Home says it in its title); once it is all there, the first steps of an empty factory.
+  const loading = loadLine();
+  let hint = loading !== null && ui.screen === 'board' ? loading : '';
+  if (loading === null && (state.workspaces ?? []).length === 0) {
     hint = 'No workspace yet: Settings adds the local checkout of a repository to work in.';
-  } else if (state.tickets !== null && state.tickets.length === 0 && state.jobs.length === 0) {
+  } else if (loading === null && (state.tickets ?? []).length === 0 && state.jobs.length === 0) {
     hint = 'No ticket yet: New ticket writes one, and its conversation plans it.';
   }
   byId('board-hint').textContent = hint;

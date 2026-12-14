@@ -15,11 +15,13 @@
 // else cleared (saved before its staged text goes), never replayed or counted. Passes keep looking at
 // such entries, so the automatic re-checks a boundary awaits resume once the checks are on again.
 import { type QueueEntry, type RecheckBoundary, RevisionFiles } from './queue-store.js';
-import type { PlanCheck } from './queue-plan.js';
+import type { PlanCheck, PlanCheckOf } from './queue-plan.js';
+import { type LookReads, lookTask } from './queue-reads.js';
 import type { Workspace } from './registry.js';
+import { shared } from './setup-reads.js';
 import { type CheckRecord, type CheckStore, currentCheckSha256, recordMode } from './task-check.js';
 import { type CheckGate, DEFAULT_TASK_CHECK_POLICY } from './task-check-settings.js';
-import { readTask, taskSha256 } from './task-file.js';
+import { taskSha256 } from './task-file.js';
 
 export type { CheckGate } from './task-check-settings.js';
 
@@ -53,8 +55,9 @@ export function boundaryAnswer(record: CheckRecord | undefined, boundary: Rechec
 // current text waits for have not been confirmed landed (revision.recheck_after), or while a boundary
 // of its current text is awaited (boundaryAnswer); undefined otherwise, a failed check after the
 // boundary included (the plan's own verdict, failed, stands). Reads only; throws what reading the Task
-// file throws.
-export async function revisionHold(files: Pick<RevisionFiles, 'boundary'>, store: Pick<CheckStore, 'read'>, workspace: Workspace, entry: QueueEntry): Promise<'checking' | undefined> {
+// file throws. reads: a view's shared reads (src/queue-reads.ts): the Task text, its digest and the
+// check record once per look.
+export async function revisionHold(files: Pick<RevisionFiles, 'boundary'>, store: Pick<CheckStore, 'readShared'>, workspace: Workspace, entry: QueueEntry, reads?: LookReads): Promise<'checking' | undefined> {
   // A workspace without plan_revision has no revision to reconcile or await: nothing holds it.
   if (workspace.planRevision === undefined) {
     return undefined;
@@ -63,7 +66,7 @@ export async function revisionHold(files: Pick<RevisionFiles, 'boundary'>, store
   if (state !== null && state.apply !== null) {
     return 'checking';
   }
-  const task = await readTask(workspace, entry.ticket);
+  const task = await lookTask(reads, workspace, entry.ticket);
   const textSha = taskSha256(task);
   if (state !== null && state.text_sha256 === textSha && state.recheck_after.length > 0) {
     return 'checking';
@@ -72,7 +75,8 @@ export async function revisionHold(files: Pick<RevisionFiles, 'boundary'>, store
   if (boundary === undefined || boundary.text_sha256 !== textSha) {
     return undefined;
   }
-  const record = await store.read(entry.workspace, entry.ticket, await currentCheckSha256(workspace, entry.ticket, task));
+  const digest = await shared(reads, `digest:${workspace.workCheckout}:${entry.ticket}:false`, () => currentCheckSha256(workspace, entry.ticket, task));
+  const record = await store.readShared(entry.workspace, entry.ticket, digest, reads);
   return boundaryAnswer(record, boundary) === 'awaited' ? 'checking' : undefined;
 }
 
@@ -92,15 +96,16 @@ export async function heldPlanCheck(base: PlanCheck, hold: () => Promise<'checki
 // sf health's plan check of a queued entry (localQueueFacts, src/cli-main.ts), read without a revision
 // of its own: base (planCheck with the workspace's gate) with the revision's holds of an entry not
 // forced by hand (revisionHold), from the state directory's revision files; as sf serve, none for a
-// workspace whose policy cannot be read (its base verdict stands).
-export function readOnlyPlanCheck(stateDir: string, store: Pick<CheckStore, 'read'>, resolve: (name: string) => Promise<Workspace>, gate: (workspace: string) => Promise<CheckGate>,
-  base: (workspace: string, ticket: string) => Promise<PlanCheck>): (workspace: string, ticket: string, entry?: QueueEntry) => Promise<PlanCheck> {
+// workspace whose policy cannot be read (its base verdict stands). reads: a view's shared reads, given
+// to base and the holds.
+export function readOnlyPlanCheck(stateDir: string, store: Pick<CheckStore, 'readShared'>, resolve: (name: string) => Promise<Workspace>, gate: (workspace: string) => Promise<CheckGate>,
+  base: (workspace: string, ticket: string, reads?: LookReads) => Promise<PlanCheck>): PlanCheckOf {
   const files = new RevisionFiles(stateDir);
-  return async (workspace, ticket, entry) => {
-    const plan = await base(workspace, ticket);
+  return async (workspace, ticket, entry, reads) => {
+    const plan = await base(workspace, ticket, reads);
     if (entry === undefined || entry.force === true || (await gateOrOn(gate, workspace)).kind === 'invalid') {
       return plan;
     }
-    return heldPlanCheck(plan, async () => revisionHold(files, store, await resolve(workspace), entry));
+    return heldPlanCheck(plan, async () => revisionHold(files, store, await shared(reads, `holdable:${workspace}`, () => resolve(workspace)), entry, reads));
   };
 }

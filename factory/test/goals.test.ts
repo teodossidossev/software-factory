@@ -1152,6 +1152,25 @@ test('a landing mark written with spaces in its JSON is a landing for Goals and 
   assert.deepEqual([week.completed, week.human_mr_findings.pending, week.recorded_linked_bugs.merge_time_known], [1, 1, 1]);
 });
 
+test('readLandings splits lines as a line reader does (\\r\\n, \\n, a lone \\r) and reads a mark whose type is spelled with \\u escapes; a last line without a newline counts', async () => {
+  const env = await newEnv('goals-landing-lines');
+  const jobs = new JobStore(env.state);
+  await makeJob(jobs, 'app', 'W-2', job('app', 'W-2', { created_at: on('2026-11-02') }));
+  await appendFile(jobs.eventsPath('app', 'W-2'), [
+    '{"ts":"2026-11-03T00:00:00.000Z","type":"merge_request","mr_state":"merged","host":"github","number":1,"url":"https://x/1"}\r\n',
+    '{"ts":"2026-11-04T00:00:00.000Z","type":"\\u006derge_request","mr_state":"merged","host":"github","number":2,"url":"https://x/2"}\n',
+    '{"type":"merge_request",\r"mr_state":"merged","ts":"2026-11-05T00:00:00.000Z","host":"github","number":3,"url":"https://x/3"}\n',
+    '{"ts":"not a time","type":"merged_on_target"}',
+  ].join(''));
+  const read = await readLandings(jobs.eventsPath('app', 'W-2'));
+  assert.deepEqual([read.status, read.landings.map((landing) => landing.mr?.number), read.undated], ['read', [1, 2], true]);
+  // A log over the whole-read size is read line by line, with the same marks.
+  const text = await readFile(jobs.eventsPath('app', 'W-2'), 'utf8');
+  await writeFile(jobs.eventsPath('app', 'W-2'), `${'{"type":"text","text":"filler"}\n'.repeat(160_000)}${text}`);
+  const large = await readLandings(jobs.eventsPath('app', 'W-2'));
+  assert.deepEqual([large.status, large.landings.map((landing) => landing.mr?.number), large.undated], ['read', [1, 2], true]);
+});
+
 test('firstLanding: the earliest mark by time; on a tie the newer run, then the first directory name, then the first mark of the log', () => {
   const mark = (ts: string, number: number) => ({ ts, how: 'merge_request' as const, merged_at: null, mr: { host: 'github' as const, number, url: `https://x/${number}` } });
   const runs = [

@@ -559,6 +559,23 @@ async function readOrMissing(path: string): Promise<string | undefined> {
 // The name archive() gives a job directory: <ticket>.<stamp>.
 const ARCHIVED_NAME = /\.\d{8}T\d{6}Z$/;
 
+// A job.json's JSON (JobStore.read's rule): job_invalid when it is not JSON.
+function jobJson(text: string, workspace: string, ticket: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch { // not JSON: reported as job_invalid
+    throw new FactoryError('job_invalid', `job.json of ${workspace}/${ticket} is not valid JSON.`);
+  }
+}
+// The job of a job.json's JSON (JobStore.read's rule): job_invalid unless it is a job of this workspace and ticket.
+function validJob(data: unknown, workspace: string, ticket: string): Job {
+  const parsed = jobSchema.safeParse(data);
+  if (!parsed.success || parsed.data.workspace !== workspace || parsed.data.ticket !== ticket) {
+    throw new FactoryError('job_invalid', `job.json of ${workspace}/${ticket} is invalid.`);
+  }
+  return parsed.data;
+}
+
 export class JobStore {
   readonly root: string;
   // Awaited before every change of a job's files but its events (setBeforeChange).
@@ -596,20 +613,7 @@ export class JobStore {
 
   async read(workspace: string, ticket: string): Promise<Job | undefined> {
     const text = await readOrMissing(join(this.dir(workspace, ticket), 'job.json'));
-    if (text === undefined) {
-      return undefined;
-    }
-    let data: unknown;
-    try {
-      data = JSON.parse(text);
-    } catch { // not JSON: reported as job_invalid
-      throw new FactoryError('job_invalid', `job.json of ${workspace}/${ticket} is not valid JSON.`);
-    }
-    const parsed = jobSchema.safeParse(data);
-    if (!parsed.success || parsed.data.workspace !== workspace || parsed.data.ticket !== ticket) {
-      throw new FactoryError('job_invalid', `job.json of ${workspace}/${ticket} is invalid.`);
-    }
-    return parsed.data;
+    return text === undefined ? undefined : validJob(jobJson(text, workspace, ticket), workspace, ticket);
   }
 
   // job.json written. A run pinned to the classic engine stays pinned, a workflow decision once
@@ -638,7 +642,8 @@ export class JobStore {
     return this.#entries(this.root);
   }
 
-  // Every current job (archived ones excluded), sorted by workspace and ticket.
+  // Every current job (archived ones excluded), sorted by workspace and ticket: a job.json naming
+  // another ticket is skipped, any other is validated as read validates it (job_invalid), from the one read.
   async list(): Promise<Job[]> {
     const jobs: Job[] = [];
     for (const workspace of await this.#entries(this.root)) {
@@ -648,34 +653,37 @@ export class JobStore {
         if (text === undefined) {
           continue;
         }
+        let parsed: { data: unknown } | undefined;
         let ticketInFile: unknown = ticket;
         try {
-          ticketInFile = (JSON.parse(text) as { ticket?: unknown }).ticket;
-        } catch { // not JSON: read() below reports the invalid file
+          parsed = { data: JSON.parse(text) };
+          ticketInFile = (parsed.data as { ticket?: unknown }).ticket;
+        } catch { // not JSON (or JSON null, without a ticket): validated below as read validates it
         }
         if (ticketInFile === ticket) {
-          const job = await this.read(workspace, ticket);
-          if (job !== undefined) {
-            jobs.push(job);
-          }
+          jobs.push(validJob(parsed === undefined ? jobJson(text, workspace, ticket) : parsed.data, workspace, ticket));
         }
       }
     }
     return jobs.sort((a, b) => `${a.workspace}/${a.ticket}`.localeCompare(`${b.workspace}/${b.ticket}`));
   }
 
-  // Every job directory of every workspace, current and archived (sf metrics), sorted by
-  // workspace and name. job.json is parsed with jobSchema but not checked against the directory's
-  // name (an archived job's ticket is not its directory's name); a file that cannot be read or
-  // parsed gives the error instead.
-  async listAll(): Promise<JobDir[]> {
+  // Every job directory of every workspace, current and archived (sf metrics), sorted by workspace and name. job.json is parsed
+  // with jobSchema but not checked against the directory's name (an archived job's ticket is not its directory's name); a file
+  // that cannot be read or parsed gives the error instead. current: jobs list() just read, taken for their own directories.
+  async listAll(current: readonly Job[] = []): Promise<JobDir[]> {
+    const known = new Map(current.map((job) => [`${job.workspace}/${job.ticket}`, job]));
     const dirs: JobDir[] = [];
     for (const workspace of await this.#entries(this.root)) {
       for (const name of await this.#entries(join(this.root, workspace))) {
-        // Archived: a job.json naming another ticket, or without one the archive's name
-        // <ticket>.<stamp>.
-        const dir: JobDir = { workspace, name, archived: ARCHIVED_NAME.test(name), job: undefined };
+        // Archived: a job.json naming another ticket, or without one the archive's name <ticket>.<stamp>.
+        const job = known.get(`${workspace}/${name}`);
+        const dir: JobDir = { workspace, name, archived: job === undefined && ARCHIVED_NAME.test(name), job };
+        dirs.push(dir);
         try {
+          if (job !== undefined) {
+            continue;
+          }
           const text = await readOrMissing(join(this.root, workspace, name, 'job.json'));
           const parsed = text === undefined ? undefined : jobSchema.safeParse(JSON.parse(text));
           if (parsed?.success === true) {
@@ -687,7 +695,6 @@ export class JobStore {
         } catch (error) {
           dir.error = error instanceof SyntaxError ? 'job.json is not valid JSON' : (error as Error).message;
         }
-        dirs.push(dir);
       }
     }
     return dirs;

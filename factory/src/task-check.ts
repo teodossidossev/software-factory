@@ -52,6 +52,8 @@ import {
 } from './task-check-output.js';
 import { ARCHIVE_DIR, checkNeed, isDraft, parseFrontMatter, readTask, TASK_DIR, taskDiff, TICKET_DESCRIPTION, TICKET_PATTERN } from './task-file.js';
 import { addDetachedWorktree, removeWorktree } from './worktree.js';
+import { type LookReads, lookTask, lookWorkspace } from './queue-reads.js';
+import { shared } from './setup-reads.js';
 
 // The output schemas, the verdict of a record, the settling of an output, the counts, the follow-up's
 // diff limit and the points proposal (src/task-check-output.ts).
@@ -247,6 +249,11 @@ export class CheckStore {
   async read(workspace: string, ticket: string, sha256: string): Promise<CheckRecord | undefined> {
     const record = await readRecord(this.path(workspace, ticket, sha256));
     return record?.sha256 === sha256 && (await this.holds(record)) ? record : undefined;
+  }
+
+  // read, once per look by the record's path through a look's shared reads (none: read afresh).
+  async readShared(workspace: string, ticket: string, sha256: string, reads: LookReads): Promise<CheckRecord | undefined> {
+    return shared(reads, `check:${this.path(workspace, ticket, sha256)}`, () => this.read(workspace, ticket, sha256));
   }
 
   // Whether the record still counts for its Task file's version: what its check read of the ticket
@@ -699,12 +706,13 @@ async function checkRecordOf(workspace: Workspace, ticket: string, task: string,
 }
 
 // The current Task file of a ticket and its check sha256 (taskCheckSha256); the archived copy, with
-// the images under archive/, when the file was archived; undefined when there is neither.
-async function currentTask(workspace: Workspace, ticket: string): Promise<{ text: string; sha256: string } | undefined> {
+// the images under archive/, when the file was archived; undefined when there is neither. reads: a
+// look's shared reads (src/queue-reads.ts): the text and its digest (images, builds_on chain) once.
+async function currentTask(workspace: Workspace, ticket: string, reads?: LookReads): Promise<{ text: string; sha256: string } | undefined> {
   for (const archived of [false, true]) {
     try {
-      const text = await readTask(workspace, ticket, archived);
-      return { text, sha256: await currentCheckSha256(workspace, ticket, text, archived) };
+      const text = await lookTask(reads, workspace, ticket, archived);
+      return { text, sha256: await shared(reads, `digest:${workspace.workCheckout}:${ticket}:${archived}`, () => currentCheckSha256(workspace, ticket, text, archived)) };
     } catch (error) {
       if (!(error instanceof FactoryError) || error.code !== 'task_not_found') {
         throw error;
@@ -888,19 +896,23 @@ export class TaskChecks {
     }
   }
 
-  async view(name: string, ticket: string): Promise<CheckView> {
-    const workspace = await this.#options.resolve(name);
-    const current = await currentTask(workspace, ticket);
-    const check = (await this.store.last(name, ticket)) ?? null;
-    const stale = check !== null && (check.sha256 !== current?.sha256 || !(await this.store.holds(check)));
+  // reads: a look's shared reads (src/queue-reads.ts): the workspace, the Task text and digest, the
+  // check records (by path) and whether a record holds, each once per look.
+  async view(name: string, ticket: string, reads?: LookReads): Promise<CheckView> {
+    const workspace = await lookWorkspace(reads, name, this.#options.resolve);
+    const current = await currentTask(workspace, ticket, reads);
+    const check = (await shared(reads, `checks:${this.store.root}:${name}/${ticket}`, () => this.store.last(name, ticket))) ?? null;
+    const holds = (record: CheckRecord): Promise<boolean> => shared(reads, `holds:${this.store.path(name, ticket, record.sha256)}`, () => this.store.holds(record));
+    const stale = check !== null && (check.sha256 !== current?.sha256 || !(await holds(check)));
+    const stored = (sha256: string): Promise<CheckRecord | undefined> => this.store.readShared(name, ticket, sha256, reads);
     let reason: string | null = null;
     if (current !== undefined && (check === null || stale)) {
       const need = checkNeed(current.text, name);
-      if (!need.needed && (await this.store.read(name, ticket, current.sha256)) === undefined) {
+      if (!need.needed && (await stored(current.sha256)) === undefined) {
         reason = need.reason;
       }
     }
-    const proposal = current === undefined ? undefined : await this.#proposal(name, ticket, current.text, await this.store.read(name, ticket, current.sha256));
+    const proposal = current === undefined ? undefined : await this.#proposal(name, ticket, current.text, await stored(current.sha256));
     return { check, stale, running: this.isRunning(name, ticket), current_sha256: current?.sha256 ?? null, check_reason: reason, ...(proposal === undefined ? {} : { points_proposal: proposal }) };
   }
 
@@ -911,9 +923,9 @@ export class TaskChecks {
   }
 
   // The board's summary of a ticket's last check against its current Task file; not_needed
-  // when the view has a check_reason.
-  async summary(name: string, ticket: string): Promise<CheckSummary> {
-    const view = await this.view(name, ticket);
+  // when the view has a check_reason. reads: as for view.
+  async summary(name: string, ticket: string, reads?: LookReads): Promise<CheckSummary> {
+    const view = await this.view(name, ticket, reads);
     if (view.check_reason !== null) {
       const summary = { state: 'not_needed', check_reason: view.check_reason, stale: false, running: view.running, blockers: 0, majors: 0, nits: 0, ended_at: null } as const;
       return { ...summary, start_note: startNote(summary) };

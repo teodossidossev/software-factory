@@ -15,13 +15,14 @@ import { mergedOnTarget } from './digest-jobs.js';
 import { lastReviewCount, pendingReviewComments, shownLastReview } from './last-review-choices.js';
 import { jobLead } from './lead-time.js';
 import { shownSuggestion, waits } from './planner.js';
-import { historyOf, phaseOf, type Progress, progressOf, readSteps } from './progress.js';
+import { historyOf, type HistoryReads, phaseOf, type Progress, progressOf, readSteps } from './progress.js';
 import { LIMIT_RESET_HOLD_REASON } from './queue.js';
 import { readReadyToTest } from './ready-to-test.js';
 import { configDir } from './registry.js';
 import { jobReviewResults } from './review-result-store.js';
 import type { TicketRow, WorkspaceRow } from './setup.js';
-import type { WorkspaceLookup } from './setup-display.js';
+import { QueueReads } from './queue-reads.js';
+import { buildStore, SetupReads, shared } from './setup-reads.js';
 import type { CheckSummary } from './task-check.js';
 import { turnLimitLine } from './turn-limit.js';
 import { mayTouch, parseFrontMatter, taskScope, taskSha256 } from './task-file.js';
@@ -179,17 +180,19 @@ function homeUserOnly(job: Job, code: StopCode | null, facts: JobFacts, now: Dat
 
 // A running job's progress (src/progress.ts): the steps file of its worktree, whether the iteration under
 // review has the Claude review's and the gate's verdict, and the history's durations; null for a job not running.
-async function progressFor(jobs: JobStore, job: Job): Promise<Progress | null> {
+// build: a jobs payload's store and current jobs, which the history's first read shares (History.of).
+async function progressFor(jobs: JobStore, job: Job, build?: HistoryReads): Promise<Progress | null> {
   if (phaseOf(job, false) === null) {
     return null;
   }
+  const store = build?.store ?? jobs;
   const verdict = (record: object | undefined): boolean => record !== undefined && 'verdict' in record;
   const reviewing = job.state === 'awaiting_review';
   const done = {
-    claude: reviewing && verdict(await jobs.readReview(job.workspace, job.ticket, job.iteration)),
-    codex: reviewing && verdict(await jobs.readGate(job.workspace, job.ticket, job.iteration)),
+    claude: reviewing && verdict(await store.readReview(job.workspace, job.ticket, job.iteration)),
+    codex: reviewing && verdict(await store.readGate(job.workspace, job.ticket, job.iteration)),
   };
-  return progressOf(job, { steps: await readSteps(job.worktree, job.ticket), done, durations: await historyOf(jobs).of(job.workspace), now: Date.now() });
+  return progressOf(job, { steps: await readSteps(job.worktree, job.ticket), done, durations: await historyOf(jobs).of(job.workspace, build), now: Date.now() });
 }
 
 // What the rules of a job's actions read (src/stops.ts): for a needs_human job its ledger and the
@@ -224,6 +227,8 @@ type Listed = Awaited<ReturnType<typeof listLandings>>;
 // chunks of TOOL_CALL_CHUNK_BYTES.
 export const NOW_TAIL_BYTES = 256 * 1024;
 const TOOL_CALL_CHUNK_BYTES = 1024 * 1024;
+// What toolUses looks for, as bytes: plain ASCII, so a line holds it exactly when its text does.
+const TOOL_USE_BYTES = Buffer.from('"tool_use"');
 const NOW_TEXT_CHARS = 200;
 
 interface NowLine {
@@ -358,8 +363,13 @@ export class ToolCallCounter {
         this.bytesRead += bytesRead;
         const data = Buffer.concat([entry.rest, chunk.subarray(0, bytesRead)]);
         let start = 0;
+        // Only a line that holds TOOL_USE_BYTES is decoded: toolUses counts none in any other.
+        let use = data.indexOf(TOOL_USE_BYTES, start);
         for (let end = data.indexOf(10, start); end !== -1; end = data.indexOf(10, start)) {
-          entry.count += toolUses(data.toString('utf8', start, end));
+          if (use !== -1 && use < end) {
+            entry.count += toolUses(data.toString('utf8', start, end));
+            use = data.indexOf(TOOL_USE_BYTES, end + 1);
+          }
           start = end + 1;
         }
         entry.rest = Buffer.from(data.subarray(start));
@@ -426,9 +436,9 @@ export function landingOf(records: ReadonlyArray<{ record: LandingRecord }>, job
 // A job's planner block: who plans the ticket (owner), the ticket's planning chat link; while the
 // planner can discuss the job's result (discussable), the message that opens the conversation about its result (a ChatGPT
 // link when ChatGPT plans the ticket and it fits, else the message to copy); and the planner's
-// suggestion while it is shown (src/planner.ts).
-export async function plannerOf(jobs: JobStore, setup: DashboardSetup, job: Job) {
-  const { owner, planning_chat } = await setup.planningOf(job.workspace, job.ticket);
+// suggestion while it is shown (src/planner.ts). reads: the jobs payload's shared reads (Setup.planningOf).
+export async function plannerOf(jobs: JobStore, setup: DashboardSetup, job: Job, reads?: SetupReads) {
+  const { owner, planning_chat } = await setup.planningOf(job.workspace, job.ticket, reads);
   let discuss: { message: string; url: string | null } | null = null;
   if (await discussable(jobs, job)) {
     const message = resultConversation(job.workspace, job.ticket, owner);
@@ -443,31 +453,52 @@ export async function plannerOf(jobs: JobStore, setup: DashboardSetup, job: Job)
 // at its iteration (src/last-review-choices.ts), null otherwise; merged: jobMerged;
 // pending_review_comments: pendingReviewComments; landing: landingOf, the landing records read
 // once for the whole list. landings: the Tasks landed within
-// LANDINGS_RECENT_MS (src/dashboard-landings.ts), by the job store's Landings unless one is given.
+// LANDINGS_RECENT_MS (src/dashboard-landings.ts), by the job store's Landings unless one is given,
+// its listing given the current records this build listed. The rows are built JOB_ROWS_AT_ONCE at a
+// time, in the list's order; each workspace's Git host and hand-over setting, the registry and each
+// iteration's meta.json, review.json and gate.json are read once per build (buildStore), the duration
+// history's first read sharing them and the current records.
 export async function jobsPayload(jobs: JobStore, setup: DashboardSetup, actions: DashboardActions, toolCalls: ToolCallCounter, landings: Landings = landingsOf(jobs)) {
-  const list = [];
-  const hosts = new Map<string, MrHost>();
-  const handsOverBy = new Map<string, boolean>();
+  const reads = new SetupReads();
+  const store = buildStore(jobs, reads);
   const listed = await listLandings(dirname(jobs.root));
-  const landingRecords = listed.records;
-  for (const job of await jobs.list()) {
-    if (!hosts.has(job.workspace)) {
-      hosts.set(job.workspace, await mrHostOf(actions, job.workspace));
-      handsOverBy.set(job.workspace, await handsOverOf(setup, job.workspace));
-    }
-    const facts = await boardFacts(jobs, job);
-    const host = hosts.get(job.workspace)!;
-    const handsOver = handsOverBy.get(job.workspace)!;
-    list.push({
-      ...jobSummary(job, await fileCounts(jobs, job), host, await taskChangedOf(setup, job), await ruleFacts(jobs, job, host, handsOver, listed), await progressFor(jobs, job)),
-      title: await setup.taskTitle(job.workspace, job.ticket), ...facts,
-      now: await nowOf(jobs, job, facts), tool_calls: await toolCalls.count(jobs.eventsPath(job.workspace, job.ticket)), stop: await stopOf(jobs, job),
-      planner: await plannerOf(jobs, setup, job),
+  const current = await reads.jobs(jobs);
+  // The landings are read beside the rows (a failure of the rows first leaves it unawaited, not unhandled).
+  const recent = landings.recent(setup, current);
+  recent.catch(() => undefined);
+  const list = await inOrder(current, JOB_ROWS_AT_ONCE, async (job) => {
+    const host = await shared(reads, `host:${job.workspace}`, () => mrHostOf(actions, job.workspace));
+    const handsOver = await shared(reads, `hands-over:${job.workspace}`, () => handsOverOf(setup, job.workspace));
+    const facts = await boardFacts(store, job);
+    return {
+      ...jobSummary(job, await fileCounts(store, job), host, await taskChangedOf(setup, job), await ruleFacts(store, job, host, handsOver, listed), await progressFor(jobs, job, { store, current })),
+      title: await setup.taskTitle(job.workspace, job.ticket, reads), ...facts,
+      now: await nowOf(jobs, job, facts), tool_calls: await toolCalls.count(jobs.eventsPath(job.workspace, job.ticket)), stop: await stopOf(store, job),
+      planner: await plannerOf(jobs, setup, job, reads),
       last_review: lastReviewCount(await shownLastReview(jobs, job)),
-      merged: await jobMerged(jobs, job), pending_review_comments: await pendingReviewComments(jobs, job), landing: landingOf(landingRecords, job),
-    });
-  }
-  return { jobs: list, landings: await landings.recent(setup) };
+      merged: await jobMerged(jobs, job), pending_review_comments: await pendingReviewComments(jobs, job), landing: landingOf(listed.records, job),
+    };
+  });
+  return { jobs: list, landings: await recent };
+}
+
+// How many job rows a jobs payload builds at once: their reads overlap, the order stays the list's.
+const JOB_ROWS_AT_ONCE = 16;
+
+// work of each item, at most limit at once, the results in the items' order; rejects with the first
+// failure (the work under way still ends).
+async function inOrder<T, R>(items: readonly T[], limit: number, work: (item: T) => Promise<R>): Promise<R[]> {
+  const results: R[] = [];
+  let next = 0;
+  const lane = async (): Promise<void> => {
+    while (next < items.length) {
+      const index = next;
+      next += 1;
+      results[index] = await work(items[index]!);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, lane));
+  return results;
 }
 
 // The workspaces, the hand-over default and the morning digest's settings. A workspace with a
@@ -478,10 +509,10 @@ export async function workspacesPayload(setup: DashboardSetup, stateDir: string)
   return { workspaces, ...(await setup.workspaceSettings()) };
 }
 
-// A ticket's check summary for the board, or none when it cannot be read.
-async function checkOf(checks: DashboardChecks, workspace: string, ticket: string): Promise<CheckSummary | null> {
+// A ticket's check summary for the board, or none when it cannot be read; reads: the build's.
+async function checkOf(checks: DashboardChecks, workspace: string, ticket: string, reads?: QueueReads): Promise<CheckSummary | null> {
   try {
-    return await checks.summary(workspace, ticket);
+    return await checks.summary(workspace, ticket, reads);
   } catch (error) {
     console.error(error);
     return null;
@@ -515,27 +546,29 @@ function manualHold(view: { held: boolean; hold_reason: string | null }): boolea
 // queue's limit, running count, hold (manual_hold: manualHold) and next ticket, with next_text when
 // the resource gate has words for it (null without a queue). planner_waiting_since: since when the
 // ticket's planner session waits for the user's answer (plannerWaitingSince), else null.
+// One build's reads are shared (src/queue-reads.ts): the queue view, the lists and the check summaries
+// read each workspace, folder, job record, Task text, check record and dependency state once, side by side.
 export async function ticketsPayload(setup: DashboardSetup, checks: DashboardChecks | undefined, queue: DashboardQueue | undefined, planner?: DashboardPlanner) {
-  const view = queue === undefined ? undefined : await queue.view();
+  const reads = new QueueReads();
+  const [view, rows, archived, jobLandsAfter, chains] = await Promise.all([
+    queue === undefined ? undefined : queue.view(reads), setup.tickets(reads), setup.archivedTickets(reads), setup.jobDependencies(reads), setup.chains(reads),
+  ]);
   const same = (row: TicketRow) => (other: { workspace: string; ticket: string }): boolean => other.workspace === row.workspace && other.ticket === row.ticket;
-  // One lookup of the workspaces for this build's lists: each checkout verified once, then dropped.
-  const lookup: WorkspaceLookup = new Map();
-  const tickets = [];
-  for (const row of await setup.tickets(lookup)) {
+  const tickets = await Promise.all(rows.map(async (row) => {
     const failed = view?.errors.find(same(row));
     const entry = view?.entries.find(same(row));
-    tickets.push({
-      ...(await ticketEntry(row, checks)),
+    return {
+      ...(await ticketEntry(row, checks, reads)),
       queue_position: entry?.position ?? null,
       queue_error: failed === undefined ? null : { code: failed.code, message: failed.message },
       queue_reason: entry?.plan_reason ?? null,
       queue_force: entry?.force ?? false,
       queue_retry: entry?.retry ?? null,
       planner_waiting_since: await plannerWaitingSince(planner, row),
-    });
-  }
+    };
+  }));
   return {
-    tickets, archived: await setup.archivedTickets(lookup), job_lands_after: await setup.jobDependencies(lookup), chains: await setup.chains(lookup),
+    tickets, archived, job_lands_after: jobLandsAfter, chains,
     queue: view === undefined ? null : {
       max_running: view.max_running, running: view.running, held: view.held, hold_reason: view.hold_reason, next: view.next, on_limit: view.on_limit, limit_hold: view.limit_hold,
       manual_hold: manualHold(view),
@@ -545,14 +578,15 @@ export async function ticketsPayload(setup: DashboardSetup, checks: DashboardChe
 }
 
 // A row of the tickets payload: the ticket, its conversation and, with the Task checks, its check.
-// The ChatGPT link only when ChatGPT plans it: Claude Code gets the message to copy.
-export async function ticketEntry(row: TicketRow, checks: DashboardChecks | undefined) {
+// The ChatGPT link only when ChatGPT plans it: Claude Code gets the message to copy. reads: the
+// tickets payload's shared reads, none for a single row.
+export async function ticketEntry(row: TicketRow, checks: DashboardChecks | undefined, reads?: QueueReads) {
   const message = ticketConversation(row.workspace, row.ticket, row.request ?? undefined, row.attachments.map((attachment) => attachment.name), row.owner);
   const url = row.owner === 'chatgpt' ? conversationUrl(message) : null;
   // A very long message does not fit a link; the page offers it to copy instead.
   return {
     ...row, conversation: { message, url: url !== null && url.length <= MAX_CONVERSATION_URL ? url : null },
-    ...(checks !== undefined ? { check: await checkOf(checks, row.workspace, row.ticket) } : {}),
+    ...(checks !== undefined ? { check: await checkOf(checks, row.workspace, row.ticket, reads) } : {}),
   };
 }
 

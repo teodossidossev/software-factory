@@ -37,7 +37,8 @@ import { limitResetNotification, type Notification, type NotifyModeOf } from './
 import { type ByItself, type ByItselfDeps, lookByItself, RemovedStore, sameTicket } from './queue-by-itself.js';
 import { dependenciesMerged, type DependencyLookup } from './queue-dependencies.js';
 import { PLAN_APPROVAL_REQUIRED } from './plan-approval.js';
-import { type PlanApprovalCheck, type PlanCheck, PLAN_NOT_CHECKED, planHold, startHold } from './queue-plan.js';
+import { type PlanApprovalCheck, type PlanCheckOf, PLAN_NOT_CHECKED, planHold, startHold } from './queue-plan.js';
+import { jobOf, lookTask, lookWorkspace, QueueReads } from './queue-reads.js';
 import { fetchRetryNotification, RETRY_CODE, retryDelayMs, retryPending } from './queue-retry.js';
 import {
   checkPosition, checkRef, insert, MAX_RUNNING, MIN_RUNNING, ON_LIMIT_RULES, type OnLimitRule, type QueueEntry, type QueueError, type QueueFile, type QueueStore, queuedIndex,
@@ -51,7 +52,7 @@ import type { TicketHistory } from './ticket-history.js';
 // queue.json's format and store live in src/queue-store.ts, the plan check of an entry in
 // src/queue-plan.ts; re-exported for the queue's users.
 export { DEFAULT_ON_LIMIT, MAX_RUNNING, MIN_RUNNING, ON_LIMIT_RULES, type OnLimitRule, QUEUE_FILE, type QueueEntry, type QueueError, type QueueFile, QueueStore } from './queue-store.js';
-export type { PlanCheck } from './queue-plan.js';
+export type { PlanApprovalCheck, PlanCheck } from './queue-plan.js';
 // How often a pass runs again while a queued ticket waits for a dependency and a slot is free, to
 // see merges done on the Git host.
 export const DEPENDENCY_RECHECK_MS = 5 * 60_000;
@@ -136,8 +137,8 @@ export interface RunQueueOptions {
   // A workspace's notify setting, for the notification of a start that could not fetch;
   // workspaceNotifyMode by default.
   notifyMode?: NotifyModeOf;
-  // The Task check of a queued ticket, given its entry; without it every plan counts as ready.
-  planCheck?: (workspace: string, ticket: string, entry?: QueueEntry) => Promise<PlanCheck>;
+  // The Task check of a queued ticket, given its entry (and in a view the look's reads); without it every plan counts as ready.
+  planCheck?: PlanCheckOf;
   // The plan approval of a queued ticket's saved Task file, before its plan check, forced or not
   // (sf serve, sf health: checkPlanApproval); rejects with plan_approval_required where it is missing.
   // Without it no entry is held for its approval.
@@ -184,7 +185,7 @@ export class RunQueue {
   readonly #clock: () => number;
   readonly #notify: (notification: Notification) => Promise<unknown>;
   readonly #notifyMode: NotifyModeOf;
-  readonly #planCheck: ((workspace: string, ticket: string, entry?: QueueEntry) => Promise<PlanCheck>) | undefined;
+  readonly #planCheck: PlanCheckOf | undefined;
   readonly #planApproval: PlanApprovalCheck | undefined;
   readonly #onQueueChanged: () => void;
   readonly #onAdded: (workspace: string, ticket: string) => void;
@@ -488,21 +489,20 @@ export class RunQueue {
     });
   }
 
-  // The queue as it is now: its limit, the running count, the entries with what each waits for
-  // (their dependency states as last known: the merged check's cache applies) and the next one to start.
-  async view(): Promise<QueueView> {
+  // The queue as it is now: its limit, the running count, the entries with what each waits for (their dependency states as
+  // last known: the merged check's cache applies) and the next one to start; the entries looked at side by side through reads (src/queue-reads.ts: the tickets payload's, else its own).
+  async view(reads: QueueReads = new QueueReads()): Promise<QueueView> {
     const queue = await this.#store.read();
-    const jobs = await this.#jobs.list();
+    const jobs = await reads.jobs(this.#jobs);
     const running = runningJobs(jobs).length;
     const parked = parkedJobs(jobs);
     const resets = timedJobs(jobs).map((job) => job.limit!.resets_at).sort();
     const limitHold = parked.length === 0 ? null : { parked: parked.length, resets_at: resets[0] ?? null };
     const entries: QueueRow[] = [];
     let next: TicketRef | null = null;
-    for (const [index, entry] of queue.entries.entries()) {
-      const info = await this.#taskInfo(entry);
-      const waits = info === 'gone' ? [] : await this.#waits(info);
-      const plan = info === 'gone' ? { eligible: true, reason: null } : await startHold(this.#planApproval, this.#planCheck, entry);
+    const looks = await Promise.all(queue.entries.map((entry) => this.#taskInfo(entry, reads).then(async (info) => (info === 'gone' ? { entry, info, waits: [], plan: { eligible: true, reason: null } }
+      : { entry, info, waits: await this.#waits(info, reads), plan: await startHold(this.#planApproval, this.#planCheck, entry, reads) }))));
+    for (const [index, { entry, info, waits, plan }] of looks.entries()) {
       if (next === null && info !== 'gone' && waits.length === 0 && plan.eligible && !retryPending(entry, this.#clock())) {
         next = { workspace: entry.workspace, ticket: entry.ticket };
       }
@@ -514,9 +514,9 @@ export class RunQueue {
     return { max_running: queue.max_running, running, held: queue.held, hold_reason: queue.hold_reason, on_limit: queue.on_limit, limit_hold: limitHold, entries, errors: queue.errors, next, ...this.#gate.view(next, visible) };
   }
 
-  #taskInfo(entry: TicketRef): Promise<TaskInfo> {
-    return this.#resolve(entry.workspace)
-      .then((workspace) => readTask(workspace, entry.ticket))
+  #taskInfo(entry: TicketRef, reads?: QueueReads): Promise<TaskInfo> {
+    return lookWorkspace(reads, entry.workspace, this.#resolve)
+      .then((workspace) => lookTask(reads, workspace, entry.ticket))
       .then((content): TaskInfo => {
         const fields = parseFrontMatter(content)!;
         const buildsOn = taskBuildsOn(fields);
@@ -528,18 +528,18 @@ export class RunQueue {
   // What a queued ticket waits for, as last known (the merged check's cache applies): the tickets
   // it lands after that are not merged, then the ticket it builds on unless it can build on it
   // (#canBuildOn) or it is merged, unless already listed.
-  async #waits(info: Exclude<TaskInfo, 'gone'>): Promise<DependencyRow[]> {
-    const waits = (await this.#setup.dependencyStates(info.refs, { fresh: false })).filter((row) => row.state !== 'merged');
+  async #waits(info: Exclude<TaskInfo, 'gone'>, reads?: QueueReads): Promise<DependencyRow[]> {
+    const waits = (await this.#setup.dependencyStates(info.refs, { fresh: false }, reads)).filter((row) => row.state !== 'merged');
     const ref = info.buildsOn;
-    if (ref === null || (await this.#canBuildOn(ref)) || waits.some((row) => sameTicket(row, ref))) {
+    if (ref === null || (await this.#canBuildOn(ref, reads)) || waits.some((row) => sameTicket(row, ref))) {
       return waits;
     }
-    return [...waits, ...(await this.#setup.dependencyStates([ref], { fresh: false })).filter((row) => row.state !== 'merged')];
+    return [...waits, ...(await this.#setup.dependencyStates([ref], { fresh: false }, reads)).filter((row) => row.state !== 'merged')];
   }
 
   // Whether the job of the ticket a queued ticket builds on has a prepared commit to build on.
-  async #canBuildOn(ref: TicketRef): Promise<boolean> {
-    return buildsOnCommit(await this.#jobs.read(ref.workspace, ref.ticket).catch(() => undefined)) !== null;
+  async #canBuildOn(ref: TicketRef, reads?: QueueReads): Promise<boolean> {
+    return buildsOnCommit(await jobOf(this.#jobs, ref.workspace, ref.ticket, reads).catch(() => undefined)) !== null;
   }
 
   // Whether the tickets a queued ticket waits for are done: those it lands after merged, the one it

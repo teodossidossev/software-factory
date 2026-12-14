@@ -409,6 +409,7 @@ test('dashboard mr-status: the pages that show the job get its detail again, so 
     await store.jobs.write(opened);
     const stream = await openStream(new URL('api/stream?job=app/T-1', dashboard.url));
     assert.equal((await stream.next('job')).job.mr.state, 'open');
+    await stream.opened();
     // What Execution.mergeRequestStatus does when the host says merged: the record changes, no state change.
     fake.answer = async () => {
       await store.jobs.write({ ...opened, mr: { ...opened.mr, state: 'merged' } });
@@ -416,7 +417,7 @@ test('dashboard mr-status: the pages that show the job get its detail again, so 
     };
     const reply = await act(dashboard.url, 'api/jobs/app/T-1/mr-status', {});
     assert.equal(reply.status, 200, reply.body);
-    // As on a state change: the jobs, then the job's detail.
+    // As on a state change: the jobs and the job's detail.
     assert.equal((await stream.next('jobs')).jobs.find((row: { ticket: string }) => row.ticket === 'T-1').mr.state, 'merged');
     const detail = await stream.next('job');
     assert.deepEqual([detail.job.state, detail.job.mr.state], ['pushed', 'merged']);

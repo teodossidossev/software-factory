@@ -35,10 +35,7 @@ function openStream(): void {
   // Home reads it to tell whether the coordinator is connected (home.js).
   source.addEventListener('coordinator', () => void readHomeCoordinator());
   source.addEventListener('jobs', (message: MessageEvent<string>) => {
-    state.jobs = jobsOf(message.data);
-    state.landings = landingsOf(message.data);
-    // A new landing reads Stats again (reports.js).
-    stLanded(message.data);
+    applyJobs(message.data);
     state.jobsSeen += 1;
     // A start whose board read failed is settled by this one.
     for (const [ticket, hold] of state.startHolds) {
@@ -54,6 +51,7 @@ function openStream(): void {
   source.addEventListener('workspaces', (message: MessageEvent<string>) => {
     const data = payload<WorkspacesPayload>(message.data);
     state.workspaces = data.workspaces;
+    state.loadFailed.delete('workspaces');
     // A minute tick's read of api/workspaces that is out now is older than this (home.js).
     noteWorkspacesEvent();
     // The hand-over default and the morning digest's settings.
@@ -72,6 +70,7 @@ function openStream(): void {
   source.addEventListener('tickets', (message: MessageEvent<string>) => {
     const data = payload<TicketsPayload>(message.data);
     state.tickets = data.tickets;
+    state.loadFailed.delete('tickets');
     state.archived = Array.isArray(data.archived) ? data.archived : [];
     state.jobLandsAfter = Array.isArray(data.job_lands_after) ? data.job_lands_after : [];
     state.chains = Array.isArray(data.chains) ? data.chains : [];
@@ -106,15 +105,45 @@ function openStream(): void {
       showEntries(data.entries);
     }
   });
+  // A payload sf serve could not build ({ kind }): Home's title and the Board's hint say so until it
+  // arrives (sf serve builds it again).
+  source.addEventListener('dashboard-load-error', (message: MessageEvent<string>) => {
+    const kind = fieldOf(payload<unknown>(message.data), 'kind');
+    if (kind === 'jobs' || kind === 'workspaces' || kind === 'tickets') {
+      noteLoadFailed([kind]);
+      renderBoard();
+    }
+  });
   source.addEventListener('error', () => {
-    // Reconnect ourselves after 3 s, resuming at the next line to read.
+    // Reconnect ourselves after 3 s, resuming at the next line to read; the data still missing
+    // says it could not be loaded until it arrives.
     source.close();
     if (state.source === source) {
       state.source = null;
       healthStreamDown();
       state.retry = setTimeout(openStream, RECONNECT_MS);
+      if (loadLine() !== null) {
+        noteLoadFailed();
+        renderBoard();
+      }
     }
   });
+}
+
+// A jobs payload, an api/jobs answer or a jobs event: the jobs, the landings (a new one reads
+// Stats again, reports.js) and, at the first, the port (the worklog's command field may be editable,
+// worklog.js).
+function applyJobs(text: string): void {
+  const first = !state.jobsLoaded;
+  state.jobs = jobsOf(text);
+  state.landings = landingsOf(text);
+  state.landingsLoaded ||= Array.isArray(payload<JobsPayload>(text).landings);
+  state.jobsLoaded = true;
+  state.loadFailed.delete('jobs');
+  stLanded(text);
+  if (first) {
+    worklogPortKnown();
+  }
 }
 
 // Follows one job: its detail, its Stream (read page by page, then live) and its controls.
@@ -514,22 +543,36 @@ function init(): void {
   load();
 }
 
+// The page's start: the view of the hash and the stream at once (a job's page opens its own), beside
+// the first read of api/jobs; each payload is drawn as it arrives.
 function load(): void {
+  route();
+  if (ui.job === null) {
+    openStream();
+  }
+  readFirstJobs();
+}
+
+// The first read of api/jobs: its answer counts unless a jobs event came while it ran (the event is
+// newer); while the jobs are still missing, a failed read says so and is tried again after RECONNECT_MS.
+function readFirstJobs(): void {
+  const seen = state.jobsSeen;
   getText('api/jobs').then((text) => {
-    state.jobs = jobsOf(text);
-    state.landings = landingsOf(text);
-    // The landings seen so far: Stats reads again only on newer ones (reports.js).
-    stLanded(text);
-    // The port is known now: the worklog's command field may be editable (worklog.js).
-    worklogPortKnown();
-    renderBoard();
-    route();
-    if (ui.job === null) {
-      openStream();
+    if (seen !== state.jobsSeen) {
+      return;
+    }
+    applyJobs(text);
+    renderJobs();
+    if (ui.pending) {
+      route();
     }
   }, () => {
-    healthStreamDown();
-    state.retry = setTimeout(load, RECONNECT_MS);
+    if (state.jobsLoaded) {
+      return;
+    }
+    noteLoadFailed(['jobs']);
+    renderBoard();
+    setTimeout(readFirstJobs, RECONNECT_MS);
   });
 }
 

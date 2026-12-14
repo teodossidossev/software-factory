@@ -96,7 +96,8 @@ function sentence(job: JobRow): string {
     case 'awaiting_review':
       return claudeOn(job) ? `Claude and Codex are reviewing iteration ${it}` : `The Codex gate is reviewing iteration ${it}`;
     case 'preparing_mr':
-      return 'Writing the MR text';
+      // What the preparation does now ("Running the end-to-end tests"), when the payload says it.
+      return typeof job.preparation_label === 'string' && job.preparation_label !== '' ? job.preparation_label : 'Writing the MR text';
     case 'needs_human':
       return stopEntry(job.stop_code).sentence(job).replace(/\.$/, '');
     case 'ready_for_human_review':

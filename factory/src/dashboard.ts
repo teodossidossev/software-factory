@@ -223,6 +223,9 @@ export interface RunningDashboard {
   // gets the jobs again, and the pages that show the job its detail, as the POST mr-status route
   // does; never throws.
   refreshJob(workspace: string, ticket: string): void;
+  // A job's log changed what its card says without a change of its job.json (a test or e2e run of
+  // its MR preparation): every open page gets the jobs again; never throws.
+  refreshJobs(): void;
   // A health check's status changed: every open page gets the checks again.
   healthChanged(): void;
   // The coordinator's state changed (an sf coordinator write): every open page is told, and its
@@ -685,6 +688,9 @@ export async function startDashboard(
     },
     refreshJob(workspace, ticket) {
       feed.jobChanged([workspace, ticket]).catch((error: unknown) => console.error(error));
+    },
+    refreshJobs() {
+      feed.changed({ jobs: true });
     },
     healthChanged() {
       if (health === undefined) {

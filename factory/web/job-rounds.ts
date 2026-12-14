@@ -399,10 +399,12 @@ function roundsAct(data: DOMStringMap): void {
 // ---------- The progress strip: the job's seven steps ----------
 
 type StripState = 'done' | 'current' | 'waiting' | 'stopped';
+// wrap: a long note shown whole on several lines (the e2e run's Cypress progress).
 interface StripStep {
   name: string;
   state: StripState;
   note: string;
+  wrap?: true;
 }
 // The stops each step shows as stopped (canonical stop codes, src/stops.ts).
 const TURN_STOPS: readonly string[] = ['max_turns', 'session_failed', 'usage_limit', 'serve_restarted', 'sandbox_unavailable', 'tool_stalled', 'implementer_question', 'publish_failed', 'unreviewed_change'];
@@ -483,8 +485,8 @@ function reviewerStep(job: JobRow, detail: JobDetail | null, kind: 'review' | 'g
 }
 
 // Tests: never off (the tests are required: docs/adr/0006's quality floor; the e2e specs when the
-// workspace has an e2e command); waiting while whether they run is not known; current while one runs;
-// stopped at a test or e2e stop; done once every required check of the round on display has credit (a
+// workspace has an e2e command); waiting while whether they run is not known; current while one runs
+// (the running e2e run's Cypress progress, whole, as its note when it has one); stopped at a test or e2e stop; done once every required check of the round on display has credit (a
 // pass, or your Accept over a proved failure). Missing required tests earn none.
 function testsStep(job: JobRow, detail: JobDetail | null): StripStep {
   const facts = detail?.steps_facts;
@@ -498,6 +500,11 @@ function testsStep(job: JobRow, detail: JobDetail | null): StripStep {
   }
   const label = (kind: 'tests' | 'e2e'): string => (kind === 'tests' ? 'tests' : 'e2e');
   if (kinds.some((kind) => facts.checks[kind] === 'running' || facts.active.includes(kind))) {
+    // The e2e run's Cypress progress, whole, while it shows one.
+    const cypress = facts.cypress_progress;
+    if (typeof cypress === 'string' && cypress !== '' && (facts.checks.e2e === 'running' || facts.active.includes('e2e'))) {
+      return { name, state: 'current', note: cypress, wrap: true };
+    }
     return { name, state: 'current', note: `${kinds.filter((kind) => facts.checks[kind] === 'running' || facts.active.includes(kind)).map(label).join(' and ')} running` };
   }
   if (job.state === 'needs_human' && job.stop_group === 'tests') {
@@ -572,7 +579,7 @@ function progressStrip(job: JobRow, detail: JobDetail | null): HTMLElement {
   strip.setAttribute('aria-label', 'Progress');
   for (const step of stripSteps(job, detail)) {
     const cell = el('li', `step ${step.state}`);
-    cell.append(el('b', '', step.name), el('span', '', step.note));
+    cell.append(el('b', '', step.name), el('span', step.wrap === true ? 'wrap' : '', step.note));
     cell.setAttribute('title', `${step.name}: ${step.note} (${step.state})`);
     if (step.state === 'current') {
       cell.setAttribute('aria-current', 'step');

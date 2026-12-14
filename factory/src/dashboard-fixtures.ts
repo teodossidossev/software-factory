@@ -3,8 +3,9 @@
 // payload types (web/types.d.ts, which test/web-types/check.ts holds to the server's). One
 // workspace, "fixture", with a ready job (one iteration, a Stream message, one modified text file,
 // an MR draft, its last review's two comments), a working one, a pushed and merged one, one stopped
-// at the Codex check's round limit (its stop card's three findings of both reviewers) and a planned
-// ticket; the installed classic
+// at the Codex check's round limit (its stop card's three findings of both reviewers), three in MR
+// preparation (one running the end-to-end tests with Cypress progress, one resolving conflicts, one
+// writing the MR text) and a planned ticket; the installed classic
 // workflow's projection; two Goals weeks with points and timings (one Task of them the factory's own
 // workspace's), the Stats of the same costs and
 // runs, and one record on each other data page. No file of the factory's state is read: the data is
@@ -42,15 +43,21 @@ export interface Readiness {
 export type PageReadiness = Readiness | readonly Readiness[];
 
 // Every page a capture may take, by its URL hash, in the order the screenshots keep, and what it
-// shows of the fixture's data: the ready job's card, the workflow's first step, both Goals weeks
+// shows of the fixture's data: the e2e job's Cypress progress on its card, the workflow's first step, both Goals weeks
 // (on a Goals page with tiles, this week's landings tile beside last week's; on the older one with
 // one weekly table, each week's button of its Tasks), the digest's section, the Stats tiles, the
 // review request, the skill, the worklog's day, the planned ticket's Task, the ready job's Stream
-// with its last review's comments, its MR title and added line, and the stopped job's stop card.
+// with its last review's comments, its MR title and added line, the stopped job's stop card and the
+// e2e job's strip with its whole Cypress note.
 const J = `#${WS}/SF-1`;
 const S5 = `#${WS}/SF-5`;
+const S6 = `#${WS}/SF-6`;
+// The e2e run of the preparing job whose page is S6: its Cypress progress on the board and on its strip.
+const E2E_BOARD = 'Cypress: 34 of 81 specs, about 34 min left';
+const E2E_NOTE = 'Cypress: 34 of 81 specs, 23 min so far, about 34 min left (limit 75 min)';
 export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageReadiness>([
-  ['#board', { selector: `#cols .card[data-open="${WS}/SF-1"]` }],
+  // The board drawn with the preparing job's progress line (the cards are drawn together).
+  ['#board', { selector: `#cols .card[data-open="${WS}/SF-6"] .meta.progress`, text: E2E_BOARD }],
   ['#home', { selector: `#home .card[data-open="${WS}/SF-1"]` }],
   ['#workflow', { selector: '[data-wfstep="implement"]' }],
   ['#goals', [{ selector: '.gl-tiles .st-tile', text: 'last week 2' }, { selector: '[data-gl^="week-"]', min: 2 }]],
@@ -65,13 +72,15 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   [J, { selector: '#scrStream:has(#stream li.e) #last-review .finding', text: 'src/greeting.ts:2', min: 2 }],
   // The stopped job's stop card with its three findings, the one both reviewers raised among them.
   [S5, { selector: '#stopblock:has(.sf-finding ~ .sf-finding ~ .sf-finding)', text: 'Claude and Codex' }],
+  // The preparing job's strip: the running Tests step with the e2e run's whole note.
+  [S6, { selector: '#jhead .strip .step.current', text: E2E_NOTE }],
   [`${J}/mr`, { selector: '#mrTitle', value: true }],
   [`${J}/changes`, { selector: '#dbody .r .c.add' }],
 ]);
 
 // The pages a file of factory/web/ shows, by its name; any other file there, and every file of
 // factory/static/, shows the shared ones (SHARED). Each a page of PAGES.
-export const SHARED: readonly string[] = ['#board', '#workflow', '#goals', '#stats', J, S5, `${J}/changes`, `${J}/mr`];
+export const SHARED: readonly string[] = ['#board', '#workflow', '#goals', '#stats', J, S5, S6, `${J}/changes`, `${J}/mr`];
 export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'board.ts': ['#board'], 'coordinator.ts': ['#board'], 'home.ts': ['#board', '#home'],
   'workflow-view.ts': ['#workflow'], 'workflow-graph.ts': ['#workflow'], 'workflow-planning.ts': ['#workflow'], 'workflow-editor.ts': ['#workflow'],
@@ -82,8 +91,8 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'worklog.ts': ['#worklog'], 'worklog-day.ts': ['#worklog'],
   'ticket-page.ts': [`#${WS}/SF-4/ticket`], 'planner.ts': [`#${WS}/SF-4/ticket`],
   'composer.ts': [J, S5], 'last-review.ts': [J], 'stop-words.ts': [J, S5],
-  'review-results.ts': [J, `${J}/mr`], 'job-page.ts': [J, S5, `${J}/mr`, `${J}/changes`], 'job-screens.ts': [J, S5, `${J}/mr`, `${J}/changes`],
-  'job-rounds.ts': [J, `${J}/mr`, `${J}/changes`],
+  'review-results.ts': [J, `${J}/mr`], 'job-page.ts': [J, S5, S6, `${J}/mr`, `${J}/changes`], 'job-screens.ts': [J, S5, `${J}/mr`, `${J}/changes`],
+  'job-rounds.ts': [J, S6, `${J}/mr`, `${J}/changes`],
 };
 
 // The themes each page is drawn in, light first, and how long one page in one theme may take.
@@ -131,11 +140,26 @@ const STOPPED = jobRow('SF-5', 'Hold the run queue while a landing updates', 'ne
   ],
   availability: { accept: '', goon: '', say: '', settle: '', abort: '' },
 });
-const JOBS: JobRow[] = [READY, WORKING, PUSHED, STOPPED];
+// Jobs in MR preparation: one runs the end-to-end tests (the Factory, with Cypress progress), one
+// resolves conflicts (the Implementer), one writes the MR text (the MR writer).
+const preparing = (ticket: string, title: string, now: { who: string; what: string }, extra: Partial<JobRow> = {}): JobRow => jobRow(ticket, title, 'preparing_mr', {
+  review: 'clean', now: { ...now, ts: at('10:37') }, preparation_label: `${now.what.charAt(0).toUpperCase()}${now.what.slice(1)}`, ...extra,
+});
+const E2E_RUNNING = preparing('SF-6', 'Count the Cypress specs on the board', { who: 'Factory', what: 'running the end-to-end tests' }, { cypress_progress: E2E_BOARD });
+const JOBS: JobRow[] = [
+  READY, WORKING, PUSHED, STOPPED, E2E_RUNNING,
+  preparing('SF-7', 'Rebase the greeting on main', { who: 'Implementer', what: 'resolving conflicts with main' }),
+  preparing('SF-8', 'Describe the greeting change', { who: 'MR writer', what: 'writing the MR text' }),
+];
+// The e2e job's strip: the reviews clean, the tests passed, the e2e run with its whole Cypress note.
+const E2E_FACTS: NonNullable<JobDetail['steps_facts']> = {
+  gate_level: 'full', enabled: { claude_review: false, codex_gate: true, tests: true, e2e: true, mr_text: true }, active: ['e2e'], checks: { tests: 'passed', e2e: 'running' },
+  mr_prompt: false, landing: { ownership: 'free', outcome: null }, cypress_progress: E2E_NOTE,
+};
 
 const WORKSPACES: WorkspacesPayload = {
   workspaces: [{
-    name: WS, path: '/fixture', liveJobs: 2, problem: null, handoff: null, color: 'teal', app: WS, description: 'The capture\'s fixture workspace.',
+    name: WS, path: '/fixture', liveJobs: 5, problem: null, handoff: null, color: 'teal', app: WS, description: 'The capture\'s fixture workspace.',
     derived_description: null, digest: { track: true, my_work: true }, planning_source: 'planner', planning_problem: null,
   }],
   handoff_default: 'off',
@@ -213,14 +237,15 @@ const STOP_FINDINGS: StopFindings = {
 };
 
 // A job's detail: the ready one's with its iteration, MR draft and last review; the stopped one's with
-// its iteration, ledger and stop card; the others' with none.
+// its iteration, ledger and stop card; the e2e one's with its strip's facts; the others' with none.
 function detail(row: JobRow): JobDetail {
   const ready = row.ticket === READY.ticket;
   const stopped = row.ticket === STOPPED.ticket;
+  const e2e = row.ticket === E2E_RUNNING.ticket;
   return {
     job: row, iterations: ready ? [ITERATION] : stopped ? [STOPPED_ITERATION] : [], mr: ready, mr_title: ready ? MR_TITLE : null, confirm_actions: [],
     ledger: stopped ? STOP_LEDGER : [], settle_ids: [], stop_findings: stopped ? STOP_FINDINGS : null, explanation: null, last_review: ready ? LAST_REVIEW : null,
-    ...(ready ? { review_results: RESULTS } : {}),
+    ...(ready ? { review_results: RESULTS } : {}), ...(e2e ? { steps_facts: E2E_FACTS } : {}),
   };
 }
 

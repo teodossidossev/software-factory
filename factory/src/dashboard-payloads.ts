@@ -32,6 +32,7 @@ import { stopFindings } from './stop-findings.js';
 import { jobEngine, runEngine } from './execution/workflow-dispatch.js';
 import { type LandingRecord, type LandingStatus, listLandings, OWNING_STATUSES, ticketLandingOwner } from './execution/auto-land.js';
 import { stepsFacts } from './dashboard-strip.js';
+import { type Preparation, preparationFields, preparationOf, readPreparation } from './dashboard-preparation.js';
 import { visionPages } from './vision.js';
 import { shortInput } from './watch.js';
 
@@ -299,9 +300,10 @@ function lastImplementerStep(lines: string[]): NowLine | null {
 
 // Who acts now on a running job and what it does: the Implementer's last step, the
 // reviewer of the last iteration (Codex once Claude's verdict of it is stored, as the gate of the
-// joint round still runs, or from the start without the Claude review), the MR writer; null for a
-// job that is not running, or an Implementer with no step in the tail yet.
-async function nowOf(jobs: JobStore, job: Job, facts: { review: Verdict; review_ended_at: string | null }): Promise<NowLine | null> {
+// joint round still runs, or from the start without the Claude review), in MR preparation the
+// preparation's (src/dashboard-preparation.ts, read only for such a job); null for a job that is
+// not running, or an Implementer with no step in the tail yet.
+async function nowOf(jobs: JobStore, job: Job, facts: { review: Verdict; review_ended_at: string | null }, preparation: Preparation | undefined): Promise<NowLine | null> {
   switch (job.state) {
     case 'starting':
     case 'working':
@@ -314,7 +316,7 @@ async function nowOf(jobs: JobStore, job: Job, facts: { review: Verdict; review_
         ? { who: 'Codex gate', what: `reviewing iteration ${job.iteration}`, ts: facts.review_ended_at }
         : { who: 'Claude review', what: `reviewing iteration ${job.iteration}`, ts: job.updated_at };
     case 'preparing_mr':
-      return { who: 'MR writer', what: 'writing the MR text', ts: job.updated_at };
+      return preparation?.now ?? null;
     default:
       return null;
   }
@@ -472,10 +474,11 @@ export async function jobsPayload(jobs: JobStore, setup: DashboardSetup, actions
     const host = await shared(reads, `host:${job.workspace}`, () => mrHostOf(actions, job.workspace));
     const handsOver = await shared(reads, `hands-over:${job.workspace}`, () => handsOverOf(setup, job.workspace));
     const facts = await boardFacts(store, job);
+    const preparation = job.state === 'preparing_mr' ? await readPreparation(jobs.eventsPath(job.workspace, job.ticket), job, Date.now()) : undefined;
     return {
       ...jobSummary(job, await fileCounts(store, job), host, await taskChangedOf(setup, job), await ruleFacts(store, job, host, handsOver, listed), await progressFor(jobs, job, { store, current })),
-      title: await setup.taskTitle(job.workspace, job.ticket, reads), ...facts,
-      now: await nowOf(jobs, job, facts), tool_calls: await toolCalls.count(jobs.eventsPath(job.workspace, job.ticket)), stop: await stopOf(store, job),
+      ...preparationFields(preparation, 'board'), title: await setup.taskTitle(job.workspace, job.ticket, reads), ...facts,
+      now: await nowOf(jobs, job, facts, preparation), tool_calls: await toolCalls.count(jobs.eventsPath(job.workspace, job.ticket)), stop: await stopOf(store, job),
       planner: await plannerOf(jobs, setup, job, reads),
       last_review: lastReviewCount(await shownLastReview(jobs, job)),
       merged: await jobMerged(jobs, job), pending_review_comments: await pendingReviewComments(jobs, job), landing: landingOf(listed.records, job),
@@ -688,8 +691,9 @@ export async function jobDetail(jobs: JobStore, job: Job, gate: boolean, actions
   const results = await jobReviewResults(jobs, job);
   const readyToTest = await readReadyToTest(jobs, job);
   const progress = await progressFor(jobs, job);
+  const preparation = job.state === 'preparing_mr' ? preparationOf(job, events, Date.now()) : undefined;
   return {
-    job: { ...jobSummary(job, await fileCounts(jobs, job), mrHost, await taskChangedOf(setup, job), facts, progress), planner: await plannerOf(jobs, setup, job) },
+    job: { ...jobSummary(job, await fileCounts(jobs, job), mrHost, await taskChangedOf(setup, job), facts, progress), ...preparationFields(preparation, 'detail'), planner: await plannerOf(jobs, setup, job) },
     iterations,
     mr: mrText !== undefined,
     // The merge request's title on the Git host: the MR text's first line.
@@ -724,6 +728,6 @@ export async function jobDetail(jobs: JobStore, job: Job, gate: boolean, actions
     // The ready-to-test hand-over for the Merge request screen (src/ready-to-test.ts); absent in other states.
     ...(readyToTest !== undefined ? { ready_to_test: readyToTest } : {}),
     // What the job page's progress strip reads of the steps (src/dashboard-strip.ts stepsFacts).
-    steps_facts: await stepsFacts(jobs, job, { gate, results, events, landings, progress, configRoot: normsDir }),
+    steps_facts: await stepsFacts(jobs, job, { gate, results, events, landings, progress, configRoot: normsDir, cypress: preparation?.cypress?.detail }),
   };
 }

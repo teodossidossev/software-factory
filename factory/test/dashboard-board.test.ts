@@ -246,6 +246,141 @@ test('board jobs (SF-077): now is the Implementer\'s last step from the tail of 
   });
 });
 
+test('board jobs: a job in MR preparation names its running step from the preparation\'s events, its label on the row and the detail, and Cypress progress', async () => {
+  await withDashboard('dash-board-preparation', fakeActions(), async (dashboard, store) => {
+    const { jobs } = store;
+    const row = async (): Promise<Record<string, any>> =>
+      (JSON.parse((await fetchRaw(new URL('api/jobs', dashboard.url))).body).jobs as Array<Record<string, any>>).find((entry) => entry.ticket === 'T-1')!;
+    const detail = async (): Promise<Record<string, any>> => JSON.parse((await fetchRaw(new URL('api/jobs/app/T-1', dashboard.url))).body);
+    const minutes = (from: number, count: number): string => new Date(from + count * 60_000).toISOString();
+    // The preparation entered 30 minutes ago; the times count from there.
+    const start = Date.now() - 30 * 60_000;
+    const add = (record: Record<string, unknown>, iteration = 1): Promise<void> => jobs.appendEvent('app', 'T-1', { iteration, ...record } as never);
+    const preparing = { ...store.job, state: 'preparing_mr' as const, updated_at: minutes(start, 0) };
+    await jobs.write(preparing);
+    await add({ ts: minutes(start, 0), state: { from: 'awaiting_review', to: 'preparing_mr' } });
+    const now = async (): Promise<unknown> => {
+      const found = await row();
+      return [found.now.who, found.now.what, found.now.ts, found.preparation_label, found.cypress_progress];
+    };
+    // Nothing run yet: the MR writer, since the job's change.
+    assert.deepEqual(await now(), ['MR writer', 'writing the MR text', minutes(start, 0), 'Writing the MR text', undefined]);
+    assert.equal((await detail()).job.preparation_label, 'Writing the MR text');
+
+    // The tests: waiting for the lane, then started, until their end (tests, or a reuse).
+    await add({ ts: minutes(start, 1), type: 'tests_waiting', run: 'r1', holder: 'app/T-2 tests of iteration 1 (pid 7) since now' });
+    assert.deepEqual(await now(), ['Factory', 'running the tests', minutes(start, 1), 'Running the tests', undefined]);
+    await add({ ts: minutes(start, 2), type: 'tests_started', run: 'r1', command: 'npm test' });
+    assert.deepEqual(await now(), ['Factory', 'running the tests', minutes(start, 2), 'Running the tests', undefined]);
+    await add({ ts: minutes(start, 3), type: 'tests', run: 'r1', command: 'npm test', outcome: 'passed', exit_code: 0, timed_out: false, duration_ms: 60_000, tail: '' });
+    assert.deepEqual((await now() as unknown[]).slice(0, 2), ['MR writer', 'writing the MR text']);
+    await add({ ts: minutes(start, 3), type: 'tests_started', run: 'r2', command: 'npm test' });
+    assert.equal((await row()).now.what, 'running the tests');
+    await add({ ts: minutes(start, 3), type: 'tests_reused', run: 'r2', command: 'npm test', tree: 'a'.repeat(40), reused: {} });
+    assert.equal((await row()).now.what, 'writing the MR text');
+
+    // The e2e lock: held by a job of the factory, or by something else, until the run's start.
+    await add({ ts: minutes(start, 4), type: 'e2e_waiting', run: 'e1', holder: 'web/SF-438 iteration 2 (pid 9) since 2026-11-01T10:00:00.000Z' });
+    assert.deepEqual(await now(), ['Factory', 'waiting for SF-438\'s end-to-end run', minutes(start, 4), 'Waiting for SF-438\'s end-to-end run', undefined]);
+    for (const holder of ['flock by hand (pid 9)', 'Web/SF-438 iteration 2', 'web/.SF-438 x', 'web/SF-438/x y', '', ' web/SF-438 leading space']) {
+      await add({ ts: minutes(start, 4), type: 'e2e_waiting', run: `e-${holder}`, holder });
+      assert.equal((await row()).now.what, 'waiting for another end-to-end run', holder);
+      await add({ ts: minutes(start, 4), type: 'e2e', run: `e-${holder}`, outcome: 'unavailable' });
+    }
+    assert.equal((await row()).now.what, 'waiting for SF-438\'s end-to-end run');
+
+    // The run started: the end-to-end tests, with Cypress progress once a spec header came.
+    await add({ ts: minutes(start, 5), type: 'e2e_started', run: 'e1', command: 'npm run e2e', ports: [], timeout_ms: 75 * 60_000 });
+    assert.deepEqual(await now(), ['Factory', 'running the end-to-end tests', minutes(start, 5), 'Running the end-to-end tests', undefined]);
+    assert.equal((await detail()).steps_facts.cypress_progress, undefined);
+    // Through spec 3 the counts alone, on the board and the strip.
+    await add({ ts: minutes(start, 6), type: 'e2e_progress', run: 'e1', n: 3, m: 81, spec: 'c.cy.ts' });
+    assert.equal((await row()).cypress_progress, 'Cypress: 3 of 81 specs');
+    assert.equal((await detail()).steps_facts.cypress_progress, 'Cypress: 3 of 81 specs');
+    // Spec 34 of 81, 23 minutes after the start: 23 min / 33 specs × 48 specs = 33.5, so about 34
+    // minutes left; the strip adds the whole minutes so far (25: the run started 25 minutes ago) and the limit.
+    await add({ ts: minutes(start, 28), type: 'e2e_progress', run: 'e1', n: 34, m: 81, spec: 'forms/a.cy.ts' });
+    assert.equal((await row()).cypress_progress, 'Cypress: 34 of 81 specs, about 34 min left');
+    assert.equal((await detail()).steps_facts.cypress_progress, 'Cypress: 34 of 81 specs, 25 min so far, about 34 min left (limit 75 min)');
+    assert.equal((await detail()).job.preparation_label, 'Running the end-to-end tests');
+    // Progress that does not hold, of another run or of another iteration says nothing.
+    await add({ ts: minutes(start, 29), type: 'e2e_progress', run: 'e1', n: 82, m: 81, spec: 'x' });
+    await add({ ts: minutes(start, 29), type: 'e2e_progress', run: 'old', n: 80, m: 81, spec: 'x' });
+    await add({ ts: minutes(start, 29), type: 'e2e_progress', run: 'e1', n: 80, m: 81, spec: 'x' }, 0);
+    assert.equal((await row()).cypress_progress, 'Cypress: 34 of 81 specs, about 34 min left');
+
+    // The run ended: progress after its end is ignored, and a rerun starts without progress, its
+    // limit in seconds or milliseconds when not whole minutes, none when its start has none.
+    await add({ ts: minutes(start, 29), type: 'e2e', run: 'e1', outcome: 'failed' });
+    await add({ ts: minutes(start, 29), type: 'e2e_progress', run: 'e1', n: 35, m: 81, spec: 'late.cy.ts' });
+    assert.deepEqual(await now(), ['MR writer', 'writing the MR text', minutes(start, 0), 'Writing the MR text', undefined]);
+    assert.equal((await detail()).steps_facts.cypress_progress, undefined);
+    for (const [run, limit, words] of [['e2', 90_000, ' (limit 90 s)'], ['e3', 1500, ' (limit 1500 ms)'], ['e4', undefined, '']] as const) {
+      await add({ ts: minutes(start, 4), type: 'e2e_started', run, command: 'npm run e2e', ports: [], ...(limit !== undefined ? { timeout_ms: limit } : {}) });
+      assert.equal((await row()).cypress_progress, undefined);
+      await add({ ts: minutes(start, 8), type: 'e2e_progress', run, n: 5, m: 9, spec: 'e.cy.ts' });
+      // 4 minutes for 4 specs, 5 left: 5 minutes.
+      assert.equal((await row()).cypress_progress, 'Cypress: 5 of 9 specs, about 5 min left');
+      assert.equal((await detail()).steps_facts.cypress_progress, `Cypress: 5 of 9 specs, 26 min so far, about 5 min left${words}`);
+      await add({ ts: minutes(start, 9), type: 'e2e', run, outcome: 'passed' });
+    }
+
+    // A conflict turn: the Implementer, against the job's target (its base, the branch it continues,
+    // or the ticket it builds on while it sits on that ticket's prepared commit), before any run.
+    await add({ ts: minutes(start, 10), type: 'e2e_started', run: 'e5', command: 'npm run e2e', ports: [] });
+    for (const [extra, target] of [
+      [{}, 'main'], [{ continues: 'feature/x' }, 'feature/x'], [{ builds_on: 'T-9', builds_on_commit: 'b'.repeat(40) }, 'T-9'], [{ builds_on: 'T-9', builds_on_commit: null }, 'main'],
+    ] as const) {
+      await jobs.write({ ...preparing, ...extra, mr_conflict_turn: true });
+      assert.deepEqual(await now(), ['Implementer', `resolving conflicts with ${target}`, minutes(start, 0), `Resolving conflicts with ${target}`, undefined], target);
+      assert.equal((await detail()).job.preparation_label, `Resolving conflicts with ${target}`);
+    }
+    await jobs.write(preparing);
+    assert.equal((await row()).now.what, 'running the end-to-end tests');
+
+    // A stale preparation: the newest state change is not this iteration's entry into preparing_mr
+    // (the job.json moved on before its line, or the line is another iteration's), so only the
+    // conflict turn or the MR writer.
+    await jobs.write({ ...preparing, iteration: 2 });
+    assert.deepEqual(await now(), ['MR writer', 'writing the MR text', minutes(start, 0), 'Writing the MR text', undefined]);
+    await jobs.write(preparing);
+    await add({ ts: minutes(start, 11), state: { from: 'preparing_mr', to: 'needs_human' } });
+    assert.equal((await row()).now.what, 'writing the MR text');
+    await jobs.write({ ...preparing, mr_conflict_turn: true });
+    assert.equal((await row()).now.what, 'resolving conflicts with main');
+    // A cut last line is not the newest state change; a new entry counts from itself on.
+    await jobs.write(preparing);
+    await add({ ts: minutes(start, 12), state: { from: 'needs_human', to: 'preparing_mr' } });
+    await add({ ts: minutes(start, 13), type: 'e2e_started', run: 'e6', command: 'npm run e2e', ports: [] });
+    await appendFile(jobs.eventsPath('app', 'T-1'), JSON.stringify({ ts: minutes(start, 14), iteration: 1, state: { from: 'preparing_mr', to: 'ready_for_human_review' } }));
+    assert.deepEqual([(await row()).now.what, (await row()).now.ts], ['running the end-to-end tests', minutes(start, 13)]);
+    assert.equal((await detail()).job.preparation_label, 'Running the end-to-end tests');
+
+    // Another state: no label, no progress.
+    await jobs.write({ ...preparing, state: 'ready_for_human_review' });
+    const ready = await row();
+    assert.deepEqual([ready.preparation_label, ready.cypress_progress, ready.now], [undefined, undefined, null]);
+    const shown = await detail();
+    assert.deepEqual([shown.job.preparation_label, shown.steps_facts.cypress_progress], [undefined, undefined]);
+  });
+});
+
+test('board jobs: the preparation is read backwards past long logs and blocks; a log without the entry shows the MR writer', async () => {
+  await withDashboard('dash-board-preparation-long', fakeActions(), async (dashboard, store) => {
+    const { jobs } = store;
+    const row = async (): Promise<Record<string, any>> =>
+      (JSON.parse((await fetchRaw(new URL('api/jobs', dashboard.url))).body).jobs as Array<Record<string, any>>).find((entry) => entry.ticket === 'T-1')!;
+    await jobs.write({ ...store.job, state: 'preparing_mr' });
+    assert.equal((await row()).now.what, 'writing the MR text');
+    await jobs.appendEvent('app', 'T-1', { ts: '2026-11-01T10:06:00.000Z', iteration: 1, state: { from: 'awaiting_review', to: 'preparing_mr' } });
+    await jobs.appendEvent('app', 'T-1', { ts: '2026-11-01T10:07:00.000Z', iteration: 1, type: 'e2e_started', run: 'e1', command: 'npm run e2e', ports: [] });
+    // Over 300 KiB of other lines after the start, a multi-byte character across a block boundary.
+    const filler = JSON.stringify({ ts: '2026-11-01T10:08:00.000Z', iteration: 1, message: { type: 'user', message: { content: [{ type: 'tool_result', content: 'ж'.repeat(3000) }] } } });
+    await appendFile(jobs.eventsPath('app', 'T-1'), `${filler}\n`.repeat(50));
+    assert.deepEqual([(await row()).now.who, (await row()).now.what], ['Factory', 'running the end-to-end tests']);
+  });
+});
+
 test('board jobs (SF-077): tool_calls counts the Implementer\'s tool uses, reading only what was added since; a replaced log is counted again', async () => {
   const path = join(temp, 'tool-calls.jsonl');
   const line = (ts: string, ...content: Array<Record<string, unknown>>) => `${JSON.stringify(said(ts, ...content))}\n`;

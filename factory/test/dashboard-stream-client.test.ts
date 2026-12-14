@@ -1099,6 +1099,14 @@ test('stream client: the composer per state: its sentence, its message box and i
     // A paused job's Resume beside Job ▾ too.
     assert.equal(page.document.getElementById('resume-button')?.textContent, row.state === 'paused' ? 'Resume' : undefined, name);
   }
+  // MR preparation: the label of what runs now; a detail alone (no jobs event) moves the sentence on.
+  await update(page, job('preparing_mr', { preparation_label: 'Running the tests' }));
+  assert.equal(page.$('composer-sentence').children[0]!.textContent, 'Running the tests.');
+  const e2e = job('preparing_mr', { preparation_label: 'Waiting for SF-438\'s end-to-end run' });
+  served.get(page)!.detail = detail(e2e);
+  page.streams.at(-1)!.emit('job', detail(e2e));
+  await page.flush();
+  assert.equal(page.$('composer-sentence').children[0]!.textContent, 'Waiting for SF-438\'s end-to-end run.');
   // A job ready for review: the chip and its line in place of the bold sentence; #acts holds Send
   // and Quick fix only (SF-313-3), in .crow, hidden until Ask for a change; the ready panel's row,
   // its one primary first.

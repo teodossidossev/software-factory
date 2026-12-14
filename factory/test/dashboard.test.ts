@@ -42,7 +42,7 @@ import type { HealthCheck } from '../src/health.js';
 import { STOCK_EDGES } from '../src/workflow-graph.js';
 import { buildWorkflow } from '../src/workflow.js';
 import { tryLock } from '../src/pid-lock.js';
-import { lockPath } from '../src/runner.js';
+import { followJobs, lockPath } from '../src/runner.js';
 import { WorkflowCheckpointStore } from '../src/workflow-checkpoint.js';
 import { CHECKPOINT_FILE } from '../src/workflow-checkpoint-schema.js';
 import { SNAPSHOT_FILE, workflowSnapshotDigest, type WorkflowSnapshotV1, writeWorkflowSnapshot } from '../src/workflow-snapshot.js';
@@ -1699,6 +1699,114 @@ test('dashboard: the detail\'s steps_facts on GET and on the stream: the gate le
   } finally {
     spy.mock.restore();
   }
+});
+
+test('dashboard: a run\'s event in MR preparation reaches the board within two seconds with job.json unchanged, by fs.watch or the interval alone; split lines wait, unrelated lines do not count', async () => {
+  await withDashboard('dash-preparation-follow', fakeActions(), async (dashboard, { jobs, job, state }) => {
+    const preparing: Job = { ...job, state: 'preparing_mr' };
+    await jobs.write(preparing);
+    await jobs.appendEvent('app', 'T-1', { ts: '2026-11-01T10:06:00.000Z', iteration: 1, state: { from: 'awaiting_review', to: 'preparing_mr' } });
+    const jobFile = join(state, 'jobs', 'app', 'T-1', 'job.json');
+    const bytes = await readFile(jobFile);
+    const log = jobs.eventsPath('app', 'T-1');
+    const line = (record: Record<string, unknown>): string => `${JSON.stringify({ ts: new Date().toISOString(), iteration: 1, ...record })}\n`;
+    const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+    for (const watch of [true, false]) {
+      const calls: string[] = [];
+      // With fs.watch the interval alone would be too slow; without it, the interval delivers.
+      const followed = followJobs(jobs, () => undefined, watch ? 60_000 : 300, {
+        watch, onPreparationEvent: (workspace, ticket) => {
+          calls.push(`${workspace}/${ticket}`);
+          dashboard.refreshJobs();
+        },
+      });
+      try {
+        // The first look baselines the log at its size: what it held already says nothing.
+        await pause(watch ? 300 : 700);
+        assert.deepEqual(calls, []);
+        const stream = await openStream(new URL('api/stream', dashboard.url));
+        assert.equal((await stream.next('jobs')).jobs.find((row: Record<string, any>) => row.ticket === 'T-1').now.who, 'MR writer');
+        const before = stream.events.filter((event) => event.event === 'jobs').length;
+        // Unrelated lines, another iteration's run and half a line: no call, no jobs event.
+        await appendFile(log, line({ message: { type: 'assistant', message: { content: [{ type: 'text', text: 'Writing.' }] } } }));
+        await appendFile(log, line({ iteration: 0, type: 'e2e_started', run: 'old', command: 'e2e', ports: [] }));
+        const waiting = line({ type: 'e2e_waiting', run: `w-${String(watch)}`, holder: 'web/SF-438 iteration 2 (pid 1) since now' });
+        await appendFile(log, waiting.slice(0, 20));
+        await pause(watch ? 400 : 800);
+        assert.deepEqual(calls, []);
+        assert.equal(stream.events.filter((event) => event.event === 'jobs').length, before);
+        // The rest of the line: one call, and the board names the wait within two seconds.
+        const sent = Date.now();
+        await appendFile(log, waiting.slice(20));
+        const jobsEvent = await stream.next('jobs', (data) => data.jobs.find((row: Record<string, any>) => row.ticket === 'T-1').now.what === 'waiting for SF-438\'s end-to-end run');
+        assert.ok(Date.now() - sent < 2000, `${Date.now() - sent} ms`);
+        assert.equal(jobsEvent.jobs.find((row: Record<string, any>) => row.ticket === 'T-1').preparation_label, 'Waiting for SF-438\'s end-to-end run');
+        assert.deepEqual(calls, ['app/T-1']);
+        // Several lines read by one look: one call.
+        await appendFile(log, [
+          line({ type: 'e2e_started', run: `w-${String(watch)}`, command: 'e2e', ports: [], timeout_ms: 60_000 }),
+          line({ type: 'e2e_progress', run: `w-${String(watch)}`, n: 1, m: 4, spec: 'a.cy.ts' }),
+        ].join(''));
+        const progress = await stream.next('jobs', (data) => data.jobs.find((row: Record<string, any>) => row.ticket === 'T-1').cypress_progress === 'Cypress: 1 of 4 specs');
+        assert.equal(progress.jobs.find((row: Record<string, any>) => row.ticket === 'T-1').now.what, 'running the end-to-end tests');
+        await pause(watch ? 300 : 700);
+        assert.deepEqual(calls, ['app/T-1', 'app/T-1']);
+        await appendFile(log, line({ type: 'e2e', run: `w-${String(watch)}`, outcome: 'passed' }));
+        await stream.next('jobs', (data) => data.jobs.find((row: Record<string, any>) => row.ticket === 'T-1').now.who === 'MR writer');
+        stream.close();
+        assert.deepEqual(await readFile(jobFile), bytes);
+      } finally {
+        followed.close();
+      }
+    }
+
+    // A log replaced while followed is read again from its start; its cut line waits for its end. A
+    // job that left MR preparation is not read, and starts afresh when it comes back.
+    const calls: string[] = [];
+    const followed = followJobs(jobs, () => undefined, 200, { watch: false, onPreparationEvent: (workspace, ticket) => calls.push(`${workspace}/${ticket}`) });
+    try {
+      await pause(500);
+      const text = await readFile(log, 'utf8');
+      await writeFile(`${log}.new`, `${text}${line({ type: 'tests_waiting', run: 't1', holder: 'x' })}${line({ type: 'tests_started', run: 't1', command: 't' }).slice(0, 10)}`);
+      await fs.promises.rename(`${log}.new`, log);
+      await pause(600);
+      assert.deepEqual(calls, ['app/T-1']);
+      await jobs.write({ ...preparing, state: 'needs_human' });
+      await pause(500);
+      await appendFile(log, line({ type: 'tests', run: 't1', outcome: 'passed' }));
+      await pause(500);
+      await jobs.write(preparing);
+      await pause(500);
+      assert.deepEqual(calls, ['app/T-1']);
+      await appendFile(log, line({ type: 'tests_reused', run: 't2', command: 't', tree: 'a', reused: {} }));
+      await pause(600);
+      assert.deepEqual(calls, ['app/T-1', 'app/T-1']);
+    } finally {
+      followed.close();
+    }
+  });
+});
+
+test('dashboard: a followed job\'s detail comes again at a run\'s wait, its Cypress progress and its end, with the label and the strip\'s progress', async () => {
+  await withDashboard('dash-preparation-detail', fakeActions(), async (dashboard, { jobs, job }) => {
+    await jobs.write({ ...job, state: 'preparing_mr' });
+    await jobs.appendEvent('app', 'T-1', { ts: '2026-11-01T10:06:00.000Z', iteration: 1, state: { from: 'awaiting_review', to: 'preparing_mr' } });
+    const stream = await openStream(new URL('api/stream?job=app/T-1', dashboard.url));
+    assert.equal((await stream.next('job')).job.preparation_label, 'Writing the MR text');
+    const add = (record: Record<string, unknown>): Promise<void> => jobs.appendEvent('app', 'T-1', { ts: new Date().toISOString(), iteration: 1, ...record } as never);
+    await add({ type: 'e2e_waiting', run: 'e1', holder: 'flock (pid 2)' });
+    assert.equal((await stream.next('job')).job.preparation_label, 'Waiting for another end-to-end run');
+    await add({ type: 'e2e_started', run: 'e1', command: 'e2e', ports: [], timeout_ms: 90_000 });
+    assert.equal((await stream.next('job')).job.preparation_label, 'Running the end-to-end tests');
+    await add({ type: 'e2e_progress', run: 'e1', n: 2, m: 3, spec: 'b.cy.ts' });
+    assert.equal((await stream.next('job')).steps_facts.cypress_progress, 'Cypress: 2 of 3 specs');
+    await add({ type: 'e2e', run: 'e1', outcome: 'passed' });
+    const ended = await stream.next('job');
+    assert.deepEqual([ended.job.preparation_label, ended.steps_facts.cypress_progress], ['Writing the MR text', undefined]);
+    // The progress lines add nothing to the Stream.
+    assert.equal(stream.events.filter((event) => event.event === 'entries' && JSON.stringify(event.data).includes('b.cy.ts')).length, 0);
+    stream.close();
+  });
 });
 
 test('dashboard: the stream sends jobs, the job and the events, follows the file, resumes, is limited and stops on disconnect', async () => {

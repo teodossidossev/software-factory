@@ -53,7 +53,9 @@ const browserSkip = (): string | false => (realChrome === undefined ? 'no Chrome
 const J = '#fixture/SF-1';
 const ALL = [...PAGES.keys()];
 const S5 = '#fixture/SF-5';
-const SHARED = ['#board', '#workflow', '#goals', '#stats', J, S5, `${J}/mr`, `${J}/changes`];
+const S6 = '#fixture/SF-6';
+// The preparing job's page (S6) too: app.css wraps its strip's Cypress note.
+const SHARED = ['#board', '#workflow', '#goals', '#stats', J, S5, S6, `${J}/mr`, `${J}/changes`];
 const FACTORY = { name: 'software-factory' };
 // The installed mapping, for the selections below.
 const dashboardHashesOf = (paths: readonly string[]): string[] => dashboardHashes(paths, INSTALLED_MAPPING);
@@ -66,7 +68,8 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     ['worklog.ts', ['#worklog']], ['worklog-day.ts', ['#worklog']], ['ticket-page.ts', ['#fixture/SF-4/ticket']], ['planner.ts', ['#fixture/SF-4/ticket']],
     // The stop card's files show the stopped job too (SF-5, its gate_rounds stop).
     ['composer.ts', [J, S5]], ['last-review.ts', [J]], ['stop-words.ts', [J, S5]], ['review-results.ts', [J, `${J}/mr`]],
-    ['job-page.ts', [J, S5, `${J}/mr`, `${J}/changes`]], ['job-screens.ts', [J, S5, `${J}/mr`, `${J}/changes`]],
+    // The preparing job's strip shows the e2e run's Cypress note (SF-6).
+    ['job-page.ts', [J, S5, S6, `${J}/mr`, `${J}/changes`]], ['job-screens.ts', [J, S5, `${J}/mr`, `${J}/changes`]], ['job-rounds.ts', [J, S6, `${J}/mr`, `${J}/changes`]],
   ];
   for (const [name, hashes] of cases) {
     assert.deepEqual(dashboardHashesOf([`factory/web/${name}`]), hashes, name);
@@ -79,7 +82,7 @@ test('each file of factory/web/ shows its pages; every other file there and ever
     assert.deepEqual(dashboardHashesOf([path]), [], path);
   }
   // Each page once, in PAGES order, whatever the order of the files.
-  assert.deepEqual(dashboardHashesOf(['factory/web/job-page.ts', 'factory/web/goals.ts', 'factory/web/board.ts', 'factory/web/home.ts', 'factory/web/board.ts']), ['#board', '#home', '#goals', J, S5, `${J}/mr`, `${J}/changes`]);
+  assert.deepEqual(dashboardHashesOf(['factory/web/job-page.ts', 'factory/web/goals.ts', 'factory/web/board.ts', 'factory/web/home.ts', 'factory/web/board.ts']), ['#board', '#home', '#goals', J, S5, S6, `${J}/mr`, `${J}/changes`]);
   assert.deepEqual(dashboardHashesOf(['factory/web/skills.ts', 'factory/static/app.css']), [...shared.slice(0, 4), '#skills', ...shared.slice(4)].filter((hash, index, all) => all.indexOf(hash) === index).sort((a, b) => ALL.indexOf(a) - ALL.indexOf(b)));
   assert.deepEqual(dashboardLabels(['#board', J]), ['#board [light]', '#board [dark]', `${J} [light]`, `${J} [dark]`]);
 });
@@ -565,9 +568,15 @@ test('the Goals readiness holds on both versions of the page once both weeks are
   assert.equal(holds(goals, []), false);
   // A page of one check.
   const board = PAGES.get('#board')!;
-  const card: Modelled = { selectors: ['#cols .card[data-open="fixture/SF-1"]'], text: 'Greet the whole world' };
+  const card: Modelled = { selectors: ['#cols .card[data-open="fixture/SF-6"] .meta.progress'], text: 'Cypress: 34 of 81 specs, about 34 min left' };
   assert.equal(holds(board, [card]), true);
   assert.equal(holds(board, [{ ...card, drawn: false }]), false);
+  assert.equal(holds(board, [{ ...card, text: 'Cypress: 3 of 81 specs' }]), false);
+  // The preparing job's page: its running Tests step with the whole note.
+  const strip = PAGES.get('#fixture/SF-6')!;
+  const step: Modelled = { selectors: ['#jhead .strip .step.current'], text: 'Tests\nCypress: 34 of 81 specs, 23 min so far, about 34 min left (limit 75 min)' };
+  assert.equal(holds(strip, [step]), true);
+  assert.equal(holds(strip, [{ ...step, text: 'Tests\ne2e running' }]), false);
 });
 
 // Why the real capture test skips.
@@ -888,6 +897,7 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
     '/api/jobs', '/api/health', '/api/coordinator', '/api/goals', '/api/stats', '/api/workflows', '/api/digests', '/api/skills', '/api/skills/fixture-skill', '/api/worklog',
     '/api/workspaces/fixture/merge-requests', '/api/workspaces/fixture/merge-requests/7/overview', '/api/workspaces/fixture/merge-requests/7/threads',
     '/api/tickets/fixture/SF-4/page', '/api/tickets/fixture/SF-4/planner', '/api/jobs/fixture/SF-1', '/api/jobs/fixture/SF-1/stream', '/api/jobs/fixture/SF-1/changes', '/api/jobs/fixture/SF-1/mr-view',
+    '/api/jobs/fixture/SF-6', '/api/jobs/fixture/SF-6/stream',
   ];
   for (const path of reads) {
     assert.equal(fixtureReply(path, new URLSearchParams())?.kind, 'json', path);
@@ -902,6 +912,19 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
   // Point is gone (SF-431): the fixture answers no pins read.
   assert.equal(fixtureReply('/api/pins', new URLSearchParams()), undefined);
   assert.equal(fixtureReply('/api/jobs/fixture/SF-77', new URLSearchParams()), undefined);
+  // The preparing jobs on the board: the Factory running the e2e specs with its progress, the
+  // Implementer's conflicts, the MR writer; SF-6's detail with its label and the strip's whole note.
+  const rows = (jsonOf('/api/jobs') as { jobs: JobRow[] }).jobs.filter((row) => row.state === 'preparing_mr');
+  assert.deepEqual(rows.map((row) => [row.ticket, row.now?.who, row.preparation_label, row.cypress_progress]), [
+    ['SF-6', 'Factory', 'Running the end-to-end tests', 'Cypress: 34 of 81 specs, about 34 min left'],
+    ['SF-7', 'Implementer', 'Resolving conflicts with main', undefined],
+    ['SF-8', 'MR writer', 'Writing the MR text', undefined],
+  ]);
+  const e2e = jsonOf('/api/jobs/fixture/SF-6') as JobDetail;
+  assert.deepEqual([e2e.job.preparation_label, e2e.steps_facts?.cypress_progress, e2e.steps_facts?.checks, e2e.steps_facts?.enabled.e2e], [
+    'Running the end-to-end tests', 'Cypress: 34 of 81 specs, 23 min so far, about 34 min left (limit 75 min)', { tests: 'passed', e2e: 'running' }, true,
+  ]);
+  assert.deepEqual(streamEvents('fixture/SF-6').at(-1), { event: 'job', data: e2e });
   assert.deepEqual(jsonOf('/api/jobs/fixture/SF-1/file', 'at=base&of=1&path=src%2Fgreeting.ts'), { kind: 'text', text: '// The greeting.\nexport const greeting = "hello";\n' });
   // The round's Report: Markdown text, as the real route sends it.
   const report = fixtureReply('/api/jobs/fixture/SF-1/iterations/1/report', new URLSearchParams());

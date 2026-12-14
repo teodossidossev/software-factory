@@ -176,8 +176,10 @@ test('E2E-1: the test command, then the e2e command: both in order, and the MR t
     const steps = (await events(env)).filter((event) => ['tests_started', 'tests', 'e2e_waiting', 'e2e_started', 'e2e'].includes(event.type));
     assert.deepEqual(steps.map((event) => event.type), ['tests_started', 'tests', 'e2e_started', 'e2e']);
     const [, , started, ended] = steps;
-    assert.deepEqual(Object.keys(started!).sort(), ['command', 'iteration', 'ports', 'run', 'ts', 'type']);
-    assert.deepEqual([started!.iteration, started!.command, started!.ports], [1, e2e.command, []]);
+    assert.deepEqual(Object.keys(started!).sort(), ['command', 'iteration', 'ports', 'run', 'timeout_ms', 'ts', 'type']);
+    assert.deepEqual([started!.iteration, started!.command, started!.ports, started!.timeout_ms], [1, e2e.command, [], DEFAULT_E2E_TIMEOUT_MS]);
+    // Output without a Cypress header gives no progress.
+    assert.deepEqual(await ofType(env, 'e2e_progress'), []);
     assert.equal(ended!.run, started!.run);
     // The record starts at the lock's grant, before the e2e_started event was written.
     assert.ok(Date.parse(e2e.started_at) <= Date.parse(started!.ts as string), `${e2e.started_at} ${String(started!.ts)}`);
@@ -430,6 +432,45 @@ test('E2E-7: SF_E2E_TIMEOUT_MS: a run past it fails, and its E2E Fix names the t
     await until(async () => (await processesOf(sleep)).length === 0, 'the timed-out run to end', 5000);
     const aborted = await runCli(env, ['abort', 'app', 'T-1']);
     assert.equal(aborted.code, 0, aborted.stdout + aborted.stderr);
+  } finally {
+    await stop(served);
+  }
+});
+
+test('E2E-12: the Cypress spec headers of a run are e2e_progress events in order before its end, afresh on a rerun; the outcomes and the start\'s keys stay, with the configured timeout_ms', async () => {
+  // Two specs, the first header coloured and printed twice, one on stderr, then an exit that cannot run.
+  const headers = 'printf "\\033[90m  Running:  \\033[0mlogin page.cy.ts      (1 of 2)\\n"; printf "  Running:  login page.cy.ts  (1 of 2)\\n"; printf "  Running:  forms/a.cy.ts  (2 of 2)\\n" >&2';
+  const { env, repo } = await e2eEnv('e2e-progress', { test: 'exit 0', e2e: `${headers}; exit 127` }, { SF_REVIEW: 'on', SF_E2E_TIMEOUT_MS: '600000' });
+  await script(env, [{ write: { 'README.md': 'hello world\n' }, text: 'iteration 1' }, { write: { '.software-factory/T-1.mr.md': mrText() }, text: 'prepared' }]);
+  await reviewScript(env, [{ output: { verdict: 'clean', summary: 'Right.', items: [], accepted_sensitive: [] } }]);
+  const served = await serve(env);
+  try {
+    await call(served, 'start', { workspace: 'app', ticket: 'T-1' });
+    const stopped = await waitFor(served, 'T-1', 'needs_human', 1);
+    assert.equal(stopped.error.code, 'e2e_unavailable');
+    assert.equal(stopped.error.message.split('\n')[0], 'the command was not found (exit 127).');
+    await setCommands(env, repo, { test: 'exit 0', e2e: `${headers}; exit 0` });
+    const again = await runCli(env, ['retry', 'app', 'T-1']);
+    assert.equal(again.code, 0, again.stdout + again.stderr);
+    await waitFor(served, 'T-1', 'ready_for_human_review', 1);
+    assert.equal((await record(env, 'e2e', 1)).outcome, 'passed');
+    const steps = (await events(env)).filter((event) => ['e2e_started', 'e2e_progress', 'e2e'].includes(event.type));
+    assert.deepEqual(steps.map((event) => event.type === 'e2e_progress' ? `${event.n}/${event.m} ${event.spec}` : `${event.type}${event.type === 'e2e' ? ` ${event.outcome}` : ''}`), [
+      'e2e_started', '1/2 login page.cy.ts', '2/2 forms/a.cy.ts', 'e2e unavailable',
+      'e2e_started', '1/2 login page.cy.ts', '2/2 forms/a.cy.ts', 'e2e passed',
+    ]);
+    for (const [index, event] of steps.entries()) {
+      const started = steps[index < 4 ? 0 : 4]!;
+      assert.equal(event.run, started.run);
+      assert.equal(event.iteration, 1);
+      assert.ok(Date.parse(event.ts as string) >= Date.parse(started.ts as string), `${String(event.ts)} ${String(started.ts)}`);
+      if (event.type === 'e2e_progress') {
+        assert.deepEqual(Object.keys(event).sort(), ['iteration', 'm', 'n', 'run', 'spec', 'ts', 'type']);
+      }
+    }
+    assert.notEqual(steps[0]!.run, steps[4]!.run);
+    assert.deepEqual(Object.keys(steps[0]!).sort(), ['command', 'iteration', 'ports', 'run', 'timeout_ms', 'ts', 'type']);
+    assert.deepEqual([steps[0]!.timeout_ms, steps[4]!.timeout_ms], [600_000, 600_000]);
   } finally {
     await stop(served);
   }

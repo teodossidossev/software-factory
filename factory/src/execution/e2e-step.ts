@@ -4,11 +4,14 @@
 // e2e lock, src/e2e-lock.ts, held around the run only), registered as the job's running review, and
 // its end under the lock: a pass goes on through the caller's passed; a failure is an E2E Fix, past
 // E2E_FIX_ROUNDS a stop (e2e_failed); a run that could not happen stops the job (e2e_unavailable).
+// Its e2e_started event names the run's limit (timeout_ms), and each first Cypress spec header of
+// its output is an e2e_progress event (src/cypress-progress.ts), written before the run's end.
 // The run's unified result carries its command's proof, its tree captured under the Git lock once
 // the e2e lock is held, before the command's clock starts; its id goes back onto the record
 // (attachCommandResult) before the e2e event.
 import { join } from 'node:path';
 import { DEFAULT_E2E_TIMEOUT_MS } from '../config.js';
+import { CypressProgress } from '../cypress-progress.js';
 import { E2E_FAILED, E2E_FIX_ROUNDS, E2E_UNAVAILABLE, e2eFixContent, type E2eRecord, type E2eResult, runE2eCommand } from '../e2e-command.js';
 import { E2E_LOCK_FILE, type E2eLock, takeE2eLock } from '../e2e-lock.js';
 import { FactoryError } from '../errors.js';
@@ -122,24 +125,42 @@ export class E2eStep {
     const output = new OutputTail();
     const shadow: CommandRun = { cwd: job.worktree ?? '', output };
     running.controller.signal.addEventListener('abort', () => (queued = locks.locked(async () => this.#tested(job, running, run, await end, context, shadow))), { once: true });
+    const progress = this.#progress(job, run);
     let result: E2eResult;
     try {
-      result = await this.#locked(job, workspace, settings, running.controller.signal, run, shadow);
+      result = await this.#locked(job, workspace, settings, running.controller.signal, run, shadow, progress.reader);
     } catch (error) {
       // Not one of the reasons #locked gives (an event that could not be written): no run.
       result = this.#unavailable(settings, run, `the e2e run could not be prepared: ${errorMessage(error)}`);
     }
+    // The progress events the run queued go before its end's.
+    await progress.appended();
     ended(result);
     await (queued ?? locks.locked(() => this.#tested(job, running, run, result, context, shadow)));
   }
 
+  // The run's Cypress progress (src/cypress-progress.ts): each new spec header of its output an
+  // e2e_progress event stamped as it is read, appended one after the other beside the run, which
+  // never waits for them; one that cannot be written is logged and passed over. appended: settles
+  // once every append queued so far settled.
+  #progress(job: Job, run: string): { reader: CypressProgress; appended: () => Promise<void> } {
+    const { workspace: name, ticket, iteration } = job;
+    let queue = Promise.resolve();
+    const reader = new CypressProgress(({ n, m, spec }) => {
+      const record = { ts: now(), iteration, type: 'e2e_progress' as const, run, n, m, spec };
+      queue = queue.then(() => this.#store.jobs.appendEvent(name, ticket, record))
+        .catch((error: unknown) => console.error(`${name}/${ticket}: an e2e_progress event could not be written: ${errorMessage(error)}`));
+    });
+    return { reader, appended: () => queue };
+  }
+
   // The run's inputs, then the run under the host-wide e2e lock, which is let go before this
-  // returns, however the run ends (its command's output also to shadow's output, its runner's
-  // report to shadow's artifacts, the worktree's tree to shadow's proof once the lock is held: the
-  // iteration's commit_tree, while the job's base_commit is the meta's, must agree with it). A run
-  // that cannot happen is unavailable with its reason; the signal's abort, during the wait for the
-  // lock too, is aborted.
-  async #locked(job: Job, workspace: Workspace, settings: E2eRunSettings, signal: AbortSignal, run: string, shadow: CommandRun): Promise<E2eResult> {
+  // returns, however the run ends (its command's output also to shadow's output and to progress,
+  // its runner's report to shadow's artifacts, the worktree's tree to shadow's proof once the lock
+  // is held: the iteration's commit_tree, while the job's base_commit is the meta's, must agree with
+  // it). A run that cannot happen is unavailable with its reason; the signal's abort, during the
+  // wait for the lock too, is aborted.
+  async #locked(job: Job, workspace: Workspace, settings: E2eRunSettings, signal: AbortSignal, run: string, shadow: CommandRun, progress: CypressProgress): Promise<E2eResult> {
     const { config } = this.#ports.settings;
     const { workspace: name, ticket, iteration } = job;
     let meta: IterationMeta;
@@ -187,10 +208,18 @@ export class E2eStep {
       // preparation count.
       const granted = Date.now();
       const ports = [...settings.ports];
-      await this.#store.jobs.appendEvent(name, ticket, { ts: now(), iteration, type: 'e2e_started', run, command: settings.command, ports });
+      const timeoutMs = config.e2eTimeoutMs ?? DEFAULT_E2E_TIMEOUT_MS;
+      await this.#store.jobs.appendEvent(name, ticket, { ts: now(), iteration, type: 'e2e_started', run, command: settings.command, ports, timeout_ms: timeoutMs });
       return await runE2eCommand({
-        command: settings.command, cwd: job.worktree!, hidden, ports, changed: changedPaths(meta), baseCommit,
-        timeoutMs: config.e2eTimeoutMs ?? DEFAULT_E2E_TIMEOUT_MS, since: granted, signal, onOutput: (chunk) => shadow.output?.push(chunk),
+        command: settings.command, cwd: job.worktree!, hidden, ports, changed: changedPaths(meta), baseCommit, timeoutMs, since: granted, signal,
+        onOutput: (chunk, stream) => {
+          shadow.output?.push(chunk);
+          try {
+            progress.push(chunk, stream);
+          } catch (error) {
+            console.error(`${name}/${ticket}: the e2e output could not be read for its progress: ${errorMessage(error)}`);
+          }
+        },
         onArtifacts: (artifacts) => (shadow.artifacts = artifacts),
       });
     } finally {

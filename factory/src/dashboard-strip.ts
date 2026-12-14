@@ -35,9 +35,11 @@ const factRead = <T>(job: Job, what: string, read: () => Promise<T>): Promise<T 
 // (workflowSteps, classicSteps); checks (checkFact); mr_prompt, an MR text prompt since the latest change
 // to preparing_mr; landing, the automatic landing's ownership of this very revision (workspace, ticket,
 // created_at, iteration, prepared commit; unresolved while a record cannot be read) and the latest
-// held, refused or updated auto_land event of its id, a refusal without a record too. What cannot be
-// read is logged and leaves its fact empty.
-export async function stepsFacts(jobs: JobStore, job: Job, read: { gate: boolean; results: ReviewResult[]; events: string; landings: Listed; progress: Progress | null; configRoot: string }) {
+// held, refused or updated auto_land event of its id, a refusal without a record too; cypress_progress,
+// while the e2e run of the MR preparation shows Cypress progress, that progress with the minutes so
+// far and the run's limit (src/dashboard-preparation.ts), absent otherwise. What cannot be read is
+// logged and leaves its fact empty.
+export async function stepsFacts(jobs: JobStore, job: Job, read: { gate: boolean; results: ReviewResult[]; events: string; landings: Listed; progress: Progress | null; configRoot: string; cypress?: string | undefined }) {
   const gateLevel = job.iteration > 0 ? await factRead(job, 'the gate level', () => jobs.readGateLevel(job.workspace, job.ticket, job.iteration)) : undefined;
   const id = typeof job.prepared_commit === 'string'
     ? landingId({ workspace: job.workspace, ticket: job.ticket, created_at: job.created_at, iteration: job.iteration, sha: job.prepared_commit }) : null;
@@ -55,7 +57,10 @@ export async function stepsFacts(jobs: JobStore, job: Job, read: { gate: boolean
   if (owner === 'unresolved') {
     logFact(job, 'whether the automatic landing owns it', `unreadable landing records: ${read.landings.unreadable.join(', ')}`);
   }
-  return { gate_level: gateLevel === undefined || gateLevel === 'failed' ? null : gateLevel.level, ...steps, checks, mr_prompt: seen.mrPrompt, landing: { ownership: owner, outcome: seen.outcome } };
+  return {
+    gate_level: gateLevel === undefined || gateLevel === 'failed' ? null : gateLevel.level, ...steps, checks, mr_prompt: seen.mrPrompt, landing: { ownership: owner, outcome: seen.outcome },
+    ...(preparing && read.cypress !== undefined ? { cypress_progress: read.cypress } : {}),
+  };
 }
 
 // What the strip reads of the job's log: the run ids of the test and e2e runs started since the

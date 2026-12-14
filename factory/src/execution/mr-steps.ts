@@ -12,7 +12,7 @@ import { FactoryError } from '../errors.js';
 import { appliedFixHeadings } from '../fix-history.js';
 import { type Forge, type ForgeKind, forgeFor } from '../forge.js';
 import { runGit } from '../git.js';
-import { checkTerms, commitsToCheck, GUARD_MAX_FIXES, guardFixContent, guardFixCount, guardMessage, type GuardHit, type GuardTerm, maskedMrTextProblem, maskTerms, MAX_GUARD_MESSAGE, scanBranch, scanChange, scanCommits, scanMrText, worktreeTree } from '../guard.js';
+import { checkTerms, commitsToCheck, GUARD_MAX_FIXES, guardFixContent, guardFixCount, guardMessage, type GuardHit, type GuardTerm, maskedMrTextProblem, maskTerms, MAX_GUARD_MESSAGE, scanBranch, scanChange, scanCommits, scanMrText, withheldHit, worktreeTree } from '../guard.js';
 import { checkBranchFree, isAncestor, savedRef, settleAfterPush, subjectOf } from '../handoff.js';
 import { claudeReviews, type Job, type JobMr, type JobState, now } from '../jobs.js';
 import { checkContinuesOpen, pushedBranch, targetBranch } from '../continues.js';
@@ -41,6 +41,8 @@ import { cutOffError, MR_RETRY_CODES, mrFailure } from './errors.js';
 import { lastReviewStop, removeLastReview } from './last-review-step.js';
 import { markedGroups } from './prompts.js';
 import { exists, type Live } from './shared.js';
+import { journaledChoice, journaledGuard, journaledLaunch, planLaunch, savedChoice } from './continuation-journal.js';
+import { hasStagedFix } from '../fix-history.js';
 import { TestStep } from './test-step.js';
 import { E2eStep } from './e2e-step.js';
 import { DashboardScreenshotsStep } from './dashboard-screenshots-step.js';
@@ -557,7 +559,7 @@ export class MrPart {
       throw new FactoryError('turn_running', 'A turn of the Implementer is running; wait for it to end.');
     }
     // A Fix of this iteration saved and not applied goes first, before the guard, the gate and any check: the guard reads its next iteration.
-    if (await this.#stagedChecksFix(job)) {
+    if (await this.#stagedChecksFix(job, true)) {
       const fixing = await this.#store.job(workspaceName, ticket);
       return { state: fixing.state, iteration: fixing.iteration, branch: fixing.branch };
     }
@@ -589,6 +591,7 @@ export class MrPart {
       const stopped = await this.#store.job(workspaceName, ticket);
       return { state: stopped.state, iteration: stopped.iteration, branch: stopped.branch };
     }
+    await planLaunch(job, 'mr_prep', attempt, gated?.fresh ?? null); // in a continuation's journal, staged before its state change
     const next = await this.#peers.start.syncTask(workspace, await this.#store.transition({ ...job, target_commit: target.commit, mr_attempts: attempt, mr_conflict_turn: false, ...onPart }, 'preparing_mr', 'prepare_mr', undefined, undefined, { ...options.note, by: options.retry === true ? { command: 'retry', actor: 'unknown' } : onAccepted !== undefined ? { command: 'accept', actor: 'user' } : options.note?.by ?? 'rule' }));
     // A stop of the test, e2e or capture step ran no MR text turn, and the last review's did not fault the text: the next turn is not told its error.
     const previousError = afterTextTurn && ![...TEST_CODES, ...E2E_CODES, 'last_review_failed', DASHBOARD_SCREENSHOTS_MISSING].includes(job.error?.code ?? '') ? job.error?.message : undefined;
@@ -598,16 +601,20 @@ export class MrPart {
     // then a fresh capture of a dashboard change, then the MR text turn.
     const commands = await this.#settings.resolve(workspaceName).catch(() => workspace);
     // A workflow Retry's check runs again, fresh (the gate's fresh: its record not taken as settled, no earlier pass taken over).
-    await continueCommandChecks(this.#tests, this.#e2e, next, workspace, commands, {
+    // In a continuation's journal the launch mr_prep, bound to its destination or this attempt and a Retry's check.
+    await journaledLaunch(next, 'mr_prep', attempt, gated?.fresh ?? null, () => continueCommandChecks(this.#tests, this.#e2e, next, workspace, commands, {
       attempts, passed: (job, at) => this.#screens.continue(job, at, false, (shown, from) => this.#mrText.launch(shown, from, turn)), ...(gated?.fresh !== undefined ? { retried: gated.fresh } : {}),
-    });
+    }));
     return { state: next.state, iteration: next.iteration, branch: next.branch };
   }
 
   // A Fix saved at the job's iteration and not applied (a stop came between its file and its turn),
   // a Tests or E2E Fix above all, starts its turn as saved before MR preparation's guard and checks
   // run, so no later pass goes past it (TurnsPart.resumeFix); whether it did. Only under the lock.
-  async #stagedChecksFix(job: Job): Promise<boolean> {
+  // In a continuation's journal (prepareMr) the branch staged_fix is saved first; a replay that saved another skips it.
+  async #stagedChecksFix(job: Job, journal = false): Promise<boolean> {
+    if (journal && ![undefined, 'staged_fix'].includes(await savedChoice(job, 'prepare'))) return false;
+    if (journal && (await hasStagedFix(this.#store.jobs, job))) await journaledChoice(job, 'prepare', () => 'staged_fix');
     return (await this.#peers.turns.resumeFix?.(job)) === true;
   }
 
@@ -662,34 +669,35 @@ export class MrPart {
   // The guard's check of the change at Clean: the worktree's change as the factory would
   // commit it. Hits are a Guard fix (the usual iteration and its reviews) until GUARD_MAX_FIXES were
   // written, then a stop; undefined when nothing was found. Before the Accept is recorded.
+  // In a continuation's journal the branch is saved before its writes with the scan it was chosen on (journaledGuard);
+  // a replay applies the saved branch and scan and scans nothing again.
   async #guardChange(job: Job, workspace: Workspace, cwd: string): Promise<{ state: JobState; iteration: number; branch: string } | undefined> {
+    const { choice: branch, inputs } = await journaledGuard(job, async () => {
+      let terms: GuardTerm[] = [], guarded: boolean | null = null, hits: GuardHit[] = [], failed: { code: string; message: string } | null = null;
+      try {
+        ({ terms, guarded } = await this.#guardTerms(workspace));
+        hits = (await scanChange(cwd, job.base_commit!, await worktreeTree(cwd, job.base_commit!), terms)).map((hit) => withheldHit(hit, terms));
+      } catch (error) {
+        if (!isGuardError(error)) throw error;
+        failed = { code: error.code, message: error.message };
+      }
+      // Counted on the original headings of the job's applied Fixes, pointers the Task dropped included (src/fix-history.ts).
+      const fixes = failed === null && hits.length > 0 ? guardFixCount(await appliedFixHeadings(this.#store.jobs, job, await readTask(workspace, job.ticket))) : 0;
+      return { choice: failed !== null ? 'guard_stop' : hits.length === 0 ? 'prepare' : fixes < GUARD_MAX_FIXES ? 'guard_fix' : 'guard_stop', inputs: { hits, failed, fixes, guarded } };
+    });
+    if (inputs === undefined || branch === 'prepare') return undefined; // a replay of a staged Fix's branch has no guard step
+    const { hits, failed, fixes, guarded } = inputs;
     const stop = async (code: string, message: string): Promise<{ state: JobState; iteration: number; branch: string }> => {
       // from: awaiting_review, needs_human (checkPrepareMr, checkRetryMr)
-      const next = await this.#store.transition(job, 'needs_human', 'fix', { code, message }, undefined, { by: 'rule', ...(guarded === undefined ? {} : { workspace: { ...workspace, guard: guarded } }) });
+      const next = await this.#store.transition(job, 'needs_human', 'fix', { code, message }, undefined, { by: 'rule', ...(guarded === null ? {} : { workspace: { ...workspace, guard: guarded } }) });
       return { state: next.state, iteration: next.iteration, branch: next.branch };
     };
-    let terms: GuardTerm[], guarded: boolean | undefined;
-    let hits: GuardHit[];
-    try {
-      ({ terms, guarded } = await this.#guardTerms(workspace));
-      const baseCommit = job.base_commit!;
-      hits = await scanChange(cwd, baseCommit, await worktreeTree(cwd, baseCommit), terms);
-    } catch (error) {
-      if (isGuardError(error)) {
-        return stop(error.code, error.message);
-      }
-      throw error;
-    }
-    if (hits.length === 0) {
-      return undefined;
-    }
-    // Counted on the original headings of the job's applied Fixes, pointers the Task dropped included (src/fix-history.ts).
-    const fixes = guardFixCount(await appliedFixHeadings(this.#store.jobs, job, await readTask(workspace, job.ticket)));
-    if (fixes < GUARD_MAX_FIXES) {
-      const { iteration } = await this.#peers.turns.fix(job, guardFixContent(hits, terms), { title: 'Guard', fromStop: job.state === 'needs_human' }, { by: 'rule', workspace: { ...workspace, guard: guarded === true } });
+    if (failed !== null) return stop(failed.code, failed.message);
+    if (branch === 'guard_fix') {
+      const { iteration } = await this.#peers.turns.fix(job, guardFixContent(hits, []), { title: 'Guard', fromStop: job.state === 'needs_human' }, { by: 'rule', workspace: { ...workspace, guard: guarded === true } });
       return { state: 'working', iteration, branch: job.branch };
     }
-    const message = `The guard found text that must not be published in this repository, after ${fixes} Guard fixes: ${guardMessage(hits, terms)}. Remove it (sf say, or by hand and sf say), or drop a false positive with a "!" line in guard-terms.txt and sf retry. See the matches with: sf guard ${job.workspace} --worktree ${job.ticket}`;
+    const message = `The guard found text that must not be published in this repository, after ${fixes} Guard fixes: ${guardMessage(hits, [])}. Remove it (sf say, or by hand and sf say), or drop a false positive with a "!" line in guard-terms.txt and sf retry. See the matches with: sf guard ${job.workspace} --worktree ${job.ticket}`;
     return stop('guard_hit', message.slice(0, MAX_GUARD_MESSAGE));
   }
 

@@ -476,6 +476,12 @@ export function maskTerms(text: string, terms: readonly GuardTerm[]): string {
   return masked;
 }
 
+// A hit as a journal may keep it: its place masked with the terms, its match only as long as it was;
+// hitPlace with no terms gives what it gave for the hit with them.
+export function withheldHit(hit: GuardHit, terms: readonly GuardTerm[]): GuardHit {
+  return { where: maskTerms(hit.where, terms), match: '*'.repeat(hit.match.length), label: hit.label, secret: hit.secret };
+}
+
 // The MR text's problem (mrTextProblem) quoted from the text with every term masked first: the
 // problem cuts its quotes at 100 characters, which would cut a secret out of its match.
 // Valid or not is the original text's; undefined when it is valid. product as mrTextProblem's.

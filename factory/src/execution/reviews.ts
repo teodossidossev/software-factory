@@ -14,7 +14,7 @@ import { changedLines } from '../gate-level.js';
 import { codexHome, type CodexRunSettings, codexRunSettings, findBwrap, GATE_REVIEWER, type GateOutcome, gatePrompt, noTokens, redactedGateOutcome, runGate } from '../gate.js';
 import { jobUserMessages } from '../job-stream.js';
 import { claudeReviews, type FileChange, type GateOverride, type GateRecord, type IterationMeta, type Job, type JobState, now, type PauseStep, type ReviewRecord, type SimplifyRecord } from '../jobs.js';
-import { checkBatch, overrideUnapplied, settleBatch, type StopBatch } from '../stop-findings.js';
+import { acceptUnapplied, checkBatch, overrideUnapplied, settleBatch, type StopBatch } from '../stop-findings.js';
 import { isSimplification, SIMPLIFIER, type Decision, DECISIONS, LEDGER_ID, type LedgerEntry, FACTORY_PROBLEMS, ruleItems, settle, unsettled } from '../ledger.js';
 import { fileSections, filesOfTree, treeDiff } from '../patch.js';
 import { Redactor } from '../redact.js';
@@ -35,7 +35,7 @@ import { requestHold } from './workflow-decisions.js';
 import { fixReopened, reopensArbiterRisk } from './workflow-arbiter.js';
 import { codesWith, codesWithAction, settleCodes, withoutDropped } from '../stops.js';
 import { mayTouch, parseFrontMatter, readTask, TASK_DIR } from '../task-file.js';
-import { TEST_CODES, type TestsRecord } from '../test-command.js';
+import { TEST_CODES } from '../test-command.js';
 import { type UsageLimit, usageLimit } from '../usage-limit.js';
 import type { RunnerRequest } from '../runner.js';
 import { type JobStorePort, type LivePort, type LockPort, lockedJob, type RunnerPort, type SettingsPort, type StopPort } from './ports.js';
@@ -46,7 +46,9 @@ import { LastReviewStep } from './last-review-step.js';
 import { markedGroups } from './prompts.js';
 import { QuickFixStep } from './quick-fix-step.js';
 import { exists, type FixOptions, type RunningReview } from './shared.js';
-import { hasEvent, recordClaudeReview, recordGate, recordSimplify, recordSimplifyInterrupted, writeGateOverride, writeSkip } from './review-result-hooks.js';
+import { hasEvent, recordClaudeReview, recordGate, recordSimplify, recordSimplifyInterrupted, savedWaiver, writeCheckWaiver, writeGateOverride, writeSkip } from './review-result-hooks.js';
+import { journaledEvent, journaledLaunch, journaledLedger, journalOf, planEvent } from './continuation-journal.js';
+import type { EventRecord } from '../job-events.js';
 import { prepareRound, recordBudgetHold, recordReviewRound, type RoundDeps, writeDropped } from './review-round.js';
 import type { ParkEvidence } from './control.js';
 import type { ResultAttemptRef } from '../review-result-store.js';
@@ -179,7 +181,7 @@ export class ReviewsPart {
     this.#sessions.reviews.get(key)?.controller.abort();
     const running: RunningReview = { reviewer: runs.claude ? REVIEWER : GATE_REVIEWER, iteration, controller: new AbortController() };
     this.#sessions.reviews.set(key, running);
-    this.#round(job, running, runs, place, limit).catch((error: unknown) => console.error(error));
+    await journaledLaunch(job, 'review', iteration, null, () => void this.#round(job, running, runs, place, limit).catch((error: unknown) => console.error(error)));
   }
 
   // Runs the reviewers of a round at the same time; each end keeps its record; once both ended, the
@@ -243,9 +245,8 @@ export class ReviewsPart {
     }
   }
 
-  // The user's retry of a failed review (sf review, the dashboard's Retry review): the job goes
-  // back to awaiting_review without a new iteration, the failed review.json goes, and the review
-  // of the last iteration runs again.
+  // The user's retry of a failed review (sf review, the dashboard's Retry review): the job goes back to awaiting_review
+  // without a new iteration, the failed review.json goes, and the review of the last iteration runs again.
   retryReview(workspaceName: string, ticket: string): Promise<{ state: JobState; iteration: number }> {
     return this.#peers.control.request(workspaceName, ticket, { kind: 'review' }) as Promise<{ state: JobState; iteration: number }>;
   }
@@ -340,9 +341,11 @@ export class ReviewsPart {
       const at = now();
       // Over a ledger stop the gate's items until the Accept is final.
       const override: GateOverride = { at, code, unapplied: await overrideUnapplied(this.#store.jobs, job, gate, LEDGER_ACCEPT_CODES.includes(code) ? 'gate' : code, at) };
-      // A ledger stop's Accept is final once the marked paths are checked, before the guard and the branch and target checks.
+      // A ledger stop's Accept is final once the marked paths are checked, before the guard and the branch and target checks; in a
+      // continuation's journal its ledger accept effect (the saved ledger and findings on a replay, never computed again).
       const beforeGuard = LEDGER_ACCEPT_CODES.includes(code) ? async (): Promise<void> => {
-        override.unapplied = await overrideUnapplied(this.#store.jobs, job, gate, code, at);
+        const made = await journaledLedger(this.#store.jobs, job, 'accept', async () => acceptUnapplied({ code, ledger: await this.#store.jobs.readLedger(workspaceName, ticket), gate, iteration: job.iteration, at }) as { ledger: LedgerEntry[]; unapplied: unknown[] });
+        override.unapplied = made.unapplied as GateOverride['unapplied'];
       } : undefined;
       return this.#peers.mr.prepareMr(job, accepted, { beforeGuard, onAccepted: () => writeGateOverride(this.#store.jobs, job, override) });
     });
@@ -357,17 +360,14 @@ export class ReviewsPart {
   async #acceptTests(job: Job, accepted: string[], gate: GateRecord | undefined, kind: 'tests' | 'e2e'): Promise<{ state: JobState; iteration: number; branch: string }> {
     const { workspace: workspaceName, ticket, iteration } = job;
     const record = await this.#store.jobs.readTests(workspaceName, ticket, iteration, kind);
-    // On the workflow engine only a proved failure is accepted (test-step.ts).
-    checkAcceptable(record, kind, iteration, runEngine(this.#settings.engine ?? jobEngine, job) === 'workflow');
+    // On the workflow engine only a proved failure is accepted (test-step.ts); a journal's replay stands on the waiver it saved.
+    const saved = await savedWaiver(job, kind);
+    if (saved === undefined || record === undefined) checkAcceptable(record, kind, iteration, runEngine(this.#settings.engine ?? jobEngine, job) === 'workflow');
     const overridden = (await this.#store.jobs.readGateOverride(workspaceName, ticket, iteration)) !== undefined;
     const gateAccepted = claudeReviews(job) && !overridden && gate !== undefined && 'verdict' in gate && actedVerdict(withoutDropped(gate)) === 'clean' ? gate.accepted_sensitive : [];
-    const from = record.outcome;
-    return this.#peers.mr.prepareMr(job, [...new Set([...accepted, ...gateAccepted])], { onAccepted: async () => {
-      const at = now();
-      const acceptedRecord: TestsRecord = { ...record, outcome: 'accepted_failing', accepted_at: at, accepted_from: from };
-      await this.#store.jobs.writeTests(workspaceName, ticket, iteration, acceptedRecord, kind);
-      await this.#store.jobs.appendEvent(workspaceName, ticket, { ...(kind === 'e2e' ? e2eEvent : testsEvent)(iteration, at, acceptedRecord), ts: at });
-    } });
+    const from = saved?.accepted_from ?? record!.outcome;
+    // In a continuation's journal: check_waiver <kind> and event <kind> (review-result-hooks.ts).
+    return this.#peers.mr.prepareMr(job, [...new Set([...accepted, ...gateAccepted])], { onAccepted: () => writeCheckWaiver(this.#store.jobs, job, kind, record!, from, (at, waived) => ({ ...(kind === 'e2e' ? e2eEvent : testsEvent)(iteration, at, waived), ts: at })) });
   }
 
   // The user's settlement of an escalated or contested ledger entry (sf settle, the dashboard's Accept
@@ -423,7 +423,7 @@ export class ReviewsPart {
       if (typeof ledger === 'string') {
         throw new FactoryError('invalid_state', ledger);
       }
-      await this.#store.jobs.writeLedger(workspaceName, ticket, ledger);
+      await journaledLedger(this.#store.jobs, job, 'settle', () => ({ ledger }));
       await recordSettle(this.#store.jobs, workspaceName, ticket, job.iteration, ledger, id);
       const status = ledger.find((entry) => entry.id === id)!.status;
       const waiting = unsettled(ledger).map((entry) => entry.id);
@@ -583,8 +583,7 @@ export class ReviewsPart {
     };
   }
 
-  // The marked paths (undeclared sensitive, outside the Task's scope) whose ledger entry the user
-  // settled as an accepted risk.
+  // The marked paths (undeclared sensitive, outside the Task's scope) whose ledger entry the user settled as an accepted risk.
   async #markedAcceptedByUser(job: Job): Promise<string[]> {
     return (await this.#store.jobs.readLedger(job.workspace, job.ticket))
       .filter((entry) => entry.status === 'accepted_risk' && FACTORY_PROBLEMS.includes(entry.problem))
@@ -649,8 +648,7 @@ export class ReviewsPart {
   }
 
   // The may_touch of the Task file in the work checkout, as the marks of the job's files read it
-  // (never the worktree's copy, which the Implementer could edit); undefined when it cannot be read
-  // (the level is then full).
+  // (never the worktree's copy, which the Implementer could edit); undefined when it cannot be read (the level is then full).
   async #mayTouch(job: Job): Promise<string[] | undefined> {
     try {
       return mayTouch(parseFrontMatter(await readTask(await this.#settings.resolve(job.workspace), job.ticket)) ?? new Map<string, string>());
@@ -660,8 +658,7 @@ export class ReviewsPart {
     }
   }
 
-  // Applies a verdict (work) to a job awaiting review; a failure to apply it hands the job to the
-  // user. Only under the lock.
+  // Applies a verdict (work) to a job awaiting review; a failure to apply it hands the job to the user. Only under the lock.
   async applying(job: Job, work: () => Promise<void>): Promise<void> {
     try {
       await work();
@@ -954,7 +951,7 @@ export class ReviewsPart {
       // A continuation replayed (continuationScope) whose own Fix section is written (its marker) goes on
       // with what is missing; any other simplification already applied refuses.
       const continuation = continuationScope.getStore();
-      const ours = await hasContinuationFix(await this.#settings.resolve(workspaceName), ticket, continuation);
+      const ours = await hasContinuationFix(await this.#settings.resolve(workspaceName), ticket, continuation, { jobs: this.#store.jobs, job });
       if (ledger.some(isSimplification) && !ours) {
         throw new FactoryError('invalid_state', 'The simplification was applied on this job already; it runs once per job.');
       }
@@ -966,9 +963,11 @@ export class ReviewsPart {
         throw new FactoryError('worktree_missing', `The worktree of ${workspaceName}/${ticket} is missing; sf reset the ticket and start again.`);
       }
       const fix = simplifyFix(ledger, record.summary, record.suggestions, job.iteration, now());
+      const chosen = (): EventRecord => ({ ts: now(), iteration: job.iteration, type: 'simplify_chosen', choice: 'simplify', suggestions: record.suggestions.length, ...(continuation === undefined ? {} : { continuation }) });
+      await planEvent(job, 'simplify_chosen', chosen); // in a continuation's journal, recorded before its publication
       const result = await this.#peers.turns.fix(job, fix.content, { ...(ledger.some(isSimplification) ? {} : { ledger: fix.ledger }), fromStop: true, title: SIMPLIFY_TITLE, overLimit: true }, { by: { command: 'simplify', actor: 'unknown' } });
-      if (continuation === undefined || !(await hasEvent(this.#store.jobs, job, 'simplify_chosen', continuation))) {
-        await this.#store.jobs.appendEvent(workspaceName, ticket, { ts: now(), iteration: job.iteration, type: 'simplify_chosen', choice: 'simplify', suggestions: record.suggestions.length, ...(continuation === undefined ? {} : { continuation }) });
+      if (continuation === undefined || journalOf(job) !== undefined || !(await hasEvent(this.#store.jobs, job, 'simplify_chosen', continuation))) {
+        await journaledEvent(this.#store.jobs, job, 'simplify_chosen', chosen);
       }
       return { state: 'working', ...result };
     });

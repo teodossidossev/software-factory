@@ -9,10 +9,15 @@
 // across the batch's recovery (recordBatchSettles). Never
 // throws: a failed append is logged as one fixed line with the job's identity, the action it records
 // goes on, and the job's USER_ACTION_GAP_FILE is created so the Goals page counts its actions as
-// partial (a second fixed line when even that fails).
+// partial (a second fixed line when even that fails). Written by a journaled workflow continuation's
+// handler (src/execution/continuation-journal.ts), each is its effect (event user_action/say,
+// user_action/settle/<id>): saved, tagged and appended once, a replay's skipped.
 import { constants } from 'node:fs';
 import { open, readFile } from 'node:fs/promises';
+import { sayScope } from './runner.js';
 import { join } from 'node:path';
+import { journaledEvent, planEvent } from './execution/continuation-journal.js';
+import type { EventRecord } from './job-events.js';
 import { type Job, type JobStore, now } from './jobs.js';
 import type { LedgerEntry } from './ledger.js';
 import { IMPLEMENTER_QUESTION } from './question-stop.js';
@@ -56,12 +61,42 @@ async function append(jobs: Appender, workspace: string, ticket: string, action:
 // A Say of the job at iteration; at: the time of the state change the Say made, if it made one.
 // stopped: the job as the Say found it, under the job's lock, before the Say changed it: when it
 // waited in needs_human with implementer_question, the Say answers that question and carries the
-// stop's identity, its state change's time (the job's updated_at) and its iteration.
-export function recordSay(jobs: Appender, workspace: string, ticket: string, iteration: number, at?: string, stopped?: Pick<Job, 'state' | 'error' | 'updated_at' | 'iteration'>): Promise<void> {
-  const ts = at ?? now();
+// stop's identity, its state change's time (the job's updated_at) and its iteration. A held Say
+// (runner.ts's sayScope: its queue request) carries the request's ID and is recorded once per
+// request: its redelivery after a cut adds none.
+export async function recordSay(jobs: Appender, workspace: string, ticket: string, iteration: number, at?: string, stopped?: Pick<Job, 'state' | 'error' | 'updated_at' | 'iteration'>): Promise<void> {
+  const record = sayRecord(iteration, at, stopped);
+  if (record.request !== undefined && (await recorded(jobs, workspace, ticket, record.request))) {
+    return;
+  }
+  return append(jobs, workspace, ticket, 'say', record.ts, () => journaledEvent(jobs, { workspace, ticket }, 'user_action/say', () => record));
+}
+
+// Whether the job's log holds the Say of the request already (a line cut off by a crash proves nothing).
+async function recorded(jobs: Appender, workspace: string, ticket: string, request: string): Promise<boolean> {
+  return (await readFile(join(jobs.dir(workspace, ticket), 'events.jsonl'), 'utf8').catch(() => '')).split('\n').some((line) => {
+    try {
+      const event = JSON.parse(line) as { type?: unknown; action?: unknown; request?: unknown };
+      return event.type === 'user_action' && event.action === 'say' && event.request === request;
+    } catch { // a cut line records nothing
+      return false;
+    }
+  });
+}
+
+// A Say's record staged in a journaled continuation before its message goes (planEvent): recordSay
+// appends it as staged. Outside a journal, nothing.
+export function planSay(workspace: string, ticket: string, iteration: number, at?: string, stopped?: Pick<Job, 'state' | 'error' | 'updated_at' | 'iteration'>): Promise<void> {
+  return planEvent({ workspace, ticket }, 'user_action/say', () => sayRecord(iteration, at, stopped));
+}
+
+// A Say's user_action record (recordSay's rules), with its held request's ID when it has one.
+function sayRecord(iteration: number, at: string | undefined, stopped: Pick<Job, 'state' | 'error' | 'updated_at' | 'iteration'> | undefined): EventRecord & { request?: string } {
   const answered = stopped !== undefined && stopped.state === 'needs_human' && stopped.error?.code === IMPLEMENTER_QUESTION;
-  const link = answered ? { question_stop: { ts: stopped.updated_at, iteration: stopped.iteration } } : {};
-  return append(jobs, workspace, ticket, 'say', ts, () => jobs.appendEvent(workspace, ticket, { ts, iteration, type: 'user_action', action: 'say', ...link }));
+  const request = sayScope.getStore();
+  return {
+    ts: at ?? now(), iteration, type: 'user_action', action: 'say', ...(answered ? { question_stop: { ts: stopped.updated_at, iteration: stopped.iteration } } : {}), ...(request !== undefined ? { request } : {}),
+  };
 }
 
 // The Settle of entry id as ledger (the ledger just written) holds it; nothing when it holds no
@@ -71,7 +106,7 @@ export function recordSettle(jobs: Appender, workspace: string, ticket: string, 
   if (settled === null) {
     return Promise.resolve();
   }
-  return append(jobs, workspace, ticket, 'settle', settled.at, () => jobs.appendEvent(workspace, ticket, { ts: settled.at, iteration, type: 'user_action', action: 'settle', id, decision: settled.decision }));
+  return append(jobs, workspace, ticket, 'settle', settled.at, () => journaledEvent(jobs, { workspace, ticket }, `user_action/settle/${id}`, () => ({ ts: settled.at, iteration, type: 'user_action', action: 'settle', id, decision: settled.decision })));
 }
 
 // The offers whose one Settle the job's log holds (user_action settle with offer_id).

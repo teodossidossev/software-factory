@@ -17,11 +17,15 @@ export const AUTO_LAND_TITLES = {
 export type AutoLandAction = keyof typeof AUTO_LAND_TITLES;
 
 // One line of events.jsonl: an SDK message, a prompt sent, a state change, a failed notification,
-// removed placeholders, or a review's outcome, Codex event or Claude message.
-export type EventRecord = { ts: string; iteration: number } & (
-  | { message: unknown }
-  // A prompt sent to the Implementer, with the names, types and sizes of its image blocks, never their bytes; mr_conflict: sent in MR preparation's conflict turn (preparing_mr with mr_conflict_turn); by: who sent it, recorded as it is written (ImplementerSession.send): only a 'user' prompt is the user's message, never one without it; said: a 'user' prompt's own words when the factory put its text before them (a Resume's message after the rule blocks), the message itself.
-  | { prompt: string; images?: Array<{ name: string; type: string; bytes: number }>; mr_conflict?: true; by?: 'user' | 'factory'; said?: string; say?: string }
+// removed placeholders, or a review's outcome, Codex event or Claude message. continuation and effect:
+// a record a journaled workflow continuation wrote (src/execution/continuation-journal.ts), its key
+// and the effect's identity (<kind>:<selector>), by which a replay finds it.
+export type EventRecord = { ts: string; iteration: number; continuation?: string; effect?: string } & (
+  // An SDK message of the Implementer's session; attempt: the turn's (StartedTurn.attempt), absent in
+  // logs written before it was kept.
+  | { message: unknown; attempt?: string }
+  // A prompt sent to the Implementer, with the names, types and sizes of its image blocks, never their bytes; mr_conflict: sent in MR preparation's conflict turn (preparing_mr with mr_conflict_turn); by: who sent it, recorded as it is written (ImplementerSession.send): only a 'user' prompt is the user's message, never one without it; said: a 'user' prompt's own words when the factory put its text before them (a Resume's message after the rule blocks), the message itself; attempt: the turn's, as on its SDK messages; launch: the key of the journaled continuation that launched the turn (a Fix's), the launch's proof.
+  | { prompt: string; images?: Array<{ name: string; type: string; bytes: number }>; mr_conflict?: true; by?: 'user' | 'factory'; said?: string; say?: string; attempt?: string; launch?: string }
   | { state: { from: JobState | null; to: JobState; error?: { code: string; message: string } } }
   | { type: 'notify_failed'; channel: string; message: string }
   // Sandbox placeholders the factory removed from the work checkout (src/placeholders.ts).
@@ -127,7 +131,8 @@ export type EventRecord = { ts: string; iteration: number } & (
   // question_stop, only on a Say: the Say answered the Implementer's question, the stop's state
   // change (to needs_human with implementer_question) at its time and iteration, as the job held it.
   // offer_id, only on a batch's one Settle (src/stop-findings.ts): the offer it settled, without id or decision.
-  | { type: 'user_action'; action: 'say' | 'settle'; id?: string; decision?: Decision; question_stop?: { ts: string; iteration: number }; offer_id?: string }
+  // request, only on a held Say: its queue request's ID, which its user action is recorded once for.
+  | { type: 'user_action'; action: 'say' | 'settle'; id?: string; decision?: Decision; question_stop?: { ts: string; iteration: number }; offer_id?: string; request?: string }
 );
 
 // The bound of one reviewer event or message in events.jsonl, in bytes of its JSON.

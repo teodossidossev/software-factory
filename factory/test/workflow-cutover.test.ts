@@ -29,7 +29,7 @@ import { tryLock } from '../src/pid-lock.js';
 import { resolveWorkspace, saveRegistry, type Workspace } from '../src/registry.js';
 import { recordDeliveryResult, writeResult } from '../src/review-result-store.js';
 import { commandResult, deliveryResult, metricsOf, verdictResult } from '../src/review-results.js';
-import { lockPath, runnerLauncher } from '../src/runner.js';
+import { lockPath, runnerLauncher, sayMarker } from '../src/runner.js';
 import { STATE_VERSION, STATE_VERSION_FILE } from '../src/state-version.js';
 import { writeTask } from '../src/task-file.js';
 import { markerPath } from '../src/update.js';
@@ -1010,11 +1010,12 @@ test('Core.transition: a proof that cannot be written is reported and leaves the
 
 // ------------------------------------------------------------------ continuations replayed after a fault
 
-// The fault preload (test/support/fault.ts) for the sf processes of a run, firing times times, and its marker.
-async function faulted(writer: string, times = 1): Promise<{ extra: Record<string, string>; mark: string }> {
+// The fault preload (test/support/fault.ts) for the sf processes of a run, firing times times, and its
+// marker; kill: the process SIGKILLed right after the matching write instead of a thrown fault.
+async function faulted(writer: string, times = 1, kill = false): Promise<{ extra: Record<string, string>; mark: string }> {
   const mark = join(await mkdtemp(join(tmpdir(), 'sf-fault-')), 'fired');
   const preload = new URL('./support/fault.js', import.meta.url).href;
-  return { mark, extra: { NODE_OPTIONS: `--import=${preload}`, SF_TEST_FAULT: writer, SF_TEST_FAULT_MARK: mark, SF_TEST_FAULT_TIMES: String(times) } };
+  return { mark, extra: { NODE_OPTIONS: `--import=${preload}`, SF_TEST_FAULT: writer, SF_TEST_FAULT_MARK: mark, SF_TEST_FAULT_TIMES: String(times), ...(kill ? { SF_TEST_FAULT_MODE: 'kill' } : {}) } };
 }
 
 const MR_TEXT = (ticket: string): string => [
@@ -1029,8 +1030,8 @@ const SUGGESTION = { path: 'guard.txt', what: 'The second guard.', why: 'The fir
 
 // A workflow job stopped at simplify_offered by the real flow (sf serve, the fake Claude): implemented,
 // fixed once (R1), its simplification offering one suggestion; extra turns and reviews follow it.
-async function simplifyOffered(name: string, writer: string, extraTurns: unknown[], extraReviews: unknown[], times = 1): Promise<{ env: Awaited<ReturnType<typeof newEnv>>; repo: string; jobs: JobStore; mark: string; served: Awaited<ReturnType<typeof serve>> }> {
-  const { extra, mark } = await faulted(writer, times);
+async function simplifyOffered(name: string, writer: string, extraTurns: unknown[], extraReviews: unknown[], times = 1, kill = false): Promise<{ env: Awaited<ReturnType<typeof newEnv>>; repo: string; jobs: JobStore; mark: string; served: Awaited<ReturnType<typeof serve>> }> {
+  const { extra, mark } = await faulted(writer, times, kill);
   const env = await newEnv(name, { SF_TEST_ENGINE: 'workflow', SF_REVIEW: 'on', SF_SIMPLIFY: 'on', ...extra });
   const repo = await newRepo(env, `${name}-repo`, false);
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo all tests passed' } } }, env.config);
@@ -1206,8 +1207,8 @@ test('a Simplify cut after its Fix section was written, before fix_added (the be
 
 // A workflow job stopped at tests_failed by the real flow (its tests always fail, sf serve, the fake
 // Claude), the fault preload set; then sf say with the user's message.
-async function saidAtTestsFailed(name: string, writer: string): Promise<{ env: Awaited<ReturnType<typeof newEnv>>; jobs: JobStore; mark: string; served: Awaited<ReturnType<typeof serve>>; said: { code: number | null; stdout: string; stderr: string } }> {
-  const { extra, mark } = await faulted(writer);
+async function saidAtTestsFailed(name: string, writer: string, kill = false): Promise<{ env: Awaited<ReturnType<typeof newEnv>>; jobs: JobStore; mark: string; served: Awaited<ReturnType<typeof serve>>; said: { code: number | null; stdout: string; stderr: string } }> {
+  const { extra, mark } = await faulted(writer, 1, kill);
   const env = await newEnv(name, { SF_TEST_ENGINE: 'workflow', SF_REVIEW: 'on', ...extra });
   const repo = await newRepo(env, `${name}-repo`, false);
   await saveRegistry({ workspaces: { app: { read_checkout: repo, work_checkout: repo, test_command: 'echo two tests failed; exit 1' } } }, env.config);
@@ -1246,7 +1247,7 @@ async function sayReconciled(env: Awaited<ReturnType<typeof newEnv>>, jobs: JobS
   assert.equal(queue.some((name) => name.startsWith('.said-')), true);
 }
 
-test('a Say cut after its message was delivered, before its continuation was carried out: delivered once before any later state, so it guards nothing more; sf serve\'s startup recovery starts the runner, which carries it out once; never pinned', TIMEOUT, async () => {
+test('a Say cut after its message was delivered, before its continuation was carried out: delivered once before any later state, the job goes on past its gate, yet its unfinished journal still guards other commands; the runner\'s next boundary or sf serve\'s startup recovery carries it out once; never pinned', TIMEOUT, async () => {
   const { env, jobs, mark, served, said } = await saidAtTestsFailed('replay-say', 'mark:say');
   try {
     assert.equal(said.code, 0, said.stdout + said.stderr);
@@ -1256,7 +1257,11 @@ test('a Say cut after its message was delivered, before its continuation was car
   } finally {
     await stop(served);
   }
-  const key = await unreconciledAt(env, jobs, 'K-1', 'say', undefined, false);
+  // Every effect of its journal has its proof, but until it is finalized (at the runner's next boundary
+  // or by the pickup below) it still guards: an unfinished journal never releases the job.
+  const said_ = Object.entries((await checkpointOf(jobs, 'K-1')).continuations ?? {}).find(([, record]) => record.action === 'say')!;
+  assert.deepEqual(said_[1].intent?.effects.filter((effect) => !effect.done), []);
+  const key = said_[1].continued_at === null ? await unreconciledAt(env, jobs, 'K-1', 'say', undefined, true) : said_[0];
   const prompts = await delivered(jobs);
   assert.equal(prompts.length, 1);
   const next = await nextMove(jobs, 'K-1', prompts[0]!.ts as string);
@@ -1279,3 +1284,92 @@ test('a Say cut after its state change, before its turn (job.json written as wor
   assert.equal((await delivered(jobs)).length, 0);
   await sayReconciled(env, jobs, key, true);
 });
+
+// ------------------------------------------------------------------ a journaled continuation killed between its writes
+
+// The job's events.jsonl and decisions.jsonl as they are (what a second pickup must leave alone).
+const logs = async (jobs: JobStore, ticket: string): Promise<string[]> =>
+  Promise.all([readFile(jobs.eventsPath('app', ticket), 'utf8'), readFile(join(jobs.dir('app', ticket), 'decisions.jsonl'), 'utf8').catch(() => '')]);
+
+// The continuation of the action, finalized with every effect of its journal done; its key.
+async function finalized(jobs: JobStore, ticket: string, action: string): Promise<string> {
+  const found = Object.entries((await checkpointOf(jobs, ticket)).continuations ?? {}).find(([, record]) => record.action === action);
+  assert.ok(found !== undefined && found[1].intent !== undefined, JSON.stringify((await checkpointOf(jobs, ticket)).continuations));
+  assert.deepEqual([typeof found[1].continued_at, found[1].intent.effects.filter((effect) => !effect.done)], ['string', []], JSON.stringify(found[1]));
+  return found[0];
+}
+
+// A second sf serve start, its recovery run: nothing of the job's logs changes.
+async function secondPickupAddsNothing(env: Awaited<ReturnType<typeof newEnv>>, jobs: JobStore, ticket: string): Promise<void> {
+  const before = await logs(jobs, ticket);
+  const again = await serve(env);
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+  } finally {
+    await stop(again);
+  }
+  assert.deepEqual(await logs(jobs, ticket), before, 'a second pickup adds nothing');
+}
+
+// Each write of a Skip's journal: its saved input, its record, simplify.json, the effect's mark, its
+// event, job.json and the state event of its publication, its launch's record, its finalization.
+const SKIP_CUTS = ['sidecar:skip', 'record:skip', 'simplify', 'effect:skip', 'event:simplify_chosen', 'write:preparing_mr', 'state:needs_human>preparing_mr', 'record:launch', 'final'];
+for (const [index, writer] of SKIP_CUTS.entries()) {
+  test(`a Skip whose runner is SIGKILLed right after ${writer}: sf serve's restart completes it from its journal with nothing given again, each write once; a second pickup adds nothing`, TIMEOUT, async () => {
+    const { env, jobs, mark, served } = await simplifyOffered(`kill-skip-${index}`, writer, [], [{ output: CLEAN }], 1, true);
+    try {
+      await runCli(env, ['accept', 'app', 'K-1']);
+      assert.ok((await stat(mark)).isFile(), 'the runner was killed');
+    } finally {
+      await stop(served);
+    }
+    const restarted = await serve(env);
+    try {
+      await settled(jobs, 'K-1', (job) => job.state === 'ready_for_human_review');
+    } finally {
+      await stop(restarted);
+    }
+    const key = await finalized(jobs, 'K-1', 'skip');
+    const events = await eventsOf(jobs, 'K-1');
+    assert.deepEqual(events.filter((event) => event.type === 'simplify_chosen').map((event) => [event.choice, event.continuation]), [['skip', key]]);
+    assert.equal(events.filter((event) => (event.state as { to?: string } | undefined)?.to === 'preparing_mr').length, 1);
+    const record = JSON.parse(await readFile(join(jobs.iterationDir('app', 'K-1', 2), 'simplify.json'), 'utf8')) as { skipped_at?: string; continuation?: string };
+    assert.deepEqual([typeof record.skipped_at, record.continuation], ['string', key]);
+    assert.deepEqual([(await checkpointOf(jobs, 'K-1')).superseded, (await jobs.read('app', 'K-1'))!.workflow_superseded], [undefined, undefined]);
+    await secondPickupAddsNothing(env, jobs, 'K-1');
+  });
+}
+
+// A Say killed after its state change (job.json and its event written, its message never sent), or
+// right after its user_action event: the restart redelivers its held bytes with the same marker on a
+// fresh attempt; delivered once by the journal's evidence, its event once, finalized once.
+for (const [index, writer] of ['state:needs_human>working', 'event:user_action'].entries()) {
+  test(`a Say whose runner is SIGKILLed right after ${writer}: the restart delivers it with its own marker on a fresh attempt, its event once, finalized once; a second pickup adds nothing`, TIMEOUT, async () => {
+    const { env, jobs, mark, served, said } = await saidAtTestsFailed(`kill-say-${index}`, writer, true);
+    try {
+      assert.notEqual(said.code, 0, 'the runner was killed before it answered');
+      assert.ok((await stat(mark)).isFile());
+    } finally {
+      await stop(served);
+    }
+    const restarted = await serve(env);
+    let key = '';
+    try {
+      // The Say's turn ran, the review and the tests after it: the next stop (the tests fail again).
+      await settled(jobs, 'K-1', (job) => job.state === 'needs_human' && job.iteration > 3);
+      key = await finalized(jobs, 'K-1', 'say');
+    } finally {
+      await stop(restarted);
+    }
+    const prompts = await delivered(jobs);
+    const request = (await checkpointOf(jobs, 'K-1')).continuations![key]!.input!.request_id;
+    assert.ok(prompts.length >= 1 && prompts.every((prompt) => prompt.say === sayMarker(request, key)), JSON.stringify(prompts));
+    // The answered attempt is one of its marked prompts' own.
+    const events = await eventsOf(jobs, 'K-1');
+    const attempts = new Set(prompts.map((prompt) => prompt.attempt));
+    assert.ok(events.some((event) => typeof event.message === 'object' && (event.message as { type?: string }).type === 'assistant' && attempts.has(event.attempt as string)));
+    assert.equal(events.filter((event) => event.type === 'user_action' && event.action === 'say').length, 1);
+    assert.equal(events.filter((event) => (event.state as { from?: string; to?: string } | undefined)?.from === 'needs_human' && (event.state as { to?: string }).to === 'working').length, 1);
+    await secondPickupAddsNothing(env, jobs, 'K-1');
+  });
+}

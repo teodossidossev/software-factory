@@ -70,7 +70,7 @@ import { gateSkipped } from './shared.js';
 import { type ClassicPair, jobEngine, runEngine, workflowStop } from './workflow-dispatch.js';
 import { contextOf, pinClassic, RECOVERY_INVALID, stopInvalidRecovery, validateRecovery, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { carryProvedChecks, checkCommandEvidence, readCommandCheck } from './workflow-command-adapters.js';
-import { discoverResult, reconcileAtGate, roundJoin, stepHandler } from './workflow-dispatch-adapters.js';
+import { discoverResult, journalPublishes, reconcileAtGate, roundJoin, stepHandler } from './workflow-dispatch-adapters.js';
 import { decisionRequestFor } from './workflow-decisions.js';
 
 // The classic boundaries a gate stands at.
@@ -297,6 +297,7 @@ export class WorkflowSteps {
       // it once more, never deciding twice.
       return this.#republish(job, workflow, checkpoint, last.id, last.decision, boundary, stop);
     }
+    if (last !== null && (await journalPublishes(job, last.id))) return go; // a journaled replay: its saved state change publishes this decision
     const passing = attempt !== null && checkpoint.attempts[attempt]?.disposition === 'active' && !endsHere(workflow, checkpoint.position.stepId, boundary)
       ? await this.#ran(job, workflow, checkpoint.position.stepId, boundary) : undefined;
     if (passing !== undefined) {

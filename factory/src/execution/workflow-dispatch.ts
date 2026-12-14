@@ -31,7 +31,7 @@ import type { EffectiveWorkflow } from '../workflow.js';
 import type { Superseded } from '../workflow-checkpoint-schema.js';
 import { isGroup } from '../workflow-schema.js';
 import { place } from '../workflow-graph.js';
-import { type ArbiterGrant, type DecisionAnswer, type Resolved, stagedHooks } from './workflow-decisions.js';
+import { type ArbiterGrant, carryingDecisions, type DecisionAnswer, type Resolved, stagedHooks } from './workflow-decisions.js';
 import type { WorkflowArbiter } from './workflow-arbiter.js';
 
 export type Engine = 'classic' | 'workflow';
@@ -204,6 +204,12 @@ export interface WorkflowSide {
   // A classic-route continuation whose native command refused: the job, still at the saved stop on
   // an unpinned run, back at decision_requested (no state event).
   classicRefused(job: Job, requestId: string): Promise<void>;
+  // RunnerWork.finalize's: the journaled continuations whose effects all have their proof, finalized; absent: nothing.
+  finalize?(): Promise<void>;
+  // A held Say's journal binding (RunnerWork.sayBinding); absent: none.
+  sayBinding?(job: Job, id: string): Promise<{ sha256: string; continuation: string } | undefined>;
+  // Runs a classic route's native command in its continuation's journal; absent: as it is.
+  journal?<T>(job: Job, key: string, work: () => Promise<T>): Promise<T>;
 }
 
 // The runner's work by engine: the classic part's (ControlPart's apply, resume and stop; Execution's
@@ -271,6 +277,7 @@ export class WorkflowDispatch implements RunnerWork {
     const { key, kind } = resolved.classic;
     const current = (await this.#job()) ?? job;
     let answered: unknown;
+    carryingDecisions.add(key);
     try {
       if (arbiter) {
         const routed = await this.#workflow.command(current, { kind }, kind);
@@ -279,11 +286,15 @@ export class WorkflowDispatch implements RunnerWork {
         }
         answered = routed.kind === 'decided' ? routed.result : await this.#continueOnFirstChange(current, routed.key, () => this.#classic.apply({ kind }));
       } else {
-        answered = await this.#pinOnFirstChange(current, 'command', () => this.#classic.apply({ kind }));
+        const run = (): Promise<unknown> => this.#pinOnFirstChange(current, 'command', () => this.#classic.apply({ kind }));
+        // In its continuation's journal (its pin and every write of the native command), when it has one.
+        answered = await (this.#workflow.journal === undefined ? run() : this.#workflow.journal(current, key, run));
       }
     } catch (error) {
       await this.#workflow.classicRefused(current, requestId);
       throw error;
+    } finally {
+      carryingDecisions.delete(key);
     }
     await this.#workflow.classicContinued(current, requestId, key);
     return { ...resolved.result, ...(typeof answered === 'object' && answered !== null && 'state' in answered ? { state: (answered as { state: unknown }).state } : {}) };
@@ -346,19 +357,32 @@ export class WorkflowDispatch implements RunnerWork {
     return this.#classic.resume();
   }
 
+  // A run claimed on the workflow engine and pinned to classic since has its journaled decisions
+  // reconciled (WorkflowSide.reconcile) before the classic engine goes on: its classic route's pin
+  // or its Stop may have been cut off.
   async recover(): Promise<void> {
-    const { engine } = await this.#engine();
+    const { engine, job } = await this.#engine();
     if (engine === 'workflow') {
       await this.#workflow.recover();
       // A request held at the stop, a saved candidate or a notice left: the arbiter looks again.
       this.#arbitrate();
+    } else if (job !== undefined && this.#select(job) === 'workflow') {
+      await this.#workflow.reconcile?.();
     }
   }
 
   async reconcile(): Promise<void> {
-    const { engine } = await this.#engine();
-    if (engine === 'workflow') {
+    const { job } = await this.#engine();
+    if (job !== undefined && this.#select(job) === 'workflow') {
       await this.#workflow.reconcile?.();
+    }
+  }
+
+  // The journaled continuations finalized before the runner lets go (a run pinned since included).
+  async finalize(): Promise<void> {
+    const { job } = await this.#engine();
+    if (job !== undefined && this.#select(job) === 'workflow') {
+      await this.#workflow.finalize?.();
     }
   }
 
@@ -370,5 +394,12 @@ export class WorkflowDispatch implements RunnerWork {
     this.#arbiter?.cancel();
     await this.#classic.stop();
     await this.#arbiter?.settled();
+  }
+
+  // A held Say's journal binding: the workflow side's for a job claimed on the workflow engine, a run
+  // pinned to classic since included (its open journal still binds the Say), else none.
+  async sayBinding(id: string): Promise<{ sha256: string; continuation: string } | undefined> {
+    const { job } = await this.#engine();
+    return job === undefined || this.#select(job) !== 'workflow' ? undefined : this.#workflow.sayBinding?.(job, id);
   }
 }

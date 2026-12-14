@@ -29,7 +29,7 @@ import { copyRulesRecord, readJobRules } from '../rules-docs.js';
 import { fixContent } from '../review.js';
 import { reviewBase } from '../review-base.js';
 import { endSession, type IdleOutcome, type ImplementerSession } from '../session.js';
-import { appendFix, mayTouch, parseFrontMatter, readTask, TASK_DIR, taskScope } from '../task-file.js';
+import { mayTouch, parseFrontMatter, readTask, TASK_DIR, taskScope } from '../task-file.js';
 import { TicketHistory } from '../ticket-history.js';
 import { usageLimit, type UsageLimit } from '../usage-limit.js';
 import type { RunnerRequest } from '../runner.js';
@@ -42,9 +42,10 @@ import { changeNote, type FixPack, fixSectionBlock, freshFixPrompt, implementCom
 import { exists, type FixOptions, type Live } from './shared.js';
 import { pinClassic, type WorkflowPorts } from './workflow-dispatch-recovery.js';
 import { holdDecisionLock, refusePendingDecision, requestHold } from './workflow-decisions.js';
-import { keyedFix, sayEvidence } from './continuation-effects.js';
+import { appendKeyedFix, sayEvidence } from './continuation-effects.js';
+import { goOnChoice, journaledChoice, journaledJobWrite, journaledLaunch, journaledLedger, journaledReset, launchKey, planLaunch } from './continuation-journal.js';
 import type { HeldLock } from '../pid-lock.js';
-import { recordBatchSettles, recordSay } from '../user-actions.js';
+import { planSay, recordBatchSettles, recordSay } from '../user-actions.js';
 import { applyRecoveryFix, checkRecoveryFix, type LandingRecovery } from './auto-land-recovery.js';
 
 type Success = Extract<IdleOutcome, { ok: true }>;
@@ -359,11 +360,13 @@ export class TurnsPart {
   // open blocker and major entries), otherwise the round runs again (startReview): gate.json goes,
   // and review.json too unless both verdicts were stored; only the reviewer without a stored
   // verdict runs. Without the Claude review the gate is the round. A batch's Settle the log misses first. Only under the lock.
+  // In a continuation's journal: the branch saved first, each record removed bound to its digest, the review's launch staged before its state change.
   async goOn(job: Job, ledger: LedgerEntry[]): Promise<JobState> {
     const { workspace: workspaceName, ticket, iteration } = job;
     await recordBatchSettles(this.#store.jobs, workspaceName, ticket, iteration, ledger);
     const fix = userFixItems(ledger, iteration);
-    if (fix.items.length > 0) {
+    const choice = await goOnChoice(this.#store.jobs, job, claudeReviews(job), fix.items.length > 0);
+    if (choice === 'fix') {
       // The lead line names the user's decisions only; open entries carried along keep their ids.
       const decided = fix.items.filter((item) => item.userNote !== undefined).map((item) => item.id).join(', ');
       // The user decided this Fix: SF_MAX_ITERATIONS does not stop it, only the next review's.
@@ -373,12 +376,9 @@ export class TurnsPart {
     if (job.worktree === null || !(await exists(job.worktree))) {
       throw new FactoryError('worktree_missing', `The worktree of ${workspaceName}/${ticket} is missing; sf reset the ticket and start again.`);
     }
-    const review = claudeReviews(job) ? await this.#store.jobs.readReview(workspaceName, ticket, iteration) : undefined;
-    const gate = job.error?.code === 'escalated' ? undefined : await this.#store.jobs.readGate(workspaceName, ticket, iteration);
-    await this.#store.jobs.removeGate(workspaceName, ticket, iteration);
-    if (claudeReviews(job) && !(gate !== undefined && 'verdict' in gate && review !== undefined && 'verdict' in review)) {
-      await this.#store.jobs.removeReview(workspaceName, ticket, iteration);
-    }
+    await journaledReset(this.#store.jobs, job, 'gate');
+    if (choice === 'rerun_review') await journaledReset(this.#store.jobs, job, 'review');
+    await planLaunch(job, 'review', iteration, null);
     // from: needs_human (checkSettle)
     await this.#peers.reviews.startReview(await this.#store.transition(job, 'awaiting_review', 'go_on'));
     return (await this.#store.job(workspaceName, ticket)).state;
@@ -453,12 +453,10 @@ export class TurnsPart {
       const stalled = (job.stalled_fixes ?? 0) + (round.progress ? 0 : 1);
       const { maxIterations } = this.#settings.config;
       judged = { stalled_fixes: stalled, least_open: round.least };
-      if (!round.progress && stalled >= maxIterations && job.important !== true) {
+      if ((await journaledChoice(job, 'fix', () => (!round.progress && stalled >= maxIterations && job.important !== true ? 'refuse' : 'launch'))) === 'refuse') {
         // The refused verdict's items become open ledger entries with ids: the stop lists
         // them, and an Accept leaves them unapplied, listed on the Merge request screen.
-        if (ledger !== undefined) {
-          await this.#store.jobs.writeLedger(workspaceName, ticket, ledger);
-        }
+        if (ledger !== undefined) await this.#store.jobs.writeLedger(workspaceName, ticket, ledger);
         // from: awaiting_review, ready_for_human_review (checkFix), needs_human (fromStop)
         // The error requestHold publishes for the stop: iteration_limit is deferred, so its native error.
         const limited = { code: 'iteration_limit', message: iterationLimitMessage(stalled, maxIterations, round, job.iteration) };
@@ -487,10 +485,10 @@ export class TurnsPart {
     // The inputs the transition applies, staged before the Fix's file: the decision note whole, with the workspace settings the decision used (the Guard's), so a resumed Fix
     // records those (the saved note, never a retry's regenerated one); a batch's Settle is recorded once its ledger is written (src/user-actions.ts recordBatchSettles).
     const stage: FixStage = staged ?? { ledger: ledger ?? null, action: fromTests ? 'tests' : 'fix', by: byUser ? 'you' : 'factory', counts: { ...counts, ...judged }, ...(note === undefined ? {} : { note }) };
-    const appended = await appendFix(workspace, this.#store.jobs, job, { fix, ...(await keyedFix(this.#history, workspaceName, ticket, fix, content)), ...(title === undefined ? {} : { title }), stage });
+    const appended = await appendKeyedFix(workspace, this.#store.jobs, this.#history, job, fix, content, title, stage);
     const applied = (await this.#store.jobs.readFixLedger(workspaceName, ticket, fix)) ?? stage;
     if (applied.ledger !== null) {
-      await this.#store.jobs.writeLedger(workspaceName, ticket, applied.ledger);
+      await journaledLedger(this.#store.jobs, job, 'fix', () => ({ ledger: applied.ledger! }));
       await recordBatchSettles(this.#store.jobs, workspaceName, ticket, job.iteration, applied.ledger);
     }
     job = await this.#peers.start.syncTask(workspace, job);
@@ -498,6 +496,7 @@ export class TurnsPart {
     const marked = { ...job, ...applied.counts, last_applied_fix: { n: fix, visibility: appended.visibility }, prepared_commit: null };
     // A Tests or E2E Fix counts in no fixes; a saved Fix's transition is the one its state allows.
     const counted = applied.action === 'tests' ? marked : { ...marked, fixes: job.fixes + 1 };
+    await planLaunch(job, 'fix', job.iteration, null); // in a continuation's journal, staged before its state change; its prompt keyed (launchKey)
     job = fromLanding ? await applyRecoveryFix(this.#store, counted, applied.note) // the automatic landing's recovery Fix: from pushed, or working on
       : (staged === undefined ? applied.action === 'tests' : job.state === 'preparing_mr')
         // from: preparing_mr (fromTests, or a saved Fix)
@@ -517,7 +516,7 @@ export class TurnsPart {
       first = freshFixPrompt(command, await readJobRules(dir), await this.#fixPack(job), job.base_commit, await readJobFindings(dir), fixBlock);
       blocks = this.#peers.reviews.imageRefs(job, (await this.#store.jobs.readTaskCopy(workspaceName, ticket)) ?? '');
     }
-    this.session(job, workspace).send(factoryPrompt(first, ticket, job.iteration + 1, this.imagesLine(job), job.base_commit, workspace.testCommand !== undefined), DENIED_TOOLS, blocks);
+    await journaledLaunch(job, 'fix', job.iteration, null, () => this.session(job, workspace).send(factoryPrompt(first, ticket, job.iteration + 1, this.imagesLine(job), job.base_commit, workspace.testCommand !== undefined), DENIED_TOOLS, blocks, 'factory', undefined, undefined, launchKey(job)));
     return { iteration: job.iteration + 1, check_after_minutes: this.#settings.config.checkAfterFixMin };
   }
 
@@ -749,7 +748,7 @@ export class TurnsPart {
         job = await this.#store.job(workspaceName, ticket);
         if (restarts) {
           job = { ...job, ...restart };
-          await this.#store.jobs.write(job);
+          await journaledJobWrite(this.#store.jobs, 'restart', job);
         }
       }
       if (job.state === 'ready_for_human_review') {
@@ -792,6 +791,7 @@ export class TurnsPart {
       const withFix = fixBlock === undefined ? text : `${fixBlock}\n\n${text}`;
       // The user's own message (a planner note or last review comments they sent too); the held-back note goes in it on their behalf.
       // With the Fix before it, the user's text is recorded as said: the Stream shows it whole and nothing of the frame.
+      if (!quick) await planSay(workspaceName, ticket, job.iteration, said, free); // in a continuation's journal, staged before the message goes
       session.send(factoryPrompt(this.withChange(withFix, ticket, change), ticket, job.iteration + 1, this.imagesLine(job), job.base_commit, workspace.testCommand !== undefined), DENIED_TOOLS, undefined, 'user', fixBlock === undefined ? undefined : text, sayEvidence(quick));
       if (!quick) await recordSay(this.#store.jobs, workspaceName, ticket, job.iteration, said, free);
       return { state: job.state, queued };

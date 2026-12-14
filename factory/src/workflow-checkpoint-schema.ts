@@ -29,7 +29,9 @@ import {
 import type { ChildAttempts, ParallelCompletion, ParallelPlan } from './workflow-parallel.js';
 import { COMMAND_KINDS, place } from './workflow-graph.js';
 import { CAP_SETTINGS, isGroup } from './workflow-schema.js';
-import { canonicalSha256, isRecord, SHA256, stateError, type VerifiedSnapshot } from './workflow-snapshot.js';
+import { FactoryError } from './errors.js';
+import { canonical, canonicalSha256, isRecord, SHA256, stateError, type VerifiedSnapshot } from './workflow-snapshot.js';
+import { type ContinuationIntent, intentSchema as journalSchema } from './workflow-continuation-journal.js';
 
 export const CHECKPOINT_FILE = 'workflow.checkpoint.json';
 
@@ -166,13 +168,16 @@ export const CONTINUATION_ROUTES = ['workflow', 'classic', 'stop'] as const;
 // A continuation: its action, the stop it answers as that was published (code and message), when it
 // was carried out (null until then), its route; a workflow route's decision (staged in the same
 // write) and the destination's attempt once begun (null before); a Say's queued request (its ID and
-// the SHA-256 of its bytes), the message the continuation delivers.
+// the SHA-256 of its bytes), the message the continuation delivers; its journal (intent: the job's
+// iteration at its first staging and its effects, src/workflow-continuation-journal.ts), absent on
+// one staged before the journal.
 export type ContinuationRecord = {
   action: ContinuationAction;
   original_stop: { code: string; message: string };
   continued_at: string | null;
   input?: { request_id: string; sha256: string };
-} & ({ route: 'workflow'; decision: WorkflowDecision; destination_attempt: string | null } | { route: 'classic' | 'stop' });
+  intent?: ContinuationIntent;
+} &({ route: 'workflow'; decision: WorkflowDecision; destination_attempt: string | null } | { route: 'classic' | 'stop' });
 
 // A continuation's key: decision:<resolution ID> or command:<kind>:<attempt>.
 export const CONTINUATION_KEY = new RegExp(`^(?:decision:[0-9a-f]{64}|command:(?:${COMMAND_KINDS.join('|')}):${ATTEMPT_ID.source.slice(1, -1)})$`);
@@ -239,7 +244,7 @@ const joinRecord = z.strictObject({
 
 const continuationFields = {
   action: z.enum(CONTINUATION_ACTIONS), original_stop: z.strictObject({ code: z.string(), message: z.string() }), continued_at: time.nullable(),
-  input: z.strictObject({ request_id: z.string(), sha256 }).optional(),
+  input: z.strictObject({ request_id: z.string(), sha256 }).optional(), intent: journalSchema.optional(),
 };
 const continuationSchema = z.union([
   z.strictObject({ ...continuationFields, route: z.literal('workflow'), decision: decisionSchema, destination_attempt: attemptId.nullable() }),
@@ -327,7 +332,8 @@ function arbitrationCoherent(checkpoint: WorkflowCheckpointV1): boolean {
 // A continuation holds together: a Say's alone carries its request, and a stop's alone goes the stop
 // route; a decision's answers a consumed resolution of the run, a command's names an attempt of the
 // run; a workflow route's decision is staged or applied under its key, and its destination (once
-// begun) an attempt of the step the decision moves to.
+// begun) an attempt of the step the decision moves to; a journal's Say effect is its own request's,
+// with that request's SHA-256.
 function continuationCoherent(checkpoint: WorkflowCheckpointV1, key: string, record: ContinuationRecord): boolean {
   const [kind, ...rest] = key.split(':');
   const named = rest.at(-1)!;
@@ -337,7 +343,8 @@ function continuationCoherent(checkpoint: WorkflowCheckpointV1, key: string, rec
   const { decisions, attempts } = checkpoint;
   const routed = record.route !== 'workflow' || ((decisions.pending?.id === key || decisions.applied.includes(key))
     && (record.destination_attempt === null || (record.decision.kind !== 'needs_human' && record.decision.kind !== 'wait' && attempts[record.destination_attempt]?.stepId === record.decision.to)));
-  return answered && routed && (record.action === 'say') === (record.input !== undefined) && (record.action === 'stop') === (record.route === 'stop');
+  const said = (record.intent?.effects ?? []).every((entry) => entry.kind !== 'say' || (entry.selector === record.input?.request_id && entry.input_sha256 === record.input.sha256));
+  return answered && routed && said && (record.action === 'say') === (record.input !== undefined) && (record.action === 'stop') === (record.route === 'stop');
 }
 
 function coherentRun(checkpoint: WorkflowCheckpointV1): boolean {
@@ -449,14 +456,16 @@ export function parseCheckpoint(value: unknown): WorkflowCheckpointV1 {
 // at the stop it answers: the destination's attempt and its active children interrupted (nothing ran
 // on them), the cursor back at the source attempt, the decision no longer applied, so the next command
 // is evaluated where the stop is. inert: no such continuation; conflict: carried out, or not in the
-// state the withdrawal needs.
+// state the withdrawal needs. A journaled continuation (intent) is withdrawn only by a drop before any
+// effect but its Say's was recorded: the refusal of its handler before its first change.
 export function withdrawContinuation(checkpoint: WorkflowCheckpointV1, key: string, abandon: boolean): 'inert' | 'changed' | 'conflict' {
   const record = checkpoint.continuations?.[key];
   if (record === undefined) {
     return 'inert';
   }
   const applied = checkpoint.decisions.applied.includes(key);
-  if (record.continued_at !== null || applied !== abandon || (abandon && record.route !== 'workflow')) {
+  const journaled = record.intent !== undefined && (abandon || record.intent.effects.some((effect) => effect.kind !== 'say'));
+  if (record.continued_at !== null || applied !== abandon || (abandon && record.route !== 'workflow') || journaled) {
     return 'conflict';
   }
   const source = record.route === 'workflow' ? record.decision.source : undefined;
@@ -525,6 +534,70 @@ export function planFits(snapshot: VerifiedSnapshot, plan: ParallelPlan): boolea
     previous = index;
   }
   return true;
+}
+
+// The rules WorkflowCheckpointStore's changes check on the checkpoint read (src/workflow-checkpoint.ts).
+const conflict = (): FactoryError => new FactoryError('checkpoint_conflict', 'The checkpoint has changed.');
+
+// The Accept set on the cursor's completed attempt (recordAccept's rules): true when set, false when
+// the same one is there already; checkpoint_conflict for another target or another Accept.
+export function applyAccept(checkpoint: WorkflowCheckpointV1, accept: AcceptRecord): boolean {
+  const attempt = checkpoint.position.attempt;
+  const record = attempt === null ? undefined : checkpoint.attempts[attempt];
+  if (attempt === null || record === undefined || record.disposition !== 'completed' || !acceptTargets(checkpoint, attempt).has(accept.targetAttempt)) {
+    throw conflict();
+  }
+  if (record.accept !== undefined) {
+    if (canonical(record.accept) === canonical(accept)) {
+      return false;
+    }
+    throw conflict();
+  }
+  record.accept = { at: accept.at, code: accept.code, targetAttempt: accept.targetAttempt };
+  return true;
+}
+
+// The join of a group attempt that may run (activeAttempts); checkpoint_conflict otherwise.
+export function activeJoin(checkpoint: WorkflowCheckpointV1, groupAttempt: string): JoinRecord {
+  const join = checkpoint.joins !== undefined && Object.hasOwn(checkpoint.joins, groupAttempt) ? checkpoint.joins[groupAttempt] : undefined;
+  if (join === undefined || checkpoint.attempts[groupAttempt]?.disposition !== 'active' || !activeAttempts(checkpoint).has(groupAttempt)) {
+    throw conflict();
+  }
+  return join;
+}
+
+// The checkpoint a change other than initialize needs; checkpoint_conflict without one.
+export function existing(checkpoint: WorkflowCheckpointV1 | undefined): WorkflowCheckpointV1 {
+  if (checkpoint === undefined) {
+    throw conflict();
+  }
+  return checkpoint;
+}
+
+// The cursor's attempt when it is this one and active; checkpoint_conflict otherwise.
+export function activeAttempt(checkpoint: WorkflowCheckpointV1, attempt: string): AttemptRecord {
+  const record = checkpoint.position.attempt === attempt ? checkpoint.attempts[attempt] : undefined;
+  if (record === undefined || record.disposition !== 'active') {
+    throw conflict();
+  }
+  return record;
+}
+
+// Refuses (checkpoint_conflict) ending the attempt this way while an effect it intended is not
+// settled as that disposition requires (effectSettled).
+export function requireSettled(checkpoint: WorkflowCheckpointV1, attempt: string, disposition: 'interrupted' | 'completed'): void {
+  if (Object.values(checkpoint.effects).some((records) => records.some((record) => record.intent.attempt === attempt && !effectSettled(record, disposition)))) {
+    throw conflict();
+  }
+}
+
+// The record of an effect's intent by an attempt; checkpoint_conflict when there is none.
+export function effectRecordOf(checkpoint: WorkflowCheckpointV1, key: string, attempt: string): EffectRecord {
+  const record = (Object.hasOwn(checkpoint.effects, key) ? checkpoint.effects[key]! : []).find((item) => item.intent.attempt === attempt);
+  if (record === undefined) {
+    throw conflict();
+  }
+  return record;
 }
 
 // A decision as the checkpoint keeps it; malformed otherwise.

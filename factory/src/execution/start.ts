@@ -174,11 +174,17 @@ export class StartPart {
     });
   }
 
-  // The catch-up after an update: a runner for each job awaiting review that has something to resume and none running, as recover() starts them.
+  // The catch-up after an update: a runner for each job awaiting review that has something to resume and none running, as recover() starts them;
+  // and for each job, at any state, with a continuation its runner still reconciles (unreconciled's records: a pinned or aborted run's journaled one among them).
   ensureResumable(): Promise<void> {
     return this.#locks.locked(async () => {
       const runners = this.#runner.serveRunners();
       for (const job of await this.#store.jobs.list()) {
+        const ports = { store: this.#store, locks: this.#locks, settings: this.#settings };
+        if ((await runners.owner(job.workspace, job.ticket)) === undefined && (await unreconciled(ports, job, true).catch(() => [] as string[])).length > 0) {
+          await runners.ensure(job.workspace, job.ticket).catch((error: unknown) => console.error(error));
+          continue;
+        }
         if (['awaiting_review', 'working', 'preparing_mr'].includes(job.state) && (job.handover === undefined || job.handover.step === null) && (await runners.owner(job.workspace, job.ticket)) === undefined) {
           await (async () => {
             const ports = { store: this.#store, locks: this.#locks, settings: this.#settings };
@@ -198,9 +204,13 @@ export class StartPart {
     const owned = (await runners.owner(found.workspace, found.ticket)) !== undefined;
     // A stock command's continuation not reconciled yet: the job's runner reconciles it first (its
     // pickup), before anything here judges the job. Recovery data that fails its checks proves none.
+    // A run pinned to classic since has only its journals finished there; the classic recovery of the
+    // job (an interrupted MR preparation's stop among it) goes on here beside it.
     if (!owned && (await unreconciled({ store: this.#store, locks: this.#locks, settings: this.#settings }, found, true).catch(() => [] as string[])).length > 0) {
       await (startRunners ? runners.ensure(found.workspace, found.ticket) : undefined);
-      return;
+      if (found.workflow_superseded === undefined) {
+        return;
+      }
     }
     // A workflow job's pickup first (workflow-dispatch-recovery.ts): stopped on invalid data, pinned before a classic delivery recovery.
     const job = await servePickup({ store: this.#store, locks: this.#locks, settings: this.#settings }, found, owned);

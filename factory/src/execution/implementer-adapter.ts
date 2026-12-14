@@ -161,7 +161,7 @@ class ImplementerAdapter {
       {
         turnStarted: (turn) => this.#turnStarted(turn),
         turnFinished: (turn) => this.#turnFinished(turn),
-        prompt: (prompt, continued, images, by, said, say) => this.#prompt(prompt, continued, images, by, said, say),
+        prompt: (prompt, continued, images, by, said, say, attempt, launch) => this.#prompt(prompt, continued, images, by, said, say, attempt, launch),
         turnLimit: (turn) => this.#turnLimit(turn),
         // The session ended a stream stuck after its result; the turn goes on with that result.
         streamStuck: (waitedS) => jobs.appendEvent(name, ticket, { ts: now(), iteration: this.#iteration, type: 'turn_stream_stuck', waited_s: waitedS }),
@@ -169,7 +169,7 @@ class ImplementerAdapter {
         toolStalled: (stall, action) => jobs.appendEvent(name, ticket, {
           ts: now(), iteration: this.#iteration, type: 'tool_stalled', tool: stall.tool, command: stall.command, open_s: stall.openS, reason: stall.reason, action,
         }),
-        message: (message) => this.#message(message),
+        message: (message, attempt) => this.#message(message, attempt),
         idle,
       },
     );
@@ -227,8 +227,9 @@ class ImplementerAdapter {
     return { ref, at, limit };
   }
 
-  // say: a held Say's delivery evidence (runner.ts's sayMarker), kept on the prompt's record.
-  async #prompt(prompt: string, continued: number, images: ImageRef[] | undefined, by: PromptSender, said: string | undefined, say?: string): Promise<void> {
+  // say: a held Say's delivery evidence (runner.ts's sayMarker), kept on the prompt's record with the
+  // turn's attempt; launch: a journaled continuation's launch of the turn (its key), kept there too.
+  async #prompt(prompt: string, continued: number, images: ImageRef[] | undefined, by: PromptSender, said: string | undefined, say?: string, attempt?: string, launch?: string): Promise<void> {
     const { jobs } = this.#ports.store;
     const current = await jobs.read(this.#name, this.#ticket);
     this.#iteration = (current?.iteration ?? 0) + 1;
@@ -239,7 +240,7 @@ class ImplementerAdapter {
     })));
     // mr_conflict: MR preparation's conflict turn, which counts toward the iteration's time (src/iteration-time.ts).
     const conflict = current?.state === 'preparing_mr' && current.mr_conflict_turn;
-    await jobs.appendEvent(this.#name, this.#ticket, { ts: now(), iteration: this.#iteration, prompt, by, ...(said !== undefined ? { said } : {}), ...(say !== undefined ? { say } : {}), ...(sent !== undefined ? { images: sent } : {}), ...(conflict ? { mr_conflict: true as const } : {}) });
+    await jobs.appendEvent(this.#name, this.#ticket, { ts: now(), iteration: this.#iteration, prompt, by, ...(said !== undefined ? { said } : {}), ...(say !== undefined ? { say } : {}), ...(sent !== undefined ? { images: sent } : {}), ...(conflict ? { mr_conflict: true as const } : {}), ...(attempt !== undefined ? { attempt } : {}), ...(launch !== undefined ? { launch } : {}) });
     this.#start = await this.#worktreeState(current);
     // A prompt sent starts a new chain: the continuations of the last one no longer show.
     if (continued === 0 && current?.turn_limit !== undefined) {
@@ -247,11 +248,12 @@ class ImplementerAdapter {
     }
   }
 
-  async #message(message: SDKMessage): Promise<void> {
+  // attempt: the turn's (StartedTurn.attempt), kept on the record (a Say's delivery proof reads it).
+  async #message(message: SDKMessage, attempt?: string): Promise<void> {
     const { jobs } = this.#ports.store;
     const { stateDir } = this.#ports.settings.config;
     // No image bytes in events.jsonl: a Read of an image returns them; no secret of the login either.
-    await jobs.appendEvent(this.#name, this.#ticket, { ts: now(), iteration: this.#iteration, message: scrubbed(withoutImageData(message)) as SDKMessage });
+    await jobs.appendEvent(this.#name, this.#ticket, { ts: now(), iteration: this.#iteration, message: scrubbed(withoutImageData(message)) as SDKMessage, ...(attempt !== undefined ? { attempt } : {}) });
     if (message.type === 'system' && message.subtype === 'init' && message.permissionMode === this.session.permissionMode) {
       // Queued, not awaited: the session must never wait for the lock (abort holds it while
       // it closes the session).

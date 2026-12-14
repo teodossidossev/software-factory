@@ -165,9 +165,8 @@ const refusals: JobTransition[] = [];
 // The refusals of checkTransition in this process so far, oldest first.
 export const refusedTransitions = (): JobTransition[] => refusals.map((row) => ({ ...row }));
 
-// Refuses (illegal_transition) a state change that is not a row of JOB_TRANSITIONS, a bug of the
-// factory: the refusal is recorded and written to stderr as one line, so a test sees it even where
-// the error is caught.
+// Refuses (illegal_transition) a state change that is not a row of JOB_TRANSITIONS, a bug of the factory:
+// the refusal is recorded and written to stderr as one line, so a test sees it even where the error is caught.
 export function checkTransition(from: JobState | null, to: JobState, action: JobAction): void {
   if (JOB_TRANSITIONS.some((row) => row.from === from && row.to === to && row.action === action)) {
     return;
@@ -335,6 +334,8 @@ const jobSchema = z.strictObject({
   canary_revision: z.number().int().min(0).optional(),
   // The ID of the last workflow decision this job's state change published, written in that change; a decision is published once.
   workflow_decision: z.string().min(1).optional(),
+  // The journaled continuation's write this job.json is (src/execution/continuation-journal.ts: key, <kind>:<selector>), a replay's proof.
+  continuation_write: z.strictObject({ continuation: z.string().min(1), effect: z.string().min(1) }).optional(),
   // While a quick fix runs (sf quickfix, src/quick-fix.ts): where it came from, its baseline tree, the paths accepted before it.
   quick_fix: quickFixSchema.optional(),
   clean: cleanSchema.optional(),
@@ -924,8 +925,7 @@ export class JobStore {
     return join(this.dir(workspace, ticket), 'last-review-skill');
   }
 
-  // What the job's copy of the last review's skill is; undefined when there is none, or the file
-  // is not JSON of that shape.
+  // What the job's copy of the last review's skill is; undefined when there is none, or the file is not JSON of that shape.
   async readLastReviewSkill(workspace: string, ticket: string): Promise<SkillCopy | undefined> {
     const text = await readOrMissing(join(this.dir(workspace, ticket), 'last-review-skill.json'));
     let value: unknown;
@@ -1028,8 +1028,7 @@ export class JobStore {
   // The recorded cost of the published iterations 1 to count: the sum of their cost_usd and of the
   // cost_usd of their reviews. Undefined when a metadata file is missing or a cost is not a finite
   // nonnegative number (null, absent, ...); an iteration without a review, or a failed review, adds
-  // nothing. Other read failures and malformed JSON throw. Later directories and cost_usd_total are
-  // ignored.
+  // nothing. Other read failures and malformed JSON throw. Later directories and cost_usd_total are ignored.
   async recordedCost(workspace: string, ticket: string, count: number): Promise<number | undefined> {
     let total = 0;
     for (let number = 1; number <= count; number += 1) {

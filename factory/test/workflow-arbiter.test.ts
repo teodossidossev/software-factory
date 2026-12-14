@@ -18,6 +18,7 @@ import { Execution } from '../src/execution.js';
 import { Core } from '../src/execution/core.js';
 import { arbitrationOutstanding, finishNotices, recoverArbitrationNotices, type ArbiterResolve, type ArbiterSession, WorkflowArbiter } from '../src/execution/workflow-arbiter.js';
 import type { SessionOutcome } from '../src/execution/workflow-agent-launch.js';
+import { continueWith } from '../src/execution/workflow-decision-continue.js';
 import { DECISION_REQUESTED, resolveDecision, stagedHooks } from '../src/execution/workflow-decisions.js';
 import { WorkflowDispatch, type WorkflowSide } from '../src/execution/workflow-dispatch.js';
 import { checkpointStore, WorkflowRecovery, type WorkflowPorts } from '../src/execution/workflow-dispatch-recovery.js';
@@ -719,8 +720,11 @@ test('a failed tests run, the latest, vetoes the arbiter\'s Accept before any la
   assert.equal(none.calls.length, 0);
 });
 
-test('the delivery floor refuses an arbiter\'s Accept on the path the factory runs: the runner\'s Execution takes the classic template\'s stock edge, never pinned, into its native Accept (control, acceptGateInRunner, prepareMr), whose prepare gate holds it at the required tests check (no test command): never preparing_mr, nothing committed or pushed', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'sf-arbiter-floor-'));
+// The delivery floor's job, as the Fix round limit leaves it at its decision stop: the workspace's checkout on main
+// (no test command), the job's worktree with the Implementer's change reviewed clean, the classic template's caps bound
+// in arbiter mode, the limit's request staged.
+async function floorJob(prefix: string) {
+  const root = await mkdtemp(join(tmpdir(), prefix));
   roots.push(root);
   // The workspace's checkout on main and the job's worktree on its branch with the Implementer's change, as MR preparation reads them.
   const repo = join(root, 'repo');
@@ -789,6 +793,28 @@ test('the delivery floor refuses an arbiter\'s Accept on the path the factory ru
     return made;
   });
   current.job = await core.transition(created, 'needs_human', 'verdict', { code: DECISION_REQUESTED, message: `Waiting for a decision: sf decision list ${FACTORY} T-1` });
+  return { root, repo, worktree, git, target, config, resolveWorkspace, core, dir, current };
+}
+
+// What the floor leaves of an arbiter's Accept carried by the classic template's stock edge, never pinned: the edge's
+// continuation carried out, the required tests check settled unavailable, the job never at preparing_mr, nothing
+// committed or pushed.
+async function heldAtFloor(floor: Awaited<ReturnType<typeof floorJob>>): Promise<void> {
+  const { core, dir, current, git, worktree, repo, target } = floor;
+  const checkpoint = await loaded(current);
+  assert.deepEqual(Object.entries(checkpoint.continuations ?? {}).filter(([key]) => key.startsWith('command:accept:')).map(([, record]) => [record.route, typeof record.continued_at]), [['workflow', 'string']]);
+  assert.equal(checkpoint.results.tests?.status, 'needs_human');
+  const job = (await core.jobs.read(FACTORY, 'T-1'))!;
+  assert.deepEqual([job.state, job.workflow_superseded, checkpoint.superseded], ['needs_human', undefined, undefined]);
+  const states = (await readFile(core.jobs.eventsPath(FACTORY, 'T-1'), 'utf8')).split('\n').filter((line) => line.includes('"state":{')).map((line) => (JSON.parse(line) as { state: { to: string } }).state.to);
+  assert.equal(states.includes('preparing_mr'), false);
+  assert.deepEqual([checkpoint.results.mr_text, checkpoint.results.evidence, checkpoint.results.commit], [undefined, undefined, undefined]);
+  assert.equal((await readdir(dir)).some((name) => name.startsWith('mr.result-')), false);
+  assert.deepEqual([git(worktree, 'rev-parse', 'T-1-x'), job.prepared_commit, job.mr_attempts, job.mr, git(repo, 'remote')], [target, null, 0, null, '']);
+}
+
+test('the delivery floor refuses an arbiter\'s Accept on the path the factory runs: the runner\'s Execution takes the classic template\'s stock edge, never pinned, into its native Accept (control, acceptGateInRunner, prepareMr), whose prepare gate holds it at the required tests check (no test command): never preparing_mr, nothing committed or pushed', async () => {
+  const { root, repo, worktree, git, target, config, resolveWorkspace, core, dir, current } = await floorJob('sf-arbiter-floor-');
   const session = sessions(answered({ decision: 'resolve', action: 'accept', payload: null, reason: 'A nit remains.', assessments: [narrowing('R1', { narrowing: false, reason: 'A nit.' })] }));
   // The job's runner as sf run builds it: the whole Execution (its dispatch, Core's pin and continuation, the
   // classic work control.apply hands the Accept to), on the workflow engine, the arbiter with the fixture session.
@@ -844,6 +870,75 @@ test('the delivery floor refuses an arbiter\'s Accept on the path the factory ru
   assert.equal((await readdir(dir)).some((name) => name.startsWith('mr.result-')), false);
   // Nothing committed or pushed: the branch still at the target, no prepared commit, no MR attempt, no remote.
   assert.deepEqual([git(worktree, 'rev-parse', 'T-1-x'), job.prepared_commit, job.mr_attempts, job.mr, git(repo, 'remote')], [target, null, 0, null, '']);
+  await execution.stop();
+});
+
+test('an arbiter\'s Accept whose runner was cut after its stop was restored, before its workflow route began: the pickup resumes it through the classic template\'s stock edge and its checks (the floor holds it), never the native command pinned, with no new launch', async () => {
+  const floor = await floorJob('sf-arbiter-resume-');
+  const { config, resolveWorkspace, core, dir, current } = floor;
+  const store = await checkpointStore(current.ports, current.job);
+  const candidate = reply('accept', null, [narrowing('R1', { narrowing: false, reason: 'A nit.' })]);
+  // The runner that ended: the arbiter's resolution recorded and consumed with its journaled classic-route
+  // continuation, the continuation's stop restored in its journal; then the cut, before the route began.
+  await asRunner(dir, async () => {
+    await store.amend((next) => {
+      next.arbitrations = { [current.request.id]: { schema_version: 1, request_id: current.request.id, attempts: [{
+        n: 1, version: 1, receipt: { created_at: STARTED, request_id: current.request.id, snapshot_digest: current.request.snapshot_digest, head: null, vendor: 'codex' }, model: null, effort: null,
+        started_at: STARTED, ended_at: STARTED, outcome: 'candidate', candidate, reason: '', usage: { codex_tokens: 5 }, resolution: null,
+      }] } };
+      return true;
+    });
+    const { resolution } = await store.resolveDecisionRequest({ requestId: current.request.id, priorHead: null, action: 'accept', payload: null, actor: 'arbiter', at: STARTED, reason: candidate.reason }, (next, recorded) => {
+      Object.assign(next.arbitrations![current.request.id]!.attempts[0]!, { outcome: 'resolved', resolution: recorded.id });
+      next.arbitration_notices = { [recorded.id]: arbitrationNotice(current.request, recorded, candidate.reason, 1) };
+    });
+    const original_stop = { code: current.request.stop_code, message: current.request.stop_message ?? 'The Fix round limit.' };
+    await store.consumeDecisionResolution(current.request.id, resolution.id, undefined, { action: 'accept', original_stop, continued_at: null, intent: { iteration: 1, effects: [] }, route: 'classic' });
+    const job = (await core.jobs.read(FACTORY, 'T-1'))!;
+    const resolved = await current.ports.locks.locked(() => continueWith(current.ports, continuations, job, store, current.request, resolution, { request_id: current.request.id, resolution_id: resolution.id, state: job.state }));
+    assert.equal(resolved.classic?.kind, 'accept');
+  });
+  const cut = await loaded(current);
+  assert.deepEqual(Object.keys(cut.continuations ?? {}).filter((key) => key.startsWith('command:')), []);
+  assert.equal((await core.jobs.read(FACTORY, 'T-1'))!.error?.code, current.request.stop_code);
+  // The pickup: a new runner's recovery, its arbiter's session never called.
+  const none = sessions();
+  const execution = new Execution(config, resolveWorkspace, () => undefined, '', {
+    runner: { workspace: FACTORY, ticket: 'T-1' }, engine: () => 'workflow', arbiter: { session: none, send: sender, bwrapPath: '/usr/bin/bwrap', checkouts: noCheckouts },
+  });
+  const errors: unknown[] = [];
+  const logged = console.error;
+  const env = { config: process.env.SF_CONFIG_DIR, envFile: process.env.SF_ENV_FILE };
+  Object.assign(process.env, { SF_CONFIG_DIR: join(floor.root, 'config'), SF_ENV_FILE: '' });
+  console.error = (...args: unknown[]) => void errors.push(args);
+  try {
+    await asRunner(dir, async () => {
+      await execution.recover();
+      for (const deadline = Date.now() + 30_000; !execution.idle; await new Promise((resolve) => setTimeout(resolve, 20))) {
+        assert.ok(Date.now() < deadline, 'the pickup did not finish');
+      }
+    });
+  } finally {
+    console.error = logged;
+    for (const [key, value] of [['SF_CONFIG_DIR', env.config], ['SF_ENV_FILE', env.envFile]] as const) {
+      if (value === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
+    }
+  }
+  assert.deepEqual(errors, []);
+  assert.equal(none.calls.length, 0);
+  // Resumed through the workflow's stock edge (its continuation carried out) and held by the floor's check.
+  await heldAtFloor(floor);
+  const checkpoint = await loaded(current);
+  const key = `decision:${checkpoint.decision_requests![current.request.id]!.consumed}`;
+  assert.equal(checkpoint.decision_requests![current.request.id]!.continued, true);
+  // The decision's journal holds only its restored stop: no pin, no native command run in it.
+  assert.deepEqual(checkpoint.continuations![key]!.intent!.effects.map((effect) => `${effect.kind}:${effect.selector}`), ['job_write:restore_stop']);
+  const override = await core.jobs.readGateOverride(FACTORY, 'T-1', 1);
+  assert.equal(override?.code, 'iteration_limit');
   await execution.stop();
 });
 

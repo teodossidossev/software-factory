@@ -34,10 +34,10 @@ import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { FactoryError } from '../errors.js';
 import { type Job, type JobState, now } from '../jobs.js';
-import { tryLock } from '../pid-lock.js';
-import { lockPath, retireSay, type RunnerRequest } from '../runner.js';
+import { retireSay, type RunnerRequest } from '../runner.js';
 import { checkpointRedactor, positionOf, readBoundResult, WorkflowCheckpointStore } from '../workflow-checkpoint.js';
-import type { Superseded, WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
+import type { WorkflowCheckpointV1 } from '../workflow-checkpoint-schema.js';
+import { pinClassic, pinDelivery } from './workflow-pin.js';
 import { dispatchBudgetStop, evaluateCommand, evaluateSequential, type CommandKind, isCommandEdge, type WorkflowContext, type WorkflowDecision } from '../workflow-evaluator.js';
 import { recoverWorkflow } from '../workflow-recovery.js';
 import { readVerifiedSnapshot, type VerifiedSnapshot } from '../workflow-snapshot.js';
@@ -45,7 +45,7 @@ import type { EffectiveWorkflow } from '../workflow.js';
 import { place } from '../workflow-graph.js';
 import { planParallel } from '../workflow-parallel.js';
 import { isGroup } from '../workflow-schema.js';
-import { canonicalStop, pendingDecisionMessage, UNAVAILABLE_CHECKS } from '../stops.js';
+import { canonicalStop, UNAVAILABLE_CHECKS } from '../stops.js';
 import { type JobStorePort, type LockPort, lockedJob, type SettingsPort } from './ports.js';
 import { checkAcceptable } from './test-step.js';
 import { type CommandRoute, type EngineSelector, jobEngine, phaseMove, phaseOf, runEngine, stopAction, type WorkflowSide, workflowStop } from './workflow-dispatch.js';
@@ -53,7 +53,11 @@ import {
   attemptProved, authorizedAccept, commandFacts, continuationAction, isDeliveryStep, openContinuation, originalStop, ownedRequest, pickUpContinuations, type ReplayContinuation, stepHandler, stockEdge, usageKeysOf,
   verifiedUnavailable,
 } from './workflow-dispatch-adapters.js';
-import { type ArbiterGrant, classicRouteEnded, type DecisionAnswer, decisionRequestFor, pickUpHeld, type Resolved, resolveDecision, restoreDecisionHold } from './workflow-decisions.js';
+import {
+  type ArbiterGrant, arbiterRoute, classicRouteEnded, type DecisionAnswer, type DecisionContinuations, decisionRequestFor, pickUpHeld, type Resolved, resolveDecision, restoreDecisionHold, resumeDecisions,
+} from './workflow-decisions.js';
+import { finalizeJournals, sayBindingOf } from './continuation-effects.js';
+import { withJournal } from './continuation-journal.js';
 import type { LedgerEntry } from '../ledger.js';
 
 export const RECOVERY_INVALID = 'workflow_recovery_invalid';
@@ -171,6 +175,8 @@ export interface ReplayAdapters {
   goOn?: (job: Job, ledger: LedgerEntry[]) => Promise<unknown>;
   // An open continuation's classic handler run again (pickUpContinuations), outside the lock.
   replay?: ReplayContinuation;
+  // A consumed decision's classic route run again: its native command, pinned, in its journal (resumeDecisions), outside the lock.
+  replayClassic?: (job: Job, key: string, kind: 'accept' | 'simplify' | 'retry') => Promise<unknown>;
 }
 
 // The steps whose recorded session the Implementer's turns resume.
@@ -199,6 +205,9 @@ export class WorkflowRecovery implements WorkflowSide {
   readonly #resume: (job: Job) => Promise<unknown>;
   readonly #guard: (job: Job, request: Exclude<RunnerRequest, { kind: 'turn' }>) => void;
   readonly #adapters: ReplayAdapters;
+  // A continuation's handler run again by this reconcile (pickUpContinuations' replay): it launched the
+  // job's next step in this process, which the pickup's own replay of the checkpoint leaves alone.
+  #replayed = false;
 
   // resume: the classic Resume of a paused or parked job without a message (the reset's); guard: the
   // classic request's state checks (ControlPart.checkRequest), the owner's before a declared command;
@@ -227,18 +236,34 @@ export class WorkflowRecovery implements WorkflowSide {
   // The continuations a cut left open, at any state and outside the operation lock (a replay runs
   // the classic handler, which takes it): the pickup's first step, and the runner's before each
   // request. Invalid recovery data is the pickup's stop to report (Send refuses on it); any other
-  // failure is logged.
+  // failure is logged. Then the consumed decisions a cut left in their journal, carried on from their
+  // saved resolutions (resumeDecisions): also on a run claimed on the workflow engine and pinned to
+  // classic since (its classic route's pin) or aborted (its Stop), whose other continuations are archival.
   async reconcile(): Promise<void> {
-    const open = await this.#workflowJob();
-    const stopped = open === undefined ? undefined : await validateRecovery(this.#ports, open).catch((error: unknown) => void (error instanceof FactoryError && error.code === RECOVERY_INVALID ? undefined : console.error(error)));
-    if (open !== undefined && stopped?.checkpoint !== undefined && stopped.checkpoint.superseded === undefined) {
-      await pickUpContinuations(this.#ports, open, stopped.checkpoint, this.#adapters.replay);
+    const { workspace, ticket } = this.#runnerJob();
+    const open = await this.#ports.store.jobs.read(workspace, ticket);
+    const stopped = open === undefined || this.#select(open) !== 'workflow' ? undefined
+      : await validateRecovery(this.#ports, open).catch((error: unknown) => void (error instanceof FactoryError && error.code === RECOVERY_INVALID ? undefined : console.error(error)));
+    if (open === undefined || stopped?.checkpoint === undefined) {
+      return;
     }
+    const replay = this.#adapters.replay;
+    const replaying: ReplayContinuation | undefined = replay === undefined ? undefined : (job, key, request) => {
+      this.#replayed = true;
+      return replay(job, key, request);
+    };
+    await pickUpContinuations(this.#ports, open, stopped.checkpoint, replaying, stopped.checkpoint.superseded !== undefined || open.workflow_superseded !== undefined);
+    await resumeDecisions(this.#ports, this.#continuations(), open, (await stopped.store.load()) ?? stopped.checkpoint, this.#adapters.replayClassic, replaying && arbiterRoute((job, request, kind) => this.command(job, request, kind), replaying));
   }
 
   // The pickup (the file's header). Only in the runner, as the lock's owner.
   async recover(): Promise<void> {
+    this.#replayed = false;
     await this.reconcile();
+    if (this.#replayed) {
+      // A handler run again launched the job's next step here: the checkpoint's replay would launch it twice.
+      return;
+    }
     return this.#ports.locks.locked(async () => {
       const job = await this.#workflowJob();
       if (job === undefined || !PICKUP_STATES.includes(job.state)) {
@@ -494,7 +519,9 @@ export class WorkflowRecovery implements WorkflowSide {
           // A message that is not a held queued request (none to deliver once): the classic Say, pinned.
           return { kind: 'fallback' } as const;
         }
-        await store.stageContinuation(id, { action: continuationAction(kind, stock), original_stop: stop, continued_at: null, route: 'workflow', decision: evaluated.decision, destination_attempt: null, ...(input !== undefined ? { input } : {}) }, accept);
+        // Its journal (src/execution/continuation-journal.ts) with the inputs known now: a Say's request.
+        const intent = { iteration: current.iteration, effects: input === undefined ? [] : [{ kind: 'say' as const, selector: input.request_id, input_sha256: input.sha256, done: false }] };
+        await store.stageContinuation(id, { action: continuationAction(kind, stock), original_stop: stop, continued_at: null, route: 'workflow', decision: evaluated.decision, destination_attempt: null, ...(input !== undefined ? { input } : {}), intent }, accept);
         return { kind: 'continue', key: id } as const;
       }
       // A declared Accept is recorded with the routing it authorizes, in the same change.
@@ -511,9 +538,33 @@ export class WorkflowRecovery implements WorkflowSide {
 
   // An answer to a decision request, the user's or the arbiter's with its grant (src/execution/workflow-decisions.ts), under the lock.
   resolveDecision(job: Job, request: DecisionAnswer, grant?: ArbiterGrant): Promise<Resolved> {
+    return this.#ports.locks.locked(() => resolveDecision(this.#ports, this.#continuations(), job, request, grant));
+  }
+
+  // What a decision's continuation goes on with: the classic going on and this side's publication.
+  #continuations(): DecisionContinuations {
     const goOn = this.#adapters.goOn ?? (() => Promise.reject(new FactoryError('invalid_state', 'The classic going on after a decision is not available here.')));
-    const continuations = { goOn, publish: (current: Job, workflow: EffectiveWorkflow, id: string, decision: WorkflowDecision) => this.publish(current, workflow, id, decision) };
-    return this.#ports.locks.locked(() => resolveDecision(this.#ports, continuations, job, request, grant));
+    return { goOn, publish: (current: Job, workflow: EffectiveWorkflow, id: string, decision: WorkflowDecision) => this.publish(current, workflow, id, decision) };
+  }
+
+  // RunnerWork.finalize's step (src/execution/continuation-effects.ts's finalizeJournals), under the lock; invalid data finalizes nothing.
+  async finalize(): Promise<void> {
+    const { workspace, ticket } = this.#runnerJob();
+    const job = await this.#ports.store.jobs.read(workspace, ticket);
+    const recovery = job === undefined || this.#select(job) !== 'workflow' ? undefined : await validateRecovery(this.#ports, job).catch(() => undefined);
+    if (job !== undefined && recovery?.checkpoint !== undefined) {
+      await this.#ports.locks.locked(() => finalizeJournals(this.#ports, job, recovery.checkpoint!));
+    }
+  }
+
+  // A held Say's journal binding (src/execution/continuation-effects.ts's sayBindingOf).
+  sayBinding(job: Job, id: string): Promise<{ sha256: string; continuation: string } | undefined> {
+    return sayBindingOf(this.#ports, job, id);
+  }
+
+  // A classic route's native command run in its continuation's journal.
+  journal<T>(job: Job, key: string, work: () => Promise<T>): Promise<T> {
+    return withJournal(this.#store.jobs, this.#ports.settings.config.stateDir, job, key, work);
   }
 
   // A classic-route continuation whose native command ran: it and its request carried out, under the lock.
@@ -745,56 +796,5 @@ function implementerStep(workflow: EffectiveWorkflow, stepId: string): boolean {
   return node !== undefined && !isGroup(node) && Object.hasOwn(actions, node.action) && ['implement', 'fix'].includes(actions[node.action]!.handler);
 }
 
-// sf serve's pin of a workflow job whose interrupted delivery step (a commit, a hand-over, a push)
-// the classic recovery takes (mr_serve_restarted, the hand-over's repair), with no runner running
-// it: under the job's runner lock, taken for the change (a runner that holds it owns the job, and its
-// pickup pins it), the checkpoint's active delivery attempt marked interrupted, then superseded
-// (delivery) and job.json's mirror; the job as written. A classic or pinned run is returned as it
-// is. Only under the operation lock.
-export async function pinDelivery(ports: WorkflowPorts, job: Job): Promise<Job> {
-  if (job.workflow_superseded !== undefined || runEngine(ports.settings.engine ?? jobEngine, job) !== 'workflow') {
-    return job;
-  }
-  const taken = await tryLock(lockPath(ports.store.jobs.dir(job.workspace, job.ticket)));
-  if ('owner' in taken) {
-    return job;
-  }
-  try {
-    const store = await checkpointStore(ports, job);
-    const checkpoint = await store.load().catch(() => undefined);
-    const snapshot = checkpoint === undefined ? undefined : await store.snapshot();
-    const attempt = checkpoint?.position.attempt ?? null;
-    const record = attempt === null ? undefined : checkpoint!.attempts[attempt];
-    if (checkpoint !== undefined && checkpoint.superseded === undefined && record?.disposition === 'active' && snapshot !== undefined && isDeliveryStep(snapshot.payload.workflow, record.stepId)) {
-      await store.interruptAttempt(attempt!, {});
-    }
-    return await pinClassic(ports, job, 'delivery');
-  } finally {
-    await taken.held.release();
-  }
-}
-
-// The run pinned to the classic engine after a quick fix's or a move's runner guards, before any
-// change: the checkpoint's superseded recorded (when the job has a checkpoint), then job.json's
-// mirror; the job as written. A run already pinned, or not on the workflow engine, is returned as it
-// is; a run with a pending decision request is not pinned (invalid_state). Only in the runner, under
-// the operation lock.
-export async function pinClassic(ports: WorkflowPorts, job: Job, kind: Superseded): Promise<Job> {
-  const select = ports.settings.engine ?? jobEngine;
-  if (job.workflow_superseded !== undefined || runEngine(select, job) !== 'workflow') {
-    return job;
-  }
-  const store = await checkpointStore(ports, job);
-  const checkpoint = await store.load().catch(() => undefined);
-  // A pending (unanswered) decision request blocks the pin: the run stays on the workflow, where
-  // it is answered.
-  if (Object.values(checkpoint?.decision_requests ?? {}).some((entry) => entry.consumed === null)) {
-    throw new FactoryError('invalid_state', pendingDecisionMessage(job));
-  }
-  if (checkpoint !== undefined) {
-    await store.supersede(kind);
-  }
-  const pinned: Job = { ...job, workflow_superseded: kind };
-  await ports.store.jobs.write(pinned);
-  return pinned;
-}
+// The pins to classic live in src/execution/workflow-pin.ts.
+export { pinClassic, pinDelivery };

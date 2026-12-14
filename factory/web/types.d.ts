@@ -150,6 +150,9 @@ interface LandingRow {
   created_at: string;
   merged_at: string | null;
   landing: string | null;
+  // Whether the run shown is archived (its directory matched the archive), so its merge request opens
+  // at #archive/<ws>/<ticket>/<run>/mr.
+  archived_run: boolean;
 }
 
 // GET api/landings: src/dashboard-landings.ts LandingSearch.
@@ -429,6 +432,49 @@ interface JobDetail {
     }>;
     evidence: Array<{ step: 'tests' | 'e2e'; iteration: number; attempt: string; path: string; label: string; accepted_failure: boolean; available: boolean }>;
   };
+  // How the job reaches its target (src/dashboard-delivery.ts DeliveryView). Optional: older
+  // fixtures hold details without it.
+  delivery?: DeliveryView;
+}
+
+// What proves a check of the delivered revision (src/dashboard-delivery.ts CheckProof): a pass, a
+// failure the user accepted, nothing that proves it, or no such check configured.
+type CheckProof = 'passed' | 'accepted_failure' | 'missing' | 'not_required';
+// One step of the automatic landing's rail (src/dashboard-delivery.ts LandingStep).
+interface LandingStep {
+  label: string;
+  state: 'done' | 'current' | 'waiting' | 'failed';
+  detail: string | null;
+}
+// How a job reaches its target (src/dashboard-delivery.ts DeliveryView): whether its workspace lands
+// its own jobs (auto_land) and an update of the install is still to come; manual (the user pushes)
+// or automatic (the factory lands it); the one reason it stays manual (an exclusion, a refusal or a
+// fallback), null without one; when the tests last passed on the delivered tree; the files that were
+// in conflict while the branch was brought onto its target; the landing's steps; and the proof of
+// each check.
+interface DeliveryView {
+  auto_land: boolean;
+  update_pending: boolean;
+  mode: 'manual' | 'automatic';
+  reason: string | null;
+  test_passed_at: string | null;
+  conflict_files: string[];
+  steps: LandingStep[];
+  evidence: { tests: CheckProof; e2e: CheckProof };
+}
+// An archived run's merge request, GET api/jobs/<ws>/<ticket>/archived-mr?run=<created_at>
+// (src/dashboard-reads.ts ArchivedMrView): its run, branch and target, the factory's notes, the MR
+// text (null when the run kept none), its merge request and how it landed.
+interface ArchivedMrView {
+  workspace: string;
+  ticket: string;
+  created_at: string;
+  branch: string;
+  base: string;
+  notes: string;
+  text: string | null;
+  mr: JobMr | null;
+  delivery: DeliveryView;
 }
 
 // What the host said of a merge request: src/forge.ts MergeRequestStatus.
@@ -441,6 +487,8 @@ interface MergeRequestStatus {
   checks?: string;
   merged_at?: string;
   author_id?: string;
+  // The pipeline or the checks: src/mr-overview.ts PipelineSummary.
+  pipeline?: { state: 'passed' | 'failed' | 'running' | 'other'; text: string; url: string | null };
 }
 
 // A ticket's last Task check, api/tickets/<ws>/<ticket>/check: src/task-check.ts CheckView, its

@@ -7,6 +7,7 @@ import { open, readFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { conversationUrl, MAX_CONVERSATION_URL, resultConversation, ticketConversation } from './conversation.js';
 import type { DashboardActions, DashboardChecks, DashboardPlanner, DashboardQueue, DashboardSetup } from './dashboard.js';
+import { deliveryView } from './dashboard-delivery.js';
 import { type Landings, landingsOf } from './dashboard-landings.js';
 import { CONFIRM_ACTIONS } from './dashboard-routes.js';
 import { currentExplanation, ledgerStopEntries } from './explain.js';
@@ -729,5 +730,7 @@ export async function jobDetail(jobs: JobStore, job: Job, gate: boolean, actions
     ...(readyToTest !== undefined ? { ready_to_test: readyToTest } : {}),
     // What the job page's progress strip reads of the steps (src/dashboard-strip.ts stepsFacts).
     steps_facts: await stepsFacts(jobs, job, { gate, results, events, landings, progress, configRoot: normsDir, cypress: preparation?.cypress?.detail }),
+    // How the job reaches its target: manual or the automatic landing, with its rail (src/dashboard-delivery.ts).
+    delivery: await deliveryView(jobs, job, setup, { events, landings, mrText: mrText !== undefined }),
   };
 }

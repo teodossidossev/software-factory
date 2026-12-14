@@ -2,7 +2,7 @@
 // Merge request screen, and the page's own keys.
 import assert from 'node:assert/strict';
 import { resultConversation } from '../../src/conversation.js';
-import { browserTest, eventually, type Fixture, FILES, JOBS, MR_BODY, MR_TITLE, WS } from './support.js';
+import { browserTest, eventually, type Fixture, FILES, JOBS, MR_BODY, MR_TEXT, MR_TITLE, WS } from './support.js';
 
 // The Stream as the user reads it: each line of its open rounds, its kind and its text, without the time.
 const streamLines = (fx: Fixture): Promise<string[]> => fx.page.locator('#stream li.e').evaluateAll((items) => items.map((item) => {
@@ -165,10 +165,10 @@ browserTest('Ctrl+Enter in #msg posts say', async (fx) => {
   await eventually(async () => fx.actions.calls.map((call) => [call.method, ...call.args]), [['say', WS, JOBS.working, 'Use the new helper.']]);
 });
 
-// SF-107: the hand-over panel of a handed-over job (created here, not in the shared fixture, so the
-// board's tests keep their jobs): its two paths side by side at 1200 px, stacked at 600 px, and no
-// horizontal scroll.
-browserTest('job page (SF-107): the hand-over panel shows its two paths side by side at 1200 px and stacked at 600 px, without a horizontal scroll', async (fx) => {
+// The hand-over panel of a handed-over job (created here, not in the shared fixture, so the board's
+// tests keep their jobs) leads to its Merge request screen: the text and the side panel side by side
+// at 1280 px, stacked at 600 px, and no horizontal scroll.
+browserTest('job page: the hand-over panel leads to the Merge request screen, its two columns side by side at 1280 px and stacked at 600 px, without a horizontal scroll', async (fx) => {
   const ticket = 'SF-H1';
   const ready = (await fx.jobs.read(WS, JOBS.ready))!;
   const commit = 'a'.repeat(40);
@@ -179,25 +179,25 @@ browserTest('job page (SF-107): the hand-over panel shows its two paths side by 
       at: '2026-11-01T10:40:00.000Z', checked_at: null, step: null,
     },
   });
+  await fx.jobs.writeMrText(WS, ticket, `${MR_TEXT}\n`);
   fx.actions.mrHost = { host: 'github', reason: null } as typeof fx.actions.mrHost;
-  await fx.page.setViewportSize({ width: 1200, height: 900 });
+  await fx.page.setViewportSize({ width: 1280, height: 900 });
   await fx.open(`${WS}/${ticket}`);
-  const paths = fx.page.locator('#handover-panel .ho-path');
-  await eventually(() => paths.count(), 2);
-  await eventually(() => fx.page.locator('#handover-panel .ho-path .btn').allInnerTexts(), ['I opened the MR', 'Push and open the MR…']);
-  const boxes = async () => Promise.all([paths.nth(0).boundingBox(), paths.nth(1).boundingBox()]);
-  const noScroll = (): Promise<boolean> => fx.page.evaluate(() => [document.documentElement, document.getElementById('job')!, document.getElementById('composer')!]
+  await fx.page.locator('#handover-panel .ho-next').getByRole('button', { name: 'View merge request' }).click();
+  await eventually(() => fx.page.locator('#mrActions .mr-act .btn').allInnerTexts(), ['Open merge request', 'I opened the MR', 'Refresh MR status', 'Merged — archive']);
+  assert.equal(new URL(fx.page.url()).hash, `#${WS}/${ticket}/mr`);
+  const boxes = async () => Promise.all([fx.page.locator('#mrMain').boundingBox(), fx.page.locator('#mrSide').boundingBox()]);
+  const noScroll = (): Promise<boolean> => fx.page.evaluate(() => [document.documentElement, document.getElementById('job')!, document.getElementById('scrMr')!]
     .every((node) => node.scrollWidth <= node.clientWidth));
 
-  // Side by side: one row, two equal boxes.
+  // Side by side: the text on the left, the side panel on its right.
   const [a, b] = await boxes();
   assert.ok(a !== null && b !== null);
   assert.ok(Math.abs(a.y - b.y) < 1, `same top: ${a.y} and ${b.y}`);
-  assert.ok(b.x >= a.x + a.width, `B right of A: ${a.x}+${a.width} and ${b.x}`);
-  assert.ok(Math.abs(a.width - b.width) < 1, `equal widths: ${a.width} and ${b.width}`);
+  assert.ok(b.x >= a.x + a.width, `side right of the text: ${a.x}+${a.width} and ${b.x}`);
   assert.equal(await noScroll(), true);
 
-  // Stacked below 720 px: B under A, as wide, inside the viewport.
+  // Stacked at 980 px and below: the side panel under the text, as far left, inside the viewport.
   await fx.page.setViewportSize({ width: 600, height: 900 });
   await eventually(async () => {
     const [top, bottom] = await boxes();

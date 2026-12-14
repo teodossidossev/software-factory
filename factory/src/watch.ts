@@ -313,7 +313,7 @@ function recordLines(record: Record<string, unknown>): string[] {
   }
   // The MR text: the user's save or reset, or a new Clean that kept the user's text.
   if (record.type === 'mr_edited') {
-    const line = { saved: 'You edited the MR text', reset: "You reset the MR text to the factory's", factory_new: 'Clean wrote a new MR text; yours is kept. Compare or reset on the Merge request screen.' }[String(record.action)];
+    const line = { saved: 'You edited the MR text', reset: "You reset the MR text to the factory's", factory_new: "Clean wrote a new MR text; yours is kept. Use the factory's text on the Merge request screen." }[String(record.action)];
     if (line === undefined) {
       return [`${prefix} MR text: ${String(record.action)}`];
     }

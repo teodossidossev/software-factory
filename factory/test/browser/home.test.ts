@@ -58,7 +58,7 @@ browserTest('home: Review opens the Merge request screen and ← Home returns wi
   assert.deepEqual(fx.problems.filter((problem) => !/^request failed: GET \S+\/api\/stream\?\S* net::ERR_ABORTED$/.test(problem)), []);
 });
 
-browserTest('home: In your checkout\'s Open the hand-over opens the hand-over panel; Parked holds a paused job and an abort older than 7 days, Restart or archive opening the composer', async (fx) => {
+browserTest('home: In your checkout\'s View merge request opens the Merge request screen; Parked holds a paused job and an abort older than 7 days, Restart or archive opening the composer', async (fx) => {
   // A handed-over job and an old abort, made here as SF-107's test in job-page.test.ts makes its job.
   const ready = (await fx.jobs.read(WS, JOBS.ready))!;
   const commit = 'a'.repeat(40);
@@ -70,9 +70,9 @@ browserTest('home: In your checkout\'s Open the hand-over opens the hand-over pa
   await fx.open('');
   await homeCard(fx, 'SF-H1').waitFor();
   assert.deepEqual([await groupKeys(fx, 'checkout'), await groupKeys(fx, 'parked')], [[`${WS}/SF-H1`], [`${WS}/SF-A1`]]);
-  await homeCard(fx, 'SF-H1').getByRole('button', { name: 'Open the hand-over' }).click();
-  await fx.page.locator('#handover-panel').waitFor();
-  assert.equal(hash(fx), `#${WS}/SF-H1`);
+  await homeCard(fx, 'SF-H1').getByRole('button', { name: 'View merge request' }).click();
+  await fx.page.locator('#scrMr').waitFor();
+  assert.equal(hash(fx), `#${WS}/SF-H1/mr`);
   await fx.page.locator('#jhead [data-back]').click();
   await fx.page.locator('#home').waitFor();
   await homeCard(fx, 'SF-A1').getByRole('button', { name: 'Restart or archive' }).click();

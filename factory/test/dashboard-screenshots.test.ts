@@ -31,6 +31,8 @@ import { captureDashboard } from '../src/dashboard-capture-host.js';
 import { pageScripts, readinessScript } from '../src/dashboard-capture.js';
 import { DASHBOARD_SCRIPTS } from '../src/dashboard.js';
 import { fixtureReply, streamEvents } from '../src/dashboard-fixtures.js';
+import type { DeliveryView } from '../src/dashboard-delivery.js';
+import type { ArchivedMrView } from '../src/dashboard-reads.js';
 import { type IterationMeta, JobStore } from '../src/jobs.js';
 import { type DashboardShot, MAX_DASHBOARD_ATTEMPT_BYTES, saveDashboardScreenshots } from '../src/result-evidence.js';
 import { MAX_SCREENSHOT_BYTES, PNG_SIGNATURE } from '../src/e2e-artifacts.js';
@@ -54,23 +56,29 @@ const J = '#fixture/SF-1';
 const ALL = [...PAGES.keys()];
 const S5 = '#fixture/SF-5';
 const S6 = '#fixture/SF-6';
-// The preparing job's page (S6) too: app.css wraps its strip's Cypress note.
-const SHARED = ['#board', '#workflow', '#goals', '#stats', J, S5, S6, `${J}/mr`, `${J}/changes`];
+// The factory's landing job's Merge request screen and its archived run's, in PAGES order.
+const LANDING_MR = ['#software-factory/SF-6/mr', '#archive/software-factory/SF-6/2026-12-09T09%3A00%3A00.000Z/mr'];
+// The shared pages: the preparing job's page (S6) too, as app.css wraps its strip's Cypress note, and
+// every Merge request screen, so a change of factory/static/ shows each.
+const SHARED = ['#board', '#workflow', '#goals', '#stats', J, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR];
 const FACTORY = { name: 'software-factory' };
 // The installed mapping, for the selections below.
 const dashboardHashesOf = (paths: readonly string[]): string[] => dashboardHashes(paths, INSTALLED_MAPPING);
 
 test('each file of factory/web/ shows its pages; every other file there and every file of factory/static/ the shared ones; other paths none; each page once, in PAGES order', () => {
   const cases: Array<[string, string[]]> = [
-    ['board.ts', ['#board']], ['board-cards.ts', ['#board']], ['coordinator.ts', ['#board']], ['home.ts', ['#board', '#home']],
+    ['board.ts', ['#board']], ['board-cards.ts', ['#board', '#home']], ['coordinator.ts', ['#board']], ['home.ts', ['#board', '#home']],
     ['workflow-view.ts', ['#workflow']], ['workflow-graph.ts', ['#workflow']], ['workflow-planning.ts', ['#workflow']], ['workflow-editor.ts', ['#workflow']],
     ['goals.ts', ['#goals']], ['reports.ts', ['#digest', '#stats']], ['digest-brief.ts', ['#digest']], ['review-page.ts', ['#merge-requests']], ['skills.ts', ['#skills']],
     ['worklog.ts', ['#worklog']], ['worklog-day.ts', ['#worklog']], ['ticket-page.ts', ['#fixture/SF-4/ticket']], ['planner.ts', ['#fixture/SF-4/ticket']], ['setup.ts', ['#new-ticket']],
     // The stop card's files show the stopped job too (SF-5, its gate_rounds stop); the stop words and
-    // the job's screens also the workflow agents' two stops (SF-9, SF-10) and the board.
-    ['composer.ts', [J, S5]], ['last-review.ts', [J]], ['stop-words.ts', ['#board', J, S5, '#fixture/SF-9', '#fixture/SF-10']], ['review-results.ts', [J, `${J}/mr`]],
+    // the job's screens also the workflow agents' two stops (SF-9, SF-10) and the board; the Merge request
+    // screen's files every Merge request screen: the ready job's, the landing job's and the archived run's.
+    ['composer.ts', [J, S5, `${J}/mr`, ...LANDING_MR]], ['last-review.ts', [J]], ['stop-words.ts', ['#board', J, S5, '#fixture/SF-9', '#fixture/SF-10']], ['review-results.ts', [J, `${J}/mr`]],
     // The preparing job's strip shows the e2e run's Cypress note (SF-6).
-    ['job-page.ts', [J, S5, S6, `${J}/mr`, `${J}/changes`]], ['job-screens.ts', [J, S5, `${J}/mr`, `${J}/changes`, '#fixture/SF-9', '#fixture/SF-10']], ['job-rounds.ts', [J, S6, `${J}/mr`, `${J}/changes`]],
+    ['job-page.ts', [J, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR]], ['job-screens.ts', [J, S5, `${J}/mr`, `${J}/changes`, '#fixture/SF-9', '#fixture/SF-10', ...LANDING_MR]],
+    ['job-rounds.ts', [J, S6, `${J}/mr`, `${J}/changes`]], ['job-delivery.ts', [`${J}/mr`, ...LANDING_MR]],
+    ['routing.ts', ['#board', '#workflow', '#goals', '#stats', J, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR]],
   ];
   for (const [name, hashes] of cases) {
     assert.deepEqual(dashboardHashesOf([`factory/web/${name}`]), hashes, name);
@@ -79,11 +87,12 @@ test('each file of factory/web/ shows its pages; every other file there and ever
   for (const path of ['factory/web/core.ts', 'factory/web/types.d.ts', 'factory/web/DESIGN.md', 'factory/web/nested/board.ts', 'factory/static/app.css', 'factory/static/dashboard.html']) {
     assert.deepEqual(dashboardHashesOf([path]), shared, path);
   }
+  assert.deepEqual(dashboardHashesOf(['factory/static/app.css']).filter((hash) => hash.endsWith('/mr')), [`${J}/mr`, ...LANDING_MR]);
   for (const path of ['factory/src/dashboard.ts', 'web/board.ts', 'factory/webx/board.ts', 'factory/staticx.css', 'README.md']) {
     assert.deepEqual(dashboardHashesOf([path]), [], path);
   }
   // Each page once, in PAGES order, whatever the order of the files.
-  assert.deepEqual(dashboardHashesOf(['factory/web/job-page.ts', 'factory/web/goals.ts', 'factory/web/board.ts', 'factory/web/home.ts', 'factory/web/board.ts']), ['#board', '#home', '#goals', J, S5, S6, `${J}/mr`, `${J}/changes`]);
+  assert.deepEqual(dashboardHashesOf(['factory/web/job-page.ts', 'factory/web/goals.ts', 'factory/web/board.ts', 'factory/web/home.ts', 'factory/web/board.ts']), ['#board', '#home', '#goals', J, S5, S6, `${J}/mr`, `${J}/changes`, ...LANDING_MR]);
   assert.deepEqual(dashboardHashesOf(['factory/web/skills.ts', 'factory/static/app.css']), [...shared.slice(0, 4), '#skills', ...shared.slice(4)].filter((hash, index, all) => all.indexOf(hash) === index).sort((a, b) => ALL.indexOf(a) - ALL.indexOf(b)));
   assert.deepEqual(dashboardLabels(['#board', J]), ['#board [light]', '#board [dark]', `${J} [light]`, `${J} [dark]`]);
 });
@@ -320,7 +329,7 @@ test('the capture: the worktree\'s scripts compiled, then each page in each them
   await mkdir(tmp);
   const ok = await writeFakeChrome(root, 'ok');
   const paths = ['factory/web/board.ts', 'factory/web/composer.ts', 'factory/src/a.ts'];
-  const hashes = ['#board', J, S5];
+  const hashes = ['#board', J, S5, `${J}/mr`, ...LANDING_MR];
   const captured = await captureDashboard({ worktree: await worktree('wt-ok'), paths, hidden: [], signal: new AbortController().signal, env: { SF_DASHBOARD_CHROME: ok.path }, tmp, bwrap });
   assert.deepEqual(captured.expectedLabels, dashboardLabels(hashes));
   assert.deepEqual(captured.shots.map((shot) => shot.label), dashboardLabels(hashes));
@@ -932,6 +941,15 @@ test('the fixture replies: every page\'s reads answered, the ready job\'s detail
     'Running the end-to-end tests', 'Cypress: 34 of 81 specs, 23 min so far, about 34 min left (limit 75 min)', { tests: 'passed', e2e: 'running' }, true,
   ]);
   assert.deepEqual(streamEvents('fixture/SF-6').at(-1), { event: 'job', data: e2e });
+  // The factory's landing job: its rail at the rebase; its archived run by its created_at only, the
+  // rail through the updated install; the jobs' landed Task links that archived run.
+  const landing = jsonOf('/api/jobs/software-factory/SF-6') as { delivery: DeliveryView };
+  assert.deepEqual([landing.delivery.mode, landing.delivery.steps.find((step) => step.state === 'current')?.label], ['automatic', 'Rebase on main']);
+  assert.equal((jsonOf('/api/jobs/software-factory/SF-6/mr-view') as { editable: boolean }).editable, false);
+  const archived = jsonOf('/api/jobs/software-factory/SF-6/archived-mr', 'run=2026-12-09T09:00:00.000Z') as ArchivedMrView;
+  assert.deepEqual([archived.delivery.mode, archived.delivery.steps.at(-1)], ['automatic', { label: 'Factory updated', state: 'done', detail: 'Pull, build, restart and the smoke test.' }]);
+  assert.equal(fixtureReply('/api/jobs/software-factory/SF-6/archived-mr', new URLSearchParams('run=2026-12-10T09:00:00.000Z')), undefined);
+  assert.deepEqual((jsonOf('/api/jobs') as { landings: Array<{ ticket: string; archived_run: boolean }> }).landings.map((row) => [row.ticket, row.archived_run]), [['SF-6', true]]);
   assert.deepEqual(jsonOf('/api/jobs/fixture/SF-1/file', 'at=base&of=1&path=src%2Fgreeting.ts'), { kind: 'text', text: '// The greeting.\nexport const greeting = "hello";\n' });
   // The round's Report: Markdown text, as the real route sends it.
   const report = fixtureReply('/api/jobs/fixture/SF-1/iterations/1/report', new URLSearchParams());

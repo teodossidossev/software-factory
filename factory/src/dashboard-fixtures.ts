@@ -5,7 +5,9 @@
 // an MR draft, its last review's two comments), a working one, a pushed and merged one, one stopped
 // at the Codex check's round limit (its stop card's three findings of both reviewers), three in MR
 // preparation (one running the end-to-end tests with Cypress progress, one resolving conflicts, one
-// writing the MR text) and a planned ticket; the installed classic
+// writing the MR text) and a planned ticket; the factory's own workspace (auto_land on) with a ready
+// job the factory lands (its rail at the rebase) and an archived, landed earlier run of it (its rail
+// through the updated install); the installed classic
 // workflow's projection; two Goals weeks with points and timings (one Task of them the factory's own
 // workspace's), the Stats of the same costs and
 // runs, and one record on each other data page. No file of the factory's state is read: the data is
@@ -48,14 +50,17 @@ export type PageReadiness = Readiness | readonly Readiness[];
 // one weekly table, each week's button of its Tasks), the digest's section, the Stats tiles, the
 // review request, the skill, the worklog's day, the planned ticket's Task, New ticket's plan
 // checker under its workspace (the classic workflow's: Claude), the ready job's Stream with its
-// last review's comments, its MR title and added line, the stopped job's stop card and the e2e
-// job's strip with its whole Cypress note.
+// last review's comments, its MR title and added line, the stopped job's stop card, the e2e job's
+// strip with its whole Cypress note, and the landing rails of the factory's own job and of its
+// archived run.
 const J = `#${WS}/SF-1`;
 const S5 = `#${WS}/SF-5`;
 const S6 = `#${WS}/SF-6`;
 // The e2e run of the preparing job whose page is S6: its Cypress progress on the board and on its strip.
 const E2E_BOARD = 'Cypress: 34 of 81 specs, about 34 min left';
 const E2E_NOTE = 'Cypress: 34 of 81 specs, 23 min so far, about 34 min left (limit 75 min)';
+const L = `#${FACTORY_WORKSPACE}/SF-6`;
+const ARCHIVED_PAGE = `#archive/${FACTORY_WORKSPACE}/SF-6/${encodeURIComponent('2026-12-09T09:00:00.000Z')}/mr`;
 export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageReadiness>([
   // The board drawn with the preparing job's progress line (the cards are drawn together).
   ['#board', { selector: `#cols .card[data-open="${WS}/SF-6"] .meta.progress`, text: E2E_BOARD }],
@@ -80,15 +85,23 @@ export const PAGES: ReadonlyMap<string, PageReadiness> = new Map<string, PageRea
   [`${J}/changes`, { selector: '#dbody .r .c.add' }],
   [`#${WS}/SF-9`, { selector: '#stopblock', text: 'Agent sign-in required' }],
   [`#${WS}/SF-10`, { selector: '#stopblock', text: 'Workflow agent sandbox could not start' }],
+  // The factory's landing of its own job: the rail at the rebase; the archived earlier run's rail
+  // through the updated install.
+  [`${L}/mr`, { selector: '#landingRail', text: 'Rebase on main' }],
+  [ARCHIVED_PAGE, { selector: '#landingRail', text: 'updated' }],
 ]);
 // The job pages of the two stops of a workflow job's agents (the login hold, the sandbox refusal).
 const HELD_PAGES = [`#${WS}/SF-9`, `#${WS}/SF-10`];
 
 // The pages a file of factory/web/ shows, by its name; any other file there, and every file of
-// factory/static/, shows the shared ones (SHARED). Each a page of PAGES.
-export const SHARED: readonly string[] = ['#board', '#workflow', '#goals', '#stats', J, S5, S6, `${J}/changes`, `${J}/mr`];
+// factory/static/, shows the shared ones (SHARED: the three Merge request screens among them, the
+// landing job's and the archived run's too, so a change of the shared styles shows each). Each a page
+// of PAGES.
+export const SHARED: readonly string[] = ['#board', '#workflow', '#goals', '#stats', J, S5, S6, `${J}/changes`, `${J}/mr`, `${L}/mr`, ARCHIVED_PAGE];
+// The Merge request screens: the ready job's, the landing job's and the archived run's.
+const MR_PAGES = [`${J}/mr`, `${L}/mr`, ARCHIVED_PAGE];
 export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
-  'board.ts': ['#board'], 'board-cards.ts': ['#board'], 'coordinator.ts': ['#board'], 'home.ts': ['#board', '#home'],
+  'board.ts': ['#board'], 'board-cards.ts': ['#board', '#home'], 'coordinator.ts': ['#board'], 'home.ts': ['#board', '#home'],
   'workflow-view.ts': ['#workflow'], 'workflow-graph.ts': ['#workflow'], 'workflow-planning.ts': ['#workflow'], 'workflow-editor.ts': ['#workflow'],
   'goals.ts': ['#goals'],
   'reports.ts': ['#digest', '#stats'], 'digest-brief.ts': ['#digest'],
@@ -97,9 +110,9 @@ export const WEB_PAGES: Readonly<Record<string, readonly string[]>> = {
   'skills.ts': ['#skills'],
   'worklog.ts': ['#worklog'], 'worklog-day.ts': ['#worklog'],
   'ticket-page.ts': [`#${WS}/SF-4/ticket`], 'planner.ts': [`#${WS}/SF-4/ticket`],
-  'composer.ts': [J, S5], 'last-review.ts': [J], 'stop-words.ts': [J, S5, '#board', ...HELD_PAGES],
-  'review-results.ts': [J, `${J}/mr`], 'job-page.ts': [J, S5, S6, `${J}/mr`, `${J}/changes`], 'job-screens.ts': [J, S5, `${J}/mr`, `${J}/changes`, ...HELD_PAGES],
-  'job-rounds.ts': [J, S6, `${J}/mr`, `${J}/changes`],
+  'composer.ts': [J, S5, ...MR_PAGES], 'last-review.ts': [J], 'stop-words.ts': [J, S5, '#board', ...HELD_PAGES],
+  'review-results.ts': [J, `${J}/mr`], 'job-page.ts': [J, S5, S6, `${J}/changes`, ...MR_PAGES], 'job-screens.ts': [J, S5, `${J}/changes`, ...MR_PAGES, ...HELD_PAGES],
+  'job-rounds.ts': [J, S6, `${J}/mr`, `${J}/changes`], 'job-delivery.ts': MR_PAGES, 'routing.ts': SHARED,
 };
 
 // The themes each page is drawn in, light first, and how long one page in one theme may take.
@@ -153,6 +166,12 @@ const preparing = (ticket: string, title: string, now: { who: string; what: stri
   review: 'clean', now: { ...now, ts: at('10:37') }, preparation_label: `${now.what.charAt(0).toUpperCase()}${now.what.slice(1)}`, ...extra,
 });
 const E2E_RUNNING = preparing('SF-6', 'Count the Cypress specs on the board', { who: 'Factory', what: 'running the end-to-end tests' }, { cypress_progress: E2E_BOARD });
+// The factory's own workspace's ready job, which the factory lands by itself (auto_land): its
+// landing claimed, the rebase onto main stopped at conflicts the agent resolves.
+const LANDING = jobRow('SF-6', 'The factory lands its own ready jobs', 'ready_for_human_review', {
+  workspace: FACTORY_WORKSPACE, branch: 'SF-6-the-factory-lands-its-own-ready-jobs', prepared_commit: BASE, claude_review: true, landing: 'pending',
+  availability: { abort: '', say: '' }, actions: [{ action: 'abort', label: 'Abort…', primary: false, danger: true }],
+});
 // The e2e job's strip: the reviews clean, the tests passed, the e2e run with its whole Cypress note.
 const E2E_FACTS: NonNullable<JobDetail['steps_facts']> = {
   gate_level: 'full', enabled: { claude_review: false, codex_gate: true, tests: true, e2e: true, mr_text: true }, active: ['e2e'], checks: { tests: 'passed', e2e: 'running' },
@@ -173,7 +192,7 @@ const JOBS: JobRow[] = [
   READY, WORKING, PUSHED, STOPPED, E2E_RUNNING,
   preparing('SF-7', 'Rebase the greeting on main', { who: 'Implementer', what: 'resolving conflicts with main' }),
   preparing('SF-8', 'Describe the greeting change', { who: 'MR writer', what: 'writing the MR text' }),
-  LOGIN_HOLD, SANDBOX_HOLD,
+  LOGIN_HOLD, SANDBOX_HOLD, LANDING,
 ];
 // The stop each held job's Stream ends with.
 const HELD_STREAMS: Readonly<Record<string, StreamEntry[]>> = Object.fromEntries([LOGIN_HOLD, SANDBOX_HOLD].map((row) => [row.ticket, [
@@ -185,6 +204,10 @@ const WORKSPACES: WorkspacesPayload = {
     name: WS, path: '/fixture', liveJobs: 5, problem: null, handoff: null, color: 'teal', app: WS, description: 'The capture\'s fixture workspace.',
     derived_description: null, digest: { track: true, my_work: true }, planning_source: 'planner', planning_problem: null,
     jira_available: false, suggested_key: 'SF-5', auto_planner: true,
+  }, {
+    name: FACTORY_WORKSPACE, path: '/software-factory', liveJobs: 1, problem: null, handoff: null, color: 'blue', app: FACTORY_WORKSPACE, description: 'The factory itself.',
+    derived_description: null, digest: { track: true, my_work: true }, planning_source: 'planner', planning_problem: null, auto_land: true,
+    jira_available: false, suggested_key: 'SF-7',
   }],
   handoff_default: 'off',
   digest: { times: ['08:00'], weekdays_only: true, language: 'en' },
@@ -260,16 +283,59 @@ const STOP_FINDINGS: StopFindings = {
   ],
 };
 
+// How a job reaches its target: the fixture's own jobs by hand, with their tests proved.
+const MANUAL_DELIVERY: DeliveryView = {
+  auto_land: false, update_pending: false, mode: 'manual', reason: null, test_passed_at: at('10:11'), conflict_files: [], steps: [],
+  evidence: { tests: 'passed', e2e: 'not_required' },
+};
+// The factory's landing of its own job (LANDING), at the rebase onto main: stopped at conflicts the
+// agent resolves in the Stream.
+const LANDING_CONFLICTS = ['factory/src/execution/auto-land.ts', 'factory/web/job-screens.ts'];
+const LANDING_STEP = (label: string, state: LandingStep['state'], detail: string | null = null): LandingStep => ({ label, state, detail });
+const LANDING_DELIVERY: DeliveryView = {
+  auto_land: true, update_pending: false, mode: 'automatic', reason: null, test_passed_at: at('16:35', '2026-12-09'), conflict_files: LANDING_CONFLICTS,
+  evidence: { tests: 'passed', e2e: 'not_required' },
+  steps: [
+    LANDING_STEP('Tests passed', 'done'), LANDING_STEP('The merge request text is written', 'done'),
+    LANDING_STEP('Rebase on main', 'current', `main moved on while the job ran. The rebase stopped with conflicts in ${LANDING_CONFLICTS.length} files; the agent resolves them in the stream.`),
+    LANDING_STEP('Push the branch and open the merge request', 'waiting'), LANDING_STEP('Merge when the checks pass', 'waiting'),
+    LANDING_STEP('Archive the job and its Task', 'waiting'), LANDING_STEP('Update the factory', 'waiting', 'Pull, build, restart and the smoke test.'),
+  ],
+};
+// The landed and archived earlier run of the landing job's ticket: merged, archived and the install updated.
+const ARCHIVED_RUN = at('09:00', '2026-12-09');
+const ARCHIVED_DELIVERY: DeliveryView = {
+  ...LANDING_DELIVERY, conflict_files: [],
+  steps: [
+    LANDING_STEP('Tests passed', 'done'), LANDING_STEP('The merge request text is written', 'done'), LANDING_STEP('Rebase on main', 'done'),
+    LANDING_STEP('Push the branch and open the merge request', 'done'), LANDING_STEP('Merge when the checks pass', 'done'),
+    LANDING_STEP('Archive the job and its Task', 'done'), LANDING_STEP('Factory updated', 'done', 'Pull, build, restart and the smoke test.'),
+  ],
+};
+const LANDING_TITLE = 'feat(SF-6): land the factory\'s own ready jobs from sf serve';
+const LANDING_BODY = '## What\n\n`sf serve` lands the ready jobs of the `software-factory` workspace on its own.\n\n## Why\n\nEvery ready factory job waited for someone to push and merge it by hand.\n\n## Testing\n\n### Checks\n\n- Workspace tests passed.';
+const ARCHIVED_MR: ArchivedMrView = {
+  workspace: FACTORY_WORKSPACE, ticket: LANDING.ticket, created_at: ARCHIVED_RUN, branch: LANDING.branch, base: 'main', notes: '', text: `${LANDING_TITLE}\n\n${LANDING_BODY}\n`,
+  mr: { host: 'github', number: 405, url: 'https://example.invalid/software-factory/pull/405', state: 'merged', merge_commit: BASE, merged_at: at('11:00', '2026-12-09') },
+  delivery: ARCHIVED_DELIVERY,
+};
+// The Board's landed Tasks: the archived run of the landing job's ticket.
+const LANDINGS: LandingRow[] = [{ workspace: FACTORY_WORKSPACE, ticket: LANDING.ticket, title: 'The factory lands its own ready jobs', created_at: ARCHIVED_RUN, merged_at: at('11:00', '2026-12-09'), landing: null, archived_run: true }];
+
 // A job's detail: the ready one's with its iteration, MR draft and last review; the stopped one's with
-// its iteration, ledger and stop card; the e2e one's with its strip's facts; the others' with none.
+// its iteration, ledger and stop card; the e2e one's with its strip's facts; the landing one's with
+// its iteration, MR text and rail; the others' with none. A job is known by its workspace and ticket
+// (the e2e job and the landing job share a ticket key in two workspaces).
 function detail(row: JobRow): JobDetail {
-  const ready = row.ticket === READY.ticket;
-  const stopped = row.ticket === STOPPED.ticket;
-  const e2e = row.ticket === E2E_RUNNING.ticket;
+  const is = (other: JobRow): boolean => row.workspace === other.workspace && row.ticket === other.ticket;
+  const ready = is(READY);
+  const stopped = is(STOPPED);
+  const e2e = is(E2E_RUNNING);
+  const landing = is(LANDING);
   return {
-    job: row, iterations: ready ? [ITERATION] : stopped ? [STOPPED_ITERATION] : [], mr: ready, mr_title: ready ? MR_TITLE : null, confirm_actions: [],
+    job: row, iterations: ready || landing ? [ITERATION] : stopped ? [STOPPED_ITERATION] : [], mr: ready || landing, mr_title: ready ? MR_TITLE : landing ? LANDING_TITLE : null, confirm_actions: [],
     ledger: stopped ? STOP_LEDGER : [], settle_ids: [], stop_findings: stopped ? STOP_FINDINGS : null, explanation: null, last_review: ready ? LAST_REVIEW : null,
-    ...(ready ? { review_results: RESULTS } : {}), ...(e2e ? { steps_facts: E2E_FACTS } : {}),
+    ...(ready ? { review_results: RESULTS } : {}), ...(e2e ? { steps_facts: E2E_FACTS } : {}), delivery: landing ? LANDING_DELIVERY : MANUAL_DELIVERY,
   };
 }
 
@@ -293,6 +359,12 @@ const MR_VIEW: MrView = {
   target: { host: 'github', repository: 'fixture/fixture' },
   rules: { commit_types: ['feat', 'fix', 'refactor', 'docs', 'test', 'chore'], max_header_chars: 72, required_headings: ['## Summary', '## Testing'], manual_claim: { source: '^$', flags: '' } },
   commit: { title: MR_TITLE, body: MR_BODY }, commit_differs: false, notes: '',
+};
+// The landing job's MR text: the factory's, read-only while the factory lands it.
+const LANDING_MR_VIEW: MrView = {
+  ...MR_VIEW, title: LANDING_TITLE, body: LANDING_BODY, factory: { title: LANDING_TITLE, body: LANDING_BODY }, branch: LANDING.branch, branch_editable: false,
+  branch_reason: 'The factory lands this job.', base_editable: false, base_reason: 'The factory lands this job.', editable: false, readonly_reason: 'The factory lands this job on its own.',
+  target: { host: 'github', repository: 'fixture/software-factory' }, commit: { title: LANDING_TITLE, body: LANDING_BODY },
 };
 
 const CHANGES_INDEX: ChangesIndex = { base: { ref: 'main', commit: BASE }, iterations: [{ n: 1, base_commit: BASE }] };
@@ -488,7 +560,7 @@ export interface FixtureEvent {
 // tickets; for a page that follows a job (job: "<ws>/<ticket>"), its detail too.
 export function streamEvents(job: string | null): FixtureEvent[] {
   const events: FixtureEvent[] = [
-    { event: 'health', data: HEALTH }, { event: 'coordinator', data: {} }, { event: 'jobs', data: { jobs: JOBS, landings: [], remote: false } satisfies JobsPayload },
+    { event: 'health', data: HEALTH }, { event: 'coordinator', data: {} }, { event: 'jobs', data: { jobs: JOBS, landings: LANDINGS, remote: false } satisfies JobsPayload },
     { event: 'workspaces', data: WORKSPACES }, { event: 'tickets', data: TICKETS },
   ];
   const row = JOBS.find((each) => `${each.workspace}/${each.ticket}` === job);
@@ -521,6 +593,9 @@ export function fixtureReply(path: string, query: URLSearchParams): FixtureReply
 
 // The JSON value of a reply (fixtureReply), or undefined for a path the page does not read.
 function jsonReply(path: string, query: URLSearchParams): unknown {
+  if (path === `/api/jobs/${FACTORY_WORKSPACE}/${LANDING.ticket}/archived-mr`) {
+    return query.get('run') === ARCHIVED_RUN ? ARCHIVED_MR : undefined;
+  }
   const job = /^\/api\/jobs\/([^/]+)\/([^/]+)(?:\/(stream|changes|file|mr-view))?$/u.exec(path);
   if (job !== null) {
     const row = JOBS.find((each) => each.workspace === decodeURIComponent(job[1]!) && each.ticket === decodeURIComponent(job[2]!));
@@ -534,11 +609,11 @@ function jsonReply(path: string, query: URLSearchParams): unknown {
       case 'stream': return { entries: query.get('from') === '0' ? stream : [], next: stream.length, end: true } satisfies StreamPage;
       case 'changes': return query.has('from') ? (ready ? CHANGES_LIST : { files: [], more: false }) : CHANGES_INDEX;
       case 'file': return query.get('at') === 'base' ? FILE_BEFORE : FILE_AFTER;
-      default: return ready ? MR_VIEW : undefined;
+      default: return ready ? MR_VIEW : row === LANDING ? LANDING_MR_VIEW : undefined;
     }
   }
   const replies: Readonly<Record<string, () => unknown>> = {
-    '/api/jobs': () => ({ jobs: JOBS, landings: [], remote: false } satisfies JobsPayload),
+    '/api/jobs': () => ({ jobs: JOBS, landings: LANDINGS, remote: false } satisfies JobsPayload),
     '/api/health': () => HEALTH,
     '/api/coordinator': () => COORDINATOR,
     '/api/goals': () => GOALS,

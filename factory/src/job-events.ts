@@ -67,6 +67,14 @@ export type EventRecord = { ts: string; iteration: number; continuation?: string
   // sf serve's automatic landing (src/execution/auto-land.ts): the landing's ID, what it did and its
   // detail (one line, scrubbed). The titles: AUTO_LAND_TITLES.
   | { type: 'auto_land'; action: AutoLandAction; landing_id: string; detail: string }
+  // Why the automatic landing leaves the run's revision to the user (src/execution/auto-land-eligibility.ts): the run (its
+  // created_at), the landing's ID when the revision has a valid prepared commit (else null) and the reason (one line,
+  // scrubbed). Never notified; written once per run, iteration, ID and reason.
+  | { type: 'landing_exclusion'; created_at: string; landing_id: string | null; detail: string }
+  // How the job's branch was brought onto its target: rebased at Clean or in its conflict turn, merged by a landing's
+  // recovery; already on it (current), brought onto it (done) or stopped (failed), the landing's ID (null outside a
+  // landing) and the files in conflict (scrubbed; [] without a conflict).
+  | { type: 'base_preparation'; method: 'rebase' | 'merge'; state: 'current' | 'done' | 'failed'; landing_id: string | null; conflict_files: string[] }
   // The last review of the iteration: its comments, or its error (timed_out: it reached its time
   // limit); ignored when the job had moved on before it ended.
   | { type: 'last_review'; comments: number; error?: string; timed_out?: true; ignored?: true }

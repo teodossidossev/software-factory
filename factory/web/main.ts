@@ -473,6 +473,9 @@ function init(): void {
   byId('as-is').addEventListener('change', renderConfirmButton);
   byId('keep-files').addEventListener('change', renderConfirmButton);
   window.addEventListener('beforeunload', onBeforeUnload);
+  // The Merge request screen's reads (the status of an open merge request, an automatic landing, a
+  // pending update of an archived run) stop while the tab is in the background.
+  document.addEventListener('visibilitychange', onDeliveryVisibility);
   // Without a job open nothing is unresolved: settleUnknown would find nothing.
   byId('refresh-button').addEventListener('click', () => {
     if (state.key !== null) {
